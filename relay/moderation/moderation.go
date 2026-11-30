@@ -161,8 +161,9 @@ const soraTaskPlugin = "sora"
 // For Sora it checks the prompt that ValidateRequestAndSetAction stored as
 // "task_request"; a submission of any other plugin is rejected as
 // unsupported, as Realtime is, because its text cannot be found before it is
-// sent. So is a Sora prompt that is not a string, which Sora sends upstream
-// as it is. info must already hold the attempt's channel.
+// sent. So is a Sora prompt that is not text: one that is not a string,
+// which Sora sends upstream as it is, or a file uploaded as the prompt. info
+// must already hold the attempt's channel.
 func CheckTask(c *gin.Context, info *relaycommon.RelayInfo, plugin string) *taskdto.TaskError {
 	if !moderated(c) || info.ChannelMeta == nil {
 		return nil
@@ -177,7 +178,7 @@ func CheckTask(c *gin.Context, info *relaycommon.RelayInfo, plugin string) *task
 		apiErr = rejectUnsupported(c, info, newAudit(info), time.Now(), relaycommon.ModerationDetailRequestType)
 	case info.ApiKey == "":
 		return nil // nothing to protect: the upstream call fails anyway
-	case !text:
+	case !text || promptFileUploaded(c):
 		apiErr = rejectUnsupported(c, info, newAudit(info), time.Now(), relaycommon.ModerationDetailNonTextPrompt)
 	default:
 		if state.task == nil || prompt != state.taskPrompt {

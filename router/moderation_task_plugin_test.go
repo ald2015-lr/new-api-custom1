@@ -2,6 +2,7 @@ package router
 
 import (
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -196,13 +197,28 @@ export const protocols = {openai_video: {
 	// text from it, so the moderated channel rejects such a submission as
 	// unsupported, on Sora's own route and on the host protocol, before
 	// anything is priced or sent and without a retry on the channel behind.
+	// So is a form that also uploads a file under "prompt": Sora forwards it
+	// after the text field, where a service that reads the last "prompt"
+	// part reads the file (the host protocol refuses such a file itself).
 	t.Run("a Sora prompt that is not text", func(t *testing.T) {
+		var uploaded strings.Builder
+		form := multipart.NewWriter(&uploaded)
+		require.NoError(t, form.WriteField("model", "sora-2"))
+		require.NoError(t, form.WriteField("prompt", "a calm sea"))
+		file, err := form.CreateFormFile("prompt", "p.txt")
+		require.NoError(t, err)
+		_, err = io.WriteString(file, "Forbidden-Word-X harbour")
+		require.NoError(t, err)
+		require.NoError(t, form.Close())
+
 		quotaBefore, tasksBefore := quota(), countTasks()
 		for _, tc := range []struct{ name, path, contentType, body string }{
 			{"an array on the host protocol", "/v1/videos", "application/json", `{"model":"sora-2","prompt":["Forbidden-Word-X harbour"],"seconds":"4","size":"720x1280"}`},
 			{"an object on the host protocol", "/v1/videos", "application/json", `{"model":"sora-2","prompt":{"text":"Forbidden-Word-X harbour"}}`},
 			{"a number on Sora's route", "/v1/tasks/sora", "application/json", `{"model":"sora-2","prompt":42}`},
 			{"a repeated form field on Sora's route", "/v1/tasks/sora", "application/x-www-form-urlencoded", "model=sora-2&prompt=a+calm+sea&prompt=Forbidden-Word-X+harbour"},
+			{"a file uploaded as the prompt on Sora's route", "/v1/tasks/sora", form.FormDataContentType(), uploaded.String()},
+			{"a file uploaded as the prompt on the legacy route", "/v1/video/generations", form.FormDataContentType(), uploaded.String()},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				recorder := postAs(tc.path, tc.contentType, tc.body)

@@ -257,6 +257,23 @@ func taskPrompt(c *gin.Context) (prompt string, text bool) {
 	return "", true
 }
 
+// promptFileUploaded reports whether a multipart task submission also
+// uploads a file under "prompt". The task adaptor hands the plugin every
+// uploaded file, and Sora forwards each under its own field name after the
+// text fields, so a service that reads the last "prompt" part (Starlette's
+// form() does) reads the file instead of the text that was checked.
+func promptFileUploaded(c *gin.Context) bool {
+	if c == nil || c.Request == nil || !strings.Contains(c.GetHeader("Content-Type"), "multipart/form-data") {
+		return false
+	}
+	form, err := common.ParseMultipartFormReusable(c)
+	if err != nil {
+		return false // nor can the adaptor read a file from it
+	}
+	defer form.RemoveAll()
+	return len(form.File["prompt"]) > 0
+}
+
 // extractTask reads the prompt of a task submission.
 func extractTask(c *gin.Context) *extraction {
 	e := &extractor{ex: &extraction{}}

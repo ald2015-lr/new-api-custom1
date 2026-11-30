@@ -2436,9 +2436,42 @@ func TestCheckTaskRejectsSoraPromptsThatAreNotText(t *testing.T) {
 	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
 	assert.Len(t, moderationRows(t), 5)
 
+	// A multipart submission may also upload a file under "prompt". Sora
+	// forwards every uploaded file under its own field name after the text
+	// fields, and a service that reads the last "prompt" part (Starlette's
+	// form() does) reads the file, which moderation never saw. A file under
+	// another name, such as Sora's input_reference, is not the prompt.
+	multipartSubmission := func(prompt, fileField string) *attempt {
+		var body strings.Builder
+		form := multipart.NewWriter(&body)
+		require.NoError(t, form.WriteField("model", "sora-2"))
+		require.NoError(t, form.WriteField("prompt", prompt))
+		file, err := form.CreateFormFile(fileField, "p.txt")
+		require.NoError(t, err)
+		_, err = io.WriteString(file, "MOD-FLAG-SEXUAL video")
+		require.NoError(t, err)
+		require.NoError(t, form.Close())
+		a := submission(map[string]any{"model": "sora-2", "prompt": prompt})
+		a.c.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/sora", strings.NewReader(body.String()))
+		a.c.Request.Header.Set("Content-Type", form.FormDataContentType())
+		return a
+	}
+	uploaded := multipartSubmission("a calm sea", "prompt")
+	taskErr = CheckTask(uploaded.c, uploaded.info, "sora")
+	require.NotNil(t, taskErr, "a file uploaded as the prompt")
+	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
+	assert.Equal(t, "This request contains content that content moderation cannot check, so it was not sent", taskErr.Message)
+	rows = moderationRows(t)
+	require.Len(t, rows, 6)
+	assert.Equal(t, "non_text_prompt", rowAudit(t, rows[5])["detail"])
+	assert.Zero(t, fake.calls.Load(), "not even the text field is sent for checking")
+
 	text := submission(map[string]any{"model": "sora-2", "prompt": "a calm sea"})
 	assert.Nil(t, CheckTask(text.c, text.info, "sora"), "a string prompt is checked as before")
-	assert.Equal(t, []string{"a calm sea"}, fake.sentTexts())
+	reference := multipartSubmission("a quiet harbour", "input_reference")
+	assert.Nil(t, CheckTask(reference.c, reference.info, "sora"), "a reference image is not the prompt")
+	assert.Equal(t, []string{"a calm sea", "a quiet harbour"}, fake.sentTexts())
+	assert.Len(t, moderationRows(t), 6)
 }
 
 // A moderation call that says the key or its OpenAI account is unusable, on
