@@ -119,13 +119,18 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 			lastStreamData = data
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
-			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
-				sr.Error(err)
+			tokenErr := processTokenData(info, data, &responseTextBuilder, &toolCount)
+			if tokenErr != nil {
+				logger.LogError(c, common.LogText("error processing stream token data: %s", tokenErr.Error()))
+				sr.Error(tokenErr)
 			}
 
 			if info.RelayFormat != types.RelayFormatOpenAI {
-				pendingStreamData = data
+				// A chunk that did not decode is recorded once, above; its
+				// conversion would fail on the same decode.
+				if tokenErr == nil {
+					pendingStreamData = data
+				}
 				return
 			}
 			var chunk dto.ChatCompletionsStreamResponse

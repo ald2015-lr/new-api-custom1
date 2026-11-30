@@ -298,6 +298,36 @@ func TestOaiStreamHandlerEstimatesOutputForClaudeAndGeminiClients(t *testing.T) 
 	}
 }
 
+// A chunk that does not decode (a fractional token count) is one soft error
+// in the log's stream status whatever the client's format. A Claude or Gemini
+// client's chunk was recorded twice: once where its text is collected for
+// billing, once where it is converted.
+func TestOaiStreamHandlerRecordsAnUndecodableChunkOnce(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	const fractional = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"content":" "}}],"usage":{"prompt_tokens":5.5,"completion_tokens":1,"total_tokens":6.5}}`
+	body := sseBody(cutChatChunkOne, fractional, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]")
+	for _, tc := range []struct {
+		format types.RelayFormat
+		mode   int
+	}{
+		{format: types.RelayFormatOpenAI, mode: relayconstant.RelayModeChatCompletions},
+		{format: types.RelayFormatClaude, mode: relayconstant.Path2RelayMode("/v1/messages")},
+		{format: types.RelayFormatGemini, mode: relayconstant.Path2RelayMode("/v1beta/models/gpt-test:streamGenerateContent")},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, body, true)
+			info.RelayFormat = tc.format
+			info.RelayMode = tc.mode
+			info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
+
+			_, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 1, info.StreamStatus.TotalErrorCount())
+			requireOrderedSubstrings(t, recorder.Body.String(), `"hel"`, `"lo"`)
+		})
+	}
+}
+
 // A non-stream answer without upstream usage is billed from local counts, as
 // a stream is, but its log row named the upstream as the source. Output
 // tokens the upstream reported stay the upstream's when only the prompt is
