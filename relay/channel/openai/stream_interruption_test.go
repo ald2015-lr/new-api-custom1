@@ -181,6 +181,41 @@ func TestOaiStreamHandlerReportsCutUpstream(t *testing.T) {
 	})
 }
 
+// Claude and Gemini clients reach an OpenAI-type channel through chat
+// completions, but their stream text was not collected, so an upstream that
+// sent no usage was billed 0 output tokens for them. They are billed like a
+// chat completions client now.
+func TestOaiStreamHandlerEstimatesOutputForClaudeAndGeminiClients(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	body := sseBody(cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, "[DONE]")
+	run := func(format types.RelayFormat, mode int) *dto.Usage {
+		c, _, resp, info := newResponsesChatTestContext(t, body, true)
+		info.RelayFormat = format
+		info.RelayMode = mode
+		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
+		info.SetEstimatePromptTokens(7)
+		usage, apiErr := OaiStreamHandler(c, info, resp)
+		require.Nil(t, apiErr)
+		return usage
+	}
+	chat := run(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+	require.Positive(t, chat.CompletionTokens)
+
+	for _, tc := range []struct {
+		format types.RelayFormat
+		mode   int
+	}{
+		{format: types.RelayFormatClaude, mode: relayconstant.Path2RelayMode("/v1/messages")},
+		{format: types.RelayFormatGemini, mode: relayconstant.Path2RelayMode("/v1beta/models/gpt-test:streamGenerateContent")},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			usage := run(tc.format, tc.mode)
+			assert.Equal(t, chat.CompletionTokens, usage.CompletionTokens)
+			assert.Equal(t, 7, usage.PromptTokens)
+		})
+	}
+}
+
 // A client that asked for no usage (include_usage false, or empty
 // stream_options) used to lose a last chunk that carried usage unless it had
 // text, so the last tool call arguments or the finish_reason never arrived.
