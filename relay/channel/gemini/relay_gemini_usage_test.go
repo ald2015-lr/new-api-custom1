@@ -149,46 +149,66 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 
 // Every Gemini frame carries usageMetadata, so a frame without candidates in
 // the middle of the stream (a keepalive, a metadata-only frame) used to close
-// a Claude client's message, and the rest of the answer was lost.
-func TestGeminiChatStreamHandlerClaudeKeepsTheMessageOpenAcrossFramesWithoutCandidates(t *testing.T) {
+// a Claude client's message, and the rest of the answer was lost. The message
+// ends after the last frame, with the stop reason Gemini gave even when the
+// frame that gave it had no usageMetadata.
+func TestGeminiChatStreamHandlerClaudeEndsTheMessageAfterTheLastFrame(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
-
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-	info := &relaycommon.RelayInfo{
-		RelayFormat:       types.RelayFormatClaude,
-		IsStream:          true,
-		DisablePing:       true,
-		OriginModelName:   "gemini-2.5-flash",
-		ChannelMeta:       &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
-		ClaudeConvertInfo: &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+	const (
+		hel        = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]},"index":0}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`
+		helNoUsage = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]},"index":0}]}`
+		loUsage    = `,"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}`
+	)
+	lo := func(finishReason string) string {
+		return `{"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"` + finishReason + `","index":0}]`
 	}
-	var body strings.Builder
-	for _, frame := range []string{
-		`{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]},"index":0}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`,
-		`{}`,
-		`{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`,
-		`{"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}`,
+	for _, tc := range []struct {
+		name         string
+		frames       []string
+		stopReason   string
+		outputTokens string
+	}{
+		{name: "frames without candidates", stopReason: "end_turn", outputTokens: `"output_tokens":2`,
+			frames: []string{hel, `{}`, `{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`, lo("STOP") + loUsage}},
+		{name: "max tokens", stopReason: "max_tokens", outputTokens: `"output_tokens":2`, frames: []string{hel, lo("MAX_TOKENS") + loUsage}},
+		{name: "max tokens on a frame without usage", stopReason: "max_tokens", frames: []string{hel, lo("MAX_TOKENS") + "}"}},
+		{name: "max tokens without any usage", stopReason: "max_tokens", frames: []string{helNoUsage, lo("MAX_TOKENS") + "}"}},
 	} {
-		body.WriteString("data: " + frame + "\n\n")
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:       types.RelayFormatClaude,
+				IsStream:          true,
+				DisablePing:       true,
+				OriginModelName:   "gemini-2.5-flash",
+				ChannelMeta:       &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				ClaudeConvertInfo: &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+			}
+			var body strings.Builder
+			for _, frame := range tc.frames {
+				body.WriteString("data: " + frame + "\n\n")
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
+
+			_, apiErr := GeminiChatStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+
+			got := recorder.Body.String()
+			helloAt := strings.Index(got, `"text":"hel"`)
+			loAt := strings.Index(got, `"text":"lo"`)
+			deltaAt := strings.Index(got, "event: message_delta\n")
+			require.True(t, helloAt >= 0 && loAt > helloAt && deltaAt > loAt, got)
+			assert.Equal(t, 1, strings.Count(got, "event: message_stop\n"), got)
+			assert.True(t, strings.HasSuffix(got, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), got)
+			assert.Contains(t, got[deltaAt:], `"stop_reason":"`+tc.stopReason+`"`)
+			assert.Contains(t, got[deltaAt:], tc.outputTokens)
+		})
 	}
-	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
-
-	_, apiErr := GeminiChatStreamHandler(c, info, resp)
-	require.Nil(t, apiErr)
-
-	got := recorder.Body.String()
-	helloAt := strings.Index(got, `"text":"hel"`)
-	loAt := strings.Index(got, `"text":"lo"`)
-	deltaAt := strings.Index(got, "event: message_delta\n")
-	require.True(t, helloAt >= 0 && loAt > helloAt && deltaAt > loAt, got)
-	assert.Equal(t, 1, strings.Count(got, "event: message_stop\n"), got)
-	assert.True(t, strings.HasSuffix(got, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), got)
-	assert.Contains(t, got[deltaAt:], `"output_tokens":2`)
 }
 
 func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {

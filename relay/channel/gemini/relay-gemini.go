@@ -527,6 +527,11 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 
 	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil && !info.ClaudeConvertInfo.Done {
+		// A frame that ended the answer without usageMetadata (MAX_TOKENS,
+		// SAFETY) left its finish reason open; the stop keeps it.
+		if info.ClaudeConvertInfo.FinishReason != "" {
+			finishReason = info.ClaudeConvertInfo.FinishReason
+		}
 		response = helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason)
 		response.Usage = usage
 	}
