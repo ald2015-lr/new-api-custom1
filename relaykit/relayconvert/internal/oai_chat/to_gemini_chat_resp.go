@@ -16,9 +16,12 @@ type ChatToGeminiStreamState struct {
 	toolByID        map[chatToGeminiStreamToolIDKey]*chatToGeminiStreamTool
 	finishedChoices map[int]bool
 	seenChoices     map[int]bool
-	usage           *dto.Usage
-	usageEmitted    bool
-	finalized       bool
+	// finishReasons holds the last Gemini finish reason of each choice, for
+	// a choice whose finish was followed by more text.
+	finishReasons map[int]string
+	usage         *dto.Usage
+	usageEmitted  bool
+	finalized     bool
 }
 
 type chatToGeminiStreamToolKey struct {
@@ -45,6 +48,7 @@ func NewChatToGeminiStreamState() *ChatToGeminiStreamState {
 		toolByID:        make(map[chatToGeminiStreamToolIDKey]*chatToGeminiStreamTool),
 		finishedChoices: make(map[int]bool),
 		seenChoices:     make(map[int]bool),
+		finishReasons:   make(map[int]string),
 	}
 }
 
@@ -256,6 +260,9 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 	if s.seenChoices == nil {
 		s.seenChoices = make(map[int]bool)
 	}
+	if s.finishReasons == nil {
+		s.finishReasons = make(map[int]string)
+	}
 	if openAIResponse.Usage != nil {
 		s.usage = UsageFromChatUsage(openAIResponse.Usage)
 	}
@@ -267,10 +274,14 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 		hasToolDelta := len(choice.Delta.ToolCalls) > 0
 		hasFinish := choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != ""
 		if s.finishedChoices[choice.Index] {
-			if hasText || hasToolDelta {
-				return nil, fmt.Errorf("OpenAI chat choice %d received data after completion", choice.Index)
+			if !hasText && !hasToolDelta {
+				continue
 			}
-			continue
+			// Some upstreams send finish_reason before the end (on the role
+			// chunk, or on every chunk). A finish followed by more data was
+			// provisional: the text still goes out, and the stream ends with
+			// the last finish reason.
+			delete(s.finishedChoices, choice.Index)
 		}
 
 		for position, toolCall := range choice.Delta.ToolCalls {
@@ -302,6 +313,7 @@ func (s *ChatToGeminiStreamState) ConvertChunk(openAIResponse *dto.ChatCompletio
 			finishReason := geminiFinishReason(*choice.FinishReason)
 			candidate.FinishReason = &finishReason
 			s.finishedChoices[choice.Index] = true
+			s.finishReasons[choice.Index] = finishReason
 		}
 		if len(candidate.Content.Parts) > 0 || candidate.FinishReason != nil {
 			candidates = append(candidates, candidate)
@@ -355,6 +367,9 @@ func (s *ChatToGeminiStreamState) Finalize(info convmeta.Meta) ([]*dto.GeminiCha
 			return nil, err
 		}
 		finishReason := "STOP"
+		if reason := s.finishReasons[choiceIndex]; reason != "" {
+			finishReason = reason
+		}
 		candidates = append(candidates, dto.GeminiChatCandidate{
 			Index:         int64(choiceIndex),
 			FinishReason:  &finishReason,
