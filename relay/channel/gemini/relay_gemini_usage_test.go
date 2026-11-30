@@ -147,6 +147,70 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 	require.Equal(t, 3868, deltaUsage.BillingUsage.GeminiUsageMetadata.PromptTokenCount)
 }
 
+// Every Gemini frame carries usageMetadata, so a frame without candidates in
+// the middle of the stream (a keepalive, a metadata-only frame) used to close
+// a Claude client's message, and the rest of the answer was lost. The message
+// ends after the last frame, with the stop reason Gemini gave even when the
+// frame that gave it had no usageMetadata.
+func TestGeminiChatStreamHandlerClaudeEndsTheMessageAfterTheLastFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const (
+		hel        = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]},"index":0}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`
+		helNoUsage = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]},"index":0}]}`
+		loUsage    = `,"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}`
+	)
+	lo := func(finishReason string) string {
+		return `{"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"` + finishReason + `","index":0}]`
+	}
+	for _, tc := range []struct {
+		name         string
+		frames       []string
+		stopReason   string
+		outputTokens string
+	}{
+		{name: "frames without candidates", stopReason: "end_turn", outputTokens: `"output_tokens":2`,
+			frames: []string{hel, `{}`, `{"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`, lo("STOP") + loUsage}},
+		{name: "max tokens", stopReason: "max_tokens", outputTokens: `"output_tokens":2`, frames: []string{hel, lo("MAX_TOKENS") + loUsage}},
+		{name: "max tokens on a frame without usage", stopReason: "max_tokens", frames: []string{hel, lo("MAX_TOKENS") + "}"}},
+		{name: "max tokens without any usage", stopReason: "max_tokens", frames: []string{helNoUsage, lo("MAX_TOKENS") + "}"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:       types.RelayFormatClaude,
+				IsStream:          true,
+				DisablePing:       true,
+				OriginModelName:   "gemini-2.5-flash",
+				ChannelMeta:       &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				ClaudeConvertInfo: &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+			}
+			var body strings.Builder
+			for _, frame := range tc.frames {
+				body.WriteString("data: " + frame + "\n\n")
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
+
+			_, apiErr := GeminiChatStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+
+			got := recorder.Body.String()
+			helloAt := strings.Index(got, `"text":"hel"`)
+			loAt := strings.Index(got, `"text":"lo"`)
+			deltaAt := strings.Index(got, "event: message_delta\n")
+			require.True(t, helloAt >= 0 && loAt > helloAt && deltaAt > loAt, got)
+			assert.Equal(t, 1, strings.Count(got, "event: message_stop\n"), got)
+			assert.True(t, strings.HasSuffix(got, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), got)
+			assert.Contains(t, got[deltaAt:], `"stop_reason":"`+tc.stopReason+`"`)
+			assert.Contains(t, got[deltaAt:], tc.outputTokens)
+		})
+	}
+}
+
 func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {
 	t.Parallel()
 
@@ -1208,5 +1272,261 @@ func TestGeminiStreamHandlersReportCutUpstream(t *testing.T) {
 			assert.Equal(t, relaycommon.ResponseOutcomeFailed, outcome.Response)
 			assert.Equal(t, "upstream_stream_interrupted", outcome.ErrorCode)
 		})
+	}
+}
+
+// A frame with usageMetadata counts written as 8.0 or "18" and finishReason
+// as its enum number used to fail to decode: the stream stopped there and the
+// frame with the last text was lost for every client format. The frame is now
+// delivered and its counts bill as integers.
+func TestGeminiStreamHandlersKeepAFrameWithLooseCountsAndFinishNumber(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const (
+		first = `{"candidates":[{"content":{"role":"model","parts":[{"text":"w001 "}]},"index":0}]}`
+		last  = `{"candidates":[{"content":{"role":"model","parts":[{"text":"w002 "}]},"finishReason":1,"index":0}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":8.0,"totalTokenCount":"18"}}`
+	)
+	for _, tc := range []struct {
+		format   types.RelayFormat
+		wantText string
+		wantStop string
+	}{
+		{types.RelayFormatOpenAI, `"content":"w002 "`, `"finish_reason":"stop"`},
+		{types.RelayFormatClaude, `"text":"w002 "`, `"stop_reason":"end_turn"`},
+		{types.RelayFormatGemini, `"text":"w002 "`, `"finishReason":1`},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:        tc.format,
+				IsStream:           true,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				OriginModelName:    "gemini-2.5-flash",
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				ClaudeConvertInfo:  &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+			}
+			info.SetEstimatePromptTokens(4)
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + first + "\n\ndata: " + last + "\n\n"))}
+
+			var usage *dto.Usage
+			var apiErr *types.NewAPIError
+			if tc.format == types.RelayFormatGemini {
+				usage, apiErr = GeminiTextGenerationStreamHandler(c, info, resp)
+			} else {
+				usage, apiErr = GeminiChatStreamHandler(c, info, resp)
+			}
+			require.Nil(t, apiErr)
+			got := recorder.Body.String()
+			assert.Contains(t, got, tc.wantText)
+			assert.Contains(t, got, tc.wantStop)
+			assert.NotContains(t, got, `"error"`)
+			assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
+			require.NotNil(t, usage)
+			assert.Equal(t, 10, usage.PromptTokens)
+			assert.Equal(t, 8, usage.CompletionTokens)
+		})
+	}
+}
+
+// A non-stream Gemini answer without candidates used to be written to the
+// client as an error while the handler reported success, so the request was
+// logged and billed as a consume with the answer's usage. The error now goes
+// back to the relay like any other upstream failure: nothing is written here,
+// no usage is returned, and the relay's error path logs, refunds and decides on
+// a retry.
+func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name         string
+		body         string
+		wantCode     types.ErrorCode
+		wantStatus   int
+		wantReason   string
+		wantRejected bool
+	}{
+		{"empty candidates", `{"candidates":[],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`,
+			types.ErrorCodeEmptyResponse, http.StatusInternalServerError, "gemini_empty_candidates", false},
+		{"blocked prompt", `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}`,
+			types.ErrorCodePromptBlocked, http.StatusBadRequest, "gemini_block_reason=PROHIBITED_CONTENT", true},
+	} {
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
+			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					RelayFormat:     format,
+					OriginModelName: "gemini-2.5-flash",
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(10)
+
+				usage, apiErr := GeminiChatHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))})
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.wantCode, apiErr.GetErrorCode())
+				assert.Equal(t, tc.wantStatus, apiErr.StatusCode)
+				assert.Nil(t, usage)
+				assert.False(t, c.Writer.Written(), "the relay writes the error, so a retry is still possible")
+				assert.Empty(t, recorder.Body.String())
+				assert.Equal(t, tc.wantReason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+				assert.Equal(t, tc.wantRejected, info.PerformanceBusinessRejection)
+			})
+		}
+	}
+}
+
+// An answer new-api converts from Gemini's is sent as JSON, whatever
+// Content-Type the upstream gave its own body; a Gemini answer passed through
+// keeps the upstream's.
+func TestGeminiConvertedNonStreamAnswersAreSentAsJSON(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const html = "text/html; charset=utf-8"
+	body := `{"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`
+	for _, tc := range []struct {
+		name       string
+		handler    func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		format     types.RelayFormat
+		clientType string
+	}{
+		{"openai", GeminiChatHandler, types.RelayFormatOpenAI, "application/json"},
+		{"claude", GeminiChatHandler, types.RelayFormatClaude, "application/json"},
+		{"responses", GeminiResponsesHandler, types.RelayFormatOpenAIResponses, "application/json"},
+		{"gemini passed through", GeminiChatHandler, types.RelayFormatGemini, html},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:     tc.format,
+				OriginModelName: "gemini-2.5-flash",
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {html}, "X-Upstream-Trace": {"kept"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			_, apiErr := tc.handler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.clientType, recorder.Header().Get("Content-Type"))
+			assert.Equal(t, "kept", recorder.Header().Get("X-Upstream-Trace"))
+			assert.Contains(t, recorder.Body.String(), "hello")
+		})
+	}
+}
+
+// Gemini can stream a function call's arguments in pieces (partialArgs,
+// willContinue; Vertex streamFunctionCallArguments). Each piece used to reach
+// OpenAI and Claude clients as a call of its own with a new id and null
+// arguments. They now get one call with the complete arguments, and a call
+// sent whole keeps its arguments even when it says willContinue false; native
+// clients still get the frames as Gemini sent them.
+func TestGeminiStreamHandlersAssembleStreamedFunctionCallArguments(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	call := func(functionCall string) string {
+		return `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":` + functionCall + `}]},"index":0}]}`
+	}
+	const stop = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"totalTokenCount":25}}`
+	for _, stream := range []struct {
+		name   string
+		frames []string
+	}{
+		{"arguments in pieces", []string{
+			call(`{"name":"emit_answer","willContinue":true}`),
+			call(`{"partialArgs":[{"jsonPath":"$.content","stringValue":"Hello, ","willContinue":true}],"willContinue":true}`),
+			call(`{"partialArgs":[{"jsonPath":"$.content","stringValue":"world"}],"willContinue":true}`),
+			stop,
+		}},
+		{"whole call marked complete", []string{
+			call(`{"name":"emit_answer","args":{"content":"Hello, world"},"willContinue":false}`),
+			`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"totalTokenCount":25}}`,
+		}},
+	} {
+		var body strings.Builder
+		for _, frame := range stream.frames {
+			body.WriteString("data: " + frame + "\n\n")
+		}
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini} {
+			t.Run(stream.name+"/"+string(format), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					RelayFormat:        format,
+					IsStream:           true,
+					ShouldIncludeUsage: true,
+					DisablePing:        true,
+					OriginModelName:    "gemini-2.5-flash",
+					ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+					ClaudeConvertInfo:  &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
+
+				var apiErr *types.NewAPIError
+				if format == types.RelayFormatGemini {
+					_, apiErr = GeminiTextGenerationStreamHandler(c, info, resp)
+				} else {
+					_, apiErr = GeminiChatStreamHandler(c, info, resp)
+				}
+				require.Nil(t, apiErr)
+				got := recorder.Body.String()
+
+				switch format {
+				case types.RelayFormatGemini:
+					assert.Equal(t, body.String(), got)
+				case types.RelayFormatOpenAI:
+					ids := map[string]bool{}
+					var arguments strings.Builder
+					for line := range strings.SplitSeq(got, "\n") {
+						payload, ok := strings.CutPrefix(line, "data: ")
+						if !ok || payload == "[DONE]" {
+							continue
+						}
+						var chunk dto.ChatCompletionsStreamResponse
+						require.NoError(t, common.UnmarshalJsonStr(payload, &chunk), payload)
+						for _, choice := range chunk.Choices {
+							for _, tool := range choice.Delta.ToolCalls {
+								if tool.ID != "" {
+									ids[tool.ID] = true
+								}
+								if tool.Function.Name != "" {
+									assert.Equal(t, "emit_answer", tool.Function.Name)
+								}
+								arguments.WriteString(tool.Function.Arguments)
+							}
+						}
+					}
+					assert.Len(t, ids, 1, got)
+					assert.JSONEq(t, `{"content":"Hello, world"}`, arguments.String())
+					assert.Contains(t, got, `"finish_reason":"tool_calls"`)
+				case types.RelayFormatClaude:
+					assert.Equal(t, 1, strings.Count(got, `"type":"tool_use"`), got)
+					var input strings.Builder
+					for line := range strings.SplitSeq(got, "\n") {
+						payload, ok := strings.CutPrefix(line, "data: ")
+						if !ok {
+							continue
+						}
+						var event dto.ClaudeResponse
+						require.NoError(t, common.UnmarshalJsonStr(payload, &event), payload)
+						if event.Type == "content_block_delta" && event.Delta != nil && event.Delta.PartialJson != nil {
+							input.WriteString(*event.Delta.PartialJson)
+						}
+					}
+					assert.JSONEq(t, `{"content":"Hello, world"}`, input.String())
+					assert.Contains(t, got, `"stop_reason":"tool_use"`)
+				}
+			})
+		}
 	}
 }

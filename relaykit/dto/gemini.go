@@ -571,7 +571,9 @@ func (r *GeminiChatResponse) UnmarshalJSON(data []byte) error {
 		PromptFeedback *GeminiChatPromptFeedback `json:"promptFeedback,omitempty"`
 		UsageMetadata  *GeminiUsageMetadata      `json:"usageMetadata"`
 	}
-	if err := kitutil.Unmarshal(data, &aux); err != nil {
+	// Counts written as 8.0 or "8" and finishReason numbers are read on a
+	// second try (whole_counts.go).
+	if err := unmarshalRewriting(data, &aux, rewriteGeminiNumbers); err != nil {
 		return err
 	}
 	r.Candidates = aux.Candidates

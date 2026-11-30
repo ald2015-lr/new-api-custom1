@@ -14,8 +14,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
-	"github.com/samber/lo"
-
 	"github.com/gin-gonic/gin"
 )
 
@@ -42,8 +40,14 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 		return err
 	}
 
-	if streamResponse.Usage != nil {
-		info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
+	// The last chunk never comes here: HandleFinalResponse converts it and
+	// closes the message with the final usage. Usage seen on an earlier chunk
+	// must not close the message here, so the converter only sees this chunk's
+	// usage, and a chunk without choices (an upstream keepalive, a usage- or
+	// metadata-only frame) is converted as an empty delta.
+	info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
+	if len(streamResponse.Choices) == 0 {
+		streamResponse.Choices = []dto.ChatCompletionsStreamResponseChoice{{}}
 	}
 	result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 	if err != nil {
@@ -138,7 +142,13 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 }
 
 func processTokenData(info *relaycommon.RelayInfo, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
-	switch info.RelayMode {
+	relayMode := info.RelayMode
+	// Claude and Gemini clients are answered from a chat completions upstream
+	// here; their text bills the output when the upstream sends no usage.
+	if info.RelayFormat == types.RelayFormatClaude || info.RelayFormat == types.RelayFormatGemini {
+		relayMode = relayconstant.RelayModeChatCompletions
+	}
+	switch relayMode {
 	case relayconstant.RelayModeChatCompletions:
 		var streamResponse dto.ChatCompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
@@ -181,9 +191,10 @@ func handleLastResponse(lastStreamData string, responseId *string, createAt *int
 		*containStreamUsage = true
 		*usage = dto.MergeUsageNonZero(*usage, lastStreamResponse.Usage)
 		if !info.ShouldIncludeUsage {
-			*shouldSendLastResp = lo.SomeBy(lastStreamResponse.Choices, func(choice dto.ChatCompletionsStreamResponseChoice) bool {
-				return choice.Delta.GetContentString() != "" || choice.Delta.GetReasoningContent() != ""
-			})
+			// Only a usage-only chunk is left out. A chunk with choices can
+			// carry the last tool call arguments or the finish_reason, and is
+			// sent without its usage.
+			*shouldSendLastResp = len(lastStreamResponse.Choices) > 0
 		}
 	}
 
@@ -236,6 +247,27 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		}
 		if helper.ReportStreamInterruption(c, info) {
 			return
+		}
+		// The last chunk closes the message only when it has no choices or
+		// carries the finish_reason. After a chunk with choices (one that
+		// follows the usage chunk, or usage inside an empty delta) the
+		// finished stream still needs its message_delta and message_stop.
+		if !info.ClaudeConvertInfo.Done {
+			state, err := relayconvert.NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatClaude, relayconvert.ResponseStreamOptions{})
+			if err != nil {
+				common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+				return
+			}
+			results, err := service.FinalizeStreamResponse(c, info, state)
+			if err != nil {
+				common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+				return
+			}
+			for _, result := range results {
+				if resp, ok := result.Value.(*dto.ClaudeResponse); ok {
+					_ = helper.ClaudeData(c, *resp)
+				}
+			}
 		}
 		info.ClaudeConvertInfo.Done = true
 

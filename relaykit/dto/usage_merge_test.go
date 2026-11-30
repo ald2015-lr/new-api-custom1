@@ -426,3 +426,72 @@ func TestMergeUsageNonZeroCacheCreationInputTokensReplacesWithoutAdding(t *testi
 	assert.Equal(t, 300, overlaid.InputTokensDetails.CacheCreationTokensTotal())
 	assert.Zero(t, overlaid.PromptTokensDetails.CacheCreationTokensTotal())
 }
+
+// OpenAI-compatible and Claude upstreams behind some proxies write token counts
+// as 8.0 or "8". The chunks, events and responses that carry usage still
+// decode, with integer counts; a fractional count still fails.
+func TestUpstreamUsageAcceptsIntegralTokenCounts(t *testing.T) {
+	t.Parallel()
+
+	var chunk ChatCompletionsStreamResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"w008 "},"finish_reason":"stop"}],`+
+		`"usage":{"prompt_tokens":10,"completion_tokens":8.0,"total_tokens":"18","prompt_tokens_details":{"cached_tokens":2.0},"completion_tokens_details":{"reasoning_tokens":"3"}}}`), &chunk))
+	require.Len(t, chunk.Choices, 1)
+	assert.Equal(t, "w008 ", chunk.Choices[0].Delta.GetContentString())
+	require.NotNil(t, chunk.Usage)
+	assert.Equal(t, 10, chunk.Usage.PromptTokens)
+	assert.Equal(t, 8, chunk.Usage.CompletionTokens)
+	assert.Equal(t, 18, chunk.Usage.TotalTokens)
+	assert.Equal(t, 2, chunk.Usage.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 3, chunk.Usage.CompletionTokenDetails.ReasoningTokens)
+
+	var text OpenAITextResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],`+
+		`"usage":{"prompt_tokens":10.0,"completion_tokens":8,"total_tokens":1.8e1}}`), &text))
+	assert.Equal(t, "hi", text.Choices[0].Message.StringContent())
+	assert.Equal(t, 10, text.PromptTokens)
+	assert.Equal(t, 18, text.TotalTokens)
+
+	var event ResponsesStreamResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"type":"response.completed","response":{"id":"resp_1","status":"completed",`+
+		`"usage":{"input_tokens":10,"output_tokens":8.0,"total_tokens":18.0,"input_tokens_details":{"cached_tokens":"2"}}}}`), &event))
+	require.NotNil(t, event.Response)
+	require.NotNil(t, event.Response.Usage)
+	assert.JSONEq(t, `"completed"`, string(event.Response.Status))
+	assert.Equal(t, 8, event.Response.Usage.OutputTokens)
+	assert.Equal(t, 18, event.Response.Usage.TotalTokens)
+	require.NotNil(t, event.Response.Usage.InputTokensDetails)
+	assert.Equal(t, 2, event.Response.Usage.InputTokensDetails.CachedTokens)
+
+	var delta ClaudeResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},`+
+		`"usage":{"input_tokens":"10","output_tokens":8.0,"cache_creation":{"ephemeral_5m_input_tokens":4.0},"server_tool_use":{"web_search_requests":1.0}}}`), &delta))
+	require.NotNil(t, delta.Usage)
+	assert.Equal(t, 10, delta.Usage.InputTokens)
+	assert.Equal(t, 8, delta.Usage.OutputTokens)
+	assert.Equal(t, 4, delta.Usage.GetCacheCreation5mTokens())
+	require.NotNil(t, delta.Usage.ServerToolUse)
+	assert.Equal(t, 1, delta.Usage.ServerToolUse.WebSearchRequests)
+	require.NotNil(t, delta.Delta)
+	require.NotNil(t, delta.Delta.StopReason)
+	assert.Equal(t, "end_turn", *delta.Delta.StopReason)
+
+	var start ClaudeResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":10.0,"output_tokens":1}}}`), &start))
+	require.NotNil(t, start.Message)
+	require.NotNil(t, start.Message.Usage)
+	assert.Equal(t, 10, start.Message.Usage.InputTokens)
+
+	for _, fractional := range []struct {
+		name string
+		data string
+		into any
+	}{
+		{"chunk", `{"choices":[],"usage":{"completion_tokens":8.5}}`, &ChatCompletionsStreamResponse{}},
+		{"text response", `{"choices":[],"usage":{"completion_tokens":"8.5"}}`, &OpenAITextResponse{}},
+		{"responses event", `{"type":"response.completed","response":{"usage":{"output_tokens":8.5}}}`, &ResponsesStreamResponse{}},
+		{"claude event", `{"type":"message_delta","usage":{"output_tokens":8.5}}`, &ClaudeResponse{}},
+	} {
+		assert.Error(t, kitutil.Unmarshal([]byte(fractional.data), fractional.into), fractional.name)
+	}
+}

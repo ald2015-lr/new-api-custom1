@@ -510,6 +510,22 @@ func (s *GeminiToChatStreamState) Usage() *dto.Usage {
 	return s.latestUsage
 }
 
+// GeminiPartialFunctionCalls reassembles function calls whose arguments Gemini
+// streams in pieces (partialArgs, willContinue) for a caller that converts each
+// frame on its own with StreamResponseGeminiChat2OpenAI: the pieces are held
+// back until the call is complete, then the frame carries the whole call. The
+// zero value is ready to use; use one per response.
+type GeminiPartialFunctionCalls struct {
+	state GeminiToChatStreamState
+}
+
+func (p *GeminiPartialFunctionCalls) Prepare(response *dto.GeminiChatResponse) (*dto.GeminiChatResponse, error) {
+	if p.state.partialToolByCandidate == nil {
+		p.state.partialToolByCandidate = make(map[int64]*geminiPartialToolCall)
+	}
+	return p.state.preparePartialFunctionCalls(response)
+}
+
 func (s *GeminiToChatStreamState) preparePartialFunctionCalls(response *dto.GeminiChatResponse) (*dto.GeminiChatResponse, error) {
 	prepared := *response
 	prepared.Candidates = append([]dto.GeminiChatCandidate(nil), response.Candidates...)
@@ -518,7 +534,9 @@ func (s *GeminiToChatStreamState) preparePartialFunctionCalls(response *dto.Gemi
 		parts := make([]dto.GeminiPart, 0, len(candidate.Content.Parts))
 		for _, part := range candidate.Content.Parts {
 			call := part.FunctionCall
-			if call == nil || (s.partialToolByCandidate[candidate.Index] == nil && call.WillContinue == nil && len(call.PartialArgs) == 0) {
+			// A call that comes whole (no pieces before it, none in it, not
+			// continued) keeps its args, also when it says willContinue false.
+			if call == nil || (s.partialToolByCandidate[candidate.Index] == nil && (call.WillContinue == nil || !*call.WillContinue) && len(call.PartialArgs) == 0) {
 				parts = append(parts, part)
 				continue
 			}

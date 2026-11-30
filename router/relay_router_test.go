@@ -5306,3 +5306,91 @@ export function ingress(ctx, req) {
 		})
 	}
 }
+
+// A Gemini answer without candidates fails its attempt, and the relay retries
+// the request on the next channel. The reject reason noted for that answer
+// belongs to the failed attempt; the next channel's consume log row showed it
+// as its own.
+func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	logConsume, batchUpdate := common.LogConsumeEnabled, common.BatchUpdateEnabled
+	errorLog, retryTimes := constant.ErrorLogEnabled, common.RetryTimes
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	savedOptions := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		savedOptions[key] = value
+		return nil
+	}))
+	t.Cleanup(func() {
+		// Refunds finish on gopool workers.
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled = logConsume, batchUpdate
+		constant.ErrorLogEnabled, common.RetryTimes = errorLog, retryTimes
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled = true, false
+	constant.ErrorLogEnabled, common.RetryTimes = true, 1
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gemini-retry":0.01}`))
+
+	answering := func(body string) string {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(upstream.Close)
+		return upstream.URL
+	}
+	user := model.User{Id: 6700000 + int(relayRouterTestUsers.Add(1)), Username: "gec-user", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "gectestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	var empty, served model.Channel
+	for _, upstream := range []struct {
+		channel  *model.Channel
+		name     string
+		baseURL  string
+		priority int64
+	}{
+		{&empty, "gec-empty", answering(`{"candidates":[],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`), 10},
+		{&served, "gec-served", answering(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}`), 0},
+	} {
+		autoBan := 0
+		*upstream.channel = model.Channel{Name: upstream.name, Key: "AIzaSy-" + upstream.name, Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeGemini, Group: "default", Models: "gemini-retry", BaseURL: &upstream.baseURL, Priority: &upstream.priority, AutoBan: &autoBan}
+		require.NoError(t, model.DB.Create(upstream.channel).Error)
+		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: upstream.channel.Id, Model: "gemini-retry", Group: "default", Enabled: true, Priority: &upstream.priority}).Error)
+	}
+
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetRelayRouter(engine)
+	for _, tc := range []struct{ name, path, body string }{
+		{"chat", "/v1/chat/completions", `{"model":"gemini-retry","messages":[{"role":"user","content":"hi"}]}`},
+		{"claude", "/v1/messages", `{"model":"gemini-retry","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer gectestkey")
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Body.String(), "hello")
+
+			var rows []model.Log
+			require.NoError(t, model.LOG_DB.Where("request_id = ?", recorder.Header().Get(common.RequestIdKey)).Order("id").Find(&rows).Error)
+			require.Len(t, rows, 2)
+			assert.Equal(t, model.LogTypeError, rows[0].Type)
+			assert.Equal(t, empty.Id, rows[0].ChannelId)
+			assert.Equal(t, model.LogTypeConsume, rows[1].Type)
+			assert.Equal(t, served.Id, rows[1].ChannelId)
+			other, err := common.StrToMap(rows[1].Other)
+			require.NoError(t, err)
+			adminInfo, ok := other["admin_info"].(map[string]any)
+			require.True(t, ok)
+			assert.NotContains(t, adminInfo, "reject_reason", "the next channel answered with candidates")
+		})
+	}
+}

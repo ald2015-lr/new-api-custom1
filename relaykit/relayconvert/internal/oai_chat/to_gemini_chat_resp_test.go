@@ -107,6 +107,75 @@ func TestStreamResponseOpenAI2GeminiMapsToolCallFinishReasonAndUsage(t *testing.
 	assert.Equal(t, map[string]any{"q": "x"}, resp.Candidates[0].Content.Parts[0].FunctionCall.Arguments)
 }
 
+// Some OpenAI-compatible upstreams send finish_reason before their last text:
+// on the role chunk, or "stop" on every chunk. Such a finish is provisional: a
+// Gemini client still gets all of the text, and the last finish reason the
+// upstream sent comes after the last text.
+func TestChatToGeminiStreamStateKeepsTextAfterAnEarlyFinishReason(t *testing.T) {
+	chunk := func(text string, finishReason string) *dto.ChatCompletionsStreamResponse {
+		choice := dto.ChatCompletionsStreamResponseChoice{}
+		choice.Delta.SetContentString(text)
+		if finishReason != "" {
+			choice.FinishReason = geminiRespPtr(finishReason)
+		}
+		return &dto.ChatCompletionsStreamResponse{Choices: []dto.ChatCompletionsStreamResponseChoice{choice}}
+	}
+	usageChunk := func() *dto.ChatCompletionsStreamResponse {
+		return &dto.ChatCompletionsStreamResponse{
+			Choices: []dto.ChatCompletionsStreamResponseChoice{},
+			Usage:   &dto.Usage{PromptTokens: 5, CompletionTokens: 3, TotalTokens: 8},
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		chunks     []*dto.ChatCompletionsStreamResponse
+		wantFinish string
+	}{
+		{"finish on the role chunk", []*dto.ChatCompletionsStreamResponse{chunk("", "stop"), chunk("w1 ", ""), chunk("w2 ", ""), chunk("w3 ", ""), usageChunk()}, "STOP"},
+		{"finish on every chunk", []*dto.ChatCompletionsStreamResponse{chunk("w1 ", "stop"), chunk("w2 ", "stop"), chunk("w3 ", "stop"), usageChunk()}, "STOP"},
+		{"text after a finish, then a finish", []*dto.ChatCompletionsStreamResponse{chunk("w1 ", "stop"), chunk("w2 ", ""), chunk("w3 ", "stop"), usageChunk()}, "STOP"},
+		{"the last finish reason wins", []*dto.ChatCompletionsStreamResponse{chunk("w1 ", "stop"), chunk("w2 ", ""), chunk("w3 ", "length"), usageChunk()}, "MAX_TOKENS"},
+		{"no finish after the text keeps the earlier one", []*dto.ChatCompletionsStreamResponse{chunk("w1 ", "length"), chunk("w2 ", ""), chunk("w3 ", ""), usageChunk()}, "MAX_TOKENS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := NewChatToGeminiStreamState()
+			var frames []*dto.GeminiChatResponse
+			for _, c := range tc.chunks {
+				converted, err := state.ConvertChunk(c, &convmeta.Values{})
+				require.NoError(t, err)
+				frames = append(frames, converted...)
+			}
+			final, err := state.Finalize(&convmeta.Values{})
+			require.NoError(t, err)
+			frames = append(frames, final...)
+			require.NotEmpty(t, frames)
+
+			var text string
+			lastText, lastFinish := -1, -1
+			finishReason := ""
+			for i, frame := range frames {
+				for _, candidate := range frame.Candidates {
+					for _, part := range candidate.Content.Parts {
+						if part.Text != "" {
+							text += part.Text
+							lastText = i
+						}
+					}
+					if candidate.FinishReason != nil {
+						lastFinish = i
+						finishReason = *candidate.FinishReason
+					}
+				}
+			}
+			assert.Equal(t, "w1 w2 w3 ", text)
+			assert.Equal(t, tc.wantFinish, finishReason)
+			assert.GreaterOrEqual(t, lastFinish, lastText, "the stream must not end with text after its finish reason")
+			assert.Equal(t, 8, frames[len(frames)-1].UsageMetadata.TotalTokenCount)
+		})
+	}
+}
+
 func geminiRespPtr[T any](value T) *T {
 	return &value
 }

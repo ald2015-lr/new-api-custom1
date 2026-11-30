@@ -17,6 +17,7 @@ type ClaudeToChatStreamState = claudemessages.ClaudeToChatStreamState
 type ChatToResponsesStreamEvent = oaichat.ChatToResponsesStreamEvent
 type ChatToResponsesStreamState = oaichat.ChatToResponsesStreamState
 type ResponsesToChatStreamState = oairesponses.ResponsesToChatStreamState
+type GeminiPartialFunctionCalls = geminichat.GeminiPartialFunctionCalls
 type ResponsesBufferedAccumulator = oairesponses.ResponsesBufferedAccumulator
 
 // ClaudeHostedStreamBridge owns Anthropic server-tool input deltas while a
