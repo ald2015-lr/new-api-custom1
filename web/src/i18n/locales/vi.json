@@ -4771,6 +4771,7 @@
     "Nodes": "Các nút",
     "Nodes reporting from this deployment and their latest heartbeat.": "Các node đang báo cáo từ bản triển khai này và nhịp tim mới nhất của chúng.",
     "Non-stream": "Không phát trực tuyến",
+    "Non-text prompt": "Lời nhắc không phải văn bản",
     "Non-zero invitation rewards require compliance confirmation in Payment Gateway settings.": "Phần thưởng mời khác 0 yêu cầu xác nhận tuân thủ trong cài đặt Cổng thanh toán.",
     "None": "Không có",
     "None added yet": "Chưa thêm mục nào",

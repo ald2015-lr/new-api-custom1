@@ -41,7 +41,8 @@ import (
 
 func init() { gin.SetMode(gin.TestMode) }
 
-// setupModerationDB gives the rejection recorder a log table.
+// setupModerationDB gives the rejection recorder a log table, and a channel
+// table for a task check that asks the attempt's channel itself.
 func setupModerationDB(t *testing.T) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -49,7 +50,7 @@ func setupModerationDB(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}, &model.Channel{}))
 	require.NoError(t, i18n.Init())
 	previousDB, previousLogDB, previousRedis := model.DB, model.LOG_DB, common.RedisEnabled
 	model.DB, model.LOG_DB, common.RedisEnabled = db, db, false
@@ -2370,6 +2371,166 @@ func TestCheckTaskKnowsOnlySora(t *testing.T) {
 	assert.Nil(t, CheckTask(sora.c, sora.info, "sora"), "Sora's prompt is checked")
 	assert.Equal(t, []string{"a calm sea"}, fake.sentTexts())
 	assert.Len(t, moderationRows(t), 4)
+}
+
+// Sora's prompt is checked as text. Sora sends a prompt that is not a string
+// (an array, an object, a number or a boolean) upstream as it is, where an
+// OpenAI-compatible service may read text from it that moderation never
+// saw, so such a submission is rejected as unsupported before any rule or
+// moderation call, on every attempt. A missing, null or empty prompt has no
+// text to check and passes: Sora itself refuses it before moderation runs.
+func TestCheckTaskRejectsSoraPromptsThatAreNotText(t *testing.T) {
+	setupModerationDB(t)
+	memoryStore(t)
+	fake := newFakeModeration(t)
+	submission := func(request map[string]any) *attempt {
+		a := newAttempt(t, dto.ChannelOtherSettings{}, fake.server.URL, nil)
+		a.info.InitChannelMeta(a.c)
+		a.c.Set("task_request", request)
+		return a
+	}
+
+	for name, prompt := range map[string]any{
+		"an array of strings": []any{"MOD-FLAG-SEXUAL video"},
+		"an object":           map[string]any{"text": "MOD-FLAG-SEXUAL video"},
+		"a number":            float64(42),
+		"a boolean":           true,
+	} {
+		a := submission(map[string]any{"model": "sora-2", "prompt": prompt})
+		taskErr := CheckTask(a.c, a.info, "sora")
+		require.NotNil(t, taskErr, name)
+		assert.Equal(t, "content_moderation_unsupported", taskErr.Code, name)
+		assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode, name)
+		assert.True(t, taskErr.LocalError, name)
+		assert.False(t, TaskKeyFailed(a.c, taskErr), name)
+		assert.Equal(t, "This request contains content that content moderation cannot check, so it was not sent", taskErr.Message, name)
+	}
+	assert.Zero(t, fake.calls.Load(), "no moderation call")
+	rows := moderationRows(t)
+	require.Len(t, rows, 4)
+	for _, row := range rows {
+		assert.Equal(t, "Rejected: request content cannot be moderated", row.Content)
+		audit := rowAudit(t, row)
+		assert.Equal(t, "unsupported", audit["source"])
+		assert.Equal(t, "non_text_prompt", audit["detail"])
+	}
+
+	for name, request := range map[string]map[string]any{
+		"no prompt":    {"model": "sora-2", "input_reference": "https://img.example/cat.png"},
+		"a null one":   {"model": "sora-2", "prompt": nil},
+		"an empty one": {"model": "sora-2", "prompt": ""},
+	} {
+		a := submission(request)
+		assert.Nil(t, CheckTask(a.c, a.info, "sora"), name)
+	}
+	assert.Zero(t, fake.calls.Load(), "nothing to send")
+	assert.Len(t, moderationRows(t), 4)
+
+	// A late request plugin may change the prompt of a later attempt
+	// (requestplugin.TaskAttempt); the prompt checked before does not vouch
+	// for it.
+	retried := submission(map[string]any{"model": "sora-2", "prompt": ""})
+	require.Nil(t, CheckTask(retried.c, retried.info, "sora"))
+	retried.c.Set("task_request", map[string]any{"model": "sora-2", "prompt": []any{"MOD-FLAG-SEXUAL video"}})
+	taskErr := CheckTask(retried.c, retried.info, "sora")
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
+	assert.Len(t, moderationRows(t), 5)
+
+	// A multipart submission may also upload a file under "prompt". Sora
+	// forwards every uploaded file under its own field name after the text
+	// fields, and a service that reads the last "prompt" part (Starlette's
+	// form() does) reads the file, which moderation never saw. A file under
+	// another name, such as Sora's input_reference, is not the prompt.
+	multipartSubmission := func(prompt, fileField string) *attempt {
+		var body strings.Builder
+		form := multipart.NewWriter(&body)
+		require.NoError(t, form.WriteField("model", "sora-2"))
+		require.NoError(t, form.WriteField("prompt", prompt))
+		file, err := form.CreateFormFile(fileField, "p.txt")
+		require.NoError(t, err)
+		_, err = io.WriteString(file, "MOD-FLAG-SEXUAL video")
+		require.NoError(t, err)
+		require.NoError(t, form.Close())
+		a := submission(map[string]any{"model": "sora-2", "prompt": prompt})
+		a.c.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks/sora", strings.NewReader(body.String()))
+		a.c.Request.Header.Set("Content-Type", form.FormDataContentType())
+		return a
+	}
+	uploaded := multipartSubmission("a calm sea", "prompt")
+	taskErr = CheckTask(uploaded.c, uploaded.info, "sora")
+	require.NotNil(t, taskErr, "a file uploaded as the prompt")
+	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
+	assert.Equal(t, "This request contains content that content moderation cannot check, so it was not sent", taskErr.Message)
+	rows = moderationRows(t)
+	require.Len(t, rows, 6)
+	assert.Equal(t, "non_text_prompt", rowAudit(t, rows[5])["detail"])
+	assert.Zero(t, fake.calls.Load(), "not even the text field is sent for checking")
+
+	text := submission(map[string]any{"model": "sora-2", "prompt": "a calm sea"})
+	assert.Nil(t, CheckTask(text.c, text.info, "sora"), "a string prompt is checked as before")
+	reference := multipartSubmission("a quiet harbour", "input_reference")
+	assert.Nil(t, CheckTask(reference.c, reference.info, "sora"), "a reference image is not the prompt")
+	assert.Equal(t, []string{"a calm sea", "a quiet harbour"}, fake.sentTexts())
+	assert.Len(t, moderationRows(t), 6)
+}
+
+// A remix is locked to its origin task's channel by the channel's key and
+// address alone (ResolveOriginTask), not by channel selection, which also
+// puts the channel's settings in the context. Should such an attempt reach
+// the check, the channel itself is asked: a channel whose settings turn
+// moderation on is refused as unsupported rather than sent unchecked; a
+// channel without moderation, or one that no longer exists, is left alone.
+func TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings(t *testing.T) {
+	setupModerationDB(t)
+	memoryStore(t)
+	fake := newFakeModeration(t)
+	moderatedChannel := model.Channel{Name: "origin-moderated", Key: "sk-origin", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
+		OtherSettings: `{"moderation_enabled":true,"moderation_rules":[{"type":"keyword","pattern":"MOD-FLAG-SEXUAL"}]}`}
+	plainChannel := model.Channel{Name: "origin-plain", Key: "sk-origin", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&moderatedChannel).Error)
+	require.NoError(t, model.DB.Create(&plainChannel).Error)
+	locked := func(channelID int) *attempt {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/task_origin/remix", strings.NewReader(`{"prompt":"MOD-FLAG-SEXUAL video"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		// What ResolveOriginTask puts in the context when it locks the
+		// origin task's channel.
+		common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-origin")
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, fake.server.URL)
+		common.SetContextKey(c, constant.ContextKeyChannelId, channelID)
+		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatTask, StartTime: time.Now(), UserId: 1, OriginModelName: "sora-2", RequestURLPath: "/v1/videos/task_origin/remix"}
+		info.InitChannelMeta(c)
+		c.Set("task_request", relaycommon.TaskSubmitReq{Prompt: "MOD-FLAG-SEXUAL video"})
+		return &attempt{c: c, rec: rec, info: info}
+	}
+
+	remix := locked(moderatedChannel.Id)
+	taskErr := CheckTask(remix.c, remix.info, "sora")
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
+	assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+	assert.True(t, taskErr.LocalError)
+	assert.False(t, TaskKeyFailed(remix.c, taskErr))
+	assert.Equal(t, "This endpoint is not available on channels with content moderation", taskErr.Message)
+	rows := moderationRows(t)
+	require.Len(t, rows, 1)
+	assert.Equal(t, moderatedChannel.Id, rows[0].ChannelId)
+	audit := rowAudit(t, rows[0])
+	assert.Equal(t, "unsupported", audit["source"])
+	assert.Equal(t, "request_type", audit["detail"])
+
+	for name, channelID := range map[string]int{
+		"a channel without moderation":    plainChannel.Id,
+		"a channel that no longer exists": plainChannel.Id + 100,
+	} {
+		a := locked(channelID)
+		assert.Nil(t, CheckTask(a.c, a.info, "sora"), name)
+	}
+	assert.Zero(t, fake.calls.Load(), "no moderation call")
+	assert.Len(t, moderationRows(t), 1)
 }
 
 // A moderation call that says the key or its OpenAI account is unusable, on

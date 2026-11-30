@@ -107,7 +107,11 @@ export type TaskPluginOption = {
   icon?: string
   hasIcon?: boolean
   baseUrl?: string
-  models: string[]
+  /**
+   * The models the plugin declares. A provider plugin need not declare any;
+   * servers before the fix sent null for it.
+   */
+  models?: string[] | null
   channelTypes?: number[] | null
   upstreams?: string[] | null
   /** The plugin can submit tasks. */

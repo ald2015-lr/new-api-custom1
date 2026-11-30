@@ -985,7 +985,7 @@ export function ChannelMutateDrawer({
         if (!isEditing && !providerTarget && !form.getValues('name').trim()) {
           form.setValue('name', plugin.name)
         }
-        if (plugin.models.length) {
+        if (plugin.models?.length) {
           form.setValue('models', formatModelsArray(plugin.models), {
             shouldDirty: true,
           })
@@ -1144,7 +1144,7 @@ export function ChannelMutateDrawer({
     const allModels = new Set([
       ...allModelsList,
       ...currentModelsArray,
-      ...pluginExtensions.flatMap((plugin) => plugin.models),
+      ...pluginExtensions.flatMap((plugin) => plugin.models ?? []),
     ])
     return [...allModels].map((model) => {
       const target = targetBySource.get(model)
@@ -1536,7 +1536,7 @@ export function ChannelMutateDrawer({
         new Set(
           plugins
             .filter((plugin) => bound.includes(plugin.key))
-            .flatMap((plugin) => plugin.models)
+            .flatMap((plugin) => plugin.models ?? [])
         )
       const previous = form.getValues('task_extend_plugin_keys') ?? []
       const added = declaredBy(keys.filter((key) => !previous.includes(key)))
@@ -3707,7 +3707,7 @@ export function ChannelMutateDrawer({
                       disabled={
                         currentModelsArray.length === 0 &&
                         !pluginExtensions.some(
-                          (plugin) => plugin.models.length > 0
+                          (plugin) => (plugin.models ?? []).length > 0
                         )
                       }
                     >
