@@ -11,10 +11,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -291,6 +293,35 @@ func TestOaiStreamHandlerEstimatesOutputForClaudeAndGeminiClients(t *testing.T) 
 			usage := run(tc.format, tc.mode)
 			assert.Equal(t, chat.CompletionTokens, usage.CompletionTokens)
 			assert.Equal(t, 7, usage.PromptTokens)
+		})
+	}
+}
+
+// A non-stream answer without upstream usage is billed from local counts, as
+// a stream is, but its log row named the upstream as the source.
+func TestOpenaiHandlerLogsEstimatedUsageAsLocal(t *testing.T) {
+	const answer = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]`
+	for _, tc := range []struct {
+		name  string
+		body  string
+		local bool
+	}{
+		{name: "no usage", body: answer + "}", local: true},
+		{name: "upstream usage", body: answer + `,"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, resp, info := newResponsesChatTestContext(t, tc.body, false)
+			info.SetEstimatePromptTokens(3)
+
+			usage, apiErr := OpenaiHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 3, usage.PromptTokens)
+			assert.Positive(t, usage.CompletionTokens)
+
+			other := model.NewLogOther()
+			service.AppendRelayLogAdminInfo(c, info, other)
+			adminInfo, _ := other.Snapshot()["admin_info"].(map[string]any)
+			assert.Equal(t, tc.local, adminInfo["local_count_tokens"] == true)
 		})
 	}
 }
