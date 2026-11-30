@@ -1332,3 +1332,50 @@ func TestGeminiStreamHandlersKeepAFrameWithLooseCountsAndFinishNumber(t *testing
 		})
 	}
 }
+
+// A non-stream Gemini answer without candidates used to be written to the
+// client as an error while the handler reported success, so the request was
+// logged and billed as a consume with the answer's usage. The error now goes
+// back to the relay like any other upstream failure: nothing is written here,
+// no usage is returned, and the relay's error path logs, refunds and decides on
+// a retry.
+func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name         string
+		body         string
+		wantCode     types.ErrorCode
+		wantStatus   int
+		wantReason   string
+		wantRejected bool
+	}{
+		{"empty candidates", `{"candidates":[],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`,
+			types.ErrorCodeEmptyResponse, http.StatusInternalServerError, "gemini_empty_candidates", false},
+		{"blocked prompt", `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}`,
+			types.ErrorCodePromptBlocked, http.StatusBadRequest, "gemini_block_reason=PROHIBITED_CONTENT", true},
+	} {
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
+			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					RelayFormat:     format,
+					OriginModelName: "gemini-2.5-flash",
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(10)
+
+				usage, apiErr := GeminiChatHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))})
+				require.NotNil(t, apiErr)
+				assert.Equal(t, tc.wantCode, apiErr.GetErrorCode())
+				assert.Equal(t, tc.wantStatus, apiErr.StatusCode)
+				assert.Nil(t, usage)
+				assert.False(t, c.Writer.Written(), "the relay writes the error, so a retry is still possible")
+				assert.Empty(t, recorder.Body.String())
+				assert.Equal(t, tc.wantReason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+				assert.Equal(t, tc.wantRejected, info.PerformanceBusinessRejection)
+			})
+		}
+	}
+}
