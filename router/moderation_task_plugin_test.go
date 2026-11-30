@@ -82,6 +82,17 @@ func TestModeratedOpenAIChannelRejectsOtherTaskPlugins(t *testing.T) {
 		}
 		return matched
 	}
+	submissions := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		count := 0
+		for _, c := range calls {
+			if c.path != "/v1/moderations" {
+				count++
+			}
+		}
+		return count
+	}
 
 	// A community task plugin for OpenAI-type channels whose vendor body
 	// carries the user's text in "text". Before rc.52 its registration
@@ -126,7 +137,7 @@ export const protocols = {openai_video: {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"mod-other-video-1":0.01,"mod-other-video-2":0.01,"sora-2":0.01}`))
 
 	engine := gin.New()
-	engine.Use(middleware.RequestId())
+	engine.Use(middleware.PanicRecover(), middleware.RequestId())
 	SetRelayRouter(engine)
 	SetVideoRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
@@ -271,5 +282,27 @@ export const protocols = {openai_video: {
 		submitted := callsTo("/v1/videos")
 		require.Len(t, submitted, 1)
 		assert.Equal(t, "Bearer sk-other-moderated", submitted[0].authorization)
+	})
+
+	// A remix runs on its origin task's channel, which the route locks
+	// without selecting it (ResolveOriginTask). On rc.52 a remix of an
+	// existing task fails before anything is sent; whatever repairs it must
+	// not send the remix prompt to the moderated channel unchecked, and
+	// moderation refuses a moderated channel whose settings the attempt does
+	// not carry.
+	t.Run("a remix never sends its prompt to the moderated channel unchecked", func(t *testing.T) {
+		recorder := post("/v1/videos", `{"model":"sora-2","prompt":"a lighthouse at night","seconds":"4","size":"720x1280"}`)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var origin model.Task
+		require.NoError(t, model.DB.Where("user_id = ?", user.Id).Order("id desc").First(&origin).Error)
+		submittedBefore := submissions()
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+		quotaBefore, tasksBefore := quota(), countTasks()
+
+		recorder = post("/v1/videos/"+origin.TaskID+"/remix", `{"prompt":"Forbidden-Word-X harbour"}`)
+		assert.GreaterOrEqual(t, recorder.Code, http.StatusBadRequest, recorder.Body.String())
+		assert.Equal(t, submittedBefore, submissions(), "nothing but a moderation call went upstream")
+		assert.Equal(t, tasksBefore, countTasks(), "no task row")
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 && quota() == quotaBefore }, 5*time.Second, 10*time.Millisecond, "nothing charged")
 	})
 }

@@ -165,8 +165,22 @@ const soraTaskPlugin = "sora"
 // which Sora sends upstream as it is, or a file uploaded as the prompt. info
 // must already hold the attempt's channel.
 func CheckTask(c *gin.Context, info *relaycommon.RelayInfo, plugin string) *taskdto.TaskError {
-	if !moderated(c) || info.ChannelMeta == nil {
+	if info.ChannelMeta == nil || !relaycommon.SupportsOpenAISafetyFeatures(info.ChannelType) {
 		return nil
+	}
+	if !moderated(c) {
+		// Channel selection puts the channel's settings in the context
+		// (middleware.SetupContextForSelectedChannel). ResolveOriginTask
+		// locks a remix to its origin task's channel by key and address
+		// alone, so the channel itself is asked: one with moderation on is
+		// refused, as its rules and limits are not here to check with.
+		channel, err := model.CacheGetChannel(info.ChannelId)
+		if err != nil || !channel.GetOtherSettings().ModerationEnabled {
+			return nil
+		}
+		taskErr := service.TaskErrorFromAPIError(rejectUnsupported(c, info, newAudit(info), time.Now(), relaycommon.ModerationDetailRequestType))
+		taskErr.LocalError = true
+		return taskErr
 	}
 	state := stateOf(c)
 	// An attempt's late request plugins may change the prompt

@@ -41,7 +41,8 @@ import (
 
 func init() { gin.SetMode(gin.TestMode) }
 
-// setupModerationDB gives the rejection recorder a log table.
+// setupModerationDB gives the rejection recorder a log table, and a channel
+// table for a task check that asks the attempt's channel itself.
 func setupModerationDB(t *testing.T) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -49,7 +50,7 @@ func setupModerationDB(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}, &model.Channel{}))
 	require.NoError(t, i18n.Init())
 	previousDB, previousLogDB, previousRedis := model.DB, model.LOG_DB, common.RedisEnabled
 	model.DB, model.LOG_DB, common.RedisEnabled = db, db, false
@@ -2472,6 +2473,64 @@ func TestCheckTaskRejectsSoraPromptsThatAreNotText(t *testing.T) {
 	assert.Nil(t, CheckTask(reference.c, reference.info, "sora"), "a reference image is not the prompt")
 	assert.Equal(t, []string{"a calm sea", "a quiet harbour"}, fake.sentTexts())
 	assert.Len(t, moderationRows(t), 6)
+}
+
+// A remix is locked to its origin task's channel by the channel's key and
+// address alone (ResolveOriginTask), not by channel selection, which also
+// puts the channel's settings in the context. Should such an attempt reach
+// the check, the channel itself is asked: a channel whose settings turn
+// moderation on is refused as unsupported rather than sent unchecked; a
+// channel without moderation, or one that no longer exists, is left alone.
+func TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings(t *testing.T) {
+	setupModerationDB(t)
+	memoryStore(t)
+	fake := newFakeModeration(t)
+	moderatedChannel := model.Channel{Name: "origin-moderated", Key: "sk-origin", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
+		OtherSettings: `{"moderation_enabled":true,"moderation_rules":[{"type":"keyword","pattern":"MOD-FLAG-SEXUAL"}]}`}
+	plainChannel := model.Channel{Name: "origin-plain", Key: "sk-origin", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(&moderatedChannel).Error)
+	require.NoError(t, model.DB.Create(&plainChannel).Error)
+	locked := func(channelID int) *attempt {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/task_origin/remix", strings.NewReader(`{"prompt":"MOD-FLAG-SEXUAL video"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		// What ResolveOriginTask puts in the context when it locks the
+		// origin task's channel.
+		common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-origin")
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, fake.server.URL)
+		common.SetContextKey(c, constant.ContextKeyChannelId, channelID)
+		info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatTask, StartTime: time.Now(), UserId: 1, OriginModelName: "sora-2", RequestURLPath: "/v1/videos/task_origin/remix"}
+		info.InitChannelMeta(c)
+		c.Set("task_request", relaycommon.TaskSubmitReq{Prompt: "MOD-FLAG-SEXUAL video"})
+		return &attempt{c: c, rec: rec, info: info}
+	}
+
+	remix := locked(moderatedChannel.Id)
+	taskErr := CheckTask(remix.c, remix.info, "sora")
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
+	assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+	assert.True(t, taskErr.LocalError)
+	assert.False(t, TaskKeyFailed(remix.c, taskErr))
+	assert.Equal(t, "This endpoint is not available on channels with content moderation", taskErr.Message)
+	rows := moderationRows(t)
+	require.Len(t, rows, 1)
+	assert.Equal(t, moderatedChannel.Id, rows[0].ChannelId)
+	audit := rowAudit(t, rows[0])
+	assert.Equal(t, "unsupported", audit["source"])
+	assert.Equal(t, "request_type", audit["detail"])
+
+	for name, channelID := range map[string]int{
+		"a channel without moderation":    plainChannel.Id,
+		"a channel that no longer exists": plainChannel.Id + 100,
+	} {
+		a := locked(channelID)
+		assert.Nil(t, CheckTask(a.c, a.info, "sora"), name)
+	}
+	assert.Zero(t, fake.calls.Load(), "no moderation call")
+	assert.Len(t, moderationRows(t), 1)
 }
 
 // A moderation call that says the key or its OpenAI account is unusable, on
