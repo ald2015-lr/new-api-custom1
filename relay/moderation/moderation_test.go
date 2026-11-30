@@ -2372,6 +2372,75 @@ func TestCheckTaskKnowsOnlySora(t *testing.T) {
 	assert.Len(t, moderationRows(t), 4)
 }
 
+// Sora's prompt is checked as text. Sora sends a prompt that is not a string
+// (an array, an object, a number or a boolean) upstream as it is, where an
+// OpenAI-compatible service may read text from it that moderation never
+// saw, so such a submission is rejected as unsupported before any rule or
+// moderation call, on every attempt. A missing, null or empty prompt has no
+// text to check and passes: Sora itself refuses it before moderation runs.
+func TestCheckTaskRejectsSoraPromptsThatAreNotText(t *testing.T) {
+	setupModerationDB(t)
+	memoryStore(t)
+	fake := newFakeModeration(t)
+	submission := func(request map[string]any) *attempt {
+		a := newAttempt(t, dto.ChannelOtherSettings{}, fake.server.URL, nil)
+		a.info.InitChannelMeta(a.c)
+		a.c.Set("task_request", request)
+		return a
+	}
+
+	for name, prompt := range map[string]any{
+		"an array of strings": []any{"MOD-FLAG-SEXUAL video"},
+		"an object":           map[string]any{"text": "MOD-FLAG-SEXUAL video"},
+		"a number":            float64(42),
+		"a boolean":           true,
+	} {
+		a := submission(map[string]any{"model": "sora-2", "prompt": prompt})
+		taskErr := CheckTask(a.c, a.info, "sora")
+		require.NotNil(t, taskErr, name)
+		assert.Equal(t, "content_moderation_unsupported", taskErr.Code, name)
+		assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode, name)
+		assert.True(t, taskErr.LocalError, name)
+		assert.False(t, TaskKeyFailed(a.c, taskErr), name)
+		assert.Equal(t, "This request contains content that content moderation cannot check, so it was not sent", taskErr.Message, name)
+	}
+	assert.Zero(t, fake.calls.Load(), "no moderation call")
+	rows := moderationRows(t)
+	require.Len(t, rows, 4)
+	for _, row := range rows {
+		assert.Equal(t, "Rejected: request content cannot be moderated", row.Content)
+		audit := rowAudit(t, row)
+		assert.Equal(t, "unsupported", audit["source"])
+		assert.Equal(t, "non_text_prompt", audit["detail"])
+	}
+
+	for name, request := range map[string]map[string]any{
+		"no prompt":    {"model": "sora-2", "input_reference": "https://img.example/cat.png"},
+		"a null one":   {"model": "sora-2", "prompt": nil},
+		"an empty one": {"model": "sora-2", "prompt": ""},
+	} {
+		a := submission(request)
+		assert.Nil(t, CheckTask(a.c, a.info, "sora"), name)
+	}
+	assert.Zero(t, fake.calls.Load(), "nothing to send")
+	assert.Len(t, moderationRows(t), 4)
+
+	// A late request plugin may change the prompt of a later attempt
+	// (requestplugin.TaskAttempt); the prompt checked before does not vouch
+	// for it.
+	retried := submission(map[string]any{"model": "sora-2", "prompt": ""})
+	require.Nil(t, CheckTask(retried.c, retried.info, "sora"))
+	retried.c.Set("task_request", map[string]any{"model": "sora-2", "prompt": []any{"MOD-FLAG-SEXUAL video"}})
+	taskErr := CheckTask(retried.c, retried.info, "sora")
+	require.NotNil(t, taskErr)
+	assert.Equal(t, "content_moderation_unsupported", taskErr.Code)
+	assert.Len(t, moderationRows(t), 5)
+
+	text := submission(map[string]any{"model": "sora-2", "prompt": "a calm sea"})
+	assert.Nil(t, CheckTask(text.c, text.info, "sora"), "a string prompt is checked as before")
+	assert.Equal(t, []string{"a calm sea"}, fake.sentTexts())
+}
+
 // A moderation call that says the key or its OpenAI account is unusable, on
 // a channel that rejects on failure, is the attempt's channel error: it is
 // retryable, carries the answer's status and masked message, and nothing is

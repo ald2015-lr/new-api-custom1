@@ -161,23 +161,26 @@ const soraTaskPlugin = "sora"
 // For Sora it checks the prompt that ValidateRequestAndSetAction stored as
 // "task_request"; a submission of any other plugin is rejected as
 // unsupported, as Realtime is, because its text cannot be found before it is
-// sent. info must already hold the attempt's channel.
+// sent. So is a Sora prompt that is not a string, which Sora sends upstream
+// as it is. info must already hold the attempt's channel.
 func CheckTask(c *gin.Context, info *relaycommon.RelayInfo, plugin string) *taskdto.TaskError {
 	if !moderated(c) || info.ChannelMeta == nil {
 		return nil
 	}
 	state := stateOf(c)
+	// An attempt's late request plugins may change the prompt
+	// (requestplugin.TaskAttempt), so each attempt checks the prompt it sends.
+	prompt, text := taskPrompt(c)
 	var apiErr *types.NewAPIError
 	switch {
 	case plugin != soraTaskPlugin:
 		apiErr = rejectUnsupported(c, info, newAudit(info), time.Now(), relaycommon.ModerationDetailRequestType)
 	case info.ApiKey == "":
 		return nil // nothing to protect: the upstream call fails anyway
+	case !text:
+		apiErr = rejectUnsupported(c, info, newAudit(info), time.Now(), relaycommon.ModerationDetailNonTextPrompt)
 	default:
-		// An attempt's late request plugins may change the prompt
-		// (requestplugin.TaskAttempt), so each attempt checks the prompt it
-		// sends.
-		if prompt, _ := taskPrompt(c); state.task == nil || prompt != state.taskPrompt {
+		if state.task == nil || prompt != state.taskPrompt {
 			state.task, state.taskPrompt = extractTask(c), prompt
 		}
 		apiErr = check(c, info, state.task, state, newAudit(info), time.Now())
@@ -613,7 +616,8 @@ func rejectUnsupported(c *gin.Context, info *relaycommon.RelayInfo, audit *relay
 func reject(c *gin.Context, info *relaycommon.RelayInfo, audit *relaycommon.ModerationAudit, started time.Time, code types.ErrorCode) *types.NewAPIError {
 	texts := rejectionTexts[code]
 	messageKey, content := texts.message, texts.content
-	inputLevel := audit.Detail == relaycommon.ModerationDetailTokenPrompt || audit.Detail == relaycommon.ModerationDetailAmbiguousKeys
+	inputLevel := audit.Detail == relaycommon.ModerationDetailTokenPrompt || audit.Detail == relaycommon.ModerationDetailAmbiguousKeys ||
+		audit.Detail == relaycommon.ModerationDetailNonTextPrompt
 	if inputLevel {
 		messageKey, content = i18n.MsgModerationUnsupportedInput, "Rejected: request content cannot be moderated"
 	}

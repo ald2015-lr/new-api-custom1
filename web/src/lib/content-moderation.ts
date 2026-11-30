@@ -253,6 +253,7 @@ export const MODERATION_DETAIL_LABELS: Record<string, string> = {
   request_type: 'Request type',
   token_prompt: 'Token-ID prompt',
   ambiguous_keys: 'Ambiguous JSON keys',
+  non_text_prompt: 'Non-text prompt',
 }
 
 /**

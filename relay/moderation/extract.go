@@ -232,12 +232,21 @@ func extractRequest(c *gin.Context, info *relaycommon.RelayInfo, viaResponses, p
 }
 
 // taskPrompt is the prompt of a task submission, as "task_request" holds it.
-func taskPrompt(c *gin.Context) (string, bool) {
+// text is false for a prompt that is there but is not a string (an array, an
+// object, a number or a boolean), whose text cannot be told. A missing or
+// null prompt is empty text: Sora refuses a submission without a prompt
+// before moderation runs.
+func taskPrompt(c *gin.Context) (prompt string, text bool) {
 	value, _ := c.Get("task_request")
 	switch req := value.(type) {
 	case map[string]any:
-		prompt, ok := req["prompt"].(string)
-		return prompt, ok
+		switch prompt := req["prompt"].(type) {
+		case string:
+			return prompt, true
+		case nil:
+			return "", true
+		}
+		return "", false
 	case relaycommon.TaskSubmitReq:
 		return req.Prompt, true
 	case *relaycommon.TaskSubmitReq:
@@ -245,15 +254,14 @@ func taskPrompt(c *gin.Context) (string, bool) {
 			return req.Prompt, true
 		}
 	}
-	return "", false
+	return "", true
 }
 
 // extractTask reads the prompt of a task submission.
 func extractTask(c *gin.Context) *extraction {
 	e := &extractor{ex: &extraction{}}
-	if prompt, ok := taskPrompt(c); ok {
-		e.add(roleUser, prompt)
-	}
+	prompt, _ := taskPrompt(c)
+	e.add(roleUser, prompt)
 	return e.ex
 }
 

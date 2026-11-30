@@ -130,13 +130,19 @@ export const protocols = {openai_video: {
 	SetVideoRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
 	SetTaskRouter(engine)
-	post := func(path, body string) *httptest.ResponseRecorder {
+	postAs := func(path, contentType, body string) *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Content-Type", contentType)
 		request.Header.Set("Authorization", "Bearer modothertaskkey")
 		engine.ServeHTTP(recorder, request)
 		return recorder
+	}
+	post := func(path, body string) *httptest.ResponseRecorder { return postAs(path, "application/json", body) }
+	requestRows := func(recorder *httptest.ResponseRecorder) []*model.Log {
+		var rows []*model.Log
+		require.NoError(t, model.LOG_DB.Where("request_id = ?", recorder.Header().Get(common.RequestIdKey)).Find(&rows).Error)
+		return rows
 	}
 	quota := func() int {
 		value, err := model.GetUserQuota(user.Id, true)
@@ -162,8 +168,7 @@ export const protocols = {openai_video: {
 			assert.Empty(t, callsTo("/other/submit"), "nothing was submitted, on any channel")
 			assert.Empty(t, callsTo("/v1/moderations"))
 
-			var rows []*model.Log
-			require.NoError(t, model.LOG_DB.Where("request_id = ?", recorder.Header().Get(common.RequestIdKey)).Find(&rows).Error)
+			rows := requestRows(recorder)
 			require.Len(t, rows, 1, "one moderation row, no consume or error row")
 			assert.Equal(t, model.LogTypeModeration, rows[0].Type)
 			other, err := common.StrToMap(rows[0].Other)
@@ -184,6 +189,56 @@ export const protocols = {openai_video: {
 		require.Len(t, submitted, 1)
 		assert.Equal(t, "Bearer sk-other-plain", submitted[0].authorization)
 		assert.Contains(t, submitted[0].body, "a calm sea")
+	})
+
+	// Sora's prompt is checked as text. Sora sends a prompt that is not a
+	// string upstream as it is, where an OpenAI-compatible service may read
+	// text from it, so the moderated channel rejects such a submission as
+	// unsupported, on Sora's own route and on the host protocol, before
+	// anything is priced or sent and without a retry on the channel behind.
+	t.Run("a Sora prompt that is not text", func(t *testing.T) {
+		quotaBefore, tasksBefore := quota(), countTasks()
+		for _, tc := range []struct{ name, path, contentType, body string }{
+			{"an array on the host protocol", "/v1/videos", "application/json", `{"model":"sora-2","prompt":["Forbidden-Word-X harbour"],"seconds":"4","size":"720x1280"}`},
+			{"an object on the host protocol", "/v1/videos", "application/json", `{"model":"sora-2","prompt":{"text":"Forbidden-Word-X harbour"}}`},
+			{"a number on Sora's route", "/v1/tasks/sora", "application/json", `{"model":"sora-2","prompt":42}`},
+			{"a repeated form field on Sora's route", "/v1/tasks/sora", "application/x-www-form-urlencoded", "model=sora-2&prompt=a+calm+sea&prompt=Forbidden-Word-X+harbour"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := postAs(tc.path, tc.contentType, tc.body)
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), "content_moderation_unsupported")
+				rows := requestRows(recorder)
+				require.Len(t, rows, 1, "one moderation row, no consume or error row")
+				assert.Equal(t, model.LogTypeModeration, rows[0].Type)
+				other, err := common.StrToMap(rows[0].Other)
+				require.NoError(t, err)
+				adminInfo, _ := other["admin_info"].(map[string]any)
+				audit, _ := adminInfo["moderation"].(map[string]any)
+				assert.Equal(t, "unsupported", audit["source"], other)
+				assert.Equal(t, "non_text_prompt", audit["detail"], other)
+			})
+		}
+		assert.Empty(t, callsTo("/v1/videos"), "nothing was submitted, on any channel")
+		assert.Empty(t, callsTo("/v1/moderations"), "no moderation call")
+		assert.Equal(t, tasksBefore, countTasks(), "no task row")
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 && quota() == quotaBefore }, 5*time.Second, 10*time.Millisecond, "nothing charged")
+	})
+
+	// A missing or empty prompt has no text to check: Sora refuses the
+	// submission itself, before moderation runs, so nothing is sent and no
+	// moderation row is written.
+	t.Run("Sora refuses a submission without a prompt before moderation", func(t *testing.T) {
+		for _, body := range []string{`{"model":"sora-2","seconds":"4","size":"720x1280"}`, `{"model":"sora-2","prompt":"  "}`} {
+			recorder := post("/v1/videos", body)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Body.String(), "field prompt is required")
+			for _, row := range requestRows(recorder) {
+				assert.NotEqual(t, model.LogTypeModeration, row.Type)
+			}
+		}
+		assert.Empty(t, callsTo("/v1/videos"))
+		assert.Empty(t, callsTo("/v1/moderations"))
 	})
 
 	t.Run("Sora on the moderated channel is still checked and submitted", func(t *testing.T) {

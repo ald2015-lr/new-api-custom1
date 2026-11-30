@@ -4771,6 +4771,7 @@
     "Nodes": "ノード",
     "Nodes reporting from this deployment and their latest heartbeat.": "このデプロイから報告されたノードと最新のハートビート。",
     "Non-stream": "非ストリーミング",
+    "Non-text prompt": "テキスト以外のプロンプト",
     "Non-zero invitation rewards require compliance confirmation in Payment Gateway settings.": "0 以外の招待報酬には、支払いゲートウェイ設定でのコンプライアンス確認が必要です。",
     "None": "なし",
     "None added yet": "まだ追加されていません",
