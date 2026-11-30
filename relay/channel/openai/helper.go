@@ -248,6 +248,27 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		if helper.ReportStreamInterruption(c, info) {
 			return
 		}
+		// The last chunk closes the message only when it has no choices or
+		// carries the finish_reason. After a chunk with choices (one that
+		// follows the usage chunk, or usage inside an empty delta) the
+		// finished stream still needs its message_delta and message_stop.
+		if !info.ClaudeConvertInfo.Done {
+			state, err := relayconvert.NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatClaude, relayconvert.ResponseStreamOptions{})
+			if err != nil {
+				common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+				return
+			}
+			results, err := service.FinalizeStreamResponse(c, info, state)
+			if err != nil {
+				common.SysLog(common.LogText("error converting Claude stream response: %s", err.Error()))
+				return
+			}
+			for _, result := range results {
+				if resp, ok := result.Value.(*dto.ClaudeResponse); ok {
+					_ = helper.ClaudeData(c, *resp)
+				}
+			}
+		}
 		info.ClaudeConvertInfo.Done = true
 
 	case types.RelayFormatGemini:

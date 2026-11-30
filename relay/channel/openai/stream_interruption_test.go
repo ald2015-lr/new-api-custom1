@@ -416,19 +416,36 @@ func TestOaiStreamHandlerWithoutIncludeUsageKeepsTheLastChunk(t *testing.T) {
 // A Claude client on an OpenAI-type channel: a chunk without choices in the
 // middle of the stream (an upstream keepalive, a usage-only chunk) used to
 // close the message once any usage had been seen, and the text after it was
-// lost. Only the final chunk closes the message, with the final usage.
+// lost. Only the end of the stream closes the message, with the final usage,
+// also when the last chunk still has choices but no finish_reason (a chunk
+// after the usage chunk, or the usage inside an empty delta); such a stream
+// used to end without message_stop, and a tool call without an id was lost.
 func TestOaiStreamHandlerClaudeClosesTheMessageOnlyAtTheEnd(t *testing.T) {
 	setupStreamInterruptionTest(t)
 	const (
 		roleWithUsage = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`
 		promptUsage   = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`
+		emptyDelta    = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":null}]}`
+		usageInDelta  = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
+		// Azure sends content filter results after the answer.
+		filterResults = `{"id":"","object":"","created":0,"model":"","choices":[{"index":0,"finish_reason":null,"content_filter_results":{"hate":{"filtered":false,"severity":"safe"}}}]}`
+		toolWithoutID = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}}]}`
+		toolFinish    = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`
 	)
+	text := []string{`"text":"hel"`, `"text":"lo"`}
 	for _, tc := range []struct {
-		name   string
-		events []string
+		name       string
+		events     []string
+		want       []string
+		stopReason string
 	}{
-		{name: "keepalive after usage", events: []string{roleWithUsage, cutChatChunkOne, `{}`, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]"}},
-		{name: "usage-only first chunk", events: []string{promptUsage, cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]"}},
+		{name: "keepalive after usage", events: []string{roleWithUsage, cutChatChunkOne, `{}`, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]"}, want: text, stopReason: "end_turn"},
+		{name: "usage-only first chunk", events: []string{promptUsage, cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]"}, want: text, stopReason: "end_turn"},
+		{name: "empty delta after the usage chunk", events: []string{cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, emptyDelta, "[DONE]"}, want: text, stopReason: "end_turn"},
+		{name: "filter results after the usage chunk", events: []string{cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, filterResults, "[DONE]"}, want: text, stopReason: "end_turn"},
+		{name: "usage in the last chunk's empty delta", events: []string{cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, usageInDelta, "[DONE]"}, want: text, stopReason: "end_turn"},
+		{name: "tool call without id, chunk after the usage chunk", events: []string{toolWithoutID, toolFinish, chatUsageChunk, emptyDelta, "[DONE]"},
+			want: []string{`"type":"tool_use"`, `"partial_json":"{\"city\":\"Paris\"}"`}, stopReason: "tool_use"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, recorder, resp, info := newResponsesChatTestContext(t, sseBody(tc.events...), true)
@@ -439,7 +456,8 @@ func TestOaiStreamHandlerClaudeClosesTheMessageOnlyAtTheEnd(t *testing.T) {
 			require.Nil(t, apiErr)
 
 			got := recorder.Body.String()
-			requireOrderedSubstrings(t, got, "event: message_start\n", `"text":"hel"`, `"text":"lo"`, "event: message_delta\n")
+			requireOrderedSubstrings(t, got, append(append([]string{"event: message_start\n"}, tc.want...), "event: content_block_stop\n", "event: message_delta\n")...)
+			assert.Equal(t, 1, strings.Count(got, "event: content_block_stop\n"), got)
 			assert.Equal(t, 1, strings.Count(got, "event: message_stop\n"), got)
 			assert.True(t, strings.HasSuffix(got, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), got)
 
@@ -451,7 +469,7 @@ func TestOaiStreamHandlerClaudeClosesTheMessageOnlyAtTheEnd(t *testing.T) {
 			assert.Equal(t, 2, delta.Usage.OutputTokens, "the message closes with the final usage")
 			require.NotNil(t, delta.Delta)
 			require.NotNil(t, delta.Delta.StopReason)
-			assert.Equal(t, "end_turn", *delta.Delta.StopReason)
+			assert.Equal(t, tc.stopReason, *delta.Delta.StopReason)
 		})
 	}
 }
