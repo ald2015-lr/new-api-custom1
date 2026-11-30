@@ -327,6 +327,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 				text, images := service.StripInlineImages(choice.Message.StringContent() + choice.Message.GetReasoningContent())
 				completionTokens += tokenkit.Count(info.UpstreamModelName, text) + len(images)*service.InlineImageCompletionTokens
 			}
+			// The usage log shows output counted here as local, as for a
+			// stream; output tokens the upstream reported stay upstream.
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		}
 		fallbackUsage := &dto.Usage{
 			PromptTokens:     info.GetEstimatePromptTokens(),
@@ -335,8 +338,6 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 		simpleResponse.Usage = *fallbackUsage
 		usageModified = true
-		// The usage log shows this as counted locally, as for a stream.
-		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 	}
 
 	applyUsagePostProcessing(info, &simpleResponse.Usage, responseBody)

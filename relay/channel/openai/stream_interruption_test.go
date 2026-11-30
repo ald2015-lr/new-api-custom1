@@ -299,7 +299,9 @@ func TestOaiStreamHandlerEstimatesOutputForClaudeAndGeminiClients(t *testing.T) 
 }
 
 // A non-stream answer without upstream usage is billed from local counts, as
-// a stream is, but its log row named the upstream as the source.
+// a stream is, but its log row named the upstream as the source. Output
+// tokens the upstream reported stay the upstream's when only the prompt is
+// estimated, as on a stream.
 func TestOpenaiHandlerLogsEstimatedUsageAsLocal(t *testing.T) {
 	const answer = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]`
 	for _, tc := range []struct {
@@ -309,6 +311,7 @@ func TestOpenaiHandlerLogsEstimatedUsageAsLocal(t *testing.T) {
 	}{
 		{name: "no usage", body: answer + "}", local: true},
 		{name: "upstream usage", body: answer + `,"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`},
+		{name: "upstream output tokens only", body: answer + `,"usage":{"prompt_tokens":0,"completion_tokens":8,"total_tokens":8}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _, resp, info := newResponsesChatTestContext(t, tc.body, false)
