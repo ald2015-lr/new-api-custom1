@@ -136,6 +136,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `controller/relay.go` | defer 里流已开始时改走 `helper.WriteStreamError` |
 | `relay/helper/stream_scanner.go`、`stream_error.go`、`common.go` | 裸 `[DONE]`、流内错误事件、写超时续期 |
 | `relay/channel/openai/relay-openai.go` | `thinking_to_content` 交错思考 |
+| `relay/channel/openai/helper.go`（`handleClaudeFormat`、`handleLastResponse`、`processTokenData`）、`relay/channel/openai/relay-openai.go`（`OaiStreamHandler` 的事件循环和收尾、`OpenaiHandler` 的 usage 回退），测试 `relay/channel/openai/stream_interruption_test.go`、`relay/channel/gemini/relay_gemini_usage_test.go` | OpenAI 类型渠道的流式输出（见第七节）：OpenAI 格式的事件收到就转发，只有仅含 usage 的事件留到下一个事件或结束时按 include_usage 决定（不再晚一个事件，关掉保活时响应头也不再等第二个事件）；客户端不要 usage 时只丢仅含 usage 的块，带 choices 的块去掉 `usage` 字段照发；转成 Claude 格式时中途不带 choices 的块（心跳、只有 usage 或 usageMetadata 的块，Gemini 渠道同样）不再结束消息，转换器只看本块自己的 usage；Claude、Gemini 客户端在上游不给 usage 时按回答文本估算输出；非流式回答用本地计数补 usage 时日志记为本地计费。上游改这几个函数时保留这些行为，两个测试文件里的用例会检查 |
 | `relaykit/.../gemini_chat/to_oai_chat_resp.go` | thought 与正文分字段 |
 | `common/constants.go`、`model/log_other.go`、`web/src/features/system-settings/maintenance/log-settings-section.tsx` | 「在使用日志中显示响应模型」开关（默认关；关闭时日志接口不返回 `response_model`，黄色「响应模型」标记对所有人隐藏） |
 | `model/log.go`（`LogCountCap`、`countLogsUpToCap`、`boundLogPage`，`GetAllLogs` / `GetUserLogs` 多返回 `totalCapped`）、`controller/log.go`（`logPage`、`logPageQuery`）；前端 `web/src/components/data-table/hooks/use-data-table.ts`（`totalCountCapped`、`isPlaceholderData`，跳转完成前不重复调 `ensurePageInRange`）、`web/src/hooks/use-table-url-state.ts`（`ensurePageInRange` 用 `useCallback` 保持同一个函数，并返回是否跳转）、`core/pagination.tsx`、`web/src/tanstack-table.d.ts`（`TableMeta`，`ColumnMeta` 改用库自己的类型参数）、`features/usage-logs/components/usage-logs-table.tsx`（把 `total_capped` 和 `isPlaceholderData` 交给表格；同一文件还有第二十节第 9 条的加载失败重试和 `other` 只解析一次）、`web/src/routes/_authenticated/usage-logs/$section.tsx`（`pageSize` 最多 100） | 使用日志列表最多数 1 万条，超过时返回 `total_capped`、显示「10,000+」并可继续往后翻页（见第二十一节）；页码或每页条数小于 1 时按默认值，不会一次返回全部日志；上游改这两个列表函数时保留有上限的计数和每页条数；上游改这两个分页 hook 时保留「只跳一次」的写法，否则打开最后一页之后的页会卡住标签页 |
@@ -352,6 +353,10 @@ curl -sI -H 'Accept-Encoding: gzip, br' https://<你的域名>/static/js/index.$
 | 上游以裸 `[DONE]` 结束时报错 | 解析器把裸 `[DONE]` 切成 `]` 交给适配器 | 正确识别为结束 |
 | 生成很久后最后一个 chunk 发不出 | 30 秒写超时只在循环内续期，收尾写入可能撞上过期的超时 | 每次写入都续期 |
 | 开了「思维链转内容」时思考文字混进正文 | 第一个思考 chunk 若同时带正文会丢正文；正文之后再出现思考不会重新加 `<think>` | 都处理了，交错思考也能正确包 `<think>` |
+| Claude 客户端（`/v1/messages`）的回答中途突然以 `end_turn` 结束，后半段丢失，日志却是正常完成 | 走 OpenAI 类型渠道或 Gemini 渠道时，只要前面出现过 usage，上游中途一个不带 choices 的块（心跳 `data: {}`、只有 usage 或 usageMetadata 的块）就被转成 `message_delta` + `message_stop` | 中途的块不再结束消息，消息由最后一块（带最终 usage）或自带 usage 的结束块结束 |
+| 客户端关掉 `include_usage`（或 `stream_options` 为空）时，工具调用参数不完整、收不到 `finish_reason` | 上游把 usage 放在最后一段工具调用参数或 `finish_reason` 的那一块里时，这一块只要没有正文就被整块丢掉 | 只丢弃只含 usage 的块；其他块去掉 `usage` 字段后照发 |
+| 回复总比上游晚一步：上游停顿时客户端还差最后一段；关掉保活时连响应头都要等上游的第二个事件 | OpenAI 类型渠道的流把每个事件留到上游下一个事件到达才转发 | OpenAI 格式的事件收到就转发；Claude、Gemini 格式的转换仍在流结束时收尾最后一个事件 |
+| Claude、Gemini 客户端走 OpenAI 类型渠道、上游不给 usage 时按 0 个输出 token 计费 | 只有 chat/completions 请求会收集回答文本用来估算 | Claude、Gemini 客户端同样按回答文本估算输出 |
 
 **上线后怎么确认修好了：**
 
