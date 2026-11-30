@@ -395,3 +395,29 @@ func TestInstallJSONKeepAliveNeedsBothSwitches(t *testing.T) {
 		assert.False(t, KeepAliveStreaming(c))
 	}
 }
+
+// With the switch on and the interval left at its default, a request that is
+// still waiting for its first byte gets a keepalive well before 60 seconds of
+// silence, when nginx (proxy_read_timeout, BaoTa's proxy.conf included) and
+// AWS load balancers close an idle request. A 60 second default raced them.
+func TestInstallKeepAliveDefaultIntervalBeatsProxyIdleTimeout(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previous := *settings
+	t.Cleanup(func() { *settings = previous })
+	settings.PingIntervalEnabled = true
+
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		w := InstallKeepAlive(c, types.RelayFormatOpenAI, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions, IsStream: true})
+		require.NotNil(t, w)
+		defer w.Stop()
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		assert.Contains(t, recorder.Body.String(), ": PING\n\n")
+	})
+}

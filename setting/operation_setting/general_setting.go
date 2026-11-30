@@ -40,7 +40,7 @@ type GeneralSetting struct {
 var generalSetting = GeneralSetting{
 	DocsLink:                   "https://docs.newapi.pro",
 	PingIntervalEnabled:        false,
-	PingIntervalSeconds:        60,
+	PingIntervalSeconds:        10,
 	NonStreamPingEnabled:       false,
 	QuotaDisplayType:           QuotaDisplayTypeUSD,
 	CustomCurrencySymbol:       "¤",
