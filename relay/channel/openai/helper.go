@@ -42,8 +42,14 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 		return err
 	}
 
-	if streamResponse.Usage != nil {
-		info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
+	// The last chunk never comes here: HandleFinalResponse converts it and
+	// closes the message with the final usage. Usage seen on an earlier chunk
+	// must not close the message here, so the converter only sees this chunk's
+	// usage, and a chunk without choices (an upstream keepalive, a usage- or
+	// metadata-only frame) is converted as an empty delta.
+	info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
+	if len(streamResponse.Choices) == 0 {
+		streamResponse.Choices = []dto.ChatCompletionsStreamResponseChoice{{}}
 	}
 	result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 	if err != nil {

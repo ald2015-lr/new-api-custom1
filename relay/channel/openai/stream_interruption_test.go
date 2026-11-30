@@ -6,9 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -177,6 +179,49 @@ func TestOaiStreamHandlerReportsCutUpstream(t *testing.T) {
 		assert.NotContains(t, recorder.Body.String(), `"error"`)
 		assert.False(t, info.StreamStatus.ResponseFailed())
 	})
+}
+
+// A Claude client on an OpenAI-type channel: a chunk without choices in the
+// middle of the stream (an upstream keepalive, a usage-only chunk) used to
+// close the message once any usage had been seen, and the text after it was
+// lost. Only the final chunk closes the message, with the final usage.
+func TestOaiStreamHandlerClaudeClosesTheMessageOnlyAtTheEnd(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	const (
+		roleWithUsage = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`
+		promptUsage   = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`
+	)
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{name: "keepalive after usage", events: []string{roleWithUsage, cutChatChunkOne, `{}`, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]"}},
+		{name: "usage-only first chunk", events: []string{promptUsage, cutChatChunkOne, cutChatChunkTwo, chatFinishChunk, chatUsageChunk, "[DONE]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, sseBody(tc.events...), true)
+			info.RelayFormat = types.RelayFormatClaude
+			info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
+
+			_, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+
+			got := recorder.Body.String()
+			requireOrderedSubstrings(t, got, "event: message_start\n", `"text":"hel"`, `"text":"lo"`, "event: message_delta\n")
+			assert.Equal(t, 1, strings.Count(got, "event: message_stop\n"), got)
+			assert.True(t, strings.HasSuffix(got, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), got)
+
+			var delta dto.ClaudeResponse
+			_, deltaData, _ := strings.Cut(got, "event: message_delta\ndata: ")
+			deltaData, _, _ = strings.Cut(deltaData, "\n")
+			require.NoError(t, common.UnmarshalJsonStr(deltaData, &delta))
+			require.NotNil(t, delta.Usage)
+			assert.Equal(t, 2, delta.Usage.OutputTokens, "the message closes with the final usage")
+			require.NotNil(t, delta.Delta)
+			require.NotNil(t, delta.Delta.StopReason)
+			assert.Equal(t, "end_turn", *delta.Delta.StopReason)
+		})
+	}
 }
 
 func TestOaiResponsesStreamHandlerReportsCutUpstream(t *testing.T) {
