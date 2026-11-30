@@ -156,6 +156,13 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 
 		info.ObserveResponseModel(chunk.Model)
+		for _, choice := range chunk.Choices {
+			// A finish_reason ends the answer, with or without [DONE], as on
+			// the chat completions path.
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				info.StreamStatus.MarkCompleted()
+			}
+		}
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
 			if failResponsesStream(err) {
@@ -180,6 +187,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 		}
 	})
+	info.StreamStatus.RequireTerminal()
 
 	if streamErr != nil {
 		return nil, streamErr
@@ -197,6 +205,11 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		return usage, nil
+	}
+	// A cut stream gets an error event instead of a response.completed the
+	// upstream never sent; its partial usage is still billed.
+	if helper.ReportStreamInterruption(c, info) {
 		return usage, nil
 	}
 

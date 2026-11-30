@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -486,6 +487,51 @@ func TestOaiResponsesStreamHandlerReportsCutUpstream(t *testing.T) {
 				return
 			}
 			assert.Equal(t, 7, usage.PromptTokens, "a started stream bills its prompt as before, cut or not")
+			requireInterruptedStatus(t, info)
+		})
+	}
+}
+
+// A chat upstream behind a Responses client (advanced custom channel) that
+// stops before finish_reason and [DONE], by a read error or by closing, used to
+// end with a response.completed it never sent; the client now gets one error
+// event instead and the delivered output is still billed. An upstream that
+// sent finish_reason has finished its answer, with or without [DONE].
+func TestOaiChatToResponsesStreamHandlerReportsCutUpstream(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	interrupted := interruptedEvent + `data: {"code":"upstream_stream_interrupted","message":"upstream stream ended before the response was complete (request id: responses-test)","param":"","type":"error"}` + "\n\n"
+	output := sseBody(cutChatChunkOne, cutChatChunkTwo)
+	for _, tc := range []struct {
+		name     string
+		upstream io.Reader
+		cut      bool
+	}{
+		{"read error", io.MultiReader(strings.NewReader(output), iotest.ErrReader(io.ErrUnexpectedEOF)), true},
+		{"closed without finish_reason", strings.NewReader(output), true},
+		{"finish_reason without [DONE]", strings.NewReader(output + sseBody(chatFinishChunk, chatUsageChunk)), false},
+		{"complete", strings.NewReader(output + sseBody(chatFinishChunk, chatUsageChunk, "[DONE]")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, "", true)
+			resp.Body = io.NopCloser(tc.upstream)
+			info.RelayFormat = types.RelayFormatOpenAIResponses
+			info.SetEstimatePromptTokens(7)
+
+			usage, apiErr := OaiChatToResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Positive(t, usage.CompletionTokens, "the delivered output is billed, cut or not")
+
+			got := recorder.Body.String()
+			if !tc.cut {
+				assert.Contains(t, got, "event: response.completed\n")
+				assert.NotContains(t, got, interruptedEvent)
+				assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
+				return
+			}
+			requireOrderedSubstrings(t, got, "event: response.created\n", `"delta":"hel"`, `"delta":"lo"`, interrupted)
+			assert.True(t, strings.HasSuffix(got, interrupted), got)
+			assert.NotContains(t, got, "event: response.completed\n")
 			requireInterruptedStatus(t, info)
 		})
 	}
