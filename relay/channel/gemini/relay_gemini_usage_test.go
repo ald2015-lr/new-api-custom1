@@ -1383,7 +1383,8 @@ func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) 
 // Gemini can stream a function call's arguments in pieces (partialArgs,
 // willContinue; Vertex streamFunctionCallArguments). Each piece used to reach
 // OpenAI and Claude clients as a call of its own with a new id and null
-// arguments. They now get one call with the complete arguments; native
+// arguments. They now get one call with the complete arguments, and a call
+// sent whole keeps its arguments even when it says willContinue false; native
 // clients still get the frames as Gemini sent them.
 func TestGeminiStreamHandlersAssembleStreamedFunctionCallArguments(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -1393,87 +1394,97 @@ func TestGeminiStreamHandlersAssembleStreamedFunctionCallArguments(t *testing.T)
 	call := func(functionCall string) string {
 		return `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":` + functionCall + `}]},"index":0}]}`
 	}
-	frames := []string{
-		call(`{"name":"emit_answer","willContinue":true}`),
-		call(`{"partialArgs":[{"jsonPath":"$.content","stringValue":"Hello, ","willContinue":true}],"willContinue":true}`),
-		call(`{"partialArgs":[{"jsonPath":"$.content","stringValue":"world"}],"willContinue":true}`),
-		`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"totalTokenCount":25}}`,
-	}
-	var body strings.Builder
-	for _, frame := range frames {
-		body.WriteString("data: " + frame + "\n\n")
-	}
+	const stop = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{}}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"totalTokenCount":25}}`
+	for _, stream := range []struct {
+		name   string
+		frames []string
+	}{
+		{"arguments in pieces", []string{
+			call(`{"name":"emit_answer","willContinue":true}`),
+			call(`{"partialArgs":[{"jsonPath":"$.content","stringValue":"Hello, ","willContinue":true}],"willContinue":true}`),
+			call(`{"partialArgs":[{"jsonPath":"$.content","stringValue":"world"}],"willContinue":true}`),
+			stop,
+		}},
+		{"whole call marked complete", []string{
+			call(`{"name":"emit_answer","args":{"content":"Hello, world"},"willContinue":false}`),
+			`{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":5,"totalTokenCount":25}}`,
+		}},
+	} {
+		var body strings.Builder
+		for _, frame := range stream.frames {
+			body.WriteString("data: " + frame + "\n\n")
+		}
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini} {
+			t.Run(stream.name+"/"+string(format), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					RelayFormat:        format,
+					IsStream:           true,
+					ShouldIncludeUsage: true,
+					DisablePing:        true,
+					OriginModelName:    "gemini-2.5-flash",
+					ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+					ClaudeConvertInfo:  &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
 
-	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini} {
-		t.Run(string(format), func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-			info := &relaycommon.RelayInfo{
-				RelayFormat:        format,
-				IsStream:           true,
-				ShouldIncludeUsage: true,
-				DisablePing:        true,
-				OriginModelName:    "gemini-2.5-flash",
-				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
-				ClaudeConvertInfo:  &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
-			}
-			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}
+				var apiErr *types.NewAPIError
+				if format == types.RelayFormatGemini {
+					_, apiErr = GeminiTextGenerationStreamHandler(c, info, resp)
+				} else {
+					_, apiErr = GeminiChatStreamHandler(c, info, resp)
+				}
+				require.Nil(t, apiErr)
+				got := recorder.Body.String()
 
-			var apiErr *types.NewAPIError
-			if format == types.RelayFormatGemini {
-				_, apiErr = GeminiTextGenerationStreamHandler(c, info, resp)
-			} else {
-				_, apiErr = GeminiChatStreamHandler(c, info, resp)
-			}
-			require.Nil(t, apiErr)
-			got := recorder.Body.String()
-
-			switch format {
-			case types.RelayFormatGemini:
-				assert.Equal(t, body.String(), got)
-			case types.RelayFormatOpenAI:
-				ids := map[string]bool{}
-				var arguments strings.Builder
-				for line := range strings.SplitSeq(got, "\n") {
-					payload, ok := strings.CutPrefix(line, "data: ")
-					if !ok || payload == "[DONE]" {
-						continue
-					}
-					var chunk dto.ChatCompletionsStreamResponse
-					require.NoError(t, common.UnmarshalJsonStr(payload, &chunk), payload)
-					for _, choice := range chunk.Choices {
-						for _, tool := range choice.Delta.ToolCalls {
-							if tool.ID != "" {
-								ids[tool.ID] = true
+				switch format {
+				case types.RelayFormatGemini:
+					assert.Equal(t, body.String(), got)
+				case types.RelayFormatOpenAI:
+					ids := map[string]bool{}
+					var arguments strings.Builder
+					for line := range strings.SplitSeq(got, "\n") {
+						payload, ok := strings.CutPrefix(line, "data: ")
+						if !ok || payload == "[DONE]" {
+							continue
+						}
+						var chunk dto.ChatCompletionsStreamResponse
+						require.NoError(t, common.UnmarshalJsonStr(payload, &chunk), payload)
+						for _, choice := range chunk.Choices {
+							for _, tool := range choice.Delta.ToolCalls {
+								if tool.ID != "" {
+									ids[tool.ID] = true
+								}
+								if tool.Function.Name != "" {
+									assert.Equal(t, "emit_answer", tool.Function.Name)
+								}
+								arguments.WriteString(tool.Function.Arguments)
 							}
-							if tool.Function.Name != "" {
-								assert.Equal(t, "emit_answer", tool.Function.Name)
-							}
-							arguments.WriteString(tool.Function.Arguments)
 						}
 					}
-				}
-				assert.Len(t, ids, 1, got)
-				assert.JSONEq(t, `{"content":"Hello, world"}`, arguments.String())
-				assert.Contains(t, got, `"finish_reason":"tool_calls"`)
-			case types.RelayFormatClaude:
-				assert.Equal(t, 1, strings.Count(got, `"type":"tool_use"`), got)
-				var input strings.Builder
-				for line := range strings.SplitSeq(got, "\n") {
-					payload, ok := strings.CutPrefix(line, "data: ")
-					if !ok {
-						continue
+					assert.Len(t, ids, 1, got)
+					assert.JSONEq(t, `{"content":"Hello, world"}`, arguments.String())
+					assert.Contains(t, got, `"finish_reason":"tool_calls"`)
+				case types.RelayFormatClaude:
+					assert.Equal(t, 1, strings.Count(got, `"type":"tool_use"`), got)
+					var input strings.Builder
+					for line := range strings.SplitSeq(got, "\n") {
+						payload, ok := strings.CutPrefix(line, "data: ")
+						if !ok {
+							continue
+						}
+						var event dto.ClaudeResponse
+						require.NoError(t, common.UnmarshalJsonStr(payload, &event), payload)
+						if event.Type == "content_block_delta" && event.Delta != nil && event.Delta.PartialJson != nil {
+							input.WriteString(*event.Delta.PartialJson)
+						}
 					}
-					var event dto.ClaudeResponse
-					require.NoError(t, common.UnmarshalJsonStr(payload, &event), payload)
-					if event.Type == "content_block_delta" && event.Delta != nil && event.Delta.PartialJson != nil {
-						input.WriteString(*event.Delta.PartialJson)
-					}
+					assert.JSONEq(t, `{"content":"Hello, world"}`, input.String())
+					assert.Contains(t, got, `"stop_reason":"tool_use"`)
 				}
-				assert.JSONEq(t, `{"content":"Hello, world"}`, input.String())
-				assert.Contains(t, got, `"stop_reason":"tool_use"`)
-			}
-		})
+			})
+		}
 	}
 }
