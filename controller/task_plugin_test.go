@@ -583,7 +583,8 @@ export function parseTaskResult() { return {}; }
 
 // The bind options carry what the channel form needs from a provider plugin:
 // its channel config schema, key hint, key check, balance hooks, relay paths
-// and whether it serves the Responses WebSocket.
+// and whether it serves the Responses WebSocket. Its models and its routes'
+// models are lists even when the manifest declares none.
 func TestGetTaskPluginOptionsReportChannelCapabilities(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	const head = `export const meta = {apiVersion: 1, key: %q, name: "Caps", version: "1.0.0", author: {name: "Test"}, relay: %s%s};`
@@ -612,12 +613,16 @@ export function parseBalance() { return {unlimited: true}; }
 		Success bool `json:"success"`
 		Data    []struct {
 			Key                string                 `json:"key"`
+			Models             json.RawMessage        `json:"models"`
 			ChannelConfig      json.RawMessage        `json:"channelConfig"`
 			KeyHint            jsplugin.LocalizedText `json:"keyHint"`
 			CheckKey           bool                   `json:"checkKey"`
 			Balance            bool                   `json:"balance"`
 			RelayPaths         []string               `json:"relayPaths"`
 			ResponsesWebsocket bool                   `json:"responsesWebsocket"`
+			RelayRoutes        []struct {
+				Models json.RawMessage `json:"models"`
+			} `json:"relayRoutes"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
@@ -633,6 +638,13 @@ export function parseBalance() { return {unlimited: true}; }
 			assert.True(t, option.Balance)
 			assert.Equal(t, []string{"/v1/responses", "/v1/chat/completions"}, option.RelayPaths, "each incoming path once")
 			assert.True(t, option.ResponsesWebsocket)
+			// A provider plugin need not declare models, nor a route; both
+			// lists are empty then, never null.
+			assert.JSONEq(t, `[]`, string(option.Models))
+			require.Len(t, option.RelayRoutes, 3)
+			for index, want := range []string{`[]`, `["pro"]`, `[]`} {
+				assert.JSONEq(t, want, string(option.RelayRoutes[index].Models), "route %d", index)
+			}
 		case "caps-bare":
 			found++
 			assert.Equal(t, "null", string(option.ChannelConfig))
@@ -641,6 +653,9 @@ export function parseBalance() { return {unlimited: true}; }
 			assert.False(t, option.Balance)
 			assert.Equal(t, []string{"/v1/chat/completions"}, option.RelayPaths)
 			assert.False(t, option.ResponsesWebsocket)
+			assert.JSONEq(t, `[]`, string(option.Models))
+			require.Len(t, option.RelayRoutes, 1)
+			assert.JSONEq(t, `[]`, string(option.RelayRoutes[0].Models))
 		}
 	}
 	assert.Equal(t, 2, found)

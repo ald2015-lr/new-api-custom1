@@ -894,6 +894,37 @@ test('searching a known type number selects that type and an unknown positive nu
   expect(screen.queryByRole('option')).not.toBeInTheDocument()
 })
 
+test('a provider plugin without a model list is offered with no models and remains selectable', async () => {
+  const select = vi.fn()
+  const user = userEvent.setup()
+  render(
+    <ChannelProviderPicker
+      plugins={[
+        // A manifest need not declare models; older servers send null.
+        { key: 'bare-relay', name: 'Bare Relay', provider: true, models: null },
+        { key: 'quiet-relay', name: 'Quiet Relay', provider: true },
+      ]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  await user.click(screen.getByRole('tab', { name: 'Plugins' }))
+  const bare = screen.getByRole('option', {
+    name: 'Bare Relay Plugin bare-relay',
+  })
+  const quiet = screen.getByRole('option', {
+    name: 'Quiet Relay Plugin quiet-relay',
+  })
+  expect(within(bare).getByText('0 models')).toBeVisible()
+  expect(within(quiet).getByText('0 models')).toBeVisible()
+  await user.click(bare)
+  expect(select).toHaveBeenCalledWith({ kind: 'plugin', key: 'bare-relay' })
+})
+
 test('an empty plugin filter reports that no plugins can be bound', async () => {
   const user = userEvent.setup()
   render(

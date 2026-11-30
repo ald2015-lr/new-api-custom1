@@ -937,7 +937,7 @@ func relayRouteOptions(meta jsplugin.Meta) []gin.H {
 			"incoming_path":   path,
 			"upstream_path":   route.UpstreamPath,
 			"converter":       strings.TrimSpace(route.Converter),
-			"models":          route.Models,
+			"models":          append([]string{}, route.Models...),
 			"default_enabled": meta.RelayRouteDefault(index),
 		})
 	}
@@ -990,7 +990,7 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"baseUrl":         meta.BaseURL,
 				"sortPriority":    meta.SortPriority,
 				"website":         meta.Website,
-				"models":          meta.Models,
+				"models":          append([]string{}, meta.Models...),
 				"channelTypes":    meta.ChannelTypes,
 				"upstreams":       meta.Upstreams,
 				"usageSchema":     meta.UsageSchema,
