@@ -31,6 +31,11 @@ import { useState, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import fr from '@/i18n/locales/fr.json'
+import ja from '@/i18n/locales/ja.json'
+import ru from '@/i18n/locales/ru.json'
+import vietnamese from '@/i18n/locales/vi.json'
+import zhTW from '@/i18n/locales/zh-TW.json'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 
@@ -166,7 +171,15 @@ beforeEach(async () => {
   await testI18n.init({
     lng: 'en',
     fallbackLng: 'en',
-    resources: { en: { translation: {} }, zh },
+    resources: {
+      en: { translation: {} },
+      zh,
+      'zh-TW': zhTW,
+      fr,
+      ja,
+      ru,
+      vi: vietnamese,
+    },
     // As in the app: keys are English sentences that may contain colons.
     nsSeparator: false,
     interpolation: { escapeValue: false },
@@ -191,6 +204,60 @@ describe('Keep users signed in after restarts', () => {
     expect(toggle).not.toHaveAttribute('aria-disabled', 'true')
     expect(notes()).toEqual([])
   })
+
+  // The key is kept in the database while the switch is on, so its help text
+  // must say what a copy of the database allows and which variables prevent
+  // it, in every language.
+  it.each([
+    {
+      language: 'en',
+      twoFactor: 'two-factor authentication',
+      downloadLinks: 'download links',
+    },
+    { language: 'zh', twoFactor: '两步验证', downloadLinks: '下载链接' },
+    { language: 'zh-TW', twoFactor: '兩步驗證', downloadLinks: '下載連結' },
+    {
+      language: 'fr',
+      twoFactor: 'authentification à deux facteurs',
+      downloadLinks: 'liens de téléchargement',
+    },
+    {
+      language: 'ja',
+      twoFactor: '二要素認証',
+      downloadLinks: 'ダウンロードリンク',
+    },
+    {
+      language: 'ru',
+      twoFactor: 'двухфакторная аутентификация',
+      downloadLinks: 'ссылки для скачивания',
+    },
+    {
+      language: 'vi',
+      twoFactor: 'xác thực hai yếu tố',
+      downloadLinks: 'liên kết tải xuống',
+    },
+  ])(
+    'warns in $language that a database copy gets past two-factor authentication and forges download links, and names Redis, CRYPTO_SECRET and SESSION_SECRET',
+    async ({ language, twoFactor, downloadLinks }) => {
+      await testI18n.changeLanguage(language)
+      await renderSection(true, 'database')
+
+      const toggle = screen.getByRole('switch', {
+        name: testI18n.t(SWITCH_NAME),
+      })
+      for (const part of [
+        twoFactor,
+        downloadLinks,
+        'Redis',
+        'CRYPTO_SECRET',
+        'SESSION_SECRET',
+      ]) {
+        expect(toggle).toHaveAccessibleDescription(
+          expect.stringContaining(part)
+        )
+      }
+    }
+  )
 
   it('saves turning it off as a single option update', async () => {
     const user = userEvent.setup()
