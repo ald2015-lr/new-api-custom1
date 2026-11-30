@@ -153,7 +153,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		if shouldSendLastResp {
-			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+			lastResp := lastStreamData
+			// The upstream is asked for usage to bill the request; a client
+			// that did not ask for it gets the chunk without it.
+			if !info.ShouldIncludeUsage && ojson.Get(lastResp, "usage").IsObject() {
+				if withoutUsage, err := ojson.Delete(lastResp, "usage"); err == nil {
+					lastResp = withoutUsage
+				}
+			}
+			_ = sendStreamData(c, info, lastResp, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
 

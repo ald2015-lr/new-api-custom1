@@ -181,6 +181,43 @@ func TestOaiStreamHandlerReportsCutUpstream(t *testing.T) {
 	})
 }
 
+// A client that asked for no usage (include_usage false, or empty
+// stream_options) used to lose a last chunk that carried usage unless it had
+// text, so the last tool call arguments or the finish_reason never arrived.
+// Only a usage-only chunk is left out; any other is sent without its usage.
+func TestOaiStreamHandlerWithoutIncludeUsageKeepsTheLastChunk(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	const (
+		toolStart = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}`
+		// The last chunks below end before their closing brace: the upstream
+		// adds its usage, the client gets the chunk without it.
+		toolEnd    = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]`
+		textEnd    = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]`
+		finishEnd  = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]`
+		usageField = `,"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
+	)
+	for _, tc := range []struct {
+		name             string
+		upstream, client []string
+	}{
+		{name: "tool call arguments", upstream: []string{toolStart, toolEnd + usageField, "[DONE]"}, client: []string{toolStart, toolEnd + "}", "[DONE]"}},
+		{name: "finish_reason", upstream: []string{cutChatChunkOne, finishEnd + usageField, "[DONE]"}, client: []string{cutChatChunkOne, finishEnd + "}", "[DONE]"}},
+		{name: "text", upstream: []string{cutChatChunkOne, textEnd + usageField, "[DONE]"}, client: []string{cutChatChunkOne, textEnd + "}", "[DONE]"}},
+		{name: "usage-only", upstream: []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, "[DONE]"}, client: []string{cutChatChunkOne, chatFinishChunk, "[DONE]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, sseBody(tc.upstream...), true)
+			info.RelayMode = relayconstant.RelayModeChatCompletions
+			info.ShouldIncludeUsage = false
+
+			usage, apiErr := OaiStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, sseBody(tc.client...), recorder.Body.String())
+			assert.Equal(t, 5, usage.TotalTokens, "the upstream usage still bills the request")
+		})
+	}
+}
+
 // A Claude client on an OpenAI-type channel: a chunk without choices in the
 // middle of the stream (an upstream keepalive, a usage-only chunk) used to
 // close the message once any usage had been seen, and the text after it was
