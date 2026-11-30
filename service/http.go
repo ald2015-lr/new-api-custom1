@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -76,4 +77,19 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		logger.LogError(c, common.LogText("failed to copy response body: %s", err.Error()))
 	}
 	c.Writer.Flush()
+}
+
+// IOCopyJSONBytesGracefully writes a JSON body that new-api built itself, such
+// as an answer converted to the client's format. It sends the upstream's
+// status and headers like IOCopyBytesGracefully, but Content-Type is
+// application/json: the upstream's described its own body (text/html from
+// some programs, text/event-stream for a stream read to the end), not this one.
+func IOCopyJSONBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
+	built := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}
+	if src != nil {
+		built.StatusCode = src.StatusCode
+		maps.Copy(built.Header, src.Header)
+	}
+	built.Header.Set("Content-Type", "application/json")
+	IOCopyBytesGracefully(c, built, data)
 }

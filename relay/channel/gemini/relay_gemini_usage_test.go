@@ -1380,6 +1380,48 @@ func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) 
 	}
 }
 
+// An answer new-api converts from Gemini's is sent as JSON, whatever
+// Content-Type the upstream gave its own body; a Gemini answer passed through
+// keeps the upstream's.
+func TestGeminiConvertedNonStreamAnswersAreSentAsJSON(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const html = "text/html; charset=utf-8"
+	body := `{"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}`
+	for _, tc := range []struct {
+		name       string
+		handler    func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		format     types.RelayFormat
+		clientType string
+	}{
+		{"openai", GeminiChatHandler, types.RelayFormatOpenAI, "application/json"},
+		{"claude", GeminiChatHandler, types.RelayFormatClaude, "application/json"},
+		{"responses", GeminiResponsesHandler, types.RelayFormatOpenAIResponses, "application/json"},
+		{"gemini passed through", GeminiChatHandler, types.RelayFormatGemini, html},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:     tc.format,
+				OriginModelName: "gemini-2.5-flash",
+				ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {html}, "X-Upstream-Trace": {"kept"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			_, apiErr := tc.handler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.clientType, recorder.Header().Get("Content-Type"))
+			assert.Equal(t, "kept", recorder.Header().Get("X-Upstream-Trace"))
+			assert.Contains(t, recorder.Body.String(), "hello")
+		})
+	}
+}
+
 // Gemini can stream a function call's arguments in pieces (partialArgs,
 // willContinue; Vertex streamFunctionCallArguments). Each piece used to reach
 // OpenAI and Claude clients as a call of its own with a new id and null

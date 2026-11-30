@@ -505,6 +505,45 @@ func TestClaudeResponsePassesInputTransformationsThrough(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "data: "+event+"\n")
 }
 
+// An answer new-api converts from Claude's is sent as JSON, whatever
+// Content-Type the upstream gave its own body; a Claude answer passed through
+// keeps the upstream's.
+func TestClaudeConvertedNonStreamAnswersAreSentAsJSON(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const html = "text/html; charset=utf-8"
+	body := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":1}}`
+	for _, tc := range []struct {
+		format     types.RelayFormat
+		clientType string
+	}{
+		{types.RelayFormatOpenAI, "application/json"},
+		{types.RelayFormatOpenAIResponses, "application/json"},
+		{types.RelayFormatGemini, "application/json"},
+		{types.RelayFormatClaude, html},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: tc.format,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-sonnet-4-5"},
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {html}, "X-Upstream-Trace": {"kept"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+
+			_, apiErr := ClaudeHandler(c, resp, info)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.clientType, recorder.Header().Get("Content-Type"))
+			assert.Equal(t, "kept", recorder.Header().Get("X-Upstream-Trace"))
+			assert.Contains(t, recorder.Body.String(), "hello")
+		})
+	}
+}
+
 // A Claude upstream that closes without message_stop used to end silently
 // (Claude clients), with [DONE] (chat clients) or with response.completed
 // (Responses clients); each now gets one error event in its own dialect, and

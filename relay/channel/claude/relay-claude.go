@@ -394,6 +394,8 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		claudeInfo.Usage.CompletionTokenDetails.ReasoningTokens = claudeResponse.Usage.GetThinkingTokens()
 	}
 	var responseData []byte
+	// builtBody: the client gets a body new-api converted, not the upstream's.
+	builtBody := false
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
 		openaiResponse := ResponseClaude2OpenAI(&claudeResponse)
@@ -402,6 +404,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
+		builtBody = true
 	case types.RelayFormatOpenAIResponses:
 		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatOpenAIResponses, &claudeResponse)
 		if err != nil {
@@ -418,6 +421,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
+		builtBody = true
 	case types.RelayFormatClaude:
 		responseData = data
 	case types.RelayFormatGemini:
@@ -434,6 +438,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			if err != nil {
 				return types.NewError(err, types.ErrorCodeBadResponseBody)
 			}
+			builtBody = true
 		}
 	}
 
@@ -444,7 +449,11 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		recordClaudeServerToolUse(info, claudeResponse.Usage.ServerToolUse)
 	}
 
-	service.IOCopyBytesGracefully(c, httpResp, responseData)
+	if builtBody {
+		service.IOCopyJSONBytesGracefully(c, httpResp, responseData)
+	} else {
+		service.IOCopyBytesGracefully(c, httpResp, responseData)
+	}
 	return nil
 }
 

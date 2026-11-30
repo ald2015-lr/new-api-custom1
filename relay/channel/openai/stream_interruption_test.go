@@ -326,6 +326,55 @@ func TestOpenaiHandlerLogsEstimatedUsageAsLocal(t *testing.T) {
 	}
 }
 
+// A non-stream answer that new-api converts to the client's format, or
+// re-marshals for force_format, went out under the upstream's Content-Type:
+// text/html from some programs, text/event-stream when new-api read a stream
+// to the end for a non-stream client. Such a body is sent as JSON now; a body
+// passed through keeps the upstream's Content-Type, and the other upstream
+// headers still reach the client.
+func TestConvertedNonStreamAnswersAreSentAsJSON(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	const (
+		html      = "text/html; charset=utf-8"
+		chat      = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+		responses = `{"id":"resp_1","object":"response","model":"gpt-test","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}`
+	)
+	for _, tc := range []struct {
+		name         string
+		handler      func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		format       types.RelayFormat
+		forceFormat  bool
+		upstreamType string
+		body         string
+		clientType   string
+	}{
+		{"chat passed through", OpenaiHandler, types.RelayFormatOpenAI, false, html, chat, html},
+		{"chat with force_format", OpenaiHandler, types.RelayFormatOpenAI, true, html, chat, "application/json"},
+		{"chat to claude", OpenaiHandler, types.RelayFormatClaude, false, html, chat, "application/json"},
+		{"chat to gemini", OpenaiHandler, types.RelayFormatGemini, false, html, chat, "application/json"},
+		{"chat to responses", OaiChatToResponsesHandler, types.RelayFormatOpenAIResponses, false, html, chat, "application/json"},
+		{"responses to chat", OaiResponsesToChatHandler, types.RelayFormatOpenAI, false, html, responses, "application/json"},
+		{"responses stream read for a chat client", OaiResponsesToChatBufferedStreamHandler, types.RelayFormatOpenAI, false,
+			"text/event-stream", sseBody(`{"type":"response.completed","response":` + responses + `}`), "application/json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, tc.body, false)
+			resp.Header.Set("Content-Type", tc.upstreamType)
+			resp.Header.Set("X-Upstream-Trace", "kept")
+			info.RelayFormat = tc.format
+			info.ChannelSetting.ForceFormat = tc.forceFormat
+
+			_, apiErr := tc.handler(c, info, resp)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.clientType, recorder.Header().Get("Content-Type"))
+			assert.Equal(t, "kept", recorder.Header().Get("X-Upstream-Trace"))
+			var answer map[string]any
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &answer))
+			assert.Contains(t, recorder.Body.String(), "hello")
+		})
+	}
+}
+
 // A client that asked for no usage (include_usage false, or empty
 // stream_options) used to lose a last chunk that carried usage unless it had
 // text, so the last tool call arguments or the finish_reason never arrived.

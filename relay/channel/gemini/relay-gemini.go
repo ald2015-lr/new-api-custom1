@@ -594,12 +594,15 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 
 	fullTextResponse.Usage = usage
 
+	// builtBody: the client gets a body new-api converted, not the upstream's.
+	builtBody := false
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
 		responseBody, err = common.Marshal(fullTextResponse)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
+		builtBody = true
 	case types.RelayFormatClaude:
 		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatClaude, fullTextResponse)
 		if err != nil {
@@ -610,11 +613,16 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 		responseBody = claudeRespStr
+		builtBody = true
 	case types.RelayFormatGemini:
 		break
 	}
 
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	if builtBody {
+		service.IOCopyJSONBytesGracefully(c, resp, responseBody)
+	} else {
+		service.IOCopyBytesGracefully(c, resp, responseBody)
+	}
 
 	return &usage, nil
 }
