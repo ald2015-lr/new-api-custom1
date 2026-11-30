@@ -878,15 +878,30 @@ test('plugin model selection shares the field state, preserves other sources, an
       models: ['custom-model', 'sora-2', 'sora-2'],
     },
     { ...plugins[0], channelTypes: [1], models: ['custom-model', 'video-a-1'] },
+    // A provider plugin that declares no models offers none to pick.
+    {
+      key: 'bare-relay',
+      name: 'Bare Relay',
+      icon: 'text:BR',
+      provider: true,
+      channelTypes: [1],
+      models: null,
+    },
   ]
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   const extensions = within(
     await screen.findByRole('group', { name: 'Plugin extensions' })
   )
+  expect(
+    extensions.queryByRole('button', { name: /^Bare Relay/ })
+  ).not.toBeInTheDocument()
   const sora = extensions.getByRole('button', { name: 'Sora Selected 1 / 2' })
   await user.click(sora)
   let dialog = within(screen.getByRole('dialog', { name: 'Configure Models' }))
+  expect(
+    dialog.queryByRole('tab', { name: 'Bare Relay' })
+  ).not.toBeInTheDocument()
   await user.click(dialog.getByRole('checkbox', { name: 'sora-2' }))
   await user.click(dialog.getByRole('tab', { name: 'Video A' }))
   expect(
@@ -936,6 +951,7 @@ test('plugin model shortcuts truncate long names and omit plugins without model 
       plugins={[
         { ...soraPlugin, name },
         { ...plugins[0], models: [] },
+        { ...plugins[1], models: null },
       ]}
       selected={[]}
       onConfigure={vi.fn()}
@@ -1547,6 +1563,62 @@ test('opening and reselecting an existing plugin preserves its saved configurati
   expect(screen.getByText('video-b-1')).toBeVisible()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
   expect(screen.getByLabelText('Priority')).toHaveValue(7)
+})
+
+test('a provider plugin without a model list opens, changes provider and keeps the channel models', async () => {
+  // A manifest need not declare models; older servers send null for them.
+  pluginOptions = [
+    ...plugins,
+    {
+      key: 'bare-relay',
+      name: 'Bare Relay',
+      icon: 'text:BR',
+      provider: true,
+      models: null,
+      relayRoutes: [
+        {
+          key: '/v1/chat/completions',
+          incoming_path: '/v1/chat/completions',
+          upstream_path: '/chat',
+          models: null,
+          default_enabled: true,
+        },
+      ],
+    },
+  ]
+  editingChannel = {
+    ...editingChannel,
+    type: 61,
+    setting: '{"task_plugin_key":"bare-relay"}',
+  }
+  const consoleError = vi.spyOn(console, 'error')
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  expect(await screen.findByDisplayValue('Existing channel')).toBeVisible()
+  const providerControl = screen.getByRole('button', {
+    name: 'Change provider',
+  })
+  expect(await within(providerControl).findByText('Bare Relay')).toBeVisible()
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  expect(
+    screen.getByRole('switch', { name: '/v1/chat/completions' })
+  ).toBeChecked()
+  expect(screen.getByText('All models')).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  const bareRelay = screen.getByRole('option', {
+    name: 'Bare Relay Plugin bare-relay',
+  })
+  expect(within(bareRelay).getByText('0 models')).toBeVisible()
+  await user.click(screen.getByRole('option', { name: /^Video A Plugin/ }))
+  await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
+  expect(screen.getByText('video-a-1')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(
+    screen.getByRole('option', { name: 'Bare Relay Plugin bare-relay' })
+  )
+  expect(screen.getByText('video-a-1')).toBeVisible()
+  expect(consoleError).not.toHaveBeenCalled()
 })
 
 test('an unavailable plugin keeps its identifier and binding when other fields are updated', async () => {

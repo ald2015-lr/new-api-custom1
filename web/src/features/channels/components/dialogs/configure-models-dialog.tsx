@@ -47,13 +47,13 @@ export function ConfigureModelsDialog(props: ConfigureModelsDialogProps) {
     props.initialPluginKey ? `plugin:${props.initialPluginKey}` : 'all'
   )
   const plugins =
-    props.plugins?.filter((plugin) => plugin.models.length > 0) ?? []
+    props.plugins?.filter((plugin) => (plugin.models ?? []).length > 0) ?? []
   const plugin = plugins.find((item) => `plugin:${item.key}` === source)
   const models = [
     ...new Set(
       plugin
-        ? plugin.models
-        : [...initialModels, ...plugins.flatMap((item) => item.models)]
+        ? (plugin.models ?? [])
+        : [...initialModels, ...plugins.flatMap((item) => item.models ?? [])]
     ),
   ]
   const onRedirect = props.onRedirect

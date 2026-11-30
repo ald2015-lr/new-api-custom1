@@ -31,6 +31,8 @@ const (
 	ModerationDetailRequestType   = "request_type"
 	ModerationDetailTokenPrompt   = "token_prompt"
 	ModerationDetailAmbiguousKeys = "ambiguous_keys"
+	// A task submission (Sora) whose prompt is not a string.
+	ModerationDetailNonTextPrompt = "non_text_prompt"
 )
 
 // Classes of a failed moderation call.

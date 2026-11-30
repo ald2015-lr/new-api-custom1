@@ -29,11 +29,14 @@ import {
 } from '../../lib/channel-form'
 import { PluginChannelRoutes } from '../plugin-channel-routes'
 
+// A route that names no models serves all of them: the server sends an empty
+// list for it, older servers null.
 const routes: PluginRelayRoute[] = [
   {
     key: '/v1/chat/completions',
     incoming_path: '/v1/chat/completions',
     upstream_path: '/chat',
+    models: [],
     default_enabled: true,
   },
   {
@@ -41,6 +44,7 @@ const routes: PluginRelayRoute[] = [
     incoming_path: '/v1/responses',
     upstream_path: '/chat',
     converter: 'openai_responses_to_openai_chat_completions',
+    models: null,
     default_enabled: false,
   },
 ]
@@ -86,6 +90,7 @@ test('a new channel shows each route at its plugin default and saves no switches
     screen.getByRole('switch', { name: '/v1/responses' })
   ).not.toBeChecked()
   expect(screen.getByText('1 of 2 on')).toBeInTheDocument()
+  expect(screen.getAllByText('All models')).toHaveLength(2)
   expect(savedRoutes()).toBeUndefined()
 })
 

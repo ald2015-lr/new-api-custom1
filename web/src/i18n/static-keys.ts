@@ -1111,6 +1111,7 @@ export const STATIC_I18N_KEYS = [
   'Request type',
   'Token-ID prompt',
   'Ambiguous JSON keys',
+  'Non-text prompt',
   'Lower false-positive risk',
   'Higher false-positive risk',
   'Selected automatically the first time moderation is turned on for this channel.',
