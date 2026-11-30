@@ -1274,3 +1274,61 @@ func TestGeminiStreamHandlersReportCutUpstream(t *testing.T) {
 		})
 	}
 }
+
+// A frame with usageMetadata counts written as 8.0 or "18" and finishReason
+// as its enum number used to fail to decode: the stream stopped there and the
+// frame with the last text was lost for every client format. The frame is now
+// delivered and its counts bill as integers.
+func TestGeminiStreamHandlersKeepAFrameWithLooseCountsAndFinishNumber(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const (
+		first = `{"candidates":[{"content":{"role":"model","parts":[{"text":"w001 "}]},"index":0}]}`
+		last  = `{"candidates":[{"content":{"role":"model","parts":[{"text":"w002 "}]},"finishReason":1,"index":0}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":8.0,"totalTokenCount":"18"}}`
+	)
+	for _, tc := range []struct {
+		format   types.RelayFormat
+		wantText string
+		wantStop string
+	}{
+		{types.RelayFormatOpenAI, `"content":"w002 "`, `"finish_reason":"stop"`},
+		{types.RelayFormatClaude, `"text":"w002 "`, `"stop_reason":"end_turn"`},
+		{types.RelayFormatGemini, `"text":"w002 "`, `"finishReason":1`},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:        tc.format,
+				IsStream:           true,
+				ShouldIncludeUsage: true,
+				DisablePing:        true,
+				OriginModelName:    "gemini-2.5-flash",
+				ChannelMeta:        &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				ClaudeConvertInfo:  &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+			}
+			info.SetEstimatePromptTokens(4)
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + first + "\n\ndata: " + last + "\n\n"))}
+
+			var usage *dto.Usage
+			var apiErr *types.NewAPIError
+			if tc.format == types.RelayFormatGemini {
+				usage, apiErr = GeminiTextGenerationStreamHandler(c, info, resp)
+			} else {
+				usage, apiErr = GeminiChatStreamHandler(c, info, resp)
+			}
+			require.Nil(t, apiErr)
+			got := recorder.Body.String()
+			assert.Contains(t, got, tc.wantText)
+			assert.Contains(t, got, tc.wantStop)
+			assert.NotContains(t, got, `"error"`)
+			assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
+			require.NotNil(t, usage)
+			assert.Equal(t, 10, usage.PromptTokens)
+			assert.Equal(t, 8, usage.CompletionTokens)
+		})
+	}
+}
