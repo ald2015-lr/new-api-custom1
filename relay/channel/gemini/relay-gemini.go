@@ -432,8 +432,16 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	toolCallIndexByChoice := make(map[int]map[string]int)
 	nextToolCallIndexByChoice := make(map[int]int)
 
+	// Function-call arguments that Gemini streams in pieces reach the client
+	// as one call with the complete arguments.
+	var partialCalls relayconvert.GeminiPartialFunctionCalls
 	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
-		response, isStop := streamResponseGeminiChat2OpenAI(geminiResponse)
+		prepared, prepareErr := partialCalls.Prepare(geminiResponse)
+		if prepareErr != nil {
+			logger.LogError(c, prepareErr.Error())
+			return false
+		}
+		response, isStop := streamResponseGeminiChat2OpenAI(prepared)
 
 		response.Id = id
 		response.Created = createAt
