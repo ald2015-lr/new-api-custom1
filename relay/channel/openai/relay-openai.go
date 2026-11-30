@@ -95,16 +95,23 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var usage = &dto.Usage{}
 	var lastStreamData string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
+	// pendingStreamData is an event the client has not got yet. A Claude or
+	// Gemini client gets each event when the next one arrives, because
+	// HandleFinalResponse converts the last one. An OpenAI client gets each
+	// event as soon as it arrives; only a usage-only event waits, and it is
+	// sent only to a client that asked for usage.
+	var pendingStreamData string
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+		if pendingStreamData != "" && (info.RelayFormat != types.RelayFormatOpenAI || info.ShouldIncludeUsage) {
+			if err := HandleStreamFormat(c, info, pendingStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
 				sr.Error(err)
 			}
 		}
+		pendingStreamData = ""
 		if len(data) > 0 {
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
@@ -114,6 +121,29 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
+				sr.Error(err)
+			}
+
+			if info.RelayFormat != types.RelayFormatOpenAI {
+				pendingStreamData = data
+				return
+			}
+			var chunk dto.ChatCompletionsStreamResponse
+			if err := common.UnmarshalJsonStr(data, &chunk); err == nil && chunk.Usage != nil {
+				if len(chunk.Choices) == 0 && service.ValidUsage(chunk.Usage) {
+					pendingStreamData = data
+					return
+				}
+				// The upstream is asked for usage to bill the request; a
+				// client that did not ask for it gets the chunk without it.
+				if !info.ShouldIncludeUsage {
+					if withoutUsage, err := ojson.Delete(data, "usage"); err == nil {
+						data = withoutUsage
+					}
+				}
+			}
+			if err := HandleStreamFormat(c, info, data, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
 				sr.Error(err)
 			}
 		}
@@ -152,16 +182,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp {
-			lastResp := lastStreamData
-			// The upstream is asked for usage to bill the request; a client
-			// that did not ask for it gets the chunk without it.
-			if !info.ShouldIncludeUsage && ojson.Get(lastResp, "usage").IsObject() {
-				if withoutUsage, err := ojson.Delete(lastResp, "usage"); err == nil {
-					lastResp = withoutUsage
-				}
-			}
-			_ = sendStreamData(c, info, lastResp, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
+		// Every other event has been sent; a usage-only last event waited
+		// for this decision.
+		if shouldSendLastResp && pendingStreamData != "" {
+			_ = sendStreamData(c, info, pendingStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
 

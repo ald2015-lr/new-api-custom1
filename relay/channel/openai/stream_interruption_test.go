@@ -3,8 +3,11 @@ package openai
 import (
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -179,6 +182,82 @@ func TestOaiStreamHandlerReportsCutUpstream(t *testing.T) {
 		assert.NotContains(t, recorder.Body.String(), `"error"`)
 		assert.False(t, info.StreamStatus.ResponseFailed())
 	})
+}
+
+// flushRecorder hands the body received so far to the test at every flush.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	flushes chan string
+}
+
+func (w *flushRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	w.flushes <- w.Header().Get("Content-Type") + "\n" + w.Body.String()
+}
+
+// An OpenAI client used to get each event only when the upstream sent the
+// next one, and with keepalive off not even the response headers before the
+// second event. Each event is relayed as soon as it arrives now; only a
+// usage-only event waits for the end, where include_usage decides on it.
+func TestOaiStreamHandlerRelaysEachEventWithoutWaitingForTheNext(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	const (
+		roleChunk  = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`
+		emptyChunk = `{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[]}`
+	)
+	for _, tc := range []struct {
+		name             string
+		includeUsage     bool
+		upstream, client []string
+	}{
+		{name: "include_usage", includeUsage: true,
+			upstream: []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, "[DONE]"},
+			client:   []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, "[DONE]"}},
+		{name: "include_usage false",
+			upstream: []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, "[DONE]"},
+			client:   []string{cutChatChunkOne, chatFinishChunk, "[DONE]"}},
+		{name: "usage before an empty last event", includeUsage: true,
+			upstream: []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, emptyChunk, "[DONE]"},
+			client:   []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, emptyChunk, "[DONE]"}},
+		{name: "usage before an empty last event, include_usage false",
+			upstream: []string{cutChatChunkOne, chatFinishChunk, chatUsageChunk, emptyChunk, "[DONE]"},
+			client:   []string{cutChatChunkOne, chatFinishChunk, emptyChunk, "[DONE]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream, upstreamWriter := io.Pipe()
+			t.Cleanup(func() { _ = upstreamWriter.Close() })
+			_, _, resp, info := newResponsesChatTestContext(t, "", true)
+			resp.Body = upstream
+			info.RelayMode = relayconstant.RelayModeChatCompletions
+			info.ShouldIncludeUsage = tc.includeUsage
+			recorder := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), flushes: make(chan string, 16)}
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+			done := make(chan *dto.Usage, 1)
+			go func() {
+				usage, apiErr := OaiStreamHandler(c, info, resp)
+				assert.Nil(t, apiErr)
+				done <- usage
+			}()
+
+			_, err := io.WriteString(upstreamWriter, sseBody(roleChunk))
+			require.NoError(t, err)
+			select {
+			case got := <-recorder.flushes:
+				assert.Equal(t, "text/event-stream\n"+sseBody(roleChunk), got)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the first event waited for the upstream's next one")
+			}
+
+			_, err = io.WriteString(upstreamWriter, sseBody(tc.upstream...))
+			require.NoError(t, err)
+			require.NoError(t, upstreamWriter.Close())
+			usage := <-done
+			assert.Equal(t, sseBody(append([]string{roleChunk}, tc.client...)...), recorder.Body.String())
+			assert.Equal(t, 5, usage.TotalTokens, "the upstream usage bills the request")
+		})
+	}
 }
 
 // Claude and Gemini clients reach an OpenAI-type channel through chat
