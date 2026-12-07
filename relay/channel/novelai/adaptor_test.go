@@ -6301,7 +6301,7 @@ func TestFreeFallbackOnTheNativeRoutes(t *testing.T) {
 		})
 	}
 
-	t.Run("WebP images are counted by the fallback", func(t *testing.T) {
+	t.Run("WebP images reach the client as a zip or as JSON, counted by the fallback", func(t *testing.T) {
 		webp, err := base64.StdEncoding.DecodeString("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")
 		require.NoError(t, err)
 		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
@@ -6329,6 +6329,27 @@ func TestFreeFallbackOnTheNativeRoutes(t *testing.T) {
 		}
 		assert.Equal(t, []string{"image_0.webp", "image_1.webp"}, names)
 		assert.Equal(t, 2, run.info.SettledImageCount(), "the relay counts the PNG entries only; the fallback counted these")
+
+		// The relay turns a zip into JSON from its PNG entries only, so the
+		// fallback answers a client that takes JSON in JSON itself.
+		header := jsonHeader.Clone()
+		header.Set("Accept", "application/json")
+		run, calls = send(t, free, relayconstant.RelayModeNovelAIGenerateImage, header,
+			`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":2,"image_format":"webp"}}`, 2)
+
+		require.Len(t, calls, 3)
+		assert.Equal(t, "application/json", run.recorder.Header().Get("Content-Type"))
+		var answer struct {
+			Images []struct {
+				Image string `json:"image"`
+			} `json:"images"`
+		}
+		require.NoError(t, common.Unmarshal(run.recorder.Body.Bytes(), &answer))
+		require.Len(t, answer.Images, 2)
+		for _, image := range answer.Images {
+			assert.Equal(t, base64.StdEncoding.EncodeToString(webp), image.Image)
+		}
+		assert.Equal(t, 2, run.info.SettledImageCount())
 	})
 
 	t.Run("keys are matched and changed as the client spells them", func(t *testing.T) {
