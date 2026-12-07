@@ -329,6 +329,7 @@ export const channelFormSchema = z
     novelai_presets_disabled: z.boolean().optional(), // NovelAI: no quality tags or UC preset on OpenAI-format requests by default
     novelai_hd_disabled: z.boolean().optional(), // NovelAI: no HD (1.5× Enhance) pass on OpenAI-format text-to-image requests
     novelai_upscale_enabled: z.boolean().optional(), // NovelAI: 2x upscale after generation (and HD)
+    novelai_free_fallback: z.boolean().optional(), // NovelAI: retry a 402 within Opus's free limits
     // NovelAI: requests that may wait for each busy key; null is a cleared
     // field, saved as the default (react-hook-form shows the default value
     // again for undefined).
@@ -713,6 +714,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   novelai_presets_disabled: false,
   novelai_hd_disabled: false,
   novelai_upscale_enabled: false,
+  novelai_free_fallback: false,
   novelai_queue_limit: NOVELAI_QUEUE_LIMIT_DEFAULT,
   upstream_quota_error_mask_enabled: false,
   upstream_quota_error_message: '',
@@ -824,6 +826,7 @@ export function transformChannelToFormDefaults(
   let novelAIPresetsDisabled = false
   let novelAIHDDisabled = false
   let novelAIUpscaleEnabled = false
+  let novelAIFreeFallback = false
   let novelAIQueueLimit = NOVELAI_QUEUE_LIMIT_DEFAULT
   let upstreamQuotaErrorMaskEnabled = false
   let upstreamQuotaErrorMessage = ''
@@ -875,6 +878,7 @@ export function transformChannelToFormDefaults(
       novelAIPresetsDisabled = parsed.novelai_presets_disabled === true
       novelAIHDDisabled = parsed.novelai_hd_disabled === true
       novelAIUpscaleEnabled = parsed.novelai_upscale_enabled === true
+      novelAIFreeFallback = parsed.novelai_free_fallback === true
       // The limit the server applies: unset or invalid is the default, and
       // a stored value above the maximum acts as the maximum.
       if (
@@ -1036,6 +1040,7 @@ export function transformChannelToFormDefaults(
     novelai_presets_disabled: novelAIPresetsDisabled,
     novelai_hd_disabled: novelAIHDDisabled,
     novelai_upscale_enabled: novelAIUpscaleEnabled,
+    novelai_free_fallback: novelAIFreeFallback,
     novelai_queue_limit: novelAIQueueLimit,
     upstream_quota_error_mask_enabled: upstreamQuotaErrorMaskEnabled,
     upstream_quota_error_message: upstreamQuotaErrorMessage,
@@ -1230,19 +1235,22 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   }
 
   // Only the NovelAI adaptor adds the web client's prompt presets, enhances
-  // (HD) and upscales its images and queues generations per key.
+  // (HD) and upscales its images, falls back to Opus's free limits on a 402
+  // and queues generations per key.
   if (formData.type === CHANNEL_TYPE_NOVELAI) {
     settingsObj.novelai_presets_disabled =
       formData.novelai_presets_disabled === true
     settingsObj.novelai_hd_disabled = formData.novelai_hd_disabled === true
     settingsObj.novelai_upscale_enabled =
       formData.novelai_upscale_enabled === true
+    settingsObj.novelai_free_fallback = formData.novelai_free_fallback === true
     settingsObj.novelai_queue_limit =
       formData.novelai_queue_limit ?? NOVELAI_QUEUE_LIMIT_DEFAULT
   } else {
     delete settingsObj.novelai_presets_disabled
     delete settingsObj.novelai_hd_disabled
     delete settingsObj.novelai_upscale_enabled
+    delete settingsObj.novelai_free_fallback
     delete settingsObj.novelai_queue_limit
   }
 
