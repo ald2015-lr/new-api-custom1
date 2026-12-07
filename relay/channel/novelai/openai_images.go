@@ -382,7 +382,7 @@ func imagesResponse(c *gin.Context, resp *http.Response, info *relaycommon.Relay
 		if response.OutputFormat == "" {
 			response.OutputFormat = final.format
 		}
-		item := openAIImageData{Seed: generation.Seed + int64(i), Size: final.size}
+		item := openAIImageData{Seed: generation.SeedOf(i), Size: final.size}
 		if output.ResponseFormat == "url" {
 			item.URL = DataURL(final.data, final.format)
 		} else {

@@ -249,7 +249,7 @@ func (s *imageStream) fail(sr *helper.StreamResult, err error) {
 // complete sends the completed event of sample's image; the last one
 // carries the usage of the images delivered with it.
 func (s *imageStream) complete(sample int, final renderedImage, last bool) error {
-	seed := s.generation.Seed + int64(sample)
+	seed := s.generation.SeedOf(sample)
 	usage := OpenAIImageUsage{}
 	if last {
 		usage = ImageUsage(s.generation.Tokens.Usage(s.delivered + 1))

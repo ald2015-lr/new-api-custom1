@@ -209,6 +209,8 @@ func TestServerLogLanguage(t *testing.T) {
 	assert.Equal(t, "渠道 #3 开启了向 OpenAI 发送用户安全标识，但本次启动的加密密钥是随机的（没有设置 CRYPTO_SECRET 或 SESSION_SECRET，也没有使用数据库里保存的登录签名密钥），发送给 OpenAI 的标识重启后会改变", common.LogText("send_safety_identifier is on for channel #%d but the crypto secret is random for this start (no CRYPTO_SECRET or SESSION_SECRET, and no login signing key kept in the database is in use); the identifier sent to OpenAI changes after a restart", 3))
 	assert.Equal(t, "已设置 SESSION_SECRET：用它签名登录，「重启或更新后保持用户登录」开关不起作用", common.LogText("SESSION_SECRET is set: it signs logins, and the keep users signed in after restarts setting has no effect"))
 	assert.Equal(t, "重启或更新后保持用户登录：无法读取或保存登录签名密钥（sqlite error 1），本次启动使用随机密钥，所有用户现在要重新登录，下次重启后也要再登录一次", common.LogText("keep users signed in after restarts: could not load the login signing key (%s); this start uses a random key, so every user must sign in again now and after the next restart", "sqlite error 1"))
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 返回 402（Not enough Anlas），该请求约需 62 Anlas；改按 Opus 免费规格重发：1536x1536 → 1024x1024, steps 40 → 28",
+		common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s", 3, 1, "Not enough Anlas", 62, "1536x1536 → 1024x1024, steps 40 → 28"))
 	common.SetLogLanguage("en")
 	assert.Equal(t, "channel #7 has 2 unfinished tasks", common.LogText(line, 7, 2))
 }

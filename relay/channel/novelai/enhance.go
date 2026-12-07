@@ -67,7 +67,7 @@ var (
 	enhanceTimeout = 60 * time.Second
 	hdBudget       = 120 * time.Second
 	hdCooldown     = 10 * time.Minute
-	// hdCannotPay holds, by the SHA-256 of the key, the hdRefusal of each
+	// hdCannotPay holds, by the SHA-256 of the key, the anlasRefusal of each
 	// key whose enhance NovelAI answered with 402.
 	hdCannotPay sync.Map
 )
@@ -154,6 +154,16 @@ func hdPrompt(prompt string) string {
 // client computes it (pixels = W x H of the request). It is not a billing
 // quantity: the logs show it, so that operators see what HD costs them.
 func enhanceAnlas(pixels, steps int, v5, medium bool) int {
+	return imageAnlas(pixels, steps, v5, medium, hdStrength)
+}
+
+// imageAnlas is NovelAI's price of one paid image of pixels (W x H of the
+// request) at steps, as its web client computes it; factor is what scales the
+// price of the image: an img2img's strength, an infill's
+// inpaintImg2ImgStrength, V3's SMEA (1.2, with DYN 1.4), 1 for a plain
+// generation. It is not a billing quantity: the logs show it, and the free
+// fallback compares requests on a key by it.
+func imageAnlas(pixels, steps int, v5, medium bool, factor float64) int {
 	stepFactor := 1.0
 	if medium {
 		stepFactor = 1 / 1.06521739
@@ -162,7 +172,7 @@ func enhanceAnlas(pixels, steps int, v5, medium bool) int {
 	if v5 {
 		base *= 1.5
 	}
-	return max(int(math.Ceil(base*hdStrength-1e-9)), 2)
+	return max(int(math.Ceil(base*factor-1e-9)), 2)
 }
 
 // hdSeed is the enhance seed of an image whose own seed is seed: SplitMix64's
@@ -312,18 +322,8 @@ func (p *hdPlan) requestBody(source string, seed int64) ([]byte, error) {
 		"width": p.width, "height": p.height, "image": source, "n_samples": 1,
 		"strength": hdStrength, "noise": hdNoise, "seed": seed, "extra_noise_seed": seed - 1, "color_correct": false,
 	}
-	if raw, ok := parameters["skip_cfg_above_sigma"]; ok && !isJSONNull(raw) {
-		// Variety+ grows with the square root of the canvas's area. The
-		// relay's own value is computed again at the HD canvas, as the web
-		// client computes it; any other number is scaled.
-		var sent float64
-		if common.Unmarshal(raw, &sent) == nil {
-			value := sent * math.Sqrt(float64(p.width*p.height)/float64(p.baseWidth*p.baseHeight))
-			if p.varietySigma > 0 && sent == p.varietySigma*math.Sqrt(float64(p.baseWidth*p.baseHeight)/varietyArea) {
-				value = p.varietySigma * math.Sqrt(float64(p.width*p.height)/varietyArea)
-			}
-			values["skip_cfg_above_sigma"] = value
-		}
+	if value, ok := scaledVariety(parameters["skip_cfg_above_sigma"], p.varietySigma, p.baseWidth, p.baseHeight, p.width, p.height); ok {
+		values["skip_cfg_above_sigma"] = value
 	}
 	for key, value := range values {
 		encoded, err := common.Marshal(value)
@@ -361,6 +361,24 @@ func (p *hdPlan) requestBody(source string, seed int64) ([]byte, error) {
 	}
 	body["parameters"] = encoded
 	return common.Marshal(body)
+}
+
+// scaledVariety is a request's Variety+ (skip_cfg_above_sigma, raw as sent
+// for a fromWidth x fromHeight canvas) for the same request at toWidth x
+// toHeight, as the web client computes it: Variety+ grows with the square root
+// of the canvas's area, so the model's own value (modelSigma's, 0 when the
+// model has none) is computed again at the new canvas, and any other number
+// is scaled. ok is false for an absent, null or non-numeric value, which
+// stays as sent.
+func scaledVariety(raw json.RawMessage, modelSigma float64, fromWidth, fromHeight, toWidth, toHeight int) (float64, bool) {
+	var sent float64
+	if raw == nil || isJSONNull(raw) || common.Unmarshal(raw, &sent) != nil {
+		return 0, false
+	}
+	if modelSigma > 0 && sent == modelSigma*math.Sqrt(float64(fromWidth*fromHeight)/varietyArea) {
+		return modelSigma * math.Sqrt(float64(toWidth*toHeight)/varietyArea), true
+	}
+	return sent * math.Sqrt(float64(toWidth*toHeight)/float64(fromWidth*fromHeight)), true
 }
 
 // errBaseSize fails the enhance of a base image whose size is not the
@@ -430,42 +448,52 @@ func enhanceSource(ctx context.Context, data []byte, base image.Point, width, he
 	return encodePNGBase64(coverResize(flat, flat.Bounds(), width, height)), nil
 }
 
-// hdRefusal is a 402 to an enhance: HD is skipped on the key until until,
-// or until a balance read shows at least needed Anlas (enhanceAnlas of the
-// refused call).
-type hdRefusal struct {
+// anlasRefusal is a 402 NovelAI answered on a key for want of Anlas: to an
+// enhance, which skips HD on the key (hdCannotPay), or to a base generation,
+// which sends the key's requests that cost as much within the free limits
+// (baseCannotPay, free.go). It lasts until until, or until a balance read
+// shows at least needed Anlas (the price of the cheapest refused call).
+type anlasRefusal struct {
 	at, until time.Time
 	needed    int
 }
 
 // reason is the refusal as a fallback reason.
-func (r hdRefusal) reason() string {
+func (r anlasRefusal) reason() string {
 	return "a 402 at " + r.at.Format(time.TimeOnly) + " marked the key out of Anlas until " + r.until.Format(time.TimeOnly)
 }
 
-// hdRefused is the refusal that skips HD on key now; an expired one is
-// forgotten.
-func hdRefused(key string) (hdRefusal, bool) {
+// activeRefusal is the refusal refusals holds for key now; an expired one
+// is forgotten.
+func activeRefusal(refusals *sync.Map, key string) (anlasRefusal, bool) {
 	id := sha256.Sum256([]byte(key))
-	value, ok := hdCannotPay.Load(id)
+	value, ok := refusals.Load(id)
 	if !ok {
-		return hdRefusal{}, false
+		return anlasRefusal{}, false
 	}
-	refusal := value.(hdRefusal)
+	refusal := value.(anlasRefusal)
 	if !time.Now().Before(refusal.until) {
-		hdCannotPay.CompareAndDelete(id, value)
-		return hdRefusal{}, false
+		refusals.CompareAndDelete(id, value)
+		return anlasRefusal{}, false
 	}
 	return refusal, true
 }
 
+// hdRefused is the refusal that skips HD on key now.
+func hdRefused(key string) (anlasRefusal, bool) {
+	return activeRefusal(&hdCannotPay, key)
+}
+
 // NoteAnlas records a NovelAI account balance read for key: enough Anlas
-// for the enhance a 402 refused lift the HD cooldown that 402 set. A smaller
-// balance leaves it, so the next request does not pay another 402.
+// for the call a 402 refused lift the cooldowns that 402 set on the key: HD's,
+// and the free fallback's. A smaller balance leaves them, so the next request
+// does not pay another 402.
 func NoteAnlas(key string, anlas int64) {
 	id := sha256.Sum256([]byte(key))
-	if value, ok := hdCannotPay.Load(id); ok && anlas >= int64(value.(hdRefusal).needed) {
-		hdCannotPay.CompareAndDelete(id, value)
+	for _, refusals := range []*sync.Map{&hdCannotPay, &baseCannotPay} {
+		if value, ok := refusals.Load(id); ok && anlas >= int64(value.(anlasRefusal).needed) {
+			refusals.CompareAndDelete(id, value)
+		}
 	}
 }
 
@@ -584,7 +612,7 @@ func (e *enhancer) image(sample int, base []byte) ([]byte, error) {
 	}
 	switch {
 	case resp.StatusCode == http.StatusPaymentRequired:
-		refusal := hdRefusal{at: time.Now(), needed: e.plan.anlas()}
+		refusal := anlasRefusal{at: time.Now(), needed: e.plan.anlas()}
 		refusal.until = refusal.at.Add(hdCooldown)
 		hdCannotPay.Store(sha256.Sum256([]byte(e.info.ApiKey)), refusal)
 		e.cooldownUntil = refusal.until

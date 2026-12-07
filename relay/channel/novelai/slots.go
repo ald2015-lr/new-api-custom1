@@ -40,10 +40,13 @@ import (
 
 // generationKey is a key a generation can use: its index among the channel's
 // keys (0 on a single-key channel) and the key, which goes upstream and is
-// never logged.
+// never logged. outOfAnlas tells that the free fallback of the request's
+// channel marked the key out of Anlas (baseCannotPay): like a key NovelAI
+// just refused, it comes after the channel's other keys.
 type generationKey struct {
-	index int
-	key   string
+	index      int
+	key        string
+	outOfAnlas bool
 }
 
 // generationLine is a held NovelAI key's line: the requests waiting for the
@@ -117,7 +120,8 @@ func isNovelAIImageHost(baseURL string) bool {
 // place at the back of its line, without waiting. Only keys with room count:
 // a free key, or one with fewer than limit requests waiting; none with room
 // is errGenerationQueueFull. Among them the keys NovelAI has not just refused
-// come first, then the least loaded (holding and waiting), then the
+// and the free fallback has not marked out of Anlas (outOfAnlas) come first,
+// then the least loaded (holding and waiting), then the
 // preferred position (the distributor's polling or random pick, -1 for
 // none), then the next tie after it under polling, a random tie under
 // random, and the first tie otherwise. Choosing and taking happen under one
@@ -150,7 +154,7 @@ func enterGenerationLine(keys []generationKey, preferred int, mode constant.Mult
 		return nil, errGenerationQueueFull
 	}
 	for _, i := range open {
-		if until, refused := generationRefused[ids[i]]; !refused || !until.After(now) {
+		if until, refused := generationRefused[ids[i]]; (!refused || !until.After(now)) && !keys[i].outOfAnlas {
 			pool = append(pool, i)
 		}
 	}
@@ -258,7 +262,9 @@ func releaseGenerationKey(id [sha256.Size]byte) {
 // it. The key is released once, by the first of: release, the end of
 // NovelAI's answer or the close of the response body (generationBody), or
 // the end of the client's request. A request with HD holds the key past the
-// base answer, through its enhance calls, as one job (Adaptor.DoRequest).
+// base answer, through its enhance calls, as one job (Adaptor.DoRequest). On
+// a channel with the free fallback the keys it marked out of Anlas come after
+// the others with room: full-size images from the keys with Anlas first.
 func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo) (func(), *types.NewAPIError) {
 	if info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl) {
 		return func() {}, nil
@@ -282,6 +288,11 @@ func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo) (func(), *types
 				}
 				keys, preferred, mode = candidates, pick, channel.ChannelInfo.MultiKeyMode
 			}
+		}
+	}
+	if info.ChannelOtherSettings.NovelAIFreeFallback {
+		for i := range keys {
+			_, keys[i].outOfAnlas = baseRefused(keys[i].key)
 		}
 	}
 	ticket, err := enterGenerationLine(keys, preferred, mode, limit)
