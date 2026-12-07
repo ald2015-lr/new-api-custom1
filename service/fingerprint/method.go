@@ -152,12 +152,12 @@ type KBFSuite struct {
 }
 
 // FCSuite is the finite-choice layer (spec §7.4, with the collapsed
-// permutation test described in Tests and Layout, and the combination of
-// the questions described in Combination). Each question's categories and
-// column layout come from DerivationSamples answers of the reference that
-// are never counted (probe.DeriveFCLayout with CategoryMinCount,
-// MaxCategories and AuditSamples); ReferenceSamples further answers fill
-// the reference row.
+// permutation test described in Tests and Layout, the questions that count
+// as tested described in Untested, and the combination of the questions
+// described in Combination). Each question's categories and column layout
+// come from DerivationSamples answers of the reference that are never
+// counted (probe.DeriveFCLayout with CategoryMinCount, MaxCategories and
+// AuditSamples); ReferenceSamples further answers fill the reference row.
 type FCSuite struct {
 	// Normalization describes probe.NormalizeFCAnswer; MaxAnswerRunes is
 	// its truncation length, measured from the function itself.
@@ -174,14 +174,19 @@ type FCSuite struct {
 	MaxCategories     int    `json:"max_categories"`
 	// Layout describes the committed column layout of the test table.
 	Layout string `json:"layout"`
+	// Untested states which questions an audit leaves untested (out of the
+	// combination and of fc_min_questions) and how a question whose
+	// collapsed table has a single non-empty column counts (toward
+	// fc_min_questions, not in the combination).
+	Untested string `json:"untested"`
 	// PermutationStream describes how the Monte Carlo permutation p-value of
 	// each question is drawn: the seed derivation, the generator, the draw
 	// order, the tie rule and the p formula, so that anyone holding the
 	// audit seed, the revealed batch and the answers can recompute every
 	// p-value, and a change to any of them changes the suite hash.
 	PermutationStream string `json:"permutation_stream"`
-	// Combination describes how the questions' p-values make p_fc and the
-	// independence it rests on.
+	// Combination describes which questions' p-values make p_fc, how, and
+	// the independence it rests on.
 	Combination string `json:"combination"`
 }
 
@@ -254,15 +259,21 @@ func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefi
 	// tested on a table collapsed with a layout fixed in advance (most
 	// frequent category, common categories, rare known categories, other)
 	// with a Monte Carlo permutation p-value, because with 10 audit answers
-	// the spec's merge rule leaves no testable table; the FC questions are
-	// combined with twice the smaller of Fisher's and the truncated Cauchy
-	// combination (a Bonferroni correction for using both) instead of the
-	// spec's Cauchy method alone, because they are asked in separate fresh
-	// requests and so give independent p-values, Fisher's method detects
-	// evidence spread over many questions and the Cauchy method a few
-	// questions that differ strongly; every Cauchy combination truncates its
-	// inputs at CauchyUpperClip, so an input with p = 1 cannot cancel
-	// another's evidence; the substitution rate is estimated from per-answer
+	// the spec's merge rule leaves no testable table; a question whose
+	// table has a single non-empty column (the reference and the audit
+	// answered within one column) counts as tested, with p = 1, toward
+	// fc_min_questions, so a model that answers most questions
+	// deterministically keeps a valid FC layer, but is left out of the
+	// combination, where it would only dilute the other questions'
+	// evidence; the FC questions are combined with twice the smaller of
+	// Fisher's and the truncated Cauchy combination (a Bonferroni
+	// correction for using both) instead of the spec's Cauchy method alone,
+	// because they are asked in separate fresh requests and so give
+	// independent p-values, Fisher's method detects evidence spread over
+	// many questions and the Cauchy method a few questions that differ
+	// strongly; every Cauchy combination truncates its inputs at
+	// CauchyUpperClip, so an input with p = 1 cannot cancel another's
+	// evidence; the substitution rate is estimated from per-answer
 	// disagreement rates with an item-block interval, because the spec's
 	// both-rounds count estimates about ε².
 	upperClip := strconv.FormatFloat(thresholds.CauchyUpperClip, 'g', -1, 64)
@@ -312,9 +323,10 @@ func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefi
 				CategoryMinCount:  s.FCCategoryMinCount,
 				MaxCategories:     s.FCMaxCategories,
 				Layout:            "categories: answers seen at least category_min_count times among the derivation_samples answers, most frequent first, at most max_categories; columns: the most frequent category, every other category making up at least 1/audit_samples of the derivation answers, one column for the remaining categories, and other; columns empty in both rows are dropped; the derivation answers are never counted in the reference row",
+				Untested:          "a question is untested, and counts neither in the combination nor toward fc_min_questions, only when a reference or audit count is negative, its reference row is empty or it has fewer than fc_min_audit_answers audit answers; a tested question whose collapsed table has fewer than two non-empty columns (every reference and audit answer in one column) is noted single_column and reported with p_j = 1, the exact permutation p-value of the only table its margins allow; it counts toward fc_min_questions but is left out of the combination, since it carries no evidence against the honest hypothesis; whether a table has a single column depends only on its column totals, which the permutation test conditions on, so the combined p_j stay independent and super-uniform",
 				PermutationStream: fmt.Sprintf("question q of an audit with seed s uses seed_q = the first 8 bytes, big-endian, of SHA-256(%q, s as 8 big-endian bytes, \"|\", q) and the generator rand.New(rand.NewPCG(seed_q, seed_q XOR %#x)) of Go's math/rand/v2, drawing bounded integers with Rand.IntN; the N pooled answers of the collapsed table are laid out column by column in table order, t_c copies of each column index; each of the fc_permutations draws continues a Fisher-Yates shuffle of that array from where the previous draw left it for R_obs steps, step i swapping positions i and i + IntN(N - i), and its audit row counts positions 0 to R_obs - 1; p = (1 + number of draws with X2_b >= X2_obs * (1 - %g)) / (fc_permutations + 1)",
 					judge.FCPermutationDomain, stats.SeedStreamXor, stats.PermutationTieTolerance),
-				Combination: "p_fc = min(1, 2 * min(p_F, p_C)) over the m tested questions, the Bonferroni-corrected minimum of two combinations, so P(p_fc <= alpha) <= P(p_F <= alpha / 2) + P(p_C <= alpha / 2) whatever their dependence: p_F is Fisher's method, P(chi2 with 2m degrees of freedom >= -2 * sum of ln p_j), for evidence spread over many questions; p_C is the truncated Cauchy combination, 1/2 - arctan(mean of tan(pi * (1/2 - p_j))) / pi with every p_j first clipped into [cauchy_clip, cauchy_upper_clip], for a few questions that differ strongly; every FC answer, of the audit and of the reference, comes from its own fresh single-turn request, so the p_j are independent under the honest hypothesis; a permutation p-value is at least 1 / (fc_permutations + 1) and super-uniform, so p_F rejects at most at its level, and the upper clip, which keeps a question with p_j near 1 from cancelling the others, lifts the level of p_C slightly",
+				Combination: "p_fc = min(1, 2 * min(p_F, p_C)) over the m tested questions not noted single_column (the result's combined count; p_fc = 1 when m = 0), the Bonferroni-corrected minimum of two combinations, so P(p_fc <= alpha) <= P(p_F <= alpha / 2) + P(p_C <= alpha / 2) whatever their dependence: p_F is Fisher's method, P(chi2 with 2m degrees of freedom >= -2 * sum of ln p_j), for evidence spread over many questions; p_C is the truncated Cauchy combination, 1/2 - arctan(mean of tan(pi * (1/2 - p_j))) / pi with every p_j first clipped into [cauchy_clip, cauchy_upper_clip], for a few questions that differ strongly; every FC answer, of the audit and of the reference, comes from its own fresh single-turn request, so the p_j are independent under the honest hypothesis; a permutation p-value is at least 1 / (fc_permutations + 1) and super-uniform, so p_F rejects at most at its level, and the upper clip, which keeps a question with p_j near 1 from cancelling the others, lifts the level of p_C slightly",
 			},
 			Lineup: LineupSuite{
 				Enabled:    s.StrictMode,

@@ -141,19 +141,44 @@ func (r KBFResult) Layer() LayerP {
 // key that is not a category of the question is counted as "other".
 type FCCounts map[string]map[string]int
 
+// Per-question notes of FCResult.Notes. FCSingleColumn marks a tested
+// question left out of the combination; the others say why a question is
+// untested.
+const (
+	// FCSingleColumn: the collapsed table has fewer than two non-empty
+	// columns (reference and audit answered within one column, e.g. both
+	// always gave the same answer), so p_j = 1: no deviation observed. The
+	// question counts toward FCMinQuestions but not in the combination.
+	FCSingleColumn = "single_column"
+	// FCNegativeCount: a reference or audit count is negative.
+	FCNegativeCount = "negative_count"
+	// FCNoReference: the reference row is empty.
+	FCNoReference = "no_reference"
+	// FCTooFewAnswers: fewer than FCMinAuditAnswers audit answers.
+	FCTooFewAnswers = "too_few_answers"
+	// FCNoPValue: the permutation p-value could not be computed.
+	FCNoPValue = "no_p_value"
+)
+
 // FCResult is the FC layer of one audit. PerQuestion holds the permutation
 // p-value p_j of every tested question, Questions their number and
-// Untested, sorted, the questions without information (a negative count,
-// fewer than FCMinAuditAnswers audit answers, no reference answer, or fewer
-// than two columns of the collapsed table with an answer in either row,
-// e.g. a question that reference and audit always answer the same way). P
-// is p_fc, the Bonferroni-corrected minimum of Fisher's and the truncated
-// Cauchy combination of the p_j (JudgeFC), 1 when nothing was tested.
+// Untested, sorted, the questions without information (a negative count, no
+// reference answer or fewer than FCMinAuditAnswers audit answers). Notes
+// maps a question to why it is untested, or to FCSingleColumn for a tested
+// question whose collapsed table has a single non-empty column (p_j = 1);
+// other tested questions have no note. SingleColumn is the number of
+// questions noted FCSingleColumn and Combined the number of the other
+// tested questions, the ones combined into P. P is p_fc, the
+// Bonferroni-corrected minimum of Fisher's and the truncated Cauchy
+// combination of their p_j (JudgeFC), 1 when Combined is 0.
 type FCResult struct {
 	PerQuestion  map[string]float64 `json:"per_question"`
 	P            float64            `json:"p"`
 	Questions    int                `json:"questions"`
+	Combined     int                `json:"combined"`
 	Untested     []string           `json:"untested"`
+	Notes        map[string]string  `json:"notes"`
+	SingleColumn int                `json:"single_column"`
 	Inconclusive bool               `json:"inconclusive"`
 	Reason       string             `json:"reason,omitempty"`
 }
@@ -201,9 +226,29 @@ func FCPermutationSeed(seed uint64, questionID string) uint64 {
 //     the same fixed layout), drawn from
 //     stats.NewSeededRand(FCPermutationSeed(seed, question)), so the result
 //     is reproducible from seed;
-//   - a question is untested when it has fewer than FCMinAuditAnswers audit
-//     answers, no reference answer, or fewer than two non-empty columns;
-//   - p_fc = min(1, 2·min(p_F, p_C)) over the m tested p_j (it replaces
+//   - a question is untested, and left out of the combination and of
+//     FCMinQuestions, only when a count is negative, its reference row is
+//     empty or it has fewer than FCMinAuditAnswers audit answers;
+//   - a tested question whose collapsed table has fewer than two non-empty
+//     columns is noted FCSingleColumn, reported with p_j = 1 (both margins
+//     allow that table only, so 1 is its exact permutation p-value) and
+//     counted toward FCMinQuestions, but left out of the combination (a
+//     further departure from spec §9.3, whose chi-square has no degrees of
+//     freedom there). It carries no evidence against the honest hypothesis,
+//     and a p_j = 1 term would only dilute the evidence of the others, as
+//     the Cochran–Mantel–Haenszel test ignores strata with a degenerate
+//     margin. Whether a table has a single column depends only on its
+//     column totals, which the permutation test conditions on, so given
+//     which questions are combined their p_j stay independent and
+//     super-uniform under the honest hypothesis. Counting the question
+//     still matters: a reference that always gives one answer is a sharp
+//     test, since any audit answer outside that column makes two columns
+//     and, against a reference row of hundreds of answers, a small p_j;
+//     leaving such questions out of FCMinQuestions would make the layer
+//     inconclusive for a model that answers most questions
+//     deterministically;
+//   - p_fc = min(1, 2·min(p_F, p_C)) over the m combined p_j, the tested
+//     questions not noted FCSingleColumn, and 1 when m = 0 (it replaces
 //     the Cauchy combination of spec §9.3): p_F = ChiSquareSF(−2·Σ ln p_j,
 //     2m) is Fisher's combination (stats.FisherCombine), which accumulates
 //     evidence spread thinly over many questions, and p_C the Cauchy
@@ -221,37 +266,59 @@ func FCPermutationSeed(seed uint64, questionID string) uint64 {
 //     little more (by 1% to 2% of α/2 in simulation), because the upper
 //     clip, which keeps a question with p_j near 1 from cancelling the
 //     others, lifts its most negative terms; the two often reject together,
-//     and the simulated size of p_fc stays below α for 8 to 100 questions
-//     (at α = 0.01: 0.0088 for 8, 0.0093 for 16, 0.0099 for 100). A
-//     question that fits the reference perfectly (p_j = 1) adds nothing to
-//     Fisher's sum and lowers the Cauchy mean by at most
-//     cot(π(1 − CauchyUpperClip))/m. Decide combines the layers, which may
-//     be dependent, with the truncated Cauchy method alone;
+//     and the simulated size of p_fc stays below α for 1 to 100 combined
+//     questions (at α = 0.01: 0.0050 for 1, 0.0071 for 2, 0.0088 for 8,
+//     0.0093 for 16, 0.0099 for 100), so also for a valid layer whose
+//     single-column questions leave fewer than FCMinQuestions to combine. A
+//     combined question whose columns fit the reference perfectly
+//     (p_j = 1) adds nothing to Fisher's sum and lowers the Cauchy mean by
+//     at most cot(π(1 − CauchyUpperClip))/m. Decide combines the layers,
+//     which may be dependent, with the truncated Cauchy method alone;
 //   - the layer is inconclusive below FCMinQuestions tested questions.
 //
 // The p_j are calibrated only when the layout does not depend on the
 // reference counts: registration derives it from separate answers.
 func JudgeFC(ref, obs FCCounts, questions map[string]probe.FCQuestion, th Thresholds, seed uint64) FCResult {
-	result := FCResult{PerQuestion: map[string]float64{}, P: 1, Untested: []string{}}
+	result := FCResult{PerQuestion: map[string]float64{}, P: 1, Untested: []string{}, Notes: map[string]string{}}
 	var ps []float64
 	for _, q := range slices.Sorted(maps.Keys(questions)) {
 		index, width := fcColumnIndex(questions[q])
 		refRow, refTotal, refOK := fcRow(ref[q], index, width)
 		obsRow, obsTotal, obsOK := fcRow(obs[q], index, width)
-		if !refOK || !obsOK || refTotal == 0 || obsTotal < max(th.FCMinAuditAnswers, 1) {
-			result.Untested = append(result.Untested, q)
-			continue
+		untested := ""
+		switch {
+		case !refOK || !obsOK:
+			untested = FCNegativeCount
+		case refTotal == 0:
+			untested = FCNoReference
+		case obsTotal < max(th.FCMinAuditAnswers, 1):
+			untested = FCTooFewAnswers
 		}
-		rng := stats.NewSeededRand(FCPermutationSeed(seed, q))
-		chi := stats.PermutationChiSquare2xC(refRow, obsRow, th.FCPermutations, rng)
-		if chi.DF == 0 || !validProbability(chi.P) {
+		var chi stats.ChiSquareResult
+		if untested == "" {
+			// With both rows non-empty and fewer than two non-empty columns
+			// this returns P = 1 and DF = 0 without drawing.
+			rng := stats.NewSeededRand(FCPermutationSeed(seed, q))
+			chi = stats.PermutationChiSquare2xC(refRow, obsRow, th.FCPermutations, rng)
+			if !validProbability(chi.P) {
+				untested = FCNoPValue
+			}
+		}
+		if untested != "" {
 			result.Untested = append(result.Untested, q)
+			result.Notes[q] = untested
 			continue
 		}
 		result.PerQuestion[q] = chi.P
+		if chi.DF == 0 {
+			result.Notes[q] = FCSingleColumn
+			result.SingleColumn++
+			continue
+		}
 		ps = append(ps, chi.P)
 	}
-	result.Questions = len(ps)
+	result.Questions = len(result.PerQuestion)
+	result.Combined = len(ps)
 	if len(ps) > 0 {
 		fisher := stats.FisherCombine(ps)
 		cauchy := stats.CauchyCombineClipped(ps, th.CauchyClip, th.CauchyUpperClip)
@@ -280,8 +347,12 @@ func (r FCResult) Layer() LayerP {
 // the questions, then a softmax over the models (a uniform prior). Only the
 // questions with at least one observed answer and a non-empty reference
 // row for every model are used, so all models are compared on the same
-// answers. The result is empty when no question is usable, when a count is
-// negative, or when alpha is not a finite non-negative number.
+// answers. A question whose audit answers all fall in one column is used
+// like any other, although JudgeFC leaves it out of its combination when
+// the reference's answers fall in that column too: across models it still
+// favours those whose reference answers concentrate in that column. The
+// result is empty when no question is usable, when a count is negative, or
+// when alpha is not a finite non-negative number.
 func AttributeFC(library map[string]FCCounts, obs FCCounts, questions map[string]probe.FCQuestion, alpha float64) map[string]float64 {
 	posterior := map[string]float64{}
 	models := slices.Sorted(maps.Keys(library))

@@ -222,8 +222,13 @@ type CalibrationScenario struct {
 	HardEvidence     int                         `json:"hard_evidence"`
 	Results          map[string]int              `json:"results"`
 	Layers           map[string]CalibrationLayer `json:"layers"`
-	// FCTestedMean is the mean number of FC questions an audit could test.
-	FCTestedMean float64 `json:"fc_tested_mean"`
+	// FCTestedMean is the mean number of FC questions an audit could test,
+	// and FCSingleColumnMean the mean number of them whose collapsed table
+	// had a single non-empty column (judge.FCSingleColumn: counted toward
+	// fc_min_questions with p_j = 1, left out of the combination); the
+	// difference is the mean number of questions combined into p_fc.
+	FCTestedMean       float64 `json:"fc_tested_mean"`
+	FCSingleColumnMean float64 `json:"fc_single_column_mean"`
 	// FCQuestionsDrawn is the number of FC questions over all the simulated
 	// audits and FCWithReplacement the number of them whose answers were,
 	// at least in part, drawn with replacement because the answering pool
@@ -382,8 +387,8 @@ func Calibrate(in CalibrationInput, def MethodDefinition, d Deps) (CalibrationRe
 			report.FCReferenceDoublingNeeded = report.FCFPR > limit
 		}
 		if 2*fc.Valid < report.Honest.Runs {
-			// Too few questions had answers in two categories or enough
-			// audit answers.
+			// Too few questions had enough audit answers and a reference
+			// answer (judge.JudgeFC).
 			report.Notes = append(report.Notes, "fc_layer_mostly_untested")
 		}
 	}
@@ -520,7 +525,7 @@ func (c *calibrator) scenario(rng *rand.Rand, name string, sub *SubstitutePool, 
 		}
 	}
 	var combined []float64
-	fcTested := 0
+	fcTested, fcSingleColumn := 0, 0
 	for range runs {
 		a := c.audit(&requestRouter{rng: rng, sub: sub, eps: eps, runLength: stickyRun})
 		s.Results[a.decision.Result]++
@@ -539,6 +544,7 @@ func (c *calibrator) scenario(rng *rand.Rand, name string, sub *SubstitutePool, 
 		}
 		if a.fc != nil {
 			fcTested += a.fc.Questions
+			fcSingleColumn += a.fc.SingleColumn
 			s.FCQuestionsDrawn += a.fcQuestions
 			s.FCWithReplacement += a.fcWithReplacement
 			if !a.fc.Inconclusive {
@@ -561,6 +567,7 @@ func (c *calibrator) scenario(rng *rand.Rand, name string, sub *SubstitutePool, 
 	if c.in.FC != nil {
 		s.Layers[judge.LayerFC] = c.layerStats(s.values.FC, runs)
 		s.FCTestedMean = float64(fcTested) / float64(max(runs, 1))
+		s.FCSingleColumnMean = float64(fcSingleColumn) / float64(max(runs, 1))
 	}
 	if mix != nil {
 		s.Mix = mix.finish(eps)

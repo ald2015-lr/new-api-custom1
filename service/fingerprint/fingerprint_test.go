@@ -1428,12 +1428,14 @@ func TestJudgeKBF(t *testing.T) {
 // TestJudgeFCAndAttribution checks the FC layer (per-question tables
 // collapsed with the committed layout into the separate categories, one
 // column for the rarer known categories and "other", a seeded permutation
-// p-value, untestable tables left out, twice the smaller of Fisher's and
-// the truncated Cauchy combination) and the multinomial attribution with
-// the distinguishability rules of §8.4 and §9.7.
+// p-value, only questions without reference or enough audit answers left
+// untested, a table with a single non-empty column counted as tested at
+// p_j = 1 but left out of the combination, twice the smaller of Fisher's
+// and the truncated Cauchy combination) and the multinomial attribution
+// with the distinguishability rules of §8.4 and §9.7.
 func TestJudgeFCAndAttribution(t *testing.T) {
 	th := judge.DefaultThresholds()
-	th.FCMinQuestions = 2
+	th.FCMinQuestions = 4
 	const seed = 42
 	layout := func(separate int, categories ...string) probe.FCQuestion {
 		return probe.FCQuestion{Categories: categories, Separate: separate}
@@ -1445,6 +1447,7 @@ func TestJudgeFCAndAttribution(t *testing.T) {
 		"q4": layout(2, "a", "b"),
 		"q5": layout(2, "a", "b"),
 		"q6": layout(2, "a", "b"),
+		"q7": layout(1, "a"),
 	}
 	ref := judge.FCCounts{
 		"q1": {"a": 100, probe.FCOther: 100},
@@ -1453,6 +1456,7 @@ func TestJudgeFCAndAttribution(t *testing.T) {
 		"q4": {"a": 5, "b": 5},
 		"q5": {"a": 150, "b": 150},
 		"q6": {},
+		"q7": {"a": 300},
 	}
 	obs := judge.FCCounts{
 		"q1": {"a": 1, "unlisted": 9},
@@ -1461,15 +1465,20 @@ func TestJudgeFCAndAttribution(t *testing.T) {
 		"q4": {"a": -1},
 		"q5": {"a": 2, "b": 2},
 		"q6": {"a": 5, "b": 5},
+		"q7": {"a": 7, "unlisted": 3},
 	}
 	got := judge.JudgeFC(ref, obs, questions, th, seed)
-	assert.Equal(t, 2, got.Questions)
-	assert.Equal(t, []string{"q3", "q4", "q5", "q6"}, got.Untested,
-		"one category answered, a negative count, fewer than 5 audit answers, no reference answer")
+	assert.Equal(t, [3]int{4, 1, 3}, [3]int{got.Questions, got.SingleColumn, got.Combined})
+	assert.Equal(t, []string{"q4", "q5", "q6"}, got.Untested)
+	// q3, which reference and audit answer the same way, is tested: its
+	// table has a single column, so p = 1 (no deviation observed). It counts
+	// toward FCMinQuestions (4 here) but is left out of the combination.
+	assert.Equal(t, map[string]string{"q3": judge.FCSingleColumn, "q4": judge.FCNegativeCount, "q5": judge.FCTooFewAnswers, "q6": judge.FCNoReference}, got.Notes)
+	assert.Equal(t, 1.0, got.PerQuestion["q3"])
 	// Each question draws from its own stream: the first 8 bytes of
 	// SHA-256("fc-permutation-v1|" ‖ seed (8 bytes, big-endian) ‖ "|" ‖ id).
 	// q2's table has the columns c1, c2, c3+c4 and other.
-	for q, rows := range map[string][2][]int{"q1": {{100, 100}, {1, 9}}, "q2": {{100, 80, 60, 2}, {3, 3, 2, 0}}} {
+	for q, rows := range map[string][2][]int{"q1": {{100, 100}, {1, 9}}, "q2": {{100, 80, 60, 2}, {3, 3, 2, 0}}, "q7": {{300, 0}, {7, 3}}} {
 		h := sha256.Sum256(slices.Concat([]byte("fc-permutation-v1|"), binary.BigEndian.AppendUint64(nil, seed), []byte("|"+q)))
 		streamSeed := binary.BigEndian.Uint64(h[:8])
 		assert.Equal(t, streamSeed, judge.FCPermutationSeed(seed, q))
@@ -1478,20 +1487,36 @@ func TestJudgeFCAndAttribution(t *testing.T) {
 	}
 	assert.Less(t, got.PerQuestion["q1"], 0.05)
 	assert.Greater(t, got.PerQuestion["q2"], 0.5)
-	tested := []float64{got.PerQuestion["q1"], got.PerQuestion["q2"]}
-	assert.Equal(t, min(1, 2*min(stats.FisherCombine(tested), stats.CauchyCombineClipped(tested, th.CauchyClip, th.CauchyUpperClip))), got.P,
-		"twice the smaller of Fisher's and the truncated Cauchy combination of the tested questions")
+	// q7's reference always gives one answer and the audit gave another
+	// three times: the three "other" answers all landing among the audit's
+	// 10 of 310 has probability C(10,3)/C(310,3) ≈ 2.4e-5, so p_j is at or
+	// next to the permutation floor 1/5000.
+	assert.LessOrEqual(t, got.PerQuestion["q7"], 2/float64(th.FCPermutations+1))
+	combined := []float64{got.PerQuestion["q1"], got.PerQuestion["q2"], got.PerQuestion["q7"]}
+	assert.Equal(t, min(1, 2*min(stats.FisherCombine(combined), stats.CauchyCombineClipped(combined, th.CauchyClip, th.CauchyUpperClip))), got.P,
+		"twice the smaller of Fisher's and the truncated Cauchy combination of the tested questions with two or more columns")
 	assert.False(t, got.Inconclusive)
 	assert.Equal(t, judge.LayerP{Layer: judge.LayerFC, P: got.P, Valid: true}, got.Layer())
 	assert.Equal(t, got, judge.JudgeFC(ref, obs, questions, th, seed), "reproducible from the audit seed")
+	withoutQ3 := maps.Clone(questions)
+	delete(withoutQ3, "q3")
+	assert.Equal(t, got.P, judge.JudgeFC(ref, obs, withoutQ3, th, seed).P, "a single-column question does not dilute p_fc")
+	// With only single-column questions tested nothing is combined: p_fc = 1
+	// and the layer is valid once enough questions were tested.
+	th.FCMinQuestions = 1
+	got = judge.JudgeFC(ref, obs, map[string]probe.FCQuestion{"q3": questions["q3"], "q6": questions["q6"]}, th, seed)
+	assert.Equal(t, [3]int{1, 1, 0}, [3]int{got.Questions, got.SingleColumn, got.Combined})
+	assert.Equal(t, judge.LayerP{Layer: judge.LayerFC, P: 1, Valid: true}, got.Layer())
 
-	th.FCMinQuestions = 3
+	th.FCMinQuestions = 5
 	got = judge.JudgeFC(ref, obs, questions, th, seed)
 	assert.True(t, got.Inconclusive)
 	assert.Equal(t, "too_few_questions", got.Reason)
 	got = judge.JudgeFC(ref, judge.FCCounts{}, questions, th, seed)
 	assert.Equal(t, 1.0, got.P)
-	assert.Equal(t, []string{"q1", "q2", "q3", "q4", "q5", "q6"}, got.Untested)
+	assert.Equal(t, []string{"q1", "q2", "q3", "q4", "q5", "q6", "q7"}, got.Untested)
+	assert.Equal(t, judge.FCNoReference, got.Notes["q6"])
+	assert.Equal(t, judge.FCTooFewAnswers, got.Notes["q3"])
 
 	// A question answered exactly like the reference has p = 1. It adds
 	// nothing to Fisher's sum, and the upper clip keeps it from cancelling
@@ -1581,7 +1606,10 @@ func TestJudgeFCAndAttribution(t *testing.T) {
 // that concentrates its answers, even when every question shifts only
 // moderately and in its own way (Fisher's half), as well as one that
 // answers only 1 or 2 of the 16 questions outside the reference's answers
-// (the Cauchy half).
+// (the Cauchy half). A batch most of whose questions the reference answers
+// deterministically stays testable and within α_audit, and its
+// single-column questions, left out of the combination, do not dilute the
+// detection of a substitute that sometimes answers them differently.
 func TestFCCollapsedTestSizeAndPower(t *testing.T) {
 	def := CurrentMethodDefinition(operation_setting.GetFingerprintSetting())
 	fc, th := def.Suite.FC, def.Thresholds
@@ -1720,6 +1748,30 @@ func TestFCCollapsedTestSizeAndPower(t *testing.T) {
 	single := slices.Clone(all16)
 	single[6] = disjoint
 	assert.GreaterOrEqual(t, layerRate(4, all16, single), 0.95)
+
+	// A reference that answers 9 of the 16 questions deterministically (the
+	// others as above): an honest audit answers each of them within the
+	// reference's single column, which counts as tested (p_j = 1), so the
+	// layer stays valid (layerRate requires it; with those questions left
+	// out only 7 would be tested), but is left out of the combination. Over
+	// 4000 fresh runs this batch is rejected at 0.0047 (95% upper bound
+	// 0.0074), where 4 or more rejections of 200 have a probability of
+	// about 1.6%. A substitute that gives another answer to those 9
+	// questions 30% of the time is always detected, and one that does so
+	// 10% of the time at 0.953 over 2000 runs; with the p_j = 1 terms in the
+	// combination, diluting the others' evidence, it was 0.83.
+	deterministic := slices.Concat(slices.Repeat([][]float64{{1}}, 9), shapes[:7])
+	assert.LessOrEqual(t, layerRate(5, deterministic, deterministic), 3.0/200)
+	for _, c := range []struct {
+		seed         uint64
+		share, least float64
+	}{{6, 0.3, 0.95}, {7, 0.1, 0.88}} {
+		differs := slices.Clone(deterministic)
+		for j := range 9 {
+			differs[j] = []float64{1 - c.share, c.share}
+		}
+		assert.GreaterOrEqual(t, layerRate(c.seed, deterministic, differs), c.least, "another answer %v of the time", c.share)
+	}
 }
 
 // TestDecideAndMonitoring checks the audit decision of spec §4.1/§9.5, the
@@ -3077,8 +3129,14 @@ func TestMethodVersions(t *testing.T) {
 	}
 	// It also states how the questions are combined and the independence
 	// that combination rests on.
-	for _, part := range []string{"min(1, 2 * min(p_F, p_C))", "Bonferroni", "Fisher's method", "truncated Cauchy", "[cauchy_clip, cauchy_upper_clip]", "fresh single-turn request"} {
+	for _, part := range []string{"min(1, 2 * min(p_F, p_C))", "not noted single_column", "p_fc = 1 when m = 0", "Bonferroni", "Fisher's method", "truncated Cauchy", "[cauchy_clip, cauchy_upper_clip]", "fresh single-turn request"} {
 		assert.Contains(t, def.Suite.FC.Combination, part)
+	}
+	// And which questions count as tested: a single-column table counts
+	// toward fc_min_questions at p_j = 1 but is left out of the
+	// combination, so the rule is part of the suite hash.
+	for _, part := range []string{"fc_min_audit_answers", "reference row is empty", "fewer than two non-empty columns", "p_j = 1", "single_column", "counts toward fc_min_questions but is left out of the combination", "column totals"} {
+		assert.Contains(t, def.Suite.FC.Untested, part)
 	}
 	assert.Equal(t, probe.TemplateVersion, def.Suite.TemplateVersion)
 	assert.Equal(t, 24, def.Suite.FC.MaxAnswerRunes)
@@ -3315,8 +3373,10 @@ type fakeSource struct {
 	failAfter atomic.Int64
 	// panicOn makes a request whose text starts with it panic.
 	panicOn string
-	// fcAnswer, when set, is the answer to every FC question.
-	fcAnswer string
+	// fcAnswer, when set, is the answer to every FC question after the
+	// source's first fcAnswerAfter answers to it.
+	fcAnswer      string
+	fcAnswerAfter int
 	// err is returned by every request when set.
 	err   error
 	calls atomic.Int64
@@ -3441,14 +3501,16 @@ func (f *fakeSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, e
 		return resp, err
 	case text == l3NormalPrompt:
 		return answer("ready")
-	case strings.HasPrefix(text, "Name a colour for card") && f.fcAnswer != "":
-		return answer(f.fcAnswer)
 	case strings.HasPrefix(text, "Name a colour for card"):
+		n := f.ask(text)
+		if f.fcAnswer != "" && n > f.fcAnswerAfter {
+			return answer(f.fcAnswer)
+		}
 		cycle := []string{"Red", "blue", "Red.", "green", " red", "Blue"}
 		if f.disc {
 			cycle = []string{"green", "violet", "green", "red"}
 		}
-		return answer(cycle[(f.ask(text)-1)%len(cycle)])
+		return answer(cycle[(n-1)%len(cycle)])
 	}
 	if m := fakeListEntries.FindStringSubmatch(text); m != nil {
 		count, _ := strconv.Atoi(m[1])
@@ -3902,14 +3964,17 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.Equal(t, baseline.Id, active.Id, "a partial registration supersedes nothing")
 
 	// The model is registered again. The target repeats its generated lists
-	// (a model asked the same question may) and gives one FC answer only.
-	// No item of the earlier bank comes back in the new secret batches, and
-	// with FC untestable no honest audit can pass, so the new baseline stays
-	// partial and the complete one stays active.
+	// (a model asked the same question may), and once its FC reference
+	// answers are taken it changes its answer to every FC question (as an
+	// upstream update might), so its holdout answers no longer fit its
+	// reference. No item of the earlier bank comes back in the new secret
+	// batches, and no honest simulated audit can pass, so the new baseline
+	// stays partial and the complete one stays active.
 	target.mu.Lock()
 	target.generated = 0
+	target.asks = nil
 	target.mu.Unlock()
-	target.fcAnswer = "Red"
+	target.fcAnswer, target.fcAnswerAfter = "Violet", f.settings.FCDerivationSamples+f.settings.FCReferenceSamples
 	f.settings.KBFMaxGenerationRounds = 12
 	repeatOptions := f.options
 	repeatOptions.KBFTargetItems = 30
@@ -3925,6 +3990,7 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	var repeatReport CalibrationReport
 	require.NoError(t, common.UnmarshalJsonStr(string(repeat.Calibration), &repeatReport))
 	assert.Zero(t, repeatReport.Honest.PassRate)
+	assert.Equal(t, repeatReport.Honest.Runs, repeatReport.Honest.Layers[judge.LayerFC].BelowAlpha, "every honest FC layer is valid and rejects")
 	assert.Contains(t, repeatReport.Notes, "not_activated_honest_audits_never_pass")
 	var repeatData BaselineData
 	require.NoError(t, common.UnmarshalJsonStr(string(repeat.Data), &repeatData))
@@ -4329,6 +4395,24 @@ func TestCalibrationHonestControl(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 20, shortReport.Honest.FCWithReplacement)
 	assert.Contains(t, shortReport.Notes, "fc_drawn_with_replacement")
+
+	// A model that gives one answer to every question: each honest table
+	// has a single column, which counts as tested at p_j = 1 but leaves
+	// nothing to combine, so every honest FC layer is valid with p_fc = 1,
+	// none rejects, and the report counts those questions.
+	same := &FCPool{Batches: fc.Batches, Categories: map[string][]string{}, Separate: map[string]int{}, Reference: map[string][]int{}, Honest: map[string][]string{}}
+	for _, id := range questions {
+		same.Categories[id], same.Separate[id], same.Reference[id] = []string{"a"}, 1, []int{300, 0}
+		same.Honest[id] = slices.Repeat([]string{"a"}, 10)
+	}
+	sameReport, err := Calibrate(CalibrationInput{Scope: "fc-same", ModelKey: "model-a", FC: same}, fewDef, Deps{Seed: 5})
+	require.NoError(t, err)
+	sameFC := sameReport.Honest.Layers[judge.LayerFC]
+	assert.Equal(t, [2]int{20, 0}, [2]int{sameFC.Valid, sameFC.BelowAlpha})
+	assert.Equal(t, [2]float64{1, 1}, [2]float64{sameFC.PMin, sameFC.PMax})
+	assert.Zero(t, sameReport.Honest.Rejections)
+	assert.Equal(t, [2]float64{8, 8}, [2]float64{sameReport.Honest.FCTestedMean, sameReport.Honest.FCSingleColumnMean})
+	assert.NotContains(t, sameReport.Notes, "fc_layer_mostly_untested")
 
 	_, err = Calibrate(CalibrationInput{Scope: "empty"}, def, Deps{})
 	assert.Error(t, err, "a calibration needs KBF or FC data")
