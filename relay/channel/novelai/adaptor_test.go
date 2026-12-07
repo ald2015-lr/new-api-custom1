@@ -1462,7 +1462,7 @@ func rejectedAtOnce(t *testing.T, info *relaycommon.RelayInfo) *types.NewAPIErro
 	t.Helper()
 	rejected := make(chan *types.NewAPIError, 1)
 	go func() {
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), info)
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), info, nil)
 		if apiErr == nil {
 			release()
 		}
@@ -1521,17 +1521,17 @@ func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 	assert.Equal(t, -1, waitingFor("pst-fifo"), "a key nobody waits for is free")
 
 	official := officialKey("pst-fifo", common.GetPointer(0))
-	release, apiErr := holdGeneration(queuedRequest(context.Background()), official)
+	release, apiErr := holdGeneration(queuedRequest(context.Background()), official, nil)
 	require.Nil(t, apiErr)
 	forwarder := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "http://10.0.0.2:3585", ApiKey: "pst-fifo"}}
-	releaseForwarder, apiErr := holdGeneration(queuedRequest(context.Background()), forwarder)
+	releaseForwarder, apiErr := holdGeneration(queuedRequest(context.Background()), forwarder, nil)
 	require.Nil(t, apiErr, "a forwarder queues for itself")
 	releaseForwarder()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	left := make(chan *types.NewAPIError)
 	go func() {
-		_, apiErr := holdGeneration(queuedRequest(ctx), officialKey("pst-fifo", nil))
+		_, apiErr := holdGeneration(queuedRequest(ctx), officialKey("pst-fifo", nil), nil)
 		left <- apiErr
 	}()
 	assert.Eventually(t, func() bool { return waitingFor("pst-fifo") == 1 }, 5*time.Second, time.Millisecond)
@@ -1547,13 +1547,13 @@ func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 	body := newGenerationBody(answering, release)
 	require.NoError(t, body.Close())
 	require.NoError(t, body.Close())
-	next, apiErr := holdGeneration(queuedRequest(context.Background()), official)
+	next, apiErr := holdGeneration(queuedRequest(context.Background()), official, nil)
 	require.Nil(t, apiErr)
 
 	// The end of the client's request releases a key nothing closed.
 	ended, end := context.WithCancel(context.Background())
 	next()
-	_, apiErr = holdGeneration(queuedRequest(ended), official)
+	_, apiErr = holdGeneration(queuedRequest(ended), official, nil)
 	require.Nil(t, apiErr)
 	end()
 	assert.Eventually(t, func() bool { return keyIsFree("pst-fifo") }, 5*time.Second, time.Millisecond)
@@ -1580,7 +1580,7 @@ func TestGenerationQueueLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "pst-limit-" + tc.name
 			info := officialKey(key, tc.limit)
-			release, apiErr := holdGeneration(queuedRequest(context.Background()), info)
+			release, apiErr := holdGeneration(queuedRequest(context.Background()), info, nil)
 			require.Nil(t, apiErr, "a free key is taken whatever the limit")
 			var waiters sync.WaitGroup
 			cancels := make([]context.CancelFunc, 0, tc.waiting)
@@ -1588,7 +1588,7 @@ func TestGenerationQueueLimit(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				cancels = append(cancels, cancel)
 				waiters.Go(func() {
-					_, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, tc.limit))
+					_, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, tc.limit), nil)
 					if assert.NotNil(t, apiErr) {
 						assert.Equal(t, context.Canceled.Error(), apiErr.Error())
 					}
@@ -1614,12 +1614,12 @@ func TestGenerationQueueLimit(t *testing.T) {
 
 	t.Run("an edited limit applies to new arrivals", func(t *testing.T) {
 		const key = "pst-limit-edited"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)), nil)
 		require.Nil(t, apiErr)
 		grants := make(chan grantedKey)
 		for n := 1; n <= 3; n++ {
 			go func() {
-				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)))
+				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)), nil)
 				grant := grantedKey{position: n, release: release}
 				if apiErr != nil {
 					grant.err = apiErr
@@ -1652,7 +1652,7 @@ func TestGenerationQueueCancellation(t *testing.T) {
 
 	t.Run("a waiter that leaves", func(t *testing.T) {
 		const key = "pst-cancel-leave"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.Nil(t, apiErr)
 		grants := make(chan grantedKey)
 		leave, cancel := context.WithCancel(context.Background())
@@ -1662,7 +1662,7 @@ func TestGenerationQueueCancellation(t *testing.T) {
 				ctx = leave
 			}
 			go func() {
-				release, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, nil))
+				release, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, nil), nil)
 				grant := grantedKey{position: n, release: release}
 				if apiErr != nil {
 					grant.err = apiErr
@@ -1719,9 +1719,9 @@ func TestGenerationQueueCancellation(t *testing.T) {
 		generationMaxWait = 20 * time.Millisecond
 		t.Cleanup(func() { generationMaxWait = 30 * time.Minute })
 		const key = "pst-cancel-timeout"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.Nil(t, apiErr)
-		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
 		assert.Equal(t, types.ErrorCodeNovelAIKeyBusy, apiErr.GetErrorCode())
@@ -1739,12 +1739,12 @@ func TestGenerationQueueCancellation(t *testing.T) {
 			generationLinesMu.Unlock()
 		})
 		const key = "pst-cancel-stop"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.Nil(t, apiErr)
 		grants := make(chan grantedKey)
 		for n := 1; n <= 2; n++ {
 			go func() {
-				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 				grant := grantedKey{position: n, release: release}
 				if apiErr != nil {
 					grant.err = apiErr
@@ -1767,7 +1767,7 @@ func TestGenerationQueueCancellation(t *testing.T) {
 			assert.True(t, types.IsSkipRetryError(apiErr), "the server that would retry it is stopping")
 			assert.Equal(t, stoppedMessage, apiErr.Error())
 		}
-		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey("pst-cancel-stop-free", nil))
+		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey("pst-cancel-stop-free", nil), nil)
 		require.NotNil(t, apiErr, "a free key takes no new generation either")
 		assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 		assert.Equal(t, stoppedMessage, apiErr.Error())
@@ -1803,7 +1803,8 @@ func occupy(t *testing.T, key string, waiting int) func() {
 // waiting, across every channel with the same key) that has room in its line,
 // and to a key NovelAI refused (401, 402, 403 or 429) only when no other has
 // room, for generationCooldown; so does a channel with the free fallback with
-// a key the fallback marked out of Anlas. Ties go to the distributor's pick,
+// a key the fallback marked out of Anlas, for a request not known to cost
+// less than NovelAI refused there. Ties go to the distributor's pick,
 // then to the next tie after it under polling, a random tie under random, and
 // the first tie otherwise. A request fails only when every key's line is full.
 func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
@@ -1888,10 +1889,12 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 		})
 	}
 
-	// The keys holdGeneration offers: those the free fallback marked out of
-	// Anlas come last when the request's channel has it on, whatever another
-	// channel with the same key does.
-	t.Run("a multi-key channel with the free fallback prefers its keys with Anlas", func(t *testing.T) {
+	// The keys holdGeneration offers: when the request's channel has the free
+	// fallback on, a key it marked out of Anlas comes last for a request not
+	// known to cost less than the cheapest one NovelAI refused on it (priced
+	// from the body as sent), whatever another channel with the same key does;
+	// a cheaper request goes to it as to any other key.
+	t.Run("a multi-key channel with the free fallback prefers its keys with Anlas for what the others cannot pay", func(t *testing.T) {
 		cacheEnabled := common.MemoryCacheEnabled
 		common.MemoryCacheEnabled = true
 		t.Cleanup(func() {
@@ -1901,20 +1904,34 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 		const channelID = 964_001
 		model.CacheUpdateChannel(&model.Channel{Id: channelID, Key: "pst-pick-free-a\npst-pick-free-b", Status: common.ChannelStatusEnabled,
 			ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}})
-		noteBaseRefusal("pst-pick-free-b", 20)
+		// NovelAI refused b a request of about 27 Anlas.
+		noteBaseRefusal("pst-pick-free-b", 27)
+		generation := func(parameters string) string {
+			return `{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{` + parameters + `}}`
+		}
 		for _, tc := range []struct {
-			on     bool
-			chosen string
-		}{{true, "pst-pick-free-a"}, {false, "pst-pick-free-b"}} {
+			name, body string
+			on         bool
+			chosen     string
+		}{
+			{"dearer than the refused one, about 62 Anlas", generation(`"width":1536,"height":1536,"steps":40`), true, "pst-pick-free-a"},
+			{"as dear as the refused one", generation(`"width":832,"height":1216,"steps":40`), true, "pst-pick-free-a"},
+			{"cheaper: free on Opus", generation(`"width":832,"height":1216,"steps":28`), true, "pst-pick-free-b"},
+			{"a body that gives no price", `{"input":"1girl","parameters":[]}`, true, "pst-pick-free-a"},
+			{"the free fallback off", generation(`"width":1536,"height":1536,"steps":40`), false, "pst-pick-free-b"},
+		} {
 			// The distributor picked b, as idle as a.
-			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeNovelAIGenerateImage, ChannelMeta: &relaycommon.ChannelMeta{
 				ChannelId: channelID, ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "https://image.novelai.net", ChannelIsMultiKey: true,
 				ChannelMultiKeyIndex: 1, ApiKey: "pst-pick-free-b", ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: tc.on},
 			}}
-			release, apiErr := holdGeneration(queuedRequest(context.Background()), info)
+			sent, closer, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+			require.NoError(t, err)
+			release, apiErr := holdGeneration(queuedRequest(context.Background()), info, sent)
 			require.Nil(t, apiErr)
-			assert.Equal(t, tc.chosen, info.ApiKey, "free fallback %v", tc.on)
+			assert.Equal(t, tc.chosen, info.ApiKey, tc.name)
 			release()
+			require.NoError(t, closer.Close())
 		}
 	})
 }
@@ -2173,7 +2190,7 @@ func TestGenerationSlotFreesOnceNovelAIAnswered(t *testing.T) {
 			c, _, resp, info := imageStreamContext(t, tc.body, tc.contentType, 1)
 			info.RelayMode, info.IsStream = tc.relayMode, tc.stream
 			info.ChannelMeta = &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "https://image.novelai.net", ApiKey: "pst-stalled-" + tc.mode, UpstreamModelName: tc.model}
-			release, apiErr := holdGeneration(c, info)
+			release, apiErr := holdGeneration(c, info, nil)
 			require.Nil(t, apiErr)
 			upstream := &endTracker{Reader: strings.NewReader(tc.body)}
 			resp.Body = newGenerationBody(io.NopCloser(upstream), release)
@@ -2209,13 +2226,13 @@ func TestGenerationSlotFreesOnceNovelAIAnswered(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/ai/generate-image", nil)
 		info := officialKey("pst-read-ahead", common.GetPointer(0))
-		release, apiErr := holdGeneration(c, info)
+		release, apiErr := holdGeneration(c, info, nil)
 		require.Nil(t, apiErr)
 		upstream := &endTracker{Reader: strings.NewReader(zipped)}
 		body := newGenerationBody(io.NopCloser(upstream), release)
 		defer body.Close()
 
-		_, apiErr = holdGeneration(c, info)
+		_, apiErr = holdGeneration(c, info, nil)
 		require.NotNil(t, apiErr, "NovelAI's answer is not read past the read-ahead while nothing takes it")
 		assert.False(t, upstream.ended.Load())
 		read, err := io.ReadAll(body)
@@ -2226,7 +2243,7 @@ func TestGenerationSlotFreesOnceNovelAIAnswered(t *testing.T) {
 		// A read waiting on a NovelAI that sends nothing more ends when the
 		// body closes (the idle timeout and the stream cleanup close it),
 		// which frees the slot.
-		release, apiErr = holdGeneration(c, info)
+		release, apiErr = holdGeneration(c, info, nil)
 		require.Nil(t, apiErr)
 		silent, _ := io.Pipe()
 		waiting := newGenerationBody(silent, release)
@@ -6604,5 +6621,45 @@ func TestFreeFallbackSkipsThePaidAttemptWhileTheKeyIsOutOfAnlas(t *testing.T) {
 		}
 		_, marked := baseRefused(key)
 		assert.False(t, marked)
+	})
+
+	// A multi-key channel sends a key out of Anlas the requests that cost less
+	// than the cheapest one NovelAI refused on it, as sendBase sends them there:
+	// one free on Opus is generated as asked, a dearer one goes in full to a key
+	// with Anlas, and a cheaper paid one is tried as asked first.
+	t.Run("a multi-key channel sends a key out of Anlas the requests that cost less", func(t *testing.T) {
+		cacheEnabled := common.MemoryCacheEnabled
+		common.MemoryCacheEnabled = true
+		t.Cleanup(func() { common.MemoryCacheEnabled = cacheEnabled })
+		const channelID = 964_002
+		const rich, poor = "pst-free-multi-rich", "pst-free-multi-poor"
+		model.CacheUpdateChannel(&model.Channel{Id: channelID, Key: rich + "\n" + poor, Status: common.ChannelStatusEnabled,
+			ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}})
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if call.authorization == "Bearer "+rich {
+				hdAnswered(w, r, call)
+				return
+			}
+			upstream.opusWithoutAnlas(w, r, call)
+		})
+		noteBaseRefusal(poor, 62)
+		// The distributor picked the key out of Anlas, as idle as the other.
+		meta := officialMeta(server, poor, free)
+		meta.ChannelId, meta.ChannelIsMultiKey, meta.ChannelMultiKeyIndex = channelID, true, 1
+		for _, tc := range []struct {
+			request, key string
+			shapes       []string
+		}{
+			{`,"size":"832x1216","steps":28`, poor, []string{"832x1216 steps 28"}},
+			{large, rich, []string{"1536x1536 steps 40"}},
+			{cheaper, poor, []string{"832x1216 steps 40", "832x1216 steps 28"}},
+		} {
+			before := len(upstream.recorded())
+			_, shapes := generate(t, meta, tc.request)
+			assert.Equal(t, tc.shapes, shapes, tc.request)
+			for _, call := range upstream.recorded()[before:] {
+				assert.Equal(t, "Bearer "+tc.key, call.authorization, tc.request)
+			}
+		}
 	})
 }

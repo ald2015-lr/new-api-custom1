@@ -60,8 +60,9 @@ import (
 // On NovelAI's own host a base 402 also marks the key out of Anlas for
 // freeCooldown (baseCannotPay): the key's requests that cost at least as much
 // as the cheapest one NovelAI refused go to the free shape at once, and a
-// multi-key channel sends new requests to its keys with Anlas first
-// (holdGeneration). A balance read with enough Anlas (NoteAnlas), a paid
+// multi-key channel sends every request not known to cost less to its keys
+// with Anlas first (holdGeneration); a cheaper one may go to the marked key
+// and is sent there as asked. A balance read with enough Anlas (NoteAnlas), a paid
 // request NovelAI accepts on the key, or a direct free call NovelAI rejects
 // for another reason than Anlas lifts the mark. A forwarder base URL may front
 // several accounts, so there every request is first sent as asked.

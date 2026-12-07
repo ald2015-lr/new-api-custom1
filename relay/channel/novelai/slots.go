@@ -40,9 +40,11 @@ import (
 
 // generationKey is a key a generation can use: its index among the channel's
 // keys (0 on a single-key channel) and the key, which goes upstream and is
-// never logged. outOfAnlas tells that the free fallback of the request's
-// channel marked the key out of Anlas (baseCannotPay): like a key NovelAI
-// just refused, it comes after the channel's other keys.
+// never logged. outOfAnlas tells that the key most likely cannot pay for the
+// request: the free fallback of the request's channel marked it out of Anlas
+// (baseCannotPay), and the request is not known to cost less than NovelAI
+// refused there. Like a key NovelAI just refused, it comes after the
+// channel's other keys.
 type generationKey struct {
 	index      int
 	key        string
@@ -120,7 +122,7 @@ func isNovelAIImageHost(baseURL string) bool {
 // place at the back of its line, without waiting. Only keys with room count:
 // a free key, or one with fewer than limit requests waiting; none with room
 // is errGenerationQueueFull. Among them the keys NovelAI has not just refused
-// and the free fallback has not marked out of Anlas (outOfAnlas) come first,
+// and that are not out of Anlas for the request (outOfAnlas) come first,
 // then the least loaded (holding and waiting), then the
 // preferred position (the distributor's polling or random pick, -1 for
 // none), then the next tie after it under polling, a random tie under
@@ -262,10 +264,18 @@ func releaseGenerationKey(id [sha256.Size]byte) {
 // it. The key is released once, by the first of: release, the end of
 // NovelAI's answer or the close of the response body (generationBody), or
 // the end of the client's request. A request with HD holds the key past the
-// base answer, through its enhance calls, as one job (Adaptor.DoRequest). On
-// a channel with the free fallback the keys it marked out of Anlas come after
-// the others with room: full-size images from the keys with Anlas first.
-func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo) (func(), *types.NewAPIError) {
+// base answer, through its enhance calls, as one job (Adaptor.DoRequest).
+//
+// On a multi-key channel with the free fallback, a key the fallback marked
+// out of Anlas comes after the others with room for a request not known to
+// cost less than the cheapest one NovelAI refused on the key: the key would
+// most likely refuse it again, and serve it reduced or not at all, while a
+// key with Anlas generates it in full. The request is priced by the free plan
+// of sent, the body as it goes (planFree), read only while a key of the
+// channel is marked. A cheaper request may be payable there, as sendBase
+// tries it, and goes to the key as to any other: one free on Opus is
+// generated there as asked.
+func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader) (func(), *types.NewAPIError) {
 	if info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl) {
 		return func() {}, nil
 	}
@@ -290,9 +300,20 @@ func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo) (func(), *types
 			}
 		}
 	}
-	if info.ChannelOtherSettings.NovelAIFreeFallback {
+	if info.ChannelOtherSettings.NovelAIFreeFallback && len(keys) > 1 {
+		// A single key has no other to come after.
+		var plan *freePlan
+		planned := false
 		for i := range keys {
-			_, keys[i].outOfAnlas = baseRefused(keys[i].key)
+			refusal, marked := baseRefused(keys[i].key)
+			if !marked {
+				continue
+			}
+			if !planned {
+				plan, _ = planFree(c, info, sent)
+				planned = true
+			}
+			keys[i].outOfAnlas = plan == nil || plan.anlas >= refusal.needed
 		}
 	}
 	ticket, err := enterGenerationLine(keys, preferred, mode, limit)

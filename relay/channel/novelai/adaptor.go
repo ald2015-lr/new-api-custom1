@@ -183,7 +183,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	} else if a.generation != nil && a.generation.hdSkip != "" {
 		logger.LogDebug(c, "NovelAI HD skipped: %s", a.generation.hdSkip)
 	}
-	release, apiErr := holdGeneration(c, info)
+	release, apiErr := holdGeneration(c, info, requestBody)
 	if apiErr != nil {
 		a.hd, a.upscale = nil, false
 		return nil, apiErr
