@@ -6224,8 +6224,9 @@ func TestFreeFallbackResizesEditInputs(t *testing.T) {
 // runNative sends a native NovelAI request in relay mode mode through the
 // adaptor, as NovelAIImageHelper does: the client's body as the replayable
 // body, DoRequest, and DoResponse when NovelAI answered 2xx. samples is the
-// reservation.
-func runNative(t *testing.T, meta relaycommon.ChannelMeta, mode int, header http.Header, body []byte, samples int) hdRun {
+// reservation; setup may change the context (its request or writer) before
+// the send.
+func runNative(t *testing.T, meta relaycommon.ChannelMeta, mode int, header http.Header, body []byte, samples int, setup ...func(*gin.Context)) hdRun {
 	t.Helper()
 	savedTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -6241,6 +6242,9 @@ func runNative(t *testing.T, meta relaycommon.ChannelMeta, mode int, header http
 	outbound, closer, err := relaycommon.NewOutboundJSONBody(body)
 	require.NoError(t, err)
 	defer closer.Close()
+	for _, change := range setup {
+		change(c)
+	}
 	resp, err := run.adaptor.DoRequest(c, run.info, outbound)
 	if run.err = err; err != nil {
 		return run
@@ -6482,6 +6486,108 @@ func TestFreeFallbackOnTheNativeRoutes(t *testing.T) {
 		assert.Equal(t, 1, run.info.SettledImageCount())
 		assert.Equal(t, 1245, run.adaptor.ServedTokens(GenerationTokens{}).PerImage)
 		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})), run.adaptor.ConsumeLogContent())
+	})
+}
+
+// serverWarnings collects the warning and error lines the server logs while a
+// test runs (captureWarnings).
+type serverWarnings struct {
+	mu    sync.Mutex
+	lines bytes.Buffer
+}
+
+func (w *serverWarnings) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lines.Write(p)
+}
+
+func (w *serverWarnings) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lines.String()
+}
+
+// captureWarnings sends the server's warning and error lines to the returned
+// collector until the test ends.
+func captureWarnings(t *testing.T) *serverWarnings {
+	t.Helper()
+	warnings := &serverWarnings{}
+	common.LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = warnings
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		common.LogWriterMu.Unlock()
+	})
+	return warnings
+}
+
+// A request the free fallback served is billed the images its free calls
+// generated, also when the client leaves before the answer reached it: the
+// server's warning that the client left names that count, not the images the
+// request reserved.
+func TestFreeFallbackWarningsNameTheImagesBilledWhenTheClientLeaves(t *testing.T) {
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	meta := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "pst-free-left",
+		ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIHDDisabled: true}}
+
+	// Three images at 1536x1536: NovelAI refuses the request and the third
+	// free call, so two images are generated, and the client's connection
+	// breaks on the first write of the answer.
+	for _, tc := range []struct {
+		name, path, body, warning string
+	}{
+		{"images", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","n":3}`,
+			"NovelAI response stopped before it reached the client, billing 2 images: broken pipe"},
+		{"images stream", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","n":3,"stream":true}`,
+			"NovelAI client left the stream after 0 of 2 images, billing 2 images"},
+		{"chat", "/v1/chat/completions", `{"model":"nai-diffusion-4-5-full","size":"1536x1536","n":3,"messages":[{"role":"user","content":"1girl"}]}`,
+			"NovelAI response stopped before it reached the client, billing 2 images: broken pipe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warnings := captureWarnings(t)
+			upstream.answerBase(t, inTurn(upstream.refuseAll, hdAnswered, hdAnswered, upstream.refuseAll))
+			run := runHD(t, context.Background(), meta, tc.path, tc.body, func(c *gin.Context) {
+				c.Writer = &failingWriter{ResponseWriter: c.Writer}
+			})
+			require.NoError(t, run.err)
+			assert.Equal(t, 2, run.info.SettledImageCount())
+			assert.Contains(t, warnings.String(), tc.warning)
+		})
+	}
+
+	// A native stream asking for three images makes one free call; the client
+	// leaves after its first event, which also ends NovelAI's answer.
+	t.Run("native stream", func(t *testing.T) {
+		warnings := captureWarnings(t)
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if samples, _ := call.parameter("n_samples").(float64); samples > 1 {
+				upstream.refuseAll(w, r, call)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: intermediate\ndata: {\"event_type\":\"intermediate\",\"samp_ix\":0,\"step_ix\":1}\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := runNative(t, meta, relayconstant.RelayModeNovelAIGenerateImageStream, http.Header{"Content-Type": {"application/json"}},
+			[]byte(`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":3,"stream":"sse"}}`), 3,
+			func(c *gin.Context) {
+				c.Request = c.Request.WithContext(ctx)
+				c.Writer = &cancelAfterWriter{ResponseWriter: c.Writer, needle: "intermediate", cancel: cancel}
+			})
+		require.NoError(t, run.err)
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		assert.Regexp(t, `NovelAI response stopped after \d+ bytes, billing 1 images: `, warnings.String())
 	})
 }
 

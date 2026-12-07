@@ -345,7 +345,8 @@ func ImageUsage(usage *dto.Usage) OpenAIImageUsage {
 // The billed quantity becomes the images the client received. Upstream
 // accepted the job (2xx) and may have spent Anlas, so every failure here
 // skips retries; one that loses the images charges nothing, and a client
-// that left keeps the reserved quantity, its usage included.
+// that left keeps the reserved quantity (the images generated, when the free
+// fallback served the request), its usage included.
 func imagesResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, generation *Generation, output ImageOutput, e *enhancer) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 	images, clientLeft, apiErr := readImages(c, resp, info, generation.NSamples)
@@ -367,7 +368,7 @@ func imagesResponse(c *gin.Context, resp *http.Response, info *relaycommon.Relay
 	releaseDelivery, err := e.deliverAll(images, finals, output.OutputFormat, output.Compression)
 	if err != nil {
 		openai.NovelAIClientLeft(info, err)
-		logger.LogWarn(c, common.LogText("NovelAI client left before the response reached it, billing the reserved %d images: %s", info.RequestedImageCount(), err.Error()))
+		logger.LogWarn(c, common.LogText("NovelAI client left before the response reached it, billing %d images: %s", info.SettledImageCount(), err.Error()))
 		return generation.Tokens.Usage(info.SettledImageCount()), nil
 	}
 	defer releaseDelivery()
@@ -399,7 +400,7 @@ func imagesResponse(c *gin.Context, resp *http.Response, info *relaycommon.Relay
 	c.Writer.WriteHeader(http.StatusOK)
 	if _, err := c.Writer.Write(encoded); err != nil {
 		openai.NovelAIClientLeft(info, err)
-		logger.LogWarn(c, common.LogText("NovelAI response stopped before it reached the client, billing the reserved %d images: %s", info.RequestedImageCount(), err.Error()))
+		logger.LogWarn(c, common.LogText("NovelAI response stopped before it reached the client, billing %d images: %s", info.SettledImageCount(), err.Error()))
 		return generation.Tokens.Usage(info.SettledImageCount()), nil
 	}
 	info.UpdateImageCount(int64(len(images)))
@@ -418,7 +419,7 @@ func readImages(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo
 	if err != nil {
 		if c.Request.Context().Err() != nil {
 			openai.NovelAIClientLeft(info, err)
-			logger.LogWarn(c, common.LogText("NovelAI client left before the response reached it, billing the reserved %d images: %s", info.RequestedImageCount(), err.Error()))
+			logger.LogWarn(c, common.LogText("NovelAI client left before the response reached it, billing %d images: %s", info.SettledImageCount(), err.Error()))
 			return nil, true, nil
 		}
 		return nil, false, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway, types.ErrOptionWithSkipRetry())

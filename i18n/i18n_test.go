@@ -211,6 +211,8 @@ func TestServerLogLanguage(t *testing.T) {
 	assert.Equal(t, "重启或更新后保持用户登录：无法读取或保存登录签名密钥（sqlite error 1），本次启动使用随机密钥，所有用户现在要重新登录，下次重启后也要再登录一次", common.LogText("keep users signed in after restarts: could not load the login signing key (%s); this start uses a random key, so every user must sign in again now and after the next restart", "sqlite error 1"))
 	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 返回 402（Not enough Anlas），该请求约需 62 Anlas；改按 Opus 免费规格重发：1536x1536 → 1024x1024, steps 40 → 28",
 		common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s", 3, 1, "Not enough Anlas", 62, "1536x1536 → 1024x1024, steps 40 → 28"))
+	assert.Equal(t, "NovelAI 响应在发送 9459 字节后中断，按 1 张图片计费: context canceled",
+		common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", 9459, 1, "context canceled"))
 	common.SetLogLanguage("en")
 	assert.Equal(t, "channel #7 has 2 unfinished tasks", common.LogText(line, 7, 2))
 }

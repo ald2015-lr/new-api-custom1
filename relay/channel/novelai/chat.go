@@ -111,7 +111,8 @@ func chatGenerationIntent(c *gin.Context, info *relaycommon.RelayInfo, request *
 // generation's for the images delivered (GenerationTokens), counted from the
 // request, never from the content: the images are not text. The billed
 // quantity becomes the images the client received; a client that left keeps
-// the reservation, its usage included, and a failure after the 2xx is final
+// the reservation (the images generated, when the free fallback served the
+// request), its usage included, and a failure after the 2xx is final
 // and charges nothing (on a stream it is an error chunk). A stream's images
 // all arrive at once, after NovelAI made them, so its throughput spans the
 // whole request (PerformanceWholeOutput). With HD or the upscale (e not nil)
@@ -124,7 +125,7 @@ func chatResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayIn
 	id, created, model := helper.GetResponseID(c), time.Now().Unix(), info.UpstreamModelName
 	clientLeft := func(err error) (*dto.Usage, *types.NewAPIError) {
 		openai.NovelAIClientLeft(info, err)
-		logger.LogWarn(c, common.LogText("NovelAI response stopped before it reached the client, billing the reserved %d images: %s", info.RequestedImageCount(), err.Error()))
+		logger.LogWarn(c, common.LogText("NovelAI response stopped before it reached the client, billing %d images: %s", info.SettledImageCount(), err.Error()))
 		return generation.Tokens.Usage(info.SettledImageCount()), nil
 	}
 	if info.IsStream {
