@@ -56,7 +56,8 @@ import (
 // operational settings captured in the plan (RegistrationSettings), so that
 // what runs is what the administrator confirmed.
 
-// Registration layers (RegistrationOptions.Layers), in the order they run.
+// Registration layers (RegistrationOptions.Layers) in the order a plan lists
+// them, which its hash covers. A run takes FC before KBF (RunRegistration).
 var registrationLayers = []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}
 
 // Names of the steps that are not per round, pass or question.
@@ -161,7 +162,9 @@ type RegistrationPlan struct {
 	Hash             string               `json:"hash"`
 
 	// kbfRoundUSD and postRoundUSD let a run decide whether another KBF
-	// generation round still fits the budget.
+	// generation round still fits the budget. postRoundUSD estimates the
+	// steps that run after the rounds; the run counts the ones before them
+	// (L1 and FC) at what they actually cost.
 	kbfRoundUSD  float64
 	postRoundUSD float64
 }
@@ -469,8 +472,12 @@ func RunRegistration(ctx context.Context, runID int64, progress func(done, total
 	if err := r.prepare(); err != nil {
 		return r.fail(err)
 	}
+	// FC runs before KBF: the KBF generation rounds go on while the budget
+	// covers another round and the steps after the rounds, and what ran
+	// before them counts at its actual cost rather than at the plan's
+	// estimate, which assumes long answers and can be far above it.
 	steps := []func() error{
-		r.stepL1, r.stepKBF, r.stepFC, r.stepL3, r.stepL0, r.stepFinalize, r.stepCalibration, r.activate,
+		r.stepL1, r.stepFC, r.stepKBF, r.stepL3, r.stepL0, r.stepFinalize, r.stepCalibration, r.activate,
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {

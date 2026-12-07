@@ -317,11 +317,11 @@ func (e *registrationEstimator) estimate() []PlanStep {
 	if e.layer(LayerL1) {
 		steps = append(steps, e.l1())
 	}
-	if e.layer(LayerKBF) {
-		steps = append(steps, e.kbf()...)
-	}
 	if e.layer(LayerFC) {
 		steps = append(steps, e.fc()...)
+	}
+	if e.layer(LayerKBF) {
+		steps = append(steps, e.kbf()...)
 	}
 	if e.layer(LayerL3) {
 		steps = append(steps, e.l3())
@@ -336,9 +336,11 @@ func (e *registrationEstimator) estimate() []PlanStep {
 			"Offline: %d honest, %d substitution and %d mixed simulated audits resampled from the stored answers; no upstream request.",
 			cal.HonestRuns, cal.SubstitutionRuns*len(e.discs), mixed)})
 	}
-	// What a run still has to pay for once KBF generation rounds are over.
-	for _, step := range steps {
-		if !slices.Contains([]string{"l1", "kbf_generation", "kbf_discrimination", "kbf_stability"}, step.Name) {
+	// What a run still has to pay for once the KBF generation rounds are
+	// over: the steps after the last of them. The steps before them have
+	// run by then, and the run counts what they actually cost.
+	if last := slices.IndexFunc(steps, func(s PlanStep) bool { return s.Name == "kbf_stability" }); last >= 0 {
+		for _, step := range steps[last+1:] {
 			e.postRoundUSD += step.CostUSD
 		}
 	}

@@ -42,11 +42,12 @@ import (
 // first answer no discriminator answer matches is accepted with that answer
 // as its reference value. Rounds continue until the target number of items
 // is accepted, the round limit is reached or the budget would not cover
-// another round and the remaining steps. The accepted items are shuffled
-// into batches; then the target answers every batched item once more (the
-// self-check that gives p0), FreshPasses more times (the honest pool of the
-// calibration), and every discriminator answers them again (the
-// substitution pools).
+// another round and the steps after the rounds; the FC layer runs before
+// the rounds, so its actual cost is already spent and counted then. The
+// accepted items are shuffled into batches; then the target answers every
+// batched item once more (the self-check that gives p0), FreshPasses more
+// times (the honest pool of the calibration), and every discriminator
+// answers them again (the substitution pools).
 
 // KBF candidate statuses.
 const (
@@ -200,7 +201,10 @@ func (r *registrationRun) stepKBF() error {
 	return r.kbfPasses()
 }
 
-// kbfStopReason says why no further generation round starts, or "".
+// kbfStopReason says why no further generation round starts, or "". The
+// budget check adds to the run's spending so far (L1, FC and the earlier
+// rounds) the average cost of a round and the plan's estimate of the steps
+// after the rounds.
 func (r *registrationRun) kbfStopReason(round int) string {
 	accepted := len(r.kbfCandidates(0, kbfAccepted))
 	switch {
@@ -208,9 +212,9 @@ func (r *registrationRun) kbfStopReason(round int) string {
 		return kbfStopTarget
 	case round > r.progress.Settings.KBFMaxGenerationRounds:
 		return kbfStopMaxRounds
-	case round == 1 || 2*accepted < r.def.Suite.KBF.BatchSize:
-		// Without one batch the run needs more items whatever they cost; the
-		// budget guard stops it if it must.
+	case round == 1 || accepted < max((r.def.Suite.KBF.BatchSize+1)/2, r.def.Thresholds.KBFMinValid):
+		// Without one batch (kbfSelect's minimum) the run needs more items
+		// whatever they cost; the budget guard stops it if it must.
 		return ""
 	}
 	spent, _ := r.budget.totals()

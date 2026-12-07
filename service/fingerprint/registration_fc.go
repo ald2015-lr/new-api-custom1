@@ -39,7 +39,10 @@ import (
 // calibration), and every discriminator answers it SubstituteSamples times
 // (the substitution pools). Choosing the categories from the answers that
 // are then counted would inflate the counts of the chosen categories and
-// break the exchangeability the permutation test relies on.
+// break the exchangeability the permutation test relies on. A run takes the
+// FC layer right after L1, before the KBF generation rounds, whose budget
+// check then counts what FC actually cost; neither layer reads the other's
+// results.
 
 // fcGenerationRounds bounds the requests that generate FC prompts.
 const fcGenerationRounds = 4

@@ -3701,8 +3701,9 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	for _, s := range plan.Steps {
 		stepNames = append(stepNames, s.Name)
 	}
-	assert.Equal(t, []string{"l1", "kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution",
-		"fc_generation", "fc_derivation", "fc_reference", "fc_holdout", "fc_substitution", "l3", "l0", "calibration"}, stepNames)
+	assert.Equal(t, []string{"l1", "fc_generation", "fc_derivation", "fc_reference", "fc_holdout", "fc_substitution",
+		"kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution", "l3", "l0", "calibration"}, stepNames,
+		"the plan lists the steps in run order: FC before KBF")
 	assert.Positive(t, plan.Requests)
 	assert.Positive(t, plan.CostUSD)
 	assert.True(t, plan.Activates, "a registration with L1, KBF and FC activates its baseline")
@@ -3725,8 +3726,8 @@ func TestRegistrationEndToEnd(t *testing.T) {
 		}}, nil
 	}})
 
-	// The target stops answering at the first KBF generation request, right
-	// after its L1 counts: the discriminator has not yet met the target's
+	// The target stops answering at its first FC generation request, right
+	// after its 37 L1 counts: the discriminator has not yet met the target's
 	// parameters, and the resumed run must still find out that it rejects
 	// them.
 	f.sources["model-a"].failAfter.Store(37)
@@ -3743,8 +3744,12 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.InDelta(t, bill.usd, failed.CostEstimate, 1e-12, "a failed run records exactly what it spent")
 	bill.mu.Unlock()
 
-	// It stops again during the first KBF stability step.
-	f.sources["model-a"].failAfter.Store(150)
+	// It stops again during the first KBF stability step, after the whole FC
+	// layer: its 38 requests so far, one FC generation request, the answers
+	// to the 8 FC questions and the 2 requests of the first KBF generation
+	// round are followed by 10 stability answers.
+	fcAnswers := f.settings.FCDerivationSamples + f.settings.FCReferenceSamples + f.settings.FCHoldoutSamples
+	f.sources["model-a"].failAfter.Store(int64(38 + 1 + 8*fcAnswers + 2 + 10))
 	err = RunRegistration(context.Background(), run.Id, nil)
 	require.ErrorAs(t, err, &message)
 	assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
@@ -3756,7 +3761,12 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.FpBaselineStatusFailed, baseline.Status, "a baseline that is not finished never counts")
 	require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &progress))
-	assert.Equal(t, []string{"l1_target", "l1_disc_" + strconv.FormatInt(f.disc.Id, 10), "kbf_r01_generate", "kbf_r01_discriminate"}, progress.Completed)
+	completed := []string{"l1_target", "l1_disc_" + strconv.FormatInt(f.disc.Id, 10), "fc_generate"}
+	for i := 1; i <= 8; i++ {
+		completed = append(completed, fmt.Sprintf("fc_q%03d", i))
+	}
+	assert.Equal(t, append(completed, "kbf_r01_generate", "kbf_r01_discriminate"), progress.Completed,
+		"every FC step runs before the KBF generation rounds")
 
 	f.sources["model-a"].failAfter.Store(0)
 	var reports [][2]int
@@ -4014,6 +4024,44 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, active)
 	assert.Equal(t, baseline.Id, active.Id)
+}
+
+// TestRegistrationKBFBudgetCountsActualFCCost checks the budget check of the
+// KBF generation rounds when the plan overestimates the FC layer by far, as
+// the plan of a reasoning source does: the fake target answers with 10
+// output tokens where the plan expects a reasoning answer. With a cap below
+// the FC estimate alone but above what the run actually costs, generation
+// goes on past its second round to the target number of items, because the
+// FC layer has already run and counts at its actual cost; the cap holds.
+func TestRegistrationKBFBudgetCountsActualFCCost(t *testing.T) {
+	f := newRegistrationFixture(t)
+	f.settings.KBFMaxGenerationRounds = 8
+	opts := f.options
+	opts.FCQuestions, opts.KBFTargetItems, opts.MaxUSD = 16, 150, 1.5
+	plan, run := f.startRun(t, opts)
+	fcEstimate := 0.0
+	for _, s := range plan.Steps {
+		if strings.HasPrefix(s.Name, "fc_") {
+			fcEstimate += s.CostUSD
+		}
+	}
+	require.Greater(t, fcEstimate, opts.MaxUSD, "the FC estimate alone is above the cap")
+
+	require.NoError(t, RunRegistration(context.Background(), run.Id, nil))
+	done, err := model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
+	assert.LessOrEqual(t, done.CostEstimate, opts.MaxUSD, "the run spends within the cap")
+	assert.Less(t, done.CostEstimate, fcEstimate/4, "the whole run costs a fraction of the FC estimate")
+	baseline, err := model.GetFpBaseline(done.BaselineId)
+	require.NoError(t, err)
+	var data BaselineData
+	require.NoError(t, common.UnmarshalJsonStr(string(baseline.Data), &data))
+	require.NotNil(t, data.KBF)
+	assert.Equal(t, [2]any{"target", 150}, [2]any{data.KBF.Stopped, data.KBF.Items}, "generation is not stopped by the budget")
+	assert.Greater(t, data.KBF.Rounds, 2)
+	require.NotNil(t, data.FC)
+	assert.Equal(t, 16, data.FC.Questions)
 }
 
 // TestRegistrationRefusals checks that a registration refuses to run what
