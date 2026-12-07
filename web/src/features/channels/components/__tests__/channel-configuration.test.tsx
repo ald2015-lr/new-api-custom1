@@ -2105,6 +2105,10 @@ test('a NovelAI channel without a free fallback setting shows it off, unmarked, 
   expect(fallback).toHaveAccessibleDescription(/1024x1024/)
   expect(fallback).toHaveAccessibleDescription(/28 steps/)
   expect(fallback).toHaveAccessibleDescription(/only NovelAI Opus/i)
+  // A multi-key channel moves only the requests that cost as much.
+  expect(fallback).toHaveAccessibleDescription(
+    /requests that cost as much go straight to the free limits, and a multi-key channel sends them to its other keys first/
+  )
   await user.click(fallback)
   expect(fallback).toBeChecked()
   expect(requestTab).toHaveAccessibleName(/Configured/)
