@@ -39,8 +39,11 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"regexp"
 	"runtime"
 	"slices"
@@ -60,8 +63,12 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/glebarez/sqlite"
+	sqlmysql "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -2930,27 +2937,133 @@ func (d *deadlineRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
 // testDataKey seals the bank and the registration state in these tests.
 var testDataKey = strings.Repeat("ab", 32)
 
-// useTestDatabase points model.DB at a fresh in-memory SQLite database
-// holding the fingerprint tables and channels, and sets the data key.
+// useTestDatabase points model.DB at a fresh database holding the
+// fingerprint tables and channels, sets the main database type the model
+// layer branches on (both restored after the test), and sets the data key.
+//
+// By default (or with FP_TEST_DB=sqlite) the database is an in-memory
+// SQLite one. FP_TEST_DB=mysql or FP_TEST_DB=postgres runs the test on
+// MySQL or PostgreSQL instead, on the loopback server that TEST_MYSQL_DSN
+// or TEST_POSTGRES_DSN names:
+//
+//	FP_TEST_DB=mysql TEST_MYSQL_DSN='root@tcp(127.0.0.1:3306)/mysql?parseTime=true&charset=utf8mb4' go test ./service/fingerprint/
+//	FP_TEST_DB=postgres TEST_POSTGRES_DSN='postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable' go test ./service/fingerprint/
+//
+// See openServerTestDatabase for what is created and removed there.
 func useTestDatabase(t *testing.T) {
 	t.Helper()
-	name := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
-	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	kind := common.DatabaseType(os.Getenv("FP_TEST_DB"))
+	var db *gorm.DB
+	switch kind {
+	case "", common.DatabaseTypeSQLite:
+		kind = common.DatabaseTypeSQLite
+		name := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+		var err error
+		db, err = gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		// One connection: an in-memory database lives as long as it, and
+		// SQLite allows one writer anyway.
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	case common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL:
+		db = openServerTestDatabase(t, kind)
+	default:
+		t.Fatalf("FP_TEST_DB must be empty, %q, %q or %q, not %q", common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL, kind)
+	}
+	require.NoError(t, db.AutoMigrate(&model.FpMethodVersion{}, &model.FpReference{}, &model.FpBaseline{}, &model.FpProbeBatch{},
+		&model.FpRun{}, &model.FpProbeResult{}, &model.FpEvalResult{}, &model.Channel{}))
+	previousDB, previousType := model.DB, common.MainDatabaseType()
+	model.DB = db
+	common.SetMainDatabaseType(kind)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousType)
+	})
+	t.Setenv(DataKeyEnv, testDataKey)
+}
+
+// openServerTestDatabase creates a database of its own for the test on the
+// MySQL or PostgreSQL server that TEST_MYSQL_DSN or TEST_POSTGRES_DSN names,
+// and opens it with the driver settings of model.InitDB. Only a server at a
+// loopback IP address is accepted. The database the DSN names is used only
+// to create and drop the new one; it is never written or dropped itself. The new database is dropped
+// after a test that passes and kept, under the logged name, after one that
+// fails.
+func openServerTestDatabase(t *testing.T, kind common.DatabaseType) *gorm.DB {
+	t.Helper()
+	envName := "TEST_POSTGRES_DSN"
+	if kind == common.DatabaseTypeMySQL {
+		envName = "TEST_MYSQL_DSN"
+	}
+	dsn := strings.TrimSpace(os.Getenv(envName))
+	require.NotEmpty(t, dsn, "FP_TEST_DB=%s needs %s", kind, envName)
+	name := fmt.Sprintf("fp_test_%d", time.Now().UnixNano())
+	var admin, isolated gorm.Dialector
+	createSQL := "CREATE DATABASE " + name
+	if kind == common.DatabaseTypeMySQL {
+		config, err := sqlmysql.ParseDSN(dsn)
+		require.NoError(t, err)
+		require.Equal(t, "tcp", config.Net, "database tests only permit loopback TCP servers")
+		host, _, err := net.SplitHostPort(config.Addr)
+		require.NoError(t, err)
+		ip := net.ParseIP(host)
+		require.True(t, ip != nil && ip.IsLoopback(), "database tests only permit loopback servers, not %s", host)
+		// model.InitDB opens MySQL with parseTime and prepared statements.
+		config.ParseTime = true
+		admin = mysql.Open(config.FormatDSN())
+		config.DBName = name
+		isolated = mysql.Open(config.FormatDSN())
+		// No IF NOT EXISTS: a name collision fails before any data is written.
+		createSQL += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+	} else {
+		parsed, err := url.Parse(dsn)
+		require.NoError(t, err)
+		ip := net.ParseIP(parsed.Hostname())
+		require.True(t, ip != nil && ip.IsLoopback(), "database tests only permit loopback servers, not %s", parsed.Hostname())
+		// pgx dials the hosts of its parsed config, which a host query
+		// parameter or a service file can change, so check those as well.
+		pgConfig, err := pgconn.ParseConfig(dsn)
+		require.NoError(t, err)
+		hosts := []string{pgConfig.Host}
+		for _, fallback := range pgConfig.Fallbacks {
+			hosts = append(hosts, fallback.Host)
+		}
+		for _, host := range hosts {
+			ip := net.ParseIP(host)
+			require.True(t, ip != nil && ip.IsLoopback(), "database tests only permit loopback servers, not %s", host)
+		}
+		admin = postgres.Open(dsn)
+		parsed.Path = "/" + name
+		// model.InitDB opens PostgreSQL with the simple protocol and without
+		// prepared statements.
+		isolated = postgres.New(postgres.Config{DSN: parsed.String(), PreferSimpleProtocol: true})
+	}
+	silent := logger.Default.LogMode(logger.Silent)
+	adminDB, err := gorm.Open(admin, &gorm.Config{Logger: silent})
+	require.NoError(t, err)
+	adminSQL, err := adminDB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = adminSQL.Close() })
+	require.NoError(t, adminDB.Exec(createSQL).Error)
+	t.Logf("isolated %s database: %s", kind, name)
+
+	db, err := gorm.Open(isolated, &gorm.Config{Logger: silent, PrepareStmt: kind == common.DatabaseTypeMySQL})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
-	// One connection: an in-memory database lives as long as it, and
-	// SQLite allows one writer anyway.
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.FpMethodVersion{}, &model.FpReference{}, &model.FpBaseline{}, &model.FpProbeBatch{},
-		&model.FpRun{}, &model.FpProbeResult{}, &model.FpEvalResult{}, &model.Channel{}))
-	previous := model.DB
-	model.DB = db
+	// Cleanups run last in, first out: the connections are closed before the
+	// database is dropped.
 	t.Cleanup(func() {
-		model.DB = previous
-		_ = sqlDB.Close()
+		if t.Failed() {
+			t.Logf("kept isolated %s database %s for inspection", kind, name)
+			return
+		}
+		assert.NoError(t, adminDB.Exec("DROP DATABASE "+name).Error)
 	})
-	t.Setenv(DataKeyEnv, testDataKey)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return db
 }
 
 // kbfTestItems are n valid KBF bank items of the chromosome-count domain.
