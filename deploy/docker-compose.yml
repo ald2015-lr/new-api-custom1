@@ -45,6 +45,11 @@ services:
       # 改动它会让之前发出的任务结果下载链接失效；已设 SESSION_SECRET 的
       # 部署可以留空或设成与它相同的值。
       - CRYPTO_SECRET=${CRYPTO_SECRET:-}
+      # 模型真伪审计的数据密钥（可选，在 .env 里设置）：加密参考源 Key 和未揭示的题库。
+      # 生成：openssl rand -hex 32。留空时由上面的 CRYPTO_SECRET 派生（CRYPTO_SECRET 也空时
+      # 既不能保存参考源 Key，也不能发起基准登记）。保存第一个参考源之前定下来，之后不要再改：
+      # 改动、或原来靠 CRYPTO_SECRET 派生后来再设置它，都会让已保存的 Key 和题库无法解密。
+      - FINGERPRINT_DATA_KEY=${FINGERPRINT_DATA_KEY:-}
       # 前面有 CDN / 反向代理时必须填它的回源网段，否则所有用户会被算成同一个 IP
       # 共用一个限流桶。默认只信任回环和内网段（10/8、172.16/12、192.168/16）。
       # - TRUSTED_PROXIES=<CDN 或反代的回源网段，逗号分隔>

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,10 +30,30 @@ type ssrfProtectedRoundTripper struct {
 	dialContext   func(ctx context.Context, network, address string) (net.Conn, error)
 	getProtection func() (*common.SSRFProtection, bool, error)
 	proxy         func(*http.Request) (*url.URL, error)
+	// validateURL checks every request URL before it is sent; nil means the
+	// admin fetch setting (ValidateSSRFProtectedFetchURL).
+	validateURL func(string) error
+	// strict marks the transport of NewStrictProtectedFetchHTTPClient: it
+	// bounds the TLS handshake and never skips TLS verification.
+	strict bool
 
 	mutex      sync.Mutex
 	transports map[string]*http.Transport
 }
+
+// Policy of NewStrictProtectedFetchHTTPClient. It does not depend on the
+// admin fetch setting.
+const (
+	strictFetchTLSHandshakeTimeout = 10 * time.Second
+	strictFetchMaxRedirects        = 2
+)
+
+// strictFetchCredentialHeaders carry credentials in the protocols the
+// strict client speaks. Go drops Authorization and Cookie only when a
+// redirect leaves the domain and its subdomains, and never drops the
+// vendor key headers, so the strict client drops all of them whenever a
+// redirect changes the host.
+var strictFetchCredentialHeaders = []string{"Authorization", "Cookie", "X-Api-Key", "X-Goog-Api-Key", "Api-Key"}
 
 func currentFetchProtection() (*common.SSRFProtection, bool, error) {
 	fetchSetting := system_setting.GetFetchSetting()
@@ -97,11 +118,97 @@ func newProtectedFetchHTTPClientWithProxy(resolver ssrfResolver, dialContext fun
 	return client
 }
 
+// NewStrictProtectedFetchHTTPClient returns a client for requests to
+// upstreams named by configuration or user input, such as fingerprint audit
+// sources. Its policy is fixed and ignores the admin fetch setting, the
+// proxy environment variables, RELAY_TIMEOUT and TLS_INSECURE_SKIP_VERIFY:
+//   - https only, port 443 only, no credentials in the URL;
+//   - every connection is dialed directly to an IP checked against the
+//     private, loopback and reserved ranges (a name is resolved once and its
+//     checked IP is the one dialed);
+//   - at most 2 redirects, each checked the same way, with credential
+//     headers dropped when a redirect changes the host;
+//   - 10 s for the TLS handshake. There is no fixed request or
+//     response-header timeout: a non-streamed generation sends its headers
+//     only when it is done, so every caller bounds its requests with a
+//     context deadline that fits them.
+func NewStrictProtectedFetchHTTPClient() *http.Client {
+	return newStrictProtectedFetchHTTPClient(nil, nil)
+}
+
+func newStrictProtectedFetchHTTPClient(resolver ssrfResolver, dialContext func(ctx context.Context, network, address string) (net.Conn, error)) *http.Client {
+	client := newProtectedFetchHTTPClientWithProxy(resolver, dialContext, strictFetchProtection,
+		func(*http.Request) (*url.URL, error) { return nil, nil })
+	transport := client.Transport.(*ssrfProtectedRoundTripper)
+	transport.validateURL = validateStrictFetchURL
+	transport.strict = true
+	client.CheckRedirect = checkStrictFetchRedirect
+	// No fixed timeout, not even RELAY_TIMEOUT: the caller's context bounds
+	// every request.
+	client.Timeout = 0
+	return client
+}
+
+// strictFetchProtection blocks private, loopback and reserved addresses and
+// every port but 443, with no allow or block lists.
+func strictFetchProtection() (*common.SSRFProtection, bool, error) {
+	return &common.SSRFProtection{
+		AllowPrivateIp:         false,
+		DomainFilterMode:       false,
+		IpFilterMode:           false,
+		AllowedPorts:           []int{443},
+		ApplyIPFilterForDomain: true,
+	}, true, nil
+}
+
+// validateStrictFetchURL checks scheme, credentials, host and port without a
+// DNS lookup; the resolved IPs are checked when the connection is dialed.
+func validateStrictFetchURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL format: %v", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("unsupported protocol: %s (only https allowed)", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("credentials in the URL are not allowed")
+	}
+	port := 443
+	if portText := u.Port(); portText != "" {
+		port, err = strconv.Atoi(portText)
+		if err != nil {
+			return fmt.Errorf("invalid port: %s", portText)
+		}
+	}
+	protection, _, _ := strictFetchProtection()
+	return protection.ValidateNetworkTarget(u.Hostname(), port)
+}
+
+func checkStrictFetchRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > strictFetchMaxRedirects {
+		return fmt.Errorf("stopped after %d redirects", strictFetchMaxRedirects)
+	}
+	if err := validateStrictFetchURL(req.URL.String()); err != nil {
+		return fmt.Errorf("redirect to %s blocked: %w", req.URL.Host, err)
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+		for _, header := range strictFetchCredentialHeaders {
+			req.Header.Del(header)
+		}
+	}
+	return nil
+}
+
 func (t *ssrfProtectedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("invalid request")
 	}
-	if err := ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
+	validateURL := t.validateURL
+	if validateURL == nil {
+		validateURL = ValidateSSRFProtectedFetchURL
+	}
+	if err := validateURL(req.URL.String()); err != nil {
 		return nil, err
 	}
 
@@ -161,7 +268,9 @@ func (t *ssrfProtectedRoundTripper) newTransport(proxyURL *url.URL) *http.Transp
 		Proxy:               proxyFunc,
 		DialContext:         dialContext,
 	}
-	if common.TLSInsecureSkipVerify {
+	if t.strict {
+		transport.TLSHandshakeTimeout = strictFetchTLSHandshakeTimeout
+	} else if common.TLSInsecureSkipVerify {
 		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
 	}
 	return transport

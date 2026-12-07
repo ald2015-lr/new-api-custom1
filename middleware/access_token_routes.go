@@ -183,6 +183,23 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
 
+	// router/api-router.go: /api/fingerprints/admin (model fingerprint audit)
+	"GET /api/fingerprints/admin/references":               accessTokenScopeRule("ops:read"),
+	"POST /api/fingerprints/admin/references":              accessTokenScopeRule("ops:write"),
+	"PUT /api/fingerprints/admin/references/:id":           accessTokenScopeRule("ops:write"),
+	"DELETE /api/fingerprints/admin/references/:id":        accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/references/:id/plan":     accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/references/:id/register": accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/runs":                     accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/runs/:id":                 accessTokenScopeRule("ops:read"),
+	"POST /api/fingerprints/admin/runs/:id/resume":         accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/baselines":                accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/baselines/:id":            accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/batches":                  accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/methods":                  accessTokenScopeRule("ops:read"),
+	"POST /api/fingerprints/admin/methods/activate":        accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/evals":                    accessTokenScopeRule("ops:read"),
+
 	// router/api-router.go: /api/plugin/task
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),
 	"POST /api/plugin/task":                          accessTokenScopeRule("plugin:write"),

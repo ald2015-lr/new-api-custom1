@@ -347,6 +347,27 @@ func SetApiRouter(router *gin.Engine) {
 			systemInfoRoute.DELETE("/stale-instances", controller.DeleteStaleSystemInstances)
 			systemInfoRoute.DELETE("/instances/:node_name", controller.DeleteStaleSystemInstance)
 		}
+		// Model fingerprint audit administration (reference sources, baseline
+		// registration and its results).
+		fingerprintAdminRoute := apiRouter.Group("/fingerprints/admin")
+		fingerprintAdminRoute.Use(middleware.RootAuth())
+		{
+			fingerprintAdminRoute.GET("/references", controller.ListFingerprintReferences)
+			fingerprintAdminRoute.POST("/references", controller.CreateFingerprintReference)
+			fingerprintAdminRoute.PUT("/references/:id", controller.UpdateFingerprintReference)
+			fingerprintAdminRoute.DELETE("/references/:id", controller.DeleteFingerprintReference)
+			fingerprintAdminRoute.POST("/references/:id/plan", controller.PlanFingerprintRegistration)
+			fingerprintAdminRoute.POST("/references/:id/register", controller.StartFingerprintRegistration)
+			fingerprintAdminRoute.GET("/runs", controller.ListFingerprintRuns)
+			fingerprintAdminRoute.GET("/runs/:id", controller.GetFingerprintRun)
+			fingerprintAdminRoute.POST("/runs/:id/resume", controller.ResumeFingerprintRegistration)
+			fingerprintAdminRoute.GET("/baselines", controller.ListFingerprintBaselines)
+			fingerprintAdminRoute.GET("/baselines/:id", controller.GetFingerprintBaseline)
+			fingerprintAdminRoute.GET("/batches", controller.ListFingerprintBatches)
+			fingerprintAdminRoute.GET("/methods", controller.ListFingerprintMethods)
+			fingerprintAdminRoute.POST("/methods/activate", controller.ActivateFingerprintMethod)
+			fingerprintAdminRoute.GET("/evals", controller.ListFingerprintEvals)
+		}
 
 		dataRoute := apiRouter.Group("/data")
 		dataRoute.GET("/perf-metrics/summary", middleware.DisableCache(), middleware.AdminAuth(), controller.GetDashboardPerfMetricsSummary)

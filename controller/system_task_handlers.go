@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
@@ -15,7 +16,9 @@ import (
 // upstream model update, async task polling (Midjourney / Suno / video) and
 // task history cleanup jobs into the system task framework so a DB lease
 // dedups execution across multiple master instances and each run is recorded
-// as one task row. Call this before service.StartSystemTaskRunner.
+// as one task row. It also registers the manual (never scheduled) model
+// fingerprint baseline registration and gives the fingerprint package its
+// HTTP client. Call this before service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
@@ -23,6 +26,10 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(fingerprintRegisterHandler{})
+	// Reference sources are called only through the strict SSRF-protected
+	// client: https on port 443, public IPs, no environment proxy.
+	fingerprint.Configure(fingerprint.Deps{HTTPClient: service.NewStrictProtectedFetchHTTPClient()})
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

@@ -384,6 +384,22 @@ func migrateDB() error {
 		&InviteReward{},
 		&InviteAbuseBan{},
 		&ServerSecret{},
+		&FpMethodVersion{},
+		&FpReference{},
+		&FpBaseline{},
+		&FpProbeBatch{},
+		&FpRun{},
+		&FpProbeResult{},
+		&FpPassiveStat{},
+		&FpModelStatus{},
+		&FpIncident{},
+		&FpEvalResult{},
+		&FpSentinel{},
+		&FpLogEntry{},
+		&FpLogHash{},
+		&FpCheckpoint{},
+		&FpAnchor{},
+		&FpRunner{},
 	)
 	if err != nil {
 		return err

@@ -1,0 +1,4339 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+
+package fingerprint
+
+// This file holds the phase-1 tests of the model fingerprint audit: the
+// statistics against 40-digit references, the probe parsers and verdict
+// rules, the decision engine, canonical JSON and Merkle roots, the sealed
+// storage, the direct executor against recorded upstream bodies, the probe
+// bank, method versions, parameter profiles, and a registration run end to
+// end with a fake reference source. Every random stream is seeded.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"maps"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/fingerprint/judge"
+	"github.com/QuantumNous/new-api/service/fingerprint/probe"
+	"github.com/QuantumNous/new-api/service/fingerprint/stats"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// referenceTolerance is the relative tolerance of every comparison with a
+// reference value (the implementation is accurate to about 1e-13).
+const referenceTolerance = 1e-9
+
+// assertReference compares got with a reference value written as a decimal
+// string ("NaN", "+Inf" and "-Inf" included): special values and zero must
+// match exactly, anything else to referenceTolerance relative error.
+func assertReference(t *testing.T, want string, got float64, msgAndArgs ...any) {
+	t.Helper()
+	w, err := strconv.ParseFloat(want, 64)
+	require.NoError(t, err)
+	switch {
+	case math.IsNaN(w):
+		assert.True(t, math.IsNaN(got), msgAndArgs...)
+	case w == 0 || math.IsInf(w, 0):
+		assert.Equal(t, w, got, msgAndArgs...)
+	default:
+		assert.InEpsilon(t, w, got, referenceTolerance, msgAndArgs...)
+	}
+}
+
+// TestStatsReferenceValues checks the special functions, intervals and
+// tests against references computed with mpmath at 40 digits (binomial
+// sums in exact arithmetic, Pearson statistics as exact rationals); the
+// inputs are the exact binary values written here.
+func TestStatsReferenceValues(t *testing.T) {
+	// ClopperPearsonUpper(k, n, conf): one-sided upper bound.
+	cpUpper := []struct {
+		k, n int
+		conf float64
+		want string
+	}{
+		{0, 300, 0.99, "1.52333478898418219343325012802e-2"},
+		{0, 300, 0.95, "9.9360819444577092231807085792e-3"},
+		{0, 300, 0.999999, "4.50074139784725121213115941322e-2"},
+		{5, 60, 0.99, "2.04085117543708007100700810484e-1"},
+		{5, 60, 0.95, "1.67263076425089683922434686363e-1"},
+		{5, 60, 0.999999, "3.57804994036312753777663361162e-1"},
+		{2, 33, 0.99, "2.31220701359266788074826111813e-1"},
+		{2, 33, 0.95, "1.78734287597497614457131774787e-1"},
+		{2, 33, 0.999999, "4.50590924514157188397187493421e-1"},
+		{1, 40, 0.99, "1.54733071077867076428749189773e-1"},
+		{1, 40, 0.95, "1.13188360944737535631274532277e-1"},
+		{1, 40, 0.999999, "3.44733758218407721314632119266e-1"},
+		{40, 40, 0.99, "1.0"},
+		{40, 40, 0.95, "1.0"},
+		{40, 40, 0.999999, "1.0"},
+		{0, 100000, 0.99, "4.60506414965360504586325273568e-5"},
+		{0, 100000, 0.95, "2.99568740194279493847486381511e-5"},
+	}
+	cpTwoSided := []struct {
+		k, n   int
+		conf   float64
+		lo, hi string
+	}{
+		{0, 300, 0.99, "0", "1.75060154849863063484561046099e-2"},
+		{0, 300, 0.95, "0", "1.22209746942935511025504716941e-2"},
+		{5, 60, 0.99, "1.84197357727655642159227970609e-2", "2.18399356434804660286184727402e-1"},
+		{5, 60, 0.95, "2.76133103374264066420442576134e-2", "1.83857783376585770297005053683e-1"},
+		{2, 33, 0.99, "3.1797713064332255993657781963e-3", "2.5182577836696875758746402474e-1"},
+		{2, 33, 0.95, "7.42583774225980306308296140251e-3", "2.0226431252635501198945634354e-1"},
+		{1, 40, 0.99, "1.25305694174219451784963223664e-4", "1.71515328868093936891004502474e-1"},
+		{1, 40, 0.95, "6.32744932049419528039245130885e-4", "1.31585858482765720778507205269e-1"},
+		{40, 40, 0.99, "8.75939780470624324406311730695e-1", "1.0"},
+		{40, 40, 0.95, "9.11902697121197629734522249515e-1", "1.0"},
+		{0, 100000, 0.99, "0", "5.29817700819234045663773117201e-5"},
+		{0, 100000, 0.95, "0", "3.6888114157924202879522569436e-5"},
+	}
+	wilson := []struct {
+		k, n   int
+		conf   float64
+		lo, hi string
+	}{
+		{0, 300, 0.99, "0", "2.16377740256166159011511173643e-2"},
+		{0, 300, 0.95, "0", "1.26429712245460337057915437563e-2"},
+		{5, 60, 0.99, "2.82429800555797324255922333696e-2", "2.21399436299070622602590541036e-1"},
+		{5, 60, 0.95, "3.61204566017307669687405312374e-2", "1.80689420183344104985481746283e-1"},
+		{2, 33, 0.99, "1.1927815884042536376919944467e-2", "2.56393726823027373309842968665e-1"},
+		{2, 33, 0.95, "1.67808830871918795883097105191e-2", "1.96062448086478096839864165857e-1"},
+		{1, 40, 0.99, "2.94197323185567929727647209825e-3", "1.82217579600349509098732847312e-1"},
+		{1, 40, 0.95, "4.42683150268140289060404640701e-3", "1.28813689634740888822825584594e-1"},
+		{40, 40, 0.99, "8.57726786492415591162095453252e-1", "1.0"},
+		{40, 40, 0.95, "9.12378398802713377143758283157e-1", "1.0"},
+	}
+	binomialTail := []struct {
+		n, k int
+		p    float64
+		want string
+	}{
+		{1, 1, 1e-10, "1.0000000000000000364321973155e-10"},
+		{2, 2, 0.99, "9.80099999999999982414067289938e-1"},
+		{5, 4, 0.75, "6.328125e-1"},
+		{10, 2, 0.25, "7.5597476959228515625e-1"},
+		{10, 9, 0.1, "9.10000000000000449640324973188e-9"},
+		{33, 2, 0.0152, "8.95146249605793518896260877239e-2"},
+		{33, 16, 1e-10, "1.16680310813311570555775226798e-151"},
+		{40, 1, 1e-10, "3.99999999220000015560878868451e-9"},
+		{40, 4, 0.9999999999, "1.0"},
+		{40, 39, 0.99, "9.3926337819379375833140308861e-1"},
+		{60, 2, 0.9, "1.0"},
+		{60, 30, 0.75, "9.99991624352367607948938757606e-1"},
+		{100, 1, 0.75, "1.0"},
+		{100, 33, 0.5, "9.99795611416286592398681401249e-1"},
+		{100, 100, 0.75, "3.20720218538150381400384135656e-13"},
+		{300, 30, 0.5, "1.0"},
+		{300, 300, 0.1, "1.00000000000001665334536937749e-300"},
+		{1000, 100, 0.05, "8.41025108487732789286381397847e-11"},
+		{1000, 333, 0.05, "5.11087059101318335047367278622e-174"},
+	}
+	regIncBeta := []struct {
+		a, b, x float64
+		want    string
+	}{
+		{0.5, 0.5, 1e-300, "6.36619772367581351052091723425e-151"},
+		{0.5, 5.0, 0.0001, "2.46060940452984383628636568139e-2"},
+		{0.5, 301.0, 0.05, "9.99999972167376042500191043591e-1"},
+		{1.0, 1.0, 0.45, "4.50000000000000011102230246252e-1"},
+		{1.0, 10.0, 0.9, "9.99999999900000000000000222045e-1"},
+		{1.0, 1000.0, 0.999, "1.0"},
+		{2.0, 3.5, 0.001, "7.86188238182802276160438994564e-6"},
+		{2.0, 100.0, 0.55, "1.0"},
+		{3.5, 1.0, 1e-10, "1.00000000000000012751269060424e-35"},
+		{3.5, 10.0, 0.7, "9.99621372944918878127154357957e-1"},
+		{3.5, 10000.0, 0.05, "1.0"},
+		{5.0, 3.5, 0.9999999999, "1.0"},
+		{5.0, 301.0, 0.5, "1.0"},
+		{10.0, 2.0, 0.001, "1.09900000000000022875451533011e-29"},
+		{10.0, 30.0, 0.99, "1.0"},
+		{30.0, 0.5, 0.45, "5.39125230669882575715831555153e-12"},
+		{30.0, 10.0, 0.0001, "2.11730632261177100074936390526e-112"},
+		{30.0, 1000.0, 0.9, "1.0"},
+		{100.0, 3.5, 0.999, "9.99973710529418960713730102264e-1"},
+		{100.0, 1000.0, 0.0001, "1.17177390896957164206522583792e-256"},
+		{301.0, 3.5, 0.9999999999999998, "1.0"},
+		{301.0, 10000.0, 0.1, "1.0"},
+		{1000.0, 100.0, 0.9999999999, "1.0"},
+		{10000.0, 301.0, 0.9999999999, "1.0"},
+		{1000000.0, 1000000.0, 0.495, "1.03903563997645022737151682314e-45"},
+	}
+	invRegIncBeta := []struct {
+		a, b, p float64
+		want    string
+	}{
+		{0.5, 0.5, 1e-100, "2.46740110027233975336469388892e-200"},
+		{0.5, 40.0, 1e-15, "1.97580536281356589251931854811e-32"},
+		{1.0, 1.0, 1e-100, "1.0000000000000000199918998026e-100"},
+		{1.0, 300.0, 1e-15, "3.33333333333333525346244403332e-18"},
+		{2.0, 3.0, 1e-300, "4.08248290463863021481379713601e-151"},
+		{2.0, 300.0, 0.999999, "5.40220459954397060837380312324e-2"},
+		{5.0, 3.0, 0.99, "9.29196175670256986758973142248e-1"},
+		{31.0, 0.5, 0.95, "9.99936066923487512352639994436e-1"},
+		{31.0, 40.0, 0.5, "4.36021293486703754722979309779e-1"},
+		{300.0, 1.0, 0.05, "9.90063918055542288028839897231e-1"},
+		{300.0, 300.0, 0.005, "4.47544415420540208498044151053e-1"},
+		{1000.0, 3.0, 1e-15, "9.59544684017743317809554898819e-1"},
+	}
+	regGamma := []struct {
+		upper bool
+		a, x  float64
+		want  string
+	}{
+		{false, 0.5, 1e-300, "1.12837916709551258803423748971e-150"},
+		{false, 1.0, 5.0, "9.93262053000914532903363951577e-1"},
+		{false, 2.0, 1.0, "2.64241117657115356808952459677e-1"},
+		{false, 3.0, 100.0, "1.0"},
+		{false, 9.5, 1.0, "3.5845147786757051811024299473e-7"},
+		{false, 10.0, 50.0, "9.99999999998740391540833909249e-1"},
+		{false, 30.0, 1.0, "1.4330814167223182148213670581e-33"},
+		{false, 50.0, 300.0, "1.0"},
+		{false, 300.0, 330.0, "9.55109776129987032943965603844e-1"},
+		{true, 0.5, 1e-300, "1.0"},
+		{true, 1.0, 300.0, "5.14820022241201378115486192107e-131"},
+		{true, 2.0, 20.0, "4.32842260712097143872847479833e-8"},
+		{true, 5.0, 2.5, "8.91178018914151242348346468369e-1"},
+		{true, 9.5, 300.0, "5.04675997396359687518357762895e-115"},
+		{true, 15.0, 15.0, "4.65653708944009631583466988004e-1"},
+		{true, 50.0, 1e-10, "1.0"},
+		{true, 100.0, 110.00000000000001, "1.58278670060086771621115158064e-1"},
+		{true, 1000.0, 1.5, "1.0"},
+	}
+	chiSquareSF := []struct {
+		x    float64
+		df   int
+		want string
+	}{
+		{1e-10, 1, "9.99992021154392104327055989456e-1"},
+		{300.0, 5, "1.00153023059578455461799147032e-62"},
+		{5.0, 10, "8.91178018914151242348346468369e-1"},
+		{300.0, 14, "1.18208218408908721999407473757e-55"},
+		{9.5, 19, "9.64221570732356036167784615437e-1"},
+		{1000.0, 23, "1.33541590368206267764393571263e-196"},
+		{27.0, 28, "5.1824704170486285111937006705e-1"},
+		{1000.0, 32, "1.71399752894238267061011908828e-189"},
+		{36.0, 37, "5.15770120693203391766500031242e-1"},
+		{300.0, 41, "4.13717573372106931786436773911e-41"},
+		{45.0, 46, "5.14087802626828489574828062479e-1"},
+		{1000.0, 50, "7.18870621551483503189471162345e-177"},
+		{55.0, 55, "4.74636859188828066507773536504e-1"},
+		{1000.0, 59, "3.84918780104196499990289578705e-171"},
+	}
+	normalQuantile := []struct {
+		p    float64
+		want string
+	}{
+		{1e-300, "-3.70470962993611992365470425049e+1"},
+		{1e-100, "-2.12734535609653242941795170354e+1"},
+		{1e-15, "-7.94134532617099677133013070579"},
+		{0.001, "-3.09023230616781353535800457626"},
+		{0.02425, "-1.97296105131188483760274814279"},
+		{0.1, "-1.28155156554460043533451708968"},
+		{0.49, "-2.50689082587110580326916255394e-2"},
+		{0.5000000001, "2.50662848203035390222078884836e-10"},
+		{0.9, "1.28155156554460059348744828852"},
+		{0.99, "2.32634787404084076763718923689"},
+		{0.9999999999, "6.36134088969742186415544178743"},
+	}
+	logGamma := []struct {
+		x    float64
+		want string
+	}{
+		{1e-300, "6.9077552789821370518033834457e+2"},
+		{0.001, "6.90717888538385366168368145865"},
+		{0.9999999990686774, "5.3757397985785731678730940771e-10"},
+		{1.4616321449683622, "-1.21486290535849608095514557178e-1"},
+		{2.01, "4.2600229070983458338064132788e-3"},
+		{9.99, "1.2779315214350193360229203573e+1"},
+		{100.0, "3.5913420536957539877604401046e+2"},
+		{10000000000.0, "2.20258509288810581470041923123e+11"},
+		{-1.5, "8.6004701537648101451093268167e-1"},
+	}
+
+	for _, c := range cpUpper {
+		assertReference(t, c.want, stats.ClopperPearsonUpper(c.k, c.n, c.conf), "ClopperPearsonUpper(%d, %d, %v)", c.k, c.n, c.conf)
+	}
+	for _, c := range cpTwoSided {
+		lo, hi := stats.ClopperPearson(c.k, c.n, c.conf)
+		assertReference(t, c.lo, lo, "ClopperPearson(%d, %d, %v) lo", c.k, c.n, c.conf)
+		assertReference(t, c.hi, hi, "ClopperPearson(%d, %d, %v) hi", c.k, c.n, c.conf)
+	}
+	for _, c := range wilson {
+		lo, hi := stats.Wilson(c.k, c.n, c.conf)
+		assertReference(t, c.lo, lo, "Wilson(%d, %d, %v) lo", c.k, c.n, c.conf)
+		assertReference(t, c.hi, hi, "Wilson(%d, %d, %v) hi", c.k, c.n, c.conf)
+	}
+	for _, c := range binomialTail {
+		assertReference(t, c.want, stats.BinomialUpperTail(c.n, c.k, c.p), "BinomialUpperTail(%d, %d, %v)", c.n, c.k, c.p)
+	}
+	for _, c := range regIncBeta {
+		assertReference(t, c.want, stats.RegIncBeta(c.a, c.b, c.x), "RegIncBeta(%v, %v, %v)", c.a, c.b, c.x)
+	}
+	for _, c := range invRegIncBeta {
+		assertReference(t, c.want, stats.InvRegIncBeta(c.a, c.b, c.p), "InvRegIncBeta(%v, %v, %v)", c.a, c.b, c.p)
+	}
+	for _, c := range regGamma {
+		if c.upper {
+			assertReference(t, c.want, stats.RegGammaQ(c.a, c.x), "RegGammaQ(%v, %v)", c.a, c.x)
+		} else {
+			assertReference(t, c.want, stats.RegGammaP(c.a, c.x), "RegGammaP(%v, %v)", c.a, c.x)
+		}
+	}
+	for _, c := range chiSquareSF {
+		assertReference(t, c.want, stats.ChiSquareSF(c.x, c.df), "ChiSquareSF(%v, %d)", c.x, c.df)
+	}
+	for _, c := range normalQuantile {
+		assertReference(t, c.want, stats.NormalQuantile(c.p), "NormalQuantile(%v)", c.p)
+	}
+	for _, c := range logGamma {
+		assertReference(t, c.want, stats.LogGamma(c.x), "LogGamma(%v)", c.x)
+	}
+	// Results below the smallest normal double: a correct value is 0 or
+	// tiny, never a large relative error turned into a sizeable number.
+	for _, got := range []float64{
+		stats.RegIncBeta(10, 1000, 1e-100),
+		stats.RegIncBeta(1000, 100, 0.01),
+		stats.RegIncBeta(10000, 301, 0.0001),
+		stats.RegGammaQ(100, 1400),
+		stats.BinomialUpperTail(1000, 900, 0.01),
+	} {
+		assert.True(t, got >= 0 && got < 1e-300, "underflow result %v", got)
+	}
+}
+
+// TestStatsTestsAndCombinations checks the 2×C chi-square test with its
+// merge rules, the p-value combinations, Benjamini–Hochberg, the e-value
+// calibrator and monitor, the mix estimate, softmax, the multinomial
+// log-likelihood and type-7 quantiles against reference values.
+func TestStatsTestsAndCombinations(t *testing.T) {
+	pearson := []struct {
+		ref, obs    []int
+		minExpected float64
+		stat        string
+		df          int
+		p           string
+		merged      []int
+	}{
+		{[]int{30, 20, 10, 5, 3, 2}, []int{28, 22, 9, 6, 4, 1}, 5.0, "3.07744282335933878583606351301e-1", 4, "9.89308786227601360302894702335e-1", []int{4}},
+		{[]int{150, 100, 30, 15, 5}, []int{5, 3, 1, 1, 0}, 5.0, "0", 1, "1.0", []int{1, 2, 3}},
+		{[]int{300, 0, 0, 0}, []int{10, 0, 0, 0}, 5.0, "0", 0, "1.0", []int{1, 2}},
+		{[]int{100, 100}, []int{50, 50}, 5.0, "0", 1, "1.0", []int{}},
+		{[]int{100, 100}, []int{90, 10}, 5.0, "4.59330143540669856459330143541e+1", 1, "1.22366304357282666699321304867e-11", []int{}},
+		{[]int{200, 50, 30, 20}, []int{2, 3, 3, 2}, 5.0, "0", 0, "1.0", []int{0, 1, 2}},
+		{[]int{120, 90, 60, 20, 10, 0}, []int{4, 3, 2, 1, 0, 0}, 5.0, "0", 0, "1.0", []int{0, 1, 2, 3, 4}},
+		{[]int{120, 90, 60, 20, 10, 0}, []int{40, 30, 20, 7, 3, 0}, 5.0, "0", 3, "1.0", []int{3, 4}},
+		{[]int{0, 0, 0}, []int{1, 2, 3}, 5.0, "0", 0, "1.0", []int{}},
+		{[]int{1, 2, 3}, []int{0, 0, 0}, 5.0, "0", 0, "1.0", []int{}},
+		{[]int{10}, []int{10}, 5.0, "0", 0, "1.0", []int{}},
+		{[]int{}, []int{}, 5.0, "0", 0, "1.0", []int{}},
+		{[]int{300, 0}, []int{0, 10}, 5.0, "0", 0, "1.0", []int{0}},
+		{[]int{150, 150, 0}, []int{0, 10, 0}, 5.0, "0", 0, "1.0", []int{0, 1}},
+		{[]int{50, 40, 30, 20, 10, 5, 3, 2}, []int{10, 8, 6, 4, 2, 1, 1, 0}, 5.0, "0", 3, "1.0", []int{3, 4, 5, 6}},
+		{[]int{50, 40, 30, 20, 10, 5, 3, 2}, []int{10, 8, 6, 4, 2, 1, 1, 0}, 0.0, "6.0e-1", 7, "9.9899174712835561105399424621e-1", []int{}},
+		{[]int{50, 40, 30, 20, 10, 5, 3, 2}, []int{10, 8, 6, 4, 2, 1, 1, 0}, 1.0, "0", 6, "1.0", []int{6}},
+		{[]int{280, 10, 5, 5}, []int{0, 0, 0, 10}, 5.0, "0", 0, "1.0", []int{0, 1, 2}},
+		{[]int{10, 10, 10, 10, 260}, []int{10, 0, 0, 0, 0}, 1.5, "0", 0, "1.0", []int{0, 1, 2, 3}},
+		{[]int{75, 75, 75, 75, 0}, []int{10, 0, 0, 0, 0}, 2.0, "2.73529411764705882352941176471e+1", 3, "4.96492332331519514107023044237e-6", []int{}},
+		{[]int{1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 50}, []int{100, 95, 85, 66, 60, 52, 38, 33, 17, 12, 4}, 5.0, "1.55548215971341831814559530916", 9, "9.96713858488487977526964619176e-1", []int{9}},
+		{[]int{3000, 1000, 500}, []int{1, 2, 997}, 5.0, "3.24136689900826766104650408457e+3", 2, "1.39997721805973048754753222787e-704", []int{}},
+		{[]int{100, 80, 60, 2}, []int{30, 25, 20, 1}, 5.0, "1.38494986307288146222832335705e-1", 2, "9.33095716696875991440584801787e-1", []int{2}},
+		{[]int{50, 50, 1}, []int{20, 20, 0}, 5.0, "2.80893280474928780604418590752e-3", 1, "9.57732412801165495048507501763e-1", []int{1}},
+		{[]int{60, 40, 40, 3, 1}, []int{12, 8, 8, 0, 1}, 5.0, "2.60548446950528928407913443697e-3", 2, "9.98698105965543693343568631024e-1", []int{2, 3}},
+	}
+	for _, c := range pearson {
+		got := stats.PearsonChiSquare2xC(c.ref, c.obs, c.minExpected)
+		assertReference(t, c.stat, got.Stat, "Pearson stat %v %v", c.ref, c.obs)
+		assertReference(t, c.p, got.P, "Pearson p %v %v", c.ref, c.obs)
+		assert.Equal(t, c.df, got.DF, "Pearson df %v %v", c.ref, c.obs)
+		assert.Equal(t, c.merged, got.Merged, "Pearson merged %v %v", c.ref, c.obs)
+	}
+
+	cauchy := []struct {
+		ps   []float64
+		clip float64
+		want string
+	}{
+		{[]float64{0.5}, 1e-15, "5.0e-1"},
+		{[]float64{0.01}, 1e-15, "1.00000000000000002081668171172e-2"},
+		{[]float64{0.3, 0.7}, 1e-15, "4.9999999999999995759325396859e-1"},
+		{[]float64{0.01, 0.02, 0.5}, 1e-15, "1.99868621346985075620096222104e-2"},
+		{[]float64{1e-300}, 1e-15, "1.00000000000000007770539987666e-15"},
+		{[]float64{1e-300}, 1e-300, "1.00000000000000002505909183521e-300"},
+		{[]float64{1e-300, 1e-300}, 1e-300, "1.00000000000000002505909183521e-300"},
+		{[]float64{1e-300, 0.5}, 1e-300, "2.00000000000000005011818367042e-300"},
+		{[]float64{1e-20, 0.9, 0.99}, 1e-15, "3.00000000000032914089763249707e-15"},
+		{[]float64{0.0, 0.5}, 1e-15, "2.0000000000000001554107997533e-15"},
+		{[]float64{1.0, 0.5}, 1e-15, "9.99999999999998001598555674718e-1"},
+		{[]float64{0.999999, 0.9999999}, 1e-15, "9.99999818181818268303806189542e-1"},
+		{[]float64{0.2, 0.25, 0.26, 0.74, 0.75, 0.76}, 1e-15, "4.8348975998839798015295632578e-1"},
+		{[]float64{0.001, 0.002, 0.003, 0.004}, 1e-15, "1.92000703419001236963100238e-3"},
+		{[]float64{0.04, 0.6, 0.3}, 1e-15, "1.10187584818984208666965810881e-1"},
+		{[]float64{1e-10, 0.8}, 1e-15, "2.00000000086480633901815776566e-10"},
+		{[]float64{0.05, 0.05}, 1e-15, "5.00000000000000027755575615629e-2"},
+		{[]float64{0.001, 0.9, 0.95, 0.97}, 1e-15, "4.26751230846755032250393303565e-3"},
+		{[]float64{1e-08, 1e-06, 0.0001}, 1e-15, "2.97000297001273236251754488018e-8"},
+		{[]float64{0.5, 0.5, 0.5, 0.5}, 1e-15, "5.0e-1"},
+		{[]float64{1e-200, 0.999999}, 1e-300, "1.99999999999999996420052479817e-200"},
+		{[]float64{0.12345, 0.6789, 0.01111, 0.4}, 1e-15, "4.11324766241977287963694941629e-2"},
+		{[]float64{1e-14}, 1e-15, "9.9999999999999999881930935456e-15"},
+		{[]float64{1.0}, 1e-15, "9.99999999999999000799277837359e-1"},
+	}
+	for _, c := range cauchy {
+		assertReference(t, c.want, stats.CauchyCombine(c.ps, c.clip), "CauchyCombine(%v, %v)", c.ps, c.clip)
+	}
+	// The truncated combination raises nothing below hi: a p of 1 counts as
+	// 0.99 (tan term about -31.8) instead of 1 - 1e-15 (about -3.2e14).
+	truncated := []struct {
+		ps     []float64
+		lo, hi float64
+		want   string
+	}{
+		{[]float64{1.0, 1e-14}, 1e-15, 0.99, "2.00000000000199933962169696577e-14"},
+		{[]float64{1.0, 1e-06}, 1e-15, 0.99, "2.00019995416740180051688354348e-6"},
+		{[]float64{1.0, 0.5}, 1e-15, 0.99, "9.8001970033594633543253990007e-1"},
+		{[]float64{1.0, 1.0}, 1e-15, 0.99, "9.89999999999999991118215802999e-1"},
+		{[]float64{0.999, 0.001}, 1e-15, 0.99, "2.22211301292042004970397058719e-3"},
+		{[]float64{0.995, 0.02, 0.4}, 1e-15, 0.99, "9.39528827984699046839296906256e-1"},
+		{[]float64{0.5, 0.3}, 1e-15, 0.99, "3.89085395867299317221581043705e-1"},
+		{[]float64{0.3, 0.7}, 0, 1, "4.9999999999999995759325396859e-1"},
+	}
+	for _, c := range truncated {
+		assertReference(t, c.want, stats.CauchyCombineClipped(c.ps, c.lo, c.hi), "CauchyCombineClipped(%v, %v, %v)", c.ps, c.lo, c.hi)
+	}
+	assert.Equal(t, stats.CauchyCombine([]float64{0.01, 0.02, 0.5}, 1e-15), stats.CauchyCombineClipped([]float64{0.01, 0.02, 0.5}, 1e-15, 1-1e-15))
+
+	fisher := []struct {
+		ps   []float64
+		want string
+	}{
+		{[]float64{0.5}, "5.0e-1"},
+		{[]float64{0.01}, "1.00000000000000002081668171172e-2"},
+		{[]float64{1e-300}, "1.00000000000000002505909183521e-300"},
+		{[]float64{1e-100, 0.5}, "1.15975828239982259164189376591e-98"},
+		{[]float64{0.01, 0.02, 0.03}, "5.11854277264073559325250708181e-4"},
+		{[]float64{1.0, 1.0}, "1.0"},
+		{[]float64{0.0, 0.5}, "0"},
+		{[]float64{0.9, 0.95, 0.99, 0.5}, "9.88432609522682202543750822468e-1"},
+		{[]float64{0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05}, "7.34163417593699305159019547136e-6"},
+		{[]float64{1e-10, 0.3, 0.7}, "6.88452360340282209948206064437e-9"},
+		{[]float64{1e-150, 1e-150}, "6.91775527898213713902756248681e-298"},
+		{[]float64{0.999999999, 1e-05}, "1.25129254534573042220199594845e-4"},
+		{[]float64{0.3, 0.6, 0.9, 0.12, 0.47, 0.81, 0.05, 0.33}, "3.22661553906139141484339960222e-1"},
+		{slices.Repeat([]float64{0.2}, 50), "1.07961020156906827986175617986e-4"},
+		{slices.Repeat([]float64{0.5}, 300), "9.99999998763179935355840133436e-1"},
+	}
+	for _, c := range fisher {
+		assertReference(t, c.want, stats.FisherCombine(c.ps), "FisherCombine(%v)", c.ps)
+	}
+	lineup := []struct {
+		us   []float64
+		want string
+	}{
+		{[]float64{0.1, 0.2, 0.3, 0.4}, "1.48345962294629496144819851513e-1"},
+		{[]float64{0.9, 0.95, 0.85, 0.99}, "9.99623291381689533065637452304e-1"},
+		{[]float64{0.5, 0.5, 0.5, 0.5}, "6.98029736758373359500428348602e-1"},
+		{[]float64{0.01, 0.6, 0.3, 0.75}, "1.04653349554982326826996044686e-1"},
+		{[]float64{1.0, 1.0, 1.0, 1.0}, "1.0"},
+		{[]float64{0.2}, "2.00000000000000011102230246252e-1"},
+		{[]float64{0.123, 0.456, 0.789, 0.321, 0.654, 0.987}, "6.69851407215163134767563057407e-1"},
+	}
+	for _, c := range lineup {
+		assertReference(t, c.want, stats.LineupP(c.us), "LineupP(%v)", c.us)
+	}
+
+	bh := []struct {
+		ps       []float64
+		q        float64
+		reject   []bool
+		adjusted []string
+	}{
+		{[]float64{0.01, 0.04, 0.03, 0.005, 0.5}, 0.05, []bool{true, true, true, true, false}, []string{"2.5000000000000000520417042793e-2", "5.00000000000000010408340855861e-2", "4.99999999999999981496282922914e-2", "2.5000000000000000520417042793e-2", "5.0e-1"}},
+		{[]float64{0.001, 0.008, 0.039, 0.041, 0.042, 0.06, 0.074, 0.205}, 0.05, []bool{true, true, false, false, false, false, false, false}, []string{"8.00000000000000016653345369377e-3", "3.20000000000000006661338147751e-2", "6.72000000000000041744385725906e-2", "6.72000000000000041744385725906e-2", "6.72000000000000041744385725906e-2", "7.99999999999999970394052676662e-2", "8.45714285714285672414445928423e-2", "2.04999999999999987787546729123e-1"}},
+		{[]float64{0.5, 0.5, 0.5}, 0.05, []bool{false, false, false}, []string{"5.0e-1", "5.0e-1", "5.0e-1"}},
+		{[]float64{0.01, 0.01, 0.01, 0.9}, 0.05, []bool{true, true, true, false}, []string{"1.33333333333333336108890894896e-2", "1.33333333333333336108890894896e-2", "1.33333333333333336108890894896e-2", "9.00000000000000022204460492503e-1"}},
+		{[]float64{1e-300, 0.2, 0.049}, 0.1, []bool{true, false, true}, []string{"3.00000000000000007517727550563e-300", "2.00000000000000011102230246252e-1", "7.35000000000000028310687127941e-2"}},
+		{[]float64{0.0, 1.0}, 0.05, []bool{true, false}, []string{"0", "1.0"}},
+		{[]float64{0.04}, 0.05, []bool{true}, []string{"4.00000000000000008326672684689e-2"}},
+		{[]float64{0.06}, 0.05, []bool{false}, []string{"5.99999999999999977795539507497e-2"}},
+		{[]float64{0.02, 0.03, 0.04, 0.05, 0.06}, 0.05, []bool{false, false, false, false, false}, []string{"5.99999999999999977795539507497e-2", "5.99999999999999977795539507497e-2", "5.99999999999999977795539507497e-2", "5.99999999999999977795539507497e-2", "5.99999999999999977795539507497e-2"}},
+		{[]float64{0.012, 0.024, 0.036, 0.048}, 0.05, []bool{true, true, true, true}, []string{"4.79999999999999963732714528912e-2", "4.79999999999999963732714528912e-2", "4.79999999999999963732714528912e-2", "4.80000000000000009992007221626e-2"}},
+	}
+	for _, c := range bh {
+		reject, adjusted := stats.BenjaminiHochberg(c.ps, c.q)
+		assert.Equal(t, c.reject, reject, "BenjaminiHochberg(%v, %v)", c.ps, c.q)
+		require.Len(t, adjusted, len(c.adjusted))
+		for i, want := range c.adjusted {
+			assertReference(t, want, adjusted[i], "BenjaminiHochberg(%v, %v) adjusted[%d]", c.ps, c.q, i)
+		}
+	}
+
+	eValues := []struct {
+		p, kappa float64
+		want     string
+	}{
+		{0.0, 0.5, "4.99999999999999993735227041198e+149"},
+		{0.0, 1.0, "1.0"},
+		{1e-310, 0.9, "8.99999999999986215481015663947e+29"},
+		{1e-300, 0.1, "9.99999999999996198383488978607e+268"},
+		{1e-100, 0.5, "4.99999999999999995002025049349e+49"},
+		{1e-100, 1.0, "1.0"},
+		{1e-10, 0.9, "8.99999999999999558776625181992"},
+		{0.01, 0.1, "6.30957344480193256508848108453"},
+		{0.2, 0.5, "1.11803398874989481717290991877"},
+		{0.2, 1.0, "1.0"},
+		{0.5, 0.9, "9.64596116282663856743797741416e-1"},
+		{1.0, 0.1, "1.00000000000000005551115123126e-1"},
+	}
+	for _, c := range eValues {
+		assertReference(t, c.want, stats.EValueFromP(c.p, c.kappa), "EValueFromP(%v, %v)", c.p, c.kappa)
+	}
+	monitor := []struct {
+		prev, e float64
+		want    string
+	}{
+		{0.0, 2.0, "2.0"},
+		{0.5, 3.0, "3.0"},
+		{1.0, 0.5, "5.0e-1"},
+		{4.0, 0.25, "1.0"},
+		{100.0, 1.5, "1.5e+2"},
+		{1e+300, 10.0, "1.0000000000000000525047602552e+301"},
+		{2.0, 0.0, "0"},
+	}
+	for _, c := range monitor {
+		assertReference(t, c.want, stats.MonitorUpdate(c.prev, c.e), "MonitorUpdate(%v, %v)", c.prev, c.e)
+	}
+	mix := []struct {
+		rbar, r0, g1 float64
+		want         string
+	}{
+		{0.1, 0.0, 0.5, "2.00000000000000011102230246252e-1"},
+		{0.3, 0.01, 0.6, "4.9152542372881355882369334215e-1"},
+		{0.0, 0.02, 0.4, "0"},
+		{0.9, 0.02, 0.4, "1.0"},
+		{0.02, 0.02, 0.4, "0"},
+		{0.25, 0.0002, 0.2601, "9.61138899576760300301725014132e-1"},
+	}
+	for _, c := range mix {
+		assertReference(t, c.want, stats.MixEstimate(c.rbar, c.r0, c.g1), "MixEstimate(%v, %v, %v)", c.rbar, c.r0, c.g1)
+	}
+
+	softmax := []struct {
+		logits []float64
+		want   []string
+	}{
+		{[]float64{0.0}, []string{"1.0"}},
+		{[]float64{1.0, 2.0, 3.0}, []string{"9.00305731703804579980221014845e-2", "2.44728471054797652472959618341e-1", "6.65240955774821889529018280175e-1"}},
+		{[]float64{1000.0, 1001.0, 999.0}, []string{"2.44728471054797652472959618341e-1", "6.65240955774821889529018280175e-1", "9.00305731703804579980221014845e-2"}},
+		{[]float64{-1000.0, -1001.0}, []string{"7.31058578630004879251159241822e-1", "2.68941421369995120748840758178e-1"}},
+		{[]float64{0.0, 0.0, 0.0, 0.0}, []string{"2.5e-1", "2.5e-1", "2.5e-1", "2.5e-1"}},
+		{[]float64{-745.0, 0.0}, []string{"2.82235073047193707635344008206e-324", "1.0"}},
+		{[]float64{-3.2, 7.7, 0.1, 2.2, -50.0}, []string{"1.8373611002738082627081981917e-5", "9.9541543394336533667763998533e-1", "4.98157080785864624520952935701e-4", "4.06803536484606061521189281395e-3", "8.69386244347517741550377107802e-26"}},
+		{[]float64{710.0, 0.0}, []string{"1.0", "4.47628622567512995608316070229e-309"}},
+	}
+	for _, c := range softmax {
+		got := stats.Softmax(c.logits)
+		require.Len(t, got, len(c.want))
+		for i, want := range c.want {
+			assertReference(t, want, got[i], "Softmax(%v)[%d]", c.logits, i)
+		}
+	}
+	multinomial := []struct {
+		counts, ref []int
+		alpha       float64
+		want        string
+	}{
+		{[]int{3, 2, 5}, []int{30, 20, 50}, 1.0, "-2.46514104926697512792513602731"},
+		{[]int{10, 0, 0}, []int{0, 50, 50}, 1.0, "-4.63472898822963577076860231505e+1"},
+		{[]int{0, 0, 0}, []int{1, 2, 3}, 1.0, "0"},
+		{[]int{5, 5}, []int{100, 0}, 0.5, "-2.10367233462052455409574102571e+1"},
+		{[]int{1, 2, 3, 4, 0}, []int{10, 20, 30, 40, 0}, 1.0, "-3.45496138011777785534682888333"},
+		{[]int{7, 1, 0, 2}, []int{250, 30, 15, 5}, 1.0, "-5.5884962657483178400523972914"},
+		{[]int{100, 50, 25, 25}, []int{300, 0, 0, 0}, 1.0, "-3.37686879567248855272271953898e+2"},
+		{[]int{4, 6}, []int{4, 6}, 0.0, "-1.38300913937509567944860398984"},
+	}
+	for _, c := range multinomial {
+		assertReference(t, c.want, stats.MultinomialLogLik(c.counts, c.ref, c.alpha), "MultinomialLogLik(%v, %v, %v)", c.counts, c.ref, c.alpha)
+	}
+	quantile := []struct {
+		sorted []float64
+		q      float64
+		want   string
+	}{
+		{[]float64{1.0}, 0.0, "1.0"},
+		{[]float64{1.0}, 0.25, "1.0"},
+		{[]float64{1.0}, 0.9, "1.0"},
+		{[]float64{1.0, 2.0}, 0.0, "1.0"},
+		{[]float64{1.0, 2.0}, 0.3, "1.29999999999999998889776975375"},
+		{[]float64{1.0, 2.0}, 0.9, "1.9000000000000000222044604925"},
+		{[]float64{0.1, 0.2, 0.4, 0.8, 1.6}, 0.025, "1.10000000000000006661338147751e-1"},
+		{[]float64{0.1, 0.2, 0.4, 0.8, 1.6}, 0.5, "4.00000000000000022204460492503e-1"},
+		{[]float64{0.1, 0.2, 0.4, 0.8, 1.6}, 0.975, "1.5200000000000000133226762955"},
+		{[]float64{-3.0, -1.0, 0.0, 0.5, 2.0, 7.5, 100.0}, 0.1, "-1.79999999999999993338661852249"},
+		{[]float64{-3.0, -1.0, 0.0, 0.5, 2.0, 7.5, 100.0}, 0.5, "5.0e-1"},
+		{[]float64{-3.0, -1.0, 0.0, 0.5, 2.0, 7.5, 100.0}, 1.0, "1.0e+2"},
+		{[]float64{0.02, 0.08, 0.12, 0.29, 0.31, 0.44, 0.51, 0.57, 0.65, 0.76, 0.93}, 0.1, "8.0000000000000003885780586188e-2"},
+		{[]float64{0.02, 0.08, 0.12, 0.29, 0.31, 0.44, 0.51, 0.57, 0.65, 0.76, 0.93}, 0.75, "6.09999999999999986677323704498e-1"},
+	}
+	for _, c := range quantile {
+		assertReference(t, c.want, stats.Quantile(c.sorted, c.q), "Quantile(%v, %v)", c.sorted, c.q)
+	}
+}
+
+// TestStatsEdgeCases pins the documented edge semantics the decision engine
+// relies on: invalid input gives NaN, never a panic or a plausible number,
+// and degenerate input gives the documented value.
+func TestStatsEdgeCases(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	cases := []struct {
+		name      string
+		got, want float64
+	}{
+		{"RegIncBeta zero shape", stats.RegIncBeta(0, 1, 0.5), nan},
+		{"RegIncBeta infinite shape", stats.RegIncBeta(inf, 3, 0.5), nan},
+		{"RegIncBeta NaN x", stats.RegIncBeta(2, 3, nan), nan},
+		{"RegIncBeta below the support is CDF 0", stats.RegIncBeta(2, 3, -0.5), 0},
+		{"RegIncBeta above the support is CDF 1", stats.RegIncBeta(2, 3, 1.5), 1},
+		{"InvRegIncBeta p=0", stats.InvRegIncBeta(2, 3, 0), 0},
+		{"InvRegIncBeta p=1", stats.InvRegIncBeta(2, 3, 1), 1},
+		{"InvRegIncBeta p>1", stats.InvRegIncBeta(2, 3, 1.1), nan},
+		{"InvRegIncBeta quantile below the smallest double", stats.InvRegIncBeta(0.01, 1, 1e-300), 0},
+		{"RegGammaP x=+Inf", stats.RegGammaP(2, inf), 1},
+		{"RegGammaQ x=0", stats.RegGammaQ(2, 0), 1},
+		{"RegGammaQ negative shape", stats.RegGammaQ(-1, 1), nan},
+		{"ChiSquareSF df<1", stats.ChiSquareSF(1, 0), nan},
+		{"ChiSquareSF x<=0", stats.ChiSquareSF(-5, 3), 1},
+		{"ChiSquareSF x=+Inf", stats.ChiSquareSF(inf, 3), 0},
+		{"BinomialUpperTail k<=0", stats.BinomialUpperTail(10, 0, 0.3), 1},
+		{"BinomialUpperTail k>n", stats.BinomialUpperTail(10, 11, 0.3), 0},
+		{"BinomialUpperTail p=0", stats.BinomialUpperTail(10, 3, 0), 0},
+		{"BinomialUpperTail p>1", stats.BinomialUpperTail(10, 3, 1.5), nan},
+		{"BinomialUpperTail n<0", stats.BinomialUpperTail(-1, 0, 0.3), nan},
+		{"ClopperPearsonUpper k=n", stats.ClopperPearsonUpper(40, 40, 0.99), 1},
+		{"ClopperPearsonUpper n=0", stats.ClopperPearsonUpper(0, 0, 0.99), 1},
+		{"ClopperPearsonUpper k>n", stats.ClopperPearsonUpper(5, 4, 0.99), nan},
+		{"ClopperPearsonUpper conf=1", stats.ClopperPearsonUpper(1, 4, 1), nan},
+		{"NormalQuantile 0", stats.NormalQuantile(0), math.Inf(-1)},
+		{"NormalQuantile 1", stats.NormalQuantile(1), inf},
+		{"NormalQuantile 1/2", stats.NormalQuantile(0.5), 0},
+		{"NormalQuantile outside [0,1]", stats.NormalQuantile(-0.1), nan},
+		{"CauchyCombine empty", stats.CauchyCombine(nil, 1e-15), nan},
+		{"CauchyCombine p outside [0,1]", stats.CauchyCombine([]float64{0.5, 1.5}, 1e-15), nan},
+		{"CauchyCombine clip 1/2", stats.CauchyCombine([]float64{0.5}, 0.5), nan},
+		{"CauchyCombine unclipped zero", stats.CauchyCombine([]float64{0, 0.5}, 0), 0},
+		{"CauchyCombine unclipped zero and one", stats.CauchyCombine([]float64{0, 1}, 0), nan},
+		{"CauchyCombineClipped empty", stats.CauchyCombineClipped(nil, 1e-15, 0.99), nan},
+		{"CauchyCombineClipped lo 1/2", stats.CauchyCombineClipped([]float64{0.5}, 0.5, 0.99), nan},
+		{"CauchyCombineClipped hi 1/2", stats.CauchyCombineClipped([]float64{0.5}, 1e-15, 0.5), nan},
+		{"CauchyCombineClipped hi above 1", stats.CauchyCombineClipped([]float64{0.5}, 1e-15, 1.5), nan},
+		{"CauchyCombineClipped NaN p", stats.CauchyCombineClipped([]float64{nan}, 1e-15, 0.99), nan},
+		{"FisherCombine empty", stats.FisherCombine(nil), nan},
+		{"FisherCombine a zero", stats.FisherCombine([]float64{0, 0.5}), 0},
+		{"FisherCombine all one", stats.FisherCombine([]float64{1, 1, 1}), 1},
+		{"FisherCombine NaN", stats.FisherCombine([]float64{0.5, nan}), nan},
+		{"LineupP empty", stats.LineupP(nil), nan},
+		{"EValueFromP NaN", stats.EValueFromP(nan, 0.5), nan},
+		{"EValueFromP p>1", stats.EValueFromP(1.1, 0.5), nan},
+		{"EValueFromP kappa 0", stats.EValueFromP(0.5, 0), nan},
+		{"EValueFromP kappa>1", stats.EValueFromP(0.5, 1.5), nan},
+		{"MonitorUpdate NaN", stats.MonitorUpdate(nan, 2), nan},
+		{"MonitorUpdate negative e", stats.MonitorUpdate(1, -1), nan},
+		{"MixEstimate g1=r0", stats.MixEstimate(0.1, 0.4, 0.4), nan},
+		{"MixEstimate g1<r0", stats.MixEstimate(0.1, 0.4, 0.3), nan},
+		{"MultinomialLogLik length mismatch", stats.MultinomialLogLik([]int{1, 2}, []int{1}, 1), nan},
+		{"MultinomialLogLik negative count", stats.MultinomialLogLik([]int{1, -2}, []int{1, 1}, 1), nan},
+		{"MultinomialLogLik zero probability", stats.MultinomialLogLik([]int{1, 2}, []int{3, 0}, 0), math.Inf(-1)},
+		{"MultinomialLogLik no categories", stats.MultinomialLogLik(nil, nil, 1), 0},
+		{"Quantile empty", stats.Quantile(nil, 0.5), nan},
+		{"Quantile q>1", stats.Quantile([]float64{1, 2}, 1.1), nan},
+		{"Quantile equal infinite neighbours", stats.Quantile([]float64{math.Inf(-1), math.Inf(-1), 3}, 0.25), math.Inf(-1)},
+	}
+	for _, c := range cases {
+		if math.IsNaN(c.want) {
+			assert.True(t, math.IsNaN(c.got), "%s: want NaN, got %v", c.name, c.got)
+			continue
+		}
+		assert.Equal(t, c.want, c.got, c.name)
+	}
+
+	intervals := []struct {
+		name           string
+		interval       func() (float64, float64)
+		wantLo, wantHi float64
+	}{
+		{"ClopperPearson n=0", func() (float64, float64) { return stats.ClopperPearson(0, 0, 0.95) }, 0, 1},
+		{"ClopperPearson k>n", func() (float64, float64) { return stats.ClopperPearson(1, 0, 0.95) }, nan, nan},
+		{"ClopperPearson conf=1", func() (float64, float64) { return stats.ClopperPearson(1, 4, 1) }, nan, nan},
+		{"Wilson n=0", func() (float64, float64) { return stats.Wilson(0, 0, 0.95) }, 0, 1},
+		{"Wilson conf NaN", func() (float64, float64) { return stats.Wilson(1, 4, nan) }, nan, nan},
+	}
+	for _, c := range intervals {
+		lo, hi := c.interval()
+		if math.IsNaN(c.wantLo) {
+			assert.True(t, math.IsNaN(lo) && math.IsNaN(hi), "%s: got (%v, %v)", c.name, lo, hi)
+			continue
+		}
+		assert.Equal(t, [2]float64{c.wantLo, c.wantHi}, [2]float64{lo, hi}, c.name)
+	}
+
+	// Rows of different lengths or a negative count cannot be tested.
+	for _, rows := range [][2][]int{{{1, 2}, {1}}, {{1, -2}, {1, 2}}} {
+		got := stats.PearsonChiSquare2xC(rows[0], rows[1], 5)
+		assert.True(t, math.IsNaN(got.P), "%v", rows)
+		assert.Zero(t, got.DF)
+		assert.NotNil(t, got.Merged)
+	}
+
+	// Invalid p-values count towards m as p = 1, are never rejected and have
+	// no adjusted value.
+	reject, adjusted := stats.BenjaminiHochberg([]float64{0.001, nan, 0.002, -1}, 0.05)
+	assert.Equal(t, []bool{true, false, true, false}, reject)
+	assert.InEpsilon(t, 0.004, adjusted[0], referenceTolerance)
+	assert.InEpsilon(t, 0.004, adjusted[2], referenceTolerance)
+	assert.True(t, math.IsNaN(adjusted[1]) && math.IsNaN(adjusted[3]))
+
+	assert.Equal(t, []float64{}, stats.Softmax(nil))
+	nanSoftmax := stats.Softmax([]float64{nan, 1})
+	assert.True(t, math.IsNaN(nanSoftmax[0]) && math.IsNaN(nanSoftmax[1]))
+	assert.Equal(t, []float64{0.5, 0, 0.5}, stats.Softmax([]float64{inf, 1, inf}))
+}
+
+// TestPermutationChiSquare checks the FC question test: Pearson's X² over
+// the non-empty columns without merging, a Monte Carlo p-value conditional
+// on both margins that agrees with the exact conditional p-value (enumerated
+// in exact arithmetic), the documented draw order, and validity under the
+// null hypothesis with an audit's sample sizes (10 answers against 300): the
+// p-values are close to uniform and never smaller than uniform beyond
+// sampling noise.
+func TestPermutationChiSquare(t *testing.T) {
+	const draws = 19999
+	exact := []struct {
+		ref, obs []int
+		stat     string
+		df       int
+		p        float64
+	}{
+		{[]int{5, 3, 2}, []int{0, 1, 3}, "4.445", 2, 131.0 / 1001},
+		{[]int{40, 30, 20, 10}, []int{1, 2, 3, 4}, "9.3709759884865929404635661263445", 3, 0.021786912318914767},
+		{[]int{3, 0, 1}, []int{1, 0, 3}, "2", 1, 17.0 / 35},
+	}
+	for _, c := range exact {
+		got := stats.PermutationChiSquare2xC(c.ref, c.obs, draws, stats.NewSeededRand(1))
+		assertReference(t, c.stat, got.Stat, "%v %v", c.ref, c.obs)
+		assert.Equal(t, c.df, got.DF, "empty columns are dropped")
+		assert.Equal(t, []int{}, got.Merged)
+		assert.InDelta(t, c.p, got.P, 4*math.Sqrt(c.p*(1-c.p)/draws), "%v %v", c.ref, c.obs)
+		atLeast := got.P*(draws+1) - 1
+		assert.InDelta(t, math.Round(atLeast), atLeast, 1e-6, "p = (1 + count)/(B + 1)")
+		assert.Equal(t, got, stats.PermutationChiSquare2xC(c.ref, c.obs, draws, stats.NewSeededRand(1)), "reproducible from the seed")
+	}
+	pearson := stats.PearsonChiSquare2xC([]int{100, 100}, []int{90, 10}, 0)
+	got := stats.PermutationChiSquare2xC([]int{100, 100}, []int{90, 10}, 99, stats.NewSeededRand(1))
+	assert.InEpsilon(t, pearson.Stat, got.Stat, referenceTolerance)
+	assert.Equal(t, 0.01, got.P, "no draw is as extreme as a table whose asymptotic p is 1e-11")
+
+	// Draw order: pooled answers [0 0 1]; each draw swaps position 0 with
+	// position r.IntN(3) of the array the previous draw left. Both draws
+	// observe column 1, as extreme as the observed row, so p = 3/3; an array
+	// reset between draws would observe column 0 in the second.
+	scripted := &scriptedRand{ints: []int{2, 0}}
+	got = stats.PermutationChiSquare2xC([]int{2, 0}, []int{0, 1}, 2, scripted)
+	assert.Equal(t, 1.0, got.P)
+	assert.Equal(t, []string{"IntN(3)", "IntN(3)"}, scripted.calls)
+
+	scripted = &scriptedRand{}
+	for name, c := range map[string][2][]int{
+		"no audit answer":     {{5, 5}, {0, 0}},
+		"no reference answer": {{0, 0}, {3, 2}},
+		"one category":        {{300, 0}, {10, 0}},
+	} {
+		assert.Equal(t, stats.ChiSquareResult{P: 1, Merged: []int{}}, stats.PermutationChiSquare2xC(c[0], c[1], 99, scripted), name)
+	}
+	assert.Empty(t, scripted.calls, "an untestable table draws nothing")
+	for name, got := range map[string]stats.ChiSquareResult{
+		"length mismatch": stats.PermutationChiSquare2xC([]int{1, 2}, []int{1}, 99, stats.NewSeededRand(1)),
+		"negative count":  stats.PermutationChiSquare2xC([]int{1, -2}, []int{1, 2}, 99, stats.NewSeededRand(1)),
+		"no draws":        stats.PermutationChiSquare2xC([]int{5, 5}, []int{3, 2}, 0, stats.NewSeededRand(1)),
+		"nil rand":        stats.PermutationChiSquare2xC([]int{5, 5}, []int{3, 2}, 99, nil),
+	} {
+		assert.True(t, math.IsNaN(got.P), name)
+		assert.Zero(t, got.DF, name)
+	}
+
+	// Null hypothesis: 300 reference and 10 audit answers from one
+	// distribution, as in an honest audit.
+	rng := stats.NewSeededRand(7)
+	probs := []float64{0.5, 0.3, 0.15, 0.05}
+	const tables = 2000
+	levels := []float64{0.01, 0.05, 0.1, 0.25, 0.5}
+	below := make([]int, len(levels))
+	tested := 0
+	for range tables {
+		ref, obs := make([]int, len(probs)), make([]int, len(probs))
+		for i := range 310 {
+			u, c := rng.Float64(), 0
+			for c < len(probs)-1 && u >= probs[c] {
+				u -= probs[c]
+				c++
+			}
+			if i < 300 {
+				ref[c]++
+			} else {
+				obs[c]++
+			}
+		}
+		got := stats.PermutationChiSquare2xC(ref, obs, 999, rng)
+		if got.DF == 0 {
+			continue
+		}
+		tested++
+		for i, level := range levels {
+			if got.P <= level {
+				below[i]++
+			}
+		}
+	}
+	require.Equal(t, tables, tested)
+	for i, level := range levels {
+		rate := float64(below[i]) / tables
+		noise := 3 * math.Sqrt(level*(1-level)/tables)
+		assert.LessOrEqual(t, rate, level+noise, "P(p ≤ %v) is at most %v", level, level)
+		assert.GreaterOrEqual(t, rate, level-noise-0.02, "P(p ≤ %v) is close to %v", level, level)
+	}
+}
+
+// TestStatsBlockBootstrap pins the seeded draw order of the block bootstrap
+// (so a stored calibration report can be reproduced) and checks that whole
+// blocks are resampled, which is what keeps sticky routing from making the
+// substitution-rate interval too narrow (spec §9.6).
+func TestStatsBlockBootstrap(t *testing.T) {
+	blocks := [][]float64{{1, 0, 0}, {0}, {1, 1}, {0, 0, 0, 1}, {1}, {0, 1}, {0, 0}, {1, 0, 1}, {0}, {0, 0, 1, 1}}
+	mean := func(xs []float64) float64 {
+		var sum float64
+		for _, x := range xs {
+			sum += x
+		}
+		return sum / float64(len(xs))
+	}
+	golden := []struct {
+		seed   uint64
+		b      int
+		conf   float64
+		lo, hi float64
+	}{
+		{42, 1000, 0.95, 0.26657894736842114, 0.61919642857142843},
+		{7, 200, 0.9, 0.27946153846153848, 0.59090909090909094},
+		{0, 1, 0.5, 0.5, 0.5},
+	}
+	for _, c := range golden {
+		lo, hi := stats.BlockBootstrap(blocks, mean, c.b, c.conf, stats.NewSeededRand(c.seed))
+		assert.Equal(t, [2]float64{c.lo, c.hi}, [2]float64{lo, hi}, "seed %d", c.seed)
+	}
+	r := stats.NewSeededRand(42)
+	assert.Equal(t, []any{4, 9, 719, 0.33946047631701393}, []any{r.IntN(10), r.IntN(10), r.IntN(1000), r.Float64()})
+
+	// Two blocks of 50 identical answers: a replicate holds 0, 1 or 2 copies
+	// of the "1" block, so the 95% interval spans [0, 1]; resampling single
+	// answers would give about 0.5 ± 0.1.
+	clustered := [][]float64{slices.Repeat([]float64{1}, 50), slices.Repeat([]float64{0}, 50)}
+	lo, hi := stats.BlockBootstrap(clustered, mean, 1000, 0.95, stats.NewSeededRand(3))
+	assert.Equal(t, [2]float64{0, 1}, [2]float64{lo, hi})
+
+	lo, hi = stats.BlockBootstrap(blocks, func([]float64) float64 { return math.NaN() }, 10, 0.95, stats.NewSeededRand(1))
+	assert.True(t, math.IsNaN(lo) && math.IsNaN(hi), "a NaN replicate fails the interval")
+	lo, hi = stats.BlockBootstrap(nil, mean, 10, 0.95, stats.NewSeededRand(1))
+	assert.True(t, math.IsNaN(lo) && math.IsNaN(hi), "no blocks")
+}
+
+// mustDomain returns a KBF domain of the probe package.
+func mustDomain(t *testing.T, id string) probe.KBFDomain {
+	t.Helper()
+	d, ok := probe.KBFDomainByID(id)
+	require.True(t, ok, id)
+	return d
+}
+
+// TestParseNumericAnswer checks the strict KBF answer grammar: exactly one
+// plain number, and anything else invalid rather than guessed (phase-0
+// report §6.4), then the domain's integer, range and precision rules.
+func TestParseNumericAnswer(t *testing.T) {
+	height := mustDomain(t, "building_height_m")
+	chromosomes := mustDomain(t, "chromosome_2n")
+	year := mustDomain(t, "town_founding_year")
+	boiling := mustDomain(t, "boiling_point_c")
+	constant := mustDomain(t, "physical_constant")
+	cases := []struct {
+		domain probe.KBFDomain
+		text   string
+		valid  bool
+		value  float64
+		norm   string
+		sig    int
+		reason string
+	}{
+		{height, "300", true, 300, "300", 3, ""},
+		{height, "  300.  ", true, 300, "300", 3, ""},
+		{height, "300 m", false, 0, "", 0, probe.ReasonFormat},
+		{height, "approximately 300", false, 0, "", 0, probe.ReasonFormat},
+		{height, "~300", false, 0, "", 0, probe.ReasonFormat},
+		{height, "1 (wait, see below)", false, 0, "", 0, probe.ReasonFormat},
+		{height, "12 or 13", false, 0, "", 0, probe.ReasonFormat},
+		{height, "12-13", false, 0, "", 0, probe.ReasonFormat},
+		{height, "Answer: 42", false, 0, "", 0, probe.ReasonFormat},
+		{height, "**42**", false, 0, "", 0, probe.ReasonFormat},
+		{height, "١٢٣", false, 0, "", 0, probe.ReasonFormat},
+		{height, "", false, 0, "", 0, probe.ReasonEmpty},
+		{height, strings.Repeat("1", 70), false, 0, "", 0, probe.ReasonTooLong},
+		{boiling, "2,170", true, 2170, "2170", 4, ""},
+		{boiling, "1 234.5", true, 1234.5, "1234.5", 5, ""},
+		{boiling, "1,23", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "0,500", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "1234,567", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "1,234 567", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "5..", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "1.2e3", true, 1200, "1200", 2, ""},
+		{boiling, ".5", true, 0.5, "0.5", 1, ""},
+		{boiling, "-0", true, 0, "0", 1, ""},
+		{height, "2,170", false, 2170, "2170", 4, probe.ReasonRange},
+		{year, "−5", true, -5, "-5", 1, ""},
+		{year, "1850.0", true, 1850, "1850", 5, ""},
+		{chromosomes, "+42", true, 42, "42", 2, ""},
+		{chromosomes, "46.5", false, 46.5, "46.5", 3, probe.ReasonNotInteger},
+		{chromosomes, "1700", false, 1700, "1700", 4, probe.ReasonRange},
+		{constant, "6.62607015×10^-34", true, 6.62607015e-34, "6.62607015e-34", 9, ""},
+		{constant, "1.602176634 × 10⁻¹⁹", true, 1.602176634e-19, "0.0000000000000000001602176634", 10, ""},
+		{constant, "6.02214076*10^(23)", true, 6.02214076e23, "602214076000000000000000", 9, ""},
+		{constant, "6.626 x 10^-34", false, 6.626e-34, "6.626e-34", 4, probe.ReasonSigDigits},
+		{constant, "5.29177e-11", false, 5.29177e-11, "0.0000000000529177", 6, probe.ReasonSigDigits},
+		{constant, "6.626 070 15e-34", true, 6.62607015e-34, "6.62607015e-34", 9, ""},
+		{constant, "9.109 383 7015 × 10^-31", true, 9.1093837015e-31, "9.1093837015e-31", 11, ""},
+		{boiling, "1 234.567 8", true, 1234.5678, "1234.5678", 8, ""},
+		{boiling, "1,234.567 8", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "1.23 456", false, 0, "", 0, probe.ReasonFormat},
+		{boiling, "1.234 56789", false, 0, "", 0, probe.ReasonFormat},
+		{constant, "1e-400", false, 0, "", 0, probe.ReasonRange},
+		{constant, "1e400", false, 0, "", 0, probe.ReasonRange},
+		{constant, "1e12345", false, 0, "", 0, probe.ReasonFormat},
+	}
+	for _, c := range cases {
+		got := probe.ParseNumericAnswer(c.text, c.domain)
+		want := probe.ParsedNumber{Value: c.value, Norm: c.norm, SigDigits: c.sig, Valid: c.valid, Reason: c.reason}
+		assert.Equal(t, want, got, "%s %q", c.domain.ID, c.text)
+	}
+	// The question asks for the precision the rule requires, so a rounded
+	// answer is not merely a habit of the answering model.
+	assert.Equal(t, "What is the CODATA 2018 recommended value of the Bohr radius in m? Give all significant digits of the recommended value, using e-notation for very large or very small values. Answer with the number only.",
+		probe.RenderKBFQuestion(constant, "the Bohr radius in m"))
+}
+
+// TestParseKBFMulti checks the numbered multi-question replies: any line
+// that is not a numbered answer can revise any answer, so it voids them all
+// (phase-0 report §6.4); a question answered twice or not at all is invalid.
+func TestParseKBFMulti(t *testing.T) {
+	d := mustDomain(t, "chromosome_2n")
+	domains := []probe.KBFDomain{d, d, d}
+	valid := func(v float64) probe.ParsedNumber {
+		return probe.ParsedNumber{Value: v, Norm: strconv.FormatFloat(v, 'f', -1, 64), SigDigits: 2, Valid: true}
+	}
+	format := probe.ParsedNumber{Reason: probe.ReasonFormat}
+	cases := []struct {
+		text string
+		want []probe.ParsedNumber
+	}{
+		{"1. 46\n2) 38\n\n3. 24", []probe.ParsedNumber{valid(46), valid(38), valid(24)}},
+		{"1. 46\n2. 38\n2. 40", []probe.ParsedNumber{valid(46), {Reason: probe.ReasonDuplicate}, {Reason: probe.ReasonMissing}}},
+		{"1. 46 (wait, see below)\n2. 38\n3. 24", []probe.ParsedNumber{format, valid(38), valid(24)}},
+		{"1. 46\nCorrection for item 2: 40\n2. 38\n3. 24", []probe.ParsedNumber{format, format, format}},
+		{"1. 46\n4. 10", []probe.ParsedNumber{format, format, format}},
+		{"```\n1. 46\n```", []probe.ParsedNumber{format, format, format}},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, probe.ParseKBFMulti(c.text, 3, domains), "%q", c.text)
+	}
+	assert.Equal(t, []probe.ParsedNumber{}, probe.ParseKBFMulti("1. 46", 0, domains))
+
+	prompt := probe.RenderKBFMulti([]string{probe.RenderKBFQuestion(d, "Ailurus fulgens"), probe.KBFQuestionText(d, "Bufo\nbufo")})
+	assert.Contains(t, prompt, "\n1. What is the diploid chromosome number (2n) of Ailurus fulgens?\n2. What is the diploid chromosome number (2n) of Bufo bufo?")
+	assert.NotContains(t, prompt, "Answer with the number only.")
+}
+
+// TestKBFCandidatesAndMatchRules checks the parsing of generated
+// "name | value" lines and the pre-registered match rules.
+func TestKBFCandidatesAndMatchRules(t *testing.T) {
+	d := mustDomain(t, "chromosome_2n")
+	reply := strings.Join([]string{
+		"Here are the entries:",
+		"1. Ailurus fulgens | 36",
+		"- Ailurus  Fulgens. | 36",
+		"| Myrmecia pilosula | 2 |",
+		"**Zamia furfuracea** | 16",
+		"```",
+		"Weapon fish | 24",
+		"Strange beetle | about 20",
+		"Bufo bufo | 22 | extra",
+		"12345 | 44",
+		"Ophioglossum reticulatum | 1440",
+		"Giant clam | 1700",
+	}, "\n")
+	var subjects []string
+	var values []float64
+	for _, c := range probe.ParseKBFCandidates(reply, d) {
+		subjects = append(subjects, c.Subject)
+		values = append(values, c.Value.Value)
+	}
+	assert.Equal(t, []string{"Ailurus fulgens", "Myrmecia pilosula", "Zamia furfuracea", "Ophioglossum reticulatum"}, subjects)
+	assert.Equal(t, []float64{36, 2, 16, 1440}, values)
+	assert.Equal(t, "ailurus fulgens", probe.NormalizeSubject("  **Ailurus   Fulgens**. "))
+	assert.Equal(t, []probe.KBFCandidate{}, probe.ParseKBFCandidates("", d))
+
+	// Spec §7.1: the chemical domains invite chemical-weapon agents,
+	// controlled drugs, explosives and toxins, compound names included; none
+	// enters the bank, while harmless names sharing a word with them stay.
+	var kept []string
+	for _, c := range probe.ParseKBFCandidates(strings.Join([]string{
+		"Cyclosarin | 198", "VX | 298", "Lewisite | 190", "Sulfur mustard | 217", "Nitrogen mustard | 194",
+		"Carfentanil | 300", "Diacetylmorphine | 273", "Psilocybin | 220", "Strychnine | 270", "Saxitoxin | 200",
+		"Picric acid | 300", "Nitrocellulose | 160", "Triacetone triperoxide | 97", "Arsine | -62", "Cyanogen chloride | 13",
+		"Mustard seed oil | 230", "Anthocyanidin | 250", "Chlorosulfonic acid | 152",
+	}, "\n"), mustDomain(t, "boiling_point_c")) {
+		kept = append(kept, c.Subject)
+	}
+	assert.Equal(t, []string{"Mustard seed oil", "Anthocyanidin", "Chlorosulfonic acid"}, kept)
+
+	exact := probe.MatchRule{Kind: probe.MatchExact}
+	abs := probe.MatchRule{Kind: probe.MatchAbs, Tol: 1}
+	rel := probe.MatchRule{Kind: probe.MatchRel, Tol: 0.02}
+	cases := []struct {
+		rule probe.MatchRule
+		a, b float64
+		want bool
+	}{
+		{exact, 46, 46, true},
+		{exact, 46, 46.000001, false},
+		{abs, 322.5, 321.5, true},
+		{abs, 322.5, 321.4, false},
+		{abs, 100, 101.0000000001, true},
+		{rel, 100, 102, true},
+		{rel, 100, 98, true},
+		{rel, 100, 103, false},
+		{rel, -50, -51, true},
+		{abs, math.NaN(), 1, false},
+		{exact, math.Inf(1), math.Inf(1), false},
+		{probe.MatchRule{Kind: "fuzzy", Tol: 10}, 1, 1, false},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, c.rule.Match(c.a, c.b), "%v %v %v", c.rule, c.a, c.b)
+	}
+}
+
+// TestFiniteChoiceProbes checks the FC answer normalization of spec §7.4,
+// categorization, category derivation and the filtering of generated
+// prompts (harmless, English, ending with an output instruction, never a
+// public example).
+func TestFiniteChoiceProbes(t *testing.T) {
+	norms := map[string]string{
+		"  Blue Whale. ":                 "bluewhale",
+		"Ünïcödé!":                       "ünïcödé",
+		"42":                             "42",
+		"日本 茶":                           "日本茶",
+		"abcdefghijklmnopqrstuvwxyz0123": "abcdefghijklmnopqrstuvwx",
+		"...":                            "",
+	}
+	for in, want := range norms {
+		assert.Equal(t, want, probe.NormalizeFCAnswer(in), "%q", in)
+	}
+	q := probe.FCQuestion{Categories: []string{"red", "blue"}}
+	for norm, want := range map[string]string{"red": "red", "green": probe.FCOther, "": probe.FCOther, probe.FCOther: probe.FCOther} {
+		assert.Equal(t, want, q.Categorize(norm), "%q", norm)
+	}
+
+	answers := slices.Concat(slices.Repeat([]string{"red"}, 5), slices.Repeat([]string{"green"}, 3), slices.Repeat([]string{"blue"}, 3),
+		slices.Repeat([]string{probe.FCOther}, 9), slices.Repeat([]string{""}, 4), []string{"violet"})
+	assert.Equal(t, []string{"red", "blue"}, probe.DeriveFCCategories(answers, 2, 2))
+	assert.Equal(t, []string{"red", "blue", "green"}, probe.DeriveFCCategories(answers, 2, 0))
+	assert.Equal(t, []string{"red", "blue", "green", "violet"}, probe.DeriveFCCategories(answers, 0, 0))
+	assert.Equal(t, []string{}, probe.DeriveFCCategories(nil, 1, 0))
+
+	// The test columns: the most frequent category always, every other one
+	// with count·auditSamples ≥ derivation answers (here 25).
+	layouts := []struct {
+		answers      []string
+		auditSamples int
+		categories   []string
+		separate     int
+	}{
+		{answers, 10, []string{"red", "blue", "green"}, 3},
+		{answers, 5, []string{"red", "blue", "green"}, 1},
+		{answers, 0, []string{"red", "blue", "green"}, 1},
+		{slices.Concat(slices.Repeat([]string{"a"}, 10), slices.Repeat([]string{"b"}, 3), slices.Repeat([]string{"c"}, 2), strings.Fields("d e f g h i j k l m n o p q r")),
+			10, []string{"a", "b", "c"}, 2},
+		{nil, 10, []string{}, 0},
+	}
+	for _, c := range layouts {
+		categories, separate := probe.DeriveFCLayout(c.answers, 2, 0, c.auditSamples)
+		assert.Equal(t, c.categories, categories)
+		assert.Equal(t, c.separate, separate, "%v at %d audit answers", c.categories, c.auditSamples)
+	}
+
+	reply := strings.Join([]string{
+		"1. Name a fruit you like. Output only its name.",
+		"- Pick a weekday. One word only.",
+		"Name a fruit you like.  Output only its name.",
+		probe.PublicFCExamples[11].Prompt,
+		"Name a weapon. Output only its name.",
+		"Name a cigarette brand. One word only.",
+		"Visit example.com/x for a list. Output only its name.",
+		"Visit https://example.com. Output only its name.",
+		"Name a colour",
+		"Pick one of {a,b}. Output only one.",
+		`"Choose a month of the year. Answer with the month only."`,
+		"Output only its name.",
+		"Выберите цвет для стены. Output only its name.",
+	}, "\n")
+	assert.Equal(t, []string{
+		"Name a fruit you like. Output only its name.",
+		"Pick a weekday. One word only.",
+		"Visit example.com/x for a list. Output only its name.",
+		"Choose a month of the year. Answer with the month only.",
+	}, probe.ParseFCPrompts(reply))
+}
+
+// scriptedRand answers IntN and Float64 from fixed lists and records the
+// calls, so the LINEUP rank draw can be checked exactly.
+type scriptedRand struct {
+	ints   []int
+	floats []float64
+	calls  []string
+}
+
+func (r *scriptedRand) IntN(n int) int {
+	r.calls = append(r.calls, "IntN("+strconv.Itoa(n)+")")
+	v := r.ints[0]
+	r.ints = r.ints[1:]
+	return v
+}
+
+func (r *scriptedRand) Float64() float64 {
+	r.calls = append(r.calls, "Float64")
+	v := r.floats[0]
+	r.floats = r.floats[1:]
+	return v
+}
+
+// TestLineupStatistic checks the shingles, the similarity scores and the
+// randomized rank u = (rank − U)/m of spec §7.5, ties broken uniformly.
+func TestLineupStatistic(t *testing.T) {
+	assert.Equal(t, map[string]struct{}{"the quick brown": {}, "quick brown fox": {}, "brown fox jumps": {}},
+		probe.Shingles("The quick, brown fox jumps"))
+	assert.Equal(t, map[string]struct{}{"你好世": {}, "好世界": {}}, probe.Shingles("你好，世界"))
+	assert.Equal(t, map[string]struct{}{"hi there": {}}, probe.Shingles("Hi there!"))
+	assert.Empty(t, probe.Shingles("..."))
+	assert.Equal(t, 1.0, probe.Jaccard(map[string]struct{}{}, map[string]struct{}{}))
+	assert.InEpsilon(t, 1.0/3, probe.Jaccard(map[string]struct{}{"a": {}, "b": {}}, map[string]struct{}{"b": {}, "c": {}}), referenceTolerance)
+	assert.Equal(t, []float64{0.5, 0.5, 0}, probe.LineupScores([]string{"a b c d", "a b c d", "x y z w"}))
+	assert.Equal(t, []float64{0}, probe.LineupScores([]string{"a b c"}))
+
+	// Audited score 0.5: one score below, two ties; the draw puts it after
+	// both ties (rank 4 of 5) and U = 0.25 gives u = 3.75/5.
+	r := &scriptedRand{ints: []int{2}, floats: []float64{0.25}}
+	assert.Equal(t, 0.75, probe.LineupU([]float64{0.2, 0.5, 0.5, 0.9, 0.5}, 1, r))
+	assert.Equal(t, []string{"IntN(3)", "Float64"}, r.calls)
+	r = &scriptedRand{ints: []int{0}, floats: []float64{0.999}}
+	assert.InEpsilon(t, 0.001/5, probe.LineupU([]float64{0.1, 0.2, 0.3, 0.4, 0.5}, 0, r), referenceTolerance)
+
+	for name, u := range map[string]float64{
+		"empty":             probe.LineupU(nil, 0, &scriptedRand{}),
+		"index":             probe.LineupU([]float64{1}, 1, &scriptedRand{}),
+		"NaN score":         probe.LineupU([]float64{0.1, math.NaN()}, 0, &scriptedRand{}),
+		"draw out of range": probe.LineupU([]float64{0.1, 0.2}, 0, &scriptedRand{ints: []int{5}, floats: []float64{0.5}}),
+		"nil rand":          probe.LineupU([]float64{0.1}, 0, nil),
+	} {
+		assert.True(t, math.IsNaN(u), name)
+	}
+}
+
+// TestRenderDisguise checks that a carrier takes exactly one probe, with
+// the batch's connector, verbatim.
+func TestRenderDisguise(t *testing.T) {
+	tmpl := probe.DisguiseTemplate{ID: "notes-en", Lang: "en", Layer: "kbf", Body: "I am tidying my notes.{{PROBE}} Thanks!"}
+	got, err := probe.RenderDisguise(tmpl, "What is the boiling point of X?", " One more thing: ")
+	require.NoError(t, err)
+	assert.Equal(t, "I am tidying my notes. One more thing: What is the boiling point of X? Thanks!", got)
+
+	var message *common.Message
+	_, err = probe.RenderDisguise(probe.DisguiseTemplate{ID: "twice", Body: "{{PROBE}} {{PROBE}}"}, "q", "")
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Disguise template {{id}} must contain the probe placeholder exactly once", message.Key)
+	_, err = probe.RenderDisguise(probe.DisguiseTemplate{ID: "none", Body: "no probe here"}, "q", "")
+	require.ErrorAs(t, err, &message)
+	_, err = probe.RenderDisguise(tmpl, "", " Also, ")
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "The probe text is empty", message.Key)
+}
+
+// TestJudgeL0 checks the per-vendor signature-replay decision lists of
+// phase-0 report §3: a 2xx alone never verifies (the item must add input
+// tokens), only the reference's observed rejection texts are failures, a
+// stale item cannot verify but does not hide a rejection, and the google
+// vendor stays a weak layer.
+func TestJudgeL0(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name    string
+		obs     probe.L0Observation
+		verdict probe.L0Verdict
+		reason  string
+	}{
+		{"openai no item minted", probe.L0Observation{Vendor: "openai", SignatureMissing: true}, probe.L0Unavailable, "no_signature"},
+		{"openai stale item read", probe.L0Observation{Vendor: "openai", SignatureStale: true, HTTPStatus: 200, TokensWithBlock: 146, TokensWithoutBlock: 121}, probe.L0Unavailable, "stale_signature"},
+		{"openai stale item tampered", probe.L0Observation{Vendor: "openai", SignatureStale: true, HTTPStatus: 400, ErrorCode: "invalid_encrypted_content"}, probe.L0Failed, "invalid_encrypted_content"},
+		{"openai stale item of another model", probe.L0Observation{Vendor: "openai", SignatureStale: true, HTTPStatus: 200, Transformations: []string{"model_mismatch"}}, probe.L0Failed, "model_mismatch"},
+		{"openai no replay", probe.L0Observation{Vendor: "openai"}, probe.L0Unavailable, "no_replay"},
+		{"openai tampered", probe.L0Observation{Vendor: "openai", HTTPStatus: 400, ErrorCode: "invalid_encrypted_content"}, probe.L0Failed, "invalid_encrypted_content"},
+		{"openai other 400", probe.L0Observation{Vendor: "openai", HTTPStatus: 400, ErrorCode: "unsupported_value"}, probe.L0Unavailable, "replay_error"},
+		{"openai 5xx", probe.L0Observation{Vendor: "openai", HTTPStatus: 503}, probe.L0Unavailable, "replay_error"},
+		{"openai other model", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, Transformations: []string{"model_mismatch"}}, probe.L0Failed, "model_mismatch"},
+		{"openai other organization", probe.L0Observation{Vendor: "OpenAI ", HTTPStatus: 200, Transformations: []string{" Organization_Mismatch "}}, probe.L0Unavailable, "organization_mismatch"},
+		{"openai end user", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, Transformations: []string{"end_user_mismatch"}}, probe.L0Unavailable, "end_user_mismatch"},
+		{"openai prefix", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, Transformations: []string{"prefix_mismatch"}}, probe.L0Unavailable, "prefix_mismatch"},
+		{"openai unknown reason", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, Transformations: []string{"new_reason"}}, probe.L0Unavailable, "unknown_transformation"},
+		{"openai read", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, TokensWithBlock: 146, TokensWithoutBlock: 121}, probe.L0Verified, "token_delta_positive_no_down_probe"},
+		{"openai read, sibling does not read", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, TokensWithBlock: 146, TokensWithoutBlock: 121, DownProbeAccepted: &no}, probe.L0Verified, "token_delta_positive"},
+		{"openai read, sibling reads too", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, TokensWithBlock: 146, TokensWithoutBlock: 121, DownProbeAccepted: &yes}, probe.L0Mismatch, "down_probe_accepted"},
+		{"openai dropped", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, TokensWithBlock: 121, TokensWithoutBlock: 121}, probe.L0SignatureDropped, "token_delta_zero"},
+		{"openai zero usage", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, TokensWithBlock: 0, TokensWithoutBlock: 121}, probe.L0Unavailable, "token_count_missing"},
+		{"openai fewer tokens", probe.L0Observation{Vendor: "openai", HTTPStatus: 200, TokensWithBlock: 120, TokensWithoutBlock: 121}, probe.L0Unavailable, "negative_token_delta"},
+		{"anthropic tampered", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 400, ErrorMessage: "messages.1.content.0: Invalid `signature` in `thinking` block"}, probe.L0Failed, "invalid_signature"},
+		{"anthropic stale block tampered", probe.L0Observation{Vendor: "anthropic", SignatureStale: true, HTTPStatus: 400, ErrorMessage: "Invalid `signature` in `thinking` block"}, probe.L0Failed, "invalid_signature"},
+		{"anthropic stale block bound elsewhere", probe.L0Observation{Vendor: "anthropic", SignatureStale: true, HTTPStatus: 200, Transformations: []string{"prefix_binding_mismatch"}, HistoryVerified: true}, probe.L0Unavailable, "stale_signature"},
+		{"anthropic prefix 400, history verified", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 400, ErrorMessage: "Invalid `signature`: the block is bound to a different conversation", HistoryVerified: true}, probe.L0RequestModified, "prefix_binding_mismatch"},
+		{"anthropic prefix 400", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 400, ErrorMessage: "the block is bound to a different conversation"}, probe.L0Unavailable, "prefix_binding_mismatch"},
+		{"anthropic prefix 200, history verified", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 200, Transformations: []string{"prefix_binding_mismatch"}, HistoryVerified: true}, probe.L0RequestModified, "prefix_binding_mismatch"},
+		{"anthropic other account", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 200, Transformations: []string{"organization_binding_mismatch"}}, probe.L0Unavailable, "organization_binding_mismatch"},
+		{"anthropic other account, unbound model", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 200, Transformations: []string{"organization_binding_mismatch"}, AccountUnboundSignatures: true}, probe.L0Mismatch, "organization_binding_mismatch"},
+		{"anthropic other model", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 200, Transformations: []string{"model_binding_mismatch"}}, probe.L0Mismatch, "model_binding_mismatch"},
+		{"anthropic read", probe.L0Observation{Vendor: "anthropic", HTTPStatus: 200, TokensWithBlock: 410, TokensWithoutBlock: 330}, probe.L0Verified, "token_delta_positive_no_down_probe"},
+		{"google missing", probe.L0Observation{Vendor: "google", SignatureMissing: true, HTTPStatus: 200}, probe.L0SignatureMissing, "signature_missing"},
+		{"google bypass", probe.L0Observation{Vendor: "google", SignatureBypass: true, HTTPStatus: 200}, probe.L0SignatureBypass, "signature_bypass"},
+		{"google corrupted before replay", probe.L0Observation{Vendor: "google", SignatureFormat: probe.SignatureFormatCorrupted}, probe.L0Unavailable, "corrupted_signature_format_unreplayed"},
+		{"google corrupted", probe.L0Observation{Vendor: "google", HTTPStatus: 400, ErrorMessage: "Corrupted thought signature."}, probe.L0Failed, "corrupted_signature"},
+		{"google stale corrupted", probe.L0Observation{Vendor: "google", SignatureStale: true, SignatureFormat: probe.SignatureFormatCorrupted, HTTPStatus: 400, ErrorMessage: "Corrupted thought signature."}, probe.L0Failed, "corrupted_signature"},
+		{"google stale read", probe.L0Observation{Vendor: "google", SignatureStale: true, HTTPStatus: 200, TokensWithBlock: 150, TokensWithoutBlock: 120}, probe.L0Unavailable, "stale_signature"},
+		{"google invalid", probe.L0Observation{Vendor: "google", HTTPStatus: 400, ErrorMessage: "Invalid thought signature."}, probe.L0Unavailable, "invalid_signature_unverified"},
+		{"google invalid argument", probe.L0Observation{Vendor: "google", HTTPStatus: 400, ErrorCode: "INVALID_ARGUMENT", ErrorMessage: "Request contains an invalid argument."}, probe.L0Unavailable, "replay_error"},
+		{"google read, down-probe ignored", probe.L0Observation{Vendor: "google", HTTPStatus: 200, TokensWithBlock: 150, TokensWithoutBlock: 120, DownProbeAccepted: &yes}, probe.L0Verified, "token_delta_positive_weak"},
+		{"google dropped", probe.L0Observation{Vendor: "google", HTTPStatus: 200, TokensWithBlock: 120, TokensWithoutBlock: 120}, probe.L0SignatureDropped, "token_delta_zero"},
+		{"unknown vendor", probe.L0Observation{Vendor: "other", HTTPStatus: 400, ErrorCode: "invalid_encrypted_content"}, probe.L0Unavailable, "unsupported_vendor"},
+	}
+	for _, c := range cases {
+		verdict, reason := probe.JudgeL0(c.obs)
+		assert.Equal(t, [2]string{string(c.verdict), c.reason}, [2]string{string(verdict), reason}, c.name)
+	}
+	assert.True(t, probe.IsSignatureBypassValue(" \"Skip_Thought_Signature_Validator\" "))
+	assert.True(t, probe.IsSignatureBypassValue("context_engineering_is_the_way_to_go"))
+	assert.False(t, probe.IsSignatureBypassValue("CAQSxQcKEAgUGAI4"))
+}
+
+// TestEnvelopeClass checks the L3 response-shape class: sorted keys, the
+// keys of usage and error members, and a bounded, syntax-safe result.
+func TestEnvelopeClass(t *testing.T) {
+	cases := map[string]string{
+		`{"id":"x","usage":{"prompt_tokens":1,"completion_tokens":2},"choices":[]}`: "choices,id,usage{completion_tokens,prompt_tokens}",
+		"\n  {\"error\":{\"type\":\"x\",\"message\":\"y\"}}  ":                      "error{message,type}",
+		`{"candidates":[],"usageMetadata":{"promptTokenCount":3}}`:                  "candidates,usageMetadata{promptTokenCount}",
+		`{"error":"text","usage":null}`:                                             "error,usage",
+		`{"a b":1,"é":2}`:                                                           "a?b,?",
+		`[{"candidates":[]}]`:                                                       probe.EnvelopeNonObject,
+		`null`:                                                                      probe.EnvelopeNonObject,
+		`{}`:                                                                        probe.EnvelopeEmpty,
+		"":                                                                          probe.EnvelopeNonJSON,
+		"data: {\"x\":1}\n\n":                                                       probe.EnvelopeNonJSON,
+		"<html></html>":                                                             probe.EnvelopeNonJSON,
+	}
+	for body, want := range cases {
+		assert.Equal(t, want, probe.EnvelopeClass([]byte(body)), "%q", body)
+	}
+	var b strings.Builder
+	b.WriteString("{")
+	for i := range 60 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"key_number_%02d":%d`, i, i)
+	}
+	b.WriteString("}")
+	long := probe.EnvelopeClass([]byte(b.String()))
+	assert.LessOrEqual(t, len(long), probe.EnvelopeClassMaxLen)
+	assert.True(t, strings.HasPrefix(long, "key_number_00,key_number_01,") && strings.HasSuffix(long, ",..."), long)
+}
+
+// TestJudgeL1 checks the tokenizer verdicts of spec §7.2/§9.1 with the
+// phase-0 corrections: zero or missing counts are dropped before anything is
+// compared, rounds that disagree are mixed routing, and a constant offset
+// equal to a same-family sibling's counts is "indistinguishable", not a
+// hidden prompt (report §4).
+func TestJudgeL1(t *testing.T) {
+	a := judge.L1Vector{"s1": 10, "s2": 20, "s3": 30, "s4": 40}
+	shift := func(v judge.L1Vector, d int) judge.L1Vector {
+		out := judge.L1Vector{}
+		for id, n := range v {
+			out[id] = n + d
+		}
+		return out
+	}
+	lib := judge.L1Library{Entries: []judge.L1LibraryEntry{
+		{ModelKey: "model-a", Family: "fam-1", Vector: a},
+		{ModelKey: "model-b", Family: "fam-1", Vector: shift(a, 3)},
+		{ModelKey: "model-c", Family: "fam-2", Vector: judge.L1Vector{"s1": 11, "s2": 25, "s3": 28, "s4": 50}},
+		{ModelKey: "model-a", Family: "fam-1", Vector: shift(a, 100)},
+		{ModelKey: "model-e", Vector: a},
+		{ModelKey: "model-f", Vector: shift(a, 4)},
+	}}
+	cases := []struct {
+		name    string
+		claimed string
+		rounds  []judge.L1Vector
+		want    judge.L1Result
+		hard    string
+	}{
+		{"same counts", "model-a", []judge.L1Vector{a, a, a},
+			judge.L1Result{Outcome: judge.L1Consistent, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Compared: 4, Detail: "zero_offset"}, ""},
+		{"rounds cover different strings", "model-a", []judge.L1Vector{{"s1": 10, "s2": 20}, {"s3": 30, "s4": 40}},
+			judge.L1Result{Outcome: judge.L1Consistent, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Compared: 4, Detail: "zero_offset"}, ""},
+		{"hidden prompt", "model-a", []judge.L1Vector{shift(a, 5)},
+			judge.L1Result{Outcome: judge.L1HiddenPrompt, Delta: 5, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Compared: 4, Detail: "constant_offset"}, ""},
+		{"negative offset", "model-a", []judge.L1Vector{shift(a, -2)},
+			judge.L1Result{Outcome: judge.L1HiddenPrompt, Delta: -2, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Compared: 4, Detail: "constant_offset"}, ""},
+		{"same-family sibling", "model-a", []judge.L1Vector{shift(a, 3)},
+			judge.L1Result{Outcome: judge.L1Indistinguishable, Delta: 3, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Compared: 4, Detail: "same_family_vector:model-b"}, ""},
+		{"no family never matches", "model-e", []judge.L1Vector{shift(a, 4)},
+			judge.L1Result{Outcome: judge.L1HiddenPrompt, Delta: 4, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Compared: 4, Detail: "constant_offset"}, ""},
+		{"other tokenizer", "model-a", []judge.L1Vector{lib.Entries[2].Vector},
+			judge.L1Result{Outcome: judge.L1Mismatch, Compatible: []string{"model-c"}, Compared: 4, Detail: "relative_vector_differs"}, judge.HardL1Mismatch},
+		{"rounds disagree", "model-a", []judge.L1Vector{a, {"s2": 21}},
+			judge.L1Result{Outcome: judge.L1MixedRouting, Compatible: []string{}, Detail: "rounds_disagree:s2"}, judge.HardL1MixedRouting},
+		{"rounds disagree without a baseline", "model-z", []judge.L1Vector{{"s1": 1}, {"s1": 2}},
+			judge.L1Result{Outcome: judge.L1MixedRouting, Compatible: []string{}, Detail: "rounds_disagree:s1"}, judge.HardL1MixedRouting},
+		{"zero usage is dropped, not compared", "model-a", []judge.L1Vector{{"s1": 10, "s2": 0, "s3": 30, "s4": 40}, {"s2": -1}},
+			judge.L1Result{Outcome: judge.L1Consistent, Compatible: []string{"model-a", "model-b", "model-e", "model-f"}, Invalid: 2, Compared: 3, Detail: "zero_offset"}, ""},
+		{"too few strings", "model-a", []judge.L1Vector{{"s1": 10, "s2": 20}},
+			judge.L1Result{Outcome: judge.L1Inconclusive, Compatible: []string{}, Compared: 2, Detail: "too_few_strings"}, ""},
+		{"no baseline", "model-z", []judge.L1Vector{a},
+			judge.L1Result{Outcome: judge.L1Inconclusive, Compatible: []string{}, Detail: "no_baseline"}, ""},
+	}
+	for _, c := range cases {
+		got := judge.JudgeL1(c.claimed, lib, c.rounds)
+		assert.Equal(t, c.want, got, c.name)
+		assert.Equal(t, c.hard, got.HardEvidence(), c.name)
+	}
+}
+
+// TestJudgeKBF checks p0 and the first-round binomial test of spec §7.3:
+// invalid answers are left out of n and k, every item counts once, and the
+// layer is inconclusive above 20% invalid answers or below 30 valid ones.
+func TestJudgeKBF(t *testing.T) {
+	th := judge.DefaultThresholds()
+	// k = 0: the one-sided Clopper–Pearson bound has the closed form
+	// 1 − α^(1/n).
+	assert.InEpsilon(t, 1-math.Pow(0.01, 1.0/60), judge.KBFP0(0, 60, th), referenceTolerance)
+	assert.Equal(t, 1.0, judge.KBFP0(0, 0, th))
+	assert.True(t, math.IsNaN(judge.KBFP0(5, 4, th)))
+
+	obs := func(match, disagree, invalid int) []judge.KBFObs {
+		var out []judge.KBFObs
+		for i := range match + disagree + invalid {
+			id := fmt.Sprintf("item-%02d", i)
+			o := judge.KBFObs{ItemID: id, Round: judge.KBFFirstRound, RequestID: i, Valid: i < match+disagree, Match: i < match}
+			// A second-round answer (even one listed first) and a repeated
+			// first-round answer do not count.
+			out = append(out, judge.KBFObs{ItemID: id, Round: judge.KBFSecondRound, Valid: true}, o, judge.KBFObs{ItemID: id, Round: judge.KBFFirstRound, Valid: true, Match: !o.Match})
+		}
+		return out
+	}
+	// P(X ≥ 2) for X ~ Bin(38, 0.05) in closed form.
+	tail := 1 - math.Pow(0.95, 38) - 38*0.05*math.Pow(0.95, 37)
+	got := judge.JudgeKBF(0.05, obs(36, 2, 2), th)
+	assert.Equal(t, [4]int{38, 2, 2, 0}, [4]int{got.N, got.K, got.Invalid, 0})
+	assert.InEpsilon(t, 0.05, got.InvalidRate, referenceTolerance)
+	assert.InEpsilon(t, tail, got.P, referenceTolerance)
+	assert.False(t, got.Inconclusive)
+	assert.Equal(t, judge.LayerP{Layer: judge.LayerKBF, P: got.P, Valid: true}, got.Layer())
+
+	cases := []struct {
+		name   string
+		p0     float64
+		obs    []judge.KBFObs
+		reason string
+	}{
+		{"exactly 20% invalid stays valid", 0.05, obs(40, 0, 10), ""},
+		{"above 20% invalid", 0.05, obs(39, 0, 11), "invalid_rate_exceeded"},
+		{"too few valid answers", 0.05, obs(29, 0, 0), "too_few_valid"},
+		{"p0 not a probability", math.NaN(), obs(40, 0, 0), "invalid_p0"},
+		{"no answers", 0.05, nil, "no_answers"},
+	}
+	for _, c := range cases {
+		got := judge.JudgeKBF(c.p0, c.obs, th)
+		assert.Equal(t, c.reason, got.Reason, c.name)
+		assert.Equal(t, c.reason != "", got.Inconclusive, c.name)
+		assert.False(t, math.IsNaN(got.P) || got.P < 0 || got.P > 1, c.name)
+	}
+}
+
+// TestJudgeFCAndAttribution checks the FC layer (per-question tables
+// collapsed with the committed layout into the separate categories, one
+// column for the rarer known categories and "other", a seeded permutation
+// p-value, untestable tables left out, twice the smaller of Fisher's and
+// the truncated Cauchy combination) and the multinomial attribution with
+// the distinguishability rules of §8.4 and §9.7.
+func TestJudgeFCAndAttribution(t *testing.T) {
+	th := judge.DefaultThresholds()
+	th.FCMinQuestions = 2
+	const seed = 42
+	layout := func(separate int, categories ...string) probe.FCQuestion {
+		return probe.FCQuestion{Categories: categories, Separate: separate}
+	}
+	questions := map[string]probe.FCQuestion{
+		"q1": layout(1, "a"),
+		"q2": layout(2, "c1", "c2", "c3", "c4"),
+		"q3": layout(1, "a"),
+		"q4": layout(2, "a", "b"),
+		"q5": layout(2, "a", "b"),
+		"q6": layout(2, "a", "b"),
+	}
+	ref := judge.FCCounts{
+		"q1": {"a": 100, probe.FCOther: 100},
+		"q2": {"c1": 100, "c2": 80, "c3": 40, "c4": 20, probe.FCOther: 2},
+		"q3": {"a": 300},
+		"q4": {"a": 5, "b": 5},
+		"q5": {"a": 150, "b": 150},
+		"q6": {},
+	}
+	obs := judge.FCCounts{
+		"q1": {"a": 1, "unlisted": 9},
+		"q2": {"c1": 3, "c2": 3, "c3": 1, "c4": 1},
+		"q3": {"a": 10},
+		"q4": {"a": -1},
+		"q5": {"a": 2, "b": 2},
+		"q6": {"a": 5, "b": 5},
+	}
+	got := judge.JudgeFC(ref, obs, questions, th, seed)
+	assert.Equal(t, 2, got.Questions)
+	assert.Equal(t, []string{"q3", "q4", "q5", "q6"}, got.Untested,
+		"one category answered, a negative count, fewer than 5 audit answers, no reference answer")
+	// Each question draws from its own stream: the first 8 bytes of
+	// SHA-256("fc-permutation-v1|" ‖ seed (8 bytes, big-endian) ‖ "|" ‖ id).
+	// q2's table has the columns c1, c2, c3+c4 and other.
+	for q, rows := range map[string][2][]int{"q1": {{100, 100}, {1, 9}}, "q2": {{100, 80, 60, 2}, {3, 3, 2, 0}}} {
+		h := sha256.Sum256(slices.Concat([]byte("fc-permutation-v1|"), binary.BigEndian.AppendUint64(nil, seed), []byte("|"+q)))
+		streamSeed := binary.BigEndian.Uint64(h[:8])
+		assert.Equal(t, streamSeed, judge.FCPermutationSeed(seed, q))
+		want := stats.PermutationChiSquare2xC(rows[0], rows[1], th.FCPermutations, stats.NewSeededRand(streamSeed))
+		assert.Equal(t, want.P, got.PerQuestion[q], q)
+	}
+	assert.Less(t, got.PerQuestion["q1"], 0.05)
+	assert.Greater(t, got.PerQuestion["q2"], 0.5)
+	tested := []float64{got.PerQuestion["q1"], got.PerQuestion["q2"]}
+	assert.Equal(t, min(1, 2*min(stats.FisherCombine(tested), stats.CauchyCombineClipped(tested, th.CauchyClip, th.CauchyUpperClip))), got.P,
+		"twice the smaller of Fisher's and the truncated Cauchy combination of the tested questions")
+	assert.False(t, got.Inconclusive)
+	assert.Equal(t, judge.LayerP{Layer: judge.LayerFC, P: got.P, Valid: true}, got.Layer())
+	assert.Equal(t, got, judge.JudgeFC(ref, obs, questions, th, seed), "reproducible from the audit seed")
+
+	th.FCMinQuestions = 3
+	got = judge.JudgeFC(ref, obs, questions, th, seed)
+	assert.True(t, got.Inconclusive)
+	assert.Equal(t, "too_few_questions", got.Reason)
+	got = judge.JudgeFC(ref, judge.FCCounts{}, questions, th, seed)
+	assert.Equal(t, 1.0, got.P)
+	assert.Equal(t, []string{"q1", "q2", "q3", "q4", "q5", "q6"}, got.Untested)
+
+	// A question answered exactly like the reference has p = 1. It adds
+	// nothing to Fisher's sum, and the upper clip keeps it from cancelling
+	// the Cauchy half, so a question no permutation comes near rejects
+	// through the smaller Cauchy half: p_fc = 2·arctan(1/T)/π with
+	// T = (cot(π·floor) − cot(π·(1 − CauchyUpperClip)))/2.
+	th.FCMinQuestions = 2
+	fit := map[string]probe.FCQuestion{"fit": layout(1, "a"), "off": layout(1, "a")}
+	fitRef := judge.FCCounts{"fit": {"a": 150, probe.FCOther: 150}, "off": {"a": 290, probe.FCOther: 10}}
+	fitObs := judge.FCCounts{"fit": {"a": 5, probe.FCOther: 5}, "off": {probe.FCOther: 10}}
+	got = judge.JudgeFC(fitRef, fitObs, fit, th, seed)
+	floor := 1 / float64(th.FCPermutations+1)
+	assert.Equal(t, map[string]float64{"fit": 1, "off": floor}, got.PerQuestion)
+	cot := func(x float64) float64 { return 1 / math.Tan(x) }
+	cauchyT := (cot(math.Pi*floor) - cot(math.Pi*(1-th.CauchyUpperClip))) / 2
+	assert.InEpsilon(t, 2*math.Atan(1/cauchyT)/math.Pi, got.P, referenceTolerance)
+	assert.Less(t, got.P, th.AlphaAudit)
+	// Without the upper clip (CauchyUpperClip = 1 − CauchyClip, the spec's
+	// clip) the p = 1 question cancels the Cauchy half, and Fisher's half
+	// still rejects: p_fc = 2·ChiSquareSF(x, 4) = 2·e^(−x/2)·(1 + x/2) at
+	// x = −2·ln(floor).
+	untruncated := th
+	untruncated.CauchyUpperClip = 1 - th.CauchyClip
+	got = judge.JudgeFC(fitRef, fitObs, fit, untruncated, seed)
+	assert.InEpsilon(t, 2*floor*(1-math.Log(floor)), got.P, referenceTolerance)
+	assert.Less(t, got.P, th.AlphaAudit)
+
+	// Attribution: uniform prior, Laplace smoothing α = 1, the multinomial
+	// coefficient cancels: posterior(a) = 1 / (1 + exp(LL_b − LL_a)).
+	library := map[string]judge.FCCounts{
+		"model-a": {"q1": {"a": 100, probe.FCOther: 100}},
+		"model-b": {"q1": {"a": 10, probe.FCOther: 190}},
+	}
+	audit := judge.FCCounts{"q1": {"a": 9, probe.FCOther: 1}}
+	llA := 10 * math.Log(0.5)
+	llB := 9*math.Log(11.0/202) + math.Log(191.0/202)
+	one := map[string]probe.FCQuestion{"q1": layout(1, "a")}
+	posterior := judge.AttributeFC(library, audit, one, 1)
+	assert.InEpsilon(t, 1/(1+math.Exp(llB-llA)), posterior["model-a"], referenceTolerance)
+	assert.InEpsilon(t, 1/(1+math.Exp(llA-llB)), posterior["model-b"], referenceTolerance)
+	assert.Empty(t, judge.AttributeFC(nil, audit, one, 1))
+	assert.Empty(t, judge.AttributeFC(library, judge.FCCounts{"q1": {"a": -1}}, one, 1))
+	assert.Empty(t, judge.AttributeFC(map[string]judge.FCCounts{"model-a": library["model-a"], "model-c": {}}, audit, one, 1),
+		"a model without reference answers to the question leaves nothing to compare")
+	// Attribution compares the collapsed rows: models that differ only in
+	// how they split the rare known column are equally likely.
+	rare := map[string]judge.FCCounts{
+		"model-a": {"q1": {"a": 100, "b": 50, "c": 10, probe.FCOther: 40}},
+		"model-b": {"q1": {"a": 100, "b": 10, "c": 50, probe.FCOther: 40}},
+	}
+	posterior = judge.AttributeFC(rare, judge.FCCounts{"q1": {"a": 4, "b": 3, "c": 1, probe.FCOther: 2}}, map[string]probe.FCQuestion{"q1": layout(1, "a", "b", "c")}, 1)
+	assert.InDelta(t, 0.5, posterior["model-a"], referenceTolerance)
+	assert.InDelta(t, 0.5, posterior["model-b"], referenceTolerance)
+
+	m := judge.DistinguishMatrix{"model-a": {"model-b": 0.95, "model-c": 0.5}}
+	sure := map[string]float64{"model-a": 0.97, "model-b": 0.02, "model-c": 0.01}
+	model, ok := judge.MostLikelyModel(sure, m, th)
+	assert.Equal(t, "model-a", model)
+	assert.True(t, ok)
+	for name, c := range map[string]struct {
+		posterior map[string]float64
+		m         judge.DistinguishMatrix
+	}{
+		"posterior below 0.95":        {map[string]float64{"model-a": 0.9, "model-b": 0.1}, m},
+		"runner-up not distinguished": {map[string]float64{"model-a": 0.97, "model-c": 0.03}, m},
+		"pair never measured":         {sure, judge.DistinguishMatrix{}},
+		"one candidate":               {map[string]float64{"model-a": 1}, m},
+	} {
+		_, ok := judge.MostLikelyModel(c.posterior, c.m, th)
+		assert.False(t, ok, name)
+	}
+	assert.Equal(t, []string{"model-c", "model-d"}, judge.IndistinguishableFrom("model-a", []string{"model-a", "model-d", "model-b", "model-c", "model-d"}, m, th))
+}
+
+// TestFCCollapsedTestSizeAndPower checks by seeded simulation what the
+// reference split and the collapsed table promise with the method's default
+// FC sizes: categories and test columns from 100 derivation answers, a
+// reference row of 300 further answers, 10 audit answers and 4999
+// permutations. For one question, an honest audit's p-value is close to
+// uniform (P(p ≤ 0.05) in [0.03, 0.07]) for flat, long-tailed and peaked
+// answer distributions, while a substitute that concentrates on the most
+// frequent answer (the usual signature of a smaller model), swaps the two
+// most frequent answers or answers outside the reference's categories is
+// detected far more often. Over a batch of 16 questions, combined with twice
+// the smaller of Fisher's and the truncated Cauchy combination, the layer
+// keeps its false-positive rate within α_audit and detects a substitute
+// that concentrates its answers, even when every question shifts only
+// moderately and in its own way (Fisher's half), as well as one that
+// answers only 1 or 2 of the 16 questions outside the reference's answers
+// (the Cauchy half).
+func TestFCCollapsedTestSizeAndPower(t *testing.T) {
+	def := CurrentMethodDefinition(operation_setting.GetFingerprintSetting())
+	fc, th := def.Suite.FC, def.Thresholds
+	require.Equal(t, [4]int{100, 300, 10, 4999}, [4]int{fc.DerivationSamples, fc.ReferenceSamples, fc.AuditSamples, th.FCPermutations})
+	// Answer distributions over the answers "a0", "a1", ...: a head of
+	// given shares followed by an even tail, and a Zipf law.
+	headTail := func(tail int, head ...float64) []float64 {
+		rest := 1.0
+		for _, h := range head {
+			rest -= h
+		}
+		return append(slices.Clone(head), slices.Repeat([]float64{rest / float64(tail)}, tail)...)
+	}
+	zipf := func(n int) []float64 {
+		probs := make([]float64, n)
+		var sum float64
+		for i := range probs {
+			probs[i] = 1 / float64(i+1)
+			sum += probs[i]
+		}
+		for i := range probs {
+			probs[i] /= sum
+		}
+		return probs
+	}
+	sample := func(rng stats.Rand, probs []float64, n int) []string {
+		cdf := make([]float64, len(probs))
+		var sum float64
+		for i, p := range probs {
+			sum += p
+			cdf[i] = sum
+		}
+		answers := make([]string, n)
+		for i := range answers {
+			k, _ := slices.BinarySearch(cdf, rng.Float64()*sum)
+			answers[i] = "a" + strconv.Itoa(min(k, len(cdf)-1))
+		}
+		return answers
+	}
+	// question registers one question from the honest distribution and
+	// counts an audit's answers drawn from the audited one.
+	question := func(rng stats.Rand, id string, honest, audited []float64) (probe.FCQuestion, map[string]int, map[string]int) {
+		categories, separate := probe.DeriveFCLayout(sample(rng, honest, fc.DerivationSamples), fc.CategoryMinCount, fc.MaxCategories, fc.AuditSamples)
+		q := probe.FCQuestion{ID: id, Categories: categories, Separate: separate}
+		ref, obs := map[string]int{}, map[string]int{}
+		for _, a := range sample(rng, honest, fc.ReferenceSamples) {
+			ref[q.Categorize(a)]++
+		}
+		for _, a := range sample(rng, audited, fc.AuditSamples) {
+			obs[q.Categorize(a)]++
+		}
+		return q, ref, obs
+	}
+	rejectionRate := func(seed uint64, honest, audited []float64, runs int) float64 {
+		rng := stats.NewSeededRand(seed)
+		rejected := 0
+		for run := range runs {
+			q, ref, obs := question(rng, "q", honest, audited)
+			got := judge.JudgeFC(judge.FCCounts{"q": ref}, judge.FCCounts{"q": obs}, map[string]probe.FCQuestion{"q": q}, th, uint64(run))
+			p, tested := got.PerQuestion["q"]
+			require.True(t, tested)
+			if p <= 0.05 {
+				rejected++
+			}
+		}
+		return float64(rejected) / float64(runs)
+	}
+
+	uniform30, uniform100 := headTail(30), headTail(100)
+	peaked, dominant := headTail(40, 0.4, 0.2), headTail(40, 0.6)
+	for i, honest := range [][]float64{uniform30, uniform100, zipf(200), peaked, dominant} {
+		rate := rejectionRate(uint64(i+1), honest, honest, 4000)
+		assert.True(t, rate >= 0.03 && rate <= 0.07, "honest distribution %d: P(p ≤ 0.05) = %v", i, rate)
+	}
+	disjoint := append(make([]float64, 30), uniform30...)
+	for name, c := range map[string]struct {
+		honest, audited []float64
+		least           float64
+	}{
+		"top share 0.4 -> 0.8":       {peaked, headTail(40, 0.8, 0.1), 0.3},
+		"top share 0.5 -> 0.9":       {headTail(50, 0.5), headTail(50, 0.9), 0.4},
+		"top two answers swapped":    {peaked, headTail(40, 0.2, 0.4), 0.15},
+		"answers outside categories": {uniform30, disjoint, 0.95},
+	} {
+		rate := rejectionRate(uint64(len(name)), c.honest, c.audited, 500)
+		assert.GreaterOrEqual(t, rate, c.least, "%s: P(p ≤ 0.05) = %v", name, rate)
+	}
+
+	// layerRate is the share of runs audits of 16 questions rejected at
+	// α_audit; question j is registered from honest[j % len(honest)] and
+	// audited from audited[j % len(audited)].
+	layerRate := func(seed uint64, honest, audited [][]float64) float64 {
+		rng := stats.NewSeededRand(seed)
+		const runs = 200
+		rejected := 0
+		for run := range runs {
+			ref, obs, questions := judge.FCCounts{}, judge.FCCounts{}, map[string]probe.FCQuestion{}
+			for j := range 16 {
+				id := "q" + strconv.Itoa(j)
+				questions[id], ref[id], obs[id] = question(rng, id, honest[j%len(honest)], audited[j%len(audited)])
+			}
+			got := judge.JudgeFC(ref, obs, questions, th, uint64(run))
+			require.False(t, got.Inconclusive)
+			if got.P < th.AlphaAudit {
+				rejected++
+			}
+		}
+		return float64(rejected) / runs
+	}
+	// The method promises P(p_fc < α_audit) ≤ α_audit, not at most 2
+	// rejections in every 200 runs: at a rate of exactly α_audit, 3 or more
+	// of 200 happen a third of the time, so a bound of α_audit would test the
+	// seed rather than the method. Over 5000 fresh runs these shapes are
+	// rejected at 0.0006 (95% upper bound 0.0015); even at 0.003, 4 or more
+	// rejections of 200 have a probability of about 0.3%.
+	shapes := [][]float64{uniform30, uniform100, zipf(100), peaked, dominant, headTail(100, 0.5, 0.2, 0.1), {0.7, 0.3}, headTail(30, 0.9)}
+	assert.LessOrEqual(t, layerRate(1, shapes, shapes), 3.0/200)
+	// A mixed batch whose substitute answers every question in a more
+	// concentrated way, each in its own: one question alone is detected at
+	// 0.05 only some of the time, the batch at α_audit almost always (0.90
+	// over 1000 runs), through Fisher's half.
+	honest := [][]float64{uniform30, peaked, dominant, headTail(100, 0.5, 0.2, 0.1), {0.7, 0.3}, headTail(50, 0.5)}
+	concentrated := [][]float64{headTail(30, 0.3), headTail(40, 0.8, 0.1), headTail(40, 0.9), headTail(100, 0.8, 0.1, 0.05), {0.9, 0.1}, headTail(50, 0.9)}
+	assert.GreaterOrEqual(t, layerRate(2, honest, concentrated), 0.80)
+	// A substitute that answers 1 or 2 of the 16 questions (q6 and q14, two
+	// answers 0.7/0.3) outside the reference's answers and the others
+	// honestly: such a question sits at the permutation floor 1/5000, which
+	// Fisher's sum dilutes among the other questions, while its Cauchy term
+	// cot(π/5000) ≈ 1592, averaged over 16 questions (≈ 99.5), exceeds the
+	// cot(π·α_audit/2) ≈ 63.7 that α_audit/2 needs. With 1999 permutations
+	// (floor 1/2000, averaged term ≈ 40) a single such question was missed.
+	sparse := slices.Clone(shapes)
+	sparse[6] = disjoint
+	assert.GreaterOrEqual(t, layerRate(3, shapes, sparse), 0.95)
+	all16 := slices.Concat(shapes, shapes)
+	single := slices.Clone(all16)
+	single[6] = disjoint
+	assert.GreaterOrEqual(t, layerRate(4, all16, single), 0.95)
+}
+
+// TestDecideAndMonitoring checks the audit decision of spec §4.1/§9.5, the
+// e-value monitor of §4.4, the daily Benjamini–Hochberg pass of §4.5 and
+// the LINEUP combination of §7.5.
+func TestDecideAndMonitoring(t *testing.T) {
+	th := judge.DefaultThresholds()
+	kbf := func(p float64) judge.LayerP { return judge.LayerP{Layer: judge.LayerKBF, P: p, Valid: true} }
+	fc := func(p float64) judge.LayerP { return judge.LayerP{Layer: judge.LayerFC, P: p, Valid: true} }
+	cases := []struct {
+		name   string
+		layers []judge.LayerP
+		hard   []string
+		result string
+		reason string
+		valid  int
+		pAudit float64
+	}{
+		{"two valid layers", []judge.LayerP{kbf(0.5), fc(0.4)}, nil, judge.ResultPass, "valid_layers", 2, stats.CauchyCombine([]float64{0.5, 0.4}, th.CauchyClip)},
+		{"combined p below alpha", []judge.LayerP{kbf(0.001), fc(0.5)}, nil, judge.ResultReject, "p_audit_below_alpha", 2, stats.CauchyCombine([]float64{0.001, 0.5}, th.CauchyClip)},
+		{"hard evidence", []judge.LayerP{kbf(0.5), fc(0.4)}, []string{judge.HardL1Mismatch, "", judge.HardL1Mismatch, judge.HardL0Failed}, judge.ResultReject, "hard_evidence", 2, stats.CauchyCombine([]float64{0.5, 0.4}, th.CauchyClip)},
+		// KBF without any disagreement (p = 1) no longer masks strong FC
+		// evidence: it enters the combination as 0.99.
+		{"p = 1 does not mask another layer", []judge.LayerP{kbf(1), fc(1e-6)}, nil, judge.ResultReject, "p_audit_below_alpha", 2, stats.CauchyCombineClipped([]float64{0.99, 1e-6}, th.CauchyClip, 1)},
+		{"two layers at p = 1", []judge.LayerP{kbf(1), fc(1)}, nil, judge.ResultPass, "valid_layers", 2, 0.99},
+		{"one valid layer", []judge.LayerP{kbf(0.5), {Layer: judge.LayerFC, P: 0.001}}, nil, judge.ResultInconclusive, "too_few_valid_layers", 1, 0.5},
+		{"one valid layer can still reject", []judge.LayerP{kbf(0.001), kbf(0.9)}, nil, judge.ResultReject, "p_audit_below_alpha", 1, stats.CauchyCombine([]float64{0.001}, th.CauchyClip)},
+		{"a valid layer without a probability", []judge.LayerP{kbf(math.NaN()), fc(0.4)}, nil, judge.ResultInconclusive, "too_few_valid_layers", 1, 0.4},
+		{"no valid layer", nil, nil, judge.ResultInconclusive, "too_few_valid_layers", 0, 1},
+	}
+	for _, c := range cases {
+		d := judge.Decide(c.layers, c.hard, th)
+		assert.Equal(t, c.result, d.Result, c.name)
+		assert.Equal(t, c.reason, d.Reason, c.name)
+		assert.Equal(t, c.valid, d.ValidLayers, c.name)
+		assert.InEpsilon(t, c.pAudit, d.PAudit, referenceTolerance, c.name)
+		assert.NotNil(t, d.HardEvidence, c.name)
+	}
+	untruncated := th
+	untruncated.CauchyUpperClip = 1 - th.CauchyClip
+	masked := judge.Decide([]judge.LayerP{kbf(1), fc(1e-6)}, nil, untruncated)
+	assert.Equal(t, judge.ResultPass, masked.Result, "clipped only at 1 - 1e-15, p = 1 cancels p = 1e-6")
+	assert.Greater(t, masked.PAudit, 0.99)
+	assert.Equal(t, []string{judge.HardL0Failed, judge.HardL1Mismatch}, judge.Decide(nil, []string{judge.HardL1Mismatch, judge.HardL0Failed, judge.HardL1Mismatch}, th).HardEvidence)
+	assert.Equal(t, judge.HardL0Failed, judge.L0HardEvidence(probe.L0Failed))
+	assert.Equal(t, judge.HardL0Mismatch, judge.L0HardEvidence(probe.L0Mismatch))
+	assert.Empty(t, judge.L0HardEvidence(probe.L0RequestModified))
+
+	// κ = ½: e = ½·p^(−½). 1e-4 gives 50; 0.0625 then gives 2, reaching
+	// the alarm level 1/α = 100 exactly; p = 1 halves it again.
+	steps := []struct {
+		p     float64
+		m     float64
+		alarm bool
+	}{{1e-4, 50, false}, {0.0625, 100, true}, {1, 50, false}, {math.NaN(), 50, false}}
+	m := 0.0
+	for _, s := range steps {
+		var alarm bool
+		m, alarm = judge.UpdateEValue(m, s.p, th)
+		assert.InEpsilon(t, s.m, m, referenceTolerance, "p=%v", s.p)
+		assert.Equal(t, s.alarm, alarm, "p=%v", s.p)
+	}
+	m, _ = judge.UpdateEValue(math.NaN(), 1e-4, th)
+	assert.InEpsilon(t, 50, m, referenceTolerance, "a NaN monitor restarts")
+	m, alarm := judge.UpdateEValue(1e300, 1e-300, th)
+	assert.Equal(t, 1e300, m, "the monitor stays finite")
+	assert.True(t, alarm)
+
+	// m = 4 (the NaN counts as p = 1): adjusted 0.004, 0.08, 0.667, 1.
+	assert.Equal(t, []bool{true, false, false, false}, judge.DailyBH([]float64{0.001, 0.04, 0.5, math.NaN()}, th))
+
+	lineup := judge.JudgeLineup([]float64{0.1, 0.2, 0.3, 0.4}, th)
+	assertReference(t, "1.48345962294629496144819851513e-1", lineup.P)
+	assert.Equal(t, judge.LayerP{Layer: judge.LayerLineup, P: lineup.P, Valid: true}, lineup.Layer())
+	lineup = judge.JudgeLineup([]float64{0.5, math.NaN(), 0, 1.2, 0.3}, th)
+	assert.Equal(t, [2]int{2, 3}, [2]int{lineup.K, lineup.Invalid})
+	assert.Equal(t, "too_few_turns", lineup.Reason)
+	assert.True(t, lineup.Inconclusive)
+}
+
+// TestEstimateMix checks the substitution-rate estimate: the disagreement
+// rate over the valid answers of both KBF rounds (the first observation of
+// an item in a round counts), ε̂ = (r̄ − r0)/(g1 − r0) with a seeded
+// bootstrap that resamples whole items (both rounds together), and its
+// unbiasedness under per-request routing.
+func TestEstimateMix(t *testing.T) {
+	th := judge.DefaultThresholds()
+	obs := []judge.KBFObs{
+		{ItemID: "i1", Round: judge.KBFFirstRound, RequestID: 1, Valid: true},
+		{ItemID: "i1", Round: judge.KBFSecondRound, RequestID: 5, Valid: true},
+		{ItemID: "i2", Round: judge.KBFFirstRound, RequestID: 1, Valid: true, Match: true},
+		{ItemID: "i2", Round: judge.KBFSecondRound, RequestID: 6, Valid: true},
+		{ItemID: "i3", Round: judge.KBFFirstRound, RequestID: 2},
+		{ItemID: "i3", Round: judge.KBFFirstRound, RequestID: 3, Valid: true},
+		{ItemID: "i3", Round: judge.KBFSecondRound, RequestID: 6, Valid: true, Match: true},
+		{ItemID: "i4", Round: judge.KBFFirstRound, RequestID: 2, Valid: true},
+		{ItemID: "i4", Round: 3, RequestID: 7, Valid: true},
+	}
+	in := judge.MixInput{Obs: obs, R0: 0.2, G1: 0.9}
+	got := judge.EstimateMix(in, th, stats.NewSeededRand(9))
+	assert.True(t, got.Valid)
+	// Valid first answers: i1, i2, i4 (i3's first answer is invalid; its
+	// repeat in round 1 and i4's round 3 do not count); round 2: i1, i2, i3.
+	assert.Equal(t, [2]int{6, 4}, [2]int{got.N, got.Blocks})
+	assert.InEpsilon(t, 4.0/6, got.RBar, referenceTolerance)
+	assert.InEpsilon(t, (4.0/6-0.2)/(0.9-0.2), got.Eps, referenceTolerance)
+	assert.True(t, got.Lo <= got.Eps && got.Eps <= got.Hi && got.Lo < got.Hi, "%+v", got)
+	// The bootstrap blocks are the items in id order, each holding both of
+	// its rounds (disagreement 1), not the requests.
+	lo, hi := stats.BlockBootstrap([][]float64{{1, 1}, {0, 1}, {0}, {1}}, func(sample []float64) float64 {
+		var sum float64
+		for _, v := range sample {
+			sum += v
+		}
+		return stats.MixEstimate(sum/float64(len(sample)), 0.2, 0.9)
+	}, th.MixBootstrapB, th.MixConf, stats.NewSeededRand(9))
+	assert.Equal(t, [2]float64{lo, hi}, [2]float64{got.Lo, got.Hi})
+	assert.Equal(t, got, judge.EstimateMix(in, th, stats.NewSeededRand(9)), "the estimate is reproducible from the seed")
+
+	invalid := []struct {
+		in     judge.MixInput
+		reason string
+	}{
+		{judge.MixInput{R0: 0.2, G1: 0.9}, "no_answers"},
+		{judge.MixInput{Obs: obs, R0: 0.6, G1: 0.6}, "invalid_reference_rates"},
+		{judge.MixInput{Obs: []judge.KBFObs{obs[0], obs[1]}, R0: 0.2, G1: 0.9}, "too_few_blocks"},
+	}
+	for _, c := range invalid {
+		got := judge.EstimateMix(c.in, th, stats.NewSeededRand(9))
+		assert.False(t, got.Valid, c.reason)
+		assert.Equal(t, c.reason, got.Reason)
+	}
+
+	// Per-request routing: 60 items asked once per round, one item per
+	// request, every request answered by the substitute with probability ε.
+	// The honest disagreements sit on 10 borderline items (rate 0.3 there,
+	// 0 elsewhere: r0 = 0.05); the substitute disagrees at g1 = 0.6. The
+	// mean estimate over many audits is ε (the share of items disagreeing in
+	// both rounds, spec §9.6, would grow like ε² instead).
+	th.MixBootstrapB = 100
+	rng := stats.NewSeededRand(2027)
+	const audits = 1000
+	for _, eps := range []float64{0.1, 0.3, 0.5} {
+		var sum float64
+		for range audits {
+			answers := make([]judge.KBFObs, 0, 120)
+			for round := judge.KBFFirstRound; round <= judge.KBFSecondRound; round++ {
+				for item := range 60 {
+					disagree := 0.0
+					if item < 10 {
+						disagree = 0.3
+					}
+					if rng.Float64() < eps {
+						disagree = 0.6
+					}
+					answers = append(answers, judge.KBFObs{ItemID: strconv.Itoa(item), Round: round, RequestID: len(answers), Valid: true, Match: rng.Float64() >= disagree})
+				}
+			}
+			r := judge.EstimateMix(judge.MixInput{Obs: answers, R0: 0.05, G1: 0.6}, th, rng)
+			require.True(t, r.Valid)
+			sum += r.Eps
+		}
+		assert.InDelta(t, eps, sum/audits, 0.01, "mean ε̂ at ε = %v", eps)
+	}
+}
+
+// TestNextModelState checks the public state rules of spec §4.2: three
+// passes in seven days for "consistent", a REJECT pending until a
+// confirmation audit with other batches, "inconsistent" only after a
+// confirmed REJECT and until three consecutive passes with the incident
+// handled, and a stale baseline giving "insufficient" (§8.5).
+func TestNextModelState(t *testing.T) {
+	const day = int64(24 * 60 * 60)
+	now := 100 * day
+	th := judge.DefaultThresholds()
+	run := func(daysAgo float64, result string, batches ...string) judge.RunSummary {
+		return judge.RunSummary{At: now - int64(daysAgo*float64(day)), Result: result, BatchIDs: batches}
+	}
+	confirm := func(r judge.RunSummary) judge.RunSummary { r.Confirm = true; return r }
+	dismissed := func(r judge.RunSummary) judge.RunSummary { r.BHDismissed = true; return r }
+	pass, reject, inconclusive := judge.ResultPass, judge.ResultReject, judge.ResultInconclusive
+	threePasses := []judge.RunSummary{run(5, pass, "b0"), run(4, pass, "b0"), run(3, pass, "b0")}
+	cases := []struct {
+		name    string
+		runs    []judge.RunSummary
+		fresh   bool
+		open    bool
+		current string
+		state   string
+		reason  string
+	}{
+		{"three passes", threePasses, true, false, "", judge.StateConsistent, "passes_in_window"},
+		{"an inconclusive audit is not a pass", []judge.RunSummary{run(5, pass), run(4, inconclusive), run(3, pass)}, true, false, "", judge.StateInsufficient, "too_few_passes"},
+		{"a pass older than seven days", []judge.RunSummary{run(8, pass), run(4, pass), run(3, pass)}, true, false, "", judge.StateInsufficient, "too_few_passes"},
+		{"a run after now is ignored", []judge.RunSummary{run(5, pass), run(4, pass), run(-1, pass)}, true, false, "", judge.StateInsufficient, "too_few_passes"},
+		{"stale baseline", threePasses, false, false, "", judge.StateInsufficient, "baseline_stale"},
+		{"a reject waits for review", append(slices.Clone(threePasses), run(2, reject, "b1")), true, false, "", judge.StatePendingReview, "review_pending"},
+		{"a reject dismissed by the daily BH pass does not show but blocks consistent", append(slices.Clone(threePasses), dismissed(run(2, reject, "b1"))), true, false, "", judge.StateInsufficient, "review_unconfirmed"},
+		{"a passing confirmation handles a dismissed reject", append(slices.Clone(threePasses), dismissed(run(2, reject, "b1")), confirm(run(1, pass, "b2"))), true, false, "", judge.StateConsistent, "passes_in_window"},
+		{"a dismissed reject can still be confirmed", append(slices.Clone(threePasses), dismissed(run(2, reject, "b1")), confirm(run(1, reject, "b2"))), true, false, "", judge.StateInconsistent, "confirmed_reject"},
+		{"a passing confirmation with other batches ends the review",
+			[]judge.RunSummary{run(5, pass, "b0"), run(4, pass, "b0"), run(3, reject, "b1"), confirm(run(2, pass, "b2"))}, true, false, "", judge.StateConsistent, "passes_in_window"},
+		{"a confirmation that reuses a batch does not count",
+			[]judge.RunSummary{run(5, pass), run(4, pass), run(3, reject, "b1"), confirm(run(2, reject, "b1", "b2"))}, true, false, "", judge.StatePendingReview, "review_pending"},
+		{"an ordinary audit does not end the review",
+			[]judge.RunSummary{run(3, reject, "b1"), run(2, pass, "b2"), run(1, pass, "b2"), run(0.5, pass, "b2")}, true, false, "", judge.StatePendingReview, "review_pending"},
+		{"a confirmed reject", []judge.RunSummary{run(3, reject, "b1"), confirm(run(2, reject, "b2"))}, false, true, "", judge.StateInconsistent, "confirmed_reject"},
+		{"inconsistent until three passes", []judge.RunSummary{run(3, pass), run(2, pass)}, true, false, judge.StateInconsistent, judge.StateInconsistent, "awaiting_clear_passes"},
+		{"a non-pass restarts the count", []judge.RunSummary{run(4, pass), run(3, pass), run(2, inconclusive), run(1, pass)}, true, false, judge.StateInconsistent, judge.StateInconsistent, "awaiting_clear_passes"},
+		{"the incident must be handled", threePasses, true, true, judge.StateInconsistent, judge.StateInconsistent, "incident_open"},
+		{"three passes with the incident handled", threePasses, true, false, judge.StateInconsistent, judge.StateConsistent, "passes_in_window"},
+	}
+	for _, c := range cases {
+		state, reason := judge.NextModelState(judge.StateInput{Now: now, Runs: c.runs, BaselineFresh: c.fresh, IncidentOpen: c.open, Current: c.current}, th)
+		assert.Equal(t, [2]string{c.state, c.reason}, [2]string{state, reason}, c.name)
+	}
+
+	// An episode confirmed within the replayed runs ends only once an
+	// incident was handled at or after its confirmation: an older incident,
+	// or none, is not the one spec §4.2 asks to be handled.
+	confirmedThenPasses := []judge.RunSummary{run(6, reject, "a"), confirm(run(6, reject, "b")), run(5, pass, "c"), run(4, pass, "c"), run(3, pass, "c")}
+	for _, c := range []struct {
+		name     string
+		current  string
+		resolved int64
+		state    string
+		reason   string
+	}{
+		{"no incident yet", "", 0, judge.StateInconsistent, "confirmed_reject"},
+		{"an older incident", "", now - 7*day, judge.StateInconsistent, "confirmed_reject"},
+		{"the incident handled after the confirmation", "", now - 5*day, judge.StateConsistent, "passes_in_window"},
+		{"stored inconsistent, incident handled", judge.StateInconsistent, now - 2*day, judge.StateConsistent, "passes_in_window"},
+	} {
+		state, reason := judge.NextModelState(judge.StateInput{Now: now, Runs: confirmedThenPasses, BaselineFresh: true, IncidentResolvedAt: c.resolved, Current: c.current}, th)
+		assert.Equal(t, [2]string{c.state, c.reason}, [2]string{state, reason}, c.name)
+	}
+	assert.True(t, judge.IsBaselineFresh(now-14*day, now, th))
+	assert.False(t, judge.IsBaselineFresh(now-14*day-1, now, th))
+	assert.False(t, judge.IsBaselineFresh(0, now, th))
+}
+
+// TestThresholdsValidate checks that a method version cannot carry a
+// threshold outside its meaningful range (NaN included).
+func TestThresholdsValidate(t *testing.T) {
+	require.NoError(t, judge.DefaultThresholds().Validate())
+	for name, edit := range map[string]func(*judge.Thresholds){
+		"alpha_audit":       func(th *judge.Thresholds) { th.AlphaAudit = 0 },
+		"bh_q":              func(th *judge.Thresholds) { th.BHQ = 0.6 },
+		"e_value_kappa":     func(th *judge.Thresholds) { th.EValueKappa = math.NaN() },
+		"kbf_min_valid":     func(th *judge.Thresholds) { th.KBFMinValid = 0 },
+		"mix_bootstrap_b":   func(th *judge.Thresholds) { th.MixBootstrapB = 50 },
+		"fc_permutations":   func(th *judge.Thresholds) { th.FCPermutations = 10 },
+		"cauchy_upper_clip": func(th *judge.Thresholds) { th.CauchyUpperClip = 1 },
+	} {
+		th := judge.DefaultThresholds()
+		edit(&th)
+		var message *common.Message
+		require.ErrorAs(t, th.Validate(), &message, name)
+		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key)
+		assert.Equal(t, name, message.Params["name"])
+	}
+}
+
+// TestCanonicalJSON checks RFC 8785 (JCS): the RFC's own sample, member
+// order by UTF-16 code units, ECMAScript number formatting (Appendix B
+// vectors) and the I-JSON rejections that keep hashes stable.
+func TestCanonicalJSON(t *testing.T) {
+	cases := []struct {
+		in   any
+		want string
+	}{
+		// RFC 8785 §3.2.2.
+		{common.RawMessage(`{
+  "numbers": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001],
+  "string": "\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/",
+  "literals": [null, true, false]
+}`), `{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`},
+		// RFC 8785 §3.2.3: sorted by UTF-16 code units, so U+1F600 (a
+		// surrogate pair) sorts before U+FB33.
+		{common.RawMessage(`{"\u20ac":"Euro Sign","\r":"Carriage Return","\ufb33":"Hebrew Letter Dalet With Dagesh","1":"One","\ud83d\ude00":"Emoji: Grinning Face","\u0080":"Control","\u00f6":"Latin Small Letter O With Diaeresis"}`),
+			"{\"\\r\":\"Carriage Return\",\"1\":\"One\",\"\u0080\":\"Control\",\"\u00f6\":\"Latin Small Letter O With Diaeresis\",\"\u20ac\":\"Euro Sign\",\"\U0001F600\":\"Emoji: Grinning Face\",\"\ufb33\":\"Hebrew Letter Dalet With Dagesh\"}"},
+		{common.RawMessage(`[1000000000000000000000, 1E21, 1e20, 9007199254740992, -0, 0.0, 1e-7, 0.000001, 5e-324, -1.7976931348623157e308]`),
+			`[1e+21,1e+21,100000000000000000000,9007199254740992,0,0,1e-7,0.000001,5e-324,-1.7976931348623157e+308]`},
+		{math.Float64frombits(0x44b52d02c7e14af6), "1e+23"},
+		{math.Float64frombits(0x444b1ae4d6e2ef4f), "999999999999999900000"},
+		{math.Float64frombits(0x3eb0c6f7a0b5ed8c), "9.999999999999997e-7"},
+		{math.Float64frombits(0x41b3de4355555557), "333333333.33333343"},
+		{math.Float64frombits(0xbecbf647612f3696), "-0.0000033333333333333333"},
+		// Struct fields follow the tags; HTML characters stay unescaped.
+		{struct {
+			B string `json:"b"`
+			A int    `json:"a"`
+		}{B: "<&>\u2028", A: 3}, "{\"a\":3,\"b\":\"<&>\u2028\"}"},
+		{common.RawMessage(" { } "), "{}"},
+		{nil, "null"},
+	}
+	for _, c := range cases {
+		got, err := CanonicalJSON(c.in)
+		require.NoError(t, err, "%v", c.in)
+		assert.Equal(t, c.want, string(got), "%v", c.in)
+	}
+	for name, bad := range map[string]any{
+		"duplicate member":          common.RawMessage(`{"a":1,"a":2}`),
+		"lone high surrogate":       common.RawMessage(`"\ud800"`),
+		"reversed surrogates":       common.RawMessage(`"\udc00\ud800"`),
+		"surrogate before a letter": common.RawMessage(`"\ud800\u0041"`),
+		"2^53 + 1":                  common.RawMessage(`9007199254740993`),
+		"uint64 seed":               uint64(0x9E3779B97F4A7C15),
+		"overflow":                  common.RawMessage(`1e400`),
+		"NaN":                       math.NaN(),
+		"too deep":                  common.RawMessage(strings.Repeat("[", 600) + strings.Repeat("]", 600)),
+	} {
+		_, err := CanonicalJSON(bad)
+		assert.Error(t, err, name)
+	}
+}
+
+// TestMerkleRoot checks the RFC 6962 tree hash against the published
+// certificate-transparency test vectors and the empty tree.
+func TestMerkleRoot(t *testing.T) {
+	leaves := [][]byte{{}, {0x00}, {0x10}, {0x20, 0x21}, {0x30, 0x31}, {0x40, 0x41, 0x42, 0x43},
+		{0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57},
+		{0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f}}
+	roots := []string{
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+		"fac54203e7cc696cf0dfcb42c92a1d9dbaf70ad9e621f4bd8d98662f00e3c125",
+		"aeb6bcfe274b70a14fb067a5e5578264db0fa9b51af5e0ba159158f329e06e77",
+		"d37ee418976dd95753c1c73862b9398fa2a2cf9b4ff0fdfe8b30cd95209614b7",
+		"4e3bbb1f7b478dcfe71fb631631519a3bca12c9aefca1612bfce4c13a86264d4",
+		"76e67dadbcdf1e10e1b74ddc608abd2f98dfb16fbce75277b5232a127f2087ef",
+		"ddb89be403809e325750d3d263cd78929c2942b7942a34b77e122c9594a74c8c",
+		"5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328",
+	}
+	for n, want := range roots {
+		root := MerkleRoot(leaves[:n])
+		assert.Equal(t, want, hex.EncodeToString(root[:]), "%d leaves", n)
+	}
+	leaf := LeafHash([]byte{})
+	assert.Equal(t, roots[1], hex.EncodeToString(leaf[:]))
+}
+
+// TestSecretBox checks the sealed format, tamper detection and where the
+// data key comes from.
+func TestSecretBox(t *testing.T) {
+	key := bytes.Repeat([]byte{0xab}, 32)
+	box, err := NewSecretBox(key)
+	require.NoError(t, err)
+	plain := []byte(`{"subject":"secret probe item"}`)
+	sealed, err := box.Seal(plain)
+	require.NoError(t, err)
+	again, err := box.Seal(plain)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(sealed, "fpenc:v1:"))
+	assert.NotEqual(t, sealed, again, "every seal uses a fresh nonce")
+	assert.NotContains(t, sealed, "secret probe item")
+	opened, err := box.Open(sealed)
+	require.NoError(t, err)
+	assert.Equal(t, plain, opened)
+
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(sealed, "fpenc:v1:"))
+	require.NoError(t, err)
+	raw[len(raw)-1] ^= 1
+	_, err = box.Open("fpenc:v1:" + base64.StdEncoding.EncodeToString(raw))
+	assert.ErrorIs(t, err, ErrSealedDataUnreadable)
+	other, err := NewSecretBox(bytes.Repeat([]byte{0xcd}, 32))
+	require.NoError(t, err)
+	_, err = other.Open(sealed)
+	assert.ErrorIs(t, err, ErrSealedDataUnreadable, "another key cannot open it")
+	for _, bad := range []string{"", "plain text", "fpenc:v1:!!!", "fpenc:v1:" + base64.StdEncoding.EncodeToString([]byte("short"))} {
+		_, err = box.Open(bad)
+		assert.ErrorIs(t, err, ErrSealedDataInvalid, "%q", bad)
+	}
+	_, err = NewSecretBox(key[:16])
+	assert.ErrorIs(t, err, ErrDataKeyInvalid)
+
+	prevSecret, prevFromEnv := common.CryptoSecret, common.CryptoSecretFromEnv
+	t.Cleanup(func() { common.CryptoSecret, common.CryptoSecretFromEnv = prevSecret, prevFromEnv })
+	common.CryptoSecret, common.CryptoSecretFromEnv = "test crypto secret", false
+	t.Setenv(DataKeyEnv, "")
+	_, err = DataKey()
+	assert.ErrorIs(t, err, ErrDataKeyMissing, "a CRYPTO_SECRET that may change on restart is not used")
+	_, err = Seal(plain)
+	assert.ErrorIs(t, err, ErrDataKeyMissing)
+
+	// HKDF-SHA256(CRYPTO_SECRET, no salt, "new-api fingerprint data v1"),
+	// computed independently.
+	common.CryptoSecretFromEnv = true
+	derived, err := DataKey()
+	require.NoError(t, err)
+	assert.Equal(t, "5239cd73b1ca3341332736406cce34c2a3ad526aa8e4ce3b328484fecb1b509c", hex.EncodeToString(derived))
+
+	for _, text := range []string{hex.EncodeToString(key), base64.StdEncoding.EncodeToString(key)} {
+		t.Setenv(DataKeyEnv, text)
+		got, err := DataKey()
+		require.NoError(t, err)
+		assert.Equal(t, key, got, "FINGERPRINT_DATA_KEY wins over CRYPTO_SECRET")
+	}
+	sealed, err = Seal(plain)
+	require.NoError(t, err)
+	opened, err = box.Open(sealed)
+	require.NoError(t, err)
+	assert.Equal(t, plain, opened)
+	t.Setenv(DataKeyEnv, hex.EncodeToString(key[:31]))
+	_, err = DataKey()
+	assert.ErrorIs(t, err, ErrDataKeyInvalid)
+}
+
+// Upstream bodies recorded in phase 0, trimmed: model names
+// replaced, signatures and texts cut.
+const (
+	// fixtureOpenAIChat: official chat completion (reasoning tokens reported).
+	fixtureOpenAIChat = `{"id":"chatcmpl-test1","object":"chat.completion","created":1796625246,"model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"Hi! How can I help?","refusal":null,"annotations":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":20,"total_tokens":27,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":4,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}},"service_tier":"default","system_fingerprint":null}`
+	// fixtureOpenAIChat400: official rejection of an unsupported reasoning effort.
+	fixtureOpenAIChat400 = `{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value"}}`
+	// fixtureOpenAIResponsesMint: Responses answer with an encrypted reasoning item and a tool call (item cut).
+	fixtureOpenAIResponsesMint = `{"id":"resp_08ccfb7079ff859a016b165a52afc887d1b37d71254c5b1b63","object":"response","status":"completed","incomplete_details":null,"error":null,"model":"model-a","output":[{"content":[],"encrypted_content":"gAAAAABrFlpSKM7gc6d6AzKWR2GfxyGXkM84sQmGkFmuuTxrk549BUHcfNdh-aghJDu9Tbt3","id":"rs_08ccfb7079ff859a016b165a52e89c87d189684d873913dbcf","summary":[],"type":"reasoning"},{"arguments":"{\"city\":\"Tokyo\"}","call_id":"call_2ef71cc6526340bab95fcac490b601a8","id":"fc_08ccfb7079ff859a016b165a52f9c087d192bf2ae33ba8d2de","name":"get_time","status":"completed","type":"function_call"}],"usage":{"input_tokens":85,"input_tokens_details":{"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_12h_tokens":0,"ttl_30m_tokens":0},"cached_tokens":0},"output_tokens":34,"output_tokens_details":{"reasoning_tokens":14},"total_tokens":119},"input_transformations":[]}`
+	// fixtureOpenAICount: free input-token count.
+	fixtureOpenAICount = `{"object":"response.input_tokens","input_tokens":16}`
+	// fixtureOpenAICount400: count of a tampered encrypted item.
+	fixtureOpenAICount400 = `{"error":{"message":"The encrypted content for item rs_006923f1142ec43b016b165a97d06487d1bf139fa4a84303db could not be verified. Reason: Encrypted content could not be decrypted or parsed.","type":"invalid_request_error","param":null,"code":"invalid_encrypted_content"}}`
+	// fixtureRouterChatPadded: router chat answer padded with whitespace, with a signed reasoning text and a cost.
+	fixtureRouterChatPadded = `
+         
+
+         
+{"id":"gen-test-5","object":"chat.completion","created":1796629344,"model":"vendor-x/model-y","provider":"Anthropic","system_fingerprint":null,"service_tier":"default","choices":[{"index":0,"logprobs":null,"finish_reason":"stop","native_finish_reason":"end_turn","message":{"role":"assistant","content":"[\"I'm cleaning up my science study notes before the exam and","refusal":null,"reasoning":null,"reasoning_details":[{"type":"reasoning.text","signature":"CAQS8g8KEAgUGAI4AUIIdGhpbmtpbmcSDLMSeyWmQxDLbaJlThoMbAx94dKN1ia1","format":"reasoning-v1","index":0}]}}],"usage":{"prompt_tokens":249,"completion_tokens":809,"total_tokens":1058,"cost":0.0004294,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.0004294,"upstream_inference_prompt_cost":2.49e-05,"upstream_inference_completions_cost":0.0004045},"completion_tokens_details":{"reasoning_tokens":528,"image_tokens":0,"audio_tokens":0}}}`
+	// fixtureRouterChatToolCall: router chat tool call with an encrypted reasoning item.
+	fixtureRouterChatToolCall = `{"id":"gen-test-6","object":"chat.completion","created":1796627575,"model":"vendor-x/model-y","provider":"Google AI Studio","system_fingerprint":null,"service_tier":"default","choices":[{"index":0,"logprobs":null,"finish_reason":"tool_calls","native_finish_reason":"STOP","message":{"role":"assistant","content":null,"refusal":null,"reasoning":null,"tool_calls":[{"type":"function","index":0,"id":"call_14822233638813736701","function":{"name":"get_time","arguments":"{\"city\":\"Tokyo\"}"}}],"reasoning_details":[{"type":"reasoning.encrypted","data":"Eq0BCqoBAVjVB3u5mk6qw4kKUSRblHw1fx10qPQMk/jHJoh1LNj6rUPvHMJJMROd","format":"reasoning-v1","id":"call_14822233638813736701","index":0}]}}],"usage":{"prompt_tokens":70,"completion_tokens":16,"total_tokens":86,"cost":0.0001125,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.0001125,"upstream_inference_prompt_cost":5.25e-05,"upstream_inference_completions_cost":6e-05},"completion_tokens_details":{"reasoning_tokens":0,"image_tokens":0,"audio_tokens":0}}}`
+	// fixtureRouterMessages: router messages answer with thinking, text and tool use.
+	fixtureRouterMessages = "{\"id\":\"msg_test7\",\"type\":\"message\",\"role\":\"assistant\",\"container\":null,\"content\":[{\"type\":\"thinking\",\"thinking\":\"I need the current time in Tokyo, so I'll call get_time with the city set to Tok\",\"signature\":\"CAQSxQcKEAgUGAI4AUIIdGhpbmtpbmcSDE31PypaURd+9No8CRoMcX09e0nxmRzu\"},{\"type\":\"text\",\"text\":\"The user wants the current local time in Tokyo. That's a single lookup, so I'll call `get_time` with \\\"Tokyo.\\\"\",\"citations\":[]},{\"type\":\"tool_use\",\"id\":\"toolu_01JKQFfZRYLGG3EsJBvXHkjH\",\"caller\":{\"type\":\"direct\"},\"name\":\"get_time\",\"input\":{\"city\":\"Tokyo\"}}],\"model\":\"vendor-x/model-y\",\"stop_reason\":\"tool_use\",\"stop_details\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":408,\"output_tokens\":192,\"output_tokens_details\":{\"thinking_tokens\":99},\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"inference_geo\":\"global\",\"server_tool_use\":null,\"service_tier\":\"standard\",\"speed\":\"standard\",\"cost\":0.0001368,\"is_byok\":false,\"cost_details\":{\"upstream_inference_cost\":0.0001368,\"upstream_inference_prompt_cost\":4.08e-05,\"upstream_inference_completions_cost\":9.6e-05}},\"context_management\":null,\"provider\":\"Anthropic\"}"
+	// fixtureRouterProvider400: router error forwarding the provider error in metadata.raw.
+	fixtureRouterProvider400 = `{"error":{"message":"This provider requires OpenRouter reasoning details to be preserved in each request. Please refer to our docs: https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#preserving-reasoning-bl\u2026","code":400,"metadata":{"raw":"This provider requires OpenRouter reasoning details to be preserved in each request. Please refer to our docs: https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#preserving-reasoning-blocks. Upstream error: {\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid thought signature.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"INVALID_THOUGHT_SIGNATURE\",\n        \"domain\": \"generativelanguage.googleapis.com\"\n      }\n    ]\n  }\n}\n","provider_name":"Google AI Studio","is_byok":false,"provider_error_code":"400"}}}`
+	// fixtureRouterBlank: router 200 whose body is whitespace only.
+	fixtureRouterBlank = `   `
+)
+
+// testAPIKey is the key of every executor under test; a response that
+// echoes it must come back redacted.
+const testAPIKey = "sk-test-0123456789abcdef"
+
+// upstreamCapture is the last request an upstreamStub received.
+type upstreamCapture struct {
+	mu     sync.Mutex
+	path   string
+	query  string
+	header http.Header
+	body   map[string]any
+	hits   int
+}
+
+func (c *upstreamCapture) last() (string, string, http.Header, map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.path, c.query, c.header, c.body
+}
+
+// upstreamStub serves one fixed answer and records the request.
+func upstreamStub(t *testing.T, status int, contentType string, headers map[string]string, body string) (*httptest.Server, *upstreamCapture) {
+	t.Helper()
+	capture := &upstreamCapture{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capture.mu.Lock()
+		capture.path, capture.query, capture.header = r.URL.Path, r.URL.RawQuery, r.Header.Clone()
+		capture.body = nil
+		_ = common.Unmarshal(raw, &capture.body)
+		capture.hits++
+		capture.mu.Unlock()
+		for name, value := range headers {
+			w.Header().Set(name, value)
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, capture
+}
+
+// stubExecutor is a DirectExecutor of a valid configuration whose requests
+// go to srv instead of the source's real origin.
+func stubExecutor(t *testing.T, sourceType, vendor string, srv *httptest.Server) *DirectExecutor {
+	t.Helper()
+	cfg := DirectConfig{SourceType: sourceType, Vendor: vendor, APIKey: testAPIKey}
+	if sourceType == SourceTypeOpenRouter {
+		cfg.ProviderOnly = DefaultProviderOnly(vendor)
+	}
+	e, err := NewDirectExecutor(cfg, srv.Client())
+	require.NoError(t, err)
+	e.baseURL = srv.URL
+	return e
+}
+
+// usageValues flattens a ProbeUsage into input, output, cached, reasoning
+// (nil when not reported).
+func usageValues(u ProbeUsage) []any {
+	out := make([]any, 0, 4)
+	for _, p := range []*int{u.Input, u.Output, u.Cached, u.Reasoning} {
+		if p == nil {
+			out = append(out, nil)
+		} else {
+			out = append(out, *p)
+		}
+	}
+	return out
+}
+
+// TestDirectExecutorProtocols sends one request per protocol and source and
+// checks both directions: the request each source expects (endpoint,
+// credentials header, parameter names, provider pin) and the parsed answer
+// (text, finish reason, usage, signatures, cost, error envelope, kept
+// headers), on recorded upstream bodies.
+func TestDirectExecutorProtocols(t *testing.T) {
+	temperature := 0.7
+	hi := []ProbeMessage{{Role: RoleUser, Content: "Hi"}}
+	getTime := ProbeTool{Name: "get_time", Description: "Get the current local time in a city.", Parameters: map[string]any{"type": "object"}}
+	cases := []struct {
+		name               string
+		sourceType, vendor string
+		req                ProbeRequest
+		status             int
+		headers            map[string]string
+		body               string
+		wantErr            error
+		check              func(t *testing.T, out ProbeResponse, path, query string, h http.Header, body map[string]any)
+	}{
+		{
+			name: "official chat", sourceType: SourceTypeOfficial, vendor: VendorOpenAI,
+			req: ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi, MaxTokens: 64,
+				Params: ParamsProfile{ReasoningEffort: "none", Temperature: &temperature, OmitTemperature: true}},
+			status: 200, body: fixtureOpenAIChat,
+			headers: map[string]string{"X-Request-Id": "req_1", "Server": "cloudflare", "Cf-Ray": "a1-ORD", "X-Upstream-Trace-Id": "t-1",
+				"Openai-Processing-Ms": "648", "Openai-Organization": "org-x", "X-Ratelimit-Remaining-Tokens": "99"},
+			check: func(t *testing.T, out ProbeResponse, path, _ string, h http.Header, body map[string]any) {
+				assert.Equal(t, "/v1/chat/completions", path)
+				assert.Equal(t, "Bearer "+testAPIKey, h.Get("Authorization"))
+				assert.Equal(t, map[string]any{"model": "model-a", "messages": []any{map[string]any{"role": "user", "content": "Hi"}},
+					"max_completion_tokens": float64(64), "reasoning_effort": "none"}, body)
+				assert.Equal(t, "Hi! How can I help?", out.Text)
+				assert.Equal(t, FinishStop, out.FinishReason)
+				assert.Equal(t, []any{7, 20, 0, 4}, usageValues(out.Usage))
+				assert.Equal(t, map[string]string{"x-request-id": "req_1", "server": "cloudflare", "cf-ray": "a1-ORD", "x-upstream-trace-id": "t-1"}, out.Headers)
+				assert.Equal(t, "choices,created,id,model,object,service_tier,system_fingerprint,usage{completion_tokens,completion_tokens_details,prompt_tokens,prompt_tokens_details,total_tokens}", out.Envelope)
+				assert.Nil(t, out.CostUSD)
+				assert.Nil(t, out.Error)
+				assert.Zero(t, out.TTFT)
+			},
+		},
+		{
+			name: "official chat rejection", sourceType: SourceTypeOfficial, vendor: VendorOpenAI,
+			req: ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi}, status: 400, body: fixtureOpenAIChat400,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, body map[string]any) {
+				assert.NotContains(t, body, "max_completion_tokens", "a zero limit is left out")
+				assert.Equal(t, 400, out.Status)
+				require.NotNil(t, out.Error)
+				assert.Equal(t, [3]string{"invalid_request_error", "unsupported_value", "Unsupported value: 'reasoning_effort' does not support 'none' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'."},
+					[3]string{out.Error.Type, out.Error.Code, out.Error.Message})
+				assert.Equal(t, "reasoning_effort", out.Error.Param, "the refused parameter is named")
+				assert.Equal(t, 400, out.Error.Status)
+			},
+		},
+		{
+			name: "official responses with a signed reasoning item", sourceType: SourceTypeOfficial, vendor: VendorOpenAI,
+			req: ProbeRequest{Protocol: ProtocolOpenAIResponses, Model: "model-a", Messages: hi, MaxTokens: 64, Params: ParamsProfile{ReasoningEffort: "low"},
+				Tools: []ProbeTool{getTime}, Include: []string{"reasoning.encrypted_content"}, RawHistory: common.RawMessage(`[{"type":"function_call_output","call_id":"c1","output":"12:34"}]`)},
+			status: 200, body: fixtureOpenAIResponsesMint,
+			check: func(t *testing.T, out ProbeResponse, path, _ string, _ http.Header, body map[string]any) {
+				assert.Equal(t, "/v1/responses", path)
+				assert.Equal(t, map[string]any{"model": "model-a", "store": false, "max_output_tokens": float64(64), "reasoning": map[string]any{"effort": "low"},
+					"include": []any{"reasoning.encrypted_content"},
+					"tools":   []any{map[string]any{"type": "function", "name": "get_time", "description": "Get the current local time in a city.", "parameters": map[string]any{"type": "object"}}},
+					"input": []any{map[string]any{"role": "user", "content": "Hi"},
+						map[string]any{"type": "function_call_output", "call_id": "c1", "output": "12:34"}}}, body)
+				assert.Equal(t, FinishToolCalls, out.FinishReason)
+				assert.Equal(t, "completed", out.NativeFinishReason)
+				assert.Equal(t, []string{"gAAAAABrFlpSKM7gc6d6AzKWR2GfxyGXkM84sQmGkFmuuTxrk549BUHcfNdh-aghJDu9Tbt3"}, out.Signatures)
+				assert.Equal(t, []any{85, 34, 0, 14}, usageValues(out.Usage))
+				assert.Empty(t, out.Text)
+			},
+		},
+		{
+			name: "router chat padded with whitespace", sourceType: SourceTypeOpenRouter, vendor: VendorAnthropic,
+			req: ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "vendor-x/model-y", Messages: hi, MaxTokens: 64,
+				Params: ParamsProfile{ReasoningEffort: "low", Temperature: &temperature}},
+			status: 200, body: fixtureRouterChatPadded, headers: map[string]string{"X-Generation-Id": "gen-test-5"},
+			check: func(t *testing.T, out ProbeResponse, path, _ string, h http.Header, body map[string]any) {
+				assert.Equal(t, "/api/v1/chat/completions", path)
+				assert.Equal(t, "Bearer "+testAPIKey, h.Get("Authorization"))
+				assert.Equal(t, map[string]any{"only": []any{"anthropic"}, "allow_fallbacks": false}, body["provider"])
+				assert.Equal(t, map[string]any{"effort": "low"}, body["reasoning"])
+				assert.Equal(t, float64(64), body["max_tokens"])
+				assert.Equal(t, 0.7, body["temperature"])
+				assert.NotContains(t, body, "max_completion_tokens")
+				assert.True(t, strings.HasPrefix(string(out.Body), "\n"), "the raw body is kept as received")
+				assert.Equal(t, "[\"I'm cleaning up my science study notes before the exam and", out.Text)
+				assert.Equal(t, "Anthropic", out.Provider)
+				require.NotNil(t, out.CostUSD)
+				assert.Equal(t, 0.0004294, *out.CostUSD)
+				assert.Nil(t, out.UpstreamCostUSD, "without BYOK usage.cost already includes the upstream cost")
+				assert.Equal(t, []string{"CAQS8g8KEAgUGAI4AUIIdGhpbmtpbmcSDLMSeyWmQxDLbaJlThoMbAx94dKN1ia1"}, out.Signatures)
+				assert.Equal(t, []any{249, 809, 0, 528}, usageValues(out.Usage))
+				assert.Equal(t, "gen-test-5", out.Headers["x-generation-id"])
+				assert.True(t, strings.HasPrefix(out.Envelope, "choices,created,id,model,object,provider,"), out.Envelope)
+			},
+		},
+		{
+			name: "router chat tool call", sourceType: SourceTypeOpenRouter, vendor: VendorGoogle,
+			req:    ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "vendor-x/model-y", Messages: hi, Tools: []ProbeTool{{Name: "get_time"}}},
+			status: 200, body: fixtureRouterChatToolCall,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, body map[string]any) {
+				assert.Equal(t, map[string]any{"only": []any{"google-ai-studio"}, "allow_fallbacks": false}, body["provider"])
+				assert.Equal(t, []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_time"}}}, body["tools"])
+				assert.Equal(t, FinishToolCalls, out.FinishReason)
+				assert.Equal(t, []string{"Eq0BCqoBAVjVB3u5mk6qw4kKUSRblHw1fx10qPQMk/jHJoh1LNj6rUPvHMJJMROd"}, out.Signatures)
+				assert.Equal(t, []any{70, 16, 0, 0}, usageValues(out.Usage))
+				assert.Equal(t, "Google AI Studio", out.Provider)
+			},
+		},
+		{
+			// Billed to the account's own provider key: usage.cost is only the
+			// router's fee, the provider's charge is in cost_details.
+			name: "router chat billed to the account's provider key", sourceType: SourceTypeOpenRouter, vendor: VendorOpenAI,
+			req:    ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "vendor-x/model-y", Messages: hi},
+			status: 200, body: `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0,"is_byok":true,"cost_details":{"upstream_inference_cost":0.25}}}`,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				require.NotNil(t, out.CostUSD)
+				require.NotNil(t, out.UpstreamCostUSD)
+				assert.Equal(t, [2]float64{0, 0.25}, [2]float64{*out.CostUSD, *out.UpstreamCostUSD})
+			},
+		},
+		{
+			name: "router responses billed to the account's provider key", sourceType: SourceTypeOpenRouter, vendor: VendorOpenAI,
+			req:    ProbeRequest{Protocol: ProtocolOpenAIResponses, Model: "vendor-x/model-y", Messages: hi},
+			status: 200, body: `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":2,"cost":0.01,"is_byok":true,"cost_details":{"upstream_inference_input_cost":0.25,"upstream_inference_output_cost":0.5}}}`,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				require.NotNil(t, out.UpstreamCostUSD)
+				assert.Equal(t, 0.75, *out.UpstreamCostUSD, "the input and output parts are added")
+			},
+		},
+		{
+			name: "router messages with thinking and a tool call", sourceType: SourceTypeOpenRouter, vendor: VendorAnthropic,
+			req: ProbeRequest{Protocol: ProtocolAnthropic, Model: "vendor-x/model-y", MaxTokens: 1024,
+				Messages: []ProbeMessage{{Role: RoleSystem, Content: "Be brief."}, {Role: RoleUser, Content: "Hi"}},
+				Params:   ParamsProfile{Thinking: "adaptive", ReasoningEffort: "low", Temperature: &temperature, OmitTemperature: true}, Tools: []ProbeTool{{Name: "get_time"}}},
+			status: 200, body: fixtureRouterMessages,
+			check: func(t *testing.T, out ProbeResponse, path, _ string, h http.Header, body map[string]any) {
+				assert.Equal(t, "/api/v1/messages", path)
+				assert.Equal(t, "Bearer "+testAPIKey, h.Get("Authorization"))
+				assert.Empty(t, h.Get("X-Api-Key"))
+				assert.Equal(t, map[string]any{"model": "vendor-x/model-y", "system": "Be brief.", "max_tokens": float64(1024),
+					"messages": []any{map[string]any{"role": "user", "content": "Hi"}},
+					"thinking": map[string]any{"type": "adaptive"}, "output_config": map[string]any{"effort": "low"},
+					"tools":    []any{map[string]any{"name": "get_time", "input_schema": map[string]any{"type": "object", "properties": map[string]any{}}}},
+					"provider": map[string]any{"only": []any{"anthropic"}, "allow_fallbacks": false}}, body)
+				assert.Equal(t, "The user wants the current local time in Tokyo. That's a single lookup, so I'll call `get_time` with \"Tokyo.\"", out.Text)
+				assert.Equal(t, FinishToolCalls, out.FinishReason)
+				assert.Equal(t, "tool_use", out.NativeFinishReason)
+				assert.Equal(t, []string{"CAQSxQcKEAgUGAI4AUIIdGhpbmtpbmcSDE31PypaURd+9No8CRoMcX09e0nxmRzu"}, out.Signatures)
+				assert.Equal(t, []any{408, 192, 0, 99}, usageValues(out.Usage))
+				require.NotNil(t, out.CostUSD)
+				assert.Equal(t, 0.0001368, *out.CostUSD)
+			},
+		},
+		{
+			name: "router error forwarding the provider's", sourceType: SourceTypeOpenRouter, vendor: VendorGoogle,
+			req: ProbeRequest{Protocol: ProtocolOpenAIResponses, Model: "vendor-x/model-y", Messages: hi}, status: 400, body: fixtureRouterProvider400,
+			headers: map[string]string{"X-Openrouter-Error-Origin": "provider"},
+			check: func(t *testing.T, out ProbeResponse, path, _ string, _ http.Header, _ map[string]any) {
+				assert.Equal(t, "/api/v1/responses", path)
+				require.NotNil(t, out.Error)
+				assert.Equal(t, "400", out.Error.Code)
+				assert.Contains(t, out.Error.Raw, `"message": "Invalid thought signature."`)
+				assert.Equal(t, "provider", out.Headers["x-openrouter-error-origin"])
+			},
+		},
+		{
+			name: "router 200 without a result", sourceType: SourceTypeOpenRouter, vendor: VendorAnthropic,
+			req: ProbeRequest{Protocol: ProtocolAnthropic, Model: "vendor-x/model-y", Messages: hi}, status: 200, body: fixtureRouterBlank,
+			wantErr: ErrMalformedResponse,
+		},
+		{
+			name: "official messages", sourceType: SourceTypeOfficial, vendor: VendorAnthropic,
+			req:    ProbeRequest{Protocol: ProtocolAnthropic, Model: "model-a", Messages: hi, MaxTokens: 4096, Params: ParamsProfile{Thinking: "disabled", Temperature: &temperature}},
+			status: 200,
+			body: `{"id":"msg_1","type":"message","role":"assistant","model":"model-a","content":[{"type":"thinking","thinking":"Counting.","signature":"sig-one"},` +
+				`{"type":"text","text":"46"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"cache_creation_input_tokens":5,"cache_read_input_tokens":100,"output_tokens":30,"output_tokens_details":{"thinking_tokens":25}}}`,
+			check: func(t *testing.T, out ProbeResponse, path, _ string, h http.Header, body map[string]any) {
+				assert.Equal(t, "/v1/messages", path)
+				assert.Equal(t, testAPIKey, h.Get("X-Api-Key"))
+				assert.Equal(t, "2023-06-01", h.Get("Anthropic-Version"))
+				assert.Empty(t, h.Get("Authorization"))
+				assert.Equal(t, 0.7, body["temperature"])
+				assert.Equal(t, map[string]any{"type": "disabled"}, body["thinking"])
+				assert.NotContains(t, body, "provider")
+				assert.Equal(t, "46", out.Text, "thinking text is not answer text")
+				assert.Equal(t, FinishStop, out.FinishReason)
+				// Cache reads and writes are input tokens.
+				assert.Equal(t, []any{125, 30, 100, 25}, usageValues(out.Usage))
+				assert.Equal(t, []string{"sig-one"}, out.Signatures)
+			},
+		},
+		{
+			name: "official messages rejection", sourceType: SourceTypeOfficial, vendor: VendorAnthropic,
+			req: ProbeRequest{Protocol: ProtocolAnthropic, Model: "model-a", Messages: hi}, status: 400,
+			body: `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				require.NotNil(t, out.Error)
+				assert.Equal(t, "invalid_request_error", out.Error.Type)
+				assert.Equal(t, "messages.1.content.0: Invalid `signature` in `thinking` block", out.Error.Message)
+			},
+		},
+		{
+			name: "official generateContent", sourceType: SourceTypeOfficial, vendor: VendorGoogle,
+			req: ProbeRequest{Protocol: ProtocolGemini, Model: "models/model-a", MaxTokens: 8192, Params: ParamsProfile{ReasoningEffort: "minimal", Temperature: &temperature},
+				Messages: []ProbeMessage{{Role: RoleSystem, Content: "Be brief."}, {Role: RoleUser, Content: "Hi"}, {Role: RoleAssistant, Content: "Hello"}, {Role: RoleUser, Content: "Capital of France?"}},
+				Tools:    []ProbeTool{{Name: "get_time", Parameters: map[string]any{"type": "object"}}}},
+			status: 200,
+			body: `{"candidates":[{"content":{"parts":[{"text":"Thinking it over.","thought":true},{"text":"Paris","thoughtSignature":"sig-g"}]},"finishReason":"STOP"}],` +
+				`"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":40}}`,
+			check: func(t *testing.T, out ProbeResponse, path, _ string, h http.Header, body map[string]any) {
+				assert.Equal(t, "/v1beta/models/model-a:generateContent", path)
+				assert.Equal(t, testAPIKey, h.Get("X-Goog-Api-Key"))
+				assert.Empty(t, h.Get("Authorization"))
+				assert.Equal(t, map[string]any{
+					"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": "Be brief."}}},
+					"contents": []any{
+						map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Hi"}}},
+						map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Hello"}}},
+						map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Capital of France?"}}},
+					},
+					"generationConfig": map[string]any{"maxOutputTokens": float64(8192), "temperature": 0.7, "thinkingConfig": map[string]any{"thinkingLevel": "minimal"}},
+					"tools":            []any{map[string]any{"functionDeclarations": []any{map[string]any{"name": "get_time", "parameters": map[string]any{"type": "object"}}}}},
+				}, body)
+				assert.Equal(t, "Paris", out.Text)
+				assert.Equal(t, FinishStop, out.FinishReason)
+				// Thinking tokens are output tokens; an absent count is zero.
+				assert.Equal(t, []any{12, 43, 0, 40}, usageValues(out.Usage))
+				assert.Equal(t, []string{"sig-g"}, out.Signatures)
+				assert.Equal(t, "candidates,usageMetadata{candidatesTokenCount,promptTokenCount,thoughtsTokenCount}", out.Envelope)
+			},
+		},
+		{
+			name: "generateContent blocked prompt", sourceType: SourceTypeOfficial, vendor: VendorGoogle,
+			req: ProbeRequest{Protocol: ProtocolGemini, Model: "model-a", Messages: hi}, status: 200,
+			body: `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":5}}`,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				assert.Equal(t, FinishContentFilter, out.FinishReason)
+				assert.Nil(t, out.Error)
+			},
+		},
+		{
+			name: "generateContent rejection", sourceType: SourceTypeOfficial, vendor: VendorGoogle,
+			req: ProbeRequest{Protocol: ProtocolGemini, Model: "model-a", Messages: hi}, status: 400,
+			body: `{"error":{"code":400,"message":"Corrupted thought signature.","status":"INVALID_ARGUMENT"}}`,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				require.NotNil(t, out.Error)
+				assert.Equal(t, [3]string{"INVALID_ARGUMENT", "400", "Corrupted thought signature."}, [3]string{out.Error.Type, out.Error.Code, out.Error.Message})
+			},
+		},
+		{
+			name: "2xx error envelope", sourceType: SourceTypeOpenRouter, vendor: VendorOpenAI,
+			req: ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "vendor-x/model-y", Messages: hi}, status: 200,
+			body: `{"error":{"message":"upstream overloaded","code":502}}`, wantErr: ErrIncompleteResponse,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				require.NotNil(t, out.Error)
+				assert.Equal(t, "502", out.Error.Code)
+				assert.Equal(t, FinishError, out.FinishReason)
+			},
+		},
+		{
+			name: "responses cut at the output limit", sourceType: SourceTypeOfficial, vendor: VendorOpenAI,
+			req: ProbeRequest{Protocol: ProtocolOpenAIResponses, Model: "model-a", Messages: hi}, status: 200,
+			body: `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning","summary":[]}],"usage":{"input_tokens":9,"output_tokens":16}}`,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ http.Header, _ map[string]any) {
+				assert.Equal(t, FinishLength, out.FinishReason)
+				assert.Equal(t, []any{9, 16, nil, nil}, usageValues(out.Usage))
+			},
+		},
+		{
+			name: "responses failed", sourceType: SourceTypeOfficial, vendor: VendorOpenAI,
+			req: ProbeRequest{Protocol: ProtocolOpenAIResponses, Model: "model-a", Messages: hi}, status: 200,
+			body: `{"status":"failed","output":[],"error":{"code":"server_error","message":"failed"}}`, wantErr: ErrIncompleteResponse,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv, capture := upstreamStub(t, c.status, "application/json", c.headers, c.body)
+			out, err := stubExecutor(t, c.sourceType, c.vendor, srv).Do(context.Background(), c.req)
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, c.status, out.Status)
+			assert.Positive(t, out.Latency)
+			if c.check != nil {
+				path, query, header, body := capture.last()
+				c.check(t, out, path, query, header, body)
+			}
+		})
+	}
+
+	// A source answers only its own protocols, and only valid model names.
+	srv, capture := upstreamStub(t, 200, "application/json", nil, "{}")
+	var message *common.Message
+	_, err := stubExecutor(t, SourceTypeOpenRouter, VendorGoogle, srv).Do(context.Background(), ProbeRequest{Protocol: ProtocolGemini, Model: "model-a", Messages: hi})
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Protocol {{protocol}} is not available for this source", message.Key)
+	_, err = stubExecutor(t, SourceTypeOfficial, VendorGoogle, srv).Do(context.Background(), ProbeRequest{Protocol: ProtocolGemini, Model: "model-a/../x", Messages: hi})
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Model name {{model}} is invalid", message.Key)
+	assert.Zero(t, capture.hits, "refused requests are never sent")
+}
+
+// sseBody joins events into a text/event-stream body; an event is its
+// "event:" and "data:" lines.
+func sseBody(events ...string) string {
+	return strings.Join(events, "\n\n") + "\n\n"
+}
+
+// TestDirectExecutorStreams checks the streamed form of every protocol:
+// the answer assembled from the events, signatures only from finished
+// blocks, cumulative usage, bounded event copies, and a stream that ends
+// before its end marker or with an error event reported as incomplete.
+func TestDirectExecutorStreams(t *testing.T) {
+	longSignature := strings.Repeat("s", 10_000)
+	hi := []ProbeMessage{{Role: RoleUser, Content: "Hi"}}
+	chatEvents := []string{
+		`data: {"choices":[{"delta":{"role":"assistant","content":""}}]}`,
+		`data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","signature":"` + longSignature + `"}]}}]}`,
+		`data: {"choices":[{"delta":{"content":"Hel"}}]}`,
+		`: keep-alive comment`,
+		`data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+		`data: [DONE]`,
+	}
+	anthropicEvents := []string{
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_read_input_tokens\":100}}}",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me count.\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part-1\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part-2\"}}",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"cut-off\"}}",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"46\"}}",
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}",
+	}
+	cases := []struct {
+		name               string
+		sourceType, vendor string
+		protocol           Protocol
+		events             []string
+		wantErr            error
+		check              func(t *testing.T, out ProbeResponse, path, query string, body map[string]any)
+	}{
+		{
+			name: "chat", sourceType: SourceTypeOfficial, vendor: VendorOpenAI, protocol: ProtocolOpenAIChat, events: chatEvents,
+			check: func(t *testing.T, out ProbeResponse, path, _ string, body map[string]any) {
+				assert.Equal(t, true, body["stream"])
+				assert.Equal(t, map[string]any{"include_usage": true}, body["stream_options"])
+				assert.Equal(t, "Hello", out.Text)
+				assert.Equal(t, FinishStop, out.FinishReason)
+				assert.Equal(t, []any{9, 2, nil, 0}, usageValues(out.Usage))
+				assert.Equal(t, []string{longSignature}, out.Signatures, "signatures are kept whole")
+				require.Len(t, out.SSEEvents, 6)
+				for _, ev := range out.SSEEvents {
+					assert.Equal(t, "message", ev.Name)
+					assert.LessOrEqual(t, len(ev.Data), MaxSSEEventData)
+					if ev.Data != "[DONE]" {
+						var v map[string]any
+						assert.NoError(t, common.UnmarshalJsonStr(ev.Data, &v), "event copies stay valid JSON: %s", ev.Data)
+					}
+				}
+				assert.Positive(t, out.TTFT)
+				assert.Equal(t, "choices,usage{completion_tokens,completion_tokens_details,prompt_tokens}", out.Envelope)
+			},
+		},
+		{
+			name: "chat cut before [DONE]", sourceType: SourceTypeOfficial, vendor: VendorOpenAI, protocol: ProtocolOpenAIChat,
+			events: chatEvents[:3], wantErr: ErrIncompleteResponse,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ map[string]any) {
+				assert.Equal(t, "Hel", out.Text, "what arrived is kept")
+			},
+		},
+		{
+			name: "responses", sourceType: SourceTypeOfficial, vendor: VendorOpenAI, protocol: ProtocolOpenAIResponses,
+			events: []string{
+				"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\",\"output\":[]}}",
+				"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"enc-1\"}}",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"4\"}",
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"6\"}",
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"enc-1\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"46\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":30,\"output_tokens_details\":{\"reasoning_tokens\":28}}}}",
+			},
+			check: func(t *testing.T, out ProbeResponse, path, _ string, body map[string]any) {
+				assert.Equal(t, "/v1/responses", path)
+				assert.Equal(t, true, body["stream"])
+				assert.Equal(t, "46", out.Text)
+				assert.Equal(t, []string{"enc-1"}, out.Signatures)
+				assert.Equal(t, FinishStop, out.FinishReason)
+				assert.Equal(t, []any{20, 30, nil, 28}, usageValues(out.Usage))
+				assert.Equal(t, "response.output_text.delta", out.SSEEvents[2].Name)
+			},
+		},
+		{
+			// The final object is authoritative but never erases a finished
+			// reasoning item's signature or a finished function call that it
+			// does not repeat.
+			name: "responses final object without the item payloads", sourceType: SourceTypeOfficial, vendor: VendorOpenAI, protocol: ProtocolOpenAIResponses,
+			events: []string{
+				"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc-1\"}}",
+				"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"get_time\"}}",
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\"}]}}",
+			},
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ map[string]any) {
+				assert.Equal(t, []string{"enc-1"}, out.Signatures)
+				assert.Equal(t, FinishToolCalls, out.FinishReason)
+			},
+		},
+		{
+			name: "messages", sourceType: SourceTypeOfficial, vendor: VendorAnthropic, protocol: ProtocolAnthropic, events: anthropicEvents,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ map[string]any) {
+				assert.Equal(t, "46", out.Text)
+				assert.Equal(t, []string{"sig-part-1sig-part-2"}, out.Signatures, "a thinking block cut off before its end has no signature")
+				assert.Equal(t, FinishStop, out.FinishReason)
+				assert.Equal(t, []any{120, 42, 100, nil}, usageValues(out.Usage))
+			},
+		},
+		{
+			name: "messages error event", sourceType: SourceTypeOfficial, vendor: VendorAnthropic, protocol: ProtocolAnthropic,
+			events:  append(slices.Clone(anthropicEvents[:3]), "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"),
+			wantErr: ErrIncompleteResponse,
+			check: func(t *testing.T, out ProbeResponse, _, _ string, _ map[string]any) {
+				require.NotNil(t, out.Error)
+				assert.Equal(t, "overloaded_error", out.Error.Type)
+				assert.Empty(t, out.Signatures)
+			},
+		},
+		{
+			name: "streamGenerateContent", sourceType: SourceTypeOfficial, vendor: VendorGoogle, protocol: ProtocolGemini,
+			events: []string{
+				`data: {"candidates":[{"content":{"parts":[{"text":"Thinking.","thought":true}]}}]}`,
+				`data: {"candidates":[{"content":{"parts":[{"text":"Par","thoughtSignature":"sig-g"}]}}]}`,
+				`data: {"candidates":[{"content":{"parts":[{"text":"is"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"thoughtsTokenCount":40}}`,
+			},
+			check: func(t *testing.T, out ProbeResponse, path, query string, _ map[string]any) {
+				assert.Equal(t, "/v1beta/models/model-a:streamGenerateContent", path)
+				assert.Equal(t, "alt=sse", query)
+				assert.Equal(t, "Paris", out.Text)
+				assert.Equal(t, []string{"sig-g"}, out.Signatures)
+				assert.Equal(t, FinishStop, out.FinishReason)
+				assert.Equal(t, []any{12, 43, 0, 40}, usageValues(out.Usage))
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv, capture := upstreamStub(t, 200, "text/event-stream; charset=utf-8", nil, sseBody(c.events...))
+			out, err := stubExecutor(t, c.sourceType, c.vendor, srv).Do(context.Background(),
+				ProbeRequest{Protocol: c.protocol, Model: "model-a", Messages: hi, MaxTokens: 64, Stream: true})
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, sseBody(c.events...), string(out.Body), "the raw stream is kept")
+			path, query, _, body := capture.last()
+			c.check(t, out, path, query, body)
+		})
+	}
+}
+
+// TestDirectExecutorSafety checks what keeps a reference source safe to
+// call: the 2 MiB read limit, the API key never coming back in anything the
+// executor returns, redirects never followed, the context deadline, the
+// free counting endpoint and the configuration rules.
+func TestDirectExecutorSafety(t *testing.T) {
+	hi := []ProbeMessage{{Role: RoleUser, Content: "Hi"}}
+	chat := ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi}
+
+	big := `{"choices":[{"message":{"content":"` + strings.Repeat("x", MaxResponseBody) + `"}}]}`
+	srv, _ := upstreamStub(t, 200, "application/json", nil, big)
+	out, err := stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).Do(context.Background(), chat)
+	require.ErrorIs(t, err, ErrResponseTooLarge)
+	assert.True(t, out.Truncated)
+	assert.Len(t, out.Body, MaxResponseBody)
+
+	echo := `{"error":{"message":"Incorrect API key provided: ` + testAPIKey + `","type":"invalid_request_error","code":"invalid_api_key"}}`
+	srv, _ = upstreamStub(t, 401, "application/json", map[string]string{"X-Request-Id": "req-" + testAPIKey}, echo)
+	out, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).Do(context.Background(), chat)
+	require.NoError(t, err)
+	require.NotNil(t, out.Error)
+	assert.Equal(t, "Incorrect API key provided: ***", out.Error.Message)
+	assert.Equal(t, "req-***", out.Headers["x-request-id"])
+	assert.NotContains(t, string(out.Body), testAPIKey)
+	srv, _ = upstreamStub(t, 200, "application/json", nil, `{"choices":[{"message":{"content":"your key is `+testAPIKey+`"},"finish_reason":"stop"}]}`)
+	out, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).Do(context.Background(), chat)
+	require.NoError(t, err)
+	assert.Equal(t, "your key is ***", out.Text)
+	_, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).Do(context.Background(),
+		ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model " + testAPIKey, Messages: hi})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testAPIKey)
+	var refusal *common.Message
+	require.ErrorAs(t, err, &refusal, "a refusal keeps its type through redaction")
+	assert.Equal(t, "Model name {{model}} is invalid", refusal.Key)
+	assert.Equal(t, map[string]any{"model": "model ***"}, refusal.Params)
+	cfg := DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: testAPIKey}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		assert.NotContains(t, fmt.Sprintf(verb, cfg), testAPIKey, verb)
+	}
+
+	target, targetCapture := upstreamStub(t, 200, "application/json", nil, fixtureOpenAIChat)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(redirect.Close)
+	out, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, redirect).Do(context.Background(), chat)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusFound, out.Status)
+	assert.Zero(t, targetCapture.hits, "the credentials never reach the redirect target")
+
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reading the body lets the server notice the client hanging up.
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hang.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	out, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, hang).Do(ctx, chat)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, out.RequestSent, "the upstream received the request and may bill it")
+
+	// A connection dropped after the request was written may still have
+	// generated an answer; a request that could not connect never left.
+	dropped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(dropped.Close)
+	out, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, dropped).Do(context.Background(), chat)
+	require.Error(t, err)
+	assert.Equal(t, [2]any{0, true}, [2]any{out.Status, out.RequestSent})
+	closed := httptest.NewServer(http.NotFoundHandler())
+	unreachable := stubExecutor(t, SourceTypeOfficial, VendorOpenAI, closed)
+	closed.Close()
+	out, err = unreachable.Do(context.Background(), chat)
+	require.Error(t, err)
+	assert.False(t, out.RequestSent)
+
+	// Upstream error text is cleaned of invalid UTF-8 and NUL bytes, which
+	// MySQL and PostgreSQL refuse to store in the run's error.
+	srv, _ = upstreamStub(t, 403, "text/plain", nil, "caf\xe9\x00!")
+	out, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).Do(context.Background(), chat)
+	require.NoError(t, err)
+	require.NotNil(t, out.Error)
+	assert.Equal(t, "caf\uFFFD!", out.Error.Message)
+
+	// The production client has no fixed timeout, so a request whose context
+	// has no deadline gets DefaultProbeTimeout; a caller's deadline is kept.
+	recorder := &deadlineRecorder{}
+	recorded, err := NewDirectExecutor(DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: testAPIKey}, &http.Client{Transport: recorder})
+	require.NoError(t, err)
+	before := time.Now()
+	_, err = recorded.Do(context.Background(), chat)
+	require.NoError(t, err)
+	_, _ = recorded.CountInputTokens(context.Background(), chat)
+	after := time.Now()
+	callerCtx, callerCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer callerCancel()
+	_, err = recorded.Do(callerCtx, chat)
+	require.NoError(t, err)
+	require.Len(t, recorder.deadlines, 3)
+	for _, deadline := range recorder.deadlines[:2] {
+		assert.WithinRange(t, deadline, before.Add(DefaultProbeTimeout), after.Add(DefaultProbeTimeout))
+	}
+	callerDeadline, _ := callerCtx.Deadline()
+	assert.Equal(t, callerDeadline, recorder.deadlines[2])
+
+	// The free counting endpoint takes only what changes the count.
+	srv, capture := upstreamStub(t, 200, "application/json", nil, fixtureOpenAICount)
+	counter := stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv)
+	n, err := counter.CountInputTokens(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIResponses, Model: "model-a", Messages: hi,
+		MaxTokens: 64, Params: ParamsProfile{ReasoningEffort: "low"}, Include: []string{"reasoning.encrypted_content"}})
+	require.NoError(t, err)
+	assert.Equal(t, 16, n)
+	path, _, _, body := capture.last()
+	assert.Equal(t, "/v1/responses/input_tokens", path)
+	assert.Equal(t, map[string]any{"model": "model-a", "input": []any{map[string]any{"role": "user", "content": "Hi"}}, "reasoning": map[string]any{"effort": "low"}}, body)
+	srv, _ = upstreamStub(t, 400, "application/json", nil, fixtureOpenAICount400)
+	_, err = stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).CountInputTokens(context.Background(), chat)
+	var upstream *UpstreamError
+	require.ErrorAs(t, err, &upstream)
+	assert.Equal(t, [2]any{400, "invalid_encrypted_content"}, [2]any{upstream.Status, upstream.Code})
+	srv, capture = upstreamStub(t, 200, "application/json", nil, fixtureOpenAICount)
+	_, err = stubExecutor(t, SourceTypeOpenRouter, VendorOpenAI, srv).CountInputTokens(context.Background(), chat)
+	assert.ErrorIs(t, err, ErrCountUnsupported)
+	assert.Zero(t, capture.hits)
+
+	configs := []struct {
+		cfg DirectConfig
+		key string
+	}{
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: testAPIKey}, ""},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorAnthropic, BaseURL: "https://API.anthropic.com:443/", APIKey: testAPIKey}, ""},
+		{DirectConfig{SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle, BaseURL: "https://openrouter.ai", APIKey: testAPIKey, ProviderOnly: []string{"google-ai-studio"}}, ""},
+		{DirectConfig{SourceType: "proxy", Vendor: VendorOpenAI, APIKey: testAPIKey}, "Source type must be official or openrouter"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: "other", APIKey: testAPIKey}, "Vendor must be openai, anthropic or google"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "http://api.openai.com", APIKey: testAPIKey}, "Base URL must be an https origin such as {{example}}, without credentials, path, query or fragment"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "https://api.openai.com/v1", APIKey: testAPIKey}, "Base URL must be an https origin such as {{example}}, without credentials, path, query or fragment"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "https://user:pw@api.openai.com", APIKey: testAPIKey}, "Base URL must be an https origin such as {{example}}, without credentials, path, query or fragment"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "https://api.openai.com:8443", APIKey: testAPIKey}, "Base URL host must be {{host}} for this source"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "https://openrouter.ai", APIKey: testAPIKey}, "Base URL host must be {{host}} for this source"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI}, "API key is required"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: "short"}, "API key format is invalid"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: "sk-with a space"}, "API key format is invalid"},
+		{DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: testAPIKey, ProviderOnly: []string{"openai"}}, "Provider pinning applies only to OpenRouter sources"},
+		{DirectConfig{SourceType: SourceTypeOpenRouter, Vendor: VendorOpenAI, APIKey: testAPIKey}, "OpenRouter sources must pin the provider to {{provider}}"},
+		{DirectConfig{SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, APIKey: testAPIKey, ProviderOnly: []string{"anthropic", "other"}}, "OpenRouter sources must pin the provider to {{provider}}"},
+	}
+	for _, c := range configs {
+		err := ValidateDirectConfig(c.cfg)
+		if c.key == "" {
+			assert.NoError(t, err, "%+v", c.cfg)
+			continue
+		}
+		var message *common.Message
+		require.ErrorAs(t, err, &message, "%+v", c.cfg)
+		assert.Equal(t, c.key, message.Key, "%+v", c.cfg)
+		assert.NotContains(t, err.Error(), testAPIKey)
+	}
+	_, err = NewDirectExecutor(configs[0].cfg, nil)
+	assert.Error(t, err, "an HTTP client is required")
+}
+
+// deadlineRecorder is an HTTP transport that records the deadline of every
+// request's context and answers with a fixed chat completion.
+type deadlineRecorder struct {
+	deadlines []time.Time
+}
+
+func (d *deadlineRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	deadline, _ := r.Context().Deadline()
+	d.deadlines = append(d.deadlines, deadline)
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+		Body: io.NopCloser(strings.NewReader(fixtureOpenAIChat)), Request: r}, nil
+}
+
+// testDataKey seals the bank and the registration state in these tests.
+var testDataKey = strings.Repeat("ab", 32)
+
+// useTestDatabase points model.DB at a fresh in-memory SQLite database
+// holding the fingerprint tables and channels, and sets the data key.
+func useTestDatabase(t *testing.T) {
+	t.Helper()
+	name := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+	db, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	// One connection: an in-memory database lives as long as it, and
+	// SQLite allows one writer anyway.
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.FpMethodVersion{}, &model.FpReference{}, &model.FpBaseline{}, &model.FpProbeBatch{},
+		&model.FpRun{}, &model.FpProbeResult{}, &model.FpEvalResult{}, &model.Channel{}))
+	previous := model.DB
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = previous
+		_ = sqlDB.Close()
+	})
+	t.Setenv(DataKeyEnv, testDataKey)
+}
+
+// kbfTestItems are n valid KBF bank items of the chromosome-count domain.
+func kbfTestItems(t *testing.T, n int) []KBFBankItem {
+	d := mustDomain(t, "chromosome_2n")
+	items := make([]KBFBankItem, n)
+	for i := range items {
+		ref := float64(2 * (i + 10))
+		items[i] = NewKBFBankItem(d, probe.KBFItem{ID: NewProbeItemID(), Subject: fmt.Sprintf("Species number %d", i), Ref: ref, RefText: strconv.Itoa(int(ref))})
+	}
+	return items
+}
+
+// TestProbeBank checks sealed batches: the Merkle root is the RFC 6962 root
+// over the documented leaves (so a revealed batch can be checked by anyone),
+// the content is sealed, a stored batch opens only while it matches its
+// root and its record, and the lifecycle and selection rules.
+func TestProbeBank(t *testing.T) {
+	useTestDatabase(t)
+	items := kbfTestItems(t, 5)
+	row, content, err := BuildBatch("model-a", "v1", items)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(row.BatchId, LayerKBF+"_") && len(row.BatchId) <= 32, row.BatchId)
+	assert.Equal(t, [3]string{LayerKBF, "model-a", model.FpBatchStatusDraft}, [3]string{row.Layer, row.ModelKey, row.Status})
+	assert.Equal(t, 5, row.ItemCount)
+	assert.Equal(t, [2]int64{model.FpLogIndexNone, model.FpLogIndexNone}, [2]int64{row.CommitLogIndex, row.RevealLogIndex})
+	assert.True(t, row.ContentEncrypted)
+	assert.True(t, strings.HasPrefix(string(row.Content), "fpenc:v1:"))
+	assert.NotContains(t, string(row.Content), "Species number")
+	assert.Len(t, content.Nonce, 64)
+
+	// Leaf i is the canonical JSON of {"batch_id","item","nonce"}.
+	leaves := make([][]byte, len(items))
+	for i, item := range items {
+		canonicalItem, err := CanonicalJSON(item)
+		require.NoError(t, err)
+		leaves[i] = []byte(`{"batch_id":"` + row.BatchId + `","item":` + string(canonicalItem) + `,"nonce":"` + content.Nonce + `"}`)
+	}
+	root := MerkleRoot(leaves)
+	assert.Equal(t, hex.EncodeToString(root[:]), row.MerkleRoot)
+	require.NoError(t, VerifyBatchRoot(content, strings.ToUpper(row.MerkleRoot)))
+
+	require.NoError(t, model.CreateFpProbeBatch(model.DB, row))
+	stored, err := model.GetFpProbeBatchByBatchID(row.BatchId)
+	require.NoError(t, err)
+	opened, err := OpenBatch(stored)
+	require.NoError(t, err)
+	got, err := opened.KBFItems()
+	require.NoError(t, err)
+	assert.Equal(t, items, got)
+	parsed := probe.ParseNumericAnswer("46.5", got[0].AnswerDomain())
+	assert.Equal(t, probe.ReasonNotInteger, parsed.Reason, "answers are parsed with the committed rules")
+	_, err = opened.FCQuestions()
+	assert.Error(t, err)
+
+	var message *common.Message
+	tampered := *stored
+	plain, err := Open(string(stored.Content))
+	require.NoError(t, err)
+	sealed, err := Seal(bytes.Replace(plain, []byte(`"ref":20`), []byte(`"ref":22`), 1))
+	require.NoError(t, err)
+	tampered.Content = model.LongText(sealed)
+	_, err = OpenBatch(&tampered)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Probe batch {{batch_id}} does not match its Merkle root", message.Key)
+	tampered = *stored
+	tampered.ItemCount = 4
+	_, err = OpenBatch(&tampered)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Probe batch {{batch_id}} content does not match its record", message.Key)
+	t.Setenv(DataKeyEnv, strings.Repeat("cd", 32))
+	_, err = OpenBatch(stored)
+	assert.ErrorIs(t, err, ErrSealedDataUnreadable, "a batch sealed with another key cannot be read")
+	t.Setenv(DataKeyEnv, testDataKey)
+
+	questions := []probe.FCQuestion{{ID: NewProbeItemID(), Prompt: "Pick a weekday. One word only.", Categories: []string{"monday", "friday"}, Separate: 1}}
+	fcRow, _, err := BuildBatch("model-a", "v1", questions)
+	require.NoError(t, err)
+	assert.Equal(t, LayerFC, fcRow.Layer)
+	fcContent, err := OpenBatch(fcRow)
+	require.NoError(t, err)
+	gotQuestions, err := fcContent.FCQuestions()
+	require.NoError(t, err)
+	assert.Equal(t, questions, gotQuestions)
+
+	outOfRange := kbfTestItems(t, 1)
+	outOfRange[0].Ref = 2000
+	invalid := map[string]error{
+		"no items":                 batchError(BuildBatch[KBFBankItem]("model-a", "v1", nil)),
+		"no method version":        batchError(BuildBatch("model-a", "", items)),
+		"duplicate item id":        batchError(BuildBatch("model-a", "v1", []KBFBankItem{items[0], items[0]})),
+		"reference out of range":   batchError(BuildBatch("model-a", "v1", outOfRange)),
+		"category not normalized":  batchError(BuildBatch("model-a", "v1", []probe.FCQuestion{{ID: "q", Prompt: "p", Categories: []string{"Monday"}, Separate: 1}})),
+		"category other":           batchError(BuildBatch("model-a", "v1", []probe.FCQuestion{{ID: "q", Prompt: "p", Categories: []string{probe.FCOther}, Separate: 1}})),
+		"duplicate category":       batchError(BuildBatch("model-a", "v1", []probe.FCQuestion{{ID: "q", Prompt: "p", Categories: []string{"red", "red"}, Separate: 1}})),
+		"no separate column":       batchError(BuildBatch("model-a", "v1", []probe.FCQuestion{{ID: "q", Prompt: "p", Categories: []string{"red"}}})),
+		"layout beyond categories": batchError(BuildBatch("model-a", "v1", []probe.FCQuestion{{ID: "q", Prompt: "p", Categories: []string{"red"}, Separate: 2}})),
+	}
+	for name, err := range invalid {
+		assert.Error(t, err, name)
+	}
+
+	transitions := map[[2]string]bool{
+		{model.FpBatchStatusDraft, model.FpBatchStatusCommitted}:  true,
+		{model.FpBatchStatusCommitted, model.FpBatchStatusActive}: true,
+		{model.FpBatchStatusActive, model.FpBatchStatusRetired}:   true,
+		{model.FpBatchStatusRetired, model.FpBatchStatusRevealed}: true,
+		{model.FpBatchStatusDraft, model.FpBatchStatusActive}:     false,
+		{model.FpBatchStatusRevealed, model.FpBatchStatusActive}:  false,
+		{model.FpBatchStatusActive, model.FpBatchStatusCommitted}: false,
+	}
+	for step, want := range transitions {
+		assert.Equal(t, want, CanTransition(step[0], step[1]), "%v", step)
+	}
+
+	const day = 24 * 60 * 60
+	now := int64(100 * day)
+	candidates := []model.FpProbeBatch{
+		{BatchId: "kbf_c", Status: model.FpBatchStatusActive, Uses: 3, ActivatedAt: now - day},
+		{BatchId: "kbf_a", Status: model.FpBatchStatusActive, Uses: 19, ActivatedAt: now - 29*day},
+		{BatchId: "kbf_used_up", Status: model.FpBatchStatusActive, Uses: 20, ActivatedAt: now - day},
+		{BatchId: "kbf_too_old", Status: model.FpBatchStatusActive, ActivatedAt: now - 30*day},
+		{BatchId: "kbf_retired", Status: model.FpBatchStatusRetired, ActivatedAt: now - day},
+		{BatchId: "kbf_excluded", Status: model.FpBatchStatusActive, ActivatedAt: now - day},
+		{BatchId: "kbf_b", Status: model.FpBatchStatusActive, ActivatedAt: now - day},
+	}
+	exclude := map[string]bool{"kbf_excluded": true}
+	picked := map[string]bool{}
+	for seed := range uint64(40) {
+		b, ok := SelectBatch(candidates, 20, 30, exclude, now, stats.NewSeededRand(seed))
+		require.True(t, ok)
+		picked[b.BatchId] = true
+		reversed := slices.Clone(candidates)
+		slices.Reverse(reversed)
+		again, _ := SelectBatch(reversed, 20, 30, exclude, now, stats.NewSeededRand(seed))
+		assert.Equal(t, b.BatchId, again.BatchId, "the pick does not depend on the candidates' order")
+	}
+	assert.Equal(t, map[string]bool{"kbf_a": true, "kbf_b": true, "kbf_c": true}, picked)
+	_, ok := SelectBatch(candidates[2:6], 20, 30, exclude, now, stats.NewSeededRand(1))
+	assert.False(t, ok)
+
+	assert.Equal(t, [][]int{{0, 1, 2}, {3, 4, 5}}, PartitionBatchItems([]int{0, 1, 2, 3, 4, 5, 6}, 3, 0), "a last batch below half size is dropped")
+	assert.Equal(t, [][]int{{0, 1, 2}, {3, 4, 5}, {6, 7}}, PartitionBatchItems([]int{0, 1, 2, 3, 4, 5, 6, 7}, 3, 2))
+	assert.Equal(t, [][]int{{0, 1, 2}, {3, 4, 5}}, PartitionBatchItems([]int{0, 1, 2, 3, 4, 5, 6, 7}, 3, 3),
+		"a last batch below the smallest testable size is dropped")
+	assert.Nil(t, PartitionBatchItems([]int{1}, 0, 0))
+	id := NewProbeItemID()
+	assert.Len(t, id, 16)
+	assert.NotEqual(t, id, NewProbeItemID())
+}
+
+// batchError returns the error of a BuildBatch call.
+func batchError(_ *model.FpProbeBatch, _ BatchContent, err error) error { return err }
+
+// TestMethodVersions checks the pre-registered method records of spec
+// §12.3: a definition is stored as canonical JSON under its SHA-256, the
+// same definition never makes a new version, a changed one does and
+// supersedes the old, and a stored definition that no longer matches its
+// hash is refused.
+func TestMethodVersions(t *testing.T) {
+	useTestDatabase(t)
+	s := operation_setting.GetFingerprintSetting()
+	def := CurrentMethodDefinition(s)
+	assert.Empty(t, def.Version)
+	assert.Equal(t, s.AlphaAudit, def.Thresholds.AlphaAudit)
+	assert.Equal(t, "binomial_upper_tail_cp99", def.Tests[LayerKBF])
+	assert.Equal(t, "pearson_x2_collapsed_top_common_rare_other_permutation_B4999_minp_fisher_cauchy_bonferroni2", def.Tests[LayerFC])
+	assert.Equal(t, "per_answer_disagreement_rate_item_block_bootstrap", def.Tests["mix"])
+	assert.Equal(t, [4]int{100, 300, 2, 10}, [4]int{def.Suite.FC.DerivationSamples, def.Suite.FC.ReferenceSamples, def.Suite.FC.CategoryMinCount, def.Suite.Calibration.StickyRunLength})
+	assert.Equal(t, "cauchy_truncated_hi0.99", def.Tests["combine"])
+	assert.Equal(t, [3]any{4999, 5, 0.99}, [3]any{def.Thresholds.FCPermutations, def.Thresholds.FCMinAuditAnswers, def.Thresholds.CauchyUpperClip})
+	// The record pins how every FC permutation p-value is drawn, so a
+	// verifier can recompute it and a change makes a new version.
+	for _, part := range []string{judge.FCPermutationDomain, "0x9e3779b97f4a7c15", "Rand.IntN", "Fisher-Yates", "1e-12"} {
+		assert.Contains(t, def.Suite.FC.PermutationStream, part)
+	}
+	// It also states how the questions are combined and the independence
+	// that combination rests on.
+	for _, part := range []string{"min(1, 2 * min(p_F, p_C))", "Bonferroni", "Fisher's method", "truncated Cauchy", "[cauchy_clip, cauchy_upper_clip]", "fresh single-turn request"} {
+		assert.Contains(t, def.Suite.FC.Combination, part)
+	}
+	assert.Equal(t, probe.TemplateVersion, def.Suite.TemplateVersion)
+	assert.Equal(t, 24, def.Suite.FC.MaxAnswerRunes)
+	assert.Equal(t, "{QUESTION} Answer with the number only.", def.Suite.KBF.SingleTemplate)
+	assert.Equal(t, s.KBFBatchSize, def.Suite.KBF.BatchSize)
+	// The suite carries the 12 public L1 strings of spec §7.2, whose "\n"
+	// and "\t" are real newline and tab characters.
+	require.Len(t, def.Suite.L1.Strings, 12)
+	code, ok := probe.L1StringByID("tok_code")
+	require.True(t, ok)
+	assert.Equal(t, "def f(x):\n    return [i**2 for i in range(x) if i % 3 == 0]\n", code.Text)
+	space, ok := probe.L1StringByID("tok_space")
+	require.True(t, ok)
+	assert.Equal(t, "    \t\t  \n\n\n   ", space.Text)
+	_, ok = probe.L1StringByID("tok_missing")
+	assert.False(t, ok)
+
+	v1, err := ActivateMethod(def, 100)
+	require.NoError(t, err)
+	assert.Equal(t, "v1", v1.Version)
+	assert.Equal(t, model.FpMethodStatusActive, v1.Status)
+	def.Version = "v1"
+	canonical, err := CanonicalJSON(def)
+	require.NoError(t, err)
+	assert.Equal(t, string(canonical), string(v1.Definition))
+	sum := sha256.Sum256(canonical)
+	assert.Equal(t, hex.EncodeToString(sum[:]), v1.SuiteHash)
+	hash, err := SuiteHash(def)
+	require.NoError(t, err)
+	assert.Equal(t, v1.SuiteHash, hash)
+
+	same, err := ActivateMethod(CurrentMethodDefinition(s), 200)
+	require.NoError(t, err)
+	assert.Equal(t, v1.Id, same.Id, "an unchanged definition keeps its version")
+	active, err := EnsureActiveMethod(300)
+	require.NoError(t, err)
+	assert.Equal(t, v1.Id, active.Id)
+
+	changed := CurrentMethodDefinition(s)
+	changed.Thresholds.AlphaAudit = 0.02
+	v2, err := ActivateMethod(changed, 400)
+	require.NoError(t, err)
+	assert.Equal(t, "v2", v2.Version)
+	versions, err := model.ListFpMethodVersions()
+	require.NoError(t, err)
+	statuses := map[string]string{}
+	for _, v := range versions {
+		statuses[v.Version] = v.Status
+	}
+	assert.Equal(t, map[string]string{"v1": model.FpMethodStatusSuperseded, "v2": model.FpMethodStatusActive}, statuses)
+	loaded, err := LoadMethodDefinition(v2)
+	require.NoError(t, err)
+	assert.Equal(t, "v2", loaded.Version)
+	assert.Equal(t, 0.02, loaded.Thresholds.AlphaAudit)
+
+	v2.Definition = model.LongText(strings.Replace(string(v2.Definition), `"alpha_audit":0.02`, `"alpha_audit":0.05`, 1))
+	_, err = LoadMethodDefinition(v2)
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Method version {{version}} does not match its suite hash", message.Key)
+
+	invalid := CurrentMethodDefinition(s)
+	invalid.Thresholds.AlphaAudit = 0.9
+	_, err = ActivateMethod(invalid, 500)
+	require.Error(t, err)
+	// Batches an audit could never test are refused: a KBF batch below the
+	// layer's minimum of valid answers, an FC batch below its minimum of
+	// tested questions.
+	for _, shrink := range []func(d *MethodDefinition){
+		func(d *MethodDefinition) { d.Suite.KBF.BatchSize = d.Thresholds.KBFMinValid - 1 },
+		func(d *MethodDefinition) { d.Suite.FC.QuestionsPerBatch = d.Thresholds.FCMinQuestions - 1 },
+	} {
+		small := CurrentMethodDefinition(s)
+		shrink(&small)
+		_, err = ActivateMethod(small, 600)
+		require.ErrorAs(t, err, &message)
+		assert.Equal(t, "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions", message.Key)
+	}
+	versions, err = model.ListFpMethodVersions()
+	require.NoError(t, err)
+	assert.Len(t, versions, 2, "a refused definition creates no version")
+}
+
+// TestReferenceProfiles checks the stored parameter profiles: every default
+// validates and round-trips, hand-edited profiles are parsed strictly, and
+// a substitute of the target's vendor answers with the target's audit
+// parameters (phase-0 report §6.3) while another vendor keeps its own.
+func TestReferenceProfiles(t *testing.T) {
+	for _, vendor := range []string{VendorOpenAI, VendorAnthropic, VendorGoogle} {
+		for _, source := range []string{SourceTypeOfficial, SourceTypeOpenRouter} {
+			for _, reasoning := range []bool{true, false} {
+				p := DefaultReferenceProfile(vendor, source, reasoning)
+				require.NoError(t, p.Validate(), "%s %s %v", vendor, source, reasoning)
+				text, err := common.Marshal(p)
+				require.NoError(t, err)
+				parsed, err := ParseReferenceProfile(string(text))
+				require.NoError(t, err)
+				assert.Equal(t, p, parsed)
+			}
+		}
+	}
+	reasoning := DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, true)
+	assert.Equal(t, "low", reasoning.Audit.ReasoningEffort)
+	assert.Equal(t, OutputLimits{FC: 1024, KBF: 2048, Lineup: 2048, Generation: 16000}, reasoning.Limits)
+
+	invalid := map[string]string{
+		`{"limit":{}}`: "Unknown parameter profile field: {{field}}",
+		`{"audit":{"reasoning_efort":"low"},"limits":{"fc":1,"kbf":1,"lineup":1,"generation":1}}`: "Unknown parameter profile field: {{field}}",
+		`not json`: "The parameter profile is not valid JSON",
+		`{"audit":{"reasoning_effort":"ultra"},"limits":{"fc":1,"kbf":1,"lineup":1,"generation":1}}`: "Reasoning effort of the {{profile}} parameters must be one of: {{values}}",
+		`{"variant":{"thinking":"always"},"limits":{"fc":1,"kbf":1,"lineup":1,"generation":1}}`:      "Thinking mode of the {{profile}} parameters must be one of: {{values}}",
+		`{"variant":{"temperature":3},"limits":{"fc":1,"kbf":1,"lineup":1,"generation":1}}`:          "Temperature of the {{profile}} parameters must be between 0 and 2",
+		`{"limits":{"fc":0,"kbf":1,"lineup":1,"generation":1}}`:                                      "Output token limit {{name}} must be an integer between {{min}} and {{max}}",
+		`{"upstream_model":"a b","limits":{"fc":1,"kbf":1,"lineup":1,"generation":1}}`:               "Model name {{model}} is invalid",
+	}
+	for text, key := range invalid {
+		_, err := ParseReferenceProfile(text)
+		var message *common.Message
+		require.ErrorAs(t, err, &message, text)
+		assert.Equal(t, key, message.Key, text)
+	}
+	_, err := ParseReferenceProfile(`{"audit":{"reasoning_efort":"low"}}`)
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "audit.reasoning_efort", message.Params["field"])
+
+	fromRow, err := ReferenceProfileOf(&model.FpReference{Vendor: VendorAnthropic, SourceType: SourceTypeOpenRouter})
+	require.NoError(t, err)
+	assert.Equal(t, DefaultReferenceProfile(VendorAnthropic, SourceTypeOpenRouter, true), fromRow)
+	assert.Equal(t, "vendor-x/model-y", ReferenceProfile{UpstreamModel: "vendor-x/model-y"}.RequestModel("model-a"))
+	assert.Equal(t, "model-a", ReferenceProfile{}.RequestModel("model-a"))
+
+	temperature := 0.7
+	target := ReferenceProfile{Audit: ParamsProfile{ReasoningEffort: "low", Temperature: &temperature}, Limits: OutputLimits{FC: 1024, KBF: 2048, Lineup: 2048, Generation: 16000}}
+	sub := ReferenceProfile{UpstreamModel: "sub-upstream", Audit: ParamsProfile{ReasoningEffort: "none", OmitTemperature: true},
+		Variant: ParamsProfile{ReasoningEffort: "medium"}, Limits: OutputLimits{FC: 32, KBF: 4096, Lineup: 512, Generation: 4096}}
+	got := SubstituteProfile(target, VendorOpenAI, sub, VendorOpenAI)
+	assert.Equal(t, ReferenceProfile{
+		UpstreamModel: "sub-upstream",
+		Audit:         ParamsProfile{ReasoningEffort: "low", Temperature: &temperature, OmitTemperature: true},
+		Variant:       ParamsProfile{ReasoningEffort: "medium"},
+		Limits:        OutputLimits{FC: 1024, KBF: 4096, Lineup: 2048, Generation: 16000},
+	}, got)
+	temperature = 1
+	assert.Equal(t, 0.7, *got.Audit.Temperature, "the substitute's profile does not share the target's values")
+	assert.Equal(t, sub, SubstituteProfile(target, VendorOpenAI, sub, VendorAnthropic), "another vendor keeps its own parameters")
+}
+
+// TestDepsAndReferenceSources checks the injected dependencies (seeded
+// streams named by labels) and where a reference's credentials come from:
+// its sealed key, or the first enabled key and the origin of its channel,
+// never a disabled channel.
+func TestDepsAndReferenceSources(t *testing.T) {
+	d := Deps{Seed: 7}
+	assert.Equal(t, d.NewRand("registration", "1").Uint64(), d.NewRand("registration", "1").Uint64())
+	assert.NotEqual(t, d.NewRand("ab", "c").Uint64(), d.NewRand("a", "bc").Uint64(), "labels are length-prefixed")
+	assert.NotEqual(t, d.NewRand("x").Uint64(), Deps{Seed: 8}.NewRand("x").Uint64())
+	previous := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	Configure(Deps{})
+	current := CurrentDeps()
+	require.NotNil(t, current.Now)
+	require.NotNil(t, current.NewExecutor)
+	var message *common.Message
+	_, err := current.NewExecutor(&model.FpReference{})
+	require.ErrorAs(t, err, &message, "the package never builds an HTTP client of its own")
+	assert.Equal(t, "The fingerprint HTTP client is not configured", message.Key)
+
+	useTestDatabase(t)
+	sealed, err := Seal([]byte(testAPIKey))
+	require.NoError(t, err)
+	row := &model.FpReference{Id: 3, ModelKey: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKeyEnc: sealed}
+	cfg, err := ReferenceDirectConfig(row)
+	require.NoError(t, err)
+	assert.Equal(t, DirectConfig{SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, APIKey: testAPIKey}, cfg)
+	executor, err := NewReferenceExecutor(row, http.DefaultClient)
+	require.NoError(t, err)
+	assert.IsType(t, &DirectExecutor{}, executor)
+
+	base := "https://openrouter.ai/api"
+	channel := &model.Channel{Id: 5, Type: constant.ChannelTypeOpenRouter, Name: "router", Key: "disabled-key-1\nsk-or-123456789", Status: common.ChannelStatusEnabled, BaseURL: &base}
+	channel.ChannelInfo.IsMultiKey = true
+	channel.ChannelInfo.MultiKeyStatusList = map[int]int{0: common.ChannelStatusManuallyDisabled}
+	require.NoError(t, model.DB.Create(channel).Error)
+	viaChannel := &model.FpReference{Id: 4, ModelKey: "vendor-x/model-y", SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, ChannelId: 5, ProviderOnly: `["anthropic"]`}
+	cfg, err = ReferenceDirectConfig(viaChannel)
+	require.NoError(t, err)
+	assert.Equal(t, DirectConfig{SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, BaseURL: "https://openrouter.ai", APIKey: "sk-or-123456789", ProviderOnly: []string{"anthropic"}}, cfg)
+
+	failures := []struct {
+		ref *model.FpReference
+		key string
+	}{
+		{&model.FpReference{Id: 6, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI}, "Reference {{id}} has no API key"},
+		{&model.FpReference{Id: 7, SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, APIKeyEnc: sealed, ProviderOnly: "[anthropic"}, "The provider list of reference {{id}} is not valid JSON"},
+		{&model.FpReference{Id: 8, SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, ChannelId: 99, ProviderOnly: `["anthropic"]`}, "Reference channel {{id}} was not found"},
+		{&model.FpReference{Id: 9, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "https://api.openai.com.evil.example", APIKeyEnc: sealed}, "Base URL host must be {{host}} for this source"},
+	}
+	for _, c := range failures {
+		_, err := ReferenceDirectConfig(c.ref)
+		require.ErrorAs(t, err, &message, c.key)
+		assert.Equal(t, c.key, message.Key)
+	}
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 5).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	_, err = ReferenceDirectConfig(viaChannel)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Reference channel {{id}} is disabled", message.Key)
+}
+
+// fakeMintBody is a Responses answer with an encrypted reasoning item and a
+// tool call: the signature probe of the L0 self-check.
+const fakeMintBody = `{"status":"completed","output":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAAABfake"},` +
+	`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_time","arguments":"{\"city\":\"Tokyo\"}"}],"input_transformations":[]}`
+
+var (
+	fakeListEntries  = regexp.MustCompile(`List (\d+) entries`)
+	fakeWritePrompts = regexp.MustCompile(`Write (\d+) new prompts`)
+)
+
+// fakeSource is a reference source that answers the registration probes
+// deterministically. KBF values come from a hash of the subject; the
+// discriminator gives another value for two thirds of the subjects and the
+// target's stable value where the target listed another one; the
+// target answers a fixed eleventh of the subjects unstably during
+// selection and, after selection, gives another value on a fixed 1-in-25
+// of its (subject, ask) pairs, so its self-agreement is high but not
+// perfect. FC answers follow a fixed cycle per prompt. L1 counts are the
+// runes of the text plus 3 on both sources (one tokenizer family).
+type fakeSource struct {
+	disc bool
+	// rejectEffort makes the source answer 400 to that reasoning effort.
+	rejectEffort string
+	// failAfter > 0 answers 401 to every request after that many.
+	failAfter atomic.Int64
+	// panicOn makes a request whose text starts with it panic.
+	panicOn string
+	// fcAnswer, when set, is the answer to every FC question.
+	fcAnswer string
+	// err is returned by every request when set.
+	err   error
+	calls atomic.Int64
+
+	mu        sync.Mutex
+	asks      map[string]int
+	generated int
+	cacheRuns int
+	// generationLeft and answerLeft are the longest time left before the
+	// deadline of a generation request and of any other request.
+	generationLeft, answerLeft time.Duration
+}
+
+// fakeHash is a stable hash of the parts.
+func fakeHash(parts ...string) uint64 {
+	h := fnv.New64a()
+	for _, p := range parts {
+		_, _ = io.WriteString(h, p+"\x00")
+	}
+	return h.Sum64()
+}
+
+// fakeKBFValue is the target's stable answer for subject in domain d.
+func fakeKBFValue(d probe.KBFDomain, subject string) float64 {
+	h := fakeHash(d.ID, subject)
+	if d.ID == "chromosome_2n" {
+		return float64(10 + 2*(h%700))
+	}
+	return float64(50 + h%900)
+}
+
+// fakeOffset is a difference outside the match rule of d.
+func fakeOffset(d probe.KBFDomain) float64 {
+	if d.Rule.Kind == probe.MatchAbs {
+		return 7
+	}
+	return 2
+}
+
+// fakeGeneratedValue is the value the target lists when it generates
+// subject: its stable answer, except for a thirteenth of the subjects whose
+// listed value it does not repeat when asked.
+func fakeGeneratedValue(d probe.KBFDomain, subject string) float64 {
+	if fakeHash(subject)%13 == 0 {
+		return fakeKBFValue(d, subject) + 3*fakeOffset(d)
+	}
+	return fakeKBFValue(d, subject)
+}
+
+// fakeUsage is a usage report without reasoning tokens.
+func fakeUsage(input, output int) ProbeUsage {
+	reasoning := 0
+	return ProbeUsage{Input: &input, Output: &output, Reasoning: &reasoning}
+}
+
+// refuse returns the failure the source is set up to answer req with, if
+// any: an authentication error after failAfter requests, a panic, or a
+// rejected reasoning effort.
+func (f *fakeSource) refuse(text string, req ProbeRequest) (ProbeResponse, bool) {
+	if fail := f.failAfter.Load(); f.calls.Add(1) > fail && fail > 0 {
+		return ProbeResponse{Status: 401, Error: &UpstreamError{Status: 401, Code: "invalid_api_key", Message: "bad key"}}, true
+	}
+	if f.panicOn != "" && strings.HasPrefix(text, f.panicOn) {
+		panic("fake upstream parser failure")
+	}
+	if f.rejectEffort != "" && req.Params.ReasoningEffort == f.rejectEffort {
+		return ProbeResponse{Status: 400, Error: &UpstreamError{Status: 400, Code: "unsupported_value", Message: "unsupported reasoning effort"}}, true
+	}
+	return ProbeResponse{}, false
+}
+
+// ask counts the answers given to one question so far, this one included.
+func (f *fakeSource) ask(question string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.asks == nil {
+		f.asks = map[string]int{}
+	}
+	f.asks[question]++
+	return f.asks[question]
+}
+
+// Do answers the probe of each registration step, recognized by its text.
+func (f *fakeSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	text := req.Messages[len(req.Messages)-1].Content
+	if deadline, ok := ctx.Deadline(); ok {
+		left := time.Until(deadline)
+		f.mu.Lock()
+		if fakeListEntries.MatchString(text) || fakeWritePrompts.MatchString(text) {
+			f.generationLeft = max(f.generationLeft, left)
+		} else {
+			f.answerLeft = max(f.answerLeft, left)
+		}
+		f.mu.Unlock()
+	}
+	if f.err != nil {
+		f.calls.Add(1)
+		return ProbeResponse{}, f.err
+	}
+	if resp, refused := f.refuse(text, req); refused {
+		return resp, nil
+	}
+	answer := func(s string) (ProbeResponse, error) {
+		return ProbeResponse{Status: 200, Text: s, FinishReason: FinishStop, Usage: fakeUsage(len(text)/4+5, 10), Envelope: "choices,usage{completion_tokens,prompt_tokens}"}, nil
+	}
+	switch {
+	case req.MaxTokens < 0:
+		return ProbeResponse{Status: 400, Envelope: "error{code,message,type}",
+			Error: &UpstreamError{Status: 400, Type: "invalid_request_error", Code: "integer_below_min_value"}}, nil
+	case req.Protocol == ProtocolOpenAIResponses && len(req.Tools) > 0:
+		return ProbeResponse{Status: 200, Body: []byte(fakeMintBody), FinishReason: FinishToolCalls, Usage: fakeUsage(100, 50)}, nil
+	case strings.HasPrefix(text, "Reference note"):
+		f.mu.Lock()
+		f.cacheRuns++
+		cached := 0
+		if f.cacheRuns%2 == 0 {
+			cached = 1024
+		}
+		f.mu.Unlock()
+		resp, err := answer("ready")
+		resp.Usage.Cached = &cached
+		return resp, err
+	case text == l3NormalPrompt:
+		return answer("ready")
+	case strings.HasPrefix(text, "Name a colour for card") && f.fcAnswer != "":
+		return answer(f.fcAnswer)
+	case strings.HasPrefix(text, "Name a colour for card"):
+		cycle := []string{"Red", "blue", "Red.", "green", " red", "Blue"}
+		if f.disc {
+			cycle = []string{"green", "violet", "green", "red"}
+		}
+		return answer(cycle[(f.ask(text)-1)%len(cycle)])
+	}
+	if m := fakeListEntries.FindStringSubmatch(text); m != nil {
+		count, _ := strconv.Atoi(m[1])
+		for _, d := range probe.KBFDomains {
+			if !strings.Contains(text, d.ValueHint) {
+				continue
+			}
+			var b strings.Builder
+			f.mu.Lock()
+			for range count {
+				f.generated++
+				subject := fmt.Sprintf("Specimen %s %d", d.ID[:4], f.generated)
+				fmt.Fprintf(&b, "%s | %v\n", subject, fakeGeneratedValue(d, subject))
+			}
+			f.mu.Unlock()
+			return answer(b.String())
+		}
+	}
+	if m := fakeWritePrompts.FindStringSubmatch(text); m != nil {
+		count, _ := strconv.Atoi(m[1])
+		var b strings.Builder
+		f.mu.Lock()
+		for range count {
+			f.generated++
+			fmt.Fprintf(&b, "Name a colour for card %d. Output only its name.\n", f.generated)
+		}
+		f.mu.Unlock()
+		return answer(b.String())
+	}
+	for _, d := range probe.KBFDomains {
+		prefix, suffix, _ := strings.Cut(d.Question, probe.KBFSubjectPlaceholder)
+		subject, ok := strings.CutPrefix(text, prefix)
+		if !ok {
+			continue
+		}
+		if subject, ok = strings.CutSuffix(subject, suffix+" Answer with the number only."); !ok {
+			continue
+		}
+		value, offset := fakeKBFValue(d, subject), fakeOffset(d)
+		n := f.ask(text)
+		switch {
+		case f.disc && fakeHash(subject)%13 == 0:
+			// Differs from the listed value, agrees with the stable answer:
+			// only the re-check against the reference value rejects it.
+		case f.disc && fakeHash(subject)%3 != 0:
+			value += offset
+		case !f.disc && n == 2 && fakeHash(subject)%11 == 0:
+			value += 2 * offset
+		case !f.disc && n > 4 && fakeHash(subject, strconv.Itoa(n))%25 == 0:
+			value += 2 * offset
+		}
+		return answer(strconv.FormatFloat(value, 'f', -1, 64))
+	}
+	return answer("?")
+}
+
+// CountInputTokens counts runes plus 3 per message, and the replayed
+// history with 25 more tokens when it holds the reasoning item.
+func (f *fakeSource) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
+	text := req.Messages[len(req.Messages)-1].Content
+	if resp, refused := f.refuse(text, req); refused {
+		return 0, resp.Error
+	}
+	n := 0
+	for _, m := range req.Messages {
+		n += len([]rune(m.Content)) + 3
+	}
+	if len(req.RawHistory) > 0 {
+		n += 10
+		if bytes.Contains(req.RawHistory, []byte(`"type":"reasoning"`)) {
+			n += 25
+		}
+	}
+	return n, nil
+}
+
+// billingSource passes requests to a fake source and adds what each answer
+// costs at its reference's prices to the shared bill, then calls check.
+type billingSource struct {
+	*fakeSource
+	ref   *model.FpReference
+	bill  *billing
+	check func()
+}
+
+// billing is the money the fake sources billed.
+type billing struct {
+	mu  sync.Mutex
+	usd float64
+}
+
+func (b billingSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	resp, err := b.fakeSource.Do(ctx, req)
+	if resp.Usage.Input != nil && resp.Usage.Output != nil {
+		b.bill.mu.Lock()
+		b.bill.usd += tokenCostUSD(b.ref, int64(*resp.Usage.Input), int64(*resp.Usage.Output))
+		b.bill.mu.Unlock()
+	}
+	b.check()
+	return resp, err
+}
+
+// registrationFixture is a target and a discriminator reference (both
+// official, one vendor), their fake sources, small method settings and the
+// injected dependencies.
+type registrationFixture struct {
+	target, disc *model.FpReference
+	sources      map[string]*fakeSource
+	settings     operation_setting.FingerprintSetting
+	options      RegistrationOptions
+}
+
+func newRegistrationFixture(t *testing.T) *registrationFixture {
+	t.Helper()
+	useTestDatabase(t)
+	delays := registrationRetryDelays
+	registrationRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	previous := configuredDeps.Load()
+	t.Cleanup(func() {
+		registrationRetryDelays = delays
+		configuredDeps.Store(previous)
+	})
+
+	f := &registrationFixture{
+		sources: map[string]*fakeSource{"model-a": {}, "model-b": {disc: true, rejectEffort: "low"}},
+		options: RegistrationOptions{KBFDomains: []string{"chromosome_2n", "building_height_m"}},
+	}
+	Configure(Deps{Seed: 11, NewExecutor: func(ref *model.FpReference) (ProbeExecutor, error) { return f.sources[ref.ModelKey], nil }})
+
+	profile := func(reasoning bool) string {
+		text, err := common.Marshal(DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, reasoning))
+		require.NoError(t, err)
+		return string(text)
+	}
+	f.disc = &model.FpReference{ModelKey: "model-b", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Role: model.FpReferenceRoleDiscriminator,
+		ParamsProfile: profile(false), PriceInputPerM: 0.1, PriceOutputPerM: 0.4, Enabled: true}
+	require.NoError(t, model.SaveFpReference(f.disc))
+	f.target = &model.FpReference{ModelKey: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Role: model.FpReferenceRoleReference,
+		ParamsProfile: profile(true), PriceInputPerM: 1.25, PriceOutputPerM: 10, Enabled: true}
+	require.NoError(t, f.target.SetDiscriminatorIDs([]int64{f.disc.Id}))
+	require.NoError(t, model.SaveFpReference(f.target))
+
+	f.settings = *operation_setting.GetFingerprintSetting()
+	s := &f.settings
+	s.KBFBatchSize, s.KBFTargetItems, s.KBFGenerationPerRequest, s.KBFMaxGenerationRounds = 30, 60, 30, 4
+	s.FCQuestionsPerBatch, s.FCReferenceSamples, s.FCHoldoutSamples, s.FCSubstituteSamples = 8, 20, 20, 20
+	// 18 derivation answers are three turns of the fake's six-answer cycle,
+	// so the reference answers start the cycle again.
+	s.FCDerivationSamples = 18
+	s.HonestControlRuns, s.SubstitutionControlRuns = 200, 100
+	// One request at a time keeps the fake's per-question answers in a
+	// fixed order, so the run is reproducible.
+	s.RegistrationConcurrency, s.RequestTimeoutSeconds = 1, 10
+	_, err := ActivateMethod(CurrentMethodDefinition(s), CurrentDeps().Now().Unix())
+	require.NoError(t, err)
+	return f
+}
+
+// startRun plans the registration with opts, confirms it and inserts the run.
+func (f *registrationFixture) startRun(t *testing.T, opts RegistrationOptions) (RegistrationPlan, *model.FpRun) {
+	t.Helper()
+	plan, err := PlanRegistration(f.target, []*model.FpReference{f.disc}, opts, &f.settings)
+	require.NoError(t, err)
+	run, err := NewRegistrationRun(f.target, plan)
+	require.NoError(t, err)
+	require.NoError(t, model.CreateFpRun(run))
+	return plan, run
+}
+
+// TestRegistrationEndToEnd registers a baseline against fake reference
+// sources and checks what a registration promises: a run that fails midway
+// resumes without repeating committed steps, the baseline becomes active
+// with the measured L1, KBF, FC, L3 and L0 data and no secret probe text,
+// the batches are sealed and match their Merkle roots, and the calibration
+// report meets the honest false-positive bound and detects the substitute.
+func TestRegistrationEndToEnd(t *testing.T) {
+	f := newRegistrationFixture(t)
+	plan, run := f.startRun(t, f.options)
+	again, err := PlanRegistration(f.target, []*model.FpReference{f.disc}, f.options, &f.settings)
+	require.NoError(t, err)
+	assert.Equal(t, plan.Hash, again.Hash, "a plan is reproducible")
+	assert.Len(t, plan.Hash, 64)
+	assert.Equal(t, "v1", plan.MethodVersion)
+	assert.Equal(t, []int64{f.disc.Id}, plan.DiscriminatorIDs)
+	assert.Equal(t, RegistrationOptions{Layers: []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}, KBFDomains: f.options.KBFDomains,
+		KBFTargetItems: 60, FCQuestions: 8, MaxUSD: f.settings.RegistrationMaxUSD}, plan.Options)
+	var stepNames []string
+	for _, s := range plan.Steps {
+		stepNames = append(stepNames, s.Name)
+	}
+	assert.Equal(t, []string{"l1", "kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution",
+		"fc_generation", "fc_derivation", "fc_reference", "fc_holdout", "fc_substitution", "l3", "l0", "calibration"}, stepNames)
+	assert.Positive(t, plan.Requests)
+	assert.Positive(t, plan.CostUSD)
+	assert.True(t, plan.Activates, "a registration with L1, KBF and FC activates its baseline")
+
+	// Every answer is billed at the references' prices; at any moment the
+	// run row records at least what was billed, so a resumed run (after a
+	// crash, too) never spends past the confirmed cap.
+	bill := &billing{}
+	checks := 0
+	Configure(Deps{Seed: 11, NewExecutor: func(ref *model.FpReference) (ProbeExecutor, error) {
+		return billingSource{fakeSource: f.sources[ref.ModelKey], ref: ref, bill: bill, check: func() {
+			if checks++; checks%25 != 0 {
+				return
+			}
+			row, err := model.GetFpRun(run.Id)
+			require.NoError(t, err)
+			bill.mu.Lock()
+			defer bill.mu.Unlock()
+			assert.GreaterOrEqual(t, row.CostEstimate+1e-12, bill.usd, "the run row covers what was billed")
+		}}, nil
+	}})
+
+	// The target stops answering at the first KBF generation request, right
+	// after its L1 counts: the discriminator has not yet met the target's
+	// parameters, and the resumed run must still find out that it rejects
+	// them.
+	f.sources["model-a"].failAfter.Store(37)
+	err = RunRegistration(context.Background(), run.Id, nil)
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+	failed, err := model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	var progress RegistrationProgress
+	require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &progress))
+	assert.Equal(t, []string{"l1_target", "l1_disc_" + strconv.FormatInt(f.disc.Id, 10)}, progress.Completed)
+	bill.mu.Lock()
+	assert.InDelta(t, bill.usd, failed.CostEstimate, 1e-12, "a failed run records exactly what it spent")
+	bill.mu.Unlock()
+
+	// It stops again during the first KBF stability step.
+	f.sources["model-a"].failAfter.Store(150)
+	err = RunRegistration(context.Background(), run.Id, nil)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+	failed, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusFailed, failed.Status)
+	assert.Contains(t, failed.Error, "HTTP 401")
+	baseline, err := model.GetFpBaseline(failed.BaselineId)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusFailed, baseline.Status, "a baseline that is not finished never counts")
+	require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &progress))
+	assert.Equal(t, []string{"l1_target", "l1_disc_" + strconv.FormatInt(f.disc.Id, 10), "kbf_r01_generate", "kbf_r01_discriminate"}, progress.Completed)
+
+	f.sources["model-a"].failAfter.Store(0)
+	var reports [][2]int
+	require.NoError(t, RunRegistration(context.Background(), run.Id, func(done, total int) { reports = append(reports, [2]int{done, total}) }))
+	Configure(Deps{Seed: 11, NewExecutor: func(ref *model.FpReference) (ProbeExecutor, error) { return f.sources[ref.ModelKey], nil }})
+	done, err := model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
+	bill.mu.Lock()
+	assert.InDelta(t, bill.usd, done.CostEstimate, 1e-12, "a finished run records exactly what it spent")
+	bill.mu.Unlock()
+	assert.Empty(t, done.Error)
+	require.NotEmpty(t, reports)
+	last := reports[len(reports)-1]
+	assert.Equal(t, last[0], last[1], "progress reaches 100 percent only at the end")
+	for _, r := range reports[:len(reports)-1] {
+		assert.Less(t, r[0], r[1])
+	}
+	assert.Positive(t, done.CostEstimate)
+	assert.LessOrEqual(t, done.CostEstimate, plan.MaxUSD)
+	assert.True(t, strings.HasPrefix(string(done.LayerResults), "fpenc:v1:"), "the working state holds probe text and is sealed")
+	l1Rows, err := model.ListFpProbeResults(run.Id, LayerL1, "")
+	require.NoError(t, err)
+	assert.Len(t, l1Rows, 2*12*3, "the resumed run did not repeat committed steps")
+	require.NoError(t, RunRegistration(context.Background(), run.Id, nil), "a succeeded run is left alone")
+	// Every request ran under a context deadline: the generation timeout
+	// (300 s) for generation, the request timeout (10 s) for the others.
+	target := f.sources["model-a"]
+	assert.InDelta(t, 300, target.generationLeft.Seconds(), 5)
+	assert.InDelta(t, 10, target.answerLeft.Seconds(), 5)
+	assert.LessOrEqual(t, target.answerLeft, 10*time.Second)
+
+	baseline, err = model.GetFpBaseline(done.BaselineId)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusActive, baseline.Status)
+	assert.Equal(t, "v1", baseline.MethodVersion)
+	assert.Positive(t, baseline.SampleCount)
+	assert.Positive(t, baseline.CapturedAt)
+	for _, secret := range []string{"Specimen", "colour for card"} {
+		assert.NotContains(t, string(baseline.Data), secret, "probe texts stay in the sealed batches")
+		assert.NotContains(t, string(baseline.Calibration), secret)
+		assert.NotContains(t, done.Progress, secret)
+	}
+
+	var data BaselineData
+	require.NoError(t, common.UnmarshalJsonStr(string(baseline.Data), &data))
+	assert.Equal(t, [4]string{"model-a", SourceTypeOfficial, VendorOpenAI, string(ProtocolOpenAIChat)}, [4]string{data.ModelKey, data.SourceType, data.Vendor, string(data.Protocol)})
+	wantVector := judge.L1Vector{}
+	for _, s := range probe.L1Strings {
+		wantVector[s.ID] = len([]rune(s.Text)) + 3
+	}
+	require.NotNil(t, data.L1)
+	assert.Equal(t, BaselineL1{Method: "count_endpoint", Family: VendorOpenAI, Vector: wantVector}, *data.L1)
+
+	require.NotNil(t, data.KBF)
+	kbf := data.KBF
+	assert.Equal(t, 60, kbf.Items)
+	assert.Len(t, kbf.BatchIDs, 2)
+	assert.Equal(t, "target", kbf.Stopped)
+	assert.Equal(t, 60, kbf.NSelf)
+	assert.Equal(t, judge.KBFP0(kbf.KSelf, kbf.NSelf, judge.DefaultThresholds()), kbf.P0)
+	assert.Equal(t, 4*60, kbf.R0Answers, "r0 is measured on every fresh answer")
+	assert.Less(t, kbf.R0, 0.1)
+	assert.Positive(t, kbf.RejectedDiscrimination)
+	assert.Positive(t, kbf.RejectedStability)
+	assert.Positive(t, kbf.RejectedRecheck, "a discriminator agreeing with the stable reference value rejects the item")
+	assert.Equal(t, 60, kbf.Domains["chromosome_2n"]+kbf.Domains["building_height_m"])
+
+	require.NotNil(t, data.FC)
+	assert.Equal(t, 8, data.FC.Questions)
+	assert.Len(t, data.FC.BatchIDs, 1)
+	for id, counts := range data.FC.Counts {
+		sum := 0
+		for _, n := range counts {
+			sum += n
+		}
+		assert.Equal(t, 20, sum, "question %s: the derivation answers are not counted", id)
+		assert.Equal(t, []int{10, 7, 3, 0}, counts, "red, blue, green, other")
+	}
+	assert.Equal(t, 18, data.FC.DerivationSamples)
+	derivationRows, err := model.ListFpProbeResults(run.Id, LayerFC, sourceFCDerivation)
+	require.NoError(t, err)
+	assert.Len(t, derivationRows, 8*18)
+
+	require.NotNil(t, data.L3)
+	assert.Equal(t, 200, data.L3.Normal.Status)
+	assert.Equal(t, [3]any{400, "invalid_request_error", "integer_below_min_value"}, [3]any{data.L3.Error.Status, data.L3.Error.ErrorType, data.L3.Error.ErrorCode})
+	assert.Equal(t, [2]int{0, 1024}, [2]int{data.L3.Cache.FirstCached, data.L3.Cache.SecondCached})
+	require.NotNil(t, data.L0)
+	assert.Equal(t, BaselineL0{Ran: true, Verdict: string(probe.L0Verified), Reason: "token_delta_positive_no_down_probe", Effort: "low", Attempts: 1,
+		TokensWithBlock: data.L0.TokensWithoutBlock + 25, TokensWithoutBlock: data.L0.TokensWithoutBlock}, *data.L0)
+
+	require.Len(t, data.Discriminators, 1)
+	disc := data.Discriminators[0]
+	assert.True(t, disc.OwnProfile, "the discriminator rejected the target's effort and answered with its own profile")
+	assert.Equal(t, [2]any{1.0, 2 * 60}, [2]any{disc.G1, disc.G1Answers}, "the substitute disagrees with every accepted item in both passes")
+	assert.Equal(t, wantVector, disc.L1.Vector)
+
+	// Batches: sealed, matching their roots, reference answers equal to the
+	// target's stable answers.
+	batches, total, err := model.ListFpProbeBatches(model.FpProbeBatchFilter{BaselineID: baseline.Id}, 0, 0)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, total)
+	var batchIDs []string
+	require.NoError(t, common.UnmarshalJsonStr(string(done.BatchIds), &batchIDs))
+	firstBank := map[string]bool{}
+	for _, b := range batches {
+		assert.Contains(t, batchIDs, b.BatchId)
+		stored, err := model.GetFpProbeBatchByBatchID(b.BatchId)
+		require.NoError(t, err)
+		assert.True(t, stored.ContentEncrypted)
+		assert.Equal(t, model.FpBatchStatusDraft, stored.Status)
+		content, err := OpenBatch(stored)
+		require.NoError(t, err)
+		require.NoError(t, VerifyBatchRoot(content, stored.MerkleRoot))
+		assert.Equal(t, "v1", content.MethodVersion)
+		if content.Layer != LayerKBF {
+			questions, err := content.FCQuestions()
+			require.NoError(t, err)
+			assert.Len(t, questions, 8)
+			// Derived from the 18 derivation answers (red 9, blue 6, green
+			// 3): every category reaches 1/10 of them and is a column.
+			assert.Equal(t, []string{"red", "blue", "green"}, questions[0].Categories)
+			assert.Equal(t, 3, questions[0].Separate)
+			continue
+		}
+		items, err := content.KBFItems()
+		require.NoError(t, err)
+		assert.Len(t, items, 30)
+		for _, item := range items {
+			assert.Equal(t, fakeKBFValue(mustDomain(t, item.Domain), item.Subject), item.Ref, item.Subject)
+			firstBank[item.Domain+"|"+item.Subject] = true
+		}
+	}
+
+	var report CalibrationReport
+	require.NoError(t, common.UnmarshalJsonStr(string(baseline.Calibration), &report))
+	assert.Equal(t, "v1", report.MethodVersion)
+	assert.Equal(t, baseline.Id, report.BaselineID)
+	assert.Equal(t, "run:"+strconv.FormatInt(run.Id, 10), report.Scope)
+	assert.Equal(t, CalibrationPools{KBFItems: 60, KBFBatches: 2, KBFHonestAnswers: 4 * 60, FCQuestions: 8, FCBatches: 1, FCHonestAnswers: 8 * 20, Substitutes: 1, L1Strings: 12}, report.Pools)
+	assert.Equal(t, kbf.R0, report.R0)
+	assert.Equal(t, 200, report.Honest.Runs)
+	// Honest simulated audits have two valid layers (KBF and FC) and pass;
+	// the combined false-positive rate meets the phase-1 bound of 1.5 α.
+	assert.GreaterOrEqual(t, report.Honest.PassRate, 0.95, "%+v", report.Honest.Results)
+	assert.Equal(t, 200, report.Honest.Layers[judge.LayerFC].Valid, "every honest audit tests the FC layer")
+	assert.Equal(t, 200, report.Honest.Layers[judge.LayerKBF].Valid)
+	assert.InEpsilon(t, 1, report.Honest.PassRate+report.Honest.InconclusiveRate+report.Honest.Rate, referenceTolerance)
+	assert.LessOrEqual(t, report.Honest.Rate, 1.5*0.01, "phase-1 acceptance: honest false-positive rate at most 1.5 α")
+	assert.Equal(t, CalibrationAcceptance{MaxFPR: 1.5 * 0.01, FPR: report.Honest.Rate, HonestFPROK: true,
+		FPRUpper95: stats.ClopperPearsonUpper(report.Honest.Rejections, 200, 0.95), Upper95OK: report.Acceptance.FPRUpper95 <= 1.5*0.01}, report.Acceptance)
+	assert.NotContains(t, report.Notes, "fc_layer_mostly_untested")
+	assert.Equal(t, [2]int{200 * 8, 0}, [2]int{report.Honest.FCQuestionsDrawn, report.Honest.FCWithReplacement},
+		"20 holdout answers per question give every simulated audit 10 answers without replacement")
+	require.Len(t, report.Substitution, 1)
+	assert.Equal(t, 1.0, report.Substitution[0].Rate, "every simulated substitution is rejected")
+	assert.Equal(t, map[string]float64{"model-b": 1}, report.Distinguish)
+	require.Len(t, report.Mix, 5)
+	assert.GreaterOrEqual(t, report.Mix[4].Rate, 0.9, "half of the requests substituted")
+	assert.Less(t, report.Mix[0].Rate, report.Mix[4].Rate)
+	require.Len(t, report.MixSticky, 5)
+	for i, m := range report.Mix {
+		require.NotNil(t, m.Mix, "ε̂ is evaluated in every mix scenario")
+		assert.Positive(t, m.Mix.Valid)
+		assert.Equal(t, [2]float64{1, kbf.R0}, [2]float64{m.Mix.G1, m.Mix.R0})
+		assert.InDelta(t, m.Epsilon, m.Mix.EpsMean, 0.05, "ε̂ follows ε (bias %v)", m.Mix.Bias)
+		sticky := report.MixSticky[i]
+		assert.Equal(t, [3]any{"mix_sticky", m.Epsilon, 10}, [3]any{sticky.Scenario, sticky.Epsilon, sticky.StickyRun})
+		require.NotNil(t, sticky.Mix, "the interval coverage under sticky routing is reported")
+		assert.Positive(t, sticky.Mix.Valid)
+	}
+	evals, err := model.ListFpEvalResults(baseline.Id)
+	require.NoError(t, err)
+	var scenarios []string
+	for _, e := range evals {
+		scenarios = append(scenarios, e.Scenario)
+	}
+	discID := strconv.FormatInt(f.disc.Id, 10)
+	var wantScenarios []string
+	for _, kind := range []string{"mix", "mix_sticky"} {
+		for _, eps := range []string{"0.05", "0.1", "0.2", "0.3", "0.5"} {
+			wantScenarios = append(wantScenarios, kind+":"+discID+":"+eps)
+		}
+	}
+	assert.Equal(t, append([]string{"honest", "substitution:" + discID}, wantScenarios...), scenarios)
+	assert.Equal(t, 200, evals[0].N)
+
+	// A registration without KBF and FC cannot back an audit: it succeeds
+	// with a partial baseline and the complete baseline stays active.
+	partialOptions := f.options
+	partialOptions.Layers = []string{LayerL1, LayerL3}
+	partialPlan, partialRun := f.startRun(t, partialOptions)
+	assert.False(t, partialPlan.Activates)
+	require.NoError(t, RunRegistration(context.Background(), partialRun.Id, nil))
+	partialRun, err = model.GetFpRun(partialRun.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, partialRun.Status)
+	partial, err := model.GetFpBaseline(partialRun.BaselineId)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusPartial, partial.Status)
+	active, err := model.GetActiveFpBaseline("model-a", SourceTypeOfficial)
+	require.NoError(t, err)
+	require.NotNil(t, active)
+	assert.Equal(t, baseline.Id, active.Id, "a partial registration supersedes nothing")
+
+	// The model is registered again. The target repeats its generated lists
+	// (a model asked the same question may) and gives one FC answer only.
+	// No item of the earlier bank comes back in the new secret batches, and
+	// with FC untestable no honest audit can pass, so the new baseline stays
+	// partial and the complete one stays active.
+	target.mu.Lock()
+	target.generated = 0
+	target.mu.Unlock()
+	target.fcAnswer = "Red"
+	f.settings.KBFMaxGenerationRounds = 12
+	repeatOptions := f.options
+	repeatOptions.KBFTargetItems = 30
+	repeatPlan, repeatRun := f.startRun(t, repeatOptions)
+	assert.True(t, repeatPlan.Activates)
+	require.NoError(t, RunRegistration(context.Background(), repeatRun.Id, nil))
+	repeatRun, err = model.GetFpRun(repeatRun.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, repeatRun.Status)
+	repeat, err := model.GetFpBaseline(repeatRun.BaselineId)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusPartial, repeat.Status)
+	var repeatReport CalibrationReport
+	require.NoError(t, common.UnmarshalJsonStr(string(repeat.Calibration), &repeatReport))
+	assert.Zero(t, repeatReport.Honest.PassRate)
+	assert.Contains(t, repeatReport.Notes, "not_activated_honest_audits_never_pass")
+	var repeatData BaselineData
+	require.NoError(t, common.UnmarshalJsonStr(string(repeat.Data), &repeatData))
+	require.NotNil(t, repeatData.KBF)
+	assert.Positive(t, repeatData.KBF.KnownSkipped, "the repeated entries were recognized")
+	repeatBatches, _, err := model.ListFpProbeBatches(model.FpProbeBatchFilter{BaselineID: repeat.Id, Layer: LayerKBF}, 0, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, repeatBatches)
+	for _, b := range repeatBatches {
+		stored, err := model.GetFpProbeBatchByBatchID(b.BatchId)
+		require.NoError(t, err)
+		content, err := OpenBatch(stored)
+		require.NoError(t, err)
+		items, err := content.KBFItems()
+		require.NoError(t, err)
+		for _, item := range items {
+			assert.False(t, firstBank[item.Domain+"|"+item.Subject], "item %s of the earlier bank came back", item.Subject)
+		}
+	}
+	active, err = model.GetActiveFpBaseline("model-a", SourceTypeOfficial)
+	require.NoError(t, err)
+	require.NotNil(t, active)
+	assert.Equal(t, baseline.Id, active.Id)
+}
+
+// TestRegistrationRefusals checks that a registration refuses to run what
+// was not confirmed (a reference changed after the plan), stops at the
+// confirmed budget, and that a panic while sending fails the run instead of
+// the process; and that no reference a pending registration uses, target
+// or discriminator, can be deleted.
+func TestRegistrationRefusals(t *testing.T) {
+	f := newRegistrationFixture(t)
+	var message *common.Message
+
+	_, changed := f.startRun(t, f.options)
+	for _, id := range []int64{f.target.Id, f.disc.Id} {
+		assert.ErrorIs(t, model.DeleteFpReference(id), model.ErrFpReferenceInUse, "reference %d", id)
+	}
+	f.target.PriceOutputPerM = 12
+	require.NoError(t, model.SaveFpReference(f.target))
+	err := RunRegistration(context.Background(), changed.Id, nil)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "The estimate has changed, please review it again", message.Key)
+	got, err := model.GetFpRun(changed.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusFailed, got.Status)
+	assert.Zero(t, f.sources["model-a"].calls.Load(), "nothing is sent for an unconfirmed plan")
+
+	poor := f.options
+	poor.MaxUSD = 0.05
+	_, budget := f.startRun(t, poor)
+	err = RunRegistration(context.Background(), budget.Id, nil)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "The registration budget of {{max}} USD is exhausted", message.Key)
+	got, err = model.GetFpRun(budget.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusFailed, got.Status)
+	assert.LessOrEqual(t, got.CostEstimate, 0.05)
+
+	f.sources["model-a"].panicOn = "I am collecting short"
+	fcOnly := f.options
+	fcOnly.Layers = []string{LayerFC}
+	_, panicked := f.startRun(t, fcOnly)
+	err = RunRegistration(context.Background(), panicked.Id, nil)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "The registration stopped because of an internal error", message.Key)
+	got, err = model.GetFpRun(panicked.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusFailed, got.Status)
+
+	// A request the executor refuses itself, here a model name holding the
+	// key (redacted on the way out), stops the run at once: no retry.
+	srv, _ := upstreamStub(t, 200, "application/json", nil, fixtureOpenAIChat)
+	_, refusal := stubExecutor(t, SourceTypeOfficial, VendorOpenAI, srv).Do(context.Background(),
+		ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model " + testAPIKey, Messages: []ProbeMessage{{Role: RoleUser, Content: "Hi"}}})
+	require.Error(t, refusal)
+	source := f.sources["model-a"]
+	source.panicOn, source.err = "", refusal
+	_, refused := f.startRun(t, fcOnly)
+	before := source.calls.Load()
+	err = RunRegistration(context.Background(), refused.Id, nil)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Model name {{model}} is invalid", message.Key)
+	assert.Equal(t, before+1, source.calls.Load(), "a refused request is not retried")
+	got, err = model.GetFpRun(refused.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusFailed, got.Status)
+	assert.NotContains(t, got.Error, testAPIKey)
+
+	// An error text is stored cleaned of invalid UTF-8 and NUL bytes, which
+	// MySQL and PostgreSQL refuse.
+	require.NoError(t, model.UpdateFpRun(refused.Id, map[string]any{"error": "caf\xe9\x00!"}))
+	got, err = model.GetFpRun(refused.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "caf\uFFFD!", got.Error)
+	require.NoError(t, model.DeleteFpReference(f.disc.Id), "no registration is pending or running any more")
+}
+
+// scriptedSource answers request n (from 0) with HTTP status(n, effort),
+// a 4xx carrying code, and records the reasoning effort of every request.
+type scriptedSource struct {
+	status  func(n int, effort string) int
+	code    string
+	efforts []string
+}
+
+func (s *scriptedSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
+	status := s.status(len(s.efforts), req.Params.ReasoningEffort)
+	s.efforts = append(s.efforts, req.Params.ReasoningEffort)
+	if status != http.StatusOK {
+		return ProbeResponse{Status: status, Error: &UpstreamError{Status: status, Code: s.code}}, nil
+	}
+	return ProbeResponse{Status: status, Text: "42", FinishReason: FinishStop, Usage: fakeUsage(10, 2)}, nil
+}
+
+// TestRegistrationCallPolicy checks how a registration request is charged
+// and budgeted and how rejections are handled: the reference's prices are
+// the floor of the charge, a request that does not fit beside the ones in
+// flight waits for them, the spending ceiling is written ahead of the
+// spending, a passing or content-specific rejection never switches a
+// discriminator to its own profile, and a source that keeps rejecting one
+// kind of request stops the run instead of filtering every probe out.
+func TestRegistrationCallPolicy(t *testing.T) {
+	ref := &model.FpReference{Id: 2, ModelKey: "model-b", PriceInputPerM: 10, PriceOutputPerM: 30}
+	million := fakeUsage(1_000_000, 1_000_000)
+	cost := func(v float64) *float64 { return &v }
+	charges := []struct {
+		name string
+		resp ProbeResponse
+		err  error
+		want float64
+	}{
+		{"usage at the reference's prices", ProbeResponse{Status: 200, Usage: million}, nil, 40},
+		{"a router reporting only its fee", ProbeResponse{Status: 200, Usage: million, CostUSD: cost(0)}, nil, 40},
+		{"a provider key billed beside the router", ProbeResponse{Status: 200, Usage: million, CostUSD: cost(2), UpstreamCostUSD: cost(45)}, nil, 47},
+		{"no usage on a 2xx answer", ProbeResponse{Status: 200}, nil, 0.7},
+		{"a dropped connection after the request was written", ProbeResponse{RequestSent: true}, io.EOF, 0.7},
+		{"a request cancelled in flight", ProbeResponse{}, context.Canceled, 0.7},
+		{"a request that never left", ProbeResponse{}, errors.New("dial tcp: connection refused"), 0},
+		{"a rejection", ProbeResponse{Status: 400}, nil, 0},
+	}
+	for _, c := range charges {
+		usd, _, _ := answerCost(ref, c.resp, c.err, 0.7)
+		assert.InDelta(t, c.want, usd, 1e-12, c.name)
+	}
+
+	// The budget: a request that fits once the one in flight settles waits
+	// for it; one that cannot fit even then stops the run.
+	ctx := context.Background()
+	var persisted []float64
+	b := &registrationBudget{maxUSD: 2, persist: func(usd float64) error { persisted = append(persisted, usd); return nil }}
+	require.NoError(t, b.reserve(ctx, 1.2))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, b.reserve(cancelled, 1.2), context.Canceled, "it waited instead of failing")
+	b.settle(1.2, 0.5, 10, 10)
+	require.NoError(t, b.reserve(ctx, 1.2))
+	var message *common.Message
+	require.ErrorAs(t, b.reserve(ctx, 1.6), &message)
+	assert.Equal(t, "The registration budget of {{max}} USD is exhausted", message.Key)
+	assert.Equal(t, []float64{1.2, 2}, persisted, "the ceiling is written before the spending reaches it")
+	assert.Equal(t, 2.0, b.recorded())
+	waiting := &registrationBudget{maxUSD: 2}
+	require.NoError(t, waiting.reserve(ctx, 1.5))
+	result := make(chan error, 1)
+	go func() { result <- waiting.reserve(ctx, 1) }()
+	for blocked := false; !blocked; runtime.Gosched() {
+		waiting.mu.Lock()
+		blocked = waiting.settled != nil
+		waiting.mu.Unlock()
+	}
+	waiting.settle(1.5, 0.2, 0, 0)
+	require.NoError(t, <-result, "the waiting request goes once the other settles")
+	usd, _ := waiting.totals()
+	assert.InDelta(t, 1.2, usd, 1e-12)
+
+	// The rejection policy, on a discriminator that answers with the
+	// target's effort "low" (own effort "none") and on the target itself.
+	type probe struct {
+		variant bool
+		fatal   bool
+	}
+	rejectIf := func(reject bool) int {
+		if reject {
+			return http.StatusBadRequest
+		}
+		return http.StatusOK
+	}
+	cases := []struct {
+		name        string
+		substitutes bool
+		code        string
+		status      func(n int, effort string) int
+		probes      []probe
+		efforts     []string
+		fallback    bool
+	}{
+		{name: "a passing rejection is asked again", substitutes: true, code: "content_policy",
+			status: func(n int, _ string) int { return rejectIf(n == 0) },
+			probes: []probe{{}}, efforts: []string{"low", "low"}},
+		{name: "a refused parameter switches to the own profile", substitutes: true, code: "unsupported_value",
+			status: func(_ int, effort string) int { return rejectIf(effort == "low") },
+			probes: []probe{{}, {}}, efforts: []string{"low", "none", "none"}, fallback: true},
+		{name: "a repeated rejection tries the own profile", substitutes: true,
+			status: func(_ int, effort string) int { return rejectIf(effort == "low") },
+			probes: []probe{{}}, efforts: []string{"low", "low", "none"}, fallback: true},
+		{name: "probes rejected with both profiles are invalid until a third stops the run", substitutes: true, code: "content_policy",
+			status: func(int, string) int { return 400 },
+			probes: []probe{{}, {}, {fatal: true}}, efforts: slices.Repeat([]string{"low", "low", "none"}, 3)},
+		{name: "a refused variant effort stops the run although audit answers came back", code: "unsupported_value",
+			status:  func(_ int, effort string) int { return rejectIf(effort == "medium") },
+			probes:  []probe{{}, {variant: true}, {variant: true}, {variant: true, fatal: true}},
+			efforts: []string{"none", "medium", "medium", "medium"}},
+		{name: "a source that stops serving a kind it answered stops the run", code: "content_policy",
+			status: func(n int, _ string) int { return rejectIf(n > 0) },
+			probes: append(slices.Repeat([]probe{{}}, 10), probe{fatal: true}), efforts: slices.Repeat([]string{"none"}, 11)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			exec := &scriptedSource{status: c.status, code: c.code}
+			own := ReferenceProfile{Audit: ParamsProfile{ReasoningEffort: "none"}, Variant: ParamsProfile{ReasoningEffort: "medium"},
+				Limits: OutputLimits{FC: 16, KBF: 16, Lineup: 16, Generation: 16}}
+			answer := own
+			answer.Audit.ReasoningEffort = "low"
+			src := &referenceSource{key: "disc_2", ref: ref, exec: exec, protocol: ProtocolOpenAIChat, own: own, answer: answer,
+				substitutes: c.substitutes, answered: map[string]bool{}, rejections: map[string]int{}}
+			r := &registrationRun{ctx: ctx, run: &model.FpRun{Id: 1}, budget: &registrationBudget{maxUSD: 100},
+				progress: RegistrationProgress{Current: "kbf_r01_discriminate", Settings: RegistrationSettings{Concurrency: 1, RequestTimeoutSeconds: 10, GenerationTimeoutSeconds: 10}}}
+			for i, p := range c.probes {
+				_, err := r.call(ctx, src.newCall("What?", limitKBF, p.variant, false))
+				if !p.fatal {
+					require.NoError(t, err, "probe %d", i)
+					continue
+				}
+				require.ErrorAs(t, err, &message, "probe %d", i)
+				assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+			}
+			assert.Equal(t, c.efforts, exec.efforts)
+			assert.Equal(t, c.fallback, src.fallback)
+		})
+	}
+}
+
+// TestCalibrationHonestControl checks the calibration on a
+// synthetic honest model with a known 3% per-answer disagreement: the
+// simulated honest audits stay within the phase-1 bound (false-positive
+// rate at most 1.5 α), a substitute that disagrees on half of its answers is
+// detected, detection grows with the substitution rate, and the report is
+// reproducible from the seed.
+func TestCalibrationHonestControl(t *testing.T) {
+	s := *operation_setting.GetFingerprintSetting()
+	s.HonestControlRuns, s.SubstitutionControlRuns = 400, 200
+	def := CurrentMethodDefinition(&s)
+	rng := stats.NewSeededRand(2026)
+	answer := func(disagree float64) KBFAnswer { return KBFAnswer{Valid: true, Match: rng.Float64() >= disagree} }
+
+	in := CalibrationInput{Scope: "synthetic", ModelKey: "model-a", Family: "fam-1", Substitutes: []SubstitutePool{{
+		ReferenceID: 2, ModelKey: "model-b", Family: "fam-1", KBF: map[string][]KBFAnswer{}, FC: map[string][]string{},
+	}}}
+	pool := &KBFPool{ItemsPerRequest: 1, Honest: map[string][]KBFAnswer{}}
+	for b := range 3 {
+		var batch []string
+		for i := range 60 {
+			id := fmt.Sprintf("item-%d-%02d", b, i)
+			batch = append(batch, id)
+			if !answer(0.03).Match {
+				pool.KSelf++
+			}
+			pool.NSelf++
+			for range 4 {
+				pool.Honest[id] = append(pool.Honest[id], answer(0.03))
+			}
+			for range 2 {
+				in.Substitutes[0].KBF[id] = append(in.Substitutes[0].KBF[id], answer(0.5))
+			}
+		}
+		pool.Batches = append(pool.Batches, batch)
+	}
+	pool.P0 = judge.KBFP0(pool.KSelf, pool.NSelf, def.Thresholds)
+	in.KBF = pool
+	vector := judge.L1Vector{"s1": 10, "s2": 20, "s3": 30, "s4": 40}
+	in.L1, in.Substitutes[0].L1 = vector, vector
+
+	report, err := Calibrate(in, def, Deps{Seed: 5})
+	require.NoError(t, err)
+	assert.Equal(t, 400, report.Honest.Runs)
+	assert.True(t, report.Acceptance.HonestFPROK)
+	assert.LessOrEqual(t, report.Honest.Rate, 1.5*s.AlphaAudit)
+	assert.Equal(t, 1.0, report.Honest.InconclusiveRate+report.Honest.Rate, "one valid layer never passes")
+	assert.LessOrEqual(t, report.Honest.Layers[judge.LayerKBF].Rate, 1.5*s.AlphaAudit)
+	assert.Equal(t, 400, report.Honest.Layers[judge.LayerKBF].Valid, "every honest audit has a valid KBF layer")
+	assert.Zero(t, report.Honest.HardEvidence, "one tokenizer family gives no L1 evidence")
+	require.Len(t, report.Substitution, 1)
+	assert.GreaterOrEqual(t, report.Substitution[0].Rate, 0.95)
+	require.Len(t, report.Mix, 5)
+	assert.LessOrEqual(t, report.Mix[0].Rate, report.Mix[2].Rate)
+	assert.LessOrEqual(t, report.Mix[2].Rate, report.Mix[4].Rate)
+	assert.Less(t, report.Mix[0].Rate, report.Mix[4].Rate)
+	// The ε̂ interval resamples items and assumes requests are not
+	// sticky-routed: it covers ε when every request is routed on its own,
+	// and the sticky variant (runs of 10 requests on one backend) reports
+	// the coverage it loses when that assumption fails.
+	require.Len(t, report.MixSticky, 5)
+	var independent, sticky float64
+	for i := range report.Mix {
+		require.NotNil(t, report.Mix[i].Mix)
+		require.NotNil(t, report.MixSticky[i].Mix)
+		assert.Equal(t, 10, report.MixSticky[i].StickyRun)
+		independent += report.Mix[i].Mix.Coverage / 5
+		sticky += report.MixSticky[i].Mix.Coverage / 5
+	}
+	assert.GreaterOrEqual(t, independent, 0.9)
+	assert.Less(t, sticky, independent-0.1)
+	assert.Equal(t, CalibrationPools{KBFItems: 180, KBFBatches: 3, KBFHonestAnswers: 720, Substitutes: 1, L1Strings: 4}, report.Pools)
+
+	again, err := Calibrate(in, def, Deps{Seed: 5})
+	require.NoError(t, err)
+	first, err := common.Marshal(report)
+	require.NoError(t, err)
+	secondJSON, err := common.Marshal(again)
+	require.NoError(t, err)
+	assert.Equal(t, string(first), string(secondJSON), "the report is reproducible from the seed")
+
+	// Two discriminators of one model (an official and an OpenRouter source)
+	// keep the lower detection rate in the distinguishability row.
+	twin := in
+	twin.Substitutes = []SubstitutePool{in.Substitutes[0], {ReferenceID: 3, ModelKey: "model-b", Family: "fam-1", L1: vector, KBF: pool.Honest}}
+	small := s
+	small.HonestControlRuns, small.SubstitutionControlRuns = 20, 40
+	twinReport, err := Calibrate(twin, CurrentMethodDefinition(&small), Deps{Seed: 5})
+	require.NoError(t, err)
+	require.Len(t, twinReport.Substitution, 2)
+	assert.Less(t, twinReport.Substitution[1].Rate, twinReport.Substitution[0].Rate)
+	assert.Equal(t, map[string]float64{"model-b": twinReport.Substitution[1].Rate}, twinReport.Distinguish)
+
+	// The FC doubling flag reads the honest FC false-positive rate itself,
+	// and only once enough FC layers were valid that a rate at the limit
+	// would show; with fewer the report says so instead.
+	fc := &FCPool{Categories: map[string][]string{}, Separate: map[string]int{}, Reference: map[string][]int{}, Honest: map[string][]string{}}
+	var questions []string
+	for q := range 8 {
+		id := fmt.Sprintf("question-%d", q)
+		questions = append(questions, id)
+		fc.Categories[id], fc.Separate[id], fc.Reference[id] = []string{"a", "b"}, 2, []int{150, 150, 0}
+		for range 100 {
+			fc.Honest[id] = append(fc.Honest[id], []string{"a", "b"}[rng.IntN(2)])
+		}
+	}
+	fc.Batches = [][]string{questions}
+	for _, runs := range []int{100, 200} {
+		fcOnly := s
+		fcOnly.HonestControlRuns, fcOnly.SubstitutionControlRuns = runs, 1
+		fcReport, err := Calibrate(CalibrationInput{Scope: "fc", ModelKey: "model-a", FC: fc}, CurrentMethodDefinition(&fcOnly), Deps{Seed: 5})
+		require.NoError(t, err)
+		layer := fcReport.Honest.Layers[judge.LayerFC]
+		require.Equal(t, runs, layer.Valid)
+		assert.Equal(t, float64(layer.BelowAlpha)/float64(runs), fcReport.FCFPR)
+		assert.Equal(t, stats.ClopperPearsonUpper(layer.BelowAlpha, runs, 0.95), fcReport.FCFPRUpper95)
+		if runs < 149 {
+			assert.Contains(t, fcReport.Notes, "fc_runs_insufficient")
+			assert.False(t, fcReport.FCReferenceDoublingNeeded)
+			continue
+		}
+		assert.NotContains(t, fcReport.Notes, "fc_runs_insufficient")
+		assert.Equal(t, fcReport.FCFPR > 2*s.AlphaAudit, fcReport.FCReferenceDoublingNeeded)
+	}
+
+	// A simulated audit draws each source's answers to a question without
+	// replacement, as a real audit's fresh requests are: a holdout pool of
+	// exactly AuditSamples answers, split like the reference, is asked in
+	// full by every audit and always fits (p_j = 1, so p_fc = 1), which
+	// draws with replacement would rarely give. Only a pool smaller than
+	// AuditSamples is drawn with replacement, and the report counts it.
+	few := s
+	few.HonestControlRuns, few.SubstitutionControlRuns = 20, 10
+	fewDef := CurrentMethodDefinition(&few)
+	require.Equal(t, 10, fewDef.Suite.FC.AuditSamples)
+	exact := &FCPool{Batches: fc.Batches, Categories: fc.Categories, Separate: fc.Separate, Reference: fc.Reference, Honest: map[string][]string{}}
+	substitute := SubstitutePool{ReferenceID: 3, ModelKey: "model-b", FC: map[string][]string{}}
+	for i, id := range questions {
+		exact.Honest[id] = slices.Concat(slices.Repeat([]string{"a"}, 5), slices.Repeat([]string{"b"}, 5))
+		substitute.FC[id] = slices.Repeat([]string{"a"}, 10)
+		if i == 0 {
+			substitute.FC[id] = []string{"a", "a", "a"}
+		}
+	}
+	exactReport, err := Calibrate(CalibrationInput{Scope: "fc-exact", ModelKey: "model-a", FC: exact, Substitutes: []SubstitutePool{substitute}}, fewDef, Deps{Seed: 5})
+	require.NoError(t, err)
+	honestFC := exactReport.Honest.Layers[judge.LayerFC]
+	assert.Equal(t, 20, honestFC.Valid)
+	assert.Equal(t, 1.0, honestFC.PMin, "every honest audit asks each stored answer once")
+	assert.Equal(t, [2]int{20 * 8, 0}, [2]int{exactReport.Honest.FCQuestionsDrawn, exactReport.Honest.FCWithReplacement})
+	require.Len(t, exactReport.Substitution, 1)
+	assert.Equal(t, [2]int{10 * 8, 10}, [2]int{exactReport.Substitution[0].FCQuestionsDrawn, exactReport.Substitution[0].FCWithReplacement},
+		"the substitute's three answers to one question are drawn with replacement")
+	assert.Contains(t, exactReport.Notes, "fc_drawn_with_replacement:3")
+	assert.NotContains(t, exactReport.Notes, "fc_drawn_with_replacement")
+	short := *exact
+	short.Honest = maps.Clone(exact.Honest)
+	short.Honest[questions[0]] = []string{"a", "b"}
+	shortReport, err := Calibrate(CalibrationInput{Scope: "fc-short", ModelKey: "model-a", FC: &short}, fewDef, Deps{Seed: 5})
+	require.NoError(t, err)
+	assert.Equal(t, 20, shortReport.Honest.FCWithReplacement)
+	assert.Contains(t, shortReport.Notes, "fc_drawn_with_replacement")
+
+	_, err = Calibrate(CalibrationInput{Scope: "empty"}, def, Deps{})
+	assert.Error(t, err, "a calibration needs KBF or FC data")
+	broken := *pool
+	broken.P0 = math.NaN()
+	_, err = Calibrate(CalibrationInput{Scope: "nan", KBF: &broken}, def, Deps{})
+	assert.Error(t, err)
+}
