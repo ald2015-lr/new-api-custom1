@@ -373,9 +373,11 @@ type channelExchange struct {
 // parameter override, the upstream request and the response written in the
 // client format into c's writer. It returns the exchange and a testResult
 // that carries the error, if any. probe is set for a fingerprint channel
-// probe: no request log line, and on a non-200 answer the body is kept in
-// errorBody and the bad-response log line is left out, since its error text
-// could echo probe text. endpointLabel names the endpoint in that log line.
+// probe: no request log line, a streamed chat answer carries the usage chunk
+// the client asked for (as the relay's does), and on a non-200 answer the
+// body is kept in errorBody and the bad-response log line is left out, since
+// its error text could echo probe text. endpointLabel names the endpoint in
+// that log line.
 func exchangeWithChannel(c *gin.Context, channel *model.Channel, relayFormat types.RelayFormat,
 	request dto.Request, endpointLabel string, probe bool) (channelExchange, testResult) {
 	var ex channelExchange
@@ -421,6 +423,12 @@ func exchangeWithChannel(c *gin.Context, channel *model.Channel, relayFormat typ
 	testModel := info.UpstreamModelName
 	// 更新请求中的模型名称
 	request.SetModelName(testModel)
+	if chat, ok := request.(*dto.GeneralOpenAIRequest); ok && probe && relayFormat == types.RelayFormatOpenAI {
+		// A probe's streamed chat answer carries the usage chunk as the
+		// relay's does (relay/compatible_handler.go), unless the client
+		// declined it.
+		info.ShouldIncludeUsage = chat.StreamOptions == nil || chat.StreamOptions.IncludeUsage
+	}
 
 	// InitChannelMeta resolved the API type, the provider plugin one included.
 	apiType := info.ApiType
