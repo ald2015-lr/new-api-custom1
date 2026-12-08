@@ -89,7 +89,8 @@ func (r *registrationRun) stepL3() error {
 	rows := make([]model.FpProbeResult, len(outs))
 	for i, id := range []string{"normal", "invalid", "cache_1", "cache_2"} {
 		rows[i] = r.resultRow(LayerL3, sourceTarget, id, 0, 0, i, outs[i])
-		_, rows[i].Valid = answerText(outs[i])
+		_, invalid := AnswerText(outs[i].resp, outs[i].err)
+		rows[i].Valid = invalid == ""
 	}
 	rows[1].Valid = outs[1].resp.Status >= 400 && outs[1].resp.Status < 500
 	return r.commitStep(stepL3, stepCommit{rows: rows})

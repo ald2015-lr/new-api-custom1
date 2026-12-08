@@ -24,15 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -84,6 +81,9 @@ var openRouterProviders = map[string]string{
 // besides any "x-*-trace-id".
 var keptResponseHeaders = []string{
 	"x-request-id", "request-id", "x-generation-id", "server", "via", "cf-ray", "x-openrouter-error-origin",
+	// new-api's own request id, set on every client response: it finds an
+	// end-to-end probe's consume log row. Admin data, never public.
+	"x-oneapi-request-id",
 }
 
 // DirectConfig is a reference source called directly: a vendor's official
@@ -215,9 +215,10 @@ func ValidateDirectConfig(c DirectConfig) error {
 // safe for concurrent use. It never follows redirects (credential headers
 // must not reach another host); a 3xx response is returned as is.
 type DirectExecutor struct {
-	cfg     DirectConfig
-	baseURL string
-	client  *http.Client
+	cfg      DirectConfig
+	baseURL  string
+	client   *http.Client
+	redactor Redactor
 }
 
 var (
@@ -238,9 +239,10 @@ func NewDirectExecutor(c DirectConfig, client *http.Client) (*DirectExecutor, er
 	scoped.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.ProviderOnly = slices.Clone(c.ProviderOnly)
 	return &DirectExecutor{
-		cfg:     c,
-		baseURL: DefaultBaseURL(c.SourceType, c.Vendor),
-		client:  &scoped,
+		cfg:      c,
+		baseURL:  DefaultBaseURL(c.SourceType, c.Vendor),
+		client:   &scoped,
+		redactor: NewRedactor(c.APIKey),
 	}, nil
 }
 
@@ -274,8 +276,8 @@ func (e *DirectExecutor) Do(ctx context.Context, req ProbeRequest) (ProbeRespons
 	ctx, cancel := withDefaultDeadline(ctx)
 	defer cancel()
 	out, err := e.do(ctx, req)
-	e.redactResponse(&out)
-	return out, e.scrub(err)
+	e.redactor.Response(&out)
+	return out, e.redactor.Error(err)
 }
 
 func (e *DirectExecutor) do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
@@ -301,12 +303,7 @@ func (e *DirectExecutor) do(ctx context.Context, req ProbeRequest) (ProbeRespons
 		endpoint += "/v1/messages"
 	case ProtocolGemini:
 		payload = geminiRequestBody(req, history)
-		endpoint += "/v1beta/models/" + url.PathEscape(strings.TrimPrefix(req.Model, "models/"))
-		if req.Stream {
-			endpoint += ":streamGenerateContent?alt=sse"
-		} else {
-			endpoint += ":generateContent"
-		}
+		endpoint += geminiPath(req.Model, req.Stream)
 	}
 	if openRouter {
 		payload["provider"] = map[string]any{"only": e.cfg.ProviderOnly, "allow_fallbacks": false}
@@ -314,32 +311,23 @@ func (e *DirectExecutor) do(ctx context.Context, req ProbeRequest) (ProbeRespons
 
 	// A request that was written may have been answered and billed even
 	// when the response never arrives (a dropped connection, a deadline, a
-	// cancelled run), so the caller charges it.
-	var written atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				written.Store(true)
-			}
-		},
-	})
-	start := time.Now()
+	// cancelled run), so the caller charges it. TTFT and latency run from
+	// the moment it was written.
+	var trace writeTrace
+	ctx = trace.context(ctx)
+	sending := time.Now()
 	resp, err := e.post(ctx, endpoint, payload, req.Stream)
 	if err != nil {
-		return ProbeResponse{RequestSent: written.Load()}, err
+		return ProbeResponse{RequestSent: trace.written()}, err
 	}
 	defer resp.Body.Close()
-
-	out := ProbeResponse{Status: resp.StatusCode, Headers: keepHeaders(resp.Header), RequestSent: true}
-	success := resp.StatusCode >= 200 && resp.StatusCode < 300
-	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
-	if req.Stream && success && strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
-		err = readStream(resp.Body, req.Protocol, start, &out)
-	} else {
-		err = readBody(resp.Body, req.Protocol, success, &out)
-	}
-	out.Latency = time.Since(start)
-	return out, err
+	return ReadResponse(resp.Body, ResponseMeta{
+		Protocol: req.Protocol,
+		Stream:   req.Stream,
+		Status:   resp.StatusCode,
+		Header:   resp.Header,
+		Start:    trace.start(sending),
+	})
 }
 
 // CountInputTokens counts the input tokens of req's messages, history and
@@ -351,7 +339,7 @@ func (e *DirectExecutor) CountInputTokens(ctx context.Context, req ProbeRequest)
 	ctx, cancel := withDefaultDeadline(ctx)
 	defer cancel()
 	n, err := e.countInputTokens(ctx, req)
-	return n, e.scrub(err)
+	return n, e.redactor.Error(err)
 }
 
 func (e *DirectExecutor) countInputTokens(ctx context.Context, req ProbeRequest) (int, error) {
@@ -387,8 +375,8 @@ func (e *DirectExecutor) countInputTokens(ctx context.Context, req ProbeRequest)
 	body = bytes.TrimSpace(body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		upstreamErr := parseUpstreamError(resp.StatusCode, body)
-		upstreamErr.Message = e.redact(upstreamErr.Message)
-		upstreamErr.Raw = e.redact(upstreamErr.Raw)
+		upstreamErr.Message = e.redactor.String(upstreamErr.Message)
+		upstreamErr.Raw = e.redactor.String(upstreamErr.Raw)
 		return 0, upstreamErr
 	}
 	var counted struct {
@@ -409,44 +397,7 @@ func (e *DirectExecutor) checkRequest(req ProbeRequest) ([]common.RawMessage, er
 		return nil, common.NewMessage("Protocol {{protocol}} is not available for this source",
 			map[string]any{"protocol": string(req.Protocol)})
 	}
-	model := req.Model
-	if req.Protocol == ProtocolGemini {
-		model = strings.TrimPrefix(model, "models/")
-	}
-	invalidModel := model == "" || len(model) > maxModelLen ||
-		strings.ContainsFunc(model, func(r rune) bool { return r <= ' ' || r == 0x7f })
-	if req.Protocol == ProtocolGemini {
-		// The Gemini model name is a URL path segment.
-		invalidModel = invalidModel || strings.ContainsFunc(model, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_')
-		})
-	}
-	if invalidModel {
-		return nil, common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": req.Model})
-	}
-	for _, m := range req.Messages {
-		if m.Role != RoleSystem && m.Role != RoleUser && m.Role != RoleAssistant {
-			return nil, fmt.Errorf("fingerprint: unsupported message role %q", m.Role)
-		}
-	}
-	var history []common.RawMessage
-	if raw := bytes.TrimSpace(req.RawHistory); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
-		if err := common.Unmarshal(raw, &history); err != nil {
-			return nil, fmt.Errorf("fingerprint: RawHistory must be a JSON array: %w", err)
-		}
-	}
-	if len(req.Messages) == 0 && len(history) == 0 {
-		return nil, errors.New("fingerprint: the request has no messages")
-	}
-	if t := req.Params.Temperature; t != nil && (math.IsNaN(*t) || math.IsInf(*t, 0)) {
-		return nil, errors.New("fingerprint: temperature must be a finite number")
-	}
-	for _, tool := range req.Tools {
-		if tool.Name == "" {
-			return nil, errors.New("fingerprint: a tool has no name")
-		}
-	}
-	return history, nil
+	return ValidateProbeRequest(req)
 }
 
 // post sends one JSON request with the source's credentials.
@@ -672,110 +623,6 @@ func upstreamErrorFromObject(raw common.RawMessage) *UpstreamError {
 		upstreamErr.Raw = rawText(detail.Metadata.Raw)
 	}
 	return upstreamErr
-}
-
-// keepHeaders returns the whitelisted response headers.
-func keepHeaders(h http.Header) map[string]string {
-	kept := map[string]string{}
-	for _, name := range slices.Sorted(maps.Keys(h)) {
-		values := h[name]
-		lower := strings.ToLower(name)
-		traceID := strings.HasPrefix(lower, "x-") && strings.HasSuffix(lower, "-trace-id") && len(lower) > len("x--trace-id")
-		if !traceID && !slices.Contains(keptResponseHeaders, lower) {
-			continue
-		}
-		if len(kept) >= maxKeptHeaders {
-			break
-		}
-		kept[lower] = boundText(strings.Join(values, ", "), maxHeaderValueLen)
-	}
-	return kept
-}
-
-// redact replaces the API key in s with "***".
-func (e *DirectExecutor) redact(s string) string {
-	if e.cfg.APIKey == "" || !strings.Contains(s, e.cfg.APIKey) {
-		return s
-	}
-	return strings.ReplaceAll(s, e.cfg.APIKey, "***")
-}
-
-// redactResponse removes the API key from everything a response carries,
-// should the upstream echo it.
-func (e *DirectExecutor) redactResponse(out *ProbeResponse) {
-	key := []byte(e.cfg.APIKey)
-	if len(key) == 0 {
-		return
-	}
-	if bytes.Contains(out.Body, key) {
-		out.Body = bytes.ReplaceAll(out.Body, key, []byte("***"))
-	}
-	out.Text = e.redact(out.Text)
-	for name, value := range out.Headers {
-		out.Headers[name] = e.redact(value)
-	}
-	for i := range out.SSEEvents {
-		out.SSEEvents[i].Data = e.redact(out.SSEEvents[i].Data)
-	}
-	for i := range out.Signatures {
-		out.Signatures[i] = e.redact(out.Signatures[i])
-	}
-	if out.Error != nil {
-		out.Error.Message = e.redact(out.Error.Message)
-		out.Error.Raw = e.redact(out.Error.Raw)
-	}
-}
-
-// redactedError carries an error message with the API key removed. It
-// matches its cause in errors.Is (so context.Canceled and the sentinel
-// errors stay testable) but does not unwrap to it, since the cause's text
-// holds the key. A *common.Message cause (a request the executor refused)
-// is kept as a redacted copy, which errors.As finds, so callers still see
-// the refusal for what it is.
-type redactedError struct {
-	msg     string
-	cause   error
-	message *common.Message
-}
-
-func (r *redactedError) Error() string        { return r.msg }
-func (r *redactedError) Is(target error) bool { return errors.Is(r.cause, target) }
-
-// As sets a **common.Message target to the redacted copy of the cause's
-// message.
-func (r *redactedError) As(target any) bool {
-	m, ok := target.(**common.Message)
-	if !ok || r.message == nil {
-		return false
-	}
-	*m = r.message
-	return true
-}
-
-// scrub returns err, or a redacted copy when its text contains the API key.
-func (e *DirectExecutor) scrub(err error) error {
-	if err == nil {
-		return nil
-	}
-	msg := err.Error()
-	if msg == e.redact(msg) {
-		return err
-	}
-	redacted := &redactedError{msg: e.redact(msg), cause: err}
-	var message *common.Message
-	if errors.As(err, &message) {
-		redacted.message = &common.Message{Key: e.redact(message.Key)}
-		if len(message.Params) > 0 {
-			redacted.message.Params = make(map[string]any, len(message.Params))
-			for name, value := range message.Params {
-				if text := fmt.Sprint(value); text != e.redact(text) {
-					value = e.redact(text)
-				}
-				redacted.message.Params[name] = value
-			}
-		}
-	}
-	return redacted
 }
 
 // boundText cleans s of NUL bytes and invalid UTF-8 (an upstream body may

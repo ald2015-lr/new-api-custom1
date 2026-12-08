@@ -703,22 +703,6 @@ func (r *registrationRun) callGuarded(ctx context.Context, c probeCall) (out cal
 	return r.call(ctx, c)
 }
 
-// answerText is the visible text of a complete answer, and false for an
-// answer that cannot be scored: no 2xx response, an error envelope, or an
-// answer that did not end normally (an answer cut at the output limit is
-// invalid, phase-0 report §5).
-func answerText(out callOutcome) (string, bool) {
-	resp := out.resp
-	if out.err != nil || resp.Error != nil || resp.Status < 200 || resp.Status >= 300 {
-		return "", false
-	}
-	switch resp.FinishReason {
-	case FinishLength, FinishContentFilter, FinishError, FinishToolCalls:
-		return "", false
-	}
-	return strings.TrimSpace(resp.Text), true
-}
-
 // generationText is the text of a generation reply. A reply cut at the
 // output limit keeps its complete lines: the last line may hold a truncated
 // value, so it is dropped.

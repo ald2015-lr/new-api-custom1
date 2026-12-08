@@ -182,9 +182,9 @@ func (r *registrationRun) fcAnswers(i int, q *fcQuestion) error {
 	valid := make([]bool, len(outs))
 	var derivation []string
 	for k, out := range outs {
-		text, ok := answerText(out)
-		norms[k], valid[k] = probe.NormalizeFCAnswer(text), ok
-		if ok && sources[k] == sourceFCDerivation {
+		text, invalid := AnswerText(out.resp, out.err)
+		norms[k], valid[k] = probe.NormalizeFCAnswer(text), invalid == ""
+		if valid[k] && sources[k] == sourceFCDerivation {
 			derivation = append(derivation, norms[k])
 		}
 	}
