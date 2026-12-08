@@ -35,6 +35,7 @@ import (
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
 )
@@ -91,19 +92,50 @@ const (
 // ErrAuditFinalizeUnsupported: the run's kind has no finalize yet.
 var ErrAuditFinalizeUnsupported = errors.New("fingerprint: this run kind has no finalize")
 
-// FinalizeAuditRun finalizes a run (dr §8): a running run that is complete
-// or stopped, a run root cancelled after it started, or a finished run
-// whose audit entry is still missing (the maintenance replay; its stored
-// columns are kept). A run that is already final and logged is left
-// alone, so a retried or concurrent finalize writes and logs it once.
+// ErrAuditRunIncomplete: FinalizeAuditRun was asked to finalize a running
+// run that is neither complete nor stopped, nor past its window's grace.
+var ErrAuditRunIncomplete = errors.New("fingerprint: the run is still sending its requests")
+
+// FinalizeAuditRun finalizes a run (dr §8): a running run that is complete,
+// stopped or past its window's grace, a run root cancelled after it
+// started, or a finished run whose audit entry is still missing (the
+// maintenance replay; its stored columns are kept). A running run that is
+// still sending is refused with ErrAuditRunIncomplete. A run that is already
+// final and logged is left alone, so a retried or concurrent finalize writes
+// and logs it once.
 func FinalizeAuditRun(ctx context.Context, runID int64) error {
-	_, err := finalizeAuditRun(ctx, runID)
+	_, err := finalizeAuditRun(ctx, runID, "", true)
 	return err
 }
 
-// finalizeAuditRun is FinalizeAuditRun; it reports whether this call wrote
-// the run's final columns (the post-audit pipeline runs only then).
-func finalizeAuditRun(ctx context.Context, runID int64) (bool, error) {
+// FinalizeAuditRunStopped finalizes a running run as stopped with reason,
+// whatever its slots have done: the orphan sweep of the maintenance task
+// finalizes a run nobody advances any more with AuditStopInterrupted (dr
+// §11 step 3). The run finishes failed and INCONCLUSIVE with reason as its
+// decision reason, and is logged when it sent a probe. A run stopped or
+// cancelled before keeps its own reason; any other run is finalized as
+// FinalizeAuditRun does.
+func FinalizeAuditRunStopped(ctx context.Context, runID int64, reason string) error {
+	if reason == "" {
+		return errors.New("fingerprint: a stopped finalize needs its stop reason")
+	}
+	_, err := finalizeAuditRun(ctx, runID, reason, false)
+	return err
+}
+
+// finalizeAuditRun finalizes a run with stop as the stop reason of a running
+// run that has none; requireComplete refuses a running run that is still
+// sending. It reports whether this call wrote the run's final columns (the
+// post-audit pipeline runs only then).
+//
+// The judgement, the final columns, the settlement and, for a run that is
+// loggable once its lost requests are counted, the audit entry are written in
+// one transaction that holds the run row (dr §8.6): the transaction
+// AppendForSubject runs, retried the same way on model.IsFpLogRetryable,
+// whose append is skipped for a run that gets no entry. The rows the
+// judgement reads are read inside it, so the record, the probe count and the
+// entry's results digest describe the same rows.
+func finalizeAuditRun(ctx context.Context, runID int64, stop string, requireComplete bool) (bool, error) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		return false, err
@@ -117,37 +149,169 @@ func finalizeAuditRun(ctx context.Context, runID int64) (bool, error) {
 	if !slices.Contains([]string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel}, run.Kind) {
 		return false, ErrAuditFinalizeUnsupported
 	}
-	var final *finalColumns
+	if !finalizable(run) && (!finished(run) || run.LogIndex >= 0 || !auditLoggable(run)) {
+		return false, nil
+	}
+	var in *finalizeInput
+	var rc *auditRunCtx
 	if finalizable(run) {
-		in, err := loadFinalizeInput(run)
+		loaded, loadedCtx, err := loadFinalizeInput(run)
 		if err != nil {
 			return false, err
 		}
-		out := judgeAudit(in)
-		if out.decision.Result == judge.ResultReject {
-			attr, err := loadAttributionInput(in)
-			if err != nil {
-				return false, err
-			}
-			out.attribute(in, attr)
+		in, rc = &loaded, loadedCtx
+	}
+	now := CurrentDeps().Now().Unix()
+	wrote := false
+	err = retryLogTx(ctx, func(tx *gorm.DB) error {
+		wrote = false
+		locked, err := model.LockFpRun(tx, runID)
+		if err != nil {
+			return err
 		}
-		if final, err = out.columns(in); err != nil {
+		if locked.LogIndex >= 0 {
+			return nil
+		}
+		switch {
+		case finalizable(locked) && in == nil:
+			return fmt.Errorf("fingerprint: run %d became finalizable while it was read", runID)
+		case finalizable(locked):
+			if wrote, err = finalizeLocked(tx, *in, rc, locked, stop, requireComplete, now); err != nil {
+				return err
+			}
+		case finished(locked):
+			// The replay of a finished run keeps its stored columns.
+			if _, err := model.SkipPlannedFpRunRequests(tx, runID); err != nil {
+				return err
+			}
+			if _, err := SettleRun(tx, runID, now); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("fingerprint: run %d is %s and cannot be finalized", runID, locked.Status)
+		}
+		current, err := model.GetFpRunTx(tx, runID)
+		if err != nil || !auditLoggable(current) {
+			return err
+		}
+		var incident func(tx *gorm.DB, e AppendedEntry) error
+		if current.Kind == model.FpRunKindChannel && current.Result == judge.ResultReject && channelRejectIncident != nil {
+			// Its incident row is locked after the budget rows and before
+			// the log state (dr §2.3, §12.3).
+			if incident, err = channelRejectIncident(tx, current); err != nil {
+				return err
+			}
+		}
+		var record AuditRecord
+		if current.LayerResults != "" {
+			if err := common.UnmarshalJsonStr(string(current.LayerResults), &record); err != nil {
+				return fmt.Errorf("fingerprint: decode the record of run %d: %w", runID, err)
+			}
+		}
+		rows, err := model.ListFpProbeResultsTx(tx, runID, "", "")
+		if err != nil {
+			return err
+		}
+		a, err := NewAuditEntry(tx, current, record, rows)
+		if err != nil {
+			return err
+		}
+		e, err := AppendLogEntryTx(tx, a)
+		if err != nil {
+			return err
+		}
+		if err := model.UpdateFpRunTx(tx, runID, map[string]any{"log_index": e.Index}); err != nil {
+			return err
+		}
+		if incident != nil {
+			return incident(tx, e)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return wrote, nil
+}
+
+// finalizeLocked writes the final columns of a run whose row tx holds:
+// it charges the rows whose outcome was lost, reads the run's rows and
+// results, judges them (and attributes a REJECT), writes the columns, skips
+// the remaining planned rows and settles the run. It reports whether it
+// wrote the columns.
+func finalizeLocked(tx *gorm.DB, in finalizeInput, rc *auditRunCtx, locked *model.FpRun, stop string, requireComplete bool, now int64) (bool, error) {
+	runID := locked.Id
+	rows, err := model.ListFpRunRequestsTx(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	in.run, in.now, in.progress = locked, now, decodeAuditProgress(locked)
+	in.record = AuditRecord{}
+	if locked.LayerResults != "" {
+		if err := common.UnmarshalJsonStr(string(locked.LayerResults), &in.record); err != nil {
+			return false, fmt.Errorf("fingerprint: decode the record of run %d: %w", runID, err)
+		}
+	}
+	switch {
+	case locked.Status == model.FpRunStatusCancelled:
+		in.stop = AuditStopCancelled
+	case in.progress.Stopped != "":
+		in.stop = in.progress.Stopped
+	default:
+		in.stop = stop
+	}
+	timeout := int64(max(operation_setting.GetFingerprintSetting().AuditRequestTimeoutSeconds, 1))
+	if requireComplete && in.stop == "" && now <= locked.WindowEnd+auditGraceSeconds(timeout) {
+		if done, _ := auditSlotsDone(rows, in.record, in.def.Suite.Lineup.Turns); !done {
+			return false, ErrAuditRunIncomplete
+		}
+	}
+	recovered, err := rc.recoverSentTx(tx, rows, now)
+	if err != nil {
+		return false, err
+	}
+	if recovered > 0 {
+		if rows, err = model.ListFpRunRequestsTx(tx, runID); err != nil {
 			return false, err
 		}
-	} else if !auditLoggable(run) || run.LogIndex >= 0 || !finished(run) {
-		return false, nil
+		if in.run, err = model.GetFpRunTx(tx, runID); err != nil {
+			return false, err
+		}
 	}
-	if auditLoggable(run) {
-		return logAuditRun(ctx, runID, final)
+	in.requests = rows
+	if in.results, err = model.ListFpProbeResultsTx(tx, runID, "", in.source); err != nil {
+		return false, err
 	}
-	return finishUnloggedRun(runID, final)
+	out := judgeAudit(in)
+	if out.decision.Result == judge.ResultReject {
+		attr, err := loadAttributionInput(tx, in)
+		if err != nil {
+			return false, err
+		}
+		out.attribute(in, attr)
+	}
+	final, err := out.columns(in)
+	if err != nil {
+		return false, err
+	}
+	if err := model.UpdateFpRunTx(tx, runID, final); err != nil {
+		return false, err
+	}
+	if _, err := model.SkipPlannedFpRunRequests(tx, runID); err != nil {
+		return false, err
+	}
+	if _, err := SettleRun(tx, runID, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // finalizable reports whether a run's final columns are still to write:
-// it runs, or root cancelled it after it started and it was not settled.
+// it runs, or root cancelled it after it started and it has no result yet
+// (a settlement alone does not finalize it).
 func finalizable(run *model.FpRun) bool {
 	return run.Status == model.FpRunStatusRunning ||
-		run.Status == model.FpRunStatusCancelled && run.StartedAt > 0 && run.SettledAt == 0 && run.LogIndex < 0
+		run.Status == model.FpRunStatusCancelled && run.StartedAt > 0 && run.Result == "" && run.LogIndex < 0
 }
 
 // finished reports whether a run has its final status.
@@ -162,106 +326,27 @@ func auditLoggable(run *model.FpRun) bool {
 		slices.Contains([]string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel}, run.Kind)
 }
 
-// finalColumns are a run's final columns and its record.
-type finalColumns struct {
-	fields map[string]any
-	record AuditRecord
-}
-
-// writeFinal writes the final columns under the run's row lock when the
-// run still needs them, marks its remaining planned rows skipped and
-// settles it. It reports whether it wrote the columns.
-func writeFinal(tx *gorm.DB, run *model.FpRun, final *finalColumns, now int64) (bool, error) {
-	wrote := false
-	if final != nil && finalizable(run) {
-		if err := model.UpdateFpRunTx(tx, run.Id, final.fields); err != nil {
-			return false, err
-		}
-		wrote = true
-	}
-	if _, err := model.SkipPlannedFpRunRequests(tx, run.Id); err != nil {
-		return false, err
-	}
-	if _, err := SettleRun(tx, run.Id, now); err != nil {
-		return false, err
-	}
-	return wrote, nil
-}
-
-// logAuditRun finishes a logged run in one AppendForSubject call: lock the
-// run row (already logged: nothing more), write the final columns, skip,
-// settle and build the audit entry; write its index back.
-func logAuditRun(ctx context.Context, runID int64, final *finalColumns) (bool, error) {
-	now := CurrentDeps().Now().Unix()
-	wrote := false
-	_, _, err := AppendForSubject(ctx,
-		func(tx *gorm.DB) (bool, int64, error) {
-			wrote = false
-			run, err := model.LockFpRun(tx, runID)
-			if err != nil {
-				return false, 0, err
-			}
-			return run.LogIndex >= 0, run.LogIndex, nil
-		},
-		func(tx *gorm.DB) (LogAppend, error) {
-			run, err := model.GetFpRunTx(tx, runID)
-			if err != nil {
-				return LogAppend{}, err
-			}
-			if !finalizable(run) && !finished(run) {
-				return LogAppend{}, fmt.Errorf("fingerprint: run %d is %s and cannot be logged", runID, run.Status)
-			}
-			if wrote, err = writeFinal(tx, run, final, now); err != nil {
-				return LogAppend{}, err
-			}
-			if run, err = model.GetFpRunTx(tx, runID); err != nil {
-				return LogAppend{}, err
-			}
-			var record AuditRecord
-			if run.LayerResults != "" {
-				if err := common.UnmarshalJsonStr(string(run.LayerResults), &record); err != nil {
-					return LogAppend{}, fmt.Errorf("fingerprint: decode the record of run %d: %w", runID, err)
-				}
-			}
-			rows, err := model.ListFpProbeResultsTx(tx, runID, "", "")
-			if err != nil {
-				return LogAppend{}, err
-			}
-			return NewAuditEntry(tx, run, record, rows)
-		},
-		func(tx *gorm.DB, e AppendedEntry) error {
-			return model.UpdateFpRunTx(tx, runID, map[string]any{"log_index": e.Index})
-		})
-	if err != nil {
-		return false, err
-	}
-	return wrote, nil
-}
-
-// finishUnloggedRun finishes a run without an entry (no probe sent, or a
-// lab run) in one transaction.
-func finishUnloggedRun(runID int64, final *finalColumns) (bool, error) {
-	now := CurrentDeps().Now().Unix()
-	wrote := false
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		run, err := model.LockFpRun(tx, runID)
-		if err != nil {
-			return err
-		}
-		if !finalizable(run) {
-			return nil
-		}
-		wrote, err = writeFinal(tx, run, final, now)
-		return err
-	})
-	return wrote, err
-}
-
 // failAuditRun fails a running run internal_error after its third failed
 // finalize (dr §6.6), without a log entry: the maintenance replay logs a
-// run that sent probes later. It settles the run and skips its planned
-// rows.
+// run that sent probes later. It charges the rows whose outcome was lost
+// (at their worst case when the run's batches still open), settles the run
+// and skips its planned rows.
 func failAuditRun(runID, now int64) error {
+	run, err := model.GetFpRun(runID)
+	if err != nil {
+		return err
+	}
+	rc := &auditRunCtx{run: run, source: runSource(run), firstSent: map[int64]int64{}}
+	if err := rc.load(); err != nil {
+		// Its stored data does not read: lost rows are charged the least
+		// estimate of a request, at the reference's price when it reads.
+		rc = &auditRunCtx{run: run, source: rc.source, firstSent: rc.firstSent}
+		if baseline, err := model.GetFpBaseline(run.BaselineId); err == nil {
+			if price, _, err := baselineReference(baseline); err == nil {
+				rc.price = price
+			}
+		}
+	}
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		run, err := model.LockFpRun(tx, runID)
 		if err != nil {
@@ -269,6 +354,13 @@ func failAuditRun(runID, now int64) error {
 		}
 		if run.Status != model.FpRunStatusRunning {
 			return nil
+		}
+		rows, err := model.ListFpRunRequestsTx(tx, runID)
+		if err != nil {
+			return err
+		}
+		if _, err := rc.recoverSentTx(tx, rows, now); err != nil {
+			return err
 		}
 		var record AuditRecord
 		if run.LayerResults != "" && common.UnmarshalJsonStr(string(run.LayerResults), &record) != nil {
@@ -294,8 +386,9 @@ func failAuditRun(runID, now int64) error {
 	})
 }
 
-// finalizeInput is everything the judgement of a run reads, loaded outside
-// any transaction.
+// finalizeInput is everything the judgement of a run reads. The method,
+// baseline, batches and L1 library are loaded before the finalize
+// transaction; the run, its record, rows and results inside it.
 type finalizeInput struct {
 	run      *model.FpRun
 	def      MethodDefinition
@@ -314,6 +407,10 @@ type finalizeInput struct {
 	// are the questions of its FC batch.
 	batchIDs    map[string]string
 	fcQuestions map[string]probe.FCQuestion
+	// catalogue are the active and stale baselines of every model, l1Library
+	// the L1 library built from them (dr §7.1).
+	catalogue []model.FpBaseline
+	l1Library judge.L1Library
 	// stop is the run's stop reason ("" for a run that completed).
 	stop string
 	// framed: the usage_inconsistent rule had a token framing.
@@ -321,78 +418,25 @@ type finalizeInput struct {
 	now    int64
 }
 
-// loadFinalizeInput reads a run's judgement inputs.
-func loadFinalizeInput(run *model.FpRun) (finalizeInput, error) {
-	in := finalizeInput{run: run, source: runSource(run), progress: decodeAuditProgress(run), now: CurrentDeps().Now().Unix(),
-		batchIDs: map[string]string{}, fcQuestions: map[string]probe.FCQuestion{}}
-	version, err := model.GetFpMethodVersion(run.MethodVersion)
+// loadFinalizeInput reads what the judgement of a run needs beyond its own
+// rows: the run's context (method, baseline, opened batches and request
+// specs, which price the rows whose outcome was lost) and the catalogue of
+// active and stale baselines with the L1 library built from it.
+func loadFinalizeInput(run *model.FpRun) (finalizeInput, *auditRunCtx, error) {
+	rc := &auditRunCtx{run: run, source: runSource(run), firstSent: map[int64]int64{}}
+	if err := rc.load(); err != nil {
+		return finalizeInput{}, nil, err
+	}
+	catalogue, err := model.ListFpBaselinesInStatuses([]string{model.FpBaselineStatusActive, model.FpBaselineStatusStale})
 	if err != nil {
-		return in, err
+		return finalizeInput{}, nil, err
 	}
-	if version == nil {
-		return in, fmt.Errorf("fingerprint: method version %s of run %d does not exist", run.MethodVersion, run.Id)
-	}
-	if in.def, err = LoadMethodDefinition(version); err != nil {
-		return in, err
-	}
-	if in.def.Suite.Audit == nil {
-		return in, fmt.Errorf("fingerprint: method version %s has no audit suite", run.MethodVersion)
-	}
-	in.suite = *in.def.Suite.Audit
-	if in.baseline, err = model.GetFpBaseline(run.BaselineId); err != nil {
-		return in, err
-	}
-	if err := common.UnmarshalJsonStr(string(in.baseline.Data), &in.data); err != nil {
-		return in, fmt.Errorf("fingerprint: decode baseline %d: %w", in.baseline.Id, err)
-	}
-	full, err := model.GetFpRun(run.Id)
-	if err != nil {
-		return in, err
-	}
-	in.run = full
-	if full.LayerResults != "" {
-		if err := common.UnmarshalJsonStr(string(full.LayerResults), &in.record); err != nil {
-			return in, fmt.Errorf("fingerprint: decode the record of run %d: %w", run.Id, err)
-		}
-	}
-	if full.Seed != "" {
-		if in.seed, err = strconv.ParseUint(full.Seed, 16, 64); err != nil {
-			return in, fmt.Errorf("fingerprint: seed of run %d: %w", run.Id, err)
-		}
-	}
-	if in.requests, err = model.ListFpRunRequests(run.Id); err != nil {
-		return in, err
-	}
-	if in.results, err = model.ListFpProbeResults(run.Id, "", in.source); err != nil {
-		return in, err
-	}
-	batches, err := loadRunBatches(full)
-	if err != nil {
-		return in, err
-	}
-	for _, b := range batches {
-		in.batchIDs[b.row.Layer] = b.row.BatchId
-		if b.row.Layer != LayerFC {
-			continue
-		}
-		questions, err := b.content.FCQuestions()
-		if err != nil {
-			return in, err
-		}
-		for _, q := range questions {
-			in.fcQuestions[q.ID] = q
-		}
-	}
-	switch {
-	case full.Status == model.FpRunStatusCancelled:
-		in.stop = AuditStopCancelled
-	case in.progress.Stopped != "":
-		in.stop = in.progress.Stopped
-	}
+	in := finalizeInput{run: run, def: rc.def, suite: rc.suite, baseline: rc.baseline, data: rc.data, seed: rc.seed, source: rc.source,
+		batchIDs: rc.batchIDs, fcQuestions: rc.fc, catalogue: catalogue, l1Library: auditL1Library(rc.baseline, rc.data, catalogue)}
 	if auditTokenFraming != nil {
 		_, in.framed = auditTokenFraming(in.data)
 	}
-	return in, nil
+	return in, rc, nil
 }
 
 // auditOutcome is the judgement of a run.
@@ -443,7 +487,7 @@ func judgeAudit(in finalizeInput) auditOutcome {
 		for _, round := range slices.Sorted(maps.Keys(rounds)) {
 			vectors = append(vectors, rounds[round])
 		}
-		result := judge.JudgeL1(in.data.ModelKey, l1Library(in.data), vectors)
+		result := judge.JudgeL1(in.data.ModelKey, in.l1Library, vectors)
 		mode := cmp.Or(r.Modes.L1, in.suite.L1.Evidence)
 		r.L1 = &AuditL1{Mode: mode, Rounds: vectors, Result: result, Retries: retries}
 		if mode == AuditModeHard {
@@ -591,17 +635,67 @@ func requestStats(rows []model.FpRunRequest, fillers int) AuditRequestStats {
 	return s
 }
 
-// l1Library is the L1 library of a run: the baseline's own vector and its
-// discriminators' vectors, as the calibration uses them.
-func l1Library(data BaselineData) judge.L1Library {
-	var lib judge.L1Library
-	if data.L1 != nil && data.L1.Vector != nil {
-		lib.Entries = append(lib.Entries, judge.L1LibraryEntry{ModelKey: data.ModelKey, Family: cmp.Or(data.L1.Family, data.Vendor), Vector: data.L1.Vector})
+// auditL1Library is the L1 library an audit's L1 layer is judged with (dr
+// §7.1): every active or stale baseline's vector and its discriminators'
+// vectors, as the calibration builds it, family the vendor. JudgeL1 keeps
+// the first entry of a model key, so the run's own baseline comes first,
+// then official before other measurements, a model's own baseline before a
+// discriminator measurement of it, and newer before older. A baseline whose
+// data does not read is left out.
+func auditL1Library(own *model.FpBaseline, ownData BaselineData, catalogue []model.FpBaseline) judge.L1Library {
+	type candidate struct {
+		entry      judge.L1LibraryEntry
+		official   bool
+		discerning bool // a discriminator's vector, not the model's own baseline
+		baselineID int64
 	}
-	for _, d := range data.Discriminators {
-		if d.L1 != nil && d.L1.Vector != nil {
-			lib.Entries = append(lib.Entries, judge.L1LibraryEntry{ModelKey: d.ModelKey, Family: cmp.Or(d.L1.Family, d.Vendor), Vector: d.L1.Vector})
+	var lib judge.L1Library
+	if ownData.L1 != nil && ownData.L1.Vector != nil {
+		lib.Entries = append(lib.Entries, judge.L1LibraryEntry{ModelKey: ownData.ModelKey, Family: cmp.Or(ownData.L1.Family, ownData.Vendor), Vector: ownData.L1.Vector})
+	}
+	var candidates []candidate
+	addDiscriminators := func(b *model.FpBaseline, data BaselineData) {
+		for _, d := range data.Discriminators {
+			if d.L1 != nil && d.L1.Vector != nil && d.ModelKey != "" {
+				candidates = append(candidates, candidate{judge.L1LibraryEntry{ModelKey: d.ModelKey, Family: cmp.Or(d.L1.Family, d.Vendor), Vector: d.L1.Vector},
+					d.SourceType == SourceTypeOfficial, true, b.Id})
+			}
 		}
+	}
+	if own != nil {
+		addDiscriminators(own, ownData)
+	}
+	for i := range catalogue {
+		b := &catalogue[i]
+		if own != nil && b.Id == own.Id {
+			continue
+		}
+		var data BaselineData
+		if err := common.UnmarshalJsonStr(string(b.Data), &data); err != nil {
+			common.SysError(common.LogText("fingerprint: baseline %d data cannot be read; it is left out of the L1 library", b.Id))
+			continue
+		}
+		if data.L1 != nil && data.L1.Vector != nil {
+			candidates = append(candidates, candidate{judge.L1LibraryEntry{ModelKey: b.ModelKey, Family: cmp.Or(data.L1.Family, data.Vendor), Vector: data.L1.Vector},
+				b.SourceType == SourceTypeOfficial, false, b.Id})
+		}
+		addDiscriminators(b, data)
+	}
+	slices.SortStableFunc(candidates, func(a, b candidate) int {
+		rank := func(c candidate) int {
+			r := 0
+			if !c.official {
+				r += 2
+			}
+			if c.discerning {
+				r++
+			}
+			return r
+		}
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(b.baselineID, a.baselineID))
+	})
+	for _, c := range candidates {
+		lib.Entries = append(lib.Entries, c.entry)
 	}
 	return lib
 }
@@ -622,18 +716,6 @@ func fcReference(fc *BaselineFC, questions map[string]probe.FCQuestion) judge.FC
 		ref[id] = counts
 	}
 	return ref
-}
-
-// fcCountsOf counts answer categories per question.
-func fcCountsOf(pool map[string][]string) judge.FCCounts {
-	counts := judge.FCCounts{}
-	for q, answers := range pool {
-		counts[q] = map[string]int{}
-		for _, a := range answers {
-			counts[q][a]++
-		}
-	}
-	return counts
 }
 
 // lineupUs are the rank variables of the first k valid turns in planned
@@ -754,11 +836,14 @@ type attributionInput struct {
 	matrix  judge.DistinguishMatrix
 }
 
-// loadAttributionInput reads the attribution library (dr §8.4): the
+// loadAttributionInput reads the attribution library (dr §8.4) with tx: the
 // claimed model's reference counts and each discriminator's substitution
-// answers from the baseline's registration run, and the calibration
-// report of the claimed model's and each discriminator model's baseline.
-func loadAttributionInput(in finalizeInput) (attributionInput, error) {
+// answers from the baseline's registration run, and the distinguishability
+// rows of the claimed model's baseline and of the audit baseline of each
+// discriminator model in the catalogue (official first, dr §5.2). A
+// calibration report that does not read leaves that model's row out: it
+// can only keep the attribution from naming a model.
+func loadAttributionInput(tx *gorm.DB, in finalizeInput) (attributionInput, error) {
 	a := attributionInput{library: map[string]judge.FCCounts{}, matrix: judge.DistinguishMatrix{}}
 	if in.data.FC == nil || len(in.fcQuestions) == 0 {
 		return a, nil
@@ -779,20 +864,30 @@ func loadAttributionInput(in finalizeInput) (attributionInput, error) {
 			continue
 		}
 		if _, seen := a.library[d.ModelKey]; !seen && in.data.RunID > 0 {
-			rows, err := model.ListFpProbeResults(in.data.RunID, LayerFC, sourceSubstitute+"disc_"+strconv.FormatInt(d.ReferenceID, 10))
+			source := sourceSubstitute + "disc_" + strconv.FormatInt(d.ReferenceID, 10)
+			rows, err := model.ListFpProbeResultsTx(tx, in.data.RunID, LayerFC, source)
 			if err != nil {
 				return a, err
 			}
-			if pool := fcAnswerPool(rows, sourceSubstitute+"disc_"+strconv.FormatInt(d.ReferenceID, 10)); len(pool) > 0 {
-				a.library[d.ModelKey] = fcCountsOf(pool)
+			if pool := fcAnswerPool(rows, source); len(pool) > 0 {
+				counts := judge.FCCounts{}
+				for q, answers := range pool {
+					counts[q] = map[string]int{}
+					for _, answer := range answers {
+						counts[q][answer]++
+					}
+				}
+				a.library[d.ModelKey] = counts
 			}
 		}
 		if _, seen := a.matrix[d.ModelKey]; !seen {
-			b, _, err := SelectAuditBaseline(d.ModelKey)
-			if err != nil {
-				return a, err
+			var own []model.FpBaseline
+			for _, b := range in.catalogue {
+				if b.ModelKey == d.ModelKey {
+					own = append(own, b)
+				}
 			}
-			if row := distinguish(b); row != nil {
+			if row := distinguish(auditBaseline(own)); row != nil {
 				a.matrix[d.ModelKey] = row
 			}
 		}
@@ -898,7 +993,7 @@ func (out *auditOutcome) estimateMix(in finalizeInput, top string, attributed bo
 }
 
 // columns are the run's final columns (dr §8.6).
-func (out *auditOutcome) columns(in finalizeInput) (*finalColumns, error) {
+func (out *auditOutcome) columns(in finalizeInput) (map[string]any, error) {
 	d := out.decision
 	status := model.FpRunStatusSucceeded
 	errText := ""
@@ -949,5 +1044,5 @@ func (out *auditOutcome) columns(in finalizeInput) (*finalColumns, error) {
 		"bh_state":        bh,
 		"error":           errText,
 	}
-	return &finalColumns{fields: fields, record: out.record}, nil
+	return fields, nil
 }

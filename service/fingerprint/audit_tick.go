@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	mrand "math/rand/v2"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -103,6 +104,14 @@ var (
 	// exact local count of an answer text, or false when the baseline has
 	// none; the usage_inconsistent rule is off without it.
 	auditTokenFraming func(data BaselineData) (func(text string) (int, bool), bool)
+	// channelRejectIncident is the incident action of a channel run's
+	// REJECT (dr §12.3), filled by the channel diagnosis part. The finalize
+	// transaction calls it after the settlement, before the audit entry is
+	// appended, so it locks the model's open incident row in the lock order
+	// of dr §2.3; the function it returns runs after the entry is appended
+	// and the run's log index written, in the same transaction, and records
+	// the action and its incident entry. Both may do nothing.
+	channelRejectIncident func(tx *gorm.DB, run *model.FpRun) (func(tx *gorm.DB, entry AppendedEntry) error, error)
 )
 
 // auditSleep waits d or until ctx ends. Tests replace it to advance a fake
@@ -352,6 +361,11 @@ type auditRunCtx struct {
 	fc       map[string]probe.FCQuestion
 	sessions map[string]LineupSession
 
+	// loaded: load read the run's method, baseline, batches and price, so
+	// its requests can be rebuilt and priced.
+	loaded   bool
+	batchIDs map[string]string
+
 	exec    ProbeExecutor
 	closers []func()
 	account *model.FpAuditAccount
@@ -491,12 +505,15 @@ func (rc *auditRunCtx) load() error {
 	for _, s := range rc.def.Suite.L1.Strings {
 		rc.l1[s.ID] = s
 	}
-	contents, err := openRunBatches(run)
+	batches, err := loadRunBatches(run)
 	if err != nil {
 		return err
 	}
 	rc.kbf, rc.fc, rc.sessions = map[string]KBFBankItem{}, map[string]probe.FCQuestion{}, map[string]LineupSession{}
-	for _, content := range contents {
+	rc.batchIDs = map[string]string{}
+	for _, b := range batches {
+		rc.batchIDs[b.row.Layer] = b.row.BatchId
+		content := b.content
 		items, err := content.KBFItems()
 		if err == nil {
 			for _, item := range items {
@@ -536,6 +553,7 @@ func (rc *auditRunCtx) load() error {
 		return err
 	}
 	rc.price = price
+	rc.loaded = true
 	return nil
 }
 
@@ -543,19 +561,6 @@ func (rc *auditRunCtx) load() error {
 type runBatch struct {
 	row     *model.FpProbeBatch
 	content BatchContent
-}
-
-// openRunBatches opens the run's batches in memory, in the run's order.
-func openRunBatches(run *model.FpRun) ([]BatchContent, error) {
-	batches, err := loadRunBatches(run)
-	if err != nil {
-		return nil, err
-	}
-	contents := make([]BatchContent, len(batches))
-	for i, b := range batches {
-		contents[i] = b.content
-	}
-	return contents, nil
 }
 
 // loadRunBatches reads and opens the run's batches.
@@ -925,14 +930,20 @@ func (rc *auditRunCtx) paused(now int64) bool {
 	return rc.progress.PausedUntil > now
 }
 
-// recoverStale settles the slots that were sent before the last crash or
-// lease loss and got no outcome (dr §6.6): each is charged its worst case
-// (it may have been answered); a planned row is planned again while
-// attempts remain and fails otherwise, and a child row fails.
+// recoverStale settles the slots whose outcome was lost in the last crash
+// or lease loss (dr §6.6): a row sent long enough ago is charged its worst
+// case (it may have been answered); a planned row is planned again while
+// attempts remain and fails otherwise, and a child row fails. A child row
+// left planned for a retry long past due lost its worker: it fails without
+// a further charge. The rows of a run whose context did not load wait for
+// its finalize, which prices them.
 func (t *auditTick) recoverStale(contexts map[int64]*auditRunCtx) {
 	ids := make([]int64, 0, len(contexts))
 	timeout := int64(0)
 	for id, rc := range contexts {
+		if !rc.loaded {
+			continue
+		}
 		ids = append(ids, id)
 		timeout = int64(rc.requestTimeout().Seconds())
 	}
@@ -940,49 +951,94 @@ func (t *auditTick) recoverStale(contexts map[int64]*auditRunCtx) {
 		return
 	}
 	now := t.now()
-	rows, err := model.ListStaleSentFpRunRequests(ids, now-timeout-auditStaleExtraSeconds)
+	rows, err := model.ListStaleFpRunRequests(ids, now-timeout-auditStaleExtraSeconds)
 	if err != nil {
 		t.fail(err)
 		return
 	}
 	for _, row := range rows {
 		rc := contexts[row.RunId]
-		req, side := rc.staleRequest(row)
-		charge := ChargeOf(req, ProbeResponse{RequestSent: true}, context.Canceled, rc.price)
-		if row.Layer == LayerL0 && (row.ProbeId == l0ProbeCountWith || row.ProbeId == l0ProbeCountWithout) {
-			charge = RequestCharge{PriceBasis: rc.price.Basis}
+		if row.Status == model.FpRunRequestStatusPlanned {
+			t.fail(rc.abandonChild(row.Id, row.Attempts, string(failureInterrupted)))
+			continue
 		}
+		charge, side, probeRow := rc.lostCharge(row)
 		fields := map[string]any{"status": model.FpRunRequestStatusFailed, "failure_class": string(failureInterrupted), "done_at": now,
-			"usage_state": model.FpUsageNone, "estimated": charge.Estimated}
-		if row.ParentSeq == 0 && row.Attempts < rc.suite.Schedule.MaxAttempts && !rc.stopped {
+			"usage_state": model.FpUsageNone}
+		if row.ParentSeq == 0 && row.Attempts < rc.suite.Schedule.MaxAttempts && !rc.isStopped() {
 			fields = map[string]any{"status": model.FpRunRequestStatusPlanned, "failure_class": string(failureInterrupted),
-				"due_at": now + t.jitter(auditRetimeSeconds), "estimated": charge.Estimated}
+				"due_at": now + t.jitter(auditRetimeSeconds)}
 		}
-		probeRow := row.SlotRole != model.FpSlotRoleReference || rc.run.Kind == model.FpRunKindDrift
 		if _, err := rc.complete(row.Id, row.Attempts, side, charge, probeRow, fields, nil, nil); err != nil {
 			t.fail(err)
 		}
 	}
 }
 
-// staleRequest rebuilds a stale row's request for its worst-case charge,
-// with its budget side.
-func (rc *auditRunCtx) staleRequest(row model.FpRunRequest) (ProbeRequest, string) {
-	side := rc.probeSide()
+// lostCharge is what a sent row whose outcome was lost is charged (dr
+// §6.6): the worst case of its request, rebuilt from the run's batches (it
+// may have been answered), on its budget side; nothing for a free count.
+// probeRow tells whether it counts as a probe sent.
+func (rc *auditRunCtx) lostCharge(row model.FpRunRequest) (charge RequestCharge, side string, probeRow bool) {
+	side = rc.probeSide()
 	if row.SlotRole == model.FpSlotRoleReference {
 		side = BudgetSideReference
 	}
-	if rc.exec == nil && rc.kbf == nil {
-		return ProbeRequest{}, side
+	probeRow = row.SlotRole != model.FpSlotRoleReference || rc.run.Kind == model.FpRunKindDrift
+	switch {
+	case row.Layer == LayerL0 && (row.ProbeId == l0ProbeCountWith || row.ProbeId == l0ProbeCountWithout):
+		return RequestCharge{PriceBasis: rc.price.Basis}, side, false
+	case rc.l1Counter(row) != nil:
+		return RequestCharge{PriceBasis: rc.price.Basis}, side, probeRow
 	}
-	req, err := rc.request(row)
-	if err != nil {
-		return ProbeRequest{}, side
+	var req ProbeRequest
+	if rc.loaded {
+		if built, err := rc.request(row); err == nil {
+			req = built
+		}
+		if row.Layer == LayerL0 && row.ProbeId == l0ProbeReplay {
+			req.MaxTokens = l0ReplayMaxTokens
+		}
 	}
-	if row.Layer == LayerL0 && row.ProbeId == l0ProbeReplay {
-		req.MaxTokens = l0ReplayMaxTokens
+	return ChargeOf(req, ProbeResponse{RequestSent: true}, context.Canceled, rc.price), side, probeRow
+}
+
+// recoverSentTx charges, inside tx which holds the run row, every row of
+// rows still sent: its outcome was lost or will be (a finalize does not
+// wait for it), so it fails interrupted at its worst case and counts as a
+// probe sent; a writer that answers it later loses its completion. It
+// returns how many rows it charged.
+func (rc *auditRunCtx) recoverSentTx(tx *gorm.DB, rows []model.FpRunRequest, now int64) (int, error) {
+	n := 0
+	for _, row := range rows {
+		if row.Status != model.FpRunRequestStatusSent {
+			continue
+		}
+		charge, side, probeRow := rc.lostCharge(row)
+		fields := map[string]any{"status": model.FpRunRequestStatusFailed, "failure_class": string(failureInterrupted), "done_at": now,
+			"usage_state": model.FpUsageNone}
+		done, err := chargeRowTx(tx, rc.run.Id, row.Id, row.Attempts, side, charge, probeRow, fields)
+		if err != nil {
+			return n, err
+		}
+		if done {
+			n++
+		}
 	}
-	return req, side
+	return n, nil
+}
+
+// abandonChild fails a child row left planned at attempts for a retry that
+// will not be made, with class as its failure class.
+func (rc *auditRunCtx) abandonChild(rowID int64, attempts int, class string) error {
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := lockFpRunBudget(tx, rc.run.Id); err != nil {
+			return err
+		}
+		_, err := model.FailPlannedFpRunRequest(tx, rowID, attempts, map[string]any{"status": model.FpRunRequestStatusFailed,
+			"failure_class": class, "done_at": rc.tick.now()})
+		return err
+	})
 }
 
 // request builds the request of a slot from the opened batches. A LINEUP
@@ -1158,8 +1214,12 @@ func (t *auditTick) dispatch(rc *auditRunCtx, row model.FpRunRequest) {
 		if r := recover(); r != nil {
 			common.SysError(common.LogText("fingerprint audit run %d slot %d panicked: %T\n%s", rc.run.Id, row.Seq, r, debug.Stack()))
 			if state.claimed > 0 {
-				fields := map[string]any{"status": model.FpRunRequestStatusFailed, "failure_class": string(failureInternal), "done_at": t.now()}
-				if _, err := rc.complete(row.Id, state.claimed, rc.probeSide(), RequestCharge{}, false, fields, nil, nil); err != nil {
+				// The request may have been sent: it is charged its worst
+				// case, as a lost outcome is.
+				charge, side, probeRow := rc.lostCharge(row)
+				fields := map[string]any{"status": model.FpRunRequestStatusFailed, "failure_class": string(failureInternal), "done_at": t.now(),
+					"usage_state": model.FpUsageNone}
+				if _, err := rc.complete(row.Id, state.claimed, side, charge, probeRow, fields, nil, nil); err != nil {
 					t.fail(err)
 				}
 			}
@@ -1256,48 +1316,28 @@ func (rc *auditRunCtx) claimOutcome(err error, noStop bool) (bool, error) {
 }
 
 // complete charges one attempt of a sent row and writes its outcome, in one
-// transaction in the lock order of dr §2.3: the run row, the usage, the
-// conditional completion (a stale writer loses and the transaction rolls
-// back), then the probe result with its link and the record update. It
-// reports false when the row was no longer sent under attempt.
+// transaction in the lock order of dr §2.3: the run row, the conditional
+// completion and the usage (chargeRowTx; a stale writer loses and the
+// transaction rolls back), then the probe result with its link and the
+// record update. It reports false when the row was no longer sent under
+// attempt.
 func (rc *auditRunCtx) complete(rowID int64, attempt int, side string, charge RequestCharge, probeRow bool,
 	fields map[string]any, result *model.FpProbeResult, edit func(*AuditRecord)) (bool, error) {
-	delta := model.FpRunUsageDelta{}
-	tokens := charge.InputTokens + charge.OutputTokens
-	if side == BudgetSideReference {
-		delta.RefTokens, delta.RefCostUsd = tokens, charge.USD
-	} else {
-		delta.Tokens, delta.CostUsd = tokens, charge.USD
-	}
-	if probeRow {
-		delta.ProbesSent = 1
-	}
-	fields["input_tokens"] = gorm.Expr("input_tokens + ?", charge.InputTokens)
-	fields["output_tokens"] = gorm.Expr("output_tokens + ?", charge.OutputTokens)
-	fields["cost_usd"] = gorm.Expr("cost_usd + ?", charge.USD)
-	if !charge.Estimated {
-		delete(fields, "estimated")
-	} else {
-		fields["estimated"] = true
-	}
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		locked, err := lockFpRunBudget(tx, rc.run.Id)
 		if err != nil {
 			return err
 		}
-		if err := model.AddFpRunUsage(tx, rc.run.Id, delta); err != nil {
-			return err
-		}
-		done, err := model.CompleteFpRunRequest(tx, rowID, attempt, fields)
+		done, err := chargeRowTx(tx, rc.run.Id, rowID, attempt, side, charge, probeRow, fields)
 		if err != nil {
 			return err
 		}
 		if !done {
 			return errSlotLost
 		}
-		if locked.SettledAt > 0 {
+		if locked.Result != "" {
 			// The run was finalized meanwhile: the spend is booked, but its
-			// logged results stay as they were.
+			// judged results stay as they were.
 			return nil
 		}
 		if result != nil {
@@ -1321,13 +1361,44 @@ func (rc *auditRunCtx) complete(rowID int64, attempt int, side string, charge Re
 	return err == nil, err
 }
 
+// chargeRowTx writes the outcome of attempt to a sent row of run with its
+// charge, in tx after the run row's lock: the conditional completion first
+// (a writer of a stale attempt changes nothing), then the run's usage on
+// side and, for a probe row, its probe count. fields gets the charge's
+// token, USD and estimate columns. It reports false when the row was no
+// longer sent under attempt.
+func chargeRowTx(tx *gorm.DB, runID, rowID int64, attempt int, side string, charge RequestCharge, probeRow bool, fields map[string]any) (bool, error) {
+	fields["input_tokens"] = gorm.Expr("input_tokens + ?", charge.InputTokens)
+	fields["output_tokens"] = gorm.Expr("output_tokens + ?", charge.OutputTokens)
+	fields["cost_usd"] = gorm.Expr("cost_usd + ?", charge.USD)
+	delete(fields, "estimated")
+	if charge.Estimated {
+		fields["estimated"] = true
+	}
+	done, err := model.CompleteFpRunRequest(tx, rowID, attempt, fields)
+	if err != nil || !done {
+		return false, err
+	}
+	delta := model.FpRunUsageDelta{}
+	tokens := charge.InputTokens + charge.OutputTokens
+	if side == BudgetSideReference {
+		delta.RefTokens, delta.RefCostUsd = tokens, charge.USD
+	} else {
+		delta.Tokens, delta.CostUsd = tokens, charge.USD
+	}
+	if probeRow {
+		delta.ProbesSent = 1
+	}
+	return true, model.AddFpRunUsage(tx, runID, delta)
+}
+
 // attachResult stores a compound slot's result after its calls: the probe
 // result row, its link from the planned row, and the record update, in one
 // transaction that locks the run row first.
 func (rc *auditRunCtx) attachResult(rowID int64, result model.FpProbeResult, edit func(*AuditRecord)) error {
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		locked, err := lockFpRunBudget(tx, rc.run.Id)
-		if err != nil || locked.SettledAt > 0 {
+		if err != nil || locked.Result != "" {
 			return err
 		}
 		result.RunId = rc.run.Id
@@ -1446,8 +1517,20 @@ func (rc *auditRunCtx) noteOutcome(out SlotOutcome, status int) {
 	}
 }
 
+// l1Counter is the free counting endpoint a drift run recounts an L1 row
+// on (dr §13.1): the reference's, when the baseline's L1 vector was counted
+// there. Otherwise nil, and the row's count is read from an answer's usage.
+func (rc *auditRunCtx) l1Counter(row model.FpRunRequest) TokenCounter {
+	if row.Layer != LayerL1 || rc.run.Kind != model.FpRunKindDrift || rc.data.L1 == nil || rc.data.L1.Method != l1MethodCount {
+		return nil
+	}
+	counter, _ := rc.exec.(TokenCounter)
+	return counter
+}
+
 // dispatchSimple sends one L1, KBF or FC slot (dr §7.1-§7.3), classifies
-// the outcome and writes it with its charge.
+// the outcome and writes it with its charge. A drift run's L1 recount on
+// the free counting endpoint (l1Counter) is charged nothing.
 func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, state *slotState) {
 	attempt := row.Attempts + 1
 	req, err := rc.request(row)
@@ -1455,16 +1538,40 @@ func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, stat
 		t.failSlot(rc, row, err)
 		return
 	}
-	claimed, err := rc.claim(row.Id, attempt, rc.probeSide(), worstAmount(req, rc.price), false)
+	counter := rc.l1Counter(row)
+	worst := worstAmount(req, rc.price)
+	if counter != nil {
+		worst = Amount{}
+	}
+	claimed, err := rc.claim(row.Id, attempt, rc.probeSide(), worst, false)
 	if err != nil || !claimed {
 		t.fail(err)
 		return
 	}
 	state.claimed = attempt
-	resp, sendErr := rc.send(rc.exec, req)
+	var resp ProbeResponse
+	var sendErr error
+	charge := RequestCharge{PriceBasis: rc.price.Basis}
+	if counter != nil {
+		ctx, cancel := context.WithTimeout(t.ctx, rc.requestTimeout())
+		n, err := counter.CountInputTokens(ctx, req)
+		cancel()
+		var rejected *UpstreamError
+		switch {
+		case err == nil:
+			resp = ProbeResponse{Status: http.StatusOK, RequestSent: true}
+			resp.Usage.Input = &n
+		case errors.As(err, &rejected):
+			resp = ProbeResponse{Status: rejected.Status, RequestSent: true, Error: rejected}
+		default:
+			sendErr = err
+		}
+	} else {
+		resp, sendErr = rc.send(rc.exec, req)
+		charge = ChargeOf(req, resp, sendErr, rc.price)
+	}
 	now := t.now()
 	class := ClassifyE2EFailure(resp, sendErr)
-	charge := ChargeOf(req, resp, sendErr, rc.price)
 	deadline := rc.slotDeadline(row, 0)
 	maxAttempts := rc.suite.Schedule.MaxAttempts
 	out := ClassifySlotOutcome(class, resp.Status, attempt, maxAttempts, now, deadline, t.jitter(retryJitterSeconds))
@@ -1475,6 +1582,13 @@ func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, stat
 		switch row.Layer {
 		case LayerL1:
 			answer := ReadL1Answer(resp, sendErr, rc.suite.L1)
+			if counter != nil {
+				// A count has no answer text: it is valid when positive.
+				answer = AuditAnswer{}
+				if *resp.Usage.Input <= 0 {
+					answer.Invalid = AuditInvalidUsage
+				}
+			}
 			if answer.Invalid != "" {
 				invalid = answer.Invalid
 				if retry := RetryInvalidAnswer(attempt, maxAttempts, now, deadline, t.jitter(retryJitterSeconds)); retry.Action == SlotRetry {
@@ -1504,6 +1618,9 @@ func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, stat
 	}
 	fields := outcomeFields(out, resp, sendErr, now, invalid)
 	edit := rc.usageEdit(row, resp, sendErr, out)
+	if counter != nil {
+		fields["usage_state"], edit = model.FpUsageNone, nil
+	}
 	done, err := rc.complete(row.Id, attempt, rc.probeSide(), charge, true, fields, result, edit)
 	if err != nil {
 		t.fail(err)
@@ -1568,7 +1685,7 @@ func (t *auditTick) finalizeComplete(runs []model.FpRun, contexts map[int64]*aud
 		if !complete {
 			continue
 		}
-		finalized, err := finalizeAuditRun(t.ctx, id)
+		finalized, err := finalizeAuditRun(t.ctx, id, "", false)
 		if err != nil {
 			t.fail(fmt.Errorf("finalize run %d: %w", id, err))
 			t.finalizeFailed(id)
@@ -1607,9 +1724,9 @@ func (t *auditTick) afterFinalize(runID int64) {
 }
 
 // runComplete reports whether a run is ready to finalize (dr §6.6): it was
-// stopped or cancelled, every non-conditional planned slot has an outcome,
-// or its window ended more than the grace ago. A LINEUP layer short of k
-// valid turns gets its conditional spare first.
+// stopped or root cancelled it, its slots are done (auditSlotsDone), or its
+// window ended more than the grace ago. A LINEUP layer short of k valid
+// turns gets its conditional spare first.
 func (t *auditTick) runComplete(runID int64, rc *auditRunCtx) (bool, error) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
@@ -1617,7 +1734,7 @@ func (t *auditTick) runComplete(runID int64, rc *auditRunCtx) (bool, error) {
 	}
 	switch {
 	case run.Status == model.FpRunStatusCancelled:
-		return run.SettledAt == 0 && run.StartedAt > 0, nil
+		return run.Result == "" && run.StartedAt > 0, nil
 	case run.Status != model.FpRunStatusRunning:
 		return false, nil
 	}
@@ -1625,39 +1742,65 @@ func (t *auditTick) runComplete(runID int64, rc *auditRunCtx) (bool, error) {
 		return true, nil
 	}
 	now := t.now()
-	timeout := int64(max(t.s.AuditRequestTimeoutSeconds, 1))
-	if now > run.WindowEnd+max(int64(auditGraceMinSeconds), 2*timeout) {
+	if now > run.WindowEnd+auditGraceSeconds(int64(max(t.s.AuditRequestTimeoutSeconds, 1))) {
 		return true, nil
 	}
 	rows, err := model.ListFpRunRequests(runID)
 	if err != nil {
 		return false, err
 	}
+	var record AuditRecord
+	if run.LayerResults != "" {
+		if err := common.UnmarshalJsonStr(string(run.LayerResults), &record); err != nil {
+			// The finalize fails on it and counts the failure.
+			return true, nil
+		}
+	}
+	turns := 0
+	if version, err := model.GetFpMethodVersion(run.MethodVersion); err == nil && version != nil {
+		if def, err := LoadMethodDefinition(version); err == nil {
+			turns = def.Suite.Lineup.Turns
+		}
+	}
+	done, spare := auditSlotsDone(rows, record, turns)
+	switch {
+	case done:
+		return true, nil
+	case spare == nil:
+		return false, nil
+	case rc != nil && rc.isStopped():
+		return true, nil
+	}
+	if _, err := model.ActivateFpRunRequest(spare.Id, now); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// auditGraceSeconds is how long after its window's end a run waits for
+// its last slots (dr §6.6), for a request timeout of timeout seconds.
+func auditGraceSeconds(timeout int64) int64 {
+	return max(int64(auditGraceMinSeconds), 2*timeout)
+}
+
+// auditSlotsDone reports whether the slots of a running run are done (dr
+// §6.6): every further call of a compound slot and every non-conditional
+// planned row has an outcome, and no conditional LINEUP spare is still
+// needed (none is left, or the record holds turns valid turns). Otherwise
+// spare is the spare to activate next, or nil while slots are still out.
+func auditSlotsDone(rows []model.FpRunRequest, record AuditRecord, turns int) (done bool, spare *model.FpRunRequest) {
 	var spares []model.FpRunRequest
 	for _, r := range rows {
-		if r.ParentSeq != 0 {
-			// A compound slot still making its further calls.
-			if r.Status == model.FpRunRequestStatusSent || r.Status == model.FpRunRequestStatusPlanned {
-				return false, nil
-			}
-			continue
-		}
-		if r.Conditional && r.Status == model.FpRunRequestStatusPlanned {
+		pending := r.Status == model.FpRunRequestStatusPlanned || r.Status == model.FpRunRequestStatusSent
+		switch {
+		case r.ParentSeq == 0 && r.Conditional && r.Status == model.FpRunRequestStatusPlanned:
 			spares = append(spares, r)
-			continue
-		}
-		if r.Status == model.FpRunRequestStatusPlanned || r.Status == model.FpRunRequestStatusSent {
+		case pending:
 			return false, nil
 		}
 	}
 	if len(spares) == 0 {
 		return true, nil
-	}
-	var record AuditRecord
-	if run.LayerResults != "" {
-		if err := common.UnmarshalJsonStr(string(run.LayerResults), &record); err != nil {
-			return true, nil
-		}
 	}
 	valid := 0
 	if record.Lineup != nil {
@@ -1667,19 +1810,10 @@ func (t *auditTick) runComplete(runID int64, rc *auditRunCtx) (bool, error) {
 			}
 		}
 	}
-	turns := 0
-	if version, err := model.GetFpMethodVersion(run.MethodVersion); err == nil && version != nil {
-		if def, err := LoadMethodDefinition(version); err == nil {
-			turns = def.Suite.Lineup.Turns
-		}
-	}
-	if valid >= turns || rc != nil && rc.stopped {
+	if valid >= turns {
 		return true, nil
 	}
-	if _, err := model.ActivateFpRunRequest(spares[0].Id, now); err != nil {
-		return false, err
-	}
-	return false, nil
+	return false, &spares[0]
 }
 
 // finalizeFailed counts a failed finalize of a run in its progress; the

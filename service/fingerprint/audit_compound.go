@@ -177,10 +177,17 @@ func (rc *auditRunCtx) referenceCall(parent model.FpRunRequest, seq int, probeID
 			return refCallResult{invalid: compoundReasonInternal, started: result.started}
 		}
 		result.resp, result.err, result.text, result.invalid = resp, sendErr, text, invalid
-		if !retry || rc.isStopped() {
+		if !retry {
+			return result
+		}
+		// A retry that will not be made fails the child, so the run does not
+		// wait for it.
+		if rc.isStopped() {
+			t.fail(rc.abandonChild(child.Id, attempt, string(failureInterrupted)))
 			return result
 		}
 		if err := auditSleep(t.ctx, time.Duration(due-t.now())*time.Second); err != nil {
+			t.fail(rc.abandonChild(child.Id, attempt, string(failureInterrupted)))
 			return result
 		}
 		claimed, err := rc.claim(child.Id, attempt+1, BudgetSideReference, worst, true)
@@ -189,6 +196,7 @@ func (rc *auditRunCtx) referenceCall(parent model.FpRunRequest, seq int, probeID
 			t.fail(err)
 			return result
 		case !claimed:
+			t.fail(rc.abandonChild(child.Id, attempt, compoundReasonBudget))
 			result.invalid = compoundReasonBudget
 			return result
 		}
@@ -261,6 +269,9 @@ func (rc *auditRunCtx) countCall(parent model.FpRunRequest, seq int, probeID str
 			t.fail(cerr)
 			return 0, nil, false
 		}
+		if retry && rc.isStopped() {
+			t.fail(rc.abandonChild(child.Id, attempt, string(failureInterrupted)))
+		}
 		if !retry || rc.isStopped() {
 			if err == nil {
 				return n, nil, true
@@ -268,17 +279,15 @@ func (rc *auditRunCtx) countCall(parent model.FpRunRequest, seq int, probeID str
 			return 0, rejected, rejected != nil
 		}
 		claimed, cerr := rc.claim(child.Id, attempt+1, BudgetSideReference, Amount{}, true)
-		if cerr != nil || !claimed {
+		switch {
+		case cerr != nil:
 			t.fail(cerr)
+			return 0, nil, false
+		case !claimed:
+			t.fail(rc.abandonChild(child.Id, attempt, compoundReasonBudget))
 			return 0, nil, false
 		}
 	}
-}
-
-// sha256Hex is the hex SHA-256 of a reply text.
-func sha256Hex(text string) string {
-	sum := sha256.Sum256([]byte(text))
-	return hex.EncodeToString(sum[:])
 }
 
 // lineupTurnEdit stores a LINEUP turn in the record, replacing an earlier
@@ -307,8 +316,11 @@ func (t *auditTick) dispatchLineup(rc *auditRunCtx, row model.FpRunRequest, stat
 	}
 	session, found := rc.sessions[pick.SessionID]
 	req, err := rc.request(row)
-	if err != nil || !found {
-		t.failSlot(rc, row, cmpErr(err, errors.New("fingerprint: LINEUP session not in the run's batches")))
+	if err == nil && !found {
+		err = errors.New("fingerprint: LINEUP session not in the run's batches")
+	}
+	if err != nil {
+		t.failSlot(rc, row, err)
 		return
 	}
 	attempt := row.Attempts + 1
@@ -319,9 +331,12 @@ func (t *auditTick) dispatchLineup(rc *auditRunCtx, row model.FpRunRequest, stat
 	}
 	state.claimed = attempt
 	now := t.now()
+	// The turn's window starts at its first send. It is known in memory
+	// only: a retry in a later tick, after the context was rebuilt, falls
+	// back to the run's window end as its deadline (SlotDeadline).
 	rc.mu.Lock()
 	first := rc.firstSent[row.Id]
-	if first == 0 {
+	if first == 0 && row.Attempts == 0 {
 		first = now
 		rc.firstSent[row.Id] = now
 	}
@@ -399,8 +414,10 @@ func (rc *auditRunCtx) lineupReferences(row model.FpRunRequest, session LineupSe
 	}
 	wg.Wait()
 	texts := []string{audited}
+	// The spread of the reference calls' starts, over the calls that were
+	// sent (a call refused by the budget never started).
 	var earliest, latest int64
-	for i, res := range results {
+	for _, res := range results {
 		if res.invalid != "" && turn.Reason == "" {
 			turn.Reason = res.invalid
 			if res.invalid != compoundReasonBudget && res.invalid != compoundReasonInternal && res.invalid != AuditSkipReferenceUnavailable {
@@ -408,7 +425,10 @@ func (rc *auditRunCtx) lineupReferences(row model.FpRunRequest, session LineupSe
 			}
 		}
 		texts = append(texts, res.text)
-		if i == 0 || res.started < earliest {
+		if res.started <= 0 {
+			continue
+		}
+		if earliest == 0 || res.started < earliest {
 			earliest = res.started
 		}
 		latest = max(latest, res.started)
@@ -418,7 +438,8 @@ func (rc *auditRunCtx) lineupReferences(row model.FpRunRequest, session LineupSe
 		return turn
 	}
 	for _, text := range texts {
-		turn.ReplySHA256 = append(turn.ReplySHA256, sha256Hex(text))
+		sum := sha256.Sum256([]byte(text))
+		turn.ReplySHA256 = append(turn.ReplySHA256, hex.EncodeToString(sum[:]))
 	}
 	turn.Scores = probe.LineupScores(texts)
 	u := probe.LineupU(turn.Scores, 0, AuditStream(rc.seed, "lineup", row.Seq))
@@ -516,7 +537,8 @@ func (t *auditTick) dispatchL0(rc *auditRunCtx, row model.FpRunRequest, state *s
 				r.Skipped[LayerL0] = reason
 			}
 		}
-		result := model.FpProbeResult{Layer: LayerL0, Source: rc.source, ProbeId: l0ProbeCheck, RequestIdx: row.Seq, CreatedAt: t.now()}
+		result := model.FpProbeResult{Layer: LayerL0, Source: rc.source, ProbeId: l0ProbeCheck, RequestIdx: row.Seq, CreatedAt: t.now(),
+			InputTokens: model.FpTokensMissing, OutputTokens: model.FpTokensMissing, CachedTokens: model.FpTokensMissing, ReasoningTokens: model.FpTokensMissing}
 		if err := rc.attachResult(row.Id, result, edit); err != nil {
 			t.fail(err)
 		}
@@ -525,8 +547,11 @@ func (t *auditTick) dispatchL0(rc *auditRunCtx, row model.FpRunRequest, state *s
 	verdict, reason := probe.JudgeL0(obs)
 	check.Verdict, check.Reason = string(verdict), reason
 	check.TokensWithBlock, check.TokensWithoutBlock, check.Transformations = obs.TokensWithBlock, obs.TokensWithoutBlock, obs.Transformations
+	// The check is no answer of its own: its usage columns are missing, so
+	// the usage, cache and reasoning flags never count it.
 	result := model.FpProbeResult{Layer: LayerL0, Source: rc.source, ProbeId: l0ProbeCheck, RequestIdx: row.Seq, SignatureCheck: check.Verdict,
-		Valid: slices.Contains([]probe.L0Verdict{probe.L0Verified, probe.L0Failed, probe.L0Mismatch}, verdict), CreatedAt: t.now()}
+		Valid: slices.Contains([]probe.L0Verdict{probe.L0Verified, probe.L0Failed, probe.L0Mismatch}, verdict), CreatedAt: t.now(),
+		InputTokens: model.FpTokensMissing, OutputTokens: model.FpTokensMissing, CachedTokens: model.FpTokensMissing, ReasoningTokens: model.FpTokensMissing}
 	edit := func(r *AuditRecord) {
 		r.L0 = &AuditL0{Check: check, Verdict: check.Verdict, Reason: reason, Mode: r.Modes.L0}
 	}
@@ -594,12 +619,4 @@ func (t *auditTick) failSlot(rc *auditRunCtx, row model.FpRunRequest, err error)
 	fields := map[string]any{"status": model.FpRunRequestStatusFailed, "failure_class": string(failureInternal), "done_at": t.now()}
 	_, cerr = rc.complete(row.Id, attempt, rc.probeSide(), RequestCharge{}, false, fields, nil, nil)
 	t.fail(cerr)
-}
-
-// cmpErr is err, or fallback when err is nil.
-func cmpErr(err, fallback error) error {
-	if err != nil {
-		return err
-	}
-	return fallback
 }

@@ -1956,16 +1956,39 @@ func CountFpRunRequestCharges(tx *gorm.DB, runID int64) (FpRunRequestCharges, er
 	return c, nil
 }
 
-// ListStaleSentFpRunRequests returns the rows of the runs that were sent
-// before sentBefore and have no outcome.
-func ListStaleSentFpRunRequests(runIDs []int64, sentBefore int64) ([]FpRunRequest, error) {
+// ListStaleFpRunRequests returns the rows of the runs whose outcome was
+// lost before before: rows sent before it without an outcome, and further
+// calls of compound slots (child rows) left planned for a retry due before
+// it, whose worker is gone.
+func ListStaleFpRunRequests(runIDs []int64, before int64) ([]FpRunRequest, error) {
 	rows := []FpRunRequest{}
 	if len(runIDs) == 0 {
 		return rows, nil
 	}
-	err := DB.Where("run_id IN ? AND status = ? AND sent_at < ?", runIDs, FpRunRequestStatusSent, sentBefore).
+	err := DB.Where("run_id IN ? AND ((status = ? AND sent_at < ?) OR (status = ? AND parent_seq > 0 AND due_at < ?))",
+		runIDs, FpRunRequestStatusSent, before, FpRunRequestStatusPlanned, before).
 		Order("id").Find(&rows).Error
 	return rows, err
+}
+
+// FailPlannedFpRunRequest fails a child row left planned for a retry that
+// will not be made (the retry was refused, or its worker is gone) with
+// fields, which must set the failed status. It reports false, without an
+// error, when the row is no longer planned at attempts.
+func FailPlannedFpRunRequest(tx *gorm.DB, id int64, attempts int, fields map[string]any) (bool, error) {
+	if status, _ := fields["status"].(string); status != FpRunRequestStatusFailed {
+		return false, errors.New("fp_run_requests: a planned row can only be failed")
+	}
+	if err := checkFpUpdateFields("fp_run_requests", fields); err != nil {
+		return false, err
+	}
+	result := tx.Model(&FpRunRequest{}).
+		Where("id = ? AND status = ? AND attempts = ?", id, FpRunRequestStatusPlanned, attempts).
+		Updates(fields)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
 }
 
 // ActivateFpRunRequest turns a conditional planned row (a spare) into an
@@ -2045,13 +2068,13 @@ func ClaimPendingFpRun(tx *gorm.DB, id, now int64) (bool, error) {
 }
 
 // fpRunBudgetColumns are the columns LockFpRunBudget reads.
-var fpRunBudgetColumns = []string{"id", "kind", "status", "model_key", "created_at", "started_at", "budget_day", "budget_line",
+var fpRunBudgetColumns = []string{"id", "kind", "status", "result", "model_key", "created_at", "started_at", "budget_day", "budget_line",
 	"tokens_used", "cost_estimate", "ref_tokens_used", "ref_cost_usd", "reserved_tokens", "reserved_usd",
 	"ref_reserved_tokens", "ref_reserved_usd", "settled_at"}
 
-// LockFpRunBudget returns the kind, status, times and budget columns of a
-// run, locked until tx ends, or gorm.ErrRecordNotFound: the run row lock the
-// budget guard and settlement take before the pool rows.
+// LockFpRunBudget returns the kind, status, result, times and budget
+// columns of a run, locked until tx ends, or gorm.ErrRecordNotFound: the run
+// row lock the budget guard and settlement take before the pool rows.
 func LockFpRunBudget(tx *gorm.DB, id int64) (*FpRun, error) {
 	var run FpRun
 	if err := lockForUpdate(tx).Select(fpRunBudgetColumns).First(&run, "id = ?", id).Error; err != nil {
@@ -2236,11 +2259,12 @@ func ListDuePendingFpRuns(kinds []string, now int64, limit int) ([]FpRun, error)
 }
 
 // ListFpRunsCancelledWhileRunning returns the runs of kinds that root
-// cancelled after they started and that were not settled yet, oldest
-// first, at most limit rows: their finalize still has to settle their
-// budget and log what they sent. LayerResults is not loaded.
+// cancelled after they started and that were not finalized yet (no
+// result), oldest first, at most limit rows: their finalize still has to
+// judge, settle and log what they sent. A settlement by the maintenance
+// reconciliation does not finalize a run. LayerResults is not loaded.
 func ListFpRunsCancelledWhileRunning(kinds []string, limit int) ([]FpRun, error) {
-	query := DB.Model(&FpRun{}).Where("kind IN ? AND status = ? AND started_at > 0 AND settled_at = 0", kinds, FpRunStatusCancelled).
+	query := DB.Model(&FpRun{}).Where("kind IN ? AND status = ? AND started_at > 0 AND result = ?", kinds, FpRunStatusCancelled, "").
 		Omit("layer_results").Order("id")
 	if limit > 0 {
 		query = query.Limit(limit)

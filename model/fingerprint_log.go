@@ -684,6 +684,14 @@ func ListFpBaselinesByStatusTx(tx *gorm.DB, modelKey string, statuses []string) 
 	return baselines, err
 }
 
+// ListFpBaselinesInStatuses returns the baselines of every model in one of
+// statuses, newest first.
+func ListFpBaselinesInStatuses(statuses []string) ([]FpBaseline, error) {
+	baselines := []FpBaseline{}
+	err := DB.Where("status IN ?", statuses).Order("id DESC").Find(&baselines).Error
+	return baselines, err
+}
+
 // LockFpBaseline returns the baseline locked until tx ends, or
 // gorm.ErrRecordNotFound.
 func LockFpBaseline(tx *gorm.DB, id int64) (*FpBaseline, error) {
