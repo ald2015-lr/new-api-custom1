@@ -3278,6 +3278,7 @@
     "Generate tokens from the Tokens page; you can scope them to specific models, groups, IPs, and rate-limits.": "Создавайте токены на странице «Токены». Их можно ограничить моделями, группами, IP и лимитами частоты.",
     "Generate within Opus's free limits when Anlas run out": "Генерировать в бесплатных пределах Opus, когда не хватает Anlas",
     "Generated image": "Сгенерированное изображение",
+    "Generated within NovelAI's free limits": "Сгенерировано в бесплатных пределах NovelAI",
     "Generating new codes will invalidate all existing backup codes.": "Генерация новых кодов аннулирует все существующие резервные коды.",
     "Generating...": "Создание...",
     "Generation quality preset": "Пресет качества генерации",

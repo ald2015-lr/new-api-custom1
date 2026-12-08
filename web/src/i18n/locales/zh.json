@@ -3278,6 +3278,7 @@
     "Generate tokens from the Tokens page; you can scope them to specific models, groups, IPs, and rate-limits.": "在「令牌」页面生成 API Key，可以按模型、分组、IP、速率等维度精细化授权。",
     "Generate within Opus's free limits when Anlas run out": "Anlas 不足时按 Opus 免费规格出图",
     "Generated image": "生成的图像",
+    "Generated within NovelAI's free limits": "已按 NovelAI 免费规格生成",
     "Generating new codes will invalidate all existing backup codes.": "生成新代码将使所有现有备份代码失效。",
     "Generating...": "生成中...",
     "Generation quality preset": "生成质量预设",
