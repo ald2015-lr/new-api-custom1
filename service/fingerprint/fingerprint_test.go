@@ -5705,7 +5705,7 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.NoError(t, model.InsertSentFpRunRequestChild(model.DB, &child))
 		assert.Equal(t, model.FpRunRequestStatusSent, child.Status)
 		require.Error(t, model.InsertSentFpRunRequestChild(model.DB, &model.FpRunRequest{RunId: run.Id, ParentSeq: 3, Seq: 1}), "child seqs are unique")
-		stale, err := model.ListStaleSentFpRunRequests([]int64{run.Id}, child.SentAt+1)
+		stale, err := model.ListStaleFpRunRequests([]int64{run.Id}, child.SentAt+1)
 		require.NoError(t, err)
 		require.Len(t, stale, 1)
 		all, err := model.ListFpRunRequests(run.Id)
@@ -6347,15 +6347,36 @@ func TestAuditLayerModes(t *testing.T) {
 	// a flag under flag_only and hard evidence under hard, and an
 	// unavailable signature is a flag in both modes. A stopped run keeps its
 	// judged layers but is INCONCLUSIVE with the stop as its reason.
+	//
+	// L1 is judged against the library of every active and stale baseline
+	// and its discriminators (dr §7.1), one entry per model, official
+	// measurements first: an answer that matches a sibling of the claimed
+	// model's family is indistinguishable, not a hidden prompt, and one that
+	// matches a model of another family names it as compatible.
 	runtime := CurrentMethodDefinition(s)
 	type modes struct{ l1, lineup, l0 string }
 	defaults := modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeFlagOnly}
-	ownVector, otherVector := judge.L1Vector{}, judge.L1Vector{}
+	ownVector, otherVector, siblingVector, thirdVector := judge.L1Vector{}, judge.L1Vector{}, judge.L1Vector{}, judge.L1Vector{}
 	for i, str := range probe.L1Strings {
-		ownVector[str.ID], otherVector[str.ID] = 10+i, 10+3*i
+		ownVector[str.ID], otherVector[str.ID], siblingVector[str.ID], thirdVector[str.ID] = 10+i, 10+3*i, 12+i, 10+5*i
 	}
 	data := BaselineData{ModelKey: "model-a", Vendor: VendorOpenAI, L1: &BaselineL1{Method: "count_endpoint", Family: "fam-a", Vector: ownVector},
-		Discriminators: []BaselineDiscriminator{{ReferenceID: 2, ModelKey: "model-b", L1: &BaselineL1{Method: "count_endpoint", Family: "fam-b", Vector: otherVector}}}}
+		Discriminators: []BaselineDiscriminator{{ReferenceID: 2, ModelKey: "model-b", SourceType: SourceTypeOfficial,
+			L1: &BaselineL1{Method: "count_endpoint", Family: "fam-b", Vector: otherVector}}}}
+	catalogued := func(modelKey, family string, vector judge.L1Vector) model.LongText {
+		return model.LongText(testJSON(t, BaselineData{ModelKey: modelKey, Vendor: VendorOpenAI, L1: &BaselineL1{Method: "count_endpoint", Family: family, Vector: vector}}))
+	}
+	// The catalogue: the run's own baseline, a sibling of model-a's family,
+	// a model of another family measured through a router, a router
+	// measurement of model-b that the official discriminator measurement
+	// outranks, and a baseline whose data does not read.
+	library := auditL1Library(&model.FpBaseline{Id: 10, ModelKey: "model-a"}, data, []model.FpBaseline{
+		{Id: 10, ModelKey: "model-a", SourceType: SourceTypeOfficial, Data: catalogued("model-a", "fam-a", ownVector)},
+		{Id: 11, ModelKey: "model-c", SourceType: SourceTypeOfficial, Data: catalogued("model-c", "fam-a", siblingVector)},
+		{Id: 12, ModelKey: "model-d", SourceType: SourceTypeOpenRouter, Data: catalogued("model-d", "fam-d", thirdVector)},
+		{Id: 13, ModelKey: "model-b", SourceType: SourceTypeOpenRouter, Data: catalogued("model-b", "fam-b", siblingVector)},
+		{Id: 14, ModelKey: "model-e", SourceType: SourceTypeOfficial, Data: "{"},
+	})
 	type layerCase struct {
 		name    string
 		suite   modes // the method's current modes
@@ -6370,10 +6391,19 @@ func TestAuditLayerModes(t *testing.T) {
 		hard        []string
 		validLayers int
 		flags       map[string]string // flag -> detail
+		l1Outcome   judge.L1Outcome
+		compatible  []string
 	}
 	for _, c := range []layerCase{
+		{name: "L1 matches a catalogued sibling", suite: defaults, started: defaults, l1: siblingVector,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{},
+			l1Outcome: judge.L1Indistinguishable, compatible: []string{"model-a", "model-c"}},
+		{name: "L1 matches a catalogued model of another family", suite: defaults, started: defaults, l1: thirdVector,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL1Mismatch: "model-d"},
+			l1Outcome: judge.L1Mismatch, compatible: []string{"model-d"}},
 		{name: "L1 mismatch, flag_only", suite: defaults, started: defaults, l1: otherVector,
-			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL1Mismatch: "model-b"}},
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL1Mismatch: "model-b"},
+			l1Outcome: judge.L1Mismatch, compatible: []string{"model-b"}},
 		{name: "L1 mismatch, hard", suite: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, started: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, l1: otherVector,
 			result: judge.ResultReject, reason: "hard_evidence", hard: []string{judge.HardL1Mismatch}, flags: map[string]string{}},
 		{name: "L1 mismatch, hard now but flag_only at the start", suite: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, started: defaults, l1: otherVector,
@@ -6404,7 +6434,7 @@ func TestAuditLayerModes(t *testing.T) {
 		suite := *runtime.Suite.Audit
 		suite.L1.Evidence, suite.Lineup.Evidence, suite.L0.Evidence = c.suite.l1, c.suite.lineup, c.suite.l0
 		in := finalizeInput{run: &model.FpRun{Id: 1, Kind: model.FpRunKindE2E}, def: runtime, suite: suite, data: data, seed: 3, stop: c.stop,
-			record: AuditRecord{Modes: AuditModes{L1: c.started.l1, Lineup: c.started.lineup, L0: c.started.l0}}}
+			record: AuditRecord{Modes: AuditModes{L1: c.started.l1, Lineup: c.started.lineup, L0: c.started.l0}}, l1Library: library}
 		seq := 0
 		add := func(layer, probeID string, round, sample int, result *model.FpProbeResult) {
 			seq++
@@ -6448,6 +6478,9 @@ func TestAuditLayerModes(t *testing.T) {
 		assert.Equal(t, c.flags, flags, c.name)
 		if c.l1 != nil {
 			assert.Equal(t, c.started.l1, out.record.L1.Mode, c.name)
+		}
+		if c.l1Outcome != "" {
+			assert.Equal(t, [2]any{c.l1Outcome, c.compatible}, [2]any{out.record.L1.Result.Outcome, out.record.L1.Result.Compatible}, c.name)
 		}
 		if c.lineupU > 0 {
 			assert.Equal(t, [2]any{c.started.lineup, runtime.Suite.Lineup.Turns}, [2]any{out.record.Lineup.Evidence, out.record.Lineup.Result.K}, c.name)
@@ -11708,11 +11741,14 @@ const fakeLineupReply = "Here is the next step of the garden plan, with the beds
 // its text, honestly (the baseline's L1 counts, the KBF reference values,
 // FC answers in the reference's 3:2 mix, a signed mint) or as a substitute
 // (other L1 counts, wrong KBF values, always the second FC category). From
-// call failAfter on it answers 401.
+// call failAfter on it answers 401; its first errorCalls calls answer 500
+// with an error body that echoes errorEcho.
 type fakeAuditSite struct {
 	substitute bool
 	models     []string
 	failAfter  int64
+	errorCalls int64
+	errorEcho  string
 	calls      atomic.Int64
 	mu         sync.Mutex
 	fcAsked    map[string]int
@@ -11728,6 +11764,11 @@ func (s *fakeAuditSite) Do(_ context.Context, req ProbeRequest) (ProbeResponse, 
 	n := s.calls.Add(1)
 	if s.failAfter > 0 && n >= s.failAfter {
 		return ProbeResponse{Status: http.StatusUnauthorized, Error: &UpstreamError{Status: http.StatusUnauthorized, Type: "invalid_request_error", Code: "invalid_api_key"}}, nil
+	}
+	if n <= s.errorCalls {
+		body := `{"error":{"type":"server_error","message":"upstream echoed ` + s.errorEcho + `"}}`
+		return ProbeResponse{Status: http.StatusInternalServerError, Body: []byte(body), Text: s.errorEcho,
+			Error: &UpstreamError{Status: http.StatusInternalServerError, Type: "server_error", Message: "upstream echoed " + s.errorEcho, Raw: body}}, nil
 	}
 	ok := func(text string, input int) (ProbeResponse, error) {
 		return ProbeResponse{Status: 200, Text: text, FinishReason: FinishStop, Usage: fakeUsage(input, 6),
@@ -11797,7 +11838,7 @@ func (r *fakeAuditReference) CountInputTokens(_ context.Context, req ProbeReques
 // with fake sides and a fake clock: every wait of the tick advances it.
 // The baseline has a discriminator, model-b, whose registration answered
 // every FC question with the second category, and model-b has an active
-// baseline whose calibration tells model-a from it.
+// baseline with the same L1 vector whose calibration tells model-a from it.
 type auditRunTest struct {
 	*auditStartFixture
 	site *fakeAuditSite
@@ -11843,8 +11884,10 @@ func newAuditRunTest(t *testing.T) *auditRunTest {
 		"source_type": SourceTypeOfficial, "g1": 0.9, "g1_answers": 60, "l1": map[string]any{"method": "count_endpoint", "family": "fam-b", "vector": discVector}}}
 	f.setData(t, f.data)
 	require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"calibration": `{"distinguish":{"model-b":1}}`}))
+	otherData := testBaselineData(t, "model-b")
+	otherData["l1"] = map[string]any{"method": "count_endpoint", "family": "fam-b", "vector": discVector}
 	other := &model.FpBaseline{ModelKey: "model-b", SourceType: SourceTypeOfficial, ReferenceId: discRef, MethodVersion: f.version,
-		CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, testBaselineData(t, "model-b"))),
+		CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, otherData)),
 		Calibration: model.LongText(`{"distinguish":{"model-a":1}}`), LogIndex: model.FpLogIndexNone}
 	require.NoError(t, model.CreateFpBaseline(model.DB, other))
 	f.openLog(t)
@@ -11912,6 +11955,36 @@ func (rt *auditRunTest) record(t *testing.T, run *model.FpRun) AuditRecord {
 	return record
 }
 
+// claimPlanned claims a planned slot of layer of a run for its next attempt,
+// as a worker does before it sends, and returns the row as it was.
+func (rt *auditRunTest) claimPlanned(t *testing.T, runID int64, layer string) model.FpRunRequest {
+	t.Helper()
+	rows, err := model.ListFpRunRequests(runID)
+	require.NoError(t, err)
+	for _, r := range rows {
+		if r.ParentSeq == 0 && !r.Conditional && r.Status == model.FpRunRequestStatusPlanned && r.Layer == layer {
+			claimed, err := model.ClaimFpRunRequest(model.DB, r.Id, r.Attempts+1, rt.log.now.Load())
+			require.NoError(t, err)
+			require.True(t, claimed)
+			return r
+		}
+	}
+	require.FailNow(t, "no planned slot", "run %d layer %s", runID, layer)
+	return model.FpRunRequest{}
+}
+
+// pipeline records in runs the runs the post-audit pipeline is called for
+// until the test ends.
+func (rt *auditRunTest) pipeline(t *testing.T, runs *[]int64) {
+	t.Helper()
+	previous := afterAudit
+	afterAudit = func(_ context.Context, runID int64) error {
+		*runs = append(*runs, runID)
+		return nil
+	}
+	t.Cleanup(func() { afterAudit = previous })
+}
+
 // auditEntries are the audit entries of a run.
 func auditEntries(t *testing.T, runID int64) []AuditBody {
 	t.Helper()
@@ -11925,22 +11998,28 @@ func auditEntries(t *testing.T, runID int64) []AuditBody {
 }
 
 // requireSettled checks that a finished run is settled and left no row
-// planned or sent, and that its usage columns are the sum of its rows'.
+// planned or sent, and that its usage columns (tokens and USD, audited and
+// reference) are the sum of its rows' charges.
 func requireSettled(t *testing.T, run *model.FpRun) []model.FpRunRequest {
 	t.Helper()
 	assert.Positive(t, run.SettledAt, "run %d is settled", run.Id)
 	rows, err := model.ListFpRunRequests(run.Id)
 	require.NoError(t, err)
 	var audited, reference int64
+	var auditedUSD, referenceUSD float64
 	for _, r := range rows {
 		assert.NotContains(t, []string{model.FpRunRequestStatusPlanned, model.FpRunRequestStatusSent}, r.Status, "row %d/%d", r.ParentSeq, r.Seq)
 		if r.SlotRole == model.FpSlotRoleReference {
 			reference += r.InputTokens + r.OutputTokens
+			referenceUSD += r.CostUsd
 		} else {
 			audited += r.InputTokens + r.OutputTokens
+			auditedUSD += r.CostUsd
 		}
 	}
 	assert.Equal(t, [2]int64{audited, reference}, [2]int64{run.TokensUsed, run.RefTokensUsed}, "the run's usage is its rows' charges")
+	assert.InDelta(t, auditedUSD, run.CostEstimate, 1e-9, "the run's audited USD is its rows'")
+	assert.InDelta(t, referenceUSD, run.RefCostUsd, 1e-9, "the run's reference USD is its rows'")
 	return rows
 }
 
@@ -11955,10 +12034,13 @@ func requireSettled(t *testing.T, run *model.FpRun) []model.FpRunRequest {
 func TestAuditRunEndToEnd(t *testing.T) {
 	t.Run("honest", func(t *testing.T) {
 		rt := newAuditRunTest(t)
+		var piped []int64
+		rt.pipeline(t, &piped)
 		start := rt.log.now.Load()
 		created := rt.newRun(t, model.FpRunKindE2E, start)
 		total := rt.runToEnd(t, model.FpRunKindE2E, created.Id)
 		assert.Equal(t, [3]int{1, 1, 0}, [3]int{total.RunsStarted, total.RunsFinalized, total.Stops})
+		assert.Equal(t, []int64{created.Id}, piped, "the post-audit pipeline ran once, after the finalize")
 
 		run := rt.run(t, created.Id)
 		assert.Equal(t, [4]any{model.FpRunStatusSucceeded, judge.ResultPass, "valid_layers", 2},
@@ -12014,6 +12096,27 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		assert.Equal(t, rt.site.calls.Load(), audited, "each attempt sent once")
 		assert.Equal(t, int64(run.ProbesSent), audited)
 		assert.Equal(t, [2]int64{16, 2}, [2]int64{rt.ref.calls.Load(), rt.ref.counts.Load()}, "no paid replay: the item added tokens")
+		// Each reference call has its child row with its own charge: a
+		// LINEUP reference reply (40 in, 9 out) at the reference price of 2
+		// and 8 USD per million, an L0 count nothing.
+		children := map[string]int{}
+		for _, r := range rows {
+			if r.SlotRole != model.FpSlotRoleReference {
+				continue
+			}
+			children[r.Layer]++
+			charge := [4]any{r.Status, r.InputTokens, r.OutputTokens, r.Attempts}
+			switch r.Layer {
+			case LayerLineup:
+				assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, int64(40), int64(9), 1}, charge, "row %d/%d", r.ParentSeq, r.Seq)
+				assert.InDelta(t, (40*2+9*8)/1e6, r.CostUsd, 1e-12, "row %d/%d", r.ParentSeq, r.Seq)
+			case LayerL0:
+				assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, int64(0), int64(0), 1}, charge, "row %d/%d", r.ParentSeq, r.Seq)
+				assert.Zero(t, r.CostUsd)
+			}
+		}
+		assert.Equal(t, map[string]int{LayerLineup: 16, LayerL0: 2}, children)
+		assert.InDelta(t, 16*(40*2+9*8)/1e6, run.RefCostUsd, 1e-9, "the reference spend is the child rows'")
 
 		bodies := auditEntries(t, run.Id)
 		require.Len(t, bodies, 1)
@@ -12040,6 +12143,13 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, digest, body.Results)
 		assert.Equal(t, 49, body.Results.Count, "one result per answered slot")
+		for _, res := range results {
+			if res.Layer == LayerL0 {
+				// The check is no answer: the usage flags never count it.
+				assert.Equal(t, [4]int{model.FpTokensMissing, model.FpTokensMissing, model.FpTokensMissing, model.FpTokensMissing},
+					[4]int{res.InputTokens, res.OutputTokens, res.CachedTokens, res.ReasoningTokens})
+			}
+		}
 
 		// A second finalize, and another tick, append nothing.
 		require.NoError(t, FinalizeAuditRun(rt.ctx, run.Id))
@@ -12162,19 +12272,7 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		out, err := StartAuditRun(rt.ctx, created.Id, now)
 		require.NoError(t, err)
 		require.True(t, out.Started)
-		rows, err := model.ListFpRunRequests(created.Id)
-		require.NoError(t, err)
-		var slot model.FpRunRequest
-		for _, r := range rows {
-			if r.Layer == LayerL1 {
-				slot = r
-				break
-			}
-		}
-		require.NotZero(t, slot.Id)
-		claimed, err := model.ClaimFpRunRequest(model.DB, slot.Id, 1, now)
-		require.NoError(t, err)
-		require.True(t, claimed)
+		slot := rt.claimPlanned(t, created.Id, LayerL1)
 		rt.log.now.Add(int64(operation_setting.GetFingerprintSetting().AuditRequestTimeoutSeconds) + auditStaleExtraSeconds + 1)
 
 		rt.tick(t, model.FpRunKindE2E)
@@ -12202,6 +12300,9 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
 		rt.tick(t, model.FpRunKindE2E)
 		require.Positive(t, rt.run(t, created.Id).ProbesSent)
+		// A slot is in flight when the record breaks: the failed run
+		// charges it the least estimate at the reference's price.
+		lost := rt.claimPlanned(t, created.Id, LayerKBF)
 		require.NoError(t, model.UpdateFpRun(created.Id, map[string]any{"layer_results": "{"}))
 		for i := range auditFinalizeMaxFailures {
 			s := rt.tick(t, model.FpRunKindE2E)
@@ -12211,7 +12312,12 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		run := rt.run(t, created.Id)
 		assert.Equal(t, [4]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopInternalError, model.FpLogIndexNone},
 			[4]any{run.Status, run.Result, run.DecisionReason, run.LogIndex})
-		requireSettled(t, run)
+		for _, r := range requireSettled(t, run) {
+			if r.Id == lost.Id {
+				assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true}, [3]any{r.Status, r.FailureClass, r.Estimated})
+				assert.Positive(t, r.CostUsd)
+			}
+		}
 		assert.Empty(t, auditEntries(t, run.Id))
 
 		// The maintenance replay logs it with its stored columns.
@@ -12225,6 +12331,8 @@ func TestAuditRunEndToEnd(t *testing.T) {
 
 	t.Run("lab run", func(t *testing.T) {
 		rt := newAuditRunTest(t)
+		var piped []int64
+		rt.pipeline(t, &piped)
 		now := rt.log.now.Load()
 		created := rt.newRun(t, model.FpRunKindE2E, now)
 		out, err := StartAuditRun(rt.ctx, created.Id, now)
@@ -12236,6 +12344,280 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, judge.ResultPass, model.FpLogIndexNone}, [3]any{run.Status, run.Result, run.LogIndex})
 		requireSettled(t, run)
 		assert.Empty(t, auditEntries(t, run.Id), "a lab run is never logged as an audit")
+		// No model status: the post-audit pipeline never sees a lab run, so
+		// the status row its start locked holds nothing of it.
+		assert.Empty(t, piped)
+		var statuses []model.FpModelStatus
+		require.NoError(t, model.DB.Where("model_key = ?", run.ModelKey).Find(&statuses).Error)
+		for _, st := range statuses {
+			assert.Equal(t, [4]any{"", int64(0), 0, ""}, [4]any{st.State, st.LastRunAt, st.Runs7d, st.Layers}, "status %s", st.Path)
+		}
+	})
+
+	t.Run("first-tick stops", func(t *testing.T) {
+		// dr §21: a tampered account row or a reference channel in a user
+		// group stops the run at its first tick, before any probe: no
+		// entry, one notice.
+		for _, c := range []struct {
+			name, stop, notice string
+			setup              func(t *testing.T, rt *auditRunTest)
+		}{
+			{"tampered account", AuditStopAccountTampered, NoticeAuditAccountTampered, func(t *testing.T, rt *auditRunTest) {
+				previous := newAuditedExecutor
+				newAuditedExecutor = func(acc *model.FpAuditAccount, _ *operation_setting.FingerprintSetting, _ Deps, _ ClientProfile) (auditedExecutor, E2ETarget, error) {
+					// The account's user row no longer matches: the row
+					// check refuses it.
+					return nil, E2ETarget{Origin: "https://api.example.com"}, CheckAuditAccountRows(&model.FpAuditAccount{Id: acc.Id}, "")
+				}
+				t.Cleanup(func() { newAuditedExecutor = previous })
+			}},
+			{"reference channel in a user group", AuditStopReferenceGroupLeak, NoticeReferenceGroupLeak, func(t *testing.T, rt *auditRunTest) {
+				require.NoError(t, model.DB.Create(&model.Channel{Id: 77, Type: constant.ChannelTypeOpenAI, Name: "ref-leak", Key: "sk-channel",
+					Group: "default", Status: common.ChannelStatusEnabled}).Error)
+				require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", rt.reference.Id).Update("channel_id", 77).Error)
+			}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				rt := newAuditRunTest(t)
+				c.setup(t, rt)
+				created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+				s := rt.tick(t, model.FpRunKindE2E)
+				assert.Equal(t, [4]int{1, 0, 1, 1}, [4]int{s.RunsStarted, s.SlotsSent, s.Stops, s.RunsFinalized})
+				run := rt.run(t, created.Id)
+				assert.Equal(t, [5]any{model.FpRunStatusFailed, judge.ResultInconclusive, c.stop, model.FpLogIndexNone, 0},
+					[5]any{run.Status, run.Result, run.DecisionReason, run.LogIndex, run.ProbesSent})
+				assert.Equal(t, c.stop, rt.record(t, run).Stop)
+				requireSettled(t, run)
+				assert.Zero(t, rt.site.calls.Load())
+				assert.Empty(t, auditEntries(t, run.Id))
+				var notices int64
+				require.NoError(t, model.DB.Model(&model.FpAdminNotice{}).Where("kind = ?", c.notice).Count(&notices).Error)
+				assert.Equal(t, int64(1), notices)
+			})
+		}
+	})
+
+	t.Run("an upstream error body", func(t *testing.T) {
+		// dr §21: an error body that echoes a marker reaches no column of
+		// the runner's tables and no server log line.
+		rt := newAuditRunTest(t)
+		logs := captureServerLogs(t)
+		const marker = "fp-echo-marker-5c1e9a"
+		rt.site.errorCalls, rt.site.errorEcho = 12, marker
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		run := rt.run(t, created.Id)
+		rows := requireSettled(t, run)
+		retried := 0
+		for _, r := range rows {
+			if r.ParentSeq == 0 && r.Attempts > 1 {
+				retried++
+			}
+		}
+		assert.Positive(t, retried, "the 500 answers were retried")
+		assert.Len(t, auditEntries(t, run.Id), 1)
+		for _, table := range []string{"fp_runs", "fp_run_requests", "fp_probe_results", "fp_log_entries", "fp_admin_notices"} {
+			var records []map[string]any
+			require.NoError(t, model.DB.Table(table).Find(&records).Error)
+			for _, record := range records {
+				for column, value := range record {
+					text := ""
+					switch v := value.(type) {
+					case string:
+						text = v
+					case []byte:
+						text = string(v)
+					}
+					assert.NotContains(t, text, marker, "%s.%s", table, column)
+				}
+			}
+		}
+		assert.NotContains(t, logs.String(), marker)
+	})
+
+	t.Run("finalize from outside the tick", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.tick(t, model.FpRunKindE2E)
+		require.Equal(t, model.FpRunStatusRunning, rt.run(t, created.Id).Status)
+
+		// A running run that is still sending is not judged from part of
+		// its slots.
+		require.ErrorIs(t, FinalizeAuditRun(rt.ctx, created.Id), ErrAuditRunIncomplete)
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusRunning, "", int64(0)}, [3]any{run.Status, run.Result, run.SettledAt})
+		require.Error(t, FinalizeAuditRunStopped(rt.ctx, created.Id, ""), "a stopped finalize needs its reason")
+
+		// A slot was in flight when its worker died; the orphan sweep
+		// finalizes the run as interrupted (dr §11 step 3): the slot is
+		// charged its worst case and counted, the rest are skipped, and the
+		// run is logged with the stop as its abort reason.
+		lost := rt.claimPlanned(t, created.Id, LayerKBF)
+		require.NoError(t, FinalizeAuditRunStopped(rt.ctx, created.Id, AuditStopInterrupted))
+
+		run = rt.run(t, created.Id)
+		assert.Equal(t, [4]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopInterrupted, AuditStopInterrupted},
+			[4]any{run.Status, run.Result, run.DecisionReason, run.Error})
+		assert.Equal(t, AuditStopInterrupted, rt.record(t, run).Stop)
+		rows := requireSettled(t, run)
+		attempts, skipped := int64(0), 0
+		for _, r := range rows {
+			if r.SlotRole != model.FpSlotRoleReference {
+				attempts += int64(r.Attempts)
+			}
+			if r.Status == model.FpRunRequestStatusSkipped {
+				skipped++
+			}
+			if r.Id == lost.Id {
+				assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true}, [3]any{r.Status, r.FailureClass, r.Estimated})
+				assert.Positive(t, r.CostUsd, "charged its worst case")
+			}
+		}
+		assert.Positive(t, skipped)
+		assert.Equal(t, [2]int64{attempts, rt.site.calls.Load() + 1}, [2]int64{int64(run.ProbesSent), attempts}, "the lost attempt counts as sent")
+		bodies := auditEntries(t, run.Id)
+		require.Len(t, bodies, 1)
+		assert.Equal(t, [2]any{AuditStopInterrupted, run.ProbesSent}, [2]any{bodies[0].AbortReason, bodies[0].ProbesSent})
+
+		// Again, by either path: nothing more.
+		require.NoError(t, FinalizeAuditRunStopped(rt.ctx, created.Id, AuditStopInterrupted))
+		require.NoError(t, FinalizeAuditRun(rt.ctx, created.Id))
+		assert.Len(t, auditEntries(t, run.Id), 1)
+		assert.Equal(t, run.SettledAt, rt.run(t, created.Id).SettledAt)
+	})
+
+	t.Run("root cancels running runs", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		inFlight := rt.newRun(t, model.FpRunKindE2E, now)
+		settled := rt.newRun(t, model.FpRunKindE2E, now)
+		for _, run := range []*model.FpRun{inFlight, settled} {
+			out, err := StartAuditRun(rt.ctx, run.Id, now)
+			require.NoError(t, err)
+			require.True(t, out.Started)
+		}
+		rt.tick(t, model.FpRunKindE2E)
+		for _, run := range []*model.FpRun{inFlight, settled} {
+			require.Positive(t, rt.run(t, run.Id).ProbesSent)
+		}
+		// One run has a slot in flight when root cancels it; the other was
+		// settled by the ledger reconciliation before its finalize (dr §11
+		// step 9). Both are still judged, settled once and logged once.
+		lost := rt.claimPlanned(t, inFlight.Id, LayerFC)
+		for _, run := range []*model.FpRun{inFlight, settled} {
+			cancelled, err := model.CancelFpRun(run.Id, "root")
+			require.NoError(t, err)
+			require.True(t, cancelled)
+		}
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			_, err := SettleRun(tx, settled.Id, rt.log.now.Load())
+			return err
+		}))
+		settledAt := rt.run(t, settled.Id).SettledAt
+		require.Positive(t, settledAt)
+		callsBefore := rt.site.calls.Load()
+
+		s := rt.tick(t, model.FpRunKindE2E)
+		assert.Equal(t, [2]int{2, 0}, [2]int{s.RunsFinalized, s.SlotsSent})
+		assert.Equal(t, callsBefore, rt.site.calls.Load(), "a cancelled run sends nothing more")
+		for _, created := range []*model.FpRun{inFlight, settled} {
+			run := rt.run(t, created.Id)
+			assert.Equal(t, [3]any{model.FpRunStatusCancelled, judge.ResultInconclusive, AuditStopCancelled}, [3]any{run.Status, run.Result, run.DecisionReason})
+			assert.Equal(t, AuditStopCancelled, rt.record(t, run).Stop)
+			bodies := auditEntries(t, run.Id)
+			require.Len(t, bodies, 1)
+			assert.Equal(t, [2]any{AuditStopCancelled, run.ProbesSent}, [2]any{bodies[0].AbortReason, bodies[0].ProbesSent})
+			if created == settled {
+				assert.Equal(t, settledAt, run.SettledAt, "settled once")
+				continue
+			}
+			attempts := int64(0)
+			for _, r := range requireSettled(t, run) {
+				if r.SlotRole != model.FpSlotRoleReference {
+					attempts += int64(r.Attempts)
+				}
+				if r.Id == lost.Id {
+					assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true}, [3]any{r.Status, r.FailureClass, r.Estimated})
+				}
+			}
+			assert.Equal(t, int64(run.ProbesSent), attempts, "the slot in flight counts as sent")
+		}
+		s = rt.tick(t, model.FpRunKindE2E)
+		assert.Zero(t, s.RunsFinalized)
+		assert.Len(t, auditEntries(t, inFlight.Id), 1)
+		assert.Len(t, auditEntries(t, settled.Id), 1)
+	})
+
+	t.Run("a child left planned by a lost worker", func(t *testing.T) {
+		// A further call of a compound slot planned for a retry whose worker
+		// died fails once its retry is long past due, so the run does not
+		// wait for its window's grace (40 ticks end before it).
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		created := rt.newRun(t, model.FpRunKindE2E, now)
+		out, err := StartAuditRun(rt.ctx, created.Id, now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		rows, err := model.ListFpRunRequests(created.Id)
+		require.NoError(t, err)
+		var parent model.FpRunRequest
+		for _, r := range rows {
+			if r.Layer == LayerLineup && !r.Conditional {
+				parent = r
+				break
+			}
+		}
+		require.NotZero(t, parent.Id)
+		child := &model.FpRunRequest{RunId: created.Id, ParentSeq: parent.Seq, Seq: 99, Layer: LayerLineup, SlotRole: model.FpSlotRoleReference,
+			ProbeId: lineupProbeReference, DueAt: now, SentAt: now, CreatedAt: now}
+		require.NoError(t, model.InsertSentFpRunRequestChild(model.DB, child))
+		done, err := model.CompleteFpRunRequest(model.DB, child.Id, 1, map[string]any{"status": model.FpRunRequestStatusPlanned, "due_at": now})
+		require.NoError(t, err)
+		require.True(t, done)
+
+		rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [2]any{model.FpRunStatusSucceeded, judge.ResultPass}, [2]any{run.Status, run.Result})
+		var abandoned model.FpRunRequest
+		require.NoError(t, model.DB.First(&abandoned, child.Id).Error)
+		assert.Equal(t, [4]any{model.FpRunRequestStatusFailed, string(failureInterrupted), 1, 0.0},
+			[4]any{abandoned.Status, abandoned.FailureClass, abandoned.Attempts, abandoned.CostUsd}, "failed without a further charge")
+		requireSettled(t, run)
+	})
+
+	t.Run("drift L1 recount", func(t *testing.T) {
+		// A drift run recounts L1 on the reference's free counting endpoint
+		// when the baseline was counted there (dr §13.1): no generation, no
+		// charge, one probe each.
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		run := &model.FpRun{Kind: model.FpRunKindDrift, Status: model.FpRunStatusRunning, ModelKey: "model-a", MethodVersion: rt.version,
+			BaselineId: rt.baseline.Id, Seed: "1f", NetworkPolicy: model.FpNetworkPolicyPublic, StartedAt: now, WindowEnd: now,
+			HeartbeatAt: now, CreatedAt: now, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.DB.Create(run).Error)
+		var planned []model.FpRunRequest
+		for i, str := range probe.L1Strings {
+			planned = append(planned, model.FpRunRequest{RunId: run.Id, Seq: i + 1, Layer: LayerL1, SlotRole: model.FpSlotRoleReference, ProbeId: str.ID,
+				Round: 1, SampleIdx: i, Status: model.FpRunRequestStatusPlanned, DueAt: now, CreatedAt: now})
+		}
+		require.NoError(t, model.DB.Create(&planned).Error)
+
+		s := rt.tick(t, model.FpRunKindDrift)
+		assert.Equal(t, [2]int{len(probe.L1Strings), len(probe.L1Strings)}, [2]int{s.SlotsSent, s.SlotsAnswered})
+		assert.Equal(t, [2]int64{int64(len(probe.L1Strings)), 0}, [2]int64{rt.ref.counts.Load(), rt.ref.calls.Load()}, "counted, never generated")
+		got := rt.run(t, run.Id)
+		assert.Equal(t, [3]any{len(probe.L1Strings), int64(0), 0.0}, [3]any{got.ProbesSent, got.RefTokensUsed, got.RefCostUsd})
+		rows, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		for _, r := range rows {
+			assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, model.FpUsageNone, 0.0, ""}, [4]any{r.Status, r.UsageState, r.CostUsd, r.FailureClass}, "row %d", r.Seq)
+		}
+		results, err := model.ListFpProbeResults(run.Id, LayerL1, sourceDrift)
+		require.NoError(t, err)
+		require.Len(t, results, len(probe.L1Strings))
+		for _, res := range results {
+			assert.Equal(t, [2]any{true, 100}, [2]any{res.Valid, res.InputTokens}, res.ProbeId)
+		}
 	})
 
 	t.Run("concurrent ticks", func(t *testing.T) {
