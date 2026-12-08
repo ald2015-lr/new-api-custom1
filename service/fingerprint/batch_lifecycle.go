@@ -69,7 +69,16 @@ const (
 	// CommitReasonNoActiveMethod: no method version is active, so the
 	// limits to commit the batch under are unknown.
 	CommitReasonNoActiveMethod = "no_active_method"
+	// CommitReasonTooLarge: the batch_reveal entry that publishes the
+	// batch would exceed MaxLogEntryBytes, so the batch could never be
+	// revealed.
+	CommitReasonTooLarge = "too_large"
 )
+
+// widestLogInteger stands in for the numbers of a batch_reveal entry that
+// are unknown at commit time (times, log index, uses): 2^53-1, the widest
+// integer a canonical log entry holds exactly.
+const widestLogInteger = 1<<53 - 1
 
 // errBatchNotReady rolls back a commit or reveal transaction that found the
 // batch not eligible or not yet revealable; it is not a failure.
@@ -91,21 +100,22 @@ type LifecycleSummary struct {
 // at now (unix seconds), in this order:
 //  1. commit each eligible draft (CommitEligible) with a batch_commit entry
 //     and the active method's bank limits;
-//  2. activate committed batches, oldest first, while fewer than
+//  2. retire active batches that reached their max uses or max days;
+//  3. activate committed batches, oldest first, while fewer than
 //     batch_active_per_layer batches of the same model, layer and listing
 //     baseline are active and that baseline is still active; with
 //     batch_activate_after_anchor only once a checkpoint covering the
-//     commit has a confirmed Rekor anchor;
-//  3. retire active batches that reached their max uses or max days;
+//     commit has a confirmed Rekor anchor. Retirement comes first, so a
+//     place it frees is filled in the same run;
 //  4. reveal retired batches whose reveal delay has passed, once no run
 //     that may still be logged cites them, with a batch_reveal entry
 //     carrying the plaintext.
 //
-// Steps 1 and 2 run only while audits are enabled; retirement and reveal
-// always run, so a promise to reveal holds after audits are switched off.
-// A batch whose commit or reveal fails is skipped and the others go on;
-// the failures are returned together. It returns ErrLogNotInitialized
-// before genesis.
+// Steps 1 and 3 run only while audits are enabled and the active method
+// can be read; retirement and reveal always run, so a promise to reveal
+// holds after audits are switched off. A step or batch that fails is
+// skipped and the rest go on; the failures are returned together. It
+// returns ErrLogNotInitialized before genesis.
 func RunBatchLifecycle(ctx context.Context, now int64) (LifecycleSummary, error) {
 	summary := LifecycleSummary{NotEligible: map[string]int{}}
 	initialized, err := LogInitialized()
@@ -116,30 +126,30 @@ func RunBatchLifecycle(ctx context.Context, now int64) (LifecycleSummary, error)
 		return summary, ErrLogNotInitialized
 	}
 	s := operation_setting.GetFingerprintSetting()
+	var failures []error
 	// The bank limits of the active method stand in for a batch committed
-	// without its own.
+	// without its own (a 0 limit is treated as 1 below).
 	var bank BankSuite
 	active, err := model.GetActiveFpMethodVersion()
-	if err != nil {
-		return summary, err
-	}
-	if active != nil {
-		def, err := LoadMethodDefinition(active)
-		if err != nil {
-			return summary, err
+	if err == nil && active != nil {
+		var def MethodDefinition
+		if def, err = LoadMethodDefinition(active); err == nil {
+			bank = def.Suite.Bank
 		}
-		bank = def.Suite.Bank
 	}
+	if err != nil {
+		failures = append(failures, fmt.Errorf("fingerprint: read the active method: %w", err))
+	}
+	auditSteps := s.Enabled && err == nil
 
-	var failures []error
-	if s.Enabled {
+	if auditSteps {
 		drafts, err := model.ListFpProbeBatchesByStatus(model.FpBatchStatusDraft, 0)
 		if err != nil {
-			return summary, err
+			failures = append(failures, fmt.Errorf("fingerprint: list draft batches: %w", err))
 		}
 		for _, draft := range drafts {
 			if err := ctx.Err(); err != nil {
-				return summary, err
+				return summary, errors.Join(append(failures, err)...)
 			}
 			committed, reason, err := commitBatch(ctx, draft.BatchId, now)
 			switch {
@@ -152,16 +162,11 @@ func RunBatchLifecycle(ctx context.Context, now int64) (LifecycleSummary, error)
 				summary.NotEligible[reason]++
 			}
 		}
-		activated, err := activateBatches(ctx, s, now)
-		summary.Activated = activated
-		if err != nil {
-			return summary, err
-		}
 	}
 
 	actives, err := model.ListFpProbeBatchesByStatus(model.FpBatchStatusActive, 0)
 	if err != nil {
-		return summary, err
+		failures = append(failures, fmt.Errorf("fingerprint: list active batches: %w", err))
 	}
 	for _, b := range actives {
 		maxUses, maxDays := b.MaxUses, b.MaxDays
@@ -177,20 +182,29 @@ func RunBatchLifecycle(ctx context.Context, now int64) (LifecycleSummary, error)
 		moved, err := model.UpdateFpProbeBatchStatus(b.BatchId, model.FpBatchStatusActive, model.FpBatchStatusRetired,
 			map[string]any{"retired_at": now})
 		if err != nil {
-			return summary, err
+			failures = append(failures, fmt.Errorf("fingerprint: retire batch %s: %w", b.BatchId, err))
+			continue
 		}
 		if moved {
 			summary.Retired++
 		}
 	}
 
+	if auditSteps {
+		activated, err := activateBatches(ctx, s, now)
+		summary.Activated = activated
+		if err != nil {
+			failures = append(failures, fmt.Errorf("fingerprint: activate batches: %w", err))
+		}
+	}
+
 	retired, err := model.ListFpProbeBatchesByStatus(model.FpBatchStatusRetired, 0)
 	if err != nil {
-		return summary, err
+		failures = append(failures, fmt.Errorf("fingerprint: list retired batches: %w", err))
 	}
 	for _, b := range retired {
 		if err := ctx.Err(); err != nil {
-			return summary, err
+			return summary, errors.Join(append(failures, err)...)
 		}
 		delayDays := b.RevealDelayDays
 		if delayDays <= 0 {
@@ -230,11 +244,14 @@ func RunBatchLifecycle(ctx context.Context, now int64) (LifecycleSummary, error)
 //     baseline (auditBaseline) is active and logged;
 //   - other layers (the disguise phrase pool) wait for their item type.
 //
-// In every case the batch must be a draft, never a discarded batch, and the
-// method version its content names must have a method entry. Reading that
-// version opens the content, which also checks it against the batch's
-// Merkle root. ok false comes with a CommitReason* value; err is set only
-// when a read fails or the content does not open.
+// In every case the batch must be a draft, never a discarded batch, the
+// method version its content names must have a method entry, and the
+// batch_reveal entry that will publish its plaintext (with, for FC, the
+// listing baseline's reference counts) must fit MaxLogEntryBytes, its
+// numbers counted at their widest: a batch whose reveal could not be
+// appended is never committed. Reading the content also checks it against
+// the batch's Merkle root. ok false comes with a CommitReason* value; err is
+// set only when a read fails or the content does not open.
 func CommitEligible(tx *gorm.DB, b *model.FpProbeBatch) (listing *model.FpBaseline, ok bool, reason string, err error) {
 	if b.Status != model.FpBatchStatusDraft {
 		return nil, false, CommitReasonNotDraft, nil
@@ -293,6 +310,24 @@ func CommitEligible(tx *gorm.DB, b *model.FpProbeBatch) (listing *model.FpBaseli
 	}
 	if method == nil {
 		return nil, false, CommitReasonMethodNotLogged, nil
+	}
+	plain, err := CanonicalJSON(content)
+	if err != nil {
+		return nil, false, "", err
+	}
+	reveal := BatchRevealBody{BatchID: b.BatchId, CommitLogIndex: widestLogInteger, MerkleRoot: b.MerkleRoot,
+		ActivatedAt: widestLogInteger, RetiredAt: widestLogInteger, Uses: widestLogInteger, Content: json.RawMessage(plain)}
+	if b.Layer == LayerFC {
+		if reveal.Reference, err = revealReference(listing, content); err != nil {
+			return nil, false, "", err
+		}
+	}
+	entry, err := CanonicalJSON(LogEnvelope{Schema: LogEntrySchemaV1, Type: LogEntryBatchReveal, Time: widestLogInteger, Body: reveal})
+	if err != nil {
+		return nil, false, "", err
+	}
+	if len(entry) > MaxLogEntryBytes {
+		return nil, false, CommitReasonTooLarge, nil
 	}
 	return listing, true, "", nil
 }
@@ -534,28 +569,7 @@ func revealBatch(ctx context.Context, batchID string, now int64) (revealed, bloc
 				if err != nil {
 					return LogAppend{}, err
 				}
-				var data struct {
-					FC *struct {
-						Counts map[string][]int `json:"counts"`
-					} `json:"fc"`
-				}
-				if err := common.UnmarshalJsonStr(string(listing.Data), &data); err != nil {
-					return LogAppend{}, fmt.Errorf("fingerprint: decode baseline %d: %w", listing.Id, err)
-				}
-				if data.FC == nil {
-					return LogAppend{}, fmt.Errorf("fingerprint: baseline %d, which lists FC batch %s, has no FC fingerprint", listing.Id, batchID)
-				}
-				questions, err := content.FCQuestions()
-				if err != nil {
-					return LogAppend{}, err
-				}
-				reference := make(map[string][]int, len(questions))
-				for _, q := range questions {
-					if counts, ok := data.FC.Counts[q.ID]; ok {
-						reference[q.ID] = counts
-					}
-				}
-				if body.Reference, err = common.Marshal(reference); err != nil {
+				if body.Reference, err = revealReference(listing, content); err != nil {
 					return LogAppend{}, err
 				}
 			}
@@ -651,17 +665,35 @@ func auditBaseline(candidates []model.FpBaseline) *model.FpBaseline {
 	return picked
 }
 
+// revealReference is the Reference of the batch_reveal entry of an FC
+// batch: the reference counts of the batch's questions in the FC
+// fingerprint of listing, the baseline its batch_commit entry names.
+func revealReference(listing *model.FpBaseline, content BatchContent) (json.RawMessage, error) {
+	var data BaselineData
+	if err := common.UnmarshalJsonStr(string(listing.Data), &data); err != nil {
+		return nil, fmt.Errorf("fingerprint: decode baseline %d: %w", listing.Id, err)
+	}
+	if data.FC == nil {
+		return nil, fmt.Errorf("fingerprint: baseline %d, which lists FC batch %s, has no FC fingerprint", listing.Id, content.BatchID)
+	}
+	questions, err := content.FCQuestions()
+	if err != nil {
+		return nil, err
+	}
+	reference := make(map[string][]int, len(questions))
+	for _, q := range questions {
+		if counts, ok := data.FC.Counts[q.ID]; ok {
+			reference[q.ID] = counts
+		}
+	}
+	return common.Marshal(reference)
+}
+
 // baselineBatchIDs are the batch ids of layer (KBF or FC) that baseline b
 // lists in its data: the batches its audits draw from. A layer the
 // baseline does not have lists none.
 func baselineBatchIDs(b *model.FpBaseline, layer string) ([]string, error) {
-	type batchList struct {
-		BatchIDs []string `json:"batch_ids"`
-	}
-	var data struct {
-		KBF *batchList `json:"kbf"`
-		FC  *batchList `json:"fc"`
-	}
+	var data BaselineData
 	if err := common.UnmarshalJsonStr(string(b.Data), &data); err != nil {
 		return nil, fmt.Errorf("fingerprint: decode baseline %d: %w", b.Id, err)
 	}

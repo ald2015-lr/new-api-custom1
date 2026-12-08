@@ -7875,9 +7875,9 @@ func TestBatchLifecycle(t *testing.T) {
 	method, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
 	require.NoError(t, err)
 	// newBatch stores a draft of the layer for modelKey under the method,
-	// built and sealed like a registration's (LINEUP and disguise items are
-	// opaque here).
-	newBatch := func(layer, modelKey, methodVersion string, baselineID, reviewedAt int64) (*model.FpProbeBatch, BatchContent) {
+	// built and sealed like a registration's. LINEUP and disguise items are
+	// opaque here: items, or one short session.
+	newBatch := func(layer, modelKey, methodVersion string, baselineID, reviewedAt int64, items ...common.RawMessage) (*model.FpProbeBatch, BatchContent) {
 		var row *model.FpProbeBatch
 		var content BatchContent
 		switch layer {
@@ -7889,13 +7889,16 @@ func TestBatchLifecycle(t *testing.T) {
 				{ID: NewProbeItemID(), Prompt: "Pick a colour. One word only.", Categories: []string{"red", "blue"}, Separate: 1},
 			})
 		default:
+			if len(items) == 0 {
+				items = []common.RawMessage{common.RawMessage(`{"id":"s1","turns":[{"user":"Say hello.","assistant":""}]}`)}
+			}
 			content = BatchContent{BatchID: layer + "_" + randomHex(10), Layer: layer, ModelKey: modelKey, Nonce: randomHex(32), MethodVersion: methodVersion,
-				Items: []common.RawMessage{common.RawMessage(`{"id":"s1","turns":[{"user":"Say hello.","assistant":""}]}`)}}
+				Items: items}
 			var root, sealed string
 			root, err = BatchRoot(content)
 			require.NoError(t, err)
 			sealed, err = Seal([]byte(testJSON(t, content)))
-			row = &model.FpProbeBatch{BatchId: content.BatchID, Layer: layer, ModelKey: modelKey, ItemCount: 1, MerkleRoot: root,
+			row = &model.FpProbeBatch{BatchId: content.BatchID, Layer: layer, ModelKey: modelKey, ItemCount: len(items), MerkleRoot: root,
 				Status: model.FpBatchStatusDraft, Content: model.LongText(sealed), ContentEncrypted: true,
 				CommitLogIndex: model.FpLogIndexNone, RevealLogIndex: model.FpLogIndexNone}
 		}
@@ -7912,16 +7915,36 @@ func TestBatchLifecycle(t *testing.T) {
 	}
 
 	// Baseline "old" made the KBF drafts and FC drafts that a rebuild
-	// replaces; "derived" lists the old KBF drafts and its own FC drafts.
+	// replaces; "derived" lists the old KBF drafts and new FC drafts.
 	old := newBaseline("model-a", SourceTypeOfficial, model.FpBaselineStatusSuperseded, testBaselineData(t, "model-a"))
 	kbf1, kbf1Content := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
 	kbf2, _ := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
 	kbf3, _ := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
 	fcOld, _ := newBatch(LayerFC, "model-a", method.Version, old.Id, 0)
+
+	// The rebuild discards the old FC drafts only.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		discarded, err := DiscardDraftBatches(tx, old.Id, LayerFC)
+		assert.Equal(t, 1, discarded)
+		return err
+	}))
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		discarded, err := DiscardDraftBatches(tx, old.Id, LayerFC)
+		assert.Zero(t, discarded)
+		return err
+	}))
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := DiscardDraftBatches(tx, 0, LayerFC)
+		assert.Error(t, err)
+		return nil
+	}))
+
 	data := testBaselineData(t, "model-a")
 	derived := newBaseline("model-a", SourceTypeOfficial, model.FpBaselineStatusActive, data)
 	fc1, fc1Content := newBatch(LayerFC, "model-a", method.Version, derived.Id, 0)
-	fc2, fc2Content := newBatch(LayerFC, "model-a", method.Version, derived.Id, 0)
+	// fc2 names old as its maker, but only derived lists it and has counts
+	// for its questions: its commit and its reveal's reference go by derived.
+	fc2, fc2Content := newBatch(LayerFC, "model-a", method.Version, old.Id, 0)
 	kbfV9, _ := newBatch(LayerKBF, "model-a", "v9", old.Id, 0)
 	kbfBroken, _ := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
 	require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("id = ?", kbfBroken.Id).Update("item_count", 2).Error)
@@ -7944,25 +7967,18 @@ func TestBatchLifecycle(t *testing.T) {
 	lineupUnreviewed, _ := newBatch(LayerLineup, "model-a", method.Version, 0, 0)
 	newBatch(LayerLineup, "model-c", method.Version, 0, logTestNow-60)
 	newBatch(LayerLineup, "model-d", method.Version, 0, logTestNow-60)
-	lineupA, _ := newBatch(LayerLineup, "model-a", method.Version, 0, logTestNow-60)
+	// The plaintext of a batch is revealed in one entry. lineupA's
+	// batch_reveal entry fits MaxLogEntryBytes; lineupTooLarge's content
+	// does too, but its entry does not, so it is never committed.
+	lineupItem := func(userBytes int) common.RawMessage {
+		return common.RawMessage(testJSON(t, map[string]any{"id": "s1", "turns": []map[string]string{{"user": strings.Repeat("x", userBytes), "assistant": ""}}}))
+	}
+	lineupA, _ := newBatch(LayerLineup, "model-a", method.Version, 0, logTestNow-60, lineupItem(MaxLogEntryBytes-1024))
+	lineupTooLarge, lineupTooLargeContent := newBatch(LayerLineup, "model-a", method.Version, 0, logTestNow-60, lineupItem(MaxLogEntryBytes-400))
+	tooLargePlain, err := CanonicalJSON(lineupTooLargeContent)
+	require.NoError(t, err)
+	require.Less(t, len(tooLargePlain), MaxLogEntryBytes)
 	newBatch(LayerDisguise, "", method.Version, 0, 0)
-
-	// The rebuild discards the old FC drafts only.
-	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		discarded, err := DiscardDraftBatches(tx, old.Id, LayerFC)
-		assert.Equal(t, 1, discarded)
-		return err
-	}))
-	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		discarded, err := DiscardDraftBatches(tx, old.Id, LayerFC)
-		assert.Zero(t, discarded)
-		return err
-	}))
-	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		_, err := DiscardDraftBatches(tx, 0, LayerFC)
-		assert.Error(t, err)
-		return nil
-	}))
 
 	// Nothing happens before genesis.
 	_, err = RunBatchLifecycle(ctx, logTestNow)
@@ -8007,7 +8023,7 @@ func TestBatchLifecycle(t *testing.T) {
 	assert.Equal(t, [5]int{6, 0, 0, 0, 0}, moved(summary), "no activation before a Rekor anchor")
 	assert.Equal(t, map[string]int{
 		CommitReasonNotListed: 1, CommitReasonBaselineNotLogged: 1, CommitReasonMethodNotLogged: 1,
-		CommitReasonNotReviewed: 1, CommitReasonNoAuditBaseline: 2, CommitReasonLayerPending: 1,
+		CommitReasonNotReviewed: 1, CommitReasonNoAuditBaseline: 2, CommitReasonLayerPending: 1, CommitReasonTooLarge: 1,
 	}, summary.NotEligible)
 	discarded, err := model.DiscardFpDraftBatch(model.DB, kbfBroken.BatchId)
 	require.NoError(t, err)
@@ -8029,8 +8045,8 @@ func TestBatchLifecycle(t *testing.T) {
 	lineupCommit, err := model.GetFpLogEntry(batch(lineupA).CommitLogIndex)
 	require.NoError(t, err)
 	assert.Equal(t, derived.Id, logEntryBody[BatchCommitBody](t, *lineupCommit).BaselineID, "a LINEUP batch is listed by the model's audit baseline")
-	assert.Equal(t, []string{model.FpBatchStatusDiscarded, model.FpBatchStatusDraft, model.FpBatchStatusDraft, model.FpBatchStatusDraft},
-		statuses(fcOld, kbfV9, kbfB, lineupUnreviewed))
+	assert.Equal(t, []string{model.FpBatchStatusDiscarded, model.FpBatchStatusDraft, model.FpBatchStatusDraft, model.FpBatchStatusDraft,
+		model.FpBatchStatusDraft}, statuses(fcOld, kbfV9, kbfB, lineupUnreviewed, lineupTooLarge))
 	requireLogConsistent(t)
 
 	// Activation waits for a confirmed Rekor anchor of a checkpoint that
@@ -8060,7 +8076,8 @@ func TestBatchLifecycle(t *testing.T) {
 	assert.Equal(t, [5]int{0, 1, 0, 0, 0}, moved(run(t3)))
 	assert.Equal(t, []string{model.FpBatchStatusCommitted, model.FpBatchStatusActive}, statuses(kbf3, lineupA))
 
-	// Retire by uses; the freed place goes to the next committed batch.
+	// Retire by uses; the same run gives the freed place to the next
+	// committed batch.
 	var uses []bool
 	for range 4 {
 		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
@@ -8071,10 +8088,9 @@ func TestBatchLifecycle(t *testing.T) {
 	}
 	assert.Equal(t, []bool{true, true, true, false}, uses, "the committed max uses")
 	t4 := logTestNow + 40
-	assert.Equal(t, [5]int{0, 0, 1, 0, 0}, moved(run(t4)))
-	t5 := logTestNow + 50
-	assert.Equal(t, [5]int{0, 1, 0, 0, 0}, moved(run(t5)))
+	assert.Equal(t, [5]int{0, 1, 1, 0, 0}, moved(run(t4)))
 	assert.Equal(t, []string{model.FpBatchStatusRetired, model.FpBatchStatusActive}, statuses(kbf1, kbf3))
+	assert.Equal(t, t4, batch(kbf3).ActivatedAt)
 
 	// Reveal waits for the delay, then for every run that cites the batch
 	// and may still be logged. Lab runs, finished runs that sent nothing and
@@ -8135,7 +8151,7 @@ func TestBatchLifecycle(t *testing.T) {
 	// reveal takes its reference counts from the listing baseline of its
 	// commit, superseded by then.
 	setFingerprintOptions(t, map[string]string{"enabled": "false"})
-	t8 := t5 + 5*day
+	t8 := t4 + 5*day // kbf3's last day ends; the others' ended earlier
 	lineupLate, _ := newBatch(LayerLineup, "model-a", method.Version, 0, t8-60)
 	lateRow := batch(lineupLate)
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
@@ -8149,13 +8165,28 @@ func TestBatchLifecycle(t *testing.T) {
 	assert.Empty(t, summary.NotEligible)
 	assert.Equal(t, model.FpBatchStatusDraft, batch(lineupLate).Status)
 	require.NoError(t, model.UpdateFpBaseline(derived.Id, map[string]any{"status": model.FpBaselineStatusSuperseded}))
+	// An active method that does not load stops no reveal either: the
+	// failure is returned and the committed limits apply.
+	require.NoError(t, model.DB.Model(&model.FpMethodVersion{}).Where("id = ?", method.Id).Update("suite_hash", strings.Repeat("0", 64)).Error)
 	t9 := t8 + 2*day
-	assert.Equal(t, [5]int{0, 0, 0, 5, 0}, moved(run(t9)))
+	f.now.Store(t9)
+	summary, err = RunBatchLifecycle(ctx, t9)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match its suite hash")
+	assert.Equal(t, [5]int{0, 0, 0, 5, 0}, moved(summary))
+	require.NoError(t, model.DB.Model(&model.FpMethodVersion{}).Where("id = ?", method.Id).Update("suite_hash", method.SuiteHash).Error)
 	assert.Equal(t, slices.Repeat([]string{model.FpBatchStatusRevealed}, 5), statuses(kbf2, kbf3, fc1, fc2, lineupA))
-	entry, err = model.GetFpLogEntry(batch(fc1).RevealLogIndex)
-	require.NoError(t, err)
-	assert.JSONEq(t, testJSON(t, map[string][]int{fc1Questions[0].ID: {3, 1, 0}, fc1Questions[1].ID: {2, 2, 1}}),
-		string(logEntryBody[BatchRevealBody](t, *entry).Reference))
+	for _, c := range []struct {
+		row  *model.FpProbeBatch
+		want map[string][]int
+	}{
+		{fc1, map[string][]int{fc1Questions[0].ID: {3, 1, 0}, fc1Questions[1].ID: {2, 2, 1}}},
+		{fc2, map[string][]int{fc2Questions[0].ID: {4, 0, 0}}},
+	} {
+		entry, err = model.GetFpLogEntry(batch(c.row).RevealLogIndex)
+		require.NoError(t, err)
+		assert.JSONEq(t, testJSON(t, c.want), string(logEntryBody[BatchRevealBody](t, *entry).Reference), c.row.BatchId)
+	}
 
 	// A second run changes nothing.
 	setFingerprintOptions(t, map[string]string{"enabled": "true"})
