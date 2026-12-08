@@ -27,6 +27,7 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -128,17 +129,26 @@ func checkBTCHeader(h btcHeader, blockHash string, merkleRoot []byte) error {
 // merkleRoot (internal byte order). Every header source is asked for the
 // block hash at the height (GET {source}/block-height/{height}) and its
 // header (GET {source}/block/{hash}/header), each request within 30
-// seconds. At least two sources must answer, with the identical header,
-// and the header must pass checkBTCHeader. A disagreement or a single
-// answering source gives btc_sources_disagree, and the proof stays pending.
+// seconds. Sources on at least two distinct hosts must answer, with the
+// identical header, and the header must pass checkBTCHeader; a host listed
+// twice counts once. A disagreement or a single answering host gives
+// btc_sources_disagree, and the proof stays pending.
 func VerifyBitcoinAttestation(ctx context.Context, height uint64, merkleRoot []byte) (OTSBitcoin, error) {
 	sources := operation_setting.GetFingerprintSetting().BTCHeaderSources()
-	var answered []string
+	var answered, answeredHosts []string
 	var headers [][]byte
 	var hashes []string
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return OTSBitcoin{}, err
+		}
+		parsed, err := url.Parse(source)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if slices.Contains(answeredHosts, host) {
+			continue
 		}
 		hashText, err := btcSourceText(ctx, source+"/block-height/"+strconv.FormatUint(height, 10))
 		if err != nil {
@@ -153,6 +163,7 @@ func VerifyBitcoinAttestation(ctx context.Context, height uint64, merkleRoot []b
 			continue
 		}
 		answered = append(answered, source)
+		answeredHosts = append(answeredHosts, host)
 		headers = append(headers, raw)
 		hashes = append(hashes, hashText)
 	}

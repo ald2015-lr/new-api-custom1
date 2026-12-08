@@ -10189,7 +10189,7 @@ func requireAnchorDeadlines(t *testing.T, requests []anchorTestRequest) {
 	require.NotEmpty(t, requests)
 	for _, r := range requests {
 		require.True(t, r.HasDeadline, "%s %s%s has no deadline", r.Method, r.Host, r.Path)
-		assert.True(t, r.Left > 0 && r.Left <= anchorCallTimeout, "%s %s%s has %s left", r.Method, r.Host, r.Path, r.Left)
+		assert.True(t, r.Left > 0 && r.Left <= 30*time.Second, "%s %s%s has %s left", r.Method, r.Host, r.Path, r.Left)
 	}
 }
 
@@ -10199,7 +10199,7 @@ func requireAnchorDeadlines(t *testing.T, requests []anchorTestRequest) {
 // submission with that status; "close" drops the connection; "lost" stores
 // the entry but answers 503; "tamper" returns another body; "bad_set"
 // signs the entry timestamp over another time; "offhost_409" answers 409
-// with a Location on another host.
+// with a Location on another host; "redirect" answers 307 to another host.
 type fakeRekor struct {
 	t      *testing.T
 	key    *ecdsa.PrivateKey
@@ -10395,6 +10395,9 @@ func (r *fakeRekor) serve(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("Location", "https://"+anchorTestEvilHost+entries+"/"+strings.Repeat("0", 80))
 			w.WriteHeader(http.StatusConflict)
 			return
+		case "redirect":
+			http.Redirect(w, req, "https://"+anchorTestEvilHost+entries, http.StatusTemporaryRedirect)
+			return
 		}
 		if index := slices.IndexFunc(r.bodies, func(b []byte) bool { return bytes.Equal(b, body) }); index >= 0 {
 			w.Header().Set("Location", entries+"/"+r.uuid(int64(index)))
@@ -10418,8 +10421,9 @@ func (r *fakeRekor) serve(w http.ResponseWriter, req *http.Request) {
 // tests. A calendar answers a digest with fakeCalendarStamp and a pending
 // attestation naming pending[host]. An upgrade host in upgrade answers a
 // commitment with a Bitcoin attestation of a new block whose header both
-// sources serve ("agree"), or btc-b serves another header ("disagree");
-// otherwise it answers 404. An upgrade, once made, is answered again.
+// sources serve ("agree"), or btc-b serves another header ("disagree"), or
+// redirects to evil.example.test ("redirect"); otherwise it answers 404. An
+// upgrade, once made, is answered again.
 type fakeOTS struct {
 	mu       sync.Mutex
 	refuse   map[string]bool
@@ -10486,6 +10490,10 @@ func (o *fakeOTS) serveCalendar(w http.ResponseWriter, r *http.Request) {
 		mode := o.upgrade[r.Host]
 		if mode == "" || err != nil {
 			http.NotFound(w, r)
+			return
+		}
+		if mode == "redirect" {
+			http.Redirect(w, r, "https://"+anchorTestEvilHost+r.URL.Path, http.StatusFound)
 			return
 		}
 		height := o.height
@@ -10653,12 +10661,14 @@ func noticesOfKind(notices []string, kind string) []string {
 // key and never signed again; 201 and 409 (with the entry read from the
 // Location) confirm the anchor with a receipt that verifies offline and
 // fails for every altered part; transport errors, 429 and 5xx back off
-// min(2^attempts, 24) hours with the same bytes; other statuses and entries
-// that do not verify fail with rekor_failed; every request has a 30 second
-// deadline; no key text reaches the server log. Task: the hourly run with
-// its due logic, the anchor key missing or not listed, Rekor down, a
-// refusing calendar, the anchor entries and the notices, and the status
-// view.
+// min(2^attempts, 24) hours with the same bytes; other statuses (a redirect
+// included, which is not followed) and entries that do not verify fail with
+// rekor_failed; every request has a 30 second deadline; no key text reaches
+// the server log. Task: the hourly run with its due logic, the anchor key
+// missing or not listed, Rekor down, a refusing calendar, the anchor
+// entries and the notices, and the status view. Late confirmation: a set
+// whose Rekor anchor is confirmed after newer sets began, or whose entry
+// could not be appended at first, still gets its one anchor entry.
 func TestAnchorRekor(t *testing.T) {
 	t.Run("submission", func(t *testing.T) {
 		useTestDatabase(t)
@@ -10835,6 +10845,7 @@ func TestAnchorRekor(t *testing.T) {
 			{name: "an entry body that differs", mode: "tamper", class: "verification_failed"},
 			{name: "a signed entry timestamp that does not verify", mode: "bad_set", class: "verification_failed"},
 			{name: "a conflict located on another host", mode: "offhost_409", class: "http_409"},
+			{name: "a redirect to another host", mode: "redirect", class: "http_307"},
 			{name: "a Rekor key that is not the pinned log", class: "log_key_mismatch", logID: strings.Repeat("cd", 32)},
 		}
 		for _, c := range failures {
@@ -10858,9 +10869,13 @@ func TestAnchorRekor(t *testing.T) {
 		}
 		rekor.setMode("")
 
-		// Every request had a 30 second deadline, and no key text reached
-		// the server log, a request or a stored row.
+		// Every request had a 30 second deadline and went to Rekor (no
+		// redirect or foreign Location was followed), and no key text
+		// reached the server log, a request or a stored row.
 		requireAnchorDeadlines(t, anchorNet.all())
+		for _, r := range anchorNet.all() {
+			assert.Equal(t, anchorTestRekorHost, r.Host, "%s %s%s", r.Method, r.Host, r.Path)
+		}
 		anchorSecret := strings.Split(f.anchor, "\n")[1]
 		assert.NotContains(t, serverLog.String(), anchorSecret)
 		for _, r := range anchorNet.all() {
@@ -11042,20 +11057,104 @@ func TestAnchorRekor(t *testing.T) {
 		}}, status.Anchors[3])
 		assert.Equal(t, []LogNoticeView{{Kind: NoticeAnchorOverdue, Subject: "log", LastSentAt: hour(116), SentCount: 1, LastDetail: `{"Hours":37}`}}, status.Notices)
 	})
+
+	// Rekor is down from hour 0 to 70 while checkpoints are signed at hours
+	// 22, 45, 68 and 91, so sets begin at hours 0, 23, 46, 69 and 92, and
+	// the backed-off Rekor anchors are confirmed after newer sets began.
+	// Every set still gets exactly one anchor entry: checkpoint 1's entry
+	// reached Rekor before the outage (the reply was lost) and is confirmed
+	// at hour 78, through the 409 of the stored entry, with that older
+	// integrated time; checkpoint 2's entry cannot be appended from its
+	// confirmation at hour 77 (one of its receipts is unreadable) until
+	// hour 93, when its set is no longer among the 3 newest.
+	t.Run("late confirmation", func(t *testing.T) {
+		useTestDatabase(t)
+		f := useTestLog(t)
+		ctx := context.Background()
+		anchorNet := useAnchorTestNet(t)
+		rekor := newFakeRekor(t, anchorNet)
+		ots := newFakeOTS(anchorNet)
+		useEasyBitcoinTargets(t)
+		setAnchorTestOptions(t, rekor.logID)
+		ots.set(func(o *fakeOTS) {
+			for _, host := range anchorTestCalendarHosts {
+				o.upgrade[host] = "agree"
+			}
+		})
+		_, err := InitLog(ctx)
+		require.NoError(t, err)
+		cp1, err := model.GetFpCheckpoint(1)
+		require.NoError(t, err)
+		checkpoints := []*model.FpCheckpoint{cp1}
+		start := f.now.Load()
+		var unreadable model.FpAnchor
+		appended := map[int64][]string{}
+		var failedHours []int64
+		logged := 0
+		rekor.setMode("lost")
+		for h := range int64(101) {
+			f.now.Store(start + h*3600)
+			switch h {
+			case 1:
+				rekor.setMode("503")
+			case 22, 45, 68, 91:
+				checkpoints = append(checkpoints, signTestCheckpoint(t, fmt.Sprintf("hour %d", h)))
+			case 71:
+				rekor.setMode("")
+			case 77:
+				unreadable = *anchorRow(t, checkpoints[1].TreeSize, model.FpAnchorKindOTS)
+				require.NoError(t, model.DB.Model(&model.FpAnchor{}).Where("id = ?", unreadable.Id).Update("receipt", "{").Error)
+			case 93:
+				require.NoError(t, model.DB.Model(&model.FpAnchor{}).Where("id = ?", unreadable.Id).Update("receipt", unreadable.Receipt).Error)
+			}
+			if _, err := RunAnchorTask(ctx); err != nil {
+				require.ErrorContains(t, err, fmt.Sprintf("the receipt of anchor %d", unreadable.Id), "hour %d", h)
+				failedHours = append(failedHours, h)
+			}
+			entries, err := model.ListFpLogEntries(model.FpLogEntryFilter{Type: string(LogEntryAnchor)}, 0, 0)
+			require.NoError(t, err)
+			for _, e := range entries[logged:] {
+				appended[h] = append(appended[h], e.Subject)
+			}
+			logged = len(entries)
+		}
+
+		subject := func(i int) []string { return []string{checkpointSubject(checkpoints[i].TreeSize)} }
+		assert.Equal(t, map[int64][]string{71: subject(3), 76: subject(2), 78: subject(0), 92: subject(4), 93: subject(1)}, appended)
+		assert.Equal(t, []int64{77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92}, failedHours)
+		for i, cp := range checkpoints {
+			rekorRow := anchorRow(t, cp.TreeSize, model.FpAnchorKindRekor)
+			require.NotNil(t, rekorRow, "checkpoint %d", i)
+			assert.Equal(t, model.FpAnchorStatusConfirmed, rekorRow.Status, "checkpoint %d", i)
+		}
+		entry, err := model.GetLatestFpLogEntry(model.DB, model.FpLogEntryFilter{Type: string(LogEntryAnchor), Subject: checkpointSubject(cp1.TreeSize)}, 0)
+		require.NoError(t, err)
+		require.NotNil(t, entry)
+		body := logEntryBody[AnchorBody](t, *entry)
+		require.NotNil(t, body.Rekor)
+		assert.Equal(t, [2]any{start, 3}, [2]any{body.Rekor.IntegratedTime, len(body.OTS)}, "checkpoint 1 is anchored by the entry Rekor stored before the outage")
+		rekor1, err := model.GetFpAnchor(anchorRow(t, cp1.TreeSize, model.FpAnchorKindRekor).Id)
+		require.NoError(t, err)
+		assert.Equal(t, 1, rekor.count([]byte(rekor1.RequestBody)), "Rekor holds checkpoint 1 once")
+		requireLogConsistent(t)
+	})
 }
 
 // TestAnchorOTS checks the OpenTimestamps proof format and the
 // OpenTimestamps anchors. Codec: a hand-assembled proof parses, serializes
-// byte for byte in the reference order, merges an upgrade and makes a .ots
-// file; unsupported ops parse; malformed proofs are refused; the upgrade
-// origin rules; the Bitcoin header checks. Anchors: the raw digest is
-// submitted with the OpenTimestamps headers and the receipt stored as
-// base64; a pending URI off the allowlist is never contacted; 404 is tried
-// again in 2 hours; agreeing header sources confirm at the block time,
-// disagreeing or single sources and the default difficulty floor keep the
-// proof pending; the .ots file; the 48 hour notice is sent once and only
-// marked after a send; after 14 days the proof fails; every request has a
-// 30 second deadline.
+// byte for byte in the reference order (pending attestations by URI,
+// Bitcoin ones by height), merges an upgrade and makes a .ots file;
+// unsupported ops parse; malformed proofs and attestation payloads with
+// trailing bytes are refused; the upgrade origin rules; the Bitcoin header
+// checks. Anchors: the raw digest is submitted with the OpenTimestamps
+// headers and the receipt stored as base64; a pending URI off the
+// allowlist is never contacted, nor a host an allowed one redirects to;
+// 404 is tried again in 2 hours; agreeing header sources confirm at the
+// block time, disagreeing sources, a single source (a host listed twice
+// counts once) and the default difficulty floor keep the proof pending;
+// the .ots file; the 48 hour notice is sent once and only marked after a
+// send; after 14 days the proof fails; every request has a 30 second
+// deadline.
 func TestAnchorOTS(t *testing.T) {
 	t.Run("codec", func(t *testing.T) {
 		digest := make([]byte, 32)
@@ -11127,6 +11226,13 @@ func TestAnchorOTS(t *testing.T) {
 			putOTSVarbytes(&out, payload.Bytes())
 			return out.Bytes()
 		}
+		bitcoinWith := func(height []byte) []byte {
+			return slices.Concat([]byte{0x00}, bitcoinTag, []byte{byte(len(height))}, height)
+		}
+		var trailingPayload bytes.Buffer
+		putOTSVarbytes(&trailingPayload, []byte(uri))
+		trailingPayload.WriteByte(0x00)
+		pendingTrailing := slices.Concat([]byte{0x00}, pendingTag, []byte{byte(trailingPayload.Len())}, trailingPayload.Bytes())
 		_, err = parseOTSStamp(slices.Concat(bytes.Repeat([]byte{0x08}, otsMaxDepth), bitcoinAtt), digest)
 		require.NoError(t, err, "a proof at the depth limit parses")
 		refusals := []struct {
@@ -11145,10 +11251,35 @@ func TestAnchorOTS(t *testing.T) {
 			{"result too long", slices.Concat([]byte{0xf0, 0x80, 0x20}, bytes.Repeat([]byte{0x01}, 4096), bitcoinAtt), "more than 4096"},
 			// 8193 is 81 40 in LEB128.
 			{"payload too long", slices.Concat([]byte{0x00}, bitcoinTag, []byte{0x81, 0x40}), "more than 8192"},
+			{"trailing bytes in a pending payload", slices.Concat([]byte{0x08}, pendingTrailing), "trailing bytes in attestation payload"},
+			{"trailing bytes in a Bitcoin payload", bitcoinWith([]byte{0xac, 0x02, 0x00}), "trailing bytes in attestation payload"},
 		}
 		for _, r := range refusals {
 			_, err := parseOTSStamp(r.data, digest)
 			assert.ErrorContains(t, err, r.want, r.name)
+		}
+
+		// Attestations of one tag are written in the reference client's
+		// order, pending ones by URI and Bitcoin ones by height rather than
+		// by their encoded payload, and a known attestation is written from
+		// its URI or height, so a non-canonical height becomes canonical.
+		// 200 is c8 01 and 300 is ac 02 in LEB128.
+		ordered := []struct {
+			name        string
+			input, want []byte
+		}{
+			{"pending attestations by URI",
+				slices.Concat([]byte{0xff}, pendingWith("https://b.example.test"), pendingWith("https://aa.example.test")),
+				slices.Concat([]byte{0xff}, pendingWith("https://aa.example.test"), pendingWith("https://b.example.test"))},
+			{"Bitcoin attestations by height",
+				slices.Concat([]byte{0xff}, bitcoinWith([]byte{0xac, 0x02}), bitcoinWith([]byte{0xc8, 0x01})),
+				slices.Concat([]byte{0xff}, bitcoinWith([]byte{0xc8, 0x01}), bitcoinWith([]byte{0xac, 0x02}))},
+			{"a non-canonical height", bitcoinWith([]byte{0xac, 0x82, 0x00}), bitcoinWith([]byte{0xac, 0x02})},
+		}
+		for _, o := range ordered {
+			parsed, err := parseOTSStamp(o.input, digest)
+			require.NoError(t, err, o.name)
+			assert.Equal(t, o.want, parsed.bytes(), o.name)
 		}
 
 		// Upgrades are fetched from the calendar the digest went to or an
@@ -11292,15 +11423,18 @@ func TestAnchorOTS(t *testing.T) {
 			assert.False(t, strings.ContainsFunc(string(row.Receipt), func(r rune) bool { return r < 0x20 || r > 0x7e }), "the receipt is ASCII text")
 		}
 
-		// Hour 6: no proof is in a block yet (404), so each is asked again
-		// in 2 hours. The pending URI off the allowlist is never contacted.
+		// Hour 6: no proof is in a block yet: cal-a answers 404, and the
+		// allowlisted upgrade host of cal-b redirects to a host off the
+		// list, which is not followed. Each is asked again in 2 hours. The
+		// pending URI off the allowlist is never contacted.
+		ots.set(func(o *fakeOTS) { o.upgrade[anchorTestUpgradeHost] = "redirect" })
 		assert.Equal(t, AnchorSummary{}, run(6))
 		assert.Equal(t, []string{
 			"GET cal-a.example.test/timestamp/" + hex.EncodeToString(commitment("cal-a.example.test")),
 			"GET upgrade.example.test/timestamp/" + hex.EncodeToString(commitment("cal-b.example.test")),
 		}, describeAnchorRequests(anchorNet.take()))
 		rows = otsRows()
-		for host, lastError := range map[string]string{"cal-a.example.test": "", "cal-b.example.test": "", "cal-c.example.test": "pending_uri_not_allowed"} {
+		for host, lastError := range map[string]string{"cal-a.example.test": "", "cal-b.example.test": "http_302", "cal-c.example.test": "pending_uri_not_allowed"} {
 			assert.Equal(t, [3]any{model.FpAnchorStatusPending, hour(8), lastError}, [3]any{rows[host].Status, rows[host].NextAttemptAt, rows[host].LastError}, host)
 		}
 
@@ -11354,8 +11488,10 @@ func TestAnchorOTS(t *testing.T) {
 		}
 
 		// Hour 10: btc-b does not answer, and one source is not enough.
-		// Hour 12: btc-b agrees, but the header's easy target is above the
-		// default floor. Hour 14: with easy targets it is confirmed.
+		// Hour 12: btc-b agrees, but the sources list btc-a twice, and one
+		// host is still one source. Hour 14: both hosts agree, but the
+		// header's easy target is above the default floor. Hour 16: with
+		// easy targets it is confirmed.
 		ots.set(func(o *fakeOTS) { o.down["btc-b.example.test"] = true })
 		assert.Equal(t, AnchorSummary{}, run(10))
 		assert.Equal(t, "btc_sources_disagree", otsRows()["cal-b.example.test"].LastError)
@@ -11364,12 +11500,17 @@ func TestAnchorOTS(t *testing.T) {
 			o.down["btc-b.example.test"] = false
 			o.headers["btc-b.example.test"][heightB] = o.headers["btc-a.example.test"][heightB]
 		})
+		setFingerprintOptions(t, map[string]string{"log_btc_header_sources": `["https://btc-a.example.test/api","https://BTC-A.example.test/api/"]`})
+		require.Equal(t, []string{"https://btc-a.example.test/api", "https://btc-a.example.test/api"}, operation_setting.GetFingerprintSetting().BTCHeaderSources())
+		assert.Equal(t, AnchorSummary{}, run(12))
+		assert.Equal(t, [2]any{model.FpAnchorStatusPending, "btc_sources_disagree"}, [2]any{otsRows()["cal-b.example.test"].Status, otsRows()["cal-b.example.test"].LastError})
+		setAnchorTestOptions(t, rekor.logID)
 		easy := btcMaxTarget
 		btcMaxTarget = new(big.Int).Lsh(big.NewInt(1), 190)
-		assert.Equal(t, AnchorSummary{}, run(12))
+		assert.Equal(t, AnchorSummary{}, run(14))
 		btcMaxTarget = easy
 		assert.Equal(t, [2]any{model.FpAnchorStatusPending, "btc_proof_of_work"}, [2]any{otsRows()["cal-b.example.test"].Status, otsRows()["cal-b.example.test"].LastError})
-		assert.Equal(t, AnchorSummary{OTSConfirmed: 1}, run(14))
+		assert.Equal(t, AnchorSummary{OTSConfirmed: 1}, run(16))
 		confirmedB := otsRows()["cal-b.example.test"]
 		assert.Equal(t, [3]any{model.FpAnchorStatusConfirmed, hour(8) - 600, heightB}, [3]any{confirmedB.Status, confirmedB.ConfirmedAt, receiptOf(confirmedB).Bitcoin.Height})
 
@@ -11410,7 +11551,7 @@ func TestAnchorOTS(t *testing.T) {
 
 		requireAnchorDeadlines(t, anchorNet.all())
 		for _, r := range anchorNet.all() {
-			assert.NotEqual(t, anchorTestEvilHost, r.Host, "a pending URI off the allowlist is never contacted")
+			assert.NotEqual(t, anchorTestEvilHost, r.Host, "a host off the allowlist is never contacted, directly or through a redirect")
 		}
 	})
 }

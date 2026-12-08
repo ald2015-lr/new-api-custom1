@@ -225,6 +225,7 @@ func (r *otsReader) attestation() (otsAttestation, error) {
 	}
 	a.Payload = slices.Clone(payload)
 	inner := &otsReader{b: a.Payload}
+	var canonical bytes.Buffer
 	switch a.Tag {
 	case otsAttPending:
 		uri, err := inner.varbytes(otsMaxURILength)
@@ -238,11 +239,22 @@ func (r *otsReader) attestation() (otsAttestation, error) {
 			}
 		}
 		a.URI = string(uri)
+		putOTSVarbytes(&canonical, uri)
 	case otsAttBitcoin:
 		if a.Height, err = inner.varuint(); err != nil {
 			return a, err
 		}
+		putOTSVaruint(&canonical, a.Height)
+	default:
+		// An unknown attestation is kept byte for byte.
+		return a, nil
 	}
+	// As the reference client, a known attestation must use its whole
+	// payload, and is written again from its URI or height.
+	if inner.off != len(inner.b) {
+		return a, errors.New("ots: trailing bytes in attestation payload")
+	}
+	a.Payload = canonical.Bytes()
 	return a, nil
 }
 
@@ -377,12 +389,19 @@ func putOTSVarbytes(w *bytes.Buffer, b []byte) {
 
 // serialize writes s as the reference client does: attestations first,
 // then ops, each sorted, with a 0xff fork marker before every item but the
-// last.
+// last. Attestations are ordered by tag, then pending ones by URI, Bitcoin
+// ones by height and unknown ones by payload; ops by tag, then argument.
 func (s *otsStamp) serialize(w *bytes.Buffer) {
 	attestations := slices.Clone(s.Attestations)
 	slices.SortFunc(attestations, func(a, b otsAttestation) int {
 		if c := bytes.Compare(a.Tag[:], b.Tag[:]); c != 0 {
 			return c
+		}
+		switch a.Tag {
+		case otsAttPending:
+			return strings.Compare(a.URI, b.URI)
+		case otsAttBitcoin:
+			return cmp.Compare(a.Height, b.Height)
 		}
 		return bytes.Compare(a.Payload, b.Payload)
 	})

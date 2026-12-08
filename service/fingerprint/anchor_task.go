@@ -20,6 +20,7 @@ package fingerprint
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -57,8 +58,11 @@ const (
 	anchorOverdueAfter = 36 * 3600
 	// otsUpgradesPerRun bounds the OpenTimestamps upgrades of one run.
 	otsUpgradesPerRun = 50
-	// anchorRecentSets is how many of the newest anchor sets a run looks at.
+	// anchorRecentSets is how many of the newest anchor sets a run looks at;
+	// an older set is looked at again while its anchor entry may be due: its
+	// Rekor anchor was confirmed in the run, or less than 48 hours before.
 	anchorRecentSets = 3
+	anchorLateWindow = 2 * anchorSetWindow
 	// otsMinCalendars is how many calendars must accept a checkpoint.
 	otsMinCalendars = 3
 )
@@ -90,12 +94,17 @@ var errAnchorReplyTooLarge = errors.New("reply_too_large")
 
 // anchorFetch sends one request through CurrentDeps().HTTPClient (the
 // strict protected client in production) with a 30 second deadline and
-// reads at most maxBytes of the reply; a longer reply is an error.
+// reads at most maxBytes of the reply; a longer reply is an error. A
+// redirect is never followed: anchors reach only the configured Rekor URL,
+// calendars, header sources and allowlisted pending URIs, so a 3xx is
+// returned to the caller as an unexpected status.
 func anchorFetch(ctx context.Context, method, rawURL string, header http.Header, body []byte, maxBytes int64) (*anchorReply, error) {
-	client := CurrentDeps().HTTPClient
-	if client == nil {
+	configured := CurrentDeps().HTTPClient
+	if configured == nil {
 		return nil, errHTTPClientMissing
 	}
+	client := *configured
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ctx, cancel := context.WithTimeout(ctx, anchorCallTimeout)
 	defer cancel()
 	var reader io.Reader
@@ -180,8 +189,11 @@ type AnchorSummary struct {
 //     anchor prepared and sent, the digest submitted to every calendar that
 //     has not accepted it;
 //  4. it appends the anchor entry (subject checkpoint:<size>, once) of each
-//     recent set whose Rekor anchor is confirmed and which at least 3
-//     calendars accepted, or which began 24 hours ago;
+//     set whose Rekor anchor is confirmed and which at least 3 calendars
+//     accepted, or which began 24 hours ago: the 3 newest sets, and an older
+//     set whose Rekor anchor was confirmed in this run or less than 48 hours
+//     ago (by Rekor's integrated time), so a late confirmation or a failed
+//     append still gets its entry;
 //  5. it sends anchor_overdue after 36 hours without a confirmed Rekor
 //     anchor, and ots_calendars_short for a set fewer than 3 calendars
 //     accepted within 24 hours.
@@ -227,6 +239,9 @@ type anchorRun struct {
 	rekorURL  string
 	calendars []string
 	rekor     *rekorSession
+	// confirmed holds the checkpoint sizes of the Rekor anchors confirmed
+	// in this run.
+	confirmed []int64
 	summary   AnchorSummary
 	errs      []error
 }
@@ -252,6 +267,7 @@ func (r *anchorRun) submitRekor(a *model.FpAnchor) {
 	r.fail(r.rekor.submit(r.ctx, a))
 	if a.Status == model.FpAnchorStatusConfirmed {
 		r.summary.Rekor++
+		r.confirmed = append(r.confirmed, a.CheckpointSize)
 	}
 }
 
@@ -376,7 +392,9 @@ func (s *anchorSet) acceptedOTS() []model.FpAnchor {
 
 // anchorSets begins a due set, completes the sets younger than 24 hours,
 // appends the anchor entries of complete sets and reports sets too few
-// calendars accepted.
+// calendars accepted. Besides the newest sets it looks at the older sets
+// whose Rekor anchor was confirmed late: in this run, or within 48 hours
+// so that an entry whose append failed is tried again.
 func (r *anchorRun) anchorSets() {
 	rows, err := model.ListRecentFpAnchorSets(anchorRecentSets)
 	if err != nil {
@@ -384,6 +402,20 @@ func (r *anchorRun) anchorSets() {
 		return
 	}
 	sets := groupAnchorSets(rows)
+	late, err := model.ListConfirmedFpAnchorCheckpoints(model.FpAnchorKindRekor, r.now-anchorLateWindow)
+	r.fail(err)
+	for _, size := range slices.Concat(r.confirmed, late) {
+		if slices.ContainsFunc(sets, func(s anchorSet) bool { return s.size == size }) {
+			continue
+		}
+		rows, err := model.ListFpAnchors(0, size, 0)
+		if err != nil {
+			r.fail(err)
+			continue
+		}
+		sets = append(sets, groupAnchorSets(rows)...)
+	}
+	slices.SortFunc(sets, func(a, b anchorSet) int { return cmp.Compare(a.size, b.size) })
 	latest, err := model.GetLatestFpCheckpoint()
 	if err != nil {
 		r.fail(err)

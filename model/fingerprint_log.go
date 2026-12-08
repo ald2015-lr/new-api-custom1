@@ -499,6 +499,16 @@ func ListRecentFpAnchorSets(sets int) ([]FpAnchor, error) {
 	return anchors, err
 }
 
+// ListConfirmedFpAnchorCheckpoints returns, in ascending order, the tree
+// sizes of the checkpoints that have an anchor of kind confirmed at or after
+// since.
+func ListConfirmedFpAnchorCheckpoints(kind string, since int64) ([]int64, error) {
+	sizes := []int64{}
+	err := DB.Model(&FpAnchor{}).Where("kind = ? AND status = ? AND confirmed_at >= ?", kind, FpAnchorStatusConfirmed, since).
+		Distinct("checkpoint_size").Order("checkpoint_size").Pluck("checkpoint_size", &sizes).Error
+	return sizes, err
+}
+
 // FpAnchorGroup is the anchors of one kind in one status: how many there
 // are and the newest of them, loaded without RequestBody and Receipt.
 type FpAnchorGroup struct {
