@@ -78,6 +78,11 @@ type Deps struct {
 	// calls it, and it marks a notice as delivered only when the count is
 	// above zero.
 	NotifyRoot func(notifyType string, render func(lang string) (subject, content string)) int
+	// Fillers supplies the unscored filler requests of an audit (spec
+	// §7.1); nil means none. No source exists in phase 2 (pending operator
+	// decision 1): plans hold no filler and runs record
+	// FillersNoneConfigured.
+	Fillers FillerSource
 }
 
 var configuredDeps atomic.Pointer[Deps]

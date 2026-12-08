@@ -476,7 +476,7 @@ func DefaultAuditSuite() AuditSuite {
 			RequireFinish:   []string{FinishStop},
 		},
 		KBF: AuditKBFRule{RoundAssignment: "planned_due_order"},
-		FC:  AuditFCRule{EmptyAnswer: "invalid"},
+		FC:  AuditFCRule{EmptyAnswer: FCEmptyRuleInvalid},
 		Lineup: AuditLineupRule{
 			Evidence:      AuditModeAdvisory,
 			EvidenceBasis: []string{},

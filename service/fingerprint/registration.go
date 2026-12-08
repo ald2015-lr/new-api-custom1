@@ -264,7 +264,17 @@ type BaselineFC struct {
 	ReferenceSamples  int              `json:"reference_samples"`
 	HoldoutSamples    int              `json:"holdout_samples"`
 	SubstituteSamples int              `json:"substitute_samples"`
+	// EmptyRule is how empty answers were counted: FCEmptyRuleInvalid
+	// (dropped as invalid), or "" for the legacy rule of baselines that
+	// state none, which counted them as the other category. An audit uses
+	// the baseline only when it matches the audit method's rule (dr §5.3).
+	EmptyRule string `json:"empty_rule,omitempty"`
 }
+
+// FCEmptyRuleInvalid is the FC empty-answer rule under which an empty
+// answer is invalid rather than the other category (AuditFCRule.EmptyAnswer,
+// BaselineFC.EmptyRule).
+const FCEmptyRuleInvalid = "invalid"
 
 // BaselineL3 is the protocol behaviour of the reference (spec §8.1 step 5).
 type BaselineL3 struct {

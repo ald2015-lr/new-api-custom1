@@ -170,6 +170,9 @@ func (r *registrationRun) fcBaseline() ([]*model.FpProbeBatch, *BaselineFC, erro
 		ReferenceSamples:  fc.ReferenceSamples,
 		HoldoutSamples:    fc.HoldoutSamples,
 		SubstituteSamples: fc.SubstituteSamples,
+		// Registration reads answers with AnswerText, which makes an empty
+		// answer invalid.
+		EmptyRule: FCEmptyRuleInvalid,
 	}
 	var usable []*fcQuestion
 	for _, q := range r.state.FC.Questions {

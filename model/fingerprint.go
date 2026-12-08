@@ -1543,8 +1543,13 @@ func RaiseFpRunCostEstimate(id int64, usd float64) error {
 
 // GetFpRun returns gorm.ErrRecordNotFound when id does not exist.
 func GetFpRun(id int64) (*FpRun, error) {
+	return GetFpRunTx(DB, id)
+}
+
+// GetFpRunTx is GetFpRun read with tx (DB or a transaction), without a lock.
+func GetFpRunTx(tx *gorm.DB, id int64) (*FpRun, error) {
 	var run FpRun
-	if err := DB.First(&run, "id = ?", id).Error; err != nil {
+	if err := tx.First(&run, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &run, nil
@@ -1736,8 +1741,14 @@ func UpdateFpAuditTarget(id int64, fields map[string]any) error {
 
 // GetFpAuditTarget returns gorm.ErrRecordNotFound when id does not exist.
 func GetFpAuditTarget(id int64) (*FpAuditTarget, error) {
+	return GetFpAuditTargetTx(DB, id)
+}
+
+// GetFpAuditTargetTx is GetFpAuditTarget read with tx (DB or a
+// transaction), without a lock.
+func GetFpAuditTargetTx(tx *gorm.DB, id int64) (*FpAuditTarget, error) {
 	var target FpAuditTarget
-	if err := DB.First(&target, "id = ?", id).Error; err != nil {
+	if err := tx.First(&target, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &target, nil
@@ -1911,6 +1922,40 @@ func ListFpRunRequests(runID int64) ([]FpRunRequest, error) {
 	return rows, err
 }
 
+// FpRunRequestCharges counts the written requests of a run (rows with a
+// send time), on the audited side (audited and filler rows) and the
+// reference side, and how many of each were charged an estimate.
+type FpRunRequestCharges struct {
+	Audited, AuditedEstimated     int64
+	Reference, ReferenceEstimated int64
+}
+
+// CountFpRunRequestCharges counts the run's written requests with tx (the
+// settlement of the run's finalize transaction).
+func CountFpRunRequestCharges(tx *gorm.DB, runID int64) (FpRunRequestCharges, error) {
+	var rows []struct {
+		SlotRole  string
+		Estimated bool
+		Total     int64
+	}
+	if err := tx.Model(&FpRunRequest{}).Select("slot_role, estimated, COUNT(*) AS total").
+		Where("run_id = ? AND sent_at > 0", runID).Group("slot_role, estimated").Scan(&rows).Error; err != nil {
+		return FpRunRequestCharges{}, err
+	}
+	var c FpRunRequestCharges
+	for _, row := range rows {
+		total, estimated := &c.Audited, &c.AuditedEstimated
+		if row.SlotRole == FpSlotRoleReference {
+			total, estimated = &c.Reference, &c.ReferenceEstimated
+		}
+		*total += row.Total
+		if row.Estimated {
+			*estimated += row.Total
+		}
+	}
+	return c, nil
+}
+
 // ListStaleSentFpRunRequests returns the rows of the runs that were sent
 // before sentBefore and have no outcome.
 func ListStaleSentFpRunRequests(runIDs []int64, sentBefore int64) ([]FpRunRequest, error) {
@@ -1999,6 +2044,41 @@ func ClaimPendingFpRun(tx *gorm.DB, id, now int64) (bool, error) {
 	return result.RowsAffected == 1, nil
 }
 
+// fpRunBudgetColumns are the columns LockFpRunBudget reads.
+var fpRunBudgetColumns = []string{"id", "kind", "status", "model_key", "created_at", "started_at", "budget_day", "budget_line",
+	"tokens_used", "cost_estimate", "ref_tokens_used", "ref_cost_usd", "reserved_tokens", "reserved_usd",
+	"ref_reserved_tokens", "ref_reserved_usd", "settled_at"}
+
+// LockFpRunBudget returns the kind, status, times and budget columns of a
+// run, locked until tx ends, or gorm.ErrRecordNotFound: the run row lock the
+// budget guard and settlement take before the pool rows.
+func LockFpRunBudget(tx *gorm.DB, id int64) (*FpRun, error) {
+	var run FpRun
+	if err := lockForUpdate(tx).Select(fpRunBudgetColumns).First(&run, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
+// ListActiveFpRunsOfModelTx returns the pending and running runs of kinds
+// for the model, oldest first, read with tx. LayerResults is not loaded.
+func ListActiveFpRunsOfModelTx(tx *gorm.DB, modelKey string, kinds []string) ([]FpRun, error) {
+	runs := []FpRun{}
+	err := tx.Model(&FpRun{}).Where("model_key = ? AND kind IN ? AND status IN ?", modelKey, kinds, fpRunActiveStatuses).
+		Omit("layer_results").Order("id").Find(&runs).Error
+	return runs, err
+}
+
+// CountFpScheduledRunsTx counts the e2e runs of the audit target with
+// trigger kind scheduled and scheduled_at in [from, to), whatever their
+// status, read with tx: the daily plan's idempotency check.
+func CountFpScheduledRunsTx(tx *gorm.DB, auditTargetID, from, to int64) (int64, error) {
+	var count int64
+	err := tx.Model(&FpRun{}).Where("kind = ? AND audit_target_id = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+		FpRunKindE2E, auditTargetID, FpTriggerScheduled, from, to).Count(&count).Error
+	return count, err
+}
+
 // TouchFpRun writes heartbeat_at and progress of a running run; a run that
 // is no longer running is left alone.
 func TouchFpRun(id, now int64, progress string) error {
@@ -2049,8 +2129,14 @@ func fpDecidedRuns(query *gorm.DB) *gorm.DB {
 // on path that finished at or after since, ordered by finished_at and id.
 // LayerResults is not loaded; BatchIds is, for the run summaries.
 func ListFpRunsForState(modelKey, path string, since int64) ([]FpRun, error) {
+	return ListFpRunsForStateTx(DB, modelKey, path, since)
+}
+
+// ListFpRunsForStateTx is ListFpRunsForState read with tx (DB or a
+// transaction).
+func ListFpRunsForStateTx(tx *gorm.DB, modelKey, path string, since int64) ([]FpRun, error) {
 	runs := []FpRun{}
-	err := fpDecidedRuns(DB.Model(&FpRun{})).
+	err := fpDecidedRuns(tx.Model(&FpRun{})).
 		Where("model_key = ? AND path = ? AND kind IN ? AND finished_at >= ?",
 			modelKey, path, []string{FpRunKindE2E, FpRunKindConfirm}, since).
 		Omit("layer_results").Order("finished_at, id").Find(&runs).Error
@@ -2639,8 +2725,14 @@ func ListFpAuditAccounts() ([]FpAuditAccount, error) {
 // GetActiveFpAuditAccount returns the active account of group, or
 // (nil, nil).
 func GetActiveFpAuditAccount(group string) (*FpAuditAccount, error) {
+	return GetActiveFpAuditAccountTx(DB, group)
+}
+
+// GetActiveFpAuditAccountTx is GetActiveFpAuditAccount read with tx (DB or
+// a transaction): a run's start reads it in its own transaction.
+func GetActiveFpAuditAccountTx(tx *gorm.DB, group string) (*FpAuditAccount, error) {
 	var accounts []FpAuditAccount
-	if err := DB.Where("active_group = ?", group).Limit(1).Find(&accounts).Error; err != nil {
+	if err := tx.Where("active_group = ?", group).Limit(1).Find(&accounts).Error; err != nil {
 		return nil, err
 	}
 	if len(accounts) == 0 {

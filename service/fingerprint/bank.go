@@ -160,9 +160,66 @@ func validateFCQuestion(q probe.FCQuestion) error {
 	return nil
 }
 
+// LINEUP session limits (dr §14.1): a session has 3 to 6 turns, a user
+// message at most 600 runes and an assistant message at most 2,400.
+const (
+	lineupMinTurns          = 3
+	lineupMaxTurns          = 6
+	lineupMaxUserRunes      = 600
+	lineupMaxAssistantRunes = 2400
+)
+
+// LineupTurn is one turn of a LINEUP session: the user message and the
+// assistant reply the history replays. The last turn's Assistant is empty:
+// it is the reply an audit asks for.
+type LineupTurn struct {
+	User      string `json:"user"`
+	Assistant string `json:"assistant"`
+}
+
+// LineupSession is a LINEUP item (spec §7.5): a multi-turn conversation
+// whose history, up to a chosen turn, is sent identically to the audited
+// model and to the reference. ID comes from NewProbeItemID.
+type LineupSession struct {
+	ID    string       `json:"id"`
+	Lang  string       `json:"lang"`
+	Topic string       `json:"topic"`
+	Turns []LineupTurn `json:"turns"`
+}
+
+// validateLineupSession checks a LINEUP session of a batch: an id, 3 to 6
+// turns, every user message and every assistant reply but the last non-empty
+// and within its length, the last reply empty, and no text (topic included)
+// with a term of the sensitive-word deny list of probe.ParseFCPrompts.
+func validateLineupSession(s LineupSession) error {
+	if s.ID == "" || len(s.ID) > maxProbeItemIDLen {
+		return fmt.Errorf("fingerprint: LINEUP session id %q is empty or too long", s.ID)
+	}
+	if len(s.Turns) < lineupMinTurns || len(s.Turns) > lineupMaxTurns {
+		return fmt.Errorf("fingerprint: LINEUP session %s has %d turns, not %d to %d", s.ID, len(s.Turns), lineupMinTurns, lineupMaxTurns)
+	}
+	if s.Topic != "" && !probe.LineupTextAllowed(s.Topic, lineupMaxUserRunes) {
+		return fmt.Errorf("fingerprint: LINEUP session %s has a topic that is not allowed", s.ID)
+	}
+	last := len(s.Turns) - 1
+	for i, turn := range s.Turns {
+		if !probe.LineupTextAllowed(turn.User, lineupMaxUserRunes) {
+			return fmt.Errorf("fingerprint: LINEUP session %s turn %d has a user message that is empty, too long or not allowed", s.ID, i+1)
+		}
+		switch {
+		case i == last && turn.Assistant != "":
+			return fmt.Errorf("fingerprint: LINEUP session %s ends with an assistant reply", s.ID)
+		case i < last && !probe.LineupTextAllowed(turn.Assistant, lineupMaxAssistantRunes):
+			return fmt.Errorf("fingerprint: LINEUP session %s turn %d has an assistant reply that is empty, too long or not allowed", s.ID, i+1)
+		}
+	}
+	return nil
+}
+
 // BatchContent is the plaintext of a probe batch. Items holds one JSON
-// value per item, in leaf order: KBFBankItem for a KBF batch and
-// probe.FCQuestion for an FC batch (decode with KBFItems or FCQuestions).
+// value per item, in leaf order: KBFBankItem for a KBF batch,
+// probe.FCQuestion for an FC batch and LineupSession for a LINEUP batch
+// (decode with KBFItems, FCQuestions or LineupSessions).
 type BatchContent struct {
 	BatchID       string              `json:"batch_id"`
 	Layer         string              `json:"layer"`
@@ -204,6 +261,23 @@ func (c BatchContent) FCQuestions() ([]probe.FCQuestion, error) {
 		}
 	}
 	return questions, nil
+}
+
+// LineupSessions decodes and checks the sessions of a LINEUP batch.
+func (c BatchContent) LineupSessions() ([]LineupSession, error) {
+	if c.Layer != LayerLineup {
+		return nil, fmt.Errorf("fingerprint: batch %s is a %s batch, not a LINEUP batch", c.BatchID, c.Layer)
+	}
+	sessions := make([]LineupSession, len(c.Items))
+	for i, raw := range c.Items {
+		if err := common.Unmarshal(raw, &sessions[i]); err != nil {
+			return nil, fmt.Errorf("fingerprint: batch %s item %d: %w", c.BatchID, i, err)
+		}
+		if err := validateLineupSession(sessions[i]); err != nil {
+			return nil, err
+		}
+	}
+	return sessions, nil
 }
 
 // batchLeaf is the value hashed into Merkle leaf i of a batch.
@@ -250,10 +324,10 @@ func VerifyBatchRoot(c BatchContent, rootHex string) error {
 	return nil
 }
 
-// BatchItem is the item type of a batch: KBFBankItem for the KBF layer and
-// probe.FCQuestion for the FC layer.
+// BatchItem is the item type of a batch: KBFBankItem for the KBF layer,
+// probe.FCQuestion for the FC layer and LineupSession for the LINEUP layer.
 type BatchItem interface {
-	KBFBankItem | probe.FCQuestion
+	KBFBankItem | probe.FCQuestion | LineupSession
 }
 
 // BuildBatch makes a new draft batch of items for modelKey under method
@@ -265,7 +339,8 @@ type BatchItem interface {
 //
 // Item ids must be unique within the batch; every item must satisfy its
 // own rules (a KBF reference answer inside its committed range, FC
-// categories that are distinct normalized answers).
+// categories that are distinct normalized answers, LINEUP sessions within
+// their turn and length limits).
 func BuildBatch[T BatchItem](modelKey, methodVersion string, items []T) (*model.FpProbeBatch, BatchContent, error) {
 	if len(items) == 0 {
 		return nil, BatchContent{}, errors.New("fingerprint: a probe batch needs at least one item")
@@ -283,6 +358,8 @@ func BuildBatch[T BatchItem](modelKey, methodVersion string, items []T) (*model.
 			layer, id, err = LayerKBF, typed.ID, typed.validate()
 		case probe.FCQuestion:
 			layer, id, err = LayerFC, typed.ID, validateFCQuestion(typed)
+		case LineupSession:
+			layer, id, err = LayerLineup, typed.ID, validateLineupSession(typed)
 		}
 		if err != nil {
 			return nil, BatchContent{}, err
@@ -391,15 +468,7 @@ func CanTransition(from, to string) bool {
 func SelectBatch(candidates []model.FpProbeBatch, maxUses, maxDays int, exclude map[string]bool, now int64, r stats.Rand) (*model.FpProbeBatch, bool) {
 	var eligible []int
 	for i, b := range candidates {
-		uses, days := maxUses, maxDays
-		if b.MaxUses > 0 {
-			uses = b.MaxUses
-		}
-		if b.MaxDays > 0 {
-			days = b.MaxDays
-		}
-		maxAge := int64(max(days, 1)) * 24 * 60 * 60
-		if b.Status == model.FpBatchStatusActive && b.Uses < max(uses, 1) && now-b.ActivatedAt < maxAge && !exclude[b.BatchId] {
+		if BatchEligible(b, maxUses, maxDays, now) && !exclude[b.BatchId] {
 			eligible = append(eligible, i)
 		}
 	}
@@ -408,6 +477,21 @@ func SelectBatch(candidates []model.FpProbeBatch, maxUses, maxDays int, exclude 
 	}
 	slices.SortFunc(eligible, func(a, b int) int { return strings.Compare(candidates[a].BatchId, candidates[b].BatchId) })
 	return &candidates[eligible[r.IntN(len(eligible))]], true
+}
+
+// BatchEligible reports whether an audit may draw batch b at now: it is
+// active, used fewer than its max uses and activated less than its max days
+// before now, with the limits SelectBatch applies.
+func BatchEligible(b model.FpProbeBatch, maxUses, maxDays int, now int64) bool {
+	uses, days := maxUses, maxDays
+	if b.MaxUses > 0 {
+		uses = b.MaxUses
+	}
+	if b.MaxDays > 0 {
+		days = b.MaxDays
+	}
+	maxAge := int64(max(days, 1)) * 24 * 60 * 60
+	return b.Status == model.FpBatchStatusActive && b.Uses < max(uses, 1) && now-b.ActivatedAt < maxAge
 }
 
 // PartitionBatchItems splits items, in order, into batches of size items.

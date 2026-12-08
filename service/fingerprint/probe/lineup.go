@@ -22,6 +22,7 @@ import (
 	"math"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Rand is the random source of the LINEUP rank test; *math/rand/v2.Rand
@@ -30,6 +31,15 @@ import (
 type Rand interface {
 	Float64() float64
 	IntN(n int) int
+}
+
+// LineupTextAllowed reports whether s can be a text of a LINEUP session
+// (spec §7.5): not blank, at most maxRunes runes, and free of the sensitive
+// terms that keep a generated FC prompt out of the bank (ParseFCPrompts), so
+// that upstream moderation never flags a replayed history.
+func LineupTextAllowed(s string, maxRunes int) bool {
+	return strings.TrimSpace(s) != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= maxRunes &&
+		!containsSensitiveTerm(s)
 }
 
 // Shingles returns the 3-gram set of a reply (spec §7.5). Text whose letters

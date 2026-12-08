@@ -283,6 +283,14 @@ func (r *registrationRun) l0Replay(text, effort string, minted l0Mint, obs *prob
 // l0Call is a Responses request of the signature probe, offering the fake
 // get_time tool, with history appended after the probe message.
 func l0Call(src *referenceSource, text, effort string, history common.RawMessage) probeCall {
+	return probeCall{src: src, ownProfile: true, req: l0ProbeRequest(src.own.RequestModel(src.ref.ModelKey), text, effort, history)}
+}
+
+// l0ProbeRequest is the Responses request of the signature probe to
+// modelName: text as the user message, the fake get_time tool, the
+// encrypted reasoning content included, and history appended after the
+// probe message. Registration and audits build it alike.
+func l0ProbeRequest(modelName, text, effort string, history common.RawMessage) ProbeRequest {
 	getTime := ProbeTool{
 		Name:        "get_time",
 		Description: "Get the current local time in a city.",
@@ -293,15 +301,15 @@ func l0Call(src *referenceSource, text, effort string, history common.RawMessage
 			"additionalProperties": false,
 		},
 	}
-	return probeCall{src: src, ownProfile: true, req: ProbeRequest{
+	return ProbeRequest{
 		Protocol:   ProtocolOpenAIResponses,
-		Model:      src.own.RequestModel(src.ref.ModelKey),
+		Model:      modelName,
 		Messages:   []ProbeMessage{{Role: RoleUser, Content: text}},
 		Params:     ParamsProfile{ReasoningEffort: effort, OmitTemperature: true},
 		Tools:      []ProbeTool{getTime},
 		Include:    []string{"reasoning.encrypted_content"},
 		RawHistory: history,
-	}}
+	}
 }
 
 // l0Mint is the output of a mint request: its reasoning and function-call

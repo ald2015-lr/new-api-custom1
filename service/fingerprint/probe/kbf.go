@@ -137,7 +137,15 @@ func KBFQuestionText(d KBFDomain, subject string) string {
 // RenderKBFQuestion is the single-question prompt: the domain question
 // followed by " Answer with the number only.".
 func RenderKBFQuestion(d KBFDomain, subject string) string {
-	return KBFQuestionText(d, subject) + " " + kbfAnswerInstruction
+	return KBFPrompt(KBFQuestionText(d, subject))
+}
+
+// KBFPrompt is the single-question prompt of a question text from
+// KBFQuestionText (a bank item's committed question): the question followed
+// by " Answer with the number only.". Registration and audits send their
+// single questions through it, so both send identical text.
+func KBFPrompt(question string) string {
+	return question + " " + kbfAnswerInstruction
 }
 
 // RenderKBFMulti renders several questions into one prompt whose expected

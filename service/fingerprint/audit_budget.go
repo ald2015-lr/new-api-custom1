@@ -1,0 +1,655 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package fingerprint
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+
+	"gorm.io/gorm"
+)
+
+// The budget ledger of the audits (dr §16; spec §11.3). Every call records
+// its tokens and estimated USD; runs reserve their expected cost at start,
+// grow the reservation in chunks while they send, and settle the actual
+// spend into their pool's day row at finalize. Which unit is enforced is
+// pending operator decision 4: CurrentBudgetCaps is the single switch and
+// caps tokens only, so USD is recorded but not enforced. The ledger is the
+// feature's own accounting of upstream cost; it never touches user quota.
+
+const (
+	// budgetDaySeconds is the length of a budget day (UTC, a proposal that
+	// is part of pending decision 4).
+	budgetDaySeconds int64 = 24 * 3600
+	// budgetExtendShare is the size of a reservation extension, as a share
+	// of the run's reservation (dr §16.4).
+	budgetExtendShare = 0.25
+	// baselineTokensTTL is how long a baseline's measured token means are
+	// cached.
+	baselineTokensTTL = time.Hour
+	// Input estimates of a request whose layer the registration did not
+	// measure: a short probe, and a LINEUP history (several turns).
+	budgetInputFallback       = 128
+	budgetLineupInputFallback = 2048
+)
+
+// Budget sides of a request: the audited side (the e2e or channel path) or
+// the reference.
+const (
+	BudgetSideAudited   = "audited"
+	BudgetSideReference = "reference"
+)
+
+// errBudgetUnknownSide reports a side other than BudgetSideAudited and
+// BudgetSideReference.
+var errBudgetUnknownSide = errors.New("fingerprint: unknown budget side")
+
+// Amount is a spend in both units.
+type Amount struct {
+	Tokens int64   `json:"tokens"`
+	USD    float64 `json:"usd"`
+}
+
+// Add is a + b.
+func (a Amount) Add(b Amount) Amount {
+	return Amount{Tokens: a.Tokens + b.Tokens, USD: a.USD + b.USD}
+}
+
+// IsZero reports whether both units are 0.
+func (a Amount) IsZero() bool { return a.Tokens == 0 && a.USD == 0 }
+
+// minAmount is the smaller value in each unit.
+func minAmount(a, b Amount) Amount {
+	return Amount{Tokens: min(a.Tokens, b.Tokens), USD: min(a.USD, b.USD)}
+}
+
+// scaleAmount is a × f, tokens rounded up.
+func scaleAmount(a Amount, f float64) Amount {
+	return Amount{Tokens: int64(math.Ceil(float64(a.Tokens) * f)), USD: a.USD * f}
+}
+
+// BudgetCaps are the daily caps of the e2e and reference pools. A zero unit
+// is not capped.
+type BudgetCaps struct {
+	E2E, Reference Amount
+}
+
+// CurrentBudgetCaps are the caps in force: the two daily token budgets and
+// no USD cap. PENDING operator decision 4 (the budget unit): the USD cap
+// setting names are reserved and refused until it is decided, so USD is
+// recorded on every call, run and day but not enforced; deciding fills the
+// USD fields here, and nothing else changes.
+func CurrentBudgetCaps(s *operation_setting.FingerprintSetting) BudgetCaps {
+	return BudgetCaps{
+		E2E:       Amount{Tokens: int64(max(s.DailyE2ETokenBudget, 0))},
+		Reference: Amount{Tokens: int64(max(s.DailyReferenceTokenBudget, 0))},
+	}
+}
+
+// fits reports whether spent + reserved + x stays within scale × cap in
+// every unit the cap sets (a zero unit is not capped).
+func fits(spent, reserved, x, cap Amount, scale float64) bool {
+	total := spent.Add(reserved).Add(x)
+	if cap.Tokens > 0 && float64(total.Tokens) > math.Floor(float64(cap.Tokens)*scale) {
+		return false
+	}
+	if cap.USD > 0 && total.USD > cap.USD*scale+1e-9 {
+		return false
+	}
+	return true
+}
+
+// BudgetDayStart is the start of the UTC budget day holding t.
+func BudgetDayStart(t int64) int64 {
+	return t - ((t%budgetDaySeconds)+budgetDaySeconds)%budgetDaySeconds
+}
+
+// BudgetDayName names a budget day in notice subjects: YYYY-MM-DD (UTC).
+func BudgetDayName(dayStart int64) string {
+	return time.Unix(dayStart, 0).UTC().Format(time.DateOnly)
+}
+
+// BudgetLineOf is the budget line of a run kind; "" for kinds without one
+// (registration runs settle into the registration pool on their own line).
+func BudgetLineOf(kind string) string {
+	switch kind {
+	case model.FpRunKindE2E:
+		return model.FpBudgetLineE2E
+	case model.FpRunKindConfirm:
+		return model.FpBudgetLineConfirm
+	case model.FpRunKindChannel:
+		return model.FpBudgetLineChannelDiag
+	case model.FpRunKindDrift:
+		return model.FpBudgetLineDrift
+	}
+	return ""
+}
+
+// BaselineTokenProfile are the token means one request of each layer used
+// at the baseline's registration (its own rows, reported usage only); 0
+// means not measured. Input and output are kept apart because the pools
+// price them apart. LINEUP has no registration rows: LineupIn comes from the
+// run's sessions when known.
+type BaselineTokenProfile struct {
+	L1In, L1Out   float64
+	KBFIn, KBFOut float64
+	FCIn, FCOut   float64
+	L0In, L0Out   float64
+	LineupIn      float64
+}
+
+// baselineTokensCache holds BaselineTokens results for baselineTokensTTL.
+var baselineTokensCache sync.Map // int64 -> baselineTokensEntry
+
+type baselineTokensEntry struct {
+	profile BaselineTokenProfile
+	at      time.Time
+}
+
+// BaselineTokens are the measured token means of the baseline's
+// registration run (dr §16.2), cached for an hour. The measured means are
+// used rather than the plan estimator, which overstates about six times.
+func BaselineTokens(baselineID int64) (BaselineTokenProfile, error) {
+	now := CurrentDeps().Now()
+	if cached, ok := baselineTokensCache.Load(baselineID); ok {
+		entry := cached.(baselineTokensEntry)
+		if now.Sub(entry.at) < baselineTokensTTL && !now.Before(entry.at) {
+			return entry.profile, nil
+		}
+	}
+	baseline, err := model.GetFpBaseline(baselineID)
+	if err != nil {
+		return BaselineTokenProfile{}, err
+	}
+	var rows []model.FpProbeResult
+	if baseline.RegistrationRunId > 0 {
+		if rows, err = model.ListFpProbeResults(baseline.RegistrationRunId, "", ""); err != nil {
+			return BaselineTokenProfile{}, err
+		}
+	}
+	profile := baselineTokenMeans(rows)
+	baselineTokensCache.Store(baselineID, baselineTokensEntry{profile: profile, at: now})
+	return profile, nil
+}
+
+// baselineTokenMeans averages the reported tokens of the reference's own
+// rows per layer: substitute and generation rows are left out, and so are
+// rows without reported usage (FpTokensMissing) and count-endpoint rows
+// (no output).
+func baselineTokenMeans(rows []model.FpProbeResult) BaselineTokenProfile {
+	type mean struct {
+		in, out   float64
+		nIn, nOut int
+	}
+	means := map[string]*mean{}
+	own := []string{sourceTarget, sourceSelf, sourceFresh, sourceFCDerivation, sourceFCReference, sourceFCHoldout}
+	for _, row := range rows {
+		if !slices.Contains(own, row.Source) || strings.HasPrefix(row.Source, sourceSubstitute) {
+			continue
+		}
+		m := means[row.Layer]
+		if m == nil {
+			m = &mean{}
+			means[row.Layer] = m
+		}
+		if row.InputTokens > 0 {
+			m.in += float64(row.InputTokens)
+			m.nIn++
+		}
+		if row.OutputTokens > 0 {
+			m.out += float64(row.OutputTokens)
+			m.nOut++
+		}
+	}
+	get := func(layer string) (float64, float64) {
+		m := means[layer]
+		if m == nil {
+			return 0, 0
+		}
+		var in, out float64
+		if m.nIn > 0 {
+			in = m.in / float64(m.nIn)
+		}
+		if m.nOut > 0 {
+			out = m.out / float64(m.nOut)
+		}
+		return in, out
+	}
+	var p BaselineTokenProfile
+	p.L1In, p.L1Out = get(LayerL1)
+	p.KBFIn, p.KBFOut = get(LayerKBF)
+	p.FCIn, p.FCOut = get(LayerFC)
+	p.L0In, p.L0Out = get(LayerL0)
+	return p
+}
+
+// RunEstimate is the expected and worst cost of a run's plan on each side,
+// and what the admission rules count ahead of it on the same day: the
+// pending scheduled e2e audits (for channel diagnosis, which is paused
+// first) and the drift checks due (for an e2e audit's reference part).
+type RunEstimate struct {
+	Expected, Worst       Amount
+	RefExpected, RefWorst Amount
+	Ahead, RefAhead       Amount
+}
+
+// EstimateRun is the expected and worst cost of planned rows (dr §16.2):
+// input from the measured means (a fixed estimate where unmeasured),
+// expected output the measured mean (half the layer's output limit where
+// unmeasured; LINEUP always), worst output the limit. Conditional rows count
+// toward the worst case only. A LINEUP turn adds refs reference calls and an
+// L0 check up to two further mints and one short paid replay on the
+// reference (its counts are free). Fillers count as FC requests. Both sides
+// are priced at price, the baseline reference's list price.
+func EstimateRun(slots []model.FpRunRequest, prof BaselineTokenProfile, limits OutputLimits, refs int, price Price) (expected, worst, refExpected, refWorst Amount) {
+	cost := func(in, out float64) Amount {
+		tokens := int64(math.Ceil(in)) + int64(math.Ceil(out))
+		return Amount{Tokens: tokens, USD: (math.Ceil(in)*price.InPerM + math.Ceil(out)*price.OutPerM) / 1e6}
+	}
+	or := func(v, fallback float64) float64 {
+		if v > 0 {
+			return v
+		}
+		return fallback
+	}
+	for _, slot := range slots {
+		if slot.ParentSeq != 0 {
+			continue
+		}
+		var in, out, limit float64
+		switch slot.Layer {
+		case LayerL1:
+			limit = float64(limits.FC)
+			in, out = or(prof.L1In, budgetInputFallback), or(prof.L1Out, limit/2)
+		case LayerKBF:
+			limit = float64(limits.KBF)
+			in, out = or(prof.KBFIn, budgetInputFallback), or(prof.KBFOut, limit/2)
+		case LayerLineup:
+			limit = float64(limits.Lineup)
+			in, out = or(prof.LineupIn, budgetLineupInputFallback), limit/2
+		case LayerL0:
+			limit = l0MintMaxTokens
+			in, out = or(prof.L0In, budgetInputFallback), or(prof.L0Out, limit/2)
+		default: // FC and fillers
+			limit = float64(limits.FC)
+			in, out = or(prof.FCIn, budgetInputFallback), or(prof.FCOut, limit/2)
+		}
+		slotWorst := cost(in, limit)
+		var ref, refW Amount
+		switch slot.Layer {
+		case LayerLineup:
+			ref = scaleAmount(cost(in, limit/2), float64(refs))
+			refW = scaleAmount(cost(in, limit), float64(refs))
+		case LayerL0:
+			// Up to len(effort ladder) mints; the replay resends the
+			// history with the minted items.
+			slotWorst = scaleAmount(slotWorst, float64(len(l0EffortLadder)))
+			ref = cost(in+out, l0ReplayMaxTokens)
+			refW = cost(in+limit, l0ReplayMaxTokens)
+		}
+		worst, refWorst = worst.Add(slotWorst), refWorst.Add(refW)
+		if !slot.Conditional {
+			expected, refExpected = expected.Add(cost(in, out)), refExpected.Add(ref)
+		}
+	}
+	return expected, worst, refExpected, refWorst
+}
+
+// reservationOf is the reservation of an estimate: min(worst, expected ×
+// budget_reserve_factor).
+func reservationOf(expected, worst Amount, factor float64) Amount {
+	return minAmount(worst, scaleAmount(expected, max(factor, 1)))
+}
+
+// Admission is what AdmitRun decided for a run.
+type Admission struct {
+	// Admitted: the run may start. False refuses it with reason budget
+	// (e2e, channel diagnosis) or postpones it (drift).
+	Admitted bool
+	// RefAdmitted: the reference part was admitted. An e2e audit whose
+	// reference part is refused starts without its LINEUP and L0 slots.
+	RefAdmitted bool
+	// Reserved and RefReserved are the reservations taken.
+	Reserved, RefReserved Amount
+	// DayStart and Line are the budget day and line the run is charged to.
+	DayStart int64
+	Line     string
+	// Overdraft is how far an always-admitted confirm went over the e2e cap
+	// (zero when it did not): the budget_confirm_overdraft notice, sent
+	// after commit.
+	Overdraft Amount
+}
+
+// AdmitRun admits a starting run in tx (dr §16.3; spec §11.3), after the
+// run row and its batches in the canonical lock order: it locks the e2e pool
+// row, then the reference pool row, of the UTC budget day of the run's
+// start, and reserves min(worst, expected × budget_reserve_factor) on each
+// side it admits. Of the e2e pool, after the confirm reserve:
+//   - channel diagnosis is admitted only if the pending scheduled audits of
+//     the day (est.Ahead) still fit: it is paused first;
+//   - an e2e audit is admitted while it fits;
+//   - a confirm is always admitted ("复核永远优先"), with an overdraft
+//     reported when it goes past the whole cap.
+//
+// Of the reference pool, a confirm is always admitted, a drift check while
+// it fits, and an e2e audit's reference part while it fits with the drift
+// checks due (est.RefAhead). On admission the run's budget columns are
+// written in tx; a refused run has nothing reserved.
+func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error) {
+	s := operation_setting.GetFingerprintSetting()
+	caps := CurrentBudgetCaps(s)
+	start := run.StartedAt
+	if start == 0 {
+		start = CurrentDeps().Now().Unix()
+	}
+	adm := Admission{DayStart: BudgetDayStart(start), Line: cmp.Or(run.BudgetLine, BudgetLineOf(run.Kind))}
+	if adm.Line == "" {
+		return Admission{}, fmt.Errorf("fingerprint: run %d of kind %s has no budget line", run.Id, run.Kind)
+	}
+	reserve := reservationOf(est.Expected, est.Worst, s.BudgetReserveFactor)
+	refReserve := reservationOf(est.RefExpected, est.RefWorst, s.BudgetReserveFactor)
+	usable := 1 - min(max(s.ConfirmReserveShare, 0), 1)
+
+	if adm.Line != model.FpBudgetLineDrift {
+		pool, err := model.LockFpBudgetDay(tx, adm.DayStart, model.FpBudgetPoolE2E)
+		if err != nil {
+			return Admission{}, err
+		}
+		spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
+		switch adm.Line {
+		case model.FpBudgetLineChannelDiag:
+			adm.Admitted = fits(spent, reserved, reserve.Add(est.Ahead), caps.E2E, usable)
+		case model.FpBudgetLineConfirm:
+			adm.Admitted = true
+			if !fits(spent, reserved, reserve, caps.E2E, 1) {
+				adm.Overdraft = overdraft(spent.Add(reserved).Add(reserve), caps.E2E)
+			}
+		default:
+			adm.Admitted = fits(spent, reserved, reserve, caps.E2E, usable)
+		}
+		if !adm.Admitted {
+			return adm, nil
+		}
+		pool.ReservedTokens += reserve.Tokens
+		pool.ReservedUsd += reserve.USD
+		if err := model.SaveFpBudgetDayTx(tx, pool); err != nil {
+			return Admission{}, err
+		}
+		adm.Reserved = reserve
+	}
+
+	if adm.Line == model.FpBudgetLineDrift || !refReserve.IsZero() {
+		pool, err := model.LockFpBudgetDay(tx, adm.DayStart, model.FpBudgetPoolReference)
+		if err != nil {
+			return Admission{}, err
+		}
+		spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
+		switch adm.Line {
+		case model.FpBudgetLineConfirm:
+			adm.RefAdmitted = true
+		case model.FpBudgetLineDrift:
+			adm.RefAdmitted = fits(spent, reserved, refReserve, caps.Reference, 1)
+			adm.Admitted = adm.RefAdmitted
+		default:
+			adm.RefAdmitted = fits(spent, reserved, refReserve.Add(est.RefAhead), caps.Reference, 1)
+		}
+		if !adm.Admitted {
+			return adm, nil
+		}
+		if adm.RefAdmitted {
+			pool.ReservedTokens += refReserve.Tokens
+			pool.ReservedUsd += refReserve.USD
+			if err := model.SaveFpBudgetDayTx(tx, pool); err != nil {
+				return Admission{}, err
+			}
+			adm.RefReserved = refReserve
+		}
+	} else {
+		adm.RefAdmitted = true
+	}
+
+	err := model.UpdateFpRunTx(tx, run.Id, map[string]any{
+		"budget_day":          adm.DayStart,
+		"budget_line":         adm.Line,
+		"reserved_tokens":     adm.Reserved.Tokens,
+		"reserved_usd":        adm.Reserved.USD,
+		"ref_reserved_tokens": adm.RefReserved.Tokens,
+		"ref_reserved_usd":    adm.RefReserved.USD,
+	})
+	if err != nil {
+		return Admission{}, err
+	}
+	run.BudgetDay, run.BudgetLine = adm.DayStart, adm.Line
+	run.ReservedTokens, run.ReservedUsd = adm.Reserved.Tokens, adm.Reserved.USD
+	run.RefReservedTokens, run.RefReservedUsd = adm.RefReserved.Tokens, adm.RefReserved.USD
+	return adm, nil
+}
+
+// overdraft is how far total goes past cap in each capped unit.
+func overdraft(total, cap Amount) Amount {
+	var over Amount
+	if cap.Tokens > 0 && total.Tokens > cap.Tokens {
+		over.Tokens = total.Tokens - cap.Tokens
+	}
+	if cap.USD > 0 && total.USD > cap.USD {
+		over.USD = total.USD - cap.USD
+	}
+	return over
+}
+
+// NotifyBudgetOverdraft sends the budget_confirm_overdraft notice of an
+// admission that went over the e2e cap; call it after commit.
+func NotifyBudgetOverdraft(adm Admission) error {
+	if adm.Overdraft.IsZero() {
+		return nil
+	}
+	day := BudgetDayName(adm.DayStart)
+	_, err := NotifyRoot(NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day, map[string]any{
+		"Pool": model.FpBudgetPoolE2E, "Day": day, "Tokens": adm.Overdraft.Tokens,
+	})
+	return err
+}
+
+// GuardRunRequest is the per-request budget guard (dr §16.4), in a
+// transaction of its own before a request is sent: the run's actual spend on
+// side plus worst, the request's worst case, must stay within the run's
+// reservation on that side. Otherwise ExtendRunReservation grows it under
+// the admission rules. It reports false when the extension is refused: an
+// e2e audit or a channel diagnosis then stops with budget_exhausted. A
+// confirm is always extended.
+func GuardRunRequest(tx *gorm.DB, runID int64, side string, worst Amount) (bool, error) {
+	run, err := lockFpRunBudget(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	actual, reserved, err := runSide(run, side)
+	if err != nil {
+		return false, err
+	}
+	need := actual.Add(worst)
+	if need.Tokens <= reserved.Tokens && need.USD <= reserved.USD+1e-9 {
+		return true, nil
+	}
+	chunk := scaleAmount(reserved, budgetExtendShare)
+	short := Amount{Tokens: max(need.Tokens-reserved.Tokens, 0), USD: max(need.USD-reserved.USD, 0)}
+	chunk = Amount{Tokens: max(chunk.Tokens, short.Tokens), USD: max(chunk.USD, short.USD)}
+	return extendRunReservation(tx, run, side, chunk)
+}
+
+// ExtendRunReservation grows the run's reservation on side by chunk under
+// the admission rules of its line, locking the run row before the pool row
+// (dr §2.3). It reports whether the extension was granted.
+func ExtendRunReservation(tx *gorm.DB, runID int64, side string, chunk Amount) (bool, error) {
+	run, err := lockFpRunBudget(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	return extendRunReservation(tx, run, side, chunk)
+}
+
+func extendRunReservation(tx *gorm.DB, run *model.FpRun, side string, chunk Amount) (bool, error) {
+	s := operation_setting.GetFingerprintSetting()
+	caps := CurrentBudgetCaps(s)
+	poolName, cap, scale := model.FpBudgetPoolE2E, caps.E2E, 1-min(max(s.ConfirmReserveShare, 0), 1)
+	if side == BudgetSideReference {
+		poolName, cap, scale = model.FpBudgetPoolReference, caps.Reference, 1
+	}
+	day := run.BudgetDay
+	if day == 0 {
+		day = BudgetDayStart(run.StartedAt)
+	}
+	pool, err := model.LockFpBudgetDay(tx, day, poolName)
+	if err != nil {
+		return false, err
+	}
+	spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
+	if run.BudgetLine != model.FpBudgetLineConfirm && !fits(spent, reserved, chunk, cap, scale) {
+		return false, nil
+	}
+	pool.ReservedTokens += chunk.Tokens
+	pool.ReservedUsd += chunk.USD
+	if err := model.SaveFpBudgetDayTx(tx, pool); err != nil {
+		return false, err
+	}
+	fields := map[string]any{"reserved_tokens": run.ReservedTokens + chunk.Tokens, "reserved_usd": run.ReservedUsd + chunk.USD}
+	if side == BudgetSideReference {
+		fields = map[string]any{"ref_reserved_tokens": run.RefReservedTokens + chunk.Tokens, "ref_reserved_usd": run.RefReservedUsd + chunk.USD}
+	}
+	return true, model.UpdateFpRunTx(tx, run.Id, fields)
+}
+
+// lockFpRunBudget reads the budget columns of a run locked until tx ends.
+func lockFpRunBudget(tx *gorm.DB, runID int64) (*model.FpRun, error) {
+	run, err := model.LockFpRunBudget(tx, runID)
+	if err != nil {
+		return nil, fmt.Errorf("fingerprint: lock run %d: %w", runID, err)
+	}
+	return run, nil
+}
+
+// runSide is the actual spend and the reservation of the run on side.
+func runSide(run *model.FpRun, side string) (actual, reserved Amount, err error) {
+	switch side {
+	case BudgetSideAudited:
+		return Amount{run.TokensUsed, run.CostEstimate}, Amount{run.ReservedTokens, run.ReservedUsd}, nil
+	case BudgetSideReference:
+		return Amount{run.RefTokensUsed, run.RefCostUsd}, Amount{run.RefReservedTokens, run.RefReservedUsd}, nil
+	}
+	return Amount{}, Amount{}, errBudgetUnknownSide
+}
+
+// budgetLineTotal is one line of FpBudgetDay.LineTotals.
+type budgetLineTotal struct {
+	Tokens   int64   `json:"tokens"`
+	USD      float64 `json:"usd"`
+	Requests int64   `json:"requests"`
+}
+
+// SettleRun books a finished run into the ledger (dr §16.5), inside the
+// finalize transaction that holds the run row: it releases the run's
+// reservations, adds its actual spend, requests and estimated requests to
+// the pool rows of its budget day (e2e, then reference; registration and
+// LINEUP-pool runs into registration) and to its line's totals, and sets
+// settled_at. A settled run is left alone, so a retried finalize or the
+// maintenance task can call it again.
+func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
+	run, err := lockFpRunBudget(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	if run.SettledAt > 0 {
+		return false, nil
+	}
+	counts, err := model.CountFpRunRequestCharges(tx, run.Id)
+	if err != nil {
+		return false, err
+	}
+	day := run.BudgetDay
+	if day == 0 {
+		day = BudgetDayStart(cmp.Or(run.StartedAt, run.CreatedAt))
+	}
+	line := cmp.Or(run.BudgetLine, BudgetLineOf(run.Kind))
+	type part struct {
+		pool             string
+		reserved, actual Amount
+		requests, est    int64
+	}
+	var parts []part
+	switch run.Kind {
+	case model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift:
+		if run.Kind != model.FpRunKindDrift {
+			parts = append(parts, part{model.FpBudgetPoolE2E, Amount{run.ReservedTokens, run.ReservedUsd},
+				Amount{run.TokensUsed, run.CostEstimate}, counts.Audited, counts.AuditedEstimated})
+		}
+		parts = append(parts, part{model.FpBudgetPoolReference, Amount{run.RefReservedTokens, run.RefReservedUsd},
+			Amount{run.RefTokensUsed, run.RefCostUsd}, counts.Reference, counts.ReferenceEstimated})
+	default:
+		if line == "" {
+			line = run.Kind
+		}
+		parts = append(parts, part{model.FpBudgetPoolRegistration, Amount{run.ReservedTokens, run.ReservedUsd},
+			Amount{run.TokensUsed + run.RefTokensUsed, run.CostEstimate + run.RefCostUsd}, counts.Audited + counts.Reference,
+			counts.AuditedEstimated + counts.ReferenceEstimated})
+	}
+	for _, p := range parts {
+		if p.reserved.IsZero() && p.actual.IsZero() && p.requests == 0 {
+			continue
+		}
+		pool, err := model.LockFpBudgetDay(tx, day, p.pool)
+		if err != nil {
+			return false, err
+		}
+		pool.ReservedTokens = max(pool.ReservedTokens-p.reserved.Tokens, 0)
+		pool.ReservedUsd = max(pool.ReservedUsd-p.reserved.USD, 0)
+		pool.SpentTokens += p.actual.Tokens
+		pool.SpentUsd += p.actual.USD
+		pool.Requests += p.requests
+		pool.EstimatedRequests += p.est
+		totals := map[string]budgetLineTotal{}
+		if pool.LineTotals != "" {
+			if err := common.UnmarshalJsonStr(pool.LineTotals, &totals); err != nil {
+				return false, fmt.Errorf("fingerprint: decode the line totals of budget day %d pool %s: %w", day, p.pool, err)
+			}
+		}
+		total := totals[line]
+		total.Tokens += p.actual.Tokens
+		total.USD += p.actual.USD
+		total.Requests += p.requests
+		totals[line] = total
+		text, err := common.Marshal(totals)
+		if err != nil {
+			return false, err
+		}
+		pool.LineTotals = string(text)
+		if err := model.SaveFpBudgetDayTx(tx, pool); err != nil {
+			return false, err
+		}
+	}
+	return true, model.UpdateFpRunTx(tx, run.Id, map[string]any{"settled_at": now, "budget_day": day, "budget_line": line})
+}
