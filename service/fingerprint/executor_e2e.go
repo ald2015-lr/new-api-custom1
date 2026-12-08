@@ -24,7 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -73,11 +75,10 @@ func (t E2ETarget) Host() string {
 // console message: audits never fall back to another address.
 func ResolveE2ETarget(s *operation_setting.FingerprintSetting, d Deps) (E2ETarget, error) {
 	if d.E2ELabOrigin != "" {
-		target := E2ETarget{Origin: normalizeE2EOrigin(d.E2ELabOrigin), Policy: OriginPolicyLab}
-		if err := validateE2ETarget(target); err != nil {
+		if err := ValidateE2ELabOrigin(d.E2ELabOrigin); err != nil {
 			return E2ETarget{}, common.NewMessage("End-to-end audits are not configured")
 		}
-		return target, nil
+		return E2ETarget{Origin: normalizeE2EOrigin(d.E2ELabOrigin), Policy: OriginPolicyLab}, nil
 	}
 	if s == nil || s.E2EBaseURL == "" || operation_setting.ValidateFingerprintE2EBaseURL(s.E2EBaseURL) != nil {
 		return E2ETarget{}, common.NewMessage("The public API base URL of end-to-end audits is not configured")
@@ -94,10 +95,21 @@ func normalizeE2EOrigin(origin string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(origin)), "/")
 }
 
+// ValidateE2ELabOrigin checks a FINGERPRINT_E2E_LAB_ORIGIN value with the
+// rules ResolveE2ETarget applies to Deps.E2ELabOrigin, so the startup wiring
+// can ignore an invalid value (with a SysError line) instead of every run
+// failing: an http or https origin without credentials, path, query or
+// fragment, whose host, when it is an IP literal, is outside
+// common.OriginLockedBlockedRanges.
+func ValidateE2ELabOrigin(origin string) error {
+	return validateE2ETarget(E2ETarget{Origin: normalizeE2EOrigin(origin), Policy: OriginPolicyLab})
+}
+
 // validateE2ETarget checks a normalized target against its policy: outside
 // the lab the base URL rules of e2e_base_url; in the lab an http or https
-// origin without credentials, path, query or fragment. The origin-locked
-// client enforces the address rules of each policy when it dials.
+// origin without credentials, path, query or fragment, and no IP literal in
+// a blocked range. The origin-locked client enforces the address rules of
+// each policy again when it dials, for resolved addresses too.
 func validateE2ETarget(t E2ETarget) error {
 	switch t.Policy {
 	case OriginPolicyPublic, OriginPolicyPrivateResolution:
@@ -109,6 +121,11 @@ func validateE2ETarget(t E2ETarget) error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Opaque != "" ||
 			u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(t.Origin, "#") {
 			return errors.New("fingerprint: the lab origin is not an http or https origin")
+		}
+		// netip also parses zoned IPv6 literals, which net.ParseIP rejects.
+		if addr, err := netip.ParseAddr(u.Hostname()); err == nil &&
+			common.IsIpInCIDRList(net.IP(addr.AsSlice()), common.OriginLockedBlockedRanges()) {
+			return errors.New("fingerprint: the lab origin is in a blocked address range")
 		}
 	default:
 		return fmt.Errorf("fingerprint: unknown network policy %q", t.Policy)

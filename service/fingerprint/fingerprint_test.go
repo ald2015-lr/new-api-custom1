@@ -6180,10 +6180,26 @@ func TestE2ETargetResolution(t *testing.T) {
 		{"no setting", nil, Deps{}, E2ETarget{}, "The public API base URL of end-to-end audits is not configured"},
 		{"invalid stored value", &operation_setting.FingerprintSetting{E2EBaseURL: "http://api.example.com"}, Deps{}, E2ETarget{}, "The public API base URL of end-to-end audits is not configured"},
 		{"invalid lab origin", &operation_setting.FingerprintSetting{E2EBaseURL: base}, Deps{E2ELabOrigin: "http://127.0.0.1:3000/v1"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin with credentials", nil, Deps{E2ELabOrigin: "http://user:secret@127.0.0.1:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin over ftp", nil, Deps{E2ELabOrigin: "ftp://127.0.0.1:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at cloud metadata", &operation_setting.FingerprintSetting{E2EBaseURL: base}, Deps{E2ELabOrigin: "http://169.254.169.254"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at the unspecified address", nil, Deps{E2ELabOrigin: "http://0.0.0.0:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin in 0.0.0.0/8", nil, Deps{E2ELabOrigin: "http://0.1.2.3:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv4 multicast", nil, Deps{E2ELabOrigin: "http://224.0.0.1:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv6 multicast", nil, Deps{E2ELabOrigin: "http://[ff02::1]:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv6 link-local with a zone", nil, Deps{E2ELabOrigin: "http://[fe80::1%25eth0]:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv4-mapped cloud metadata", nil, Deps{E2ELabOrigin: "http://[::ffff:169.254.169.254]:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at an IPv6 loopback", nil, Deps{E2ELabOrigin: "http://[::1]:3000"}, E2ETarget{Origin: "http://[::1]:3000", Policy: OriginPolicyLab}, ""},
+		{"lab origin at a private IPv4", nil, Deps{E2ELabOrigin: "http://10.0.0.7:3000"}, E2ETarget{Origin: "http://10.0.0.7:3000", Policy: OriginPolicyLab}, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			got, err := ResolveE2ETarget(c.setting, c.deps)
+			if c.deps.E2ELabOrigin != "" {
+				// The startup validator accepts exactly the lab origins that
+				// ResolveE2ETarget accepts.
+				assert.Equal(t, c.key == "", ValidateE2ELabOrigin(c.deps.E2ELabOrigin) == nil)
+			}
 			if c.key != "" {
 				key, _ := fpMessageKey(t, err)
 				assert.Equal(t, c.key, key)
@@ -6562,7 +6578,7 @@ func TestEndToEndExecutor(t *testing.T) {
 	select {
 	case wrote = <-wroteAt:
 	case res := <-done:
-		t.Fatalf("the request ended before it was written: %v", res.err)
+		require.FailNow(t, "the request ended before it was written", "%v", res.err)
 	}
 	released := time.Now()
 	close(release)
@@ -6978,7 +6994,7 @@ func TestAuditAccountProvisioning(t *testing.T) {
 	require.NoError(t, CheckAuditAccountRows(third, thirdToken.Key), "the new account is live")
 	_, err = model.GetTokenById(rotated.TokenId)
 	require.NoError(t, err, "the old token is still live until a retry")
-	assert.Contains(t, logs.String(), fmt.Sprintf("%d", rotated.TokenId))
+	assert.Contains(t, logs.String(), common.LogText("fingerprint audit account %d was rotated to account %d, but its old token %d could not be revoked", rotated.Id, third.Id, rotated.TokenId))
 
 	// Retirement revokes first: a failed delete changes nothing.
 	err = RetireAuditAccount(ctx, third.Id)

@@ -207,11 +207,6 @@ func checkStrictFetchRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// originLockedBlockedRanges stay unreachable for an origin-locked client that
-// may reach private addresses: link-local (cloud metadata), unspecified and
-// multicast addresses.
-var originLockedBlockedRanges = []string{"169.254.0.0/16", "fe80::/10", "0.0.0.0/8", "::/128", "224.0.0.0/4", "ff00::/8"}
-
 // NewOriginLockedFetchHTTPClient returns a client that reaches only origin
 // (scheme, host and port compared exactly, host case-insensitively), such as
 // the public API origin that fingerprint end-to-end audits call. Requests to
@@ -250,7 +245,7 @@ func newOriginLockedFetchHTTPClient(origin string, allowPrivate, lab bool, resol
 	}
 	if protection.AllowPrivateIp {
 		// With IpFilterMode false the list is a blacklist.
-		protection.IpList = originLockedBlockedRanges
+		protection.IpList = common.OriginLockedBlockedRanges()
 	}
 	client := newProtectedFetchHTTPClientWithProxy(resolver, dialContext,
 		func() (*common.SSRFProtection, bool, error) { return protection, true, nil },

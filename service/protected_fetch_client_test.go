@@ -571,6 +571,14 @@ func TestOriginLockedFetchClient(t *testing.T) {
 			require.NoError(t, err)
 			req, err := http.NewRequest(http.MethodGet, tc.url, nil)
 			require.NoError(t, err)
+			if tc.proxyEnv {
+				// http.ProxyFromEnvironment reads the environment once per
+				// process, so the dial alone cannot prove the proxy is
+				// ignored: the client's own proxy decision must be none.
+				proxyURL, err := client.Transport.(*ssrfProtectedRoundTripper).proxy(req)
+				require.NoError(t, err)
+				assert.Nil(t, proxyURL)
+			}
 
 			resp, err := client.Do(req)
 			require.Error(t, err)
