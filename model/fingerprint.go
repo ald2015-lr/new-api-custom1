@@ -2211,6 +2211,82 @@ func AddFpRunUsage(tx *gorm.DB, id int64, d FpRunUsageDelta) error {
 	}).Error
 }
 
+// LockFpRun returns the run, locked until tx ends, or gorm.ErrRecordNotFound:
+// the run row lock of a finalize transaction and of a record update.
+func LockFpRun(tx *gorm.DB, id int64) (*FpRun, error) {
+	var run FpRun
+	if err := lockForUpdate(tx).First(&run, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
+// ListDuePendingFpRuns returns the pending runs of kinds scheduled at or
+// before now, earliest first, at most limit rows (limit <= 0 for every row).
+// LayerResults is not loaded.
+func ListDuePendingFpRuns(kinds []string, now int64, limit int) ([]FpRun, error) {
+	query := DB.Model(&FpRun{}).Where("kind IN ? AND status = ? AND scheduled_at <= ?", kinds, FpRunStatusPending, now).
+		Omit("layer_results").Order("scheduled_at, id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	runs := []FpRun{}
+	err := query.Find(&runs).Error
+	return runs, err
+}
+
+// ListFpRunsCancelledWhileRunning returns the runs of kinds that root
+// cancelled after they started and that were not settled yet, oldest
+// first, at most limit rows: their finalize still has to settle their
+// budget and log what they sent. LayerResults is not loaded.
+func ListFpRunsCancelledWhileRunning(kinds []string, limit int) ([]FpRun, error) {
+	query := DB.Model(&FpRun{}).Where("kind IN ? AND status = ? AND started_at > 0 AND settled_at = 0", kinds, FpRunStatusCancelled).
+		Omit("layer_results").Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	runs := []FpRun{}
+	err := query.Find(&runs).Error
+	return runs, err
+}
+
+// ListFpRunRequestsTx is ListFpRunRequests read with tx.
+func ListFpRunRequestsTx(tx *gorm.DB, runID int64) ([]FpRunRequest, error) {
+	rows := []FpRunRequest{}
+	err := tx.Where("run_id = ?", runID).Order("parent_seq, seq").Find(&rows).Error
+	return rows, err
+}
+
+// ListFpProbeResultsTx is ListFpProbeResults read with tx.
+func ListFpProbeResultsTx(tx *gorm.DB, runID int64, layer, source string) ([]FpProbeResult, error) {
+	query := tx.Where("run_id = ?", runID)
+	if layer != "" {
+		query = query.Where("layer = ?", layer)
+	}
+	if source != "" {
+		query = query.Where("source = ?", source)
+	}
+	results := []FpProbeResult{}
+	err := query.Order("id").Find(&results).Error
+	return results, err
+}
+
+// RetimeFpRunRequest moves a planned row of a run to dueAt. It reports
+// false, without an error, when the row is no longer planned.
+func RetimeFpRunRequest(id, dueAt int64) (bool, error) {
+	result := DB.Model(&FpRunRequest{}).Where("id = ? AND status = ?", id, FpRunRequestStatusPlanned).
+		Update("due_at", dueAt)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// SetFpRunRequestResultTx links a completed row to its fp_probe_results row.
+func SetFpRunRequestResultTx(tx *gorm.DB, id, resultID int64) error {
+	return tx.Model(&FpRunRequest{}).Where("id = ?", id).Update("result_id", resultID).Error
+}
+
 // CancelFpRun cancels a pending or running run in its own transaction,
 // recording reason as its decision_reason. An audit run (e2e, confirm,
 // channel) is cancelled under its model status row lock, the first lock of
