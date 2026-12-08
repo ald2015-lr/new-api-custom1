@@ -44,6 +44,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -63,10 +64,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -8202,4 +8205,1427 @@ func TestBatchLifecycle(t *testing.T) {
 		types[e.Type]++
 	}
 	assert.Equal(t, [2]int{6, 6}, [2]int{types["batch_commit"], types["batch_reveal"]})
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: the shared wire layer, the end-to-end executor and audit accounts
+// ---------------------------------------------------------------------------
+
+// testTokenKey is the audit token key of the end-to-end tests: synthetic,
+// 48 characters like the keys common.GenerateKey makes.
+const testTokenKey = "AuditKey0123456789abcdefghijklmnopqrstuvwxyzABCD"
+
+// testClientProfile sets no Accept header, so the executor's own choice
+// shows, and an anthropic-version that the executor must override.
+var testClientProfile = ClientProfile{ID: "test-cli", Headers: map[string][]HeaderField{
+	"*":                       {{Name: "User-Agent", Value: "test-cli/1.0"}, {Name: "X-Test-Client", Value: "yes"}},
+	string(ProtocolAnthropic): {{Name: "User-Agent", Value: "test-cli/1.0"}, {Name: "anthropic-version", Value: "2099-01-01"}},
+}}
+
+// TestClientRequestAndReadResponse checks the wire layer the relayed
+// executors share: the request each protocol's SDK would send (fixed paths,
+// official field names, no affinity or identity fields), parsing by status
+// and content type, the kept headers, the usage_missing rule, the answer
+// validity reasons, the charge of a call, the protocol choice and the
+// built-in client profiles.
+func TestClientRequestAndReadResponse(t *testing.T) {
+	hi := []ProbeMessage{{Role: RoleUser, Content: "Hi"}}
+	high := ParamsProfile{ReasoningEffort: "high"}
+	affinityFields := []string{"provider", "user", "metadata", "prompt_cache_key", "safety_identifier"}
+	requests := []struct {
+		protocol Protocol
+		model    string
+		stream   bool
+		path     string
+		fields   map[string]any
+	}{
+		{ProtocolOpenAIChat, "model-a", false, "/v1/chat/completions", map[string]any{"model": "model-a", "max_completion_tokens": float64(64), "reasoning_effort": "high"}},
+		{ProtocolOpenAIChat, "vendor/model-a", true, "/v1/chat/completions", map[string]any{"model": "vendor/model-a", "stream": true, "stream_options": map[string]any{"include_usage": true}}},
+		{ProtocolOpenAIResponses, "model-a", false, "/v1/responses", map[string]any{"model": "model-a", "max_output_tokens": float64(64), "reasoning": map[string]any{"effort": "high"}}},
+		{ProtocolOpenAIResponses, "model-a", true, "/v1/responses", map[string]any{"stream": true}},
+		{ProtocolAnthropic, "model-a", false, "/v1/messages", map[string]any{"model": "model-a", "max_tokens": float64(64), "output_config": map[string]any{"effort": "high"}}},
+		{ProtocolAnthropic, "model-a", true, "/v1/messages", map[string]any{"stream": true}},
+		{ProtocolGemini, "models/model-a.1", false, "/v1beta/models/model-a.1:generateContent", map[string]any{
+			"generationConfig": map[string]any{"maxOutputTokens": float64(64), "thinkingConfig": map[string]any{"thinkingLevel": "high"}},
+		}},
+		{ProtocolGemini, "model-a", true, "/v1beta/models/model-a:streamGenerateContent?alt=sse", nil},
+	}
+	for _, c := range requests {
+		t.Run(fmt.Sprintf("request %s stream=%v", c.protocol, c.stream), func(t *testing.T) {
+			call, err := ClientRequest(ProbeRequest{Protocol: c.protocol, Model: c.model, Messages: hi, MaxTokens: 64, Params: high, Stream: c.stream})
+			require.NoError(t, err)
+			assert.Equal(t, c.path, call.Path)
+			assert.Equal(t, c.stream, call.Stream)
+			var body map[string]any
+			require.NoError(t, common.Unmarshal(call.Body, &body))
+			for name, want := range c.fields {
+				assert.Equal(t, want, body[name], name)
+			}
+			for _, name := range affinityFields {
+				assert.NotContains(t, body, name)
+			}
+			_, streamField := body["stream"]
+			assert.Equal(t, c.stream && c.protocol != ProtocolGemini, streamField, "Gemini streams by path")
+		})
+	}
+	for _, req := range []ProbeRequest{
+		{Protocol: "bogus", Model: "model-a", Messages: hi},
+		{Protocol: ProtocolOpenAIChat, Model: "model-a"},
+		{Protocol: ProtocolOpenAIChat, Model: "model a", Messages: hi},
+		{Protocol: ProtocolGemini, Model: "model/../a", Messages: hi},
+		{Protocol: ProtocolGemini, Model: "models/model a", Messages: hi},
+	} {
+		_, err := ClientRequest(req)
+		require.Error(t, err, "%s %q", req.Protocol, req.Model)
+	}
+	_, err := ClientRequest(ProbeRequest{Protocol: ProtocolGemini, Model: "model?alt=json", Messages: hi})
+	key, _ := fpMessageKey(t, err)
+	assert.Equal(t, "Model name {{model}} is invalid", key, "a Gemini model name is one path segment")
+
+	chatStream := sseBody(
+		`data: {"choices":[{"delta":{"content":"Hel"}}]}`,
+		`: PING`,
+		`data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2}}`,
+		`data: [DONE]`,
+	)
+	anthropicJSON := `{"type":"message","role":"assistant","content":[{"type":"text","text":"46"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":1}}`
+	// Start lies one second back, so TTFT and Latency have a known floor.
+	start := time.Now().Add(-time.Second)
+	responses := []struct {
+		name     string
+		meta     ResponseMeta
+		body     string
+		wantErr  error
+		check    func(t *testing.T, out ProbeResponse)
+		readable bool
+	}{
+		{
+			name: "json answer",
+			meta: ResponseMeta{Protocol: ProtocolOpenAIChat, Status: 200, Header: http.Header{"Content-Type": {"application/json"}, "X-Oneapi-Request-Id": {"req-1"}}},
+			body: fixtureOpenAIChat,
+			check: func(t *testing.T, out ProbeResponse) {
+				assert.Equal(t, "Hi! How can I help?", out.Text)
+				assert.Equal(t, FinishStop, out.FinishReason)
+				assert.Equal(t, []any{7, 20, 0, 4}, usageValues(out.Usage))
+				assert.Equal(t, "req-1", out.Headers["x-oneapi-request-id"])
+				assert.Zero(t, out.TTFT, "TTFT exists only for streams")
+			},
+		},
+		{
+			name: "event stream",
+			meta: ResponseMeta{Protocol: ProtocolOpenAIChat, Stream: true, Status: 200, Header: http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}}},
+			body: chatStream,
+			check: func(t *testing.T, out ProbeResponse) {
+				assert.Equal(t, "Hello", out.Text)
+				assert.Equal(t, []any{9, 2, nil, nil}, usageValues(out.Usage))
+				assert.Len(t, out.SSEEvents, 4, "a comment line is not an event")
+				assert.GreaterOrEqual(t, out.TTFT, time.Second)
+				assert.GreaterOrEqual(t, out.Latency, out.TTFT)
+			},
+		},
+		{
+			name: "stream refused with a JSON error",
+			meta: ResponseMeta{Protocol: ProtocolOpenAIChat, Stream: true, Status: 429, Header: http.Header{"Content-Type": {"application/json"}}},
+			body: `{"error":{"message":"slow down","type":"rate_limit","code":"rate_limit_exceeded"}}`,
+			check: func(t *testing.T, out ProbeResponse) {
+				require.NotNil(t, out.Error)
+				assert.Equal(t, "rate_limit_exceeded", out.Error.Code)
+				assert.Empty(t, out.SSEEvents)
+			},
+		},
+		{
+			name: "stream answered with a JSON body",
+			meta: ResponseMeta{Protocol: ProtocolAnthropic, Stream: true, Status: 200, Header: http.Header{"Content-Type": {"application/json"}}},
+			body: anthropicJSON,
+			check: func(t *testing.T, out ProbeResponse) {
+				assert.Equal(t, "46", out.Text)
+				assert.Equal(t, []any{5, 1, nil, nil}, usageValues(out.Usage))
+			},
+		},
+		{
+			name:    "event stream to a non-streamed request",
+			meta:    ResponseMeta{Protocol: ProtocolOpenAIChat, Status: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}},
+			body:    chatStream,
+			wantErr: ErrMalformedResponse,
+		},
+		{
+			name:    "body over the size limit",
+			meta:    ResponseMeta{Protocol: ProtocolGemini, Status: 200, Header: http.Header{"Content-Type": {"application/json"}}},
+			body:    `{"candidates":[{"content":{"parts":[{"text":"` + strings.Repeat("x", MaxResponseBody) + `"}]}}]}`,
+			wantErr: ErrResponseTooLarge,
+			check: func(t *testing.T, out ProbeResponse) {
+				assert.True(t, out.Truncated)
+				assert.Len(t, out.Body, MaxResponseBody)
+			},
+		},
+	}
+	for _, c := range responses {
+		t.Run("response "+c.name, func(t *testing.T) {
+			c.meta.Start = start
+			out, err := ReadResponse(strings.NewReader(c.body), c.meta)
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, c.meta.Status, out.Status)
+			assert.True(t, out.RequestSent)
+			assert.GreaterOrEqual(t, out.Latency, time.Second)
+			if c.check != nil {
+				c.check(t, out)
+			}
+		})
+	}
+
+	kept := KeepHeaders(http.Header{
+		"X-Oneapi-Request-Id": {"20261208-abc"},
+		"X-Upstream-Trace-Id": {"trace-1"},
+		"Set-Cookie":          {"session=1"},
+		"Content-Type":        {"application/json"},
+	})
+	assert.Equal(t, map[string]string{"x-oneapi-request-id": "20261208-abc", "x-upstream-trace-id": "trace-1"}, kept)
+
+	n := func(v int) *int { return &v }
+	usageCases := []struct {
+		name    string
+		usage   ProbeUsage
+		text    string
+		stream  bool
+		cleared bool
+	}{
+		{"non-stream 0/0 with text", ProbeUsage{Input: n(0), Output: n(0)}, "46", false, true},
+		{"non-stream 0/0 without text", ProbeUsage{Input: n(0), Output: n(0)}, "", false, true},
+		{"non-stream 0/0 with zero cache and reasoning", ProbeUsage{Input: n(0), Output: n(0), Cached: n(0), Reasoning: n(0)}, "46", false, true},
+		{"stream 0/0 with text", ProbeUsage{Input: n(0), Output: n(0)}, "46", true, true},
+		{"stream 0/0 with empty text", ProbeUsage{Input: n(0), Output: n(0)}, "  ", true, false},
+		{"cache-only usage", ProbeUsage{Input: n(0), Output: n(0), Cached: n(100)}, "46", false, false},
+		{"no usage", ProbeUsage{}, "46", false, false},
+		{"input only", ProbeUsage{Input: n(0)}, "46", false, false},
+		{"real counts", ProbeUsage{Input: n(5), Output: n(1)}, "46", false, false},
+	}
+	for _, c := range usageCases {
+		out := ProbeResponse{Usage: c.usage, Text: c.text}
+		assert.Equal(t, c.cleared, NormalizeRelayedUsage(&out, c.stream), c.name)
+		assert.Equal(t, c.cleared, out.UsageZeroed, c.name)
+		if c.cleared {
+			assert.Equal(t, ProbeUsage{}, out.Usage, c.name)
+		} else {
+			assert.Equal(t, c.usage, out.Usage, c.name)
+		}
+	}
+
+	answer := ProbeResponse{Status: 200, Text: " 46 ", FinishReason: FinishStop}
+	with := func(edit func(*ProbeResponse)) ProbeResponse {
+		r := answer
+		edit(&r)
+		return r
+	}
+	answerCases := []struct {
+		resp    ProbeResponse
+		err     error
+		text    string
+		invalid string
+	}{
+		{answer, nil, "46", ""},
+		{answer, errors.New("cut"), "", AnswerInvalidError},
+		{with(func(r *ProbeResponse) { r.Status = 503 }), nil, "", AnswerInvalidStatus},
+		{with(func(r *ProbeResponse) { r.Error = &UpstreamError{Status: 200, Type: "server_error"} }), nil, "", AnswerInvalidError},
+		{with(func(r *ProbeResponse) { r.FinishReason = FinishLength }), nil, "", AnswerInvalidFinishLength},
+		{with(func(r *ProbeResponse) { r.FinishReason = FinishContentFilter }), nil, "", AnswerInvalidFinishContentFilter},
+		{with(func(r *ProbeResponse) { r.FinishReason = FinishError }), nil, "", AnswerInvalidFinishError},
+		{with(func(r *ProbeResponse) { r.FinishReason = FinishToolCalls }), nil, "", AnswerInvalidFinishToolCalls},
+		{with(func(r *ProbeResponse) { r.Text = " \n " }), nil, "", AnswerInvalidEmpty},
+		{with(func(r *ProbeResponse) { r.Text, r.FinishReason = "", "" }), nil, "", AnswerInvalidEmpty},
+	}
+	for i, c := range answerCases {
+		text, invalid := AnswerText(c.resp, c.err)
+		assert.Equal(t, c.text, text, i)
+		assert.Equal(t, c.invalid, invalid, i)
+	}
+
+	// The worst case of this request: 100/2 + 16 + 64 = 130 input tokens and
+	// the 50-token output limit.
+	chargeReq := ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: []ProbeMessage{{Role: RoleUser, Content: strings.Repeat("x", 100)}}, MaxTokens: 50}
+	price := Price{InPerM: 2, OutPerM: 10, Basis: PriceBasisReferenceList}
+	chargeCases := []struct {
+		name      string
+		resp      ProbeResponse
+		err       error
+		in, out   int64
+		estimated bool
+	}{
+		{"reported usage", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(7), Output: n(20)}}, nil, 7, 20, false},
+		{"input only", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(7)}}, nil, 7, 0, false},
+		{"0/0 next to text, as a reference reports it", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(0), Output: n(0)}}, nil, 130, 50, true},
+		{"0/0 next to an empty stream answer", ProbeResponse{Status: 200, Usage: ProbeUsage{Input: n(0), Output: n(0)}}, nil, 0, 0, false},
+		{"usage zeroed by the relay rule", ProbeResponse{Status: 200, Text: "46", UsageZeroed: true}, nil, 130, 50, true},
+		{"server error without usage", ProbeResponse{Status: 502}, nil, 130, 50, true},
+		{"rejection without usage", ProbeResponse{Status: 400}, nil, 0, 0, false},
+		{"written, answer lost", ProbeResponse{RequestSent: true}, errors.New("connection reset"), 130, 50, true},
+		{"cancelled", ProbeResponse{}, context.Canceled, 130, 50, true},
+		{"deadline", ProbeResponse{}, fmt.Errorf("fingerprint: send request: %w", context.DeadlineExceeded), 130, 50, true},
+		{"never left", ProbeResponse{}, errors.New("dial refused"), 0, 0, false},
+	}
+	for _, c := range chargeCases {
+		charge := ChargeOf(chargeReq, c.resp, c.err, price)
+		assert.Equal(t, c.in, charge.InputTokens, c.name)
+		assert.Equal(t, c.out, charge.OutputTokens, c.name)
+		assert.Equal(t, c.estimated, charge.Estimated, c.name)
+		assert.InDelta(t, (float64(c.in)*2+float64(c.out)*10)/1e6, charge.USD, 1e-15, c.name)
+		assert.Equal(t, PriceBasisReferenceList, charge.PriceBasis, c.name)
+	}
+
+	baseline := BaselineData{Protocol: ProtocolAnthropic}
+	assert.Equal(t, ProtocolAnthropic, AuditProtocol(baseline, ""))
+	assert.Equal(t, ProtocolOpenAIChat, AuditProtocol(baseline, ProtocolOpenAIChat))
+	assert.Equal(t, ProtocolAnthropic, AuditProtocol(baseline, "bogus"), "an unknown override falls back to the baseline")
+
+	defaults := ClientProfiles(nil)
+	assert.Equal(t, defaults, ClientProfiles(&operation_setting.FingerprintSetting{}))
+	ids := make([]string, 0, len(defaults))
+	for _, profile := range defaults {
+		ids = append(ids, profile.ID)
+		require.NoError(t, validateClientProfile(profile), profile.ID)
+		for _, protocol := range publicProtocols {
+			assert.True(t, slices.ContainsFunc(profile.headersFor(protocol), func(h HeaderField) bool {
+				return strings.EqualFold(h.Name, "User-Agent") && h.Value != ""
+			}), "%s %s", profile.ID, protocol)
+		}
+	}
+	assert.Equal(t, []string{"python-sdk", "node-sdk", "plain-http"}, ids)
+	custom := &operation_setting.FingerprintSetting{E2EClientProfiles: `[{"id":"one","headers":{"*":[{"name":"User-Agent","value":"one/1"}]}}]`}
+	assert.Equal(t, []ClientProfile{{ID: "one", Headers: map[string][]HeaderField{"*": {{Name: "User-Agent", Value: "one/1"}}}}}, ClientProfiles(custom))
+	custom.E2EClientProfiles = `[{"id":"chat-only","headers":{"openai_chat":[{"name":"User-Agent","value":"c/1"}]}},` +
+		`{"id":"two","headers":{"*":[{"name":"User-Agent","value":"two/1"}]}}]`
+	assert.Equal(t, []ClientProfile{{ID: "two", Headers: map[string][]HeaderField{"*": {{Name: "User-Agent", Value: "two/1"}}}}}, ClientProfiles(custom),
+		"a profile that leaves a protocol without headers is not used")
+	custom.E2EClientProfiles = `[{"id":"chat-only","headers":{"openai_chat":[{"name":"User-Agent","value":"c/1"}]}}]`
+	assert.Equal(t, defaults, ClientProfiles(custom))
+	r := rand.New(rand.NewPCG(1, 2))
+	drawn := map[string]int{}
+	for range 300 {
+		drawn[SelectClientProfile(defaults, r).ID]++
+	}
+	for _, id := range ids {
+		assert.Positive(t, drawn[id], id)
+	}
+	assert.Equal(t, ClientProfile{}, SelectClientProfile(nil, r))
+	profileRefusals := []struct {
+		profile ClientProfile
+		key     string
+	}{
+		{ClientProfile{ID: "partial", Headers: map[string][]HeaderField{string(ProtocolOpenAIChat): {{Name: "User-Agent", Value: "x/1"}}}}, "Client profile {{id}} must set a User-Agent header"},
+		{ClientProfile{ID: "creds", Headers: map[string][]HeaderField{"*": {{Name: "User-Agent", Value: "x/1"}, {Name: "Authorization", Value: "Bearer x"}}}}, "Client profile {{id}} sets header {{header}}, which is not allowed"},
+		{ClientProfile{ID: "Bad ID", Headers: map[string][]HeaderField{"*": {{Name: "User-Agent", Value: "x/1"}}}}, "Setting {{key}} must be a JSON list of client profiles"},
+	}
+	for _, c := range profileRefusals {
+		key, _ := fpMessageKey(t, validateClientProfile(c.profile))
+		assert.Equal(t, c.key, key, c.profile.ID)
+	}
+}
+
+// TestE2ETargetResolution checks where end-to-end audits go: the lab origin
+// before the setting, the private-resolution flag, and a refusal instead of
+// any fallback.
+func TestE2ETargetResolution(t *testing.T) {
+	const base = "https://API.Example.com/"
+	cases := []struct {
+		name    string
+		setting *operation_setting.FingerprintSetting
+		deps    Deps
+		want    E2ETarget
+		key     string
+	}{
+		{"public", &operation_setting.FingerprintSetting{E2EBaseURL: base}, Deps{}, E2ETarget{Origin: "https://api.example.com", Policy: OriginPolicyPublic}, ""},
+		{"private resolution", &operation_setting.FingerprintSetting{E2EBaseURL: base, E2EAllowPrivateResolution: true}, Deps{}, E2ETarget{Origin: "https://api.example.com", Policy: OriginPolicyPrivateResolution}, ""},
+		{"lab beats the setting", &operation_setting.FingerprintSetting{E2EBaseURL: base, E2EAllowPrivateResolution: true}, Deps{E2ELabOrigin: "http://127.0.0.1:3000/"}, E2ETarget{Origin: "http://127.0.0.1:3000", Policy: OriginPolicyLab}, ""},
+		{"lab without a setting", nil, Deps{E2ELabOrigin: "https://lab.test:8443"}, E2ETarget{Origin: "https://lab.test:8443", Policy: OriginPolicyLab}, ""},
+		{"empty", &operation_setting.FingerprintSetting{}, Deps{}, E2ETarget{}, "The public API base URL of end-to-end audits is not configured"},
+		{"no setting", nil, Deps{}, E2ETarget{}, "The public API base URL of end-to-end audits is not configured"},
+		{"invalid stored value", &operation_setting.FingerprintSetting{E2EBaseURL: "http://api.example.com"}, Deps{}, E2ETarget{}, "The public API base URL of end-to-end audits is not configured"},
+		{"invalid lab origin", &operation_setting.FingerprintSetting{E2EBaseURL: base}, Deps{E2ELabOrigin: "http://127.0.0.1:3000/v1"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin with credentials", nil, Deps{E2ELabOrigin: "http://user:secret@127.0.0.1:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin over ftp", nil, Deps{E2ELabOrigin: "ftp://127.0.0.1:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at cloud metadata", &operation_setting.FingerprintSetting{E2EBaseURL: base}, Deps{E2ELabOrigin: "http://169.254.169.254"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at the unspecified address", nil, Deps{E2ELabOrigin: "http://0.0.0.0:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin in 0.0.0.0/8", nil, Deps{E2ELabOrigin: "http://0.1.2.3:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv4 multicast", nil, Deps{E2ELabOrigin: "http://224.0.0.1:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv6 multicast", nil, Deps{E2ELabOrigin: "http://[ff02::1]:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv6 link-local with a zone", nil, Deps{E2ELabOrigin: "http://[fe80::1%25eth0]:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at IPv4-mapped cloud metadata", nil, Deps{E2ELabOrigin: "http://[::ffff:169.254.169.254]:3000"}, E2ETarget{}, "End-to-end audits are not configured"},
+		{"lab origin at an IPv6 loopback", nil, Deps{E2ELabOrigin: "http://[::1]:3000"}, E2ETarget{Origin: "http://[::1]:3000", Policy: OriginPolicyLab}, ""},
+		{"lab origin at a private IPv4", nil, Deps{E2ELabOrigin: "http://10.0.0.7:3000"}, E2ETarget{Origin: "http://10.0.0.7:3000", Policy: OriginPolicyLab}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := ResolveE2ETarget(c.setting, c.deps)
+			if c.deps.E2ELabOrigin != "" {
+				// The startup validator accepts exactly the lab origins that
+				// ResolveE2ETarget accepts.
+				assert.Equal(t, c.key == "", ValidateE2ELabOrigin(c.deps.E2ELabOrigin) == nil)
+			}
+			if c.key != "" {
+				key, _ := fpMessageKey(t, err)
+				assert.Equal(t, c.key, key)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, c.want, got)
+		})
+	}
+	assert.Equal(t, "api.example.com", E2ETarget{Origin: "https://api.example.com"}.Host())
+	assert.Equal(t, "127.0.0.1", E2ETarget{Origin: "http://127.0.0.1:3000"}.Host())
+}
+
+// e2eSite stands in for new-api's public API: it records each request (its
+// body read before the handler runs) and answers with handler.
+type e2eSite struct {
+	*httptest.Server
+	mu       sync.Mutex
+	requests []*http.Request
+	bodies   [][]byte
+}
+
+func newE2ESite(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, body []byte)) *e2eSite {
+	t.Helper()
+	site := &e2eSite{}
+	site.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		site.mu.Lock()
+		site.requests = append(site.requests, r.Clone(context.Background()))
+		site.bodies = append(site.bodies, body)
+		site.mu.Unlock()
+		handler(w, r, body)
+	}))
+	t.Cleanup(site.Close)
+	return site
+}
+
+// last is the last request the site received and its body.
+func (s *e2eSite) last(t *testing.T) (*http.Request, map[string]any) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.NotEmpty(t, s.requests)
+	var body map[string]any
+	if raw := s.bodies[len(s.bodies)-1]; len(raw) > 0 {
+		require.NoError(t, common.Unmarshal(raw, &body))
+	}
+	return s.requests[len(s.requests)-1], body
+}
+
+func (s *e2eSite) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.requests)
+}
+
+// answer writes a fixed response.
+func answer(status int, contentType string, headers map[string]string, body string) func(http.ResponseWriter, *http.Request, []byte) {
+	return func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		for name, value := range headers {
+			w.Header().Set(name, value)
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// e2eTestConfig is a valid lab configuration for origin.
+func e2eTestConfig(origin string, profile ClientProfile) E2EConfig {
+	return E2EConfig{Target: E2ETarget{Origin: origin, Policy: OriginPolicyLab}, TokenKey: testTokenKey, Profile: profile}
+}
+
+// newTestE2EExecutor is an executor that sends to site through its client.
+func newTestE2EExecutor(t *testing.T, site *e2eSite, profile ClientProfile) *EndToEndExecutor {
+	t.Helper()
+	e, err := NewEndToEndExecutor(e2eTestConfig(site.URL, profile), site.Client())
+	require.NoError(t, err)
+	t.Cleanup(e.Close)
+	return e
+}
+
+// e2eRoundTripFunc is an http.RoundTripper made of a function.
+type e2eRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f e2eRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestEndToEndExecutor sends through a stand-in site: the credential header
+// each protocol's SDK uses with the "sk-" prefix and never the URL, the
+// client profile's headers instead of Go's, the relayed usage rule, a 3xx
+// returned unfollowed, the key redacted wherever the site echoes it, every
+// failure class, the model list, the size cap, and the origin of TTFT and
+// latency, ordered with gates instead of sleeps.
+func TestEndToEndExecutor(t *testing.T) {
+	hi := []ProbeMessage{{Role: RoleUser, Content: "Hi"}}
+	requestID := map[string]string{"X-Oneapi-Request-Id": "req-e2e-1"}
+	protocols := []struct {
+		protocol      Protocol
+		path          string
+		answer        string
+		text          string
+		usage         []any
+		zeroed        bool
+		credential    string
+		credentialVal string
+	}{
+		{ProtocolOpenAIChat, "/v1/chat/completions", fixtureOpenAIChat, "Hi! How can I help?", []any{7, 20, 0, 4}, false, "Authorization", "Bearer sk-" + testTokenKey},
+		{ProtocolOpenAIResponses, "/v1/responses",
+			`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"46"}]}],"usage":{"input_tokens":5,"output_tokens":1}}`,
+			"46", []any{5, 1, nil, nil}, false, "Authorization", "Bearer sk-" + testTokenKey},
+		// new-api answers an Anthropic upstream that omitted usage with 0/0.
+		{ProtocolAnthropic, "/v1/messages",
+			`{"type":"message","role":"assistant","content":[{"type":"text","text":"46"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}`,
+			"46", []any{nil, nil, nil, nil}, true, "X-Api-Key", "sk-" + testTokenKey},
+		{ProtocolGemini, "/v1beta/models/model-a:generateContent",
+			`{"candidates":[{"content":{"parts":[{"text":"46"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1}}`,
+			"46", []any{5, 1, 0, 0}, false, "X-Goog-Api-Key", "sk-" + testTokenKey},
+	}
+	credentialHeaders := []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key"}
+	for _, c := range protocols {
+		t.Run(string(c.protocol), func(t *testing.T) {
+			site := newE2ESite(t, answer(200, "application/json", requestID, c.answer))
+			out, err := newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(),
+				ProbeRequest{Protocol: c.protocol, Model: "model-a", Messages: hi, MaxTokens: 16})
+			require.NoError(t, err)
+			r, body := site.last(t)
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, c.path, r.URL.Path)
+			assert.NotContains(t, r.RequestURI, testTokenKey, "the key never goes in the URL")
+			assert.Empty(t, r.URL.Query().Get("key"))
+			for _, name := range credentialHeaders {
+				if name == c.credential {
+					assert.Equal(t, c.credentialVal, r.Header.Get(name))
+				} else {
+					assert.Empty(t, r.Header.Get(name), name)
+				}
+			}
+			assert.Equal(t, "test-cli/1.0", r.Header.Get("User-Agent"))
+			assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+			assert.Equal(t, "application/json", r.Header.Get("Accept"))
+			if c.protocol == ProtocolAnthropic {
+				assert.Equal(t, "2023-06-01", r.Header.Get("anthropic-version"), "the pinned version overrides the profile's")
+				assert.Empty(t, r.Header.Get("X-Test-Client"), "a protocol's own list replaces the * list")
+			} else {
+				assert.Equal(t, "yes", r.Header.Get("X-Test-Client"))
+			}
+			if c.protocol != ProtocolGemini {
+				assert.Equal(t, "model-a", body["model"])
+			}
+			assert.Equal(t, 200, out.Status)
+			assert.Equal(t, c.text, out.Text)
+			assert.Equal(t, c.usage, usageValues(out.Usage))
+			assert.Equal(t, c.zeroed, out.UsageZeroed)
+			assert.True(t, out.RequestSent)
+			assert.Equal(t, "req-e2e-1", out.Headers["x-oneapi-request-id"])
+			assert.Equal(t, FailureNone, ClassifyE2EFailure(out, err))
+		})
+	}
+
+	// A stream with a profile that sets Accept: the profile's value is sent,
+	// and a 0/0 next to a streamed answer is cleared too.
+	python := ClientProfiles(nil)[0]
+	site := newE2ESite(t, answer(200, "text/event-stream", nil, sseBody(
+		`data: {"choices":[{"delta":{"content":"Hel"}}]}`,
+		`data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}`,
+		`data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}`,
+		`data: [DONE]`,
+	)))
+	out, err := newTestE2EExecutor(t, site, python).Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi, Stream: true})
+	require.NoError(t, err)
+	r, body := site.last(t)
+	assert.Equal(t, "OpenAI/Python 3.66.0", r.Header.Get("User-Agent"))
+	assert.Equal(t, "python", r.Header.Get("X-Stainless-Lang"))
+	assert.Equal(t, "application/json", r.Header.Get("Accept"))
+	assert.Equal(t, true, body["stream"])
+	assert.Equal(t, "Hello", out.Text)
+	assert.True(t, out.UsageZeroed)
+	assert.Equal(t, ProbeUsage{}, out.Usage)
+
+	// Without an Accept in the profile, a stream asks for an event stream.
+	site = newE2ESite(t, answer(200, "text/event-stream", nil, sseBody(`data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`, `data: [DONE]`)))
+	_, err = newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi, Stream: true})
+	require.NoError(t, err)
+	r, _ = site.last(t)
+	assert.Equal(t, "text/event-stream", r.Header.Get("Accept"))
+
+	// A redirect is returned as is, never followed.
+	site = newE2ESite(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	})
+	out, err = newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusFound, out.Status)
+	assert.Equal(t, 1, site.count(), "the redirect target is never requested")
+	assert.Equal(t, FailureRedirect, ClassifyE2EFailure(out, err))
+
+	// The key comes back as *** wherever the site echoes it.
+	echoed := "sk-" + testTokenKey
+	site = newE2ESite(t, answer(401, "application/json", map[string]string{"X-Oneapi-Request-Id": "req-" + echoed},
+		`{"error":{"message":"invalid token `+echoed+`","type":"new_api_error","code":"`+echoed+`"}}`))
+	out, err = newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi})
+	require.NoError(t, err)
+	require.NotNil(t, out.Error)
+	assert.Equal(t, "invalid token sk-***", out.Error.Message)
+	assert.Equal(t, "sk-***", out.Error.Code)
+	assert.Equal(t, "req-sk-***", out.Headers["x-oneapi-request-id"])
+	assert.NotContains(t, string(out.Body), testTokenKey)
+	assert.Equal(t, FailureUnauthorized, ClassifyE2EFailure(out, err))
+	site = newE2ESite(t, answer(200, "text/event-stream", nil, sseBody(
+		`data: {"choices":[{"delta":{"content":"your key is `+echoed+`"},"finish_reason":"stop"}]}`, `data: [DONE]`)))
+	out, err = newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi, Stream: true})
+	require.NoError(t, err)
+	assert.Equal(t, "your key is sk-***", out.Text)
+	for _, event := range out.SSEEvents {
+		assert.NotContains(t, event.Data, testTokenKey)
+	}
+	_, err = newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(), ProbeRequest{Protocol: ProtocolGemini, Model: "bad model " + testTokenKey, Messages: hi})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testTokenKey)
+	key, params := fpMessageKey(t, err)
+	assert.Equal(t, "Model name {{model}} is invalid", key)
+	assert.Equal(t, map[string]any{"model": "bad model ***"}, params)
+
+	e := newTestE2EExecutor(t, site, testClientProfile)
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		for _, value := range []any{e, *e, e.cfg} {
+			text := fmt.Sprintf(verb, value)
+			assert.NotContains(t, text, testTokenKey, verb)
+			assert.Contains(t, text, "test-cli", verb)
+			assert.Contains(t, text, site.URL, verb)
+		}
+	}
+	encoded, err := common.Marshal(e.cfg)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), testTokenKey)
+
+	// A refusal of the network policy, before anything was written.
+	refused := &http.Client{Transport: e2eRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("%w: %s is not the origin", common.ErrFetchTargetRefused, r.URL.Host)
+	})}
+	refusedExecutor, err := NewEndToEndExecutor(e2eTestConfig("https://api.example.com", testClientProfile), refused)
+	require.NoError(t, err)
+	out, err = refusedExecutor.Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi})
+	require.Error(t, err)
+	assert.False(t, out.RequestSent)
+	assert.Equal(t, FailureNetworkRefused, ClassifyE2EFailure(out, err))
+	_, class, err := refusedExecutor.ListModels(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, FailureNetworkRefused, class)
+
+	// The size cap.
+	site = newE2ESite(t, answer(200, "application/json", nil, `{"choices":[{"message":{"content":"`+strings.Repeat("x", MaxResponseBody)+`"}}]}`))
+	out, err = newTestE2EExecutor(t, site, testClientProfile).Do(context.Background(), ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi})
+	require.ErrorIs(t, err, ErrResponseTooLarge)
+	assert.True(t, out.Truncated)
+	assert.Equal(t, FailureIncomplete, ClassifyE2EFailure(out, err))
+
+	upstream := func(status int, code, typ string) ProbeResponse {
+		return ProbeResponse{Status: status, Error: &UpstreamError{Status: status, Code: code, Type: typ}}
+	}
+	refusal := fmt.Errorf("fingerprint: send request: %w", &url.Error{Op: "Post", URL: "https://api.example.com/v1/chat/completions",
+		Err: fmt.Errorf("%w: address 10.0.0.5 is private", common.ErrFetchTargetRefused)})
+	classes := []struct {
+		name string
+		resp ProbeResponse
+		err  error
+		want FailureClass
+	}{
+		{"answer", ProbeResponse{Status: 200, Text: "46"}, nil, FailureNone},
+		{"network refused", ProbeResponse{}, refusal, FailureNetworkRefused},
+		{"redirect", ProbeResponse{Status: 307}, nil, FailureRedirect},
+		{"unauthorized", upstream(401, "", "new_api_error"), nil, FailureUnauthorized},
+		{"unfunded by code", upstream(403, "insufficient_user_quota", "new_api_error"), nil, FailureUnfunded},
+		{"unfunded by type", upstream(403, "", "insufficient_user_quota"), nil, FailureUnfunded},
+		{"forbidden", upstream(403, "access_denied", ""), nil, FailureForbidden},
+		{"forbidden without a body", ProbeResponse{Status: 403}, nil, FailureForbidden},
+		{"no channel for the model", upstream(503, "model_not_found", "new_api_error"), nil, FailureModelUnavailable},
+		{"model not found by type", upstream(404, "", "model_not_found"), nil, FailureModelUnavailable},
+		{"rate limited", upstream(429, "rate_limit_exceeded", ""), nil, FailureRateLimited},
+		{"server error", upstream(500, "", "server_error"), nil, FailureUpstream},
+		{"other rejection", upstream(400, "invalid_request", ""), nil, FailureUpstream},
+		{"error in a 2xx answer", upstream(200, "", "server_error"), nil, FailureUpstream},
+		{"incomplete", ProbeResponse{Status: 200}, ErrIncompleteResponse, FailureIncomplete},
+		{"malformed", ProbeResponse{Status: 200}, ErrMalformedResponse, FailureIncomplete},
+		{"too large", ProbeResponse{Status: 200}, ErrResponseTooLarge, FailureIncomplete},
+		{"redacted incomplete", ProbeResponse{Status: 200}, NewRedactor(testTokenKey).Error(fmt.Errorf("cut at %s: %w", testTokenKey, ErrIncompleteResponse)), FailureIncomplete},
+		{"status before a read error", ProbeResponse{Status: 401}, errors.New("connection reset"), FailureUnauthorized},
+		{"deadline", ProbeResponse{}, fmt.Errorf("fingerprint: send request: %w", context.DeadlineExceeded), FailureTransport},
+		{"reset", ProbeResponse{RequestSent: true}, errors.New("connection reset"), FailureTransport},
+	}
+	for _, c := range classes {
+		assert.Equal(t, c.want, ClassifyE2EFailure(c.resp, c.err), c.name)
+	}
+
+	// The model list, the health check at the start of a run.
+	listCases := []struct {
+		name   string
+		handle func(http.ResponseWriter, *http.Request, []byte)
+		models []string
+		class  FailureClass
+	}{
+		{"list", answer(200, "application/json", nil, `{"object":"list","data":[{"id":"model-a","object":"model"},{"id":"model-b"}],"success":true}`), []string{"model-a", "model-b"}, FailureNone},
+		{"empty list", answer(200, "application/json", nil, `{"object":"list","data":[]}`), []string{}, FailureNone},
+		{"unauthorized", answer(401, "application/json", nil, `{"error":{"message":"invalid token `+echoed+`","type":"new_api_error"}}`), nil, FailureUnauthorized},
+		{"unfunded", answer(403, "application/json", nil, `{"error":{"message":"quota","type":"new_api_error","code":"insufficient_user_quota"}}`), nil, FailureUnfunded},
+		{"redirect", func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			http.Redirect(w, r, "/login", http.StatusFound)
+		}, nil, FailureRedirect},
+		{"server error", answer(502, "text/html", nil, `<html>bad gateway</html>`), nil, FailureUpstream},
+		{"malformed", answer(200, "application/json", nil, `{"data":`), nil, FailureIncomplete},
+		{"not a list", answer(200, "application/json", nil, `{"object":"list"}`), nil, FailureIncomplete},
+		{"too large", answer(200, "application/json", nil, `{"data":[{"id":"`+strings.Repeat("m", MaxResponseBody)+`"}]}`), nil, FailureIncomplete},
+	}
+	for _, c := range listCases {
+		t.Run("list models "+c.name, func(t *testing.T) {
+			site := newE2ESite(t, c.handle)
+			models, class, err := newTestE2EExecutor(t, site, testClientProfile).ListModels(context.Background())
+			assert.Equal(t, c.class, class)
+			assert.Equal(t, c.models, models)
+			if c.class == FailureNone {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), testTokenKey)
+			}
+			r, _ := site.last(t)
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/v1/models", r.URL.Path)
+			assert.Equal(t, "Bearer sk-"+testTokenKey, r.Header.Get("Authorization"), "Bearer lists models in the OpenAI format")
+			assert.Empty(t, r.Header.Get("X-Api-Key"))
+			assert.Equal(t, "test-cli/1.0", r.Header.Get("User-Agent"))
+			assert.Equal(t, "application/json", r.Header.Get("Accept"))
+		})
+	}
+
+	// TTFT and latency run from the moment the request was written, which
+	// comes after the dial the test releases and before the answer the test
+	// releases. Only orderings are asserted.
+	dialGate, release := make(chan struct{}), make(chan struct{})
+	wroteAt := make(chan time.Time, 1)
+	site = newE2ESite(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		<-release
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"Hel"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, sseBody(`data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}`, `data: [DONE]`))
+	})
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		select {
+		case <-dialGate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, addr)
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	gated, err := NewEndToEndExecutor(e2eTestConfig(site.URL, testClientProfile), &http.Client{Transport: transport})
+	require.NoError(t, err)
+	gated.onWrote = func(at time.Time) { wroteAt <- at }
+	type result struct {
+		out ProbeResponse
+		err error
+	}
+	done := make(chan result, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	go func() {
+		out, err := gated.Do(ctx, ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: hi, Stream: true})
+		done <- result{out, err}
+	}()
+	dialReleased := time.Now()
+	close(dialGate)
+	var wrote time.Time
+	select {
+	case wrote = <-wroteAt:
+	case res := <-done:
+		require.FailNow(t, "the request ended before it was written", "%v", res.err)
+	}
+	released := time.Now()
+	close(release)
+	res := <-done
+	require.NoError(t, res.err)
+	assert.Equal(t, "Hello", res.out.Text)
+	assert.False(t, wrote.Before(dialReleased), "written after the dial")
+	assert.False(t, released.Before(wrote))
+	assert.GreaterOrEqual(t, res.out.TTFT, released.Sub(wrote), "TTFT starts when the request was written")
+	assert.GreaterOrEqual(t, res.out.Latency, res.out.TTFT)
+
+	valid := e2eTestConfig("https://api.example.com", testClientProfile)
+	valid.Target.Policy = OriginPolicyPublic
+	configCases := []struct {
+		name   string
+		edit   func(*E2EConfig)
+		client *http.Client
+		key    string
+		ok     bool
+	}{
+		{"public", func(*E2EConfig) {}, http.DefaultClient, "", true},
+		{"private resolution", func(c *E2EConfig) { c.Target.Policy = OriginPolicyPrivateResolution }, http.DefaultClient, "", true},
+		{"lab IP literal", func(c *E2EConfig) { c.Target = E2ETarget{Origin: "https://127.0.0.1:8443", Policy: OriginPolicyLab} }, http.DefaultClient, "", true},
+		{"public over http", func(c *E2EConfig) { c.Target.Origin = "http://api.example.com" }, http.DefaultClient, "", false},
+		{"public IP literal", func(c *E2EConfig) { c.Target.Origin = "https://10.0.0.5" }, http.DefaultClient, "", false},
+		{"public other port", func(c *E2EConfig) { c.Target.Origin = "https://api.example.com:8443" }, http.DefaultClient, "", false},
+		{"not normalized", func(c *E2EConfig) { c.Target.Origin = "https://api.example.com/" }, http.DefaultClient, "", false},
+		{"private with a path", func(c *E2EConfig) {
+			c.Target = E2ETarget{Origin: "https://api.example.com/v1", Policy: OriginPolicyPrivateResolution}
+		}, http.DefaultClient, "", false},
+		{"lab with a path", func(c *E2EConfig) { c.Target = E2ETarget{Origin: "http://127.0.0.1:3000/v1", Policy: OriginPolicyLab} }, http.DefaultClient, "", false},
+		{"lab with credentials", func(c *E2EConfig) { c.Target = E2ETarget{Origin: "http://u:p@127.0.0.1:3000", Policy: OriginPolicyLab} }, http.DefaultClient, "", false},
+		{"lab other scheme", func(c *E2EConfig) { c.Target = E2ETarget{Origin: "ftp://127.0.0.1", Policy: OriginPolicyLab} }, http.DefaultClient, "", false},
+		{"unknown policy", func(c *E2EConfig) { c.Target.Policy = "open" }, http.DefaultClient, "", false},
+		{"short key", func(c *E2EConfig) { c.TokenKey = "Abc1234" }, http.DefaultClient, "", false},
+		{"key with a space", func(c *E2EConfig) { c.TokenKey = "Abc 12345678" }, http.DefaultClient, "", false},
+		{"long key", func(c *E2EConfig) { c.TokenKey = strings.Repeat("k", maxTokenKeyLen+1) }, http.DefaultClient, "", false},
+		{"non-ASCII key", func(c *E2EConfig) { c.TokenKey = "Abc12345678é" }, http.DefaultClient, "", false},
+		{"profile missing a protocol", func(c *E2EConfig) {
+			c.Profile = ClientProfile{ID: "chat-only", Headers: map[string][]HeaderField{string(ProtocolOpenAIChat): {{Name: "User-Agent", Value: "x/1"}}}}
+		}, http.DefaultClient, "Client profile {{id}} must set a User-Agent header", false},
+		{"profile with a credential header", func(c *E2EConfig) {
+			c.Profile = ClientProfile{ID: "creds", Headers: map[string][]HeaderField{"*": {{Name: "User-Agent", Value: "x/1"}, {Name: "X-Api-Key", Value: "k"}}}}
+		}, http.DefaultClient, "Client profile {{id}} sets header {{header}}, which is not allowed", false},
+		{"no client", func(*E2EConfig) {}, nil, "", false},
+	}
+	for _, c := range configCases {
+		cfg := valid
+		c.edit(&cfg)
+		_, err := NewEndToEndExecutor(cfg, c.client)
+		if c.ok {
+			assert.NoError(t, err, c.name)
+			continue
+		}
+		require.Error(t, err, c.name)
+		if c.key != "" {
+			key, _ := fpMessageKey(t, err)
+			assert.Equal(t, c.key, key, c.name)
+		}
+	}
+}
+
+// lockedLogBuffer collects server log lines; common.SysLog writes under a
+// read lock, so writes may come from several goroutines at once.
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// captureServerLogs sends gin's default writers (the server log) to one
+// buffer until the test ends.
+func captureServerLogs(t *testing.T) *lockedLogBuffer {
+	t.Helper()
+	logs := &lockedLogBuffer{}
+	common.LogWriterMu.Lock()
+	previousOut, previousErr := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = logs, logs
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter, gin.DefaultErrorWriter = previousOut, previousErr
+		common.LogWriterMu.Unlock()
+	})
+	return logs
+}
+
+// TestAuditAccountProvisioning covers the audit account (OWASP ASVS 11.5.1,
+// 11.3.2/11.3.3, 13.3.2, 16.2.5, 16.3.3, 16.5.3): the shape of the user and
+// token rows, the sealed key, the request and group checks, rotation and
+// retirement with revocation first, the drift check of every compared
+// field, a data-key change, the executor build that refuses before any
+// client exists, the reference-channel guard, and server logs free of keys
+// and probe text.
+func TestAuditAccountProvisioning(t *testing.T) {
+	useTestDatabase(t)
+	logs := captureServerLogs(t)
+	previousDeps := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previousDeps) })
+	previousQuota, previousAuto, previousCryptoFromEnv, previousRedis := common.QuotaForNewUser, setting.DefaultUseAutoGroup, common.CryptoSecretFromEnv, common.RedisEnabled
+	t.Cleanup(func() {
+		common.QuotaForNewUser, setting.DefaultUseAutoGroup, common.CryptoSecretFromEnv, common.RedisEnabled = previousQuota, previousAuto, previousCryptoFromEnv, previousRedis
+	})
+	// No sign-up bonus (it writes a log row) and no Redis in this test.
+	common.QuotaForNewUser = 0
+	common.RedisEnabled = false
+	ctx := context.Background()
+
+	var checked [][2]string
+	groupCheck := func(userGroup, tokenGroup string) error {
+		checked = append(checked, [2]string{userGroup, tokenGroup})
+		if userGroup == "removed" {
+			return common.NewMessage("Group {{group}} does not exist", map[string]any{"group": userGroup})
+		}
+		return nil
+	}
+	Configure(Deps{AuditGroupCheck: groupCheck})
+	countRows := func() [3]int64 {
+		var users, tokens, accounts int64
+		require.NoError(t, model.DB.Model(&model.User{}).Unscoped().Count(&users).Error)
+		require.NoError(t, model.DB.Model(&model.Token{}).Unscoped().Count(&tokens).Error)
+		require.NoError(t, model.DB.Model(&model.FpAuditAccount{}).Count(&accounts).Error)
+		return [3]int64{users, tokens, accounts}
+	}
+	var keys []string
+	liveToken := func(acc *model.FpAuditAccount) *model.Token {
+		token, err := model.GetTokenById(acc.TokenId)
+		require.NoError(t, err)
+		keys = append(keys, token.Key)
+		return token
+	}
+
+	acc, err := ProvisionAuditAccount(ctx, AuditAccountRequest{Username: "  fp-audit-1 ", Group: "default", TokenName: "audit"})
+	require.NoError(t, err)
+	assert.Equal(t, [][2]string{{"default", ""}}, checked)
+	user, err := model.GetUserById(acc.UserId, true)
+	require.NoError(t, err)
+	assert.Equal(t, "fp-audit-1", user.Username)
+	assert.Equal(t, "fp-audit-1", user.DisplayName)
+	assert.Equal(t, common.RoleCommonUser, user.Role)
+	assert.Equal(t, common.UserStatusEnabled, user.Status)
+	assert.Equal(t, "default", user.Group)
+	assert.Empty(t, user.Email)
+	assert.NotEmpty(t, user.Password, "a random password is set and stored hashed")
+	assert.Equal(t, acc.UserAuthVersion, user.AuthVersion)
+	token := liveToken(acc)
+	assert.Equal(t, acc.UserId, token.UserId)
+	assert.Equal(t, "audit", token.Name)
+	assert.Regexp(t, `^[A-Za-z0-9]{48}$`, token.Key)
+	assert.Equal(t, common.TokenStatusEnabled, token.Status)
+	assert.Equal(t, int64(-1), token.ExpiredTime)
+	assert.True(t, token.UnlimitedQuota)
+	assert.False(t, token.ModelLimitsEnabled)
+	assert.True(t, token.AllowIps == nil || *token.AllowIps == "")
+	assert.Empty(t, token.Group)
+	assert.False(t, token.CrossGroupRetry)
+	assert.Empty(t, token.AutoGroups)
+	assert.True(t, token.AllowUserQuotaQuery)
+	assert.Zero(t, token.RemainQuota)
+	assert.Equal(t, model.FpAuditAccountStatusActive, acc.Status)
+	assert.Equal(t, "default", acc.AccountGroup)
+	assert.NotContains(t, acc.TokenKeyEnc, token.Key)
+	opened, err := Open(acc.TokenKeyEnc)
+	require.NoError(t, err)
+	assert.Equal(t, token.Key, string(opened))
+	encoded, err := common.Marshal(acc)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), token.Key)
+	assert.NotContains(t, string(encoded), acc.TokenKeyEnc)
+	require.NoError(t, CheckAuditAccountRows(acc, token.Key))
+
+	before := countRows()
+	_, err = ProvisionAuditAccount(ctx, AuditAccountRequest{Username: "fp-audit-x", Group: "default", TokenName: "audit"})
+	key, params := fpMessageKey(t, err)
+	assert.Equal(t, "An active audit account already exists for group {{group}}", key)
+	assert.Equal(t, map[string]any{"group": "default"}, params)
+	assert.Equal(t, before, countRows(), "a refused account writes nothing")
+
+	refusals := []struct {
+		name string
+		req  AuditAccountRequest
+		deps *Deps
+		key  string
+	}{
+		{"no username", AuditAccountRequest{Username: "  ", Group: "vip", TokenName: "audit"}, nil, "Invalid parameters"},
+		{"long username", AuditAccountRequest{Username: strings.Repeat("u", 21), Group: "vip", TokenName: "audit"}, nil, "Invalid input {{error}}"},
+		{"no group", AuditAccountRequest{Username: "fp-audit-x", TokenName: "audit"}, nil, "Invalid parameters"},
+		{"no token name", AuditAccountRequest{Username: "fp-audit-x", Group: "vip"}, nil, "Invalid parameters"},
+		{"long token name", AuditAccountRequest{Username: "fp-audit-x", Group: "vip", TokenName: strings.Repeat("n", 51)}, nil, "Token name is too long"},
+		{"other token group", AuditAccountRequest{Username: "fp-audit-x", Group: "vip", TokenGroup: "vip", TokenName: "audit"}, nil, "Invalid parameters"},
+		{"reference group", AuditAccountRequest{Username: "fp-audit-x", Group: ReferenceGroup, TokenName: "audit"}, nil, "Group {{group}} can use the reference group and cannot be audited"},
+		{"group check", AuditAccountRequest{Username: "fp-audit-x", Group: "removed", TokenName: "audit"}, nil, "Group {{group}} does not exist"},
+		{"no group check", AuditAccountRequest{Username: "fp-audit-x", Group: "vip", TokenName: "audit"}, &Deps{}, "End-to-end audits are not configured"},
+	}
+	for _, c := range refusals {
+		if c.deps != nil {
+			Configure(*c.deps)
+		}
+		_, err := ProvisionAuditAccount(ctx, c.req)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, c.key, key, c.name)
+		Configure(Deps{AuditGroupCheck: groupCheck})
+	}
+	t.Setenv(DataKeyEnv, "")
+	common.CryptoSecretFromEnv = false
+	_, err = ProvisionAuditAccount(ctx, AuditAccountRequest{Username: "fp-audit-x", Group: "vip", TokenName: "audit"})
+	require.ErrorIs(t, err, ErrDataKeyMissing)
+	t.Setenv(DataKeyEnv, testDataKey)
+	assert.Equal(t, before, countRows(), "every refusal comes before any write")
+	setting.DefaultUseAutoGroup = true
+	assert.Equal(t, "auto", DefaultAuditTokenGroup())
+	setting.DefaultUseAutoGroup = false
+	assert.Equal(t, "", DefaultAuditTokenGroup())
+
+	// The drift check: one row per compared field, each undone afterwards.
+	set := func(table string, id int, column string, value any) func() {
+		return func() {
+			require.NoError(t, model.DB.Table(table).Where("id = ?", id).Update(column, value).Error)
+		}
+	}
+	userCols := func(column string, value, restore any) (func(), func()) {
+		return set("users", acc.UserId, column, value), set("users", acc.UserId, column, restore)
+	}
+	tokenCols := func(column string, value, restore any) (func(), func()) {
+		return set("tokens", acc.TokenId, column, value), set("tokens", acc.TokenId, column, restore)
+	}
+	softDelete := func(table string, id int) (func(), func()) {
+		return set(table, id, "deleted_at", time.Now()), set(table, id, "deleted_at", nil)
+	}
+	otherKey := "OtherKey0123456789abcdefghijklmnopqrstuvwxyzABCD"
+	drift := []struct {
+		field  string
+		values []string
+		edit   func() (func(), func())
+	}{
+		{"user", nil, func() (func(), func()) { return softDelete("users", acc.UserId) }},
+		{"user.status", nil, func() (func(), func()) {
+			return userCols("status", common.UserStatusDisabled, common.UserStatusEnabled)
+		}},
+		{"user.role", nil, func() (func(), func()) { return userCols("role", common.RoleAdminUser, common.RoleCommonUser) }},
+		{"user.group", []string{"vip-drift"}, func() (func(), func()) { return userCols("group", "vip-drift", "default") }},
+		{"user.auth_version", nil, func() (func(), func()) {
+			return userCols("auth_version", acc.UserAuthVersion+1, acc.UserAuthVersion)
+		}},
+		{"token", nil, func() (func(), func()) { return softDelete("tokens", acc.TokenId) }},
+		{"token.user_id", nil, func() (func(), func()) { return tokenCols("user_id", acc.UserId+1000, acc.UserId) }},
+		{"token.status", nil, func() (func(), func()) {
+			return tokenCols("status", common.TokenStatusDisabled, common.TokenStatusEnabled)
+		}},
+		{"token.group", []string{"vip-drift"}, func() (func(), func()) { return tokenCols("group", "vip-drift", "") }},
+		{"token.expired_time", nil, func() (func(), func()) { return tokenCols("expired_time", int64(4102444800), int64(-1)) }},
+		{"token.unlimited_quota", nil, func() (func(), func()) { return tokenCols("unlimited_quota", false, true) }},
+		{"token.model_limits_enabled", nil, func() (func(), func()) { return tokenCols("model_limits_enabled", true, false) }},
+		{"token.allow_ips", []string{"10.9.8.7"}, func() (func(), func()) { return tokenCols("allow_ips", "10.9.8.7", "") }},
+		{"token.cross_group_retry", nil, func() (func(), func()) { return tokenCols("cross_group_retry", true, false) }},
+		{"token.auto_groups", []string{"vip-drift"}, func() (func(), func()) { return tokenCols("auto_groups", `["vip-drift"]`, "") }},
+		{"token.key", []string{otherKey, token.Key}, func() (func(), func()) { return tokenCols("key", otherKey, token.Key) }},
+	}
+	for _, c := range drift {
+		apply, undo := c.edit()
+		apply()
+		err := CheckAuditAccountRows(acc, token.Key)
+		require.ErrorIs(t, err, ErrAuditAccountTampered, c.field)
+		key, params := fpMessageKey(t, err)
+		assert.Equal(t, "Audit account {{id}} no longer matches its user and token ({{field}})", key, c.field)
+		assert.Equal(t, map[string]any{"id": acc.Id, "field": c.field}, params)
+		for _, value := range c.values {
+			assert.NotContains(t, err.Error(), value, "%s: the message names the field, never its value", c.field)
+		}
+		undo()
+		require.NoError(t, CheckAuditAccountRows(acc, token.Key), "%s undone", c.field)
+	}
+	require.NoError(t, model.DB.Table("users").Where("id = ?", acc.UserId).Updates(map[string]any{"quota": 12345, "used_quota": 77, "request_count": 3}).Error)
+	require.NoError(t, model.DB.Table("tokens").Where("id = ?", acc.TokenId).Updates(map[string]any{"remain_quota": 5, "used_quota": 77, "accessed_time": time.Now().Unix()}).Error)
+	require.NoError(t, CheckAuditAccountRows(acc, token.Key), "normal use is not drift")
+	require.NoError(t, CheckAuditAccountRows(acc, token.Key))
+	failQuery := errors.New("database unavailable")
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register("fp_test_fail_query", func(db *gorm.DB) { _ = db.AddError(failQuery) }))
+	err = CheckAuditAccountRows(acc, token.Key)
+	require.NoError(t, model.DB.Callback().Query().Remove("fp_test_fail_query"))
+	require.ErrorIs(t, err, failQuery, "a database error is returned as it is")
+	assert.NotErrorIs(t, err, ErrAuditAccountTampered)
+
+	// The executor build: every check runs before a client exists.
+	marker := "PROBE-MARKER-7f3c"
+	site := newE2ESite(t, answer(500, "application/json", nil, `{"error":{"message":"upstream echoed `+marker+`","type":"server_error"}}`))
+	var clients []E2ETarget
+	newClient := func(target E2ETarget) (*http.Client, error) {
+		clients = append(clients, target)
+		return site.Client(), nil
+	}
+	settings := &operation_setting.FingerprintSetting{}
+	labDeps := Deps{AuditGroupCheck: groupCheck, NewE2EClient: newClient, E2ELabOrigin: site.URL}
+	executor, target, err := NewAuditAccountExecutor(acc, settings, labDeps, testClientProfile)
+	require.NoError(t, err)
+	assert.Equal(t, E2ETarget{Origin: site.URL, Policy: OriginPolicyLab}, target)
+	assert.Equal(t, []E2ETarget{target}, clients)
+	assert.Equal(t, token.Key, executor.cfg.TokenKey, "the opened sealed copy is sent")
+	out, err := executor.Do(ctx, ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "model-a", Messages: []ProbeMessage{{Role: RoleUser, Content: marker}}})
+	require.NoError(t, err)
+	assert.Equal(t, FailureUpstream, ClassifyE2EFailure(out, err))
+	r, _ := site.last(t)
+	assert.Equal(t, "Bearer sk-"+token.Key, r.Header.Get("Authorization"))
+	executor.Close()
+
+	clients = nil
+	buildRefusals := []struct {
+		name  string
+		setup func() (func(), func())
+		deps  Deps
+		check func(t *testing.T, err error)
+	}{
+		{"drift", func() (func(), func()) { return userCols("group", "vip-drift", "default") }, labDeps, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, ErrAuditAccountTampered)
+		}},
+		{"group check", func() (func(), func()) { return userCols("group", "removed", "default") }, labDeps, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, ErrAuditAccountTampered, "drift is found before the group check runs")
+		}},
+		{"no client builder", nil, Deps{AuditGroupCheck: groupCheck, E2ELabOrigin: site.URL}, func(t *testing.T, err error) {
+			key, _ := fpMessageKey(t, err)
+			assert.Equal(t, "End-to-end audits are not configured", key)
+		}},
+		{"no base URL", nil, Deps{AuditGroupCheck: groupCheck, NewE2EClient: newClient}, func(t *testing.T, err error) {
+			key, _ := fpMessageKey(t, err)
+			assert.Equal(t, "The public API base URL of end-to-end audits is not configured", key)
+		}},
+		{"refusing group check", nil, Deps{AuditGroupCheck: func(string, string) error {
+			return common.NewMessage("Group {{group}} can use the reference group and cannot be audited", map[string]any{"group": "default"})
+		}, NewE2EClient: newClient, E2ELabOrigin: site.URL}, func(t *testing.T, err error) {
+			key, _ := fpMessageKey(t, err)
+			assert.Equal(t, "Group {{group}} can use the reference group and cannot be audited", key)
+		}},
+		{"data key changed", func() (func(), func()) {
+			return func() { t.Setenv(DataKeyEnv, strings.Repeat("cd", 32)) }, func() { t.Setenv(DataKeyEnv, testDataKey) }
+		}, labDeps, func(t *testing.T, err error) {
+			require.ErrorIs(t, err, ErrAuditAccountKeyUnreadable)
+			key, _ := fpMessageKey(t, err)
+			assert.Equal(t, "The audit account key cannot be decrypted; rotate the audit account", key)
+		}},
+	}
+	for _, c := range buildRefusals {
+		undo := func() {}
+		if c.setup != nil {
+			var apply func()
+			apply, undo = c.setup()
+			apply()
+		}
+		executor, _, err := NewAuditAccountExecutor(acc, settings, c.deps, testClientProfile)
+		undo()
+		assert.Nil(t, executor, c.name)
+		c.check(t, err)
+	}
+	assert.Empty(t, clients, "no client is built for a refused account")
+
+	// Rotation: an atomic swap in the same groups, then the old token is
+	// revoked; the old user stays.
+	rotated, revokeErr, err := RotateAuditAccount(ctx, acc.Id, AuditAccountRequest{Username: "fp-audit-2", Group: "ignored", TokenName: "audit"})
+	require.NoError(t, err)
+	require.NoError(t, revokeErr)
+	newToken := liveToken(rotated)
+	assert.Equal(t, "default", rotated.AccountGroup)
+	assert.Equal(t, "", rotated.TokenGroup)
+	require.NoError(t, CheckAuditAccountRows(rotated, newToken.Key))
+	old, err := model.GetFpAuditAccount(acc.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpAuditAccountStatusRetired, old.Status)
+	assert.Equal(t, rotated.Id, old.ReplacedBy)
+	assert.Empty(t, old.TokenKeyEnc, "the sealed copy is wiped")
+	_, err = model.GetTokenById(acc.TokenId)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound, "the old token is revoked")
+	_, err = model.GetUserById(acc.UserId, false)
+	require.NoError(t, err, "the old user is kept")
+	active, err := model.GetActiveFpAuditAccount("default")
+	require.NoError(t, err)
+	assert.Equal(t, rotated.Id, active.Id)
+	_, _, err = RotateAuditAccount(ctx, acc.Id, AuditAccountRequest{Username: "fp-audit-3", TokenName: "audit"})
+	key, _ = fpMessageKey(t, err)
+	assert.Equal(t, "Audit account {{id}} is retired", key)
+	_, _, err = RotateAuditAccount(ctx, 9999, AuditAccountRequest{Username: "fp-audit-3", TokenName: "audit"})
+	key, _ = fpMessageKey(t, err)
+	assert.Equal(t, "Audit account {{id}} was not found", key)
+	_, _, err = NewAuditAccountExecutor(old, settings, labDeps, testClientProfile)
+	key, _ = fpMessageKey(t, err)
+	assert.Equal(t, "Audit account {{id}} is retired", key)
+
+	// A rotation whose old-token delete fails leaves the new account live
+	// and answers with the revocation message.
+	failDelete := errors.New("token delete refused")
+	require.NoError(t, model.DB.Callback().Delete().Before("gorm:delete").Register("fp_test_fail_token_delete", func(db *gorm.DB) {
+		if db.Statement.Table == "tokens" {
+			_ = db.AddError(failDelete)
+		}
+	}))
+	removeDeleteFailure := func() { _ = model.DB.Callback().Delete().Remove("fp_test_fail_token_delete") }
+	t.Cleanup(removeDeleteFailure)
+	third, revokeErr, err := RotateAuditAccount(ctx, rotated.Id, AuditAccountRequest{Username: "fp-audit-3", TokenName: "audit"})
+	require.NoError(t, err)
+	key, params = fpMessageKey(t, revokeErr)
+	assert.Equal(t, "The old token of audit account {{id}} could not be revoked; check that account again to retry", key)
+	assert.Equal(t, map[string]any{"id": rotated.Id}, params)
+	thirdToken := liveToken(third)
+	require.NoError(t, CheckAuditAccountRows(third, thirdToken.Key), "the new account is live")
+	_, err = model.GetTokenById(rotated.TokenId)
+	require.NoError(t, err, "the old token is still live until a retry")
+	assert.Contains(t, logs.String(), common.LogText("fingerprint audit account %d was rotated to account %d, but its old token %d could not be revoked", rotated.Id, third.Id, rotated.TokenId))
+
+	// Retirement revokes first: a failed delete changes nothing.
+	err = RetireAuditAccount(ctx, third.Id)
+	require.ErrorIs(t, err, failDelete)
+	still, err := model.GetFpAuditAccount(third.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpAuditAccountStatusActive, still.Status)
+	assert.Equal(t, third.TokenKeyEnc, still.TokenKeyEnc)
+	removeDeleteFailure()
+	require.NoError(t, RetireAuditAccount(ctx, third.Id))
+	retired, err := model.GetFpAuditAccount(third.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpAuditAccountStatusRetired, retired.Status)
+	assert.Empty(t, retired.TokenKeyEnc)
+	_, err = model.GetTokenById(third.TokenId)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	key, _ = fpMessageKey(t, RetireAuditAccount(ctx, third.Id))
+	assert.Equal(t, "Audit account {{id}} is retired", key)
+	key, _ = fpMessageKey(t, RetireAuditAccount(ctx, 9999))
+	assert.Equal(t, "Audit account {{id}} was not found", key)
+	active, err = model.GetActiveFpAuditAccount("default")
+	require.NoError(t, err)
+	assert.Nil(t, active)
+
+	// Reference channels belong to the reference group alone.
+	for i, group := range []string{ReferenceGroup, "default," + ReferenceGroup, ReferenceGroup + ",vip", ""} {
+		require.NoError(t, model.DB.Create(&model.Channel{Id: 31 + i, Type: constant.ChannelTypeOpenAI, Name: fmt.Sprintf("ref-%d", i), Key: "sk-channel", Group: group, Status: common.ChannelStatusEnabled}).Error)
+	}
+	require.NoError(t, CheckReferenceChannelGroups(nil))
+	require.NoError(t, CheckReferenceChannelGroups([]int{31}))
+	for _, id := range []int{32, 33, 34} {
+		key, params := fpMessageKey(t, CheckReferenceChannelGroups([]int{31, id}))
+		assert.Equal(t, "Reference channel {{id}} must belong only to group {{group}}", key)
+		assert.Equal(t, map[string]any{"id": id, "group": ReferenceGroup}, params)
+	}
+	require.ErrorIs(t, CheckReferenceChannelGroups([]int{99}), gorm.ErrRecordNotFound)
+
+	text := logs.String()
+	for _, k := range keys {
+		assert.NotContains(t, text, k)
+	}
+	assert.NotContains(t, text, "sk-")
+	assert.NotContains(t, text, marker)
+	assert.NotContains(t, text, user.Password)
+}
+
+// TestRootNotices covers the one root notice path: every kind renders in
+// the three backend languages with its own params and is sent as its own
+// notice type; a notice is sent at most once per kind, subject and interval
+// (a week for baseline_stale); it is marked only after a send reached a
+// root user, so a dropped one goes out at the next occasion; and a notice
+// whose subject or params break the notice table is refused before anything
+// is sent or stored.
+func TestRootNotices(t *testing.T) {
+	useTestDatabase(t)
+	require.NoError(t, i18n.Init())
+	previousDeps := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previousDeps) })
+
+	type delivered struct {
+		notifyType       string
+		subject, content map[string]string
+	}
+	var sent []delivered
+	count := 1
+	start := time.Unix(1_800_000_000, 0)
+	now := start
+	languages := []string{i18n.LangEn, i18n.LangZhCN, i18n.LangZhTW}
+	Configure(Deps{
+		Now: func() time.Time { return now },
+		NotifyRoot: func(notifyType string, render func(lang string) (string, string)) int {
+			d := delivered{notifyType: notifyType, subject: map[string]string{}, content: map[string]string{}}
+			for _, lang := range languages {
+				d.subject[lang], d.content[lang] = render(lang)
+			}
+			sent = append(sent, d)
+			return count
+		},
+	})
+	notices := func() []model.FpAdminNotice {
+		var rows []model.FpAdminNotice
+		require.NoError(t, model.DB.Order("id").Find(&rows).Error)
+		return rows
+	}
+
+	const modelKey = "vendor/model-a"
+	kinds := []struct {
+		kind, subject string
+		params        map[string]any
+	}{
+		{NoticeLogSelfCheckFailed, "log", map[string]any{"Size": 1201}},
+		{NoticeLogKeyProblem, "log", map[string]any{"Problem": "mismatch"}},
+		{NoticeAnchorOverdue, "log", map[string]any{"Hours": 37}},
+		{NoticeOTSCalendarsShort, "checkpoint:1201", map[string]any{"Size": 1201, "Accepted": 2}},
+		{NoticeOTSUnconfirmed, "anchor:42", map[string]any{"Id": 42, "Size": 1201}},
+		{NoticeRekorFailed, "anchor:43", map[string]any{"Id": 43, "Size": 1201, "Class": "http_400"}},
+		{NoticeAnchorKeyMissing, "log", nil},
+		{NoticeAuditAccountUnfunded, "account:5", map[string]any{"Id": 5}},
+		{NoticeAuditAccountLowBalance, "account:5", map[string]any{"Id": 5, "Quota": 12345}},
+		{NoticeAuditAccountUnauthorized, "account:5", map[string]any{"Id": 5}},
+		{NoticeAuditAccountTampered, "account:5", map[string]any{"Id": 5, "Field": "token_key"}},
+		{NoticeE2ENetworkRefused, "origin:api.example.com", map[string]any{"Host": "api.example.com"}},
+		{NoticeE2EOriginRedirect, "origin:api.example.com", map[string]any{"Host": "api.example.com"}},
+		{NoticeAuditAccountKeyUnreadable, "account:5", map[string]any{"Id": 5}},
+		{NoticeModelUnavailable, "model:" + modelKey, map[string]any{"Model": modelKey, "Group": "default"}},
+		{NoticePassiveAlarm, modelKey + "/latency_shift:tps_ns", map[string]any{"Model": modelKey, "Detector": "latency_shift:tps_ns", "Action": "confirm_enqueued"}},
+		{NoticeBaselineStale, "baseline:3", map[string]any{"Id": 3, "Model": modelKey, "Source": "official", "Reason": "drift_reject"}},
+		{NoticeBaselineAging, "baseline:4", map[string]any{"Id": 4, "Model": modelKey, "Days": 10}},
+		{NoticeDriftFailed, "baseline:5", map[string]any{"Id": 5, "Model": modelKey, "Run": 77, "Class": "timeout"}},
+		{NoticeBankLow, "bank:kbf:" + modelKey, map[string]any{"Model": modelKey, "Layer": "kbf", "Eligible": 1, "Days": 3}},
+		{NoticeConfirmUnresolved, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 78, "Attempts": 3}},
+		{NoticeIncidentOpened, "incident:9", map[string]any{"Id": 9, "Model": modelKey, "Path": "e2e"}},
+		{NoticeL1Flag, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 79, "Outcome": "l1_mismatch"}},
+		{NoticeL0Flag, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 79, "Outcome": "l0_failed"}},
+		{NoticeChannelReject, "channel:7:" + modelKey, map[string]any{"Model": modelKey, "Channel": 7, "Run": 80}},
+		{NoticeBudgetFrequencyLowered, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Skipped": 2}},
+		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Tokens": int64(5000)}},
+		{NoticeMethodIncompatible, "model:" + modelKey, map[string]any{"Model": modelKey, "Version": "v3", "Baseline": 3}},
+		{NoticeLineupReviewPending, "lineup", map[string]any{"Count": 2}},
+		{NoticeAuditStopped, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 81, "Reason": "account_forbidden"}},
+		{NoticeAccountMissing, "group:vip", map[string]any{"Group": "vip", "Model": modelKey}},
+		{NoticeReferenceGroupLeak, "reference:11", map[string]any{"Reference": 11, "Run": 82}},
+		{NoticeReferenceGroupLeak, "group:vip", map[string]any{"Group": "vip", "Run": 83}},
+	}
+	rendered := map[string]delivered{}
+	for _, c := range kinds {
+		ok, err := NotifyRoot(c.kind, c.subject, c.params)
+		require.NoError(t, err, c.kind)
+		require.True(t, ok, c.kind)
+		got := sent[len(sent)-1]
+		rendered[c.kind] = got
+		assert.Equal(t, "fingerprint_"+c.kind, got.notifyType)
+		for _, lang := range languages {
+			for _, text := range []string{got.subject[lang], got.content[lang]} {
+				assert.NotEmpty(t, text, "%s %s", c.kind, lang)
+				assert.NotContains(t, text, "fingerprint.", "%s %s: the key was not found", c.kind, lang)
+				assert.NotContains(t, text, "{{", "%s %s", c.kind, lang)
+				assert.NotContains(t, text, "<no value>", "%s %s: the text uses a param the kind does not carry", c.kind, lang)
+			}
+			for _, value := range c.params {
+				assert.Contains(t, got.content[lang], fmt.Sprint(value), "%s %s", c.kind, lang)
+			}
+		}
+		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
+		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
+	}
+	assert.Len(t, rendered, 32)
+	for kind := range noticeKinds {
+		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
+	}
+	assert.True(t, strings.HasSuffix(rendered[NoticeBaselineStale].content[i18n.LangEn], "Review the re-registration estimate under Model fingerprint → References; nothing is spent until you confirm it."))
+	assert.Equal(t, "Model fingerprint audit: channel 7 rejected for model vendor/model-a", rendered[NoticeChannelReject].subject[i18n.LangEn])
+	assert.Equal(t, "模型指纹审计：渠道 7 上的模型 vendor/model-a 被判定为拒绝", rendered[NoticeChannelReject].subject[i18n.LangZhCN])
+	require.Len(t, notices(), len(kinds), "kinds sharing a subject do not mute each other")
+	var reject model.FpAdminNotice
+	require.NoError(t, model.DB.Where("kind = ? AND subject = ?", NoticeChannelReject, "channel:7:"+modelKey).First(&reject).Error)
+	assert.Equal(t, start.Unix(), reject.LastSentAt)
+	assert.Equal(t, int64(1), reject.SentCount)
+	assert.Equal(t, `{"Channel":7,"Model":"vendor/model-a","Run":80}`, reject.LastDetail, "the row keeps the params, never the text")
+
+	// Dedupe per kind and subject, after a send only. Subjects that differ
+	// only in case, accents or a trailing space are distinct on every
+	// database, MySQL's case-insensitive collations included.
+	longModel, longDetector := strings.Repeat("m", 128), strings.Repeat("d", 32)
+	longPassive := longModel + "/" + longDetector
+	rejectB := map[string]any{"Model": "model-b", "Channel": 8, "Run": 90}
+	rejectC := map[string]any{"Model": "model-c", "Channel": 8, "Run": 91}
+	stoppedD := map[string]any{"Model": "model-d", "Run": 92, "Reason": "account_forbidden"}
+	staleBaseline := map[string]any{"Id": 30, "Model": "model-e", "Source": "official", "Reason": "drift_reject"}
+	passiveLong := map[string]any{"Model": longModel, "Detector": longDetector, "Action": "confirm_enqueued"}
+	l1Flag := func(key string) map[string]any {
+		return map[string]any{"Model": key, "Run": 93, "Outcome": "l1_mismatch"}
+	}
+	steps := []struct {
+		name          string
+		after         int64
+		kind, subject string
+		params        map[string]any
+		count         int
+		wantSent      bool
+		wantCall      bool
+	}{
+		{"first REJECT of a channel and model", 0, NoticeChannelReject, "channel:8:model-b", rejectB, 1, true, true},
+		{"same channel and model within 24 hours", 23 * 3600, NoticeChannelReject, "channel:8:model-b", rejectB, 1, false, false},
+		{"another model on the same channel", 23 * 3600, NoticeChannelReject, "channel:8:model-c", rejectC, 1, true, true},
+		{"same channel and model after 24 hours", 24 * 3600, NoticeChannelReject, "channel:8:model-b", rejectB, 1, true, true},
+		{"a send that reached no root user", 0, NoticeAuditStopped, "model:model-d", stoppedD, 0, false, true},
+		{"is sent at the next occasion", 60, NoticeAuditStopped, "model:model-d", stoppedD, 1, true, true},
+		{"stale baseline", 0, NoticeBaselineStale, "baseline:30", staleBaseline, 1, true, true},
+		{"stale baseline a day later", 24 * 3600, NoticeBaselineStale, "baseline:30", staleBaseline, 1, false, false},
+		{"stale baseline just before a week", 7*24*3600 - 1, NoticeBaselineStale, "baseline:30", staleBaseline, 1, false, false},
+		{"stale baseline after a week", 7 * 24 * 3600, NoticeBaselineStale, "baseline:30", staleBaseline, 1, true, true},
+		{"subject longer than the column", 0, NoticePassiveAlarm, longPassive, passiveLong, 1, true, true},
+		{"the same long subject within 24 hours", 3600, NoticePassiveAlarm, longPassive, passiveLong, 1, false, false},
+		{"model key in upper case", 0, NoticeL1Flag, "model:Vendor/Model-F", l1Flag("Vendor/Model-F"), 1, true, true},
+		{"the same model key in lower case", 0, NoticeL1Flag, "model:vendor/model-f", l1Flag("vendor/model-f"), 1, true, true},
+		{"the same model key with an accent", 0, NoticeL1Flag, "model:vendor/modèl-f", l1Flag("vendor/modèl-f"), 1, true, true},
+		{"the same model key with a trailing space", 0, NoticeL1Flag, "model:vendor/model-f ", l1Flag("vendor/model-f "), 1, true, true},
+		{"the lower-case key within 24 hours", 3600, NoticeL1Flag, "model:vendor/model-f", l1Flag("vendor/model-f"), 1, false, false},
+	}
+	for _, s := range steps {
+		now = start.Add(time.Duration(s.after) * time.Second)
+		count = s.count
+		calls := len(sent)
+		ok, err := NotifyRoot(s.kind, s.subject, s.params)
+		require.NoError(t, err, s.name)
+		assert.Equal(t, s.wantSent, ok, s.name)
+		assert.Equal(t, s.wantCall, len(sent) > calls, s.name)
+	}
+	count = 1
+	rows := notices()[len(kinds):]
+	require.Len(t, rows, 9)
+	sentCounts := make([]int64, len(rows))
+	for i, row := range rows {
+		sentCounts[i] = row.SentCount
+	}
+	assert.Equal(t, []int64{2, 1, 1, 2, 1, 1, 1, 1, 1}, sentCounts)
+	assert.Equal(t, "model:model-d", rows[2].Subject)
+	assert.Equal(t, start.Unix()+60, rows[2].LastSentAt, "marked when the retry went out")
+	assert.Equal(t, start.Unix()+7*24*3600, rows[3].LastSentAt)
+	assert.True(t, strings.HasPrefix(rows[4].Subject, "sha256:"))
+
+	// Refused before anything is sent or stored: no subject or param
+	// outside the notice table reaches a root user, and a notice without
+	// all of its params never mutes the complete one. Each row breaks one
+	// rule only.
+	stoppedE := map[string]any{"Model": "model-e", "Run": 1, "Reason": "account_forbidden"}
+	refusals := []struct {
+		name, kind, subject string
+		params              map[string]any
+	}{
+		{"unknown kind", "fingerprint_alert", "log", nil},
+		{"channel subject without the model", NoticeChannelReject, "channel:7", map[string]any{"Model": "model-e", "Channel": 7, "Run": 1}},
+		{"subject of another kind", NoticeAnchorOverdue, "model:model-e", map[string]any{"Hours": 30}},
+		{"id that is not a number", NoticeOTSUnconfirmed, "anchor:x", map[string]any{"Id": 1, "Size": 2}},
+		{"empty subject", NoticeLineupReviewPending, "", map[string]any{"Count": 1}},
+		{"subject with a line break", NoticeAuditStopped, "model:a\nb", stoppedE},
+		{"subject that is not UTF-8", NoticeL1Flag, "model:bad\xff", l1Flag("bad")},
+		{"params missing", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e"}},
+		{"group named under a reference subject", NoticeReferenceGroupLeak, "reference:1", map[string]any{"Group": "vip", "Run": 3}},
+		{"both a reference and a group", NoticeReferenceGroupLeak, "reference:1", map[string]any{"Reference": 1, "Group": "vip", "Run": 3}},
+		{"param the kind does not carry", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Run": 1, "Reason": "account_forbidden", "Body": "x"}},
+		{"token as a param", NoticeAuditAccountUnauthorized, "account:5", map[string]any{"Id": 5, "Token": "sk-secret"}},
+		{"upstream body as a code", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Run": 1, "Reason": strings.Repeat("upstream body ", 20)}},
+		{"multi-line text", NoticeRekorFailed, "anchor:44", map[string]any{"Id": 44, "Size": 1201, "Class": "line\nline"}},
+		{"error value", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Run": 1, "Reason": errors.New("upstream answer")}},
+		{"fraction", NoticeBaselineAging, "baseline:4", map[string]any{"Id": 4, "Model": "model-e", "Days": 1.5}},
+	}
+	stored := len(notices())
+	for _, r := range refusals {
+		calls := len(sent)
+		ok, err := NotifyRoot(r.kind, r.subject, r.params)
+		require.Error(t, err, r.name)
+		assert.False(t, ok, r.name)
+		assert.Equal(t, calls, len(sent), r.name)
+		assert.Len(t, notices(), stored, r.name)
+	}
+	ok, err := NotifyRoot(NoticeAuditStopped, "model:model-e", stoppedE)
+	require.NoError(t, err)
+	assert.True(t, ok, "the refused notices muted nothing")
+
+	// Without a configured sender nothing is sent or marked.
+	Configure(Deps{Now: func() time.Time { return now }})
+	stored = len(notices())
+	ok, err = NotifyRoot(NoticeLineupReviewPending, "lineup", map[string]any{"Count": 3})
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Len(t, notices(), stored)
 }

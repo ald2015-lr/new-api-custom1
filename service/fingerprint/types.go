@@ -178,6 +178,10 @@ type ProbeResponse struct {
 	FinishReason       string
 	NativeFinishReason string
 	Usage              ProbeUsage
+	// UsageZeroed reports that a response relayed by new-api reported 0/0
+	// usage and NormalizeRelayedUsage cleared it to "not reported": the
+	// upstream reported zeros rather than omitting usage.
+	UsageZeroed bool
 	// Signatures are the opaque reasoning signatures in response order:
 	// Anthropic thinking signatures, Responses reasoning encrypted_content,
 	// OpenRouter reasoning_details signature or data, Gemini thoughtSignature.

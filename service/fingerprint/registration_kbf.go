@@ -643,8 +643,8 @@ func (r *registrationRun) kbfCall(src *referenceSource, group []*kbfCandidate, v
 
 // kbfAnswers parses the answers of one request to the questions of group.
 func (r *registrationRun) kbfAnswers(out callOutcome, group []*kbfCandidate) []probe.ParsedNumber {
-	text, ok := answerText(out)
-	if !ok {
+	text, invalid := AnswerText(out.resp, out.err)
+	if invalid != "" {
 		answers := make([]probe.ParsedNumber, len(group))
 		for i := range answers {
 			answers[i].Reason = kbfNoAnswer

@@ -2408,9 +2408,14 @@ func ListFpBudgetDays(from, to int64) ([]FpBudgetDay, error) {
 
 // fpAdminNoticeSubject maps a subject longer than the column to "sha256:"
 // and its hex SHA-256, so lookups and stored rows use the same key and no
-// two subjects collide.
+// two subjects collide. A subject with an upper-case letter, a space, a
+// control character or a non-ASCII rune takes the same form: MySQL's
+// default collations ignore case, accents and trailing spaces, so such a
+// subject would share its row with another one there.
 func fpAdminNoticeSubject(subject string) string {
-	if len(subject) <= fpAdminNoticeSubjectSize {
+	if len(subject) <= fpAdminNoticeSubjectSize && !strings.ContainsFunc(subject, func(r rune) bool {
+		return r <= ' ' || r > '~' || ('A' <= r && r <= 'Z')
+	}) {
 		return subject
 	}
 	sum := sha256.Sum256([]byte(subject))
