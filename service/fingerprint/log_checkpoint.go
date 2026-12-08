@@ -32,20 +32,19 @@ import (
 	"golang.org/x/mod/sumdb/tlog"
 )
 
-// Root notice kinds of the transparency log; their subject is "log".
+// logNoticeSubject is the subject, and so the dedupe key, of the log's
+// root notices.
+const logNoticeSubject = "log"
+
+// The Problem parameter of a log_key_problem notice.
 const (
-	logNoticeSelfCheckFailed = "log_self_check_failed"
-	logNoticeKeyProblem      = "log_key_problem"
-	logNoticeSubject         = "log"
+	logKeyProblemMissing  = "missing"
+	logKeyProblemMismatch = "mismatch"
+	logKeyProblemNoSigner = "no_signer"
 )
 
-// logRootNotice sends a root notice (kind, subject, params of sizes, ids and
-// codes only) after commit and reports whether it reached a root user.
-// Until the notice service is wired in, it writes a server log line.
-var logRootNotice = func(kind, subject string, params map[string]any) (bool, error) {
-	common.SysError(common.LogText("fingerprint log notice %s about %s", kind, subject))
-	return false, nil
-}
+// logRootNotice is NotifyRoot; tests replace it with a recorder.
+var logRootNotice = NotifyRoot
 
 var errLogSelfCheckFailed = common.NewMessage("The transparency log failed its self-check")
 
@@ -72,14 +71,14 @@ func SignCheckpoint(ctx context.Context) (CheckpointResult, error) {
 	}
 	current, err := LoadLogSigner(false)
 	if err != nil {
-		return CheckpointResult{}, sendLogNotice(logNoticeKeyProblem, "signing_key_unreadable", err)
+		return CheckpointResult{}, sendLogNotice(NoticeLogKeyProblem, map[string]any{"Problem": logKeyProblemMissing}, err)
 	}
 	if current == nil {
-		return CheckpointResult{}, sendLogNotice(logNoticeKeyProblem, "signing_key_missing", ErrLogSignerMissing)
+		return CheckpointResult{}, sendLogNotice(NoticeLogKeyProblem, map[string]any{"Problem": logKeyProblemMissing}, ErrLogSignerMissing)
 	}
 	previous, err := LoadLogSigner(true)
 	if err != nil {
-		return CheckpointResult{}, sendLogNotice(logNoticeKeyProblem, "previous_key_unreadable", err)
+		return CheckpointResult{}, sendLogNotice(NoticeLogKeyProblem, map[string]any{"Problem": logKeyProblemMissing}, err)
 	}
 	db := model.DB.WithContext(ctx)
 	state, err := model.GetFpLogState(db)
@@ -99,22 +98,22 @@ func SignCheckpoint(ctx context.Context) (CheckpointResult, error) {
 		return result, nil
 	}
 	if current.Origin != state.Origin {
-		return CheckpointResult{}, sendLogNotice(logNoticeKeyProblem, "origin_mismatch", errLogOriginMismatch(current.Origin, state.Origin))
+		return CheckpointResult{}, sendLogNotice(NoticeLogKeyProblem, map[string]any{"Problem": logKeyProblemMismatch}, errLogOriginMismatch(current.Origin, state.Origin))
 	}
 
 	reader := LogHashReader(db)
 	root, err := tlog.TreeHash(n, reader)
 	if err != nil || hex.EncodeToString(root[:]) != state.RootHash {
-		return CheckpointResult{}, sendLogNotice(logNoticeSelfCheckFailed, "root_mismatch", errLogSelfCheckFailed)
+		return CheckpointResult{}, sendLogNotice(NoticeLogSelfCheckFailed, map[string]any{"Size": n}, errLogSelfCheckFailed)
 	}
 	if latest != nil {
 		oldRoot, err := parseLogHash(latest.RootHash)
 		if err != nil || latest.TreeSize > n {
-			return CheckpointResult{}, sendLogNotice(logNoticeSelfCheckFailed, "checkpoint_mismatch", errLogSelfCheckFailed)
+			return CheckpointResult{}, sendLogNotice(NoticeLogSelfCheckFailed, map[string]any{"Size": n}, errLogSelfCheckFailed)
 		}
 		proof, err := tlog.ProveTree(n, latest.TreeSize, reader)
 		if err != nil || tlog.CheckTree(proof, n, root, latest.TreeSize, oldRoot) != nil {
-			return CheckpointResult{}, sendLogNotice(logNoticeSelfCheckFailed, "consistency_failed", errLogSelfCheckFailed)
+			return CheckpointResult{}, sendLogNotice(NoticeLogSelfCheckFailed, map[string]any{"Size": n}, errLogSelfCheckFailed)
 		}
 	}
 
@@ -132,7 +131,7 @@ func SignCheckpoint(ctx context.Context) (CheckpointResult, error) {
 		}
 	}
 	if len(signers) == 0 {
-		return CheckpointResult{}, sendLogNotice(logNoticeKeyProblem, "signing_key_not_listed", errLogSignerNotListed)
+		return CheckpointResult{}, sendLogNotice(NoticeLogKeyProblem, map[string]any{"Problem": logKeyProblemNoSigner}, errLogSignerNotListed)
 	}
 	body := fmt.Sprintf("%s\n%d\n%s\n", state.Origin, n, base64.StdEncoding.EncodeToString(root[:]))
 	signed, err := note.Sign(&note.Note{Text: body}, signers...)
@@ -154,10 +153,11 @@ func SignCheckpoint(ctx context.Context) (CheckpointResult, error) {
 
 var errLogSignerNotListed = common.NewMessage("No configured transparency log signing key is listed in the log")
 
-// sendLogNotice sends the root notice kind with the failure code and
-// returns err, the failure to report.
-func sendLogNotice(kind, code string, err error) error {
-	if _, notifyErr := logRootNotice(kind, logNoticeSubject, map[string]any{"code": code}); notifyErr != nil {
+// sendLogNotice sends the root notice kind about the log with params and
+// returns err, the failure to report. SignCheckpoint runs outside any
+// transaction, as NotifyRoot requires.
+func sendLogNotice(kind string, params map[string]any, err error) error {
+	if _, notifyErr := logRootNotice(kind, logNoticeSubject, params); notifyErr != nil {
 		common.SysError(common.LogText("fingerprint log notice %s could not be sent: %s", kind, notifyErr.Error()))
 	}
 	return err

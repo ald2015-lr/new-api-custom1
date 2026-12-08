@@ -27,10 +27,15 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 
+	"golang.org/x/text/cases"
+	"golang.org/x/text/runes"
+	"golang.org/x/text/transform"
+	"golang.org/x/text/unicode/norm"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -289,6 +294,16 @@ var ErrFpAuditTargetBusy = common.NewMessage("Audit target {{id}} has active run
 // group as parameter "group", when the group already has an active audit
 // account.
 var ErrFpAuditAccountGroupTaken = common.NewMessage("An active audit account already exists for group {{group}}")
+
+// ErrFpAuditTargetModelTaken and ErrFpAuditTargetPublicNameTaken hold the
+// keys of the refusals CreateFpAuditTarget and UpdateFpAuditTarget return
+// when another target has the model key (parameter "model") or the public
+// name (parameter "name"), up to case, accents, compatibility forms and
+// trailing spaces; the parameter is the other target's value.
+var (
+	ErrFpAuditTargetModelTaken      = common.NewMessage("An audit target already exists for model {{model}}")
+	ErrFpAuditTargetPublicNameTaken = common.NewMessage("An audit target already uses the public name {{name}}")
+)
 
 // FpMethodVersion is one pre-registered version of the audit method: the
 // thresholds, test names and probe suite that every audit run under it uses.
@@ -737,7 +752,8 @@ func (FpSentinel) TableName() string { return "fp_sentinels" }
 // about (batch:<id>, run:<id>, baseline:<id>, method:<version>,
 // incident:<id>, state:<path>, checkpoint:<size>, entry:<index>,
 // keys:<change>, bundle:<sha256>); the model of a state_change is in
-// ModelKey.
+// ModelKey. ModelKeyHash is fpKeyHash(ModelKey), set on save, and carries
+// the model index, so a model lookup is exact on every database.
 type FpLogEntry struct {
 	Id            int64    `json:"id" gorm:"primaryKey;autoIncrement"`
 	LogIndex      int64    `json:"log_index" gorm:"type:bigint;not null;uniqueIndex:idx_fp_log_entries_log_index;index:idx_fp_log_entries_type,priority:2;index:idx_fp_log_entries_model,priority:2"`
@@ -745,11 +761,17 @@ type FpLogEntry struct {
 	CanonicalJSON LongText `json:"canonical_json" gorm:"column:canonical_json"`
 	LeafHash      string   `json:"leaf_hash" gorm:"type:varchar(64);not null;default:''"`
 	CreatedAt     int64    `json:"created_at" gorm:"type:bigint;not null;default:0"`
-	ModelKey      string   `json:"model_key" gorm:"type:varchar(128);not null;default:'';index:idx_fp_log_entries_model,priority:1"`
+	ModelKey      string   `json:"model_key" gorm:"type:varchar(128);not null;default:''"`
 	Subject       string   `json:"subject" gorm:"type:varchar(128);not null;default:'';index:idx_fp_log_entries_subject"`
+	ModelKeyHash  string   `json:"-" gorm:"type:varchar(64);not null;default:'';index:idx_fp_log_entries_model,priority:1"`
 }
 
 func (FpLogEntry) TableName() string { return "fp_log_entries" }
+
+func (e *FpLogEntry) BeforeSave(*gorm.DB) error {
+	e.ModelKeyHash = fpKeyHash(e.ModelKey)
+	return nil
+}
 
 // FpLogHash stores one hash of the transparency log's Merkle tree, keyed by
 // its tlog storage index.
@@ -824,9 +846,11 @@ type FpAuditAccount struct {
 	TokenId      int    `json:"token_id" gorm:"not null;default:0"`
 	AccountGroup string `json:"account_group" gorm:"column:account_group;type:varchar(64);not null;default:''"`
 	TokenGroup   string `json:"token_group" gorm:"column:token_group;type:varchar(64);not null;default:''"`
-	// ActiveGroup is AccountGroup while active and NULL once retired. NULLs
-	// never collide in a unique index on SQLite, MySQL or PostgreSQL, so it
-	// allows one active account per group.
+	// ActiveGroup is fpKeyHash(AccountGroup) while active and NULL once
+	// retired. NULLs never collide in a unique index on SQLite, MySQL or
+	// PostgreSQL, so it allows one active account per group; the hash keeps
+	// groups that differ only in case, accents or trailing spaces apart on
+	// MySQL too, as they are apart in the gateway.
 	ActiveGroup *string `json:"-" gorm:"column:active_group;type:varchar(64);uniqueIndex:idx_fp_audit_accounts_active_group"`
 	// TokenKeyEnc is the sealed token key; "" once retired.
 	TokenKeyEnc string `json:"-" gorm:"column:token_key_enc;type:text"`
@@ -847,13 +871,15 @@ func (FpAuditAccount) TableName() string { return "fp_audit_accounts" }
 // FpPassiveAlarm is one episode of a passive detector firing for a model,
 // channel and detector. While the detector keeps firing and the row has not
 // expired, the row is refreshed instead of a new one being inserted. Channel
-// ids are never public.
+// ids are never public. ModelKeyHash is fpKeyHash(ModelKey), set on save;
+// the lookups by model use it, so they are exact on every database.
 type FpPassiveAlarm struct {
-	Id        int64  `json:"id" gorm:"primaryKey;autoIncrement"`
-	ModelKey  string `json:"model_key" gorm:"type:varchar(128);not null;default:'';index:idx_fp_passive_alarms_open,priority:1"`
-	ChannelId int    `json:"-" gorm:"not null;default:0;index:idx_fp_passive_alarms_open,priority:2"`
-	Detector  string `json:"detector" gorm:"type:varchar(32);not null;default:'';index:idx_fp_passive_alarms_open,priority:3"`
-	ExpiresAt int64  `json:"expires_at" gorm:"type:bigint;not null;default:0;index:idx_fp_passive_alarms_open,priority:4"`
+	Id           int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	ModelKey     string `json:"model_key" gorm:"type:varchar(128);not null;default:''"`
+	ModelKeyHash string `json:"-" gorm:"type:varchar(64);not null;default:'';index:idx_fp_passive_alarms_open,priority:1"`
+	ChannelId    int    `json:"-" gorm:"not null;default:0;index:idx_fp_passive_alarms_open,priority:2"`
+	Detector     string `json:"detector" gorm:"type:varchar(32);not null;default:'';index:idx_fp_passive_alarms_open,priority:3"`
+	ExpiresAt    int64  `json:"expires_at" gorm:"type:bigint;not null;default:0;index:idx_fp_passive_alarms_open,priority:4"`
 	// Flag is the purity flag the episode raises ('' = none); Action is how
 	// the alarm was handled ('' = not yet).
 	Flag          string  `json:"flag" gorm:"type:varchar(32);not null;default:''"`
@@ -872,6 +898,7 @@ type FpPassiveAlarm struct {
 func (FpPassiveAlarm) TableName() string { return "fp_passive_alarms" }
 
 func (a *FpPassiveAlarm) BeforeSave(*gorm.DB) error {
+	a.ModelKeyHash = fpKeyHash(a.ModelKey)
 	return requireFiniteFpColumns("fp_passive_alarms", fpFloatColumn{"p_value", a.PValue})
 }
 
@@ -903,6 +930,14 @@ type FpAuditTarget struct {
 	// it with ModelKey. Unique, because the passive index maps a public name
 	// to one target.
 	PublicName string `json:"public_name" gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_fp_audit_targets_public"`
+	// ModelKeyFold and PublicNameFold are fpFoldedKeyHash of ModelKey and
+	// PublicName, set on save. Their unique indexes refuse a second target
+	// whose key or name differs only in case, accents, compatibility forms
+	// or trailing spaces on every database: MySQL's default collations
+	// compare such keys equal, so the two targets would share their rows in
+	// the phase-1 tables keyed by model_key there.
+	ModelKeyFold   string `json:"-" gorm:"type:varchar(64);not null;default:'';uniqueIndex:idx_fp_audit_targets_model_fold"`
+	PublicNameFold string `json:"-" gorm:"type:varchar(64);not null;default:'';uniqueIndex:idx_fp_audit_targets_public_fold"`
 	// Family is the vendor family ('' = the baseline vendor); AuditGroup the
 	// audited user group ('' = "default"); AuditProtocol overrides the
 	// baseline protocol ('' = no override); AuditsPerDay overrides the
@@ -917,6 +952,12 @@ type FpAuditTarget struct {
 }
 
 func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
+
+func (t *FpAuditTarget) BeforeSave(*gorm.DB) error {
+	t.ModelKeyFold = fpFoldedKeyHash(t.ModelKey)
+	t.PublicNameFold = fpFoldedKeyHash(t.PublicName)
+	return nil
+}
 
 // FpRunRequest is one request (one call) of a run: its due time, state and
 // charge. Planned rows (ParentSeq 0, Seq from 1) are the plan; a compound
@@ -1046,6 +1087,34 @@ func truncateFpColumn(value string, size int) string {
 		return value
 	}
 	return string([]rune(value)[:size])
+}
+
+// fpKeyHash returns the hex SHA-256 of a case-sensitive key such as a model
+// key or a group, or "" for "". A lookup on the hash is exact on every
+// database; on the key itself, MySQL's default collations would also match
+// keys that differ only in case, accents or trailing spaces.
+func fpKeyHash(key string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+// fpFoldedKeyHash is fpKeyHash of key folded about as MySQL's default
+// collations compare it: compatibility forms (full-width letters,
+// ligatures) decomposed, accents and format characters such as zero-width
+// spaces removed, the case folded and trailing spaces cut.
+func fpFoldedKeyHash(key string) string {
+	// A transform chain keeps state, so each call builds its own.
+	folder := transform.Chain(norm.NFKD, runes.Remove(runes.Predicate(func(r rune) bool {
+		return unicode.In(r, unicode.Mn, unicode.Cf)
+	})), cases.Fold(), norm.NFC)
+	folded, _, err := transform.String(folder, key)
+	if err != nil {
+		folded = strings.ToLower(key)
+	}
+	return fpKeyHash(strings.TrimRight(folded, " "))
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,10 +1749,10 @@ func UpdateFpBaselineVerifiedTx(tx *gorm.DB, id, verifiedAt, driftRunID int64) e
 // ---------------------------------------------------------------------------
 
 // CreateFpAuditTarget inserts t, filling an empty PublicName with ModelKey
-// and setting the timestamps. A second target of the same model or public
-// name fails on the unique index with the driver's error; check with
-// GetFpAuditTargetByModel and GetFpAuditTargetByPublicName first for a clear
-// message.
+// and setting the timestamps. When another target has the model key or the
+// public name up to case, accents, compatibility forms and trailing spaces,
+// the refusal is a *common.Message with the key of
+// ErrFpAuditTargetModelTaken or ErrFpAuditTargetPublicNameTaken.
 func CreateFpAuditTarget(t *FpAuditTarget) error {
 	if t.ModelKey == "" {
 		return errors.New("fp_audit_targets.model_key is required")
@@ -1691,47 +1760,121 @@ func CreateFpAuditTarget(t *FpAuditTarget) error {
 	if t.PublicName == "" {
 		t.PublicName = t.ModelKey
 	}
+	if err := fpAuditTargetTaken(DB, 0, t.ModelKey, t.PublicName); err != nil {
+		return err
+	}
 	now := common.GetTimestamp()
 	if t.CreatedAt == 0 {
 		t.CreatedAt = now
 	}
 	t.UpdatedAt = now
-	return DB.Create(t).Error
+	err := DB.Create(t).Error
+	if err != nil {
+		// A concurrent create that passed the check fails on a unique index.
+		return fpAuditTargetSaveError(0, t.ModelKey, t.PublicName, err)
+	}
+	return nil
 }
 
 // UpdateFpAuditTarget writes the given columns (zero values included) and
 // updated_at. An empty public_name is replaced by the target's model key. It
-// returns gorm.ErrRecordNotFound when id does not exist.
+// returns gorm.ErrRecordNotFound when id does not exist, and the refusals of
+// CreateFpAuditTarget when another target has the new model key or public
+// name.
 func UpdateFpAuditTarget(id int64, fields map[string]any) error {
 	if err := checkFpUpdateFields("fp_audit_targets", fields); err != nil {
 		return err
 	}
-	updates := make(map[string]any, len(fields)+1)
-	maps.Copy(updates, fields)
-	if modelKey, ok := updates["model_key"]; ok && modelKey == "" {
-		return errors.New("fp_audit_targets.model_key is required")
-	}
-	if name, ok := updates["public_name"]; ok && name == "" {
-		if modelKey, ok := updates["model_key"]; ok {
-			updates["public_name"] = modelKey
-		} else {
-			updates["public_name"] = gorm.Expr("model_key")
+	for _, column := range []string{"model_key_fold", "public_name_fold"} {
+		if _, ok := fields[column]; ok {
+			return fmt.Errorf("fp_audit_targets.%s is derived from its key", column)
 		}
 	}
-	updates["updated_at"] = common.GetTimestamp()
-	result := DB.Model(&FpAuditTarget{}).Where("id = ?", id).Updates(updates)
-	if result.Error != nil || result.RowsAffected > 0 {
-		return result.Error
+	updates := make(map[string]any, len(fields)+3)
+	maps.Copy(updates, fields)
+	// The keys the update gives the row; "" for one it leaves alone.
+	var modelKey, publicName string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var target FpAuditTarget
+		if err := lockForUpdate(tx).First(&target, "id = ?", id).Error; err != nil {
+			return err
+		}
+		if value, ok := updates["model_key"]; ok {
+			key, _ := value.(string)
+			if key == "" {
+				return errors.New("fp_audit_targets.model_key is required")
+			}
+			modelKey, target.ModelKey = key, key
+			updates["model_key_fold"] = fpFoldedKeyHash(key)
+		}
+		if value, ok := updates["public_name"]; ok {
+			name, isText := value.(string)
+			if !isText {
+				return errors.New("fp_audit_targets.public_name must be a text")
+			}
+			if name == "" {
+				name = target.ModelKey
+			}
+			publicName = name
+			updates["public_name"] = name
+			updates["public_name_fold"] = fpFoldedKeyHash(name)
+		}
+		if err := fpAuditTargetTaken(tx, id, modelKey, publicName); err != nil {
+			return err
+		}
+		updates["updated_at"] = common.GetTimestamp()
+		return tx.Model(&FpAuditTarget{}).Where("id = ?", id).Updates(updates).Error
+	})
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return fpAuditTargetSaveError(id, modelKey, publicName, err)
 	}
-	// MySQL counts only changed rows, so 0 can also mean "no change".
-	var count int64
-	if err := DB.Model(&FpAuditTarget{}).Where("id = ?", id).Count(&count).Error; err != nil {
-		return err
-	}
-	if count == 0 {
-		return gorm.ErrRecordNotFound
+	return err
+}
+
+// fpAuditTargetTaken returns the refusal for a target other than exceptID
+// (0 for none) that has modelKey or publicName ("" to skip one) up to
+// case, accents, compatibility forms and trailing spaces, and nil when
+// there is none. It also matches on the key itself, which MySQL compares
+// under its collation, so a key that the fold misses but the collation
+// joins is refused with the same message.
+func fpAuditTargetTaken(tx *gorm.DB, exceptID int64, modelKey, publicName string) error {
+	for _, check := range []struct {
+		column, value, param string
+		refusal              *common.Message
+	}{
+		{"model_key", modelKey, "model", ErrFpAuditTargetModelTaken},
+		{"public_name", publicName, "name", ErrFpAuditTargetPublicNameTaken},
+	} {
+		if check.value == "" {
+			continue
+		}
+		var taken []string
+		if err := tx.Model(&FpAuditTarget{}).
+			Where("id <> ? AND ("+check.column+"_fold = ? OR "+check.column+" = ?)",
+				exceptID, fpFoldedKeyHash(check.value), check.value).
+			Limit(1).Pluck(check.column, &taken).Error; err != nil {
+			return err
+		}
+		if len(taken) > 0 {
+			return common.NewMessage(check.refusal.Key, map[string]any{check.param: taken[0]})
+		}
 	}
 	return nil
+}
+
+// fpAuditTargetSaveError turns a failed save of target id (0 for a create)
+// into the refusal of fpAuditTargetTaken when, after the rollback, another
+// target holds the model key or public name; otherwise it returns err.
+func fpAuditTargetSaveError(id int64, modelKey, publicName string, err error) error {
+	var message *common.Message
+	if errors.As(err, &message) {
+		return err
+	}
+	var refusal *common.Message
+	if errors.As(fpAuditTargetTaken(DB, id, modelKey, publicName), &refusal) {
+		return refusal
+	}
+	return err
 }
 
 // GetFpAuditTarget returns gorm.ErrRecordNotFound when id does not exist.
@@ -1743,15 +1886,24 @@ func GetFpAuditTarget(id int64) (*FpAuditTarget, error) {
 	return &target, nil
 }
 
-// GetFpAuditTargetByModel returns the target of modelKey, or (nil, nil).
+// GetFpAuditTargetByModel returns the target of exactly modelKey, or
+// (nil, nil).
 func GetFpAuditTargetByModel(modelKey string) (*FpAuditTarget, error) {
-	return findFpAuditTarget("model_key = ?", modelKey)
+	target, err := findFpAuditTarget("model_key_fold = ?", fpFoldedKeyHash(modelKey))
+	if err != nil || target == nil || target.ModelKey != modelKey {
+		return nil, err
+	}
+	return target, nil
 }
 
-// GetFpAuditTargetByPublicName returns the target sent under name, or
-// (nil, nil).
+// GetFpAuditTargetByPublicName returns the target sent under exactly name,
+// or (nil, nil).
 func GetFpAuditTargetByPublicName(name string) (*FpAuditTarget, error) {
-	return findFpAuditTarget("public_name = ?", name)
+	target, err := findFpAuditTarget("public_name_fold = ?", fpFoldedKeyHash(name))
+	if err != nil || target == nil || target.PublicName != name {
+		return nil, err
+	}
+	return target, nil
 }
 
 func findFpAuditTarget(condition string, value string) (*FpAuditTarget, error) {
@@ -2552,11 +2704,11 @@ func createFpAuditAccountTx(tx *gorm.DB, user *User, token *Token, acc *FpAuditA
 	if err := tx.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Scan(&authVersion).Error; err != nil {
 		return err
 	}
-	group := acc.AccountGroup
+	activeGroup := fpKeyHash(acc.AccountGroup)
 	acc.Id = 0
 	acc.UserId = user.Id
 	acc.TokenId = token.Id
-	acc.ActiveGroup = &group
+	acc.ActiveGroup = &activeGroup
 	acc.Status = FpAuditAccountStatusActive
 	acc.CreatedAt = now
 	acc.RetiredAt = 0
@@ -2588,7 +2740,7 @@ func retireFpAuditAccountTx(tx *gorm.DB, id, now int64) (*FpAuditAccount, error)
 // exceptID (0 for none) holds group.
 func fpAuditAccountGroupTaken(tx *gorm.DB, group string, exceptID int64) (bool, error) {
 	var ids []int64
-	if err := tx.Model(&FpAuditAccount{}).Where("active_group = ? AND id <> ?", group, exceptID).
+	if err := tx.Model(&FpAuditAccount{}).Where("active_group = ? AND id <> ?", fpKeyHash(group), exceptID).
 		Limit(1).Pluck("id", &ids).Error; err != nil {
 		return false, err
 	}
@@ -2640,7 +2792,7 @@ func ListFpAuditAccounts() ([]FpAuditAccount, error) {
 // (nil, nil).
 func GetActiveFpAuditAccount(group string) (*FpAuditAccount, error) {
 	var accounts []FpAuditAccount
-	if err := DB.Where("active_group = ?", group).Limit(1).Find(&accounts).Error; err != nil {
+	if err := DB.Where("active_group = ?", fpKeyHash(group)).Limit(1).Find(&accounts).Error; err != nil {
 		return nil, err
 	}
 	if len(accounts) == 0 {
@@ -2706,7 +2858,8 @@ func MergeFpPassiveStat(key FpPassiveStatKey, apply func(row *FpPassiveStat) err
 	})
 }
 
-// FpPassiveAlarmFilter selects alarms; empty fields match everything.
+// FpPassiveAlarmFilter selects alarms; empty fields match everything, and
+// the model key matches exactly.
 type FpPassiveAlarmFilter struct {
 	ModelKey string
 	Detector string
@@ -2726,8 +2879,8 @@ type FpPassiveFlag struct {
 // channel and detector, or (nil, nil).
 func OpenFpPassiveAlarm(modelKey string, channelID int, detector string, now int64) (*FpPassiveAlarm, error) {
 	var alarms []FpPassiveAlarm
-	if err := DB.Where("model_key = ? AND channel_id = ? AND detector = ? AND expires_at > ?",
-		modelKey, channelID, detector, now).Order("id DESC").Limit(1).Find(&alarms).Error; err != nil {
+	if err := DB.Where("model_key_hash = ? AND channel_id = ? AND detector = ? AND expires_at > ?",
+		fpKeyHash(modelKey), channelID, detector, now).Order("id DESC").Limit(1).Find(&alarms).Error; err != nil {
 		return nil, err
 	}
 	if len(alarms) == 0 {
@@ -2750,13 +2903,19 @@ func CreateFpPassiveAlarm(a *FpPassiveAlarm) error {
 }
 
 // RefreshFpPassiveAlarm writes the given columns of an open episode
-// (last_seen_at, expires_at, statistic, p_value, ...).
+// (last_seen_at, expires_at, statistic, p_value, ...); the model of an
+// episode does not change.
 func RefreshFpPassiveAlarm(id int64, fields map[string]any) error {
 	if len(fields) == 0 {
 		return nil
 	}
 	if err := checkFpUpdateFields("fp_passive_alarms", fields); err != nil {
 		return err
+	}
+	for _, column := range []string{"model_key", "model_key_hash"} {
+		if _, ok := fields[column]; ok {
+			return fmt.Errorf("fp_passive_alarms.%s cannot be updated", column)
+		}
 	}
 	return DB.Model(&FpPassiveAlarm{}).Where("id = ?", id).Updates(fields).Error
 }
@@ -2772,7 +2931,7 @@ func SetFpPassiveAlarmAction(id int64, action string, confirmRunID int64) error 
 func ListFpPassiveAlarms(filter FpPassiveAlarmFilter, start, num int) ([]FpPassiveAlarm, int64, error) {
 	query := DB.Model(&FpPassiveAlarm{})
 	if filter.ModelKey != "" {
-		query = query.Where("model_key = ?", filter.ModelKey)
+		query = query.Where("model_key_hash = ?", fpKeyHash(filter.ModelKey))
 	}
 	if filter.Detector != "" {
 		query = query.Where("detector = ?", filter.Detector)
@@ -2802,7 +2961,7 @@ func ListActiveFpPassiveFlags(modelKey string, now int64) ([]FpPassiveFlag, erro
 	}
 	if err := DB.Model(&FpPassiveAlarm{}).
 		Select("flag, MIN(created_at) AS since").
-		Where("model_key = ? AND flag <> ? AND expires_at > ?", modelKey, "", now).
+		Where("model_key_hash = ? AND flag <> ? AND expires_at > ?", fpKeyHash(modelKey), "", now).
 		Group("flag").Order("flag").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -2827,7 +2986,7 @@ func CountFpPassiveConfirmsSince(since int64) (int64, error) {
 // joined a confirm audit, or (nil, nil).
 func LastFpPassiveConfirm(modelKey string) (*FpPassiveAlarm, error) {
 	var alarms []FpPassiveAlarm
-	if err := DB.Where("model_key = ? AND action IN ?", modelKey,
+	if err := DB.Where("model_key_hash = ? AND action IN ?", fpKeyHash(modelKey),
 		[]string{FpPassiveActionConfirmEnqueued, FpPassiveActionConfirmJoined}).
 		Order("created_at DESC, id DESC").Limit(1).Find(&alarms).Error; err != nil {
 		return nil, err
@@ -2887,16 +3046,22 @@ func GetActiveFpTokenFraming(referenceID int64) (*FpTokenFraming, error) {
 	return &framings[0], nil
 }
 
-// ListFpTokenFramings returns the framings of modelKey (an empty key for
-// every model), newest first.
+// ListFpTokenFramings returns the framings of exactly modelKey (an empty
+// key for every model), newest first.
 func ListFpTokenFramings(modelKey string) ([]FpTokenFraming, error) {
 	query := DB.Model(&FpTokenFraming{})
 	if modelKey != "" {
 		query = query.Where("model_key = ?", modelKey)
 	}
 	framings := []FpTokenFraming{}
-	err := query.Order("id DESC").Find(&framings).Error
-	return framings, err
+	if err := query.Order("id DESC").Find(&framings).Error; err != nil {
+		return nil, err
+	}
+	// MySQL's default collations also match keys that differ only in case,
+	// accents or trailing spaces.
+	return slices.DeleteFunc(framings, func(f FpTokenFraming) bool {
+		return modelKey != "" && f.ModelKey != modelKey
+	}), nil
 }
 
 // paginateFp applies an offset and a limit when num is positive.

@@ -21,6 +21,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -218,7 +219,7 @@ func GetFpLogEntry(index int64) (*FpLogEntry, error) {
 }
 
 // FpLogEntryFilter selects log entries with log_index in [From, To) (To <= 0
-// for no upper bound); empty strings match every value.
+// for no upper bound); empty strings match every value, others exactly.
 type FpLogEntryFilter struct {
 	From     int64
 	To       int64
@@ -245,6 +246,7 @@ func ListFpLogEntriesTx(tx *gorm.DB, f FpLogEntryFilter, limit int, maxBytes int
 	if err := query.Order("log_index").Find(&entries).Error; err != nil {
 		return nil, err
 	}
+	entries = f.exact(entries)
 	if maxBytes <= 0 {
 		return entries, nil
 	}
@@ -270,6 +272,7 @@ func GetLatestFpLogEntry(tx *gorm.DB, f FpLogEntryFilter, maxCreatedAt int64) (*
 	if err := query.Order("log_index DESC").Limit(1).Find(&entries).Error; err != nil {
 		return nil, err
 	}
+	entries = f.exact(entries)
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -288,9 +291,22 @@ func (f FpLogEntryFilter) where(tx *gorm.DB) *gorm.DB {
 		query = query.Where("subject = ?", f.Subject)
 	}
 	if f.ModelKey != "" {
-		query = query.Where("model_key = ?", f.ModelKey)
+		query = query.Where("model_key_hash = ?", fpKeyHash(f.ModelKey))
 	}
 	return query
+}
+
+// exact drops the entries whose subject equals f.Subject only under the
+// collation: MySQL's default collations ignore case, accents and trailing
+// spaces. The log writes lower-case ASCII subjects (run:<id>, ...), no two
+// of which are equal under them, so only a subject asked in another form
+// gets such entries, and then no entry matches exactly: a limit never cuts
+// an exact match away.
+func (f FpLogEntryFilter) exact(entries []FpLogEntry) []FpLogEntry {
+	if f.Subject == "" {
+		return entries
+	}
+	return slices.DeleteFunc(entries, func(e FpLogEntry) bool { return e.Subject != f.Subject })
 }
 
 // ---------------------------------------------------------------------------

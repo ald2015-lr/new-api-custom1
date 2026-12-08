@@ -4875,7 +4875,7 @@ var fpPhase2AddedColumns = map[string][]string{
 	"fp_model_status": {"reason", "baseline_id", "audit_target_id", "method_version", "review_since",
 		"e_alarm_run_id", "l1_flag_at", "confirm_attempts", "state_log_index", "notes"},
 	"fp_incidents":   {"recovered_at"},
-	"fp_log_entries": {"model_key", "subject"},
+	"fp_log_entries": {"model_key", "subject", "model_key_hash"},
 	"fp_anchors": {"target", "digest", "request_body", "external_id", "external_index", "attempts",
 		"next_attempt_at", "last_error", "alerted_at", "updated_at"},
 }
@@ -4981,7 +4981,7 @@ func fpSchemaSnapshot(t *testing.T, db *gorm.DB) map[string][]string {
 }
 
 // TestPhase2SchemaIsAdditiveAndIdempotent upgrades a phase-1 schema holding
-// rows: the migration only creates the 8 new tables, adds the 67 new columns
+// rows: the migration only creates the 8 new tables, adds the 68 new columns
 // and creates the 6 new indexes; a second migration changes nothing; the
 // upgraded schema equals a fresh one; old rows read the phase-1 meaning of
 // every new column; no column has a reserved name; and the new float
@@ -5043,7 +5043,7 @@ func TestPhase2SchemaIsAdditiveAndIdempotent(t *testing.T) {
 			wantColumns = append(wantColumns, table+"."+column)
 		}
 	}
-	require.Len(t, wantColumns, 67)
+	require.Len(t, wantColumns, 68)
 	assert.ElementsMatch(t, wantColumns, addedColumns, "added columns")
 	assert.ElementsMatch(t, fpPhase2NewTables, createdTables, "created tables")
 	assert.ElementsMatch(t, fpPhase2AddedIndexes, oldTableIndexes, "indexes created on phase-1 tables")
@@ -5089,6 +5089,7 @@ func TestPhase2SchemaIsAdditiveAndIdempotent(t *testing.T) {
 	require.NoError(t, upgraded.First(&entry).Error)
 	assert.Equal(t, "", entry.Subject)
 	assert.Equal(t, "", entry.ModelKey)
+	assert.Equal(t, "", entry.ModelKeyHash, "an entry without a model has no model hash")
 	var stat model.FpPassiveStat
 	require.NoError(t, upgraded.First(&stat).Error)
 	assert.Equal(t, int64(5), stat.N)
@@ -5517,8 +5518,9 @@ func TestRunRequestClaim(t *testing.T) {
 
 // TestPhase2ModelQueries runs the phase-2 model functions whose SQL differs
 // most between databases: the run, request, status, incident, budget,
-// notice, passive, framing, audit target and audit account functions, and
-// the transparency log and batch lifecycle queries.
+// notice, passive, framing, audit target and audit account functions, the
+// transparency log and batch lifecycle queries, and keys that MySQL's
+// default collations compare as equal.
 func TestPhase2ModelQueries(t *testing.T) {
 	useTestDatabase(t)
 	now := int64(1_800_000_000)
@@ -5527,7 +5529,9 @@ func TestPhase2ModelQueries(t *testing.T) {
 		target := model.FpAuditTarget{ModelKey: "model-a", Enabled: true}
 		require.NoError(t, model.CreateFpAuditTarget(&target))
 		assert.Equal(t, "model-a", target.PublicName)
-		require.Error(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-b", PublicName: "model-a"}), "public names are unique")
+		key, params := fpMessageKey(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-b", PublicName: "model-a"}))
+		assert.Equal(t, model.ErrFpAuditTargetPublicNameTaken.Key, key, "public names are unique")
+		assert.Equal(t, map[string]any{"name": "model-a"}, params)
 		require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-b", PublicName: "public-b"}))
 		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"public_name": "", "family": "vendor"}))
 		got, err := model.GetFpAuditTarget(target.Id)
@@ -5551,7 +5555,7 @@ func TestPhase2ModelQueries(t *testing.T) {
 
 		run := model.FpRun{Kind: model.FpRunKindE2E, ModelKey: "model-a", AuditTargetId: target.Id}
 		require.NoError(t, model.CreateFpRun(&run))
-		key, params := fpMessageKey(t, model.DeleteFpAuditTarget(target.Id))
+		key, params = fpMessageKey(t, model.DeleteFpAuditTarget(target.Id))
 		assert.Equal(t, model.ErrFpAuditTargetBusy.Key, key)
 		assert.Equal(t, target.Id, params["id"])
 		cancelled, err := model.CancelFpRun(run.Id, "cancelled")
@@ -6090,6 +6094,141 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.Len(t, drafts, 1)
 		assert.Equal(t, "b-draft", drafts[0].BatchId)
 	})
+
+	// MySQL's default collations compare keys that differ only in case,
+	// accents, compatibility forms or trailing spaces as equal. A second
+	// audit target with such a model key or public name is refused on
+	// every database (the targets would share their rows in the phase-1
+	// tables keyed by model_key on MySQL); every other lookup by a model key
+	// or a group is exact on every database.
+	t.Run("keys that differ only in case or accents", func(t *testing.T) {
+		target := model.FpAuditTarget{ModelKey: "Vendor/Model-C", PublicName: "Model-C"}
+		require.NoError(t, model.CreateFpAuditTarget(&target))
+		modelTaken := map[string]any{"model": "Vendor/Model-C"}
+		nameTaken := map[string]any{"name": "Model-C"}
+		for _, c := range []struct {
+			modelKey, publicName, key string
+			params                    map[string]any
+		}{
+			{"vendor/model-c", "other", model.ErrFpAuditTargetModelTaken.Key, modelTaken},
+			{"Vendor/Mödel-C", "other", model.ErrFpAuditTargetModelTaken.Key, modelTaken},
+			{"Vendor/Model-C ", "other", model.ErrFpAuditTargetModelTaken.Key, modelTaken},
+			{"Ｖendor/Model-C", "other", model.ErrFpAuditTargetModelTaken.Key, modelTaken},
+			{"Vendor/Model-C\u200b", "other", model.ErrFpAuditTargetModelTaken.Key, modelTaken},
+			{"vendor/other", "MODEL-C", model.ErrFpAuditTargetPublicNameTaken.Key, nameTaken},
+			{"vendor/other", "Modèl-C ", model.ErrFpAuditTargetPublicNameTaken.Key, nameTaken},
+			{"model-c", "", model.ErrFpAuditTargetPublicNameTaken.Key, nameTaken},
+		} {
+			key, params := fpMessageKey(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: c.modelKey, PublicName: c.publicName}))
+			assert.Equal(t, [2]any{c.key, c.params}, [2]any{key, params}, "%q / %q", c.modelKey, c.publicName)
+		}
+		other := model.FpAuditTarget{ModelKey: "Vendor/Model_C", PublicName: "Model_C"}
+		require.NoError(t, model.CreateFpAuditTarget(&other), "another punctuation is another key")
+		key, params := fpMessageKey(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"model_key": "VENDOR/MODEL-C"}))
+		assert.Equal(t, [2]any{model.ErrFpAuditTargetModelTaken.Key, modelTaken}, [2]any{key, params})
+		key, params = fpMessageKey(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"public_name": "model-c"}))
+		assert.Equal(t, [2]any{model.ErrFpAuditTargetPublicNameTaken.Key, nameTaken}, [2]any{key, params})
+		require.Error(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"public_name_fold": "x"}))
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"public_name": "MODEL-C"}),
+			"a target may change the case of its own name")
+		for _, c := range []struct {
+			modelKey, publicName string
+			found                bool
+		}{
+			{"Vendor/Model-C", "MODEL-C", true},
+			{"vendor/model-c", "Model-C", false},
+			{"Vendor/Model-C ", "MODEL-C ", false},
+		} {
+			byModel, err := model.GetFpAuditTargetByModel(c.modelKey)
+			require.NoError(t, err)
+			byName, err := model.GetFpAuditTargetByPublicName(c.publicName)
+			require.NoError(t, err)
+			assert.Equal(t, [2]bool{c.found, c.found}, [2]bool{byModel != nil, byName != nil}, "%q / %q", c.modelKey, c.publicName)
+		}
+
+		// One active audit account per group, and VIP is not vip.
+		accounts := map[string]int64{}
+		for i, group := range []string{"VIP", "vip", "vip "} {
+			name := fmt.Sprintf("fpcase%d", i)
+			user := &model.User{Username: name, DisplayName: name, Group: group, Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+			token := &model.Token{Name: name, Key: strings.Repeat(string(rune('e'+i)), 48), Status: common.TokenStatusEnabled, Group: group}
+			account := &model.FpAuditAccount{AccountGroup: group, TokenGroup: group, TokenKeyEnc: "sealed"}
+			require.NoError(t, model.CreateFpAuditAccount(user, token, account), group)
+			accounts[group] = account.Id
+		}
+		for _, group := range []string{"VIP", "vip", "vip ", "Vip"} {
+			active, err := model.GetActiveFpAuditAccount(group)
+			require.NoError(t, err)
+			var id int64
+			if active != nil {
+				id = active.Id
+			}
+			assert.Equal(t, accounts[group], id, "%q", group)
+		}
+
+		// Passive alarms, framings and log entries of Model-C, model-c and
+		// "model-c " are kept apart.
+		for _, alarm := range []model.FpPassiveAlarm{
+			{ModelKey: "Model-C", ChannelId: 7, Detector: "latency", Flag: "latency_unstable", ExpiresAt: now + 100, CreatedAt: now - 50,
+				Action: model.FpPassiveActionConfirmEnqueued},
+			{ModelKey: "model-c ", ChannelId: 7, Detector: "latency", Flag: "prompt_cache_absent", ExpiresAt: now + 100, CreatedAt: now - 45},
+			{ModelKey: "model-c", ChannelId: 7, Detector: "latency", Flag: "usage_missing", ExpiresAt: now + 100, CreatedAt: now - 40},
+		} {
+			require.NoError(t, model.CreateFpPassiveAlarm(&alarm))
+		}
+		open, err := model.OpenFpPassiveAlarm("Model-C", 7, "latency", now)
+		require.NoError(t, err)
+		require.NotNil(t, open)
+		assert.Equal(t, "Model-C", open.ModelKey)
+		require.Error(t, model.RefreshFpPassiveAlarm(open.Id, map[string]any{"model_key": "model-c"}))
+		flags, err := model.ListActiveFpPassiveFlags("model-c", now)
+		require.NoError(t, err)
+		assert.Equal(t, []model.FpPassiveFlag{{Name: "usage_missing", Since: now - 40}}, flags)
+		last, err := model.LastFpPassiveConfirm("model-c")
+		require.NoError(t, err)
+		assert.Nil(t, last)
+		alarms, total, err := model.ListFpPassiveAlarms(model.FpPassiveAlarmFilter{ModelKey: "model-c "}, 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), total)
+		require.Len(t, alarms, 1)
+		assert.Equal(t, "prompt_cache_absent", alarms[0].Flag)
+
+		for i, modelKey := range []string{"Model-C", "model-c"} {
+			require.NoError(t, model.ActivateFpTokenFraming(&model.FpTokenFraming{ReferenceId: int64(41 + i), ModelKey: modelKey, Method: "chat_measured"}))
+		}
+		framings, err := model.ListFpTokenFramings("model-c")
+		require.NoError(t, err)
+		require.Len(t, framings, 1)
+		assert.Equal(t, int64(42), framings[0].ReferenceId)
+
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			for i, modelKey := range []string{"Model-C", "model-c", ""} {
+				if err := model.InsertFpLogEntry(tx, &model.FpLogEntry{LogIndex: int64(100 + i), Type: "audit",
+					ModelKey: modelKey, Subject: fmt.Sprintf("run:%d", 100+i)}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		var indexes []int64
+		for _, filter := range []model.FpLogEntryFilter{
+			{From: 100, ModelKey: "model-c"}, {From: 100, ModelKey: "MODEL-C"}, {From: 100, Subject: "RUN:100"}, {From: 100, Subject: "run:100 "},
+		} {
+			entries, err := model.ListFpLogEntries(filter, 0, 0)
+			require.NoError(t, err)
+			for _, entry := range entries {
+				indexes = append(indexes, entry.LogIndex)
+			}
+		}
+		assert.Equal(t, []int64{101}, indexes)
+		latest, err := model.GetLatestFpLogEntry(model.DB, model.FpLogEntryFilter{Subject: "RUN:101"}, 0)
+		require.NoError(t, err)
+		assert.Nil(t, latest)
+		latest, err = model.GetLatestFpLogEntry(model.DB, model.FpLogEntryFilter{ModelKey: "Model-C"}, 0)
+		require.NoError(t, err)
+		require.NotNil(t, latest)
+		assert.Equal(t, int64(100), latest.LogIndex)
+	})
 }
 
 // TestAuditLayerModes checks the end-to-end layer modes of the method. Each
@@ -6286,7 +6425,7 @@ type logTestFixture struct {
 	anchor  string
 	now     atomic.Int64
 	mu      sync.Mutex
-	notices []string // kind/subject/code
+	notices []string // kind/subject/params
 }
 
 // useTestLog installs a logTestFixture over the current dependencies, all
@@ -6307,11 +6446,19 @@ func useTestLog(t *testing.T) *logTestFixture {
 		d = *previousDeps
 	}
 	d.Now = func() time.Time { return time.Unix(f.now.Load(), 0) }
+	d.NotifyRoot = nil
 	Configure(d)
 	logRootNotice = func(kind, subject string, params map[string]any) (bool, error) {
+		// Deps.NotifyRoot is nil, so NotifyRoot only checks the kind, the
+		// subject and the params against the notice table.
+		_, err := NotifyRoot(kind, subject, params)
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.notices = append(f.notices, fmt.Sprintf("%s/%s/%v", kind, subject, params["code"]))
+		if err != nil {
+			f.notices = append(f.notices, "invalid: "+err.Error())
+			return false, err
+		}
+		f.notices = append(f.notices, fmt.Sprintf("%s/%s/%v", kind, subject, params))
 		return true, nil
 	}
 	t.Cleanup(func() {
@@ -7344,10 +7491,12 @@ func TestLogGenesisBackfill(t *testing.T) {
 
 // TestCheckpointSigning checks the checkpoints and the key handling: the
 // exact C2SP signed note, no new row for an unchanged tree, the self-check
-// and key refusals with their root notices, key files (a readable file is
-// reported once and still used, a sealed file opens only with its data
-// key), the dual-signed key rotation, the anchor key change, the public
-// key ranges, that no key material reaches the server log, and keygen.
+// and key refusals with their root notices (through NotifyRoot: the
+// fp_admin_notices row and one notice of a kind a day), key files (a
+// readable file is reported once and still used, a sealed file opens only
+// with its data key), the dual-signed key rotation, the anchor key change,
+// the public key ranges, that no key material reaches the server log, and
+// keygen.
 func TestCheckpointSigning(t *testing.T) {
 	useTestDatabase(t)
 	f := useTestLog(t)
@@ -7413,22 +7562,23 @@ func TestCheckpointSigning(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.FpLogHash{}).Where("storage_index = ?", top.StorageIndex).Update("hash", strings.Repeat("00", 32)).Error)
 	_, err = SignCheckpoint(ctx)
 	require.ErrorIs(t, err, errLogSelfCheckFailed)
-	assert.Equal(t, []string{"log_self_check_failed/log/root_mismatch"}, f.takeNotices())
+	assert.Equal(t, []string{"log_self_check_failed/log/map[Size:4]"}, f.takeNotices())
 	_, err = GetLogCheckpointBySize(4)
 	key, _ := fpMessageKey(t, err)
 	assert.Equal(t, "Checkpoint {{size}} was not found", key)
 	require.NoError(t, model.DB.Model(&model.FpLogHash{}).Where("storage_index = ?", top.StorageIndex).Update("hash", top.Hash).Error)
 
 	// Key problems refuse with fixed sentences and tell the root.
+	otherOrigin := newLogTestKey(t, 9, "other.example.test/fingerprint-log")
 	for _, c := range []struct {
 		name, value, file, notice, key string
 	}{
-		{"key of another origin", newLogTestKey(t, 9, "other.example.test/fingerprint-log").skey, "", "origin_mismatch",
+		{"key of another origin", otherOrigin.skey, "", "mismatch",
 			"The transparency log signing key belongs to {{name}}, but the log origin is {{origin}}"},
-		{"malformed key", "PRIVATE+KEY+" + logTestOrigin + "+00000000+bm90LWEta2V5", "", "signing_key_unreadable", "The transparency log signing key is malformed"},
-		{"value and file", f.key.skey, "/nonexistent/key", "signing_key_unreadable", "Set either {{name}} or {{name}}_FILE, not both"},
-		{"unreadable file", "", filepath.Join(t.TempDir(), "absent.key"), "signing_key_unreadable", "The key file named by {{name}} cannot be read"},
-		{"no key", "", "", "signing_key_missing", "The transparency log signing key is not configured"},
+		{"malformed key", "PRIVATE+KEY+" + logTestOrigin + "+00000000+bm90LWEta2V5", "", "missing", "The transparency log signing key is malformed"},
+		{"value and file", f.key.skey, "/nonexistent/key", "missing", "Set either {{name}} or {{name}}_FILE, not both"},
+		{"unreadable file", "", filepath.Join(t.TempDir(), "absent.key"), "missing", "The key file named by {{name}} cannot be read"},
+		{"no key", "", "", "missing", "The transparency log signing key is not configured"},
 	} {
 		t.Setenv(EnvLogSigningKey, c.value)
 		t.Setenv(EnvLogSigningKeyFile, c.file)
@@ -7437,9 +7587,68 @@ func TestCheckpointSigning(t *testing.T) {
 		assert.Equal(t, c.key, key, c.name)
 		assert.NotContains(t, err.Error(), "bm90LWEta2V5", c.name)
 		assert.NotContains(t, err.Error(), "absent.key", c.name)
-		assert.Equal(t, []string{"log_key_problem/log/" + c.notice}, f.takeNotices(), c.name)
+		assert.Equal(t, []string{"log_key_problem/log/map[Problem:" + c.notice + "]"}, f.takeNotices(), c.name)
 	}
 	t.Setenv(EnvLogSigningKeyFile, "")
+
+	// Through the real notice path a refusal reaches root once a day per
+	// kind: the fp_admin_notices row holds the params, and a second notice
+	// of the kind within 24 hours, with other params too, is not sent.
+	require.NoError(t, i18n.Init())
+	recorder, clock := logRootNotice, f.now.Load()
+	var sent []string
+	d := CurrentDeps()
+	d.NotifyRoot = func(notifyType string, render func(lang string) (string, string)) int {
+		subject, content := render(i18n.LangEn)
+		sent = append(sent, notifyType+": "+subject+": "+content)
+		return 1
+	}
+	Configure(d)
+	logRootNotice = NotifyRoot
+	adminNotices := func() []string {
+		var rows []model.FpAdminNotice
+		require.NoError(t, model.DB.Order("id").Find(&rows).Error)
+		var out []string
+		for _, row := range rows {
+			out = append(out, fmt.Sprintf("%s/%s/%d/%d/%s", row.Kind, row.Subject, row.LastSentAt, row.SentCount, row.LastDetail))
+		}
+		return out
+	}
+	const keyProblem = "fingerprint_log_key_problem: Model fingerprint audit: transparency log signing key problem: " +
+		"The transparency log signing key cannot be used (%s), so no checkpoint is signed until it is fixed."
+	t.Setenv(EnvLogSigningKey, otherOrigin.skey)
+	for range 2 {
+		_, err = SignCheckpoint(ctx)
+		require.ErrorContains(t, err, "other.example.test/fingerprint-log")
+	}
+	t.Setenv(EnvLogSigningKey, "")
+	_, err = SignCheckpoint(ctx)
+	require.ErrorIs(t, err, ErrLogSignerMissing)
+	t.Setenv(EnvLogSigningKey, f.key.skey)
+	require.NoError(t, model.DB.Model(&model.FpLogHash{}).Where("storage_index = ?", top.StorageIndex).Update("hash", strings.Repeat("00", 32)).Error)
+	_, err = SignCheckpoint(ctx)
+	require.ErrorIs(t, err, errLogSelfCheckFailed)
+	assert.Equal(t, []string{
+		fmt.Sprintf(keyProblem, "mismatch"),
+		"fingerprint_log_self_check_failed: Model fingerprint audit: transparency log self-check failed: " +
+			"The transparency log failed its self-check at tree size 4, so no checkpoint was signed. Check the log storage.",
+	}, sent)
+	assert.Equal(t, []string{
+		fmt.Sprintf("log_key_problem/log/%d/1/{\"Problem\":\"mismatch\"}", clock),
+		fmt.Sprintf("log_self_check_failed/log/%d/1/{\"Size\":4}", clock),
+	}, adminNotices())
+	f.now.Add(24 * 3600)
+	t.Setenv(EnvLogSigningKey, "")
+	_, err = SignCheckpoint(ctx)
+	require.ErrorIs(t, err, ErrLogSignerMissing)
+	assert.Equal(t, fmt.Sprintf(keyProblem, "missing"), sent[len(sent)-1])
+	assert.Len(t, sent, 3)
+	assert.Equal(t, fmt.Sprintf("log_key_problem/log/%d/2/{\"Problem\":\"missing\"}", clock+24*3600), adminNotices()[0])
+	require.NoError(t, model.DB.Model(&model.FpLogHash{}).Where("storage_index = ?", top.StorageIndex).Update("hash", top.Hash).Error)
+	d.NotifyRoot = nil
+	Configure(d)
+	logRootNotice = recorder
+	f.now.Store(clock)
 	t.Setenv(EnvAnchorKey, "not a key")
 	_, err = LoadAnchorSigner()
 	require.ErrorIs(t, err, ErrAnchorKeyMalformed)
@@ -7525,7 +7734,7 @@ func TestCheckpointSigning(t *testing.T) {
 	appendTestAnnotation(t, "four")
 	_, err = SignCheckpoint(ctx)
 	require.ErrorIs(t, err, errLogSignerNotListed)
-	assert.Equal(t, []string{"log_key_problem/log/signing_key_not_listed"}, f.takeNotices())
+	assert.Equal(t, []string{"log_key_problem/log/map[Problem:no_signer]"}, f.takeNotices())
 	t.Setenv(EnvLogSigningKey, key2.skey)
 
 	// The anchor key changes only to another key.
