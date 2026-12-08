@@ -63,6 +63,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/cryptotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -11554,4 +11555,489 @@ func TestAnchorOTS(t *testing.T) {
 			assert.NotEqual(t, anchorTestEvilHost, r.Host, "a host off the allowlist is never contacted, directly or through a redirect")
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// The golden log fixture of cmd/fpverify
+// ---------------------------------------------------------------------------
+
+// The golden fixtures of the offline verifier, written by
+// TestTransparencyLogGoldenFixture; goldenUpdateEnv=1 regenerates them.
+var (
+	goldenLogFixture = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "log_v1.json")
+	goldenCPVectors  = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "cp_vectors.json")
+)
+
+const goldenUpdateEnv = "FP_GOLDEN_UPDATE"
+
+// useMemoryAnchorNet is useAnchorTestNet without the TLS test server: the
+// handler of each request's host serves it in memory, so no TLS handshake
+// draws from crypto/rand between the draws of the code under test.
+func useMemoryAnchorNet(t *testing.T) *anchorTestNet {
+	t.Helper()
+	n := &anchorTestNet{hosts: map[string]http.HandlerFunc{}}
+	n.next = memoryAnchorTransport{n: n}
+	previous := configuredDeps.Load()
+	var d Deps
+	if previous != nil {
+		d = *previous
+	}
+	d.HTTPClient = &http.Client{Transport: n}
+	Configure(d)
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	return n
+}
+
+type memoryAnchorTransport struct {
+	n *anchorTestNet
+}
+
+func (m memoryAnchorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	m.n.mu.Lock()
+	handler := m.n.hosts[r.URL.Host]
+	m.n.mu.Unlock()
+	r = r.Clone(r.Context())
+	r.Host = r.URL.Host
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
+	w := httptest.NewRecorder()
+	if handler == nil {
+		http.NotFound(w, r)
+	} else {
+		handler(w, r)
+	}
+	res := w.Result()
+	res.Request = r
+	return res, nil
+}
+
+// goldenField is a member of a golden JSON file: value on one line, or
+// lines one element per line.
+type goldenField struct {
+	name  string
+	value any
+	lines []any
+}
+
+// goldenJSON writes fields as a JSON object, each value encoded by
+// common.Marshal, so that a change shows as a changed line.
+func goldenJSON(t *testing.T, fields []goldenField) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	write := func(v any) {
+		text, err := common.Marshal(v)
+		require.NoError(t, err)
+		b.Write(text)
+	}
+	b.WriteString("{\n")
+	for i, f := range fields {
+		write(f.name)
+		b.WriteString(": ")
+		if f.lines == nil {
+			write(f.value)
+		} else {
+			b.WriteString("[")
+			for j, e := range f.lines {
+				if j > 0 {
+					b.WriteString(",")
+				}
+				b.WriteString("\n")
+				write(e)
+			}
+			b.WriteString("\n]")
+		}
+		if i < len(fields)-1 {
+			b.WriteString(",")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("}\n")
+	return b.Bytes()
+}
+
+// compareGolden compares got with the golden file at path, or writes it
+// there when goldenUpdateEnv is 1.
+func compareGolden(t *testing.T, path string, got []byte) {
+	t.Helper()
+	if os.Getenv(goldenUpdateEnv) == "1" {
+		require.NoError(t, os.WriteFile(path, got, 0o644))
+		return
+	}
+	want, err := os.ReadFile(path)
+	require.NoError(t, err, "regenerate %s with %s=1", path, goldenUpdateEnv)
+	if bytes.Equal(want, got) {
+		return
+	}
+	wantLines, gotLines := strings.Split(string(want), "\n"), strings.Split(string(got), "\n")
+	clip := func(s string) string {
+		if len(s) > 300 {
+			return s[:300] + "..."
+		}
+		return s
+	}
+	for i := range max(len(wantLines), len(gotLines)) {
+		var w, g string
+		if i < len(wantLines) {
+			w = wantLines[i]
+		}
+		if i < len(gotLines) {
+			g = gotLines[i]
+		}
+		if w != g {
+			t.Fatalf("%s differs from what the service builds now at line %d (regenerate with %s=1 if the change is intended):\nwant %s\ngot  %s",
+				path, i+1, goldenUpdateEnv, clip(w), clip(g))
+		}
+	}
+}
+
+// goldenRekorOnline is what Rekor serves later for an anchored entry: the
+// entry reply in Rekor's grown tree, and the consistency proof from the
+// tree of the stored receipt to it.
+type goldenRekorOnline struct {
+	UUID          string `json:"uuid"`
+	EntryReplyB64 string `json:"entry_reply_b64"`
+	FirstSize     int64  `json:"first_size"`
+	LastSize      int64  `json:"last_size"`
+	Proof         struct {
+		RootHash string   `json:"rootHash"`
+		Hashes   []string `json:"hashes"`
+	} `json:"proof"`
+}
+
+// TestTransparencyLogGoldenFixture builds a synthetic transparency log with
+// the service code and writes what the public log endpoints serve for it to
+// cmd/fpverify/testdata/log_v1.json, which cmd/fpverify's tests verify:
+// every checkpoint, entry (with its subject), inclusion proof (of every
+// entry in every checkpoint's tree), consistency proof (between every two
+// checkpoints), anchor and the public keys, with the Bitcoin headers and
+// the later Rekor replies the verifier fetches online, and the test-only
+// keys and Rekor log id. The log holds genesis (keys, method, a baseline
+// and its two calibration evaluations), two committed KBF batches, an
+// anchor set (Rekor and three calendars) with its anchor entry, an e2e
+// audit, its confirm audit and a channel audit of one batch, a state
+// change, an incident, a drift entry and an annotation, a calendar proof
+// confirmed in a Bitcoin block, a log key rotation with a dual-signed
+// checkpoint, the retirement by uses and the reveal of the batch, and a
+// second anchor set the next UTC day. It also writes cp_vectors.json, the
+// 95 % Clopper–Pearson intervals of stats.ClopperPearson the verifier
+// recomputes.
+//
+// Both files are compared byte for byte; FP_GOLDEN_UPDATE=1 writes them
+// instead. The randomness (batch ids and nonces, the label key, ECDSA
+// signatures) comes from cryptotest.SetGlobalRandom and the network is in
+// memory, so the files are the same on every database. A Go release that
+// changes how its crypto draws randomness changes them; they are then
+// regenerated.
+func TestTransparencyLogGoldenFixture(t *testing.T) {
+	useTestDatabase(t)
+	f := useTestLog(t)
+	cryptotest.SetGlobalRandom(t, 14)
+	ctx := context.Background()
+	anchorNet := useMemoryAnchorNet(t)
+	rekor := newFakeRekor(t, anchorNet)
+	ots := newFakeOTS(anchorNet)
+	useEasyBitcoinTargets(t)
+	setAnchorTestOptions(t, rekor.logID)
+	setFingerprintOptions(t, map[string]string{"batch_max_uses": "2", "reveal_delay_days": "1"})
+	const hour, day = int64(3600), int64(86400)
+	at := func(offset int64) { f.now.Store(logTestNow + offset) }
+	sign := func(offset, size int64) {
+		t.Helper()
+		at(offset)
+		result, err := SignCheckpoint(ctx)
+		require.NoError(t, err)
+		require.Equal(t, [2]any{true, size}, [2]any{result.Created, result.TreeSize})
+	}
+	lifecycle := func(offset int64) LifecycleSummary {
+		t.Helper()
+		at(offset)
+		summary, err := RunBatchLifecycle(ctx, logTestNow+offset)
+		require.NoError(t, err)
+		return summary
+	}
+	anchorRun := func(offset int64) AnchorSummary {
+		t.Helper()
+		at(offset)
+		summary, err := RunAnchorTask(ctx)
+		require.NoError(t, err)
+		return summary
+	}
+
+	// Genesis: the method, a baseline listing two KBF drafts, and its
+	// calibration evaluations with their exact intervals.
+	_, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+	require.NoError(t, err)
+	method, err := model.GetActiveFpMethodVersion()
+	require.NoError(t, err)
+	k1, _, err := BuildBatch("model-a", method.Version, kbfTestItems(t, 3))
+	require.NoError(t, err)
+	k2, _, err := BuildBatch("model-a", method.Version, kbfTestItems(t, 3))
+	require.NoError(t, err)
+	data := testBaselineData(t, "model-a")
+	data["kbf"].(map[string]any)["batch_ids"] = []string{k1.BatchId, k2.BatchId}
+	calibration := CalibrationReport{
+		Honest:      CalibrationScenario{Runs: 200, PassRate: 0.9, Layers: map[string]CalibrationLayer{judge.LayerKBF: {Valid: 200}}},
+		Acceptance:  CalibrationAcceptance{FPR: 0.005, FPRUpper95: 0.0276},
+		Distinguish: map[string]float64{"model-b": 0.97},
+	}
+	baseline := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: method.Version, CapturedAt: logTestNow - 500,
+		Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, data)), Calibration: model.LongText(testJSON(t, calibration)),
+		LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, baseline))
+	for _, row := range []*model.FpProbeBatch{k1, k2} {
+		row.BaselineId = baseline.Id
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, row))
+	}
+	honestLo, honestHi := stats.ClopperPearson(1, 200, 0.95)
+	substitutionLo, substitutionHi := stats.ClopperPearson(97, 100, 0.95)
+	require.NoError(t, model.InsertFpEvalResults(model.DB, []model.FpEvalResult{
+		{MethodVersion: method.Version, BaselineId: baseline.Id, Scenario: "honest", N: 200, Detections: 1, CiLo: honestLo, CiHi: honestHi,
+			FprValues: `{"p_audit":[0.5,0.01,0.2]}`},
+		{MethodVersion: method.Version, BaselineId: baseline.Id, Scenario: "substitution/model-b", N: 100, Detections: 97,
+			CiLo: substitutionLo, CiHi: substitutionHi, FprValues: `{"p_audit":[0.001]}`},
+	}))
+	at(0)
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	method, err = model.GetActiveFpMethodVersion()
+	require.NoError(t, err)
+	baseline, err = model.GetFpBaseline(baseline.Id)
+	require.NoError(t, err)
+
+	// The drafts are committed, anchored with the checkpoint that covers
+	// their commits, and activated.
+	assert.Equal(t, 2, lifecycle(60).Committed)
+	sign(120, 7)
+	assert.Equal(t, AnchorSummary{Rekor: 1, OTSSubmitted: 3, AnchorEntries: 1}, anchorRun(180))
+	assert.Equal(t, 2, lifecycle(240).Activated)
+
+	// Audits of k1: an e2e run and its confirm run use the batch, a channel
+	// diagnosis reuses it.
+	logAudit := func(offset int64, run *model.FpRun, use bool) int64 {
+		t.Helper()
+		at(offset)
+		run.ModelKey, run.RunnerId, run.MethodVersion, run.BaselineId = "model-a", "local", method.Version, baseline.Id
+		run.BatchIds = model.LongText(`["` + k1.BatchId + `"]`)
+		run.ScheduledAt, run.StartedAt, run.FinishedAt, run.WindowEnd = logTestNow+offset-90, logTestNow+offset-60, logTestNow+offset-10, logTestNow+offset+3600
+		run.Status, run.NetworkPolicy, run.ValidLayers, run.ProbesSent, run.LogIndex = model.FpRunStatusSucceeded, model.FpNetworkPolicyPublic, 1, 3, model.FpLogIndexNone
+		run.Seed, run.PlanHash = fmt.Sprintf("%016x", offset), strings.Repeat(fmt.Sprintf("%02x", offset%256), 32)
+		require.NoError(t, model.CreateFpRun(run))
+		record := AuditRecord{Version: AuditRecordVersionV1, Seed: run.Seed, PlanHash: run.PlanHash, WindowStart: run.ScheduledAt, WindowEnd: run.WindowEnd,
+			KBF:      &AuditKBF{BatchID: k1.BatchId, Result: judge.KBFResult{N: 3, K: 0, P: run.PAudit}},
+			Decision: judge.Decision{Result: run.Result}}
+		rows := []model.FpProbeResult{
+			{Layer: LayerKBF, Source: sourceAudited, ProbeId: "item-1", AnswerNorm: "20", Valid: true, Match: 1},
+			{Layer: LayerKBF, Source: sourceAudited, ProbeId: "item-2", RequestIdx: 1, AnswerNorm: "22", Valid: true, Match: 1},
+		}
+		entry, appended, err := AppendForSubject(ctx, nil, func(tx *gorm.DB) (LogAppend, error) {
+			return NewAuditEntry(tx, run, record, rows)
+		}, func(tx *gorm.DB, e AppendedEntry) error {
+			if use {
+				ok, err := IncrementFpProbeBatchUses(tx, k1.BatchId)
+				if err != nil || !ok {
+					return errors.Join(err, errors.New("no use of the batch left"))
+				}
+			}
+			return model.SetFpLogIndex(tx, &model.FpRun{}, run.Id, e.Index)
+		})
+		require.NoError(t, err)
+		require.True(t, appended)
+		return entry.Index
+	}
+	e2e := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, TriggerKind: "schedule", Result: judge.ResultPass, PAudit: 0.42,
+		DecisionReason: "p_audit_above_alpha"}
+	e2eIndex := logAudit(300, e2e, true)
+	confirmIndex := logAudit(400, &model.FpRun{Kind: model.FpRunKindConfirm, Path: model.FpPathE2E, TriggerKind: "confirm", ConfirmOf: e2e.Id,
+		Result: judge.ResultPass, PAudit: 0.37, DecisionReason: "p_audit_above_alpha"}, true)
+	channelIndex := logAudit(500, &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, TriggerKind: "admin", ChannelId: 4242,
+		Result: judge.ResultPass, PAudit: 0.51, DecisionReason: "p_audit_above_alpha"}, false)
+	require.Equal(t, [3]int64{8, 9, 10}, [3]int64{e2eIndex, confirmIndex, channelIndex})
+
+	// The entries no service code appends yet, with their typed bodies.
+	appendTyped := func(offset int64, typ LogEntryType, subject string, body any, writeBack func(tx *gorm.DB, e AppendedEntry) error) {
+		t.Helper()
+		at(offset)
+		_, appended, err := AppendForSubject(ctx, nil, func(*gorm.DB) (LogAppend, error) {
+			return LogAppend{Type: typ, Body: body, ModelKey: "model-a", Subject: subject}, nil
+		}, writeBack)
+		require.NoError(t, err)
+		require.True(t, appended)
+	}
+	appendTyped(560, LogEntryStateChange, "model:model-a", StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: "suspect", To: "healthy",
+		Reason: "confirm_pass", PurityFlags: []string{}, At: logTestNow + 560, AuditLogIndexes: []int64{e2eIndex, confirmIndex},
+		BaselineLogIndex: baseline.LogIndex}, nil)
+	label, err := ChannelLabel(model.DB, 4242)
+	require.NoError(t, err)
+	appendTyped(570, LogEntryIncident, "incident:1", IncidentBody{IncidentID: 1, Model: "model-a", Event: "action", At: logTestNow + 570,
+		TriggerLogIndexes: []int64{e2eIndex}, Action: "channel_diagnosis", ChannelLabel: label, AuditLogIndex: channelIndex,
+		Result: judge.ResultPass, Note: "Diagnosed"}, nil)
+	drift := &model.FpRun{Kind: model.FpRunKindDrift, ModelKey: "model-a", NetworkPolicy: model.FpNetworkPolicyPublic, Status: model.FpRunStatusSucceeded,
+		BatchIds: "[]", LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpRun(drift))
+	appendTyped(580, LogEntryDrift, fmt.Sprintf("run:%d", drift.Id), DriftBody{Model: "model-a", SourceType: SourceTypeOfficial,
+		BaselineLogIndex: baseline.LogIndex, MethodVersion: method.Version, MethodLogIndex: method.LogIndex, RunID: drift.Id, CheckedAt: logTestNow + 580,
+		Layers: []AuditLayer{{Layer: LayerKBF, Role: AuditModeScored, P: new(0.4), Valid: true, N: 3, Detail: []byte(`{}`)}},
+		PDrift: new(0.4), Decision: "pass", KBF: &DriftKBF{P0Registered: 0.08, K: 0, N: 3, P0Remeasured: 0.07}},
+		func(tx *gorm.DB, e AppendedEntry) error {
+			return model.SetFpLogIndex(tx, &model.FpRun{}, drift.Id, e.Index)
+		})
+	at(590)
+	_, err = AppendAnnotation(ctx, e2eIndex, "Synthetic audit re-checked")
+	require.NoError(t, err)
+	sign(600, 15)
+
+	// cal-a's proof reaches a Bitcoin block; cal-b's and cal-c's stay
+	// pending.
+	ots.set(func(o *fakeOTS) { o.upgrade["cal-a.example.test"] = "agree" })
+	assert.Equal(t, AnchorSummary{OTSConfirmed: 1}, anchorRun(180+6*hour))
+
+	// The log key rotates: the new key is added while the old one signs,
+	// a checkpoint carries both signatures, the old key is retired.
+	key2 := newLogTestKey(t, 2, logTestOrigin)
+	at(7 * hour)
+	t.Setenv(EnvLogPreviousSigningKey, f.key.skey)
+	t.Setenv(EnvLogSigningKey, key2.skey)
+	_, err = ChangeLogKeys(ctx, LogKeysAddLogKey, LogKeyReasonScheduled)
+	require.NoError(t, err)
+	sign(7*hour+60, 16)
+	at(7*hour + 120)
+	_, err = ChangeLogKeys(ctx, LogKeysRetireLogKey, "")
+	require.NoError(t, err)
+	t.Setenv(EnvLogPreviousSigningKey, "")
+	sign(7*hour+180, 17)
+
+	// k1 retires by uses and is revealed a day later; the next day's
+	// anchor set anchors the checkpoint after the reveal.
+	assert.Equal(t, 1, lifecycle(8*hour).Retired)
+	assert.Equal(t, 1, lifecycle(8*hour+day).Revealed)
+	sign(8*hour+day+60, 18)
+	assert.Equal(t, AnchorSummary{Rekor: 1, OTSSubmitted: 3, AnchorEntries: 1}, anchorRun(8*hour+day+120))
+	sign(8*hour+day+180, 19)
+	exportedAt := f.now.Load()
+
+	// What the public endpoints serve.
+	stored := requireLogConsistent(t)
+	checkpoints, err := ListLogCheckpoints(0, 0)
+	require.NoError(t, err)
+	var sizes []int64
+	var checkpointLines, inclusionLines, consistencyLines []any
+	for _, c := range checkpoints {
+		sizes = append(sizes, c.TreeSize)
+		checkpointLines = append(checkpointLines, c)
+	}
+	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19}, sizes)
+	page, err := ListLogEntries(LogEntriesQuery{})
+	require.NoError(t, err)
+	require.Len(t, page.Entries, len(stored))
+	var entryLines []any
+	subjects := make([]string, len(stored))
+	types := make([]string, len(stored))
+	for i, e := range page.Entries {
+		entryLines = append(entryLines, e)
+		subjects[i], types[i] = stored[i].Subject, e.Type
+	}
+	assert.Equal(t, []string{"keys", "method", "baseline", "eval", "eval", "batch_commit", "batch_commit", "anchor", "audit", "audit", "audit",
+		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor"}, types)
+	for i, size := range sizes {
+		for index := range size {
+			proof, err := GetInclusionProof(index, size)
+			require.NoError(t, err)
+			inclusionLines = append(inclusionLines, proof)
+		}
+		for _, newSize := range sizes[i+1:] {
+			proof, err := GetConsistencyProof(size, newSize)
+			require.NoError(t, err)
+			consistencyLines = append(consistencyLines, proof)
+		}
+	}
+	anchors, err := ListLogAnchors(0, 0, 0)
+	require.NoError(t, err)
+	var anchorLines []any
+	for _, a := range anchors {
+		anchorLines = append(anchorLines, a)
+	}
+	pubKeys, err := GetLogPubKeys()
+	require.NoError(t, err)
+	headers := map[string]string{}
+	ots.set(func(o *fakeOTS) {
+		for height, header := range o.headers["btc-a.example.test"] {
+			headers[strconv.FormatUint(height, 10)] = hex.EncodeToString(header)
+		}
+	})
+	require.Len(t, headers, 1)
+
+	// Rekor grows; what it then serves for each anchored entry.
+	var onlineLines []any
+	rekor.mu.Lock()
+	for i := range 3 {
+		rekor.add([]byte(fmt.Sprintf(`{"later":%d}`, i)), exportedAt)
+	}
+	grown := int64(len(rekor.bodies))
+	grownRoot, err := tlog.TreeHash(grown, rekor.reader())
+	require.NoError(t, err)
+	for _, a := range anchors {
+		if a.Kind != model.FpAnchorKindRekor {
+			continue
+		}
+		var receipt RekorReceipt
+		require.NoError(t, common.Unmarshal(a.Receipt, &receipt))
+		proof, err := tlog.ProveTree(grown, receipt.Inclusion.TreeSize, rekor.reader())
+		require.NoError(t, err)
+		online := goldenRekorOnline{UUID: receipt.UUID, EntryReplyB64: base64.StdEncoding.EncodeToString(rekor.entryReply(receipt.ShardLogIndex)),
+			FirstSize: receipt.Inclusion.TreeSize, LastSize: grown}
+		online.Proof.RootHash = hex.EncodeToString(grownRoot[:])
+		online.Proof.Hashes = []string{}
+		for _, h := range proof {
+			online.Proof.Hashes = append(online.Proof.Hashes, hex.EncodeToString(h[:]))
+		}
+		onlineLines = append(onlineLines, online)
+	}
+	rekor.mu.Unlock()
+	require.Len(t, onlineLines, 2)
+
+	type goldenKey struct {
+		VKey string `json:"vkey"`
+		SKey string `json:"skey"`
+	}
+	fixture := goldenJSON(t, []goldenField{
+		{name: "description", value: "Synthetic transparency log built from the service code by TestTransparencyLogGoldenFixture " +
+			"(service/fingerprint) with test-only keys; regenerate with " + goldenUpdateEnv + "=1. Not a real log."},
+		{name: "origin", value: logTestOrigin},
+		{name: "test_only", value: map[string]any{
+			"log_keys":     []goldenKey{{VKey: f.key.vkey, SKey: f.key.skey}, {VKey: key2.vkey, SKey: key2.skey}},
+			"rekor_log_id": rekor.logID,
+			"rekor_url":    anchorTestRekorURL,
+			"btc_sources":  []string{"https://btc-a.example.test/api", "https://btc-b.example.test/api"},
+			"exported_at":  exportedAt,
+		}},
+		{name: "checkpoints", lines: checkpointLines},
+		{name: "subjects", value: subjects},
+		{name: "entries", lines: entryLines},
+		{name: "inclusion_proofs", lines: inclusionLines},
+		{name: "consistency_proofs", lines: consistencyLines},
+		{name: "anchors", lines: anchorLines},
+		{name: "pubkeys", value: pubKeys},
+		{name: "btc_headers", value: headers},
+		{name: "rekor_online", lines: onlineLines},
+	})
+	compareGolden(t, goldenLogFixture, fixture)
+
+	type cpVector struct {
+		K  int     `json:"k"`
+		N  int     `json:"n"`
+		Lo float64 `json:"lo"`
+		Hi float64 `json:"hi"`
+	}
+	var vectorLines []any
+	for _, kn := range [][2]int{{0, 0}, {0, 1}, {1, 1}, {0, 10}, {1, 10}, {5, 10}, {9, 10}, {10, 10}, {17, 23}, {0, 50}, {50, 100},
+		{97, 100}, {1, 200}, {3, 1000}, {999, 1000}, {12345, 100000}} {
+		lo, hi := stats.ClopperPearson(kn[0], kn[1], 0.95)
+		vectorLines = append(vectorLines, cpVector{K: kn[0], N: kn[1], Lo: lo, Hi: hi})
+	}
+	compareGolden(t, goldenCPVectors, goldenJSON(t, []goldenField{
+		{name: "description", value: "95% two-sided Clopper-Pearson intervals of stats.ClopperPearson, written by TestTransparencyLogGoldenFixture; " +
+			"regenerate with " + goldenUpdateEnv + "=1."},
+		{name: "vectors", lines: vectorLines},
+	}))
 }
