@@ -181,7 +181,7 @@ fingerprint.ots_calendars_short_content: "24 小時內只有 {{.Accepted}} 個 O
 fingerprint.ots_unconfirmed_subject: "模型指紋審計：OpenTimestamps 證明未確認"
 fingerprint.ots_unconfirmed_content: "錨定 {{.Id}}（樹大小為 {{.Size}} 的檢查點）的 OpenTimestamps 證明 48 小時後仍未確認。"
 fingerprint.rekor_failed_subject: "模型指紋審計：Rekor 錨定失敗"
-fingerprint.rekor_failed_content: "Rekor 拒絕了錨定 {{.Id}}（樹大小為 {{.Size}} 的檢查點）：{{.Class}}。"
+fingerprint.rekor_failed_content: "錨定 {{.Id}}（樹大小為 {{.Size}} 的檢查點）的 Rekor 錨定失敗：{{.Class}}。"
 fingerprint.anchor_key_missing_subject: "模型指紋審計：缺少錨定金鑰"
 fingerprint.anchor_key_missing_content: "透明日誌的錨定金鑰未設定或無法讀取，檢查點不會錨定到 Rekor。OpenTimestamps 錨定照常進行。"
 fingerprint.audit_account_unfunded_subject: "模型指紋審計：審計帳號 {{.Id}} 餘額不足"

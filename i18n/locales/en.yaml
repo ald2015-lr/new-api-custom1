@@ -180,7 +180,7 @@ fingerprint.ots_calendars_short_content: "Only {{.Accepted}} OpenTimestamps cale
 fingerprint.ots_unconfirmed_subject: "Model fingerprint audit: OpenTimestamps proof not confirmed"
 fingerprint.ots_unconfirmed_content: "The OpenTimestamps proof of anchor {{.Id}} (checkpoint of tree size {{.Size}}) is not confirmed after 48 hours."
 fingerprint.rekor_failed_subject: "Model fingerprint audit: Rekor anchor failed"
-fingerprint.rekor_failed_content: "Rekor refused anchor {{.Id}} (checkpoint of tree size {{.Size}}): {{.Class}}."
+fingerprint.rekor_failed_content: "Rekor anchoring failed for anchor {{.Id}} (checkpoint of tree size {{.Size}}): {{.Class}}."
 fingerprint.anchor_key_missing_subject: "Model fingerprint audit: anchor key missing"
 fingerprint.anchor_key_missing_content: "The transparency log anchor key is not configured or cannot be read, so checkpoints are not anchored to Rekor. OpenTimestamps anchoring continues."
 fingerprint.audit_account_unfunded_subject: "Model fingerprint audit: audit account {{.Id}} has no balance"

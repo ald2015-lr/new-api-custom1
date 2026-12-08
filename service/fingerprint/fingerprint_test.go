@@ -7156,65 +7156,93 @@ func TestRootNotices(t *testing.T) {
 	assert.Equal(t, int64(1), reject.SentCount)
 	assert.Equal(t, `{"Channel":7,"Model":"vendor/model-a","Run":80}`, reject.LastDetail, "the row keeps the params, never the text")
 
-	// Dedupe per kind and subject, after a send only.
-	longPassive := strings.Repeat("m", 128) + "/" + strings.Repeat("d", 32)
+	// Dedupe per kind and subject, after a send only. Subjects that differ
+	// only in case, accents or a trailing space are distinct on every
+	// database, MySQL's case-insensitive collations included.
+	longModel, longDetector := strings.Repeat("m", 128), strings.Repeat("d", 32)
+	longPassive := longModel + "/" + longDetector
+	rejectB := map[string]any{"Model": "model-b", "Channel": 8, "Run": 90}
+	rejectC := map[string]any{"Model": "model-c", "Channel": 8, "Run": 91}
+	stoppedD := map[string]any{"Model": "model-d", "Run": 92, "Reason": "account_forbidden"}
+	staleBaseline := map[string]any{"Id": 30, "Model": "model-e", "Source": "official", "Reason": "drift_reject"}
+	passiveLong := map[string]any{"Model": longModel, "Detector": longDetector, "Action": "confirm_enqueued"}
+	l1Flag := func(key string) map[string]any {
+		return map[string]any{"Model": key, "Run": 93, "Outcome": "l1_mismatch"}
+	}
 	steps := []struct {
 		name          string
 		after         int64
 		kind, subject string
+		params        map[string]any
 		count         int
 		wantSent      bool
 		wantCall      bool
 	}{
-		{"first REJECT of a channel and model", 0, NoticeChannelReject, "channel:8:model-b", 1, true, true},
-		{"same channel and model within 24 hours", 23 * 3600, NoticeChannelReject, "channel:8:model-b", 1, false, false},
-		{"another model on the same channel", 23 * 3600, NoticeChannelReject, "channel:8:model-c", 1, true, true},
-		{"same channel and model after 24 hours", 24 * 3600, NoticeChannelReject, "channel:8:model-b", 1, true, true},
-		{"a send that reached no root user", 0, NoticeAuditStopped, "model:model-d", 0, false, true},
-		{"is sent at the next occasion", 60, NoticeAuditStopped, "model:model-d", 1, true, true},
-		{"stale baseline", 0, NoticeBaselineStale, "baseline:30", 1, true, true},
-		{"stale baseline a day later", 24 * 3600, NoticeBaselineStale, "baseline:30", 1, false, false},
-		{"stale baseline just before a week", 7*24*3600 - 1, NoticeBaselineStale, "baseline:30", 1, false, false},
-		{"stale baseline after a week", 7 * 24 * 3600, NoticeBaselineStale, "baseline:30", 1, true, true},
-		{"subject longer than the column", 0, NoticePassiveAlarm, longPassive, 1, true, true},
-		{"the same long subject within 24 hours", 3600, NoticePassiveAlarm, longPassive, 1, false, false},
+		{"first REJECT of a channel and model", 0, NoticeChannelReject, "channel:8:model-b", rejectB, 1, true, true},
+		{"same channel and model within 24 hours", 23 * 3600, NoticeChannelReject, "channel:8:model-b", rejectB, 1, false, false},
+		{"another model on the same channel", 23 * 3600, NoticeChannelReject, "channel:8:model-c", rejectC, 1, true, true},
+		{"same channel and model after 24 hours", 24 * 3600, NoticeChannelReject, "channel:8:model-b", rejectB, 1, true, true},
+		{"a send that reached no root user", 0, NoticeAuditStopped, "model:model-d", stoppedD, 0, false, true},
+		{"is sent at the next occasion", 60, NoticeAuditStopped, "model:model-d", stoppedD, 1, true, true},
+		{"stale baseline", 0, NoticeBaselineStale, "baseline:30", staleBaseline, 1, true, true},
+		{"stale baseline a day later", 24 * 3600, NoticeBaselineStale, "baseline:30", staleBaseline, 1, false, false},
+		{"stale baseline just before a week", 7*24*3600 - 1, NoticeBaselineStale, "baseline:30", staleBaseline, 1, false, false},
+		{"stale baseline after a week", 7 * 24 * 3600, NoticeBaselineStale, "baseline:30", staleBaseline, 1, true, true},
+		{"subject longer than the column", 0, NoticePassiveAlarm, longPassive, passiveLong, 1, true, true},
+		{"the same long subject within 24 hours", 3600, NoticePassiveAlarm, longPassive, passiveLong, 1, false, false},
+		{"model key in upper case", 0, NoticeL1Flag, "model:Vendor/Model-F", l1Flag("Vendor/Model-F"), 1, true, true},
+		{"the same model key in lower case", 0, NoticeL1Flag, "model:vendor/model-f", l1Flag("vendor/model-f"), 1, true, true},
+		{"the same model key with an accent", 0, NoticeL1Flag, "model:vendor/modèl-f", l1Flag("vendor/modèl-f"), 1, true, true},
+		{"the same model key with a trailing space", 0, NoticeL1Flag, "model:vendor/model-f ", l1Flag("vendor/model-f "), 1, true, true},
+		{"the lower-case key within 24 hours", 3600, NoticeL1Flag, "model:vendor/model-f", l1Flag("vendor/model-f"), 1, false, false},
 	}
 	for _, s := range steps {
 		now = start.Add(time.Duration(s.after) * time.Second)
 		count = s.count
 		calls := len(sent)
-		ok, err := NotifyRoot(s.kind, s.subject, nil)
+		ok, err := NotifyRoot(s.kind, s.subject, s.params)
 		require.NoError(t, err, s.name)
 		assert.Equal(t, s.wantSent, ok, s.name)
 		assert.Equal(t, s.wantCall, len(sent) > calls, s.name)
 	}
 	count = 1
 	rows := notices()[len(kinds):]
-	require.Len(t, rows, 5)
-	assert.Equal(t, [5]int64{2, 1, 1, 2, 1}, [5]int64{rows[0].SentCount, rows[1].SentCount, rows[2].SentCount, rows[3].SentCount, rows[4].SentCount})
+	require.Len(t, rows, 9)
+	sentCounts := make([]int64, len(rows))
+	for i, row := range rows {
+		sentCounts[i] = row.SentCount
+	}
+	assert.Equal(t, []int64{2, 1, 1, 2, 1, 1, 1, 1, 1}, sentCounts)
 	assert.Equal(t, "model:model-d", rows[2].Subject)
 	assert.Equal(t, start.Unix()+60, rows[2].LastSentAt, "marked when the retry went out")
 	assert.Equal(t, start.Unix()+7*24*3600, rows[3].LastSentAt)
 	assert.True(t, strings.HasPrefix(rows[4].Subject, "sha256:"))
 
 	// Refused before anything is sent or stored: no subject or param
-	// outside the notice table reaches a root user.
+	// outside the notice table reaches a root user, and a notice without
+	// all of its params never mutes the complete one. Each row breaks one
+	// rule only.
+	stoppedE := map[string]any{"Model": "model-e", "Run": 1, "Reason": "account_forbidden"}
 	refusals := []struct {
 		name, kind, subject string
 		params              map[string]any
 	}{
 		{"unknown kind", "fingerprint_alert", "log", nil},
-		{"channel subject without the model", NoticeChannelReject, "channel:7", map[string]any{"Channel": 7}},
-		{"subject of another kind", NoticeAnchorOverdue, "model:model-e", nil},
-		{"id that is not a number", NoticeOTSUnconfirmed, "anchor:x", nil},
-		{"empty subject", NoticeLineupReviewPending, "", nil},
-		{"subject with a line break", NoticeAuditStopped, "model:a\nb", nil},
-		{"param the kind does not carry", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Body": "x"}},
+		{"channel subject without the model", NoticeChannelReject, "channel:7", map[string]any{"Model": "model-e", "Channel": 7, "Run": 1}},
+		{"subject of another kind", NoticeAnchorOverdue, "model:model-e", map[string]any{"Hours": 30}},
+		{"id that is not a number", NoticeOTSUnconfirmed, "anchor:x", map[string]any{"Id": 1, "Size": 2}},
+		{"empty subject", NoticeLineupReviewPending, "", map[string]any{"Count": 1}},
+		{"subject with a line break", NoticeAuditStopped, "model:a\nb", stoppedE},
+		{"subject that is not UTF-8", NoticeL1Flag, "model:bad\xff", l1Flag("bad")},
+		{"params missing", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e"}},
+		{"group named under a reference subject", NoticeReferenceGroupLeak, "reference:1", map[string]any{"Group": "vip", "Run": 3}},
+		{"both a reference and a group", NoticeReferenceGroupLeak, "reference:1", map[string]any{"Reference": 1, "Group": "vip", "Run": 3}},
+		{"param the kind does not carry", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Run": 1, "Reason": "account_forbidden", "Body": "x"}},
 		{"token as a param", NoticeAuditAccountUnauthorized, "account:5", map[string]any{"Id": 5, "Token": "sk-secret"}},
-		{"upstream body as a code", NoticeAuditStopped, "model:model-e", map[string]any{"Reason": strings.Repeat("upstream body ", 20)}},
-		{"multi-line text", NoticeRekorFailed, "anchor:44", map[string]any{"Class": "line\nline"}},
-		{"error value", NoticeAuditStopped, "model:model-e", map[string]any{"Reason": errors.New("upstream answer")}},
-		{"fraction", NoticeBaselineAging, "baseline:4", map[string]any{"Days": 1.5}},
+		{"upstream body as a code", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Run": 1, "Reason": strings.Repeat("upstream body ", 20)}},
+		{"multi-line text", NoticeRekorFailed, "anchor:44", map[string]any{"Id": 44, "Size": 1201, "Class": "line\nline"}},
+		{"error value", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Run": 1, "Reason": errors.New("upstream answer")}},
+		{"fraction", NoticeBaselineAging, "baseline:4", map[string]any{"Id": 4, "Model": "model-e", "Days": 1.5}},
 	}
 	stored := len(notices())
 	for _, r := range refusals {
@@ -7225,10 +7253,14 @@ func TestRootNotices(t *testing.T) {
 		assert.Equal(t, calls, len(sent), r.name)
 		assert.Len(t, notices(), stored, r.name)
 	}
+	ok, err := NotifyRoot(NoticeAuditStopped, "model:model-e", stoppedE)
+	require.NoError(t, err)
+	assert.True(t, ok, "the refused notices muted nothing")
 
 	// Without a configured sender nothing is sent or marked.
 	Configure(Deps{Now: func() time.Time { return now }})
-	ok, err := NotifyRoot(NoticeLineupReviewPending, "lineup", map[string]any{"Count": 3})
+	stored = len(notices())
+	ok, err = NotifyRoot(NoticeLineupReviewPending, "lineup", map[string]any{"Count": 3})
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Len(t, notices(), stored)
