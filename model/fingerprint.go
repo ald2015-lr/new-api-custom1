@@ -217,9 +217,20 @@ const (
 // drift check rejected it.
 const FpBaselineStaleReasonDriftReject = "drift_reject"
 
-// FpModelStatusReasonBaselineStale is the model status reason while the
-// audited baseline is stale (public text "证据不足：基准待更新").
-const FpModelStatusReasonBaselineStale = "baseline_stale"
+// Model status reasons (FpModelStatus.Reason): the reasons that
+// judge.NextModelState gives for each state. While the audited baseline is
+// stale the reason is FpModelStatusReasonBaselineStale (public text
+// "证据不足：基准待更新").
+const (
+	FpModelStatusReasonConfirmedReject     = "confirmed_reject"
+	FpModelStatusReasonIncidentOpen        = "incident_open"
+	FpModelStatusReasonAwaitingClearPasses = "awaiting_clear_passes"
+	FpModelStatusReasonBaselineStale       = "baseline_stale"
+	FpModelStatusReasonReviewPending       = "review_pending"
+	FpModelStatusReasonReviewUnconfirmed   = "review_unconfirmed"
+	FpModelStatusReasonPassesInWindow      = "passes_in_window"
+	FpModelStatusReasonTooFewPasses        = "too_few_passes"
+)
 
 // Audit account statuses.
 const (
@@ -1474,16 +1485,34 @@ func UpdateFpProbeBatchStatus(batchID, fromStatus, toStatus string, fields map[s
 // Runs
 // ---------------------------------------------------------------------------
 
-// CreateFpRun inserts r, setting CreatedAt when it is 0 and Status to
-// pending when it is empty.
+// CreateFpRun inserts r with CreateFpRunTx in a transaction of its own.
 func CreateFpRun(r *FpRun) error {
+	return DB.Transaction(func(tx *gorm.DB) error { return CreateFpRunTx(tx, r) })
+}
+
+// CreateFpRunTx inserts r with tx, setting CreatedAt when it is 0 and Status
+// to pending when it is empty. A run with an AuditTargetId first locks that
+// target row, as DeleteFpAuditTarget does, so a delete either sees the new
+// run or has removed the target before, and then the run is refused with
+// gorm.ErrRecordNotFound. The target lock comes after the model status row
+// in the canonical order; DeleteFpAuditTarget takes no other lock.
+func CreateFpRunTx(tx *gorm.DB, r *FpRun) error {
+	if r.AuditTargetId != 0 {
+		var targets []FpAuditTarget
+		if err := lockForUpdate(tx).Select("id").Where("id = ?", r.AuditTargetId).Find(&targets).Error; err != nil {
+			return err
+		}
+		if len(targets) == 0 {
+			return fmt.Errorf("fp_runs: audit target %d: %w", r.AuditTargetId, gorm.ErrRecordNotFound)
+		}
+	}
 	if r.Status == "" {
 		r.Status = FpRunStatusPending
 	}
 	if r.CreatedAt == 0 {
 		r.CreatedAt = common.GetTimestamp()
 	}
-	return DB.Create(r).Error
+	return tx.Create(r).Error
 }
 
 // UpdateFpRun writes the given columns (zero values included).
@@ -1738,9 +1767,18 @@ func ListFpAuditTargets(enabledOnly bool) ([]FpAuditTarget, error) {
 // DeleteFpAuditTarget deletes a target unless a pending or running run
 // audits it: the refusal is a *common.Message with the key of
 // ErrFpAuditTargetBusy. Deleting an id that does not exist is not an error.
-// Finished runs keep their audit_target_id.
+// Finished runs keep their audit_target_id. The target row is locked before
+// the runs are counted, so a run that CreateFpRunTx adds concurrently is
+// either counted or refused.
 func DeleteFpAuditTarget(id int64) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
+		var targets []FpAuditTarget
+		if err := lockForUpdate(tx).Select("id").Where("id = ?", id).Find(&targets).Error; err != nil {
+			return err
+		}
+		if len(targets) == 0 {
+			return nil
+		}
 		var active int64
 		if err := tx.Model(&FpRun{}).
 			Where("audit_target_id = ? AND status IN ?", id, fpRunActiveStatuses).
@@ -2065,7 +2103,10 @@ func AddFpRunUsage(tx *gorm.DB, id int64, d FpRunUsageDelta) error {
 // CancelFpRun cancels a pending or running run in its own transaction,
 // recording reason as its decision_reason. An audit run (e2e, confirm,
 // channel) is cancelled under its model status row lock, the first lock of
-// the canonical order. It reports false, without an error, when the run is
+// the canonical order, when that row exists; a cancel never creates it, so a
+// model that was never audited gets no status row. The run is read without a
+// lock to find its model; the conditional update decides whether it is still
+// pending or running. It reports false, without an error, when the run is
 // missing or already finished.
 func CancelFpRun(id int64, reason string) (bool, error) {
 	cancelled := false
@@ -2087,8 +2128,18 @@ func CancelFpRun(id int64, reason string) (bool, error) {
 					path = FpPathChannel
 				}
 			}
-			if _, err := LockFpModelStatus(tx, run.ModelKey, path); err != nil {
+			// Found with a plain read and locked by id: a locking read of a
+			// missing row would take a MySQL gap lock.
+			var statusIDs []int64
+			if err := tx.Model(&FpModelStatus{}).Where("model_key = ? AND path = ?", run.ModelKey, path).
+				Limit(1).Pluck("id", &statusIDs).Error; err != nil {
 				return err
+			}
+			if len(statusIDs) == 1 {
+				var locked []FpModelStatus
+				if err := lockForUpdate(tx).Select("id").Where("id = ?", statusIDs[0]).Find(&locked).Error; err != nil {
+					return err
+				}
 			}
 		}
 		result := tx.Model(&FpRun{}).
@@ -2413,7 +2464,7 @@ func CreateFpAuditAccount(user *User, token *Token, acc *FpAuditAccount) error {
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		return createFpAuditAccountTx(tx, user, token, acc, common.GetTimestamp())
 	})
-	return fpAuditAccountCreateError(acc.AccountGroup, err)
+	return fpAuditAccountCreateError(acc.AccountGroup, 0, err)
 }
 
 // RotateFpAuditAccount retires the active account oldID and creates its
@@ -2436,7 +2487,7 @@ func RotateFpAuditAccount(oldID int64, user *User, token *Token, acc *FpAuditAcc
 	})
 	if err != nil {
 		if creating {
-			err = fpAuditAccountCreateError(acc.AccountGroup, err)
+			err = fpAuditAccountCreateError(acc.AccountGroup, oldID, err)
 		}
 		return 0, 0, err
 	}
@@ -2465,7 +2516,7 @@ func createFpAuditAccountTx(tx *gorm.DB, user *User, token *Token, acc *FpAuditA
 	if acc.AccountGroup == "" {
 		return errors.New("fp_audit_accounts.account_group is required")
 	}
-	taken, err := fpAuditAccountGroupTaken(tx, acc.AccountGroup)
+	taken, err := fpAuditAccountGroupTaken(tx, acc.AccountGroup, 0)
 	if err != nil {
 		return err
 	}
@@ -2515,9 +2566,12 @@ func retireFpAuditAccountTx(tx *gorm.DB, id, now int64) (*FpAuditAccount, error)
 	return &old, nil
 }
 
-func fpAuditAccountGroupTaken(tx *gorm.DB, group string) (bool, error) {
+// fpAuditAccountGroupTaken reports whether an active account other than
+// exceptID (0 for none) holds group.
+func fpAuditAccountGroupTaken(tx *gorm.DB, group string, exceptID int64) (bool, error) {
 	var ids []int64
-	if err := tx.Model(&FpAuditAccount{}).Where("active_group = ?", group).Limit(1).Pluck("id", &ids).Error; err != nil {
+	if err := tx.Model(&FpAuditAccount{}).Where("active_group = ? AND id <> ?", group, exceptID).
+		Limit(1).Pluck("id", &ids).Error; err != nil {
 		return false, err
 	}
 	return len(ids) > 0, nil
@@ -2528,9 +2582,13 @@ func fpAuditAccountGroupTakenMessage(group string) error {
 }
 
 // fpAuditAccountCreateError turns a failed create into the group refusal
-// when the group has an active account after all: a concurrent create that
-// passed the pre-check fails on the unique index with the driver's error.
-func fpAuditAccountCreateError(group string, err error) error {
+// when, after the rollback, an account other than retiringID (the account a
+// rotation retires, 0 for a plain create) holds the group: a concurrent
+// create that passed the pre-check fails on the unique index with the
+// driver's error. Any other failure is returned as it is; the rollback
+// leaves the account a failed rotation retires active again, so that one is
+// never counted.
+func fpAuditAccountCreateError(group string, retiringID int64, err error) error {
 	if err == nil || group == "" {
 		return err
 	}
@@ -2538,7 +2596,7 @@ func fpAuditAccountCreateError(group string, err error) error {
 	if errors.As(err, &message) {
 		return err
 	}
-	if taken, checkErr := fpAuditAccountGroupTaken(DB, group); checkErr == nil && taken {
+	if taken, checkErr := fpAuditAccountGroupTaken(DB, group, retiringID); checkErr == nil && taken {
 		return fpAuditAccountGroupTakenMessage(group)
 	}
 	return err
@@ -2594,62 +2652,40 @@ type FpPassiveStatKey struct {
 }
 
 // MergeFpPassiveStat adds a delta to the row of key in one transaction: it
-// reads the row with lockForUpdate, lets apply merge the delta into it in
-// memory, then updates it, or inserts it when it does not exist. An insert
-// that loses a race on idx_fp_passive_stats_key is retried once as an
-// update. apply runs inside the transaction and must not use DB. UpdatedAt
-// is set to now.
+// inserts the row with zero counters unless it exists (clause.OnConflict
+// DoNothing on idx_fp_passive_stats_key), reads it with lockForUpdate, lets
+// apply merge the delta into it in memory, then writes it back. The insert
+// comes first, so the locking read always finds the row: of two first
+// merges of one key, the second waits for the first one's insert. Locking
+// reads of the missing row would take MySQL gap locks, and the two inserts
+// would then deadlock. apply runs inside the transaction and must not use
+// DB. UpdatedAt is set to now.
 func MergeFpPassiveStat(key FpPassiveStatKey, apply func(row *FpPassiveStat) error, now int64) error {
 	if key.NodeId == "" || key.ModelKey == "" {
 		return errors.New("fp_passive_stats: node_id and model_key are required")
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
-		merged, err := mergeExistingFpPassiveStat(tx, key, apply, now)
-		if err != nil || merged {
+		empty := FpPassiveStat{BucketHour: key.BucketHour, NodeId: key.NodeId, ChannelId: key.ChannelId, ModelKey: key.ModelKey, UpdatedAt: now}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&empty).Error; err != nil {
 			return err
 		}
-		row := FpPassiveStat{BucketHour: key.BucketHour, NodeId: key.NodeId, ChannelId: key.ChannelId, ModelKey: key.ModelKey}
+		var row FpPassiveStat
+		if err := lockForUpdate(tx).
+			Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
+				key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).
+			First(&row).Error; err != nil {
+			return err
+		}
+		id := row.Id
 		if err := apply(&row); err != nil {
 			return err
 		}
-		row.Id = 0
+		row.Id = id
 		row.BucketHour, row.NodeId, row.ChannelId, row.ModelKey = key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey
 		row.UpdatedAt = now
-		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
-		if result.Error != nil || result.RowsAffected == 1 {
-			return result.Error
-		}
-		merged, err = mergeExistingFpPassiveStat(tx, key, apply, now)
-		if err == nil && !merged {
-			err = errors.New("fp_passive_stats: the row of a conflicting insert is missing")
-		}
-		return err
+		// UpdateColumns keeps now: Updates would replace it with the clock.
+		return tx.Model(&row).Select("*").Omit("id").UpdateColumns(&row).Error
 	})
-}
-
-func mergeExistingFpPassiveStat(tx *gorm.DB, key FpPassiveStatKey, apply func(row *FpPassiveStat) error, now int64) (bool, error) {
-	var rows []FpPassiveStat
-	if err := lockForUpdate(tx).
-		Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
-			key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).
-		Limit(1).Find(&rows).Error; err != nil {
-		return false, err
-	}
-	if len(rows) == 0 {
-		return false, nil
-	}
-	row := rows[0]
-	id := row.Id
-	if err := apply(&row); err != nil {
-		return false, err
-	}
-	row.Id = id
-	row.BucketHour, row.NodeId, row.ChannelId, row.ModelKey = key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey
-	row.UpdatedAt = now
-	if err := tx.Model(&row).Select("*").Omit("id").Updates(&row).Error; err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // FpPassiveAlarmFilter selects alarms; empty fields match everything.

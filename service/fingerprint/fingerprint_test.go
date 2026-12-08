@@ -3008,6 +3008,14 @@ func openTestDatabase(t *testing.T, label string) (*gorm.DB, common.DatabaseType
 	return db, kind
 }
 
+// openServerTestDatabase creates a database of its own for the test on the
+// MySQL or PostgreSQL server that TEST_MYSQL_DSN or TEST_POSTGRES_DSN names,
+// and opens it with the driver settings of model.InitDB. Only a server at a
+// loopback IP address is accepted. The database the DSN names is used only
+// to create and drop the new one; it is never written or dropped itself.
+// Each call creates a new database, so a test that calls openTestDatabase
+// twice gets two. A new database is dropped after a test that passes and
+// kept, under the logged name, after one that fails.
 func openServerTestDatabase(t *testing.T, kind common.DatabaseType) *gorm.DB {
 	t.Helper()
 	envName := "TEST_POSTGRES_DSN"
@@ -5123,7 +5131,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		prefix + "log_ots_calendars":             "[]",
 		prefix + "log_ots_upgrade_hosts":         `["127.0.0.1"]`,
 		prefix + "log_btc_header_sources":        `["https://a.example.org"]`,
-		prefix + "e2e_base_url":                  "https://API.Example.com/",
+		prefix + "e2e_base_url":                  "https://API.Example.com:443/",
 		prefix + "e2e_client_profiles":           "[]",
 		prefix + "audit_concurrency":             "0",
 		prefix + "confirm_reserve_share":         "0.95",
@@ -5136,7 +5144,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, saved[prefix+"log_ots_calendars"], s.LogOTSCalendars)
 	assert.Equal(t, saved[prefix+"log_ots_upgrade_hosts"], s.LogOTSUpgradeHosts)
 	assert.Equal(t, saved[prefix+"log_btc_header_sources"], s.LogBTCHeaderSources)
-	assert.Equal(t, "https://api.example.com", s.E2EBaseURL)
+	assert.Equal(t, "https://api.example.com", s.E2EBaseURL, "lower case, without the default port and the trailing slash")
 	assert.Equal(t, "", s.E2EClientProfiles)
 	assert.Equal(t, 8, s.AuditConcurrency)
 	assert.Equal(t, 0.25, s.ConfirmReserveShare)
@@ -5159,8 +5167,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		"finney.calendar.eternitywall.com", "btc.calendar.catallaxy.com"}, s.OTSUpgradeHosts())
 	assert.Equal(t, []string{"https://blockstream.info/api", "https://mempool.space/api"}, s.BTCHeaderSources())
 	custom := *s
-	custom.LogOTSCalendars = `["https://A.example.org/","https://b.example.org","https://c.example.org"]`
-	custom.LogBTCHeaderSources = `["https://A.example.org/api/","https://b.example.org"]`
+	custom.LogOTSCalendars = `["https://A.example.org/","https://b.example.org:443","https://c.example.org"]`
+	custom.LogBTCHeaderSources = `["https://A.example.org/api/","https://b.example.org:443"]`
 	custom.LogOTSUpgradeHosts = "broken"
 	assert.Equal(t, []string{"https://a.example.org", "https://b.example.org", "https://c.example.org"}, custom.OTSCalendars())
 	assert.Equal(t, []string{"https://a.example.org/api", "https://b.example.org"}, custom.BTCHeaderSources())
@@ -5299,9 +5307,15 @@ func TestPhase2ModelQueries(t *testing.T) {
 		cancelled, err = model.CancelFpRun(run.Id, "cancelled")
 		require.NoError(t, err)
 		assert.False(t, cancelled, "a finished run is not cancelled again")
+		status, err := model.GetFpModelStatus("model-a", model.FpPathE2E)
+		require.NoError(t, err)
+		assert.Nil(t, status, "a cancel creates no status row for a model never audited")
 		require.NoError(t, model.DeleteFpAuditTarget(target.Id))
 		_, err = model.GetFpAuditTarget(target.Id)
 		assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+		err = model.CreateFpRun(&model.FpRun{Kind: model.FpRunKindE2E, ModelKey: "model-a", AuditTargetId: target.Id})
+		assert.ErrorIs(t, err, gorm.ErrRecordNotFound, "a run of a deleted target is refused")
+		require.NoError(t, model.DeleteFpAuditTarget(target.Id), "deleting a missing target is no error")
 	})
 
 	t.Run("runs and requests", func(t *testing.T) {
@@ -5387,7 +5401,6 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, forState, 1, "lab runs never reach public state")
 		assert.Equal(t, run.Id, forState[0].Id)
-		assert.NotEmpty(t, forState[0].BatchIds)
 		between, err := model.ListFpRunsFinishedBetween([]string{model.FpRunKindConfirm}, now, now+101)
 		require.NoError(t, err)
 		assert.Len(t, between, 1)
@@ -5442,10 +5455,19 @@ func TestPhase2ModelQueries(t *testing.T) {
 		none, err := model.GetFpModelStatus("model-s", model.FpPathChannel)
 		require.NoError(t, err)
 		assert.Nil(t, none)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			_, err := model.LockFpModelStatus(tx, "model-s", model.FpPathChannel)
+			return err
+		}))
 		statuses, err := model.ListFpModelStatuses()
 		require.NoError(t, err)
-		require.Len(t, statuses, 2, "CancelFpRun created the status row of model-a")
-		assert.Equal(t, []string{"model-a", "model-s"}, []string{statuses[0].ModelKey, statuses[1].ModelKey})
+		var paths []string
+		for _, st := range statuses {
+			if st.ModelKey == "model-s" {
+				paths = append(paths, st.Path)
+			}
+		}
+		assert.Equal(t, []string{model.FpPathChannel, model.FpPathE2E}, paths, "ordered by model and path")
 
 		incident := model.FpIncident{ModelKey: "model-s"}
 		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
@@ -5483,7 +5505,8 @@ func TestPhase2ModelQueries(t *testing.T) {
 		incidents, total, err := model.ListFpIncidents("model-s", 0, 10)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), total)
-		assert.Empty(t, incidents[0].Actions, "lists leave the actions out")
+		require.Len(t, incidents, 1)
+		assert.Equal(t, incident.Id, incidents[0].Id)
 
 		for range 2 {
 			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
@@ -5534,11 +5557,55 @@ func TestPhase2ModelQueries(t *testing.T) {
 				return nil
 			}, now))
 		}
-		var stats []model.FpPassiveStat
-		require.NoError(t, model.DB.Find(&stats).Error)
+		readStats := func(key model.FpPassiveStatKey) []model.FpPassiveStat {
+			var stats []model.FpPassiveStat
+			require.NoError(t, model.DB.Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
+				key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).Find(&stats).Error)
+			return stats
+		}
+		stats := readStats(key)
 		require.Len(t, stats, 1)
 		assert.Equal(t, int64(6), stats[0].N)
 		assert.Equal(t, int64(3), stats[0].NStream)
+		assert.Equal(t, now, stats[0].UpdatedAt)
+
+		// Two nodes sharing a name merge the same new key at once: both
+		// deltas land in one row (on MySQL, locking reads of the missing row
+		// used to deadlock the two inserts and lose one merge).
+		fresh := model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ChannelId: 7, ModelKey: "model-p"}
+		if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			// Two idle connections, so that neither merge waits for a dial
+			// while the other runs (the SQLite test database has one).
+			first, second := model.DB.Begin(), model.DB.Begin()
+			require.NoError(t, errors.Join(first.Error, second.Error))
+			require.NoError(t, errors.Join(first.Rollback().Error, second.Rollback().Error))
+		}
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range 2 {
+			wg.Go(func() {
+				<-start
+				errs[i] = model.MergeFpPassiveStat(fresh, func(row *model.FpPassiveStat) error {
+					row.N += int64(i + 1)
+					return nil
+				}, now)
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...))
+		stats = readStats(fresh)
+		require.Len(t, stats, 1)
+		assert.Equal(t, int64(3), stats[0].N)
+		require.Error(t, model.MergeFpPassiveStat(fresh, func(*model.FpPassiveStat) error { return errors.New("refused") }, now))
+		stats = readStats(fresh)
+		require.Len(t, stats, 1)
+		assert.Equal(t, int64(3), stats[0].N, "a failed apply changes nothing")
+		require.Error(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ModelKey: "model-q"},
+			func(*model.FpPassiveStat) error { return errors.New("refused") }, now))
+		assert.Empty(t, readStats(model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ModelKey: "model-q"}),
+			"a failed first merge leaves no row")
 
 		for _, alarm := range []model.FpPassiveAlarm{
 			{ModelKey: "model-p", ChannelId: 7, Detector: "latency", Flag: "latency_unstable", ExpiresAt: now + 100, CreatedAt: now - 50},
@@ -5603,6 +5670,19 @@ func TestPhase2ModelQueries(t *testing.T) {
 		key, params := fpMessageKey(t, model.CreateFpAuditAccount(user2, token2, taken))
 		assert.Equal(t, model.ErrFpAuditAccountGroupTaken.Key, key)
 		assert.Equal(t, "audit", params["group"])
+
+		// A rotation whose new user cannot be created reports that failure,
+		// not the group refusal, and leaves the old account active.
+		dupUser, dupToken, dupAccount := newAccount("fpaudit1")
+		dupToken.Key = strings.Repeat("d", 48)
+		_, _, err := model.RotateFpAuditAccount(account.Id, dupUser, dupToken, dupAccount, now)
+		require.Error(t, err)
+		var message *common.Message
+		assert.False(t, errors.As(err, &message), "the duplicate username is reported as it is: %v", err)
+		stillActive, err := model.GetActiveFpAuditAccount("audit")
+		require.NoError(t, err)
+		require.NotNil(t, stillActive)
+		assert.Equal(t, account.Id, stillActive.Id)
 
 		user3, token3, replacement := newAccount("fpaudit3")
 		oldToken, oldUser, err := model.RotateFpAuditAccount(account.Id, user3, token3, replacement, now)

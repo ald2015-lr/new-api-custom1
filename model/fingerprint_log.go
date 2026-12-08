@@ -361,19 +361,17 @@ func UpdateFpAnchor(id int64, fromStatus string, fields map[string]any) (bool, e
 		return true, nil
 	}
 	// MySQL counts only changed rows: an update in the same second that
-	// writes the stored values matches without changing anything.
+	// writes the stored values matches without changing anything. An update
+	// that moves the anchor out of fromStatus always changes the row, so
+	// when it matched none it lost the race.
+	if status, ok := updates["status"].(string); ok && status != fromStatus {
+		return false, nil
+	}
 	var count int64
 	if err := DB.Model(&FpAnchor{}).Where("id = ? AND status = ?", id, fromStatus).Count(&count).Error; err != nil {
 		return false, err
 	}
-	return count == 1 && !changesFpAnchorStatus(fromStatus, updates), nil
-}
-
-// changesFpAnchorStatus reports whether updates moves the anchor out of
-// fromStatus; such an update that matched no row lost the race.
-func changesFpAnchorStatus(fromStatus string, updates map[string]any) bool {
-	status, ok := updates["status"].(string)
-	return ok && status != fromStatus
+	return count == 1, nil
 }
 
 // ListDueFpAnchors returns the anchors in status whose next attempt is due

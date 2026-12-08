@@ -30,9 +30,12 @@ const (
 	// baseline. It is started by an administrator, never scheduled.
 	SystemTaskTypeFingerprintRegister = "fingerprint_register"
 	// Scheduled tasks of the fingerprint audits: the end-to-end, confirm and
-	// channel diagnosis runners, reference calls (drift, LINEUP pool), daily
+	// channel diagnosis runners, reference calls (drift, LINEUP pool), hourly
 	// maintenance, transparency log checkpoints and external anchors, the
-	// probe batch lifecycle, passive detection and token framing capture.
+	// probe batch lifecycle and passive detection. The last one,
+	// SystemTaskTypeFingerprintFraming, measures the token framing of a
+	// reference; like registration, it is started by an administrator, never
+	// scheduled.
 	SystemTaskTypeFingerprintE2E            = "fingerprint_e2e_audit"
 	SystemTaskTypeFingerprintConfirm        = "fingerprint_confirm"
 	SystemTaskTypeFingerprintChannelDiag    = "fingerprint_channel_diag"

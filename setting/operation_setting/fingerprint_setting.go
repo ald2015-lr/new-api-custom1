@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -382,12 +383,25 @@ var fingerprintReservedOptions = []string{
 	"audit_account_rotation_days",
 }
 
+// fingerprintStringCheck is the validation result of one text setting value.
+type fingerprintStringCheck struct {
+	value string
+	valid bool
+}
+
+// fingerprintStringChecks holds, per text setting name, the result for the
+// value GetFingerprintSetting saw last, so the JSON lists and URLs are
+// parsed again only after the stored value changes.
+var fingerprintStringChecks sync.Map
+
 // GetFingerprintSetting returns a snapshot of the settings in which every
 // value outside its accepted range is replaced by its default. Changing the
 // returned value changes nothing else; settings are saved through the option
 // API (model.UpdateOption). It reads under common.OptionMapRWMutex, which the
 // option loader holds while it writes the settings, so it must not be called
-// by code that already holds that lock.
+// by code that already holds that lock. A call copies the settings and
+// checks the numeric ranges; a text setting is validated again only when its
+// value changed since the last call.
 func GetFingerprintSetting() *FingerprintSetting {
 	common.OptionMapRWMutex.RLock()
 	snapshot := fingerprintSetting
@@ -407,7 +421,13 @@ func GetFingerprintSetting() *FingerprintSetting {
 	}
 	for name, option := range fingerprintStringOptions {
 		value := option.field(&snapshot)
-		if option.validate(FingerprintOptionKeyPrefix+name, *value) != nil {
+		stored, _ := fingerprintStringChecks.Load(name)
+		check, cached := stored.(fingerprintStringCheck)
+		if !cached || check.value != *value {
+			check = fingerprintStringCheck{value: *value, valid: option.validate(FingerprintOptionKeyPrefix+name, *value) == nil}
+			fingerprintStringChecks.Store(name, check)
+		}
+		if !check.valid {
 			*value = *option.field(&defaultFingerprintSetting)
 		}
 	}
@@ -605,9 +625,10 @@ func validFingerprintDNSHost(host string) bool {
 }
 
 // normalizeFingerprintOrigin returns a valid origin in lower case without a
-// trailing slash.
+// trailing slash and without the default port 443, so equal origins compare
+// equal.
 func normalizeFingerprintOrigin(value string) string {
-	return strings.TrimSuffix(strings.ToLower(value), "/")
+	return strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(value), "/"), ":443")
 }
 
 func validateFingerprintLogID(key, value string) error {
@@ -792,7 +813,8 @@ func (s *FingerprintSetting) OTSUpgradeHosts() []string {
 }
 
 // BTCHeaderSources returns the Bitcoin block header source URLs, with the
-// host in lower case and without a trailing slash.
+// host in lower case, without the default port 443 and without a trailing
+// slash.
 func (s *FingerprintSetting) BTCHeaderSources() []string {
 	sources := fingerprintStringList(s.LogBTCHeaderSources, defaultFingerprintSetting.LogBTCHeaderSources, validateFingerprintHeaderSources)
 	for i, source := range sources {
@@ -800,7 +822,7 @@ func (s *FingerprintSetting) BTCHeaderSources() []string {
 		if err != nil {
 			continue
 		}
-		sources[i] = "https://" + strings.ToLower(parsed.Host) + strings.TrimSuffix(parsed.EscapedPath(), "/")
+		sources[i] = "https://" + strings.ToLower(parsed.Hostname()) + strings.TrimSuffix(parsed.EscapedPath(), "/")
 	}
 	return sources
 }
