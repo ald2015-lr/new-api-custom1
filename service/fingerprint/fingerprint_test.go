@@ -44,6 +44,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -60,6 +61,7 @@ import (
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/glebarez/sqlite"
@@ -71,6 +73,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"gorm.io/gorm/schema"
 )
 
 // referenceTolerance is the relative tolerance of every comparison with a
@@ -2937,9 +2940,22 @@ func (d *deadlineRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
 // testDataKey seals the bank and the registration state in these tests.
 var testDataKey = strings.Repeat("ab", 32)
 
+// fpTestTables are every fingerprint table, in the order of model/main.go.
+func fpTestTables() []any {
+	return []any{
+		&model.FpMethodVersion{}, &model.FpReference{}, &model.FpBaseline{}, &model.FpProbeBatch{},
+		&model.FpRun{}, &model.FpProbeResult{}, &model.FpPassiveStat{}, &model.FpModelStatus{},
+		&model.FpIncident{}, &model.FpEvalResult{}, &model.FpSentinel{}, &model.FpLogEntry{},
+		&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
+		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
+		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
+	}
+}
+
 // useTestDatabase points model.DB at a fresh database holding the
-// fingerprint tables and channels, sets the main database type the model
-// layer branches on (both restored after the test), and sets the data key.
+// fingerprint tables, channels, users and tokens, sets the main database
+// type the model layer branches on (both restored after the test), and sets
+// the data key.
 //
 // By default (or with FP_TEST_DB=sqlite) the database is an in-memory
 // SQLite one. FP_TEST_DB=mysql or FP_TEST_DB=postgres runs the test on
@@ -2952,12 +2968,29 @@ var testDataKey = strings.Repeat("ab", 32)
 // See openServerTestDatabase for what is created and removed there.
 func useTestDatabase(t *testing.T) {
 	t.Helper()
+	db, kind := openTestDatabase(t, "")
+	require.NoError(t, db.AutoMigrate(append(fpTestTables(), &model.Channel{}, &model.User{}, &model.Token{})...))
+	previousDB, previousType := model.DB, common.MainDatabaseType()
+	model.DB = db
+	common.SetMainDatabaseType(kind)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousType)
+	})
+	t.Setenv(DataKeyEnv, testDataKey)
+}
+
+// openTestDatabase opens an empty database of the FP_TEST_DB kind (see
+// useTestDatabase), closed and removed after the test. label tells apart
+// the SQLite databases of one test.
+func openTestDatabase(t *testing.T, label string) (*gorm.DB, common.DatabaseType) {
+	t.Helper()
 	kind := common.DatabaseType(os.Getenv("FP_TEST_DB"))
 	var db *gorm.DB
 	switch kind {
 	case "", common.DatabaseTypeSQLite:
 		kind = common.DatabaseTypeSQLite
-		name := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+		name := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()) + label
 		var err error
 		db, err = gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 		require.NoError(t, err)
@@ -2972,25 +3005,9 @@ func useTestDatabase(t *testing.T) {
 	default:
 		t.Fatalf("FP_TEST_DB must be empty, %q, %q or %q, not %q", common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL, kind)
 	}
-	require.NoError(t, db.AutoMigrate(&model.FpMethodVersion{}, &model.FpReference{}, &model.FpBaseline{}, &model.FpProbeBatch{},
-		&model.FpRun{}, &model.FpProbeResult{}, &model.FpEvalResult{}, &model.Channel{}))
-	previousDB, previousType := model.DB, common.MainDatabaseType()
-	model.DB = db
-	common.SetMainDatabaseType(kind)
-	t.Cleanup(func() {
-		model.DB = previousDB
-		common.SetMainDatabaseType(previousType)
-	})
-	t.Setenv(DataKeyEnv, testDataKey)
+	return db, kind
 }
 
-// openServerTestDatabase creates a database of its own for the test on the
-// MySQL or PostgreSQL server that TEST_MYSQL_DSN or TEST_POSTGRES_DSN names,
-// and opens it with the driver settings of model.InitDB. Only a server at a
-// loopback IP address is accepted. The database the DSN names is used only
-// to create and drop the new one; it is never written or dropped itself. The new database is dropped
-// after a test that passes and kept, under the logged name, after one that
-// fails.
 func openServerTestDatabase(t *testing.T, kind common.DatabaseType) *gorm.DB {
 	t.Helper()
 	envName := "TEST_POSTGRES_DSN"
@@ -4581,4 +4598,1163 @@ func TestCalibrationHonestControl(t *testing.T) {
 	broken.P0 = math.NaN()
 	_, err = Calibrate(CalibrationInput{Scope: "nan", KBF: &broken}, def, Deps{})
 	assert.Error(t, err)
+}
+
+// fpPhase2AddedColumns are the columns phase 2 adds to the tables of phase 1.
+var fpPhase2AddedColumns = map[string][]string{
+	"fp_baselines":     {"verified_at", "drift_run_id", "stale_at", "stale_reason"},
+	"fp_probe_batches": {"max_uses", "max_days", "reveal_delay_days", "reviewed_at", "reviewed_by"},
+	"fp_runs": {"network_policy", "scheduled_at", "window_end", "seed", "plan_hash", "trigger_kind",
+		"trigger_ref", "confirm_of", "audit_target_id", "valid_layers", "decision_reason", "bh_state",
+		"e_value", "monitored_at", "probes_sent", "budget_day", "budget_line", "reserved_tokens",
+		"ref_reserved_tokens", "reserved_usd", "ref_reserved_usd", "ref_tokens_used", "ref_cost_usd",
+		"settled_at", "heartbeat_at"},
+	"fp_passive_stats": {"n_stream", "n_usage_estimated", "n_cache_eligible", "n_reasoning_eligible",
+		"latency_hist", "tps_ns_hist", "token_delta_hist", "token_skip_reasons", "usage_states", "request_id_classes"},
+	"fp_model_status": {"reason", "baseline_id", "audit_target_id", "method_version", "review_since",
+		"e_alarm_run_id", "l1_flag_at", "confirm_attempts", "state_log_index", "notes"},
+	"fp_incidents":   {"recovered_at"},
+	"fp_log_entries": {"model_key", "subject"},
+	"fp_anchors": {"target", "digest", "request_body", "external_id", "external_index", "attempts",
+		"next_attempt_at", "last_error", "alerted_at", "updated_at"},
+}
+
+// fpPhase2AddedIndexes are the indexes phase 2 adds to the tables of phase 1.
+var fpPhase2AddedIndexes = []string{
+	"idx_fp_runs_finished", "idx_fp_log_entries_type", "idx_fp_log_entries_model",
+	"idx_fp_log_entries_subject", "idx_fp_anchors_target", "idx_fp_anchors_due",
+}
+
+// fpPhase2NewTables are the tables phase 2 creates.
+var fpPhase2NewTables = []string{
+	"fp_log_state", "fp_audit_accounts", "fp_passive_alarms", "fp_token_framings",
+	"fp_audit_targets", "fp_run_requests", "fp_budget_days", "fp_admin_notices",
+}
+
+// fpPhase1Shape derives the phase-1 shape of a table from its model: the
+// fields of the added columns are left out and the added indexes are cut
+// from the tags. The other tags did not change in phase 2, so the shape
+// migrates to the phase-1 schema.
+func fpPhase1Shape(t *testing.T, value any, table string) any {
+	t.Helper()
+	parsed, err := schema.Parse(value, &sync.Map{}, schema.NamingStrategy{})
+	require.NoError(t, err)
+	typ := reflect.TypeOf(value).Elem()
+	var fields []reflect.StructField
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		if slices.Contains(fpPhase2AddedColumns[table], parsed.LookUpField(field.Name).DBName) {
+			continue
+		}
+		var parts []string
+		for part := range strings.SplitSeq(field.Tag.Get("gorm"), ";") {
+			added := slices.ContainsFunc(fpPhase2AddedIndexes, func(index string) bool {
+				return strings.Contains(part, ":"+index+",") || strings.HasSuffix(part, ":"+index)
+			})
+			if !added {
+				parts = append(parts, part)
+			}
+		}
+		field.Tag = reflect.StructTag(`gorm:"` + strings.Join(parts, ";") + `"`)
+		fields = append(fields, field)
+	}
+	return reflect.New(reflect.StructOf(fields)).Interface()
+}
+
+// fpDDLRecorder is a GORM logger that keeps the schema statements it sees.
+type fpDDLRecorder struct {
+	mu         sync.Mutex
+	statements []string
+}
+
+func (r *fpDDLRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
+func (r *fpDDLRecorder) Info(context.Context, string, ...any)     {}
+func (r *fpDDLRecorder) Warn(context.Context, string, ...any)     {}
+func (r *fpDDLRecorder) Error(context.Context, string, ...any)    {}
+
+func (r *fpDDLRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	statement, _ := fc()
+	statement = strings.TrimSpace(statement)
+	verb, _, _ := strings.Cut(statement, " ")
+	switch strings.ToUpper(verb) {
+	case "CREATE", "ALTER", "DROP", "COMMENT", "RENAME", "TRUNCATE":
+		r.mu.Lock()
+		r.statements = append(r.statements, statement)
+		r.mu.Unlock()
+	}
+}
+
+// fpSchemaSnapshot describes the columns and indexes of every fingerprint
+// table as the database reports them.
+func fpSchemaSnapshot(t *testing.T, db *gorm.DB) map[string][]string {
+	t.Helper()
+	snapshot := map[string][]string{}
+	for _, value := range fpTestTables() {
+		table := value.(schema.Tabler).TableName()
+		columns, err := db.Migrator().ColumnTypes(value)
+		require.NoError(t, err)
+		var lines []string
+		for _, column := range columns {
+			full, _ := column.ColumnType()
+			nullable, nullableOK := column.Nullable()
+			def, defOK := column.DefaultValue()
+			length, lengthOK := column.Length()
+			unique, uniqueOK := column.Unique()
+			primary, primaryOK := column.PrimaryKey()
+			lines = append(lines, fmt.Sprintf("column %s %s %s null=%v/%v default=%q/%v length=%d/%v unique=%v/%v primary=%v/%v",
+				column.Name(), column.DatabaseTypeName(), full, nullable, nullableOK, def, defOK,
+				length, lengthOK, unique, uniqueOK, primary, primaryOK))
+		}
+		indexes, err := db.Migrator().GetIndexes(value)
+		require.NoError(t, err)
+		for _, index := range indexes {
+			unique, uniqueOK := index.Unique()
+			primary, primaryOK := index.PrimaryKey()
+			lines = append(lines, fmt.Sprintf("index %s %v unique=%v/%v primary=%v/%v",
+				index.Name(), index.Columns(), unique, uniqueOK, primary, primaryOK))
+		}
+		slices.Sort(lines)
+		snapshot[table] = lines
+	}
+	return snapshot
+}
+
+// TestPhase2SchemaIsAdditiveAndIdempotent upgrades a phase-1 schema holding
+// rows: the migration only creates the 8 new tables, adds the 67 new columns
+// and creates the 6 new indexes; a second migration changes nothing; the
+// upgraded schema equals a fresh one; old rows read the phase-1 meaning of
+// every new column; no column has a reserved name; and the new float
+// columns refuse NaN.
+func TestPhase2SchemaIsAdditiveAndIdempotent(t *testing.T) {
+	upgraded, _ := openTestDatabase(t, "_upgraded")
+	fresh, _ := openTestDatabase(t, "_fresh")
+
+	for _, value := range fpTestTables() {
+		table := value.(schema.Tabler).TableName()
+		if slices.Contains(fpPhase2NewTables, table) {
+			continue
+		}
+		if _, altered := fpPhase2AddedColumns[table]; altered {
+			require.NoError(t, upgraded.Table(table).AutoMigrate(fpPhase1Shape(t, value, table)), table)
+		} else {
+			require.NoError(t, upgraded.AutoMigrate(value), table)
+		}
+	}
+	// Rows written by phase 1, naming phase-1 columns only.
+	for _, row := range []struct {
+		statement string
+		args      []any
+	}{
+		{"INSERT INTO fp_baselines (model_key, source_type, status) VALUES (?, ?, ?)", []any{"model-a", "official", "active"}},
+		{"INSERT INTO fp_probe_batches (batch_id, layer, status, content_encrypted) VALUES (?, ?, ?, ?)", []any{"batch-1", "kbf", "active", false}},
+		{"INSERT INTO fp_runs (kind, model_key, status) VALUES (?, ?, ?)", []any{"baseline", "model-a", "succeeded"}},
+		{"INSERT INTO fp_passive_stats (bucket_hour, node_id, model_key, n) VALUES (?, ?, ?, ?)", []any{3600, "node-1", "model-a", 5}},
+		{"INSERT INTO fp_model_status (model_key, path, state) VALUES (?, ?, ?)", []any{"model-a", "e2e", "pending"}},
+		{"INSERT INTO fp_incidents (model_key, opened_at) VALUES (?, ?)", []any{"model-a", 100}},
+		{"INSERT INTO fp_log_entries (log_index, type) VALUES (?, ?)", []any{0, "genesis"}},
+		{"INSERT INTO fp_anchors (checkpoint_size, kind, status) VALUES (?, ?, ?)", []any{1, "ots", "pending"}},
+	} {
+		require.NoError(t, upgraded.Exec(row.statement, row.args...).Error, row.statement)
+	}
+
+	recorder := &fpDDLRecorder{}
+	require.NoError(t, upgraded.Session(&gorm.Session{Logger: recorder}).AutoMigrate(fpTestTables()...))
+	addColumn := regexp.MustCompile("^ALTER TABLE [`\"]?(\\w+)[`\"]? ADD [`\"]?(\\w+)[`\"]? ")
+	createTable := regexp.MustCompile("^CREATE TABLE [`\"]?(\\w+)[`\"]?")
+	createIndex := regexp.MustCompile("^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?[`\"]?(\\w+)[`\"]? ON [`\"]?(\\w+)[`\"]?")
+	var addedColumns, createdTables, oldTableIndexes, other []string
+	for _, statement := range recorder.statements {
+		if match := addColumn.FindStringSubmatch(statement); match != nil {
+			addedColumns = append(addedColumns, match[1]+"."+match[2])
+		} else if match := createTable.FindStringSubmatch(statement); match != nil {
+			createdTables = append(createdTables, match[1])
+		} else if match := createIndex.FindStringSubmatch(statement); match != nil {
+			if !slices.Contains(fpPhase2NewTables, match[2]) {
+				oldTableIndexes = append(oldTableIndexes, match[1])
+			}
+		} else {
+			other = append(other, statement)
+		}
+	}
+	var wantColumns []string
+	for table, columns := range fpPhase2AddedColumns {
+		for _, column := range columns {
+			wantColumns = append(wantColumns, table+"."+column)
+		}
+	}
+	require.Len(t, wantColumns, 67)
+	assert.ElementsMatch(t, wantColumns, addedColumns, "added columns")
+	assert.ElementsMatch(t, fpPhase2NewTables, createdTables, "created tables")
+	assert.ElementsMatch(t, fpPhase2AddedIndexes, oldTableIndexes, "indexes created on phase-1 tables")
+	assert.Empty(t, other, "no other schema statement (no DROP, no column change)")
+
+	second := &fpDDLRecorder{}
+	require.NoError(t, upgraded.Session(&gorm.Session{Logger: second}).AutoMigrate(fpTestTables()...))
+	assert.Empty(t, second.statements, "a second migration changes nothing")
+
+	require.NoError(t, fresh.AutoMigrate(fpTestTables()...))
+	assert.Equal(t, fpSchemaSnapshot(t, fresh), fpSchemaSnapshot(t, upgraded), "upgraded and fresh schemas")
+
+	// Old rows read the phase-1 meaning of every new column.
+	var run model.FpRun
+	require.NoError(t, upgraded.First(&run).Error)
+	assert.Equal(t, "", run.TriggerKind)
+	assert.Equal(t, "", run.NetworkPolicy)
+	assert.Zero(t, run.HeartbeatAt)
+	assert.Zero(t, run.ProbesSent)
+	assert.Zero(t, run.EValue)
+	assert.Equal(t, model.FpLogIndexNone, run.LogIndex)
+	var anchor model.FpAnchor
+	require.NoError(t, upgraded.First(&anchor).Error)
+	assert.Equal(t, int64(-1), anchor.ExternalIndex)
+	assert.Equal(t, "", anchor.Target)
+	assert.Zero(t, anchor.NextAttemptAt)
+	var status model.FpModelStatus
+	require.NoError(t, upgraded.First(&status).Error)
+	assert.Equal(t, int64(-1), status.StateLogIndex)
+	assert.Zero(t, status.ReviewSince)
+	var baseline model.FpBaseline
+	require.NoError(t, upgraded.First(&baseline).Error)
+	assert.Zero(t, baseline.VerifiedAt)
+	assert.Equal(t, "", baseline.StaleReason)
+	var batch model.FpProbeBatch
+	require.NoError(t, upgraded.First(&batch).Error)
+	assert.Zero(t, batch.MaxUses)
+	assert.Zero(t, batch.ReviewedAt)
+	var incident model.FpIncident
+	require.NoError(t, upgraded.First(&incident).Error)
+	assert.Zero(t, incident.RecoveredAt)
+	var entry model.FpLogEntry
+	require.NoError(t, upgraded.First(&entry).Error)
+	assert.Equal(t, "", entry.Subject)
+	assert.Equal(t, "", entry.ModelKey)
+	var stat model.FpPassiveStat
+	require.NoError(t, upgraded.First(&stat).Error)
+	assert.Equal(t, int64(5), stat.N)
+	assert.Zero(t, stat.NStream)
+	assert.Equal(t, "", stat.UsageStates)
+
+	reserved := []string{"trigger", "group", "key", "window", "lines", "day", "match"}
+	for _, value := range fpTestTables() {
+		columns, err := upgraded.Migrator().ColumnTypes(value)
+		require.NoError(t, err)
+		for _, column := range columns {
+			assert.NotContains(t, reserved, strings.ToLower(column.Name()), value.(schema.Tabler).TableName())
+		}
+	}
+
+	nan := math.NaN()
+	for name, row := range map[string]any{
+		"fp_runs.e_value":              &model.FpRun{EValue: nan},
+		"fp_runs.reserved_usd":         &model.FpRun{ReservedUsd: nan},
+		"fp_runs.ref_reserved_usd":     &model.FpRun{RefReservedUsd: nan},
+		"fp_runs.ref_cost_usd":         &model.FpRun{RefCostUsd: math.Inf(1)},
+		"fp_run_requests.cost_usd":     &model.FpRunRequest{CostUsd: nan},
+		"fp_budget_days.reserved_usd":  &model.FpBudgetDay{ReservedUsd: nan},
+		"fp_budget_days.spent_usd":     &model.FpBudgetDay{SpentUsd: math.Inf(-1)},
+		"fp_passive_alarms.p_value":    &model.FpPassiveAlarm{PValue: nan},
+		"fp_model_status.e_value (p1)": &model.FpModelStatus{ModelKey: "model-b", Path: "e2e", EValue: nan},
+	} {
+		err := upgraded.Create(row).Error
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "must be a finite number", name)
+	}
+}
+
+// fpMessageKey returns the key and parameters of a *common.Message error.
+func fpMessageKey(t *testing.T, err error) (string, map[string]any) {
+	t.Helper()
+	var message *common.Message
+	require.True(t, errors.As(err, &message), "%v is not a console message", err)
+	return message.Key, message.Params
+}
+
+// TestFingerprintSettingsPhase2 checks the validator of every phase-2
+// setting at its boundaries with the exact message keys, the reserved and
+// unknown names, the clamping getter, that every field validates at its
+// default, and the JSON-list getters.
+func TestFingerprintSettingsPhase2(t *testing.T) {
+	const (
+		rangeKey     = "Setting {{key}} must be an integer between {{min}} and {{max}}"
+		numberKey    = "Setting {{key}} must be a number between {{min}} and {{max}}"
+		boolKey      = "Value must be true or false"
+		originKey    = "Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials"
+		logIDKey     = "Setting {{key}} must be 64 lowercase hexadecimal characters"
+		calendarsKey = "Setting {{key}} must list at least {{min}} https calendars on different hosts"
+		hostsKey     = "Setting {{key}} must be a JSON list of {{min}} to {{max}} host names"
+		urlsKey      = "Setting {{key}} must be a JSON list of https URLs"
+		profilesKey  = "Setting {{key}} must be a JSON list of client profiles"
+		headerKey    = "Client profile {{id}} sets header {{header}}, which is not allowed"
+		userAgentKey = "Client profile {{id}} must set a User-Agent header"
+		reservedKey  = "Setting {{key}} is reserved for a later version"
+		unknownKey   = "Unknown fingerprint setting: {{key}}"
+	)
+	prefix := operation_setting.FingerprintOptionKeyPrefix
+
+	type row struct {
+		name, value, wantKey string
+	}
+	var rows []row
+	for _, name := range []string{"public_log_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis"} {
+		rows = append(rows, row{name, "true", ""}, row{name, "false", ""}, row{name, "1", boolKey})
+	}
+	for _, r := range []struct {
+		name     string
+		min, max int
+	}{
+		{"batch_active_per_layer", 2, 20},
+		{"e2e_low_balance_quota", 0, common.MaxWalletQuota},
+		{"audit_window_minutes", 30, 1440},
+		{"audit_concurrency", 1, 64},
+		{"audit_request_timeout_seconds", 30, 600},
+		{"confirm_window_minutes", 10, 240},
+		{"drift_interval_days", 1, 13},
+		{"channel_diag_max_channels", 0, 50},
+		{"channel_diag_daily_per_model", 0, 10},
+		{"lineup_sessions_per_batch", 8, 200},
+		{"lineup_batches", 1, 20},
+		{"probe_result_retention_days", 30, 3650},
+		{"run_request_retention_days", 7, 365},
+		{"passive_hourly_retention_days", 9, 90},
+		{"passive_retention_days", 30, 3650},
+		{"passive_confirms_per_day", 0, 48},
+	} {
+		rows = append(rows,
+			row{r.name, strconv.Itoa(r.min), ""}, row{r.name, strconv.Itoa(r.max), ""},
+			row{r.name, strconv.Itoa(r.min - 1), rangeKey}, row{r.name, strconv.Itoa(r.max + 1), rangeKey},
+			row{r.name, "1.5", rangeKey})
+	}
+	rows = append(rows,
+		row{"confirm_reserve_share", "0", ""}, row{"confirm_reserve_share", "0.9", ""},
+		row{"confirm_reserve_share", "-0.01", numberKey}, row{"confirm_reserve_share", "0.91", numberKey},
+		row{"confirm_reserve_share", "NaN", numberKey},
+		row{"budget_reserve_factor", "1", ""}, row{"budget_reserve_factor", "10", ""},
+		row{"budget_reserve_factor", "0.99", numberKey}, row{"budget_reserve_factor", "10.01", numberKey},
+	)
+	for _, name := range []string{"log_rekor_url", "e2e_base_url"} {
+		rows = append(rows,
+			row{name, "https://api.example.com", ""},
+			row{name, "https://API.Example.com:443/", ""},
+			row{name, "http://api.example.com", originKey},
+			row{name, "https://api.example.com/v1", originKey},
+			row{name, "https://user@api.example.com", originKey},
+			row{name, "https://api.example.com?x=1", originKey},
+			row{name, "https://api.example.com?", originKey},
+			row{name, "https://api.example.com#top", originKey},
+			row{name, "https://api.example.com:8443", originKey},
+			row{name, "https://203.0.113.7", originKey},
+			row{name, "https://[2001:db8::1]", originKey},
+			row{name, "https://localhost", originKey},
+			row{name, "https://api.localhost", originKey},
+			row{name, "https://intranet", originKey},
+			row{name, "https://example.123", originKey},
+			row{name, "https://-bad.example.com", originKey},
+			row{name, " https://api.example.com", originKey},
+		)
+	}
+	rows = append(rows,
+		row{"log_rekor_url", "https://rekor.sigstore.dev", ""},
+		row{"log_rekor_url", "https://rekor.sigstage.dev", ""},
+		row{"log_rekor_url", "", originKey},
+		row{"e2e_base_url", "", ""},
+		row{"log_rekor_log_id", "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d", ""},
+		row{"log_rekor_log_id", "d32f30a3c32d639c2b762205a21c7bb07788e68283a4ae6f42118723a1bea496", ""},
+		row{"log_rekor_log_id", strings.Repeat("A", 64), logIDKey},
+		row{"log_rekor_log_id", strings.Repeat("a", 63), logIDKey},
+		row{"log_rekor_log_id", strings.Repeat("a", 65), logIDKey},
+		row{"log_rekor_log_id", strings.Repeat("g", 64), logIDKey},
+		row{"log_rekor_log_id", "", logIDKey},
+	)
+	calendars := func(hosts ...string) string {
+		list := make([]string, len(hosts))
+		for i, host := range hosts {
+			list[i] = `"https://` + host + `"`
+		}
+		return "[" + strings.Join(list, ",") + "]"
+	}
+	numbered := func(count int, format string) []string {
+		list := make([]string, count)
+		for i := range list {
+			list[i] = fmt.Sprintf(format, i)
+		}
+		return list
+	}
+	rows = append(rows,
+		row{"log_ots_calendars", calendars("a.example.org", "b.example.org", "c.example.net"), ""},
+		row{"log_ots_calendars", calendars(numbered(8, "c%d.example.org")...), ""},
+		row{"log_ots_calendars", calendars("a.example.org", "b.example.org"), calendarsKey},
+		row{"log_ots_calendars", calendars(numbered(9, "c%d.example.org")...), calendarsKey},
+		row{"log_ots_calendars", calendars("a.example.org", "A.example.org", "c.example.net"), calendarsKey},
+		row{"log_ots_calendars", `["https://a.example.org","https://b.example.org","http://c.example.net"]`, calendarsKey},
+		row{"log_ots_calendars", `["https://a.example.org","https://b.example.org","https://c.example.net/x"]`, calendarsKey},
+		row{"log_ots_calendars", "not json", calendarsKey},
+		row{"log_ots_upgrade_hosts", `["alice.example.org"]`, ""},
+		row{"log_ots_upgrade_hosts", `["` + strings.Join(numbered(16, "h%d.example.org"), `","`) + `"]`, ""},
+		row{"log_ots_upgrade_hosts", `[]`, hostsKey},
+		row{"log_ots_upgrade_hosts", `["` + strings.Join(numbered(17, "h%d.example.org"), `","`) + `"]`, hostsKey},
+		row{"log_ots_upgrade_hosts", `["https://alice.example.org"]`, hostsKey},
+		row{"log_ots_upgrade_hosts", `["alice.example.org:443"]`, hostsKey},
+		row{"log_ots_upgrade_hosts", `["192.0.2.1"]`, hostsKey},
+		row{"log_ots_upgrade_hosts", `["localhost"]`, hostsKey},
+		row{"log_ots_upgrade_hosts", `"alice.example.org"`, hostsKey},
+		row{"log_btc_header_sources", `["https://a.example.org/api","https://b.example.org/api/"]`, ""},
+		row{"log_btc_header_sources", `["https://` + strings.Join(numbered(6, "s%d.example.org"), `","https://`) + `"]`, ""},
+		row{"log_btc_header_sources", `["https://a.example.org/api"]`, urlsKey},
+		row{"log_btc_header_sources", `["https://` + strings.Join(numbered(7, "s%d.example.org"), `","https://`) + `"]`, urlsKey},
+		row{"log_btc_header_sources", `["https://a.example.org/api","http://b.example.org/api"]`, urlsKey},
+		row{"log_btc_header_sources", `["https://a.example.org/api","https://b.example.org/api?x=1"]`, urlsKey},
+		row{"log_btc_header_sources", `["https://a.example.org/api","https://u:p@b.example.org/api"]`, urlsKey},
+		row{"log_btc_header_sources", `["https://a.example.org/api","https://10.0.0.1/api"]`, urlsKey},
+		row{"log_btc_header_sources", "not json", urlsKey},
+	)
+	profile := func(id string, headers ...string) string {
+		fields := make([]string, 0, len(headers)/2)
+		for i := 0; i+1 < len(headers); i += 2 {
+			fields = append(fields, fmt.Sprintf(`{"name":%q,"value":%q}`, headers[i], headers[i+1]))
+		}
+		return fmt.Sprintf(`{"id":%q,"headers":{"*":[%s]}}`, id, strings.Join(fields, ","))
+	}
+	list := func(profiles ...string) string { return "[" + strings.Join(profiles, ",") + "]" }
+	ua := []string{"User-Agent", "Client/1.0"}
+	manyHeaders := func(count int) []string {
+		headers := slices.Clone(ua)
+		for i := range count - 1 {
+			headers = append(headers, fmt.Sprintf("X-Extra-%d", i), "v")
+		}
+		return headers
+	}
+	rows = append(rows,
+		row{"e2e_client_profiles", "", ""},
+		row{"e2e_client_profiles", list(profile("sdk-a", "User-Agent", "Client/1.0", "X-Stainless-Lang", "js"), profile("plain_http", ua...)), ""},
+		row{"e2e_client_profiles", `[{"id":"sdk","headers":{"openai":[{"name":"User-Agent","value":"a"}],"*":[{"name":"user-agent","value":"b"}]}}]`, ""},
+		row{"e2e_client_profiles", list(profile("full", manyHeaders(16)...)), ""},
+		row{"e2e_client_profiles", "[]", profilesKey},
+		row{"e2e_client_profiles", "not json", profilesKey},
+		row{"e2e_client_profiles", list(slices.Repeat([]string{profile("p", ua...)}, 1)...) + " ", ""},
+		row{"e2e_client_profiles", list(profile("dup", ua...), profile("dup", ua...)), profilesKey},
+		row{"e2e_client_profiles", list(profile("Upper", ua...)), profilesKey},
+		row{"e2e_client_profiles", list(profile(strings.Repeat("a", 33), ua...)), profilesKey},
+		row{"e2e_client_profiles", list(profile("empty")), profilesKey},
+		row{"e2e_client_profiles", `[{"id":"none","headers":{}}]`, profilesKey},
+		row{"e2e_client_profiles", `[{"id":"proto","headers":{"Bad Proto":[{"name":"User-Agent","value":"a"}]}}]`, profilesKey},
+		row{"e2e_client_profiles", list(profile("many", manyHeaders(17)...)), profilesKey},
+		row{"e2e_client_profiles", list(profile("name", "User-Agent", "a", "Bad Name", "v")), profilesKey},
+		row{"e2e_client_profiles", list(profile("long", "User-Agent", "a", strings.Repeat("x", 65), "v")), profilesKey},
+		row{"e2e_client_profiles", list(profile("value", "User-Agent", "café")), profilesKey},
+		row{"e2e_client_profiles", list(profile("value", "User-Agent", strings.Repeat("v", 257))), profilesKey},
+		row{"e2e_client_profiles", list(profile("twice", "User-Agent", "a", "user-agent", "b")), profilesKey},
+		row{"e2e_client_profiles", list(profile("auth", "User-Agent", "a", "Authorization", "Bearer x")), headerKey},
+		row{"e2e_client_profiles", list(profile("fwd", "User-Agent", "a", "X-Forwarded-For", "192.0.2.1")), headerKey},
+		row{"e2e_client_profiles", list(profile("proxy", "User-Agent", "a", "Proxy-Authorization", "x")), headerKey},
+		row{"e2e_client_profiles", list(profile("site", "User-Agent", "a", "X-Oneapi-Request-Id", "x")), headerKey},
+		row{"e2e_client_profiles", list(profile("gzip", "User-Agent", "a", "Accept-Encoding", "gzip")), headerKey},
+		row{"e2e_client_profiles", list(profile("noua", "X-Stainless-Lang", "js")), userAgentKey},
+		row{"e2e_client_profiles", list(profile("emptyua", "User-Agent", "")), userAgentKey},
+	)
+	manyProfiles := make([]string, 21)
+	for i := range manyProfiles {
+		manyProfiles[i] = profile(fmt.Sprintf("p%d", i), ua...)
+	}
+	rows = append(rows,
+		row{"e2e_client_profiles", list(manyProfiles[:20]...), ""},
+		row{"e2e_client_profiles", list(manyProfiles...), profilesKey},
+	)
+	for _, name := range []string{"filler_source", "filler_corpus_version", "disguise_enabled", "disguise_version",
+		"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget", "effort_pin_check_enabled",
+		"effort_pin_checks_per_model_per_day", "long_context_check_enabled", "long_context_checks_per_model_per_day",
+		"long_context_input_tokens", "audit_account_rotation_days"} {
+		rows = append(rows, row{name, "1", reservedKey})
+	}
+	for _, name := range []string{"e2e_stream_share", "confirms_per_model_per_day", "channel_diag_stop_at", "source_policy"} {
+		rows = append(rows, row{name, "1", unknownKey})
+	}
+
+	for _, r := range rows {
+		err := operation_setting.ValidateFingerprintOption(prefix+r.name, r.value)
+		if r.wantKey == "" {
+			assert.NoError(t, err, "%s=%q", r.name, r.value)
+			continue
+		}
+		if !assert.Error(t, err, "%s=%q", r.name, r.value) {
+			continue
+		}
+		key, params := fpMessageKey(t, err)
+		assert.Equal(t, r.wantKey, key, "%s=%q", r.name, r.value)
+		if strings.Contains(r.wantKey, "{{key}}") {
+			assert.Equal(t, prefix+r.name, params["key"], "%s=%q", r.name, r.value)
+		}
+		if strings.HasPrefix(r.wantKey, "Client profile") {
+			assert.NotEmpty(t, params["id"], "%s=%q", r.name, r.value)
+		}
+	}
+	require.NoError(t, operation_setting.ValidateFingerprintE2EBaseURL("https://api.example.com"))
+	key, params := fpMessageKey(t, operation_setting.ValidateFingerprintE2EBaseURL("http://api.example.com"))
+	assert.Equal(t, originKey, key)
+	assert.Equal(t, prefix+"e2e_base_url", params["key"])
+	key, params = fpMessageKey(t, operation_setting.ValidateFingerprintOption(prefix+"e2e_client_profiles",
+		list(profile("auth", "User-Agent", "a", "Cookie", "x"))))
+	assert.Equal(t, headerKey, key)
+	assert.Equal(t, map[string]any{"id": "auth", "header": "Cookie"}, params)
+
+	// Every field validates at its default, so every field is in a table.
+	defaults, err := config.ConfigToMap(operation_setting.GetFingerprintSetting())
+	require.NoError(t, err)
+	fieldCount := 0
+	for field := range reflect.TypeFor[operation_setting.FingerprintSetting]().Fields() {
+		tag := strings.Split(field.Tag.Get("json"), ",")[0]
+		value, ok := defaults[tag]
+		require.True(t, ok, tag)
+		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
+		fieldCount++
+	}
+	assert.Equal(t, 38+29, fieldCount)
+
+	// The clamping getter, with values loaded as the option loader loads them.
+	saved := map[string]string{}
+	for key, value := range config.GlobalConfig.ExportAllConfigs() {
+		if strings.HasPrefix(key, prefix) {
+			saved[key] = value
+		}
+	}
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		prefix + "log_rekor_url":                 "http://rekor.example.org",
+		prefix + "log_rekor_log_id":              "XYZ",
+		prefix + "log_ots_calendars":             "[]",
+		prefix + "log_ots_upgrade_hosts":         `["127.0.0.1"]`,
+		prefix + "log_btc_header_sources":        `["https://a.example.org"]`,
+		prefix + "e2e_base_url":                  "https://API.Example.com/",
+		prefix + "e2e_client_profiles":           "[]",
+		prefix + "audit_concurrency":             "0",
+		prefix + "confirm_reserve_share":         "0.95",
+		prefix + "passive_retention_days":        "40",
+		prefix + "passive_hourly_retention_days": "60",
+	}))
+	s := operation_setting.GetFingerprintSetting()
+	assert.Equal(t, "https://rekor.sigstore.dev", s.LogRekorURL)
+	assert.Equal(t, "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d", s.LogRekorLogID)
+	assert.Equal(t, saved[prefix+"log_ots_calendars"], s.LogOTSCalendars)
+	assert.Equal(t, saved[prefix+"log_ots_upgrade_hosts"], s.LogOTSUpgradeHosts)
+	assert.Equal(t, saved[prefix+"log_btc_header_sources"], s.LogBTCHeaderSources)
+	assert.Equal(t, "https://api.example.com", s.E2EBaseURL)
+	assert.Equal(t, "", s.E2EClientProfiles)
+	assert.Equal(t, 8, s.AuditConcurrency)
+	assert.Equal(t, 0.25, s.ConfirmReserveShare)
+	assert.Equal(t, 40, s.PassiveRetentionDays)
+	assert.Equal(t, 40, s.PassiveHourlyRetentionDays, "hourly retention is clamped to the retention")
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		prefix + "passive_retention_days":        "30",
+		prefix + "passive_hourly_retention_days": "14",
+		prefix + "log_rekor_url":                 "https://rekor.sigstage.dev",
+	}))
+	s = operation_setting.GetFingerprintSetting()
+	assert.Equal(t, 14, s.PassiveHourlyRetentionDays)
+	assert.Equal(t, "https://rekor.sigstage.dev", s.LogRekorURL)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+
+	// The JSON-list getters parse the defaults.
+	s = operation_setting.GetFingerprintSetting()
+	assert.Equal(t, []string{"https://a.pool.opentimestamps.org", "https://a.pool.eternitywall.com", "https://ots.btc.catallaxy.com"}, s.OTSCalendars())
+	assert.Equal(t, []string{"alice.btc.calendar.opentimestamps.org", "bob.btc.calendar.opentimestamps.org",
+		"finney.calendar.eternitywall.com", "btc.calendar.catallaxy.com"}, s.OTSUpgradeHosts())
+	assert.Equal(t, []string{"https://blockstream.info/api", "https://mempool.space/api"}, s.BTCHeaderSources())
+	custom := *s
+	custom.LogOTSCalendars = `["https://A.example.org/","https://b.example.org","https://c.example.org"]`
+	custom.LogBTCHeaderSources = `["https://A.example.org/api/","https://b.example.org"]`
+	custom.LogOTSUpgradeHosts = "broken"
+	assert.Equal(t, []string{"https://a.example.org", "https://b.example.org", "https://c.example.org"}, custom.OTSCalendars())
+	assert.Equal(t, []string{"https://a.example.org/api", "https://b.example.org"}, custom.BTCHeaderSources())
+	assert.Equal(t, s.OTSUpgradeHosts(), custom.OTSUpgradeHosts(), "an invalid list falls back to the default")
+}
+
+// TestRunRequestClaim checks the claim and completion compare-and-set of a
+// run request: of two concurrent claims of one attempt exactly one wins, and
+// a writer of a stale attempt cannot complete the row.
+func TestRunRequestClaim(t *testing.T) {
+	useTestDatabase(t)
+	run := model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a",
+		Status: model.FpRunStatusRunning, NetworkPolicy: model.FpNetworkPolicyPublic}
+	require.NoError(t, model.CreateFpRun(&run))
+	rows := []model.FpRunRequest{{RunId: run.Id, Seq: 1, Layer: "kbf", SlotRole: model.FpSlotRoleAudited, ProbeId: "item-1", DueAt: 100}}
+	require.NoError(t, model.InsertFpRunRequests(model.DB, rows))
+	id := rows[0].Id
+	require.NotZero(t, id)
+
+	start := make(chan struct{})
+	won := make([]bool, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Go(func() {
+			<-start
+			errs[i] = model.DB.Transaction(func(tx *gorm.DB) error {
+				var err error
+				won[i], err = model.ClaimFpRunRequest(tx, id, 1, 200+int64(i))
+				return err
+			})
+		})
+	}
+	close(start)
+	wg.Wait()
+	require.NoError(t, errors.Join(errs...))
+	require.NotEqual(t, won[0], won[1], "exactly one claim wins")
+	winner := int64(slices.Index(won, true))
+	read := func() model.FpRunRequest {
+		var row model.FpRunRequest
+		require.NoError(t, model.DB.First(&row, "id = ?", id).Error)
+		return row
+	}
+	row := read()
+	assert.Equal(t, model.FpRunRequestStatusSent, row.Status)
+	assert.Equal(t, 1, row.Attempts)
+	assert.Equal(t, 200+winner, row.SentAt, "the losing claim changed nothing")
+
+	again, err := model.ClaimFpRunRequest(model.DB, id, 1, 300)
+	require.NoError(t, err)
+	assert.False(t, again, "a sent row cannot be claimed")
+	_, err = model.ClaimFpRunRequest(model.DB, id, 0, 300)
+	require.Error(t, err)
+	_, err = model.CompleteFpRunRequest(model.DB, id, 1, map[string]any{"status": model.FpRunRequestStatusSent})
+	require.Error(t, err, "a completion must leave the sent status")
+
+	// The attempt-1 writer loses its lease; the row is planned again and
+	// claimed by attempt 2.
+	replanned, err := model.CompleteFpRunRequest(model.DB, id, 1, map[string]any{"status": model.FpRunRequestStatusPlanned, "due_at": int64(300)})
+	require.NoError(t, err)
+	require.True(t, replanned)
+	claimed, err := model.ClaimFpRunRequest(model.DB, id, 2, 310)
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	outcome := func(tokens int64, cost float64, resultID int64) map[string]any {
+		return map[string]any{
+			"status": model.FpRunRequestStatusAnswered, "done_at": int64(400), "input_tokens": tokens,
+			"output_tokens": tokens, "cost_usd": cost, "result_id": resultID, "usage_state": model.FpUsageReported,
+		}
+	}
+	stale, err := model.CompleteFpRunRequest(model.DB, id, 1, outcome(11, 0.5, 77))
+	require.NoError(t, err)
+	assert.False(t, stale, "a stale attempt cannot complete the row")
+	row = read()
+	assert.Equal(t, model.FpRunRequestStatusSent, row.Status)
+	assert.Equal(t, 2, row.Attempts)
+	assert.Equal(t, int64(310), row.SentAt)
+	assert.Zero(t, row.InputTokens)
+	assert.Zero(t, row.CostUsd)
+	assert.Zero(t, row.ResultId)
+
+	done, err := model.CompleteFpRunRequest(model.DB, id, 2, outcome(12, 0.25, 78))
+	require.NoError(t, err)
+	assert.True(t, done)
+	row = read()
+	assert.Equal(t, model.FpRunRequestStatusAnswered, row.Status)
+	assert.Equal(t, 2, row.Attempts)
+	assert.Equal(t, int64(12), row.InputTokens)
+	assert.Equal(t, 0.25, row.CostUsd)
+	assert.Equal(t, int64(78), row.ResultId)
+}
+
+// TestPhase2ModelQueries runs the phase-2 model functions whose SQL differs
+// most between databases: the run, request, status, incident, budget,
+// notice, passive, framing, audit target and audit account functions, and
+// the transparency log and batch lifecycle queries.
+func TestPhase2ModelQueries(t *testing.T) {
+	useTestDatabase(t)
+	now := int64(1_800_000_000)
+
+	t.Run("audit targets", func(t *testing.T) {
+		target := model.FpAuditTarget{ModelKey: "model-a", Enabled: true}
+		require.NoError(t, model.CreateFpAuditTarget(&target))
+		assert.Equal(t, "model-a", target.PublicName)
+		require.Error(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-b", PublicName: "model-a"}), "public names are unique")
+		require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-b", PublicName: "public-b"}))
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"public_name": "", "family": "vendor"}))
+		got, err := model.GetFpAuditTarget(target.Id)
+		require.NoError(t, err)
+		assert.Equal(t, "model-a", got.PublicName)
+		assert.Equal(t, "vendor", got.Family)
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"family": "vendor"}), "an unchanged row is no error")
+		assert.ErrorIs(t, model.UpdateFpAuditTarget(999, map[string]any{"family": "x"}), gorm.ErrRecordNotFound)
+		byName, err := model.GetFpAuditTargetByPublicName("public-b")
+		require.NoError(t, err)
+		require.NotNil(t, byName)
+		missing, err := model.GetFpAuditTargetByModel("model-z")
+		require.NoError(t, err)
+		assert.Nil(t, missing)
+		enabled, err := model.ListFpAuditTargets(true)
+		require.NoError(t, err)
+		require.Len(t, enabled, 1)
+		all, err := model.ListFpAuditTargets(false)
+		require.NoError(t, err)
+		assert.Len(t, all, 2)
+
+		run := model.FpRun{Kind: model.FpRunKindE2E, ModelKey: "model-a", AuditTargetId: target.Id}
+		require.NoError(t, model.CreateFpRun(&run))
+		key, params := fpMessageKey(t, model.DeleteFpAuditTarget(target.Id))
+		assert.Equal(t, model.ErrFpAuditTargetBusy.Key, key)
+		assert.Equal(t, target.Id, params["id"])
+		cancelled, err := model.CancelFpRun(run.Id, "cancelled")
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		cancelled, err = model.CancelFpRun(run.Id, "cancelled")
+		require.NoError(t, err)
+		assert.False(t, cancelled, "a finished run is not cancelled again")
+		require.NoError(t, model.DeleteFpAuditTarget(target.Id))
+		_, err = model.GetFpAuditTarget(target.Id)
+		assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	})
+
+	t.Run("runs and requests", func(t *testing.T) {
+		run := model.FpRun{Kind: model.FpRunKindConfirm, Path: model.FpPathE2E, ModelKey: "model-r",
+			NetworkPolicy: model.FpNetworkPolicyPublic, BatchIds: `["kbf_1","kbf%x"]`}
+		require.NoError(t, model.CreateFpRun(&run))
+		active, err := model.HasActiveFpRuns([]string{model.FpRunKindConfirm})
+		require.NoError(t, err)
+		assert.True(t, active)
+		claimed, err := model.ClaimPendingFpRun(model.DB, run.Id, now)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		claimed, err = model.ClaimPendingFpRun(model.DB, run.Id, now)
+		require.NoError(t, err)
+		assert.False(t, claimed)
+		require.NoError(t, model.TouchFpRun(run.Id, now+5, `{"sent":1}`))
+
+		rows := []model.FpRunRequest{
+			{RunId: run.Id, Seq: 1, Layer: "l1", DueAt: now + 10},
+			{RunId: run.Id, Seq: 2, Layer: "kbf", DueAt: now + 5},
+			{RunId: run.Id, Seq: 3, Layer: "lineup", DueAt: now + 1, Conditional: true},
+			{RunId: run.Id, Seq: 4, Layer: "fc", DueAt: now + 900},
+		}
+		require.NoError(t, model.InsertFpRunRequests(model.DB, rows))
+		due, err := model.ListDueFpRunRequests([]int64{run.Id}, now+60, 10)
+		require.NoError(t, err)
+		require.Len(t, due, 2)
+		assert.Equal(t, []int{2, 1}, []int{due[0].Seq, due[1].Seq}, "due order, spares left out")
+		activated, err := model.ActivateFpRunRequest(rows[2].Id, now+2)
+		require.NoError(t, err)
+		require.True(t, activated)
+		due, err = model.ListDueFpRunRequests([]int64{run.Id}, now+60, 1)
+		require.NoError(t, err)
+		require.Len(t, due, 1)
+		assert.Equal(t, 3, due[0].Seq)
+		child := model.FpRunRequest{RunId: run.Id, ParentSeq: 3, Seq: 1, Layer: "lineup", SlotRole: model.FpSlotRoleReference}
+		require.NoError(t, model.InsertSentFpRunRequestChild(model.DB, &child))
+		assert.Equal(t, model.FpRunRequestStatusSent, child.Status)
+		require.Error(t, model.InsertSentFpRunRequestChild(model.DB, &model.FpRunRequest{RunId: run.Id, ParentSeq: 3, Seq: 1}), "child seqs are unique")
+		stale, err := model.ListStaleSentFpRunRequests([]int64{run.Id}, child.SentAt+1)
+		require.NoError(t, err)
+		require.Len(t, stale, 1)
+		all, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		assert.Len(t, all, 5)
+
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			if err := model.AddFpRunUsage(tx, run.Id, model.FpRunUsageDelta{Tokens: 100, CostUsd: 0.5, RefTokens: 7, RefCostUsd: 0.25, ProbesSent: 2}); err != nil {
+				return err
+			}
+			if err := model.AddFpRunUsage(tx, run.Id, model.FpRunUsageDelta{Tokens: 1, CostUsd: 0.25, ProbesSent: 1}); err != nil {
+				return err
+			}
+			skipped, err := model.SkipPlannedFpRunRequests(tx, run.Id)
+			assert.Equal(t, int64(4), skipped)
+			return err
+		}))
+		require.Error(t, model.AddFpRunUsage(model.DB, run.Id, model.FpRunUsageDelta{CostUsd: math.NaN()}))
+		got, err := model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		assert.Equal(t, int64(101), got.TokensUsed)
+		assert.Equal(t, 0.75, got.CostEstimate)
+		assert.Equal(t, int64(7), got.RefTokensUsed)
+		assert.Equal(t, 0.25, got.RefCostUsd)
+		assert.Equal(t, 3, got.ProbesSent)
+		assert.Equal(t, now+5, got.HeartbeatAt)
+
+		count, err := model.CountUnloggedFpRunsUsingBatch("kbf%x")
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), count)
+		count, err = model.CountUnloggedFpRunsUsingBatch("kbf_x")
+		require.NoError(t, err)
+		assert.Zero(t, count, "LIKE wildcards in a batch id match only themselves")
+		count, err = model.CountUnloggedFpRunsUsingBatch("kbf")
+		require.NoError(t, err)
+		assert.Zero(t, count, "a batch id matches whole ids only")
+
+		require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusSucceeded, "result": "PASS", "finished_at": now + 100}))
+		lab := model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-r", Status: model.FpRunStatusSucceeded,
+			Result: "PASS", FinishedAt: now + 50, NetworkPolicy: model.FpNetworkPolicyLab, TriggerKind: model.FpTriggerEval, MethodVersion: "v9", ProbesSent: 3}
+		require.NoError(t, model.CreateFpRun(&lab))
+		forState, err := model.ListFpRunsForState("model-r", model.FpPathE2E, now)
+		require.NoError(t, err)
+		require.Len(t, forState, 1, "lab runs never reach public state")
+		assert.Equal(t, run.Id, forState[0].Id)
+		assert.NotEmpty(t, forState[0].BatchIds)
+		between, err := model.ListFpRunsFinishedBetween([]string{model.FpRunKindConfirm}, now, now+101)
+		require.NoError(t, err)
+		assert.Len(t, between, 1)
+		unlogged, err := model.ListUnloggedFinishedFpRuns(10)
+		require.NoError(t, err)
+		require.Len(t, unlogged, 1)
+		assert.Equal(t, run.Id, unlogged[0].Id)
+		evals, err := model.ListFpEvalRuns("model-r", "v9")
+		require.NoError(t, err)
+		require.Len(t, evals, 1)
+		counts, err := model.CountFpRunsByKindStatus([]string{model.FpRunKindConfirm, model.FpRunKindE2E}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), counts[model.FpRunKindConfirm][model.FpRunStatusSucceeded])
+		byStatus, err := model.ListFpRunsByStatus([]string{model.FpRunKindE2E}, []string{model.FpRunStatusSucceeded}, 0)
+		require.NoError(t, err)
+		assert.Len(t, byStatus, 1)
+
+		deleted, err := model.DeleteFpRunRequestsOfRunsFinishedBefore(now+1000, 100)
+		require.NoError(t, err)
+		assert.Zero(t, deleted, "requests of a run waiting for its log entry are kept")
+		require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"log_index": int64(5)}))
+		deleted, err = model.DeleteFpRunRequestsOfRunsFinishedBefore(now+1000, 2)
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deleted)
+		deleted, err = model.DeleteFpRunRequestsOfRunsFinishedBefore(now+1000, 100)
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), deleted)
+	})
+
+	t.Run("status, incidents, budget and notices", func(t *testing.T) {
+		var first, second *model.FpModelStatus
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			if first, err = model.LockFpModelStatus(tx, "model-s", model.FpPathE2E); err != nil {
+				return err
+			}
+			first.State = "consistent"
+			first.Reason = model.FpModelStatusReasonBaselineStale
+			return model.SaveFpModelStatusTx(tx, first)
+		}))
+		assert.Equal(t, int64(-1), first.StateLogIndex)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			second, err = model.LockFpModelStatus(tx, "model-s", model.FpPathE2E)
+			return err
+		}))
+		assert.Equal(t, first.Id, second.Id)
+		assert.Equal(t, "consistent", second.State)
+		status, err := model.GetFpModelStatus("model-s", model.FpPathE2E)
+		require.NoError(t, err)
+		assert.Equal(t, model.FpModelStatusReasonBaselineStale, status.Reason)
+		none, err := model.GetFpModelStatus("model-s", model.FpPathChannel)
+		require.NoError(t, err)
+		assert.Nil(t, none)
+		statuses, err := model.ListFpModelStatuses()
+		require.NoError(t, err)
+		require.Len(t, statuses, 2, "CancelFpRun created the status row of model-a")
+		assert.Equal(t, []string{"model-a", "model-s"}, []string{statuses[0].ModelKey, statuses[1].ModelKey})
+
+		incident := model.FpIncident{ModelKey: "model-s"}
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			if err := model.CreateFpIncidentTx(tx, &incident); err != nil {
+				return err
+			}
+			if err := model.AppendFpIncidentActionTx(tx, incident.Id, map[string]any{"action": "confirm", "run_id": 3}); err != nil {
+				return err
+			}
+			return model.AppendFpIncidentActionTx(tx, incident.Id, map[string]any{"action": "notice"})
+		}))
+		got, err := model.GetFpIncident(incident.Id)
+		require.NoError(t, err)
+		var actions []map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(string(got.Actions), &actions))
+		assert.Len(t, actions, 2)
+		latest, err := model.GetLatestFpIncident("model-s")
+		require.NoError(t, err)
+		assert.Equal(t, incident.Id, latest.Id)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			resolved, err := model.ResolveFpIncidentTx(tx, incident.Id, now)
+			assert.True(t, resolved)
+			if err != nil {
+				return err
+			}
+			resolved, err = model.ResolveFpIncidentTx(tx, incident.Id, now+1)
+			assert.False(t, resolved)
+			if err != nil {
+				return err
+			}
+			recovered, err := model.MarkFpIncidentRecoveredTx(tx, incident.Id, now)
+			assert.True(t, recovered)
+			return err
+		}))
+		incidents, total, err := model.ListFpIncidents("model-s", 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), total)
+		assert.Empty(t, incidents[0].Actions, "lists leave the actions out")
+
+		for range 2 {
+			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+				day, err := model.LockFpBudgetDay(tx, now-now%86400, model.FpBudgetPoolE2E)
+				if err != nil {
+					return err
+				}
+				day.SpentTokens += 10
+				day.SpentUsd += 0.5
+				return model.SaveFpBudgetDayTx(tx, day)
+			}))
+		}
+		days, err := model.ListFpBudgetDays(now-86400, now)
+		require.NoError(t, err)
+		require.Len(t, days, 1)
+		assert.Equal(t, int64(20), days[0].SpentTokens)
+		assert.Equal(t, 1.0, days[0].SpentUsd)
+
+		long := "model:" + strings.Repeat("m", 200)
+		for _, subject := range []string{"origin:api.example.com", long} {
+			isDue, err := model.DueFpAdminNotice("audit_stopped", subject, now, 3600)
+			require.NoError(t, err)
+			assert.True(t, isDue)
+			require.NoError(t, model.MarkFpAdminNotice("audit_stopped", subject, now, "run 1"))
+			isDue, err = model.DueFpAdminNotice("audit_stopped", subject, now+60, 3600)
+			require.NoError(t, err)
+			assert.False(t, isDue)
+			require.NoError(t, model.MarkFpAdminNotice("audit_stopped", subject, now+3600, "run 2"))
+			isDue, err = model.DueFpAdminNotice("audit_stopped", subject, now+7200, 3600)
+			require.NoError(t, err)
+			assert.True(t, isDue)
+		}
+		var notices []model.FpAdminNotice
+		require.NoError(t, model.DB.Order("id").Find(&notices).Error)
+		require.Len(t, notices, 2)
+		assert.Equal(t, int64(2), notices[1].SentCount)
+		assert.Equal(t, "run 2", notices[1].LastDetail)
+		assert.True(t, strings.HasPrefix(notices[1].Subject, "sha256:"))
+		assert.Len(t, notices[1].Subject, 71)
+	})
+
+	t.Run("passive and framings", func(t *testing.T) {
+		key := model.FpPassiveStatKey{BucketHour: 3600, NodeId: "node-1", ChannelId: 7, ModelKey: "model-p"}
+		for range 3 {
+			require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
+				row.N += 2
+				row.NStream++
+				return nil
+			}, now))
+		}
+		var stats []model.FpPassiveStat
+		require.NoError(t, model.DB.Find(&stats).Error)
+		require.Len(t, stats, 1)
+		assert.Equal(t, int64(6), stats[0].N)
+		assert.Equal(t, int64(3), stats[0].NStream)
+
+		for _, alarm := range []model.FpPassiveAlarm{
+			{ModelKey: "model-p", ChannelId: 7, Detector: "latency", Flag: "latency_unstable", ExpiresAt: now + 100, CreatedAt: now - 50},
+			{ModelKey: "model-p", ChannelId: 8, Detector: "latency", Flag: "latency_unstable", ExpiresAt: now + 100, CreatedAt: now - 80},
+			{ModelKey: "model-p", ChannelId: 7, Detector: "usage", Flag: "usage_missing", ExpiresAt: now + 100, CreatedAt: now - 10},
+			{ModelKey: "model-p", ChannelId: 7, Detector: "token", ExpiresAt: now + 100, CreatedAt: now - 5, Action: model.FpPassiveActionConfirmEnqueued},
+			{ModelKey: "model-p", ChannelId: 7, Detector: "cache", Flag: "prompt_cache_absent", ExpiresAt: now - 1, CreatedAt: now - 900},
+		} {
+			require.NoError(t, model.CreateFpPassiveAlarm(&alarm))
+		}
+		flags, err := model.ListActiveFpPassiveFlags("model-p", now)
+		require.NoError(t, err)
+		assert.Equal(t, []model.FpPassiveFlag{{Name: "latency_unstable", Since: now - 80}, {Name: "usage_missing", Since: now - 10}}, flags)
+		open, err := model.OpenFpPassiveAlarm("model-p", 7, "latency", now)
+		require.NoError(t, err)
+		require.NotNil(t, open)
+		require.NoError(t, model.RefreshFpPassiveAlarm(open.Id, map[string]any{"last_seen_at": now, "p_value": 0.001}))
+		require.Error(t, model.RefreshFpPassiveAlarm(open.Id, map[string]any{"p_value": math.NaN()}))
+		require.NoError(t, model.SetFpPassiveAlarmAction(open.Id, model.FpPassiveActionConfirmJoined, 9))
+		confirms, err := model.CountFpPassiveConfirmsSince(now - 60)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), confirms)
+		last, err := model.LastFpPassiveConfirm("model-p")
+		require.NoError(t, err)
+		require.NotNil(t, last)
+		assert.Equal(t, "token", last.Detector)
+		alarms, total, err := model.ListFpPassiveAlarms(model.FpPassiveAlarmFilter{ModelKey: "model-p", Detector: "latency"}, 0, 1)
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), total)
+		assert.Len(t, alarms, 1)
+		deleted, err := model.DeleteFpPassiveAlarmsBefore(now)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+
+		for i := range 2 {
+			framing := model.FpTokenFraming{ReferenceId: 4, ModelKey: "model-p", Method: "chat_measured", Data: fmt.Sprintf(`{"samples":%d}`, i)}
+			require.NoError(t, model.ActivateFpTokenFraming(&framing))
+		}
+		active, err := model.GetActiveFpTokenFraming(4)
+		require.NoError(t, err)
+		require.NotNil(t, active)
+		assert.Equal(t, `{"samples":1}`, active.Data)
+		framings, err := model.ListFpTokenFramings("model-p")
+		require.NoError(t, err)
+		require.Len(t, framings, 2)
+		assert.Equal(t, model.FpTokenFramingStatusSuperseded, framings[1].Status)
+	})
+
+	t.Run("audit accounts", func(t *testing.T) {
+		newAccount := func(name string) (*model.User, *model.Token, *model.FpAuditAccount) {
+			user := &model.User{Username: name, DisplayName: name, Group: "audit", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+			token := &model.Token{Name: name, Key: strings.Repeat(name[len(name)-1:], 48), Status: common.TokenStatusEnabled, Group: "audit"}
+			return user, token, &model.FpAuditAccount{AccountGroup: "audit", TokenGroup: "audit", TokenKeyEnc: "sealed"}
+		}
+		user, token, account := newAccount("fpaudit1")
+		require.NoError(t, model.CreateFpAuditAccount(user, token, account))
+		assert.Equal(t, user.Id, account.UserId)
+		assert.Equal(t, token.Id, account.TokenId)
+		assert.Equal(t, int64(1), account.UserAuthVersion)
+		_, _, taken := newAccount("fpaudit2")
+		user2, token2, _ := newAccount("fpaudit2")
+		key, params := fpMessageKey(t, model.CreateFpAuditAccount(user2, token2, taken))
+		assert.Equal(t, model.ErrFpAuditAccountGroupTaken.Key, key)
+		assert.Equal(t, "audit", params["group"])
+
+		user3, token3, replacement := newAccount("fpaudit3")
+		oldToken, oldUser, err := model.RotateFpAuditAccount(account.Id, user3, token3, replacement, now)
+		require.NoError(t, err)
+		assert.Equal(t, token.Id, oldToken)
+		assert.Equal(t, user.Id, oldUser)
+		old, err := model.GetFpAuditAccount(account.Id)
+		require.NoError(t, err)
+		assert.Equal(t, model.FpAuditAccountStatusRetired, old.Status)
+		assert.Nil(t, old.ActiveGroup)
+		assert.Equal(t, "", old.TokenKeyEnc)
+		assert.Equal(t, replacement.Id, old.ReplacedBy)
+		active, err := model.GetActiveFpAuditAccount("audit")
+		require.NoError(t, err)
+		require.NotNil(t, active)
+		assert.Equal(t, replacement.Id, active.Id)
+		require.NoError(t, model.UpdateFpAuditAccountCheck(active.Id, "ok", now))
+		_, _, err = model.RetireFpAuditAccount(account.Id, now)
+		require.Error(t, err, "a retired account cannot be retired again")
+		tokenID, userID, err := model.RetireFpAuditAccount(replacement.Id, now)
+		require.NoError(t, err)
+		assert.Equal(t, token3.Id, tokenID)
+		assert.Equal(t, user3.Id, userID)
+		active, err = model.GetActiveFpAuditAccount("audit")
+		require.NoError(t, err)
+		assert.Nil(t, active)
+		accounts, err := model.ListFpAuditAccounts()
+		require.NoError(t, err)
+		assert.Len(t, accounts, 2)
+	})
+
+	t.Run("transparency log and batches", func(t *testing.T) {
+		state, err := model.GetFpLogState(model.DB)
+		require.NoError(t, err)
+		assert.Nil(t, state)
+		created, err := model.CreateFpLogState(model.DB, &model.FpLogState{Origin: "log.example.org"})
+		require.NoError(t, err)
+		assert.True(t, created)
+		created, err = model.CreateFpLogState(model.DB, &model.FpLogState{Origin: "other"})
+		require.NoError(t, err)
+		assert.False(t, created)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			locked, err := model.LockFpLogState(tx)
+			if err != nil {
+				return err
+			}
+			assert.Equal(t, "log.example.org", locked.Origin)
+			for i := range 3 {
+				if err := model.InsertFpLogEntry(tx, &model.FpLogEntry{LogIndex: int64(i), Type: "audit",
+					CanonicalJSON: model.LongText(strings.Repeat("x", 10)), Subject: fmt.Sprintf("run:%d", i), ModelKey: "model-l"}); err != nil {
+					return err
+				}
+			}
+			if err := model.InsertFpLogHashes(tx, []model.FpLogHash{{StorageIndex: 0, Hash: "aa"}, {StorageIndex: 1, Hash: "bb"}}); err != nil {
+				return err
+			}
+			return model.AdvanceFpLogState(tx, 0, 3, "cc", now)
+		}))
+		err = model.AdvanceFpLogState(model.DB, 0, 4, "dd", now)
+		assert.ErrorIs(t, err, model.ErrFpLogConflict)
+		assert.True(t, model.IsFpLogRetryable(err))
+		assert.False(t, model.IsFpLogRetryable(errors.New("other")))
+		hashes, err := model.ReadFpLogHashes(model.DB, []int64{0, 1, 2}, true)
+		require.NoError(t, err)
+		assert.Equal(t, map[int64]string{0: "aa", 1: "bb"}, hashes)
+		has, err := model.HasFpLogEntryWithSubject(model.DB, "run:1")
+		require.NoError(t, err)
+		assert.True(t, has)
+		entries, err := model.ListFpLogEntries(model.FpLogEntryFilter{From: 0, ModelKey: "model-l"}, 0, 25)
+		require.NoError(t, err)
+		assert.Len(t, entries, 2, "the byte limit stops before the third entry")
+		entries, err = model.ListFpLogEntries(model.FpLogEntryFilter{From: 1, To: 3, Type: "audit"}, 0, 1)
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "at least one entry")
+		entry, err := model.GetFpLogEntry(2)
+		require.NoError(t, err)
+		assert.Equal(t, "run:2", entry.Subject)
+
+		for _, size := range []int64{1, 3} {
+			inserted, err := model.InsertFpCheckpoint(model.DB, &model.FpCheckpoint{TreeSize: size, RootHash: "r"})
+			require.NoError(t, err)
+			assert.True(t, inserted)
+		}
+		inserted, err := model.InsertFpCheckpoint(model.DB, &model.FpCheckpoint{TreeSize: 3})
+		require.NoError(t, err)
+		assert.False(t, inserted)
+		latest, err := model.GetLatestFpCheckpoint()
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), latest.TreeSize)
+		checkpoints, err := model.ListFpCheckpoints(1, 10)
+		require.NoError(t, err)
+		assert.Len(t, checkpoints, 1)
+
+		anchor := model.FpAnchor{CheckpointSize: 3, Kind: "rekor", Target: "https://rekor.example.org", Status: model.FpAnchorStatusPrepared, NextAttemptAt: now}
+		createdAnchor, err := model.CreateFpAnchor(&anchor)
+		require.NoError(t, err)
+		assert.True(t, createdAnchor)
+		createdAnchor, err = model.CreateFpAnchor(&model.FpAnchor{CheckpointSize: 3, Kind: "rekor", Target: "https://rekor.example.org"})
+		require.NoError(t, err)
+		assert.False(t, createdAnchor)
+		dueAnchors, err := model.ListDueFpAnchors(model.FpAnchorStatusPrepared, now, 10)
+		require.NoError(t, err)
+		assert.Len(t, dueAnchors, 1)
+		moved, err := model.UpdateFpAnchor(anchor.Id, model.FpAnchorStatusPrepared, map[string]any{"status": model.FpAnchorStatusConfirmed, "last_error": strings.Repeat("e", 300)})
+		require.NoError(t, err)
+		assert.True(t, moved)
+		moved, err = model.UpdateFpAnchor(anchor.Id, model.FpAnchorStatusPrepared, map[string]any{"status": model.FpAnchorStatusFailed})
+		require.NoError(t, err)
+		assert.False(t, moved)
+		anchors, err := model.ListFpAnchors(0, 3, 10)
+		require.NoError(t, err)
+		require.Len(t, anchors, 1)
+		assert.Equal(t, model.FpAnchorStatusConfirmed, anchors[0].Status)
+
+		for _, batch := range []model.FpProbeBatch{
+			{BatchId: "b-active", Layer: "kbf", ModelKey: "model-l", Status: model.FpBatchStatusActive, MaxUses: 2},
+			{BatchId: "b-fallback", Layer: "kbf", ModelKey: "model-l", Status: model.FpBatchStatusActive},
+			{BatchId: "b-draft", Layer: "kbf", ModelKey: "model-l", Status: model.FpBatchStatusDraft},
+		} {
+			require.NoError(t, model.CreateFpProbeBatch(model.DB, &batch))
+		}
+		uses := func(batchID string, fallback int) []bool {
+			var results []bool
+			for range 3 {
+				ok, err := model.IncrementFpProbeBatchUses(model.DB, batchID, fallback)
+				require.NoError(t, err)
+				results = append(results, ok)
+			}
+			return results
+		}
+		assert.Equal(t, []bool{true, true, false}, uses("b-active", 10), "the committed max_uses wins")
+		assert.Equal(t, []bool{true, false, false}, uses("b-fallback", 1), "the fallback applies without one")
+		_, err = model.IncrementFpProbeBatchUses(model.DB, "b-active", 0)
+		require.Error(t, err)
+		activeCount, err := model.CountActiveFpProbeBatches("model-l", "kbf", nil)
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), activeCount)
+		activeCount, err = model.CountActiveFpProbeBatches("model-l", "kbf", []string{"b-active", "b-draft"})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), activeCount)
+		activeCount, err = model.CountActiveFpProbeBatches("model-l", "kbf", []string{})
+		require.NoError(t, err)
+		assert.Zero(t, activeCount)
+		discarded, err := model.DiscardFpDraftBatch(model.DB, "b-draft")
+		require.NoError(t, err)
+		assert.True(t, discarded)
+		discarded, err = model.DiscardFpDraftBatch(model.DB, "b-active")
+		require.NoError(t, err)
+		assert.False(t, discarded)
+		drafts, err := model.ListFpProbeBatchesByStatus(model.FpBatchStatusDiscarded, 0)
+		require.NoError(t, err)
+		require.Len(t, drafts, 1)
+		assert.Equal(t, "b-draft", drafts[0].BatchId)
+	})
 }
