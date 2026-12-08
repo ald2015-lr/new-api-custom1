@@ -3292,6 +3292,42 @@ func TestMethodVersions(t *testing.T) {
 	_, ok = probe.L1StringByID("tok_missing")
 	assert.False(t, ok)
 
+	// Phase 2: the method carries the audit and passive suites, whose values
+	// no setting changes. Every end-to-end layer starts in its non-hard mode,
+	// which the tests state as well, and no evaluation criterion is
+	// registered yet (pending operator decision 3).
+	require.NotNil(t, def.Suite.Audit)
+	require.NotNil(t, def.Suite.Passive)
+	assert.Equal(t, DefaultAuditSuite(), *def.Suite.Audit)
+	assert.Equal(t, DefaultPassiveSuite(), *def.Suite.Passive)
+	assert.Equal(t, [3]string{"flag_only", "advisory", "flag_only"}, [3]string{def.Suite.Audit.L1.Evidence, def.Suite.Audit.Lineup.Evidence, def.Suite.Audit.L0.Evidence})
+	assert.Equal(t, [4]string{"bare_v2", "none", "invalid", "relayed_zero_usage_missing_any_protocol_v2"}, [4]string{def.Suite.Audit.Rendering, def.Suite.Audit.Fillers, def.Suite.Audit.FC.EmptyAnswer, def.Suite.Audit.UsageRule})
+	assert.Equal(t, 0.5, def.Suite.Audit.Schedule.StreamShare)
+	assert.Equal(t, ResultsDigestSchemeV1, def.Suite.Audit.ResultsHash)
+	assert.Empty(t, def.Suite.Audit.Evaluation)
+	assert.Equal(t, []string{"tok_space", "tok_code"}, def.Suite.Audit.L1.ExcludeOnE2E)
+	assert.Equal(t, []string{"request-id", "x-request-id", "x-oneapi-request-id", "apim-request-id", "x-amzn-requestid", "x-ms-request-id"}, def.Suite.Passive.RequestIDHeaders)
+	assert.Equal(t, [3]int{25, 28, 21}, [3]int{len(def.Suite.Passive.Latency.TTFTEdgesMs), len(def.Suite.Passive.Latency.LatencyEdgesMs), len(def.Suite.Passive.Latency.TPSEdges)})
+	for name, test := range map[string]string{
+		"audit_l1_mode":     "flag_only",
+		"audit_lineup_mode": "advisory",
+		"audit_l0_mode":     "flag_only",
+		"attribution":       "fc_multinomial_laplace1_softmax",
+		"monitor_reset":     "after_conclusive_alarm_confirm",
+		"bh_timing":         "provisional_final_utc_day",
+		"passive_token":     "binomial_upper_tail_p0",
+		"passive_latency":   "g_test_pooled_js_floor_cv_ratio",
+		"passive_purity":    "zero_run_wilson_lower",
+	} {
+		assert.Equal(t, test, def.Tests[name], name)
+	}
+	// The seed rule names the domains the audit seed and its streams hash.
+	for _, part := range []string{`"fp-audit-seed-v1|"`, `"fp-audit-stream-v1|"`, "sorted and joined by", "crypto/rand"} {
+		assert.Contains(t, def.Suite.Audit.Seed, part)
+	}
+	require.NoError(t, def.Suite.Audit.Validate())
+	require.NoError(t, def.Suite.Passive.Validate())
+
 	v1, err := ActivateMethod(def, 100)
 	require.NoError(t, err)
 	assert.Equal(t, "v1", v1.Version)
@@ -3356,6 +3392,133 @@ func TestMethodVersions(t *testing.T) {
 	versions, err = model.ListFpMethodVersions()
 	require.NoError(t, err)
 	assert.Len(t, versions, 2, "a refused definition creates no version")
+
+	// The audit and passive suites are checked value by value, and a suite
+	// that fails its check is refused at activation; the error names the
+	// value by its path in the definition.
+	for name, edit := range map[string]func(a *AuditSuite){
+		"audit.l1.evidence":       func(a *AuditSuite) { a.L1.Evidence = AuditModeAdvisory },
+		"audit.lineup.evidence":   func(a *AuditSuite) { a.Lineup.Evidence = AuditModeHard },
+		"audit.l0.evidence_basis": func(a *AuditSuite) { a.L0.Evidence = AuditModeHard },
+		"audit.l1.evidence_basis": func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, []string{"eval:7"} },
+		"audit.lineup.evidence_basis": func(a *AuditSuite) {
+			a.Lineup.Evidence, a.Lineup.EvidenceBasis = AuditModeScored, []string{"eval:07@3"}
+		},
+		"audit.schedule.l1_placement":          func(a *AuditSuite) { a.Schedule.L1Placement[0] = [2]float64{0, 0.5} },
+		"audit.schedule.l0_placement":          func(a *AuditSuite) { a.Schedule.L0Placement = [2]float64{0.8, 0.2} },
+		"audit.schedule.stream_share":          func(a *AuditSuite) { a.Schedule.StreamShare = math.NaN() },
+		"audit.l1.exclude_on_e2e":              func(a *AuditSuite) { a.L1.ExcludeOnE2E = []string{"tok_missing"} },
+		"audit.l1.strings_per_round":           func(a *AuditSuite) { a.L1.StringsPerRound = 11 },
+		"audit.triggers.confirm_delay_minutes": func(a *AuditSuite) { a.Triggers.ConfirmDelayMinutes = [2]int{55, 5} },
+		"audit.drift.fc_fraction":              func(a *AuditSuite) { a.Drift.FCFraction = 0 },
+		"audit.channel_diag.fc_samples":        func(a *AuditSuite) { a.ChannelDiag.FCSamples = 0 },
+		"audit.results_hash":                   func(a *AuditSuite) { a.ResultsHash = "probe-results-v1" },
+	} {
+		audit := DefaultAuditSuite()
+		edit(&audit)
+		require.ErrorAs(t, audit.Validate(), &message, name)
+		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key, name)
+		assert.Equal(t, name, message.Params["name"])
+	}
+	for name, edit := range map[string]func(p *PassiveSuite){
+		"passive.latency.ttft_edges_ms": func(p *PassiveSuite) { p.Latency.TTFTEdgesMs[3] = p.Latency.TTFTEdgesMs[2] },
+		"passive.latency.tps_edges":     func(p *PassiveSuite) { p.Latency.TPSEdges = append(p.Latency.TPSEdges, math.Inf(1)) },
+		"passive.token.p0":              func(p *PassiveSuite) { p.Token.P0 = 0.5 },
+		"passive.token.alpha":           func(p *PassiveSuite) { p.Token.Alpha = 0 },
+		"passive.token.max_text_bytes":  func(p *PassiveSuite) { p.Token.MaxTextBytes = 1<<20 + 1 },
+		"passive.reference_hours":       func(p *PassiveSuite) { p.ReferenceHours = 0 },
+		"passive.purity.min_current":    func(p *PassiveSuite) { p.Purity.MinCurrent = 0 },
+	} {
+		passive := DefaultPassiveSuite()
+		edit(&passive)
+		require.ErrorAs(t, passive.Validate(), &message, name)
+		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key, name)
+		assert.Equal(t, name, message.Params["name"])
+	}
+	badAudit := CurrentMethodDefinition(s)
+	badAudit.Suite.Audit.Schedule.StreamShare = 2
+	_, err = ActivateMethod(badAudit, 650)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "audit.schedule.stream_share", message.Params["name"])
+	badPassive := CurrentMethodDefinition(s)
+	badPassive.Suite.Passive.Latency.LatencyEdgesMs[0] = math.NaN()
+	_, err = ActivateMethod(badPassive, 660)
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "passive.latency.latency_edges_ms", message.Params["name"])
+	// The tests must state the mode the audit suite sets for each layer.
+	unstated := CurrentMethodDefinition(s)
+	unstated.Tests["audit_lineup_mode"] = AuditModeScored
+	_, err = ActivateMethod(unstated, 670)
+	require.ErrorContains(t, err, "audit_lineup_mode")
+
+	// Evaluation keys are <scenario>[/<aspect>] with a spec §13.1 base name
+	// before the scenario's first "-", at most 64 bytes; each criterion is
+	// fp-eval-criterion/v1.
+	registered := DefaultAuditSuite()
+	registered.Evaluation = map[string]string{
+		"honest":           "result:REJECT",
+		"honest/l1":        "flag:l1_mismatch|flag:l1_mixed_routing",
+		"honest/lineup":    "layer_p<=lineup:0.01",
+		"hidden_prompt":    "result:REJECT|flag:hidden_prompt|hard:L1_mismatch",
+		"mix_0.1-sticky_b": "result:REJECT|result:INCONCLUSIVE",
+	}
+	require.NoError(t, registered.Validate())
+	for _, row := range []struct {
+		key, criterion string
+		badKey         bool
+	}{
+		{key: "sentinel", criterion: "result:REJECT", badKey: true},
+		{key: "Honest", criterion: "result:REJECT", badKey: true},
+		{key: "honest/", criterion: "result:REJECT", badKey: true},
+		{key: "honest/aspect_of_sixteen", criterion: "result:REJECT", badKey: true},
+		{key: "honest/l1/x", criterion: "result:REJECT", badKey: true},
+		{key: "honest-" + strings.Repeat("a", 42), criterion: "result:REJECT", badKey: true},
+		{key: "honest", criterion: ""},
+		{key: "honest", criterion: "result:REJECT | flag:hidden_prompt"},
+		{key: "honest", criterion: "result:reject"},
+		{key: "honest", criterion: "result:REJECT||flag:x"},
+		{key: "honest", criterion: "p_audit<=0.01"},
+		{key: "honest", criterion: "layer_p<=lineup:0"},
+		{key: "honest", criterion: "layer_p<=lineup:1.5"},
+		{key: "honest", criterion: "layer_p<=:0.5"},
+	} {
+		audit := DefaultAuditSuite()
+		audit.Evaluation = map[string]string{row.key: row.criterion}
+		err := audit.Validate()
+		require.Error(t, err, row.key+" "+row.criterion)
+		if row.badKey {
+			require.ErrorAs(t, err, &message)
+			assert.Equal(t, "Evaluation scenario {{scenario}} is not valid", message.Key)
+			assert.Equal(t, row.key, message.Params["scenario"])
+			continue
+		}
+		assert.ErrorContains(t, err, "evaluation criterion", row.criterion)
+	}
+
+	// A version activated before phase 2 has neither suite nor the new test
+	// names: its stored bytes leave both out, so it keeps loading and
+	// verifying, and the current method is a new version after it.
+	old := CurrentMethodDefinition(s)
+	old.Suite.Audit, old.Suite.Passive = nil, nil
+	for _, name := range []string{"audit_l1_mode", "audit_lineup_mode", "audit_l0_mode", "attribution", "monitor_reset", "bh_timing", "passive_token", "passive_latency", "passive_purity"} {
+		delete(old.Tests, name)
+	}
+	v3, err := ActivateMethod(old, 700)
+	require.NoError(t, err)
+	assert.NotContains(t, string(v3.Definition), `"audit":`)
+	assert.NotContains(t, string(v3.Definition), `"passive":`)
+	loadedOld, err := LoadMethodDefinition(v3)
+	require.NoError(t, err)
+	assert.Nil(t, loadedOld.Suite.Audit)
+	assert.Nil(t, loadedOld.Suite.Passive)
+	v4, err := ActivateMethod(CurrentMethodDefinition(s), 800)
+	require.NoError(t, err)
+	assert.Equal(t, "v4", v4.Version)
+	loadedNew, err := LoadMethodDefinition(v4)
+	require.NoError(t, err)
+	require.NotNil(t, loadedNew.Suite.Audit)
+	assert.Equal(t, DefaultAuditSuite(), *loadedNew.Suite.Audit)
+	assert.Equal(t, DefaultPassiveSuite(), *loadedNew.Suite.Passive)
 }
 
 // TestReferenceProfiles checks the stored parameter profiles: every default
@@ -5837,4 +6000,104 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.Len(t, drafts, 1)
 		assert.Equal(t, "b-draft", drafts[0].BatchId)
 	})
+}
+
+// TestAuditLayerModes checks the end-to-end layer modes of the method. Each
+// layer starts in its non-hard mode; a method version may make L1 or L0
+// hard, or LINEUP scored, only by citing an imported honest end-to-end
+// evaluation of that layer that is logged at the cited index and found no
+// false result in at least 50 runs.
+func TestAuditLayerModes(t *testing.T) {
+	useTestDatabase(t)
+	s := operation_setting.GetFingerprintSetting()
+	imported := `{"source":"e2e_evaluation","environment":"lab"}`
+	rows := []model.FpEvalResult{
+		{Scenario: "honest/l1", N: 50, LogIndex: 7, Detail: imported},
+		{Scenario: "honest/l0", N: 60, LogIndex: 8, Detail: imported},
+		{Scenario: "honest/lineup", N: 50, LogIndex: 9, Detail: imported},
+		{Scenario: "honest/l1", N: 50, Detections: 1, LogIndex: 10, Detail: imported},
+		{Scenario: "honest/l1", N: 49, LogIndex: 11, Detail: imported},
+		{Scenario: "honest/l1", N: 50, LogIndex: model.FpLogIndexNone, Detail: imported},
+		{Scenario: "honest/l1", N: 50, LogIndex: 12, Detail: `{"source":"calibration","environment":"simulation"}`},
+		{Scenario: "honest", N: 200, LogIndex: 13, Detail: `{"scenario":"honest","runs":200}`},
+	}
+	require.NoError(t, model.InsertFpEvalResults(model.DB, rows))
+	basis := func(i int) []string {
+		return []string{fmt.Sprintf("eval:%d@%d", rows[i].Id, max(rows[i].LogIndex, 0))}
+	}
+	withModes := func(edit func(a *AuditSuite)) MethodDefinition {
+		def := CurrentMethodDefinition(s)
+		audit := *def.Suite.Audit
+		edit(&audit)
+		def.Suite.Audit = &audit
+		def.Tests["audit_l1_mode"] = audit.L1.Evidence
+		def.Tests["audit_lineup_mode"] = audit.Lineup.Evidence
+		def.Tests["audit_l0_mode"] = audit.L0.Evidence
+		return def
+	}
+
+	// The default modes need no basis.
+	v1, err := ActivateMethod(CurrentMethodDefinition(s), 100)
+	require.NoError(t, err)
+
+	var message *common.Message
+	for name, edit := range map[string]func(a *AuditSuite){
+		"hard L1 without a basis":         func(a *AuditSuite) { a.L1.Evidence = AuditModeHard },
+		"scored LINEUP without a basis":   func(a *AuditSuite) { a.Lineup.Evidence = AuditModeScored },
+		"hard L1 with a hand-typed basis": func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, []string{"honest/l1"} },
+	} {
+		_, err := ActivateMethod(withModes(edit), 200)
+		require.ErrorAs(t, err, &message, name)
+		assert.Contains(t, message.Params["name"], ".evidence_basis", name)
+	}
+	notHonest, detected, unlogged := "not the honest evaluation of this layer", "must show no detection in at least 50 runs", "not logged at that index"
+	for _, row := range []struct {
+		name    string
+		edit    func(a *AuditSuite)
+		problem string
+	}{
+		{"no such evaluation result", func(a *AuditSuite) {
+			a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, []string{fmt.Sprintf("eval:%d@7", rows[len(rows)-1].Id+1)}
+		}, "no such evaluation result"},
+		{"the honest result of another layer", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(1) }, notHonest},
+		{"the overall honest result", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(7) }, notHonest},
+		{"a detection", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(3) }, detected},
+		{"fewer than 50 runs", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(4) }, detected},
+		{"not logged", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(5) }, unlogged},
+		{"logged at another index", func(a *AuditSuite) {
+			a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, []string{fmt.Sprintf("eval:%d@%d", rows[0].Id, rows[0].LogIndex+1)}
+		}, unlogged},
+		{"a calibration result", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(6) }, "not an imported end-to-end evaluation"},
+		{"one bad entry of two", func(a *AuditSuite) {
+			a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, append(basis(0), basis(3)...)
+		}, detected},
+		{"scored LINEUP on the L1 result", func(a *AuditSuite) { a.Lineup.Evidence, a.Lineup.EvidenceBasis = AuditModeScored, basis(0) }, notHonest},
+		{"hard L0 on the LINEUP result", func(a *AuditSuite) { a.L0.Evidence, a.L0.EvidenceBasis = AuditModeHard, basis(2) }, notHonest},
+	} {
+		_, err := ActivateMethod(withModes(row.edit), 300)
+		require.Error(t, err, row.name)
+		assert.Contains(t, err.Error(), "evidence basis", row.name)
+		assert.Contains(t, err.Error(), row.problem, row.name)
+	}
+	active, err := model.GetActiveFpMethodVersion()
+	require.NoError(t, err)
+	assert.Equal(t, v1.Id, active.Id, "a refused mode creates no version")
+
+	// With a qualifying basis each layer switches, as a new version whose
+	// definition shows the mode and the basis.
+	hard := withModes(func(a *AuditSuite) {
+		a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, basis(0)
+		a.L0.Evidence, a.L0.EvidenceBasis = AuditModeHard, basis(1)
+		a.Lineup.Evidence, a.Lineup.EvidenceBasis = AuditModeScored, basis(2)
+	})
+	v2, err := ActivateMethod(hard, 400)
+	require.NoError(t, err)
+	assert.Equal(t, "v2", v2.Version)
+	loaded, err := LoadMethodDefinition(v2)
+	require.NoError(t, err)
+	assert.Equal(t, [3]string{"hard", "scored", "hard"}, [3]string{loaded.Suite.Audit.L1.Evidence, loaded.Suite.Audit.Lineup.Evidence, loaded.Suite.Audit.L0.Evidence})
+	assert.Equal(t, [3]string{"hard", "scored", "hard"}, [3]string{loaded.Tests["audit_l1_mode"], loaded.Tests["audit_lineup_mode"], loaded.Tests["audit_l0_mode"]})
+	assert.Equal(t, []string{fmt.Sprintf("eval:%d@7", rows[0].Id)}, loaded.Suite.Audit.L1.EvidenceBasis)
+	assert.Equal(t, []string{fmt.Sprintf("eval:%d@8", rows[1].Id)}, loaded.Suite.Audit.L0.EvidenceBasis)
+	assert.Equal(t, []string{fmt.Sprintf("eval:%d@9", rows[2].Id)}, loaded.Suite.Audit.Lineup.EvidenceBasis)
 }

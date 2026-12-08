@@ -3,6 +3,7 @@ package common
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -151,6 +152,12 @@ func (m TokenCheckMessage) GoString() string {
 // upstreamRequestIDHeaders are the response headers that carry an upstream
 // request id, in the order UpstreamRequestIDClass checks them.
 var upstreamRequestIDHeaders = []string{"request-id", "x-request-id", "x-oneapi-request-id", "apim-request-id", "x-amzn-requestid", "x-ms-request-id"}
+
+// UpstreamRequestIDHeaders returns the headers UpstreamRequestIDClass
+// checks, in its order, for the method record that pins the grammar.
+func UpstreamRequestIDHeaders() []string {
+	return slices.Clone(upstreamRequestIDHeaders)
+}
 
 // UpstreamRequestIDClass describes the format of an upstream response's
 // request id without keeping its value (grammar rid-class-v1): the first

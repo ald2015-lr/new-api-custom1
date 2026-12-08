@@ -24,6 +24,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +33,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
@@ -122,6 +125,13 @@ type SuiteDefinition struct {
 	Mix             MixSuite         `json:"mix"`
 	Bank            BankSuite        `json:"bank"`
 	Calibration     CalibrationSuite `json:"calibration"`
+	// Audit is the end-to-end audit (phase 2). It is nil in versions
+	// activated before it, which keep their stored bytes and suite hashes;
+	// no audit is planned under a version without it.
+	Audit *AuditSuite `json:"audit,omitempty"`
+	// Passive is the passive observation of relayed traffic (phase 2). A
+	// version without it collects statistics but runs no detector.
+	Passive *PassiveSuite `json:"passive,omitempty"`
 }
 
 // L1Suite is the tokenizer layer (spec §7.2).
@@ -243,10 +253,630 @@ type CalibrationSuite struct {
 	StickyRunLength int `json:"sticky_run_length"`
 }
 
+// Evidence modes of the end-to-end audit layers. They are also the role of
+// each layer in an audit log entry: a scored layer's p enters p_audit, an
+// advisory one's is computed and published but left out of it; a hard
+// layer's outcome is hard evidence, a flag_only one's becomes a flag.
+const (
+	AuditModeScored   = "scored"
+	AuditModeAdvisory = "advisory"
+	AuditModeHard     = "hard"
+	AuditModeFlagOnly = "flag_only"
+)
+
+// ResultsDigestSchemeV1 is how an audit log entry hashes the run's probe
+// results; the audit suite states it in ResultsHash.
+const ResultsDigestSchemeV1 = "fp-probe-result/v1: jcs leaves sorted by (layer, source, round, request_idx, sample_idx, probe_id, leaf bytes); rfc6962"
+
+// Domain prefixes of the audit seed and of its per-use streams.
+const (
+	auditSeedDomain   = "fp-audit-seed-v1|"
+	auditStreamDomain = "fp-audit-stream-v1|"
+)
+
+// evalBasisMinRuns is the number of runs an honest evaluation needs before
+// it can switch a layer to its hard or scored mode (spec §13.1: at least 50
+// runs per scenario).
+const evalBasisMinRuns = 50
+
+// AuditSuite is the end-to-end audit of a method: how probes are rendered,
+// when answers are valid, how requests are scheduled, how each layer
+// counts, and the rules of the purity flags, attribution, monitoring,
+// multiple testing, triggers, drift and channel diagnosis. Its values are
+// constants of the method; a change is a new method version.
+type AuditSuite struct {
+	Version string `json:"version"`
+	// Rendering is how probes are rendered: the bare prompt forms of the
+	// template version, without disguise (pending operator decision 2).
+	Rendering string `json:"rendering"`
+	// Validity is the rule that makes an answer valid or invalid.
+	Validity string `json:"validity"`
+	// UsageRule is how a relayed zero usage is read: a non-stream 0/0 is
+	// always missing usage, a stream 0/0 when the answer text is not empty.
+	UsageRule string `json:"usage_rule"`
+	// Seed is how the public audit seed and its streams are derived.
+	Seed        string               `json:"seed"`
+	Schedule    AuditSchedule        `json:"schedule"`
+	L1          AuditL1Rule          `json:"l1"`
+	KBF         AuditKBFRule         `json:"kbf"`
+	FC          AuditFCRule          `json:"fc"`
+	Lineup      AuditLineupRule      `json:"lineup"`
+	L0          AuditL0Rule          `json:"l0"`
+	Purity      AuditPurityRule      `json:"purity"`
+	Attribution AuditAttribution     `json:"attribution"`
+	MixG1       string               `json:"mix_g1"`
+	Monitor     string               `json:"monitor"`
+	BH          string               `json:"bh"`
+	Triggers    AuditTriggers        `json:"triggers"`
+	Drift       AuditDriftRule       `json:"drift"`
+	ChannelDiag AuditChannelDiagRule `json:"channel_diag"`
+	// Fillers is "none" until pending operator decision 1 is made.
+	Fillers string `json:"fillers"`
+	// ResultsHash is ResultsDigestSchemeV1, verbatim.
+	ResultsHash string `json:"results_hash"`
+	// Evaluation is the spec §13.1 detection criterion (fp-eval-criterion/v1)
+	// per evaluation key, registered before any lab run (spec §1.2 item 1).
+	// The values are pending operator decision 3: keys not decided yet are
+	// absent, and an empty map means no evaluation run may start.
+	Evaluation map[string]string `json:"evaluation,omitempty"`
+}
+
+// AuditSchedule is how the requests of an audit are spread over its window.
+type AuditSchedule struct {
+	// Process: the number of requests is fixed and their times are drawn
+	// independently and uniformly on the window.
+	Process string `json:"process"`
+	// L1Placement are the window fractions of the three L1 rounds.
+	L1Placement [3][2]float64 `json:"l1_placement"`
+	// KBFMinGapSeconds keeps the two requests of one KBF item apart.
+	KBFMinGapSeconds int        `json:"kbf_min_gap_seconds"`
+	LineupPlacement  [2]float64 `json:"lineup_placement"`
+	L0Placement      [2]float64 `json:"l0_placement"`
+	// MaxAttempts per request; only request errors are retried.
+	MaxAttempts int `json:"max_attempts"`
+	// StreamShare is the probability that a KBF, FC or LINEUP request
+	// streams (L1, L0 and drift requests never stream). It is a method
+	// value, not a setting: it changes which usage and latency data a run
+	// produces.
+	StreamShare float64 `json:"stream_share"`
+}
+
+// AuditL1Rule is the tokenizer layer on the end-to-end path. It starts
+// flag_only; a later method version may make it hard with an evidence basis.
+type AuditL1Rule struct {
+	Evidence string `json:"evidence"`
+	// EvidenceBasis lists the imported honest evaluations a hard mode rests
+	// on, each "eval:<fp_eval_results id>@<log index>".
+	EvidenceBasis   []string `json:"evidence_basis"`
+	StringsPerRound int      `json:"strings_per_round"`
+	// ExcludeOnE2E are the L1 strings that measure a source's whitespace
+	// rewriting rather than its tokenizer (phase-0 report §4).
+	ExcludeOnE2E  []string `json:"exclude_on_e2e"`
+	RequireFinish []string `json:"require_finish"`
+}
+
+// AuditKBFRule is the knowledge-boundary layer on the end-to-end path.
+type AuditKBFRule struct {
+	// RoundAssignment: round 1 is the earlier planned request of an item.
+	RoundAssignment string `json:"round_assignment"`
+}
+
+// AuditFCRule is the finite-choice layer on the end-to-end path.
+type AuditFCRule struct {
+	// EmptyAnswer: an empty answer is invalid, not the other category.
+	EmptyAnswer string `json:"empty_answer"`
+}
+
+// AuditLineupRule is the same-history rank test on the end-to-end path. It
+// starts advisory; a later method version may make it scored with an
+// evidence basis.
+type AuditLineupRule struct {
+	Evidence      string   `json:"evidence"`
+	EvidenceBasis []string `json:"evidence_basis"`
+	SpareTurns    int      `json:"spare_turns"`
+	// WindowSeconds: the reference calls of a turn start at most this long
+	// after the audited request.
+	WindowSeconds int    `json:"window_seconds"`
+	TurnChoice    string `json:"turn_choice"`
+	Validity      string `json:"validity"`
+	UStream       string `json:"u_stream"`
+}
+
+// AuditL0Rule is the vendor-native signature check on the end-to-end path.
+// It starts flag_only; a later method version may make it hard with an
+// evidence basis.
+type AuditL0Rule struct {
+	Evidence      string   `json:"evidence"`
+	EvidenceBasis []string `json:"evidence_basis"`
+	Vendors       []string `json:"vendors"`
+	EffortLadder  []string `json:"effort_ladder"`
+	SourceTypes   []string `json:"source_types"`
+}
+
+// AuditPurityRule are the limits of the purity flags of an audit. The
+// values are provisional and are pinned again after the spec §13.1
+// evaluation (pending operator decision 3).
+type AuditPurityRule struct {
+	MinAnswers          int     `json:"min_answers"`
+	UsageMissingRate    float64 `json:"usage_missing_rate"`
+	RequestErrorRate    float64 `json:"request_error_rate"`
+	ReasoningRefMinRate float64 `json:"reasoning_ref_min_rate"`
+	OutputTolTokens     int     `json:"output_tol_tokens"`
+	OutputMismatchRate  float64 `json:"output_mismatch_rate"`
+	// CacheSuspectMin short probes with cached tokens raise the cache flag;
+	// a probe is short up to CacheSuspectMaxPrompt prompt tokens.
+	CacheSuspectMin       int `json:"cache_suspect_min"`
+	CacheSuspectMaxPrompt int `json:"cache_suspect_max_prompt"`
+}
+
+// AuditAttribution is how a REJECT is attributed to a model of the
+// registration library.
+type AuditAttribution struct {
+	Method string  `json:"method"`
+	Alpha  float64 `json:"alpha"`
+}
+
+// AuditTriggers are the confirm-audit triggers.
+type AuditTriggers struct {
+	// ConfirmDelayMinutes: a confirm audit starts within this range of
+	// minutes after its trigger.
+	ConfirmDelayMinutes [2]int `json:"confirm_delay_minutes"`
+	ConfirmMaxPerReview int    `json:"confirm_max_per_review"`
+	// LayerFlagCooldownHours: one confirm per model in this window for the
+	// flags of flag_only layers.
+	LayerFlagCooldownHours int `json:"layer_flag_cooldown_hours"`
+}
+
+// AuditDriftRule is the weekly drift check of a baseline against its
+// reference.
+type AuditDriftRule struct {
+	KBFPasses int `json:"kbf_passes"`
+	// FCFraction of the baseline's FC reference samples per question.
+	FCFraction float64 `json:"fc_fraction"`
+	L1Recount  bool    `json:"l1_recount"`
+}
+
+// AuditChannelDiagRule is the size of a channel diagnosis run.
+type AuditChannelDiagRule struct {
+	L1Rounds  int `json:"l1_rounds"`
+	KBFRounds int `json:"kbf_rounds"`
+	FCSamples int `json:"fc_samples"`
+}
+
+// DefaultAuditSuite is the audit suite of the current method. Every layer
+// starts in its non-hard mode, and Evaluation is empty until pending
+// operator decision 3 is made.
+func DefaultAuditSuite() AuditSuite {
+	return AuditSuite{
+		Version:   "audit-v1",
+		Rendering: "bare_v2",
+		Validity:  "an answer is invalid for error (a request error or an error object in the response), status (an HTTP status outside 2xx), finish_length, finish_content_filter, finish_error or finish_tool_calls (finish reason length, content_filter, error or tool_calls) and empty (no text after trimming surrounding white space); a valid answer's text is trimmed of surrounding white space",
+		UsageRule: "relayed_zero_usage_missing_any_protocol_v2",
+		Seed: fmt.Sprintf("seed = the first 8 bytes, big-endian, of SHA-256(%q, run id as 8 big-endian bytes, \"|\", the hex Merkle roots of the run's committed batches sorted and joined by \",\", \"|\", window start in unix seconds as 8 big-endian bytes); the stream of one use is stats.NewSeededRand of the first 8 bytes, big-endian, of SHA-256(%q, seed as 8 big-endian bytes, \"|\", label, \"|\", index as 8 big-endian bytes), with label lineup and the turn's index for LINEUP ties and jitter and label mix and index 0 for the mix bootstrap; FC permutations take the seed as the audit seed of fc.permutation_stream; schedule times, L1 strings, LINEUP sessions and turns, batch draws and stream flags come from crypto/rand and are kept in the plan, never from the seed",
+			auditSeedDomain, auditStreamDomain),
+		Schedule: AuditSchedule{
+			Process:          "poisson_conditional_uniform",
+			L1Placement:      [3][2]float64{{0, 0.1}, {0.45, 0.55}, {0.9, 1}},
+			KBFMinGapSeconds: 900,
+			LineupPlacement:  [2]float64{0.05, 0.95},
+			L0Placement:      [2]float64{0.2, 0.8},
+			MaxAttempts:      3,
+			StreamShare:      0.5,
+		},
+		L1: AuditL1Rule{
+			Evidence:        AuditModeFlagOnly,
+			EvidenceBasis:   []string{},
+			StringsPerRound: 6,
+			ExcludeOnE2E:    []string{"tok_space", "tok_code"},
+			RequireFinish:   []string{FinishStop},
+		},
+		KBF: AuditKBFRule{RoundAssignment: "planned_due_order"},
+		FC:  AuditFCRule{EmptyAnswer: "invalid"},
+		Lineup: AuditLineupRule{
+			Evidence:      AuditModeAdvisory,
+			EvidenceBasis: []string{},
+			SpareTurns:    1,
+			WindowSeconds: 300,
+			TurnChoice:    "uniform_2_to_n",
+			Validity:      "audited and all references AnswerText-valid; first k valid turns in planned order",
+			UStream:       "lineup-u-v1",
+		},
+		L0: AuditL0Rule{
+			Evidence:      AuditModeFlagOnly,
+			EvidenceBasis: []string{},
+			Vendors:       []string{"openai"},
+			EffortLadder:  []string{"low", "medium", "high"},
+			SourceTypes:   []string{"official"},
+		},
+		Purity: AuditPurityRule{
+			MinAnswers:            20,
+			UsageMissingRate:      0.5,
+			RequestErrorRate:      0.2,
+			ReasoningRefMinRate:   0.5,
+			OutputTolTokens:       3,
+			OutputMismatchRate:    0.2,
+			CacheSuspectMin:       3,
+			CacheSuspectMaxPrompt: 1024,
+		},
+		Attribution: AuditAttribution{Method: "fc_multinomial_laplace_softmax_registration_library", Alpha: 1},
+		MixG1:       "attributed_else_envelope",
+		Monitor:     "reset_after_conclusive_alarm_confirm",
+		BH:          "utc_day_by_finish;provisional_at_finish;final_after_day_end",
+		Triggers: AuditTriggers{
+			ConfirmDelayMinutes:    [2]int{5, 55},
+			ConfirmMaxPerReview:    3,
+			LayerFlagCooldownHours: 24,
+		},
+		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
+		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
+		Fillers:     "none",
+		ResultsHash: ResultsDigestSchemeV1,
+	}
+}
+
+// suiteCheck is one check of a value of a method suite, named by its path
+// in the method definition, such as audit.schedule.stream_share.
+type suiteCheck struct {
+	name string
+	ok   bool
+}
+
+// firstFailedCheck reports the first failed check as an out-of-range
+// value, or nil.
+func firstFailedCheck(checks []suiteCheck) error {
+	for _, c := range checks {
+		if !c.ok {
+			return common.NewMessage("Fingerprint threshold {{name}} is out of range", map[string]any{"name": c.name})
+		}
+	}
+	return nil
+}
+
+// auditLayerMode is the evidence mode of one end-to-end layer, with the two
+// modes it may take: the starting one, then the one that needs an evidence
+// basis.
+type auditLayerMode struct {
+	layer string
+	mode  string
+	basis []string
+	modes [2]string
+}
+
+// auditModeTest is the name under which MethodDefinition.Tests states the
+// mode of an end-to-end layer: audit_l1_mode, audit_lineup_mode and
+// audit_l0_mode.
+func auditModeTest(layer string) string {
+	return "audit_" + layer + "_mode"
+}
+
+// layerModes are the modes of the L1, LINEUP and L0 layers.
+func (a AuditSuite) layerModes() []auditLayerMode {
+	return []auditLayerMode{
+		{LayerL1, a.L1.Evidence, a.L1.EvidenceBasis, [2]string{AuditModeFlagOnly, AuditModeHard}},
+		{LayerLineup, a.Lineup.Evidence, a.Lineup.EvidenceBasis, [2]string{AuditModeAdvisory, AuditModeScored}},
+		{LayerL0, a.L0.Evidence, a.L0.EvidenceBasis, [2]string{AuditModeFlagOnly, AuditModeHard}},
+	}
+}
+
+// parseEvidenceBasis reads an evidence basis entry "eval:<id>@<log index>"
+// written in its one canonical form.
+func parseEvidenceBasis(entry string) (id, logIndex int64, ok bool) {
+	rest, prefixed := strings.CutPrefix(entry, "eval:")
+	idText, indexText, separated := strings.Cut(rest, "@")
+	id, idErr := strconv.ParseInt(idText, 10, 64)
+	logIndex, indexErr := strconv.ParseInt(indexText, 10, 64)
+	ok = prefixed && separated && idErr == nil && indexErr == nil && id > 0 && logIndex >= 0 &&
+		entry == "eval:"+strconv.FormatInt(id, 10)+"@"+strconv.FormatInt(logIndex, 10)
+	return id, logIndex, ok
+}
+
+// Validate checks the audit suite on its own: the layer modes and the form
+// of their evidence bases, the schedule fractions, the counts, the L1
+// strings, the results digest scheme and the evaluation keys and criteria.
+// ActivateMethod checks the evidence bases against the stored evaluations.
+func (a AuditSuite) Validate() error {
+	inUnit := func(x float64) bool { return x >= 0 && x <= 1 }
+	window := func(w [2]float64) bool { return inUnit(w[0]) && inUnit(w[1]) && w[0] < w[1] }
+	l1Windows := true
+	for i, w := range a.Schedule.L1Placement {
+		l1Windows = l1Windows && window(w) && (i == 0 || a.Schedule.L1Placement[i-1][1] <= w[0])
+	}
+	excluded := true
+	for _, id := range a.L1.ExcludeOnE2E {
+		_, known := probe.L1StringByID(id)
+		excluded = excluded && known
+	}
+	allowed := 0
+	for _, s := range probe.L1Strings {
+		if !slices.Contains(a.L1.ExcludeOnE2E, s.ID) {
+			allowed++
+		}
+	}
+	// Every float comparison is written so that NaN fails it.
+	checks := []suiteCheck{
+		{"audit.schedule.l1_placement", l1Windows},
+		{"audit.schedule.lineup_placement", window(a.Schedule.LineupPlacement)},
+		{"audit.schedule.l0_placement", window(a.Schedule.L0Placement)},
+		{"audit.schedule.stream_share", inUnit(a.Schedule.StreamShare)},
+		{"audit.schedule.kbf_min_gap_seconds", a.Schedule.KBFMinGapSeconds >= 1},
+		{"audit.schedule.max_attempts", a.Schedule.MaxAttempts >= 1},
+		{"audit.l1.exclude_on_e2e", excluded},
+		{"audit.l1.strings_per_round", a.L1.StringsPerRound >= 1 && a.L1.StringsPerRound <= allowed},
+		{"audit.lineup.spare_turns", a.Lineup.SpareTurns >= 1},
+		{"audit.lineup.window_seconds", a.Lineup.WindowSeconds >= 1},
+		{"audit.purity.min_answers", a.Purity.MinAnswers >= 1},
+		{"audit.purity.usage_missing_rate", inUnit(a.Purity.UsageMissingRate)},
+		{"audit.purity.request_error_rate", inUnit(a.Purity.RequestErrorRate)},
+		{"audit.purity.reasoning_ref_min_rate", inUnit(a.Purity.ReasoningRefMinRate)},
+		{"audit.purity.output_tol_tokens", a.Purity.OutputTolTokens >= 0},
+		{"audit.purity.output_mismatch_rate", inUnit(a.Purity.OutputMismatchRate)},
+		{"audit.purity.cache_suspect_min", a.Purity.CacheSuspectMin >= 1},
+		{"audit.purity.cache_suspect_max_prompt", a.Purity.CacheSuspectMaxPrompt >= 1},
+		{"audit.attribution.alpha", a.Attribution.Alpha > 0 && !math.IsInf(a.Attribution.Alpha, 1)},
+		{"audit.triggers.confirm_delay_minutes", a.Triggers.ConfirmDelayMinutes[0] >= 0 && a.Triggers.ConfirmDelayMinutes[0] <= a.Triggers.ConfirmDelayMinutes[1]},
+		{"audit.triggers.confirm_max_per_review", a.Triggers.ConfirmMaxPerReview >= 1},
+		{"audit.triggers.layer_flag_cooldown_hours", a.Triggers.LayerFlagCooldownHours >= 1},
+		{"audit.drift.kbf_passes", a.Drift.KBFPasses >= 1},
+		{"audit.drift.fc_fraction", a.Drift.FCFraction > 0 && a.Drift.FCFraction <= 1},
+		{"audit.channel_diag.l1_rounds", a.ChannelDiag.L1Rounds >= 1},
+		{"audit.channel_diag.kbf_rounds", a.ChannelDiag.KBFRounds >= 1},
+		{"audit.channel_diag.fc_samples", a.ChannelDiag.FCSamples >= 1},
+		{"audit.results_hash", a.ResultsHash == ResultsDigestSchemeV1},
+	}
+	for _, l := range a.layerModes() {
+		basisOK := l.mode == l.modes[0] || (l.mode == l.modes[1] && len(l.basis) > 0)
+		for _, entry := range l.basis {
+			_, _, ok := parseEvidenceBasis(entry)
+			basisOK = basisOK && ok
+		}
+		checks = append(checks,
+			suiteCheck{"audit." + l.layer + ".evidence", l.mode == l.modes[0] || l.mode == l.modes[1]},
+			suiteCheck{"audit." + l.layer + ".evidence_basis", basisOK})
+	}
+	if err := firstFailedCheck(checks); err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(a.Evaluation)) {
+		scenario, _, err := ParseEvalKey(key)
+		if err != nil {
+			return err
+		}
+		if base, _, _ := strings.Cut(scenario, "-"); !slices.Contains(EvalScenarioBaseNames, base) {
+			return common.NewMessage("Evaluation scenario {{scenario}} is not valid", map[string]any{"scenario": key})
+		}
+		if _, err := ParseEvalCriterion(a.Evaluation[key]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkEvidenceBasis checks every evidence basis entry of a hard or scored
+// layer against the stored evaluation it cites: the honest result of that
+// layer (scenario honest/<layer>) imported from the spec §13.1 end-to-end
+// evaluation, logged at the cited index, with no detection in at least 50
+// runs. A calibration result or a hand-typed entry cannot pass.
+func (a AuditSuite) checkEvidenceBasis() error {
+	for _, l := range a.layerModes() {
+		if l.mode != l.modes[1] {
+			continue
+		}
+		for _, entry := range l.basis {
+			id, logIndex, _ := parseEvidenceBasis(entry)
+			row, err := model.GetFpEvalResult(id)
+			if err != nil {
+				return err
+			}
+			var detail struct {
+				Source string `json:"source"`
+			}
+			problem := ""
+			switch {
+			case row == nil:
+				problem = "no such evaluation result"
+			case row.Scenario != evalScenarioHonest+"/"+l.layer:
+				problem = "it is not the honest evaluation of this layer"
+			case row.Detections != 0 || row.N < evalBasisMinRuns:
+				problem = fmt.Sprintf("it must show no detection in at least %d runs", evalBasisMinRuns)
+			case row.LogIndex < 0 || row.LogIndex != logIndex:
+				problem = "it is not logged at that index"
+			case common.UnmarshalJsonStr(row.Detail, &detail) != nil || detail.Source != EvalSourceE2EEvaluation:
+				problem = "it is not an imported end-to-end evaluation"
+			}
+			if problem != "" {
+				return fmt.Errorf("fingerprint: evidence basis %s of the %s mode of audit.%s does not hold: %s", entry, l.mode, l.layer, problem)
+			}
+		}
+	}
+	return nil
+}
+
+// PassiveSuite is the passive observation of relayed traffic: which replies
+// are checked, how usage and request ids are classified, the windows, and
+// the thresholds of the detectors. Its values are constants of the method;
+// a change is a new method version.
+type PassiveSuite struct {
+	Version string `json:"version"`
+	// Eligibility names the frozen rules of which relayed replies get a
+	// token check.
+	Eligibility string `json:"eligibility"`
+	// UsageRule: a zero usage in the final upstream format is missing.
+	UsageRule string `json:"usage_rule"`
+	// RequestIDClass names the grammar of the upstream request id class;
+	// RequestIDHeaders are its headers, in the order they are checked.
+	RequestIDClass     string             `json:"request_id_class"`
+	RequestIDHeaders   []string           `json:"request_id_headers"`
+	CurrentHours       int                `json:"current_hours"`
+	ReferenceHours     int                `json:"reference_hours"`
+	AlarmCooldownHours int                `json:"alarm_cooldown_hours"`
+	FlagTTLHours       int                `json:"flag_ttl_hours"`
+	Token              PassiveTokenRule   `json:"token"`
+	Latency            PassiveLatencyRule `json:"latency"`
+	Purity             PassivePurityRule  `json:"purity"`
+}
+
+// PassiveTokenRule is the tokenizer mismatch detector: a binomial test of
+// the share of checked replies whose usage differs from the local count.
+type PassiveTokenRule struct {
+	FramingMinL1Agree int     `json:"framing_min_l1_agree"`
+	MaxTextBytes      int     `json:"max_text_bytes"`
+	P0                float64 `json:"p0"`
+	Alpha             float64 `json:"alpha"`
+	MinChecked        int     `json:"min_checked"`
+	MinMismatches     int     `json:"min_mismatches"`
+	OffsetShare       float64 `json:"offset_share"`
+	DeltaClip         int     `json:"delta_clip"`
+}
+
+// PassiveLatencyRule is the latency detector: histogram edges and the
+// G-test, JS-divergence and coefficient-of-variation limits.
+type PassiveLatencyRule struct {
+	HistVersion         string    `json:"hist_version"`
+	TTFTEdgesMs         []float64 `json:"ttft_edges_ms"`
+	LatencyEdgesMs      []float64 `json:"latency_edges_ms"`
+	TPSEdges            []float64 `json:"tps_edges"`
+	MinGenMillis        int       `json:"min_gen_millis"`
+	MinCompletionTokens int       `json:"min_completion_tokens"`
+	MinCurrent          int       `json:"min_current"`
+	MinReference        int       `json:"min_reference"`
+	PoolMinExpected     float64   `json:"pool_min_expected"`
+	Alpha               float64   `json:"alpha"`
+	JSMinBits           float64   `json:"js_min_bits"`
+	TTFTCVMin           float64   `json:"ttft_cv_min"`
+	TTFTCVRatio         float64   `json:"ttft_cv_ratio"`
+	TPSCVMin            float64   `json:"tps_cv_min"`
+	TPSCVRatio          float64   `json:"tps_cv_ratio"`
+}
+
+// PassivePurityRule is the detector of disappearing prompt caching,
+// reasoning and usage.
+type PassivePurityRule struct {
+	CacheMinPromptTokens int     `json:"cache_min_prompt_tokens"`
+	RefMinRate           float64 `json:"ref_min_rate"`
+	MinReference         int     `json:"min_reference"`
+	MinCurrent           int     `json:"min_current"`
+	Alpha                float64 `json:"alpha"`
+	UsageMissingRate     float64 `json:"usage_missing_rate"`
+	UsageMissingMin      int     `json:"usage_missing_min"`
+}
+
+// passiveTTFTEdgesMs are the first-token latency histogram edges of
+// version v1, in milliseconds: geometric steps of √2 from 50 ms.
+var passiveTTFTEdgesMs = []float64{50, 71, 100, 141, 200, 283, 400, 566, 800, 1131, 1600, 2263, 3200, 4525, 6400, 9051, 12800, 18102, 25600, 36204, 51200, 72408, 102400, 144815, 204800}
+
+// DefaultPassiveSuite is the passive suite of the current method.
+func DefaultPassiveSuite() PassiveSuite {
+	return PassiveSuite{
+		Version:            "passive-v1",
+		Eligibility:        "openai_chat_text_v1",
+		UsageRule:          "zero_usage_missing_final_format_v1",
+		RequestIDClass:     "rid-class-v1",
+		RequestIDHeaders:   relaycommon.UpstreamRequestIDHeaders(),
+		CurrentHours:       24,
+		ReferenceHours:     168,
+		AlarmCooldownHours: 24,
+		FlagTTLHours:       72,
+		Token: PassiveTokenRule{
+			FramingMinL1Agree: 10,
+			MaxTextBytes:      65536,
+			P0:                0.02,
+			Alpha:             0.01,
+			MinChecked:        30,
+			MinMismatches:     3,
+			OffsetShare:       0.8,
+			DeltaClip:         64,
+		},
+		Latency: PassiveLatencyRule{
+			HistVersion:         "v1",
+			TTFTEdgesMs:         slices.Clone(passiveTTFTEdgesMs),
+			LatencyEdgesMs:      append(slices.Clone(passiveTTFTEdgesMs), 289631, 409600, 579262),
+			TPSEdges:            []float64{1, 1.414, 2, 2.828, 4, 5.657, 8, 11.31, 16, 22.63, 32, 45.25, 64, 90.51, 128, 181, 256, 362, 512, 724.1, 1024},
+			MinGenMillis:        200,
+			MinCompletionTokens: 32,
+			MinCurrent:          100,
+			MinReference:        300,
+			PoolMinExpected:     5,
+			Alpha:               0.001,
+			JSMinBits:           0.10,
+			TTFTCVMin:           1.5,
+			TTFTCVRatio:         2.0,
+			TPSCVMin:            0.6,
+			TPSCVRatio:          1.5,
+		},
+		Purity: PassivePurityRule{
+			CacheMinPromptTokens: 1024,
+			RefMinRate:           0.2,
+			MinReference:         50,
+			MinCurrent:           30,
+			Alpha:                0.001,
+			UsageMissingRate:     0.5,
+			UsageMissingMin:      20,
+		},
+	}
+}
+
+// passiveMaxTextBytes bounds the reply text one token check may count.
+const passiveMaxTextBytes = 1 << 20
+
+// Validate checks the passive suite: histogram edges finite and strictly
+// increasing, significance levels in (0, 0.5], P0 in (0, 0.5), rates in
+// (0, 1], counts and hours at least 1, and at most 1 MiB of text per token
+// check.
+func (p PassiveSuite) Validate() error {
+	increasing := func(edges []float64) bool {
+		for i, e := range edges {
+			if math.IsNaN(e) || math.IsInf(e, 0) || i > 0 && !(edges[i-1] < e) {
+				return false
+			}
+		}
+		return len(edges) > 0
+	}
+	alpha := func(x float64) bool { return x > 0 && x <= 0.5 }
+	rate := func(x float64) bool { return x > 0 && x <= 1 }
+	positive := func(x float64) bool { return x > 0 && !math.IsInf(x, 1) }
+	// Every float comparison is written so that NaN fails it.
+	return firstFailedCheck([]suiteCheck{
+		{"passive.current_hours", p.CurrentHours >= 1},
+		{"passive.reference_hours", p.ReferenceHours >= 1},
+		{"passive.alarm_cooldown_hours", p.AlarmCooldownHours >= 1},
+		{"passive.flag_ttl_hours", p.FlagTTLHours >= 1},
+		{"passive.token.framing_min_l1_agree", p.Token.FramingMinL1Agree >= 1},
+		{"passive.token.max_text_bytes", p.Token.MaxTextBytes >= 1 && p.Token.MaxTextBytes <= passiveMaxTextBytes},
+		{"passive.token.p0", p.Token.P0 > 0 && p.Token.P0 < 0.5},
+		{"passive.token.alpha", alpha(p.Token.Alpha)},
+		{"passive.token.min_checked", p.Token.MinChecked >= 1},
+		{"passive.token.min_mismatches", p.Token.MinMismatches >= 1},
+		{"passive.token.offset_share", rate(p.Token.OffsetShare)},
+		{"passive.token.delta_clip", p.Token.DeltaClip >= 1},
+		{"passive.latency.ttft_edges_ms", increasing(p.Latency.TTFTEdgesMs)},
+		{"passive.latency.latency_edges_ms", increasing(p.Latency.LatencyEdgesMs)},
+		{"passive.latency.tps_edges", increasing(p.Latency.TPSEdges)},
+		{"passive.latency.min_gen_millis", p.Latency.MinGenMillis >= 1},
+		{"passive.latency.min_completion_tokens", p.Latency.MinCompletionTokens >= 1},
+		{"passive.latency.min_current", p.Latency.MinCurrent >= 1},
+		{"passive.latency.min_reference", p.Latency.MinReference >= 1},
+		{"passive.latency.pool_min_expected", positive(p.Latency.PoolMinExpected)},
+		{"passive.latency.alpha", alpha(p.Latency.Alpha)},
+		{"passive.latency.js_min_bits", rate(p.Latency.JSMinBits)},
+		{"passive.latency.ttft_cv_min", positive(p.Latency.TTFTCVMin)},
+		{"passive.latency.ttft_cv_ratio", positive(p.Latency.TTFTCVRatio)},
+		{"passive.latency.tps_cv_min", positive(p.Latency.TPSCVMin)},
+		{"passive.latency.tps_cv_ratio", positive(p.Latency.TPSCVRatio)},
+		{"passive.purity.cache_min_prompt_tokens", p.Purity.CacheMinPromptTokens >= 1},
+		{"passive.purity.ref_min_rate", rate(p.Purity.RefMinRate)},
+		{"passive.purity.min_reference", p.Purity.MinReference >= 1},
+		{"passive.purity.min_current", p.Purity.MinCurrent >= 1},
+		{"passive.purity.alpha", alpha(p.Purity.Alpha)},
+		{"passive.purity.usage_missing_rate", rate(p.Purity.UsageMissingRate)},
+		{"passive.purity.usage_missing_min", p.Purity.UsageMissingMin >= 1},
+	})
+}
+
 // CurrentMethodDefinition is the method the settings s describe now: the
 // default thresholds with the significance levels of s, the current probe
-// suite and the sample sizes of s. A nil s reads the current settings. The
-// Version is empty; ActivateMethod assigns it.
+// suite and the sample sizes of s, with the default audit and passive
+// suites, whose values no setting changes. A nil s reads the current
+// settings. The Version is empty; ActivateMethod assigns it.
 func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefinition {
 	if s == nil {
 		s = operation_setting.GetFingerprintSetting()
@@ -277,6 +907,7 @@ func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefi
 	// disagreement rates with an item-block interval, because the spec's
 	// both-rounds count estimates about ε².
 	upperClip := strconv.FormatFloat(thresholds.CauchyUpperClip, 'g', -1, 64)
+	audit, passive := DefaultAuditSuite(), DefaultPassiveSuite()
 	return MethodDefinition{
 		Thresholds: thresholds,
 		Tests: map[string]string{
@@ -288,6 +919,17 @@ func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefi
 			"mix":          "per_answer_disagreement_rate_item_block_bootstrap",
 			"monitor":      "evalue_kappa_0.5",
 			"multiplicity": "benjamini_hochberg",
+			// The end-to-end layer modes, stated again by the audit suite's
+			// evidence fields (ActivateMethod refuses a mismatch).
+			auditModeTest(LayerL1):     audit.L1.Evidence,
+			auditModeTest(LayerLineup): audit.Lineup.Evidence,
+			auditModeTest(LayerL0):     audit.L0.Evidence,
+			"attribution":              "fc_multinomial_laplace1_softmax",
+			"monitor_reset":            "after_conclusive_alarm_confirm",
+			"bh_timing":                "provisional_final_utc_day",
+			"passive_token":            "binomial_upper_tail_p0",
+			"passive_latency":          "g_test_pooled_js_floor_cv_ratio",
+			"passive_purity":           "zero_run_wilson_lower",
 		},
 		Suite: SuiteDefinition{
 			TemplateVersion: probe.TemplateVersion,
@@ -355,6 +997,8 @@ func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefi
 				FCDoublingAlphaFactor: suiteFCDoublingAlphaFactor,
 				StickyRunLength:       suiteCalibrationStickyRunLength,
 			},
+			Audit:   &audit,
+			Passive: &passive,
 		},
 	}
 }
@@ -417,6 +1061,10 @@ func EnsureActiveMethod(now int64) (*model.FpMethodVersion, error) {
 // (apart from its version name) equals the active version, nothing changes
 // and the active version is returned. def.Version is ignored.
 //
+// The audit and passive suites, when present, must validate. A hard or
+// scored end-to-end layer mode must rest on imported honest evaluations
+// (checkEvidenceBasis), and the tests must state each layer's mode.
+//
 // Two activations at the same moment, for example on two nodes, cannot
 // both win: the version name is unique, and the loser retries with the
 // next name (or returns the winner when it carried the same definition).
@@ -429,6 +1077,24 @@ func ActivateMethod(def MethodDefinition, now int64) (*model.FpMethodVersion, er
 	}
 	if err := def.checkBatchSizes(); err != nil {
 		return nil, err
+	}
+	if def.Suite.Passive != nil {
+		if err := def.Suite.Passive.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if audit := def.Suite.Audit; audit != nil {
+		if err := audit.Validate(); err != nil {
+			return nil, err
+		}
+		for _, l := range audit.layerModes() {
+			if name := auditModeTest(l.layer); def.Tests[name] != l.mode {
+				return nil, fmt.Errorf("fingerprint: test %s must state %q, the mode of audit.%s", name, l.mode, l.layer)
+			}
+		}
+		if err := audit.checkEvidenceBasis(); err != nil {
+			return nil, err
+		}
 	}
 	var lastErr error
 	for range methodActivationMaxAttempts {

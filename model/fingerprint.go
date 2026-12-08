@@ -1623,6 +1623,19 @@ func InsertFpEvalResults(tx *gorm.DB, results []FpEvalResult) error {
 	return tx.Create(&results).Error
 }
 
+// GetFpEvalResult returns the evaluation result with the given id, or
+// (nil, nil).
+func GetFpEvalResult(id int64) (*FpEvalResult, error) {
+	var results []FpEvalResult
+	if err := DB.Where("id = ?", id).Limit(1).Find(&results).Error; err != nil {
+		return nil, err
+	}
+	if len(results) == 0 {
+		return nil, nil
+	}
+	return &results[0], nil
+}
+
 // ListFpEvalResults returns the evaluation results of a baseline (every
 // result when baselineID is 0), in insertion order.
 func ListFpEvalResults(baselineID int64) ([]FpEvalResult, error) {
