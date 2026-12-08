@@ -110,7 +110,9 @@ func TestRelayRequestsFollowClientCancellation(t *testing.T) {
 
 // While the passive usage observation is on, every attempt records the
 // request-id class of its own upstream response, so a retry replaces the
-// class of the attempt before it; while it is off nothing is recorded.
+// class of the attempt before it, and an attempt that answers without the
+// relay HTTP client (AWS SDK, upstream WebSocket) has the class ""; while it
+// is off nothing is recorded.
 func TestDoApiRequestRecordsUpstreamRequestIDClassPerAttempt(t *testing.T) {
 	service.InitHttpClient()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +132,7 @@ func TestDoApiRequestRecordsUpstreamRequestIDClassPerAttempt(t *testing.T) {
 		enabled bool
 		want    []string
 	}{
-		{enabled: true, want: []string{"request-id:req_:b62:29", "x-request-id:uuid"}},
+		{enabled: true, want: []string{"request-id:req_:b62:29", "", "x-request-id:uuid"}},
 		{enabled: false},
 	} {
 		t.Run(fmt.Sprintf("enabled=%t", tc.enabled), func(t *testing.T) {
@@ -138,10 +140,14 @@ func TestDoApiRequestRecordsUpstreamRequestIDClassPerAttempt(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
-			for attempt, path := range []string{"/first", "/second"} {
-				resp, err := DoApiRequest(&fixedURLAdaptor{url: upstream.URL + path}, c, info, strings.NewReader(`{"model":"m"}`))
-				require.NoError(t, err)
-				require.NoError(t, resp.Body.Close())
+			// Path "" is an attempt that sends no request through the relay HTTP client.
+			for attempt, path := range []string{"/first", "", "/second"} {
+				info.InitChannelMeta(c)
+				if path != "" {
+					resp, err := DoApiRequest(&fixedURLAdaptor{url: upstream.URL + path}, c, info, strings.NewReader(`{"model":"m"}`))
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+				}
 				class, recorded := c.Get(string(appconstant.ContextKeyUpstreamRequestIDClass))
 				if !tc.enabled {
 					assert.False(t, recorded)
