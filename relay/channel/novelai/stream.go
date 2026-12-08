@@ -94,7 +94,8 @@ type heldFinal struct {
 // delivered as they came, which the upscale counts as failed.
 //
 // The billed quantity is the completed events delivered once upstream ended
-// the stream; a client that left keeps the reservation, as does a stream
+// the stream; a client that left keeps the reservation (the images
+// generated, when the free fallback served the request), as does a stream
 // that broke (a timeout or a transport error) before NovelAI finished it.
 // The usage returned is the generation's for the billed quantity.
 type imageStream struct {
@@ -249,7 +250,7 @@ func (s *imageStream) fail(sr *helper.StreamResult, err error) {
 // complete sends the completed event of sample's image; the last one
 // carries the usage of the images delivered with it.
 func (s *imageStream) complete(sample int, final renderedImage, last bool) error {
-	seed := s.generation.Seed + int64(sample)
+	seed := s.generation.SeedOf(sample)
 	usage := OpenAIImageUsage{}
 	if last {
 		usage = ImageUsage(s.generation.Tokens.Usage(s.delivered + 1))
@@ -346,7 +347,7 @@ func (s *imageStream) finish() (*dto.Usage, *types.NewAPIError) {
 		// stream goroutines are done, so the client that left replaces it,
 		// and perf metrics take the request for a cancellation.
 		status.EndReason, status.EndError = relaycommon.StreamEndReasonClientGone, s.clientGone
-		logger.LogWarn(s.c, common.LogText("NovelAI client left the stream after %d of %d images, billing the reserved %d images", s.delivered, s.generation.NSamples, s.info.RequestedImageCount()))
+		logger.LogWarn(s.c, common.LogText("NovelAI client left the stream after %d of %d images, billing %d images", s.delivered, s.generation.NSamples, s.info.SettledImageCount()))
 		return s.usage(), nil
 	}
 	upstreamEnded := s.failure != nil || status.EndReason == relaycommon.StreamEndReasonEOF || status.EndReason == relaycommon.StreamEndReasonDone
@@ -402,7 +403,7 @@ func (s *imageStream) synthesize(resp *http.Response) (*dto.Usage, *types.NewAPI
 	s.c.Status(http.StatusOK)
 	if err := s.completeAll(images, finals); err != nil {
 		s.info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-		logger.LogWarn(s.c, common.LogText("NovelAI client left the stream after %d of %d images, billing the reserved %d images", s.delivered, len(finals), s.info.RequestedImageCount()))
+		logger.LogWarn(s.c, common.LogText("NovelAI client left the stream after %d of %d images, billing %d images", s.delivered, len(finals), s.info.SettledImageCount()))
 		return s.usage(), nil
 	}
 	s.info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)

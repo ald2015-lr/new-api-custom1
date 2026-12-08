@@ -120,6 +120,13 @@ export const STATIC_I18N_KEYS = [
   'NovelAI account response exceeds {{limit}} bytes',
   'NovelAI account response is not a subscription',
   'NovelAI account response carries no valid Anlas balance',
+  // NovelAI free fallback notes in the consume log, sent by the backend.
+  "Generated within NovelAI's free limits",
+  'Size {{from}} → {{to}}',
+  'Steps {{from}} → {{to}}',
+  '{{count}} images generated one at a time',
+  '{{count}} of {{total}} images generated',
+  'Enhance Max turned off',
 
   'Price per image',
   'Per image',

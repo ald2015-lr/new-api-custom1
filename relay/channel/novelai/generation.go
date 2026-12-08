@@ -127,6 +127,9 @@ type Generation struct {
 	Steps int
 	// Seed is the seed of the first image; NovelAI uses Seed+i for image i.
 	Seed int64
+	// Seeds are the seeds of the images when they are not Seed+i: the free
+	// fallback's one call per image, whose seeds wrap past MaxSeed.
+	Seeds []int64
 	// Prompt is the final positive prompt (input), presets included.
 	Prompt string
 	// ImageFormat is the image_format asked for.
@@ -160,6 +163,14 @@ func (g *Generation) UpscalePlanned() bool {
 // Size is the generated size in OpenAI's WIDTHxHEIGHT form.
 func (g *Generation) Size() string {
 	return strconv.Itoa(g.Width) + "x" + strconv.Itoa(g.Height)
+}
+
+// SeedOf is the seed image i was generated with.
+func (g *Generation) SeedOf(i int) int64 {
+	if i >= 0 && i < len(g.Seeds) {
+		return g.Seeds[i]
+	}
+	return g.Seed + int64(i)
 }
 
 // RequestBody returns the request JSON. With stream it carries

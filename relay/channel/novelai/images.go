@@ -331,15 +331,7 @@ func novelAIMask(mask image.Image, source image.Rectangle, width, height int) (s
 		draw.Draw(converted, bounds, mask, bounds.Min, draw.Src)
 		pixels = converted
 	}
-	transparent := false
-	for y := bounds.Min.Y; y < bounds.Max.Y && !transparent; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if pixels.RGBA64At(x, y).A == 0 {
-				transparent = true
-				break
-			}
-		}
-	}
+	transparent := transparentPixel(pixels)
 	// The image's crop, in the mask's pixels.
 	crop := coverCrop(source, width, height)
 	maskCrop := image.Rect(
@@ -383,6 +375,29 @@ func novelAIMask(mask image.Image, source image.Rectangle, width, height int) (s
 		return "", false
 	}
 	return encodePNGBase64(out), true
+}
+
+// transparentPixel tells whether img has a fully transparent pixel: a mask
+// with one marks the area to edit as OpenAI does (novelAIMask).
+func transparentPixel(img image.Image) bool {
+	bounds := img.Bounds()
+	// The decoders' image types read a pixel without boxing it in a
+	// color.Color, an allocation a pixel.
+	pixels, direct := img.(image.RGBA64Image)
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			alpha := uint32(0)
+			if direct {
+				alpha = uint32(pixels.RGBA64At(x, y).A)
+			} else {
+				_, _, _, alpha = img.At(x, y).RGBA()
+			}
+			if alpha == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // LoadImageReference reads an image an OpenAI request refers to: a data URL,

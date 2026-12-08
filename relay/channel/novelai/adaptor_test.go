@@ -18,6 +18,8 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,6 +38,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -1459,7 +1462,7 @@ func rejectedAtOnce(t *testing.T, info *relaycommon.RelayInfo) *types.NewAPIErro
 	t.Helper()
 	rejected := make(chan *types.NewAPIError, 1)
 	go func() {
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), info)
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), info, nil)
 		if apiErr == nil {
 			release()
 		}
@@ -1518,17 +1521,17 @@ func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 	assert.Equal(t, -1, waitingFor("pst-fifo"), "a key nobody waits for is free")
 
 	official := officialKey("pst-fifo", common.GetPointer(0))
-	release, apiErr := holdGeneration(queuedRequest(context.Background()), official)
+	release, apiErr := holdGeneration(queuedRequest(context.Background()), official, nil)
 	require.Nil(t, apiErr)
 	forwarder := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "http://10.0.0.2:3585", ApiKey: "pst-fifo"}}
-	releaseForwarder, apiErr := holdGeneration(queuedRequest(context.Background()), forwarder)
+	releaseForwarder, apiErr := holdGeneration(queuedRequest(context.Background()), forwarder, nil)
 	require.Nil(t, apiErr, "a forwarder queues for itself")
 	releaseForwarder()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	left := make(chan *types.NewAPIError)
 	go func() {
-		_, apiErr := holdGeneration(queuedRequest(ctx), officialKey("pst-fifo", nil))
+		_, apiErr := holdGeneration(queuedRequest(ctx), officialKey("pst-fifo", nil), nil)
 		left <- apiErr
 	}()
 	assert.Eventually(t, func() bool { return waitingFor("pst-fifo") == 1 }, 5*time.Second, time.Millisecond)
@@ -1544,13 +1547,13 @@ func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 	body := newGenerationBody(answering, release)
 	require.NoError(t, body.Close())
 	require.NoError(t, body.Close())
-	next, apiErr := holdGeneration(queuedRequest(context.Background()), official)
+	next, apiErr := holdGeneration(queuedRequest(context.Background()), official, nil)
 	require.Nil(t, apiErr)
 
 	// The end of the client's request releases a key nothing closed.
 	ended, end := context.WithCancel(context.Background())
 	next()
-	_, apiErr = holdGeneration(queuedRequest(ended), official)
+	_, apiErr = holdGeneration(queuedRequest(ended), official, nil)
 	require.Nil(t, apiErr)
 	end()
 	assert.Eventually(t, func() bool { return keyIsFree("pst-fifo") }, 5*time.Second, time.Millisecond)
@@ -1577,7 +1580,7 @@ func TestGenerationQueueLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "pst-limit-" + tc.name
 			info := officialKey(key, tc.limit)
-			release, apiErr := holdGeneration(queuedRequest(context.Background()), info)
+			release, apiErr := holdGeneration(queuedRequest(context.Background()), info, nil)
 			require.Nil(t, apiErr, "a free key is taken whatever the limit")
 			var waiters sync.WaitGroup
 			cancels := make([]context.CancelFunc, 0, tc.waiting)
@@ -1585,7 +1588,7 @@ func TestGenerationQueueLimit(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				cancels = append(cancels, cancel)
 				waiters.Go(func() {
-					_, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, tc.limit))
+					_, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, tc.limit), nil)
 					if assert.NotNil(t, apiErr) {
 						assert.Equal(t, context.Canceled.Error(), apiErr.Error())
 					}
@@ -1611,12 +1614,12 @@ func TestGenerationQueueLimit(t *testing.T) {
 
 	t.Run("an edited limit applies to new arrivals", func(t *testing.T) {
 		const key = "pst-limit-edited"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)), nil)
 		require.Nil(t, apiErr)
 		grants := make(chan grantedKey)
 		for n := 1; n <= 3; n++ {
 			go func() {
-				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)))
+				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, common.GetPointer(5)), nil)
 				grant := grantedKey{position: n, release: release}
 				if apiErr != nil {
 					grant.err = apiErr
@@ -1649,7 +1652,7 @@ func TestGenerationQueueCancellation(t *testing.T) {
 
 	t.Run("a waiter that leaves", func(t *testing.T) {
 		const key = "pst-cancel-leave"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.Nil(t, apiErr)
 		grants := make(chan grantedKey)
 		leave, cancel := context.WithCancel(context.Background())
@@ -1659,7 +1662,7 @@ func TestGenerationQueueCancellation(t *testing.T) {
 				ctx = leave
 			}
 			go func() {
-				release, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, nil))
+				release, apiErr := holdGeneration(queuedRequest(ctx), officialKey(key, nil), nil)
 				grant := grantedKey{position: n, release: release}
 				if apiErr != nil {
 					grant.err = apiErr
@@ -1716,9 +1719,9 @@ func TestGenerationQueueCancellation(t *testing.T) {
 		generationMaxWait = 20 * time.Millisecond
 		t.Cleanup(func() { generationMaxWait = 30 * time.Minute })
 		const key = "pst-cancel-timeout"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.Nil(t, apiErr)
-		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
 		assert.Equal(t, types.ErrorCodeNovelAIKeyBusy, apiErr.GetErrorCode())
@@ -1736,12 +1739,12 @@ func TestGenerationQueueCancellation(t *testing.T) {
 			generationLinesMu.Unlock()
 		})
 		const key = "pst-cancel-stop"
-		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+		release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 		require.Nil(t, apiErr)
 		grants := make(chan grantedKey)
 		for n := 1; n <= 2; n++ {
 			go func() {
-				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil))
+				release, apiErr := holdGeneration(queuedRequest(context.Background()), officialKey(key, nil), nil)
 				grant := grantedKey{position: n, release: release}
 				if apiErr != nil {
 					grant.err = apiErr
@@ -1764,7 +1767,7 @@ func TestGenerationQueueCancellation(t *testing.T) {
 			assert.True(t, types.IsSkipRetryError(apiErr), "the server that would retry it is stopping")
 			assert.Equal(t, stoppedMessage, apiErr.Error())
 		}
-		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey("pst-cancel-stop-free", nil))
+		_, apiErr = holdGeneration(queuedRequest(context.Background()), officialKey("pst-cancel-stop-free", nil), nil)
 		require.NotNil(t, apiErr, "a free key takes no new generation either")
 		assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 		assert.Equal(t, stoppedMessage, apiErr.Error())
@@ -1799,9 +1802,11 @@ func occupy(t *testing.T, key string, waiting int) func() {
 // A multi-key channel sends a request to its least loaded key (holding and
 // waiting, across every channel with the same key) that has room in its line,
 // and to a key NovelAI refused (401, 402, 403 or 429) only when no other has
-// room, for generationCooldown. Ties go to the distributor's pick, then to
-// the next tie after it under polling, a random tie under random, and the
-// first tie otherwise. A request fails only when every key's line is full.
+// room, for generationCooldown; so does a channel with the free fallback with
+// a key the fallback marked out of Anlas, for a request not known to cost
+// less than NovelAI refused there. Ties go to the distributor's pick,
+// then to the next tie after it under polling, a random tie under random, and
+// the first tie otherwise. A request fails only when every key's line is full.
 func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 	resetGenerationQueue(t)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -1810,16 +1815,17 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 		noteGenerationAnswer(c, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 7, ApiKey: key}}, status)
 	}
 	for _, tc := range []struct {
-		name      string
-		busy      map[string]int // key → requests waiting behind its holder
-		answers   []string       // "key status", in order
-		cooldown  time.Duration
-		preferred int
-		mode      constant.MultiKeyMode
-		limit     int
-		chosen    []string // the keys the choice may be
-		queued    bool
-		full      bool
+		name       string
+		busy       map[string]int // key → requests waiting behind its holder
+		answers    []string       // "key status", in order
+		outOfAnlas []string       // keys the free fallback marked
+		cooldown   time.Duration
+		preferred  int
+		mode       constant.MultiKeyMode
+		limit      int
+		chosen     []string // the keys the choice may be
+		queued     bool
+		full       bool
 	}{
 		{name: "all idle: the distributor's pick", preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
 		{name: "polling passes over a busy pick", busy: map[string]int{"a": 0}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
@@ -1837,6 +1843,9 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 		{name: "a refusal ends after generationCooldown", busy: map[string]int{"a": 0, "c": 0}, answers: []string{"b 402"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
 		{name: "other answers leave a refusal", busy: map[string]int{"a": 0, "c": 0}, answers: []string{"b 402", "b 400", "b 500"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"c"}, queued: true},
 		{name: "other answers refuse nothing", busy: map[string]int{"a": 0, "c": 0}, answers: []string{"b 400", "b 500"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
+		{name: "a key out of Anlas waits behind the others", busy: map[string]int{"a": 0, "c": 0}, outOfAnlas: []string{"b"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"c"}, queued: true},
+		{name: "a key out of Anlas takes the overflow", busy: map[string]int{"a": 1, "c": 1}, outOfAnlas: []string{"b"}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
+		{name: "every key out of Anlas: the least loaded", busy: map[string]int{"a": 0, "c": 0}, outOfAnlas: []string{"a", "b", "c"}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			generationCooldown = time.Minute
@@ -1853,7 +1862,10 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 				require.NoError(t, err)
 				answer(prefix+key, code)
 			}
-			keys := []generationKey{{0, prefix + "a"}, {1, prefix + "b"}, {2, prefix + "c"}}
+			keys := []generationKey{{index: 0, key: prefix + "a"}, {index: 1, key: prefix + "b"}, {index: 2, key: prefix + "c"}}
+			for _, key := range tc.outOfAnlas {
+				keys[key[0]-'a'].outOfAnlas = true
+			}
 
 			ticket, err := enterGenerationLine(keys, tc.preferred, tc.mode, tc.limit)
 
@@ -1876,6 +1888,52 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 			releaseGenerationKey(ticket.id)
 		})
 	}
+
+	// The keys holdGeneration offers: when the request's channel has the free
+	// fallback on, a key it marked out of Anlas comes last for a request not
+	// known to cost less than the cheapest one NovelAI refused on it (priced
+	// from the body as sent), whatever another channel with the same key does;
+	// a cheaper request goes to it as to any other key.
+	t.Run("a multi-key channel with the free fallback prefers its keys with Anlas for what the others cannot pay", func(t *testing.T) {
+		cacheEnabled := common.MemoryCacheEnabled
+		common.MemoryCacheEnabled = true
+		t.Cleanup(func() {
+			common.MemoryCacheEnabled = cacheEnabled
+			baseCannotPay.Clear()
+		})
+		const channelID = 964_001
+		model.CacheUpdateChannel(&model.Channel{Id: channelID, Key: "pst-pick-free-a\npst-pick-free-b", Status: common.ChannelStatusEnabled,
+			ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}})
+		// NovelAI refused b a request of about 27 Anlas.
+		noteBaseRefusal("pst-pick-free-b", 27)
+		generation := func(parameters string) string {
+			return `{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{` + parameters + `}}`
+		}
+		for _, tc := range []struct {
+			name, body string
+			on         bool
+			chosen     string
+		}{
+			{"dearer than the refused one, about 62 Anlas", generation(`"width":1536,"height":1536,"steps":40`), true, "pst-pick-free-a"},
+			{"as dear as the refused one", generation(`"width":832,"height":1216,"steps":40`), true, "pst-pick-free-a"},
+			{"cheaper: free on Opus", generation(`"width":832,"height":1216,"steps":28`), true, "pst-pick-free-b"},
+			{"a body that gives no price", `{"input":"1girl","parameters":[]}`, true, "pst-pick-free-a"},
+			{"the free fallback off", generation(`"width":1536,"height":1536,"steps":40`), false, "pst-pick-free-b"},
+		} {
+			// The distributor picked b, as idle as a.
+			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeNovelAIGenerateImage, ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId: channelID, ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "https://image.novelai.net", ChannelIsMultiKey: true,
+				ChannelMultiKeyIndex: 1, ApiKey: "pst-pick-free-b", ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: tc.on},
+			}}
+			sent, closer, err := relaycommon.NewOutboundJSONBody([]byte(tc.body))
+			require.NoError(t, err)
+			release, apiErr := holdGeneration(queuedRequest(context.Background()), info, sent)
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.chosen, info.ApiKey, tc.name)
+			release()
+			require.NoError(t, closer.Close())
+		}
+	})
 }
 
 // Requests arriving at once see each other's choice: with two keys and a
@@ -1883,7 +1941,7 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 // fail, and every waiter gets its key exactly once.
 func TestGenerationQueueUnderConcurrentArrivals(t *testing.T) {
 	resetGenerationQueue(t)
-	keys := []generationKey{{0, "pst-arrivals-a"}, {1, "pst-arrivals-b"}}
+	keys := []generationKey{{index: 0, key: "pst-arrivals-a"}, {index: 1, key: "pst-arrivals-b"}}
 	start := make(chan struct{})
 	tickets := make(chan *generationTicket, 40)
 	var rejected atomic.Int32
@@ -2132,7 +2190,7 @@ func TestGenerationSlotFreesOnceNovelAIAnswered(t *testing.T) {
 			c, _, resp, info := imageStreamContext(t, tc.body, tc.contentType, 1)
 			info.RelayMode, info.IsStream = tc.relayMode, tc.stream
 			info.ChannelMeta = &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "https://image.novelai.net", ApiKey: "pst-stalled-" + tc.mode, UpstreamModelName: tc.model}
-			release, apiErr := holdGeneration(c, info)
+			release, apiErr := holdGeneration(c, info, nil)
 			require.Nil(t, apiErr)
 			upstream := &endTracker{Reader: strings.NewReader(tc.body)}
 			resp.Body = newGenerationBody(io.NopCloser(upstream), release)
@@ -2168,13 +2226,13 @@ func TestGenerationSlotFreesOnceNovelAIAnswered(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/ai/generate-image", nil)
 		info := officialKey("pst-read-ahead", common.GetPointer(0))
-		release, apiErr := holdGeneration(c, info)
+		release, apiErr := holdGeneration(c, info, nil)
 		require.Nil(t, apiErr)
 		upstream := &endTracker{Reader: strings.NewReader(zipped)}
 		body := newGenerationBody(io.NopCloser(upstream), release)
 		defer body.Close()
 
-		_, apiErr = holdGeneration(c, info)
+		_, apiErr = holdGeneration(c, info, nil)
 		require.NotNil(t, apiErr, "NovelAI's answer is not read past the read-ahead while nothing takes it")
 		assert.False(t, upstream.ended.Load())
 		read, err := io.ReadAll(body)
@@ -2185,7 +2243,7 @@ func TestGenerationSlotFreesOnceNovelAIAnswered(t *testing.T) {
 		// A read waiting on a NovelAI that sends nothing more ends when the
 		// body closes (the idle timeout and the stream cleanup close it),
 		// which frees the slot.
-		release, apiErr = holdGeneration(c, info)
+		release, apiErr = holdGeneration(c, info, nil)
 		require.Nil(t, apiErr)
 		silent, _ := io.Pipe()
 		waiting := newGenerationBody(silent, release)
@@ -3650,7 +3708,17 @@ func (u *hdUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	call := hdCall{method: r.Method, host: r.Host, path: r.URL.Path, contentType: r.Header.Get("Content-Type"), authorization: r.Header.Get("Authorization"),
 		header: r.Header.Clone(), raw: data}
 	_, call.acceptSent = r.Header["Accept"]
-	_ = common.Unmarshal(data, &call.body)
+	requestJSON := data
+	if mediaType, params, _ := mime.ParseMediaType(call.contentType); mediaType == "multipart/form-data" {
+		// A native client's form: its request part is the generation.
+		form := multipart.NewReader(bytes.NewReader(data), params["boundary"])
+		for part, err := form.NextPart(); err == nil; part, err = form.NextPart() {
+			if part.FormName() == "request" {
+				requestJSON, _ = io.ReadAll(part)
+			}
+		}
+	}
+	_ = common.Unmarshal(requestJSON, &call.body)
 	u.mu.Lock()
 	u.calls = append(u.calls, call)
 	answer := u.base
@@ -3730,14 +3798,16 @@ func (u *hdUpstream) upscaleCalls(before int) []hdCall {
 	return calls
 }
 
-// answerBase makes answer the base pass's answer for the rest of the test.
+// answerBase makes answer the base pass's answer for the rest of the test,
+// and the one before it again after the test.
 func (u *hdUpstream) answerBase(t *testing.T, answer func(http.ResponseWriter, *http.Request, hdCall)) {
 	u.mu.Lock()
+	previous := u.base
 	u.base = answer
 	u.mu.Unlock()
 	t.Cleanup(func() {
 		u.mu.Lock()
-		u.base = nil
+		u.base = previous
 		u.mu.Unlock()
 	})
 }
@@ -4642,7 +4712,7 @@ func TestAdaptorHoldsTheSlotAcrossHD(t *testing.T) {
 	t.Run("a key HD skips for its 402 is free once the base answer ended", func(t *testing.T) {
 		const key = "pst-hd-cooling"
 		now := time.Now()
-		hdCannotPay.Store(sha256.Sum256([]byte(key)), hdRefusal{at: now, until: now.Add(time.Minute), needed: 5})
+		hdCannotPay.Store(sha256.Sum256([]byte(key)), anlasRefusal{at: now, until: now.Add(time.Minute), needed: 5})
 		generation, apiErr := BuildGeneration(nil, GenerationIntent{Model: "nai-diffusion-4-5-full", Prompt: "1girl", Size: "512x512", N: 1})
 		require.Nil(t, apiErr)
 		outbound, closer, err := relaycommon.NewOutboundJSONBody(mustMarshal(t, generation.Body))
@@ -5303,7 +5373,7 @@ func TestAdaptorHoldsTheKeyThroughTheUpscale(t *testing.T) {
 	t.Run("a key HD skips for its 402 is upscaled and held", func(t *testing.T) {
 		const key = "pst-up-hd-cooling"
 		now := time.Now()
-		hdCannotPay.Store(sha256.Sum256([]byte(key)), hdRefusal{at: now, until: now.Add(time.Minute), needed: 5})
+		hdCannotPay.Store(sha256.Sum256([]byte(key)), anlasRefusal{at: now, until: now.Add(time.Minute), needed: 5})
 		entered, open := make(chan struct{}, 1), make(chan struct{})
 		release := sync.OnceFunc(func() { close(open) })
 		t.Cleanup(release)
@@ -5642,4 +5712,1060 @@ func TestHDBudgetLeavesOutTheUpscales(t *testing.T) {
 	assert.Equal(t, 2, enhances, "the second image is enhanced after the slow upscale of the first")
 	response, _ := run.images(t)
 	assert.Equal(t, []string{"768x768", "768x768"}, []string{response.Data[0].Size, response.Data[1].Size})
+}
+
+// resetFree restores the free fallback's cooldown and retry delays after a
+// test, sends a 429 again at once meanwhile, and forgets every key it marked
+// out of Anlas.
+func resetFree(t *testing.T) {
+	t.Helper()
+	resetHD(t)
+	savedCooldown, savedDelays := freeCooldown, freeRetryDelays
+	freeRetryDelays = []time.Duration{0, 0}
+	t.Cleanup(func() {
+		freeCooldown, freeRetryDelays = savedCooldown, savedDelays
+		baseCannotPay.Clear()
+	})
+}
+
+// opusWithoutAnlas is NovelAI for an Opus account without Anlas: it refuses
+// with 402 every generation it does not give for free (more than one image,
+// over 1,048,576 pixels or 28 steps, Enhance Max), naming the call's number,
+// and answers the others as hdAnswered does.
+func (u *hdUpstream) opusWithoutAnlas(w http.ResponseWriter, r *http.Request, call hdCall) {
+	width, height := call.canvas()
+	samples, _ := call.parameter("n_samples").(float64)
+	steps, _ := call.parameter("steps").(float64)
+	enhanceMax, _ := call.parameter("upscaled_enhance").(bool)
+	if samples > 1 || width*height > 1_048_576 || steps > 28 || enhanceMax {
+		u.refuseAll(w, r, call)
+		return
+	}
+	hdAnswered(w, r, call)
+}
+
+// refuseAll is NovelAI for an account that cannot pay any generation: a 402
+// naming the call's number.
+func (u *hdUpstream) refuseAll(w http.ResponseWriter, _ *http.Request, _ hdCall) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusPaymentRequired)
+	_, _ = fmt.Fprintf(w, `{"statusCode":402,"message":"Not enough Anlas (call %d)"}`, len(u.recorded()))
+}
+
+// inTurn answers the calls it gets with answers in turn, the last one for
+// every further call.
+func inTurn(answers ...func(http.ResponseWriter, *http.Request, hdCall)) func(http.ResponseWriter, *http.Request, hdCall) {
+	var mu sync.Mutex
+	next := 0
+	return func(w http.ResponseWriter, r *http.Request, call hdCall) {
+		mu.Lock()
+		answer := answers[min(next, len(answers)-1)]
+		next++
+		mu.Unlock()
+		answer(w, r, call)
+	}
+}
+
+// freeShape is what a generation call asked for, as the free fallback tests
+// compare it: its path, canvas, steps, n_samples and seed.
+func freeShape(call hdCall) [5]any {
+	width, height := call.canvas()
+	return [5]any{call.path, fmt.Sprintf("%dx%d", width, height), call.parameter("steps"), call.parameter("n_samples"), call.parameter("seed")}
+}
+
+// officialMeta is a NovelAI channel on NovelAI's host, which the fake server
+// plays through the channel's proxy, with settings.
+func officialMeta(server *httptest.Server, key string, settings dto.ChannelOtherSettings) relaycommon.ChannelMeta {
+	return relaycommon.ChannelMeta{ChannelBaseUrl: "http://image.novelai.net", ApiKey: key, ChannelSetting: dto.ChannelSettings{Proxy: server.URL}, ChannelOtherSettings: settings}
+}
+
+// freeNotes are the consume log's notes of a request the free fallback
+// served, after its first: Generated within NovelAI's free limits.
+func freeNotes(notes ...*common.Message) []*common.Message {
+	return append([]*common.Message{common.NewMessage("Generated within NovelAI's free limits")}, notes...)
+}
+
+// A channel with the free fallback answers a generation NovelAI refuses with
+// 402 by sending it again on the same key within Opus's free limits: the
+// canvas within 1,048,576 pixels at about its aspect ratio, at most 28
+// steps, one image a call with the seeds seed, seed+1, ... (wrapped past
+// MaxSeed), and Enhance Max off, everything else as sent (Variety+ at the
+// new canvas). The client gets the images made, billed per image generated
+// at the usage of the canvas generated; the consume log says what changed and
+// never names Anlas, while the admins' diagnostic carries NovelAI's message.
+// A request already within the free shape, or one whose free call fails, gets
+// NovelAI's first 402. A free call NovelAI answers with 429 goes again; one
+// whose connection broke after it was sent is final. Off, a 402 is answered
+// as before and no key is marked.
+func TestFreeFallbackGeneratesWithinOpusFreeLimits(t *testing.T) {
+	resetGenerationQueue(t)
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, upstream.opusWithoutAnlas)
+	free := dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIHDDisabled: true}
+	generate := func(t *testing.T, meta relaycommon.ChannelMeta, request string) (hdRun, []hdCall) {
+		t.Helper()
+		before := len(upstream.recorded())
+		run := runHD(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl"`+request+`}`)
+		return run, upstream.recorded()[before:]
+	}
+	meta := func(key string) relaycommon.ChannelMeta {
+		return relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: key, ChannelOtherSettings: free}
+	}
+	refusal := func(t *testing.T, run hdRun) string {
+		t.Helper()
+		require.NoError(t, run.err)
+		require.Equal(t, http.StatusPaymentRequired, run.resp.StatusCode)
+		body, err := io.ReadAll(run.resp.Body)
+		require.NoError(t, err)
+		return string(body)
+	}
+
+	t.Run("off: NovelAI's 402 as before, no key marked or read", func(t *testing.T) {
+		const key = "pst-free-off"
+		off := officialMeta(server, key, dto.ChannelOtherSettings{NovelAIHDDisabled: true})
+		run, calls := generate(t, off, `,"size":"1536x1536","steps":40`)
+		require.Len(t, calls, 1)
+		assert.Equal(t, fmt.Sprintf(`{"statusCode":402,"message":"Not enough Anlas (call %d)"}`, len(upstream.recorded())), refusal(t, run))
+		_, marked := baseRefused(key)
+		assert.False(t, marked)
+
+		noteBaseRefusal(key, 1)
+		run, calls = generate(t, off, `,"size":"1536x1536","steps":40`)
+		assert.Len(t, calls, 1, "a mark another channel set is not read")
+		assert.Equal(t, [5]any{"/ai/generate-image", "1536x1536", 40.0, 1.0, calls[0].parameter("seed")}, freeShape(calls[0]))
+		refusal(t, run)
+		assert.True(t, keyIsFree(key))
+	})
+
+	t.Run("one image at the free canvas and steps", func(t *testing.T) {
+		run, calls := generate(t, meta("pst-free-one"), `,"size":"1536x1536","steps":40,"seed":42`)
+
+		require.Len(t, calls, 2)
+		assert.Equal(t, [5]any{"/ai/generate-image", "1536x1536", 40.0, 1.0, 42.0}, freeShape(calls[0]))
+		assert.Equal(t, [5]any{"/ai/generate-image", "1024x1024", 28.0, 1.0, 42.0}, freeShape(calls[1]))
+		assert.Equal(t, "Bearer pst-free-one", calls[1].authorization, "the same key")
+		assert.Equal(t, calls[0].body["input"], calls[1].body["input"])
+		response, images := run.images(t)
+		require.Len(t, images, 1)
+		assert.Equal(t, "1024x1024", response.Size)
+		assert.Equal(t, "1024x1024", sizeOf(t, images[0]))
+		assert.Equal(t, int64(42), response.Data[0].Seed)
+		assert.Equal(t, 1290, response.Usage.OutputTokens, "the 1024x1024 image generated")
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		notes := run.adaptor.ConsumeLogContent()
+		assert.Equal(t, freeNotes(
+			common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
+			common.NewMessage("Steps {{from}} → {{to}}", map[string]any{"from": 40, "to": 28}),
+		), notes)
+		for _, note := range notes {
+			assert.NotContains(t, note.Error(), "Anlas", "the account's Anlas are the operator's business")
+		}
+		diagnostics := run.info.ConversionDiagnostics()
+		require.Len(t, diagnostics, 1)
+		assert.Equal(t, "novelai_free_fallback", diagnostics[0].Code)
+		assert.Equal(t, fmt.Sprintf("NovelAI answered 402 (Not enough Anlas (call %d)) to a request of about 62 Anlas; generated within Opus's free limits: 1536x1536 → 1024x1024, steps 40 → 28, 1 of 1 images",
+			len(upstream.recorded())-1), diagnostics[0].Message)
+	})
+
+	t.Run("a canvas over the free area keeps about its aspect ratio", func(t *testing.T) {
+		for size, want := range map[string]string{"1024x1536": "832x1216", "2048x1536": "1152x896", "1920x1088": "1344x768", "1088x1920": "768x1344"} {
+			run, calls := generate(t, meta("pst-free-canvas"), `,"size":"`+size+`"`)
+			require.Len(t, calls, 2, size)
+			assert.Equal(t, [5]any{"/ai/generate-image", want, 28.0, 1.0, calls[0].parameter("seed")}, freeShape(calls[1]), size)
+			response, _ := run.images(t)
+			assert.Equal(t, want, response.Size, size)
+		}
+	})
+
+	t.Run("several images are generated one at a time", func(t *testing.T) {
+		run, calls := generate(t, meta("pst-free-split"), `,"n":4,"size":"1024x1024","seed":42`)
+
+		require.Len(t, calls, 5)
+		assert.Equal(t, [5]any{"/ai/generate-image", "1024x1024", 28.0, 4.0, 42.0}, freeShape(calls[0]))
+		for i, call := range calls[1:] {
+			assert.Equal(t, [5]any{"/ai/generate-image", "1024x1024", 28.0, 1.0, float64(42 + i)}, freeShape(call), "call %d", i)
+		}
+		response, images := run.images(t)
+		require.Len(t, images, 4)
+		assert.Equal(t, []int64{42, 43, 44, 45}, []int64{response.Data[0].Seed, response.Data[1].Seed, response.Data[2].Seed, response.Data[3].Seed})
+		assert.Equal(t, 4*1290, response.Usage.OutputTokens)
+		assert.Equal(t, 4, run.info.SettledImageCount())
+		assert.Equal(t, freeNotes(common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 4})), run.adaptor.ConsumeLogContent())
+	})
+
+	t.Run("a split that NovelAI stops delivers the images made", func(t *testing.T) {
+		upstream.answerBase(t, inTurn(upstream.opusWithoutAnlas, upstream.opusWithoutAnlas, upstream.opusWithoutAnlas, upstream.refuseAll))
+		run, calls := generate(t, meta("pst-free-stopped"), `,"n":4,"size":"1024x1024","seed":42`)
+
+		require.Len(t, calls, 4, "no call after the refused one")
+		response, images := run.images(t)
+		require.Len(t, images, 2)
+		assert.Equal(t, []int64{42, 43}, []int64{response.Data[0].Seed, response.Data[1].Seed})
+		assert.Equal(t, 2*1290, response.Usage.OutputTokens)
+		assert.Equal(t, 2, run.info.SettledImageCount(), "billed per image generated")
+		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 2, "total": 4})), run.adaptor.ConsumeLogContent())
+		require.Len(t, run.info.ConversionDiagnostics(), 1)
+		assert.True(t, strings.HasSuffix(run.info.ConversionDiagnostics()[0].Message, fmt.Sprintf("4 images one at a time, 2 of 4 images; stopped: NovelAI answered HTTP 402: Not enough Anlas (call %d)", len(upstream.recorded()))), run.info.ConversionDiagnostics()[0].Message)
+	})
+
+	t.Run("a request already within the free shape is not sent again", func(t *testing.T) {
+		upstream.answerBase(t, upstream.refuseAll)
+		run, calls := generate(t, meta("pst-free-within"), `,"size":"1024x1024"`)
+		assert.Len(t, calls, 1)
+		refusal(t, run)
+		assert.Empty(t, run.adaptor.ConsumeLogContent())
+	})
+
+	t.Run("a free call refused too returns NovelAI's first 402", func(t *testing.T) {
+		upstream.answerBase(t, upstream.refuseAll)
+		before := len(upstream.recorded())
+		run, calls := generate(t, meta("pst-free-refused"), `,"size":"1536x1536"`)
+		require.Len(t, calls, 2)
+		assert.Equal(t, fmt.Sprintf(`{"statusCode":402,"message":"Not enough Anlas (call %d)"}`, before+1), refusal(t, run))
+		assert.Empty(t, run.adaptor.ConsumeLogContent())
+		assert.Empty(t, run.info.ConversionDiagnostics())
+	})
+
+	t.Run("Enhance Max is turned off", func(t *testing.T) {
+		run, calls := generate(t, meta("pst-free-enhance-max"), `,"size":"1024x1024","parameters":{"upscaled_enhance":true}`)
+		require.Len(t, calls, 2)
+		assert.Equal(t, true, calls[0].parameter("upscaled_enhance"))
+		assert.NotContains(t, calls[1].body["parameters"], "upscaled_enhance")
+		assert.Equal(t, [5]any{"/ai/generate-image", "1024x1024", 28.0, 1.0, calls[0].parameter("seed")}, freeShape(calls[1]))
+		assert.Equal(t, freeNotes(common.NewMessage("Enhance Max turned off")), run.adaptor.ConsumeLogContent())
+	})
+
+	t.Run("Variety+ follows the canvas", func(t *testing.T) {
+		_, calls := generate(t, meta("pst-free-variety"), `,"size":"1536x1536","variety":true`)
+		require.Len(t, calls, 2)
+		assert.Equal(t, 88.57083900622827, calls[0].parameter("skip_cfg_above_sigma"))
+		assert.Equal(t, 59.04722600415217, calls[1].parameter("skip_cfg_above_sigma"), "V4.5's Variety+ at 1024x1024, as the web client computes it")
+	})
+
+	t.Run("the seeds of a split wrap past the largest", func(t *testing.T) {
+		run, calls := generate(t, meta("pst-free-seed"), `,"n":2,"size":"1024x1024","seed":4294967288`)
+		require.Len(t, calls, 3)
+		assert.Equal(t, []any{float64(MaxSeed), 1.0}, []any{calls[1].parameter("seed"), calls[2].parameter("seed")})
+		response, _ := run.images(t)
+		assert.Equal(t, []int64{MaxSeed, 1}, []int64{response.Data[0].Seed, response.Data[1].Seed}, "each image reports the seed it was made with")
+	})
+
+	t.Run("a free call NovelAI answers with 429 goes again", func(t *testing.T) {
+		upstream.answerBase(t, inTurn(upstream.opusWithoutAnlas, hdAnswer(http.StatusTooManyRequests, "application/json", []byte(`{"statusCode":429,"message":"Concurrent generation is locked"}`)), upstream.opusWithoutAnlas))
+		run, calls := generate(t, meta("pst-free-busy"), `,"size":"1536x1536"`)
+		require.Len(t, calls, 3)
+		assert.Equal(t, freeShape(calls[1]), freeShape(calls[2]))
+		_, images := run.images(t)
+		assert.Len(t, images, 1)
+	})
+
+	t.Run("a free call whose connection broke after it was sent is final", func(t *testing.T) {
+		const key = "pst-free-cut"
+		upstream.answerBase(t, inTurn(upstream.opusWithoutAnlas, func(w http.ResponseWriter, _ *http.Request, _ hdCall) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if assert.NoError(t, err) {
+				_ = conn.Close()
+			}
+		}))
+		run, calls := generate(t, officialMeta(server, key, free), `,"size":"1536x1536"`)
+		require.Len(t, calls, 2, "never sent a third time")
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, run.err, &apiErr)
+		assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+		assert.True(t, types.IsSkipRetryError(apiErr), "NovelAI may have generated it")
+		assert.True(t, keyIsFree(key))
+	})
+
+	t.Run("a client that leaves during a split is billed the images made", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		upstream.answerBase(t, inTurn(upstream.opusWithoutAnlas, upstream.opusWithoutAnlas, func(w http.ResponseWriter, r *http.Request, _ hdCall) {
+			cancel()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		before := len(upstream.recorded())
+		run := runHD(t, ctx, meta("pst-free-left"), "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","n":3,"size":"1024x1024"}`)
+
+		assert.Len(t, upstream.recorded(), before+3, "no third free call")
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		var response hdImagesResponse
+		require.NoError(t, common.Unmarshal(run.recorder.Body.Bytes(), &response))
+		assert.Len(t, response.Data, 1)
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})), run.adaptor.ConsumeLogContent())
+	})
+}
+
+// A request the free fallback served gets no HD: no enhance call, the key
+// free once the answer ended, and the consume log saying HD was unavailable,
+// as for every request that was due HD and got none. The upscale still runs
+// on each image.
+func TestFreeFallbackSkipsHDAndKeepsTheUpscale(t *testing.T) {
+	resetGenerationQueue(t)
+	resetUpscale(t)
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, upstream.opusWithoutAnlas)
+	oneAtATime := common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2})
+	for _, tc := range []struct {
+		name     string
+		settings dto.ChannelOtherSettings
+		paths    []string
+		size     string
+		notes    []*common.Message
+	}{
+		{"HD on", dto.ChannelOtherSettings{NovelAIFreeFallback: true}, []string{generateImagePath, generateImagePath, generateImagePath}, "832x1216",
+			freeNotes(oneAtATime, common.NewMessage("HD unavailable, delivered at the standard size"))},
+		{"HD and the upscale on", dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIUpscaleEnabled: true}, []string{generateImagePath, generateImagePath, generateImagePath, upscalePath, upscalePath}, "1664x2432",
+			freeNotes(oneAtATime, common.NewMessage("HD unavailable"), upscaleNote(upscaleApplied, 2))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "pst-free-hd-" + strings.ReplaceAll(tc.name, " ", "-")
+			before := len(upstream.recorded())
+			run := runHD(t, context.Background(), officialMeta(server, key, tc.settings), "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"832x1216","n":2}`)
+
+			var paths []string
+			for _, call := range upstream.recorded()[before:] {
+				paths = append(paths, call.path)
+				assert.NotEqual(t, ActionImg2Img, call.body["action"], "no enhance")
+			}
+			assert.Equal(t, tc.paths, paths)
+			response, images := run.images(t)
+			assert.Len(t, images, 2)
+			assert.Equal(t, tc.size, response.Size)
+			assert.Equal(t, 2*1245, response.Usage.OutputTokens)
+			assert.Equal(t, tc.notes, run.adaptor.ConsumeLogContent())
+			assert.True(t, keyIsFree(key))
+		})
+	}
+}
+
+// A converted stream asking for one image gets the free call's own stream:
+// its previews and its image at the free canvas. One asking for several gets
+// them from one call each to /ai/generate-image, as completed events in
+// sample order with the usage on the last. A chat gets every image as
+// Markdown. Each is billed per image generated.
+func TestFreeFallbackStreamsAndChat(t *testing.T) {
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	preview := base64.StdEncoding.EncodeToString(testImage(8, 8, solid(color.Gray{Y: 9})))
+	// A free stream call gets NovelAI's event stream, any other call
+	// opusWithoutAnlas's answer.
+	upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+		width, height := call.canvas()
+		samples, _ := call.parameter("n_samples").(float64)
+		if call.path != generateImageStreamPath || samples > 1 || width*height > 1_048_576 {
+			upstream.opusWithoutAnlas(w, r, call)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseEvents(t,
+			map[string]any{"event_type": "intermediate", "samp_ix": 0, "step_ix": 13, "image": preview},
+			map[string]any{"event_type": "final", "samp_ix": 0, "image": base64.StdEncoding.EncodeToString(hdPNG(width, height, hdBaseColor(0)))}))
+	})
+	send := func(t *testing.T, key, path, body string) (hdRun, []hdCall) {
+		t.Helper()
+		before := len(upstream.recorded())
+		run := runHD(t, context.Background(), relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: key,
+			ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIHDDisabled: true}}, path, body)
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		return run, upstream.recorded()[before:]
+	}
+
+	t.Run("one image: the free call's stream", func(t *testing.T) {
+		run, calls := send(t, "pst-free-stream", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","stream":true,"partial_images":1,"seed":7}`)
+
+		require.Len(t, calls, 2)
+		assert.Equal(t, [5]any{generateImageStreamPath, "1536x1536", 28.0, 1.0, 7.0}, freeShape(calls[0]))
+		assert.Equal(t, [5]any{generateImageStreamPath, "1024x1024", 28.0, 1.0, 7.0}, freeShape(calls[1]))
+		assert.Equal(t, "sse", calls[1].parameter("stream"))
+		assert.Equal(t, "text/event-stream", calls[1].header.Get("Accept"))
+		events := streamedEvents(t, run.recorder.Body.String())
+		require.Len(t, events, 2)
+		assert.Equal(t, []string{"image_generation.partial_image", "image_generation.completed"}, []string{events[0].name, events[1].name})
+		assert.Equal(t, "1024x1024", events[1].data["size"])
+		assert.Equal(t, 7.0, events[1].data["seed"])
+		assert.Equal(t, 1290.0, events[1].data["usage"].(map[string]any)["output_tokens"])
+		assert.Equal(t, 1, run.info.SettledImageCount())
+	})
+
+	t.Run("several images: one call each, then their completed events", func(t *testing.T) {
+		run, calls := send(t, "pst-free-stream-split", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1024x1024","n":2,"stream":true,"partial_images":1,"seed":7}`)
+
+		require.Len(t, calls, 3)
+		assert.Equal(t, [5]any{generateImageStreamPath, "1024x1024", 28.0, 2.0, 7.0}, freeShape(calls[0]))
+		for i, call := range calls[1:] {
+			assert.Equal(t, [5]any{generateImagePath, "1024x1024", 28.0, 1.0, float64(7 + i)}, freeShape(call))
+			assert.NotContains(t, call.body["parameters"], "stream")
+			assert.False(t, call.acceptSent, "call %d asks for NovelAI's zip", i)
+		}
+		events := streamedEvents(t, run.recorder.Body.String())
+		require.Len(t, events, 2, "no previews")
+		for i, event := range events {
+			assert.Equal(t, "image_generation.completed", event.name)
+			assert.Equal(t, float64(7+i), event.data["seed"])
+			assert.Equal(t, "1024x1024", event.data["size"])
+		}
+		assert.Equal(t, 0.0, events[0].data["usage"].(map[string]any)["output_tokens"])
+		assert.Equal(t, 2*1290.0, events[1].data["usage"].(map[string]any)["output_tokens"])
+		assert.Equal(t, 2, run.info.SettledImageCount())
+		assert.Equal(t, freeNotes(common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2})), run.adaptor.ConsumeLogContent())
+	})
+
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a chat, stream %v", stream), func(t *testing.T) {
+			body := `{"model":"nai-diffusion-4-5-full","size":"1024x1024","n":2,"messages":[{"role":"user","content":"1girl"}]}`
+			if stream {
+				body = `{"model":"nai-diffusion-4-5-full","size":"1024x1024","n":2,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"1girl"}]}`
+			}
+			run, calls := send(t, "pst-free-chat", "/v1/chat/completions", body)
+
+			require.Len(t, calls, 3)
+			content := ""
+			if stream {
+				events := streamedEvents(t, run.recorder.Body.String())
+				require.Len(t, events, 6, "role, two images, stop, usage, [DONE]")
+				for _, event := range events[1:3] {
+					content += event.data["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["content"].(string)
+				}
+				assert.Equal(t, 2*1290.0, events[4].data["usage"].(map[string]any)["completion_tokens"])
+			} else {
+				var response dto.OpenAITextResponse
+				require.NoError(t, common.Unmarshal(run.recorder.Body.Bytes(), &response))
+				content = response.Choices[0].Message.StringContent()
+				assert.Equal(t, 2*1290, response.Usage.CompletionTokens)
+			}
+			assert.Equal(t, 2, strings.Count(content, "![image](data:image/png;base64,"))
+			assert.Equal(t, 2, run.info.SettledImageCount())
+		})
+	}
+}
+
+// An edit over the free area goes again with its image resized to the free
+// canvas, and an infill with its mask, white where it was. A mask that keeps
+// no white 8x8 block at the free canvas makes no free call: the 402 stands.
+func TestFreeFallbackResizesEditInputs(t *testing.T) {
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, upstream.opusWithoutAnlas)
+	dataURL := func(data []byte) string { return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data) }
+	source := dataURL(testImage(96, 96, solid(color.NRGBA{R: 200, G: 80, B: 40, A: 255})))
+	edit := func(t *testing.T, key, extra string) (hdRun, []hdCall) {
+		t.Helper()
+		before := len(upstream.recorded())
+		run := runHD(t, context.Background(), relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: key, ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: true}},
+			"/v1/images/edits", `{"model":"nai-diffusion-4-5-full","prompt":"a red scarf","size":"1536x1536","image":"`+source+`"`+extra+`}`)
+		require.NoError(t, run.err)
+		return run, upstream.recorded()[before:]
+	}
+
+	t.Run("img2img", func(t *testing.T) {
+		upstream.enhance(upstream.opusWithoutAnlas, upstream.opusWithoutAnlas)
+		run, calls := edit(t, "pst-free-img2img", "")
+
+		require.Len(t, calls, 2)
+		for i, call := range calls {
+			assert.Equal(t, ActionImg2Img, call.body["action"])
+			assert.Equal(t, calls[0].parameter("strength"), call.parameter("strength"))
+			size := []int{1536, 1024}[i]
+			assert.Equal(t, image.Pt(size, size), decodedBase64Image(t, call.parameter("image")).Bounds().Size(), "call %d", i)
+		}
+		response, _ := run.images(t)
+		assert.Equal(t, "1024x1024", response.Size)
+	})
+
+	t.Run("infill", func(t *testing.T) {
+		// OpenAI's mask: the transparent left half is repainted.
+		mask := testImage(96, 96, func(x, _ int) color.Color {
+			if x < 48 {
+				return color.NRGBA{}
+			}
+			return color.NRGBA{A: 255}
+		})
+		run, calls := edit(t, "pst-free-infill", `,"mask":"`+dataURL(mask)+`"`)
+
+		require.Len(t, calls, 2)
+		assert.Equal(t, ActionInfill, calls[1].body["action"])
+		resized := decodedBase64Image(t, calls[1].parameter("mask"))
+		require.Equal(t, image.Pt(1024, 1024), resized.Bounds().Size())
+		for _, point := range []image.Point{{0, 0}, {500, 1000}, {511, 512}} {
+			assert.Equal(t, color.RGBAModel.Convert(color.White), color.RGBAModel.Convert(resized.At(point.X, point.Y)), "repainted at %v", point)
+		}
+		for _, point := range []image.Point{{512, 0}, {900, 500}, {1023, 1023}} {
+			assert.Equal(t, color.RGBAModel.Convert(color.Black), color.RGBAModel.Convert(resized.At(point.X, point.Y)), "kept at %v", point)
+		}
+		assert.Equal(t, image.Pt(1024, 1024), decodedBase64Image(t, calls[1].parameter("image")).Bounds().Size())
+		response, _ := run.images(t)
+		assert.Equal(t, "1024x1024", response.Size)
+	})
+
+	t.Run("a mask with no white block at the free canvas", func(t *testing.T) {
+		// One transparent pixel of 192x192 is one 8x8 block at 1536x1536.
+		mask := testImage(192, 192, func(x, y int) color.Color {
+			if x == 0 && y == 0 {
+				return color.NRGBA{}
+			}
+			return color.NRGBA{A: 255}
+		})
+		run, calls := edit(t, "pst-free-infill-dot", `,"mask":"`+dataURL(mask)+`"`)
+
+		assert.Len(t, calls, 1, "no free call")
+		assert.Equal(t, http.StatusPaymentRequired, run.resp.StatusCode)
+		assert.Empty(t, run.adaptor.ConsumeLogContent())
+	})
+}
+
+// runNative sends a native NovelAI request in relay mode mode through the
+// adaptor, as NovelAIImageHelper does: the client's body as the replayable
+// body, DoRequest, and DoResponse when NovelAI answered 2xx. samples is the
+// reservation; setup may change the context (its request or writer) before
+// the send.
+func runNative(t *testing.T, meta relaycommon.ChannelMeta, mode int, header http.Header, body []byte, samples int, setup ...func(*gin.Context)) hdRun {
+	t.Helper()
+	savedTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = savedTimeout })
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	path, _ := relayconstant.NovelAIPath(mode)
+	c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	c.Request.Header = header.Clone()
+	meta.ChannelType = constant.ChannelTypeNovelAI
+	run := hdRun{c: c, recorder: recorder, adaptor: &Adaptor{}}
+	run.info = &relaycommon.RelayInfo{ChannelMeta: &meta, RelayFormat: relayconstant.RelayFormatNovelAI, RelayMode: mode, ImageRequestCount: samples}
+	outbound, closer, err := relaycommon.NewOutboundJSONBody(body)
+	require.NoError(t, err)
+	defer closer.Close()
+	for _, change := range setup {
+		change(c)
+	}
+	resp, err := run.adaptor.DoRequest(c, run.info, outbound)
+	if run.err = err; err != nil {
+		return run
+	}
+	run.resp = resp.(*http.Response)
+	if run.resp.StatusCode >= http.StatusOK && run.resp.StatusCode < http.StatusMultipleChoices {
+		_, run.apiErr = run.adaptor.DoResponse(c, run.resp, run.info)
+	}
+	return run
+}
+
+// The native routes get the free fallback too, from the client's own body:
+// JSON, keys matched case-insensitively and changed under the spelling the
+// client used, or a multipart form sent again under the client's boundary
+// with only its request part changed. Several images come back as one answer
+// in the format the client takes (a zip, or JSON), WebP included, billed per
+// image generated at the usage of the free canvas; a stream asking for
+// several gets its first image only, its events as NovelAI sent them. An
+// edit whose image is a form part, or whose mask has transparent pixels,
+// cannot be resized: its 402 stands.
+func TestFreeFallbackOnTheNativeRoutes(t *testing.T) {
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, upstream.opusWithoutAnlas)
+	free := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "pst-free-native", ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: true}}
+	jsonHeader := http.Header{"Content-Type": {"application/json"}}
+	send := func(t *testing.T, meta relaycommon.ChannelMeta, mode int, header http.Header, body string, samples int) (hdRun, []hdCall) {
+		t.Helper()
+		before := len(upstream.recorded())
+		run := runNative(t, meta, mode, header, []byte(body), samples)
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		return run, upstream.recorded()[before:]
+	}
+	const twoLarge = `{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"width":1536,"height":1536,"n_samples":2}}`
+	split := freeNotes(common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
+		common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2}))
+
+	t.Run("off: NovelAI's 402 as sent", func(t *testing.T) {
+		off := free
+		off.ChannelOtherSettings = dto.ChannelOtherSettings{}
+		run, calls := send(t, off, relayconstant.RelayModeNovelAIGenerateImage, jsonHeader, twoLarge, 2)
+		require.Len(t, calls, 1)
+		require.Equal(t, http.StatusPaymentRequired, run.resp.StatusCode)
+		body, err := io.ReadAll(run.resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf(`{"statusCode":402,"message":"Not enough Anlas (call %d)"}`, len(upstream.recorded())), string(body))
+	})
+
+	for _, tc := range []struct {
+		accept, contentType string
+	}{{"", "application/x-zip-compressed"}, {"application/json", "application/json"}} {
+		t.Run("several images as one answer, Accept "+tc.accept, func(t *testing.T) {
+			header := jsonHeader.Clone()
+			if tc.accept != "" {
+				header.Set("Accept", tc.accept)
+			}
+			run, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImage, header, twoLarge, 2)
+
+			require.Len(t, calls, 3)
+			seed, _ := calls[1].parameter("seed").(float64)
+			for i, call := range calls[1:] {
+				assert.Equal(t, [5]any{generateImagePath, "1024x1024", nil, 1.0, seed + float64(i)}, freeShape(call), "call %d", i)
+			}
+			assert.Equal(t, tc.contentType, run.recorder.Header().Get("Content-Type"))
+			images, err := ParseImages(run.recorder.Body.Bytes())
+			require.NoError(t, err)
+			require.Len(t, images, 2)
+			for _, data := range images {
+				assert.Equal(t, "1024x1024", sizeOf(t, data))
+			}
+			assert.Equal(t, 2, run.info.SettledImageCount())
+			assert.Equal(t, 1290, run.adaptor.ServedTokens(GenerationTokens{PerImage: 3870}).PerImage, "the canvas generated")
+			assert.Equal(t, split, run.adaptor.ConsumeLogContent())
+		})
+	}
+
+	t.Run("WebP images reach the client as a zip or as JSON, counted by the fallback", func(t *testing.T) {
+		webp, err := base64.StdEncoding.DecodeString("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")
+		require.NoError(t, err)
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if samples, _ := call.parameter("n_samples").(float64); samples > 1 {
+				upstream.refuseAll(w, r, call)
+				return
+			}
+			var archive bytes.Buffer
+			writer := zip.NewWriter(&archive)
+			entry, _ := writer.Create("image_0.webp")
+			_, _ = entry.Write(webp)
+			_ = writer.Close()
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(archive.Bytes())
+		})
+		run, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
+			`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":2,"image_format":"webp"}}`, 2)
+
+		require.Len(t, calls, 3)
+		archive, err := zip.NewReader(bytes.NewReader(run.recorder.Body.Bytes()), int64(run.recorder.Body.Len()))
+		require.NoError(t, err)
+		var names []string
+		for _, file := range archive.File {
+			names = append(names, file.Name)
+		}
+		assert.Equal(t, []string{"image_0.webp", "image_1.webp"}, names)
+		assert.Equal(t, 2, run.info.SettledImageCount(), "the relay counts the PNG entries only; the fallback counted these")
+
+		// The relay turns a zip into JSON from its PNG entries only, so the
+		// fallback answers a client that takes JSON in JSON itself.
+		header := jsonHeader.Clone()
+		header.Set("Accept", "application/json")
+		run, calls = send(t, free, relayconstant.RelayModeNovelAIGenerateImage, header,
+			`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":2,"image_format":"webp"}}`, 2)
+
+		require.Len(t, calls, 3)
+		assert.Equal(t, "application/json", run.recorder.Header().Get("Content-Type"))
+		var answer struct {
+			Images []struct {
+				Image string `json:"image"`
+			} `json:"images"`
+		}
+		require.NoError(t, common.Unmarshal(run.recorder.Body.Bytes(), &answer))
+		require.Len(t, answer.Images, 2)
+		for _, image := range answer.Images {
+			assert.Equal(t, base64.StdEncoding.EncodeToString(webp), image.Image)
+		}
+		assert.Equal(t, 2, run.info.SettledImageCount())
+	})
+
+	t.Run("keys are matched and changed as the client spells them", func(t *testing.T) {
+		upstream.answerBase(t, inTurn(upstream.refuseAll, hdAnswer(http.StatusOK, "application/zip", hdZip(hdPNG(1024, 1024, hdBaseColor(0))))))
+		_, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
+			`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"Width":1536,"Height":1536,"N_Samples":2}}`, 2)
+
+		require.Len(t, calls, 3)
+		for _, call := range calls[1:] {
+			parameters := call.body["parameters"].(map[string]any)
+			assert.Equal(t, []any{1024.0, 1024.0, 1.0}, []any{parameters["Width"], parameters["Height"], parameters["N_Samples"]})
+			assert.NotContains(t, parameters, "width")
+			assert.NotContains(t, parameters, "height")
+			assert.NotContains(t, parameters, "n_samples")
+		}
+	})
+
+	form := func(t *testing.T, requestJSON string) (string, []byte) {
+		t.Helper()
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		image, err := writer.CreateFormFile("image", "source.png")
+		require.NoError(t, err)
+		_, err = image.Write([]byte("\x89PNG\r\n\x1a\nsource"))
+		require.NoError(t, err)
+		vibe, err := writer.CreateFormField("reference_image_multiple_0")
+		require.NoError(t, err)
+		_, err = vibe.Write([]byte("vibe bytes"))
+		require.NoError(t, err)
+		request, err := writer.CreateFormFile("request", "blob")
+		require.NoError(t, err)
+		_, err = request.Write([]byte(requestJSON))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		return writer.FormDataContentType(), body.Bytes()
+	}
+	parts := func(t *testing.T, contentType string, body []byte) []freePart {
+		t.Helper()
+		_, params, err := mime.ParseMediaType(contentType)
+		require.NoError(t, err)
+		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		var parts []freePart
+		for {
+			part, err := reader.NextRawPart()
+			if errors.Is(err, io.EOF) {
+				return parts
+			}
+			require.NoError(t, err)
+			data, err := io.ReadAll(part)
+			require.NoError(t, err)
+			parts = append(parts, freePart{header: part.Header, body: data})
+		}
+	}
+
+	t.Run("a form goes again under its boundary, only its request changed", func(t *testing.T) {
+		contentType, body := form(t, `{"input":"a fox","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"width":1024,"height":1024,"n_samples":2,"steps":40}}`)
+		_, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImage, http.Header{"Content-Type": {contentType}}, string(body), 2)
+
+		require.Len(t, calls, 3)
+		sent := parts(t, contentType, body)
+		for i, call := range calls[1:] {
+			assert.Equal(t, contentType, call.contentType, "the client's boundary")
+			got := parts(t, call.contentType, call.raw)
+			require.Len(t, got, len(sent))
+			for j := range sent[:2] {
+				assert.Equal(t, sent[j].body, got[j].body, "call %d part %d is as sent", i, j)
+				assert.Equal(t, sent[j].header, got[j].header, "call %d part %d", i, j)
+			}
+			assert.Equal(t, []any{1.0, 28.0}, []any{call.parameter("n_samples"), call.parameter("steps")})
+		}
+	})
+
+	t.Run("an edit whose image is a form part keeps its 402", func(t *testing.T) {
+		upstream.enhance(upstream.opusWithoutAnlas)
+		contentType, body := form(t, `{"input":"a fox","model":"nai-diffusion-4-5-full","action":"img2img","parameters":{"width":1536,"height":1536,"n_samples":1}}`)
+		run, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImage, http.Header{"Content-Type": {contentType}}, string(body), 1)
+		assert.Len(t, calls, 1)
+		assert.Equal(t, http.StatusPaymentRequired, run.resp.StatusCode)
+	})
+
+	t.Run("an infill whose mask has transparent pixels keeps its 402", func(t *testing.T) {
+		source := base64.StdEncoding.EncodeToString(hdPNG(1536, 1536, hdBaseColor(0)))
+		mask := base64.StdEncoding.EncodeToString(testImage(1536, 1536, func(x, _ int) color.Color {
+			if x < 768 {
+				return color.NRGBA{}
+			}
+			return color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+		}))
+		run, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
+			`{"input":"1girl","model":"nai-diffusion-4-5-full-inpainting","action":"infill","parameters":{"width":1536,"height":1536,"n_samples":1,"image":"`+source+`","mask":"`+mask+`"}}`, 1)
+		assert.Len(t, calls, 1)
+		assert.Equal(t, http.StatusPaymentRequired, run.resp.StatusCode)
+	})
+
+	t.Run("a stream asking for several images gets the first", func(t *testing.T) {
+		events := "event: final\ndata: {\"event_type\":\"final\",\"samp_ix\":0,\"image\":\"aGk=\"}\n\n"
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if samples, _ := call.parameter("n_samples").(float64); samples > 1 {
+				upstream.refuseAll(w, r, call)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, events)
+		})
+		run, calls := send(t, free, relayconstant.RelayModeNovelAIGenerateImageStream, jsonHeader,
+			`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":3,"stream":"sse"}}`, 3)
+
+		require.Len(t, calls, 2)
+		assert.Equal(t, generateImageStreamPath, calls[1].path)
+		assert.Equal(t, 1.0, calls[1].parameter("n_samples"))
+		assert.Equal(t, "sse", calls[1].parameter("stream"))
+		assert.Equal(t, events, run.recorder.Body.String(), "NovelAI's stream as sent")
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		assert.Equal(t, 1245, run.adaptor.ServedTokens(GenerationTokens{}).PerImage)
+		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})), run.adaptor.ConsumeLogContent())
+	})
+}
+
+// serverWarnings collects the warning and error lines the server logs while a
+// test runs (captureWarnings).
+type serverWarnings struct {
+	mu    sync.Mutex
+	lines bytes.Buffer
+}
+
+func (w *serverWarnings) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lines.Write(p)
+}
+
+func (w *serverWarnings) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lines.String()
+}
+
+// captureWarnings sends the server's warning and error lines to the returned
+// collector until the test ends.
+func captureWarnings(t *testing.T) *serverWarnings {
+	t.Helper()
+	warnings := &serverWarnings{}
+	common.LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = warnings
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		common.LogWriterMu.Unlock()
+	})
+	return warnings
+}
+
+// A request the free fallback served is billed the images its free calls
+// generated, also when the client leaves before the answer reached it: the
+// server's warning that the client left names that count, not the images the
+// request reserved.
+func TestFreeFallbackWarningsNameTheImagesBilledWhenTheClientLeaves(t *testing.T) {
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	meta := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "pst-free-left",
+		ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIHDDisabled: true}}
+
+	// Three images at 1536x1536: NovelAI refuses the request and the third
+	// free call, so two images are generated, and the client's connection
+	// breaks on the first write of the answer.
+	for _, tc := range []struct {
+		name, path, body, warning string
+	}{
+		{"images", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","n":3}`,
+			"NovelAI response stopped before it reached the client, billing 2 images: broken pipe"},
+		{"images stream", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","n":3,"stream":true}`,
+			"NovelAI client left the stream after 0 of 2 images, billing 2 images"},
+		{"chat", "/v1/chat/completions", `{"model":"nai-diffusion-4-5-full","size":"1536x1536","n":3,"messages":[{"role":"user","content":"1girl"}]}`,
+			"NovelAI response stopped before it reached the client, billing 2 images: broken pipe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warnings := captureWarnings(t)
+			upstream.answerBase(t, inTurn(upstream.refuseAll, hdAnswered, hdAnswered, upstream.refuseAll))
+			run := runHD(t, context.Background(), meta, tc.path, tc.body, func(c *gin.Context) {
+				c.Writer = &failingWriter{ResponseWriter: c.Writer}
+			})
+			require.NoError(t, run.err)
+			assert.Equal(t, 2, run.info.SettledImageCount())
+			assert.Contains(t, warnings.String(), tc.warning)
+		})
+	}
+
+	// A native stream asking for three images makes one free call; the client
+	// leaves after its first event, which also ends NovelAI's answer.
+	t.Run("native stream", func(t *testing.T) {
+		warnings := captureWarnings(t)
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if samples, _ := call.parameter("n_samples").(float64); samples > 1 {
+				upstream.refuseAll(w, r, call)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: intermediate\ndata: {\"event_type\":\"intermediate\",\"samp_ix\":0,\"step_ix\":1}\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := runNative(t, meta, relayconstant.RelayModeNovelAIGenerateImageStream, http.Header{"Content-Type": {"application/json"}},
+			[]byte(`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":3,"stream":"sse"}}`), 3,
+			func(c *gin.Context) {
+				c.Request = c.Request.WithContext(ctx)
+				c.Writer = &cancelAfterWriter{ResponseWriter: c.Writer, needle: "intermediate", cancel: cancel}
+			})
+		require.NoError(t, run.err)
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		assert.Regexp(t, `NovelAI response stopped after \d+ bytes, billing 1 images: `, warnings.String())
+	})
+}
+
+// On NovelAI's own host a 402 marks the key out of Anlas: for freeCooldown its
+// requests that cost at least as much as the cheapest one NovelAI refused go
+// to the free shape at once, without the paid attempt, while a cheaper one is
+// first sent as asked. A balance read with enough Anlas, a paid answer on the
+// key, or a direct free call NovelAI rejects for another reason lifts the
+// mark. The 60 s refusal mark of the queue follows the answer the request
+// got: a 402 the fallback served leaves the key with the others, one it did
+// not marks it as before. A forwarder base URL is never marked.
+func TestFreeFallbackSkipsThePaidAttemptWhileTheKeyIsOutOfAnlas(t *testing.T) {
+	resetGenerationQueue(t)
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, upstream.opusWithoutAnlas)
+	free := dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIHDDisabled: true}
+	generate := func(t *testing.T, meta relaycommon.ChannelMeta, request string) (hdRun, []string) {
+		t.Helper()
+		before := len(upstream.recorded())
+		run := runHD(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl"`+request+`}`)
+		require.NoError(t, run.err)
+		var shapes []string
+		for _, call := range upstream.recorded()[before:] {
+			width, height := call.canvas()
+			shapes = append(shapes, fmt.Sprintf("%dx%d steps %v", width, height, call.parameter("steps")))
+		}
+		return run, shapes
+	}
+	refusedForAMinute := func(key string) bool {
+		generationLinesMu.Lock()
+		defer generationLinesMu.Unlock()
+		_, refused := generationRefused[sha256.Sum256([]byte(key))]
+		return refused
+	}
+	// About 62 Anlas, and 27 for the cheaper request.
+	const large, cheaper = `,"size":"1536x1536","steps":40`, `,"size":"832x1216","steps":40`
+	paidThenFree, freeOnly := []string{"1536x1536 steps 40", "1024x1024 steps 28"}, []string{"1024x1024 steps 28"}
+
+	t.Run("the requests that cost as much go to the free shape at once", func(t *testing.T) {
+		const key = "pst-free-mark"
+		meta := officialMeta(server, key, free)
+		_, shapes := generate(t, meta, large)
+		assert.Equal(t, paidThenFree, shapes)
+		refusal, marked := baseRefused(key)
+		require.True(t, marked)
+		assert.Equal(t, 62, refusal.needed)
+		assert.False(t, refusedForAMinute(key), "a 402 the fallback served does not put the key behind the others")
+
+		run, shapes := generate(t, meta, large)
+		assert.Equal(t, freeOnly, shapes)
+		response, _ := run.images(t)
+		assert.Equal(t, "1024x1024", response.Size)
+		diagnostics := run.info.ConversionDiagnostics()
+		require.Len(t, diagnostics, 1)
+		assert.Equal(t, fmt.Sprintf("the key was out of Anlas until %s (NovelAI refused about 62 Anlas); sent within Opus's free limits directly: 1536x1536 → 1024x1024, steps 40 → 28, 1 of 1 images",
+			refusal.until.Format(time.TimeOnly)), diagnostics[0].Message)
+		assert.Equal(t, freeNotes(
+			common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
+			common.NewMessage("Steps {{from}} → {{to}}", map[string]any{"from": 40, "to": 28}),
+		), run.adaptor.ConsumeLogContent())
+		assert.True(t, keyIsFree(key))
+	})
+
+	t.Run("a cheaper request is sent as asked first", func(t *testing.T) {
+		const key = "pst-free-cheaper"
+		meta := officialMeta(server, key, free)
+		generate(t, meta, large)
+		_, shapes := generate(t, meta, cheaper)
+		assert.Equal(t, []string{"832x1216 steps 40", "832x1216 steps 28"}, shapes)
+		refusal, _ := baseRefused(key)
+		assert.Equal(t, 27, refusal.needed, "the cheapest refused price")
+	})
+
+	t.Run("a balance read with enough Anlas lifts the mark", func(t *testing.T) {
+		const key = "pst-free-balance"
+		meta := officialMeta(server, key, free)
+		generate(t, meta, large)
+		NoteAnlas(key, 61)
+		_, shapes := generate(t, meta, large)
+		assert.Equal(t, freeOnly, shapes, "61 Anlas do not pay a 62-Anlas request")
+		NoteAnlas(key, 62)
+		_, shapes = generate(t, meta, large)
+		assert.Equal(t, paidThenFree, shapes)
+	})
+
+	t.Run("the mark ends after freeCooldown", func(t *testing.T) {
+		freeCooldown = 0
+		t.Cleanup(func() { freeCooldown = 10 * time.Minute })
+		const key = "pst-free-expired"
+		meta := officialMeta(server, key, free)
+		generate(t, meta, large)
+		_, shapes := generate(t, meta, large)
+		assert.Equal(t, paidThenFree, shapes)
+	})
+
+	t.Run("a paid answer on the key lifts the mark", func(t *testing.T) {
+		const key = "pst-free-paid"
+		meta := officialMeta(server, key, free)
+		generate(t, meta, large)
+		upstream.answerBase(t, hdAnswered)
+		_, shapes := generate(t, meta, cheaper)
+		assert.Equal(t, []string{"832x1216 steps 40"}, shapes)
+		_, marked := baseRefused(key)
+		assert.False(t, marked)
+	})
+
+	t.Run("a direct free call NovelAI rejects otherwise lifts the mark", func(t *testing.T) {
+		const key = "pst-free-rejected"
+		meta := officialMeta(server, key, free)
+		generate(t, meta, large)
+		upstream.answerBase(t, inTurn(hdAnswer(http.StatusBadRequest, "application/json", []byte(`{"statusCode":400,"message":"bad canvas"}`)), upstream.opusWithoutAnlas))
+		run, shapes := generate(t, meta, large)
+		assert.Equal(t, freeOnly, shapes)
+		assert.Equal(t, http.StatusBadRequest, run.resp.StatusCode, "the free call's own answer")
+		_, marked := baseRefused(key)
+		assert.False(t, marked)
+		_, shapes = generate(t, meta, large)
+		assert.Equal(t, paidThenFree, shapes, "sent as asked again")
+	})
+
+	t.Run("a 402 the fallback did not serve puts the key behind the others", func(t *testing.T) {
+		const key = "pst-free-unserved"
+		upstream.answerBase(t, upstream.refuseAll)
+		run, shapes := generate(t, officialMeta(server, key, free), large)
+		assert.Equal(t, paidThenFree, shapes)
+		assert.Equal(t, http.StatusPaymentRequired, run.resp.StatusCode)
+		assert.True(t, refusedForAMinute(key))
+	})
+
+	t.Run("a forwarder base URL is never marked", func(t *testing.T) {
+		const key = "pst-free-forwarder"
+		meta := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: key, ChannelOtherSettings: free}
+		for range 2 {
+			_, shapes := generate(t, meta, large)
+			assert.Equal(t, paidThenFree, shapes)
+		}
+		_, marked := baseRefused(key)
+		assert.False(t, marked)
+	})
+
+	// A multi-key channel sends a key out of Anlas the requests that cost less
+	// than the cheapest one NovelAI refused on it, as sendBase sends them there:
+	// one free on Opus is generated as asked, a dearer one goes in full to a key
+	// with Anlas, and a cheaper paid one is tried as asked first.
+	t.Run("a multi-key channel sends a key out of Anlas the requests that cost less", func(t *testing.T) {
+		cacheEnabled := common.MemoryCacheEnabled
+		common.MemoryCacheEnabled = true
+		t.Cleanup(func() { common.MemoryCacheEnabled = cacheEnabled })
+		const channelID = 964_002
+		const rich, poor = "pst-free-multi-rich", "pst-free-multi-poor"
+		model.CacheUpdateChannel(&model.Channel{Id: channelID, Key: rich + "\n" + poor, Status: common.ChannelStatusEnabled,
+			ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}})
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if call.authorization == "Bearer "+rich {
+				hdAnswered(w, r, call)
+				return
+			}
+			upstream.opusWithoutAnlas(w, r, call)
+		})
+		noteBaseRefusal(poor, 62)
+		// The distributor picked the key out of Anlas, as idle as the other.
+		meta := officialMeta(server, poor, free)
+		meta.ChannelId, meta.ChannelIsMultiKey, meta.ChannelMultiKeyIndex = channelID, true, 1
+		for _, tc := range []struct {
+			request, key string
+			shapes       []string
+		}{
+			{`,"size":"832x1216","steps":28`, poor, []string{"832x1216 steps 28"}},
+			{large, rich, []string{"1536x1536 steps 40"}},
+			{cheaper, poor, []string{"832x1216 steps 40", "832x1216 steps 28"}},
+		} {
+			before := len(upstream.recorded())
+			_, shapes := generate(t, meta, tc.request)
+			assert.Equal(t, tc.shapes, shapes, tc.request)
+			for _, call := range upstream.recorded()[before:] {
+				assert.Equal(t, "Bearer "+tc.key, call.authorization, tc.request)
+			}
+		}
+	})
 }
