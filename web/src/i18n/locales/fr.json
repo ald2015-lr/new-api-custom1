@@ -3278,7 +3278,6 @@
     "Generate tokens from the Tokens page; you can scope them to specific models, groups, IPs, and rate-limits.": "Générez des jetons depuis la page Jetons ; vous pouvez les restreindre par modèle, groupe, IP et limites de débit.",
     "Generate within Opus's free limits when Anlas run out": "Générer dans les limites gratuites d'Opus quand les Anlas manquent",
     "Generated image": "Image générée",
-    "Generated within NovelAI's free limits": "Généré dans les limites gratuites de NovelAI",
     "Generating new codes will invalidate all existing backup codes.": "La génération de nouveaux codes invalidera tous les codes de sauvegarde existants.",
     "Generating...": "Génération...",
     "Generation quality preset": "Préréglage de qualité de génération",

@@ -3278,7 +3278,6 @@
     "Generate tokens from the Tokens page; you can scope them to specific models, groups, IPs, and rate-limits.": "Tạo token tại trang Tokens; bạn có thể giới hạn theo model, nhóm, IP và rate-limit.",
     "Generate within Opus's free limits when Anlas run out": "Tạo ảnh trong giới hạn miễn phí của Opus khi hết Anlas",
     "Generated image": "Ảnh được tạo",
-    "Generated within NovelAI's free limits": "Đã tạo trong giới hạn miễn phí của NovelAI",
     "Generating new codes will invalidate all existing backup codes.": "Tạo mã mới sẽ vô hiệu hóa tất cả các mã dự phòng hiện có.",
     "Generating...": "Đang tạo...",
     "Generation quality preset": "Mức chất lượng sinh",

@@ -349,8 +349,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 
 // ConsumeLogContent is what the consume log says about the free fallback,
 // the HD pass and the upscale. The free fallback, when it served the
-// request: that the images were generated within NovelAI's free limits and
-// what that changed, never why (freeOutcome.notes). HD: the HD canvas when
+// request: what it changed, never why (freeOutcome.notes). HD: the HD canvas when
 // every image was enhanced, how many were when some were, and that HD was
 // unavailable when it was due and none was (delivered at the standard size,
 // unless the upscale enlarged some image). The upscale, when the channel has

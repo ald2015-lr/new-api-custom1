@@ -993,15 +993,14 @@ type freeOutcome struct {
 	tokens GenerationTokens
 }
 
-// notes are the consume log's notes of a served request: that it was
-// generated within NovelAI's free limits, and what changed, never why (no
-// note names the account's Anlas). They stay when the client left: they
-// explain the charge.
+// notes are the consume log's notes of a served request: what changed, never
+// why (no note names the account's Anlas or the free limits). They stay when
+// the client left: they explain the charge.
 func (o freeOutcome) notes() []*common.Message {
 	if !o.served {
 		return nil
 	}
-	notes := []*common.Message{common.NewMessage("Generated within NovelAI's free limits")}
+	var notes []*common.Message
 	if o.from != "" {
 		notes = append(notes, common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": o.from, "to": o.to}))
 	}

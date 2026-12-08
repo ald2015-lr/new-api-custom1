@@ -2212,10 +2212,11 @@ export function outbound(ctx, req) {
 			assert.Equal(t, 20_000, log.Quota, "two images at $0.02")
 			assert.Equal(t, before-20_000, walletQuota())
 			assert.Equal(t, 2*1290, log.CompletionTokens, "two 1024x1024 images")
-			for _, note := range []string{"Generated within NovelAI's free limits", "Size 1536x1536 → 1024x1024", "2 images generated one at a time", "Image count 2"} {
+			for _, note := range []string{"Size 1536x1536 → 1024x1024", "2 images generated one at a time", "Image count 2"} {
 				assert.Contains(t, log.Content, note)
 			}
 			assert.NotContains(t, log.Content, "Anlas", "the account's Anlas are the operator's business")
+			assert.NotContains(t, log.Content, "free limits", "the log says what changed, not that it was free")
 			assert.Equal(t, "novelai_free_fallback", diagnosticCode(t, log))
 		})
 	}
@@ -2242,7 +2243,7 @@ export function outbound(ctx, req) {
 		assert.Equal(t, 20_000, log.Quota)
 		assert.Equal(t, before-20_000, walletQuota())
 		assert.Equal(t, 2*1290, log.CompletionTokens, "the canvas generated")
-		for _, note := range []string{"Generated within NovelAI's free limits", "2 images generated one at a time", "Image count 2"} {
+		for _, note := range []string{"2 images generated one at a time", "Image count 2"} {
 			assert.Contains(t, log.Content, note)
 		}
 

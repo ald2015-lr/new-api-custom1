@@ -5779,12 +5779,6 @@ func officialMeta(server *httptest.Server, key string, settings dto.ChannelOther
 	return relaycommon.ChannelMeta{ChannelBaseUrl: "http://image.novelai.net", ApiKey: key, ChannelSetting: dto.ChannelSettings{Proxy: server.URL}, ChannelOtherSettings: settings}
 }
 
-// freeNotes are the consume log's notes of a request the free fallback
-// served, after its first: Generated within NovelAI's free limits.
-func freeNotes(notes ...*common.Message) []*common.Message {
-	return append([]*common.Message{common.NewMessage("Generated within NovelAI's free limits")}, notes...)
-}
-
 // A channel with the free fallback answers a generation NovelAI refuses with
 // 402 by sending it again on the same key within Opus's free limits: the
 // canvas within 1,048,576 pixels at about its aspect ratio, at most 28
@@ -5854,10 +5848,10 @@ func TestFreeFallbackGeneratesWithinOpusFreeLimits(t *testing.T) {
 		assert.Equal(t, 1290, response.Usage.OutputTokens, "the 1024x1024 image generated")
 		assert.Equal(t, 1, run.info.SettledImageCount())
 		notes := run.adaptor.ConsumeLogContent()
-		assert.Equal(t, freeNotes(
+		assert.Equal(t, []*common.Message{
 			common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
 			common.NewMessage("Steps {{from}} → {{to}}", map[string]any{"from": 40, "to": 28}),
-		), notes)
+		}, notes)
 		for _, note := range notes {
 			assert.NotContains(t, note.Error(), "Anlas", "the account's Anlas are the operator's business")
 		}
@@ -5891,7 +5885,7 @@ func TestFreeFallbackGeneratesWithinOpusFreeLimits(t *testing.T) {
 		assert.Equal(t, []int64{42, 43, 44, 45}, []int64{response.Data[0].Seed, response.Data[1].Seed, response.Data[2].Seed, response.Data[3].Seed})
 		assert.Equal(t, 4*1290, response.Usage.OutputTokens)
 		assert.Equal(t, 4, run.info.SettledImageCount())
-		assert.Equal(t, freeNotes(common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 4})), run.adaptor.ConsumeLogContent())
+		assert.Equal(t, []*common.Message{common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 4})}, run.adaptor.ConsumeLogContent())
 	})
 
 	t.Run("a split that NovelAI stops delivers the images made", func(t *testing.T) {
@@ -5904,7 +5898,7 @@ func TestFreeFallbackGeneratesWithinOpusFreeLimits(t *testing.T) {
 		assert.Equal(t, []int64{42, 43}, []int64{response.Data[0].Seed, response.Data[1].Seed})
 		assert.Equal(t, 2*1290, response.Usage.OutputTokens)
 		assert.Equal(t, 2, run.info.SettledImageCount(), "billed per image generated")
-		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 2, "total": 4})), run.adaptor.ConsumeLogContent())
+		assert.Equal(t, []*common.Message{common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 2, "total": 4})}, run.adaptor.ConsumeLogContent())
 		require.Len(t, run.info.ConversionDiagnostics(), 1)
 		assert.True(t, strings.HasSuffix(run.info.ConversionDiagnostics()[0].Message, fmt.Sprintf("4 images one at a time, 2 of 4 images; stopped: NovelAI answered HTTP 402: Not enough Anlas (call %d)", len(upstream.recorded()))), run.info.ConversionDiagnostics()[0].Message)
 	})
@@ -5933,7 +5927,7 @@ func TestFreeFallbackGeneratesWithinOpusFreeLimits(t *testing.T) {
 		assert.Equal(t, true, calls[0].parameter("upscaled_enhance"))
 		assert.NotContains(t, calls[1].body["parameters"], "upscaled_enhance")
 		assert.Equal(t, [5]any{"/ai/generate-image", "1024x1024", 28.0, 1.0, calls[0].parameter("seed")}, freeShape(calls[1]))
-		assert.Equal(t, freeNotes(common.NewMessage("Enhance Max turned off")), run.adaptor.ConsumeLogContent())
+		assert.Equal(t, []*common.Message{common.NewMessage("Enhance Max turned off")}, run.adaptor.ConsumeLogContent())
 	})
 
 	t.Run("Variety+ follows the canvas", func(t *testing.T) {
@@ -5997,7 +5991,7 @@ func TestFreeFallbackGeneratesWithinOpusFreeLimits(t *testing.T) {
 		require.NoError(t, common.Unmarshal(run.recorder.Body.Bytes(), &response))
 		assert.Len(t, response.Data, 1)
 		assert.Equal(t, 1, run.info.SettledImageCount())
-		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})), run.adaptor.ConsumeLogContent())
+		assert.Equal(t, []*common.Message{common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})}, run.adaptor.ConsumeLogContent())
 	})
 }
 
@@ -6020,9 +6014,9 @@ func TestFreeFallbackSkipsHDAndKeepsTheUpscale(t *testing.T) {
 		notes    []*common.Message
 	}{
 		{"HD on", dto.ChannelOtherSettings{NovelAIFreeFallback: true}, []string{generateImagePath, generateImagePath, generateImagePath}, "832x1216",
-			freeNotes(oneAtATime, common.NewMessage("HD unavailable, delivered at the standard size"))},
+			[]*common.Message{oneAtATime, common.NewMessage("HD unavailable, delivered at the standard size")}},
 		{"HD and the upscale on", dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIUpscaleEnabled: true}, []string{generateImagePath, generateImagePath, generateImagePath, upscalePath, upscalePath}, "1664x2432",
-			freeNotes(oneAtATime, common.NewMessage("HD unavailable"), upscaleNote(upscaleApplied, 2))},
+			[]*common.Message{oneAtATime, common.NewMessage("HD unavailable"), upscaleNote(upscaleApplied, 2)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "pst-free-hd-" + strings.ReplaceAll(tc.name, " ", "-")
@@ -6115,7 +6109,7 @@ func TestFreeFallbackStreamsAndChat(t *testing.T) {
 		assert.Equal(t, 0.0, events[0].data["usage"].(map[string]any)["output_tokens"])
 		assert.Equal(t, 2*1290.0, events[1].data["usage"].(map[string]any)["output_tokens"])
 		assert.Equal(t, 2, run.info.SettledImageCount())
-		assert.Equal(t, freeNotes(common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2})), run.adaptor.ConsumeLogContent())
+		assert.Equal(t, []*common.Message{common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2})}, run.adaptor.ConsumeLogContent())
 	})
 
 	for _, stream := range []bool{false, true} {
@@ -6280,8 +6274,8 @@ func TestFreeFallbackOnTheNativeRoutes(t *testing.T) {
 		return run, upstream.recorded()[before:]
 	}
 	const twoLarge = `{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"width":1536,"height":1536,"n_samples":2}}`
-	split := freeNotes(common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
-		common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2}))
+	split := []*common.Message{common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
+		common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2})}
 
 	t.Run("off: NovelAI's 402 as sent", func(t *testing.T) {
 		off := free
@@ -6485,7 +6479,7 @@ func TestFreeFallbackOnTheNativeRoutes(t *testing.T) {
 		assert.Equal(t, events, run.recorder.Body.String(), "NovelAI's stream as sent")
 		assert.Equal(t, 1, run.info.SettledImageCount())
 		assert.Equal(t, 1245, run.adaptor.ServedTokens(GenerationTokens{}).PerImage)
-		assert.Equal(t, freeNotes(common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})), run.adaptor.ConsumeLogContent())
+		assert.Equal(t, []*common.Message{common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})}, run.adaptor.ConsumeLogContent())
 	})
 }
 
@@ -6645,10 +6639,10 @@ func TestFreeFallbackSkipsThePaidAttemptWhileTheKeyIsOutOfAnlas(t *testing.T) {
 		require.Len(t, diagnostics, 1)
 		assert.Equal(t, fmt.Sprintf("the key was out of Anlas until %s (NovelAI refused about 62 Anlas); sent within Opus's free limits directly: 1536x1536 → 1024x1024, steps 40 → 28, 1 of 1 images",
 			refusal.until.Format(time.TimeOnly)), diagnostics[0].Message)
-		assert.Equal(t, freeNotes(
+		assert.Equal(t, []*common.Message{
 			common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
 			common.NewMessage("Steps {{from}} → {{to}}", map[string]any{"from": 40, "to": 28}),
-		), run.adaptor.ConsumeLogContent())
+		}, run.adaptor.ConsumeLogContent())
 		assert.True(t, keyIsFree(key))
 	})
 
