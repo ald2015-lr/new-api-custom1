@@ -79,10 +79,10 @@ const (
 // references discs (the references that answer as substitutes for KBF
 // discrimination and the substitution controls), without calling any
 // upstream. Options left zero take their defaults; s nil reads the current
-// settings. The plan follows the active method version, which is created
-// from the current settings when none is active yet. Its Hash is what the
-// administrator confirms; NewRegistrationRun turns the confirmed plan into
-// a run.
+// settings. The plan follows the active method version or, when none is
+// active yet, the version NewRegistrationRun will activate from the current
+// settings. Its Hash is what the administrator confirms; NewRegistrationRun
+// turns the confirmed plan into a run.
 func PlanRegistration(ref *model.FpReference, discs []*model.FpReference, opts RegistrationOptions, s *operation_setting.FingerprintSetting) (RegistrationPlan, error) {
 	if s == nil {
 		s = operation_setting.GetFingerprintSetting()
@@ -91,9 +91,21 @@ func PlanRegistration(ref *model.FpReference, discs []*model.FpReference, opts R
 	if _, err := DataKey(); err != nil {
 		return RegistrationPlan{}, err
 	}
-	version, err := EnsureActiveMethod(CurrentDeps().Now().Unix())
+	// Planning activates nothing (an activation appends to the transparency
+	// log): with no active version, the plan names the version that
+	// NewRegistrationRun will activate from the current settings.
+	version, err := model.GetActiveFpMethodVersion()
 	if err != nil {
 		return RegistrationPlan{}, err
+	}
+	if version == nil {
+		versions, err := model.ListFpMethodVersions()
+		if err != nil {
+			return RegistrationPlan{}, err
+		}
+		if version, _, err = nextMethodVersion(CurrentMethodDefinition(nil), versions, CurrentDeps().Now().Unix()); err != nil {
+			return RegistrationPlan{}, err
+		}
 	}
 	def, err := LoadMethodDefinition(version)
 	if err != nil {

@@ -956,5 +956,13 @@
   "¥%.6f quota": "¥%.6f 额度",
   "＄%.6f quota": "＄%.6f 额度",
   "plugin scheduled failed: plugin=%s channel_id=%d key_index=%d category=%s": "插件定时任务失败：plugin=%s channel_id=%d key_index=%d category=%s",
-  "fingerprint passive observer recovered from a panic (%s)": "指纹被动观察者发生 panic，已恢复（%s）"
+  "fingerprint passive observer recovered from a panic (%s)": "指纹被动观察者发生 panic，已恢复（%s）",
+  "fingerprint key file %s is readable by other users": "指纹密钥文件 %s 可被其他用户读取",
+  "fingerprint log notice %s about %s": "指纹透明日志提醒 %s（对象 %s）",
+  "fingerprint log notice %s could not be sent: %s": "指纹透明日志提醒 %s 发送失败：%s",
+  "fingerprint log checkpoint signed: size=%d root=%s": "指纹透明日志检查点已签名：size=%d root=%s",
+  "fingerprint log genesis: the first checkpoint was not signed: %s": "指纹透明日志已创建，但第一个检查点未签名：%s",
+  "fingerprint log genesis: rows activated during genesis are not logged yet: %s": "指纹透明日志已创建，但创建期间启用的行尚未写入日志：%s",
+  "fingerprint method version %s is active but not logged yet: %s": "指纹方法版本 %s 已启用，但尚未写入透明日志：%s",
+  "fingerprint baseline %d is active but not logged yet: %s": "指纹基准 %d 已启用，但尚未写入透明日志：%s"
 }

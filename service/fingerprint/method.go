@@ -20,6 +20,7 @@ package fingerprint
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -38,6 +39,8 @@ import (
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+
+	"gorm.io/gorm"
 )
 
 // Layer names. They name the layers in method definitions, probe batches
@@ -1073,87 +1076,120 @@ func EnsureActiveMethod(now int64) (*model.FpMethodVersion, error) {
 // both win: the version name is unique, and the loser retries with the
 // next name (or returns the winner when it carried the same definition).
 func ActivateMethod(def MethodDefinition, now int64) (*model.FpMethodVersion, error) {
-	if err := def.Thresholds.Validate(); err != nil {
-		return nil, err
-	}
-	if def.Suite.TemplateVersion == "" || len(def.Tests) == 0 {
-		return nil, errors.New("fingerprint: a method definition needs a template version and its tests")
-	}
-	if err := def.checkBatchSizes(); err != nil {
-		return nil, err
-	}
-	if def.Suite.Passive != nil {
-		if err := def.Suite.Passive.Validate(); err != nil {
-			return nil, err
-		}
-	}
-	if audit := def.Suite.Audit; audit != nil {
-		if err := audit.Validate(); err != nil {
-			return nil, err
-		}
-		for _, l := range audit.layerModes() {
-			if name := auditModeTest(l.layer); def.Tests[name] != l.mode {
-				return nil, fmt.Errorf("fingerprint: test %s must state %q, the mode of audit.%s", name, l.mode, l.layer)
-			}
-		}
-		if err := audit.checkEvidenceBasis(); err != nil {
-			return nil, err
-		}
-	}
 	var lastErr error
 	for range methodActivationMaxAttempts {
 		versions, err := model.ListFpMethodVersions()
 		if err != nil {
 			return nil, err
 		}
-		next := 1
-		for i := range versions {
-			if versions[i].Status == model.FpMethodStatusActive {
-				def.Version = versions[i].Version
-				canonical, err := CanonicalJSON(def)
-				if err != nil {
-					return nil, err
-				}
-				if bytes.Equal(canonical, []byte(versions[i].Definition)) {
-					return &versions[i], nil
-				}
+		version, existing, err := nextMethodVersion(def, versions, now)
+		if err != nil || existing {
+			return version, err
+		}
+		// Once the transparency log exists, the version takes effect only
+		// together with its method entry, appended in the activation
+		// transaction.
+		lastErr = model.ActivateFpMethodVersionTx(version, func(tx *gorm.DB) (int64, error) {
+			state, err := model.GetFpLogState(tx)
+			if err != nil || state == nil {
+				return model.FpLogIndexNone, err
 			}
-			if digits, ok := strings.CutPrefix(versions[i].Version, methodVersionPrefix); ok {
-				if n, err := strconv.Atoi(digits); err == nil && n >= next {
-					next = n + 1
-				}
+			a, err := newMethodAppend(version, supersededMethodVersion(versions, version.Id))
+			if err != nil {
+				return 0, err
 			}
-		}
-
-		def.Version = methodVersionPrefix + strconv.Itoa(next)
-		canonical, err := CanonicalJSON(def)
-		if err != nil {
-			return nil, err
-		}
-		thresholds, err := CanonicalJSON(def.Thresholds)
-		if err != nil {
-			return nil, err
-		}
-		sum := sha256.Sum256(canonical)
-		version := &model.FpMethodVersion{
-			Version:     def.Version,
-			SuiteHash:   hex.EncodeToString(sum[:]),
-			Definition:  model.LongText(canonical),
-			Thresholds:  string(thresholds),
-			ActivatedAt: now,
-			CreatedAt:   now,
-			LogIndex:    model.FpLogIndexNone,
-		}
-		lastErr = model.ActivateFpMethodVersion(version)
+			entry, err := AppendLogEntryTx(tx, a)
+			return entry.Index, err
+		})
 		if lastErr == nil {
+			// A genesis that committed meanwhile did not see this version.
+			if _, err := ReconcileLog(context.Background()); err != nil {
+				common.SysError(common.LogText("fingerprint method version %s is active but not logged yet: %s", version.Version, err.Error()))
+			}
 			return version, nil
+		}
+		if model.IsFpLogRetryable(lastErr) {
+			continue
 		}
 		// A concurrent activation that took this name makes the insert fail
 		// on the unique index; anything else is a real error.
-		taken, err := model.GetFpMethodVersion(def.Version)
+		taken, err := model.GetFpMethodVersion(version.Version)
 		if err != nil || taken == nil {
 			return nil, lastErr
 		}
 	}
 	return nil, fmt.Errorf("fingerprint: could not activate a new method version: %w", lastErr)
+}
+
+// nextMethodVersion checks def and returns the version ActivateMethod would
+// store for it, given the stored versions: the active version itself
+// (existing) when def apart from its name equals it, otherwise a new,
+// unstored version "v<N+1>" activated at now, where N is the highest
+// version number so far.
+func nextMethodVersion(def MethodDefinition, versions []model.FpMethodVersion, now int64) (*model.FpMethodVersion, bool, error) {
+	if err := def.Thresholds.Validate(); err != nil {
+		return nil, false, err
+	}
+	if def.Suite.TemplateVersion == "" || len(def.Tests) == 0 {
+		return nil, false, errors.New("fingerprint: a method definition needs a template version and its tests")
+	}
+	if err := def.checkBatchSizes(); err != nil {
+		return nil, false, err
+	}
+	if def.Suite.Passive != nil {
+		if err := def.Suite.Passive.Validate(); err != nil {
+			return nil, false, err
+		}
+	}
+	if audit := def.Suite.Audit; audit != nil {
+		if err := audit.Validate(); err != nil {
+			return nil, false, err
+		}
+		for _, l := range audit.layerModes() {
+			if name := auditModeTest(l.layer); def.Tests[name] != l.mode {
+				return nil, false, fmt.Errorf("fingerprint: test %s must state %q, the mode of audit.%s", name, l.mode, l.layer)
+			}
+		}
+		if err := audit.checkEvidenceBasis(); err != nil {
+			return nil, false, err
+		}
+	}
+	next := 1
+	for i := range versions {
+		if versions[i].Status == model.FpMethodStatusActive {
+			def.Version = versions[i].Version
+			canonical, err := CanonicalJSON(def)
+			if err != nil {
+				return nil, false, err
+			}
+			if bytes.Equal(canonical, []byte(versions[i].Definition)) {
+				return &versions[i], true, nil
+			}
+		}
+		if digits, ok := strings.CutPrefix(versions[i].Version, methodVersionPrefix); ok {
+			if n, err := strconv.Atoi(digits); err == nil && n >= next {
+				next = n + 1
+			}
+		}
+	}
+	def.Version = methodVersionPrefix + strconv.Itoa(next)
+	canonical, err := CanonicalJSON(def)
+	if err != nil {
+		return nil, false, err
+	}
+	thresholds, err := CanonicalJSON(def.Thresholds)
+	if err != nil {
+		return nil, false, err
+	}
+	sum := sha256.Sum256(canonical)
+	return &model.FpMethodVersion{
+		Version:     def.Version,
+		SuiteHash:   hex.EncodeToString(sum[:]),
+		Definition:  model.LongText(canonical),
+		Thresholds:  string(thresholds),
+		Status:      model.FpMethodStatusActive,
+		ActivatedAt: now,
+		CreatedAt:   now,
+		LogIndex:    model.FpLogIndexNone,
+	}, false, nil
 }

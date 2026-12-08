@@ -226,19 +226,12 @@ type FpLogEntryFilter struct {
 // canonical JSON of the entries passes maxBytes (maxBytes <= 0 for no
 // limit), but always returns the first matching entry.
 func ListFpLogEntries(f FpLogEntryFilter, limit int, maxBytes int) ([]FpLogEntry, error) {
-	query := DB.Where("log_index >= ?", f.From)
-	if f.To > 0 {
-		query = query.Where("log_index < ?", f.To)
-	}
-	if f.Type != "" {
-		query = query.Where("type = ?", f.Type)
-	}
-	if f.Subject != "" {
-		query = query.Where("subject = ?", f.Subject)
-	}
-	if f.ModelKey != "" {
-		query = query.Where("model_key = ?", f.ModelKey)
-	}
+	return ListFpLogEntriesTx(DB, f, limit, maxBytes)
+}
+
+// ListFpLogEntriesTx is ListFpLogEntries with tx (DB or a transaction).
+func ListFpLogEntriesTx(tx *gorm.DB, f FpLogEntryFilter, limit int, maxBytes int) ([]FpLogEntry, error) {
+	query := f.where(tx)
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
@@ -257,6 +250,41 @@ func ListFpLogEntries(f FpLogEntryFilter, limit int, maxBytes int) ([]FpLogEntry
 		}
 	}
 	return entries, nil
+}
+
+// GetLatestFpLogEntry returns the matching entry with the largest log_index
+// whose created_at is at most maxCreatedAt (maxCreatedAt <= 0 for any
+// time), or (nil, nil) when none matches.
+func GetLatestFpLogEntry(tx *gorm.DB, f FpLogEntryFilter, maxCreatedAt int64) (*FpLogEntry, error) {
+	query := f.where(tx)
+	if maxCreatedAt > 0 {
+		query = query.Where("created_at <= ?", maxCreatedAt)
+	}
+	var entries []FpLogEntry
+	if err := query.Order("log_index DESC").Limit(1).Find(&entries).Error; err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	return &entries[0], nil
+}
+
+func (f FpLogEntryFilter) where(tx *gorm.DB) *gorm.DB {
+	query := tx.Where("log_index >= ?", f.From)
+	if f.To > 0 {
+		query = query.Where("log_index < ?", f.To)
+	}
+	if f.Type != "" {
+		query = query.Where("type = ?", f.Type)
+	}
+	if f.Subject != "" {
+		query = query.Where("subject = ?", f.Subject)
+	}
+	if f.ModelKey != "" {
+		query = query.Where("model_key = ?", f.ModelKey)
+	}
+	return query
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +331,12 @@ func GetFpCheckpoint(size int64) (*FpCheckpoint, error) {
 // ListFpCheckpoints returns the checkpoints of trees larger than afterSize,
 // smallest first, at most limit (limit <= 0 for every row).
 func ListFpCheckpoints(afterSize int64, limit int) ([]FpCheckpoint, error) {
-	query := DB.Where("tree_size > ?", afterSize).Order("tree_size")
+	return ListFpCheckpointsTx(DB, afterSize, limit)
+}
+
+// ListFpCheckpointsTx is ListFpCheckpoints with tx (DB or a transaction).
+func ListFpCheckpointsTx(tx *gorm.DB, afterSize int64, limit int) ([]FpCheckpoint, error) {
+	query := tx.Where("tree_size > ?", afterSize).Order("tree_size")
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
@@ -531,4 +564,120 @@ func IsFpLogRetryable(err error) bool {
 	}
 	text := err.Error()
 	return strings.Contains(text, "database is locked") || strings.Contains(text, "SQLITE_BUSY")
+}
+
+// ---------------------------------------------------------------------------
+// Rows the transparency log records
+// ---------------------------------------------------------------------------
+
+// LockFpMethodVersion returns the method version named version, locked until
+// tx ends, or (nil, nil) when there is none.
+func LockFpMethodVersion(tx *gorm.DB, version string) (*FpMethodVersion, error) {
+	var versions []FpMethodVersion
+	if err := lockForUpdate(tx).Where("version = ?", version).Limit(1).Find(&versions).Error; err != nil {
+		return nil, err
+	}
+	if len(versions) == 0 {
+		return nil, nil
+	}
+	return &versions[0], nil
+}
+
+// ListFpMethodVersionsTx returns every method version, oldest first (the
+// order of activation), locked until tx ends when locking is set.
+func ListFpMethodVersionsTx(tx *gorm.DB, locking bool) ([]FpMethodVersion, error) {
+	query := tx
+	if locking {
+		query = lockForUpdate(tx)
+	}
+	versions := []FpMethodVersion{}
+	err := query.Order("id").Find(&versions).Error
+	return versions, err
+}
+
+// ListActiveFpBaselinesTx returns the active baselines, oldest first, locked
+// until tx ends when locking is set.
+func ListActiveFpBaselinesTx(tx *gorm.DB, locking bool) ([]FpBaseline, error) {
+	query := tx
+	if locking {
+		query = lockForUpdate(tx)
+	}
+	baselines := []FpBaseline{}
+	err := query.Where("status = ?", FpBaselineStatusActive).Order("id").Find(&baselines).Error
+	return baselines, err
+}
+
+// LockFpBaseline returns the baseline locked until tx ends, or
+// gorm.ErrRecordNotFound.
+func LockFpBaseline(tx *gorm.DB, id int64) (*FpBaseline, error) {
+	var baseline FpBaseline
+	if err := lockForUpdate(tx).First(&baseline, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &baseline, nil
+}
+
+// GetLatestLoggedFpBaseline returns the logged baseline of the model and
+// source type with the largest log index, other than exceptID, or (nil,
+// nil): the baseline a newly activated one supersedes in the log.
+func GetLatestLoggedFpBaseline(tx *gorm.DB, modelKey, sourceType string, exceptID int64) (*FpBaseline, error) {
+	var baselines []FpBaseline
+	if err := tx.Select("id", "log_index").
+		Where("model_key = ? AND source_type = ? AND id <> ? AND log_index >= 0", modelKey, sourceType, exceptID).
+		Order("log_index DESC").Limit(1).Find(&baselines).Error; err != nil {
+		return nil, err
+	}
+	if len(baselines) == 0 {
+		return nil, nil
+	}
+	return &baselines[0], nil
+}
+
+// LockFpEvalResults returns the evaluation results of the baseline, oldest
+// first, locked until tx ends.
+func LockFpEvalResults(tx *gorm.DB, baselineID int64) ([]FpEvalResult, error) {
+	results := []FpEvalResult{}
+	err := lockForUpdate(tx).Where("baseline_id = ?", baselineID).Order("id").Find(&results).Error
+	return results, err
+}
+
+// GetFpProbeBatchesTx returns the batches among batchIDs by batch id,
+// without their content; missing ids are absent from the map.
+func GetFpProbeBatchesTx(tx *gorm.DB, batchIDs []string) (map[string]FpProbeBatch, error) {
+	batches := make(map[string]FpProbeBatch, len(batchIDs))
+	for start := 0; start < len(batchIDs); start += fpLogQueryChunk {
+		chunk := batchIDs[start:min(start+fpLogQueryChunk, len(batchIDs))]
+		var rows []FpProbeBatch
+		if err := tx.Omit("content").Where("batch_id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			batches[row.BatchId] = row
+		}
+	}
+	return batches, nil
+}
+
+// GetFpRunLogIndex returns the log index of run id, or
+// gorm.ErrRecordNotFound.
+func GetFpRunLogIndex(tx *gorm.DB, id int64) (int64, error) {
+	var run FpRun
+	if err := tx.Select("id", "log_index").First(&run, "id = ?", id).Error; err != nil {
+		return 0, err
+	}
+	return run.LogIndex, nil
+}
+
+// SetFpLogIndex writes the log index of the row id of the table of row
+// (&FpMethodVersion{}, &FpBaseline{}, &FpEvalResult{}, &FpRun{}, ...).
+func SetFpLogIndex(tx *gorm.DB, row any, id, index int64) error {
+	return tx.Model(row).Where("id = ?", id).Update("log_index", index).Error
+}
+
+// ListFpChannelNames returns the id, name and base URL of every channel:
+// what public admin text must not reveal.
+func ListFpChannelNames() ([]Channel, error) {
+	channels := []Channel{}
+	err := DB.Select("id", "name", "base_url").Find(&channels).Error
+	return channels, err
 }

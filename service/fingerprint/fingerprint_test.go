@@ -29,10 +29,15 @@ package fingerprint
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -44,6 +49,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -64,11 +70,14 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	sqlmysql "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/mod/sumdb/note"
+	"golang.org/x/mod/sumdb/tlog"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -6227,4 +6236,1470 @@ func TestAuditLayerModes(t *testing.T) {
 	assert.Equal(t, hardReport.Honest, flagReport.Honest, "the honest audits draw the same answers in both modes")
 	assert.Zero(t, flagReport.Honest.HardEvidence)
 	assert.Equal(t, hardReport, noAuditReport, "a method without an audit suite keeps L1 hard")
+}
+
+// ---------------------------------------------------------------------------
+// Transparency log
+// ---------------------------------------------------------------------------
+
+// logTestOrigin names the test logs, and logTestNow is where their clock
+// starts.
+const (
+	logTestOrigin = "log.example.test/fingerprint-log"
+	logTestNow    = int64(1_800_000_000)
+)
+
+// logTestKey is a log signing key derived from a fixed test-only seed.
+type logTestKey struct {
+	skey, vkey string
+}
+
+func newLogTestKey(t *testing.T, seed byte, origin string) logTestKey {
+	t.Helper()
+	skey, vkey, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{seed}, 32)), origin)
+	require.NoError(t, err)
+	return logTestKey{skey: skey, vkey: vkey}
+}
+
+// newAnchorTestKey is a PKCS#8 PEM ECDSA P-256 key whose scalar is the
+// test-only byte seed, 32 times.
+func newAnchorTestKey(t *testing.T, seed byte) string {
+	t.Helper()
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{seed}, 32))
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}
+
+// logTestFixture is the environment of a transparency log test: audits
+// enabled, test-only log and anchor keys in the environment, a clock the
+// test sets, and a recorder of the log's root notices.
+type logTestFixture struct {
+	key     logTestKey
+	anchor  string
+	now     atomic.Int64
+	mu      sync.Mutex
+	notices []string // kind/subject/code
+}
+
+// useTestLog installs a logTestFixture over the current dependencies, all
+// restored after the test. The test creates the log with InitLog.
+func useTestLog(t *testing.T) *logTestFixture {
+	t.Helper()
+	f := &logTestFixture{key: newLogTestKey(t, 1, logTestOrigin), anchor: newAnchorTestKey(t, 0x11)}
+	f.now.Store(logTestNow)
+	setFingerprintOptions(t, map[string]string{"enabled": "true"})
+	for _, name := range []string{EnvLogSigningKeyFile, EnvLogPreviousSigningKey, EnvLogPreviousSigningKeyFile, EnvAnchorKeyFile} {
+		t.Setenv(name, "")
+	}
+	t.Setenv(EnvLogSigningKey, f.key.skey)
+	t.Setenv(EnvAnchorKey, f.anchor)
+	previousDeps, previousNotice := configuredDeps.Load(), logRootNotice
+	var d Deps
+	if previousDeps != nil {
+		d = *previousDeps
+	}
+	d.Now = func() time.Time { return time.Unix(f.now.Load(), 0) }
+	Configure(d)
+	logRootNotice = func(kind, subject string, params map[string]any) (bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.notices = append(f.notices, fmt.Sprintf("%s/%s/%v", kind, subject, params["code"]))
+		return true, nil
+	}
+	t.Cleanup(func() {
+		configuredDeps.Store(previousDeps)
+		logRootNotice = previousNotice
+	})
+	return f
+}
+
+// takeNotices returns the notices recorded since the last call.
+func (f *logTestFixture) takeNotices() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	notices := f.notices
+	f.notices = nil
+	return notices
+}
+
+// setFingerprintOptions loads fingerprint options (names without the
+// prefix) as the option loader does; every fingerprint option is restored
+// after the test.
+func setFingerprintOptions(t *testing.T, values map[string]string) {
+	t.Helper()
+	prefix := operation_setting.FingerprintOptionKeyPrefix
+	saved := map[string]string{}
+	for key, value := range config.GlobalConfig.ExportAllConfigs() {
+		if strings.HasPrefix(key, prefix) {
+			saved[key] = value
+		}
+	}
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	update := map[string]string{}
+	for key, value := range values {
+		update[prefix+key] = value
+	}
+	require.NoError(t, config.GlobalConfig.LoadFromDB(update))
+}
+
+// serverLogCapture collects the server log lines (SysLog and SysError)
+// written during a test.
+type serverLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *serverLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *serverLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func captureServerLog(t *testing.T) *serverLogCapture {
+	t.Helper()
+	c := &serverLogCapture{}
+	common.LogWriterMu.Lock()
+	previous, previousError := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = c, c
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter, gin.DefaultErrorWriter = previous, previousError
+		common.LogWriterMu.Unlock()
+	})
+	return c
+}
+
+// requireLogConsistent checks the invariants of the stored log and returns
+// its entries: they sit at indexes 0..n-1 with their leaf hashes, and the
+// committed root equals both MerkleRoot of the canonical entries and the
+// tree hash of fp_log_hashes.
+func requireLogConsistent(t *testing.T) []model.FpLogEntry {
+	t.Helper()
+	entries, err := model.ListFpLogEntries(model.FpLogEntryFilter{}, 0, 0)
+	require.NoError(t, err)
+	leaves := make([][]byte, len(entries))
+	for i, e := range entries {
+		require.Equal(t, int64(i), e.LogIndex)
+		leaves[i] = []byte(e.CanonicalJSON)
+		leaf := LeafHash(leaves[i])
+		require.Equal(t, hex.EncodeToString(leaf[:]), e.LeafHash, "entry %d", i)
+	}
+	size, root, err := LogTreeHead()
+	require.NoError(t, err)
+	require.Equal(t, int64(len(entries)), size)
+	require.Equal(t, MerkleRoot(leaves), root)
+	stored, err := tlog.TreeHash(size, LogHashReader(model.DB))
+	require.NoError(t, err)
+	require.Equal(t, root, stored)
+	return entries
+}
+
+// logEntryBody decodes the body of a stored log entry.
+func logEntryBody[T any](t *testing.T, e model.FpLogEntry) T {
+	t.Helper()
+	var envelope struct {
+		Schema string `json:"schema"`
+		Body   T      `json:"body"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(string(e.CanonicalJSON), &envelope))
+	require.Equal(t, LogEntrySchemaV1, envelope.Schema)
+	return envelope.Body
+}
+
+// appendTestAnnotation appends an annotation of entry 0 with text.
+func appendTestAnnotation(t *testing.T, text string) AppendedEntry {
+	t.Helper()
+	entry, appended, err := AppendForSubject(context.Background(), nil, func(*gorm.DB) (LogAppend, error) {
+		return LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: text}, Subject: "entry:0"}, nil
+	}, nil)
+	require.NoError(t, err)
+	require.True(t, appended)
+	return entry
+}
+
+// TestTransparencyLogAppend checks the append path on every database: the
+// stored tree equals MerkleRoot of the canonical entries and every
+// inclusion and consistency proof checks out; entry times never go back;
+// malformed appends are refused; 8 concurrent appenders get exactly the
+// next 200 indexes; a unique subject is appended once; a lost
+// compare-and-set fails the transaction and is retried; and an append in a
+// transaction that read the log before another append committed lands
+// after it.
+func TestTransparencyLogAppend(t *testing.T) {
+	useTestDatabase(t)
+	f := useTestLog(t)
+	ctx := context.Background()
+
+	// Nothing is appended or proved before genesis.
+	_, _, err := AppendForSubject(ctx, nil, func(*gorm.DB) (LogAppend, error) {
+		return LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{}, Subject: "entry:0"}, nil
+	}, nil)
+	require.ErrorIs(t, err, ErrLogNotInitialized)
+	_, err = ProveInclusion(0, 1)
+	require.ErrorIs(t, err, ErrLogNotInitialized)
+	initialized, err := LogInitialized()
+	require.NoError(t, err)
+	assert.False(t, initialized)
+
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	initialized, err = LogInitialized()
+	require.NoError(t, err)
+	assert.True(t, initialized)
+
+	// Entry times never go back, even when the clock does.
+	var times []int64
+	for i, now := range []int64{logTestNow + 10, logTestNow + 5, logTestNow + 20, logTestNow + 20, logTestNow + 30, logTestNow + 31} {
+		f.now.Store(now)
+		entry := appendTestAnnotation(t, fmt.Sprintf("note %d", i))
+		assert.Equal(t, [2]int64{int64(i + 1), int64(i + 2)}, [2]int64{entry.Index, entry.TreeSize})
+		times = append(times, entry.Time)
+	}
+	assert.Equal(t, []int64{logTestNow + 10, logTestNow + 10, logTestNow + 20, logTestNow + 20, logTestNow + 30, logTestNow + 31}, times)
+	f.now.Store(logTestNow)
+
+	entries := requireLogConsistent(t)
+	n := int64(len(entries))
+	leaves := make([][]byte, n)
+	for i, e := range entries {
+		leaves[i] = []byte(e.CanonicalJSON)
+	}
+	for size := int64(1); size <= n; size++ {
+		root := MerkleRoot(leaves[:size])
+		for index := range size {
+			proof, err := ProveInclusion(index, size)
+			require.NoError(t, err)
+			require.NoError(t, tlog.CheckRecord(proof, size, root, index, LeafHash(leaves[index])), "entry %d in tree %d", index, size)
+		}
+		for old := int64(1); old <= size; old++ {
+			proof, err := ProveConsistency(old, size)
+			require.NoError(t, err)
+			require.NoError(t, tlog.CheckTree(proof, size, root, old, MerkleRoot(leaves[:old])), "tree %d in tree %d", old, size)
+		}
+	}
+	// The read functions serve the stored bytes and the same proofs.
+	inclusion, err := GetInclusionProof(2, n)
+	require.NoError(t, err)
+	proof, err := ProveInclusion(2, n)
+	require.NoError(t, err)
+	assert.Equal(t, entries[2].LeafHash, inclusion.LeafHash)
+	require.Len(t, inclusion.Hashes, len(proof))
+	for i, h := range proof {
+		assert.Equal(t, hex.EncodeToString(h[:]), inclusion.Hashes[i])
+	}
+	page, err := ListLogEntries(LogEntriesQuery{From: 1})
+	require.NoError(t, err)
+	assert.Equal(t, [2]int64{n, -1}, [2]int64{page.TreeSize, page.NextFrom})
+	require.Len(t, page.Entries, int(n-1))
+	assert.Equal(t, string(entries[1].CanonicalJSON), page.Entries[0].CanonicalJSON)
+	last, err := GetLogEntry(n - 1)
+	require.NoError(t, err)
+	assert.Equal(t, LogEntryView{Index: n - 1, Type: string(LogEntryAnnotation), LeafHash: entries[n-1].LeafHash,
+		CanonicalJSON: string(entries[n-1].CanonicalJSON), CreatedAt: logTestNow + 31}, last)
+	for _, c := range []struct {
+		name string
+		call func() error
+		key  string
+	}{
+		{"index at the tree size", func() error { _, err := ProveInclusion(n, n); return err }, "Log index {{index}} is out of range"},
+		{"negative index", func() error { _, err := ProveInclusion(-1, n); return err }, "Log index {{index}} is out of range"},
+		{"tree beyond the log", func() error { _, err := ProveInclusion(0, n+1); return err }, "Tree size {{size}} is out of range"},
+		{"empty old tree", func() error { _, err := ProveConsistency(0, n); return err }, "Tree size {{size}} is out of range"},
+		{"old tree larger", func() error { _, err := ProveConsistency(n, n-1); return err }, "Tree size {{size}} is out of range"},
+		{"entry beyond the log", func() error { _, err := GetLogEntry(n); return err }, "Log index {{index}} is out of range"},
+		{"page beyond the log", func() error { _, err := ListLogEntries(LogEntriesQuery{To: n + 1}); return err }, "Log index {{index}} is out of range"},
+	} {
+		key, _ := fpMessageKey(t, c.call())
+		assert.Equal(t, c.key, key, c.name)
+	}
+
+	// Malformed appends are refused before anything is written.
+	long := strings.Repeat("x", logIndexColumnMaxBytes+1)
+	for name, a := range map[string]LogAppend{
+		"reserved type":           {Type: LogEntryExternalSubmission, Body: ExternalSubmissionBody{}, Subject: "x"},
+		"reserved sentinel type":  {Type: LogEntrySentinelReveal, Body: AnnotationBody{}, Subject: "x"},
+		"unknown type":            {Type: "bogus", Body: AnnotationBody{}, Subject: "x"},
+		"no body":                 {Type: LogEntryAnnotation, Subject: "x"},
+		"nil body":                {Type: LogEntryAnnotation, Body: (*AnnotationBody)(nil), Subject: "x"},
+		"no subject":              {Type: LogEntryAnnotation, Body: AnnotationBody{}},
+		"subject over 128 bytes":  {Type: LogEntryAnnotation, Body: AnnotationBody{}, Subject: long},
+		"model key over 128":      {Type: LogEntryAnnotation, Body: AnnotationBody{}, Subject: "x", ModelKey: long},
+		"NUL in the subject":      {Type: LogEntryAnnotation, Body: AnnotationBody{}, Subject: "a\x00b"},
+		"model key not UTF-8":     {Type: LogEntryAnnotation, Body: AnnotationBody{}, Subject: "x", ModelKey: "\xff"},
+		"body that is not finite": {Type: LogEntryEval, Body: EvalBody{CILo: math.Inf(1)}, Subject: "x"},
+	} {
+		err := model.DB.Transaction(func(tx *gorm.DB) error {
+			_, err := AppendLogEntryTx(tx, a)
+			return err
+		})
+		assert.Error(t, err, name)
+	}
+	size, _, err := LogTreeHead()
+	require.NoError(t, err)
+	require.Equal(t, n, size, "a refused append writes nothing")
+
+	// 8 concurrent appenders × 25 appends get exactly the next 200 indexes.
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		indexes = map[int64]int{}
+		failed  []error
+	)
+	for w := range 8 {
+		wg.Go(func() {
+			for i := range 25 {
+				entry, _, err := AppendForSubject(ctx, nil, func(*gorm.DB) (LogAppend, error) {
+					return LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: fmt.Sprintf("w%d-%d", w, i)}, ModelKey: "model-a", Subject: "entry:0"}, nil
+				}, nil)
+				mu.Lock()
+				if err != nil {
+					failed = append(failed, err)
+				} else {
+					indexes[entry.Index]++
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	require.Empty(t, failed)
+	want := map[int64]int{}
+	for i := range int64(200) {
+		want[n+i] = 1
+	}
+	assert.Equal(t, want, indexes)
+	requireLogConsistent(t)
+
+	// One unique subject: exactly one of 8 concurrent appends lands.
+	var landed, refused atomic.Int32
+	failed = nil
+	for range 8 {
+		wg.Go(func() {
+			_, _, err := AppendForSubject(ctx, nil, func(*gorm.DB) (LogAppend, error) {
+				return LogAppend{Type: LogEntryAnchor, Body: AnchorBody{CheckpointSize: 1, OTS: []OTSAnchorRef{}}, Subject: "checkpoint:1", UniqueSubject: true}, nil
+			}, nil)
+			switch {
+			case err == nil:
+				landed.Add(1)
+			case errors.Is(err, ErrLogSubjectExists):
+				refused.Add(1)
+			default:
+				mu.Lock()
+				failed = append(failed, err)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	require.Empty(t, failed)
+	assert.Equal(t, [2]int32{1, 7}, [2]int32{landed.Load(), refused.Load()})
+	unique, err := model.ListFpLogEntries(model.FpLogEntryFilter{Subject: "checkpoint:1"}, 0, 0)
+	require.NoError(t, err)
+	assert.Len(t, unique, 1)
+
+	// A compare-and-set that finds the tree moved underneath fails the
+	// transaction with ErrFpLogConflict, which rolls the move back too; the
+	// whole transaction is retried.
+	var moveTree atomic.Bool
+	const callback = "fp_test_move_log_tree"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(db *gorm.DB) {
+		if db.Statement.Table != "fp_log_state" || !moveTree.CompareAndSwap(true, false) {
+			return
+		}
+		_ = db.AddError(db.Session(&gorm.Session{NewDB: true}).Model(&model.FpLogState{}).Where("id = ?", model.FpLogStateID).
+			UpdateColumn("tree_size", gorm.Expr("tree_size + ?", 1000)).Error)
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+	before, _, err := LogTreeHead()
+	require.NoError(t, err)
+	moveTree.Store(true)
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := AppendLogEntryTx(tx, LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: "lost"}, Subject: "entry:0"})
+		return err
+	})
+	require.ErrorIs(t, err, model.ErrFpLogConflict)
+	assert.True(t, model.IsFpLogRetryable(err))
+	size, _, err = LogTreeHead()
+	require.NoError(t, err)
+	assert.Equal(t, before, size)
+	moveTree.Store(true)
+	attempts := 0
+	entry, appended, err := AppendForSubject(ctx, nil, func(*gorm.DB) (LogAppend, error) {
+		attempts++
+		return LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: "retried"}, Subject: "entry:0"}, nil
+	}, nil)
+	require.NoError(t, err)
+	assert.True(t, appended)
+	assert.Equal(t, [2]int64{2, before}, [2]int64{int64(attempts), entry.Index})
+
+	// An append in a transaction that read the log first sees the appends
+	// committed since (MySQL repeatable read). SQLite has one connection, so
+	// nothing can commit in between there.
+	serverDB := !common.UsingMainDatabase(common.DatabaseTypeSQLite)
+	var read, other, own int64
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		state, err := model.GetFpLogState(tx)
+		if err != nil {
+			return err
+		}
+		read = state.TreeSize
+		if _, err := model.ReadFpLogHashes(tx, []int64{0, 1, 2}, false); err != nil {
+			return err
+		}
+		if serverDB {
+			e, _, err := AppendForSubject(ctx, nil, func(*gorm.DB) (LogAppend, error) {
+				return LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: "meanwhile"}, Subject: "entry:0"}, nil
+			}, nil)
+			if err != nil {
+				return err
+			}
+			other = e.Index
+		}
+		e, err := AppendLogEntryTx(tx, LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: "after a read"}, Subject: "entry:0"})
+		own = e.Index
+		return err
+	})
+	require.NoError(t, err)
+	if serverDB {
+		assert.Equal(t, [2]int64{read, read + 1}, [2]int64{other, own})
+	} else {
+		assert.Equal(t, read, own)
+	}
+	requireLogConsistent(t)
+}
+
+// testBaselineData is the data of an official OpenAI baseline of modelKey
+// as a JSON object, for the caller to extend.
+func testBaselineData(t *testing.T, modelKey string) map[string]any {
+	t.Helper()
+	text, err := common.Marshal(BaselineData{
+		ModelKey: modelKey, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Protocol: ProtocolOpenAIChat,
+		Profile: DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, false),
+		L1:      &BaselineL1{Method: "count_endpoint", Family: VendorOpenAI, Vector: judge.L1Vector{"tok_a": 5, "tok_b": 9}},
+		KBF:     &BaselineKBF{BatchIDs: []string{"kbf-1"}, Items: 60, ItemsPerRequest: 1, KSelf: 1, NSelf: 60, P0: 0.08, R0: 0.03},
+		FC:      &BaselineFC{BatchIDs: []string{"fc-1"}, Questions: 16, Counts: map[string][]int{"q1": {3, 1}}},
+	})
+	require.NoError(t, err)
+	data := map[string]any{}
+	require.NoError(t, common.Unmarshal(text, &data))
+	return data
+}
+
+// testJSON is the JSON text of v.
+func testJSON(t *testing.T, v any) string {
+	t.Helper()
+	text, err := common.Marshal(v)
+	require.NoError(t, err)
+	return string(text)
+}
+
+// TestLogEntryBuilders checks what each entry says: the canonical bytes of
+// every type, the refusal of non-finite and oversized entries, the method
+// entry (registration planning activates nothing; the run activates and
+// logs the version), the audit entry of a run (its refusals, a stopped run,
+// the filled fields and roles, the channel label), the baseline revision a
+// run cites, and the order-independent digest of its probe results.
+func TestLogEntryBuilders(t *testing.T) {
+	f := newRegistrationFixture(t)
+	lf := useTestLog(t)
+	ctx := context.Background()
+	discs := []*model.FpReference{f.disc}
+
+	// Planning activates nothing: with no active version the plan names the
+	// version the run will activate, and the run activates and logs it.
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.FpMethodVersion{}).Error)
+	_, err := InitLog(ctx)
+	require.NoError(t, err)
+	plan, err := PlanRegistration(f.target, discs, f.options, &f.settings)
+	require.NoError(t, err)
+	assert.Equal(t, "v1", plan.MethodVersion)
+	versions, err := model.ListFpMethodVersions()
+	require.NoError(t, err)
+	assert.Empty(t, versions, "planning activates no method version")
+	_, err = NewRegistrationRun(f.target, plan)
+	require.NoError(t, err)
+	v1, err := model.GetActiveFpMethodVersion()
+	require.NoError(t, err)
+	require.Equal(t, "v1", v1.Version)
+	assert.Equal(t, int64(1), v1.LogIndex)
+	entries := requireLogConsistent(t)
+	require.Len(t, entries, 2)
+	assert.Equal(t, [2]string{string(LogEntryMethod), "method:v1"}, [2]string{entries[1].Type, entries[1].Subject})
+	method := logEntryBody[MethodBody](t, entries[1])
+	sum := sha256.Sum256(method.Definition)
+	assert.Equal(t, MethodBody{Version: "v1", SuiteHash: hex.EncodeToString(sum[:]), Definition: []byte(v1.Definition), ActivatedAt: logTestNow}, method)
+	assert.Equal(t, v1.SuiteHash, method.SuiteHash)
+
+	// A plan made under another version is refused; the new version's entry
+	// names the version it supersedes.
+	s := operation_setting.GetFingerprintSetting()
+	changed := *s
+	changed.KBFBatchSize++
+	v2, err := ActivateMethod(CurrentMethodDefinition(&changed), logTestNow)
+	require.NoError(t, err)
+	_, err = NewRegistrationRun(f.target, plan)
+	key, _ := fpMessageKey(t, err)
+	assert.Equal(t, "The estimate has changed, please review it again", key)
+	entries = requireLogConsistent(t)
+	require.Len(t, entries, 3)
+	assert.Equal(t, v2.LogIndex, entries[2].LogIndex)
+	assert.Equal(t, "v1", logEntryBody[MethodBody](t, entries[2]).SupersedesVersion)
+
+	// Every type's canonical bytes, as appended.
+	cases := []struct {
+		typ  LogEntryType
+		body any
+		want string
+	}{
+		{LogEntryKeys, LogKeysBody{Origin: logTestOrigin, LogVerifierKeys: []string{logTestOrigin + "+01234567+AQID"},
+			AnchorKeys: []AnchorKey{{Algorithm: AnchorKeyAlgorithm, PublicKeyDER: "MFkw", KeyID: "ab12"}}, Change: LogKeysGenesis,
+			LabelScheme: LogLabelScheme, LabelKeyCommitment: "cd34", Rekor: &RekorTarget{URL: "https://rekor.example.test", LogID: "ef56"},
+			OTSCalendars: []string{"https://ots.example.test"}},
+			`{"body":{"anchor_keys":[{"algorithm":"ecdsa-p256-sha256","key_id":"ab12","public_key_der":"MFkw"}],"change":"genesis","label_key_commitment":"cd34","label_scheme":"hmac-sha256/v1:fp-channel-label/v1:8hex","log_verifier_keys":["log.example.test/fingerprint-log+01234567+AQID"],"origin":"log.example.test/fingerprint-log","ots_calendars":["https://ots.example.test"],"rekor":{"log_id":"ef56","url":"https://rekor.example.test"}},"schema":"fp-log/v1","time":1800000000,"type":"keys"}`},
+		{LogEntryKeys, LogKeysBody{Origin: logTestOrigin, LogVerifierKeys: []string{"a", "b"}, AnchorKeys: []AnchorKey{},
+			Change: LogKeysAddLogKey, Reason: LogKeyReasonScheduled},
+			`{"body":{"anchor_keys":[],"change":"add_log_key","log_verifier_keys":["a","b"],"origin":"log.example.test/fingerprint-log","reason":"scheduled"},"schema":"fp-log/v1","time":1800000000,"type":"keys"}`},
+		{LogEntryMethod, MethodBody{Version: "v2", SuiteHash: "aa", Definition: []byte(`{"version":"v2"}`), ActivatedAt: logTestNow, SupersedesVersion: "v1"},
+			`{"body":{"activated_at":1800000000,"definition":{"version":"v2"},"suite_hash":"aa","supersedes_version":"v1","version":"v2"},"schema":"fp-log/v1","time":1800000000,"type":"method"}`},
+		{LogEntryBaseline, BaselineBody{BaselineID: 7, Model: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI,
+			Protocol: string(ProtocolOpenAIChat), MethodVersion: "v2", MethodLogIndex: 1, CapturedAt: logTestNow, Profile: []byte(`{"audit":{}}`),
+			DataSHA256: "bb", L1: map[string]int{"tok_b": 9, "tok_a": 5},
+			KBF:                &BaselineKBFPublic{P0: 0.05, KSelf: 1, NSelf: 60, R0: 0.02, ItemsPerRequest: 1, BatchSize: 60},
+			FC:                 &BaselineFCPublic{Questions: 16, Batches: []string{"fc-1"}, EmptyRule: "invalid"},
+			Calibration:        CalibrationPublic{HonestRuns: 200, HonestFPR: 0.005, HonestFPRUpper95: 0.0236, PassRate: 0.9, Activatable: true, Distinguish: map[string]float64{"model-b": 1}},
+			SupersedesLogIndex: -1, Revision: "fc_empty_invalid_v1"},
+			`{"body":{"baseline_id":7,"calibration":{"activatable":true,"distinguish":{"model-b":1},"honest_fpr":0.005,"honest_fpr_upper95":0.0236,"honest_runs":200,"pass_rate":0.9},"captured_at":1800000000,"data_sha256":"bb","fc":{"batches":["fc-1"],"empty_rule":"invalid","questions":16},"kbf":{"batch_size":60,"items_per_request":1,"k_self":1,"n_self":60,"p0":0.05,"r0":0.02},"l1":{"tok_a":5,"tok_b":9},"method_log_index":1,"method_version":"v2","model":"model-a","profile":{"audit":{}},"protocol":"openai_chat","revision":"fc_empty_invalid_v1","source_type":"official","supersedes_log_index":-1,"vendor":"openai"},"schema":"fp-log/v1","time":1800000000,"type":"baseline"}`},
+		{LogEntryBatchCommit, BatchCommitBody{BatchID: "kbf-1", Layer: LayerKBF, Model: "model-a", BaselineID: 7, BaselineLogIndex: 2,
+			MethodVersion: "v2", ItemCount: 60, MerkleRoot: "cc", Leaf: "jcs item", Tree: "rfc6962", MaxUses: 20, MaxDays: 30, RevealDelayDays: 7},
+			`{"body":{"baseline_id":7,"baseline_log_index":2,"batch_id":"kbf-1","item_count":60,"layer":"kbf","leaf":"jcs item","max_days":30,"max_uses":20,"merkle_root":"cc","method_version":"v2","model":"model-a","reveal_delay_days":7,"tree":"rfc6962"},"schema":"fp-log/v1","time":1800000000,"type":"batch_commit"}`},
+		{LogEntryBatchReveal, BatchRevealBody{BatchID: "fc-1", CommitLogIndex: 3, MerkleRoot: "cc", ActivatedAt: logTestNow, RetiredAt: logTestNow + 86400,
+			Uses: 20, Content: []byte(`{"items":[]}`), Reference: []byte(`{"q1":[3,1]}`)},
+			`{"body":{"activated_at":1800000000,"batch_id":"fc-1","commit_log_index":3,"content":{"items":[]},"merkle_root":"cc","reference":{"q1":[3,1]},"retired_at":1800086400,"uses":20},"schema":"fp-log/v1","time":1800000000,"type":"batch_reveal"}`},
+		{LogEntryAudit, AuditBody{RunID: 9, Kind: model.FpRunKindChannel, Path: model.FpPathChannel, TriggerKind: "admin", Model: "model-a",
+			RunnerID: "local", NetworkPolicy: model.FpNetworkPolicyPublic, ChannelLabel: "1a2b3c4d", MethodVersion: "v2", MethodLogIndex: 1,
+			BaselineLogIndex: 2, BaselineSource: SourceTypeOfficial, Batches: []AuditBatchRef{{BatchID: "kbf-1", Layer: LayerKBF, CommitLogIndex: 3}},
+			ConfirmOfLogIndex: -1, Seed: "00000000000000ff", PlanHash: "dd", WindowStart: logTestNow, WindowEnd: logTestNow + 3600,
+			StartedAt: logTestNow + 60, FinishedAt: logTestNow + 3000, ProbesSent: 40, Result: judge.ResultReject, DecisionReason: "p_audit_below_alpha",
+			PAudit: new(0.0004), Layers: []AuditLayer{
+				{Layer: LayerKBF, Role: AuditModeScored, P: new(0.0002), Valid: true, N: 30, Detail: []byte(`{"n":30}`)},
+				{Layer: LayerL1, Role: AuditModeFlagOnly, Valid: true, N: 4, Detail: []byte(`{"outcome":"consistent"}`)}},
+			HardEvidence: []string{}, PurityFlags: []PurityFlag{{Flag: "cache_absent"}, {Flag: "usage_missing", Value: 0.6}},
+			Mix: &MixPublic{EpsMin: new(0.1), EpsMax: new(0.5), Lo: 0.05, Hi: 0.6}, Attribution: new("model-b"),
+			Results: ResultsDigest{Count: 2, Root: "ee", Scheme: ResultsDigestSchemeV1}},
+			`{"body":{"attribution":"model-b","baseline_log_index":2,"baseline_source":"official","batches":[{"batch_id":"kbf-1","commit_log_index":3,"layer":"kbf"}],"channel_label":"1a2b3c4d","confirm_of_log_index":-1,"decision_reason":"p_audit_below_alpha","finished_at":1800003000,"hard_evidence":[],"kind":"channel","layers":[{"detail":{"n":30},"layer":"kbf","n":30,"p":0.0002,"role":"scored","valid":true},{"detail":{"outcome":"consistent"},"layer":"l1","n":4,"p":null,"role":"flag_only","valid":true}],"method_log_index":1,"method_version":"v2","mix":{"eps_max":0.5,"eps_min":0.1,"hi":0.6,"lo":0.05},"model":"model-a","network_policy":"public","p_audit":0.0004,"path":"channel","plan_hash":"dd","probes_sent":40,"purity_flags":[{"flag":"cache_absent","value":null},{"flag":"usage_missing","value":0.6}],"result":"REJECT","results":{"count":2,"root":"ee","scheme":"fp-probe-result/v1: jcs leaves sorted by (layer, source, round, request_idx, sample_idx, probe_id, leaf bytes); rfc6962"},"run_id":9,"runner_id":"local","seed":"00000000000000ff","started_at":1800000060,"trigger_kind":"admin","window_end":1800003600,"window_start":1800000000},"schema":"fp-log/v1","time":1800000000,"type":"audit"}`},
+		{LogEntryStateChange, StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: "healthy", To: "suspect", Reason: "audit_reject",
+			PurityFlags: []string{"cache_absent"}, At: logTestNow, AuditLogIndexes: []int64{4}, BaselineLogIndex: 2},
+			`{"body":{"at":1800000000,"audit_log_indexes":[4],"baseline_log_index":2,"from":"healthy","model":"model-a","path":"e2e","purity_flags":["cache_absent"],"reason":"audit_reject","to":"suspect"},"schema":"fp-log/v1","time":1800000000,"type":"state_change"}`},
+		{LogEntryIncident, IncidentBody{IncidentID: 3, Model: "model-a", Event: "action", At: logTestNow, TriggerLogIndexes: []int64{4},
+			Action: "channel_diagnosis", ChannelLabel: "1a2b3c4d", AuditLogIndex: 5, Result: judge.ResultReject, Note: "Diagnosed"},
+			`{"body":{"action":"channel_diagnosis","at":1800000000,"audit_log_index":5,"channel_label":"1a2b3c4d","event":"action","incident_id":3,"model":"model-a","note":"Diagnosed","result":"REJECT","trigger_log_indexes":[4]},"schema":"fp-log/v1","time":1800000000,"type":"incident"}`},
+		{LogEntryDrift, DriftBody{Model: "model-a", SourceType: SourceTypeOfficial, BaselineLogIndex: 2, MethodVersion: "v2", MethodLogIndex: 1,
+			RunID: 11, CheckedAt: logTestNow, Layers: []AuditLayer{{Layer: LayerKBF, Role: AuditModeScored, P: new(0.4), Valid: true, N: 30, Detail: []byte(`{}`)}},
+			PDrift: new(0.4), Decision: "pass", KBF: &DriftKBF{P0Registered: 0.05, K: 2, N: 30, P0Remeasured: 0.06}},
+			`{"body":{"baseline_log_index":2,"checked_at":1800000000,"decision":"pass","kbf":{"k":2,"n":30,"p0_registered":0.05,"p0_remeasured":0.06},"layers":[{"detail":{},"layer":"kbf","n":30,"p":0.4,"role":"scored","valid":true}],"method_log_index":1,"method_version":"v2","model":"model-a","p_drift":0.4,"run_id":11,"source_type":"official"},"schema":"fp-log/v1","time":1800000000,"type":"drift"}`},
+		{LogEntryEval, EvalBody{EvalID: 5, Model: "model-a", MethodVersion: "v2", MethodLogIndex: 1, BaselineLogIndex: 2,
+			Source: EvalSourceE2EEvaluation, Environment: EvalEnvironmentLab, Scenario: "honest/l1", Criterion: "result:REJECT", N: 50,
+			CIHi: 0.0582, PValues: []float64{0.2, 0.7}, Aborted: 1, DataSHA256: "ff",
+			Bundle: &EvalBundleRef{SourceOrigin: "lab.example.test/fingerprint-log", SourceVKey: "lab+1+AQ", SourceCheckpointSize: 40,
+				SourceCheckpointRoot: "11", SourceMethodVersion: "v3", SourceMethodLogIndex: 2, SourceBaselineLogIndexes: []int64{3}}},
+			`{"body":{"aborted":1,"baseline_log_index":2,"bundle":{"source_baseline_log_indexes":[3],"source_checkpoint_root":"11","source_checkpoint_size":40,"source_method_log_index":2,"source_method_version":"v3","source_origin":"lab.example.test/fingerprint-log","source_vkey":"lab+1+AQ"},"ci_hi":0.0582,"ci_lo":0,"criterion":"result:REJECT","data_sha256":"ff","detections":0,"environment":"lab","eval_id":5,"method_log_index":1,"method_version":"v2","model":"model-a","n":50,"p_values":[0.2,0.7],"scenario":"honest/l1","source":"e2e_evaluation"},"schema":"fp-log/v1","time":1800000000,"type":"eval"}`},
+		{LogEntryAnchor, AnchorBody{CheckpointSize: 12, CheckpointSHA256: "22",
+			Rekor: &RekorAnchorRef{URL: "https://rekor.example.test", UUID: "33", LogIndex: 44, IntegratedTime: logTestNow},
+			OTS:   []OTSAnchorRef{{Calendar: "https://ots.example.test", SubmittedAt: logTestNow}}},
+			`{"body":{"checkpoint_sha256":"22","checkpoint_size":12,"ots":[{"calendar":"https://ots.example.test","submitted_at":1800000000}],"rekor":{"integrated_time":1800000000,"log_index":44,"url":"https://rekor.example.test","uuid":"33"}},"schema":"fp-log/v1","time":1800000000,"type":"anchor"}`},
+		{LogEntryAnnotation, AnnotationBody{TargetLogIndex: 4, Note: "Re-checked <model-a> & \"quoted\"\nsecond line", At: logTestNow},
+			`{"body":{"at":1800000000,"note":"Re-checked <model-a> & \"quoted\"\nsecond line","target_log_index":4},"schema":"fp-log/v1","time":1800000000,"type":"annotation"}`},
+	}
+	var commitIndex int64
+	for _, c := range cases {
+		var entry AppendedEntry
+		err := model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			entry, err = AppendLogEntryTx(tx, LogAppend{Type: c.typ, Body: c.body, Subject: "golden"})
+			return err
+		})
+		require.NoError(t, err, c.typ)
+		if c.typ == LogEntryBatchCommit {
+			commitIndex = entry.Index
+		}
+		stored, err := model.GetFpLogEntry(entry.Index)
+		require.NoError(t, err)
+		assert.Equal(t, c.want, string(stored.CanonicalJSON), c.typ)
+	}
+
+	// Non-finite numbers and entries over 1 MiB are refused.
+	size, _, err := LogTreeHead()
+	require.NoError(t, err)
+	for _, c := range []struct {
+		name string
+		a    LogAppend
+		want error
+	}{
+		{"NaN", LogAppend{Type: LogEntryEval, Body: EvalBody{PValues: []float64{math.NaN()}}, Subject: "x"}, nil},
+		{"over 1 MiB", LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: strings.Repeat("a", MaxLogEntryBytes)}, Subject: "x"}, ErrLogEntryTooLarge},
+	} {
+		err := model.DB.Transaction(func(tx *gorm.DB) error {
+			_, err := AppendLogEntryTx(tx, c.a)
+			return err
+		})
+		require.Error(t, err, c.name)
+		if c.want != nil {
+			assert.ErrorIs(t, err, c.want, c.name)
+		}
+	}
+	after, _, err := LogTreeHead()
+	require.NoError(t, err)
+	assert.Equal(t, size, after)
+	requireLogConsistent(t)
+
+	// The audit entry of a run cites the logged method, the baseline entry
+	// made at activation and the batch commits.
+	baseline := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: v2.Version, CapturedAt: logTestNow,
+		Status: model.FpBaselineStatusBuilding, Data: model.LongText(testJSON(t, testBaselineData(t, "model-a"))), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, baseline))
+	require.NoError(t, model.ActivateFpBaselineTx(baseline.Id, map[string]any{}, logActivatedBaselineTx))
+	baseline, err = model.GetFpBaseline(baseline.Id)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, baseline.LogIndex, int64(0), "an activation after genesis logs the baseline")
+	for _, b := range []model.FpProbeBatch{
+		{BatchId: "kbf-1", Layer: LayerKBF, ModelKey: "model-a", Status: model.FpBatchStatusActive, CommitLogIndex: commitIndex},
+		{BatchId: "fc-1", Layer: LayerFC, ModelKey: "model-a", Status: model.FpBatchStatusRetired, CommitLogIndex: commitIndex},
+		{BatchId: "disguise-1", Layer: LayerDisguise, Status: model.FpBatchStatusActive},
+		{BatchId: "kbf-draft", Layer: LayerKBF, ModelKey: "model-a", Status: model.FpBatchStatusDraft},
+		{BatchId: "kbf-revealed", Layer: LayerKBF, ModelKey: "model-a", Status: model.FpBatchStatusRevealed, CommitLogIndex: commitIndex},
+	} {
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, &b))
+	}
+	batchRefs := []AuditBatchRef{{BatchID: "kbf-1", Layer: LayerKBF, CommitLogIndex: commitIndex}, {BatchID: "fc-1", Layer: LayerFC, CommitLogIndex: commitIndex}}
+	refs, err := AuditLogRefs(v2.Version, baseline.Id, []string{"kbf-1", "fc-1", "disguise-1"})
+	require.NoError(t, err)
+	assert.Equal(t, AuditRefs{MethodLogIndex: v2.LogIndex, BaselineLogIndex: baseline.LogIndex, BaselineSource: SourceTypeOfficial,
+		Batches: batchRefs, ConfirmOfLogIndex: model.FpLogIndexNone}, refs)
+	for name, args := range map[string]struct {
+		version  string
+		baseline int64
+		batches  []string
+	}{
+		"method not logged":      {"v9", baseline.Id, nil},
+		"baseline not logged":    {v2.Version, baseline.Id + 100, nil},
+		"batch not committed":    {v2.Version, baseline.Id, []string{"kbf-draft"}},
+		"batch already revealed": {v2.Version, baseline.Id, []string{"kbf-revealed"}},
+		"no such batch":          {v2.Version, baseline.Id, []string{"kbf-missing"}},
+	} {
+		_, err := AuditLogRefs(args.version, args.baseline, args.batches)
+		assert.ErrorIs(t, err, ErrAuditNotLoggable, name)
+	}
+
+	run := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a", RunnerId: "local", MethodVersion: v2.Version,
+		BaselineId: baseline.Id, BatchIds: `["kbf-1","fc-1","disguise-1"]`, StartedAt: logTestNow + 60, FinishedAt: logTestNow + 3000,
+		Status: model.FpRunStatusSucceeded, Result: judge.ResultReject, PAudit: 0.0004, ValidLayers: 2, DecisionReason: "p_audit_below_alpha",
+		NetworkPolicy: model.FpNetworkPolicyPublic, ScheduledAt: logTestNow + 30, WindowEnd: logTestNow + 3600, Seed: "00000000000000ff",
+		PlanHash: strings.Repeat("ab", 32), TriggerKind: "schedule", ProbesSent: 40, LogIndex: model.FpLogIndexNone,
+		PurityFlags: `[{"name":"usage_missing","value":0.6},{"name":"cache_absent","value":null}]`,
+		MixEstimate: `{"eps":0.4,"lo":0.2,"hi":0.6,"g1_source":"attributed"}`, Attribution: `{"top":"model-b","ok":true}`}
+	require.NoError(t, model.CreateFpRun(run))
+	record := AuditRecord{Version: AuditRecordVersionV1, Seed: run.Seed, PlanHash: run.PlanHash, WindowStart: logTestNow + 30,
+		WindowEnd: logTestNow + 3600, ClientProfile: "admin-only-profile",
+		Modes:    AuditModes{L1: AuditModeFlagOnly, Lineup: AuditModeAdvisory, L0: AuditModeHard},
+		KBF:      &AuditKBF{BatchID: "kbf-1", Result: judge.KBFResult{N: 30, K: 9, P: 0.0002}},
+		FC:       &AuditFC{BatchID: "fc-1", Result: judge.FCResult{P: 0.03, Questions: 16}},
+		Lineup:   &AuditLineup{BatchID: "lineup-1", Evidence: AuditModeAdvisory, Result: judge.LineupResult{Invalid: 3, P: 1, Inconclusive: true}},
+		L1:       &AuditL1{Mode: AuditModeFlagOnly, Result: judge.L1Result{Outcome: judge.L1Mismatch, Compared: 4}},
+		L0:       &AuditL0{Verdict: string(probe.L0Verified), Mode: AuditModeHard},
+		Decision: judge.Decision{Result: judge.ResultReject, HardEvidence: []string{judge.HardL1Mismatch, judge.HardL0Failed}}}
+	rows := []model.FpProbeResult{
+		{Layer: LayerKBF, Source: sourceAudited, ProbeId: "k1", AnswerNorm: "46", Valid: true, Match: 1, InputTokens: 20, OutputTokens: 3},
+		{Layer: LayerKBF, Source: sourceAudited, ProbeId: "k2", RequestIdx: 1, AnswerNorm: "12", Valid: true, LatencyMs: 900},
+		{Layer: LayerFC, Source: sourceAudited, ProbeId: "q1", Round: 1, AnswerNorm: "red", Valid: true, Category: "red", RankU: 0.25},
+		{Layer: LayerKBF, Source: sourceDrift, ProbeId: "k1", AnswerNorm: "46", Valid: true, Match: 1},
+		{Layer: LayerKBF, Source: "filler", ProbeId: "f1", AnswerNorm: "x"},
+	}
+	audit, appended, err := AppendForSubject(ctx, nil, func(tx *gorm.DB) (LogAppend, error) {
+		return NewAuditEntry(tx, run, record, rows)
+	}, func(tx *gorm.DB, e AppendedEntry) error {
+		return model.SetFpLogIndex(tx, &model.FpRun{}, run.Id, e.Index)
+	})
+	require.NoError(t, err)
+	require.True(t, appended)
+	runIndex, err := model.GetFpRunLogIndex(model.DB, run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, audit.Index, runIndex)
+	stored, err := model.GetFpLogEntry(audit.Index)
+	require.NoError(t, err)
+	assert.Equal(t, [3]string{string(LogEntryAudit), fmt.Sprintf("run:%d", run.Id), "model-a"}, [3]string{stored.Type, stored.Subject, stored.ModelKey})
+	assert.NotContains(t, string(stored.CanonicalJSON), "admin-only-profile")
+	digest, err := ProbeResultsRoot(rows)
+	require.NoError(t, err)
+	body := logEntryBody[AuditBody](t, *stored)
+	var layers []string
+	for _, l := range body.Layers {
+		layers = append(layers, fmt.Sprintf("%s %s valid=%v n=%d p=%v", l.Layer, l.Role, l.Valid, l.N, l.P != nil))
+	}
+	assert.Equal(t, []string{"kbf scored valid=true n=30 p=true", "fc scored valid=true n=16 p=true", "lineup advisory valid=false n=0 p=false",
+		"l1 flag_only valid=true n=4 p=false", "l0 hard valid=true n=1 p=false"}, layers)
+	body.Layers = nil
+	assert.Equal(t, AuditBody{RunID: run.Id, Kind: model.FpRunKindE2E, Path: model.FpPathE2E, TriggerKind: "schedule", Model: "model-a",
+		RunnerID: "local", NetworkPolicy: model.FpNetworkPolicyPublic, MethodVersion: v2.Version, MethodLogIndex: v2.LogIndex,
+		BaselineLogIndex: baseline.LogIndex, BaselineSource: SourceTypeOfficial, Batches: batchRefs, ConfirmOfLogIndex: model.FpLogIndexNone,
+		Seed: run.Seed, PlanHash: run.PlanHash, WindowStart: logTestNow + 30, WindowEnd: logTestNow + 3600, StartedAt: logTestNow + 60,
+		FinishedAt: logTestNow + 3000, ProbesSent: 40, Result: judge.ResultReject, DecisionReason: "p_audit_below_alpha", PAudit: new(0.0004),
+		HardEvidence: []string{judge.HardL0Failed, judge.HardL1Mismatch}, PurityFlags: []PurityFlag{{Flag: "cache_absent"}, {Flag: "usage_missing", Value: 0.6}},
+		Mix: &MixPublic{Eps: new(0.4), Lo: 0.2, Hi: 0.6, G1Source: "attributed"}, Attribution: new("model-b"), Results: digest}, body)
+
+	// A confirm run cites the logged run it confirms.
+	confirm := *run
+	confirm.Kind, confirm.ConfirmOf = model.FpRunKindConfirm, run.Id
+	confirmRefs, err := RunLogRefs(model.DB, &confirm)
+	require.NoError(t, err)
+	assert.Equal(t, audit.Index, confirmRefs.ConfirmOfLogIndex)
+
+	// Lab and drift runs are never audit entries; refs that cannot be
+	// resolved and a run without an audit result are refused.
+	unlogged := &model.FpRun{Kind: model.FpRunKindE2E, ModelKey: "model-a", Status: model.FpRunStatusSucceeded, LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpRun(unlogged))
+	for _, c := range []struct {
+		name        string
+		edit        func(r *model.FpRun)
+		notLoggable bool
+	}{
+		{"lab run", func(r *model.FpRun) { r.NetworkPolicy = model.FpNetworkPolicyLab }, false},
+		{"drift run", func(r *model.FpRun) { r.Kind = model.FpRunKindDrift }, false},
+		{"registration run", func(r *model.FpRun) { r.Kind = model.FpRunKindBaseline }, false},
+		{"no audit result", func(r *model.FpRun) { r.Result = "ABORTED" }, false},
+		{"uncommitted batch", func(r *model.FpRun) { r.BatchIds = `["kbf-draft"]` }, true},
+		{"unlogged baseline", func(r *model.FpRun) { r.BaselineId += 100 }, true},
+		{"started before the baseline entry", func(r *model.FpRun) { r.StartedAt = logTestNow - 1 }, true},
+		{"confirm of an unlogged run", func(r *model.FpRun) { r.Kind, r.ConfirmOf = model.FpRunKindConfirm, unlogged.Id }, true},
+		{"confirm of no run", func(r *model.FpRun) { r.Kind, r.ConfirmOf = model.FpRunKindConfirm, unlogged.Id+100 }, true},
+	} {
+		r := *run
+		c.edit(&r)
+		_, err := NewAuditEntry(model.DB, &r, record, rows)
+		require.Error(t, err, c.name)
+		assert.Equal(t, c.notLoggable, errors.Is(err, ErrAuditNotLoggable), c.name)
+	}
+
+	// A stopped run is INCONCLUSIVE with its decision reason as the abort
+	// reason, and without a p-value when no layer was valid.
+	stopped := *run
+	stopped.Status, stopped.Result, stopped.DecisionReason, stopped.ValidLayers = model.FpRunStatusCancelled, judge.ResultInconclusive, "budget_exhausted", 0
+	stoppedEntry, err := NewAuditEntry(model.DB, &stopped, AuditRecord{Version: AuditRecordVersionV1, Stop: "budget_exhausted"}, nil)
+	require.NoError(t, err)
+	stoppedBody := stoppedEntry.Body.(AuditBody)
+	emptyRoot := sha256.Sum256(nil)
+	assert.Equal(t, [3]string{judge.ResultInconclusive, "budget_exhausted", "budget_exhausted"}, [3]string{stoppedBody.Result, stoppedBody.DecisionReason, stoppedBody.AbortReason})
+	assert.Nil(t, stoppedBody.PAudit)
+	assert.Equal(t, []AuditLayer{}, stoppedBody.Layers)
+	assert.Equal(t, ResultsDigest{Count: 0, Root: hex.EncodeToString(emptyRoot[:]), Scheme: ResultsDigestSchemeV1}, stoppedBody.Results)
+
+	// A channel run carries its channel's anonymous label, never its id.
+	channelRun := *run
+	channelRun.Kind, channelRun.Path, channelRun.ChannelId = model.FpRunKindChannel, model.FpPathChannel, 4242
+	channelEntry, err := NewAuditEntry(model.DB, &channelRun, record, rows)
+	require.NoError(t, err)
+	label, err := ChannelLabel(model.DB, 4242)
+	require.NoError(t, err)
+	assert.Regexp(t, `^[0-9a-f]{8}$`, label)
+	assert.Equal(t, label, channelEntry.Body.(AuditBody).ChannelLabel)
+	canonical, err := CanonicalJSON(LogEnvelope{Body: channelEntry.Body})
+	require.NoError(t, err)
+	assert.NotContains(t, string(canonical), "channel_id")
+
+	// A run cites the baseline entry in force when it started.
+	lf.now.Store(logTestNow + 1000)
+	revisedRow := *baseline
+	revisedRow.SourceType = SourceTypeOpenRouter
+	var revised AppendedEntry
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		a, err := newBaselineAppend(&revisedRow, v2, v2.LogIndex, baseline.LogIndex)
+		if err != nil {
+			return err
+		}
+		revised, err = AppendLogEntryTx(tx, a)
+		return err
+	}))
+	for _, c := range []struct {
+		started int64
+		index   int64
+		source  string
+	}{
+		{logTestNow, baseline.LogIndex, SourceTypeOfficial},
+		{logTestNow + 999, baseline.LogIndex, SourceTypeOfficial},
+		{logTestNow + 1000, revised.Index, SourceTypeOpenRouter},
+	} {
+		r := *run
+		r.StartedAt = c.started
+		refs, err := RunLogRefs(model.DB, &r)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{c.index, c.source}, [2]any{refs.BaselineLogIndex, refs.BaselineSource}, "started at %d", c.started)
+	}
+
+	// The results digest is the RFC 6962 root of the audited and channel
+	// rows' canonical leaves in a fixed order: independent of the row
+	// order, blind to drift and other rows and to timing columns.
+	assert.Equal(t, 3, digest.Count)
+	leaves := [][]byte{
+		[]byte(`{"answer_norm":"red","cached_tokens":0,"category":"red","input_tokens":0,"layer":"fc","match":0,"output_tokens":0,"probe_id":"q1","rank_u":0.25,"reasoning_tokens":0,"request_idx":0,"round":1,"sample_idx":0,"signature_check":"","source":"audited","valid":true}`),
+		[]byte(`{"answer_norm":"46","cached_tokens":0,"category":"","input_tokens":20,"layer":"kbf","match":1,"output_tokens":3,"probe_id":"k1","rank_u":0,"reasoning_tokens":0,"request_idx":0,"round":0,"sample_idx":0,"signature_check":"","source":"audited","valid":true}`),
+		[]byte(`{"answer_norm":"12","cached_tokens":0,"category":"","input_tokens":0,"layer":"kbf","match":0,"output_tokens":0,"probe_id":"k2","rank_u":0,"reasoning_tokens":0,"request_idx":1,"round":0,"sample_idx":0,"signature_check":"","source":"audited","valid":true}`),
+	}
+	root := MerkleRoot(leaves)
+	assert.Equal(t, hex.EncodeToString(root[:]), digest.Root)
+	reordered := slices.Clone(rows)
+	slices.Reverse(reordered)
+	reordered[0].AnswerNorm, reordered[1].ProbeId = "other", "f2" // the filler and drift rows
+	reordered[2].LatencyMs, reordered[2].TtftMs = 1, 2
+	reorderedDigest, err := ProbeResultsRoot(reordered)
+	require.NoError(t, err)
+	assert.Equal(t, digest, reorderedDigest)
+	reordered[3].AnswerNorm = "13"
+	changedDigest, err := ProbeResultsRoot(reordered)
+	require.NoError(t, err)
+	assert.NotEqual(t, digest.Root, changedDigest.Root)
+	requireLogConsistent(t)
+}
+
+// TestLogGenesisBackfill creates a log over lab-shaped rows: three method
+// versions (the third active), a superseded baseline on the second, a
+// derived baseline active on the third with calibration and imported
+// evaluations, and unlogged batches. Genesis refuses without audits
+// enabled or without keys, then logs exactly the keys, the active method,
+// the active baseline and its calibration evaluations, in that order,
+// writing each index back, and signs the first checkpoint; a second
+// genesis is refused. Later activations are logged by their activation or,
+// when they missed the log, by ReconcileLog.
+func TestLogGenesisBackfill(t *testing.T) {
+	useTestDatabase(t)
+	f := useTestLog(t)
+	ctx := context.Background()
+	s := operation_setting.GetFingerprintSetting()
+
+	for i := range 3 {
+		def := *s
+		def.KBFBatchSize += 2 - i
+		_, err := ActivateMethod(CurrentMethodDefinition(&def), logTestNow-int64(300-100*i))
+		require.NoError(t, err)
+	}
+	versions, err := model.ListFpMethodVersions()
+	require.NoError(t, err)
+	require.Len(t, versions, 3)
+	data := testBaselineData(t, "model-a")
+	superseded := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: "v2", CapturedAt: logTestNow - 200,
+		Status: model.FpBaselineStatusSuperseded, Data: model.LongText(testJSON(t, data)), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, superseded))
+	data["derivation"] = map[string]any{"rule": "fc_empty_invalid_v1", "from_baseline_id": superseded.Id}
+	data["fc"].(map[string]any)["empty_rule"] = "invalid"
+	derivedData := testJSON(t, data)
+	report := CalibrationReport{
+		Honest: CalibrationScenario{Runs: 200, PassRate: 0.9, Layers: map[string]CalibrationLayer{
+			judge.LayerKBF: {Valid: 200}, judge.LayerFC: {Valid: 190}}},
+		Acceptance:  CalibrationAcceptance{FPR: 0.005, FPRUpper95: 0.0236},
+		Distinguish: map[string]float64{"model-b": 0.97},
+	}
+	derived := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: "v3", CapturedAt: logTestNow - 100,
+		Status: model.FpBaselineStatusActive, Data: model.LongText(derivedData), Calibration: model.LongText(testJSON(t, report)),
+		LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, derived))
+	evals := []model.FpEvalResult{
+		{MethodVersion: "v3", BaselineId: derived.Id, Scenario: "honest", N: 200, Detections: 1, CiLo: 0.0001, CiHi: 0.0276,
+			FprValues: `{"p_audit":[0.5,0.01,0.2],"kbf":[0.3],"fc":[]}`, Detail: `{"scenario":"honest","runs":200}`},
+		{MethodVersion: "v3", BaselineId: derived.Id, Scenario: "substitution/model-b", N: 100, Detections: 97, CiLo: 0.91, CiHi: 0.99,
+			FprValues: `{"p_audit":[0.001]}`, Detail: `{"source":"calibration"}`},
+		{MethodVersion: "v3", BaselineId: derived.Id, Scenario: "honest/l1", N: 50, Detail: `{"source":"e2e_evaluation","environment":"lab"}`},
+		{MethodVersion: "v2", BaselineId: superseded.Id, Scenario: "honest", N: 200},
+	}
+	require.NoError(t, model.InsertFpEvalResults(model.DB, evals))
+	for _, b := range []model.FpProbeBatch{
+		{BatchId: "kbf-draft", Layer: LayerKBF, ModelKey: "model-a", BaselineId: derived.Id, Status: model.FpBatchStatusDraft},
+		{BatchId: "kbf-discarded", Layer: LayerKBF, ModelKey: "model-a", BaselineId: superseded.Id, Status: model.FpBatchStatusDiscarded},
+	} {
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, &b))
+	}
+
+	// Genesis needs audits enabled, the log key and the anchor key; a
+	// refusal writes nothing.
+	setFingerprintOptions(t, map[string]string{"enabled": "false"})
+	_, err = InitLog(ctx)
+	require.ErrorIs(t, err, errLogNeedsEnabled)
+	setFingerprintOptions(t, map[string]string{"enabled": "true"})
+	t.Setenv(EnvLogSigningKey, "")
+	_, err = InitLog(ctx)
+	require.ErrorIs(t, err, ErrLogSignerMissing)
+	t.Setenv(EnvLogSigningKey, f.key.skey)
+	t.Setenv(EnvAnchorKey, "")
+	_, err = InitLog(ctx)
+	require.ErrorIs(t, err, ErrAnchorKeyMissing)
+	t.Setenv(EnvAnchorKey, f.anchor)
+	state, err := model.GetFpLogState(model.DB)
+	require.NoError(t, err)
+	require.Nil(t, state)
+
+	result, err := InitLog(ctx)
+	require.NoError(t, err)
+	anchor, err := LoadAnchorSigner()
+	require.NoError(t, err)
+	entries := requireLogConsistent(t)
+	_, root, err := LogTreeHead()
+	require.NoError(t, err)
+	assert.Equal(t, LogInitResult{Origin: logTestOrigin, TreeSize: 5, RootHash: hex.EncodeToString(root[:]), LogVKey: f.key.vkey,
+		AnchorKeyID: anchor.KeyID, Backfilled: LogBackfill{Methods: 1, Baselines: 1, Evals: 2}}, result)
+	var order []string
+	for _, e := range entries {
+		order = append(order, e.Type+" "+e.Subject+" "+e.ModelKey)
+	}
+	baselineSubjectOf := fmt.Sprintf("baseline:%d", derived.Id)
+	assert.Equal(t, []string{"keys keys:genesis ", "method method:v3 ", "baseline " + baselineSubjectOf + " model-a",
+		"eval " + baselineSubjectOf + " model-a", "eval " + baselineSubjectOf + " model-a"}, order)
+
+	state, err = model.GetFpLogState(model.DB)
+	require.NoError(t, err)
+	assert.Equal(t, LogKeysBody{Origin: logTestOrigin, LogVerifierKeys: []string{f.key.vkey},
+		AnchorKeys: []AnchorKey{{Algorithm: AnchorKeyAlgorithm, PublicKeyDER: base64.StdEncoding.EncodeToString(anchor.PublicDER), KeyID: anchor.KeyID}},
+		Change:     LogKeysGenesis, LabelScheme: LogLabelScheme, LabelKeyCommitment: state.LabelKeyCommitment,
+		Rekor: &RekorTarget{URL: s.LogRekorURL, LogID: s.LogRekorLogID}, OTSCalendars: s.OTSCalendars()}, logEntryBody[LogKeysBody](t, entries[0]))
+	assert.Regexp(t, `^[0-9a-f]{64}$`, state.LabelKeyCommitment)
+	assert.True(t, strings.HasPrefix(state.LabelKeyEnc, sealedPrefix), "the label key is stored sealed")
+
+	method := logEntryBody[MethodBody](t, entries[1])
+	assert.Equal(t, [2]string{"v3", "v2"}, [2]string{method.Version, method.SupersedesVersion})
+	canonicalData, err := CanonicalJSON(common.RawMessage(derivedData))
+	require.NoError(t, err)
+	dataSum := sha256.Sum256(canonicalData)
+	baselineBody := logEntryBody[BaselineBody](t, entries[2])
+	assert.Equal(t, BaselineBody{BaselineID: derived.Id, Model: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI,
+		Protocol: string(ProtocolOpenAIChat), MethodVersion: "v3", MethodLogIndex: 1, CapturedAt: logTestNow - 100,
+		Profile: baselineBody.Profile, DataSHA256: hex.EncodeToString(dataSum[:]), L1: map[string]int{"tok_a": 5, "tok_b": 9},
+		KBF: &BaselineKBFPublic{P0: 0.08, KSelf: 1, NSelf: 60, R0: 0.03, ItemsPerRequest: 1, BatchSize: s.KBFBatchSize},
+		FC:  &BaselineFCPublic{Questions: 16, Batches: []string{"fc-1"}, EmptyRule: "invalid"},
+		Calibration: CalibrationPublic{HonestRuns: 200, HonestFPR: 0.005, HonestFPRUpper95: 0.0236, PassRate: 0.9, Activatable: true,
+			Distinguish: map[string]float64{"model-b": 0.97}},
+		SupersedesLogIndex: model.FpLogIndexNone, Revision: "fc_empty_invalid_v1"}, baselineBody)
+	assert.JSONEq(t, testJSON(t, DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, false)), string(baselineBody.Profile))
+	for i, want := range []EvalBody{
+		{EvalID: evals[0].Id, Scenario: "honest", N: 200, Detections: 1, CILo: 0.0001, CIHi: 0.0276, PValues: []float64{0.01, 0.2, 0.5}},
+		{EvalID: evals[1].Id, Scenario: "substitution/model-b", N: 100, Detections: 97, CILo: 0.91, CIHi: 0.99, PValues: []float64{0.001}},
+	} {
+		want.Model, want.MethodVersion, want.MethodLogIndex, want.BaselineLogIndex = "model-a", "v3", 1, 2
+		want.Source, want.Environment, want.Criterion = EvalSourceCalibration, EvalEnvironmentSimulation, "result:REJECT"
+		assert.Equal(t, want, logEntryBody[EvalBody](t, entries[3+i]))
+	}
+
+	// Each index is written back; nothing else is logged.
+	logIndexes := map[string]int64{}
+	stored, err := model.ListFpMethodVersions()
+	require.NoError(t, err)
+	for _, v := range stored {
+		logIndexes[v.Version] = v.LogIndex
+	}
+	for _, b := range []*model.FpBaseline{superseded, derived} {
+		row, err := model.GetFpBaseline(b.Id)
+		require.NoError(t, err)
+		logIndexes[fmt.Sprintf("baseline %s", row.Status)] = row.LogIndex
+	}
+	for i := range evals {
+		var row model.FpEvalResult
+		require.NoError(t, model.DB.First(&row, evals[i].Id).Error)
+		logIndexes[fmt.Sprintf("eval %d", i)] = row.LogIndex
+	}
+	assert.Equal(t, map[string]int64{"v1": -1, "v2": -1, "v3": 1, "baseline superseded": -1, "baseline active": 2,
+		"eval 0": 3, "eval 1": 4, "eval 2": -1, "eval 3": -1}, logIndexes)
+	checkpoint, err := model.GetLatestFpCheckpoint()
+	require.NoError(t, err)
+	require.NotNil(t, checkpoint)
+	assert.Equal(t, [2]any{int64(5), result.RootHash}, [2]any{checkpoint.TreeSize, checkpoint.RootHash})
+
+	_, err = InitLog(ctx)
+	require.ErrorIs(t, err, ErrLogAlreadyInitialized)
+
+	// After genesis a baseline activation logs the baseline in its own
+	// transaction, superseding the derived baseline's entry.
+	next := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: "v3", CapturedAt: logTestNow,
+		Status: model.FpBaselineStatusBuilding, Data: model.LongText(testJSON(t, testBaselineData(t, "model-a"))), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, next))
+	require.NoError(t, model.ActivateFpBaselineTx(next.Id, map[string]any{}, logActivatedBaselineTx))
+	entries = requireLogConsistent(t)
+	require.Len(t, entries, 6)
+	nextBody := logEntryBody[BaselineBody](t, entries[5])
+	assert.Equal(t, [4]any{next.Id, int64(2), "other", ""}, [4]any{nextBody.BaselineID, nextBody.SupersedesLogIndex, nextBody.FC.EmptyRule, nextBody.Revision})
+
+	// Activations that committed without seeing the log (while genesis ran)
+	// are logged by ReconcileLog, exactly once.
+	late := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: "v3", CapturedAt: logTestNow,
+		Status: model.FpBaselineStatusBuilding, Data: model.LongText(testJSON(t, testBaselineData(t, "model-a"))), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, late))
+	require.NoError(t, model.ActivateFpBaseline(late.Id, map[string]any{}))
+	stored, err = model.ListFpMethodVersions()
+	require.NoError(t, err)
+	def := *s
+	def.KBFBatchSize += 5
+	v4, existing, err := nextMethodVersion(CurrentMethodDefinition(&def), stored, logTestNow)
+	require.NoError(t, err)
+	require.False(t, existing)
+	require.NoError(t, model.ActivateFpMethodVersion(v4))
+	done, err := ReconcileLog(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, LogBackfill{Methods: 1, Baselines: 1}, done)
+	done, err = ReconcileLog(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, LogBackfill{}, done)
+	entries = requireLogConsistent(t)
+	require.Len(t, entries, 8)
+	assert.Equal(t, [2]string{"method:v4", "v3"}, [2]string{entries[6].Subject, logEntryBody[MethodBody](t, entries[6]).SupersedesVersion})
+	lateBody := logEntryBody[BaselineBody](t, entries[7])
+	assert.Equal(t, [2]any{late.Id, int64(5)}, [2]any{lateBody.BaselineID, lateBody.SupersedesLogIndex})
+}
+
+// TestCheckpointSigning checks the checkpoints and the key handling: the
+// exact C2SP signed note, no new row for an unchanged tree, the self-check
+// and key refusals with their root notices, key files (a readable file is
+// reported once and still used, a sealed file opens only with its data
+// key), the dual-signed key rotation, the anchor key change, the public
+// key ranges, that no key material reaches the server log, and keygen.
+func TestCheckpointSigning(t *testing.T) {
+	useTestDatabase(t)
+	f := useTestLog(t)
+	serverLog := captureServerLog(t)
+	ctx := context.Background()
+	// The key text of key 2 contains "+" (seed byte 0x3e).
+	key2 := newLogTestKey(t, 0x3e, logTestOrigin)
+	anchor2 := newAnchorTestKey(t, 0x22)
+	verifier1, err := note.NewVerifier(f.key.vkey)
+	require.NoError(t, err)
+	verifier2, err := note.NewVerifier(key2.vkey)
+	require.NoError(t, err)
+	signer1, err := note.NewSigner(f.key.skey)
+	require.NoError(t, err)
+	anchor1, err := LoadAnchorSigner()
+	require.NoError(t, err)
+
+	// Genesis signs the first checkpoint: the exact C2SP note.
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	_, root, err := LogTreeHead()
+	require.NoError(t, err)
+	text := fmt.Sprintf("%s\n1\n%s\n", logTestOrigin, base64.StdEncoding.EncodeToString(root[:]))
+	signed, err := note.Sign(&note.Note{Text: text}, signer1)
+	require.NoError(t, err)
+	first, err := GetLogCheckpoint()
+	require.NoError(t, err)
+	assert.Equal(t, LogCheckpointView{TreeSize: 1, RootHash: hex.EncodeToString(root[:]), SignedNote: string(signed), CreatedAt: logTestNow}, first)
+	assert.True(t, strings.HasPrefix(first.SignedNote, text+"\n— "+logTestOrigin+" "))
+	opened, err := note.Open([]byte(first.SignedNote), note.VerifierList(verifier1))
+	require.NoError(t, err)
+	assert.Equal(t, text, opened.Text)
+
+	// An unchanged tree gets no new row; a grown one a checkpoint whose tree
+	// extends the last.
+	result, err := SignCheckpoint(ctx)
+	require.NoError(t, err)
+	assert.False(t, result.Created)
+	appendTestAnnotation(t, "one")
+	appendTestAnnotation(t, "two")
+	result, err = SignCheckpoint(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{int64(3), true}, [2]any{result.TreeSize, result.Created})
+	checkpoints, err := ListLogCheckpoints(0, 0)
+	require.NoError(t, err)
+	require.Len(t, checkpoints, 2)
+	oldRoot, err := parseLogHash(checkpoints[0].RootHash)
+	require.NoError(t, err)
+	newRoot, err := parseLogHash(checkpoints[1].RootHash)
+	require.NoError(t, err)
+	consistency, err := ProveConsistency(1, 3)
+	require.NoError(t, err)
+	require.NoError(t, tlog.CheckTree(consistency, 3, newRoot, 1, oldRoot))
+	assert.Empty(t, f.takeNotices())
+
+	// A corrupted stored hash fails the self-check: nothing is signed and
+	// the root is told.
+	appendTestAnnotation(t, "three")
+	var top model.FpLogHash
+	require.NoError(t, model.DB.Order("storage_index DESC").First(&top).Error)
+	require.NoError(t, model.DB.Model(&model.FpLogHash{}).Where("storage_index = ?", top.StorageIndex).Update("hash", strings.Repeat("00", 32)).Error)
+	_, err = SignCheckpoint(ctx)
+	require.ErrorIs(t, err, errLogSelfCheckFailed)
+	assert.Equal(t, []string{"log_self_check_failed/log/root_mismatch"}, f.takeNotices())
+	_, err = GetLogCheckpointBySize(4)
+	key, _ := fpMessageKey(t, err)
+	assert.Equal(t, "Checkpoint {{size}} was not found", key)
+	require.NoError(t, model.DB.Model(&model.FpLogHash{}).Where("storage_index = ?", top.StorageIndex).Update("hash", top.Hash).Error)
+
+	// Key problems refuse with fixed sentences and tell the root.
+	for _, c := range []struct {
+		name, value, file, notice, key string
+	}{
+		{"key of another origin", newLogTestKey(t, 9, "other.example.test/fingerprint-log").skey, "", "origin_mismatch",
+			"The transparency log signing key belongs to {{name}}, but the log origin is {{origin}}"},
+		{"malformed key", "PRIVATE+KEY+" + logTestOrigin + "+00000000+bm90LWEta2V5", "", "signing_key_unreadable", "The transparency log signing key is malformed"},
+		{"value and file", f.key.skey, "/nonexistent/key", "signing_key_unreadable", "Set either {{name}} or {{name}}_FILE, not both"},
+		{"no key", "", "", "signing_key_missing", "The transparency log signing key is not configured"},
+	} {
+		t.Setenv(EnvLogSigningKey, c.value)
+		t.Setenv(EnvLogSigningKeyFile, c.file)
+		_, err := SignCheckpoint(ctx)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, c.key, key, c.name)
+		assert.NotContains(t, err.Error(), "bm90LWEta2V5", c.name)
+		assert.Equal(t, []string{"log_key_problem/log/" + c.notice}, f.takeNotices(), c.name)
+	}
+	t.Setenv(EnvLogSigningKeyFile, "")
+	t.Setenv(EnvAnchorKey, "not a key")
+	_, err = LoadAnchorSigner()
+	require.ErrorIs(t, err, ErrAnchorKeyMalformed)
+	t.Setenv(EnvAnchorKey, f.anchor)
+	latest, err := model.GetLatestFpCheckpoint()
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), latest.TreeSize, "a refusal signs nothing")
+
+	// A key file readable by others is reported once (its path, never its
+	// content) and still used.
+	dir := t.TempDir()
+	readable := filepath.Join(dir, "readable.key")
+	require.NoError(t, os.WriteFile(readable, []byte(f.key.skey+"\n"), 0o600))
+	require.NoError(t, os.Chmod(readable, 0o644))
+	t.Setenv(EnvLogSigningKey, "")
+	t.Setenv(EnvLogSigningKeyFile, readable)
+	result, err = SignCheckpoint(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{int64(4), true}, [2]any{result.TreeSize, result.Created})
+	assert.Equal(t, 1, strings.Count(serverLog.String(), "readable by other users"))
+	assert.Contains(t, serverLog.String(), "fingerprint key file "+readable+" is readable by other users")
+
+	// A sealed key file opens with the data key and not with another.
+	sealedKey, err := Seal([]byte(f.key.skey))
+	require.NoError(t, err)
+	sealedFile := filepath.Join(dir, "sealed.key")
+	require.NoError(t, os.WriteFile(sealedFile, []byte(sealedKey), 0o600))
+	t.Setenv(EnvLogSigningKeyFile, sealedFile)
+	loaded, err := LoadLogSigner(false)
+	require.NoError(t, err)
+	assert.Equal(t, [2]string{f.key.vkey, logTestOrigin}, [2]string{loaded.VKey, loaded.Origin})
+	t.Setenv(DataKeyEnv, strings.Repeat("cd", 32))
+	_, err = LoadLogSigner(false)
+	require.ErrorIs(t, err, ErrSealedDataUnreadable)
+	t.Setenv(DataKeyEnv, testDataKey)
+
+	// Rotation: the new key is added while the previous one still signs, so
+	// the next checkpoint carries both signatures; the old key is retired
+	// only once such a checkpoint exists.
+	t.Setenv(EnvLogSigningKeyFile, "")
+	t.Setenv(EnvLogSigningKey, key2.skey)
+	_, err = ChangeLogKeys(ctx, LogKeysAddLogKey, LogKeyReasonScheduled)
+	require.ErrorIs(t, err, errPreviousLogKeyMissing)
+	_, err = ChangeLogKeys(ctx, "drop_everything", "")
+	key, _ = fpMessageKey(t, err)
+	assert.Equal(t, "Log key action {{action}} is not supported", key)
+	t.Setenv(EnvLogPreviousSigningKey, f.key.skey)
+	_, err = ChangeLogKeys(ctx, LogKeysRetireLogKey, "")
+	require.ErrorIs(t, err, errLogKeyRotationUnverified)
+	added, err := ChangeLogKeys(ctx, LogKeysAddLogKey, LogKeyReasonScheduled)
+	require.NoError(t, err)
+	assert.Equal(t, LogKeyChange{LogIndex: 4, Change: LogKeysAddLogKey, LogVerifierKeys: []string{f.key.vkey, key2.vkey},
+		AnchorKeyIDs: []string{anchor1.KeyID}}, added)
+	_, err = ChangeLogKeys(ctx, LogKeysAddLogKey, LogKeyReasonScheduled)
+	require.ErrorIs(t, err, errLogKeyInUse)
+	_, err = ChangeLogKeys(ctx, LogKeysRetireLogKey, "")
+	require.ErrorIs(t, err, errLogKeyRotationUnverified, "no checkpoint covers the rotation yet")
+	result, err = SignCheckpoint(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(5), result.TreeSize)
+	latest, err = model.GetLatestFpCheckpoint()
+	require.NoError(t, err)
+	opened, err = note.Open([]byte(latest.SignedNote), note.VerifierList(verifier1, verifier2))
+	require.NoError(t, err)
+	assert.Len(t, opened.Sigs, 2, "the rotation checkpoint is signed by both keys")
+	retired, err := ChangeLogKeys(ctx, LogKeysRetireLogKey, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{key2.vkey}, retired.LogVerifierKeys)
+	t.Setenv(EnvLogPreviousSigningKey, "")
+	result, err = SignCheckpoint(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), result.TreeSize)
+	latest, err = model.GetLatestFpCheckpoint()
+	require.NoError(t, err)
+	opened, err = note.Open([]byte(latest.SignedNote), note.VerifierList(verifier2))
+	require.NoError(t, err)
+	assert.Len(t, opened.Sigs, 1)
+	_, err = note.Open([]byte(latest.SignedNote), note.VerifierList(verifier1))
+	assert.Error(t, err, "the retired key no longer signs")
+
+	// A key that is not listed signs nothing.
+	t.Setenv(EnvLogSigningKey, f.key.skey)
+	appendTestAnnotation(t, "four")
+	_, err = SignCheckpoint(ctx)
+	require.ErrorIs(t, err, errLogSignerNotListed)
+	assert.Equal(t, []string{"log_key_problem/log/signing_key_not_listed"}, f.takeNotices())
+	t.Setenv(EnvLogSigningKey, key2.skey)
+
+	// The anchor key changes only to another key.
+	_, err = ChangeLogKeys(ctx, LogKeysSetAnchorKey, "")
+	require.ErrorIs(t, err, errAnchorKeyInUse)
+	t.Setenv(EnvAnchorKey, anchor2)
+	newAnchor, err := LoadAnchorSigner()
+	require.NoError(t, err)
+	setAnchor, err := ChangeLogKeys(ctx, LogKeysSetAnchorKey, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{newAnchor.KeyID}, setAnchor.AnchorKeyIDs)
+	entries := requireLogConsistent(t)
+	genesis := logEntryBody[LogKeysBody](t, entries[0])
+	for _, e := range entries[1:] {
+		if e.Type != string(LogEntryKeys) {
+			continue
+		}
+		body := logEntryBody[LogKeysBody](t, e)
+		assert.Equal(t, [2]any{genesis.Rekor, genesis.OTSCalendars}, [2]any{body.Rekor, body.OTSCalendars}, "a key change keeps the anchoring targets")
+		assert.Empty(t, body.LabelKeyCommitment)
+	}
+
+	// The public keys carry the ranges in which each key was listed.
+	pub, err := GetLogPubKeys()
+	require.NoError(t, err)
+	assert.Equal(t, []LogKeyRange{{VKey: f.key.vkey, FromLogIndex: 0, ToLogIndex: retired.LogIndex}, {VKey: key2.vkey, FromLogIndex: added.LogIndex, ToLogIndex: -1}}, pub.LogKeys)
+	require.Len(t, pub.AnchorKeys, 2)
+	assert.Equal(t, [3]any{anchor1.KeyID, int64(0), setAnchor.LogIndex}, [3]any{pub.AnchorKeys[0].KeyID, pub.AnchorKeys[0].FromLogIndex, pub.AnchorKeys[0].ToLogIndex})
+	assert.Equal(t, [3]any{newAnchor.KeyID, setAnchor.LogIndex, int64(-1)}, [3]any{pub.AnchorKeys[1].KeyID, pub.AnchorKeys[1].FromLogIndex, pub.AnchorKeys[1].ToLogIndex})
+	block, _ := pem.Decode([]byte(pub.AnchorKeys[1].PublicKeyPEM))
+	require.NotNil(t, block)
+	assert.Equal(t, newAnchor.PublicDER, block.Bytes)
+	_, root, err = LogTreeHead()
+	require.NoError(t, err)
+	status, err := GetLogStatus()
+	require.NoError(t, err)
+	assert.Equal(t, LogStatus{Initialized: true, Origin: logTestOrigin, TreeSize: 8, RootHash: hex.EncodeToString(root[:]), CheckpointSize: 6, CheckpointAt: logTestNow,
+		Signer: LogKeyStatus{Configured: true, Key: key2.vkey, Listed: true}, AnchorKey: LogKeyStatus{Configured: true, Key: newAnchor.KeyID, Listed: true},
+		LabelKeyReadable: true, ConfigurationError: map[string]string{}}, status)
+
+	// No private key material reached the server log.
+	logText := serverLog.String()
+	for name, secret := range map[string]string{
+		"key 1":         strings.SplitN(f.key.skey, "+", 5)[4],
+		"key 2":         strings.SplitN(key2.skey, "+", 5)[4],
+		"anchor 1":      strings.Split(f.anchor, "\n")[1],
+		"anchor 2":      strings.Split(anchor2, "\n")[1],
+		"sealed blob":   sealedPrefix,
+		"private label": "PRIVATE",
+	} {
+		assert.NotContains(t, logText, secret, name)
+	}
+
+	// keygen writes new keys with private modes, never over existing files,
+	// and prints only public values.
+	t.Setenv("CRYPTO_SECRET", "")
+	out := filepath.Join(t.TempDir(), "keys")
+	var stdout, stderr bytes.Buffer
+	require.Equal(t, 0, RunKeysCLI([]string{"keygen", "--origin", logTestOrigin, "--out", out}, &stdout, &stderr), stderr.String())
+	files := map[string]os.FileMode{"log-signing.key": 0o600, "log-verifier.vkey": 0o644, "anchor-signing.pem": 0o600, "anchor-public.pem": 0o644}
+	contents := map[string]string{}
+	for name, mode := range files {
+		info, err := os.Stat(filepath.Join(out, name))
+		require.NoError(t, err)
+		assert.Equal(t, mode, info.Mode().Perm(), name)
+		content, err := os.ReadFile(filepath.Join(out, name))
+		require.NoError(t, err)
+		contents[name] = string(content)
+	}
+	t.Setenv(EnvLogSigningKey, "")
+	t.Setenv(EnvLogSigningKeyFile, filepath.Join(out, "log-signing.key"))
+	t.Setenv(EnvAnchorKey, "")
+	t.Setenv(EnvAnchorKeyFile, filepath.Join(out, "anchor-signing.pem"))
+	generated, err := LoadLogSigner(false)
+	require.NoError(t, err)
+	assert.Equal(t, [2]string{strings.TrimSpace(contents["log-verifier.vkey"]), logTestOrigin}, [2]string{generated.VKey, generated.Origin})
+	generatedAnchor, err := LoadAnchorSigner()
+	require.NoError(t, err)
+	publicBlock, _ := pem.Decode([]byte(contents["anchor-public.pem"]))
+	require.NotNil(t, publicBlock)
+	assert.Equal(t, generatedAnchor.PublicDER, publicBlock.Bytes)
+	assert.Equal(t, fmt.Sprintf("log verifier key: %s\nanchor key id: %s\n\n%s=%s\n%s=%s\n", generated.VKey, generatedAnchor.KeyID,
+		EnvLogSigningKeyFile, filepath.Join(out, "log-signing.key"), EnvAnchorKeyFile, filepath.Join(out, "anchor-signing.pem")), stdout.String())
+	skey := strings.TrimSpace(contents["log-signing.key"])
+	for _, secret := range []string{strings.SplitN(skey, "+", 5)[4], strings.Split(contents["anchor-signing.pem"], "\n")[1], "PRIVATE"} {
+		assert.NotContains(t, stdout.String()+stderr.String(), secret)
+	}
+	stdout.Reset()
+	assert.Equal(t, 1, RunKeysCLI([]string{"keygen", "--origin", logTestOrigin, "--out", out}, &stdout, &stderr))
+	assert.Contains(t, stderr.String(), "already exists")
+	assert.Empty(t, stdout.String())
+	for name, content := range contents {
+		again, err := os.ReadFile(filepath.Join(out, name))
+		require.NoError(t, err)
+		assert.Equal(t, content, string(again), "%s is not overwritten", name)
+	}
+
+	// --seal seals the private files with the data key.
+	sealedOut := filepath.Join(t.TempDir(), "sealed")
+	stdout.Reset()
+	require.Equal(t, 0, RunKeysCLI([]string{"keygen", "--origin", logTestOrigin, "--out", sealedOut, "--seal"}, &stdout, &stderr), stderr.String())
+	for _, name := range []string{"log-signing.key", "anchor-signing.pem"} {
+		content, err := os.ReadFile(filepath.Join(sealedOut, name))
+		require.NoError(t, err)
+		assert.True(t, strings.HasPrefix(string(content), sealedPrefix), name)
+	}
+	t.Setenv(EnvLogSigningKeyFile, filepath.Join(sealedOut, "log-signing.key"))
+	t.Setenv(EnvAnchorKeyFile, filepath.Join(sealedOut, "anchor-signing.pem"))
+	sealedSigner, err := LoadLogSigner(false)
+	require.NoError(t, err)
+	assert.Contains(t, stdout.String(), sealedSigner.VKey)
+	_, err = LoadAnchorSigner()
+	require.NoError(t, err)
+
+	// Usage errors exit 2, an invalid origin 1, and neither writes a file.
+	unused := filepath.Join(t.TempDir(), "unused")
+	for _, args := range [][]string{nil, {"rotate"}, {"keygen"}, {"keygen", "--origin", logTestOrigin}, {"keygen", "--out", unused},
+		{"keygen", "--origin", logTestOrigin, "--out", unused, "extra"}, {"keygen", "--bogus"}} {
+		assert.Equal(t, 2, RunKeysCLI(args, &stdout, &stderr), "%q", args)
+	}
+	assert.Equal(t, 1, RunKeysCLI([]string{"keygen", "--origin", "Example.com/log", "--out", unused}, &stdout, &stderr))
+	_, err = os.Stat(unused)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestChannelLabelAndPublicNote checks the anonymous channel labels (the
+// HMAC of the committed label key, stable across a reload, refused when
+// the sealed key cannot be opened or does not match its commitment) and
+// the public-note rule that keeps channel names and upstream addresses out
+// of the log.
+func TestChannelLabelAndPublicNote(t *testing.T) {
+	useTestDatabase(t)
+	useTestLog(t)
+	ctx := context.Background()
+
+	_, err := ChannelLabel(model.DB, 7)
+	require.ErrorIs(t, err, ErrLogNotInitialized)
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	state, err := model.GetFpLogState(model.DB)
+	require.NoError(t, err)
+	labelKey, err := Open(state.LabelKeyEnc)
+	require.NoError(t, err)
+	require.Len(t, labelKey, 32)
+	commitment := sha256.Sum256(append([]byte("fp-label-key/v1"), labelKey...))
+	assert.Equal(t, hex.EncodeToString(commitment[:]), state.LabelKeyCommitment)
+	mac := hmac.New(sha256.New, labelKey)
+	mac.Write([]byte("fp-channel-label/v1\x007"))
+	want := hex.EncodeToString(mac.Sum(nil))[:8]
+	label, err := ChannelLabel(model.DB, 7)
+	require.NoError(t, err)
+	assert.Equal(t, want, label)
+	labelKeyCache.Store(nil)
+	label, err = ChannelLabel(model.DB, 7)
+	require.NoError(t, err)
+	assert.Equal(t, want, label, "stable across a reload")
+	other, err := ChannelLabel(model.DB, 8)
+	require.NoError(t, err)
+	assert.NotEqual(t, label, other)
+
+	// A label key that does not open, or opens to another key than the
+	// committed one, stops the caller.
+	labelKeyCache.Store(nil)
+	t.Setenv(DataKeyEnv, strings.Repeat("cd", 32))
+	_, err = ChannelLabel(model.DB, 7)
+	require.ErrorIs(t, err, ErrSealedDataUnreadable)
+	t.Setenv(DataKeyEnv, testDataKey)
+	setLabelKey := func(column, value string) {
+		require.NoError(t, model.DB.Model(&model.FpLogState{}).Where("id = ?", model.FpLogStateID).Update(column, value).Error)
+	}
+	setLabelKey("label_key_commitment", strings.Repeat("0", 64))
+	_, err = ChannelLabel(model.DB, 7)
+	require.ErrorIs(t, err, errLabelKeyMismatch)
+	setLabelKey("label_key_commitment", state.LabelKeyCommitment)
+	otherKey, err := Seal(bytes.Repeat([]byte{7}, 32))
+	require.NoError(t, err)
+	setLabelKey("label_key_enc", otherKey)
+	_, err = ChannelLabel(model.DB, 7)
+	require.ErrorIs(t, err, errLabelKeyMismatch)
+	setLabelKey("label_key_enc", state.LabelKeyEnc)
+	label, err = ChannelLabel(model.DB, 7)
+	require.NoError(t, err)
+	assert.Equal(t, want, label)
+
+	// Public notes: 1 to 500 characters of plain text that name no channel
+	// (of 4 or more characters) and no upstream host.
+	for _, c := range []model.Channel{
+		{Name: "Acme Relay East", Key: "test-key-1", BaseURL: new("https://relay.acme-upstream.test:8443/v1")},
+		{Name: "abc", Key: "test-key-2"},
+		{Name: "  Zed Proxy  ", Key: "test-key-3", BaseURL: new("")},
+	} {
+		require.NoError(t, model.DB.Create(&c).Error)
+	}
+	for _, c := range []struct {
+		note string
+		want error
+	}{
+		{"model-a answered as model-b on 2026-12-01", nil},
+		{"first line\nsecond line", nil},
+		{strings.Repeat("é", 500), nil},
+		{"abc and xyz were fine", nil},
+		{"", errPublicNoteInvalid},
+		{" \n ", errPublicNoteInvalid},
+		{strings.Repeat("é", 501), errPublicNoteInvalid},
+		{"tab\tseparated", errPublicNoteInvalid},
+		{"bell\a", errPublicNoteInvalid},
+		{"bad \xff byte", errPublicNoteInvalid},
+		{"see https://status.example.org", errPublicNoteLeaks},
+		{"mirror at ftp://files", errPublicNoteLeaks},
+		{"the ACME relay east channel failed", errPublicNoteLeaks},
+		{"zed proxy timed out", errPublicNoteLeaks},
+		{"Relay.Acme-Upstream.Test returned 502", errPublicNoteLeaks},
+	} {
+		err := ValidatePublicNote(c.note)
+		if c.want == nil {
+			assert.NoError(t, err, c.note)
+		} else {
+			assert.ErrorIs(t, err, c.want, c.note)
+		}
+	}
+
+	// An annotation passes the same rule and needs an existing target.
+	_, err = AppendAnnotation(ctx, 0, "see https://status.example.org")
+	require.ErrorIs(t, err, errPublicNoteLeaks)
+	_, err = AppendAnnotation(ctx, 1, "Genesis checked")
+	key, params := fpMessageKey(t, err)
+	assert.Equal(t, "Annotation target {{index}} does not exist", key)
+	assert.Equal(t, map[string]any{"index": int64(1)}, params)
+	annotation, err := AppendAnnotation(ctx, 0, "Genesis checked")
+	require.NoError(t, err)
+	entries := requireLogConsistent(t)
+	require.Len(t, entries, 2)
+	assert.Equal(t, [2]any{annotation.Index, "entry:0"}, [2]any{entries[1].LogIndex, entries[1].Subject})
+	assert.Equal(t, AnnotationBody{TargetLogIndex: 0, Note: "Genesis checked", At: logTestNow}, logEntryBody[AnnotationBody](t, entries[1]))
+}
+
+// TestJCSVectors runs CanonicalJSON over the RFC 8785 vectors that the
+// offline verifier checks too.
+func TestJCSVectors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "cmd", "fpverify", "testdata", "jcs_vectors.json"))
+	require.NoError(t, err)
+	var vectors struct {
+		Valid []struct {
+			Name      string `json:"name"`
+			Input     string `json:"input"`
+			Canonical string `json:"canonical"`
+		} `json:"valid"`
+		Invalid []struct {
+			Name  string `json:"name"`
+			Input string `json:"input"`
+		} `json:"invalid"`
+	}
+	require.NoError(t, common.Unmarshal(data, &vectors))
+	require.NotEmpty(t, vectors.Valid)
+	require.NotEmpty(t, vectors.Invalid)
+	for _, v := range vectors.Valid {
+		got, err := CanonicalJSON(common.RawMessage(v.Input))
+		require.NoError(t, err, v.Name)
+		assert.Equal(t, v.Canonical, string(got), v.Name)
+	}
+	for _, v := range vectors.Invalid {
+		_, err := CanonicalJSON(common.RawMessage(v.Input))
+		assert.Error(t, err, v.Name)
+	}
 }

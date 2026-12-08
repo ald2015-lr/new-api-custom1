@@ -407,12 +407,22 @@ func ReferenceProtocol(ref *model.FpReference) (Protocol, error) {
 	return p, nil
 }
 
-// NewRegistrationRun returns the pending run of a confirmed plan. The caller
-// inserts it with model.CreateFpRun and starts the fingerprint_register
-// system task with its id; RunRegistration then executes exactly this plan.
+// NewRegistrationRun returns the pending run of a confirmed plan, first
+// activating the method version from the current settings when none is
+// active; it refuses when the active version is not the plan's. The caller
+// inserts the run with model.CreateFpRun and starts the
+// fingerprint_register system task with its id; RunRegistration then
+// executes exactly this plan.
 func NewRegistrationRun(ref *model.FpReference, plan RegistrationPlan) (*model.FpRun, error) {
 	if ref == nil || ref.Id != plan.ReferenceID || plan.Hash == "" || plan.MethodVersion == "" {
 		return nil, errors.New("fingerprint: the plan does not belong to this reference")
+	}
+	active, err := EnsureActiveMethod(CurrentDeps().Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	if active.Version != plan.MethodVersion {
+		return nil, common.NewMessage("The estimate has changed, please review it again")
 	}
 	progress := RegistrationProgress{
 		PlanHash:         plan.Hash,
@@ -837,7 +847,14 @@ func (r *registrationRun) activate() error {
 			r.run.Id, r.run.BaselineId))
 	}
 	if r.plan.Activates && r.state.Activatable {
-		err = model.ActivateFpBaseline(r.run.BaselineId, map[string]any{})
+		// Once the transparency log exists, the baseline and its
+		// calibration evaluations are logged in the activation transaction.
+		err = model.ActivateFpBaselineTx(r.run.BaselineId, map[string]any{}, logActivatedBaselineTx)
+		if err == nil {
+			if _, reconcileErr := ReconcileLog(context.Background()); reconcileErr != nil {
+				common.SysError(common.LogText("fingerprint baseline %d is active but not logged yet: %s", r.run.BaselineId, reconcileErr.Error()))
+			}
+		}
 	} else {
 		status = model.FpBaselineStatusPartial
 		err = model.UpdateFpBaseline(r.run.BaselineId, map[string]any{"status": status})

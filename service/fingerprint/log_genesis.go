@@ -1,0 +1,380 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+
+package fingerprint
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+
+	"gorm.io/gorm"
+)
+
+var (
+	ErrLogAlreadyInitialized = common.NewMessage("The transparency log is already initialized")
+	errLogNeedsEnabled       = common.NewMessage("Model fingerprint audits must be enabled before the transparency log is initialized")
+)
+
+// LogInitResult is what InitLog made.
+type LogInitResult struct {
+	Origin      string      `json:"origin"`
+	TreeSize    int64       `json:"tree_size"`
+	RootHash    string      `json:"root_hash"`
+	LogVKey     string      `json:"log_vkey"`
+	AnchorKeyID string      `json:"anchor_key_id"`
+	Backfilled  LogBackfill `json:"backfilled"`
+}
+
+// LogBackfill counts the entries genesis (or a later reconciliation) added
+// for rows activated before the log could record them.
+type LogBackfill struct {
+	Methods   int `json:"methods"`
+	Baselines int `json:"baselines"`
+	Evals     int `json:"evals"`
+}
+
+// InitLog creates the transparency log (genesis). It needs audits enabled,
+// the log signing key (its name becomes the log origin), the anchor key and
+// the data key. In one transaction it creates the log state with a new
+// sealed channel-label key, appends the keys entry at index 0 and backfills
+// the method versions in use (the active one and those of active
+// baselines), the active baselines and their calibration evaluations,
+// writing each index back. After commit it logs what was activated during
+// genesis and signs the first checkpoint.
+func InitLog(ctx context.Context) (LogInitResult, error) {
+	s := operation_setting.GetFingerprintSetting()
+	if !s.Enabled {
+		return LogInitResult{}, errLogNeedsEnabled
+	}
+	signer, err := LoadLogSigner(false)
+	if err != nil {
+		return LogInitResult{}, err
+	}
+	if signer == nil {
+		return LogInitResult{}, ErrLogSignerMissing
+	}
+	anchor, err := LoadAnchorSigner()
+	if err != nil {
+		return LogInitResult{}, err
+	}
+	if anchor == nil {
+		return LogInitResult{}, ErrAnchorKeyMissing
+	}
+	if _, err := DataKey(); err != nil {
+		return LogInitResult{}, err
+	}
+	existing, err := model.GetFpLogState(model.DB)
+	if err != nil {
+		return LogInitResult{}, err
+	}
+	if existing != nil {
+		return LogInitResult{}, ErrLogAlreadyInitialized
+	}
+	labelKey := make([]byte, 32)
+	if _, err := rand.Read(labelKey); err != nil {
+		return LogInitResult{}, err
+	}
+	sealedLabelKey, err := Seal(labelKey)
+	if err != nil {
+		return LogInitResult{}, err
+	}
+	commitment := labelKeyCommitment(labelKey)
+	keys := LogKeysBody{
+		Origin:             signer.Origin,
+		LogVerifierKeys:    []string{signer.VKey},
+		AnchorKeys:         []AnchorKey{anchor.publicKey()},
+		Change:             LogKeysGenesis,
+		LabelScheme:        LogLabelScheme,
+		LabelKeyCommitment: commitment,
+		OTSCalendars:       s.OTSCalendars(),
+	}
+	if s.LogRekorURL != "" {
+		keys.Rekor = &RekorTarget{URL: s.LogRekorURL, LogID: s.LogRekorLogID}
+	}
+
+	result := LogInitResult{Origin: signer.Origin, LogVKey: signer.VKey, AnchorKeyID: anchor.KeyID}
+	err = model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		created, err := model.CreateFpLogState(tx, &model.FpLogState{
+			Origin:             signer.Origin,
+			LabelKeyEnc:        sealedLabelKey,
+			LabelKeyCommitment: commitment,
+			CreatedAt:          CurrentDeps().Now().Unix(),
+		})
+		if err != nil {
+			return err
+		}
+		if !created {
+			return ErrLogAlreadyInitialized
+		}
+		if _, err := AppendLogEntryTx(tx, LogAppend{Type: LogEntryKeys, Body: keys, Subject: "keys:" + LogKeysGenesis}); err != nil {
+			return err
+		}
+		// No other appender proceeds before this commits (it finds no log
+		// state), so writing indexes back onto existing rows after taking
+		// the log state cannot deadlock.
+		versions, err := model.ListFpMethodVersionsTx(tx, true)
+		if err != nil {
+			return err
+		}
+		baselines, err := model.ListActiveFpBaselinesTx(tx, true)
+		if err != nil {
+			return err
+		}
+		inUse := map[string]bool{}
+		for _, b := range baselines {
+			inUse[b.MethodVersion] = true
+		}
+		for _, v := range versions {
+			if v.Status != model.FpMethodStatusActive && !inUse[v.Version] {
+				continue
+			}
+			if _, err := logMethodVersionTx(tx, v.Version); err != nil {
+				return err
+			}
+			result.Backfilled.Methods++
+		}
+		for i := range baselines {
+			evals, err := logBaselineTx(tx, &baselines[i])
+			if err != nil {
+				return err
+			}
+			result.Backfilled.Baselines++
+			result.Backfilled.Evals += evals
+		}
+		return nil
+	})
+	if err != nil {
+		return LogInitResult{}, err
+	}
+	logInitializedCache.Store(nil)
+
+	// The log exists from here on. Logging late activations and signing
+	// the first checkpoint run again later (at the next activation and the
+	// next checkpoint task), so their failures are reported, not returned:
+	// a retried genesis would only be refused as already initialized.
+	late, err := ReconcileLog(ctx)
+	if err != nil {
+		common.SysError(common.LogText("fingerprint log genesis: rows activated during genesis are not logged yet: %s", err.Error()))
+	}
+	result.Backfilled.Methods += late.Methods
+	result.Backfilled.Baselines += late.Baselines
+	result.Backfilled.Evals += late.Evals
+	size, root, err := LogTreeHead()
+	if err != nil {
+		return LogInitResult{}, err
+	}
+	result.TreeSize, result.RootHash = size, hex.EncodeToString(root[:])
+	if _, err := SignCheckpoint(ctx); err != nil {
+		common.SysError(common.LogText("fingerprint log genesis: the first checkpoint was not signed: %s", err.Error()))
+	}
+	return result, nil
+}
+
+// ReconcileLog logs the active method version and the active baselines
+// that are still unlogged once the log exists: rows whose activation
+// committed while genesis ran, and so saw no log. It does nothing before
+// genesis.
+func ReconcileLog(ctx context.Context) (LogBackfill, error) {
+	var done LogBackfill
+	initialized, err := LogInitialized()
+	if err != nil || !initialized {
+		return done, err
+	}
+	active, err := model.GetActiveFpMethodVersion()
+	if err != nil {
+		return done, err
+	}
+	if active != nil && active.LogIndex < 0 {
+		logged := false
+		err := retryLogTx(ctx, func(tx *gorm.DB) error {
+			v, err := model.LockFpMethodVersion(tx, active.Version)
+			if err != nil || v == nil || v.LogIndex >= 0 {
+				return err
+			}
+			_, err = logMethodVersionTx(tx, v.Version)
+			logged = err == nil
+			return err
+		})
+		if err != nil {
+			return done, err
+		}
+		if logged {
+			done.Methods++
+		}
+	}
+	baselines, err := model.ListActiveFpBaselinesTx(model.DB, false)
+	if err != nil {
+		return done, err
+	}
+	for _, b := range baselines {
+		if b.LogIndex >= 0 {
+			continue
+		}
+		evals, logged := 0, false
+		err := retryLogTx(ctx, func(tx *gorm.DB) error {
+			locked, err := model.LockFpBaseline(tx, b.Id)
+			if err != nil || locked.Status != model.FpBaselineStatusActive || locked.LogIndex >= 0 {
+				return err
+			}
+			evals, err = logBaselineTx(tx, locked)
+			logged = err == nil
+			return err
+		})
+		if err != nil {
+			return done, err
+		}
+		if logged {
+			done.Baselines++
+			done.Evals += evals
+		}
+	}
+	return done, nil
+}
+
+// logActivatedBaselineTx is the activation hook of a baseline
+// (model.ActivateFpBaselineTx): once the log exists, the baseline is logged
+// in its activation transaction, or the activation fails.
+func logActivatedBaselineTx(tx *gorm.DB, b *model.FpBaseline) error {
+	state, err := model.GetFpLogState(tx)
+	if err != nil || state == nil {
+		return err
+	}
+	_, err = logBaselineTx(tx, b)
+	return err
+}
+
+// logBaselineTx appends the baseline entry of b, an active baseline locked
+// by the caller, and one eval entry per unlogged calibration result of it,
+// writing each index back; its method version is logged first when it is
+// not yet. It returns the number of eval entries. Lock order: the baseline,
+// its evaluation results, its method version, the log state.
+func logBaselineTx(tx *gorm.DB, b *model.FpBaseline) (int, error) {
+	results, err := model.LockFpEvalResults(tx, b.Id)
+	if err != nil {
+		return 0, err
+	}
+	method, err := logMethodVersionTx(tx, b.MethodVersion)
+	if err != nil {
+		return 0, err
+	}
+	superseded, err := model.GetLatestLoggedFpBaseline(tx, b.ModelKey, b.SourceType, b.Id)
+	if err != nil {
+		return 0, err
+	}
+	supersedes := model.FpLogIndexNone
+	if superseded != nil {
+		supersedes = superseded.LogIndex
+	}
+	a, err := newBaselineAppend(b, method, method.LogIndex, supersedes)
+	if err != nil {
+		return 0, err
+	}
+	entry, err := AppendLogEntryTx(tx, a)
+	if err != nil {
+		return 0, err
+	}
+	if err := model.SetFpLogIndex(tx, &model.FpBaseline{}, b.Id, entry.Index); err != nil {
+		return 0, err
+	}
+	b.LogIndex = entry.Index
+	evals := 0
+	for i := range results {
+		r := &results[i]
+		if r.LogIndex >= 0 {
+			continue
+		}
+		var detail struct {
+			Source string `json:"source"`
+		}
+		if r.Detail != "" {
+			if err := common.UnmarshalJsonStr(r.Detail, &detail); err != nil {
+				return 0, fmt.Errorf("fingerprint: decode evaluation result %d: %w", r.Id, err)
+			}
+		}
+		// Imported evaluations are logged by their import.
+		if detail.Source != "" && detail.Source != EvalSourceCalibration {
+			continue
+		}
+		a, err := newCalibrationEvalAppend(r, b.ModelKey, method.LogIndex, entry.Index)
+		if err != nil {
+			return 0, err
+		}
+		evalEntry, err := AppendLogEntryTx(tx, a)
+		if err != nil {
+			return 0, err
+		}
+		if err := model.SetFpLogIndex(tx, &model.FpEvalResult{}, r.Id, evalEntry.Index); err != nil {
+			return 0, err
+		}
+		evals++
+	}
+	return evals, nil
+}
+
+// logMethodVersionTx returns the method version named name, locked, with
+// its log index, appending its method entry first (and writing the index
+// back) when it is not logged yet.
+func logMethodVersionTx(tx *gorm.DB, name string) (*model.FpMethodVersion, error) {
+	v, err := model.LockFpMethodVersion(tx, name)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, fmt.Errorf("fingerprint: method version %s does not exist", name)
+	}
+	if v.LogIndex >= 0 {
+		return v, nil
+	}
+	versions, err := model.ListFpMethodVersionsTx(tx, false)
+	if err != nil {
+		return nil, err
+	}
+	a, err := newMethodAppend(v, supersededMethodVersion(versions, v.Id))
+	if err != nil {
+		return nil, err
+	}
+	entry, err := AppendLogEntryTx(tx, a)
+	if err != nil {
+		return nil, err
+	}
+	if err := model.SetFpLogIndex(tx, &model.FpMethodVersion{}, v.Id, entry.Index); err != nil {
+		return nil, err
+	}
+	v.LogIndex = entry.Index
+	return v, nil
+}
+
+// supersededMethodVersion is the version a new version with row id
+// replaced: each activation inserts a row and supersedes the active one, so
+// it is the version of the largest id below id ("" for the first).
+func supersededMethodVersion(versions []model.FpMethodVersion, id int64) string {
+	name, best := "", int64(0)
+	for _, v := range versions {
+		if v.Id < id && v.Id > best {
+			name, best = v.Version, v.Id
+		}
+	}
+	return name
+}
