@@ -183,7 +183,7 @@ fingerprint.ots_unconfirmed_content: "錨定 {{.Id}}（樹大小為 {{.Size}} �
 fingerprint.rekor_failed_subject: "模型指紋審計：Rekor 錨定失敗"
 fingerprint.rekor_failed_content: "錨定 {{.Id}}（樹大小為 {{.Size}} 的檢查點）的 Rekor 錨定失敗：{{.Class}}。"
 fingerprint.anchor_key_missing_subject: "模型指紋審計：缺少錨定金鑰"
-fingerprint.anchor_key_missing_content: "透明日誌的錨定金鑰未設定或無法讀取，檢查點不會錨定到 Rekor。OpenTimestamps 錨定照常進行。"
+fingerprint.anchor_key_missing_content: "透明日誌的錨定金鑰未設定、無法讀取或未列入日誌，檢查點不會錨定到 Rekor。OpenTimestamps 錨定照常進行。"
 fingerprint.audit_account_unfunded_subject: "模型指紋審計：審計帳號 {{.Id}} 餘額不足"
 fingerprint.audit_account_unfunded_content: "審計帳號 {{.Id}} 的額度已用完，其審計已停止。為該帳號補充額度後即可恢復。"
 fingerprint.audit_account_low_balance_subject: "模型指紋審計：審計帳號 {{.Id}} 餘額偏低"

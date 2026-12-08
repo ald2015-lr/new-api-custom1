@@ -183,7 +183,7 @@ fingerprint.ots_unconfirmed_content: "锚定 {{.Id}}（树大小为 {{.Size}} �
 fingerprint.rekor_failed_subject: "模型指纹审计：Rekor 锚定失败"
 fingerprint.rekor_failed_content: "锚定 {{.Id}}（树大小为 {{.Size}} 的检查点）的 Rekor 锚定失败：{{.Class}}。"
 fingerprint.anchor_key_missing_subject: "模型指纹审计：缺少锚定密钥"
-fingerprint.anchor_key_missing_content: "透明日志的锚定密钥未配置或无法读取，检查点不会锚定到 Rekor。OpenTimestamps 锚定照常进行。"
+fingerprint.anchor_key_missing_content: "透明日志的锚定密钥未配置、无法读取或未列入日志，检查点不会锚定到 Rekor。OpenTimestamps 锚定照常进行。"
 fingerprint.audit_account_unfunded_subject: "模型指纹审计：审计账号 {{.Id}} 余额不足"
 fingerprint.audit_account_unfunded_content: "审计账号 {{.Id}} 的额度已用完，其审计已停止。为该账号补充额度后即可恢复。"
 fingerprint.audit_account_low_balance_subject: "模型指纹审计：审计账号 {{.Id}} 余额偏低"

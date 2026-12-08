@@ -32,7 +32,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -44,6 +46,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -7960,7 +7963,10 @@ func TestCheckpointSigning(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, LogStatus{Initialized: true, Origin: logTestOrigin, TreeSize: 8, RootHash: hex.EncodeToString(root[:]), CheckpointSize: 6, CheckpointAt: logTestNow,
 		Signer: LogKeyStatus{Configured: true, Key: key2.vkey, Listed: true}, AnchorKey: LogKeyStatus{Configured: true, Key: newAnchor.KeyID, Listed: true},
-		LabelKeyReadable: true, ConfigurationError: map[string]*common.Message{}}, status)
+		LabelKeyReadable: true, ConfigurationError: map[string]*common.Message{}, Anchors: []LogAnchorGroup{}, Notices: []LogNoticeView{
+			{Kind: NoticeLogKeyProblem, Subject: "log", LastSentAt: logTestNow + 86400, SentCount: 2, LastDetail: `{"Problem":"missing"}`},
+			{Kind: NoticeLogSelfCheckFailed, Subject: "log", LastSentAt: logTestNow, SentCount: 1, LastDetail: `{"Size":4}`},
+		}}, status, "the status lists the notices sent about the log, newest first")
 
 	// Key problems appear in the status as translatable messages under the
 	// key's name, never with the key file's path, which only the server log
@@ -10024,4 +10030,1387 @@ func TestRootNotices(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Len(t, notices(), stored)
+}
+
+// ---------------------------------------------------------------------------
+// Anchors
+// ---------------------------------------------------------------------------
+
+// The anchor tests name their hosts under example.test, since the settings
+// accept public DNS names on port 443 only, and route every host to one TLS
+// test server (useAnchorTestNet).
+const (
+	anchorTestRekorURL    = "https://rekor.example.test"
+	anchorTestRekorHost   = "rekor.example.test"
+	anchorTestUpgradeHost = "upgrade.example.test"
+	anchorTestEvilHost    = "evil.example.test"
+	// fakeRekorTreeID prefixes the fake Rekor's uuids; its checkpoints name
+	// the tree by the same id in decimal.
+	fakeRekorTreeID      = "0123456789abcdef"
+	fakeRekorTreeDecimal = "81985529216486895"
+	// fakeRekorIndexOffset is the global log index of the fake Rekor's
+	// shard index 0.
+	fakeRekorIndexOffset = int64(1_000_000)
+)
+
+var (
+	anchorTestCalendarHosts = []string{"cal-a.example.test", "cal-b.example.test", "cal-c.example.test"}
+	anchorTestSourceHosts   = []string{"btc-a.example.test", "btc-b.example.test"}
+)
+
+// setAnchorTestOptions points the anchor settings at the test hosts.
+func setAnchorTestOptions(t *testing.T, rekorLogID string) {
+	t.Helper()
+	setFingerprintOptions(t, map[string]string{
+		"log_rekor_url":          anchorTestRekorURL,
+		"log_rekor_log_id":       rekorLogID,
+		"log_ots_calendars":      `["https://cal-a.example.test","https://cal-b.example.test","https://cal-c.example.test"]`,
+		"log_ots_upgrade_hosts":  `["` + anchorTestUpgradeHost + `"]`,
+		"log_btc_header_sources": `["https://btc-a.example.test/api","https://btc-b.example.test/api"]`,
+	})
+}
+
+// anchorTestRequest is a request the anchor code sent, with what its
+// deadline left at the time.
+type anchorTestRequest struct {
+	Host, Method, Path string
+	Header             http.Header
+	Body               []byte
+	HasDeadline        bool
+	Left               time.Duration
+}
+
+// anchorTestNet is the network of the anchor tests: Deps.HTTPClient dials
+// one TLS test server for every host name, the server's handler dispatches
+// on the Host header, and every request is recorded.
+type anchorTestNet struct {
+	mu       sync.Mutex
+	hosts    map[string]http.HandlerFunc
+	requests []anchorTestRequest
+	taken    int
+	next     http.RoundTripper
+}
+
+// useAnchorTestNet installs an anchorTestNet as Deps.HTTPClient, restored
+// after the test.
+func useAnchorTestNet(t *testing.T) *anchorTestNet {
+	t.Helper()
+	n := &anchorTestNet{hosts: map[string]http.HandlerFunc{}}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.mu.Lock()
+		handler := n.hosts[r.Host]
+		n.mu.Unlock()
+		if handler == nil {
+			http.NotFound(w, r)
+			return
+		}
+		handler(w, r)
+	}))
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, network, server.Listener.Addr().String())
+		},
+		// The test server's certificate names example.com.
+		TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"},
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	n.next = transport
+	previous := configuredDeps.Load()
+	var d Deps
+	if previous != nil {
+		d = *previous
+	}
+	d.HTTPClient = &http.Client{Transport: n}
+	Configure(d)
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	return n
+}
+
+func (n *anchorTestNet) handle(host string, handler http.HandlerFunc) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.hosts[host] = handler
+}
+
+func (n *anchorTestNet) RoundTrip(r *http.Request) (*http.Response, error) {
+	record := anchorTestRequest{Host: r.URL.Host, Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone()}
+	if deadline, ok := r.Context().Deadline(); ok {
+		record.HasDeadline, record.Left = true, time.Until(deadline)
+	}
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		record.Body = body
+		r = r.Clone(r.Context())
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	n.mu.Lock()
+	n.requests = append(n.requests, record)
+	n.mu.Unlock()
+	return n.next.RoundTrip(r)
+}
+
+// take returns the requests sent since the last take.
+func (n *anchorTestNet) take() []anchorTestRequest {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	requests := slices.Clone(n.requests[n.taken:])
+	n.taken = len(n.requests)
+	return requests
+}
+
+// all returns every request sent.
+func (n *anchorTestNet) all() []anchorTestRequest {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.requests)
+}
+
+// describeAnchorRequests returns "<method> <host><path>" of each request.
+func describeAnchorRequests(requests []anchorTestRequest) []string {
+	described := make([]string, len(requests))
+	for i, r := range requests {
+		described[i] = r.Method + " " + r.Host + r.Path
+	}
+	return described
+}
+
+// requireAnchorDeadlines checks that every request carried a deadline of
+// at most 30 seconds.
+func requireAnchorDeadlines(t *testing.T, requests []anchorTestRequest) {
+	t.Helper()
+	require.NotEmpty(t, requests)
+	for _, r := range requests {
+		require.True(t, r.HasDeadline, "%s %s%s has no deadline", r.Method, r.Host, r.Path)
+		assert.True(t, r.Left > 0 && r.Left <= anchorCallTimeout, "%s %s%s has %s left", r.Method, r.Host, r.Path, r.Left)
+	}
+}
+
+// fakeRekor is a Rekor instance for the anchor tests: its own ECDSA key,
+// an in-memory Merkle tree of entries, signed checkpoints and signed entry
+// timestamps. mode makes it misbehave: an HTTP status answers every
+// submission with that status; "close" drops the connection; "lost" stores
+// the entry but answers 503; "tamper" returns another body; "bad_set"
+// signs the entry timestamp over another time; "offhost_409" answers 409
+// with a Location on another host.
+type fakeRekor struct {
+	t      *testing.T
+	key    *ecdsa.PrivateKey
+	der    []byte
+	logID  string
+	mu     sync.Mutex
+	mode   string
+	hashes []tlog.Hash
+	bodies [][]byte
+	times  []int64
+	posts  [][]byte
+	reply  []byte
+}
+
+// newFakeRekor serves a fake Rekor at rekor.example.test. Its log already
+// holds five entries of others, so inclusion proofs have siblings.
+func newFakeRekor(t *testing.T, n *anchorTestNet) *fakeRekor {
+	t.Helper()
+	key, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{0x5a}, 32))
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	require.NoError(t, err)
+	sum := sha256.Sum256(der)
+	r := &fakeRekor{t: t, key: key, der: der, logID: hex.EncodeToString(sum[:])}
+	for i := range 5 {
+		r.add([]byte(fmt.Sprintf(`{"other":%d}`, i)), logTestNow-3600)
+	}
+	n.handle(anchorTestRekorHost, r.serve)
+	return r
+}
+
+func (r *fakeRekor) setMode(mode string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mode = mode
+}
+
+// takePosts returns the submitted bodies since the last call.
+func (r *fakeRekor) takePosts() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	posts := r.posts
+	r.posts = nil
+	return posts
+}
+
+func (r *fakeRekor) lastReply() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reply
+}
+
+// count reports how many entries hold body.
+func (r *fakeRekor) count(body []byte) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, b := range r.bodies {
+		if bytes.Equal(b, body) {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *fakeRekor) reader() tlog.HashReader {
+	return tlog.HashReaderFunc(func(indexes []int64) ([]tlog.Hash, error) {
+		hashes := make([]tlog.Hash, len(indexes))
+		for i, index := range indexes {
+			hashes[i] = r.hashes[index]
+		}
+		return hashes, nil
+	})
+}
+
+// add appends an entry integrated at time at and returns its shard index.
+// The caller holds r.mu, or the fake is not serving yet.
+func (r *fakeRekor) add(body []byte, at int64) int64 {
+	index := int64(len(r.bodies))
+	hashes, err := tlog.StoredHashes(index, body, r.reader())
+	assert.NoError(r.t, err)
+	r.hashes = append(r.hashes, hashes...)
+	r.bodies = append(r.bodies, slices.Clone(body))
+	r.times = append(r.times, at)
+	return index
+}
+
+func (r *fakeRekor) uuid(index int64) string {
+	leaf := tlog.RecordHash(r.bodies[index])
+	return fakeRekorTreeID + hex.EncodeToString(leaf[:])
+}
+
+// fakeRekorNoteSigner signs checkpoints as Rekor does: ECDSA P-256 over
+// SHA-256 of the note text, key hash from SHA-256 of the PKIX DER.
+type fakeRekorNoteSigner struct {
+	key *ecdsa.PrivateKey
+}
+
+func (s fakeRekorNoteSigner) Name() string { return anchorTestRekorHost }
+
+func (s fakeRekorNoteSigner) KeyHash() uint32 {
+	der, _ := x509.MarshalPKIXPublicKey(&s.key.PublicKey)
+	sum := sha256.Sum256(der)
+	return binary.BigEndian.Uint32(sum[:4])
+}
+
+func (s fakeRekorNoteSigner) Sign(msg []byte) ([]byte, error) {
+	sum := sha256.Sum256(msg)
+	return ecdsa.SignASN1(cryptorand.Reader, s.key, sum[:])
+}
+
+// fakeRekorCheckpoint is a Rekor checkpoint of a tree, signed with key.
+func fakeRekorCheckpoint(key *ecdsa.PrivateKey, size int64, root tlog.Hash) (string, error) {
+	text := fmt.Sprintf("%s - %s\n%d\n%s\n", anchorTestRekorHost, fakeRekorTreeDecimal, size, base64.StdEncoding.EncodeToString(root[:]))
+	signed, err := note.Sign(&note.Note{Text: text}, fakeRekorNoteSigner{key: key})
+	return string(signed), err
+}
+
+// entryReply is the reply {uuid: entry} of the entry at index, with its
+// inclusion proof in the current tree. The caller holds r.mu.
+func (r *fakeRekor) entryReply(index int64) []byte {
+	size := int64(len(r.bodies))
+	root, err := tlog.TreeHash(size, r.reader())
+	assert.NoError(r.t, err)
+	proof, err := tlog.ProveRecord(size, index, r.reader())
+	assert.NoError(r.t, err)
+	hashes := make([]string, len(proof))
+	for i, h := range proof {
+		hashes[i] = hex.EncodeToString(h[:])
+	}
+	body := r.bodies[index]
+	if r.mode == "tamper" {
+		body = bytes.Replace(body, []byte(`"algorithm":"sha256"`), []byte(`"algorithm":"sha512"`), 1)
+	}
+	bodyB64 := base64.StdEncoding.EncodeToString(body)
+	logIndex := fakeRekorIndexOffset + index
+	signedTime := r.times[index]
+	if r.mode == "bad_set" {
+		signedTime++
+	}
+	payload, err := CanonicalJSON(rekorSETPayload{Body: bodyB64, IntegratedTime: signedTime, LogID: r.logID, LogIndex: logIndex})
+	assert.NoError(r.t, err)
+	payloadHash := sha256.Sum256(payload)
+	set, err := ecdsa.SignASN1(cryptorand.Reader, r.key, payloadHash[:])
+	assert.NoError(r.t, err)
+	checkpoint, err := fakeRekorCheckpoint(r.key, size, root)
+	assert.NoError(r.t, err)
+	reply, err := common.Marshal(map[string]rekorEntry{r.uuid(index): {
+		Body: bodyB64, IntegratedTime: r.times[index], LogID: r.logID, LogIndex: logIndex,
+		Verification: &rekorVerification{
+			SignedEntryTimestamp: base64.StdEncoding.EncodeToString(set),
+			InclusionProof: &rekorInclusionProof{
+				Checkpoint: checkpoint, Hashes: hashes, LogIndex: index, RootHash: hex.EncodeToString(root[:]), TreeSize: size,
+			},
+		},
+	}})
+	assert.NoError(r.t, err)
+	r.reply = reply
+	return reply
+}
+
+func (r *fakeRekor) serve(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	const entries = "/api/v1/log/entries"
+	switch {
+	case req.Method == http.MethodGet && req.URL.Path == "/api/v1/log/publicKey":
+		_, _ = w.Write(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: r.der}))
+	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, entries+"/"):
+		for i := range r.bodies {
+			if r.uuid(int64(i)) == strings.TrimPrefix(req.URL.Path, entries+"/") {
+				_, _ = w.Write(r.entryReply(int64(i)))
+				return
+			}
+		}
+		http.NotFound(w, req)
+	case req.Method == http.MethodPost && req.URL.Path == entries:
+		body, err := io.ReadAll(req.Body)
+		assert.NoError(r.t, err)
+		r.posts = append(r.posts, body)
+		if status, err := strconv.Atoi(r.mode); err == nil {
+			w.WriteHeader(status)
+			return
+		}
+		switch r.mode {
+		case "close":
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if assert.NoError(r.t, err) {
+				_ = conn.Close()
+			}
+			return
+		case "offhost_409":
+			w.Header().Set("Location", "https://"+anchorTestEvilHost+entries+"/"+strings.Repeat("0", 80))
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if index := slices.IndexFunc(r.bodies, func(b []byte) bool { return bytes.Equal(b, body) }); index >= 0 {
+			w.Header().Set("Location", entries+"/"+r.uuid(int64(index)))
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		index := r.add(body, CurrentDeps().Now().Unix())
+		if r.mode == "lost" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write(r.entryReply(index))
+	default:
+		http.NotFound(w, req)
+	}
+}
+
+// fakeOTS is the OpenTimestamps calendars cal-a, cal-b and cal-c, the
+// upgrade host and the Bitcoin header sources btc-a and btc-b of the anchor
+// tests. A calendar answers a digest with fakeCalendarStamp and a pending
+// attestation naming pending[host]. An upgrade host in upgrade answers a
+// commitment with a Bitcoin attestation of a new block whose header both
+// sources serve ("agree"), or btc-b serves another header ("disagree");
+// otherwise it answers 404. An upgrade, once made, is answered again.
+type fakeOTS struct {
+	mu       sync.Mutex
+	refuse   map[string]bool
+	pending  map[string]string
+	upgrade  map[string]string
+	upgrades map[string][]byte
+	heights  map[string]uint64
+	headers  map[string]map[uint64][]byte
+	down     map[string]bool
+	height   uint64
+}
+
+func newFakeOTS(n *anchorTestNet) *fakeOTS {
+	o := &fakeOTS{
+		refuse: map[string]bool{}, pending: map[string]string{}, upgrade: map[string]string{}, upgrades: map[string][]byte{},
+		heights: map[string]uint64{}, headers: map[string]map[uint64][]byte{}, down: map[string]bool{}, height: 800_000,
+	}
+	for _, host := range anchorTestCalendarHosts {
+		o.pending[host] = "https://" + host
+		n.handle(host, o.serveCalendar)
+	}
+	n.handle(anchorTestUpgradeHost, o.serveCalendar)
+	for _, host := range anchorTestSourceHosts {
+		o.headers[host] = map[uint64][]byte{}
+		n.handle(host, o.serveSource)
+	}
+	return o
+}
+
+// set changes the fake under its lock.
+func (o *fakeOTS) set(change func(o *fakeOTS)) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	change(o)
+}
+
+// heightOf returns the block height of the upgrade host made for a
+// commitment.
+func (o *fakeOTS) heightOf(host string, commitment []byte) uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.heights[host+"/"+hex.EncodeToString(commitment)]
+}
+
+func (o *fakeOTS) serveCalendar(w http.ResponseWriter, r *http.Request) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/digest":
+		digest, err := io.ReadAll(r.Body)
+		if o.refuse[r.Host] || err != nil || len(digest) != sha256.Size {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(fakeCalendarStamp(digest, r.Host, o.pending[r.Host]).bytes())
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/timestamp/"):
+		commitmentHex := strings.TrimPrefix(r.URL.Path, "/timestamp/")
+		key := r.Host + "/" + commitmentHex
+		if reply, ok := o.upgrades[key]; ok {
+			_, _ = w.Write(reply)
+			return
+		}
+		commitment, err := hex.DecodeString(commitmentHex)
+		mode := o.upgrade[r.Host]
+		if mode == "" || err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		height := o.height
+		o.height++
+		stamp, merkleRoot := fakeBitcoinUpgrade(commitment, []byte("block of "+r.Host), height)
+		blockTime := uint32(CurrentDeps().Now().Unix() - 600)
+		header := mineTestBTCHeader(merkleRoot, blockTime, false)
+		o.headers["btc-a.example.test"][height] = header
+		o.headers["btc-b.example.test"][height] = header
+		if mode == "disagree" {
+			o.headers["btc-b.example.test"][height] = mineTestBTCHeader(merkleRoot, blockTime+1, false)
+		}
+		o.upgrades[key], o.heights[key] = stamp.bytes(), height
+		_, _ = w.Write(o.upgrades[key])
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// serveSource is an Esplora header source: block-height/<h> gives the
+// block hash, block/<hash>/header the header in hex.
+func (o *fakeOTS) serveSource(w http.ResponseWriter, r *http.Request) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.down[r.Host] {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	headers := o.headers[r.Host]
+	if heightText, ok := strings.CutPrefix(r.URL.Path, "/api/block-height/"); ok {
+		height, err := strconv.ParseUint(heightText, 10, 64)
+		if header, found := headers[height]; err == nil && found {
+			parsed, _ := parseBTCHeader(header)
+			_, _ = io.WriteString(w, parsed.Hash)
+			return
+		}
+	}
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/api/block/"); ok {
+		if hash, ok := strings.CutSuffix(rest, "/header"); ok {
+			for _, header := range headers {
+				if parsed, _ := parseBTCHeader(header); parsed.Hash == hash {
+					_, _ = io.WriteString(w, hex.EncodeToString(header))
+					return
+				}
+			}
+		}
+	}
+	http.NotFound(w, r)
+}
+
+// fakeOTSNonce is the nonce a test calendar appends to a digest.
+func fakeOTSNonce(host string) []byte {
+	sum := sha256.Sum256([]byte("nonce of " + host))
+	return sum[:16]
+}
+
+// fakeOTSCommitment is the commitment a test calendar promises to anchor:
+// SHA-256 of the digest and its nonce.
+func fakeOTSCommitment(digest []byte, host string) []byte {
+	sum := sha256.Sum256(slices.Concat(digest, fakeOTSNonce(host)))
+	return sum[:]
+}
+
+func testPendingAttestation(uri string) otsAttestation {
+	var payload bytes.Buffer
+	putOTSVarbytes(&payload, []byte(uri))
+	return otsAttestation{Tag: otsAttPending, Payload: payload.Bytes(), URI: uri}
+}
+
+func testBitcoinAttestation(height uint64) otsAttestation {
+	var payload bytes.Buffer
+	putOTSVaruint(&payload, height)
+	return otsAttestation{Tag: otsAttBitcoin, Payload: payload.Bytes(), Height: height}
+}
+
+// fakeCalendarStamp is a test calendar's answer to a digest: append the
+// calendar's nonce, SHA-256, and a pending attestation naming uri.
+func fakeCalendarStamp(digest []byte, host, uri string) *otsStamp {
+	nonce := fakeOTSNonce(host)
+	commitment := &otsStamp{Msg: fakeOTSCommitment(digest, host), Attestations: []otsAttestation{testPendingAttestation(uri)}}
+	appended := &otsStamp{Msg: slices.Concat(digest, nonce), Edges: []otsEdge{{Op: otsOp{Tag: otsOpSHA256}, Next: commitment}}}
+	return &otsStamp{Msg: slices.Clone(digest), Edges: []otsEdge{{Op: otsOp{Tag: otsOpAppend, Arg: nonce}, Next: appended}}}
+}
+
+// fakeBitcoinUpgrade is an upgrade of a commitment: prepend prefix,
+// SHA-256, and a Bitcoin attestation of height. It also returns the
+// attested message, the block's merkle root.
+func fakeBitcoinUpgrade(commitment, prefix []byte, height uint64) (*otsStamp, []byte) {
+	sum := sha256.Sum256(slices.Concat(prefix, commitment))
+	attested := &otsStamp{Msg: sum[:], Attestations: []otsAttestation{testBitcoinAttestation(height)}}
+	prepended := &otsStamp{Msg: slices.Concat(prefix, commitment), Edges: []otsEdge{{Op: otsOp{Tag: otsOpSHA256}, Next: attested}}}
+	return &otsStamp{Msg: slices.Clone(commitment), Edges: []otsEdge{{Op: otsOp{Tag: otsOpPrepend, Arg: prefix}, Next: prepended}}}, sum[:]
+}
+
+// mineTestBTCHeader returns a block header committing to merkleRoot that
+// claims the easiest regtest target (bits 0x207fffff), with the first nonce
+// whose hash meets that target, or with miss the first whose hash does not.
+func mineTestBTCHeader(merkleRoot []byte, blockTime uint32, miss bool) []byte {
+	header := make([]byte, btcHeaderSize)
+	binary.LittleEndian.PutUint32(header[0:4], 0x20000000)
+	copy(header[36:68], merkleRoot)
+	binary.LittleEndian.PutUint32(header[68:72], blockTime)
+	binary.LittleEndian.PutUint32(header[72:76], 0x207fffff)
+	target, _ := btcCompactTarget(0x207fffff)
+	for nonce := uint32(0); ; nonce++ {
+		binary.LittleEndian.PutUint32(header[76:80], nonce)
+		parsed, _ := parseBTCHeader(header)
+		hash, _ := new(big.Int).SetString(parsed.Hash, 16)
+		if (hash.Cmp(target) <= 0) != miss {
+			return header
+		}
+	}
+}
+
+// useEasyBitcoinTargets lets headers claim the easiest regtest target, so
+// the tests mine them in a few hashes; the default floor is restored after
+// the test.
+func useEasyBitcoinTargets(t *testing.T) {
+	t.Helper()
+	previous := btcMaxTarget
+	btcMaxTarget, _ = btcCompactTarget(0x207fffff)
+	t.Cleanup(func() { btcMaxTarget = previous })
+}
+
+// signTestCheckpoint appends an annotation and signs a checkpoint of the
+// grown tree.
+func signTestCheckpoint(t *testing.T, text string) *model.FpCheckpoint {
+	t.Helper()
+	appendTestAnnotation(t, text)
+	result, err := SignCheckpoint(context.Background())
+	require.NoError(t, err)
+	require.True(t, result.Created)
+	cp, err := model.GetFpCheckpoint(result.TreeSize)
+	require.NoError(t, err)
+	return cp
+}
+
+// anchorRow returns the anchor of kind of the checkpoint of tree size
+// size, or nil.
+func anchorRow(t *testing.T, size int64, kind string) *model.FpAnchor {
+	t.Helper()
+	rows, err := model.ListFpAnchors(0, size, 0)
+	require.NoError(t, err)
+	for _, row := range rows {
+		if row.Kind == kind {
+			return &row
+		}
+	}
+	return nil
+}
+
+// noticesOfKind keeps the recorded notices of kind.
+func noticesOfKind(notices []string, kind string) []string {
+	var kept []string
+	for _, notice := range notices {
+		if strings.HasPrefix(notice, kind+"/") {
+			kept = append(kept, notice)
+		}
+	}
+	return kept
+}
+
+// TestAnchorRekor anchors checkpoints in a fake Rekor. Submission: the
+// prepared body is the exact canonical hashedrekord, signed with the anchor
+// key and never signed again; 201 and 409 (with the entry read from the
+// Location) confirm the anchor with a receipt that verifies offline and
+// fails for every altered part; transport errors, 429 and 5xx back off
+// min(2^attempts, 24) hours with the same bytes; other statuses and entries
+// that do not verify fail with rekor_failed; every request has a 30 second
+// deadline; no key text reaches the server log. Task: the hourly run with
+// its due logic, the anchor key missing or not listed, Rekor down, a
+// refusing calendar, the anchor entries and the notices, and the status
+// view.
+func TestAnchorRekor(t *testing.T) {
+	t.Run("submission", func(t *testing.T) {
+		useTestDatabase(t)
+		f := useTestLog(t)
+		serverLog := captureServerLog(t)
+		ctx := context.Background()
+		anchorNet := useAnchorTestNet(t)
+		rekor := newFakeRekor(t, anchorNet)
+		setAnchorTestOptions(t, rekor.logID)
+		_, err := InitLog(ctx)
+		require.NoError(t, err)
+		signer, err := LoadAnchorSigner()
+		require.NoError(t, err)
+		_, keys, err := latestLogKeys(model.DB, 0)
+		require.NoError(t, err)
+
+		// The prepared body is the canonical hashedrekord of the signed
+		// checkpoint's SHA-256, signed with the anchor key; preparing
+		// again (a crash before the send) returns the stored bytes.
+		cp, err := model.GetFpCheckpoint(1)
+		require.NoError(t, err)
+		digest := sha256.Sum256([]byte(cp.SignedNote))
+		a, err := PrepareRekorAnchor(cp, signer, anchorTestRekorURL)
+		require.NoError(t, err)
+		var prepared rekorHashedRekord
+		require.NoError(t, common.UnmarshalJsonStr(string(a.RequestBody), &prepared))
+		publicPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: signer.PublicDER})
+		assert.Equal(t, `{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{"data":{"hash":{"algorithm":"sha256","value":"`+
+			hex.EncodeToString(digest[:])+`"}},"signature":{"content":"`+prepared.Spec.Signature.Content+
+			`","publicKey":{"content":"`+base64.StdEncoding.EncodeToString(publicPEM)+`"}}}}`, string(a.RequestBody))
+		signature, err := base64.StdEncoding.DecodeString(prepared.Spec.Signature.Content)
+		require.NoError(t, err)
+		assert.True(t, ecdsa.VerifyASN1(&signer.Key.PublicKey, digest[:], signature), "the body is signed with the anchor key")
+		assert.Equal(t, [6]any{model.FpAnchorStatusPrepared, hex.EncodeToString(digest[:]), int64(-1), logTestNow, 0, anchorTestRekorURL},
+			[6]any{a.Status, a.Digest, a.ExternalIndex, a.NextAttemptAt, a.Attempts, a.Target})
+		again, err := PrepareRekorAnchor(cp, signer, anchorTestRekorURL)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{a.Id, a.RequestBody}, [2]any{again.Id, again.RequestBody}, "a second prepare signs nothing new")
+		assert.Empty(t, anchorNet.take(), "preparing sends nothing")
+
+		// 201: the entry is verified and the anchor confirmed at its
+		// integrated time, with a receipt that verifies offline.
+		require.NoError(t, SubmitRekorAnchor(ctx, a))
+		requests := anchorNet.take()
+		require.Equal(t, []string{"GET rekor.example.test/api/v1/log/publicKey", "POST rekor.example.test/api/v1/log/entries"}, describeAnchorRequests(requests))
+		assert.Equal(t, string(a.RequestBody), string(requests[1].Body))
+		assert.Equal(t, "application/json", requests[1].Header.Get("Content-Type"))
+		leaf := tlog.RecordHash([]byte(a.RequestBody))
+		uuid := fakeRekorTreeID + hex.EncodeToString(leaf[:])
+		stored, err := model.GetFpAnchor(a.Id)
+		require.NoError(t, err)
+		assert.Equal(t, [6]any{model.FpAnchorStatusConfirmed, logTestNow, uuid, fakeRekorIndexOffset + 5, 0, ""},
+			[6]any{stored.Status, stored.ConfirmedAt, stored.ExternalID, stored.ExternalIndex, stored.Attempts, stored.LastError})
+		assert.Equal(t, [3]any{stored.Status, stored.ExternalID, stored.Receipt}, [3]any{a.Status, a.ExternalID, a.Receipt}, "the caller's anchor is updated too")
+		var receipt RekorReceipt
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.Receipt), &receipt))
+		assert.Equal(t, [7]any{uuid, fakeRekorIndexOffset + 5, int64(5), fakeRekorTreeID, logTestNow, rekor.logID, int64(6)},
+			[7]any{receipt.UUID, receipt.LogIndex, receipt.ShardLogIndex, receipt.TreeID, receipt.IntegratedTime, receipt.LogID, receipt.Inclusion.TreeSize})
+		body, err := base64.StdEncoding.DecodeString(receipt.BodyB64)
+		require.NoError(t, err)
+		assert.Equal(t, string(a.RequestBody), string(body))
+		raw, err := base64.StdEncoding.DecodeString(receipt.RawResponseB64)
+		require.NoError(t, err)
+		assert.Equal(t, string(rekor.lastReply()), string(raw), "the reply is kept verbatim")
+		assert.Equal(t, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rekor.der})), receipt.RekorPublicKeyPEM)
+		require.NoError(t, VerifyRekorReceipt(receipt, digest, keys.AnchorKeys, rekor.logID))
+
+		// Every altered part of the receipt fails the offline check.
+		otherKey, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{0x77}, 32))
+		require.NoError(t, err)
+		otherDER, err := x509.MarshalPKIXPublicKey(&otherKey.PublicKey)
+		require.NoError(t, err)
+		otherSum := sha256.Sum256(otherDER)
+		otherAnchorKey := AnchorKey{Algorithm: AnchorKeyAlgorithm, PublicKeyDER: base64.StdEncoding.EncodeToString(otherDER), KeyID: hex.EncodeToString(otherSum[:])}
+		root, err := parseLogHash(receipt.Inclusion.RootHash)
+		require.NoError(t, err)
+		biggerTree, err := fakeRekorCheckpoint(rekor.key, receipt.Inclusion.TreeSize+1, root)
+		require.NoError(t, err)
+		otherSigner, err := fakeRekorCheckpoint(otherKey, receipt.Inclusion.TreeSize, root)
+		require.NoError(t, err)
+		otherDigest := base64.StdEncoding.EncodeToString(bytes.Replace(body, []byte(hex.EncodeToString(digest[:])), []byte(strings.Repeat("0", 64)), 1))
+		tampered := []struct {
+			name   string
+			change func(r *RekorReceipt)
+			keys   []AnchorKey
+			logID  string
+			want   string
+		}{
+			{name: "another pinned log", logID: strings.Repeat("ab", 32), want: "does not match log_rekor_log_id"},
+			{name: "the Rekor key of another log", change: func(r *RekorReceipt) {
+				r.RekorPublicKeyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: otherDER}))
+			}, want: "does not match log_rekor_log_id"},
+			{name: "an entry of another log", change: func(r *RekorReceipt) { r.LogID = hex.EncodeToString(otherSum[:]) }, want: "from another log"},
+			{name: "an anchor key the log does not list", keys: []AnchorKey{otherAnchorKey}, want: "does not list at this checkpoint"},
+			{name: "a body of another digest", change: func(r *RekorReceipt) { r.BodyB64 = otherDigest }, want: "not a hashedrekord of the checkpoint digest"},
+			{name: "the uuid of another entry", change: func(r *RekorReceipt) { r.UUID = fakeRekorTreeID + strings.Repeat("0", 64) }, want: "uuid does not name the entry body"},
+			{name: "an altered proof hash", change: func(r *RekorReceipt) { r.Inclusion.Hashes[0] = strings.Repeat("00", 32) }, want: "inclusion proof does not verify"},
+			{name: "a proof of another index", change: func(r *RekorReceipt) { r.Inclusion.LogIndex-- }, want: "inclusion proof does not verify"},
+			{name: "a checkpoint of another tree", change: func(r *RekorReceipt) { r.Inclusion.Checkpoint = biggerTree }, want: "does not state the inclusion proof's tree"},
+			{name: "a checkpoint signed by another key", change: func(r *RekorReceipt) { r.Inclusion.Checkpoint = otherSigner }, want: "checkpoint signature does not verify"},
+			{name: "another integrated time", change: func(r *RekorReceipt) { r.IntegratedTime++ }, want: "signed entry timestamp does not verify"},
+			{name: "another global index", change: func(r *RekorReceipt) { r.LogIndex++ }, want: "signed entry timestamp does not verify"},
+		}
+		for _, c := range tampered {
+			r := receipt
+			r.Inclusion.Hashes = slices.Clone(receipt.Inclusion.Hashes)
+			if c.change != nil {
+				c.change(&r)
+			}
+			anchorKeys, logID := keys.AnchorKeys, rekor.logID
+			if c.keys != nil {
+				anchorKeys = c.keys
+			}
+			if c.logID != "" {
+				logID = c.logID
+			}
+			assert.ErrorContains(t, VerifyRekorReceipt(r, digest, anchorKeys, logID), c.want, c.name)
+		}
+
+		// Transport errors, 429 and 5xx back off min(2^attempts, 24) hours
+		// and resend the stored bytes.
+		cp2 := signTestCheckpoint(t, "backoff")
+		a2, err := PrepareRekorAnchor(cp2, signer, anchorTestRekorURL)
+		require.NoError(t, err)
+		backoff := []struct {
+			mode, class string
+			hours       int64
+		}{
+			{"503", "http_503", 2}, {"429", "http_429", 4}, {"close", "transport", 8},
+			{"500", "http_500", 16}, {"503", "http_503", 24}, {"502", "http_502", 24},
+		}
+		for i, b := range backoff {
+			rekor.setMode(b.mode)
+			f.now.Add(3600)
+			require.NoError(t, SubmitRekorAnchor(ctx, a2), b.mode)
+			stored, err := model.GetFpAnchor(a2.Id)
+			require.NoError(t, err)
+			assert.Equal(t, [4]any{model.FpAnchorStatusPrepared, i + 1, f.now.Load() + b.hours*3600, b.class},
+				[4]any{stored.Status, stored.Attempts, stored.NextAttemptAt, stored.LastError}, "attempt %d (%s)", i+1, b.mode)
+		}
+		assert.Empty(t, f.takeNotices(), "a retried anchor tells nobody")
+
+		// A reply lost after Rekor stored the entry: the resend gets 409,
+		// and the entry is read from the Location on the same host.
+		rekor.setMode("lost")
+		f.now.Add(3600)
+		lostAt := f.now.Load()
+		require.NoError(t, SubmitRekorAnchor(ctx, a2))
+		assert.Equal(t, [2]any{model.FpAnchorStatusPrepared, 7}, [2]any{a2.Status, a2.Attempts})
+		rekor.setMode("")
+		f.now.Add(3600)
+		anchorNet.take()
+		require.NoError(t, SubmitRekorAnchor(ctx, a2))
+		leaf2 := tlog.RecordHash([]byte(a2.RequestBody))
+		uuid2 := fakeRekorTreeID + hex.EncodeToString(leaf2[:])
+		assert.Equal(t, []string{"GET rekor.example.test/api/v1/log/publicKey", "POST rekor.example.test/api/v1/log/entries",
+			"GET rekor.example.test/api/v1/log/entries/" + uuid2}, describeAnchorRequests(anchorNet.take()))
+		stored, err = model.GetFpAnchor(a2.Id)
+		require.NoError(t, err)
+		assert.Equal(t, [4]any{model.FpAnchorStatusConfirmed, lostAt, uuid2, ""}, [4]any{stored.Status, stored.ConfirmedAt, stored.ExternalID, stored.LastError})
+		posts := rekor.takePosts()
+		require.Len(t, posts, len(backoff)+3)
+		for _, post := range posts[1:] {
+			assert.Equal(t, string(a2.RequestBody), string(post), "every resend is byte-identical")
+		}
+		assert.Equal(t, 1, rekor.count([]byte(a2.RequestBody)), "Rekor holds the anchor once")
+
+		// Other statuses and entries that do not verify fail for good and
+		// tell root.
+		failures := []struct {
+			name, mode, class, logID string
+		}{
+			{name: "a client error", mode: "400", class: "http_400"},
+			{name: "an entry body that differs", mode: "tamper", class: "verification_failed"},
+			{name: "a signed entry timestamp that does not verify", mode: "bad_set", class: "verification_failed"},
+			{name: "a conflict located on another host", mode: "offhost_409", class: "http_409"},
+			{name: "a Rekor key that is not the pinned log", class: "log_key_mismatch", logID: strings.Repeat("cd", 32)},
+		}
+		for _, c := range failures {
+			cp := signTestCheckpoint(t, c.name)
+			a, err := PrepareRekorAnchor(cp, signer, anchorTestRekorURL)
+			require.NoError(t, err)
+			rekor.setMode(c.mode)
+			if c.logID != "" {
+				setFingerprintOptions(t, map[string]string{"log_rekor_log_id": c.logID})
+			}
+			require.NoError(t, SubmitRekorAnchor(ctx, a), c.name)
+			setFingerprintOptions(t, map[string]string{"log_rekor_log_id": rekor.logID})
+			stored, err := model.GetFpAnchor(a.Id)
+			require.NoError(t, err)
+			class, _, _ := strings.Cut(stored.LastError, ":")
+			assert.Equal(t, [2]any{model.FpAnchorStatusFailed, c.class}, [2]any{stored.Status, class}, c.name)
+			assert.Equal(t, []string{fmt.Sprintf("rekor_failed/anchor:%d/map[Class:%s Id:%d Size:%d]", a.Id, c.class, a.Id, cp.TreeSize)}, f.takeNotices(), c.name)
+			anchorNet.take()
+			require.Error(t, SubmitRekorAnchor(ctx, stored), "a failed anchor is not sent again")
+			assert.Empty(t, anchorNet.take(), c.name)
+		}
+		rekor.setMode("")
+
+		// Every request had a 30 second deadline, and no key text reached
+		// the server log, a request or a stored row.
+		requireAnchorDeadlines(t, anchorNet.all())
+		anchorSecret := strings.Split(f.anchor, "\n")[1]
+		assert.NotContains(t, serverLog.String(), anchorSecret)
+		for _, r := range anchorNet.all() {
+			assert.NotContains(t, string(r.Body), anchorSecret)
+		}
+		var rows []model.FpAnchor
+		require.NoError(t, model.DB.Find(&rows).Error)
+		for _, row := range rows {
+			assert.NotContains(t, string(row.Receipt)+string(row.RequestBody)+row.LastError, anchorSecret)
+		}
+	})
+
+	t.Run("task", func(t *testing.T) {
+		useTestDatabase(t)
+		f := useTestLog(t)
+		ctx := context.Background()
+		anchorNet := useAnchorTestNet(t)
+		rekor := newFakeRekor(t, anchorNet)
+		ots := newFakeOTS(anchorNet)
+		useEasyBitcoinTargets(t)
+		setAnchorTestOptions(t, rekor.logID)
+		ots.set(func(o *fakeOTS) {
+			for _, host := range anchorTestCalendarHosts {
+				o.upgrade[host] = "agree"
+			}
+		})
+		_, err := InitLog(ctx)
+		require.NoError(t, err)
+		start := f.now.Load()
+		hour := func(h int64) int64 { return start + h*3600 }
+		runAt := func(h int64) (AnchorSummary, error) {
+			f.now.Store(hour(h))
+			return RunAnchorTask(ctx)
+		}
+		run := func(h int64) AnchorSummary {
+			t.Helper()
+			summary, err := runAt(h)
+			require.NoError(t, err, "hour %d", h)
+			return summary
+		}
+		anchorEntries := func() []model.FpLogEntry {
+			t.Helper()
+			entries, err := model.ListFpLogEntries(model.FpLogEntryFilter{Type: string(LogEntryAnchor)}, 0, 0)
+			require.NoError(t, err)
+			return entries
+		}
+		calendarRefs := func(at int64, hosts ...string) []OTSAnchorRef {
+			refs := make([]OTSAnchorRef, len(hosts))
+			for i, host := range hosts {
+				refs[i] = OTSAnchorRef{Calendar: "https://" + host, SubmittedAt: at}
+			}
+			return refs
+		}
+
+		// Hour 0: the first set anchors checkpoint 1 in Rekor and at every
+		// calendar, and the anchor entry is appended once.
+		assert.Equal(t, AnchorSummary{Rekor: 1, OTSSubmitted: 3, AnchorEntries: 1}, run(0))
+		assert.Empty(t, f.takeNotices())
+		rekor1 := anchorRow(t, 1, model.FpAnchorKindRekor)
+		require.NotNil(t, rekor1)
+		assert.Equal(t, [2]any{model.FpAnchorStatusConfirmed, fakeRekorIndexOffset + 5}, [2]any{rekor1.Status, rekor1.ExternalIndex})
+		entries := anchorEntries()
+		require.Len(t, entries, 1)
+		assert.Equal(t, "checkpoint:1", entries[0].Subject)
+		assert.Equal(t, AnchorBody{CheckpointSize: 1, CheckpointSHA256: rekor1.Digest,
+			Rekor: &RekorAnchorRef{URL: anchorTestRekorURL, UUID: rekor1.ExternalID, LogIndex: rekor1.ExternalIndex, IntegratedTime: start},
+			OTS:   calendarRefs(start, anchorTestCalendarHosts...)}, logEntryBody[AnchorBody](t, entries[0]))
+		rows, err := model.ListFpAnchors(0, 1, 0)
+		require.NoError(t, err)
+		require.Len(t, rows, 4)
+		for _, row := range rows[1:] {
+			assert.Equal(t, [3]any{model.FpAnchorKindOTS, model.FpAnchorStatusPending, hour(6)}, [3]any{row.Kind, row.Status, row.NextAttemptAt}, row.Target)
+		}
+		requireLogConsistent(t)
+		assert.Equal(t, AnchorSummary{}, run(0), "a second run has nothing to do")
+		assert.Len(t, anchorEntries(), 1)
+
+		// A newer checkpoint is not anchored before 23 hours; at hour 6
+		// the proofs are confirmed.
+		cp2 := signTestCheckpoint(t, "second")
+		assert.Equal(t, AnchorSummary{}, run(1))
+		assert.Equal(t, AnchorSummary{OTSConfirmed: 3}, run(6))
+		assert.Nil(t, anchorRow(t, cp2.TreeSize, model.FpAnchorKindOTS))
+
+		// Hour 23 without an anchor key: Rekor is skipped and root is
+		// told; OpenTimestamps runs on. Hour 24 with a key the log does
+		// not list: still no Rekor anchor. Hour 25 with the listed key:
+		// the set is completed and logged.
+		t.Setenv(EnvAnchorKey, "")
+		assert.Equal(t, AnchorSummary{OTSSubmitted: 3}, run(23))
+		assert.Equal(t, []string{"anchor_key_missing/log/map[]"}, f.takeNotices())
+		t.Setenv(EnvAnchorKey, newAnchorTestKey(t, 0x22))
+		assert.Equal(t, AnchorSummary{}, run(24))
+		assert.Equal(t, []string{"anchor_key_missing/log/map[]"}, f.takeNotices())
+		assert.Nil(t, anchorRow(t, cp2.TreeSize, model.FpAnchorKindRekor))
+		t.Setenv(EnvAnchorKey, f.anchor)
+		assert.Equal(t, AnchorSummary{Rekor: 1, AnchorEntries: 1}, run(25))
+		assert.Empty(t, f.takeNotices())
+		entries = anchorEntries()
+		require.Len(t, entries, 2)
+		assert.Equal(t, calendarRefs(hour(23), anchorTestCalendarHosts...), logEntryBody[AnchorBody](t, entries[1]).OTS)
+
+		// Hour 48, Rekor answers 503: the set waits for its Rekor anchor,
+		// whose retry is skipped while the key is missing.
+		cp3 := signTestCheckpoint(t, "third")
+		rekor.setMode("503")
+		assert.Equal(t, AnchorSummary{OTSSubmitted: 3, OTSConfirmed: 3}, run(48))
+		rekor3 := anchorRow(t, cp3.TreeSize, model.FpAnchorKindRekor)
+		assert.Equal(t, [3]any{model.FpAnchorStatusPrepared, 1, hour(50)}, [3]any{rekor3.Status, rekor3.Attempts, rekor3.NextAttemptAt})
+		t.Setenv(EnvAnchorKey, "")
+		assert.Equal(t, AnchorSummary{}, run(50))
+		assert.Equal(t, []string{"anchor_key_missing/log/map[]"}, f.takeNotices())
+		assert.Equal(t, 1, anchorRow(t, cp3.TreeSize, model.FpAnchorKindRekor).Attempts)
+		t.Setenv(EnvAnchorKey, f.anchor)
+		assert.Equal(t, AnchorSummary{}, run(50))
+		rekor3 = anchorRow(t, cp3.TreeSize, model.FpAnchorKindRekor)
+		assert.Equal(t, [2]any{2, hour(54)}, [2]any{rekor3.Attempts, rekor3.NextAttemptAt})
+		rekor.setMode("")
+		assert.Equal(t, AnchorSummary{Rekor: 1, OTSConfirmed: 3, AnchorEntries: 1}, run(54))
+		assert.Empty(t, f.takeNotices())
+		assert.Len(t, anchorEntries(), 3)
+
+		// Hour 77, cal-c refuses: it is asked again every hour while the
+		// set is younger than 24 hours. With two calendars the set is
+		// logged only once 24 hours have passed, and root is told.
+		cp4 := signTestCheckpoint(t, "fourth")
+		rekor.setMode("503")
+		ots.set(func(o *fakeOTS) { o.refuse["cal-c.example.test"] = true })
+		summary, err := runAt(77)
+		require.ErrorContains(t, err, "https://cal-c.example.test")
+		assert.Equal(t, AnchorSummary{OTSSubmitted: 2}, summary)
+		summary, err = runAt(78)
+		require.ErrorContains(t, err, "https://cal-c.example.test")
+		assert.Equal(t, AnchorSummary{}, summary)
+		rekor.setMode("")
+		summary, err = runAt(79)
+		require.ErrorContains(t, err, "https://cal-c.example.test")
+		assert.Equal(t, AnchorSummary{Rekor: 1}, summary)
+		summary, err = runAt(83)
+		require.ErrorContains(t, err, "https://cal-c.example.test")
+		assert.Equal(t, AnchorSummary{OTSConfirmed: 2}, summary)
+		assert.Len(t, anchorEntries(), 3)
+		assert.Empty(t, f.takeNotices())
+		anchorNet.take()
+		assert.Equal(t, AnchorSummary{AnchorEntries: 1}, run(101))
+		assert.NotContains(t, describeAnchorRequests(anchorNet.take()), "POST cal-c.example.test/digest", "the window has closed")
+		assert.Equal(t, []string{fmt.Sprintf("ots_calendars_short/checkpoint:%d/map[Accepted:2 Size:%d]", cp4.TreeSize, cp4.TreeSize)}, f.takeNotices())
+		entries = anchorEntries()
+		require.Len(t, entries, 4)
+		assert.Equal(t, calendarRefs(hour(77), "cal-a.example.test", "cal-b.example.test"), logEntryBody[AnchorBody](t, entries[3]).OTS)
+
+		// Hour 116: no Rekor anchor was confirmed for 37 hours. The short
+		// set is reported again while it is younger than 48 hours; NotifyRoot
+		// sends one notice per subject and day.
+		ots.set(func(o *fakeOTS) { o.refuse["cal-c.example.test"] = false })
+		cp5 := signTestCheckpoint(t, "fifth")
+		rekor.setMode("503")
+		assert.Equal(t, AnchorSummary{OTSSubmitted: 3}, run(116))
+		assert.Equal(t, []string{fmt.Sprintf("ots_calendars_short/checkpoint:%d/map[Accepted:2 Size:%d]", cp4.TreeSize, cp4.TreeSize),
+			"anchor_overdue/log/map[Hours:37]"}, f.takeNotices())
+		requireLogConsistent(t)
+		requireAnchorDeadlines(t, anchorNet.all())
+
+		// The status view counts the anchors by kind and status, shows the
+		// newest of each and the recent notices about the log.
+		require.NoError(t, model.MarkFpAdminNotice(NoticeAnchorOverdue, "log", hour(116), `{"Hours":37}`))
+		require.NoError(t, model.MarkFpAdminNotice(NoticeBankLow, "bank:l1:model-e", hour(117), `{}`))
+		status, err := GetLogStatus()
+		require.NoError(t, err)
+		counts := map[string]int64{}
+		for _, g := range status.Anchors {
+			counts[g.Kind+"/"+g.Status] = g.Count
+		}
+		assert.Equal(t, map[string]int64{"ots/confirmed": 11, "ots/pending": 3, "rekor/confirmed": 4, "rekor/prepared": 1}, counts)
+		rekor5 := anchorRow(t, cp5.TreeSize, model.FpAnchorKindRekor)
+		require.Len(t, status.Anchors, 4)
+		assert.Equal(t, LogAnchorGroup{Kind: model.FpAnchorKindRekor, Status: model.FpAnchorStatusPrepared, Count: 1, Latest: LogAnchorStatusRow{
+			Id: rekor5.Id, CheckpointSize: cp5.TreeSize, Target: anchorTestRekorURL, CreatedAt: hour(116), Attempts: 1, NextAttemptAt: hour(118), LastError: "http_503",
+		}}, status.Anchors[3])
+		assert.Equal(t, []LogNoticeView{{Kind: NoticeAnchorOverdue, Subject: "log", LastSentAt: hour(116), SentCount: 1, LastDetail: `{"Hours":37}`}}, status.Notices)
+	})
+}
+
+// TestAnchorOTS checks the OpenTimestamps proof format and the
+// OpenTimestamps anchors. Codec: a hand-assembled proof parses, serializes
+// byte for byte in the reference order, merges an upgrade and makes a .ots
+// file; unsupported ops parse; malformed proofs are refused; the upgrade
+// origin rules; the Bitcoin header checks. Anchors: the raw digest is
+// submitted with the OpenTimestamps headers and the receipt stored as
+// base64; a pending URI off the allowlist is never contacted; 404 is tried
+// again in 2 hours; agreeing header sources confirm at the block time,
+// disagreeing or single sources and the default difficulty floor keep the
+// proof pending; the .ots file; the 48 hour notice is sent once and only
+// marked after a send; after 14 days the proof fails; every request has a
+// 30 second deadline.
+func TestAnchorOTS(t *testing.T) {
+	t.Run("codec", func(t *testing.T) {
+		digest := make([]byte, 32)
+		for i := range digest {
+			digest[i] = byte(i + 1)
+		}
+		nonce := bytes.Repeat([]byte{0xaa}, 16)
+		uri := "https://cal.example.test"
+		bitcoinTag := []byte{0x05, 0x88, 0x96, 0x0d, 0x73, 0xd7, 0x19, 0x01}
+		pendingTag := []byte{0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e}
+		// Height 300 is ac 02 in LEB128; the URI is 24 bytes.
+		bitcoinAtt := slices.Concat([]byte{0x00}, bitcoinTag, []byte{0x02, 0xac, 0x02})
+		pendingAtt := slices.Concat([]byte{0x00}, pendingTag, []byte{0x19, 0x18}, []byte(uri))
+		// append nonce, sha256, then a fork of two attestations, sorted by
+		// tag as the reference client writes them.
+		fixture := slices.Concat([]byte{0xf0, 0x10}, nonce, []byte{0x08, 0xff}, bitcoinAtt, pendingAtt)
+		stamp, err := parseOTSStamp(fixture, digest)
+		require.NoError(t, err)
+		sum := sha256.Sum256(slices.Concat(digest, nonce))
+		commitment := sum[:]
+		leaves := stamp.leaves()
+		require.Len(t, leaves, 2)
+		assert.Equal(t, [4]any{commitment, uint64(300), commitment, uri}, [4]any{leaves[0].Msg, leaves[0].Att.Height, leaves[1].Msg, leaves[1].Att.URI})
+		assert.Equal(t, []OTSPending{{URI: uri, CommitmentHex: hex.EncodeToString(commitment)}}, stamp.pending())
+		assert.Equal(t, fixture, stamp.bytes(), "serialization is byte-identical")
+		reordered, err := parseOTSStamp(slices.Concat([]byte{0xf0, 0x10}, nonce, []byte{0x08, 0xff}, pendingAtt, bitcoinAtt), digest)
+		require.NoError(t, err)
+		assert.Equal(t, fixture, reordered.bytes(), "attestations are written in the reference order")
+		assert.Same(t, stamp.Edges[0].Next.Edges[0].Next, stamp.find(commitment))
+		assert.Nil(t, stamp.find(bytes.Repeat([]byte{0x01}, 32)))
+
+		// An upgrade merges into the node of its commitment, once.
+		pendingOnly, err := parseOTSStamp(slices.Concat([]byte{0xf0, 0x10}, nonce, []byte{0x08}, pendingAtt), digest)
+		require.NoError(t, err)
+		upgrade, err := parseOTSStamp(bitcoinAtt, commitment)
+		require.NoError(t, err)
+		pendingOnly.find(commitment).merge(upgrade)
+		assert.Equal(t, fixture, pendingOnly.bytes())
+		pendingOnly.find(commitment).merge(upgrade)
+		assert.Equal(t, fixture, pendingOnly.bytes(), "merging again adds nothing")
+
+		// The .ots file: magic, version 1, the sha256 file hash op, the
+		// digest and the timestamp.
+		magic := []byte("\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94")
+		file := otsFile(digest, stamp)
+		assert.Equal(t, slices.Concat(magic, []byte{0x01, 0x08}, digest, fixture), file)
+		fileDigest, fileStamp, err := parseOTSFile(file)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{digest, fixture}, [2]any{fileDigest, fileStamp.bytes()})
+		_, _, err = parseOTSFile(slices.Concat([]byte("not a proof"), file))
+		assert.ErrorContains(t, err, "bad magic")
+		_, _, err = parseOTSFile(slices.Concat(magic, []byte{0x02, 0x08}, digest, fixture))
+		assert.ErrorContains(t, err, "unsupported major version 2")
+
+		// An op outside the standard library parses and serializes, but
+		// the attestations below it cannot be used.
+		opaque := slices.Concat([]byte{0x03}, pendingAtt)
+		unsupported, err := parseOTSStamp(opaque, digest)
+		require.NoError(t, err)
+		assert.Nil(t, unsupported.leaves()[0].Msg)
+		assert.Empty(t, unsupported.pending())
+		assert.Equal(t, opaque, unsupported.bytes())
+
+		pendingWith := func(u string) []byte {
+			var payload, out bytes.Buffer
+			putOTSVarbytes(&payload, []byte(u))
+			out.WriteByte(0x00)
+			out.Write(pendingTag)
+			putOTSVarbytes(&out, payload.Bytes())
+			return out.Bytes()
+		}
+		_, err = parseOTSStamp(slices.Concat(bytes.Repeat([]byte{0x08}, otsMaxDepth), bitcoinAtt), digest)
+		require.NoError(t, err, "a proof at the depth limit parses")
+		refusals := []struct {
+			name string
+			data []byte
+			want string
+		}{
+			{"unknown op", slices.Concat([]byte{0x42}, bitcoinAtt), "unknown op tag 0x42"},
+			{"truncated", fixture[:len(fixture)-1], "truncated"},
+			{"trailing bytes", slices.Concat(fixture, []byte{0x00}), "1 trailing bytes"},
+			{"illegal URI character", slices.Concat([]byte{0x08}, pendingWith("https://cal.example.test/?x")), "illegal character"},
+			{"URI too long", slices.Concat([]byte{0x08}, pendingWith("https://"+strings.Repeat("a", 993))), "more than 1000"},
+			{"nested too deeply", slices.Concat(bytes.Repeat([]byte{0x08}, otsMaxDepth+1), bitcoinAtt), "nested too deeply"},
+			{"empty append argument", slices.Concat([]byte{0xf0, 0x00}, bitcoinAtt), "empty append"},
+			// 4096 is 80 20 in LEB128: the argument fits, the result does not.
+			{"result too long", slices.Concat([]byte{0xf0, 0x80, 0x20}, bytes.Repeat([]byte{0x01}, 4096), bitcoinAtt), "more than 4096"},
+			// 8193 is 81 40 in LEB128.
+			{"payload too long", slices.Concat([]byte{0x00}, bitcoinTag, []byte{0x81, 0x40}), "more than 8192"},
+		}
+		for _, r := range refusals {
+			_, err := parseOTSStamp(r.data, digest)
+			assert.ErrorContains(t, err, r.want, r.name)
+		}
+
+		// Upgrades are fetched from the calendar the digest went to or an
+		// https origin on the upgrade host list, nothing else.
+		bases := []struct {
+			uri, base string
+			ok        bool
+		}{
+			{"https://cal-a.example.test", "https://cal-a.example.test", true},
+			{"https://upgrade.example.test", "https://upgrade.example.test", true},
+			{"https://Upgrade.Example.Test:443/", "https://upgrade.example.test", true},
+			{"http://upgrade.example.test", "", false},
+			{"https://upgrade.example.test:8443", "", false},
+			{"https://upgrade.example.test/calendar", "", false},
+			{"https://upgrade.example.test?x=1", "", false},
+			{"https://user@upgrade.example.test", "", false},
+			{"https://evil.example.test", "", false},
+			{"https://upgrade.example.test.evil.example.test", "", false},
+		}
+		for _, b := range bases {
+			base, ok := otsUpgradeBase(b.uri, "https://cal-a.example.test", []string{anchorTestUpgradeHost})
+			assert.Equal(t, [2]any{b.base, b.ok}, [2]any{base, ok}, b.uri)
+		}
+
+		// Bitcoin headers: the hash and merkle root must match and the
+		// proof of work must meet both the header's target and the floor
+		// of 2^190.
+		assert.Equal(t, new(big.Int).Lsh(big.NewInt(1), 190), btcMaxTarget)
+		merkleRoot := bytes.Repeat([]byte{0x42}, 32)
+		header := mineTestBTCHeader(merkleRoot, 1_800_000_000, false)
+		parsed, err := parseBTCHeader(header)
+		require.NoError(t, err)
+		missed, err := parseBTCHeader(mineTestBTCHeader(merkleRoot, 1_800_000_000, true))
+		require.NoError(t, err)
+		negative := slices.Clone(header)
+		binary.LittleEndian.PutUint32(negative[72:76], 0x20800000)
+		negativeParsed, err := parseBTCHeader(negative)
+		require.NoError(t, err)
+		_, err = parseBTCHeader(header[:79])
+		assert.ErrorIs(t, err, errBTCHeaderMismatch)
+		easy, _ := btcCompactTarget(0x207fffff)
+		checks := []struct {
+			name   string
+			header btcHeader
+			hash   string
+			root   []byte
+			floor  *big.Int
+			want   error
+		}{
+			{"a header meeting its target", parsed, parsed.Hash, merkleRoot, easy, nil},
+			{"the default difficulty floor", parsed, parsed.Hash, merkleRoot, btcMaxTarget, errBTCProofOfWork},
+			{"a hash above the target", missed, missed.Hash, merkleRoot, easy, errBTCProofOfWork},
+			{"another merkle root", parsed, parsed.Hash, bytes.Repeat([]byte{0x43}, 32), easy, errBTCHeaderMismatch},
+			{"another block's hash", parsed, missed.Hash, merkleRoot, easy, errBTCHeaderMismatch},
+			{"a negative target", negativeParsed, negativeParsed.Hash, merkleRoot, easy, errBTCProofOfWork},
+		}
+		defaultFloor := btcMaxTarget
+		for _, c := range checks {
+			btcMaxTarget = c.floor
+			err := checkBTCHeader(c.header, c.hash, c.root)
+			btcMaxTarget = defaultFloor
+			if c.want == nil {
+				assert.NoError(t, err, c.name)
+			} else {
+				assert.ErrorIs(t, err, c.want, c.name)
+			}
+		}
+	})
+
+	t.Run("anchors", func(t *testing.T) {
+		useTestDatabase(t)
+		f := useTestLog(t)
+		ctx := context.Background()
+		anchorNet := useAnchorTestNet(t)
+		rekor := newFakeRekor(t, anchorNet)
+		ots := newFakeOTS(anchorNet)
+		useEasyBitcoinTargets(t)
+		setAnchorTestOptions(t, rekor.logID)
+		uris := map[string]string{
+			"cal-a.example.test": "https://cal-a.example.test",
+			"cal-b.example.test": "https://" + anchorTestUpgradeHost,
+			"cal-c.example.test": "https://" + anchorTestEvilHost,
+		}
+		ots.set(func(o *fakeOTS) { maps.Copy(o.pending, uris) })
+		_, err := InitLog(ctx)
+		require.NoError(t, err)
+		cp, err := model.GetFpCheckpoint(1)
+		require.NoError(t, err)
+		digest := sha256.Sum256([]byte(cp.SignedNote))
+		start := f.now.Load()
+		hour := func(h int64) int64 { return start + h*3600 }
+		run := func(h int64) AnchorSummary {
+			t.Helper()
+			f.now.Store(hour(h))
+			summary, err := RunAnchorTask(ctx)
+			require.NoError(t, err, "hour %d", h)
+			return summary
+		}
+		otsRows := func() map[string]model.FpAnchor {
+			t.Helper()
+			rows, err := model.ListFpAnchors(0, 1, 0)
+			require.NoError(t, err)
+			byHost := map[string]model.FpAnchor{}
+			for _, row := range rows {
+				if row.Kind == model.FpAnchorKindOTS {
+					byHost[strings.TrimPrefix(row.Target, "https://")] = row
+				}
+			}
+			return byHost
+		}
+		receiptOf := func(a model.FpAnchor) OTSReceipt {
+			t.Helper()
+			var receipt OTSReceipt
+			require.NoError(t, common.UnmarshalJsonStr(string(a.Receipt), &receipt))
+			return receipt
+		}
+		commitment := func(host string) []byte { return fakeOTSCommitment(digest[:], host) }
+
+		// Hour 0: each calendar gets the raw digest with the
+		// OpenTimestamps headers; its reply is stored verbatim as base64.
+		assert.Equal(t, AnchorSummary{Rekor: 1, OTSSubmitted: 3, AnchorEntries: 1}, run(0))
+		var submits []anchorTestRequest
+		for _, r := range anchorNet.take() {
+			if r.Path == "/digest" {
+				submits = append(submits, r)
+			}
+		}
+		require.Len(t, submits, 3)
+		for _, r := range submits {
+			assert.Equal(t, [4]any{http.MethodPost, digest[:], "application/vnd.opentimestamps.v1", "application/x-www-form-urlencoded"},
+				[4]any{r.Method, r.Body, r.Header.Get("Accept"), r.Header.Get("Content-Type")}, r.Host)
+		}
+		rows := otsRows()
+		require.Len(t, rows, 3)
+		for host, uri := range uris {
+			row := rows[host]
+			reply := base64.StdEncoding.EncodeToString(fakeCalendarStamp(digest[:], host, uri).bytes())
+			assert.Equal(t, OTSReceipt{Calendar: "https://" + host, SubmittedAt: start, ReceiptB64: reply, TimestampB64: reply,
+				Pending: []OTSPending{{URI: uri, CommitmentHex: hex.EncodeToString(commitment(host))}}}, receiptOf(row), host)
+			assert.Equal(t, [3]any{model.FpAnchorStatusPending, hour(6), hex.EncodeToString(digest[:])}, [3]any{row.Status, row.NextAttemptAt, row.Digest}, host)
+			assert.False(t, strings.ContainsFunc(string(row.Receipt), func(r rune) bool { return r < 0x20 || r > 0x7e }), "the receipt is ASCII text")
+		}
+
+		// Hour 6: no proof is in a block yet (404), so each is asked again
+		// in 2 hours. The pending URI off the allowlist is never contacted.
+		assert.Equal(t, AnchorSummary{}, run(6))
+		assert.Equal(t, []string{
+			"GET cal-a.example.test/timestamp/" + hex.EncodeToString(commitment("cal-a.example.test")),
+			"GET upgrade.example.test/timestamp/" + hex.EncodeToString(commitment("cal-b.example.test")),
+		}, describeAnchorRequests(anchorNet.take()))
+		rows = otsRows()
+		for host, lastError := range map[string]string{"cal-a.example.test": "", "cal-b.example.test": "", "cal-c.example.test": "pending_uri_not_allowed"} {
+			assert.Equal(t, [3]any{model.FpAnchorStatusPending, hour(8), lastError}, [3]any{rows[host].Status, rows[host].NextAttemptAt, rows[host].LastError}, host)
+		}
+
+		// Hour 8: cal-a's proof reaches a block both header sources agree
+		// on and is confirmed at the block's time. cal-b's proof names a
+		// block btc-b reports another header for: it stays pending.
+		ots.set(func(o *fakeOTS) {
+			o.upgrade["cal-a.example.test"] = "agree"
+			o.upgrade[anchorTestUpgradeHost] = "disagree"
+		})
+		assert.Equal(t, AnchorSummary{OTSConfirmed: 1}, run(8))
+		rows = otsRows()
+		confirmedA := rows["cal-a.example.test"]
+		receiptA := receiptOf(confirmedA)
+		require.NotNil(t, receiptA.Bitcoin)
+		heightA := ots.heightOf("cal-a.example.test", commitment("cal-a.example.test"))
+		var headerA []byte
+		ots.set(func(o *fakeOTS) { headerA = o.headers["btc-a.example.test"][heightA] })
+		parsedA, err := parseBTCHeader(headerA)
+		require.NoError(t, err)
+		blockTime := hour(8) - 600
+		assert.Equal(t, OTSBitcoin{Height: heightA, BlockHash: parsedA.Hash, MerkleRoot: hex.EncodeToString(parsedA.MerkleRoot), BlockTime: blockTime,
+			Sources: []string{"https://btc-a.example.test/api", "https://btc-b.example.test/api"}}, *receiptA.Bitcoin)
+		assert.Equal(t, [3]any{model.FpAnchorStatusConfirmed, blockTime, ""}, [3]any{confirmedA.Status, confirmedA.ConfirmedAt, confirmedA.LastError})
+		assert.Equal(t, [3]any{model.FpAnchorStatusPending, "btc_sources_disagree", hour(10)},
+			[3]any{rows["cal-b.example.test"].Status, rows["cal-b.example.test"].LastError, rows["cal-b.example.test"].NextAttemptAt})
+		assert.Nil(t, receiptOf(rows["cal-b.example.test"]).Bitcoin)
+
+		// The .ots file of cal-a's anchor holds the stored timestamp with
+		// the Bitcoin attestation of the block's merkle root; anchors
+		// without a proof have no file.
+		file, err := LogAnchorOTSFile(confirmedA.Id)
+		require.NoError(t, err)
+		fileDigest, fileStamp, err := parseOTSFile(file)
+		require.NoError(t, err)
+		stored, err := base64.StdEncoding.DecodeString(receiptA.TimestampB64)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{digest[:], stored}, [2]any{fileDigest, fileStamp.bytes()})
+		var attested []otsLeaf
+		for _, leaf := range fileStamp.leaves() {
+			if leaf.Att.Tag == otsAttBitcoin {
+				attested = append(attested, leaf)
+			}
+		}
+		require.Len(t, attested, 1)
+		assert.Equal(t, [2]any{heightA, parsedA.MerkleRoot}, [2]any{attested[0].Att.Height, attested[0].Msg})
+		for _, id := range []int64{anchorRow(t, 1, model.FpAnchorKindRekor).Id, 999_999} {
+			_, err := LogAnchorOTSFile(id)
+			key, params := fpMessageKey(t, err)
+			assert.Equal(t, [2]any{"Anchor {{id}} has no OpenTimestamps proof", map[string]any{"id": id}}, [2]any{key, params})
+		}
+
+		// Hour 10: btc-b does not answer, and one source is not enough.
+		// Hour 12: btc-b agrees, but the header's easy target is above the
+		// default floor. Hour 14: with easy targets it is confirmed.
+		ots.set(func(o *fakeOTS) { o.down["btc-b.example.test"] = true })
+		assert.Equal(t, AnchorSummary{}, run(10))
+		assert.Equal(t, "btc_sources_disagree", otsRows()["cal-b.example.test"].LastError)
+		heightB := ots.heightOf(anchorTestUpgradeHost, commitment("cal-b.example.test"))
+		ots.set(func(o *fakeOTS) {
+			o.down["btc-b.example.test"] = false
+			o.headers["btc-b.example.test"][heightB] = o.headers["btc-a.example.test"][heightB]
+		})
+		easy := btcMaxTarget
+		btcMaxTarget = new(big.Int).Lsh(big.NewInt(1), 190)
+		assert.Equal(t, AnchorSummary{}, run(12))
+		btcMaxTarget = easy
+		assert.Equal(t, [2]any{model.FpAnchorStatusPending, "btc_proof_of_work"}, [2]any{otsRows()["cal-b.example.test"].Status, otsRows()["cal-b.example.test"].LastError})
+		assert.Equal(t, AnchorSummary{OTSConfirmed: 1}, run(14))
+		confirmedB := otsRows()["cal-b.example.test"]
+		assert.Equal(t, [3]any{model.FpAnchorStatusConfirmed, hour(8) - 600, heightB}, [3]any{confirmedB.Status, confirmedB.ConfirmedAt, receiptOf(confirmedB).Bitcoin.Height})
+
+		// Hour 48: cal-c's proof is still pending. A notice that is not
+		// sent leaves alerted_at 0; hour 50 sends it and marks the anchor;
+		// hour 52 sends nothing.
+		pendingC := otsRows()["cal-c.example.test"]
+		f.takeNotices()
+		var unsent []string
+		recorder := logRootNotice
+		logRootNotice = func(kind, subject string, params map[string]any) (bool, error) {
+			unsent = append(unsent, kind+"/"+subject)
+			return false, nil
+		}
+		assert.Equal(t, AnchorSummary{}, run(48))
+		logRootNotice = recorder
+		assert.Contains(t, unsent, fmt.Sprintf("ots_unconfirmed/anchor:%d", pendingC.Id))
+		assert.Zero(t, otsRows()["cal-c.example.test"].AlertedAt)
+		assert.Equal(t, AnchorSummary{}, run(50))
+		assert.Equal(t, []string{fmt.Sprintf("ots_unconfirmed/anchor:%d/map[Id:%d Size:1]", pendingC.Id, pendingC.Id)},
+			noticesOfKind(f.takeNotices(), NoticeOTSUnconfirmed))
+		assert.Equal(t, hour(50), otsRows()["cal-c.example.test"].AlertedAt)
+		assert.Equal(t, AnchorSummary{}, run(52))
+		assert.Empty(t, noticesOfKind(f.takeNotices(), NoticeOTSUnconfirmed), "the notice is sent once")
+		status, err := GetLogStatus()
+		require.NoError(t, err)
+		require.Len(t, status.Anchors, 3)
+		assert.Equal(t, LogAnchorGroup{Kind: model.FpAnchorKindOTS, Status: model.FpAnchorStatusPending, Count: 1, Latest: LogAnchorStatusRow{
+			Id: pendingC.Id, CheckpointSize: 1, Target: "https://cal-c.example.test", CreatedAt: start, NextAttemptAt: hour(54),
+			LastError: "pending_uri_not_allowed", AlertedAt: hour(50),
+		}}, status.Anchors[1])
+
+		// After 14 days the proof fails.
+		assert.Equal(t, AnchorSummary{}, run(14*24))
+		failedC := otsRows()["cal-c.example.test"]
+		assert.Equal(t, [2]any{model.FpAnchorStatusFailed, "not confirmed within 14 days; pending_uri_not_allowed"}, [2]any{failedC.Status, failedC.LastError})
+		assert.Equal(t, AnchorSummary{}, run(14*24+2))
+
+		requireAnchorDeadlines(t, anchorNet.all())
+		for _, r := range anchorNet.all() {
+			assert.NotEqual(t, anchorTestEvilHost, r.Host, "a pending URI off the allowlist is never contacted")
+		}
+	})
 }

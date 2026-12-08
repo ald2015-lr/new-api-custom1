@@ -182,7 +182,7 @@ fingerprint.ots_unconfirmed_content: "The OpenTimestamps proof of anchor {{.Id}}
 fingerprint.rekor_failed_subject: "Model fingerprint audit: Rekor anchor failed"
 fingerprint.rekor_failed_content: "Rekor anchoring failed for anchor {{.Id}} (checkpoint of tree size {{.Size}}): {{.Class}}."
 fingerprint.anchor_key_missing_subject: "Model fingerprint audit: anchor key missing"
-fingerprint.anchor_key_missing_content: "The transparency log anchor key is not configured or cannot be read, so checkpoints are not anchored to Rekor. OpenTimestamps anchoring continues."
+fingerprint.anchor_key_missing_content: "The transparency log anchor key is not configured, cannot be read or is not listed in the log, so checkpoints are not anchored to Rekor. OpenTimestamps anchoring continues."
 fingerprint.audit_account_unfunded_subject: "Model fingerprint audit: audit account {{.Id}} has no balance"
 fingerprint.audit_account_unfunded_content: "Audit account {{.Id}} has run out of quota, so its audits stopped. Add quota to the account to resume them."
 fingerprint.audit_account_low_balance_subject: "Model fingerprint audit: audit account {{.Id}} balance is low"

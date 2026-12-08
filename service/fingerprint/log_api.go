@@ -404,7 +404,55 @@ type LogStatus struct {
 	AnchorKey          LogKeyStatus               `json:"anchor_key"`
 	LabelKeyReadable   bool                       `json:"label_key_readable"`
 	ConfigurationError map[string]*common.Message `json:"configuration_errors"`
+	// Anchors are the anchors by kind and status, each group with its
+	// newest anchor; Notices the recent root notices about the log and its
+	// anchors.
+	Anchors []LogAnchorGroup `json:"anchors"`
+	Notices []LogNoticeView  `json:"notices"`
 }
+
+// LogAnchorGroup is the anchors of one kind in one status: how many there
+// are and the newest of them.
+type LogAnchorGroup struct {
+	Kind   string             `json:"kind"`
+	Status string             `json:"status"`
+	Count  int64              `json:"count"`
+	Latest LogAnchorStatusRow `json:"latest"`
+}
+
+// LogAnchorStatusRow is an anchor as the status view shows it: where it
+// stands, its retries, its last failure class and when root was told about
+// it (alerted_at, 0 for never).
+type LogAnchorStatusRow struct {
+	Id             int64  `json:"id"`
+	CheckpointSize int64  `json:"checkpoint_size"`
+	Target         string `json:"target"`
+	CreatedAt      int64  `json:"created_at"`
+	ConfirmedAt    int64  `json:"confirmed_at"`
+	Attempts       int    `json:"attempts"`
+	NextAttemptAt  int64  `json:"next_attempt_at"`
+	LastError      string `json:"last_error"`
+	AlertedAt      int64  `json:"alerted_at"`
+}
+
+// LogNoticeView is a root notice about the log or its anchors as last sent:
+// its kind, subject, time, count and params.
+type LogNoticeView struct {
+	Kind       string `json:"kind"`
+	Subject    string `json:"subject"`
+	LastSentAt int64  `json:"last_sent_at"`
+	SentCount  int64  `json:"sent_count"`
+	LastDetail string `json:"last_detail"`
+}
+
+// logNoticeKinds are the root notices about the log and its anchors;
+// logStatusNotices is how many of them the status view shows.
+var logNoticeKinds = []string{
+	NoticeLogSelfCheckFailed, NoticeLogKeyProblem, NoticeAnchorOverdue, NoticeOTSCalendarsShort,
+	NoticeOTSUnconfirmed, NoticeRekorFailed, NoticeAnchorKeyMissing,
+}
+
+const logStatusNotices = 20
 
 // LogKeyStatus is a configured key: its public form and whether the newest
 // keys entry lists it.
@@ -419,7 +467,7 @@ type LogKeyStatus struct {
 // of the key, never with key text or file paths; any other error fails the
 // call.
 func GetLogStatus() (LogStatus, error) {
-	status := LogStatus{ConfigurationError: map[string]*common.Message{}}
+	status := LogStatus{ConfigurationError: map[string]*common.Message{}, Anchors: []LogAnchorGroup{}, Notices: []LogNoticeView{}}
 	reportProblem := func(name string, err error) error {
 		var message *common.Message
 		if !errors.As(err, &message) {
@@ -483,6 +531,26 @@ func GetLogStatus() (LogStatus, error) {
 	case anchor != nil:
 		status.AnchorKey = LogKeyStatus{Configured: true, Key: anchor.KeyID,
 			Listed: slices.ContainsFunc(keys.AnchorKeys, func(k AnchorKey) bool { return k.KeyID == anchor.KeyID })}
+	}
+	groups, err := model.SummarizeFpAnchors()
+	if err != nil {
+		return status, err
+	}
+	for _, g := range groups {
+		a := g.Latest
+		status.Anchors = append(status.Anchors, LogAnchorGroup{Kind: g.Kind, Status: g.Status, Count: g.Count, Latest: LogAnchorStatusRow{
+			Id: a.Id, CheckpointSize: a.CheckpointSize, Target: a.Target, CreatedAt: a.CreatedAt, ConfirmedAt: a.ConfirmedAt,
+			Attempts: a.Attempts, NextAttemptAt: a.NextAttemptAt, LastError: a.LastError, AlertedAt: a.AlertedAt,
+		}})
+	}
+	notices, err := model.ListFpAdminNoticesByKind(logNoticeKinds, logStatusNotices)
+	if err != nil {
+		return status, err
+	}
+	for _, n := range notices {
+		status.Notices = append(status.Notices, LogNoticeView{
+			Kind: n.Kind, Subject: n.Subject, LastSentAt: n.LastSentAt, SentCount: n.SentCount, LastDetail: n.LastDetail,
+		})
 	}
 	return status, nil
 }

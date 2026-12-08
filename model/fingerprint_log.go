@@ -481,6 +481,78 @@ func GetLatestConfirmedFpAnchor(kind string) (*FpAnchor, error) {
 	return &anchors[0], nil
 }
 
+// ListRecentFpAnchorSets returns the anchors of the sets newest checkpoints
+// that have anchors, ordered by checkpoint and id. RequestBody is not
+// loaded.
+func ListRecentFpAnchorSets(sets int) ([]FpAnchor, error) {
+	var sizes []int64
+	if err := DB.Model(&FpAnchor{}).Distinct("checkpoint_size").Order("checkpoint_size DESC").
+		Limit(sets).Pluck("checkpoint_size", &sizes).Error; err != nil {
+		return nil, err
+	}
+	anchors := []FpAnchor{}
+	if len(sizes) == 0 {
+		return anchors, nil
+	}
+	err := DB.Omit("request_body").Where("checkpoint_size >= ?", slices.Min(sizes)).
+		Order("checkpoint_size, id").Find(&anchors).Error
+	return anchors, err
+}
+
+// FpAnchorGroup is the anchors of one kind in one status: how many there
+// are and the newest of them, loaded without RequestBody and Receipt.
+type FpAnchorGroup struct {
+	Kind   string
+	Status string
+	Count  int64
+	Latest FpAnchor
+}
+
+// SummarizeFpAnchors returns the anchors grouped by kind and status,
+// ordered by kind and status.
+func SummarizeFpAnchors() ([]FpAnchorGroup, error) {
+	var counts []struct {
+		Kind        string
+		Status      string
+		AnchorCount int64
+		LatestId    int64
+	}
+	if err := DB.Model(&FpAnchor{}).Select("kind, status, COUNT(*) AS anchor_count, MAX(id) AS latest_id").
+		Group("kind, status").Order("kind, status").Scan(&counts).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(counts))
+	for i, c := range counts {
+		ids[i] = c.LatestId
+	}
+	latest := map[int64]FpAnchor{}
+	for chunk := range slices.Chunk(ids, fpLogQueryChunk) {
+		var rows []FpAnchor
+		if err := DB.Omit("request_body", "receipt").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			latest[row.Id] = row
+		}
+	}
+	groups := make([]FpAnchorGroup, len(counts))
+	for i, c := range counts {
+		groups[i] = FpAnchorGroup{Kind: c.Kind, Status: c.Status, Count: c.AnchorCount, Latest: latest[c.LatestId]}
+	}
+	return groups, nil
+}
+
+// ListFpAdminNoticesByKind returns the dedupe rows of the root notices of
+// kinds, the most recently sent first, at most limit.
+func ListFpAdminNoticesByKind(kinds []string, limit int) ([]FpAdminNotice, error) {
+	notices := []FpAdminNotice{}
+	if len(kinds) == 0 {
+		return notices, nil
+	}
+	err := DB.Where("kind IN ?", kinds).Order("last_sent_at DESC, id DESC").Limit(limit).Find(&notices).Error
+	return notices, err
+}
+
 // ---------------------------------------------------------------------------
 // Probe batch lifecycle
 // ---------------------------------------------------------------------------
