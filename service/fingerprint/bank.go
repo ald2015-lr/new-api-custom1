@@ -379,19 +379,27 @@ func CanTransition(from, to string) bool {
 }
 
 // SelectBatch picks the batch of one audit uniformly at random among the
-// candidates that are active, used fewer than maxUses times, activated less
-// than maxDays days before now (unix seconds) and not excluded by batch id
-// (a confirmation audit excludes the batches of the audit it confirms,
-// spec §4.2). maxUses and maxDays below 1 count as 1. The eligible batches
+// candidates that are active, used fewer than their max uses, activated
+// less than their max days before now (unix seconds) and not excluded by
+// batch id (a confirmation audit excludes the batches of the audit it
+// confirms, spec §4.2). A batch's limits are those it was committed under
+// (FpProbeBatch.MaxUses and MaxDays); maxUses and maxDays apply to a batch
+// committed without them. Limits below 1 count as 1. The eligible batches
 // are ordered by batch id before drawing, so the choice depends only on
 // the set of candidates and the state of r. It returns a pointer into
 // candidates, or false when no batch is eligible.
 func SelectBatch(candidates []model.FpProbeBatch, maxUses, maxDays int, exclude map[string]bool, now int64, r stats.Rand) (*model.FpProbeBatch, bool) {
-	maxUses = max(maxUses, 1)
-	maxAge := int64(max(maxDays, 1)) * 24 * 60 * 60
 	var eligible []int
 	for i, b := range candidates {
-		if b.Status == model.FpBatchStatusActive && b.Uses < maxUses && now-b.ActivatedAt < maxAge && !exclude[b.BatchId] {
+		uses, days := maxUses, maxDays
+		if b.MaxUses > 0 {
+			uses = b.MaxUses
+		}
+		if b.MaxDays > 0 {
+			days = b.MaxDays
+		}
+		maxAge := int64(max(days, 1)) * 24 * 60 * 60
+		if b.Status == model.FpBatchStatusActive && b.Uses < max(uses, 1) && now-b.ActivatedAt < maxAge && !exclude[b.BatchId] {
 			eligible = append(eligible, i)
 		}
 	}

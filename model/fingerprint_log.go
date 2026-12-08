@@ -68,6 +68,12 @@ const (
 	FpAnchorStatusFailed    = "failed"
 )
 
+// Anchor kinds: a Rekor entry or an OpenTimestamps calendar receipt.
+const (
+	FpAnchorKindRekor = "rekor"
+	FpAnchorKindOTS   = "ots"
+)
+
 // fpLogQueryChunk bounds the ids of one IN list and the rows of one insert.
 const fpLogQueryChunk = 500
 
@@ -447,6 +453,21 @@ func GetFpAnchor(id int64) (*FpAnchor, error) {
 	return &anchor, nil
 }
 
+// GetLatestConfirmedFpAnchor returns the confirmed anchor of kind with the
+// largest checkpoint, or (nil, nil) when there is none. RequestBody is not
+// loaded.
+func GetLatestConfirmedFpAnchor(kind string) (*FpAnchor, error) {
+	var anchors []FpAnchor
+	if err := DB.Omit("request_body").Where("kind = ? AND status = ?", kind, FpAnchorStatusConfirmed).
+		Order("checkpoint_size DESC, id DESC").Limit(1).Find(&anchors).Error; err != nil {
+		return nil, err
+	}
+	if len(anchors) == 0 {
+		return nil, nil
+	}
+	return &anchors[0], nil
+}
+
 // ---------------------------------------------------------------------------
 // Probe batch lifecycle
 // ---------------------------------------------------------------------------
@@ -467,6 +488,24 @@ func IncrementFpProbeBatchUses(tx *gorm.DB, batchID string, fallbackMaxUses int)
 		return false, result.Error
 	}
 	return result.RowsAffected == 1, nil
+}
+
+// LockFpProbeBatch returns the batch with its content, locked until tx ends,
+// or gorm.ErrRecordNotFound.
+func LockFpProbeBatch(tx *gorm.DB, batchID string) (*FpProbeBatch, error) {
+	var batch FpProbeBatch
+	if err := lockForUpdate(tx).First(&batch, "batch_id = ?", batchID).Error; err != nil {
+		return nil, err
+	}
+	return &batch, nil
+}
+
+// ListFpProbeBatchIDsTx returns the batch ids of the batches that match
+// filter, oldest first, read with tx.
+func ListFpProbeBatchIDsTx(tx *gorm.DB, filter FpProbeBatchFilter) ([]string, error) {
+	ids := []string{}
+	err := filter.where(tx.Model(&FpProbeBatch{})).Order("id").Pluck("batch_id", &ids).Error
+	return ids, err
 }
 
 // ListFpProbeBatchesByStatus returns the batches in status, oldest first, at
@@ -511,8 +550,15 @@ func CountActiveFpProbeBatches(modelKey, layer string, batchIDs []string) (int64
 // running, or that sent a probe and are not logged yet. A batch is revealed
 // only when this is 0.
 func CountUnloggedFpRunsUsingBatch(batchID string) (int64, error) {
+	return CountUnloggedFpRunsUsingBatchTx(DB, batchID)
+}
+
+// CountUnloggedFpRunsUsingBatchTx is CountUnloggedFpRunsUsingBatch with tx
+// (DB or a transaction): the reveal counts in its own transaction, after it
+// has locked the batch row.
+func CountUnloggedFpRunsUsingBatchTx(tx *gorm.DB, batchID string) (int64, error) {
 	var count int64
-	err := DB.Model(&FpRun{}).
+	err := tx.Model(&FpRun{}).
 		Where("kind IN ? AND network_policy <> ?", fpLoggedRunKinds, FpNetworkPolicyLab).
 		Where("status IN ? OR (probes_sent > 0 AND log_index = ?)", fpRunActiveStatuses, FpLogIndexNone).
 		Where("batch_ids LIKE ? ESCAPE '!'", "%"+escapeFpLike(`"`+batchID+`"`)+"%").
@@ -604,6 +650,37 @@ func ListActiveFpBaselinesTx(tx *gorm.DB, locking bool) ([]FpBaseline, error) {
 	}
 	baselines := []FpBaseline{}
 	err := query.Where("status = ?", FpBaselineStatusActive).Order("id").Find(&baselines).Error
+	return baselines, err
+}
+
+// GetActiveFpMethodVersionTx is GetActiveFpMethodVersion read with tx (DB or
+// a transaction).
+func GetActiveFpMethodVersionTx(tx *gorm.DB) (*FpMethodVersion, error) {
+	var versions []FpMethodVersion
+	if err := tx.Where("status = ?", FpMethodStatusActive).Order("id DESC").Limit(1).Find(&versions).Error; err != nil {
+		return nil, err
+	}
+	if len(versions) == 0 {
+		return nil, nil
+	}
+	return &versions[0], nil
+}
+
+// GetFpBaselineTx is GetFpBaseline read with tx (DB or a transaction),
+// without a lock.
+func GetFpBaselineTx(tx *gorm.DB, id int64) (*FpBaseline, error) {
+	var baseline FpBaseline
+	if err := tx.First(&baseline, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &baseline, nil
+}
+
+// ListFpBaselinesByStatusTx returns the baselines of the model in one of
+// statuses, newest first, read with tx (DB or a transaction) without a lock.
+func ListFpBaselinesByStatusTx(tx *gorm.DB, modelKey string, statuses []string) ([]FpBaseline, error) {
+	baselines := []FpBaseline{}
+	err := tx.Where("model_key = ? AND status IN ?", modelKey, statuses).Order("id DESC").Find(&baselines).Error
 	return baselines, err
 }
 

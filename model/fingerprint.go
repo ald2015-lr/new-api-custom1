@@ -1175,14 +1175,7 @@ func (r *FpRun) usesReference(id int64) bool {
 
 // GetActiveFpMethodVersion returns (nil, nil) when no version is active.
 func GetActiveFpMethodVersion() (*FpMethodVersion, error) {
-	var versions []FpMethodVersion
-	if err := DB.Where("status = ?", FpMethodStatusActive).Order("id DESC").Limit(1).Find(&versions).Error; err != nil {
-		return nil, err
-	}
-	if len(versions) == 0 {
-		return nil, nil
-	}
-	return &versions[0], nil
+	return GetActiveFpMethodVersionTx(DB)
 }
 
 // GetFpMethodVersion returns the version with the given name, or (nil, nil).
@@ -1301,11 +1294,7 @@ func FailBuildingFpBaseline(id int64) error {
 
 // GetFpBaseline returns gorm.ErrRecordNotFound when id does not exist.
 func GetFpBaseline(id int64) (*FpBaseline, error) {
-	var baseline FpBaseline
-	if err := DB.First(&baseline, "id = ?", id).Error; err != nil {
-		return nil, err
-	}
-	return &baseline, nil
+	return GetFpBaselineTx(DB, id)
 }
 
 // ListFpBaselines pages through the baselines of modelKey (an empty key for
@@ -1411,6 +1400,22 @@ type FpProbeBatchFilter struct {
 	BaselineID int64
 }
 
+func (f FpProbeBatchFilter) where(query *gorm.DB) *gorm.DB {
+	if f.Layer != "" {
+		query = query.Where("layer = ?", f.Layer)
+	}
+	if f.ModelKey != "" {
+		query = query.Where("model_key = ?", f.ModelKey)
+	}
+	if f.Status != "" {
+		query = query.Where("status = ?", f.Status)
+	}
+	if f.BaselineID != 0 {
+		query = query.Where("baseline_id = ?", f.BaselineID)
+	}
+	return query
+}
+
 // CreateFpProbeBatch inserts b with tx (DB or a transaction), setting
 // CreatedAt when it is 0.
 func CreateFpProbeBatch(tx *gorm.DB, b *FpProbeBatch) error {
@@ -1427,19 +1432,7 @@ func CreateFpProbeBatch(tx *gorm.DB, b *FpProbeBatch) error {
 // first, with the total count. Content is not loaded; read it with
 // GetFpProbeBatchByBatchID. num <= 0 returns every row from start on.
 func ListFpProbeBatches(filter FpProbeBatchFilter, start, num int) ([]FpProbeBatch, int64, error) {
-	query := DB.Model(&FpProbeBatch{})
-	if filter.Layer != "" {
-		query = query.Where("layer = ?", filter.Layer)
-	}
-	if filter.ModelKey != "" {
-		query = query.Where("model_key = ?", filter.ModelKey)
-	}
-	if filter.Status != "" {
-		query = query.Where("status = ?", filter.Status)
-	}
-	if filter.BaselineID != 0 {
-		query = query.Where("baseline_id = ?", filter.BaselineID)
-	}
+	query := filter.where(DB.Model(&FpProbeBatch{}))
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -1462,9 +1455,16 @@ func GetFpProbeBatchByBatchID(batchID string) (*FpProbeBatch, error) {
 // UpdateFpProbeBatchStatus moves a batch from fromStatus to toStatus and
 // writes fields (timestamps, content, log indexes) in the same statement. It
 // reports false, without an error, when the batch is missing or no longer in
-// fromStatus, so two nodes cannot both make the same transition. Reserved
-// for phase 2 (commit, activation, retirement and reveal of batches).
+// fromStatus, so two nodes cannot both make the same transition. The batch
+// lifecycle uses it to activate and retire batches.
 func UpdateFpProbeBatchStatus(batchID, fromStatus, toStatus string, fields map[string]any) (bool, error) {
+	return UpdateFpProbeBatchStatusTx(DB, batchID, fromStatus, toStatus, fields)
+}
+
+// UpdateFpProbeBatchStatusTx is UpdateFpProbeBatchStatus with tx (DB or a
+// transaction): the commit and the reveal of a batch change it in the
+// transaction that appends their log entry.
+func UpdateFpProbeBatchStatusTx(tx *gorm.DB, batchID, fromStatus, toStatus string, fields map[string]any) (bool, error) {
 	if fromStatus == toStatus {
 		return false, fmt.Errorf("fp_probe_batches: status transition %s -> %s does not change the status", fromStatus, toStatus)
 	}
@@ -1474,7 +1474,7 @@ func UpdateFpProbeBatchStatus(batchID, fromStatus, toStatus string, fields map[s
 	updates := make(map[string]any, len(fields)+1)
 	maps.Copy(updates, fields)
 	updates["status"] = toStatus
-	result := DB.Model(&FpProbeBatch{}).Where("batch_id = ? AND status = ?", batchID, fromStatus).Updates(updates)
+	result := tx.Model(&FpProbeBatch{}).Where("batch_id = ? AND status = ?", batchID, fromStatus).Updates(updates)
 	if result.Error != nil {
 		return false, result.Error
 	}

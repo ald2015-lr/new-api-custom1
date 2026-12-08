@@ -3223,6 +3223,9 @@ func TestProbeBank(t *testing.T) {
 		{BatchId: "kbf_retired", Status: model.FpBatchStatusRetired, ActivatedAt: now - day},
 		{BatchId: "kbf_excluded", Status: model.FpBatchStatusActive, ActivatedAt: now - day},
 		{BatchId: "kbf_b", Status: model.FpBatchStatusActive, ActivatedAt: now - day},
+		// The limits a batch was committed under win over the arguments.
+		{BatchId: "kbf_committed_used_up", Status: model.FpBatchStatusActive, Uses: 5, MaxUses: 5, ActivatedAt: now - day},
+		{BatchId: "kbf_d", Status: model.FpBatchStatusActive, Uses: 25, MaxUses: 30, MaxDays: 60, ActivatedAt: now - 40*day},
 	}
 	exclude := map[string]bool{"kbf_excluded": true}
 	picked := map[string]bool{}
@@ -3235,7 +3238,7 @@ func TestProbeBank(t *testing.T) {
 		again, _ := SelectBatch(reversed, 20, 30, exclude, now, stats.NewSeededRand(seed))
 		assert.Equal(t, b.BatchId, again.BatchId, "the pick does not depend on the candidates' order")
 	}
-	assert.Equal(t, map[string]bool{"kbf_a": true, "kbf_b": true, "kbf_c": true}, picked)
+	assert.Equal(t, map[string]bool{"kbf_a": true, "kbf_b": true, "kbf_c": true, "kbf_d": true}, picked)
 	_, ok := SelectBatch(candidates[2:6], 20, 30, exclude, now, stats.NewSeededRand(1))
 	assert.False(t, ok)
 
@@ -7806,4 +7809,366 @@ func TestJCSVectors(t *testing.T) {
 		_, err := CanonicalJSON(common.RawMessage(v.Input))
 		assert.Error(t, err, v.Name)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Batch lifecycle
+// ---------------------------------------------------------------------------
+
+// TestBatchLifecycle walks probe batches through commit, activation,
+// retirement and reveal. A draft is committed under the active, logged
+// baseline that lists it (a derived baseline commits its parent's KBF
+// drafts) with the method's limits; drafts of an unlogged baseline, an
+// unlisted or broken draft, an unreviewed LINEUP draft, a LINEUP draft of a
+// model without an active audit baseline and a discarded draft are not. A
+// batch is activated only once a confirmed Rekor anchor covers its commit,
+// at most batch_active_per_layer per model, layer and listing baseline. It
+// retires by uses or by days, and is revealed after the reveal delay once no
+// run that may still be logged cites it, with its plaintext and, for FC, the
+// reference counts of the listing baseline of its commit. A second run
+// changes nothing; with audits disabled retirement and reveal still run and
+// nothing is committed. Use reservations never pass the committed or the
+// method's max uses, also under concurrency.
+func TestBatchLifecycle(t *testing.T) {
+	useTestDatabase(t)
+	f := useTestLog(t)
+	ctx := context.Background()
+	setFingerprintOptions(t, map[string]string{"batch_max_uses": "3", "batch_max_days": "5", "reveal_delay_days": "2", "batch_active_per_layer": "2"})
+	const day = int64(24 * 60 * 60)
+
+	t.Run("use reservation", func(t *testing.T) {
+		useTestDatabase(t)
+		_, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow)
+		require.NoError(t, err)
+		cases := []struct {
+			batch model.FpProbeBatch
+			want  int64
+		}{
+			{model.FpProbeBatch{BatchId: "kbf_committed", Status: model.FpBatchStatusActive, MaxUses: 2}, 2},
+			{model.FpProbeBatch{BatchId: "kbf_fallback", Status: model.FpBatchStatusActive}, 3},
+			{model.FpProbeBatch{BatchId: "kbf_retired", Status: model.FpBatchStatusRetired, MaxUses: 2}, 0},
+		}
+		for _, c := range cases {
+			c.batch.Layer, c.batch.ModelKey = LayerKBF, "model-a"
+			require.NoError(t, model.CreateFpProbeBatch(model.DB, &c.batch))
+			var granted atomic.Int64
+			var wg sync.WaitGroup
+			for range 6 {
+				wg.Go(func() {
+					assert.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+						ok, err := IncrementFpProbeBatchUses(tx, c.batch.BatchId)
+						if ok {
+							granted.Add(1)
+						}
+						return err
+					}))
+				})
+			}
+			wg.Wait()
+			assert.Equal(t, c.want, granted.Load(), c.batch.BatchId)
+			stored, err := model.GetFpProbeBatchByBatchID(c.batch.BatchId)
+			require.NoError(t, err)
+			assert.Equal(t, int(c.want), stored.Uses, c.batch.BatchId)
+		}
+	})
+
+	method, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+	require.NoError(t, err)
+	// newBatch stores a draft of the layer for modelKey under the method,
+	// built and sealed like a registration's (LINEUP and disguise items are
+	// opaque here).
+	newBatch := func(layer, modelKey, methodVersion string, baselineID, reviewedAt int64) (*model.FpProbeBatch, BatchContent) {
+		var row *model.FpProbeBatch
+		var content BatchContent
+		switch layer {
+		case LayerKBF:
+			row, content, err = BuildBatch(modelKey, methodVersion, kbfTestItems(t, 3))
+		case LayerFC:
+			row, content, err = BuildBatch(modelKey, methodVersion, []probe.FCQuestion{
+				{ID: NewProbeItemID(), Prompt: "Pick a weekday. One word only.", Categories: []string{"monday", "friday"}, Separate: 1},
+				{ID: NewProbeItemID(), Prompt: "Pick a colour. One word only.", Categories: []string{"red", "blue"}, Separate: 1},
+			})
+		default:
+			content = BatchContent{BatchID: layer + "_" + randomHex(10), Layer: layer, ModelKey: modelKey, Nonce: randomHex(32), MethodVersion: methodVersion,
+				Items: []common.RawMessage{common.RawMessage(`{"id":"s1","turns":[{"user":"Say hello.","assistant":""}]}`)}}
+			var root, sealed string
+			root, err = BatchRoot(content)
+			require.NoError(t, err)
+			sealed, err = Seal([]byte(testJSON(t, content)))
+			row = &model.FpProbeBatch{BatchId: content.BatchID, Layer: layer, ModelKey: modelKey, ItemCount: 1, MerkleRoot: root,
+				Status: model.FpBatchStatusDraft, Content: model.LongText(sealed), ContentEncrypted: true,
+				CommitLogIndex: model.FpLogIndexNone, RevealLogIndex: model.FpLogIndexNone}
+		}
+		require.NoError(t, err)
+		row.BaselineId, row.ReviewedAt = baselineID, reviewedAt
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, row))
+		return row, content
+	}
+	newBaseline := func(modelKey, sourceType, status string, data map[string]any) *model.FpBaseline {
+		b := &model.FpBaseline{ModelKey: modelKey, SourceType: sourceType, MethodVersion: method.Version, CapturedAt: logTestNow - 500,
+			Status: status, Data: model.LongText(testJSON(t, data)), LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpBaseline(model.DB, b))
+		return b
+	}
+
+	// Baseline "old" made the KBF drafts and FC drafts that a rebuild
+	// replaces; "derived" lists the old KBF drafts and its own FC drafts.
+	old := newBaseline("model-a", SourceTypeOfficial, model.FpBaselineStatusSuperseded, testBaselineData(t, "model-a"))
+	kbf1, kbf1Content := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
+	kbf2, _ := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
+	kbf3, _ := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
+	fcOld, _ := newBatch(LayerFC, "model-a", method.Version, old.Id, 0)
+	data := testBaselineData(t, "model-a")
+	derived := newBaseline("model-a", SourceTypeOfficial, model.FpBaselineStatusActive, data)
+	fc1, fc1Content := newBatch(LayerFC, "model-a", method.Version, derived.Id, 0)
+	fc2, fc2Content := newBatch(LayerFC, "model-a", method.Version, derived.Id, 0)
+	kbfV9, _ := newBatch(LayerKBF, "model-a", "v9", old.Id, 0)
+	kbfBroken, _ := newBatch(LayerKBF, "model-a", method.Version, old.Id, 0)
+	require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("id = ?", kbfBroken.Id).Update("item_count", 2).Error)
+	newBatch(LayerKBF, "model-a", method.Version, old.Id, 0) // listed by no baseline
+	fc1Questions, err := fc1Content.FCQuestions()
+	require.NoError(t, err)
+	fc2Questions, err := fc2Content.FCQuestions()
+	require.NoError(t, err)
+	data["kbf"].(map[string]any)["batch_ids"] = []string{kbf1.BatchId, kbf2.BatchId, kbf3.BatchId, kbfV9.BatchId, kbfBroken.BatchId}
+	data["fc"].(map[string]any)["batch_ids"] = []string{fc1.BatchId, fc2.BatchId}
+	data["fc"].(map[string]any)["counts"] = map[string][]int{
+		fc1Questions[0].ID: {3, 1, 0}, fc1Questions[1].ID: {2, 2, 1}, fc2Questions[0].ID: {4, 0, 0}, "q-other": {1, 1, 1},
+	}
+	require.NoError(t, model.UpdateFpBaseline(derived.Id, map[string]any{"data": testJSON(t, data)}))
+
+	// Model-d's official baseline is stale, so its audits use none even
+	// though an OpenRouter baseline is active; model-c has no baseline.
+	newBaseline("model-d", SourceTypeOfficial, model.FpBaselineStatusStale, testBaselineData(t, "model-d"))
+	newBaseline("model-d", SourceTypeOpenRouter, model.FpBaselineStatusActive, testBaselineData(t, "model-d"))
+	lineupUnreviewed, _ := newBatch(LayerLineup, "model-a", method.Version, 0, 0)
+	newBatch(LayerLineup, "model-c", method.Version, 0, logTestNow-60)
+	newBatch(LayerLineup, "model-d", method.Version, 0, logTestNow-60)
+	lineupA, _ := newBatch(LayerLineup, "model-a", method.Version, 0, logTestNow-60)
+	newBatch(LayerDisguise, "", method.Version, 0, 0)
+
+	// The rebuild discards the old FC drafts only.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		discarded, err := DiscardDraftBatches(tx, old.Id, LayerFC)
+		assert.Equal(t, 1, discarded)
+		return err
+	}))
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		discarded, err := DiscardDraftBatches(tx, old.Id, LayerFC)
+		assert.Zero(t, discarded)
+		return err
+	}))
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := DiscardDraftBatches(tx, 0, LayerFC)
+		assert.Error(t, err)
+		return nil
+	}))
+
+	// Nothing happens before genesis.
+	_, err = RunBatchLifecycle(ctx, logTestNow)
+	require.ErrorIs(t, err, ErrLogNotInitialized)
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	// Model-b's baseline became active without being logged.
+	modelB := testBaselineData(t, "model-b")
+	modelBBaseline := newBaseline("model-b", SourceTypeOfficial, model.FpBaselineStatusActive, modelB)
+	kbfB, _ := newBatch(LayerKBF, "model-b", method.Version, modelBBaseline.Id, 0)
+	modelB["kbf"].(map[string]any)["batch_ids"] = []string{kbfB.BatchId}
+	require.NoError(t, model.UpdateFpBaseline(modelBBaseline.Id, map[string]any{"data": testJSON(t, modelB)}))
+
+	batch := func(row *model.FpProbeBatch) *model.FpProbeBatch {
+		stored, err := model.GetFpProbeBatchByBatchID(row.BatchId)
+		require.NoError(t, err)
+		return stored
+	}
+	statuses := func(rows ...*model.FpProbeBatch) []string {
+		var got []string
+		for _, row := range rows {
+			got = append(got, batch(row).Status)
+		}
+		return got
+	}
+	run := func(now int64) LifecycleSummary {
+		f.now.Store(now)
+		summary, err := RunBatchLifecycle(ctx, now)
+		require.NoError(t, err)
+		return summary
+	}
+	moved := func(s LifecycleSummary) [5]int {
+		return [5]int{s.Committed, s.Activated, s.Retired, s.Revealed, s.BlockedReveals}
+	}
+
+	// Commit. The broken draft fails alone; the others go on.
+	t1 := logTestNow + 10
+	f.now.Store(t1)
+	summary, err := RunBatchLifecycle(ctx, t1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), kbfBroken.BatchId)
+	assert.Equal(t, [5]int{6, 0, 0, 0, 0}, moved(summary), "no activation before a Rekor anchor")
+	assert.Equal(t, map[string]int{
+		CommitReasonNotListed: 1, CommitReasonBaselineNotLogged: 1, CommitReasonMethodNotLogged: 1,
+		CommitReasonNotReviewed: 1, CommitReasonNoAuditBaseline: 2, CommitReasonLayerPending: 1,
+	}, summary.NotEligible)
+	discarded, err := model.DiscardFpDraftBatch(model.DB, kbfBroken.BatchId)
+	require.NoError(t, err)
+	require.True(t, discarded)
+	derived, err = model.GetFpBaseline(derived.Id)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, derived.LogIndex, int64(0))
+	committed := batch(kbf1)
+	assert.Equal(t, [5]int64{t1, 3, 5, 2, 0}, [5]int64{committed.CommittedAt, int64(committed.MaxUses), int64(committed.MaxDays), int64(committed.RevealDelayDays), committed.ActivatedAt})
+	entry, err := model.GetFpLogEntry(committed.CommitLogIndex)
+	require.NoError(t, err)
+	assert.Equal(t, [3]string{"batch_commit", "batch:" + kbf1.BatchId, "model-a"}, [3]string{entry.Type, entry.Subject, entry.ModelKey})
+	assert.Equal(t, BatchCommitBody{
+		BatchID: kbf1.BatchId, Layer: LayerKBF, Model: "model-a", BaselineID: derived.Id, BaselineLogIndex: derived.LogIndex,
+		MethodVersion: method.Version, ItemCount: 3, MerkleRoot: kbf1.MerkleRoot,
+		Leaf: "RFC 8785 canonical JSON of {batch_id, nonce, item}", Tree: "RFC 6962 SHA-256 Merkle tree over the leaves in item order",
+		MaxUses: 3, MaxDays: 5, RevealDelayDays: 2,
+	}, logEntryBody[BatchCommitBody](t, *entry), "the listing baseline, not the one that made the batch")
+	lineupCommit, err := model.GetFpLogEntry(batch(lineupA).CommitLogIndex)
+	require.NoError(t, err)
+	assert.Equal(t, derived.Id, logEntryBody[BatchCommitBody](t, *lineupCommit).BaselineID, "a LINEUP batch is listed by the model's audit baseline")
+	assert.Equal(t, []string{model.FpBatchStatusDiscarded, model.FpBatchStatusDraft, model.FpBatchStatusDraft, model.FpBatchStatusDraft},
+		statuses(fcOld, kbfV9, kbfB, lineupUnreviewed))
+	requireLogConsistent(t)
+
+	// Activation waits for a confirmed Rekor anchor of a checkpoint that
+	// covers the commit: lineupA's commit is the last entry, so an anchor of
+	// a tree of that size does not cover it. At most two batches of a model,
+	// layer and listing baseline are active.
+	lastCommit := batch(lineupA).CommitLogIndex
+	for _, anchor := range []model.FpAnchor{
+		{CheckpointSize: lastCommit, Kind: model.FpAnchorKindRekor, Target: "https://rekor.example.test", Status: model.FpAnchorStatusConfirmed},
+		{CheckpointSize: lastCommit + 5, Kind: model.FpAnchorKindRekor, Target: "https://rekor.example.test", Status: model.FpAnchorStatusPending},
+		{CheckpointSize: lastCommit + 5, Kind: model.FpAnchorKindOTS, Target: "https://ots.example.test", Status: model.FpAnchorStatusConfirmed},
+	} {
+		created, err := model.CreateFpAnchor(&anchor)
+		require.NoError(t, err)
+		require.True(t, created)
+	}
+	t2 := logTestNow + 20
+	assert.Equal(t, [5]int{0, 4, 0, 0, 0}, moved(run(t2)))
+	assert.Equal(t, []string{model.FpBatchStatusActive, model.FpBatchStatusActive, model.FpBatchStatusCommitted, model.FpBatchStatusActive,
+		model.FpBatchStatusActive, model.FpBatchStatusCommitted}, statuses(kbf1, kbf2, kbf3, fc1, fc2, lineupA))
+	assert.Equal(t, t2, batch(kbf1).ActivatedAt)
+	created, err := model.CreateFpAnchor(&model.FpAnchor{CheckpointSize: lastCommit + 1, Kind: model.FpAnchorKindRekor,
+		Target: "https://rekor.example.test", Status: model.FpAnchorStatusConfirmed})
+	require.NoError(t, err)
+	require.True(t, created)
+	t3 := logTestNow + 30
+	assert.Equal(t, [5]int{0, 1, 0, 0, 0}, moved(run(t3)))
+	assert.Equal(t, []string{model.FpBatchStatusCommitted, model.FpBatchStatusActive}, statuses(kbf3, lineupA))
+
+	// Retire by uses; the freed place goes to the next committed batch.
+	var uses []bool
+	for range 4 {
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			ok, err := IncrementFpProbeBatchUses(tx, kbf1.BatchId)
+			uses = append(uses, ok)
+			return err
+		}))
+	}
+	assert.Equal(t, []bool{true, true, true, false}, uses, "the committed max uses")
+	t4 := logTestNow + 40
+	assert.Equal(t, [5]int{0, 0, 1, 0, 0}, moved(run(t4)))
+	t5 := logTestNow + 50
+	assert.Equal(t, [5]int{0, 1, 0, 0, 0}, moved(run(t5)))
+	assert.Equal(t, []string{model.FpBatchStatusRetired, model.FpBatchStatusActive}, statuses(kbf1, kbf3))
+
+	// Reveal waits for the delay, then for every run that cites the batch
+	// and may still be logged. Lab runs, finished runs that sent nothing and
+	// logged runs never block it.
+	assert.Equal(t, [5]int{}, moved(run(t4+2*day-1)))
+	citing := `["` + kbf1.BatchId + `"]`
+	for _, r := range []model.FpRun{
+		{Kind: model.FpRunKindE2E, NetworkPolicy: model.FpNetworkPolicyLab, Status: model.FpRunStatusSucceeded, ProbesSent: 3},
+		{Kind: model.FpRunKindE2E, NetworkPolicy: model.FpNetworkPolicyPublic, Status: model.FpRunStatusCancelled},
+		{Kind: model.FpRunKindDrift, NetworkPolicy: model.FpNetworkPolicyPublic, Status: model.FpRunStatusSucceeded, ProbesSent: 2, LogIndex: 1},
+	} {
+		r.ModelKey, r.BatchIds = "model-a", model.LongText(citing)
+		if r.LogIndex == 0 {
+			r.LogIndex = model.FpLogIndexNone
+		}
+		require.NoError(t, model.CreateFpRun(&r))
+	}
+	t7 := t4 + 2*day
+	for _, blocker := range []model.FpRun{
+		{Kind: model.FpRunKindE2E, Status: model.FpRunStatusSucceeded, ProbesSent: 3},
+		{Kind: model.FpRunKindChannel, Status: model.FpRunStatusFailed, ProbesSent: 1},
+		{Kind: model.FpRunKindDrift, Status: model.FpRunStatusSucceeded, ProbesSent: 2},
+		{Kind: model.FpRunKindConfirm, Status: model.FpRunStatusRunning},
+	} {
+		blocker.ModelKey, blocker.NetworkPolicy, blocker.BatchIds, blocker.LogIndex = "model-a", model.FpNetworkPolicyPublic, model.LongText(citing), model.FpLogIndexNone
+		require.NoError(t, model.CreateFpRun(&blocker))
+		assert.Equal(t, [5]int{0, 0, 0, 0, 1}, moved(run(t7)), "a %s %s run blocks the reveal", blocker.Status, blocker.Kind)
+		if blocker.Status == model.FpRunStatusRunning {
+			require.NoError(t, model.UpdateFpRun(blocker.Id, map[string]any{"status": model.FpRunStatusCancelled}))
+		} else {
+			require.NoError(t, model.SetFpLogIndex(model.DB, &model.FpRun{}, blocker.Id, 1))
+		}
+	}
+	assert.Equal(t, [5]int{0, 0, 0, 1, 0}, moved(run(t7)))
+	revealedKBF := batch(kbf1)
+	assert.Equal(t, model.FpBatchStatusRevealed, revealedKBF.Status)
+	assert.False(t, revealedKBF.ContentEncrypted)
+	assert.Equal(t, t7, revealedKBF.RevealedAt)
+	// The plaintext is the canonical JSON of the content, which still
+	// matches the committed root.
+	canonical, err := CanonicalJSON(kbf1Content)
+	require.NoError(t, err)
+	assert.Equal(t, string(canonical), string(revealedKBF.Content))
+	opened, err := OpenBatch(revealedKBF)
+	require.NoError(t, err)
+	assert.Equal(t, kbf1Content.Nonce, opened.Nonce)
+	entry, err = model.GetFpLogEntry(revealedKBF.RevealLogIndex)
+	require.NoError(t, err)
+	assert.Equal(t, [2]string{"batch_reveal", "batch:" + kbf1.BatchId}, [2]string{entry.Type, entry.Subject})
+	reveal := logEntryBody[BatchRevealBody](t, *entry)
+	assert.Equal(t, string(canonical), string(reveal.Content))
+	reveal.Content = nil
+	assert.Equal(t, BatchRevealBody{BatchID: kbf1.BatchId, CommitLogIndex: revealedKBF.CommitLogIndex, MerkleRoot: kbf1.MerkleRoot,
+		ActivatedAt: t2, RetiredAt: t4, Uses: 3}, reveal)
+
+	// Retirement by days and the reveals that follow run with audits
+	// disabled, which commit nothing, not even an eligible draft. An FC
+	// reveal takes its reference counts from the listing baseline of its
+	// commit, superseded by then.
+	setFingerprintOptions(t, map[string]string{"enabled": "false"})
+	t8 := t5 + 5*day
+	lineupLate, _ := newBatch(LayerLineup, "model-a", method.Version, 0, t8-60)
+	lateRow := batch(lineupLate)
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		listing, ok, reason, err := CommitEligible(tx, lateRow)
+		require.NotNil(t, listing)
+		assert.Equal(t, [3]any{derived.Id, true, ""}, [3]any{listing.Id, ok, reason})
+		return err
+	}))
+	summary = run(t8)
+	assert.Equal(t, [5]int{0, 0, 5, 0, 0}, moved(summary))
+	assert.Empty(t, summary.NotEligible)
+	assert.Equal(t, model.FpBatchStatusDraft, batch(lineupLate).Status)
+	require.NoError(t, model.UpdateFpBaseline(derived.Id, map[string]any{"status": model.FpBaselineStatusSuperseded}))
+	t9 := t8 + 2*day
+	assert.Equal(t, [5]int{0, 0, 0, 5, 0}, moved(run(t9)))
+	assert.Equal(t, slices.Repeat([]string{model.FpBatchStatusRevealed}, 5), statuses(kbf2, kbf3, fc1, fc2, lineupA))
+	entry, err = model.GetFpLogEntry(batch(fc1).RevealLogIndex)
+	require.NoError(t, err)
+	assert.JSONEq(t, testJSON(t, map[string][]int{fc1Questions[0].ID: {3, 1, 0}, fc1Questions[1].ID: {2, 2, 1}}),
+		string(logEntryBody[BatchRevealBody](t, *entry).Reference))
+
+	// A second run changes nothing.
+	setFingerprintOptions(t, map[string]string{"enabled": "true"})
+	size, _, err := LogTreeHead()
+	require.NoError(t, err)
+	assert.Equal(t, [5]int{}, moved(run(t9)))
+	again, _, err := LogTreeHead()
+	require.NoError(t, err)
+	assert.Equal(t, size, again)
+	entries := requireLogConsistent(t)
+	types := map[string]int{}
+	for _, e := range entries {
+		types[e.Type]++
+	}
+	assert.Equal(t, [2]int{6, 6}, [2]int{types["batch_commit"], types["batch_reveal"]})
 }

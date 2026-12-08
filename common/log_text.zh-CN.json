@@ -966,5 +966,8 @@
   "fingerprint method version %s is active but not logged yet: %s": "指纹方法版本 %s 已启用，但尚未写入透明日志：%s",
   "fingerprint baseline %d is active but not logged yet: %s": "指纹基准 %d 已启用，但尚未写入透明日志：%s",
   "fingerprint log checkpoint: active rows are not logged yet: %s": "指纹透明日志检查点：已启用的行尚未写入日志：%s",
-  "fingerprint key file %s cannot be read: %s": "指纹密钥文件 %s 无法读取：%s"
+  "fingerprint key file %s cannot be read: %s": "指纹密钥文件 %s 无法读取：%s",
+  "fingerprint batch %s could not be committed": "指纹探针批次 %s 提交失败",
+  "fingerprint batch %s could not be revealed": "指纹探针批次 %s 公开失败",
+  "fingerprint batch lifecycle: committed=%d activated=%d retired=%d revealed=%d blocked_reveals=%d": "指纹探针批次生命周期：提交=%d 启用=%d 退役=%d 公开=%d 公开受阻=%d"
 }
