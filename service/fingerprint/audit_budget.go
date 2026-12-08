@@ -48,7 +48,7 @@ const (
 	// is part of pending decision 4).
 	budgetDaySeconds int64 = 24 * 3600
 	// budgetExtendShare is the size of a reservation extension, as a share
-	// of the run's reservation (dr §16.4).
+	// of the reservation the run was admitted with (dr §16.4).
 	budgetExtendShare = 0.25
 	// baselineTokensTTL is how long a baseline's measured token means are
 	// cached.
@@ -253,10 +253,15 @@ func baselineTokenMeans(rows []model.FpProbeResult) BaselineTokenProfile {
 // and what the admission rules count ahead of it on the same day: the
 // pending scheduled e2e audits (for channel diagnosis, which is paused
 // first) and the drift checks due (for an e2e audit's reference part).
+// NoRefExpected and NoRefWorst are the audited side's cost without the
+// slots that need the reference (LINEUP and L0): what an e2e audit reserves
+// when its reference part is refused and those slots are dropped. A caller
+// whose plan has a reference part sets them.
 type RunEstimate struct {
-	Expected, Worst       Amount
-	RefExpected, RefWorst Amount
-	Ahead, RefAhead       Amount
+	Expected, Worst           Amount
+	RefExpected, RefWorst     Amount
+	NoRefExpected, NoRefWorst Amount
+	Ahead, RefAhead           Amount
 }
 
 // EstimateRun is the expected and worst cost of planned rows (dr §16.2):
@@ -350,17 +355,20 @@ type Admission struct {
 // run row and its batches in the canonical lock order: it locks the e2e pool
 // row, then the reference pool row, of the UTC budget day of the run's
 // start, and reserves min(worst, expected × budget_reserve_factor) on each
-// side it admits. Of the e2e pool, after the confirm reserve:
+// side it admits. Of the reference pool, a confirm is always admitted, a
+// drift check while it fits, and an e2e audit's reference part while it
+// fits with the drift checks due (est.RefAhead); an e2e audit whose
+// reference part is refused is weighed and reserved without its LINEUP and
+// L0 slots (est.NoRefExpected, est.NoRefWorst). Of the e2e pool, after the
+// confirm reserve:
 //   - channel diagnosis is admitted only if the pending scheduled audits of
 //     the day (est.Ahead) still fit: it is paused first;
 //   - an e2e audit is admitted while it fits;
 //   - a confirm is always admitted ("复核永远优先"), with an overdraft
 //     reported when it goes past the whole cap.
 //
-// Of the reference pool, a confirm is always admitted, a drift check while
-// it fits, and an e2e audit's reference part while it fits with the drift
-// checks due (est.RefAhead). On admission the run's budget columns are
-// written in tx; a refused run has nothing reserved.
+// On admission the pool rows and the run's budget columns are written in
+// tx; a refused run has nothing reserved.
 func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error) {
 	s := operation_setting.GetFingerprintSetting()
 	caps := CurrentBudgetCaps(s)
@@ -368,20 +376,45 @@ func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error)
 	if start == 0 {
 		start = CurrentDeps().Now().Unix()
 	}
-	adm := Admission{DayStart: BudgetDayStart(start), Line: cmp.Or(run.BudgetLine, BudgetLineOf(run.Kind))}
-	if adm.Line == "" {
+	refused := Admission{DayStart: BudgetDayStart(start), Line: cmp.Or(run.BudgetLine, BudgetLineOf(run.Kind))}
+	if refused.Line == "" {
 		return Admission{}, fmt.Errorf("fingerprint: run %d of kind %s has no budget line", run.Id, run.Kind)
 	}
-	reserve := reservationOf(est.Expected, est.Worst, s.BudgetReserveFactor)
+	adm := refused
+	drift := adm.Line == model.FpBudgetLineDrift
 	refReserve := reservationOf(est.RefExpected, est.RefWorst, s.BudgetReserveFactor)
-	usable := 1 - min(max(s.ConfirmReserveShare, 0), 1)
 
-	if adm.Line != model.FpBudgetLineDrift {
-		pool, err := model.LockFpBudgetDay(tx, adm.DayStart, model.FpBudgetPoolE2E)
-		if err != nil {
+	var e2ePool, refPool *model.FpBudgetDay
+	var err error
+	if !drift {
+		if e2ePool, err = model.LockFpBudgetDay(tx, adm.DayStart, model.FpBudgetPoolE2E); err != nil {
 			return Admission{}, err
 		}
-		spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
+	}
+	adm.RefAdmitted = true
+	if drift || !refReserve.IsZero() {
+		if refPool, err = model.LockFpBudgetDay(tx, adm.DayStart, model.FpBudgetPoolReference); err != nil {
+			return Admission{}, err
+		}
+		spent, reserved := Amount{refPool.SpentTokens, refPool.SpentUsd}, Amount{refPool.ReservedTokens, refPool.ReservedUsd}
+		switch adm.Line {
+		case model.FpBudgetLineConfirm:
+		case model.FpBudgetLineDrift:
+			adm.RefAdmitted = fits(spent, reserved, refReserve, caps.Reference, 1)
+		default:
+			adm.RefAdmitted = fits(spent, reserved, refReserve.Add(est.RefAhead), caps.Reference, 1)
+		}
+	}
+
+	if drift {
+		adm.Admitted = adm.RefAdmitted
+	} else {
+		reserve := reservationOf(est.Expected, est.Worst, s.BudgetReserveFactor)
+		if !adm.RefAdmitted {
+			reserve = reservationOf(est.NoRefExpected, est.NoRefWorst, s.BudgetReserveFactor)
+		}
+		spent, reserved := Amount{e2ePool.SpentTokens, e2ePool.SpentUsd}, Amount{e2ePool.ReservedTokens, e2ePool.ReservedUsd}
+		usable := 1 - min(max(s.ConfirmReserveShare, 0), 1)
 		switch adm.Line {
 		case model.FpBudgetLineChannelDiag:
 			adm.Admitted = fits(spent, reserved, reserve.Add(est.Ahead), caps.E2E, usable)
@@ -394,47 +427,28 @@ func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error)
 			adm.Admitted = fits(spent, reserved, reserve, caps.E2E, usable)
 		}
 		if !adm.Admitted {
-			return adm, nil
+			return refused, nil
 		}
-		pool.ReservedTokens += reserve.Tokens
-		pool.ReservedUsd += reserve.USD
-		if err := model.SaveFpBudgetDayTx(tx, pool); err != nil {
+		e2ePool.ReservedTokens += reserve.Tokens
+		e2ePool.ReservedUsd += reserve.USD
+		if err := model.SaveFpBudgetDayTx(tx, e2ePool); err != nil {
 			return Admission{}, err
 		}
 		adm.Reserved = reserve
 	}
-
-	if adm.Line == model.FpBudgetLineDrift || !refReserve.IsZero() {
-		pool, err := model.LockFpBudgetDay(tx, adm.DayStart, model.FpBudgetPoolReference)
-		if err != nil {
+	if !adm.Admitted {
+		return refused, nil
+	}
+	if refPool != nil && adm.RefAdmitted {
+		refPool.ReservedTokens += refReserve.Tokens
+		refPool.ReservedUsd += refReserve.USD
+		if err := model.SaveFpBudgetDayTx(tx, refPool); err != nil {
 			return Admission{}, err
 		}
-		spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
-		switch adm.Line {
-		case model.FpBudgetLineConfirm:
-			adm.RefAdmitted = true
-		case model.FpBudgetLineDrift:
-			adm.RefAdmitted = fits(spent, reserved, refReserve, caps.Reference, 1)
-			adm.Admitted = adm.RefAdmitted
-		default:
-			adm.RefAdmitted = fits(spent, reserved, refReserve.Add(est.RefAhead), caps.Reference, 1)
-		}
-		if !adm.Admitted {
-			return adm, nil
-		}
-		if adm.RefAdmitted {
-			pool.ReservedTokens += refReserve.Tokens
-			pool.ReservedUsd += refReserve.USD
-			if err := model.SaveFpBudgetDayTx(tx, pool); err != nil {
-				return Admission{}, err
-			}
-			adm.RefReserved = refReserve
-		}
-	} else {
-		adm.RefAdmitted = true
+		adm.RefReserved = refReserve
 	}
 
-	err := model.UpdateFpRunTx(tx, run.Id, map[string]any{
+	err = model.UpdateFpRunTx(tx, run.Id, map[string]any{
 		"budget_day":          adm.DayStart,
 		"budget_line":         adm.Line,
 		"reserved_tokens":     adm.Reserved.Tokens,
@@ -480,9 +494,11 @@ func NotifyBudgetOverdraft(adm Admission) error {
 // transaction of its own before a request is sent: the run's actual spend on
 // side plus worst, the request's worst case, must stay within the run's
 // reservation on that side. Otherwise ExtendRunReservation grows it under
-// the admission rules. It reports false when the extension is refused: an
-// e2e audit or a channel diagnosis then stops with budget_exhausted. A
-// confirm is always extended.
+// the admission rules by a quarter of the reservation the run was admitted
+// with (its start record's AuditRecord.Budget; nothing for a run without
+// one), or by the shortfall when that is more. It reports false when the
+// extension is refused: an e2e audit or a channel diagnosis then stops with
+// budget_exhausted. A confirm is always extended.
 func GuardRunRequest(tx *gorm.DB, runID int64, side string, worst Amount) (bool, error) {
 	run, err := lockFpRunBudget(tx, runID)
 	if err != nil {
@@ -496,7 +512,24 @@ func GuardRunRequest(tx *gorm.DB, runID int64, side string, worst Amount) (bool,
 	if need.Tokens <= reserved.Tokens && need.USD <= reserved.USD+1e-9 {
 		return true, nil
 	}
-	chunk := scaleAmount(reserved, budgetExtendShare)
+	stored, err := model.GetFpRunTx(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	var record AuditRecord
+	if stored.LayerResults != "" {
+		if err := common.UnmarshalJsonStr(string(stored.LayerResults), &record); err != nil {
+			return false, fmt.Errorf("fingerprint: decode the record of run %d: %w", runID, err)
+		}
+	}
+	var admitted Amount
+	if record.Budget != nil {
+		admitted = record.Budget.Reserved
+		if side == BudgetSideReference {
+			admitted = record.Budget.RefReserved
+		}
+	}
+	chunk := scaleAmount(admitted, budgetExtendShare)
 	short := Amount{Tokens: max(need.Tokens-reserved.Tokens, 0), USD: max(need.USD-reserved.USD, 0)}
 	chunk = Amount{Tokens: max(chunk.Tokens, short.Tokens), USD: max(chunk.USD, short.USD)}
 	return extendRunReservation(tx, run, side, chunk)

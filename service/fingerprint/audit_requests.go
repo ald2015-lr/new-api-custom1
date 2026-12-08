@@ -53,6 +53,9 @@ const (
 	AuditGateBudget             = "budget"
 	AuditGateDeferredPastDay    = "deferred_past_day"
 	AuditGateMissedSchedule     = "missed_schedule"
+	// AuditGateE2ENotConfigured: the end-to-end origin does not resolve (no
+	// valid e2e_base_url, or an invalid lab origin), so audits fail closed.
+	AuditGateE2ENotConfigured = "e2e_not_configured"
 )
 
 // Reasons a started run stops (fp_runs.decision_reason; dr §6.6).

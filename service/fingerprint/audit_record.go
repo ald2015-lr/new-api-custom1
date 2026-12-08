@@ -50,6 +50,17 @@ type AuditRecord struct {
 	Stop    string            `json:"stop,omitempty"`
 	Skipped map[string]string `json:"skipped,omitempty"` // layer -> reason code
 	Notes   []string          `json:"notes,omitempty"`
+	// Budget is what the run's admission reserved at its start (dr §16.3).
+	// Admin-only: the audit entry does not carry it.
+	Budget *AuditBudget `json:"budget,omitempty"`
+}
+
+// AuditBudget are the reservations a run's admission took on each side.
+// The per-request guard grows a reservation in chunks of a quarter of
+// these (dr §16.4), so a finalize that rewrites the record keeps them.
+type AuditBudget struct {
+	Reserved    Amount `json:"reserved"`
+	RefReserved Amount `json:"ref_reserved"`
 }
 
 // AuditModes are the method's evidence modes of the run (AuditSuite); they

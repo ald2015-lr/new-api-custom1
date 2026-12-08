@@ -10571,9 +10571,13 @@ func TestBudgetLedger(t *testing.T) {
 	adm = admit(newRun(model.FpRunKindE2E, day1+60), withRef(100))
 	assert.Equal(t, [3]any{true, true, Amount{Tokens: 150}}, [3]any{adm.Admitted, adm.RefAdmitted, adm.RefReserved})
 	partial := newRun(model.FpRunKindE2E, day1+60)
-	adm = admit(partial, withRef(150))
-	assert.Equal(t, [3]any{true, false, Amount{}}, [3]any{adm.Admitted, adm.RefAdmitted, adm.RefReserved}, "150 + 150 + 150 passes 400")
-	assert.Equal(t, [2]int64{150, 0}, [2]int64{stored(partial).ReservedTokens, stored(partial).RefReservedTokens})
+	partialEst := withRef(150)
+	partialEst.NoRefExpected, partialEst.NoRefWorst = Amount{Tokens: 60}, Amount{Tokens: 100}
+	adm = admit(partial, partialEst)
+	assert.Equal(t, [4]any{true, false, Amount{Tokens: 90}, Amount{}}, [4]any{adm.Admitted, adm.RefAdmitted, adm.Reserved, adm.RefReserved},
+		"150 + 150 + 150 passes 400; the e2e part is reserved without the slots that need the reference")
+	assert.Equal(t, [2]int64{90, 0}, [2]int64{stored(partial).ReservedTokens, stored(partial).RefReservedTokens})
+	assert.Equal(t, int64(240), pool(day1, model.FpBudgetPoolE2E).ReservedTokens)
 	adm = admit(newRun(model.FpRunKindConfirm, day1+60), RunEstimate{RefExpected: Amount{Tokens: 300}, RefWorst: Amount{Tokens: 400}})
 	assert.True(t, adm.RefAdmitted, "a confirm's reference part is always admitted")
 	assert.Equal(t, int64(550), pool(day1, model.FpBudgetPoolReference).ReservedTokens)
@@ -10632,8 +10636,9 @@ func TestBudgetLedger(t *testing.T) {
 	assert.Equal(t, int64(7), admitted.Load(), "seven reservations of 100 fit in 750")
 	assert.Equal(t, int64(700), pool(day2, model.FpBudgetPoolE2E).ReservedTokens)
 
-	// Day 3: the guard grows a reservation in chunks of a quarter (at least
-	// the shortfall) while the pool allows; a confirm always.
+	// Day 3: the guard grows a reservation in chunks of a quarter of the
+	// admitted reservation (at least the shortfall) while the pool allows; a
+	// confirm always.
 	day3 := day0 + 3*86400
 	guard := func(run *model.FpRun, side string, worst int64) bool {
 		var ok bool
@@ -10647,20 +10652,25 @@ func TestBudgetLedger(t *testing.T) {
 	guarded := newRun(model.FpRunKindE2E, day3+60)
 	refEst := tokens(100, 100)
 	refEst.RefExpected, refEst.RefWorst = Amount{Tokens: 100}, Amount{Tokens: 100}
-	admit(guarded, refEst)
-	require.NoError(t, model.UpdateFpRun(guarded.Id, map[string]any{"tokens_used": 90}))
+	adm = admit(guarded, refEst)
+	// The start record keeps the admitted reservations, as StartAuditRun
+	// writes them.
+	require.NoError(t, model.UpdateFpRun(guarded.Id, map[string]any{"tokens_used": 90, "layer_results": testJSON(t,
+		AuditRecord{Version: AuditRecordVersionV1, Budget: &AuditBudget{Reserved: adm.Reserved, RefReserved: adm.RefReserved}})}))
 	assert.True(t, guard(guarded, BudgetSideAudited, 5), "90 + 5 fits the reservation of 100")
 	assert.Equal(t, int64(100), stored(guarded).ReservedTokens)
 	assert.True(t, guard(guarded, BudgetSideAudited, 30))
 	assert.Equal(t, int64(125), stored(guarded).ReservedTokens, "a chunk of 25")
 	assert.True(t, admit(newRun(model.FpRunKindE2E, day3+60), tokens(400, 600)).Admitted)
 	assert.Equal(t, int64(725), pool(day3, model.FpBudgetPoolE2E).ReservedTokens)
-	assert.False(t, guard(guarded, BudgetSideAudited, 60), "a chunk of 32 passes the usable 750")
-	assert.Equal(t, [2]int64{125, 725}, [2]int64{stored(guarded).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
+	assert.True(t, guard(guarded, BudgetSideAudited, 40), "again a chunk of 25, a quarter of the admitted 100 (not 32 of the current 125)")
+	assert.Equal(t, [2]int64{150, 750}, [2]int64{stored(guarded).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
+	assert.False(t, guard(guarded, BudgetSideAudited, 61), "a chunk of 25 passes the usable 750")
+	assert.Equal(t, [2]int64{150, 750}, [2]int64{stored(guarded).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
 	confirmed := newRun(model.FpRunKindConfirm, day3+60)
 	admit(confirmed, tokens(10, 10))
-	assert.True(t, guard(confirmed, BudgetSideAudited, 500), "a confirm is always extended")
-	assert.Equal(t, [2]int64{500, 1225}, [2]int64{stored(confirmed).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
+	assert.True(t, guard(confirmed, BudgetSideAudited, 500), "a confirm is always extended; without a start record by the shortfall")
+	assert.Equal(t, [2]int64{500, 1250}, [2]int64{stored(confirmed).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
 	assert.True(t, guard(guarded, BudgetSideReference, 150))
 	assert.Equal(t, [2]int64{150, 150}, [2]int64{stored(guarded).RefReservedTokens, pool(day3, model.FpBudgetPoolReference).ReservedTokens})
 	assert.False(t, guard(guarded, BudgetSideReference, 1000))
@@ -10776,17 +10786,18 @@ func TestBudgetLedger(t *testing.T) {
 }
 
 // auditStartFixture is a model ready for end-to-end audits once the log
-// is opened: the method active, an active official baseline listing three
-// KBF and three FC batches, a reviewed LINEUP batch, the model's audit
-// target and the audit account of its group.
+// is opened: the method active, an enabled reference, its active official
+// baseline listing three KBF and three FC batches, a reviewed LINEUP
+// batch, the model's audit target and the audit account of its group.
 type auditStartFixture struct {
-	log      *logTestFixture
-	version  string
-	baseline *model.FpBaseline
-	data     map[string]any
-	target   *model.FpAuditTarget
-	kbf, fc  []string
-	lineup   string
+	log       *logTestFixture
+	version   string
+	reference *model.FpReference
+	baseline  *model.FpBaseline
+	data      map[string]any
+	target    *model.FpAuditTarget
+	kbf, fc   []string
+	lineup    string
 }
 
 func newAuditStartFixture(t *testing.T) *auditStartFixture {
@@ -10814,8 +10825,11 @@ func newAuditStartFixture(t *testing.T) *auditStartFixture {
 	f.data["method_version"] = f.version
 	f.data["l1"].(map[string]any)["vector"] = vector
 	f.data["fc"].(map[string]any)["empty_rule"] = FCEmptyRuleInvalid
-	f.baseline = &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: f.version, CapturedAt: logTestNow - 500,
-		Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, f.data)), LogIndex: model.FpLogIndexNone}
+	f.reference = &model.FpReference{ModelKey: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Enabled: true,
+		PriceInputPerM: 2, PriceOutputPerM: 8}
+	require.NoError(t, model.SaveFpReference(f.reference))
+	f.baseline = &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, ReferenceId: f.reference.Id, MethodVersion: f.version,
+		CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, f.data)), LogIndex: model.FpLogIndexNone}
 	require.NoError(t, model.CreateFpBaseline(model.DB, f.baseline))
 	store := func(row *model.FpProbeBatch, err error, reviewedAt int64) string {
 		require.NoError(t, err)
@@ -10916,6 +10930,24 @@ func TestAuditDayPlanning(t *testing.T) {
 			require.NoError(t, model.CreateFpAuditTarget(target))
 		}
 		now := logTestNow // 08:00 UTC
+
+		// Nothing is planned without an active method, nor under one without
+		// an audit suite (dr §3).
+		noAudit := CurrentMethodDefinition(nil)
+		noAudit.Suite.Audit = nil
+		for i, def := range []*MethodDefinition{nil, &noAudit} {
+			if def != nil {
+				_, err := ActivateMethod(*def, now-2000)
+				require.NoError(t, err)
+			}
+			summary, err := PlanAuditDay(day0, now)
+			require.NoError(t, err)
+			assert.Equal(t, PlanDaySummary{Day: day0, Reason: AuditGateMethodIncompatible}, summary, "case %d", i)
+			assert.Empty(t, scheduled(t, day0, day0+86400), "case %d", i)
+		}
+		_, err := ActivateMethod(CurrentMethodDefinition(nil), now-1000)
+		require.NoError(t, err)
+
 		summary, err := PlanAuditDay(day0, now)
 		require.NoError(t, err)
 		assert.Equal(t, PlanDaySummary{Day: day0, Planned: 5}, summary)
@@ -10986,21 +11018,79 @@ func TestAuditDayPlanning(t *testing.T) {
 			n        []int
 			lastRun  []int64
 			expected Amount
+			fixed    Amount
 			cap      Amount
 			want     []int
 		}{
-			"fits":                        {[]int{3, 2, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 600}, []int{3, 2, 1}},
-			"largest counts first":        {[]int{3, 2, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 450}, []int{1, 2, 1}},
-			"least recently audited kept": {[]int{3, 2, 1}, []int64{500, 100, 300}, Amount{Tokens: 100}, Amount{Tokens: 250}, []int{0, 1, 1}},
-			"ties by target id":           {[]int{1, 1, 1}, []int64{100, 100, 100}, Amount{Tokens: 100}, Amount{Tokens: 200}, []int{1, 1, 0}},
-			"nothing fits":                {[]int{2, 2, 2}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 50}, []int{0, 0, 0}},
-			"a USD cap counts when set":   {[]int{2, 1, 1}, []int64{0, 0, 0}, Amount{USD: 0.4}, Amount{USD: 1.3}, []int{1, 1, 1}},
-			"no cap":                      {[]int{9, 9, 9}, []int64{0, 0, 0}, Amount{Tokens: 1 << 30}, Amount{}, []int{9, 9, 9}},
+			"fits":                        {[]int{3, 2, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{}, Amount{Tokens: 600}, []int{3, 2, 1}},
+			"largest counts first":        {[]int{3, 2, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{}, Amount{Tokens: 450}, []int{1, 2, 1}},
+			"least recently audited kept": {[]int{3, 2, 1}, []int64{500, 100, 300}, Amount{Tokens: 100}, Amount{}, Amount{Tokens: 250}, []int{0, 1, 1}},
+			"ties by target id":           {[]int{1, 1, 1}, []int64{100, 100, 100}, Amount{Tokens: 100}, Amount{}, Amount{Tokens: 200}, []int{1, 1, 0}},
+			"nothing fits":                {[]int{2, 2, 2}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{}, Amount{Tokens: 50}, []int{0, 0, 0}},
+			"a USD cap counts when set":   {[]int{2, 1, 1}, []int64{0, 0, 0}, Amount{USD: 0.4}, Amount{}, Amount{USD: 1.3}, []int{1, 1, 1}},
+			"no cap":                      {[]int{9, 9, 9}, []int64{0, 0, 0}, Amount{Tokens: 1 << 30}, Amount{}, Amount{}, []int{9, 9, 9}},
+			"runs planned earlier count":  {[]int{2, 1, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 200}, Amount{Tokens: 400}, []int{1, 1, 0}},
+			"earlier runs fill the cap":   {[]int{1, 1, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 400}, Amount{Tokens: 400}, []int{0, 0, 0}},
 		} {
 			p := plan(c.n, c.lastRun, c.expected)
-			lowerAuditFrequency(p, c.cap, 1)
+			lowerAuditFrequency(p, c.fixed, c.cap, 1)
 			assert.Equal(t, c.want, counts(p), name)
 		}
+	})
+
+	t.Run("lowering holds for the day", func(t *testing.T) {
+		useTestDatabase(t)
+		useTestLog(t)
+		baselineTokensCache.Clear()
+		t.Cleanup(baselineTokensCache.Clear)
+		deps := *configuredDeps.Load()
+		deps.NotifyRoot = func(string, func(string) (string, string)) int { return 1 }
+		Configure(deps)
+		_, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+		require.NoError(t, err)
+		for _, key := range []string{"model-a", "model-b", "model-c"} {
+			require.NoError(t, model.CreateFpBaseline(model.DB, &model.FpBaseline{ModelKey: key, SourceType: SourceTypeOfficial,
+				CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, testBaselineData(t, key))),
+				LogIndex: model.FpLogIndexNone}))
+			require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: key, Enabled: true}))
+		}
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		one, err := auditExpectedCost(def, "model-a")
+		require.NoError(t, err)
+		require.Positive(t, one.Tokens)
+		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "1", "confirm_reserve_share": "0",
+			"daily_e2e_token_budget": strconv.FormatInt(2*one.Tokens+1, 10)})
+
+		lowered := PlanDaySummary{Day: day0, Lowered: true, Removed: 1, Dropped: []string{"model-c"}}
+		summary, err := PlanAuditDay(day0, logTestNow)
+		require.NoError(t, err)
+		want := lowered
+		want.Planned = 2
+		assert.Equal(t, want, summary, "two audits fit the cap; the targets least recently audited are kept, ties by id")
+		summary, err = PlanAuditDay(day0, logTestNow+60)
+		require.NoError(t, err)
+		want = lowered
+		want.AlreadyPlanned = 2
+		assert.Equal(t, want, summary, "the runs planned earlier count, so the dropped model stays dropped at the next tick")
+		runs := scheduled(t, day0, day0+86400)
+		assert.Equal(t, [3]int{1, 1, 0}, [3]int{len(runs["model-a"]), len(runs["model-b"]), len(runs["model-c"])})
+		var notices []model.FpAdminNotice
+		require.NoError(t, model.DB.Where("kind = ?", NoticeBudgetFrequencyLowered).Find(&notices).Error)
+		assert.Len(t, notices, 1, "one notice for the day")
+
+		// A run cancelled before it sent anything gives its share back.
+		var run model.FpRun
+		require.NoError(t, model.DB.Where("model_key = ?", "model-b").First(&run).Error)
+		cancelled, err := model.CancelFpRun(run.Id, AuditGateBudget)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		summary, err = PlanAuditDay(day0, logTestNow+120)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day0, Planned: 1, AlreadyPlanned: 2}, summary)
+		var count int64
+		require.NoError(t, model.DB.Model(&model.FpRun{}).Where("model_key = ? AND status = ?", "model-c", model.FpRunStatusPending).Count(&count).Error)
+		assert.Equal(t, int64(1), count)
 	})
 
 	t.Run("start", func(t *testing.T) {
@@ -11047,26 +11137,6 @@ func TestAuditDayPlanning(t *testing.T) {
 		early := f.newRun(t, model.FpRunKindE2E, now)
 		refused(early, start(early, now), AuditGateLogNotReady)
 		f.openLog(t)
-
-		// The audited models (dr §5.1), cached for a minute.
-		other := &model.FpAuditTarget{ModelKey: "model-z", Enabled: true}
-		require.NoError(t, model.CreateFpAuditTarget(other))
-		models, err := AuditedModels(now)
-		require.NoError(t, err)
-		assert.Equal(t, []AuditedModel{
-			{TargetID: f.target.Id, PublicName: "public-a", ModelKey: "model-a", AuditGroup: auditDefaultGroup, SourceType: SourceTypeOfficial, BaselineID: f.baseline.Id},
-			{TargetID: other.Id, PublicName: "model-z", ModelKey: "model-z", AuditGroup: auditDefaultGroup, Skip: AuditGateNoBaseline},
-		}, models)
-		require.NoError(t, model.DB.Model(&model.FpAuditTarget{}).Where("id = ?", other.Id).Update("enabled", false).Error)
-		cached, err := AuditedModels(now + 59)
-		require.NoError(t, err)
-		assert.Equal(t, models, cached)
-		fresh, err := AuditedModels(now + 60)
-		require.NoError(t, err)
-		assert.Len(t, fresh, 1)
-		baseline, _, err := SelectAuditBaseline("model-a")
-		require.NoError(t, err)
-		assert.Equal(t, f.baseline.Id, baseline.Id)
 
 		// What makes a baseline compatible with the audit method (dr §5.3).
 		def, err := activeAuditMethod(model.DB)
@@ -11132,6 +11202,8 @@ func TestAuditDayPlanning(t *testing.T) {
 				lab.E2ELabOrigin = "http://lab.example.test"
 				Configure(lab)
 			}, func() { Configure(deps) }, [3]string{}},
+			{AuditGateE2ENotConfigured, func() { setFingerprintOptions(t, map[string]string{"e2e_base_url": ""}) },
+				func() { setFingerprintOptions(t, map[string]string{"e2e_base_url": "https://api.example.com"}) }, [3]string{}},
 			{AuditGateBaselineStale, setBaselineStatus(model.FpBaselineStatusStale), setBaselineStatus(model.FpBaselineStatusActive), [3]string{}},
 			{AuditGateMethodIncompatible, setData(func(data map[string]any) { delete(data["fc"].(map[string]any), "empty_rule") }), setData(func(map[string]any) {}),
 				[3]string{NoticeMethodIncompatible, "model:model-a", fmt.Sprintf(`{"Model":"model-a","Version":%q,"Baseline":%d}`, f.version, f.baseline.Id)}},
@@ -11252,6 +11324,8 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Equal(t, []string{"fillers: " + FillersNoneConfigured}, record.Notes)
 		assert.Positive(t, stored.ReservedTokens)
 		assert.Positive(t, stored.RefReservedTokens, "LINEUP references and the L0 replay")
+		assert.Equal(t, &AuditBudget{Reserved: Amount{Tokens: stored.ReservedTokens, USD: stored.ReservedUsd},
+			RefReserved: Amount{Tokens: stored.RefReservedTokens, USD: stored.RefReservedUsd}}, record.Budget, "the admitted reservations")
 		days, err = model.ListFpBudgetDays(day0, day0)
 		require.NoError(t, err)
 		reserved := map[string]int64{}
@@ -11261,9 +11335,11 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Equal(t, map[string]int64{model.FpBudgetPoolE2E: stored.ReservedTokens, model.FpBudgetPoolReference: stored.RefReservedTokens}, reserved)
 
 		// Without room in the reference pool the audit starts without its
-		// LINEUP and L0 slots.
+		// LINEUP and L0 slots: the LINEUP batch is not drawn (no use, not in
+		// batch_ids or the seed), and the e2e reservation covers the rest.
 		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
 		noRef := f.newRun(t, model.FpRunKindE2E, now)
+		before = uses()
 		out = start(noRef, now)
 		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
 		assert.True(t, out.Started)
@@ -11278,11 +11354,45 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Equal(t, map[string]int{LayerL1: 18, LayerKBF: 6, LayerFC: 20}, layers)
 		stored = getRun(noRef.Id)
 		assert.Zero(t, stored.RefReservedTokens)
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.BatchIds), &batchIDs))
+		require.Len(t, batchIDs, 2, "the KBF and FC batches only")
+		assert.Equal(t, before[f.lineup], uses()[f.lineup], "the LINEUP batch's use is not counted")
+		roots = nil
+		for _, id := range batchIDs {
+			b, err := model.GetFpProbeBatchByBatchID(id)
+			require.NoError(t, err)
+			roots = append(roots, b.MerkleRoot)
+		}
+		assert.Equal(t, FormatAuditSeed(AuditSeed(noRef.Id, roots, now)), stored.Seed)
+		prof, err := BaselineTokens(f.baseline.Id)
+		require.NoError(t, err)
+		expectedCost, worstCost, _, _ := EstimateRun(requests, prof, data.Profile.Limits, def.Suite.Lineup.References,
+			Price{InPerM: 2, OutPerM: 8, Basis: PriceBasisReferenceList})
+		assert.Equal(t, reservationOf(expectedCost, worstCost, operation_setting.GetFingerprintSetting().BudgetReserveFactor).Tokens, stored.ReservedTokens,
+			"reserved for the slots it sends")
 		require.NoError(t, common.UnmarshalJsonStr(string(stored.LayerResults), &record))
 		assert.Equal(t, out.Skipped, record.Skipped)
 		planHash, err = AuditPlanHash(requests, now)
 		require.NoError(t, err)
 		assert.Equal(t, planHash, stored.PlanHash)
+
+		// A disabled reference cannot answer: LINEUP is skipped and its batch
+		// left alone; L0 is still planned.
+		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.reference.Id).Update("enabled", false).Error)
+		refOff := f.newRun(t, model.FpRunKindE2E, now)
+		before = uses()
+		out = start(refOff, now)
+		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.reference.Id).Update("enabled", true).Error)
+		assert.True(t, out.Started)
+		assert.Equal(t, map[string]string{LayerLineup: AuditSkipReferenceUnavailable}, out.Skipped)
+		assert.Equal(t, before[f.lineup], uses()[f.lineup])
+		requests, err = model.ListFpRunRequests(refOff.Id)
+		require.NoError(t, err)
+		layers = map[string]int{}
+		for _, r := range requests {
+			layers[r.Layer]++
+		}
+		assert.Equal(t, map[string]int{LayerL1: 18, LayerKBF: 6, LayerFC: 20, LayerL0: 1}, layers)
 
 		// A confirm leaves out the batches of the model's last decided run:
 		// it draws other KBF and FC batches and goes without LINEUP; with
@@ -11323,5 +11433,138 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Empty(t, scheduled(t, day1, day1+86400))
 		assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day1)+`","Skipped":2}`,
 			noticeParams(NoticeBudgetFrequencyLowered, "budget:e2e:"+BudgetDayName(day1)))
+		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "3000000"})
+
+		// A lab evaluation run (dr §26.2) starts with its stored options: the
+		// scenario group's account, its own window, the lab origin, and
+		// batch uses left unchanged.
+		evalDef := CurrentMethodDefinition(nil)
+		evalAudit := *evalDef.Suite.Audit
+		evalAudit.Evaluation = map[string]string{"honest": "result:REJECT"}
+		evalDef.Suite.Audit = &evalAudit
+		_, err = ActivateMethod(evalDef, now)
+		require.NoError(t, err)
+		scenarioGroup := "eval_honest"
+		require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 11, TokenId: 12, AccountGroup: scenarioGroup, TokenGroup: scenarioGroup,
+			ActiveGroup: &scenarioGroup, Status: model.FpAuditAccountStatusActive}).Error)
+		options := `{"scenario":"honest","audit_group":"eval_honest","window_seconds":1200,"count_batch_use":false}`
+		evalRun := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: f.target.ModelKey, AuditTargetId: f.target.Id,
+			ScheduledAt: now, TriggerKind: model.FpTriggerEval, TriggerRef: "eval:honest", Progress: `{"eval":` + options + `}`,
+			LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(evalRun))
+		cancelled, err = model.CancelFpRun(confirm.Id, AuditStopCancelled)
+		require.NoError(t, err)
+		require.True(t, cancelled, "a lab instance runs no confirm")
+		lab := deps
+		lab.E2ELabOrigin = "http://lab.example.test:3000"
+		Configure(lab)
+		before = uses()
+		out = start(evalRun, now)
+		Configure(deps)
+		require.True(t, out.Started, "%+v", out)
+		assert.Equal(t, before, uses(), "an evaluation run that does not count uses leaves them unchanged")
+		stored = getRun(evalRun.Id)
+		assert.Equal(t, [4]any{11, now + 1200, "lab.example.test", model.FpNetworkPolicyLab},
+			[4]any{stored.UserId, stored.WindowEnd, stored.TargetHost, stored.NetworkPolicy})
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.BatchIds), &batchIDs))
+		assert.Len(t, batchIDs, 3, "KBF, FC and LINEUP batches, all drawn without a use")
+		requests, err = model.ListFpRunRequests(evalRun.Id)
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf(`{"planned":%d,"eval":{"scenario":"honest","audit_group":"eval_honest","window_seconds":1200,"count_batch_use":false}}`,
+			len(requests)), stored.Progress, "the options stay with the run")
+		for _, r := range requests {
+			assert.True(t, r.DueAt >= now && r.DueAt < now+1200)
+		}
 	})
+}
+
+// TestAuditedModelsAndRetention checks which models the end-to-end audits
+// cover (dr §5.1, §21 item 10): every enabled target with the baseline
+// SelectAuditBaseline picks, the reason a model is not audited now
+// (no_baseline, method_incompatible, bank_low, account_missing) and whether
+// its baseline is stale (stale status, or older than the freshness limit),
+// cached for a minute.
+func TestAuditedModelsAndRetention(t *testing.T) {
+	f := newAuditStartFixture(t)
+	f.openLog(t)
+	now := logTestNow
+	audited := func(at int64) []AuditedModel {
+		t.Helper()
+		resetAuditedModelsCache()
+		models, err := AuditedModels(at)
+		require.NoError(t, err)
+		return models
+	}
+	ready := AuditedModel{TargetID: f.target.Id, PublicName: "public-a", ModelKey: "model-a", AuditGroup: auditDefaultGroup,
+		ReferenceID: f.reference.Id, SourceType: SourceTypeOfficial, BaselineID: f.baseline.Id}
+
+	other := &model.FpAuditTarget{ModelKey: "model-z", Enabled: true}
+	require.NoError(t, model.CreateFpAuditTarget(other))
+	models := audited(now)
+	assert.Equal(t, []AuditedModel{ready,
+		{TargetID: other.Id, PublicName: "model-z", ModelKey: "model-z", AuditGroup: auditDefaultGroup, Skip: AuditGateNoBaseline}}, models)
+	require.NoError(t, model.DB.Model(&model.FpAuditTarget{}).Where("id = ?", other.Id).Update("enabled", false).Error)
+	cached, err := AuditedModels(now + 59)
+	require.NoError(t, err)
+	assert.Equal(t, models, cached, "cached for a minute")
+	fresh, err := AuditedModels(now + 60)
+	require.NoError(t, err)
+	assert.Equal(t, []AuditedModel{ready}, fresh, "a disabled target is not audited")
+	baseline, _, err := SelectAuditBaseline("model-a")
+	require.NoError(t, err)
+	assert.Equal(t, f.baseline.Id, baseline.Id)
+
+	def, err := activeAuditMethod(model.DB)
+	require.NoError(t, err)
+	maxAge := int64(def.Thresholds.BaselineMaxAgeDays) * 86400
+	updateBaseline := func(column string, value any) func() {
+		return func() { require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{column: value})) }
+	}
+	legacyData := func() {
+		var changed map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(testJSON(t, f.data), &changed))
+		delete(changed["fc"].(map[string]any), "empty_rule")
+		f.setData(t, changed)
+	}
+	kbfUses := func(n int) func() {
+		return func() {
+			require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("batch_id IN ?", f.kbf[1:]).Update("uses", n).Error)
+		}
+	}
+	auditGroup := func(group string) func() {
+		return func() {
+			require.NoError(t, model.DB.Model(&model.FpAuditTarget{}).Where("id = ?", f.target.Id).Update("audit_group", group).Error)
+		}
+	}
+	for _, c := range []struct {
+		name           string
+		setup, restore func()
+		group, skip    string
+		stale          bool
+	}{
+		{"baseline measured under the legacy empty rule", legacyData, func() { f.setData(t, f.data) }, auditDefaultGroup, AuditGateMethodIncompatible, false},
+		{"one eligible KBF batch", kbfUses(5), kbfUses(0), auditDefaultGroup, AuditGateBankLow, false},
+		{"no active account in the group", auditGroup("vip"), auditGroup(""), "vip", AuditGateAccountMissing, false},
+		{"stale status", updateBaseline("status", model.FpBaselineStatusStale), updateBaseline("status", model.FpBaselineStatusActive), auditDefaultGroup, "", true},
+		{"captured past the freshness limit", updateBaseline("captured_at", now-maxAge-1), updateBaseline("captured_at", logTestNow-500), auditDefaultGroup, "", true},
+	} {
+		c.setup()
+		got := audited(now)
+		c.restore()
+		want := ready
+		want.AuditGroup, want.Skip, want.BaselineStale = c.group, c.skip, c.stale
+		assert.Equal(t, []AuditedModel{want}, got, c.name)
+	}
+	assert.Equal(t, []AuditedModel{ready}, audited(now), "every condition was restored")
+
+	// Under a method without an audit suite no model is audited, and a stale
+	// baseline still reads stale.
+	noAudit := CurrentMethodDefinition(nil)
+	noAudit.Suite.Audit = nil
+	_, err = ActivateMethod(noAudit, now)
+	require.NoError(t, err)
+	updateBaseline("status", model.FpBaselineStatusStale)()
+	want := ready
+	want.Skip, want.BaselineStale = AuditGateMethodIncompatible, true
+	assert.Equal(t, []AuditedModel{want}, audited(now))
 }

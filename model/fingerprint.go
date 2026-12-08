@@ -2079,6 +2079,18 @@ func CountFpScheduledRunsTx(tx *gorm.DB, auditTargetID, from, to int64) (int64, 
 	return count, err
 }
 
+// CountFpSpendingScheduledRunsTx counts the scheduled e2e runs of the audit
+// target with scheduled_at in [from, to) that spend or may still spend,
+// read with tx: every status except a cancellation before any probe was
+// sent. The daily plan counts them against the day's budget.
+func CountFpSpendingScheduledRunsTx(tx *gorm.DB, auditTargetID, from, to int64) (int64, error) {
+	var count int64
+	err := tx.Model(&FpRun{}).Where("kind = ? AND audit_target_id = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+		FpRunKindE2E, auditTargetID, FpTriggerScheduled, from, to).
+		Where("(status <> ? OR probes_sent > 0)", FpRunStatusCancelled).Count(&count).Error
+	return count, err
+}
+
 // TouchFpRun writes heartbeat_at and progress of a running run; a run that
 // is no longer running is left alone.
 func TouchFpRun(id, now int64, progress string) error {

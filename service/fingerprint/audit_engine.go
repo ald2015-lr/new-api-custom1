@@ -19,11 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	mrand "math/rand/v2"
 	"slices"
 	"sort"
@@ -139,9 +141,7 @@ func auditedModels(now int64) ([]AuditedModel, error) {
 		case auditCompatible(model.DB, def, data) != nil:
 			m.Skip = AuditGateMethodIncompatible
 		}
-		if defErr == nil {
-			m.BaselineStale = !baselineFresh(baseline, now, def.Thresholds)
-		}
+		m.BaselineStale = baseline.Status == model.FpBaselineStatusStale || defErr == nil && !baselineFresh(baseline, now, def.Thresholds)
 		if m.Skip == "" {
 			for _, layer := range []string{LayerKBF, LayerFC} {
 				candidates, err := auditBatchCandidates(model.DB, target.ModelKey, layer, data)
@@ -375,6 +375,9 @@ type PlanDaySummary struct {
 	Dropped []string `json:"dropped,omitempty"`
 	// Lab: a lab instance plans no scheduled audit.
 	Lab bool `json:"lab"`
+	// Reason is why nothing was planned: method_incompatible when no method
+	// version with an audit suite is active (dr §3).
+	Reason string `json:"reason,omitempty"`
 }
 
 // PlanAuditDays plans the scheduled audits of today and, from 23:00 UTC,
@@ -406,12 +409,15 @@ type planTarget struct {
 // PlanAuditDay plans the scheduled e2e audits of the UTC day starting at
 // dayStart, from now on (dr §6.1). Each enabled target with no scheduled run
 // that day gets its audits_per_day (or the setting) runs, lowered when their
-// expected cost exceeds the e2e cap less the confirm reserve: the largest
-// counts first, then, at one audit each, the models audited least recently
-// are kept. Start times come from crypto/rand, uniform on [max(day, now+5
-// min), day end − window] and a window plus 30 minutes apart, and are
-// persisted: a seeded stream would make the schedule predictable. A lab
-// instance plans nothing.
+// expected cost, together with that of the day's scheduled runs planned
+// earlier, exceeds the e2e cap less the confirm reserve: the largest counts
+// first, then, at one audit each, the models audited least recently are
+// kept. Counting the earlier runs keeps a lowering in force for the rest of
+// the day: a model it dropped is not planned again at the next tick. Start
+// times come from crypto/rand, uniform on [max(day, now+5 min), day end −
+// window] and a window plus 30 minutes apart, and are persisted: a seeded
+// stream would make the schedule predictable. Nothing is planned on a lab
+// instance, nor without an active method that has an audit suite.
 func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 	summary := PlanDaySummary{Day: dayStart}
 	if BudgetDayStart(dayStart) != dayStart {
@@ -431,29 +437,42 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 	if lo > hi {
 		return summary, nil
 	}
+	def, err := activeAuditMethod(model.DB)
+	if errors.Is(err, ErrAuditIncompatible) {
+		summary.Reason = AuditGateMethodIncompatible
+		return summary, nil
+	}
+	if err != nil {
+		return summary, err
+	}
 	targets, err := model.ListFpAuditTargets(true)
 	if err != nil {
 		return summary, err
 	}
-	def, defErr := activeAuditMethod(model.DB)
+	dayEnd := dayStart + budgetDaySeconds
 	var plan []*planTarget
+	var earlier Amount
 	for _, target := range targets {
-		count, err := model.CountFpScheduledRunsTx(model.DB, target.Id, dayStart, dayStart+budgetDaySeconds)
+		expected, err := auditExpectedCost(def, target.ModelKey)
+		if err != nil {
+			return summary, err
+		}
+		count, err := model.CountFpScheduledRunsTx(model.DB, target.Id, dayStart, dayEnd)
 		if err != nil {
 			return summary, err
 		}
 		if count > 0 {
 			summary.AlreadyPlanned++
-			continue
-		}
-		pt := &planTarget{target: target, n: target.AuditsPerDay}
-		if pt.n <= 0 {
-			pt.n = s.AuditsPerModelPerDay
-		}
-		if defErr == nil {
-			if pt.expected, err = auditExpectedCost(def, target.ModelKey); err != nil {
+			spending, err := model.CountFpSpendingScheduledRunsTx(model.DB, target.Id, dayStart, dayEnd)
+			if err != nil {
 				return summary, err
 			}
+			earlier = earlier.Add(scaleAmount(expected, float64(spending)))
+			continue
+		}
+		pt := &planTarget{target: target, n: target.AuditsPerDay, expected: expected}
+		if pt.n <= 0 {
+			pt.n = s.AuditsPerModelPerDay
 		}
 		status, err := model.GetFpModelStatus(target.ModelKey, model.FpPathE2E)
 		if err != nil {
@@ -469,7 +488,7 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 		before += pt.n
 	}
 	caps := CurrentBudgetCaps(s)
-	lowerAuditFrequency(plan, caps.E2E, 1-min(max(s.ConfirmReserveShare, 0), 1))
+	lowerAuditFrequency(plan, earlier, caps.E2E, 1-min(max(s.ConfirmReserveShare, 0), 1))
 	for _, pt := range plan {
 		summary.Removed += pt.n
 		if pt.n == 0 {
@@ -492,18 +511,19 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 		day := BudgetDayName(dayStart)
 		if _, err := NotifyRoot(NoticeBudgetFrequencyLowered, "budget:"+model.FpBudgetPoolE2E+":"+day,
 			map[string]any{"Pool": model.FpBudgetPoolE2E, "Day": day, "Skipped": summary.Removed}); err != nil {
-			common.SysError(fmt.Sprintf("fingerprint: budget notice of day %s: %v", day, err))
+			common.SysError(common.LogText("fingerprint budget notice of day %s could not be sent: %v", day, err))
 		}
 	}
 	return summary, nil
 }
 
-// lowerAuditFrequency lowers the planned counts until their expected cost
-// fits scale × cap (dr §6.1): while it does not and a count is above 1, the
-// largest count drops by one (ties: the lowest target id); then, at one
-// audit each, the models audited least recently are kept (ties by id) as
-// long as the sum fits, and the others get none.
-func lowerAuditFrequency(plan []*planTarget, cap Amount, scale float64) {
+// lowerAuditFrequency lowers the planned counts until their expected cost,
+// added to the fixed cost of the runs planned before, fits scale × cap (dr
+// §6.1): while it does not and a count is above 1, the largest count drops
+// by one (ties: the lowest target id); then, at one audit each, the models
+// audited least recently are kept (ties by id) as long as the sum fits, and
+// the others get none.
+func lowerAuditFrequency(plan []*planTarget, fixed, cap Amount, scale float64) {
 	total := func() Amount {
 		var sum Amount
 		for _, pt := range plan {
@@ -513,7 +533,7 @@ func lowerAuditFrequency(plan []*planTarget, cap Amount, scale float64) {
 		}
 		return sum
 	}
-	for !fits(Amount{}, Amount{}, total(), cap, scale) {
+	for !fits(fixed, Amount{}, total(), cap, scale) {
 		var largest *planTarget
 		for _, pt := range plan {
 			if pt.n > 1 && (largest == nil || pt.n > largest.n) {
@@ -525,7 +545,7 @@ func lowerAuditFrequency(plan []*planTarget, cap Amount, scale float64) {
 		}
 		largest.n--
 	}
-	if fits(Amount{}, Amount{}, total(), cap, scale) {
+	if fits(fixed, Amount{}, total(), cap, scale) {
 		return
 	}
 	order := slices.Clone(plan)
@@ -540,7 +560,7 @@ func lowerAuditFrequency(plan []*planTarget, cap Amount, scale float64) {
 		if pt.n == 0 {
 			continue
 		}
-		if fits(Amount{}, Amount{}, kept.Add(pt.expected), cap, scale) {
+		if fits(fixed, kept, pt.expected, cap, scale) {
 			kept = kept.Add(pt.expected)
 			continue
 		}
@@ -627,7 +647,7 @@ func auditExpectedCost(def MethodDefinition, modelKey string) (Amount, error) {
 	if err != nil {
 		return Amount{}, err
 	}
-	price, err := baselinePrice(baseline)
+	price, _, err := baselineReference(baseline)
 	if err != nil {
 		return Amount{}, err
 	}
@@ -635,16 +655,18 @@ func auditExpectedCost(def MethodDefinition, modelKey string) (Amount, error) {
 	return expected, nil
 }
 
-// baselinePrice is the list price of the baseline's reference.
-func baselinePrice(b *model.FpBaseline) (Price, error) {
+// baselineReference is the list price of the baseline's reference and
+// whether the reference can answer: it exists and is enabled. A missing
+// reference is priced at zero.
+func baselineReference(b *model.FpBaseline) (Price, bool, error) {
 	ref, err := model.GetFpReference(b.ReferenceId)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return Price{Basis: PriceBasisReferenceList}, nil
+		return Price{Basis: PriceBasisReferenceList}, false, nil
 	}
 	if err != nil {
-		return Price{}, err
+		return Price{}, false, err
 	}
-	return Price{InPerM: ref.PriceInputPerM, OutPerM: ref.PriceOutputPerM, Basis: PriceBasisReferenceList}, nil
+	return Price{InPerM: ref.PriceInputPerM, OutPerM: ref.PriceOutputPerM, Basis: PriceBasisReferenceList}, ref.Enabled, nil
 }
 
 // nominalAuditSlots are the planned rows of a typical audit under def for
@@ -693,6 +715,43 @@ type StartOutcome struct {
 	Admission Admission
 }
 
+// AuditRunOptions are the options of a lab evaluation run (dr §26.2). They
+// are stored under "eval" in the pending run's progress JSON (StartEvalRuns
+// writes them) and read when the run starts; every other run starts with
+// the defaults: its target's group, the audit window, batch uses counted.
+type AuditRunOptions struct {
+	// Scenario is the evaluation tag; the run's trigger_ref is
+	// "eval:<scenario>".
+	Scenario string `json:"scenario"`
+	// AuditGroup is the scenario's user group, whose audit account sends the
+	// run (dr §26.1); "" means the target's group.
+	AuditGroup string `json:"audit_group,omitempty"`
+	// WindowSeconds is the send window; 0 means audit_window_minutes.
+	WindowSeconds int64 `json:"window_seconds,omitempty"`
+	// CountBatchUse false leaves the batch uses unchanged (deviation R20):
+	// the run still needs active batches, re-read under lock.
+	CountBatchUse bool `json:"count_batch_use"`
+	// Fillers is 0 until pending decision 1.
+	Fillers int `json:"fillers,omitempty"`
+}
+
+// auditRunOptions are the start options of run: an evaluation run's from
+// its progress JSON, the defaults for every other run.
+func auditRunOptions(run *model.FpRun) (AuditRunOptions, error) {
+	if run.TriggerKind != model.FpTriggerEval {
+		return AuditRunOptions{CountBatchUse: true}, nil
+	}
+	var progress struct {
+		Eval AuditRunOptions `json:"eval"`
+	}
+	if run.Progress != "" {
+		if err := common.UnmarshalJsonStr(run.Progress, &progress); err != nil {
+			return AuditRunOptions{}, fmt.Errorf("fingerprint: decode the options of evaluation run %d: %w", run.Id, err)
+		}
+	}
+	return progress.Eval, nil
+}
+
 // errStartRaced reports that the baseline changed between the start's
 // preparation and its transaction; the run stays pending for the next tick.
 var errStartRaced = errors.New("fingerprint: the audit baseline changed while the run was starting")
@@ -722,12 +781,14 @@ func refuse(reason string, notices ...startNotice) error {
 // transaction in the canonical lock order, every statement through it. It
 // locks the model's status row; defers an e2e run behind a pending or
 // running confirm of its model; claims the run (pending → running); passes
-// the gates (feature, lab rule, method, baseline freshness and
-// compatibility, target, evaluation key, log gate 0); draws and counts the
-// batches; finds the audit account; fixes the seed and the plan; admits the
-// run to the budget; and writes the planned requests and the run's columns.
-// A refusal rolls everything back, then cancels the run with its reason in
-// a transaction of its own, so a refused run sent nothing; its notice goes
+// the gates (feature, lab rule, end-to-end origin, method, baseline
+// freshness and compatibility, target, evaluation key, log gate 0); draws
+// the batches and counts the uses of the KBF and FC ones; finds the audit
+// account; plans the run; admits it to the budget, and only then counts the
+// LINEUP batch's use, which a refused reference part leaves undrawn; fixes
+// the seed; and writes the planned requests and the run's columns. A
+// refusal rolls everything back, then cancels the run with its reason in a
+// transaction of its own, so a refused run sent nothing; its notice goes
 // out after. A pending run whose schedule passed a window ago is cancelled
 // missed_schedule.
 func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) {
@@ -744,8 +805,13 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	if err := ctx.Err(); err != nil {
 		return StartOutcome{}, err
 	}
+	opts, err := auditRunOptions(run)
+	if err != nil {
+		common.SysError(common.LogText("fingerprint run %d cannot start: %v", run.Id, err))
+		return cancelAtStart(run, &startRefusal{reason: AuditStopInternalError})
+	}
 	s := operation_setting.GetFingerprintSetting()
-	window := auditRunWindow(run, s)
+	window := auditRunWindow(run, s, opts)
 	if run.ScheduledAt > 0 && run.ScheduledAt < now-window {
 		return cancelAtStart(run, &startRefusal{reason: AuditGateMissedSchedule})
 	}
@@ -754,7 +820,7 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 		return StartOutcome{}, err
 	}
 
-	start := &auditStart{run: run, s: s, deps: CurrentDeps(), now: now, window: window, prep: prep, rand: newSecretRand(),
+	start := &auditStart{run: run, s: s, deps: CurrentDeps(), now: now, window: window, opts: opts, prep: prep, rand: newSecretRand(),
 		skipped: map[string]string{}}
 	var out StartOutcome
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
@@ -802,7 +868,7 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	}
 	out.Started, out.Skipped, out.Admission = true, start.skipped, start.admission
 	if err := NotifyBudgetOverdraft(start.admission); err != nil {
-		common.SysError(fmt.Sprintf("fingerprint: overdraft notice of run %d: %v", run.Id, err))
+		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
 	}
 	return out, nil
 }
@@ -818,27 +884,34 @@ func cancelAtStart(run *model.FpRun, refusal *startRefusal) (StartOutcome, error
 	}
 	for _, n := range refusal.notices {
 		if _, err := NotifyRoot(n.kind, n.subject, n.params); err != nil {
-			common.SysError(fmt.Sprintf("fingerprint: %s notice of run %d: %v", n.kind, run.Id, err))
+			common.SysError(common.LogText("fingerprint %s notice of run %d could not be sent: %v", n.kind, run.Id, err))
 		}
 	}
 	return StartOutcome{Cancelled: true, Reason: refusal.reason}, nil
 }
 
 // auditRunWindow is the send window of a run in seconds: confirm runs use
-// confirm_window_minutes, e2e runs audit_window_minutes.
-func auditRunWindow(run *model.FpRun, s *operation_setting.FingerprintSetting) int64 {
+// confirm_window_minutes, an evaluation run its WindowSeconds when set, and
+// e2e runs audit_window_minutes.
+func auditRunWindow(run *model.FpRun, s *operation_setting.FingerprintSetting, opts AuditRunOptions) int64 {
 	if run.Kind == model.FpRunKindConfirm {
 		return int64(s.ConfirmWindowMinutes) * 60
+	}
+	if opts.WindowSeconds > 0 {
+		return opts.WindowSeconds
 	}
 	return int64(s.AuditWindowMinutes) * 60
 }
 
 // auditStartPrep is what a start reads before its transaction: the
-// baseline it expects, its measured token means and its reference's price.
+// baseline it expects, its measured token means, its reference's price and
+// whether the reference can answer (LINEUP is skipped
+// reference_unavailable otherwise).
 type auditStartPrep struct {
-	baselineID int64
-	profile    BaselineTokenProfile
-	price      Price
+	baselineID         int64
+	profile            BaselineTokenProfile
+	price              Price
+	referenceAvailable bool
 }
 
 func prepareAuditStart(modelKey string) (auditStartPrep, error) {
@@ -850,7 +923,7 @@ func prepareAuditStart(modelKey string) (auditStartPrep, error) {
 	if prep.profile, err = BaselineTokens(baseline.Id); err != nil {
 		return auditStartPrep{}, err
 	}
-	if prep.price, err = baselinePrice(baseline); err != nil {
+	if prep.price, prep.referenceAvailable, err = baselineReference(baseline); err != nil {
 		return auditStartPrep{}, err
 	}
 	return prep, nil
@@ -865,9 +938,11 @@ type auditStart struct {
 	deps   Deps
 	now    int64
 	window int64
+	opts   AuditRunOptions
 	prep   auditStartPrep
 	rand   *mrand.Rand
 
+	origin   E2ETarget
 	def      MethodDefinition
 	baseline *model.FpBaseline
 	data     BaselineData
@@ -895,19 +970,11 @@ func (a *auditStart) deferBehindConfirm() (bool, error) {
 		end = max(end, c.WindowEnd, max(c.ScheduledAt, a.now)+confirmWindow)
 	}
 	next := end + planDeferMinSeconds + int64(a.rand.Float64()*float64(planDeferMaxSeconds-planDeferMinSeconds))
-	day := BudgetDayStart(cmpOr(a.run.ScheduledAt, a.now))
+	day := BudgetDayStart(cmp.Or(a.run.ScheduledAt, a.now))
 	if next+a.window > day+budgetDaySeconds {
 		return false, refuse(AuditGateDeferredPastDay)
 	}
 	return true, model.UpdateFpRunTx(a.tx, a.run.Id, map[string]any{"scheduled_at": next})
-}
-
-// cmpOr returns a unless it is 0, else b.
-func cmpOr(a, b int64) int64 {
-	if a != 0 {
-		return a
-	}
-	return b
 }
 
 // begin runs the gates and writes the plan of the claimed run.
@@ -924,6 +991,9 @@ func (a *auditStart) begin() error {
 		return refuse(AuditGateNotLab)
 	}
 	var err error
+	if a.origin, err = ResolveE2ETarget(a.s, a.deps); err != nil {
+		return refuse(AuditGateE2ENotConfigured)
+	}
 	if a.def, err = activeAuditMethod(a.tx); err != nil {
 		if errors.Is(err, ErrAuditIncompatible) {
 			return refuse(AuditGateMethodIncompatible)
@@ -972,11 +1042,10 @@ func (a *auditStart) begin() error {
 	if err := a.drawBatches(); err != nil {
 		return err
 	}
-	batchIDs := a.itemBatchIDs()
-	if err := a.logGate(batchIDs); err != nil {
+	if err := a.logGate(a.itemBatchIDs()); err != nil {
 		return err
 	}
-	group := auditGroup(a.target)
+	group := cmp.Or(a.opts.AuditGroup, auditGroup(a.target))
 	if a.account, err = model.GetActiveFpAuditAccountTx(a.tx, group); err != nil {
 		return err
 	}
@@ -984,7 +1053,7 @@ func (a *auditStart) begin() error {
 		return refuse(AuditGateAccountMissing, startNotice{NoticeAccountMissing, "group:" + group,
 			map[string]any{"Group": group, "Model": run.ModelKey}})
 	}
-	return a.plan(l1Strings, batchIDs)
+	return a.plan(l1Strings)
 }
 
 // l1Strings are the L1 string ids the audit may send: the method's strings
@@ -1027,14 +1096,15 @@ func (a *auditStart) logGate(batchIDs []string) error {
 	return err
 }
 
-// drawBatches draws the run's KBF, FC and LINEUP batches (dr §6.3) and
-// counts their use, opening their contents in memory. An e2e audit needs
-// two eligible batches on each required layer (bank_low otherwise); a
-// confirm leaves out the batches of the review, omits a layer with none
-// left, and needs MinValidLayers scored layers (no_fresh_batches).
+// drawBatches draws the run's KBF, FC and LINEUP batches (dr §6.3), counts
+// the uses of the KBF and FC ones and opens their contents in memory. The
+// LINEUP batch is only held: its use is counted once the reference part is
+// admitted (plan). An e2e audit needs two eligible batches on each required
+// layer (bank_low otherwise); a confirm leaves out the batches of the
+// review, omits a layer with none left, and needs MinValidLayers scored
+// layers (no_fresh_batches).
 func (a *auditStart) drawBatches() error {
 	a.batches, a.contents = map[string]*model.FpProbeBatch{}, map[string]BatchContent{}
-	bank := a.def.Suite.Bank
 	confirm := a.run.Kind == model.FpRunKindConfirm
 	var exclude map[string]bool
 	if confirm {
@@ -1045,15 +1115,15 @@ func (a *auditStart) drawBatches() error {
 	}
 	scored := 0
 	for _, layer := range []string{LayerKBF, LayerFC} {
-		candidates, err := auditBatchCandidates(a.tx, a.run.ModelKey, layer, a.data)
+		candidates, err := a.candidates(layer)
 		if err != nil {
 			return err
 		}
-		eligible := eligibleBatches(candidates, bank, exclude, a.now)
+		eligible := eligibleBatches(candidates, a.def.Suite.Bank, exclude, a.now)
 		if !confirm && eligible < auditBatchMinPerLayer {
 			return refuse(AuditGateBankLow, a.bankLowNotice(layer, candidates))
 		}
-		batch, err := a.drawBatch(candidates, exclude)
+		batch, err := a.drawBatch(candidates, exclude, a.opts.CountBatchUse)
 		if err != nil {
 			return err
 		}
@@ -1082,20 +1152,39 @@ func (a *auditStart) drawBatches() error {
 	return nil
 }
 
-// drawLineup draws the LINEUP batch in strict mode, from the reviewed
-// batches with enough sessions for the turns and spares.
+// candidates are the batches the run may draw for layer. A run that does
+// not count batch uses (a lab evaluation run, dr §26.1) sees them with their
+// uses left out: it needs active batches only.
+func (a *auditStart) candidates(layer string) ([]model.FpProbeBatch, error) {
+	candidates, err := auditBatchCandidates(a.tx, a.run.ModelKey, layer, a.data)
+	if err != nil || a.opts.CountBatchUse {
+		return candidates, err
+	}
+	for i := range candidates {
+		candidates[i].Uses = 0
+	}
+	return candidates, nil
+}
+
+// drawLineup holds the LINEUP batch in strict mode, drawn from the reviewed
+// batches with enough sessions for the turns and spares, without counting
+// its use. The layer is skipped when the reference cannot answer.
 func (a *auditStart) drawLineup(exclude map[string]bool) error {
 	if !a.def.Suite.Lineup.Enabled {
 		a.skipped[LayerLineup] = AuditSkipStrictOff
 		return nil
 	}
-	candidates, err := auditBatchCandidates(a.tx, a.run.ModelKey, LayerLineup, a.data)
+	if !a.prep.referenceAvailable {
+		a.skipped[LayerLineup] = AuditSkipReferenceUnavailable
+		return nil
+	}
+	candidates, err := a.candidates(LayerLineup)
 	if err != nil {
 		return err
 	}
 	need := a.def.Suite.Lineup.Turns + a.def.Suite.Audit.Lineup.SpareTurns
 	candidates = slices.DeleteFunc(candidates, func(b model.FpProbeBatch) bool { return b.ItemCount < need })
-	batch, err := a.drawBatch(candidates, exclude)
+	batch, err := a.drawBatch(candidates, exclude, false)
 	if err != nil {
 		return err
 	}
@@ -1106,14 +1195,16 @@ func (a *auditStart) drawLineup(exclude map[string]bool) error {
 	return a.open(LayerLineup, batch)
 }
 
-// drawBatch draws one candidate and counts its use (IncrementFpProbeBatchUses);
-// a batch another run took the last use of is excluded and the draw
-// repeated, at most auditBatchMaxDraws times. It returns the batch locked
-// with its content, or nil when none could be drawn.
-func (a *auditStart) drawBatch(candidates []model.FpProbeBatch, exclude map[string]bool) (*model.FpProbeBatch, error) {
-	excluded := map[string]bool{}
-	for id := range exclude {
-		excluded[id] = true
+// drawBatch draws one candidate, locks its row and checks it is still
+// eligible; with count it also counts the use (IncrementFpProbeBatchUses).
+// A batch that is no longer eligible (another run took its last use) is
+// excluded and the draw repeated, at most auditBatchMaxDraws times. It
+// returns the locked batch with its content, or nil when none could be
+// drawn.
+func (a *auditStart) drawBatch(candidates []model.FpProbeBatch, exclude map[string]bool, count bool) (*model.FpProbeBatch, error) {
+	excluded := maps.Clone(exclude)
+	if excluded == nil {
+		excluded = map[string]bool{}
 	}
 	bank := a.def.Suite.Bank
 	for range auditBatchMaxDraws {
@@ -1121,12 +1212,26 @@ func (a *auditStart) drawBatch(candidates []model.FpProbeBatch, exclude map[stri
 		if !ok {
 			return nil, nil
 		}
-		granted, err := IncrementFpProbeBatchUses(a.tx, picked.BatchId)
+		batch, err := model.LockFpProbeBatch(a.tx, picked.BatchId)
 		if err != nil {
 			return nil, err
 		}
-		if granted {
-			return model.LockFpProbeBatch(a.tx, picked.BatchId)
+		locked := *batch
+		if !a.opts.CountBatchUse {
+			locked.Uses = 0
+		}
+		if BatchEligible(locked, bank.MaxUses, bank.MaxDays, a.now) {
+			if !count {
+				return batch, nil
+			}
+			granted, err := IncrementFpProbeBatchUses(a.tx, batch.BatchId)
+			if err != nil {
+				return nil, err
+			}
+			if granted {
+				batch.Uses++
+				return batch, nil
+			}
 		}
 		excluded[picked.BatchId] = true
 	}
@@ -1208,18 +1313,11 @@ func (a *auditStart) itemBatchIDs() []string {
 	return ids
 }
 
-// plan fixes the seed and the plan, admits the run and writes it.
-func (a *auditStart) plan(l1Strings, batchIDs []string) error {
+// plan plans the run, admits it to the budget, settles the LINEUP batch
+// (its use counted when the reference part is admitted; dropped with the
+// LINEUP and L0 slots otherwise), fixes the seed and writes the run.
+func (a *auditStart) plan(l1Strings []string) error {
 	run, suite := a.run, *a.def.Suite.Audit
-	roots := make([]string, 0, len(batchIDs))
-	for _, id := range batchIDs {
-		for _, b := range a.batches {
-			if b.BatchId == id {
-				roots = append(roots, b.MerkleRoot)
-			}
-		}
-	}
-	seed := AuditSeed(run.Id, roots, a.now)
 	in := PlanInput{Kind: run.Kind, Start: a.now, Window: a.window, L1Strings: l1Strings, L1Rounds: a.def.Suite.L1.AuditRounds,
 		StreamShare: suite.Schedule.StreamShare}
 	if content, ok := a.contents[LayerKBF]; ok {
@@ -1273,8 +1371,11 @@ func (a *auditStart) plan(l1Strings, batchIDs []string) error {
 
 	prof := a.prep.profile
 	prof.LineupIn = lineupInput
+	refs := a.def.Suite.Lineup.References
+	needsRef := func(r model.FpRunRequest) bool { return r.Layer == LayerLineup || r.Layer == LayerL0 }
 	var est RunEstimate
-	est.Expected, est.Worst, est.RefExpected, est.RefWorst = EstimateRun(rows, prof, a.data.Profile.Limits, a.def.Suite.Lineup.References, a.prep.price)
+	est.Expected, est.Worst, est.RefExpected, est.RefWorst = EstimateRun(rows, prof, a.data.Profile.Limits, refs, a.prep.price)
+	est.NoRefExpected, est.NoRefWorst, _, _ = EstimateRun(slices.DeleteFunc(slices.Clone(rows), needsRef), prof, a.data.Profile.Limits, refs, a.prep.price)
 	if est.RefAhead, err = driftDueAhead(a.tx, BudgetDayStart(a.now)); err != nil {
 		return err
 	}
@@ -1285,15 +1386,27 @@ func (a *auditStart) plan(l1Strings, batchIDs []string) error {
 	if !a.admission.Admitted {
 		return refuse(AuditGateBudget)
 	}
-	if !a.admission.RefAdmitted {
-		rows = slices.DeleteFunc(rows, func(r model.FpRunRequest) bool { return r.Layer == LayerLineup || r.Layer == LayerL0 })
+	lineup, held := a.batches[LayerLineup]
+	switch {
+	case !a.admission.RefAdmitted:
+		rows = slices.DeleteFunc(rows, needsRef)
 		for i := range rows {
 			rows[i].Seq = i + 1
 		}
+		delete(a.batches, LayerLineup)
+		delete(a.contents, LayerLineup)
 		for _, layer := range []string{LayerLineup, LayerL0} {
 			if _, skipped := a.skipped[layer]; !skipped {
 				a.skipped[layer] = AuditSkipBudget
 			}
+		}
+	case held && a.opts.CountBatchUse:
+		granted, err := IncrementFpProbeBatchUses(a.tx, lineup.BatchId)
+		if err != nil {
+			return err
+		}
+		if !granted {
+			return fmt.Errorf("fingerprint: the held LINEUP batch %s of run %d has no use left", lineup.BatchId, run.Id)
 		}
 	}
 	for i := range rows {
@@ -1306,7 +1419,14 @@ func (a *auditStart) plan(l1Strings, batchIDs []string) error {
 	if err != nil {
 		return err
 	}
-	return a.write(rows, seed, planHash, batchIDs, spec)
+	batchIDs := a.itemBatchIDs()
+	roots := make([]string, 0, len(batchIDs))
+	for _, layer := range []string{LayerKBF, LayerFC, LayerLineup} {
+		if b, ok := a.batches[layer]; ok {
+			roots = append(roots, b.MerkleRoot)
+		}
+	}
+	return a.write(rows, AuditSeed(run.Id, roots, a.now), planHash, batchIDs, spec)
 }
 
 // write stores the started run's columns and its start record.
@@ -1323,6 +1443,7 @@ func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash stri
 		WindowStart: a.now, WindowEnd: a.now + a.window, Protocol: spec.Protocol,
 		Modes:    AuditModes{L1: suite.L1.Evidence, Lineup: suite.Lineup.Evidence, L0: suite.L0.Evidence},
 		Requests: AuditRequestStats{Planned: len(rows), Fillers: fillers},
+		Budget:   &AuditBudget{Reserved: a.admission.Reserved, RefReserved: a.admission.RefReserved},
 	}
 	if len(a.skipped) > 0 {
 		record.Skipped = a.skipped
@@ -1338,11 +1459,15 @@ func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash stri
 	if err != nil {
 		return err
 	}
-	progress, err := common.Marshal(map[string]any{"planned": len(rows)})
+	progress := map[string]any{"planned": len(rows)}
+	if a.run.TriggerKind == model.FpTriggerEval {
+		progress["eval"] = a.opts
+	}
+	progressText, err := common.Marshal(progress)
 	if err != nil {
 		return err
 	}
-	fields := map[string]any{
+	return model.UpdateFpRunTx(a.tx, a.run.Id, map[string]any{
 		"window_end":     a.now + a.window,
 		"seed":           FormatAuditSeed(seed),
 		"plan_hash":      planHash,
@@ -1351,13 +1476,11 @@ func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash stri
 		"reference_id":   a.baseline.ReferenceId,
 		"method_version": a.def.Version,
 		"user_id":        a.account.UserId,
-		"progress":       string(progress),
+		"target_host":    a.origin.Host(),
+		"network_policy": string(a.origin.Policy),
+		"progress":       string(progressText),
 		"layer_results":  string(recordText),
-	}
-	if target, err := ResolveE2ETarget(a.s, a.deps); err == nil {
-		fields["target_host"], fields["network_policy"] = target.Host(), string(target.Policy)
-	}
-	return model.UpdateFpRunTx(a.tx, a.run.Id, fields)
+	})
 }
 
 // pickLineupTurns picks n distinct sessions with crypto randomness and a
