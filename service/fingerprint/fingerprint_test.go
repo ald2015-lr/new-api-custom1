@@ -6339,6 +6339,120 @@ func TestAuditLayerModes(t *testing.T) {
 	assert.Equal(t, hardReport.Honest, flagReport.Honest, "the honest audits draw the same answers in both modes")
 	assert.Zero(t, flagReport.Honest.HardEvidence)
 	assert.Equal(t, hardReport, noAuditReport, "a method without an audit suite keeps L1 hard")
+
+	// The finalize of an audit honours the modes the run started with
+	// (AuditRecord.Modes), whatever the current suite says: an L1 mismatch
+	// is a flag under flag_only and hard evidence under hard; LINEUP enters
+	// the decision only when scored; a failed or mismatched L0 signature is
+	// a flag under flag_only and hard evidence under hard, and an
+	// unavailable signature is a flag in both modes. A stopped run keeps its
+	// judged layers but is INCONCLUSIVE with the stop as its reason.
+	runtime := CurrentMethodDefinition(s)
+	type modes struct{ l1, lineup, l0 string }
+	defaults := modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeFlagOnly}
+	ownVector, otherVector := judge.L1Vector{}, judge.L1Vector{}
+	for i, str := range probe.L1Strings {
+		ownVector[str.ID], otherVector[str.ID] = 10+i, 10+3*i
+	}
+	data := BaselineData{ModelKey: "model-a", Vendor: VendorOpenAI, L1: &BaselineL1{Method: "count_endpoint", Family: "fam-a", Vector: ownVector},
+		Discriminators: []BaselineDiscriminator{{ReferenceID: 2, ModelKey: "model-b", L1: &BaselineL1{Method: "count_endpoint", Family: "fam-b", Vector: otherVector}}}}
+	type layerCase struct {
+		name    string
+		suite   modes // the method's current modes
+		started modes // the modes of the run's start
+		l1      judge.L1Vector
+		lineupU float64
+		l0      probe.L0Verdict
+		stop    string
+		// expected
+		result      string
+		reason      string
+		hard        []string
+		validLayers int
+		flags       map[string]string // flag -> detail
+	}
+	for _, c := range []layerCase{
+		{name: "L1 mismatch, flag_only", suite: defaults, started: defaults, l1: otherVector,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL1Mismatch: "model-b"}},
+		{name: "L1 mismatch, hard", suite: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, started: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, l1: otherVector,
+			result: judge.ResultReject, reason: "hard_evidence", hard: []string{judge.HardL1Mismatch}, flags: map[string]string{}},
+		{name: "L1 mismatch, hard now but flag_only at the start", suite: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, started: defaults, l1: otherVector,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL1Mismatch: "model-b"}},
+		{name: "L1 consistent, hard", suite: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, started: modes{AuditModeHard, AuditModeAdvisory, AuditModeFlagOnly}, l1: ownVector,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{}},
+		{name: "LINEUP advisory", suite: defaults, started: defaults, lineupU: 0.001,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{}},
+		{name: "LINEUP scored", suite: modes{AuditModeFlagOnly, AuditModeScored, AuditModeFlagOnly}, started: modes{AuditModeFlagOnly, AuditModeScored, AuditModeFlagOnly}, lineupU: 0.001,
+			result: judge.ResultReject, reason: "p_audit_below_alpha", hard: []string{}, validLayers: 1, flags: map[string]string{}},
+		{name: "LINEUP scored, honest turns", suite: modes{AuditModeFlagOnly, AuditModeScored, AuditModeFlagOnly}, started: modes{AuditModeFlagOnly, AuditModeScored, AuditModeFlagOnly}, lineupU: 0.6,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, validLayers: 1, flags: map[string]string{}},
+		{name: "L0 failed, flag_only", suite: defaults, started: defaults, l0: probe.L0Failed,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL0Failed: "synthetic reason"}},
+		{name: "L0 mismatch, flag_only", suite: defaults, started: defaults, l0: probe.L0Mismatch,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagL0Mismatch: "synthetic reason"}},
+		{name: "L0 failed, hard", suite: modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeHard}, started: modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeHard}, l0: probe.L0Failed,
+			result: judge.ResultReject, reason: "hard_evidence", hard: []string{judge.HardL0Failed}, flags: map[string]string{}},
+		{name: "L0 unavailable, flag_only", suite: defaults, started: defaults, l0: probe.L0Unavailable,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagSignatureUnavailable: string(probe.L0Unavailable)}},
+		{name: "L0 signature dropped, hard", suite: modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeHard}, started: modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeHard}, l0: probe.L0SignatureDropped,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{FlagSignatureUnavailable: string(probe.L0SignatureDropped)}},
+		{name: "L0 request modified, hard", suite: modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeHard}, started: modes{AuditModeFlagOnly, AuditModeAdvisory, AuditModeHard}, l0: probe.L0RequestModified,
+			result: judge.ResultInconclusive, reason: "too_few_valid_layers", hard: []string{}, flags: map[string]string{}},
+		{name: "a stopped run with hard evidence", suite: modes{AuditModeHard, AuditModeAdvisory, AuditModeHard}, started: modes{AuditModeHard, AuditModeAdvisory, AuditModeHard}, l1: otherVector, l0: probe.L0Failed,
+			stop: AuditStopAccountUnauthorized, result: judge.ResultInconclusive, reason: AuditStopAccountUnauthorized, hard: []string{}, flags: map[string]string{}},
+	} {
+		suite := *runtime.Suite.Audit
+		suite.L1.Evidence, suite.Lineup.Evidence, suite.L0.Evidence = c.suite.l1, c.suite.lineup, c.suite.l0
+		in := finalizeInput{run: &model.FpRun{Id: 1, Kind: model.FpRunKindE2E}, def: runtime, suite: suite, data: data, seed: 3, stop: c.stop,
+			record: AuditRecord{Modes: AuditModes{L1: c.started.l1, Lineup: c.started.lineup, L0: c.started.l0}}}
+		seq := 0
+		add := func(layer, probeID string, round, sample int, result *model.FpProbeResult) {
+			seq++
+			row := model.FpRunRequest{Seq: seq, Layer: layer, ProbeId: probeID, Round: round, SampleIdx: sample, Attempts: 1,
+				SentAt: 1, Status: model.FpRunRequestStatusAnswered}
+			if result != nil {
+				result.Id, result.Layer, result.ProbeId, result.Source = int64(seq), layer, probeID, sourceAudited
+				row.ResultId = result.Id
+				in.results = append(in.results, *result)
+			}
+			in.requests = append(in.requests, row)
+		}
+		if c.l1 != nil {
+			for round := 1; round <= 3; round++ {
+				for i, str := range probe.L1Strings {
+					add(LayerL1, str.ID, round, i, &model.FpProbeResult{Valid: true, InputTokens: c.l1[str.ID]})
+				}
+			}
+		}
+		if c.lineupU > 0 {
+			in.record.Lineup = &AuditLineup{Evidence: c.started.lineup, Turns: []AuditLineupTurn{}}
+			for i := range runtime.Suite.Lineup.Turns {
+				add(LayerLineup, fmt.Sprintf("s%d#%d", i, i), 0, i, &model.FpProbeResult{Valid: true})
+				in.record.Lineup.Turns = append(in.record.Lineup.Turns, AuditLineupTurn{Seq: seq, Valid: true, U: c.lineupU})
+			}
+		}
+		if c.l0 != "" {
+			add(LayerL0, "check", 0, 0, &model.FpProbeResult{Valid: true})
+			in.record.L0 = &AuditL0{Verdict: string(c.l0), Reason: "synthetic reason", Mode: c.started.l0}
+		}
+
+		out := judgeAudit(in)
+		assert.Equal(t, [3]any{c.result, c.reason, c.hard}, [3]any{out.decision.Result, out.decision.Reason, out.decision.HardEvidence}, c.name)
+		assert.Equal(t, c.validLayers, out.decision.ValidLayers, c.name)
+		assert.Equal(t, out.decision, out.record.Decision, c.name)
+		assert.Equal(t, c.stop, out.record.Stop, c.name)
+		flags := map[string]string{}
+		for _, f := range out.flags {
+			flags[f.Name] = f.Detail
+		}
+		assert.Equal(t, c.flags, flags, c.name)
+		if c.l1 != nil {
+			assert.Equal(t, c.started.l1, out.record.L1.Mode, c.name)
+		}
+		if c.lineupU > 0 {
+			assert.Equal(t, [2]any{c.started.lineup, runtime.Suite.Lineup.Turns}, [2]any{out.record.Lineup.Evidence, out.record.Lineup.Result.K}, c.name)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -10802,6 +10916,13 @@ type auditStartFixture struct {
 
 func newAuditStartFixture(t *testing.T) *auditStartFixture {
 	t.Helper()
+	return newAuditStartFixtureWith(t, nil)
+}
+
+// newAuditStartFixtureWith is newAuditStartFixture under the current
+// method definition as edit changes it.
+func newAuditStartFixtureWith(t *testing.T, edit func(def *MethodDefinition)) *auditStartFixture {
+	t.Helper()
 	useTestDatabase(t)
 	f := &auditStartFixture{log: useTestLog(t)}
 	setFingerprintOptions(t, map[string]string{"batch_activate_after_anchor": "false", "batch_max_uses": "5",
@@ -10813,7 +10934,11 @@ func newAuditStartFixture(t *testing.T) *auditStartFixture {
 	t.Cleanup(baselineTokensCache.Clear)
 	resetAuditedModelsCache()
 	t.Cleanup(resetAuditedModelsCache)
-	method, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+	def := CurrentMethodDefinition(nil)
+	if edit != nil {
+		edit(&def)
+	}
+	method, err := ActivateMethod(def, logTestNow-1000)
 	require.NoError(t, err)
 	f.version = method.Version
 
@@ -11567,4 +11692,589 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 	want := ready
 	want.Skip, want.BaselineStale = AuditGateMethodIncompatible, true
 	assert.Equal(t, []AuditedModel{want}, audited(now))
+}
+
+// ---------------------------------------------------------------------------
+// Audit runs: tick engine and finalize (dr §6.6, §7, §8)
+// ---------------------------------------------------------------------------
+
+// fakeKBFSubject finds the subject of a KBF test item in its prompt.
+var fakeKBFSubject = regexp.MustCompile(`Species number (\d+)`)
+
+// fakeLineupReply is every LINEUP reply of the fake sides.
+const fakeLineupReply = "Here is the next step of the garden plan, with the beds laid out in rows."
+
+// fakeAuditSite is the audited side of an audit: it answers each probe by
+// its text, honestly (the baseline's L1 counts, the KBF reference values,
+// FC answers in the reference's 3:2 mix, a signed mint) or as a substitute
+// (other L1 counts, wrong KBF values, always the second FC category). From
+// call failAfter on it answers 401.
+type fakeAuditSite struct {
+	substitute bool
+	models     []string
+	failAfter  int64
+	calls      atomic.Int64
+	mu         sync.Mutex
+	fcAsked    map[string]int
+}
+
+func (s *fakeAuditSite) Close() {}
+
+func (s *fakeAuditSite) ListModels(context.Context) ([]string, FailureClass, error) {
+	return s.models, FailureNone, nil
+}
+
+func (s *fakeAuditSite) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
+	n := s.calls.Add(1)
+	if s.failAfter > 0 && n >= s.failAfter {
+		return ProbeResponse{Status: http.StatusUnauthorized, Error: &UpstreamError{Status: http.StatusUnauthorized, Type: "invalid_request_error", Code: "invalid_api_key"}}, nil
+	}
+	ok := func(text string, input int) (ProbeResponse, error) {
+		return ProbeResponse{Status: 200, Text: text, FinishReason: FinishStop, Usage: fakeUsage(input, 6),
+			Headers: map[string]string{"x-oneapi-request-id": fmt.Sprintf("req-%d", n)}}, nil
+	}
+	if req.Protocol == ProtocolOpenAIResponses {
+		return ProbeResponse{Status: 200, Body: []byte(fakeMintBody), FinishReason: FinishToolCalls, Usage: fakeUsage(120, 60)}, nil
+	}
+	text := req.Messages[len(req.Messages)-1].Content
+	for i, l1 := range probe.L1Strings {
+		if text == l1.Text {
+			if s.substitute {
+				return ok("ok", 5+2*i)
+			}
+			return ok("ok", 5+i)
+		}
+	}
+	if m := fakeKBFSubject.FindStringSubmatch(text); m != nil {
+		i, _ := strconv.Atoi(m[1])
+		value := 2 * (i + 10)
+		if s.substitute {
+			value += 8
+		}
+		return ok(strconv.Itoa(value), 30)
+	}
+	categories := map[string][2]string{"Pick a weekday. One word only.": {"Monday", "Friday"}, "Pick a colour. One word only.": {"Red", "Blue"}}
+	if pair, found := categories[text]; found {
+		s.mu.Lock()
+		if s.fcAsked == nil {
+			s.fcAsked = map[string]int{}
+		}
+		asked := s.fcAsked[text]
+		s.fcAsked[text]++
+		s.mu.Unlock()
+		if s.substitute || asked%5 >= 3 {
+			return ok(pair[1], 12)
+		}
+		return ok(pair[0], 12)
+	}
+	return ok(fakeLineupReply, 40)
+}
+
+// fakeAuditReference is the baseline's reference: the LINEUP replies, the
+// free counts of the L0 replay (the signed item adds 50 tokens) and its
+// paid replay.
+type fakeAuditReference struct {
+	calls, counts atomic.Int64
+}
+
+func (r *fakeAuditReference) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
+	r.calls.Add(1)
+	if req.Protocol == ProtocolOpenAIResponses {
+		return ProbeResponse{Status: 200, Body: []byte(`{"status":"incomplete","output":[],"input_transformations":[]}`), FinishReason: FinishLength, Usage: fakeUsage(150, 16)}, nil
+	}
+	return ProbeResponse{Status: 200, Text: fakeLineupReply, FinishReason: FinishStop, Usage: fakeUsage(40, 9)}, nil
+}
+
+func (r *fakeAuditReference) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
+	r.counts.Add(1)
+	if strings.Contains(string(req.RawHistory), `"reasoning"`) {
+		return 150, nil
+	}
+	return 100, nil
+}
+
+// auditRunTest is an audit fixture whose runs go through the tick engine
+// with fake sides and a fake clock: every wait of the tick advances it.
+// The baseline has a discriminator, model-b, whose registration answered
+// every FC question with the second category, and model-b has an active
+// baseline whose calibration tells model-a from it.
+type auditRunTest struct {
+	*auditStartFixture
+	site *fakeAuditSite
+	ref  *fakeAuditReference
+	ctx  context.Context
+}
+
+func newAuditRunTest(t *testing.T) *auditRunTest {
+	t.Helper()
+	f := newAuditStartFixtureWith(t, func(def *MethodDefinition) {
+		// The fixture's batches hold 3 KBF items and 2 FC questions.
+		def.Thresholds.KBFMinValid, def.Thresholds.FCMinQuestions = 3, 2
+	})
+	setFingerprintOptions(t, map[string]string{"audit_window_minutes": "30"})
+	rt := &auditRunTest{auditStartFixture: f, site: &fakeAuditSite{models: []string{"public-a", "public-b"}}, ref: &fakeAuditReference{}, ctx: context.Background()}
+
+	const registrationRun, discRef = int64(4242), int64(55)
+	counts := map[string]any{}
+	var results []model.FpProbeResult
+	for _, id := range f.fc {
+		row, err := model.GetFpProbeBatchByBatchID(id)
+		require.NoError(t, err)
+		content, err := OpenBatch(row)
+		require.NoError(t, err)
+		questions, err := content.FCQuestions()
+		require.NoError(t, err)
+		for _, q := range questions {
+			counts[q.ID] = []int{30, 20, 0}
+			for range 10 {
+				results = append(results, model.FpProbeResult{RunId: registrationRun, Layer: LayerFC, Source: sourceSubstitute + "disc_55",
+					ProbeId: q.ID, Valid: true, Category: q.Categories[1]})
+			}
+		}
+	}
+	require.NoError(t, model.InsertFpProbeResults(model.DB, results))
+	discVector := map[string]int{}
+	for i, s := range probe.L1Strings {
+		discVector[s.ID] = 5 + 2*i
+	}
+	f.data["fc"].(map[string]any)["counts"] = counts
+	f.data["run_id"] = registrationRun
+	f.data["discriminators"] = []any{map[string]any{"reference_id": discRef, "model_key": "model-b", "vendor": VendorOpenAI,
+		"source_type": SourceTypeOfficial, "g1": 0.9, "g1_answers": 60, "l1": map[string]any{"method": "count_endpoint", "family": "fam-b", "vector": discVector}}}
+	f.setData(t, f.data)
+	require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"calibration": `{"distinguish":{"model-b":1}}`}))
+	other := &model.FpBaseline{ModelKey: "model-b", SourceType: SourceTypeOfficial, ReferenceId: discRef, MethodVersion: f.version,
+		CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, testBaselineData(t, "model-b"))),
+		Calibration: model.LongText(`{"distinguish":{"model-a":1}}`), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, other))
+	f.openLog(t)
+
+	deps := *configuredDeps.Load()
+	deps.NewExecutor = func(*model.FpReference) (ProbeExecutor, error) { return rt.ref, nil }
+	Configure(deps)
+	previousSleep, previousExecutor := auditSleep, newAuditedExecutor
+	auditSleep = func(ctx context.Context, d time.Duration) error {
+		if secs := int64(math.Ceil(d.Seconds())); secs > 0 {
+			f.log.now.Add(secs)
+		}
+		return ctx.Err()
+	}
+	newAuditedExecutor = func(*model.FpAuditAccount, *operation_setting.FingerprintSetting, Deps, ClientProfile) (auditedExecutor, E2ETarget, error) {
+		return rt.site, E2ETarget{Origin: "https://api.example.com"}, nil
+	}
+	t.Cleanup(func() { auditSleep, newAuditedExecutor = previousSleep, previousExecutor })
+	return rt
+}
+
+// run reads a run.
+func (rt *auditRunTest) run(t *testing.T, id int64) *model.FpRun {
+	t.Helper()
+	run, err := model.GetFpRun(id)
+	require.NoError(t, err)
+	return run
+}
+
+// tick runs one tick of kind and then lets a minute pass, as the system
+// task's schedule does.
+func (rt *auditRunTest) tick(t *testing.T, kind string) TickSummary {
+	t.Helper()
+	summary, err := RunAuditTick(rt.ctx, kind, nil)
+	require.NoError(t, err)
+	rt.log.now.Add(60)
+	return summary
+}
+
+// runToEnd ticks until the run is no longer running and sums the ticks.
+func (rt *auditRunTest) runToEnd(t *testing.T, kind string, id int64) TickSummary {
+	t.Helper()
+	total := TickSummary{Kind: kind}
+	for range 40 {
+		s := rt.tick(t, kind)
+		total.RunsStarted += s.RunsStarted
+		total.SlotsSent += s.SlotsSent
+		total.SlotsAnswered += s.SlotsAnswered
+		total.RunsFinalized += s.RunsFinalized
+		total.Stops += s.Stops
+		total.Errors += s.Errors
+		if run := rt.run(t, id); run.Status != model.FpRunStatusPending && run.Status != model.FpRunStatusRunning {
+			return total
+		}
+	}
+	require.FailNow(t, "the run did not finish", "run %d", id)
+	return total
+}
+
+// record reads a run's AuditRecord.
+func (rt *auditRunTest) record(t *testing.T, run *model.FpRun) AuditRecord {
+	t.Helper()
+	var record AuditRecord
+	require.NoError(t, common.UnmarshalJsonStr(string(run.LayerResults), &record))
+	return record
+}
+
+// auditEntries are the audit entries of a run.
+func auditEntries(t *testing.T, runID int64) []AuditBody {
+	t.Helper()
+	var bodies []AuditBody
+	for _, e := range requireLogConsistent(t) {
+		if e.Type == string(LogEntryAudit) && e.Subject == "run:"+strconv.FormatInt(runID, 10) {
+			bodies = append(bodies, logEntryBody[AuditBody](t, e))
+		}
+	}
+	return bodies
+}
+
+// requireSettled checks that a finished run is settled and left no row
+// planned or sent, and that its usage columns are the sum of its rows'.
+func requireSettled(t *testing.T, run *model.FpRun) []model.FpRunRequest {
+	t.Helper()
+	assert.Positive(t, run.SettledAt, "run %d is settled", run.Id)
+	rows, err := model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	var audited, reference int64
+	for _, r := range rows {
+		assert.NotContains(t, []string{model.FpRunRequestStatusPlanned, model.FpRunRequestStatusSent}, r.Status, "row %d/%d", r.ParentSeq, r.Seq)
+		if r.SlotRole == model.FpSlotRoleReference {
+			reference += r.InputTokens + r.OutputTokens
+		} else {
+			audited += r.InputTokens + r.OutputTokens
+		}
+	}
+	assert.Equal(t, [2]int64{audited, reference}, [2]int64{run.TokensUsed, run.RefTokensUsed}, "the run's usage is its rows' charges")
+	return rows
+}
+
+// TestAuditRunEndToEnd runs audits through the tick engine with fake sides
+// on the configured database (dr §6.6-§8): the start, every slot claimed
+// before it is sent and charged after, the compound LINEUP and L0 slots,
+// the finalize with its judgement, flags, attribution and mix, one audit
+// entry per run (a second finalize appends nothing), the confirm of a
+// REJECT, stops at the first tick and mid-run, a slot left sent by a crash,
+// three failed finalizes and their replay, a lab run without an entry, and
+// two concurrent ticks that send each slot once and finalize the run once.
+func TestAuditRunEndToEnd(t *testing.T) {
+	t.Run("honest", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		start := rt.log.now.Load()
+		created := rt.newRun(t, model.FpRunKindE2E, start)
+		total := rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		assert.Equal(t, [3]int{1, 1, 0}, [3]int{total.RunsStarted, total.RunsFinalized, total.Stops})
+
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [4]any{model.FpRunStatusSucceeded, judge.ResultPass, "valid_layers", 2},
+			[4]any{run.Status, run.Result, run.DecisionReason, run.ValidLayers})
+		assert.Greater(t, run.PAudit, 0.01)
+		assert.Equal(t, "", run.BhState, "set by the post-audit pipeline")
+		assert.JSONEq(t, `[]`, run.PurityFlags)
+		assert.Empty(t, run.Attribution, "only a REJECT is attributed")
+		assert.Empty(t, run.Error)
+		rows := requireSettled(t, run)
+
+		record := rt.record(t, run)
+		require.NotNil(t, record.L1)
+		assert.Equal(t, judge.L1Consistent, record.L1.Result.Outcome)
+		assert.Len(t, record.L1.Rounds, 3)
+		require.NotNil(t, record.KBF)
+		assert.Equal(t, [3]int{3, 0, 3}, [3]int{record.KBF.Result.N, record.KBF.Result.K, record.KBF.Round2Valid})
+		require.NotNil(t, record.FC)
+		assert.Equal(t, 2, record.FC.Result.Questions)
+		require.NotNil(t, record.Lineup)
+		assert.Equal(t, [3]any{AuditModeAdvisory, 4, 0}, [3]any{record.Lineup.Evidence, record.Lineup.Result.K, record.Lineup.Result.Invalid})
+		require.Len(t, record.Lineup.Turns, 4)
+		for _, turn := range record.Lineup.Turns {
+			assert.True(t, turn.Valid, "%+v", turn)
+			assert.Len(t, turn.ReplySHA256, 5)
+			assert.Len(t, turn.Scores, 5)
+			assert.True(t, turn.U > 0 && turn.U <= 1)
+		}
+		require.NotNil(t, record.L0)
+		assert.Equal(t, [3]any{string(probe.L0Verified), 150, 100}, [3]any{record.L0.Verdict, record.L0.Check.TokensWithBlock, record.L0.Check.TokensWithoutBlock})
+		assert.Equal(t, AuditRequestStats{Planned: 49, Sent: 49, Answered: 49, Children: 4*4 + 2}, record.Requests,
+			"the spare turn was not needed; 16 LINEUP reference calls and the two L0 counts")
+		assert.Equal(t, judge.Decision{Result: judge.ResultPass, PAudit: run.PAudit, HardEvidence: []string{}, ValidLayers: 2, Reason: "valid_layers"}, record.Decision)
+		assert.Contains(t, record.Notes, noteUsageInconsistentOff)
+		assert.NotEmpty(t, record.ClientProfile)
+		assert.NotContains(t, string(run.LayerResults), "garden plan", "no reply text is stored")
+
+		audited := int64(0)
+		for _, r := range rows {
+			if r.SlotRole != model.FpSlotRoleReference {
+				audited += int64(r.Attempts)
+				if r.Attempts > 0 {
+					assert.Positive(t, r.CostUsd, "row %d/%d is charged", r.ParentSeq, r.Seq)
+				}
+			}
+			if r.ParentSeq == 0 && r.Status == model.FpRunRequestStatusAnswered {
+				assert.Positive(t, r.ResultId, "row %d links its result", r.Seq)
+				if r.Layer != LayerL0 {
+					assert.True(t, strings.HasPrefix(r.SiteRequestId, "req-"), "row %d keeps the site's request id", r.Seq)
+				}
+			}
+		}
+		assert.Equal(t, rt.site.calls.Load(), audited, "each attempt sent once")
+		assert.Equal(t, int64(run.ProbesSent), audited)
+		assert.Equal(t, [2]int64{16, 2}, [2]int64{rt.ref.calls.Load(), rt.ref.counts.Load()}, "no paid replay: the item added tokens")
+
+		bodies := auditEntries(t, run.Id)
+		require.Len(t, bodies, 1)
+		body := bodies[0]
+		assert.Equal(t, run.LogIndex, func() int64 {
+			entries, err := model.ListFpLogEntries(model.FpLogEntryFilter{Type: string(LogEntryAudit)}, 0, 0)
+			require.NoError(t, err)
+			return entries[len(entries)-1].LogIndex
+		}())
+		assert.Equal(t, [5]any{judge.ResultPass, "valid_layers", "", model.FpNetworkPolicyPublic, run.ProbesSent},
+			[5]any{body.Result, body.DecisionReason, body.AbortReason, body.NetworkPolicy, body.ProbesSent})
+		require.NotNil(t, body.PAudit)
+		assert.Empty(t, body.PurityFlags)
+		assert.Empty(t, body.ChannelLabel)
+		layers := map[string]string{}
+		for _, l := range body.Layers {
+			layers[l.Layer] = l.Role
+		}
+		assert.Equal(t, map[string]string{LayerKBF: AuditModeScored, LayerFC: AuditModeScored, LayerLineup: AuditModeAdvisory,
+			LayerL1: AuditModeFlagOnly, LayerL0: AuditModeFlagOnly}, layers)
+		results, err := model.ListFpProbeResults(run.Id, "", sourceAudited)
+		require.NoError(t, err)
+		digest, err := ProbeResultsRoot(results)
+		require.NoError(t, err)
+		assert.Equal(t, digest, body.Results)
+		assert.Equal(t, 49, body.Results.Count, "one result per answered slot")
+
+		// A second finalize, and another tick, append nothing.
+		require.NoError(t, FinalizeAuditRun(rt.ctx, run.Id))
+		rt.tick(t, model.FpRunKindE2E)
+		assert.Len(t, auditEntries(t, run.Id), 1)
+		assert.Equal(t, run.LogIndex, rt.run(t, run.Id).LogIndex)
+	})
+
+	t.Run("substitute and its confirm", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		rt.site.substitute = true
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, judge.ResultReject, "p_audit_below_alpha"}, [3]any{run.Status, run.Result, run.DecisionReason})
+		assert.Less(t, run.PAudit, 0.01)
+		requireSettled(t, run)
+		record := rt.record(t, run)
+		assert.Equal(t, judge.L1Mismatch, record.L1.Result.Outcome)
+		assert.Empty(t, record.Decision.HardEvidence, "L1 is flag_only")
+		assert.Equal(t, [2]int{3, 3}, [2]int{record.KBF.Result.N, record.KBF.Result.K})
+
+		var flags []RunPurityFlag
+		require.NoError(t, common.UnmarshalJsonStr(run.PurityFlags, &flags))
+		names := map[string]RunPurityFlag{}
+		for _, f := range flags {
+			names[f.Name] = f
+			assert.Equal(t, purityFlagSourceAudit, f.Source)
+		}
+		require.Contains(t, names, FlagL1Mismatch)
+		assert.Equal(t, "model-b", names[FlagL1Mismatch].Detail, "the compatible tokenizer")
+		require.Contains(t, names, FlagMixedRouting)
+		assert.Equal(t, 1.0, *names[FlagMixedRouting].Value)
+		assert.Positive(t, *names[FlagMixedRouting].Lo)
+		assert.Len(t, flags, 2)
+
+		var attribution runAttribution
+		require.NoError(t, common.UnmarshalJsonStr(run.Attribution, &attribution))
+		assert.Equal(t, [3]any{"model-b", true, []string{"model-a", "model-b"}}, [3]any{attribution.Top, attribution.OK, attribution.Library})
+		assert.Greater(t, attribution.Posterior["model-b"], 0.95)
+		var mix MixPublic
+		require.NoError(t, common.UnmarshalJsonStr(run.MixEstimate, &mix))
+		require.NotNil(t, mix.Eps)
+		assert.Equal(t, [2]any{mixG1Attributed, 1.0}, [2]any{mix.G1Source, *mix.Eps})
+
+		bodies := auditEntries(t, run.Id)
+		require.Len(t, bodies, 1)
+		require.NotNil(t, bodies[0].Attribution)
+		assert.Equal(t, "model-b", *bodies[0].Attribution)
+		require.NotNil(t, bodies[0].Mix)
+		assert.Equal(t, []PurityFlag{{Flag: FlagL1Mismatch}, {Flag: FlagMixedRouting, Value: 1.0}}, bodies[0].PurityFlags)
+
+		// The confirm of the REJECT runs on the confirm tick, on other
+		// batches and without LINEUP, and its entry cites the run.
+		confirm := rt.newRun(t, model.FpRunKindConfirm, rt.log.now.Load())
+		require.NoError(t, model.UpdateFpRun(confirm.Id, map[string]any{"confirm_of": run.Id}))
+		total := rt.runToEnd(t, model.FpRunKindConfirm, confirm.Id)
+		assert.Equal(t, 1, total.RunsFinalized)
+		done := rt.run(t, confirm.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, judge.ResultReject, model.FpBudgetLineConfirm}, [3]any{done.Status, done.Result, done.BudgetLine})
+		assert.Nil(t, rt.record(t, done).Lineup)
+		confirmBodies := auditEntries(t, confirm.Id)
+		require.Len(t, confirmBodies, 1)
+		assert.Equal(t, [2]any{model.FpRunKindConfirm, run.LogIndex}, [2]any{confirmBodies[0].Kind, confirmBodies[0].ConfirmOfLogIndex})
+	})
+
+	t.Run("stops", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		notices := func(kind string) int64 {
+			var n int64
+			require.NoError(t, model.DB.Model(&model.FpAdminNotice{}).Where("kind = ?", kind).Count(&n).Error)
+			return n
+		}
+
+		// The site does not list the model: the first tick stops the run
+		// before any probe, so it is finalized without an entry.
+		rt.site.models = []string{"public-b"}
+		first := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		s := rt.tick(t, model.FpRunKindE2E)
+		assert.Equal(t, [4]int{1, 0, 1, 1}, [4]int{s.RunsStarted, s.SlotsSent, s.Stops, s.RunsFinalized})
+		run := rt.run(t, first.Id)
+		assert.Equal(t, [5]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopModelUnavailable, model.FpLogIndexNone, 0},
+			[5]any{run.Status, run.Result, run.DecisionReason, run.LogIndex, run.ProbesSent})
+		assert.Equal(t, string(FailureModelUnavailable), run.Error)
+		assert.Equal(t, model.FpBHStateNone, run.BhState)
+		assert.Equal(t, AuditStopModelUnavailable, rt.record(t, run).Stop)
+		requireSettled(t, run)
+		assert.Empty(t, auditEntries(t, run.Id))
+		assert.Equal(t, int64(1), notices(NoticeModelUnavailable))
+
+		// A 401 mid-run stops it: no further slot is sent, the rest are
+		// skipped, and the run is logged with its abort reason.
+		rt.site.models = []string{"public-a"}
+		rt.site.failAfter = 12
+		second := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, second.Id)
+		run = rt.run(t, second.Id)
+		assert.Equal(t, [4]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopAccountUnauthorized, "account_unauthorized 401"},
+			[4]any{run.Status, run.Result, run.DecisionReason, run.Error})
+		rows := requireSettled(t, run)
+		skipped := 0
+		for _, r := range rows {
+			if r.Status == model.FpRunRequestStatusSkipped {
+				skipped++
+			}
+		}
+		assert.Positive(t, skipped)
+		assert.LessOrEqual(t, rt.site.calls.Load(), int64(12+8), "at most the in-flight slots after the stop")
+		bodies := auditEntries(t, run.Id)
+		require.Len(t, bodies, 1)
+		assert.Equal(t, [3]any{AuditStopAccountUnauthorized, AuditStopAccountUnauthorized, (*float64)(nil)},
+			[3]any{bodies[0].DecisionReason, bodies[0].AbortReason, bodies[0].PAudit})
+		assert.Equal(t, int64(1), notices(NoticeAuditAccountUnauthorized), "one notice per stop")
+	})
+
+	t.Run("a slot left sent by a crash", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		created := rt.newRun(t, model.FpRunKindE2E, now)
+		out, err := StartAuditRun(rt.ctx, created.Id, now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		rows, err := model.ListFpRunRequests(created.Id)
+		require.NoError(t, err)
+		var slot model.FpRunRequest
+		for _, r := range rows {
+			if r.Layer == LayerL1 {
+				slot = r
+				break
+			}
+		}
+		require.NotZero(t, slot.Id)
+		claimed, err := model.ClaimFpRunRequest(model.DB, slot.Id, 1, now)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		rt.log.now.Add(int64(operation_setting.GetFingerprintSetting().AuditRequestTimeoutSeconds) + auditStaleExtraSeconds + 1)
+
+		rt.tick(t, model.FpRunKindE2E)
+		var recovered model.FpRunRequest
+		require.NoError(t, model.DB.First(&recovered, slot.Id).Error)
+		assert.True(t, recovered.Estimated, "charged the worst case")
+		assert.Equal(t, [2]any{2, model.FpRunRequestStatusAnswered}, [2]any{recovered.Attempts, recovered.Status}, "planned again and sent once more")
+		// The lost attempt is charged at least the worst case's fixed input
+		// overhead (64 + 16 per message), on top of the answer's 5+i tokens.
+		assert.GreaterOrEqual(t, recovered.InputTokens, int64(64+16+5))
+		rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		run := rt.run(t, created.Id)
+		assert.Equal(t, judge.ResultPass, run.Result)
+		attempts := int64(0)
+		for _, r := range requireSettled(t, run) {
+			if r.SlotRole != model.FpSlotRoleReference {
+				attempts += int64(r.Attempts)
+			}
+		}
+		assert.Equal(t, rt.site.calls.Load()+1, attempts, "every attempt but the lost one reached the site once")
+	})
+
+	t.Run("three failed finalizes", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.tick(t, model.FpRunKindE2E)
+		require.Positive(t, rt.run(t, created.Id).ProbesSent)
+		require.NoError(t, model.UpdateFpRun(created.Id, map[string]any{"layer_results": "{"}))
+		for i := range auditFinalizeMaxFailures {
+			s := rt.tick(t, model.FpRunKindE2E)
+			assert.Zero(t, s.RunsFinalized, "tick %d", i)
+			assert.Positive(t, s.Errors, "tick %d", i)
+		}
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [4]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopInternalError, model.FpLogIndexNone},
+			[4]any{run.Status, run.Result, run.DecisionReason, run.LogIndex})
+		requireSettled(t, run)
+		assert.Empty(t, auditEntries(t, run.Id))
+
+		// The maintenance replay logs it with its stored columns.
+		require.NoError(t, FinalizeAuditRun(rt.ctx, run.Id))
+		require.NoError(t, FinalizeAuditRun(rt.ctx, run.Id))
+		bodies := auditEntries(t, run.Id)
+		require.Len(t, bodies, 1)
+		assert.Equal(t, [2]string{AuditStopInternalError, AuditStopInternalError}, [2]string{bodies[0].DecisionReason, bodies[0].AbortReason})
+		assert.Equal(t, model.FpRunStatusFailed, rt.run(t, run.Id).Status)
+	})
+
+	t.Run("lab run", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		created := rt.newRun(t, model.FpRunKindE2E, now)
+		out, err := StartAuditRun(rt.ctx, created.Id, now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		require.NoError(t, model.UpdateFpRun(created.Id, map[string]any{"network_policy": model.FpNetworkPolicyLab}))
+		rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, judge.ResultPass, model.FpLogIndexNone}, [3]any{run.Status, run.Result, run.LogIndex})
+		requireSettled(t, run)
+		assert.Empty(t, auditEntries(t, run.Id), "a lab run is never logged as an audit")
+	})
+
+	t.Run("concurrent ticks", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		created := rt.newRun(t, model.FpRunKindE2E, now)
+		out, err := StartAuditRun(rt.ctx, created.Id, now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		finalized := 0
+		for range 40 {
+			summaries := make([]TickSummary, 2)
+			var wg sync.WaitGroup
+			for i := range summaries {
+				wg.Go(func() {
+					s, err := RunAuditTick(rt.ctx, model.FpRunKindE2E, nil)
+					assert.NoError(t, err)
+					summaries[i] = s
+				})
+			}
+			wg.Wait()
+			finalized += summaries[0].RunsFinalized + summaries[1].RunsFinalized
+			rt.log.now.Add(60)
+			if rt.run(t, created.Id).Status != model.FpRunStatusRunning {
+				break
+			}
+		}
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [2]any{model.FpRunStatusSucceeded, judge.ResultPass}, [2]any{run.Status, run.Result})
+		assert.Equal(t, 1, finalized, "finalized once")
+		rows := requireSettled(t, run)
+		audited := int64(0)
+		for _, r := range rows {
+			if r.SlotRole != model.FpSlotRoleReference {
+				audited += int64(r.Attempts)
+			}
+		}
+		assert.Equal(t, rt.site.calls.Load(), audited, "no slot was sent twice")
+		assert.Equal(t, int64(run.ProbesSent), audited)
+		assert.Len(t, auditEntries(t, run.Id), 1)
+	})
 }
