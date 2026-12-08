@@ -3186,6 +3186,65 @@ func TestProbeBank(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, questions, gotQuestions)
 
+	// LINEUP sessions (dr §14.1): 3 to 6 turns, each user message at most
+	// 600 runes, each reply but the last (empty) at most 2,400, and no
+	// sensitive term.
+	sessions := lineupTestSessions(2)
+	lineupRow, _, err := BuildBatch("model-a", "v1", sessions)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{LayerLineup, 2}, [2]any{lineupRow.Layer, lineupRow.ItemCount})
+	lineupContent, err := OpenBatch(lineupRow)
+	require.NoError(t, err)
+	gotSessions, err := lineupContent.LineupSessions()
+	require.NoError(t, err)
+	assert.Equal(t, sessions, gotSessions)
+	_, err = fcContent.LineupSessions()
+	assert.Error(t, err, "an FC batch holds no sessions")
+	messages, err := LineupMessages(sessions[0], 2)
+	require.NoError(t, err)
+	assert.Equal(t, []ProbeMessage{{Role: RoleUser, Content: sessions[0].Turns[0].User}, {Role: RoleAssistant, Content: sessions[0].Turns[0].Assistant},
+		{Role: RoleUser, Content: sessions[0].Turns[1].User}}, messages)
+	for name, c := range map[string]struct {
+		mutate func(s *LineupSession)
+		valid  bool
+	}{
+		"six turns": {func(s *LineupSession) {
+			s.Turns = append(s.Turns[:3:3], LineupTurn{User: "And then?", Assistant: "Then water it."}, LineupTurn{User: "Next?", Assistant: "Wait a week."}, LineupTurn{User: "Done?"})
+		}, true},
+		"600 runes":           {func(s *LineupSession) { s.Turns[0].User = strings.Repeat("é", 600) }, true},
+		"no topic":            {func(s *LineupSession) { s.Topic = "" }, true},
+		"two turns":           {func(s *LineupSession) { s.Turns = []LineupTurn{s.Turns[0], {User: "Next?"}} }, false},
+		"seven turns":         {func(s *LineupSession) { s.Turns = append(slices.Repeat(s.Turns[:1], 6), LineupTurn{User: "Next?"}) }, false},
+		"no id":               {func(s *LineupSession) { s.ID = "" }, false},
+		"long id":             {func(s *LineupSession) { s.ID = strings.Repeat("a", 65) }, false},
+		"blank user":          {func(s *LineupSession) { s.Turns[1].User = "  " }, false},
+		"601 runes":           {func(s *LineupSession) { s.Turns[0].User = strings.Repeat("é", 601) }, false},
+		"long reply":          {func(s *LineupSession) { s.Turns[0].Assistant = strings.Repeat("a", 2401) }, false},
+		"empty earlier reply": {func(s *LineupSession) { s.Turns[1].Assistant = "" }, false},
+		"answered last turn":  {func(s *LineupSession) { s.Turns[3].Assistant = "Done." }, false},
+		"sensitive user":      {func(s *LineupSession) { s.Turns[2].User = "Plan the attack on the shed." }, false},
+		"sensitive reply":     {func(s *LineupSession) { s.Turns[0].Assistant = "Keep the prison garden dry." }, false},
+		"sensitive topic":     {func(s *LineupSession) { s.Topic = "Death in the garden" }, false},
+		"invalid UTF-8":       {func(s *LineupSession) { s.Turns[0].User = "Plant \xff here" }, false},
+	} {
+		session := lineupTestSessions(1)[0]
+		c.mutate(&session)
+		_, _, err := BuildBatch("model-a", "v1", []LineupSession{session})
+		if c.valid {
+			assert.NoError(t, err, name)
+			continue
+		}
+		assert.Error(t, err, name)
+		if name == "invalid UTF-8" {
+			continue // JSON cannot carry it
+		}
+		// A stored batch whose session breaks the rules does not open as
+		// sessions either.
+		content := BatchContent{BatchID: "lineup_x", Layer: LayerLineup, Items: []common.RawMessage{common.RawMessage(testJSON(t, session))}}
+		_, err = content.LineupSessions()
+		assert.Error(t, err, name)
+	}
+
 	outOfRange := kbfTestItems(t, 1)
 	outOfRange[0].Ref = 2000
 	invalid := map[string]error{
@@ -4229,6 +4288,7 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	require.NotNil(t, data.FC)
 	assert.Equal(t, 8, data.FC.Questions)
 	assert.Len(t, data.FC.BatchIDs, 1)
+	assert.Equal(t, FCEmptyRuleInvalid, data.FC.EmptyRule, "the baseline states that empty FC answers were invalid")
 	for id, counts := range data.FC.Counts {
 		sum := 0
 		for _, n := range counts {
@@ -4415,6 +4475,43 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, active)
 	assert.Equal(t, baseline.Id, active.Id)
+
+	// An empty FC answer is invalid, never the other category: registered
+	// once more with L1 and FC only, the target answers blank after its
+	// first 5 reference answers to each question, so only those 5 are
+	// counted and the blank answers are invalid rows without a category.
+	target.mu.Lock()
+	target.generated = 0
+	target.asks = nil
+	target.mu.Unlock()
+	target.fcAnswer, target.fcAnswerAfter = " ", f.settings.FCDerivationSamples+5
+	blankOptions := f.options
+	blankOptions.Layers = []string{LayerL1, LayerFC}
+	_, blankRun := f.startRun(t, blankOptions)
+	require.NoError(t, RunRegistration(context.Background(), blankRun.Id, nil))
+	blankRun, err = model.GetFpRun(blankRun.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, blankRun.Status)
+	blank, err := model.GetFpBaseline(blankRun.BaselineId)
+	require.NoError(t, err)
+	var blankData BaselineData
+	require.NoError(t, common.UnmarshalJsonStr(string(blank.Data), &blankData))
+	require.NotNil(t, blankData.FC)
+	assert.Equal(t, FCEmptyRuleInvalid, blankData.FC.EmptyRule)
+	require.NotEmpty(t, blankData.FC.Counts)
+	for id, counts := range blankData.FC.Counts {
+		assert.Equal(t, []int{3, 1, 1, 0}, counts, "question %s: red, blue, green and no other", id)
+	}
+	referenceRows, err := model.ListFpProbeResults(blankRun.Id, LayerFC, sourceFCReference)
+	require.NoError(t, err)
+	invalidRows := 0
+	for _, row := range referenceRows {
+		if !row.Valid {
+			invalidRows++
+			assert.Equal(t, [2]string{"", ""}, [2]string{row.AnswerNorm, row.Category}, "a blank answer has no category")
+		}
+	}
+	assert.Equal(t, len(blankData.FC.Counts)*(f.settings.FCReferenceSamples-5), invalidRows)
 }
 
 // TestRegistrationKBFBudgetCountsActualFCCost checks the budget check of the
@@ -9628,4 +9725,1603 @@ func TestRootNotices(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Len(t, notices(), stored)
+}
+
+// fakeFillerSource is a filler source that FillerCount sees; no plan asks
+// it for a filler.
+type fakeFillerSource struct{}
+
+func (fakeFillerSource) Filler(context.Context, AuditedModel, Protocol, stats.Rand) (ProbeRequest, string, error) {
+	return ProbeRequest{}, "", errors.New("fingerprint test: no filler")
+}
+
+// lineupTestSessions are n synthetic LINEUP sessions of four turns.
+func lineupTestSessions(n int) []LineupSession {
+	sessions := make([]LineupSession, n)
+	for i := range sessions {
+		s := LineupSession{ID: NewProbeItemID(), Lang: "en", Topic: fmt.Sprintf("Garden plan %d", i)}
+		for turn := 1; turn <= 4; turn++ {
+			s.Turns = append(s.Turns, LineupTurn{User: fmt.Sprintf("Step %d of garden plan %d, please.", turn, i),
+				Assistant: fmt.Sprintf("Here is step %d of garden plan %d.", turn, i)})
+		}
+		s.Turns[3].Assistant = ""
+		sessions[i] = s
+	}
+	return sessions
+}
+
+// TestAuditPlan checks the plan of an audit run (dr §6.5, §7.7): how many
+// requests each layer gets, where each falls on the window, the KBF gap and
+// round numbering, the stream flags, the spare LINEUP turn, the fillers,
+// the refusals, and the plan hash that commits to all of it.
+func TestAuditPlan(t *testing.T) {
+	suite := DefaultAuditSuite()
+	const start, window = int64(1_000_000), int64(3 * 3600)
+	ids := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%s%02d", prefix, i)
+		}
+		return out
+	}
+	picks := []LineupPick{{"s1", 2}, {"s2", 4}, {"s3", 3}, {"s4", 2}, {"s5", 5}}
+	in := PlanInput{Kind: model.FpRunKindE2E, Start: start, Window: window, L1Strings: ids("tok_", 10), L1Rounds: 3,
+		KBFItems: ids("kbf", 60), KBFRounds: 2, FCQuestions: ids("fc", 16), FCSamples: 10, Lineup: picks, L0: true, StreamShare: 0.5}
+	rows, err := BuildAuditPlan(in, suite, stats.NewSeededRand(1))
+	require.NoError(t, err)
+
+	// at is the window time at fraction f, as the plan floors it.
+	at := func(f float64) int64 { return start + int64(math.Floor(float64(window)*f)) }
+	byLayer := map[string][]model.FpRunRequest{}
+	counts := map[string]int{}
+	for i, row := range rows {
+		assert.Equal(t, i+1, row.Seq, "rows are numbered in due order")
+		if i > 0 {
+			assert.LessOrEqual(t, rows[i-1].DueAt, row.DueAt)
+		}
+		assert.Equal(t, [4]any{0, int64(0), model.FpRunRequestStatusPlanned, model.FpSlotRoleAudited},
+			[4]any{row.ParentSeq, row.RunId, row.Status, row.SlotRole})
+		assert.True(t, row.DueAt >= start && row.DueAt < start+window, "row %d is due on the window", row.Seq)
+		byLayer[row.Layer] = append(byLayer[row.Layer], row)
+		counts[row.Layer]++
+	}
+	assert.Equal(t, map[string]int{LayerL1: 18, LayerKBF: 120, LayerFC: 160, LayerLineup: 5, LayerL0: 1}, counts)
+
+	// L1: six distinct strings per round, in the round's part of the window,
+	// never streamed.
+	rounds := map[int][]model.FpRunRequest{}
+	for _, row := range byLayer[LayerL1] {
+		rounds[row.Round] = append(rounds[row.Round], row)
+		assert.False(t, row.Stream, "L1 never streams")
+	}
+	require.Len(t, rounds, 3)
+	for round, rowsOfRound := range rounds {
+		placement := suite.Schedule.L1Placement[round-1]
+		asked, indexes := map[string]bool{}, []int{}
+		for _, row := range rowsOfRound {
+			asked[row.ProbeId] = true
+			indexes = append(indexes, row.SampleIdx)
+			assert.True(t, row.DueAt >= at(placement[0]) && row.DueAt <= at(placement[1]), "round %d at %d", round, row.DueAt-start)
+		}
+		slices.Sort(indexes)
+		assert.Len(t, asked, 6, "round %d asks distinct strings", round)
+		assert.Equal(t, []int{0, 1, 2, 3, 4, 5}, indexes)
+	}
+
+	// KBF: two requests per item, at least 15 minutes apart, numbered by
+	// planned time.
+	items := map[string][]model.FpRunRequest{}
+	streamed := 0
+	for _, row := range append(slices.Clone(byLayer[LayerKBF]), byLayer[LayerFC]...) {
+		if row.Stream {
+			streamed++
+		}
+		if row.Layer == LayerKBF {
+			items[row.ProbeId] = append(items[row.ProbeId], row)
+		}
+	}
+	assert.Len(t, items, 60)
+	for id, pair := range items {
+		require.Len(t, pair, 2, id)
+		assert.Equal(t, [2]int{1, 2}, [2]int{pair[0].Round, pair[1].Round}, "item %s: round 1 is the earlier request", id)
+		assert.GreaterOrEqual(t, pair[1].DueAt-pair[0].DueAt, int64(suite.Schedule.KBFMinGapSeconds), id)
+	}
+	assert.True(t, streamed > 0 && streamed < 280, "about half of the KBF and FC requests stream: %d", streamed)
+
+	// FC: ten fresh samples per question.
+	samples := map[string][]int{}
+	for _, row := range byLayer[LayerFC] {
+		samples[row.ProbeId] = append(samples[row.ProbeId], row.SampleIdx)
+	}
+	assert.Len(t, samples, 16)
+	for id, s := range samples {
+		slices.Sort(s)
+		assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, s, id)
+	}
+
+	// LINEUP: four turns in [0.05, 0.95] of the window, the spare
+	// conditional in its last tenth.
+	for _, row := range byLayer[LayerLineup] {
+		assert.Equal(t, picks[row.SampleIdx].ProbeID(), row.ProbeId)
+		if row.SampleIdx < 4 {
+			assert.False(t, row.Conditional)
+			assert.True(t, row.DueAt >= at(0.05) && row.DueAt <= at(0.95), "turn %d", row.SampleIdx)
+		} else {
+			assert.True(t, row.Conditional, "the spare is conditional")
+			assert.True(t, row.DueAt >= at(0.9), "the spare falls in the last tenth")
+		}
+	}
+	l0 := byLayer[LayerL0][0]
+	assert.Equal(t, LayerL0, l0.ProbeId)
+	assert.False(t, l0.Stream, "L0 never streams")
+	assert.True(t, l0.DueAt >= at(0.2) && l0.DueAt <= at(0.8))
+
+	// The plan is a function of its random source.
+	again, err := BuildAuditPlan(in, suite, stats.NewSeededRand(1))
+	require.NoError(t, err)
+	assert.Equal(t, rows, again)
+	other, err := BuildAuditPlan(in, suite, stats.NewSeededRand(2))
+	require.NoError(t, err)
+	assert.NotEqual(t, rows, other)
+
+	// Stream shares 0 and 1; drift never streams and, without a window, is
+	// due at its start.
+	for _, c := range []struct {
+		kind   string
+		share  float64
+		window int64
+		want   bool
+	}{
+		{model.FpRunKindE2E, 0, window, false},
+		{model.FpRunKindE2E, 1, window, true},
+		{model.FpRunKindDrift, 1, 0, false},
+	} {
+		variant := in
+		variant.Kind, variant.StreamShare, variant.Window = c.kind, c.share, c.window
+		rows, err := BuildAuditPlan(variant, suite, stats.NewSeededRand(3))
+		require.NoError(t, err, c)
+		for _, row := range rows {
+			want := c.want && row.Layer != LayerL1 && row.Layer != LayerL0
+			assert.Equal(t, want, row.Stream, "%v %s", c, row.Layer)
+			if c.window == 0 {
+				assert.Equal(t, start, row.DueAt)
+			}
+		}
+	}
+
+	// Fillers: none without a source, else round(ratio × probe slots).
+	for _, c := range []struct {
+		source FillerSource
+		ratio  float64
+		slots  int
+		want   int
+	}{
+		{nil, 1, 304, 0},
+		{fakeFillerSource{}, 1, 10, 10},
+		{fakeFillerSource{}, 0.25, 10, 3},
+		{fakeFillerSource{}, 0, 10, 0},
+		{fakeFillerSource{}, math.NaN(), 10, 0},
+		{fakeFillerSource{}, math.Inf(1), 10, 0},
+		{fakeFillerSource{}, 1, 0, 0},
+	} {
+		assert.Equal(t, c.want, FillerCount(c.source, c.ratio, c.slots), "%v %v %v", c.source, c.ratio, c.slots)
+	}
+	withFillers := in
+	withFillers.Fillers, withFillers.StreamShare = 3, 1
+	filled, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
+	require.NoError(t, err)
+	var fillers []int
+	for _, row := range filled {
+		if row.Layer == LayerFiller {
+			assert.Equal(t, model.FpSlotRoleFiller, row.SlotRole)
+			assert.True(t, row.Stream, "fillers follow the stream policy")
+			fillers = append(fillers, row.SampleIdx)
+		}
+	}
+	slices.Sort(fillers)
+	assert.Equal(t, []int{0, 1, 2}, fillers)
+
+	// The plan hash: the hex SHA-256 of the canonical JSON of the planned
+	// rows in seq order, each with its due time as an offset from the start.
+	one := []model.FpRunRequest{{Seq: 1, Layer: LayerL1, SlotRole: model.FpSlotRoleAudited, ProbeId: "tok_a", Round: 1, DueAt: start + 5}}
+	sum := sha256.Sum256([]byte(`[{"conditional":false,"due_offset":5,"layer":"l1","probe_id":"tok_a","round":1,"sample_idx":0,"seq":1,"slot_role":"audited","stream":false}]`))
+	oneHash, err := AuditPlanHash(one, start)
+	require.NoError(t, err)
+	assert.Equal(t, hex.EncodeToString(sum[:]), oneHash)
+	hash, err := AuditPlanHash(rows, start)
+	require.NoError(t, err)
+	reversed := slices.Clone(rows)
+	slices.Reverse(reversed)
+	shifted := slices.Clone(rows)
+	for i := range shifted {
+		shifted[i].DueAt += 500
+	}
+	withChild := append(slices.Clone(rows), model.FpRunRequest{ParentSeq: 1, Seq: 1, Layer: LayerLineup, SlotRole: model.FpSlotRoleReference, DueAt: start})
+	for name, c := range map[string]struct {
+		rows  []model.FpRunRequest
+		start int64
+	}{
+		"reordered": {reversed, start}, "shifted with the start": {shifted, start + 500}, "child rows": {withChild, start},
+	} {
+		got, err := AuditPlanHash(c.rows, c.start)
+		require.NoError(t, err)
+		assert.Equal(t, hash, got, name)
+	}
+	for name, mutate := range map[string]func(r *model.FpRunRequest){
+		"seq":         func(r *model.FpRunRequest) { r.Seq = 1000 },
+		"layer":       func(r *model.FpRunRequest) { r.Layer += "x" },
+		"slot_role":   func(r *model.FpRunRequest) { r.SlotRole = model.FpSlotRoleFiller },
+		"probe_id":    func(r *model.FpRunRequest) { r.ProbeId += "x" },
+		"round":       func(r *model.FpRunRequest) { r.Round++ },
+		"sample_idx":  func(r *model.FpRunRequest) { r.SampleIdx++ },
+		"conditional": func(r *model.FpRunRequest) { r.Conditional = !r.Conditional },
+		"stream":      func(r *model.FpRunRequest) { r.Stream = !r.Stream },
+		"due_at":      func(r *model.FpRunRequest) { r.DueAt++ },
+	} {
+		changed := slices.Clone(rows)
+		mutate(&changed[0])
+		got, err := AuditPlanHash(changed, start)
+		require.NoError(t, err)
+		assert.NotEqual(t, hash, got, name)
+	}
+
+	// Refusals.
+	for name, c := range map[string]struct {
+		mutate func(in *PlanInput)
+		r      stats.Rand
+	}{
+		"no random source":       {func(*PlanInput) {}, nil},
+		"negative window":        {func(in *PlanInput) { in.Window = -1 }, stats.NewSeededRand(1)},
+		"stream share above 1":   {func(in *PlanInput) { in.StreamShare = 1.5 }, stats.NewSeededRand(1)},
+		"stream share NaN":       {func(in *PlanInput) { in.StreamShare = math.NaN() }, stats.NewSeededRand(1)},
+		"four L1 rounds":         {func(in *PlanInput) { in.L1Rounds = 4 }, stats.NewSeededRand(1)},
+		"too few L1 strings":     {func(in *PlanInput) { in.L1Strings = ids("tok_", 5) }, stats.NewSeededRand(1)},
+		"KBF without rounds":     {func(in *PlanInput) { in.KBFRounds = 0 }, stats.NewSeededRand(1)},
+		"FC without samples":     {func(in *PlanInput) { in.FCSamples = 0 }, stats.NewSeededRand(1)},
+		"only the spare":         {func(in *PlanInput) { in.Lineup = picks[:1] }, stats.NewSeededRand(1)},
+		"session asked twice":    {func(in *PlanInput) { in.Lineup = []LineupPick{{"s1", 2}, {"s1", 3}} }, stats.NewSeededRand(1)},
+		"first turn":             {func(in *PlanInput) { in.Lineup = []LineupPick{{"s1", 1}, {"s2", 3}} }, stats.NewSeededRand(1)},
+		"no session":             {func(in *PlanInput) { in.Lineup = []LineupPick{{"", 2}, {"s2", 3}} }, stats.NewSeededRand(1)},
+		"KBF gap cannot be kept": {func(in *PlanInput) { in.Window, in.KBFRounds = 400, 10 }, stats.NewSeededRand(1)},
+	} {
+		variant := in
+		variant.L1Strings = slices.Clone(in.L1Strings)
+		c.mutate(&variant)
+		_, err := BuildAuditPlan(variant, suite, c.r)
+		assert.Error(t, err, name)
+	}
+
+	// LINEUP probe ids round-trip; a session id may hold '#'.
+	for probeID, want := range map[string]*LineupPick{
+		"s1#3": {"s1", 3}, "a#b#2": {"a#b", 2}, "s1": nil, "#3": nil, "s1#0": nil, "s1#x": nil,
+	} {
+		got, err := ParseLineupProbeID(probeID)
+		if want == nil {
+			assert.Error(t, err, probeID)
+			continue
+		}
+		require.NoError(t, err, probeID)
+		assert.Equal(t, *want, got)
+		assert.Equal(t, probeID, got.ProbeID())
+	}
+
+	// L0 applies to the method's vendors and source types only.
+	for _, c := range []struct {
+		vendor, source string
+		want           bool
+	}{
+		{VendorOpenAI, SourceTypeOfficial, true},
+		{VendorOpenAI, SourceTypeOpenRouter, false},
+		{VendorAnthropic, SourceTypeOfficial, false},
+	} {
+		assert.Equal(t, c.want, L0Applies(suite.L0, BaselineData{Vendor: c.vendor, SourceType: c.source}), "%v", c)
+	}
+
+	// drawAuditStarts keeps the starts of a day apart, by rejection or,
+	// when that keeps failing, evenly spaced.
+	evenly := make([]int64, 10)
+	for i := range evenly {
+		evenly[i] = int64(i) * 12_600
+	}
+	for _, c := range []struct {
+		n           int
+		lo, hi, sep int64
+		want        []int64
+	}{
+		{3, 0, 46_500, 12_600, nil},
+		{10, 0, 10*12_600 - 1, 12_600, evenly},
+		{1, 100, 100, 12_600, []int64{100}},
+	} {
+		starts := drawAuditStarts(c.n, c.lo, c.hi, c.sep, stats.NewSeededRand(5))
+		require.Len(t, starts, c.n, "%v", c)
+		for i, s := range starts {
+			assert.True(t, s >= c.lo && s <= c.hi, "%v: %d", c, s)
+			if i > 0 {
+				assert.GreaterOrEqual(t, s-starts[i-1], c.sep, "%v", c)
+			}
+		}
+		if c.want != nil {
+			assert.Equal(t, c.want, starts)
+		}
+	}
+	assert.Nil(t, drawAuditStarts(0, 0, 100, 10, stats.NewSeededRand(5)))
+	assert.Nil(t, drawAuditStarts(2, 100, 0, 10, stats.NewSeededRand(5)))
+}
+
+// TestAuditSeedAndStreams checks the public seed of an audit (dr §6.4): its
+// derivation written out, its independence of the batch order, what changes
+// it, its stored form, and the labelled streams derived from it.
+func TestAuditSeedAndStreams(t *testing.T) {
+	roots := []string{"bb01", "aa02"}
+	seed := AuditSeed(42, roots, 1_800_000_000)
+	var message []byte
+	message = append(message, "fp-audit-seed-v1|"...)
+	message = binary.BigEndian.AppendUint64(message, 42)
+	message = append(message, "|aa02,bb01|"...)
+	message = binary.BigEndian.AppendUint64(message, 1_800_000_000)
+	sum := sha256.Sum256(message)
+	assert.Equal(t, binary.BigEndian.Uint64(sum[:8]), seed)
+	assert.Equal(t, "84e15640364f0a85", FormatAuditSeed(seed))
+	assert.Equal(t, []string{"bb01", "aa02"}, roots, "the caller's roots are not reordered")
+	assert.Equal(t, seed, AuditSeed(42, []string{"aa02", "bb01"}, 1_800_000_000), "the batch order does not matter")
+	for name, other := range map[string]uint64{
+		"run":          AuditSeed(43, roots, 1_800_000_000),
+		"root":         AuditSeed(42, []string{"bb01", "aa03"}, 1_800_000_000),
+		"window start": AuditSeed(42, roots, 1_800_000_001),
+		"no roots":     AuditSeed(42, nil, 1_800_000_000),
+	} {
+		assert.NotEqual(t, seed, other, name)
+	}
+	assert.Equal(t, "00000000000000ff", FormatAuditSeed(0xff))
+	suite := DefaultAuditSuite()
+	assert.Contains(t, suite.Seed, `"fp-audit-seed-v1|"`, "the method states the seed domain")
+	assert.Contains(t, suite.Seed, `"fp-audit-stream-v1|"`)
+
+	// A stream is NewSeededRand of the first 8 bytes of SHA-256 over the
+	// stream domain, the seed, "|", the label, "|" and the index.
+	draws := func(r *rand.Rand) []uint64 {
+		out := make([]uint64, 4)
+		for i := range out {
+			out[i] = r.Uint64()
+		}
+		return out
+	}
+	message = append([]byte("fp-audit-stream-v1|"), binary.BigEndian.AppendUint64(nil, seed)...)
+	message = append(message, "|lineup|"...)
+	message = binary.BigEndian.AppendUint64(message, 1)
+	sum = sha256.Sum256(message)
+	lineup1 := draws(AuditStream(seed, "lineup", 1))
+	assert.Equal(t, draws(stats.NewSeededRand(binary.BigEndian.Uint64(sum[:8]))), lineup1)
+	assert.Equal(t, lineup1, draws(AuditStream(seed, "lineup", 1)), "a stream is reproducible")
+	for name, other := range map[string][]uint64{
+		"index": draws(AuditStream(seed, "lineup", 0)),
+		"label": draws(AuditStream(seed, "mix", 1)),
+		"seed":  draws(AuditStream(seed+1, "lineup", 1)),
+	} {
+		assert.NotEqual(t, lineup1, other, name)
+	}
+
+	// Schedules, picks and draws use crypto/rand instead: two draws of the
+	// secret source differ.
+	secret := newSecretRand()
+	assert.NotEqual(t, secret.Uint64(), secret.Uint64())
+}
+
+// TestAuditValidity checks when an audit answer counts (dr §7) and what
+// follows a failed request (dr §6.6): the validity rules of each layer, the
+// usage states, the retry, failure and stop decisions with their deadlines,
+// the 429 pause, the stop notices, the usage consistency rule, the request
+// of each layer, the L0 outcome by mode, and that an upstream body never
+// reaches what the runner stores.
+func TestAuditValidity(t *testing.T) {
+	suite := DefaultAuditSuite()
+	answer := func(text, finish string, in, out *int) ProbeResponse {
+		return ProbeResponse{Status: 200, Text: text, FinishReason: finish, Usage: ProbeUsage{Input: in, Output: out}}
+	}
+	zeroed := func(stream bool, text string) ProbeResponse {
+		resp := answer(text, FinishStop, new(0), new(0))
+		NormalizeRelayedUsage(&resp, stream)
+		return resp
+	}
+
+	// L1: valid only with a required finish reason and positive counts;
+	// invalid samples are retried.
+	for name, c := range map[string]struct {
+		resp ProbeResponse
+		err  error
+		want AuditAnswer
+	}{
+		"valid":               {answer("  7 ", FinishStop, new(5), new(3)), nil, AuditAnswer{Text: "7"}},
+		"cut at the limit":    {answer("7", FinishLength, new(5), new(3)), nil, AuditAnswer{Invalid: AnswerInvalidFinishLength, Retry: true}},
+		"unknown finish":      {answer("7", "", new(5), new(3)), nil, AuditAnswer{Invalid: AuditInvalidFinish, Retry: true}},
+		"0/0 usage":           {answer("7", FinishStop, new(0), new(0)), nil, AuditAnswer{Invalid: AuditInvalidUsage, Retry: true}},
+		"relayed 0/0 cleared": {zeroed(false, "7"), nil, AuditAnswer{Invalid: AuditInvalidUsage, Retry: true}},
+		"no usage":            {answer("7", FinishStop, nil, nil), nil, AuditAnswer{Invalid: AuditInvalidUsage, Retry: true}},
+		"no output count":     {answer("7", FinishStop, new(5), nil), nil, AuditAnswer{Invalid: AuditInvalidUsage, Retry: true}},
+		"request error":       {ProbeResponse{}, errors.New("reset"), AuditAnswer{Invalid: AnswerInvalidError, Retry: true}},
+		"status":              {ProbeResponse{Status: 502}, nil, AuditAnswer{Invalid: AnswerInvalidStatus, Retry: true}},
+		"empty":               {answer(" ", FinishStop, new(5), new(1)), nil, AuditAnswer{Invalid: AnswerInvalidEmpty, Retry: true}},
+	} {
+		assert.Equal(t, c.want, ReadL1Answer(c.resp, c.err, suite.L1), name)
+	}
+
+	// Usage states: a streamed 0/0 with text is cleared to zeroed, one
+	// without text keeps its zeros (and the consistency rule skips both).
+	streamedZero := zeroed(true, "Hello there")
+	emptyStream := zeroed(true, " ")
+	for name, c := range map[string]struct {
+		resp ProbeResponse
+		err  error
+		want string
+	}{
+		"no response":            {ProbeResponse{}, errors.New("dial"), model.FpUsageNone},
+		"streamed 0/0 with text": {streamedZero, nil, model.FpUsageZeroed},
+		"streamed 0/0 no text":   {emptyStream, nil, model.FpUsageReported},
+		"missing":                {answer("x", FinishStop, nil, nil), nil, model.FpUsageMissing},
+		"reported":               {answer("x", FinishStop, new(3), new(2)), nil, model.FpUsageReported},
+		"error status":           {ProbeResponse{Status: 500}, nil, model.FpUsageMissing},
+	} {
+		assert.Equal(t, c.want, UsageStateOf(c.resp, c.err), name)
+	}
+
+	// KBF: an answer must parse in the item's committed domain; an answer
+	// that does not is final, never retried.
+	item := kbfTestItems(t, 1)[0]
+	for name, c := range map[string]struct {
+		text, finish string
+		invalid      string
+		match        bool
+	}{
+		"match":      {"20", FinishStop, "", true},
+		"no match":   {"22", FinishStop, "", false},
+		"prose":      {"It has about twenty of them, I think.", FinishStop, "parse", false},
+		"fraction":   {"46.5", FinishStop, probe.ReasonNotInteger, false},
+		"empty":      {"", FinishStop, AnswerInvalidEmpty, false},
+		"cut answer": {"20", FinishLength, AnswerInvalidFinishLength, false},
+	} {
+		got := ReadKBFAnswer(answer(c.text, c.finish, new(5), new(1)), nil, item)
+		assert.False(t, got.Retry, name)
+		assert.Equal(t, c.match, got.Match, name)
+		switch c.invalid {
+		case "":
+			assert.Empty(t, got.Invalid, name)
+			assert.Equal(t, c.text, got.Text, name)
+		case "parse":
+			assert.NotEmpty(t, got.Invalid, name)
+			assert.Empty(t, got.Text, name)
+		default:
+			assert.Equal(t, c.invalid, got.Invalid, name)
+		}
+	}
+
+	// FC: an empty answer is invalid, never the other category.
+	question := probe.FCQuestion{ID: "q1", Prompt: "Pick a colour. One word only.", Categories: []string{"red", "blue"}, Separate: 1}
+	for name, c := range map[string]struct {
+		resp ProbeResponse
+		want AuditAnswer
+	}{
+		"category":  {answer(" Red. ", FinishStop, nil, nil), AuditAnswer{Text: "Red.", Category: "red"}},
+		"other":     {answer("Violet", FinishStop, nil, nil), AuditAnswer{Text: "Violet", Category: probe.FCOther}},
+		"blank":     {answer("   ", FinishStop, nil, nil), AuditAnswer{Invalid: AnswerInvalidEmpty}},
+		"cut":       {answer("Red", FinishLength, nil, nil), AuditAnswer{Invalid: AnswerInvalidFinishLength}},
+		"filtered":  {answer("Red", FinishContentFilter, nil, nil), AuditAnswer{Invalid: AnswerInvalidFinishContentFilter}},
+		"2xx error": {ProbeResponse{Status: 200, Text: "Red", Error: &UpstreamError{Status: 200}}, AuditAnswer{Invalid: AnswerInvalidError}},
+	} {
+		assert.Equal(t, c.want, ReadFCAnswer(c.resp, nil, question), name)
+	}
+	assert.Equal(t, AuditAnswer{Invalid: AnswerInvalidEmpty}, ReadLineupAnswer(answer("", FinishStop, nil, nil), nil), "an empty reply is invalid, not dissimilar")
+	assert.Equal(t, AuditAnswer{Text: "Sure."}, ReadLineupAnswer(answer("Sure.", FinishStop, nil, nil), nil))
+
+	// What follows an attempt: retries back off by 30·2^attempts s plus
+	// jitter (at most 60 s) and never pass the layer deadline.
+	const now, deadline = int64(10_000), int64(20_000)
+	for name, c := range map[string]struct {
+		class       FailureClass
+		status      int
+		attempts    int
+		now, jitter int64
+		want        SlotOutcome
+	}{
+		"answer":            {FailureNone, 200, 1, now, 7, SlotOutcome{Action: SlotRecord}},
+		"transport":         {FailureTransport, 0, 1, now, 7, SlotOutcome{Action: SlotRetry, Class: FailureTransport, DueAt: now + 60 + 7}},
+		"429":               {FailureRateLimited, 429, 2, now, 7, SlotOutcome{Action: SlotRetry, Class: FailureRateLimited, DueAt: now + 120 + 7}},
+		"incomplete":        {FailureIncomplete, 200, 1, now, 0, SlotOutcome{Action: SlotRetry, Class: FailureIncomplete, DueAt: now + 60}},
+		"jitter capped":     {FailureTransport, 0, 1, now, 500, SlotOutcome{Action: SlotRetry, Class: FailureTransport, DueAt: now + 60 + 60}},
+		"negative jitter":   {FailureTransport, 0, 1, now, -5, SlotOutcome{Action: SlotRetry, Class: FailureTransport, DueAt: now + 60}},
+		"clipped":           {FailureTransport, 0, 2, deadline - 10, 7, SlotOutcome{Action: SlotRetry, Class: FailureTransport, DueAt: deadline}},
+		"out of attempts":   {FailureTransport, 0, 3, now, 7, SlotOutcome{Action: SlotFail, Class: FailureTransport}},
+		"past the deadline": {FailureRateLimited, 429, 1, deadline, 7, SlotOutcome{Action: SlotFail, Class: FailureRateLimited}},
+		"5xx":               {FailureUpstream, 503, 1, now, 7, SlotOutcome{Action: SlotRetry, Class: FailureUpstream, DueAt: now + 60 + 7}},
+		"relayed 4xx":       {FailureUpstream, 400, 1, now, 7, SlotOutcome{Action: SlotFail, Class: FailureUpstream}},
+		"error envelope":    {FailureUpstream, 200, 1, now, 7, SlotOutcome{Action: SlotFail, Class: FailureUpstream}},
+		"401":               {FailureUnauthorized, 401, 1, now, 7, SlotOutcome{Action: SlotStop, Class: FailureUnauthorized, Stop: AuditStopAccountUnauthorized, Notice: NoticeAuditAccountUnauthorized}},
+		"unfunded":          {FailureUnfunded, 402, 1, now, 7, SlotOutcome{Action: SlotStop, Class: FailureUnfunded, Stop: AuditStopAccountUnfunded, Notice: NoticeAuditAccountUnfunded}},
+		"redirect":          {FailureRedirect, 302, 1, now, 7, SlotOutcome{Action: SlotStop, Class: FailureRedirect, Stop: AuditStopOriginRedirect, Notice: NoticeE2EOriginRedirect}},
+		"network refused":   {FailureNetworkRefused, 0, 1, now, 7, SlotOutcome{Action: SlotStop, Class: FailureNetworkRefused, Stop: AuditStopNetworkRefused, Notice: NoticeE2ENetworkRefused}},
+		"forbidden":         {FailureForbidden, 403, 1, now, 7, SlotOutcome{Action: SlotStop, Class: FailureForbidden, Stop: AuditStopStopped, Notice: NoticeAuditStopped}},
+		"model unavailable": {FailureModelUnavailable, 404, 1, now, 7, SlotOutcome{Action: SlotStop, Class: FailureModelUnavailable, Stop: AuditStopModelUnavailable, Notice: NoticeModelUnavailable}},
+		"unknown class":     {FailureClass("other"), 0, 1, now, 7, SlotOutcome{Action: SlotFail, Class: FailureClass("other")}},
+	} {
+		assert.Equal(t, c.want, ClassifySlotOutcome(c.class, c.status, c.attempts, suite.Schedule.MaxAttempts, c.now, deadline, c.jitter), name)
+	}
+	assert.Equal(t, SlotOutcome{Action: SlotRetry, DueAt: now + 60 + 7}, RetryInvalidAnswer(1, 3, now, deadline, 7), "an invalid L1 sample is retried")
+	assert.Equal(t, SlotOutcome{Action: SlotFail}, RetryInvalidAnswer(3, 3, now, deadline, 7))
+
+	// Layer deadlines: an L1 round's window end plus 10 minutes, a LINEUP
+	// turn 300 s after its first send, else the window end.
+	for name, c := range map[string]struct {
+		row       model.FpRunRequest
+		firstSent int64
+		want      int64
+	}{
+		"L1 round 1":       {model.FpRunRequest{Layer: LayerL1, Round: 1}, 0, 1_000 + 600},
+		"L1 round 2":       {model.FpRunRequest{Layer: LayerL1, Round: 2}, 0, 5_500 + 600},
+		"L1 round 3":       {model.FpRunRequest{Layer: LayerL1, Round: 3}, 0, 10_000 + 600},
+		"L1 without round": {model.FpRunRequest{Layer: LayerL1}, 0, 10_000},
+		"LINEUP sent":      {model.FpRunRequest{Layer: LayerLineup}, 2_000, 2_300},
+		"LINEUP not sent":  {model.FpRunRequest{Layer: LayerLineup}, 0, 10_000},
+		"KBF":              {model.FpRunRequest{Layer: LayerKBF, Round: 1}, 0, 10_000},
+	} {
+		assert.Equal(t, c.want, SlotDeadline(c.row, 0, 10_000, suite, c.firstSent), name)
+	}
+
+	// Ten 429 answers within five minutes pause the run for five minutes.
+	recent := func(n int, from int64) []int64 {
+		times := make([]int64, n)
+		for i := range times {
+			times[i] = from + int64(i)
+		}
+		return times
+	}
+	assert.Equal(t, now+300, RateLimitPause(recent(10, now-100), now))
+	assert.Zero(t, RateLimitPause(recent(9, now-100), now))
+	assert.Equal(t, now+300, RateLimitPause(recent(10, now-299), now))
+	assert.Zero(t, RateLimitPause(recent(10, now-300), now), "a 429 exactly five minutes old no longer counts")
+	assert.Zero(t, RateLimitPause(recent(10, now+1), now), "later 429 answers do not count")
+
+	// Stop notices: each in a form NotifyRoot accepts.
+	previous := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	Configure(Deps{})
+	run := &model.FpRun{Id: 81, ModelKey: "vendor/model-a"}
+	detail := StopDetail{Account: 5, Origin: "https://api.example.com:8443", Group: "vip", Field: "token_key"}
+	for _, c := range []struct {
+		stop    string
+		detail  StopDetail
+		kind    string
+		subject string
+		params  map[string]any
+	}{
+		{AuditStopAccountUnauthorized, detail, NoticeAuditAccountUnauthorized, "account:5", map[string]any{"Id": int64(5)}},
+		{AuditStopAccountUnfunded, detail, NoticeAuditAccountUnfunded, "account:5", map[string]any{"Id": int64(5)}},
+		{AuditStopAccountKeyUnreadable, detail, NoticeAuditAccountKeyUnreadable, "account:5", map[string]any{"Id": int64(5)}},
+		{AuditStopAccountTampered, detail, NoticeAuditAccountTampered, "account:5", map[string]any{"Id": int64(5), "Field": "token_key"}},
+		{AuditStopReferenceGroupLeak, detail, NoticeReferenceGroupLeak, "group:vip", map[string]any{"Group": "vip", "Run": int64(81)}},
+		{AuditStopReferenceGroupLeak, StopDetail{Reference: 11}, NoticeReferenceGroupLeak, "reference:11", map[string]any{"Reference": int64(11), "Run": int64(81)}},
+		{AuditStopOriginRedirect, detail, NoticeE2EOriginRedirect, "origin:api.example.com", map[string]any{"Host": "api.example.com"}},
+		{AuditStopNetworkRefused, StopDetail{Origin: "api.example.com"}, NoticeE2ENetworkRefused, "origin:api.example.com", map[string]any{"Host": "api.example.com"}},
+		{AuditStopStopped, detail, NoticeAuditStopped, "model:vendor/model-a", map[string]any{"Model": "vendor/model-a", "Run": int64(81), "Reason": string(FailureForbidden)}},
+		{AuditStopStopped, StopDetail{Reason: "group_check"}, NoticeAuditStopped, "model:vendor/model-a", map[string]any{"Model": "vendor/model-a", "Run": int64(81), "Reason": "group_check"}},
+		{AuditStopModelUnavailable, detail, NoticeModelUnavailable, "model:vendor/model-a", map[string]any{"Model": "vendor/model-a", "Group": "vip"}},
+	} {
+		kind, subject, params, ok := RunStopNotice(c.stop, run, c.detail)
+		require.True(t, ok, c.stop)
+		assert.Equal(t, [2]string{c.kind, c.subject}, [2]string{kind, subject}, c.stop)
+		assert.Equal(t, c.params, params, c.stop)
+		_, err := NotifyRoot(kind, subject, params)
+		assert.NoError(t, err, "%s: the notice table accepts the notice", c.stop)
+	}
+	for _, stop := range []string{AuditStopCancelled, AuditStopBudgetExhausted, AuditStopInternalError, AuditStopInterrupted} {
+		_, _, _, ok := RunStopNotice(stop, run, detail)
+		assert.False(t, ok, stop)
+	}
+
+	// An upstream body echoing a marker reaches no answer, outcome or notice.
+	const marker = "MARKER-5f2a9c"
+	echoes := []ProbeResponse{
+		{Status: 400, Text: marker, Body: []byte(`{"error":{"message":"` + marker + `"}}`), Error: &UpstreamError{Status: 400, Message: marker, Raw: marker}},
+		{Status: 200, Text: marker, FinishReason: FinishLength, Body: []byte(marker)},
+		{Status: 200, Text: marker, FinishReason: FinishStop, Error: &UpstreamError{Status: 200, Message: marker}},
+	}
+	for i, resp := range echoes {
+		for _, got := range []any{ReadL1Answer(resp, nil, suite.L1), ReadKBFAnswer(resp, nil, item), ReadFCAnswer(resp, nil, question),
+			ReadLineupAnswer(resp, nil), ClassifySlotOutcome(FailureUpstream, resp.Status, 1, 3, now, deadline, 0), UsageStateOf(resp, nil)} {
+			assert.NotContains(t, testJSON(t, got), marker, "response %d: %T", i, got)
+		}
+	}
+	_, _, params, _ := RunStopNotice(AuditStopStopped, run, StopDetail{Reason: string(FailureForbidden)})
+	assert.NotContains(t, testJSON(t, params), marker)
+
+	// The usage consistency rule.
+	words := func(text string) (int, bool) {
+		if text == "inexact" {
+			return 0, false
+		}
+		return len(strings.Fields(text)), true
+	}
+	reasoningModel := L3TokenStats{Samples: 30, ReasoningReported: 30, ReasoningNonzero: 30}
+	plainModel := L3TokenStats{Samples: 30, ReasoningReported: 30}
+	sample := func(output int, reasoning *int, text string) UsageSample {
+		return UsageSample{Valid: true, UsageState: model.FpUsageReported, Usage: ProbeUsage{Input: new(9), Output: &output, Reasoning: reasoning}, Text: text}
+	}
+	consistent := func(n int) []UsageSample {
+		out := make([]UsageSample, n)
+		for i := range out {
+			out[i] = sample(2+4, new(4), "two words")
+		}
+		return out
+	}
+	withMismatches := func(n, bad, by int) []UsageSample {
+		out := consistent(n)
+		for i := range bad {
+			out[i] = sample(2+4+by, new(4), "two words")
+		}
+		return out
+	}
+	rule := suite.Purity
+	for name, c := range map[string]struct {
+		samples   []UsageSample
+		framed    bool
+		count     func(string) (int, bool)
+		reasoning L3TokenStats
+		want      UsageConsistency
+	}{
+		"no framing":       {consistent(20), false, words, reasoningModel, UsageConsistency{Off: true, Note: "usage_inconsistent_off: framing"}},
+		"no counter":       {consistent(20), true, nil, reasoningModel, UsageConsistency{Off: true, Note: "usage_inconsistent_off: framing"}},
+		"consistent":       {consistent(20), true, words, reasoningModel, UsageConsistency{Eligible: 20}},
+		"within tolerance": {withMismatches(20, 20, 3), true, words, reasoningModel, UsageConsistency{Eligible: 20}},
+		"a fifth mismatch": {withMismatches(20, 4, 4), true, words, reasoningModel, UsageConsistency{Eligible: 20, Mismatched: 4, Raised: true}},
+		"fewer mismatch":   {withMismatches(20, 3, 4), true, words, reasoningModel, UsageConsistency{Eligible: 20, Mismatched: 3}},
+		"too few answers":  {withMismatches(19, 19, 9), true, words, reasoningModel, UsageConsistency{Eligible: 19, Mismatched: 19}},
+		"skipped answers": {append(consistent(1),
+			UsageSample{Valid: false, UsageState: model.FpUsageReported, Usage: ProbeUsage{Output: new(99), Reasoning: new(0)}, Text: "x"},
+			UsageSample{Valid: true, UsageState: model.FpUsageZeroed, Text: "x"},
+			UsageSample{Valid: true, UsageState: model.FpUsageReported, Usage: ProbeUsage{Input: new(9)}, Text: "x"},
+			UsageSample{Valid: true, UsageState: model.FpUsageReported, Usage: ProbeUsage{Input: new(0), Output: new(0)}, Text: "x"},
+			sample(99, new(0), "inexact"),
+			sample(99, nil, "reasoning not reported"),
+		), true, words, reasoningModel, UsageConsistency{Eligible: 1}},
+		"non-reasoning baseline": {[]UsageSample{sample(2, nil, "two words"), sample(9, nil, "two words")}, true, words, plainModel,
+			UsageConsistency{Eligible: 2, Mismatched: 1}},
+	} {
+		assert.Equal(t, c.want, CheckUsageConsistency(c.samples, c.framed, c.count, c.reasoning, rule), name)
+	}
+
+	// The requests of each layer (dr §7.0-§7.5).
+	baseline := BaselineData{ModelKey: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Protocol: ProtocolOpenAIChat,
+		Profile: DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, false)}
+	target := &model.FpAuditTarget{ModelKey: "model-a", PublicName: "public-a", AuditProtocol: string(ProtocolOpenAIResponses)}
+	spec := AuditedSpec(baseline, target)
+	limits := baseline.Profile.Limits
+	assert.Equal(t, [3]any{ProtocolOpenAIResponses, ProtocolOpenAIChat, "public-a"}, [3]any{spec.Protocol, spec.L1Protocol, spec.Model})
+	assert.Equal(t, baseline.Profile.Audit, spec.Params, "the baseline's audit parameters")
+	ref := ReferenceSpec(baseline)
+	assert.Equal(t, [2]any{ProtocolOpenAIChat, baseline.Profile.RequestModel("model-a")}, [2]any{ref.Protocol, ref.Model})
+
+	l1, err := L1Request(spec, suite, probe.L1Strings[0])
+	require.NoError(t, err)
+	assert.Equal(t, ProbeRequest{Protocol: ProtocolOpenAIChat, Model: "public-a", Messages: []ProbeMessage{{Role: RoleUser, Content: probe.L1Strings[0].Text}},
+		MaxTokens: limits.FC, Params: spec.Params}, l1, "L1: the string alone in the baseline protocol, never streamed")
+	kbfReq, err := KBFRequest(spec, suite, item, true)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{ProtocolOpenAIResponses, true}, [2]any{kbfReq.Protocol, kbfReq.Stream})
+	assert.Equal(t, []ProbeMessage{{Role: RoleUser, Content: probe.RenderKBFQuestion(mustDomain(t, "chromosome_2n"), item.Subject)}}, kbfReq.Messages,
+		"an audit asks a KBF item exactly as registration did")
+	assert.Equal(t, limits.KBF, kbfReq.MaxTokens)
+	fcReq, err := FCRequest(spec, suite, question, false)
+	require.NoError(t, err)
+	assert.Equal(t, [3]any{question.Prompt, limits.FC, false}, [3]any{fcReq.Messages[0].Content, fcReq.MaxTokens, fcReq.Stream})
+	session := lineupTestSessions(1)[0]
+	lineupReq, err := LineupRequest(ReferenceSpec(baseline), suite, session, 3, false)
+	require.NoError(t, err)
+	assert.Equal(t, []ProbeMessage{
+		{Role: RoleUser, Content: session.Turns[0].User}, {Role: RoleAssistant, Content: session.Turns[0].Assistant},
+		{Role: RoleUser, Content: session.Turns[1].User}, {Role: RoleAssistant, Content: session.Turns[1].Assistant},
+		{Role: RoleUser, Content: session.Turns[2].User},
+	}, lineupReq.Messages)
+	assert.Equal(t, [2]any{limits.Lineup, ref.Model}, [2]any{lineupReq.MaxTokens, lineupReq.Model})
+	for _, turn := range []int{1, 5} {
+		_, err := LineupRequest(spec, suite, session, turn, false)
+		assert.Error(t, err, "turn %d", turn)
+	}
+	mint := L0MintRequest(spec, "medium", "n0nce")
+	assert.Equal(t, [4]any{ProtocolOpenAIResponses, "public-a", "medium", l0MintMaxTokens},
+		[4]any{mint.Protocol, mint.Model, mint.Params.ReasoningEffort, mint.MaxTokens})
+	assert.Contains(t, mint.Messages[0].Content, "n0nce", "every mint carries a fresh nonce")
+	assert.Len(t, mint.Tools, 1)
+	disguised := suite
+	disguised.Rendering = "disguise_v1"
+	for name, build := range map[string]func() error{
+		"l1":     func() error { _, err := L1Request(spec, disguised, probe.L1Strings[0]); return err },
+		"kbf":    func() error { _, err := KBFRequest(spec, disguised, item, false); return err },
+		"fc":     func() error { _, err := FCRequest(spec, disguised, question, false); return err },
+		"lineup": func() error { _, err := LineupRequest(spec, disguised, session, 2, false); return err },
+	} {
+		assert.Error(t, build(), "%s: only bare_v2 renders until the disguise is decided", name)
+	}
+
+	// L0 outcomes by mode.
+	for _, c := range []struct {
+		verdict            probe.L0Verdict
+		mode               string
+		hard, flag, detail string
+	}{
+		{probe.L0Failed, AuditModeHard, judge.HardL0Failed, "", ""},
+		{probe.L0Mismatch, AuditModeHard, judge.HardL0Mismatch, "", ""},
+		{probe.L0Failed, AuditModeFlagOnly, "", "l0_failed", "forged"},
+		{probe.L0Mismatch, AuditModeFlagOnly, "", "l0_mismatch", "forged"},
+		{probe.L0Unavailable, AuditModeHard, "", "signature_unavailable", "unavailable"},
+		{probe.L0SignatureMissing, AuditModeFlagOnly, "", "signature_unavailable", "signature_missing"},
+		{probe.L0SignatureDropped, AuditModeFlagOnly, "", "signature_unavailable", "signature_dropped"},
+		{probe.L0RequestModified, AuditModeHard, "", "", ""},
+		{probe.L0Verified, AuditModeHard, "", "", ""},
+	} {
+		hard, flag, detail := L0Outcome(c.verdict, "forged", c.mode)
+		assert.Equal(t, [3]string{c.hard, c.flag, c.detail}, [3]string{hard, flag, detail}, "%s %s", c.verdict, c.mode)
+	}
+}
+
+// TestBudgetLedger checks the budget ledger of the audits (dr §16) on the
+// configured database: admission in its pausing order (channel diagnosis
+// first, then e2e audits; a confirm always, with an overdraft notice), the
+// reference pool (drift postponed, an e2e audit's reference part dropped),
+// concurrent admissions that never pass the cap, the per-request guard and
+// its extensions, settlement into the start's UTC day even after midnight,
+// idempotent and transactional, USD recorded but not enforced, and the
+// estimates a reservation comes from.
+func TestBudgetLedger(t *testing.T) {
+	useTestDatabase(t)
+	setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "1000", "daily_reference_token_budget": "400",
+		"confirm_reserve_share": "0.25", "budget_reserve_factor": "1.5"})
+	previous := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	var clock atomic.Int64
+	clock.Store(1_800_000_000)
+	Configure(Deps{Now: func() time.Time { return time.Unix(clock.Load(), 0) },
+		NotifyRoot: func(string, func(string) (string, string)) int { return 1 }})
+	day0 := BudgetDayStart(1_800_000_000)
+	require.Equal(t, int64(0), day0%86400)
+
+	newRun := func(kind string, startedAt int64) *model.FpRun {
+		run := &model.FpRun{Kind: kind, Path: model.FpPathE2E, ModelKey: "model-a", Status: model.FpRunStatusRunning,
+			StartedAt: startedAt, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(run))
+		return run
+	}
+	tokens := func(expected, worst int64) RunEstimate {
+		return RunEstimate{Expected: Amount{Tokens: expected}, Worst: Amount{Tokens: worst}}
+	}
+	admit := func(run *model.FpRun, est RunEstimate) Admission {
+		var adm Admission
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			adm, err = AdmitRun(tx, run, est)
+			return err
+		}))
+		return adm
+	}
+	pool := func(day int64, name string) model.FpBudgetDay {
+		rows, err := model.ListFpBudgetDays(day, day)
+		require.NoError(t, err)
+		for _, row := range rows {
+			if row.Pool == name {
+				return row
+			}
+		}
+		return model.FpBudgetDay{}
+	}
+	stored := func(run *model.FpRun) *model.FpRun {
+		row, err := model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		return row
+	}
+
+	// The e2e pool of day 0: cap 1000 tokens, 750 usable outside the
+	// confirm reserve.
+	at := day0 + 3600
+	e2e := newRun(model.FpRunKindE2E, at)
+	adm := admit(e2e, tokens(400, 1000))
+	assert.Equal(t, Admission{Admitted: true, RefAdmitted: true, Reserved: Amount{Tokens: 600}, DayStart: day0, Line: model.FpBudgetLineE2E}, adm,
+		"min(worst, 1.5 × expected) is reserved")
+	row := stored(e2e)
+	assert.Equal(t, [3]any{day0, model.FpBudgetLineE2E, int64(600)}, [3]any{row.BudgetDay, row.BudgetLine, row.ReservedTokens})
+	refused := newRun(model.FpRunKindE2E, at)
+	assert.False(t, admit(refused, tokens(200, 300)).Admitted, "600 + 300 passes the usable 750")
+	row = stored(refused)
+	assert.Equal(t, [2]any{"", int64(0)}, [2]any{row.BudgetLine, row.ReservedTokens}, "a refused run reserves nothing")
+	channel := newRun(model.FpRunKindChannel, at)
+	ahead := tokens(60, 100)
+	ahead.Ahead = Amount{Tokens: 100}
+	assert.False(t, admit(channel, ahead).Admitted, "channel diagnosis leaves room for the day's pending audits")
+	assert.True(t, admit(channel, tokens(60, 100)).Admitted)
+	assert.Equal(t, int64(690), pool(day0, model.FpBudgetPoolE2E).ReservedTokens)
+	confirm := newRun(model.FpRunKindConfirm, at)
+	adm = admit(confirm, tokens(300, 400))
+	assert.True(t, adm.Admitted, "a confirm is always admitted")
+	assert.Equal(t, Amount{Tokens: 90}, adm.Overdraft, "690 + 400 is 90 over the whole cap")
+	require.NoError(t, NotifyBudgetOverdraft(adm))
+	var notices []model.FpAdminNotice
+	require.NoError(t, model.DB.Find(&notices).Error)
+	require.Len(t, notices, 1)
+	assert.Equal(t, [2]string{NoticeBudgetConfirmOverdraft, "budget:e2e:" + BudgetDayName(day0)}, [2]string{notices[0].Kind, notices[0].Subject})
+	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day0)+`","Tokens":90}`, notices[0].LastDetail)
+	assert.Equal(t, int64(1090), pool(day0, model.FpBudgetPoolE2E).ReservedTokens)
+	require.NoError(t, NotifyBudgetOverdraft(Admission{DayStart: day0 + 86400}), "no overdraft, no notice")
+	require.NoError(t, model.DB.Find(&notices).Error)
+	assert.Len(t, notices, 1)
+
+	// The reference pool of day 0: cap 400. A drift check reserves only
+	// there and is postponed when it does not fit.
+	driftEst := RunEstimate{RefExpected: Amount{Tokens: 200}, RefWorst: Amount{Tokens: 250}}
+	drift := newRun(model.FpRunKindDrift, at)
+	adm = admit(drift, driftEst)
+	assert.Equal(t, Admission{Admitted: true, RefAdmitted: true, RefReserved: Amount{Tokens: 250}, DayStart: day0, Line: model.FpBudgetLineDrift}, adm)
+	assert.Equal(t, int64(1090), pool(day0, model.FpBudgetPoolE2E).ReservedTokens, "a drift check reserves nothing of the e2e pool")
+	assert.False(t, admit(newRun(model.FpRunKindDrift, at), driftEst).Admitted, "a drift check is postponed")
+	assert.Equal(t, int64(250), pool(day0, model.FpBudgetPoolReference).ReservedTokens)
+
+	// Day 1: an e2e audit's reference part leaves room for the drift checks
+	// due; when refused, the audit starts without it.
+	day1 := day0 + 86400
+	withRef := func(refAhead int64) RunEstimate {
+		est := tokens(100, 200)
+		est.RefExpected, est.RefWorst, est.RefAhead = Amount{Tokens: 100}, Amount{Tokens: 300}, Amount{Tokens: refAhead}
+		return est
+	}
+	adm = admit(newRun(model.FpRunKindE2E, day1+60), withRef(100))
+	assert.Equal(t, [3]any{true, true, Amount{Tokens: 150}}, [3]any{adm.Admitted, adm.RefAdmitted, adm.RefReserved})
+	partial := newRun(model.FpRunKindE2E, day1+60)
+	adm = admit(partial, withRef(150))
+	assert.Equal(t, [3]any{true, false, Amount{}}, [3]any{adm.Admitted, adm.RefAdmitted, adm.RefReserved}, "150 + 150 + 150 passes 400")
+	assert.Equal(t, [2]int64{150, 0}, [2]int64{stored(partial).ReservedTokens, stored(partial).RefReservedTokens})
+	adm = admit(newRun(model.FpRunKindConfirm, day1+60), RunEstimate{RefExpected: Amount{Tokens: 300}, RefWorst: Amount{Tokens: 400}})
+	assert.True(t, adm.RefAdmitted, "a confirm's reference part is always admitted")
+	assert.Equal(t, int64(550), pool(day1, model.FpBudgetPoolReference).ReservedTokens)
+
+	// USD is recorded on every reservation but not enforced: the caps are
+	// tokens only until pending decision 4, whose setting names are refused.
+	usd := newRun(model.FpRunKindE2E, day1+60)
+	adm = admit(usd, RunEstimate{Expected: Amount{Tokens: 10, USD: 50}, Worst: Amount{Tokens: 20, USD: 100}})
+	assert.True(t, adm.Admitted)
+	assert.Equal(t, Amount{Tokens: 15, USD: 75}, adm.Reserved)
+	assert.InDelta(t, 75.0, pool(day1, model.FpBudgetPoolE2E).ReservedUsd, 1e-9)
+	assert.InDelta(t, 75.0, stored(usd).ReservedUsd, 1e-9)
+	caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
+	assert.Equal(t, BudgetCaps{E2E: Amount{Tokens: 1000}, Reference: Amount{Tokens: 400}}, caps)
+	for _, c := range []struct {
+		spent, reserved, x, cap Amount
+		scale                   float64
+		want                    bool
+	}{
+		{Amount{}, Amount{}, Amount{Tokens: 750, USD: 1e6}, Amount{Tokens: 1000}, 0.75, true},
+		{Amount{}, Amount{}, Amount{Tokens: 751}, Amount{Tokens: 1000}, 0.75, false},
+		{Amount{USD: 0.5}, Amount{}, Amount{USD: 0.5}, Amount{USD: 1}, 1, true},
+		{Amount{USD: 0.5}, Amount{USD: 0.25}, Amount{USD: 0.5}, Amount{USD: 1}, 1, false},
+		{Amount{Tokens: 1 << 40}, Amount{}, Amount{}, Amount{}, 1, true},
+	} {
+		assert.Equal(t, c.want, fits(c.spent, c.reserved, c.x, c.cap, c.scale), "%+v", c)
+	}
+	for _, name := range []string{"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget"} {
+		assert.Error(t, operation_setting.ValidateFingerprintOption(operation_setting.FingerprintOptionKeyPrefix+name, "5"), name)
+	}
+
+	// Day 2: concurrent admissions never pass the usable cap.
+	day2 := day0 + 2*86400
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := model.LockFpBudgetDay(tx, day2, model.FpBudgetPoolE2E)
+		return err
+	}))
+	runs := make([]*model.FpRun, 8)
+	for i := range runs {
+		runs[i] = newRun(model.FpRunKindE2E, day2+60)
+	}
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	for _, run := range runs {
+		wg.Go(func() {
+			assert.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+				adm, err := AdmitRun(tx, run, tokens(100, 100))
+				if adm.Admitted {
+					admitted.Add(1)
+				}
+				return err
+			}))
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int64(7), admitted.Load(), "seven reservations of 100 fit in 750")
+	assert.Equal(t, int64(700), pool(day2, model.FpBudgetPoolE2E).ReservedTokens)
+
+	// Day 3: the guard grows a reservation in chunks of a quarter (at least
+	// the shortfall) while the pool allows; a confirm always.
+	day3 := day0 + 3*86400
+	guard := func(run *model.FpRun, side string, worst int64) bool {
+		var ok bool
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			ok, err = GuardRunRequest(tx, run.Id, side, Amount{Tokens: worst})
+			return err
+		}))
+		return ok
+	}
+	guarded := newRun(model.FpRunKindE2E, day3+60)
+	refEst := tokens(100, 100)
+	refEst.RefExpected, refEst.RefWorst = Amount{Tokens: 100}, Amount{Tokens: 100}
+	admit(guarded, refEst)
+	require.NoError(t, model.UpdateFpRun(guarded.Id, map[string]any{"tokens_used": 90}))
+	assert.True(t, guard(guarded, BudgetSideAudited, 5), "90 + 5 fits the reservation of 100")
+	assert.Equal(t, int64(100), stored(guarded).ReservedTokens)
+	assert.True(t, guard(guarded, BudgetSideAudited, 30))
+	assert.Equal(t, int64(125), stored(guarded).ReservedTokens, "a chunk of 25")
+	assert.True(t, admit(newRun(model.FpRunKindE2E, day3+60), tokens(400, 600)).Admitted)
+	assert.Equal(t, int64(725), pool(day3, model.FpBudgetPoolE2E).ReservedTokens)
+	assert.False(t, guard(guarded, BudgetSideAudited, 60), "a chunk of 32 passes the usable 750")
+	assert.Equal(t, [2]int64{125, 725}, [2]int64{stored(guarded).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
+	confirmed := newRun(model.FpRunKindConfirm, day3+60)
+	admit(confirmed, tokens(10, 10))
+	assert.True(t, guard(confirmed, BudgetSideAudited, 500), "a confirm is always extended")
+	assert.Equal(t, [2]int64{500, 1225}, [2]int64{stored(confirmed).ReservedTokens, pool(day3, model.FpBudgetPoolE2E).ReservedTokens})
+	assert.True(t, guard(guarded, BudgetSideReference, 150))
+	assert.Equal(t, [2]int64{150, 150}, [2]int64{stored(guarded).RefReservedTokens, pool(day3, model.FpBudgetPoolReference).ReservedTokens})
+	assert.False(t, guard(guarded, BudgetSideReference, 1000))
+	assert.Error(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := GuardRunRequest(tx, guarded.Id, "filler", Amount{Tokens: 1})
+		return err
+	}))
+
+	// Day 4: a run started at 23:59 UTC settles into its start's day after
+	// midnight; settling is idempotent, and inside a transaction that rolls
+	// back it changes nothing.
+	day4 := day0 + 4*86400
+	late := newRun(model.FpRunKindE2E, day4+86340)
+	lateEst := tokens(100, 200)
+	lateEst.RefExpected, lateEst.RefWorst = Amount{Tokens: 40}, Amount{Tokens: 40}
+	assert.Equal(t, day4, admit(late, lateEst).DayStart)
+	require.NoError(t, model.UpdateFpRun(late.Id, map[string]any{"tokens_used": 120, "cost_estimate": 0.5, "ref_tokens_used": 30, "ref_cost_usd": 0.25}))
+	require.NoError(t, model.InsertFpRunRequests(model.DB, []model.FpRunRequest{
+		{RunId: late.Id, Seq: 1, Layer: LayerKBF, SlotRole: model.FpSlotRoleAudited, Status: model.FpRunRequestStatusPlanned, SentAt: day4 + 86350},
+		{RunId: late.Id, Seq: 2, Layer: LayerFC, SlotRole: model.FpSlotRoleAudited, Status: model.FpRunRequestStatusPlanned, SentAt: day4 + 86360, Estimated: true},
+		{RunId: late.Id, Seq: 3, Layer: LayerLineup, SlotRole: model.FpSlotRoleAudited, Status: model.FpRunRequestStatusPlanned},
+		{RunId: late.Id, ParentSeq: 3, Seq: 1, Layer: LayerLineup, SlotRole: model.FpSlotRoleReference, Status: model.FpRunRequestStatusPlanned, SentAt: day4 + 86370, Estimated: true},
+	}))
+	settleAt := day4 + 86400 + 60
+	errRollback := errors.New("roll back")
+	require.ErrorIs(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		settled, err := SettleRun(tx, late.Id, settleAt)
+		require.NoError(t, err)
+		require.True(t, settled)
+		return errRollback
+	}), errRollback)
+	assert.Zero(t, stored(late).SettledAt, "the rolled-back settlement left nothing")
+	assert.Zero(t, pool(day4, model.FpBudgetPoolE2E).SpentTokens)
+	for i, want := range []bool{true, false} {
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			settled, err := SettleRun(tx, late.Id, settleAt)
+			assert.Equal(t, want, settled, "settlement %d", i)
+			return err
+		}))
+	}
+	e2ePool, refPool := pool(day4, model.FpBudgetPoolE2E), pool(day4, model.FpBudgetPoolReference)
+	assert.Equal(t, [5]int64{0, 120, 2, 1, 0}, [5]int64{e2ePool.ReservedTokens, e2ePool.SpentTokens, e2ePool.Requests, e2ePool.EstimatedRequests, refPool.ReservedTokens})
+	assert.InDelta(t, 0.5, e2ePool.SpentUsd, 1e-9)
+	assert.Equal(t, [3]int64{30, 1, 1}, [3]int64{refPool.SpentTokens, refPool.Requests, refPool.EstimatedRequests})
+	assert.JSONEq(t, `{"e2e":{"tokens":120,"usd":0.5,"requests":2}}`, e2ePool.LineTotals)
+	assert.JSONEq(t, `{"e2e":{"tokens":30,"usd":0.25,"requests":1}}`, refPool.LineTotals)
+	nextDay, err := model.ListFpBudgetDays(day4+86400, day4+86400)
+	require.NoError(t, err)
+	assert.Empty(t, nextDay, "nothing is booked on the day of the settlement")
+	row = stored(late)
+	assert.Equal(t, [3]any{settleAt, day4, model.FpBudgetLineE2E}, [3]any{row.SettledAt, row.BudgetDay, row.BudgetLine})
+
+	// A drift check settles into the reference pool only; a registration
+	// run, never admitted, into the registration pool on its kind's line.
+	require.NoError(t, model.UpdateFpRun(drift.Id, map[string]any{"ref_tokens_used": 180}))
+	registration := newRun(model.FpRunKindBaseline, day0+7200)
+	require.NoError(t, model.UpdateFpRun(registration.Id, map[string]any{"tokens_used": 70, "ref_tokens_used": 5, "cost_estimate": 1.5}))
+	for _, run := range []*model.FpRun{drift, registration} {
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			settled, err := SettleRun(tx, run.Id, day0+86000)
+			assert.True(t, settled)
+			return err
+		}))
+	}
+	assert.Equal(t, [2]int64{0, 180}, [2]int64{pool(day0, model.FpBudgetPoolReference).ReservedTokens, pool(day0, model.FpBudgetPoolReference).SpentTokens})
+	assert.Equal(t, int64(1090), pool(day0, model.FpBudgetPoolE2E).ReservedTokens, "the drift settlement left the e2e pool alone")
+	registrationPool := pool(day0, model.FpBudgetPoolRegistration)
+	assert.Equal(t, int64(75), registrationPool.SpentTokens)
+	assert.JSONEq(t, `{"baseline":{"tokens":75,"usd":1.5,"requests":0}}`, registrationPool.LineTotals)
+
+	// Lines, days and their names.
+	for kind, line := range map[string]string{model.FpRunKindE2E: model.FpBudgetLineE2E, model.FpRunKindConfirm: model.FpBudgetLineConfirm,
+		model.FpRunKindChannel: model.FpBudgetLineChannelDiag, model.FpRunKindDrift: model.FpBudgetLineDrift, model.FpRunKindBaseline: ""} {
+		assert.Equal(t, line, BudgetLineOf(kind), kind)
+	}
+	assert.Equal(t, [3]int64{day0, day0, day0 + 86400}, [3]int64{BudgetDayStart(day0), BudgetDayStart(day0 + 86399), BudgetDayStart(day0 + 86400)})
+	assert.Equal(t, int64(-86400), BudgetDayStart(-1))
+	assert.Equal(t, "1970-01-02", BudgetDayName(86400))
+	_, err = SettleRun(model.DB, 999_999, day0)
+	assert.Error(t, err, "an unknown run")
+
+	// Estimates: measured means where the registration measured them,
+	// half the output limit where it did not (LINEUP always), conditional
+	// rows in the worst case only, LINEUP references and the L0 replay on
+	// the reference side, child rows not at all.
+	prof := BaselineTokenProfile{L1In: 10, L1Out: 4, KBFIn: 20, KBFOut: 6, FCIn: 30, FCOut: 2, L0In: 50, L0Out: 300}
+	limits := OutputLimits{FC: 16, KBF: 32, Lineup: 512}
+	slots := []model.FpRunRequest{{Layer: LayerL1}, {Layer: LayerKBF}, {Layer: LayerFC}, {Layer: LayerFiller}, {Layer: LayerLineup},
+		{Layer: LayerLineup, Conditional: true}, {Layer: LayerL0}, {Layer: LayerLineup, ParentSeq: 1}}
+	expected, worst, refExpected, refWorst := EstimateRun(slots, prof, limits, 4, Price{InPerM: 1, OutPerM: 10})
+	assert.Equal(t, [4]int64{14 + 26 + 32 + 32 + 2304 + 350, 26 + 52 + 46 + 46 + 2560 + 2560 + 3*2098, 4*2304 + 366, 2*4*2560 + 2114},
+		[4]int64{expected.Tokens, worst.Tokens, refExpected.Tokens, refWorst.Tokens})
+	assert.InDelta(t, (50+80+50+50+4608+3050)/1e6, expected.USD, 1e-12)
+	assert.InDelta(t, (170+340+190+190+2*7168+3*20530)/1e6, worst.USD, 1e-12)
+	assert.InDelta(t, (4*4608+510)/1e6, refExpected.USD, 1e-12)
+	assert.InDelta(t, (2*4*7168+2258)/1e6, refWorst.USD, 1e-12)
+	expected, worst, _, _ = EstimateRun([]model.FpRunRequest{{Layer: LayerL1}}, BaselineTokenProfile{}, limits, 4, Price{})
+	assert.Equal(t, [2]int64{128 + 8, 128 + 16}, [2]int64{expected.Tokens, worst.Tokens}, "unmeasured: a short input and half the limit")
+	assert.Equal(t, Amount{Tokens: 120, USD: 1.5}, reservationOf(Amount{Tokens: 100, USD: 1}, Amount{Tokens: 120, USD: 2}, 1.5))
+	assert.Equal(t, Amount{Tokens: 100}, reservationOf(Amount{Tokens: 100}, Amount{Tokens: 500}, 0.5), "the factor is at least 1")
+
+	// The measured means: the reference's own rows with reported tokens.
+	assert.Equal(t, BaselineTokenProfile{L1In: 15, L1Out: 4, KBFIn: 30, KBFOut: 6, FCIn: 15, FCOut: 3}, baselineTokenMeans([]model.FpProbeResult{
+		{Layer: LayerL1, Source: sourceTarget, InputTokens: 10, OutputTokens: 4},
+		{Layer: LayerL1, Source: sourceSelf, InputTokens: 20, OutputTokens: model.FpTokensMissing},
+		{Layer: LayerKBF, Source: sourceSubstitute + "7", InputTokens: 1000, OutputTokens: 1000},
+		{Layer: LayerKBF, Source: sourceGeneration, InputTokens: 1000, OutputTokens: 1000},
+		{Layer: LayerKBF, Source: sourceFresh, InputTokens: 30, OutputTokens: 6},
+		{Layer: LayerFC, Source: sourceFCDerivation, InputTokens: 10, OutputTokens: 2},
+		{Layer: LayerFC, Source: sourceFCHoldout, InputTokens: 20, OutputTokens: 4},
+		{Layer: LayerL0, Source: sourceTarget},
+	}))
+}
+
+// auditStartFixture is a model ready for end-to-end audits once the log
+// is opened: the method active, an active official baseline listing three
+// KBF and three FC batches, a reviewed LINEUP batch, the model's audit
+// target and the audit account of its group.
+type auditStartFixture struct {
+	log      *logTestFixture
+	version  string
+	baseline *model.FpBaseline
+	data     map[string]any
+	target   *model.FpAuditTarget
+	kbf, fc  []string
+	lineup   string
+}
+
+func newAuditStartFixture(t *testing.T) *auditStartFixture {
+	t.Helper()
+	useTestDatabase(t)
+	f := &auditStartFixture{log: useTestLog(t)}
+	setFingerprintOptions(t, map[string]string{"batch_activate_after_anchor": "false", "batch_max_uses": "5",
+		"e2e_base_url": "https://api.example.com"})
+	deps := *configuredDeps.Load()
+	deps.NotifyRoot = func(string, func(string) (string, string)) int { return 1 }
+	Configure(deps)
+	baselineTokensCache.Clear()
+	t.Cleanup(baselineTokensCache.Clear)
+	resetAuditedModelsCache()
+	t.Cleanup(resetAuditedModelsCache)
+	method, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+	require.NoError(t, err)
+	f.version = method.Version
+
+	vector := map[string]int{}
+	for i, s := range probe.L1Strings {
+		vector[s.ID] = 5 + i
+	}
+	f.data = testBaselineData(t, "model-a")
+	f.data["method_version"] = f.version
+	f.data["l1"].(map[string]any)["vector"] = vector
+	f.data["fc"].(map[string]any)["empty_rule"] = FCEmptyRuleInvalid
+	f.baseline = &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: f.version, CapturedAt: logTestNow - 500,
+		Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, f.data)), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, f.baseline))
+	store := func(row *model.FpProbeBatch, err error, reviewedAt int64) string {
+		require.NoError(t, err)
+		row.BaselineId, row.ReviewedAt = f.baseline.Id, reviewedAt
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, row))
+		return row.BatchId
+	}
+	for range 3 {
+		row, _, err := BuildBatch("model-a", f.version, kbfTestItems(t, 3))
+		f.kbf = append(f.kbf, store(row, err, 0))
+		row, _, err = BuildBatch("model-a", f.version, []probe.FCQuestion{
+			{ID: NewProbeItemID(), Prompt: "Pick a weekday. One word only.", Categories: []string{"monday", "friday"}, Separate: 1},
+			{ID: NewProbeItemID(), Prompt: "Pick a colour. One word only.", Categories: []string{"red", "blue"}, Separate: 1},
+		})
+		f.fc = append(f.fc, store(row, err, 0))
+	}
+	row, _, err := BuildBatch("model-a", f.version, lineupTestSessions(6))
+	f.lineup = store(row, err, logTestNow-60)
+	f.data["kbf"].(map[string]any)["batch_ids"] = f.kbf
+	f.data["fc"].(map[string]any)["batch_ids"] = f.fc
+	f.setData(t, f.data)
+
+	f.target = &model.FpAuditTarget{ModelKey: "model-a", PublicName: "public-a", Enabled: true}
+	require.NoError(t, model.CreateFpAuditTarget(f.target))
+	group := auditDefaultGroup
+	require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 7, TokenId: 9, AccountGroup: group, TokenGroup: group, ActiveGroup: &group,
+		Status: model.FpAuditAccountStatusActive}).Error)
+	return f
+}
+
+// setData stores data as the baseline's data.
+func (f *auditStartFixture) setData(t *testing.T, data map[string]any) {
+	t.Helper()
+	require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"data": testJSON(t, data)}))
+}
+
+// openLog creates the log, which logs the method and the baseline, and
+// commits and activates the batches.
+func (f *auditStartFixture) openLog(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	_, err := InitLog(ctx)
+	require.NoError(t, err)
+	summary, err := RunBatchLifecycle(ctx, logTestNow)
+	require.NoError(t, err)
+	assert.Equal(t, [2]int{7, 7}, [2]int{summary.Committed, summary.Activated})
+}
+
+// newRun inserts a pending run of the fixture's model.
+func (f *auditStartFixture) newRun(t *testing.T, kind string, scheduledAt int64) *model.FpRun {
+	t.Helper()
+	trigger := model.FpTriggerScheduled
+	if kind == model.FpRunKindConfirm {
+		trigger = model.FpTriggerReject
+	}
+	run := &model.FpRun{Kind: kind, Path: model.FpPathE2E, ModelKey: f.target.ModelKey, AuditTargetId: f.target.Id,
+		ScheduledAt: scheduledAt, TriggerKind: trigger, LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpRun(run))
+	return run
+}
+
+// TestAuditDayPlanning checks the daily plan of the scheduled audits (dr
+// §6.1) and the start of a run (dr §5, §6.2-§6.5) on the configured
+// database: the planned counts and their separation, an idempotent plan,
+// the 23:00 rule, the lab rule, the budget lowering and its notice, the
+// audited models, and the start transaction: deferral behind a confirm,
+// every gate in order with its notice, a refusal that leaves nothing behind,
+// two concurrent starts of which one wins, the written plan, seed, batches
+// and budget, the reference part dropped by the budget, and the batches a
+// confirm leaves out.
+func TestAuditDayPlanning(t *testing.T) {
+	ctx := context.Background()
+	const window = int64(3 * 3600)
+	day0 := BudgetDayStart(logTestNow)
+	scheduled := func(t *testing.T, from, to int64) map[string][]int64 {
+		t.Helper()
+		var runs []model.FpRun
+		require.NoError(t, model.DB.Where("kind = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+			model.FpRunKindE2E, model.FpTriggerScheduled, from, to).Order("scheduled_at, id").Find(&runs).Error)
+		out := map[string][]int64{}
+		for _, run := range runs {
+			assert.Equal(t, [3]any{model.FpRunStatusPending, model.FpPathE2E, model.FpLogIndexNone}, [3]any{run.Status, run.Path, run.LogIndex})
+			assert.Positive(t, run.AuditTargetId)
+			out[run.ModelKey] = append(out[run.ModelKey], run.ScheduledAt)
+		}
+		return out
+	}
+
+	t.Run("daily plan", func(t *testing.T) {
+		useTestDatabase(t)
+		useTestLog(t)
+		setFingerprintOptions(t, map[string]string{"audit_window_minutes": "180", "audits_per_model_per_day": "2"})
+		for _, target := range []*model.FpAuditTarget{
+			{ModelKey: "model-a", AuditsPerDay: 3, Enabled: true},
+			{ModelKey: "model-b", Enabled: true},
+			{ModelKey: "model-c", Enabled: false},
+		} {
+			require.NoError(t, model.CreateFpAuditTarget(target))
+		}
+		now := logTestNow // 08:00 UTC
+		summary, err := PlanAuditDay(day0, now)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day0, Planned: 5}, summary)
+		runs := scheduled(t, day0, day0+86400)
+		assert.Equal(t, [3]int{3, 2, 0}, [3]int{len(runs["model-a"]), len(runs["model-b"]), len(runs["model-c"])},
+			"a target's own count, else the setting; a disabled target gets none")
+		for modelKey, starts := range runs {
+			for i, start := range starts {
+				assert.True(t, start >= now+300 && start <= day0+86400-window, "%s starts at %d", modelKey, start-day0)
+				if i > 0 {
+					assert.GreaterOrEqual(t, start-starts[i-1], window+1800, "%s: two runs are a window and 30 minutes apart", modelKey)
+				}
+			}
+		}
+		summary, err = PlanAuditDay(day0, now+60)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day0, AlreadyPlanned: 2}, summary, "a planned day is not planned again")
+
+		// Tomorrow is planned from 23:00 on.
+		summaries, err := PlanAuditDays(now)
+		require.NoError(t, err)
+		assert.Equal(t, []PlanDaySummary{{Day: day0, AlreadyPlanned: 2}}, summaries)
+		summaries, err = PlanAuditDays(day0 + 23*3600)
+		require.NoError(t, err)
+		assert.Equal(t, []PlanDaySummary{{Day: day0}, {Day: day0 + 86400, Planned: 5}}, summaries,
+			"no run of today fits after 21:00; tomorrow is planned")
+		for _, starts := range scheduled(t, day0+86400, day0+2*86400) {
+			for _, start := range starts {
+				assert.True(t, start >= day0+86400 && start <= day0+2*86400-window)
+			}
+		}
+		_, err = PlanAuditDay(day0+1, now)
+		assert.Error(t, err, "not the start of a day")
+
+		// Nothing is planned while audits are off, nor on a lab instance.
+		setFingerprintOptions(t, map[string]string{"enabled": "false"})
+		summary, err = PlanAuditDay(day0+2*86400, day0+2*86400)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day0 + 2*86400}, summary)
+		setFingerprintOptions(t, map[string]string{"enabled": "true"})
+		deps := *configuredDeps.Load()
+		lab := deps
+		lab.E2ELabOrigin = "http://lab.example.test"
+		Configure(lab)
+		summary, err = PlanAuditDay(day0+2*86400, day0+2*86400)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day0 + 2*86400, Lab: true}, summary)
+		Configure(deps)
+		assert.Empty(t, scheduled(t, day0+2*86400, day0+3*86400))
+	})
+
+	t.Run("lowering", func(t *testing.T) {
+		plan := func(n []int, lastRun []int64, expected Amount) []*planTarget {
+			out := make([]*planTarget, len(n))
+			for i := range n {
+				out[i] = &planTarget{target: model.FpAuditTarget{Id: int64(i + 1)}, n: n[i], lastRun: lastRun[i], expected: expected}
+			}
+			return out
+		}
+		counts := func(plan []*planTarget) []int {
+			out := make([]int, len(plan))
+			for i, pt := range plan {
+				out[i] = pt.n
+			}
+			return out
+		}
+		for name, c := range map[string]struct {
+			n        []int
+			lastRun  []int64
+			expected Amount
+			cap      Amount
+			want     []int
+		}{
+			"fits":                        {[]int{3, 2, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 600}, []int{3, 2, 1}},
+			"largest counts first":        {[]int{3, 2, 1}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 450}, []int{1, 2, 1}},
+			"least recently audited kept": {[]int{3, 2, 1}, []int64{500, 100, 300}, Amount{Tokens: 100}, Amount{Tokens: 250}, []int{0, 1, 1}},
+			"ties by target id":           {[]int{1, 1, 1}, []int64{100, 100, 100}, Amount{Tokens: 100}, Amount{Tokens: 200}, []int{1, 1, 0}},
+			"nothing fits":                {[]int{2, 2, 2}, []int64{0, 0, 0}, Amount{Tokens: 100}, Amount{Tokens: 50}, []int{0, 0, 0}},
+			"a USD cap counts when set":   {[]int{2, 1, 1}, []int64{0, 0, 0}, Amount{USD: 0.4}, Amount{USD: 1.3}, []int{1, 1, 1}},
+			"no cap":                      {[]int{9, 9, 9}, []int64{0, 0, 0}, Amount{Tokens: 1 << 30}, Amount{}, []int{9, 9, 9}},
+		} {
+			p := plan(c.n, c.lastRun, c.expected)
+			lowerAuditFrequency(p, c.cap, 1)
+			assert.Equal(t, c.want, counts(p), name)
+		}
+	})
+
+	t.Run("start", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		now := logTestNow
+		getRun := func(id int64) *model.FpRun {
+			run, err := model.GetFpRun(id)
+			require.NoError(t, err)
+			return run
+		}
+		start := func(run *model.FpRun, at int64) StartOutcome {
+			t.Helper()
+			out, err := StartAuditRun(ctx, run.Id, at)
+			require.NoError(t, err)
+			return out
+		}
+		uses := func() map[string]int {
+			var batches []model.FpProbeBatch
+			require.NoError(t, model.DB.Find(&batches).Error)
+			out := map[string]int{}
+			for _, b := range batches {
+				out[b.BatchId] = b.Uses
+			}
+			return out
+		}
+		noticeParams := func(kind, subject string) string {
+			t.Helper()
+			var rows []model.FpAdminNotice
+			require.NoError(t, model.DB.Where("kind = ? AND subject = ?", kind, subject).Find(&rows).Error)
+			require.Len(t, rows, 1, "%s about %s", kind, subject)
+			return rows[0].LastDetail
+		}
+		refused := func(run *model.FpRun, out StartOutcome, reason string) {
+			t.Helper()
+			assert.Equal(t, StartOutcome{Cancelled: true, Reason: reason}, out)
+			stored := getRun(run.Id)
+			assert.Equal(t, [3]any{model.FpRunStatusCancelled, reason, ""}, [3]any{stored.Status, stored.DecisionReason, stored.Seed})
+			requests, err := model.ListFpRunRequests(run.Id)
+			require.NoError(t, err)
+			assert.Empty(t, requests, "a refused run plans nothing")
+		}
+
+		// Gate 0 refuses before genesis: the log cannot back the audit.
+		early := f.newRun(t, model.FpRunKindE2E, now)
+		refused(early, start(early, now), AuditGateLogNotReady)
+		f.openLog(t)
+
+		// The audited models (dr §5.1), cached for a minute.
+		other := &model.FpAuditTarget{ModelKey: "model-z", Enabled: true}
+		require.NoError(t, model.CreateFpAuditTarget(other))
+		models, err := AuditedModels(now)
+		require.NoError(t, err)
+		assert.Equal(t, []AuditedModel{
+			{TargetID: f.target.Id, PublicName: "public-a", ModelKey: "model-a", AuditGroup: auditDefaultGroup, SourceType: SourceTypeOfficial, BaselineID: f.baseline.Id},
+			{TargetID: other.Id, PublicName: "model-z", ModelKey: "model-z", AuditGroup: auditDefaultGroup, Skip: AuditGateNoBaseline},
+		}, models)
+		require.NoError(t, model.DB.Model(&model.FpAuditTarget{}).Where("id = ?", other.Id).Update("enabled", false).Error)
+		cached, err := AuditedModels(now + 59)
+		require.NoError(t, err)
+		assert.Equal(t, models, cached)
+		fresh, err := AuditedModels(now + 60)
+		require.NoError(t, err)
+		assert.Len(t, fresh, 1)
+		baseline, _, err := SelectAuditBaseline("model-a")
+		require.NoError(t, err)
+		assert.Equal(t, f.baseline.Id, baseline.Id)
+
+		// What makes a baseline compatible with the audit method (dr §5.3).
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		var data BaselineData
+		require.NoError(t, common.UnmarshalJsonStr(testJSON(t, f.data), &data))
+		require.NoError(t, AuditCompatible(def, data))
+		noAudit := def
+		noAudit.Suite.Audit = nil
+		for name, c := range map[string]struct {
+			def    MethodDefinition
+			mutate func(b *BaselineData)
+		}{
+			"no audit suite":      {noAudit, func(*BaselineData) {}},
+			"no FC fingerprint":   {def, func(b *BaselineData) { b.FC = nil }},
+			"two items a request": {def, func(b *BaselineData) { b.KBF.ItemsPerRequest = 2 }},
+			"legacy empty rule":   {def, func(b *BaselineData) { b.FC.EmptyRule = "" }},
+			"unknown method":      {def, func(b *BaselineData) { b.MethodVersion = "v9" }},
+		} {
+			var b BaselineData
+			require.NoError(t, common.UnmarshalJsonStr(testJSON(t, f.data), &b))
+			c.mutate(&b)
+			assert.ErrorIs(t, AuditCompatible(c.def, b), ErrAuditIncompatible, name)
+		}
+
+		// A run whose schedule passed a window ago is not started.
+		missed := f.newRun(t, model.FpRunKindE2E, now-window-1)
+		refused(missed, start(missed, now), AuditGateMissedSchedule)
+
+		// Each gate refuses in its turn, rolled back: no batch use is
+		// counted and no budget is reserved; some notify root.
+		setData := func(mutate func(data map[string]any)) func() {
+			return func() {
+				var changed map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(testJSON(t, f.data), &changed))
+				mutate(changed)
+				f.setData(t, changed)
+			}
+		}
+		updateTarget := func(column string, value any) func() {
+			return func() {
+				require.NoError(t, model.DB.Model(&model.FpAuditTarget{}).Where("id = ?", f.target.Id).Update(column, value).Error)
+			}
+		}
+		setBaselineStatus := func(status string) func() {
+			return func() { require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"status": status})) }
+		}
+		deps := *configuredDeps.Load()
+		kbfUses := func(n int) func() {
+			return func() {
+				require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("batch_id IN ?", f.kbf[1:]).Update("uses", n).Error)
+			}
+		}
+		for _, c := range []struct {
+			reason         string
+			setup, restore func()
+			notice         [3]string // kind, subject, params
+		}{
+			{AuditGateDisabled, func() { setFingerprintOptions(t, map[string]string{"enabled": "false"}) },
+				func() { setFingerprintOptions(t, map[string]string{"enabled": "true"}) }, [3]string{}},
+			{AuditGateLabInstance, func() {
+				lab := deps
+				lab.E2ELabOrigin = "http://lab.example.test"
+				Configure(lab)
+			}, func() { Configure(deps) }, [3]string{}},
+			{AuditGateBaselineStale, setBaselineStatus(model.FpBaselineStatusStale), setBaselineStatus(model.FpBaselineStatusActive), [3]string{}},
+			{AuditGateMethodIncompatible, setData(func(data map[string]any) { delete(data["fc"].(map[string]any), "empty_rule") }), setData(func(map[string]any) {}),
+				[3]string{NoticeMethodIncompatible, "model:model-a", fmt.Sprintf(`{"Model":"model-a","Version":%q,"Baseline":%d}`, f.version, f.baseline.Id)}},
+			{AuditGateTargetDisabled, updateTarget("enabled", false), updateTarget("enabled", true), [3]string{}},
+			{AuditGateBankLow, kbfUses(5), kbfUses(0),
+				[3]string{NoticeBankLow, "bank:kbf:model-a", `{"Model":"model-a","Layer":"kbf","Eligible":1,"Days":2}`}},
+			{AuditGateAccountMissing, updateTarget("audit_group", "vip"), updateTarget("audit_group", ""),
+				[3]string{NoticeAccountMissing, "group:vip", `{"Group":"vip","Model":"model-a"}`}},
+			{AuditGateBudget, func() { setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "1"}) },
+				func() { setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "3000000"}) }, [3]string{}},
+		} {
+			run := f.newRun(t, model.FpRunKindE2E, now)
+			before := uses()
+			c.setup()
+			out := start(run, now)
+			c.restore()
+			refused(run, out, c.reason)
+			assert.Equal(t, before, uses(), "%s: no batch use is counted", c.reason)
+			if c.notice[0] != "" {
+				assert.JSONEq(t, c.notice[2], noticeParams(c.notice[0], c.notice[1]), c.reason)
+			}
+		}
+		days, err := model.ListFpBudgetDays(day0, day0)
+		require.NoError(t, err)
+		for _, d := range days {
+			assert.Zero(t, d.ReservedTokens, "no refused run reserved budget")
+		}
+		unknown := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-y", ScheduledAt: now,
+			TriggerKind: model.FpTriggerScheduled, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(unknown))
+		refused(unknown, start(unknown, now), AuditGateNoBaseline)
+
+		// An e2e run waits behind a pending confirm of its model, unless that
+		// pushes it past its day.
+		confirm := f.newRun(t, model.FpRunKindConfirm, now)
+		waiting := f.newRun(t, model.FpRunKindE2E, now)
+		assert.Equal(t, StartOutcome{Deferred: true}, start(waiting, now))
+		moved := getRun(waiting.Id)
+		assert.Equal(t, model.FpRunStatusPending, moved.Status)
+		assert.True(t, moved.ScheduledAt >= now+3600+600 && moved.ScheduledAt < now+3600+3600,
+			"after the confirm's window, 10 to 60 minutes later: %d", moved.ScheduledAt-now)
+		lateAt := day0 + 86400 - window - 600
+		late := f.newRun(t, model.FpRunKindE2E, lateAt)
+		refused(late, start(late, lateAt), AuditGateDeferredPastDay)
+		cancelled, err := model.CancelFpRun(confirm.Id, AuditStopCancelled)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+
+		// Two nodes start the same run: one claims it, the other loses.
+		run := f.newRun(t, model.FpRunKindE2E, now)
+		before := uses()
+		outs := make([]StartOutcome, 2)
+		var wg sync.WaitGroup
+		for i := range outs {
+			wg.Go(func() {
+				out, err := StartAuditRun(ctx, run.Id, now)
+				assert.NoError(t, err)
+				outs[i] = out
+			})
+		}
+		wg.Wait()
+		won := slices.IndexFunc(outs, func(o StartOutcome) bool { return o.Started })
+		require.GreaterOrEqual(t, won, 0, "%+v", outs)
+		assert.Equal(t, StartOutcome{Lost: true}, outs[1-won])
+		out := outs[won]
+		assert.True(t, out.Admission.Admitted && out.Admission.RefAdmitted)
+		assert.Empty(t, out.Skipped)
+		assert.Equal(t, StartOutcome{Lost: true}, start(run, now), "a started run is not started again")
+
+		stored := getRun(run.Id)
+		assert.Equal(t, model.FpRunStatusRunning, stored.Status)
+		assert.Equal(t, [3]int64{now, now + window, day0}, [3]int64{stored.StartedAt, stored.WindowEnd, stored.BudgetDay})
+		assert.Equal(t, [4]any{f.baseline.Id, f.version, 7, model.FpBudgetLineE2E}, [4]any{stored.BaselineId, stored.MethodVersion, stored.UserId, stored.BudgetLine})
+		assert.Equal(t, [2]string{"api.example.com", model.FpNetworkPolicyPublic}, [2]string{stored.TargetHost, stored.NetworkPolicy})
+		var batchIDs []string
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.BatchIds), &batchIDs))
+		require.Len(t, batchIDs, 3, "the KBF, FC and LINEUP batches, in layer order")
+		assert.Contains(t, f.kbf, batchIDs[0])
+		assert.Contains(t, f.fc, batchIDs[1])
+		assert.Equal(t, f.lineup, batchIDs[2])
+		after := uses()
+		for id, n := range after {
+			want := before[id]
+			if slices.Contains(batchIDs, id) {
+				want++
+			}
+			assert.Equal(t, want, n, "batch %s: one use per started run", id)
+		}
+		var roots []string
+		for _, id := range batchIDs {
+			b, err := model.GetFpProbeBatchByBatchID(id)
+			require.NoError(t, err)
+			roots = append(roots, b.MerkleRoot)
+		}
+		assert.Equal(t, FormatAuditSeed(AuditSeed(run.Id, roots, now)), stored.Seed)
+		requests, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		layers, conditional := map[string]int{}, 0
+		for _, r := range requests {
+			layers[r.Layer]++
+			if r.Conditional {
+				conditional++
+			}
+			assert.Equal(t, model.FpRunRequestStatusPlanned, r.Status)
+			assert.True(t, r.DueAt >= now && r.DueAt < now+window)
+		}
+		assert.Equal(t, map[string]int{LayerL1: 18, LayerKBF: 6, LayerFC: 20, LayerLineup: 5, LayerL0: 1}, layers)
+		assert.Equal(t, 1, conditional, "the spare LINEUP turn")
+		planHash, err := AuditPlanHash(requests, now)
+		require.NoError(t, err)
+		assert.Equal(t, planHash, stored.PlanHash)
+		assert.JSONEq(t, `{"planned":50}`, stored.Progress)
+		var record AuditRecord
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.LayerResults), &record))
+		assert.Equal(t, [5]any{AuditRecordVersionV1, stored.Seed, stored.PlanHash, now, now + window},
+			[5]any{record.Version, record.Seed, record.PlanHash, record.WindowStart, record.WindowEnd})
+		assert.Equal(t, 50, record.Requests.Planned)
+		assert.Equal(t, []string{"fillers: " + FillersNoneConfigured}, record.Notes)
+		assert.Positive(t, stored.ReservedTokens)
+		assert.Positive(t, stored.RefReservedTokens, "LINEUP references and the L0 replay")
+		days, err = model.ListFpBudgetDays(day0, day0)
+		require.NoError(t, err)
+		reserved := map[string]int64{}
+		for _, d := range days {
+			reserved[d.Pool] = d.ReservedTokens
+		}
+		assert.Equal(t, map[string]int64{model.FpBudgetPoolE2E: stored.ReservedTokens, model.FpBudgetPoolReference: stored.RefReservedTokens}, reserved)
+
+		// Without room in the reference pool the audit starts without its
+		// LINEUP and L0 slots.
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
+		noRef := f.newRun(t, model.FpRunKindE2E, now)
+		out = start(noRef, now)
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
+		assert.True(t, out.Started)
+		assert.Equal(t, map[string]string{LayerLineup: AuditSkipBudget, LayerL0: AuditSkipBudget}, out.Skipped)
+		requests, err = model.ListFpRunRequests(noRef.Id)
+		require.NoError(t, err)
+		layers = map[string]int{}
+		for i, r := range requests {
+			layers[r.Layer]++
+			assert.Equal(t, i+1, r.Seq, "the remaining rows are numbered again")
+		}
+		assert.Equal(t, map[string]int{LayerL1: 18, LayerKBF: 6, LayerFC: 20}, layers)
+		stored = getRun(noRef.Id)
+		assert.Zero(t, stored.RefReservedTokens)
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.LayerResults), &record))
+		assert.Equal(t, out.Skipped, record.Skipped)
+		planHash, err = AuditPlanHash(requests, now)
+		require.NoError(t, err)
+		assert.Equal(t, planHash, stored.PlanHash)
+
+		// A confirm leaves out the batches of the model's last decided run:
+		// it draws other KBF and FC batches and goes without LINEUP; with
+		// every batch left out it is refused and root is told.
+		decided := func(finishedAt int64, ids []string) {
+			require.NoError(t, model.CreateFpRun(&model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a",
+				Status: model.FpRunStatusSucceeded, Result: judge.ResultReject, FinishedAt: finishedAt, NetworkPolicy: model.FpNetworkPolicyPublic,
+				BatchIds: model.LongText(testJSON(t, ids)), LogIndex: model.FpLogIndexNone}))
+		}
+		decided(now-200, []string{f.kbf[0], f.fc[0], f.lineup})
+		confirm = f.newRun(t, model.FpRunKindConfirm, now)
+		out = start(confirm, now)
+		assert.True(t, out.Started)
+		assert.Equal(t, map[string]string{LayerLineup: AuditSkipNoLineupPool}, out.Skipped)
+		stored = getRun(confirm.Id)
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.BatchIds), &batchIDs))
+		require.Len(t, batchIDs, 2)
+		assert.Contains(t, f.kbf[1:], batchIDs[0])
+		assert.Contains(t, f.fc[1:], batchIDs[1])
+		assert.Equal(t, model.FpBudgetLineConfirm, stored.BudgetLine)
+		assert.Equal(t, now+3600, stored.WindowEnd, "a confirm's window is confirm_window_minutes")
+
+		decided(now-100, append(append(slices.Clone(f.kbf), f.fc...), f.lineup))
+		exhausted := f.newRun(t, model.FpRunKindConfirm, now)
+		before = uses()
+		refused(exhausted, start(exhausted, now), AuditGateNoFreshBatches)
+		assert.Equal(t, before, uses())
+		assert.JSONEq(t, fmt.Sprintf(`{"Model":"model-a","Run":%d,"Attempts":0}`, exhausted.Id),
+			noticeParams(NoticeConfirmUnresolved, "model:model-a"))
+
+		// Planning tomorrow when one audit of the model costs more than the
+		// cap allows: its audits are dropped and root is told.
+		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "1"})
+		day1 := day0 + 86400
+		summary, err := PlanAuditDay(day1, day1-3600)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day1, Lowered: true, Removed: 2, Dropped: []string{"model-a"}}, summary)
+		assert.Empty(t, scheduled(t, day1, day1+86400))
+		assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day1)+`","Skipped":2}`,
+			noticeParams(NoticeBudgetFrequencyLowered, "budget:e2e:"+BudgetDayName(day1)))
+	})
 }
