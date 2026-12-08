@@ -55,6 +55,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestMain runs the package with the passive usage observer registered at
+// sampling rate 1.0 when FP_TEST_OBSERVER=1, so the whole suite proves that
+// observing every reply changes no response, settlement or log.
+func TestMain(m *testing.M) {
+	if os.Getenv("FP_TEST_OBSERVER") == "1" {
+		service.RegisterRelayUsageObserver(fpTestObserver{})
+		relaycommon.SetUsageObservationEnabled(true)
+	}
+	os.Exit(m.Run())
+}
+
+// fpTestObserver samples every reply, asks for its texts and drops it.
+type fpTestObserver struct{}
+
+func (fpTestObserver) Sample(string) (bool, bool)           { return true, true }
+func (fpTestObserver) Observe(relaycommon.UsageObservation) {}
+
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)
 
