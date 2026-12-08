@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -8,6 +9,12 @@ import (
 	"strconv"
 	"strings"
 )
+
+// ErrFetchTargetRefused marks a request that a network policy refused before
+// it was sent: a target outside the allowed origin, scheme or port, or an
+// address in a blocked range. Clients that wrap their refusals with it let
+// callers tell them from transport failures with errors.Is.
+var ErrFetchTargetRefused = errors.New("fetch target refused by network policy")
 
 // SSRFProtection SSRF防护配置
 type SSRFProtection struct {

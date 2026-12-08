@@ -37,6 +37,18 @@ func NotifyUpstreamModelUpdateWatchers(render func(lang string) (subject string,
 	common.SysLog(common.LogText("upstream model update notifications sent: %d", sentCount))
 }
 
+// NotifyRootUsers sends a notice of type notifyType to every enabled root
+// user, in each one's saved language (an empty language means
+// DEFAULT_LANGUAGE), and returns how many notices were sent. Other
+// administrators never receive it. A notice NotifyUser refused (the per-type
+// rate limit, a failed send) is not counted, so a caller that deduplicates
+// its notices marks one as delivered only when the count is above zero.
+func NotifyRootUsers(notifyType string, render func(lang string) (subject string, content string)) int {
+	return notifyAdmins(notifyType, func(role int, _ dto.UserSetting) bool {
+		return role == common.RoleRootUser
+	}, render)
+}
+
 // notifyAdmins sends a notice to each enabled administrator for whom receives
 // returns true, and returns how many notices it sent.
 func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSetting) bool, render func(lang string) (subject string, content string)) int {
