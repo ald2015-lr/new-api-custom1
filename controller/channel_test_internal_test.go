@@ -809,9 +809,9 @@ func newChannelTestUpstream(t *testing.T, status int, contentType, reply string)
 }
 
 // setupChannelTestGolden prepares what a channel test reads: the database
-// with the consume log, a user in group default, model ratio 2.5 and
-// completion ratio 4 for the golden models, consume logs on and the quota_data
-// export off. It captures the server log (SysLog) and the error log
+// with the consume log, a user in group default with group ratio 1, model
+// ratio 2.5 and completion ratio 4 for the golden models, consume logs on and
+// the quota_data export off. It captures the server log (SysLog) and the error log
 // (SysError).
 func setupChannelTestGolden(t *testing.T) (db *gorm.DB, user model.User, serverLog, errorLog *bytes.Buffer) {
 	t.Helper()
@@ -819,8 +819,10 @@ func setupChannelTestGolden(t *testing.T) (db *gorm.DB, user model.User, serverL
 	require.NoError(t, db.AutoMigrate(&model.Log{}))
 	require.NoError(t, i18n.Init())
 	originalRatios, originalCompletionRatios := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString()
+	originalGroupRatios := ratio_setting.GroupRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"golden-chat":2.5,"golden-responses":2.5,"golden-messages":2.5,"golden-gemini":2.5}`))
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"golden-chat":4,"golden-responses":4,"golden-messages":4,"golden-gemini":4}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
 	originalLogConsume, originalDataExport := common.LogConsumeEnabled, common.DataExportEnabled
 	originalCountToken, originalTimeout := constant.CountToken, constant.StreamingTimeout
 	common.LogConsumeEnabled, common.DataExportEnabled = true, false
@@ -839,6 +841,7 @@ func setupChannelTestGolden(t *testing.T) (db *gorm.DB, user model.User, serverL
 		constant.CountToken, constant.StreamingTimeout = originalCountToken, originalTimeout
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(originalRatios))
 		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(originalCompletionRatios))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalGroupRatios))
 	})
 
 	user = model.User{Username: "golden-tester", Status: common.UserStatusEnabled, Group: "default"}
@@ -1081,7 +1084,9 @@ func TestTestChannelFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		channelType  int
+		channelInfo  model.ChannelInfo
 		model        string
+		userID       int // 0 means the golden user
 		status       int
 		reply        string
 		wantRequests int
@@ -1115,18 +1120,40 @@ func TestTestChannelFailures(t *testing.T) {
 			status: http.StatusOK, reply: chatReply,
 			wantErr: "SunoAPI channel test is not supported",
 		},
+		{
+			// The test user's lookup fails before the channel is selected.
+			name: "unknown user", channelType: constant.ChannelTypeOpenAI, model: "golden-chat", userID: user.Id + 1000,
+			status: http.StatusOK, reply: chatReply, wantRequests: 0, wantContext: false,
+			wantErr: "record not found",
+		},
+		{
+			// Selecting the channel fails: the error is both results, with the
+			// context.
+			name: "every key of a multi-key channel disabled", channelType: constant.ChannelTypeOpenAI, model: "golden-chat",
+			channelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling,
+				MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}},
+			status: http.StatusOK, reply: chatReply, wantRequests: 0, wantContext: true,
+			wantErr: "no enabled keys", wantCode: relaytypes.ErrorCodeChannelNoAvailableKey, wantStatus: http.StatusInternalServerError,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			serverLog.Reset()
 			errorLog.Reset()
 			baseURL, requests := newChannelTestUpstream(t, tc.status, "application/json", tc.reply)
 			channel := &model.Channel{Type: tc.channelType, Key: "sk-golden", Name: "golden", Status: common.ChannelStatusEnabled,
-				Group: "default", Models: tc.model, BaseURL: common.GetPointer(baseURL)}
+				Group: "default", Models: tc.model, BaseURL: common.GetPointer(baseURL), ChannelInfo: tc.channelInfo}
+			if tc.channelInfo.IsMultiKey {
+				channel.Key = "sk-golden-first\nsk-golden-second"
+			}
 			require.NoError(t, db.Create(channel).Error)
 			var logsBefore int64
 			require.NoError(t, db.Model(&model.Log{}).Count(&logsBefore).Error)
+			userID := tc.userID
+			if userID == 0 {
+				userID = user.Id
+			}
 
-			result := testChannel(context.Background(), channel, user.Id, tc.model, "", false)
+			result := testChannel(context.Background(), channel, userID, tc.model, "", false)
 
 			require.ErrorContains(t, result.localErr, tc.wantErr)
 			assert.Equal(t, tc.wantContext, result.context != nil, "reached the channel")
@@ -1137,6 +1164,9 @@ func TestTestChannelFailures(t *testing.T) {
 				require.NotNil(t, result.newAPIError)
 				assert.Equal(t, tc.wantCode, result.newAPIError.GetErrorCode())
 				assert.Equal(t, tc.wantStatus, result.newAPIError.StatusCode)
+			}
+			if tc.channelInfo.IsMultiKey {
+				assert.Same(t, result.newAPIError, result.localErr, "the selection error is both results")
 			}
 			var logsAfter int64
 			require.NoError(t, db.Model(&model.Log{}).Count(&logsAfter).Error)
