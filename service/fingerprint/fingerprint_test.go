@@ -58,6 +58,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
@@ -7039,4 +7040,196 @@ func TestAuditAccountProvisioning(t *testing.T) {
 	assert.NotContains(t, text, "sk-")
 	assert.NotContains(t, text, marker)
 	assert.NotContains(t, text, user.Password)
+}
+
+// TestRootNotices covers the one root notice path: every kind renders in
+// the three backend languages with its own params and is sent as its own
+// notice type; a notice is sent at most once per kind, subject and interval
+// (a week for baseline_stale); it is marked only after a send reached a
+// root user, so a dropped one goes out at the next occasion; and a notice
+// whose subject or params break the notice table is refused before anything
+// is sent or stored.
+func TestRootNotices(t *testing.T) {
+	useTestDatabase(t)
+	require.NoError(t, i18n.Init())
+	previousDeps := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previousDeps) })
+
+	type delivered struct {
+		notifyType       string
+		subject, content map[string]string
+	}
+	var sent []delivered
+	count := 1
+	start := time.Unix(1_800_000_000, 0)
+	now := start
+	languages := []string{i18n.LangEn, i18n.LangZhCN, i18n.LangZhTW}
+	Configure(Deps{
+		Now: func() time.Time { return now },
+		NotifyRoot: func(notifyType string, render func(lang string) (string, string)) int {
+			d := delivered{notifyType: notifyType, subject: map[string]string{}, content: map[string]string{}}
+			for _, lang := range languages {
+				d.subject[lang], d.content[lang] = render(lang)
+			}
+			sent = append(sent, d)
+			return count
+		},
+	})
+	notices := func() []model.FpAdminNotice {
+		var rows []model.FpAdminNotice
+		require.NoError(t, model.DB.Order("id").Find(&rows).Error)
+		return rows
+	}
+
+	const modelKey = "vendor/model-a"
+	kinds := []struct {
+		kind, subject string
+		params        map[string]any
+	}{
+		{NoticeLogSelfCheckFailed, "log", map[string]any{"Size": 1201}},
+		{NoticeLogKeyProblem, "log", map[string]any{"Problem": "mismatch"}},
+		{NoticeAnchorOverdue, "log", map[string]any{"Hours": 37}},
+		{NoticeOTSCalendarsShort, "checkpoint:1201", map[string]any{"Size": 1201, "Accepted": 2}},
+		{NoticeOTSUnconfirmed, "anchor:42", map[string]any{"Id": 42, "Size": 1201}},
+		{NoticeRekorFailed, "anchor:43", map[string]any{"Id": 43, "Size": 1201, "Class": "http_400"}},
+		{NoticeAnchorKeyMissing, "log", nil},
+		{NoticeAuditAccountUnfunded, "account:5", map[string]any{"Id": 5}},
+		{NoticeAuditAccountLowBalance, "account:5", map[string]any{"Id": 5, "Quota": 12345}},
+		{NoticeAuditAccountUnauthorized, "account:5", map[string]any{"Id": 5}},
+		{NoticeAuditAccountTampered, "account:5", map[string]any{"Id": 5, "Field": "token_key"}},
+		{NoticeE2ENetworkRefused, "origin:api.example.com", map[string]any{"Host": "api.example.com"}},
+		{NoticeE2EOriginRedirect, "origin:api.example.com", map[string]any{"Host": "api.example.com"}},
+		{NoticeAuditAccountKeyUnreadable, "account:5", map[string]any{"Id": 5}},
+		{NoticeModelUnavailable, "model:" + modelKey, map[string]any{"Model": modelKey, "Group": "default"}},
+		{NoticePassiveAlarm, modelKey + "/latency_shift:tps_ns", map[string]any{"Model": modelKey, "Detector": "latency_shift:tps_ns", "Action": "confirm_enqueued"}},
+		{NoticeBaselineStale, "baseline:3", map[string]any{"Id": 3, "Model": modelKey, "Source": "official", "Reason": "drift_reject"}},
+		{NoticeBaselineAging, "baseline:4", map[string]any{"Id": 4, "Model": modelKey, "Days": 10}},
+		{NoticeDriftFailed, "baseline:5", map[string]any{"Id": 5, "Model": modelKey, "Run": 77, "Class": "timeout"}},
+		{NoticeBankLow, "bank:kbf:" + modelKey, map[string]any{"Model": modelKey, "Layer": "kbf", "Eligible": 1, "Days": 3}},
+		{NoticeConfirmUnresolved, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 78, "Attempts": 3}},
+		{NoticeIncidentOpened, "incident:9", map[string]any{"Id": 9, "Model": modelKey, "Path": "e2e"}},
+		{NoticeL1Flag, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 79, "Outcome": "l1_mismatch"}},
+		{NoticeL0Flag, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 79, "Outcome": "l0_failed"}},
+		{NoticeChannelReject, "channel:7:" + modelKey, map[string]any{"Model": modelKey, "Channel": 7, "Run": 80}},
+		{NoticeBudgetFrequencyLowered, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Skipped": 2}},
+		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Tokens": int64(5000)}},
+		{NoticeMethodIncompatible, "model:" + modelKey, map[string]any{"Model": modelKey, "Version": "v3", "Baseline": 3}},
+		{NoticeLineupReviewPending, "lineup", map[string]any{"Count": 2}},
+		{NoticeAuditStopped, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 81, "Reason": "account_forbidden"}},
+		{NoticeAccountMissing, "group:vip", map[string]any{"Group": "vip", "Model": modelKey}},
+		{NoticeReferenceGroupLeak, "reference:11", map[string]any{"Reference": 11, "Run": 82}},
+		{NoticeReferenceGroupLeak, "group:vip", map[string]any{"Group": "vip", "Run": 83}},
+	}
+	rendered := map[string]delivered{}
+	for _, c := range kinds {
+		ok, err := NotifyRoot(c.kind, c.subject, c.params)
+		require.NoError(t, err, c.kind)
+		require.True(t, ok, c.kind)
+		got := sent[len(sent)-1]
+		rendered[c.kind] = got
+		assert.Equal(t, "fingerprint_"+c.kind, got.notifyType)
+		for _, lang := range languages {
+			for _, text := range []string{got.subject[lang], got.content[lang]} {
+				assert.NotEmpty(t, text, "%s %s", c.kind, lang)
+				assert.NotContains(t, text, "fingerprint.", "%s %s: the key was not found", c.kind, lang)
+				assert.NotContains(t, text, "{{", "%s %s", c.kind, lang)
+				assert.NotContains(t, text, "<no value>", "%s %s: the text uses a param the kind does not carry", c.kind, lang)
+			}
+			for _, value := range c.params {
+				assert.Contains(t, got.content[lang], fmt.Sprint(value), "%s %s", c.kind, lang)
+			}
+		}
+		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
+		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
+	}
+	assert.Len(t, rendered, 32)
+	for kind := range noticeKinds {
+		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
+	}
+	assert.True(t, strings.HasSuffix(rendered[NoticeBaselineStale].content[i18n.LangEn], "Review the re-registration estimate under Model fingerprint → References; nothing is spent until you confirm it."))
+	assert.Equal(t, "Model fingerprint audit: channel 7 rejected for model vendor/model-a", rendered[NoticeChannelReject].subject[i18n.LangEn])
+	assert.Equal(t, "模型指纹审计：渠道 7 上的模型 vendor/model-a 被判定为拒绝", rendered[NoticeChannelReject].subject[i18n.LangZhCN])
+	require.Len(t, notices(), len(kinds), "kinds sharing a subject do not mute each other")
+	var reject model.FpAdminNotice
+	require.NoError(t, model.DB.Where("kind = ? AND subject = ?", NoticeChannelReject, "channel:7:"+modelKey).First(&reject).Error)
+	assert.Equal(t, start.Unix(), reject.LastSentAt)
+	assert.Equal(t, int64(1), reject.SentCount)
+	assert.Equal(t, `{"Channel":7,"Model":"vendor/model-a","Run":80}`, reject.LastDetail, "the row keeps the params, never the text")
+
+	// Dedupe per kind and subject, after a send only.
+	longPassive := strings.Repeat("m", 128) + "/" + strings.Repeat("d", 32)
+	steps := []struct {
+		name          string
+		after         int64
+		kind, subject string
+		count         int
+		wantSent      bool
+		wantCall      bool
+	}{
+		{"first REJECT of a channel and model", 0, NoticeChannelReject, "channel:8:model-b", 1, true, true},
+		{"same channel and model within 24 hours", 23 * 3600, NoticeChannelReject, "channel:8:model-b", 1, false, false},
+		{"another model on the same channel", 23 * 3600, NoticeChannelReject, "channel:8:model-c", 1, true, true},
+		{"same channel and model after 24 hours", 24 * 3600, NoticeChannelReject, "channel:8:model-b", 1, true, true},
+		{"a send that reached no root user", 0, NoticeAuditStopped, "model:model-d", 0, false, true},
+		{"is sent at the next occasion", 60, NoticeAuditStopped, "model:model-d", 1, true, true},
+		{"stale baseline", 0, NoticeBaselineStale, "baseline:30", 1, true, true},
+		{"stale baseline a day later", 24 * 3600, NoticeBaselineStale, "baseline:30", 1, false, false},
+		{"stale baseline just before a week", 7*24*3600 - 1, NoticeBaselineStale, "baseline:30", 1, false, false},
+		{"stale baseline after a week", 7 * 24 * 3600, NoticeBaselineStale, "baseline:30", 1, true, true},
+		{"subject longer than the column", 0, NoticePassiveAlarm, longPassive, 1, true, true},
+		{"the same long subject within 24 hours", 3600, NoticePassiveAlarm, longPassive, 1, false, false},
+	}
+	for _, s := range steps {
+		now = start.Add(time.Duration(s.after) * time.Second)
+		count = s.count
+		calls := len(sent)
+		ok, err := NotifyRoot(s.kind, s.subject, nil)
+		require.NoError(t, err, s.name)
+		assert.Equal(t, s.wantSent, ok, s.name)
+		assert.Equal(t, s.wantCall, len(sent) > calls, s.name)
+	}
+	count = 1
+	rows := notices()[len(kinds):]
+	require.Len(t, rows, 5)
+	assert.Equal(t, [5]int64{2, 1, 1, 2, 1}, [5]int64{rows[0].SentCount, rows[1].SentCount, rows[2].SentCount, rows[3].SentCount, rows[4].SentCount})
+	assert.Equal(t, "model:model-d", rows[2].Subject)
+	assert.Equal(t, start.Unix()+60, rows[2].LastSentAt, "marked when the retry went out")
+	assert.Equal(t, start.Unix()+7*24*3600, rows[3].LastSentAt)
+	assert.True(t, strings.HasPrefix(rows[4].Subject, "sha256:"))
+
+	// Refused before anything is sent or stored: no subject or param
+	// outside the notice table reaches a root user.
+	refusals := []struct {
+		name, kind, subject string
+		params              map[string]any
+	}{
+		{"unknown kind", "fingerprint_alert", "log", nil},
+		{"channel subject without the model", NoticeChannelReject, "channel:7", map[string]any{"Channel": 7}},
+		{"subject of another kind", NoticeAnchorOverdue, "model:model-e", nil},
+		{"id that is not a number", NoticeOTSUnconfirmed, "anchor:x", nil},
+		{"empty subject", NoticeLineupReviewPending, "", nil},
+		{"subject with a line break", NoticeAuditStopped, "model:a\nb", nil},
+		{"param the kind does not carry", NoticeAuditStopped, "model:model-e", map[string]any{"Model": "model-e", "Body": "x"}},
+		{"token as a param", NoticeAuditAccountUnauthorized, "account:5", map[string]any{"Id": 5, "Token": "sk-secret"}},
+		{"upstream body as a code", NoticeAuditStopped, "model:model-e", map[string]any{"Reason": strings.Repeat("upstream body ", 20)}},
+		{"multi-line text", NoticeRekorFailed, "anchor:44", map[string]any{"Class": "line\nline"}},
+		{"error value", NoticeAuditStopped, "model:model-e", map[string]any{"Reason": errors.New("upstream answer")}},
+		{"fraction", NoticeBaselineAging, "baseline:4", map[string]any{"Days": 1.5}},
+	}
+	stored := len(notices())
+	for _, r := range refusals {
+		calls := len(sent)
+		ok, err := NotifyRoot(r.kind, r.subject, r.params)
+		require.Error(t, err, r.name)
+		assert.False(t, ok, r.name)
+		assert.Equal(t, calls, len(sent), r.name)
+		assert.Len(t, notices(), stored, r.name)
+	}
+
+	// Without a configured sender nothing is sent or marked.
+	Configure(Deps{Now: func() time.Time { return now }})
+	ok, err := NotifyRoot(NoticeLineupReviewPending, "lineup", map[string]any{"Count": 3})
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Len(t, notices(), stored)
 }
