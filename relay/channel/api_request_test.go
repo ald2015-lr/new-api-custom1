@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	appconstant "github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -101,6 +103,51 @@ func TestRelayRequestsFollowClientCancellation(t *testing.T) {
 			case <-upstreamClosed:
 			case <-time.After(3 * time.Second):
 				t.Fatal("the upstream request stayed open after the client left")
+			}
+		})
+	}
+}
+
+// While the passive usage observation is on, every attempt records the
+// request-id class of its own upstream response, so a retry replaces the
+// class of the attempt before it; while it is off nothing is recorded.
+func TestDoApiRequestRecordsUpstreamRequestIDClassPerAttempt(t *testing.T) {
+	service.InitHttpClient()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if r.URL.Path == "/first" {
+			w.Header().Set("Request-Id", "req_011CVsbJPyQ8Gk2tRd5eXuMwZ")
+		} else {
+			w.Header().Set("X-Request-Id", "3f2c8a1e-9b7d-4c6e-a5f4-0123456789ab")
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(upstream.Close)
+	previous := relaycommon.UsageObservationEnabled()
+	t.Cleanup(func() { relaycommon.SetUsageObservationEnabled(previous) })
+
+	for _, tc := range []struct {
+		enabled bool
+		want    []string
+	}{
+		{enabled: true, want: []string{"request-id:req_:b62:29", "x-request-id:uuid"}},
+		{enabled: false},
+	} {
+		t.Run(fmt.Sprintf("enabled=%t", tc.enabled), func(t *testing.T) {
+			relaycommon.SetUsageObservationEnabled(tc.enabled)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+			for attempt, path := range []string{"/first", "/second"} {
+				resp, err := DoApiRequest(&fixedURLAdaptor{url: upstream.URL + path}, c, info, strings.NewReader(`{"model":"m"}`))
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				class, recorded := c.Get(string(appconstant.ContextKeyUpstreamRequestIDClass))
+				if !tc.enabled {
+					assert.False(t, recorded)
+					continue
+				}
+				assert.Equal(t, tc.want[attempt], class)
 			}
 		})
 	}

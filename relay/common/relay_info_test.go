@@ -3,7 +3,10 @@ package common
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -393,6 +396,50 @@ func TestInitChannelMetaResetsPerAttemptStreamStateAndPreservesRequestState(t *t
 	}, info)
 	require.NotEmpty(t, responses)
 	assert.Equal(t, "message_start", responses[0].Type)
+}
+
+// The request-id class keeps the format of an upstream request id, never its
+// value: header, letter prefix, character set and length (rid-class-v1).
+func TestUpstreamRequestIDClass(t *testing.T) {
+	headers := []string{"request-id", "x-request-id", "x-oneapi-request-id", "apim-request-id", "x-amzn-requestid", "x-ms-request-id"}
+	for index, name := range headers {
+		t.Run("priority "+name, func(t *testing.T) {
+			h := http.Header{}
+			for _, lower := range headers[index:] {
+				h.Set(lower, "id-"+lower)
+			}
+			assert.Equal(t, name+":id-:b64u:"+fmt.Sprint(len("id-"+name)), UpstreamRequestIDClass(h))
+		})
+	}
+	for _, tc := range []struct {
+		name, header, value, want string
+	}{
+		{name: "uuid", header: "X-Request-Id", value: "3f2c8a1e-9b7d-4c6e-a5f4-0123456789ab", want: "x-request-id:uuid"},
+		{name: "upper case uuid", header: "Apim-Request-Id", value: "3F2C8A1E-9B7D-4C6E-A5F4-0123456789AB", want: "apim-request-id:uuid"},
+		{name: "req_ base62", header: "Request-Id", value: "req_011CVsbJPyQ8Gk2tRd5eXuMwZ", want: "request-id:req_:b62:29"},
+		{name: "upper case prefix is lowered", header: "Request-Id", value: "REQ_ABC123", want: "request-id:req_:hex:10"},
+		{name: "hex", header: "X-Request-Id", value: "a1b2c3d4e5f6", want: "x-request-id::hex:12"},
+		{name: "decimal", header: "X-Request-Id", value: "1234567890", want: "x-request-id::dec:10"},
+		{name: "base64url rest", header: "X-Request-Id", value: "chatcmpl-Ab_cD-9", want: "x-request-id:chatcmpl-:b64u:16"},
+		{name: "longer than 64 bytes", header: "X-Request-Id", value: strings.Repeat("z", 70), want: "x-request-id::b62:65+"},
+		{name: "exactly 64 bytes", header: "X-Request-Id", value: strings.Repeat("7", 64), want: "x-request-id::dec:64"},
+		{name: "twelve letter prefix", header: "X-Request-Id", value: "abcdefghijkl_123", want: "x-request-id:abcdefghijkl_:dec:16"},
+		{name: "prefix longer than 12 letters", header: "X-Request-Id", value: "abcdefghijklm_123", want: "x-request-id::b64u:17"},
+		{name: "mixed charset", header: "X-Request-Id", value: "req-abc.def/ghi", want: "x-request-id:req-:other:15"},
+		{name: "non-ascii", header: "X-Request-Id", value: "请求-1", want: "x-request-id::other:8"},
+		{name: "blank header is absent", header: "X-Request-Id", value: "  ", want: "none"},
+		{name: "no id header", header: "X-Other-Id", value: "req_123", want: "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			h.Set(tc.header, tc.value)
+			class := UpstreamRequestIDClass(h)
+			assert.Equal(t, tc.want, class)
+			if len(tc.value) > 8 {
+				assert.NotContains(t, class, tc.value)
+			}
+		})
+	}
 }
 
 func ptr[T any](value T) *T {
