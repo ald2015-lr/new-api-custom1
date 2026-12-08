@@ -1185,11 +1185,12 @@ func TestTestChannelFailures(t *testing.T) {
 }
 
 // TestChannelProbeExecutor sends fingerprint probes through a channel right
-// after a channel test on the same fake upstream. The probe's consume log row
-// is the test's plus other.fingerprint_probe, its answer is parsed as every
-// executor parses one, it writes none of the channel test's log lines and
-// leaves the channel as it was, and neither the channel's key nor the probe's
-// or answer's text reaches the logs (nor the key the answer).
+// after a channel test on the same fake upstream. The upstream receives the
+// probe's own request, the probe's consume log row is the test's plus
+// other.fingerprint_probe, its answer is parsed as every executor parses one,
+// it writes none of the channel test's log lines and leaves the channel as it
+// was, and neither the channel's key nor the probe's or answer's text reaches
+// the logs (nor the key the answer). A failed probe records no consume log.
 func TestChannelProbeExecutor(t *testing.T) {
 	db, user, serverLog, errorLog := setupChannelTestGolden(t)
 	// A probe runs as the first root user.
@@ -1199,8 +1200,9 @@ func TestChannelProbeExecutor(t *testing.T) {
 	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = originalAutoDisable })
 
 	const (
-		key    = "sk-probe-golden-key"
-		marker = "probe-marker-5b1e"
+		key      = "sk-probe-golden-key"
+		marker   = "probe-marker-5b1e"
+		question = "probe-question-3f7a"
 
 		chatReply      = `{"id":"chatcmpl-golden","object":"chat.completion","created":1,"model":"golden-chat","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
 		chatChunks     = "data: {\"id\":\"chatcmpl-golden\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"golden-chat\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n" + "data: {\"id\":\"chatcmpl-golden\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"golden-chat\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
@@ -1223,22 +1225,32 @@ func TestChannelProbeExecutor(t *testing.T) {
 		"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":" + responsesReply + "}\n\n"
 
 	// The fake upstream answers every request with the current reply and
-	// headers that are kept (one echoing the key) and one that is not.
+	// headers that are kept (one echoing the key) and one that is not, and
+	// keeps the path and body of the last request. A reply with
+	// declaredLength announces more bytes than it sends, then the connection
+	// closes.
 	type upstreamReply struct {
-		status      int
-		contentType string
-		body        string
+		status         int
+		contentType    string
+		body           string
+		declaredLength int
 	}
 	var reply atomic.Pointer[upstreamReply]
 	var requests atomic.Int32
+	var lastRequest atomic.Pointer[string]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		_, _ = io.Copy(io.Discard, r.Body)
+		body, _ := io.ReadAll(r.Body)
+		received := r.URL.Path + " " + string(body)
+		lastRequest.Store(&received)
 		current := reply.Load()
 		w.Header().Set("Content-Type", current.contentType)
 		w.Header().Set("X-Request-Id", "req-golden")
 		w.Header().Set("Via", "1.1 "+key)
 		w.Header().Set("X-Upstream-Account", "acct-golden")
+		if current.declaredLength > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(current.declaredLength))
+		}
 		w.WriteHeader(current.status)
 		_, _ = w.Write([]byte(current.body))
 	}))
@@ -1251,9 +1263,16 @@ func TestChannelProbeExecutor(t *testing.T) {
 		require.NoError(t, db.Create(channel).Error)
 		return channel
 	}
+	// A channel test sends "hi" with 16 max tokens; a probe sends text with 17.
 	probeRequest := func(protocol fingerprint.Protocol, modelName, text string, stream bool) fingerprint.ProbeRequest {
-		return fingerprint.ProbeRequest{Protocol: protocol, Model: modelName, MaxTokens: 16, Stream: stream,
+		return fingerprint.ProbeRequest{Protocol: protocol, Model: modelName, MaxTokens: 17, Stream: stream,
 			Messages: []fingerprint.ProbeMessage{{Role: fingerprint.RoleUser, Content: text}}}
+	}
+	countLogs := func(t *testing.T) int64 {
+		t.Helper()
+		var count int64
+		require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+		return count
 	}
 	// lastLog is the newest consume log row without its identity and timings,
 	// and its other field.
@@ -1281,6 +1300,14 @@ func TestChannelProbeExecutor(t *testing.T) {
 	// new-api's Gemini answer states the cached and thinking tokens.
 	reportedGemini := fingerprint.ProbeUsage{Input: &seven, Output: &three, Cached: &zero, Reasoning: &zero}
 	keptHeaders := map[string]string{"via": "1.1 ***", "x-request-id": "req-golden"}
+	// What the upstream receives from a probe besides its text: the model and
+	// the probe's max tokens in the protocol's field.
+	sentByProtocol := map[fingerprint.Protocol][]string{
+		fingerprint.ProtocolOpenAIChat:      {"/v1/chat/completions ", `"model":"golden-chat"`, `"max_completion_tokens":17`},
+		fingerprint.ProtocolOpenAIResponses: {"/v1/responses ", `"model":"golden-responses"`, `"max_output_tokens":17`},
+		fingerprint.ProtocolAnthropic:       {"/v1/messages ", `"model":"golden-messages"`, `"max_tokens":17`},
+		fingerprint.ProtocolGemini:          {"/v1beta/models/golden-gemini:", `"maxOutputTokens":17`},
+	}
 
 	for _, tc := range []struct {
 		name        string
@@ -1341,10 +1368,14 @@ func TestChannelProbeExecutor(t *testing.T) {
 
 			executor, err := newChannelProbeExecutor(channel.Id)
 			require.NoError(t, err)
-			out, err := executor.Do(context.Background(), probeRequest(tc.protocol, tc.model, "hi", tc.stream))
+			out, err := executor.Do(context.Background(), probeRequest(tc.protocol, tc.model, question, tc.stream))
 
 			require.NoError(t, err)
 			assert.Equal(t, before+1, requests.Load(), "one upstream request")
+			sent := *lastRequest.Load()
+			for _, want := range append(sentByProtocol[tc.protocol], question) {
+				assert.Contains(t, sent, want, "the probe's own request")
+			}
 			assert.Equal(t, http.StatusOK, out.Status)
 			assert.True(t, out.RequestSent)
 			assert.Nil(t, out.Error)
@@ -1375,6 +1406,7 @@ func TestChannelProbeExecutor(t *testing.T) {
 			logged := serverLog.String() + errorLog.String()
 			assert.NotContains(t, logged, "testing channel")
 			assert.NotContains(t, logged, marker)
+			assert.NotContains(t, logged, question)
 			assert.NotContains(t, logged, key)
 			assert.Empty(t, errorLog.String())
 		})
@@ -1414,6 +1446,63 @@ func TestChannelProbeExecutor(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
 		assert.Zero(t, stored.ResponseTime)
+	})
+
+	t.Run("failed answers record nothing", func(t *testing.T) {
+		// A probe whose answer is unusable returns an error, still reports
+		// that the request was sent, and records no consume log, as a channel
+		// test records none.
+		// Without a type, new-api's relay passes the error member on as an
+		// answer; the channel test's check rejects it.
+		upstreamError := `{"error":{"message":"` + key + ` ` + marker + `"}}`
+		for _, tc := range []struct {
+			name          string
+			reply         upstreamReply
+			stream        bool
+			wantErr       error // matched with errors.Is; nil: any error
+			wantStatus    int
+			wantTruncated bool
+		}{
+			{name: "error member in a 200 answer", reply: upstreamReply{status: http.StatusOK, contentType: "application/json", body: upstreamError},
+				wantErr: fingerprint.ErrIncompleteResponse, wantStatus: http.StatusOK},
+			{name: "local failure after the request was written", reply: upstreamReply{status: http.StatusOK, contentType: "application/json", body: "not json"}},
+			{name: "upstream error over the size limit", reply: upstreamReply{status: http.StatusBadGateway, contentType: "application/json",
+				body: `{"error":{"message":"` + strings.Repeat("x", fingerprint.MaxResponseBody) + `"}}`},
+				wantErr: fingerprint.ErrResponseTooLarge, wantStatus: http.StatusBadGateway, wantTruncated: true},
+			{name: "upstream error cut short", reply: upstreamReply{status: http.StatusBadGateway, contentType: "application/json",
+				body: upstreamError[:len(upstreamError)/2], declaredLength: len(upstreamError)},
+				wantErr: io.ErrUnexpectedEOF, wantStatus: http.StatusBadGateway},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reply.Store(&tc.reply)
+				channel := newChannel(t, constant.ChannelTypeOpenAI, "golden-chat")
+				logsBefore := countLogs(t)
+				serverLog.Reset()
+				errorLog.Reset()
+
+				executor, err := newChannelProbeExecutor(channel.Id)
+				require.NoError(t, err)
+				out, err := executor.Do(context.Background(), probeRequest(fingerprint.ProtocolOpenAIChat, "golden-chat", question, tc.stream))
+
+				require.Error(t, err)
+				if tc.wantErr != nil {
+					assert.ErrorIs(t, err, tc.wantErr)
+				}
+				assert.NotContains(t, err.Error(), key)
+				assert.Equal(t, tc.wantStatus, out.Status)
+				assert.True(t, out.RequestSent)
+				assert.Equal(t, tc.wantTruncated, out.Truncated)
+				if out.Error != nil {
+					assert.NotContains(t, out.Error.Message, key)
+				}
+				assert.NotContains(t, string(out.Body), key)
+				assert.Equal(t, logsBefore, countLogs(t), "no consume log")
+				logged := serverLog.String() + errorLog.String()
+				assert.NotContains(t, logged, key)
+				assert.NotContains(t, logged, marker)
+				assert.NotContains(t, logged, question)
+			})
+		}
 	})
 
 	t.Run("panic in the relay", func(t *testing.T) {

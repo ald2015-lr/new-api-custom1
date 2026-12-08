@@ -362,8 +362,10 @@ type channelExchange struct {
 	status int
 	header http.Header
 	// errorBody is a probe's non-200 upstream body, at most
-	// fingerprint.MaxResponseBody+1 bytes.
-	errorBody []byte
+	// fingerprint.MaxResponseBody+1 bytes; errorBodyErr is the error that
+	// ended reading it early, if any.
+	errorBody    []byte
+	errorBodyErr error
 	// respondedAt is when DoResponse returned.
 	respondedAt time.Time
 }
@@ -627,8 +629,8 @@ func exchangeWithChannel(c *gin.Context, channel *model.Channel, relayFormat typ
 			if probe {
 				// A probe gets the error body whole (bounded); the error text
 				// and log line below would echo it, and it can echo probe
-				// text. A read error leaves the part read.
-				ex.errorBody, _ = io.ReadAll(io.LimitReader(httpResp.Body, fingerprint.MaxResponseBody+1))
+				// text. A read error keeps the part read.
+				ex.errorBody, ex.errorBodyErr = io.ReadAll(io.LimitReader(httpResp.Body, fingerprint.MaxResponseBody+1))
 				service.CloseResponseBodyGracefully(httpResp)
 				httpResp.Body = http.NoBody
 			}

@@ -71,7 +71,7 @@ func newChannelProbeExecutor(channelID int) (fingerprint.ProbeExecutor, error) {
 
 // Do sends req through the channel; see fingerprint.ProbeExecutor for the
 // error contract. An upstream non-2xx answer comes back parsed with a nil
-// error. The per-request timeout comes from ctx, or is
+// error, as long as its body was read whole. The per-request timeout comes from ctx, or is
 // fingerprint.DefaultProbeTimeout when ctx has no deadline. Every key of the
 // channel is removed from what it returns.
 func (e *channelProbeExecutor) Do(ctx context.Context, req fingerprint.ProbeRequest) (out fingerprint.ProbeResponse, err error) {
@@ -163,14 +163,18 @@ func (e *channelProbeExecutor) Do(ctx context.Context, req fingerprint.ProbeRequ
 	ex, exchanged := e.exchange(c, channel, relayFormat, request, string(req.Protocol), true)
 	if ex.status != 0 && ex.status != http.StatusOK {
 		// The upstream's answer, parsed as every executor parses an error
-		// envelope: not a Go error.
-		out, _ = fingerprint.ReadResponse(bytes.NewReader(ex.errorBody), fingerprint.ResponseMeta{
+		// envelope: not a Go error, unless the body exceeded the limit
+		// (ErrResponseTooLarge) or could not be read whole.
+		out, err = fingerprint.ReadResponse(bytes.NewReader(ex.errorBody), fingerprint.ResponseMeta{
 			Protocol: req.Protocol,
 			Status:   ex.status,
 			Header:   ex.header,
 			Start:    ex.info.StartTime,
 		})
-		return out, nil
+		if ex.errorBodyErr != nil {
+			err = fmt.Errorf("fingerprint: read response: %w", ex.errorBodyErr)
+		}
+		return out, err
 	}
 	if exchanged.localErr != nil {
 		return fingerprint.ProbeResponse{RequestSent: wrote.Load()}, exchanged.localErr
@@ -195,9 +199,13 @@ func (e *channelProbeExecutor) Do(ctx context.Context, req fingerprint.ProbeRequ
 	out.Latency = ex.respondedAt.Sub(ex.info.StartTime)
 	fingerprint.NormalizeRelayedUsage(&out, req.Stream)
 
-	// Recorded like a channel test. A reply without usage logs the prompt
+	// Recorded where a channel test records: only for an answer that passes
+	// the channel test's check, so an error payload or an empty stream in a
+	// 200 answer records nothing. A reply without usage logs the prompt
 	// estimate even when not streamed: the upstream may have billed it.
-	usage, _ := coerceTestUsage(ex.usage, true, ex.info.GetEstimatePromptTokens())
-	recordChannelTestLog(c, channel, userID, ex, usage, started, true)
+	if validateTestResponseBody(w.Body.Bytes(), req.Stream) == nil {
+		usage, _ := coerceTestUsage(ex.usage, true, ex.info.GetEstimatePromptTokens())
+		recordChannelTestLog(c, channel, userID, ex, usage, started, true)
+	}
 	return out, err
 }
