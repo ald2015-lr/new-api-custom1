@@ -956,5 +956,6 @@
   "¥%.6f quota": "¥%.6f 额度",
   "＄%.6f quota": "＄%.6f 额度",
   "plugin scheduled failed: plugin=%s channel_id=%d key_index=%d category=%s": "插件定时任务失败：plugin=%s channel_id=%d key_index=%d category=%s",
-  "fingerprint passive observer recovered from a panic (%s)": "指纹被动观察者发生 panic，已恢复（%s）"
+  "fingerprint passive observer recovered from a panic (%s)": "指纹被动观察者发生 panic，已恢复（%s）",
+  "fingerprint audit account %d was rotated to account %d, but its old token %d could not be revoked": "指纹审计账号 %d 已轮换为账号 %d，但其旧令牌 %d 未能吊销"
 }

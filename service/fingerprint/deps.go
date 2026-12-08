@@ -55,6 +55,29 @@ type Deps struct {
 	// NewExecutor builds the executor of a reference; nil means
 	// NewReferenceExecutor with HTTPClient.
 	NewExecutor func(ref *model.FpReference) (ProbeExecutor, error)
+	// NewChannelExecutor builds the executor of the channel diagnosis path,
+	// which sends probes through one channel's relay adaptor; nil means a
+	// builder that refuses with "Channel probing is not configured".
+	NewChannelExecutor func(channelID int) (ProbeExecutor, error)
+	// NewE2EClient builds the origin-locked HTTP client of one end-to-end
+	// run; nil means end-to-end audits are not configured. Production code
+	// never builds an end-to-end client any other way.
+	NewE2EClient func(target E2ETarget) (*http.Client, error)
+	// E2ELabOrigin is FINGERPRINT_E2E_LAB_ORIGIN as read at startup, ""
+	// outside a lab. When set, every end-to-end run goes there with the lab
+	// network policy and ignores the public base URL setting.
+	E2ELabOrigin string
+	// AuditGroupCheck validates the user group and token group of an audit
+	// account: an existing group that can neither be nor use the reference
+	// group. It runs when an account is provisioned and at every executor
+	// build; together with CheckReferenceChannelGroups it keeps audit
+	// traffic off reference channels. nil refuses every audit account.
+	AuditGroupCheck func(userGroup, tokenGroup string) error
+	// NotifyRoot sends a notice of type notifyType to root users only and
+	// returns how many notices were sent. Only the package's notice path
+	// calls it, and it marks a notice as delivered only when the count is
+	// above zero.
+	NotifyRoot func(notifyType string, render func(lang string) (subject, content string)) int
 }
 
 var configuredDeps atomic.Pointer[Deps]
@@ -67,8 +90,9 @@ func Configure(d Deps) {
 }
 
 // CurrentDeps returns the configured dependencies with the defaults filled
-// in: Now is never nil and NewExecutor builds a DirectExecutor through
-// HTTPClient unless Configure installed another builder.
+// in: Now is never nil, NewExecutor builds a DirectExecutor through
+// HTTPClient unless Configure installed another builder, and
+// NewChannelExecutor refuses when none was installed.
 func CurrentDeps() Deps {
 	var d Deps
 	if p := configuredDeps.Load(); p != nil {
@@ -81,6 +105,11 @@ func CurrentDeps() Deps {
 		client := d.HTTPClient
 		d.NewExecutor = func(ref *model.FpReference) (ProbeExecutor, error) {
 			return NewReferenceExecutor(ref, client)
+		}
+	}
+	if d.NewChannelExecutor == nil {
+		d.NewChannelExecutor = func(int) (ProbeExecutor, error) {
+			return nil, common.NewMessage("Channel probing is not configured")
 		}
 	}
 	return d

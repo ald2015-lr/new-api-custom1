@@ -356,19 +356,10 @@ func tokenCostUSD(ref *model.FpReference, input, output int64) float64 {
 	return (float64(input)*ref.PriceInputPerM + float64(output)*ref.PriceOutputPerM) / 1e6
 }
 
-// worstCaseUSD bounds the cost of req before it is sent: one input token per
-// two bytes of text plus overheads (no script needs more), and the whole
-// output limit.
+// worstCaseUSD bounds the cost of req before it is sent (worstCaseTokens).
 func worstCaseUSD(ref *model.FpReference, req ProbeRequest) float64 {
-	size := len(req.RawHistory)
-	for _, m := range req.Messages {
-		size += len(m.Content)
-	}
-	for _, tool := range req.Tools {
-		size += len(tool.Name) + len(tool.Description) + 512
-	}
-	input := int64(size/2 + 16*len(req.Messages) + 64)
-	return tokenCostUSD(ref, input, int64(max(req.MaxTokens, 0)))
+	input, output := worstCaseTokens(req)
+	return tokenCostUSD(ref, input, output)
 }
 
 // answerCost is what a sent request cost. The reference's prices are the
