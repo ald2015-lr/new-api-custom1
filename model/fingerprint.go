@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Tables of the model fingerprint audit. They live in the main database and
@@ -77,17 +80,32 @@ const (
 	FpBaselineStatusFailed     = "failed"
 )
 
-// Probe batch statuses, in lifecycle order.
+// Probe batch statuses, in lifecycle order. A discarded batch is a draft that
+// a baseline rebuild replaced: it is terminal, never committed and never
+// public, and its row is kept for the run that created it.
 const (
 	FpBatchStatusDraft     = "draft"
 	FpBatchStatusCommitted = "committed"
 	FpBatchStatusActive    = "active"
 	FpBatchStatusRetired   = "retired"
 	FpBatchStatusRevealed  = "revealed"
+	FpBatchStatusDiscarded = "discarded"
 )
 
 // FpRunKindBaseline is the kind of a baseline registration run.
 const FpRunKindBaseline = "baseline"
+
+// Run kinds of the audits and of the runs that prepare registration data.
+// e2e, confirm and channel runs audit a model; a drift run checks a baseline
+// against its reference; lineup_pool and framing runs only collect data.
+const (
+	FpRunKindE2E        = "e2e"
+	FpRunKindConfirm    = "confirm"
+	FpRunKindChannel    = "channel"
+	FpRunKindDrift      = "drift"
+	FpRunKindLineupPool = "lineup_pool"
+	FpRunKindFraming    = "framing"
+)
 
 // Run statuses.
 const (
@@ -97,6 +115,141 @@ const (
 	FpRunStatusFailed    = "failed"
 	FpRunStatusCancelled = "cancelled"
 )
+
+// fpRunFinishedStatuses are the statuses of a run that has ended.
+var fpRunFinishedStatuses = []string{FpRunStatusSucceeded, FpRunStatusFailed, FpRunStatusCancelled}
+
+// fpRunActiveStatuses are the statuses of a run that has not ended.
+var fpRunActiveStatuses = []string{FpRunStatusPending, FpRunStatusRunning}
+
+// fpLoggedRunKinds are the run kinds that get a transparency log entry once
+// they have sent a probe: audit entries for e2e, confirm and channel runs, a
+// drift entry for drift runs.
+var fpLoggedRunKinds = []string{FpRunKindE2E, FpRunKindConfirm, FpRunKindChannel, FpRunKindDrift}
+
+// Audit paths of FpRun.Path and FpModelStatus.Path. Drift and framing runs
+// call only the reference, on the reference path.
+const (
+	FpPathE2E       = "e2e"
+	FpPathChannel   = "channel"
+	FpPathReference = "reference"
+)
+
+// Network policies of an end-to-end run (FpRun.NetworkPolicy). A lab run
+// never reaches public state and never blocks a batch reveal.
+const (
+	FpNetworkPolicyPublic            = "public"
+	FpNetworkPolicyPrivateResolution = "private_resolution"
+	FpNetworkPolicyLab               = "lab"
+)
+
+// Trigger kinds of a run (FpRun.TriggerKind, public in the audit entry).
+const (
+	FpTriggerScheduled    = "scheduled"
+	FpTriggerManual       = "manual"
+	FpTriggerReject       = "reject"
+	FpTriggerConfirmRetry = "confirm_retry"
+	FpTriggerEAlarm       = "e_alarm"
+	FpTriggerPassive      = "passive"
+	FpTriggerL1Flag       = "l1_flag"
+	FpTriggerL0Flag       = "l0_flag"
+	FpTriggerPending      = "pending"
+	FpTriggerInconsistent = "inconsistent"
+	FpTriggerDaily        = "daily"
+	FpTriggerEval         = "eval"
+)
+
+// Benjamini–Hochberg states of a run (FpRun.BhState); empty until the
+// monitor step has run.
+const (
+	FpBHStateNone                 = "none"
+	FpBHStateHard                 = "hard"
+	FpBHStateProvisionalDiscovery = "provisional_discovery"
+	FpBHStateProvisionalDismissed = "provisional_dismissed"
+	FpBHStateDiscovery            = "discovery"
+	FpBHStateDismissed            = "dismissed"
+)
+
+// Statuses of one request of a run (FpRunRequest.Status).
+const (
+	FpRunRequestStatusPlanned  = "planned"
+	FpRunRequestStatusSent     = "sent"
+	FpRunRequestStatusAnswered = "answered"
+	FpRunRequestStatusFailed   = "failed"
+	FpRunRequestStatusSkipped  = "skipped"
+)
+
+// Roles of a request slot (FpRunRequest.SlotRole).
+const (
+	FpSlotRoleAudited   = "audited"
+	FpSlotRoleFiller    = "filler"
+	FpSlotRoleReference = "reference"
+)
+
+// Usage states of one request (FpRunRequest.UsageState): the upstream
+// reported usage, reported none, reported a relayed 0/0 that means "no data",
+// or the request got no answer.
+const (
+	FpUsageReported = "reported"
+	FpUsageMissing  = "missing"
+	FpUsageZeroed   = "zeroed"
+	FpUsageNone     = "none"
+)
+
+// Budget pools (FpBudgetDay.Pool) and the budget lines a run is charged to
+// (FpRun.BudgetLine and the keys of FpBudgetDay.LineTotals). The lines
+// effort_pin and long_context of the e2e pool are reserved for a later
+// version and not defined.
+const (
+	FpBudgetPoolE2E          = "e2e"
+	FpBudgetPoolReference    = "reference"
+	FpBudgetPoolRegistration = "registration"
+
+	FpBudgetLineE2E         = "e2e"
+	FpBudgetLineConfirm     = "confirm"
+	FpBudgetLineChannelDiag = "channel_diag"
+	FpBudgetLineDrift       = "drift"
+	FpBudgetLineLineupPool  = "lineup_pool"
+	FpBudgetLineFraming     = "framing"
+)
+
+// FpBaselineStaleReasonDriftReject is the stale reason of a baseline whose
+// drift check rejected it.
+const FpBaselineStaleReasonDriftReject = "drift_reject"
+
+// FpModelStatusReasonBaselineStale is the model status reason while the
+// audited baseline is stale (public text "证据不足：基准待更新").
+const FpModelStatusReasonBaselineStale = "baseline_stale"
+
+// Audit account statuses.
+const (
+	FpAuditAccountStatusActive  = "active"
+	FpAuditAccountStatusRetired = "retired"
+)
+
+// Token framing statuses.
+const (
+	FpTokenFramingStatusActive     = "active"
+	FpTokenFramingStatusSuperseded = "superseded"
+	FpTokenFramingStatusInvalid    = "invalid"
+)
+
+// Actions recorded on a passive alarm (FpPassiveAlarm.Action); empty until
+// the alarm has been handled.
+const (
+	FpPassiveActionFlagOnly        = "flag_only"
+	FpPassiveActionBaselineStale   = "baseline_stale"
+	FpPassiveActionTargetSkipped   = "target_skipped"
+	FpPassiveActionCooldown        = "cooldown"
+	FpPassiveActionCapped          = "capped"
+	FpPassiveActionConfirmEnqueued = "confirm_enqueued"
+	FpPassiveActionConfirmJoined   = "confirm_joined"
+	FpPassiveActionEnqueueFailed   = "enqueue_failed"
+)
+
+// fpAdminNoticeSubjectSize is the width of fp_admin_notices.subject; a longer
+// subject is stored as its SHA-256 (fpAdminNoticeSubject).
+const fpAdminNoticeSubjectSize = 160
 
 // Values of FpProbeResult.Match, and of its token columns when the upstream
 // did not report the count.
@@ -115,6 +268,16 @@ const fpProbeResultInsertBatchSize = 500
 // registration run still uses the reference, as its target or as one of its
 // discriminators.
 var ErrFpReferenceInUse = common.NewMessage("This reference is used by an active baseline or a running registration")
+
+// ErrFpAuditTargetBusy holds the key of the refusal DeleteFpAuditTarget
+// returns, with the target id as parameter "id", while a pending or running
+// run audits the target.
+var ErrFpAuditTargetBusy = common.NewMessage("Audit target {{id}} has active runs")
+
+// ErrFpAuditAccountGroupTaken holds the key of the refusal returned, with the
+// group as parameter "group", when the group already has an active audit
+// account.
+var ErrFpAuditAccountGroupTaken = common.NewMessage("An active audit account already exists for group {{group}}")
 
 // FpMethodVersion is one pre-registered version of the audit method: the
 // thresholds, test names and probe suite that every audit run under it uses.
@@ -237,6 +400,13 @@ type FpBaseline struct {
 	RegistrationRunId int64    `json:"registration_run_id" gorm:"type:bigint;not null;default:0"`
 	CreatedAt         int64    `json:"created_at" gorm:"type:bigint;not null;default:0"`
 	LogIndex          int64    `json:"log_index" gorm:"type:bigint;not null;default:-1"`
+	// VerifiedAt is the last passed drift check (0 = never; freshness then
+	// counts from CapturedAt). DriftRunId is the last drift run.
+	VerifiedAt int64 `json:"verified_at" gorm:"type:bigint;not null;default:0"`
+	DriftRunId int64 `json:"drift_run_id" gorm:"type:bigint;not null;default:0"`
+	// StaleAt and StaleReason are written with the stale transition.
+	StaleAt     int64  `json:"stale_at" gorm:"type:bigint;not null;default:0"`
+	StaleReason string `json:"stale_reason" gorm:"type:varchar(64);not null;default:''"`
 }
 
 func (FpBaseline) TableName() string { return "fp_baselines" }
@@ -267,6 +437,16 @@ type FpProbeBatch struct {
 	ContentEncrypted bool     `json:"content_encrypted" gorm:"not null"`
 	CommitLogIndex   int64    `json:"commit_log_index" gorm:"type:bigint;not null;default:-1"`
 	RevealLogIndex   int64    `json:"reveal_log_index" gorm:"type:bigint;not null;default:-1"`
+	// MaxUses, MaxDays and RevealDelayDays are the limits the batch was
+	// committed under (copied from the active method at commit); 0 before
+	// the commit, and 0 means the method's value applies.
+	MaxUses         int `json:"max_uses" gorm:"not null;default:0"`
+	MaxDays         int `json:"max_days" gorm:"not null;default:0"`
+	RevealDelayDays int `json:"reveal_delay_days" gorm:"not null;default:0"`
+	// ReviewedAt and ReviewedBy record the human spot check of a LINEUP
+	// batch (0 = not reviewed).
+	ReviewedAt int64 `json:"reviewed_at" gorm:"type:bigint;not null;default:0"`
+	ReviewedBy int   `json:"reviewed_by" gorm:"not null;default:0"`
 }
 
 func (FpProbeBatch) TableName() string { return "fp_probe_batches" }
@@ -291,7 +471,7 @@ type FpRun struct {
 	BatchIds     LongText `json:"batch_ids"`
 	CreatedAt    int64    `json:"created_at" gorm:"type:bigint;not null;default:0"`
 	StartedAt    int64    `json:"started_at" gorm:"type:bigint;not null;default:0;index:idx_fp_runs_model_started,priority:2"`
-	FinishedAt   int64    `json:"finished_at" gorm:"type:bigint;not null;default:0"`
+	FinishedAt   int64    `json:"finished_at" gorm:"type:bigint;not null;default:0;index:idx_fp_runs_finished"`
 	Status       string   `json:"status" gorm:"type:varchar(16);not null;default:'';index:idx_fp_runs_kind_status,priority:2"`
 	Result       string   `json:"result" gorm:"type:varchar(16);not null;default:''"`
 	PAudit       float64  `json:"p_audit" gorm:"column:p_audit;not null;default:0"`
@@ -307,6 +487,42 @@ type FpRun struct {
 	Progress string `json:"progress" gorm:"type:text"`
 	Error    string `json:"error" gorm:"type:text"`
 	LogIndex int64  `json:"log_index" gorm:"type:bigint;not null;default:-1"`
+	// NetworkPolicy of an end-to-end run: public, private_resolution or lab.
+	// A lab run never reaches public state. Registration runs keep ''.
+	NetworkPolicy string `json:"network_policy" gorm:"type:varchar(24);not null;default:''"`
+	// ScheduledAt is the planned start of a pending run; WindowEnd the end of
+	// its send window.
+	ScheduledAt int64  `json:"scheduled_at" gorm:"type:bigint;not null;default:0"`
+	WindowEnd   int64  `json:"window_end" gorm:"type:bigint;not null;default:0"`
+	Seed        string `json:"seed" gorm:"type:varchar(16);not null;default:''"`
+	PlanHash    string `json:"plan_hash" gorm:"type:varchar(64);not null;default:''"`
+	// TriggerKind is never named "trigger", a reserved word in MySQL.
+	TriggerKind string `json:"trigger_kind" gorm:"type:varchar(32);not null;default:''"`
+	TriggerRef  string `json:"trigger_ref" gorm:"type:varchar(64);not null;default:''"`
+	// ConfirmOf is the first REJECT run of the review a confirm run addresses.
+	ConfirmOf      int64   `json:"confirm_of" gorm:"type:bigint;not null;default:0"`
+	AuditTargetId  int64   `json:"audit_target_id" gorm:"type:bigint;not null;default:0"`
+	ValidLayers    int     `json:"valid_layers" gorm:"not null;default:0"`
+	DecisionReason string  `json:"decision_reason" gorm:"type:varchar(32);not null;default:''"`
+	BhState        string  `json:"bh_state" gorm:"column:bh_state;type:varchar(24);not null;default:''"`
+	EValue         float64 `json:"e_value" gorm:"column:e_value;not null;default:0"`
+	MonitoredAt    int64   `json:"monitored_at" gorm:"type:bigint;not null;default:0"`
+	// ProbesSent counts the probe requests written; a run that sent none is
+	// never logged.
+	ProbesSent int `json:"probes_sent" gorm:"not null;default:0"`
+	// BudgetDay is the start of the budget day the run is charged to.
+	BudgetDay         int64   `json:"budget_day" gorm:"type:bigint;not null;default:0"`
+	BudgetLine        string  `json:"budget_line" gorm:"type:varchar(16);not null;default:''"`
+	ReservedTokens    int64   `json:"reserved_tokens" gorm:"type:bigint;not null;default:0"`
+	RefReservedTokens int64   `json:"ref_reserved_tokens" gorm:"type:bigint;not null;default:0"`
+	ReservedUsd       float64 `json:"reserved_usd" gorm:"column:reserved_usd;not null;default:0"`
+	RefReservedUsd    float64 `json:"ref_reserved_usd" gorm:"column:ref_reserved_usd;not null;default:0"`
+	RefTokensUsed     int64   `json:"ref_tokens_used" gorm:"type:bigint;not null;default:0"`
+	RefCostUsd        float64 `json:"ref_cost_usd" gorm:"column:ref_cost_usd;not null;default:0"`
+	SettledAt         int64   `json:"settled_at" gorm:"type:bigint;not null;default:0"`
+	// HeartbeatAt is the last tick that worked on the run; the orphan sweep
+	// reads it, never the progress JSON.
+	HeartbeatAt int64 `json:"heartbeat_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpRun) TableName() string { return "fp_runs" }
@@ -314,7 +530,11 @@ func (FpRun) TableName() string { return "fp_runs" }
 func (r *FpRun) BeforeSave(*gorm.DB) error {
 	return requireFiniteFpColumns("fp_runs",
 		fpFloatColumn{"p_audit", r.PAudit},
-		fpFloatColumn{"cost_estimate", r.CostEstimate})
+		fpFloatColumn{"cost_estimate", r.CostEstimate},
+		fpFloatColumn{"e_value", r.EValue},
+		fpFloatColumn{"reserved_usd", r.ReservedUsd},
+		fpFloatColumn{"ref_reserved_usd", r.RefReservedUsd},
+		fpFloatColumn{"ref_cost_usd", r.RefCostUsd})
 }
 
 // FpProbeResult is the outcome of one probe answer. Token counts are
@@ -380,6 +600,21 @@ type FpPassiveStat struct {
 	FinishReasons     string `json:"finish_reasons" gorm:"type:text"`
 	EnvelopeClasses   string `json:"envelope_classes" gorm:"type:text"`
 	UpdatedAt         int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	// NStream counts streams; NUsageEstimated the usage state "estimated";
+	// NCacheEligible and NReasoningEligible the observations a cache or
+	// reasoning count is expected from.
+	NStream            int64 `json:"n_stream" gorm:"column:n_stream;type:bigint;not null;default:0"`
+	NUsageEstimated    int64 `json:"n_usage_estimated" gorm:"column:n_usage_estimated;type:bigint;not null;default:0"`
+	NCacheEligible     int64 `json:"n_cache_eligible" gorm:"column:n_cache_eligible;type:bigint;not null;default:0"`
+	NReasoningEligible int64 `json:"n_reasoning_eligible" gorm:"column:n_reasoning_eligible;type:bigint;not null;default:0"`
+	// The histograms are versioned JSON ({"v1":{"c":[...],"n":N,"s":S,"q":Q}});
+	// the other columns are JSON count maps.
+	LatencyHist      string `json:"latency_hist" gorm:"type:text"`
+	TpsNsHist        string `json:"tps_ns_hist" gorm:"type:text"`
+	TokenDeltaHist   string `json:"token_delta_hist" gorm:"type:text"`
+	TokenSkipReasons string `json:"token_skip_reasons" gorm:"type:text"`
+	UsageStates      string `json:"usage_states" gorm:"type:text"`
+	RequestIdClasses string `json:"request_id_classes" gorm:"type:text"`
 }
 
 func (FpPassiveStat) TableName() string { return "fp_passive_stats" }
@@ -404,6 +639,23 @@ type FpModelStatus struct {
 	BaselineSource  string  `json:"baseline_source" gorm:"type:varchar(16);not null;default:''"`
 	BaselineAgeDays float64 `json:"baseline_age_days" gorm:"not null;default:0"`
 	UpdatedAt       int64   `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	// Reason explains State, e.g. baseline_stale.
+	Reason        string `json:"reason" gorm:"type:varchar(64);not null;default:''"`
+	BaselineId    int64  `json:"baseline_id" gorm:"type:bigint;not null;default:0"`
+	AuditTargetId int64  `json:"audit_target_id" gorm:"type:bigint;not null;default:0"`
+	MethodVersion string `json:"method_version" gorm:"type:varchar(32);not null;default:''"`
+	// ReviewSince is the start of the open review (0 = none).
+	ReviewSince int64 `json:"review_since" gorm:"type:bigint;not null;default:0"`
+	// EAlarmRunId is the confirm run an e-value alarm scheduled.
+	EAlarmRunId int64 `json:"e_alarm_run_id" gorm:"column:e_alarm_run_id;type:bigint;not null;default:0"`
+	// L1FlagAt is the cooldown start of the confirm a flag-only L1 or L0
+	// outcome triggered.
+	L1FlagAt        int64 `json:"l1_flag_at" gorm:"column:l1_flag_at;type:bigint;not null;default:0"`
+	ConfirmAttempts int   `json:"confirm_attempts" gorm:"not null;default:0"`
+	// StateLogIndex is the last state_change entry (-1 = none).
+	StateLogIndex int64 `json:"state_log_index" gorm:"type:bigint;not null;default:-1"`
+	// Notes is admin JSON; it never holds channel ids.
+	Notes string `json:"notes" gorm:"type:text"`
 }
 
 func (FpModelStatus) TableName() string { return "fp_model_status" }
@@ -425,6 +677,8 @@ type FpIncident struct {
 	Actions       LongText `json:"actions"`
 	ResolvedAt    int64    `json:"resolved_at" gorm:"type:bigint;not null;default:0"`
 	LogIndexes    string   `json:"log_indexes" gorm:"type:text"`
+	// RecoveredAt is when the model left the inconsistent state (0 = not yet).
+	RecoveredAt int64 `json:"recovered_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpIncident) TableName() string { return "fp_incidents" }
@@ -467,14 +721,21 @@ type FpSentinel struct {
 
 func (FpSentinel) TableName() string { return "fp_sentinels" }
 
-// FpLogEntry is one entry of the transparency log.
+// FpLogEntry is one entry of the transparency log. ModelKey and Subject are
+// admin lookup keys, not part of the entry: Subject names what the entry is
+// about (batch:<id>, run:<id>, baseline:<id>, method:<version>,
+// incident:<id>, state:<path>, checkpoint:<size>, entry:<index>,
+// keys:<change>, bundle:<sha256>); the model of a state_change is in
+// ModelKey.
 type FpLogEntry struct {
 	Id            int64    `json:"id" gorm:"primaryKey;autoIncrement"`
-	LogIndex      int64    `json:"log_index" gorm:"type:bigint;not null;uniqueIndex:idx_fp_log_entries_log_index"`
-	Type          string   `json:"type" gorm:"type:varchar(32);not null;default:''"`
+	LogIndex      int64    `json:"log_index" gorm:"type:bigint;not null;uniqueIndex:idx_fp_log_entries_log_index;index:idx_fp_log_entries_type,priority:2;index:idx_fp_log_entries_model,priority:2"`
+	Type          string   `json:"type" gorm:"type:varchar(32);not null;default:'';index:idx_fp_log_entries_type,priority:1"`
 	CanonicalJSON LongText `json:"canonical_json" gorm:"column:canonical_json"`
 	LeafHash      string   `json:"leaf_hash" gorm:"type:varchar(64);not null;default:''"`
 	CreatedAt     int64    `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	ModelKey      string   `json:"model_key" gorm:"type:varchar(128);not null;default:'';index:idx_fp_log_entries_model,priority:1"`
+	Subject       string   `json:"subject" gorm:"type:varchar(128);not null;default:'';index:idx_fp_log_entries_subject"`
 }
 
 func (FpLogEntry) TableName() string { return "fp_log_entries" }
@@ -499,15 +760,32 @@ type FpCheckpoint struct {
 
 func (FpCheckpoint) TableName() string { return "fp_checkpoints" }
 
-// FpAnchor is an external anchoring receipt of a checkpoint.
+// FpAnchor is an external anchoring receipt of a checkpoint: one row per
+// checkpoint, kind and target (the Rekor base URL or the calendar URL), so a
+// submission is idempotent. RequestBody (Rekor only) is the signed request,
+// persisted before the first submission. AlertedAt is when the row's one
+// "not confirmed in time" notice went out, row state rather than notice
+// dedupe.
 type FpAnchor struct {
 	Id             int64    `json:"id" gorm:"primaryKey;autoIncrement"`
-	CheckpointSize int64    `json:"checkpoint_size" gorm:"type:bigint;not null;default:0;index:idx_fp_anchors_checkpoint"`
-	Kind           string   `json:"kind" gorm:"type:varchar(16);not null;default:''"`
+	CheckpointSize int64    `json:"checkpoint_size" gorm:"type:bigint;not null;default:0;index:idx_fp_anchors_checkpoint;uniqueIndex:idx_fp_anchors_target,priority:1"`
+	Kind           string   `json:"kind" gorm:"type:varchar(16);not null;default:'';uniqueIndex:idx_fp_anchors_target,priority:2"`
 	Receipt        LongText `json:"receipt"`
-	Status         string   `json:"status" gorm:"type:varchar(16);not null;default:''"`
+	Status         string   `json:"status" gorm:"type:varchar(16);not null;default:'';index:idx_fp_anchors_due,priority:1"`
 	ConfirmedAt    int64    `json:"confirmed_at" gorm:"type:bigint;not null;default:0"`
 	CreatedAt      int64    `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	Target         string   `json:"target" gorm:"type:varchar(191);not null;default:'';uniqueIndex:idx_fp_anchors_target,priority:3"`
+	// Digest is the hex SHA-256 of the anchored bytes.
+	Digest      string   `json:"digest" gorm:"type:varchar(64);not null;default:''"`
+	RequestBody LongText `json:"-" gorm:"column:request_body"`
+	// ExternalID is the Rekor uuid; ExternalIndex the Rekor log index (-1 = none).
+	ExternalID    string `json:"external_id" gorm:"column:external_id;type:varchar(128);not null;default:''"`
+	ExternalIndex int64  `json:"external_index" gorm:"type:bigint;not null;default:-1"`
+	Attempts      int    `json:"attempts" gorm:"not null;default:0"`
+	NextAttemptAt int64  `json:"next_attempt_at" gorm:"type:bigint;not null;default:0;index:idx_fp_anchors_due,priority:2"`
+	LastError     string `json:"-" gorm:"type:varchar(255);not null;default:''"`
+	AlertedAt     int64  `json:"alerted_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt     int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpAnchor) TableName() string { return "fp_anchors" }
@@ -524,6 +802,192 @@ type FpRunner struct {
 }
 
 func (FpRunner) TableName() string { return "fp_runners" }
+
+// FpAuditAccount is an ordinary user and token that the end-to-end audits
+// send through the public API. The user and token rows are created like any
+// others; this row is the only place that marks them, and relay code never
+// reads it.
+type FpAuditAccount struct {
+	Id           int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	UserId       int    `json:"user_id" gorm:"not null;default:0;index:idx_fp_audit_accounts_user"`
+	TokenId      int    `json:"token_id" gorm:"not null;default:0"`
+	AccountGroup string `json:"account_group" gorm:"column:account_group;type:varchar(64);not null;default:''"`
+	TokenGroup   string `json:"token_group" gorm:"column:token_group;type:varchar(64);not null;default:''"`
+	// ActiveGroup is AccountGroup while active and NULL once retired. NULLs
+	// never collide in a unique index on SQLite, MySQL or PostgreSQL, so it
+	// allows one active account per group.
+	ActiveGroup *string `json:"-" gorm:"column:active_group;type:varchar(64);uniqueIndex:idx_fp_audit_accounts_active_group"`
+	// TokenKeyEnc is the sealed token key; "" once retired.
+	TokenKeyEnc string `json:"-" gorm:"column:token_key_enc;type:text"`
+	Status      string `json:"status" gorm:"type:varchar(16);not null;default:''"`
+	CreatedAt   int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	RetiredAt   int64  `json:"retired_at" gorm:"type:bigint;not null;default:0"`
+	ReplacedBy  int64  `json:"replaced_by" gorm:"type:bigint;not null;default:0"`
+	LastCheckAt int64  `json:"last_check_at" gorm:"type:bigint;not null;default:0"`
+	// LastCheckStatus is "ok", a failure class or a stop reason.
+	LastCheckStatus string `json:"last_check_status" gorm:"type:varchar(32);not null;default:''"`
+	// UserAuthVersion is users.auth_version after provisioning; a later
+	// password reset changes the user's value, which a comparison detects.
+	UserAuthVersion int64 `json:"-" gorm:"column:user_auth_version;type:bigint;not null;default:0"`
+}
+
+func (FpAuditAccount) TableName() string { return "fp_audit_accounts" }
+
+// FpPassiveAlarm is one episode of a passive detector firing for a model,
+// channel and detector. While the detector keeps firing and the row has not
+// expired, the row is refreshed instead of a new one being inserted. Channel
+// ids are never public.
+type FpPassiveAlarm struct {
+	Id        int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	ModelKey  string `json:"model_key" gorm:"type:varchar(128);not null;default:'';index:idx_fp_passive_alarms_open,priority:1"`
+	ChannelId int    `json:"-" gorm:"not null;default:0;index:idx_fp_passive_alarms_open,priority:2"`
+	Detector  string `json:"detector" gorm:"type:varchar(32);not null;default:'';index:idx_fp_passive_alarms_open,priority:3"`
+	ExpiresAt int64  `json:"expires_at" gorm:"type:bigint;not null;default:0;index:idx_fp_passive_alarms_open,priority:4"`
+	// Flag is the purity flag the episode raises ('' = none); Action is how
+	// the alarm was handled ('' = not yet).
+	Flag          string  `json:"flag" gorm:"type:varchar(32);not null;default:''"`
+	Action        string  `json:"action" gorm:"type:varchar(24);not null;default:''"`
+	ConfirmRunId  int64   `json:"confirm_run_id" gorm:"not null;default:0"`
+	MethodVersion string  `json:"method_version" gorm:"type:varchar(32);not null;default:''"`
+	WindowStart   int64   `json:"window_start" gorm:"type:bigint;not null;default:0"`
+	WindowEnd     int64   `json:"window_end" gorm:"type:bigint;not null;default:0"`
+	PValue        float64 `json:"p_value" gorm:"not null;default:0"`
+	// Statistic is the JSON of the detector's statistic.
+	Statistic  string `json:"statistic" gorm:"type:text"`
+	CreatedAt  int64  `json:"created_at" gorm:"type:bigint;not null;default:0;index:idx_fp_passive_alarms_created"`
+	LastSeenAt int64  `json:"last_seen_at" gorm:"type:bigint;not null;default:0"`
+}
+
+func (FpPassiveAlarm) TableName() string { return "fp_passive_alarms" }
+
+func (a *FpPassiveAlarm) BeforeSave(*gorm.DB) error {
+	return requireFiniteFpColumns("fp_passive_alarms", fpFloatColumn{"p_value", a.PValue})
+}
+
+// FpTokenFraming is a measured per-message token framing of a reference: the
+// tokens a chat request adds around its messages. At most one row per
+// reference is active.
+type FpTokenFraming struct {
+	Id          int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	ReferenceId int64  `json:"reference_id" gorm:"not null;default:0;index:idx_fp_token_framings_ref,priority:1"`
+	ModelKey    string `json:"model_key" gorm:"type:varchar(128);not null;default:'';index:idx_fp_token_framings_model,priority:1"`
+	SourceType  string `json:"source_type" gorm:"type:varchar(16);not null;default:''"`
+	Method      string `json:"method" gorm:"type:varchar(24);not null;default:''"`
+	Status      string `json:"status" gorm:"type:varchar(16);not null;default:'';index:idx_fp_token_framings_model,priority:2"`
+	RunId       int64  `json:"run_id" gorm:"not null;default:0"`
+	// Data is the JSON framing.
+	Data       string `json:"data" gorm:"type:text"`
+	CapturedAt int64  `json:"captured_at" gorm:"type:bigint;not null;default:0;index:idx_fp_token_framings_ref,priority:2"`
+	CreatedAt  int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
+}
+
+func (FpTokenFraming) TableName() string { return "fp_token_framings" }
+
+// FpAuditTarget is one model the end-to-end audits cover. The relay never
+// reads it. Group names are admin data and never reach a public response.
+type FpAuditTarget struct {
+	Id       int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	ModelKey string `json:"model_key" gorm:"type:varchar(128);not null;uniqueIndex:idx_fp_audit_targets_model"`
+	// PublicName is the name sent to /v1/*. Never empty: the save path fills
+	// it with ModelKey. Unique, because the passive index maps a public name
+	// to one target.
+	PublicName string `json:"public_name" gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_fp_audit_targets_public"`
+	// Family is the vendor family ('' = the baseline vendor); AuditGroup the
+	// audited user group ('' = "default"); AuditProtocol overrides the
+	// baseline protocol ('' = no override); AuditsPerDay overrides the
+	// setting audits_per_model_per_day (0 = the setting).
+	Family        string `json:"family" gorm:"type:varchar(64);not null;default:''"`
+	AuditGroup    string `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
+	AuditProtocol string `json:"audit_protocol" gorm:"type:varchar(32);not null;default:''"`
+	AuditsPerDay  int    `json:"audits_per_day" gorm:"not null;default:0"`
+	Enabled       bool   `json:"enabled" gorm:"not null"`
+	CreatedAt     int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt     int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+}
+
+func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
+
+// FpRunRequest is one request (one call) of a run: its due time, state and
+// charge. Planned rows (ParentSeq 0, Seq from 1) are the plan; a compound
+// slot (a LINEUP turn, an L0 check) adds one child row per further call with
+// ParentSeq = the planned row's Seq and Seq 1..n within it. It never holds
+// probe or answer text. SiteRequestId is for a manual admin lookup only.
+type FpRunRequest struct {
+	Id        int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	RunId     int64  `json:"run_id" gorm:"type:bigint;not null;default:0;uniqueIndex:idx_fp_run_requests_run_seq,priority:1;index:idx_fp_run_requests_due,priority:1"`
+	ParentSeq int    `json:"parent_seq" gorm:"not null;default:0;uniqueIndex:idx_fp_run_requests_run_seq,priority:2"`
+	Seq       int    `json:"seq" gorm:"not null;default:0;uniqueIndex:idx_fp_run_requests_run_seq,priority:3"`
+	Layer     string `json:"layer" gorm:"type:varchar(16);not null;default:''"`
+	SlotRole  string `json:"slot_role" gorm:"type:varchar(16);not null;default:''"`
+	ProbeId   string `json:"probe_id" gorm:"type:varchar(64);not null;default:''"`
+	Round     int    `json:"round" gorm:"not null;default:0"`
+	SampleIdx int    `json:"sample_idx" gorm:"not null;default:0"`
+	// Conditional marks a spare that is sent only when needed.
+	Conditional   bool    `json:"conditional" gorm:"not null"`
+	Stream        bool    `json:"stream" gorm:"not null"`
+	DueAt         int64   `json:"due_at" gorm:"type:bigint;not null;default:0;index:idx_fp_run_requests_due,priority:3"`
+	Status        string  `json:"status" gorm:"type:varchar(16);not null;default:'';index:idx_fp_run_requests_due,priority:2"`
+	Attempts      int     `json:"attempts" gorm:"not null;default:0"`
+	SentAt        int64   `json:"sent_at" gorm:"type:bigint;not null;default:0"`
+	DoneAt        int64   `json:"done_at" gorm:"type:bigint;not null;default:0"`
+	FailureClass  string  `json:"failure_class" gorm:"type:varchar(32);not null;default:''"`
+	HttpStatus    int     `json:"http_status" gorm:"not null;default:0"`
+	SiteRequestId string  `json:"-" gorm:"type:varchar(64);not null;default:''"`
+	UsageState    string  `json:"usage_state" gorm:"type:varchar(16);not null;default:''"`
+	InputTokens   int64   `json:"input_tokens" gorm:"type:bigint;not null;default:0"`
+	OutputTokens  int64   `json:"output_tokens" gorm:"type:bigint;not null;default:0"`
+	CostUsd       float64 `json:"cost_usd" gorm:"column:cost_usd;not null;default:0"`
+	Estimated     bool    `json:"estimated" gorm:"not null"`
+	// ResultId is the fp_probe_results row of the answer (0 = none).
+	ResultId  int64 `json:"result_id" gorm:"type:bigint;not null;default:0"`
+	CreatedAt int64 `json:"created_at" gorm:"type:bigint;not null;default:0"`
+}
+
+func (FpRunRequest) TableName() string { return "fp_run_requests" }
+
+func (r *FpRunRequest) BeforeSave(*gorm.DB) error {
+	return requireFiniteFpColumns("fp_run_requests", fpFloatColumn{"cost_usd", r.CostUsd})
+}
+
+// FpBudgetDay is the spend ledger of one budget day and one pool. The day is
+// UTC as proposed; the boundary belongs to a pending operator decision.
+type FpBudgetDay struct {
+	Id                int64   `json:"id" gorm:"primaryKey;autoIncrement"`
+	DayStart          int64   `json:"day_start" gorm:"type:bigint;not null;default:0;uniqueIndex:idx_fp_budget_days_key,priority:1"`
+	Pool              string  `json:"pool" gorm:"type:varchar(16);not null;default:'';uniqueIndex:idx_fp_budget_days_key,priority:2"`
+	ReservedTokens    int64   `json:"reserved_tokens" gorm:"type:bigint;not null;default:0"`
+	ReservedUsd       float64 `json:"reserved_usd" gorm:"column:reserved_usd;not null;default:0"`
+	SpentTokens       int64   `json:"spent_tokens" gorm:"type:bigint;not null;default:0"`
+	SpentUsd          float64 `json:"spent_usd" gorm:"column:spent_usd;not null;default:0"`
+	Requests          int64   `json:"requests" gorm:"type:bigint;not null;default:0"`
+	EstimatedRequests int64   `json:"estimated_requests" gorm:"type:bigint;not null;default:0"`
+	// LineTotals is the JSON {line: {tokens, usd, requests}}, written under
+	// the row lock.
+	LineTotals string `json:"line_totals" gorm:"type:text"`
+	UpdatedAt  int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+}
+
+func (FpBudgetDay) TableName() string { return "fp_budget_days" }
+
+func (d *FpBudgetDay) BeforeSave(*gorm.DB) error {
+	return requireFiniteFpColumns("fp_budget_days",
+		fpFloatColumn{"reserved_usd", d.ReservedUsd},
+		fpFloatColumn{"spent_usd", d.SpentUsd})
+}
+
+// FpAdminNotice deduplicates root notices per kind and subject. It is the
+// only notice dedupe of the feature: the log and account tables keep no
+// alert state. LastDetail holds ids, counts and codes only.
+type FpAdminNotice struct {
+	Id         int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	Kind       string `json:"kind" gorm:"type:varchar(32);not null;default:'';uniqueIndex:idx_fp_admin_notices_key,priority:1"`
+	Subject    string `json:"subject" gorm:"type:varchar(160);not null;default:'';uniqueIndex:idx_fp_admin_notices_key,priority:2"`
+	LastSentAt int64  `json:"last_sent_at" gorm:"type:bigint;not null;default:0"`
+	SentCount  int64  `json:"sent_count" gorm:"type:bigint;not null;default:0"`
+	LastDetail string `json:"last_detail" gorm:"type:text"`
+}
+
+func (FpAdminNotice) TableName() string { return "fp_admin_notices" }
 
 type fpFloatColumn struct {
 	name  string
@@ -735,6 +1199,15 @@ func ListFpMethodVersions() ([]FpMethodVersion, error) {
 // reused name fails on the unique index, which also stops two concurrent
 // activations that computed the same next name.
 func ActivateFpMethodVersion(v *FpMethodVersion) error {
+	return ActivateFpMethodVersionTx(v, nil)
+}
+
+// ActivateFpMethodVersionTx is ActivateFpMethodVersion with a hook that runs
+// inside the activation transaction after v is inserted: it appends the
+// version's transparency log entry and returns its index, which is written
+// to v.LogIndex in the same transaction. A hook error rolls the activation
+// back.
+func ActivateFpMethodVersionTx(v *FpMethodVersion, hook func(tx *gorm.DB) (int64, error)) error {
 	if v.Version == "" {
 		return errors.New("fp_method_versions.version is required")
 	}
@@ -761,7 +1234,21 @@ func ActivateFpMethodVersion(v *FpMethodVersion) error {
 				return err
 			}
 		}
-		return tx.Create(v).Error
+		if err := tx.Create(v).Error; err != nil {
+			return err
+		}
+		if hook == nil {
+			return nil
+		}
+		index, err := hook(tx)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&FpMethodVersion{}).Where("id = ?", v.Id).Update("log_index", index).Error; err != nil {
+			return err
+		}
+		v.LogIndex = index
+		return nil
 	})
 }
 
@@ -864,6 +1351,15 @@ func supersedeFpBaselines(tx *gorm.DB, modelKey, sourceType string, exceptID int
 // source type, in one transaction. It returns gorm.ErrRecordNotFound when id
 // does not exist.
 func ActivateFpBaseline(id int64, fields map[string]any) error {
+	return ActivateFpBaselineTx(id, fields, nil)
+}
+
+// ActivateFpBaselineTx is ActivateFpBaseline with a hook that runs inside
+// the activation transaction after the baseline is active and the others are
+// superseded. The hook gets the full activated row; it appends the
+// baseline's transparency log entries and writes their indexes itself. A
+// hook error rolls the activation back.
+func ActivateFpBaselineTx(id int64, fields map[string]any, hook func(tx *gorm.DB, b *FpBaseline) error) error {
 	if err := checkFpUpdateFields("fp_baselines", fields); err != nil {
 		return err
 	}
@@ -878,7 +1374,17 @@ func ActivateFpBaseline(id int64, fields map[string]any) error {
 		if err := tx.Model(&FpBaseline{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			return err
 		}
-		return supersedeFpBaselines(tx, baseline.ModelKey, baseline.SourceType, id)
+		if err := supersedeFpBaselines(tx, baseline.ModelKey, baseline.SourceType, id); err != nil {
+			return err
+		}
+		if hook == nil {
+			return nil
+		}
+		var activated FpBaseline
+		if err := tx.First(&activated, "id = ?", id).Error; err != nil {
+			return err
+		}
+		return hook(tx, &activated)
 	})
 }
 
@@ -1098,6 +1604,1245 @@ func ListFpEvalResults(baselineID int64) ([]FpEvalResult, error) {
 	results := []FpEvalResult{}
 	err := query.Order("id").Find(&results).Error
 	return results, err
+}
+
+// ---------------------------------------------------------------------------
+// Baselines (phase 2: freshness)
+// ---------------------------------------------------------------------------
+
+// MarkFpBaselineStaleTx moves an active baseline to stale and records when
+// and why. It reports false, without an error, when the baseline is missing
+// or no longer active.
+func MarkFpBaselineStaleTx(tx *gorm.DB, id int64, reason string, at int64) (bool, error) {
+	result := tx.Model(&FpBaseline{}).
+		Where("id = ? AND status = ?", id, FpBaselineStatusActive).
+		Updates(map[string]any{
+			"status":       FpBaselineStatusStale,
+			"stale_at":     at,
+			"stale_reason": truncateFpColumn(reason, 64),
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// UpdateFpBaselineVerifiedTx records a passed drift check of the baseline.
+func UpdateFpBaselineVerifiedTx(tx *gorm.DB, id, verifiedAt, driftRunID int64) error {
+	return tx.Model(&FpBaseline{}).Where("id = ?", id).
+		Updates(map[string]any{"verified_at": verifiedAt, "drift_run_id": driftRunID}).Error
+}
+
+// ---------------------------------------------------------------------------
+// Audit targets
+// ---------------------------------------------------------------------------
+
+// CreateFpAuditTarget inserts t, filling an empty PublicName with ModelKey
+// and setting the timestamps. A second target of the same model or public
+// name fails on the unique index with the driver's error; check with
+// GetFpAuditTargetByModel and GetFpAuditTargetByPublicName first for a clear
+// message.
+func CreateFpAuditTarget(t *FpAuditTarget) error {
+	if t.ModelKey == "" {
+		return errors.New("fp_audit_targets.model_key is required")
+	}
+	if t.PublicName == "" {
+		t.PublicName = t.ModelKey
+	}
+	now := common.GetTimestamp()
+	if t.CreatedAt == 0 {
+		t.CreatedAt = now
+	}
+	t.UpdatedAt = now
+	return DB.Create(t).Error
+}
+
+// UpdateFpAuditTarget writes the given columns (zero values included) and
+// updated_at. An empty public_name is replaced by the target's model key. It
+// returns gorm.ErrRecordNotFound when id does not exist.
+func UpdateFpAuditTarget(id int64, fields map[string]any) error {
+	if err := checkFpUpdateFields("fp_audit_targets", fields); err != nil {
+		return err
+	}
+	updates := make(map[string]any, len(fields)+1)
+	maps.Copy(updates, fields)
+	if modelKey, ok := updates["model_key"]; ok && modelKey == "" {
+		return errors.New("fp_audit_targets.model_key is required")
+	}
+	if name, ok := updates["public_name"]; ok && name == "" {
+		if modelKey, ok := updates["model_key"]; ok {
+			updates["public_name"] = modelKey
+		} else {
+			updates["public_name"] = gorm.Expr("model_key")
+		}
+	}
+	updates["updated_at"] = common.GetTimestamp()
+	result := DB.Model(&FpAuditTarget{}).Where("id = ?", id).Updates(updates)
+	if result.Error != nil || result.RowsAffected > 0 {
+		return result.Error
+	}
+	// MySQL counts only changed rows, so 0 can also mean "no change".
+	var count int64
+	if err := DB.Model(&FpAuditTarget{}).Where("id = ?", id).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+// GetFpAuditTarget returns gorm.ErrRecordNotFound when id does not exist.
+func GetFpAuditTarget(id int64) (*FpAuditTarget, error) {
+	var target FpAuditTarget
+	if err := DB.First(&target, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &target, nil
+}
+
+// GetFpAuditTargetByModel returns the target of modelKey, or (nil, nil).
+func GetFpAuditTargetByModel(modelKey string) (*FpAuditTarget, error) {
+	return findFpAuditTarget("model_key = ?", modelKey)
+}
+
+// GetFpAuditTargetByPublicName returns the target sent under name, or
+// (nil, nil).
+func GetFpAuditTargetByPublicName(name string) (*FpAuditTarget, error) {
+	return findFpAuditTarget("public_name = ?", name)
+}
+
+func findFpAuditTarget(condition string, value string) (*FpAuditTarget, error) {
+	var targets []FpAuditTarget
+	if err := DB.Where(condition, value).Limit(1).Find(&targets).Error; err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	return &targets[0], nil
+}
+
+// ListFpAuditTargets returns the targets ordered by id; enabledOnly leaves
+// out the disabled ones.
+func ListFpAuditTargets(enabledOnly bool) ([]FpAuditTarget, error) {
+	query := DB.Model(&FpAuditTarget{})
+	if enabledOnly {
+		query = query.Where("enabled = ?", true)
+	}
+	targets := []FpAuditTarget{}
+	err := query.Order("id").Find(&targets).Error
+	return targets, err
+}
+
+// DeleteFpAuditTarget deletes a target unless a pending or running run
+// audits it: the refusal is a *common.Message with the key of
+// ErrFpAuditTargetBusy. Deleting an id that does not exist is not an error.
+// Finished runs keep their audit_target_id.
+func DeleteFpAuditTarget(id int64) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var active int64
+		if err := tx.Model(&FpRun{}).
+			Where("audit_target_id = ? AND status IN ?", id, fpRunActiveStatuses).
+			Count(&active).Error; err != nil {
+			return err
+		}
+		if active > 0 {
+			return common.NewMessage(ErrFpAuditTargetBusy.Key, map[string]any{"id": id})
+		}
+		return tx.Where("id = ?", id).Delete(&FpAuditTarget{}).Error
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Run requests
+// ---------------------------------------------------------------------------
+
+// InsertFpRunRequests inserts planned rows with tx in statements of at most
+// 500 rows, setting CreatedAt where it is 0 and Status to planned where it is
+// empty. Ids are written back.
+func InsertFpRunRequests(tx *gorm.DB, rows []FpRunRequest) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	now := common.GetTimestamp()
+	for i := range rows {
+		if rows[i].CreatedAt == 0 {
+			rows[i].CreatedAt = now
+		}
+		if rows[i].Status == "" {
+			rows[i].Status = FpRunRequestStatusPlanned
+		}
+	}
+	return tx.CreateInBatches(rows, fpProbeResultInsertBatchSize).Error
+}
+
+// InsertSentFpRunRequestChild inserts a further call of a compound slot as
+// already sent (attempts 1), before the call is made: the claim-before-send
+// of a child row. row.ParentSeq must name the planned row's Seq. SentAt is
+// set to now when it is 0.
+func InsertSentFpRunRequestChild(tx *gorm.DB, row *FpRunRequest) error {
+	if row.ParentSeq <= 0 || row.Seq <= 0 {
+		return errors.New("fp_run_requests: a child row needs parent_seq and seq")
+	}
+	now := common.GetTimestamp()
+	row.Status = FpRunRequestStatusSent
+	row.Attempts = 1
+	if row.SentAt == 0 {
+		row.SentAt = now
+	}
+	if row.CreatedAt == 0 {
+		row.CreatedAt = now
+	}
+	return tx.Create(row).Error
+}
+
+// ListDueFpRunRequests returns the planned, non-conditional rows of the runs
+// due at or before until, in due order.
+func ListDueFpRunRequests(runIDs []int64, until int64, limit int) ([]FpRunRequest, error) {
+	rows := []FpRunRequest{}
+	if len(runIDs) == 0 {
+		return rows, nil
+	}
+	query := DB.Where("run_id IN ? AND parent_seq = 0 AND status = ? AND conditional = ? AND due_at <= ?",
+		runIDs, FpRunRequestStatusPlanned, false, until).
+		Order("due_at, id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	err := query.Find(&rows).Error
+	return rows, err
+}
+
+// ClaimFpRunRequest marks a planned row sent for attempt (1 for the first
+// send), before the request is written. It reports false, without an error,
+// when another worker claimed the row or the row is not at attempt-1.
+func ClaimFpRunRequest(tx *gorm.DB, id int64, attempt int, now int64) (bool, error) {
+	if attempt < 1 {
+		return false, errors.New("fp_run_requests: attempt starts at 1")
+	}
+	result := tx.Model(&FpRunRequest{}).
+		Where("id = ? AND status = ? AND attempts = ?", id, FpRunRequestStatusPlanned, attempt-1).
+		Updates(map[string]any{"status": FpRunRequestStatusSent, "attempts": attempt, "sent_at": now})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// CompleteFpRunRequest writes the outcome of attempt to a sent row. fields
+// must move the row out of sent (answered, failed, skipped, or planned for a
+// retry). It reports false, without an error, when the row is no longer sent
+// under that attempt: a writer that lost its lease cannot overwrite a newer
+// attempt.
+func CompleteFpRunRequest(tx *gorm.DB, id int64, attempt int, fields map[string]any) (bool, error) {
+	status, _ := fields["status"].(string)
+	if status == "" || status == FpRunRequestStatusSent {
+		return false, errors.New("fp_run_requests: completing a request must change its status")
+	}
+	if err := checkFpUpdateFields("fp_run_requests", fields); err != nil {
+		return false, err
+	}
+	result := tx.Model(&FpRunRequest{}).
+		Where("id = ? AND status = ? AND attempts = ?", id, FpRunRequestStatusSent, attempt).
+		Updates(fields)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// ListFpRunRequests returns every row of a run, planned rows and their
+// children in (parent_seq, seq) order.
+func ListFpRunRequests(runID int64) ([]FpRunRequest, error) {
+	rows := []FpRunRequest{}
+	err := DB.Where("run_id = ?", runID).Order("parent_seq, seq").Find(&rows).Error
+	return rows, err
+}
+
+// ListStaleSentFpRunRequests returns the rows of the runs that were sent
+// before sentBefore and have no outcome.
+func ListStaleSentFpRunRequests(runIDs []int64, sentBefore int64) ([]FpRunRequest, error) {
+	rows := []FpRunRequest{}
+	if len(runIDs) == 0 {
+		return rows, nil
+	}
+	err := DB.Where("run_id IN ? AND status = ? AND sent_at < ?", runIDs, FpRunRequestStatusSent, sentBefore).
+		Order("id").Find(&rows).Error
+	return rows, err
+}
+
+// ActivateFpRunRequest turns a conditional planned row (a spare) into an
+// ordinary planned row due at dueAt. It reports false, without an error,
+// when the row is not a conditional planned row.
+func ActivateFpRunRequest(id, dueAt int64) (bool, error) {
+	result := DB.Model(&FpRunRequest{}).
+		Where("id = ? AND status = ? AND conditional = ?", id, FpRunRequestStatusPlanned, true).
+		Updates(map[string]any{"conditional": false, "due_at": dueAt})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// SkipPlannedFpRunRequests marks the run's remaining planned rows skipped,
+// conditional ones included, and returns how many it changed.
+func SkipPlannedFpRunRequests(tx *gorm.DB, runID int64) (int64, error) {
+	result := tx.Model(&FpRunRequest{}).
+		Where("run_id = ? AND status = ?", runID, FpRunRequestStatusPlanned).
+		Updates(map[string]any{"status": FpRunRequestStatusSkipped, "done_at": common.GetTimestamp()})
+	return result.RowsAffected, result.Error
+}
+
+// DeleteFpRunRequestsOfRunsFinishedBefore deletes up to limit request rows
+// of runs that finished before cut, and returns how many it deleted. Rows of
+// a run that still waits for its log entry are kept. The ids are selected
+// first and deleted by id list, two statements, because MySQL refuses LIMIT
+// inside an IN subquery.
+func DeleteFpRunRequestsOfRunsFinishedBefore(cut int64, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	finishedRuns := DB.Model(&FpRun{}).Select("id").
+		Where("status IN ? AND finished_at > 0 AND finished_at < ?", fpRunFinishedStatuses, cut).
+		Where("NOT (kind IN ? AND network_policy <> ? AND probes_sent > 0 AND log_index = ?)",
+			fpLoggedRunKinds, FpNetworkPolicyLab, FpLogIndexNone)
+	var ids []int64
+	if err := DB.Model(&FpRunRequest{}).Where("run_id IN (?)", finishedRuns).
+		Order("id").Limit(limit).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := DB.Where("id IN ?", ids).Delete(&FpRunRequest{})
+	return result.RowsAffected, result.Error
+}
+
+// ---------------------------------------------------------------------------
+// Runs (phase 2: scheduling, usage and state)
+// ---------------------------------------------------------------------------
+
+// FpRunUsageDelta is what one charged request adds to its run: the audited
+// side's tokens and estimated USD (tokens_used, cost_estimate), the
+// reference side's (ref_tokens_used, ref_cost_usd), and the probes written
+// (probes_sent).
+type FpRunUsageDelta struct {
+	Tokens     int64
+	CostUsd    float64
+	RefTokens  int64
+	RefCostUsd float64
+	ProbesSent int
+}
+
+// ClaimPendingFpRun moves a pending run to running and sets started_at and
+// heartbeat_at. It reports false, without an error, when the run is not
+// pending (another node started or cancelled it).
+func ClaimPendingFpRun(tx *gorm.DB, id, now int64) (bool, error) {
+	result := tx.Model(&FpRun{}).
+		Where("id = ? AND status = ?", id, FpRunStatusPending).
+		Updates(map[string]any{"status": FpRunStatusRunning, "started_at": now, "heartbeat_at": now})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// TouchFpRun writes heartbeat_at and progress of a running run; a run that
+// is no longer running is left alone.
+func TouchFpRun(id, now int64, progress string) error {
+	return DB.Model(&FpRun{}).Where("id = ? AND status = ?", id, FpRunStatusRunning).
+		Updates(map[string]any{"heartbeat_at": now, "progress": cleanFpText(progress)}).Error
+}
+
+// ListFpRunsByStatus returns the runs of kinds in statuses, oldest first,
+// at most limit rows (limit <= 0 for every row). Empty kinds or statuses
+// match every value. LayerResults is not loaded.
+func ListFpRunsByStatus(kinds, statuses []string, limit int) ([]FpRun, error) {
+	query := DB.Model(&FpRun{})
+	if len(kinds) > 0 {
+		query = query.Where("kind IN ?", kinds)
+	}
+	if len(statuses) > 0 {
+		query = query.Where("status IN ?", statuses)
+	}
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	runs := []FpRun{}
+	err := query.Omit("layer_results").Order("id").Find(&runs).Error
+	return runs, err
+}
+
+// HasActiveFpRuns reports whether a run of kinds is pending or running.
+func HasActiveFpRuns(kinds []string) (bool, error) {
+	query := DB.Model(&FpRun{}).Where("status IN ?", fpRunActiveStatuses)
+	if len(kinds) > 0 {
+		query = query.Where("kind IN ?", kinds)
+	}
+	var ids []int64
+	if err := query.Limit(1).Pluck("id", &ids).Error; err != nil {
+		return false, err
+	}
+	return len(ids) > 0, nil
+}
+
+// fpDecidedRuns restricts a run query to finished, non-lab runs with a
+// result: the runs that count for public state.
+func fpDecidedRuns(query *gorm.DB) *gorm.DB {
+	return query.Where("status IN ? AND result <> ? AND network_policy <> ?",
+		fpRunFinishedStatuses, "", FpNetworkPolicyLab)
+}
+
+// ListFpRunsForState returns the decided e2e and confirm runs of the model
+// on path that finished at or after since, ordered by finished_at and id.
+// LayerResults is not loaded; BatchIds is, for the run summaries.
+func ListFpRunsForState(modelKey, path string, since int64) ([]FpRun, error) {
+	runs := []FpRun{}
+	err := fpDecidedRuns(DB.Model(&FpRun{})).
+		Where("model_key = ? AND path = ? AND kind IN ? AND finished_at >= ?",
+			modelKey, path, []string{FpRunKindE2E, FpRunKindConfirm}, since).
+		Omit("layer_results").Order("finished_at, id").Find(&runs).Error
+	return runs, err
+}
+
+// ListFpRunsFinishedBetween returns the decided runs of kinds that finished
+// in [from, to), ordered by finished_at and id. LayerResults is not loaded.
+func ListFpRunsFinishedBetween(kinds []string, from, to int64) ([]FpRun, error) {
+	runs := []FpRun{}
+	query := fpDecidedRuns(DB.Model(&FpRun{})).Where("finished_at >= ? AND finished_at < ?", from, to)
+	if len(kinds) > 0 {
+		query = query.Where("kind IN ?", kinds)
+	}
+	err := query.Omit("layer_results").Order("finished_at, id").Find(&runs).Error
+	return runs, err
+}
+
+// ListUnloggedFinishedFpRuns returns finished non-lab runs of the logged
+// kinds that sent a probe and have no log entry yet, oldest first: the log
+// replay of the maintenance task.
+func ListUnloggedFinishedFpRuns(limit int) ([]FpRun, error) {
+	query := DB.Where("kind IN ? AND status IN ? AND network_policy <> ? AND probes_sent > 0 AND log_index = ?",
+		fpLoggedRunKinds, fpRunFinishedStatuses, FpNetworkPolicyLab, FpLogIndexNone).Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	runs := []FpRun{}
+	err := query.Find(&runs).Error
+	return runs, err
+}
+
+// ListFpEvalRuns returns the lab e2e runs of an evaluation of the model
+// under methodVersion, ordered by id.
+func ListFpEvalRuns(modelKey, methodVersion string) ([]FpRun, error) {
+	runs := []FpRun{}
+	err := DB.Where("kind = ? AND network_policy = ? AND trigger_kind = ? AND model_key = ? AND method_version = ?",
+		FpRunKindE2E, FpNetworkPolicyLab, FpTriggerEval, modelKey, methodVersion).
+		Order("id").Find(&runs).Error
+	return runs, err
+}
+
+// AddFpRunUsage adds d to the run's usage columns in one statement, which is
+// atomic on every supported database.
+func AddFpRunUsage(tx *gorm.DB, id int64, d FpRunUsageDelta) error {
+	if err := requireFiniteFpColumns("fp_runs",
+		fpFloatColumn{"cost_estimate", d.CostUsd},
+		fpFloatColumn{"ref_cost_usd", d.RefCostUsd}); err != nil {
+		return err
+	}
+	if d == (FpRunUsageDelta{}) {
+		return nil
+	}
+	return tx.Model(&FpRun{}).Where("id = ?", id).Updates(map[string]any{
+		"tokens_used":     gorm.Expr("tokens_used + ?", d.Tokens),
+		"cost_estimate":   gorm.Expr("cost_estimate + ?", d.CostUsd),
+		"ref_tokens_used": gorm.Expr("ref_tokens_used + ?", d.RefTokens),
+		"ref_cost_usd":    gorm.Expr("ref_cost_usd + ?", d.RefCostUsd),
+		"probes_sent":     gorm.Expr("probes_sent + ?", d.ProbesSent),
+	}).Error
+}
+
+// CancelFpRun cancels a pending or running run in its own transaction,
+// recording reason as its decision_reason. An audit run (e2e, confirm,
+// channel) is cancelled under its model status row lock, the first lock of
+// the canonical order. It reports false, without an error, when the run is
+// missing or already finished.
+func CancelFpRun(id int64, reason string) (bool, error) {
+	cancelled := false
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var runs []FpRun
+		if err := tx.Select("id", "kind", "path", "model_key", "status").
+			Where("id = ?", id).Limit(1).Find(&runs).Error; err != nil {
+			return err
+		}
+		if len(runs) == 0 || !slices.Contains(fpRunActiveStatuses, runs[0].Status) {
+			return nil
+		}
+		run := runs[0]
+		if slices.Contains([]string{FpRunKindE2E, FpRunKindConfirm, FpRunKindChannel}, run.Kind) {
+			path := run.Path
+			if path == "" {
+				path = FpPathE2E
+				if run.Kind == FpRunKindChannel {
+					path = FpPathChannel
+				}
+			}
+			if _, err := LockFpModelStatus(tx, run.ModelKey, path); err != nil {
+				return err
+			}
+		}
+		result := tx.Model(&FpRun{}).
+			Where("id = ? AND status IN ?", id, fpRunActiveStatuses).
+			Updates(map[string]any{
+				"status":          FpRunStatusCancelled,
+				"decision_reason": truncateFpColumn(reason, 32),
+				"finished_at":     common.GetTimestamp(),
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		cancelled = result.RowsAffected == 1
+		return nil
+	})
+	return cancelled, err
+}
+
+// CountFpRunsByKindStatus counts runs by kind and status, restricted to
+// kinds and statuses (empty for every value).
+func CountFpRunsByKindStatus(kinds, statuses []string) (map[string]map[string]int64, error) {
+	query := DB.Model(&FpRun{})
+	if len(kinds) > 0 {
+		query = query.Where("kind IN ?", kinds)
+	}
+	if len(statuses) > 0 {
+		query = query.Where("status IN ?", statuses)
+	}
+	var rows []struct {
+		Kind   string
+		Status string
+		Total  int64
+	}
+	if err := query.Select("kind, status, COUNT(*) AS total").Group("kind, status").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	counts := map[string]map[string]int64{}
+	for _, row := range rows {
+		if counts[row.Kind] == nil {
+			counts[row.Kind] = map[string]int64{}
+		}
+		counts[row.Kind][row.Status] = row.Total
+	}
+	return counts, nil
+}
+
+// ---------------------------------------------------------------------------
+// Model status
+// ---------------------------------------------------------------------------
+
+// LockFpModelStatus returns the status row of the model on path, locked
+// until tx ends, creating it first when it does not exist. The row is the
+// per-model mutex and the first lock of the canonical order.
+func LockFpModelStatus(tx *gorm.DB, modelKey, path string) (*FpModelStatus, error) {
+	if modelKey == "" || path == "" {
+		return nil, errors.New("fp_model_status: model_key and path are required")
+	}
+	row := FpModelStatus{ModelKey: modelKey, Path: path, UpdatedAt: common.GetTimestamp()}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		return nil, err
+	}
+	var status FpModelStatus
+	if err := lockForUpdate(tx).Where("model_key = ? AND path = ?", modelKey, path).First(&status).Error; err != nil {
+		return nil, err
+	}
+	return &status, nil
+}
+
+// SaveFpModelStatusTx rewrites every column of the status row except id
+// (zero values included) and sets UpdatedAt to now. st must have been read
+// with LockFpModelStatus in tx.
+func SaveFpModelStatusTx(tx *gorm.DB, st *FpModelStatus) error {
+	if st.Id == 0 {
+		return errors.New("fp_model_status: saving needs the row id")
+	}
+	st.UpdatedAt = common.GetTimestamp()
+	return tx.Model(st).Select("*").Omit("id").Updates(st).Error
+}
+
+// GetFpModelStatus returns the status of the model on path without a lock,
+// or (nil, nil).
+func GetFpModelStatus(modelKey, path string) (*FpModelStatus, error) {
+	var rows []FpModelStatus
+	if err := DB.Where("model_key = ? AND path = ?", modelKey, path).Limit(1).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return &rows[0], nil
+}
+
+// ListFpModelStatuses returns every status row ordered by model and path.
+func ListFpModelStatuses() ([]FpModelStatus, error) {
+	rows := []FpModelStatus{}
+	err := DB.Order("model_key, path").Find(&rows).Error
+	return rows, err
+}
+
+// ---------------------------------------------------------------------------
+// Incidents
+// ---------------------------------------------------------------------------
+
+// CreateFpIncidentTx inserts inc with tx, setting OpenedAt when it is 0.
+func CreateFpIncidentTx(tx *gorm.DB, inc *FpIncident) error {
+	if inc.ModelKey == "" {
+		return errors.New("fp_incidents.model_key is required")
+	}
+	if inc.OpenedAt == 0 {
+		inc.OpenedAt = common.GetTimestamp()
+	}
+	return tx.Create(inc).Error
+}
+
+// GetLatestFpIncident returns the newest incident of the model, or
+// (nil, nil).
+func GetLatestFpIncident(modelKey string) (*FpIncident, error) {
+	return GetLatestFpIncidentTx(DB, modelKey, false)
+}
+
+// GetLatestFpIncidentTx is GetLatestFpIncident with tx; lock keeps the row
+// locked until tx ends.
+func GetLatestFpIncidentTx(tx *gorm.DB, modelKey string, lock bool) (*FpIncident, error) {
+	query := tx
+	if lock {
+		query = lockForUpdate(tx)
+	}
+	var incidents []FpIncident
+	if err := query.Where("model_key = ?", modelKey).Order("id DESC").Limit(1).Find(&incidents).Error; err != nil {
+		return nil, err
+	}
+	if len(incidents) == 0 {
+		return nil, nil
+	}
+	return &incidents[0], nil
+}
+
+// GetFpIncident returns gorm.ErrRecordNotFound when id does not exist.
+func GetFpIncident(id int64) (*FpIncident, error) {
+	var incident FpIncident
+	if err := DB.First(&incident, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &incident, nil
+}
+
+// AppendFpIncidentActionTx appends action, marshalled to JSON, to the
+// incident's actions array under the row lock. Unreadable stored actions are
+// an error, never overwritten.
+func AppendFpIncidentActionTx(tx *gorm.DB, id int64, action any) error {
+	var incident FpIncident
+	if err := lockForUpdate(tx).Select("id", "actions").First(&incident, "id = ?", id).Error; err != nil {
+		return err
+	}
+	actions := []common.RawMessage{}
+	if stored := strings.TrimSpace(string(incident.Actions)); stored != "" {
+		if err := common.UnmarshalJsonStr(stored, &actions); err != nil {
+			return fmt.Errorf("fp_incidents.actions of incident %d: %w", id, err)
+		}
+	}
+	encoded, err := common.Marshal(action)
+	if err != nil {
+		return err
+	}
+	actions = append(actions, encoded)
+	data, err := common.Marshal(actions)
+	if err != nil {
+		return err
+	}
+	return tx.Model(&FpIncident{}).Where("id = ?", id).Update("actions", LongText(data)).Error
+}
+
+// ResolveFpIncidentTx sets resolved_at once. It reports false, without an
+// error, when the incident is missing or already resolved.
+func ResolveFpIncidentTx(tx *gorm.DB, id, at int64) (bool, error) {
+	result := tx.Model(&FpIncident{}).Where("id = ? AND resolved_at = 0", id).Update("resolved_at", at)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// MarkFpIncidentRecoveredTx sets recovered_at once. It reports false,
+// without an error, when the incident is missing or already recovered.
+func MarkFpIncidentRecoveredTx(tx *gorm.DB, id, at int64) (bool, error) {
+	result := tx.Model(&FpIncident{}).Where("id = ? AND recovered_at = 0", id).Update("recovered_at", at)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// ListFpIncidents pages through the incidents of modelKey (an empty key for
+// every model), newest first, with the total count. Actions is not loaded;
+// read one incident with GetFpIncident. num <= 0 returns every row from
+// start on.
+func ListFpIncidents(modelKey string, start, num int) ([]FpIncident, int64, error) {
+	query := DB.Model(&FpIncident{})
+	if modelKey != "" {
+		query = query.Where("model_key = ?", modelKey)
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	incidents := []FpIncident{}
+	err := paginateFp(query.Omit("actions").Order("id DESC"), start, num).Find(&incidents).Error
+	return incidents, total, err
+}
+
+// ---------------------------------------------------------------------------
+// Budget days
+// ---------------------------------------------------------------------------
+
+// LockFpBudgetDay returns the ledger row of the day and pool, locked until tx
+// ends, creating it first when it does not exist.
+func LockFpBudgetDay(tx *gorm.DB, dayStart int64, pool string) (*FpBudgetDay, error) {
+	if pool == "" {
+		return nil, errors.New("fp_budget_days.pool is required")
+	}
+	row := FpBudgetDay{DayStart: dayStart, Pool: pool, UpdatedAt: common.GetTimestamp()}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		return nil, err
+	}
+	var day FpBudgetDay
+	if err := lockForUpdate(tx).Where("day_start = ? AND pool = ?", dayStart, pool).First(&day).Error; err != nil {
+		return nil, err
+	}
+	return &day, nil
+}
+
+// SaveFpBudgetDayTx rewrites every column of the ledger row except id and
+// sets UpdatedAt to now. d must have been read with LockFpBudgetDay in tx.
+func SaveFpBudgetDayTx(tx *gorm.DB, d *FpBudgetDay) error {
+	if d.Id == 0 {
+		return errors.New("fp_budget_days: saving needs the row id")
+	}
+	d.UpdatedAt = common.GetTimestamp()
+	return tx.Model(d).Select("*").Omit("id").Updates(d).Error
+}
+
+// ListFpBudgetDays returns the ledger rows of the days from from to to,
+// both included, ordered by day and pool.
+func ListFpBudgetDays(from, to int64) ([]FpBudgetDay, error) {
+	days := []FpBudgetDay{}
+	err := DB.Where("day_start >= ? AND day_start <= ?", from, to).Order("day_start, pool").Find(&days).Error
+	return days, err
+}
+
+// ---------------------------------------------------------------------------
+// Admin notices
+// ---------------------------------------------------------------------------
+
+// fpAdminNoticeSubject maps a subject longer than the column to "sha256:"
+// and its hex SHA-256, so lookups and stored rows use the same key and no
+// two subjects collide.
+func fpAdminNoticeSubject(subject string) string {
+	if len(subject) <= fpAdminNoticeSubjectSize {
+		return subject
+	}
+	sum := sha256.Sum256([]byte(subject))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// DueFpAdminNotice reports whether a notice of kind about subject may be
+// sent at now: none was sent yet, or the last one is at least minInterval
+// seconds old.
+func DueFpAdminNotice(kind, subject string, now, minInterval int64) (bool, error) {
+	var notices []FpAdminNotice
+	if err := DB.Where("kind = ? AND subject = ?", kind, fpAdminNoticeSubject(subject)).
+		Limit(1).Find(&notices).Error; err != nil {
+		return false, err
+	}
+	if len(notices) == 0 {
+		return true, nil
+	}
+	return notices[0].LastSentAt <= now-minInterval, nil
+}
+
+// MarkFpAdminNotice records a sent notice: it inserts the row or updates
+// last_sent_at, sent_count and last_detail. Call it only after a send.
+func MarkFpAdminNotice(kind, subject string, now int64, detail string) error {
+	if kind == "" {
+		return errors.New("fp_admin_notices.kind is required")
+	}
+	subject = fpAdminNoticeSubject(subject)
+	detail = cleanFpText(detail)
+	// sent_count always changes, so the update's row count tells whether the
+	// row exists on every database.
+	update := func() (bool, error) {
+		result := DB.Model(&FpAdminNotice{}).Where("kind = ? AND subject = ?", kind, subject).
+			Updates(map[string]any{
+				"last_sent_at": now,
+				"sent_count":   gorm.Expr("sent_count + 1"),
+				"last_detail":  detail,
+			})
+		return result.RowsAffected > 0, result.Error
+	}
+	if updated, err := update(); err != nil || updated {
+		return err
+	}
+	notice := FpAdminNotice{Kind: kind, Subject: subject, LastSentAt: now, SentCount: 1, LastDetail: detail}
+	result := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&notice)
+	if result.Error != nil || result.RowsAffected == 1 {
+		return result.Error
+	}
+	// Another node inserted the row in between.
+	_, err := update()
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Audit accounts
+// ---------------------------------------------------------------------------
+
+// CreateFpAuditAccount creates the audit user, its token and the account row
+// in one transaction. user.Group and the token's fields are set by the
+// caller; acc's ids, ActiveGroup, Status, CreatedAt and UserAuthVersion are
+// filled here. When acc.AccountGroup already has an active account, the
+// refusal is a *common.Message with the key of ErrFpAuditAccountGroupTaken.
+func CreateFpAuditAccount(user *User, token *Token, acc *FpAuditAccount) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		return createFpAuditAccountTx(tx, user, token, acc, common.GetTimestamp())
+	})
+	return fpAuditAccountCreateError(acc.AccountGroup, err)
+}
+
+// RotateFpAuditAccount retires the active account oldID and creates its
+// replacement in one transaction, as CreateFpAuditAccount does. It returns
+// the old token and user ids, which the caller disables after commit.
+func RotateFpAuditAccount(oldID int64, user *User, token *Token, acc *FpAuditAccount, now int64) (oldTokenID, oldUserID int, err error) {
+	creating := false
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		old, err := retireFpAuditAccountTx(tx, oldID, now)
+		if err != nil {
+			return err
+		}
+		oldTokenID, oldUserID = old.TokenId, old.UserId
+		creating = true
+		if err := createFpAuditAccountTx(tx, user, token, acc, now); err != nil {
+			return err
+		}
+		creating = false
+		return tx.Model(&FpAuditAccount{}).Where("id = ?", oldID).Update("replaced_by", acc.Id).Error
+	})
+	if err != nil {
+		if creating {
+			err = fpAuditAccountCreateError(acc.AccountGroup, err)
+		}
+		return 0, 0, err
+	}
+	return oldTokenID, oldUserID, nil
+}
+
+// RetireFpAuditAccount retires the active account id and returns its token
+// and user ids, which the caller disables after commit. A missing account
+// returns gorm.ErrRecordNotFound; a retired one an error.
+func RetireFpAuditAccount(id, now int64) (tokenID, userID int, err error) {
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		old, err := retireFpAuditAccountTx(tx, id, now)
+		if err != nil {
+			return err
+		}
+		tokenID, userID = old.TokenId, old.UserId
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return tokenID, userID, nil
+}
+
+func createFpAuditAccountTx(tx *gorm.DB, user *User, token *Token, acc *FpAuditAccount, now int64) error {
+	if acc.AccountGroup == "" {
+		return errors.New("fp_audit_accounts.account_group is required")
+	}
+	taken, err := fpAuditAccountGroupTaken(tx, acc.AccountGroup)
+	if err != nil {
+		return err
+	}
+	if taken {
+		return fpAuditAccountGroupTakenMessage(acc.AccountGroup)
+	}
+	if err := user.InsertWithTx(tx, 0); err != nil {
+		return err
+	}
+	token.UserId = user.Id
+	if err := tx.Create(token).Error; err != nil {
+		return err
+	}
+	var authVersion int64
+	if err := tx.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Scan(&authVersion).Error; err != nil {
+		return err
+	}
+	group := acc.AccountGroup
+	acc.Id = 0
+	acc.UserId = user.Id
+	acc.TokenId = token.Id
+	acc.ActiveGroup = &group
+	acc.Status = FpAuditAccountStatusActive
+	acc.CreatedAt = now
+	acc.RetiredAt = 0
+	acc.ReplacedBy = 0
+	acc.UserAuthVersion = authVersion
+	return tx.Create(acc).Error
+}
+
+func retireFpAuditAccountTx(tx *gorm.DB, id, now int64) (*FpAuditAccount, error) {
+	var old FpAuditAccount
+	if err := lockForUpdate(tx).First(&old, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	if old.Status != FpAuditAccountStatusActive {
+		return nil, fmt.Errorf("fp_audit_accounts: account %d is not active", id)
+	}
+	if err := tx.Model(&FpAuditAccount{}).Where("id = ?", id).Updates(map[string]any{
+		"status":        FpAuditAccountStatusRetired,
+		"active_group":  nil,
+		"token_key_enc": "",
+		"retired_at":    now,
+	}).Error; err != nil {
+		return nil, err
+	}
+	return &old, nil
+}
+
+func fpAuditAccountGroupTaken(tx *gorm.DB, group string) (bool, error) {
+	var ids []int64
+	if err := tx.Model(&FpAuditAccount{}).Where("active_group = ?", group).Limit(1).Pluck("id", &ids).Error; err != nil {
+		return false, err
+	}
+	return len(ids) > 0, nil
+}
+
+func fpAuditAccountGroupTakenMessage(group string) error {
+	return common.NewMessage(ErrFpAuditAccountGroupTaken.Key, map[string]any{"group": group})
+}
+
+// fpAuditAccountCreateError turns a failed create into the group refusal
+// when the group has an active account after all: a concurrent create that
+// passed the pre-check fails on the unique index with the driver's error.
+func fpAuditAccountCreateError(group string, err error) error {
+	if err == nil || group == "" {
+		return err
+	}
+	var message *common.Message
+	if errors.As(err, &message) {
+		return err
+	}
+	if taken, checkErr := fpAuditAccountGroupTaken(DB, group); checkErr == nil && taken {
+		return fpAuditAccountGroupTakenMessage(group)
+	}
+	return err
+}
+
+// GetFpAuditAccount returns gorm.ErrRecordNotFound when id does not exist.
+func GetFpAuditAccount(id int64) (*FpAuditAccount, error) {
+	var acc FpAuditAccount
+	if err := DB.First(&acc, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+// ListFpAuditAccounts returns every account, newest first.
+func ListFpAuditAccounts() ([]FpAuditAccount, error) {
+	accounts := []FpAuditAccount{}
+	err := DB.Order("id DESC").Find(&accounts).Error
+	return accounts, err
+}
+
+// GetActiveFpAuditAccount returns the active account of group, or
+// (nil, nil).
+func GetActiveFpAuditAccount(group string) (*FpAuditAccount, error) {
+	var accounts []FpAuditAccount
+	if err := DB.Where("active_group = ?", group).Limit(1).Find(&accounts).Error; err != nil {
+		return nil, err
+	}
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	return &accounts[0], nil
+}
+
+// UpdateFpAuditAccountCheck records the last health check of the account.
+func UpdateFpAuditAccountCheck(id int64, status string, at int64) error {
+	return DB.Model(&FpAuditAccount{}).Where("id = ?", id).Updates(map[string]any{
+		"last_check_at":     at,
+		"last_check_status": truncateFpColumn(status, 32),
+	}).Error
+}
+
+// ---------------------------------------------------------------------------
+// Passive statistics, alarms and token framings
+// ---------------------------------------------------------------------------
+
+// FpPassiveStatKey is the unique key of an fp_passive_stats row.
+type FpPassiveStatKey struct {
+	BucketHour int64
+	NodeId     string
+	ChannelId  int
+	ModelKey   string
+}
+
+// MergeFpPassiveStat adds a delta to the row of key in one transaction: it
+// reads the row with lockForUpdate, lets apply merge the delta into it in
+// memory, then updates it, or inserts it when it does not exist. An insert
+// that loses a race on idx_fp_passive_stats_key is retried once as an
+// update. apply runs inside the transaction and must not use DB. UpdatedAt
+// is set to now.
+func MergeFpPassiveStat(key FpPassiveStatKey, apply func(row *FpPassiveStat) error, now int64) error {
+	if key.NodeId == "" || key.ModelKey == "" {
+		return errors.New("fp_passive_stats: node_id and model_key are required")
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		merged, err := mergeExistingFpPassiveStat(tx, key, apply, now)
+		if err != nil || merged {
+			return err
+		}
+		row := FpPassiveStat{BucketHour: key.BucketHour, NodeId: key.NodeId, ChannelId: key.ChannelId, ModelKey: key.ModelKey}
+		if err := apply(&row); err != nil {
+			return err
+		}
+		row.Id = 0
+		row.BucketHour, row.NodeId, row.ChannelId, row.ModelKey = key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey
+		row.UpdatedAt = now
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+		if result.Error != nil || result.RowsAffected == 1 {
+			return result.Error
+		}
+		merged, err = mergeExistingFpPassiveStat(tx, key, apply, now)
+		if err == nil && !merged {
+			err = errors.New("fp_passive_stats: the row of a conflicting insert is missing")
+		}
+		return err
+	})
+}
+
+func mergeExistingFpPassiveStat(tx *gorm.DB, key FpPassiveStatKey, apply func(row *FpPassiveStat) error, now int64) (bool, error) {
+	var rows []FpPassiveStat
+	if err := lockForUpdate(tx).
+		Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
+			key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).
+		Limit(1).Find(&rows).Error; err != nil {
+		return false, err
+	}
+	if len(rows) == 0 {
+		return false, nil
+	}
+	row := rows[0]
+	id := row.Id
+	if err := apply(&row); err != nil {
+		return false, err
+	}
+	row.Id = id
+	row.BucketHour, row.NodeId, row.ChannelId, row.ModelKey = key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey
+	row.UpdatedAt = now
+	if err := tx.Model(&row).Select("*").Omit("id").Updates(&row).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// FpPassiveAlarmFilter selects alarms; empty fields match everything.
+type FpPassiveAlarmFilter struct {
+	ModelKey string
+	Detector string
+	Action   string
+	// Since keeps alarms created at or after it (0 = all).
+	Since int64
+}
+
+// FpPassiveFlag is a purity flag a passive alarm raises for a model, with
+// the creation time of its oldest unexpired alarm.
+type FpPassiveFlag struct {
+	Name  string `json:"name"`
+	Since int64  `json:"since"`
+}
+
+// OpenFpPassiveAlarm returns the newest unexpired alarm of the model,
+// channel and detector, or (nil, nil).
+func OpenFpPassiveAlarm(modelKey string, channelID int, detector string, now int64) (*FpPassiveAlarm, error) {
+	var alarms []FpPassiveAlarm
+	if err := DB.Where("model_key = ? AND channel_id = ? AND detector = ? AND expires_at > ?",
+		modelKey, channelID, detector, now).Order("id DESC").Limit(1).Find(&alarms).Error; err != nil {
+		return nil, err
+	}
+	if len(alarms) == 0 {
+		return nil, nil
+	}
+	return &alarms[0], nil
+}
+
+// CreateFpPassiveAlarm inserts a, setting CreatedAt and LastSeenAt when they
+// are 0.
+func CreateFpPassiveAlarm(a *FpPassiveAlarm) error {
+	now := common.GetTimestamp()
+	if a.CreatedAt == 0 {
+		a.CreatedAt = now
+	}
+	if a.LastSeenAt == 0 {
+		a.LastSeenAt = a.CreatedAt
+	}
+	return DB.Create(a).Error
+}
+
+// RefreshFpPassiveAlarm writes the given columns of an open episode
+// (last_seen_at, expires_at, statistic, p_value, ...).
+func RefreshFpPassiveAlarm(id int64, fields map[string]any) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	if err := checkFpUpdateFields("fp_passive_alarms", fields); err != nil {
+		return err
+	}
+	return DB.Model(&FpPassiveAlarm{}).Where("id = ?", id).Updates(fields).Error
+}
+
+// SetFpPassiveAlarmAction records how the alarm was handled.
+func SetFpPassiveAlarmAction(id int64, action string, confirmRunID int64) error {
+	return DB.Model(&FpPassiveAlarm{}).Where("id = ?", id).
+		Updates(map[string]any{"action": action, "confirm_run_id": confirmRunID}).Error
+}
+
+// ListFpPassiveAlarms pages through the alarms that match filter, newest
+// first, with the total count. num <= 0 returns every row from start on.
+func ListFpPassiveAlarms(filter FpPassiveAlarmFilter, start, num int) ([]FpPassiveAlarm, int64, error) {
+	query := DB.Model(&FpPassiveAlarm{})
+	if filter.ModelKey != "" {
+		query = query.Where("model_key = ?", filter.ModelKey)
+	}
+	if filter.Detector != "" {
+		query = query.Where("detector = ?", filter.Detector)
+	}
+	if filter.Action != "" {
+		query = query.Where("action = ?", filter.Action)
+	}
+	if filter.Since > 0 {
+		query = query.Where("created_at >= ?", filter.Since)
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	alarms := []FpPassiveAlarm{}
+	err := paginateFp(query.Order("id DESC"), start, num).Find(&alarms).Error
+	return alarms, total, err
+}
+
+// ListActiveFpPassiveFlags returns the flags the model's unexpired alarms
+// raise, one per flag name with the oldest creation time, sorted by name.
+// They carry no channel id.
+func ListActiveFpPassiveFlags(modelKey string, now int64) ([]FpPassiveFlag, error) {
+	var rows []struct {
+		Flag  string
+		Since int64
+	}
+	if err := DB.Model(&FpPassiveAlarm{}).
+		Select("flag, MIN(created_at) AS since").
+		Where("model_key = ? AND flag <> ? AND expires_at > ?", modelKey, "", now).
+		Group("flag").Order("flag").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	flags := make([]FpPassiveFlag, 0, len(rows))
+	for _, row := range rows {
+		flags = append(flags, FpPassiveFlag{Name: row.Flag, Since: row.Since})
+	}
+	return flags, nil
+}
+
+// CountFpPassiveConfirmsSince counts the alarms created at or after since
+// that enqueued a confirm audit (a joined confirm adds no spend).
+func CountFpPassiveConfirmsSince(since int64) (int64, error) {
+	var count int64
+	err := DB.Model(&FpPassiveAlarm{}).
+		Where("action = ? AND created_at >= ?", FpPassiveActionConfirmEnqueued, since).
+		Count(&count).Error
+	return count, err
+}
+
+// LastFpPassiveConfirm returns the model's newest alarm that enqueued or
+// joined a confirm audit, or (nil, nil).
+func LastFpPassiveConfirm(modelKey string) (*FpPassiveAlarm, error) {
+	var alarms []FpPassiveAlarm
+	if err := DB.Where("model_key = ? AND action IN ?", modelKey,
+		[]string{FpPassiveActionConfirmEnqueued, FpPassiveActionConfirmJoined}).
+		Order("created_at DESC, id DESC").Limit(1).Find(&alarms).Error; err != nil {
+		return nil, err
+	}
+	if len(alarms) == 0 {
+		return nil, nil
+	}
+	return &alarms[0], nil
+}
+
+// DeleteFpPassiveAlarmsBefore deletes the alarms that expired before cut and
+// returns how many it deleted.
+func DeleteFpPassiveAlarmsBefore(cut int64) (int64, error) {
+	result := DB.Where("expires_at < ?", cut).Delete(&FpPassiveAlarm{})
+	return result.RowsAffected, result.Error
+}
+
+// ActivateFpTokenFraming inserts f as the active framing of its reference
+// and marks the reference's previously active framings superseded, in one
+// transaction. It sets Status, and CreatedAt when it is 0.
+func ActivateFpTokenFraming(f *FpTokenFraming) error {
+	if f.ReferenceId == 0 {
+		return errors.New("fp_token_framings.reference_id is required")
+	}
+	if f.CreatedAt == 0 {
+		f.CreatedAt = common.GetTimestamp()
+	}
+	f.Status = FpTokenFramingStatusActive
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var ids []int64
+		if err := lockForUpdate(tx).Model(&FpTokenFraming{}).
+			Where("reference_id = ? AND status = ?", f.ReferenceId, FpTokenFramingStatusActive).
+			Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			if err := tx.Model(&FpTokenFraming{}).Where("id IN ?", ids).
+				Update("status", FpTokenFramingStatusSuperseded).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(f).Error
+	})
+}
+
+// GetActiveFpTokenFraming returns the active framing of the reference, or
+// (nil, nil).
+func GetActiveFpTokenFraming(referenceID int64) (*FpTokenFraming, error) {
+	var framings []FpTokenFraming
+	if err := DB.Where("reference_id = ? AND status = ?", referenceID, FpTokenFramingStatusActive).
+		Order("id DESC").Limit(1).Find(&framings).Error; err != nil {
+		return nil, err
+	}
+	if len(framings) == 0 {
+		return nil, nil
+	}
+	return &framings[0], nil
+}
+
+// ListFpTokenFramings returns the framings of modelKey (an empty key for
+// every model), newest first.
+func ListFpTokenFramings(modelKey string) ([]FpTokenFraming, error) {
+	query := DB.Model(&FpTokenFraming{})
+	if modelKey != "" {
+		query = query.Where("model_key = ?", modelKey)
+	}
+	framings := []FpTokenFraming{}
+	err := query.Order("id DESC").Find(&framings).Error
+	return framings, err
 }
 
 // paginateFp applies an offset and a limit when num is positive.

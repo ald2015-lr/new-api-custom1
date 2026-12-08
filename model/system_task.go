@@ -29,6 +29,20 @@ const (
 	// SystemTaskTypeFingerprintRegister registers a model fingerprint
 	// baseline. It is started by an administrator, never scheduled.
 	SystemTaskTypeFingerprintRegister = "fingerprint_register"
+	// Scheduled tasks of the fingerprint audits: the end-to-end, confirm and
+	// channel diagnosis runners, reference calls (drift, LINEUP pool), daily
+	// maintenance, transparency log checkpoints and external anchors, the
+	// probe batch lifecycle, passive detection and token framing capture.
+	SystemTaskTypeFingerprintE2E            = "fingerprint_e2e_audit"
+	SystemTaskTypeFingerprintConfirm        = "fingerprint_confirm"
+	SystemTaskTypeFingerprintChannelDiag    = "fingerprint_channel_diag"
+	SystemTaskTypeFingerprintReference      = "fingerprint_reference"
+	SystemTaskTypeFingerprintMaintenance    = "fingerprint_maintenance"
+	SystemTaskTypeFingerprintLogCheckpoint  = "fingerprint_log_checkpoint"
+	SystemTaskTypeFingerprintLogAnchor      = "fingerprint_log_anchor"
+	SystemTaskTypeFingerprintBatchLifecycle = "fingerprint_batch_lifecycle"
+	SystemTaskTypeFingerprintPassive        = "fingerprint_passive"
+	SystemTaskTypeFingerprintFraming        = "fingerprint_framing"
 
 	systemTaskCleanupBatchSize = 500
 )

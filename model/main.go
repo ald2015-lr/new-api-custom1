@@ -400,6 +400,14 @@ func migrateDB() error {
 		&FpCheckpoint{},
 		&FpAnchor{},
 		&FpRunner{},
+		&FpLogState{},
+		&FpAuditAccount{},
+		&FpPassiveAlarm{},
+		&FpTokenFraming{},
+		&FpAuditTarget{},
+		&FpRunRequest{},
+		&FpBudgetDay{},
+		&FpAdminNotice{},
 	)
 	if err != nil {
 		return err
