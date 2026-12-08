@@ -48,7 +48,9 @@ func (e *NovelAIUpstreamError) Unwrap() error { return e.Err }
 // is reserved as the image count before each attempt, and a successful
 // response settles at the images it carries. NovelAI reports no usage, so
 // the tokens are counted from the request (novelai.RequestTokens) for the
-// images the call settles at.
+// images the call settles at. A NovelAI channel whose free fallback answered
+// a 402 sends its own bodies: their count and the fallback's notes go to the
+// consume log instead (novelai.Adaptor.ServedTokens, ConsumeLogContent).
 //
 // Another channel is tried only when this one answered with an error status
 // (under the usual retry policy) or provably received nothing; once the
@@ -144,6 +146,13 @@ func NovelAIImageHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 	// per-image price settles, as for OpenAI images.
 	images := info.SettledImageCount()
 	logContent := []*common.Message{common.NewMessage("Image count {{count}}", map[string]any{"count": images})}
+	if channelAdaptor, ok := adaptor.(*novelai.Adaptor); ok {
+		// A NovelAI channel's free fallback may have generated something
+		// smaller than the client asked for: its body is what is counted,
+		// and the log notes what changed.
+		tokens = channelAdaptor.ServedTokens(tokens)
+		logContent = append(channelAdaptor.ConsumeLogContent(), logContent...)
+	}
 	service.PostTextConsumeQuota(c, info, tokens.Usage(images), logContent)
 	return nil
 }

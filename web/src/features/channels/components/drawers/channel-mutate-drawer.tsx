@@ -367,6 +367,7 @@ const SENSITIVE_FORM_FIELDS = [
   'novelai_presets_disabled',
   'novelai_hd_disabled',
   'novelai_upscale_enabled',
+  'novelai_free_fallback',
   'novelai_queue_limit',
   'upstream_quota_error_mask_enabled',
   'upstream_quota_error_message',
@@ -2296,6 +2297,31 @@ export function ChannelMutateDrawer({
               <FormDescription>
                 {t(
                   'Off by default. After generation (and after HD when it is on), NovelAI\'s own upscaler doubles each image\'s width and height: it sharpens the image without redrawing it, and users are billed as before. NovelAI charges the account by the size of the image sent: 1 Anlas up to 1 MP, 3 Anlas for an HD image (4 for the largest), Opus included. NovelAI is not yet confirmed to accept images over 1 MP, such as HD images; when it refuses one, the Anlas run out or the upscale fails, the image from before it is returned. Not applied to masked edits, transparent backgrounds or WebP output. A request can skip it with "upscale": false.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch
+                disabled={sensitiveLocked}
+                checked={field.value === true}
+                onCheckedChange={field.onChange}
+              />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+      <FormField
+        control={form.control}
+        name='novelai_free_fallback'
+        render={({ field }) => (
+          <FormItem className='flex items-center justify-between px-4 py-3'>
+            <div className='space-y-0.5'>
+              <FormLabel>
+                {t("Generate within Opus's free limits when Anlas run out")}
+              </FormLabel>
+              <FormDescription>
+                {t(
+                  "Off by default. When NovelAI refuses a generation for lack of Anlas (HTTP 402), it is sent again on the same key within NovelAI Opus's free limits instead of failing: a canvas over 1024x1024 (1 MP) is scaled down to about 1 MP at about the same aspect ratio, more than 28 steps become 28, several images are generated one at a time, and Enhance Max is turned off. Images can therefore be smaller and use fewer steps than asked, and get no HD. Only NovelAI Opus generates them for free (V5 models only while the account's V5 allowance lasts); other subscriptions pay for them in Anlas as usual. Requests that cost Anlas even on Opus (Precise Reference, more than 4 vibes) still fail with 402 when the account cannot pay. A native stream asking for several images returns the first one. Users are billed per image generated, and their usage log notes what was changed. For 10 minutes after a 402, the key's requests that cost as much go straight to the free limits, and a multi-key channel sends them to its other keys first; updating the balance of a single-key channel ends this once the account has Anlas again."
                 )}
               </FormDescription>
             </div>

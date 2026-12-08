@@ -1035,7 +1035,7 @@ func TestNovelAIChannelConvertsOpenAIImages(t *testing.T) {
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = streamingTimeout })
 	// $0.02 per image, and $0.06 per image as an expression.
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"nai-diffusion-4-5-full":0.02,"nai-diffusion-5-curated":0.02,"nai-diffusion-3":0.02,"nai-diffusion-4-full":0.02,"nai-diffusion-furry-3":0.02,"nai-diffusion-4-curated-preview":0.02,"nai-diffusion-4-5-curated":0.02}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"nai-diffusion-4-5-full":0.02,"nai-diffusion-5-curated":0.02,"nai-diffusion-3":0.02,"nai-diffusion-4-full":0.02,"nai-diffusion-furry-3":0.02,"nai-diffusion-4-curated-preview":0.02,"nai-diffusion-4-5-curated":0.02,"nai-diffusion-5-full-medium":0.02}`))
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
 		"billing_setting.billing_mode": `{"nai-diffusion-5-full":"tiered_expr"}`,
 		"billing_setting.billing_expr": `{"nai-diffusion-5-full":"tier(\"image\", fixed(0.06)) * image_count"}`,
@@ -2152,6 +2152,121 @@ export function outbound(ctx, req) {
 		assert.Equal(t, []string{"/ai/generate-image"}, paths(requested(calls)))
 		assert.Equal(t, "infill", requested(calls)[0].body["action"])
 		assert.Contains(t, lastLog().Content, "Not upscaled, not applicable: 1")
+	})
+
+	// The free fallback is a channel's opt-in: novelai-free serves V4 Curated
+	// Preview ahead of novelai-retry, and novelai-free-masked V5 Full Medium
+	// while hiding upstream balance errors. A generation NovelAI refuses with
+	// 402 for want of Anlas goes again within Opus's free limits, on every
+	// route, and the user pays for the images generated; the consume log says
+	// what changed without naming Anlas, and the admins' diagnostic why. A
+	// fallback that makes no image returns NovelAI's 402 and charges nothing.
+	freePriority := int64(20)
+	for _, freeChannel := range []model.Channel{
+		{Name: "novelai-free", Key: "pst-free", Models: "nai-diffusion-4-curated-preview", OtherSettings: `{"novelai_free_fallback":true}`},
+		{Name: "novelai-free-masked", Key: "pst-free-masked", Models: "nai-diffusion-5-full-medium", OtherSettings: `{"novelai_free_fallback":true,"upstream_quota_error_mask_enabled":true}`},
+	} {
+		freeChannel.Status, freeChannel.Type, freeChannel.Group, freeChannel.Priority = common.ChannelStatusEnabled, constant.ChannelTypeNovelAI, "default", &freePriority
+		freeChannel.BaseURL = common.GetPointer(server.URL)
+		require.NoError(t, model.DB.Create(&freeChannel).Error)
+		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: freeChannel.Id, Model: freeChannel.Models, Group: "default", Enabled: true, Priority: &freePriority}).Error)
+	}
+	refused := []byte(`{"statusCode":402,"message":"Not enough Anlas. Required: 62, Available: 0"}`)
+	freeImage := novelAIZip(t, novelAIPNG(t, 1024, 1024, color.NRGBA{G: 120, B: 200, A: 255}))
+	canvasOf := func(request novelAIRecordedRequest) [3]any {
+		parameters := request.body["parameters"].(map[string]any)
+		return [3]any{parameters["width"], parameters["height"], parameters["n_samples"]}
+	}
+	diagnosticCode := func(t *testing.T, log model.Log) any {
+		t.Helper()
+		var other map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+		adminInfo, ok := other["admin_info"].(map[string]any)
+		require.True(t, ok, log.Other)
+		diagnostics := adminInfo["conversion_diagnostics"].([]any)
+		require.Len(t, diagnostics, 1)
+		return diagnostics[0].(map[string]any)["code"]
+	}
+
+	for _, tc := range []struct{ name, model string }{
+		{"a refused generation is generated within Opus's free limits", "nai-diffusion-4-curated-preview"},
+		{"a channel that hides upstream balance errors names no Anlas either", "nai-diffusion-5-full-medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream.queue(http.StatusPaymentRequired, "application/json", refused)
+			upstream.queue(http.StatusOK, "application/zip", freeImage)
+			upstream.queue(http.StatusOK, "application/zip", freeImage)
+			calls, before := upstream.calls(), walletQuota()
+
+			response := decode(send("/v1/images/generations", "application/json", []byte(`{"model":"`+tc.model+`","prompt":"1girl","n":2,"size":"1536x1536"}`)))
+
+			sent := requested(calls)
+			require.Len(t, sent, 3)
+			assert.Equal(t, [3]any{1536.0, 1536.0, 2.0}, canvasOf(sent[0]))
+			for _, request := range sent[1:] {
+				assert.Equal(t, [3]any{1024.0, 1024.0, 1.0}, canvasOf(request))
+			}
+			require.Len(t, response.Data, 2)
+			assert.Equal(t, []string{"1024x1024", "1024x1024"}, []string{response.Data[0].Size, response.Data[1].Size})
+			log := lastLog()
+			assert.Equal(t, 20_000, log.Quota, "two images at $0.02")
+			assert.Equal(t, before-20_000, walletQuota())
+			assert.Equal(t, 2*1290, log.CompletionTokens, "two 1024x1024 images")
+			for _, note := range []string{"Generated within NovelAI's free limits", "Size 1536x1536 → 1024x1024", "2 images generated one at a time", "Image count 2"} {
+				assert.Contains(t, log.Content, note)
+			}
+			assert.NotContains(t, log.Content, "Anlas", "the account's Anlas are the operator's business")
+			assert.Equal(t, "novelai_free_fallback", diagnosticCode(t, log))
+		})
+	}
+
+	t.Run("the native routes get the free fallback too", func(t *testing.T) {
+		upstream.queue(http.StatusPaymentRequired, "application/json", refused)
+		upstream.queue(http.StatusOK, "application/zip", freeImage)
+		upstream.queue(http.StatusOK, "application/zip", freeImage)
+		calls, before := upstream.calls(), walletQuota()
+
+		recorder := send("/ai/generate-image", "application/json", []byte(`{"input":"1girl","model":"nai-diffusion-4-curated-preview","action":"generate","parameters":{"width":1536,"height":1536,"n_samples":2}}`))
+
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Equal(t, calls+3, upstream.calls())
+		assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"), "the client accepts JSON")
+		var answer struct {
+			Images []struct {
+				Image string `json:"image"`
+			} `json:"images"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &answer))
+		assert.Len(t, answer.Images, 2)
+		log := lastLog()
+		assert.Equal(t, 20_000, log.Quota)
+		assert.Equal(t, before-20_000, walletQuota())
+		assert.Equal(t, 2*1290, log.CompletionTokens, "the canvas generated")
+		for _, note := range []string{"Generated within NovelAI's free limits", "2 images generated one at a time", "Image count 2"} {
+			assert.Contains(t, log.Content, note)
+		}
+
+		events := "event: final\ndata: {\"event_type\":\"final\",\"samp_ix\":0,\"image\":\"aGk=\"}\n\n"
+		upstream.queue(http.StatusPaymentRequired, "application/json", refused)
+		upstream.queue(http.StatusOK, "text/event-stream", []byte(events))
+		calls, before = upstream.calls(), walletQuota()
+		recorder = send("/ai/generate-image-stream", "application/json", []byte(`{"input":"1girl","model":"nai-diffusion-4-curated-preview","action":"generate","parameters":{"n_samples":2}}`))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Equal(t, events, recorder.Body.String())
+		assert.Equal(t, calls+2, upstream.calls(), "one free call for the first image")
+		assert.Equal(t, 1.0, upstream.last().body["parameters"].(map[string]any)["n_samples"])
+		assert.Equal(t, 10_000, lastLog().Quota, "the one image generated")
+		assert.Contains(t, lastLog().Content, "1 of 2 images generated")
+		assert.Equal(t, before-10_000, walletQuota())
+
+		upstream.queue(http.StatusPaymentRequired, "application/json", refused)
+		upstream.queue(http.StatusPaymentRequired, "application/json", []byte(`{"statusCode":402,"message":"Not enough Anlas. Required: 20, Available: 0"}`))
+		calls, before = upstream.calls(), walletQuota()
+		recorder = send("/ai/generate-image", "application/json", []byte(`{"input":"1girl","model":"nai-diffusion-4-curated-preview","action":"generate","parameters":{"width":1536,"height":1536,"n_samples":1}}`))
+		require.Equal(t, http.StatusPaymentRequired, recorder.Code, recorder.Body.String())
+		assert.Equal(t, string(refused), recorder.Body.String(), "NovelAI's first 402 as sent")
+		assert.Equal(t, calls+2, upstream.calls())
+		assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "nothing charged")
 	})
 }
 

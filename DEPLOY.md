@@ -183,6 +183,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `web/src/features/system-settings/auth/keep-login-field.tsx`，以及 `auth/basic-auth-section.tsx`（把它放在第一项）、`auth/section-registry.tsx`、`auth/index.tsx`、`features/system-settings/types.ts`、`features/channels/components/channel-moderation-settings.tsx`（安全标识说明），测试 `auth/__tests__/keep-login-settings.test.tsx`、`auth/__tests__/registration-abuse-settings.test.tsx` | 「重启或更新后保持用户登录」开关、`SESSION_SECRET` 覆盖提示和「下次重启生效」提示（见第二十二节）。上游改基本身份验证设置页时保留这一项 |
 | `controller/task_plugin.go`（`GetTaskPluginOptions` 和 `relayRouteOptions` 里的 `models`），测试 `controller/task_plugin_test.go`（`TestGetTaskPluginOptionsReportChannelCapabilities`）；前端 `web/src/features/channels/api.ts`（`TaskPluginOption.models` 可缺失或为 null）、`features/channels/components/channel-plugin-extensions.tsx`、`components/dialogs/configure-models-dialog.tsx`、`components/drawers/{channel-provider-picker,channel-mutate-drawer}.tsx`，测试 `components/__tests__/{provider-selection,channel-configuration,plugin-channel-routes}.test.tsx` | provider 插件可以不写 `meta.models`：`/api/task_plugin_options` 对插件和不限模型的路由都返回 `"models": []`（上游返回 null），前端读插件选项的地方都按空列表处理。上游 rc.52 及以前，只要装了一个这样的插件，点「创建渠道」或任何渠道（包括普通的 OpenAI 渠道）的「更换提供商」，提供商列表都会读它的 `models.length` 报 TypeError，整个控制台变成「糟糕！出错了」，所有管理员都建不了渠道（编辑抽屉本身能打开，创建渠道的抽屉一打开就是提供商列表）。上游改这几处时保留接口里的空数组和前端的 `?? []`；上游自己修好后以上游为准 |
 | `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时（`relay/relay_task.go` 的 `ResolveOriginTask` 给 remix 锁定原任务的渠道时只换 KEY 和地址），`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
+| `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`）及 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`common/log_text.zh-CN.json`（免费规格重发的 4 行日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文）、`i18n/i18n_test.go`、`router/relay_router_test.go`、`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除免费规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 不足时按 Opus 免费规格出图」（见第二十三节；其余在定制版自己的 `relay/channel/novelai/free.go`、`adaptor.go`、`slots.go`、`enhance.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉或使用日志内容渲染时保留这一项 |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -1315,3 +1316,39 @@ services:
 3. 启动日志：`docker compose logs new-api | grep -iE 'signing key|SESSION_SECRET'`（中文日志搜「登录签名密钥」或 `SESSION_SECRET`）。正常时是 `using the login signing key kept in the database`（「使用数据库里保存的登录签名密钥」），第一次是 `saved a new login signing key in the database`。
 4. 查数据库里有没有这一行（只查这两列，不要查 `value`，也不要把它贴到任何地方）：`SELECT name, created_at FROM server_secrets;`。日志说密钥无效（`the kept login signing key is invalid`）时，执行上面的 `DELETE` 再重启。
 5. 多节点：所有节点都已升级并重启；`SESSION_SECRET` 要么都设成同一个值，要么都不设。
+
+---
+
+## 二十三、NovelAI 渠道
+
+NovelAI 渠道（类型 64）的功能说明放在这一节。
+
+### Anlas 不足时按 Opus 免费规格出图
+
+**是什么：** 开关「Anlas 不足时按 Opus 免费规格出图」，**默认关**。打开后，NovelAI 因 Anlas 不足拒绝一次生成（HTTP 402）时不再直接报错，而是在同一个 KEY 上按 NovelAI Opus 的免费规格重发，成功就把图给用户。Opus 订阅每次请求的一张图、不超过 1024×1024（1,048,576 像素）、不超过 28 步时不花 Anlas（V5 模型只在账号的 V5 免费用量没用完时）。其他订阅（Tablet、Scroll）没有免费出图：重发的小图照常花 Anlas，账号剩下的 Anlas 够付才出图。
+
+**位置：** 渠道 → 编辑 NovelAI 渠道 →「请求与响应」→「请求处理」里 NovelAI 的几个开关（「放大（2 倍超分）」下面）。
+
+**怎么降：**
+
+| 请求里 | 重发时 |
+|---|---|
+| 画布超过 1 MP | 按接近原比例缩到约 1 MP，边长为 64 的倍数（1536×1536→1024×1024，1024×1536→832×1216，1920×1088→1344×768）；图生图、局部重绘的原图和蒙版一起缩放 |
+| 步数超过 28 | 28 |
+| 一次多张（`n`、`n_samples`） | 逐张生成，种子依次为 seed、seed+1…（与 NovelAI 一次出多张时相同），用时约为张数倍；OpenAI 流式请求此时没有预览图 |
+| Enhance Max（`upscaled_enhance`） | 关闭 |
+| Precise Reference、超过 4 张 Vibe、模型 | 不改：这些 Opus 也要 Anlas，账号付不起时按原样报 402 |
+
+**仍然报 402 的情况：** 账号连缩小后的请求也付不起（不是 Opus 且 Anlas 不够、V5 免费用量已用完、带 Precise Reference 等）；订阅已过期；请求本来就在免费规格内（不重发）。这时用户收到的是 NovelAI 第一次的 402 原文（KEY 已记为 Anlas 不足、请求直接按免费规格发送时，见下面「之后的请求」，是那一次的回答），换渠道重试、「隐藏上游余额不足报错」都和以前一样。
+
+**计费与日志：** 按实际生成的张数计费（逐张时中途被拒或客户端断开，少生成几张就少扣几张），用量 token 按实际生成的尺寸。用户的使用日志多出「已按 NovelAI 免费规格生成、尺寸 1536x1536 → 1024x1024、步数 40 → 28、4 张逐张生成」这样的说明，原来要做 HD 的还有「高清不可用，已按普通尺寸返回」（开着 2 倍放大且有图片放大成功时是「高清不可用」），都不提 Anlas。原因只记给管理员：这条日志的 `other.admin_info.conversion_diagnostics` 里有一条 `novelai_free_fallback`，含 NovelAI 402 的文字和约需的 Anlas（KEY 已记为 Anlas 不足、直接按免费规格发送的请求，写的是记录到几点和被拒请求约需的 Anlas）。控制台的日志详情不显示转换诊断，要看服务器日志里同一请求的 `格式转换诊断: code="novelai_free_fallback" …` 一行，或管理员接口 `/api/log/` 返回的这条日志的 `other` 字段。服务器日志还有「改按 Opus 免费规格重发」或「直接按 Opus 免费规格发送」一行；逐张生成中途停止、重发没有成功时各有一行警告，直接发送的那次被 NovelAI 拒绝时不写警告，用户收到的就是那一次的回答（中文日志需 `DEFAULT_LANGUAGE=zh-CN`，否则诊断行开头是 `conversion diagnostic:`；查看：`docker compose logs new-api | grep -E '免费规格|free limits|free fallback'`，诊断行也会列出）。客户端在图片送达前断开时，服务器日志「按 N 张图片计费」那行警告里的 N 是实际计费的张数（重发时是实际生成的张数，不是预留的张数）。
+
+**之后的请求：** 一次 402 之后 10 分钟内，这个 KEY 上不比被拒请求便宜的请求直接按免费规格发送，不再先被拒一次；更便宜的请求照常先按原样发。多 KEY 渠道里，不比被拒请求便宜的新请求（从请求里读不出价格的也算）先发给其他还有空位的 KEY（按原尺寸出图），其他 KEY 的队列都满了（或所有 KEY 都 Anlas 不足）才用这个 KEY 按免费规格出图；更便宜的请求照常可以分到这个 KEY，按原样发送，例如 Opus 本来就不花 Anlas 的请求（不超过 1024×1024、28 步、一张）在空闲的这个 KEY 上直接按原尺寸出图，不用排在其他 KEY 后面。单 KEY 渠道在账号充值后到渠道列表更新一次余额即可恢复（多 KEY 渠道没有余额查询，等 10 分钟），按原样发送的请求成功一次也会恢复。只对 NovelAI 官方地址生效，其他转发地址每次都先按原样发送。这些记录只在内存里，重启后清空，多节点各记各的。
+
+**HD、放大：** 按免费规格出的图不做 HD（HD 要花 Anlas）；2 倍放大照旧尝试，Anlas 不够时返回放大前的图。
+
+**多渠道：** 重发成功的请求不会再换渠道。需要原尺寸时，把有 Anlas 的渠道放在更高优先级，或不打开这个开关。逐张生成期间这个 KEY 一直被占用，排队的请求等得更久。
+
+**限制：** 原生 `/ai/generate-image-stream` 一次要多张时只返回第一张（按 1 张计费）；原图或蒙版用缓存密钥（`image_cache_secret_key`、`mask_cache_secret_key`，例如原生 multipart 请求里作为表单文件上传）时，超过 1 MP 的图生图、局部重绘无法缩放，不重发；带透明像素的蒙版不缩放，超过 1 MP 时不重发；V5 每张都占用 Opus 的 V5 免费用量。以下尚未在 NovelAI 上实测：服务器对免费尺寸的图生图是否收费、402 是否完全不扣 Anlas、Opus 账号 402 的确切文字。
+
+**升级与回滚：** 无数据库变化；默认关，现有渠道行为不变；回滚后旧版本忽略这个设置。

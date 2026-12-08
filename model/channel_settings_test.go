@@ -74,6 +74,28 @@ func TestChannelValidateSettingsBoundsTheNovelAIQueueLimit(t *testing.T) {
 	}
 }
 
+// Saving a channel takes the NovelAI free fallback as a boolean only, and a
+// rejected value names the field.
+func TestChannelValidateSettingsChecksTheNovelAIFreeFallback(t *testing.T) {
+	for settings, wantErr := range map[string]string{
+		`{"novelai_free_fallback":true}`:  "",
+		`{"novelai_free_fallback":false}`: "",
+		`{"novelai_free_fallback":"yes"}`: "novelai_free_fallback",
+		`{"novelai_free_fallback":1}`:     "novelai_free_fallback",
+	} {
+		t.Run(settings, func(t *testing.T) {
+			channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherSettings: settings}
+			err := channel.ValidateSettings()
+			if wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantErr)
+		})
+	}
+}
+
 // Saving any channel rejects an upstream balance error message over 500
 // characters once trimmed and a status outside 400 to 599, naming the field;
 // the switch alone, a blank message and the default status are accepted.

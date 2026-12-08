@@ -791,6 +791,22 @@ func TestChannelOtherSettingsNovelAIQueueLimit(t *testing.T) {
 	assert.Equal(t, 10, (*ChannelOtherSettings)(nil).EffectiveNovelAIQueueLimit())
 }
 
+// A NovelAI channel's free fallback is off unless saved on, and only a saved
+// switch is written.
+func TestChannelOtherSettingsNovelAIFreeFallback(t *testing.T) {
+	for stored, on := range map[string]bool{`{}`: false, `{"novelai_free_fallback":false}`: false, `{"novelai_free_fallback":true}`: true} {
+		var decoded ChannelOtherSettings
+		require.NoError(t, json.Unmarshal([]byte(stored), &decoded))
+		assert.Equal(t, on, decoded.NovelAIFreeFallback, stored)
+	}
+	encoded, err := json.Marshal(ChannelOtherSettings{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{}`, string(encoded))
+	encoded, err = json.Marshal(ChannelOtherSettings{NovelAIFreeFallback: true})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"novelai_free_fallback":true}`, string(encoded))
+}
+
 // A channel that hides upstream balance errors answers with its own message
 // and status: blank or unset are the defaults, a stored value outside the
 // allowed range still acts within it, and saving rejects a message over 500

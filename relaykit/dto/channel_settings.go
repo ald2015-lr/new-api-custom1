@@ -166,6 +166,11 @@ type ChannelOtherSettings struct {
 	// base pass and HD, at the same user price. A request can skip it with
 	// "upscale": false, never ask for it where the channel has it off.
 	NovelAIUpscaleEnabled bool `json:"novelai_upscale_enabled,omitempty"`
+	// NovelAIFreeFallback makes a NovelAI channel answer a generation NovelAI
+	// refuses for want of Anlas (402) within NovelAI Opus's free limits instead
+	// of failing: the request goes again on the same key at most 1 MP, 28 steps
+	// and one image a call. Off (unset) fails with NovelAI's 402 as before.
+	NovelAIFreeFallback bool `json:"novelai_free_fallback,omitempty"`
 	// NovelAIQueueLimit is how many requests may wait for each busy key of a
 	// NovelAI channel on NovelAI's host, the generating one aside; nil means
 	// NovelAIQueueLimitDefault, 0 no waiting.

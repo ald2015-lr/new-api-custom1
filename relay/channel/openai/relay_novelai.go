@@ -95,10 +95,12 @@ func SetNovelAIContentHeaders(c *gin.Context, header *http.Header) {
 // images in the body the client received (novelAIImageResponseCount). A
 // client that leaves, an upstream read error after the first byte reached the
 // client, or a body over the limit (a zip that expands past it included)
-// keeps the reserved quantity. An upstream read error before any byte reached
-// the client fails the attempt, unless upstream had started the body and the
-// client left first: the images exist then, and a client abort must not lower
-// the charge (novelAIReadFailed).
+// keeps the reserved quantity, or the images a NovelAI channel's free fallback
+// generated when it served the request (RelayInfo.SettledImageCount, which the
+// warning names). An upstream read error before any byte reached the client
+// fails the attempt, unless upstream had started the body and the client left
+// first: the images exist then, and a client abort must not lower the charge
+// (novelAIReadFailed).
 //
 // As on the other relay streams, an upstream that sends nothing for
 // STREAMING_TIMEOUT counts as such a read error, and the client writes share
@@ -184,7 +186,7 @@ func NovelAIImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 					c.Writer.WriteHeader(resp.StatusCode)
 					if err := forward(converted); err != nil {
 						NovelAIClientLeft(info, err)
-						logger.LogWarn(c, common.LogText("NovelAI response stopped after %d bytes, billing the reserved %d images: %s", written, info.RequestedImageCount(), err.Error()))
+						logger.LogWarn(c, common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", written, info.SettledImageCount(), err.Error()))
 						return &dto.Usage{}, nil
 					}
 					info.UpdateImageCount(novelAIImageResponseCount(contentType, converted))
@@ -222,7 +224,7 @@ func NovelAIImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 			if err := forward(data); err != nil {
 				NovelAIClientLeft(info, err)
-				logger.LogWarn(c, common.LogText("NovelAI response stopped after %d bytes, billing the reserved %d images: %s", written, info.RequestedImageCount(), err.Error()))
+				logger.LogWarn(c, common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", written, info.SettledImageCount(), err.Error()))
 				return &dto.Usage{}, nil
 			}
 		}
@@ -249,7 +251,7 @@ func NovelAIImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			// The client left, which also ended the upstream read.
 			NovelAIClientLeft(info, readErr)
 		}
-		logger.LogWarn(c, common.LogText("NovelAI response stopped after %d bytes, billing the reserved %d images: %s", written, info.RequestedImageCount(), readErr.Error()))
+		logger.LogWarn(c, common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", written, info.SettledImageCount(), readErr.Error()))
 		return &dto.Usage{}, nil
 	}
 	if written == 0 {
@@ -273,7 +275,7 @@ func NovelAIImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 func novelAIReadFailed(c *gin.Context, info *relaycommon.RelayInfo, bodyStarted bool, err error) (*dto.Usage, *types.NewAPIError) {
 	if bodyStarted && c.Request.Context().Err() != nil {
 		NovelAIClientLeft(info, err)
-		logger.LogWarn(c, common.LogText("NovelAI client left before the response reached it, billing the reserved %d images: %s", info.RequestedImageCount(), err.Error()))
+		logger.LogWarn(c, common.LogText("NovelAI client left before the response reached it, billing %d images: %s", info.SettledImageCount(), err.Error()))
 		return &dto.Usage{}, nil
 	}
 	return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
@@ -281,8 +283,9 @@ func novelAIReadFailed(c *gin.Context, info *relaycommon.RelayInfo, bodyStarted 
 
 // NovelAIClientLeft records that the client left before it received the whole
 // response, on the native routes and on the NovelAI channel's converted ones.
-// Billing keeps the reserved quantity either way; the client-gone end reason
-// lets perf metrics, as on the relay streams, take the request for a
+// Billing keeps the reserved quantity either way (the images generated, when
+// a NovelAI channel's free fallback served the request); the client-gone end
+// reason lets perf metrics, as on the relay streams, take the request for a
 // cancellation instead of a success sample cut short at the abort.
 func NovelAIClientLeft(info *relaycommon.RelayInfo, err error) {
 	if info.StreamStatus == nil {
