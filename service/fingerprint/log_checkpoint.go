@@ -58,12 +58,18 @@ type CheckpointResult struct {
 
 // SignCheckpoint signs and stores a checkpoint of the committed tree, a
 // C2SP signed note "<origin>\n<size>\n<base64 root>\n", unless the newest
-// checkpoint already has that size. It checks the stored tree first: the
-// root recomputed from fp_log_hashes must equal the state's root, and the
-// tree must extend the newest checkpoint's tree. It signs with the
-// configured keys listed in the newest keys entry before the tree's end; a
-// failed check or a key problem signs nothing and sends a root notice.
+// checkpoint already has that size. It first logs the active method version
+// and baselines that are still unlogged (ReconcileLog), so an activation
+// whose own reconciliation failed is logged by the next checkpoint task at
+// the latest. It checks the stored tree: the root recomputed from
+// fp_log_hashes must equal the state's root, and the tree must extend the
+// newest checkpoint's tree. It signs with the configured keys listed in the
+// newest keys entry before the tree's end; a failed check or a key problem
+// signs nothing and sends a root notice.
 func SignCheckpoint(ctx context.Context) (CheckpointResult, error) {
+	if _, err := ReconcileLog(ctx); err != nil {
+		common.SysError(common.LogText("fingerprint log checkpoint: active rows are not logged yet: %s", err.Error()))
+	}
 	current, err := LoadLogSigner(false)
 	if err != nil {
 		return CheckpointResult{}, sendLogNotice(logNoticeKeyProblem, "signing_key_unreadable", err)

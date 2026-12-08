@@ -618,26 +618,29 @@ type AuditRefs struct {
 // AuditLogRefs returns the entries an audit about to start will cite, or a
 // refusal wrapping ErrAuditNotLoggable: the log is not initialized, the
 // method version or the baseline is not logged, or a batch is not committed
-// or not usable (active, or retired for a channel run's reuse). It is the
-// runner's start gate for every audit that will be logged.
-func AuditLogRefs(methodVersion string, baselineID int64, batchIDs []string) (AuditRefs, error) {
-	initialized, err := LogInitialized()
+// or not active. It is the runner's start gate for every audit that will be
+// logged, and reads with db: the run's start transaction (model.DB
+// otherwise), since every statement of that transaction goes through it.
+// Channel runs pass no batches: they reuse their trigger run's batches,
+// which may be retired by then, and check those themselves.
+func AuditLogRefs(db *gorm.DB, methodVersion string, baselineID int64, batchIDs []string) (AuditRefs, error) {
+	state, err := model.GetFpLogState(db)
 	if err != nil {
 		return AuditRefs{}, err
 	}
-	if !initialized {
+	if state == nil {
 		return AuditRefs{}, fmt.Errorf("%w: %w", ErrAuditNotLoggable, ErrLogNotInitialized)
 	}
-	refs, err := resolveAuditRefs(model.DB, methodVersion, baselineID, batchIDs, 0, true)
+	refs, err := resolveAuditRefs(db, methodVersion, baselineID, batchIDs, 0, true)
 	refs.ConfirmOfLogIndex = model.FpLogIndexNone
 	return refs, err
 }
 
 // RunLogRefs resolves the entries a finished run cites, from stored rows
 // read with tx: the method entry of its version; the newest entry of its
-// baseline made no later than its start; each item-bearing batch's commit;
-// and for a confirm run the entry of the run it confirms. A missing one is
-// an error wrapping ErrAuditNotLoggable.
+// baseline made no later than its start (the first one when all are later);
+// each item-bearing batch's commit; and for a confirm run the entry of the
+// run it confirms. A missing one is an error wrapping ErrAuditNotLoggable.
 func RunLogRefs(tx *gorm.DB, run *model.FpRun) (AuditRefs, error) {
 	var batchIDs []string
 	if run.BatchIds != "" {
@@ -666,7 +669,7 @@ func RunLogRefs(tx *gorm.DB, run *model.FpRun) (AuditRefs, error) {
 
 // resolveAuditRefs finds the method, baseline and batch entries of an
 // audit with db. startedAt > 0 picks the baseline entry in force then;
-// checkUsable also refuses batches that are neither active nor retired.
+// checkUsable also refuses batches that are not active.
 func resolveAuditRefs(db *gorm.DB, methodVersion string, baselineID int64, batchIDs []string, startedAt int64, checkUsable bool) (AuditRefs, error) {
 	method, err := model.GetLatestFpLogEntry(db, model.FpLogEntryFilter{Type: string(LogEntryMethod), Subject: "method:" + methodVersion}, 0)
 	if err != nil {
@@ -675,9 +678,24 @@ func resolveAuditRefs(db *gorm.DB, methodVersion string, baselineID int64, batch
 	if method == nil {
 		return AuditRefs{}, fmt.Errorf("%w: method version %s is not logged", ErrAuditNotLoggable, methodVersion)
 	}
-	baseline, err := model.GetLatestFpLogEntry(db, model.FpLogEntryFilter{Type: string(LogEntryBaseline), Subject: baselineSubject(baselineID)}, startedAt)
+	baselineFilter := model.FpLogEntryFilter{Type: string(LogEntryBaseline), Subject: baselineSubject(baselineID)}
+	baseline, err := model.GetLatestFpLogEntry(db, baselineFilter, startedAt)
 	if err != nil {
 		return AuditRefs{}, err
+	}
+	if baseline == nil && startedAt > 0 {
+		// An entry's time never goes back, so it can be later than the
+		// clock that stamped the run's start (another node's clock ahead,
+		// or this one stepped back). The run passed its start gate, so its
+		// baseline was logged by then: when every entry of the baseline is
+		// later than the start, the first one was in force.
+		first, err := model.ListFpLogEntriesTx(db, baselineFilter, 1, 0)
+		if err != nil {
+			return AuditRefs{}, err
+		}
+		if len(first) > 0 {
+			baseline = &first[0]
+		}
 	}
 	if baseline == nil {
 		return AuditRefs{}, fmt.Errorf("%w: baseline %d is not logged", ErrAuditNotLoggable, baselineID)
@@ -711,7 +729,7 @@ func resolveAuditRefs(db *gorm.DB, methodVersion string, baselineID int64, batch
 		if batch.CommitLogIndex < 0 {
 			return AuditRefs{}, fmt.Errorf("%w: batch %s is not committed", ErrAuditNotLoggable, id)
 		}
-		if checkUsable && batch.Status != model.FpBatchStatusActive && batch.Status != model.FpBatchStatusRetired {
+		if checkUsable && batch.Status != model.FpBatchStatusActive {
 			return AuditRefs{}, fmt.Errorf("%w: batch %s is %s", ErrAuditNotLoggable, id, batch.Status)
 		}
 		refs.Batches = append(refs.Batches, AuditBatchRef{BatchID: id, Layer: batch.Layer, CommitLogIndex: batch.CommitLogIndex})
@@ -984,7 +1002,7 @@ func ProbeResultsRoot(rows []model.FpProbeResult) (ResultsDigest, error) {
 // label key.
 const channelLabelDomain = "fp-channel-label/v1\x00"
 
-var errLabelKeyMismatch = errors.New("fingerprint: the channel label key does not match its commitment")
+var errLabelKeyMismatch = common.NewMessage("The channel label key does not match its commitment")
 
 // openedLabelKey is the label key opened from the sealed blob of the log
 // state with the commitment it matched.
@@ -1035,8 +1053,9 @@ func ChannelLabel(db *gorm.DB, channelID int) (string, error) {
 
 const (
 	publicNoteMaxRunes = 500
-	// Channel names shorter than this are too common to refuse in text.
-	publicNoteMinChannelName = 4
+	// Channel names and base-URL hosts shorter than this are too common to
+	// refuse in text.
+	publicNoteMinTerm = 4
 )
 
 var (
@@ -1045,9 +1064,10 @@ var (
 )
 
 // ValidatePublicNote accepts 1..500 characters of plain text (no control
-// characters but newlines) that contain no "://", no channel name of 4 or
-// more characters and no channel base-URL host (case-insensitive), so admin
-// text in the log cannot reveal what spec §15.1 keeps private.
+// characters but newlines) that contain no "://" and no channel name or
+// channel base-URL host (with or without a scheme) of 4 or more characters,
+// case-insensitive, so admin text in the log cannot reveal what spec §15.1
+// keeps private.
 func ValidatePublicNote(text string) error {
 	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > publicNoteMaxRunes {
 		return errPublicNoteInvalid
@@ -1067,13 +1087,28 @@ func ValidatePublicNote(text string) error {
 	}
 	for _, channel := range channels {
 		name := strings.ToLower(strings.TrimSpace(channel.Name))
-		if utf8.RuneCountInString(name) >= publicNoteMinChannelName && strings.Contains(lower, name) {
+		if utf8.RuneCountInString(name) >= publicNoteMinTerm && strings.Contains(lower, name) {
 			return errPublicNoteLeaks
 		}
-		if channel.BaseURL == nil || *channel.BaseURL == "" {
+		if channel.BaseURL == nil {
 			continue
 		}
-		if u, err := url.Parse(strings.TrimSpace(*channel.BaseURL)); err == nil && u.Hostname() != "" && strings.Contains(lower, strings.ToLower(u.Hostname())) {
+		baseURL := strings.TrimSpace(*channel.BaseURL)
+		if baseURL != "" && !strings.Contains(baseURL, "://") {
+			// A base URL saved without a scheme still names its host.
+			baseURL = "//" + baseURL
+		}
+		host := ""
+		if u, err := url.Parse(baseURL); err == nil {
+			host = u.Hostname()
+		}
+		if host == "" {
+			// Unparsable: the text between the scheme and the first '/'.
+			_, rest, _ := strings.Cut(baseURL, "//")
+			host, _, _ = strings.Cut(rest, "/")
+		}
+		host = strings.ToLower(host)
+		if utf8.RuneCountInString(host) >= publicNoteMinTerm && strings.Contains(lower, host) {
 			return errPublicNoteLeaks
 		}
 	}

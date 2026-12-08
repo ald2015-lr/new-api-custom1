@@ -173,33 +173,19 @@ func (s *AnchorSigner) publicKey() AnchorKey {
 
 // readKeySetting reads a key from the variable valueEnv or from the file
 // fileEnv names, setting at most one of them, and opens it when it is
-// sealed. It returns "" when neither is set. A key file readable by group
-// or others is reported once in the server log and still used: container
-// secret mounts vary.
+// sealed. It returns "" when neither is set. A key file that cannot be read
+// is refused with a fixed sentence naming fileEnv; its path and the cause
+// go to the server log only.
 func readKeySetting(valueEnv, fileEnv string) (string, error) {
 	value, path := os.Getenv(valueEnv), os.Getenv(fileEnv)
 	if value != "" && path != "" {
 		return "", common.NewMessage("Set either {{name}} or {{name}}_FILE, not both", map[string]any{"name": valueEnv})
 	}
 	if path != "" {
-		file, err := os.Open(path)
+		data, err := readKeyFile(path)
 		if err != nil {
-			return "", fmt.Errorf("fingerprint: open the key file of %s: %w", fileEnv, err)
-		}
-		defer file.Close()
-		info, err := file.Stat()
-		if err != nil {
-			return "", fmt.Errorf("fingerprint: read the key file of %s: %w", fileEnv, err)
-		}
-		if info.Mode().Perm()&0o077 != 0 {
-			common.SysError(common.LogText("fingerprint key file %s is readable by other users", path))
-		}
-		data, err := io.ReadAll(io.LimitReader(file, keyFileMaxBytes+1))
-		if err != nil {
-			return "", fmt.Errorf("fingerprint: read the key file of %s: %w", fileEnv, err)
-		}
-		if len(data) > keyFileMaxBytes {
-			return "", fmt.Errorf("fingerprint: the key file of %s is larger than %d bytes", fileEnv, keyFileMaxBytes)
+			common.SysError(common.LogText("fingerprint key file %s cannot be read: %s", path, err.Error()))
+			return "", common.NewMessage("The key file named by {{name}} cannot be read", map[string]any{"name": fileEnv})
 		}
 		value = string(data)
 	}
@@ -212,6 +198,32 @@ func readKeySetting(valueEnv, fileEnv string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(plain)), nil
+}
+
+// readKeyFile reads a key file of at most keyFileMaxBytes. A file readable
+// by group or others is reported in the server log and still used:
+// container secret mounts vary.
+func readKeyFile(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		common.SysError(common.LogText("fingerprint key file %s is readable by other users", path))
+	}
+	data, err := io.ReadAll(io.LimitReader(file, keyFileMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > keyFileMaxBytes {
+		return nil, fmt.Errorf("larger than %d bytes", keyFileMaxBytes)
+	}
+	return data, nil
 }
 
 // Files keygen writes, with their modes.
@@ -505,7 +517,7 @@ func latestLogKeys(db *gorm.DB, before int64) (*model.FpLogEntry, LogKeysBody, e
 	return entry, envelope.Body, nil
 }
 
-func errLogOriginMismatch(name, origin string) error {
+func errLogOriginMismatch(name, origin string) *common.Message {
 	return common.NewMessage("The transparency log signing key belongs to {{name}}, but the log origin is {{origin}}",
 		map[string]any{"name": name, "origin": origin})
 }

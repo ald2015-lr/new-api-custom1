@@ -229,22 +229,41 @@ func AppendForSubject(ctx context.Context,
 // retryLogTx runs fn in a transaction, again after a lost append race
 // (model.IsFpLogRetryable), at most logAppendMaxAttempts times.
 func retryLogTx(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	return retryLogAppend(ctx, func() error {
+		return model.DB.WithContext(ctx).Transaction(fn)
+	})
+}
+
+// retryLogAppend runs fn, which runs a transaction that appends to the log,
+// again after it lost an append race (model.IsFpLogRetryable), at most
+// logAppendMaxAttempts times, waiting waitLogRetry between attempts.
+func retryLogAppend(ctx context.Context, fn func() error) error {
 	for attempt := range logAppendMaxAttempts {
-		err := model.DB.WithContext(ctx).Transaction(fn)
+		err := fn()
 		if err == nil || !model.IsFpLogRetryable(err) || attempt == logAppendMaxAttempts-1 {
 			return err
 		}
-		delay := logAppendBackoff << attempt
-		delay += time.Duration(rand.Int64N(int64(delay)/2 + 1))
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := waitLogRetry(ctx, attempt); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// waitLogRetry waits before retrying a transaction whose attempt (counted
+// from 0) lost an append race: logAppendBackoff·2^attempt plus up to 50%
+// jitter. It returns ctx's error when ctx ends first.
+func waitLogRetry(ctx context.Context, attempt int) error {
+	delay := logAppendBackoff << attempt
+	delay += time.Duration(rand.Int64N(int64(delay)/2 + 1))
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // logInitializedUntil caches a positive LogInitialized answer per database.

@@ -6609,16 +6609,7 @@ func TestTransparencyLogAppend(t *testing.T) {
 	// A compare-and-set that finds the tree moved underneath fails the
 	// transaction with ErrFpLogConflict, which rolls the move back too; the
 	// whole transaction is retried.
-	var moveTree atomic.Bool
-	const callback = "fp_test_move_log_tree"
-	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(db *gorm.DB) {
-		if db.Statement.Table != "fp_log_state" || !moveTree.CompareAndSwap(true, false) {
-			return
-		}
-		_ = db.AddError(db.Session(&gorm.Session{NewDB: true}).Model(&model.FpLogState{}).Where("id = ?", model.FpLogStateID).
-			UpdateColumn("tree_size", gorm.Expr("tree_size + ?", 1000)).Error)
-	}))
-	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+	moveTree := moveLogTreeOnNextAppend(t)
 	before, _, err := LogTreeHead()
 	require.NoError(t, err)
 	moveTree.Store(true)
@@ -6675,6 +6666,25 @@ func TestTransparencyLogAppend(t *testing.T) {
 		assert.Equal(t, read, own)
 	}
 	requireLogConsistent(t)
+}
+
+// moveLogTreeOnNextAppend makes the next log append after the returned flag
+// is set lose its compare-and-set, as if another appender had moved the
+// tree first: the update of fp_log_state moves the tree inside the same
+// transaction, so the rollback undoes it. The flag clears when used.
+func moveLogTreeOnNextAppend(t *testing.T) *atomic.Bool {
+	t.Helper()
+	moveTree := &atomic.Bool{}
+	const callback = "fp_test_move_log_tree"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(db *gorm.DB) {
+		if db.Statement.Table != "fp_log_state" || !moveTree.CompareAndSwap(true, false) {
+			return
+		}
+		_ = db.AddError(db.Session(&gorm.Session{NewDB: true}).Model(&model.FpLogState{}).Where("id = ?", model.FpLogStateID).
+			UpdateColumn("tree_size", gorm.Expr("tree_size + ?", 1000)).Error)
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+	return moveTree
 }
 
 // testBaselineData is the data of an official OpenAI baseline of modelKey
@@ -6880,10 +6890,10 @@ func TestLogEntryBuilders(t *testing.T) {
 		require.NoError(t, model.CreateFpProbeBatch(model.DB, &b))
 	}
 	batchRefs := []AuditBatchRef{{BatchID: "kbf-1", Layer: LayerKBF, CommitLogIndex: commitIndex}, {BatchID: "fc-1", Layer: LayerFC, CommitLogIndex: commitIndex}}
-	refs, err := AuditLogRefs(v2.Version, baseline.Id, []string{"kbf-1", "fc-1", "disguise-1"})
+	refs, err := AuditLogRefs(model.DB, v2.Version, baseline.Id, []string{"kbf-1", "disguise-1"})
 	require.NoError(t, err)
 	assert.Equal(t, AuditRefs{MethodLogIndex: v2.LogIndex, BaselineLogIndex: baseline.LogIndex, BaselineSource: SourceTypeOfficial,
-		Batches: batchRefs, ConfirmOfLogIndex: model.FpLogIndexNone}, refs)
+		Batches: batchRefs[:1], ConfirmOfLogIndex: model.FpLogIndexNone}, refs)
 	for name, args := range map[string]struct {
 		version  string
 		baseline int64
@@ -6892,12 +6902,31 @@ func TestLogEntryBuilders(t *testing.T) {
 		"method not logged":      {"v9", baseline.Id, nil},
 		"baseline not logged":    {v2.Version, baseline.Id + 100, nil},
 		"batch not committed":    {v2.Version, baseline.Id, []string{"kbf-draft"}},
+		"batch retired":          {v2.Version, baseline.Id, []string{"kbf-1", "fc-1"}},
 		"batch already revealed": {v2.Version, baseline.Id, []string{"kbf-revealed"}},
 		"no such batch":          {v2.Version, baseline.Id, []string{"kbf-missing"}},
 	} {
-		_, err := AuditLogRefs(args.version, args.baseline, args.batches)
+		_, err := AuditLogRefs(model.DB, args.version, args.baseline, args.batches)
 		assert.ErrorIs(t, err, ErrAuditNotLoggable, name)
 	}
+	// The start gate reads with the run's start transaction: it sees that
+	// transaction's own writes (and on SQLite, with its one connection, a
+	// read outside the transaction would wait for it forever).
+	errRollback := errors.New("roll back")
+	var inStart AuditRefs
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.FpProbeBatch{}).Where("batch_id = ?", "fc-1").Update("status", model.FpBatchStatusActive).Error; err != nil {
+			return err
+		}
+		refs, err := AuditLogRefs(tx, v2.Version, baseline.Id, []string{"kbf-1", "fc-1", "disguise-1"})
+		if err != nil {
+			return err
+		}
+		inStart = refs
+		return errRollback
+	})
+	require.ErrorIs(t, err, errRollback)
+	assert.Equal(t, batchRefs, inStart.Batches)
 
 	run := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a", RunnerId: "local", MethodVersion: v2.Version,
 		BaselineId: baseline.Id, BatchIds: `["kbf-1","fc-1","disguise-1"]`, StartedAt: logTestNow + 60, FinishedAt: logTestNow + 3000,
@@ -6977,7 +7006,6 @@ func TestLogEntryBuilders(t *testing.T) {
 		{"no audit result", func(r *model.FpRun) { r.Result = "ABORTED" }, false},
 		{"uncommitted batch", func(r *model.FpRun) { r.BatchIds = `["kbf-draft"]` }, true},
 		{"unlogged baseline", func(r *model.FpRun) { r.BaselineId += 100 }, true},
-		{"started before the baseline entry", func(r *model.FpRun) { r.StartedAt = logTestNow - 1 }, true},
 		{"confirm of an unlogged run", func(r *model.FpRun) { r.Kind, r.ConfirmOf = model.FpRunKindConfirm, unlogged.Id }, true},
 		{"confirm of no run", func(r *model.FpRun) { r.Kind, r.ConfirmOf = model.FpRunKindConfirm, unlogged.Id+100 }, true},
 	} {
@@ -7014,7 +7042,10 @@ func TestLogEntryBuilders(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(canonical), "channel_id")
 
-	// A run cites the baseline entry in force when it started.
+	// A run cites the baseline entry in force when it started. Entry times
+	// never go back, so they can run ahead of the clock that stamped a
+	// run's start: a run that started before every entry of its baseline
+	// cites the first one, which its start gate saw.
 	lf.now.Store(logTestNow + 1000)
 	revisedRow := *baseline
 	revisedRow.SourceType = SourceTypeOpenRouter
@@ -7032,6 +7063,7 @@ func TestLogEntryBuilders(t *testing.T) {
 		index   int64
 		source  string
 	}{
+		{logTestNow - 1, baseline.LogIndex, SourceTypeOfficial},
 		{logTestNow, baseline.LogIndex, SourceTypeOfficial},
 		{logTestNow + 999, baseline.LogIndex, SourceTypeOfficial},
 		{logTestNow + 1000, revised.Index, SourceTypeOpenRouter},
@@ -7109,6 +7141,9 @@ func TestLogGenesisBackfill(t *testing.T) {
 		Status: model.FpBaselineStatusActive, Data: model.LongText(derivedData), Calibration: model.LongText(testJSON(t, report)),
 		LogIndex: model.FpLogIndexNone}
 	require.NoError(t, model.CreateFpBaseline(model.DB, derived))
+	other := &model.FpBaseline{ModelKey: "model-b", SourceType: SourceTypeOfficial, MethodVersion: "v3", CapturedAt: logTestNow - 50,
+		Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, testBaselineData(t, "model-b"))), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, other))
 	evals := []model.FpEvalResult{
 		{MethodVersion: "v3", BaselineId: derived.Id, Scenario: "honest", N: 200, Detections: 1, CiLo: 0.0001, CiHi: 0.0276,
 			FprValues: `{"p_audit":[0.5,0.01,0.2],"kbf":[0.3],"fc":[]}`, Detail: `{"scenario":"honest","runs":200}`},
@@ -7116,6 +7151,7 @@ func TestLogGenesisBackfill(t *testing.T) {
 			FprValues: `{"p_audit":[0.001]}`, Detail: `{"source":"calibration"}`},
 		{MethodVersion: "v3", BaselineId: derived.Id, Scenario: "honest/l1", N: 50, Detail: `{"source":"e2e_evaluation","environment":"lab"}`},
 		{MethodVersion: "v2", BaselineId: superseded.Id, Scenario: "honest", N: 200},
+		{MethodVersion: "v3", BaselineId: other.Id, Scenario: "honest", N: 100, CiHi: 0.03, FprValues: `{"p_audit":[0.4]}`},
 	}
 	require.NoError(t, model.InsertFpEvalResults(model.DB, evals))
 	for _, b := range []model.FpProbeBatch{
@@ -7150,15 +7186,17 @@ func TestLogGenesisBackfill(t *testing.T) {
 	entries := requireLogConsistent(t)
 	_, root, err := LogTreeHead()
 	require.NoError(t, err)
-	assert.Equal(t, LogInitResult{Origin: logTestOrigin, TreeSize: 5, RootHash: hex.EncodeToString(root[:]), LogVKey: f.key.vkey,
-		AnchorKeyID: anchor.KeyID, Backfilled: LogBackfill{Methods: 1, Baselines: 1, Evals: 2}}, result)
+	assert.Equal(t, LogInitResult{Origin: logTestOrigin, TreeSize: 7, RootHash: hex.EncodeToString(root[:]), LogVKey: f.key.vkey,
+		AnchorKeyID: anchor.KeyID, Backfilled: LogBackfill{Methods: 1, Baselines: 2, Evals: 3}}, result)
 	var order []string
 	for _, e := range entries {
 		order = append(order, e.Type+" "+e.Subject+" "+e.ModelKey)
 	}
 	baselineSubjectOf := fmt.Sprintf("baseline:%d", derived.Id)
+	otherSubject := fmt.Sprintf("baseline:%d", other.Id)
 	assert.Equal(t, []string{"keys keys:genesis ", "method method:v3 ", "baseline " + baselineSubjectOf + " model-a",
-		"eval " + baselineSubjectOf + " model-a", "eval " + baselineSubjectOf + " model-a"}, order)
+		"baseline " + otherSubject + " model-b", "eval " + baselineSubjectOf + " model-a", "eval " + baselineSubjectOf + " model-a",
+		"eval " + otherSubject + " model-b"}, order, "methods, then baselines, then their evaluations")
 
 	state, err = model.GetFpLogState(model.DB)
 	require.NoError(t, err)
@@ -7185,12 +7223,15 @@ func TestLogGenesisBackfill(t *testing.T) {
 		SupersedesLogIndex: model.FpLogIndexNone, Revision: "fc_empty_invalid_v1"}, baselineBody)
 	assert.JSONEq(t, testJSON(t, DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, false)), string(baselineBody.Profile))
 	for i, want := range []EvalBody{
-		{EvalID: evals[0].Id, Scenario: "honest", N: 200, Detections: 1, CILo: 0.0001, CIHi: 0.0276, PValues: []float64{0.01, 0.2, 0.5}},
-		{EvalID: evals[1].Id, Scenario: "substitution/model-b", N: 100, Detections: 97, CILo: 0.91, CIHi: 0.99, PValues: []float64{0.001}},
+		{EvalID: evals[0].Id, Model: "model-a", BaselineLogIndex: 2, Scenario: "honest", N: 200, Detections: 1, CILo: 0.0001, CIHi: 0.0276,
+			PValues: []float64{0.01, 0.2, 0.5}},
+		{EvalID: evals[1].Id, Model: "model-a", BaselineLogIndex: 2, Scenario: "substitution/model-b", N: 100, Detections: 97, CILo: 0.91, CIHi: 0.99,
+			PValues: []float64{0.001}},
+		{EvalID: evals[4].Id, Model: "model-b", BaselineLogIndex: 3, Scenario: "honest", N: 100, CIHi: 0.03, PValues: []float64{0.4}},
 	} {
-		want.Model, want.MethodVersion, want.MethodLogIndex, want.BaselineLogIndex = "model-a", "v3", 1, 2
+		want.MethodVersion, want.MethodLogIndex = "v3", 1
 		want.Source, want.Environment, want.Criterion = EvalSourceCalibration, EvalEnvironmentSimulation, "result:REJECT"
-		assert.Equal(t, want, logEntryBody[EvalBody](t, entries[3+i]))
+		assert.Equal(t, want, logEntryBody[EvalBody](t, entries[4+i]))
 	}
 
 	// Each index is written back; nothing else is logged.
@@ -7200,22 +7241,22 @@ func TestLogGenesisBackfill(t *testing.T) {
 	for _, v := range stored {
 		logIndexes[v.Version] = v.LogIndex
 	}
-	for _, b := range []*model.FpBaseline{superseded, derived} {
+	for name, b := range map[string]*model.FpBaseline{"superseded": superseded, "derived": derived, "model-b": other} {
 		row, err := model.GetFpBaseline(b.Id)
 		require.NoError(t, err)
-		logIndexes[fmt.Sprintf("baseline %s", row.Status)] = row.LogIndex
+		logIndexes["baseline "+name] = row.LogIndex
 	}
 	for i := range evals {
 		var row model.FpEvalResult
 		require.NoError(t, model.DB.First(&row, evals[i].Id).Error)
 		logIndexes[fmt.Sprintf("eval %d", i)] = row.LogIndex
 	}
-	assert.Equal(t, map[string]int64{"v1": -1, "v2": -1, "v3": 1, "baseline superseded": -1, "baseline active": 2,
-		"eval 0": 3, "eval 1": 4, "eval 2": -1, "eval 3": -1}, logIndexes)
+	assert.Equal(t, map[string]int64{"v1": -1, "v2": -1, "v3": 1, "baseline superseded": -1, "baseline derived": 2, "baseline model-b": 3,
+		"eval 0": 4, "eval 1": 5, "eval 2": -1, "eval 3": -1, "eval 4": 6}, logIndexes)
 	checkpoint, err := model.GetLatestFpCheckpoint()
 	require.NoError(t, err)
 	require.NotNil(t, checkpoint)
-	assert.Equal(t, [2]any{int64(5), result.RootHash}, [2]any{checkpoint.TreeSize, checkpoint.RootHash})
+	assert.Equal(t, [2]any{int64(7), result.RootHash}, [2]any{checkpoint.TreeSize, checkpoint.RootHash})
 
 	_, err = InitLog(ctx)
 	require.ErrorIs(t, err, ErrLogAlreadyInitialized)
@@ -7227,8 +7268,8 @@ func TestLogGenesisBackfill(t *testing.T) {
 	require.NoError(t, model.CreateFpBaseline(model.DB, next))
 	require.NoError(t, model.ActivateFpBaselineTx(next.Id, map[string]any{}, logActivatedBaselineTx))
 	entries = requireLogConsistent(t)
-	require.Len(t, entries, 6)
-	nextBody := logEntryBody[BaselineBody](t, entries[5])
+	require.Len(t, entries, 8)
+	nextBody := logEntryBody[BaselineBody](t, entries[7])
 	assert.Equal(t, [4]any{next.Id, int64(2), "other", ""}, [4]any{nextBody.BaselineID, nextBody.SupersedesLogIndex, nextBody.FC.EmptyRule, nextBody.Revision})
 
 	// Activations that committed without seeing the log (while genesis ran)
@@ -7252,10 +7293,47 @@ func TestLogGenesisBackfill(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, LogBackfill{}, done)
 	entries = requireLogConsistent(t)
-	require.Len(t, entries, 8)
-	assert.Equal(t, [2]string{"method:v4", "v3"}, [2]string{entries[6].Subject, logEntryBody[MethodBody](t, entries[6]).SupersedesVersion})
-	lateBody := logEntryBody[BaselineBody](t, entries[7])
-	assert.Equal(t, [2]any{late.Id, int64(5)}, [2]any{lateBody.BaselineID, lateBody.SupersedesLogIndex})
+	require.Len(t, entries, 10)
+	assert.Equal(t, [2]string{"method:v4", "v3"}, [2]string{entries[8].Subject, logEntryBody[MethodBody](t, entries[8]).SupersedesVersion})
+	lateBody := logEntryBody[BaselineBody](t, entries[9])
+	assert.Equal(t, [2]any{late.Id, int64(7)}, [2]any{lateBody.BaselineID, lateBody.SupersedesLogIndex})
+
+	// A registration's activation that loses an append race is retried as
+	// a whole: the baseline is active and logged once.
+	registered := &model.FpBaseline{ModelKey: "model-b", SourceType: SourceTypeOfficial, MethodVersion: "v4", CapturedAt: logTestNow,
+		Status: model.FpBaselineStatusBuilding, Data: model.LongText(testJSON(t, testBaselineData(t, "model-b"))), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, registered))
+	registration := &model.FpRun{Kind: model.FpRunKindBaseline, ModelKey: "model-b", BaselineId: registered.Id, Status: model.FpRunStatusRunning,
+		LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpRun(registration))
+	moveLogTree := moveLogTreeOnNextAppend(t)
+	moveLogTree.Store(true)
+	r := &registrationRun{ctx: ctx, deps: CurrentDeps(), run: registration, plan: RegistrationPlan{Activates: true},
+		state: registrationState{Activatable: true}, budget: &registrationBudget{}}
+	require.NoError(t, r.activate())
+	assert.False(t, moveLogTree.Load(), "the first attempt lost the race")
+	registered, err = model.GetFpBaseline(registered.Id)
+	require.NoError(t, err)
+	entries = requireLogConsistent(t)
+	require.Len(t, entries, 11)
+	assert.Equal(t, [3]any{model.FpBaselineStatusActive, int64(10), fmt.Sprintf("baseline:%d", registered.Id)},
+		[3]any{registered.Status, registered.LogIndex, entries[10].Subject})
+
+	// An activation that stays unlogged (its reconciliation failed) is
+	// logged by the next checkpoint at the latest, which then covers it.
+	missed := &model.FpBaseline{ModelKey: "model-b", SourceType: SourceTypeOfficial, MethodVersion: "v4", CapturedAt: logTestNow,
+		Status: model.FpBaselineStatusBuilding, Data: model.LongText(testJSON(t, testBaselineData(t, "model-b"))), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, missed))
+	require.NoError(t, model.ActivateFpBaseline(missed.Id, map[string]any{}))
+	signed, err := SignCheckpoint(ctx)
+	require.NoError(t, err)
+	missed, err = model.GetFpBaseline(missed.Id)
+	require.NoError(t, err)
+	entries = requireLogConsistent(t)
+	require.Len(t, entries, 12)
+	assert.Equal(t, [3]any{int64(11), fmt.Sprintf("baseline:%d", missed.Id), int64(10)},
+		[3]any{missed.LogIndex, entries[11].Subject, logEntryBody[BaselineBody](t, entries[11]).SupersedesLogIndex})
+	assert.Equal(t, [2]any{int64(12), true}, [2]any{signed.TreeSize, signed.Created})
 }
 
 // TestCheckpointSigning checks the checkpoints and the key handling: the
@@ -7282,6 +7360,8 @@ func TestCheckpointSigning(t *testing.T) {
 	require.NoError(t, err)
 
 	// Genesis signs the first checkpoint: the exact C2SP note.
+	_, err = GetLogCheckpoint()
+	require.ErrorIs(t, err, ErrLogNotInitialized)
 	_, err = InitLog(ctx)
 	require.NoError(t, err)
 	_, root, err := LogTreeHead()
@@ -7341,6 +7421,7 @@ func TestCheckpointSigning(t *testing.T) {
 			"The transparency log signing key belongs to {{name}}, but the log origin is {{origin}}"},
 		{"malformed key", "PRIVATE+KEY+" + logTestOrigin + "+00000000+bm90LWEta2V5", "", "signing_key_unreadable", "The transparency log signing key is malformed"},
 		{"value and file", f.key.skey, "/nonexistent/key", "signing_key_unreadable", "Set either {{name}} or {{name}}_FILE, not both"},
+		{"unreadable file", "", filepath.Join(t.TempDir(), "absent.key"), "signing_key_unreadable", "The key file named by {{name}} cannot be read"},
 		{"no key", "", "", "signing_key_missing", "The transparency log signing key is not configured"},
 	} {
 		t.Setenv(EnvLogSigningKey, c.value)
@@ -7349,6 +7430,7 @@ func TestCheckpointSigning(t *testing.T) {
 		key, _ := fpMessageKey(t, err)
 		assert.Equal(t, c.key, key, c.name)
 		assert.NotContains(t, err.Error(), "bm90LWEta2V5", c.name)
+		assert.NotContains(t, err.Error(), "absent.key", c.name)
 		assert.Equal(t, []string{"log_key_problem/log/" + c.notice}, f.takeNotices(), c.name)
 	}
 	t.Setenv(EnvLogSigningKeyFile, "")
@@ -7476,7 +7558,26 @@ func TestCheckpointSigning(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, LogStatus{Initialized: true, Origin: logTestOrigin, TreeSize: 8, RootHash: hex.EncodeToString(root[:]), CheckpointSize: 6, CheckpointAt: logTestNow,
 		Signer: LogKeyStatus{Configured: true, Key: key2.vkey, Listed: true}, AnchorKey: LogKeyStatus{Configured: true, Key: newAnchor.KeyID, Listed: true},
-		LabelKeyReadable: true, ConfigurationError: map[string]string{}}, status)
+		LabelKeyReadable: true, ConfigurationError: map[string]*common.Message{}}, status)
+
+	// Key problems appear in the status as translatable messages under the
+	// key's name, never with the key file's path, which only the server log
+	// names.
+	missingKeyFile := filepath.Join(t.TempDir(), "missing.key")
+	t.Setenv(EnvLogPreviousSigningKeyFile, missingKeyFile)
+	t.Setenv(EnvAnchorKey, "not a key")
+	status, err = GetLogStatus()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]*common.Message{
+		"previous_signer": common.NewMessage("The key file named by {{name}} cannot be read", map[string]any{"name": EnvLogPreviousSigningKeyFile}),
+		"anchor_key":      ErrAnchorKeyMalformed,
+	}, status.ConfigurationError)
+	statusJSON, err := common.Marshal(status)
+	require.NoError(t, err)
+	assert.NotContains(t, string(statusJSON), missingKeyFile)
+	assert.Contains(t, serverLog.String(), "fingerprint key file "+missingKeyFile+" cannot be read: ")
+	t.Setenv(EnvLogPreviousSigningKeyFile, "")
+	t.Setenv(EnvAnchorKey, anchor2)
 
 	// No private key material reached the server log.
 	logText := serverLog.String()
@@ -7623,11 +7724,13 @@ func TestChannelLabelAndPublicNote(t *testing.T) {
 	assert.Equal(t, want, label)
 
 	// Public notes: 1 to 500 characters of plain text that name no channel
-	// (of 4 or more characters) and no upstream host.
+	// and no upstream host (of 4 or more characters; a base URL saved
+	// without a scheme names its host too).
 	for _, c := range []model.Channel{
 		{Name: "Acme Relay East", Key: "test-key-1", BaseURL: new("https://relay.acme-upstream.test:8443/v1")},
-		{Name: "abc", Key: "test-key-2"},
+		{Name: "abc", Key: "test-key-2", BaseURL: new("abc")},
 		{Name: "  Zed Proxy  ", Key: "test-key-3", BaseURL: new("")},
+		{Name: "Edge Node", Key: "test-key-4", BaseURL: new(" Api.Bare-Upstream.test:8080/v1 ")},
 	} {
 		require.NoError(t, model.DB.Create(&c).Error)
 	}
@@ -7650,6 +7753,7 @@ func TestChannelLabelAndPublicNote(t *testing.T) {
 		{"the ACME relay east channel failed", errPublicNoteLeaks},
 		{"zed proxy timed out", errPublicNoteLeaks},
 		{"Relay.Acme-Upstream.Test returned 502", errPublicNoteLeaks},
+		{"api.bare-upstream.test was slow", errPublicNoteLeaks},
 	} {
 		err := ValidatePublicNote(c.note)
 		if c.want == nil {

@@ -848,8 +848,11 @@ func (r *registrationRun) activate() error {
 	}
 	if r.plan.Activates && r.state.Activatable {
 		// Once the transparency log exists, the baseline and its
-		// calibration evaluations are logged in the activation transaction.
-		err = model.ActivateFpBaselineTx(r.run.BaselineId, map[string]any{}, logActivatedBaselineTx)
+		// calibration evaluations are logged in the activation transaction,
+		// which is retried when a concurrent append wins the race.
+		err = retryLogAppend(r.ctx, func() error {
+			return model.ActivateFpBaselineTx(r.run.BaselineId, map[string]any{}, logActivatedBaselineTx)
+		})
 		if err == nil {
 			if _, reconcileErr := ReconcileLog(context.Background()); reconcileErr != nil {
 				common.SysError(common.LogText("fingerprint baseline %d is active but not logged yet: %s", r.run.BaselineId, reconcileErr.Error()))

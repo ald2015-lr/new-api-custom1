@@ -62,16 +62,24 @@ func newLogCheckpointView(c *model.FpCheckpoint) LogCheckpointView {
 	return LogCheckpointView{TreeSize: c.TreeSize, RootHash: c.RootHash, SignedNote: c.SignedNote, CreatedAt: c.CreatedAt}
 }
 
-// GetLogCheckpoint returns the latest checkpoint.
+// GetLogCheckpoint returns the latest checkpoint: ErrLogNotInitialized
+// before genesis, a request to wait when the log has none yet.
 func GetLogCheckpoint() (LogCheckpointView, error) {
 	latest, err := model.GetLatestFpCheckpoint()
 	if err != nil {
 		return LogCheckpointView{}, err
 	}
-	if latest == nil {
-		return LogCheckpointView{}, common.NewMessage("Wait for the next transparency log checkpoint")
+	if latest != nil {
+		return newLogCheckpointView(latest), nil
 	}
-	return newLogCheckpointView(latest), nil
+	initialized, err := LogInitialized()
+	if err != nil {
+		return LogCheckpointView{}, err
+	}
+	if !initialized {
+		return LogCheckpointView{}, ErrLogNotInitialized
+	}
+	return LogCheckpointView{}, common.NewMessage("Wait for the next transparency log checkpoint")
 }
 
 // GetLogCheckpointBySize returns the checkpoint of the tree of size size.
@@ -385,17 +393,17 @@ func GetLogPubKeys() (LogPubKeys, error) {
 // LogStatus is the admin view of the log and its keys; it holds public keys
 // and ids only.
 type LogStatus struct {
-	Initialized        bool              `json:"initialized"`
-	Origin             string            `json:"origin"`
-	TreeSize           int64             `json:"tree_size"`
-	RootHash           string            `json:"root_hash"`
-	CheckpointSize     int64             `json:"checkpoint_size"`
-	CheckpointAt       int64             `json:"checkpoint_at"`
-	Signer             LogKeyStatus      `json:"signer"`
-	PreviousSigner     LogKeyStatus      `json:"previous_signer"`
-	AnchorKey          LogKeyStatus      `json:"anchor_key"`
-	LabelKeyReadable   bool              `json:"label_key_readable"`
-	ConfigurationError map[string]string `json:"configuration_errors"`
+	Initialized        bool                       `json:"initialized"`
+	Origin             string                     `json:"origin"`
+	TreeSize           int64                      `json:"tree_size"`
+	RootHash           string                     `json:"root_hash"`
+	CheckpointSize     int64                      `json:"checkpoint_size"`
+	CheckpointAt       int64                      `json:"checkpoint_at"`
+	Signer             LogKeyStatus               `json:"signer"`
+	PreviousSigner     LogKeyStatus               `json:"previous_signer"`
+	AnchorKey          LogKeyStatus               `json:"anchor_key"`
+	LabelKeyReadable   bool                       `json:"label_key_readable"`
+	ConfigurationError map[string]*common.Message `json:"configuration_errors"`
 }
 
 // LogKeyStatus is a configured key: its public form and whether the newest
@@ -407,9 +415,19 @@ type LogKeyStatus struct {
 }
 
 // GetLogStatus reports the log, its newest checkpoint and the configured
-// keys. Key problems are reported by error message, never key text.
+// keys. Key problems are reported as translatable messages under the name
+// of the key, never with key text or file paths; any other error fails the
+// call.
 func GetLogStatus() (LogStatus, error) {
-	status := LogStatus{ConfigurationError: map[string]string{}}
+	status := LogStatus{ConfigurationError: map[string]*common.Message{}}
+	reportProblem := func(name string, err error) error {
+		var message *common.Message
+		if !errors.As(err, &message) {
+			return err
+		}
+		status.ConfigurationError[name] = message
+		return nil
+	}
 	state, err := model.GetFpLogState(model.DB)
 	if err != nil {
 		return status, err
@@ -428,7 +446,9 @@ func GetLogStatus() (LogStatus, error) {
 			status.CheckpointSize, status.CheckpointAt = latest.TreeSize, latest.CreatedAt
 		}
 		if _, err := ChannelLabel(model.DB, 0); err != nil {
-			status.ConfigurationError["label_key"] = err.Error()
+			if err := reportProblem("label_key", err); err != nil {
+				return status, err
+			}
 		} else {
 			status.LabelKeyReadable = true
 		}
@@ -441,7 +461,9 @@ func GetLogStatus() (LogStatus, error) {
 	for _, s := range signers {
 		signer, err := LoadLogSigner(s.previous)
 		if err != nil {
-			status.ConfigurationError[s.name] = err.Error()
+			if err := reportProblem(s.name, err); err != nil {
+				return status, err
+			}
 			continue
 		}
 		if signer == nil {
@@ -449,13 +471,15 @@ func GetLogStatus() (LogStatus, error) {
 		}
 		*s.status = LogKeyStatus{Configured: true, Key: signer.VKey, Listed: slices.Contains(keys.LogVerifierKeys, signer.VKey)}
 		if state != nil && signer.Origin != state.Origin {
-			status.ConfigurationError[s.name] = errLogOriginMismatch(signer.Origin, state.Origin).Error()
+			status.ConfigurationError[s.name] = errLogOriginMismatch(signer.Origin, state.Origin)
 		}
 	}
 	anchor, err := LoadAnchorSigner()
 	switch {
 	case err != nil:
-		status.ConfigurationError["anchor_key"] = err.Error()
+		if err := reportProblem("anchor_key", err); err != nil {
+			return status, err
+		}
 	case anchor != nil:
 		status.AnchorKey = LogKeyStatus{Configured: true, Key: anchor.KeyID,
 			Listed: slices.ContainsFunc(keys.AnchorKeys, func(k AnchorKey) bool { return k.KeyID == anchor.KeyID })}

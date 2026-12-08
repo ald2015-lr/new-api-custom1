@@ -155,12 +155,25 @@ func InitLog(ctx context.Context) (LogInitResult, error) {
 			}
 			result.Backfilled.Methods++
 		}
+		// All baselines first, then all their calibration evaluations.
+		methodLogIndexes := make([]int64, len(baselines))
 		for i := range baselines {
-			evals, err := logBaselineTx(tx, &baselines[i])
+			method, err := logBaselineEntryTx(tx, &baselines[i])
 			if err != nil {
 				return err
 			}
+			methodLogIndexes[i] = method.LogIndex
 			result.Backfilled.Baselines++
+		}
+		for i := range baselines {
+			results, err := model.LockFpEvalResults(tx, baselines[i].Id)
+			if err != nil {
+				return err
+			}
+			evals, err := logCalibrationEvalsTx(tx, &baselines[i], methodLogIndexes[i], results)
+			if err != nil {
+				return err
+			}
 			result.Backfilled.Evals += evals
 		}
 		return nil
@@ -171,9 +184,9 @@ func InitLog(ctx context.Context) (LogInitResult, error) {
 	logInitializedCache.Store(nil)
 
 	// The log exists from here on. Logging late activations and signing
-	// the first checkpoint run again later (at the next activation and the
-	// next checkpoint task), so their failures are reported, not returned:
-	// a retried genesis would only be refused as already initialized.
+	// the first checkpoint run again at every checkpoint task (and logging
+	// at every activation), so their failures are reported, not returned: a
+	// retried genesis would only be refused as already initialized.
 	late, err := ReconcileLog(ctx)
 	if err != nil {
 		common.SysError(common.LogText("fingerprint log genesis: rows activated during genesis are not logged yet: %s", err.Error()))
@@ -266,22 +279,33 @@ func logActivatedBaselineTx(tx *gorm.DB, b *model.FpBaseline) error {
 }
 
 // logBaselineTx appends the baseline entry of b, an active baseline locked
-// by the caller, and one eval entry per unlogged calibration result of it,
-// writing each index back; its method version is logged first when it is
-// not yet. It returns the number of eval entries. Lock order: the baseline,
-// its evaluation results, its method version, the log state.
+// by the caller, and then one eval entry per unlogged calibration result of
+// it, writing each index back; its method version is logged first when it
+// is not yet. It returns the number of eval entries. Lock order: the
+// baseline, its evaluation results, its method version, the log state.
 func logBaselineTx(tx *gorm.DB, b *model.FpBaseline) (int, error) {
 	results, err := model.LockFpEvalResults(tx, b.Id)
 	if err != nil {
 		return 0, err
 	}
-	method, err := logMethodVersionTx(tx, b.MethodVersion)
+	method, err := logBaselineEntryTx(tx, b)
 	if err != nil {
 		return 0, err
 	}
+	return logCalibrationEvalsTx(tx, b, method.LogIndex, results)
+}
+
+// logBaselineEntryTx appends the baseline entry of b, an active baseline
+// locked by the caller, and writes its index back, logging its method
+// version first when it is not yet; it returns that method version.
+func logBaselineEntryTx(tx *gorm.DB, b *model.FpBaseline) (*model.FpMethodVersion, error) {
+	method, err := logMethodVersionTx(tx, b.MethodVersion)
+	if err != nil {
+		return nil, err
+	}
 	superseded, err := model.GetLatestLoggedFpBaseline(tx, b.ModelKey, b.SourceType, b.Id)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	supersedes := model.FpLogIndexNone
 	if superseded != nil {
@@ -289,16 +313,24 @@ func logBaselineTx(tx *gorm.DB, b *model.FpBaseline) (int, error) {
 	}
 	a, err := newBaselineAppend(b, method, method.LogIndex, supersedes)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	entry, err := AppendLogEntryTx(tx, a)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if err := model.SetFpLogIndex(tx, &model.FpBaseline{}, b.Id, entry.Index); err != nil {
-		return 0, err
+		return nil, err
 	}
 	b.LogIndex = entry.Index
+	return method, nil
+}
+
+// logCalibrationEvalsTx appends one eval entry per unlogged calibration
+// result among results, the locked evaluation results of b, whose baseline
+// entry is logged, and writes each index back. Imported results are left
+// to their import. It returns the number of entries.
+func logCalibrationEvalsTx(tx *gorm.DB, b *model.FpBaseline, methodLogIndex int64, results []model.FpEvalResult) (int, error) {
 	evals := 0
 	for i := range results {
 		r := &results[i]
@@ -317,7 +349,7 @@ func logBaselineTx(tx *gorm.DB, b *model.FpBaseline) (int, error) {
 		if detail.Source != "" && detail.Source != EvalSourceCalibration {
 			continue
 		}
-		a, err := newCalibrationEvalAppend(r, b.ModelKey, method.LogIndex, entry.Index)
+		a, err := newCalibrationEvalAppend(r, b.ModelKey, methodLogIndex, b.LogIndex)
 		if err != nil {
 			return 0, err
 		}

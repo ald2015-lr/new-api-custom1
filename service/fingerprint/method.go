@@ -1077,7 +1077,7 @@ func EnsureActiveMethod(now int64) (*model.FpMethodVersion, error) {
 // next name (or returns the winner when it carried the same definition).
 func ActivateMethod(def MethodDefinition, now int64) (*model.FpMethodVersion, error) {
 	var lastErr error
-	for range methodActivationMaxAttempts {
+	for attempt := range methodActivationMaxAttempts {
 		versions, err := model.ListFpMethodVersions()
 		if err != nil {
 			return nil, err
@@ -1109,6 +1109,10 @@ func ActivateMethod(def MethodDefinition, now int64) (*model.FpMethodVersion, er
 			return version, nil
 		}
 		if model.IsFpLogRetryable(lastErr) {
+			// A concurrent log append won the race: back off, then retry.
+			if err := waitLogRetry(context.Background(), attempt); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		// A concurrent activation that took this name makes the insert fail

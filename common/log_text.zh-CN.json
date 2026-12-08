@@ -964,5 +964,7 @@
   "fingerprint log genesis: the first checkpoint was not signed: %s": "指纹透明日志已创建，但第一个检查点未签名：%s",
   "fingerprint log genesis: rows activated during genesis are not logged yet: %s": "指纹透明日志已创建，但创建期间启用的行尚未写入日志：%s",
   "fingerprint method version %s is active but not logged yet: %s": "指纹方法版本 %s 已启用，但尚未写入透明日志：%s",
-  "fingerprint baseline %d is active but not logged yet: %s": "指纹基准 %d 已启用，但尚未写入透明日志：%s"
+  "fingerprint baseline %d is active but not logged yet: %s": "指纹基准 %d 已启用，但尚未写入透明日志：%s",
+  "fingerprint log checkpoint: active rows are not logged yet: %s": "指纹透明日志检查点：已启用的行尚未写入日志：%s",
+  "fingerprint key file %s cannot be read: %s": "指纹密钥文件 %s 无法读取：%s"
 }
