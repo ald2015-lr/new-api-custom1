@@ -37,8 +37,9 @@ import (
 // with the registered model before any audit runs: simulated audits are
 // resampled from the answers a registration stored, never sent upstream,
 // and judged exactly as an audit is (judge.Decide over the KBF and FC
-// layers, with L1 as hard evidence; LINEUP needs live reference answers and
-// is not simulated).
+// layers, with L1 as hard evidence unless the method's audit suite makes L1
+// flag_only; LINEUP needs live reference answers and L0 vendor-native
+// answers, so neither is simulated and their modes change nothing here).
 //
 //   - honest: the audited answers come from the target's own fresh pools
 //     (KBF fresh passes, FC holdout answers), so every REJECT is a false
@@ -201,11 +202,11 @@ type CalibrationPools struct {
 // Rejections counts REJECT results (false positives for honest, detections
 // otherwise) and Rate is their share, the combined rate; PassRate and
 // InconclusiveRate are the shares of the other two results. HardEvidence
-// counts the rejections with hard evidence (L1). Layers holds "kbf", "fc"
-// and "combined" (p_audit of the audits with a valid layer), each with its
-// own rate of p-values below α_audit. StickyRun is the number of
-// consecutive requests that share one backend draw in a mix_sticky
-// scenario (0: every request is drawn on its own).
+// counts the rejections with hard evidence (L1 in its hard mode). Layers
+// holds "kbf", "fc" and "combined" (p_audit of the audits with a valid
+// layer), each with its own rate of p-values below α_audit. StickyRun is
+// the number of consecutive requests that share one backend draw in a
+// mix_sticky scenario (0: every request is drawn on its own).
 type CalibrationScenario struct {
 	Scenario         string                      `json:"scenario"`
 	ReferenceID      int64                       `json:"reference_id,omitempty"`
@@ -630,15 +631,22 @@ func (c *calibrator) layerStats(ps []float64, runs int) CalibrationLayer {
 	return l
 }
 
-// audit simulates one audit, its requests routed by route: L1 rounds as
-// hard evidence, the KBF batch in two rounds, the FC batch, combined by
-// judge.Decide.
+// audit simulates one audit, its requests routed by route: the L1 rounds,
+// the KBF batch in two rounds and the FC batch, combined by judge.Decide.
+// The L1 outcome is hard evidence only when the method has no audit suite
+// or its L1 mode is hard (DefaultAuditSuite starts it flag_only, and a flag
+// decides no result), so the report shows the detection the published
+// method uses. The L1 rounds are simulated in either mode, so the routing
+// and the random draws of the other layers stay the same.
 func (c *calibrator) audit(route *requestRouter) simulatedAudit {
 	var a simulatedAudit
 	var layers []judge.LayerP
 	var hard []string
 	if len(c.l1IDs) > 0 {
-		hard = append(hard, c.l1(route))
+		l1 := c.l1(route)
+		if audit := c.def.Suite.Audit; audit == nil || audit.L1.Evidence == AuditModeHard {
+			hard = append(hard, l1)
+		}
 	}
 	if c.in.KBF != nil {
 		a.kbfObs = c.kbf(route)

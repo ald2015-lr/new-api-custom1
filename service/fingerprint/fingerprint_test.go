@@ -3293,21 +3293,85 @@ func TestMethodVersions(t *testing.T) {
 	assert.False(t, ok)
 
 	// Phase 2: the method carries the audit and passive suites, whose values
-	// no setting changes. Every end-to-end layer starts in its non-hard mode,
-	// which the tests state as well, and no evaluation criterion is
-	// registered yet (pending operator decision 3).
+	// no setting changes; they are published and hashed with the method, so
+	// each is pinned here. Every end-to-end layer starts in its non-hard mode
+	// with no evidence basis, which the tests state as well, and no
+	// evaluation criterion is registered yet (pending operator decision 3).
 	require.NotNil(t, def.Suite.Audit)
 	require.NotNil(t, def.Suite.Passive)
-	assert.Equal(t, DefaultAuditSuite(), *def.Suite.Audit)
-	assert.Equal(t, DefaultPassiveSuite(), *def.Suite.Passive)
-	assert.Equal(t, [3]string{"flag_only", "advisory", "flag_only"}, [3]string{def.Suite.Audit.L1.Evidence, def.Suite.Audit.Lineup.Evidence, def.Suite.Audit.L0.Evidence})
-	assert.Equal(t, [4]string{"bare_v2", "none", "invalid", "relayed_zero_usage_missing_any_protocol_v2"}, [4]string{def.Suite.Audit.Rendering, def.Suite.Audit.Fillers, def.Suite.Audit.FC.EmptyAnswer, def.Suite.Audit.UsageRule})
-	assert.Equal(t, 0.5, def.Suite.Audit.Schedule.StreamShare)
-	assert.Equal(t, ResultsDigestSchemeV1, def.Suite.Audit.ResultsHash)
-	assert.Empty(t, def.Suite.Audit.Evaluation)
-	assert.Equal(t, []string{"tok_space", "tok_code"}, def.Suite.Audit.L1.ExcludeOnE2E)
-	assert.Equal(t, []string{"request-id", "x-request-id", "x-oneapi-request-id", "apim-request-id", "x-amzn-requestid", "x-ms-request-id"}, def.Suite.Passive.RequestIDHeaders)
-	assert.Equal(t, [3]int{25, 28, 21}, [3]int{len(def.Suite.Passive.Latency.TTFTEdgesMs), len(def.Suite.Passive.Latency.LatencyEdgesMs), len(def.Suite.Passive.Latency.TPSEdges)})
+	wantAudit := AuditSuite{
+		Version:   "audit-v1",
+		Rendering: "bare_v2",
+		UsageRule: "relayed_zero_usage_missing_any_protocol_v2",
+		Schedule: AuditSchedule{
+			Process:          "poisson_conditional_uniform",
+			L1Placement:      [3][2]float64{{0, 0.1}, {0.45, 0.55}, {0.9, 1}},
+			KBFMinGapSeconds: 900,
+			LineupPlacement:  [2]float64{0.05, 0.95},
+			L0Placement:      [2]float64{0.2, 0.8},
+			MaxAttempts:      3,
+			StreamShare:      0.5,
+		},
+		L1: AuditL1Rule{Evidence: "flag_only", EvidenceBasis: []string{}, StringsPerRound: 6,
+			ExcludeOnE2E: []string{"tok_space", "tok_code"}, RequireFinish: []string{"stop"}},
+		KBF: AuditKBFRule{RoundAssignment: "planned_due_order"},
+		FC:  AuditFCRule{EmptyAnswer: "invalid"},
+		Lineup: AuditLineupRule{Evidence: "advisory", EvidenceBasis: []string{}, SpareTurns: 1, WindowSeconds: 300,
+			TurnChoice: "uniform_2_to_n", Validity: "audited and all references AnswerText-valid; first k valid turns in planned order", UStream: "lineup-u-v1"},
+		L0: AuditL0Rule{Evidence: "flag_only", EvidenceBasis: []string{}, Vendors: []string{"openai"},
+			EffortLadder: []string{"low", "medium", "high"}, SourceTypes: []string{"official"}},
+		Purity: AuditPurityRule{MinAnswers: 20, UsageMissingRate: 0.5, RequestErrorRate: 0.2, ReasoningRefMinRate: 0.5,
+			OutputTolTokens: 3, OutputMismatchRate: 0.2, CacheSuspectMin: 3, CacheSuspectMaxPrompt: 1024},
+		Attribution: AuditAttribution{Method: "fc_multinomial_laplace_softmax_registration_library", Alpha: 1},
+		MixG1:       "attributed_else_envelope",
+		Monitor:     "reset_after_conclusive_alarm_confirm",
+		BH:          "utc_day_by_finish;provisional_at_finish;final_after_day_end",
+		Triggers:    AuditTriggers{ConfirmDelayMinutes: [2]int{5, 55}, ConfirmMaxPerReview: 3, LayerFlagCooldownHours: 24},
+		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
+		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
+		Fillers:     "none",
+		ResultsHash: ResultsDigestSchemeV1,
+	}
+	// The validity and seed rules are texts; their parts are checked below.
+	wantAudit.Validity, wantAudit.Seed = def.Suite.Audit.Validity, def.Suite.Audit.Seed
+	assert.Equal(t, wantAudit, *def.Suite.Audit)
+	ttftEdges := []float64{50, 71, 100, 141, 200, 283, 400, 566, 800, 1131, 1600, 2263, 3200, 4525, 6400, 9051, 12800, 18102, 25600, 36204, 51200, 72408, 102400, 144815, 204800}
+	assert.Equal(t, PassiveSuite{
+		Version:            "passive-v1",
+		Eligibility:        "openai_chat_text_v1",
+		UsageRule:          "zero_usage_missing_final_format_v1",
+		RequestIDClass:     "rid-class-v1",
+		RequestIDHeaders:   []string{"request-id", "x-request-id", "x-oneapi-request-id", "apim-request-id", "x-amzn-requestid", "x-ms-request-id"},
+		CurrentHours:       24,
+		ReferenceHours:     168,
+		AlarmCooldownHours: 24,
+		FlagTTLHours:       72,
+		Token: PassiveTokenRule{FramingMinL1Agree: 10, MaxTextBytes: 65536, P0: 0.02, Alpha: 0.01, MinChecked: 30,
+			MinMismatches: 3, OffsetShare: 0.8, DeltaClip: 64},
+		Latency: PassiveLatencyRule{
+			HistVersion:         "v1",
+			TTFTEdgesMs:         ttftEdges,
+			LatencyEdgesMs:      append(slices.Clone(ttftEdges), 289631, 409600, 579262),
+			TPSEdges:            []float64{1, 1.414, 2, 2.828, 4, 5.657, 8, 11.31, 16, 22.63, 32, 45.25, 64, 90.51, 128, 181, 256, 362, 512, 724.1, 1024},
+			MinGenMillis:        200,
+			MinCompletionTokens: 32,
+			MinCurrent:          100,
+			MinReference:        300,
+			PoolMinExpected:     5,
+			Alpha:               0.001,
+			JSMinBits:           0.10,
+			TTFTCVMin:           1.5,
+			TTFTCVRatio:         2.0,
+			TPSCVMin:            0.6,
+			TPSCVRatio:          1.5,
+		},
+		Purity: PassivePurityRule{CacheMinPromptTokens: 1024, RefMinRate: 0.2, MinReference: 50, MinCurrent: 30,
+			Alpha: 0.001, UsageMissingRate: 0.5, UsageMissingMin: 20},
+	}, *def.Suite.Passive)
+	// The validity rule gives the reasons in the order AnswerText checks
+	// them: a non-2xx reply is "status" even when it carries an error object.
+	assert.Contains(t, def.Suite.Audit.Validity, "checked in this order: error (a request error), status (an HTTP status outside 2xx), error (an error object in a 2xx response), finish_length, finish_content_filter, finish_error or finish_tool_calls")
+	assert.Contains(t, def.Suite.Audit.Validity, "empty (no text after trimming surrounding white space)")
 	for name, test := range map[string]string{
 		"audit_l1_mode":     "flag_only",
 		"audit_lineup_mode": "advisory",
@@ -3396,29 +3460,35 @@ func TestMethodVersions(t *testing.T) {
 	// The audit and passive suites are checked value by value, and a suite
 	// that fails its check is refused at activation; the error names the
 	// value by its path in the definition.
-	for name, edit := range map[string]func(a *AuditSuite){
-		"audit.l1.evidence":       func(a *AuditSuite) { a.L1.Evidence = AuditModeAdvisory },
-		"audit.lineup.evidence":   func(a *AuditSuite) { a.Lineup.Evidence = AuditModeHard },
-		"audit.l0.evidence_basis": func(a *AuditSuite) { a.L0.Evidence = AuditModeHard },
-		"audit.l1.evidence_basis": func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, []string{"eval:7"} },
-		"audit.lineup.evidence_basis": func(a *AuditSuite) {
+	for _, row := range []struct {
+		name string
+		edit func(a *AuditSuite)
+	}{
+		{"audit.l1.evidence", func(a *AuditSuite) { a.L1.Evidence = AuditModeAdvisory }},
+		{"audit.lineup.evidence", func(a *AuditSuite) { a.Lineup.Evidence = AuditModeHard }},
+		{"audit.l0.evidence_basis", func(a *AuditSuite) { a.L0.Evidence = AuditModeHard }},
+		{"audit.l1.evidence_basis", func(a *AuditSuite) { a.L1.Evidence, a.L1.EvidenceBasis = AuditModeHard, []string{"eval:7"} }},
+		{"audit.lineup.evidence_basis", func(a *AuditSuite) {
 			a.Lineup.Evidence, a.Lineup.EvidenceBasis = AuditModeScored, []string{"eval:07@3"}
-		},
-		"audit.schedule.l1_placement":          func(a *AuditSuite) { a.Schedule.L1Placement[0] = [2]float64{0, 0.5} },
-		"audit.schedule.l0_placement":          func(a *AuditSuite) { a.Schedule.L0Placement = [2]float64{0.8, 0.2} },
-		"audit.schedule.stream_share":          func(a *AuditSuite) { a.Schedule.StreamShare = math.NaN() },
-		"audit.l1.exclude_on_e2e":              func(a *AuditSuite) { a.L1.ExcludeOnE2E = []string{"tok_missing"} },
-		"audit.l1.strings_per_round":           func(a *AuditSuite) { a.L1.StringsPerRound = 11 },
-		"audit.triggers.confirm_delay_minutes": func(a *AuditSuite) { a.Triggers.ConfirmDelayMinutes = [2]int{55, 5} },
-		"audit.drift.fc_fraction":              func(a *AuditSuite) { a.Drift.FCFraction = 0 },
-		"audit.channel_diag.fc_samples":        func(a *AuditSuite) { a.ChannelDiag.FCSamples = 0 },
-		"audit.results_hash":                   func(a *AuditSuite) { a.ResultsHash = "probe-results-v1" },
+		}},
+		// A layer in its starting mode cites no basis, since nothing would
+		// check it against the stored evaluations.
+		{"audit.l1.evidence_basis", func(a *AuditSuite) { a.L1.EvidenceBasis = []string{"eval:1@1"} }},
+		{"audit.schedule.l1_placement", func(a *AuditSuite) { a.Schedule.L1Placement[0] = [2]float64{0, 0.5} }},
+		{"audit.schedule.l0_placement", func(a *AuditSuite) { a.Schedule.L0Placement = [2]float64{0.8, 0.2} }},
+		{"audit.schedule.stream_share", func(a *AuditSuite) { a.Schedule.StreamShare = math.NaN() }},
+		{"audit.l1.exclude_on_e2e", func(a *AuditSuite) { a.L1.ExcludeOnE2E = []string{"tok_missing"} }},
+		{"audit.l1.strings_per_round", func(a *AuditSuite) { a.L1.StringsPerRound = 11 }},
+		{"audit.triggers.confirm_delay_minutes", func(a *AuditSuite) { a.Triggers.ConfirmDelayMinutes = [2]int{55, 5} }},
+		{"audit.drift.fc_fraction", func(a *AuditSuite) { a.Drift.FCFraction = 0 }},
+		{"audit.channel_diag.fc_samples", func(a *AuditSuite) { a.ChannelDiag.FCSamples = 0 }},
+		{"audit.results_hash", func(a *AuditSuite) { a.ResultsHash = "probe-results-v1" }},
 	} {
 		audit := DefaultAuditSuite()
-		edit(&audit)
-		require.ErrorAs(t, audit.Validate(), &message, name)
-		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key, name)
-		assert.Equal(t, name, message.Params["name"])
+		row.edit(&audit)
+		require.ErrorAs(t, audit.Validate(), &message, row.name)
+		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key, row.name)
+		assert.Equal(t, row.name, message.Params["name"])
 	}
 	for name, edit := range map[string]func(p *PassiveSuite){
 		"passive.latency.ttft_edges_ms": func(p *PassiveSuite) { p.Latency.TTFTEdgesMs[3] = p.Latency.TTFTEdgesMs[2] },
@@ -3456,11 +3526,12 @@ func TestMethodVersions(t *testing.T) {
 	// fp-eval-criterion/v1.
 	registered := DefaultAuditSuite()
 	registered.Evaluation = map[string]string{
-		"honest":           "result:REJECT",
-		"honest/l1":        "flag:l1_mismatch|flag:l1_mixed_routing",
-		"honest/lineup":    "layer_p<=lineup:0.01",
-		"hidden_prompt":    "result:REJECT|flag:hidden_prompt|hard:L1_mismatch",
-		"mix_0.1-sticky_b": "result:REJECT|result:INCONCLUSIVE",
+		"honest":              "result:REJECT",
+		"honest/l1":           "flag:l1_mismatch|flag:l1_mixed_routing",
+		"honest/lineup":       "layer_p<=lineup:0.01",
+		"hidden_prompt":       "result:REJECT|flag:hidden_prompt|hard:L1_mismatch",
+		"mix_0.1-sticky_b":    "result:REJECT|result:INCONCLUSIVE",
+		"substitute_adjacent": "layer_p<=kbf:0.01|layer_p<=fc:1",
 	}
 	require.NoError(t, registered.Validate())
 	for _, row := range []struct {
@@ -3481,6 +3552,10 @@ func TestMethodVersions(t *testing.T) {
 		{key: "honest", criterion: "layer_p<=lineup:0"},
 		{key: "honest", criterion: "layer_p<=lineup:1.5"},
 		{key: "honest", criterion: "layer_p<=:0.5"},
+		// Only a layer that carries a p can be named: a misspelt layer, or L1
+		// and L0, which give an outcome and no p, would never match.
+		{key: "honest/lineup", criterion: "layer_p<=linuep:0.05"},
+		{key: "honest/l1", criterion: "layer_p<=l1:0.05"},
 	} {
 		audit := DefaultAuditSuite()
 		audit.Evaluation = map[string]string{row.key: row.criterion}
@@ -6100,4 +6175,56 @@ func TestAuditLayerModes(t *testing.T) {
 	assert.Equal(t, []string{fmt.Sprintf("eval:%d@7", rows[0].Id)}, loaded.Suite.Audit.L1.EvidenceBasis)
 	assert.Equal(t, []string{fmt.Sprintf("eval:%d@8", rows[1].Id)}, loaded.Suite.Audit.L0.EvidenceBasis)
 	assert.Equal(t, []string{fmt.Sprintf("eval:%d@9", rows[2].Id)}, loaded.Suite.Audit.Lineup.EvidenceBasis)
+
+	// Calibrate honours the L1 mode. The substitute's tokenizer differs from
+	// the target's, but its KBF answers all match the reference, so only L1
+	// tells it apart: under a hard L1 every substitution audit is a REJECT on
+	// L1_mismatch, under the default flag_only L1 none is. A method without
+	// an audit suite keeps L1 hard. The L1 rounds are simulated in every
+	// mode, so the honest audits, which give no L1 evidence, draw exactly
+	// the same KBF answers.
+	small := *s
+	small.HonestControlRuns, small.SubstitutionControlRuns = 40, 20
+	rng := stats.NewSeededRand(11)
+	pool := &KBFPool{ItemsPerRequest: 1, Honest: map[string][]KBFAnswer{}}
+	substitute := SubstitutePool{ReferenceID: 2, ModelKey: "model-b", Family: "fam-b",
+		L1: judge.L1Vector{"s1": 12, "s2": 20, "s3": 35, "s4": 41}, KBF: map[string][]KBFAnswer{}, FC: map[string][]string{}}
+	var items []string
+	for i := range 60 {
+		id := fmt.Sprintf("item-%02d", i)
+		items = append(items, id)
+		for range 4 {
+			pool.Honest[id] = append(pool.Honest[id], KBFAnswer{Valid: true, Match: rng.Float64() >= 0.05})
+		}
+		substitute.KBF[id] = []KBFAnswer{{Valid: true, Match: true}, {Valid: true, Match: true}}
+	}
+	pool.Batches, pool.KSelf, pool.NSelf = [][]string{items}, 3, 60
+	flagOnly := CurrentMethodDefinition(&small)
+	require.Equal(t, AuditModeFlagOnly, flagOnly.Suite.Audit.L1.Evidence)
+	pool.P0 = judge.KBFP0(pool.KSelf, pool.NSelf, flagOnly.Thresholds)
+	in := CalibrationInput{Scope: "l1-mode", ModelKey: "model-a", Family: "fam-a",
+		L1: judge.L1Vector{"s1": 10, "s2": 20, "s3": 30, "s4": 40}, KBF: pool, Substitutes: []SubstitutePool{substitute}}
+	hardL1 := CurrentMethodDefinition(&small)
+	hardAudit := *hardL1.Suite.Audit
+	hardAudit.L1.Evidence = AuditModeHard
+	hardL1.Suite.Audit = &hardAudit
+	noAudit := CurrentMethodDefinition(&small)
+	noAudit.Suite.Audit = nil
+
+	flagReport, err := Calibrate(in, flagOnly, Deps{Seed: 5})
+	require.NoError(t, err)
+	hardReport, err := Calibrate(in, hardL1, Deps{Seed: 5})
+	require.NoError(t, err)
+	noAuditReport, err := Calibrate(in, noAudit, Deps{Seed: 5})
+	require.NoError(t, err)
+	require.Len(t, flagReport.Substitution, 1)
+	require.Len(t, hardReport.Substitution, 1)
+	assert.Equal(t, [3]int{20, 20, 20}, [3]int{hardReport.Substitution[0].Rejections, hardReport.Substitution[0].HardEvidence, hardReport.Substitution[0].Results[judge.ResultReject]})
+	assert.Equal(t, [3]int{0, 0, 0}, [3]int{flagReport.Substitution[0].Rejections, flagReport.Substitution[0].HardEvidence, flagReport.Substitution[0].Results[judge.ResultReject]})
+	assert.Equal(t, map[string]float64{"model-b": 1}, hardReport.Distinguish)
+	assert.Equal(t, map[string]float64{"model-b": 0}, flagReport.Distinguish)
+	assert.Equal(t, hardReport.Substitution[0].Layers, flagReport.Substitution[0].Layers, "the KBF layer is unchanged")
+	assert.Equal(t, hardReport.Honest, flagReport.Honest, "the honest audits draw the same answers in both modes")
+	assert.Zero(t, flagReport.Honest.HardEvidence)
+	assert.Equal(t, hardReport, noAuditReport, "a method without an audit suite keeps L1 hard")
 }

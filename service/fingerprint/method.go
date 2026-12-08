@@ -289,7 +289,8 @@ type AuditSuite struct {
 	// Rendering is how probes are rendered: the bare prompt forms of the
 	// template version, without disguise (pending operator decision 2).
 	Rendering string `json:"rendering"`
-	// Validity is the rule that makes an answer valid or invalid.
+	// Validity is the rule that makes an answer valid or invalid, with its
+	// reasons in the order AnswerText checks them.
 	Validity string `json:"validity"`
 	// UsageRule is how a relayed zero usage is read: a non-stream 0/0 is
 	// always missing usage, a stream 0/0 when the answer text is not empty.
@@ -346,7 +347,8 @@ type AuditSchedule struct {
 type AuditL1Rule struct {
 	Evidence string `json:"evidence"`
 	// EvidenceBasis lists the imported honest evaluations a hard mode rests
-	// on, each "eval:<fp_eval_results id>@<log index>".
+	// on, each "eval:<fp_eval_results id>@<log index>"; it is empty in the
+	// flag_only mode, and the same holds for LINEUP and L0.
 	EvidenceBasis   []string `json:"evidence_basis"`
 	StringsPerRound int      `json:"strings_per_round"`
 	// ExcludeOnE2E are the L1 strings that measure a source's whitespace
@@ -450,7 +452,7 @@ func DefaultAuditSuite() AuditSuite {
 	return AuditSuite{
 		Version:   "audit-v1",
 		Rendering: "bare_v2",
-		Validity:  "an answer is invalid for error (a request error or an error object in the response), status (an HTTP status outside 2xx), finish_length, finish_content_filter, finish_error or finish_tool_calls (finish reason length, content_filter, error or tool_calls) and empty (no text after trimming surrounding white space); a valid answer's text is trimmed of surrounding white space",
+		Validity:  "an answer is invalid with the first of these reasons that holds, checked in this order: error (a request error), status (an HTTP status outside 2xx), error (an error object in a 2xx response), finish_length, finish_content_filter, finish_error or finish_tool_calls (finish reason length, content_filter, error or tool_calls), empty (no text after trimming surrounding white space); a valid answer's text is trimmed of surrounding white space",
 		UsageRule: "relayed_zero_usage_missing_any_protocol_v2",
 		Seed: fmt.Sprintf("seed = the first 8 bytes, big-endian, of SHA-256(%q, run id as 8 big-endian bytes, \"|\", the hex Merkle roots of the run's committed batches sorted and joined by \",\", \"|\", window start in unix seconds as 8 big-endian bytes); the stream of one use is stats.NewSeededRand of the first 8 bytes, big-endian, of SHA-256(%q, seed as 8 big-endian bytes, \"|\", label, \"|\", index as 8 big-endian bytes), with label lineup and the turn's index for LINEUP ties and jitter and label mix and index 0 for the mix bootstrap; FC permutations take the seed as the audit seed of fc.permutation_stream; schedule times, L1 strings, LINEUP sessions and turns, batch draws and stream flags come from crypto/rand and are kept in the plan, never from the seed",
 			auditSeedDomain, auditStreamDomain),
@@ -624,7 +626,9 @@ func (a AuditSuite) Validate() error {
 		{"audit.results_hash", a.ResultsHash == ResultsDigestSchemeV1},
 	}
 	for _, l := range a.layerModes() {
-		basisOK := l.mode == l.modes[0] || (l.mode == l.modes[1] && len(l.basis) > 0)
+		// A layer in its starting mode cites no basis: nothing would check
+		// one, and the public method record must not show an unchecked one.
+		basisOK := (l.mode == l.modes[0] && len(l.basis) == 0) || (l.mode == l.modes[1] && len(l.basis) > 0)
 		for _, entry := range l.basis {
 			_, _, ok := parseEvidenceBasis(entry)
 			basisOK = basisOK && ok

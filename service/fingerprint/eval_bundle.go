@@ -88,6 +88,13 @@ const (
 	EvalEventLayerP = "layer_p<=" // layer_p<=<layer>:<x>, the layer's p is at most x
 )
 
+// evalPLayers are the layers a layer_p<= event may name: the layers whose
+// audit log entry carries a p (an advisory LINEUP included). L1 and L0 give
+// an outcome, never a p, so an event on them, or on a misspelt layer, could
+// never hold and would make every run count as no detection. Matching a
+// criterion at the bundle import and in fpverify must use the same set.
+var evalPLayers = []string{LayerKBF, LayerFC, LayerLineup}
+
 // EvalCriterion is a parsed fp-eval-criterion/v1 text: a counted run is a
 // detection when any of its events holds. For an honest scenario the
 // events are the false results, so zero false results is zero detections.
@@ -107,7 +114,7 @@ type EvalEvent struct {
 // ParseEvalCriterion parses an fp-eval-criterion/v1 text: events joined by
 // "|", without spaces. An event is result:<R> with R one of REJECT, PASS
 // and INCONCLUSIVE, hard:<code>, flag:<name>, or layer_p<=<layer>:<x> with
-// x a decimal in (0, 1].
+// layer one of evalPLayers and x a decimal in (0, 1].
 func ParseEvalCriterion(text string) (EvalCriterion, error) {
 	if text == "" {
 		return EvalCriterion{}, errors.New("fingerprint: an evaluation criterion needs at least one event")
@@ -120,8 +127,8 @@ func ParseEvalCriterion(text string) (EvalCriterion, error) {
 		if rest, ok := strings.CutPrefix(event, EvalEventLayerP); ok {
 			layer, level, found := strings.Cut(rest, ":")
 			x, err := strconv.ParseFloat(level, 64)
-			if !found || layer == "" || err != nil || !(x > 0 && x <= 1) {
-				return EvalCriterion{}, fmt.Errorf("fingerprint: evaluation criterion event %q needs a layer and a level in (0, 1]", event)
+			if !found || !slices.Contains(evalPLayers, layer) || err != nil || !(x > 0 && x <= 1) {
+				return EvalCriterion{}, fmt.Errorf("fingerprint: evaluation criterion event %q needs a layer with a p (%s) and a level in (0, 1]", event, strings.Join(evalPLayers, ", "))
 			}
 			criterion.Events = append(criterion.Events, EvalEvent{Kind: EvalEventLayerP, Name: layer, MaxP: x})
 			continue
