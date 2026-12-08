@@ -6128,9 +6128,27 @@ func TestPhase2ModelQueries(t *testing.T) {
 		assert.Equal(t, [2]any{model.ErrFpAuditTargetModelTaken.Key, modelTaken}, [2]any{key, params})
 		key, params = fpMessageKey(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"public_name": "model-c"}))
 		assert.Equal(t, [2]any{model.ErrFpAuditTargetPublicNameTaken.Key, nameTaken}, [2]any{key, params})
-		require.Error(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"public_name_fold": "x"}))
+		for _, fields := range []map[string]any{
+			{"public_name_fold": "x"}, {"PublicNameFold": "x"}, {"model_key": "Vendor/Model-E", "ModelKey": "Vendor/Model-F"}, {"no_such_column": "x"},
+		} {
+			require.Error(t, model.UpdateFpAuditTarget(other.Id, fields), "%v", fields)
+		}
 		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"public_name": "MODEL-C"}),
 			"a target may change the case of its own name")
+		// A rename, its key named by column or by field, moves both folds:
+		// the new names are found and taken, the old ones are free.
+		require.NoError(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"ModelKey": "Vendor/Model-D", "public_name": "Model-D"}))
+		renamedByModel, err := model.GetFpAuditTargetByModel("Vendor/Model-D")
+		require.NoError(t, err)
+		require.NotNil(t, renamedByModel)
+		renamedByName, err := model.GetFpAuditTargetByPublicName("Model-D")
+		require.NoError(t, err)
+		require.NotNil(t, renamedByName)
+		assert.Equal(t, [2]int64{other.Id, other.Id}, [2]int64{renamedByModel.Id, renamedByName.Id})
+		key, params = fpMessageKey(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "vendor/model-d", PublicName: "x1"}))
+		assert.Equal(t, [2]any{model.ErrFpAuditTargetModelTaken.Key, map[string]any{"model": "Vendor/Model-D"}}, [2]any{key, params})
+		require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "vendor/model_c", PublicName: "model_c"}),
+			"the folds of the old names are free")
 		for _, c := range []struct {
 			modelKey, publicName string
 			found                bool
@@ -6180,7 +6198,9 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, open)
 		assert.Equal(t, "Model-C", open.ModelKey)
-		require.Error(t, model.RefreshFpPassiveAlarm(open.Id, map[string]any{"model_key": "model-c"}))
+		for _, column := range []string{"model_key", "ModelKey", "ModelKeyHash"} {
+			require.Error(t, model.RefreshFpPassiveAlarm(open.Id, map[string]any{column: "model-c"}), column)
+		}
 		flags, err := model.ListActiveFpPassiveFlags("model-c", now)
 		require.NoError(t, err)
 		assert.Equal(t, []model.FpPassiveFlag{{Name: "usage_missing", Since: now - 40}}, flags)
@@ -6228,6 +6248,173 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, latest)
 		assert.Equal(t, int64(100), latest.LogIndex)
+
+		// The phase-1 tables are read by exactly the model key, even where a
+		// newer row of a key that differs only in case comes first under the
+		// collation. Baselines, runs, incidents and batches can hold both
+		// keys on every database; a status row or reference only one.
+		audited := model.FpAuditTarget{ModelKey: "Case/Model-S"}
+		require.NoError(t, model.CreateFpAuditTarget(&audited))
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			status, err := model.LockFpModelStatus(tx, "Case/Model-S", model.FpPathE2E)
+			if err != nil {
+				return err
+			}
+			status.State = "REJECT"
+			return model.SaveFpModelStatusTx(tx, status)
+		}))
+		require.NoError(t, model.DeleteFpAuditTarget(audited.Id))
+		require.NoError(t, model.SaveFpReference(&model.FpReference{ModelKey: "Case/Model-R", SourceType: SourceTypeOfficial}))
+		referenceTaken := [2]any{model.ErrFpReferenceTaken.Key, map[string]any{"model": "Case/Model-R", "source": SourceTypeOfficial}}
+		key, params = fpMessageKey(t, model.SaveFpReference(&model.FpReference{ModelKey: "Case/Model-R", SourceType: SourceTypeOfficial}))
+		assert.Equal(t, referenceTaken, [2]any{key, params})
+		// MySQL's unique index refuses a reference whose key differs only in
+		// case (a phase-1 index); the refusal names the stored key.
+		err = model.SaveFpReference(&model.FpReference{ModelKey: "CASE/Model-R", SourceType: SourceTypeOfficial})
+		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+			key, params = fpMessageKey(t, err)
+			assert.Equal(t, referenceTaken, [2]any{key, params})
+		} else {
+			require.NoError(t, err)
+		}
+		var baselines [3]model.FpBaseline
+		for i, b := range []model.FpBaseline{
+			{ModelKey: "Case/Model-B", Status: model.FpBaselineStatusActive, LogIndex: 7},
+			{ModelKey: "case/model-b", Status: model.FpBaselineStatusActive, LogIndex: 9},
+			{ModelKey: "case/model-b", Status: model.FpBaselineStatusBuilding, LogIndex: model.FpLogIndexNone},
+		} {
+			b.SourceType = SourceTypeOfficial
+			require.NoError(t, model.CreateFpBaseline(model.DB, &b))
+			baselines[i] = b
+		}
+		var runIDs, incidentIDs []int64
+		for _, modelKey := range []string{"Case/Model-S", "case/model-s"} {
+			for _, run := range []model.FpRun{
+				{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, Status: model.FpRunStatusSucceeded, Result: "PASS", FinishedAt: now,
+					NetworkPolicy: model.FpNetworkPolicyPublic},
+				{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, Status: model.FpRunStatusSucceeded, Result: "PASS", FinishedAt: now,
+					NetworkPolicy: model.FpNetworkPolicyLab, TriggerKind: model.FpTriggerEval, MethodVersion: "v7"},
+			} {
+				run.ModelKey = modelKey
+				require.NoError(t, model.CreateFpRun(&run))
+				runIDs = append(runIDs, run.Id)
+			}
+			incident := model.FpIncident{ModelKey: modelKey}
+			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error { return model.CreateFpIncidentTx(tx, &incident) }))
+			incidentIDs = append(incidentIDs, incident.Id)
+		}
+		for _, batch := range []model.FpProbeBatch{
+			{BatchId: "case-b1", Layer: "kbf", ModelKey: "Case/Model-B", Status: model.FpBatchStatusActive},
+			{BatchId: "case-b2", Layer: "kbf", ModelKey: "case/model-b", Status: model.FpBatchStatusActive},
+		} {
+			require.NoError(t, model.CreateFpProbeBatch(model.DB, &batch))
+		}
+
+		status, err := model.GetFpModelStatus("Case/Model-S", model.FpPathE2E)
+		require.NoError(t, err)
+		require.NotNil(t, status)
+		assert.Equal(t, "REJECT", status.State)
+		status, err = model.GetFpModelStatus("case/model-s", model.FpPathE2E)
+		require.NoError(t, err)
+		assert.Nil(t, status)
+		ref, err := model.GetFpReferenceByModelSource("case/model-r", SourceTypeOfficial)
+		require.NoError(t, err)
+		assert.Nil(t, ref)
+		active, err := model.GetActiveFpBaseline("Case/Model-B", "")
+		require.NoError(t, err)
+		require.NotNil(t, active)
+		assert.Equal(t, baselines[0].Id, active.Id)
+		logged, err := model.GetLatestLoggedFpBaseline(model.DB, "Case/Model-B", SourceTypeOfficial, 0)
+		require.NoError(t, err)
+		require.NotNil(t, logged)
+		assert.Equal(t, baselines[0].Id, logged.Id)
+		byStatus, err := model.ListFpBaselinesByStatusTx(model.DB, "Case/Model-B", []string{model.FpBaselineStatusActive})
+		require.NoError(t, err)
+		require.Len(t, byStatus, 1)
+		assert.Equal(t, baselines[0].Id, byStatus[0].Id)
+		listed, total, err := model.ListFpBaselines("Case/Model-B", 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), total)
+		require.Len(t, listed, 1)
+		assert.Equal(t, baselines[0].Id, listed[0].Id)
+		forState, err := model.ListFpRunsForState("Case/Model-S", model.FpPathE2E, now)
+		require.NoError(t, err)
+		require.Len(t, forState, 1)
+		assert.Equal(t, runIDs[0], forState[0].Id)
+		evals, err := model.ListFpEvalRuns("Case/Model-S", "v7")
+		require.NoError(t, err)
+		require.Len(t, evals, 1)
+		assert.Equal(t, runIDs[1], evals[0].Id)
+		incident, err := model.GetLatestFpIncident("Case/Model-S")
+		require.NoError(t, err)
+		require.NotNil(t, incident)
+		assert.Equal(t, incidentIDs[0], incident.Id)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			locked, err := model.GetLatestFpIncidentTx(tx, "Case/Model-S", true)
+			if err == nil {
+				require.NotNil(t, locked)
+				assert.Equal(t, incidentIDs[0], locked.Id)
+			}
+			return err
+		}))
+		incidents, total, err := model.ListFpIncidents("Case/Model-S", 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), total)
+		require.Len(t, incidents, 1)
+		assert.Equal(t, incidentIDs[0], incidents[0].Id)
+		for _, ids := range [][]string{nil, {"case-b1", "case-b2"}} {
+			count, err := model.CountActiveFpProbeBatches("Case/Model-B", "kbf", ids)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count, "%v", ids)
+		}
+		batches, total, err := model.ListFpProbeBatches(model.FpProbeBatchFilter{ModelKey: "Case/Model-B"}, 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), total)
+		require.Len(t, batches, 1)
+		assert.Equal(t, "case-b1", batches[0].BatchId)
+		batchIDs, err := model.ListFpProbeBatchIDsTx(model.DB, model.FpProbeBatchFilter{ModelKey: "case/model-b"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"case-b2"}, batchIDs)
+		require.NoError(t, model.ActivateFpBaseline(baselines[2].Id, nil))
+		for i, want := range []string{model.FpBaselineStatusActive, model.FpBaselineStatusSuperseded, model.FpBaselineStatusActive} {
+			got, err := model.GetFpBaseline(baselines[i].Id)
+			require.NoError(t, err)
+			assert.Equal(t, want, got.Status, "an activation supersedes the baselines of its own key only (%d)", i)
+		}
+
+		// A target whose key differs only so from a key with a status row,
+		// reference or baseline is refused, also after the target that
+		// audited it was deleted: on MySQL the two keys would share the
+		// rows. The same key is accepted again.
+		for _, c := range []struct{ modelKey, other string }{
+			{"case/model-s", "Case/Model-S"},
+			{"CASE/MODEL-R", "Case/Model-R"},
+			{"case/model-b ", "Case/Model-B"},
+		} {
+			key, params := fpMessageKey(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: c.modelKey}))
+			assert.Equal(t, [2]any{model.ErrFpAuditTargetModelRecorded.Key, map[string]any{"model": c.modelKey, "other": c.other}},
+				[2]any{key, params}, c.modelKey)
+		}
+		key, params = fpMessageKey(t, model.UpdateFpAuditTarget(other.Id, map[string]any{"model_key": "case/model-r"}))
+		assert.Equal(t, [2]any{model.ErrFpAuditTargetModelRecorded.Key, map[string]any{"model": "case/model-r", "other": "Case/Model-R"}},
+			[2]any{key, params})
+		require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "Case/Model-S"}))
+
+		// Locking the status of the other key never returns the REJECT row:
+		// MySQL's unique index cannot hold a second row, so the lock fails
+		// there; elsewhere the key gets its own row.
+		err = model.DB.Transaction(func(tx *gorm.DB) error {
+			locked, err := model.LockFpModelStatus(tx, "case/model-s", model.FpPathE2E)
+			if err == nil {
+				assert.Equal(t, [2]string{"case/model-s", ""}, [2]string{locked.ModelKey, locked.State})
+			}
+			return err
+		})
+		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+			require.ErrorContains(t, err, `model key "case/model-s" is stored as "Case/Model-S"`)
+		} else {
+			require.NoError(t, err)
+		}
 	})
 }
 

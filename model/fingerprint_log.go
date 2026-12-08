@@ -397,15 +397,12 @@ func CreateFpAnchor(a *FpAnchor) (bool, error) {
 // fromStatus. It reports false, without an error, when the anchor is missing
 // or has moved on. last_error is cut to its column.
 func UpdateFpAnchor(id int64, fromStatus string, fields map[string]any) (bool, error) {
-	if err := checkFpUpdateFields("fp_anchors", fields); err != nil {
+	updates, err := fpUpdateColumns(&FpAnchor{}, fields)
+	if err != nil {
 		return false, err
 	}
-	updates := make(map[string]any, len(fields)+1)
-	for column, value := range fields {
-		if text, ok := value.(string); ok && column == "last_error" {
-			value = truncateFpColumn(text, 255)
-		}
-		updates[column] = value
+	if text, ok := updates["last_error"].(string); ok {
+		updates["last_error"] = truncateFpColumn(text, 255)
 	}
 	updates["updated_at"] = common.GetTimestamp()
 	result := DB.Model(&FpAnchor{}).Where("id = ? AND status = ?", id, fromStatus).Updates(updates)
@@ -519,9 +516,15 @@ func LockFpProbeBatch(tx *gorm.DB, batchID string) (*FpProbeBatch, error) {
 // ListFpProbeBatchIDsTx returns the batch ids of the batches that match
 // filter, oldest first, read with tx.
 func ListFpProbeBatchIDsTx(tx *gorm.DB, filter FpProbeBatchFilter) ([]string, error) {
+	var batches []FpProbeBatch
+	if err := filter.where(tx.Model(&FpProbeBatch{})).Select("batch_id", "model_key").Order("id").Find(&batches).Error; err != nil {
+		return nil, err
+	}
 	ids := []string{}
-	err := filter.where(tx.Model(&FpProbeBatch{})).Order("id").Pluck("batch_id", &ids).Error
-	return ids, err
+	for _, batch := range filter.exact(batches) {
+		ids = append(ids, batch.BatchId)
+	}
+	return ids, nil
 }
 
 // ListFpProbeBatchesByStatus returns the batches in status, oldest first, at
@@ -536,29 +539,36 @@ func ListFpProbeBatchesByStatus(status string, limit int) ([]FpProbeBatch, error
 	return batches, err
 }
 
-// CountActiveFpProbeBatches counts the active batches of the model and
-// layer, restricted to batchIDs when it is not nil (an empty, non-nil list
-// counts nothing).
+// CountActiveFpProbeBatches counts the active batches of exactly modelKey
+// and layer, restricted to batchIDs when it is not nil (an empty, non-nil
+// list counts nothing). The keys are compared here, since the SQL match is
+// collated.
 func CountActiveFpProbeBatches(modelKey, layer string, batchIDs []string) (int64, error) {
 	base := func() *gorm.DB {
 		return DB.Model(&FpProbeBatch{}).
 			Where("model_key = ? AND layer = ? AND status = ?", modelKey, layer, FpBatchStatusActive)
 	}
+	var keys []string
 	if batchIDs == nil {
-		var count int64
-		err := base().Count(&count).Error
-		return count, err
-	}
-	var total int64
-	for start := 0; start < len(batchIDs); start += fpLogQueryChunk {
-		chunk := batchIDs[start:min(start+fpLogQueryChunk, len(batchIDs))]
-		var count int64
-		if err := base().Where("batch_id IN ?", chunk).Count(&count).Error; err != nil {
+		if err := base().Pluck("model_key", &keys).Error; err != nil {
 			return 0, err
 		}
-		total += count
 	}
-	return total, nil
+	for start := 0; start < len(batchIDs); start += fpLogQueryChunk {
+		chunk := batchIDs[start:min(start+fpLogQueryChunk, len(batchIDs))]
+		var chunkKeys []string
+		if err := base().Where("batch_id IN ?", chunk).Pluck("model_key", &chunkKeys).Error; err != nil {
+			return 0, err
+		}
+		keys = append(keys, chunkKeys...)
+	}
+	var count int64
+	for _, key := range keys {
+		if key == modelKey {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // CountUnloggedFpRunsUsingBatch counts the audit and drift runs that list the
@@ -692,12 +702,15 @@ func GetFpBaselineTx(tx *gorm.DB, id int64) (*FpBaseline, error) {
 	return &baseline, nil
 }
 
-// ListFpBaselinesByStatusTx returns the baselines of the model in one of
-// statuses, newest first, read with tx (DB or a transaction) without a lock.
+// ListFpBaselinesByStatusTx returns the baselines of exactly modelKey in one
+// of statuses, newest first, read with tx (DB or a transaction) without a
+// lock.
 func ListFpBaselinesByStatusTx(tx *gorm.DB, modelKey string, statuses []string) ([]FpBaseline, error) {
 	baselines := []FpBaseline{}
-	err := tx.Where("model_key = ? AND status IN ?", modelKey, statuses).Order("id DESC").Find(&baselines).Error
-	return baselines, err
+	if err := tx.Where("model_key = ? AND status IN ?", modelKey, statuses).Order("id DESC").Find(&baselines).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(baselines, func(b FpBaseline) bool { return b.ModelKey != modelKey }), nil
 }
 
 // LockFpBaseline returns the baseline locked until tx ends, or
@@ -710,20 +723,23 @@ func LockFpBaseline(tx *gorm.DB, id int64) (*FpBaseline, error) {
 	return &baseline, nil
 }
 
-// GetLatestLoggedFpBaseline returns the logged baseline of the model and
-// source type with the largest log index, other than exceptID, or (nil,
-// nil): the baseline a newly activated one supersedes in the log.
+// GetLatestLoggedFpBaseline returns the logged baseline of exactly modelKey
+// and sourceType with the largest log index, other than exceptID, or (nil,
+// nil): the baseline a newly activated one supersedes in the log. Only Id,
+// LogIndex and ModelKey are read.
 func GetLatestLoggedFpBaseline(tx *gorm.DB, modelKey, sourceType string, exceptID int64) (*FpBaseline, error) {
 	var baselines []FpBaseline
-	if err := tx.Select("id", "log_index").
+	if err := tx.Select("id", "log_index", "model_key").
 		Where("model_key = ? AND source_type = ? AND id <> ? AND log_index >= 0", modelKey, sourceType, exceptID).
-		Order("log_index DESC").Limit(1).Find(&baselines).Error; err != nil {
+		Order("log_index DESC").Find(&baselines).Error; err != nil {
 		return nil, err
 	}
-	if len(baselines) == 0 {
-		return nil, nil
+	for i := range baselines {
+		if baselines[i].ModelKey == modelKey {
+			return &baselines[i], nil
+		}
 	}
-	return &baselines[0], nil
+	return nil, nil
 }
 
 // LockFpEvalResults returns the evaluation results of the baseline, oldest
