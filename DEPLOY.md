@@ -1587,7 +1587,7 @@ async function fp(method, path, body) {
 - 生成步骤：
   1. `POST /api/fingerprints/admin/references/<id>/filler-pool/plan`，请求体 `{"items":10000,"languages":{"zh":0.6,"en":0.4},"max_usd":5}`。`items` 为 500–50000（默认 10000）；`languages` 是你站上各语言流量的大致占比，每项为 0 或至少 0.05，合计为 1，可选 en、zh、zh-TW、ja、ko、fr、de、es、pt、it、ru、vi、id、th、tr、ar；`max_usd` 默认 `registration_max_usd`。参考源要启用并填了单价。返回预估和 `hash`。
   2. 确认：`POST …/references/<id>/filler-pool`，请求体是第 1 步的请求体再加 `"plan_hash":"<hash>"`（例如 `{"items":10000,"languages":{"zh":0.6,"en":0.4},"max_usd":5,"plan_hash":"<hash>"}`）；预估变了会被拒绝并返回新的预估。以系统任务 `fingerprint_register` 运行（同一时间只跑一个，需要总开关打开），可以用 `POST …/runs/<id>/resume` 续跑；花到 `max_usd` 就停，已生成的部分照常保存。完成后 `GET …/runs/<id>` 的 `progress.filler_result` 列出语料 id、条数、各语言条数和丢弃原因的计数（不含文本）。
-  3. 在浏览器会话里 `await fp('GET', 'fillers/<语料 id>/review')`，随机看 30 条和各语言条数（只认浏览器会话，不缓存）。没问题就 `await fp('POST', 'fillers/<语料 id>/review', JSON.stringify({approve: true}))` 启用；`false` 为丢弃，内容随后由维护任务删除。生成成功时，生成用的主题清单就随运行的工作状态一起删除。生成任务还在等待或运行时（例如节点在封存条目之后停了）不能抽检，先续跑到结束。
+  3. 在浏览器会话里 `await fp('GET', 'fillers/<语料 id>/review')`，随机看 30 条和各语言条数（只认浏览器会话，不缓存）。没问题就 `await fp('POST', 'fillers/<语料 id>/review', JSON.stringify({approve: true}))` 启用；`false` 为丢弃，内容随后由维护任务删除。生成成功时，生成用的主题清单就随运行的工作状态一起删除。生成任务还在等待或运行时（例如节点在封存条目之后停了）不能抽检，先续跑到结束。生成失败或被取消、条目还没封存的草稿（`item_count` 为 0）不能抽检和启用，不想续跑就用 `false` 丢弃，丢弃后这个运行不能再续跑。
   4. `GET …/fillers` 列出各份语料（状态、条数、剩余、语言占比、生成用的参考源和运行），不含文本。`POST …/fillers/<语料 id>/retire`（不需要请求体）停用：立即不再取用，等还持有它未发出的填充请求的运行结束后清除内容。用完的语料自动停用并清除。
 - 可以用不同的参考源各生成一份，同时启用的几份按剩余条数混着用。生成用便宜的模型就够了。
 - 花费：生成记入 `registration` 池（`filler_pool` 行），发送记入端到端池的 `filler` 行。填充请求也会花审计账号在本站的余额，要相应多充值，并调高 `e2e_low_balance_quota`。

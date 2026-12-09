@@ -404,8 +404,8 @@ func FillerPoolRegistrationOptions(maxUSD float64) RegistrationOptions {
 // estimate. A generation that reaches max_usd stops and keeps what it
 // stored. On success the run's draft corpus waits for root's spot check;
 // on failure the run is failed (cancelled when ctx was cancelled) and the
-// committed items are kept; running it again resumes. A run that already
-// succeeded is left alone.
+// committed items are kept; running it again resumes, unless root has
+// discarded the draft since. A run that already succeeded is left alone.
 func RunFillerPool(ctx context.Context, runID int64, progress func(done, total int)) (err error) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
@@ -447,6 +447,17 @@ func (r *registrationRun) prepareFiller() error {
 	}
 	if r.progress.Filler == nil {
 		return fmt.Errorf("fingerprint: run %d has no filler pool options", r.run.Id)
+	}
+	// A corpus root reviewed or retired ends its generation: a resume never
+	// adds to it, and its working state may already be wiped.
+	var corpora []model.FpFillerCorpus
+	if err := model.DB.Where("run_id = ?", r.run.Id).Find(&corpora).Error; err != nil {
+		return err
+	}
+	for _, c := range corpora {
+		if c.Status != model.FpFillerStatusDraft {
+			return common.NewMessage(errFillerNotReviewable, map[string]any{"id": c.CorpusId})
+		}
 	}
 	if r.run.LayerResults != "" {
 		plain, err := Open(string(r.run.LayerResults))
@@ -941,8 +952,11 @@ type FillerReview struct {
 }
 
 // reviewableFillerCorpus is the corpus corpusID when it is a draft whose
-// generation finished (fillerAwaitsReview), else the refusal.
-func reviewableFillerCorpus(corpusID string) (*model.FpFillerCorpus, error) {
+// generation finished (fillerAwaitsReview), else the refusal. For a
+// discard it may also be a draft its run never sealed: one whose run
+// failed or was cancelled after storing items, which nothing else would
+// ever remove.
+func reviewableFillerCorpus(corpusID string, discard bool) (*model.FpFillerCorpus, error) {
 	c, err := model.GetFpFillerCorpus(corpusID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, common.NewMessage(errFillerNotFound, map[string]any{"id": corpusID})
@@ -954,6 +968,13 @@ func reviewableFillerCorpus(corpusID string) (*model.FpFillerCorpus, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !awaits && discard && c.Status == model.FpFillerStatusDraft {
+		status, err := fillerGenerationStatus(c)
+		if err != nil {
+			return nil, err
+		}
+		awaits = status != model.FpRunStatusPending && status != model.FpRunStatusRunning
+	}
 	if !awaits {
 		return nil, common.NewMessage(errFillerNotReviewable, map[string]any{"id": corpusID})
 	}
@@ -964,7 +985,7 @@ func reviewableFillerCorpus(corpusID string) (*model.FpFillerCorpus, error) {
 // corpusID drawn with crypto/rand, and its counts per language from its
 // generation run.
 func GetFillerReview(corpusID string) (*FillerReview, error) {
-	c, err := reviewableFillerCorpus(corpusID)
+	c, err := reviewableFillerCorpus(corpusID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -994,9 +1015,11 @@ func GetFillerReview(corpusID string) (*FillerReview, error) {
 // ReviewFillerCorpus applies root's (user reviewer's) decision on the draft
 // corpus corpusID: approve activates it, otherwise it is discarded and the
 // maintenance wipes its items. Either way the topic list of its generation
-// run is wiped.
+// run is wiped, and the run is never resumed. A draft whose generation
+// failed or was cancelled before its items were sealed can only be
+// discarded.
 func ReviewFillerCorpus(corpusID string, approve bool, reviewer int) error {
-	if _, err := reviewableFillerCorpus(corpusID); err != nil {
+	if _, err := reviewableFillerCorpus(corpusID, !approve); err != nil {
 		return err
 	}
 	now := CurrentDeps().Now().Unix()

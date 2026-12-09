@@ -5675,12 +5675,16 @@ func (s *emptyLineupSite) Do(ctx context.Context, req ProbeRequest) (ProbeRespon
 // third holds a probe instruction, the fourth repeats a fixed text (a
 // duplicate from the second request on), and the reply's last line is cut
 // at the output limit. heavy reports 15000 output tokens for an items
-// request.
+// request. The items request number cancelAt (counted in items) calls
+// cancel and fails with the cancellation.
 type fillerPoolSource struct {
-	mu      sync.Mutex
-	prompts []string
-	counter int
-	heavy   bool
+	mu       sync.Mutex
+	prompts  []string
+	counter  int
+	heavy    bool
+	items    int
+	cancelAt int
+	cancel   context.CancelFunc
 }
 
 var (
@@ -5705,6 +5709,10 @@ func (s *fillerPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeRespons
 			b.WriteString(topic + "\n")
 		}
 		return ProbeResponse{Status: 200, Text: b.String(), FinishReason: FinishStop, Usage: fakeUsage(80, 40*n)}, nil
+	}
+	if s.items++; s.cancelAt > 0 && s.items == s.cancelAt {
+		s.cancel()
+		return ProbeResponse{}, context.Canceled
 	}
 	specs := fillerSpecLine.FindAllStringSubmatch(prompt, -1)
 	for i, spec := range specs {
@@ -5756,8 +5764,10 @@ func (s *fillerPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeRespons
 // the generation run is pending or running, and its approval; the
 // retirement, whose items stay until no unfinished run holds one unsent;
 // the maintenance wiping a working state written back after the review;
-// a discarded draft wiped by the maintenance; a generation stopped by its budget, which keeps what it
-// stored; and the language shares of a twelve-language plan, which the
+// a discarded draft wiped by the maintenance; a generation stopped by its
+// budget, which keeps what it stored; a generation cancelled before its
+// draft was sealed, which root can only discard and which is then never
+// resumed; and the language shares of a twelve-language plan, which the
 // corpus row keeps on every database.
 func TestFillerPool(t *testing.T) {
 	f := newRegistrationFixture(t)
@@ -5998,6 +6008,53 @@ func TestFillerPool(t *testing.T) {
 	assert.Equal(t, progress.FillerResult.Items, draft.ItemCount)
 	assert.True(t, draft.ItemCount > 0 && draft.ItemCount < result.Items, "fewer items than a full generation")
 	assert.Positive(t, progress.FillerResult.ByLanguage["zh"], "Chinese items by the language shares")
+
+	// A generation cancelled after its first group of items was committed
+	// leaves a draft it never sealed (item_count 0) and its sealed working
+	// state. It cannot be checked or approved, but root can discard it: the
+	// discard wipes the working state, the maintenance the items, and a
+	// resume is refused instead of adding to the discarded corpus.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	src.heavy, src.items, src.cancelAt, src.cancel = false, 0, fillerChunksPerStep+1, cancel
+	plan, err = PlanFillerPool(target, FillerPoolOptions{Items: 500, Languages: english, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	stopped, err := NewFillerPoolRun(target, plan)
+	require.NoError(t, err)
+	require.NoError(t, model.CreateFpRun(stopped))
+	require.Error(t, RunRegistration(cancelCtx, stopped.Id, nil))
+	src.cancelAt = 0
+	stopped, err = model.GetFpRun(stopped.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusCancelled, stopped.Status)
+	assert.NotContains(t, string(stopped.LayerResults), "Garden topic")
+	working, err := Open(string(stopped.LayerResults))
+	require.NoError(t, err)
+	assert.Contains(t, string(working), "Garden topic", "the topic list is kept sealed for a resume")
+	drafts, err := model.ListFpFillerCorpora()
+	require.NoError(t, err)
+	unsealed := drafts[len(drafts)-1]
+	require.Equal(t, [3]any{stopped.Id, model.FpFillerStatusDraft, 0}, [3]any{unsealed.RunId, unsealed.Status, unsealed.ItemCount})
+	stored, err = model.CountFpFillerItems(unsealed.CorpusId)
+	require.NoError(t, err)
+	require.Positive(t, stored, "the first group was committed")
+	_, err = GetFillerReview(unsealed.CorpusId)
+	refusal, _ := fpMessageKey(t, err)
+	assert.Equal(t, notReviewable, refusal)
+	refusal, _ = fpMessageKey(t, ReviewFillerCorpus(unsealed.CorpusId, true, 1))
+	assert.Equal(t, notReviewable, refusal, "an unsealed draft is never approved")
+	require.NoError(t, ReviewFillerCorpus(unsealed.CorpusId, false, 1))
+	stopped, err = model.GetFpRun(stopped.Id)
+	require.NoError(t, err)
+	assert.Empty(t, stopped.LayerResults, "the discard wipes the working state")
+	fillerMaintenanceNotices(m)
+	stored, err = model.CountFpFillerItems(unsealed.CorpusId)
+	require.NoError(t, err)
+	assert.Zero(t, stored, "the maintenance wipes the items")
+	refusal, _ = fpMessageKey(t, RunRegistration(ctx, stopped.Id, nil))
+	assert.Equal(t, notReviewable, refusal, "a resume never adds to a discarded corpus")
+	after, err := model.ListFpFillerCorpora()
+	require.NoError(t, err)
+	assert.Len(t, after, len(drafts), "nor starts another one")
 
 	// Twelve equal shares pass the plan's checks, and the corpus row keeps
 	// their JSON, longer than 255 bytes, on every database.
