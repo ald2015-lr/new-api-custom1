@@ -19,7 +19,6 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -416,8 +415,8 @@ func fillerMaintenanceNotices(m *maintenance) {
 }
 
 // fillersPerDay is the expected number of fillers the scheduled audits send
-// per day: over the enabled targets with a baseline, the audits per day
-// times the fillers of one nominal audit.
+// per day: over the enabled targets with a baseline, the audit rate (audits
+// per day at N = 1, else 1/N) times the fillers of one nominal audit.
 func fillersPerDay(def MethodDefinition, s *operation_setting.FingerprintSetting) (float64, error) {
 	targets, err := model.ListFpAuditTargets(true)
 	if err != nil {
@@ -432,8 +431,7 @@ func fillersPerDay(def MethodDefinition, s *operation_setting.FingerprintSetting
 		if baseline == nil {
 			continue
 		}
-		rate := cmp.Or(max(target.AuditsPerDay, 0), s.AuditsPerModelPerDay)
-		perDay += float64(rate * FillerCount(s.FillerRatio, nominalProbeCounts(def, data).total()))
+		perDay += auditRate(def, s, &target) * float64(FillerCount(s.FillerRatio, nominalProbeCounts(def, data).total()))
 	}
 	return perDay, nil
 }

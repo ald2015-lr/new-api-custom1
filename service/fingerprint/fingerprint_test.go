@@ -15786,6 +15786,19 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		corpus, err := model.GetFpFillerCorpus(corpusID)
 		require.NoError(t, err)
 		assert.Equal(t, 12, corpus.NextIndex, "each item is taken once")
+		// filler_corpus_low counts the expected use at the audit rate: one
+		// audit a day, or one per window of N days.
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "1"})
+		daily, err := fillersPerDay(def, operation_setting.GetFingerprintSetting())
+		require.NoError(t, err)
+		setFingerprintOptions(t, map[string]string{"audit_interval_days": "3"})
+		everyThird, err := fillersPerDay(def, operation_setting.GetFingerprintSetting())
+		require.NoError(t, err)
+		assert.Equal(t, 76.0, daily, "round(0.25 × 303 nominal probe requests) a day")
+		assert.InDelta(t, 76.0/3, everyThird, 1e-9)
+		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "2", "audit_interval_days": "1"})
 		day, err := model.ListFpBudgetDays(run.BudgetDay, run.BudgetDay)
 		require.NoError(t, err)
 		for _, d := range day {
