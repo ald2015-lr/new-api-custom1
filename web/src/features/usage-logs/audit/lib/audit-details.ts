@@ -81,7 +81,18 @@ export function isAuditDetailObject(
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-export function auditFieldLabel(key: string, t: TFunction): string {
+export function auditFieldLabel(
+  key: string,
+  t: TFunction,
+  action = ''
+): string {
+  // The model fingerprint actions name the audit account and the public
+  // transparency log or anchor key by id; other actions may record these
+  // names for other ids (a channel's provider account, for example).
+  if (action.startsWith('fingerprint.')) {
+    if (key === 'account_id') return t('Audit account ID')
+    if (key === 'key_id') return t('Public key ID')
+  }
   switch (key) {
     case 'status':
       return t('Status')
@@ -130,6 +141,7 @@ export function auditFieldLabel(key: string, t: TFunction): string {
     case 'username':
       return t('Username')
     case 'target_user_id':
+    case 'user_id':
       return t('User ID')
     case 'plan_id':
       return t('Plan ID')
@@ -633,7 +645,7 @@ export function buildAuditDetails(
     delete params.total
   }
   for (const [key, value] of Object.entries(params)) {
-    fields.push({ label: auditFieldLabel(key, t), value })
+    fields.push({ label: auditFieldLabel(key, t, action), value })
   }
   if (
     typeof metadata.login_method === 'string' &&

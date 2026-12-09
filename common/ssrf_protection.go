@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -8,6 +9,20 @@ import (
 	"strconv"
 	"strings"
 )
+
+// ErrFetchTargetRefused marks a request that a network policy refused before
+// it was sent: a target outside the allowed origin, scheme or port, or an
+// address in a blocked range. Clients that wrap their refusals with it let
+// callers tell them from transport failures with errors.Is.
+var ErrFetchTargetRefused = errors.New("fetch target refused by network policy")
+
+// OriginLockedBlockedRanges returns the address ranges that an origin-locked
+// fetch client never reaches, even where it may reach private addresses
+// (private resolution and the lab): link-local (cloud metadata),
+// unspecified and multicast addresses. Each call returns a new slice.
+func OriginLockedBlockedRanges() []string {
+	return []string{"169.254.0.0/16", "fe80::/10", "0.0.0.0/8", "::/128", "224.0.0.0/4", "ff00::/8"}
+}
 
 // SSRFProtection SSRF防护配置
 type SSRFProtection struct {

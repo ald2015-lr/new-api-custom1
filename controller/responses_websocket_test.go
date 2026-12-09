@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -41,8 +43,70 @@ import (
 
 var responsesWSTestUserSequence atomic.Int64
 
+// TestMain runs the package with the passive usage observer registered at
+// sampling rate 1.0 when FP_TEST_OBSERVER=1, so the whole suite proves that
+// observing every reply changes no response, settlement or log.
+func TestMain(m *testing.M) {
+	if os.Getenv("FP_TEST_OBSERVER") == "1" {
+		service.RegisterRelayUsageObserver(fpTestObserver{})
+		relaycommon.SetUsageObservationEnabled(true)
+	}
+	os.Exit(m.Run())
+}
+
+// fpTestObserver samples every reply, asks for its texts and drops it.
+type fpTestObserver struct{}
+
+func (fpTestObserver) Sample(string) (bool, bool)           { return true, true }
+func (fpTestObserver) Observe(relaycommon.UsageObservation) {}
+
+// responsesWSObservations records the passive usage observations of the
+// "ws-billing" model, so a test can hold them against its settlements.
+type responsesWSObservations struct {
+	mu       sync.Mutex
+	observed []relaycommon.UsageObservation
+}
+
+func (r *responsesWSObservations) Sample(publicModel string) (bool, bool) {
+	return publicModel == "ws-billing", false
+}
+
+func (r *responsesWSObservations) Observe(s relaycommon.UsageObservation) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.observed = append(r.observed, s)
+}
+
+func (r *responsesWSObservations) all() []relaycommon.UsageObservation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.observed)
+}
+
+// observeResponsesWS registers a recorder with the observation switched on,
+// or no observer with it switched off, for one test, and restores the
+// observer and switch it replaced when the test ends.
+func observeResponsesWS(t *testing.T, observed bool) *responsesWSObservations {
+	t.Helper()
+	recorder := &responsesWSObservations{}
+	var observer service.RelayUsageObserver
+	if observed {
+		observer = recorder
+	}
+	previous := service.RegisterRelayUsageObserver(observer)
+	previousEnabled := relaycommon.UsageObservationEnabled()
+	relaycommon.SetUsageObservationEnabled(observed)
+	t.Cleanup(func() {
+		service.RegisterRelayUsageObserver(previous)
+		relaycommon.SetUsageObservationEnabled(previousEnabled)
+	})
+	return recorder
+}
+
 func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	t.Helper()
+	// Rate-limit and credential refusals render their message through i18n.
+	require.NoError(t, i18n.Init())
 	previousDB := model.DB
 	previousLogDB := model.LOG_DB
 	previousType := common.MainDatabaseType()
@@ -806,6 +870,15 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
+	for _, observed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observed=%t", observed), func(t *testing.T) {
+			testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t, observed)
+		})
+	}
+}
+
+func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, observed bool) {
+	observations := observeResponsesWS(t, observed)
 	type upstreamRequest struct {
 		Authorization      string
 		Type               string `json:"type"`
@@ -920,6 +993,22 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 	assert.Equal(t, 3000, token.UsedQuota)
 	assert.Equal(t, 97000, user.Quota)
 	assert.Equal(t, 3000, user.UsedQuota)
+	if !observed {
+		return
+	}
+	// One observation per settlement: the request rejected before upstream
+	// settles nothing and is not observed.
+	got := observations.all()
+	require.Len(t, got, len(logs))
+	for _, s := range got {
+		assert.Equal(t, fixture.channel.Id, s.ChannelID)
+		assert.Equal(t, types.RelayFormat(types.RelayFormatOpenAIResponses), s.ClientFormat)
+		assert.Equal(t, relaycommon.UsageStateReported, s.UsageState)
+		assert.Equal(t, relaycommon.UsageOutcomeCompleted, s.Outcome)
+		assert.Equal(t, 1000, s.PromptTokens)
+		assert.Equal(t, 10, s.CompletionTokens)
+		assert.Nil(t, s.TokenCheck)
+	}
 }
 
 // Both transports must reach the same upstream target with the same
@@ -1164,6 +1253,14 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these
 // entry-point regressions against isolated real MySQL/PostgreSQL databases.
 func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+	for _, observed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observed=%t", observed), func(t *testing.T) {
+			testResponsesStreamOutcomesPreserveAccounting(t, observed)
+		})
+	}
+}
+
+func testResponsesStreamOutcomesPreserveAccounting(t *testing.T, observed bool) {
 	for _, transport := range []string{"websocket", "http-sse"} {
 		for _, tc := range []struct {
 			name, expression, terminal string
@@ -1184,6 +1281,7 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				observations := observeResponsesWS(t, observed)
 				events := []string{`{"type":"response.created","response":{"id":"first","status":"in_progress"}}`}
 				if tc.delta {
 					events = append(events, `{"type":"response.output_text.delta","delta":"hello"}`)
@@ -1280,6 +1378,34 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				requests, successes := waitPerfCounters(t, expectedRequests)
 				assert.Equal(t, expectedRequests, requests)
 				assert.Equal(t, int64(1), successes)
+				if !observed {
+					return
+				}
+				// One observation per settlement, in order; the rate-limited
+				// request settles nothing and is not observed.
+				got := observations.all()
+				require.Len(t, got, len(quotas))
+				first := got[0]
+				assert.Equal(t, fixture.channel.Id, first.ChannelID)
+				assert.Equal(t, types.RelayFormat(types.RelayFormatOpenAIResponses), first.ClientFormat)
+				assert.True(t, first.Stream)
+				switch {
+				case tc.failed:
+					assert.Equal(t, relaycommon.UsageStateFailed, first.UsageState)
+					assert.Equal(t, relaycommon.UsageOutcomeFailed, first.Outcome)
+				case tc.name == "completed-at-output-limit":
+					assert.Equal(t, relaycommon.UsageStateReported, first.UsageState)
+					assert.Equal(t, relaycommon.UsageOutcomeIncompletePrefix+"max_output_tokens", first.Outcome)
+					assert.Equal(t, 1000, first.PromptTokens)
+					assert.Equal(t, 1, first.CompletionTokens)
+				default:
+					assert.Equal(t, relaycommon.UsageStateMissingOther, first.UsageState)
+					assert.Equal(t, relaycommon.UsageOutcomeCompleted, first.Outcome)
+				}
+				for _, next := range got[1:] {
+					assert.Equal(t, relaycommon.UsageStateReported, next.UsageState)
+					assert.Equal(t, relaycommon.UsageOutcomeCompleted, next.Outcome)
+				}
 			})
 		}
 	}

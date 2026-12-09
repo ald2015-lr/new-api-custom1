@@ -81,3 +81,35 @@ func TestCountCutsOnlyLongRuns(t *testing.T) {
 		assert.InEpsilon(t, exact, Count("gpt-5.6-sol", text), 0.005)
 	}
 }
+
+// CountExact reports whether Count's number is the exact tiktoken count: only
+// OpenAI models are counted exactly, and only while no run was cut.
+func TestCountExact(t *testing.T) {
+	const ordinary = "大语言模型按 token 计费；Large language models bill by token. 🙂"
+	for _, tc := range []struct {
+		name, model, text string
+		exact             bool
+	}{
+		{name: "openai ordinary text", model: "gpt-5.6-sol", text: ordinary, exact: true},
+		{name: "openai cl100k model", model: "gpt-4", text: ordinary, exact: true},
+		{name: "run of exactly maxRunBytes", model: "gpt-5.6-sol", text: strings.Repeat("a", maxRunBytes), exact: true},
+		{name: "run one byte over maxRunBytes", model: "gpt-5.6-sol", text: strings.Repeat("a", maxRunBytes+1), exact: false},
+		{name: "long run inside text", model: "gpt-5.6-sol", text: "x = " + strings.Repeat("=", 4*maxRunBytes) + " y", exact: false},
+		{name: "digit runs are never cut", model: "gpt-5.6-sol", text: strings.Repeat("7", 4*maxRunBytes), exact: true},
+		{name: "claude estimate", model: "claude-synthetic", text: ordinary, exact: false},
+		{name: "unknown family estimate", model: "deepseek-v4", text: ordinary, exact: false},
+		{name: "empty text", model: "claude-synthetic", text: "", exact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count, exact := CountExact(tc.model, tc.text)
+			assert.Equal(t, Count(tc.model, tc.text), count)
+			assert.Equal(t, tc.exact, exact)
+		})
+	}
+
+	encoder := codec.NewO200kBase()
+	want, _ := encoder.Count(ordinary)
+	count, exact := CountExact("gpt-5.6-sol", ordinary)
+	require.True(t, exact)
+	assert.Equal(t, want, count)
+}

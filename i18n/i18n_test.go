@@ -234,6 +234,8 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s", 3, 1, "Not enough Anlas", 62, "1536x1536 → 1024x1024, steps 40 → 28"))
 	assert.Equal(t, "NovelAI 响应在发送 9459 字节后中断，按 1 张图片计费: context canceled",
 		common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", 9459, 1, "context canceled"))
+	assert.Equal(t, "指纹基准登记运行 7：发往参考源 3 的请求发生 panic：string\n(stack)",
+		common.LogText("fingerprint registration run %d: a request to reference %d panicked: %T\n%s", 7, 3, "a panic value", "(stack)"))
 	assert.Equal(t, "渠道账单超出了预扣金额，按实际金额全额扣费：provider=novelai 实际=0.102 美元 预扣=0.05 美元 用户=7 模型=nai-diffusion-5-full",
 		common.LogText("provider bill exceeds its reservation and is charged in full: provider=%s actual_usd=%s reserved_usd=%s user=%d model=%s", "novelai", "0.102", "0.05", 7, "nai-diffusion-5-full"))
 	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 Anlas 不足，这次请求不花 Anlas 无法生成：NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 1)",

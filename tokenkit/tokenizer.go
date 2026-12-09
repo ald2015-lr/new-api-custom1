@@ -25,19 +25,28 @@ const maxRunBytes = 1024
 // Count returns the token count of text for model. GPT and o-series models
 // are counted with their tiktoken encoding; other models use Estimate.
 func Count(model, text string) int {
+	count, _ := CountExact(model, text)
+	return count
+}
+
+// CountExact returns Count's token count and whether it is the exact tiktoken
+// count. It is not exact for models outside the OpenAI family, which Estimate
+// counts, nor for text with a run longer than maxRunBytes, which is cut before
+// encoding. The count of empty text is an exact 0 for every model.
+func CountExact(model, text string) (count int, exact bool) {
 	if text == "" {
-		return 0
+		return 0, true
 	}
 	model = strings.ToLower(model)
 	if ModelFamily(model) != FamilyOpenAI {
-		return Estimate(model, text)
+		return Estimate(model, text), false
 	}
 	encoder := o200kBase()
 	if usesCl100k(model) {
 		encoder = cl100kBase()
 	}
 
-	total, start := 0, 0
+	total, start, cut := 0, 0, false
 	runClass, runStart := runNone, 0
 	for i, r := range text {
 		class := runClassOf(r)
@@ -48,11 +57,11 @@ func Count(model, text string) int {
 		if class != runNumber && i-runStart >= maxRunBytes {
 			n, _ := encoder.Count(text[start:i])
 			total += n
-			start, runStart = i, i
+			start, runStart, cut = i, i, true
 		}
 	}
 	n, _ := encoder.Count(text[start:])
-	return total + n
+	return total + n, !cut
 }
 
 type runClass int

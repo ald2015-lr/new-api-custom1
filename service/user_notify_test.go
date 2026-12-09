@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -187,5 +188,24 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 			fmt.Sprintf("%s 通道「notice-review」（#%d）已被启用", enabledType, channel.Id),
 			"channel_test 通道测试完成",
 		},
+	}, received)
+
+	// Root-only notices reach every enabled root user, whatever the channel
+	// switch, and no other administrator; the count leaves out notices the
+	// per-type limit refused.
+	mutex.Lock()
+	clear(received)
+	mutex.Unlock()
+	previousDuration := constant.NotificationLimitDurationMinute
+	t.Cleanup(func() { constant.NotificationLimitDurationMinute = previousDuration })
+	constant.NotifyLimitCount, constant.NotificationLimitDurationMinute = 1, 10
+	// The limit store outlives the test, so each run has its own type.
+	notifyType := fmt.Sprintf("fingerprint_test_%d", time.Now().UnixNano())
+	render := func(string) (string, string) { return "Root notice", "account 7" }
+	assert.Equal(t, 2, NotifyRootUsers(notifyType, render))
+	assert.Zero(t, NotifyRootUsers(notifyType, render), "a refused notice is not counted")
+	assert.Equal(t, map[string][]string{
+		"root-never-chose": {notifyType + " Root notice"},
+		"root-turned-off":  {notifyType + " Root notice"},
 	}, received)
 }

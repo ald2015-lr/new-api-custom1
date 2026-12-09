@@ -66,8 +66,20 @@ func TestMain(m *testing.M) {
 		panic("failed to migrate: " + err.Error())
 	}
 
+	if os.Getenv("FP_TEST_OBSERVER") == "1" {
+		RegisterRelayUsageObserver(fpTestObserver{})
+		relaycommon.SetUsageObservationEnabled(true)
+	}
 	os.Exit(m.Run())
 }
+
+// fpTestObserver samples every reply, asks for its texts and drops it. With
+// FP_TEST_OBSERVER=1 every billing test of the package runs with it in the
+// settlement path.
+type fpTestObserver struct{}
+
+func (fpTestObserver) Sample(string) (bool, bool)           { return true, true }
+func (fpTestObserver) Observe(relaycommon.UsageObservation) {}
 
 // ---------------------------------------------------------------------------
 // Seed helpers
