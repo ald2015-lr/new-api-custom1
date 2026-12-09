@@ -1337,8 +1337,8 @@ NovelAI 渠道（类型 64）的功能说明放在这一节。
 |---|---|---|
 | 普通图（unlimited_image） | 0.02 | V4.5 / V4 / V3 / Furry 在免费规格内的一张图（V5 Curated 的局部重绘实际跑在 V4.5 Curated inpainting 上，也按这个价） |
 | V5 Medium 图（v5_medium_image） | 0.06 | V5 Full Medium 免费规格内一张图（≤14 步、不带精准参考） |
-| V5 图（v5_image） | 0.10 | V5 Full / Curated 免费规格内一张图，≤23 步（Medium 超过 14 步或带精准参考时也按这一档） |
-| V5 长步数图（v5_long_image） | 0.12 | 同上，24–28 步 |
+| V5 图（v5_image） | 0.10 | V5 Full / Curated 免费规格内一张图，≤23 步；V5 Full Medium 15–23 步，或带精准参考且 ≤23 步时也按这一档 |
+| V5 长步数图（v5_long_image） | 0.12 | V5 Full / Curated / Full Medium 免费规格内一张图，24–28 步；没写步数的请求按 28 步，但聊天和 OpenAI 图片接口发的 V5 Full Medium 固定 14 步 |
 | 精准参考（precise_reference） | 0.12 | 每张参考图 × 每张生成的图 |
 | 放大（upscale） | 0.09 | 每次实际完成的 2 倍放大 |
 | Anlas（anlas） | 0.0225 | 其他一切花 Anlas 的部分，每 Anlas |
