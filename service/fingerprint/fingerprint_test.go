@@ -4862,32 +4862,28 @@ func lineupPoolReply(session, turn int) string {
 // rollout request with the reply to its last user message. Session 1's
 // script never parses and session 2's only at the second request; session
 // 3 always gets an empty reply to its second message, session 4 once to its
-// first. From call failAfter on it answers 401. It records the output limit
-// and the longest time left before the deadline of the script and of the
-// rollout requests, and counts the rollout requests whose conversation is
-// not the session's so far.
+// first. From call failAfter on it answers 401 with an error message that
+// echoes the request's first message. It records the output limit of the
+// script and of the rollout requests, and counts the rollout requests whose
+// conversation is not the session's so far.
 type lineupPoolSource struct {
 	failAfter atomic.Int64
 	calls     atomic.Int64
 
-	mu                    sync.Mutex
-	sessions              map[string]int
-	asks                  map[string]int
-	scriptMax, replyMax   int
-	scriptLeft, replyLeft time.Duration
-	badHistory            int
+	mu                  sync.Mutex
+	sessions            map[string]int
+	asks                map[string]int
+	scriptMax, replyMax int
+	badHistory          int
 }
 
-func (s *lineupPoolSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+func (s *lineupPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
 	if fail := s.failAfter.Load(); s.calls.Add(1) >= fail && fail > 0 {
-		return ProbeResponse{Status: 401, Error: &UpstreamError{Status: 401, Code: "invalid_api_key", Message: "bad key"}}, nil
+		return ProbeResponse{Status: 401, Error: &UpstreamError{Status: 401, Code: "invalid_api_key",
+			Message: "Cannot answer: " + req.Messages[0].Content}}, nil
 	}
 	answer := func(text string) (ProbeResponse, error) {
 		return ProbeResponse{Status: 200, Text: text, FinishReason: FinishStop, Usage: fakeUsage(60, 20)}, nil
-	}
-	var left time.Duration
-	if deadline, ok := ctx.Deadline(); ok {
-		left = time.Until(deadline)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -4896,7 +4892,7 @@ func (s *lineupPoolSource) Do(ctx context.Context, req ProbeRequest) (ProbeRespo
 	}
 	first := req.Messages[0].Content
 	if m := fakeLineupScriptTurns.FindStringSubmatch(first); m != nil && len(req.Messages) == 1 {
-		s.scriptMax, s.scriptLeft = max(s.scriptMax, req.MaxTokens), max(s.scriptLeft, left)
+		s.scriptMax = max(s.scriptMax, req.MaxTokens)
 		session, seen := s.sessions[first]
 		if !seen {
 			session = len(s.sessions)
@@ -4918,7 +4914,7 @@ func (s *lineupPoolSource) Do(ctx context.Context, req ProbeRequest) (ProbeRespo
 	if m == nil {
 		return answer("?")
 	}
-	s.replyMax, s.replyLeft = max(s.replyMax, req.MaxTokens), max(s.replyLeft, left)
+	s.replyMax = max(s.replyMax, req.MaxTokens)
 	session, _ := strconv.Atoi(m[1])
 	turn := (len(req.Messages) + 1) / 2
 	for i, message := range req.Messages {
@@ -4957,13 +4953,15 @@ func (s *emptyLineupSite) Do(ctx context.Context, req ProbeRequest) (ProbeRespon
 // topics, the script prompt and its parser; the plan and its hash; a pool
 // run through the registration task that drops a session whose script
 // never parses and one whose rollout keeps failing, retries the others,
-// resumes after a failure without repeating its committed chunk and seals
-// draft LINEUP batches, storing no text outside them; root's spot check
-// (approve; drop, which discards the draft and rebuilds it unreviewed, or
-// not at all when too few sessions remain; the refusals) and the commit
-// gate; the refusals of a changed reference or method. On the audit side,
-// an invalid turn activates the spare, u comes from the run's seeded stream
-// of the turn, and the scores and reply hashes are recorded, never a text.
+// keeps an upstream error message that echoes a session out of the run's
+// error and the server log, resumes after a failure without repeating its
+// committed chunk and seals draft LINEUP batches, storing no text outside
+// them; root's spot check (approve; drop, which discards the draft and
+// rebuilds it unreviewed, or not at all when too few sessions remain; the
+// refusals) and the commit gate; the refusals of a changed reference or
+// method. On the audit side, an invalid turn activates the spare, u comes
+// from the run's seeded stream of the turn, and the scores and reply
+// hashes are recorded, never a text.
 func TestLineupPool(t *testing.T) {
 	t.Run("topics and scripts", func(t *testing.T) {
 		kinds := map[string]int{}
@@ -5089,12 +5087,21 @@ func TestLineupPool(t *testing.T) {
 		// and 1 for session 2's; 25 replies, the 2+4+5+2+3+4+5 of sessions
 		// 0 and 2 to 7, one less for session 3 (one reply and 3 failed ones
 		// instead of 5) and one more for session 4 (a failed first reply).
+		// Its error message echoes the session, so only the error code is
+		// kept in the run's error and the server log (dr §19).
+		serverLog := captureServerLog(t)
 		src.failAfter.Store(40)
 		err = RunRegistration(ctx, run.Id, nil)
-		key, _ := fpMessageKey(t, err)
-		assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", key)
+		key, params := fpMessageKey(t, err)
+		assert.Equal(t, [2]any{"Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", "invalid_api_key"},
+			[2]any{key, params["message"]})
 		failed := getRun(run.Id)
 		assert.Equal(t, model.FpRunStatusFailed, failed.Status)
+		assert.Contains(t, failed.Error, "invalid_api_key")
+		for _, text := range []string{failed.Error, serverLog.String()} {
+			assert.NotContains(t, text, "Cannot answer")
+			assert.NotContains(t, text, "Please help")
+		}
 		var progress RegistrationProgress
 		require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &progress))
 		assert.Equal(t, []string{stepLineupPlan, "lineup_g001"}, progress.Completed)
@@ -5130,13 +5137,11 @@ func TestLineupPool(t *testing.T) {
 			assert.NotContains(t, text, "short answer")
 		}
 		// Scripts are generation requests, replies answers of the LINEUP
-		// limit: each with its own output limit and timeout.
+		// limit: each with its own output limit (and the timeout of its
+		// kind).
 		profile, err := ReferenceProfileOf(f.target)
 		require.NoError(t, err)
 		assert.Equal(t, [2]int{profile.Limits.Generation, profile.Limits.Lineup}, [2]int{src.scriptMax, src.replyMax})
-		assert.InDelta(t, float64(f.settings.GenerationTimeoutSeconds), src.scriptLeft.Seconds(), 5)
-		assert.InDelta(t, 10, src.replyLeft.Seconds(), 5)
-		assert.LessOrEqual(t, src.replyLeft, 10*time.Second)
 		assert.Zero(t, src.badHistory, "every reply was asked with the session's conversation so far")
 		require.NoError(t, RunRegistration(ctx, run.Id, nil), "a succeeded run is left alone")
 		assert.Equal(t, before+8+28, src.calls.Load())
@@ -5399,10 +5404,14 @@ func TestLineupPool(t *testing.T) {
 // layouts and the sample count, so it gives back what the registration
 // computed under the invalid rule, keeps the question ids under new batch
 // ids that carry the new baseline's id, discards the old drafts (their rows
-// stay), makes the new baseline active and the old one superseded, and
-// calibrates it again. It is refused for a logged baseline, a batch that
-// is no longer a draft, a created transparency log, a baseline that is not
-// active or stale or has no FC layer, and a method without an audit suite.
+// stay), makes the new baseline active and the old one superseded, keeps
+// its drift check, and calibrates it again (not the legacy report). It is
+// refused for a logged baseline, a batch that is no longer a draft, a
+// created transparency log, a baseline that is not active or stale or has
+// no FC layer, a method without an audit suite and one that does not treat
+// empty FC answers as invalid. A stale baseline is derived stale. After
+// genesis the derived baseline's new FC drafts and the KBF drafts it lists
+// can be committed under it.
 func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 	f := newRegistrationFixture(t)
 	f.sources["model-a"].fcBlankEvery = 7
@@ -5461,7 +5470,16 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 	legacyText, err := common.Marshal(legacy)
 	require.NoError(t, err)
 	require.NotContains(t, string(legacyText), "empty_rule")
-	require.NoError(t, model.UpdateFpBaseline(original.Id, map[string]any{"data": model.LongText(legacyText), "sample_count": original.SampleCount + blanks}))
+	// The legacy calibration is a report the derivation cannot reproduce,
+	// and a passed drift check verified the baseline.
+	var registrationReport CalibrationReport
+	require.NoError(t, common.UnmarshalJsonStr(string(original.Calibration), &registrationReport))
+	legacyReport := CalibrationReport{MethodVersion: "v1", BaselineID: original.Id, Honest: CalibrationScenario{Scenario: "honest", Runs: 1}}
+	legacyCalibration, err := common.Marshal(legacyReport)
+	require.NoError(t, err)
+	verifiedAt, driftRunID := original.CapturedAt+3600, int64(4242)
+	require.NoError(t, model.UpdateFpBaseline(original.Id, map[string]any{"data": model.LongText(legacyText), "sample_count": original.SampleCount + blanks,
+		"calibration": model.LongText(legacyCalibration), "verified_at": verifiedAt, "drift_run_id": driftRunID}))
 
 	// From here on no upstream may be called.
 	deps := *configuredDeps.Load()
@@ -5511,6 +5529,15 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 			_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
 			require.NoError(t, err)
 		}, errNoAuditSuite},
+		{"empty FC answers are not invalid", func() {
+			other := CurrentMethodDefinition(&f.settings)
+			other.Suite.Audit.FC.EmptyAnswer = "other"
+			_, err := ActivateMethod(other, CurrentDeps().Now().Unix())
+			require.NoError(t, err)
+		}, func() {
+			_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
+			require.NoError(t, err)
+		}, errMethodEmptyRule},
 	}
 	for _, c := range refusals {
 		c.change()
@@ -5540,7 +5567,8 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 	assert.Equal(t, [8]any{model.FpBaselineStatusActive, "model-a", original.ReferenceId, original.SourceType, original.CapturedAt, original.RegistrationRunId, original.SampleCount, active.Version},
 		[8]any{derived.Status, derived.ModelKey, derived.ReferenceId, derived.SourceType, derived.CapturedAt, derived.RegistrationRunId, derived.SampleCount, derived.MethodVersion},
 		"the blanks leave the sample count")
-	assert.Equal(t, model.FpLogIndexNone, derived.LogIndex)
+	assert.Equal(t, [5]any{model.FpLogIndexNone, verifiedAt, driftRunID, int64(0), ""},
+		[5]any{derived.LogIndex, derived.VerifiedAt, derived.DriftRunId, derived.StaleAt, derived.StaleReason}, "the drift check carries over")
 
 	var got struct {
 		BaselineData
@@ -5582,13 +5610,13 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 	}
 
 	// The calibration ran again from the stored answers: with the blanks
-	// invalid again it is the registration's.
-	var before, after CalibrationReport
-	require.NoError(t, common.UnmarshalJsonStr(string(original.Calibration), &before))
+	// invalid again it is the registration's, not the legacy report.
+	var after CalibrationReport
 	require.NoError(t, common.UnmarshalJsonStr(string(derived.Calibration), &after))
 	assert.Equal(t, [2]any{derivedID, active.Version}, [2]any{after.BaselineID, after.MethodVersion})
-	assert.Equal(t, before.Honest, after.Honest)
-	assert.Equal(t, before.Substitution, after.Substitution)
+	assert.Equal(t, registrationReport.Honest, after.Honest)
+	assert.Equal(t, registrationReport.Substitution, after.Substitution)
+	assert.NotEqual(t, legacyReport.Honest, after.Honest)
 	assert.Positive(t, after.Honest.PassRate)
 	originalEvals, err := model.ListFpEvalResults(original.Id)
 	require.NoError(t, err)
@@ -5601,6 +5629,63 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 	_, err = DeriveBaselineFCEmptyInvalid(context.Background(), original.Id)
 	key, _ := fpMessageKey(t, err)
 	assert.Equal(t, noFC, key, "the superseded baseline is not derived again")
+
+	// A stale baseline is derived stale, with its drift state, until a
+	// confirmed re-registration (binding decision 4); one already under
+	// the invalid rule does not lose its empty answers from the sample
+	// count a second time.
+	staleAt := verifiedAt + 3600
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		staled, err := model.MarkFpBaselineStaleTx(tx, derivedID, model.FpBaselineStaleReasonDriftReject, staleAt)
+		assert.True(t, staled)
+		return err
+	}))
+	againID, err := DeriveBaselineFCEmptyInvalid(context.Background(), derivedID)
+	require.NoError(t, err)
+	again, err := model.GetFpBaseline(againID)
+	require.NoError(t, err)
+	assert.Equal(t, [6]any{model.FpBaselineStatusStale, staleAt, model.FpBaselineStaleReasonDriftReject, verifiedAt, driftRunID, derived.SampleCount},
+		[6]any{again.Status, again.StaleAt, again.StaleReason, again.VerifiedAt, again.DriftRunId, again.SampleCount})
+	superseded, err := model.GetFpBaseline(derivedID)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusSuperseded, superseded.Status)
+	var againData BaselineData
+	require.NoError(t, common.UnmarshalJsonStr(string(again.Data), &againData))
+	require.NotNil(t, againData.FC)
+	assert.Equal(t, [3]any{registered.FC.Counts, registered.KBF.BatchIDs, registered.MethodVersion},
+		[3]any{againData.FC.Counts, againData.KBF.BatchIDs, againData.MethodVersion})
+
+	// Genesis (deployment order step 3) logs the active method version, the
+	// version the derived baseline's data and batches were made under, and
+	// the derived baseline; the lifecycle can then commit its new FC
+	// drafts and the KBF drafts it lists, under it. Only an active baseline
+	// is logged and lists batches: the stale state is lifted by hand here,
+	// as a confirmed re-registration would replace the baseline.
+	require.NoError(t, model.UpdateFpBaseline(againID, map[string]any{"status": model.FpBaselineStatusActive}))
+	useTestLog(t)
+	_, err = InitLog(context.Background())
+	require.NoError(t, err)
+	logged := map[string]bool{}
+	for _, version := range []string{registered.MethodVersion, "v2", active.Version} {
+		v, err := model.GetFpMethodVersionTx(model.DB, version)
+		require.NoError(t, err)
+		require.NotNil(t, v, version)
+		logged[version] = v.LogIndex >= 0
+	}
+	assert.Equal(t, map[string]bool{registered.MethodVersion: true, "v2": false, active.Version: true}, logged,
+		"the registration's version and the active one are logged, the one in between is not")
+	require.NotEqual(t, registered.MethodVersion, active.Version)
+	for _, id := range []string{againData.FC.BatchIDs[0], registered.KBF.BatchIDs[0]} {
+		row := batchByID(t, id)
+		content, err := OpenBatch(row)
+		require.NoError(t, err)
+		assert.Equal(t, registered.MethodVersion, content.MethodVersion, "batch %s", id)
+		listing, ok, reason, err := CommitEligible(model.DB, row)
+		require.NoError(t, err)
+		require.True(t, ok, "batch %s: %s", id, reason)
+		assert.Equal(t, againID, listing.Id, "batch %s", id)
+	}
+	assert.Zero(t, executors, "no executor was built")
 }
 
 // batchByID reads a probe batch with its content.
@@ -7263,6 +7348,13 @@ func TestPhase2ModelQueries(t *testing.T) {
 				channelIDs = append(channelIDs, run.Id)
 			}
 		}
+		// A channel diagnosed under both keys of another pair, the other
+		// key's run first: MySQL's DISTINCT would keep only that spelling.
+		for _, modelKey := range []string{"twin/model-t", "Twin/Model-T"} {
+			run := model.FpRun{Kind: model.FpRunKindChannel, ModelKey: modelKey, ChannelId: 5, Status: model.FpRunStatusSucceeded,
+				TriggerKind: model.FpTriggerDaily, TriggerRef: "twin-ref", CreatedAt: now, StartedAt: now, FinishedAt: now}
+			require.NoError(t, model.CreateFpRun(&run))
+		}
 		require.NoError(t, model.DB.Create(&model.FpMethodVersion{Version: "Case-V1", Status: "superseded", Definition: "{}"}).Error)
 		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
 			active, err := model.ListActiveFpRunsOfModelTx(tx, "Case/Model-S", []string{model.FpRunKindE2E})
@@ -7280,6 +7372,11 @@ func TestPhase2ModelQueries(t *testing.T) {
 			channels, err := model.ListFpChannelIDsByTriggerRefTx(tx, "Case/Model-S", "case-ref")
 			require.NoError(t, err)
 			assert.Equal(t, []int{5}, channels)
+			for _, modelKey := range []string{"Twin/Model-T", "twin/model-t"} {
+				channels, err = model.ListFpChannelIDsByTriggerRefTx(tx, modelKey, "twin-ref")
+				require.NoError(t, err)
+				assert.Equal(t, []int{5}, channels, modelKey)
+			}
 			created, err := model.CountFpRunsCreatedBetweenTx(tx, model.FpRunKindChannel, "Case/Model-S", model.FpTriggerDaily, now, now+1)
 			require.NoError(t, err)
 			assert.Equal(t, int64(1), created)

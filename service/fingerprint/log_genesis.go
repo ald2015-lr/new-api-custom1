@@ -59,8 +59,9 @@ type LogBackfill struct {
 // the log signing key (its name becomes the log origin), the anchor key and
 // the data key. In one transaction it creates the log state with a new
 // sealed channel-label key, appends the keys entry at index 0 and backfills
-// the method versions in use (the active one and those of active
-// baselines), the active baselines and their calibration evaluations,
+// the method versions in use (the active one, those of active baselines
+// and those their data and batches were made under), the active baselines
+// and their calibration evaluations,
 // writing each index back. After commit it logs what was activated during
 // genesis and signs the first checkpoint.
 func InitLog(ctx context.Context) (LogInitResult, error) {
@@ -143,8 +144,12 @@ func InitLog(ctx context.Context) (LogInitResult, error) {
 			return err
 		}
 		inUse := map[string]bool{}
-		for _, b := range baselines {
-			inUse[b.MethodVersion] = true
+		for i := range baselines {
+			built, err := baselineBuiltMethodVersion(&baselines[i])
+			if err != nil {
+				return err
+			}
+			inUse[baselines[i].MethodVersion], inUse[built] = true, true
 		}
 		for _, v := range versions {
 			if v.Status != model.FpMethodStatusActive && !inUse[v.Version] {
@@ -282,7 +287,8 @@ func logActivatedBaselineTx(tx *gorm.DB, b *model.FpBaseline) error {
 // by the caller, and then one eval entry per unlogged calibration result of
 // it, writing each index back; its method version is logged first when it
 // is not yet. It returns the number of eval entries. Lock order: the
-// baseline, its evaluation results, its method version, the log state.
+// baseline, its evaluation results, its method versions (older first), the
+// log state.
 func logBaselineTx(tx *gorm.DB, b *model.FpBaseline) (int, error) {
 	results, err := model.LockFpEvalResults(tx, b.Id)
 	if err != nil {
@@ -297,8 +303,19 @@ func logBaselineTx(tx *gorm.DB, b *model.FpBaseline) (int, error) {
 
 // logBaselineEntryTx appends the baseline entry of b, an active baseline
 // locked by the caller, and writes its index back, logging its method
-// version first when it is not yet; it returns that method version.
+// version first when it is not yet; it returns that method version. The
+// version its data and batches were made under is logged before when it
+// differs (baselineBuiltMethodVersion), older version first.
 func logBaselineEntryTx(tx *gorm.DB, b *model.FpBaseline) (*model.FpMethodVersion, error) {
+	built, err := baselineBuiltMethodVersion(b)
+	if err != nil {
+		return nil, err
+	}
+	if built != "" && built != b.MethodVersion {
+		if _, err := logMethodVersionTx(tx, built); err != nil {
+			return nil, err
+		}
+	}
 	method, err := logMethodVersionTx(tx, b.MethodVersion)
 	if err != nil {
 		return nil, err
@@ -324,6 +341,22 @@ func logBaselineEntryTx(tx *gorm.DB, b *model.FpBaseline) (*model.FpMethodVersio
 	}
 	b.LogIndex = entry.Index
 	return method, nil
+}
+
+// baselineBuiltMethodVersion is the method version b's data and batches
+// were made under (BaselineData.MethodVersion, "" when it states none). It
+// is the row's version, except for a derived baseline (dr §15), which takes
+// the active version while keeping its registration's data and batches:
+// committing those batches needs a method entry of the version their
+// content names (dt §8), so the log records that version as well.
+func baselineBuiltMethodVersion(b *model.FpBaseline) (string, error) {
+	var data struct {
+		MethodVersion string `json:"method_version"`
+	}
+	if err := common.UnmarshalJsonStr(string(b.Data), &data); err != nil {
+		return "", fmt.Errorf("fingerprint: decode baseline %d: %w", b.Id, err)
+	}
+	return data.MethodVersion, nil
 }
 
 // logCalibrationEvalsTx appends one eval entry per unlogged calibration

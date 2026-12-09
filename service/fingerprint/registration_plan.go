@@ -594,6 +594,16 @@ type planReference struct {
 	UpdatedAt       int64   `json:"updated_at"`
 }
 
+// planReferenceOf is the part of ref a plan hash covers.
+func planReferenceOf(ref *model.FpReference) planReference {
+	return planReference{
+		ID: ref.Id, ModelKey: ref.ModelKey, SourceType: ref.SourceType, Vendor: ref.Vendor, Protocol: ref.Protocol,
+		ChannelID: ref.ChannelId, BaseURL: ref.BaseURL, ProviderOnly: ref.ProviderOnly, ParamsProfile: ref.ParamsProfile,
+		PriceInputPerM: ref.PriceInputPerM, PriceOutputPerM: ref.PriceOutputPerM, Role: ref.Role, Enabled: ref.Enabled,
+		UpdatedAt: ref.UpdatedAt,
+	}
+}
+
 // registrationPlanHash is the hex SHA-256 of the canonical JSON of what a
 // plan depends on: the reference and discriminator rows, the resolved
 // options, the settings and the method version.
@@ -612,12 +622,7 @@ func registrationPlanHash(ref *model.FpReference, discs []*model.FpReference, op
 		SuiteHash:     strings.ToLower(version.SuiteHash),
 	}
 	for i, ref := range append([]*model.FpReference{ref}, discs...) {
-		row := planReference{
-			ID: ref.Id, ModelKey: ref.ModelKey, SourceType: ref.SourceType, Vendor: ref.Vendor, Protocol: ref.Protocol,
-			ChannelID: ref.ChannelId, BaseURL: ref.BaseURL, ProviderOnly: ref.ProviderOnly, ParamsProfile: ref.ParamsProfile,
-			PriceInputPerM: ref.PriceInputPerM, PriceOutputPerM: ref.PriceOutputPerM, Role: ref.Role, Enabled: ref.Enabled,
-			UpdatedAt: ref.UpdatedAt,
-		}
+		row := planReferenceOf(ref)
 		if i == 0 {
 			input.Reference = row
 		} else {

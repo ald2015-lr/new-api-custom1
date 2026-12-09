@@ -304,16 +304,6 @@ func estimateLineupPool(ref *model.FpReference, profile ReferenceProfile, sessio
 	return []PlanStep{script, rollout}
 }
 
-// planReferenceOf is the part of ref a plan hash covers.
-func planReferenceOf(ref *model.FpReference) planReference {
-	return planReference{
-		ID: ref.Id, ModelKey: ref.ModelKey, SourceType: ref.SourceType, Vendor: ref.Vendor, Protocol: ref.Protocol,
-		ChannelID: ref.ChannelId, BaseURL: ref.BaseURL, ProviderOnly: ref.ProviderOnly, ParamsProfile: ref.ParamsProfile,
-		PriceInputPerM: ref.PriceInputPerM, PriceOutputPerM: ref.PriceOutputPerM, Role: ref.Role, Enabled: ref.Enabled,
-		UpdatedAt: ref.UpdatedAt,
-	}
-}
-
 // lineupPoolPlanHash is the hex SHA-256 of the canonical JSON of what a
 // LINEUP pool plan depends on.
 func lineupPoolPlanHash(ref *model.FpReference, opts LineupPoolOptions, settings RegistrationSettings, version *model.FpMethodVersion) (string, error) {
@@ -509,16 +499,12 @@ func (r *registrationRun) stepLineupPlan() error {
 	return r.commitStep(stepLineupPlan, stepCommit{})
 }
 
-func lineupChunkStep(i int) string {
-	return fmt.Sprintf("lineup_g%03d", i+1)
-}
-
 // stepLineupGenerate generates the sessions chunk by chunk, each chunk a
 // step of its own.
 func (r *registrationRun) stepLineupGenerate() error {
 	sessions := r.state.Lineup.Sessions
 	for i := 0; i*lineupChunkSessions < len(sessions); i++ {
-		step := lineupChunkStep(i)
+		step := fmt.Sprintf("lineup_g%03d", i+1)
 		if r.done(step) {
 			continue
 		}
@@ -798,7 +784,14 @@ func ReviewLineupBatch(batchID string, decision LineupReviewDecision, reviewer i
 		if !discarded {
 			return common.NewMessage(errNotLineupReview, map[string]any{"batch_id": batchID})
 		}
-		def, err := activeMethodDefinitionTx(tx)
+		active, err := model.GetActiveFpMethodVersionTx(tx)
+		if err != nil {
+			return err
+		}
+		if active == nil {
+			return common.NewMessage(errNoAuditSuite)
+		}
+		def, err := LoadMethodDefinition(active)
 		if err != nil {
 			return err
 		}
@@ -826,17 +819,4 @@ func ReviewLineupBatch(batchID string, decision LineupReviewDecision, reviewer i
 			batchID, reviewer, len(decision.Drop), rebuilt))
 	}
 	return rebuilt, nil
-}
-
-// activeMethodDefinitionTx is the definition of the active method version,
-// read with tx; without one, the refusal that asks for a new version.
-func activeMethodDefinitionTx(tx *gorm.DB) (MethodDefinition, error) {
-	active, err := model.GetActiveFpMethodVersionTx(tx)
-	if err != nil {
-		return MethodDefinition{}, err
-	}
-	if active == nil {
-		return MethodDefinition{}, common.NewMessage(errNoAuditSuite)
-	}
-	return LoadMethodDefinition(active)
 }

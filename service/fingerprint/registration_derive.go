@@ -50,6 +50,7 @@ const (
 	errBaselineNotDerivable = "Baseline {{id}} cannot be derived: it has been published or its batches are no longer drafts"
 	errBaselineNoFC         = "Baseline {{id}} cannot be derived: only an active or stale baseline with an FC fingerprint can"
 	errBaselineNotPassing   = "Baseline {{id}} cannot be derived: no honest simulated audit passes when empty FC answers are invalid"
+	errMethodEmptyRule      = "Baseline {{id}} cannot be derived: the active method version does not treat empty FC answers as invalid"
 )
 
 // BaselineDerivation records how a derived baseline was made from another
@@ -85,9 +86,10 @@ type derivedFC struct {
 // included) with the new FC section and data.derivation, keeps captured_at
 // and the registration run, takes the active method version, and is
 // calibrated again from the stored answers. In one transaction it becomes
-// active (the old one superseded), its FC batches are stored as drafts
-// with its id, the old FC drafts are discarded and the calibration and
-// its evaluation results are written. No upstream request is made.
+// active (the old one superseded), or stale like the old one, with the old
+// one's drift check, its FC batches are stored as drafts with its id, the
+// old FC drafts are discarded and the calibration and its evaluation
+// results are written. No upstream request is made.
 func DeriveBaselineFCEmptyInvalid(ctx context.Context, baselineID int64) (int64, error) {
 	if _, err := DataKey(); err != nil {
 		return 0, err
@@ -118,8 +120,11 @@ func DeriveBaselineFCEmptyInvalid(ctx context.Context, baselineID int64) (int64,
 	if err != nil {
 		return 0, err
 	}
-	if def.Suite.Audit == nil || def.Suite.Audit.FC.EmptyAnswer != FCEmptyRuleInvalid {
+	if def.Suite.Audit == nil {
 		return 0, common.NewMessage(errNoAuditSuite)
+	}
+	if def.Suite.Audit.FC.EmptyAnswer != FCEmptyRuleInvalid {
+		return 0, common.NewMessage(errMethodEmptyRule, params)
 	}
 	var data BaselineData
 	if err := common.UnmarshalJsonStr(string(old.Data), &data); err != nil {
@@ -202,8 +207,21 @@ func DeriveBaselineFCEmptyInvalid(ctx context.Context, baselineID int64) (int64,
 		if err != nil {
 			return err
 		}
-		if err := model.ActivateFpBaselineInTx(tx, derived.Id, map[string]any{"calibration": model.LongText(calibration)}, nil); err != nil {
+		// The drift state carries over: a verified baseline stays verified,
+		// and a stale one stays stale until a confirmed re-registration
+		// (binding decision 4).
+		fields := map[string]any{"calibration": model.LongText(calibration), "verified_at": locked.VerifiedAt, "drift_run_id": locked.DriftRunId}
+		if err := model.ActivateFpBaselineInTx(tx, derived.Id, fields, nil); err != nil {
 			return err
+		}
+		if locked.Status == model.FpBaselineStatusStale {
+			staled, err := model.MarkFpBaselineStaleTx(tx, derived.Id, locked.StaleReason, locked.StaleAt)
+			if err == nil && !staled {
+				err = fmt.Errorf("fingerprint: derived baseline %d did not turn stale", derived.Id)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		for _, batch := range fc.batches {
 			batch.BaselineId = derived.Id
@@ -267,7 +285,9 @@ func deriveFCEmptyInvalid(old *model.FpBaseline, data BaselineData, rows []model
 		if row.Layer != LayerFC {
 			continue
 		}
-		if row.Valid && row.AnswerNorm == "" && isTargetAuditAnswer(row) {
+		// A baseline already under the invalid rule (one derived before)
+		// counted its empty answers out of the sample count.
+		if data.FC.EmptyRule != FCEmptyRuleInvalid && row.Valid && row.AnswerNorm == "" && isTargetAuditAnswer(row) {
 			out.nowEmpty++
 		}
 		if answers[row.ProbeId] == nil {

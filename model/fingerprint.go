@@ -2499,7 +2499,7 @@ func ListFpChannelIDsByTriggerRefTx(tx *gorm.DB, modelKey, triggerRef string) ([
 		ModelKey  string
 	}
 	err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ? AND trigger_ref = ?", FpRunKindChannel, modelKey, triggerRef).
-		Where(fpChannelDiagnosisCondition, fpRunActiveStatuses).Distinct("channel_id", "model_key").Scan(&rows).Error
+		Where(fpChannelDiagnosisCondition, fpRunActiveStatuses).Select("channel_id", "model_key").Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
