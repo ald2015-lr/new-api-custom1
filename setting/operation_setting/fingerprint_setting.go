@@ -515,10 +515,12 @@ const (
 	fingerprintClientHeaderValueSize = 256
 )
 
-var (
-	fingerprintClientProfileIDPattern = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
-	fingerprintClientProtocolPattern  = regexp.MustCompile(`^(\*|[a-z0-9_-]{1,32})$`)
-)
+var fingerprintClientProfileIDPattern = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+
+// fingerprintClientProtocols are the protocols new-api serves to its users
+// (fingerprint.publicProtocols). A client profile's header lists are named
+// after them or "*", the list of every protocol without its own.
+var fingerprintClientProtocols = []string{"openai_chat", "openai_responses", "anthropic", "gemini"}
 
 // fingerprintForbiddenClientHeaders are the header names a client profile
 // may not set: credentials, hop-by-hop and framing headers, headers that
@@ -704,10 +706,13 @@ func validateFingerprintHeaderSources(key, value string) error {
 }
 
 // validateFingerprintClientProfiles accepts "" (the built-in profiles) or a
-// JSON list of 1 to 20 profiles with unique ids. Each profile has at least
-// one header list; each list has 1 to 16 headers with distinct token names
-// of at most 64 bytes and printable ASCII values of at most 256 bytes, sets
-// a non-empty User-Agent and no forbidden header.
+// JSON list of 1 to 20 profiles with unique ids. Each profile has a header
+// list for every protocol in fingerprintClientProtocols, its own or the "*"
+// list, and no list for another name: a request of a protocol without a
+// list would go out with Go's own User-Agent, and a misspelled list would
+// never be sent. Each list has 1 to 16 headers with distinct token names of
+// at most 64 bytes and printable ASCII values of at most 256 bytes, sets a
+// non-empty User-Agent and no forbidden header.
 func validateFingerprintClientProfiles(key, value string) error {
 	if value == "" {
 		return nil
@@ -727,12 +732,19 @@ func validateFingerprintClientProfiles(key, value string) error {
 		}
 		ids[profile.ID] = true
 		for protocol, headers := range profile.Headers {
-			if !fingerprintClientProtocolPattern.MatchString(protocol) {
+			if protocol != "*" && !slices.Contains(fingerprintClientProtocols, protocol) {
 				return refusal
 			}
 			if err := validateFingerprintClientHeaders(profile.ID, headers, refusal); err != nil {
 				return err
 			}
+		}
+		_, all := profile.Headers["*"]
+		if !all && slices.ContainsFunc(fingerprintClientProtocols, func(protocol string) bool {
+			_, own := profile.Headers[protocol]
+			return !own
+		}) {
+			return common.NewMessage("Client profile {{id}} must set a User-Agent header", map[string]any{"id": profile.ID})
 		}
 	}
 	return nil

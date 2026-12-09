@@ -60,29 +60,21 @@ func (p ClientProfile) headersFor(protocol Protocol) []HeaderField {
 }
 
 // validateClientProfile checks p with the settings validator of
-// e2e_client_profiles and requires a header list for every protocol, so a
-// request never goes out with Go's own User-Agent.
+// e2e_client_profiles, which requires a header list for every protocol, so
+// a request never goes out with Go's own User-Agent.
 func validateClientProfile(p ClientProfile) error {
 	encoded, err := common.Marshal([]ClientProfile{p})
 	if err != nil {
 		return err
 	}
-	if err := operation_setting.ValidateFingerprintOption(operation_setting.FingerprintOptionKeyPrefix+"e2e_client_profiles", string(encoded)); err != nil {
-		return err
-	}
-	for _, protocol := range publicProtocols {
-		if len(p.headersFor(protocol)) == 0 {
-			return common.NewMessage("Client profile {{id}} must set a User-Agent header", map[string]any{"id": p.ID})
-		}
-	}
-	return nil
+	return operation_setting.ValidateFingerprintOption(operation_setting.FingerprintOptionKeyPrefix+"e2e_client_profiles", string(encoded))
 }
 
 // ClientProfiles returns the usable client profiles of s: those of the
-// e2e_client_profiles setting that pass validateClientProfile (the setting
-// accepts a profile that covers only some protocols, which the end-to-end
-// executor refuses), or the built-in profiles when the setting is empty or
-// has none.
+// e2e_client_profiles setting that pass validateClientProfile, or the
+// built-in profiles when the setting is empty or has none. Saving the
+// setting refuses a profile that would not pass; the check here keeps a
+// value stored another way from reaching the executor.
 func ClientProfiles(s *operation_setting.FingerprintSetting) []ClientProfile {
 	if s == nil || s.E2EClientProfiles == "" {
 		return defaultClientProfiles()

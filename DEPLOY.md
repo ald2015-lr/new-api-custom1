@@ -1440,7 +1440,7 @@ async function fp(method, path, body) {
 | `enabled` | 关 | 总开关。打开后每周漂移复查按 `drift_interval_days`（默认 7）自动运行，会花参考源预算 |
 | `e2e_base_url` | 空 | 本站公网 API 的 https 源，例如 `https://api.example.com`，不带路径。为空时端到端审计不运行。`ServerAddress` 只作参考 |
 | `e2e_allow_private_resolution` | 关 | 打开后这个域名可以解析到内网、回环或 CGNAT 地址（链路本地、未指定和组播地址仍然拒绝），证书照常校验，域名要有有效的公网证书；每条审计记录都公开所用的网络策略 |
-| `e2e_client_profiles` | 空 | 端到端请求的客户端请求头配置（JSON）；留空用内置的常见 SDK 请求头 |
+| `e2e_client_profiles` | 空 | 端到端请求的客户端请求头配置（JSON）；留空用内置的常见 SDK 请求头。每个配置要给 `openai_chat`、`openai_responses`、`anthropic`、`gemini` 四种协议都配上请求头（各自一组，或用 `*` 一组覆盖没有单独配置的协议），每组都要有 `User-Agent`；缺协议或协议名写错的配置保存时会被拒绝 |
 | `e2e_low_balance_quota` | 0 | 端到端审计和复核审计开始时读一次审计账号的余额，低于它就通知 root（`audit_account_low_balance`，每个账号 24 小时一次），审计照常进行；0 为不通知。单位是额度，和用户余额一样，不是美元。余额为 0 或负数时审计不开始（见下面「充值」） |
 | `honest_control_runs` | 200 | 登记校准时的诚实模拟审计次数（第 1 阶段已有）。第 2 阶段的方法版本要求它够让「零误判」通过校准验收：`alpha_audit` 为默认的 0.01 时至少 199，否则激活方法版本被拒绝（见「防误判的两道关口」） |
 | `audits_per_model_per_day` | 2 | 每个模型每天的端到端审计次数（审计目标可以单独设置） |

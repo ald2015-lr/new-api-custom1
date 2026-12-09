@@ -7170,7 +7170,13 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	rows = append(rows,
 		row{"e2e_client_profiles", "", ""},
 		row{"e2e_client_profiles", list(profile("sdk-a", "User-Agent", "Client/1.0", "X-Stainless-Lang", "js"), profile("plain_http", ua...)), ""},
-		row{"e2e_client_profiles", `[{"id":"sdk","headers":{"openai":[{"name":"User-Agent","value":"a"}],"*":[{"name":"user-agent","value":"b"}]}}]`, ""},
+		row{"e2e_client_profiles", `[{"id":"sdk","headers":{"openai_chat":[{"name":"User-Agent","value":"a"}],"*":[{"name":"user-agent","value":"b"}]}}]`, ""},
+		row{"e2e_client_profiles", `[{"id":"named","headers":{"openai_chat":[{"name":"User-Agent","value":"a"}],"openai_responses":[{"name":"User-Agent","value":"a"}],` +
+			`"anthropic":[{"name":"User-Agent","value":"b"}],"gemini":[{"name":"User-Agent","value":"c"}]}}]`, ""},
+		// A protocol without a list would go out with Go's own
+		// User-Agent; a misspelled list would never be sent.
+		row{"e2e_client_profiles", `[{"id":"chat-only","headers":{"openai_chat":[{"name":"User-Agent","value":"a"}]}}]`, userAgentKey},
+		row{"e2e_client_profiles", `[{"id":"typo","headers":{"openai-chat":[{"name":"User-Agent","value":"a"}],"*":[{"name":"User-Agent","value":"b"}]}}]`, profilesKey},
 		row{"e2e_client_profiles", list(profile("full", manyHeaders(16)...)), ""},
 		row{"e2e_client_profiles", "[]", profilesKey},
 		row{"e2e_client_profiles", "not json", profilesKey},
@@ -11171,6 +11177,12 @@ func TestClientRequestAndReadResponse(t *testing.T) {
 		key, _ := fpMessageKey(t, validateClientProfile(c.profile))
 		assert.Equal(t, c.key, key, c.profile.ID)
 	}
+	// The setting names the protocols the executor serves.
+	everyProtocol := ClientProfile{ID: "every", Headers: map[string][]HeaderField{}}
+	for _, protocol := range publicProtocols {
+		everyProtocol.Headers[string(protocol)] = []HeaderField{{Name: "User-Agent", Value: "x/1"}}
+	}
+	require.NoError(t, validateClientProfile(everyProtocol))
 }
 
 // TestE2ETargetResolution checks where end-to-end audits go: the lab origin
