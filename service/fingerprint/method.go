@@ -451,7 +451,7 @@ type AuditL0Rule struct {
 
 // AuditPurityRule are the limits of the purity flags of an audit. The
 // values are provisional and are pinned again after the spec §13.1
-// evaluation (pending operator decision 3).
+// evaluation (decision 3: run on the lab instance).
 type AuditPurityRule struct {
 	MinAnswers          int     `json:"min_answers"`
 	UsageMissingRate    float64 `json:"usage_missing_rate"`
