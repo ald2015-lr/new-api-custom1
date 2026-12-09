@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -623,6 +624,11 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 // The read-only log (dt §9.1, §13.2) is anonymous only while audits are
 // enabled and the log is public, with cache headers by route and errors
 // never cached; otherwise it is RootAuth with ops:read and never cached.
+// fingerprintLogRateLimitRuns gives every run of the public-log rate limit
+// check its own client IPs: the in-memory limiter is process-wide, so a
+// repeated run (-count=2) would otherwise start already limited.
+var fingerprintLogRateLimitRuns atomic.Int64
+
 func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 	db := setupRouterAuthzTest(t)
 	useFingerprintRouterTest(t, db)
@@ -789,18 +795,20 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 	limited := newAccessTokenScopeTestEngine(t)
 	read := func(ip string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodGet, "/api/fingerprints/log/checkpoint", nil)
-		request.RemoteAddr = ip + ":40000"
+		request.RemoteAddr = "[" + ip + "]:40000"
 		response := httptest.NewRecorder()
 		limited.ServeHTTP(response, request)
 		return response
 	}
+	run := fingerprintLogRateLimitRuns.Add(1)
+	clientIP, otherIP := fmt.Sprintf("2001:db8:%x::7", run), fmt.Sprintf("2001:db8:%x::8", run)
 	for i := range 3 {
-		response := read("198.51.100.7")
+		response := read(clientIP)
 		assert.Equal(t, http.StatusOK, response.Code, "request %d", i+1)
 		assert.Contains(t, response.Body.String(), `"success":true`, "request %d", i+1)
 	}
-	refused := read("198.51.100.7")
+	refused := read(clientIP)
 	assert.Equal(t, [3]any{http.StatusTooManyRequests, "60", "no-store"},
 		[3]any{refused.Code, refused.Header().Get("Retry-After"), refused.Header().Get("Cache-Control")})
-	assert.Equal(t, http.StatusOK, read("198.51.100.8").Code, "another client IP has its own count")
+	assert.Equal(t, http.StatusOK, read(otherIP).Code, "another client IP has its own count")
 }
