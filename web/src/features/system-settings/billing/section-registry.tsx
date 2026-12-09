@@ -27,6 +27,7 @@ import type { BillingSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 import { GroupAccessSection } from './group-access-section'
 import { GroupBillingSection } from './group-billing-section'
+import { NovelAIPricingSection } from './novelai-pricing-section'
 
 const getModelDefaults = (settings: BillingSettings) => ({
   ModelPrice: settings.ModelPrice,
@@ -118,6 +119,18 @@ const BILLING_SECTIONS = [
         groupDefaults={getGroupDefaults(settings)}
         toolPricesDefault={settings['tool_price_setting.prices']}
         visibleTabs={['models', 'unset-models', 'tool-prices', 'upstream-sync']}
+      />
+    ),
+  },
+  {
+    id: 'novelai-pricing',
+    titleKey: 'NovelAI Pricing',
+    build: (settings: BillingSettings) => (
+      <NovelAIPricingSection
+        defaultValues={{
+          pricing: settings.novelai_pricing,
+          usdExchangeRate: settings.USDExchangeRate,
+        }}
       />
     ),
   },

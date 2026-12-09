@@ -51,6 +51,35 @@ export function getConfiguredGroupRatio(
 }
 
 /**
+ * Whether the NovelAI price table prices the model while it is on: NovelAI's
+ * image models, inpainting models included.
+ */
+export function isNovelAIModel(modelName: string): boolean {
+  return modelName.startsWith('nai-diffusion-')
+}
+
+/**
+ * Group ratios as a NovelAI bill applies them: raised to the table's lowest
+ * group ratio, while a ratio of exactly 0 (a free group) stays 0.
+ */
+export function withNovelAIGroupFloor(
+  groupRatio: Record<string, number>,
+  minGroupRatio: number | undefined
+): Record<string, number> {
+  if (!minGroupRatio || !(minGroupRatio > 0)) {
+    return groupRatio
+  }
+  return Object.fromEntries(
+    Object.entries(groupRatio).map(([group, ratio]) => {
+      if (ratio === 0 || ratio >= minGroupRatio) {
+        return [group, ratio]
+      }
+      return [group, minGroupRatio]
+    })
+  )
+}
+
+/**
  * Resolve the group ratio used by model square summary prices.
  *
  * When no specific group is selected, the model square shows the best price

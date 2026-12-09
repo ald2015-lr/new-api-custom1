@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
@@ -312,6 +313,9 @@ func validateOptionValue(key string, value string) error {
 	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
+	}
+	if key == billing_setting.NovelAIPricingOptionKey {
+		return billing_setting.ValidateNovelAIPricingJSON(value)
 	}
 	if operation_setting.IsGroupAccessOptionKey(key) {
 		return operation_setting.ValidateGroupAccessOption(key, value)
@@ -818,6 +822,10 @@ func updateOptionMap(key string, value string) (err error) {
 func handleConfigUpdate(key, value string) bool {
 	if key == operation_setting.ToolPriceOptionKey {
 		operation_setting.LoadToolPricesFromJSONString(value)
+		return true
+	}
+	if key == billing_setting.NovelAIPricingOptionKey {
+		billing_setting.LoadNovelAIPricing(value)
 		return true
 	}
 	if operation_setting.IsGroupAccessOptionKey(key) {

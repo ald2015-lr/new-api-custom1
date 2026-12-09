@@ -33,11 +33,14 @@ import (
 )
 
 // HD is NovelAI's Enhance, as its web client runs it, done by the relay for
-// OpenAI-format text-to-image requests on V4 and later (Generation.HD): once
-// the base images arrived, each one goes back to /ai/generate-image as an
-// img2img at 1.5 times its size (hdCanvas), with the request as it was sent
-// and only the enhance keys changed (hdPlan.requestBody). The user's price
-// is the base request's: the image count and the usage tokens do not change.
+// OpenAI-format text-to-image requests on V4 and later that ask for it
+// (asksHD, Generation.HD) on a channel that allows it: once the base images
+// arrived, each one goes back to /ai/generate-image as an img2img at 1.5
+// times its size (hdCanvas), with the request as it was sent and only the
+// enhance keys changed (hdPlan.requestBody). It costs Anlas: the NovelAI
+// price table bills each image enhanced at its Anlas, and a key out of Anlas
+// skips it (Adaptor.hdUnaffordable). With the table off the user's price is
+// the base request's: the image count and the usage tokens do not change.
 // An enhance that fails in any way, NovelAI's 402 for an account without
 // Anlas included, delivers the base image and ends HD for the rest of the
 // request; a 402 also skips HD on the key for hdCooldown. The key stays held
@@ -151,8 +154,8 @@ func hdPrompt(prompt string) string {
 }
 
 // enhanceAnlas is NovelAI's price of one enhance at hdStrength, as its web
-// client computes it (pixels = W x H of the request). It is not a billing
-// quantity: the logs show it, so that operators see what HD costs them.
+// client computes it (pixels = W x H of the request): the price table bills
+// each image HD enhanced by it, and the logs show it.
 func enhanceAnlas(pixels, steps int, v5, medium bool) int {
 	return imageAnlas(pixels, steps, v5, medium, hdStrength)
 }
@@ -161,11 +164,14 @@ func enhanceAnlas(pixels, steps int, v5, medium bool) int {
 // request) at steps, as its web client computes it; factor is what scales the
 // price of the image: an img2img's strength, an infill's
 // inpaintImg2ImgStrength, V3's SMEA (1.2, with DYN 1.4), 1 for a plain
-// generation. It is not a billing quantity: the logs show it, and the free
-// fallback compares requests on a key by it.
+// generation. V5 Full Medium runs at mediumSteps whatever the request sends,
+// and NovelAI prices it so: fewer steps sent do not lower its price. The
+// price table bills paid images by it; the free fallback compares requests
+// on a key by it.
 func imageAnlas(pixels, steps int, v5, medium bool, factor float64) int {
 	stepFactor := 1.0
 	if medium {
+		steps = max(steps, mediumSteps)
 		stepFactor = 1 / 1.06521739
 	}
 	base := math.Ceil(2.951823174884865e-6*float64(pixels) + 5.753298233447344e-7*float64(pixels)*float64(steps)*stepFactor)
@@ -787,6 +793,13 @@ func (e *enhancer) finish() {
 	}
 	e.done = true
 	e.release()
+	// The bill counts what NovelAI made, the client gone or not.
+	if e.plan != nil {
+		e.adaptor.passes.enhanced, e.adaptor.passes.hdAnlas = e.enhanced, e.plan.anlas()
+	}
+	if e.upscale != nil {
+		e.adaptor.passes.upscaled = e.upscale.outcomes[upscaleApplied]
+	}
 	if e.upscale != nil && !e.clientLeft {
 		e.adaptor.upscaleResult = upscaleResult{info: e.info, counts: e.upscale.outcomes}
 	}

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 
@@ -19,7 +18,8 @@ import (
 // count images as image requests do, and settle through UpdateImageCount; a
 // price that does not depend on the quantity keeps the chat's reservation,
 // and the count only reaches the consume log. count 1 turns a later attempt
-// on another channel back into a plain chat call.
+// on another channel back into a plain chat call. An attempt the NovelAI
+// price table prices reserves its bill in every case.
 func PrepareChatImageBilling(c *gin.Context, info *relaycommon.RelayInfo, count int) *types.NewAPIError {
 	if snap := info.TieredBillingSnapshot; info.PriceData.UsePrice || snap != nil && snap.BillingMode == "tiered_expr" {
 		return PrepareImageBillingForRequest(c, info, count)
@@ -28,17 +28,24 @@ func PrepareChatImageBilling(c *gin.Context, info *relaycommon.RelayInfo, count 
 		return types.NewErrorWithStatusCode(fmt.Errorf("image_count must be an integer between 1 and %d", dto.MaxImageN), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	info.ImageRequestCount = count
-	return nil
+	// The NovelAI price table reserves its bill whatever the model's price.
+	_, apiErr := reserveNovelAIAttempt(c, info, count)
+	return apiErr
 }
 
 // PrepareImageBillingForRequest reserves the effective outbound image quantity
 // before each attempt, including channel retries and parameter overrides. The
 // client request body stays frozen; only the independent quantity is refreshed.
+// An attempt the NovelAI price table prices creates and reserves its bill
+// (relaycommon.ProviderBill) instead of the model's price.
 func PrepareImageBillingForRequest(c *gin.Context, info *relaycommon.RelayInfo, count int) *types.NewAPIError {
 	if count < 1 || count > dto.MaxImageN {
 		return types.NewErrorWithStatusCode(fmt.Errorf("image_count must be an integer between 1 and %d", dto.MaxImageN), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 	info.ImageRequestCount = count
+	if handled, apiErr := reserveNovelAIAttempt(c, info, count); handled {
+		return apiErr
+	}
 	var quota int
 	var err error
 	if snap := info.TieredBillingSnapshot; snap != nil && snap.BillingMode == "tiered_expr" {
@@ -88,21 +95,5 @@ func PrepareImageBillingForRequest(c *gin.Context, info *relaycommon.RelayInfo, 
 	if err != nil {
 		return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
-	info.PriceData.QuotaToPreConsume = quota
-	if quota == 0 && info.Billing == nil {
-		return nil
-	}
-	info.PriceData.FreeModel = false
-	if info.Billing == nil {
-		return PreConsumeBilling(c, quota, info)
-	}
-	if err := info.Billing.Reserve(quota); err != nil {
-		var apiErr *types.NewAPIError
-		if errors.As(err, &apiErr) {
-			return apiErr
-		}
-		return types.NewErrorWithStatusCode(err, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry())
-	}
-	info.FinalPreConsumedQuota = info.Billing.GetPreConsumedQuota()
-	return nil
+	return reserveImageQuota(c, info, quota)
 }

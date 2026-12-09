@@ -60,6 +60,7 @@ const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'novelai_hd_disabled',
   'novelai_upscale_enabled',
   'novelai_free_fallback',
+  'novelai_no_anlas_message',
   'novelai_queue_limit',
   'gemini_free_key_enabled',
   'gemini_free_key_reveal_tier_errors',

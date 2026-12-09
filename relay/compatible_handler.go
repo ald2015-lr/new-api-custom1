@@ -28,11 +28,15 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	info.InitChannelMeta(c)
 	// An attempt on a NovelAI channel reserves the images of the chat
 	// (service.PrepareChatImageBilling); an attempt on any other channel
-	// bills the call once again.
+	// bills the call once again. A request the NovelAI price table reserved
+	// before a channel was chosen keeps that reservation: a NovelAI adaptor
+	// reserves its images, and another channel settles at the estimate.
 	info.BillingImageCount = nil
 	if info.ImageRequestCount > 0 {
-		if apiErr := service.PrepareChatImageBilling(c, info, 1); apiErr != nil {
-			return apiErr
+		if info.ProviderRequestEstimateUSD <= 0 {
+			if apiErr := service.PrepareChatImageBilling(c, info, 1); apiErr != nil {
+				return apiErr
+			}
 		}
 		info.ImageRequestCount = 0
 	}

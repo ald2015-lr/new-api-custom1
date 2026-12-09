@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -41,6 +42,15 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		return types.NewError(err, types.ErrorCodeCountTokenFailed)
 	}
 	info.SetEstimatePromptTokens(tokens)
+
+	// The NovelAI price table prices a nai-diffusion-* model on every
+	// channel, so the model needs no price of its own: reserve the table's
+	// as-asked worst case instead. A custom model name that a channel maps to
+	// NovelAI still needs a model price here.
+	if usd, ok := service.NovelAIRequestEstimate(c, info); ok {
+		info.PriceData = hosttypes.PriceData{GroupRatioInfo: helper.HandleGroupRatio(c, info)}
+		return service.PreConsumeNovelAIEstimate(c, info, usd)
+	}
 
 	priceData, err := helper.ModelPriceHelper(c, info, tokens, meta)
 	if err != nil {

@@ -62,7 +62,47 @@ type Subscription struct {
 	// purchasedTrainingSteps; nil when the answer lacks either or one is not
 	// an integer between 0 and maxAnlas.
 	Anlas *int64
+	// Usage is the V5 usage allowance of an Opus account (usage), nil when
+	// the answer has none NovelAI's way: a numeric percent and
+	// purchasedPercent and a boolean isNegative.
+	Usage *SubscriptionUsage
 }
+
+// SubscriptionUsage is the V5 usage allowance of a NovelAI Opus account: the
+// share of the regular bar left (Percent, 0 to 100 and above) and of the
+// bought Extra Usage (PurchasedPercent), and Negative once NovelAI counts it
+// as used up (isNegative), when its V5 images cost Anlas.
+type SubscriptionUsage struct {
+	Percent          float64
+	PurchasedPercent float64
+	Negative         bool
+}
+
+// v5AllowanceMargin is how much of the allowance must be left for a V5 image
+// to count as free: the bar only shows whole percents and one image can take
+// it below zero, so a request needs 2% left, as the community clients that
+// check the bar before a V5 request require.
+const v5AllowanceMargin = 2
+
+// v5AllowanceNearPercent is the allowance left (percent and purchased
+// percent) below which a read of the account stands only accountNearTTL:
+// about 60 V5 images above v5AllowanceMargin.
+const v5AllowanceNearPercent = 6
+
+// V5Available tells that the account's V5 images are free now: the usage is
+// known, not negative, and at least v5AllowanceMargin percent is left.
+func (s *Subscription) V5Available() bool {
+	return s != nil && s.Usage != nil && !s.Usage.Negative && s.Usage.Percent+s.Usage.PurchasedPercent >= v5AllowanceMargin
+}
+
+// Opus tells an active Opus subscription (tier 3), whose one image a request
+// within the free limits NovelAI generates without Anlas.
+func (s *Subscription) Opus() bool {
+	return s != nil && s.Active && s.Tier == opusTier
+}
+
+// opusTier is the tier of NovelAI's Opus subscription.
+const opusTier = 3
 
 // FetchSubscription reads the NovelAI account behind key with GET
 // AccountBaseURL(baseURL) + /user/subscription, which spends no Anlas. The
@@ -148,13 +188,22 @@ func FetchSubscription(ctx context.Context, baseURL, key string, setting dto.Cha
 		Active *bool  `json:"active"`
 		// Decoded on its own, so that an odd balance (a value of another
 		// type, or a number past float64) leaves the account readable and
-		// only Anlas unknown.
+		// only Anlas unknown; the usage likewise.
 		TrainingStepsLeft common.RawMessage `json:"trainingStepsLeft"`
+		Usage             common.RawMessage `json:"usage"`
 	}
 	if err := common.Unmarshal(body, &account); err != nil || account.Tier == nil || account.Active == nil {
 		return nil, types.NewError(common.NewMessage("NovelAI account response is not a subscription"), types.ErrorCodeBadResponseBody)
 	}
 	subscription := &Subscription{Tier: *account.Tier, Active: *account.Active}
+	var usage struct {
+		Percent          *float64 `json:"percent"`
+		PurchasedPercent *float64 `json:"purchasedPercent"`
+		IsNegative       *bool    `json:"isNegative"`
+	}
+	if common.Unmarshal(account.Usage, &usage) == nil && usage.Percent != nil && usage.PurchasedPercent != nil && usage.IsNegative != nil {
+		subscription.Usage = &SubscriptionUsage{Percent: *usage.Percent, PurchasedPercent: *usage.PurchasedPercent, Negative: *usage.IsNegative}
+	}
 	var steps struct {
 		Fixed     common.RawMessage `json:"fixedTrainingStepsLeft"`
 		Purchased common.RawMessage `json:"purchasedTrainingSteps"`

@@ -1856,7 +1856,7 @@ test('configuration from fields unsupported by the selected provider stays unmar
     setting:
       '{"task_plugin_key":"video-a","force_format":true,"responses_websocket_enabled":true}',
     settings:
-      '{"allow_speed":true,"allow_service_tier":true,"upstream_model_update_check_enabled":true,"ollama_openai_chat":true,"novelai_presets_disabled":true,"novelai_hd_disabled":true,"novelai_upscale_enabled":true,"novelai_free_fallback":true,"novelai_queue_limit":3}',
+      '{"allow_speed":true,"allow_service_tier":true,"upstream_model_update_check_enabled":true,"ollama_openai_chat":true,"novelai_presets_disabled":true,"novelai_hd_disabled":true,"novelai_upscale_enabled":true,"novelai_free_fallback":true,"novelai_no_anlas_message":"Anlas 用完了","novelai_queue_limit":3}',
   }
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
@@ -1888,7 +1888,12 @@ test('configuration from fields unsupported by the selected provider stays unmar
   ).not.toBeInTheDocument()
   expect(
     within(processing).queryByRole('switch', {
-      name: "Generate within Opus's free limits when Anlas run out",
+      name: 'Generate without spending Anlas when Anlas run out',
+    })
+  ).not.toBeInTheDocument()
+  expect(
+    within(processing).queryByRole('textbox', {
+      name: 'Out-of-Anlas error returned to users',
     })
   ).not.toBeInTheDocument()
   expect(
@@ -1903,7 +1908,7 @@ test('an OpenAI channel saved with the NovelAI settings saves its other settings
     ...editingChannel,
     type: 1,
     settings:
-      '{"novelai_presets_disabled":true,"novelai_hd_disabled":true,"novelai_upscale_enabled":true,"novelai_free_fallback":true,"novelai_queue_limit":3,"future_option":{"level":2}}',
+      '{"novelai_presets_disabled":true,"novelai_hd_disabled":true,"novelai_upscale_enabled":true,"novelai_free_fallback":true,"novelai_no_anlas_message":"Anlas 用完了","novelai_queue_limit":3,"future_option":{"level":2}}',
   }
   const put = vi
     .spyOn(api, 'put')
@@ -1919,6 +1924,7 @@ test('an OpenAI channel saved with the NovelAI settings saves its other settings
   expect(settings).not.toHaveProperty('novelai_hd_disabled')
   expect(settings).not.toHaveProperty('novelai_upscale_enabled')
   expect(settings).not.toHaveProperty('novelai_free_fallback')
+  expect(settings).not.toHaveProperty('novelai_no_anlas_message')
   expect(settings).not.toHaveProperty('novelai_queue_limit')
   expect(settings).toMatchObject({ future_option: { level: 2 } })
 })
@@ -1973,8 +1979,20 @@ test('a NovelAI channel without an HD setting shows HD on, unmarked, and turning
   await user.click(requestTab)
   const hd = screen.getByRole('switch', { name: 'NovelAI HD (1.5× Enhance)' })
   expect(hd).toBeChecked()
-  // A request opts out on its own.
-  expect(hd).toHaveAccessibleDescription(/"hd": false/)
+  // The switch only allows HD: a request asks for it, and pays for it.
+  expect(hd).toHaveAccessibleDescription(
+    /HD runs only when an OpenAI-format text-to-image request on V4 or later asks for it/
+  )
+  // How a request asks: "hd" wins, quality only counts without it.
+  expect(hd).toHaveAccessibleDescription(
+    /with "hd": true, or without "hd" with quality "hd" or "high" \("hd": false and other qualities get none\)/
+  )
+  expect(hd).toHaveAccessibleDescription(
+    /the user is charged for each image HD enhances/
+  )
+  expect(hd).toHaveAccessibleDescription(
+    /out of Anlas, HD is skipped and not charged/
+  )
   // What it spends at the relay's default 28 steps.
   expect(hd).toHaveAccessibleDescription(
     /about 23 on V4\/V4\.5 and 35 on V5 at 28 steps/
@@ -2041,6 +2059,9 @@ test('a NovelAI channel without an upscale setting shows the upscale off, unmark
   expect(upscale).toHaveAccessibleDescription(/1 Anlas up to 1 MP/)
   expect(upscale).toHaveAccessibleDescription(/not yet confirmed/)
   expect(upscale).toHaveAccessibleDescription(/"upscale": false/)
+  expect(upscale).toHaveAccessibleDescription(
+    /users pay the upscale price for each image it upscales/
+  )
   await user.click(upscale)
   expect(upscale).toBeChecked()
   expect(requestTab).toHaveAccessibleName(/Configured/)
@@ -2098,16 +2119,43 @@ test('a NovelAI channel without a free fallback setting shows it off, unmarked, 
   expect(requestTab).not.toHaveAccessibleName(/Configured/)
   await user.click(requestTab)
   const fallback = screen.getByRole('switch', {
-    name: "Generate within Opus's free limits when Anlas run out",
+    name: 'Generate without spending Anlas when Anlas run out',
   })
   expect(fallback).not.toBeChecked()
-  // What the request becomes, and who generates it for free.
+  // What the request becomes, and what it is billed.
   expect(fallback).toHaveAccessibleDescription(/1024x1024/)
   expect(fallback).toHaveAccessibleDescription(/28 steps/)
-  expect(fallback).toHaveAccessibleDescription(/only NovelAI Opus/i)
+  expect(fallback).toHaveAccessibleDescription(/HD and upscaling are skipped/)
+  expect(fallback).toHaveAccessibleDescription(
+    /billed at the image price of what was generated/
+  )
+  // What has no form without Anlas fails, on V5 without switching models.
+  expect(fallback).toHaveAccessibleDescription(
+    /only while the account's V5 allowance lasts/
+  )
+  expect(fallback).toHaveAccessibleDescription(
+    /fail with the out-of-Anlas error below, without switching to another model/
+  )
+  expect(fallback).toHaveAccessibleDescription(
+    /vibe images NovelAI must encode/
+  )
+  expect(fallback).toHaveAccessibleDescription(
+    /accounts known not to be an active Opus subscription/
+  )
+  expect(fallback).toHaveAccessibleDescription(
+    /requests already within these limits that NovelAI still refuses/
+  )
+  // With the price table off, the model's own price applies.
+  expect(fallback).toHaveAccessibleDescription(
+    /by the model's own price while the table is off/
+  )
   // A multi-key channel moves only the requests that cost as much.
   expect(fallback).toHaveAccessibleDescription(
-    /requests that cost as much go straight to the free limits, and a multi-key channel sends them to its other keys first/
+    /requests that cost as much go straight to this form, and a multi-key channel sends them to its other keys first/
+  )
+  // The account read ends it too, not only a balance update.
+  expect(fallback).toHaveAccessibleDescription(
+    /as the account read \(at most once a minute\) sees/
   )
   await user.click(fallback)
   expect(fallback).toBeChecked()
@@ -2138,7 +2186,7 @@ test('a NovelAI channel saved with the free fallback on shows it on and marked, 
   expect(requestTab).toHaveAccessibleName(/Configured/)
   await user.click(requestTab)
   const fallback = screen.getByRole('switch', {
-    name: "Generate within Opus's free limits when Anlas run out",
+    name: 'Generate without spending Anlas when Anlas run out',
   })
   expect(fallback).toBeChecked()
   await user.click(fallback)
@@ -2159,7 +2207,7 @@ test('a new NovelAI channel starts with the free fallback off', async () => {
   await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
   expect(
     screen.getByRole('switch', {
-      name: "Generate within Opus's free limits when Anlas run out",
+      name: 'Generate without spending Anlas when Anlas run out',
     })
   ).not.toBeChecked()
 })
@@ -2177,7 +2225,7 @@ test('a new NovelAI channel starts with the upscale off', async () => {
   ).toBeChecked()
 })
 
-test('the NovelAI switches and queue limit are locked without sensitive channel write permission', async () => {
+test('the NovelAI switches, out-of-Anlas error and queue limit are locked without sensitive channel write permission', async () => {
   editingChannel = {
     ...editingChannel,
     type: CHANNEL_TYPE_NOVELAI,
@@ -2205,7 +2253,7 @@ test('the NovelAI switches and queue limit are locked without sensitive channel 
   await user.click(upscale)
   expect(upscale).not.toBeChecked()
   const fallback = screen.getByRole('switch', {
-    name: "Generate within Opus's free limits when Anlas run out",
+    name: 'Generate without spending Anlas when Anlas run out',
   })
   expect(fallback).toHaveAttribute('aria-disabled', 'true')
   await user.click(fallback)
@@ -2220,11 +2268,171 @@ test('the NovelAI switches and queue limit are locked without sensitive channel 
   expect(presets).toHaveAttribute('aria-disabled', 'true')
   await user.click(presets)
   expect(presets).not.toBeChecked()
+  const message = screen.getByRole('textbox', {
+    name: 'Out-of-Anlas error returned to users',
+  })
+  expect(message).toBeDisabled()
   const limit = screen.getByRole('spinbutton', { name: 'Queue limit per key' })
   expect(limit).toBeDisabled()
   await user.type(limit, '3')
   expect(limit).toHaveValue(10)
 })
+
+const NOVELAI_NO_ANLAS_MESSAGE = 'Out-of-Anlas error returned to users'
+
+test('a NovelAI channel shows the out-of-Anlas error empty and unmarked with the free fallback off, and saves a typed message trimmed with the other settings intact', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: CHANNEL_TYPE_NOVELAI,
+    settings: '{"future_option":{"level":2}}',
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const requestTab = screen.getByRole('tab', { name: /Request & Response/ })
+  expect(requestTab).not.toHaveAccessibleName(/Configured/)
+  await user.click(requestTab)
+  expect(
+    screen.getByRole('switch', {
+      name: 'Generate without spending Anlas when Anlas run out',
+    })
+  ).not.toBeChecked()
+  // Shown with the switch off: the error applies either way.
+  const message = screen.getByRole('textbox', {
+    name: NOVELAI_NO_ANLAS_MESSAGE,
+  })
+  expect(message).toHaveValue('')
+  expect(message).toHaveAttribute('placeholder', 'Built-in message')
+  expect(message).toHaveAccessibleDescription(/word for word/)
+  expect(message).toHaveAccessibleDescription(
+    /leave empty for the built-in message/
+  )
+  await user.type(message, '  Anlas 已用完，请改用 V4.5 或稍后再试  ')
+  expect(requestTab).toHaveAccessibleName(/Configured/)
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { settings: string }
+  expect(JSON.parse(payload.settings)).toMatchObject({
+    novelai_no_anlas_message: 'Anlas 已用完，请改用 V4.5 或稍后再试',
+    future_option: { level: 2 },
+  })
+})
+
+test('a NovelAI channel saved with an out-of-Anlas error shows it marked, and clearing it saves the channel without one', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: CHANNEL_TYPE_NOVELAI,
+    settings:
+      '{"novelai_no_anlas_message":"Anlas 用完了","future_option":{"level":2}}',
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const requestTab = screen.getByRole('tab', { name: /Request & Response/ })
+  expect(requestTab).toHaveAccessibleName(/Configured/)
+  await user.click(requestTab)
+  const message = screen.getByRole('textbox', {
+    name: NOVELAI_NO_ANLAS_MESSAGE,
+  })
+  expect(message).toHaveValue('Anlas 用完了')
+  await user.clear(message)
+  expect(requestTab).not.toHaveAccessibleName(/Configured/)
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { settings: string }
+  const settings = JSON.parse(payload.settings)
+  expect(settings).not.toHaveProperty('novelai_no_anlas_message')
+  expect(settings).toMatchObject({ future_option: { level: 2 } })
+})
+
+test('a NovelAI channel with an out-of-Anlas error of only spaces saves without one and stays unmarked', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: CHANNEL_TYPE_NOVELAI,
+    settings: '{}',
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const requestTab = screen.getByRole('tab', { name: /Request & Response/ })
+  await user.click(requestTab)
+  await user.type(
+    screen.getByRole('textbox', { name: NOVELAI_NO_ANLAS_MESSAGE }),
+    '   '
+  )
+  expect(requestTab).not.toHaveAccessibleName(/Configured/)
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { settings: string }
+  expect(JSON.parse(payload.settings)).not.toHaveProperty(
+    'novelai_no_anlas_message'
+  )
+})
+
+test('a NovelAI channel with an out-of-Anlas error over 500 characters is not saved and shows the limit', async () => {
+  editingChannel = { ...editingChannel, type: CHANNEL_TYPE_NOVELAI }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  const message = screen.getByRole('textbox', {
+    name: NOVELAI_NO_ANLAS_MESSAGE,
+  })
+  fireEvent.change(message, { target: { value: '额'.repeat(501) } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  expect(
+    await screen.findByText(
+      'The out-of-Anlas error must be at most 500 characters'
+    )
+  ).toBeVisible()
+  expect(message).toHaveAttribute('aria-invalid', 'true')
+  expect(put).not.toHaveBeenCalled()
+})
+
+// The server counts characters (code points) after trimming.
+test.each([
+  ['500 Chinese characters', '额'.repeat(500), '额'.repeat(500)],
+  ['500 emoji of two UTF-16 units each', '😀'.repeat(500), '😀'.repeat(500)],
+  [
+    '500 characters between spaces',
+    `  ${'额'.repeat(500)}  `,
+    '额'.repeat(500),
+  ],
+])(
+  'a NovelAI channel saves an out-of-Anlas error of %s',
+  async (_case, typed, saved) => {
+    editingChannel = { ...editingChannel, type: CHANNEL_TYPE_NOVELAI }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+    fireEvent.change(
+      screen.getByRole('textbox', { name: NOVELAI_NO_ANLAS_MESSAGE }),
+      { target: { value: typed } }
+    )
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const payload = put.mock.calls[0]?.[1] as { settings: string }
+    expect(JSON.parse(payload.settings)).toMatchObject({
+      novelai_no_anlas_message: saved,
+    })
+  }
+)
 
 test.each([
   ['{"novelai_queue_limit":3}', 3, true],

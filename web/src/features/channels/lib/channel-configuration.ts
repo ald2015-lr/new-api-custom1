@@ -79,6 +79,7 @@ const CONFIGURATION_BLOCKS = {
       'novelai_hd_disabled',
       'novelai_upscale_enabled',
       'novelai_free_fallback',
+      'novelai_no_anlas_message',
       'novelai_queue_limit',
       'gemini_free_key_enabled',
       'gemini_free_key_reveal_tier_errors',
@@ -215,6 +216,7 @@ export function getChannelConfigurationState(
           values.novelai_hd_disabled ||
           values.novelai_upscale_enabled ||
           values.novelai_free_fallback ||
+          values.novelai_no_anlas_message?.trim() ||
           (values.novelai_queue_limit ?? NOVELAI_QUEUE_LIMIT_DEFAULT) !==
             NOVELAI_QUEUE_LIMIT_DEFAULT)) ||
       (values.type === CHANNEL_TYPE_GEMINI &&

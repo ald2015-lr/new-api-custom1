@@ -96,6 +96,31 @@ func TestChannelValidateSettingsChecksTheNovelAIFreeFallback(t *testing.T) {
 	}
 }
 
+// Saving a NovelAI channel rejects a message for an account out of Anlas
+// over 500 characters once trimmed, or one that is not a string, naming the
+// field; blank and 500 characters are accepted.
+func TestChannelValidateSettingsBoundsTheNovelAINoAnlasMessage(t *testing.T) {
+	long := strings.Repeat("额", 500)
+	for settings, wantErr := range map[string]string{
+		`{}`:                                 "",
+		`{"novelai_no_anlas_message":"   "}`: "",
+		`{"novelai_no_anlas_message":"  ` + long + `  "}`: "",
+		`{"novelai_no_anlas_message":"` + long + `x"}`:    "novelai_no_anlas_message must be at most 500 characters",
+		`{"novelai_no_anlas_message":42}`:                 "novelai_no_anlas_message",
+	} {
+		t.Run(settings[:min(len(settings), 80)], func(t *testing.T) {
+			channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherSettings: settings}
+			err := channel.ValidateSettings()
+			if wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantErr)
+		})
+	}
+}
+
 // Saving any channel rejects an upstream balance error message over 500
 // characters once trimmed and a status outside 400 to 599, naming the field;
 // the switch alone, a blank message and the default status are accepted.

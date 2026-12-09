@@ -158,19 +158,33 @@ type ChannelOtherSettings struct {
 	// qualityToggle, qualityPresetId or ucPresetId.
 	NovelAIPresetsDisabled bool `json:"novelai_presets_disabled,omitempty"`
 	// NovelAIHDDisabled turns off the HD pass (a 1.5× img2img enhance of each
-	// text-to-image result, at the same user price) that a NovelAI channel
-	// gives OpenAI-format requests by default.
+	// text-to-image result, which costs the account Anlas and the user the
+	// NovelAI price table's HD price) for OpenAI-format requests on a NovelAI
+	// channel. HD runs only for a request that asks for it ("hd": true, or
+	// the images quality "hd" or "high" without "hd"), and never while this
+	// is on.
 	NovelAIHDDisabled bool `json:"novelai_hd_disabled,omitempty"`
 	// NovelAIUpscaleEnabled turns on NovelAI's 2x upscale (/ai/upscale) of
 	// each image of a NovelAI channel's OpenAI-format generations, after the
 	// base pass and HD, at the same user price. A request can skip it with
 	// "upscale": false, never ask for it where the channel has it off.
 	NovelAIUpscaleEnabled bool `json:"novelai_upscale_enabled,omitempty"`
-	// NovelAIFreeFallback makes a NovelAI channel answer a generation NovelAI
-	// refuses for want of Anlas (402) within NovelAI Opus's free limits instead
-	// of failing: the request goes again on the same key at most 1 MP, 28 steps
-	// and one image a call. Off (unset) fails with NovelAI's 402 as before.
+	// NovelAIFreeFallback makes a NovelAI channel whose account is out of
+	// Anlas (a 402, or a balance read below the request's Anlas) generate in
+	// a way that spends none instead of failing: the request goes on the same
+	// key within NovelAI Opus's free limits (at most 1 MP and 28 steps, one
+	// image a call, no HD or upscale). A request that has no such form (a V5
+	// model without its free allowance, Precise Reference, more than four
+	// vibes, or one already within the limits) fails with the channel's
+	// NovelAINoAnlasMessage. Off (unset) sends every request as asked, and a
+	// 402 fails with that message too.
 	NovelAIFreeFallback bool `json:"novelai_free_fallback,omitempty"`
+	// NovelAINoAnlasMessage is the error a NovelAI channel answers when its
+	// account is out of Anlas and the request cannot be generated without
+	// them; blank means the built-in translated message. It is the
+	// operator's own text, returned as written (trimmed, at most
+	// NovelAINoAnlasMessageMaxRunes).
+	NovelAINoAnlasMessage string `json:"novelai_no_anlas_message,omitempty"`
 	// NovelAIQueueLimit is how many requests may wait for each busy key of a
 	// NovelAI channel on NovelAI's host, the generating one aside; nil means
 	// NovelAIQueueLimitDefault, 0 no waiting.
@@ -299,6 +313,36 @@ func (s *ChannelOtherSettings) ValidateUpstreamQuotaError() error {
 	}
 	if code := s.UpstreamQuotaErrorStatusCode; code != 0 && (code < UpstreamQuotaErrorStatusCodeMin || code > UpstreamQuotaErrorStatusCodeMax) {
 		return fmt.Errorf("upstream_quota_error_status_code must be between %d and %d", UpstreamQuotaErrorStatusCodeMin, UpstreamQuotaErrorStatusCodeMax)
+	}
+	return nil
+}
+
+// NovelAINoAnlasMessageMaxRunes bounds a NovelAI channel's message for an
+// account out of Anlas.
+const NovelAINoAnlasMessageMaxRunes = 500
+
+// EffectiveNovelAINoAnlasMessage is the channel's message for an account out
+// of Anlas, trimmed and at most NovelAINoAnlasMessageMaxRunes long; "" when
+// it sets none, and the built-in message applies.
+func (s *ChannelOtherSettings) EffectiveNovelAINoAnlasMessage() string {
+	if s == nil {
+		return ""
+	}
+	message := strings.TrimSpace(s.NovelAINoAnlasMessage)
+	if runes := []rune(message); len(runes) > NovelAINoAnlasMessageMaxRunes {
+		return string(runes[:NovelAINoAnlasMessageMaxRunes])
+	}
+	return message
+}
+
+// ValidateNovelAINoAnlasMessage rejects a message longer than
+// NovelAINoAnlasMessageMaxRunes once trimmed.
+func (s *ChannelOtherSettings) ValidateNovelAINoAnlasMessage() error {
+	if s == nil {
+		return nil
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(s.NovelAINoAnlasMessage)) > NovelAINoAnlasMessageMaxRunes {
+		return fmt.Errorf("novelai_no_anlas_message must be at most %d characters", NovelAINoAnlasMessageMaxRunes)
 	}
 	return nil
 }

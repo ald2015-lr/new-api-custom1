@@ -230,6 +230,44 @@ describe('model square list', () => {
   })
 })
 
+describe('NovelAI group ratio floor', () => {
+  test('a nai-diffusion card prices a group below the NovelAI floor at the floor', async () => {
+    pricingAnswers.push(() => ({
+      ...pricingPayload,
+      data: ['nai-diffusion-4-5-full', 'gpt-image-1'].map((name, index) => ({
+        id: index + 1,
+        model_name: name,
+        quota_type: 1,
+        model_price: 0.01,
+        enable_groups: ['default', 'vip'],
+      })),
+      group_ratio: { default: 1, vip: 0.5 },
+      usable_group: {
+        default: { desc: 'Default', ratio: 1 },
+        vip: { desc: 'VIP', ratio: 0.5 },
+      },
+      novelai_pricing: {
+        enabled: true,
+        unlimited_image: 0.01,
+        v5_medium_image: 0.01,
+        v5_image: 0.01,
+        v5_long_image: 0.01,
+        precise_reference: 0.01,
+        upscale: 0.01,
+        anlas: 0.001,
+        min_group_ratio: 0.8,
+      },
+    }))
+    renderPricing()
+    await screen.findByText('nai-diffusion-4-5-full')
+
+    // Each card shows its cheapest group: vip at 0.5, raised to 0.8 for
+    // NovelAI bills.
+    expect(screen.getByText('$0.008')).toBeVisible()
+    expect(screen.getByText('$0.005')).toBeVisible()
+  })
+})
+
 describe('model square errors', () => {
   test('a failed pricing request shows an error with a retry, not an empty list, and stays on the page', async () => {
     const user = userEvent.setup()

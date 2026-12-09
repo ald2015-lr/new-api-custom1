@@ -52,6 +52,12 @@ export const CHANNEL_TYPE_NOVELAI = 64
 export const NOVELAI_QUEUE_LIMIT_DEFAULT = 10
 export const NOVELAI_QUEUE_LIMIT_MAX = 100
 
+// The longest message a NovelAI channel returns verbatim in place of its
+// built-in error when the account is out of Anlas
+// (settings.novelai_no_anlas_message, trimmed; the server applies the same
+// bound). Characters are Unicode code points.
+export const NOVELAI_NO_ANLAS_MESSAGE_MAX = 500
+
 // What a channel that hides upstream balance errors answers in their place
 // when it sets nothing (settings.upstream_quota_error_message and
 // upstream_quota_error_status_code; the server applies the same defaults and
@@ -565,6 +571,8 @@ export const ERROR_MESSAGES = {
     'HTTP/2 connection shards must be 1 when HTTP/1.1 is selected',
   INVALID_NOVELAI_QUEUE_LIMIT:
     'Queue limit per key must be a whole number from 0 to 100',
+  INVALID_NOVELAI_NO_ANLAS_MESSAGE:
+    'The out-of-Anlas error must be at most 500 characters',
   INVALID_UPSTREAM_QUOTA_ERROR_MESSAGE:
     'The error returned to users must be at most 500 characters',
   INVALID_UPSTREAM_QUOTA_ERROR_STATUS_CODE:
