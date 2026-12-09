@@ -327,7 +327,7 @@ type EvalImportEntry struct {
 // import refusal says which check failed and, for a run rule, which run.
 var (
 	errEvalBundleTooLarge   = common.NewMessage("The evaluation bundle is too large")
-	errEvalBundleForm       = common.NewMessage("The evaluation bundle is not canonical JSON of schema {{schema}}", map[string]any{"schema": EvalBundleSchemaV1})
+	errEvalBundleForm       = common.NewMessage("The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1")
 	errEvalBundleProofs     = common.NewMessage("The evaluation bundle's source log proofs do not verify")
 	errEvalBundleSummaries  = common.NewMessage("The evaluation bundle's summaries do not match its runs")
 	errEvalBundleIncomplete = common.NewMessage("The evaluation bundle does not match the evaluation runs of this instance")
@@ -342,6 +342,11 @@ func errEvalBundleCriteria(version string) error {
 
 func errEvalRunRules(id int64) error {
 	return common.NewMessage("Evaluation run {{id}} breaks the import rules", map[string]any{"id": id})
+}
+
+func errEvalNoRuns(modelKey, version string) error {
+	return common.NewMessage("No finished evaluation runs for model {{model}} under method version {{version}}",
+		map[string]any{"model": modelKey, "version": version})
 }
 
 // BuildEvalBundle exports the lab evidence bundle of spec (dt §3.10.3): it
@@ -370,8 +375,7 @@ func buildEvalBundle(ctx context.Context, spec EvalBundleSpec) (EvalBundle, erro
 	if state == nil {
 		return EvalBundle{}, ErrLogNotInitialized
 	}
-	noRuns := common.NewMessage("No finished evaluation runs for model {{model}} under method version {{version}}",
-		map[string]any{"model": spec.Model, "version": spec.MethodVersion})
+	noRuns := errEvalNoRuns(spec.Model, spec.MethodVersion)
 	version, err := model.GetFpMethodVersionTx(db, spec.MethodVersion)
 	if err != nil {
 		return EvalBundle{}, err
@@ -579,9 +583,10 @@ type evalSourceMethod struct {
 // writing nothing, a body over EvalBundleMaxBytes; before the log exists;
 // bytes that are not the canonical form of a fp-eval-bundle/v1 bundle;
 // source entries whose proofs do not verify against the signed checkpoint;
-// criteria that differ from the method entry's; a run that breaks a rule
-// (its model, method, lab tags and key, cited entries, the method entry
-// and each batch commit no later than its start); summaries that differ
+// criteria that differ from the method entry's; a bundle without runs; a
+// run that breaks a rule (its model, method, lab tags and key, cited
+// entries, the method entry and each batch commit no later than its
+// start); summaries that differ
 // from the counting rule's; for this log's own origin, a bundle other than
 // the one BuildEvalBundle gives now for its checkpoint and time; and a
 // method whose definition is not logged here. A bundle already imported
@@ -896,8 +901,12 @@ func checkEvalBundleCriteria(bundle EvalBundle, src evalSourceLog) (evalSourceMe
 // model and, per batch, an embedded batch_commit entry of that batch and
 // layer; the method entry (pre-registration) and every cited commit
 // (committed before use) are no later than its start; it finished by the
-// bundle's time, which is not in the future.
+// bundle's time, which is not in the future. A bundle without a run or an
+// unsent run id is refused, as the export refuses to build one.
 func checkEvalBundleRuns(bundle EvalBundle, src evalSourceLog, method evalSourceMethod, evaluation map[string]string, now int64) ([]int64, error) {
+	if len(bundle.Runs)+len(bundle.UnsentRunIDs) == 0 {
+		return nil, errEvalNoRuns(bundle.Model, bundle.MethodVersion)
+	}
 	baselines := []int64{}
 	sent := map[int64]bool{}
 	previous := int64(0)

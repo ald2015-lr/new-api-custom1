@@ -18038,7 +18038,9 @@ func fpTestActiveGroup(group string) *string {
 // uses leave them unchanged and send through the scenario group's account,
 // a counting run spends one use of each batch it drew, and no run is
 // logged as an audit; BuildEvalBundle over them gives the summaries
-// SummarizeEvalScenario gives, with an unsent run and an aborted run.
+// SummarizeEvalScenario gives, with an unsent run and an aborted run. At
+// its start a run is refused once a newer method version drops its key
+// (eval_key_missing) and on an instance without a lab origin (not_lab).
 func TestEvalHarness(t *testing.T) {
 	p := func(x float64) *float64 { return &x }
 	layer := func(name string, value *float64) AuditLayer {
@@ -18145,8 +18147,8 @@ func TestEvalHarness(t *testing.T) {
 		edit(&o)
 		return o
 	}
-	rangeKey := "Evaluation option {{name}} must be between {{min}} and {{max}}"
-	invalidKey := "Evaluation option {{name}} is not valid"
+	rangeKey := "Field {{field}} must be between {{min}} and {{max}}"
+	invalidKey := "Invalid parameters"
 	scenarioKey := "Evaluation scenario {{scenario}} is not valid"
 	for _, row := range []struct {
 		opts    AuditRunOptions
@@ -18156,17 +18158,17 @@ func TestEvalHarness(t *testing.T) {
 		key     string
 		params  map[string]any
 	}{
-		{honestOpts, 0, 0, rt.target.Id, rangeKey, map[string]any{"name": "count", "min": int64(1), "max": int64(200)}},
-		{honestOpts, 201, 0, rt.target.Id, rangeKey, map[string]any{"name": "count", "min": int64(1), "max": int64(200)}},
-		{honestOpts, 1, -1, rt.target.Id, rangeKey, map[string]any{"name": "spacing_seconds", "min": int64(0), "max": int64(86400)}},
-		{honestOpts, 1, 86401, rt.target.Id, rangeKey, map[string]any{"name": "spacing_seconds", "min": int64(0), "max": int64(86400)}},
+		{honestOpts, 0, 0, rt.target.Id, rangeKey, map[string]any{"field": "count", "min": int64(1), "max": int64(200)}},
+		{honestOpts, 201, 0, rt.target.Id, rangeKey, map[string]any{"field": "count", "min": int64(1), "max": int64(200)}},
+		{honestOpts, 1, -1, rt.target.Id, rangeKey, map[string]any{"field": "spacing_seconds", "min": int64(0), "max": int64(86400)}},
+		{honestOpts, 1, 86401, rt.target.Id, rangeKey, map[string]any{"field": "spacing_seconds", "min": int64(0), "max": int64(86400)}},
 		{withOpts(func(o *AuditRunOptions) { o.WindowSeconds = 599 }), 1, 0, rt.target.Id, rangeKey,
-			map[string]any{"name": "window_seconds", "min": int64(600), "max": int64(86400)}},
+			map[string]any{"field": "window_seconds", "min": int64(600), "max": int64(86400)}},
 		{withOpts(func(o *AuditRunOptions) { o.WindowSeconds = 86401 }), 1, 0, rt.target.Id, rangeKey,
-			map[string]any{"name": "window_seconds", "min": int64(600), "max": int64(86400)}},
-		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = strings.Repeat("g", 65) }), 1, 0, rt.target.Id, invalidKey, map[string]any{"name": "audit_group"}},
-		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = "eval\nhonest" }), 1, 0, rt.target.Id, invalidKey, map[string]any{"name": "audit_group"}},
-		{withOpts(func(o *AuditRunOptions) { o.Fillers = 1 }), 1, 0, rt.target.Id, invalidKey, map[string]any{"name": "fillers"}},
+			map[string]any{"field": "window_seconds", "min": int64(600), "max": int64(86400)}},
+		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = strings.Repeat("g", 65) }), 1, 0, rt.target.Id, invalidKey, nil},
+		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = "eval\nhonest" }), 1, 0, rt.target.Id, invalidKey, nil},
+		{withOpts(func(o *AuditRunOptions) { o.Fillers = 1 }), 1, 0, rt.target.Id, rangeKey, map[string]any{"field": "fillers", "min": int64(0), "max": int64(0)}},
 		{AuditRunOptions{Scenario: "honest/lineup"}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": "honest/lineup"}},
 		{AuditRunOptions{Scenario: "sentinel"}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": "sentinel"}},
 		{AuditRunOptions{}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": ""}},
@@ -18294,6 +18296,45 @@ func TestEvalHarness(t *testing.T) {
 		assert.Equal(t, want, counts{s.N, s.Detections, s.RunIDs, s.AbortedRunIDs}, key)
 		assert.Len(t, s.PValues, s.N, key)
 	}
+
+	// At its start, a pending run whose scenario lost its key to a newer
+	// method version is refused (eval_key_missing), and so is an evaluation
+	// run on an instance without a lab origin (not_lab); neither counts a
+	// use although both would.
+	keyLost, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "probe_aware", CountBatchUse: true}, 1, 0)
+	require.NoError(t, err)
+	notLab, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "honest", CountBatchUse: true}, 1, 0)
+	require.NoError(t, err)
+	stored, err := model.GetFpMethodVersion(rt.version)
+	require.NoError(t, err)
+	narrowed, err := LoadMethodDefinition(stored)
+	require.NoError(t, err)
+	narrowedAudit := *narrowed.Suite.Audit
+	narrowedAudit.Evaluation = maps.Clone(evaluation)
+	delete(narrowedAudit.Evaluation, "probe_aware")
+	narrowed.Suite.Audit = &narrowedAudit
+	_, err = ActivateMethod(narrowed, rt.log.now.Load())
+	require.NoError(t, err)
+	production := lab
+	production.E2ELabOrigin = ""
+	uses = batchUses(t)
+	for _, c := range []struct {
+		id     int64
+		reason string
+		deps   Deps
+	}{
+		{keyLost[0], AuditGateEvalKeyMissing, lab},
+		{notLab[0], AuditGateNotLab, production},
+	} {
+		Configure(c.deps)
+		out, err := StartAuditRun(ctx, c.id, rt.run(t, c.id).ScheduledAt)
+		Configure(lab)
+		require.NoError(t, err)
+		assert.Equal(t, StartOutcome{Cancelled: true, Reason: c.reason}, out)
+		run := rt.run(t, c.id)
+		assert.Equal(t, [2]string{model.FpRunStatusCancelled, c.reason}, [2]string{run.Status, run.DecisionReason})
+	}
+	assert.Equal(t, uses, batchUses(t), "a refused evaluation run counts no use")
 }
 
 // TestEvalBundleImport checks the lab evidence bundle (dt §3.10.3-§3.10.4,
@@ -18311,9 +18352,9 @@ func TestEvalHarness(t *testing.T) {
 // criterion that differs from the method, a run started before the method
 // entry, a batch committed after a run's start. A cross-origin import into
 // a second database is refused before its log exists, while no logged
-// method has the evaluated definition and with an altered proof, and is
-// accepted under the target's own version name, with the baseline mapped
-// and the source recorded.
+// method has the evaluated definition, with an altered proof and without
+// runs, and is accepted under the target's own version name, with the
+// baseline mapped and the source recorded.
 func TestEvalBundleImport(t *testing.T) {
 	for _, row := range []struct {
 		text   string
@@ -18495,7 +18536,7 @@ func TestEvalBundleImport(t *testing.T) {
 		return EvalBundleEntry{Index: index, CanonicalJSON: string(entry.CanonicalJSON), Proof: hashes}
 	}
 	refusedImport(bytes.Repeat([]byte(" "), EvalBundleMaxBytes+1), "The evaluation bundle is too large")
-	form := "The evaluation bundle is not canonical JSON of schema {{schema}}"
+	form := "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1"
 	refusedImport(bytes.Replace(body, []byte(`{"`), []byte(`{ "`), 1), form)
 	var members map[string]any
 	require.NoError(t, common.Unmarshal(body, &members))
@@ -18535,12 +18576,10 @@ func TestEvalBundleImport(t *testing.T) {
 	release := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range results {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-release
 			results[i], errs[i] = ImportEvalBundle(ctx, body)
-		}()
+		})
 	}
 	close(release)
 	wg.Wait()
@@ -18637,6 +18676,14 @@ func TestEvalBundleImport(t *testing.T) {
 	require.Equal(t, [4]string{"v1", "v2", "v2", "v3"}, [4]string{first.Version, second.Version, evalVersion.Version, target.Version},
 		"the evaluated definition is v2 in the source log and v3 here")
 	refusedImport(altered, "The evaluation bundle's source log proofs do not verify")
+	// No rebuild compares a cross-origin bundle: one without runs, dated in
+	// the future, is still refused.
+	message = refusedImport(mutate(func(b *EvalBundle) {
+		b.Runs, b.UnsentRunIDs = []EvalBundleRun{}, []int64{}
+		b.CreatedAt = now + 10*365*86400
+		resummarize(b)
+	}), "No finished evaluation runs for model {{model}} under method version {{version}}")
+	assert.Equal(t, map[string]any{"model": "model-a", "version": evalVersion.Version}, message.Params)
 	imported, err := ImportEvalBundle(ctx, body)
 	require.NoError(t, err)
 	assert.True(t, imported.Created)

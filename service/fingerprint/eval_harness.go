@@ -116,11 +116,8 @@ func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSecon
 	if deps.E2ELabOrigin == "" {
 		return nil, ErrEvalRunsNeedLab
 	}
-	outOfRange := func(name string, lo, hi int64) error {
-		return common.NewMessage("Evaluation option {{name}} must be between {{min}} and {{max}}", map[string]any{"name": name, "min": lo, "max": hi})
-	}
-	invalid := func(name string) error {
-		return common.NewMessage("Evaluation option {{name}} is not valid", map[string]any{"name": name})
+	outOfRange := func(field string, lo, hi int64) error {
+		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}", map[string]any{"field": field, "min": lo, "max": hi})
 	}
 	switch {
 	case count < 1 || count > evalRunsMaxCount:
@@ -130,9 +127,10 @@ func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSecon
 	case opts.WindowSeconds != 0 && (opts.WindowSeconds < evalRunsMinWindow || opts.WindowSeconds > evalRunsMaxWindow):
 		return nil, outOfRange("window_seconds", evalRunsMinWindow, evalRunsMaxWindow)
 	case len(opts.AuditGroup) > evalAuditGroupMaxBytes || !utf8.ValidString(opts.AuditGroup) || strings.ContainsFunc(opts.AuditGroup, unicode.IsControl):
-		return nil, invalid("audit_group")
+		return nil, common.NewMessage("Invalid parameters")
 	case opts.Fillers != 0:
-		return nil, invalid("fillers")
+		// Fillers stay 0 until pending decision 1.
+		return nil, outOfRange("fillers", 0, 0)
 	}
 	scenario, aspect, err := parseEvalKeyBase(opts.Scenario)
 	if err != nil {
