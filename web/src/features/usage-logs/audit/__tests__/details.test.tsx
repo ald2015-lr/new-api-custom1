@@ -166,7 +166,7 @@ it.each([
   ],
   [
     'fingerprint.log_keys',
-    { action: 'add_log_key', vkey_hash8: '1a2b3c4d' },
+    { action: 'add_log_key', key_id: '1a2b3c4d' },
     '更改透明日志密钥：add_log_key',
   ],
 ])(
@@ -185,6 +185,118 @@ it.each([
       i18n.t
     )
     expect(detail.summary).toBe(summary)
+  }
+)
+
+function fingerprintAuditEntry(
+  action: string,
+  params: Record<string, unknown>
+): AuditLog {
+  return {
+    ...entry,
+    action,
+    route: '/api/fingerprints/admin/audit-accounts',
+    content: '',
+    other: { op: { action, params } },
+  }
+}
+
+it('labels every parameter of the fingerprint audit account and log key actions', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+
+  const account = buildAuditDetails(
+    fingerprintAuditEntry('fingerprint.audit_account.rotate', {
+      account_id: 8,
+      user_id: 43,
+      token_id: 92,
+      group: 'vip',
+    }),
+    i18n.t
+  )
+  const keys = buildAuditDetails(
+    fingerprintAuditEntry('fingerprint.log_keys', {
+      action: 'set_anchor_key',
+      key_id: '9f86d081',
+    }),
+    i18n.t
+  )
+
+  expect(account.fields).toEqual([
+    { label: 'Audit account ID', value: 8 },
+    { label: 'User ID', value: 43 },
+    { label: 'Token ID', value: 92 },
+    { label: 'Group', value: 'vip' },
+  ])
+  expect(keys.fields).toEqual([
+    { label: 'Operation', value: 'set_anchor_key' },
+    { label: 'Public key ID', value: '9f86d081' },
+  ])
+})
+
+it('does not give the fingerprint account and key labels to other actions', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+
+  const detail = buildAuditDetails(
+    {
+      ...entry,
+      other: {
+        op: {
+          action: 'channel.update',
+          params: { id: 42, account_id: 'acct-1', key_id: 'k-1' },
+        },
+      },
+    },
+    i18n.t
+  )
+
+  const labels = detail.fields.map((field) => field.label)
+  expect(labels).not.toContain('Audit account ID')
+  expect(labels).not.toContain('Public key ID')
+})
+
+it.each([
+  ['en', en, 'Audit account ID', 'User ID', 'Public key ID'],
+  ['zh', zh, '审计账号 ID', '用户 ID', '公钥 ID'],
+  ['zh-TW', zhTW, '審計帳號 ID', '用戶 ID', '公鑰 ID'],
+  ['fr', fr, 'ID du compte d’audit', 'ID utilisateur', 'ID de la clé publique'],
+  ['ja', ja, '監査アカウント ID', 'ユーザー ID', '公開鍵 ID'],
+  ['ru', ru, 'ID аккаунта аудита', 'ID пользователя', 'ID открытого ключа'],
+  [
+    'vi',
+    viLocale,
+    'ID tài khoản kiểm định',
+    'ID người dùng',
+    'ID khóa công khai',
+  ],
+] as const)(
+  'labels the fingerprint account and key ids in %s',
+  async (locale, resources, accountLabel, userLabel, keyLabel) => {
+    const i18n = createInstance()
+    await i18n.init({
+      lng: locale,
+      fallbackLng: false,
+      resources: { [locale]: resources },
+    })
+
+    const account = buildAuditDetails(
+      fingerprintAuditEntry('fingerprint.audit_account.create', {
+        account_id: 7,
+        user_id: 42,
+      }),
+      i18n.t
+    )
+    const keys = buildAuditDetails(
+      fingerprintAuditEntry('fingerprint.log_keys', { key_id: '1a2b3c4d' }),
+      i18n.t
+    )
+
+    expect(account.fields).toEqual([
+      { label: accountLabel, value: 7 },
+      { label: userLabel, value: 42 },
+    ])
+    expect(keys.fields).toEqual([{ label: keyLabel, value: '1a2b3c4d' }])
   }
 )
 
