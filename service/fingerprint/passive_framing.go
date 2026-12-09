@@ -588,9 +588,12 @@ type framingSession struct {
 	// reserve admits a call of worst-case cost worst before its row is
 	// claimed; its error stops the measurement.
 	reserve func(worst float64) error
-	// settle follows every call reserve admitted, with the response, the
-	// executor's error and the row's charge, all zero when the call was
-	// not sent.
+	// settle follows every call reserve admitted, once its row records the
+	// outcome, with the response, the executor's error and the row's
+	// charge, all zero when the call was not sent. A call whose row stays
+	// sent (its outcome could not be written) keeps its reservation: the
+	// row is charged its worst case when it is closed
+	// (closeLostFramingRows).
 	settle func(worst float64, resp ProbeResponse, sendErr error, charge RequestCharge)
 	// standalone is set for a framing run: a row is claimed only while the
 	// run is running, the claim touches the run's heartbeat, and a charge
@@ -691,9 +694,9 @@ func (s *framingSession) repeat(row model.FpRunRequest, req ProbeRequest, o *fra
 }
 
 // call makes one call of row: reserve admits it, the row is marked sent,
-// the request is sent, settle gets its outcome, and the outcome, charge and
-// probe result are written in one transaction (for a framing run, one that
-// locks the run row first). err stops the measurement; sendErr is the
+// the request is sent, the outcome, charge and probe result are written in
+// one transaction (for a framing run, one that locks the run row first),
+// and settle gets the outcome. err stops the measurement; sendErr is the
 // executor's error, part of the outcome.
 func (s *framingSession) call(row model.FpRunRequest, req ProbeRequest) (resp ProbeResponse, sendErr, err error) {
 	if err := s.ctx.Err(); err != nil {
@@ -716,7 +719,6 @@ func (s *framingSession) call(row model.FpRunRequest, req ProbeRequest) (resp Pr
 	resp, sendErr = s.exec.Do(reqCtx, req)
 	cancel()
 	charge := ChargeOf(req, resp, sendErr, s.price)
-	s.settle(worst, resp, sendErr, charge)
 	class := ClassifyE2EFailure(resp, sendErr)
 	now := s.now()
 	fields := map[string]any{"status": model.FpRunRequestStatusFailed, "http_status": resp.Status, "failure_class": string(class),
@@ -760,7 +762,13 @@ func (s *framingSession) call(row model.FpRunRequest, req ProbeRequest) (resp Pr
 		return model.AddFpRunUsage(tx, s.runID, model.FpRunUsageDelta{Tokens: charge.InputTokens + charge.OutputTokens,
 			CostUsd: charge.USD, ProbesSent: 1})
 	})
-	return resp, sendErr, err
+	if err != nil {
+		// The row stays sent with the reservation, and closing it charges
+		// its worst case: settling the answer as well would count it twice.
+		return resp, sendErr, err
+	}
+	s.settle(worst, resp, sendErr, charge)
+	return resp, sendErr, nil
 }
 
 // claim marks row sent for attempt. For a framing run it does so only
@@ -899,15 +907,25 @@ func (r *registrationRun) stepFraming() error {
 	probes := framingProbes(t.own.Audit)
 	price := Price{InPerM: t.ref.PriceInputPerM, OutPerM: t.ref.PriceOutputPerM, Basis: PriceBasisReferenceList}
 	now := r.now()
+	_, tokens := r.budget.totals()
+	var lost model.FpRunUsageDelta
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		rows, err := model.ListFpRunRequestsTx(tx, r.run.Id)
 		if err != nil {
 			return err
 		}
 		// The rows of an earlier attempt were charged in the registration's
-		// budget, which a resumed run starts from its recorded ceiling.
-		if _, err := closeLostFramingRows(tx, r.run.Id, rows, t.ref, t.own, price, now); err != nil {
+		// budget, which a resumed run starts from its recorded ceiling. A
+		// row that attempt left sent is closed at its worst case: the
+		// reservation it kept holds that USD already, but no tokens, so
+		// its tokens are added to the run's here.
+		if lost, err = closeLostFramingRows(tx, r.run.Id, rows, t.ref, t.own, price, now); err != nil {
 			return err
+		}
+		if lost.Tokens > 0 {
+			if err := model.UpdateFpRunTx(tx, r.run.Id, map[string]any{"tokens_used": tokens + lost.Tokens}); err != nil {
+				return err
+			}
 		}
 		next := 1
 		for _, row := range rows {
@@ -918,6 +936,9 @@ func (r *registrationRun) stepFraming() error {
 	if err != nil {
 		return err
 	}
+	r.budget.mu.Lock()
+	r.budget.tokens += lost.Tokens
+	r.budget.mu.Unlock()
 	s := &framingSession{ctx: r.ctx, runID: r.run.Id, ref: t.ref, profile: t.own, exec: t.exec, price: price,
 		timeout: time.Duration(r.progress.Settings.RequestTimeoutSeconds) * time.Second, now: r.now,
 		reserve: func(worst float64) error { return r.budget.reserve(r.ctx, worst) },

@@ -173,7 +173,7 @@ func planRegistration(ref *model.FpReference, discs []*model.FpReference, opts R
 
 // resolveRegistrationOptions fills in the defaults of opts for reference
 // ref and checks them against the method. No layers means every layer,
-// framing only when ref is an OpenAI reference.
+// framing only when ref is an OpenAI reference on the chat protocol.
 func resolveRegistrationOptions(opts RegistrationOptions, def MethodDefinition, ref *model.FpReference) (RegistrationOptions, error) {
 	if err := def.checkBatchSizes(); err != nil {
 		return RegistrationOptions{}, err
@@ -190,8 +190,18 @@ func resolveRegistrationOptions(opts RegistrationOptions, def MethodDefinition, 
 			return out, common.NewMessage("Registration layer {{layer}} is unknown", map[string]any{"layer": layer})
 		}
 	}
+	// The framing measures chat traffic, so it is on by default only for an
+	// OpenAI reference registered on the chat protocol: a model registered
+	// on Responses may answer chat requests with 404, which would fail the
+	// run at its last measuring step on every resume. Choosing the layer
+	// still adds it.
+	framingByDefault := false
+	if ref != nil && ref.Vendor == VendorOpenAI {
+		p, err := ReferenceProtocol(ref)
+		framingByDefault = err == nil && p == ProtocolOpenAIChat
+	}
 	for _, layer := range registrationLayers {
-		byDefault := len(opts.Layers) == 0 && (layer != LayerFraming || ref != nil && ref.Vendor == VendorOpenAI)
+		byDefault := len(opts.Layers) == 0 && (layer != LayerFraming || framingByDefault)
 		if byDefault || slices.Contains(opts.Layers, layer) {
 			out.Layers = append(out.Layers, layer)
 		}

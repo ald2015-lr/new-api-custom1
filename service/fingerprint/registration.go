@@ -100,10 +100,10 @@ const (
 )
 
 // RegistrationOptions choose what a registration builds. Zero values take
-// the defaults: every layer (framing only for an OpenAI reference), the KBF
-// domains enabled by default, the method's KBF target and FC questions per
-// batch, and the registration_max_usd setting. A plan carries them
-// resolved.
+// the defaults: every layer (framing only for an OpenAI reference on the
+// chat protocol), the KBF domains enabled by default, the method's KBF
+// target and FC questions per batch, and the registration_max_usd setting.
+// A plan carries them resolved.
 type RegistrationOptions struct {
 	// Layers is a subset of l1, kbf, fc, l3, l0 and framing (the measured
 	// chat token framing, dp §7.3, available for OpenAI references only).

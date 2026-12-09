@@ -5070,6 +5070,9 @@ func TestRegistrationFramingLayer(t *testing.T) {
 	other := &model.FpReference{ModelKey: "model-c", SourceType: SourceTypeOfficial, Vendor: VendorAnthropic, Role: model.FpReferenceRoleReference,
 		ParamsProfile: testJSON(t, DefaultReferenceProfile(VendorAnthropic, SourceTypeOfficial, false)), PriceInputPerM: 3, PriceOutputPerM: 15, Enabled: true}
 	require.NoError(t, model.SaveFpReference(other))
+	// A model registered on Responses may not serve chat at all.
+	responses := *f.target
+	responses.Protocol = string(ProtocolOpenAIResponses)
 	probes := framingProbes(profile.Audit)
 	require.Len(t, probes, 11)
 
@@ -5084,6 +5087,8 @@ func TestRegistrationFramingLayer(t *testing.T) {
 		{"an OpenAI reference by default", f.target, nil, append(slices.Clone(all), LayerFraming), ""},
 		{"an OpenAI reference with the layer chosen", f.target, []string{LayerFraming, LayerL1}, []string{LayerL1, LayerFraming}, ""},
 		{"an OpenAI reference without it", f.target, []string{LayerL1}, []string{LayerL1}, ""},
+		{"an OpenAI reference on Responses by default", &responses, nil, all, ""},
+		{"an OpenAI reference on Responses with the layer chosen", &responses, []string{LayerL1, LayerFraming}, []string{LayerL1, LayerFraming}, ""},
 		{"another vendor by default", other, nil, all, ""},
 		{"another vendor with the layer chosen", other, []string{LayerL1, LayerFraming}, nil,
 			"Token framing measurements are only available for OpenAI references"},
@@ -5186,57 +5191,91 @@ func TestRegistrationFramingLayer(t *testing.T) {
 	require.Len(t, framings, 1)
 	assert.Equal(t, stored.Id, framings[0].Id)
 
-	// Framing alone, and the first framing call panics on the run's own
-	// goroutine: the run fails with the internal-error message, and the
-	// server log names only the panic value's type. The cut call stays
+	// Framing alone, and the first framing call is cut: it panics on the
+	// run's own goroutine, or it is answered but the answer cannot be
+	// written. The run fails; on a panic with the internal-error message,
+	// the server log naming only the panic value's type. The cut call stays
 	// sent; the resumed run closes it as failed at its worst case, which
-	// the failed run's spending already held, so the run's spending is what
-	// its rows record.
-	logs := captureServerLog(t)
-	opts.Layers = []string{LayerFraming}
-	_, cut := f.startRun(t, opts)
-	target.panicOn = framingText
-	require.ErrorAs(t, RunRegistration(context.Background(), cut.Id, nil), &message)
-	assert.Equal(t, "The registration stopped because of an internal error", message.Key)
-	assert.Contains(t, logs.String(), fmt.Sprintf("fingerprint registration run %d panicked: string\n", cut.Id))
-	assert.NotContains(t, logs.String(), "fake upstream parser failure")
-	failed, err := model.GetFpRun(cut.Id)
-	require.NoError(t, err)
-	assert.Equal(t, model.FpRunStatusFailed, failed.Status)
-	rows, err = model.ListFpRunRequests(cut.Id)
-	require.NoError(t, err)
-	require.Len(t, rows, 2*len(probes))
-	assert.Equal(t, model.FpRunRequestStatusSent, rows[0].Status)
-	assert.Positive(t, failed.CostEstimate, "the failed run holds the cut call's worst case")
-
-	target.panicOn = ""
-	require.NoError(t, RunRegistration(context.Background(), cut.Id, nil))
-	done, err = model.GetFpRun(cut.Id)
-	require.NoError(t, err)
-	assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
-	rows, err = model.ListFpRunRequests(cut.Id)
-	require.NoError(t, err)
-	require.Len(t, rows, 4*len(probes))
-	lost := rows[0]
-	assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true}, [3]any{lost.Status, lost.FailureClass, lost.Estimated})
-	assert.InDelta(t, failed.CostEstimate, lost.CostUsd, 1e-12, "the cut call's row records its worst case")
-	var rowsCost float64
-	for i, row := range rows {
-		want := model.FpRunRequestStatusAnswered
-		switch {
-		case i == 0:
-			want = model.FpRunRequestStatusFailed
-		case i < 2*len(probes):
-			want = model.FpRunRequestStatusSkipped
+	// the failed run's spending already held, so the run's spending and
+	// tokens are what its rows record.
+	forced := errors.New("fake database failure")
+	var failAnswer atomic.Bool
+	const failAnswerCallback = "test:fail_framing_answer"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(failAnswerCallback, func(tx *gorm.DB) {
+		fields, ok := tx.Statement.Dest.(map[string]any)
+		if ok && tx.Statement.Table == "fp_run_requests" && fields["status"] == model.FpRunRequestStatusAnswered &&
+			failAnswer.CompareAndSwap(true, false) {
+			tx.AddError(forced)
 		}
-		assert.Equal(t, want, row.Status, row.Seq)
-		rowsCost += row.CostUsd
+	}))
+	t.Cleanup(func() { assert.NoError(t, model.DB.Callback().Update().Remove(failAnswerCallback)) })
+	opts.Layers = []string{LayerFraming}
+	for _, tc := range []struct {
+		name   string
+		panics bool
+	}{
+		{"a panic", true},
+		{"an answer that cannot be written", false},
+	} {
+		logs := captureServerLog(t)
+		_, cut := f.startRun(t, opts)
+		if tc.panics {
+			target.panicOn = framingText
+		} else {
+			failAnswer.Store(true)
+		}
+		err := RunRegistration(context.Background(), cut.Id, nil)
+		target.panicOn = ""
+		if tc.panics {
+			require.ErrorAs(t, err, &message, tc.name)
+			assert.Equal(t, "The registration stopped because of an internal error", message.Key, tc.name)
+			assert.Contains(t, logs.String(), fmt.Sprintf("fingerprint registration run %d panicked: string\n", cut.Id), tc.name)
+			assert.NotContains(t, logs.String(), "fake upstream parser failure", tc.name)
+		} else {
+			require.ErrorIs(t, err, forced, tc.name)
+		}
+		failed, err := model.GetFpRun(cut.Id)
+		require.NoError(t, err)
+		assert.Equal(t, model.FpRunStatusFailed, failed.Status, tc.name)
+		rows, err = model.ListFpRunRequests(cut.Id)
+		require.NoError(t, err)
+		require.Len(t, rows, 2*len(probes), tc.name)
+		assert.Equal(t, model.FpRunRequestStatusSent, rows[0].Status, tc.name)
+		assert.Positive(t, failed.CostEstimate, "the failed run holds the cut call's worst case: "+tc.name)
+
+		require.NoError(t, RunRegistration(context.Background(), cut.Id, nil), tc.name)
+		done, err = model.GetFpRun(cut.Id)
+		require.NoError(t, err)
+		assert.Equal(t, model.FpRunStatusSucceeded, done.Status, tc.name)
+		rows, err = model.ListFpRunRequests(cut.Id)
+		require.NoError(t, err)
+		require.Len(t, rows, 4*len(probes), tc.name)
+		lost := rows[0]
+		assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true},
+			[3]any{lost.Status, lost.FailureClass, lost.Estimated}, tc.name)
+		assert.InDelta(t, failed.CostEstimate, lost.CostUsd, 1e-12, "the cut call's row records its worst case: "+tc.name)
+		assert.Positive(t, lost.InputTokens+lost.OutputTokens, tc.name)
+		var rowsCost float64
+		var rowsTokens int64
+		for i, row := range rows {
+			want := model.FpRunRequestStatusAnswered
+			switch {
+			case i == 0:
+				want = model.FpRunRequestStatusFailed
+			case i < 2*len(probes):
+				want = model.FpRunRequestStatusSkipped
+			}
+			assert.Equal(t, want, row.Status, "%s: row %d", tc.name, row.Seq)
+			rowsCost += row.CostUsd
+			rowsTokens += row.InputTokens + row.OutputTokens
+		}
+		assert.InDelta(t, rowsCost, done.CostEstimate, 1e-12, "the cut call is charged once: "+tc.name)
+		assert.Equal(t, rowsTokens, done.TokensUsed, "the cut call's tokens are counted once: "+tc.name)
+		stored, err = model.GetActiveFpTokenFraming(f.target.Id)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, cut.Id, stored.RunId, tc.name)
 	}
-	assert.InDelta(t, rowsCost, done.CostEstimate, 1e-12, "the cut call is charged once")
-	stored, err = model.GetActiveFpTokenFraming(f.target.Id)
-	require.NoError(t, err)
-	require.NotNil(t, stored)
-	assert.Equal(t, cut.Id, stored.RunId)
 }
 
 // scriptedSource answers request n (from 0) with HTTP status(n, effort),
