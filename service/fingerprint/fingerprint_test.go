@@ -13796,8 +13796,8 @@ func TestModelStatePipeline(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, out.Started)
 		// A run root cancelled with a slot in flight that no tick finalized,
-		// and a drift run cancelled while it ran, which only the drift
-		// part's finalize settles.
+		// and a drift run cancelled while it ran whose method and baseline
+		// cannot be read: it is finalized INCONCLUSIVE without a judgement.
 		cancelled := rt.newRun(t, model.FpRunKindE2E, now)
 		out, err = StartAuditRun(rt.ctx, cancelled.Id, now)
 		require.NoError(t, err)
@@ -13831,7 +13831,7 @@ func TestModelStatePipeline(t *testing.T) {
 
 		summary, err := RunMaintenance(rt.ctx, now)
 		require.NoError(t, err)
-		assert.Equal(t, [6]int{1, 1, 2, 1, 2, 0}, [6]int{summary.RunsInterrupted, summary.CancelledFinalized, summary.RunsMissed,
+		assert.Equal(t, [6]int{1, 2, 2, 1, 2, 0}, [6]int{summary.RunsInterrupted, summary.CancelledFinalized, summary.RunsMissed,
 			summary.RunsReplayed, summary.ChannelDiagnoses, summary.Errors})
 		run := rt.run(t, orphan.Id)
 		assert.Equal(t, [3]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopInterrupted}, [3]any{run.Status, run.Result, run.DecisionReason})
@@ -13840,7 +13840,7 @@ func TestModelStatePipeline(t *testing.T) {
 
 		// The cancelled run is judged and settled by its finalize, with the
 		// worst-case charge of its lost slot in the ledger; the drift run
-		// is left unsettled for its own finalize.
+		// is settled with it, and sent nothing to log.
 		stopped := rt.run(t, cancelled.Id)
 		assert.Equal(t, [3]any{model.FpRunStatusCancelled, judge.ResultInconclusive, AuditStopCancelled},
 			[3]any{stopped.Status, stopped.Result, stopped.DecisionReason})
@@ -13861,7 +13861,9 @@ func TestModelStatePipeline(t *testing.T) {
 		}
 		require.NotNil(t, e2ePool)
 		assert.Equal(t, [2]int64{run.TokensUsed + stopped.TokensUsed, 0}, [2]int64{e2ePool.SpentTokens, e2ePool.ReservedTokens})
-		assert.Zero(t, rt.run(t, drift.Id).SettledAt)
+		cancelledDrift := rt.run(t, drift.Id)
+		assert.Equal(t, [5]any{model.FpRunStatusCancelled, judge.ResultInconclusive, AuditStopCancelled, now, model.FpLogIndexNone},
+			[5]any{cancelledDrift.Status, cancelledDrift.Result, cancelledDrift.DecisionReason, cancelledDrift.SettledAt, cancelledDrift.LogIndex})
 		replayed := rt.run(t, unmonitored.Id)
 		assert.Equal(t, [2]any{now, model.FpBHStateProvisionalDismissed}, [2]any{replayed.MonitoredAt, replayed.BhState})
 		st := modelStatusOf(t, "model-a")
@@ -13871,7 +13873,7 @@ func TestModelStatePipeline(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, [5]int{0, 0, 0, 0, 0}, [5]int{summary.RunsInterrupted, summary.CancelledFinalized, summary.RunsMissed,
 			summary.RunsReplayed, summary.RunsSettled}, "nothing is left")
-		assert.Zero(t, rt.run(t, drift.Id).SettledAt)
+		assert.Equal(t, now, rt.run(t, drift.Id).SettledAt, "settled once")
 		assert.Equal(t, []int64{now, now + 60}, daily)
 
 		// A lab instance queues no daily channel diagnosis.
@@ -13891,5 +13893,647 @@ func TestModelStatePipeline(t *testing.T) {
 		require.NoError(t, model.UpdateFpAuditTarget(rt.target.Id, map[string]any{"enabled": false}))
 		rt.log.now.Store(now + 3600)
 		assert.Equal(t, [2]any{false, 10 * time.Minute}, [2]any{AuditTaskEnabled(e2eTask), AuditTaskInterval(e2eTask)})
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Channel diagnosis and drift checks (dr §12, §13)
+// ---------------------------------------------------------------------------
+
+// channelDiagTest is an audit run fixture whose model has channels to
+// diagnose: Deps.ChannelCandidates lists candidates (and records what it was
+// asked for), each channel answers as a fake site of its own, and an e2e
+// REJECT on the first KBF and FC batches and the LINEUP batch is the
+// finding to diagnose.
+type channelDiagTest struct {
+	*auditRunTest
+	candidates []ChannelCandidate
+	sites      map[int]*fakeAuditSite
+	trigger    *model.FpRun
+	mu         sync.Mutex
+	listed     []string
+}
+
+func newChannelDiagTest(t *testing.T, candidates ...ChannelCandidate) *channelDiagTest {
+	t.Helper()
+	ct := &channelDiagTest{auditRunTest: newAuditRunTest(t), candidates: candidates, sites: map[int]*fakeAuditSite{}}
+	for _, c := range candidates {
+		ct.sites[c.ID] = &fakeAuditSite{}
+	}
+	deps := *configuredDeps.Load()
+	deps.ChannelCandidates = func(group, publicModel string) ([]ChannelCandidate, error) {
+		ct.mu.Lock()
+		defer ct.mu.Unlock()
+		ct.listed = append(ct.listed, group+"/"+publicModel)
+		return ct.candidates, nil
+	}
+	deps.NewChannelExecutor = func(id int) (ProbeExecutor, error) {
+		if site, ok := ct.sites[id]; ok {
+			return site, nil
+		}
+		return nil, fmt.Errorf("no channel %d", id)
+	}
+	Configure(deps)
+	ct.trigger = insertFinishedRun(t, ct.auditStartFixture, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultReject, p: 1e-6,
+		layers: 2, batches: []string{ct.kbf[0], ct.fc[0], ct.lineup}})
+	return ct
+}
+
+// diagnose asks for the diagnosis of the trigger run's channels.
+func (ct *channelDiagTest) diagnose(trigger string, channels ...int) ([]int64, error) {
+	return EnqueueChannelDiagnosis(ChannelDiagRequest{ModelKey: "model-a", Trigger: trigger, TriggerRunID: ct.trigger.Id, ChannelIDs: channels})
+}
+
+// channelRuns are the channel runs, by id.
+func channelRuns(t *testing.T) []model.FpRun {
+	t.Helper()
+	var runs []model.FpRun
+	require.NoError(t, model.DB.Where("kind = ?", model.FpRunKindChannel).Order("id").Find(&runs).Error)
+	return runs
+}
+
+// runChannels are the channels of runs, in order.
+func runChannels(runs []model.FpRun) []int {
+	ids := make([]int, len(runs))
+	for i, r := range runs {
+		ids[i] = r.ChannelId
+	}
+	return ids
+}
+
+// batchUses are the uses of every batch, by batch id.
+func batchUses(t *testing.T) map[string]int {
+	t.Helper()
+	var batches []model.FpProbeBatch
+	require.NoError(t, model.DB.Find(&batches).Error)
+	uses := map[string]int{}
+	for _, b := range batches {
+		uses[b.BatchId] = b.Uses
+	}
+	return uses
+}
+
+// setBatchStatus moves a batch to status.
+func setBatchStatus(t *testing.T, batchID, status string) {
+	t.Helper()
+	require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("batch_id = ?", batchID).Update("status", status).Error)
+}
+
+// TestChannelDiagnosis checks the channel diagnosis (dr §12, §21 item 12)
+// on the configured database: the candidates by priority and weight, the
+// caps per finding (0 turns it off), two concurrent requests that queue
+// each channel once, the trigger run's KBF and FC batches without a use, a
+// revealed batch's layer skipped, a finalize that fails closed while the
+// channel label cannot be made, runs judged and logged with the anonymous
+// label and no effect on the model's state, BH or e-value, the incident
+// action entry with the label and the audit entry's index (never the
+// channel id), the channel_reject notice and the admin view, and the daily
+// round robin once per UTC day.
+func TestChannelDiagnosis(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("queue: order, caps and concurrent requests", func(t *testing.T) {
+		ct := newChannelDiagTest(t, ChannelCandidate{ID: 11, Priority: 0, Weight: 9}, ChannelCandidate{ID: 14, Priority: 5, Weight: 4},
+			ChannelCandidate{ID: 12, Priority: 5, Weight: 1}, ChannelCandidate{ID: 13, Priority: 5, Weight: 4}, ChannelCandidate{ID: 12, Priority: 5, Weight: 1})
+		ordered := orderChannelCandidates(ct.candidates)
+		assert.Equal(t, []int{13, 14, 12, 11}, slices.Collect(func(yield func(int) bool) {
+			for _, c := range ordered {
+				if !yield(c.ID) {
+					return
+				}
+			}
+		}), "by priority and weight (descending), then id, each once")
+		now := ct.log.now.Load()
+
+		// 0 channels turns the diagnosis off: nothing is queued, the
+		// pipeline's seam stays silent and a manual request is refused.
+		setFingerprintOptions(t, map[string]string{"channel_diag_max_channels": "0"})
+		ids, err := ct.diagnose(model.FpTriggerReject)
+		require.NoError(t, err)
+		assert.Empty(t, ids)
+		require.NoError(t, queueChannelDiagnosis("model-a", model.FpTriggerReject, ct.trigger.Id))
+		_, err = ct.diagnose(model.FpTriggerManual)
+		require.EqualError(t, err, "No channel can be diagnosed for model model-a")
+		assert.Empty(t, channelRuns(t))
+
+		// Two requests for one finding at once: the status row lock
+		// serializes them, and the cap holds for the finding.
+		setFingerprintOptions(t, map[string]string{"channel_diag_max_channels": "2"})
+		queued := make([][]int64, 2)
+		var wg sync.WaitGroup
+		for i := range queued {
+			wg.Go(func() {
+				ids, err := ct.diagnose(model.FpTriggerReject)
+				assert.NoError(t, err)
+				queued[i] = ids
+			})
+		}
+		wg.Wait()
+		runs := channelRuns(t)
+		require.Len(t, runs, 2)
+		assert.ElementsMatch(t, []int64{runs[0].Id, runs[1].Id}, slices.Concat(queued...), "two runs, from one of the requests")
+		assert.ElementsMatch(t, []int{13, 14}, runChannels(runs), "the first two candidates, each once")
+		assert.Equal(t, []string{auditDefaultGroup + "/public-a", auditDefaultGroup + "/public-a"}, ct.listed,
+			"the candidates of the audit target's group and public name")
+		for _, r := range runs {
+			var batchIDs []string
+			require.NoError(t, common.UnmarshalJsonStr(string(r.BatchIds), &batchIDs))
+			assert.Equal(t, []string{ct.kbf[0], ct.fc[0]}, batchIDs, "the trigger run's KBF and FC batches")
+			assert.Equal(t, [8]any{model.FpPathChannel, model.FpRunStatusPending, model.FpTriggerReject, "fp_runs:" + strconv.FormatInt(ct.trigger.Id, 10),
+				model.FpBudgetLineChannelDiag, ct.target.Id, now, model.FpLogIndexNone},
+				[8]any{r.Path, r.Status, r.TriggerKind, r.TriggerRef, r.BudgetLine, r.AuditTargetId, r.CreatedAt, r.LogIndex})
+			assert.True(t, r.ScheduledAt >= now && r.ScheduledAt <= now+channelDiagDelaySeconds, "starts within 10 minutes: %d", r.ScheduledAt-now)
+		}
+
+		// The finding's channels are diagnosed: another request queues none,
+		// a manual one for the third channel is refused at the cap and
+		// queued above it, and a channel that is not a candidate is refused.
+		ids, err = ct.diagnose(model.FpTriggerPending)
+		require.NoError(t, err)
+		assert.Empty(t, ids)
+		_, err = ct.diagnose(model.FpTriggerManual, 12)
+		require.EqualError(t, err, "No channel can be diagnosed for model model-a")
+		_, err = ct.diagnose(model.FpTriggerManual, 99)
+		require.EqualError(t, err, "Invalid parameters")
+		setFingerprintOptions(t, map[string]string{"channel_diag_max_channels": "3"})
+		ids, err = ct.diagnose(model.FpTriggerManual, 12, 13)
+		require.NoError(t, err)
+		require.Len(t, ids, 1, "channel 13 is running")
+		assert.Equal(t, 12, getFpRun(t, ids[0]).ChannelId)
+
+		// Invalid requests and a lab instance are refused.
+		_, err = EnqueueChannelDiagnosis(ChannelDiagRequest{ModelKey: "model-a", Trigger: "weekly"})
+		require.Error(t, err)
+		lab := *configuredDeps.Load()
+		lab.E2ELabOrigin = "http://lab.example.test"
+		Configure(lab)
+		_, err = ct.diagnose(model.FpTriggerManual)
+		require.ErrorIs(t, err, ErrChannelDiagOnLabInstance)
+		require.NoError(t, queueChannelDiagnosis("model-a", model.FpTriggerReject, ct.trigger.Id), "silent on a lab instance")
+		assert.Len(t, channelRuns(t), 3)
+	})
+
+	t.Run("runs: judged and logged with the label, no state effect", func(t *testing.T) {
+		ct := newChannelDiagTest(t, ChannelCandidate{ID: 21, Priority: 1}, ChannelCandidate{ID: 22})
+		ct.sites[22].substitute = true
+		setFingerprintOptions(t, map[string]string{"channel_diag_max_channels": "2"})
+		var piped []int64
+		ct.pipeline(t, &piped)
+		incident := &model.FpIncident{ModelKey: "model-a", OpenedAt: ct.log.now.Load(), LogIndexes: "[]"}
+		require.NoError(t, model.CreateFpIncidentTx(model.DB, incident))
+		ids, err := ct.diagnose(model.FpTriggerReject)
+		require.NoError(t, err)
+		require.Len(t, ids, 2)
+		status, uses := modelStatusOf(t, "model-a"), batchUses(t)
+		_, stateIndexes := stateChangeEntries(t, "model-a")
+
+		ct.log.now.Add(channelDiagDelaySeconds)
+		total := ct.runToEnd(t, model.FpRunKindChannel, ids[0])
+		total2 := ct.runToEnd(t, model.FpRunKindChannel, ids[1])
+		assert.Equal(t, 2, total.RunsStarted+total2.RunsStarted)
+		assert.Zero(t, total.Errors+total2.Errors)
+		assert.Empty(t, piped, "a channel run never enters the post-audit pipeline")
+
+		labels := map[int]string{}
+		for _, id := range []int{21, 22} {
+			label, err := ChannelLabel(model.DB, id)
+			require.NoError(t, err)
+			labels[id] = label
+		}
+		results := map[int]string{}
+		for _, id := range ids {
+			run := ct.run(t, id)
+			results[run.ChannelId] = run.Result
+			requireSettled(t, run)
+			assert.Equal(t, [4]any{model.FpRunStatusSucceeded, model.FpBHStateNone, 0.0, ct.baseline.Id},
+				[4]any{run.Status, run.BhState, run.EValue, run.BaselineId}, "no BH and no e-value")
+			assert.Zero(t, run.MonitoredAt)
+			assert.Positive(t, run.TokensUsed)
+			var batchIDs []string
+			require.NoError(t, common.UnmarshalJsonStr(string(run.BatchIds), &batchIDs))
+			assert.Equal(t, []string{ct.kbf[0], ct.fc[0]}, batchIDs)
+			entries := auditEntries(t, id)
+			require.Len(t, entries, 1)
+			body := entries[0]
+			assert.Equal(t, [5]any{model.FpRunKindChannel, model.FpPathChannel, labels[run.ChannelId], run.Result, run.LogIndex >= 0},
+				[5]any{body.Kind, body.Path, body.ChannelLabel, body.Result, true})
+			require.Len(t, body.Batches, 2)
+			rows, err := model.ListFpProbeResults(id, "", "")
+			require.NoError(t, err)
+			require.NotEmpty(t, rows)
+			for _, r := range rows {
+				assert.Equal(t, sourceChannel, r.Source)
+			}
+		}
+		assert.Equal(t, map[int]string{21: judge.ResultPass, 22: judge.ResultReject}, results)
+		assert.Equal(t, uses, batchUses(t), "no batch use: the items were already exposed")
+		assert.Equal(t, status, modelStatusOf(t, "model-a"), "the model's state is untouched")
+		_, after := stateChangeEntries(t, "model-a")
+		assert.Equal(t, stateIndexes, after, "no state_change entry")
+		assert.Empty(t, pendingConfirms(t, "model-a"))
+
+		// The REJECT is an action of the open incident, by label.
+		reject := ct.run(t, ids[slices.IndexFunc(ids, func(id int64) bool { return ct.run(t, id).ChannelId == 22 })])
+		bodies, _ := incidentEntries(t, incident.Id)
+		require.Len(t, bodies, 1)
+		assert.Equal(t, IncidentBody{IncidentID: incident.Id, Model: "model-a", Event: IncidentEventAction, At: bodies[0].At,
+			Action: IncidentActionChannelDiagnosis, ChannelLabel: labels[22], AuditLogIndex: reject.LogIndex, Result: judge.ResultReject}, bodies[0])
+		for _, e := range requireLogConsistent(t) {
+			assert.NotContains(t, string(e.CanonicalJSON), "channel_id", "entry %d", e.LogIndex)
+		}
+		stored, err := model.GetFpIncident(incident.Id)
+		require.NoError(t, err)
+		assert.Contains(t, string(stored.Actions), labels[22])
+		assert.NotContains(t, string(stored.Actions), "channel_id")
+		assert.Contains(t, noticeDetail(t, NoticeChannelReject, "channel:22:model-a"), fmt.Sprintf(`"Run":%d`, reject.Id))
+		assert.Empty(t, noticeDetail(t, NoticeChannelReject, "channel:21:model-a"))
+
+		// The admin view lists the latest run of each channel.
+		view, err := ListChannelDiagnoses(ct.target.Id)
+		require.NoError(t, err)
+		require.Len(t, view, 2)
+		assert.Equal(t, [4]any{21, judge.ResultPass, 22, judge.ResultReject}, [4]any{view[0].ChannelID, view[0].Result, view[1].ChannelID, view[1].Result})
+		require.NotNil(t, view[1].KBFP)
+		assert.Equal(t, model.FpTriggerReject, view[1].Trigger)
+		_, err = ListChannelDiagnoses(ct.target.Id + 100)
+		require.EqualError(t, err, fmt.Sprintf("Audit target %d was not found", ct.target.Id+100))
+	})
+
+	t.Run("revealed batch and a label that cannot be made", func(t *testing.T) {
+		ct := newChannelDiagTest(t, ChannelCandidate{ID: 31}, ChannelCandidate{ID: 32})
+		ids, err := ct.diagnose(model.FpTriggerManual, 31)
+		require.NoError(t, err)
+		require.Len(t, ids, 1)
+		setBatchStatus(t, ct.fc[0], model.FpBatchStatusRevealed)
+		now := ct.log.now.Add(channelDiagDelaySeconds)
+		out, err := StartChannelRun(ctx, ids[0], now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		assert.Equal(t, map[string]string{LayerFC: AuditSkipBatchRevealed}, out.Skipped)
+		run := ct.run(t, ids[0])
+		assert.Equal(t, map[string]string{LayerFC: AuditSkipBatchRevealed}, ct.record(t, run).Skipped)
+		rows, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		layers := map[string]int{}
+		for _, r := range rows {
+			layers[r.Layer]++
+		}
+		assert.Equal(t, map[string]int{LayerL1: 6, LayerKBF: 3}, layers, "one L1 round and the KBF batch once, no FC")
+
+		// The finalize fails closed while the label key does not match its
+		// commitment, and logs the run once it does.
+		state, err := model.GetFpLogState(model.DB)
+		require.NoError(t, err)
+		setCommitment := func(value string) {
+			require.NoError(t, model.DB.Model(&model.FpLogState{}).Where("id = ?", model.FpLogStateID).Update("label_key_commitment", value).Error)
+		}
+		setCommitment(strings.Repeat("0", 64))
+		failed := false
+		for range 40 {
+			if s := ct.tick(t, model.FpRunKindChannel); s.Errors > 0 {
+				failed = true
+				break
+			}
+		}
+		require.True(t, failed, "the finalize failed")
+		run = ct.run(t, ids[0])
+		assert.Equal(t, [2]any{model.FpRunStatusRunning, model.FpLogIndexNone}, [2]any{run.Status, run.LogIndex})
+		assert.Empty(t, auditEntries(t, run.Id))
+		setCommitment(state.LabelKeyCommitment)
+		ct.runToEnd(t, model.FpRunKindChannel, run.Id)
+		run = ct.run(t, ids[0])
+		label, err := ChannelLabel(model.DB, 31)
+		require.NoError(t, err)
+		entries := auditEntries(t, run.Id)
+		require.Len(t, entries, 1)
+		assert.Equal(t, label, entries[0].ChannelLabel)
+		assert.Equal(t, [2]any{model.FpRunStatusSucceeded, LayerKBF}, [2]any{run.Status, entries[0].Layers[0].Layer})
+
+		// With both batches revealed nothing is left to compare.
+		setBatchStatus(t, ct.kbf[0], model.FpBatchStatusRevealed)
+		ids, err = ct.diagnose(model.FpTriggerManual, 32)
+		require.NoError(t, err, "the queue does not check the batches of a request")
+		out, err = StartChannelRun(ctx, ids[0], ct.log.now.Load())
+		require.NoError(t, err)
+		assert.True(t, out.Cancelled)
+		assert.Equal(t, AuditGateNoFreshBatches, ct.run(t, ids[0]).DecisionReason)
+	})
+
+	t.Run("daily round robin", func(t *testing.T) {
+		ct := newChannelDiagTest(t, ChannelCandidate{ID: 41}, ChannelCandidate{ID: 42}, ChannelCandidate{ID: 43})
+		// The latest run passed, so the maintenance's state refresh queues
+		// no diagnosis of a finding.
+		require.NoError(t, model.UpdateFpRun(ct.trigger.Id, map[string]any{"result": judge.ResultPass}))
+		setFingerprintOptions(t, map[string]string{"channel_diag_daily_per_model": "2"})
+		summary, err := RunMaintenance(ctx, ct.log.now.Load())
+		require.NoError(t, err)
+		assert.Equal(t, 2, summary.ChannelDiagnoses)
+		day1 := channelRuns(t)
+		assert.Equal(t, []int{41, 42}, runChannels(day1))
+		for _, r := range day1 {
+			assert.Equal(t, [2]string{model.FpTriggerDaily, "fp_runs:" + strconv.FormatInt(ct.trigger.Id, 10)}, [2]string{r.TriggerKind, r.TriggerRef},
+				"the model's latest decided e2e run")
+		}
+		summary, err = RunMaintenance(ctx, ct.log.now.Add(3600))
+		require.NoError(t, err)
+		assert.Zero(t, summary.ChannelDiagnoses, "once per UTC day")
+		n, err := DailyChannelDiagnosis(ctx, ct.log.now.Load())
+		require.NoError(t, err)
+		assert.Zero(t, n)
+
+		// The second maintenance run cancelled the runs that missed their
+		// window. The next day the channel never diagnosed comes first,
+		// then the one diagnosed longest ago, on the new latest run.
+		for _, r := range day1 {
+			assert.Equal(t, model.FpRunStatusCancelled, getFpRun(t, r.Id).Status)
+		}
+		ct.log.now.Store(BudgetDayStart(ct.log.now.Load()) + budgetDaySeconds + 3600)
+		latest := insertFinishedRun(t, ct.auditStartFixture, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2,
+			batches: []string{ct.kbf[1], ct.fc[1]}})
+		n, err = DailyChannelDiagnosis(ctx, ct.log.now.Load())
+		require.NoError(t, err)
+		assert.Equal(t, 2, n)
+		day2 := channelRuns(t)[2:]
+		assert.Equal(t, []int{43, 41}, runChannels(day2))
+		assert.Equal(t, "fp_runs:"+strconv.FormatInt(latest.Id, 10), day2[0].TriggerRef)
+
+		// A day whose latest run used a batch that is no longer active or
+		// retired is skipped, as is every day with daily diagnoses off.
+		setBatchStatus(t, ct.kbf[1], model.FpBatchStatusRevealed)
+		ct.log.now.Add(budgetDaySeconds)
+		n, err = DailyChannelDiagnosis(ctx, ct.log.now.Load())
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		setBatchStatus(t, ct.kbf[1], model.FpBatchStatusActive)
+		setFingerprintOptions(t, map[string]string{"channel_diag_daily_per_model": "0"})
+		n, err = DailyChannelDiagnosis(ctx, ct.log.now.Load())
+		require.NoError(t, err)
+		assert.Zero(t, n)
+	})
+}
+
+// fakeDriftReference is a baseline's reference as a drift check sees it:
+// it answers the probes as its fake site does (honestly, or as another
+// model) and counts the L1 strings on its free counting endpoint as the
+// baseline's vector, or other counts with l1Changed.
+type fakeDriftReference struct {
+	site      *fakeAuditSite
+	l1Changed bool
+	fail      bool
+	counts    atomic.Int64
+}
+
+func (r *fakeDriftReference) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	return r.site.Do(ctx, req)
+}
+
+func (r *fakeDriftReference) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
+	r.counts.Add(1)
+	text := req.Messages[len(req.Messages)-1].Content
+	for i, l1 := range probe.L1Strings {
+		if text == l1.Text {
+			if r.l1Changed {
+				return 5 + 2*i, nil
+			}
+			return 5 + i, nil
+		}
+	}
+	return 0, fmt.Errorf("not an L1 string: %q", text)
+}
+
+// driftTest is an audit run fixture whose drift checks run on ref, with
+// five FC answers per question (a quarter of 20 reference samples), every
+// root notice sent counted by type.
+type driftTest struct {
+	*auditRunTest
+	ref     *fakeDriftReference
+	mu      sync.Mutex
+	notices map[string]int
+}
+
+func newDriftTest(t *testing.T) *driftTest {
+	t.Helper()
+	dt := &driftTest{auditRunTest: newAuditRunTest(t), ref: &fakeDriftReference{site: &fakeAuditSite{}}, notices: map[string]int{}}
+	setFingerprintOptions(t, map[string]string{"fc_reference_samples": "20"})
+	deps := *configuredDeps.Load()
+	deps.NewExecutor = func(*model.FpReference) (ProbeExecutor, error) {
+		if dt.ref.fail {
+			return nil, errors.New("the reference cannot be reached")
+		}
+		return dt.ref, nil
+	}
+	deps.NotifyRoot = func(kind string, _ func(string) (string, string)) int {
+		dt.mu.Lock()
+		defer dt.mu.Unlock()
+		dt.notices[kind]++
+		return 1
+	}
+	Configure(deps)
+	return dt
+}
+
+// sent is how many root notices of kind were sent.
+func (dt *driftTest) sent(kind string) int {
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	return dt.notices["fingerprint_"+kind]
+}
+
+// driftEntries are the drift entries about a baseline and their indexes.
+func driftEntries(t *testing.T, baselineID int64) ([]DriftBody, []int64) {
+	t.Helper()
+	var bodies []DriftBody
+	var indexes []int64
+	for _, e := range requireLogConsistent(t) {
+		if e.Type == string(LogEntryDrift) && e.Subject == baselineSubject(baselineID) {
+			bodies, indexes = append(bodies, logEntryBody[DriftBody](t, e)), append(indexes, e.LogIndex)
+		}
+	}
+	return bodies, indexes
+}
+
+// TestDriftCheck checks the drift task (dr §13, §21 item 11) on the
+// configured database: an honest reference keeps the baseline fresh
+// (verified_at and drift_run_id) with a fresh drift entry; a changed L1
+// recount or a drifted reference makes it stale (stale_at, stale_reason)
+// with a stale entry whose index is written back on the run, one
+// baseline_stale notice and the model's baseline_stale state, and creates
+// no registration run; a drift run never gets an audit entry, sends on the
+// reference pool only and counts L1 free. The schedule: due after the
+// interval, a day after a check that did not pass, one check at a time,
+// postponed a day by the reference budget, and drift_failed after two
+// INCONCLUSIVE checks in a row.
+func TestDriftCheck(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name                  string
+		substitute, l1Changed bool
+		result, decision      string
+		hard                  []string
+	}{
+		{"honest reference", false, false, judge.ResultPass, DriftDecisionFresh, []string{}},
+		{"L1 recount changed", false, true, judge.ResultReject, DriftDecisionStale, []string{driftHardL1Changed}},
+		{"drifted reference", true, true, judge.ResultReject, DriftDecisionStale, []string{driftHardL1Changed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newDriftTest(t)
+			dt.ref.site.substitute, dt.ref.l1Changed = tc.substitute, tc.l1Changed
+			id, created, err := EnqueueDriftCheck(dt.baseline.Id)
+			require.NoError(t, err)
+			require.True(t, created)
+			again, created, err := EnqueueDriftCheck(dt.baseline.Id)
+			require.NoError(t, err)
+			assert.Equal(t, [2]any{id, false}, [2]any{again, created}, "one check of a baseline at a time")
+			_, _, err = EnqueueDriftCheck(dt.baseline.Id + 1000)
+			require.EqualError(t, err, "Invalid ID")
+
+			total := dt.runToEnd(t, model.FpRunKindDrift, id)
+			assert.Equal(t, [2]int{1, 0}, [2]int{total.RunsStarted, total.Errors})
+			run := dt.run(t, id)
+			assert.Equal(t, [6]any{model.FpRunStatusSucceeded, tc.result, model.FpPathReference, model.FpBudgetLineDrift, dt.reference.Id, model.FpTriggerManual},
+				[6]any{run.Status, run.Result, run.Path, run.BudgetLine, run.ReferenceId, run.TriggerKind})
+			rows := requireSettled(t, run)
+			l1Rows := 0
+			for _, r := range rows {
+				assert.Equal(t, model.FpSlotRoleReference, r.SlotRole, "row %d", r.Seq)
+				if r.Layer == LayerL1 {
+					l1Rows++
+					assert.Zero(t, r.CostUsd, "the L1 recount is counted free")
+				}
+			}
+			assert.Equal(t, int64(l1Rows), dt.ref.counts.Load())
+			assert.Equal(t, len(probe.L1Strings), l1Rows, "every string of the baseline's vector once")
+			assert.Zero(t, run.TokensUsed, "nothing on the audited side")
+			assert.Positive(t, run.RefTokensUsed)
+			record := dt.record(t, run)
+			assert.Equal(t, tc.hard, record.Decision.HardEvidence)
+			require.NotNil(t, record.Drift)
+			require.NotNil(t, record.Drift.L1)
+			assert.Equal(t, [2]int{l1Rows, l1Rows}, [2]int{record.Drift.L1.Planned, record.Drift.L1.Valid})
+			assert.Equal(t, tc.l1Changed, len(record.Drift.L1.Changed) > 0)
+			require.NotNil(t, record.Drift.KBF)
+			assert.Equal(t, [3]any{0.08, 9, tc.substitute}, [3]any{record.Drift.KBF.P0Registered, record.Drift.KBF.N, record.Drift.KBF.K == 9})
+
+			// One drift entry about the baseline, its index on the run; never
+			// an audit entry.
+			bodies, indexes := driftEntries(t, dt.baseline.Id)
+			require.Len(t, bodies, 1)
+			body := bodies[0]
+			assert.Equal(t, indexes[0], run.LogIndex)
+			assert.Equal(t, [5]any{"model-a", id, tc.decision, run.FinishedAt, dt.version},
+				[5]any{body.Model, body.RunID, body.Decision, body.CheckedAt, body.MethodVersion})
+			require.NotNil(t, body.PDrift)
+			layers := map[string]AuditLayer{}
+			for _, l := range body.Layers {
+				layers[l.Layer] = l
+			}
+			assert.Equal(t, [3]bool{true, true, true}, [3]bool{layers[LayerKBF].Valid, layers[LayerFC].Valid, layers[LayerL1].Valid})
+			assert.Equal(t, AuditModeHard, layers[LayerL1].Role)
+			assert.Empty(t, auditEntries(t, id))
+			var registrations int64
+			require.NoError(t, model.DB.Model(&model.FpRun{}).Where("kind = ?", model.FpRunKindBaseline).Count(&registrations).Error)
+			assert.Zero(t, registrations, "no registration run is created")
+
+			baseline, err := model.GetFpBaseline(dt.baseline.Id)
+			require.NoError(t, err)
+			subject := baselineSubject(dt.baseline.Id)
+			if tc.result == judge.ResultPass {
+				assert.Equal(t, [5]any{model.FpBaselineStatusActive, run.FinishedAt, id, int64(0), ""},
+					[5]any{baseline.Status, baseline.VerifiedAt, baseline.DriftRunId, baseline.StaleAt, baseline.StaleReason})
+				assert.Zero(t, dt.sent(NoticeBaselineStale))
+				n, err := PlanDriftChecks(dt.log.now.Load())
+				require.NoError(t, err)
+				assert.Zero(t, n, "fresh for another interval")
+				return
+			}
+			assert.Equal(t, [4]any{model.FpBaselineStatusStale, run.FinishedAt, model.FpBaselineStaleReasonDriftReject, int64(0)},
+				[4]any{baseline.Status, baseline.StaleAt, baseline.StaleReason, baseline.VerifiedAt})
+			assert.Equal(t, "hard_evidence", run.DecisionReason)
+			assert.Equal(t, 1, dt.sent(NoticeBaselineStale))
+			assert.Contains(t, noticeDetail(t, NoticeBaselineStale, subject), `"Reason":"drift_reject"`)
+			afterDrift(ctx, id, true, dt.log.now.Load())
+			assert.Equal(t, 1, dt.sent(NoticeBaselineStale), "the notice is deduplicated")
+			st := modelStatusOf(t, "model-a")
+			assert.Equal(t, [2]string{judge.StateInsufficient, "baseline_stale"}, [2]string{st.State, st.Reason})
+			_, _, err = EnqueueDriftCheck(dt.baseline.Id)
+			require.EqualError(t, err, "Model model-a has no baseline that can be audited")
+		})
+	}
+
+	t.Run("schedule, postponement and repeated INCONCLUSIVE checks", func(t *testing.T) {
+		dt := newDriftTest(t)
+		resetAuditTaskCache()
+		t.Cleanup(resetAuditTaskCache)
+		referenceTask := model.SystemTaskTypeFingerprintReference
+		now := dt.log.now.Load()
+		due := dt.baseline.CapturedAt + 7*secondsPerDay
+		for _, at := range []int64{now, due - 1} {
+			n, err := PlanDriftChecks(at)
+			require.NoError(t, err)
+			assert.Zero(t, n, "not due at %d", at)
+		}
+		n, err := PlanDriftChecks(due)
+		require.NoError(t, err)
+		assert.Equal(t, 2, n, "both active baselines")
+		n, err = PlanDriftChecks(due)
+		require.NoError(t, err)
+		assert.Zero(t, n, "each has a check pending")
+		var planned []model.FpRun
+		require.NoError(t, model.DB.Where("kind = ?", model.FpRunKindDrift).Order("id").Find(&planned).Error)
+		require.Len(t, planned, 2)
+		for _, r := range planned {
+			assert.Equal(t, [3]any{model.FpTriggerScheduled, due, model.FpRunStatusPending}, [3]any{r.TriggerKind, r.ScheduledAt, r.Status})
+			require.NoError(t, model.UpdateFpRun(r.Id, map[string]any{"status": model.FpRunStatusCancelled, "finished_at": due + 100}))
+		}
+		n, err = PlanDriftChecks(due + 100 + driftRetrySeconds - 1)
+		require.NoError(t, err)
+		assert.Zero(t, n, "a day after a check that did not pass")
+		n, err = PlanDriftChecks(due + 100 + driftRetrySeconds)
+		require.NoError(t, err)
+		assert.Equal(t, 2, n)
+		require.NoError(t, model.DB.Model(&model.FpRun{}).Where("kind = ? AND status = ?", model.FpRunKindDrift, model.FpRunStatusPending).
+			Updates(map[string]any{"status": model.FpRunStatusCancelled, "finished_at": now}).Error)
+
+		// The reference budget postpones a check by a day.
+		assert.Equal(t, time.Hour, AuditTaskInterval(referenceTask), "no check due")
+		id, _, err := EnqueueDriftCheck(dt.baseline.Id)
+		require.NoError(t, err)
+		dt.log.now.Add(auditTaskDueTTL)
+		assert.Equal(t, 15*time.Second, AuditTaskInterval(referenceTask), "a check is due")
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
+		summary, err := RunReferenceTask(ctx, nil)
+		require.NoError(t, err)
+		assert.Equal(t, [3]int{0, 0, 1}, [3]int{summary.RunsPlanned, summary.RunsStarted, summary.RunsDeferred})
+		run := dt.run(t, id)
+		assert.Equal(t, [2]any{model.FpRunStatusPending, dt.log.now.Load() + driftRetrySeconds}, [2]any{run.Status, run.ScheduledAt})
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
+
+		// Two checks in a row that cannot reach the reference: INCONCLUSIVE
+		// without an entry, and drift_failed after the second.
+		dt.ref.fail = true
+		require.NoError(t, model.UpdateFpRun(id, map[string]any{"scheduled_at": dt.log.now.Load()}))
+		dt.runToEnd(t, model.FpRunKindDrift, id)
+		first := dt.run(t, id)
+		assert.Equal(t, [4]any{judge.ResultInconclusive, 0, model.FpLogIndexNone, 0},
+			[4]any{first.Result, first.ProbesSent, first.LogIndex, dt.sent(NoticeDriftFailed)})
+		second, _, err := EnqueueDriftCheck(dt.baseline.Id)
+		require.NoError(t, err)
+		dt.runToEnd(t, model.FpRunKindDrift, second)
+		last := dt.run(t, second)
+		assert.Equal(t, judge.ResultInconclusive, last.Result)
+		assert.Equal(t, 1, dt.sent(NoticeDriftFailed))
+		assert.Contains(t, noticeDetail(t, NoticeDriftFailed, baselineSubject(dt.baseline.Id)), `"Class":"`+last.DecisionReason+`"`)
+		bodies, _ := driftEntries(t, dt.baseline.Id)
+		assert.Empty(t, bodies, "a check that sent nothing is not logged")
+		baseline, err := model.GetFpBaseline(dt.baseline.Id)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{model.FpBaselineStatusActive, int64(0)}, [2]any{baseline.Status, baseline.VerifiedAt})
+		_, active, err := driftSchedule(model.DB, baseline, 7*secondsPerDay)
+		require.NoError(t, err)
+		assert.Nil(t, active)
+		nextDue, _, err := driftSchedule(model.DB, baseline, 7*secondsPerDay)
+		require.NoError(t, err)
+		assert.Equal(t, max(due, last.FinishedAt+driftRetrySeconds), nextDue)
 	})
 }
