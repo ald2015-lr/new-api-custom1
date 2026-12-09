@@ -2133,11 +2133,27 @@ func CountFpSpendingScheduledRunsTx(tx *gorm.DB, auditTargetID, from, to int64) 
 	return count, err
 }
 
-// TouchFpRun writes heartbeat_at and progress of a running run; a run that
-// is no longer running is left alone.
-func TouchFpRun(id, now int64, progress string) error {
-	return DB.Model(&FpRun{}).Where("id = ? AND status = ?", id, FpRunStatusRunning).
-		Updates(map[string]any{"heartbeat_at": now, "progress": cleanFpText(progress)}).Error
+// TouchFpRun writes heartbeat_at and progress of a running run, the
+// progress being what update makes of the stored one, read and written
+// under the run's row lock: a writer that changes the progress under the
+// same lock (a confirm trigger joining the run) is never lost. A run that
+// is missing or no longer running is left alone, and update is not called.
+func TouchFpRun(id, now int64, update func(stored string) (string, error)) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var runs []FpRun
+		if err := lockForUpdate(tx).Select("id", "status", "progress").Where("id = ?", id).Find(&runs).Error; err != nil {
+			return err
+		}
+		if len(runs) == 0 || runs[0].Status != FpRunStatusRunning {
+			return nil
+		}
+		progress, err := update(runs[0].Progress)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&FpRun{}).Where("id = ?", id).
+			Updates(map[string]any{"heartbeat_at": now, "progress": cleanFpText(progress)}).Error
+	})
 }
 
 // ListFpRunsByStatus returns the runs of kinds in statuses, oldest first,
@@ -2195,6 +2211,21 @@ func ListFpRunsForStateTx(tx *gorm.DB, modelKey, path string, since int64) ([]Fp
 			modelKey, path, []string{FpRunKindE2E, FpRunKindConfirm}, since).
 		Omit("layer_results").Order("finished_at, id").Find(&runs).Error
 	return runs, err
+}
+
+// GetLatestFpRunForStateTx returns the newest of the runs
+// ListFpRunsForStateTx returns without a lower bound (the last by
+// finished_at and id), or (nil, nil), read with tx. LayerResults is not
+// loaded.
+func GetLatestFpRunForStateTx(tx *gorm.DB, modelKey, path string) (*FpRun, error) {
+	runs := []FpRun{}
+	err := fpDecidedRuns(tx.Model(&FpRun{})).
+		Where("model_key = ? AND path = ? AND kind IN ?", modelKey, path, []string{FpRunKindE2E, FpRunKindConfirm}).
+		Omit("layer_results").Order("finished_at DESC, id DESC").Limit(1).Find(&runs).Error
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	return &runs[0], nil
 }
 
 // ListFpRunsFinishedBetween returns the decided runs of kinds that finished
@@ -2302,10 +2333,15 @@ func ListUnmonitoredFpRuns(limit int) ([]FpRun, error) {
 }
 
 // ListUnsettledFinishedFpRuns returns the ids of at most limit finished
-// runs that are not settled yet, oldest first.
+// runs that are not settled yet, oldest first. An audit run root cancelled
+// while it ran is left out until its finalize, which settles it: settled
+// before, the ledger would miss the charges the finalize adds and the
+// late completions of its requests.
 func ListUnsettledFinishedFpRuns(limit int) ([]int64, error) {
 	var ids []int64
-	query := DB.Model(&FpRun{}).Where("status IN ? AND settled_at = 0", fpRunFinishedStatuses).Order("id")
+	query := DB.Model(&FpRun{}).Where("status IN ? AND settled_at = 0", fpRunFinishedStatuses).
+		Where("NOT (kind IN ? AND status = ? AND started_at > 0 AND result = ? AND log_index < 0)",
+			fpLoggedRunKinds, FpRunStatusCancelled, "").Order("id")
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
@@ -2660,8 +2696,14 @@ func UpdateFpIncidentTx(tx *gorm.DB, id int64, fields map[string]any) error {
 
 // GetFpIncident returns gorm.ErrRecordNotFound when id does not exist.
 func GetFpIncident(id int64) (*FpIncident, error) {
+	return GetFpIncidentTx(DB, id)
+}
+
+// GetFpIncidentTx is GetFpIncident read with tx (DB or a transaction),
+// without a lock.
+func GetFpIncidentTx(tx *gorm.DB, id int64) (*FpIncident, error) {
 	var incident FpIncident
-	if err := DB.First(&incident, "id = ?", id).Error; err != nil {
+	if err := tx.First(&incident, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &incident, nil
@@ -2765,8 +2807,14 @@ func SaveFpBudgetDayTx(tx *gorm.DB, d *FpBudgetDay) error {
 // ListFpBudgetDays returns the ledger rows of the days from from to to,
 // both included, ordered by day and pool.
 func ListFpBudgetDays(from, to int64) ([]FpBudgetDay, error) {
+	return ListFpBudgetDaysTx(DB, from, to)
+}
+
+// ListFpBudgetDaysTx is ListFpBudgetDays read with tx (DB or a
+// transaction), without a lock.
+func ListFpBudgetDaysTx(tx *gorm.DB, from, to int64) ([]FpBudgetDay, error) {
 	days := []FpBudgetDay{}
-	err := DB.Where("day_start >= ? AND day_start <= ?", from, to).Order("day_start, pool").Find(&days).Error
+	err := tx.Where("day_start >= ? AND day_start <= ?", from, to).Order("day_start, pool").Find(&days).Error
 	return days, err
 }
 

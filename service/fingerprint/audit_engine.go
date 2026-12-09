@@ -1276,11 +1276,11 @@ func (a *auditStart) confirmExclusion() (map[string]bool, error) {
 		}
 		return exclude, nil
 	}
-	runs, err := model.ListFpRunsForStateTx(a.tx, a.run.ModelKey, model.FpPathE2E, 0)
-	if err != nil || len(runs) == 0 {
+	latest, err := model.GetLatestFpRunForStateTx(a.tx, a.run.ModelKey, model.FpPathE2E)
+	if err != nil || latest == nil {
 		return exclude, err
 	}
-	ids, err := runBatchIDs(&runs[len(runs)-1])
+	ids, err := runBatchIDs(latest)
 	if err != nil {
 		return nil, err
 	}

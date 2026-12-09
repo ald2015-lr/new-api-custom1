@@ -846,52 +846,48 @@ func (rc *auditRunCtx) touch(force bool) {
 		rc.tick.fail(err)
 		return
 	}
-	current, err := model.GetFpRun(rc.run.Id)
-	if err != nil {
-		rc.tick.fail(err)
-		return
-	}
-	rc.adoptStored(decodeAuditProgress(current))
-	rc.mu.Lock()
-	p := &rc.progress
-	p.Planned, p.Sent, p.Answered, p.Invalid, p.Failed, p.Skipped, p.NextDue = 0, 0, 0, 0, 0, 0, 0
-	p.ByLayer = map[string]int{}
-	for _, r := range rows {
-		if r.ParentSeq != 0 {
-			continue
-		}
-		p.Planned++
-		switch r.Status {
-		case model.FpRunRequestStatusSent:
-			p.Sent++
-		case model.FpRunRequestStatusAnswered:
-			p.Answered++
-			p.ByLayer[r.Layer]++
-			if r.FailureClass != "" {
-				p.Invalid++
+	// The stored progress is merged under the run's row lock, which a
+	// confirm trigger joining the run holds while it writes progress.joined.
+	rc.tick.fail(model.TouchFpRun(rc.run.Id, now, func(stored string) (string, error) {
+		rc.adoptStored(decodeAuditProgress(&model.FpRun{Progress: stored}))
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		p := &rc.progress
+		p.Planned, p.Sent, p.Answered, p.Invalid, p.Failed, p.Skipped, p.NextDue = 0, 0, 0, 0, 0, 0, 0
+		p.ByLayer = map[string]int{}
+		for _, r := range rows {
+			if r.ParentSeq != 0 {
+				continue
 			}
-		case model.FpRunRequestStatusFailed:
-			p.Failed++
-		case model.FpRunRequestStatusSkipped:
-			p.Skipped++
-		case model.FpRunRequestStatusPlanned:
-			if !r.Conditional && (p.NextDue == 0 || r.DueAt < p.NextDue) {
-				p.NextDue = r.DueAt
+			p.Planned++
+			switch r.Status {
+			case model.FpRunRequestStatusSent:
+				p.Sent++
+			case model.FpRunRequestStatusAnswered:
+				p.Answered++
+				p.ByLayer[r.Layer]++
+				if r.FailureClass != "" {
+					p.Invalid++
+				}
+			case model.FpRunRequestStatusFailed:
+				p.Failed++
+			case model.FpRunRequestStatusSkipped:
+				p.Skipped++
+			case model.FpRunRequestStatusPlanned:
+				if !r.Conditional && (p.NextDue == 0 || r.DueAt < p.NextDue) {
+					p.NextDue = r.DueAt
+				}
 			}
 		}
-	}
-	text, err := common.Marshal(p)
-	rc.mu.Unlock()
-	if err != nil {
-		rc.tick.fail(err)
-		return
-	}
-	rc.tick.fail(model.TouchFpRun(rc.run.Id, now, string(text)))
+		text, err := common.Marshal(p)
+		return string(text), err
+	}))
 }
 
 // adoptStored merges what another node wrote into the run's progress since
-// it was opened: a stop, a pause and the counters this tick does not own.
-// A stop found there stops the run here too, without a second notice.
+// it was opened: a stop, a pause, the counters this tick does not own and
+// the confirm triggers that joined the run. A stop found there stops the
+// run here too, without a second notice.
 func (rc *auditRunCtx) adoptStored(stored auditProgress) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -1831,13 +1827,15 @@ func (t *auditTick) finalizeFailed(runID int64) {
 		t.fail(err)
 		return
 	}
-	p := decodeAuditProgress(run)
-	p.FinalizeFailures++
-	if p.FinalizeFailures < auditFinalizeMaxFailures {
+	failures := 0
+	err = model.TouchFpRun(runID, t.now(), func(stored string) (string, error) {
+		p := decodeAuditProgress(&model.FpRun{Progress: stored})
+		p.FinalizeFailures++
+		failures = p.FinalizeFailures
 		text, err := common.Marshal(p)
-		if err == nil {
-			err = model.TouchFpRun(runID, t.now(), string(text))
-		}
+		return string(text), err
+	})
+	if err != nil || failures < auditFinalizeMaxFailures {
 		t.fail(err)
 		return
 	}

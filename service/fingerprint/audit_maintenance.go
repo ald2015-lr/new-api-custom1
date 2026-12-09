@@ -73,6 +73,7 @@ type MaintenanceSummary struct {
 	BHRuns              int   `json:"bh_runs"`
 	ModelsRefreshed     int   `json:"models_refreshed"`
 	RunsInterrupted     int   `json:"runs_interrupted"`
+	CancelledFinalized  int   `json:"cancelled_finalized"`
 	RunsMissed          int   `json:"runs_missed"`
 	RunsLogged          int   `json:"runs_logged"`
 	RunsReplayed        int   `json:"runs_replayed"`
@@ -254,9 +255,13 @@ func (m *maintenance) refreshStates(done map[string]bool) {
 }
 
 // sweepOrphans finalizes, as interrupted, the running runs nobody advanced
-// for an hour that are past their window's grace, and cancels the pending
-// e2e and confirm runs whose window passed unstarted (dr §11 step 3). It
-// reads heartbeat_at, never the progress JSON.
+// for an hour that are past their window's grace, finalizes the runs root
+// cancelled while they ran that no tick finalized within an hour (their
+// finalize settles them, see model.ListUnsettledFinishedFpRuns), and
+// cancels the pending e2e, confirm and channel runs whose window passed
+// unstarted (dr §11 step 3). It reads heartbeat_at, never the progress
+// JSON. Drift runs wait for the drift part's finalize; a drift run has no
+// scheduled window.
 func (m *maintenance) sweepOrphans() {
 	running, err := model.ListFpRunsByStatus(auditTickKinds, []string{model.FpRunStatusRunning}, 0)
 	if err != nil {
@@ -278,7 +283,29 @@ func (m *maintenance) sweepOrphans() {
 		}
 		m.summary.RunsInterrupted++
 	}
-	pending, err := model.ListFpRunsByStatus([]string{model.FpRunKindE2E, model.FpRunKindConfirm}, []string{model.FpRunStatusPending}, 0)
+	cancelled, err := model.ListFpRunsCancelledWhileRunning(auditTickKinds, 0)
+	if err != nil {
+		m.fail(err)
+		return
+	}
+	for _, r := range cancelled {
+		if m.ctx.Err() != nil {
+			return
+		}
+		if r.HeartbeatAt >= m.now-orphanHeartbeatSeconds || r.Kind == model.FpRunKindDrift && finalizeDriftRun == nil {
+			continue
+		}
+		wrote, err := finalizeAuditRun(m.ctx, r.Id, "", false)
+		if err != nil {
+			m.fail(fmt.Errorf("cancelled run %d: %w", r.Id, err))
+			continue
+		}
+		if wrote {
+			m.summary.CancelledFinalized++
+		}
+	}
+	pending, err := model.ListFpRunsByStatus([]string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel},
+		[]string{model.FpRunStatusPending}, 0)
 	if err != nil {
 		m.fail(err)
 		return
@@ -407,16 +434,15 @@ func (m *maintenance) notices() {
 		if target, err := model.GetFpAuditTarget(am.TargetID); err == nil && target.AuditsPerDay > 0 {
 			perDay = target.AuditsPerDay
 		}
+		levels, err := modelBankLevels(model.DB, am.ModelKey, data, def.Suite.Bank, perDay, m.now)
+		if err != nil {
+			m.fail(err)
+			continue
+		}
 		for _, layer := range []string{LayerKBF, LayerFC} {
-			candidates, err := auditBatchCandidates(model.DB, am.ModelKey, layer, data)
-			if err != nil {
-				m.fail(err)
-				break
-			}
-			eligible, days := bankLevel(candidates, def.Suite.Bank, perDay, m.now)
-			if eligible < auditBatchMinPerLayer || days < bankLowDays {
+			if level := levels[layer]; level.Eligible < auditBatchMinPerLayer || level.Days < bankLowDays {
 				m.notify(NoticeBankLow, "bank:"+layer+":"+am.ModelKey,
-					map[string]any{"Model": am.ModelKey, "Layer": layer, "Eligible": eligible, "Days": days})
+					map[string]any{"Model": am.ModelKey, "Layer": layer, "Eligible": level.Eligible, "Days": level.Days})
 			}
 		}
 	}

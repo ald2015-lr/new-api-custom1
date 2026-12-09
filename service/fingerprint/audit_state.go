@@ -34,6 +34,7 @@ import (
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
 )
@@ -122,8 +123,13 @@ type ConfirmJoin struct {
 // runAfterAudit is the post-audit pipeline of a finished run (dr §9). It
 // does nothing for a run that does not count for public state (another
 // kind, not succeeded, a lab run or no result), so the maintenance replay
-// may call it for any run. Step C runs only after this call ran step A,
-// so a repeated call starts nothing twice.
+// may call it for any run. The confirms of step C are queued in step A's
+// transaction, so they commit with the run's monitored_at: a state refresh
+// that fails, or a crash before it, loses none, and the maintenance replay
+// of an unmonitored run queues them once. The rest of step C (the REJECT's
+// channel diagnosis and the root notices) follows the refresh, whether it
+// failed or not, and only after this call ran step A, so a repeated call
+// starts nothing twice.
 func runAfterAudit(ctx context.Context, runID int64) error {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
@@ -137,14 +143,11 @@ func runAfterAudit(ctx context.Context, runID int64) error {
 	if err != nil {
 		return fmt.Errorf("monitor: %w", err)
 	}
-	state, err := refreshModelState(ctx, run.ModelKey, now)
-	if err != nil {
-		return fmt.Errorf("model state: %w", err)
+	var errs []error
+	if err := RefreshModelState(ctx, run.ModelKey, now); err != nil {
+		errs = append(errs, fmt.Errorf("model state: %w", err))
 	}
-	if !mon.monitored {
-		return nil
-	}
-	return auditTriggers(mon.run, mon, state, now)
+	return errors.Join(append(errs, mon.afterCommit())...)
 }
 
 // pipelineRun reports whether a run enters the post-audit pipeline.
@@ -180,22 +183,31 @@ func methodDefinitionTx(tx *gorm.DB, version string) (MethodDefinition, bool, er
 // Step A: monitor and provisional BH (dr §9.1-§9.3)
 // ---------------------------------------------------------------------------
 
-// monitorOutcome is what step A did.
+// monitorOutcome is what step A did and leaves for after the state
+// refresh.
 type monitorOutcome struct {
 	// monitored: this call ran step A; run is the run as it read it.
 	monitored bool
 	run       *model.FpRun
-	// alarm: the run raised an e-value alarm while no alarm's confirm was
-	// pending.
-	alarm bool
+	// diagnose: the run is an e2e REJECT, whose channels are diagnosed.
+	diagnose bool
+	// unresolved: a confirm_retry found the open review's confirms used up,
+	// after attempts of them.
+	unresolved bool
+	attempts   int
+	// l1Flags and l0Flags are the run's flag-only L1 and L0 outcomes (e2e
+	// runs only); flagsErr is set when its purity flags are unreadable.
+	l1Flags, l0Flags []string
+	flagsErr         error
 }
 
 // monitorRun runs step A once per run, under the model's status row lock:
 // the e-value monitor (e-CUSUM) and the run's provisional BH state for a
-// run with a valid layer, "none" otherwise. A confirm run that an alarm
-// scheduled resets the monitor when it ends PASS or REJECT (dr §9.2); an
-// alarm confirm that ended otherwise, or never ran, no longer holds back
-// the next alarm.
+// run with a valid layer, "none" otherwise, and the confirms the run calls
+// for (queueTriggers). A confirm run that an alarm scheduled resets the
+// monitor when it ends PASS or REJECT (dr §9.2); an alarm confirm that
+// ended otherwise, or will never be monitored, no longer holds back the
+// next alarm.
 func monitorRun(ctx context.Context, run *model.FpRun, now int64) (monitorOutcome, error) {
 	var out monitorOutcome
 	err := model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -237,11 +249,15 @@ func monitorRun(ctx context.Context, run *model.FpRun, now int64) (monitorOutcom
 			}
 			st.EAlarmRunId = 0
 		case alarmPending:
-			active, err := model.ListActiveFpRunsOfModelTx(tx, current.ModelKey, []string{model.FpRunKindConfirm})
-			if err != nil {
+			// The alarm's confirm holds back the next alarm while it is
+			// queued or running, and once finished until its own step A
+			// (which resets the monitor) has run.
+			alarmRun, err := model.GetFpRunTx(tx, st.EAlarmRunId)
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			if !slices.ContainsFunc(active, func(r model.FpRun) bool { return r.Id == st.EAlarmRunId }) {
+			if alarmRun == nil || alarmRun.Status != model.FpRunStatusPending && alarmRun.Status != model.FpRunStatusRunning &&
+				(!pipelineRun(alarmRun) || alarmRun.MonitoredAt != 0) {
 				st.EAlarmRunId, alarmPending = 0, false
 			}
 		}
@@ -249,7 +265,10 @@ func monitorRun(ctx context.Context, run *model.FpRun, now int64) (monitorOutcom
 		if err != nil || !marked {
 			return err
 		}
-		out = monitorOutcome{monitored: true, run: current, alarm: alarm && !alarmPending}
+		out = monitorOutcome{monitored: true, run: current}
+		if err := out.queueTriggers(tx, st, current, alarm && !alarmPending, now); err != nil {
+			return err
+		}
 		return model.SaveFpModelStatusTx(tx, st)
 	})
 	return out, err
@@ -375,11 +394,8 @@ func (rs *stateRuns) reviewFirstRun(rv judge.ReviewInfo) int64 {
 // Step B: the model state (dr §9.5)
 // ---------------------------------------------------------------------------
 
-// refreshOutcome is what a refresh found and what it leaves for after
-// commit.
+// refreshOutcome is what a refresh leaves for after commit.
 type refreshOutcome struct {
-	from, to   string
-	reviewOpen bool
 	// incidentOpened is the incident it opened, confirmingRun the run whose
 	// confirmation opened it.
 	incidentOpened int64
@@ -412,14 +428,10 @@ type statePool struct {
 // review, the pass counts, the purity flags, the pooled mix and attribution
 // and the incident of a confirmed REJECT, the recovery of the incident when
 // the state leaves inconsistent, and a state_change entry when the state,
-// its reason or the public flag set changed. Root notices and channel
-// diagnoses follow after commit. Before genesis nothing is appended.
+// its reason or the public flag set changed, and after genesis once for a
+// state kept unlogged before it. Root notices and channel diagnoses follow
+// after commit. Before genesis nothing is appended.
 func RefreshModelState(ctx context.Context, modelKey string, now int64) error {
-	_, err := refreshModelState(ctx, modelKey, now)
-	return err
-}
-
-func refreshModelState(ctx context.Context, modelKey string, now int64) (refreshOutcome, error) {
 	var pool *statePool
 	for attempt := 1; ; attempt++ {
 		var out refreshOutcome
@@ -430,15 +442,15 @@ func refreshModelState(ctx context.Context, modelKey string, now int64) (refresh
 		var need *statePoolNeeded
 		if errors.As(err, &need) && attempt < stateRefreshAttempts {
 			if pool, err = loadStatePool(need.runIDs); err != nil {
-				return out, err
+				return err
 			}
 			continue
 		}
 		if err != nil {
-			return out, err
+			return err
 		}
 		out.afterCommit(modelKey)
-		return out, nil
+		return nil
 	}
 }
 
@@ -455,7 +467,6 @@ func refreshStateTx(tx *gorm.DB, modelKey string, now int64, pool *statePool, ou
 	th := rs.def.Thresholds
 	state, reason := judge.NextModelState(rs.in, th)
 	rv := judge.Review(rs.in, th)
-	out.from, out.to, out.reviewOpen = st.State, state, rv.Open
 
 	flags, err := modelPurityFlags(tx, rs.runs, modelKey, now)
 	if err != nil {
@@ -495,11 +506,19 @@ func refreshStateTx(tx *gorm.DB, modelKey string, now int64, pool *statePool, ou
 	}
 
 	changed := state != st.State || reason != st.Reason
-	if changed || !slices.Equal(names, purityFlagNames(stored)) {
+	// No state_change was logged for the model yet: after genesis the first
+	// one states the state and flags even when they were stored unlogged
+	// before it, coming from no logged state.
+	first := logged && st.StateLogIndex < 0
+	if changed || first || !slices.Equal(names, purityFlagNames(stored)) {
 		if logged {
-			body := StateChangeBody{Model: modelKey, Path: model.FpPathE2E, From: st.State, To: state, Reason: reason,
+			from := st.State
+			if first {
+				from = ""
+			}
+			body := StateChangeBody{Model: modelKey, Path: model.FpPathE2E, From: from, To: state, Reason: reason,
 				PurityFlags: names, At: now, AuditLogIndexes: stateAuditLogIndexes(rs, rv)}
-			if !changed {
+			if !changed && !first {
 				body.Reason = stateReasonPurityFlags
 			}
 			if body.BaselineLogIndex, err = baselineLogIndex(tx, rs.baseline); err != nil {
@@ -543,7 +562,7 @@ func refreshStateTx(tx *gorm.DB, modelKey string, now int64, pool *statePool, ou
 	if err != nil {
 		return err
 	}
-	if st.Notes, err = stateNotes(tx, st, rs, th); err != nil {
+	if st.Notes, err = stateNotes(tx, st, rs, th, now); err != nil {
 		return err
 	}
 	st.State, st.Reason, st.PurityFlags, st.MethodVersion = state, reason, string(flagText), rs.def.Version
@@ -731,21 +750,59 @@ func purityFlagNames(flags []RunPurityFlag) []string {
 	return names
 }
 
-// stateNotes are the status row's admin notes with
-// indistinguishable_from (spec §8.4): the models of the claimed model's
-// vendor family among the baseline's discriminators that its calibration
-// cannot tell apart from it.
-func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thresholds) (string, error) {
+// bankNote is the level of a model's bank for one layer: the batches an
+// audit may still draw and the days their remaining uses last.
+type bankNote struct {
+	Eligible int `json:"eligible"`
+	Days     int `json:"days"`
+}
+
+// budgetNote is the e2e pool of a UTC budget day: its spend, its open
+// reservations and its cap.
+type budgetNote struct {
+	Day      string `json:"day"`
+	Spent    Amount `json:"spent"`
+	Reserved Amount `json:"reserved"`
+	Cap      Amount `json:"cap"`
+}
+
+// modelBankLevels are the levels of the model's KBF and FC banks, read with
+// db: the batches its baseline data lists that an audit may still draw under
+// bank, and the days their remaining uses last at perDay audits a day.
+func modelBankLevels(db *gorm.DB, modelKey string, data BaselineData, bank BankSuite, perDay int, now int64) (map[string]bankNote, error) {
+	levels := map[string]bankNote{}
+	for _, layer := range []string{LayerKBF, LayerFC} {
+		candidates, err := auditBatchCandidates(db, modelKey, layer, data)
+		if err != nil {
+			return nil, err
+		}
+		eligible, days := bankLevel(candidates, bank, perDay, now)
+		levels[layer] = bankNote{Eligible: eligible, Days: days}
+	}
+	return levels, nil
+}
+
+// stateNotes are the status row's admin notes at now (dr §2.2); keys it
+// does not write are kept:
+//   - indistinguishable_from (spec §8.4): the models of the claimed model's
+//     vendor family among the baseline's discriminators that its
+//     calibration cannot tell apart from it;
+//   - skipped_layers, the layer availability (spec §5.5): the layers the
+//     newest audit could not use, with their reason codes;
+//   - bank: the levels of the KBF and FC banks under the active method,
+//     left out when no method with an audit suite is active;
+//   - budget: the e2e pool of the current UTC budget day against its cap.
+func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thresholds, now int64) (string, error) {
 	notes := map[string]any{}
 	if st.Notes != "" && common.UnmarshalJsonStr(st.Notes, &notes) != nil {
 		notes = map[string]any{}
 	}
+	target, err := model.GetFpAuditTargetByModelTx(tx, st.ModelKey)
+	if err != nil {
+		return "", err
+	}
 	indistinguishable := []string{}
 	if b := rs.baseline; b != nil {
-		target, err := model.GetFpAuditTargetByModelTx(tx, st.ModelKey)
-		if err != nil {
-			return "", err
-		}
 		family := rs.data.Vendor
 		if target != nil && target.Family != "" {
 			family = target.Family
@@ -764,6 +821,50 @@ func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thr
 		indistinguishable = judge.IndistinguishableFrom(st.ModelKey, sameFamily, matrix, th)
 	}
 	notes["indistinguishable_from"] = indistinguishable
+
+	// An unreadable record leaves the note empty: the notes are advisory.
+	skipped := map[string]string{}
+	if len(rs.runs) > 0 {
+		newest, err := model.GetFpRunTx(tx, rs.runs[len(rs.runs)-1].Id)
+		if err != nil {
+			return "", err
+		}
+		var record AuditRecord
+		if newest.LayerResults != "" && common.UnmarshalJsonStr(string(newest.LayerResults), &record) == nil && record.Skipped != nil {
+			skipped = record.Skipped
+		}
+	}
+	notes["skipped_layers"] = skipped
+
+	s := operation_setting.GetFingerprintSetting()
+	delete(notes, "bank")
+	if def, err := activeAuditMethod(tx); err == nil && rs.baseline != nil {
+		perDay := s.AuditsPerModelPerDay
+		if target != nil && target.AuditsPerDay > 0 {
+			perDay = target.AuditsPerDay
+		}
+		levels, err := modelBankLevels(tx, st.ModelKey, rs.data, def.Suite.Bank, perDay, now)
+		if err != nil {
+			return "", err
+		}
+		notes["bank"] = levels
+	} else if err != nil && !errors.Is(err, ErrAuditIncompatible) {
+		return "", err
+	}
+
+	day := BudgetDayStart(now)
+	budget := budgetNote{Day: BudgetDayName(day), Cap: CurrentBudgetCaps(s).E2E}
+	rows, err := model.ListFpBudgetDaysTx(tx, day, day)
+	if err != nil {
+		return "", err
+	}
+	for _, row := range rows {
+		if row.Pool == model.FpBudgetPoolE2E {
+			budget.Spent = Amount{Tokens: row.SpentTokens, USD: row.SpentUsd}
+			budget.Reserved = Amount{Tokens: row.ReservedTokens, USD: row.ReservedUsd}
+		}
+	}
+	notes["budget"] = budget
 	text, err := common.Marshal(notes)
 	return string(text), err
 }
@@ -878,70 +979,106 @@ func loadStatePool(runIDs []int64) (*statePool, error) {
 // Step C: triggers (dr §9.6)
 // ---------------------------------------------------------------------------
 
-// auditTriggers starts what a monitored run calls for, after the state
-// refresh committed: the confirm of an e2e REJECT and its channel
-// diagnosis; another confirm after an inconclusive confirm while the review
-// stays open, or the confirm_unresolved notice once the review's confirms
-// are used up; the confirm of an e-value alarm; and for a flag-only L1 or
-// L0 outcome of an e2e run a confirm within the shared cooldown and a
-// notice per layer. A confirm run's own flags start nothing.
-func auditTriggers(run *model.FpRun, mon monitorOutcome, state refreshOutcome, now int64) error {
-	var errs []error
-	key, ref := run.ModelKey, confirmTriggerRefPrefix+strconv.FormatInt(run.Id, 10)
-	enqueue := func(trigger string) confirmQueued {
-		q, err := enqueueConfirm(ConfirmRequest{ModelKey: key, Trigger: trigger, TriggerRef: ref}, now)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s confirm: %w", trigger, err))
+// queueTriggers queues, in step A's transaction tx that holds st, the
+// model's status row, the confirms the monitored run calls for (dr §9.6):
+// the confirm of an e2e REJECT; another confirm after an inconclusive
+// confirm while the review stays open, unless the review's confirms are
+// used up; the confirm of an e-value alarm; and for a flag-only L1 or L0
+// outcome of an e2e run one confirm within the shared cooldown. They commit
+// with the run's monitored_at. It notes in out what follows after the
+// state refresh: the REJECT's channel diagnosis and the notices. A confirm
+// run's own flags start nothing; a lab instance queues no confirm.
+func (out *monitorOutcome) queueTriggers(tx *gorm.DB, st *model.FpModelStatus, run *model.FpRun, alarm bool, now int64) error {
+	lab := CurrentDeps().E2ELabOrigin != ""
+	ref := confirmTriggerRefPrefix + strconv.FormatInt(run.Id, 10)
+	enqueue := func(trigger string) (confirmQueued, error) {
+		if lab {
+			return confirmQueued{}, nil
 		}
-		return q
+		return enqueueConfirmTx(tx, st, ConfirmRequest{ModelKey: run.ModelKey, Trigger: trigger, TriggerRef: ref}, now)
 	}
 	if run.Kind == model.FpRunKindE2E && run.Result == judge.ResultReject {
-		enqueue(model.FpTriggerReject)
-		startChannelDiagnosis(key, model.FpTriggerReject, run.Id)
-	}
-	if run.Kind == model.FpRunKindConfirm && run.Result == judge.ResultInconclusive && state.reviewOpen {
-		if q := enqueue(model.FpTriggerConfirmRetry); q.capped {
-			if _, err := NotifyRoot(NoticeConfirmUnresolved, "model:"+key,
-				map[string]any{"Model": key, "Run": run.Id, "Attempts": q.attempts}); err != nil {
-				errs = append(errs, err)
-			}
+		out.diagnose = true
+		if _, err := enqueue(model.FpTriggerReject); err != nil {
+			return err
 		}
 	}
-	if mon.alarm {
-		enqueue(model.FpTriggerEAlarm)
+	if run.Kind == model.FpRunKindConfirm && run.Result == judge.ResultInconclusive {
+		review, _, err := confirmReview(tx, st, now)
+		if err != nil {
+			return err
+		}
+		if review.Open {
+			q, err := enqueue(model.FpTriggerConfirmRetry)
+			if err != nil {
+				return err
+			}
+			out.unresolved, out.attempts = q.capped, q.attempts
+		}
 	}
-	if run.Kind == model.FpRunKindE2E && run.PurityFlags != "" {
-		var flags []RunPurityFlag
-		if err := common.UnmarshalJsonStr(run.PurityFlags, &flags); err != nil {
-			return errors.Join(append(errs, &storedDataError{fmt.Errorf("purity flags of run %d: %w", run.Id, err)})...)
+	if alarm {
+		if _, err := enqueue(model.FpTriggerEAlarm); err != nil {
+			return err
 		}
-		var l1, l0 []string
-		for _, f := range flags {
-			switch f.Name {
-			case FlagL1Mismatch, FlagL1MixedRouting:
-				l1 = append(l1, f.Name)
-			case FlagL0Failed, FlagL0Mismatch:
-				l0 = append(l0, f.Name)
-			}
+	}
+	if run.Kind != model.FpRunKindE2E || run.PurityFlags == "" {
+		return nil
+	}
+	var flags []RunPurityFlag
+	if err := common.UnmarshalJsonStr(run.PurityFlags, &flags); err != nil {
+		// Unreadable flags start nothing; the monitor step still commits.
+		out.flagsErr = &storedDataError{fmt.Errorf("purity flags of run %d: %w", run.Id, err)}
+		return nil
+	}
+	for _, f := range flags {
+		switch f.Name {
+		case FlagL1Mismatch, FlagL1MixedRouting:
+			out.l1Flags = append(out.l1Flags, f.Name)
+		case FlagL0Failed, FlagL0Mismatch:
+			out.l0Flags = append(out.l0Flags, f.Name)
 		}
-		switch {
-		case len(l1) > 0:
-			enqueue(model.FpTriggerL1Flag)
-		case len(l0) > 0:
-			enqueue(model.FpTriggerL0Flag)
+	}
+	var err error
+	switch {
+	case len(out.l1Flags) > 0:
+		_, err = enqueue(model.FpTriggerL1Flag)
+	case len(out.l0Flags) > 0:
+		_, err = enqueue(model.FpTriggerL0Flag)
+	}
+	return err
+}
+
+// afterCommit sends what step A leaves for after the state refresh: the
+// channel diagnosis of an e2e REJECT, the confirm_unresolved notice once
+// the review's confirms are used up, and an l1_flag or l0_flag notice per
+// layer with a flag-only outcome. Nothing when this call did not run step
+// A.
+func (out monitorOutcome) afterCommit() error {
+	if !out.monitored {
+		return nil
+	}
+	key, runID := out.run.ModelKey, out.run.Id
+	errs := []error{out.flagsErr}
+	if out.diagnose {
+		startChannelDiagnosis(key, model.FpTriggerReject, runID)
+	}
+	if out.unresolved {
+		if _, err := NotifyRoot(NoticeConfirmUnresolved, "model:"+key,
+			map[string]any{"Model": key, "Run": runID, "Attempts": out.attempts}); err != nil {
+			errs = append(errs, err)
 		}
-		for _, layer := range []struct {
-			kind  string
-			names []string
-		}{{NoticeL1Flag, l1}, {NoticeL0Flag, l0}} {
-			if len(layer.names) == 0 {
-				continue
-			}
-			slices.Sort(layer.names)
-			if _, err := NotifyRoot(layer.kind, "model:"+key,
-				map[string]any{"Model": key, "Run": run.Id, "Outcome": strings.Join(layer.names, ",")}); err != nil {
-				errs = append(errs, err)
-			}
+	}
+	for _, layer := range []struct {
+		kind  string
+		names []string
+	}{{NoticeL1Flag, out.l1Flags}, {NoticeL0Flag, out.l0Flags}} {
+		if len(layer.names) == 0 {
+			continue
+		}
+		names := slices.Sorted(slices.Values(layer.names))
+		if _, err := NotifyRoot(layer.kind, "model:"+key,
+			map[string]any{"Model": key, "Run": runID, "Outcome": strings.Join(names, ",")}); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -962,15 +1099,15 @@ type ConfirmRequest struct {
 	Deadline int64
 }
 
-// confirmQueued is what enqueueConfirm did.
+// confirmQueued is what enqueueConfirmTx did.
 type confirmQueued struct {
 	runID   int64
 	created bool
-	// capped: a confirm_retry found the review's confirms used up;
-	// cooling: an l1_flag or l0_flag trigger came within the cooldown.
-	// Nothing was queued then.
-	capped, cooling bool
-	attempts        int
+	// capped: a confirm_retry found the review's confirms used up. Nothing
+	// was queued then, nor for an l1_flag or l0_flag trigger within the
+	// cooldown (run id 0 in both cases).
+	capped   bool
+	attempts int
 }
 
 // EnqueueConfirmAudit creates, or joins, the model's pending confirm run
@@ -985,79 +1122,93 @@ type confirmQueued struct {
 // trigger within LayerFlagCooldownHours of the last one, queue nothing
 // (run id 0). It refuses on a lab instance.
 func EnqueueConfirmAudit(req ConfirmRequest) (runID int64, created bool, err error) {
-	q, err := enqueueConfirm(req, CurrentDeps().Now().Unix())
-	return q.runID, q.created, err
-}
-
-func enqueueConfirm(req ConfirmRequest, now int64) (confirmQueued, error) {
 	if CurrentDeps().E2ELabOrigin != "" {
-		return confirmQueued{}, ErrConfirmOnLabInstance
+		return 0, false, ErrConfirmOnLabInstance
 	}
 	if req.ModelKey == "" || !slices.Contains(confirmTriggers, req.Trigger) {
-		return confirmQueued{}, fmt.Errorf("fingerprint: invalid confirm request (model %q, trigger %q)", req.ModelKey, req.Trigger)
+		return 0, false, fmt.Errorf("fingerprint: invalid confirm request (model %q, trigger %q)", req.ModelKey, req.Trigger)
 	}
 	if len(req.TriggerRef) > 64 {
-		return confirmQueued{}, errors.New("fingerprint: a confirm trigger reference has at most 64 bytes")
+		return 0, false, errors.New("fingerprint: a confirm trigger reference has at most 64 bytes")
 	}
+	now := CurrentDeps().Now().Unix()
 	var q confirmQueued
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		q = confirmQueued{}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		st, err := model.LockFpModelStatus(tx, req.ModelKey, model.FpPathE2E)
 		if err != nil {
 			return err
 		}
-		triggers := DefaultAuditSuite().Triggers
-		if def, err := activeAuditMethod(tx); err == nil {
-			triggers = def.Suite.Audit.Triggers
-		} else if !errors.Is(err, ErrAuditIncompatible) {
+		if q, err = enqueueConfirmTx(tx, st, req, now); err != nil || q.runID == 0 {
 			return err
 		}
-		flag := req.Trigger == model.FpTriggerL1Flag || req.Trigger == model.FpTriggerL0Flag
-		if flag && st.L1FlagAt > 0 && now-st.L1FlagAt < int64(triggers.LayerFlagCooldownHours)*3600 {
-			q.cooling = true
-			return nil
-		}
-		joined, err := joinConfirm(tx, req, now)
-		if err != nil {
-			return err
-		}
-		if joined > 0 {
-			q.runID = joined
-		} else {
-			counted := req.Trigger == model.FpTriggerReject || req.Trigger == model.FpTriggerConfirmRetry
-			if req.Trigger == model.FpTriggerConfirmRetry && st.ConfirmAttempts >= triggers.ConfirmMaxPerReview {
-				q.capped, q.attempts = true, st.ConfirmAttempts
-				return nil
-			}
-			if q.runID, err = createConfirm(tx, st, req, triggers, now); err != nil {
-				return err
-			}
-			q.created = true
-			if counted {
-				st.ConfirmAttempts++
-			}
-		}
-		switch {
-		case flag:
-			st.L1FlagAt = now
-		case req.Trigger == model.FpTriggerEAlarm:
-			st.EAlarmRunId = q.runID
-		}
-		q.attempts = st.ConfirmAttempts
 		return model.SaveFpModelStatusTx(tx, st)
 	})
-	return q, err
+	return q.runID, q.created, err
+}
+
+// enqueueConfirmTx is the confirm queue of EnqueueConfirmAudit in tx, which
+// holds st, the model's status row: it updates st's confirm bookkeeping and
+// leaves saving it to the caller. The post-audit pipeline calls it in its
+// monitor step, so a run's confirms commit with its monitored_at.
+func enqueueConfirmTx(tx *gorm.DB, st *model.FpModelStatus, req ConfirmRequest, now int64) (confirmQueued, error) {
+	var q confirmQueued
+	triggers := DefaultAuditSuite().Triggers
+	if def, err := activeAuditMethod(tx); err == nil {
+		triggers = def.Suite.Audit.Triggers
+	} else if !errors.Is(err, ErrAuditIncompatible) {
+		return q, err
+	}
+	flag := req.Trigger == model.FpTriggerL1Flag || req.Trigger == model.FpTriggerL0Flag
+	if flag && st.L1FlagAt > 0 && now-st.L1FlagAt < int64(triggers.LayerFlagCooldownHours)*3600 {
+		return q, nil
+	}
+	joined, err := joinConfirm(tx, req, now)
+	if err != nil {
+		return q, err
+	}
+	if joined > 0 {
+		q.runID = joined
+	} else {
+		if req.Trigger == model.FpTriggerConfirmRetry && st.ConfirmAttempts >= triggers.ConfirmMaxPerReview {
+			q.capped, q.attempts = true, st.ConfirmAttempts
+			return q, nil
+		}
+		if q.runID, err = createConfirm(tx, st, req, triggers, now); err != nil {
+			return q, err
+		}
+		q.created = true
+		if req.Trigger == model.FpTriggerReject || req.Trigger == model.FpTriggerConfirmRetry {
+			st.ConfirmAttempts++
+		}
+	}
+	switch {
+	case flag:
+		st.L1FlagAt = now
+	case req.Trigger == model.FpTriggerEAlarm:
+		st.EAlarmRunId = q.runID
+	}
+	q.attempts = st.ConfirmAttempts
+	return q, nil
 }
 
 // joinConfirm adds the trigger to the model's pending or running confirm
-// and returns its id, or 0 when there is none.
+// and returns its id, or 0 when there is none. The run row is locked before
+// its progress is read, the lock under which a tick merges the progress it
+// writes (model.TouchFpRun), so neither overwrites the other.
 func joinConfirm(tx *gorm.DB, req ConfirmRequest, now int64) (int64, error) {
 	active, err := model.ListActiveFpRunsOfModelTx(tx, req.ModelKey, []string{model.FpRunKindConfirm})
 	if err != nil || len(active) == 0 {
 		return 0, err
 	}
-	run := active[0]
-	progress := decodeAuditProgress(&run)
+	run, err := model.LockFpRun(tx, active[0].Id)
+	if err != nil {
+		return 0, err
+	}
+	if run.Status != model.FpRunStatusPending && run.Status != model.FpRunStatusRunning {
+		// It finished since it was listed: a new confirm is queued.
+		return 0, nil
+	}
+	progress := decodeAuditProgress(run)
 	progress.Joined = append(progress.Joined, ConfirmJoin{Trigger: req.Trigger, Ref: req.TriggerRef, At: now})
 	text, err := common.Marshal(progress)
 	if err != nil {
@@ -1185,14 +1336,34 @@ func ResolveIncident(ctx context.Context, incidentID int64, note string, now int
 	return RefreshModelState(ctx, modelKey, now)
 }
 
-// lockIncident locks an incident, or refuses with "Incident {{id}} was not
+// lockIncident locks an incident for an admin change in the canonical lock
+// order (dr §2.3): its model's status row first, so a concurrent state
+// refresh of the model, which locks both in that order, sees the change
+// whole; then the incident. It refuses with "Incident {{id}} was not
 // found".
 func lockIncident(tx *gorm.DB, id int64) (*model.FpIncident, error) {
+	notFound := common.NewMessage(errIncidentNotFound, map[string]any{"id": id})
+	found, err := model.GetFpIncidentTx(tx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, notFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := model.LockFpModelStatus(tx, found.ModelKey, model.FpPathE2E); err != nil {
+		return nil, err
+	}
 	inc, err := model.LockFpIncident(tx, id)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, common.NewMessage(errIncidentNotFound, map[string]any{"id": id})
+		return nil, notFound
 	}
-	return inc, err
+	if err != nil {
+		return nil, err
+	}
+	if inc.ModelKey != found.ModelKey {
+		return nil, fmt.Errorf("fingerprint: incident %d changed its model while it was locked", id)
+	}
+	return inc, nil
 }
 
 // appendIncidentEntryIfLogged appends an incident entry after genesis.

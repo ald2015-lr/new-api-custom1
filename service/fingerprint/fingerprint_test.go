@@ -5739,7 +5739,13 @@ func TestPhase2ModelQueries(t *testing.T) {
 		claimed, err = model.ClaimPendingFpRun(model.DB, run.Id, now)
 		require.NoError(t, err)
 		assert.False(t, claimed)
-		require.NoError(t, model.TouchFpRun(run.Id, now+5, `{"sent":1}`))
+		require.NoError(t, model.TouchFpRun(run.Id, now+5, func(stored string) (string, error) {
+			assert.Empty(t, stored, "the update reads the stored progress")
+			return `{"sent":1}`, nil
+		}))
+		touched, err := model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now + 5, `{"sent":1}`}, [2]any{touched.HeartbeatAt, touched.Progress})
 
 		rows := []model.FpRunRequest{
 			{RunId: run.Id, Seq: 1, Layer: "l1", DueAt: now + 10},
@@ -12832,8 +12838,8 @@ func TestAuditRunEndToEnd(t *testing.T) {
 			require.Positive(t, rt.run(t, run.Id).ProbesSent)
 		}
 		// One run has a slot in flight when root cancels it; the other was
-		// settled by the ledger reconciliation before its finalize (dr §11
-		// step 9). Both are still judged, settled once and logged once.
+		// already settled before its finalize. Both are still judged,
+		// settled once and logged once.
 		lost := rt.claimPlanned(t, inFlight.Id, LayerFC)
 		for _, run := range []*model.FpRun{inFlight, settled} {
 			cancelled, err := model.CancelFpRun(run.Id, "root")
@@ -13039,6 +13045,15 @@ func finishFpRun(t *testing.T, f *auditStartFixture, r finishedRun) *model.FpRun
 // model stay), a minute later, and runs the post-audit pipeline on it.
 func finishPendingFpRun(t *testing.T, f *auditStartFixture, id int64, r finishedRun) *model.FpRun {
 	t.Helper()
+	setPendingFpRunFinished(t, f, id, r)
+	require.NoError(t, runAfterAudit(context.Background(), id))
+	return getFpRun(t, id)
+}
+
+// setPendingFpRunFinished finishes the pending run id as r says, a minute
+// later, without the post-audit pipeline.
+func setPendingFpRunFinished(t *testing.T, f *auditStartFixture, id int64, r finishedRun) {
+	t.Helper()
 	now := f.log.now.Add(60)
 	batches := r.batches
 	if batches == nil {
@@ -13047,8 +13062,15 @@ func finishPendingFpRun(t *testing.T, f *auditStartFixture, id int64, r finished
 	require.NoError(t, model.UpdateFpRun(id, map[string]any{"status": model.FpRunStatusSucceeded, "result": r.result, "p_audit": r.p,
 		"valid_layers": r.layers, "batch_ids": testJSON(t, batches), "network_policy": model.FpNetworkPolicyPublic,
 		"method_version": f.version, "baseline_id": f.baseline.Id, "started_at": now - 600, "finished_at": now, "settled_at": now}))
-	require.NoError(t, runAfterAudit(context.Background(), id))
-	return getFpRun(t, id)
+}
+
+// statusNote is the JSON of one key of a status row's notes, "" when the
+// key is missing.
+func statusNote(t *testing.T, st *model.FpModelStatus, key string) string {
+	t.Helper()
+	var notes map[string]common.RawMessage
+	require.NoError(t, common.UnmarshalJsonStr(st.Notes, &notes))
+	return string(notes[key])
 }
 
 // getFpRun reads a run.
@@ -13196,7 +13218,12 @@ func TestModelStatePipeline(t *testing.T) {
 		lo, hi := stats.Wilson(0, 1, stateWilsonConf)
 		assert.Equal(t, [2]float64{lo, hi}, [2]float64{st.WilsonLo, st.WilsonHi})
 		assert.Equal(t, [3]any{rt.baseline.Id, SourceTypeOfficial, rt.version}, [3]any{st.BaselineId, st.BaselineSource, st.MethodVersion})
-		assert.JSONEq(t, `{"indistinguishable_from":[]}`, st.Notes, "the calibration tells model-b apart")
+		assert.JSONEq(t, `[]`, statusNote(t, st, "indistinguishable_from"), "the calibration tells model-b apart")
+		skipped := rt.record(t, run).Skipped
+		if skipped == nil {
+			skipped = map[string]string{}
+		}
+		assert.JSONEq(t, testJSON(t, skipped), statusNote(t, st, "skipped_layers"), "the layers the audit could not use")
 		changes, indexes := stateChangeEntries(t, "model-a")
 		require.Len(t, changes, 1)
 		assert.Equal(t, StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: "", To: judge.StatePendingReview,
@@ -13601,6 +13628,85 @@ func TestModelStatePipeline(t *testing.T) {
 		e = 0
 		pass()
 		assert.Empty(t, pendingConfirms(t, "model-a"))
+
+		// An alarm confirm that finished but whose own monitor step has not
+		// run yet still holds the alarm when another run of the model is
+		// monitored first; its step A then resets the monitor.
+		for range 2 {
+			pass()
+		}
+		assert.Empty(t, pendingConfirms(t, "model-a"))
+		pass()
+		confirms = pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		alarmConfirm := confirms[0].Id
+		require.Equal(t, alarmConfirm, modelStatusOf(t, "model-a").EAlarmRunId)
+		setPendingFpRunFinished(t, f, alarmConfirm, finishedRun{result: judge.ResultPass, p: 0.5, layers: 2})
+		pass()
+		assert.Empty(t, pendingConfirms(t, "model-a"), "the repeated alarm queues no second confirm")
+		assert.Equal(t, alarmConfirm, modelStatusOf(t, "model-a").EAlarmRunId)
+		require.NoError(t, runAfterAudit(ctx, alarmConfirm))
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]any{0.0, int64(0)}, [2]any{st.EValue, st.EAlarmRunId}, "the alarm's confirm reset the monitor")
+	})
+
+	t.Run("a failed state refresh loses no confirm", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		diagnoses := recordChannelDiagnoses(t)
+		// A run of the model's window whose purity flags are unreadable
+		// makes every state refresh fail after the monitor step committed.
+		insertFinishedRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2, flags: "{"})
+		reject := insertFinishedRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultReject, p: 0.001, layers: 2,
+			batches: []string{f.kbf[0]}})
+		err := runAfterAudit(ctx, reject.Id)
+		var stored *storedDataError
+		require.ErrorAs(t, err, &stored)
+		assert.Positive(t, getFpRun(t, reject.Id).MonitoredAt, "step A committed")
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1, "the REJECT's confirm committed with step A")
+		assert.Equal(t, [3]any{model.FpTriggerReject, confirmTriggerRefPrefix + strconv.FormatInt(reject.Id, 10), reject.Id},
+			[3]any{confirms[0].TriggerKind, confirms[0].TriggerRef, confirms[0].ConfirmOf})
+		assert.Equal(t, 1, modelStatusOf(t, "model-a").ConfirmAttempts)
+		assert.Equal(t, []string{fmt.Sprintf("model-a/reject/%d", reject.Id)}, diagnoses.take(), "step C's diagnosis follows the failed refresh")
+
+		// The run is monitored, so the maintenance replays nothing; a
+		// repeated pipeline starts nothing twice.
+		unmonitored, err := model.ListUnmonitoredFpRuns(0)
+		require.NoError(t, err)
+		assert.Len(t, unmonitored, 1, "only the run with unreadable flags is left")
+		assert.ErrorAs(t, runAfterAudit(ctx, reject.Id), &stored)
+		assert.Len(t, pendingConfirms(t, "model-a"), 1)
+		assert.Empty(t, diagnoses.take())
+	})
+
+	t.Run("a state kept before genesis", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		now := f.log.now.Load()
+		require.NoError(t, model.DB.Create(&model.FpPassiveAlarm{ModelKey: "model-a", Detector: "usage", Flag: FlagUsageInconsistent,
+			ExpiresAt: now + 86400, CreatedAt: now, LastSeenAt: now}).Error)
+		require.NoError(t, RefreshModelState(ctx, "model-a", now))
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [3]any{judge.StateInsufficient, model.FpModelStatusReasonTooFewPasses, int64(-1)},
+			[3]any{st.State, st.Reason, st.StateLogIndex}, "nothing is logged before genesis")
+		since := st.Since
+
+		// After genesis the first refresh logs the stored state and flags,
+		// though neither changed; the next one appends nothing.
+		f.openLog(t)
+		baseline, err := model.GetFpBaseline(f.baseline.Id)
+		require.NoError(t, err)
+		require.NoError(t, RefreshModelState(ctx, "model-a", now+60))
+		changes, indexes := stateChangeEntries(t, "model-a")
+		require.Len(t, changes, 1)
+		assert.Equal(t, StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: "", To: judge.StateInsufficient,
+			Reason: model.FpModelStatusReasonTooFewPasses, PurityFlags: []string{FlagUsageInconsistent}, At: now + 60,
+			AuditLogIndexes: []int64{}, BaselineLogIndex: baseline.LogIndex}, changes[0])
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]int64{indexes[0], since}, [2]int64{st.StateLogIndex, st.Since})
+		require.NoError(t, RefreshModelState(ctx, "model-a", now+120))
+		changes, _ = stateChangeEntries(t, "model-a")
+		assert.Len(t, changes, 1)
 	})
 
 	t.Run("baseline choice and notes", func(t *testing.T) {
@@ -13613,7 +13719,13 @@ func TestModelStatePipeline(t *testing.T) {
 		st := modelStatusOf(t, "model-a")
 		require.Equal(t, judge.StateConsistent, st.State)
 		assert.InDelta(t, float64(now-(logTestNow-500))/86400, st.BaselineAgeDays, 1e-9)
-		assert.JSONEq(t, `{"indistinguishable_from":[]}`, st.Notes)
+		// The notes: no indistinguishable model, no skipped layer (the runs
+		// carry no record), three unused batches of five uses per bank at
+		// two audits a day, and today's empty e2e pool under its cap.
+		assert.JSONEq(t, fmt.Sprintf(`{"indistinguishable_from":[],"skipped_layers":{},
+			"bank":{"kbf":{"eligible":3,"days":7},"fc":{"eligible":3,"days":7}},
+			"budget":{"day":%q,"spent":{"tokens":0,"usd":0},"reserved":{"tokens":0,"usd":0},"cap":{"tokens":3000000,"usd":0}}}`,
+			BudgetDayName(BudgetDayStart(now))), st.Notes)
 
 		openRouterData := maps.Clone(f.data)
 		openRouterData["source_type"] = SourceTypeOpenRouter
@@ -13655,10 +13767,10 @@ func TestModelStatePipeline(t *testing.T) {
 		f.setData(t, data)
 		require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"calibration": `{"distinguish":{"model-c":0.99,"model-d":0.2}}`}))
 		require.NoError(t, RefreshModelState(ctx, "model-a", now))
-		assert.JSONEq(t, `{"indistinguishable_from":["model-d"]}`, modelStatusOf(t, "model-a").Notes, "the baseline's vendor")
+		assert.JSONEq(t, `["model-d"]`, statusNote(t, modelStatusOf(t, "model-a"), "indistinguishable_from"), "the baseline's vendor")
 		require.NoError(t, model.UpdateFpAuditTarget(f.target.Id, map[string]any{"family": VendorGoogle}))
 		require.NoError(t, RefreshModelState(ctx, "model-a", now))
-		assert.JSONEq(t, `{"indistinguishable_from":["model-e"]}`, modelStatusOf(t, "model-a").Notes, "the target's family")
+		assert.JSONEq(t, `["model-e"]`, statusNote(t, modelStatusOf(t, "model-a"), "indistinguishable_from"), "the target's family")
 	})
 
 	t.Run("maintenance replay and sweep", func(t *testing.T) {
@@ -13683,10 +13795,31 @@ func TestModelStatePipeline(t *testing.T) {
 		out, err := StartAuditRun(rt.ctx, orphan.Id, now)
 		require.NoError(t, err)
 		require.True(t, out.Started)
+		// A run root cancelled with a slot in flight that no tick finalized,
+		// and a drift run cancelled while it ran, which only the drift
+		// part's finalize settles.
+		cancelled := rt.newRun(t, model.FpRunKindE2E, now)
+		out, err = StartAuditRun(rt.ctx, cancelled.Id, now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		lost := rt.claimPlanned(t, cancelled.Id, LayerFC)
+		ok, err := model.CancelFpRun(cancelled.Id, "root")
+		require.NoError(t, err)
+		require.True(t, ok)
+		// Cancelled at the fake clock's time, so the retention keeps its rows.
+		require.NoError(t, model.UpdateFpRun(cancelled.Id, map[string]any{"finished_at": now}))
+		drift := &model.FpRun{Kind: model.FpRunKindDrift, ModelKey: "model-a", Status: model.FpRunStatusCancelled, StartedAt: now,
+			LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(drift))
+		day := BudgetDayStart(now)
 		unmonitored := insertFinishedRun(t, rt.auditStartFixture, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2})
 		now = rt.log.now.Add(2 * 3600)
-		// A run whose window passed unstarted, and one still due.
+		// Runs whose window passed unstarted (an e2e and a channel run), and
+		// one still due.
 		missed := rt.newRun(t, model.FpRunKindE2E, now-3600)
+		missedChannel := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: "model-a", ChannelId: 3,
+			Status: model.FpRunStatusPending, ScheduledAt: now - 3600, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(missedChannel))
 		due := rt.newRun(t, model.FpRunKindConfirm, now+600)
 		var daily []int64
 		previous := dailyChannelDiagnosis
@@ -13698,19 +13831,47 @@ func TestModelStatePipeline(t *testing.T) {
 
 		summary, err := RunMaintenance(rt.ctx, now)
 		require.NoError(t, err)
-		assert.Equal(t, [5]int{1, 1, 1, 2, 0}, [5]int{summary.RunsInterrupted, summary.RunsMissed, summary.RunsReplayed,
-			summary.ChannelDiagnoses, summary.Errors})
+		assert.Equal(t, [6]int{1, 1, 2, 1, 2, 0}, [6]int{summary.RunsInterrupted, summary.CancelledFinalized, summary.RunsMissed,
+			summary.RunsReplayed, summary.ChannelDiagnoses, summary.Errors})
 		run := rt.run(t, orphan.Id)
 		assert.Equal(t, [3]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopInterrupted}, [3]any{run.Status, run.Result, run.DecisionReason})
-		assert.Equal(t, [2]string{model.FpRunStatusCancelled, model.FpRunStatusPending}, [2]string{rt.run(t, missed.Id).Status, rt.run(t, due.Id).Status})
+		assert.Equal(t, [3]string{model.FpRunStatusCancelled, model.FpRunStatusCancelled, model.FpRunStatusPending},
+			[3]string{rt.run(t, missed.Id).Status, rt.run(t, missedChannel.Id).Status, rt.run(t, due.Id).Status})
+
+		// The cancelled run is judged and settled by its finalize, with the
+		// worst-case charge of its lost slot in the ledger; the drift run
+		// is left unsettled for its own finalize.
+		stopped := rt.run(t, cancelled.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusCancelled, judge.ResultInconclusive, AuditStopCancelled},
+			[3]any{stopped.Status, stopped.Result, stopped.DecisionReason})
+		for _, r := range requireSettled(t, stopped) {
+			if r.Id == lost.Id {
+				assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true}, [3]any{r.Status, r.FailureClass, r.Estimated})
+			}
+		}
+		require.Positive(t, stopped.TokensUsed)
+		assert.Len(t, auditEntries(t, cancelled.Id), 1)
+		pools, err := model.ListFpBudgetDays(day, day)
+		require.NoError(t, err)
+		var e2ePool *model.FpBudgetDay
+		for i := range pools {
+			if pools[i].Pool == model.FpBudgetPoolE2E {
+				e2ePool = &pools[i]
+			}
+		}
+		require.NotNil(t, e2ePool)
+		assert.Equal(t, [2]int64{run.TokensUsed + stopped.TokensUsed, 0}, [2]int64{e2ePool.SpentTokens, e2ePool.ReservedTokens})
+		assert.Zero(t, rt.run(t, drift.Id).SettledAt)
 		replayed := rt.run(t, unmonitored.Id)
 		assert.Equal(t, [2]any{now, model.FpBHStateProvisionalDismissed}, [2]any{replayed.MonitoredAt, replayed.BhState})
 		st := modelStatusOf(t, "model-a")
-		assert.Equal(t, [3]any{run.FinishedAt, 2, 1}, [3]any{st.LastRunAt, st.Runs7d, st.Pass7d}, "the interrupted run is decided")
+		assert.Equal(t, [3]any{run.FinishedAt, 3, 1}, [3]any{st.LastRunAt, st.Runs7d, st.Pass7d}, "the interrupted and the cancelled run are decided")
 
 		summary, err = RunMaintenance(rt.ctx, now+60)
 		require.NoError(t, err)
-		assert.Equal(t, [3]int{0, 0, 0}, [3]int{summary.RunsInterrupted, summary.RunsMissed, summary.RunsReplayed}, "nothing is left")
+		assert.Equal(t, [5]int{0, 0, 0, 0, 0}, [5]int{summary.RunsInterrupted, summary.CancelledFinalized, summary.RunsMissed,
+			summary.RunsReplayed, summary.RunsSettled}, "nothing is left")
+		assert.Zero(t, rt.run(t, drift.Id).SettledAt)
 		assert.Equal(t, []int64{now, now + 60}, daily)
 
 		// A lab instance queues no daily channel diagnosis.
