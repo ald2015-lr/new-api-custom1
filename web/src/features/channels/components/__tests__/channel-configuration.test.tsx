@@ -2702,6 +2702,77 @@ test.each([
   }
 )
 
+test.each([
+  [
+    'a JSON syntax error in the JSON mode',
+    '{"alloy":"x",}',
+    'JSON',
+    'OpenAI voice mapping must be a JSON object of voice names and MiniMax voice IDs',
+  ],
+  [
+    'one name twice in the JSON mode',
+    '{"alloy":"x","Alloy":"y"}',
+    'JSON',
+    'Each voice name can be listed only once, whatever its letter case',
+  ],
+  [
+    'one name twice in the table',
+    '{"alloy":"x","Alloy":"y"}',
+    'Visual',
+    'Each voice name can be listed only once, whatever its letter case',
+  ],
+])(
+  'saving from another tab with %s in the voice mapping reveals the mapping and focuses its editor',
+  async (_case, text, mode, message) => {
+    const { user, requestTab } = await openMiniMaxVoiceMapping('{}')
+    await user.click(requestTab)
+    await typeMiniMaxVoiceMappingJSON(user, text)
+    const mapping = screen.getByRole('group', { name: MINIMAX_VOICE_MAPPING })
+    if (mode === 'Visual') {
+      await user.click(
+        within(mapping).getByRole('button', { name: 'Visual Mode' })
+      )
+    }
+    await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() =>
+      expect(requestTab).toHaveAttribute('aria-selected', 'true')
+    )
+    // The JSON text in the JSON mode, the first voice name in the table.
+    const editor =
+      mode === 'JSON'
+        ? within(mapping).getByRole('textbox', { name: 'JSON' })
+        : within(mapping).getAllByRole('textbox')[0]
+    await waitFor(() => expect(editor).toHaveFocus())
+    expect(editor).toHaveAttribute('aria-invalid', 'true')
+    expect(editor).toHaveAccessibleDescription(expect.stringContaining(message))
+  }
+)
+
+test('saving from another tab with an invalid status code mapping reveals the mapping and focuses its first code', async () => {
+  editingChannel = { ...editingChannel, status_code_mapping: '{"4xx":"500"}' }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  const code = screen.getByLabelText('Status Code Mapping')
+  await waitFor(() => expect(code).toHaveFocus())
+  expect(
+    screen.getByRole('tab', { name: /Request & Response/ })
+  ).toHaveAttribute('aria-selected', 'true')
+  expect(code).toHaveValue('4xx')
+  expect(code).toHaveAttribute('aria-invalid', 'true')
+  expect(code).toHaveAccessibleDescription(
+    expect.stringContaining(
+      'Status code mapping must use valid HTTP status codes'
+    )
+  )
+  expect(put).not.toHaveBeenCalled()
+})
+
 test('an OpenAI channel saved with a MiniMax voice mapping shows no voice mapping and saves its other settings without it', async () => {
   editingChannel = {
     ...editingChannel,
