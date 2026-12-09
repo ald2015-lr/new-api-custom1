@@ -146,6 +146,48 @@ it.each([
   expect(detail.summary).toBe(summary)
 })
 
+// The backend records these actions with exactly these parameters and never
+// a key, password or token value.
+it.each([
+  [
+    'fingerprint.audit_account.create',
+    { account_id: 7, user_id: 42, token_id: 91, group: 'vip' },
+    '创建指纹审计账号 7（用户 42，分组 vip）',
+  ],
+  [
+    'fingerprint.audit_account.rotate',
+    { account_id: 8, user_id: 43, token_id: 92, group: 'vip' },
+    '将分组 vip 的指纹审计账号轮换为账号 8（用户 43）',
+  ],
+  [
+    'fingerprint.audit_account.retire',
+    { account_id: 7, user_id: 42, token_id: 91, group: 'vip' },
+    '停用指纹审计账号 7（用户 42，分组 vip）',
+  ],
+  [
+    'fingerprint.log_keys',
+    { action: 'add_log_key', vkey_hash8: '1a2b3c4d' },
+    '更改透明日志密钥：add_log_key',
+  ],
+])(
+  'localizes the fingerprint audit summary for %s',
+  async (action, params, summary) => {
+    const i18n = createInstance()
+    await i18n.init({ lng: 'zh', resources: { zh } })
+    const detail = buildAuditDetails(
+      {
+        ...entry,
+        action,
+        route: '/api/fingerprints/admin/audit-accounts',
+        content: 'English export fallback',
+        other: { op: { action, params } },
+      },
+      i18n.t
+    )
+    expect(detail.summary).toBe(summary)
+  }
+)
+
 it.each([
   [[], 'No changes'],
   [
