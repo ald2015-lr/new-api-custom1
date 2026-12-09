@@ -830,13 +830,7 @@ func fingerprintSystemTaskHandlers() []service.SystemTaskHandler {
 	logTask := func(taskType string, run func(ctx context.Context) (any, error)) fingerprintTask {
 		return fingerprintTask{
 			taskType: taskType,
-			enabled: func() bool {
-				initialized, err := fingerprint.LogInitialized()
-				if err != nil {
-					common.SysError(common.LogText("fingerprint task schedule query %s failed: %v", taskType, err))
-				}
-				return initialized
-			},
+			enabled:  fingerprint.LogTaskEnabled,
 			interval: hourly,
 			run: func(ctx context.Context, _ func(done, total int)) (any, error) {
 				summary, err := run(ctx)

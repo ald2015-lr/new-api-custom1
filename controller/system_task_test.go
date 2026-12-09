@@ -222,6 +222,13 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 			})
 
 			t.Run("panicking tick", func(t *testing.T) {
+				// A due manual audit, which a tick would start.
+				setFeature(true)
+				target := &model.FpAuditTarget{ModelKey: "synthetic-panic-model", AuditGroup: "default"}
+				require.NoError(t, model.CreateFpAuditTarget(target))
+				_, err := fingerprint.EnqueueManualAudit(target.Id, 0)
+				require.NoError(t, err)
+				step()
 				var runs []model.FpRun
 				require.NoError(t, db.Order("id").Find(&runs).Error)
 				require.NotEmpty(t, runs)
@@ -352,8 +359,13 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				t.Setenv(fingerprint.DataKeyEnv, strings.Repeat("ab", 32))
 				setFeature(true)
 
+				// Before genesis the log tasks are off, an answer the schedule
+				// keeps for a minute; genesis drops it at once.
+				checkpoint := handlers[model.SystemTaskTypeFingerprintLogCheckpoint].(service.ScheduledSystemTaskHandler)
+				require.False(t, checkpoint.Enabled())
 				_, err = initFingerprintLog(context.Background())
 				require.NoError(t, err)
+				assert.True(t, checkpoint.Enabled(), "enabled right after genesis, at the same clock")
 				for _, taskType := range []string{model.SystemTaskTypeFingerprintLogCheckpoint,
 					model.SystemTaskTypeFingerprintLogAnchor, model.SystemTaskTypeFingerprintBatchLifecycle} {
 					queued, err := model.GetActiveSystemTask(taskType)

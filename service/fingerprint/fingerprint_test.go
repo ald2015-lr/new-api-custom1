@@ -13252,7 +13252,7 @@ func TestAuditDayPlanning(t *testing.T) {
 			{f.target.Id, 29, false, "Field {{field}} must be between {{min}} and {{max}}", outOfRange},
 			{f.target.Id, 1441, false, "Field {{field}} must be between {{min}} and {{max}}", outOfRange},
 			{f.target.Id + 1000, 0, false, errAuditTargetNotFound, map[string]any{"id": f.target.Id + 1000}},
-			{f.target.Id, 60, true, "Manual audits do not run on a lab instance", nil},
+			{f.target.Id, 60, true, "Only evaluation runs can be started on a lab instance", nil},
 		} {
 			if c.lab {
 				Configure(lab)

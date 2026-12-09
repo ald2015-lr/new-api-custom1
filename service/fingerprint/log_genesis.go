@@ -187,6 +187,9 @@ func InitLog(ctx context.Context) (LogInitResult, error) {
 		return LogInitResult{}, err
 	}
 	logInitializedCache.Store(nil)
+	auditTaskCache.Lock()
+	delete(auditTaskCache.entries, logTaskCacheKey)
+	auditTaskCache.Unlock()
 
 	// The log exists from here on. Logging late activations and signing
 	// the first checkpoint run again at every checkpoint task (and logging

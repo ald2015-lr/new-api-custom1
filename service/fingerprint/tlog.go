@@ -290,6 +290,18 @@ func LogInitialized() (bool, error) {
 	return true, nil
 }
 
+// logTaskCacheKey is the cachedTaskAnswer key of LogTaskEnabled.
+const logTaskCacheKey = "log"
+
+// LogTaskEnabled is Enabled() of the log's system tasks (checkpoint,
+// anchor, batch lifecycle): whether the log exists, cached for 60 s either
+// way because the scheduler asks every 15 s (dt §6.3). InitLog drops the
+// cached answer; a failed query is logged and answers false until the
+// minute has passed.
+func LogTaskEnabled() bool {
+	return cachedTaskAnswer(logTaskCacheKey, int64(logInitializedTTL/time.Second), CurrentDeps().Now().Unix(), LogInitialized)
+}
+
 // LogTreeHead returns the committed size and root of the log.
 func LogTreeHead() (int64, tlog.Hash, error) {
 	state, err := model.GetFpLogState(model.DB)

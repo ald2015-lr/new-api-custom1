@@ -761,9 +761,9 @@ func auditRunOptions(run *model.FpRun) (AuditRunOptions, error) {
 	return AuditRunOptions{CountBatchUse: true, WindowSeconds: progress.WindowSeconds}, nil
 }
 
-// ErrManualAuditOnLabInstance refuses a manual audit on a lab instance,
-// which starts evaluation runs only (dr §18).
-var ErrManualAuditOnLabInstance = common.NewMessage("Manual audits do not run on a lab instance")
+// ErrManualAuditOnLabInstance refuses a plain manual audit on a lab
+// instance, which starts evaluation runs only (dr §18, §25).
+var ErrManualAuditOnLabInstance = common.NewMessage("Only evaluation runs can be started on a lab instance")
 
 // A manual audit is due a minute after it is queued (dr §18); its own send
 // window, in minutes, has the bounds of audit_window_minutes.
