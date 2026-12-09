@@ -206,6 +206,8 @@ fingerprint.baseline_stale_subject: "模型指紋審計：模型 {{.Model}} 的�
 fingerprint.baseline_stale_content: "模型 {{.Model}} 的基準 {{.Id}}（來源 {{.Source}}）已過期（{{.Reason}}），在登記新基準之前，該模型的公開狀態為「證據不足：基準待更新」。請在「模型指紋 → 參考源」中查看重新登記的費用估算；確認之前不會產生任何花費。"
 fingerprint.baseline_aging_subject: "模型指紋審計：模型 {{.Model}} 的基準 {{.Id}} 久未驗證"
 fingerprint.baseline_aging_content: "模型 {{.Model}} 的基準 {{.Id}} 已有 {{.Days}} 天沒有通過漂移檢查。"
+fingerprint.baseline_not_accepted_subject: "模型指紋審計：模型 {{.Model}} 的基準未通過校準驗收"
+fingerprint.baseline_not_accepted_content: "模型 {{.Model}} 的基準 {{.Id}}（來源 {{.Source}}）的校準未通過驗收（{{.Failed}}），據此建立的基準沒有啟用；該模型繼續使用目前啟用的基準（如有）。"
 fingerprint.drift_failed_subject: "模型指紋審計：基準 {{.Id}} 的漂移檢查失敗"
 fingerprint.drift_failed_content: "基準 {{.Id}}（模型 {{.Model}}）的漂移檢查沒有得出結果，最近一次檢查為執行 {{.Run}}（{{.Class}}）。將在 24 小時後重試。"
 fingerprint.bank_low_subject: "模型指紋審計：模型 {{.Model}} 的探針庫即將不足"

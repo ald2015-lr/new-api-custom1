@@ -54,6 +54,9 @@ type RunSummary struct {
 	BatchIDs    []string `json:"batch_ids"`
 	Confirm     bool     `json:"confirm"`
 	BHDismissed bool     `json:"bh_dismissed"`
+	// BaselineID is the baseline the run was judged against (0 when
+	// unknown); only StateInput.StaleBaselines reads it.
+	BaselineID int64 `json:"baseline_id,omitempty"`
 }
 
 // StateInput is what NextModelState needs about one model and path. Runs
@@ -72,6 +75,12 @@ type StateInput struct {
 	IncidentOpen       bool         `json:"incident_open"`
 	IncidentResolvedAt int64        `json:"incident_resolved_at"`
 	Current            string       `json:"current"`
+	// StaleBaselines maps a baseline to when it was marked stale; nil
+	// unless the review re-check guard is on. A run judged against a
+	// baseline that was stale when it finished decides no review, and an
+	// open review closes unconfirmed when a baseline one of its REJECTs was
+	// judged against is marked stale.
+	StaleBaselines map[int64]int64 `json:"stale_baselines,omitempty"`
 }
 
 // IsBaselineFresh reports whether a baseline whose last passed drift check
@@ -91,6 +100,12 @@ func IsBaselineFresh(verifiedAt, now int64, th Thresholds) bool {
 //     non-overlapping batch): PASS dismisses the REJECT, REJECT confirms it
 //     and opens an "inconsistent" episode. Ordinary audits, inconclusive
 //     confirmations and confirmations that reuse a batch leave it open.
+//   - With StaleBaselines (the review re-check guard), a review also ends,
+//     unconfirmed, when a baseline one of its REJECTs was judged against is
+//     marked stale: the reference itself moved, so the REJECT is no
+//     evidence against the channel. A run judged against a baseline that
+//     was already stale when it finished neither opens, joins nor ends a
+//     review. Neither rule touches an open episode.
 //   - An episode lasts until InconsistentClearPasses consecutive PASS audits
 //     have run and its incident is handled (spec §4.2 rule 1); any other
 //     result restarts the count. A stored state "inconsistent" counts as an
@@ -232,6 +247,9 @@ func replay(in StateInput, th Thresholds) replayState {
 
 	for _, i := range r.order {
 		run := in.Runs[i]
+		if !r.episode && r.reviewOpen && r.reviewStaleAt(in) <= run.At {
+			r.closeReview()
+		}
 		if r.episode {
 			if run.Result == ResultPass {
 				r.streak++
@@ -242,6 +260,9 @@ func replay(in StateInput, th Thresholds) replayState {
 				r.episode, r.streak = false, 0
 				r.confirmedAt, r.confirmedRuns = math.MinInt64, nil
 			}
+			continue
+		}
+		if staleAt, ok := in.StaleBaselines[run.BaselineID]; ok && run.BaselineID != 0 && staleAt <= run.At {
 			continue
 		}
 		conclusive := run.Result == ResultPass || run.Result == ResultReject
@@ -255,7 +276,7 @@ func replay(in StateInput, th Thresholds) replayState {
 			} else {
 				r.confirmedAt = math.MinInt64
 			}
-			r.reviewOpen, r.reviewShown, r.reviewBatches, r.reviewRuns = false, false, nil, nil
+			r.closeReview()
 			continue
 		}
 		if run.Result == ResultReject {
@@ -265,5 +286,26 @@ func replay(in StateInput, th Thresholds) replayState {
 			r.reviewRuns = append(r.reviewRuns, i)
 		}
 	}
+	if !r.episode && r.reviewOpen && r.reviewStaleAt(in) <= in.Now {
+		r.closeReview()
+	}
 	return r
+}
+
+// closeReview ends the open review.
+func (r *replayState) closeReview() {
+	r.reviewOpen, r.reviewShown, r.reviewBatches, r.reviewRuns = false, false, nil, nil
+}
+
+// reviewStaleAt is the earliest time a baseline one of the open review's
+// REJECTs was judged against was marked stale (in.StaleBaselines), or
+// math.MaxInt64.
+func (r *replayState) reviewStaleAt(in StateInput) int64 {
+	at := int64(math.MaxInt64)
+	for _, i := range r.reviewRuns {
+		if staleAt, ok := in.StaleBaselines[in.Runs[i].BaselineID]; ok && in.Runs[i].BaselineID != 0 {
+			at = min(at, staleAt)
+		}
+	}
+	return at
 }

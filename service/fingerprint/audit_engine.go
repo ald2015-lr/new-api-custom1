@@ -29,6 +29,7 @@ import (
 	mrand "math/rand/v2"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -702,7 +703,8 @@ func nominalAuditSlots(def MethodDefinition, data BaselineData) []model.FpRunReq
 type StartOutcome struct {
 	// Started: the run is running with its plan written.
 	Started bool
-	// Deferred: an e2e run was moved behind a confirm of its model.
+	// Deferred: an e2e run was moved behind a confirm of its model, or a
+	// confirm waits for, or was rescheduled by, its review re-check.
 	Deferred bool
 	// Cancelled: the run was refused with Reason.
 	Cancelled bool
@@ -820,6 +822,11 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 		return StartOutcome{}, err
 	}
 
+	if run.Kind == model.FpRunKindConfirm && heldForRecheck(run) {
+		if err := ensureRecheckDrift(*decodeAuditProgress(run).Recheck, now); err != nil {
+			return StartOutcome{}, err
+		}
+	}
 	start := &auditStart{run: run, s: s, deps: CurrentDeps(), now: now, window: window, opts: opts, prep: prep, rand: newSecretRand(),
 		skipped: map[string]string{}}
 	var out StartOutcome
@@ -845,6 +852,9 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 				return err
 			}
 		}
+		if current.Kind == model.FpRunKindConfirm && heldForRecheck(current) {
+			return start.awaitRecheck(&out)
+		}
 		claimed, err := model.ClaimPendingFpRun(tx, current.Id, now)
 		if err != nil {
 			return err
@@ -863,12 +873,24 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	if err != nil {
 		return StartOutcome{}, err
 	}
-	if out.Lost || out.Deferred {
+	if out.Lost || out.Deferred || out.Cancelled {
 		return out, nil
 	}
 	out.Started, out.Skipped, out.Admission = true, start.skipped, start.admission
 	if err := NotifyBudgetOverdraft(start.admission); err != nil {
 		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
+	}
+	// dx §2.3: the audit account's balance, read from the database at the
+	// start; one below e2e_low_balance_quota is reported and the run goes on.
+	if acc := start.account; acc != nil && s.E2ELowBalanceQuota > 0 {
+		quota, err := model.GetUserQuota(acc.UserId, true)
+		if err == nil && quota < s.E2ELowBalanceQuota {
+			_, err = NotifyRoot(NoticeAuditAccountLowBalance, "account:"+strconv.FormatInt(acc.Id, 10),
+				map[string]any{"Id": acc.Id, "Quota": quota})
+		}
+		if err != nil {
+			common.SysError(common.LogText("fingerprint audit account %d balance check of run %d failed: %v", acc.Id, run.Id, err))
+		}
 	}
 	return out, nil
 }
@@ -977,11 +999,16 @@ type auditStart struct {
 // deferBehindConfirm moves an e2e run behind a pending or running confirm
 // of its model (dr §6.2 step 2): its start becomes the confirm's window end
 // plus 10 to 60 minutes, or the run is refused deferred_past_day when that
-// falls past its day.
+// falls past its day. A confirm held for its review re-check holds back no
+// e2e run.
 func (a *auditStart) deferBehindConfirm() (bool, error) {
 	confirms, err := model.ListActiveFpRunsOfModelTx(a.tx, a.run.ModelKey, []string{model.FpRunKindConfirm})
-	if err != nil || len(confirms) == 0 {
+	if err != nil {
 		return false, err
+	}
+	confirms = slices.DeleteFunc(confirms, func(c model.FpRun) bool { return heldForRecheck(&c) })
+	if len(confirms) == 0 {
+		return false, nil
 	}
 	confirmWindow := int64(a.s.ConfirmWindowMinutes) * 60
 	end := int64(0)
@@ -994,6 +1021,44 @@ func (a *auditStart) deferBehindConfirm() (bool, error) {
 		return false, refuse(AuditGateDeferredPastDay)
 	}
 	return true, model.UpdateFpRunTx(a.tx, a.run.Id, map[string]any{"scheduled_at": next})
+}
+
+// awaitRecheck is the start of a confirm held for its review re-check, in
+// the start transaction under the model's status row lock: it ends the hold
+// once the re-check is decided (resolveRecheckTx), cancelling the confirm
+// baseline_stale or rescheduling it like the confirm queue, and otherwise
+// moves the start recheckPollSeconds ahead. Nothing is claimed.
+func (a *auditStart) awaitRecheck(out *StartOutcome) error {
+	locked, err := model.LockFpRun(a.tx, a.run.Id)
+	if err != nil {
+		return err
+	}
+	outcome, err := resolveRecheckTx(a.tx, locked, a.now)
+	switch {
+	case err != nil:
+		return err
+	case outcome == RecheckOutcomeStale:
+		out.Cancelled, out.Reason = true, AuditGateBaselineStale
+		return nil
+	case outcome == "":
+		if err := model.UpdateFpRunTx(a.tx, a.run.Id, map[string]any{"scheduled_at": a.now + recheckPollSeconds}); err != nil {
+			return err
+		}
+	}
+	out.Deferred = true
+	return nil
+}
+
+// ensureRecheckDrift queues the drift check a held confirm waits for when
+// none was queued since its hold (the queue after the REJECT's commit
+// failed), read before the start transaction.
+func ensureRecheckDrift(hold ReviewRecheck, now int64) error {
+	outcome, _, _, err := recheckVerdict(model.DB, hold)
+	if err != nil || outcome != RecheckOutcomeMissing {
+		return err
+	}
+	_, err = queueRecheckDrift(hold.BaselineID, now)
+	return err
 }
 
 // begin runs the gates and writes the plan of the claimed run.
@@ -1461,9 +1526,14 @@ func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash stri
 	if a.run.TriggerKind == model.FpTriggerEval {
 		progress["eval"] = a.opts
 	}
-	// The triggers that joined the pending confirm stay with the run.
-	if joined := decodeAuditProgress(a.run).Joined; len(joined) > 0 {
-		progress["joined"] = joined
+	// The triggers that joined the pending confirm, and its review
+	// re-check, stay with the run.
+	stored := decodeAuditProgress(a.run)
+	if len(stored.Joined) > 0 {
+		progress["joined"] = stored.Joined
+	}
+	if stored.Recheck != nil {
+		progress["recheck"] = stored.Recheck
 	}
 	progressText, err := common.Marshal(progress)
 	if err != nil {

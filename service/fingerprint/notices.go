@@ -58,6 +58,7 @@ const (
 	NoticeBaselineStale          = "baseline_stale"
 	NoticeBaselineAging          = "baseline_aging"
 	NoticeDriftFailed            = "drift_failed"
+	NoticeBaselineNotAccepted    = "baseline_not_accepted"
 	NoticeBankLow                = "bank_low"
 	NoticeConfirmUnresolved      = "confirm_unresolved"
 	NoticeIncidentOpened         = "incident_opened"
@@ -146,6 +147,10 @@ var noticeKinds = map[string]noticeKind{
 		noticeForms("baseline:<id>", "Id", "Model", "Days")},
 	NoticeDriftFailed: {i18n.MsgFingerprintDriftFailedSubject, i18n.MsgFingerprintDriftFailedContent,
 		noticeForms("baseline:<id>", "Id", "Model", "Run", "Class")},
+	// The calibration acceptance gate of activation refused the baseline
+	// calibrated from baseline Id's answers; Failed: the failed criteria.
+	NoticeBaselineNotAccepted: {i18n.MsgFingerprintBaselineNotAcceptedSubject, i18n.MsgFingerprintBaselineNotAcceptedContent,
+		noticeForms("baseline:<id>", "Id", "Model", "Source", "Failed")},
 	// Eligible: batches left for the layer; Days: projected days until none.
 	NoticeBankLow: {i18n.MsgFingerprintBankLowSubject, i18n.MsgFingerprintBankLowContent,
 		noticeForms("bank:<layer>:<model_key>", "Model", "Layer", "Eligible", "Days")},

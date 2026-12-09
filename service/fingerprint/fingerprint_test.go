@@ -2154,6 +2154,41 @@ func TestReview(t *testing.T) {
 			assert.Equal(t, got.Open && got.Shown, state == judge.StatePendingReview, c.name)
 		}
 	}
+
+	// The review re-check guard (StaleBaselines): a review ends unconfirmed
+	// when a baseline one of its REJECTs was judged against is marked stale,
+	// and a run judged against a baseline already stale decides nothing;
+	// an episode confirmed before the baseline went stale stays. Without
+	// the map the same runs replay as before.
+	on := func(baseline int64, r judge.RunSummary) judge.RunSummary { r.BaselineID = baseline; return r }
+	for _, c := range []struct {
+		name          string
+		runs          []judge.RunSummary
+		stale         map[int64]int64
+		want, without judge.ReviewInfo
+	}{
+		{"the REJECT's baseline went stale", []judge.RunSummary{on(1, run(3, reject, "b"))}, map[int64]int64{1: at(2)}, closed,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b"}, Runs: []int{0}}},
+		{"a confirm against the stale baseline confirms nothing",
+			[]judge.RunSummary{on(1, run(3, reject, "b")), on(1, confirm(run(1, reject, "c")))}, map[int64]int64{1: at(2)}, closed,
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(1), Confirmed: []int{0, 1}}},
+		{"a REJECT against a stale baseline opens no review", []judge.RunSummary{on(1, run(1, reject, "b"))}, map[int64]int64{1: at(2)}, closed,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(1), BatchIDs: []string{"b"}, Runs: []int{0}}},
+		{"stale after the confirmation", []judge.RunSummary{on(1, run(3, reject, "b")), on(1, confirm(run(2, reject, "c")))}, map[int64]int64{1: at(1)},
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(2), Confirmed: []int{0, 1}},
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(2), Confirmed: []int{0, 1}}},
+		{"another baseline went stale", []judge.RunSummary{on(2, run(3, reject, "b"))}, map[int64]int64{1: at(2)},
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b"}, Runs: []int{0}},
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b"}, Runs: []int{0}}},
+	} {
+		in := judge.StateInput{Now: now, Runs: c.runs, BaselineFresh: true, StaleBaselines: c.stale}
+		assert.Equal(t, c.want, judge.Review(in, th), c.name)
+		in.StaleBaselines = nil
+		assert.Equal(t, c.without, judge.Review(in, th), c.name+", without the guard")
+	}
+	state, reason := judge.NextModelState(judge.StateInput{Now: now, Runs: []judge.RunSummary{on(1, run(3, reject, "b"))},
+		StaleBaselines: map[int64]int64{1: at(2)}}, th)
+	assert.Equal(t, [2]string{judge.StateInsufficient, "baseline_stale"}, [2]string{state, reason}, "the stale baseline rule")
 }
 
 // TestThresholdsValidate checks that a method version cannot carry a
@@ -3521,7 +3556,8 @@ func TestMethodVersions(t *testing.T) {
 		MixG1:       "attributed_else_envelope",
 		Monitor:     "reset_after_conclusive_alarm_confirm",
 		BH:          "utc_day_by_finish;provisional_at_finish;final_after_day_end",
-		Triggers:    AuditTriggers{ConfirmDelayMinutes: [2]int{5, 55}, ConfirmMaxPerReview: 3, LayerFlagCooldownHours: 24},
+		Triggers: AuditTriggers{ConfirmDelayMinutes: [2]int{5, 55}, ConfirmMaxPerReview: 3, LayerFlagCooldownHours: 24,
+			ReviewRecheck: &AuditReviewRecheck{ReuseHours: 24}},
 		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
 		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
 		Fillers:     "none",
@@ -3675,6 +3711,7 @@ func TestMethodVersions(t *testing.T) {
 		{"audit.l1.exclude_on_e2e", func(a *AuditSuite) { a.L1.ExcludeOnE2E = []string{"tok_missing"} }},
 		{"audit.l1.strings_per_round", func(a *AuditSuite) { a.L1.StringsPerRound = 11 }},
 		{"audit.triggers.confirm_delay_minutes", func(a *AuditSuite) { a.Triggers.ConfirmDelayMinutes = [2]int{55, 5} }},
+		{"audit.triggers.review_recheck.reuse_hours", func(a *AuditSuite) { a.Triggers.ReviewRecheck = &AuditReviewRecheck{} }},
 		{"audit.drift.fc_fraction", func(a *AuditSuite) { a.Drift.FCFraction = 0 }},
 		{"audit.channel_diag.fc_samples", func(a *AuditSuite) { a.ChannelDiag.FCSamples = 0 }},
 		{"audit.results_hash", func(a *AuditSuite) { a.ResultsHash = "probe-results-v1" }},
@@ -3710,6 +3747,35 @@ func TestMethodVersions(t *testing.T) {
 	_, err = ActivateMethod(badPassive, 660)
 	require.ErrorAs(t, err, &message)
 	assert.Equal(t, "passive.latency.latency_edges_ms", message.Params["name"])
+	// The calibration acceptance gate's INCONCLUSIVE limit is a share.
+	for _, bad := range []float64{-0.1, 1.5, math.NaN()} {
+		gate := CurrentMethodDefinition(s)
+		gate.Suite.Calibration.HonestInconclusiveMax = bad
+		_, err = ActivateMethod(gate, 665)
+		require.ErrorAs(t, err, &message, "%v", bad)
+		assert.Equal(t, "calibration.honest_inconclusive_max", message.Params["name"])
+	}
+	// The two guards beyond the phase-2 design (the review re-check and the
+	// calibration acceptance gate) are additive: a definition without them,
+	// as a version stored before them, keeps its bytes, so its suite hash
+	// still matches, and it reads back with both off.
+	without := CurrentMethodDefinition(s)
+	without.Suite.Audit.Triggers.ReviewRecheck, without.Suite.Calibration.HonestInconclusiveMax = nil, 0
+	withoutBytes, err := CanonicalJSON(without)
+	require.NoError(t, err)
+	withBytes, err := CanonicalJSON(CurrentMethodDefinition(s))
+	require.NoError(t, err)
+	for _, key := range []string{`"review_recheck":{"reuse_hours":24}`, `"honest_inconclusive_max":0.2`} {
+		assert.Contains(t, string(withBytes), key)
+		assert.NotContains(t, string(withoutBytes), strings.SplitN(key, ":", 2)[0])
+	}
+	var older MethodDefinition
+	require.NoError(t, common.UnmarshalJsonStr(string(withoutBytes), &older))
+	assert.Nil(t, older.Suite.Audit.Triggers.ReviewRecheck)
+	assert.Zero(t, older.Suite.Calibration.HonestInconclusiveMax)
+	olderBytes, err := CanonicalJSON(older)
+	require.NoError(t, err)
+	assert.Equal(t, string(withoutBytes), string(olderBytes))
 	// The tests must state the mode the audit suite sets for each layer.
 	unstated := CurrentMethodDefinition(s)
 	unstated.Tests["audit_lineup_mode"] = AuditModeScored
@@ -4513,7 +4579,8 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.InEpsilon(t, 1, report.Honest.PassRate+report.Honest.InconclusiveRate+report.Honest.Rate, referenceTolerance)
 	assert.LessOrEqual(t, report.Honest.Rate, 1.5*0.01, "phase-1 acceptance: honest false-positive rate at most 1.5 α")
 	assert.Equal(t, CalibrationAcceptance{MaxFPR: 1.5 * 0.01, FPR: report.Honest.Rate, HonestFPROK: true,
-		FPRUpper95: stats.ClopperPearsonUpper(report.Honest.Rejections, 200, 0.95), Upper95OK: report.Acceptance.FPRUpper95 <= 1.5*0.01}, report.Acceptance)
+		FPRUpper95: stats.ClopperPearsonUpper(report.Honest.Rejections, 200, 0.95), Upper95OK: report.Acceptance.FPRUpper95 <= 1.5*0.01,
+		Gate: &CalibrationGate{MaxInconclusive: 0.2, InconclusiveRate: report.Honest.InconclusiveRate, InconclusiveOK: true, Accepted: true, Failed: []string{}}}, report.Acceptance)
 	assert.NotContains(t, report.Notes, "fc_layer_mostly_untested")
 	assert.Equal(t, [2]int{200 * 8, 0}, [2]int{report.Honest.FCQuestionsDrawn, report.Honest.FCWithReplacement},
 		"20 holdout answers per question give every simulated audit 10 answers without replacement")
@@ -4659,6 +4726,101 @@ func TestRegistrationEndToEnd(t *testing.T) {
 		}
 	}
 	assert.Equal(t, len(blankData.FC.Counts)*(f.settings.FCReferenceSamples-5), invalidRows)
+}
+
+// TestRegistrationCalibrationGate checks the calibration acceptance gate on
+// the registration path (an operator decision beyond the phase-2 design): a
+// registration whose calibration passes the gate activates its baseline,
+// whose log entry shows the acceptance. Registered again under a method
+// version that simulates 20 honest audits, too few to bound the
+// false-positive rate, the registration succeeds with its baseline left
+// partial and the previous baseline active: the run's error, the report's
+// notes and the baseline_not_accepted notice name the failed criterion with
+// its numbers, and the baseline's entry shows it not activatable. A method
+// version without the gate activates such a baseline as before.
+func TestRegistrationCalibrationGate(t *testing.T) {
+	f := newRegistrationFixture(t)
+	deps := *configuredDeps.Load()
+	deps.NotifyRoot = func(string, func(string) (string, string)) int { return 1 }
+	Configure(deps)
+	opts := f.options
+	opts.Layers = []string{LayerL1, LayerKBF, LayerFC}
+	register := func() (*model.FpRun, *model.FpBaseline, CalibrationReport) {
+		t.Helper()
+		plan, run := f.startRun(t, opts)
+		require.True(t, plan.Activates)
+		require.NoError(t, RunRegistration(context.Background(), run.Id, nil))
+		run, err := model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		require.Equal(t, model.FpRunStatusSucceeded, run.Status)
+		baseline, err := model.GetFpBaseline(run.BaselineId)
+		require.NoError(t, err)
+		var report CalibrationReport
+		require.NoError(t, common.UnmarshalJsonStr(string(baseline.Calibration), &report))
+		return run, baseline, report
+	}
+	entry := func(b *model.FpBaseline) CalibrationPublic {
+		t.Helper()
+		method, err := model.GetFpMethodVersionTx(model.DB, b.MethodVersion)
+		require.NoError(t, err)
+		app, err := newBaselineAppend(b, method, 1, model.FpLogIndexNone)
+		require.NoError(t, err)
+		var body BaselineBody
+		require.NoError(t, common.UnmarshalJsonStr(testJSON(t, app.Body), &body))
+		return body.Calibration
+	}
+	active := func() int64 {
+		t.Helper()
+		b, err := model.GetActiveFpBaseline("model-a", SourceTypeOfficial)
+		require.NoError(t, err)
+		require.NotNil(t, b)
+		return b.Id
+	}
+
+	run, good, report := register()
+	assert.Equal(t, model.FpBaselineStatusActive, good.Status)
+	assert.Empty(t, run.Error)
+	gate := report.Acceptance.Gate
+	require.NotNil(t, gate)
+	assert.Equal(t, [3]any{true, true, []string{}}, [3]any{gate.Accepted, gate.InconclusiveOK, gate.Failed})
+	assert.Equal(t, CalibrationAcceptancePublic{MaxFPR: report.Acceptance.MaxFPR, HonestFPROK: true, Upper95OK: true,
+		InconclusiveRate: report.Honest.InconclusiveRate, MaxInconclusive: 0.2, InconclusiveOK: true, Accepted: true}, *entry(good).Acceptance)
+	assert.True(t, entry(good).Activatable)
+
+	// Twenty honest simulated audits cannot show the bound: their upper 95%
+	// bound without a false positive is 1-0.05^(1/20) ≈ 0.139.
+	f.settings.HonestControlRuns = 20
+	_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
+	require.NoError(t, err)
+	run, refused, report := register()
+	failed := fmt.Sprintf("honest_fpr_upper95=%.4f>0.0150", stats.ClopperPearsonUpper(0, 20, 0.95))
+	assert.Equal(t, model.FpBaselineStatusPartial, refused.Status)
+	assert.Equal(t, good.Id, active(), "the previous baseline stays active")
+	assert.Positive(t, report.Honest.PassRate, "the phase-2 criterion alone would activate it")
+	require.NotNil(t, report.Acceptance.Gate)
+	assert.Equal(t, []string{failed}, report.Acceptance.Gate.Failed)
+	assert.Contains(t, report.Notes, "not_activated_calibration_acceptance: "+failed)
+	assert.Equal(t, fmt.Sprintf("Baseline %d was not activated: its calibration failed the acceptance (%s)", refused.Id, failed), run.Error)
+	assert.JSONEq(t, fmt.Sprintf(`{"Id":%d,"Model":"model-a","Source":"official","Failed":%q}`, refused.Id, failed),
+		noticeDetail(t, NoticeBaselineNotAccepted, baselineSubject(refused.Id)))
+	calibration := entry(refused)
+	assert.False(t, calibration.Activatable)
+	require.NotNil(t, calibration.Acceptance)
+	assert.Equal(t, [3]bool{true, false, false}, [3]bool{calibration.Acceptance.HonestFPROK, calibration.Acceptance.Upper95OK, calibration.Acceptance.Accepted})
+
+	// The same under a method version without the gate.
+	ungated := CurrentMethodDefinition(&f.settings)
+	ungated.Suite.Calibration.HonestInconclusiveMax = 0
+	_, err = ActivateMethod(ungated, CurrentDeps().Now().Unix())
+	require.NoError(t, err)
+	run, activated, report := register()
+	assert.Equal(t, model.FpBaselineStatusActive, activated.Status)
+	assert.Equal(t, activated.Id, active())
+	assert.Empty(t, run.Error)
+	assert.Nil(t, report.Acceptance.Gate)
+	assert.False(t, report.Acceptance.Upper95OK)
+	assert.Nil(t, entry(activated).Acceptance)
+	assert.True(t, entry(activated).Activatable)
 }
 
 // TestRegistrationKBFBudgetCountsActualFCCost checks the budget check of the
@@ -5664,8 +5826,9 @@ func TestLineupPool(t *testing.T) {
 // its drift check, and calibrates it again (not the legacy report). It is
 // refused for a logged baseline, a batch that is no longer a draft, a
 // created transparency log, a baseline that is not active or stale or has
-// no FC layer, a method without an audit suite and one that does not treat
-// empty FC answers as invalid. A stale baseline is derived stale. After
+// no FC layer, a method without an audit suite, one that does not treat
+// empty FC answers as invalid, and a new calibration that fails the
+// acceptance gate (root is told). A stale baseline is derived stale. After
 // genesis the derived baseline's new FC drafts and the KBF drafts it lists
 // can be committed under it.
 func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
@@ -5737,8 +5900,9 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 	require.NoError(t, model.UpdateFpBaseline(original.Id, map[string]any{"data": model.LongText(legacyText), "sample_count": original.SampleCount + blanks,
 		"calibration": model.LongText(legacyCalibration), "verified_at": verifiedAt, "drift_run_id": driftRunID}))
 
-	// From here on no upstream may be called.
+	// From here on no upstream may be called; the root notices are kept.
 	deps := *configuredDeps.Load()
+	deps.NotifyRoot = func(string, func(string) (string, string)) int { return 1 }
 	executors := 0
 	deps.NewExecutor = func(*model.FpReference) (ProbeExecutor, error) {
 		executors++
@@ -5794,14 +5958,36 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 			_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
 			require.NoError(t, err)
 		}, errMethodEmptyRule},
+		// The calibration acceptance gate (an operator decision beyond the
+		// phase-2 design): 20 honest simulated audits cannot bound the
+		// false-positive rate.
+		{"the calibration fails the acceptance", func() {
+			few := f.settings
+			few.HonestControlRuns = 20
+			_, err := ActivateMethod(CurrentMethodDefinition(&few), CurrentDeps().Now().Unix())
+			require.NoError(t, err)
+		}, func() {
+			_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
+			require.NoError(t, err)
+		}, errBaselineDeriveNotAccepted},
 	}
+	failed := fmt.Sprintf("honest_fpr_upper95=%.4f>0.0150", stats.ClopperPearsonUpper(0, 20, 0.95))
 	for _, c := range refusals {
 		c.change()
 		_, err := DeriveBaselineFCEmptyInvalid(context.Background(), original.Id)
-		key, _ := fpMessageKey(t, err)
+		key, params := fpMessageKey(t, err)
 		assert.Equal(t, c.key, key, c.name)
+		if c.key == errBaselineDeriveNotAccepted {
+			assert.Equal(t, failed, params["criteria"])
+		}
 		c.undo()
 	}
+	assert.JSONEq(t, fmt.Sprintf(`{"Id":%d,"Model":"model-a","Source":"official","Failed":%q}`, original.Id, failed),
+		noticeDetail(t, NoticeBaselineNotAccepted, baselineSubject(original.Id)), "root is told")
+	unchanged, err := model.GetFpBaseline(original.Id)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{model.FpBaselineStatusActive, string(legacyText)}, [2]any{unchanged.Status, string(unchanged.Data)},
+		"a refusal leaves the baseline as it was")
 	var baselines int64
 	require.NoError(t, model.DB.Model(&model.FpBaseline{}).Count(&baselines).Error)
 	assert.Equal(t, int64(1), baselines, "a refusal creates nothing")
@@ -6138,6 +6324,134 @@ func TestCalibrationHonestControl(t *testing.T) {
 	broken.P0 = math.NaN()
 	_, err = Calibrate(CalibrationInput{Scope: "nan", KBF: &broken}, def, Deps{})
 	assert.Error(t, err)
+}
+
+// TestCalibrationAcceptanceGate checks the calibration acceptance gate of
+// baseline activation (an operator decision beyond the phase-2 design): a
+// calibration is accepted when its honest false-positive rate and that
+// rate's one-sided upper 95% bound are both within 1.5 α and at most 20%
+// of its honest simulated audits are INCONCLUSIVE; each failed criterion is
+// listed with its numbers. On synthetic pools, one shaped like a baseline
+// whose FC layer can be tested in one batch of five (most honest audits
+// INCONCLUSIVE, though some pass, which the phase-2 criterion accepts) and
+// one whose honest answers disagree far more often than registered (false
+// positives) are refused, while one whose FC layer is always testable keeps
+// the INCONCLUSIVE criterion; a method without the limit computes no gate.
+func TestCalibrationAcceptanceGate(t *testing.T) {
+	maxFPR := 1.5 * 0.01
+	noFP, oneFP := stats.ClopperPearsonUpper(0, 200, 0.95), stats.ClopperPearsonUpper(1, 200, 0.95)
+	require.LessOrEqual(t, noFP, maxFPR)
+	require.Greater(t, oneFP, maxFPR, "one false positive in 200 honest audits cannot show the bound")
+	for _, c := range []struct {
+		name         string
+		fpr, upper   float64
+		inconclusive float64
+		failed       []string
+	}{
+		{"accepted", 0, noFP, 0.05, []string{}},
+		{"at the INCONCLUSIVE limit", 0, noFP, 0.2, []string{}},
+		{"one false positive in 200", 0.005, oneFP, 0.05, []string{fmt.Sprintf("honest_fpr_upper95=%.4f>0.0150", oneFP)}},
+		{"170 of 200 INCONCLUSIVE", 0, noFP, 170.0 / 200, []string{"honest_inconclusive=0.8500>0.2000"}},
+		{"every criterion", 0.02, 0.04, 0.5, []string{"honest_fpr=0.0200>0.0150", "honest_fpr_upper95=0.0400>0.0150", "honest_inconclusive=0.5000>0.2000"}},
+	} {
+		a := CalibrationAcceptance{MaxFPR: maxFPR, FPR: c.fpr, FPRUpper95: c.upper, HonestFPROK: c.fpr <= maxFPR, Upper95OK: c.upper <= maxFPR}
+		a.Gate = newCalibrationGate(a, c.inconclusive, 0.2)
+		assert.Equal(t, &CalibrationGate{MaxInconclusive: 0.2, InconclusiveRate: c.inconclusive, InconclusiveOK: c.inconclusive <= 0.2,
+			Accepted: len(c.failed) == 0, Failed: c.failed}, a.Gate, c.name)
+		assert.Equal(t, strings.Join(c.failed, ", "), a.Refusal(), c.name)
+	}
+	assert.Empty(t, CalibrationAcceptance{MaxFPR: maxFPR, FPR: 0.5}.Refusal(), "no gate, no refusal")
+
+	s := *operation_setting.GetFingerprintSetting()
+	s.HonestControlRuns, s.SubstitutionControlRuns = 200, 20
+	def := CurrentMethodDefinition(&s)
+	require.Equal(t, 0.2, def.Suite.Calibration.HonestInconclusiveMax)
+	rng := stats.NewSeededRand(2026)
+	// kbfPool is three KBF batches of 60 items registered at a 3%
+	// disagreement, whose honest answers disagree at the given rate.
+	kbfPool := func(disagree float64) *KBFPool {
+		pool := &KBFPool{ItemsPerRequest: 1, Honest: map[string][]KBFAnswer{}}
+		for b := range 3 {
+			var batch []string
+			for i := range 60 {
+				id := fmt.Sprintf("item-%d-%02d", b, i)
+				batch = append(batch, id)
+				if rng.Float64() < 0.03 {
+					pool.KSelf++
+				}
+				pool.NSelf++
+				for range 4 {
+					pool.Honest[id] = append(pool.Honest[id], KBFAnswer{Valid: true, Match: rng.Float64() >= disagree})
+				}
+			}
+			pool.Batches = append(pool.Batches, batch)
+		}
+		pool.P0 = judge.KBFP0(pool.KSelf, pool.NSelf, def.Thresholds)
+		return pool
+	}
+	// fcPool is five FC batches of 8 questions whose honest answers fit the
+	// reference; only the first testable batches have holdout answers, so
+	// an audit that draws another has no valid FC layer.
+	fcPool := func(testable int) *FCPool {
+		fc := &FCPool{Categories: map[string][]string{}, Separate: map[string]int{}, Reference: map[string][]int{}, Honest: map[string][]string{}}
+		for b := range 5 {
+			var batch []string
+			for q := range 8 {
+				id := fmt.Sprintf("question-%d-%d", b, q)
+				batch = append(batch, id)
+				fc.Categories[id], fc.Separate[id], fc.Reference[id] = []string{"a", "b"}, 2, []int{150, 150, 0}
+				if b < testable {
+					for range 20 {
+						fc.Honest[id] = append(fc.Honest[id], []string{"a", "b"}[rng.IntN(2)])
+					}
+				}
+			}
+			fc.Batches = append(fc.Batches, batch)
+		}
+		return fc
+	}
+	calibrate := func(in CalibrationInput, def MethodDefinition) CalibrationReport {
+		t.Helper()
+		in.Scope, in.ModelKey = "synthetic", "model-a"
+		report, err := Calibrate(in, def, Deps{Seed: 5})
+		require.NoError(t, err)
+		require.Equal(t, 200, report.Honest.Runs)
+		return report
+	}
+
+	shaped := calibrate(CalibrationInput{KBF: kbfPool(0.03), FC: fcPool(1)}, def)
+	honest := shaped.Honest
+	assert.InDelta(t, 0.8, honest.InconclusiveRate, 0.1, "an FC layer in one audit of five")
+	assert.Positive(t, honest.PassRate, "the phase-2 criterion would activate it")
+	assert.Positive(t, honest.Layers[judge.LayerFC].Valid)
+	gate := shaped.Acceptance.Gate
+	require.NotNil(t, gate)
+	assert.Equal(t, [4]any{0.2, honest.InconclusiveRate, false, false}, [4]any{gate.MaxInconclusive, gate.InconclusiveRate, gate.InconclusiveOK, gate.Accepted})
+	assert.Contains(t, gate.Failed, fmt.Sprintf("honest_inconclusive=%.4f>0.2000", honest.InconclusiveRate))
+	assert.Contains(t, shaped.Acceptance.Refusal(), "honest_inconclusive=")
+
+	cheating := calibrate(CalibrationInput{KBF: kbfPool(0.25), FC: fcPool(5)}, def)
+	acceptance := cheating.Acceptance
+	assert.Greater(t, acceptance.FPR, maxFPR, "the honest answers disagree far more often than registered")
+	require.NotNil(t, acceptance.Gate)
+	assert.False(t, acceptance.Gate.Accepted)
+	assert.Equal(t, []string{fmt.Sprintf("honest_fpr=%.4f>0.0150", acceptance.FPR), fmt.Sprintf("honest_fpr_upper95=%.4f>0.0150", acceptance.FPRUpper95)},
+		acceptance.Gate.Failed[:2])
+
+	testable := calibrate(CalibrationInput{KBF: kbfPool(0.03), FC: fcPool(5)}, def)
+	gate = testable.Acceptance.Gate
+	require.NotNil(t, gate)
+	assert.LessOrEqual(t, testable.Honest.InconclusiveRate, 0.2)
+	assert.True(t, gate.InconclusiveOK)
+	assert.Equal(t, testable.Acceptance.HonestFPROK && testable.Acceptance.Upper95OK, gate.Accepted)
+
+	// A method version without the limit (stored before the gate) has no
+	// gate and refuses nothing.
+	ungated := CurrentMethodDefinition(&s)
+	ungated.Suite.Calibration.HonestInconclusiveMax = 0
+	old := calibrate(CalibrationInput{KBF: kbfPool(0.03), FC: fcPool(1)}, ungated)
+	assert.Nil(t, old.Acceptance.Gate)
+	assert.Empty(t, old.Acceptance.Refusal())
 }
 
 // fpPhase2AddedColumns are the columns phase 2 adds to the tables of phase 1.
@@ -8617,6 +8931,18 @@ func TestLogEntryBuilders(t *testing.T) {
 			`{"body":{"checkpoint_sha256":"22","checkpoint_size":12,"ots":[{"calendar":"https://ots.example.test","submitted_at":1800000000}],"rekor":{"integrated_time":1800000000,"log_index":44,"url":"https://rekor.example.test","uuid":"33"}},"schema":"fp-log/v1","time":1800000000,"type":"anchor"}`},
 		{LogEntryAnnotation, AnnotationBody{TargetLogIndex: 4, Note: "Re-checked <model-a> & \"quoted\"\nsecond line", At: logTestNow},
 			`{"body":{"at":1800000000,"note":"Re-checked <model-a> & \"quoted\"\nsecond line","target_log_index":4},"schema":"fp-log/v1","time":1800000000,"type":"annotation"}`},
+		// The fields of the two guards beyond the phase-2 design: the
+		// calibration acceptance of a baseline and why a drift check ran.
+		{LogEntryBaseline, BaselineBody{BaselineID: 8, Model: "model-a", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI,
+			Protocol: string(ProtocolOpenAIChat), MethodVersion: "v2", MethodLogIndex: 1, CapturedAt: logTestNow, Profile: []byte(`{}`),
+			DataSHA256: "bb", L1: map[string]int{"tok_a": 5},
+			Calibration: CalibrationPublic{HonestRuns: 200, PassRate: 0.18, Distinguish: map[string]float64{}, Acceptance: &CalibrationAcceptancePublic{
+				MaxFPR: 0.015, HonestFPROK: true, Upper95OK: true, InconclusiveRate: 0.82, MaxInconclusive: 0.2}},
+			SupersedesLogIndex: -1},
+			`{"body":{"baseline_id":8,"calibration":{"acceptance":{"accepted":false,"honest_fpr_ok":true,"inconclusive_ok":false,"inconclusive_rate":0.82,"max_fpr":0.015,"max_inconclusive":0.2,"upper95_ok":true},"activatable":false,"distinguish":{},"honest_fpr":0,"honest_fpr_upper95":0,"honest_runs":200,"pass_rate":0.18},"captured_at":1800000000,"data_sha256":"bb","l1":{"tok_a":5},"method_log_index":1,"method_version":"v2","model":"model-a","profile":{},"protocol":"openai_chat","source_type":"official","supersedes_log_index":-1,"vendor":"openai"},"schema":"fp-log/v1","time":1800000000,"type":"baseline"}`},
+		{LogEntryDrift, DriftBody{Model: "model-a", SourceType: SourceTypeOfficial, BaselineLogIndex: 2, MethodVersion: "v2", MethodLogIndex: 1,
+			RunID: 12, CheckedAt: logTestNow, Layers: []AuditLayer{}, Decision: "stale", TriggerKind: model.FpTriggerReviewRecheck},
+			`{"body":{"baseline_log_index":2,"checked_at":1800000000,"decision":"stale","layers":[],"method_log_index":1,"method_version":"v2","model":"model-a","p_drift":null,"run_id":12,"source_type":"official","trigger_kind":"review_recheck"},"schema":"fp-log/v1","time":1800000000,"type":"drift"}`},
 	}
 	var commitIndex int64
 	for _, c := range cases {
@@ -11317,6 +11643,8 @@ func TestRootNotices(t *testing.T) {
 		{NoticeBaselineStale, "baseline:3", map[string]any{"Id": 3, "Model": modelKey, "Source": "official", "Reason": "drift_reject"}},
 		{NoticeBaselineAging, "baseline:4", map[string]any{"Id": 4, "Model": modelKey, "Days": 10}},
 		{NoticeDriftFailed, "baseline:5", map[string]any{"Id": 5, "Model": modelKey, "Run": 77, "Class": "timeout"}},
+		{NoticeBaselineNotAccepted, "baseline:6", map[string]any{"Id": 6, "Model": modelKey, "Source": "official",
+			"Failed": "honest_fpr_upper95=0.0235>0.0150, honest_inconclusive=0.8200>0.2000"}},
 		{NoticeBankLow, "bank:kbf:" + modelKey, map[string]any{"Model": modelKey, "Layer": "kbf", "Eligible": 1, "Days": 3}},
 		{NoticeConfirmUnresolved, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 78, "Attempts": 3}},
 		{NoticeIncidentOpened, "incident:9", map[string]any{"Id": 9, "Model": modelKey, "Path": "e2e"}},
@@ -11354,7 +11682,7 @@ func TestRootNotices(t *testing.T) {
 		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
 		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
 	}
-	assert.Len(t, rendered, 32)
+	assert.Len(t, rendered, 33)
 	for kind := range noticeKinds {
 		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
 	}
@@ -13014,6 +13342,14 @@ func TestAuditDayPlanning(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, cancelled)
 
+		// A confirm held for its review re-check (an operator decision
+		// beyond the phase-2 design) holds back no e2e run: the run below
+		// starts.
+		held := f.newRun(t, model.FpRunKindConfirm, now+recheckPollSeconds)
+		require.NoError(t, model.UpdateFpRun(held.Id, map[string]any{"progress": testJSON(t, map[string]any{
+			"recheck": ReviewRecheck{BaselineID: f.baseline.Id, RunID: 1, Since: now - secondsPerDay, At: now}})}))
+		require.True(t, heldForRecheck(getRun(held.Id)))
+
 		// Two nodes start the same run: one claims it, the other loses.
 		run := f.newRun(t, model.FpRunKindE2E, now)
 		before := uses()
@@ -13034,6 +13370,9 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.True(t, out.Admission.Admitted && out.Admission.RefAdmitted)
 		assert.Empty(t, out.Skipped)
 		assert.Equal(t, StartOutcome{Lost: true}, start(run, now), "a started run is not started again")
+		cancelled, err = model.CancelFpRun(held.Id, AuditStopCancelled)
+		require.NoError(t, err)
+		require.True(t, cancelled)
 
 		stored := getRun(run.Id)
 		assert.Equal(t, model.FpRunStatusRunning, stored.Status)
@@ -13909,23 +14248,35 @@ func requireSettled(t *testing.T, run *model.FpRun) []model.FpRunRequest {
 }
 
 // TestAuditRunEndToEnd runs audits through the tick engine with fake sides
-// on the configured database (dr §6.6-§8): the start, every slot claimed
-// before it is sent and charged after, the compound LINEUP and L0 slots,
-// the finalize with its judgement, flags, attribution and mix, one audit
-// entry per run (a second finalize appends nothing), the confirm of a
-// REJECT, stops at the first tick and mid-run, a slot left sent by a crash,
-// three failed finalizes and their replay, a lab run without an entry, and
-// two concurrent ticks that send each slot once and finalize the run once.
+// on the configured database (dr §6.6-§8): the start with the audit
+// account's low-balance notice (dx §2.3), every slot claimed before it is
+// sent and charged after, the compound LINEUP and L0 slots, the finalize
+// with its judgement, flags, attribution and mix, one audit entry per run
+// (a second finalize appends nothing), the confirm of a REJECT, stops at
+// the first tick and mid-run, a slot left sent by a crash, three failed
+// finalizes and their replay, a lab run without an entry, and two
+// concurrent ticks that send each slot once and finalize the run once.
 func TestAuditRunEndToEnd(t *testing.T) {
 	t.Run("honest", func(t *testing.T) {
 		rt := newAuditRunTest(t)
 		var piped []int64
 		rt.pipeline(t, &piped)
+		// dx §2.3: the audit account's user has 100 quota left, below the
+		// low-balance setting of 500.
+		require.NoError(t, model.DB.Create(&model.User{Id: 7, Username: "audit-7", DisplayName: "audit-7", Group: auditDefaultGroup,
+			Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100}).Error)
+		setFingerprintOptions(t, map[string]string{"e2e_low_balance_quota": "500"})
+		var account model.FpAuditAccount
+		require.NoError(t, model.DB.Where("user_id = ?", 7).First(&account).Error)
 		start := rt.log.now.Load()
 		created := rt.newRun(t, model.FpRunKindE2E, start)
 		total := rt.runToEnd(t, model.FpRunKindE2E, created.Id)
 		assert.Equal(t, [3]int{1, 1, 0}, [3]int{total.RunsStarted, total.RunsFinalized, total.Stops})
 		assert.Equal(t, []int64{created.Id}, piped, "the post-audit pipeline ran once, after the finalize")
+		// The start read the balance from the database and told root; the
+		// run went on.
+		assert.JSONEq(t, fmt.Sprintf(`{"Id":%d,"Quota":100}`, account.Id),
+			noticeDetail(t, NoticeAuditAccountLowBalance, "account:"+strconv.FormatInt(account.Id, 10)))
 
 		run := rt.run(t, created.Id)
 		assert.Equal(t, [4]any{model.FpRunStatusSucceeded, judge.ResultPass, "valid_layers", 2},
@@ -14737,8 +15088,9 @@ func (r *diagnosisRecorder) take() []string {
 // nothing behind. Synthetic runs check the passive flag entries, the
 // confirm retries and their cap, the closing confirm, the provisional and
 // final BH dismissal, the e-value alarm and its reset, a run without a
-// valid layer, the baseline choice and the notes, and the maintenance
-// replay and sweeps.
+// valid layer, the baseline choice and the notes, the review re-check
+// guard (its reuse window, one check per baseline, the held confirm's
+// start and an INCONCLUSIVE check), and the maintenance replay and sweeps.
 func TestModelStatePipeline(t *testing.T) {
 	ctx := context.Background()
 
@@ -15057,6 +15409,180 @@ func TestModelStatePipeline(t *testing.T) {
 			[4]any{last.From, last.To, last.At, last.AuditLogIndexes}, "unlogged runs are not cited")
 		assert.Empty(t, diagnoses.take())
 		assert.Empty(t, pendingConfirms(t, "model-a"))
+	})
+
+	// The review re-check guard (an operator decision beyond the phase-2
+	// design), on synthetic runs: the confirm of an e2e REJECT whose
+	// baseline was neither captured nor passed a drift check within the
+	// reuse window (24 hours) before the REJECT started waits for a drift
+	// check of that baseline, queued with trigger review_recheck; within
+	// the window the confirm is queued as without the guard, and so it is
+	// under a method without the guard.
+	reviewReject := func(t *testing.T, f *auditStartFixture, batches ...string) *model.FpRun {
+		t.Helper()
+		return finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultReject, p: 0.001, layers: 2, batches: batches})
+	}
+	pendingDrifts := func(t *testing.T) []model.FpRun {
+		t.Helper()
+		var runs []model.FpRun
+		require.NoError(t, model.DB.Where("kind = ? AND status = ?", model.FpRunKindDrift, model.FpRunStatusPending).Order("id").Find(&runs).Error)
+		return runs
+	}
+	t.Run("review re-check: the reuse window", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			// hours is how long before the REJECT started the baseline
+			// passed a drift check; 0 for never.
+			hours int64
+			// noGuard: the method has no review re-check guard.
+			noGuard bool
+			held    bool
+		}{
+			{"never verified", 0, false, true},
+			{"verified 25 hours before", 25, false, true},
+			{"verified 24 hours before", 24, false, false},
+			{"verified 23 hours before", 23, false, false},
+			{"a method without the guard", 0, true, false},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				f := newAuditStartFixtureWith(t, func(def *MethodDefinition) {
+					if c.noGuard {
+						def.Suite.Audit.Triggers.ReviewRecheck = nil
+					}
+				})
+				f.openLog(t)
+				f.log.now.Add(2 * secondsPerDay)
+				started := f.log.now.Load() + 60 - 600
+				if c.hours > 0 {
+					require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"verified_at": started - c.hours*3600, "drift_run_id": int64(4242)}))
+				}
+				run := reviewReject(t, f, f.kbf[0], f.fc[0])
+				require.Equal(t, started, run.StartedAt)
+				st := modelStatusOf(t, "model-a")
+				assert.Equal(t, [3]any{judge.StatePendingReview, 1, run.FinishedAt}, [3]any{st.State, st.ConfirmAttempts, st.ReviewSince})
+				confirms := pendingConfirms(t, "model-a")
+				require.Len(t, confirms, 1)
+				confirm := confirms[0]
+				hold := decodeAuditProgress(&confirm).Recheck
+				drifts := pendingDrifts(t)
+				if !c.held {
+					assert.Nil(t, hold)
+					assert.Empty(t, drifts, "no drift check is queued")
+					assert.True(t, confirm.ScheduledAt >= run.MonitoredAt+5*60 && confirm.ScheduledAt <= run.MonitoredAt+55*60,
+						"the delay rule: %d s", confirm.ScheduledAt-run.MonitoredAt)
+					return
+				}
+				assert.Equal(t, &ReviewRecheck{BaselineID: f.baseline.Id, RunID: run.Id, Since: started - 24*3600, At: run.MonitoredAt}, hold)
+				assert.Equal(t, run.MonitoredAt+recheckPollSeconds, confirm.ScheduledAt, "held: looked at again in an hour")
+				require.Len(t, drifts, 1)
+				assert.Equal(t, [5]any{model.FpTriggerReviewRecheck, f.baseline.Id, "model-a", run.MonitoredAt, model.FpBudgetLineDrift},
+					[5]any{drifts[0].TriggerKind, drifts[0].BaselineId, drifts[0].ModelKey, drifts[0].ScheduledAt, drifts[0].BudgetLine})
+			})
+		}
+	})
+
+	t.Run("review re-check: one check per baseline and the confirm start", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		f.log.now.Add(2 * secondsPerDay)
+		// A manual check of the baseline is pending, put off to tomorrow by
+		// the reference budget: the REJECT takes it over as its re-check,
+		// due now, and queues no other.
+		manual, created, err := EnqueueDriftCheck(f.baseline.Id)
+		require.NoError(t, err)
+		require.True(t, created)
+		require.NoError(t, model.UpdateFpRun(manual, map[string]any{"scheduled_at": f.log.now.Load() + secondsPerDay}))
+		first := reviewReject(t, f, f.kbf[0], f.fc[0])
+		drifts := pendingDrifts(t)
+		require.Len(t, drifts, 1, "one check of the baseline")
+		assert.Equal(t, [3]any{manual, model.FpTriggerReviewRecheck, first.MonitoredAt}, [3]any{drifts[0].Id, drifts[0].TriggerKind, drifts[0].ScheduledAt})
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		confirmID := confirms[0].Id
+		hold := decodeAuditProgress(&confirms[0]).Recheck
+		require.NotNil(t, hold)
+		assert.Equal(t, [2]int64{f.baseline.Id, first.Id}, [2]int64{hold.BaselineID, hold.RunID})
+
+		// A second REJECT of the review joins the held confirm, which stays
+		// held as it was; still one check.
+		second := reviewReject(t, f, f.kbf[1], f.fc[1])
+		confirms = pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		assert.Equal(t, [3]any{confirmID, hold, first.MonitoredAt + recheckPollSeconds},
+			[3]any{confirms[0].Id, decodeAuditProgress(&confirms[0]).Recheck, confirms[0].ScheduledAt})
+		assert.Len(t, pendingDrifts(t), 1)
+		assert.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
+		assert.Positive(t, second.MonitoredAt)
+
+		// The confirm's start waits while the check is pending, without
+		// claiming the run.
+		now := f.log.now.Add(60)
+		out, err := StartAuditRun(ctx, confirmID, now)
+		require.NoError(t, err)
+		assert.Equal(t, StartOutcome{Deferred: true}, out)
+		waiting := getFpRun(t, confirmID)
+		assert.Equal(t, [3]any{model.FpRunStatusPending, now + recheckPollSeconds, hold},
+			[3]any{waiting.Status, waiting.ScheduledAt, decodeAuditProgress(waiting).Recheck})
+
+		// The check is cancelled: the next start releases the confirm to
+		// the delay rule with the reason, and queues no other check.
+		cancelledAt := f.log.now.Add(60)
+		require.NoError(t, model.UpdateFpRun(manual, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditStopCancelled,
+			"finished_at": cancelledAt}))
+		now = f.log.now.Add(60)
+		out, err = StartAuditRun(ctx, confirmID, now)
+		require.NoError(t, err)
+		assert.Equal(t, StartOutcome{Deferred: true}, out)
+		released := getFpRun(t, confirmID)
+		resolved := *hold
+		resolved.Outcome, resolved.DriftRunID, resolved.Reason, resolved.ResolvedAt = model.FpRunStatusCancelled, manual, AuditStopCancelled, now
+		assert.Equal(t, &resolved, decodeAuditProgress(released).Recheck)
+		assert.Equal(t, model.FpRunStatusPending, released.Status)
+		assert.True(t, released.ScheduledAt >= now+5*60 && released.ScheduledAt <= now+55*60, "the delay rule: %d s", released.ScheduledAt-now)
+		assert.Empty(t, pendingDrifts(t))
+
+		// At its time the confirm starts on the review's unused batches and
+		// keeps the outcome of its re-check.
+		out, err = StartAuditRun(ctx, confirmID, released.ScheduledAt)
+		require.NoError(t, err)
+		require.True(t, out.Started, "%+v", out)
+		started := getFpRun(t, confirmID)
+		assert.Equal(t, &resolved, decodeAuditProgress(started).Recheck)
+		batches, err := runBatchIDs(started)
+		require.NoError(t, err)
+		assert.Subset(t, batches, []string{f.kbf[2], f.fc[2]})
+		for _, id := range []string{f.kbf[0], f.fc[0], f.kbf[1], f.fc[1]} {
+			assert.NotContains(t, batches, id, "a batch of the review")
+		}
+	})
+
+	t.Run("review re-check: an INCONCLUSIVE check", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		f.log.now.Add(2 * secondsPerDay)
+		reviewReject(t, f, f.kbf[0], f.fc[0])
+		drifts := pendingDrifts(t)
+		require.Len(t, drifts, 1)
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		confirmID := confirms[0].Id
+
+		// The check ends INCONCLUSIVE: its end releases the confirm to the
+		// delay rule, with the check and its reason, so a channel is not
+		// let off by an undecidable check; the review stays open.
+		now := f.log.now.Add(600)
+		require.NoError(t, model.UpdateFpRun(drifts[0].Id, map[string]any{"status": model.FpRunStatusSucceeded, "result": judge.ResultInconclusive,
+			"decision_reason": "no_valid_layer", "started_at": now - 300, "finished_at": now}))
+		afterDrift(ctx, drifts[0].Id, false, now)
+		released := getFpRun(t, confirmID)
+		hold := decodeAuditProgress(released).Recheck
+		require.NotNil(t, hold)
+		assert.Equal(t, [4]any{"inconclusive", drifts[0].Id, "no_valid_layer", now}, [4]any{hold.Outcome, hold.DriftRunID, hold.Reason, hold.ResolvedAt})
+		assert.Equal(t, model.FpRunStatusPending, released.Status)
+		assert.True(t, released.ScheduledAt >= now+5*60 && released.ScheduledAt <= now+55*60, "the delay rule: %d s", released.ScheduledAt-now)
+		assert.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
+		afterDrift(ctx, drifts[0].Id, false, now+60)
+		assert.Equal(t, released.ScheduledAt, getFpRun(t, confirmID).ScheduledAt, "a released confirm is left alone")
 	})
 
 	// zRuns inserts five PASS runs of another model, p 0.9, that finish
@@ -15948,7 +16474,9 @@ func driftEntries(t *testing.T, baselineID int64) ([]DriftBody, []int64) {
 // after the interval, a day after a check that did not pass, one check at
 // a time, postponed a day by the reference budget, and drift_failed after
 // two INCONCLUSIVE checks in a row. An e2e audit leaves the reference room
-// of the checks due on its day.
+// of the checks due on its day. Under the review re-check guard the
+// confirm of an e2e REJECT waits for a check of the baseline that runs past
+// the reference budget, and its end decides the confirm.
 func TestDriftCheck(t *testing.T) {
 	ctx := context.Background()
 
@@ -16065,6 +16593,132 @@ func TestDriftCheck(t *testing.T) {
 			dt.log.now.Add(7 * secondsPerDay)
 			maintain()
 			assert.Equal(t, 2, dt.sent(NoticeBaselineStale), "the weekly reminder")
+		})
+	}
+
+	// The review re-check guard (an operator decision beyond the phase-2
+	// design) through the tick engine. Two days after the baseline's capture
+	// the channel answers as another model and its e2e audit REJECTs; its
+	// confirm waits for a drift check of the baseline (trigger
+	// review_recheck), which runs past the reference budget, as a confirm
+	// would, and is booked on the drift line and logged as a drift entry
+	// with its trigger. When the reference answers as the channel does (an
+	// official update moved it) the check REJECTs: the baseline goes stale,
+	// the confirm is cancelled and the review closes unconfirmed, with no
+	// incident and the baseline_stale notice. When the reference still
+	// answers as registered (a cheating channel) the check PASSes and the
+	// confirm, scheduled by the delay rule, confirms the REJECT. When the
+	// reference cannot be reached the check fails INCONCLUSIVE, and the
+	// confirm runs all the same with the reason kept.
+	for _, tc := range []struct {
+		name              string
+		refMoved, refDown bool
+		outcome, decision string
+	}{
+		{"review re-check, the reference moved", true, false, RecheckOutcomeStale, DriftDecisionStale},
+		{"review re-check, a cheating channel", false, false, RecheckOutcomePass, DriftDecisionFresh},
+		{"review re-check, the reference is down", false, true, model.FpRunStatusFailed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newDriftTest(t)
+			dt.site.substitute = true
+			dt.log.now.Add(2 * secondsPerDay)
+			created := dt.newRun(t, model.FpRunKindE2E, dt.log.now.Load())
+			dt.runToEnd(t, model.FpRunKindE2E, created.Id)
+			reject := dt.run(t, created.Id)
+			require.Equal(t, judge.ResultReject, reject.Result)
+			confirms := pendingConfirms(t, "model-a")
+			require.Len(t, confirms, 1)
+			confirmID := confirms[0].Id
+			assert.Equal(t, &ReviewRecheck{BaselineID: dt.baseline.Id, RunID: reject.Id, Since: reject.StartedAt - 24*3600, At: reject.MonitoredAt},
+				decodeAuditProgress(&confirms[0]).Recheck)
+			assert.Equal(t, reject.MonitoredAt+recheckPollSeconds, confirms[0].ScheduledAt)
+			var drifts []model.FpRun
+			require.NoError(t, model.DB.Where("kind = ?", model.FpRunKindDrift).Find(&drifts).Error)
+			require.Len(t, drifts, 1)
+			driftID := drifts[0].Id
+			assert.Equal(t, [4]any{model.FpRunStatusPending, model.FpTriggerReviewRecheck, dt.baseline.Id, reject.MonitoredAt},
+				[4]any{drifts[0].Status, drifts[0].TriggerKind, drifts[0].BaselineId, drifts[0].ScheduledAt})
+			require.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
+			out, err := StartAuditRun(ctx, confirmID, dt.log.now.Load())
+			require.NoError(t, err)
+			assert.Equal(t, StartOutcome{Deferred: true}, out, "the confirm waits for the check")
+
+			// The check runs although the reference pool has no room left.
+			setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
+			dt.ref.site.substitute, dt.ref.fail = tc.refMoved, tc.refDown
+			total := dt.runToEnd(t, model.FpRunKindDrift, driftID)
+			assert.Equal(t, [2]int{1, 0}, [2]int{total.RunsStarted, total.Errors}, "never refused by the budget")
+			drift := dt.run(t, driftID)
+			assert.Equal(t, model.FpBudgetLineDrift, drift.BudgetLine)
+			setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
+			days, err := model.ListFpBudgetDays(drift.BudgetDay, drift.BudgetDay)
+			require.NoError(t, err)
+			ledger := map[string]budgetLineTotal{}
+			for _, d := range days {
+				if d.Pool == model.FpBudgetPoolReference {
+					require.NoError(t, common.UnmarshalJsonStr(d.LineTotals, &ledger))
+				}
+			}
+			assert.Equal(t, drift.RefTokensUsed, ledger[model.FpBudgetLineDrift].Tokens, "booked on the reference pool's drift line")
+			bodies, _ := driftEntries(t, dt.baseline.Id)
+			if tc.refDown {
+				assert.Equal(t, [3]any{model.FpRunStatusFailed, judge.ResultInconclusive, model.FpLogIndexNone}, [3]any{drift.Status, drift.Result, drift.LogIndex})
+				assert.Empty(t, bodies, "a check that sent nothing is not logged")
+			} else {
+				assert.Equal(t, model.FpRunStatusSucceeded, drift.Status)
+				assert.Positive(t, drift.RefTokensUsed)
+				require.Len(t, bodies, 1)
+				assert.Equal(t, [3]any{driftID, tc.decision, model.FpTriggerReviewRecheck}, [3]any{bodies[0].RunID, bodies[0].Decision, bodies[0].TriggerKind})
+			}
+
+			// The end of the check released the confirm.
+			confirm := dt.run(t, confirmID)
+			hold := decodeAuditProgress(confirm).Recheck
+			require.NotNil(t, hold)
+			assert.Equal(t, [3]any{tc.outcome, driftID, drift.FinishedAt}, [3]any{hold.Outcome, hold.DriftRunID, hold.ResolvedAt})
+			inc, err := model.GetLatestFpIncident("model-a")
+			require.NoError(t, err)
+			if tc.outcome == RecheckOutcomeStale {
+				assert.Equal(t, [3]any{model.FpRunStatusCancelled, AuditGateBaselineStale, model.FpBaselineStaleReasonDriftReject},
+					[3]any{confirm.Status, confirm.DecisionReason, hold.Reason})
+				baseline, err := model.GetFpBaseline(dt.baseline.Id)
+				require.NoError(t, err)
+				assert.Equal(t, [2]any{model.FpBaselineStatusStale, drift.FinishedAt}, [2]any{baseline.Status, baseline.StaleAt})
+				st := modelStatusOf(t, "model-a")
+				assert.Equal(t, [4]any{judge.StateInsufficient, "baseline_stale", int64(0), 0},
+					[4]any{st.State, st.Reason, st.ReviewSince, st.ConfirmAttempts}, "the review closed unconfirmed")
+				assert.Nil(t, inc, "no incident")
+				changes, _ := stateChangeEntries(t, "model-a")
+				for _, c := range changes {
+					assert.NotEqual(t, judge.StateInconsistent, c.To)
+				}
+				assert.Equal(t, 1, dt.sent(NoticeBaselineStale))
+				assert.Empty(t, pendingConfirms(t, "model-a"))
+				return
+			}
+			assert.Equal(t, model.FpRunStatusPending, confirm.Status)
+			assert.True(t, confirm.ScheduledAt >= hold.ResolvedAt+5*60 && confirm.ScheduledAt <= hold.ResolvedAt+55*60,
+				"the delay rule: %d s", confirm.ScheduledAt-hold.ResolvedAt)
+			if tc.refDown {
+				assert.Equal(t, drift.DecisionReason, hold.Reason)
+				assert.NotEmpty(t, hold.Reason)
+			} else {
+				assert.Empty(t, hold.Reason)
+			}
+			assert.Nil(t, inc)
+			dt.ref.fail = false
+			dt.log.now.Store(confirm.ScheduledAt)
+			dt.runToEnd(t, model.FpRunKindConfirm, confirmID)
+			done := dt.run(t, confirmID)
+			assert.Equal(t, [2]string{model.FpRunStatusSucceeded, judge.ResultReject}, [2]string{done.Status, done.Result})
+			assert.Equal(t, hold, decodeAuditProgress(done).Recheck, "the outcome stays with the run")
+			st := modelStatusOf(t, "model-a")
+			assert.Equal(t, [2]string{judge.StateInconsistent, model.FpModelStatusReasonConfirmedReject}, [2]string{st.State, st.Reason})
+			inc, err = model.GetLatestFpIncident("model-a")
+			require.NoError(t, err)
+			assert.NotNil(t, inc)
+			assert.Zero(t, dt.sent(NoticeBaselineStale))
 		})
 	}
 

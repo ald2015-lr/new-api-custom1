@@ -355,7 +355,8 @@ type Admission struct {
 // run row and its batches in the canonical lock order: it locks the e2e pool
 // row, then the reference pool row, of the UTC budget day of the run's
 // start, and reserves min(worst, expected × budget_reserve_factor) on each
-// side it admits. Of the reference pool, a confirm is always admitted, a
+// side it admits. Of the reference pool, a confirm and a review re-check
+// (a drift check with trigger review_recheck) are always admitted, any other
 // drift check while it fits, and an e2e audit's reference part while it
 // fits with the drift checks due (est.RefAhead); an e2e audit whose
 // reference part is refused is weighed and reserved without its LINEUP and
@@ -400,7 +401,8 @@ func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error)
 		switch adm.Line {
 		case model.FpBudgetLineConfirm:
 		case model.FpBudgetLineDrift:
-			adm.RefAdmitted = fits(spent, reserved, refReserve, caps.Reference, 1)
+			// The review re-check is admitted like the confirm it holds.
+			adm.RefAdmitted = run.TriggerKind == model.FpTriggerReviewRecheck || fits(spent, reserved, refReserve, caps.Reference, 1)
 		default:
 			adm.RefAdmitted = fits(spent, reserved, refReserve.Add(est.RefAhead), caps.Reference, 1)
 		}
@@ -562,7 +564,9 @@ func extendRunReservation(tx *gorm.DB, run *model.FpRun, side string, chunk Amou
 		return false, err
 	}
 	spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
-	if run.BudgetLine != model.FpBudgetLineConfirm && !fits(spent, reserved, chunk, cap, scale) {
+	always := run.BudgetLine == model.FpBudgetLineConfirm ||
+		run.BudgetLine == model.FpBudgetLineDrift && run.TriggerKind == model.FpTriggerReviewRecheck
+	if !always && !fits(spent, reserved, chunk, cap, scale) {
 		return false, nil
 	}
 	pool.ReservedTokens += chunk.Tokens

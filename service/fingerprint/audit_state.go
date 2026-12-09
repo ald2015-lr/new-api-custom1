@@ -200,6 +200,9 @@ type monitorOutcome struct {
 	// runs only); flagsErr is set when its purity flags are unreadable.
 	l1Flags, l0Flags []string
 	flagsErr         error
+	// recheck is the baseline whose drift check the REJECT's confirm was
+	// held for (review re-check guard), queued after commit; 0 for none.
+	recheck int64
 }
 
 // monitorRun runs step A once per run, under the model's status row lock:
@@ -267,7 +270,7 @@ func monitorRun(ctx context.Context, run *model.FpRun, now int64) (monitorOutcom
 			return err
 		}
 		out = monitorOutcome{monitored: true, run: current}
-		if err := out.queueTriggers(tx, st, current, alarm && !alarmPending, now); err != nil {
+		if err := out.queueTriggers(tx, st, current, def, alarm && !alarmPending, now); err != nil {
 			return err
 		}
 		return model.SaveFpModelStatusTx(tx, st)
@@ -367,7 +370,27 @@ func loadStateRuns(tx *gorm.DB, st *model.FpModelStatus, now int64, lockIncident
 			return rs, false, err
 		}
 		rs.in.Runs = append(rs.in.Runs, judge.RunSummary{At: r.FinishedAt, Result: r.Result, BatchIDs: batches,
-			Confirm: r.Kind == model.FpRunKindConfirm, BHDismissed: bhDismissed(r.BhState)})
+			Confirm: r.Kind == model.FpRunKindConfirm, BHDismissed: bhDismissed(r.BhState), BaselineID: r.BaselineId})
+	}
+	if audit := rs.def.Suite.Audit; audit != nil && audit.Triggers.ReviewRecheck != nil {
+		// The review re-check guard: a review judged against a baseline that
+		// went stale ends unconfirmed (judge.StateInput.StaleBaselines).
+		rs.in.StaleBaselines = map[int64]int64{}
+		for _, r := range rs.runs {
+			if _, seen := rs.in.StaleBaselines[r.BaselineId]; seen || r.BaselineId == 0 {
+				continue
+			}
+			b, err := model.GetFpBaselineTx(tx, r.BaselineId)
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			if err != nil {
+				return rs, false, err
+			}
+			if b.StaleAt > 0 {
+				rs.in.StaleBaselines[b.Id] = b.StaleAt
+			}
+		}
 	}
 	return rs, true, nil
 }
@@ -988,8 +1011,11 @@ func loadStatePool(runIDs []int64) (*statePool, error) {
 // outcome of an e2e run one confirm within the shared cooldown. They commit
 // with the run's monitored_at. It notes in out what follows after the
 // state refresh: the REJECT's channel diagnosis and the notices. A confirm
-// run's own flags start nothing; a lab instance queues no confirm.
-func (out *monitorOutcome) queueTriggers(tx *gorm.DB, st *model.FpModelStatus, run *model.FpRun, alarm bool, now int64) error {
+// run's own flags start nothing; a lab instance queues no confirm. Under
+// the review re-check guard of def, the run's method, the confirm of an
+// e2e REJECT is held for a drift check of the REJECT's baseline
+// (holdForRecheck), which follows after commit.
+func (out *monitorOutcome) queueTriggers(tx *gorm.DB, st *model.FpModelStatus, run *model.FpRun, def MethodDefinition, alarm bool, now int64) error {
 	lab := CurrentDeps().E2ELabOrigin != ""
 	ref := confirmTriggerRefPrefix + strconv.FormatInt(run.Id, 10)
 	enqueue := func(trigger string) (confirmQueued, error) {
@@ -1000,8 +1026,14 @@ func (out *monitorOutcome) queueTriggers(tx *gorm.DB, st *model.FpModelStatus, r
 	}
 	if run.Kind == model.FpRunKindE2E && run.Result == judge.ResultReject {
 		out.diagnose = true
-		if _, err := enqueue(model.FpTriggerReject); err != nil {
+		q, err := enqueue(model.FpTriggerReject)
+		if err != nil {
 			return err
+		}
+		if audit := def.Suite.Audit; q.runID != 0 && audit != nil && audit.Triggers.ReviewRecheck != nil {
+			if out.recheck, err = holdForRecheck(tx, q.runID, run, *audit.Triggers.ReviewRecheck, now); err != nil {
+				return err
+			}
 		}
 	}
 	if run.Kind == model.FpRunKindConfirm && run.Result == judge.ResultInconclusive {
@@ -1060,6 +1092,12 @@ func (out monitorOutcome) afterCommit() error {
 	}
 	key, runID := out.run.ModelKey, out.run.Id
 	errs := []error{out.flagsErr}
+	if out.recheck != 0 {
+		// A failure leaves the held confirm's start to queue it.
+		if _, err := queueRecheckDrift(out.recheck, CurrentDeps().Now().Unix()); err != nil {
+			errs = append(errs, fmt.Errorf("review re-check of baseline %d: %w", out.recheck, err))
+		}
+	}
 	if out.diagnose {
 		startChannelDiagnosis(key, model.FpTriggerReject, runID)
 	}
@@ -1153,10 +1191,8 @@ func EnqueueConfirmAudit(req ConfirmRequest) (runID int64, created bool, err err
 // monitor step, so a run's confirms commit with its monitored_at.
 func enqueueConfirmTx(tx *gorm.DB, st *model.FpModelStatus, req ConfirmRequest, now int64) (confirmQueued, error) {
 	var q confirmQueued
-	triggers := DefaultAuditSuite().Triggers
-	if def, err := activeAuditMethod(tx); err == nil {
-		triggers = def.Suite.Audit.Triggers
-	} else if !errors.Is(err, ErrAuditIncompatible) {
+	triggers, err := activeAuditTriggers(tx)
+	if err != nil {
 		return q, err
 	}
 	flag := req.Trigger == model.FpTriggerL1Flag || req.Trigger == model.FpTriggerL0Flag
@@ -1190,6 +1226,19 @@ func enqueueConfirmTx(tx *gorm.DB, st *model.FpModelStatus, req ConfirmRequest, 
 	}
 	q.attempts = st.ConfirmAttempts
 	return q, nil
+}
+
+// activeAuditTriggers are the confirm triggers of the active method's audit
+// suite read with tx, the default suite's without a compatible one.
+func activeAuditTriggers(tx *gorm.DB) (AuditTriggers, error) {
+	def, err := activeAuditMethod(tx)
+	if errors.Is(err, ErrAuditIncompatible) {
+		return DefaultAuditSuite().Triggers, nil
+	}
+	if err != nil {
+		return AuditTriggers{}, err
+	}
+	return def.Suite.Audit.Triggers, nil
 }
 
 // joinConfirm adds the trigger to the model's pending or running confirm
@@ -1236,16 +1285,9 @@ func createConfirm(tx *gorm.DB, st *model.FpModelStatus, req ConfirmRequest, tri
 	if ok {
 		confirmOf = rs.reviewFirstRun(judge.Review(rs.in, rs.def.Thresholds))
 	}
-	lo, hi := int64(triggers.ConfirmDelayMinutes[0])*60, int64(triggers.ConfirmDelayMinutes[1])*60
-	scheduled := now + lo + newSecretRand().Int64N(max(hi-lo, 0)+1)
-	running, err := model.ListActiveFpRunsOfModelTx(tx, req.ModelKey, []string{model.FpRunKindE2E})
+	scheduled, err := confirmScheduledAt(tx, req.ModelKey, triggers, now)
 	if err != nil {
 		return 0, err
-	}
-	for _, r := range running {
-		if r.Status == model.FpRunStatusRunning {
-			scheduled = max(scheduled, r.WindowEnd+60)
-		}
 	}
 	run := &model.FpRun{Kind: model.FpRunKindConfirm, Path: model.FpPathE2E, ModelKey: req.ModelKey, AuditTargetId: targetID,
 		Status: model.FpRunStatusPending, TriggerKind: req.Trigger, TriggerRef: req.TriggerRef, ConfirmOf: confirmOf,
@@ -1254,6 +1296,24 @@ func createConfirm(tx *gorm.DB, st *model.FpModelStatus, req ConfirmRequest, tri
 		return 0, err
 	}
 	return run.Id, nil
+}
+
+// confirmScheduledAt is the start of a confirm queued at now (dr §10): a
+// secret uniform delay of ConfirmDelayMinutes ahead, and never before a
+// running e2e run of the model ends its window.
+func confirmScheduledAt(tx *gorm.DB, modelKey string, triggers AuditTriggers, now int64) (int64, error) {
+	lo, hi := int64(triggers.ConfirmDelayMinutes[0])*60, int64(triggers.ConfirmDelayMinutes[1])*60
+	scheduled := now + lo + newSecretRand().Int64N(max(hi-lo, 0)+1)
+	running, err := model.ListActiveFpRunsOfModelTx(tx, modelKey, []string{model.FpRunKindE2E})
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range running {
+		if r.Status == model.FpRunStatusRunning {
+			scheduled = max(scheduled, r.WindowEnd+60)
+		}
+	}
+	return scheduled, nil
 }
 
 // confirmReview is the open review of st's model as a confirm start reads
@@ -1265,6 +1325,231 @@ func confirmReview(tx *gorm.DB, st *model.FpModelStatus, now int64) (judge.Revie
 		return judge.ReviewInfo{}, rs.runs, err
 	}
 	return judge.Review(rs.in, rs.def.Thresholds), rs.runs, nil
+}
+
+// ---------------------------------------------------------------------------
+// Review re-check guard (an operator decision beyond the phase-2 design)
+// ---------------------------------------------------------------------------
+
+// Outcomes of a review re-check (ReviewRecheck.Outcome). A drift check that
+// ended without deciding gives its own end instead: inconclusive, reject (a
+// baseline no longer active is not marked stale), cancelled or failed.
+const (
+	RecheckOutcomePass  = "pass"
+	RecheckOutcomeStale = "baseline_stale"
+	// RecheckOutcomeMissing: no drift check of the baseline was queued
+	// since the hold, and none can be (the baseline is no longer active).
+	RecheckOutcomeMissing = "missing"
+)
+
+// recheckPollSeconds is how far a held confirm's start moves each time it
+// finds its re-check undecided; the end of the drift check releases it
+// sooner (afterDrift).
+const recheckPollSeconds int64 = 3600
+
+// ReviewRecheck is the hold of a confirm on the drift check of the baseline
+// its review's REJECT was judged against (progress.recheck): while Outcome
+// is empty the confirm does not start and holds back no e2e run.
+type ReviewRecheck struct {
+	BaselineID int64 `json:"baseline_id"`
+	// RunID is the REJECT the confirm was held for.
+	RunID int64 `json:"run_id"`
+	// Since: a capture or passed drift check of the baseline at or after
+	// Since, the REJECT run's start less the reuse window, decides it.
+	Since int64 `json:"since"`
+	At    int64 `json:"at"`
+	// Outcome is how the re-check ended, with the drift run that ended it
+	// and that run's reason, at ResolvedAt.
+	Outcome    string `json:"outcome,omitempty"`
+	DriftRunID int64  `json:"drift_run_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	ResolvedAt int64  `json:"resolved_at,omitempty"`
+}
+
+// heldForRecheck reports whether a confirm run waits for its review
+// re-check.
+func heldForRecheck(run *model.FpRun) bool {
+	hold := decodeAuditProgress(run).Recheck
+	return hold != nil && hold.Outcome == ""
+}
+
+// holdForRecheck holds the pending confirm confirmID that the e2e REJECT
+// reject queued or joined, in tx which holds the model's status row and the
+// confirm's row (review re-check guard): unless the confirm was held
+// before, the REJECT's baseline is stale or no longer active, or it was
+// captured or passed a drift check at most ReuseHours before the REJECT
+// started, the confirm's progress records the hold and its start moves
+// recheckPollSeconds ahead. It returns the baseline whose drift check
+// (queueRecheckDrift) is queued after commit, or 0.
+func holdForRecheck(tx *gorm.DB, confirmID int64, reject *model.FpRun, guard AuditReviewRecheck, now int64) (int64, error) {
+	// A locking read: the latest progress, whatever snapshot tx holds.
+	confirm, err := model.LockFpRun(tx, confirmID)
+	if err != nil {
+		return 0, err
+	}
+	progress := decodeAuditProgress(confirm)
+	if confirm.Status != model.FpRunStatusPending || progress.Recheck != nil {
+		return 0, nil
+	}
+	baseline, err := model.GetFpBaselineTx(tx, reject.BaselineId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	since := reject.StartedAt - int64(guard.ReuseHours)*3600
+	if baseline.Status != model.FpBaselineStatusActive || max(baseline.VerifiedAt, baseline.CapturedAt) >= since {
+		return 0, nil
+	}
+	progress.Recheck = &ReviewRecheck{BaselineID: baseline.Id, RunID: reject.Id, Since: since, At: now}
+	text, err := common.Marshal(progress)
+	if err != nil {
+		return 0, err
+	}
+	err = model.UpdateFpRunTx(tx, confirm.Id, map[string]any{"progress": string(text), "scheduled_at": now + recheckPollSeconds})
+	return baseline.Id, err
+}
+
+// queueRecheckDrift queues the review re-check of a baseline at now: a
+// drift check with trigger review_recheck, or, when one is already pending,
+// that one, which becomes the re-check (trigger review_recheck, due now).
+// One check per baseline serves every held confirm. A baseline that is no
+// longer active gets none (0, nil).
+func queueRecheckDrift(baselineID, now int64) (int64, error) {
+	runID, created, err := enqueueDrift(baselineID, model.FpTriggerReviewRecheck, now)
+	if errors.Is(err, errDriftBaselineInactive) {
+		return 0, nil
+	}
+	if err != nil || created {
+		return runID, err
+	}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		run, err := model.LockFpRun(tx, runID)
+		if err != nil || run.Status != model.FpRunStatusPending {
+			return err
+		}
+		return model.UpdateFpRunTx(tx, runID, map[string]any{"trigger_kind": model.FpTriggerReviewRecheck,
+			"scheduled_at": min(run.ScheduledAt, now)})
+	})
+	return runID, err
+}
+
+// recheckVerdict reads with db how the re-check of hold ended: stale when
+// the baseline was marked stale, with the drift check that marked it; pass
+// when it was captured or passed a drift check at or after hold.Since; ""
+// while a drift check of it is pending or running; else the end of its
+// latest drift check that finished after the hold, with that run and its
+// reason; missing when there is none.
+func recheckVerdict(db *gorm.DB, hold ReviewRecheck) (outcome string, driftRunID int64, reason string, err error) {
+	baseline, err := model.GetFpBaselineTx(db, hold.BaselineID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return RecheckOutcomeMissing, 0, "no_baseline", nil
+	}
+	if err != nil {
+		return "", 0, "", err
+	}
+	runs, err := model.ListFpRunsOfBaselineTx(db, model.FpRunKindDrift, baseline.Id, driftFailedRunsLookback)
+	if err != nil {
+		return "", 0, "", err
+	}
+	switch {
+	case baseline.StaleAt > 0:
+		// The drift check that marked it stale, when one did.
+		for _, r := range runs {
+			if r.Result == judge.ResultReject && r.FinishedAt == baseline.StaleAt {
+				driftRunID = r.Id
+				break
+			}
+		}
+		return RecheckOutcomeStale, driftRunID, baseline.StaleReason, nil
+	case max(baseline.VerifiedAt, baseline.CapturedAt) >= hold.Since:
+		return RecheckOutcomePass, baseline.DriftRunId, "", nil
+	}
+	for _, r := range runs {
+		switch {
+		case r.Status == model.FpRunStatusPending || r.Status == model.FpRunStatusRunning:
+			return "", 0, "", nil
+		case r.FinishedAt < hold.At:
+			continue
+		case r.Status == model.FpRunStatusSucceeded && r.Result == judge.ResultPass:
+			return RecheckOutcomePass, r.Id, "", nil
+		case r.Status == model.FpRunStatusSucceeded && r.Result != "":
+			return strings.ToLower(r.Result), r.Id, r.DecisionReason, nil
+		default:
+			return r.Status, r.Id, cmp.Or(r.DecisionReason, r.Error), nil
+		}
+	}
+	return RecheckOutcomeMissing, 0, "baseline_" + baseline.Status, nil
+}
+
+// resolveRecheckTx ends the hold of the pending confirm whose row tx holds,
+// after the model's status row, once its re-check is decided, and returns
+// the outcome ("" while it is not): stale cancels the confirm with reason
+// baseline_stale, since the review it was queued for ends unconfirmed (the
+// REJECT's reference moved); any other outcome schedules it as the confirm
+// queue does (confirmScheduledAt), so an undecidable check falls back to the
+// confirm. The outcome is kept in the confirm's progress.
+func resolveRecheckTx(tx *gorm.DB, confirm *model.FpRun, now int64) (string, error) {
+	progress := decodeAuditProgress(confirm)
+	hold := progress.Recheck
+	if hold == nil || hold.Outcome != "" {
+		return "", nil
+	}
+	outcome, driftRunID, reason, err := recheckVerdict(tx, *hold)
+	if err != nil || outcome == "" {
+		return "", err
+	}
+	hold.Outcome, hold.DriftRunID, hold.Reason, hold.ResolvedAt = outcome, driftRunID, reason, now
+	text, err := common.Marshal(progress)
+	if err != nil {
+		return "", err
+	}
+	fields := map[string]any{"progress": string(text)}
+	if outcome == RecheckOutcomeStale {
+		fields["status"], fields["decision_reason"], fields["finished_at"] = model.FpRunStatusCancelled, AuditGateBaselineStale, now
+	} else {
+		triggers, err := activeAuditTriggers(tx)
+		if err != nil {
+			return "", err
+		}
+		if fields["scheduled_at"], err = confirmScheduledAt(tx, confirm.ModelKey, triggers, now); err != nil {
+			return "", err
+		}
+	}
+	if outcome != RecheckOutcomePass && outcome != RecheckOutcomeStale {
+		common.SysLog(common.LogText("fingerprint confirm run %d of model %s: the review re-check of baseline %d ended %s (%s); the confirm runs",
+			confirm.Id, confirm.ModelKey, hold.BaselineID, outcome, reason))
+	}
+	return outcome, model.UpdateFpRunTx(tx, confirm.Id, fields)
+}
+
+// resolveRecheckHolds ends the holds of the model's pending confirms on the
+// re-check of baselineID that are decided at now, each in a transaction of
+// its own under the model's status row lock, then the confirm's row lock.
+func resolveRecheckHolds(ctx context.Context, modelKey string, baselineID, now int64) error {
+	confirms, err := model.ListActiveFpRunsOfModelTx(model.DB, modelKey, []string{model.FpRunKindConfirm})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for i := range confirms {
+		if hold := decodeAuditProgress(&confirms[i]).Recheck; hold == nil || hold.Outcome != "" || hold.BaselineID != baselineID {
+			continue
+		}
+		errs = append(errs, model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if _, err := model.LockFpModelStatus(tx, modelKey, model.FpPathE2E); err != nil {
+				return err
+			}
+			locked, err := model.LockFpRun(tx, confirms[i].Id)
+			if err != nil || locked.Status != model.FpRunStatusPending {
+				return err
+			}
+			_, err = resolveRecheckTx(tx, locked, now)
+			return err
+		}))
+	}
+	return errors.Join(errs...)
 }
 
 // ---------------------------------------------------------------------------

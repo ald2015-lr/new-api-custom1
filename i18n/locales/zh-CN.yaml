@@ -206,6 +206,8 @@ fingerprint.baseline_stale_subject: "模型指纹审计：模型 {{.Model}} 的�
 fingerprint.baseline_stale_content: "模型 {{.Model}} 的基准 {{.Id}}（来源 {{.Source}}）已过期（{{.Reason}}），在登记新基准之前，该模型的公开状态为「证据不足：基准待更新」。请在「模型指纹 → 参考源」中查看重新登记的费用估算；确认之前不会产生任何花费。"
 fingerprint.baseline_aging_subject: "模型指纹审计：模型 {{.Model}} 的基准 {{.Id}} 久未验证"
 fingerprint.baseline_aging_content: "模型 {{.Model}} 的基准 {{.Id}} 已有 {{.Days}} 天没有通过漂移检查。"
+fingerprint.baseline_not_accepted_subject: "模型指纹审计：模型 {{.Model}} 的基准未通过校准验收"
+fingerprint.baseline_not_accepted_content: "模型 {{.Model}} 的基准 {{.Id}}（来源 {{.Source}}）的校准未通过验收（{{.Failed}}），据此建立的基准没有启用；该模型继续使用当前启用的基准（如有）。"
 fingerprint.drift_failed_subject: "模型指纹审计：基准 {{.Id}} 的漂移检查失败"
 fingerprint.drift_failed_content: "基准 {{.Id}}（模型 {{.Model}}）的漂移检查没有得出结果，最近一次检查为运行 {{.Run}}（{{.Class}}）。将在 24 小时后重试。"
 fingerprint.bank_low_subject: "模型指纹审计：模型 {{.Model}} 的探针库即将不足"

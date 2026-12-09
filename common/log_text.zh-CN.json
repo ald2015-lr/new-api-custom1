@@ -1015,5 +1015,10 @@
   "fingerprint passive: %d channel diagnoses could not be enqueued": "指纹被动观察：%d 个渠道诊断未能加入队列",
   "fingerprint passive alarm %d: model %s channel %d detector %s action %s": "指纹被动告警 %d：模型 %s，渠道 %d，检测器 %s，处理 %s",
   "fingerprint passive alarm %d: the root notice failed: %v": "指纹被动告警 %d：发送给超级管理员的提醒失败：%v",
-  "fingerprint passive: column %s of fp_passive_stats row %d could not be read and was left out of the rollup": "指纹被动观察：fp_passive_stats 第 %[2]d 行的 %[1]s 列无法读取，未计入按日汇总"
+  "fingerprint passive: column %s of fp_passive_stats row %d could not be read and was left out of the rollup": "指纹被动观察：fp_passive_stats 第 %[2]d 行的 %[1]s 列无法读取，未计入按日汇总",
+  "fingerprint confirm run %d of model %s: the review re-check of baseline %d ended %s (%s); the confirm runs": "指纹复核运行 %d（模型 %s）：基准 %d 的评审前复检以 %s（%s）结束，复核照常进行",
+  "fingerprint confirms of model %s held for the review re-check of baseline %d could not be released: %v": "模型 %s 等待基准 %d 评审前复检的复核运行无法放行：%v",
+  "fingerprint audit account %d balance check of run %d failed: %v": "指纹审计账号 %d 在运行 %d 开始时的余额检查失败：%v",
+  "fingerprint registration run %d: baseline %d stays partial: its calibration failed the acceptance (%s)": "指纹登记运行 %d：基准 %d 保持部分可用：其校准未通过验收（%s）",
+  "fingerprint baseline_not_accepted notice of baseline %d could not be sent: %v": "指纹基准 %d 的校准未通过验收提醒发送失败：%v"
 }
