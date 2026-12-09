@@ -251,9 +251,10 @@ it('does not give the fingerprint account and key labels to other actions', asyn
     i18n.t
   )
 
-  const labels = detail.fields.map((field) => field.label)
-  expect(labels).not.toContain('Audit account ID')
-  expect(labels).not.toContain('Public key ID')
+  expect(detail.fields).toEqual([
+    { label: 'account_id', value: 'acct-1' },
+    { label: 'key_id', value: 'k-1' },
+  ])
 })
 
 it.each([
