@@ -123,23 +123,33 @@ func parseEntry(v entryView) (*logEntry, error) {
 	if hex.EncodeToString(leaf[:]) != v.LeafHash {
 		return nil, fmt.Errorf("entry %d: the served leaf hash %s is not SHA-256(0x00 || entry) %s", v.Index, v.LeafHash, hex.EncodeToString(leaf[:]))
 	}
+	e, err := parseEnvelope(v.Index, b, leaf)
+	if err != nil {
+		return nil, err
+	}
+	if e.Type != v.Type {
+		return nil, fmt.Errorf("entry %d is served as %q but is %q", v.Index, v.Type, e.Type)
+	}
+	return e, nil
+}
+
+// parseEnvelope decodes the canonical bytes b of entry index, with leaf
+// hash leaf: a fp-log/v1 envelope of a known type with a body.
+func parseEnvelope(index int64, b []byte, leaf tlog.Hash) (*logEntry, error) {
 	var env envelope
 	if err := decodeJSONStrict(b, &env); err != nil {
-		return nil, fmt.Errorf("entry %d is not a log envelope: %w", v.Index, err)
+		return nil, fmt.Errorf("entry %d is not a log envelope: %w", index, err)
 	}
 	if env.Schema != entrySchemaV1 {
-		return nil, fmt.Errorf("entry %d has schema %q, not %s", v.Index, env.Schema, entrySchemaV1)
+		return nil, fmt.Errorf("entry %d has schema %q, not %s", index, env.Schema, entrySchemaV1)
 	}
 	if !slices.Contains(knownEntryTypes, env.Type) {
-		return nil, fmt.Errorf("entry %d has the unknown type %q", v.Index, env.Type)
-	}
-	if env.Type != v.Type {
-		return nil, fmt.Errorf("entry %d is served as %q but is %q", v.Index, v.Type, env.Type)
+		return nil, fmt.Errorf("entry %d has the unknown type %q", index, env.Type)
 	}
 	if len(env.Body) == 0 || string(env.Body) == "null" {
-		return nil, fmt.Errorf("entry %d has no body", v.Index)
+		return nil, fmt.Errorf("entry %d has no body", index)
 	}
-	return &logEntry{Index: v.Index, Type: env.Type, Time: env.Time, Body: env.Body, Canonical: b, Leaf: leaf}, nil
+	return &logEntry{Index: index, Type: env.Type, Time: env.Time, Body: env.Body, Canonical: b, Leaf: leaf}, nil
 }
 
 // body decodes the entry's body into out.
@@ -202,6 +212,7 @@ type baselineBody struct {
 	SourceType     string `json:"source_type"`
 	MethodVersion  string `json:"method_version"`
 	MethodLogIndex int64  `json:"method_log_index"`
+	DataSHA256     string `json:"data_sha256"`
 }
 
 type batchCommitBody struct {
@@ -237,26 +248,82 @@ type batchContent struct {
 	Items         []rawJSON `json:"items"`
 }
 
+// auditBody is the whole audit record of the log (the gateway's
+// AuditBody): the audit entries' body, and each run of an evaluation
+// bundle, whose canonical bytes it must give back (checkEvalBundleForm).
 type auditBody struct {
 	RunID             int64           `json:"run_id"`
 	Kind              string          `json:"kind"`
 	Path              string          `json:"path"`
+	TriggerKind       string          `json:"trigger_kind"`
 	Model             string          `json:"model"`
+	RunnerID          string          `json:"runner_id"`
 	NetworkPolicy     string          `json:"network_policy"`
-	ChannelLabel      string          `json:"channel_label"`
+	ChannelLabel      string          `json:"channel_label,omitempty"`
 	MethodVersion     string          `json:"method_version"`
 	MethodLogIndex    int64           `json:"method_log_index"`
 	BaselineLogIndex  int64           `json:"baseline_log_index"`
+	BaselineSource    string          `json:"baseline_source"`
 	Batches           []auditBatchRef `json:"batches"`
 	ConfirmOfLogIndex int64           `json:"confirm_of_log_index"`
+	Seed              string          `json:"seed"`
+	PlanHash          string          `json:"plan_hash"`
+	WindowStart       int64           `json:"window_start"`
+	WindowEnd         int64           `json:"window_end"`
 	StartedAt         int64           `json:"started_at"`
+	FinishedAt        int64           `json:"finished_at"`
+	ProbesSent        int             `json:"probes_sent"`
 	Result            string          `json:"result"`
+	DecisionReason    string          `json:"decision_reason"`
+	AbortReason       string          `json:"abort_reason,omitempty"`
+	PAudit            *float64        `json:"p_audit"`
+	Layers            []auditLayer    `json:"layers"`
+	HardEvidence      []string        `json:"hard_evidence"`
+	PurityFlags       []purityFlag    `json:"purity_flags"`
+	Mix               *mixPublic      `json:"mix,omitempty"`
+	Attribution       *string         `json:"attribution,omitempty"`
+	Results           resultsDigest   `json:"results"`
 }
 
 type auditBatchRef struct {
 	BatchID        string `json:"batch_id"`
 	Layer          string `json:"layer"`
 	CommitLogIndex int64  `json:"commit_log_index"`
+}
+
+// auditLayer is one layer of an audit; P is null for L1 and L0 and for an
+// invalid layer.
+type auditLayer struct {
+	Layer  string   `json:"layer"`
+	Role   string   `json:"role"`
+	P      *float64 `json:"p"`
+	Valid  bool     `json:"valid"`
+	N      int      `json:"n"`
+	Detail rawJSON  `json:"detail"`
+}
+
+// purityFlag is a public purity flag; its value is null, a number or a
+// string.
+type purityFlag struct {
+	Flag  string  `json:"flag"`
+	Value rawJSON `json:"value"`
+}
+
+// mixPublic is a run's substitution-rate estimate.
+type mixPublic struct {
+	Eps      *float64 `json:"eps,omitempty"`
+	EpsMin   *float64 `json:"eps_min,omitempty"`
+	EpsMax   *float64 `json:"eps_max,omitempty"`
+	Lo       float64  `json:"lo"`
+	Hi       float64  `json:"hi"`
+	G1Source string   `json:"g1_source,omitempty"`
+}
+
+// resultsDigest commits an audit to its probe results.
+type resultsDigest struct {
+	Count  int    `json:"count"`
+	Root   string `json:"root"`
+	Scheme string `json:"scheme"`
 }
 
 type stateChangeBody struct {

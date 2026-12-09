@@ -20,7 +20,8 @@ For commercial licensing, please contact support@quantumnous.com
 // Command fpverify verifies a model fingerprint transparency log from the
 // outside: its signed checkpoints and key changes, the consistency of the
 // tree over time, its external anchors (Rekor, OpenTimestamps and Bitcoin
-// block headers), and the entries themselves. It depends on the standard
+// block headers), the entries themselves, and end-to-end evaluation entries
+// against the lab evidence bundles they name. It depends on the standard
 // library and golang.org/x/mod only, never on the gateway's code, so it is
 // an independent check of what the gateway publishes.
 //
@@ -74,6 +75,7 @@ var commands = []command{
 	{"verify-log", "--base-url URL [--vkey VKEY]... [flags]", "verify the latest checkpoint, the key history, consistency, anchors and (--full) every entry", runVerifyLog},
 	{"verify-entry", "<index> --base-url URL [--deep] [flags]", "verify one entry and its inclusion in the latest checkpoint", runVerifyEntry},
 	{"verify-batch", "<id> --base-url URL [--check-usage] [--out FILE] [flags]", "verify a revealed probe batch against its commitment", runVerifyBatch},
+	{"verify-eval", "<index> --bundle FILE --base-url URL [--all] [flags]", "verify an end-to-end evaluation entry against the lab evidence bundle it names", runVerifyEval},
 }
 
 // run runs the command line args and returns the exit code.
@@ -316,6 +318,44 @@ func runVerifyBatch(ctx context.Context, args []string, d deps) int {
 		return finish(d, rep, t.json, err)
 	}
 	v.verifyBatch(ctx, positional[0], opts)
+	rep.finish()
+	v.saveState()
+	return finish(d, rep, t.json, nil)
+}
+
+func runVerifyEval(ctx context.Context, args []string, d deps) int {
+	fs := flag.NewFlagSet("verify-eval", flag.ContinueOnError)
+	fs.SetOutput(d.stderr)
+	var t trustFlags
+	t.register(fs)
+	var bundlePath string
+	var all bool
+	fs.StringVar(&bundlePath, "bundle", "", "the lab evidence bundle file the entry names")
+	fs.BoolVar(&all, "all", false, "also verify every other entry logged for the bundle")
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return exitUsage
+	}
+	v, rep, err := setup("verify-eval", d, &t, positional, 1)
+	if err != nil {
+		return finish(d, rep, t.json, err)
+	}
+	index, err := strconv.ParseInt(positional[0], 10, 64)
+	if err != nil || index < 0 {
+		return finish(d, rep, t.json, &usageError{msg: fmt.Sprintf("%q is not a log index", positional[0])})
+	}
+	if bundlePath == "" {
+		return finish(d, rep, t.json, &usageError{msg: "verify-eval needs --bundle FILE"})
+	}
+	file, err := readEvalBundle(bundlePath)
+	if err != nil {
+		return finish(d, rep, t.json, &usageError{msg: err.Error()})
+	}
+	ok, err := v.establish(ctx)
+	if err != nil || !ok {
+		return finish(d, rep, t.json, err)
+	}
+	v.verifyEval(ctx, index, file, all)
 	rep.finish()
 	v.saveState()
 	return finish(d, rep, t.json, nil)
