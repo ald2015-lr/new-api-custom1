@@ -6797,6 +6797,7 @@
     "Setting {{key}} must be a number greater than {{min}} and at most {{max}}": "Параметр {{key}} должен быть числом больше {{min}} и не больше {{max}}",
     "Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials": "Параметр {{key}} должен быть https-источником вида https://api.example.com без пути, параметров запроса и учётных данных",
     "Setting {{key}} must be an integer between {{min}} and {{max}}": "Параметр {{key}} должен быть целым числом от {{min}} до {{max}}",
+    "Setting {{key}} must be one of {{values}}": "Параметр {{key}} должен быть одним из значений: {{values}}",
     "Setting {{key}} must list at least {{min}} https calendars on different hosts": "Параметр {{key}} должен содержать не менее {{min}} календарей https на разных хостах",
     "Setting Key": "Ключ настройки",
     "Setting saved": "Настройка сохранена",

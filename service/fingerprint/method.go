@@ -309,7 +309,7 @@ const evalBasisMinRuns = 50
 type AuditSuite struct {
 	Version string `json:"version"`
 	// Rendering is how probes are rendered: the bare prompt forms of the
-	// template version, without disguise (pending operator decision 2).
+	// template version, without disguise (decision 2, decided: not now).
 	Rendering string `json:"rendering"`
 	// Validity is the rule that makes an answer valid or invalid, with its
 	// reasons in the order AnswerText checks them.
@@ -318,18 +318,22 @@ type AuditSuite struct {
 	// always missing usage, a stream 0/0 when the answer text is not empty.
 	UsageRule string `json:"usage_rule"`
 	// Seed is how the public audit seed and its streams are derived.
-	Seed        string               `json:"seed"`
-	Schedule    AuditSchedule        `json:"schedule"`
-	L1          AuditL1Rule          `json:"l1"`
-	KBF         AuditKBFRule         `json:"kbf"`
-	FC          AuditFCRule          `json:"fc"`
-	Lineup      AuditLineupRule      `json:"lineup"`
-	L0          AuditL0Rule          `json:"l0"`
-	Purity      AuditPurityRule      `json:"purity"`
-	Attribution AuditAttribution     `json:"attribution"`
-	MixG1       string               `json:"mix_g1"`
-	Monitor     string               `json:"monitor"`
-	BH          string               `json:"bh"`
+	Seed        string           `json:"seed"`
+	Schedule    AuditSchedule    `json:"schedule"`
+	L1          AuditL1Rule      `json:"l1"`
+	KBF         AuditKBFRule     `json:"kbf"`
+	FC          AuditFCRule      `json:"fc"`
+	Lineup      AuditLineupRule  `json:"lineup"`
+	L0          AuditL0Rule      `json:"l0"`
+	Purity      AuditPurityRule  `json:"purity"`
+	Attribution AuditAttribution `json:"attribution"`
+	MixG1       string           `json:"mix_g1"`
+	Monitor     string           `json:"monitor"`
+	BH          string           `json:"bh"`
+	// Interval is the rule of auditing a target every N days. Absent (a
+	// method version stored before it), audits stay daily whatever
+	// audit_interval_days says, and the version keeps its bytes and hash.
+	Interval    *AuditIntervalRule   `json:"interval,omitempty"`
 	Triggers    AuditTriggers        `json:"triggers"`
 	Drift       AuditDriftRule       `json:"drift"`
 	ChannelDiag AuditChannelDiagRule `json:"channel_diag"`
@@ -440,6 +444,20 @@ type AuditAttribution struct {
 	Alpha  float64 `json:"alpha"`
 }
 
+// AuditIntervalRule is how an audit target is audited every N UTC days,
+// N being its audit_interval_days or the setting's: one scheduled audit
+// per window of N days, on a day and with a window phase drawn from the
+// data key (auditWindowOf), so no outsider can compute them; at N = 1 the
+// target gets its audits_per_day every day as before. The model state looks
+// back max(StateWindowMinDays, PerInterval × N + SlackDays) days, which
+// holds PerInterval windows and tolerates SlackDays of them without a PASS.
+type AuditIntervalRule struct {
+	Plan               string `json:"plan"`
+	StateWindowMinDays int    `json:"state_window_min_days"`
+	PerInterval        int    `json:"per_interval"`
+	SlackDays          int    `json:"slack_days"`
+}
+
 // AuditTriggers are the confirm-audit triggers.
 type AuditTriggers struct {
 	// ConfirmDelayMinutes: a confirm audit starts within this range of
@@ -543,6 +561,12 @@ func DefaultAuditSuite() AuditSuite {
 		MixG1:       "attributed_else_envelope",
 		Monitor:     "reset_after_conclusive_alarm_confirm",
 		BH:          "utc_day_by_finish;provisional_at_finish;final_after_day_end",
+		Interval: &AuditIntervalRule{
+			Plan:               "one scheduled audit per window of N UTC days on a keyed secret day with a keyed secret phase; N from audit_interval_days or the target; N=1 is audits_per_day",
+			StateWindowMinDays: 7,
+			PerInterval:        5,
+			SlackDays:          1,
+		},
 		Triggers: AuditTriggers{
 			ConfirmDelayMinutes:    [2]int{5, 55},
 			ConfirmMaxPerReview:    3,
@@ -659,6 +683,9 @@ func (a AuditSuite) Validate() error {
 		{"audit.triggers.confirm_max_per_review", a.Triggers.ConfirmMaxPerReview >= 1},
 		{"audit.triggers.layer_flag_cooldown_hours", a.Triggers.LayerFlagCooldownHours >= 1},
 		{"audit.triggers.review_recheck.reuse_hours", a.Triggers.ReviewRecheck == nil || a.Triggers.ReviewRecheck.ReuseHours >= 1},
+		{"audit.interval.state_window_min_days", a.Interval == nil || a.Interval.StateWindowMinDays >= 1},
+		{"audit.interval.per_interval", a.Interval == nil || a.Interval.PerInterval >= 1},
+		{"audit.interval.slack_days", a.Interval == nil || a.Interval.SlackDays >= 0},
 		{"audit.drift.kbf_passes", a.Drift.KBFPasses >= 1},
 		{"audit.drift.fc_fraction", a.Drift.FCFraction > 0 && a.Drift.FCFraction <= 1},
 		{"audit.channel_diag.l1_rounds", a.ChannelDiag.L1Rounds >= 1},

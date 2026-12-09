@@ -918,6 +918,11 @@ func TestVerifyLogRejects(t *testing.T) {
 			exitFailed, "entry 9 cites confirmed audit entry 3, which is a eval entry, not audit", nil},
 		{"state change citing a later entry", edited(fxStateChange, func(body map[string]any) { body["audit_log_indexes"] = []any{8, 12} }),
 			exitFailed, "entry 11 cites audit entry 12, which is not an earlier entry", nil},
+		// A model audited every N days states its state window.
+		{"state change with its window", appended(fxStateChange, "state:e2e", func(body map[string]any) { body["window_days"] = 16 }),
+			exitVerified, "ok         entry rules: every entry is canonical", nil},
+		{"state change with a window of no days", appended(fxStateChange, "state:e2e", func(body map[string]any) { body["window_days"] = 0 }),
+			exitFailed, "entry 19: the state_change window_days 0 is not a positive number of days", nil},
 		{"drift citing a non-baseline", edited(fxDrift, func(body map[string]any) { body["baseline_log_index"] = 3 }),
 			exitFailed, "entry 13 cites baseline entry 3, which is a eval entry, not baseline", nil},
 		{"annotation of a later entry", edited(fxAnnotation, func(body map[string]any) { body["target_log_index"] = 15 }),

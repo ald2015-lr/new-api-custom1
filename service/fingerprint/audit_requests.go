@@ -53,6 +53,10 @@ const (
 	AuditGateBudget             = "budget"
 	AuditGateDeferredPastDay    = "deferred_past_day"
 	AuditGateMissedSchedule     = "missed_schedule"
+	// AuditGateReferenceUnpriced: the caps are in USD and the baseline
+	// reference has no list price on a side, or was deleted
+	// (referenceUnpriced); a confirm runs with the notice instead.
+	AuditGateReferenceUnpriced = "reference_unpriced"
 	// AuditGateE2ENotConfigured: the end-to-end origin does not resolve (no
 	// valid e2e_base_url, or an invalid lab origin), so audits fail closed.
 	AuditGateE2ENotConfigured = "e2e_not_configured"
@@ -168,9 +172,9 @@ func LineupMessages(s LineupSession, turn int) ([]ProbeMessage, error) {
 	return append(messages, ProbeMessage{Role: RoleUser, Content: s.Turns[turn-1].User}), nil
 }
 
-// renderProbe is the one rendering seam of pending operator decision 2
-// (disguise): the messages and output limit of one probe item in the
-// suite's rendering. Today the rendering is bare_v2, the bare forms of dr
+// renderProbe is the one rendering seam of probe disguise (decision 2,
+// decided: not now): the messages and output limit of one probe item in the
+// suite's rendering. The rendering is bare_v2, the bare forms of dr
 // §7: an L1 string's text, a KBF item's prompt, an FC question's prompt, a
 // LINEUP turn's history. Item is a probe.L1String, KBFBankItem,
 // probe.FCQuestion or LineupPick with its LineupSession.

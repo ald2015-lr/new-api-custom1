@@ -108,8 +108,9 @@ func queueChannelDiagnosis(modelKey, trigger string, triggerRunID int64) error {
 // DailyChannelDiagnosis queues the daily diagnoses of the UTC day of now
 // (dr §11 step 6, §12.3) for every audited model with a fresh baseline, and
 // returns how many runs it queued. The maintenance task calls it hourly;
-// each model gets its diagnoses once per day. Nothing runs on a lab
-// instance or while the diagnosis is not configured or off.
+// each model gets its diagnoses once per day, or once per window when it is
+// audited every N days (queueChannelRuns). Nothing runs on a lab instance
+// or while the diagnosis is not configured or off.
 func DailyChannelDiagnosis(ctx context.Context, now int64) (int, error) {
 	deps := CurrentDeps()
 	s := operation_setting.GetFingerprintSetting()
@@ -192,8 +193,25 @@ func queueChannelRuns(req ChannelDiagRequest, now int64) ([]int64, error) {
 
 	limit := s.ChannelDiagMaxChannels
 	daily := req.Trigger == model.FpTriggerDaily
+	// The daily diagnosis runs once per UTC day, or once per window of a
+	// target audited every N days, on the window's keyed day "diag" or the
+	// first day after it that queues one.
+	window := AuditWindow{Days: 1, Start: BudgetDayStart(now)}
 	if daily {
 		limit = min(limit, s.ChannelDiagDailyPerModel)
+		def, err := activeAuditMethod(model.DB)
+		if err != nil && !errors.Is(err, ErrAuditIncompatible) {
+			return nil, err
+		}
+		if n := auditIntervalDays(def, s, target); n >= 2 {
+			key, err := DataSubkey(auditIntervalKeyLabel)
+			if err != nil {
+				return nil, err
+			}
+			if window = auditWindowOf(key, target.Id, n, window.Start, windowLabelDiagnosis); window.Day < window.Keyed {
+				return none()
+			}
+		}
 	}
 	r := newSecretRand()
 	var ids []int64
@@ -203,8 +221,7 @@ func queueChannelRuns(req ChannelDiagRequest, now int64) ([]int64, error) {
 			return err
 		}
 		if daily {
-			day := BudgetDayStart(now)
-			n, err := model.CountFpRunsCreatedBetweenTx(tx, model.FpRunKindChannel, req.ModelKey, model.FpTriggerDaily, day, day+budgetDaySeconds)
+			n, err := model.CountFpRunsCreatedBetweenTx(tx, model.FpRunKindChannel, req.ModelKey, model.FpTriggerDaily, window.Start, window.End())
 			if err != nil || n > 0 {
 				return err
 			}
@@ -356,7 +373,8 @@ func oldestDiagnosedFirst(tx *gorm.DB, modelKey string, candidates []ChannelCand
 // StartChannelRun starts a pending channel run at now (dr §12.2), in one
 // transaction that locks the model's status row first: it claims the run,
 // passes the gates (feature, lab instance, method, baseline freshness and
-// compatibility, target, log gate 0), re-reads the reused batches under
+// compatibility, target, log gate 0, a priced reference under USD caps),
+// re-reads the reused batches under
 // lock (active or retired and committed; a revealed batch's layer is
 // skipped batch_revealed, any other no_fresh_batch, and a run without a KBF
 // or FC layer left is refused no_fresh_batches), plans one L1 round, the
@@ -455,7 +473,7 @@ func scheduledAuditsAhead(now int64) (Amount, error) {
 		}
 		cost, ok := costs[r.ModelKey]
 		if !ok {
-			if cost, err = auditExpectedCost(def, r.ModelKey); err != nil {
+			if cost, _, err = auditExpectedCost(def, r.ModelKey); err != nil {
 				return Amount{}, err
 			}
 			costs[r.ModelKey] = cost
@@ -539,6 +557,9 @@ func (c *channelStart) begin() error {
 			return refuse(AuditGateLogNotReady)
 		}
 		return err
+	}
+	if referenceUnpriced(c.s, c.prep.price) {
+		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(c.baseline.ReferenceId, run.ModelKey))
 	}
 	if err := c.lockBatches(); err != nil {
 		return err

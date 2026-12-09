@@ -330,6 +330,9 @@ type stateChangeBody struct {
 	Model            string  `json:"model"`
 	AuditLogIndexes  []int64 `json:"audit_log_indexes"`
 	BaselineLogIndex int64   `json:"baseline_log_index"`
+	// WindowDays is the state's look-back window of a model audited every
+	// N days; absent for a model audited daily (7 days).
+	WindowDays *int `json:"window_days"`
 }
 
 type driftBody struct {
@@ -548,11 +551,15 @@ func checkDriftEntry(e *logEntry, lookup entryLookup) error {
 }
 
 // checkStateChangeEntry checks that a state_change entry cites only
-// earlier audit entries.
+// earlier audit entries, and a window_days it states is a positive number
+// of days.
 func checkStateChangeEntry(e *logEntry, lookup entryLookup) error {
 	var s stateChangeBody
 	if err := e.body(&s); err != nil {
 		return err
+	}
+	if s.WindowDays != nil && *s.WindowDays < 1 {
+		return fmt.Errorf("entry %d: the state_change window_days %d is not a positive number of days", e.Index, *s.WindowDays)
 	}
 	for _, index := range s.AuditLogIndexes {
 		if _, err := citedEntry(lookup, index, e.Index, typeAudit, "audit entry"); err != nil {

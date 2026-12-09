@@ -978,6 +978,7 @@
   "fingerprint budget notice of day %s could not be sent: %v": "指纹预算提醒（日期 %s）发送失败：%v",
   "fingerprint budget overdraft notice of run %d could not be sent: %v": "指纹运行 %d 的预算透支提醒发送失败：%v",
   "fingerprint %s notice of run %d could not be sent: %v": "指纹 %s 提醒（运行 %d）发送失败：%v",
+  "fingerprint audit_window_missed notice of model %s could not be sent: %v": "指纹模型 %s 的审计周期错过提醒发送失败：%v",
   "fingerprint run %d cannot start: %v": "指纹运行 %d 无法启动：%v",
   "fingerprint %s tick: %d errors, the first: %v": "指纹 %s 定时任务：%d 个错误，第一个：%v",
   "fingerprint audit run %d (%s) model %s: its stored data cannot be read": "指纹审计运行 %d（%s）模型 %s：存储的数据无法读取",

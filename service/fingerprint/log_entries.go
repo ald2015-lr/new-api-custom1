@@ -337,6 +337,10 @@ type StateChangeBody struct {
 	AuditLogIndexes  []int64  `json:"audit_log_indexes"`
 	BaselineLogIndex int64    `json:"baseline_log_index"`
 	IncidentID       int64    `json:"incident_id,omitempty"`
+	// WindowDays is the look-back window of the state in days, written
+	// only when it is not the 7 days of a model audited daily (a model
+	// audited every N days), so a daily model's entries keep their bytes.
+	WindowDays int `json:"window_days,omitempty"`
 }
 
 // IncidentBody is an incident entry; Note is admin text that passed

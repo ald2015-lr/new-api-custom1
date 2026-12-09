@@ -581,6 +581,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					`{"model_key":"synthetic-stop-model","family":"other"}`:             "Vendor must be openai, anthropic or google",
 					`{"model_key":"synthetic-stop-model","audit_protocol":"smtp"}`:      "Invalid parameters",
 					`{"model_key":"synthetic-stop-model","audits_per_day":49}`:          "Field {{field}} must be between {{min}} and {{max}}",
+					`{"model_key":"synthetic-stop-model","audit_interval_days":31}`:     "Field {{field}} must be between {{min}} and {{max}}",
 					`{"model_key":"synthetic-stop-model","audit_group":"default"}`:      "Model {{model}} has no baseline that can be audited",
 					`{"model_key":"synthetic-stop-model","unknown_field":true}`:         "Invalid request parameters: {{error}}",
 					`{"model_key":"synthetic-stop-model","audit_group":"bad\u0001grp"}`: "Invalid parameters",

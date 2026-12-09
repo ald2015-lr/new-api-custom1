@@ -1308,6 +1308,7 @@ export const STATIC_I18N_KEYS = [
   'Setting {{key}} must be a number greater than {{min}} and at most {{max}}',
   'Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials',
   'Setting {{key}} must be an integer between {{min}} and {{max}}',
+  'Setting {{key}} must be one of {{values}}',
   'Setting {{key}} must list at least {{min}} https calendars on different hosts',
   'Source type must be official or openrouter',
   'Temperature of the {{profile}} parameters must be between 0 and 2',

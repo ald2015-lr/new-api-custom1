@@ -485,6 +485,19 @@ func ChargeOf(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestC
 	return charge
 }
 
+// ReferenceChargeOf is what a call to the reference cost (a LINEUP
+// reference call, the L0 replay, a drift check's request): ChargeOf at the
+// list price, raised to the cost the router reported (usage.cost plus, for
+// a request billed to the account's own provider key, the upstream cost)
+// when that is higher, as registration charges it (answerCost). The
+// audited side stays at ChargeOf: a cost field in a relayed response is
+// under the audited channel's control.
+func ReferenceChargeOf(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestCharge {
+	charge := ChargeOf(req, resp, err, p)
+	charge.USD = max(charge.USD, reportedCost(resp))
+	return charge
+}
+
 // worstCaseTokens bounds the tokens of req before it is sent: one input
 // token per two bytes of text plus overheads (no script needs more), and
 // the whole output limit.
