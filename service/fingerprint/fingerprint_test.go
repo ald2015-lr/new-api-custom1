@@ -15529,11 +15529,13 @@ type fakeAuditSite struct {
 	// fillers are the filler requests the site received (their last
 	// message starts with fillerTestPrefix), and kbf a KBF probe request;
 	// fillerStatus answers the fillers with that HTTP status instead of
-	// 200, fillerFinish with that finish reason.
-	fillers      []ProbeRequest
-	kbf          *ProbeRequest
-	fillerStatus int
-	fillerFinish string
+	// 200 (401 as for a revoked key, any other as a refused request),
+	// fillerFinish with that finish reason, fillerNoUsage without usage.
+	fillers       []ProbeRequest
+	kbf           *ProbeRequest
+	fillerStatus  int
+	fillerFinish  string
+	fillerNoUsage bool
 }
 
 func (s *fakeAuditSite) Close() {}
@@ -15567,8 +15569,12 @@ func (s *fakeAuditSite) Do(_ context.Context, req ProbeRequest) (ProbeResponse, 
 		switch {
 		case s.fillerStatus == http.StatusUnauthorized:
 			return ProbeResponse{Status: http.StatusUnauthorized, Error: &UpstreamError{Status: http.StatusUnauthorized, Code: "invalid_api_key"}}, nil
+		case s.fillerStatus != 0:
+			return ProbeResponse{Status: s.fillerStatus, Error: &UpstreamError{Status: s.fillerStatus, Type: "invalid_request_error"}}, nil
 		case s.fillerFinish != "":
 			return ProbeResponse{Status: 200, FinishReason: s.fillerFinish, Usage: fakeUsage(20, 0)}, nil
+		case s.fillerNoUsage:
+			return ProbeResponse{Status: 200, Text: "Sure, here you go.", FinishReason: FinishStop}, nil
 		}
 		return ok("Sure, here you go.", 20)
 	}
@@ -16033,6 +16039,50 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		run := rt.run(t, stopped.Id)
 		assert.Equal(t, [3]any{1, model.FpRunStatusFailed, AuditStopAccountUnauthorized}, [3]any{total.Stops, run.Status, run.DecisionReason},
 			"a 401 to a filler stops the run as it stops a probe")
+	})
+
+	// Fillers stay out of the purity statistics: at filler_ratio 2 the 98
+	// fillers of a run would raise usage_missing when they answer without
+	// usage, and request_errors when they are refused, if they counted. The
+	// purity flags and L3 counts equal those of a run without fillers.
+	t.Run("fillers leave the purity statistics", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		useCorpusFillers(t)
+		fillerTestCorpus(t, "filler-00000000000f", 200)
+		setFingerprintOptions(t, map[string]string{"filler_ratio": "2", "filler_source": "none"})
+		finished := func(t *testing.T) (*model.FpRun, AuditRecord) {
+			t.Helper()
+			created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+			rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+			run := rt.run(t, created.Id)
+			require.Equal(t, model.FpRunStatusSucceeded, run.Status)
+			record := rt.record(t, run)
+			require.NotNil(t, record.Requests.FillersSent)
+			return run, record
+		}
+		plainRun, plain := finished(t)
+		require.Zero(t, *plain.Requests.FillersSent)
+		setFingerprintOptions(t, map[string]string{"filler_source": "corpus"})
+		for _, c := range []struct {
+			name           string
+			noUsage        bool
+			status         int
+			usage, outcome string
+		}{
+			{"answered without usage", true, 0, model.FpUsageMissing, model.FpRunRequestStatusAnswered},
+			{"refused", false, http.StatusBadRequest, model.FpUsageMissing, model.FpRunRequestStatusFailed},
+		} {
+			rt.site.fillerNoUsage, rt.site.fillerStatus = c.noUsage, c.status
+			run, record := finished(t)
+			assert.Equal(t, 98, *record.Requests.FillersSent, c.name)
+			for _, row := range requireSettled(t, run) {
+				if row.SlotRole == model.FpSlotRoleFiller {
+					assert.Equal(t, [2]string{c.outcome, c.usage}, [2]string{row.Status, row.UsageState}, c.name)
+				}
+			}
+			assert.Equal(t, plainRun.PurityFlags, run.PurityFlags, c.name)
+			assert.Equal(t, plain.L3, record.L3, c.name)
+		}
 	})
 
 	t.Run("honest", func(t *testing.T) {
