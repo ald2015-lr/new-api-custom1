@@ -1654,7 +1654,8 @@ func (a *auditStart) itemBatchIDs() []string {
 
 // plan plans the run, admits it to the budget, settles the LINEUP batch
 // (its use counted when the reference part is admitted; dropped with the
-// LINEUP and L0 slots otherwise), fixes the seed and writes the run.
+// LINEUP and L0 slots otherwise, the fillers then fitted to the probe
+// requests left), fixes the seed and writes the run.
 func (a *auditStart) plan(l1Strings []string) error {
 	run, suite := a.run, *a.def.Suite.Audit
 	in := PlanInput{Kind: run.Kind, Start: a.now, Window: a.window, L1Strings: l1Strings, L1Rounds: a.def.Suite.L1.AuditRounds,
@@ -1715,9 +1716,30 @@ func (a *auditStart) plan(l1Strings []string) error {
 	prof.LineupIn = lineupInput
 	refs := a.def.Suite.Lineup.References
 	needsRef := func(r model.FpRunRequest) bool { return r.Layer == LayerLineup || r.Layer == LayerL0 }
+	// Without its reference part the run sends no LINEUP or L0 request, so
+	// its fillers are those of the probe requests left: round(filler_ratio
+	// × their number) of the reserved ones, each with an output limit drawn
+	// again from them. The other reserved items are burned.
+	noRef := slices.DeleteFunc(slices.Clone(rows), needsRef)
+	if rule := suite.FillerRule; rule != nil && len(in.Fillers) > 0 {
+		left := counts
+		left.Lineup, left.L0 = 0, 0
+		limits := FillerLimits(left, spec.Limits, rule.MaxOutputTokens, min(len(in.Fillers), FillerCount(a.s.FillerRatio, left.total())), a.rand)
+		kept := noRef[:0]
+		for _, r := range noRef {
+			if r.SlotRole == model.FpSlotRoleFiller {
+				if len(limits) == 0 {
+					continue
+				}
+				r.Round, limits = limits[0], limits[1:]
+			}
+			kept = append(kept, r)
+		}
+		noRef = kept
+	}
 	var est RunEstimate
 	est.Expected, est.Worst, est.RefExpected, est.RefWorst = EstimateRun(rows, prof, a.data.Profile.Limits, refs, a.prep.price)
-	est.NoRefExpected, est.NoRefWorst, _, _ = EstimateRun(slices.DeleteFunc(slices.Clone(rows), needsRef), prof, a.data.Profile.Limits, refs, a.prep.price)
+	est.NoRefExpected, est.NoRefWorst, _, _ = EstimateRun(noRef, prof, a.data.Profile.Limits, refs, a.prep.price)
 	est.RefAhead = a.prep.driftAhead
 	run.BudgetLine = BudgetLineOf(run.Kind)
 	if a.admission, err = AdmitRun(a.tx, run, est); err != nil {
@@ -1729,7 +1751,7 @@ func (a *auditStart) plan(l1Strings []string) error {
 	lineup, held := a.batches[LayerLineup]
 	switch {
 	case !a.admission.RefAdmitted:
-		rows = slices.DeleteFunc(rows, needsRef)
+		rows = noRef
 		for i := range rows {
 			rows[i].Seq = i + 1
 		}
@@ -1811,9 +1833,9 @@ func (a *auditStart) fillers(counts FillerLayerCounts, spec AuditRequestSpec) ([
 		a.notices = append(a.notices, startNotice{NoticeFillersUnavailable, "fillers", map[string]any{"Reason": reason}})
 	}
 	limits := FillerLimits(counts, spec.Limits, rule.MaxOutputTokens, len(ids), a.rand)
-	slots := make([]FillerSlot, len(ids))
-	for i, id := range ids {
-		slots[i] = FillerSlot{ProbeID: id, MaxTokens: limits[i]}
+	slots := make([]FillerSlot, len(limits))
+	for i := range slots {
+		slots[i] = FillerSlot{ProbeID: ids[i], MaxTokens: limits[i]}
 	}
 	return slots, nil
 }

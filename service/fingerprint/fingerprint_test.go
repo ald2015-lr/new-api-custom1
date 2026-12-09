@@ -12904,13 +12904,18 @@ func TestAuditPlan(t *testing.T) {
 			assert.NotEqual(t, hash, other, "the plan hash covers the fillers' items")
 		}
 	}
-	// A filler's max_tokens is that of a probe request of the plan, drawn by
-	// the layers' counts (L1, KBF, FC, LINEUP, L0), at most the cap.
+	// A filler's max_tokens is that of a probe request of the plan sent with
+	// the audited protocol, drawn by the layers' counts (L1, KBF, FC,
+	// LINEUP), at most the cap: never the L0 check's mint limit, a
+	// Responses request with a tool that a filler cannot pass for.
 	plainLimits := OutputLimits{FC: 32, KBF: 128, Lineup: 512, Generation: 4096}
 	layerCounts := FillerLayerCounts{L1: 18, KBF: 120, FC: 160, Lineup: 4, L0: 1}
-	draws := []float64{0.0, 0.3, 0.5, 0.99, 0.999}
-	assert.Equal(t, []int{32, 128, 32, 512, 2048}, FillerLimits(layerCounts, plainLimits, 4096, 5, &scriptedRand{floats: slices.Clone(draws)}))
-	assert.Equal(t, []int{32, 100, 32, 100, 100}, FillerLimits(layerCounts, plainLimits, 100, 5, &scriptedRand{floats: slices.Clone(draws)}))
+	draws := []float64{0.0, 0.3, 0.5, 0.99, 0.999, 1}
+	assert.Equal(t, []int{32, 128, 32, 512, 512, 512}, FillerLimits(layerCounts, plainLimits, 4096, 6, &scriptedRand{floats: slices.Clone(draws)}))
+	assert.Equal(t, []int{32, 100, 32, 100, 100, 100}, FillerLimits(layerCounts, plainLimits, 100, 6, &scriptedRand{floats: slices.Clone(draws)}))
+	assert.Equal(t, []int{32, 128, 32, 32, 32, 32}, FillerLimits(FillerLayerCounts{L1: 18, KBF: 120, FC: 160, L0: 1}, plainLimits, 4096, 6,
+		&scriptedRand{floats: slices.Clone(draws)}), "a draw past the end takes the last layer with requests")
+	assert.Equal(t, 76, FillerCount(0.25, layerCounts.total()), "the count still covers every probe request")
 
 	// The plan hash: the hex SHA-256 of the canonical JSON of the planned
 	// rows in seq order, each with its due time as an offset from the start.
@@ -15772,10 +15777,11 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		}
 		require.Len(t, fillerRows, 12)
 		limits := rt.data["profile"].(map[string]any)["limits"].(map[string]any)
-		allowed := []int{int(limits["fc"].(float64)), int(limits["kbf"].(float64)), int(limits["lineup"].(float64)), l0MintMaxTokens}
+		allowed := []int{int(limits["fc"].(float64)), int(limits["kbf"].(float64)), int(limits["lineup"].(float64))}
+		require.NotContains(t, allowed, l0MintMaxTokens)
 		for i, row := range fillerRows {
 			assert.Equal(t, [3]any{LayerFiller, model.FpRunRequestStatusAnswered, true}, [3]any{row.Layer, row.Status, row.ResultId == 0}, "row %d", i)
-			assert.Contains(t, allowed, row.Round, "a filler's max_tokens is a probe request's")
+			assert.Contains(t, allowed, row.Round, "a filler's max_tokens is a chat probe request's, never the L0 mint's")
 			assert.True(t, strings.HasPrefix(row.ProbeId, corpusID+"#"), row.ProbeId)
 		}
 		rt.site.mu.Lock()
@@ -15860,6 +15866,27 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, corpus.NextIndex, "a refused start takes no item")
 		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "3000000"})
+		// Without room in the reference pool the run sends no LINEUP or L0
+		// request: its fillers are round(0.25 × the 44 probe requests left)
+		// = 11 of the 12 reserved, their output limits drawn from the L1,
+		// KBF and FC requests.
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
+		noRef := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, noRef.Id)
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "0"})
+		run = rt.run(t, noRef.Id)
+		record = rt.record(t, run)
+		assert.Equal(t, map[string]string{LayerLineup: AuditSkipBudget, LayerL0: AuditSkipBudget}, record.Skipped)
+		require.NotNil(t, record.Requests.FillersSent)
+		assert.Equal(t, [4]any{model.FpRunStatusSucceeded, 44, 11, 11}, [4]any{run.Status, run.ProbesSent, record.Requests.Fillers, *record.Requests.FillersSent})
+		for _, row := range requireSettled(t, run) {
+			if row.SlotRole == model.FpSlotRoleFiller {
+				assert.Contains(t, allowed[:2], row.Round, "a filler's max_tokens is that of an L1, KBF or FC request")
+			}
+		}
+		corpus, err = model.GetFpFillerCorpus("filler-00000000000c")
+		require.NoError(t, err)
+		assert.Equal(t, 12, corpus.NextIndex, "the twelfth reserved item is burned")
 		// filler_source none: no filler and the reason source_off.
 		setFingerprintOptions(t, map[string]string{"filler_source": "none"})
 		off := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())

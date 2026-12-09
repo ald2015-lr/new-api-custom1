@@ -269,27 +269,39 @@ type FillerLayerCounts struct {
 // total is the number of probe requests.
 func (c FillerLayerCounts) total() int { return c.L1 + c.KBF + c.FC + c.Lineup + c.L0 }
 
+// copyable is the number of probe requests a filler can pass for: those
+// sent with the run's audited protocol and no tool, every one but the L0
+// check, which is a Responses request with a tool.
+func (c FillerLayerCounts) copyable() int { return c.L1 + c.KBF + c.FC + c.Lineup }
+
 // FillerLimits draws the output limits of n fillers: each the max_tokens of
-// a probe request of the same plan drawn uniformly (a layer with
-// probability count/total, in the order L1, KBF, FC, LINEUP, L0), at most
-// limitCap. L1 requests take limits.FC, KBF limits.KBF, FC limits.FC,
-// LINEUP limits.Lineup and L0 the mint limit, so a filler's max_tokens
-// tells nothing about filler versus probe.
+// a probe request of the same plan that a filler can pass for (copyable),
+// drawn uniformly (a layer with probability count/copyable, in the order
+// L1, KBF, FC, LINEUP), at most limitCap. L1 requests take limits.FC, KBF
+// limits.KBF, FC limits.FC and LINEUP limits.Lineup. The L0 check's limit
+// is never drawn: a filler sent with it would be the only request of the
+// audited protocol with that limit. So a filler's max_tokens tells nothing
+// about filler versus probe.
 func FillerLimits(counts FillerLayerCounts, limits OutputLimits, limitCap, n int, r stats.Rand) []int {
-	total := counts.total()
+	total := counts.copyable()
 	if n <= 0 || total <= 0 {
 		return nil
 	}
 	layers := []struct {
 		count, limit int
-	}{{counts.L1, limits.FC}, {counts.KBF, limits.KBF}, {counts.FC, limits.FC}, {counts.Lineup, limits.Lineup}, {counts.L0, l0MintMaxTokens}}
+	}{{counts.L1, limits.FC}, {counts.KBF, limits.KBF}, {counts.FC, limits.FC}, {counts.Lineup, limits.Lineup}}
 	out := make([]int, n)
 	for i := range out {
 		x := r.Float64() * float64(total)
-		limit := layers[len(layers)-1].limit
+		// The last layer with requests takes a draw that rounding put past
+		// the end.
+		limit := 0
 		for _, l := range layers {
-			if l.count > 0 && x < float64(l.count) {
-				limit = l.limit
+			if l.count <= 0 {
+				continue
+			}
+			limit = l.limit
+			if x < float64(l.count) {
 				break
 			}
 			x -= float64(l.count)
@@ -300,13 +312,14 @@ func FillerLimits(counts FillerLayerCounts, limits OutputLimits, limitCap, n int
 }
 
 // fillerMeanLimit is the count-weighted mean output limit of the probe
-// requests, at most limitCap: the output limit of a nominal filler slot.
+// requests a filler can pass for, at most limitCap: the output limit of a
+// nominal filler slot.
 func fillerMeanLimit(counts FillerLayerCounts, limits OutputLimits, limitCap int) int {
-	total := counts.total()
+	total := counts.copyable()
 	if total <= 0 {
 		return 0
 	}
-	sum := counts.L1*limits.FC + counts.KBF*limits.KBF + counts.FC*limits.FC + counts.Lineup*limits.Lineup + counts.L0*l0MintMaxTokens
+	sum := counts.L1*limits.FC + counts.KBF*limits.KBF + counts.FC*limits.FC + counts.Lineup*limits.Lineup
 	return min(int(math.Round(float64(sum)/float64(total))), limitCap)
 }
 

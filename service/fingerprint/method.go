@@ -609,7 +609,7 @@ func DefaultAuditSuite() AuditSuite {
 			Count:           "round(filler_ratio × probe requests); 0 when no item is available; the entry publishes the count sent",
 			Placement:       "uniform on the window, crypto/rand, independent of the probes",
 			Path:            "same executor, audit account, protocol, client profile, parameter profile and stream share as the probes",
-			OutputLimit:     "the max_tokens of a probe request of the same run drawn uniformly, at most max_output_tokens",
+			OutputLimit:     "the max_tokens of a probe request of the same run sent with the audited protocol (every one but the L0 check) drawn uniformly, at most max_output_tokens",
 			MaxOutputTokens: 4096,
 			Answer:          "discarded; no probe result; not in results, layers, purity flags, validity or probes_sent; a refused or failed filler stops the run only by the account stop rules",
 		},
