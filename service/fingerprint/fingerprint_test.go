@@ -15692,9 +15692,11 @@ func useCorpusFillers(t *testing.T) {
 
 // fakeAuditReference is the baseline's reference: the LINEUP replies, the
 // free counts of the L0 replay (the signed item adds 50 tokens) and its
-// paid replay.
+// paid replay. A positive cost is the router cost each LINEUP reply
+// reports.
 type fakeAuditReference struct {
 	calls, counts atomic.Int64
+	cost          float64
 }
 
 func (r *fakeAuditReference) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
@@ -15702,7 +15704,11 @@ func (r *fakeAuditReference) Do(_ context.Context, req ProbeRequest) (ProbeRespo
 	if req.Protocol == ProtocolOpenAIResponses {
 		return ProbeResponse{Status: 200, Body: []byte(`{"status":"incomplete","output":[],"input_transformations":[]}`), FinishReason: FinishLength, Usage: fakeUsage(150, 16)}, nil
 	}
-	return ProbeResponse{Status: 200, Text: fakeLineupReply, FinishReason: FinishStop, Usage: fakeUsage(40, 9)}, nil
+	resp := ProbeResponse{Status: 200, Text: fakeLineupReply, FinishReason: FinishStop, Usage: fakeUsage(40, 9)}
+	if r.cost > 0 {
+		resp.CostUSD = &r.cost
+	}
+	return resp, nil
 }
 
 func (r *fakeAuditReference) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
@@ -16139,6 +16145,9 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		setFingerprintOptions(t, map[string]string{"e2e_low_balance_quota": "500"})
 		var account model.FpAuditAccount
 		require.NoError(t, model.DB.Where("user_id = ?", 7).First(&account).Error)
+		// The router reports more for a LINEUP reference reply than its
+		// list-price figure.
+		rt.ref.cost = 0.001
 		start := rt.log.now.Load()
 		created := rt.newRun(t, model.FpRunKindE2E, start)
 		total := rt.runToEnd(t, model.FpRunKindE2E, created.Id)
@@ -16204,8 +16213,9 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		assert.Equal(t, int64(run.ProbesSent), audited)
 		assert.Equal(t, [2]int64{16, 2}, [2]int64{rt.ref.calls.Load(), rt.ref.counts.Load()}, "no paid replay: the item added tokens")
 		// Each reference call has its child row with its own charge: a
-		// LINEUP reference reply (40 in, 9 out) at the reference price of 2
-		// and 8 USD per million, an L0 count nothing.
+		// LINEUP reference reply at the 0.001 USD the router reported, above
+		// its 40 in and 9 out at the reference price of 2 and 8 USD per
+		// million; an L0 count nothing.
 		children := map[string]int{}
 		for _, r := range rows {
 			if r.SlotRole != model.FpSlotRoleReference {
@@ -16216,14 +16226,15 @@ func TestAuditRunEndToEnd(t *testing.T) {
 			switch r.Layer {
 			case LayerLineup:
 				assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, int64(40), int64(9), 1}, charge, "row %d/%d", r.ParentSeq, r.Seq)
-				assert.InDelta(t, (40*2+9*8)/1e6, r.CostUsd, 1e-12, "row %d/%d", r.ParentSeq, r.Seq)
+				require.Less(t, (40*2+9*8)/1e6, 0.001)
+				assert.InDelta(t, 0.001, r.CostUsd, 1e-12, "row %d/%d", r.ParentSeq, r.Seq)
 			case LayerL0:
 				assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, int64(0), int64(0), 1}, charge, "row %d/%d", r.ParentSeq, r.Seq)
 				assert.Zero(t, r.CostUsd)
 			}
 		}
 		assert.Equal(t, map[string]int{LayerLineup: 16, LayerL0: 2}, children)
-		assert.InDelta(t, 16*(40*2+9*8)/1e6, run.RefCostUsd, 1e-9, "the reference spend is the child rows'")
+		assert.InDelta(t, 16*0.001, run.RefCostUsd, 1e-9, "the reference spend is the child rows'")
 
 		bodies := auditEntries(t, run.Id)
 		require.Len(t, bodies, 1)
@@ -18532,10 +18543,16 @@ type fakeDriftReference struct {
 	l1Changed bool
 	fail      bool
 	counts    atomic.Int64
+	// cost is the router cost each answer reports, when positive.
+	cost float64
 }
 
 func (r *fakeDriftReference) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
-	return r.site.Do(ctx, req)
+	resp, err := r.site.Do(ctx, req)
+	if r.cost > 0 && err == nil {
+		resp.CostUSD = &r.cost
+	}
+	return resp, err
 }
 
 func (r *fakeDriftReference) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
@@ -18637,14 +18654,17 @@ func TestDriftCheck(t *testing.T) {
 		// noticeDropped: the baseline_stale notice of the finalize reaches
 		// no root user.
 		noticeDropped bool
+		// reportedCost: the router cost each answer of the reference
+		// reports, above its list-price figure.
+		reportedCost float64
 	}{
-		{"honest reference", false, false, judge.ResultPass, DriftDecisionFresh, "valid_layers", []string{}, false},
-		{"L1 recount changed", false, true, judge.ResultReject, DriftDecisionStale, "hard_evidence", []string{driftHardL1Changed}, true},
-		{"drifted reference", true, false, judge.ResultReject, DriftDecisionStale, "p_audit_below_alpha", []string{}, false},
+		{"honest reference", false, false, judge.ResultPass, DriftDecisionFresh, "valid_layers", []string{}, false, 0.001},
+		{"L1 recount changed", false, true, judge.ResultReject, DriftDecisionStale, "hard_evidence", []string{driftHardL1Changed}, true, 0},
+		{"drifted reference", true, false, judge.ResultReject, DriftDecisionStale, "p_audit_below_alpha", []string{}, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dt := newDriftTest(t)
-			dt.ref.site.substitute, dt.ref.l1Changed = tc.substitute, tc.l1Changed
+			dt.ref.site.substitute, dt.ref.l1Changed, dt.ref.cost = tc.substitute, tc.l1Changed, tc.reportedCost
 			dt.dropNotices.Store(tc.noticeDropped)
 			id, created, err := EnqueueDriftCheck(dt.baseline.Id)
 			require.NoError(t, err)
@@ -18661,13 +18681,21 @@ func TestDriftCheck(t *testing.T) {
 			assert.Equal(t, [7]any{model.FpRunStatusSucceeded, tc.result, tc.reason, model.FpPathReference, model.FpBudgetLineDrift, dt.reference.Id,
 				model.FpTriggerManual}, [7]any{run.Status, run.Result, run.DecisionReason, run.Path, run.BudgetLine, run.ReferenceId, run.TriggerKind})
 			rows := requireSettled(t, run)
-			l1Rows := 0
+			l1Rows, attempts := 0, 0
 			for _, r := range rows {
 				assert.Equal(t, model.FpSlotRoleReference, r.SlotRole, "row %d", r.Seq)
 				if r.Layer == LayerL1 {
 					l1Rows++
 					assert.Zero(t, r.CostUsd, "the L1 recount is counted free")
+					continue
 				}
+				attempts += r.Attempts
+				if tc.reportedCost > 0 {
+					assert.InDelta(t, float64(r.Attempts)*tc.reportedCost, r.CostUsd, 1e-12, "row %d is booked at the router's reported cost", r.Seq)
+				}
+			}
+			if tc.reportedCost > 0 {
+				assert.InDelta(t, float64(attempts)*tc.reportedCost, run.RefCostUsd, 1e-9, "the drift spend is the rows'")
 			}
 			assert.Equal(t, int64(l1Rows), dt.ref.counts.Load())
 			assert.Equal(t, len(probe.L1Strings), l1Rows, "every string of the baseline's vector once")
