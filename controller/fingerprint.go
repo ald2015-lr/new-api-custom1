@@ -164,34 +164,45 @@ type fingerprintRegisterSummary struct {
 
 // fingerprintRunResponse is a run without its layer results, which for a
 // registration hold the sealed working state (secret probe content), and
-// without its channel id.
+// without its channel id. TriggerKind and TriggerRef say what queued the
+// run (a review re-check drift run has trigger_kind review_recheck) and
+// DecisionReason why it ended as it did, for example the reason a run was
+// cancelled at its start (audit_account_unfunded, baseline_stale,
+// log_not_ready).
 type fingerprintRunResponse struct {
-	Id            int64                     `json:"id"`
-	Kind          string                    `json:"kind"`
-	Path          string                    `json:"path"`
-	ModelKey      string                    `json:"model_key"`
-	ReferenceId   int64                     `json:"reference_id"`
-	RunnerId      string                    `json:"runner_id"`
-	TargetHost    string                    `json:"target_host"`
-	UserId        int                       `json:"user_id"`
-	MethodVersion string                    `json:"method_version"`
-	BaselineId    int64                     `json:"baseline_id"`
-	BatchIds      common.RawMessage         `json:"batch_ids"`
-	CreatedAt     int64                     `json:"created_at"`
-	StartedAt     int64                     `json:"started_at"`
-	FinishedAt    int64                     `json:"finished_at"`
-	Status        string                    `json:"status"`
-	Result        string                    `json:"result"`
-	PAudit        float64                   `json:"p_audit"`
-	PurityFlags   common.RawMessage         `json:"purity_flags"`
-	Attribution   common.RawMessage         `json:"attribution"`
-	MixEstimate   common.RawMessage         `json:"mix_estimate"`
-	TokensUsed    int64                     `json:"tokens_used"`
-	CostEstimate  float64                   `json:"cost_estimate"`
-	Progress      common.RawMessage         `json:"progress"`
-	Error         string                    `json:"error"`
-	LogIndex      int64                     `json:"log_index"`
-	Task          *model.SystemTaskResponse `json:"task,omitempty"`
+	Id             int64                     `json:"id"`
+	Kind           string                    `json:"kind"`
+	Path           string                    `json:"path"`
+	ModelKey       string                    `json:"model_key"`
+	ReferenceId    int64                     `json:"reference_id"`
+	RunnerId       string                    `json:"runner_id"`
+	TargetHost     string                    `json:"target_host"`
+	UserId         int                       `json:"user_id"`
+	MethodVersion  string                    `json:"method_version"`
+	BaselineId     int64                     `json:"baseline_id"`
+	BatchIds       common.RawMessage         `json:"batch_ids"`
+	AuditTargetId  int64                     `json:"audit_target_id"`
+	TriggerKind    string                    `json:"trigger_kind"`
+	TriggerRef     string                    `json:"trigger_ref"`
+	ConfirmOf      int64                     `json:"confirm_of"`
+	CreatedAt      int64                     `json:"created_at"`
+	ScheduledAt    int64                     `json:"scheduled_at"`
+	StartedAt      int64                     `json:"started_at"`
+	FinishedAt     int64                     `json:"finished_at"`
+	Status         string                    `json:"status"`
+	Result         string                    `json:"result"`
+	DecisionReason string                    `json:"decision_reason"`
+	PAudit         float64                   `json:"p_audit"`
+	PurityFlags    common.RawMessage         `json:"purity_flags"`
+	Attribution    common.RawMessage         `json:"attribution"`
+	MixEstimate    common.RawMessage         `json:"mix_estimate"`
+	ProbesSent     int                       `json:"probes_sent"`
+	TokensUsed     int64                     `json:"tokens_used"`
+	CostEstimate   float64                   `json:"cost_estimate"`
+	Progress       common.RawMessage         `json:"progress"`
+	Error          string                    `json:"error"`
+	LogIndex       int64                     `json:"log_index"`
+	Task           *model.SystemTaskResponse `json:"task,omitempty"`
 }
 
 // fingerprintBaselineResponse is a baseline; Data and Calibration are set
@@ -2961,31 +2972,38 @@ func fingerprintReferenceView(ref *model.FpReference) fingerprintReferenceRespon
 
 func fingerprintRunView(run *model.FpRun) fingerprintRunResponse {
 	return fingerprintRunResponse{
-		Id:            run.Id,
-		Kind:          run.Kind,
-		Path:          run.Path,
-		ModelKey:      run.ModelKey,
-		ReferenceId:   run.ReferenceId,
-		RunnerId:      run.RunnerId,
-		TargetHost:    run.TargetHost,
-		UserId:        run.UserId,
-		MethodVersion: run.MethodVersion,
-		BaselineId:    run.BaselineId,
-		BatchIds:      fingerprintStoredJSON(string(run.BatchIds)),
-		CreatedAt:     run.CreatedAt,
-		StartedAt:     run.StartedAt,
-		FinishedAt:    run.FinishedAt,
-		Status:        run.Status,
-		Result:        run.Result,
-		PAudit:        run.PAudit,
-		PurityFlags:   fingerprintStoredJSON(run.PurityFlags),
-		Attribution:   fingerprintStoredJSON(run.Attribution),
-		MixEstimate:   fingerprintStoredJSON(run.MixEstimate),
-		TokensUsed:    run.TokensUsed,
-		CostEstimate:  run.CostEstimate,
-		Progress:      fingerprintStoredJSON(run.Progress),
-		Error:         run.Error,
-		LogIndex:      run.LogIndex,
+		Id:             run.Id,
+		Kind:           run.Kind,
+		Path:           run.Path,
+		ModelKey:       run.ModelKey,
+		ReferenceId:    run.ReferenceId,
+		RunnerId:       run.RunnerId,
+		TargetHost:     run.TargetHost,
+		UserId:         run.UserId,
+		MethodVersion:  run.MethodVersion,
+		BaselineId:     run.BaselineId,
+		BatchIds:       fingerprintStoredJSON(string(run.BatchIds)),
+		AuditTargetId:  run.AuditTargetId,
+		TriggerKind:    run.TriggerKind,
+		TriggerRef:     run.TriggerRef,
+		ConfirmOf:      run.ConfirmOf,
+		CreatedAt:      run.CreatedAt,
+		ScheduledAt:    run.ScheduledAt,
+		StartedAt:      run.StartedAt,
+		FinishedAt:     run.FinishedAt,
+		Status:         run.Status,
+		Result:         run.Result,
+		DecisionReason: run.DecisionReason,
+		PAudit:         run.PAudit,
+		PurityFlags:    fingerprintStoredJSON(run.PurityFlags),
+		Attribution:    fingerprintStoredJSON(run.Attribution),
+		MixEstimate:    fingerprintStoredJSON(run.MixEstimate),
+		ProbesSent:     run.ProbesSent,
+		TokensUsed:     run.TokensUsed,
+		CostEstimate:   run.CostEstimate,
+		Progress:       fingerprintStoredJSON(run.Progress),
+		Error:          run.Error,
+		LogIndex:       run.LogIndex,
 	}
 }
 

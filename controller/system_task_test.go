@@ -556,6 +556,29 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.NoError(t, err)
 				assert.Nil(t, registering, "a refused resume queues nothing")
 
+				// The run views say what queued a run and why it ended: a
+				// confirm cancelled at its start because the audit account
+				// had no balance, and the drift check of a review re-check.
+				unfunded := &model.FpRun{Kind: model.FpRunKindConfirm, Path: model.FpPathE2E, ModelKey: "synthetic-stop-model",
+					Status: model.FpRunStatusCancelled, TriggerKind: model.FpTriggerReject, TriggerRef: "fp_runs:7", ConfirmOf: 7,
+					DecisionReason: fingerprint.AuditStopAccountUnfunded, LogIndex: model.FpLogIndexNone}
+				recheck := &model.FpRun{Kind: model.FpRunKindDrift, Path: model.FpPathReference, ModelKey: "synthetic-stop-model",
+					Status: model.FpRunStatusPending, TriggerKind: model.FpTriggerReviewRecheck, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(unfunded))
+				require.NoError(t, model.CreateFpRun(recheck))
+				r = call(GetFingerprintRun, http.MethodGet, ``, unfunded.Id)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [5]any{model.FpRunStatusCancelled, model.FpTriggerReject, "fp_runs:7", float64(7), "audit_account_unfunded"},
+					[5]any{r.Data["status"], r.Data["trigger_kind"], r.Data["trigger_ref"], r.Data["confirm_of"], r.Data["decision_reason"]})
+				_, r = serve(ListFingerprintRuns, http.MethodGet, "/api/fingerprints/admin/runs?kind=drift", ``, nil)
+				require.True(t, r.Success, r.MessageKey)
+				items, ok := r.Data["items"].([]any)
+				require.True(t, ok, r.Data)
+				require.Len(t, items, 1)
+				listed, ok := items[0].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, [3]any{float64(recheck.Id), "review_recheck", ""}, [3]any{listed["id"], listed["trigger_kind"], listed["decision_reason"]})
+
 				// A framing measurement serves passive statistics only, and
 				// only an OpenAI reference has a token framing.
 				framingRef := &model.FpReference{ModelKey: "synthetic-framing-model", SourceType: "official", Vendor: "anthropic", Enabled: true}
