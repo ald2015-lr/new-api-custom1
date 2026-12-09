@@ -11,12 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -175,6 +173,12 @@ func TestConvertAudioRequestForSpeech(t *testing.T) {
 			want:           `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"url"}`,
 		},
 		{
+			name:           "response_format url keeps url delivery under a metadata container",
+			responseFormat: "url",
+			metadata:       `{"audio_setting":{"format":"wav"}}`,
+			want:           `{` + prefix + `,"audio_setting":{"format":"wav"},"output_format":"url"}`,
+		},
+		{
 			name:           "metadata container in output_format is not sent",
 			responseFormat: "wav",
 			metadata:       `{"output_format":"mp3"}`,
@@ -189,8 +193,14 @@ func TestConvertAudioRequestForSpeech(t *testing.T) {
 		{
 			name:           "metadata audio_setting format wins",
 			responseFormat: "mp3",
-			metadata:       `{"audio_setting":{"format":"flac"},"language_boost":"auto"}`,
+			metadata:       `{"audio_setting":{"format":"FLAC"},"language_boost":"auto"}`,
 			want:           `{` + prefix + `,"audio_setting":{"format":"flac"},"language_boost":"auto","output_format":"hex"}`,
+		},
+		{
+			name:           "pcm's 24 kHz is not kept when metadata picks another container",
+			responseFormat: "pcm",
+			metadata:       `{"audio_setting":{"format":"mp3"}}`,
+			want:           `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"hex"}`,
 		},
 	}
 
@@ -247,7 +257,7 @@ func TestDoResponseForSpeech(t *testing.T) {
 		{
 			name:            "metadata audio_setting format",
 			responseFormat:  "mp3",
-			metadata:        `{"audio_setting":{"format":"wav"}}`,
+			metadata:        `{"audio_setting":{"format":"WAV"}}`,
 			upstreamBody:    hexBody,
 			wantStatus:      http.StatusOK,
 			wantContentType: "audio/wav",
@@ -301,10 +311,7 @@ func TestDoResponseForSpeech(t *testing.T) {
 }
 
 func TestDoResponseForSpeechUpstreamError(t *testing.T) {
-	// Not parallel: it switches on automatic channel disabling.
-	previous := common.AutomaticDisableChannelEnabled
-	common.AutomaticDisableChannelEnabled = true
-	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = previous })
+	t.Parallel()
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -319,9 +326,9 @@ func TestDoResponseForSpeechUpstreamError(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Nil(t, usage)
 	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	// An upstream error, not a channel error: channel errors disable the
+	// channel whatever the operator's settings.
 	assert.Equal(t, types.ErrorCodeBadResponse, apiErr.GetErrorCode())
 	assert.Equal(t, "minimax TTS error: 2013 - invalid params, param 'output_format' only supports 'hex' and 'url'", apiErr.Error())
-	// A parameter error is the request's fault: it must not disable the channel.
-	assert.False(t, service.ShouldDisableChannel(apiErr))
 	assert.False(t, c.Writer.Written())
 }

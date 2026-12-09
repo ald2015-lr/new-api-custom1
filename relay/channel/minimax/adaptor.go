@@ -41,13 +41,10 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 	// response_format is the audio container. MiniMax encodes mp3, wav, flac
 	// and pcm; any other container, such as opus or aac, is served as mp3 and
 	// the response's Content-Type says so.
-	audioSetting := &AudioSetting{Format: strings.ToLower(request.ResponseFormat)}
-	if _, ok := miniMaxAudioContentTypes[audioSetting.Format]; !ok {
-		audioSetting.Format = "mp3"
-	}
-	if audioSetting.Format == "pcm" {
-		// OpenAI's pcm is raw 24 kHz samples; MiniMax defaults to 32 kHz.
-		audioSetting.SampleRate = 24000
+	requestedFormat := strings.ToLower(request.ResponseFormat)
+	audioSetting := &AudioSetting{Format: "mp3"}
+	if _, ok := miniMaxAudioContentTypes[requestedFormat]; ok {
+		audioSetting.Format = requestedFormat
 	}
 
 	minimaxRequest := MiniMaxTTSRequest{
@@ -60,6 +57,11 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 		},
 		AudioSetting: audioSetting,
 	}
+	if requestedFormat == "url" {
+		// Not an OpenAI container: callers that know MiniMax's API use it to ask
+		// for a download URL, as they could before.
+		minimaxRequest.OutputFormat = "url"
+	}
 
 	// 同步扩展字段的厂商自定义metadata
 	if len(request.Metadata) > 0 {
@@ -70,14 +72,21 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 
 	// output_format is how MiniMax delivers the audio, not its container:
 	// hex-encoded bytes in data.audio, or a download URL when the caller asks
-	// for "url" through metadata.
+	// for "url".
 	if minimaxRequest.OutputFormat != "url" {
 		minimaxRequest.OutputFormat = "hex"
 	}
 	// The container MiniMax encodes once metadata has applied; its default is mp3.
 	audioFormat := "mp3"
-	if minimaxRequest.AudioSetting != nil && minimaxRequest.AudioSetting.Format != "" {
-		audioFormat = minimaxRequest.AudioSetting.Format
+	if s := minimaxRequest.AudioSetting; s != nil {
+		s.Format = strings.ToLower(s.Format)
+		if s.Format != "" {
+			audioFormat = s.Format
+		}
+		if requestedFormat == "pcm" && s.Format == "pcm" && s.SampleRate == 0 {
+			// OpenAI's pcm is raw 24 kHz samples; MiniMax defaults to 32 kHz.
+			s.SampleRate = 24000
+		}
 	}
 	c.Set(contextKeyTTSAudioFormat, audioFormat)
 
