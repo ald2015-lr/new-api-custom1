@@ -643,11 +643,11 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if run.Kind != model.FpRunKindBaseline && run.Kind != model.FpRunKindLineupPool {
+	if !slices.Contains([]string{model.FpRunKindBaseline, model.FpRunKindLineupPool, model.FpRunKindFillerPool}, run.Kind) {
 		common.ApiErrorT(c, "Fingerprint run {{id}} is not a baseline registration", map[string]any{"id": run.Id})
 		return
 	}
-	if run.Kind == model.FpRunKindLineupPool && !fingerprintAuditsEnabled(c) {
+	if run.Kind != model.FpRunKindBaseline && !fingerprintAuditsEnabled(c) {
 		return
 	}
 	if run.Status == model.FpRunStatusSucceeded {
@@ -674,7 +674,7 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 		return
 	}
 	data := gin.H{"run_id": run.Id, "task_id": task.TaskID, "status": task.Status}
-	if run.Kind == model.FpRunKindLineupPool {
+	if run.Kind != model.FpRunKindBaseline {
 		common.ApiSuccess(c, data)
 		return
 	}
@@ -1129,7 +1129,7 @@ func GetFingerprintRun(c *gin.Context) {
 		return
 	}
 	view := fingerprintRunView(run)
-	if run.Kind == model.FpRunKindBaseline || run.Kind == model.FpRunKindLineupPool {
+	if slices.Contains([]string{model.FpRunKindBaseline, model.FpRunKindLineupPool, model.FpRunKindFillerPool}, run.Kind) {
 		task, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
 		if err != nil {
 			common.ApiError(c, err)
@@ -1896,7 +1896,9 @@ type fingerprintAuditTargetRequest struct {
 	AuditGroup    string `json:"audit_group"`
 	AuditProtocol string `json:"audit_protocol"`
 	AuditsPerDay  int    `json:"audits_per_day"`
-	Enabled       *bool  `json:"enabled"`
+	// AuditIntervalDays is 0 (the setting audit_interval_days) to 30.
+	AuditIntervalDays int   `json:"audit_interval_days"`
+	Enabled           *bool `json:"enabled"`
 }
 
 // fingerprintAuditTargetResponse is an audit target with what the audit
@@ -1916,9 +1918,13 @@ var fingerprintAuditProtocols = []string{
 	string(fingerprint.ProtocolAnthropic), string(fingerprint.ProtocolGemini),
 }
 
-// fingerprintMaxAuditsPerDay bounds a target's audits_per_day as the
-// setting audits_per_model_per_day is bounded.
-const fingerprintMaxAuditsPerDay = 48
+// fingerprintMaxAuditsPerDay and fingerprintMaxAuditIntervalDays bound a
+// target's audits_per_day and audit_interval_days as the settings
+// audits_per_model_per_day and audit_interval_days are bounded.
+const (
+	fingerprintMaxAuditsPerDay      = 48
+	fingerprintMaxAuditIntervalDays = 30
+)
 
 // ListFingerprintAuditTargets lists the audit targets with the planner's
 // view of the enabled ones (cached for up to a minute).
@@ -2001,6 +2007,9 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	if all || present["audits_per_day"] {
 		target.AuditsPerDay = req.AuditsPerDay
 	}
+	if all || present["audit_interval_days"] {
+		target.AuditIntervalDays = req.AuditIntervalDays
+	}
 	if present["enabled"] && req.Enabled != nil {
 		target.Enabled = *req.Enabled
 	}
@@ -2027,7 +2036,7 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	err = model.UpdateFpAuditTarget(existing.Id, map[string]any{
 		"model_key": target.ModelKey, "public_name": target.PublicName, "family": target.Family,
 		"audit_group": target.AuditGroup, "audit_protocol": target.AuditProtocol,
-		"audits_per_day": target.AuditsPerDay, "enabled": target.Enabled,
+		"audits_per_day": target.AuditsPerDay, "audit_interval_days": target.AuditIntervalDays, "enabled": target.Enabled,
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -2062,6 +2071,9 @@ func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
 	case t.AuditsPerDay < 0 || t.AuditsPerDay > fingerprintMaxAuditsPerDay:
 		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}",
 			map[string]any{"field": "audits_per_day", "min": 0, "max": fingerprintMaxAuditsPerDay})
+	case t.AuditIntervalDays < 0 || t.AuditIntervalDays > fingerprintMaxAuditIntervalDays:
+		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}",
+			map[string]any{"field": "audit_interval_days", "min": 0, "max": fingerprintMaxAuditIntervalDays})
 	}
 	return nil
 }
@@ -2520,7 +2532,9 @@ const (
 )
 
 // GetFingerprintBudget answers the budget ledger of the last days (?days=,
-// 1 to 60, today included) and the caps in force.
+// 1 to 60, today included), the caps in force with their unit, and per
+// enabled audit target the expected cost of one audit on both sides and
+// of its scheduled audits a day, to size the caps with.
 func GetFingerprintBudget(c *gin.Context) {
 	days := fingerprintBudgetDefaultDays
 	if text := c.Query("days"); text != "" {
@@ -2538,12 +2552,20 @@ func GetFingerprintBudget(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	targets, err := fingerprint.TargetBudgets()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	caps := fingerprint.CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
 	common.ApiSuccess(c, gin.H{
 		"today": today,
 		"from":  from,
 		"days":  rows,
-		"caps":  gin.H{"e2e_tokens": caps.E2E.Tokens, "reference_tokens": caps.Reference.Tokens},
+		"unit":  caps.Unit,
+		"caps": gin.H{"e2e_tokens": caps.E2E.Tokens, "reference_tokens": caps.Reference.Tokens,
+			"e2e_usd": caps.E2E.USD, "reference_usd": caps.Reference.USD},
+		"targets": targets,
 	})
 }
 

@@ -207,8 +207,8 @@ const (
 
 // Budget pools (FpBudgetDay.Pool) and the budget lines a run is charged to
 // (FpRun.BudgetLine and the keys of FpBudgetDay.LineTotals). The lines
-// effort_pin and long_context of the e2e pool are reserved for a later
-// version and not defined.
+// effort_pin and long_context of the e2e pool stay reserved and undefined:
+// the effort-pin and long-context checks are decided not now (decision 5).
 const (
 	FpBudgetPoolE2E          = "e2e"
 	FpBudgetPoolReference    = "reference"
@@ -958,14 +958,16 @@ type FpAuditTarget struct {
 	// Family is the vendor family ('' = the baseline vendor); AuditGroup the
 	// audited user group ('' = "default"); AuditProtocol overrides the
 	// baseline protocol ('' = no override); AuditsPerDay overrides the
-	// setting audits_per_model_per_day (0 = the setting).
-	Family        string `json:"family" gorm:"type:varchar(64);not null;default:''"`
-	AuditGroup    string `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
-	AuditProtocol string `json:"audit_protocol" gorm:"type:varchar(32);not null;default:''"`
-	AuditsPerDay  int    `json:"audits_per_day" gorm:"not null;default:0"`
-	Enabled       bool   `json:"enabled" gorm:"not null"`
-	CreatedAt     int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
-	UpdatedAt     int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	// setting audits_per_model_per_day (0 = the setting); AuditIntervalDays
+	// overrides the setting audit_interval_days (0 = the setting).
+	Family            string `json:"family" gorm:"type:varchar(64);not null;default:''"`
+	AuditGroup        string `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
+	AuditProtocol     string `json:"audit_protocol" gorm:"type:varchar(32);not null;default:''"`
+	AuditsPerDay      int    `json:"audits_per_day" gorm:"not null;default:0"`
+	AuditIntervalDays int    `json:"audit_interval_days" gorm:"not null;default:0"`
+	Enabled           bool   `json:"enabled" gorm:"not null"`
+	CreatedAt         int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt         int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
@@ -989,8 +991,10 @@ type FpRunRequest struct {
 	Layer     string `json:"layer" gorm:"type:varchar(16);not null;default:''"`
 	SlotRole  string `json:"slot_role" gorm:"type:varchar(16);not null;default:''"`
 	ProbeId   string `json:"probe_id" gorm:"type:varchar(64);not null;default:''"`
-	Round     int    `json:"round" gorm:"not null;default:0"`
-	SampleIdx int    `json:"sample_idx" gorm:"not null;default:0"`
+	// Round is the probe's round; a filler row (slot role filler, probe id
+	// "<corpus_id>#<idx>") holds the max_tokens it is sent with instead.
+	Round     int `json:"round" gorm:"not null;default:0"`
+	SampleIdx int `json:"sample_idx" gorm:"not null;default:0"`
 	// Conditional marks a spare that is sent only when needed.
 	Conditional   bool    `json:"conditional" gorm:"not null"`
 	Stream        bool    `json:"stream" gorm:"not null"`
@@ -1019,7 +1023,7 @@ func (r *FpRunRequest) BeforeSave(*gorm.DB) error {
 }
 
 // FpBudgetDay is the spend ledger of one budget day and one pool. The day is
-// UTC as proposed; the boundary belongs to a pending operator decision.
+// the UTC day (decided).
 type FpBudgetDay struct {
 	Id                int64   `json:"id" gorm:"primaryKey;autoIncrement"`
 	DayStart          int64   `json:"day_start" gorm:"type:bigint;not null;default:0;uniqueIndex:idx_fp_budget_days_key,priority:1"`
@@ -2325,10 +2329,16 @@ func ListFpRunRequests(runID int64) ([]FpRunRequest, error) {
 
 // FpRunRequestCharges counts the written requests of a run (rows with a
 // send time), on the audited side (audited and filler rows) and the
-// reference side, and how many of each were charged an estimate.
+// reference side, and how many of each were charged an estimate. Filler,
+// FillerEstimated, FillerTokens and FillerUSD are the filler rows among the
+// audited side's, with their tokens and USD: the settlement books them on
+// the filler line.
 type FpRunRequestCharges struct {
 	Audited, AuditedEstimated     int64
 	Reference, ReferenceEstimated int64
+	Filler, FillerEstimated       int64
+	FillerTokens                  int64
+	FillerUSD                     float64
 }
 
 // CountFpRunRequestCharges counts the run's written requests with tx (the
@@ -2338,8 +2348,11 @@ func CountFpRunRequestCharges(tx *gorm.DB, runID int64) (FpRunRequestCharges, er
 		SlotRole  string
 		Estimated bool
 		Total     int64
+		Tokens    int64
+		Usd       float64
 	}
-	if err := tx.Model(&FpRunRequest{}).Select("slot_role, estimated, COUNT(*) AS total").
+	if err := tx.Model(&FpRunRequest{}).
+		Select("slot_role, estimated, COUNT(*) AS total, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS usd").
 		Where("run_id = ? AND sent_at > 0", runID).Group("slot_role, estimated").Scan(&rows).Error; err != nil {
 		return FpRunRequestCharges{}, err
 	}
@@ -2352,6 +2365,14 @@ func CountFpRunRequestCharges(tx *gorm.DB, runID int64) (FpRunRequestCharges, er
 		*total += row.Total
 		if row.Estimated {
 			*estimated += row.Total
+		}
+		if row.SlotRole == FpSlotRoleFiller {
+			c.Filler += row.Total
+			if row.Estimated {
+				c.FillerEstimated += row.Total
+			}
+			c.FillerTokens += row.Tokens
+			c.FillerUSD += row.Usd
 		}
 	}
 	return c, nil
@@ -2632,6 +2653,17 @@ func CountFpSpendingScheduledRunsTx(tx *gorm.DB, auditTargetID, from, to int64) 
 		FpRunKindE2E, auditTargetID, FpTriggerScheduled, from, to).
 		Where("(status <> ? OR probes_sent > 0)", FpRunStatusCancelled).Count(&count).Error
 	return count, err
+}
+
+// ListFpScheduledRunReasonsTx returns the decision_reason of every e2e run
+// of the audit target with trigger kind scheduled and scheduled_at in
+// [from, to), whatever its status, read with tx: why the runs of an audit
+// window ended without an audit.
+func ListFpScheduledRunReasonsTx(tx *gorm.DB, auditTargetID, from, to int64) ([]string, error) {
+	reasons := []string{}
+	err := tx.Model(&FpRun{}).Where("kind = ? AND audit_target_id = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+		FpRunKindE2E, auditTargetID, FpTriggerScheduled, from, to).Order("id").Pluck("decision_reason", &reasons).Error
+	return reasons, err
 }
 
 // TouchFpRun writes heartbeat_at and progress of a running run, the

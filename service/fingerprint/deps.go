@@ -84,9 +84,8 @@ type Deps struct {
 	// above zero.
 	NotifyRoot func(notifyType string, render func(lang string) (subject, content string)) int
 	// Fillers supplies the unscored filler requests of an audit (spec
-	// §7.1); nil means none. No source exists in phase 2 (pending operator
-	// decision 1): plans hold no filler and runs record
-	// FillersNoneConfigured.
+	// §7.1): CorpusFillers in production. nil sends none, as filler_source
+	// none does.
 	Fillers FillerSource
 }
 

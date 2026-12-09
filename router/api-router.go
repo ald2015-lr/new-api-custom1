@@ -419,6 +419,13 @@ func SetApiRouter(router *gin.Engine) {
 			fingerprintAdminRoute.POST("/references/:id/lineup-pool", controller.StartFingerprintLineupPool)
 			fingerprintAdminRoute.GET("/batches/:batch_id/review", controller.GetFingerprintBatchReview)
 			fingerprintAdminRoute.POST("/batches/:batch_id/review", controller.ReviewFingerprintBatch)
+			// Filler corpora (controller/fingerprint_filler.go).
+			fingerprintAdminRoute.POST("/references/:id/filler-pool/plan", controller.PlanFingerprintFillerPool)
+			fingerprintAdminRoute.POST("/references/:id/filler-pool", controller.StartFingerprintFillerPool)
+			fingerprintAdminRoute.GET("/fillers", controller.ListFingerprintFillers)
+			fingerprintAdminRoute.GET("/fillers/:corpus_id/review", controller.GetFingerprintFillerReview)
+			fingerprintAdminRoute.POST("/fillers/:corpus_id/review", controller.ReviewFingerprintFiller)
+			fingerprintAdminRoute.POST("/fillers/:corpus_id/retire", controller.RetireFingerprintFiller)
 
 			// System overview.
 			fingerprintAdminRoute.GET("/status", controller.GetFingerprintAdminStatus)

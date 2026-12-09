@@ -119,7 +119,7 @@ func (rc *auditRunCtx) isStopped() bool {
 // reference with its child row (slot_role reference, sequence seq under
 // parent): the row is inserted sent with the reference side's budget guard
 // before the first attempt, retried in place while attempts remain and
-// before deadline, and charged at the reference price. A budget refusal
+// before deadline, and charged by ReferenceChargeOf. A budget refusal
 // never stops the run: the call reports compoundReasonBudget.
 func (rc *auditRunCtx) referenceCall(parent model.FpRunRequest, seq int, probeID string, req ProbeRequest, deadline int64, read refReader) refCallResult {
 	t := rc.tick
@@ -146,7 +146,7 @@ func (rc *auditRunCtx) referenceCall(parent model.FpRunRequest, seq int, probeID
 		resp, sendErr := rc.sendReference(exec, req)
 		now := t.now()
 		text, invalid, retryOnce := read(resp, sendErr)
-		charge := ChargeOf(req, resp, sendErr, rc.price)
+		charge := ReferenceChargeOf(req, resp, sendErr, rc.price)
 		class := invalid
 		if c := ClassifyE2EFailure(resp, sendErr); invalid != "" && c != FailureNone {
 			class = string(c)

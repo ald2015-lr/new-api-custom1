@@ -68,9 +68,6 @@ const (
 	stateReasonPurityFlags = "purity_flags"
 	// purityFlagSourcePassive is RunPurityFlag.Source of a passive flag.
 	purityFlagSourcePassive = "passive"
-	// stateWindowSeconds is the look-back window of the model state: runs,
-	// passes and purity flags of the last 7 days (spec §4.2).
-	stateWindowSeconds = 7 * 24 * 3600
 	// stateWilsonConf is the confidence of the pass-rate interval.
 	stateWilsonConf = 0.95
 	// confirmTriggerRefPrefix prefixes the run id in a trigger reference.
@@ -319,27 +316,39 @@ type stateRuns struct {
 	baseline *model.FpBaseline
 	data     BaselineData
 	// def is the method of the newest run, the active one without runs.
-	def  MethodDefinition
-	runs []model.FpRun
-	inc  *model.FpIncident
-	in   judge.StateInput
+	def    MethodDefinition
+	target *model.FpAuditTarget
+	// window is the look-back window of the state in seconds: W days
+	// (stateWindowDays; 7 for a model audited daily).
+	window int64
+	runs   []model.FpRun
+	inc    *model.FpIncident
+	in     judge.StateInput
 }
 
 // loadStateRuns reads with tx what the state of st's model is derived from
-// at now (dr §9.5): the audit baseline, the decided runs of the last 7 days
-// and of the open review, and the latest incident, locked when
-// lockIncident is set. ok is false when no method version exists.
+// at now (dr §9.5): the audit baseline, the model's audit target, the
+// decided runs of the state's window (7 days, longer for a model audited
+// every N days under the newest run's method) and of the open review, and
+// the latest incident, locked when lockIncident is set. ok is false when
+// no method version exists.
 func loadStateRuns(tx *gorm.DB, st *model.FpModelStatus, now int64, lockIncident bool) (stateRuns, bool, error) {
 	var rs stateRuns
 	var err error
 	if rs.baseline, rs.data, err = selectAuditBaseline(tx, st.ModelKey); err != nil {
 		return rs, false, err
 	}
-	since := now - stateWindowSeconds
-	if st.ReviewSince > 0 {
-		since = min(since, st.ReviewSince)
+	if rs.target, err = model.GetFpAuditTargetByModelTx(tx, st.ModelKey); err != nil {
+		return rs, false, err
 	}
-	if rs.runs, err = model.ListFpRunsForStateTx(tx, st.ModelKey, model.FpPathE2E, since); err != nil {
+	since := func(days int) int64 {
+		since := now - int64(days)*budgetDaySeconds
+		if st.ReviewSince > 0 {
+			since = min(since, st.ReviewSince)
+		}
+		return since
+	}
+	if rs.runs, err = model.ListFpRunsForStateTx(tx, st.ModelKey, model.FpPathE2E, since(judge.ConsistentWindowDays)); err != nil {
 		return rs, false, err
 	}
 	version := ""
@@ -350,6 +359,14 @@ func loadStateRuns(tx *gorm.DB, st *model.FpModelStatus, now int64, lockIncident
 	if rs.def, ok, err = methodDefinitionTx(tx, version); err != nil || !ok {
 		return rs, false, err
 	}
+	// The newest run, and so the method, are the same over a longer window.
+	days := stateWindowDays(rs.def, operation_setting.GetFingerprintSetting(), rs.target)
+	if days > judge.ConsistentWindowDays {
+		if rs.runs, err = model.ListFpRunsForStateTx(tx, st.ModelKey, model.FpPathE2E, since(days)); err != nil {
+			return rs, false, err
+		}
+	}
+	rs.window = int64(days) * budgetDaySeconds
 	if rs.inc, err = model.GetLatestFpIncidentTx(tx, st.ModelKey, false); err != nil {
 		return rs, false, err
 	}
@@ -361,7 +378,7 @@ func loadStateRuns(tx *gorm.DB, st *model.FpModelStatus, now int64, lockIncident
 		}
 	}
 	rs.in = judge.StateInput{Now: now, Runs: make([]judge.RunSummary, 0, len(rs.runs)), Current: st.State,
-		BaselineFresh: rs.baseline != nil && baselineFresh(rs.baseline, now, rs.def.Thresholds)}
+		BaselineFresh: rs.baseline != nil && baselineFresh(rs.baseline, now, rs.def.Thresholds), WindowDays: days}
 	if rs.inc != nil {
 		rs.in.IncidentOpen, rs.in.IncidentResolvedAt = rs.inc.ResolvedAt == 0, rs.inc.ResolvedAt
 	}
@@ -487,7 +504,7 @@ func refreshStateTx(tx *gorm.DB, modelKey string, now int64, pool *statePool, ou
 	state, reason := judge.NextModelState(rs.in, th)
 	rv := judge.Review(rs.in, th)
 
-	flags, err := modelPurityFlags(tx, rs.runs, modelKey, now)
+	flags, err := modelPurityFlags(tx, rs.runs, modelKey, now, rs.window)
 	if err != nil {
 		return err
 	}
@@ -537,6 +554,9 @@ func refreshStateTx(tx *gorm.DB, modelKey string, now int64, pool *statePool, ou
 			}
 			body := StateChangeBody{Model: modelKey, Path: model.FpPathE2E, From: from, To: state, Reason: reason,
 				PurityFlags: names, At: now, AuditLogIndexes: stateAuditLogIndexes(rs, rv)}
+			if rs.in.WindowDays != judge.ConsistentWindowDays {
+				body.WindowDays = rs.in.WindowDays
+			}
 			if !changed && !first {
 				body.Reason = stateReasonPurityFlags
 			}
@@ -565,9 +585,10 @@ func refreshStateTx(tx *gorm.DB, modelKey string, now int64, pool *statePool, ou
 		st.ConfirmAttempts = 0
 	}
 	st.ReviewSince = rv.Since
+	// Runs7d and Pass7d keep their names; they count the state's window.
 	runs7d, pass7d := 0, 0
 	for _, r := range rs.runs {
-		if r.FinishedAt > now-stateWindowSeconds {
+		if r.FinishedAt > now-rs.window {
 			runs7d++
 			if r.Result == judge.ResultPass {
 				pass7d++
@@ -722,13 +743,14 @@ func baselineLogIndex(tx *gorm.DB, b *model.FpBaseline) (int64, error) {
 }
 
 // modelPurityFlags are the model's purity flags at now (DP §10): the latest
-// value of each flag raised by a run of the last 7 days (source audit) and
-// the flags of the model's unexpired passive alarms (source passive),
-// ordered by name and source. They name no channel.
-func modelPurityFlags(tx *gorm.DB, runs []model.FpRun, modelKey string, now int64) ([]RunPurityFlag, error) {
+// value of each flag raised by a run of the state's window of window
+// seconds (source audit) and the flags of the model's unexpired passive
+// alarms (source passive), ordered by name and source. They name no
+// channel.
+func modelPurityFlags(tx *gorm.DB, runs []model.FpRun, modelKey string, now, window int64) ([]RunPurityFlag, error) {
 	latest := map[string]RunPurityFlag{}
 	for _, r := range runs {
-		if r.FinishedAt <= now-stateWindowSeconds || r.PurityFlags == "" {
+		if r.FinishedAt <= now-window || r.PurityFlags == "" {
 			continue
 		}
 		var flags []RunPurityFlag
@@ -787,15 +809,15 @@ type budgetNote struct {
 
 // modelBankLevels are the levels of the model's KBF and FC banks, read with
 // db: the batches its baseline data lists that an audit may still draw under
-// bank, and the days their remaining uses last at perDay audits a day.
-func modelBankLevels(db *gorm.DB, modelKey string, data BaselineData, bank BankSuite, perDay int, now int64) (map[string]bankNote, error) {
+// bank, and the days they last at rate audits a day (bankLevel).
+func modelBankLevels(db *gorm.DB, modelKey string, data BaselineData, bank BankSuite, rate float64, now int64) (map[string]bankNote, error) {
 	levels := map[string]bankNote{}
 	for _, layer := range []string{LayerKBF, LayerFC} {
 		candidates, err := auditBatchCandidates(db, modelKey, layer, data)
 		if err != nil {
 			return nil, err
 		}
-		eligible, days := bankLevel(candidates, bank, perDay, now)
+		eligible, days := bankLevel(candidates, bank, rate, now)
 		levels[layer] = bankNote{Eligible: eligible, Days: days}
 	}
 	return levels, nil
@@ -816,10 +838,7 @@ func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thr
 	if st.Notes != "" && common.UnmarshalJsonStr(st.Notes, &notes) != nil {
 		notes = map[string]any{}
 	}
-	target, err := model.GetFpAuditTargetByModelTx(tx, st.ModelKey)
-	if err != nil {
-		return "", err
-	}
+	target := rs.target
 	indistinguishable := []string{}
 	if b := rs.baseline; b != nil {
 		family := rs.data.Vendor
@@ -858,11 +877,7 @@ func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thr
 	s := operation_setting.GetFingerprintSetting()
 	delete(notes, "bank")
 	if def, err := activeAuditMethod(tx); err == nil && rs.baseline != nil {
-		perDay := s.AuditsPerModelPerDay
-		if target != nil && target.AuditsPerDay > 0 {
-			perDay = target.AuditsPerDay
-		}
-		levels, err := modelBankLevels(tx, st.ModelKey, rs.data, def.Suite.Bank, perDay, now)
+		levels, err := modelBankLevels(tx, st.ModelKey, rs.data, def.Suite.Bank, auditRate(def, s, target), now)
 		if err != nil {
 			return "", err
 		}

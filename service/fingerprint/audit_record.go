@@ -93,13 +93,17 @@ type AuditModes struct {
 
 // AuditRequestStats counts the run's requests.
 type AuditRequestStats struct {
-	Planned        int            `json:"planned"`
-	Sent           int            `json:"sent"`
-	Answered       int            `json:"answered"`
-	Invalid        int            `json:"invalid"`
-	Failed         int            `json:"failed"`
-	Skipped        int            `json:"skipped"`
-	Fillers        int            `json:"fillers"`
+	Planned  int `json:"planned"`
+	Sent     int `json:"sent"`
+	Answered int `json:"answered"`
+	Invalid  int `json:"invalid"`
+	Failed   int `json:"failed"`
+	Skipped  int `json:"skipped"`
+	Fillers  int `json:"fillers"`
+	// FillersSent are the filler rows that were sent (answered, or failed
+	// after their send), set by the finalize of a run whose method has a
+	// filler rule; the audit entry publishes it as fillers.
+	FillersSent    *int           `json:"fillers_sent,omitempty"`
 	Children       int            `json:"children"`
 	FailureClasses map[string]int `json:"failure_classes,omitempty"`
 	InvalidReasons map[string]int `json:"invalid_reasons,omitempty"`

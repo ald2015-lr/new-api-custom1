@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -426,11 +427,11 @@ func (m *maintenance) notices() {
 		if defErr != nil || am.Skip != "" && am.Skip != AuditGateBankLow {
 			continue
 		}
-		perDay := m.s.AuditsPerModelPerDay
-		if target, err := model.GetFpAuditTarget(am.TargetID); err == nil && target.AuditsPerDay > 0 {
-			perDay = target.AuditsPerDay
+		target, err := model.GetFpAuditTarget(am.TargetID)
+		if err != nil {
+			target = nil
 		}
-		levels, err := modelBankLevels(model.DB, am.ModelKey, data, def.Suite.Bank, perDay, m.now)
+		levels, err := modelBankLevels(model.DB, am.ModelKey, data, def.Suite.Bank, auditRate(def, m.s, target), m.now)
 		if err != nil {
 			m.fail(err)
 			continue
@@ -487,30 +488,41 @@ func (m *maintenance) notices() {
 			continue
 		}
 		over := overdraft(Amount{Tokens: row.SpentTokens + row.ReservedTokens, USD: row.SpentUsd + row.ReservedUsd}, caps.E2E)
-		if over.Tokens > 0 {
+		if !over.IsZero() {
 			day := BudgetDayName(row.DayStart)
 			m.notify(NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day,
-				map[string]any{"Pool": model.FpBudgetPoolE2E, "Day": day, "Tokens": over.Tokens})
+				map[string]any{"Pool": model.FpBudgetPoolE2E, "Day": day, "Over": budgetOverText(over)})
 		}
 	}
+	fillerMaintenanceNotices(m)
 }
 
 // bankLevel counts the batches an audit may still draw from candidates at
-// now and the days their remaining uses last at perDay audits a day.
-func bankLevel(candidates []model.FpProbeBatch, bank BankSuite, perDay int, now int64) (eligible, days int) {
+// now and the days they last at rate scheduled audits a day (auditRate):
+// the days their remaining uses last, but no more than the days until the
+// last of them reaches its age limit. At a low rate batches retire by age
+// before they are used up, so the notice warns then too; it changes no
+// audit.
+func bankLevel(candidates []model.FpProbeBatch, bank BankSuite, rate float64, now int64) (eligible, days int) {
 	remaining := 0
+	lastExpiry := now
 	for _, b := range candidates {
 		if !BatchEligible(b, bank.MaxUses, bank.MaxDays, now) {
 			continue
 		}
 		eligible++
-		uses := bank.MaxUses
+		uses, maxDays := bank.MaxUses, bank.MaxDays
 		if b.MaxUses > 0 {
 			uses = b.MaxUses
 		}
+		if b.MaxDays > 0 {
+			maxDays = b.MaxDays
+		}
 		remaining += max(uses-b.Uses, 0)
+		lastExpiry = max(lastExpiry, b.ActivatedAt+int64(max(maxDays, 1))*budgetDaySeconds)
 	}
-	return eligible, remaining / max(perDay, 1)
+	byUses := int(math.Floor(float64(remaining) / max(rate, 1e-6)))
+	return eligible, min(byUses, int((lastExpiry-now)/budgetDaySeconds))
 }
 
 // retention deletes, in bounded batches, the probe results of audit runs

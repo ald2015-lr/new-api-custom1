@@ -273,6 +273,7 @@ type auditBody struct {
 	StartedAt         int64           `json:"started_at"`
 	FinishedAt        int64           `json:"finished_at"`
 	ProbesSent        int             `json:"probes_sent"`
+	Fillers           *int            `json:"fillers,omitempty"`
 	Result            string          `json:"result"`
 	DecisionReason    string          `json:"decision_reason"`
 	AbortReason       string          `json:"abort_reason,omitempty"`
@@ -330,6 +331,9 @@ type stateChangeBody struct {
 	Model            string  `json:"model"`
 	AuditLogIndexes  []int64 `json:"audit_log_indexes"`
 	BaselineLogIndex int64   `json:"baseline_log_index"`
+	// WindowDays is the state's look-back window of a model audited every
+	// N days; absent for a model audited daily (7 days).
+	WindowDays *int `json:"window_days"`
 }
 
 type driftBody struct {
@@ -355,6 +359,7 @@ type evalBody struct {
 	CIHi             float64        `json:"ci_hi"`
 	PValues          []float64      `json:"p_values"`
 	Aborted          int            `json:"aborted"`
+	NotApplicable    int            `json:"not_applicable"`
 	DataSHA256       string         `json:"data_sha256"`
 	Bundle           *evalBundleRef `json:"bundle"`
 }
@@ -512,9 +517,12 @@ func checkAuditEntry(e *logEntry, lookup entryLookup) (*auditBody, error) {
 }
 
 // checkAuditOwn checks the rules of an audit entry that need no other
-// entry: no lab run, no drift run, no ABORTED result, a known kind.
+// entry: no lab run, no drift run, no ABORTED result, a known kind, and no
+// negative filler count.
 func checkAuditOwn(index int64, a *auditBody) error {
 	switch {
+	case a.Fillers != nil && *a.Fillers < 0:
+		return fmt.Errorf("audit entry %d states %d fillers", index, *a.Fillers)
 	case a.NetworkPolicy == policyLab:
 		return fmt.Errorf("audit entry %d is a lab run", index)
 	case a.Kind == auditKindDrift:
@@ -548,11 +556,15 @@ func checkDriftEntry(e *logEntry, lookup entryLookup) error {
 }
 
 // checkStateChangeEntry checks that a state_change entry cites only
-// earlier audit entries.
+// earlier audit entries, and a window_days it states is a positive number
+// of days.
 func checkStateChangeEntry(e *logEntry, lookup entryLookup) error {
 	var s stateChangeBody
 	if err := e.body(&s); err != nil {
 		return err
+	}
+	if s.WindowDays != nil && *s.WindowDays < 1 {
+		return fmt.Errorf("entry %d: the state_change window_days %d is not a positive number of days", e.Index, *s.WindowDays)
 	}
 	for _, index := range s.AuditLogIndexes {
 		if _, err := citedEntry(lookup, index, e.Index, typeAudit, "audit entry"); err != nil {

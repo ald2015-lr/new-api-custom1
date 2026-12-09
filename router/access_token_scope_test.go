@@ -487,6 +487,7 @@ func useFingerprintRouterTest(t *testing.T, db *gorm.DB) {
 		&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
 		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
 		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
+		&model.FpFillerCorpus{}, &model.FpFillerItem{},
 		&model.Token{}, &model.Channel{}, &model.Ability{}))
 	previousLimit := common.GlobalApiRateLimitEnable
 	common.GlobalApiRateLimitEnable = false
@@ -541,7 +542,7 @@ func routerRequest(engine *gin.Engine, method, path, token string) *httptest.Res
 // Every /api/fingerprints/admin route behaves as its declared rule (ds §4,
 // §8): the role check runs first, so an admin gets 403 whatever its scopes;
 // a scope route needs exactly its scope, ops:read or ops:write (no
-// write-implies-read); and exactly the five session routes refuse every
+// write-implies-read); and exactly the seven session routes refuse every
 // access token, legacy ones included. The feature stays off, so no handler
 // starts work.
 func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
@@ -611,13 +612,15 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 			t.Errorf("%s has rule kind %s", key, rule.Kind())
 		}
 	}
-	assert.Equal(t, 60, routes, "15 phase-1 and 45 phase-2 admin routes")
+	assert.Equal(t, 66, routes, "15 phase-1 and 51 phase-2 admin routes")
 	assert.ElementsMatch(t, []string{
 		"POST /api/fingerprints/admin/log/init",
 		"POST /api/fingerprints/admin/log/keys",
 		"POST /api/fingerprints/admin/evals/import",
 		"GET /api/fingerprints/admin/batches/:batch_id/review",
 		"POST /api/fingerprints/admin/batches/:batch_id/review",
+		"GET /api/fingerprints/admin/fillers/:corpus_id/review",
+		"POST /api/fingerprints/admin/fillers/:corpus_id/review",
 	}, sessionRoutes)
 }
 

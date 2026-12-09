@@ -32,6 +32,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/hmac"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
@@ -2096,6 +2097,20 @@ func TestNextModelState(t *testing.T) {
 	assert.True(t, judge.IsBaselineFresh(now-14*day, now, th))
 	assert.False(t, judge.IsBaselineFresh(now-14*day-1, now, th))
 	assert.False(t, judge.IsBaselineFresh(0, now, th))
+
+	// The window of a model audited every N days: WindowDays 0 (the cases
+	// above) is 7 days; 16 (N = 3) reaches passes up to 16 days back.
+	for _, c := range []struct {
+		name   string
+		runs   []judge.RunSummary
+		reason string
+	}{
+		{"16 days", []judge.RunSummary{run(15, pass), run(10, pass), run(5, pass)}, "passes_in_window"},
+		{"16 days, the oldest pass 17 days back", []judge.RunSummary{run(17, pass), run(10, pass), run(5, pass)}, "too_few_passes"},
+	} {
+		_, reason := judge.NextModelState(judge.StateInput{Now: now, Runs: c.runs, BaselineFresh: true, WindowDays: 16}, th)
+		assert.Equal(t, c.reason, reason, c.name)
+	}
 }
 
 // TestReview checks judge.Review (dr §9.4): the open review and the
@@ -3132,6 +3147,7 @@ func fpTestTables() []any {
 		&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
 		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
 		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
+		&model.FpFillerCorpus{}, &model.FpFillerItem{},
 	}
 }
 
@@ -3571,15 +3587,23 @@ func TestMethodVersions(t *testing.T) {
 		MixG1:       "attributed_else_envelope",
 		Monitor:     "reset_after_conclusive_alarm_confirm",
 		BH:          "utc_day_by_finish;provisional_at_finish;final_after_day_end",
+		Interval: &AuditIntervalRule{Plan: "one scheduled audit per window of N UTC days on a keyed secret day with a keyed secret phase; " +
+			"N from audit_interval_days or the target; N=1 is audits_per_day", StateWindowMinDays: 7, PerInterval: 5, SlackDays: 1},
 		Triggers: AuditTriggers{ConfirmDelayMinutes: [2]int{5, 55}, ConfirmMaxPerReview: 3, LayerFlagCooldownHours: 24,
 			ReviewRecheck: &AuditReviewRecheck{ReuseHours: 24}},
 		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
 		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
-		Fillers:     "none",
+		Fillers:     "unscored_generated_corpus_v1",
 		ResultsHash: ResultsDigestSchemeV1,
 	}
-	// The validity and seed rules are texts; their parts are checked below.
+	// The validity, seed and filler rules are texts; their parts are checked
+	// below, and the evaluation keys apart.
 	wantAudit.Validity, wantAudit.Seed = def.Suite.Audit.Validity, def.Suite.Audit.Seed
+	require.NotNil(t, def.Suite.Audit.FillerRule)
+	wantAudit.FillerRule = &AuditFillerRule{Source: def.Suite.Audit.FillerRule.Source, Count: def.Suite.Audit.FillerRule.Count,
+		Placement: def.Suite.Audit.FillerRule.Placement, Path: def.Suite.Audit.FillerRule.Path,
+		OutputLimit: def.Suite.Audit.FillerRule.OutputLimit, MaxOutputTokens: 4096, Answer: def.Suite.Audit.FillerRule.Answer}
+	wantAudit.Evaluation = def.Suite.Audit.Evaluation
 	assert.Equal(t, wantAudit, *def.Suite.Audit)
 	ttftEdges := []float64{50, 71, 100, 141, 200, 283, 400, 566, 800, 1131, 1600, 2263, 3200, 4525, 6400, 9051, 12800, 18102, 25600, 36204, 51200, 72408, 102400, 144815, 204800}
 	assert.Equal(t, PassiveSuite{
@@ -3727,9 +3751,14 @@ func TestMethodVersions(t *testing.T) {
 		{"audit.l1.strings_per_round", func(a *AuditSuite) { a.L1.StringsPerRound = 11 }},
 		{"audit.triggers.confirm_delay_minutes", func(a *AuditSuite) { a.Triggers.ConfirmDelayMinutes = [2]int{55, 5} }},
 		{"audit.triggers.review_recheck.reuse_hours", func(a *AuditSuite) { a.Triggers.ReviewRecheck = &AuditReviewRecheck{} }},
+		{"audit.interval.per_interval", func(a *AuditSuite) { a.Interval.PerInterval = 0 }},
 		{"audit.drift.fc_fraction", func(a *AuditSuite) { a.Drift.FCFraction = 0 }},
 		{"audit.channel_diag.fc_samples", func(a *AuditSuite) { a.ChannelDiag.FCSamples = 0 }},
 		{"audit.results_hash", func(a *AuditSuite) { a.ResultsHash = "probe-results-v1" }},
+		{"audit.filler_rule", func(a *AuditSuite) { a.Fillers = "none" }},
+		{"audit.filler_rule", func(a *AuditSuite) { a.FillerRule = nil }},
+		{"audit.filler_rule.max_output_tokens", func(a *AuditSuite) { a.FillerRule.MaxOutputTokens = 15 }},
+		{"audit.filler_rule.max_output_tokens", func(a *AuditSuite) { a.FillerRule.MaxOutputTokens = 16001 }},
 	} {
 		audit := DefaultAuditSuite()
 		row.edit(&audit)
@@ -3737,6 +3766,38 @@ func TestMethodVersions(t *testing.T) {
 		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key, row.name)
 		assert.Equal(t, row.name, message.Params["name"])
 	}
+	// The interval rule is optional: a version stored before it has none,
+	// keeps its hash, and audits daily.
+	daily := DefaultAuditSuite()
+	daily.Interval = nil
+	require.NoError(t, daily.Validate())
+	withoutInterval := CurrentMethodDefinition(s)
+	withoutInterval.Suite.Audit = &daily
+	hashWithout, err := SuiteHash(withoutInterval)
+	require.NoError(t, err)
+	hashWith, err := SuiteHash(CurrentMethodDefinition(s))
+	require.NoError(t, err)
+	assert.NotEqual(t, hashWithout, hashWith, "the interval rule makes a new version")
+	// The filler rule and the evaluation of the current method; a version
+	// without fillers (Fillers "none", no rule) stays valid.
+	current := DefaultAuditSuite()
+	require.NoError(t, current.Validate())
+	assert.Equal(t, [2]any{"unscored_generated_corpus_v1", 4096}, [2]any{current.Fillers, current.FillerRule.MaxOutputTokens})
+	legacy := DefaultAuditSuite()
+	legacy.Fillers, legacy.FillerRule, legacy.Evaluation = "none", nil, nil
+	require.NoError(t, legacy.Validate())
+	keys := slices.Sorted(maps.Keys(current.Evaluation))
+	assert.Equal(t, []string{"fake_usage", "hidden_prompt", "honest", "honest/flags", "honest/hidden_prompt", "honest/l0", "honest/l1", "honest/lineup",
+		"honest/mixed_routing", "honest/usage", "mix_0.1", "mix_0.1/mixed", "mix_0.3", "mix_0.3/mixed", "mix_0.5", "mix_0.5/mixed", "mix_sticky",
+		"mix_sticky/mixed", "probe_aware", "substitute_adjacent", "substitute_adjacent/l0", "substitute_adjacent/l1", "substitute_cross_family",
+		"substitute_cross_family/l0", "substitute_cross_family/l1", "substitute_downgrade", "substitute_downgrade/l0", "substitute_downgrade/l1"}, keys)
+	for _, key := range keys {
+		_, err := ParseEvalCriterion(current.Evaluation[key])
+		assert.NoError(t, err, key)
+	}
+	assert.Equal(t, [3]string{"layer_p<=lineup:0.01", "result:REJECT|flag:hidden_prompt", "flag:usage_inconsistent|flag:usage_missing|flag:hidden_prompt"},
+		[3]string{current.Evaluation["honest/lineup"], current.Evaluation["hidden_prompt"], current.Evaluation["fake_usage"]})
+	assert.Equal(t, current.Evaluation["honest/l1"], current.Evaluation["substitute_downgrade/l1"], "one L1 event in honest and substitution keys")
 	for name, edit := range map[string]func(p *PassiveSuite){
 		"passive.latency.ttft_edges_ms": func(p *PassiveSuite) { p.Latency.TTFTEdgesMs[3] = p.Latency.TTFTEdgesMs[2] },
 		"passive.latency.tps_edges":     func(p *PassiveSuite) { p.Latency.TPSEdges = append(p.Latency.TPSEdges, math.Inf(1)) },
@@ -5607,6 +5668,412 @@ func (s *emptyLineupSite) Do(ctx context.Context, req ProbeRequest) (ProbeRespon
 	return s.fakeAuditSite.Do(ctx, req)
 }
 
+// fillerPoolSource is a synthetic generator of filler corpora. A topic
+// request gets the topics it asks for as JSON Lines; an items request gets
+// one message per specification, in the specification's language, except
+// that the first carries an e-mail address, the second is too short, the
+// third holds a probe instruction, the fourth repeats a fixed text (a
+// duplicate from the second request on), and the reply's last line is cut
+// at the output limit. heavy reports 15000 output tokens for an items
+// request. The items request number cancelAt (counted in items) calls
+// cancel and fails with the cancellation.
+type fillerPoolSource struct {
+	mu       sync.Mutex
+	prompts  []string
+	counter  int
+	heavy    bool
+	items    int
+	cancelAt int
+	cancel   context.CancelFunc
+}
+
+var (
+	fillerTopicAsk = regexp.MustCompile(`List (\d+) distinct everyday topics that people who write in ([A-Za-z ]+) often`)
+	fillerSpecLine = regexp.MustCompile(`(?m)^(\d+)\. language: ([A-Za-z ]+);`)
+)
+
+func (s *fillerPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prompt := req.Messages[len(req.Messages)-1].Content
+	s.prompts = append(s.prompts, prompt)
+	var b strings.Builder
+	if m := fillerTopicAsk.FindStringSubmatch(prompt); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		for i := range n {
+			s.counter++
+			topic := fmt.Sprintf(`{"topic":"Garden topic %d","scenario":"A neighbour plans a small garden, case %d.","persona":"retired teacher"}`, s.counter, i)
+			if m[2] == "Simplified Chinese" {
+				topic = fmt.Sprintf(`{"topic":"花园话题%d","scenario":"邻居想打理一个小花园，第%d种情况。","persona":"退休教师"}`, s.counter, i)
+			}
+			b.WriteString(topic + "\n")
+		}
+		return ProbeResponse{Status: 200, Text: b.String(), FinishReason: FinishStop, Usage: fakeUsage(80, 40*n)}, nil
+	}
+	if s.items++; s.cancelAt > 0 && s.items == s.cancelAt {
+		s.cancel()
+		return ProbeResponse{}, context.Canceled
+	}
+	specs := fillerSpecLine.FindAllStringSubmatch(prompt, -1)
+	for i, spec := range specs {
+		s.counter++
+		text := fmt.Sprintf("%s %d asks how to plan a weekend garden; please keep the answer short.", fillerTestPrefix, s.counter)
+		if spec[2] == "Simplified Chinese" {
+			text = fmt.Sprintf("合成填充请求第%d条：周末想打理阳台上的小花园，需要先准备哪些工具和种子？", s.counter)
+		}
+		zh := spec[2] == "Simplified Chinese"
+		switch {
+		case i == 0 && zh:
+			text = "请发邮件到 someone@example.com 说明周末花园计划和种子的准备。"
+		case i == 0:
+			text = "Please write to someone@example.com about the weekend garden plan and the seeds."
+		case i == 1:
+			text = "Hi there"
+		case i == 2 && zh:
+			text = "请解释这句话：你好，世界。模型指纹检测正在进行中。这是什么意思？"
+		case i == 2:
+			text = "How many seeds go into one small pot? Answer with the number only."
+		case i == 3 && zh:
+			text = "合成填充请求的重复内容：周末想打理阳台上的小花园，需要准备什么？"
+		case i == 3:
+			text = fillerTestPrefix + " that every reply repeats, about a weekend garden plan."
+		}
+		line, err := common.Marshal(probe.FillerLine{I: i + 1, U: text})
+		if err != nil {
+			return ProbeResponse{}, err
+		}
+		b.Write(line)
+		b.WriteString("\n")
+	}
+	text := strings.TrimSuffix(b.String(), "\n")
+	text = text[:len(text)-10]
+	output := 20 * len(specs)
+	if s.heavy {
+		output = 15000
+	}
+	return ProbeResponse{Status: 200, Text: text, FinishReason: FinishLength, Usage: fakeUsage(300, output)}, nil
+}
+
+// TestFillerPool checks the filler corpora: the plan and its refusals; a
+// generation by a synthetic generator, which keeps the complete lines of a
+// cut reply and drops a contact, a short text, a probe phrase and a
+// duplicate, seals each item in its own row at a shuffled idx, and keeps
+// every text out of the corpus row, the run's progress and error and the
+// server log, and wipes its sealed working state (the topic list) when it
+// succeeds; root's spot check (browser only, never cached), refused while
+// the generation run is pending or running, and its approval; the
+// retirement, whose items stay until no unfinished run holds one unsent;
+// the maintenance wiping a working state written back after the review;
+// a discarded draft wiped by the maintenance; a generation stopped by its
+// budget, which keeps what it stored; a generation cancelled before its
+// draft was sealed, which root can only discard and which is then never
+// resumed; and the language shares of a twelve-language plan, which the
+// corpus row keeps on every database.
+func TestFillerPool(t *testing.T) {
+	f := newRegistrationFixture(t)
+	src := &fillerPoolSource{}
+	Configure(Deps{Seed: 11, NewExecutor: func(*model.FpReference) (ProbeExecutor, error) { return src, nil }})
+	ctx := context.Background()
+	key := [32]byte{7}
+	previousKey := newFillerShuffleKey
+	newFillerShuffleKey = func() [32]byte { return key }
+	t.Cleanup(func() { newFillerShuffleKey = previousKey })
+
+	// The plan.
+	languages := map[string]float64{"en": 0.5, "zh": 0.5}
+	plan, err := PlanFillerPool(f.target, FillerPoolOptions{Items: 10000, Languages: languages, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	again, err := PlanFillerPool(f.target, FillerPoolOptions{Items: 10000, Languages: map[string]float64{"en": 0.5, "zh": 0.5, "fr": 0}, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	assert.Equal(t, plan, again, "a zero share is no language")
+	assert.Len(t, plan.Hash, 64)
+	assert.Positive(t, plan.Requests)
+	refusedKey := "Filler languages must be shares of {{languages}} that add up to 1"
+	for name, c := range map[string]struct {
+		opts FillerPoolOptions
+		key  string
+	}{
+		"shares below 1":   {FillerPoolOptions{Languages: map[string]float64{"en": 0.6, "zh": 0.3}}, refusedKey},
+		"a share of 0.03":  {FillerPoolOptions{Languages: map[string]float64{"en": 0.97, "zh": 0.03}}, refusedKey},
+		"unknown language": {FillerPoolOptions{Languages: map[string]float64{"xx": 1}}, refusedKey},
+		"no language":      {FillerPoolOptions{}, refusedKey},
+		"499 items":        {FillerPoolOptions{Items: 499, Languages: map[string]float64{"en": 1}}, "Registration option {{name}} must be between {{min}} and {{max}}"},
+		"50001 items":      {FillerPoolOptions{Items: 50001, Languages: map[string]float64{"en": 1}}, "Registration option {{name}} must be between {{min}} and {{max}}"},
+	} {
+		_, err := PlanFillerPool(f.target, c.opts, &f.settings)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, c.key, key, name)
+	}
+
+	// A plan whose reference changed before the run refuses to run.
+	changed, err := PlanFillerPool(f.target, FillerPoolOptions{Items: 500, Languages: languages, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	stale, err := NewFillerPoolRun(f.target, changed)
+	require.NoError(t, err)
+	require.NoError(t, model.CreateFpRun(stale))
+	repriced := *f.target
+	repriced.PriceInputPerM = 1.5
+	require.NoError(t, model.SaveFpReference(&repriced))
+	err = RunRegistration(ctx, stale.Id, nil)
+	key2, _ := fpMessageKey(t, err)
+	assert.Equal(t, "The estimate has changed, please review it again", key2)
+	target, err := model.GetFpReference(f.target.Id)
+	require.NoError(t, err)
+
+	// A generation of 500 English items.
+	english := map[string]float64{"en": 1}
+	plan, err = PlanFillerPool(target, FillerPoolOptions{Items: 500, Languages: english, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	run, err := NewFillerPoolRun(target, plan)
+	require.NoError(t, err)
+	require.NoError(t, model.CreateFpRun(run))
+	logs := captureServerLog(t)
+	require.NoError(t, RunRegistration(ctx, run.Id, nil))
+	run, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, [3]any{model.FpRunStatusSucceeded, model.FpRunKindFillerPool, model.FpBudgetLineFillerPool}, [3]any{run.Status, run.Kind, run.BudgetLine})
+	var progress RegistrationProgress
+	require.NoError(t, common.UnmarshalJsonStr(run.Progress, &progress))
+	require.NotNil(t, progress.FillerResult)
+	result := *progress.FillerResult
+	corpus, err := model.GetFpFillerCorpus(result.CorpusID)
+	require.NoError(t, err)
+	assert.Equal(t, [4]any{model.FpFillerStatusDraft, result.Items, run.Id, target.Id}, [4]any{corpus.Status, corpus.ItemCount, corpus.RunId, corpus.ReferenceId})
+	assert.Regexp(t, `^filler-[0-9a-f]{12}$`, corpus.CorpusId)
+	// Per request of n items: its cut last line missing; of the n-1 lines
+	// left, a contact, a short text, a probe phrase and a duplicate as far
+	// as they reach, the duplicate kept once overall.
+	want := map[string]int{}
+	wantItems := 0
+	for _, c := range fillerChunks(500, 16000) {
+		parsed := c.items - 1
+		want["missing"]++
+		for i, reason := range []string{probe.FillerInvalidContact, probe.FillerInvalidLength, probe.FillerInvalidProbe, "duplicate"} {
+			if i < parsed {
+				want[reason]++
+			}
+		}
+		wantItems += max(parsed-4, 0)
+	}
+	want["duplicate"]--
+	wantItems++
+	assert.Equal(t, want, result.Dropped)
+	assert.Equal(t, wantItems, result.Items)
+	assert.Equal(t, map[string]int{"en": result.Items}, result.ByLanguage)
+	items, err := model.LoadFpFillerItems(corpus.CorpusId, slices.Collect(func(yield func(int) bool) {
+		for i := range corpus.ItemCount {
+			if !yield(i) {
+				return
+			}
+		}
+	}))
+	require.NoError(t, err)
+	require.Len(t, items, corpus.ItemCount, "idx 0..n-1")
+	order := make([]int, 0, len(items))
+	for i, row := range items {
+		assert.Equal(t, i, row.Idx)
+		item, err := openFillerItem(row)
+		require.NoError(t, err)
+		assert.Empty(t, probe.ValidateFillerItem(item.Text, item.Lang), item.Text)
+		assert.NotContains(t, row.Content, "garden", "the content is sealed")
+		var n int
+		if _, err := fmt.Sscanf(strings.TrimPrefix(item.Text, fillerTestPrefix+" "), "%d", &n); err == nil {
+			order = append(order, n)
+		}
+	}
+	assert.False(t, slices.IsSorted(order), "the items are stored in a shuffled order")
+	// No text outside the items: not in the corpus row, the run's public
+	// columns or the server log.
+	corpusRow := testJSON(t, corpus)
+	for _, text := range []string{corpusRow, run.Progress, run.Error, logs.String()} {
+		assert.NotContains(t, text, fillerTestPrefix)
+		assert.NotContains(t, text, "花园")
+		assert.NotContains(t, text, "Garden topic")
+	}
+	assert.Empty(t, run.LayerResults, "the success wipes the sealed working state, topic list included")
+	// The generator saw only the meta-prompts, the specifications and its
+	// own topics.
+	for _, prompt := range src.prompts {
+		assert.True(t, strings.HasPrefix(prompt, "I am preparing a varied set of realistic requests"), prompt[:40])
+	}
+
+	// While its run is pending or running (a node that stopped after the
+	// seal) the draft awaits no review: the run would write its working
+	// state back after the review wiped it.
+	notReviewable := "Filler corpus {{id}} is not a draft awaiting review"
+	for _, status := range []string{model.FpRunStatusRunning, model.FpRunStatusPending} {
+		require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": status}))
+		_, err = GetFillerReview(corpus.CorpusId)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, notReviewable, key, status)
+		for _, approve := range []bool{true, false} {
+			key, _ = fpMessageKey(t, ReviewFillerCorpus(corpus.CorpusId, approve, 1))
+			assert.Equal(t, notReviewable, key, "%s, approve %v", status, approve)
+		}
+		pending, err := fillerReviewsPending()
+		require.NoError(t, err)
+		assert.Zero(t, pending, status)
+	}
+	require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusSucceeded}))
+	pending, err := fillerReviewsPending()
+	require.NoError(t, err)
+	assert.Equal(t, 1, pending)
+
+	// The spot check and the approval.
+	review, err := GetFillerReview(corpus.CorpusId)
+	require.NoError(t, err)
+	assert.Len(t, review.Items, fillerReviewSample)
+	assert.Equal(t, result.ByLanguage, review.ByLanguage)
+	_, err = GetFillerReview("filler-ffffffffffff")
+	key3, _ := fpMessageKey(t, err)
+	assert.Equal(t, "Filler corpus {{id}} was not found", key3)
+	require.NoError(t, ReviewFillerCorpus(corpus.CorpusId, true, 1))
+	corpus, err = model.GetFpFillerCorpus(corpus.CorpusId)
+	require.NoError(t, err)
+	assert.Equal(t, [3]any{model.FpFillerStatusActive, 1, true}, [3]any{corpus.Status, corpus.ReviewedBy, corpus.ActivatedAt > 0})
+	run, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Empty(t, run.LayerResults, "the approval wipes the topic list")
+	key4, _ := fpMessageKey(t, ReviewFillerCorpus(corpus.CorpusId, false, 1))
+	assert.Equal(t, notReviewable, key4)
+	views, err := ListFillerCorpora()
+	require.NoError(t, err)
+	require.Len(t, views, 1)
+	assert.Equal(t, [3]any{corpus.ItemCount, corpus.ItemCount, english}, [3]any{views[0].ItemCount, views[0].ItemsLeft, views[0].Languages})
+
+	// Retirement: no new reservation at once; the items stay while a
+	// pending run holds an unsent filler of the corpus.
+	holder := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a", Status: model.FpRunStatusRunning, LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpRun(holder))
+	require.NoError(t, model.InsertFpRunRequests(model.DB, []model.FpRunRequest{{RunId: holder.Id, Seq: 1, Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller,
+		ProbeId: FillerProbeID(corpus.CorpusId, 0), Round: 32, Status: model.FpRunRequestStatusPlanned}}))
+	require.NoError(t, RetireFillerCorpus(corpus.CorpusId))
+	key5, _ := fpMessageKey(t, RetireFillerCorpus(corpus.CorpusId))
+	assert.Equal(t, "Filler corpus {{id}} is not active", key5)
+	ids, reason, err := CorpusFillers().Reserve(model.DB, 5, "", stats.NewSeededRand(1))
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{0, FillersNoActiveCorpus}, [2]any{len(ids), reason})
+	m := &maintenance{ctx: ctx, now: logTestNow, s: operation_setting.GetFingerprintSetting(), deps: CurrentDeps()}
+	fillerMaintenanceNotices(m)
+	stored, err := model.CountFpFillerItems(corpus.CorpusId)
+	require.NoError(t, err)
+	assert.Equal(t, int64(corpus.ItemCount), stored, "a running run holds an unsent filler")
+	require.NoError(t, model.UpdateFpRun(holder.Id, map[string]any{"status": model.FpRunStatusSucceeded}))
+	fillerMaintenanceNotices(m)
+	stored, err = model.CountFpFillerItems(corpus.CorpusId)
+	require.NoError(t, err)
+	assert.Zero(t, stored, "wiped once the last run holding one ended")
+	// A sealed working state written back by the generation run after the
+	// corpus left review (the run was still running then) is wiped by the
+	// maintenance once the run no longer runs.
+	recipe, err := Seal([]byte(`{"filler":{"topics":{"en":[{"topic":"Garden topic 1"}]}}}`))
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusRunning, "layer_results": recipe}))
+	fillerMaintenanceNotices(m)
+	run, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, recipe, string(run.LayerResults), "a running run keeps its state")
+	require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusSucceeded}))
+	fillerMaintenanceNotices(m)
+	run, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Empty(t, run.LayerResults, "wiped once the run ended")
+
+	// A discarded draft is wiped by the maintenance.
+	fillerTestCorpus(t, "filler-00000000000d", 3)
+	require.NoError(t, model.DB.Model(&model.FpFillerCorpus{}).Where("corpus_id = ?", "filler-00000000000d").Update("status", model.FpFillerStatusDraft).Error)
+	require.NoError(t, ReviewFillerCorpus("filler-00000000000d", false, 1))
+	fillerMaintenanceNotices(m)
+	stored, err = model.CountFpFillerItems("filler-00000000000d")
+	require.NoError(t, err)
+	assert.Zero(t, stored)
+
+	// The budget stops the generation; the draft keeps what it stored.
+	src.heavy = true
+	plan, err = PlanFillerPool(target, FillerPoolOptions{Items: 500, Languages: languages, MaxUSD: 0.5}, &f.settings)
+	require.NoError(t, err)
+	capped, err := NewFillerPoolRun(target, plan)
+	require.NoError(t, err)
+	require.NoError(t, model.CreateFpRun(capped))
+	require.NoError(t, RunRegistration(ctx, capped.Id, nil))
+	capped, err = model.GetFpRun(capped.Id)
+	require.NoError(t, err)
+	require.NoError(t, common.UnmarshalJsonStr(capped.Progress, &progress))
+	require.NotNil(t, progress.FillerResult)
+	assert.True(t, progress.FillerResult.BudgetStopped)
+	assert.Equal(t, model.FpRunStatusSucceeded, capped.Status)
+	assert.LessOrEqual(t, capped.CostEstimate, 0.5)
+	draft, err := model.GetFpFillerCorpus(progress.FillerResult.CorpusID)
+	require.NoError(t, err)
+	assert.Equal(t, progress.FillerResult.Items, draft.ItemCount)
+	assert.True(t, draft.ItemCount > 0 && draft.ItemCount < result.Items, "fewer items than a full generation")
+	assert.Positive(t, progress.FillerResult.ByLanguage["zh"], "Chinese items by the language shares")
+
+	// A generation cancelled after its first group of items was committed
+	// leaves a draft it never sealed (item_count 0) and its sealed working
+	// state. It cannot be checked or approved, but root can discard it: the
+	// discard wipes the working state, the maintenance the items, and a
+	// resume is refused instead of adding to the discarded corpus.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	src.heavy, src.items, src.cancelAt, src.cancel = false, 0, fillerChunksPerStep+1, cancel
+	plan, err = PlanFillerPool(target, FillerPoolOptions{Items: 500, Languages: english, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	stopped, err := NewFillerPoolRun(target, plan)
+	require.NoError(t, err)
+	require.NoError(t, model.CreateFpRun(stopped))
+	require.Error(t, RunRegistration(cancelCtx, stopped.Id, nil))
+	src.cancelAt = 0
+	stopped, err = model.GetFpRun(stopped.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusCancelled, stopped.Status)
+	assert.NotContains(t, string(stopped.LayerResults), "Garden topic")
+	working, err := Open(string(stopped.LayerResults))
+	require.NoError(t, err)
+	assert.Contains(t, string(working), "Garden topic", "the topic list is kept sealed for a resume")
+	drafts, err := model.ListFpFillerCorpora()
+	require.NoError(t, err)
+	unsealed := drafts[len(drafts)-1]
+	require.Equal(t, [3]any{stopped.Id, model.FpFillerStatusDraft, 0}, [3]any{unsealed.RunId, unsealed.Status, unsealed.ItemCount})
+	stored, err = model.CountFpFillerItems(unsealed.CorpusId)
+	require.NoError(t, err)
+	require.Positive(t, stored, "the first group was committed")
+	_, err = GetFillerReview(unsealed.CorpusId)
+	refusal, _ := fpMessageKey(t, err)
+	assert.Equal(t, notReviewable, refusal)
+	refusal, _ = fpMessageKey(t, ReviewFillerCorpus(unsealed.CorpusId, true, 1))
+	assert.Equal(t, notReviewable, refusal, "an unsealed draft is never approved")
+	require.NoError(t, ReviewFillerCorpus(unsealed.CorpusId, false, 1))
+	stopped, err = model.GetFpRun(stopped.Id)
+	require.NoError(t, err)
+	assert.Empty(t, stopped.LayerResults, "the discard wipes the working state")
+	fillerMaintenanceNotices(m)
+	stored, err = model.CountFpFillerItems(unsealed.CorpusId)
+	require.NoError(t, err)
+	assert.Zero(t, stored, "the maintenance wipes the items")
+	refusal, _ = fpMessageKey(t, RunRegistration(ctx, stopped.Id, nil))
+	assert.Equal(t, notReviewable, refusal, "a resume never adds to a discarded corpus")
+	after, err := model.ListFpFillerCorpora()
+	require.NoError(t, err)
+	assert.Len(t, after, len(drafts), "nor starts another one")
+
+	// Twelve equal shares pass the plan's checks, and the corpus row keeps
+	// their JSON, longer than 255 bytes, on every database.
+	twelve := map[string]float64{}
+	for _, lang := range []string{"de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "vi", "zh", "zh-TW"} {
+		twelve[lang] = 1.0 / 12
+	}
+	plan, err = PlanFillerPool(target, FillerPoolOptions{Items: 500, Languages: twelve, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	shares, err := common.Marshal(plan.Options.Languages)
+	require.NoError(t, err)
+	require.Greater(t, len(shares), 255)
+	require.NoError(t, model.CreateFpFillerCorpusTx(model.DB, &model.FpFillerCorpus{CorpusId: "filler-00000000000e", Status: model.FpFillerStatusDraft,
+		Languages: string(shares), CreatedAt: logTestNow}))
+	views, err = ListFillerCorpora()
+	require.NoError(t, err)
+	assert.Equal(t, twelve, views[len(views)-1].Languages)
+}
+
 // TestLineupPool checks the LINEUP session pool (dr §14, §21 item 14): the
 // topics, the script prompt and its parser; the plan and its hash; a pool
 // run through the registration task that drops a session whose script
@@ -6772,6 +7239,7 @@ var fpPhase2AddedIndexes = []string{
 var fpPhase2NewTables = []string{
 	"fp_log_state", "fp_audit_accounts", "fp_passive_alarms", "fp_token_framings",
 	"fp_audit_targets", "fp_run_requests", "fp_budget_days", "fp_admin_notices",
+	"fp_filler_corpora", "fp_filler_items",
 }
 
 // fpPhase1Shape derives the phase-1 shape of a table from its model: the
@@ -7032,6 +7500,9 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		userAgentKey = "Client profile {{id}} must set a User-Agent header"
 		reservedKey  = "Setting {{key}} is reserved for a later version"
 		unknownKey   = "Unknown fingerprint setting: {{key}}"
+		oneOfKey     = "Setting {{key}} must be one of {{values}}"
+		positiveKey  = "Setting {{key}} must be a number greater than {{min}} and at most {{max}}"
+		corpusIDKey  = "Setting {{key}} must be empty or a filler corpus id"
 	)
 	prefix := operation_setting.FingerprintOptionKeyPrefix
 
@@ -7062,6 +7533,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		{"passive_hourly_retention_days", 9, 90},
 		{"passive_retention_days", 30, 3650},
 		{"passive_confirms_per_day", 0, 48},
+		{"audit_interval_days", 1, 30},
 	} {
 		rows = append(rows,
 			row{r.name, strconv.Itoa(r.min), ""}, row{r.name, strconv.Itoa(r.max), ""},
@@ -7074,7 +7546,18 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		row{"confirm_reserve_share", "NaN", numberKey},
 		row{"budget_reserve_factor", "1", ""}, row{"budget_reserve_factor", "10", ""},
 		row{"budget_reserve_factor", "0.99", numberKey}, row{"budget_reserve_factor", "10.01", numberKey},
+		// The budget unit and its caps (decision 4).
+		row{"budget_unit", "usd", ""}, row{"budget_unit", "tokens", ""},
+		row{"budget_unit", "USD", oneOfKey}, row{"budget_unit", "", oneOfKey},
 	)
+	for _, name := range []string{"daily_e2e_usd_budget", "daily_reference_usd_budget"} {
+		rows = append(rows, row{name, "0.01", ""}, row{name, "100000", ""},
+			row{name, "0", positiveKey}, row{name, "100000.01", positiveKey}, row{name, "NaN", positiveKey})
+	}
+	for _, name := range []string{"daily_e2e_token_budget", "daily_reference_token_budget"} {
+		rows = append(rows, row{name, "0", ""}, row{name, "2000000000", ""},
+			row{name, "-1", rangeKey}, row{name, "2000000001", rangeKey})
+	}
 	for _, name := range []string{"log_rekor_url", "e2e_base_url"} {
 		rows = append(rows,
 			row{name, "https://api.example.com", ""},
@@ -7209,10 +7692,17 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		row{"e2e_client_profiles", list(manyProfiles[:20]...), ""},
 		row{"e2e_client_profiles", list(manyProfiles...), profilesKey},
 	)
-	for _, name := range []string{"filler_source", "filler_corpus_version", "disguise_enabled", "disguise_version",
-		"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget", "effort_pin_check_enabled",
-		"effort_pin_checks_per_model_per_day", "long_context_check_enabled", "long_context_checks_per_model_per_day",
-		"long_context_input_tokens", "audit_account_rotation_days"} {
+	rows = append(rows,
+		row{"filler_source", "corpus", ""}, row{"filler_source", "none", ""}, row{"filler_source", "Corpus", oneOfKey},
+		row{"filler_corpus_version", "", ""}, row{"filler_corpus_version", "filler-0123456789ab", ""},
+		row{"filler_corpus_version", "filler-0123456789AB", corpusIDKey}, row{"filler_corpus_version", "filler-123", corpusIDKey},
+		row{"filler_ratio", "0", ""}, row{"filler_ratio", "10", ""}, row{"filler_ratio", "10.01", numberKey},
+	)
+	// The reserved names: disguise and the effort-pin and long-context
+	// checks are decided not now, rotation is not decided.
+	for _, name := range []string{"disguise_enabled", "disguise_version",
+		"effort_pin_check_enabled", "effort_pin_checks_per_model_per_day", "long_context_check_enabled",
+		"long_context_checks_per_model_per_day", "long_context_input_tokens", "audit_account_rotation_days"} {
 		rows = append(rows, row{name, "1", reservedKey})
 	}
 	for _, name := range []string{"e2e_stream_share", "confirms_per_model_per_day", "channel_diag_stop_at", "source_policy"} {
@@ -7233,6 +7723,9 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		if strings.Contains(r.wantKey, "{{key}}") {
 			assert.Equal(t, prefix+r.name, params["key"], "%s=%q", r.name, r.value)
 		}
+		if r.wantKey == oneOfKey && r.name == "budget_unit" {
+			assert.Equal(t, "usd, tokens", params["values"])
+		}
 		if strings.HasPrefix(r.wantKey, "Client profile") {
 			assert.NotEmpty(t, params["id"], "%s=%q", r.name, r.value)
 		}
@@ -7246,8 +7739,14 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, headerKey, key)
 	assert.Equal(t, map[string]any{"id": "auth", "header": "Cookie"}, params)
 
+	// The budget defaults: USD caps of $5 and $2 a UTC day, no token cap;
+	// audits every day.
+	s := operation_setting.GetFingerprintSetting()
+	assert.Equal(t, [6]any{"usd", 5.0, 2.0, 0, 0, 1}, [6]any{s.BudgetUnit, s.DailyE2EUSDBudget, s.DailyReferenceUSDBudget,
+		s.DailyE2ETokenBudget, s.DailyReferenceTokenBudget, s.AuditIntervalDays})
+
 	// Every field validates at its default, so every field is in a table.
-	defaults, err := config.ConfigToMap(operation_setting.GetFingerprintSetting())
+	defaults, err := config.ConfigToMap(s)
 	require.NoError(t, err)
 	fieldCount := 0
 	for field := range reflect.TypeFor[operation_setting.FingerprintSetting]().Fields() {
@@ -7257,7 +7756,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+29, fieldCount)
+	assert.Equal(t, 38+35, fieldCount)
+	assert.Equal(t, [3]any{0.25, "corpus", ""}, [3]any{s.FillerRatio, s.FillerSource, s.FillerCorpusVersion}, "the filler defaults")
 
 	// The clamping getter, with values loaded as the option loader loads them.
 	saved := map[string]string{}
@@ -7279,8 +7779,11 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		prefix + "confirm_reserve_share":         "0.95",
 		prefix + "passive_retention_days":        "40",
 		prefix + "passive_hourly_retention_days": "60",
+		prefix + "budget_unit":                   "dollars",
+		prefix + "daily_e2e_usd_budget":          "0",
+		prefix + "audit_interval_days":           "31",
 	}))
-	s := operation_setting.GetFingerprintSetting()
+	s = operation_setting.GetFingerprintSetting()
 	assert.Equal(t, "https://rekor.sigstore.dev", s.LogRekorURL)
 	assert.Equal(t, "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d", s.LogRekorLogID)
 	assert.Equal(t, saved[prefix+"log_ots_calendars"], s.LogOTSCalendars)
@@ -7292,6 +7795,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, 0.25, s.ConfirmReserveShare)
 	assert.Equal(t, 40, s.PassiveRetentionDays)
 	assert.Equal(t, 40, s.PassiveHourlyRetentionDays, "hourly retention is clamped to the retention")
+	assert.Equal(t, [3]any{"usd", 5.0, 1}, [3]any{s.BudgetUnit, s.DailyE2EUSDBudget, s.AuditIntervalDays},
+		"stored values outside the range read as the defaults")
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
 		prefix + "passive_retention_days":        "30",
 		prefix + "passive_hourly_retention_days": "14",
@@ -11120,6 +11625,10 @@ func TestClientRequestAndReadResponse(t *testing.T) {
 		{"cancelled", ProbeResponse{}, context.Canceled, 130, 50, true},
 		{"deadline", ProbeResponse{}, fmt.Errorf("fingerprint: send request: %w", context.DeadlineExceeded), 130, 50, true},
 		{"never left", ProbeResponse{}, errors.New("dial refused"), 0, 0, false},
+		// The audited channel writes its usage: counts past the worst case
+		// are booked at it, as an estimate.
+		{"inflated usage", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(1_000_000), Output: n(10_000_000)}}, nil, 130, 50, true},
+		{"output past max_tokens", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(7), Output: n(51)}}, nil, 7, 50, true},
 	}
 	for _, c := range chargeCases {
 		charge := ChargeOf(chargeReq, c.resp, c.err, price)
@@ -11129,6 +11638,15 @@ func TestClientRequestAndReadResponse(t *testing.T) {
 		assert.InDelta(t, (float64(c.in)*2+float64(c.out)*10)/1e6, charge.USD, 1e-15, c.name)
 		assert.Equal(t, PriceBasisReferenceList, charge.PriceBasis, c.name)
 	}
+	inflated := chargeCases[len(chargeCases)-2].resp
+	unlimited := chargeReq
+	unlimited.MaxTokens = 0
+	charge := ChargeOf(unlimited, inflated, nil, price)
+	assert.Equal(t, [3]any{int64(130), int64(10_000_000), true}, [3]any{charge.InputTokens, charge.OutputTokens, charge.Estimated},
+		"without max_tokens the output has no bound")
+	charge = ReferenceChargeOf(chargeReq, inflated, nil, price)
+	assert.Equal(t, [3]any{int64(1_000_000), int64(10_000_000), false}, [3]any{charge.InputTokens, charge.OutputTokens, charge.Estimated},
+		"the reference's usage is its bill, not bounded")
 
 	baseline := BaselineData{Protocol: ProtocolAnthropic}
 	assert.Equal(t, ProtocolAnthropic, AuditProtocol(baseline, ""))
@@ -12138,9 +12656,14 @@ func TestRootNotices(t *testing.T) {
 		{NoticeL0Flag, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 79, "Outcome": "l0_failed"}},
 		{NoticeChannelReject, "channel:7:" + modelKey, map[string]any{"Model": modelKey, "Channel": 7, "Run": 80}},
 		{NoticeBudgetFrequencyLowered, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Skipped": 2}},
-		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Tokens": int64(5000)}},
+		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Over": "US$0.42"}},
+		{NoticeReferenceUnpriced, "reference:11", map[string]any{"Reference": 11, "Model": modelKey}},
+		{NoticeAuditWindowMissed, "window:" + modelKey + ":2027-01-12", map[string]any{"Model": modelKey, "Start": "2027-01-12", "Days": 3}},
 		{NoticeMethodIncompatible, "model:" + modelKey, map[string]any{"Model": modelKey, "Version": "v3", "Baseline": 3}},
 		{NoticeLineupReviewPending, "lineup", map[string]any{"Count": 2}},
+		{NoticeFillersUnavailable, "fillers", map[string]any{"Reason": "no_active_corpus"}},
+		{NoticeFillerCorpusLow, "filler_corpus:filler-0123456789ab", map[string]any{"Corpus": "filler-0123456789ab", "Left": 420, "Days": 2}},
+		{NoticeFillerReviewPending, "fillers_review", map[string]any{"Count": 1}},
 		{NoticeAuditStopped, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 81, "Reason": "account_forbidden"}},
 		{NoticeAccountMissing, "group:vip", map[string]any{"Group": "vip", "Model": modelKey}},
 		{NoticeReferenceGroupLeak, "reference:11", map[string]any{"Reference": 11, "Run": 82}},
@@ -12168,7 +12691,7 @@ func TestRootNotices(t *testing.T) {
 		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
 		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
 	}
-	assert.Len(t, rendered, 33)
+	assert.Len(t, rendered, 38)
 	for kind := range noticeKinds {
 		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
 	}
@@ -12290,14 +12813,6 @@ func TestRootNotices(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Len(t, notices(), stored)
-}
-
-// fakeFillerSource is a filler source that FillerCount sees; no plan asks
-// it for a filler.
-type fakeFillerSource struct{}
-
-func (fakeFillerSource) Filler(context.Context, AuditedModel, Protocol, stats.Rand) (ProbeRequest, string, error) {
-	return ProbeRequest{}, "", errors.New("fingerprint test: no filler")
 }
 
 // lineupTestSessions are n synthetic LINEUP sessions of four turns.
@@ -12454,37 +12969,62 @@ func TestAuditPlan(t *testing.T) {
 		}
 	}
 
-	// Fillers: none without a source, else round(ratio × probe slots).
+	// Fillers: round(ratio × probe requests), placed uniformly on the window
+	// as filler rows that carry their item and output limit.
 	for _, c := range []struct {
-		source FillerSource
-		ratio  float64
-		slots  int
-		want   int
+		ratio float64
+		slots int
+		want  int
 	}{
-		{nil, 1, 304, 0},
-		{fakeFillerSource{}, 1, 10, 10},
-		{fakeFillerSource{}, 0.25, 10, 3},
-		{fakeFillerSource{}, 0, 10, 0},
-		{fakeFillerSource{}, math.NaN(), 10, 0},
-		{fakeFillerSource{}, math.Inf(1), 10, 0},
-		{fakeFillerSource{}, 1, 0, 0},
+		{0.25, 303, 76}, {0, 303, 0}, {0.25, 0, 0}, {math.NaN(), 303, 0}, {math.Inf(1), 303, 0}, {1, 10, 10},
 	} {
-		assert.Equal(t, c.want, FillerCount(c.source, c.ratio, c.slots), "%v %v %v", c.source, c.ratio, c.slots)
+		assert.Equal(t, c.want, FillerCount(c.ratio, c.slots), "%v %v", c.ratio, c.slots)
 	}
-	withFillers := in
-	withFillers.Fillers, withFillers.StreamShare = 3, 1
-	filled, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
-	require.NoError(t, err)
-	var fillers []int
-	for _, row := range filled {
-		if row.Layer == LayerFiller {
+	slots := make([]FillerSlot, 76)
+	for i := range slots {
+		slots[i] = FillerSlot{ProbeID: FillerProbeID("filler-0123456789ab", i), MaxTokens: 32 << (i % 4)}
+	}
+	for _, share := range []float64{0, 1} {
+		withFillers := in
+		withFillers.Fillers, withFillers.StreamShare = slots, share
+		filled, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
+		require.NoError(t, err)
+		var fillers []FillerSlot
+		for _, row := range filled {
+			if row.Layer != LayerFiller {
+				continue
+			}
 			assert.Equal(t, model.FpSlotRoleFiller, row.SlotRole)
-			assert.True(t, row.Stream, "fillers follow the stream policy")
-			fillers = append(fillers, row.SampleIdx)
+			assert.Equal(t, share == 1, row.Stream, "fillers follow the stream share")
+			assert.True(t, row.DueAt >= start && row.DueAt <= start+window, "filler due on the window")
+			fillers = append(fillers, FillerSlot{ProbeID: row.ProbeId, MaxTokens: row.Round})
+		}
+		assert.ElementsMatch(t, slots, fillers)
+		if share == 1 {
+			hash, err := AuditPlanHash(filled, start)
+			require.NoError(t, err)
+			swapped := slices.Clone(withFillers.Fillers)
+			swapped[0].ProbeID = FillerProbeID("filler-0123456789ab", 999)
+			withFillers.Fillers = swapped
+			changed, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
+			require.NoError(t, err)
+			other, err := AuditPlanHash(changed, start)
+			require.NoError(t, err)
+			assert.NotEqual(t, hash, other, "the plan hash covers the fillers' items")
 		}
 	}
-	slices.Sort(fillers)
-	assert.Equal(t, []int{0, 1, 2}, fillers)
+	// A filler's max_tokens is that of a probe request of the plan sent with
+	// the audited protocol, drawn by the layers' counts (L1, KBF, FC,
+	// LINEUP), at most the cap: never the L0 check's mint limit, a
+	// Responses request with a tool that a filler cannot pass for.
+	plainLimits := OutputLimits{FC: 32, KBF: 128, Lineup: 512, Generation: 4096}
+	layerCounts := FillerLayerCounts{L1: 18, KBF: 120, FC: 160, Lineup: 4, L0: 1}
+	draws := []float64{0.0, 0.3, 0.5, 0.99, 0.999, 1}
+	assert.Equal(t, []int{32, 128, 32, 512, 512, 512}, FillerLimits(layerCounts, plainLimits, 4096, 6, &scriptedRand{floats: slices.Clone(draws)}))
+	assert.Equal(t, []int{32, 100, 32, 100, 100, 100}, FillerLimits(layerCounts, plainLimits, 100, 6, &scriptedRand{floats: slices.Clone(draws)}))
+	assert.Equal(t, []int{32, 128, 32, 32, 32, 32}, FillerLimits(FillerLayerCounts{L1: 18, KBF: 120, FC: 160, L0: 1}, plainLimits, 4096, 6,
+		&scriptedRand{floats: slices.Clone(draws)}), "a draw past the end takes the last layer with requests")
+	assert.Equal(t, 76, FillerCount(0.25, layerCounts.total()), "the count still covers every probe request")
 
 	// The plan hash: the hex SHA-256 of the canonical JSON of the planned
 	// rows in seq order, each with its due time as an offset from the start.
@@ -13109,7 +13649,7 @@ func TestBudgetLedger(t *testing.T) {
 	require.NoError(t, model.DB.Find(&notices).Error)
 	require.Len(t, notices, 1)
 	assert.Equal(t, [2]string{NoticeBudgetConfirmOverdraft, "budget:e2e:" + BudgetDayName(day0)}, [2]string{notices[0].Kind, notices[0].Subject})
-	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day0)+`","Tokens":90}`, notices[0].LastDetail)
+	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day0)+`","Over":"90 tokens"}`, notices[0].LastDetail)
 	assert.Equal(t, int64(1090), pool(day0, model.FpBudgetPoolE2E).ReservedTokens)
 	require.NoError(t, NotifyBudgetOverdraft(Admission{DayStart: day0 + 86400}), "no overdraft, no notice")
 	require.NoError(t, model.DB.Find(&notices).Error)
@@ -13147,16 +13687,69 @@ func TestBudgetLedger(t *testing.T) {
 	assert.True(t, adm.RefAdmitted, "a confirm's reference part is always admitted")
 	assert.Equal(t, int64(550), pool(day1, model.FpBudgetPoolReference).ReservedTokens)
 
-	// USD is recorded on every reservation but not enforced: the caps are
-	// tokens only until pending decision 4, whose setting names are refused.
-	usd := newRun(model.FpRunKindE2E, day1+60)
-	adm = admit(usd, RunEstimate{Expected: Amount{Tokens: 10, USD: 50}, Worst: Amount{Tokens: 20, USD: 100}})
-	assert.True(t, adm.Admitted)
-	assert.Equal(t, Amount{Tokens: 15, USD: 75}, adm.Reserved)
-	assert.InDelta(t, 75.0, pool(day1, model.FpBudgetPoolE2E).ReservedUsd, 1e-9)
-	assert.InDelta(t, 75.0, stored(usd).ReservedUsd, 1e-9)
+	// The caps of each budget unit (decision 4): under usd the USD caps
+	// with the token budgets as second caps (0: none); under tokens the
+	// token budgets only, 0 taking the former defaults.
+	for _, c := range []struct {
+		unit           string
+		tokens         int
+		e2e, reference Amount
+	}{
+		{operation_setting.FingerprintBudgetUnitUSD, 0, Amount{USD: 5}, Amount{USD: 2}},
+		{operation_setting.FingerprintBudgetUnitUSD, 1_000_000, Amount{Tokens: 1_000_000, USD: 5}, Amount{Tokens: 1_000_000, USD: 2}},
+		{operation_setting.FingerprintBudgetUnitTokens, 0, Amount{Tokens: 3_000_000}, Amount{Tokens: 500_000}},
+		{operation_setting.FingerprintBudgetUnitTokens, 1000, Amount{Tokens: 1000}, Amount{Tokens: 1000}},
+	} {
+		caps := CurrentBudgetCaps(&operation_setting.FingerprintSetting{BudgetUnit: c.unit, DailyE2EUSDBudget: 5, DailyReferenceUSDBudget: 2,
+			DailyE2ETokenBudget: c.tokens, DailyReferenceTokenBudget: c.tokens})
+		assert.Equal(t, BudgetCaps{Unit: c.unit, E2E: c.e2e, Reference: c.reference}, caps, "%s %d", c.unit, c.tokens)
+	}
 	caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
-	assert.Equal(t, BudgetCaps{E2E: Amount{Tokens: 1000}, Reference: Amount{Tokens: 400}}, caps)
+	assert.Equal(t, BudgetCaps{Unit: operation_setting.FingerprintBudgetUnitUSD, E2E: Amount{Tokens: 1000, USD: 5},
+		Reference: Amount{Tokens: 400, USD: 2}}, caps, "the defaults are in USD")
+	// Admission in USD on day 6: $2.60 spent leaves no room for a scheduled
+	// $1.20 under the usable 3.75; a confirm is always admitted, and its
+	// notice states the overdraft in cents rounded up.
+	day6 := day0 + 6*86400
+	require.NoError(t, model.DB.Create(&model.FpBudgetDay{DayStart: day6, Pool: model.FpBudgetPoolE2E, SpentUsd: 2.6}).Error)
+	usd := func(expected float64) RunEstimate {
+		return RunEstimate{Expected: Amount{USD: expected}, Worst: Amount{USD: expected}}
+	}
+	assert.False(t, admit(newRun(model.FpRunKindE2E, day6+60), usd(1.2)).Admitted, "2.60 + 1.20 passes 3.75")
+	adm = admit(newRun(model.FpRunKindE2E, day6+60), usd(1.15))
+	assert.Equal(t, [2]any{true, Amount{USD: 1.15}}, [2]any{adm.Admitted, adm.Reserved})
+	adm = admit(newRun(model.FpRunKindConfirm, day6+60), usd(1.291))
+	assert.True(t, adm.Admitted)
+	assert.InDelta(t, 0.041, adm.Overdraft.USD, 1e-9)
+	assert.Zero(t, adm.Overdraft.Tokens)
+	require.NoError(t, NotifyBudgetOverdraft(adm))
+	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day6)+`","Over":"US$0.05"}`,
+		noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:e2e:"+BudgetDayName(day6)))
+	for over, text := range map[Amount]string{{USD: 0.07}: "US$0.07", {USD: 0.0701}: "US$0.08", {Tokens: 123456}: "123456 tokens",
+		{Tokens: 9, USD: 0.001}: "US$0.01"} {
+		assert.Equal(t, text, budgetOverText(over), "%+v", over)
+	}
+	// The booked USD of a call: the list price on the audited side whatever
+	// the response reports; on the reference side the router's reported
+	// cost when that is higher. The request's worst case covers the 1000
+	// tokens each way it reports.
+	req := ProbeRequest{Messages: []ProbeMessage{{Role: RoleUser, Content: strings.Repeat("x", 2000)}}, MaxTokens: 1000}
+	thousand := 1000
+	answered := func(cost *float64) ProbeResponse {
+		resp := ProbeResponse{Status: http.StatusOK, Text: "ok", CostUSD: cost}
+		resp.Usage.Input, resp.Usage.Output = &thousand, &thousand
+		return resp
+	}
+	listPrice := Price{InPerM: 2, OutPerM: 10, Basis: PriceBasisReferenceList}
+	for _, c := range []struct {
+		reported *float64
+		want     float64
+	}{{new(0.015), 0.015}, {new(0.010), 0.012}, {nil, 0.012}} {
+		assert.InDelta(t, c.want, ReferenceChargeOf(req, answered(c.reported), nil, listPrice).USD, 1e-12, "%v", c.reported)
+	}
+	audited := ChargeOf(req, answered(new(0.5)), nil, listPrice)
+	assert.Equal(t, [2]int64{1000, 1000}, [2]int64{audited.InputTokens, audited.OutputTokens})
+	assert.InDelta(t, 0.012, audited.USD, 1e-12, "a relayed cost field is not read")
 	for _, c := range []struct {
 		spent, reserved, x, cap Amount
 		scale                   float64
@@ -13169,9 +13762,6 @@ func TestBudgetLedger(t *testing.T) {
 		{Amount{Tokens: 1 << 40}, Amount{}, Amount{}, Amount{}, 1, true},
 	} {
 		assert.Equal(t, c.want, fits(c.spent, c.reserved, c.x, c.cap, c.scale), "%+v", c)
-	}
-	for _, name := range []string{"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget"} {
-		assert.Error(t, operation_setting.ValidateFingerprintOption(operation_setting.FingerprintOptionKeyPrefix+name, "5"), name)
 	}
 
 	// Day 2: concurrent admissions never pass the usable cap.
@@ -13288,6 +13878,57 @@ func TestBudgetLedger(t *testing.T) {
 	row = stored(late)
 	assert.Equal(t, [3]any{settleAt, day4, model.FpBudgetLineE2E}, [3]any{row.SettledAt, row.BudgetDay, row.BudgetLine})
 
+	// An e2e run with fillers: the pool books the whole spend, its own line
+	// the probes' and the filler line the fillers'.
+	fillerDay := day0 + 3*86400
+	withFillers := newRun(model.FpRunKindE2E, fillerDay+60)
+	require.NoError(t, model.UpdateFpRun(withFillers.Id, map[string]any{"budget_day": fillerDay, "budget_line": model.FpBudgetLineE2E,
+		"tokens_used": 400, "cost_estimate": 0.40}))
+	require.NoError(t, model.InsertFpRunRequests(model.DB, []model.FpRunRequest{
+		{RunId: withFillers.Id, Seq: 1, Layer: LayerKBF, SlotRole: model.FpSlotRoleAudited, Status: model.FpRunRequestStatusAnswered, SentAt: fillerDay + 70,
+			InputTokens: 100, OutputTokens: 100, CostUsd: 0.15},
+		{RunId: withFillers.Id, Seq: 2, Layer: LayerFC, SlotRole: model.FpSlotRoleAudited, Status: model.FpRunRequestStatusAnswered, SentAt: fillerDay + 80,
+			InputTokens: 50, OutputTokens: 50, CostUsd: 0.15},
+		{RunId: withFillers.Id, Seq: 3, Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, ProbeId: "filler-0123456789ab#0", Round: 32,
+			Status: model.FpRunRequestStatusAnswered, SentAt: fillerDay + 90, InputTokens: 60, OutputTokens: 40, CostUsd: 0.10, Estimated: true},
+		{RunId: withFillers.Id, Seq: 4, Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, ProbeId: "filler-0123456789ab#1", Round: 32,
+			Status: model.FpRunRequestStatusFailed, FailureClass: string(failureBudgetSkipped)},
+	}))
+	charges, err := model.CountFpRunRequestCharges(model.DB, withFillers.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunRequestCharges{Audited: 3, AuditedEstimated: 1, Filler: 1, FillerEstimated: 1, FillerTokens: 100, FillerUSD: 0.10}, charges,
+		"a skipped filler was never sent")
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		_, err := SettleRun(tx, withFillers.Id, fillerDay+86000)
+		return err
+	}))
+	e2eDay := pool(fillerDay, model.FpBudgetPoolE2E)
+	assert.InDelta(t, 0.40, e2eDay.SpentUsd, 1e-12)
+	assert.Equal(t, [2]int64{400, 3}, [2]int64{e2eDay.SpentTokens, e2eDay.Requests})
+	lines := map[string]budgetLineTotal{}
+	require.NoError(t, common.UnmarshalJsonStr(e2eDay.LineTotals, &lines))
+	assert.Equal(t, [4]int64{300, 2, 100, 1}, [4]int64{lines["e2e"].Tokens, lines["e2e"].Requests, lines["filler"].Tokens, lines["filler"].Requests})
+	assert.InDelta(t, 0.30, lines["e2e"].USD, 1e-12)
+	assert.InDelta(t, 0.10, lines["filler"].USD, 1e-12)
+
+	// The filler guard fits the run's current reservation and never grows
+	// it.
+	fillerRun := newRun(model.FpRunKindE2E, fillerDay+120)
+	require.NoError(t, model.UpdateFpRun(fillerRun.Id, map[string]any{"reserved_tokens": 100, "reserved_usd": 1.0, "tokens_used": 90, "cost_estimate": 0.5}))
+	for _, c := range []struct {
+		worst Amount
+		want  bool
+	}{{Amount{Tokens: 10, USD: 0.5}, true}, {Amount{Tokens: 11}, false}, {Amount{Tokens: 5, USD: 0.6}, false}} {
+		var granted bool
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			granted, err = GuardFillerRequest(tx, fillerRun.Id, c.worst)
+			return err
+		}))
+		assert.Equal(t, c.want, granted, "%+v", c.worst)
+	}
+	assert.Equal(t, [2]any{int64(100), 1.0}, [2]any{stored(fillerRun).ReservedTokens, stored(fillerRun).ReservedUsd}, "the reservation is unchanged")
+
 	// A drift check settles into the reference pool only; a registration
 	// run, never admitted, into the registration pool on its kind's line.
 	require.NoError(t, model.UpdateFpRun(drift.Id, map[string]any{"ref_tokens_used": 180}))
@@ -13329,15 +13970,22 @@ func TestBudgetLedger(t *testing.T) {
 	// the reference side, child rows not at all.
 	prof := BaselineTokenProfile{L1In: 10, L1Out: 4, KBFIn: 20, KBFOut: 6, FCIn: 30, FCOut: 2, L0In: 50, L0Out: 300}
 	limits := OutputLimits{FC: 16, KBF: 32, Lineup: 512}
-	slots := []model.FpRunRequest{{Layer: LayerL1}, {Layer: LayerKBF}, {Layer: LayerFC}, {Layer: LayerFiller}, {Layer: LayerLineup},
+	slots := []model.FpRunRequest{{Layer: LayerL1}, {Layer: LayerKBF}, {Layer: LayerFC}, {Layer: LayerLineup},
 		{Layer: LayerLineup, Conditional: true}, {Layer: LayerL0}, {Layer: LayerLineup, ParentSeq: 1}}
 	expected, worst, refExpected, refWorst := EstimateRun(slots, prof, limits, 4, Price{InPerM: 1, OutPerM: 10})
-	assert.Equal(t, [4]int64{14 + 26 + 32 + 32 + 2304 + 350, 26 + 52 + 46 + 46 + 2560 + 2560 + 3*2098, 4*2304 + 366, 2*4*2560 + 2114},
+	assert.Equal(t, [4]int64{14 + 26 + 32 + 2304 + 350, 26 + 52 + 46 + 2560 + 2560 + 3*2098, 4*2304 + 366, 2*4*2560 + 2114},
 		[4]int64{expected.Tokens, worst.Tokens, refExpected.Tokens, refWorst.Tokens})
-	assert.InDelta(t, (50+80+50+50+4608+3050)/1e6, expected.USD, 1e-12)
-	assert.InDelta(t, (170+340+190+190+2*7168+3*20530)/1e6, worst.USD, 1e-12)
+	assert.InDelta(t, (50+80+50+4608+3050)/1e6, expected.USD, 1e-12)
+	assert.InDelta(t, (170+340+190+2*7168+3*20530)/1e6, worst.USD, 1e-12)
 	assert.InDelta(t, (4*4608+510)/1e6, refExpected.USD, 1e-12)
 	assert.InDelta(t, (2*4*7168+2258)/1e6, refWorst.USD, 1e-12)
+	// A filler: its Round is its limit, 300 input tokens, min(limit, 400)
+	// expected output; nothing on the reference side.
+	expected, worst, refExpected, refWorst = EstimateRun([]model.FpRunRequest{{Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, Round: 1024}},
+		prof, limits, 4, Price{InPerM: 2, OutPerM: 10})
+	assert.Equal(t, [4]int64{700, 1324, 0, 0}, [4]int64{expected.Tokens, worst.Tokens, refExpected.Tokens, refWorst.Tokens})
+	assert.InDelta(t, 0.0046, expected.USD, 1e-12)
+	assert.InDelta(t, 0.01084, worst.USD, 1e-12)
 	expected, worst, _, _ = EstimateRun([]model.FpRunRequest{{Layer: LayerL1}}, BaselineTokenProfile{}, limits, 4, Price{})
 	assert.Equal(t, [2]int64{128 + 8, 128 + 16}, [2]int64{expected.Tokens, worst.Tokens}, "unmeasured: a short input and half the limit")
 	assert.Equal(t, Amount{Tokens: 120, USD: 1.5}, reservationOf(Amount{Tokens: 100, USD: 1}, Amount{Tokens: 120, USD: 2}, 1.5))
@@ -13354,6 +14002,87 @@ func TestBudgetLedger(t *testing.T) {
 		{Layer: LayerFC, Source: sourceFCHoldout, InputTokens: 20, OutputTokens: 4},
 		{Layer: LayerL0, Source: sourceTarget},
 	}))
+
+	// reference_unpriced: under USD caps a run whose baseline reference has
+	// no price on a side would book $0, so an e2e audit, a channel
+	// diagnosis and a drift check are cancelled at their start with the
+	// notice; a confirm starts and sends it. Under tokens the audit starts.
+	t.Run("reference_unpriced", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "0", "daily_reference_token_budget": "0"})
+		ctx := context.Background()
+		now := f.log.now.Load()
+		// GET budget's estimates: one audit on both sides at the list
+		// price, and a day at the target's audit rate.
+		for _, c := range []struct {
+			interval string
+			rate     float64
+		}{{"1", 2}, {"4", 0.25}} {
+			setFingerprintOptions(t, map[string]string{"audit_interval_days": c.interval})
+			budgets, err := TargetBudgets()
+			require.NoError(t, err)
+			require.Len(t, budgets, 1)
+			b := budgets[0]
+			assert.Equal(t, [3]any{f.target.Id, c.rate, scaleAmount(b.PerAudit, c.rate)}, [3]any{b.TargetID, b.AuditsPerDay, b.PerDay})
+			assert.Positive(t, b.PerAudit.USD)
+			assert.Positive(t, b.RefPerAudit.USD, "the LINEUP references")
+		}
+		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.reference.Id).Update("price_output_per_m", 0).Error)
+		overview, err := BuildAdminOverview(ctx, now)
+		require.NoError(t, err)
+		assert.Contains(t, overview.Warnings, OverviewWarningReferenceUnpriced)
+		assert.Equal(t, [3]any{operation_setting.FingerprintBudgetUnitUSD, model.FpBudgetPoolE2E, 5.0},
+			[3]any{overview.BudgetUnit, overview.BudgetToday[0].Pool, overview.BudgetToday[0].CapUSD})
+		subject := "reference:" + strconv.FormatInt(f.reference.Id, 10)
+		unpriced := func() []model.FpAdminNotice {
+			var rows []model.FpAdminNotice
+			require.NoError(t, model.DB.Where("kind = ?", NoticeReferenceUnpriced).Find(&rows).Error)
+			return rows
+		}
+		refused := StartOutcome{Cancelled: true, Reason: AuditGateReferenceUnpriced}
+
+		out, err := StartAuditRun(ctx, f.newRun(t, model.FpRunKindE2E, now).Id, now)
+		require.NoError(t, err)
+		assert.Equal(t, refused, out)
+		rows := unpriced()
+		require.Len(t, rows, 1)
+		assert.Equal(t, subject, rows[0].Subject)
+		assert.JSONEq(t, fmt.Sprintf(`{"Reference":%d,"Model":"model-a"}`, f.reference.Id), rows[0].LastDetail)
+		var cancelled []model.FpRun
+		require.NoError(t, model.DB.Where("decision_reason = ?", AuditGateReferenceUnpriced).Find(&cancelled).Error)
+		require.Len(t, cancelled, 1)
+		assert.Equal(t, [2]any{model.FpRunStatusCancelled, 0}, [2]any{cancelled[0].Status, cancelled[0].ProbesSent})
+
+		channel := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: "model-a", AuditTargetId: f.target.Id,
+			ChannelId: 3, Status: model.FpRunStatusPending, TriggerKind: model.FpTriggerManual, BatchIds: model.LongText(testJSON(t, f.kbf[:1])),
+			BudgetLine: model.FpBudgetLineChannelDiag, ScheduledAt: now, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(channel))
+		out, err = StartChannelRun(ctx, channel.Id, now)
+		require.NoError(t, err)
+		assert.Equal(t, refused, out)
+		driftID, created, err := EnqueueDriftCheck(f.baseline.Id)
+		require.NoError(t, err)
+		require.True(t, created)
+		out, err = StartDriftRun(ctx, driftID, now)
+		require.NoError(t, err)
+		assert.Equal(t, refused, out)
+
+		setFingerprintOptions(t, map[string]string{"budget_unit": operation_setting.FingerprintBudgetUnitTokens})
+		out, err = StartAuditRun(ctx, f.newRun(t, model.FpRunKindE2E, now).Id, now)
+		require.NoError(t, err)
+		assert.True(t, out.Started, "under tokens the price does not matter")
+		overview, err = BuildAdminOverview(ctx, now)
+		require.NoError(t, err)
+		assert.NotContains(t, overview.Warnings, OverviewWarningReferenceUnpriced)
+
+		setFingerprintOptions(t, map[string]string{"budget_unit": operation_setting.FingerprintBudgetUnitUSD})
+		require.NoError(t, model.DB.Where("kind = ?", NoticeReferenceUnpriced).Delete(&model.FpAdminNotice{}).Error)
+		out, err = StartAuditRun(ctx, f.newRun(t, model.FpRunKindConfirm, now).Id, now)
+		require.NoError(t, err)
+		assert.True(t, out.Started, "a confirm always runs")
+		assert.Len(t, unpriced(), 1, "and sends the notice")
+	})
 }
 
 // auditStartFixture is a model ready for end-to-end audits once the log
@@ -13582,6 +14311,238 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Empty(t, scheduled(t, day0+2*86400, day0+3*86400))
 	})
 
+	// Audits every N days: one scheduled run per window of N UTC days on the
+	// window's keyed day, a later day of the window when that day lost its
+	// audit, audit_window_missed when a whole window did, never two runs in
+	// a window, and daily audits under a method without the interval rule.
+	t.Run("every N days", func(t *testing.T) {
+		useTestDatabase(t)
+		useTestLog(t)
+		t.Setenv(DataKeyEnv, strings.Repeat("01", 32))
+		setFingerprintOptions(t, map[string]string{"audit_window_minutes": "180", "audits_per_model_per_day": "3",
+			"audit_interval_days": "3", "filler_source": "none"})
+		var missed atomic.Int64
+		deps := *configuredDeps.Load()
+		deps.NotifyRoot = func(kind string, _ func(string) (string, string)) int {
+			if kind == "fingerprint_"+NoticeAuditWindowMissed {
+				missed.Add(1)
+			}
+			return 1
+		}
+		Configure(deps)
+		_, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+		require.NoError(t, err)
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		s := operation_setting.GetFingerprintSetting()
+
+		// The grid recomputed from its definition over four windows: K is
+		// HKDF-SHA256 of the data key with info fp-audit-interval-v1, H the
+		// first 8 bytes of HMAC-SHA256 under K. Under this key target 7 at
+		// N = 3 has phase 0, so the vectors of target 8 at N = 3 and target
+		// 7 at N = 7 (phases 1 and 5) are the ones that tell a keyed phase
+		// from none.
+		key, err := hkdf.Key(sha256.New, bytes.Repeat([]byte{1}, 32), nil, "fp-audit-interval-v1", 32)
+		require.NoError(t, err)
+		subkey, err := DataSubkey(auditIntervalKeyLabel)
+		require.NoError(t, err)
+		require.Equal(t, key, subkey)
+		h := func(x string) uint64 {
+			mac := hmac.New(sha256.New, key)
+			mac.Write([]byte(x))
+			return binary.BigEndian.Uint64(mac.Sum(nil)[:8])
+		}
+		for _, v := range []struct {
+			target int64
+			n      int
+			phase  int64
+		}{{7, 3, 0}, {8, 3, 1}, {7, 7, 5}} {
+			days := int64(v.n)
+			phase := int64(h(fmt.Sprintf("phase|%d|%d", v.target, v.n)) % uint64(v.n))
+			require.Equal(t, v.phase, phase, "%+v", v)
+			for d := range 4*days - phase {
+				index := (d + phase) / days
+				want := AuditWindow{Days: v.n, Index: index, Start: (index*days - phase) * 86400, Day: int((d + phase) % days),
+					Keyed: int(h(fmt.Sprintf("day|%d|%d|%d", v.target, v.n, index)) % uint64(v.n))}
+				assert.Equal(t, want, auditWindowOf(key, v.target, v.n, d*86400, windowLabelAudit), "%+v day %d", v, d)
+			}
+		}
+		assert.NotEqual(t, auditWindowOf(key, 7, 3, 0, windowLabelAudit), auditWindowOf(key, 8, 3, 0, windowLabelAudit), "each target its own grid")
+
+		// N: the target's own, else the setting's; 1 without the rule.
+		for _, c := range []struct{ override, global, want int }{{0, 2, 2}, {5, 2, 5}} {
+			global := *s
+			global.AuditIntervalDays = c.global
+			assert.Equal(t, c.want, auditIntervalDays(def, &global, &model.FpAuditTarget{AuditIntervalDays: c.override}), "%+v", c)
+		}
+		dailyDef := def
+		dailyAudit := *def.Suite.Audit
+		dailyAudit.Interval = nil
+		dailyDef.Suite.Audit = &dailyAudit
+		assert.Equal(t, 1, auditIntervalDays(dailyDef, s, &model.FpAuditTarget{AuditIntervalDays: 5}))
+
+		runsOf := func(target *model.FpAuditTarget, from, to int64) []model.FpRun {
+			t.Helper()
+			var runs []model.FpRun
+			require.NoError(t, model.DB.Where("audit_target_id = ? AND kind = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+				target.Id, model.FpRunKindE2E, model.FpTriggerScheduled, from, to).Order("id").Find(&runs).Error)
+			return runs
+		}
+		newTarget := func(modelKey string, interval int, createdAt int64) *model.FpAuditTarget {
+			t.Helper()
+			target := &model.FpAuditTarget{ModelKey: modelKey, AuditIntervalDays: interval, Enabled: true}
+			require.NoError(t, model.CreateFpAuditTarget(target))
+			require.NoError(t, model.DB.Model(target).UpdateColumns(map[string]any{"created_at": createdAt, "updated_at": createdAt}).Error)
+			target.CreatedAt, target.UpdatedAt = createdAt, createdAt
+			return target
+		}
+		disable := func(targets ...*model.FpAuditTarget) {
+			t.Helper()
+			for _, target := range targets {
+				require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"enabled": false}))
+			}
+		}
+		plan := func(day, now int64) PlanDaySummary {
+			t.Helper()
+			summary, err := PlanAuditDay(day, now)
+			require.NoError(t, err)
+			return summary
+		}
+
+		// Day by day over six weeks without budget pressure: N = 3 (the
+		// setting; audits_per_model_per_day does not apply) and N = 7 (the
+		// target's own) get exactly one run in every complete window, on
+		// its keyed day.
+		a := newTarget("model-a", 0, day0-30*86400)
+		b := newTarget("model-b", 7, day0-30*86400)
+		const days = 42
+		for d := range int64(days) {
+			plan(day0+d*86400, day0+d*86400+60)
+		}
+		for _, c := range []struct {
+			target *model.FpAuditTarget
+			n      int
+		}{{a, 3}, {b, 7}} {
+			windows := 0
+			for d := range int64(days) {
+				w := auditWindowOf(key, c.target.Id, c.n, day0+d*86400, windowLabelAudit)
+				if w.Day != 0 || w.End() > day0+days*86400 {
+					continue
+				}
+				runs := runsOf(c.target, w.Start, w.End())
+				require.Len(t, runs, 1, "%s window %d", c.target.ModelKey, w.Index)
+				assert.Equal(t, w.Start+int64(w.Keyed)*86400, BudgetDayStart(runs[0].ScheduledAt), "%s window %d", c.target.ModelKey, w.Index)
+				windows++
+			}
+			assert.GreaterOrEqual(t, windows, 4, c.target.ModelKey)
+		}
+		assert.Zero(t, missed.Load())
+		disable(a, b)
+
+		// The keyed day's run refused for budget: not planned again that
+		// day, caught up the next day of the window; the window's audit of
+		// yesterday adds nothing to today's earlier cost.
+		start := day0 + 60*86400
+		var w AuditWindow
+		c := newTarget("model-c", 7, 0)
+		for d := range int64(14) {
+			if w = auditWindowOf(key, c.Id, 7, start+d*86400, windowLabelAudit); w.Day == 0 && w.Keyed >= 1 && w.Keyed <= 4 {
+				break
+			}
+		}
+		require.True(t, w.Day == 0 && w.Keyed >= 1 && w.Keyed <= 4, "a window with room after its keyed day")
+		require.NoError(t, model.DB.Model(c).UpdateColumns(map[string]any{"created_at": w.Start - 3600, "updated_at": w.Start - 3600}).Error)
+		assert.Equal(t, PlanDaySummary{Day: w.Start, NotDue: 1}, plan(w.Start, w.Start+60))
+		keyed := w.Start + int64(w.Keyed)*86400
+		assert.Equal(t, PlanDaySummary{Day: keyed, Planned: 1}, plan(keyed, keyed+60))
+		runs := runsOf(c, keyed, keyed+86400)
+		require.Len(t, runs, 1)
+		require.NoError(t, model.UpdateFpRun(runs[0].Id, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditGateBudget}))
+		assert.Equal(t, PlanDaySummary{Day: keyed, AlreadyPlanned: 1}, plan(keyed, keyed+3600), "a refused start is not planned again that day")
+		next := keyed + 86400
+		assert.Equal(t, PlanDaySummary{Day: next, Planned: 1, CaughtUp: 1}, plan(next, next+60))
+		assert.Equal(t, PlanDaySummary{Day: next, AlreadyPlanned: 1}, plan(next, next+3600))
+		for _, day := range []struct {
+			start, spending int64
+		}{{next, 1}, {next + 86400, 0}} {
+			var summary PlanDaySummary
+			pt, spending, err := planWindowTarget(&summary, *c, auditWindowOf(key, c.Id, 7, day.start, windowLabelAudit), day.start, day.start+60)
+			require.NoError(t, err)
+			assert.Equal(t, [3]any{(*planTarget)(nil), day.spending, 1}, [3]any{pt, spending, summary.AlreadyPlanned}, "day %d", day.start)
+		}
+		disable(c)
+
+		// Every day of a window lost to the budget: audit_window_missed once
+		// on the first day of the next window, which gets its one run.
+		start = day0 + 90*86400
+		d := newTarget("model-d", 0, 0)
+		w = auditWindowOf(key, d.Id, 3, start, windowLabelAudit)
+		w = auditWindowOf(key, d.Id, 3, w.End(), windowLabelAudit)
+		require.NoError(t, model.DB.Model(d).UpdateColumns(map[string]any{"created_at": w.Start - 3600, "updated_at": w.Start - 3600}).Error)
+		for day := w.Start; day < w.End(); day += 86400 {
+			plan(day, day+60)
+			for _, run := range runsOf(d, day, day+86400) {
+				require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditGateBudget}))
+			}
+		}
+		assert.Len(t, runsOf(d, w.Start, w.End()), 3, "the keyed day and every later day tried")
+		assert.Zero(t, missed.Load())
+		next = w.End()
+		assert.Equal(t, 1, plan(next, next+60).Missed)
+		assert.Equal(t, 1, plan(next, next+3600).Missed)
+		assert.Equal(t, int64(1), missed.Load(), "sent once")
+		assert.JSONEq(t, fmt.Sprintf(`{"Model":"model-d","Start":%q,"Days":3}`, BudgetDayName(w.Start)),
+			noticeDetail(t, NoticeAuditWindowMissed, "window:model-d:"+BudgetDayName(w.Start)))
+		for day := next + 86400; day < next+3*86400; day += 86400 {
+			plan(day, day+60)
+		}
+		assert.Len(t, runsOf(d, next, next+3*86400), 1)
+		disable(d)
+
+		// A window lost to a gate with a notice of its own (here bank_low)
+		// gets no audit_window_missed.
+		start = day0 + 100*86400
+		g := newTarget("model-g", 0, 0)
+		w = auditWindowOf(key, g.Id, 3, start, windowLabelAudit)
+		w = auditWindowOf(key, g.Id, 3, w.End(), windowLabelAudit)
+		require.NoError(t, model.DB.Model(g).UpdateColumns(map[string]any{"created_at": w.Start - 3600, "updated_at": w.Start - 3600}).Error)
+		for day := w.Start; day < w.End(); day += 86400 {
+			plan(day, day+60)
+			for _, run := range runsOf(g, day, day+86400) {
+				require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditGateBankLow}))
+			}
+		}
+		require.NotEmpty(t, runsOf(g, w.Start, w.End()))
+		sent := missed.Load()
+		assert.Zero(t, plan(w.End(), w.End()+60).Missed)
+		assert.Equal(t, sent, missed.Load(), "no notice")
+		disable(g)
+
+		// Two planners of one window, such as today's and tomorrow's at
+		// 23:00: the second inserts nothing.
+		e := newTarget("model-e", 0, 0)
+		start = day0 + 120*86400
+		for w = auditWindowOf(key, e.Id, 3, start, windowLabelAudit); w.Day != 0; w = auditWindowOf(key, e.Id, 3, start, windowLabelAudit) {
+			start += 86400
+		}
+		inserted, err := insertScheduledRuns(*e, []int64{w.Start + 7200}, w.Start, &w)
+		require.NoError(t, err)
+		assert.Equal(t, 1, inserted)
+		inserted, err = insertScheduledRuns(*e, []int64{w.Start + 86400 + 7200}, w.Start+86400, &w)
+		require.NoError(t, err)
+		assert.Zero(t, inserted, "the window has its audit")
+
+		// A method without the interval rule audits daily whatever N says,
+		// and the overview warns.
+		_, err = ActivateMethod(dailyDef, logTestNow-500)
+		require.NoError(t, err)
+		later := day0 + 150*86400
+		assert.Equal(t, PlanDaySummary{Day: later, Planned: 3}, plan(later, later+60), "audits_per_model_per_day")
+		overview, err := BuildAdminOverview(ctx, later)
+		require.NoError(t, err)
+		assert.Contains(t, overview.Warnings, OverviewWarningIntervalNeedsMethod)
+	})
+
 	t.Run("lowering", func(t *testing.T) {
 		plan := func(n []int, lastRun []int64, expected Amount) []*planTarget {
 			out := make([]*planTarget, len(n))
@@ -13639,7 +14600,7 @@ func TestAuditDayPlanning(t *testing.T) {
 		}
 		def, err := activeAuditMethod(model.DB)
 		require.NoError(t, err)
-		one, err := auditExpectedCost(def, "model-a")
+		one, _, err := auditExpectedCost(def, "model-a")
 		require.NoError(t, err)
 		require.Positive(t, one.Tokens)
 		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "1", "confirm_reserve_share": "0",
@@ -13674,6 +14635,25 @@ func TestAuditDayPlanning(t *testing.T) {
 		var count int64
 		require.NoError(t, model.DB.Model(&model.FpRun{}).Where("model_key = ? AND status = ?", "model-c", model.FpRunStatusPending).Count(&count).Error)
 		assert.Equal(t, int64(1), count)
+
+		// The next day a target audited every 3 days holds its window's run
+		// that day: its expected cost counts as planned earlier, so one daily
+		// audit fits the cap instead of two.
+		require.NoError(t, model.CreateFpBaseline(model.DB, &model.FpBaseline{ModelKey: "model-d", SourceType: SourceTypeOfficial,
+			CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, testBaselineData(t, "model-d"))),
+			LogIndex: model.FpLogIndexNone}))
+		windowed := &model.FpAuditTarget{ModelKey: "model-d", Enabled: true, AuditIntervalDays: 3}
+		require.NoError(t, model.CreateFpAuditTarget(windowed))
+		day1 := day0 + 86400
+		key, err := DataSubkey(auditIntervalKeyLabel)
+		require.NoError(t, err)
+		w := auditWindowOf(key, windowed.Id, 3, day1, windowLabelAudit)
+		inserted, err := insertScheduledRuns(*windowed, []int64{day1 + 7200}, day1, &w)
+		require.NoError(t, err)
+		require.Equal(t, 1, inserted)
+		summary, err = PlanAuditDay(day1, day1+60)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day1, Planned: 1, AlreadyPlanned: 1, Lowered: true, Removed: 2, Dropped: []string{"model-b", "model-c"}}, summary)
 	})
 
 	t.Run("start", func(t *testing.T) {
@@ -13727,6 +14707,13 @@ func TestAuditDayPlanning(t *testing.T) {
 		var data BaselineData
 		require.NoError(t, common.UnmarshalJsonStr(testJSON(t, f.data), &data))
 		require.NoError(t, AuditCompatible(def, data))
+		// The fillers and the evaluation are no probe rule: a baseline
+		// registered under a version without them stays compatible.
+		withoutFillers := def
+		withoutAudit := *def.Suite.Audit
+		withoutAudit.Fillers, withoutAudit.FillerRule, withoutAudit.Evaluation = "none", nil, nil
+		withoutFillers.Suite.Audit = &withoutAudit
+		require.NoError(t, AuditCompatible(withoutFillers, data))
 		noAudit := def
 		noAudit.Suite.Audit = nil
 		for name, c := range map[string]struct {
@@ -13952,7 +14939,7 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Equal(t, [5]any{AuditRecordVersionV1, stored.Seed, stored.PlanHash, now, now + window},
 			[5]any{record.Version, record.Seed, record.PlanHash, record.WindowStart, record.WindowEnd})
 		assert.Equal(t, 50, record.Requests.Planned)
-		assert.Equal(t, []string{"fillers: " + FillersNoneConfigured}, record.Notes)
+		assert.Equal(t, []string{"fillers: " + FillersSourceOff}, record.Notes, "no filler source is configured")
 		assert.Positive(t, stored.ReservedTokens)
 		assert.Positive(t, stored.RefReservedTokens, "LINEUP references and the L0 replay")
 		assert.Equal(t, &AuditBudget{Reserved: Amount{Tokens: stored.ReservedTokens, USD: stored.ReservedUsd},
@@ -14308,14 +15295,14 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 		recent := insert(model.FpRunKindE2E, requestCut+3600, 1, 2)
 
 		// Ledger rows: one past the 400 days, one inside, and today's e2e
-		// pool 10 tokens past its cap.
+		// pool $0.041 past its USD cap.
 		today := BudgetDayStart(now)
 		caps := CurrentBudgetCaps(s)
-		require.Positive(t, caps.E2E.Tokens)
+		require.Positive(t, caps.E2E.USD)
 		for _, row := range []model.FpBudgetDay{
 			{DayStart: today - 401*day, Pool: model.FpBudgetPoolE2E},
 			{DayStart: today - 399*day, Pool: model.FpBudgetPoolE2E},
-			{DayStart: today, Pool: model.FpBudgetPoolE2E, SpentTokens: caps.E2E.Tokens - 5, ReservedTokens: 15},
+			{DayStart: today, Pool: model.FpBudgetPoolE2E, SpentUsd: caps.E2E.USD - 0.009, ReservedUsd: 0.05},
 		} {
 			require.NoError(t, model.DB.Create(&row).Error)
 		}
@@ -14343,7 +15330,7 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 		require.NoError(t, common.UnmarshalJsonStr(noticeDetail(t, NoticeBankLow, "bank:kbf:model-a"), &bank))
 		assert.Equal(t, [2]any{LayerKBF, 1.0}, [2]any{bank["Layer"], bank["Eligible"]}, "one eligible KBF batch")
 		assert.JSONEq(t, `{"Count":1}`, noticeDetail(t, NoticeLineupReviewPending, "lineup"))
-		assert.JSONEq(t, fmt.Sprintf(`{"Pool":"e2e","Day":%q,"Tokens":10}`, BudgetDayName(today)),
+		assert.JSONEq(t, fmt.Sprintf(`{"Pool":"e2e","Day":%q,"Over":"US$0.05"}`, BudgetDayName(today)),
 			noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:e2e:"+BudgetDayName(today)))
 		assert.GreaterOrEqual(t, summary.Notices, 4)
 
@@ -14362,6 +15349,42 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, n)
 		assert.Equal(t, [2]int64{2, 2}, rows(unlogged))
+	})
+
+	// bank_low counts the days the eligible batches last at the target's
+	// audit rate (1/N every N days; at N = 1 the target's own audits per
+	// day over the setting's 2), but no more than the days until the last
+	// of them reaches its age limit: at a low rate batches retire by age,
+	// so the notice warns then too. Two KBF batches with 20 uses left
+	// each, at most 30 days old.
+	t.Run("bank_low days", func(t *testing.T) {
+		const day = int64(86400)
+		now := int64(1_800_000_000)
+		def := CurrentMethodDefinition(nil)
+		settings := *operation_setting.GetFingerprintSetting()
+		settings.AuditsPerModelPerDay, settings.AuditIntervalDays = 2, 1
+		s := &settings
+		bank := BankSuite{MaxUses: 20, MaxDays: 30}
+		for _, c := range []struct {
+			name      string
+			target    model.FpAuditTarget
+			activated int64
+			days      int
+			notice    bool
+		}{
+			{"every 7 days, activated 21 days ago", model.FpAuditTarget{AuditIntervalDays: 7}, 21, 9, false},
+			{"every 7 days, activated 25 days ago", model.FpAuditTarget{AuditIntervalDays: 7}, 25, 5, true},
+			{"two a day, activated 25 days ago (by uses 20)", model.FpAuditTarget{AuditsPerDay: 2}, 25, 5, true},
+			{"the setting's two a day, activated today", model.FpAuditTarget{}, 0, 20, false},
+			{"the target's eight a day, activated today", model.FpAuditTarget{AuditsPerDay: 8}, 0, 5, true},
+		} {
+			batches := []model.FpProbeBatch{
+				{BatchId: "kbf-1", Status: model.FpBatchStatusActive, ActivatedAt: now - c.activated*day},
+				{BatchId: "kbf-2", Status: model.FpBatchStatusActive, ActivatedAt: now - c.activated*day},
+			}
+			eligible, days := bankLevel(batches, bank, auditRate(def, s, &c.target), now)
+			assert.Equal(t, [3]any{2, c.days, c.notice}, [3]any{eligible, days, days < bankLowDays}, c.name)
+		}
 	})
 }
 
@@ -14546,6 +15569,16 @@ type fakeAuditSite struct {
 	calls      atomic.Int64
 	mu         sync.Mutex
 	fcAsked    map[string]int
+	// fillers are the filler requests the site received (their last
+	// message starts with fillerTestPrefix), and kbf a KBF probe request;
+	// fillerStatus answers the fillers with that HTTP status instead of
+	// 200 (401 as for a revoked key, any other as a refused request),
+	// fillerFinish with that finish reason, fillerNoUsage without usage.
+	fillers       []ProbeRequest
+	kbf           *ProbeRequest
+	fillerStatus  int
+	fillerFinish  string
+	fillerNoUsage bool
 }
 
 func (s *fakeAuditSite) Close() {}
@@ -14572,6 +15605,22 @@ func (s *fakeAuditSite) Do(_ context.Context, req ProbeRequest) (ProbeResponse, 
 		return ProbeResponse{Status: 200, Body: []byte(fakeMintBody), FinishReason: FinishToolCalls, Usage: fakeUsage(120, 60)}, nil
 	}
 	text := req.Messages[len(req.Messages)-1].Content
+	if strings.HasPrefix(text, fillerTestPrefix) {
+		s.mu.Lock()
+		s.fillers = append(s.fillers, req)
+		s.mu.Unlock()
+		switch {
+		case s.fillerStatus == http.StatusUnauthorized:
+			return ProbeResponse{Status: http.StatusUnauthorized, Error: &UpstreamError{Status: http.StatusUnauthorized, Code: "invalid_api_key"}}, nil
+		case s.fillerStatus != 0:
+			return ProbeResponse{Status: s.fillerStatus, Error: &UpstreamError{Status: s.fillerStatus, Type: "invalid_request_error"}}, nil
+		case s.fillerFinish != "":
+			return ProbeResponse{Status: 200, FinishReason: s.fillerFinish, Usage: fakeUsage(20, 0)}, nil
+		case s.fillerNoUsage:
+			return ProbeResponse{Status: 200, Text: "Sure, here you go.", FinishReason: FinishStop}, nil
+		}
+		return ok("Sure, here you go.", 20)
+	}
 	for i, l1 := range probe.L1Strings {
 		if text == l1.Text {
 			if s.substitute {
@@ -14581,6 +15630,11 @@ func (s *fakeAuditSite) Do(_ context.Context, req ProbeRequest) (ProbeResponse, 
 		}
 	}
 	if m := fakeKBFSubject.FindStringSubmatch(text); m != nil {
+		s.mu.Lock()
+		if s.kbf == nil {
+			s.kbf = &req
+		}
+		s.mu.Unlock()
 		i, _ := strconv.Atoi(m[1])
 		value := 2 * (i + 10)
 		if s.substitute {
@@ -14605,11 +15659,44 @@ func (s *fakeAuditSite) Do(_ context.Context, req ProbeRequest) (ProbeResponse, 
 	return ok(fakeLineupReply, 40)
 }
 
+// fillerTestPrefix starts the text of every synthetic filler item.
+const fillerTestPrefix = "Synthetic filler request"
+
+// fillerTestCorpus stores the active filler corpus id of n synthetic items
+// and points the audits at the corpora.
+func fillerTestCorpus(t *testing.T, id string, n int) {
+	t.Helper()
+	require.NoError(t, model.CreateFpFillerCorpusTx(model.DB, &model.FpFillerCorpus{CorpusId: id, Status: model.FpFillerStatusActive,
+		ItemCount: n, Languages: `{"en":1}`, CreatedAt: logTestNow, ActivatedAt: logTestNow}))
+	items := make([]model.FpFillerItem, n)
+	for i := range items {
+		plain, err := common.Marshal(FillerItem{Lang: "en", Text: fmt.Sprintf("%s %d of %s, about a weekend garden plan.", fillerTestPrefix, i, id)})
+		require.NoError(t, err)
+		sealed, err := Seal(plain)
+		require.NoError(t, err)
+		items[i] = model.FpFillerItem{CorpusId: id, Idx: i, Digest: fmt.Sprintf("%s%04x", id[len(id)-12:], i)[:16], Content: sealed}
+	}
+	require.NoError(t, model.InsertFpFillerItemsTx(model.DB, items))
+}
+
+// useCorpusFillers gives the audits the corpus filler source for the rest
+// of the test.
+func useCorpusFillers(t *testing.T) {
+	t.Helper()
+	previous := configuredDeps.Load()
+	deps := *previous
+	deps.Fillers = CorpusFillers()
+	Configure(deps)
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+}
+
 // fakeAuditReference is the baseline's reference: the LINEUP replies, the
 // free counts of the L0 replay (the signed item adds 50 tokens) and its
-// paid replay.
+// paid replay. A positive cost is the router cost each LINEUP reply
+// reports.
 type fakeAuditReference struct {
 	calls, counts atomic.Int64
+	cost          float64
 }
 
 func (r *fakeAuditReference) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
@@ -14617,7 +15704,11 @@ func (r *fakeAuditReference) Do(_ context.Context, req ProbeRequest) (ProbeRespo
 	if req.Protocol == ProtocolOpenAIResponses {
 		return ProbeResponse{Status: 200, Body: []byte(`{"status":"incomplete","output":[],"input_transformations":[]}`), FinishReason: FinishLength, Usage: fakeUsage(150, 16)}, nil
 	}
-	return ProbeResponse{Status: 200, Text: fakeLineupReply, FinishReason: FinishStop, Usage: fakeUsage(40, 9)}, nil
+	resp := ProbeResponse{Status: 200, Text: fakeLineupReply, FinishReason: FinishStop, Usage: fakeUsage(40, 9)}
+	if r.cost > 0 {
+		resp.CostUSD = &r.cost
+	}
+	return resp, nil
 }
 
 func (r *fakeAuditReference) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
@@ -14840,6 +15931,209 @@ func requireSettled(t *testing.T, run *model.FpRun) []model.FpRunRequest {
 // finalizes and their replay, a lab run without an entry, and two
 // concurrent ticks that send each slot once and finalize the run once.
 func TestAuditRunEndToEnd(t *testing.T) {
+	// Fillers: round(0.25 × 49 probe requests) = 12 of them, from the corpus
+	// cursor, sent like the probes and never scored.
+	t.Run("fillers", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		useCorpusFillers(t)
+		const corpusID = "filler-00000000000a"
+		fillerTestCorpus(t, corpusID, 40)
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		total := rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		assert.Equal(t, [2]int{1, 0}, [2]int{total.RunsFinalized, total.Stops})
+		run := rt.run(t, created.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, judge.ResultPass, 49}, [3]any{run.Status, run.Result, run.ProbesSent},
+			"fillers count no probe and leave the result")
+		rows := requireSettled(t, run)
+		var fillerRows []model.FpRunRequest
+		for _, row := range rows {
+			if row.SlotRole == model.FpSlotRoleFiller {
+				fillerRows = append(fillerRows, row)
+			}
+		}
+		require.Len(t, fillerRows, 12)
+		limits := rt.data["profile"].(map[string]any)["limits"].(map[string]any)
+		allowed := []int{int(limits["fc"].(float64)), int(limits["kbf"].(float64)), int(limits["lineup"].(float64))}
+		require.NotContains(t, allowed, l0MintMaxTokens)
+		for i, row := range fillerRows {
+			assert.Equal(t, [3]any{LayerFiller, model.FpRunRequestStatusAnswered, true}, [3]any{row.Layer, row.Status, row.ResultId == 0}, "row %d", i)
+			assert.Contains(t, allowed, row.Round, "a filler's max_tokens is a chat probe request's, never the L0 mint's")
+			assert.True(t, strings.HasPrefix(row.ProbeId, corpusID+"#"), row.ProbeId)
+		}
+		rt.site.mu.Lock()
+		sent, kbf := slices.Clone(rt.site.fillers), rt.site.kbf
+		rt.site.mu.Unlock()
+		require.Len(t, sent, 12)
+		require.NotNil(t, kbf)
+		for _, req := range sent {
+			assert.Equal(t, [3]any{kbf.Protocol, kbf.Model, kbf.Params}, [3]any{req.Protocol, req.Model, req.Params},
+				"a filler goes out with the probes' protocol, model and parameters")
+			assert.Contains(t, allowed, req.MaxTokens)
+		}
+		var scored int64
+		require.NoError(t, model.DB.Model(&model.FpProbeResult{}).Where("run_id = ? AND layer = ?", run.Id, LayerFiller).Count(&scored).Error)
+		assert.Zero(t, scored, "no probe result for a filler")
+		record := rt.record(t, run)
+		require.NotNil(t, record.Requests.FillersSent)
+		assert.Equal(t, [2]int{12, 12}, [2]int{record.Requests.Fillers, *record.Requests.FillersSent})
+		assert.NotContains(t, strings.Join(record.Notes, ";"), "fillers:", "no shortfall")
+		results, err := model.ListFpProbeResults(run.Id, "", "")
+		require.NoError(t, err)
+		body, err := BuildAuditBody(run, AuditRefs{}, record, results)
+		require.NoError(t, err)
+		require.NotNil(t, body.Fillers)
+		assert.Equal(t, 12, *body.Fillers)
+		corpus, err := model.GetFpFillerCorpus(corpusID)
+		require.NoError(t, err)
+		assert.Equal(t, 12, corpus.NextIndex, "each item is taken once")
+		// filler_corpus_low counts the expected use at the audit rate: one
+		// audit a day, or one per window of N days.
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "1"})
+		daily, err := fillersPerDay(def, operation_setting.GetFingerprintSetting())
+		require.NoError(t, err)
+		setFingerprintOptions(t, map[string]string{"audit_interval_days": "3"})
+		everyThird, err := fillersPerDay(def, operation_setting.GetFingerprintSetting())
+		require.NoError(t, err)
+		assert.Equal(t, 76.0, daily, "round(0.25 × 303 nominal probe requests) a day")
+		assert.InDelta(t, 76.0/3, everyThird, 1e-9)
+		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "2", "audit_interval_days": "1"})
+		day, err := model.ListFpBudgetDays(run.BudgetDay, run.BudgetDay)
+		require.NoError(t, err)
+		for _, d := range day {
+			if d.Pool == model.FpBudgetPoolE2E {
+				assert.Contains(t, d.LineTotals, `"filler":{`, "the fillers' spend is booked on the filler line")
+			}
+		}
+
+		// The next run takes the next items; 28 are left, so a run asks
+		// 12 and the corpus covers it. Then only 5 are left: corpus_short
+		// and one fillers_unavailable notice.
+		second := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, second.Id)
+		corpus, err = model.GetFpFillerCorpus(corpusID)
+		require.NoError(t, err)
+		assert.Equal(t, 24, corpus.NextIndex, "two runs reserve disjoint items")
+		require.NoError(t, model.DB.Model(&model.FpFillerCorpus{}).Where("corpus_id = ?", corpusID).Update("next_index", 35).Error)
+		short := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, short.Id)
+		record = rt.record(t, rt.run(t, short.Id))
+		assert.Equal(t, 5, *record.Requests.FillersSent)
+		assert.Contains(t, record.Notes, "fillers: "+FillersCorpusShort)
+		assert.JSONEq(t, `{"Reason":"corpus_short"}`, noticeDetail(t, NoticeFillersUnavailable, "fillers"))
+		// The used-up corpus: none is left, nothing is sent, the notice is
+		// not repeated within the day.
+		exhausted := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, exhausted.Id)
+		record = rt.record(t, rt.run(t, exhausted.Id))
+		assert.Equal(t, 0, *record.Requests.FillersSent)
+		assert.Contains(t, record.Notes, "fillers: "+FillersCorpusExhausted)
+		var notice model.FpAdminNotice
+		require.NoError(t, model.DB.Where("kind = ? AND subject = ?", NoticeFillersUnavailable, "fillers").First(&notice).Error)
+		assert.Equal(t, int64(1), notice.SentCount)
+		// A start the budget refuses rolls its reservation back.
+		fillerTestCorpus(t, "filler-00000000000c", 40)
+		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "1"})
+		refused := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, refused.Id)
+		assert.Equal(t, [2]string{model.FpRunStatusCancelled, AuditGateBudget}, [2]string{rt.run(t, refused.Id).Status, rt.run(t, refused.Id).DecisionReason})
+		corpus, err = model.GetFpFillerCorpus("filler-00000000000c")
+		require.NoError(t, err)
+		assert.Zero(t, corpus.NextIndex, "a refused start takes no item")
+		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "3000000"})
+		// Without room in the reference pool the run sends no LINEUP or L0
+		// request: its fillers are round(0.25 × the 44 probe requests left)
+		// = 11 of the 12 reserved, their output limits drawn from the L1,
+		// KBF and FC requests.
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
+		noRef := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, noRef.Id)
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "0"})
+		run = rt.run(t, noRef.Id)
+		record = rt.record(t, run)
+		assert.Equal(t, map[string]string{LayerLineup: AuditSkipBudget, LayerL0: AuditSkipBudget}, record.Skipped)
+		require.NotNil(t, record.Requests.FillersSent)
+		assert.Equal(t, [4]any{model.FpRunStatusSucceeded, 44, 11, 11}, [4]any{run.Status, run.ProbesSent, record.Requests.Fillers, *record.Requests.FillersSent})
+		for _, row := range requireSettled(t, run) {
+			if row.SlotRole == model.FpSlotRoleFiller {
+				assert.Contains(t, allowed[:2], row.Round, "a filler's max_tokens is that of an L1, KBF or FC request")
+			}
+		}
+		corpus, err = model.GetFpFillerCorpus("filler-00000000000c")
+		require.NoError(t, err)
+		assert.Equal(t, 12, corpus.NextIndex, "the twelfth reserved item is burned")
+		// filler_source none: no filler and the reason source_off.
+		setFingerprintOptions(t, map[string]string{"filler_source": "none"})
+		off := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, off.Id)
+		record = rt.record(t, rt.run(t, off.Id))
+		assert.Equal(t, 0, *record.Requests.FillersSent)
+		assert.Contains(t, record.Notes, "fillers: "+FillersSourceOff)
+	})
+
+	// The account stop rules apply to fillers; a content refusal does not
+	// stop the run.
+	t.Run("filler stop rules", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		useCorpusFillers(t)
+		fillerTestCorpus(t, "filler-00000000000b", 40)
+		rt.site.fillerFinish = FinishContentFilter
+		refused := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		total := rt.runToEnd(t, model.FpRunKindE2E, refused.Id)
+		assert.Equal(t, [2]any{0, model.FpRunStatusSucceeded}, [2]any{total.Stops, rt.run(t, refused.Id).Status})
+		rt.site.fillerFinish, rt.site.fillerStatus = "", http.StatusUnauthorized
+		stopped := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		total = rt.runToEnd(t, model.FpRunKindE2E, stopped.Id)
+		run := rt.run(t, stopped.Id)
+		assert.Equal(t, [3]any{1, model.FpRunStatusFailed, AuditStopAccountUnauthorized}, [3]any{total.Stops, run.Status, run.DecisionReason},
+			"a 401 to a filler stops the run as it stops a probe")
+	})
+
+	// Fillers stay out of the purity statistics: at filler_ratio 2 the 98
+	// fillers of a run would raise usage_missing when they answer without
+	// usage, and request_errors when they are refused, if they counted. The
+	// purity flags and L3 counts equal those of a run without fillers.
+	t.Run("fillers leave the purity statistics", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		useCorpusFillers(t)
+		fillerTestCorpus(t, "filler-00000000000f", 200)
+		setFingerprintOptions(t, map[string]string{"filler_ratio": "2", "filler_source": "none"})
+		finished := func(t *testing.T) (*model.FpRun, AuditRecord) {
+			t.Helper()
+			created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+			rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+			run := rt.run(t, created.Id)
+			require.Equal(t, model.FpRunStatusSucceeded, run.Status)
+			record := rt.record(t, run)
+			require.NotNil(t, record.Requests.FillersSent)
+			return run, record
+		}
+		plainRun, plain := finished(t)
+		require.Zero(t, *plain.Requests.FillersSent)
+		setFingerprintOptions(t, map[string]string{"filler_source": "corpus"})
+		for _, c := range []struct {
+			name           string
+			noUsage        bool
+			status         int
+			usage, outcome string
+		}{
+			{"answered without usage", true, 0, model.FpUsageMissing, model.FpRunRequestStatusAnswered},
+			{"refused", false, http.StatusBadRequest, model.FpUsageMissing, model.FpRunRequestStatusFailed},
+		} {
+			rt.site.fillerNoUsage, rt.site.fillerStatus = c.noUsage, c.status
+			run, record := finished(t)
+			assert.Equal(t, 98, *record.Requests.FillersSent, c.name)
+			for _, row := range requireSettled(t, run) {
+				if row.SlotRole == model.FpSlotRoleFiller {
+					assert.Equal(t, [2]string{c.outcome, c.usage}, [2]string{row.Status, row.UsageState}, c.name)
+				}
+			}
+			assert.Equal(t, plainRun.PurityFlags, run.PurityFlags, c.name)
+			assert.Equal(t, plain.L3, record.L3, c.name)
+		}
+	})
+
 	t.Run("honest", func(t *testing.T) {
 		rt := newAuditRunTest(t)
 		var piped []int64
@@ -14851,6 +16145,9 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		setFingerprintOptions(t, map[string]string{"e2e_low_balance_quota": "500"})
 		var account model.FpAuditAccount
 		require.NoError(t, model.DB.Where("user_id = ?", 7).First(&account).Error)
+		// The router reports more for a LINEUP reference reply than its
+		// list-price figure.
+		rt.ref.cost = 0.001
 		start := rt.log.now.Load()
 		created := rt.newRun(t, model.FpRunKindE2E, start)
 		total := rt.runToEnd(t, model.FpRunKindE2E, created.Id)
@@ -14890,8 +16187,8 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		}
 		require.NotNil(t, record.L0)
 		assert.Equal(t, [3]any{string(probe.L0Verified), 150, 100}, [3]any{record.L0.Verdict, record.L0.Check.TokensWithBlock, record.L0.Check.TokensWithoutBlock})
-		assert.Equal(t, AuditRequestStats{Planned: 49, Sent: 49, Answered: 49, Children: 4*4 + 2}, record.Requests,
-			"the spare turn was not needed; 16 LINEUP reference calls and the two L0 counts")
+		assert.Equal(t, AuditRequestStats{Planned: 49, Sent: 49, Answered: 49, Children: 4*4 + 2, FillersSent: new(0)}, record.Requests,
+			"the spare turn was not needed; 16 LINEUP reference calls and the two L0 counts; no filler source")
 		assert.Equal(t, judge.Decision{Result: judge.ResultPass, PAudit: run.PAudit, HardEvidence: []string{}, ValidLayers: 2, Reason: "valid_layers"}, record.Decision)
 		assert.Contains(t, record.Notes, noteUsageInconsistentOff)
 		assert.NotEmpty(t, record.ClientProfile)
@@ -14916,8 +16213,9 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		assert.Equal(t, int64(run.ProbesSent), audited)
 		assert.Equal(t, [2]int64{16, 2}, [2]int64{rt.ref.calls.Load(), rt.ref.counts.Load()}, "no paid replay: the item added tokens")
 		// Each reference call has its child row with its own charge: a
-		// LINEUP reference reply (40 in, 9 out) at the reference price of 2
-		// and 8 USD per million, an L0 count nothing.
+		// LINEUP reference reply at the 0.001 USD the router reported, above
+		// its 40 in and 9 out at the reference price of 2 and 8 USD per
+		// million; an L0 count nothing.
 		children := map[string]int{}
 		for _, r := range rows {
 			if r.SlotRole != model.FpSlotRoleReference {
@@ -14928,14 +16226,15 @@ func TestAuditRunEndToEnd(t *testing.T) {
 			switch r.Layer {
 			case LayerLineup:
 				assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, int64(40), int64(9), 1}, charge, "row %d/%d", r.ParentSeq, r.Seq)
-				assert.InDelta(t, (40*2+9*8)/1e6, r.CostUsd, 1e-12, "row %d/%d", r.ParentSeq, r.Seq)
+				require.Less(t, (40*2+9*8)/1e6, 0.001)
+				assert.InDelta(t, 0.001, r.CostUsd, 1e-12, "row %d/%d", r.ParentSeq, r.Seq)
 			case LayerL0:
 				assert.Equal(t, [4]any{model.FpRunRequestStatusAnswered, int64(0), int64(0), 1}, charge, "row %d/%d", r.ParentSeq, r.Seq)
 				assert.Zero(t, r.CostUsd)
 			}
 		}
 		assert.Equal(t, map[string]int{LayerLineup: 16, LayerL0: 2}, children)
-		assert.InDelta(t, 16*(40*2+9*8)/1e6, run.RefCostUsd, 1e-9, "the reference spend is the child rows'")
+		assert.InDelta(t, 16*0.001, run.RefCostUsd, 1e-9, "the reference spend is the child rows'")
 
 		bodies := auditEntries(t, run.Id)
 		require.Len(t, bodies, 1)
@@ -16569,7 +17868,7 @@ func TestModelStatePipeline(t *testing.T) {
 		// two audits a day, and today's empty e2e pool under its cap.
 		assert.JSONEq(t, fmt.Sprintf(`{"indistinguishable_from":[],"skipped_layers":{},
 			"bank":{"kbf":{"eligible":3,"days":7},"fc":{"eligible":3,"days":7}},
-			"budget":{"day":%q,"spent":{"tokens":0,"usd":0},"reserved":{"tokens":0,"usd":0},"cap":{"tokens":3000000,"usd":0}}}`,
+			"budget":{"day":%q,"spent":{"tokens":0,"usd":0},"reserved":{"tokens":0,"usd":0},"cap":{"tokens":0,"usd":5}}}`,
 			BudgetDayName(BudgetDayStart(now))), st.Notes)
 
 		openRouterData := maps.Clone(f.data)
@@ -16616,6 +17915,66 @@ func TestModelStatePipeline(t *testing.T) {
 		require.NoError(t, model.UpdateFpAuditTarget(f.target.Id, map[string]any{"family": VendorGoogle}))
 		require.NoError(t, RefreshModelState(ctx, "model-a", now))
 		assert.JSONEq(t, `["model-e"]`, statusNote(t, modelStatusOf(t, "model-a"), "indistinguishable_from"), "the target's family")
+	})
+
+	// The state window of a model audited every N days: W = max(7, 5N+1)
+	// days under a method with the interval rule (16 at N = 3), stated in
+	// the state_change entry; 7 days and no window_days at N = 1 or under a
+	// method without the rule.
+	t.Run("state window every N days", func(t *testing.T) {
+		const day = int64(86400)
+		for _, c := range []struct {
+			name         string
+			interval     bool
+			n            string
+			ago          []int64
+			inconclusive int64
+			reason       string
+			window       int
+			runs, passes int
+		}{
+			{"N=3", true, "3", []int64{14, 8, 2}, 0, model.FpModelStatusReasonPassesInWindow, 16, 3, 3},
+			{"N=3 with an INCONCLUSIVE audit in the window", true, "3", []int64{14, 8, 2}, 11, model.FpModelStatusReasonPassesInWindow, 16, 4, 3},
+			{"N=3 under a method without the interval rule", false, "3", []int64{14, 8, 2}, 0, "too_few_passes", 0, 1, 1},
+			{"N=1", true, "1", []int64{6, 4, 2}, 0, model.FpModelStatusReasonPassesInWindow, 0, 3, 3},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				f := newAuditStartFixtureWith(t, func(def *MethodDefinition) {
+					if !c.interval {
+						audit := *def.Suite.Audit
+						audit.Interval = nil
+						def.Suite.Audit = &audit
+					}
+				})
+				f.openLog(t)
+				setFingerprintOptions(t, map[string]string{"audit_interval_days": c.n, "filler_source": "none"})
+				now := f.log.now.Add(20 * day)
+				require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"verified_at": now - 3600}))
+				finish := func(daysAgo int64, result string) {
+					at := now - daysAgo*day
+					require.NoError(t, model.CreateFpRun(&model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a",
+						AuditTargetId: f.target.Id, MethodVersion: f.version, BaselineId: f.baseline.Id, Status: model.FpRunStatusSucceeded,
+						Result: result, PAudit: 0.5, ValidLayers: 2, BatchIds: "[]", NetworkPolicy: model.FpNetworkPolicyPublic,
+						ScheduledAt: at - 600, StartedAt: at - 600, FinishedAt: at, SettledAt: at, MonitoredAt: at, LogIndex: model.FpLogIndexNone}))
+				}
+				for _, ago := range c.ago {
+					finish(ago, judge.ResultPass)
+				}
+				if c.inconclusive > 0 {
+					finish(c.inconclusive, judge.ResultInconclusive)
+				}
+				require.NoError(t, RefreshModelState(ctx, "model-a", now))
+				st := modelStatusOf(t, "model-a")
+				assert.Equal(t, [3]any{c.reason, c.runs, c.passes}, [3]any{st.Reason, st.Runs7d, st.Pass7d}, "the counts are of the window")
+				bodies, indexes := stateChangeEntries(t, "model-a")
+				require.NotEmpty(t, bodies)
+				assert.Equal(t, c.window, bodies[len(bodies)-1].WindowDays)
+				entry, err := model.GetFpLogEntry(indexes[len(indexes)-1])
+				require.NoError(t, err)
+				assert.Equal(t, c.window != 0, strings.Contains(string(entry.CanonicalJSON), `"window_days"`),
+					"a daily model's entry has no window_days")
+			})
+		}
 	})
 
 	t.Run("maintenance replay and sweep", func(t *testing.T) {
@@ -17139,6 +18498,40 @@ func TestChannelDiagnosis(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, n)
 	})
+
+	// A model audited every N days gets its daily diagnosis once per
+	// window, on the window's own keyed day (label diag).
+	t.Run("daily diagnosis every N days", func(t *testing.T) {
+		ct := newChannelDiagTest(t, ChannelCandidate{ID: 51}, ChannelCandidate{ID: 52}, ChannelCandidate{ID: 53},
+			ChannelCandidate{ID: 54}, ChannelCandidate{ID: 55})
+		require.NoError(t, model.UpdateFpRun(ct.trigger.Id, map[string]any{"result": judge.ResultPass}))
+		setFingerprintOptions(t, map[string]string{"audit_interval_days": "3", "filler_source": "none"})
+		key, err := DataSubkey(auditIntervalKeyLabel)
+		require.NoError(t, err)
+		first := BudgetDayStart(ct.log.now.Load())
+		const days = 13
+		for d := range int64(days) {
+			_, err := DailyChannelDiagnosis(ctx, first+d*86400+3600)
+			require.NoError(t, err)
+		}
+		runs := channelRuns(t)
+		windows := 0
+		for d := range int64(days) {
+			w := auditWindowOf(key, ct.target.Id, 3, first+d*86400, windowLabelDiagnosis)
+			if w.Day != 0 || w.End() > first+days*86400 {
+				continue
+			}
+			var created []int64
+			for _, r := range runs {
+				if r.CreatedAt >= w.Start && r.CreatedAt < w.End() {
+					created = append(created, r.CreatedAt)
+				}
+			}
+			assert.Equal(t, []int64{w.Start + int64(w.Keyed)*86400 + 3600}, created, "window %d", w.Index)
+			windows++
+		}
+		assert.GreaterOrEqual(t, windows, 3)
+	})
 }
 
 // fakeDriftReference is a baseline's reference as a drift check sees it:
@@ -17150,10 +18543,16 @@ type fakeDriftReference struct {
 	l1Changed bool
 	fail      bool
 	counts    atomic.Int64
+	// cost is the router cost each answer reports, when positive.
+	cost float64
 }
 
 func (r *fakeDriftReference) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
-	return r.site.Do(ctx, req)
+	resp, err := r.site.Do(ctx, req)
+	if r.cost > 0 && err == nil {
+		resp.CostUSD = &r.cost
+	}
+	return resp, err
 }
 
 func (r *fakeDriftReference) CountInputTokens(_ context.Context, req ProbeRequest) (int, error) {
@@ -17255,14 +18654,17 @@ func TestDriftCheck(t *testing.T) {
 		// noticeDropped: the baseline_stale notice of the finalize reaches
 		// no root user.
 		noticeDropped bool
+		// reportedCost: the router cost each answer of the reference
+		// reports, above its list-price figure.
+		reportedCost float64
 	}{
-		{"honest reference", false, false, judge.ResultPass, DriftDecisionFresh, "valid_layers", []string{}, false},
-		{"L1 recount changed", false, true, judge.ResultReject, DriftDecisionStale, "hard_evidence", []string{driftHardL1Changed}, true},
-		{"drifted reference", true, false, judge.ResultReject, DriftDecisionStale, "p_audit_below_alpha", []string{}, false},
+		{"honest reference", false, false, judge.ResultPass, DriftDecisionFresh, "valid_layers", []string{}, false, 0.001},
+		{"L1 recount changed", false, true, judge.ResultReject, DriftDecisionStale, "hard_evidence", []string{driftHardL1Changed}, true, 0},
+		{"drifted reference", true, false, judge.ResultReject, DriftDecisionStale, "p_audit_below_alpha", []string{}, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dt := newDriftTest(t)
-			dt.ref.site.substitute, dt.ref.l1Changed = tc.substitute, tc.l1Changed
+			dt.ref.site.substitute, dt.ref.l1Changed, dt.ref.cost = tc.substitute, tc.l1Changed, tc.reportedCost
 			dt.dropNotices.Store(tc.noticeDropped)
 			id, created, err := EnqueueDriftCheck(dt.baseline.Id)
 			require.NoError(t, err)
@@ -17279,13 +18681,21 @@ func TestDriftCheck(t *testing.T) {
 			assert.Equal(t, [7]any{model.FpRunStatusSucceeded, tc.result, tc.reason, model.FpPathReference, model.FpBudgetLineDrift, dt.reference.Id,
 				model.FpTriggerManual}, [7]any{run.Status, run.Result, run.DecisionReason, run.Path, run.BudgetLine, run.ReferenceId, run.TriggerKind})
 			rows := requireSettled(t, run)
-			l1Rows := 0
+			l1Rows, attempts := 0, 0
 			for _, r := range rows {
 				assert.Equal(t, model.FpSlotRoleReference, r.SlotRole, "row %d", r.Seq)
 				if r.Layer == LayerL1 {
 					l1Rows++
 					assert.Zero(t, r.CostUsd, "the L1 recount is counted free")
+					continue
 				}
+				attempts += r.Attempts
+				if tc.reportedCost > 0 {
+					assert.InDelta(t, float64(r.Attempts)*tc.reportedCost, r.CostUsd, 1e-12, "row %d is booked at the router's reported cost", r.Seq)
+				}
+			}
+			if tc.reportedCost > 0 {
+				assert.InDelta(t, float64(attempts)*tc.reportedCost, run.RefCostUsd, 1e-9, "the drift spend is the rows'")
 			}
 			assert.Equal(t, int64(l1Rows), dt.ref.counts.Load())
 			assert.Equal(t, len(probe.L1Strings), l1Rows, "every string of the baseline's vector once")
@@ -17447,13 +18857,14 @@ func TestDriftCheck(t *testing.T) {
 			assert.Equal(t, model.FpBudgetLineDrift, drift.BudgetLine)
 			// Root is told how far it took the reference pool past its cap.
 			day := BudgetDayName(drift.BudgetDay)
-			var over struct {
-				Pool, Day string
-				Tokens    int64
-			}
+			var over struct{ Pool, Day, Over string }
 			require.NoError(t, common.UnmarshalJsonStr(noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolReference+":"+day), &over))
 			assert.Equal(t, [2]string{model.FpBudgetPoolReference, day}, [2]string{over.Pool, over.Day})
-			assert.GreaterOrEqual(t, over.Tokens, drift.RefReservedTokens-1, "at least its reservation past the cap of 1")
+			overText, ok := strings.CutSuffix(over.Over, " tokens")
+			require.True(t, ok, over.Over)
+			overTokens, err := strconv.ParseInt(overText, 10, 64)
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, overTokens, drift.RefReservedTokens-1, "at least its reservation past the cap of 1")
 			assert.Empty(t, noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day))
 			setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
 			days, err := model.ListFpBudgetDays(drift.BudgetDay, drift.BudgetDay)
@@ -19270,7 +20681,8 @@ func createGoldenLabRun(t *testing.T, version string, baselineID int64, batchID 
 		run.Status, run.DecisionReason = model.FpRunStatusFailed, r.stop
 	}
 	record := AuditRecord{Version: AuditRecordVersionV1, Seed: run.Seed, PlanHash: run.PlanHash, WindowStart: run.ScheduledAt, WindowEnd: run.WindowEnd,
-		KBF: &AuditKBF{BatchID: batchID, Result: kbf}, Decision: judge.Decision{Result: r.result, HardEvidence: r.hard}}
+		Requests: AuditRequestStats{FillersSent: new(0)},
+		KBF:      &AuditKBF{BatchID: batchID, Result: kbf}, Decision: judge.Decision{Result: r.result, HardEvidence: r.hard}}
 	run.LayerResults = model.LongText(testJSON(t, record))
 	require.NoError(t, model.CreateFpRun(run))
 	if r.probes == 0 {
@@ -19660,6 +21072,8 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	at(8*hour + day + 240)
 	evalMethod, err := ActivateMethod(evalDef, logTestNow+8*hour+day+240)
 	require.NoError(t, err)
+	at(8*hour + day + 250)
+	manifest := testEvalManifest(t, evalMethod.Version)
 	for _, r := range []goldenLabRun{
 		{scenario: "honest", start: 300, result: judge.ResultPass, p: new(0.42), probes: 2},
 		{scenario: "honest", start: 360, result: judge.ResultPass, p: new(0.03), flags: `[{"name":"l1_mismatch","value":null}]`, probes: 2},
@@ -19672,18 +21086,21 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		r.start += logTestNow + 8*hour + day
 		createGoldenLabRun(t, evalMethod.Version, baseline.Id, k2.BatchId, r)
 	}
-	sign(8*hour+day+1200, 20)
+	sign(8*hour+day+1200, 21)
 	at(8*hour + day + 1260)
-	sameOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalMethod.Version, CheckpointSize: 20, CreatedAt: f.now.Load()})
+	sameOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalMethod.Version, CheckpointSize: 21, CreatedAt: f.now.Load(),
+		Manifest: manifest})
 	require.NoError(t, err)
 	var sameOriginBundle EvalBundle
 	require.NoError(t, common.Unmarshal(sameOrigin, &sameOriginBundle))
-	counts := map[string][3]int{}
+	// Counting rule v2: honest/kbf counts the runs with a valid KBF layer,
+	// honest/l1 none (the runs have no L1 layer).
+	counts := map[string][4]int{}
 	for _, s := range sameOriginBundle.Scenarios {
-		counts[s.Key] = [3]int{s.N, s.Detections, len(s.AbortedRunIDs)}
+		counts[s.Key] = [4]int{s.N, s.Detections, len(s.AbortedRunIDs), len(s.NotApplicableRunIDs)}
 	}
-	assert.Equal(t, map[string][3]int{"honest": {3, 0, 1}, "honest/kbf": {3, 1, 1}, "honest/l1": {3, 1, 1}, "probe_aware": {0, 0, 0},
-		"substitute_downgrade": {1, 1, 0}}, counts)
+	assert.Equal(t, map[string][4]int{"honest": {3, 0, 1, 0}, "honest/kbf": {2, 1, 1, 1}, "honest/l1": {0, 0, 1, 3}, "probe_aware": {0, 0, 0, 0},
+		"substitute_downgrade": {1, 1, 0, 0}}, counts)
 	assert.Len(t, sameOriginBundle.UnsentRunIDs, 1)
 	imported, err := ImportEvalBundle(ctx, sameOrigin)
 	require.NoError(t, err)
@@ -19715,7 +21132,9 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	_, err = InitLog(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, lifecycle(8*hour+day+1380).Committed)
-	sign(8*hour+day+1440, 4)
+	at(8*hour + day + 1420)
+	labManifest := testEvalManifest(t, labMethod.Version)
+	sign(8*hour+day+1440, 5)
 	for _, r := range []goldenLabRun{
 		{scenario: "honest", start: 1500, result: judge.ResultPass, p: new(0.5), probes: 2},
 		{scenario: "substitute_downgrade", start: 1560, result: judge.ResultReject, p: new(0.001), probes: 2},
@@ -19723,7 +21142,8 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		r.start += logTestNow + 8*hour + day
 		createGoldenLabRun(t, labMethod.Version, labBaseline.Id, labBatch.BatchId, r)
 	}
-	crossOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: labMethod.Version, CreatedAt: logTestNow + 8*hour + day + 1800})
+	crossOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: labMethod.Version, CreatedAt: logTestNow + 8*hour + day + 1800,
+		Manifest: labManifest})
 	require.NoError(t, err)
 	model.DB = golden
 	t.Setenv(EnvLogSigningKey, key2.skey)
@@ -19733,7 +21153,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, imported.Created)
 	require.Len(t, imported.Entries, len(criteria))
-	sign(8*hour+day+1920, 30)
+	sign(8*hour+day+1920, 31)
 
 	// What the public endpoints serve.
 	stored := requireLogConsistent(t)
@@ -19745,7 +21165,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		sizes = append(sizes, c.TreeSize)
 		checkpointLines = append(checkpointLines, c)
 	}
-	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19, 20, 30}, sizes)
+	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19, 21, 31}, sizes)
 	page, err := ListLogEntries(LogEntriesQuery{})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, len(stored))
@@ -19757,7 +21177,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		subjects[i], types[i] = stored[i].Subject, e.Type
 	}
 	assert.Equal(t, []string{"keys", "method", "baseline", "eval", "eval", "batch_commit", "batch_commit", "anchor", "audit", "audit", "audit",
-		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor", "method",
+		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor", "method", "annotation",
 		"eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval"}, types)
 	for i, size := range sizes {
 		for index := range size {
@@ -19873,6 +21293,21 @@ func fpTestActiveGroup(group string) *string {
 	return &hash
 }
 
+// testEvalManifest registers a synthetic scenario manifest on the method
+// entry of version, as the lab does before its first run, and returns its
+// text.
+func testEvalManifest(t *testing.T, version string) string {
+	t.Helper()
+	const text = `{"planned_runs":55,"scenarios":{"honest":{"stand_in":"none"}},"schema":"fp-eval-manifest/v1"}`
+	method, err := model.GetFpMethodVersion(version)
+	require.NoError(t, err)
+	require.NotNil(t, method)
+	sum := sha256.Sum256([]byte(text))
+	_, err = AppendAnnotation(context.Background(), method.LogIndex, "eval_manifest sha256:"+hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	return text
+}
+
 // TestEvalHarness checks the spec §13.1 evaluation harness (dr §26, §21
 // item 17). SummarizeEvalScenario: the runs of the key's tag only (a label
 // is part of the tag), an aborted run listed and not counted, each
@@ -19919,22 +21354,25 @@ func TestEvalHarness(t *testing.T) {
 		{Scenario: "honest", Audit: aborted},
 	}
 	honestIDs := []int64{1, 3, 5}
+	// Counting rule v2: a key whose aspect names a layer counts only the
+	// runs with that layer valid and lists the others as not applicable.
 	for _, row := range []struct {
 		key, criterion string
 		detections     int
 		runIDs         []int64
 		pValues        []float64
+		notApplicable  []int64
 	}{
-		{"honest", "result:REJECT", 1, honestIDs, []float64{0.001, 0.4}},
-		{"honest/pass", "result:PASS|result:INCONCLUSIVE", 2, honestIDs, []float64{0.001, 0.4}},
-		{"honest/l1", "hard:l1_mismatch", 1, honestIDs, []float64{0.001, 0.4}},
-		{"honest/usage", "flag:usage_missing|flag:hidden_prompt", 2, honestIDs, []float64{0.001, 0.4}},
-		{"honest/kbf", "layer_p<=kbf:0.2", 2, honestIDs, []float64{0.001, 0.4}},
-		{"honest/lineup", "layer_p<=lineup:0.05", 1, honestIDs, []float64{0.001, 0.4}},
-		{"honest/fc", "layer_p<=fc:0.5", 0, honestIDs, []float64{0.001, 0.4}},
-		{"honest-b", "result:REJECT", 1, []int64{6}, []float64{0.002}},
-		{"substitute_downgrade-flash", "result:REJECT", 1, []int64{4}, []float64{0.0001}},
-		{"substitute_downgrade", "result:REJECT", 0, []int64{}, []float64{}},
+		{"honest", "result:REJECT", 1, honestIDs, []float64{0.001, 0.4}, []int64{}},
+		{"honest/pass", "result:PASS|result:INCONCLUSIVE", 2, honestIDs, []float64{0.001, 0.4}, []int64{}},
+		{"honest/l1", "hard:l1_mismatch", 0, []int64{}, []float64{}, honestIDs},
+		{"honest/usage", "flag:usage_missing|flag:hidden_prompt", 2, honestIDs, []float64{0.001, 0.4}, []int64{}},
+		{"honest/kbf", "layer_p<=kbf:0.2", 2, []int64{1, 3}, []float64{0.001, 0.4}, []int64{5}},
+		{"honest/lineup", "layer_p<=lineup:0.05", 1, []int64{3}, []float64{0.4}, []int64{1, 5}},
+		{"honest/fc", "layer_p<=fc:0.5", 0, []int64{3}, []float64{0.4}, []int64{1, 5}},
+		{"honest-b", "result:REJECT", 1, []int64{6}, []float64{0.002}, []int64{}},
+		{"substitute_downgrade-flash", "result:REJECT", 1, []int64{4}, []float64{0.0001}, []int64{}},
+		{"substitute_downgrade", "result:REJECT", 0, []int64{}, []float64{}, []int64{}},
 	} {
 		got, err := SummarizeEvalScenario(row.key, row.criterion, runs)
 		require.NoError(t, err, row.key)
@@ -19944,12 +21382,38 @@ func TestEvalHarness(t *testing.T) {
 		}
 		lo, hi := stats.ClopperPearson(row.detections, len(row.runIDs), 0.95)
 		assert.Equal(t, EvalBundleScenario{Key: row.key, Criterion: row.criterion, N: len(row.runIDs), Detections: row.detections,
-			CILo: lo, CIHi: hi, PValues: row.pValues, RunIDs: row.runIDs, AbortedRunIDs: aborted}, got, row.key)
+			CILo: lo, CIHi: hi, PValues: row.pValues, RunIDs: row.runIDs, AbortedRunIDs: aborted, NotApplicableRunIDs: row.notApplicable}, got, row.key)
+	}
+	// The layer keys of the method: valid L0 means verified, failed or
+	// mismatch, and LINEUP at p 0.009 is a detection, at 0.011 none.
+	l0 := func(id int64, valid bool, flags ...string) EvalBundleRun {
+		a := audit(id, judge.ResultPass, p(0.5), AuditLayer{Layer: LayerL0, Role: AuditModeFlagOnly, Valid: valid})
+		for _, f := range flags {
+			a.PurityFlags = append(a.PurityFlags, PurityFlag{Flag: f})
+		}
+		return EvalBundleRun{Scenario: "honest", Audit: a}
+	}
+	abortedL0 := l0(16, true)
+	abortedL0.Audit.AbortReason = AuditStopAccountUnauthorized
+	l0Runs := []EvalBundleRun{l0(10, true), l0(11, true), l0(12, true),
+		{Scenario: "honest", Audit: audit(13, judge.ResultPass, p(0.5))}, {Scenario: "honest", Audit: audit(14, judge.ResultPass, p(0.5))}, abortedL0}
+	got, err := SummarizeEvalScenario("honest/l0", DefaultAuditSuite().Evaluation["honest/l0"], l0Runs)
+	require.NoError(t, err)
+	assert.Equal(t, [5]any{3, 0, []int64{10, 11, 12}, []int64{13, 14}, []int64{16}},
+		[5]any{got.N, got.Detections, got.RunIDs, got.NotApplicableRunIDs, got.AbortedRunIDs})
+	for _, c := range []struct {
+		p    float64
+		want int
+	}{{0.009, 1}, {0.011, 0}} {
+		run := EvalBundleRun{Scenario: "honest", Audit: audit(20, judge.ResultPass, p(0.5), layer(LayerLineup, p(c.p)))}
+		got, err := SummarizeEvalScenario("honest/lineup", DefaultAuditSuite().Evaluation["honest/lineup"], []EvalBundleRun{run})
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{1, c.want}, [2]int{got.N, got.Detections}, "LINEUP p %v", c.p)
 	}
 	empty, err := SummarizeEvalScenario("probe_aware", "result:REJECT", nil)
 	require.NoError(t, err)
 	assert.Equal(t, EvalBundleScenario{Key: "probe_aware", Criterion: "result:REJECT", CILo: 0, CIHi: 1,
-		PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{}}, empty, "N 0 gives (0, 1) and empty lists")
+		PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{}, NotApplicableRunIDs: []int64{}}, empty, "N 0 gives (0, 1) and empty lists")
 	var message *common.Message
 	for _, key := range []string{"sentinel", "honest/", "Honest"} {
 		_, err := SummarizeEvalScenario(key, "result:REJECT", runs)
@@ -19965,8 +21429,9 @@ func TestEvalHarness(t *testing.T) {
 	assert.False(t, EvalCriterion{Events: []EvalEvent{{Kind: EvalEventLayerP, Name: LayerL1, MaxP: 1}}}.Match(l1))
 	assert.True(t, EvalCriterion{Events: []EvalEvent{{Kind: EvalEventLayerP, Name: LayerKBF, MaxP: 0.2}}}.Match(pass))
 
-	longTag := "probe_aware-" + strings.Repeat("v", 36)
+	longTag := "honest-" + strings.Repeat("v", 41)
 	evaluation := map[string]string{
+		"fake_usage":           "flag:usage_inconsistent|flag:usage_missing|flag:hidden_prompt",
 		"honest":               "result:REJECT",
 		"honest/lineup":        "layer_p<=lineup:1",
 		"probe_aware":          "result:REJECT",
@@ -20017,7 +21482,6 @@ func TestEvalHarness(t *testing.T) {
 			map[string]any{"field": "window_seconds", "min": int64(600), "max": int64(86400)}},
 		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = strings.Repeat("g", 65) }), 1, 0, rt.target.Id, invalidKey, nil},
 		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = "eval\nhonest" }), 1, 0, rt.target.Id, invalidKey, nil},
-		{withOpts(func(o *AuditRunOptions) { o.Fillers = 1 }), 1, 0, rt.target.Id, rangeKey, map[string]any{"field": "fillers", "min": int64(0), "max": int64(0)}},
 		{AuditRunOptions{Scenario: "honest/lineup"}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": "honest/lineup"}},
 		{AuditRunOptions{Scenario: "sentinel"}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": "sentinel"}},
 		{AuditRunOptions{}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": ""}},
@@ -20048,6 +21512,7 @@ func TestEvalHarness(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditGateLogNotReady}, out)
 	rt.openLog(t)
+	manifest := testEvalManifest(t, rt.version)
 
 	// Honest runs through the scenario group's account, without a use.
 	scenarioGroup := "eval_honest"
@@ -20104,11 +21569,11 @@ func TestEvalHarness(t *testing.T) {
 
 	_, err = SignCheckpoint(ctx)
 	require.NoError(t, err)
-	body, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: rt.version})
+	body, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: rt.version, Manifest: manifest})
 	require.NoError(t, err)
 	var bundle EvalBundle
 	require.NoError(t, common.Unmarshal(body, &bundle))
-	assert.Equal(t, [4]any{EvalBundleSchemaV1, EvalEnvironmentLab, logTestOrigin, rt.log.key.vkey},
+	assert.Equal(t, [4]any{EvalBundleSchemaV2, EvalEnvironmentLab, logTestOrigin, rt.log.key.vkey},
 		[4]any{bundle.Schema, bundle.Environment, bundle.Source.Origin, bundle.Source.VKey})
 	assert.Equal(t, unsent, bundle.UnsentRunIDs)
 	var runIDs, tags []any
@@ -20138,6 +21603,7 @@ func TestEvalHarness(t *testing.T) {
 		"honest":               {2, 0, honest, []int64{stopped[0]}},
 		"honest/lineup":        {2, 2, honest, []int64{stopped[0]}},
 		"substitute_downgrade": {1, 1, substitute, []int64{}},
+		"fake_usage":           {0, 0, []int64{}, []int64{}},
 		"probe_aware":          {0, 0, []int64{}, []int64{}},
 		longTag:                {0, 0, []int64{}, []int64{}},
 	} {
@@ -20150,7 +21616,7 @@ func TestEvalHarness(t *testing.T) {
 	// method version is refused (eval_key_missing), and so is an evaluation
 	// run on an instance without a lab origin (not_lab); neither counts a
 	// use although both would.
-	keyLost, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "probe_aware", CountBatchUse: true}, 1, 0)
+	keyLost, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "substitute_downgrade", CountBatchUse: true}, 1, 0)
 	require.NoError(t, err)
 	notLab, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "honest", CountBatchUse: true}, 1, 0)
 	require.NoError(t, err)
@@ -20160,7 +21626,7 @@ func TestEvalHarness(t *testing.T) {
 	require.NoError(t, err)
 	narrowedAudit := *narrowed.Suite.Audit
 	narrowedAudit.Evaluation = maps.Clone(evaluation)
-	delete(narrowedAudit.Evaluation, "probe_aware")
+	delete(narrowedAudit.Evaluation, "substitute_downgrade")
 	narrowed.Suite.Audit = &narrowedAudit
 	_, err = ActivateMethod(narrowed, rt.log.now.Load())
 	require.NoError(t, err)
@@ -20184,6 +21650,76 @@ func TestEvalHarness(t *testing.T) {
 		assert.Equal(t, [2]string{model.FpRunStatusCancelled, c.reason}, [2]string{run.Status, run.DecisionReason})
 	}
 	assert.Equal(t, uses, batchUses(t), "a refused evaluation run counts no use")
+
+	// Fillers in evaluation runs: only probe_aware sends them, at the
+	// default ratio, and only when the corpora cover every run; fake_usage
+	// needs the baseline's token framing.
+	useCorpusFillers(t)
+	def, err := activeAuditMethod(model.DB)
+	require.NoError(t, err)
+	_, data, err := SelectAuditBaseline("model-a")
+	require.NoError(t, err)
+	perRun := FillerCount(0.25, nominalProbeCounts(def, data).total())
+	require.Positive(t, perRun)
+	const corpusID = "filler-00000000000e"
+	fillerTestCorpus(t, corpusID, 10*perRun)
+	cases := []struct {
+		scenario string
+		count    int
+		ratio    string
+		key      string
+		params   map[string]any
+	}{
+		{"probe_aware", 11, "0.25", "The filler corpus cannot cover {{count}} evaluation runs", map[string]any{"count": 11}},
+		{"probe_aware", 1, "0.3", "Evaluation scenario probe_aware needs filler_ratio {{ratio}}", map[string]any{"ratio": 0.25}},
+		{"fake_usage", 1, "0.25", "Evaluation scenario fake_usage needs a baseline with token framing", nil},
+	}
+	for _, c := range cases {
+		setFingerprintOptions(t, map[string]string{"filler_ratio": c.ratio})
+		_, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: c.scenario}, c.count, 0)
+		require.ErrorAs(t, err, &message, c.scenario)
+		assert.Equal(t, [2]any{c.key, c.params}, [2]any{message.Key, message.Params}, "%+v", c)
+	}
+	setFingerprintOptions(t, map[string]string{"filler_ratio": "0.25"})
+	aware, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "probe_aware"}, 10, 0)
+	require.NoError(t, err)
+	assert.Len(t, aware, 10, "the corpus covers ten runs")
+	// An honest run sends no filler although items are left.
+	plain, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "honest", AuditGroup: scenarioGroup}, 1, 0)
+	require.NoError(t, err)
+	out, err = StartAuditRun(ctx, plain[0], rt.run(t, plain[0]).ScheduledAt)
+	require.NoError(t, err)
+	require.True(t, out.Started)
+	planned, err := model.ListFpRunRequests(plain[0])
+	require.NoError(t, err)
+	assert.False(t, slices.ContainsFunc(planned, func(r model.FpRunRequest) bool { return r.SlotRole == model.FpSlotRoleFiller }))
+	assert.Zero(t, rt.record(t, rt.run(t, plain[0])).Requests.Fillers)
+	// A probe_aware run whose items ran out meanwhile is refused before it
+	// sends anything, and the cursor stays.
+	require.NoError(t, model.DB.Model(&model.FpFillerCorpus{}).Where("corpus_id = ?", corpusID).Update("next_index", 10*perRun-1).Error)
+	out, err = StartAuditRun(ctx, aware[0], rt.run(t, aware[0]).ScheduledAt)
+	require.NoError(t, err)
+	assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditGateFillersUnavailable}, out)
+	corpus, err := model.GetFpFillerCorpus(corpusID)
+	require.NoError(t, err)
+	assert.Equal(t, 10*perRun-1, corpus.NextIndex, "the refused start took no item")
+	// With the items there, a probe_aware run takes its full count.
+	require.NoError(t, model.DB.Model(&model.FpFillerCorpus{}).Where("corpus_id = ?", corpusID).Update("next_index", 0).Error)
+	out, err = StartAuditRun(ctx, aware[1], rt.run(t, aware[1]).ScheduledAt)
+	require.NoError(t, err)
+	require.True(t, out.Started, "%+v", out)
+	planned, err = model.ListFpRunRequests(aware[1])
+	require.NoError(t, err)
+	fillers, probes := 0, 0
+	for _, r := range planned {
+		switch {
+		case r.SlotRole == model.FpSlotRoleFiller:
+			fillers++
+		case !r.Conditional:
+			probes++
+		}
+	}
+	assert.Equal(t, FillerCount(0.25, probes), fillers, "round(0.25 × the run's %d probe requests)", probes)
 }
 
 // TestEvalBundleImport checks the lab evidence bundle (dt §3.10.3-§3.10.4,
@@ -20237,7 +21773,8 @@ func TestEvalBundleImport(t *testing.T) {
 		return message.Key
 	}
 	_, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: rt.version})
-	assert.Equal(t, "Method version {{version}} registers no evaluation criteria", messageKey(err))
+	assert.Equal(t, "No finished evaluation runs for model {{model}} under method version {{version}}", messageKey(err),
+		"the default method registers its evaluation criteria")
 	plain, err := model.GetFpMethodVersion(rt.version)
 	require.NoError(t, err)
 	sourceDef, err := LoadMethodDefinition(plain)
@@ -20253,10 +21790,12 @@ func TestEvalBundleImport(t *testing.T) {
 	rt.log.now.Add(600)
 	evalVersion, err := ActivateMethod(sourceDef, rt.log.now.Load())
 	require.NoError(t, err)
+	rt.log.now.Add(60)
+	manifest := testEvalManifest(t, evalVersion.Version)
 	lab := *configuredDeps.Load()
 	lab.E2ELabOrigin = "http://lab.example.test:3000"
 	Configure(lab)
-	spec := EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version}
+	spec := EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, Manifest: manifest}
 	_, err = BuildEvalBundle(ctx, spec)
 	assert.Equal(t, "No finished evaluation runs for model {{model}} under method version {{version}}", messageKey(err))
 
@@ -20278,6 +21817,10 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, err)
 	rt.runToEnd(t, model.FpRunKindE2E, substitute[0])
 	require.Equal(t, [2]string{judge.ResultPass, judge.ResultReject}, [2]string{rt.run(t, honest[0]).Result, rt.run(t, substitute[0]).Result})
+	for _, text := range []string{`{"schema":"fp-eval-manifest/v1"}`, "", `{ "schema":"fp-eval-manifest/v1"}`} {
+		_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, Manifest: text})
+		assert.Equal(t, "The evaluation bundle's manifest is not registered before its runs", messageKey(err), "manifest %q", text)
+	}
 
 	// A LINEUP batch reviewed and committed after the runs started.
 	row, _, err := BuildBatch("model-a", rt.version, lineupTestSessions(6))
@@ -20296,12 +21839,12 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, err)
 	checkpoint, err := model.GetLatestFpCheckpoint()
 	require.NoError(t, err)
-	_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize + 7})
+	_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize + 7, Manifest: manifest})
 	assert.Equal(t, "Checkpoint {{size}} was not found", messageKey(err))
 	spec.CreatedAt = rt.log.now.Load()
 	body, err := BuildEvalBundle(ctx, spec)
 	require.NoError(t, err)
-	again, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize, CreatedAt: spec.CreatedAt})
+	again, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize, CreatedAt: spec.CreatedAt, Manifest: manifest})
 	require.NoError(t, err)
 	assert.Equal(t, body, again, "two exports of one spec are byte-identical")
 	decode := func(data []byte) EvalBundle {
@@ -20385,8 +21928,25 @@ func TestEvalBundleImport(t *testing.T) {
 		return EvalBundleEntry{Index: index, CanonicalJSON: string(entry.CanonicalJSON), Proof: hashes}
 	}
 	refusedImport(bytes.Repeat([]byte(" "), EvalBundleMaxBytes+1), "The evaluation bundle is too large")
-	form := "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1"
+	form := "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v2"
 	refusedImport(bytes.Replace(body, []byte(`{"`), []byte(`{ "`), 1), form)
+	refusedImport(mutate(func(b *EvalBundle) { b.Schema = "fp-eval-bundle/v1" }), form)
+	manifestKey := "The evaluation bundle's manifest is not registered before its runs"
+	refusedImport(mutate(func(b *EvalBundle) { b.Manifest = `{"planned_runs":56,"schema":"fp-eval-manifest/v1"}` }), manifestKey)
+	refusedImport(mutate(func(b *EvalBundle) { b.Manifest = `{"schema":"fp-eval-manifest/v0"}` }), manifestKey)
+	var annotationTime int64
+	for _, e := range bundle.Source.Entries {
+		var envelope struct {
+			Type LogEntryType `json:"type"`
+			Time int64        `json:"time"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(e.CanonicalJSON, &envelope))
+		if envelope.Type == LogEntryAnnotation {
+			annotationTime = envelope.Time
+		}
+	}
+	require.Greater(t, annotationTime, methodEnvelope.Time, "the bundle embeds the manifest annotation")
+	refusedImport(mutate(func(b *EvalBundle) { b.Runs[0].Audit.StartedAt = annotationTime - 1 }), manifestKey)
 	var members map[string]any
 	require.NoError(t, common.Unmarshal(body, &members))
 	members["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)["operator_note"] = "unknown"
@@ -20406,6 +21966,30 @@ func TestEvalBundleImport(t *testing.T) {
 	runRules := "Evaluation run {{id}} breaks the import rules"
 	message = refusedImport(mutate(func(b *EvalBundle) { b.Runs[0].Audit.StartedAt = methodEnvelope.Time - 1 }), runRules)
 	assert.Equal(t, honest[0], message.Params["id"], "the criterion must be public before the run")
+	for name, fillers := range map[string]*int{"no filler count": nil, "fillers outside probe_aware": new(3)} {
+		message = refusedImport(mutate(func(b *EvalBundle) { b.Runs[0].Audit.Fillers = fillers }), runRules)
+		assert.Equal(t, honest[0], message.Params["id"], name)
+	}
+	// The filler rule of the runs: more than none exactly for probe_aware.
+	src, err := checkEvalBundleSource(bundle.Source)
+	require.NoError(t, err)
+	sourceMethod, evaluation, err := checkEvalBundleCriteria(bundle, src)
+	require.NoError(t, err)
+	evaluation = maps.Clone(evaluation)
+	evaluation["probe_aware"] = "result:REJECT"
+	for _, c := range []struct {
+		fillers int
+		ok      bool
+	}{{0, false}, {76, true}} {
+		b := decode(body)
+		b.Runs[0].Scenario, b.Runs[0].Audit.Fillers = "probe_aware", new(c.fillers)
+		_, err := checkEvalBundleRuns(b, src, sourceMethod, evaluation, rt.log.now.Load())
+		if c.ok {
+			assert.NoError(t, err, "probe_aware with %d fillers", c.fillers)
+		} else {
+			assert.Equal(t, runRules, messageKey(err), "probe_aware with %d fillers", c.fillers)
+		}
+	}
 	message = refusedImport(mutate(func(b *EvalBundle) {
 		for i, ref := range b.Runs[0].Audit.Batches {
 			if ref.Layer == LayerLineup {
@@ -20451,7 +22035,8 @@ func TestEvalBundleImport(t *testing.T) {
 			assert.Equal(t, [3]string{string(LogEntryEval), "bundle:" + sha, "model-a"}, [3]string{entry.Type, entry.Subject, entry.ModelKey})
 			assert.Equal(t, EvalBody{EvalID: e.EvalID, Model: "model-a", MethodVersion: version, MethodLogIndex: methodIndex, BaselineLogIndex: baselineLogIndex,
 				Source: EvalSourceE2EEvaluation, Environment: EvalEnvironmentLab, Scenario: s.Key, Criterion: s.Criterion, N: s.N, Detections: s.Detections,
-				CILo: s.CILo, CIHi: s.CIHi, PValues: s.PValues, DataSHA256: sha, Bundle: ref}, logEntryBody[EvalBody](t, *entry))
+				CILo: s.CILo, CIHi: s.CIHi, PValues: s.PValues, NotApplicable: len(s.NotApplicableRunIDs), DataSHA256: sha, Bundle: ref},
+				logEntryBody[EvalBody](t, *entry))
 			stored, err := model.GetFpEvalResult(e.EvalID)
 			require.NoError(t, err)
 			require.NotNil(t, stored)
@@ -20462,8 +22047,8 @@ func TestEvalBundleImport(t *testing.T) {
 			assert.JSONEq(t, `{"p_audit":`+string(values)+`}`, string(stored.FprValues))
 			refJSON, err := common.Marshal(ref)
 			require.NoError(t, err)
-			assert.JSONEq(t, fmt.Sprintf(`{"source":"e2e_evaluation","environment":"lab","model":"model-a","criterion":%q,"data_sha256":%q,"aborted":0,"bundle":%s}`,
-				s.Criterion, sha, refJSON), stored.Detail)
+			assert.JSONEq(t, fmt.Sprintf(`{"source":"e2e_evaluation","environment":"lab","model":"model-a","criterion":%q,"data_sha256":%q,"aborted":0,"not_applicable":%d,"bundle":%s}`,
+				s.Criterion, sha, len(s.NotApplicableRunIDs), refJSON), stored.Detail)
 		}
 		requireLogConsistent(t)
 	}
@@ -20519,6 +22104,8 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, model.CreateFpBaseline(model.DB, copied))
 	_, err = InitLog(ctx)
 	require.NoError(t, err)
+	_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: second.Version, Manifest: manifest})
+	assert.Equal(t, "Method version {{version}} registers no evaluation criteria", messageKey(err))
 	refusedImport(body, "The evaluated method version is not logged here")
 	target, err := ActivateMethod(sourceDef, now)
 	require.NoError(t, err)

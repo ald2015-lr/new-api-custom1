@@ -390,13 +390,20 @@ func answerCost(ref *model.FpReference, resp ProbeResponse, err error, worst flo
 		resp.Status == 0 && (resp.RequestSent || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
 		usd = worst
 	}
+	return max(usd, reportedCost(resp)), input, output
+}
+
+// reportedCost is the cost the router reported for resp: usage.cost plus,
+// for a request billed to the account's own provider key, the provider's
+// upstream cost; 0 when neither is reported.
+func reportedCost(resp ProbeResponse) float64 {
 	reported := 0.0
 	for _, cost := range []*float64{resp.CostUSD, resp.UpstreamCostUSD} {
 		if cost != nil && *cost >= 0 && !math.IsInf(*cost, 0) {
 			reported += *cost
 		}
 	}
-	return max(usd, reported), input, output
+	return reported
 }
 
 // call sends c until it has an answer, retrying transient failures. A

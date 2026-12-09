@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,17 +37,28 @@ import (
 )
 
 // The budget ledger of the audits (dr §16; spec §11.3). Every call records
-// its tokens and estimated USD; runs reserve their expected cost at start,
+// its tokens and booked USD; runs reserve their expected cost at start,
 // grow the reservation in chunks while they send, and settle the actual
-// spend into their pool's day row at finalize. Which unit is enforced is
-// pending operator decision 4: CurrentBudgetCaps is the single switch and
-// caps tokens only, so USD is recorded but not enforced. The ledger is the
-// feature's own accounting of upstream cost; it never touches user quota.
+// spend into their pool's day row at finalize. The caps are in USD by
+// default (decision 4: budget_unit usd, UTC days), with the token budgets
+// as optional second caps; CurrentBudgetCaps is the single switch. The
+// booked USD of a call is its tokens at the list prices of the run's
+// baseline reference (the worst case when usage is missing); on the
+// reference side and in registration runs the cost the router reported
+// counts when it is higher (ReferenceChargeOf, answerCost), never on the
+// audited side, whose response the audited channel controls. It is neither
+// a provider invoice nor the site's price to the audit account. The ledger
+// is the feature's own accounting of upstream cost; it never touches user
+// quota.
 
 const (
-	// budgetDaySeconds is the length of a budget day (UTC, a proposal that
-	// is part of pending decision 4).
+	// budgetDaySeconds is the length of a budget day (UTC, decided).
 	budgetDaySeconds int64 = 24 * 3600
+	// Daily token caps under budget_unit tokens when the token budget
+	// setting is 0, so that a pool is never uncapped (the defaults before
+	// the USD caps).
+	budgetTokensUnitE2ECap       int64 = 3_000_000
+	budgetTokensUnitReferenceCap int64 = 500_000
 	// budgetExtendShare is the size of a reservation extension, as a share
 	// of the reservation the run was admitted with (dr §16.4).
 	budgetExtendShare = 0.25
@@ -57,6 +69,9 @@ const (
 	// measure: a short probe, and a LINEUP history (several turns).
 	budgetInputFallback       = 128
 	budgetLineupInputFallback = 2048
+	// A filler's input estimate and the mean of its expected output.
+	budgetFillerInputFallback = 300
+	budgetFillerOutputMean    = 400
 )
 
 // Budget sides of a request: the audited side (the e2e or channel path) or
@@ -94,22 +109,48 @@ func scaleAmount(a Amount, f float64) Amount {
 	return Amount{Tokens: int64(math.Ceil(float64(a.Tokens) * f)), USD: a.USD * f}
 }
 
-// BudgetCaps are the daily caps of the e2e and reference pools. A zero unit
-// is not capped.
+// BudgetCaps are the daily caps of the e2e and reference pools, in the
+// budget unit Unit (budget_unit). A zero unit is not capped.
 type BudgetCaps struct {
+	Unit           string
 	E2E, Reference Amount
 }
 
-// CurrentBudgetCaps are the caps in force: the two daily token budgets and
-// no USD cap. PENDING operator decision 4 (the budget unit): the USD cap
-// setting names are reserved and refused until it is decided, so USD is
-// recorded on every call, run and day but not enforced; deciding fills the
-// USD fields here, and nothing else changes.
+// CurrentBudgetCaps are the caps in force (decision 4). Under budget_unit
+// usd: the USD caps daily_e2e_usd_budget and daily_reference_usd_budget,
+// and the token budgets as second caps where they are above 0. Under
+// tokens: the token budgets only, a budget of 0 taking 3,000,000 (e2e) or
+// 500,000 (reference), so a pool is never uncapped. fits, overdraft, the
+// request guard and the reservation extensions enforce every nonzero unit.
 func CurrentBudgetCaps(s *operation_setting.FingerprintSetting) BudgetCaps {
-	return BudgetCaps{
-		E2E:       Amount{Tokens: int64(max(s.DailyE2ETokenBudget, 0))},
-		Reference: Amount{Tokens: int64(max(s.DailyReferenceTokenBudget, 0))},
+	caps := BudgetCaps{
+		Unit:      operation_setting.FingerprintBudgetUnitUSD,
+		E2E:       Amount{Tokens: int64(max(s.DailyE2ETokenBudget, 0)), USD: s.DailyE2EUSDBudget},
+		Reference: Amount{Tokens: int64(max(s.DailyReferenceTokenBudget, 0)), USD: s.DailyReferenceUSDBudget},
 	}
+	if s.BudgetUnit == operation_setting.FingerprintBudgetUnitTokens {
+		caps.Unit = s.BudgetUnit
+		caps.E2E = Amount{Tokens: cmp.Or(caps.E2E.Tokens, budgetTokensUnitE2ECap)}
+		caps.Reference = Amount{Tokens: cmp.Or(caps.Reference.Tokens, budgetTokensUnitReferenceCap)}
+	}
+	return caps
+}
+
+// referenceUnpriced reports whether USD caps are in force and the list
+// price of the run's baseline reference is 0 on a side, which is also how
+// a deleted reference reads (baselineReference): every USD amount booked at
+// that price would be 0, so the caps would not hold. An e2e audit, a
+// channel diagnosis and a drift check are refused reference_unpriced; a
+// confirm runs with the notice.
+func referenceUnpriced(s *operation_setting.FingerprintSetting, price Price) bool {
+	return s.BudgetUnit != operation_setting.FingerprintBudgetUnitTokens && (price.InPerM <= 0 || price.OutPerM <= 0)
+}
+
+// referenceUnpricedNotice is the reference_unpriced notice of a run of
+// modelKey whose baseline reference is referenceID.
+func referenceUnpricedNotice(referenceID int64, modelKey string) startNotice {
+	return startNotice{NoticeReferenceUnpriced, "reference:" + strconv.FormatInt(referenceID, 10),
+		map[string]any{"Reference": referenceID, "Model": modelKey}}
 }
 
 // fits reports whether spent + reserved + x stays within scale × cap in
@@ -270,8 +311,10 @@ type RunEstimate struct {
 // unmeasured; LINEUP always), worst output the limit. Conditional rows count
 // toward the worst case only. A LINEUP turn adds refs reference calls and an
 // L0 check up to two further mints and one short paid replay on the
-// reference (its counts are free). Fillers count as FC requests. Both sides
-// are priced at price, the baseline reference's list price.
+// reference (its counts are free). A filler's limit is its Round (the
+// max_tokens it is sent with), its input budgetFillerInputFallback and its
+// expected output min(limit, 400). Both sides are priced at price, the
+// baseline reference's list price.
 func EstimateRun(slots []model.FpRunRequest, prof BaselineTokenProfile, limits OutputLimits, refs int, price Price) (expected, worst, refExpected, refWorst Amount) {
 	cost := func(in, out float64) Amount {
 		tokens := int64(math.Ceil(in)) + int64(math.Ceil(out))
@@ -301,7 +344,10 @@ func EstimateRun(slots []model.FpRunRequest, prof BaselineTokenProfile, limits O
 		case LayerL0:
 			limit = l0MintMaxTokens
 			in, out = or(prof.L0In, budgetInputFallback), or(prof.L0Out, limit/2)
-		default: // FC and fillers
+		case LayerFiller:
+			limit = float64(slot.Round)
+			in, out = budgetFillerInputFallback, min(limit, budgetFillerOutputMean)
+		default: // FC
 			limit = float64(limits.FC)
 			in, out = or(prof.FCIn, budgetInputFallback), or(prof.FCOut, limit/2)
 		}
@@ -486,6 +532,18 @@ func overdraft(total, cap Amount) Amount {
 	return over
 }
 
+// budgetOverText is how far a pool went over its cap, as the
+// budget_confirm_overdraft notice states it: the USD rounded up to the
+// cent ("US$0.42") when the USD cap was passed, else the tokens ("123456
+// tokens").
+func budgetOverText(over Amount) string {
+	if over.USD > 0 {
+		// The margin keeps a binary rounding error from adding a cent.
+		return fmt.Sprintf("US$%.2f", math.Ceil(over.USD*100-1e-6)/100)
+	}
+	return strconv.FormatInt(over.Tokens, 10) + " tokens"
+}
+
 // NotifyBudgetOverdraft sends the budget_confirm_overdraft notice of an
 // admission that went over the e2e cap, or the reference cap; call it after
 // commit.
@@ -500,7 +558,7 @@ func NotifyBudgetOverdraft(adm Admission) error {
 			continue
 		}
 		_, err := NotifyRoot(NoticeBudgetConfirmOverdraft, "budget:"+o.pool+":"+day, map[string]any{
-			"Pool": o.pool, "Day": day, "Tokens": o.over.Tokens,
+			"Pool": o.pool, "Day": day, "Over": budgetOverText(o.over),
 		})
 		errs = append(errs, err)
 	}
@@ -550,6 +608,24 @@ func GuardRunRequest(tx *gorm.DB, runID int64, side string, worst Amount) (bool,
 	short := Amount{Tokens: max(need.Tokens-reserved.Tokens, 0), USD: max(need.USD-reserved.USD, 0)}
 	chunk = Amount{Tokens: max(chunk.Tokens, short.Tokens), USD: max(chunk.USD, short.USD)}
 	return extendRunReservation(tx, run, side, chunk)
+}
+
+// GuardFillerRequest is the budget guard of a filler, in the transaction
+// that claims it: the run's actual spend on the audited side plus worst
+// must fit the run's current reservation. It never extends the
+// reservation, so a filler can neither take budget from the probes nor
+// stop the run; a refused filler is skipped.
+func GuardFillerRequest(tx *gorm.DB, runID int64, worst Amount) (bool, error) {
+	run, err := lockFpRunBudget(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	actual, reserved, err := runSide(run, BudgetSideAudited)
+	if err != nil {
+		return false, err
+	}
+	need := actual.Add(worst)
+	return need.Tokens <= reserved.Tokens && need.USD <= reserved.USD+1e-9, nil
 }
 
 // ExtendRunReservation grows the run's reservation on side by chunk under
@@ -672,16 +748,21 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 		pool             string
 		reserved, actual Amount
 		requests, est    int64
+		// filler is the part of actual and requests booked on the filler
+		// line instead of the run's line.
+		filler         Amount
+		fillerRequests int64
 	}
 	var parts []part
 	switch run.Kind {
 	case model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift:
 		if run.Kind != model.FpRunKindDrift {
-			parts = append(parts, part{model.FpBudgetPoolE2E, Amount{run.ReservedTokens, run.ReservedUsd},
-				Amount{run.TokensUsed, run.CostEstimate}, counts.Audited, counts.AuditedEstimated})
+			parts = append(parts, part{pool: model.FpBudgetPoolE2E, reserved: Amount{run.ReservedTokens, run.ReservedUsd},
+				actual: Amount{run.TokensUsed, run.CostEstimate}, requests: counts.Audited, est: counts.AuditedEstimated,
+				filler: Amount{counts.FillerTokens, counts.FillerUSD}, fillerRequests: counts.Filler})
 		}
-		parts = append(parts, part{model.FpBudgetPoolReference, Amount{run.RefReservedTokens, run.RefReservedUsd},
-			Amount{run.RefTokensUsed, run.RefCostUsd}, counts.Reference, counts.ReferenceEstimated})
+		parts = append(parts, part{pool: model.FpBudgetPoolReference, reserved: Amount{run.RefReservedTokens, run.RefReservedUsd},
+			actual: Amount{run.RefTokensUsed, run.RefCostUsd}, requests: counts.Reference, est: counts.ReferenceEstimated})
 	default:
 		if !finished(run) {
 			// A resumed run that a settlement read as ended before the
@@ -700,9 +781,9 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 			}
 		}
 		charge, booked := registrationCharge(run, counts), progress.Settled
-		parts = append(parts, part{model.FpBudgetPoolRegistration, Amount{run.ReservedTokens, run.ReservedUsd},
-			Amount{charge.Tokens - booked.Tokens, charge.USD - booked.USD}, charge.Requests - booked.Requests,
-			charge.EstimatedRequests - booked.EstimatedRequests})
+		parts = append(parts, part{pool: model.FpBudgetPoolRegistration, reserved: Amount{run.ReservedTokens, run.ReservedUsd},
+			actual: Amount{charge.Tokens - booked.Tokens, charge.USD - booked.USD}, requests: charge.Requests - booked.Requests,
+			est: charge.EstimatedRequests - booked.EstimatedRequests})
 	}
 	for _, p := range parts {
 		if p.reserved.IsZero() && p.actual.IsZero() && p.requests == 0 {
@@ -724,11 +805,20 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 				return false, fmt.Errorf("fingerprint: decode the line totals of budget day %d pool %s: %w", day, p.pool, err)
 			}
 		}
+		// The run's own line gets its spend without the fillers, which the
+		// filler line gets; the pool keeps the whole spend.
 		total := totals[line]
-		total.Tokens += p.actual.Tokens
-		total.USD += p.actual.USD
-		total.Requests += p.requests
+		total.Tokens += p.actual.Tokens - p.filler.Tokens
+		total.USD += p.actual.USD - p.filler.USD
+		total.Requests += p.requests - p.fillerRequests
 		totals[line] = total
+		if p.fillerRequests > 0 || !p.filler.IsZero() {
+			filler := totals[model.FpBudgetLineFiller]
+			filler.Tokens += p.filler.Tokens
+			filler.USD += p.filler.USD
+			filler.Requests += p.fillerRequests
+			totals[model.FpBudgetLineFiller] = filler
+		}
 		text, err := common.Marshal(totals)
 		if err != nil {
 			return false, err

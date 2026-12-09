@@ -67,8 +67,13 @@ const (
 	NoticeChannelReject          = "channel_reject"
 	NoticeBudgetFrequencyLowered = "budget_frequency_lowered"
 	NoticeBudgetConfirmOverdraft = "budget_confirm_overdraft"
+	NoticeReferenceUnpriced      = "reference_unpriced"
+	NoticeAuditWindowMissed      = "audit_window_missed"
 	NoticeMethodIncompatible     = "method_incompatible"
 	NoticeLineupReviewPending    = "lineup_review_pending"
+	NoticeFillersUnavailable     = "fillers_unavailable"
+	NoticeFillerCorpusLow        = "filler_corpus_low"
+	NoticeFillerReviewPending    = "filler_review_pending"
 	NoticeAuditStopped           = "audit_stopped"
 	NoticeAccountMissing         = "account_missing"
 	NoticeReferenceGroupLeak     = "reference_group_leak"
@@ -168,13 +173,31 @@ var noticeKinds = map[string]noticeKind{
 	// Day: the budget day as the runner names it in the subject.
 	NoticeBudgetFrequencyLowered: {i18n.MsgFingerprintBudgetFrequencyLoweredSubject, i18n.MsgFingerprintBudgetFrequencyLoweredContent,
 		noticeForms("budget:<pool>:<day>", "Pool", "Day", "Skipped")},
-	// Tokens: the tokens over the pool's cap.
+	// Over: how far the pool went over its cap, "US$0.42" or "123456
+	// tokens" (budgetOverText).
 	NoticeBudgetConfirmOverdraft: {i18n.MsgFingerprintBudgetConfirmOverdraftSubject, i18n.MsgFingerprintBudgetConfirmOverdraftContent,
-		noticeForms("budget:<pool>:<day>", "Pool", "Day", "Tokens")},
+		noticeForms("budget:<pool>:<day>", "Pool", "Day", "Over")},
+	// The baseline reference Reference of model Model has no list price on
+	// a side (or was deleted) while the caps are in USD.
+	NoticeReferenceUnpriced: {i18n.MsgFingerprintReferenceUnpricedSubject, i18n.MsgFingerprintReferenceUnpricedContent,
+		noticeForms("reference:<id>", "Reference", "Model")},
+	// The window of Days UTC days from Start (YYYY-MM-DD) of model Model
+	// ended without a scheduled audit.
+	NoticeAuditWindowMissed: {i18n.MsgFingerprintAuditWindowMissedSubject, i18n.MsgFingerprintAuditWindowMissedContent,
+		noticeForms("window:<model_key>:<day>", "Model", "Start", "Days")},
 	NoticeMethodIncompatible: {i18n.MsgFingerprintMethodIncompatibleSubject, i18n.MsgFingerprintMethodIncompatibleContent,
 		noticeForms("model:<key>", "Model", "Version", "Baseline")},
 	NoticeLineupReviewPending: {i18n.MsgFingerprintLineupReviewPendingSubject, i18n.MsgFingerprintLineupReviewPendingContent,
 		noticeForms("lineup", "Count")},
+	// Reason: a shortage code of the fillers (no_active_corpus,
+	// pinned_corpus_unavailable, corpus_exhausted, corpus_short).
+	NoticeFillersUnavailable: {i18n.MsgFingerprintFillersUnavailableSubject, i18n.MsgFingerprintFillersUnavailableContent,
+		noticeForms("fillers", "Reason")},
+	// Left: the items left; Days: the days they last at the audits' use.
+	NoticeFillerCorpusLow: {i18n.MsgFingerprintFillerCorpusLowSubject, i18n.MsgFingerprintFillerCorpusLowContent,
+		noticeForms("filler_corpus:<id_text>", "Corpus", "Left", "Days")},
+	NoticeFillerReviewPending: {i18n.MsgFingerprintFillerReviewPendingSubject, i18n.MsgFingerprintFillerReviewPendingContent,
+		noticeForms("fillers_review", "Count")},
 	NoticeAuditStopped: {i18n.MsgFingerprintAuditStoppedSubject, i18n.MsgFingerprintAuditStoppedContent,
 		noticeForms("model:<key>", "Model", "Run", "Reason")},
 	NoticeAccountMissing: {i18n.MsgFingerprintAccountMissingSubject, i18n.MsgFingerprintAccountMissingContent,

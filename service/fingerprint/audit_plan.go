@@ -19,7 +19,6 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -43,10 +42,6 @@ import (
 // LayerFiller is the layer of an unscored filler request (fp_run_requests
 // only; fillers never produce probe results).
 const LayerFiller = "filler"
-
-// FillersNoneConfigured is what a run records about fillers while no filler
-// source exists (pending operator decision 1).
-const FillersNoneConfigured = "none_configured"
 
 // kbfGapMaxDraws bounds the redraws of the two times of one KBF item.
 const kbfGapMaxDraws = 10000
@@ -141,9 +136,9 @@ type PlanInput struct {
 	Lineup []LineupPick
 	// L0 adds the one compound signature check.
 	L0 bool
-	// Fillers is the number of filler requests: 0 while no filler source
-	// exists (pending operator decision 1).
-	Fillers int
+	// Fillers are the run's filler requests: the item of each and the
+	// max_tokens it is sent with (FillerLimits).
+	Fillers []FillerSlot
 	// StreamShare is AuditSchedule.StreamShare: the probability that a KBF,
 	// FC, LINEUP or filler request streams. L1, L0 and drift requests never
 	// stream.
@@ -269,8 +264,13 @@ func BuildAuditPlan(in PlanInput, suite AuditSuite, r stats.Rand) ([]model.FpRun
 		add(model.FpRunRequest{Layer: LayerL0, ProbeId: LayerL0, DueAt: at(suite.Schedule.L0Placement[0], suite.Schedule.L0Placement[1])})
 	}
 
-	for i := range max(in.Fillers, 0) {
-		add(model.FpRunRequest{Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, SampleIdx: i, DueAt: at(0, 1), Stream: streams()})
+	// A filler row carries its item's probe id and, in Round, its max_tokens.
+	for i, f := range in.Fillers {
+		if f.ProbeID == "" || f.MaxTokens < 1 {
+			return nil, fmt.Errorf("fingerprint: filler %d needs an item and an output limit", i)
+		}
+		add(model.FpRunRequest{Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, ProbeId: f.ProbeID, Round: f.MaxTokens,
+			SampleIdx: i, DueAt: at(0, 1), Stream: streams()})
 	}
 
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].DueAt < rows[j].DueAt })
@@ -338,24 +338,4 @@ func AuditPlanHash(rows []model.FpRunRequest, start int64) (string, error) {
 	}
 	sum := sha256.Sum256(canonical)
 	return hex.EncodeToString(sum[:]), nil
-}
-
-// FillerSource supplies unscored filler requests (spec §7.1). None is
-// configured in phase 2 (pending operator decision 1): plans then hold no
-// filler and runs record FillersNoneConfigured. A filler goes through the
-// run's executor with the run's profile and stream policy, is charged to the
-// run's e2e budget line, carries no marker, and its answer is discarded.
-type FillerSource interface {
-	// Filler is one filler request for the target in protocol and the id of
-	// the filler template it came from.
-	Filler(ctx context.Context, target AuditedModel, protocol Protocol, r stats.Rand) (ProbeRequest, string, error)
-}
-
-// FillerCount is the number of fillers of a plan with probeSlots probe
-// requests: 0 without a filler source, else round(ratio × probeSlots).
-func FillerCount(source FillerSource, ratio float64, probeSlots int) int {
-	if source == nil || ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) || probeSlots <= 0 {
-		return 0
-	}
-	return int(math.Round(ratio * float64(probeSlots)))
 }

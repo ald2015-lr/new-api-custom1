@@ -35,9 +35,10 @@ const (
 
 const secondsPerDay = 24 * 60 * 60
 
-// consistentWindowDays is the look-back window of the state "consistent"
-// (spec §4.2: the last 7 days).
-const consistentWindowDays = 7
+// ConsistentWindowDays is the look-back window of the state "consistent"
+// of a model audited daily (spec §4.2: the last 7 days); StateInput.
+// WindowDays replaces it for a model audited every N days.
+const ConsistentWindowDays = 7
 
 // RunSummary is one finished audit of a model and path. At is its finish
 // time in Unix seconds; Result is a Decision result (any other value counts
@@ -63,8 +64,9 @@ type RunSummary struct {
 }
 
 // StateInput is what NextModelState needs about one model and path. Runs
-// must cover at least the last 7 days and every run since the oldest REJECT
-// that is still waiting for its confirmation; runs after Now are ignored and
+// must cover at least the last WindowDays days and every run since the
+// oldest REJECT that is still waiting for its confirmation; runs after Now
+// are ignored and
 // equal times keep their input order. BaselineFresh comes from
 // IsBaselineFresh. IncidentOpen and IncidentResolvedAt describe the model's
 // latest incident: whether it is still open, and when it was marked handled
@@ -78,6 +80,10 @@ type StateInput struct {
 	IncidentOpen       bool         `json:"incident_open"`
 	IncidentResolvedAt int64        `json:"incident_resolved_at"`
 	Current            string       `json:"current"`
+	// WindowDays is the look-back window of the state "consistent" in days
+	// (0: ConsistentWindowDays): longer for a model audited every N days,
+	// so that it holds several of its audits.
+	WindowDays int `json:"window_days,omitempty"`
 	// StaleBaselines maps a baseline to when it was marked stale; nil
 	// unless the review re-check guard is on, non-nil (possibly empty)
 	// while it is. A run judged against a baseline that was stale when it
@@ -136,9 +142,9 @@ func IsBaselineFresh(verifiedAt, now int64, th Thresholds) bool {
 //     review_unconfirmed: it does not show as pending_review, but its REJECT
 //     is not handled until the confirmation audit, which can still confirm
 //     it, so "consistent" is not allowed (spec §4.2: no unhandled REJECT);
-//  5. at least ConsistentMinPass7d PASS audits in the last 7 days →
-//     consistent, passes_in_window (spec §4.2; inconclusive audits neither
-//     count nor block);
+//  5. at least ConsistentMinPass7d PASS audits in the last WindowDays days
+//     (7 by default) → consistent, passes_in_window (spec §4.2; inconclusive
+//     audits neither count nor block);
 //  6. otherwise insufficient, too_few_passes (spec §4.2: too few audits or
 //     too many failed ones).
 func NextModelState(in StateInput, th Thresholds) (state string, reason string) {
@@ -158,7 +164,7 @@ func NextModelState(in StateInput, th Thresholds) (state string, reason string) 
 		return StateInsufficient, "review_unconfirmed"
 	}
 	passes := 0
-	since := in.Now - consistentWindowDays*secondsPerDay
+	since := in.Now - int64(cmp.Or(max(in.WindowDays, 0), ConsistentWindowDays))*secondsPerDay
 	for _, i := range r.order {
 		if run := in.Runs[i]; run.Result == ResultPass && run.At > since {
 			passes++

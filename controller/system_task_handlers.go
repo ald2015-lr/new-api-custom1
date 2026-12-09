@@ -68,7 +68,7 @@ func fingerprintDeps(labOrigin string) fingerprint.Deps {
 		AuditGroupCheck:    checkFingerprintAuditGroup,
 		ChannelCandidates:  fingerprintChannelCandidates,
 		NotifyRoot:         service.NotifyRootUsers,
-		// Fillers: nil until pending operator decision 1.
+		Fillers:            fingerprint.CorpusFillers(),
 	}
 }
 

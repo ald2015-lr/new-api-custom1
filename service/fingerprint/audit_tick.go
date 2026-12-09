@@ -349,6 +349,9 @@ type auditRunCtx struct {
 	kbf      map[string]KBFBankItem
 	fc       map[string]probe.FCQuestion
 	sessions map[string]LineupSession
+	// fillers are the run's opened filler items by probe id; an item that
+	// was wiped is missing.
+	fillers map[string]FillerItem
 
 	// loaded: load read the run's method, baseline, batches and price, so
 	// its requests can be rebuilt and priced.
@@ -542,8 +545,36 @@ func (rc *auditRunCtx) load() error {
 		return err
 	}
 	rc.price = price
+	if err := rc.loadFillers(); err != nil {
+		return err
+	}
 	rc.loaded = true
 	return nil
+}
+
+// loadFillers opens the filler items of the run's filler rows, and only
+// those, through Deps.Fillers.
+func (rc *auditRunCtx) loadFillers() error {
+	rc.fillers = map[string]FillerItem{}
+	if rc.run.Kind != model.FpRunKindE2E && rc.run.Kind != model.FpRunKindConfirm {
+		return nil
+	}
+	rows, err := model.ListFpRunRequests(rc.run.Id)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for _, row := range rows {
+		if row.SlotRole == model.FpSlotRoleFiller && row.ParentSeq == 0 {
+			ids = append(ids, row.ProbeId)
+		}
+	}
+	source := CurrentDeps().Fillers
+	if len(ids) == 0 || source == nil {
+		return nil
+	}
+	rc.fillers, err = source.Load(ids)
+	return err
 }
 
 // runBatch is one of a run's item-bearing batches with its opened content.
@@ -975,7 +1006,7 @@ func (rc *auditRunCtx) lostCharge(row model.FpRunRequest) (charge RequestCharge,
 	if row.SlotRole == model.FpSlotRoleReference {
 		side = BudgetSideReference
 	}
-	probeRow = row.SlotRole != model.FpSlotRoleReference || rc.run.Kind == model.FpRunKindDrift
+	probeRow = row.SlotRole == model.FpSlotRoleAudited || rc.run.Kind == model.FpRunKindDrift && row.SlotRole != model.FpSlotRoleFiller
 	switch {
 	case row.Layer == LayerL0 && (row.ProbeId == l0ProbeCountWith || row.ProbeId == l0ProbeCountWithout):
 		return RequestCharge{PriceBasis: rc.price.Basis}, side, false
@@ -1073,6 +1104,12 @@ func (rc *auditRunCtx) request(row model.FpRunRequest) (ProbeRequest, error) {
 		return LineupRequest(spec, rc.suite, s, pick.Turn, row.Stream && row.ParentSeq == 0)
 	case LayerL0:
 		return L0MintRequest(rc.spec, l0EffortLadder[len(l0EffortLadder)-1], NewProbeItemID()), nil
+	case LayerFiller:
+		item, ok := rc.fillers[row.ProbeId]
+		if !ok {
+			return ProbeRequest{}, errFillerUnavailable
+		}
+		return FillerRequest(rc.spec, item, row.Round, row.Stream), nil
 	}
 	return ProbeRequest{}, fmt.Errorf("fingerprint: run %d slot %d has no request builder for layer %s", rc.run.Id, row.Seq, row.Layer)
 }
@@ -1221,6 +1258,8 @@ func (t *auditTick) dispatch(rc *auditRunCtx, row model.FpRunRequest) {
 		t.dispatchLineup(rc, row, state)
 	case LayerL0:
 		t.dispatchL0(rc, row, state)
+	case LayerFiller:
+		t.dispatchFiller(rc, row, state)
 	default:
 		t.dispatchSimple(rc, row, state)
 	}
@@ -1567,6 +1606,10 @@ func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, stat
 	} else {
 		resp, sendErr = rc.send(rc.exec, req)
 		charge = ChargeOf(req, resp, sendErr, rc.price)
+		if rc.probeSide() == BudgetSideReference {
+			// A drift check's request goes to the reference.
+			charge = ReferenceChargeOf(req, resp, sendErr, rc.price)
+		}
 	}
 	now := t.now()
 	class := ClassifyE2EFailure(resp, sendErr)
@@ -1628,6 +1671,83 @@ func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, stat
 	if done && out.Action == SlotRecord {
 		t.answered.Add(1)
 	}
+	rc.noteOutcome(out, resp.Status)
+}
+
+// Failure classes of a filler row that was not sent: its item was wiped, or
+// it did not fit the run's reservation (GuardFillerRequest).
+const (
+	failureFillerUnavailable FailureClass = "filler_unavailable"
+	failureBudgetSkipped     FailureClass = "budget_skipped"
+)
+
+// errFillerUnavailable is the request error of a filler whose item is gone.
+var errFillerUnavailable = errors.New("fingerprint: the filler item is no longer stored")
+
+// dispatchFiller sends one filler (spec §7.1) the way a probe is sent: the
+// run's executor and spec, the planned stream flag, request errors retried
+// up to MaxAttempts, and the account stop rules of noteOutcome. Its claim
+// passes GuardFillerRequest, which never extends the reservation: a refused
+// filler fails budget_skipped unsent and the run goes on. It is charged at
+// list price on the audited side and is no probe: no result row, no usage
+// or record edit, no probes_sent. Its answer is discarded, an invalid one
+// or a content refusal included. A filler whose item was wiped fails
+// filler_unavailable unsent.
+func (t *auditTick) dispatchFiller(rc *auditRunCtx, row model.FpRunRequest, state *slotState) {
+	attempt := row.Attempts + 1
+	req, err := rc.request(row)
+	if errors.Is(err, errFillerUnavailable) {
+		t.fail(rc.abandonChild(row.Id, row.Attempts, string(failureFillerUnavailable)))
+		return
+	}
+	if err != nil {
+		t.failSlot(rc, row, err)
+		return
+	}
+	worst := worstAmount(req, rc.price)
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := lockFpRunBudget(tx, rc.run.Id); err != nil {
+			return err
+		}
+		claimed, err := model.ClaimFpRunRequest(tx, row.Id, attempt, t.now())
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return errSlotLost
+		}
+		granted, err := GuardFillerRequest(tx, rc.run.Id, worst)
+		if err != nil {
+			return err
+		}
+		if !granted {
+			return errBudgetRefused
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, errBudgetRefused):
+		t.fail(rc.abandonChild(row.Id, row.Attempts, string(failureBudgetSkipped)))
+		return
+	case errors.Is(err, errSlotLost):
+		return
+	case err != nil:
+		t.fail(err)
+		return
+	}
+	t.sent.Add(1)
+	state.claimed = attempt
+	resp, sendErr := rc.send(rc.exec, req)
+	charge := ChargeOf(req, resp, sendErr, rc.price)
+	now := t.now()
+	out := ClassifySlotOutcome(ClassifyE2EFailure(resp, sendErr), resp.Status, attempt, rc.suite.Schedule.MaxAttempts, now,
+		rc.slotDeadline(row, 0), t.jitter(retryJitterSeconds))
+	fields := outcomeFields(out, resp, sendErr, now, "")
+	if _, err := rc.complete(row.Id, attempt, BudgetSideAudited, charge, false, fields, nil, nil); err != nil {
+		t.fail(err)
+		return
+	}
+	state.claimed = 0
 	rc.noteOutcome(out, resp.Status)
 }
 
