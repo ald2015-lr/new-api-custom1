@@ -13646,6 +13646,24 @@ func TestAuditDayPlanning(t *testing.T) {
 			}
 		}
 		noAccountUser := func() { require.NoError(t, model.DB.Unscoped().Delete(&model.User{}, 7).Error) }
+		// The official baseline wins, fresh or stale (dr §5.2, binding R15):
+		// a stale official baseline that genesis did not log is chosen over
+		// the active, logged baseline from OpenRouter, and the run is
+		// refused as stale before the log gate could refuse it.
+		var staleOfficial model.FpBaseline
+		staleOfficialOverOpenRouter := func() {
+			require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"source_type": SourceTypeOpenRouter}))
+			staleOfficial = model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, ReferenceId: f.reference.Id, MethodVersion: f.version,
+				CapturedAt: logTestNow - 400, Status: model.FpBaselineStatusStale, Data: model.LongText(testJSON(t, f.data)), LogIndex: model.FpLogIndexNone}
+			require.NoError(t, model.CreateFpBaseline(model.DB, &staleOfficial))
+			picked, _, err := SelectAuditBaseline("model-a")
+			require.NoError(t, err)
+			require.Equal(t, staleOfficial.Id, picked.Id)
+		}
+		openRouterOnly := func() {
+			require.NoError(t, model.DB.Delete(&model.FpBaseline{}, staleOfficial.Id).Error)
+			require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"source_type": SourceTypeOfficial}))
+		}
 		for _, c := range []struct {
 			reason         string
 			setup, restore func()
@@ -13661,6 +13679,7 @@ func TestAuditDayPlanning(t *testing.T) {
 			{AuditGateE2ENotConfigured, func() { setFingerprintOptions(t, map[string]string{"e2e_base_url": ""}) },
 				func() { setFingerprintOptions(t, map[string]string{"e2e_base_url": "https://api.example.com"}) }, [3]string{}},
 			{AuditGateBaselineStale, setBaselineStatus(model.FpBaselineStatusStale), setBaselineStatus(model.FpBaselineStatusActive), [3]string{}},
+			{AuditGateBaselineStale, staleOfficialOverOpenRouter, openRouterOnly, [3]string{}},
 			{AuditGateMethodIncompatible, setData(func(data map[string]any) { delete(data["fc"].(map[string]any), "empty_rule") }), setData(func(map[string]any) {}),
 				[3]string{NoticeMethodIncompatible, "model:model-a", fmt.Sprintf(`{"Model":"model-a","Version":%q,"Baseline":%d}`, f.version, f.baseline.Id)}},
 			{AuditGateTargetDisabled, updateTarget("enabled", false), updateTarget("enabled", true), [3]string{}},
