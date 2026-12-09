@@ -2035,6 +2035,64 @@ func TestNextModelState(t *testing.T) {
 	assert.False(t, judge.IsBaselineFresh(0, now, th))
 }
 
+// TestReview checks judge.Review (dr §9.4): the open review and the
+// episode after the same replay as NextModelState, with positions into the
+// unsorted input, and that it agrees with NextModelState on whether a
+// review shows as pending_review.
+func TestReview(t *testing.T) {
+	const day = int64(24 * 60 * 60)
+	now := 100 * day
+	th := judge.DefaultThresholds()
+	at := func(daysAgo float64) int64 { return now - int64(daysAgo*float64(day)) }
+	run := func(daysAgo float64, result string, batches ...string) judge.RunSummary {
+		return judge.RunSummary{At: at(daysAgo), Result: result, BatchIDs: batches}
+	}
+	confirm := func(r judge.RunSummary) judge.RunSummary { r.Confirm = true; return r }
+	dismissed := func(r judge.RunSummary) judge.RunSummary { r.BHDismissed = true; return r }
+	pass, reject, inconclusive := judge.ResultPass, judge.ResultReject, judge.ResultInconclusive
+	closed := judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}}
+	cases := []struct {
+		name     string
+		runs     []judge.RunSummary
+		current  string
+		resolved int64
+		want     judge.ReviewInfo
+	}{
+		{"no runs", nil, "", 0, closed},
+		{"passes only", []judge.RunSummary{run(3, pass, "a"), run(2, pass, "a")}, "", 0, closed},
+		{"a reject opens a review", []judge.RunSummary{run(3, pass, "a"), run(2, reject, "b", "c")}, "", 0,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(2), BatchIDs: []string{"b", "c"}, Runs: []int{1}}},
+		{"rejects join, given out of order; one shown is enough",
+			[]judge.RunSummary{run(1, reject, "c", "d"), run(4, pass, "a"), dismissed(run(2, reject, "b", "c"))}, "", 0,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(2), BatchIDs: []string{"b", "c", "d"}, Runs: []int{2, 0}}},
+		{"only dismissed rejects", []judge.RunSummary{dismissed(run(2, reject, "b"))}, "", 0,
+			judge.ReviewInfo{Open: true, Since: at(2), BatchIDs: []string{"b"}, Runs: []int{0}}},
+		{"a confirm on a reused batch joins the review",
+			[]judge.RunSummary{run(3, reject, "b"), confirm(run(2, reject, "b", "e")), confirm(run(1, inconclusive, "f"))}, "", 0,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b", "e"}, Runs: []int{0, 1}}},
+		{"a passing confirm closes the review", []judge.RunSummary{run(3, reject, "b"), confirm(run(2, pass, "c"))}, "", 0, closed},
+		{"a confirmed reject opens an episode",
+			[]judge.RunSummary{confirm(run(2, reject, "c")), run(3, reject, "b"), run(1, pass, "d")}, "", 0,
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(2), Confirmed: []int{1, 0}}},
+		{"an episode carried in by the stored state", []judge.RunSummary{run(1, pass, "d")}, judge.StateInconsistent, 0,
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true}},
+		{"a cleared episode, then a new review",
+			[]judge.RunSummary{run(5, pass, "a"), run(4, pass, "a"), run(3, pass, "a"), run(2, reject, "g")}, judge.StateInconsistent, at(6),
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(2), BatchIDs: []string{"g"}, Runs: []int{3}}},
+		{"a run after now is ignored", []judge.RunSummary{run(-1, reject, "b")}, "", 0, closed},
+	}
+	for _, c := range cases {
+		in := judge.StateInput{Now: now, Runs: c.runs, BaselineFresh: true, IncidentResolvedAt: c.resolved, Current: c.current}
+		got := judge.Review(in, th)
+		assert.Equal(t, c.want, got, c.name)
+		state, _ := judge.NextModelState(in, th)
+		assert.Equal(t, got.EpisodeOpen, state == judge.StateInconsistent, c.name)
+		if !got.EpisodeOpen {
+			assert.Equal(t, got.Open && got.Shown, state == judge.StatePendingReview, c.name)
+		}
+	}
+}
+
 // TestThresholdsValidate checks that a method version cannot carry a
 // threshold outside its meaningful range (NaN included).
 func TestThresholdsValidate(t *testing.T) {
@@ -11725,6 +11783,274 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 	want := ready
 	want.Skip, want.BaselineStale = AuditGateMethodIncompatible, true
 	assert.Equal(t, []AuditedModel{want}, audited(now))
+
+	// The public name: an empty one is filled with the model key on create
+	// and on update, and a name is unique.
+	named := &model.FpAuditTarget{ModelKey: "model-y"}
+	require.NoError(t, model.CreateFpAuditTarget(named))
+	assert.Equal(t, "model-y", named.PublicName)
+	require.NoError(t, model.UpdateFpAuditTarget(named.Id, map[string]any{"public_name": "public-y"}))
+	require.NoError(t, model.UpdateFpAuditTarget(named.Id, map[string]any{"public_name": ""}))
+	stored, err := model.GetFpAuditTarget(named.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "model-y", stored.PublicName)
+	assert.Error(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-x", PublicName: "public-a"}), "a duplicate public name")
+	assert.Error(t, model.UpdateFpAuditTarget(named.Id, map[string]any{"public_name": "public-a"}), "a duplicate public name")
+	byName, err := model.GetFpAuditTargetByPublicName("public-a")
+	require.NoError(t, err)
+	assert.Equal(t, f.target.Id, byName.Id)
+
+	t.Run("maintenance retention and notices", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		ctx := context.Background()
+		const day = int64(86400)
+		now := logTestNow + 11*day
+		f.log.now.Store(now)
+		s := operation_setting.GetFingerprintSetting()
+		resultCut, requestCut := now-int64(s.ProbeResultRetentionDays)*day, now-int64(s.RunRequestRetentionDays)*day
+
+		// Finished runs with two probe results and two request rows each:
+		// logged (as entry 1, a non-zero index GORM does not replace by the
+		// column default), settled and monitored, so retention is the only
+		// step that touches them.
+		insert := func(kind string, finishedAt, logIndex int64, probes int) int64 {
+			t.Helper()
+			run := &model.FpRun{Kind: kind, Path: model.FpPathE2E, ModelKey: "model-a", Status: model.FpRunStatusSucceeded,
+				Result: judge.ResultPass, NetworkPolicy: model.FpNetworkPolicyPublic, StartedAt: finishedAt - 600, FinishedAt: finishedAt,
+				SettledAt: finishedAt, MonitoredAt: finishedAt, LogIndex: logIndex, ProbesSent: probes}
+			require.NoError(t, model.CreateFpRun(run))
+			require.NoError(t, model.InsertFpProbeResults(model.DB, []model.FpProbeResult{
+				{RunId: run.Id, Layer: LayerKBF, Source: sourceAudited, ProbeId: "p1"},
+				{RunId: run.Id, Layer: LayerKBF, Source: sourceAudited, ProbeId: "p2"}}))
+			require.NoError(t, model.DB.Create(&[]model.FpRunRequest{{RunId: run.Id, Seq: 1, Layer: LayerKBF},
+				{RunId: run.Id, Seq: 2, Layer: LayerKBF}}).Error)
+			return run.Id
+		}
+		rows := func(runID int64) [2]int64 {
+			t.Helper()
+			var results, requests int64
+			require.NoError(t, model.DB.Model(&model.FpProbeResult{}).Where("run_id = ?", runID).Count(&results).Error)
+			require.NoError(t, model.DB.Model(&model.FpRunRequest{}).Where("run_id = ?", runID).Count(&requests).Error)
+			return [2]int64{results, requests}
+		}
+		oldAudit := insert(model.FpRunKindE2E, resultCut-60, 1, 2)
+		oldRegistration := insert(model.FpRunKindBaseline, resultCut-60, model.FpLogIndexNone, 0)
+		monthOld := insert(model.FpRunKindConfirm, requestCut-60, 1, 2)
+		recent := insert(model.FpRunKindE2E, requestCut+3600, 1, 2)
+
+		// Ledger rows: one past the 400 days, one inside, and today's e2e
+		// pool 10 tokens past its cap.
+		today := BudgetDayStart(now)
+		caps := CurrentBudgetCaps(s)
+		require.Positive(t, caps.E2E.Tokens)
+		for _, row := range []model.FpBudgetDay{
+			{DayStart: today - 401*day, Pool: model.FpBudgetPoolE2E},
+			{DayStart: today - 399*day, Pool: model.FpBudgetPoolE2E},
+			{DayStart: today, Pool: model.FpBudgetPoolE2E, SpentTokens: caps.E2E.Tokens - 5, ReservedTokens: 15},
+		} {
+			require.NoError(t, model.DB.Create(&row).Error)
+		}
+		// A LINEUP draft waits for its spot check, and two of the three KBF
+		// batches are used up.
+		lineup, _, err := BuildBatch("model-a", f.version, lineupTestSessions(6))
+		require.NoError(t, err)
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, lineup))
+		require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("batch_id IN ?", f.kbf[1:]).Update("uses", 5).Error)
+
+		summary, err := RunMaintenance(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, [4]int64{2, 6, 1, 0}, [4]int64{summary.ProbeResultsDeleted, summary.RunRequestsDeleted, summary.BudgetDaysDeleted,
+			int64(summary.Errors)})
+		assert.Equal(t, [4][2]int64{{0, 0}, {2, 0}, {2, 0}, {2, 2}}, [4][2]int64{rows(oldAudit), rows(oldRegistration), rows(monthOld), rows(recent)},
+			"audit results past their retention go, registration results stay; request rows go after 30 days")
+		var days []int64
+		require.NoError(t, model.DB.Model(&model.FpBudgetDay{}).Order("day_start").Pluck("day_start", &days).Error)
+		assert.Equal(t, []int64{today - 399*day, today}, days)
+
+		// The notices.
+		assert.JSONEq(t, fmt.Sprintf(`{"Id":%d,"Model":"model-a","Days":11}`, f.baseline.Id),
+			noticeDetail(t, NoticeBaselineAging, "baseline:"+strconv.FormatInt(f.baseline.Id, 10)))
+		var bank map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(noticeDetail(t, NoticeBankLow, "bank:kbf:model-a"), &bank))
+		assert.Equal(t, [2]any{LayerKBF, 1.0}, [2]any{bank["Layer"], bank["Eligible"]}, "one eligible KBF batch")
+		assert.JSONEq(t, `{"Count":1}`, noticeDetail(t, NoticeLineupReviewPending, "lineup"))
+		assert.JSONEq(t, fmt.Sprintf(`{"Pool":"e2e","Day":%q,"Tokens":10}`, BudgetDayName(today)),
+			noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:e2e:"+BudgetDayName(today)))
+		assert.GreaterOrEqual(t, summary.Notices, 4)
+
+		// A second run deletes nothing more and repeats no notice.
+		summary, err = RunMaintenance(ctx, now+3600)
+		require.NoError(t, err)
+		assert.Equal(t, [4]int64{0, 0, 0, 0}, [4]int64{summary.ProbeResultsDeleted, summary.RunRequestsDeleted, summary.BudgetDaysDeleted,
+			int64(summary.Notices)})
+
+		// The rows of a run still waiting for its audit entry are kept.
+		unlogged := insert(model.FpRunKindE2E, resultCut-60, model.FpLogIndexNone, 2)
+		n, err := model.DeleteFpAuditProbeResultsFinishedBefore(now-int64(s.ProbeResultRetentionDays)*day, retentionBatch)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		n, err = model.DeleteFpRunRequestsOfRunsFinishedBefore(requestCut, retentionBatch)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		assert.Equal(t, [2]int64{2, 2}, rows(unlogged))
+	})
+}
+
+// TestConfirmQueue checks EnqueueConfirmAudit (dr §10) on the configured
+// database: a confirm is created once and later triggers join it, kept in
+// its progress; reject and confirm_retry count against the review's cap;
+// the L1/L0 flag cooldown; an e-value alarm notes its confirm; a running
+// e2e run pushes the start past its window; two concurrent enqueues create
+// one run; the confirm task's schedule; and the refusal on a lab instance.
+func TestConfirmQueue(t *testing.T) {
+	f := newAuditStartFixture(t)
+	now := f.log.now.Load()
+	status := func() *model.FpModelStatus {
+		t.Helper()
+		st, err := model.GetFpModelStatus("model-a", model.FpPathE2E)
+		require.NoError(t, err)
+		require.NotNil(t, st)
+		return st
+	}
+	pending := func() []model.FpRun {
+		t.Helper()
+		var runs []model.FpRun
+		require.NoError(t, model.DB.Where("kind = ? AND status = ?", model.FpRunKindConfirm, model.FpRunStatusPending).Order("id").Find(&runs).Error)
+		return runs
+	}
+	enqueue := func(trigger, ref string) (int64, bool) {
+		t.Helper()
+		id, created, err := EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: trigger, TriggerRef: ref})
+		require.NoError(t, err)
+		return id, created
+	}
+	cancelAll := func() {
+		t.Helper()
+		for _, r := range pending() {
+			_, err := model.CancelFpRun(r.Id, AuditStopCancelled)
+			require.NoError(t, err)
+		}
+	}
+	assert.False(t, AuditTaskEnabled(model.SystemTaskTypeFingerprintConfirm), "no confirm is queued")
+
+	id, created := enqueue(model.FpTriggerReject, "fp_runs:41")
+	require.True(t, created)
+	runs := pending()
+	require.Len(t, runs, 1)
+	run := runs[0]
+	assert.Equal(t, [8]any{id, model.FpRunKindConfirm, model.FpPathE2E, "model-a", f.target.Id, model.FpTriggerReject, "fp_runs:41", int64(0)},
+		[8]any{run.Id, run.Kind, run.Path, run.ModelKey, run.AuditTargetId, run.TriggerKind, run.TriggerRef, run.ConfirmOf},
+		"no review is open, so the confirm addresses none")
+	assert.True(t, run.ScheduledAt >= now+5*60 && run.ScheduledAt <= now+55*60, "start %d within the delay range", run.ScheduledAt-now)
+	assert.Equal(t, model.FpLogIndexNone, run.LogIndex)
+	assert.Equal(t, 1, status().ConfirmAttempts)
+	assert.True(t, AuditTaskEnabled(model.SystemTaskTypeFingerprintConfirm), "the confirm task runs while a confirm is queued")
+	assert.Equal(t, 15*time.Second, AuditTaskInterval(model.SystemTaskTypeFingerprintConfirm))
+
+	// Later triggers join the queued run; only reject and confirm_retry
+	// count, and the flag cooldown is shared by L1 and L0.
+	f.log.now.Add(30)
+	joined, created := enqueue(model.FpTriggerPassive, "alarm:5")
+	assert.Equal(t, [2]any{id, false}, [2]any{joined, created})
+	joined, created = enqueue(model.FpTriggerL0Flag, "fp_runs:42")
+	assert.Equal(t, [2]any{id, false}, [2]any{joined, created})
+	f.log.now.Add(3600)
+	skipped, created := enqueue(model.FpTriggerL1Flag, "fp_runs:43")
+	assert.Equal(t, [2]any{int64(0), false}, [2]any{skipped, created}, "an L1 flag within the cooldown of the L0 flag queues nothing")
+	joined, _ = enqueue(model.FpTriggerEAlarm, "fp_runs:44")
+	assert.Equal(t, id, joined)
+	st := status()
+	assert.Equal(t, [3]any{1, now + 30, id}, [3]any{st.ConfirmAttempts, st.L1FlagAt, st.EAlarmRunId})
+	stored, err := model.GetFpRun(id)
+	require.NoError(t, err)
+	assert.Equal(t, []ConfirmJoin{
+		{Trigger: model.FpTriggerPassive, Ref: "alarm:5", At: now + 30},
+		{Trigger: model.FpTriggerL0Flag, Ref: "fp_runs:42", At: now + 30},
+		{Trigger: model.FpTriggerEAlarm, Ref: "fp_runs:44", At: now + 3630},
+	}, decodeAuditProgress(stored).Joined)
+	f.log.now.Add(24 * 3600)
+	_, created = enqueue(model.FpTriggerL1Flag, "fp_runs:45")
+	assert.False(t, created, "past the cooldown the flag joins the queued confirm")
+	assert.Equal(t, now+3630+24*3600, status().L1FlagAt)
+
+	// A confirm never overlaps a running e2e run of the model.
+	cancelAll()
+	assert.False(t, AuditTaskEnabled(model.SystemTaskTypeFingerprintConfirm))
+	now = f.log.now.Load()
+	e2e := f.newRun(t, model.FpRunKindE2E, now-60)
+	require.NoError(t, model.UpdateFpRun(e2e.Id, map[string]any{"status": model.FpRunStatusRunning, "window_end": now + 7200}))
+	id, created = enqueue(model.FpTriggerManual, "")
+	require.True(t, created)
+	run = pending()[0]
+	assert.Equal(t, [3]any{id, now + 7260, model.FpTriggerManual}, [3]any{run.Id, run.ScheduledAt, run.TriggerKind})
+	assert.Equal(t, 1, status().ConfirmAttempts, "a manual confirm does not count against the review")
+	_, err = model.CancelFpRun(e2e.Id, AuditStopCancelled)
+	require.NoError(t, err)
+
+	// A confirm_retry past the review's cap queues nothing; joining is
+	// still allowed.
+	st = status()
+	st.ConfirmAttempts = 3
+	require.NoError(t, model.DB.Model(st).Update("confirm_attempts", 3).Error)
+	joined, created = enqueue(model.FpTriggerConfirmRetry, "fp_runs:46")
+	assert.Equal(t, [2]any{id, false}, [2]any{joined, created})
+	cancelAll()
+	skipped, created = enqueue(model.FpTriggerConfirmRetry, "fp_runs:47")
+	assert.Equal(t, [2]any{int64(0), false}, [2]any{skipped, created})
+	assert.Empty(t, pending())
+	_, created = enqueue(model.FpTriggerReject, "fp_runs:48")
+	assert.True(t, created, "a new REJECT is not capped")
+	assert.Equal(t, 4, status().ConfirmAttempts)
+	cancelAll()
+
+	// Two nodes enqueueing at once create one confirm: the status row lock
+	// serializes them and the second joins the first.
+	start := make(chan struct{})
+	type outcome struct {
+		id      int64
+		created bool
+		err     error
+	}
+	results := make(chan outcome, 2)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Go(func() {
+			<-start
+			id, created, err := EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerReject,
+				TriggerRef: "fp_runs:" + strconv.Itoa(50+i)})
+			results <- outcome{id, created, err}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	var ids []int64
+	createdCount := 0
+	for r := range results {
+		require.NoError(t, r.err)
+		ids = append(ids, r.id)
+		if r.created {
+			createdCount++
+		}
+	}
+	require.Len(t, ids, 2)
+	assert.Equal(t, [2]any{1, ids[0]}, [2]any{createdCount, ids[1]}, "one created, the other joined it")
+	assert.Len(t, pending(), 1)
+
+	// Bad requests and the lab instance are refused.
+	_, _, err = EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: "scheduled"})
+	assert.Error(t, err)
+	_, _, err = EnqueueConfirmAudit(ConfirmRequest{Trigger: model.FpTriggerManual})
+	assert.Error(t, err)
+	deps := *configuredDeps.Load()
+	deps.E2ELabOrigin = "http://127.0.0.1:3000"
+	Configure(deps)
+	_, _, err = EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerManual})
+	assert.ErrorIs(t, err, ErrConfirmOnLabInstance)
+	assert.Len(t, pending(), 1, "nothing queued on a lab instance")
+	setFingerprintOptions(t, map[string]string{"enabled": "false"})
+	assert.False(t, AuditTaskEnabled(model.SystemTaskTypeFingerprintConfirm), "nothing runs with the feature off")
 }
 
 // ---------------------------------------------------------------------------
@@ -12320,8 +12646,13 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		}
 		assert.Empty(t, auditEntries(t, run.Id))
 
-		// The maintenance replay logs it with its stored columns.
-		require.NoError(t, FinalizeAuditRun(rt.ctx, run.Id))
+		// The maintenance replay logs it with its stored columns, once.
+		summary, err := RunMaintenance(rt.ctx, rt.log.now.Load())
+		require.NoError(t, err)
+		assert.Equal(t, 1, summary.RunsLogged)
+		summary, err = RunMaintenance(rt.ctx, rt.log.now.Load())
+		require.NoError(t, err)
+		assert.Zero(t, summary.RunsLogged)
 		require.NoError(t, FinalizeAuditRun(rt.ctx, run.Id))
 		bodies := auditEntries(t, run.Id)
 		require.Len(t, bodies, 1)
@@ -12658,5 +12989,746 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		assert.Equal(t, rt.site.calls.Load(), audited, "no slot was sent twice")
 		assert.Equal(t, int64(run.ProbesSent), audited)
 		assert.Len(t, auditEntries(t, run.Id), 1)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Post-audit pipeline and model state (dr §9-§11)
+// ---------------------------------------------------------------------------
+
+// finishedRun is a run insertFinishedRun inserts as finished.
+type finishedRun struct {
+	kind, result string
+	p            float64
+	layers       int
+	batches      []string
+	flags        string
+	// modelKey is the fixture's model when empty.
+	modelKey string
+}
+
+// insertFinishedRun inserts r as a run that succeeded now, after the clock
+// advanced a minute: settled, unlogged and not monitored.
+func insertFinishedRun(t *testing.T, f *auditStartFixture, r finishedRun) *model.FpRun {
+	t.Helper()
+	now := f.log.now.Add(60)
+	batches := r.batches
+	if batches == nil {
+		batches = []string{}
+	}
+	run := &model.FpRun{Kind: r.kind, Path: model.FpPathE2E, ModelKey: r.modelKey, MethodVersion: f.version, BaselineId: f.baseline.Id,
+		Status: model.FpRunStatusSucceeded, Result: r.result, PAudit: r.p, ValidLayers: r.layers, BatchIds: model.LongText(testJSON(t, batches)),
+		PurityFlags: r.flags, NetworkPolicy: model.FpNetworkPolicyPublic, ScheduledAt: now - 600, StartedAt: now - 600, FinishedAt: now,
+		SettledAt: now, LogIndex: model.FpLogIndexNone}
+	if run.ModelKey == "" {
+		run.ModelKey, run.AuditTargetId = f.target.ModelKey, f.target.Id
+	}
+	require.NoError(t, model.CreateFpRun(run))
+	return run
+}
+
+// finishFpRun inserts r finished and runs the post-audit pipeline on it.
+func finishFpRun(t *testing.T, f *auditStartFixture, r finishedRun) *model.FpRun {
+	t.Helper()
+	run := insertFinishedRun(t, f, r)
+	require.NoError(t, runAfterAudit(context.Background(), run.Id))
+	return getFpRun(t, run.Id)
+}
+
+// finishPendingFpRun finishes the pending run id as r says (its kind and
+// model stay), a minute later, and runs the post-audit pipeline on it.
+func finishPendingFpRun(t *testing.T, f *auditStartFixture, id int64, r finishedRun) *model.FpRun {
+	t.Helper()
+	now := f.log.now.Add(60)
+	batches := r.batches
+	if batches == nil {
+		batches = []string{}
+	}
+	require.NoError(t, model.UpdateFpRun(id, map[string]any{"status": model.FpRunStatusSucceeded, "result": r.result, "p_audit": r.p,
+		"valid_layers": r.layers, "batch_ids": testJSON(t, batches), "network_policy": model.FpNetworkPolicyPublic,
+		"method_version": f.version, "baseline_id": f.baseline.Id, "started_at": now - 600, "finished_at": now, "settled_at": now}))
+	require.NoError(t, runAfterAudit(context.Background(), id))
+	return getFpRun(t, id)
+}
+
+// getFpRun reads a run.
+func getFpRun(t *testing.T, id int64) *model.FpRun {
+	t.Helper()
+	run, err := model.GetFpRun(id)
+	require.NoError(t, err)
+	return run
+}
+
+// modelStatusOf reads the e2e status row of a model.
+func modelStatusOf(t *testing.T, modelKey string) *model.FpModelStatus {
+	t.Helper()
+	st, err := model.GetFpModelStatus(modelKey, model.FpPathE2E)
+	require.NoError(t, err)
+	require.NotNil(t, st)
+	return st
+}
+
+// pendingConfirms are the pending confirm runs of a model, oldest first.
+func pendingConfirms(t *testing.T, modelKey string) []model.FpRun {
+	t.Helper()
+	var runs []model.FpRun
+	require.NoError(t, model.DB.Where("model_key = ? AND kind = ? AND status = ?", modelKey, model.FpRunKindConfirm,
+		model.FpRunStatusPending).Order("id").Find(&runs).Error)
+	return runs
+}
+
+// stateChangeEntries are the state_change entries of a model and their
+// indexes, in log order.
+func stateChangeEntries(t *testing.T, modelKey string) ([]StateChangeBody, []int64) {
+	t.Helper()
+	var bodies []StateChangeBody
+	var indexes []int64
+	for _, e := range requireLogConsistent(t) {
+		if e.Type != string(LogEntryStateChange) {
+			continue
+		}
+		if body := logEntryBody[StateChangeBody](t, e); body.Model == modelKey {
+			bodies, indexes = append(bodies, body), append(indexes, e.LogIndex)
+		}
+	}
+	return bodies, indexes
+}
+
+// incidentEntries are the entries of an incident and their indexes, in log
+// order.
+func incidentEntries(t *testing.T, incidentID int64) ([]IncidentBody, []int64) {
+	t.Helper()
+	var bodies []IncidentBody
+	var indexes []int64
+	for _, e := range requireLogConsistent(t) {
+		if e.Type != string(LogEntryIncident) {
+			continue
+		}
+		if body := logEntryBody[IncidentBody](t, e); body.IncidentID == incidentID {
+			bodies, indexes = append(bodies, body), append(indexes, e.LogIndex)
+		}
+	}
+	return bodies, indexes
+}
+
+// noticeDetail is the detail of the last root notice of kind about
+// subject, "" when none was sent.
+func noticeDetail(t *testing.T, kind, subject string) string {
+	t.Helper()
+	var rows []model.FpAdminNotice
+	require.NoError(t, model.DB.Where("kind = ? AND subject = ?", kind, subject).Find(&rows).Error)
+	if len(rows) == 0 {
+		return ""
+	}
+	return rows[0].LastDetail
+}
+
+// diagnosisRecorder records the channel diagnoses the pipeline queues, as
+// model/trigger/run.
+type diagnosisRecorder struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func recordChannelDiagnoses(t *testing.T) *diagnosisRecorder {
+	t.Helper()
+	r := &diagnosisRecorder{}
+	previous := enqueueChannelDiagnosis
+	enqueueChannelDiagnosis = func(modelKey, trigger string, runID int64) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.calls = append(r.calls, fmt.Sprintf("%s/%s/%d", modelKey, trigger, runID))
+		return nil
+	}
+	t.Cleanup(func() { enqueueChannelDiagnosis = previous })
+	return r
+}
+
+// take returns the calls recorded since the last take.
+func (r *diagnosisRecorder) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	calls := r.calls
+	r.calls = nil
+	return calls
+}
+
+// TestModelStatePipeline checks the post-audit pipeline (dr §9, §21 item 7)
+// on the configured database: an e2e REJECT through the tick engine opens
+// a review, queues a confirm that the e-value alarm and the L1 flag join,
+// and queues channel diagnoses; the confirm's REJECT on other batches opens
+// the incident with the pooled mix and attribution and its entries; three
+// PASS audits and the resolution clear it, after a refused admin note left
+// nothing behind. Synthetic runs check the passive flag entries, the
+// confirm retries and their cap, the closing confirm, the provisional and
+// final BH dismissal, the e-value alarm and its reset, a run without a
+// valid layer, the baseline choice and the notes, and the maintenance
+// replay and sweeps.
+func TestModelStatePipeline(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reject, confirm, incident and recovery", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		rt.site.substitute = true
+		diagnoses := recordChannelDiagnoses(t)
+		baseline, err := model.GetFpBaseline(rt.baseline.Id)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, baseline.LogIndex, int64(0), "the log opened with the baseline")
+
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		assert.Zero(t, rt.runToEnd(t, model.FpRunKindE2E, created.Id).Errors)
+		run := rt.run(t, created.Id)
+		require.Equal(t, judge.ResultReject, run.Result)
+		at := run.MonitoredAt
+		require.Positive(t, at, "step A ran")
+		assert.Equal(t, model.FpBHStateProvisionalDiscovery, run.BhState, "the only p-value of its day")
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		// The plan, and so p_audit, depends on the secret draw: the e-value
+		// alarm is computed from it.
+		e, alarmed := judge.UpdateEValue(0, run.PAudit, def.Thresholds)
+		assert.InDelta(t, e, run.EValue, 1e-9)
+
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [4]any{judge.StatePendingReview, model.FpModelStatusReasonReviewPending, run.FinishedAt, at},
+			[4]any{st.State, st.Reason, st.ReviewSince, st.Since})
+		assert.Equal(t, [4]any{1, 0, run.FinishedAt, run.EValue}, [4]any{st.Runs7d, st.Pass7d, st.LastRunAt, st.EValue})
+		lo, hi := stats.Wilson(0, 1, stateWilsonConf)
+		assert.Equal(t, [2]float64{lo, hi}, [2]float64{st.WilsonLo, st.WilsonHi})
+		assert.Equal(t, [3]any{rt.baseline.Id, SourceTypeOfficial, rt.version}, [3]any{st.BaselineId, st.BaselineSource, st.MethodVersion})
+		assert.JSONEq(t, `{"indistinguishable_from":[]}`, st.Notes, "the calibration tells model-b apart")
+		changes, indexes := stateChangeEntries(t, "model-a")
+		require.Len(t, changes, 1)
+		assert.Equal(t, StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: "", To: judge.StatePendingReview,
+			Reason: model.FpModelStatusReasonReviewPending, PurityFlags: []string{FlagL1Mismatch, FlagMixedRouting}, At: at,
+			AuditLogIndexes: []int64{run.LogIndex}, BaselineLogIndex: baseline.LogIndex}, changes[0])
+		assert.Equal(t, indexes[0], st.StateLogIndex)
+
+		// Step C: one confirm for the REJECT, which the L1 flag joined (and
+		// first the e-value alarm when the REJECT raised it), and the channel
+		// diagnoses of the pending review and of the REJECT.
+		ref := confirmTriggerRefPrefix + strconv.FormatInt(run.Id, 10)
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		confirm := confirms[0]
+		assert.Equal(t, [5]any{model.FpTriggerReject, ref, run.Id, rt.target.Id, model.FpLogIndexNone},
+			[5]any{confirm.TriggerKind, confirm.TriggerRef, confirm.ConfirmOf, confirm.AuditTargetId, confirm.LogIndex})
+		assert.True(t, confirm.ScheduledAt >= at+5*60 && confirm.ScheduledAt <= at+55*60, "scheduled %d s after", confirm.ScheduledAt-at)
+		joined, alarmRun := []ConfirmJoin{{Trigger: model.FpTriggerL1Flag, Ref: ref, At: at}}, int64(0)
+		if alarmed {
+			joined, alarmRun = append([]ConfirmJoin{{Trigger: model.FpTriggerEAlarm, Ref: ref, At: at}}, joined...), confirm.Id
+		}
+		assert.Equal(t, joined, decodeAuditProgress(&confirm).Joined)
+		assert.Equal(t, [3]int64{1, alarmRun, at}, [3]int64{int64(st.ConfirmAttempts), st.EAlarmRunId, st.L1FlagAt})
+		assert.Equal(t, []string{fmt.Sprintf("model-a/pending/%d", run.Id), fmt.Sprintf("model-a/reject/%d", run.Id)}, diagnoses.take())
+		assert.JSONEq(t, fmt.Sprintf(`{"Model":"model-a","Run":%d,"Outcome":"l1_mismatch"}`, run.Id),
+			noticeDetail(t, NoticeL1Flag, "model:model-a"))
+		assert.Empty(t, noticeDetail(t, NoticeL0Flag, "model:model-a"))
+
+		// The confirm runs at its time on other batches and REJECTs: the
+		// review is confirmed and the incident opens. As the alarm's confirm
+		// it restarts the monitor; otherwise its p-value may raise the alarm,
+		// whose confirm is queued.
+		rt.log.now.Store(confirm.ScheduledAt)
+		assert.Zero(t, rt.runToEnd(t, model.FpRunKindConfirm, confirm.Id).Errors)
+		done := rt.run(t, confirm.Id)
+		require.Equal(t, [2]string{model.FpRunStatusSucceeded, judge.ResultReject}, [2]string{done.Status, done.Result})
+		reviewBatches, err := runBatchIDs(run)
+		require.NoError(t, err)
+		confirmBatches, err := runBatchIDs(done)
+		require.NoError(t, err)
+		require.NotEmpty(t, confirmBatches)
+		for _, id := range confirmBatches {
+			assert.NotContains(t, reviewBatches, id, "the confirm left out the review's batches")
+		}
+		assert.Equal(t, joined, decodeAuditProgress(done).Joined, "the joined triggers stay with the run")
+		confirmedAt := done.MonitoredAt
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]string{judge.StateInconsistent, model.FpModelStatusReasonConfirmedReject}, [2]string{st.State, st.Reason})
+		e, raised := judge.UpdateEValue(e, done.PAudit, def.Thresholds)
+		assert.InDelta(t, e, done.EValue, 1e-9)
+		alarmConfirms := 0
+		if alarmed {
+			assert.Equal(t, [2]any{0.0, int64(0)}, [2]any{st.EValue, st.EAlarmRunId}, "the alarm's confirm ended REJECT")
+		} else {
+			assert.InDelta(t, e, st.EValue, 1e-9)
+			if raised {
+				alarmConfirms = 1
+			}
+		}
+		confirms = pendingConfirms(t, "model-a")
+		require.Len(t, confirms, alarmConfirms, "a confirm's REJECT queues no confirm of its own")
+		for _, c := range confirms {
+			assert.Equal(t, [4]any{model.FpTriggerEAlarm, confirmTriggerRefPrefix + strconv.FormatInt(done.Id, 10), int64(0), c.Id},
+				[4]any{c.TriggerKind, c.TriggerRef, c.ConfirmOf, st.EAlarmRunId}, "no review is open")
+		}
+		assert.Equal(t, [2]any{0, int64(0)}, [2]any{st.ConfirmAttempts, st.ReviewSince}, "the review closed")
+
+		inc, err := model.GetLatestFpIncident("model-a")
+		require.NoError(t, err)
+		require.NotNil(t, inc)
+		assert.JSONEq(t, fmt.Sprintf("[%d,%d]", run.Id, done.Id), inc.TriggerRunIds)
+		assert.Equal(t, [3]int64{confirmedAt, 0, 0}, [3]int64{inc.OpenedAt, inc.ResolvedAt, inc.RecoveredAt})
+		events, eventIndexes := incidentEntries(t, inc.Id)
+		require.Len(t, events, 1)
+		assert.Equal(t, IncidentBody{IncidentID: inc.Id, Model: "model-a", Event: IncidentEventOpened, At: confirmedAt,
+			TriggerLogIndexes: []int64{run.LogIndex, done.LogIndex}}, events[0])
+		assert.JSONEq(t, testJSON(t, eventIndexes), inc.LogIndexes)
+		changes, indexes = stateChangeEntries(t, "model-a")
+		require.Len(t, changes, 2)
+		assert.Equal(t, StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: judge.StatePendingReview, To: judge.StateInconsistent,
+			Reason: model.FpModelStatusReasonConfirmedReject, PurityFlags: []string{FlagL1Mismatch, FlagMixedRouting}, At: confirmedAt,
+			AuditLogIndexes: []int64{done.LogIndex}, BaselineLogIndex: baseline.LogIndex, IncidentID: inc.Id}, changes[1])
+		assert.Equal(t, [2]int64{indexes[1], indexes[1] - 1}, [2]int64{st.StateLogIndex, eventIndexes[0]},
+			"the incident entry, then the state change")
+		var attribution struct {
+			Top       string             `json:"top"`
+			Posterior map[string]float64 `json:"posterior"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(st.Attribution, &attribution))
+		assert.Equal(t, "model-b", attribution.Top, "pooled over both runs")
+		assert.Greater(t, attribution.Posterior["model-b"], 0.95)
+		var mix MixPublic
+		require.NoError(t, common.UnmarshalJsonStr(st.MixEstimate, &mix))
+		require.NotNil(t, mix.Eps)
+		assert.Equal(t, [2]any{mixG1Attributed, 1.0}, [2]any{mix.G1Source, *mix.Eps})
+		assert.JSONEq(t, fmt.Sprintf(`{"Id":%d,"Model":"model-a","Path":"e2e"}`, inc.Id),
+			noticeDetail(t, NoticeIncidentOpened, "incident:"+strconv.FormatInt(inc.Id, 10)))
+		assert.Equal(t, []string{fmt.Sprintf("model-a/inconsistent/%d", done.Id)}, diagnoses.take())
+
+		// Three PASS audits keep the model inconsistent while the incident
+		// is open.
+		for i, reason := range []string{model.FpModelStatusReasonAwaitingClearPasses, model.FpModelStatusReasonAwaitingClearPasses,
+			model.FpModelStatusReasonIncidentOpen} {
+			finishFpRun(t, rt.auditStartFixture, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2})
+			st = modelStatusOf(t, "model-a")
+			assert.Equal(t, [2]string{judge.StateInconsistent, reason}, [2]string{st.State, st.Reason}, "PASS %d", i+1)
+		}
+		changes, _ = stateChangeEntries(t, "model-a")
+		require.Len(t, changes, 4)
+		assert.Equal(t, [3]any{model.FpModelStatusReasonAwaitingClearPasses, model.FpModelStatusReasonIncidentOpen, inc.Id},
+			[3]any{changes[2].Reason, changes[3].Reason, changes[3].IncidentID})
+
+		// A refused admin action appends nothing and changes nothing.
+		now := rt.log.now.Load()
+		entries := len(requireLogConsistent(t))
+		for _, c := range []struct {
+			name   string
+			id     int64
+			action string
+			note   string
+		}{
+			{"a note naming an address", inc.Id, IncidentActionRouteChanged, "moved to https://upstream.example"},
+			{"a blank note", inc.Id, IncidentActionOther, " "},
+			{"an action of the channel diagnosis", inc.Id, IncidentActionChannelDiagnosis, "checked"},
+			{"an unknown incident", inc.Id + 100, IncidentActionOther, "checked"},
+		} {
+			assert.Error(t, AddIncidentAction(ctx, c.id, c.action, c.note, now), c.name)
+		}
+		assert.Len(t, requireLogConsistent(t), entries, "a refused action appends nothing")
+		stored, err := model.GetFpIncident(inc.Id)
+		require.NoError(t, err)
+		assert.Equal(t, inc.Actions, stored.Actions)
+		require.NoError(t, AddIncidentAction(ctx, inc.Id, IncidentActionRouteChanged, "The route was changed.", now))
+		events, _ = incidentEntries(t, inc.Id)
+		require.Len(t, events, 2)
+		assert.Equal(t, IncidentBody{IncidentID: inc.Id, Model: "model-a", Event: IncidentEventAction, At: now,
+			Action: IncidentActionRouteChanged, Note: "The route was changed."}, events[1])
+
+		// The resolution clears the model, which marks the incident
+		// recovered.
+		now = rt.log.now.Add(60)
+		require.NoError(t, ResolveIncident(ctx, inc.Id, "", now))
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]string{judge.StateConsistent, model.FpModelStatusReasonPassesInWindow}, [2]string{st.State, st.Reason})
+		stored, err = model.GetFpIncident(inc.Id)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int64{now, now}, [2]int64{stored.ResolvedAt, stored.RecoveredAt})
+		events, eventIndexes = incidentEntries(t, inc.Id)
+		var kinds []string
+		for _, e := range events {
+			kinds = append(kinds, e.Event)
+		}
+		assert.Equal(t, []string{IncidentEventOpened, IncidentEventAction, IncidentEventResolved, IncidentEventRecovered}, kinds)
+		assert.JSONEq(t, testJSON(t, eventIndexes), stored.LogIndexes)
+		var actions []map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(string(stored.Actions), &actions))
+		kinds = nil
+		for _, a := range actions {
+			kinds = append(kinds, a["kind"].(string))
+		}
+		assert.Equal(t, []string{IncidentEventOpened, IncidentEventAction, IncidentEventResolved, IncidentEventRecovered}, kinds)
+		changes, _ = stateChangeEntries(t, "model-a")
+		require.Len(t, changes, 5)
+		assert.Equal(t, [4]any{judge.StateInconsistent, judge.StateConsistent, model.FpModelStatusReasonPassesInWindow, int64(0)},
+			[4]any{changes[4].From, changes[4].To, changes[4].Reason, changes[4].IncidentID})
+		assert.Error(t, ResolveIncident(ctx, inc.Id, "", now), "already resolved")
+		assert.Empty(t, diagnoses.take())
+	})
+
+	t.Run("passive flags", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		for range 3 {
+			finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2})
+		}
+		st := modelStatusOf(t, "model-a")
+		require.Equal(t, judge.StateConsistent, st.State)
+		since := st.Since
+		changes, _ := stateChangeEntries(t, "model-a")
+		count := len(changes)
+		refresh := func(at int64) []StateChangeBody {
+			t.Helper()
+			require.NoError(t, RefreshModelState(ctx, "model-a", at))
+			changes, _ := stateChangeEntries(t, "model-a")
+			added := changes[count:]
+			count = len(changes)
+			return added
+		}
+		now := f.log.now.Add(60)
+		alarm := func(detector, flag string, expiresAt int64) {
+			t.Helper()
+			require.NoError(t, model.DB.Create(&model.FpPassiveAlarm{ModelKey: "model-a", Detector: detector, Flag: flag, ExpiresAt: expiresAt,
+				CreatedAt: now, LastSeenAt: now}).Error)
+		}
+		flagChange := func(at int64, names ...string) StateChangeBody {
+			if names == nil {
+				names = []string{}
+			}
+			return StateChangeBody{Model: "model-a", Path: model.FpPathE2E, From: judge.StateConsistent, To: judge.StateConsistent,
+				Reason: stateReasonPurityFlags, PurityFlags: names, At: at, AuditLogIndexes: []int64{}, BaselineLogIndex: changes[0].BaselineLogIndex}
+		}
+
+		alarm("usage", FlagUsageInconsistent, now+3600)
+		assert.Equal(t, []StateChangeBody{flagChange(now, FlagUsageInconsistent)}, refresh(now), "a passive flag appeared")
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, since, st.Since, "the state did not change")
+		var flags []RunPurityFlag
+		require.NoError(t, common.UnmarshalJsonStr(st.PurityFlags, &flags))
+		assert.Equal(t, []RunPurityFlag{{Name: FlagUsageInconsistent, Source: purityFlagSourcePassive, Since: now}}, flags)
+		// The same name set appends nothing, also with a second alarm of the
+		// flag.
+		assert.Empty(t, refresh(now+60))
+		alarm("usage-2", FlagUsageInconsistent, now+7200)
+		assert.Empty(t, refresh(now+120))
+		alarm("cache", FlagCacheSuspected, now+600)
+		assert.Equal(t, []StateChangeBody{flagChange(now+180, FlagCacheSuspected, FlagUsageInconsistent)}, refresh(now+180), "sorted names")
+		assert.Equal(t, []StateChangeBody{flagChange(now+601, FlagUsageInconsistent)}, refresh(now+601), "a passive flag expired")
+		assert.Empty(t, refresh(now+3601), "the second alarm keeps the flag")
+		assert.Equal(t, []StateChangeBody{flagChange(now + 7201)}, refresh(now+7201))
+		assert.Equal(t, since, modelStatusOf(t, "model-a").Since)
+	})
+
+	t.Run("confirms of a review", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		diagnoses := recordChannelDiagnoses(t)
+		reject := finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultReject, p: 0.001, layers: 2,
+			batches: []string{f.kbf[0], f.fc[0]}})
+		assert.Equal(t, model.FpBHStateProvisionalDiscovery, reject.BhState)
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [3]any{judge.StatePendingReview, model.FpModelStatusReasonReviewPending, 1}, [3]any{st.State, st.Reason, st.ConfirmAttempts})
+		assert.Equal(t, []string{fmt.Sprintf("model-a/pending/%d", reject.Id), fmt.Sprintf("model-a/reject/%d", reject.Id)}, diagnoses.take())
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		assert.Equal(t, [2]any{model.FpTriggerReject, reject.Id}, [2]any{confirms[0].TriggerKind, confirms[0].ConfirmOf})
+
+		// Inconclusive confirms are retried while the review stays open, up
+		// to the review's cap of three confirms; then root is told.
+		for attempt := 1; attempt <= 3; attempt++ {
+			done := finishPendingFpRun(t, f, confirms[0].Id, finishedRun{result: judge.ResultInconclusive, batches: []string{f.kbf[1], f.fc[1]}})
+			assert.Equal(t, model.FpBHStateNone, done.BhState)
+			st = modelStatusOf(t, "model-a")
+			assert.Equal(t, [2]string{judge.StatePendingReview, model.FpModelStatusReasonReviewPending}, [2]string{st.State, st.Reason})
+			next := pendingConfirms(t, "model-a")
+			if attempt < 3 {
+				require.Len(t, next, 1, "attempt %d", attempt)
+				assert.Equal(t, [4]any{model.FpTriggerConfirmRetry, confirmTriggerRefPrefix + strconv.FormatInt(done.Id, 10), reject.Id, attempt + 1},
+					[4]any{next[0].TriggerKind, next[0].TriggerRef, next[0].ConfirmOf, st.ConfirmAttempts}, "attempt %d", attempt)
+				assert.Empty(t, noticeDetail(t, NoticeConfirmUnresolved, "model:model-a"))
+				confirms = next
+				continue
+			}
+			assert.Empty(t, next, "the review's confirms are used up")
+			assert.Equal(t, 3, st.ConfirmAttempts)
+			assert.JSONEq(t, fmt.Sprintf(`{"Model":"model-a","Run":%d,"Attempts":3}`, done.Id),
+				noticeDetail(t, NoticeConfirmUnresolved, "model:model-a"))
+		}
+
+		// A confirm PASS on a batch of the review leaves it open; one on
+		// other batches closes it.
+		id, created, err := EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerManual})
+		require.NoError(t, err)
+		require.True(t, created)
+		assert.Equal(t, reject.Id, getFpRun(t, id).ConfirmOf)
+		finishPendingFpRun(t, f, id, finishedRun{result: judge.ResultPass, p: 0.6, layers: 2, batches: []string{f.kbf[0], f.fc[2]}})
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [3]any{judge.StatePendingReview, reject.FinishedAt, 3}, [3]any{st.State, st.ReviewSince, st.ConfirmAttempts})
+		id, created, err = EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerManual})
+		require.NoError(t, err)
+		require.True(t, created)
+		closing := finishPendingFpRun(t, f, id, finishedRun{result: judge.ResultPass, p: 0.6, layers: 2, batches: []string{f.kbf[2], f.fc[2]}})
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [4]any{judge.StateInsufficient, model.FpModelStatusReasonTooFewPasses, int64(0), 0},
+			[4]any{st.State, st.Reason, st.ReviewSince, st.ConfirmAttempts}, "the review closed")
+		changes, _ := stateChangeEntries(t, "model-a")
+		last := changes[len(changes)-1]
+		assert.Equal(t, [4]any{judge.StatePendingReview, judge.StateInsufficient, closing.MonitoredAt, []int64{}},
+			[4]any{last.From, last.To, last.At, last.AuditLogIndexes}, "unlogged runs are not cited")
+		assert.Empty(t, diagnoses.take())
+		assert.Empty(t, pendingConfirms(t, "model-a"))
+	})
+
+	// zRuns inserts five PASS runs of another model, p 0.9, that finish
+	// after the clock advanced; they count in the day's BH pass.
+	zRuns := func(t *testing.T, f *auditStartFixture) {
+		t.Helper()
+		for range 5 {
+			insertFinishedRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.9, layers: 2, modelKey: "model-z"})
+		}
+	}
+
+	t.Run("provisional BH dismissal", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		diagnoses := recordChannelDiagnoses(t)
+		zRuns(t, f)
+		reject := finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultReject, p: 0.009, layers: 2,
+			batches: []string{f.kbf[0]}})
+		assert.Equal(t, model.FpBHStateProvisionalDismissed, reject.BhState, "0.009 is no discovery among six p-values")
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [3]any{judge.StateInsufficient, model.FpModelStatusReasonReviewUnconfirmed, reject.FinishedAt},
+			[3]any{st.State, st.Reason, st.ReviewSince})
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1, "every REJECT queues a confirm")
+		assert.Equal(t, model.FpTriggerReject, confirms[0].TriggerKind)
+		assert.Equal(t, []string{fmt.Sprintf("model-a/reject/%d", reject.Id)}, diagnoses.take(), "no pending review")
+	})
+
+	t.Run("final BH dismissal", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		reject := finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultReject, p: 0.009, layers: 2,
+			batches: []string{f.kbf[0]}})
+		assert.Equal(t, model.FpBHStateProvisionalDiscovery, reject.BhState)
+		require.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
+		zRuns(t, f)
+		dayEnd := BudgetDayStart(reject.FinishedAt) + 86400
+
+		// Until 00:15 UTC the day's final pass waits.
+		summary, err := RunMaintenance(ctx, dayEnd+10*60)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{0, 0}, [2]int{summary.BHDays, summary.BHRuns})
+		assert.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
+		assert.Equal(t, 1, summary.RunsMissed, "the confirm's window passed")
+
+		final := dayEnd + bhFinalDelaySeconds + 60
+		summary, err = RunMaintenance(ctx, final)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{1, 6}, [2]int{summary.BHDays, summary.BHRuns})
+		assert.Equal(t, model.FpBHStateDismissed, getFpRun(t, reject.Id).BhState)
+		var dismissed int64
+		require.NoError(t, model.DB.Model(&model.FpRun{}).Where("bh_state = ?", model.FpBHStateDismissed).Count(&dismissed).Error)
+		assert.Equal(t, int64(6), dismissed)
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]string{judge.StateInsufficient, model.FpModelStatusReasonReviewUnconfirmed}, [2]string{st.State, st.Reason})
+		changes, _ := stateChangeEntries(t, "model-a")
+		last := changes[len(changes)-1]
+		assert.Equal(t, [4]any{judge.StatePendingReview, judge.StateInsufficient, model.FpModelStatusReasonReviewUnconfirmed, final},
+			[4]any{last.From, last.To, last.Reason, last.At})
+
+		summary, err = RunMaintenance(ctx, final+3600)
+		require.NoError(t, err)
+		assert.Zero(t, summary.BHDays, "the day is final")
+	})
+
+	t.Run("e-value monitor", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+
+		// A run without a valid layer is neither monitored nor in the BH
+		// pass.
+		none := finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultInconclusive})
+		assert.Equal(t, [3]any{model.FpBHStateNone, 0.0, true}, [3]any{none.BhState, none.EValue, none.MonitoredAt > 0})
+		assert.Zero(t, modelStatusOf(t, "model-a").EValue)
+
+		e := 0.0
+		pass := func() *model.FpRun {
+			t.Helper()
+			run := finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.02, layers: 2})
+			e, _ = judge.UpdateEValue(e, 0.02, def.Thresholds)
+			assert.InDelta(t, e, run.EValue, 1e-9)
+			assert.InDelta(t, e, modelStatusOf(t, "model-a").EValue, 1e-9)
+			return run
+		}
+		for range 3 {
+			pass()
+		}
+		assert.Empty(t, pendingConfirms(t, "model-a"))
+		alarmed := pass()
+		require.GreaterOrEqual(t, alarmed.EValue, 100.0)
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [5]any{model.FpTriggerEAlarm, confirmTriggerRefPrefix + strconv.FormatInt(alarmed.Id, 10), int64(0), 0, confirms[0].Id},
+			[5]any{confirms[0].TriggerKind, confirms[0].TriggerRef, confirms[0].ConfirmOf, st.ConfirmAttempts, st.EAlarmRunId})
+
+		// While its confirm is pending the repeated alarm adds nothing.
+		pass()
+		again := pendingConfirms(t, "model-a")
+		require.Len(t, again, 1)
+		assert.Equal(t, confirms[0].Id, again[0].Id)
+		assert.Empty(t, decodeAuditProgress(&again[0]).Joined)
+
+		// An inconclusive alarm confirm keeps the e-value and frees the next
+		// alarm.
+		finishPendingFpRun(t, f, confirms[0].Id, finishedRun{result: judge.ResultInconclusive})
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]any{int64(0), e}, [2]any{st.EAlarmRunId, st.EValue})
+		pass()
+		confirms = pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		assert.Equal(t, [2]any{model.FpTriggerEAlarm, confirms[0].Id}, [2]any{confirms[0].TriggerKind, modelStatusOf(t, "model-a").EAlarmRunId})
+
+		// A conclusive alarm confirm resets the monitor.
+		done := finishPendingFpRun(t, f, confirms[0].Id, finishedRun{result: judge.ResultPass, p: 0.5, layers: 2})
+		e, _ = judge.UpdateEValue(e, 0.5, def.Thresholds)
+		assert.InDelta(t, e, done.EValue, 1e-9, "the run keeps the value it raised")
+		st = modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]any{0.0, int64(0)}, [2]any{st.EValue, st.EAlarmRunId})
+		e = 0
+		pass()
+		assert.Empty(t, pendingConfirms(t, "model-a"))
+	})
+
+	t.Run("baseline choice and notes", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		for range 3 {
+			finishFpRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2})
+		}
+		now := f.log.now.Load()
+		st := modelStatusOf(t, "model-a")
+		require.Equal(t, judge.StateConsistent, st.State)
+		assert.InDelta(t, float64(now-(logTestNow-500))/86400, st.BaselineAgeDays, 1e-9)
+		assert.JSONEq(t, `{"indistinguishable_from":[]}`, st.Notes)
+
+		openRouterData := maps.Clone(f.data)
+		openRouterData["source_type"] = SourceTypeOpenRouter
+		openRouter := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOpenRouter, ReferenceId: 99, MethodVersion: f.version,
+			CapturedAt: now, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, openRouterData)), LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpBaseline(model.DB, openRouter))
+		for _, c := range []struct {
+			name          string
+			official      map[string]any
+			baseline      int64
+			source        string
+			state, reason string
+		}{
+			{"a fresh official baseline", nil, f.baseline.Id, SourceTypeOfficial, judge.StateConsistent, model.FpModelStatusReasonPassesInWindow},
+			{"a stale official baseline wins over a fresh OpenRouter one", map[string]any{"status": model.FpBaselineStatusStale},
+				f.baseline.Id, SourceTypeOfficial, judge.StateInsufficient, model.FpModelStatusReasonBaselineStale},
+			{"an official baseline past the freshness limit", map[string]any{"status": model.FpBaselineStatusActive, "captured_at": now - 15*86400},
+				f.baseline.Id, SourceTypeOfficial, judge.StateInsufficient, model.FpModelStatusReasonBaselineStale},
+			{"without an official candidate", map[string]any{"status": model.FpBaselineStatusSuperseded, "captured_at": logTestNow - 500},
+				openRouter.Id, SourceTypeOpenRouter, judge.StateConsistent, model.FpModelStatusReasonPassesInWindow},
+		} {
+			if c.official != nil {
+				require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, c.official))
+			}
+			require.NoError(t, RefreshModelState(ctx, "model-a", now))
+			st = modelStatusOf(t, "model-a")
+			assert.Equal(t, [4]any{c.baseline, c.source, c.state, c.reason}, [4]any{st.BaselineId, st.BaselineSource, st.State, st.Reason}, c.name)
+		}
+
+		// indistinguishable_from: the discriminators of the model's family
+		// that the calibration does not tell apart, or never measured.
+		require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"status": model.FpBaselineStatusActive}))
+		data := maps.Clone(f.data)
+		data["discriminators"] = []any{
+			map[string]any{"reference_id": 70, "model_key": "model-c", "vendor": VendorOpenAI, "source_type": SourceTypeOfficial},
+			map[string]any{"reference_id": 71, "model_key": "model-d", "vendor": VendorOpenAI, "source_type": SourceTypeOfficial},
+			map[string]any{"reference_id": 72, "model_key": "model-e", "vendor": VendorGoogle, "source_type": SourceTypeOfficial},
+		}
+		f.setData(t, data)
+		require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"calibration": `{"distinguish":{"model-c":0.99,"model-d":0.2}}`}))
+		require.NoError(t, RefreshModelState(ctx, "model-a", now))
+		assert.JSONEq(t, `{"indistinguishable_from":["model-d"]}`, modelStatusOf(t, "model-a").Notes, "the baseline's vendor")
+		require.NoError(t, model.UpdateFpAuditTarget(f.target.Id, map[string]any{"family": VendorGoogle}))
+		require.NoError(t, RefreshModelState(ctx, "model-a", now))
+		assert.JSONEq(t, `{"indistinguishable_from":["model-e"]}`, modelStatusOf(t, "model-a").Notes, "the target's family")
+	})
+
+	t.Run("maintenance replay and sweep", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		// The schedule of the system tasks (dr §17): the e2e task runs for
+		// an enabled target and ticks fast while a run is due, its answers
+		// cached.
+		resetAuditTaskCache()
+		t.Cleanup(resetAuditTaskCache)
+		e2eTask, maintenanceTask, referenceTask := model.SystemTaskTypeFingerprintE2E, model.SystemTaskTypeFingerprintMaintenance,
+			model.SystemTaskTypeFingerprintReference
+		assert.Equal(t, [6]any{true, 10 * time.Minute, true, time.Hour, true, time.Hour},
+			[6]any{AuditTaskEnabled(e2eTask), AuditTaskInterval(e2eTask), AuditTaskEnabled(maintenanceTask), AuditTaskInterval(maintenanceTask),
+				AuditTaskEnabled(referenceTask), AuditTaskInterval(referenceTask)}, "no run is due")
+
+		// A run a crash left running, and one whose pipeline never ran.
+		orphan := rt.newRun(t, model.FpRunKindE2E, now)
+		assert.Equal(t, 10*time.Minute, AuditTaskInterval(e2eTask), "cached for 15 s")
+		rt.log.now.Add(15)
+		assert.Equal(t, 15*time.Second, AuditTaskInterval(e2eTask), "an e2e run is due")
+		out, err := StartAuditRun(rt.ctx, orphan.Id, now)
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		unmonitored := insertFinishedRun(t, rt.auditStartFixture, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2})
+		now = rt.log.now.Add(2 * 3600)
+		// A run whose window passed unstarted, and one still due.
+		missed := rt.newRun(t, model.FpRunKindE2E, now-3600)
+		due := rt.newRun(t, model.FpRunKindConfirm, now+600)
+		var daily []int64
+		previous := dailyChannelDiagnosis
+		dailyChannelDiagnosis = func(_ context.Context, at int64) (int, error) {
+			daily = append(daily, at)
+			return 2, nil
+		}
+		t.Cleanup(func() { dailyChannelDiagnosis = previous })
+
+		summary, err := RunMaintenance(rt.ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, [5]int{1, 1, 1, 2, 0}, [5]int{summary.RunsInterrupted, summary.RunsMissed, summary.RunsReplayed,
+			summary.ChannelDiagnoses, summary.Errors})
+		run := rt.run(t, orphan.Id)
+		assert.Equal(t, [3]any{model.FpRunStatusFailed, judge.ResultInconclusive, AuditStopInterrupted}, [3]any{run.Status, run.Result, run.DecisionReason})
+		assert.Equal(t, [2]string{model.FpRunStatusCancelled, model.FpRunStatusPending}, [2]string{rt.run(t, missed.Id).Status, rt.run(t, due.Id).Status})
+		replayed := rt.run(t, unmonitored.Id)
+		assert.Equal(t, [2]any{now, model.FpBHStateProvisionalDismissed}, [2]any{replayed.MonitoredAt, replayed.BhState})
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [3]any{run.FinishedAt, 2, 1}, [3]any{st.LastRunAt, st.Runs7d, st.Pass7d}, "the interrupted run is decided")
+
+		summary, err = RunMaintenance(rt.ctx, now+60)
+		require.NoError(t, err)
+		assert.Equal(t, [3]int{0, 0, 0}, [3]int{summary.RunsInterrupted, summary.RunsMissed, summary.RunsReplayed}, "nothing is left")
+		assert.Equal(t, []int64{now, now + 60}, daily)
+
+		// A lab instance queues no daily channel diagnosis.
+		deps := *configuredDeps.Load()
+		deps.E2ELabOrigin = "https://lab.example.com"
+		Configure(deps)
+		summary, err = RunMaintenance(rt.ctx, now+120)
+		require.NoError(t, err)
+		assert.Zero(t, summary.ChannelDiagnoses)
+		assert.Len(t, daily, 2)
+
+		// The reference task ticks fast while a drift run runs; the e2e task
+		// stops without an enabled target or an active e2e run.
+		require.NoError(t, model.CreateFpRun(&model.FpRun{Kind: model.FpRunKindDrift, ModelKey: "model-a", Status: model.FpRunStatusRunning,
+			StartedAt: now, LogIndex: model.FpLogIndexNone}))
+		assert.Equal(t, 15*time.Second, AuditTaskInterval(referenceTask))
+		require.NoError(t, model.UpdateFpAuditTarget(rt.target.Id, map[string]any{"enabled": false}))
+		rt.log.now.Store(now + 3600)
+		assert.Equal(t, [2]any{false, 10 * time.Minute}, [2]any{AuditTaskEnabled(e2eTask), AuditTaskInterval(e2eTask)})
 	})
 }
