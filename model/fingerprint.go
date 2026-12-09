@@ -3531,6 +3531,116 @@ func MergeFpPassiveStat(key FpPassiveStatKey, apply func(row *FpPassiveStat) err
 	})
 }
 
+// FpPassiveDailyNode is the node_id of the daily fp_passive_stats rows the
+// rollup writes; "@" is not a hostname character, so no node takes it.
+const FpPassiveDailyNode = "@daily"
+
+// ListFpPassiveStatsHourly returns up to limit hourly rows (node_id other
+// than FpPassiveDailyNode) with bucket_hour in [from, to] and an id above
+// afterID, in id order: the detectors read their windows in pages.
+func ListFpPassiveStatsHourly(from, to, afterID int64, limit int) ([]FpPassiveStat, error) {
+	rows := []FpPassiveStat{}
+	query := DB.Where("bucket_hour >= ? AND bucket_hour <= ? AND node_id <> ? AND id > ?", from, to, FpPassiveDailyNode, afterID).Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	err := query.Find(&rows).Error
+	return rows, err
+}
+
+// ListFpPassiveStatsHourlyBefore returns up to limit hourly rows with
+// bucket_hour before cut, oldest first: the rollup's sources.
+func ListFpPassiveStatsHourlyBefore(cut int64, limit int) ([]FpPassiveStat, error) {
+	rows := []FpPassiveStat{}
+	query := DB.Where("bucket_hour < ? AND node_id <> ?", cut, FpPassiveDailyNode).Order("bucket_hour, id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	err := query.Find(&rows).Error
+	return rows, err
+}
+
+// RollupFpPassiveStats merges the hourly rows ids into the daily row of key
+// (node_id FpPassiveDailyNode) in one transaction and returns how many it
+// merged: it inserts the daily row with zero counters unless it exists
+// (the OnConflict path of MergeFpPassiveStat), reads it with lockForUpdate,
+// then reads the hourly rows that still exist with lockForUpdate, lets apply
+// merge them into the daily row in memory, writes it back and deletes those
+// hourly rows by id. When none of them is left (an earlier rollup took
+// them), nothing is written. A crash rolls everything back, so the step can
+// be repeated. apply must not use DB.
+func RollupFpPassiveStats(key FpPassiveStatKey, ids []int64, apply func(daily *FpPassiveStat, sources []FpPassiveStat) error, now int64) (int64, error) {
+	if key.NodeId != FpPassiveDailyNode || key.ModelKey == "" {
+		return 0, errors.New("fp_passive_stats: a rollup writes a daily row of a model")
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	errNothing := errors.New("fp_passive_stats: nothing to roll up")
+	var rolled int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		empty := FpPassiveStat{BucketHour: key.BucketHour, NodeId: key.NodeId, ChannelId: key.ChannelId, ModelKey: key.ModelKey, UpdatedAt: now}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&empty).Error; err != nil {
+			return err
+		}
+		var daily FpPassiveStat
+		if err := lockForUpdate(tx).
+			Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
+				key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).
+			First(&daily).Error; err != nil {
+			return err
+		}
+		var sources []FpPassiveStat
+		if err := lockForUpdate(tx).Where("id IN ? AND node_id <> ?", ids, FpPassiveDailyNode).Order("id").Find(&sources).Error; err != nil {
+			return err
+		}
+		if len(sources) == 0 {
+			return errNothing
+		}
+		id := daily.Id
+		if err := apply(&daily, sources); err != nil {
+			return err
+		}
+		daily.Id = id
+		daily.BucketHour, daily.NodeId, daily.ChannelId, daily.ModelKey = key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey
+		daily.UpdatedAt = now
+		if err := tx.Model(&daily).Select("*").Omit("id").UpdateColumns(&daily).Error; err != nil {
+			return err
+		}
+		sourceIDs := make([]int64, len(sources))
+		for i := range sources {
+			sourceIDs[i] = sources[i].Id
+		}
+		result := tx.Where("id IN ?", sourceIDs).Delete(&FpPassiveStat{})
+		rolled = result.RowsAffected
+		return result.Error
+	})
+	if errors.Is(err, errNothing) {
+		return 0, nil
+	}
+	return rolled, err
+}
+
+// DeleteFpPassiveDailyStatsBefore deletes up to limit daily rows whose day
+// starts before cut and returns how many it deleted. The ids are selected
+// first and deleted by id list, two statements, because MySQL refuses LIMIT
+// inside an IN subquery.
+func DeleteFpPassiveDailyStatsBefore(cut int64, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	var ids []int64
+	if err := DB.Model(&FpPassiveStat{}).Where("node_id = ? AND bucket_hour < ?", FpPassiveDailyNode, cut).
+		Order("id").Limit(limit).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := DB.Where("id IN ?", ids).Delete(&FpPassiveStat{})
+	return result.RowsAffected, result.Error
+}
+
 // FpPassiveAlarmFilter selects alarms; empty fields match everything, and
 // the model key matches exactly.
 type FpPassiveAlarmFilter struct {
@@ -3677,6 +3787,19 @@ func LastFpPassiveConfirm(modelKey string) (*FpPassiveAlarm, error) {
 	return &alarms[0], nil
 }
 
+// ListUnhandledFpPassiveAlarms returns up to limit unexpired alarms whose
+// action is still empty (a task that died between the insert and the
+// action), oldest first.
+func ListUnhandledFpPassiveAlarms(now int64, limit int) ([]FpPassiveAlarm, error) {
+	alarms := []FpPassiveAlarm{}
+	query := DB.Where("action = ? AND expires_at > ?", "", now).Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	err := query.Find(&alarms).Error
+	return alarms, err
+}
+
 // DeleteFpPassiveAlarmsBefore deletes the alarms that expired before cut and
 // returns how many it deleted.
 func DeleteFpPassiveAlarmsBefore(cut int64) (int64, error) {
@@ -3688,28 +3811,45 @@ func DeleteFpPassiveAlarmsBefore(cut int64) (int64, error) {
 // and marks the reference's previously active framings superseded, in one
 // transaction. It sets Status, and CreatedAt when it is 0.
 func ActivateFpTokenFraming(f *FpTokenFraming) error {
+	f.Status = FpTokenFramingStatusActive
+	return DB.Transaction(func(tx *gorm.DB) error { return StoreFpTokenFramingTx(tx, f) })
+}
+
+// StoreFpTokenFramingTx inserts f with tx (a transaction), setting CreatedAt
+// when it is 0. A framing with status active (or an empty status, which
+// becomes active) first marks the reference's active framings superseded,
+// read with lockForUpdate; an invalid framing is inserted as it is and
+// supersedes nothing. It locks only fp_token_framings rows.
+func StoreFpTokenFramingTx(tx *gorm.DB, f *FpTokenFraming) error {
 	if f.ReferenceId == 0 {
 		return errors.New("fp_token_framings.reference_id is required")
 	}
 	if f.CreatedAt == 0 {
 		f.CreatedAt = common.GetTimestamp()
 	}
-	f.Status = FpTokenFramingStatusActive
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var ids []int64
-		if err := lockForUpdate(tx).Model(&FpTokenFraming{}).
-			Where("reference_id = ? AND status = ?", f.ReferenceId, FpTokenFramingStatusActive).
-			Pluck("id", &ids).Error; err != nil {
+	if f.Status == "" {
+		f.Status = FpTokenFramingStatusActive
+	}
+	switch f.Status {
+	case FpTokenFramingStatusInvalid:
+		return tx.Create(f).Error
+	case FpTokenFramingStatusActive:
+	default:
+		return fmt.Errorf("fp_token_framings: a new framing cannot be %s", f.Status)
+	}
+	var ids []int64
+	if err := lockForUpdate(tx).Model(&FpTokenFraming{}).
+		Where("reference_id = ? AND status = ?", f.ReferenceId, FpTokenFramingStatusActive).
+		Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		if err := tx.Model(&FpTokenFraming{}).Where("id IN ?", ids).
+			Update("status", FpTokenFramingStatusSuperseded).Error; err != nil {
 			return err
 		}
-		if len(ids) > 0 {
-			if err := tx.Model(&FpTokenFraming{}).Where("id IN ?", ids).
-				Update("status", FpTokenFramingStatusSuperseded).Error; err != nil {
-				return err
-			}
-		}
-		return tx.Create(f).Error
-	})
+	}
+	return tx.Create(f).Error
 }
 
 // GetActiveFpTokenFraming returns the active framing of the reference, or

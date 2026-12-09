@@ -993,5 +993,19 @@
   "fingerprint baseline_stale notice of baseline %d could not be sent: %v": "指纹基准 %d 的过期提醒发送失败：%v",
   "fingerprint model state of %s could not be refreshed after drift run %d: %v": "指纹模型 %s 的状态在漂移运行 %d 之后未能刷新：%v",
   "fingerprint drift runs of baseline %d could not be read: %v": "指纹基准 %d 的漂移运行无法读取：%v",
-  "fingerprint drift_failed notice of baseline %d could not be sent: %v": "指纹基准 %d 的漂移检查失败提醒发送失败：%v"
+  "fingerprint drift_failed notice of baseline %d could not be sent: %v": "指纹基准 %d 的漂移检查失败提醒发送失败：%v",
+  "fingerprint token framing %d cannot be read; the L1 derivation is used: %v": "指纹 token 分帧 %d 无法读取，改用 L1 推导：%v",
+  "fingerprint framing run %d panicked (%T)": "指纹分帧测量运行 %d 发生 panic（%T）",
+  "fingerprint framing run %d: cannot record its end: %v": "指纹分帧测量运行 %d：无法记录运行结束：%v",
+  "fingerprint framing run %d %s: %s": "指纹分帧测量运行 %d %s：%s",
+  "fingerprint passive: the model index refresh had %d errors": "指纹被动观察：模型索引刷新出现 %d 个错误",
+  "fingerprint passive worker recovered from a panic (%T)": "指纹被动观察工作协程发生 panic，已恢复（%T）",
+  "fingerprint passive: flush of %d cells failed, %d kept, %d dropped: %s": "指纹被动观察：%d 个统计单元写入失败，保留 %d 个，丢弃 %d 个：%s",
+  "fingerprint passive: column %s of fp_passive_stats row %d could not be read and was replaced by the new counts": "指纹被动观察：fp_passive_stats 第 %[2]d 行的 %[1]s 列无法读取，已用新计数替换",
+  "fingerprint passive: %d unreadable columns of fp_passive_stats were left out of the detectors": "指纹被动观察：fp_passive_stats 中 %d 个无法读取的列未参与检测",
+  "fingerprint passive: %d confirm audits could not be enqueued": "指纹被动观察：%d 个确认审计未能加入队列",
+  "fingerprint passive: %d channel diagnoses could not be enqueued": "指纹被动观察：%d 个渠道诊断未能加入队列",
+  "fingerprint passive alarm %d: model %s channel %d detector %s action %s": "指纹被动告警 %d：模型 %s，渠道 %d，检测器 %s，处理 %s",
+  "fingerprint passive alarm %d: the root notice failed: %v": "指纹被动告警 %d：发送给超级管理员的提醒失败：%v",
+  "fingerprint passive: column %s of fp_passive_stats row %d could not be read and was left out of the rollup": "指纹被动观察：fp_passive_stats 第 %[2]d 行的 %[1]s 列无法读取，未计入按日汇总"
 }
