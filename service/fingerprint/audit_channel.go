@@ -356,7 +356,8 @@ func oldestDiagnosedFirst(tx *gorm.DB, modelKey string, candidates []ChannelCand
 // StartChannelRun starts a pending channel run at now (dr §12.2), in one
 // transaction that locks the model's status row first: it claims the run,
 // passes the gates (feature, lab instance, method, baseline freshness and
-// compatibility, target, log gate 0), re-reads the reused batches under
+// compatibility, target, log gate 0, a priced reference under USD caps),
+// re-reads the reused batches under
 // lock (active or retired and committed; a revealed batch's layer is
 // skipped batch_revealed, any other no_fresh_batch, and a run without a KBF
 // or FC layer left is refused no_fresh_batches), plans one L1 round, the
@@ -455,7 +456,7 @@ func scheduledAuditsAhead(now int64) (Amount, error) {
 		}
 		cost, ok := costs[r.ModelKey]
 		if !ok {
-			if cost, err = auditExpectedCost(def, r.ModelKey); err != nil {
+			if cost, _, err = auditExpectedCost(def, r.ModelKey); err != nil {
 				return Amount{}, err
 			}
 			costs[r.ModelKey] = cost
@@ -539,6 +540,9 @@ func (c *channelStart) begin() error {
 			return refuse(AuditGateLogNotReady)
 		}
 		return err
+	}
+	if referenceUnpriced(c.s, c.prep.price) {
+		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(c.baseline.ReferenceId, run.ModelKey))
 	}
 	if err := c.lockBatches(); err != nil {
 		return err

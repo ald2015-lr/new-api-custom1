@@ -6797,6 +6797,7 @@
     "Setting {{key}} must be a number greater than {{min}} and at most {{max}}": "設定 {{key}} は {{min}} より大きく {{max}} 以下の数値である必要があります",
     "Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials": "設定 {{key}} は https://api.example.com のような https のオリジンにしてください。パス、クエリ、認証情報は含められません",
     "Setting {{key}} must be an integer between {{min}} and {{max}}": "設定 {{key}} は {{min}} から {{max}} までの整数である必要があります",
+    "Setting {{key}} must be one of {{values}}": "設定 {{key}} は {{values}} のいずれかである必要があります",
     "Setting {{key}} must list at least {{min}} https calendars on different hosts": "設定 {{key}} には、異なるホスト上の https カレンダーを少なくとも {{min}} 個指定する必要があります",
     "Setting Key": "設定キー",
     "Setting saved": "設定が保存されました",

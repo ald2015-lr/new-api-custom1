@@ -1567,6 +1567,10 @@ func (t *auditTick) dispatchSimple(rc *auditRunCtx, row model.FpRunRequest, stat
 	} else {
 		resp, sendErr = rc.send(rc.exec, req)
 		charge = ChargeOf(req, resp, sendErr, rc.price)
+		if rc.probeSide() == BudgetSideReference {
+			// A drift check's request goes to the reference.
+			charge = ReferenceChargeOf(req, resp, sendErr, rc.price)
+		}
 	}
 	now := t.now()
 	class := ClassifyE2EFailure(resp, sendErr)

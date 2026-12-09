@@ -53,9 +53,17 @@ type FingerprintSetting struct {
 	AlphaAudit   float64 `json:"alpha_audit"`
 	AlphaMonitor float64 `json:"alpha_monitor"`
 	BHQ          float64 `json:"bh_q"`
-	// Daily token budgets of the audited paths and of the reference sources.
-	DailyE2ETokenBudget       int `json:"daily_e2e_token_budget"`
-	DailyReferenceTokenBudget int `json:"daily_reference_token_budget"`
+	// BudgetUnit is the unit of the daily caps of the audited paths and of
+	// the reference sources, per UTC day: "usd" caps the booked USD at
+	// DailyE2EUSDBudget and DailyReferenceUSDBudget, with the token budgets
+	// as optional second caps (0: none); "tokens" caps tokens only, a token
+	// budget of 0 taking the former defaults. Tokens and USD are recorded in
+	// both units.
+	BudgetUnit                string  `json:"budget_unit"`
+	DailyE2EUSDBudget         float64 `json:"daily_e2e_usd_budget"`
+	DailyReferenceUSDBudget   float64 `json:"daily_reference_usd_budget"`
+	DailyE2ETokenBudget       int     `json:"daily_e2e_token_budget"`
+	DailyReferenceTokenBudget int     `json:"daily_reference_token_budget"`
 	// FillerRatio is the number of filler requests sent per probe request.
 	FillerRatio float64 `json:"filler_ratio"`
 	// PassiveSampleRate is the share of real traffic the passive statistics
@@ -177,8 +185,11 @@ var defaultFingerprintSetting = FingerprintSetting{
 	AlphaAudit:                   0.01,
 	AlphaMonitor:                 0.01,
 	BHQ:                          0.05,
-	DailyE2ETokenBudget:          3_000_000,
-	DailyReferenceTokenBudget:    500_000,
+	BudgetUnit:                   FingerprintBudgetUnitUSD,
+	DailyE2EUSDBudget:            5,
+	DailyReferenceUSDBudget:      2,
+	DailyE2ETokenBudget:          0,
+	DailyReferenceTokenBudget:    0,
 	FillerRatio:                  1.0,
 	PassiveSampleRate:            0.05,
 	SelfTestEnabled:              false,
@@ -293,8 +304,8 @@ var fingerprintBoolOptions = []string{
 // layer's 8 tested questions (method activation checks them again).
 var fingerprintIntOptions = map[string]fingerprintIntOption{
 	"audits_per_model_per_day":           {1, 48, func(s *FingerprintSetting) *int { return &s.AuditsPerModelPerDay }},
-	"daily_e2e_token_budget":             {1, 2_000_000_000, func(s *FingerprintSetting) *int { return &s.DailyE2ETokenBudget }},
-	"daily_reference_token_budget":       {1, 2_000_000_000, func(s *FingerprintSetting) *int { return &s.DailyReferenceTokenBudget }},
+	"daily_e2e_token_budget":             {0, 2_000_000_000, func(s *FingerprintSetting) *int { return &s.DailyE2ETokenBudget }},
+	"daily_reference_token_budget":       {0, 2_000_000_000, func(s *FingerprintSetting) *int { return &s.DailyReferenceTokenBudget }},
 	"self_test_per_user_per_hour":        {1, 1000, func(s *FingerprintSetting) *int { return &s.SelfTestPerUserPerHour }},
 	"self_test_per_user_per_day":         {1, 10000, func(s *FingerprintSetting) *int { return &s.SelfTestPerUserPerDay }},
 	"self_test_per_target_host_per_hour": {1, 10000, func(s *FingerprintSetting) *int { return &s.SelfTestPerTargetHostPerHour }},
@@ -349,6 +360,9 @@ var fingerprintFloatOptions = map[string]fingerprintFloatOption{
 	"registration_max_usd":  {0, 10000, true, func(s *FingerprintSetting) *float64 { return &s.RegistrationMaxUSD }},
 	"confirm_reserve_share": {0, 0.9, false, func(s *FingerprintSetting) *float64 { return &s.ConfirmReserveShare }},
 	"budget_reserve_factor": {1, 10, false, func(s *FingerprintSetting) *float64 { return &s.BudgetReserveFactor }},
+	// The USD caps are positive: under budget_unit usd they are the caps.
+	"daily_e2e_usd_budget":       {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.DailyE2EUSDBudget }},
+	"daily_reference_usd_budget": {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.DailyReferenceUSDBudget }},
 }
 
 var fingerprintStringOptions = map[string]fingerprintStringOption{
@@ -369,15 +383,38 @@ var fingerprintStringOptions = map[string]fingerprintStringOption{
 		func(s *FingerprintSetting) *string { return &s.E2EBaseURL },
 	},
 	"e2e_client_profiles": {validateFingerprintClientProfiles, func(s *FingerprintSetting) *string { return &s.E2EClientProfiles }},
+	"budget_unit": {
+		fingerprintEnumOption(FingerprintBudgetUnitUSD, FingerprintBudgetUnitTokens),
+		func(s *FingerprintSetting) *string { return &s.BudgetUnit },
+	},
 }
 
-// fingerprintReservedOptions names settings of pending operator decisions;
-// they are refused so that no row is stored before their meaning is fixed.
-// They are not fields and nothing reads them.
+// Values of the setting budget_unit.
+const (
+	FingerprintBudgetUnitUSD    = "usd"
+	FingerprintBudgetUnitTokens = "tokens"
+)
+
+// fingerprintEnumOption is the validator of a text setting that takes one
+// of values, compared exactly.
+func fingerprintEnumOption(values ...string) func(key, value string) error {
+	return func(key, value string) error {
+		if slices.Contains(values, value) {
+			return nil
+		}
+		return common.NewMessage("Setting {{key}} must be one of {{values}}", map[string]any{"key": key, "values": strings.Join(values, ", ")})
+	}
+}
+
+// fingerprintReservedOptions names settings that are refused so that no row
+// is stored before their meaning is fixed. They are not fields and nothing
+// reads them. Probe disguise (decision 2) and the effort-pin and
+// long-context checks (decision 5) are decided: not now. Rotating the audit
+// account on a schedule is not decided. The filler names wait for the
+// filler source.
 var fingerprintReservedOptions = []string{
 	"filler_source", "filler_corpus_version",
 	"disguise_enabled", "disguise_version",
-	"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget",
 	"effort_pin_check_enabled", "effort_pin_checks_per_model_per_day",
 	"long_context_check_enabled", "long_context_checks_per_model_per_day", "long_context_input_tokens",
 	"audit_account_rotation_days",

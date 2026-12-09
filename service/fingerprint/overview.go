@@ -43,6 +43,10 @@ const (
 	OverviewWarningAnchorOverdue         = "anchor_overdue"
 	OverviewWarningLineupReviewPending   = "lineup_review_pending"
 	OverviewWarningRootNoticeUnreachable = "root_notice_unreachable"
+	// OverviewWarningReferenceUnpriced: the caps are in USD and the
+	// baseline reference of an enabled audit target has no list price on a
+	// side or was deleted (referenceUnpriced).
+	OverviewWarningReferenceUnpriced = "reference_unpriced"
 )
 
 // Values of AdminOverview.Fillers.
@@ -54,12 +58,14 @@ const (
 // AdminOverview is the system overview of GET /api/fingerprints/admin/status
 // (ds §4.1). It names no channel and no group.
 type AdminOverview struct {
-	Enabled              bool              `json:"enabled"`
-	PublicLogEnabled     bool              `json:"public_log_enabled"`
-	Method               OverviewMethod    `json:"method"`
-	Log                  OverviewLog       `json:"log"`
-	E2E                  OverviewE2E       `json:"e2e"`
-	Targets              OverviewTargets   `json:"targets"`
+	Enabled          bool            `json:"enabled"`
+	PublicLogEnabled bool            `json:"public_log_enabled"`
+	Method           OverviewMethod  `json:"method"`
+	Log              OverviewLog     `json:"log"`
+	E2E              OverviewE2E     `json:"e2e"`
+	Targets          OverviewTargets `json:"targets"`
+	// BudgetUnit is budget_unit: usd or tokens.
+	BudgetUnit           string            `json:"budget_unit"`
 	BudgetToday          []OverviewBudget  `json:"budget_today"`
 	Queues               OverviewQueues    `json:"queues"`
 	Baselines            OverviewBaselines `json:"baselines"`
@@ -102,12 +108,14 @@ type OverviewTargets struct {
 	WithoutActiveAccount int `json:"without_active_account"`
 }
 
-// OverviewBudget is today's ledger of one budget pool with its token cap
-// (0 = not capped).
+// OverviewBudget is today's ledger of one budget pool with its caps in
+// force (0 = not capped).
 type OverviewBudget struct {
 	Pool              string  `json:"pool"`
 	CapTokens         int64   `json:"cap_tokens"`
+	CapUSD            float64 `json:"cap_usd"`
 	ReservedTokens    int64   `json:"reserved_tokens"`
+	ReservedUSD       float64 `json:"reserved_usd"`
 	SpentTokens       int64   `json:"spent_tokens"`
 	SpentUSD          float64 `json:"spent_usd"`
 	Requests          int64   `json:"requests"`
@@ -204,6 +212,7 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		return o, err
 	}
 	o.Targets.Enabled = len(targets)
+	unpriced := false
 	for i := range targets {
 		if err := ctx.Err(); err != nil {
 			return o, err
@@ -215,6 +224,17 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		if account == nil {
 			o.Targets.WithoutActiveAccount++
 		}
+		baseline, _, err := SelectAuditBaseline(targets[i].ModelKey)
+		if err != nil {
+			return o, err
+		}
+		if baseline != nil && !unpriced {
+			price, _, err := baselineReference(baseline)
+			if err != nil {
+				return o, err
+			}
+			unpriced = referenceUnpriced(s, price)
+		}
 	}
 
 	// Today's ledger of every pool, with the caps in force.
@@ -224,17 +244,18 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		return o, err
 	}
 	caps := CurrentBudgetCaps(s)
+	o.BudgetUnit = caps.Unit
 	for _, pool := range overviewBudgetPools {
 		b := OverviewBudget{Pool: pool}
 		switch pool {
 		case model.FpBudgetPoolE2E:
-			b.CapTokens = caps.E2E.Tokens
+			b.CapTokens, b.CapUSD = caps.E2E.Tokens, caps.E2E.USD
 		case model.FpBudgetPoolReference:
-			b.CapTokens = caps.Reference.Tokens
+			b.CapTokens, b.CapUSD = caps.Reference.Tokens, caps.Reference.USD
 		}
 		if i := slices.IndexFunc(days, func(d model.FpBudgetDay) bool { return d.Pool == pool }); i >= 0 {
 			d := days[i]
-			b.ReservedTokens, b.SpentTokens, b.SpentUSD = d.ReservedTokens, d.SpentTokens, d.SpentUsd
+			b.ReservedTokens, b.ReservedUSD, b.SpentTokens, b.SpentUSD = d.ReservedTokens, d.ReservedUsd, d.SpentTokens, d.SpentUsd
 			b.Requests, b.EstimatedRequests = d.Requests, d.EstimatedRequests
 		}
 		o.BudgetToday = append(o.BudgetToday, b)
@@ -305,6 +326,7 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		{anchorOverdue, OverviewWarningAnchorOverdue},
 		{o.LineupReviewsPending > 0, OverviewWarningLineupReviewPending},
 		{!reachable, OverviewWarningRootNoticeUnreachable},
+		{unpriced, OverviewWarningReferenceUnpriced},
 	} {
 		if w.on {
 			o.Warnings = append(o.Warnings, w.code)

@@ -6797,6 +6797,7 @@
     "Setting {{key}} must be a number greater than {{min}} and at most {{max}}": "Thiết lập {{key}} phải là một số lớn hơn {{min}} và không vượt quá {{max}}",
     "Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials": "Thiết lập {{key}} phải là một origin https như https://api.example.com, không có đường dẫn, truy vấn hay thông tin xác thực",
     "Setting {{key}} must be an integer between {{min}} and {{max}}": "Thiết lập {{key}} phải là số nguyên từ {{min}} đến {{max}}",
+    "Setting {{key}} must be one of {{values}}": "Thiết lập {{key}} phải là một trong các giá trị {{values}}",
     "Setting {{key}} must list at least {{min}} https calendars on different hosts": "Thiết lập {{key}} phải liệt kê ít nhất {{min}} máy chủ lịch https trên các máy chủ khác nhau",
     "Setting Key": "Khóa cài đặt",
     "Setting saved": "Cài đặt đã được lưu",

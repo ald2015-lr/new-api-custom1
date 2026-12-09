@@ -7032,6 +7032,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		userAgentKey = "Client profile {{id}} must set a User-Agent header"
 		reservedKey  = "Setting {{key}} is reserved for a later version"
 		unknownKey   = "Unknown fingerprint setting: {{key}}"
+		oneOfKey     = "Setting {{key}} must be one of {{values}}"
+		positiveKey  = "Setting {{key}} must be a number greater than {{min}} and at most {{max}}"
 	)
 	prefix := operation_setting.FingerprintOptionKeyPrefix
 
@@ -7074,7 +7076,18 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		row{"confirm_reserve_share", "NaN", numberKey},
 		row{"budget_reserve_factor", "1", ""}, row{"budget_reserve_factor", "10", ""},
 		row{"budget_reserve_factor", "0.99", numberKey}, row{"budget_reserve_factor", "10.01", numberKey},
+		// The budget unit and its caps (decision 4).
+		row{"budget_unit", "usd", ""}, row{"budget_unit", "tokens", ""},
+		row{"budget_unit", "USD", oneOfKey}, row{"budget_unit", "", oneOfKey},
 	)
+	for _, name := range []string{"daily_e2e_usd_budget", "daily_reference_usd_budget"} {
+		rows = append(rows, row{name, "0.01", ""}, row{name, "100000", ""},
+			row{name, "0", positiveKey}, row{name, "100000.01", positiveKey}, row{name, "NaN", positiveKey})
+	}
+	for _, name := range []string{"daily_e2e_token_budget", "daily_reference_token_budget"} {
+		rows = append(rows, row{name, "0", ""}, row{name, "2000000000", ""},
+			row{name, "-1", rangeKey}, row{name, "2000000001", rangeKey})
+	}
 	for _, name := range []string{"log_rekor_url", "e2e_base_url"} {
 		rows = append(rows,
 			row{name, "https://api.example.com", ""},
@@ -7209,10 +7222,12 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		row{"e2e_client_profiles", list(manyProfiles[:20]...), ""},
 		row{"e2e_client_profiles", list(manyProfiles...), profilesKey},
 	)
+	// The reserved names: disguise and the effort-pin and long-context
+	// checks are decided not now, rotation is not decided, and the filler
+	// names wait for the filler source.
 	for _, name := range []string{"filler_source", "filler_corpus_version", "disguise_enabled", "disguise_version",
-		"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget", "effort_pin_check_enabled",
-		"effort_pin_checks_per_model_per_day", "long_context_check_enabled", "long_context_checks_per_model_per_day",
-		"long_context_input_tokens", "audit_account_rotation_days"} {
+		"effort_pin_check_enabled", "effort_pin_checks_per_model_per_day", "long_context_check_enabled",
+		"long_context_checks_per_model_per_day", "long_context_input_tokens", "audit_account_rotation_days"} {
 		rows = append(rows, row{name, "1", reservedKey})
 	}
 	for _, name := range []string{"e2e_stream_share", "confirms_per_model_per_day", "channel_diag_stop_at", "source_policy"} {
@@ -7233,6 +7248,9 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		if strings.Contains(r.wantKey, "{{key}}") {
 			assert.Equal(t, prefix+r.name, params["key"], "%s=%q", r.name, r.value)
 		}
+		if r.wantKey == oneOfKey && r.name == "budget_unit" {
+			assert.Equal(t, "usd, tokens", params["values"])
+		}
 		if strings.HasPrefix(r.wantKey, "Client profile") {
 			assert.NotEmpty(t, params["id"], "%s=%q", r.name, r.value)
 		}
@@ -7246,8 +7264,13 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, headerKey, key)
 	assert.Equal(t, map[string]any{"id": "auth", "header": "Cookie"}, params)
 
+	// The budget defaults: USD caps of $5 and $2 a UTC day, no token cap.
+	s := operation_setting.GetFingerprintSetting()
+	assert.Equal(t, [5]any{"usd", 5.0, 2.0, 0, 0}, [5]any{s.BudgetUnit, s.DailyE2EUSDBudget, s.DailyReferenceUSDBudget,
+		s.DailyE2ETokenBudget, s.DailyReferenceTokenBudget})
+
 	// Every field validates at its default, so every field is in a table.
-	defaults, err := config.ConfigToMap(operation_setting.GetFingerprintSetting())
+	defaults, err := config.ConfigToMap(s)
 	require.NoError(t, err)
 	fieldCount := 0
 	for field := range reflect.TypeFor[operation_setting.FingerprintSetting]().Fields() {
@@ -7257,7 +7280,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+29, fieldCount)
+	assert.Equal(t, 38+32, fieldCount)
 
 	// The clamping getter, with values loaded as the option loader loads them.
 	saved := map[string]string{}
@@ -7279,8 +7302,10 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		prefix + "confirm_reserve_share":         "0.95",
 		prefix + "passive_retention_days":        "40",
 		prefix + "passive_hourly_retention_days": "60",
+		prefix + "budget_unit":                   "dollars",
+		prefix + "daily_e2e_usd_budget":          "0",
 	}))
-	s := operation_setting.GetFingerprintSetting()
+	s = operation_setting.GetFingerprintSetting()
 	assert.Equal(t, "https://rekor.sigstore.dev", s.LogRekorURL)
 	assert.Equal(t, "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d", s.LogRekorLogID)
 	assert.Equal(t, saved[prefix+"log_ots_calendars"], s.LogOTSCalendars)
@@ -7292,6 +7317,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, 0.25, s.ConfirmReserveShare)
 	assert.Equal(t, 40, s.PassiveRetentionDays)
 	assert.Equal(t, 40, s.PassiveHourlyRetentionDays, "hourly retention is clamped to the retention")
+	assert.Equal(t, [2]any{"usd", 5.0}, [2]any{s.BudgetUnit, s.DailyE2EUSDBudget}, "stored values outside the range read as the defaults")
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
 		prefix + "passive_retention_days":        "30",
 		prefix + "passive_hourly_retention_days": "14",
@@ -12138,7 +12164,8 @@ func TestRootNotices(t *testing.T) {
 		{NoticeL0Flag, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 79, "Outcome": "l0_failed"}},
 		{NoticeChannelReject, "channel:7:" + modelKey, map[string]any{"Model": modelKey, "Channel": 7, "Run": 80}},
 		{NoticeBudgetFrequencyLowered, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Skipped": 2}},
-		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Tokens": int64(5000)}},
+		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Over": "US$0.42"}},
+		{NoticeReferenceUnpriced, "reference:11", map[string]any{"Reference": 11, "Model": modelKey}},
 		{NoticeMethodIncompatible, "model:" + modelKey, map[string]any{"Model": modelKey, "Version": "v3", "Baseline": 3}},
 		{NoticeLineupReviewPending, "lineup", map[string]any{"Count": 2}},
 		{NoticeAuditStopped, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 81, "Reason": "account_forbidden"}},
@@ -12168,7 +12195,7 @@ func TestRootNotices(t *testing.T) {
 		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
 		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
 	}
-	assert.Len(t, rendered, 33)
+	assert.Len(t, rendered, 34)
 	for kind := range noticeKinds {
 		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
 	}
@@ -13109,7 +13136,7 @@ func TestBudgetLedger(t *testing.T) {
 	require.NoError(t, model.DB.Find(&notices).Error)
 	require.Len(t, notices, 1)
 	assert.Equal(t, [2]string{NoticeBudgetConfirmOverdraft, "budget:e2e:" + BudgetDayName(day0)}, [2]string{notices[0].Kind, notices[0].Subject})
-	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day0)+`","Tokens":90}`, notices[0].LastDetail)
+	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day0)+`","Over":"90 tokens"}`, notices[0].LastDetail)
 	assert.Equal(t, int64(1090), pool(day0, model.FpBudgetPoolE2E).ReservedTokens)
 	require.NoError(t, NotifyBudgetOverdraft(Admission{DayStart: day0 + 86400}), "no overdraft, no notice")
 	require.NoError(t, model.DB.Find(&notices).Error)
@@ -13147,16 +13174,68 @@ func TestBudgetLedger(t *testing.T) {
 	assert.True(t, adm.RefAdmitted, "a confirm's reference part is always admitted")
 	assert.Equal(t, int64(550), pool(day1, model.FpBudgetPoolReference).ReservedTokens)
 
-	// USD is recorded on every reservation but not enforced: the caps are
-	// tokens only until pending decision 4, whose setting names are refused.
-	usd := newRun(model.FpRunKindE2E, day1+60)
-	adm = admit(usd, RunEstimate{Expected: Amount{Tokens: 10, USD: 50}, Worst: Amount{Tokens: 20, USD: 100}})
-	assert.True(t, adm.Admitted)
-	assert.Equal(t, Amount{Tokens: 15, USD: 75}, adm.Reserved)
-	assert.InDelta(t, 75.0, pool(day1, model.FpBudgetPoolE2E).ReservedUsd, 1e-9)
-	assert.InDelta(t, 75.0, stored(usd).ReservedUsd, 1e-9)
+	// The caps of each budget unit (decision 4): under usd the USD caps
+	// with the token budgets as second caps (0: none); under tokens the
+	// token budgets only, 0 taking the former defaults.
+	for _, c := range []struct {
+		unit           string
+		tokens         int
+		e2e, reference Amount
+	}{
+		{operation_setting.FingerprintBudgetUnitUSD, 0, Amount{USD: 5}, Amount{USD: 2}},
+		{operation_setting.FingerprintBudgetUnitUSD, 1_000_000, Amount{Tokens: 1_000_000, USD: 5}, Amount{Tokens: 1_000_000, USD: 2}},
+		{operation_setting.FingerprintBudgetUnitTokens, 0, Amount{Tokens: 3_000_000}, Amount{Tokens: 500_000}},
+		{operation_setting.FingerprintBudgetUnitTokens, 1000, Amount{Tokens: 1000}, Amount{Tokens: 1000}},
+	} {
+		caps := CurrentBudgetCaps(&operation_setting.FingerprintSetting{BudgetUnit: c.unit, DailyE2EUSDBudget: 5, DailyReferenceUSDBudget: 2,
+			DailyE2ETokenBudget: c.tokens, DailyReferenceTokenBudget: c.tokens})
+		assert.Equal(t, BudgetCaps{Unit: c.unit, E2E: c.e2e, Reference: c.reference}, caps, "%s %d", c.unit, c.tokens)
+	}
 	caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
-	assert.Equal(t, BudgetCaps{E2E: Amount{Tokens: 1000}, Reference: Amount{Tokens: 400}}, caps)
+	assert.Equal(t, BudgetCaps{Unit: operation_setting.FingerprintBudgetUnitUSD, E2E: Amount{Tokens: 1000, USD: 5},
+		Reference: Amount{Tokens: 400, USD: 2}}, caps, "the defaults are in USD")
+	// Admission in USD on day 6: $2.60 spent leaves no room for a scheduled
+	// $1.20 under the usable 3.75; a confirm is always admitted, and its
+	// notice states the overdraft in cents rounded up.
+	day6 := day0 + 6*86400
+	require.NoError(t, model.DB.Create(&model.FpBudgetDay{DayStart: day6, Pool: model.FpBudgetPoolE2E, SpentUsd: 2.6}).Error)
+	usd := func(expected float64) RunEstimate {
+		return RunEstimate{Expected: Amount{USD: expected}, Worst: Amount{USD: expected}}
+	}
+	assert.False(t, admit(newRun(model.FpRunKindE2E, day6+60), usd(1.2)).Admitted, "2.60 + 1.20 passes 3.75")
+	adm = admit(newRun(model.FpRunKindE2E, day6+60), usd(1.15))
+	assert.Equal(t, [2]any{true, Amount{USD: 1.15}}, [2]any{adm.Admitted, adm.Reserved})
+	adm = admit(newRun(model.FpRunKindConfirm, day6+60), usd(1.291))
+	assert.True(t, adm.Admitted)
+	assert.InDelta(t, 0.041, adm.Overdraft.USD, 1e-9)
+	assert.Zero(t, adm.Overdraft.Tokens)
+	require.NoError(t, NotifyBudgetOverdraft(adm))
+	assert.JSONEq(t, `{"Pool":"e2e","Day":"`+BudgetDayName(day6)+`","Over":"US$0.05"}`,
+		noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:e2e:"+BudgetDayName(day6)))
+	for over, text := range map[Amount]string{{USD: 0.07}: "US$0.07", {USD: 0.0701}: "US$0.08", {Tokens: 123456}: "123456 tokens",
+		{Tokens: 9, USD: 0.001}: "US$0.01"} {
+		assert.Equal(t, text, budgetOverText(over), "%+v", over)
+	}
+	// The booked USD of a call: the list price on the audited side whatever
+	// the response reports; on the reference side the router's reported
+	// cost when that is higher.
+	req := ProbeRequest{MaxTokens: 1000}
+	thousand := 1000
+	answered := func(cost *float64) ProbeResponse {
+		resp := ProbeResponse{Status: http.StatusOK, Text: "ok", CostUSD: cost}
+		resp.Usage.Input, resp.Usage.Output = &thousand, &thousand
+		return resp
+	}
+	listPrice := Price{InPerM: 2, OutPerM: 10, Basis: PriceBasisReferenceList}
+	for _, c := range []struct {
+		reported *float64
+		want     float64
+	}{{new(0.015), 0.015}, {new(0.010), 0.012}, {nil, 0.012}} {
+		assert.InDelta(t, c.want, ReferenceChargeOf(req, answered(c.reported), nil, listPrice).USD, 1e-12, "%v", c.reported)
+	}
+	audited := ChargeOf(req, answered(new(0.5)), nil, listPrice)
+	assert.Equal(t, [2]int64{1000, 1000}, [2]int64{audited.InputTokens, audited.OutputTokens})
+	assert.InDelta(t, 0.012, audited.USD, 1e-12, "a relayed cost field is not read")
 	for _, c := range []struct {
 		spent, reserved, x, cap Amount
 		scale                   float64
@@ -13169,9 +13248,6 @@ func TestBudgetLedger(t *testing.T) {
 		{Amount{Tokens: 1 << 40}, Amount{}, Amount{}, Amount{}, 1, true},
 	} {
 		assert.Equal(t, c.want, fits(c.spent, c.reserved, c.x, c.cap, c.scale), "%+v", c)
-	}
-	for _, name := range []string{"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget"} {
-		assert.Error(t, operation_setting.ValidateFingerprintOption(operation_setting.FingerprintOptionKeyPrefix+name, "5"), name)
 	}
 
 	// Day 2: concurrent admissions never pass the usable cap.
@@ -13354,6 +13430,72 @@ func TestBudgetLedger(t *testing.T) {
 		{Layer: LayerFC, Source: sourceFCHoldout, InputTokens: 20, OutputTokens: 4},
 		{Layer: LayerL0, Source: sourceTarget},
 	}))
+
+	// reference_unpriced: under USD caps a run whose baseline reference has
+	// no price on a side would book $0, so an e2e audit, a channel
+	// diagnosis and a drift check are cancelled at their start with the
+	// notice; a confirm starts and sends it. Under tokens the audit starts.
+	t.Run("reference_unpriced", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "0", "daily_reference_token_budget": "0"})
+		ctx := context.Background()
+		now := f.log.now.Load()
+		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.reference.Id).Update("price_output_per_m", 0).Error)
+		overview, err := BuildAdminOverview(ctx, now)
+		require.NoError(t, err)
+		assert.Contains(t, overview.Warnings, OverviewWarningReferenceUnpriced)
+		assert.Equal(t, [3]any{operation_setting.FingerprintBudgetUnitUSD, model.FpBudgetPoolE2E, 5.0},
+			[3]any{overview.BudgetUnit, overview.BudgetToday[0].Pool, overview.BudgetToday[0].CapUSD})
+		subject := "reference:" + strconv.FormatInt(f.reference.Id, 10)
+		unpriced := func() []model.FpAdminNotice {
+			var rows []model.FpAdminNotice
+			require.NoError(t, model.DB.Where("kind = ?", NoticeReferenceUnpriced).Find(&rows).Error)
+			return rows
+		}
+		refused := StartOutcome{Cancelled: true, Reason: AuditGateReferenceUnpriced}
+
+		out, err := StartAuditRun(ctx, f.newRun(t, model.FpRunKindE2E, now).Id, now)
+		require.NoError(t, err)
+		assert.Equal(t, refused, out)
+		rows := unpriced()
+		require.Len(t, rows, 1)
+		assert.Equal(t, subject, rows[0].Subject)
+		assert.JSONEq(t, fmt.Sprintf(`{"Reference":%d,"Model":"model-a"}`, f.reference.Id), rows[0].LastDetail)
+		var cancelled []model.FpRun
+		require.NoError(t, model.DB.Where("decision_reason = ?", AuditGateReferenceUnpriced).Find(&cancelled).Error)
+		require.Len(t, cancelled, 1)
+		assert.Equal(t, [2]any{model.FpRunStatusCancelled, 0}, [2]any{cancelled[0].Status, cancelled[0].ProbesSent})
+
+		channel := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: "model-a", AuditTargetId: f.target.Id,
+			ChannelId: 3, Status: model.FpRunStatusPending, TriggerKind: model.FpTriggerManual, BatchIds: model.LongText(testJSON(t, f.kbf[:1])),
+			BudgetLine: model.FpBudgetLineChannelDiag, ScheduledAt: now, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(channel))
+		out, err = StartChannelRun(ctx, channel.Id, now)
+		require.NoError(t, err)
+		assert.Equal(t, refused, out)
+		driftID, created, err := EnqueueDriftCheck(f.baseline.Id)
+		require.NoError(t, err)
+		require.True(t, created)
+		out, err = StartDriftRun(ctx, driftID, now)
+		require.NoError(t, err)
+		assert.Equal(t, refused, out)
+
+		setFingerprintOptions(t, map[string]string{"budget_unit": operation_setting.FingerprintBudgetUnitTokens})
+		out, err = StartAuditRun(ctx, f.newRun(t, model.FpRunKindE2E, now).Id, now)
+		require.NoError(t, err)
+		assert.True(t, out.Started, "under tokens the price does not matter")
+		overview, err = BuildAdminOverview(ctx, now)
+		require.NoError(t, err)
+		assert.NotContains(t, overview.Warnings, OverviewWarningReferenceUnpriced)
+
+		setFingerprintOptions(t, map[string]string{"budget_unit": operation_setting.FingerprintBudgetUnitUSD})
+		require.NoError(t, model.DB.Where("kind = ?", NoticeReferenceUnpriced).Delete(&model.FpAdminNotice{}).Error)
+		out, err = StartAuditRun(ctx, f.newRun(t, model.FpRunKindConfirm, now).Id, now)
+		require.NoError(t, err)
+		assert.True(t, out.Started, "a confirm always runs")
+		assert.Len(t, unpriced(), 1, "and sends the notice")
+	})
 }
 
 // auditStartFixture is a model ready for end-to-end audits once the log
@@ -13639,7 +13781,7 @@ func TestAuditDayPlanning(t *testing.T) {
 		}
 		def, err := activeAuditMethod(model.DB)
 		require.NoError(t, err)
-		one, err := auditExpectedCost(def, "model-a")
+		one, _, err := auditExpectedCost(def, "model-a")
 		require.NoError(t, err)
 		require.Positive(t, one.Tokens)
 		setFingerprintOptions(t, map[string]string{"audits_per_model_per_day": "1", "confirm_reserve_share": "0",
@@ -14308,14 +14450,14 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 		recent := insert(model.FpRunKindE2E, requestCut+3600, 1, 2)
 
 		// Ledger rows: one past the 400 days, one inside, and today's e2e
-		// pool 10 tokens past its cap.
+		// pool $0.041 past its USD cap.
 		today := BudgetDayStart(now)
 		caps := CurrentBudgetCaps(s)
-		require.Positive(t, caps.E2E.Tokens)
+		require.Positive(t, caps.E2E.USD)
 		for _, row := range []model.FpBudgetDay{
 			{DayStart: today - 401*day, Pool: model.FpBudgetPoolE2E},
 			{DayStart: today - 399*day, Pool: model.FpBudgetPoolE2E},
-			{DayStart: today, Pool: model.FpBudgetPoolE2E, SpentTokens: caps.E2E.Tokens - 5, ReservedTokens: 15},
+			{DayStart: today, Pool: model.FpBudgetPoolE2E, SpentUsd: caps.E2E.USD - 0.009, ReservedUsd: 0.05},
 		} {
 			require.NoError(t, model.DB.Create(&row).Error)
 		}
@@ -14343,7 +14485,7 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 		require.NoError(t, common.UnmarshalJsonStr(noticeDetail(t, NoticeBankLow, "bank:kbf:model-a"), &bank))
 		assert.Equal(t, [2]any{LayerKBF, 1.0}, [2]any{bank["Layer"], bank["Eligible"]}, "one eligible KBF batch")
 		assert.JSONEq(t, `{"Count":1}`, noticeDetail(t, NoticeLineupReviewPending, "lineup"))
-		assert.JSONEq(t, fmt.Sprintf(`{"Pool":"e2e","Day":%q,"Tokens":10}`, BudgetDayName(today)),
+		assert.JSONEq(t, fmt.Sprintf(`{"Pool":"e2e","Day":%q,"Over":"US$0.05"}`, BudgetDayName(today)),
 			noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:e2e:"+BudgetDayName(today)))
 		assert.GreaterOrEqual(t, summary.Notices, 4)
 
@@ -16569,7 +16711,7 @@ func TestModelStatePipeline(t *testing.T) {
 		// two audits a day, and today's empty e2e pool under its cap.
 		assert.JSONEq(t, fmt.Sprintf(`{"indistinguishable_from":[],"skipped_layers":{},
 			"bank":{"kbf":{"eligible":3,"days":7},"fc":{"eligible":3,"days":7}},
-			"budget":{"day":%q,"spent":{"tokens":0,"usd":0},"reserved":{"tokens":0,"usd":0},"cap":{"tokens":3000000,"usd":0}}}`,
+			"budget":{"day":%q,"spent":{"tokens":0,"usd":0},"reserved":{"tokens":0,"usd":0},"cap":{"tokens":0,"usd":5}}}`,
 			BudgetDayName(BudgetDayStart(now))), st.Notes)
 
 		openRouterData := maps.Clone(f.data)
@@ -17447,13 +17589,14 @@ func TestDriftCheck(t *testing.T) {
 			assert.Equal(t, model.FpBudgetLineDrift, drift.BudgetLine)
 			// Root is told how far it took the reference pool past its cap.
 			day := BudgetDayName(drift.BudgetDay)
-			var over struct {
-				Pool, Day string
-				Tokens    int64
-			}
+			var over struct{ Pool, Day, Over string }
 			require.NoError(t, common.UnmarshalJsonStr(noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolReference+":"+day), &over))
 			assert.Equal(t, [2]string{model.FpBudgetPoolReference, day}, [2]string{over.Pool, over.Day})
-			assert.GreaterOrEqual(t, over.Tokens, drift.RefReservedTokens-1, "at least its reservation past the cap of 1")
+			overText, ok := strings.CutSuffix(over.Over, " tokens")
+			require.True(t, ok, over.Over)
+			overTokens, err := strconv.ParseInt(overText, 10, 64)
+			require.NoError(t, err)
+			assert.GreaterOrEqual(t, overTokens, drift.RefReservedTokens-1, "at least its reservation past the cap of 1")
 			assert.Empty(t, noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day))
 			setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
 			days, err := model.ListFpBudgetDays(drift.BudgetDay, drift.BudgetDay)

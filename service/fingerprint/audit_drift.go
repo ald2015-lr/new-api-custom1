@@ -328,8 +328,9 @@ func driftFCSamples(data BaselineData, rule AuditDriftRule, s *operation_setting
 // StartDriftRun starts a pending drift run at now (dr §13.1): §6.2 without
 // the status row and the batch draw. In one transaction it claims the run,
 // passes the gates (feature, method, the baseline still one the run's
-// trigger may check (driftCheckable) and compatible, log gate 0 with the
-// baseline and no batch), plans every
+// trigger may check (driftCheckable), its reference priced under USD caps,
+// the baseline compatible, log gate 0 with the baseline and no batch),
+// plans every
 // request at the start (the L1 recount, each KBF item KBFPasses times, each
 // FC question driftFCSamples times) on the baseline's reference, and admits
 // the run to the reference pool. A refused admission rolls the start back
@@ -517,6 +518,9 @@ func (d *driftStart) begin() error {
 		return refuse(AuditGateBaselineStale)
 	default:
 		return refuse(AuditGateNoBaseline)
+	}
+	if referenceUnpriced(d.s, d.prep.price) {
+		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(baseline.ReferenceId, baseline.ModelKey))
 	}
 	if err := auditCompatible(d.tx, d.def, d.prep.data); err != nil {
 		if errors.Is(err, ErrAuditIncompatible) {

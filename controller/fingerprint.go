@@ -2520,7 +2520,9 @@ const (
 )
 
 // GetFingerprintBudget answers the budget ledger of the last days (?days=,
-// 1 to 60, today included) and the caps in force.
+// 1 to 60, today included), the caps in force with their unit, and per
+// enabled audit target the expected cost of one audit on both sides and
+// of its scheduled audits a day, to size the caps with.
 func GetFingerprintBudget(c *gin.Context) {
 	days := fingerprintBudgetDefaultDays
 	if text := c.Query("days"); text != "" {
@@ -2538,12 +2540,20 @@ func GetFingerprintBudget(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	targets, err := fingerprint.TargetBudgets()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	caps := fingerprint.CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
 	common.ApiSuccess(c, gin.H{
 		"today": today,
 		"from":  from,
 		"days":  rows,
-		"caps":  gin.H{"e2e_tokens": caps.E2E.Tokens, "reference_tokens": caps.Reference.Tokens},
+		"unit":  caps.Unit,
+		"caps": gin.H{"e2e_tokens": caps.E2E.Tokens, "reference_tokens": caps.Reference.Tokens,
+			"e2e_usd": caps.E2E.USD, "reference_usd": caps.Reference.USD},
+		"targets": targets,
 	})
 }
 

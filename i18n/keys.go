@@ -272,6 +272,8 @@ const (
 	MsgFingerprintBudgetFrequencyLoweredContent    = "fingerprint.budget_frequency_lowered_content"
 	MsgFingerprintBudgetConfirmOverdraftSubject    = "fingerprint.budget_confirm_overdraft_subject"
 	MsgFingerprintBudgetConfirmOverdraftContent    = "fingerprint.budget_confirm_overdraft_content"
+	MsgFingerprintReferenceUnpricedSubject         = "fingerprint.reference_unpriced_subject"
+	MsgFingerprintReferenceUnpricedContent         = "fingerprint.reference_unpriced_content"
 	MsgFingerprintMethodIncompatibleSubject        = "fingerprint.method_incompatible_subject"
 	MsgFingerprintMethodIncompatibleContent        = "fingerprint.method_incompatible_content"
 	MsgFingerprintLineupReviewPendingSubject       = "fingerprint.lineup_review_pending_subject"

@@ -67,6 +67,7 @@ const (
 	NoticeChannelReject          = "channel_reject"
 	NoticeBudgetFrequencyLowered = "budget_frequency_lowered"
 	NoticeBudgetConfirmOverdraft = "budget_confirm_overdraft"
+	NoticeReferenceUnpriced      = "reference_unpriced"
 	NoticeMethodIncompatible     = "method_incompatible"
 	NoticeLineupReviewPending    = "lineup_review_pending"
 	NoticeAuditStopped           = "audit_stopped"
@@ -168,9 +169,14 @@ var noticeKinds = map[string]noticeKind{
 	// Day: the budget day as the runner names it in the subject.
 	NoticeBudgetFrequencyLowered: {i18n.MsgFingerprintBudgetFrequencyLoweredSubject, i18n.MsgFingerprintBudgetFrequencyLoweredContent,
 		noticeForms("budget:<pool>:<day>", "Pool", "Day", "Skipped")},
-	// Tokens: the tokens over the pool's cap.
+	// Over: how far the pool went over its cap, "US$0.42" or "123456
+	// tokens" (budgetOverText).
 	NoticeBudgetConfirmOverdraft: {i18n.MsgFingerprintBudgetConfirmOverdraftSubject, i18n.MsgFingerprintBudgetConfirmOverdraftContent,
-		noticeForms("budget:<pool>:<day>", "Pool", "Day", "Tokens")},
+		noticeForms("budget:<pool>:<day>", "Pool", "Day", "Over")},
+	// The baseline reference Reference of model Model has no list price on
+	// a side (or was deleted) while the caps are in USD.
+	NoticeReferenceUnpriced: {i18n.MsgFingerprintReferenceUnpricedSubject, i18n.MsgFingerprintReferenceUnpricedContent,
+		noticeForms("reference:<id>", "Reference", "Model")},
 	NoticeMethodIncompatible: {i18n.MsgFingerprintMethodIncompatibleSubject, i18n.MsgFingerprintMethodIncompatibleContent,
 		noticeForms("model:<key>", "Model", "Version", "Baseline")},
 	NoticeLineupReviewPending: {i18n.MsgFingerprintLineupReviewPendingSubject, i18n.MsgFingerprintLineupReviewPendingContent,

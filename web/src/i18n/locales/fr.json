@@ -6797,6 +6797,7 @@
     "Setting {{key}} must be a number greater than {{min}} and at most {{max}}": "Le paramètre {{key}} doit être un nombre supérieur à {{min}} et au plus égal à {{max}}",
     "Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials": "Le paramètre {{key}} doit être une origine https comme https://api.example.com, sans chemin, requête ni identifiants",
     "Setting {{key}} must be an integer between {{min}} and {{max}}": "Le paramètre {{key}} doit être un entier entre {{min}} et {{max}}",
+    "Setting {{key}} must be one of {{values}}": "Le paramètre {{key}} doit être l'une des valeurs suivantes : {{values}}",
     "Setting {{key}} must list at least {{min}} https calendars on different hosts": "Le paramètre {{key}} doit lister au moins {{min}} calendriers https sur des hôtes différents",
     "Setting Key": "Clé de paramètre",
     "Setting saved": "Paramètre sauvegardé",

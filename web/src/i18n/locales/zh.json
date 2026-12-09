@@ -6797,6 +6797,7 @@
     "Setting {{key}} must be a number greater than {{min}} and at most {{max}}": "设置项 {{key}} 必须是大于 {{min}} 且不超过 {{max}} 的数字",
     "Setting {{key}} must be an https origin such as https://api.example.com, without path, query or credentials": "设置项 {{key}} 必须是 https 源地址（例如 https://api.example.com），不能包含路径、查询参数或凭据",
     "Setting {{key}} must be an integer between {{min}} and {{max}}": "设置项 {{key}} 必须是 {{min}} 到 {{max}} 之间的整数",
+    "Setting {{key}} must be one of {{values}}": "设置项 {{key}} 必须是 {{values}} 之一",
     "Setting {{key}} must list at least {{min}} https calendars on different hosts": "设置项 {{key}} 必须列出至少 {{min}} 个位于不同主机的 https 日历服务器",
     "Setting Key": "配置项",
     "Setting saved": "设置已保存",

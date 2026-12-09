@@ -1019,7 +1019,7 @@ func (r *FpRunRequest) BeforeSave(*gorm.DB) error {
 }
 
 // FpBudgetDay is the spend ledger of one budget day and one pool. The day is
-// UTC as proposed; the boundary belongs to a pending operator decision.
+// the UTC day (decided).
 type FpBudgetDay struct {
 	Id                int64   `json:"id" gorm:"primaryKey;autoIncrement"`
 	DayStart          int64   `json:"day_start" gorm:"type:bigint;not null;default:0;uniqueIndex:idx_fp_budget_days_key,priority:1"`

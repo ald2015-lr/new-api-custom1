@@ -487,10 +487,10 @@ func (m *maintenance) notices() {
 			continue
 		}
 		over := overdraft(Amount{Tokens: row.SpentTokens + row.ReservedTokens, USD: row.SpentUsd + row.ReservedUsd}, caps.E2E)
-		if over.Tokens > 0 {
+		if !over.IsZero() {
 			day := BudgetDayName(row.DayStart)
 			m.notify(NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day,
-				map[string]any{"Pool": model.FpBudgetPoolE2E, "Day": day, "Tokens": over.Tokens})
+				map[string]any{"Pool": model.FpBudgetPoolE2E, "Day": day, "Over": budgetOverText(over)})
 		}
 	}
 }

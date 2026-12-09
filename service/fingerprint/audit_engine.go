@@ -454,7 +454,7 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 	var plan []*planTarget
 	var earlier Amount
 	for _, target := range targets {
-		expected, err := auditExpectedCost(def, target.ModelKey)
+		expected, _, err := auditExpectedCost(def, target.ModelKey)
 		if err != nil {
 			return summary, err
 		}
@@ -636,24 +636,67 @@ func insertScheduledRuns(target model.FpAuditTarget, starts []int64, dayStart in
 	return inserted, err
 }
 
-// auditExpectedCost is the expected audited-side cost of one audit of the
-// model (dr §16.2), from its baseline's measured token means and a nominal
-// plan; zero without a baseline.
-func auditExpectedCost(def MethodDefinition, modelKey string) (Amount, error) {
+// auditExpectedCost is the expected cost of one audit of the model (dr
+// §16.2) on the audited side and on the reference side, from its
+// baseline's measured token means and a nominal plan; zero without a
+// baseline.
+func auditExpectedCost(def MethodDefinition, modelKey string) (expected, refExpected Amount, err error) {
 	baseline, data, err := SelectAuditBaseline(modelKey)
 	if err != nil || baseline == nil {
-		return Amount{}, err
+		return Amount{}, Amount{}, err
 	}
 	prof, err := BaselineTokens(baseline.Id)
 	if err != nil {
-		return Amount{}, err
+		return Amount{}, Amount{}, err
 	}
 	price, _, err := baselineReference(baseline)
 	if err != nil {
-		return Amount{}, err
+		return Amount{}, Amount{}, err
 	}
-	expected, _, _, _ := EstimateRun(nominalAuditSlots(def, data), prof, data.Profile.Limits, def.Suite.Lineup.References, price)
-	return expected, nil
+	expected, _, refExpected, _ = EstimateRun(nominalAuditSlots(def, data), prof, data.Profile.Limits, def.Suite.Lineup.References, price)
+	return expected, refExpected, nil
+}
+
+// TargetBudget is the expected cost of the scheduled audits of one enabled
+// audit target (GET …/budget): per audit on the audited side and on the
+// reference side (auditExpectedCost; zero without a baseline), the
+// scheduled audits it gets a day, and their expected cost a day.
+type TargetBudget struct {
+	TargetID     int64   `json:"target_id"`
+	Model        string  `json:"model"`
+	PerAudit     Amount  `json:"per_audit"`
+	RefPerAudit  Amount  `json:"ref_per_audit"`
+	AuditsPerDay float64 `json:"audits_per_day"`
+	PerDay       Amount  `json:"per_day"`
+	RefPerDay    Amount  `json:"ref_per_day"`
+}
+
+// TargetBudgets are the TargetBudget of every enabled audit target under
+// the active method, in target order; none without an active method that
+// has an audit suite.
+func TargetBudgets() ([]TargetBudget, error) {
+	budgets := []TargetBudget{}
+	def, err := activeAuditMethod(model.DB)
+	if errors.Is(err, ErrAuditIncompatible) {
+		return budgets, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := operation_setting.GetFingerprintSetting()
+	targets, err := model.ListFpAuditTargets(true)
+	if err != nil {
+		return nil, err
+	}
+	for _, target := range targets {
+		b := TargetBudget{TargetID: target.Id, Model: target.ModelKey, AuditsPerDay: float64(cmp.Or(max(target.AuditsPerDay, 0), s.AuditsPerModelPerDay))}
+		if b.PerAudit, b.RefPerAudit, err = auditExpectedCost(def, target.ModelKey); err != nil {
+			return nil, err
+		}
+		b.PerDay, b.RefPerDay = scaleAmount(b.PerAudit, b.AuditsPerDay), scaleAmount(b.RefPerAudit, b.AuditsPerDay)
+		budgets = append(budgets, b)
+	}
+	return budgets, nil
 }
 
 // baselineReference is the list price of the baseline's reference and
@@ -851,7 +894,8 @@ func refuse(reason string, notices ...startNotice) error {
 // locks the model's status row; defers an e2e run behind a pending or
 // running confirm of its model; claims the run (pending → running); passes
 // the gates (feature, lab rule, end-to-end origin, method, baseline
-// freshness and compatibility, target, evaluation key, log gate 0); draws
+// freshness and compatibility, a priced reference under USD caps, target,
+// evaluation key, log gate 0); draws
 // the batches and counts the uses of the KBF and FC ones; finds the audit
 // account; plans the run; admits it to the budget, and only then counts the
 // LINEUP batch's use, which a refused reference part leaves undrawn; fixes
@@ -954,6 +998,11 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	out.Started, out.Skipped, out.Admission = true, start.skipped, start.admission
 	if err := NotifyBudgetOverdraft(start.admission); err != nil {
 		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
+	}
+	for _, n := range start.notices {
+		if _, err := NotifyRoot(n.kind, n.subject, n.params); err != nil {
+			common.SysError(common.LogText("fingerprint %s notice of run %d could not be sent: %v", n.kind, run.Id, err))
+		}
 	}
 	// dx §2.3: a balance below e2e_low_balance_quota, read in the start
 	// transaction, is reported and the run goes on.
@@ -1081,6 +1130,8 @@ type auditStart struct {
 	batches      map[string]*model.FpProbeBatch
 	contents     map[string]BatchContent
 	skipped      map[string]string
+	// notices are sent once the started run committed.
+	notices []startNotice
 
 	admission Admission
 }
@@ -1184,6 +1235,13 @@ func (a *auditStart) begin() error {
 	l1Strings := a.l1Strings()
 	if len(l1Strings) < a.def.Suite.Audit.L1.StringsPerRound {
 		return refuse(AuditGateMethodIncompatible, incompatible)
+	}
+	if referenceUnpriced(a.s, a.prep.price) {
+		notice := referenceUnpricedNotice(a.baseline.ReferenceId, run.ModelKey)
+		if run.Kind != model.FpRunKindConfirm {
+			return refuse(AuditGateReferenceUnpriced, notice)
+		}
+		a.notices = append(a.notices, notice)
 	}
 	if run.AuditTargetId > 0 {
 		a.target, err = model.GetFpAuditTargetTx(a.tx, run.AuditTargetId)
