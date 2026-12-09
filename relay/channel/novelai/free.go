@@ -848,7 +848,7 @@ func noFreeForm(call *callShape, account *Subscription, key string) string {
 // to decide; a free call NovelAI refuses fails with noAnlasError.
 func (a *Adaptor) withoutAnlas(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader, kept *keptAnswer, why string) (*http.Response, error) {
 	if c.Request.Context().Err() != nil {
-		return nil, a.noAnlasError(c, info, why+"; the client left")
+		return nil, a.noAnlasError(c, info, true, why+"; the client left")
 	}
 	reason := noFreeForm(a.call, a.account, info.ApiKey)
 	var plan *freePlan
@@ -866,7 +866,7 @@ func (a *Adaptor) withoutAnlas(c *gin.Context, info *relaycommon.RelayInfo, sent
 	case kept == nil:
 		return nil, fmt.Errorf("%w: %s", errFreeUnprepared, reason)
 	default:
-		return nil, a.noAnlasError(c, info, why+"; "+reason)
+		return nil, a.noAnlasError(c, info, true, why+"; "+reason)
 	}
 	var diagnostic string
 	if kept != nil {
@@ -882,12 +882,12 @@ func (a *Adaptor) withoutAnlas(c *gin.Context, info *relaycommon.RelayInfo, sent
 	var failure *freeFailure
 	switch {
 	case errors.As(err, &failure):
-		return nil, a.noAnlasError(c, info, why+"; the free form failed: "+failure.reason)
+		return nil, a.noAnlasError(c, info, true, why+"; the free form failed: "+failure.reason)
 	case err != nil:
 		return nil, err
 	case kept == nil && resp.StatusCode == http.StatusPaymentRequired:
 		refused := keepAnswer(resp)
-		return nil, a.noAnlasError(c, info, why+"; the free form was refused too: "+a.noteRefusal(c, info, refused))
+		return nil, a.noAnlasError(c, info, true, why+"; the free form was refused too: "+a.noteRefusal(c, info, refused))
 	}
 	return resp, nil
 }
@@ -902,8 +902,12 @@ func (a *Adaptor) withoutAnlas(c *gin.Context, info *relaycommon.RelayInfo, sent
 // reason to disable the channel or the key, never rewritten as an upstream
 // balance error, and retried on another channel under the relay's retry
 // settings, which may serve the request in full; the last attempt's message
-// reaches the client.
-func (a *Adaptor) noAnlasError(c *gin.Context, info *relaycommon.RelayInfo, why string) *types.NewAPIError {
+// reaches the client. The server log names the key the request holds
+// (holdsKey); a request that holds none, every key of the channel passed
+// over, is logged by its channel alone: info's key index is then the
+// distributor's pick, another key's, or left over from a multi-key channel an
+// earlier attempt used.
+func (a *Adaptor) noAnlasError(c *gin.Context, info *relaycommon.RelayInfo, holdsKey bool, why string) *types.NewAPIError {
 	detail := why
 	if a.call != nil {
 		detail += fmt.Sprintf("; the request costs the account about %d Anlas", a.accountAnlas())
@@ -915,7 +919,11 @@ func (a *Adaptor) noAnlasError(c *gin.Context, info *relaycommon.RelayInfo, why 
 		usage := a.account.Usage
 		detail += fmt.Sprintf("; its V5 allowance read percent %g, purchasedPercent %g, isNegative %t", usage.Percent, usage.PurchasedPercent, usage.Negative)
 	}
-	logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", info.ChannelId, info.ChannelMultiKeyIndex, detail))
+	if holdsKey {
+		logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", info.ChannelId, info.ChannelMultiKeyIndex, detail))
+	} else {
+		logger.LogWarn(c, common.LogText("NovelAI channel #%d has no key that can pay the request, which cannot be generated without Anlas: %s", info.ChannelId, detail))
+	}
 	// One diagnostic an attempt: the relay keeps one of each path.
 	path := "free"
 	if attempt := relayAttempt(c); attempt > 1 {

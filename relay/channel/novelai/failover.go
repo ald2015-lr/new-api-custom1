@@ -144,10 +144,11 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		why = tries[len(tries)-1].why
 	}
 	if relayTriesAnotherChannel(c, info) {
-		if release != nil {
+		holdsKey := release != nil
+		if holdsKey {
 			release()
 		}
-		return nil, nil, a.noAnlasError(c, info, why+"; another channel may serve it")
+		return nil, nil, a.noAnlasError(c, info, holdsKey, why+"; another channel may serve it")
 	}
 
 	// The relay's last attempt: the request goes to one key of the channel.
@@ -178,7 +179,7 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		if slices.ContainsFunc(tries, func(try keyTry) bool { return try.refused != nil }) {
 			// A key refused the request in this attempt and the others are
 			// known not to pay for it: it waits in no line again.
-			return nil, nil, a.noAnlasError(c, info, why)
+			return nil, nil, a.noAnlasError(c, info, false, why)
 		}
 		// No key refused the request in this attempt, each was known not
 		// to pay for it before anything was sent to it: one of them gets
@@ -197,7 +198,7 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		// The key refused the request as sent in this attempt.
 		if !fallback {
 			release()
-			return nil, nil, a.noAnlasError(c, info, tries[i].why)
+			return nil, nil, a.noAnlasError(c, info, true, tries[i].why)
 		}
 		resp, err := a.withoutAnlas(c, info, requestBody, tries[i].refused, tries[i].why)
 		if err != nil {

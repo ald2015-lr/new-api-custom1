@@ -382,7 +382,7 @@ func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestB
 	case fallback && !directTried:
 		return a.withoutAnlas(c, info, requestBody, refused, why)
 	}
-	return nil, a.noAnlasError(c, info, why+skipped)
+	return nil, a.noAnlasError(c, info, true, why+skipped)
 }
 
 // errorBodyLimit bounds the NovelAI error answer a converted request keeps.

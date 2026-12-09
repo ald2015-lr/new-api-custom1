@@ -7198,7 +7198,7 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		secondAttempt := func(c *gin.Context) { c.Set("use_channel", []string{"964120", "964120"}) }
 		secondAttempt(run.c)
 		run.info.RetryIndex = 0
-		run.adaptor.noAnlasError(run.c, run.info, "a later attempt")
+		run.adaptor.noAnlasError(run.c, run.info, false, "a later attempt")
 		diagnostics := run.info.ConversionDiagnostics()
 		assert.Equal(t, [2]string{"novelai_no_anlas", "free, attempt 2"}, [2]string{diagnostics[len(diagnostics)-1].Code, diagnostics[len(diagnostics)-1].Path})
 
@@ -7219,6 +7219,48 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		assert.Equal(t, [2]string{"novelai_key_failover", "attempt 2"}, [2]string{diagnostics[0].Code, diagnostics[0].Path})
 		assert.Equal(t, "key #0: skipped: "+skippedUntil(keys[0], 62)+"; key #1: skipped: "+skippedUntil(keys[1], 62)+"; key #2: skipped: "+skippedUntil(keys[2], 62), diagnostics[0].Message)
 		assert.Equal(t, "novelai_free_fallback", diagnostics[1].Code)
+	})
+
+	// The server log of a request no key can pay names the key the request
+	// holds, and no key when it holds none: the attempt's key index is then
+	// the distributor's pick, or left over from a multi-key channel an
+	// earlier attempt used.
+	t.Run("the server log names the key a request out of Anlas holds, none when it holds none", func(t *testing.T) {
+		common.RetryTimes = 1
+		t.Cleanup(func() { common.RetryTimes = savedRetries })
+		upstream.answerBase(t, notEnoughAnlas(62, 1))
+		refused := keySet("pst-fo-log-refused", 3)
+		skipped := keySet("pst-fo-log-skipped", 3)
+		single := officialMeta(server, "pst-fo-log-single", plain)
+		single.ChannelId, single.ChannelMultiKeyIndex = 964_172, 1
+		for _, key := range append(skipped, single.ApiKey) {
+			noteBaseRefusal(key, 62, false)
+		}
+		for _, tc := range []struct {
+			name    string
+			meta    relaycommon.ChannelMeta
+			sends   int
+			warning string
+		}{
+			{"every key refused, the last one held", multiKeyMeta(t, server, 964_170, 0, plain, refused...), 3,
+				"NovelAI channel #964170 key #2 is out of Anlas and the request cannot be generated without them: " + requiredLarge + "; another channel may serve it"},
+			{"every key skipped, the distributor having picked the second", multiKeyMeta(t, server, 964_171, 1, plain, skipped...), 0,
+				"NovelAI channel #964171 has no key that can pay the request, which cannot be generated without Anlas: " + skippedUntil(skipped[2], 62) + "; another channel may serve it"},
+			{"a single-key channel after a multi-key one", single, 0,
+				"NovelAI channel #964172 has no key that can pay the request, which cannot be generated without Anlas: " + skippedUntil(single.ApiKey, 62) + "; another channel may serve it"},
+		} {
+			warnings := captureWarnings(t)
+			before := len(upstream.recorded())
+			run := runConverted(t, context.Background(), tc.meta, "/v1/images/generations", large, func(info *relaycommon.RelayInfo) { info.RetryAttemptsLeft = 1 })
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, run.err, &apiErr, tc.name)
+			assert.Equal(t, types.ErrorCodeServiceQuotaExhausted, apiErr.GetErrorCode(), tc.name)
+			assert.Len(t, upstream.recorded()[before:], tc.sends, tc.name)
+			assert.Contains(t, warnings.String(), tc.warning, tc.name)
+			if tc.sends == 0 {
+				assert.NotContains(t, warnings.String(), "is out of Anlas and the request cannot be generated", tc.name)
+			}
+		}
 	})
 
 	// The relay makes no other attempt, whatever the attempts left, when it
