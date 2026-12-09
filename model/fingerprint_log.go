@@ -21,6 +21,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -218,7 +219,7 @@ func GetFpLogEntry(index int64) (*FpLogEntry, error) {
 }
 
 // FpLogEntryFilter selects log entries with log_index in [From, To) (To <= 0
-// for no upper bound); empty strings match every value.
+// for no upper bound); empty strings match every value, others exactly.
 type FpLogEntryFilter struct {
 	From     int64
 	To       int64
@@ -245,6 +246,7 @@ func ListFpLogEntriesTx(tx *gorm.DB, f FpLogEntryFilter, limit int, maxBytes int
 	if err := query.Order("log_index").Find(&entries).Error; err != nil {
 		return nil, err
 	}
+	entries = f.exact(entries)
 	if maxBytes <= 0 {
 		return entries, nil
 	}
@@ -270,6 +272,7 @@ func GetLatestFpLogEntry(tx *gorm.DB, f FpLogEntryFilter, maxCreatedAt int64) (*
 	if err := query.Order("log_index DESC").Limit(1).Find(&entries).Error; err != nil {
 		return nil, err
 	}
+	entries = f.exact(entries)
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -288,9 +291,22 @@ func (f FpLogEntryFilter) where(tx *gorm.DB) *gorm.DB {
 		query = query.Where("subject = ?", f.Subject)
 	}
 	if f.ModelKey != "" {
-		query = query.Where("model_key = ?", f.ModelKey)
+		query = query.Where("model_key_hash = ?", fpKeyHash(f.ModelKey))
 	}
 	return query
+}
+
+// exact drops the entries whose subject equals f.Subject only under the
+// collation: MySQL's default collations ignore case, accents and trailing
+// spaces. The log writes lower-case ASCII subjects (run:<id>, ...), no two
+// of which are equal under them, so only a subject asked in another form
+// gets such entries, and then no entry matches exactly: a limit never cuts
+// an exact match away.
+func (f FpLogEntryFilter) exact(entries []FpLogEntry) []FpLogEntry {
+	if f.Subject == "" {
+		return entries
+	}
+	return slices.DeleteFunc(entries, func(e FpLogEntry) bool { return e.Subject != f.Subject })
 }
 
 // ---------------------------------------------------------------------------
@@ -381,15 +397,12 @@ func CreateFpAnchor(a *FpAnchor) (bool, error) {
 // fromStatus. It reports false, without an error, when the anchor is missing
 // or has moved on. last_error is cut to its column.
 func UpdateFpAnchor(id int64, fromStatus string, fields map[string]any) (bool, error) {
-	if err := checkFpUpdateFields("fp_anchors", fields); err != nil {
+	updates, err := fpUpdateColumns(&FpAnchor{}, fields)
+	if err != nil {
 		return false, err
 	}
-	updates := make(map[string]any, len(fields)+1)
-	for column, value := range fields {
-		if text, ok := value.(string); ok && column == "last_error" {
-			value = truncateFpColumn(text, 255)
-		}
-		updates[column] = value
+	if text, ok := updates["last_error"].(string); ok {
+		updates["last_error"] = truncateFpColumn(text, 255)
 	}
 	updates["updated_at"] = common.GetTimestamp()
 	result := DB.Model(&FpAnchor{}).Where("id = ? AND status = ?", id, fromStatus).Updates(updates)
@@ -468,6 +481,88 @@ func GetLatestConfirmedFpAnchor(kind string) (*FpAnchor, error) {
 	return &anchors[0], nil
 }
 
+// ListRecentFpAnchorSets returns the anchors of the sets newest checkpoints
+// that have anchors, ordered by checkpoint and id. RequestBody is not
+// loaded.
+func ListRecentFpAnchorSets(sets int) ([]FpAnchor, error) {
+	var sizes []int64
+	if err := DB.Model(&FpAnchor{}).Distinct("checkpoint_size").Order("checkpoint_size DESC").
+		Limit(sets).Pluck("checkpoint_size", &sizes).Error; err != nil {
+		return nil, err
+	}
+	anchors := []FpAnchor{}
+	if len(sizes) == 0 {
+		return anchors, nil
+	}
+	err := DB.Omit("request_body").Where("checkpoint_size >= ?", slices.Min(sizes)).
+		Order("checkpoint_size, id").Find(&anchors).Error
+	return anchors, err
+}
+
+// ListConfirmedFpAnchorCheckpoints returns, in ascending order, the tree
+// sizes of the checkpoints that have an anchor of kind confirmed at or after
+// since.
+func ListConfirmedFpAnchorCheckpoints(kind string, since int64) ([]int64, error) {
+	sizes := []int64{}
+	err := DB.Model(&FpAnchor{}).Where("kind = ? AND status = ? AND confirmed_at >= ?", kind, FpAnchorStatusConfirmed, since).
+		Distinct("checkpoint_size").Order("checkpoint_size").Pluck("checkpoint_size", &sizes).Error
+	return sizes, err
+}
+
+// FpAnchorGroup is the anchors of one kind in one status: how many there
+// are and the newest of them, loaded without RequestBody and Receipt.
+type FpAnchorGroup struct {
+	Kind   string
+	Status string
+	Count  int64
+	Latest FpAnchor
+}
+
+// SummarizeFpAnchors returns the anchors grouped by kind and status,
+// ordered by kind and status.
+func SummarizeFpAnchors() ([]FpAnchorGroup, error) {
+	var counts []struct {
+		Kind        string
+		Status      string
+		AnchorCount int64
+		LatestId    int64
+	}
+	if err := DB.Model(&FpAnchor{}).Select("kind, status, COUNT(*) AS anchor_count, MAX(id) AS latest_id").
+		Group("kind, status").Order("kind, status").Scan(&counts).Error; err != nil {
+		return nil, err
+	}
+	ids := make([]int64, len(counts))
+	for i, c := range counts {
+		ids[i] = c.LatestId
+	}
+	latest := map[int64]FpAnchor{}
+	for chunk := range slices.Chunk(ids, fpLogQueryChunk) {
+		var rows []FpAnchor
+		if err := DB.Omit("request_body", "receipt").Where("id IN ?", chunk).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			latest[row.Id] = row
+		}
+	}
+	groups := make([]FpAnchorGroup, len(counts))
+	for i, c := range counts {
+		groups[i] = FpAnchorGroup{Kind: c.Kind, Status: c.Status, Count: c.AnchorCount, Latest: latest[c.LatestId]}
+	}
+	return groups, nil
+}
+
+// ListFpAdminNoticesByKind returns the dedupe rows of the root notices of
+// kinds, the most recently sent first, at most limit.
+func ListFpAdminNoticesByKind(kinds []string, limit int) ([]FpAdminNotice, error) {
+	notices := []FpAdminNotice{}
+	if len(kinds) == 0 {
+		return notices, nil
+	}
+	err := DB.Where("kind IN ?", kinds).Order("last_sent_at DESC, id DESC").Limit(limit).Find(&notices).Error
+	return notices, err
+}
+
 // ---------------------------------------------------------------------------
 // Probe batch lifecycle
 // ---------------------------------------------------------------------------
@@ -503,9 +598,15 @@ func LockFpProbeBatch(tx *gorm.DB, batchID string) (*FpProbeBatch, error) {
 // ListFpProbeBatchIDsTx returns the batch ids of the batches that match
 // filter, oldest first, read with tx.
 func ListFpProbeBatchIDsTx(tx *gorm.DB, filter FpProbeBatchFilter) ([]string, error) {
+	var batches []FpProbeBatch
+	if err := filter.where(tx.Model(&FpProbeBatch{})).Select("batch_id", "model_key").Order("id").Find(&batches).Error; err != nil {
+		return nil, err
+	}
 	ids := []string{}
-	err := filter.where(tx.Model(&FpProbeBatch{})).Order("id").Pluck("batch_id", &ids).Error
-	return ids, err
+	for _, batch := range filter.exact(batches) {
+		ids = append(ids, batch.BatchId)
+	}
+	return ids, nil
 }
 
 // ListFpProbeBatchesByStatus returns the batches in status, oldest first, at
@@ -520,29 +621,36 @@ func ListFpProbeBatchesByStatus(status string, limit int) ([]FpProbeBatch, error
 	return batches, err
 }
 
-// CountActiveFpProbeBatches counts the active batches of the model and
-// layer, restricted to batchIDs when it is not nil (an empty, non-nil list
-// counts nothing).
+// CountActiveFpProbeBatches counts the active batches of exactly modelKey
+// and layer, restricted to batchIDs when it is not nil (an empty, non-nil
+// list counts nothing). The keys are compared here, since the SQL match is
+// collated.
 func CountActiveFpProbeBatches(modelKey, layer string, batchIDs []string) (int64, error) {
 	base := func() *gorm.DB {
 		return DB.Model(&FpProbeBatch{}).
 			Where("model_key = ? AND layer = ? AND status = ?", modelKey, layer, FpBatchStatusActive)
 	}
+	var keys []string
 	if batchIDs == nil {
-		var count int64
-		err := base().Count(&count).Error
-		return count, err
-	}
-	var total int64
-	for start := 0; start < len(batchIDs); start += fpLogQueryChunk {
-		chunk := batchIDs[start:min(start+fpLogQueryChunk, len(batchIDs))]
-		var count int64
-		if err := base().Where("batch_id IN ?", chunk).Count(&count).Error; err != nil {
+		if err := base().Pluck("model_key", &keys).Error; err != nil {
 			return 0, err
 		}
-		total += count
 	}
-	return total, nil
+	for start := 0; start < len(batchIDs); start += fpLogQueryChunk {
+		chunk := batchIDs[start:min(start+fpLogQueryChunk, len(batchIDs))]
+		var chunkKeys []string
+		if err := base().Where("batch_id IN ?", chunk).Pluck("model_key", &chunkKeys).Error; err != nil {
+			return 0, err
+		}
+		keys = append(keys, chunkKeys...)
+	}
+	var count int64
+	for _, key := range keys {
+		if key == modelKey {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // CountUnloggedFpRunsUsingBatch counts the audit and drift runs that list the
@@ -676,12 +784,15 @@ func GetFpBaselineTx(tx *gorm.DB, id int64) (*FpBaseline, error) {
 	return &baseline, nil
 }
 
-// ListFpBaselinesByStatusTx returns the baselines of the model in one of
-// statuses, newest first, read with tx (DB or a transaction) without a lock.
+// ListFpBaselinesByStatusTx returns the baselines of exactly modelKey in one
+// of statuses, newest first, read with tx (DB or a transaction) without a
+// lock.
 func ListFpBaselinesByStatusTx(tx *gorm.DB, modelKey string, statuses []string) ([]FpBaseline, error) {
 	baselines := []FpBaseline{}
-	err := tx.Where("model_key = ? AND status IN ?", modelKey, statuses).Order("id DESC").Find(&baselines).Error
-	return baselines, err
+	if err := tx.Where("model_key = ? AND status IN ?", modelKey, statuses).Order("id DESC").Find(&baselines).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(baselines, func(b FpBaseline) bool { return b.ModelKey != modelKey }), nil
 }
 
 // ListFpBaselinesInStatuses returns the baselines of every model in one of
@@ -702,20 +813,23 @@ func LockFpBaseline(tx *gorm.DB, id int64) (*FpBaseline, error) {
 	return &baseline, nil
 }
 
-// GetLatestLoggedFpBaseline returns the logged baseline of the model and
-// source type with the largest log index, other than exceptID, or (nil,
-// nil): the baseline a newly activated one supersedes in the log.
+// GetLatestLoggedFpBaseline returns the logged baseline of exactly modelKey
+// and sourceType with the largest log index, other than exceptID, or (nil,
+// nil): the baseline a newly activated one supersedes in the log. Only Id,
+// LogIndex and ModelKey are read.
 func GetLatestLoggedFpBaseline(tx *gorm.DB, modelKey, sourceType string, exceptID int64) (*FpBaseline, error) {
 	var baselines []FpBaseline
-	if err := tx.Select("id", "log_index").
+	if err := tx.Select("id", "log_index", "model_key").
 		Where("model_key = ? AND source_type = ? AND id <> ? AND log_index >= 0", modelKey, sourceType, exceptID).
-		Order("log_index DESC").Limit(1).Find(&baselines).Error; err != nil {
+		Order("log_index DESC").Find(&baselines).Error; err != nil {
 		return nil, err
 	}
-	if len(baselines) == 0 {
-		return nil, nil
+	for i := range baselines {
+		if baselines[i].ModelKey == modelKey {
+			return &baselines[i], nil
+		}
 	}
-	return &baselines[0], nil
+	return nil, nil
 }
 
 // LockFpEvalResults returns the evaluation results of the baseline, oldest

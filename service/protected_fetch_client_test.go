@@ -411,14 +411,24 @@ func TestStrictProtectedFetchClientRedirects(t *testing.T) {
 		path     string
 		wantErr  string
 		wantBody string
+		// untrusted keeps the client's own TLS settings, which do not trust
+		// the test server's certificate, and sets TLS_INSECURE_SKIP_VERIFY.
+		untrusted bool
 	}{
 		{name: "two redirects are followed", path: "/hop/2", wantBody: "key=test-key"},
 		{name: "a third redirect is rejected", path: "/hop/3", wantErr: "stopped after 2 redirects"},
 		{name: "a redirect to http is rejected", path: "/insecure", wantErr: "only https allowed"},
 		{name: "a redirect to another host drops the key", path: "/cross", wantBody: "key="},
+		{name: "an untrusted certificate is refused even with TLS_INSECURE_SKIP_VERIFY", path: "/hop/0",
+			wantErr: "certificate signed by unknown authority", untrusted: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.untrusted {
+				previous := common.TLSInsecureSkipVerify
+				t.Cleanup(func() { common.TLSInsecureSkipVerify = previous })
+				common.TLSInsecureSkipVerify = true
+			}
 			// Every public IP the client dials is routed to the test server.
 			client := newStrictProtectedFetchHTTPClient(resolver, func(ctx context.Context, network, address string) (net.Conn, error) {
 				var dialer net.Dialer
@@ -426,7 +436,9 @@ func TestStrictProtectedFetchClientRedirects(t *testing.T) {
 			})
 			roundTripper, ok := client.Transport.(*ssrfProtectedRoundTripper)
 			require.True(t, ok)
-			roundTripper.transportFor(nil).TLSClientConfig = &tls.Config{RootCAs: roots}
+			if !tc.untrusted {
+				roundTripper.transportFor(nil).TLSClientConfig = &tls.Config{RootCAs: roots}
+			}
 
 			req, err := http.NewRequest(http.MethodGet, "https://api.example.com"+tc.path, nil)
 			require.NoError(t, err)
@@ -439,6 +451,9 @@ func TestStrictProtectedFetchClientRedirects(t *testing.T) {
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
+				if tc.untrusted {
+					assert.Nil(t, resp, "the handshake failed before any response")
+				}
 				return
 			}
 			require.NoError(t, err)
