@@ -177,7 +177,7 @@ func parseEvalCriterion(text string) ([]evalEvent, error) {
 		return nil, fmt.Errorf("the evaluation criterion %q contains white space", text)
 	}
 	var events []evalEvent
-	for _, event := range strings.Split(text, "|") {
+	for event := range strings.SplitSeq(text, "|") {
 		if rest, ok := strings.CutPrefix(event, evalEventLayerP); ok {
 			layer, level, found := strings.Cut(rest, ":")
 			x, err := strconv.ParseFloat(level, 64)
@@ -652,7 +652,7 @@ func (v *verifier) verifyEval(ctx context.Context, index int64, file []byte, all
 	v.rep.ok(check, "a canonical %s entry with leaf hash %s, included in the tree of size %d", e.Type, hex.EncodeToString(e.Leaf[:]), v.cp.Size)
 	body, err := evalEntryOf(e)
 	if err != nil {
-		v.rep.fail("bundle file", "%s", err.Error())
+		v.rep.fail(check, "%s", err.Error())
 		return
 	}
 	if body.DataSHA256 != dataSHA256 {
@@ -725,7 +725,8 @@ func (v *verifier) checkEvalSource(ctx context.Context, b *checkedBundle) {
 // does, and the bundle's source; its method entry holds the evaluated
 // definition under any version (the source method entry itself for this
 // log's own bundle); and a baseline it cites holds the data of the one
-// source baseline the runs used.
+// source baseline the runs used, which it must cite for this log's own
+// bundle (checkTargetBaseline).
 func (v *verifier) checkBundleEntry(ctx context.Context, e *logEntry, b *checkedBundle) (string, error) {
 	lookup := func(i int64) (*logEntry, error) { return v.fetchEntry(ctx, i) }
 	body, err := evalEntryOf(e)
@@ -791,18 +792,32 @@ func (v *verifier) checkBundleEntry(ctx context.Context, e *logEntry, b *checked
 		return "", fmt.Errorf("entry %d cites method entry %d, whose definition is not the evaluated method %s's", e.Index, method.Index, b.MethodVersion)
 	}
 
-	if body.BaselineLogIndex != -1 {
-		if err := b.checkTargetBaseline(e.Index, body.BaselineLogIndex, lookup); err != nil {
-			return "", err
-		}
+	if err := b.checkTargetBaseline(e.Index, body.BaselineLogIndex, b.Source.Origin == v.origin, lookup); err != nil {
+		return "", err
 	}
 	return body.Scenario, nil
 }
 
 // checkTargetBaseline checks the baseline entry index an evaluation entry
 // cites in this log: an earlier baseline entry of the bundle's model with
-// the data of the one source baseline entry every run cites.
-func (b *checkedBundle) checkTargetBaseline(entryIndex, index int64, lookup entryLookup) error {
+// the data of the one source baseline entry every run cites. It may cite
+// none (-1) unless the bundle is this log's own (sameOrigin) and its runs
+// cite one source baseline with data: that entry is in this log, so the
+// import always finds a baseline to cite.
+func (b *checkedBundle) checkTargetBaseline(entryIndex, index int64, sameOrigin bool, lookup entryLookup) error {
+	if index == -1 {
+		if !sameOrigin || len(b.baselines) != 1 {
+			return nil
+		}
+		var source baselineBody
+		if err := b.entries[b.baselines[0]].body(&source); err != nil {
+			return err
+		}
+		if source.DataSHA256 == "" {
+			return nil
+		}
+		return fmt.Errorf("entry %d cites no baseline entry; this log's own bundle was evaluated against source baseline entry %d, which is in this log", entryIndex, b.baselines[0])
+	}
 	if len(b.baselines) != 1 {
 		return fmt.Errorf("entry %d cites baseline entry %d, but the bundle's runs cite %d source baselines, not one", entryIndex, index, len(b.baselines))
 	}

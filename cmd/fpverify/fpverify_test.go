@@ -1245,6 +1245,12 @@ func (h *harness) writeBundle(t *testing.T, bundle map[string]any, from int64) (
 	t.Helper()
 	data, err := canonicalJSON(bundle)
 	require.NoError(t, err)
+	return h.writeBundleData(t, data, from)
+}
+
+// writeBundleData is writeBundle for a bundle file given byte for byte.
+func (h *harness) writeBundleData(t *testing.T, data []byte, from int64) (string, string) {
+	t.Helper()
 	path := filepath.Join(h.dir, "bundle.json")
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 	sum := sha256.Sum256(data)
@@ -1272,10 +1278,11 @@ func setInterval(t *testing.T, summary map[string]any, detections, n int) {
 // whose trust is reported as the importer's statement; with --all every
 // key is logged once. Each variant then changes the bundle (re-hashed, with
 // its entries pointed at it, as a forger would) or an entry, and fails: a
-// changed byte, an unknown or missing member, a recount, a run before the
-// method, a broken inclusion proof, a criterion the method does not state,
-// a source key the log did not trust, a source tree the log does not
-// extend, an entry that misstates the bundle, and a key logged twice. The
+// changed byte, a form that is not canonical, an unknown or missing member,
+// a recount, a run before the method or before its batch commit, a broken
+// inclusion proof, a criterion the method does not state, a source key the
+// log did not trust, a source tree the log does not extend, an entry that
+// misstates the bundle or drops its baseline, and a key logged twice. The
 // criterion and key grammars are checked on their own.
 func TestVerifyEvalFixture(t *testing.T) {
 	h := newHarnessAt(t, fxEvalLatest)
@@ -1339,10 +1346,10 @@ func TestVerifyEvalFixture(t *testing.T) {
 	// Entries that are not end-to-end evaluations, or not in the tree yet.
 	r = evalRun(h, 3, same)
 	assert.Equal(t, exitFailed, r.code, r.String())
-	assert.Contains(t, r.stdout, "FAIL       bundle file: eval entry 3 is a calibration evaluation, not an end-to-end evaluation with a bundle")
+	assert.Contains(t, r.stdout, "FAIL       entry 3: eval entry 3 is a calibration evaluation, not an end-to-end evaluation with a bundle")
 	r = evalRun(h, 2, same)
 	assert.Equal(t, exitFailed, r.code, r.String())
-	assert.Contains(t, r.stdout, "FAIL       bundle file: entry 2 is a baseline entry, not an eval entry")
+	assert.Contains(t, r.stdout, "FAIL       entry 2: entry 2 is a baseline entry, not an eval entry")
 	r = evalRun(h, 35, same)
 	assert.Equal(t, exitIncomplete, r.code, r.String())
 	assert.Contains(t, r.stdout, "entry 35 is not covered by the latest checkpoint (size 30)")
@@ -1361,6 +1368,15 @@ func TestVerifyEvalFixture(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, changed, 0o600))
 			return fxSameOriginEval, path, nil
 		}, "FAIL       bundle file: entry 20 names the bundle " + sameSHA + "; the file's SHA-256 is "},
+		// The same bundle, indented: its entries name this file, which is
+		// not the bundle's one byte form.
+		{"not canonical JSON", func(t *testing.T, h *harness) (int64, string, []string) {
+			data, err := encodeJSONIndent(bundleFixture(t, sameOriginBundle))
+			require.NoError(t, err)
+			path, _ := h.writeBundleData(t, data, fxSameOriginEval)
+			h.fx.rebuild(t)
+			return fxSameOriginEval, path, nil
+		}, "FAIL       bundle file: the bundle is not canonical JSON"},
 		{"unknown member in a run", func(t *testing.T, h *harness) (int64, string, []string) {
 			b := bundleFixture(t, sameOriginBundle)
 			b["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)["operator_note"] = "x"
@@ -1393,6 +1409,18 @@ func TestVerifyEvalFixture(t *testing.T) {
 			return fxSameOriginEval, path, nil
 		}, "FAIL       bundle file: runs: run 5: the run started at " + utc(h.fx.Entries[fxEvalMethod].CreatedAt-60) +
 			", before method v2 was logged at " + utc(h.fx.Entries[fxEvalMethod].CreatedAt)},
+		// In the other log, method v1 is logged at 16:22:00 and the run's
+		// KBF batch committed at 16:23:00; the run, started at 16:25:00,
+		// moves to 16:22:40, between the two.
+		{"run started before its batch was committed", func(t *testing.T, h *harness) (int64, string, []string) {
+			b := bundleFixture(t, crossOriginBundle)
+			a := b["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)
+			require.Equal(t, float64(1800116700), a["started_at"])
+			a["started_at"] = a["started_at"].(float64) - 140
+			path, _ := h.writeBundle(t, b, fxCrossOriginEval)
+			h.fx.rebuild(t)
+			return fxCrossOriginEval, path, nil
+		}, "FAIL       bundle file: runs: run 1: the run started at 2027-01-16T16:22:40Z, before batch kbf_9d0c4f771a0610a8f050 was committed at 2027-01-16T16:23:00Z"},
 		{"tampered inclusion proof of another log", func(t *testing.T, h *harness) (int64, string, []string) {
 			b := bundleFixture(t, crossOriginBundle)
 			proof := b["source"].(map[string]any)["entries"].([]any)[0].(map[string]any)["proof"].([]any)
@@ -1462,6 +1490,13 @@ func TestVerifyEvalFixture(t *testing.T) {
 			h.n.view = h.fx.addCheckpoint(t)
 			return eval, same, nil
 		}, "FAIL       entry 31 against the bundle: entry 31 cites baseline entry 30, which does not hold the data of source baseline entry 2"},
+		// This log's own bundle was evaluated against baseline entry 2 of
+		// this log: its entries cannot drop the reference.
+		{"entry of this log's bundle without a baseline", func(t *testing.T, h *harness) (int64, string, []string) {
+			h.fx.editEntry(t, fxSameOriginEval, func(body map[string]any) { body["baseline_log_index"] = -1 })
+			h.fx.rebuild(t)
+			return fxSameOriginEval, same, nil
+		}, "FAIL       entry 20 against the bundle: entry 20 cites no baseline entry; this log's own bundle was evaluated against source baseline entry 2, which is in this log"},
 		// An entry of the other log's bundle cites a method here with the
 		// same criteria but another definition.
 		{"entry method with another definition", func(t *testing.T, h *harness) (int64, string, []string) {
