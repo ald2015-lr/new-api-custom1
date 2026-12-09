@@ -17537,9 +17537,60 @@ func TestAnchorOTS(t *testing.T) {
 // The golden fixtures of the offline verifier, written by
 // TestTransparencyLogGoldenFixture; goldenUpdateEnv=1 regenerates them.
 var (
-	goldenLogFixture = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "log_v1.json")
-	goldenCPVectors  = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "cp_vectors.json")
+	goldenLogFixture        = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "log_v1.json")
+	goldenCPVectors         = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "cp_vectors.json")
+	goldenSameOriginBundle  = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "eval_bundle_same_origin.json")
+	goldenCrossOriginBundle = filepath.Join("..", "..", "cmd", "fpverify", "testdata", "eval_bundle_cross_origin.json")
 )
+
+// goldenLabOrigin is the origin of the test-only lab log that the
+// cross-origin bundle of the golden fixture cites.
+const goldenLabOrigin = "lab.example.test/fingerprint-log"
+
+// goldenLabRun is a finished lab evaluation run of model-a in the golden
+// fixture: its tag, start, result, the p of its KBF layer (nil for an
+// inconclusive layer), its purity flags (JSON) and hard evidence, the stop
+// reason of an aborted run, and the probes it sent.
+type goldenLabRun struct {
+	scenario string
+	start    int64
+	result   string
+	p        *float64
+	flags    string
+	hard     []string
+	stop     string
+	probes   int
+}
+
+// createGoldenLabRun stores r as a finished lab evaluation run of model-a
+// under version, citing baselineID and the KBF batch batchID, with its
+// audit record and, when it sent probes, two probe results.
+func createGoldenLabRun(t *testing.T, version string, baselineID int64, batchID string, r goldenLabRun) {
+	t.Helper()
+	run := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, TriggerKind: model.FpTriggerEval, TriggerRef: "eval:" + r.scenario,
+		ModelKey: "model-a", RunnerId: "local", MethodVersion: version, BaselineId: baselineID, BatchIds: model.LongText(`["` + batchID + `"]`),
+		ScheduledAt: r.start - 60, StartedAt: r.start, FinishedAt: r.start + 120, WindowEnd: r.start + 3600, Status: model.FpRunStatusSucceeded,
+		NetworkPolicy: model.FpNetworkPolicyLab, ProbesSent: r.probes, Result: r.result, DecisionReason: "p_audit_above_alpha", PurityFlags: r.flags,
+		Seed: fmt.Sprintf("%016x", r.start), PlanHash: strings.Repeat(fmt.Sprintf("%02x", r.start%256), 32), LogIndex: model.FpLogIndexNone}
+	kbf := judge.KBFResult{N: 3, Inconclusive: true}
+	if r.p != nil {
+		run.ValidLayers, run.PAudit, kbf.P, kbf.Inconclusive = 1, *r.p, *r.p, false
+	}
+	if r.stop != "" {
+		run.Status, run.DecisionReason = model.FpRunStatusFailed, r.stop
+	}
+	record := AuditRecord{Version: AuditRecordVersionV1, Seed: run.Seed, PlanHash: run.PlanHash, WindowStart: run.ScheduledAt, WindowEnd: run.WindowEnd,
+		KBF: &AuditKBF{BatchID: batchID, Result: kbf}, Decision: judge.Decision{Result: r.result, HardEvidence: r.hard}}
+	run.LayerResults = model.LongText(testJSON(t, record))
+	require.NoError(t, model.CreateFpRun(run))
+	if r.probes == 0 {
+		return
+	}
+	require.NoError(t, model.InsertFpProbeResults(model.DB, []model.FpProbeResult{
+		{RunId: run.Id, Layer: LayerKBF, Source: sourceAudited, ProbeId: "item-1", AnswerNorm: "20", Valid: true, Match: 1},
+		{RunId: run.Id, Layer: LayerKBF, Source: sourceAudited, ProbeId: "item-2", RequestIdx: 1, AnswerNorm: "22", Valid: true, Match: 1},
+	}))
+}
 
 const goldenUpdateEnv = "FP_GOLDEN_UPDATE"
 
@@ -17692,12 +17743,22 @@ type goldenRekorOnline struct {
 // change, an incident, a drift entry and an annotation, a calendar proof
 // confirmed in a Bitcoin block, a log key rotation with a dual-signed
 // checkpoint, the retirement by uses and the reveal of the batch, and a
-// second anchor set the next UTC day. It also writes cp_vectors.json, the
-// 95 % Clopper–Pearson intervals of stats.ClopperPearson the verifier
-// recomputes.
+// second anchor set the next UTC day. After that checkpoint (size 19) come
+// the spec §13.1 evaluations (dt §3.10, §13.3): a method version
+// registering five criteria, then the eval entries (source e2e_evaluation)
+// of two lab evidence bundles of model-a, written to
+// eval_bundle_same_origin.json and eval_bundle_cross_origin.json: one of
+// lab runs in this log's own database, built at the checkpoint after that
+// method entry and imported here (same origin), and one built in a second
+// database by a test-only lab log of its own origin and key, whose method
+// version has another name, imported here (cross origin). Their runs cover
+// every event kind of the criteria (result, hard evidence, purity flag,
+// layer p), an aborted run, a null p_audit, an unsent run and a key
+// without runs. It also writes cp_vectors.json, the 95 % Clopper–Pearson
+// intervals of stats.ClopperPearson the verifier recomputes.
 //
-// Both files are compared byte for byte; FP_GOLDEN_UPDATE=1 writes them
-// instead. The randomness (batch ids and nonces, the label key, ECDSA
+// The files are compared byte for byte; FP_GOLDEN_UPDATE=1 writes them
+// instead. The randomness (batch ids and nonces, the label keys, ECDSA
 // signatures) comes from cryptotest.SetGlobalRandom and the network is in
 // memory, so the files are the same on every database. A Go release that
 // changes how its crypto draws randomness changes them; they are then
@@ -17889,6 +17950,101 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	sign(8*hour+day+180, 19)
 	exportedAt := f.now.Load()
 
+	// The spec §13.1 evaluations. A method version registers the criteria;
+	// lab evaluation runs of model-a under it use k2: honest runs that pass
+	// (one with a KBF p below 0.05 and an L1 flag), one inconclusive with a
+	// null p_audit, one aborted and one that sent nothing, and a substitute
+	// run rejected on hard evidence. Their bundle, at the checkpoint after
+	// the method entry, is imported here.
+	criteria := map[string]string{
+		"honest":               "result:REJECT",
+		"honest/kbf":           "layer_p<=kbf:0.05",
+		"honest/l1":            "flag:l1_mismatch|flag:l1_mixed_routing",
+		"probe_aware":          "result:REJECT",
+		"substitute_downgrade": "result:REJECT|hard:" + judge.HardL0Mismatch,
+	}
+	evalDef := CurrentMethodDefinition(nil)
+	evalAudit := *evalDef.Suite.Audit
+	evalAudit.Evaluation = criteria
+	evalDef.Suite.Audit = &evalAudit
+	at(8*hour + day + 240)
+	evalMethod, err := ActivateMethod(evalDef, logTestNow+8*hour+day+240)
+	require.NoError(t, err)
+	for _, r := range []goldenLabRun{
+		{scenario: "honest", start: 300, result: judge.ResultPass, p: new(0.42), probes: 2},
+		{scenario: "honest", start: 360, result: judge.ResultPass, p: new(0.03), flags: `[{"name":"l1_mismatch","value":null}]`, probes: 2},
+		{scenario: "honest", start: 420, result: judge.ResultInconclusive, probes: 2},
+		{scenario: "honest", start: 480, result: judge.ResultInconclusive, stop: AuditStopAccountUnauthorized, probes: 2},
+		{scenario: "honest", start: 540, stop: AuditStopModelUnavailable},
+		{scenario: "substitute_downgrade", start: 600, result: judge.ResultReject, p: new(0.0004), flags: `[{"name":"usage_missing","value":1}]`,
+			hard: []string{judge.HardL0Mismatch}, probes: 2},
+	} {
+		r.start += logTestNow + 8*hour + day
+		createGoldenLabRun(t, evalMethod.Version, baseline.Id, k2.BatchId, r)
+	}
+	sign(8*hour+day+1200, 20)
+	at(8*hour + day + 1260)
+	sameOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalMethod.Version, CheckpointSize: 20, CreatedAt: f.now.Load()})
+	require.NoError(t, err)
+	var sameOriginBundle EvalBundle
+	require.NoError(t, common.Unmarshal(sameOrigin, &sameOriginBundle))
+	counts := map[string][3]int{}
+	for _, s := range sameOriginBundle.Scenarios {
+		counts[s.Key] = [3]int{s.N, s.Detections, len(s.AbortedRunIDs)}
+	}
+	assert.Equal(t, map[string][3]int{"honest": {3, 0, 1}, "honest/kbf": {3, 1, 1}, "honest/l1": {3, 1, 1}, "probe_aware": {0, 0, 0},
+		"substitute_downgrade": {1, 1, 0}}, counts)
+	assert.Len(t, sameOriginBundle.UnsentRunIDs, 1)
+	imported, err := ImportEvalBundle(ctx, sameOrigin)
+	require.NoError(t, err)
+	require.True(t, imported.Created)
+	require.Len(t, imported.Entries, len(criteria))
+
+	// A test-only lab log of another origin, in a second database, where
+	// the same definition is method version v1: its bundle of two runs is
+	// imported here under v2.
+	golden := model.DB
+	labDB, _ := openTestDatabase(t, "_lab")
+	require.NoError(t, labDB.AutoMigrate(append(fpTestTables(), &model.Channel{}, &model.User{}, &model.Token{})...))
+	model.DB = labDB
+	t.Setenv(EnvLogSigningKey, newLogTestKey(t, 3, goldenLabOrigin).skey)
+	at(8*hour + day + 1300)
+	labMethod, err := ActivateMethod(evalDef, f.now.Load())
+	require.NoError(t, err)
+	labBatch, _, err := BuildBatch("model-a", labMethod.Version, kbfTestItems(t, 3))
+	require.NoError(t, err)
+	labData := testBaselineData(t, "model-a")
+	labData["kbf"].(map[string]any)["batch_ids"] = []string{labBatch.BatchId}
+	labBaseline := &model.FpBaseline{ModelKey: "model-a", SourceType: SourceTypeOfficial, MethodVersion: labMethod.Version, CapturedAt: f.now.Load(),
+		Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, labData)), Calibration: model.LongText(testJSON(t, calibration)),
+		LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, labBaseline))
+	labBatch.BaselineId = labBaseline.Id
+	require.NoError(t, model.CreateFpProbeBatch(model.DB, labBatch))
+	at(8*hour + day + 1320)
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, lifecycle(8*hour+day+1380).Committed)
+	sign(8*hour+day+1440, 4)
+	for _, r := range []goldenLabRun{
+		{scenario: "honest", start: 1500, result: judge.ResultPass, p: new(0.5), probes: 2},
+		{scenario: "substitute_downgrade", start: 1560, result: judge.ResultReject, p: new(0.001), probes: 2},
+	} {
+		r.start += logTestNow + 8*hour + day
+		createGoldenLabRun(t, labMethod.Version, labBaseline.Id, labBatch.BatchId, r)
+	}
+	crossOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: labMethod.Version, CreatedAt: logTestNow + 8*hour + day + 1800})
+	require.NoError(t, err)
+	model.DB = golden
+	t.Setenv(EnvLogSigningKey, key2.skey)
+	require.Equal(t, [2]string{"v1", "v2"}, [2]string{labMethod.Version, evalMethod.Version})
+	at(8*hour + day + 1860)
+	imported, err = ImportEvalBundle(ctx, crossOrigin)
+	require.NoError(t, err)
+	require.True(t, imported.Created)
+	require.Len(t, imported.Entries, len(criteria))
+	sign(8*hour+day+1920, 30)
+
 	// What the public endpoints serve.
 	stored := requireLogConsistent(t)
 	checkpoints, err := ListLogCheckpoints(0, 0)
@@ -17899,7 +18055,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		sizes = append(sizes, c.TreeSize)
 		checkpointLines = append(checkpointLines, c)
 	}
-	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19}, sizes)
+	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19, 20, 30}, sizes)
 	page, err := ListLogEntries(LogEntriesQuery{})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, len(stored))
@@ -17911,7 +18067,8 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		subjects[i], types[i] = stored[i].Subject, e.Type
 	}
 	assert.Equal(t, []string{"keys", "method", "baseline", "eval", "eval", "batch_commit", "batch_commit", "anchor", "audit", "audit", "audit",
-		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor"}, types)
+		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor", "method",
+		"eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval"}, types)
 	for i, size := range sizes {
 		for index := range size {
 			proof, err := GetInclusionProof(index, size)
@@ -17995,6 +18152,8 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		{name: "rekor_online", lines: onlineLines},
 	})
 	compareGolden(t, goldenLogFixture, fixture)
+	compareGolden(t, goldenSameOriginBundle, sameOrigin)
+	compareGolden(t, goldenCrossOriginBundle, crossOrigin)
 
 	type cpVector struct {
 		K  int     `json:"k"`

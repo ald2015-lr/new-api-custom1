@@ -80,6 +80,20 @@ const (
 	fxLatest       = 19
 )
 
+// The evaluation part of the golden log, after checkpoint 19: method v2
+// with evaluation criteria; checkpoint 20, the source checkpoint of a lab
+// bundle of this log (testdata/eval_bundle_same_origin.json); that bundle's
+// five eval entries, one per key in key order (honest, honest/kbf,
+// honest/l1, probe_aware, substitute_downgrade); the five of a bundle from
+// another log (testdata/eval_bundle_cross_origin.json); checkpoint 30.
+const (
+	fxEvalMethod      = 19
+	fxEvalSource      = 20
+	fxSameOriginEval  = 20
+	fxCrossOriginEval = 25
+	fxEvalLatest      = 30
+)
+
 type fixtureKey struct {
 	VKey string `json:"vkey"`
 	SKey string `json:"skey"`
@@ -115,7 +129,16 @@ type logFixture struct {
 	RekorOnline       []rekorOnlineFixture   `json:"rekor_online"`
 }
 
+// loadFixture loads the golden log as of checkpoint 19, before its
+// evaluation part.
 func loadFixture(t *testing.T) *logFixture {
+	t.Helper()
+	return loadFixtureAt(t, fxLatest)
+}
+
+// loadFixtureAt loads the golden log as it stood at its checkpoint of size
+// view: the entries, checkpoints, proofs and anchors of that tree.
+func loadFixtureAt(t *testing.T, view int64) *logFixture {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("testdata", "log_v1.json"))
 	require.NoError(t, err)
@@ -123,12 +146,22 @@ func loadFixture(t *testing.T) *logFixture {
 	require.NoError(t, decodeJSONStrict(data, &fx))
 	// The fx* positions the tests edit; TestTransparencyLogGoldenFixture
 	// pins the whole layout.
-	require.Len(t, fx.Entries, fxLatest)
-	for index, typ := range map[int64]string{fxFirstCommit: typeBatchCommit, fxSecondCommit: typeBatchCommit, fxFirstAnchor: typeAnchor,
+	require.Len(t, fx.Entries, fxEvalLatest)
+	types := map[int64]string{fxFirstCommit: typeBatchCommit, fxSecondCommit: typeBatchCommit, fxFirstAnchor: typeAnchor,
 		fxE2EAudit: typeAudit, fxConfirmAudit: typeAudit, fxChannelAudit: typeAudit, fxStateChange: typeStateChange, fxDrift: typeDrift,
-		fxAnnotation: typeAnnotation, fxAddKey: typeKeys, fxRetireKey: typeKeys, fxReveal: typeBatchReveal} {
+		fxAnnotation: typeAnnotation, fxAddKey: typeKeys, fxRetireKey: typeKeys, fxReveal: typeBatchReveal, fxEvalMethod: typeMethod}
+	for index := int64(fxSameOriginEval); index < fxEvalLatest; index++ {
+		types[index] = typeEval
+	}
+	for index, typ := range types {
 		require.Equal(t, typ, fx.Entries[index].Type, "entry %d", index)
 	}
+	fx.Entries, fx.Subjects = fx.Entries[:view], fx.Subjects[:view]
+	fx.Checkpoints = slices.DeleteFunc(fx.Checkpoints, func(c checkpointView) bool { return c.TreeSize > view })
+	fx.InclusionProofs = slices.DeleteFunc(fx.InclusionProofs, func(p inclusionProofView) bool { return p.TreeSize > view })
+	fx.ConsistencyProofs = slices.DeleteFunc(fx.ConsistencyProofs, func(p consistencyProofView) bool { return p.NewSize > view })
+	fx.Anchors = slices.DeleteFunc(fx.Anchors, func(a anchorView) bool { return a.CheckpointSize > view })
+	require.NotNil(t, fx.checkpoint(view), "the golden log has no checkpoint of size %d", view)
 	return &fx
 }
 
@@ -529,10 +562,17 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	fx := loadFixture(t)
+	return newHarnessAt(t, fxLatest)
+}
+
+// newHarnessAt is newHarness on the golden log as of its checkpoint of size
+// view, at the time of that checkpoint or later.
+func newHarnessAt(t *testing.T, view int64) *harness {
+	t.Helper()
+	fx := loadFixtureAt(t, view)
 	dir := t.TempDir()
-	h := &harness{fx: fx, n: newFakeNet(t, fx, fxLatest), dir: dir, state: filepath.Join(dir, "state", "log.json"), now: fx.TestOnly.ExportedAt,
-		env: map[string]string{}, headers: filepath.Join(dir, "headers.json")}
+	h := &harness{fx: fx, n: newFakeNet(t, fx, view), dir: dir, state: filepath.Join(dir, "state", "log.json"),
+		now: max(fx.TestOnly.ExportedAt, fx.checkpoint(view).CreatedAt), env: map[string]string{}, headers: filepath.Join(dir, "headers.json")}
 	h.writeHeaders(t)
 	return h
 }
