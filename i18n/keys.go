@@ -100,6 +100,10 @@ const (
 	MsgNovelAIStreamFailed           = "novelai.stream_failed"
 	MsgNovelAIStreamIncomplete       = "novelai.stream_incomplete"
 	MsgNovelAIChatPromptMissing      = "novelai.chat_prompt_missing"
+	// A NovelAI account out of Anlas, for a request that cannot be generated
+	// without them: a V5 model without its free allowance, and any other.
+	MsgNovelAINoAnlasV5 = "novelai.no_anlas_v5"
+	MsgNovelAINoAnlas   = "novelai.no_anlas"
 
 	// Gemini channels in free key mode. Users never see these: a channel in
 	// that mode answers them as Google's plain rate limit and keeps them for

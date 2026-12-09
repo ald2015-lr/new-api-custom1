@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -71,9 +72,8 @@ func GetPricing(c *gin.Context) {
 		return !visible
 	})
 
-	c.JSON(200, gin.H{
+	response := gin.H{
 		"success":            true,
-		"data":               pricing,
 		"vendors":            model.GetVendors(),
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
@@ -84,7 +84,42 @@ func GetPricing(c *gin.Context) {
 		"model_square":       operation_setting.GetModelSquareDisplay(),
 		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
-	})
+	}
+	if novelAI := billing_setting.GetNovelAIPricing(); novelAI.Enabled {
+		applyNovelAIPricing(pricing, novelAI)
+		response["novelai_pricing"] = novelAI.Public()
+	}
+	response["data"] = pricing
+	c.JSON(200, response)
+}
+
+// applyNovelAIPricing lists every nai-diffusion-* model at the per-image
+// price of its normal free-size image while the NovelAI price table prices
+// those models, in place of the model's own price, which does not apply.
+// pricing holds copies of the shared pricing cache's entries.
+func applyNovelAIPricing(pricing []model.Pricing, novelAI billing_setting.NovelAIPricing) {
+	for i := range pricing {
+		price, ok := novelAI.ModelImagePrice(pricing[i].ModelName)
+		if !ok {
+			continue
+		}
+		item := &pricing[i]
+		item.QuotaType = 1
+		item.ModelPrice = price
+		item.ModelRatio = 0
+		item.CompletionRatio = 0
+		item.CacheRatio = nil
+		item.CreateCacheRatio = nil
+		item.ImageRatio = nil
+		item.AudioRatio = nil
+		item.AudioCompletionRatio = nil
+		item.BillingMode = ""
+		item.BillingExpr = ""
+		item.BillingUsageSchema = nil
+		item.BillingUsageExamples = nil
+		item.BillingPluginVariants = nil
+		item.OrdinaryPricing = false
+	}
 }
 
 type modelSquareUsage struct {

@@ -26,6 +26,7 @@ import {
 import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_GEMINI,
+  CHANNEL_TYPE_MINIMAX,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_NOVELAI,
   CHANNEL_TYPE_OLLAMA,
@@ -40,10 +41,14 @@ import {
   GEMINI_FREE_KEY_TOKEN_COUNTER_DEFAULT,
   GEMINI_FREE_KEY_TOKEN_COUNTERS,
   type GeminiFreeKeyTokenCounter,
+  MINIMAX_VOICE_MAPPING_MAX_ENTRIES,
+  MINIMAX_VOICE_MAPPING_NAME_MAX,
+  MINIMAX_VOICE_MAPPING_VOICE_ID_MAX,
   MODEL_FETCHABLE_TYPES,
   MODERATION_MAX_CHARS_DEFAULT,
   MODERATION_SETTINGS_KEYS,
   MODERATION_TIMEOUT_SECONDS_DEFAULT,
+  NOVELAI_NO_ANLAS_MESSAGE_MAX,
   NOVELAI_QUEUE_LIMIT_DEFAULT,
   NOVELAI_QUEUE_LIMIT_MAX,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
@@ -329,11 +334,17 @@ export const channelFormSchema = z
     novelai_presets_disabled: z.boolean().optional(), // NovelAI: no quality tags or UC preset on OpenAI-format requests by default
     novelai_hd_disabled: z.boolean().optional(), // NovelAI: no HD (1.5× Enhance) pass on OpenAI-format text-to-image requests
     novelai_upscale_enabled: z.boolean().optional(), // NovelAI: 2x upscale after generation (and HD)
-    novelai_free_fallback: z.boolean().optional(), // NovelAI: retry a 402 within Opus's free limits
+    novelai_free_fallback: z.boolean().optional(), // NovelAI: generate in a form that spends no Anlas once the account is out of them
+    // NovelAI: returned verbatim in place of the built-in error when the
+    // account is out of Anlas; empty is the built-in message.
+    novelai_no_anlas_message: z.string().optional(),
     // NovelAI: requests that may wait for each busy key; null is a cleared
     // field, saved as the default (react-hook-form shows the default value
     // again for undefined).
     novelai_queue_limit: z.number().nullable().optional(),
+    // MiniMax: the JSON text of the OpenAI voice mapping (stored in settings
+    // JSON as an object); empty is the built-in table alone.
+    minimax_voice_mapping: z.string().optional(),
     // Any channel type: hide an upstream's out-of-balance error behind the
     // message and status below (stored in settings JSON). A cleared status
     // is null, saved as the default.
@@ -547,6 +558,26 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_NOVELAI_QUEUE_LIMIT
       )
     }
+    // The server counts characters (code points) after trimming.
+    if (
+      data.type === CHANNEL_TYPE_NOVELAI &&
+      [...(data.novelai_no_anlas_message?.trim() ?? '')].length >
+        NOVELAI_NO_ANLAS_MESSAGE_MAX
+    ) {
+      addRequiredIssue(
+        ctx,
+        'novelai_no_anlas_message',
+        ERROR_MESSAGES.INVALID_NOVELAI_NO_ANLAS_MESSAGE
+      )
+    }
+
+    const voiceMappingError =
+      data.type === CHANNEL_TYPE_MINIMAX
+        ? getMiniMaxVoiceMappingError(data.minimax_voice_mapping)
+        : undefined
+    if (voiceMappingError) {
+      addRequiredIssue(ctx, 'minimax_voice_mapping', voiceMappingError)
+    }
 
     if (!isValidUpstreamQuotaErrorMessage(data.upstream_quota_error_message)) {
       addRequiredIssue(
@@ -648,6 +679,54 @@ export function isValidUpstreamQuotaErrorStatusCode(
   )
 }
 
+/**
+ * Why the server would refuse this OpenAI voice mapping of a MiniMax channel
+ * (the JSON text of settings.minimax_voice_mapping), as an i18n key, or
+ * undefined when it is empty or accepted. Like the server, it counts code
+ * points once trimmed and compares voice names trimmed and lower-cased.
+ */
+export function getMiniMaxVoiceMappingError(
+  text: string | undefined
+): string | undefined {
+  let parsed: unknown
+  try {
+    parsed = parseOptionalJson(text)
+  } catch {
+    return ERROR_MESSAGES.INVALID_MINIMAX_VOICE_MAPPING
+  }
+  if (parsed === undefined) return undefined
+  if (
+    !isJsonObjectValue(parsed) ||
+    Object.values(parsed).some((voiceID) => typeof voiceID !== 'string')
+  ) {
+    return ERROR_MESSAGES.INVALID_MINIMAX_VOICE_MAPPING
+  }
+  const entries = Object.entries(parsed as Record<string, string>)
+  if (entries.length > MINIMAX_VOICE_MAPPING_MAX_ENTRIES) {
+    return ERROR_MESSAGES.MINIMAX_VOICE_MAPPING_TOO_MANY
+  }
+  const names = new Set<string>()
+  for (const [name, voiceID] of entries) {
+    const nameLength = [...name.trim()].length
+    if (nameLength === 0 || nameLength > MINIMAX_VOICE_MAPPING_NAME_MAX) {
+      return ERROR_MESSAGES.MINIMAX_VOICE_MAPPING_NAME_LENGTH
+    }
+    const voiceIDLength = [...voiceID.trim()].length
+    if (
+      voiceIDLength === 0 ||
+      voiceIDLength > MINIMAX_VOICE_MAPPING_VOICE_ID_MAX
+    ) {
+      return ERROR_MESSAGES.MINIMAX_VOICE_MAPPING_VOICE_ID_LENGTH
+    }
+    const folded = name.trim().toLowerCase()
+    if (names.has(folded)) {
+      return ERROR_MESSAGES.MINIMAX_VOICE_MAPPING_DUPLICATE_NAME
+    }
+    names.add(folded)
+  }
+  return undefined
+}
+
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
 
 // ============================================================================
@@ -715,7 +794,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   novelai_hd_disabled: false,
   novelai_upscale_enabled: false,
   novelai_free_fallback: false,
+  novelai_no_anlas_message: '',
   novelai_queue_limit: NOVELAI_QUEUE_LIMIT_DEFAULT,
+  minimax_voice_mapping: '',
   upstream_quota_error_mask_enabled: false,
   upstream_quota_error_message: '',
   upstream_quota_error_status_code: null,
@@ -827,7 +908,9 @@ export function transformChannelToFormDefaults(
   let novelAIHDDisabled = false
   let novelAIUpscaleEnabled = false
   let novelAIFreeFallback = false
+  let novelAINoAnlasMessage = ''
   let novelAIQueueLimit = NOVELAI_QUEUE_LIMIT_DEFAULT
+  let miniMaxVoiceMapping = ''
   let upstreamQuotaErrorMaskEnabled = false
   let upstreamQuotaErrorMessage = ''
   let upstreamQuotaErrorStatusCode: number | null = null
@@ -879,6 +962,10 @@ export function transformChannelToFormDefaults(
       novelAIHDDisabled = parsed.novelai_hd_disabled === true
       novelAIUpscaleEnabled = parsed.novelai_upscale_enabled === true
       novelAIFreeFallback = parsed.novelai_free_fallback === true
+      novelAINoAnlasMessage =
+        typeof parsed.novelai_no_anlas_message === 'string'
+          ? parsed.novelai_no_anlas_message
+          : ''
       // The limit the server applies: unset or invalid is the default, and
       // a stored value above the maximum acts as the maximum.
       if (
@@ -888,6 +975,16 @@ export function transformChannelToFormDefaults(
         novelAIQueueLimit = Math.min(
           parsed.novelai_queue_limit,
           NOVELAI_QUEUE_LIMIT_MAX
+        )
+      }
+      if (
+        isJsonObjectValue(parsed.minimax_voice_mapping) &&
+        Object.keys(parsed.minimax_voice_mapping).length > 0
+      ) {
+        miniMaxVoiceMapping = JSON.stringify(
+          parsed.minimax_voice_mapping,
+          null,
+          2
         )
       }
       upstreamQuotaErrorMaskEnabled =
@@ -1041,7 +1138,9 @@ export function transformChannelToFormDefaults(
     novelai_hd_disabled: novelAIHDDisabled,
     novelai_upscale_enabled: novelAIUpscaleEnabled,
     novelai_free_fallback: novelAIFreeFallback,
+    novelai_no_anlas_message: novelAINoAnlasMessage,
     novelai_queue_limit: novelAIQueueLimit,
+    minimax_voice_mapping: miniMaxVoiceMapping,
     upstream_quota_error_mask_enabled: upstreamQuotaErrorMaskEnabled,
     upstream_quota_error_message: upstreamQuotaErrorMessage,
     upstream_quota_error_status_code: upstreamQuotaErrorStatusCode,
@@ -1235,8 +1334,10 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   }
 
   // Only the NovelAI adaptor adds the web client's prompt presets, enhances
-  // (HD) and upscales its images, falls back to Opus's free limits on a 402
-  // and queues generations per key.
+  // (HD) and upscales its images, generates without Anlas once the account
+  // is out of them (or answers its out-of-Anlas message) and queues
+  // generations per key. An empty message is not saved: the built-in one
+  // applies.
   if (formData.type === CHANNEL_TYPE_NOVELAI) {
     settingsObj.novelai_presets_disabled =
       formData.novelai_presets_disabled === true
@@ -1244,6 +1345,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     settingsObj.novelai_upscale_enabled =
       formData.novelai_upscale_enabled === true
     settingsObj.novelai_free_fallback = formData.novelai_free_fallback === true
+    const noAnlasMessage = formData.novelai_no_anlas_message?.trim()
+    if (noAnlasMessage) {
+      settingsObj.novelai_no_anlas_message = noAnlasMessage
+    } else {
+      delete settingsObj.novelai_no_anlas_message
+    }
     settingsObj.novelai_queue_limit =
       formData.novelai_queue_limit ?? NOVELAI_QUEUE_LIMIT_DEFAULT
   } else {
@@ -1251,7 +1358,26 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.novelai_hd_disabled
     delete settingsObj.novelai_upscale_enabled
     delete settingsObj.novelai_free_fallback
+    delete settingsObj.novelai_no_anlas_message
     delete settingsObj.novelai_queue_limit
+  }
+
+  // Only the MiniMax adaptor maps OpenAI voice names. Names and voice IDs
+  // are saved trimmed, otherwise as typed; an empty mapping is not saved,
+  // and the built-in table applies alone.
+  const voiceMappingText = formData.minimax_voice_mapping?.trim()
+  const voiceMapping: Record<string, string> = {}
+  if (formData.type === CHANNEL_TYPE_MINIMAX && voiceMappingText) {
+    for (const [name, voiceID] of Object.entries(
+      JSON.parse(voiceMappingText) as Record<string, string>
+    )) {
+      voiceMapping[name.trim()] = voiceID.trim()
+    }
+  }
+  if (Object.keys(voiceMapping).length > 0) {
+    settingsObj.minimax_voice_mapping = voiceMapping
+  } else {
+    delete settingsObj.minimax_voice_mapping
   }
 
   // Every channel type can hide upstream balance errors. Only what differs

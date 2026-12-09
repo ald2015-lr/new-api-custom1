@@ -54,7 +54,7 @@ services:
       # 另存一份到安全的地方，和数据库备份分开：两者合在一起就能解开所有加密内容。
       - FINGERPRINT_DATA_KEY=${FINGERPRINT_DATA_KEY:-}
       # 模型真伪审计的透明日志签名密钥与外部锚定密钥（可选，只在用审计和透明日志时需要，
-      # 见 DEPLOY.md 第二十四节）。在本目录生成一次：
+      # 见 DEPLOY.md 第二十五节）。在本目录生成一次：
       # docker compose run --rm --no-deps --entrypoint /new-api -v "$PWD/fingerprint-keys:/out" new-api fingerprint keygen --origin <API 域名>/fingerprint-log --out /out
       # 生成到 ./fingerprint-keys 后，取消上面 volumes 里那一行的注释，在 .env 里填容器里的路径
       # /run/fingerprint-keys/log-signing.key 和 /run/fingerprint-keys/anchor-signing.pem

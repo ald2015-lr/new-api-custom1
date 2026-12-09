@@ -200,6 +200,16 @@ type RelayInfo struct {
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int
 	ImageQuotaBeforeGroup float64
+	// ProviderBill is the current attempt's price computed by its channel
+	// instead of the model's own price (the NovelAI price table), nil when the
+	// model's price applies. InitChannelMeta clears it; see ProviderBill.
+	ProviderBill *ProviderBill
+	// ProviderRequestEstimateUSD is the provider bill PrepareRequestBilling
+	// reserved before a channel was chosen, for a model the provider's price
+	// table prices and whose own price was therefore not resolved; 0
+	// otherwise. Request-scoped: an attempt that plans no bill of its own
+	// settles at it.
+	ProviderRequestEstimateUSD float64
 
 	Request dto.Request
 
@@ -316,6 +326,8 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	// Per-attempt only. Do not clear StreamStatus, conversion diagnostics,
 	// LastError, or billing accumulators — those are request-scoped.
 	info.SendResponseCount = 0
+	// A provider bill prices one attempt on one channel.
+	info.ProviderBill = nil
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	// A param override seeds the runtime header override from the channel's

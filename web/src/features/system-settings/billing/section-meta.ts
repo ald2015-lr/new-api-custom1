@@ -29,6 +29,7 @@ const BILLING_SECTIONS = [
   { id: 'quota', titleKey: 'Quota Settings' },
   { id: 'currency', titleKey: 'Currency & Display' },
   { id: 'model-pricing', titleKey: 'Model Pricing' },
+  { id: 'novelai-pricing', titleKey: 'NovelAI Pricing' },
   { id: 'group-pricing', titleKey: 'Group Pricing' },
   { id: 'group-access', titleKey: 'Group Access' },
   { id: 'group-billing', titleKey: 'Group Billing' },

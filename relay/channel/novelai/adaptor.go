@@ -3,11 +3,9 @@ package novelai
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -20,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -42,14 +41,19 @@ const generateImagePath = "/ai/generate-image"
 // stream on V4 and later), and the images come back in the OpenAI response
 // shape, billed per image received.
 //
-// A converted text-to-image request on V4 and later also gets the HD pass
-// (enhance.go) unless the channel or the request turns it off: each image
-// enhanced at 1.5 times its size, at the same price. A channel can also turn
-// on NovelAI's 2x upscale (upscale.go), which follows HD image by image.
+// A converted text-to-image request on V4 and later that asks for it gets
+// the HD pass (enhance.go), unless the channel turns HD off: each image
+// enhanced at 1.5 times its size. A channel can also turn on NovelAI's 2x
+// upscale (upscale.go), which follows HD image by image.
 //
-// A channel with the free fallback on (free.go) answers a generation NovelAI
-// refuses with 402 for want of Anlas, on every route, by sending it again on
-// the same key within NovelAI Opus's free limits, billed per image generated.
+// While the NovelAI price table is enabled, an attempt is billed by it
+// (billing.go): reserved at its worst case once DoRequest read the call and
+// the key's account, settled at what NovelAI made when DoResponse is done.
+//
+// A channel with the free fallback on (free.go) answers a generation its key
+// cannot pay Anlas for, on every route, within NovelAI Opus's free limits on
+// the same key; a request without such a form fails with the channel's
+// message for an account out of Anlas, as a 402 does with the fallback off.
 //
 // Every other route fails with a 400. On NovelAI's own host the generations
 // of one key run one at a time, and the others wait in line for a key of the
@@ -74,8 +78,20 @@ type Adaptor struct {
 	// past the base answer too; upscaleResult is what it did.
 	upscale       bool
 	upscaleResult upscaleResult
-	// free is what the free fallback did for the attempt.
-	free freeOutcome
+	// free is what the free fallback did for the attempt, and servedShape the
+	// shape of its calls when it served the request.
+	free        freeOutcome
+	servedShape *callShape
+	// call is the base call as DoRequest sent it, read for its price (nil
+	// when the body could not be read again); account is the key's NovelAI
+	// account as the attempt read it (nil when not read: accountNote says
+	// why); pricing is the NovelAI price table the attempt is priced by, and
+	// passes what HD and the upscale had NovelAI do (billing.go).
+	call        *callShape
+	account     *Subscription
+	accountNote string
+	pricing     billing_setting.NovelAIPricing
+	passes      passCounts
 }
 
 // ErrNativeOnly rejects a request this channel cannot serve. It is final:
@@ -151,11 +167,18 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 // A base answer other than 200 (201 is NovelAI's 200) drops both and frees
 // the key at once, as the relay does not call DoResponse for it.
 //
-// With the channel's free fallback on, the answer DoRequest records and
-// returns is the one sendBase settled on: a 402 sent again within the free
-// limits (freeFallback), or the free calls a key out of Anlas makes at once.
-// A request the fallback served gets no HD; when HD was due the consume log
-// says it was unavailable, as for any request that was due HD and got none.
+// Once the key is held, DoRequest reads the call it sends (readCall) and, on
+// NovelAI's own host while the attempt is priced by the table or the
+// channel's free fallback is on, the key's account (readAccount). HD is
+// blocked on a key that cannot pay for it. Before anything is sent, the
+// attempt's reservation is raised to its worst case (service.ReserveNovelAIBill).
+//
+// The answer DoRequest records and returns is the one sendBase settled on:
+// the call as sent, or with the free fallback on the free calls of a key out
+// of Anlas. A request the fallback served gets no HD; when HD was due the
+// consume log says it was unavailable, as for any request that was due HD
+// and got none. A request that cannot be generated without the Anlas the
+// key lacks fails with the channel's message (noAnlasError).
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	// Checked here as well as by the request conversions, which a pass-through
 	// body skips.
@@ -168,7 +191,9 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		}
 	}
 	a.hd, a.hdBlocked, a.releaseSlot, a.hdResult = nil, "", nil, hdOutcome{}
-	a.upscale, a.upscaleResult, a.free = false, upscaleResult{}, freeOutcome{}
+	a.upscale, a.upscaleResult, a.free, a.servedShape = false, upscaleResult{}, freeOutcome{}, nil
+	a.call, a.account, a.accountNote, a.passes = nil, nil, "", passCounts{}
+	a.pricing = billing_setting.GetNovelAIPricing()
 	if a.generation != nil && isConvertedMode(info.RelayMode) {
 		a.upscale = a.generation.UpscalePlanned()
 		if a.generation.Upscale && !a.upscale {
@@ -188,10 +213,34 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		a.hd, a.upscale = nil, false
 		return nil, apiErr
 	}
+	if requestJSON := sentRequestJSON(c, info, requestBody); requestJSON != nil {
+		call := readCall(requestJSON)
+		a.call = &call
+	}
+	switch {
+	case info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl):
+		a.accountNote = "not NovelAI's own host"
+	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback:
+		a.accountNote = "not needed"
+	default:
+		// The key the queue chose.
+		a.account, a.accountNote = readAccount(c, info)
+	}
 	if a.hd != nil {
 		// The key the queue chose.
 		if refusal, refused := hdRefused(info.ApiKey); refused {
 			a.hdBlocked = refusal.reason()
+		} else if why := a.hdUnaffordable(info); why != "" {
+			a.hdBlocked = why
+		}
+	}
+	// The host reserved the as-asked estimate; the call as sent, and the
+	// passes and fallback it may take on this key, may cost more.
+	if worst := a.worstUSD(); worst > 0 {
+		if apiErr := service.ReserveNovelAIBill(c, info, worst); apiErr != nil {
+			release()
+			a.hd, a.upscale = nil, false
+			return nil, apiErr
 		}
 	}
 	resp, err := a.sendBase(c, info, requestBody)
@@ -204,10 +253,12 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		return nil, err
 	}
 	if a.free.served {
+		// The key is out of Anlas: the HD pass and the upscale, which spend
+		// them, are skipped.
 		if a.hd != nil {
 			a.hdResult = hdOutcome{info: info, canvas: a.hd.canvas(), delivered: a.free.delivered}
 		}
-		a.hd, a.hdBlocked = nil, ""
+		a.hd, a.hdBlocked, a.upscale = nil, "", false
 	}
 	holdsKey := a.hd != nil && a.hdBlocked == "" || a.upscale
 	if holdsKey {
@@ -247,49 +298,46 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 // sendBase sends the base generation and returns the answer the request goes
-// on with. On a channel with the free fallback that is the fallback's after a
-// 402 (freeFallback); and on NovelAI's host a key marked out of Anlas sends a
-// request that costs at least as much as the cheapest one NovelAI refused on
-// it within the free limits at once (serveFree), unless the free shape changes
-// nothing or cannot be made. A paid answer on a marked key lifts the mark, as
-// does a direct free call NovelAI rejects for another reason than Anlas: the
-// shape itself may be what it rejects.
+// on with. NovelAI's 402 (the key cannot pay the call's Anlas) never reaches
+// the client: with the channel's free fallback on the request is generated
+// without Anlas where it can be (withoutAnlas), and otherwise, as with the
+// fallback off, it fails with the channel's message (noAnlasError). With the
+// fallback on, a key known to be out of Anlas for the call (a 402 marked it,
+// or its account read shows less than the call costs it) goes to the free
+// form at once; when that form cannot be prepared the call goes as asked. A
+// paid answer on a marked key lifts the mark, as does a direct free call
+// NovelAI rejects for another reason than Anlas: the shape itself may be
+// what it rejects.
 func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*http.Response, error) {
-	if !info.ChannelOtherSettings.NovelAIFreeFallback {
-		return channel.DoApiRequest(a, c, info, requestBody)
-	}
-	var plan *freePlan
-	var unplanned string
+	fallback := info.ChannelOtherSettings.NovelAIFreeFallback
 	var refusal anlasRefusal
-	marked, directTried := false, false
-	if isNovelAIImageHost(info.ChannelBaseUrl) {
+	marked, directTried, skipped := false, false, ""
+	if fallback && isNovelAIImageHost(info.ChannelBaseUrl) {
 		refusal, marked = baseRefused(info.ApiKey)
 	}
-	if marked {
-		plan, unplanned = planFree(c, info, requestBody)
-		if plan != nil && plan.reduces() && plan.anlas >= refusal.needed {
-			logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas until %s (NovelAI refused about %d Anlas), sending a request of about %d Anlas within Opus's free limits directly: %s",
-				info.ChannelId, info.ChannelMultiKeyIndex, refusal.until.Format(time.TimeOnly), refusal.needed, plan.anlas, a.freeChanges(plan)))
-			diagnostic := fmt.Sprintf("the key was out of Anlas until %s (NovelAI refused about %d Anlas); sent within Opus's free limits directly", refusal.until.Format(time.TimeOnly), refusal.needed)
-			resp, err := a.serveFree(c, info, plan, nil, diagnostic)
-			if !errors.Is(err, errFreeUnprepared) {
-				if err == nil && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices) &&
-					resp.StatusCode != http.StatusPaymentRequired && resp.StatusCode != http.StatusTooManyRequests {
-					forgetBaseRefusal(info.ApiKey, refusal)
-				}
-				return resp, err
+	if why := a.outOfAnlas(refusal, marked); fallback && why != "" {
+		resp, err := a.withoutAnlas(c, info, requestBody, nil, why)
+		if !errors.Is(err, errFreeUnprepared) {
+			if err == nil && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices) && resp.StatusCode != http.StatusTooManyRequests {
+				forgetBaseRefusal(info.ApiKey, refusal)
 			}
-			// Sent as asked; its 402, if any, is the request's answer.
-			logger.LogDebug(c, "NovelAI free fallback skipped: %s", err.Error())
-			directTried = true
+			return resp, err
 		}
+		// Sent as asked; its 402, if any, ends the request.
+		logger.LogDebug(c, "NovelAI free fallback skipped: %s", err.Error())
+		directTried, skipped = true, "; "+why+"; "+strings.TrimPrefix(err.Error(), errFreeUnprepared.Error()+": ")
 	}
 	resp, err := channel.DoApiRequest(a, c, info, requestBody)
 	switch {
 	case err != nil:
-	case resp.StatusCode == http.StatusPaymentRequired && !directTried:
-		return a.freeFallback(c, info, requestBody, plan, unplanned, resp)
-	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && plan != nil && plan.anlas > 0:
+	case resp.StatusCode == http.StatusPaymentRequired:
+		kept := keepAnswer(resp)
+		why := a.noteRefusal(c, info, kept)
+		if fallback && !directTried {
+			return a.withoutAnlas(c, info, requestBody, kept, why)
+		}
+		return nil, a.noAnlasError(c, info, why+skipped)
+	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && marked && a.accountAnlas() > 0:
 		// NovelAI charged a paid request on the key: it has Anlas again.
 		forgetBaseRefusal(info.ApiKey, refusal)
 	}
@@ -311,9 +359,16 @@ func (a *Adaptor) dropPasses() {
 // DoResponse answers a converted request from NovelAI's base answer; the
 // planned HD pass and upscale run in it, image by image (enhancer), and free
 // the key once their last call answered, at the latest when DoResponse
-// returns. Every image of a request the upscale excludes as a whole counts
-// as not applicable.
+// returns. Every image of a request the upscale excludes as a whole, or of
+// one the free fallback served, counts as not applicable. A response that succeeded settles the attempt's bill
+// (settleBill), on the native routes too.
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	// Settled last, once the passes finished (their deferred finish).
+	defer func() {
+		if err == nil {
+			a.settleBill(info)
+		}
+	}()
 	if _, ok := relayconstant.NovelAIPath(info.RelayMode); ok {
 		return openai.NovelAIImageHandler(c, info, resp)
 	}
@@ -340,17 +395,25 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	default:
 		result, err = imagesResponse(c, resp, info, a.generation, a.output, e)
 	}
-	if a.generation.Upscale && a.generation.UpscaleExcluded != "" && err == nil {
-		a.upscaleResult = upscaleResult{info: info}
-		a.upscaleResult.counts[upscaleNotApplicable] = info.SettledImageCount()
+	if a.generation.Upscale && err == nil {
+		switch {
+		case a.generation.UpscaleExcluded != "":
+			a.upscaleResult = upscaleResult{info: info}
+			a.upscaleResult.counts[upscaleNotApplicable] = info.SettledImageCount()
+		case a.free.served:
+			// Skipped by the free fallback, whose form has no upscale; the
+			// consume log does not say why: the account's Anlas are the
+			// operator's business.
+			a.upscaleResult = upscaleResult{info: info}
+			a.upscaleResult.counts[upscaleNotApplicable] = info.SettledImageCount()
+		}
 	}
 	return result, err
 }
 
 // ConsumeLogContent is what the consume log says about the free fallback,
 // the HD pass and the upscale. The free fallback, when it served the
-// request: that the images were generated within NovelAI's free limits and
-// what that changed, never why (freeOutcome.notes). HD: the HD canvas when
+// request: what it changed, never why (freeOutcome.notes). HD: the HD canvas when
 // every image was enhanced, how many were when some were, and that HD was
 // unavailable when it was due and none was (delivered at the standard size,
 // unless the upscale enlarged some image). The upscale, when the channel has

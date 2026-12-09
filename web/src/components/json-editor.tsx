@@ -34,7 +34,15 @@ type JsonEditorProps = {
   valueLabel?: string
   emptyMessage?: string
   template?: Record<string, unknown>
+  /** The button that fills in the template; "Fill Template" when unset. */
+  templateLabel?: string
   valueType?: 'string' | 'number' | 'any'
+  // Set by FormControl. They go on the controls being edited: the JSON text,
+  // or every table input with the id on the first one, so that the label,
+  // the help text, the error and the form's focus on a failed save reach them.
+  id?: string
+  'aria-invalid'?: boolean
+  'aria-describedby'?: string
 }
 
 type EditorRow = {
@@ -70,7 +78,11 @@ export function JsonEditor({
   valueLabel,
   emptyMessage,
   template,
+  templateLabel,
   valueType = 'string',
+  id,
+  'aria-invalid': ariaInvalid,
+  'aria-describedby': ariaDescribedBy,
 }: JsonEditorProps) {
   const { t } = useTranslation()
   const resolvedEmptyMessage =
@@ -216,7 +228,7 @@ export function JsonEditor({
               onClick={handleFillTemplate}
               disabled={disabled}
             >
-              {t('Fill Template')}
+              {templateLabel ?? t('Fill Template')}
             </Button>
           )}
         </div>
@@ -231,18 +243,21 @@ export function JsonEditor({
                 <div>{resolvedValueLabel}</div>
                 <div className='w-10' />
               </div>
-              {rows.map((row) => (
+              {rows.map((row, index) => (
                 <div
                   key={row.id}
                   className='grid grid-cols-[1fr_1fr_auto] gap-2'
                 >
                   <Input
+                    id={index === 0 ? id : undefined}
                     value={row.key}
                     onChange={(e) =>
                       handleRowChange(row.id, 'key', e.target.value)
                     }
                     placeholder={resolvedKeyPlaceholder}
                     disabled={disabled}
+                    aria-invalid={ariaInvalid}
+                    aria-describedby={ariaDescribedBy}
                   />
                   <Input
                     value={row.value}
@@ -251,6 +266,8 @@ export function JsonEditor({
                     }
                     placeholder={resolvedValuePlaceholder}
                     disabled={disabled}
+                    aria-invalid={ariaInvalid}
+                    aria-describedby={ariaDescribedBy}
                   />
                   <Button
                     type='button'
@@ -292,6 +309,10 @@ export function JsonEditor({
           }
           disabled={disabled}
           ariaLabel={t('JSON')}
+          id={id}
+          aria-describedby={ariaDescribedBy}
+          // Unset unless invalid, so the editor still marks bad JSON itself.
+          aria-invalid={ariaInvalid || undefined}
         />
       )}
     </div>

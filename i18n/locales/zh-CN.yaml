@@ -86,6 +86,8 @@ novelai.queue_stopped: "服务正在重启，此请求未发送到 NovelAI，请
 novelai.stream_failed: "NovelAI 中止了生成：{{.Error}}"
 novelai.stream_incomplete: "NovelAI 的流在 {{.Total}} 张图片中只返回了 {{.Count}} 张后结束"
 novelai.chat_prompt_missing: "对话中没有可作为图片提示词的用户消息"
+novelai.no_anlas_v5: "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"
+novelai.no_anlas: "NovelAI 账号的 Anlas 已用完，这次请求需要 Anlas（例如精准参考、多张参考图、超大尺寸），暂时无法生成。"
 
 # Gemini 免费KEY模式（仅管理员可见；用户看到的是普通的限流报错）
 gemini_free_key.not_free: "免费KEY模式：模型 {{.Model}} 不在免费层（{{.Bucket}} 的限制），请求未发送到 Google"

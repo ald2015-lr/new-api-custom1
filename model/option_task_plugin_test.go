@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -151,6 +152,78 @@ func TestTaskPluginGatewayIDConvergesUnderConcurrentCreation(t *testing.T) {
 			again, err := GetTaskPluginGatewayID()
 			require.NoError(t, err)
 			assert.Equal(t, ids[0], again)
+		})
+	}
+}
+
+// The NovelAI price table is stored like any option: a valid value is saved
+// and applied, an invalid one is rejected before it reaches the database,
+// and a restart (or another node) applies the stored value.
+func TestNovelAIPricingOptionStorage(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "novelai_pricing_test_"}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			if dialect == "sqlite" {
+				sqlDB.SetMaxOpenConns(1)
+			}
+			previousDB, previousOptions := DB, common.OptionMap
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&Option{}))
+				DB, common.OptionMap = previousDB, previousOptions
+				billing_setting.ResetNovelAIPricingForTest()
+				require.NoError(t, sqlDB.Close())
+			})
+			DB, common.OptionMap = db, map[string]string{}
+			require.NoError(t, db.AutoMigrate(&Option{}))
+			billing_setting.ResetNovelAIPricingForTest()
+			key := billing_setting.NovelAIPricingOptionKey
+			stored := func() string {
+				var option Option
+				err := db.Where(&Option{Key: key}).Take(&option).Error
+				if err != nil {
+					return ""
+				}
+				return option.Value
+			}
+
+			value := `{"enabled":true,"unlimited_image":0.003,"v5_medium_image":0.008,"v5_image":0.014,"v5_long_image":0.017,"precise_reference":0.017,"upscale":0.013,"anlas":0.003,"min_group_ratio":0.9,"edits_free_on_opus":false}`
+			require.NoError(t, UpdateOption(key, value))
+			assert.Equal(t, value, stored())
+			want := billing_setting.NovelAIPricing{Enabled: true, UnlimitedImage: 0.003, V5MediumImage: 0.008, V5Image: 0.014, V5LongImage: 0.017, PreciseReference: 0.017, Upscale: 0.013, Anlas: 0.003, MinGroupRatio: 0.9}
+			assert.Equal(t, want, billing_setting.GetNovelAIPricing())
+
+			err = UpdateOption(key, `{"upscale":-1}`)
+			var message *common.Message
+			require.ErrorAs(t, err, &message)
+			assert.Equal(t, "The NovelAI price {{field}} must be greater than 0 and at most {{max}} USD", message.Key)
+			assert.Equal(t, value, stored(), "a rejected value is not stored")
+			assert.Equal(t, want, billing_setting.GetNovelAIPricing())
+
+			// A restart reads the stored table.
+			billing_setting.ResetNovelAIPricingForTest()
+			common.OptionMap = map[string]string{}
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, want, billing_setting.GetNovelAIPricing())
 		})
 	}
 }

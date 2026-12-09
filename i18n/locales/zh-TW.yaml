@@ -86,6 +86,8 @@ novelai.queue_stopped: "服務正在重新啟動，此請求未傳送到 NovelAI
 novelai.stream_failed: "NovelAI 中止了生成：{{.Error}}"
 novelai.stream_incomplete: "NovelAI 的串流在 {{.Total}} 張圖片中只回傳了 {{.Count}} 張後結束"
 novelai.chat_prompt_missing: "對話中沒有可作為圖片提示詞的使用者訊息"
+novelai.no_anlas_v5: "NovelAI 帳號的 Anlas 已用完，V5 免費額度也已用完，暫時無法生成，請改用 V4.5 或更早的模型，或稍後再試。"
+novelai.no_anlas: "NovelAI 帳號的 Anlas 已用完，這次請求需要 Anlas（例如精準參考、多張參考圖、超大尺寸），暫時無法生成。"
 
 # Gemini 免費KEY模式（僅管理員可見；使用者看到的是一般的限流錯誤）
 gemini_free_key.not_free: "免費KEY模式：模型 {{.Model}} 不在免費層（{{.Bucket}} 的限制），請求未傳送到 Google"

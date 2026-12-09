@@ -48,6 +48,7 @@ import {
 } from '@/features/performance-metrics/lib/format'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import { useIntentPrefetch } from '@/hooks/use-intent-prefetch'
+import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
@@ -73,13 +74,22 @@ import {
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
 import { prefetchModelDetailsTab } from '../lib/model-details-tab-chunks'
-import { getAvailableGroups, isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getAvailableGroups,
+  isNovelAIModel,
+  isTokenBasedModel,
+  withNovelAIGroupFloor,
+} from '../lib/model-helpers'
 import {
   withBasePricing,
   withOrdinaryPricing,
   withPluginPricing,
 } from '../lib/plugin-pricing'
-import { formatFixedPrice, formatGroupPrice } from '../lib/price'
+import {
+  applyRechargeRate,
+  formatFixedPrice,
+  formatGroupPrice,
+} from '../lib/price'
 import {
   evaluateTaskUsageExamples,
   getTaskEnumFields,
@@ -96,6 +106,7 @@ import {
 import type {
   GroupAccessRequirement,
   ModelCapability,
+  NovelAIPricing,
   PriceType,
   PricingModel,
   TokenUnit,
@@ -184,6 +195,102 @@ function UnconfiguredTaskPricingNotice(props: { model: PricingModel }) {
         </dl>
       ) : null}
     </div>
+  )
+}
+
+/**
+ * The NovelAI price table under a nai-diffusion-* model, whose listed price
+ * is one image within the free size at the model's default steps; amounts as
+ * the base price shows them, and the group ratio floor NovelAI bills apply.
+ */
+function NovelAIPricingNote(props: {
+  pricing: NovelAIPricing
+  priceRate: number
+  usdExchangeRate: number
+  showRechargePrice: boolean
+}) {
+  const { t } = useTranslation()
+  const floor = props.pricing.min_group_ratio ?? 0
+  const rows = [
+    {
+      key: 'unlimited_image',
+      label: t('V4.5, V4, V3 and Furry image'),
+      price: props.pricing.unlimited_image,
+      unit: t('per image'),
+    },
+    {
+      key: 'v5_medium_image',
+      label: t('V5 Full Medium image'),
+      price: props.pricing.v5_medium_image,
+      unit: t('per image'),
+    },
+    {
+      key: 'v5_image',
+      label: t('V5 image, up to 23 steps'),
+      price: props.pricing.v5_image,
+      unit: t('per image'),
+    },
+    {
+      key: 'v5_long_image',
+      label: t('V5 image, 24 to 28 steps'),
+      price: props.pricing.v5_long_image,
+      unit: t('per image'),
+    },
+    {
+      key: 'precise_reference',
+      label: t('Precise Reference'),
+      price: props.pricing.precise_reference,
+      unit: t('per reference'),
+    },
+    {
+      key: 'upscale',
+      label: t('2x upscale'),
+      price: props.pricing.upscale,
+      unit: t('per image'),
+    },
+    {
+      key: 'anlas',
+      label: t('Further images, larger sizes, more steps, HD'),
+      price: props.pricing.anlas,
+      unit: t('per NovelAI Anlas'),
+    },
+  ]
+
+  return (
+    <section>
+      <SectionTitle>{t('NovelAI price table')}</SectionTitle>
+      <p className='text-muted-foreground mb-2 text-xs'>
+        {t(
+          "The price above is one image within the free size (up to 1 MP) at the model's default steps. Other sizes, steps, further images and the items below are billed by this table, before the group ratio."
+        )}
+        {floor > 0 &&
+          ` ${t('Group ratios below {{ratio}}x are billed at {{ratio}}x.', { ratio: floor })}`}
+      </p>
+      <dl className='bg-muted/20 space-y-1.5 rounded-lg border px-3 py-2.5'>
+        {rows.map((row) => (
+          <div
+            key={row.key}
+            className='flex items-baseline justify-between gap-4'
+          >
+            <dt className='text-muted-foreground/70 text-sm'>{row.label}</dt>
+            <dd className='text-muted-foreground shrink-0 font-mono text-sm tabular-nums'>
+              {formatBillingCurrencyFromUSD(
+                applyRechargeRate(
+                  row.price,
+                  props.showRechargePrice,
+                  props.priceRate,
+                  props.usdExchangeRate
+                ),
+                { digitsLarge: 4, digitsSmall: 4, abbreviate: false }
+              )}
+              <span className='text-muted-foreground/40 ml-1 font-sans text-xs font-normal'>
+                {row.unit}
+              </span>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   )
 }
 
@@ -1517,6 +1624,8 @@ export interface ModelDetailsContentProps {
   autoGroups: string[]
   groupAccess?: Record<string, GroupAccessRequirement>
   freeGroups?: readonly string[]
+  /** The NovelAI price table, while it prices NovelAI requests. */
+  novelAIPricing?: NovelAIPricing
   priceRate: number
   usdExchangeRate: number
   tokenUnit: TokenUnit
@@ -1529,6 +1638,22 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
   // The group pricing tabs list a model-level base price beside the plugin
   // prices.
   const baseModel = useMemo(() => withBasePricing(props.model), [props.model])
+  // The NovelAI price table bills nai-diffusion-* models at group ratios
+  // raised to its floor.
+  const novelAIPricing =
+    props.novelAIPricing && isNovelAIModel(baseModel.model_name)
+      ? props.novelAIPricing
+      : undefined
+  const groupRatio = useMemo(
+    () =>
+      novelAIPricing
+        ? withNovelAIGroupFloor(
+            props.groupRatio,
+            novelAIPricing.min_group_ratio
+          )
+        : props.groupRatio,
+    [novelAIPricing, props.groupRatio]
+  )
 
   const isDynamic =
     baseModel.billing_mode === 'tiered_expr' && Boolean(baseModel.billing_expr)
@@ -1595,9 +1720,17 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
                 }}
               />
             )}
+            {novelAIPricing && (
+              <NovelAIPricingNote
+                pricing={novelAIPricing}
+                priceRate={props.priceRate}
+                usdExchangeRate={props.usdExchangeRate}
+                showRechargePrice={showRechargePrice}
+              />
+            )}
             <GroupPricingSection
               model={props.model}
-              groupRatio={props.groupRatio}
+              groupRatio={groupRatio}
               usableGroup={props.usableGroup}
               autoGroups={props.autoGroups}
               groupAccess={props.groupAccess}
@@ -1645,6 +1778,7 @@ export function ModelDetails() {
     autoGroups,
     groupAccess,
     freeGroups,
+    novelAIPricing,
     isLoading,
     error,
     hasData,
@@ -1725,6 +1859,7 @@ export function ModelDetails() {
           autoGroups={autoGroups || []}
           groupAccess={groupAccess}
           freeGroups={freeGroups}
+          novelAIPricing={novelAIPricing}
           priceRate={priceRate ?? 1}
           usdExchangeRate={usdExchangeRate ?? 1}
           tokenUnit={tokenUnit}

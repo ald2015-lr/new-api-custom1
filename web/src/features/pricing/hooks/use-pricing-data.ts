@@ -23,6 +23,7 @@ import { useStatus } from '@/hooks/use-status'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getPricing } from '../api'
+import { isNovelAIModel, withNovelAIGroupFloor } from '../lib/model-helpers'
 import { resolveModelSquareSettings } from '../lib/model-variants'
 import type { GroupAccessRequirement } from '../types'
 
@@ -52,10 +53,18 @@ export function usePricingData(enabled = true) {
     [status?.usd_exchange_rate, priceRate]
   )
 
+  const novelAIPricing = data?.novelai_pricing?.enabled
+    ? data.novelai_pricing
+    : undefined
+
   const models = useMemo(() => {
     if (!data?.data || !data?.vendors) return []
 
     const vendorMap = new Map(data.vendors.map((v) => [v.id, v]))
+    // NovelAI bills raise the group ratio to the table's floor.
+    const novelAIGroupRatio = novelAIPricing
+      ? withNovelAIGroupFloor(data.group_ratio, novelAIPricing.min_group_ratio)
+      : data.group_ratio
 
     return data.data.map((model) => {
       const vendor = model.vendor_id
@@ -67,10 +76,12 @@ export function usePricingData(enabled = true) {
         vendor_name: vendor?.name,
         vendor_icon: vendor?.icon,
         vendor_description: vendor?.description,
-        group_ratio: data.group_ratio,
+        group_ratio: isNovelAIModel(model.model_name)
+          ? novelAIGroupRatio
+          : data.group_ratio,
       }
     })
-  }, [data])
+  }, [data, novelAIPricing])
 
   const modelSquare = useMemo(
     () => resolveModelSquareSettings(data?.model_square),
@@ -86,6 +97,7 @@ export function usePricingData(enabled = true) {
     autoGroups: data?.auto_groups ?? [],
     groupAccess: data?.group_access ?? EMPTY_GROUP_ACCESS,
     freeGroups: data?.free_groups ?? EMPTY_FREE_GROUPS,
+    novelAIPricing,
     modelSquare,
     modelOrder: data?.model_order,
     isLoading,

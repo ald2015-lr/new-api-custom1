@@ -14,7 +14,7 @@ logs
 web/dist
 web/node_modules
 .env
-# Model fingerprint audit keys written by `new-api fingerprint keygen` (DEPLOY.md section 24)
+# Model fingerprint audit keys written by `new-api fingerprint keygen` (DEPLOY.md section 25)
 deploy/fingerprint-keys/
 one-api
 new-api

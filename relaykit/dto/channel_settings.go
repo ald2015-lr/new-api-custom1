@@ -3,6 +3,7 @@ package dto
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -158,23 +159,45 @@ type ChannelOtherSettings struct {
 	// qualityToggle, qualityPresetId or ucPresetId.
 	NovelAIPresetsDisabled bool `json:"novelai_presets_disabled,omitempty"`
 	// NovelAIHDDisabled turns off the HD pass (a 1.5× img2img enhance of each
-	// text-to-image result, at the same user price) that a NovelAI channel
-	// gives OpenAI-format requests by default.
+	// text-to-image result, which costs the account Anlas and the user the
+	// NovelAI price table's HD price) for OpenAI-format requests on a NovelAI
+	// channel. HD runs only for a request that asks for it ("hd": true, or
+	// the images quality "hd" or "high" without "hd"), and never while this
+	// is on.
 	NovelAIHDDisabled bool `json:"novelai_hd_disabled,omitempty"`
 	// NovelAIUpscaleEnabled turns on NovelAI's 2x upscale (/ai/upscale) of
 	// each image of a NovelAI channel's OpenAI-format generations, after the
 	// base pass and HD, at the same user price. A request can skip it with
 	// "upscale": false, never ask for it where the channel has it off.
 	NovelAIUpscaleEnabled bool `json:"novelai_upscale_enabled,omitempty"`
-	// NovelAIFreeFallback makes a NovelAI channel answer a generation NovelAI
-	// refuses for want of Anlas (402) within NovelAI Opus's free limits instead
-	// of failing: the request goes again on the same key at most 1 MP, 28 steps
-	// and one image a call. Off (unset) fails with NovelAI's 402 as before.
+	// NovelAIFreeFallback makes a NovelAI channel whose account is out of
+	// Anlas (a 402, or a balance read below the request's Anlas) generate in
+	// a way that spends none instead of failing: the request goes on the same
+	// key within NovelAI Opus's free limits (at most 1 MP and 28 steps, one
+	// image a call, no HD or upscale). A request that has no such form (a V5
+	// model without its free allowance, Precise Reference, more than four
+	// vibes, or one already within the limits) fails with the channel's
+	// NovelAINoAnlasMessage. Off (unset) sends every request as asked, and a
+	// 402 fails with that message too.
 	NovelAIFreeFallback bool `json:"novelai_free_fallback,omitempty"`
+	// NovelAINoAnlasMessage is the error a NovelAI channel answers when its
+	// account is out of Anlas and the request cannot be generated without
+	// them; blank means the built-in translated message. It is the
+	// operator's own text, returned as written (trimmed, at most
+	// NovelAINoAnlasMessageMaxRunes).
+	NovelAINoAnlasMessage string `json:"novelai_no_anlas_message,omitempty"`
 	// NovelAIQueueLimit is how many requests may wait for each busy key of a
 	// NovelAI channel on NovelAI's host, the generating one aside; nil means
 	// NovelAIQueueLimitDefault, 0 no waiting.
 	NovelAIQueueLimit *int `json:"novelai_queue_limit,omitempty"`
+	// MiniMaxVoiceMapping maps the voice names a client may send in an
+	// OpenAI-format speech request on a MiniMax channel (such as alloy) to
+	// MiniMax voice IDs. Names match ignoring case and surrounding spaces;
+	// the key "default" is the voice of a request that names none. Entries
+	// add to or override the host's built-in table for OpenAI's voices and
+	// never disable it; a name in neither is sent to MiniMax as written.
+	// Stored as the operator typed it.
+	MiniMaxVoiceMapping map[string]string `json:"minimax_voice_mapping,omitempty"`
 	// UpstreamQuotaErrorMaskEnabled replaces the error an upstream answers
 	// when its own account is out of balance or quota with the channel's
 	// message and status before it reaches the user. Off (unset) passes the
@@ -303,6 +326,36 @@ func (s *ChannelOtherSettings) ValidateUpstreamQuotaError() error {
 	return nil
 }
 
+// NovelAINoAnlasMessageMaxRunes bounds a NovelAI channel's message for an
+// account out of Anlas.
+const NovelAINoAnlasMessageMaxRunes = 500
+
+// EffectiveNovelAINoAnlasMessage is the channel's message for an account out
+// of Anlas, trimmed and at most NovelAINoAnlasMessageMaxRunes long; "" when
+// it sets none, and the built-in message applies.
+func (s *ChannelOtherSettings) EffectiveNovelAINoAnlasMessage() string {
+	if s == nil {
+		return ""
+	}
+	message := strings.TrimSpace(s.NovelAINoAnlasMessage)
+	if runes := []rune(message); len(runes) > NovelAINoAnlasMessageMaxRunes {
+		return string(runes[:NovelAINoAnlasMessageMaxRunes])
+	}
+	return message
+}
+
+// ValidateNovelAINoAnlasMessage rejects a message longer than
+// NovelAINoAnlasMessageMaxRunes once trimmed.
+func (s *ChannelOtherSettings) ValidateNovelAINoAnlasMessage() error {
+	if s == nil {
+		return nil
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(s.NovelAINoAnlasMessage)) > NovelAINoAnlasMessageMaxRunes {
+		return fmt.Errorf("novelai_no_anlas_message must be at most %d characters", NovelAINoAnlasMessageMaxRunes)
+	}
+	return nil
+}
+
 const (
 	// NovelAIQueueLimitDefault is the queue limit per key of a NovelAI
 	// channel that sets none.
@@ -329,6 +382,56 @@ func (s *ChannelOtherSettings) ValidateNovelAIQueueLimit() error {
 	}
 	if limit := *s.NovelAIQueueLimit; limit < 0 || limit > NovelAIQueueLimitMax {
 		return fmt.Errorf("novelai_queue_limit must be between 0 and %d", NovelAIQueueLimitMax)
+	}
+	return nil
+}
+
+const (
+	// MiniMaxVoiceMappingMaxEntries bounds the entries of a MiniMax
+	// channel's voice mapping.
+	MiniMaxVoiceMappingMaxEntries = 64
+	// MiniMaxVoiceMappingNameMaxRunes bounds a voice name once trimmed.
+	MiniMaxVoiceMappingNameMaxRunes = 64
+	// MiniMaxVoiceMappingVoiceIDMaxRunes bounds a MiniMax voice ID once
+	// trimmed (MiniMax's own limit for the IDs of cloned voices).
+	MiniMaxVoiceMappingVoiceIDMaxRunes = 256
+)
+
+// ValidateMiniMaxVoiceMapping rejects a voice mapping of more than
+// MiniMaxVoiceMappingMaxEntries entries, a voice name that is blank or longer
+// than MiniMaxVoiceMappingNameMaxRunes once trimmed, a voice ID that is
+// blank or longer than MiniMaxVoiceMappingVoiceIDMaxRunes once trimmed, and
+// two names that are the same once trimmed and lower-cased.
+func (s *ChannelOtherSettings) ValidateMiniMaxVoiceMapping() error {
+	if s == nil {
+		return nil
+	}
+	if len(s.MiniMaxVoiceMapping) > MiniMaxVoiceMappingMaxEntries {
+		return fmt.Errorf("minimax_voice_mapping must have at most %d entries", MiniMaxVoiceMappingMaxEntries)
+	}
+	// Sorted, so that a mapping with several problems is refused for the
+	// same one every time.
+	seen := make(map[string]string, len(s.MiniMaxVoiceMapping))
+	for _, name := range slices.Sorted(maps.Keys(s.MiniMaxVoiceMapping)) {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return fmt.Errorf("minimax_voice_mapping must not have a blank voice name")
+		}
+		if utf8.RuneCountInString(trimmed) > MiniMaxVoiceMappingNameMaxRunes {
+			return fmt.Errorf("minimax_voice_mapping voice name %q must be at most %d characters", trimmed, MiniMaxVoiceMappingNameMaxRunes)
+		}
+		voiceID := strings.TrimSpace(s.MiniMaxVoiceMapping[name])
+		if voiceID == "" {
+			return fmt.Errorf("minimax_voice_mapping[%q] must not be blank", trimmed)
+		}
+		if utf8.RuneCountInString(voiceID) > MiniMaxVoiceMappingVoiceIDMaxRunes {
+			return fmt.Errorf("minimax_voice_mapping[%q] must be at most %d characters", trimmed, MiniMaxVoiceMappingVoiceIDMaxRunes)
+		}
+		folded := strings.ToLower(trimmed)
+		if other, ok := seen[folded]; ok {
+			return fmt.Errorf("minimax_voice_mapping has both %q and %q, which are the same voice name", other, trimmed)
+		}
+		seen[folded] = trimmed
 	}
 	return nil
 }

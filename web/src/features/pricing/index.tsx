@@ -60,6 +60,7 @@ export function Pricing() {
     autoGroups,
     groupAccess,
     freeGroups,
+    novelAIPricing,
     modelSquare,
     modelOrder,
     isLoading,
@@ -361,6 +362,7 @@ export function Pricing() {
               autoGroups={autoGroups || []}
               groupAccess={groupAccess}
               freeGroups={freeGroups}
+              novelAIPricing={novelAIPricing}
               priceRate={priceRate ?? 1}
               usdExchangeRate={usdExchangeRate ?? 1}
               tokenUnit={tokenUnit}

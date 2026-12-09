@@ -85,6 +85,8 @@ novelai.queue_stopped: "The server is restarting and did not send this request t
 novelai.stream_failed: "NovelAI stopped the generation: {{.Error}}"
 novelai.stream_incomplete: "NovelAI's stream ended after {{.Count}} of {{.Total}} images"
 novelai.chat_prompt_missing: "The chat has no user message to take the image prompt from"
+novelai.no_anlas_v5: "The NovelAI account is out of Anlas and its V5 free allowance is used up, so this cannot be generated for now. Use V4.5 or an earlier model, or try again later."
+novelai.no_anlas: "The NovelAI account is out of Anlas, and this request needs Anlas (for example Precise Reference, many reference images or a very large size), so it cannot be generated for now."
 
 # Gemini free key mode (administrators only; users get a plain rate limit)
 gemini_free_key.not_free: "Free key mode: model {{.Model}} is not on the free tier (limits of {{.Bucket}}), the request was not sent to Google"

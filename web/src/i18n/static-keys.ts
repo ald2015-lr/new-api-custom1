@@ -120,13 +120,50 @@ export const STATIC_I18N_KEYS = [
   'NovelAI account response exceeds {{limit}} bytes',
   'NovelAI account response is not a subscription',
   'NovelAI account response carries no valid Anlas balance',
-  // NovelAI free fallback notes in the consume log, sent by the backend.
+  // NovelAI free fallback notes in the consume log, sent by the backend. The
+  // backend no longer writes the first one, but consume logs written before
+  // still hold it.
   "Generated within NovelAI's free limits",
   'Size {{from}} → {{to}}',
   'Steps {{from}} → {{to}}',
   '{{count}} images generated one at a time',
   '{{count}} of {{total}} images generated',
   'Enhance Max turned off',
+  // NovelAI price table (system settings): the rows' labels, descriptions
+  // and units (NOVELAI_PRICE_ROWS) and the section's save label.
+  'Save NovelAI pricing',
+  'V4.5, V4, V3 and Furry image',
+  'One image within the free size (up to 1 MP and 28 steps) on the models NovelAI Opus generates without limit. V5 Curated inpainting runs on V4.5 and uses this price too.',
+  'V5 Full Medium image',
+  'One image within the free size at up to 14 steps, without Precise Reference.',
+  'V5 image, up to 23 steps',
+  'One image within the free size on V5 Full or Curated, or on V5 Full Medium with more than 14 steps or with Precise Reference.',
+  'V5 image, 24 to 28 steps',
+  'The same V5 image at 24 to 28 steps. Requests that set no steps use 28.',
+  'Precise Reference',
+  'For each reference image, on each generated image.',
+  '2x upscale',
+  'For each image the upscaler actually doubles.',
+  'Other Anlas costs',
+  'Everything else NovelAI charges Anlas for, at the Anlas it costs: further images of a request, sizes over 1 MP, more than 28 steps, Enhance Max, HD, vibe references NovelAI charges for, V5 images once the V5 allowance is used up, and every image while the account is not known to be on Opus.',
+  'per image',
+  'per reference',
+  'per Anlas',
+  // NovelAI price table messages sent by the backend: option validation and
+  // the consume log notes of a NovelAI bill.
+  'The NovelAI price table must be a JSON object',
+  'The NovelAI price {{field}} must be greater than 0 and at most {{max}} USD',
+  'The NovelAI minimum group ratio must be between 0 and 1',
+  'Image ×{{count}}',
+  'V5 Medium image ×{{count}}',
+  'V5 image ×{{count}}',
+  'V5 image (24 steps or more) ×{{count}}',
+  'Precise Reference ×{{count}}',
+  'Upscale ×{{count}}',
+  'Extra image ×{{count}}',
+  'Full-price image ×{{count}}',
+  'Extra vibe reference ×{{count}}',
+  'HD ×{{count}}',
 
   'Price per image',
   'Per image',

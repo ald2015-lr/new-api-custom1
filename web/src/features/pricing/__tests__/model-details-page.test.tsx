@@ -49,9 +49,11 @@ import { createAppQueryClient } from '@/lib/query-client'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { ModelDetails, ModelDetailsContent } from '../components/model-details'
-import type { PricingModel } from '../types'
+import type { NovelAIPricing, PricingModel } from '../types'
 
 const navigate = vi.hoisted(() => vi.fn())
+// The model the page's route names.
+const routeModelId = vi.hoisted(() => ({ value: 'alpha-model' }))
 // The chunks of the Performance and API tabs record when they load.
 const loaded = vi.hoisted(() => [] as string[])
 
@@ -61,7 +63,7 @@ vi.mock('@/components/layout', () => ({
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
-  useParams: () => ({ modelId: 'alpha-model' }),
+  useParams: () => ({ modelId: routeModelId.value }),
   useSearch: () => ({}),
   useNavigate: () => navigate,
   useRouter: () => ({ state: { location: { href: '/pricing/alpha-model' } } }),
@@ -122,10 +124,14 @@ const originalAuth = useAuthStore.getState().auth
 let client: QueryClient
 let openErrorPage: Mock<() => void>
 let pricingStatus: number[]
+// Fields of the /api/pricing answer a test replaces or adds.
+let pricingExtra: Record<string, unknown>
 
 beforeEach(() => {
   loaded.length = 0
   pricingStatus = []
+  pricingExtra = {}
+  routeModelId.value = 'alpha-model'
   openErrorPage = vi.fn<() => void>()
   client = createAppQueryClient(openErrorPage)
   vi.spyOn(toast, 'error').mockReturnValue('toast')
@@ -143,6 +149,7 @@ beforeEach(() => {
           openai: { path: '/v1/chat/completions', method: 'POST' },
         },
         auto_groups: [],
+        ...pricingExtra,
       })
     }
     if (config.url === '/api/status') {
@@ -280,4 +287,193 @@ describe('model details page', () => {
     expect(toast.error).not.toHaveBeenCalled()
     expect(screen.queryByText('Model not found')).not.toBeInTheDocument()
   })
+})
+
+// The NovelAI price table /api/pricing sends while it prices NovelAI
+// requests, in USD.
+const novelAIPricing = {
+  enabled: true,
+  unlimited_image: 0.003,
+  v5_medium_image: 0.008,
+  v5_image: 0.014,
+  v5_long_image: 0.016,
+  precise_reference: 0.017,
+  upscale: 0.012,
+  anlas: 0.0031,
+}
+
+const naiModel: PricingModel = {
+  ...model,
+  id: 2,
+  model_name: 'nai-diffusion-4-5-full',
+  quota_type: 1,
+  model_price: 0.003,
+}
+
+function renderModelContent(
+  shown: PricingModel,
+  pricing: NovelAIPricing | undefined
+) {
+  return render(
+    withClient(
+      <ModelDetailsContent
+        model={shown}
+        groupRatio={{ default: 1 }}
+        usableGroup={{ default: { desc: 'Default', ratio: 1 } }}
+        endpointMap={{
+          openai: { path: '/v1/chat/completions', method: 'POST' },
+        }}
+        autoGroups={[]}
+        novelAIPricing={pricing}
+        priceRate={1}
+        usdExchangeRate={1}
+        tokenUnit='M'
+      />
+    )
+  )
+}
+
+function novelAITableRow(label: string) {
+  const term = screen.getByText(label, { selector: 'dt' })
+  return term.parentElement as HTMLElement
+}
+
+describe('NovelAI price table note', () => {
+  test('a nai-diffusion model lists the NovelAI price table under its price', async () => {
+    renderModelContent(naiModel, novelAIPricing)
+
+    expect(await screen.findByText('NovelAI price table')).toBeVisible()
+    expect(
+      screen.getByText(
+        /The price above is one image within the free size \(up to 1 MP\) at the model's default steps/
+      )
+    ).toBeVisible()
+    // Without a floor in the answer, no floor is claimed.
+    expect(screen.queryByText(/Group ratios below/)).not.toBeInTheDocument()
+    expect(novelAITableRow('V4.5, V4, V3 and Furry image')).toHaveTextContent(
+      '$0.003per image'
+    )
+    expect(novelAITableRow('V5 Full Medium image')).toHaveTextContent(
+      '$0.008per image'
+    )
+    expect(novelAITableRow('V5 image, up to 23 steps')).toHaveTextContent(
+      '$0.014per image'
+    )
+    expect(novelAITableRow('V5 image, 24 to 28 steps')).toHaveTextContent(
+      '$0.016per image'
+    )
+    expect(novelAITableRow('Precise Reference')).toHaveTextContent(
+      '$0.017per reference'
+    )
+    expect(novelAITableRow('2x upscale')).toHaveTextContent('$0.012per image')
+    expect(
+      novelAITableRow('Further images, larger sizes, more steps, HD')
+    ).toHaveTextContent('$0.0031per NovelAI Anlas')
+  })
+
+  test('a nai-diffusion model prices a group below the NovelAI floor at the floor, and a free group at 0', async () => {
+    render(
+      withClient(
+        <ModelDetailsContent
+          model={{ ...naiModel, enable_groups: ['default', 'vip', 'free'] }}
+          groupRatio={{ default: 1, vip: 0.5, free: 0 }}
+          usableGroup={{
+            default: { desc: 'Default', ratio: 1 },
+            vip: { desc: 'VIP', ratio: 0.5 },
+            free: { desc: 'Free', ratio: 0 },
+          }}
+          endpointMap={{
+            openai: { path: '/v1/chat/completions', method: 'POST' },
+          }}
+          autoGroups={[]}
+          novelAIPricing={{ ...novelAIPricing, min_group_ratio: 0.8 }}
+          priceRate={1}
+          usdExchangeRate={1}
+          tokenUnit='M'
+        />
+      )
+    )
+
+    expect(
+      await screen.findByText(/Group ratios below 0\.8x are billed at 0\.8x\./)
+    ).toBeVisible()
+    expect(screen.getByRole('row', { name: /vip/ })).toHaveTextContent(
+      /0\.8x.*\$0\.0024/
+    )
+    expect(screen.getByRole('row', { name: /default/ })).toHaveTextContent(
+      /1x.*\$0\.003/
+    )
+    expect(screen.getByRole('row', { name: /free/ })).toHaveTextContent(
+      /\$0(?![.\d])/
+    )
+  })
+
+  test('another model keeps its group ratios under the NovelAI floor', async () => {
+    render(
+      withClient(
+        <ModelDetailsContent
+          model={{
+            ...model,
+            quota_type: 1,
+            model_price: 0.003,
+            enable_groups: ['default', 'vip'],
+          }}
+          groupRatio={{ default: 1, vip: 0.5 }}
+          usableGroup={{
+            default: { desc: 'Default', ratio: 1 },
+            vip: { desc: 'VIP', ratio: 0.5 },
+          }}
+          endpointMap={{
+            openai: { path: '/v1/chat/completions', method: 'POST' },
+          }}
+          autoGroups={[]}
+          novelAIPricing={{ ...novelAIPricing, min_group_ratio: 0.8 }}
+          priceRate={1}
+          usdExchangeRate={1}
+          tokenUnit='M'
+        />
+      )
+    )
+
+    expect(await screen.findByRole('row', { name: /vip/ })).toHaveTextContent(
+      /0\.5x.*\$0\.0015/
+    )
+  })
+
+  test('another model, or a nai-diffusion model without the table, shows no NovelAI price table', async () => {
+    renderModelContent(model, novelAIPricing)
+    expect(await screen.findByRole('tab', { name: 'Overview' })).toBeVisible()
+    expect(screen.queryByText('NovelAI price table')).not.toBeInTheDocument()
+    cleanup()
+
+    renderModelContent(naiModel, undefined)
+    expect(await screen.findByRole('tab', { name: 'Overview' })).toBeVisible()
+    expect(screen.queryByText('NovelAI price table')).not.toBeInTheDocument()
+  })
+
+  test.each([
+    [true, true],
+    [false, false],
+  ])(
+    'the model page of a nai-diffusion model shows the table sent by /api/pricing with enabled %s: %s',
+    async (enabled, shown) => {
+      routeModelId.value = naiModel.model_name
+      pricingExtra = {
+        data: [model, naiModel],
+        novelai_pricing: { ...novelAIPricing, enabled },
+      }
+      render(withClient(<ModelDetails />))
+
+      expect(
+        await screen.findByRole('tab', { name: 'Overview' })
+      ).toBeInTheDocument()
+      if (shown) {
+        expect(screen.getByText('NovelAI price table')).toBeVisible()
+      } else {
+        expect(
+          screen.queryByText('NovelAI price table')
+        ).not.toBeInTheDocument()
+      }
+    }
+  )
 })

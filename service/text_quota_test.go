@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
@@ -108,6 +110,8 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 						useRelayUsageObserver(t, nil, false)
 					}
 					runFixedPriceAccountingCases(t, db, logDB, recorder)
+					runNovelAIBillAccountingCases(t, db, logDB)
+					runNovelAIDisabledLegacyCases(t, db, logDB)
 				})
 			}
 		})
@@ -349,6 +353,329 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB, recorder *re
 					assert.Empty(t, observed)
 				}
 			}
+		})
+	}
+}
+
+// novelAITestEstimator registers an estimator returning *usd and recording
+// the image counts it was asked for; the table is enabled with its defaults.
+func novelAITestEstimator(t *testing.T, usd *float64, counts *[]int) {
+	t.Helper()
+	previous := RegisterNovelAIBillEstimator(func(_ *gin.Context, _ *relaycommon.RelayInfo, imageCount int) (float64, bool) {
+		*counts = append(*counts, imageCount)
+		return *usd, *usd > 0
+	})
+	billing_setting.LoadNovelAIPricing(`{"enabled":true,"min_group_ratio":0.8}`)
+	t.Cleanup(func() {
+		RegisterNovelAIBillEstimator(previous)
+		billing_setting.ResetNovelAIPricingForTest()
+	})
+}
+
+type novelAIBillTestAccount struct {
+	user    model.User
+	token   model.Token
+	channel model.Channel
+}
+
+func newNovelAIBillTestAccount(t *testing.T, db, logDB *gorm.DB, name string, quota int) *novelAIBillTestAccount {
+	t.Helper()
+	account := &novelAIBillTestAccount{
+		user:    model.User{Username: name, AffCode: name, Quota: quota, Status: common.UserStatusEnabled},
+		channel: model.Channel{Name: name, Key: "unused", Status: common.ChannelStatusEnabled},
+	}
+	require.NoError(t, db.Create(&account.user).Error)
+	account.token = model.Token{UserId: account.user.Id, Key: name + "-key", Name: name, RemainQuota: quota, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&account.token).Error)
+	require.NoError(t, db.Create(&account.channel).Error)
+	t.Cleanup(func() {
+		require.NoError(t, logDB.Where("user_id = ?", account.user.Id).Delete(&model.Log{}).Error)
+		require.NoError(t, db.Unscoped().Delete(&account.token).Error)
+		require.NoError(t, db.Unscoped().Delete(&account.user).Error)
+		require.NoError(t, db.Unscoped().Delete(&account.channel).Error)
+	})
+	return account
+}
+
+func (a *novelAIBillTestAccount) relayInfo(modelName string, channelType int, request dto.Request, groupRatio, specialRatio float64) *relaycommon.RelayInfo {
+	return &relaycommon.RelayInfo{UserId: a.user.Id, TokenId: a.token.Id, TokenKey: a.token.Key,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: a.channel.Id, ChannelType: channelType}, OriginModelName: modelName,
+		UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true,
+		StartTime: time.Now(), RelayFormat: types.RelayFormatOpenAI, Request: request,
+		PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: groupRatio, GroupSpecialRatio: specialRatio}}}
+}
+
+// balances returns the user's and the token's remaining quota.
+func (a *novelAIBillTestAccount) balances(t *testing.T, db *gorm.DB) (int, int) {
+	t.Helper()
+	var user model.User
+	var token model.Token
+	require.NoError(t, db.First(&user, a.user.Id).Error)
+	require.NoError(t, db.First(&token, a.token.Id).Error)
+	return user.Quota, token.RemainQuota
+}
+
+// The NovelAI price table replaces the model's price through the provider
+// bill: the reservation covers the bill, the settlement charges the items at
+// the floored group ratio, and the consume log shows the bill.
+func runNovelAIBillAccountingCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	const startingQuota = 1_000_000
+	v5Image := billing_setting.NovelAIBillItem(billing_setting.NovelAIItemV5LongImage, 1, 0.012, 0)
+	extraImages := billing_setting.NovelAIBillItem(billing_setting.NovelAIItemExtraImage, 2, 0.045, 20)
+	classified := []relaycommon.ProviderBillItem{v5Image, extraImages} // $0.102
+	usage := &dto.Usage{PromptTokens: 20, CompletionTokens: 3870, TotalTokens: 3890, PromptTokensDetails: dto.InputTokenDetails{TextTokens: 20}}
+	for index, tc := range []struct {
+		name                        string
+		wallet                      int
+		groupRatio, specialRatio    float64
+		estimate, raise, retry      float64
+		items                       []relaycommon.ProviderBillItem
+		chat, preChannel, refund    bool
+		insufficient, noSettlement  bool
+		reserved, want              int
+		billedRatio, userGroupRatio float64
+		overReserved                bool
+		content                     string
+	}{
+		{name: "classified bill settles below the reservation", groupRatio: 1, specialRatio: -1, estimate: 0.2, items: classified,
+			reserved: 100000, want: 51000, billedRatio: 1, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "group floor raises a cheaper group", groupRatio: 0.5, specialRatio: -1, estimate: 0.2, items: classified,
+			reserved: 80000, want: 40800, billedRatio: 0.8, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "user group ratio above the floor is kept", groupRatio: 1.5, specialRatio: 1.5, estimate: 0.2, items: classified,
+			reserved: 150000, want: 76500, billedRatio: 1.5, userGroupRatio: 1.5, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "floored user group ratio is not shown as the ratio billed", groupRatio: 0.5, specialRatio: 0.5, estimate: 0.2, items: classified,
+			reserved: 80000, want: 40800, billedRatio: 0.8, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "free group stays free", groupRatio: 0, specialRatio: -1, estimate: 0.2, items: classified,
+			billedRatio: 0, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "unsettled bill charges the reservation", groupRatio: 1, specialRatio: -1, estimate: 0.2, noSettlement: true,
+			reserved: 100000, want: 100000, billedRatio: 1, userGroupRatio: -1},
+		{name: "bill above the reservation is charged in full", groupRatio: 1, specialRatio: -1, estimate: 0.05, items: classified,
+			reserved: 25000, want: 51000, billedRatio: 1, userGroupRatio: -1, overReserved: true, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "adaptor raises the reservation before sending", groupRatio: 1, specialRatio: -1, estimate: 0.05, raise: 0.2, items: classified,
+			reserved: 100000, want: 51000, billedRatio: 1, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "retry starts a new bill and keeps the reservation", groupRatio: 1, specialRatio: -1, estimate: 0.2, retry: 0.06,
+			items: []relaycommon.ProviderBillItem{v5Image}, reserved: 100000, want: 6000, billedRatio: 1, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1"},
+		{name: "chat reserves its images whatever the model price", groupRatio: 1, specialRatio: -1, estimate: 0.2, chat: true, items: classified,
+			reserved: 100000, want: 51000, billedRatio: 1, userGroupRatio: -1, content: "V5 image (24 steps or more) ×1, Extra image ×2"},
+		{name: "pre-channel estimate settles an attempt without a bill", groupRatio: 1, specialRatio: -1, estimate: 0.1, preChannel: true,
+			reserved: 50000, want: 50000, billedRatio: 1, userGroupRatio: -1},
+		{name: "failure refunds the reservation", groupRatio: 1, specialRatio: -1, estimate: 0.2, refund: true, reserved: 100000},
+		{name: "insufficient balance blocks the reservation", wallet: 50000, groupRatio: 1, specialRatio: -1, estimate: 0.2, insufficient: true},
+	} {
+		t.Run("novelai/"+tc.name, func(t *testing.T) {
+			estimate := tc.estimate
+			var counts []int
+			novelAITestEstimator(t, &estimate, &counts)
+			quota := cmp.Or(tc.wallet, startingQuota)
+			account := newNovelAIBillTestAccount(t, db, logDB, fmt.Sprintf("novelai_bill_%d", index), quota)
+			var request dto.Request = &dto.ImageRequest{Model: "nai-diffusion-5-full", Prompt: "cat", N: common.GetPointer(uint(3))}
+			if tc.chat || tc.preChannel {
+				request = &dto.GeneralOpenAIRequest{Model: "nai-diffusion-5-full"}
+			}
+			channelType := constant.ChannelTypeNovelAI
+			if tc.preChannel {
+				channelType = constant.ChannelTypeOpenAI
+			}
+			info := account.relayInfo("nai-diffusion-5-full", channelType, request, tc.groupRatio, tc.specialRatio)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/ai/generate-image", nil)
+
+			var apiErr *types.NewAPIError
+			switch {
+			case tc.preChannel:
+				apiErr = PreConsumeNovelAIEstimate(ctx, info, tc.estimate)
+			case tc.chat:
+				apiErr = PrepareChatImageBilling(ctx, info, 3)
+			default:
+				apiErr = PrepareImageBillingForRequest(ctx, info, 3)
+			}
+			if tc.insufficient {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+				userQuota, tokenQuota := account.balances(t, db)
+				assert.Equal(t, quota, userQuota)
+				assert.Equal(t, quota, tokenQuota)
+				return
+			}
+			require.Nil(t, apiErr)
+			if !tc.preChannel {
+				assert.Equal(t, []int{3}, counts, "the estimate is asked for the images the attempt sends")
+				require.NotNil(t, info.ProviderBill)
+			}
+			if tc.raise > 0 {
+				require.Nil(t, ReserveNovelAIBill(ctx, info, tc.raise))
+				require.Nil(t, ReserveNovelAIBill(ctx, info, tc.raise/2), "a lower amount keeps the reservation")
+			}
+			if tc.retry > 0 {
+				info.SettleProviderBill(classified, map[string]any{"attempt": 1})
+				common.SetContextKey(ctx, constant.ContextKeyChannelId, account.channel.Id)
+				common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeNovelAI)
+				info.InitChannelMeta(ctx)
+				assert.Nil(t, info.ProviderBill, "a new attempt starts without the previous bill")
+				estimate = tc.retry
+				require.Nil(t, PrepareImageBillingForRequest(ctx, info, 3))
+			}
+			if tc.reserved > 0 {
+				require.NotNil(t, info.Billing)
+				assert.Equal(t, tc.reserved, info.Billing.GetPreConsumedQuota())
+				userQuota, _ := account.balances(t, db)
+				assert.Equal(t, quota-tc.reserved, userQuota)
+			}
+			if tc.refund {
+				info.Billing.Refund(ctx)
+				require.Eventually(t, func() bool {
+					userQuota, tokenQuota := account.balances(t, db)
+					return userQuota == quota && tokenQuota == quota
+				}, 5*time.Second, 10*time.Millisecond)
+				var logs int64
+				require.NoError(t, logDB.Model(&model.Log{}).Where("user_id = ?", account.user.Id).Count(&logs).Error)
+				assert.Zero(t, logs)
+				return
+			}
+			if !tc.noSettlement && !tc.preChannel {
+				assert.True(t, info.SettleProviderBill(tc.items, map[string]any{"class": "v5_long"}))
+			}
+			PostTextConsumeQuota(ctx, info, usage, nil)
+
+			userQuota, tokenQuota := account.balances(t, db)
+			assert.Equal(t, quota-tc.want, userQuota)
+			assert.Equal(t, quota-tc.want, tokenQuota)
+			if !tc.overReserved {
+				assert.GreaterOrEqual(t, tc.reserved, tc.want, "the reservation covers the bill")
+			}
+			var log model.Log
+			require.NoError(t, logDB.Where("user_id = ?", account.user.Id).Take(&log).Error)
+			assert.Equal(t, tc.want, log.Quota)
+			assert.Equal(t, tc.content, log.Content)
+			assert.NotContains(t, log.Content, "Anlas")
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			assert.Equal(t, "novelai", other["provider_bill"])
+			assert.Equal(t, float64(0), other["model_ratio"])
+			assert.Equal(t, float64(0), other["completion_ratio"])
+			assert.Equal(t, tc.billedRatio, other["group_ratio"])
+			assert.Equal(t, tc.userGroupRatio, other["user_group_ratio"])
+			assert.NotContains(t, other, "image_ratio")
+			adminInfo, ok := other["admin_info"].(map[string]any)
+			require.True(t, ok, log.Other)
+			bill, ok := adminInfo["provider_bill"].(map[string]any)
+			require.True(t, ok, log.Other)
+			assert.Equal(t, "novelai", bill["provider"])
+			assert.Equal(t, 0.8, bill["min_group_ratio"])
+			assert.Equal(t, tc.groupRatio, bill["group_ratio"])
+			assert.Equal(t, tc.billedRatio, bill["billed_group_ratio"])
+			assert.Equal(t, float64(tc.want), bill["quota"])
+			if tc.overReserved {
+				assert.Equal(t, true, bill["over_reserved"])
+			} else {
+				assert.NotContains(t, bill, "over_reserved")
+			}
+			switch {
+			case tc.noSettlement || tc.preChannel:
+				assert.Equal(t, false, bill["settled"])
+				assert.Equal(t, tc.estimate, other["model_price"])
+				assert.Equal(t, tc.estimate, bill["actual_usd"])
+			default:
+				assert.Equal(t, true, bill["settled"])
+				items, ok := bill["items"].([]any)
+				require.True(t, ok)
+				assert.Len(t, items, len(tc.items))
+				assert.Equal(t, map[string]any{"class": "v5_long"}, bill["detail"])
+				actual := relaycommon.SumProviderBillUSD(tc.items)
+				assert.Equal(t, actual, other["model_price"])
+				assert.Equal(t, actual, bill["actual_usd"])
+			}
+			if tc.retry > 0 {
+				assert.Equal(t, tc.retry, bill["reserved_usd"])
+			}
+			if tc.reserved == 0 {
+				assert.Nil(t, info.Billing, "a free group reserves nothing")
+				return
+			}
+			assert.NoError(t, info.Billing.Settle(tc.want), "a repeated settlement must not charge again")
+			userQuota, _ = account.balances(t, db)
+			assert.Equal(t, quota-tc.want, userQuota)
+		})
+	}
+}
+
+// With the price table disabled, or for a request it does not price, the
+// hook changes nothing: the same request bills and logs exactly as with no
+// NovelAI estimator at all.
+func runNovelAIDisabledLegacyCases(t *testing.T, db, logDB *gorm.DB) {
+	t.Helper()
+	const startingQuota = 1_000_000
+	type outcome struct {
+		quota, logQuota int
+		content         string
+		other           map[string]any
+	}
+	run := func(t *testing.T, name, modelName string, channelType int, chat bool) outcome {
+		account := newNovelAIBillTestAccount(t, db, logDB, name, startingQuota)
+		var request dto.Request = &dto.ImageRequest{Model: modelName, Prompt: "cat", N: common.GetPointer(uint(2))}
+		if chat {
+			request = &dto.GeneralOpenAIRequest{Model: modelName}
+		}
+		info := account.relayInfo(modelName, channelType, request, 1.5, -1)
+		info.PriceData.UsePrice = true
+		info.PriceData.ModelPrice = 0.04
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
+		if chat {
+			require.Nil(t, PreConsumeBilling(ctx, 30000, info))
+			require.Nil(t, PrepareChatImageBilling(ctx, info, 2))
+		} else {
+			require.Nil(t, PrepareImageBillingForRequest(ctx, info, 2))
+		}
+		assert.Nil(t, info.ProviderBill)
+		// An adaptor raising or recording a bill the attempt does not have
+		// changes nothing.
+		held := info.Billing.GetPreConsumedQuota()
+		require.Nil(t, ReserveNovelAIBill(ctx, info, 5))
+		assert.Nil(t, info.ProviderBill)
+		assert.Equal(t, held, info.Billing.GetPreConsumedQuota())
+		assert.False(t, info.SettleProviderBill([]relaycommon.ProviderBillItem{{Kind: "x", Count: 1, UnitUSD: 1}}, nil))
+		assert.False(t, info.AddProviderBillItems(relaycommon.ProviderBillItem{Kind: "x", Count: 1, UnitUSD: 1}))
+		info.UpdateImageCount(2)
+		PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 20, CompletionTokens: 2580, TotalTokens: 2600}, nil)
+		userQuota, _ := account.balances(t, db)
+		var log model.Log
+		require.NoError(t, logDB.Where("user_id = ?", account.user.Id).Take(&log).Error)
+		var other map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+		delete(other, "frt")
+		return outcome{quota: startingQuota - userQuota, logQuota: log.Quota, content: log.Content, other: other}
+	}
+	for index, tc := range []struct {
+		name        string
+		model       string
+		channelType int
+		chat        bool
+		enabled     bool
+		declines    bool
+	}{
+		{name: "disabled table on a NovelAI channel", model: "nai-diffusion-4-5-full", channelType: constant.ChannelTypeNovelAI},
+		{name: "disabled table on NovelAI chat", model: "nai-diffusion-4-5-full", channelType: constant.ChannelTypeNovelAI, chat: true},
+		{name: "enabled table, other model and channel", model: "gpt-image-1", channelType: constant.ChannelTypeOpenAI, enabled: true},
+		{name: "enabled table, estimator gives no amount", model: "nai-diffusion-4-5-full", channelType: constant.ChannelTypeNovelAI, enabled: true, declines: true},
+		{name: "enabled table, chat estimator gives no amount", model: "nai-diffusion-4-5-full", channelType: constant.ChannelTypeNovelAI, chat: true, enabled: true, declines: true},
+	} {
+		t.Run("novelai legacy/"+tc.name, func(t *testing.T) {
+			previous := RegisterNovelAIBillEstimator(nil)
+			t.Cleanup(func() {
+				RegisterNovelAIBillEstimator(previous)
+				billing_setting.ResetNovelAIPricingForTest()
+			})
+			baseline := run(t, fmt.Sprintf("novelai_legacy_base_%d", index), tc.model, tc.channelType, tc.chat)
+			assert.Equal(t, 60000, baseline.quota, "0.04 USD x 2 images x group 1.5")
+			assert.Equal(t, baseline.quota, baseline.logQuota)
+
+			RegisterNovelAIBillEstimator(func(*gin.Context, *relaycommon.RelayInfo, int) (float64, bool) { return 1, !tc.declines })
+			billing_setting.LoadNovelAIPricing(fmt.Sprintf(`{"enabled":%t}`, tc.enabled))
+			hooked := run(t, fmt.Sprintf("novelai_legacy_hook_%d", index), tc.model, tc.channelType, tc.chat)
+			assert.Equal(t, baseline, hooked)
+			assert.NotContains(t, hooked.other, "provider_bill")
 		})
 	}
 }
