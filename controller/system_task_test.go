@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"net/http"
@@ -453,6 +455,39 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [4]any{root.Id, "Changed transparency log keys: set_anchor_key", `"set_anchor_key"`, `"` + anchor.KeyID + `"`},
 					[4]any{audit.UserId, audit.Content, param(audit, "action"), param(audit, "key_id")})
 
+				// A log key rotation: add_log_key and, after a checkpoint
+				// both keys sign, retire_log_key name the key that signs
+				// from now on by its public id (the hash of its vkey). The
+				// rows hold exactly the action and that id, never key
+				// material.
+				oldSigningKey := os.Getenv(fingerprint.EnvLogSigningKey)
+				newSigningKey, newVKey, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{2}, 32)), "log.example.test/fingerprint-log")
+				require.NoError(t, err)
+				t.Setenv(fingerprint.EnvLogPreviousSigningKey, oldSigningKey)
+				t.Setenv(fingerprint.EnvLogSigningKey, newSigningKey)
+				newKeyID := strings.Split(newVKey, "+")[1]
+				for _, action := range []string{"add_log_key", "retire_log_key"} {
+					if action == "retire_log_key" {
+						_, err := fingerprint.SignCheckpoint(context.Background())
+						require.NoError(t, err)
+					}
+					changed := call(ChangeFingerprintLogKeys, http.MethodPost, `{"action":"`+action+`","reason":"scheduled"}`, 0)
+					require.True(t, changed.Success, changed.MessageKey)
+					audit := lastAudit("fingerprint.log_keys")
+					params, err := common.Marshal(audit.Other.Op.Params)
+					require.NoError(t, err)
+					assert.JSONEq(t, `{"action":"`+action+`","key_id":"`+newKeyID+`"}`, string(params), action)
+					assert.Equal(t, "Changed transparency log keys: "+action, audit.Content)
+				}
+				var keyAudits []model.AuditLog
+				require.NoError(t, model.LOG_DB.Where("action = ?", "fingerprint.log_keys").Find(&keyAudits).Error)
+				require.Len(t, keyAudits, 3)
+				stored, err := common.Marshal(keyAudits)
+				require.NoError(t, err)
+				for _, secret := range []string{oldSigningKey, newSigningKey, "PRIVATE", os.Getenv(fingerprint.EnvAnchorKey), os.Getenv(fingerprint.DataKeyEnv)} {
+					assert.NotContains(t, string(stored), secret)
+				}
+
 				logSize := func() int64 {
 					t.Helper()
 					size, _, err := fingerprint.LogTreeHead()
@@ -480,6 +515,38 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					_, r := serve(DiscardFingerprintBatch, http.MethodPost, "/api/fingerprints/admin", ``, gin.Params{{Key: "batch_id", Value: batchID}})
 					assert.Equal(t, [2]any{false, key}, [2]any{r.Success, r.MessageKey}, batchID)
 				}
+
+				// Root's spot check of a draft LINEUP batch answers its
+				// decrypted sessions; neither it, nor a refusal, nor the
+				// decision may be cached (cx §6.1).
+				sessions := make([]fingerprint.LineupSession, 3)
+				for i := range sessions {
+					s := fingerprint.LineupSession{ID: fingerprint.NewProbeItemID(), Lang: "en", Topic: fmt.Sprintf("Synthetic garden plan %d", i)}
+					for turn := 1; turn <= 4; turn++ {
+						s.Turns = append(s.Turns, fingerprint.LineupTurn{User: fmt.Sprintf("Step %d of synthetic garden plan %d, please.", turn, i),
+							Assistant: fmt.Sprintf("Here is step %d of synthetic garden plan %d.", turn, i)})
+					}
+					s.Turns[3].Assistant = ""
+					sessions[i] = s
+				}
+				draft, _, err := fingerprint.BuildBatch("synthetic-review-model", "v1", sessions)
+				require.NoError(t, err)
+				require.NoError(t, model.CreateFpProbeBatch(model.DB, draft))
+				reviewed := gin.Params{{Key: "batch_id", Value: draft.BatchId}}
+				recorder, review := serve(GetFingerprintBatchReview, http.MethodGet, "/api/fingerprints/admin", ``, reviewed)
+				require.True(t, review.Success, review.MessageKey)
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				served, err := common.Marshal(review.Data["sessions"])
+				require.NoError(t, err)
+				want, err := common.Marshal(sessions)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(want), string(served))
+				recorder, review = serve(GetFingerprintBatchReview, http.MethodGet, "/api/fingerprints/admin", ``, gin.Params{{Key: "batch_id", Value: "synthetic-batch"}})
+				assert.Equal(t, [2]any{false, "Probe batch {{batch_id}} is not a LINEUP batch awaiting review"}, [2]any{review.Success, review.MessageKey})
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				recorder, review = serve(ReviewFingerprintBatch, http.MethodPost, "/api/fingerprints/admin", `{"approve":true}`, reviewed)
+				require.True(t, review.Success, review.MessageKey)
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
 
 				// The evaluation bundle: a download needs a model and a
 				// method version and has no file headers when refused; an
@@ -772,6 +839,40 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				root.SetSetting(dto.UserSetting{NotifyType: dto.NotifyTypeWebhook, WebhookUrl: "https://hooks.example.test/notify"})
 				require.NoError(t, db.Model(root).Update("setting", root.Setting).Error)
 				assert.NotContains(t, overview(), fingerprint.OverviewWarningRootNoticeUnreachable)
+
+				// The evaluation bundle download, for a method version that
+				// registers a criterion, a finished lab evaluation run of it
+				// (one that sent nothing) and a checkpoint over the method
+				// entry: the canonical bundle as an attachment named after
+				// its SHA-256, which a header carries in full, never cached.
+				def := fingerprint.CurrentMethodDefinition(nil)
+				evalSuite := *def.Suite.Audit
+				evalSuite.Evaluation = map[string]string{"honest": "result:REJECT"}
+				def.Suite.Audit = &evalSuite
+				version, err := fingerprint.ActivateMethod(def, deps.Now().Unix())
+				require.NoError(t, err)
+				evalRun := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "synthetic-eval-model", MethodVersion: version.Version,
+					NetworkPolicy: model.FpNetworkPolicyLab, TriggerKind: model.FpTriggerEval, TriggerRef: "eval:honest",
+					Status: model.FpRunStatusSucceeded, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(evalRun))
+				_, err = fingerprint.SignCheckpoint(context.Background())
+				require.NoError(t, err)
+				spec := fingerprint.EvalBundleSpec{Model: "synthetic-eval-model", MethodVersion: version.Version}
+				recorder, _ = serve(GetFingerprintEvalBundle, http.MethodGet,
+					"/api/fingerprints/admin/evals/bundle?model="+spec.Model+"&method_version="+spec.MethodVersion, ``, nil)
+				body := recorder.Body.Bytes()
+				sum := sha256.Sum256(body)
+				digest := hex.EncodeToString(sum[:])
+				assert.Equal(t, [4]string{"application/json", `attachment; filename="fp-eval-bundle-` + digest[:12] + `.json"`, digest, "private, no-store"},
+					[4]string{recorder.Header().Get("Content-Type"), recorder.Header().Get("Content-Disposition"),
+						recorder.Header().Get("X-Fingerprint-Bundle-Sha256"), recorder.Header().Get("Cache-Control")})
+				bundle, err := fingerprint.BuildEvalBundle(context.Background(), spec)
+				require.NoError(t, err)
+				assert.Equal(t, string(bundle), string(body), "the download is the bundle, byte for byte")
+				var fields map[string]any
+				require.NoError(t, common.Unmarshal(body, &fields))
+				assert.Equal(t, [4]any{fingerprint.EvalBundleSchemaV1, spec.Model, spec.MethodVersion, []any{float64(evalRun.Id)}},
+					[4]any{fields["schema"], fields["model"], fields["method_version"], fields["unsent_run_ids"]})
 			})
 		})
 	}

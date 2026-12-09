@@ -773,4 +773,34 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, response.Code, caller)
 		assert.Contains(t, response.Body.String(), `"code":"`+want.code+`"`, caller)
 	}
+
+	// While the log is public, the global API rate limit (ASVS 2.4.1)
+	// counts its anonymous readers per client IP, as on every /api route:
+	// the request past the limit inside the window is refused with 429
+	// and is not cacheable; another client IP is still served.
+	previousEnable, previousNum, previousDuration := common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration
+	previousRedis := common.RedisEnabled
+	t.Cleanup(func() {
+		common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration = previousEnable, previousNum, previousDuration
+		common.RedisEnabled = previousRedis
+	})
+	common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration = true, 3, 60
+	common.RedisEnabled = false
+	limited := newAccessTokenScopeTestEngine(t)
+	read := func(ip string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/api/fingerprints/log/checkpoint", nil)
+		request.RemoteAddr = ip + ":40000"
+		response := httptest.NewRecorder()
+		limited.ServeHTTP(response, request)
+		return response
+	}
+	for i := range 3 {
+		response := read("198.51.100.7")
+		assert.Equal(t, http.StatusOK, response.Code, "request %d", i+1)
+		assert.Contains(t, response.Body.String(), `"success":true`, "request %d", i+1)
+	}
+	refused := read("198.51.100.7")
+	assert.Equal(t, [3]any{http.StatusTooManyRequests, "60", "no-store"},
+		[3]any{refused.Code, refused.Header().Get("Retry-After"), refused.Header().Get("Cache-Control")})
+	assert.Equal(t, http.StatusOK, read("198.51.100.8").Code, "another client IP has its own count")
 }
