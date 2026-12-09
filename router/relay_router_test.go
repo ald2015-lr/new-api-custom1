@@ -2616,6 +2616,99 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 		assert.Equal(t, true, providerBill(t, log)["detail"].(map[string]any)["free_fallback"])
 	})
 
+	// An auto token with cross-group retry tries its groups in turn, its
+	// retries counted again in each group. A channel whose keys are out of
+	// Anlas hands the request on while a later attempt reaches another
+	// channel, which serves it as asked; the free fallback comes on the last
+	// group's last attempt only, and with it off that attempt's no-Anlas 503
+	// reaches the client.
+	t.Run("auto groups with cross-group retry: the free fallback waits for the last group's last attempt", func(t *testing.T) {
+		retryTimes := common.RetryTimes
+		previousUsable, previousAuto := setting.UserUsableGroups2JSONString(), setting.AutoGroups2JsonString()
+		t.Cleanup(func() {
+			common.RetryTimes = retryTimes
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsable))
+			require.NoError(t, setting.UpdateAutoGroupsByJsonString(previousAuto))
+		})
+		common.RetryTimes = 1
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","auto":"Auto"}`))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["vip","default"]`))
+		require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "novelaiautokey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: "auto", CrossGroupRetry: true}).Error)
+		// groups puts one NovelAI channel on NovelAI's host in each group,
+		// vip first, each with its key, account and other settings.
+		groups := func(t *testing.T, vipKey, vipAccount, vipSettings, defaultKey, defaultAccount, defaultSettings string) {
+			t.Helper()
+			require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Ability{}).Error)
+			for _, group := range []struct{ name, key, account, settings string }{{"vip", vipKey, vipAccount, vipSettings}, {"default", defaultKey, defaultAccount, defaultSettings}} {
+				upstream.mu.Lock()
+				upstream.subscriptions[group.key] = group.account
+				upstream.mu.Unlock()
+				channel := model.Channel{Name: "novelai-" + group.key, Key: group.key, Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeNovelAI, Group: group.name,
+					Models: "nai-diffusion-4-5-full", BaseURL: &host, Setting: &proxy, OtherSettings: group.settings, AutoBan: common.GetPointer(1)}
+				require.NoError(t, model.DB.Create(&channel).Error)
+				require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: "nai-diffusion-4-5-full", Group: group.name, Enabled: true}).Error)
+			}
+		}
+		sendAuto := func(body string) *httptest.ResponseRecorder {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept-Language", "zh-CN")
+			request.Header.Set("Authorization", "Bearer novelaiautokey")
+			engine.ServeHTTP(recorder, request)
+			return recorder
+		}
+		// About 62 Anlas: the free form is 1024x1024 at 28 steps.
+		const large = `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","steps":40}`
+		const refusal = `{"statusCode":402,"message":"Not enough Anlas. Required: 62, Available: 0"}`
+		generated := func(calls int) []string {
+			var sent []string
+			for _, request := range upstream.since(calls) {
+				parameters := request.body["parameters"].(map[string]any)
+				sent = append(sent, fmt.Sprintf("%s %vx%v", strings.TrimPrefix(request.authorization, "Bearer "), parameters["width"], parameters["height"]))
+			}
+			return sent
+		}
+
+		t.Run("another group's channel serves the request as asked", func(t *testing.T) {
+			groups(t, "pst-xg-vip-1", opusWithoutAnlas, `{"novelai_free_fallback":true}`, "pst-xg-default-1", opus, "")
+			calls := upstream.count()
+			recorder := sendAuto(large)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.Equal(t, []string{"pst-xg-default-1 1536x1536"}, generated(calls), "the vip channel's key, known out of Anlas from its read, sends nothing")
+			detail := providerBill(t, consumeLogs()[len(consumeLogs())-1])["detail"].(map[string]any)
+			assert.Equal(t, false, detail["free_fallback"])
+			assert.Equal(t, "1536x1536", detail["canvas"])
+		})
+
+		t.Run("the last group's last attempt falls back", func(t *testing.T) {
+			groups(t, "pst-xg-vip-2", opusWithoutAnlas, "", "pst-xg-default-2", opusWithoutAnlas, `{"novelai_free_fallback":true}`)
+			upstream.answer("pst-xg-vip-2", http.StatusPaymentRequired, refusal)
+			calls := upstream.count()
+			recorder := sendAuto(large)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.Equal(t, []string{"pst-xg-default-2 1024x1024"}, generated(calls))
+			assert.Equal(t, true, providerBill(t, consumeLogs()[len(consumeLogs())-1])["detail"].(map[string]any)["free_fallback"])
+		})
+
+		t.Run("with the fallback off the client gets the no-Anlas message", func(t *testing.T) {
+			groups(t, "pst-xg-vip-3", opusWithoutAnlas, "", "pst-xg-default-3", opusWithoutAnlas, "")
+			upstream.answer("pst-xg-vip-3", http.StatusPaymentRequired, refusal)
+			upstream.answer("pst-xg-default-3", http.StatusPaymentRequired, refusal)
+			before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
+			recorder := sendAuto(large)
+			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+			var payload map[string]map[string]any
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+			message := payload["error"]["message"].(string)
+			assert.True(t, strings.HasPrefix(message, "NovelAI 账号的 Anlas 已用完，这次请求需要 Anlas（例如精准参考、多张参考图、超大尺寸），暂时无法生成。"), message)
+			assert.Equal(t, "service_quota_exhausted", payload["error"]["code"])
+			assert.Equal(t, []string{"pst-xg-default-3 1536x1536"}, generated(calls), "the last attempt sends the request as asked once, NovelAI's 402 decides")
+			assert.Len(t, consumeLogs(), logged, "nothing billed")
+			assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
+		})
+	})
+
 	t.Run("with the table off the model's price applies as before", func(t *testing.T) {
 		billing_setting.LoadNovelAIPricing(`{"enabled":false}`)
 		t.Cleanup(billing_setting.ResetNovelAIPricingForTest)

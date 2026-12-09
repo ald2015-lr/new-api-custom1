@@ -40,15 +40,20 @@ import (
 
 // generationKey is a key a generation can use: its index among the channel's
 // keys (0 on a single-key channel) and the key, which goes upstream and is
-// never logged. outOfAnlas tells that the key most likely cannot pay for the
-// request: the free fallback of the request's channel marked it out of Anlas
-// (baseCannotPay), and the request is not known to cost less than NovelAI
-// refused there. Like a key NovelAI just refused, it comes after the
-// channel's other keys.
+// never logged.
 type generationKey struct {
-	index      int
-	key        string
-	outOfAnlas bool
+	index int
+	key   string
+}
+
+// keyChoice is the keys a request may take on its channel: the enabled keys
+// of a multi-key channel (the one key of a single-key channel), preferred
+// the position of the distributor's pick among them (-1 for none) and mode
+// the channel's multi-key mode, as enterGenerationLine reads them.
+type keyChoice struct {
+	keys      []generationKey
+	preferred int
+	mode      constant.MultiKeyMode
 }
 
 // generationLine is a held NovelAI key's line: the requests waiting for the
@@ -122,8 +127,7 @@ func isNovelAIImageHost(baseURL string) bool {
 // place at the back of its line, without waiting. Only keys with room count:
 // a free key, or one with fewer than limit requests waiting; none with room
 // is errGenerationQueueFull. Among them the keys NovelAI has not just refused
-// and that are not out of Anlas for the request (outOfAnlas) come first,
-// then the least loaded (holding and waiting), then the
+// come first, then the least loaded (holding and waiting), then the
 // preferred position (the distributor's polling or random pick, -1 for
 // none), then the next tie after it under polling, a random tie under
 // random, and the first tie otherwise. Choosing and taking happen under one
@@ -156,7 +160,7 @@ func enterGenerationLine(keys []generationKey, preferred int, mode constant.Mult
 		return nil, errGenerationQueueFull
 	}
 	for _, i := range open {
-		if until, refused := generationRefused[ids[i]]; (!refused || !until.After(now)) && !keys[i].outOfAnlas {
+		if until, refused := generationRefused[ids[i]]; !refused || !until.After(now) {
 			pool = append(pool, i)
 		}
 	}
@@ -201,16 +205,16 @@ func enterGenerationLine(keys []generationKey, preferred int, mode constant.Mult
 	return ticket, nil
 }
 
-// wait waits for the ticket's turn, at most generationMaxWait and as long as
-// ctx lasts, and returns the release of the key it then holds. A request
-// that stops waiting leaves the line; one whose turn came together with its
+// wait waits for the ticket's turn, until deadline and as long as ctx
+// lasts, and returns the release of the key it then holds. A request that
+// stops waiting leaves the line; one whose turn came together with its
 // cancellation passes the key on.
-func (t *generationTicket) wait(ctx context.Context) (func(), error) {
+func (t *generationTicket) wait(ctx context.Context, deadline time.Time) (func(), error) {
 	release := sync.OnceFunc(func() { releaseGenerationKey(t.id) })
 	if t.waiter == nil {
 		return release, nil
 	}
-	timer := time.NewTimer(generationMaxWait)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	var err error
 	select {
@@ -256,97 +260,103 @@ func releaseGenerationKey(id [sha256.Size]byte) {
 	close(waiter.turn)
 }
 
-// holdGeneration takes a key of the channel for a request to NovelAI's image
-// host, waiting for its turn when the key is busy, and returns its release;
-// it is a no-op for any other channel. On a multi-key channel it chooses the
-// key (enterGenerationLine) and makes it the attempt's key: the upstream
-// call, the automatic disable of a failing key and the logs' key index use
-// it. The key is released once, by the first of: release, the end of
-// NovelAI's answer or the close of the response body (generationBody), or
-// the end of the client's request. A request with HD holds the key past the
-// base answer, through its enhance calls, as one job (Adaptor.DoRequest).
-//
-// On a multi-key channel with the free fallback, a key the fallback marked
-// out of Anlas comes after the others with room for a request not known to
-// cost less than the cheapest one NovelAI refused on the key: the key would
-// most likely refuse it again, and serve it reduced or not at all, while a
-// key with Anlas generates it in full. The request is priced by the free plan
-// of sent, the body as it goes (planFree), read only while a key of the
-// channel is marked. A cheaper request may be payable there, as sendBase
-// tries it, and goes to the key as to any other: one free on Opus is
-// generated there as asked.
-func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader) (func(), *types.NewAPIError) {
+// holdGeneration takes one of choice's keys for a request to NovelAI's image
+// host (enterGenerationLine), waiting for its turn when the key is busy
+// until deadline, and returns its release; off that host it takes no line
+// and returns a no-op. Either way it makes the key it took, or choice's
+// preferred key off the host, the attempt's key: the upstream call, the
+// automatic disable of a failing key and the logs' key index use it. The key
+// is released once, by the first of: release, the end of NovelAI's answer or
+// the close of the response body (generationBody), or the end of the
+// client's request. A request with HD holds the key past the base answer,
+// through its enhance calls, as one job (Adaptor.DoRequest). The keys a
+// request offers are those that may pay for it (Adaptor.keysToTry): the
+// request holds one key at a time, and releases it before it waits for
+// another.
+func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo, choice keyChoice, deadline time.Time) (func(), *types.NewAPIError) {
 	if info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl) {
+		if len(choice.keys) > 0 {
+			key := choice.keys[0]
+			if choice.preferred >= 0 && choice.preferred < len(choice.keys) {
+				key = choice.keys[choice.preferred]
+			}
+			useGenerationKey(c, info, key)
+		}
 		return func() {}, nil
 	}
 	limit := info.ChannelOtherSettings.EffectiveNovelAIQueueLimit()
-	// A single-key channel's key is index 0: the context's index may be left
-	// over from a multi-key channel an earlier attempt used.
-	keys := []generationKey{{index: 0, key: info.ApiKey}}
-	preferred, mode := 0, constant.MultiKeyMode("")
-	if info.ChannelIsMultiKey {
-		keys = []generationKey{{index: info.ChannelMultiKeyIndex, key: info.ApiKey}}
-		if channel, err := model.CacheGetChannel(info.ChannelId); err == nil && channel.ChannelInfo.IsMultiKey {
-			all, enabled := channel.EnabledMultiKeys()
-			if len(enabled) > 0 {
-				candidates, pick := make([]generationKey, 0, len(enabled)), -1
-				for _, index := range enabled {
-					if index == info.ChannelMultiKeyIndex && all[index] == info.ApiKey {
-						pick = len(candidates)
-					}
-					candidates = append(candidates, generationKey{index: index, key: all[index]})
-				}
-				keys, preferred, mode = candidates, pick, channel.ChannelInfo.MultiKeyMode
-			}
-		}
-	}
-	if info.ChannelOtherSettings.NovelAIFreeFallback && len(keys) > 1 {
-		// A single key has no other to come after.
-		var plan *freePlan
-		planned := false
-		for i := range keys {
-			refusal, marked := baseRefused(keys[i].key)
-			if !marked {
-				continue
-			}
-			if !planned {
-				plan, _ = planFree(c, info, sent)
-				planned = true
-			}
-			keys[i].outOfAnlas = plan == nil || plan.anlas >= refusal.needed
-		}
-	}
-	ticket, err := enterGenerationLine(keys, preferred, mode, limit)
+	ticket, err := enterGenerationLine(choice.keys, choice.preferred, choice.mode, limit)
 	switch {
 	case errors.Is(err, errGenerationQueueStopped):
 		return nil, novelAIQueueStoppedError(c)
 	case err != nil:
-		logger.LogWarn(c, common.LogText("NovelAI channel #%d: every key is generating with %d requests waiting (the channel's limit), rejected with 429", info.ChannelId, limit))
+		// The caller answers with this 429, or on the relay's last attempt
+		// may still serve the request within the free limits on a key it
+		// already sent it to (sendOnChannelKeys).
+		logger.LogWarn(c, common.LogText("NovelAI channel #%d: every key the request may take is generating with %d requests waiting (the channel's limit)", info.ChannelId, limit))
 		return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgNovelAIQueueFull)), types.ErrorCodeNovelAIKeyBusy, http.StatusTooManyRequests)
 	}
 	// From here until wait returns nothing may return: the ticket holds the
 	// key or a place in its line.
-	info.ApiKey, info.ChannelMultiKeyIndex = ticket.key.key, ticket.key.index
-	if info.ChannelIsMultiKey {
-		common.SetContextKey(c, constant.ContextKeyChannelKey, ticket.key.key)
-		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, ticket.key.index)
-	}
+	useGenerationKey(c, info, ticket.key)
 	ctx, queuedAt := c.Request.Context(), time.Now()
-	release, err := ticket.wait(ctx)
+	release, err := ticket.wait(ctx, deadline)
 	switch {
 	case errors.Is(err, errGenerationQueueStopped):
 		return nil, novelAIQueueStoppedError(c)
 	case errors.Is(err, errGenerationWaitExpired):
-		logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d: no turn after waiting %s, rejected with 429", info.ChannelId, ticket.key.index, generationMaxWait))
+		logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d: no turn after waiting %s", info.ChannelId, ticket.key.index, time.Since(queuedAt).Round(time.Second)))
 		return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgNovelAIQueueTimeout, map[string]any{"Minutes": int(generationMaxWait.Minutes())})), types.ErrorCodeNovelAIKeyBusy, http.StatusTooManyRequests)
 	case err != nil: // the client left
-		return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+		return nil, clientLeftError(err)
 	}
 	if ticket.position > 0 {
 		logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d: waited %s at position %d in its queue", info.ChannelId, ticket.key.index, time.Since(queuedAt).Round(time.Millisecond), ticket.position))
 	}
 	context.AfterFunc(ctx, release)
 	return release, nil
+}
+
+// channelKeyChoice is the keys of the request's channel: the enabled keys of
+// a multi-key channel with the distributor's pick preferred, or the
+// attempt's key alone. A single-key channel's key is index 0: the context's
+// index may be left over from a multi-key channel an earlier attempt used.
+func channelKeyChoice(info *relaycommon.RelayInfo) keyChoice {
+	if !info.ChannelIsMultiKey {
+		return keyChoice{keys: []generationKey{{index: 0, key: info.ApiKey}}, preferred: 0}
+	}
+	choice := keyChoice{keys: []generationKey{{index: info.ChannelMultiKeyIndex, key: info.ApiKey}}, preferred: 0}
+	channel, err := model.CacheGetChannel(info.ChannelId)
+	if err != nil || !channel.ChannelInfo.IsMultiKey {
+		return choice
+	}
+	all, enabled := channel.EnabledMultiKeys()
+	if len(enabled) == 0 {
+		return choice
+	}
+	choice = keyChoice{keys: make([]generationKey, 0, len(enabled)), preferred: -1, mode: channel.ChannelInfo.MultiKeyMode}
+	for _, index := range enabled {
+		if index == info.ChannelMultiKeyIndex && all[index] == info.ApiKey {
+			choice.preferred = len(choice.keys)
+		}
+		choice.keys = append(choice.keys, generationKey{index: index, key: all[index]})
+	}
+	return choice
+}
+
+// useGenerationKey makes key the attempt's key.
+func useGenerationKey(c *gin.Context, info *relaycommon.RelayInfo, key generationKey) {
+	info.ApiKey, info.ChannelMultiKeyIndex = key.key, key.index
+	if info.ChannelIsMultiKey {
+		common.SetContextKey(c, constant.ContextKeyChannelKey, key.key)
+		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, key.index)
+	}
+}
+
+// clientLeftError is the error of a request whose client left before it was
+// sent: nothing reached NovelAI, and nobody reads another channel's answer.
+func clientLeftError(err error) *types.NewAPIError {
+	return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 }
 
 // novelAIQueueStoppedError answers a request the NovelAI queues stopped for

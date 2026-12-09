@@ -38,10 +38,12 @@ import (
 //     each attempt, and settles at it an attempt that records no bill (a
 //     nai-diffusion-* model on another channel type).
 //   - DoRequest reads the call it sends (callShape) and, on NovelAI's own
-//     host, the key's account (readAccount: tier, Anlas, the V5 allowance),
-//     and raises the reservation to the worst case of every path the attempt
-//     may take: the call as sent, the free fallback's calls, HD on every
-//     image it plans, an upscale on each.
+//     host, the account of each key it holds (readAccount: tier, Anlas, the
+//     V5 allowance), and before each send raises the reservation to the
+//     worst case of every path the attempt may take on that key: the call as
+//     sent, the free fallback's calls, HD on every image it plans, an
+//     upscale on each. The account of the key that served classifies the
+//     bill; a key that refused the call costs nothing.
 //   - DoResponse settles the attempt at what was done (settleBill): each
 //     call's first image at its free-shape price when the account generates
 //     it free (an active Opus subscription, the free limits, the V5
@@ -178,9 +180,9 @@ func (s *callShape) chargedAnlas(account *Subscription) int {
 }
 
 // opusAccount is the account an account not read is taken for where only
-// NovelAI's own charge matters (Adaptor.accountAnlas): an active Opus
-// subscription with its V5 allowance left, the account the free fallback is
-// for and the cheapest NovelAI charges.
+// NovelAI's own charge matters (Adaptor.accountAnlas, pricedAccount): an
+// active Opus subscription with its V5 allowance left, the account the free
+// fallback is for and the cheapest NovelAI charges.
 var opusAccount = &Subscription{Tier: opusTier, Active: true, Usage: &SubscriptionUsage{Percent: 100}}
 
 // accountAnlas is about what NovelAI charges the key's account for the call
@@ -752,9 +754,29 @@ func readAccount(c *gin.Context, info *relaycommon.RelayInfo) (*Subscription, st
 	return subscription, ""
 }
 
-// noteAccountAnlas records the Anlas NovelAI said key has left (a 402's
-// "Available"), for the rest of the key's last read.
-func noteAccountAnlas(key string, anlas int64) {
+// storedAccount is the read of key's account that stands now, nil when none
+// does or it failed. It reads nothing: a request weighs the keys it has not
+// held yet by it.
+func storedAccount(key string) *Subscription {
+	value, ok := accounts.Load(sha256.Sum256([]byte(key)))
+	if !ok {
+		return nil
+	}
+	if read := value.(accountRead); time.Now().Before(read.until) {
+		return read.subscription
+	}
+	return nil
+}
+
+// noteAccountRefusal records what NovelAI's 402 told of key's account, for
+// the rest of the key's last read: the Anlas it said the account has left
+// (the 402's "Available", nil when it named none), and with v5UsedUp that
+// it charged a V5 image the read shows the allowance for, which is then used
+// up: the read prices and bills the key's next V5 images by their Anlas.
+func noteAccountRefusal(key string, available *int64, v5UsedUp bool) {
+	if available == nil && !v5UsedUp {
+		return
+	}
 	id := sha256.Sum256([]byte(key))
 	value, ok := accounts.Load(id)
 	if !ok {
@@ -764,7 +786,14 @@ func noteAccountAnlas(key string, anlas int64) {
 	if read.subscription == nil || !time.Now().Before(read.until) {
 		return
 	}
-	updated := *read.subscription
-	updated.Anlas = &anlas
-	accounts.CompareAndSwap(id, value, accountRead{subscription: &updated, until: read.until})
+	updated := read.subscription
+	if v5UsedUp {
+		updated = updated.withV5UsedUp()
+	}
+	if available != nil {
+		withAnlas := *updated
+		withAnlas.Anlas = available
+		updated = &withAnlas
+	}
+	accounts.CompareAndSwap(id, value, accountRead{subscription: updated, until: read.until})
 }

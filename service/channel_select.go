@@ -82,6 +82,30 @@ func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
 }
 
+// AttemptsLeft is how many more attempts the relay's retry loop makes after
+// the one on the channel CacheGetRandomSatisfiedChannel just chose for p:
+// the retries common.RetryTimes leaves, counted again from 0 once
+// cross-group retry moves on to the next auto group, and none when no later
+// auto group has a channel for the model, where the next attempt would find
+// none. The loop's retry decision and an adaptor that waits for the last
+// attempt (NovelAI's free fallback) both use it.
+func (p *RetryParam) AttemptsLeft() int {
+	left := max(common.RetryTimes-p.GetRetry(), 0)
+	if left == 0 || !p.resetNextTry {
+		return left
+	}
+	// The next attempt starts in the auto group after the one chosen.
+	next := common.GetContextKeyInt(p.Ctx, constant.ContextKeyAutoGroupIndex)
+	autoGroups := GetRequestAutoGroups(p.Ctx, common.GetContextKeyString(p.Ctx, constant.ContextKeyUserGroup))
+	filters := GetChannelConstraints(p.Ctx).Filters
+	for _, group := range autoGroups[min(next, len(autoGroups)):] {
+		if channel, err := model.GetRandomSatisfiedChannel(group, p.ModelName, 0, filters); err == nil && channel != nil {
+			return left
+		}
+	}
+	return 0
+}
+
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
 // 尝试获取一个满足要求的随机渠道。
 //
