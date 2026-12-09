@@ -17142,9 +17142,10 @@ func driftEntries(t *testing.T, baselineID int64) ([]DriftBody, []int64) {
 // after the interval, a day after a check that did not pass, one check at
 // a time, postponed a day by the reference budget, and drift_failed after
 // two INCONCLUSIVE checks in a row. An e2e audit leaves the reference room
-// of the checks due on its day. Under the review re-check guard the
-// confirm of an e2e REJECT waits for a check of the baseline that runs past
-// the reference budget, and its end decides the confirm.
+// of the checks due on its day, root's check of a stale baseline included.
+// Under the review re-check guard the confirm of an e2e REJECT waits for a
+// check of the baseline that runs past the reference budget, and its end
+// decides the confirm.
 func TestDriftCheck(t *testing.T) {
 	ctx := context.Background()
 
@@ -17569,6 +17570,31 @@ func TestDriftCheck(t *testing.T) {
 		third := start()
 		assert.True(t, third.Admission.RefAdmitted)
 		assert.Empty(t, third.Skipped)
+
+		// A stale baseline (model-c's, captured long past the interval) is
+		// never due by the schedule, but a check root queued for it (ds
+		// §5.1) is due like any other: the next audit, whose reference part
+		// would just fill the pool, starts without its LINEUP and L0 slots.
+		source, err := model.GetFpBaseline(dt.baseline.Id)
+		require.NoError(t, err)
+		stale := *source
+		stale.Id, stale.ModelKey, stale.Status, stale.StaleAt = 0, "model-c", model.FpBaselineStatusStale, now-1
+		stale.StaleReason, stale.CapturedAt, stale.VerifiedAt, stale.DriftRunId = model.FpBaselineStaleReasonDriftReject, now-30*secondsPerDay, 0, 0
+		stale.LogIndex = model.FpLogIndexNone
+		require.NoError(t, model.CreateFpBaseline(model.DB, &stale))
+		none, err := driftDueAhead(now)
+		require.NoError(t, err)
+		assert.Zero(t, none, "no scheduled check of a stale baseline")
+		_, created, err = EnqueueDriftCheck(stale.Id)
+		require.NoError(t, err)
+		require.True(t, created)
+		staleAhead, err := driftDueAhead(now)
+		require.NoError(t, err)
+		assert.Equal(t, ahead, staleAhead, "the same check of the same data on the same reference")
+		fourth := start()
+		assert.False(t, fourth.Admission.RefAdmitted)
+		assert.Equal(t, map[string]string{LayerLineup: AuditSkipBudget, LayerL0: AuditSkipBudget}, fourth.Skipped)
+		assert.Zero(t, fourth.Admission.RefReserved)
 	})
 }
 

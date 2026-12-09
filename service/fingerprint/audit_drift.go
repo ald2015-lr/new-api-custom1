@@ -221,9 +221,11 @@ func driftSchedule(db *gorm.DB, b *model.FpBaseline, interval int64) (due int64,
 
 // driftDueAhead is the expected reference cost of the drift checks that
 // may start on the budget day of now (dr §16.3): the pending ones scheduled
-// before the day ends and the active baselines whose check falls due by
-// then. An e2e audit's reference part leaves room for them. It is read
-// before the audit's start transaction.
+// before the day ends whose trigger may check their baseline
+// (driftCheckable; root's check of a stale baseline included) and the
+// active baselines whose scheduled check falls due by then. An e2e audit's
+// reference part leaves room for them. It is read before the audit's start
+// transaction.
 func driftDueAhead(now int64) (Amount, error) {
 	s := operation_setting.GetFingerprintSetting()
 	def, err := activeAuditMethod(model.DB)
@@ -233,7 +235,7 @@ func driftDueAhead(now int64) (Amount, error) {
 	if err != nil {
 		return Amount{}, err
 	}
-	baselines, err := model.ListFpBaselinesInStatuses([]string{model.FpBaselineStatusActive})
+	baselines, err := model.ListFpBaselinesInStatuses([]string{model.FpBaselineStatusActive, model.FpBaselineStatusStale})
 	if err != nil {
 		return Amount{}, err
 	}
@@ -246,8 +248,8 @@ func driftDueAhead(now int64) (Amount, error) {
 			return Amount{}, err
 		}
 		switch {
-		case active != nil && active.Status == model.FpRunStatusPending && active.ScheduledAt < end:
-		case active == nil && due < end:
+		case active != nil && active.Status == model.FpRunStatusPending && active.ScheduledAt < end && driftCheckable(b.Status, active.TriggerKind):
+		case active == nil && due < end && b.Status == model.FpBaselineStatusActive:
 		default:
 			continue
 		}
