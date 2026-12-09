@@ -492,6 +492,10 @@ type FramingProgress struct {
 	Reason        string `json:"reason,omitempty"`
 	// Unsupported lists the probes the reference rejected.
 	Unsupported []string `json:"unsupported,omitempty"`
+	// ErrorMessage is the error of a failed run as a console message (key
+	// and params), which the console translates; fp_runs.error keeps its
+	// English text for the server log.
+	ErrorMessage *common.Message `json:"error_message,omitempty"`
 }
 
 // framingRunRows are the planned rows of a framing measurement in run
@@ -1309,6 +1313,9 @@ func (r *framingRunner) end(status string, runErr error, result *framingResult, 
 			}
 			r.progress.FramingID, r.progress.FramingStatus, r.progress.Reason = row.Id, row.Status, result.Reason
 		}
+		var message *common.Message
+		errors.As(runErr, &message)
+		r.progress.ErrorMessage = message
 		progress, err := common.Marshal(r.progress)
 		if err != nil {
 			return err

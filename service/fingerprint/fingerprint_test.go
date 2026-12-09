@@ -4454,6 +4454,22 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.Equal(t, failed.TokensUsed+failed.RefTokensUsed, booked.Tokens)
 	assert.InDelta(t, failed.CostEstimate+failed.RefCostUsd, booked.USD, 1e-12)
 
+	// The console reads a failed run's error from its key and params
+	// (progress.error_message); fp_runs.error keeps the English text. A run
+	// that fails before it reads its progress (no data key) replaces the
+	// message and keeps the rest.
+	assert.JSONEq(t, testJSON(t, message), testJSON(t, progress.ErrorMessage))
+	assert.Equal(t, message.Error(), failed.Error)
+	t.Setenv(DataKeyEnv, "")
+	require.ErrorIs(t, RunRegistration(context.Background(), run.Id, nil), ErrDataKeyMissing)
+	t.Setenv(DataKeyEnv, testDataKey)
+	failed, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	var keyless RegistrationProgress
+	require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &keyless))
+	assert.Equal(t, [3]any{&common.Message{Key: "Fingerprint data key is not configured"}, "Fingerprint data key is not configured", progress.Completed},
+		[3]any{keyless.ErrorMessage, failed.Error, keyless.Completed})
+
 	// It stops again during the first KBF stability step, after the whole FC
 	// layer: its 38 requests so far, one FC generation request, the answers
 	// to the 8 FC questions and the 2 requests of the first KBF generation
@@ -4493,9 +4509,11 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	bill.mu.Lock()
 	assert.InDelta(t, bill.usd, done.CostEstimate, 1e-12, "a finished run records exactly what it spent")
 	bill.mu.Unlock()
-	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
-	require.NotNil(t, progress.Settled)
-	assert.Equal(t, [2]any{booked.Tokens, booked.Requests}, [2]any{progress.Settled.Tokens, progress.Settled.Requests}, "the charge booked before the last resume")
+	var succeeded RegistrationProgress
+	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &succeeded))
+	assert.Nil(t, succeeded.ErrorMessage, "a resume clears the error")
+	require.NotNil(t, succeeded.Settled)
+	assert.Equal(t, [2]any{booked.Tokens, booked.Requests}, [2]any{succeeded.Settled.Tokens, succeeded.Settled.Requests}, "the charge booked before the last resume")
 	booked = settle()
 	assert.Equal(t, [2]int64{done.TokensUsed + done.RefTokensUsed, 2 * 11}, [2]int64{booked.Tokens, booked.Requests},
 		"the whole run, its 22 framing request rows once")
@@ -5724,13 +5742,15 @@ func TestLineupPool(t *testing.T) {
 		failed := getRun(run.Id)
 		assert.Equal(t, model.FpRunStatusFailed, failed.Status)
 		assert.Contains(t, failed.Error, "invalid_api_key")
-		for _, text := range []string{failed.Error, serverLog.String()} {
+		for _, text := range []string{failed.Error, failed.Progress, serverLog.String()} {
 			assert.NotContains(t, text, "Cannot answer")
 			assert.NotContains(t, text, "Please help")
 		}
 		var progress RegistrationProgress
 		require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &progress))
 		assert.Equal(t, []string{stepLineupPlan, "lineup_g001"}, progress.Completed)
+		require.NotNil(t, progress.ErrorMessage, "the console message of the error")
+		assert.Equal(t, [2]any{key, "invalid_api_key"}, [2]any{progress.ErrorMessage.Key, progress.ErrorMessage.Params["message"]})
 		assert.Equal(t, 36, progress.Requests)
 		var lineupBatches int64
 		require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("layer = ?", LayerLineup).Count(&lineupBatches).Error)
@@ -20894,6 +20914,10 @@ func TestPassiveTokenFraming(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, [2]string{model.FpRunStatusFailed, "The framing measurement was interrupted; plan it again"},
 				[2]string{run.Status, run.Error})
+			var progress FramingProgress
+			require.NoError(t, common.UnmarshalJsonStr(run.Progress, &progress))
+			assert.Equal(t, &common.Message{Key: "The framing measurement was interrupted; plan it again"}, progress.ErrorMessage,
+				"the console message of the error")
 			assert.Positive(t, run.SettledAt)
 			rows, err := model.ListFpRunRequests(id)
 			require.NoError(t, err)

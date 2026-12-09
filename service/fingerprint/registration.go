@@ -195,8 +195,9 @@ type RegistrationProgress struct {
 	Settled *PoolCharge `json:"settled,omitempty"`
 	// ErrorMessage is the run's error as a console message (key and
 	// params), which the console translates; fp_runs.error keeps its
-	// English text. It is set on a run that succeeded with its baseline
-	// left partial by the calibration acceptance gate.
+	// English text for the server log. It is set on a run that failed with
+	// a console message, and on a run that succeeded with its baseline left
+	// partial by the calibration acceptance gate; a resume clears it.
 	ErrorMessage *common.Message `json:"error_message,omitempty"`
 }
 
@@ -597,12 +598,12 @@ func (r *registrationRun) prepare() error {
 }
 
 // markRunning marks the run running for this attempt, keeping the start of
-// its first one. In one transaction under the run's row lock it reopens the
-// settlement of a run that ended and was settled before (dr §16.5): its
-// progress records the charge booked so far (Settled) and settled_at goes
-// back to 0, so the settlement after this attempt books the spend beyond
-// it. A settlement waiting for the lock then finds the run running and
-// books nothing.
+// its first one, and clears the error of the last one. In one transaction
+// under the run's row lock it reopens the settlement of a run that ended
+// and was settled before (dr §16.5): its progress records the charge
+// booked so far (Settled) and settled_at goes back to 0, so the settlement
+// after this attempt books the spend beyond it. A settlement waiting for
+// the lock then finds the run running and books nothing.
 func (r *registrationRun) markRunning() error {
 	fields := map[string]any{
 		"status": model.FpRunStatusRunning, "started_at": cmp.Or(r.run.StartedAt, r.now()), "finished_at": int64(0), "error": "",
@@ -619,12 +620,14 @@ func (r *registrationRun) markRunning() error {
 			}
 			settled := registrationCharge(locked, counts)
 			r.progress.Settled = &settled
-			text, err := common.Marshal(r.progress)
-			if err != nil {
-				return err
-			}
-			fields["progress"], fields["settled_at"] = string(text), int64(0)
+			fields["settled_at"] = int64(0)
 		}
+		r.progress.ErrorMessage = nil
+		text, err := common.Marshal(r.progress)
+		if err != nil {
+			return err
+		}
+		fields["progress"] = string(text)
 		return model.UpdateFpRunTx(tx, r.run.Id, fields)
 	})
 	if err != nil {
@@ -871,10 +874,13 @@ func (r *registrationRun) commitStep(step string, c stepCommit) error {
 	return nil
 }
 
-// fail records err on the run and returns the error to report. A cancelled
-// context cancels the run and an expired one fails it, both with a message
-// that says the run can be resumed. The baseline of an unfinished run is
-// marked failed so it never counts as a registered baseline.
+// fail records err on the run and returns the error to report: its English
+// text in fp_runs.error, for the server log, and the console message it
+// carries, if any, as progress.error_message (key and params, which the
+// console translates). A cancelled context cancels the run and an expired
+// one fails it, both with a message that says the run can be resumed. The
+// baseline of an unfinished run is marked failed so it never counts as a
+// registered baseline.
 func (r *registrationRun) fail(err error) error {
 	status := model.FpRunStatusFailed
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -888,13 +894,21 @@ func (r *registrationRun) fail(err error) error {
 		text = string([]rune(text)[:maxRunErrorRunes])
 	}
 	fields := map[string]any{"status": status, "error": text, "finished_at": r.now()}
+	var message *common.Message
+	errors.As(err, &message)
 	if r.budget != nil {
 		// Every request of the run has settled (runCalls waits for its
 		// workers), so the spending replaces the ceiling written ahead.
 		usd, tokens := r.budget.totals()
 		fields["cost_estimate"] = usd
 		fields["tokens_used"] = tokens
+	}
+	// A run that failed before prepare read its progress keeps the stored
+	// one, with this error; one whose progress cannot be read keeps it as
+	// it is.
+	if r.budget != nil || common.UnmarshalJsonStr(r.run.Progress, &r.progress) == nil {
 		r.progress.Current = ""
+		r.progress.ErrorMessage = message
 		if progressText, marshalErr := common.Marshal(r.progress); marshalErr == nil {
 			fields["progress"] = string(progressText)
 		}
