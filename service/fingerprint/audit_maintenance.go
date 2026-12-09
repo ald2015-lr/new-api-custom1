@@ -494,6 +494,7 @@ func (m *maintenance) notices() {
 				map[string]any{"Pool": model.FpBudgetPoolE2E, "Day": day, "Over": budgetOverText(over)})
 		}
 	}
+	fillerMaintenanceNotices(m)
 }
 
 // bankLevel counts the batches an audit may still draw from candidates at

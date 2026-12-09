@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
@@ -135,7 +136,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 		} {
 			deps := fingerprintDeps(tc.env)
 			assert.Equal(t, tc.origin, deps.E2ELabOrigin, tc.env)
-			assert.Nil(t, deps.Fillers, "no filler source until pending decision 1")
+			assert.NotNil(t, deps.Fillers, "the audits take their fillers from the filler corpora")
 			target, err := fingerprint.ResolveE2ETarget(public, deps)
 			require.NoError(t, err)
 			assert.Equal(t, tc.policy, target.Policy, tc.env)
@@ -157,7 +158,8 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				&model.FpIncident{}, &model.FpEvalResult{}, &model.FpSentinel{}, &model.FpLogEntry{},
 				&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
 				&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
-				&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{}, &model.Token{}))
+				&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
+				&model.FpFillerCorpus{}, &model.FpFillerItem{}, &model.Token{}))
 
 			// Every step moves the clock on by two minutes, past the cached
 			// answers of the e2e schedule.
@@ -548,6 +550,51 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.True(t, review.Success, review.MessageKey)
 				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
 
+				// Filler corpora: the list carries no item text; the spot
+				// check is never cached and refuses a malformed id, a body
+				// without approve and an unknown member; only an active
+				// corpus retires; a plan refuses an unknown member and bad
+				// shares.
+				sealed, err := fingerprint.Seal([]byte(`{"l":"en","s":"","u":"Synthetic filler request about a garden plan."}`))
+				require.NoError(t, err)
+				require.NoError(t, model.CreateFpFillerCorpusTx(model.DB, &model.FpFillerCorpus{CorpusId: "filler-0123456789ab",
+					Status: model.FpFillerStatusDraft, ItemCount: 1, Languages: `{"en":1}`}))
+				require.NoError(t, model.InsertFpFillerItemsTx(model.DB, []model.FpFillerItem{{CorpusId: "filler-0123456789ab", Digest: "0123456789abcdef", Content: sealed}}))
+				recorder, fillerListed := serve(ListFingerprintFillers, http.MethodGet, "/api/fingerprints/admin/fillers", ``, nil)
+				require.True(t, fillerListed.Success, fillerListed.MessageKey)
+				assert.NotContains(t, recorder.Body.String(), "Synthetic filler request")
+				assert.Contains(t, recorder.Body.String(), `"corpus_id":"filler-0123456789ab"`)
+				corpusParam := gin.Params{{Key: "corpus_id", Value: "filler-0123456789ab"}}
+				recorder, fillerReview := serve(GetFingerprintFillerReview, http.MethodGet, "/api/fingerprints/admin", ``, corpusParam)
+				require.True(t, fillerReview.Success, fillerReview.MessageKey)
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				assert.Contains(t, recorder.Body.String(), "Synthetic filler request", "root's spot check shows the items")
+				for _, c := range []struct {
+					handler gin.HandlerFunc
+					body    string
+					params  gin.Params
+					key     string
+				}{
+					{GetFingerprintFillerReview, ``, gin.Params{{Key: "corpus_id", Value: "filler-XYZ"}}, "Invalid parameters"},
+					{ReviewFingerprintFiller, `{}`, corpusParam, "Invalid parameters"},
+					{ReviewFingerprintFiller, `{"approve":true,"drop":[]}`, corpusParam, "Invalid request parameters: {{error}}"},
+					{RetireFingerprintFiller, ``, corpusParam, "Filler corpus {{id}} is not active"},
+					{RetireFingerprintFiller, `{"now":true}`, corpusParam, "Invalid request parameters: {{error}}"},
+					{RetireFingerprintFiller, ``, gin.Params{{Key: "corpus_id", Value: "filler-ffffffffffff"}}, "Filler corpus {{id}} was not found"},
+					{PlanFingerprintFillerPool, `{"items":1000,"languages":{"en":1},"unknown":1}`, gin.Params{{Key: "id", Value: "1"}}, "Invalid request parameters: {{error}}"},
+					{PlanFingerprintFillerPool, `{"items":1000,"languages":{"en":1},"plan_hash":"x"}`, gin.Params{{Key: "id", Value: "1"}}, "Invalid parameters"},
+					{StartFingerprintFillerPool, `{"items":1000,"languages":{"en":1},"plan_hash":"short"}`, gin.Params{{Key: "id", Value: "1"}}, "Invalid parameters"},
+				} {
+					_, r := serve(c.handler, http.MethodPost, "/api/fingerprints/admin", c.body, c.params)
+					assert.Equal(t, [2]any{false, c.key}, [2]any{r.Success, r.MessageKey}, c.body)
+				}
+				recorder, fillerDecided := serve(ReviewFingerprintFiller, http.MethodPost, "/api/fingerprints/admin", `{"approve":true}`, corpusParam)
+				require.True(t, fillerDecided.Success, fillerDecided.MessageKey)
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				_, fillerRetired := serve(RetireFingerprintFiller, http.MethodPost, "/api/fingerprints/admin", ``, corpusParam)
+				require.True(t, fillerRetired.Success, fillerRetired.MessageKey)
+				assert.Equal(t, model.FpFillerStatusRetired, fillerRetired.Data["status"])
+
 				// The evaluation bundle: a download needs a model and a
 				// method version and has no file headers when refused; an
 				// upload is bounded (the request reader stops past one byte
@@ -556,7 +603,8 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				for target, key := range map[string]string{
 					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model":                                      "Invalid parameters",
 					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model&method_version=v9&checkpoint_size=-1": "Invalid parameters",
-					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model&method_version=v9":                    "No finished evaluation runs for model {{model}} under method version {{version}}",
+					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model&method_version=v9":                    "Invalid parameters",
+					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model&method_version=v9&manifest=e30":       "No finished evaluation runs for model {{model}} under method version {{version}}",
 				} {
 					recorder, r := serve(GetFingerprintEvalBundle, http.MethodGet, target, ``, nil)
 					assert.Equal(t, [2]any{false, key}, [2]any{r.Success, r.MessageKey}, target)
@@ -565,7 +613,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				}
 				before = logSize()
 				for size, key := range map[int]string{
-					fingerprint.EvalBundleMaxBytes:     "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1",
+					fingerprint.EvalBundleMaxBytes:     "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v2",
 					fingerprint.EvalBundleMaxBytes + 1: "The evaluation bundle is too large",
 					fingerprint.EvalBundleMaxBytes + 2: "The evaluation bundle is too large",
 				} {
@@ -856,11 +904,22 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					NetworkPolicy: model.FpNetworkPolicyLab, TriggerKind: model.FpTriggerEval, TriggerRef: "eval:honest",
 					Status: model.FpRunStatusSucceeded, LogIndex: model.FpLogIndexNone}
 				require.NoError(t, model.CreateFpRun(evalRun))
+				// The scenario manifest the lab registered on the method entry.
+				manifest := `{"planned_runs":55,"schema":"fp-eval-manifest/v1"}`
+				manifestSum := sha256.Sum256([]byte(manifest))
+				logged, err := model.GetFpMethodVersion(version.Version)
+				require.NoError(t, err)
+				_, err = fingerprint.AppendAnnotation(context.Background(), logged.LogIndex, "eval_manifest sha256:"+hex.EncodeToString(manifestSum[:]))
+				require.NoError(t, err)
 				_, err = fingerprint.SignCheckpoint(context.Background())
 				require.NoError(t, err)
-				spec := fingerprint.EvalBundleSpec{Model: "synthetic-eval-model", MethodVersion: version.Version}
+				spec := fingerprint.EvalBundleSpec{Model: "synthetic-eval-model", MethodVersion: version.Version, Manifest: manifest}
 				recorder, _ = serve(GetFingerprintEvalBundle, http.MethodGet,
 					"/api/fingerprints/admin/evals/bundle?model="+spec.Model+"&method_version="+spec.MethodVersion, ``, nil)
+				assert.Contains(t, recorder.Body.String(), `"Invalid parameters"`, "a bundle needs its manifest")
+				recorder, _ = serve(GetFingerprintEvalBundle, http.MethodGet,
+					"/api/fingerprints/admin/evals/bundle?model="+spec.Model+"&method_version="+spec.MethodVersion+
+						"&manifest="+base64.RawURLEncoding.EncodeToString([]byte(manifest)), ``, nil)
 				body := recorder.Body.Bytes()
 				sum := sha256.Sum256(body)
 				digest := hex.EncodeToString(sum[:])
@@ -872,8 +931,8 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, string(bundle), string(body), "the download is the bundle, byte for byte")
 				var fields map[string]any
 				require.NoError(t, common.Unmarshal(body, &fields))
-				assert.Equal(t, [4]any{fingerprint.EvalBundleSchemaV1, spec.Model, spec.MethodVersion, []any{float64(evalRun.Id)}},
-					[4]any{fields["schema"], fields["model"], fields["method_version"], fields["unsent_run_ids"]})
+				assert.Equal(t, [5]any{fingerprint.EvalBundleSchemaV2, spec.Model, spec.MethodVersion, []any{float64(evalRun.Id)}, manifest},
+					[5]any{fields["schema"], fields["model"], fields["method_version"], fields["unsent_run_ids"], fields["manifest"]})
 			})
 		})
 	}

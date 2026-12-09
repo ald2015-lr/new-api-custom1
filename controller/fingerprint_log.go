@@ -20,6 +20,7 @@ package controller
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -404,8 +405,13 @@ func DiscardFingerprintBatch(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"batch_id": batchID, "status": model.FpBatchStatusDiscarded})
 }
 
+// fingerprintMaxManifestBytes bounds the scenario manifest of a bundle.
+const fingerprintMaxManifestBytes = 64 << 10
+
 // GetFingerprintEvalBundle downloads the lab evidence bundle of a model and
-// method version (?model=&method_version=&checkpoint_size=, dt §3.10.3) as
+// method version (?model=&method_version=&checkpoint_size=&manifest=, dt
+// §3.10.3; manifest is the unpadded base64url of the exact text of the
+// scenario manifest registered on the method entry) as
 // fp-eval-bundle-<sha256[:12]>.json, with its full SHA-256 in
 // X-Fingerprint-Bundle-Sha256.
 func GetFingerprintEvalBundle(c *gin.Context) {
@@ -416,6 +422,14 @@ func GetFingerprintEvalBundle(c *gin.Context) {
 		return
 	}
 	spec.CheckpointSize = size
+	// The scenario manifest the bundle carries, as unpadded base64url of its
+	// exact text (?manifest=).
+	manifest, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(c.Query("manifest"), "="))
+	if err != nil || len(manifest) == 0 || len(manifest) > fingerprintMaxManifestBytes {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	spec.Manifest = string(manifest)
 	body, err := fingerprint.BuildEvalBundle(c.Request.Context(), spec)
 	if err != nil {
 		common.ApiError(c, err)

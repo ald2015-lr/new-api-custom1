@@ -643,11 +643,11 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if run.Kind != model.FpRunKindBaseline && run.Kind != model.FpRunKindLineupPool {
+	if !slices.Contains([]string{model.FpRunKindBaseline, model.FpRunKindLineupPool, model.FpRunKindFillerPool}, run.Kind) {
 		common.ApiErrorT(c, "Fingerprint run {{id}} is not a baseline registration", map[string]any{"id": run.Id})
 		return
 	}
-	if run.Kind == model.FpRunKindLineupPool && !fingerprintAuditsEnabled(c) {
+	if run.Kind != model.FpRunKindBaseline && !fingerprintAuditsEnabled(c) {
 		return
 	}
 	if run.Status == model.FpRunStatusSucceeded {
@@ -674,7 +674,7 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 		return
 	}
 	data := gin.H{"run_id": run.Id, "task_id": task.TaskID, "status": task.Status}
-	if run.Kind == model.FpRunKindLineupPool {
+	if run.Kind != model.FpRunKindBaseline {
 		common.ApiSuccess(c, data)
 		return
 	}
@@ -1129,7 +1129,7 @@ func GetFingerprintRun(c *gin.Context) {
 		return
 	}
 	view := fingerprintRunView(run)
-	if run.Kind == model.FpRunKindBaseline || run.Kind == model.FpRunKindLineupPool {
+	if slices.Contains([]string{model.FpRunKindBaseline, model.FpRunKindLineupPool, model.FpRunKindFillerPool}, run.Kind) {
 		task, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
 		if err != nil {
 			common.ApiError(c, err)

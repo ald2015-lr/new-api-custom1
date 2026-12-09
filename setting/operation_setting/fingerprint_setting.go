@@ -72,6 +72,12 @@ type FingerprintSetting struct {
 	DailyReferenceTokenBudget int     `json:"daily_reference_token_budget"`
 	// FillerRatio is the number of filler requests sent per probe request.
 	FillerRatio float64 `json:"filler_ratio"`
+	// FillerSource is where fillers come from: "corpus", the active filler
+	// corpora, or "none" (no filler and no filler notice).
+	FillerSource string `json:"filler_source"`
+	// FillerCorpusVersion pins the fillers to one corpus ("filler-" and 12
+	// hex digits); "" mixes every active corpus.
+	FillerCorpusVersion string `json:"filler_corpus_version"`
 	// PassiveSampleRate is the share of real traffic the passive statistics
 	// look at.
 	PassiveSampleRate float64 `json:"passive_sample_rate"`
@@ -197,7 +203,9 @@ var defaultFingerprintSetting = FingerprintSetting{
 	DailyReferenceUSDBudget:      2,
 	DailyE2ETokenBudget:          0,
 	DailyReferenceTokenBudget:    0,
-	FillerRatio:                  1.0,
+	FillerRatio:                  DefaultFingerprintFillerRatio,
+	FillerSource:                 FingerprintFillerSourceCorpus,
+	FillerCorpusVersion:          "",
 	PassiveSampleRate:            0.05,
 	SelfTestEnabled:              false,
 	SelfTestPerUserPerHour:       2,
@@ -395,6 +403,19 @@ var fingerprintStringOptions = map[string]fingerprintStringOption{
 		fingerprintEnumOption(FingerprintBudgetUnitUSD, FingerprintBudgetUnitTokens),
 		func(s *FingerprintSetting) *string { return &s.BudgetUnit },
 	},
+	"filler_source": {
+		fingerprintEnumOption(FingerprintFillerSourceCorpus, FingerprintFillerSourceNone),
+		func(s *FingerprintSetting) *string { return &s.FillerSource },
+	},
+	"filler_corpus_version": {
+		func(key, value string) error {
+			if value == "" || fingerprintFillerCorpusIDPattern.MatchString(value) {
+				return nil
+			}
+			return common.NewMessage("Setting {{key}} must be empty or a filler corpus id", map[string]any{"key": key})
+		},
+		func(s *FingerprintSetting) *string { return &s.FillerCorpusVersion },
+	},
 }
 
 // Values of the setting budget_unit.
@@ -402,6 +423,19 @@ const (
 	FingerprintBudgetUnitUSD    = "usd"
 	FingerprintBudgetUnitTokens = "tokens"
 )
+
+// DefaultFingerprintFillerRatio is the default filler_ratio: one filler per
+// four probe requests. The probe_aware evaluation is pre-registered at it.
+const DefaultFingerprintFillerRatio = 0.25
+
+// Values of FingerprintSetting.FillerSource.
+const (
+	FingerprintFillerSourceCorpus = "corpus"
+	FingerprintFillerSourceNone   = "none"
+)
+
+// fingerprintFillerCorpusIDPattern is the form of a filler corpus id.
+var fingerprintFillerCorpusIDPattern = regexp.MustCompile(`^filler-[0-9a-f]{12}$`)
 
 // fingerprintEnumOption is the validator of a text setting that takes one
 // of values, compared exactly.
@@ -418,10 +452,8 @@ func fingerprintEnumOption(values ...string) func(key, value string) error {
 // is stored before their meaning is fixed. They are not fields and nothing
 // reads them. Probe disguise (decision 2) and the effort-pin and
 // long-context checks (decision 5) are decided: not now. Rotating the audit
-// account on a schedule is not decided. The filler names wait for the
-// filler source.
+// account on a schedule is not decided.
 var fingerprintReservedOptions = []string{
-	"filler_source", "filler_corpus_version",
 	"disguise_enabled", "disguise_version",
 	"effort_pin_check_enabled", "effort_pin_checks_per_model_per_day",
 	"long_context_check_enabled", "long_context_checks_per_model_per_day", "long_context_input_tokens",

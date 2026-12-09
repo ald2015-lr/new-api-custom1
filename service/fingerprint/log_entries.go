@@ -269,16 +269,20 @@ type AuditBody struct {
 	StartedAt         int64           `json:"started_at"`
 	FinishedAt        int64           `json:"finished_at"`
 	ProbesSent        int             `json:"probes_sent"`
-	Result            string          `json:"result"`
-	DecisionReason    string          `json:"decision_reason"`
-	AbortReason       string          `json:"abort_reason,omitempty"`
-	PAudit            *float64        `json:"p_audit"`
-	Layers            []AuditLayer    `json:"layers"`
-	HardEvidence      []string        `json:"hard_evidence"`
-	PurityFlags       []PurityFlag    `json:"purity_flags"`
-	Mix               *MixPublic      `json:"mix,omitempty"`
-	Attribution       *string         `json:"attribution,omitempty"`
-	Results           ResultsDigest   `json:"results"`
+	// Fillers are the filler requests the run sent; absent for a run whose
+	// method has no filler rule, so the entries of those runs keep their
+	// bytes.
+	Fillers        *int          `json:"fillers,omitempty"`
+	Result         string        `json:"result"`
+	DecisionReason string        `json:"decision_reason"`
+	AbortReason    string        `json:"abort_reason,omitempty"`
+	PAudit         *float64      `json:"p_audit"`
+	Layers         []AuditLayer  `json:"layers"`
+	HardEvidence   []string      `json:"hard_evidence"`
+	PurityFlags    []PurityFlag  `json:"purity_flags"`
+	Mix            *MixPublic    `json:"mix,omitempty"`
+	Attribution    *string       `json:"attribution,omitempty"`
+	Results        ResultsDigest `json:"results"`
 }
 
 // AuditBatchRef is an item-bearing batch an audit used, with its commit.
@@ -392,23 +396,26 @@ const (
 
 // EvalBody is an eval entry: one accuracy evaluation scenario.
 type EvalBody struct {
-	EvalID           int64          `json:"eval_id"`
-	Model            string         `json:"model"`
-	MethodVersion    string         `json:"method_version"`
-	MethodLogIndex   int64          `json:"method_log_index"`
-	BaselineLogIndex int64          `json:"baseline_log_index"`
-	Source           string         `json:"source"`
-	Environment      string         `json:"environment"`
-	Scenario         string         `json:"scenario"`
-	Criterion        string         `json:"criterion"`
-	N                int            `json:"n"`
-	Detections       int            `json:"detections"`
-	CILo             float64        `json:"ci_lo"`
-	CIHi             float64        `json:"ci_hi"`
-	PValues          []float64      `json:"p_values"`
-	Aborted          int            `json:"aborted,omitempty"`
-	DataSHA256       string         `json:"data_sha256,omitempty"`
-	Bundle           *EvalBundleRef `json:"bundle,omitempty"`
+	EvalID           int64     `json:"eval_id"`
+	Model            string    `json:"model"`
+	MethodVersion    string    `json:"method_version"`
+	MethodLogIndex   int64     `json:"method_log_index"`
+	BaselineLogIndex int64     `json:"baseline_log_index"`
+	Source           string    `json:"source"`
+	Environment      string    `json:"environment"`
+	Scenario         string    `json:"scenario"`
+	Criterion        string    `json:"criterion"`
+	N                int       `json:"n"`
+	Detections       int       `json:"detections"`
+	CILo             float64   `json:"ci_lo"`
+	CIHi             float64   `json:"ci_hi"`
+	PValues          []float64 `json:"p_values"`
+	Aborted          int       `json:"aborted,omitempty"`
+	// NotApplicable counts the runs a key whose aspect names a layer did
+	// not count because that layer was not valid in them.
+	NotApplicable int            `json:"not_applicable,omitempty"`
+	DataSHA256    string         `json:"data_sha256,omitempty"`
+	Bundle        *EvalBundleRef `json:"bundle,omitempty"`
 }
 
 // EvalBundleRef names the lab log an imported evaluation cites.
@@ -800,6 +807,7 @@ func BuildAuditBody(run *model.FpRun, refs AuditRefs, record AuditRecord, rows [
 		StartedAt:         run.StartedAt,
 		FinishedAt:        run.FinishedAt,
 		ProbesSent:        run.ProbesSent,
+		Fillers:           record.Requests.FillersSent,
 		Result:            run.Result,
 		DecisionReason:    run.DecisionReason,
 		Layers:            []AuditLayer{},

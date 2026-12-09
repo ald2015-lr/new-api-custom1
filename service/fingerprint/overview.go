@@ -74,10 +74,12 @@ type AdminOverview struct {
 	Queues               OverviewQueues    `json:"queues"`
 	Baselines            OverviewBaselines `json:"baselines"`
 	LineupReviewsPending int               `json:"lineup_reviews_pending"`
-	// Fillers is "not_configured" until pending decision 1 gives the
-	// audits a filler source.
-	Fillers  string   `json:"fillers"`
-	Warnings []string `json:"warnings"`
+	// Fillers is "configured" while filler_source is corpus and an active
+	// filler corpus (the pinned one, when one is) has items left;
+	// FillerItemsLeft counts those items.
+	Fillers         string   `json:"fillers"`
+	FillerItemsLeft int      `json:"filler_items_left"`
+	Warnings        []string `json:"warnings"`
 }
 
 // OverviewMethod is the active method version ("" for none).
@@ -297,7 +299,10 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 	}
 
-	if deps.Fillers != nil {
+	if o.FillerItemsLeft, err = fillerItemsLeft(s.FillerCorpusVersion); err != nil {
+		return o, err
+	}
+	if s.FillerSource == operation_setting.FingerprintFillerSourceCorpus && o.FillerItemsLeft > 0 {
 		o.Fillers = OverviewFillersConfigured
 	}
 

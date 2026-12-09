@@ -337,16 +337,44 @@ type AuditSuite struct {
 	Triggers    AuditTriggers        `json:"triggers"`
 	Drift       AuditDriftRule       `json:"drift"`
 	ChannelDiag AuditChannelDiagRule `json:"channel_diag"`
-	// Fillers is "none" until pending operator decision 1 is made.
+	// Fillers names the filler scheme: "none" for a version without
+	// fillers, else AuditFillersGeneratedCorpus with its FillerRule.
 	Fillers string `json:"fillers"`
+	// FillerRule is how the fillers of an audit are chosen, placed, sent and
+	// discarded; absent (a version stored before fillers) no filler is
+	// sent, and that version keeps its bytes and hash.
+	FillerRule *AuditFillerRule `json:"filler_rule,omitempty"`
 	// ResultsHash is ResultsDigestSchemeV1, verbatim.
 	ResultsHash string `json:"results_hash"`
 	// Evaluation is the spec §13.1 detection criterion (fp-eval-criterion/v1)
-	// per evaluation key, registered before any lab run (spec §1.2 item 1).
-	// The values are pending operator decision 3: keys not decided yet are
-	// absent, and an empty map means no evaluation run may start.
+	// per evaluation key, registered before any lab run (spec §1.2 item 1):
+	// a key "<scenario>" or "<scenario>/<aspect>", where an aspect that
+	// names a layer counts only the runs whose entry has that layer valid.
+	// An empty map means no evaluation run may start.
 	Evaluation map[string]string `json:"evaluation,omitempty"`
 }
+
+// AuditFillersGeneratedCorpus is AuditSuite.Fillers of a version with a
+// filler rule.
+const AuditFillersGeneratedCorpus = "unscored_generated_corpus_v1"
+
+// AuditFillerRule is the filler rule of an audit suite. Its text fields
+// state the rule; MaxOutputTokens bounds a filler's max_tokens.
+type AuditFillerRule struct {
+	Source          string `json:"source"`
+	Count           string `json:"count"`
+	Placement       string `json:"placement"`
+	Path            string `json:"path"`
+	OutputLimit     string `json:"output_limit"`
+	MaxOutputTokens int    `json:"max_output_tokens"`
+	Answer          string `json:"answer"`
+}
+
+// Bounds of AuditFillerRule.MaxOutputTokens.
+const (
+	fillerMinOutputTokens = 16
+	fillerMaxOutputTokens = 16000
+)
 
 // AuditSchedule is how the requests of an audit are spread over its window.
 type AuditSchedule struct {
@@ -503,8 +531,8 @@ type AuditChannelDiagRule struct {
 }
 
 // DefaultAuditSuite is the audit suite of the current method. Every layer
-// starts in its non-hard mode, and Evaluation is empty until pending
-// operator decision 3 is made.
+// starts in its non-hard mode; Evaluation registers the criteria of the
+// spec §13.1 lab evaluation (defaultEvaluation).
 func DefaultAuditSuite() AuditSuite {
 	return AuditSuite{
 		Version:   "audit-v1",
@@ -575,9 +603,64 @@ func DefaultAuditSuite() AuditSuite {
 		},
 		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
 		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
-		Fillers:     "none",
+		Fillers:     AuditFillersGeneratedCorpus,
+		FillerRule: &AuditFillerRule{
+			Source:          "sealed corpus generated under an admin-confirmed plan from a sealed per-corpus topic list; each item sent at most once; never user content",
+			Count:           "round(filler_ratio × probe requests); 0 when no item is available; the entry publishes the count sent",
+			Placement:       "uniform on the window, crypto/rand, independent of the probes",
+			Path:            "same executor, audit account, protocol, client profile, parameter profile and stream share as the probes",
+			OutputLimit:     "the max_tokens of a probe request of the same run drawn uniformly, at most max_output_tokens",
+			MaxOutputTokens: 4096,
+			Answer:          "discarded; no probe result; not in results, layers, purity flags, validity or probes_sent; a refused or failed filler stops the run only by the account stop rules",
+		},
 		ResultsHash: ResultsDigestSchemeV1,
+		Evaluation:  defaultEvaluation(),
 	}
+}
+
+// Criteria of the evaluation keys: the L1 and L0 outcomes that hard mode
+// would turn into a REJECT, in both representations, so the event is the
+// same in either mode; and the public evidence of mixed routing.
+const (
+	evalCriterionL1    = "flag:l1_mismatch|flag:l1_mixed_routing|hard:L1_mismatch|hard:L1_mixed_routing"
+	evalCriterionL0    = "flag:l0_failed|flag:l0_mismatch|hard:L0_failed|hard:L0_mismatch"
+	evalCriterionMixed = "flag:mixed_routing|flag:l1_mixed_routing|hard:L1_mixed_routing"
+	evalCriterionRej   = "result:REJECT"
+)
+
+// defaultEvaluation is the evaluation of the current method (spec §13.1),
+// fixed before any lab run. The honest keys are the false results of every
+// public outcome: the published REJECT, the L1 and L0 outcomes, a LINEUP p
+// below α = 0.01 (the tight necessary condition for scoring LINEUP to
+// create a REJECT), and every public flag. The substitution, mixing and
+// adversary keys are detections: a REJECT of the single audit, the true
+// positives of L1 and L0, and the public mixing evidence. Usage faking
+// leaves the model unchanged, so only usage evidence detects it; inflated
+// input shows as hidden_prompt.
+func defaultEvaluation() map[string]string {
+	evaluation := map[string]string{
+		"honest":               evalCriterionRej,
+		"honest/l1":            evalCriterionL1,
+		"honest/l0":            evalCriterionL0,
+		"honest/lineup":        "layer_p<=lineup:0.01",
+		"honest/usage":         "flag:usage_inconsistent|flag:usage_missing",
+		"honest/hidden_prompt": "flag:hidden_prompt",
+		"honest/mixed_routing": "flag:mixed_routing",
+		"honest/flags":         "flag:cache_suspected|flag:reasoning_absent|flag:request_errors|flag:signature_unavailable",
+		"hidden_prompt":        "result:REJECT|flag:hidden_prompt",
+		"fake_usage":           "flag:usage_inconsistent|flag:usage_missing|flag:hidden_prompt",
+		"probe_aware":          evalCriterionRej,
+	}
+	for _, scenario := range []string{"substitute_cross_family", "substitute_downgrade", "substitute_adjacent"} {
+		evaluation[scenario] = evalCriterionRej
+		evaluation[scenario+"/l1"] = evalCriterionL1
+		evaluation[scenario+"/l0"] = evalCriterionL0
+	}
+	for _, scenario := range []string{"mix_0.1", "mix_0.3", "mix_0.5", "mix_sticky"} {
+		evaluation[scenario] = evalCriterionRej
+		evaluation[scenario+"/mixed"] = evalCriterionMixed
+	}
+	return evaluation
 }
 
 // suiteCheck is one check of a value of a method suite, named by its path
@@ -692,6 +775,10 @@ func (a AuditSuite) Validate() error {
 		{"audit.channel_diag.kbf_rounds", a.ChannelDiag.KBFRounds >= 1},
 		{"audit.channel_diag.fc_samples", a.ChannelDiag.FCSamples >= 1},
 		{"audit.results_hash", a.ResultsHash == ResultsDigestSchemeV1},
+		{"audit.filler_rule", (a.FillerRule == nil) == (a.Fillers == "none") &&
+			(a.FillerRule == nil || a.Fillers == AuditFillersGeneratedCorpus)},
+		{"audit.filler_rule.max_output_tokens", a.FillerRule == nil ||
+			a.FillerRule.MaxOutputTokens >= fillerMinOutputTokens && a.FillerRule.MaxOutputTokens <= fillerMaxOutputTokens},
 	}
 	for _, l := range a.layerModes() {
 		// A layer in its starting mode cites no basis: nothing would check

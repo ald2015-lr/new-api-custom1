@@ -21,9 +21,10 @@ package main
 
 // eval.go re-implements the end-to-end evaluation contract of the log
 // apart from the gateway's code: the lab evidence bundle
-// (fp-eval-bundle/v1), the evaluation keys, the criterion grammar
-// (fp-eval-criterion/v1) and the counting rule; and runs verify-eval, which
-// holds an eval entry to the bundle it names.
+// (fp-eval-bundle/v2), its pre-registered scenario manifest, the evaluation
+// keys, the criterion grammar (fp-eval-criterion/v1) and the counting rule
+// v2; and runs verify-eval, which holds an eval entry to the bundle it
+// names.
 
 import (
 	"bytes"
@@ -49,7 +50,14 @@ import (
 )
 
 const (
-	evalBundleSchemaV1 = "fp-eval-bundle/v1"
+	evalBundleSchemaV2 = "fp-eval-bundle/v2"
+	// evalManifestSchemaV1 is the schema member of a scenario manifest.
+	evalManifestSchemaV1 = "fp-eval-manifest/v1"
+	// evalManifestNotePrefix starts the note of the annotation of the
+	// method entry that registers a manifest, followed by its hex SHA-256.
+	evalManifestNotePrefix = "eval_manifest sha256:"
+	// evalScenarioProbeAware is the one scenario whose runs send fillers.
+	evalScenarioProbeAware = "probe_aware"
 	// evalBundleMaxBytes is the largest bundle a log imports.
 	evalBundleMaxBytes = 16 << 20
 	// evalBundleSubjectPrefix starts the subject of a bundle's eval
@@ -85,6 +93,7 @@ type evalBundle struct {
 	CreatedAt     int64                `json:"created_at"`
 	Model         string               `json:"model"`
 	MethodVersion string               `json:"method_version"`
+	Manifest      string               `json:"manifest"`
 	Source        evalBundleSource     `json:"source"`
 	Scenarios     []evalBundleScenario `json:"scenarios"`
 	Runs          []evalBundleRun      `json:"runs"`
@@ -117,15 +126,16 @@ type evalBundleRun struct {
 
 // evalBundleScenario is the summary of one evaluation key.
 type evalBundleScenario struct {
-	Key           string    `json:"key"`
-	Criterion     string    `json:"criterion"`
-	N             int       `json:"n"`
-	Detections    int       `json:"detections"`
-	CILo          float64   `json:"ci_lo"`
-	CIHi          float64   `json:"ci_hi"`
-	PValues       []float64 `json:"p_values"`
-	RunIDs        []int64   `json:"run_ids"`
-	AbortedRunIDs []int64   `json:"aborted_run_ids"`
+	Key                 string    `json:"key"`
+	Criterion           string    `json:"criterion"`
+	N                   int       `json:"n"`
+	Detections          int       `json:"detections"`
+	CILo                float64   `json:"ci_lo"`
+	CIHi                float64   `json:"ci_hi"`
+	PValues             []float64 `json:"p_values"`
+	RunIDs              []int64   `json:"run_ids"`
+	AbortedRunIDs       []int64   `json:"aborted_run_ids"`
+	NotApplicableRunIDs []int64   `json:"not_applicable_run_ids"`
 }
 
 // ---------------------------------------------------------------------------
@@ -135,11 +145,29 @@ type evalBundleScenario struct {
 // parseEvalKey returns the scenario part of an evaluation key: the tag of
 // the runs the key counts. A key is at most 64 bytes.
 func parseEvalKey(key string) (string, error) {
+	scenario, _, err := parseEvalKeyParts(key)
+	return scenario, err
+}
+
+// parseEvalKeyParts splits an evaluation key into its scenario and aspect
+// ("" for none).
+func parseEvalKeyParts(key string) (string, string, error) {
 	scenario, aspect, hasAspect := strings.Cut(key, "/")
 	if len(key) > evalKeyMaxBytes || !evalScenarioPattern.MatchString(scenario) || hasAspect && !evalAspectPattern.MatchString(aspect) {
-		return "", fmt.Errorf("the evaluation key %q is not <scenario> or <scenario>/<aspect>", key)
+		return "", "", fmt.Errorf("the evaluation key %q is not <scenario> or <scenario>/<aspect>", key)
 	}
-	return scenario, nil
+	return scenario, aspect, nil
+}
+
+// evalLayerAspects are the aspects that name a layer: a key with one counts
+// only the runs whose audit record has that layer valid.
+var evalLayerAspects = []string{"l1", "l0", "lineup", "kbf", "fc"}
+
+// evalScenarioBase is the base name of a scenario tag: its part before the
+// first "-".
+func evalScenarioBase(scenario string) string {
+	base, _, _ := strings.Cut(scenario, "-")
+	return base
 }
 
 // Events of fp-eval-criterion/v1.
@@ -224,13 +252,15 @@ func matchEvalCriterion(events []evalEvent, a *auditBody) bool {
 	return false
 }
 
-// summarizeEval is the counting rule: the runs tagged with the key's
+// summarizeEval is the counting rule v2: the runs tagged with the key's
 // scenario, by run id; a run with an abort reason is listed, not counted;
-// a counted run is a detection when the criterion matches it. The p-values
-// are the counted runs' non-null p_audit, ascending; the interval is the
-// 95 % Clopper–Pearson interval, (0, 1) for no run.
+// for a key whose aspect names a layer, a run without that layer valid is
+// listed as not applicable, not counted; a counted run is a detection when
+// the criterion matches it. The p-values are the counted runs' non-null
+// p_audit, ascending; the interval is the 95 % Clopper–Pearson interval,
+// (0, 1) for no run.
 func summarizeEval(key, criterion string, runs []evalBundleRun) (evalBundleScenario, error) {
-	scenario, err := parseEvalKey(key)
+	scenario, aspect, err := parseEvalKeyParts(key)
 	if err != nil {
 		return evalBundleScenario{}, err
 	}
@@ -245,13 +275,19 @@ func summarizeEval(key, criterion string, runs []evalBundleRun) (evalBundleScena
 		}
 	}
 	slices.SortFunc(tagged, func(a, b *auditBody) int { return cmp.Compare(a.RunID, b.RunID) })
-	s := evalBundleScenario{Key: key, Criterion: criterion, PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{}}
+	s := evalBundleScenario{Key: key, Criterion: criterion, PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{},
+		NotApplicableRunIDs: []int64{}}
+	layerKey := slices.Contains(evalLayerAspects, aspect)
 	for i, a := range tagged {
 		if i > 0 && tagged[i-1].RunID == a.RunID {
 			return evalBundleScenario{}, fmt.Errorf("evaluation run %d appears twice", a.RunID)
 		}
 		if a.AbortReason != "" {
 			s.AbortedRunIDs = append(s.AbortedRunIDs, a.RunID)
+			continue
+		}
+		if layerKey && !slices.ContainsFunc(a.Layers, func(l auditLayer) bool { return l.Layer == aspect && l.Valid }) {
+			s.NotApplicableRunIDs = append(s.NotApplicableRunIDs, a.RunID)
 			continue
 		}
 		s.N++
@@ -313,8 +349,8 @@ func (b *checkedBundle) ref() evalBundleRef {
 }
 
 // checkEvalBundle checks a bundle file as the log's import does, offline:
-// its form, its source log, its criteria, its runs and its summaries. now
-// is the current Unix time.
+// its form, its source log, its criteria, its runs, its manifest and its
+// summaries. now is the current Unix time.
 func checkEvalBundle(file []byte, now int64) (*checkedBundle, error) {
 	bundle, err := checkEvalBundleForm(file)
 	if err != nil {
@@ -332,6 +368,9 @@ func checkEvalBundle(file []byte, now int64) (*checkedBundle, error) {
 	if err := b.checkRuns(evaluation, now); err != nil {
 		return nil, fmt.Errorf("runs: %w", err)
 	}
+	if err := b.checkManifest(); err != nil {
+		return nil, fmt.Errorf("manifest: %w", err)
+	}
 	if err := b.checkSummaries(); err != nil {
 		return nil, fmt.Errorf("summaries: %w", err)
 	}
@@ -347,14 +386,14 @@ func checkEvalBundleForm(file []byte) (*evalBundle, error) {
 	}
 	var bundle evalBundle
 	if err := decodeJSONStrict(file, &bundle); err != nil {
-		return nil, fmt.Errorf("the bundle does not decode as %s: %w", evalBundleSchemaV1, err)
+		return nil, fmt.Errorf("the bundle does not decode as %s: %w", evalBundleSchemaV2, err)
 	}
 	again, err := canonicalJSON(bundle)
 	if err != nil || !bytes.Equal(again, file) {
-		return nil, fmt.Errorf("the bundle is not in the %s form: a member is missing or has a form the format does not give it", evalBundleSchemaV1)
+		return nil, fmt.Errorf("the bundle is not in the %s form: a member is missing or has a form the format does not give it", evalBundleSchemaV2)
 	}
-	if bundle.Schema != evalBundleSchemaV1 {
-		return nil, fmt.Errorf("the bundle has schema %q, not %s", bundle.Schema, evalBundleSchemaV1)
+	if bundle.Schema != evalBundleSchemaV2 {
+		return nil, fmt.Errorf("the bundle has schema %q, not %s", bundle.Schema, evalBundleSchemaV2)
 	}
 	if bundle.Environment != evalEnvironmentLab {
 		return nil, fmt.Errorf("the bundle comes from the %q environment, not lab", bundle.Environment)
@@ -542,6 +581,10 @@ func (b *checkedBundle) checkRun(scenario string, a *auditBody, covered map[stri
 		return fmt.Errorf("the run started at %s, before method %s was logged at %s", utc(a.StartedAt), b.MethodVersion, utc(b.method.Time))
 	case a.FinishedAt > b.CreatedAt:
 		return fmt.Errorf("the run finished at %s, after the bundle was created", utc(a.FinishedAt))
+	case a.Fillers == nil || *a.Fillers < 0:
+		return errors.New("the run states no filler count")
+	case (*a.Fillers > 0) != (evalScenarioBase(scenario) == evalScenarioProbeAware):
+		return fmt.Errorf("the run of scenario %q sent %d fillers; only probe_aware runs send fillers, and they always do", scenario, *a.Fillers)
 	}
 	baseline, ok := b.entries[a.BaselineLogIndex]
 	if !ok || baseline.Type != typeBaseline {
@@ -573,6 +616,42 @@ func (b *checkedBundle) checkRun(scenario string, a *auditBody, covered map[stri
 	return nil
 }
 
+// checkManifest checks the bundle's scenario manifest: canonical JSON of an
+// object of schema fp-eval-manifest/v1, whose SHA-256 an embedded
+// annotation of the bundle's method entry registers ("eval_manifest
+// sha256:<hex>"), logged no later than the start of every run.
+func (b *checkedBundle) checkManifest() error {
+	text := []byte(b.Manifest)
+	var head struct {
+		Schema string `json:"schema"`
+	}
+	if !isCanonical(text) || decodeJSON(text, &head) != nil || head.Schema != evalManifestSchemaV1 {
+		return fmt.Errorf("the manifest is not canonical JSON of schema %s", evalManifestSchemaV1)
+	}
+	sum := sha256.Sum256(text)
+	note := evalManifestNotePrefix + hex.EncodeToString(sum[:])
+	for _, index := range slices.Sorted(maps.Keys(b.entries)) {
+		e := b.entries[index]
+		if e.Type != typeAnnotation {
+			continue
+		}
+		var a annotationBody
+		if err := e.body(&a); err != nil {
+			return err
+		}
+		if a.TargetLogIndex != b.method.Index || a.Note != note {
+			continue
+		}
+		for _, r := range b.Runs {
+			if e.Time > r.Audit.StartedAt {
+				return fmt.Errorf("annotation %d registers the manifest at %s, after run %d started at %s", e.Index, utc(e.Time), r.Audit.RunID, utc(r.Audit.StartedAt))
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("no embedded annotation of method entry %d registers the manifest (%s)", b.method.Index, note)
+}
+
 // checkSummaries recounts every key with fpverify's own counting rule and
 // Clopper–Pearson: the counts, run ids and p-values must be the bundle's
 // exactly, the interval within 1e-9.
@@ -587,6 +666,8 @@ func (b *checkedBundle) checkSummaries() error {
 			return fmt.Errorf("key %s states %d detections in %d runs; the runs give %d in %d", s.Key, s.Detections, s.N, want.Detections, want.N)
 		case !slices.Equal(s.RunIDs, want.RunIDs) || !slices.Equal(s.AbortedRunIDs, want.AbortedRunIDs):
 			return fmt.Errorf("key %s counts the runs %v and lists %v as aborted; the runs give %v and %v", s.Key, s.RunIDs, s.AbortedRunIDs, want.RunIDs, want.AbortedRunIDs)
+		case !slices.Equal(s.NotApplicableRunIDs, want.NotApplicableRunIDs):
+			return fmt.Errorf("key %s lists the runs %v as not applicable; the runs give %v", s.Key, s.NotApplicableRunIDs, want.NotApplicableRunIDs)
 		case !slices.Equal(s.PValues, want.PValues):
 			return fmt.Errorf("key %s states the p-values %v; the runs give %v", s.Key, s.PValues, want.PValues)
 		case math.Abs(s.CILo-want.CILo) > cpTolerance || math.Abs(s.CIHi-want.CIHi) > cpTolerance:
@@ -665,7 +746,7 @@ func (v *verifier) verifyEval(ctx context.Context, index int64, file []byte, all
 		return
 	}
 	v.rep.ok("bundle file", "%s, the bundle entry %d names: %s of %s under method %s (entry %d of %s), %d runs that sent probes and %d that sent none, %d keys; its %d source entries are in the signed tree of size %d, its runs follow the rules and every key's summary is the recount",
-		dataSHA256, index, evalBundleSchemaV1, b.Model, b.MethodVersion, b.method.Index, b.Source.Origin, len(b.Runs), len(b.UnsentRunIDs), len(b.Scenarios), len(b.entries), b.size)
+		dataSHA256, index, evalBundleSchemaV2, b.Model, b.MethodVersion, b.method.Index, b.Source.Origin, len(b.Runs), len(b.UnsentRunIDs), len(b.Scenarios), len(b.entries), b.size)
 
 	v.checkEvalSource(ctx, b)
 	key, err := v.checkBundleEntry(ctx, e, b)
@@ -755,6 +836,8 @@ func (v *verifier) checkBundleEntry(ctx context.Context, e *logEntry, b *checked
 		return "", fmt.Errorf("entry %d states the interval (%v, %v) for %s; the bundle gives (%v, %v)", e.Index, body.CILo, body.CIHi, s.Key, s.CILo, s.CIHi)
 	case body.Aborted != len(s.AbortedRunIDs):
 		return "", fmt.Errorf("entry %d states %d aborted runs for %s; the bundle lists %d", e.Index, body.Aborted, s.Key, len(s.AbortedRunIDs))
+	case body.NotApplicable != len(s.NotApplicableRunIDs):
+		return "", fmt.Errorf("entry %d states %d not applicable runs for %s; the bundle lists %d", e.Index, body.NotApplicable, s.Key, len(s.NotApplicableRunIDs))
 	}
 	if want := b.ref(); body.Bundle.SourceOrigin != want.SourceOrigin || body.Bundle.SourceVKey != want.SourceVKey ||
 		body.Bundle.SourceCheckpointSize != want.SourceCheckpointSize || body.Bundle.SourceCheckpointRoot != want.SourceCheckpointRoot ||

@@ -991,8 +991,10 @@ type FpRunRequest struct {
 	Layer     string `json:"layer" gorm:"type:varchar(16);not null;default:''"`
 	SlotRole  string `json:"slot_role" gorm:"type:varchar(16);not null;default:''"`
 	ProbeId   string `json:"probe_id" gorm:"type:varchar(64);not null;default:''"`
-	Round     int    `json:"round" gorm:"not null;default:0"`
-	SampleIdx int    `json:"sample_idx" gorm:"not null;default:0"`
+	// Round is the probe's round; a filler row (slot role filler, probe id
+	// "<corpus_id>#<idx>") holds the max_tokens it is sent with instead.
+	Round     int `json:"round" gorm:"not null;default:0"`
+	SampleIdx int `json:"sample_idx" gorm:"not null;default:0"`
 	// Conditional marks a spare that is sent only when needed.
 	Conditional   bool    `json:"conditional" gorm:"not null"`
 	Stream        bool    `json:"stream" gorm:"not null"`
@@ -2327,10 +2329,16 @@ func ListFpRunRequests(runID int64) ([]FpRunRequest, error) {
 
 // FpRunRequestCharges counts the written requests of a run (rows with a
 // send time), on the audited side (audited and filler rows) and the
-// reference side, and how many of each were charged an estimate.
+// reference side, and how many of each were charged an estimate. Filler,
+// FillerEstimated, FillerTokens and FillerUSD are the filler rows among the
+// audited side's, with their tokens and USD: the settlement books them on
+// the filler line.
 type FpRunRequestCharges struct {
 	Audited, AuditedEstimated     int64
 	Reference, ReferenceEstimated int64
+	Filler, FillerEstimated       int64
+	FillerTokens                  int64
+	FillerUSD                     float64
 }
 
 // CountFpRunRequestCharges counts the run's written requests with tx (the
@@ -2340,8 +2348,11 @@ func CountFpRunRequestCharges(tx *gorm.DB, runID int64) (FpRunRequestCharges, er
 		SlotRole  string
 		Estimated bool
 		Total     int64
+		Tokens    int64
+		Usd       float64
 	}
-	if err := tx.Model(&FpRunRequest{}).Select("slot_role, estimated, COUNT(*) AS total").
+	if err := tx.Model(&FpRunRequest{}).
+		Select("slot_role, estimated, COUNT(*) AS total, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS usd").
 		Where("run_id = ? AND sent_at > 0", runID).Group("slot_role, estimated").Scan(&rows).Error; err != nil {
 		return FpRunRequestCharges{}, err
 	}
@@ -2354,6 +2365,14 @@ func CountFpRunRequestCharges(tx *gorm.DB, runID int64) (FpRunRequestCharges, er
 		*total += row.Total
 		if row.Estimated {
 			*estimated += row.Total
+		}
+		if row.SlotRole == FpSlotRoleFiller {
+			c.Filler += row.Total
+			if row.Estimated {
+				c.FillerEstimated += row.Total
+			}
+			c.FillerTokens += row.Tokens
+			c.FillerUSD += row.Usd
 		}
 	}
 	return c, nil

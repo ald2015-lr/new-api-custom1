@@ -488,6 +488,16 @@ func judgeAudit(in finalizeInput) auditOutcome {
 	}
 	planned := plannedRows(in.requests)
 	r.Requests = requestStats(in.requests, r.Requests.Fillers)
+	if in.suite.FillerRule != nil {
+		sent := 0
+		for _, row := range planned {
+			if row.SlotRole == model.FpSlotRoleFiller && (row.Status == model.FpRunRequestStatusAnswered ||
+				row.Status == model.FpRunRequestStatusFailed && row.SentAt > 0) {
+				sent++
+			}
+		}
+		r.Requests.FillersSent = &sent
+	}
 
 	var layers []judge.LayerP
 	var hard []string

@@ -250,6 +250,14 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/fingerprints/admin/references/:id/lineup-pool":            accessTokenScopeRule("ops:write"),
 	"GET /api/fingerprints/admin/batches/:batch_id/review":               accessTokenSessionRule,
 	"POST /api/fingerprints/admin/batches/:batch_id/review":              accessTokenSessionRule,
+	// Filler corpora: the spot check returns item text, so only a root
+	// browser session may read or decide it.
+	"POST /api/fingerprints/admin/references/:id/filler-pool/plan": accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/references/:id/filler-pool":      accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/fillers":                          accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/fillers/:corpus_id/review":        accessTokenSessionRule,
+	"POST /api/fingerprints/admin/fillers/:corpus_id/review":       accessTokenSessionRule,
+	"POST /api/fingerprints/admin/fillers/:corpus_id/retire":       accessTokenScopeRule("ops:write"),
 	// System overview (ds §4.1).
 	"GET /api/fingerprints/admin/status": accessTokenScopeRule("ops:read"),
 

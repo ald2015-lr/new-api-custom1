@@ -81,17 +81,19 @@ const (
 )
 
 // The evaluation part of the golden log, after checkpoint 19: method v2
-// with evaluation criteria; checkpoint 20, the source checkpoint of a lab
-// bundle of this log (testdata/eval_bundle_same_origin.json); that bundle's
-// five eval entries, one per key in key order (honest, honest/kbf,
-// honest/l1, probe_aware, substitute_downgrade); the five of a bundle from
-// another log (testdata/eval_bundle_cross_origin.json); checkpoint 30.
+// with evaluation criteria; the annotation that registers the scenario
+// manifest on it; checkpoint 21, the source checkpoint of a lab bundle of
+// this log (testdata/eval_bundle_same_origin.json); that bundle's five eval
+// entries, one per key in key order (honest, honest/kbf, honest/l1,
+// probe_aware, substitute_downgrade); the five of a bundle from another log
+// (testdata/eval_bundle_cross_origin.json); checkpoint 31.
 const (
 	fxEvalMethod      = 19
-	fxEvalSource      = 20
-	fxSameOriginEval  = 20
-	fxCrossOriginEval = 25
-	fxEvalLatest      = 30
+	fxEvalManifest    = 20
+	fxEvalSource      = 21
+	fxSameOriginEval  = 21
+	fxCrossOriginEval = 26
+	fxEvalLatest      = 31
 )
 
 const (
@@ -978,6 +980,14 @@ func TestVerifyLogRejects(t *testing.T) {
 			appendAudits(t, h, fxE2EAudit, 1, func(body map[string]any) { body["result"], body["batches"] = "ABORTED", []any{} })
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
 		}, exitFailed, "audit entry 19 has the result ABORTED", nil},
+		{"negative fillers", func(t *testing.T, h *harness) []string {
+			appendAudits(t, h, fxE2EAudit, 1, func(body map[string]any) { body["fillers"], body["batches"] = -1, []any{} })
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}, exitFailed, "audit entry 19 states -1 fillers", nil},
+		{"fillers stated", func(t *testing.T, h *harness) []string {
+			appendAudits(t, h, fxE2EAudit, 1, func(body map[string]any) { body["fillers"], body["batches"] = 76, []any{} })
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}, exitVerified, "ok         entry rules: every entry is canonical", nil},
 		{"evaluation interval", appended(3, "baseline:1", func(body map[string]any) { body["ci_hi"] = body["ci_hi"].(float64) + 0.001 }),
 			exitFailed, "eval entry 19 states the interval", nil},
 		{"evaluation p-values out of order", appended(3, "baseline:1", func(body map[string]any) { body["p_values"] = []any{0.5, 0.2, 0.01} }),
@@ -1311,29 +1321,31 @@ func TestVerifyEvalFixture(t *testing.T) {
 	// The whole log, its evaluation entries' own rules included, verifies.
 	r := h.verifyLog("--vkey", fx.key(0), "--anchors", "none", "--full")
 	require.Equal(t, exitVerified, r.code, r.String())
-	r = h.run("verify-entry", "21", "--deep", "--base-url", testBaseURL, "--state", h.state)
+	r = h.run("verify-entry", "22", "--deep", "--base-url", testBaseURL, "--state", h.state)
 	require.Equal(t, exitVerified, r.code, r.String())
-	assert.Contains(t, r.stdout, "ok         entry 21 rules: the entry and every entry it cites check out")
+	assert.Contains(t, r.stdout, "ok         entry 22 rules: the entry and every entry it cites check out")
 
 	r = evalRun(h, fxSameOriginEval, same)
 	require.Equal(t, exitVerified, r.code, r.String())
 	requireContainsAll(t, r.stdout,
-		"ok         entry 20: a canonical eval entry with leaf hash "+fx.Entries[fxSameOriginEval].LeafHash+", included in the tree of size 30",
-		"ok         bundle file: "+sameSHA+", the bundle entry 20 names: fp-eval-bundle/v1 of model-a under method v2 (entry 19 of "+fx.Origin+
-			"), 5 runs that sent probes and 1 that sent none, 5 keys; its 3 source entries are in the signed tree of size 20",
-		"ok         source log: this log: the source checkpoint of size 20 is signed by a log key trusted at that size and the verified tree of size 30 extends it",
-		"ok         entry 20 against the bundle: logs key honest (result:REJECT): 0 detections in 3 runs, 1 aborted, as the bundle's recount",
+		"ok         entry 21: a canonical eval entry with leaf hash "+fx.Entries[fxSameOriginEval].LeafHash+", included in the tree of size 31",
+		"ok         bundle file: "+sameSHA+", the bundle entry 21 names: fp-eval-bundle/v2 of model-a under method v2 (entry 19 of "+fx.Origin+
+			"), 5 runs that sent probes and 1 that sent none, 5 keys; its 4 source entries are in the signed tree of size 21",
+		"ok         source log: this log: the source checkpoint of size 21 is signed by a log key trusted at that size and the verified tree of size 31 extends it",
+		"ok         entry 21 against the bundle: logs key honest (result:REJECT): 0 detections in 3 runs, 1 aborted, as the bundle's recount",
 		"entry: "+fx.Entries[fxSameOriginEval].CanonicalJSON)
 	assert.NotContains(t, r.stdout, "bundle entries")
 
-	r = evalRun(h, 22, same, "--all")
+	// Counting rule v2: honest/kbf counts the runs with a valid KBF layer,
+	// honest/l1 none (the lab runs carry no L1 layer).
+	r = evalRun(h, 23, same, "--all")
 	require.Equal(t, exitVerified, r.code, r.String())
 	requireContainsAll(t, r.stdout,
-		"ok         entry 22 against the bundle: logs key honest/l1 (flag:l1_mismatch|flag:l1_mixed_routing): 1 detections in 3 runs, 1 aborted",
-		"ok         entry 21 against the bundle: logs key honest/kbf (layer_p<=kbf:0.05): 1 detections in 3 runs, 1 aborted",
-		"ok         entry 23 against the bundle: logs key probe_aware (result:REJECT): 0 detections in 0 runs, 0 aborted",
-		"ok         entry 24 against the bundle: logs key substitute_downgrade (result:REJECT|hard:L0_mismatch): 1 detections in 1 runs, 0 aborted",
-		"ok         bundle entries: the 5 entries [20 21 22 23 24] listed for bundle:"+sameSHA+" log each of the bundle's 5 keys once")
+		"ok         entry 23 against the bundle: logs key honest/l1 (flag:l1_mismatch|flag:l1_mixed_routing): 0 detections in 0 runs, 1 aborted",
+		"ok         entry 22 against the bundle: logs key honest/kbf (layer_p<=kbf:0.05): 1 detections in 2 runs, 1 aborted",
+		"ok         entry 24 against the bundle: logs key probe_aware (result:REJECT): 0 detections in 0 runs, 0 aborted",
+		"ok         entry 25 against the bundle: logs key substitute_downgrade (result:REJECT|hard:L0_mismatch): 1 detections in 1 runs, 0 aborted",
+		"ok         bundle entries: the 5 entries [21 22 23 24 25] listed for bundle:"+sameSHA+" log each of the bundle's 5 keys once")
 
 	// A bundle of another log: its runs cite that log, the entries cite the
 	// equal method here; the trust in that log's key is reported.
@@ -1346,7 +1358,7 @@ func TestVerifyEvalFixture(t *testing.T) {
 	assert.Contains(t, rep.Lines, reportLine{Status: statusWarn, Check: "source log",
 		Detail: "source log lab.example.test/fingerprint-log, key " + labKey + ": trust is the importing operator's statement; verify that log with verify-log"})
 	assert.Contains(t, rep.Lines, reportLine{Status: statusOK, Check: "bundle entries",
-		Detail: "the 5 entries [25 26 27 28 29] listed for bundle:" + crossSHA + " log each of the bundle's 5 keys once"})
+		Detail: "the 5 entries [26 27 28 29 30] listed for bundle:" + crossSHA + " log each of the bundle's 5 keys once"})
 
 	// Entries that are not end-to-end evaluations, or not in the tree yet.
 	r = evalRun(h, 3, same)
@@ -1357,7 +1369,7 @@ func TestVerifyEvalFixture(t *testing.T) {
 	assert.Contains(t, r.stdout, "FAIL       entry 2: entry 2 is a baseline entry, not an eval entry")
 	r = evalRun(h, 35, same)
 	assert.Equal(t, exitIncomplete, r.code, r.String())
-	assert.Contains(t, r.stdout, "entry 35 is not covered by the latest checkpoint (size 30)")
+	assert.Contains(t, r.stdout, "entry 35 is not covered by the latest checkpoint (size 31)")
 
 	cases := []struct {
 		name  string
@@ -1372,7 +1384,7 @@ func TestVerifyEvalFixture(t *testing.T) {
 			path := filepath.Join(h.dir, "bundle.json")
 			require.NoError(t, os.WriteFile(path, changed, 0o600))
 			return fxSameOriginEval, path, nil
-		}, "FAIL       bundle file: entry 20 names the bundle " + sameSHA + "; the file's SHA-256 is "},
+		}, "FAIL       bundle file: entry 21 names the bundle " + sameSHA + "; the file's SHA-256 is "},
 		// The same bundle, indented: its entries name this file, which is
 		// not the bundle's one byte form.
 		{"not canonical JSON", func(t *testing.T, h *harness) (int64, string, []string) {
@@ -1388,24 +1400,73 @@ func TestVerifyEvalFixture(t *testing.T) {
 			path, _ := h.writeBundle(t, b, fxSameOriginEval)
 			h.fx.rebuild(t)
 			return fxSameOriginEval, path, nil
-		}, `FAIL       bundle file: the bundle does not decode as fp-eval-bundle/v1: json: unknown field "operator_note"`},
+		}, `FAIL       bundle file: the bundle does not decode as fp-eval-bundle/v2: json: unknown field "operator_note"`},
 		{"missing member", func(t *testing.T, h *harness) (int64, string, []string) {
 			b := bundleFixture(t, sameOriginBundle)
 			delete(b["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any), "seed")
 			path, _ := h.writeBundle(t, b, fxSameOriginEval)
 			h.fx.rebuild(t)
 			return fxSameOriginEval, path, nil
-		}, "FAIL       bundle file: the bundle is not in the fp-eval-bundle/v1 form"},
+		}, "FAIL       bundle file: the bundle is not in the fp-eval-bundle/v2 form"},
 		// The forger changes a summary, its entry and the hashes
 		// consistently: the recount of the runs still differs.
 		{"recount", func(t *testing.T, h *harness) (int64, string, []string) {
 			b := bundleFixture(t, sameOriginBundle)
-			setInterval(t, b["scenarios"].([]any)[1].(map[string]any), 0, 3)
+			setInterval(t, b["scenarios"].([]any)[1].(map[string]any), 0, 2)
 			path, _ := h.writeBundle(t, b, fxSameOriginEval)
-			h.fx.editEntry(t, 21, func(body map[string]any) { setInterval(t, body, 0, 3) })
+			h.fx.editEntry(t, 22, func(body map[string]any) { setInterval(t, body, 0, 2) })
 			h.fx.rebuild(t)
-			return 21, path, nil
-		}, "FAIL       bundle file: summaries: key honest/kbf states 0 detections in 3 runs; the runs give 1 in 3"},
+			return 22, path, nil
+		}, "FAIL       bundle file: summaries: key honest/kbf states 0 detections in 2 runs; the runs give 1 in 2"},
+		// The forger counts a run without a valid KBF layer under
+		// honest/kbf, consistently with its counts: counting rule v2 lists
+		// it as not applicable.
+		{"v2 not_applicable counting differs", func(t *testing.T, h *harness) (int64, string, []string) {
+			b := bundleFixture(t, sameOriginBundle)
+			kbf := b["scenarios"].([]any)[1].(map[string]any)
+			require.Equal(t, "honest/kbf", kbf["key"])
+			na := kbf["not_applicable_run_ids"].([]any)
+			require.Len(t, na, 1)
+			kbf["run_ids"] = append(kbf["run_ids"].([]any), na[0])
+			kbf["not_applicable_run_ids"] = []any{}
+			setInterval(t, kbf, 1, 3)
+			path, _ := h.writeBundle(t, b, fxSameOriginEval)
+			h.fx.editEntry(t, 22, func(body map[string]any) {
+				setInterval(t, body, 1, 3)
+				delete(body, "not_applicable")
+			})
+			h.fx.rebuild(t)
+			return 22, path, nil
+		}, "FAIL       bundle file: summaries: key honest/kbf states 1 detections in 3 runs; the runs give 1 in 2"},
+		{"fillers outside probe_aware", func(t *testing.T, h *harness) (int64, string, []string) {
+			b := bundleFixture(t, sameOriginBundle)
+			b["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)["fillers"] = 3
+			path, _ := h.writeBundle(t, b, fxSameOriginEval)
+			h.fx.rebuild(t)
+			return fxSameOriginEval, path, nil
+		}, `FAIL       bundle file: runs: run 5: the run of scenario "honest" sent 3 fillers; only probe_aware runs send fillers, and they always do`},
+		{"probe_aware without fillers", func(t *testing.T, h *harness) (int64, string, []string) {
+			b := bundleFixture(t, sameOriginBundle)
+			b["runs"].([]any)[0].(map[string]any)["scenario"] = "probe_aware"
+			path, _ := h.writeBundle(t, b, fxSameOriginEval)
+			h.fx.rebuild(t)
+			return fxSameOriginEval, path, nil
+		}, `FAIL       bundle file: runs: run 5: the run of scenario "probe_aware" sent 0 fillers; only probe_aware runs send fillers, and they always do`},
+		{"manifest hash mismatch", func(t *testing.T, h *harness) (int64, string, []string) {
+			b := bundleFixture(t, sameOriginBundle)
+			b["manifest"] = `{"planned_runs":56,"schema":"fp-eval-manifest/v1"}`
+			path, _ := h.writeBundle(t, b, fxSameOriginEval)
+			h.fx.rebuild(t)
+			return fxSameOriginEval, path, nil
+		}, "FAIL       bundle file: manifest: no embedded annotation of method entry 19 registers the manifest"},
+		{"manifest registered after a run started", func(t *testing.T, h *harness) (int64, string, []string) {
+			b := bundleFixture(t, sameOriginBundle)
+			a := b["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)
+			a["started_at"] = float64(h.fx.Entries[fxEvalManifest].CreatedAt - 1)
+			path, _ := h.writeBundle(t, b, fxSameOriginEval)
+			h.fx.rebuild(t)
+			return fxSameOriginEval, path, nil
+		}, "FAIL       bundle file: manifest: annotation 20 registers the manifest at " + utc(h.fx.Entries[fxEvalManifest].CreatedAt) + ", after run 5 started at"},
 		{"run started before the method was logged", func(t *testing.T, h *harness) (int64, string, []string) {
 			b := bundleFixture(t, sameOriginBundle)
 			b["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)["started_at"] = h.fx.Entries[fxEvalMethod].CreatedAt - 60
@@ -1435,7 +1496,7 @@ func TestVerifyEvalFixture(t *testing.T) {
 			path, _ := h.writeBundle(t, b, fxCrossOriginEval)
 			h.fx.rebuild(t)
 			return fxCrossOriginEval, path, nil
-		}, "FAIL       bundle file: source log: entry 1 is not in the tree of size 4: "},
+		}, "FAIL       bundle file: source log: entry 1 is not in the tree of size 5: "},
 		{"criterion the method does not state", func(t *testing.T, h *harness) (int64, string, []string) {
 			b := bundleFixture(t, sameOriginBundle)
 			b["scenarios"].([]any)[0].(map[string]any)["criterion"] = "result:INCONCLUSIVE"
@@ -1460,31 +1521,31 @@ func TestVerifyEvalFixture(t *testing.T) {
 			}
 			h.fx.rebuild(t)
 			return fxSameOriginEval, path, nil
-		}, "FAIL       source log: the bundle's key " + h.fx.key(0) + " is not a log key trusted at size 20"},
+		}, "FAIL       source log: the bundle's key " + h.fx.key(0) + " is not a log key trusted at size 21"},
 		{"source tree not extended by the log", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.n.override[fmt.Sprintf("/proof/consistency?new=%d&old=%d", fxEvalLatest, fxEvalSource)] = h.fx.consistencyProof(fxLatest, fxEvalLatest)
 			return fxSameOriginEval, same, nil
-		}, "FAIL       source log: the server proved 19 → 30 instead of 20 → 30"},
+		}, "FAIL       source log: the server proved 19 → 31 instead of 21 → 31"},
 		{"entry criterion the method does not state", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.fx.editEntry(t, fxSameOriginEval, func(body map[string]any) { body["criterion"] = "result:PASS" })
 			h.fx.rebuild(t)
 			return fxSameOriginEval, same, nil
-		}, `FAIL       entry 20 against the bundle: eval entry 20 has the criterion "result:PASS"; method v2 states "result:REJECT" for honest`},
+		}, `FAIL       entry 21 against the bundle: eval entry 21 has the criterion "result:PASS"; method v2 states "result:REJECT" for honest`},
 		{"entry counts", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.fx.editEntry(t, fxSameOriginEval, func(body map[string]any) { setInterval(t, body, 0, 2) })
 			h.fx.rebuild(t)
 			return fxSameOriginEval, same, nil
-		}, "FAIL       entry 20 against the bundle: entry 20 states 0 detections in 2 runs for honest; the bundle gives 0 in 3"},
+		}, "FAIL       entry 21 against the bundle: entry 21 states 0 detections in 2 runs for honest; the bundle gives 0 in 3"},
 		{"entry aborted runs", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.fx.editEntry(t, fxSameOriginEval, func(body map[string]any) { delete(body, "aborted") })
 			h.fx.rebuild(t)
 			return fxSameOriginEval, same, nil
-		}, "FAIL       entry 20 against the bundle: entry 20 states 0 aborted runs for honest; the bundle lists 1"},
+		}, "FAIL       entry 21 against the bundle: entry 21 states 0 aborted runs for honest; the bundle lists 1"},
 		{"entry bundle source", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.fx.editEntry(t, fxSameOriginEval, func(body map[string]any) { body["bundle"].(map[string]any)["source_checkpoint_size"] = 19 })
 			h.fx.rebuild(t)
 			return fxSameOriginEval, same, nil
-		}, "FAIL       entry 20 against the bundle: entry 20 states the bundle source "},
+		}, "FAIL       entry 21 against the bundle: entry 21 states the bundle source "},
 		{"entry baseline without the source baseline's data", func(t *testing.T, h *harness) (int64, string, []string) {
 			baseline := h.fx.appendEntry(t, 2, "baseline:9", func(body map[string]any) {
 				body["baseline_id"], body["data_sha256"] = 9, strings.Repeat("0", 64)
@@ -1494,14 +1555,14 @@ func TestVerifyEvalFixture(t *testing.T) {
 			})
 			h.n.view = h.fx.addCheckpoint(t)
 			return eval, same, nil
-		}, "FAIL       entry 31 against the bundle: entry 31 cites baseline entry 30, which does not hold the data of source baseline entry 2"},
+		}, "FAIL       entry 32 against the bundle: entry 32 cites baseline entry 31, which does not hold the data of source baseline entry 2"},
 		// This log's own bundle was evaluated against baseline entry 2 of
 		// this log: its entries cannot drop the reference.
 		{"entry of this log's bundle without a baseline", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.fx.editEntry(t, fxSameOriginEval, func(body map[string]any) { body["baseline_log_index"] = -1 })
 			h.fx.rebuild(t)
 			return fxSameOriginEval, same, nil
-		}, "FAIL       entry 20 against the bundle: entry 20 cites no baseline entry; this log's own bundle was evaluated against source baseline entry 2, which is in this log"},
+		}, "FAIL       entry 21 against the bundle: entry 21 cites no baseline entry; this log's own bundle was evaluated against source baseline entry 2, which is in this log"},
 		// An entry of the other log's bundle cites a method here with the
 		// same criteria but another definition.
 		{"entry method with another definition", func(t *testing.T, h *harness) (int64, string, []string) {
@@ -1519,14 +1580,14 @@ func TestVerifyEvalFixture(t *testing.T) {
 			})
 			h.n.view = h.fx.addCheckpoint(t)
 			return eval, cross, nil
-		}, "FAIL       entry 31 against the bundle: entry 31 cites method entry 30, whose definition is not the evaluated method v1's"},
+		}, "FAIL       entry 32 against the bundle: entry 32 cites method entry 31, whose definition is not the evaluated method v1's"},
 		{"key logged twice", func(t *testing.T, h *harness) (int64, string, []string) {
 			h.fx.appendEntry(t, fxSameOriginEval, evalBundleSubjectPrefix+sameSHA, func(map[string]any) {})
 			h.n.view = h.fx.addCheckpoint(t)
 			return fxSameOriginEval, same, []string{"--all"}
-		}, "FAIL       bundle entries: entries [20 30] all log key honest"},
+		}, "FAIL       bundle entries: entries [21 31] all log key honest"},
 		{"key not logged", func(t *testing.T, h *harness) (int64, string, []string) {
-			h.fx.Subjects[23] = evalBundleSubjectPrefix + strings.Repeat("0", 64)
+			h.fx.Subjects[24] = evalBundleSubjectPrefix + strings.Repeat("0", 64)
 			return fxSameOriginEval, same, []string{"--all"}
 		}, "FAIL       bundle entries: no entry logs key probe_aware"},
 	}
