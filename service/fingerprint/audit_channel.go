@@ -82,7 +82,8 @@ type ChannelDiagRequest struct {
 // with a pending or running channel run of the model, or one already
 // diagnosed for the same trigger run, is skipped; at most
 // channel_diag_max_channels channels are diagnosed per trigger run (those
-// an earlier request queued count), and 0 turns the diagnosis off. Each
+// an earlier request queued count, unless their run was cancelled before
+// it started), and 0 turns the diagnosis off. Each
 // run reuses the trigger run's KBF and FC batches and starts within 10
 // minutes. A daily request queues channel_diag_daily_per_model channels,
 // those diagnosed longest ago first, once per model and UTC day, and only
@@ -309,8 +310,9 @@ func channelTriggerBatches(tx *gorm.DB, req ChannelDiagRequest, daily bool) (*mo
 }
 
 // channelsToSkip are the channels with a pending or running channel run of
-// the model and those already diagnosed for the trigger reference ref;
-// diagnosed counts the latter.
+// the model and those already diagnosed for the trigger reference ref (a
+// run cancelled before it started, for example refused by the budget,
+// diagnosed nothing); diagnosed counts the latter.
 func channelsToSkip(tx *gorm.DB, modelKey, ref string) (skip map[int]bool, diagnosed int, err error) {
 	skip = map[int]bool{}
 	active, err := model.ListActiveFpRunsOfModelTx(tx, modelKey, []string{model.FpRunKindChannel})
@@ -332,9 +334,9 @@ func channelsToSkip(tx *gorm.DB, modelKey, ref string) (skip map[int]bool, diagn
 
 // oldestDiagnosedFirst orders the candidates for the daily round robin:
 // never diagnosed first, then by their last diagnosis, ties in candidate
-// order.
+// order. A run cancelled before it started is no diagnosis.
 func oldestDiagnosedFirst(tx *gorm.DB, modelKey string, candidates []ChannelCandidate) ([]ChannelCandidate, error) {
-	latest, err := model.ListLatestFpChannelRunsTx(tx, modelKey, false)
+	latest, err := model.ListLatestFpChannelRunsTx(tx, modelKey, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -786,7 +788,7 @@ func ListChannelDiagnoses(targetID int64) ([]ChannelDiagnosis, error) {
 	if err != nil {
 		return nil, err
 	}
-	runs, err := model.ListLatestFpChannelRunsTx(model.DB, target.ModelKey, true)
+	runs, err := model.ListLatestFpChannelRunsTx(model.DB, target.ModelKey, false, true)
 	if err != nil {
 		return nil, err
 	}

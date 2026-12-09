@@ -112,10 +112,10 @@ func (m *maintenance) fail(err error) {
 // the state of every audited model, the orphan sweep, the log replay of
 // finished runs without their entry, the post-audit replay of unmonitored
 // runs, the daily channel diagnosis (not on a lab instance), the notices
-// (bank_low, baseline_aging, lineup_review_pending,
-// budget_confirm_overdraft), the retention and the settlement of unsettled
-// runs. A failed item is counted and the step goes on; the error returned
-// joins the first failures.
+// (bank_low, baseline_aging, the baseline_stale reminder,
+// lineup_review_pending, budget_confirm_overdraft), the retention and the
+// settlement of unsettled runs. A failed item is counted and the step goes
+// on; the error returned joins the first failures.
 func RunMaintenance(ctx context.Context, now int64) (MaintenanceSummary, error) {
 	m := &maintenance{ctx: ctx, now: now, s: operation_setting.GetFingerprintSetting(), deps: CurrentDeps()}
 	refreshed := m.finalBH()
@@ -440,6 +440,22 @@ func (m *maintenance) notices() {
 				m.notify(NoticeBankLow, "bank:"+layer+":"+am.ModelKey,
 					map[string]any{"Model": am.ModelKey, "Layer": layer, "Eligible": level.Eligible, "Days": level.Days})
 			}
+		}
+	}
+	// baseline_stale: the reminder of every baseline a drift check made
+	// stale, at most weekly; it also sends a notice the drift finalize
+	// could not deliver.
+	stale, err := model.ListFpBaselinesInStatuses([]string{model.FpBaselineStatusStale})
+	if err != nil {
+		m.fail(err)
+	}
+	for _, b := range stale {
+		if m.ctx.Err() != nil {
+			return
+		}
+		if b.StaleReason == model.FpBaselineStaleReasonDriftReject {
+			m.notify(NoticeBaselineStale, baselineSubject(b.Id),
+				map[string]any{"Id": b.Id, "Model": b.ModelKey, "Source": b.SourceType, "Reason": b.StaleReason})
 		}
 	}
 	// lineup_review_pending: LINEUP drafts waiting for the spot check.

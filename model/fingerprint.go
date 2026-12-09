@@ -2124,12 +2124,18 @@ func GetLatestDecidedFpRunTx(tx *gorm.DB, modelKey, kind string) (*FpRun, error)
 	return &runs[0], nil
 }
 
+// fpChannelDiagnosisCondition selects the channel runs that diagnose their
+// channel: pending or running, or started. A run cancelled before it
+// started (refused at its start, or past its schedule) diagnosed nothing.
+const fpChannelDiagnosisCondition = "(status IN ? OR started_at > 0)"
+
 // ListFpChannelIDsByTriggerRefTx returns the channels of the model's channel
-// runs with trigger_ref triggerRef, whatever their status, read with tx.
+// runs with trigger_ref triggerRef that are pending or running or that
+// started, read with tx.
 func ListFpChannelIDsByTriggerRefTx(tx *gorm.DB, modelKey, triggerRef string) ([]int, error) {
 	ids := []int{}
 	err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ? AND trigger_ref = ?", FpRunKindChannel, modelKey, triggerRef).
-		Distinct().Pluck("channel_id", &ids).Error
+		Where(fpChannelDiagnosisCondition, fpRunActiveStatuses).Distinct().Pluck("channel_id", &ids).Error
 	return ids, err
 }
 
@@ -2144,12 +2150,16 @@ func CountFpRunsCreatedBetweenTx(tx *gorm.DB, kind, modelKey, triggerKind string
 }
 
 // ListLatestFpChannelRunsTx returns the newest channel run of each channel
-// of the model, ordered by channel id, read with tx. LayerResults is loaded
-// only with withResults.
-func ListLatestFpChannelRunsTx(tx *gorm.DB, modelKey string, withResults bool) ([]FpRun, error) {
+// of the model, ordered by channel id, read with tx; with diagnosingOnly,
+// the newest of those pending or running or started. LayerResults is
+// loaded only with withResults.
+func ListLatestFpChannelRunsTx(tx *gorm.DB, modelKey string, diagnosingOnly, withResults bool) ([]FpRun, error) {
 	ids := []int64{}
-	if err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ?", FpRunKindChannel, modelKey).
-		Group("channel_id").Pluck("MAX(id)", &ids).Error; err != nil {
+	latest := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ?", FpRunKindChannel, modelKey)
+	if diagnosingOnly {
+		latest = latest.Where(fpChannelDiagnosisCondition, fpRunActiveStatuses)
+	}
+	if err := latest.Group("channel_id").Pluck("MAX(id)", &ids).Error; err != nil {
 		return nil, err
 	}
 	runs := []FpRun{}
