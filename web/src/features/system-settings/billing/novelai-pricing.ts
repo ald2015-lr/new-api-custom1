@@ -75,7 +75,7 @@ export const NOVELAI_PRICE_ROWS: readonly NovelAIPriceRow[] = [
     field: 'v5_image',
     labelKey: 'V5 image, up to 23 steps',
     descriptionKey:
-      'One image within the free size on V5 Full or Curated, or on V5 Full Medium with more than 14 steps or with Precise Reference.',
+      'One image within the free size at up to 23 steps on V5 Full or Curated. V5 Full Medium uses this price at 15 to 23 steps, or with Precise Reference at up to 23 steps.',
     unitKey: 'per image',
     defaultCNY: 0.1,
   },
@@ -83,7 +83,7 @@ export const NOVELAI_PRICE_ROWS: readonly NovelAIPriceRow[] = [
     field: 'v5_long_image',
     labelKey: 'V5 image, 24 to 28 steps',
     descriptionKey:
-      'The same V5 image at 24 to 28 steps. Requests that set no steps use 28.',
+      'One image within the free size at 24 to 28 steps on V5 Full, Curated or Full Medium. Requests that set no steps use 28, except V5 Full Medium on the chat and OpenAI image APIs, which always runs at 14 steps.',
     unitKey: 'per image',
     defaultCNY: 0.12,
   },

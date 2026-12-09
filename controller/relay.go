@@ -306,6 +306,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		moderationKeyFailed = false
 		service.AppendUsedChannel(c, channel.Id)
+		// What the retry decision below uses: an adaptor that waits for the
+		// last attempt (NovelAI's free fallback) reads the same count.
+		relayInfo.RetryAttemptsLeft = retryParam.AttemptsLeft()
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
 			break
@@ -363,7 +366,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
-		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		decision := service.DecideRelayRetry(c, newAPIError, relayInfo.RetryAttemptsLeft)
 		if decision.Action != "retry" || retryParam.GetRetry() >= common.RetryTimes {
 			// The outcome is known; error logging must not give a keepalive
 			// the chance to turn an error status into 200.

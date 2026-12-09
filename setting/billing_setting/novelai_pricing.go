@@ -72,10 +72,14 @@ type NovelAIPricing struct {
 	// V5MediumImage is the free-shape V5 Full Medium image (at most 14
 	// steps, no Precise Reference).
 	V5MediumImage float64 `json:"v5_medium_image"`
-	// V5Image is the free-shape V5 Full or Curated image (or Medium above 14
-	// steps or with Precise Reference) at 23 steps or fewer.
+	// V5Image is the free-shape V5 Full or Curated image at 23 steps or
+	// fewer, and the V5 Full Medium image at 15 to 23 steps or with Precise
+	// Reference at 23 steps or fewer.
 	V5Image float64 `json:"v5_image"`
-	// V5LongImage is the same image at 24 to 28 steps.
+	// V5LongImage is the free-shape V5 Full, Curated or Full Medium image at
+	// 24 to 28 steps. A request that sets no steps is priced at 28, except V5
+	// Full Medium on the chat and OpenAI image routes, which always send it
+	// at 14.
 	V5LongImage float64 `json:"v5_long_image"`
 	// PreciseReference is one reference image for one generated image.
 	PreciseReference float64 `json:"precise_reference"`

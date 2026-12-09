@@ -456,12 +456,16 @@ func enhanceSource(ctx context.Context, data []byte, base image.Point, width, he
 
 // anlasRefusal is a 402 NovelAI answered on a key for want of Anlas: to an
 // enhance, which skips HD on the key (hdCannotPay), or to a base generation,
-// which sends the key's requests that cost as much within the free limits
+// which sends the key's requests that cost as much to the channel's other
+// keys, and on the relay's last attempt within the free limits
 // (baseCannotPay, free.go). It lasts until until, or until a balance read
 // shows at least needed Anlas (the price of the cheapest refused call).
 type anlasRefusal struct {
 	at, until time.Time
 	needed    int
+	// v5NotFree tells that NovelAI refused a V5 image the relay priced free:
+	// the key's V5 images cost Anlas while the mark lasts.
+	v5NotFree bool
 }
 
 // reason is the refusal as a fallback reason.
