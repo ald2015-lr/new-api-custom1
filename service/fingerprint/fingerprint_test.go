@@ -15314,15 +15314,18 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 	})
 
 	// bank_low counts the days the eligible batches last at the target's
-	// audit rate (1/N every N days), but no more than the days until the
-	// last of them reaches its age limit: at a low rate batches retire by
-	// age, so the notice warns then too. Two KBF batches with 20 uses left
+	// audit rate (1/N every N days; at N = 1 the target's own audits per
+	// day over the setting's 2), but no more than the days until the last
+	// of them reaches its age limit: at a low rate batches retire by age,
+	// so the notice warns then too. Two KBF batches with 20 uses left
 	// each, at most 30 days old.
 	t.Run("bank_low days", func(t *testing.T) {
 		const day = int64(86400)
 		now := int64(1_800_000_000)
 		def := CurrentMethodDefinition(nil)
-		s := operation_setting.GetFingerprintSetting()
+		settings := *operation_setting.GetFingerprintSetting()
+		settings.AuditsPerModelPerDay, settings.AuditIntervalDays = 2, 1
+		s := &settings
 		bank := BankSuite{MaxUses: 20, MaxDays: 30}
 		for _, c := range []struct {
 			name      string
@@ -15334,6 +15337,8 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 			{"every 7 days, activated 21 days ago", model.FpAuditTarget{AuditIntervalDays: 7}, 21, 9, false},
 			{"every 7 days, activated 25 days ago", model.FpAuditTarget{AuditIntervalDays: 7}, 25, 5, true},
 			{"two a day, activated 25 days ago (by uses 20)", model.FpAuditTarget{AuditsPerDay: 2}, 25, 5, true},
+			{"the setting's two a day, activated today", model.FpAuditTarget{}, 0, 20, false},
+			{"the target's eight a day, activated today", model.FpAuditTarget{AuditsPerDay: 8}, 0, 5, true},
 		} {
 			batches := []model.FpProbeBatch{
 				{BatchId: "kbf-1", Status: model.FpBatchStatusActive, ActivatedAt: now - c.activated*day},
