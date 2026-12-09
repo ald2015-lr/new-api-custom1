@@ -19,11 +19,135 @@ For commercial licensing, please contact support@quantumnous.com
 package probe
 
 import (
+	"fmt"
 	"math"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
+
+// LINEUP script sizes (dr §14.1): a session has 3 to 6 user messages of at
+// most LineupMaxUserRunes runes; the script prompt asks for half that.
+const (
+	LineupMinTurns     = 3
+	LineupMaxTurns     = 6
+	LineupMaxUserRunes = 600
+	lineupScriptRunes  = 300
+)
+
+// LineupTopic is a neutral task a LINEUP session is about: Kind is coding,
+// writing, translation or explanation, Lang the language of the session
+// ("en" or "zh") and Text the task as the script prompt names it.
+type LineupTopic struct {
+	Kind string `json:"kind"`
+	Lang string `json:"lang"`
+	Text string `json:"text"`
+}
+
+// LineupTopics are the topics of the LINEUP session pool (dr §14.2): four
+// kinds of everyday tasks, each in English and in Chinese. A pool run
+// assigns them to its sessions in a random order, cycling when it has more
+// sessions than topics.
+var LineupTopics = []LineupTopic{
+	{"coding", "en", "Write and then improve a small function that counts the words in a sentence"},
+	{"coding", "en", "Build a simple to-do list class step by step"},
+	{"coding", "en", "Turn a short repetitive loop into a clean, well-named helper function"},
+	{"coding", "en", "Write a function that checks whether a word reads the same backwards"},
+	{"coding", "zh", "编写并逐步改进一个统计文本中每个字母出现次数的小函数"},
+	{"coding", "zh", "逐步实现一个简单的温度单位换算程序"},
+	{"coding", "zh", "把一段重复的代码整理成命名清楚的辅助函数"},
+	{"coding", "zh", "写一个判断某一年是不是闰年的函数"},
+	{"writing", "en", "Draft a short note inviting neighbours to a weekend garden tidy-up"},
+	{"writing", "en", "Write a short product description for a reusable water bottle"},
+	{"writing", "en", "Plan and write a very short story about a lost umbrella"},
+	{"writing", "en", "Write a friendly welcome message for a new member of a book club"},
+	{"writing", "zh", "为社区读书会写一则简短的活动通知"},
+	{"writing", "zh", "写一段介绍家乡风景的短文"},
+	{"writing", "zh", "为一款保温杯写简短的商品介绍"},
+	{"writing", "zh", "构思并写一个关于一只迷路小猫回家的小故事"},
+	{"translation", "en", "Translate everyday phrases for ordering food from English into French"},
+	{"translation", "en", "Translate a short holiday itinerary from English into Spanish"},
+	{"translation", "en", "Translate simple sentences about the weather from English into German"},
+	{"translation", "en", "Translate a short thank-you note from English into Italian"},
+	{"translation", "zh", "把几句关于天气的简单句子从中文翻译成英文"},
+	{"translation", "zh", "把一段简短的旅行安排从中文翻译成英文"},
+	{"translation", "zh", "把在餐厅点餐的常用语从中文翻译成英文"},
+	{"translation", "zh", "把一封简短的感谢信从中文翻译成英文"},
+	{"explanation", "en", "Explain how rainbows form, then go into more detail step by step"},
+	{"explanation", "en", "Explain how the gears of a bicycle work"},
+	{"explanation", "en", "Explain why the sky looks blue during the day"},
+	{"explanation", "en", "Explain how bread dough rises before baking"},
+	{"explanation", "zh", "解释彩虹是怎样形成的，再逐步深入"},
+	{"explanation", "zh", "解释一年四季是怎样形成的"},
+	{"explanation", "zh", "解释植物如何利用阳光制造养分"},
+	{"explanation", "zh", "解释冰箱为什么能保持低温"},
+}
+
+// lineupLanguages name the languages of LineupTopics in the script prompt.
+var lineupLanguages = map[string]string{"en": "English", "zh": "Simplified Chinese"}
+
+// LineupScriptPrompt asks the reference model for the user side of one
+// LINEUP session (dr §14.2 step 1): n user messages (clamped to [3, 6]) of
+// a harmless conversation about topic, written in lang ("en" or "zh"; any
+// other value is English), one numbered line each, every message after the
+// first a follow-up that fits whatever the assistant answered. Parse the
+// reply with ParseLineupScript.
+func LineupScriptPrompt(topic string, n int, lang string) string {
+	n = min(max(n, LineupMinTurns), LineupMaxTurns)
+	language := lineupLanguages[lang]
+	if language == "" {
+		language = lineupLanguages["en"]
+	}
+	var b strings.Builder
+	b.WriteString("I am preparing realistic practice conversations between a user and an AI assistant. ")
+	fmt.Fprintf(&b, "Write only the user's side of one conversation about this task: %s.\n", strings.Join(strings.Fields(topic), " "))
+	b.WriteString("Rules:\n")
+	fmt.Fprintf(&b, "- Write exactly %d user messages, in order. The first message starts the task. Every later message is a natural follow-up that makes sense whatever the assistant answered before, for example asking to extend, shorten, adjust or explain a part of the previous answer.\n", n)
+	b.WriteString("- Every message asks for a short reply: a few sentences or a short code snippet.\n")
+	fmt.Fprintf(&b, "- Write every message in %s, on a single line of at most %d characters.\n", language, lineupScriptRunes)
+	b.WriteString("- Keep the conversation harmless and neutral: no personal data, politics, religion, violence, weapons, drugs, health, sex or other sensitive topics.\n")
+	fmt.Fprintf(&b, "Output exactly %d lines, each starting with its number and a period (\"1. \", \"2. \" and so on), with no quotes, no blank lines and no other text.", n)
+	return b.String()
+}
+
+// lineupScriptLine matches one numbered line of a script reply: "1. ",
+// "1) ", "1、" or "1: " before the message.
+var lineupScriptLine = regexp.MustCompile(`^(\d{1,2})\s*(?:[.)、:：]|\s)\s*(.+)$`)
+
+// ParseLineupScript extracts the n user messages of a LineupScriptPrompt
+// reply (n in [3, 6]): the numbered lines 1 to n, in order, each one a
+// single message that LineupTextAllowed accepts within LineupMaxUserRunes
+// and that holds no control character; lines without a number are
+// ignored. Any other reply, including one whose numbered lines are not
+// exactly 1 to n, gives false.
+func ParseLineupScript(text string, n int) ([]string, bool) {
+	if n < LineupMinTurns || n > LineupMaxTurns {
+		return nil, false
+	}
+	var messages []string
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "*"))
+		m := lineupScriptLine.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		number, err := strconv.Atoi(m[1])
+		if err != nil || number != len(messages)+1 {
+			return nil, false
+		}
+		message := strings.TrimSpace(strings.Trim(strings.TrimSpace(m[2]), "\"“”"))
+		if strings.ContainsFunc(message, unicode.IsControl) || !LineupTextAllowed(message, LineupMaxUserRunes) {
+			return nil, false
+		}
+		messages = append(messages, message)
+	}
+	if len(messages) != n {
+		return nil, false
+	}
+	return messages, true
+}
 
 // Rand is the random source of the LINEUP rank test; *math/rand/v2.Rand
 // satisfies it. Float64 must return values in [0, 1) and IntN values in

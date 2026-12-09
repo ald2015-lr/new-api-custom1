@@ -163,9 +163,9 @@ func validateFCQuestion(q probe.FCQuestion) error {
 // LINEUP session limits (dr §14.1): a session has 3 to 6 turns, a user
 // message at most 600 runes and an assistant message at most 2,400.
 const (
-	lineupMinTurns          = 3
-	lineupMaxTurns          = 6
-	lineupMaxUserRunes      = 600
+	lineupMinTurns          = probe.LineupMinTurns
+	lineupMaxTurns          = probe.LineupMaxTurns
+	lineupMaxUserRunes      = probe.LineupMaxUserRunes
 	lineupMaxAssistantRunes = 2400
 )
 

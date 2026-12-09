@@ -55,6 +55,7 @@ const (
 	limitFC outputLimit = iota + 1
 	limitKBF
 	limitGeneration
+	limitLineup
 )
 
 // profileLimit is the output token limit of kind in p.
@@ -64,6 +65,8 @@ func profileLimit(p ReferenceProfile, kind outputLimit) int {
 		return p.Limits.KBF
 	case limitGeneration:
 		return p.Limits.Generation
+	case limitLineup:
+		return p.Limits.Lineup
 	}
 	return p.Limits.FC
 }

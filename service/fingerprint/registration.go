@@ -182,6 +182,9 @@ type RegistrationProgress struct {
 	Completed        []string             `json:"completed"`
 	Requests         int                  `json:"requests"`
 	Steps            []RegistrationStep   `json:"steps"`
+	// Lineup holds the resolved options of a LINEUP pool generation (run
+	// kind lineup_pool); Options then carries its budget only.
+	Lineup *LineupPoolOptions `json:"lineup,omitempty"`
 }
 
 // RegistrationStep is one completed step of a run.
@@ -365,6 +368,8 @@ type registrationState struct {
 	// Activatable is set by the calibration when an honest simulated audit
 	// passed, with both the KBF and the FC layer valid.
 	Activatable bool `json:"activatable,omitempty"`
+	// Lineup is the working state of a LINEUP pool generation.
+	Lineup *lineupPoolState `json:"lineup,omitempty"`
 }
 
 // registrationRun is one running registration.
@@ -471,10 +476,16 @@ func NewRegistrationRun(ref *model.FpReference, plan RegistrationPlan) (*model.F
 // error, and the data committed so far is kept; running it again resumes.
 // A panic in a step fails the run the same way, with the money spent so
 // far recorded. A run that already succeeded is left alone.
+//
+// The fingerprint_register task runs every spending registration-type run
+// through here, so a run of kind lineup_pool goes to RunLineupPool.
 func RunRegistration(ctx context.Context, runID int64, progress func(done, total int)) (err error) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		return err
+	}
+	if run.Kind == model.FpRunKindLineupPool {
+		return RunLineupPool(ctx, runID, progress)
 	}
 	if run.Kind != model.FpRunKindBaseline {
 		return common.NewMessage("Fingerprint run {{id}} is not a baseline registration", map[string]any{"id": runID})

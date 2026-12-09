@@ -1570,31 +1570,38 @@ func ActivateFpBaseline(id int64, fields map[string]any) error {
 // baseline's transparency log entries and writes their indexes itself. A
 // hook error rolls the activation back.
 func ActivateFpBaselineTx(id int64, fields map[string]any, hook func(tx *gorm.DB, b *FpBaseline) error) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		return ActivateFpBaselineInTx(tx, id, fields, hook)
+	})
+}
+
+// ActivateFpBaselineInTx is ActivateFpBaselineTx inside the caller's
+// transaction tx, which then holds the baseline row locks (fp_baselines
+// comes before fp_probe_batches in the lock order).
+func ActivateFpBaselineInTx(tx *gorm.DB, id int64, fields map[string]any, hook func(tx *gorm.DB, b *FpBaseline) error) error {
 	updates, err := fpUpdateColumns(&FpBaseline{}, fields)
 	if err != nil {
 		return err
 	}
 	updates["status"] = FpBaselineStatusActive
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var baseline FpBaseline
-		if err := lockForUpdate(tx).Select("id", "model_key", "source_type").First(&baseline, "id = ?", id).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&FpBaseline{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-			return err
-		}
-		if err := supersedeFpBaselines(tx, baseline.ModelKey, baseline.SourceType, id); err != nil {
-			return err
-		}
-		if hook == nil {
-			return nil
-		}
-		var activated FpBaseline
-		if err := tx.First(&activated, "id = ?", id).Error; err != nil {
-			return err
-		}
-		return hook(tx, &activated)
-	})
+	var baseline FpBaseline
+	if err := lockForUpdate(tx).Select("id", "model_key", "source_type").First(&baseline, "id = ?", id).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&FpBaseline{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+		return err
+	}
+	if err := supersedeFpBaselines(tx, baseline.ModelKey, baseline.SourceType, id); err != nil {
+		return err
+	}
+	if hook == nil {
+		return nil
+	}
+	var activated FpBaseline
+	if err := tx.First(&activated, "id = ?", id).Error; err != nil {
+		return err
+	}
+	return hook(tx, &activated)
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,6 +1709,26 @@ func UpdateFpProbeBatchStatusTx(tx *gorm.DB, batchID, fromStatus, toStatus strin
 	}
 	updates["status"] = toStatus
 	result := tx.Model(&FpProbeBatch{}).Where("batch_id = ? AND status = ?", batchID, fromStatus).Updates(updates)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// ReviewFpDraftBatch records the human spot check of a draft batch that has
+// none yet: reviewed_at and reviewed_by (the root user's id). It reports
+// false, without an error, when the batch is missing, no longer a draft or
+// already reviewed, so a review is recorded once.
+func ReviewFpDraftBatch(tx *gorm.DB, batchID string, reviewedAt int64, reviewer int) (bool, error) {
+	if reviewedAt <= 0 {
+		return false, errors.New("fp_probe_batches: a review needs its time")
+	}
+	updates, err := fpUpdateColumns(&FpProbeBatch{}, map[string]any{"reviewed_at": reviewedAt, "reviewed_by": reviewer})
+	if err != nil {
+		return false, err
+	}
+	result := tx.Model(&FpProbeBatch{}).
+		Where("batch_id = ? AND status = ? AND reviewed_at = ?", batchID, FpBatchStatusDraft, 0).Updates(updates)
 	if result.Error != nil {
 		return false, result.Error
 	}
