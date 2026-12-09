@@ -246,11 +246,13 @@ func TestConvertAudioRequestForSpeech(t *testing.T) {
 			want:         mp3Voice("male-qn-jingying"),
 		},
 		{
-			name:         "metadata voice_id wins over the mapped voice",
+			// The voice is mapped before metadata merges, so a voice_id in
+			// metadata is sent as written even when it is a mapped name.
+			name:         "metadata voice_id wins over the mapped voice and is not mapped itself",
 			voice:        new("alloy"),
 			voiceMapping: map[string]string{"alloy": "female-shaonv"},
-			metadata:     `{"voice_setting":{"voice_id":"male-qn-badao"}}`,
-			want:         mp3Voice("male-qn-badao"),
+			metadata:     `{"voice_setting":{"voice_id":"alloy"}}`,
+			want:         mp3Voice("alloy"),
 		},
 	}
 
