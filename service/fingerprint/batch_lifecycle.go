@@ -49,7 +49,8 @@ const (
 	// committed meanwhile).
 	CommitReasonNotDraft = "not_draft"
 	// CommitReasonLayerPending: batches of the layer have no item type yet
-	// (the disguise phrase pool, pending operator decision 2).
+	// (the disguise phrase pool: probe disguise is decided not now,
+	// decision 2).
 	CommitReasonLayerPending = "layer_pending"
 	// CommitReasonNotListed: no active baseline of the model lists the
 	// KBF or FC batch.

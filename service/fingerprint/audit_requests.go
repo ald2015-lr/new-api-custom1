@@ -172,9 +172,9 @@ func LineupMessages(s LineupSession, turn int) ([]ProbeMessage, error) {
 	return append(messages, ProbeMessage{Role: RoleUser, Content: s.Turns[turn-1].User}), nil
 }
 
-// renderProbe is the one rendering seam of pending operator decision 2
-// (disguise): the messages and output limit of one probe item in the
-// suite's rendering. Today the rendering is bare_v2, the bare forms of dr
+// renderProbe is the one rendering seam of probe disguise (decision 2,
+// decided: not now): the messages and output limit of one probe item in the
+// suite's rendering. The rendering is bare_v2, the bare forms of dr
 // §7: an L1 string's text, a KBF item's prompt, an FC question's prompt, a
 // LINEUP turn's history. Item is a probe.L1String, KBFBankItem,
 // probe.FCQuestion or LineupPick with its LineupSession.

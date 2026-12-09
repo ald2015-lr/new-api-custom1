@@ -207,8 +207,8 @@ const (
 
 // Budget pools (FpBudgetDay.Pool) and the budget lines a run is charged to
 // (FpRun.BudgetLine and the keys of FpBudgetDay.LineTotals). The lines
-// effort_pin and long_context of the e2e pool are reserved for a later
-// version and not defined.
+// effort_pin and long_context of the e2e pool stay reserved and undefined:
+// the effort-pin and long-context checks are decided not now (decision 5).
 const (
 	FpBudgetPoolE2E          = "e2e"
 	FpBudgetPoolReference    = "reference"
