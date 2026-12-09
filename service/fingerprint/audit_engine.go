@@ -717,7 +717,9 @@ type StartOutcome struct {
 
 // AuditRunOptions are the options of a lab evaluation run (dr §26.2). They
 // are stored under "eval" in the pending run's progress JSON (StartEvalRuns
-// writes them) and read when the run starts; every other run starts with
+// writes them) and read when the run starts. A manual e2e audit may carry
+// its own send window as "window_seconds" in the pending run's progress
+// JSON (EnqueueManualAudit writes it, dr §18). Every other run starts with
 // the defaults: its target's group, the audit window, batch uses counted.
 type AuditRunOptions struct {
 	// Scenario is the evaluation tag; the run's trigger_ref is
@@ -736,20 +738,85 @@ type AuditRunOptions struct {
 }
 
 // auditRunOptions are the start options of run: an evaluation run's from
-// its progress JSON, the defaults for every other run.
+// its progress JSON; a manual e2e audit's the defaults with the window its
+// progress JSON names; the defaults for every other run.
 func auditRunOptions(run *model.FpRun) (AuditRunOptions, error) {
-	if run.TriggerKind != model.FpTriggerEval {
+	eval := run.TriggerKind == model.FpTriggerEval
+	manual := run.TriggerKind == model.FpTriggerManual && run.Kind == model.FpRunKindE2E
+	if !eval && !manual {
 		return AuditRunOptions{CountBatchUse: true}, nil
 	}
 	var progress struct {
-		Eval AuditRunOptions `json:"eval"`
+		Eval          AuditRunOptions `json:"eval"`
+		WindowSeconds int64           `json:"window_seconds"`
 	}
 	if run.Progress != "" {
 		if err := common.UnmarshalJsonStr(run.Progress, &progress); err != nil {
-			return AuditRunOptions{}, fmt.Errorf("fingerprint: decode the options of evaluation run %d: %w", run.Id, err)
+			return AuditRunOptions{}, fmt.Errorf("fingerprint: decode the options of audit run %d: %w", run.Id, err)
 		}
 	}
-	return progress.Eval, nil
+	if eval {
+		return progress.Eval, nil
+	}
+	return AuditRunOptions{CountBatchUse: true, WindowSeconds: progress.WindowSeconds}, nil
+}
+
+// ErrManualAuditOnLabInstance refuses a manual audit on a lab instance,
+// which starts evaluation runs only (dr §18).
+var ErrManualAuditOnLabInstance = common.NewMessage("Manual audits do not run on a lab instance")
+
+// A manual audit is due a minute after it is queued (dr §18); its own send
+// window, in minutes, has the bounds of audit_window_minutes.
+const (
+	manualAuditStartDelay       int64 = 60
+	manualAuditMinWindowMinutes       = 30
+	manualAuditMaxWindowMinutes       = 1440
+)
+
+// EnqueueManualAudit queues a manual end-to-end audit of the audit target
+// targetID (dr §18): a pending e2e run with trigger manual, due a minute
+// from now, which the e2e task starts through the same gates as a
+// scheduled run. windowMinutes is its send window, 30..1440, or 0 for
+// audit_window_minutes. It is refused on a lab instance; whether audits
+// are enabled is the caller's check.
+func EnqueueManualAudit(targetID int64, windowMinutes int) (int64, error) {
+	deps := CurrentDeps()
+	if deps.E2ELabOrigin != "" {
+		return 0, ErrManualAuditOnLabInstance
+	}
+	if windowMinutes != 0 && (windowMinutes < manualAuditMinWindowMinutes || windowMinutes > manualAuditMaxWindowMinutes) {
+		return 0, common.NewMessage("Field {{field}} must be between {{min}} and {{max}}", map[string]any{
+			"field": "window_minutes", "min": int64(manualAuditMinWindowMinutes), "max": int64(manualAuditMaxWindowMinutes)})
+	}
+	notFound := common.NewMessage(errAuditTargetNotFound, map[string]any{"id": targetID})
+	target, err := model.GetFpAuditTarget(targetID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, notFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	progress := ""
+	if windowMinutes > 0 {
+		text, err := common.Marshal(map[string]int64{"window_seconds": int64(windowMinutes) * 60})
+		if err != nil {
+			return 0, err
+		}
+		progress = string(text)
+	}
+	run := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: target.ModelKey, AuditTargetId: target.Id,
+		Status: model.FpRunStatusPending, ScheduledAt: deps.Now().Unix() + manualAuditStartDelay,
+		TriggerKind: model.FpTriggerManual, Progress: progress, LogIndex: model.FpLogIndexNone}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		return model.CreateFpRunTx(tx, run)
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, notFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	return run.Id, nil
 }
 
 // errStartRaced reports that the baseline changed between the start's

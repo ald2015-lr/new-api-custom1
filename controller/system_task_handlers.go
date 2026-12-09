@@ -2,6 +2,9 @@ package controller
 
 import (
 	"context"
+	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,9 +19,10 @@ import (
 // upstream model update, async task polling (Midjourney / Suno / video) and
 // task history cleanup jobs into the system task framework so a DB lease
 // dedups execution across multiple master instances and each run is recorded
-// as one task row. It also registers the manual (never scheduled) model
-// fingerprint baseline registration and gives the fingerprint package its
-// HTTP client. Call this before service.StartSystemTaskRunner.
+// as one task row. It also configures the model fingerprint package, registers
+// its manual and scheduled tasks, and starts this node's passive aggregator as
+// the relay usage observer; it runs on every node, slaves included, so every
+// node aggregates its own traffic. Call this before service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
@@ -26,10 +30,46 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
-	service.RegisterSystemTaskHandler(fingerprintRegisterHandler{})
-	// Reference sources are called only through the strict SSRF-protected
-	// client: https on port 443, public IPs, no environment proxy.
-	fingerprint.Configure(fingerprint.Deps{HTTPClient: service.NewStrictProtectedFetchHTTPClient()})
+	fingerprint.Configure(fingerprintDeps(os.Getenv("FINGERPRINT_E2E_LAB_ORIGIN")))
+	for _, h := range fingerprintSystemTaskHandlers() {
+		service.RegisterSystemTaskHandler(h)
+	}
+	passive := fingerprint.StartPassive(context.Background(), fingerprint.PassiveOptions{NodeID: common.NodeName, StartWorker: true})
+	fingerprintPassive.Store(passive)
+	service.RegisterRelayUsageObserver(passive)
+}
+
+// fingerprintDeps are the host capabilities of the fingerprint package, the
+// single Deps literal (dx §4.1). labOrigin is FINGERPRINT_E2E_LAB_ORIGIN: an
+// invalid value is ignored with an error line, and a valid one sends every
+// end-to-end audit to that lab origin, which the error log states once.
+func fingerprintDeps(labOrigin string) fingerprint.Deps {
+	labOrigin = strings.TrimSpace(labOrigin)
+	if labOrigin != "" {
+		if err := fingerprint.ValidateE2ELabOrigin(labOrigin); err != nil {
+			common.SysError(common.LogText("FINGERPRINT_E2E_LAB_ORIGIN is ignored: %v", err))
+			labOrigin = ""
+		} else {
+			common.SysError(common.LogText("FINGERPRINT_E2E_LAB_ORIGIN is set: end-to-end audits go to the lab origin %s and are lab evidence only; never set it in production", labOrigin))
+		}
+	}
+	return fingerprint.Deps{
+		// Reference sources are called only through the strict SSRF-protected
+		// client: https on port 443, public IPs, no environment proxy.
+		HTTPClient: service.NewStrictProtectedFetchHTTPClient(),
+		// An end-to-end run talks only to its own origin, with the address
+		// rules of its network policy.
+		NewE2EClient: func(t fingerprint.E2ETarget) (*http.Client, error) {
+			lab := t.Policy == fingerprint.OriginPolicyLab
+			return service.NewOriginLockedFetchHTTPClient(t.Origin, lab || t.Policy == fingerprint.OriginPolicyPrivateResolution, lab)
+		},
+		E2ELabOrigin:       labOrigin,
+		NewChannelExecutor: newChannelProbeExecutor,
+		AuditGroupCheck:    checkFingerprintAuditGroup,
+		ChannelCandidates:  fingerprintChannelCandidates,
+		NotifyRoot:         service.NotifyRootUsers,
+		// Fillers: nil until pending operator decision 1.
+	}
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

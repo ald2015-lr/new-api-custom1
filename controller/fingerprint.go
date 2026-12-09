@@ -32,12 +32,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/fingerprint"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -145,8 +149,9 @@ type fingerprintRegisterPayload struct {
 	Options     fingerprint.RegistrationOptions `json:"options"`
 }
 
-// fingerprintRegisterSummary is the result of a fingerprint_register task;
-// the details live in fp_runs and fp_baselines.
+// fingerprintRegisterSummary is the result of a fingerprint_register or
+// fingerprint_framing task (baseline_id 0 for a run that builds no
+// baseline); the details live in fp_runs and fp_baselines.
 type fingerprintRegisterSummary struct {
 	RunID      int64   `json:"run_id"`
 	BaselineID int64   `json:"baseline_id"`
@@ -788,16 +793,289 @@ func (fingerprintRegisterHandler) Run(ctx context.Context, task *model.SystemTas
 
 // runFingerprintRegistrationRecovered runs a registration outside gin's
 // recovery: a panic is logged and closes the run as failed instead of
-// leaving it running until the task lease expires.
+// leaving it running until the task lease expires. Only the panic value's
+// type is logged, with the stack: the value can carry probe or answer text.
 func runFingerprintRegistrationRecovered(ctx context.Context, runID int64, report func(processed, total int)) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			common.SysError(common.LogText("fingerprint registration run %d panicked: %v\n%s", runID, r, string(debug.Stack())))
+			common.SysError(common.LogText("fingerprint registration run %d panicked: %T\n%s", runID, r, string(debug.Stack())))
 			err = common.NewMessage("The registration stopped because of an internal error")
 			closeFingerprintRun(runID, model.FpRunStatusFailed, err.Error())
 		}
 	}()
 	return fingerprint.RunRegistration(ctx, runID, report)
+}
+
+// fingerprintPassive is this node's passive aggregator, which
+// RegisterScheduledSystemTasks starts; nil before that (and in tests).
+var fingerprintPassive atomic.Pointer[fingerprint.PassiveAggregator]
+
+// fingerprintSystemTaskHandlers are the handlers of every fingerprint
+// system task but none of phase 5's fingerprint_sentinel (dr §17): the
+// manual registration and framing tasks, and the scheduled runner, log and
+// passive tasks. Each body runs inside runFingerprintTask's recover guard.
+func fingerprintSystemTaskHandlers() []service.SystemTaskHandler {
+	hourly := func() time.Duration { return time.Hour }
+	auditTask := func(taskType string, run func(ctx context.Context, report func(done, total int)) (any, error)) fingerprintTask {
+		return fingerprintTask{
+			taskType: taskType,
+			enabled:  func() bool { return fingerprint.AuditTaskEnabled(taskType) },
+			interval: func() time.Duration { return fingerprint.AuditTaskInterval(taskType) },
+			run:      run,
+		}
+	}
+	// The log tasks run once the log exists, whether or not audits are
+	// enabled: a log keeps being checkpointed and anchored, and a promised
+	// batch reveal keeps its date (dt §6.3, §7.4, §8).
+	logTask := func(taskType string, run func(ctx context.Context) (any, error)) fingerprintTask {
+		return fingerprintTask{
+			taskType: taskType,
+			enabled: func() bool {
+				initialized, err := fingerprint.LogInitialized()
+				if err != nil {
+					common.SysError(common.LogText("fingerprint task schedule query %s failed: %v", taskType, err))
+				}
+				return initialized
+			},
+			interval: hourly,
+			run: func(ctx context.Context, _ func(done, total int)) (any, error) {
+				summary, err := run(ctx)
+				if errors.Is(err, fingerprint.ErrLogNotInitialized) {
+					return nil, nil
+				}
+				return summary, err
+			},
+		}
+	}
+	now := func() int64 { return fingerprint.CurrentDeps().Now().Unix() }
+	return []service.SystemTaskHandler{
+		fingerprintRegisterHandler{},
+		fingerprintFramingHandler{},
+		auditTask(model.SystemTaskTypeFingerprintE2E, func(ctx context.Context, report func(done, total int)) (any, error) {
+			return fingerprint.RunAuditTick(ctx, model.FpRunKindE2E, report)
+		}),
+		auditTask(model.SystemTaskTypeFingerprintConfirm, func(ctx context.Context, report func(done, total int)) (any, error) {
+			return fingerprint.RunAuditTick(ctx, model.FpRunKindConfirm, report)
+		}),
+		auditTask(model.SystemTaskTypeFingerprintChannelDiag, func(ctx context.Context, report func(done, total int)) (any, error) {
+			return fingerprint.RunAuditTick(ctx, model.FpRunKindChannel, report)
+		}),
+		auditTask(model.SystemTaskTypeFingerprintReference, func(ctx context.Context, report func(done, total int)) (any, error) {
+			return fingerprint.RunReferenceTask(ctx, report)
+		}),
+		auditTask(model.SystemTaskTypeFingerprintMaintenance, func(ctx context.Context, _ func(done, total int)) (any, error) {
+			return fingerprint.RunMaintenance(ctx, now())
+		}),
+		logTask(model.SystemTaskTypeFingerprintLogCheckpoint, func(ctx context.Context) (any, error) {
+			return fingerprint.SignCheckpoint(ctx)
+		}),
+		logTask(model.SystemTaskTypeFingerprintLogAnchor, func(ctx context.Context) (any, error) {
+			return fingerprint.RunAnchorTask(ctx)
+		}),
+		logTask(model.SystemTaskTypeFingerprintBatchLifecycle, func(ctx context.Context) (any, error) {
+			return fingerprint.RunBatchLifecycle(ctx, now())
+		}),
+		fingerprintTask{
+			taskType: model.SystemTaskTypeFingerprintPassive,
+			enabled:  func() bool { return operation_setting.GetFingerprintSetting().Enabled },
+			interval: hourly,
+			run: func(ctx context.Context, _ func(done, total int)) (any, error) {
+				return fingerprint.RunPassiveMaintenance(ctx, now())
+			},
+		},
+	}
+}
+
+// fingerprintTask is a scheduled fingerprint system task. The runner, log
+// and passive work keeps its state in the database, so a failed or
+// panicking run leaves its rows for the next run to resume.
+type fingerprintTask struct {
+	taskType string
+	enabled  func() bool
+	interval func() time.Duration
+	run      func(ctx context.Context, report func(done, total int)) (any, error)
+}
+
+func (t fingerprintTask) Type() string { return t.taskType }
+
+func (t fingerprintTask) Enabled() bool { return t.enabled() }
+
+func (t fingerprintTask) Interval() time.Duration { return t.interval() }
+
+func (fingerprintTask) NewPayload() any { return nil }
+
+func (t fingerprintTask) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	report := service.NewSystemTaskProgressReporter(task, runnerID)
+	summary, err := runFingerprintTask(t.taskType, func() (any, error) { return t.run(ctx, report) })
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, summary, err)
+}
+
+// errFingerprintTaskPanicked is the error of a fingerprint task whose body
+// panicked.
+var errFingerprintTaskPanicked = common.NewMessage("The fingerprint task stopped because of an internal error")
+
+// runFingerprintTask runs the body of a fingerprint system task outside
+// gin's recovery: a panic is logged with the type of its value and the
+// stack, never the value, which can carry probe or answer text (dr §17,
+// §19), and returned as errFingerprintTaskPanicked.
+func runFingerprintTask(taskType string, run func() (any, error)) (summary any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			common.SysError(common.LogText("fingerprint task %s panicked: %T\n%s", taskType, r, string(debug.Stack())))
+			summary, err = nil, errFingerprintTaskPanicked
+		}
+	}()
+	return run()
+}
+
+// fingerprintFramingPayload is the payload of a fingerprint_framing task:
+// the framing run the admin endpoint created for the reference after the
+// plan with plan_hash was confirmed (dp §11.1, §11.2).
+type fingerprintFramingPayload struct {
+	ReferenceID int64  `json:"reference_id"`
+	RunID       int64  `json:"run_id"`
+	PlanHash    string `json:"plan_hash"`
+}
+
+// fingerprintFramingHandler runs a confirmed token framing measurement
+// (fingerprint_framing). An administrator queues it; it is never scheduled.
+// The measurement fails and settles its own run on a panic after it
+// started it; a run another worker started, or that ended meanwhile, is
+// left alone.
+type fingerprintFramingHandler struct{}
+
+func (fingerprintFramingHandler) Type() string { return model.SystemTaskTypeFingerprintFraming }
+
+func (fingerprintFramingHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	payload := fingerprintFramingPayload{}
+	if err := task.DecodePayload(&payload); err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	if payload.RunID <= 0 {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil,
+			fmt.Errorf("fingerprint framing task %s has no run id", task.TaskID))
+		return
+	}
+	_, err := runFingerprintTask(task.Type, func() (any, error) {
+		return nil, fingerprint.RunFramingMeasurement(ctx, payload.RunID)
+	})
+	if errors.Is(err, fingerprint.ErrFramingClaimLost) {
+		err = nil
+	}
+	summary := fingerprintRegisterSummary{RunID: payload.RunID}
+	if run, getErr := model.GetFpRun(payload.RunID); getErr == nil {
+		summary.Status = run.Status
+		summary.CostUSD = run.CostEstimate
+		summary.TokensUsed = run.TokensUsed
+	}
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, summary, err)
+}
+
+// checkFingerprintAuditGroup is Deps.AuditGroupCheck (dx §2.3): the user
+// group of an audit account must exist and can neither be nor use the
+// reference group, and neither can the auto groups of an "auto" token.
+func checkFingerprintAuditGroup(userGroup, tokenGroup string) error {
+	if !ratio_setting.ContainsGroupRatio(userGroup) {
+		return common.NewMessage("Group {{group}} does not exist", map[string]any{"group": userGroup})
+	}
+	leak := common.NewMessage("Group {{group}} can use the reference group and cannot be audited", map[string]any{"group": userGroup})
+	if userGroup == fingerprint.ReferenceGroup {
+		return leak
+	}
+	if _, ok := service.GetUserUsableGroups(userGroup)[fingerprint.ReferenceGroup]; ok {
+		return leak
+	}
+	if tokenGroup == "auto" && slices.Contains(service.GetUserAutoGroup(userGroup), fingerprint.ReferenceGroup) {
+		return leak
+	}
+	return nil
+}
+
+// fingerprintChannelCandidates is Deps.ChannelCandidates (dr §12.1): the
+// enabled channels with an enabled ability for publicModel, or its routing
+// name, in a group that the user group group can use ("auto" standing for
+// its auto groups), one entry per ability. The reference group and any
+// channel that belongs to it are left out.
+func fingerprintChannelCandidates(group, publicModel string) ([]fingerprint.ChannelCandidate, error) {
+	var groups []string
+	for usable := range service.GetUserUsableGroups(group) {
+		if usable == "auto" {
+			groups = append(groups, service.GetUserAutoGroup(group)...)
+		} else {
+			groups = append(groups, usable)
+		}
+	}
+	groups = slices.DeleteFunc(groups, func(g string) bool { return g == fingerprint.ReferenceGroup })
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	names := []string{publicModel}
+	if routing := ratio_setting.RoutingMatchModelName(publicModel); routing != "" && routing != publicModel {
+		names = append(names, routing)
+	}
+	var abilities []model.Ability
+	if err := model.DB.Where(map[string]any{"group": groups, "model": names, "enabled": true}).Find(&abilities).Error; err != nil {
+		return nil, err
+	}
+	if len(abilities) == 0 {
+		return nil, nil
+	}
+	ids := make([]int, 0, len(abilities))
+	for _, a := range abilities {
+		ids = append(ids, a.ChannelId)
+	}
+	channels, err := model.GetChannelsByIds(ids)
+	if err != nil {
+		return nil, err
+	}
+	usable := make(map[int]int, len(channels))
+	for _, ch := range channels {
+		if ch.Status == common.ChannelStatusEnabled && !slices.Contains(ch.GetGroups(), fingerprint.ReferenceGroup) {
+			usable[ch.Id] = ch.Type
+		}
+	}
+	var candidates []fingerprint.ChannelCandidate
+	for _, a := range abilities {
+		channelType, ok := usable[a.ChannelId]
+		if !ok {
+			continue
+		}
+		candidate := fingerprint.ChannelCandidate{ID: a.ChannelId, Type: channelType, Weight: a.Weight}
+		if a.Priority != nil {
+			candidate.Priority = int(*a.Priority)
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates, nil
+}
+
+// initFingerprintLog creates the transparency log (fingerprint.InitLog,
+// dt §4.3) and then queues the checkpoint, anchor and batch lifecycle
+// tasks, so that a first checkpoint whose signing failed is retried and
+// the first anchor and batch commits do not wait for the next scheduler
+// pass. A task that cannot be queued is logged; its hourly schedule
+// still runs it.
+func initFingerprintLog(ctx context.Context) (fingerprint.LogInitResult, error) {
+	result, err := fingerprint.InitLog(ctx)
+	if err != nil {
+		return result, err
+	}
+	for _, taskType := range []string{model.SystemTaskTypeFingerprintLogCheckpoint, model.SystemTaskTypeFingerprintLogAnchor,
+		model.SystemTaskTypeFingerprintBatchLifecycle} {
+		if _, _, err := service.EnqueueSystemTask(taskType, nil); err != nil {
+			common.SysError(common.LogText("fingerprint log genesis: task %s could not be queued: %v", taskType, err))
+		}
+	}
+	return result, nil
 }
 
 // ---------------------------------------------------------------------------

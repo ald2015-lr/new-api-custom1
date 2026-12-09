@@ -1015,5 +1015,10 @@
   "fingerprint passive: %d channel diagnoses could not be enqueued": "指纹被动观察：%d 个渠道诊断未能加入队列",
   "fingerprint passive alarm %d: model %s channel %d detector %s action %s": "指纹被动告警 %d：模型 %s，渠道 %d，检测器 %s，处理 %s",
   "fingerprint passive alarm %d: the root notice failed: %v": "指纹被动告警 %d：发送给超级管理员的提醒失败：%v",
-  "fingerprint passive: column %s of fp_passive_stats row %d could not be read and was left out of the rollup": "指纹被动观察：fp_passive_stats 第 %[2]d 行的 %[1]s 列无法读取，未计入按日汇总"
+  "fingerprint passive: column %s of fp_passive_stats row %d could not be read and was left out of the rollup": "指纹被动观察：fp_passive_stats 第 %[2]d 行的 %[1]s 列无法读取，未计入按日汇总",
+  "fingerprint registration run %d panicked: %T\n%s": "指纹基准登记运行 %d 发生 panic：%T\n%s",
+  "fingerprint task %s panicked: %T\n%s": "指纹系统任务 %s 发生 panic：%T\n%s",
+  "FINGERPRINT_E2E_LAB_ORIGIN is ignored: %v": "FINGERPRINT_E2E_LAB_ORIGIN 设置无效，已忽略：%v",
+  "FINGERPRINT_E2E_LAB_ORIGIN is set: end-to-end audits go to the lab origin %s and are lab evidence only; never set it in production": "已设置 FINGERPRINT_E2E_LAB_ORIGIN：端到端审计改发到实验来源 %s，结果只作实验证据；生产环境不要设置",
+  "fingerprint log genesis: task %s could not be queued: %v": "指纹透明日志已创建，但任务 %s 未能加入队列：%v"
 }

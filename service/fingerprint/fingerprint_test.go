@@ -13237,6 +13237,56 @@ func TestAuditDayPlanning(t *testing.T) {
 		for _, r := range requests {
 			assert.True(t, r.DueAt >= now && r.DueAt < now+1200)
 		}
+
+		// A manual audit (dr §18) is due a minute after it is queued and
+		// keeps its own window, 30..1440 minutes; it is refused for an
+		// unknown target and on a lab instance.
+		outOfRange := map[string]any{"field": "window_minutes", "min": int64(30), "max": int64(1440)}
+		for _, c := range []struct {
+			target  int64
+			minutes int
+			lab     bool
+			key     string
+			params  map[string]any
+		}{
+			{f.target.Id, 29, false, "Field {{field}} must be between {{min}} and {{max}}", outOfRange},
+			{f.target.Id, 1441, false, "Field {{field}} must be between {{min}} and {{max}}", outOfRange},
+			{f.target.Id + 1000, 0, false, errAuditTargetNotFound, map[string]any{"id": f.target.Id + 1000}},
+			{f.target.Id, 60, true, "Manual audits do not run on a lab instance", nil},
+		} {
+			if c.lab {
+				Configure(lab)
+			}
+			_, err := EnqueueManualAudit(c.target, c.minutes)
+			Configure(deps)
+			var message *common.Message
+			require.ErrorAs(t, err, &message, c.key)
+			assert.Equal(t, [2]any{c.key, c.params}, [2]any{message.Key, message.Params})
+		}
+		defaultID, err := EnqueueManualAudit(f.target.Id, 0)
+		require.NoError(t, err)
+		assert.Empty(t, getRun(defaultID).Progress, "audit_window_minutes applies")
+		cancelled, err = model.CancelFpRun(defaultID, AuditStopCancelled)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		shortID, err := EnqueueManualAudit(f.target.Id, 30)
+		require.NoError(t, err)
+		short := getRun(shortID)
+		assert.Equal(t, [5]any{model.FpRunKindE2E, model.FpTriggerManual, model.FpRunStatusPending, now + 60, `{"window_seconds":1800}`},
+			[5]any{short.Kind, short.TriggerKind, short.Status, short.ScheduledAt, short.Progress})
+		refused(short, start(short, now+60+1801), AuditGateMissedSchedule)
+		manualID, err := EnqueueManualAudit(f.target.Id, 45)
+		require.NoError(t, err)
+		out = start(getRun(manualID), now+60)
+		require.True(t, out.Started, "%+v", out)
+		stored = getRun(manualID)
+		assert.Equal(t, now+60+2700, stored.WindowEnd)
+		requests, err = model.ListFpRunRequests(manualID)
+		require.NoError(t, err)
+		require.NotEmpty(t, requests)
+		for _, r := range requests {
+			assert.True(t, r.DueAt >= now+60 && r.DueAt < now+60+2700)
+		}
 	})
 }
 
