@@ -14524,8 +14524,8 @@ func TestDriftCheck(t *testing.T) {
 		assert.Equal(t, judge.ResultInconclusive, last.Result)
 		assert.Equal(t, 1, dt.sent(NoticeDriftFailed))
 		assert.Contains(t, noticeDetail(t, NoticeDriftFailed, baselineSubject(dt.baseline.Id)), `"Class":"`+last.DecisionReason+`"`)
-		bodies, _ := driftEntries(t, dt.baseline.Id)
-		assert.Empty(t, bodies, "a check that sent nothing is not logged")
+		logged, _ := driftEntries(t, dt.baseline.Id)
+		assert.Empty(t, logged, "a check that sent nothing is not logged")
 		baseline, err := model.GetFpBaseline(dt.baseline.Id)
 		require.NoError(t, err)
 		assert.Equal(t, [2]any{model.FpBaselineStatusActive, int64(0)}, [2]any{baseline.Status, baseline.VerifiedAt})
@@ -14535,5 +14535,27 @@ func TestDriftCheck(t *testing.T) {
 		nextDue, _, err := driftSchedule(model.DB, baseline, 7*secondsPerDay)
 		require.NoError(t, err)
 		assert.Equal(t, max(due, last.FinishedAt+driftRetrySeconds), nextDue)
+
+		// A check stopped with a count in flight: the lost count is charged
+		// nothing, and the check is logged INCONCLUSIVE without p_drift.
+		dt.ref.fail = false
+		third, _, err := EnqueueDriftCheck(dt.baseline.Id)
+		require.NoError(t, err)
+		out, err := StartDriftRun(ctx, third, dt.log.now.Load())
+		require.NoError(t, err)
+		require.True(t, out.Started)
+		lost := dt.claimPlanned(t, third, LayerL1)
+		require.NoError(t, FinalizeAuditRunStopped(ctx, third, AuditStopInterrupted))
+		stopped := dt.run(t, third)
+		for _, r := range requireSettled(t, stopped) {
+			if r.Id == lost.Id {
+				assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, int64(0), 0.0}, [3]any{r.Status, r.InputTokens + r.OutputTokens, r.CostUsd})
+			}
+		}
+		assert.Equal(t, [4]any{model.FpRunStatusFailed, judge.ResultInconclusive, 1, AuditStopInterrupted},
+			[4]any{stopped.Status, stopped.Result, stopped.ProbesSent, stopped.DecisionReason})
+		bodies, indexes := driftEntries(t, dt.baseline.Id)
+		require.Len(t, bodies, 1)
+		assert.Equal(t, [3]any{DriftDecisionInconclusive, (*float64)(nil), stopped.LogIndex}, [3]any{bodies[0].Decision, bodies[0].PDrift, indexes[0]})
 	})
 }

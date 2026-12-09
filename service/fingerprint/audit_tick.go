@@ -973,7 +973,7 @@ func (rc *auditRunCtx) lostCharge(row model.FpRunRequest) (charge RequestCharge,
 	switch {
 	case row.Layer == LayerL0 && (row.ProbeId == l0ProbeCountWith || row.ProbeId == l0ProbeCountWithout):
 		return RequestCharge{PriceBasis: rc.price.Basis}, side, false
-	case rc.l1Counter(row) != nil:
+	case rc.l1Counted(row):
 		return RequestCharge{PriceBasis: rc.price.Basis}, side, probeRow
 	}
 	var req ProbeRequest
@@ -1506,11 +1506,18 @@ func (rc *auditRunCtx) noteOutcome(out SlotOutcome, status int) {
 // on (dr §13.1): the reference's, when the baseline's L1 vector was counted
 // there. Otherwise nil, and the row's count is read from an answer's usage.
 func (rc *auditRunCtx) l1Counter(row model.FpRunRequest) TokenCounter {
-	if row.Layer != LayerL1 || rc.run.Kind != model.FpRunKindDrift || rc.data.L1 == nil || rc.data.L1.Method != l1MethodCount {
+	if !rc.l1Counted(row) {
 		return nil
 	}
 	counter, _ := rc.exec.(TokenCounter)
 	return counter
+}
+
+// l1Counted reports whether row is a drift run's L1 recount on the free
+// counting endpoint; it needs no executor, so a finalize can charge a lost
+// count nothing.
+func (rc *auditRunCtx) l1Counted(row model.FpRunRequest) bool {
+	return row.Layer == LayerL1 && rc.run.Kind == model.FpRunKindDrift && rc.data.L1 != nil && rc.data.L1.Method == l1MethodCount
 }
 
 // dispatchSimple sends one L1, KBF or FC slot (dr §7.1-§7.3), classifies
