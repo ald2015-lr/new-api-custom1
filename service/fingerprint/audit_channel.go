@@ -383,7 +383,7 @@ func StartChannelRun(ctx context.Context, runID, now int64) (StartOutcome, error
 	}
 	prep, err := prepareStart(run.ModelKey)
 	if err != nil {
-		return StartOutcome{}, err
+		return startFailure(run, err)
 	}
 	ahead, err := scheduledAuditsAhead(now)
 	if err != nil {
@@ -422,7 +422,7 @@ func StartChannelRun(ctx context.Context, runID, now int64) (StartOutcome, error
 		return cancelAtStart(run, refusal)
 	}
 	if err != nil {
-		return StartOutcome{}, err
+		return startFailure(run, err)
 	}
 	if out.Lost {
 		return out, nil

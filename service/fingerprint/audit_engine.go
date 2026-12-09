@@ -218,7 +218,7 @@ func selectAuditBaseline(db *gorm.DB, modelKey string) (*model.FpBaseline, Basel
 	}
 	var data BaselineData
 	if err := common.UnmarshalJsonStr(string(picked.Data), &data); err != nil {
-		return nil, BaselineData{}, fmt.Errorf("fingerprint: decode baseline %d: %w", picked.Id, err)
+		return nil, BaselineData{}, &storedDataError{fmt.Errorf("fingerprint: decode baseline %d: %w", picked.Id, err)}
 	}
 	return picked, data, nil
 }
@@ -886,7 +886,7 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	}
 	prep, err := prepareAuditStart(run.ModelKey, now)
 	if err != nil {
-		return StartOutcome{}, err
+		return startFailure(run, err)
 	}
 
 	if hold := decodeAuditProgress(run).Recheck; run.Kind == model.FpRunKindConfirm && hold != nil && hold.Outcome == "" {
@@ -946,7 +946,7 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 		return cancelAtStart(run, refusal)
 	}
 	if err != nil {
-		return StartOutcome{}, err
+		return startFailure(run, err)
 	}
 	if out.Lost || out.Deferred || out.Cancelled {
 		return out, nil
@@ -964,6 +964,19 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 		}
 	}
 	return out, nil
+}
+
+// startFailure answers a start that failed with err: bad stored JSON (the
+// audit baseline's data) cancels the run internal_error, like a running
+// run's (dr §20), instead of failing every tick until its window passes;
+// any other error is returned for the next tick to retry.
+func startFailure(run *model.FpRun, err error) (StartOutcome, error) {
+	var stored *storedDataError
+	if !errors.As(err, &stored) {
+		return StartOutcome{}, err
+	}
+	common.SysError(common.LogText("fingerprint audit run %d (%s) model %s: its stored data cannot be read", run.Id, run.Kind, run.ModelKey))
+	return cancelAtStart(run, &startRefusal{reason: AuditStopInternalError})
 }
 
 // cancelAtStart cancels a refused run and sends the refusal's notices.

@@ -15153,6 +15153,32 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		assert.Equal(t, model.FpRunStatusFailed, rt.run(t, run.Id).Status)
 	})
 
+	t.Run("unreadable baseline at start", func(t *testing.T) {
+		// dr §20: a pending e2e or channel run whose audit baseline cannot
+		// be read is cancelled internal_error at its start, sending
+		// nothing, instead of failing every tick until its window passes.
+		rt := newAuditRunTest(t)
+		now := rt.log.now.Load()
+		e2e := rt.newRun(t, model.FpRunKindE2E, now)
+		channel := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: "model-a", ChannelId: 3,
+			Status: model.FpRunStatusPending, ScheduledAt: now, LogIndex: model.FpLogIndexNone}
+		require.NoError(t, model.CreateFpRun(channel))
+		require.NoError(t, model.UpdateFpBaseline(rt.baseline.Id, map[string]any{"data": "{"}))
+		serverLog := captureServerLog(t)
+		for _, c := range []struct {
+			run   *model.FpRun
+			start func(context.Context, int64, int64) (StartOutcome, error)
+		}{{e2e, StartAuditRun}, {channel, StartChannelRun}} {
+			out, err := c.start(rt.ctx, c.run.Id, now)
+			require.NoError(t, err, c.run.Kind)
+			assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditStopInternalError}, out, c.run.Kind)
+			run := rt.run(t, c.run.Id)
+			assert.Equal(t, [3]any{model.FpRunStatusCancelled, AuditStopInternalError, 0}, [3]any{run.Status, run.DecisionReason, run.ProbesSent}, c.run.Kind)
+			assert.Contains(t, serverLog.String(), fmt.Sprintf("fingerprint audit run %d (%s) model model-a: its stored data cannot be read", c.run.Id, c.run.Kind))
+		}
+		assert.Zero(t, rt.site.calls.Load())
+	})
+
 	t.Run("lab run", func(t *testing.T) {
 		rt := newAuditRunTest(t)
 		var piped []int64
