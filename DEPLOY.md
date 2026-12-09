@@ -184,7 +184,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `controller/task_plugin.go`（`GetTaskPluginOptions` 和 `relayRouteOptions` 里的 `models`），测试 `controller/task_plugin_test.go`（`TestGetTaskPluginOptionsReportChannelCapabilities`）；前端 `web/src/features/channels/api.ts`（`TaskPluginOption.models` 可缺失或为 null）、`features/channels/components/channel-plugin-extensions.tsx`、`components/dialogs/configure-models-dialog.tsx`、`components/drawers/{channel-provider-picker,channel-mutate-drawer}.tsx`，测试 `components/__tests__/{provider-selection,channel-configuration,plugin-channel-routes}.test.tsx` | provider 插件可以不写 `meta.models`：`/api/task_plugin_options` 对插件和不限模型的路由都返回 `"models": []`（上游返回 null），前端读插件选项的地方都按空列表处理。上游 rc.52 及以前，只要装了一个这样的插件，点「创建渠道」或任何渠道（包括普通的 OpenAI 渠道）的「更换提供商」，提供商列表都会读它的 `models.length` 报 TypeError，整个控制台变成「糟糕！出错了」，所有管理员都建不了渠道（编辑抽屉本身能打开，创建渠道的抽屉一打开就是提供商列表）。上游改这几处时保留接口里的空数组和前端的 `?? []`；上游自己修好后以上游为准 |
 | `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时（`relay/relay_task.go` 的 `ResolveOriginTask` 给 remix 锁定原任务的渠道时只换 KEY 和地址），`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
 | `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`）及 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`common/log_text.zh-CN.json`（免费规格重发的 4 行日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文）、`i18n/i18n_test.go`、`router/relay_router_test.go`、`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除免费规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 不足时按 Opus 免费规格出图」（见第二十三节；其余在定制版自己的 `relay/channel/novelai/free.go`、`adaptor.go`、`slots.go`、`enhance.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉或使用日志内容渲染时保留这一项 |
-| 新文件 `model/fingerprint.go`（16 张 `fp_*` 表及其读写函数）、`setting/operation_setting/fingerprint_setting.go`（`fingerprint_setting.*` 设置项与取值范围校验）、`service/fingerprint/`（直连执行器、密钥封装、规范化 JSON、默克尔树、参数档、题库批次、方法版本、基准登记与校准）及其子包 `service/fingerprint/{stats,probe,judge}`、`controller/fingerprint.go`（管理接口和 `fingerprint_register` 系统任务），测试 `service/fingerprint/fingerprint_test.go`；以及 `model/main.go`（`AutoMigrate` 加 16 张 `fp_*` 表）、`model/option.go`（`validateOptionValue` 里 `fingerprint_setting.` 前缀的一个 `if`）、`model/system_task.go`（`SystemTaskTypeFingerprintRegister`）、`service/protected_fetch_client.go`（`NewStrictProtectedFetchHTTPClient`，`ssrfProtectedRoundTripper` 加 `validateURL`、`strict` 两个字段）及其测试 `service/protected_fetch_client_test.go`、`controller/system_task_handlers.go`（`RegisterScheduledSystemTasks` 注册 `fingerprintRegisterHandler` 并调用 `fingerprint.Configure`）、`router/api-router.go`（`/api/fingerprints/admin` 路由组）、`middleware/access_token_routes.go`（这组路由的 `ops:read` / `ops:write` 规则）、`deploy/docker-compose.yml` 和 `deploy/.env.example`（透传 `FINGERPRINT_DATA_KEY`）、`go.mod`（新增直接依赖 `golang.org/x/mod v0.35.0`，供 `service/fingerprint/merkle.go` 的 tlog 使用；它原本只作为传递依赖出现在 `go.sum` 里，`go.sum` 不变）、`web/src/i18n/static-keys.ts` 和 7 个语言包（76 条后端消息） | 模型真伪审计第 1 阶段：统计库、探针与题库、判定引擎、方法版本记录，以及管理员手动发起的基准登记。root 接口 `/api/fingerprints/admin/*` 管理参考源（直连 Key 或借用同类型渠道）、先出预估再按预估哈希确认、以系统任务 `fingerprint_register` 在主节点执行（同一时间只跑一个，失败或中断后可续跑），并查看运行、基准、题库批次元数据、评测结果和方法版本。**数据密钥**：参考源 Key、未揭示的题库和登记的工作状态用 `FINGERPRINT_DATA_KEY`（`openssl rand -hex 32` 生成；没设时由环境变量里的 `CRYPTO_SECRET` 派生，两者都没有时不能保存参考源 Key，也不能发起登记）加密保存，任何接口都不返回。保存第一个参考源之前定下来，之后不能再改：改动它、改动用来派生的 `CRYPTO_SECRET`、或原来靠 `CRYPTO_SECRET` 派生后来再设置 `FINGERPRINT_DATA_KEY`，都会让已保存的 Key、题库和未完成的登记无法解密。只执行 `docker compose pull` 更新的服务器上，compose 文件要手动加上 `- FINGERPRINT_DATA_KEY=${FINGERPRINT_DATA_KEY:-}` 这一行，否则 `.env` 里的值传不进容器（和第二十二节 `SESSION_SECRET` 那一行一样）。**方法**（写进方法版本；改了设置要在「方法版本」里激活新版本才生效，已有版本不变）：FC 题的类别和检验列由另外 `fc_derivation_samples`（默认 100）次目标回答决定，这些回答不计入参考计数；每题按固定的列布局（最常见答案、常见答案、其余已知答案、其他）折叠成 2×K 表做置换检验（4999 次，随机流的推导写在方法记录里，可复算）；参考和审计的回答全落在同一列的题记为 `single_column`（p 值为 1），计入最少题数但不参与合并；其余各题的 p 值分别用 Fisher 方法和截断的 Cauchy 方法（输入截在 0.99）合并，取两者中较小的乘以 2（Bonferroni 校正，最大为 1）作为 FC 层的 p 值：Fisher 方法抓分散在很多题上的小差异，Cauchy 方法抓少数几题上的大差异（每个回答都是单独的新请求，各题相互独立）；合并各层 p 值的 Cauchy 方法同样把输入截在 0.99；替换比例按逐答案的不一致率估计，区间按题目分块自助法，并假设审计请求不会粘在同一个后端上（校准另报 `mix_sticky` 场景，看这一假设不成立时区间覆盖率掉多少）。校准的每次模拟审计从登记存下的 FC 答案里不放回地抽每题 10 个回答（和真实审计一样都是新回答），只有某题存下的有效答案不足 10 个时才放回抽，报告里按场景记下这样的题数。`kbf_batch_size` 至少 30、`fc_questions_per_batch` 至少 8（判定需要的最少有效答案和题数），更小的方法版本不能激活。**登记**：预估比以前多一步 `fc_derivation`（每批 16 题约多 1,600 次目标请求）。每个请求发出前，先把可能花费的上限写进运行记录的 `cost_estimate`（运行中看到的是这个上限，结束或失败后是实际花费），所以进程被杀后续跑也不会超出确认的预算；参考源填写的单价是计费下限，OpenRouter 自带 Key（BYOK）的请求另加上游实际费用，已发出但没收到回答（断线、超时、取消）的请求按最坏情况计费。同一模型再次登记时跳过它以前所有 KBF 题库（含已揭示的）里的题；诚实模拟审计一次也通不过（例如 KBF 和 FC 两层没有同时有效）的登记只生成 `partial` 基准，不顶替正在用的基准。参考源被待运行或运行中的登记用作目标或判别源时不能删除；修改这样的参考源会让那次登记续跑时提示「预估已变化」。参考源只通过强制 SSRF 防护客户端访问（只允许 https、443 端口、公网 IP，不走环境变量代理）。上游改 `RegisterScheduledSystemTasks`、`validateOptionValue` 或受保护抓取客户端时保留这些钩子；`AutoMigrate` 里的 `fp_*` 表不能去掉 |
+| 新文件 `model/fingerprint.go`（23 张 `fp_*` 表及其读写函数）、`setting/operation_setting/fingerprint_setting.go`（`fingerprint_setting.*` 设置项与取值范围校验）、`service/fingerprint/`（直连执行器、密钥封装、规范化 JSON、默克尔树、参数档、题库批次、方法版本、基准登记与校准）及其子包 `service/fingerprint/{stats,probe,judge}`、`controller/fingerprint.go`（管理接口和 `fingerprint_register` 系统任务），测试 `service/fingerprint/fingerprint_test.go`；以及 `model/main.go`（`AutoMigrate` 加 24 张 `fp_*` 表）、`model/option.go`（`validateOptionValue` 里 `fingerprint_setting.` 前缀的一个 `if`）、`model/system_task.go`（`SystemTaskTypeFingerprintRegister`）、`service/protected_fetch_client.go`（`NewStrictProtectedFetchHTTPClient`，`ssrfProtectedRoundTripper` 加 `validateURL`、`strict` 两个字段）及其测试 `service/protected_fetch_client_test.go`、`controller/system_task_handlers.go`（`RegisterScheduledSystemTasks` 注册 `fingerprintRegisterHandler` 并调用 `fingerprint.Configure`）、`router/api-router.go`（`/api/fingerprints/admin` 路由组）、`middleware/access_token_routes.go`（这组路由的 `ops:read` / `ops:write` 规则）、`deploy/docker-compose.yml` 和 `deploy/.env.example`（透传 `FINGERPRINT_DATA_KEY`）、`go.mod`（新增直接依赖 `golang.org/x/mod v0.35.0`，供 `service/fingerprint/merkle.go` 的 tlog 使用；它原本只作为传递依赖出现在 `go.sum` 里，`go.sum` 不变）、`web/src/i18n/static-keys.ts` 和 7 个语言包（76 条后端消息）；**第 2 阶段**新增：新文件 `model/fingerprint_log.go`（`fp_log_state` 表，透明日志条目、哈希、检查点和锚定的读写）、`service/fingerprint/` 下的 `wire.go`、`executor_e2e.go`、`client_profiles.go`、`audit_account.go`（端到端执行器与审计账号）、`audit_*.go`（运行器：日计划、启动、调度、定稿、状态机、复核队列、预算、渠道诊断、漂移、维护）、`notices.go`（root 通知：只发给 root，每种通知一个通知类型 `fingerprint_<种类>`，按「种类+对象」在 `fp_admin_notices` 去重，发送成功后才记已发）、`tlog.go` 与 `log_*.go`（透明日志、条目、创世、密钥与 `fingerprint keygen`、检查点、读取）、`anchor_*.go`（Rekor、OpenTimestamps、比特币区块头、锚定任务）、`batch_lifecycle.go`（题库批次的承诺、启用、退役、揭示）、`eval_bundle.go` 与 `eval_harness.go`（评估证据包导出与导入）、`passive.go` 与 `passive_*.go`（被动统计、分帧、检测器与告警）、`overview.go`（管理概览），以及 `service/relay_usage_observer.go`、`relay/common/usage_observation.go`、`controller/fingerprint_log.go`、`controller/fingerprint_channel_probe.go`、`middleware/fingerprint_log.go`、`cmd/fpverify/`（含 `testdata/` 和本阶段唯一的新测试文件 `cmd/fpverify/fpverify_test.go`）；定制文件 `model/fingerprint.go`（7 张新表和已有表的 68 个新列、6 个新索引，只增不改）、`setting/operation_setting/fingerprint_setting.go`（29 个新设置、13 个保留名）、`service/fingerprint/` 里第 1 阶段的文件（`deps.go`、`method.go`、`registration*.go` 等：方法记录加审计与被动统计参数，空答案记为无效，登记不再自动激活方法版本）、`controller/fingerprint.go`（审计目标、运行、事件、预算、审计账号、被动统计等管理接口和第 2 阶段的系统任务处理函数）；上游文件 `model/system_task.go`（再加 10 个任务类型常量）、`main.go`（`fingerprint keygen` 子命令分发，紧挨 `plugin`）、`controller/system_task_handlers.go`（注册第 2 阶段的任务、`fingerprint.Configure` 的完整 `Deps`、启动时检查 `FINGERPRINT_E2E_LAB_ORIGIN`）、`controller/channel-test.go`（`testChannel` 拆出 `newChannelTestContext` / `exchangeWithChannel` / `recordChannelTestLog`，纯代码移动）、`controller/audit.go`（4 个审计动作模板）、**`service/text_quota.go`（计费受控文件，只加一行只读的观察者调用）**、`service/user_notify.go`（`NotifyRootUsers`，返回实际发出的条数）、`service/protected_fetch_client.go`（`NewOriginLockedFetchHTTPClient`）、`common/ssrf_protection.go`（`ErrFetchTargetRefused`）、`constant/context_key.go`、`relay/channel/api_request.go`（记下上游请求 ID 的类别）、`relay/common/relay_info.go`（`InitChannelMeta` 每次尝试先清空这个类别）、`tokenkit/tokenizer.go`（`CountExact`，独立模块，要在 `tokenkit/` 里 `GOWORK=off go build ./...`）、`router/api-router.go`、`middleware/access_token_routes.go`（55 条新规则，其中 5 条只认浏览器登录会话）、`common/log_text.zh-CN.json`、`i18n/keys.go` 与 `i18n/locales/*.yaml`（32 种 root 通知）、`web/src/features/usage-logs/lib/format.ts`、`web/src/i18n/static-keys.ts` 和 7 个语言包、`deploy/docker-compose.yml`、`deploy/.env.example`（透传三个密钥文件变量）；测试 `controller/channel_test_internal_test.go`、`controller/system_task_test.go`、`controller/responses_websocket_test.go`、`service/text_quota_test.go`、`service/task_billing_test.go`、`service/user_notify_test.go`、`service/protected_fetch_client_test.go`、`router/relay_router_test.go`、`router/access_token_scope_test.go`、`relay/common/relay_info_test.go`、`relay/channel/api_request_test.go`、`relay/responses_websocket_test.go`、`tokenkit/tokenkit_test.go`、`i18n/i18n_test.go`、`service/fingerprint/fingerprint_test.go`（其中 `eval_harness.go`、`overview.go`、`controller/fingerprint_log.go`、`middleware/fingerprint_log.go`、`controller/fingerprint.go` 与 `controller/system_task_handlers.go` 的第 2 阶段部分、`controller/audit.go`、`router/api-router.go` 与 `middleware/access_token_routes.go` 的第 2 阶段规则、`format.ts` 随后续的评估工具、路由接线（WP13）和控制台提交落地，在那之前还不存在） | 模型真伪审计（第 1、2 阶段，总开关 `fingerprint_setting.enabled` 默认关，运维步骤见第二十四节）：统计库、探针与题库、判定引擎、方法版本记录，以及管理员手动发起的基准登记。root 接口 `/api/fingerprints/admin/*` 管理参考源（直连 Key 或借用同类型渠道）、先出预估再按预估哈希确认、以系统任务 `fingerprint_register` 在主节点执行（同一时间只跑一个，失败或中断后可续跑），并查看运行、基准、题库批次元数据、评测结果和方法版本。**数据密钥**：参考源 Key、未揭示的题库和登记的工作状态用 `FINGERPRINT_DATA_KEY`（`openssl rand -hex 32` 生成；没设时由环境变量里的 `CRYPTO_SECRET` 派生，两者都没有时不能保存参考源 Key，也不能发起登记）加密保存，任何接口都不返回。保存第一个参考源之前定下来，之后不能再改：改动它、改动用来派生的 `CRYPTO_SECRET`、或原来靠 `CRYPTO_SECRET` 派生后来再设置 `FINGERPRINT_DATA_KEY`，都会让已保存的 Key、题库和未完成的登记无法解密。只执行 `docker compose pull` 更新的服务器上，compose 文件要手动加上 `- FINGERPRINT_DATA_KEY=${FINGERPRINT_DATA_KEY:-}` 这一行，否则 `.env` 里的值传不进容器（和第二十二节 `SESSION_SECRET` 那一行一样）。**方法**（写进方法版本；改了设置要在「方法版本」里激活新版本才生效，已有版本不变）：FC 题的类别和检验列由另外 `fc_derivation_samples`（默认 100）次目标回答决定，这些回答不计入参考计数；每题按固定的列布局（最常见答案、常见答案、其余已知答案、其他）折叠成 2×K 表做置换检验（4999 次，随机流的推导写在方法记录里，可复算）；参考和审计的回答全落在同一列的题记为 `single_column`（p 值为 1），计入最少题数但不参与合并；其余各题的 p 值分别用 Fisher 方法和截断的 Cauchy 方法（输入截在 0.99）合并，取两者中较小的乘以 2（Bonferroni 校正，最大为 1）作为 FC 层的 p 值：Fisher 方法抓分散在很多题上的小差异，Cauchy 方法抓少数几题上的大差异（每个回答都是单独的新请求，各题相互独立）；合并各层 p 值的 Cauchy 方法同样把输入截在 0.99；替换比例按逐答案的不一致率估计，区间按题目分块自助法，并假设审计请求不会粘在同一个后端上（校准另报 `mix_sticky` 场景，看这一假设不成立时区间覆盖率掉多少）。校准的每次模拟审计从登记存下的 FC 答案里不放回地抽每题 10 个回答（和真实审计一样都是新回答），只有某题存下的有效答案不足 10 个时才放回抽，报告里按场景记下这样的题数。`kbf_batch_size` 至少 30、`fc_questions_per_batch` 至少 8（判定需要的最少有效答案和题数），更小的方法版本不能激活。**登记**：预估比以前多一步 `fc_derivation`（每批 16 题约多 1,600 次目标请求）。每个请求发出前，先把可能花费的上限写进运行记录的 `cost_estimate`（运行中看到的是这个上限，结束或失败后是实际花费），所以进程被杀后续跑也不会超出确认的预算；参考源填写的单价是计费下限，OpenRouter 自带 Key（BYOK）的请求另加上游实际费用，已发出但没收到回答（断线、超时、取消）的请求按最坏情况计费。同一模型再次登记时跳过它以前所有 KBF 题库（含已揭示的）里的题；诚实模拟审计一次也通不过（例如 KBF 和 FC 两层没有同时有效）的登记只生成 `partial` 基准，不顶替正在用的基准。参考源被待运行或运行中的登记用作目标或判别源时不能删除；修改这样的参考源会让那次登记续跑时提示「预估已变化」。参考源只通过强制 SSRF 防护客户端访问（只允许 https、443 端口、公网 IP，不走环境变量代理）。上游改 `RegisterScheduledSystemTasks`、`validateOptionValue` 或受保护抓取客户端时保留这些钩子；`AutoMigrate` 里的 `fp_*` 表不能去掉。**第 2 阶段**：端到端审计（审计账号是普通用户和普通令牌，经 `e2e_base_url` 的公网域名走完整中转流程；`fp_audit_accounts` 是唯一标记，中转代码从不读它；端到端路径上 L1 只记标记、LINEUP 只作参考、L0 型号不符只记标记，等诚实场景的评估零误判后才由新的方法版本改为硬证据）、复核审计、渠道诊断（借 `testChannel` 的共享函数，消费日志 `Other.fingerprint_probe=true`，不扣费，但计入 `quota_data` 排行）、每周漂移复查（不通过就把基准标为 `stale` 并通知 root，公开状态为「证据不足：基准待更新」；重新登记必须由管理员确认预估费用，系统从不自动花钱）、被动统计（`PostTextConsumeQuota` 里只读、非阻塞、按 `passive_sample_rate` 抽样，结算结果逐字段不变）、透明日志与每小时签名检查点、每天锚定到 Sigstore Rekor（生产；实验实例用 Rekor staging）和至少 3 个 OpenTimestamps 日历、题库批次的承诺/启用/退役/揭示、评估证据包导出与导入，以及开源校验工具 `cmd/fpverify`（只依赖标准库和 `golang.org/x/mod`）。**通知**：只发给 root；同一对象 24 小时内只发一次（基准过期 7 天一次），发送成功后才记录，root 要配置能送达的通知方式（见第二十四节）。**密钥**：`FINGERPRINT_LOG_SIGNING_KEY[_FILE]`、`FINGERPRINT_ANCHOR_KEY[_FILE]`（轮换时另加 `FINGERPRINT_LOG_PREVIOUS_SIGNING_KEY[_FILE]`），只从环境变量或文件读取，不进数据库、不进任何接口；compose 只透传 `_FILE` 变量，密钥文件放在 `./data` 以外并只读挂载；所有主节点要用同一套。透明日志的 origin 由签名密钥的名字固定，初始化之后不能改。**公开日志** `/api/fingerprints/log/*` 只有在 `enabled` 和 `public_log_enabled` 都打开时才对匿名访问开放，否则只有 root（个人访问令牌需 `ops:read`）；`public_log_enabled` 在第 3 阶段之前保持关闭。**只认浏览器会话的接口**：`POST /log/init`、`POST /log/keys`、`POST /evals/import`、`GET`/`POST /batches/:batch_id/review`，个人访问令牌一律拒绝。**预算**：按日、按预算池（`e2e`、`reference`、`registration`）记录 token 和估算美元，每次请求一行（`fp_run_requests`）；预算紧张时先停渠道诊断，再降低端到端审计频率，复核审计永远放行（超额时通知 root）；美元上限和预算日边界尚待决定（目前按 UTC 日），对应的保留设置名会被拒绝。**数据库**：自定义 `SQLITE_PATH` 时保留 `_txlock=immediate` 和 `busy_timeout`，否则透明日志并发追加只会报错重试、变慢；MySQL 上只差大小写、重音或尾随空格的模型键见第二十四节。**日志**：不要设置 `DEBUG=true`，调试输出可能含请求内容和上游错误原文（其中有未揭示的探针文本）。`FINGERPRINT_E2E_LAB_ORIGIN` 只用于实验环境，生产不要设置。合并上游时：保留 `PostTextConsumeQuota` 里的观察者那一行、`relay/channel/api_request.go` 记请求 ID 类别的三行和 `InitChannelMeta` 里清空它的那几行、`testChannel` 拆分出的三个函数、`AutoMigrate` 里全部 24 张 `fp_*` 表、`RegisterScheduledSystemTasks` 的注册与 `Configure`、`validateOptionValue` 里的 `fingerprint_setting.` 钩子、`NotifyRootUsers` 的返回值、`main.go` 里的 `fingerprint` 子命令分发 |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -1353,3 +1353,188 @@ NovelAI 渠道（类型 64）的功能说明放在这一节。
 **限制：** 原生 `/ai/generate-image-stream` 一次要多张时只返回第一张（按 1 张计费）；原图或蒙版用缓存密钥（`image_cache_secret_key`、`mask_cache_secret_key`，例如原生 multipart 请求里作为表单文件上传）时，超过 1 MP 的图生图、局部重绘无法缩放，不重发；带透明像素的蒙版不缩放，超过 1 MP 时不重发；V5 每张都占用 Opus 的 V5 免费用量。以下尚未在 NovelAI 上实测：服务器对免费尺寸的图生图是否收费、402 是否完全不扣 Anlas、Opus 账号 402 的确切文字。
 
 **升级与回滚：** 无数据库变化；默认关，现有渠道行为不变；回滚后旧版本忽略这个设置。
+
+---
+
+## 二十四、模型真伪审计（默认关闭）
+
+**是什么：** 模型真伪审计第 2 阶段的运维步骤：端到端审计、复核审计、渠道诊断、每周漂移复查、被动统计、透明日志与外部锚定、题库批次的承诺/启用/退役/揭示、评估证据包。总开关 `fingerprint_setting.enabled` **默认关**，不用这个功能的部署什么都不用做：关闭时不生成任何审计任务，中转路径只多一行只读的被动统计调用，关闭时它也不采样，计费结果逐字段不变。改了哪些文件、合并上游时要保留什么，见第三节表格里「模型真伪审计」那一行。
+
+**设置和接口：** `fingerprint_setting.*` 没有控制台页面，由 root 调用 `PUT /api/option/` 修改（请求体 `{"key":"fingerprint_setting.<名字>","value":"<值>"}`），超出范围的值和保留名（见「尚待决定的事项」）会被拒绝。下面的管理接口都在 `/api/fingerprints/admin/` 下，只有 root 能用；用个人访问令牌时需要 `ops:read`（查看）或 `ops:write`（操作）范围，标了「只认浏览器会话」的接口一律拒绝个人访问令牌，要在登录了 root 的浏览器里调用。
+
+**当前代码的状态：** 第 1 阶段的接口（`/references`、`/runs`、`/baselines`、`/batches`、`/methods`、`/methods/activate`、`/evals`）和 `new-api fingerprint keygen` 子命令现在就能用。本节提到的第 2 阶段管理接口（`/log/*`、`/audit-accounts`、`/audit-targets`、`/status`、`/budget`、`/passive/*`、`/baselines/<id>/derive-fc-empty-invalid`、`/lineup-pool`、`/framing`、`/evals/bundle`、`/evals/import`、`/batches/<batch_id>/review` 等）、公开日志 `/api/fingerprints/log/*`、第 2 阶段系统任务（`fingerprint_e2e_audit`、`fingerprint_confirm`、`fingerprint_channel_diag`、`fingerprint_reference`、`fingerprint_maintenance`、`fingerprint_log_checkpoint`、`fingerprint_log_anchor`、`fingerprint_batch_lifecycle`、`fingerprint_passive`、`fingerprint_framing`）的注册，以及 `FINGERPRINT_E2E_LAB_ORIGIN` 的启动检查，由后续的路由接线提交（WP13）加上，在那之前不存在；`fpverify verify-eval` 随 fpverify 第 2 部分提供。
+
+### 准备（每个实例一次）
+
+1. **数据密钥 `FINGERPRINT_DATA_KEY`**：第 1 阶段已有（第三节表格，`openssl rand -hex 32` 生成）。第 2 阶段又用它加密透明日志的标签密钥、审计账号令牌的副本，以及用 `--seal` 封存的签名密钥。所有主节点相同；保存第一个参考源之前定下来，之后不能改（见下面「密钥轮换」）。另存一份到安全的地方，**和数据库备份分开存放**：备份加上这把密钥就能解开备份里所有加密内容；丢了它，这些内容都无法解密。
+
+2. **透明日志签名密钥和锚定密钥**：在 `deploy/`（`docker-compose.yml` 所在目录）运行一次（`api.example.com` 换成本站的 API 域名）：
+
+   ```bash
+   docker compose run --rm --no-deps --entrypoint /new-api -v "$PWD/fingerprint-keys:/out" new-api fingerprint keygen --origin api.example.com/fingerprint-log --out /out
+   ```
+
+   - `--origin` 写成 `<API 域名>/fingerprint-log`：域名全小写、至少含一个点、可以带端口，路径固定是 `/fingerprint-log`。它写进签名密钥的名字，日志初始化之后不能改；换域名等于换一份新日志。
+   - 生成四个文件：`log-signing.key`（日志签名私钥，权限 0600）、`log-verifier.vkey`（公开的校验公钥，0644）、`anchor-signing.pem`（锚定私钥，0600）、`anchor-public.pem`（锚定公钥，0644）。命令打印校验公钥、锚定密钥 ID 和要设置的 `_FILE=` 变量（打印的是容器里的 `/out/…` 路径）。目录里已有同名文件时什么都不写，报错退出，不会覆盖。
+   - 加 `--seal` 时两个私钥文件用数据密钥加密后再写（内容以 `fpenc:v1:` 开头），`.env` 里要已有 `FINGERPRINT_DATA_KEY`（或 `CRYPTO_SECRET`），否则报「Fingerprint data key is not configured」。这样单独拿到密钥文件没有用，但数据密钥一换，这两个文件也就读不出来了。
+   - 然后取消 `docker-compose.yml` 里 `# - ./fingerprint-keys:/run/fingerprint-keys:ro` 那一行的注释（只读挂载），在 `deploy/.env` 里填容器里的路径，再执行 `docker compose up -d`（`docker compose restart` 不会重新读 `.env`，见第二十二节）：
+
+     ```
+     FINGERPRINT_LOG_SIGNING_KEY_FILE=/run/fingerprint-keys/log-signing.key
+     FINGERPRINT_ANCHOR_KEY_FILE=/run/fingerprint-keys/anchor-signing.pem
+     ```
+
+   - 也可以用不带 `_FILE` 的 `FINGERPRINT_LOG_SIGNING_KEY`、`FINGERPRINT_ANCHOR_KEY` 直接放密钥内容，但 compose 只透传 `_FILE` 变量，密钥内容不要写进 `.env`。同一把密钥同时设置两种形式会报错；值为空等于没设置；密钥文件不能超过 16 KiB；文件对同组或其他用户可读时日志里有一行 SysError 提醒，但照常使用。密钥每次用到时才读，不缓存。
+   - 服务器只从环境变量或文件读取密钥，密钥不进数据库、不出现在任何接口里。`log-verifier.vkey` 和 `anchor-public.pem` 是公开的，发给要校验日志的人。
+
+3. **密钥保管**：
+   - 密钥文件不要放在 `./data`（SQLite 数据库所在目录，备份常常整目录打包），也不要打进镜像。
+   - **不要提交进 Git**：仓库的 `.gitignore` 只忽略了 `.env`，没有忽略 `deploy/fingerprint-keys/`。在仓库目录里生成时不要 `git add -A` / `git add .`，可以在本机的 `.git/info/exclude` 里加一行 `deploy/fingerprint-keys/`。
+   - 不要和数据库备份放在同一处，也不要放进同一个备份任务；另外离线保存一份。丢了日志签名私钥只能按「泄露」的办法换钥（见下面「密钥轮换」）。
+   - 多个主节点用同一套密钥文件。
+
+4. **出站网络**：锚定和端到端审计用固定的出站规则：只用 https 和 443 端口，只连公网地址，直接连接，**不走 `HTTP_PROXY` / `HTTPS_PROXY`，也不认 `TLS_INSECURE_SKIP_VERIFY`**，锚定请求不跟随重定向。服务器要能直接访问：
+   - Sigstore Rekor：`rekor.sigstore.dev`（实验实例用 `rekor.sigstage.dev`）；
+   - OpenTimestamps 日历：`a.pool.opentimestamps.org`、`a.pool.eternitywall.com`、`ots.btc.catallaxy.com`，以及取升级证明的 `alice.btc.calendar.opentimestamps.org`、`bob.btc.calendar.opentimestamps.org`、`finney.calendar.eternitywall.com`、`btc.calendar.catallaxy.com`；
+   - 比特币区块头：`blockstream.info`、`mempool.space`；
+   - 本站的公网 API 域名（端到端审计从外面访问自己，见设置 `e2e_base_url`）；
+   - 参考源的上游地址（第 1 阶段已有）。
+
+   这些地址可以用设置 `log_rekor_url`（和对应的 `log_rekor_log_id`）、`log_ots_calendars`、`log_ots_upgrade_hosts`、`log_btc_header_sources` 修改。出站有白名单的，按上面的列表放行。
+
+5. **SQLite**：`SQLITE_PATH` 只写路径（或用默认值）时，会自动加上 `_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate`；自己写了 `?` 参数时不会再加，参数里要保留 `_txlock=immediate` 和 `_pragma=busy_timeout(30000)`，否则透明日志并发追加时只会报错重试、变慢。
+
+6. **生产不要设置 `DEBUG=true`、`GIN_MODE=debug` 或 `ENABLE_PPROF=true`**：调试输出可能含请求内容和上游错误原文，审计请求里有未揭示的探针文本；`ENABLE_PPROF=true` 还会在 8005 端口开放不需要登录的 pprof。
+
+7. **root 的通知方式**：审计的所有通知（32 种，例如锚定超时、审计账号被改动、基准过期、渠道诊断不通过）只发给 root 用户，不发给其他管理员。每种通知用自己的通知类型 `fingerprint_<种类>`；同一对象 24 小时内只发一次（基准过期的提醒 7 天一次），而且发出去了才记为已发，没发出去的下次出现时再发。**每个 root 用户都要在「个人设置」→「通知」里把「通知方式」设成能送达的方式**（邮件、Webhook、Bark 或 Gotify）：
+   - 通知方式是邮件、这个 root 用户却没有填邮箱时，系统只在日志里写一行 `user <id> has no email, skip sending email`，这条通知被当作已发送，24 小时内不再发，实际上谁也没收到。选邮件就要填邮箱，并确认系统设置里的 SMTP 能发信。
+   - 同一个用户的同一种通知类型 10 分钟内最多发 2 条（`NOTIFY_LIMIT_COUNT`、`NOTIFICATION_LIMIT_DURATION_MINUTE`），超出的被丢弃、不记为已发，下次出现时再发。
+
+8. **`FINGERPRINT_E2E_LAB_ORIGIN` 只用于实验实例**（见下面「实验实例」），生产不要设置；compose 故意不透传它。
+
+### 设置（`fingerprint_setting.*`）
+
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | 关 | 总开关。打开后每周漂移复查按 `drift_interval_days`（默认 7）自动运行，会花参考源预算 |
+| `e2e_base_url` | 空 | 本站公网 API 的 https 源，例如 `https://api.example.com`，不带路径。为空时端到端审计不运行。`ServerAddress` 只作参考 |
+| `e2e_allow_private_resolution` | 关 | 打开后这个域名可以解析到内网、回环或 CGNAT 地址（链路本地、未指定和组播地址仍然拒绝），证书照常校验，域名要有有效的公网证书；每条审计记录都公开所用的网络策略 |
+| `e2e_client_profiles` | 空 | 端到端请求的客户端请求头配置（JSON）；留空用内置的常见 SDK 请求头 |
+| `e2e_low_balance_quota` | 0 | 审计账号余额低于它时通知 root；0 为不通知 |
+| `audits_per_model_per_day` | 2 | 每个模型每天的端到端审计次数（审计目标可以单独设置） |
+| `daily_e2e_token_budget` / `daily_reference_token_budget` | 3,000,000 / 500,000 | 每天的 token 上限（端到端 / 参考源），按 UTC 日。预算紧张时先停渠道诊断，再降低端到端审计频率，复核审计永远放行（超额时通知 root）。美元上限尚待决定，`daily_e2e_usd_budget` 等保留名会被拒绝 |
+| `channel_diag_max_channels` / `channel_diag_daily_per_model` | 5 / 1 | 每次发现问题时诊断的渠道数（0 为关闭）/ 每个模型每天的诊断次数 |
+| `batch_activate_after_anchor` | 开 | 题库批次承诺后，等 Rekor 锚定确认了才启用（第一次最多等约一天） |
+| `public_log_enabled` | 关 | 和 `enabled` 都打开时，`/api/fingerprints/log/*` 对匿名访问开放；否则只有 root（个人访问令牌需 `ops:read`）。第 3 阶段之前保持关闭 |
+| `passive_sample_rate` | 0.05 | 被动统计的抽样比例；0 为关闭 |
+| `passive_confirms_per_day` | 4 | 被动告警每天最多触发的复核审计；0 为只记录 |
+| `passive_channel_diagnosis` | 关 | 被动告警是否触发渠道诊断 |
+| `passive_hourly_retention_days` / `passive_retention_days` | 14 / 180 | 被动统计按小时的明细保留天数（之后合并为按天）/ 全部保留天数 |
+
+### 上线顺序（每个实例一次，顺序不能变）
+
+1. **激活第 2 阶段的方法版本**：`POST /api/fingerprints/admin/methods/activate`。它按当前设置加上默认的审计参数和被动统计参数生成方法定义，一起生效。初始化日志之前不写任何日志条目。
+2. **派生空答案记为无效的基准**：`POST /api/fingerprints/admin/baselines/<基准 id>/derive-fc-empty-invalid`，对第 1 阶段登记、仍在用（active 或 stale）、选项题批次都还是草稿的每个基准各做一次；第 2 阶段之后新登记的基准不需要。它用已有的回答生成一个新基准并重新校准，不调用上游、不花钱；只能在初始化日志之前做；原基准标为 superseded 并保留，旧的选项题草稿批次标为 `discarded`，不删除。
+3. **打开总开关并初始化透明日志**：先把 `fingerprint_setting.enabled` 设为开，再在**浏览器会话**里调用 `POST /api/fingerprints/admin/log/init`（只认浏览器会话，不可撤销）。日志第 0 条记录公钥，随后记录当前方法版本、派生的基准和它的评估；被替代的基准和旧方法版本不进日志。从这时起检查点（每小时签名）、锚定和题库批次生命周期任务开始运行。
+4. **题库批次**：生命周期任务随即承诺批次；启用要等第一次 Rekor 锚定确认（`batch_activate_after_anchor`，最多约一天）。
+5. **开始审计**：生产实例创建审计账号、添加审计目标（见下一小节）；实验实例运行评估场景。
+
+### 审计账号与审计目标
+
+- **创建审计账号**：`POST /api/fingerprints/admin/audit-accounts`（指定分组，每个分组一个有效账号）。它就是一个普通用户加一个普通令牌（令牌不限额度、永不过期），审计请求和真实用户的请求走完全相同的中转和计费路径；只有 `fp_audit_accounts` 表记着它是审计账号，中转代码从不读这张表。
+- **充值**：在「用户」页给这个用户「调整额度」，留出几天的用量。余额不够时审计停止并通知 root；设了 `e2e_low_balance_quota` 时余额低于它就提前通知。
+- **不要手工修改这个用户或它的令牌**：用户的状态、角色、分组、登录凭据，令牌的分组、状态、过期时间、额度上限、模型限制、IP 限制、跨分组重试、自动分组、密钥，任何改动都会被发现，审计以 `audit_account_tampered` 停止并通知 root。要更换就用 `POST …/audit-accounts/<id>/rotate`，停用用 `…/retire`，`…/check` 立即检查一次。创建、轮换、停用都写入操作审计日志。定期自动轮换（`audit_account_rotation_days`）尚待决定，目前按需手动轮换。
+- **参考源渠道**：用渠道作参考源时，这些渠道的分组必须恰好是 `fp_reference`，不能再属于任何用户分组，否则审计在发出探针之前停止（`reference_group_leak`）。
+- **添加审计目标**：`POST /api/fingerprints/admin/audit-targets`（模型、对外模型名 `public_name`、审计分组、每天次数）。模型名和已有记录只差大小写、重音或空格时会被拒绝（见下面「MySQL：只差大小写或重音的模型名」）。
+- **渠道诊断**会在使用日志里留下 root 的「Model test」消费记录（`other.fingerprint_probe`），不扣费，但计入数据看板（`quota_data`）的排行。
+- **LINEUP 会话池**：`POST /api/fingerprints/admin/references/<id>/lineup-pool/plan` 看预估费用，确认后 `POST …/lineup-pool`。生成的批次承诺前要人工抽检：`GET` / `POST /api/fingerprints/admin/batches/<batch_id>/review`（只认浏览器会话，内容是未揭示的探针，不要截图外传）。
+- **可选的 token 分帧测量**：`POST /api/fingerprints/admin/references/<id>/framing/plan` 看预估，确认后 `POST …/framing`；只适用于 OpenAI 参考源，约 0.004 美元。
+- 重新登记基准要管理员确认预估费用，系统从不自动花钱；漂移复查不通过时基准标为 `stale` 并通知 root，公开状态为「证据不足：基准待更新」。
+
+### 被动统计
+
+- 只有在 `enabled` 打开、`passive_sample_rate` 大于 0、而且有审计目标时才工作；只读、不阻塞请求，计费结果逐字段不变。
+- 每个节点在内存里汇总抽样结果，每 60 秒写入数据库一次；重启时最多丢失 60 秒的样本（关机时不补写）。`GET /api/fingerprints/admin/passive/runtime` 只显示处理这次请求的那个节点。
+- 检测每小时在主节点上运行一次，而且只在当前方法版本带有被动统计参数时运行；告警最多每天触发 `passive_confirms_per_day` 次复核审计，打开 `passive_channel_diagnosis` 后还会触发渠道诊断。
+
+### 锚定
+
+锚定任务每小时运行，最多每 23 小时开始一次新的锚定（一个检查点提交到 Rekor 和至少 3 个 OpenTimestamps 日历），失败的部分在 24 小时内重试。超过 36 小时没有确认的 Rekor 锚定时通知 root（`anchor_overdue`）；接受的日历少于 3 个时通知（`ots_calendars_short`）；OpenTimestamps 证明 48 小时后仍未进入比特币区块时通知一次（`ots_unconfirmed`），14 天后放弃。这些通知多半是出站网络不通（见「准备」第 4 条）。
+
+### 密钥轮换
+
+以下操作都调用 `POST /api/fingerprints/admin/log/keys`（**只认浏览器会话**），每次在日志里追加一条 `keys` 条目。新密钥都用同一个 `--origin` 生成到新的子目录（`keygen` 每次都生成日志和锚定两把密钥，只用需要的那个文件），例如：
+
+```bash
+docker compose run --rm --no-deps --entrypoint /new-api -v "$PWD/fingerprint-keys:/out" new-api fingerprint keygen --origin api.example.com/fingerprint-log --out /out/2027-01
+```
+
+**日志签名密钥，按计划轮换：**
+1. 在 `.env` 里把 `FINGERPRINT_LOG_SIGNING_KEY_FILE` 改成新文件（`/run/fingerprint-keys/2027-01/log-signing.key`），把旧文件填进 `FINGERPRINT_LOG_PREVIOUS_SIGNING_KEY_FILE`（`/run/fingerprint-keys/log-signing.key`），所有主节点 `docker compose up -d`。
+2. 立即调用，请求体 `{"action":"add_log_key","reason":"scheduled"}`：日志同时列出新旧两把公钥，下一个检查点由两把密钥共同签名。
+3. 等下一个检查点签好（每小时一次）后调用 `{"action":"retire_log_key"}`：日志只列新公钥。在已保存的、覆盖这次轮换的检查点带上旧密钥的签名之前，这一步会被拒绝，过一小时再试。
+4. 删掉 `.env` 里的 `FINGERPRINT_LOG_PREVIOUS_SIGNING_KEY_FILE`，`docker compose up -d`；公布新的 `log-verifier.vkey`。旧的私钥文件按上面「密钥保管」的要求销毁或离线保存。
+
+**日志签名密钥泄露或丢失：** 只配置新密钥（不填 PREVIOUS），调用 `{"action":"add_log_key","reason":"compromise"}`：日志只列新公钥，不需要旧密钥。用 `fpverify` 校验的人要用 `--vkey` 改为固定新公钥，并公开说明原因。
+
+**锚定密钥：** 把 `FINGERPRINT_ANCHOR_KEY_FILE` 改成新的 `anchor-signing.pem`，`docker compose up -d`，然后调用 `{"action":"set_anchor_key"}`：日志只列新的锚定公钥，不保留重叠期。改了文件、还没调用这一步之前，Rekor 锚定会跳过并通知 root（`anchor_key_missing`）；OpenTimestamps 照常进行。
+
+**数据密钥不能原地更换**：没有重新加密的功能。换了它：已保存的参考源 Key 要重新填写；审计账号要轮换（令牌副本读不出来）；未揭示的题库批次读不出来，只能丢弃；用 `--seal` 封存的密钥文件读不出来；透明日志的标签密钥也读不出来，之后的渠道诊断在写日志之前就失败、不留记录。实际上相当于用新的 origin 和新密钥重开一份日志，目前没有现成步骤；只在数据密钥泄露时才值得这样做。
+
+### MySQL：只差大小写或重音的模型名
+
+MySQL 默认的排序规则比较字符串时不区分大小写、重音和末尾空格，第 1 阶段按模型名（`model_key`）建索引的表在 MySQL 上会让这类模型名共用一行。程序按模型名读取时在 Go 里精确比较，不会把另一个模型的记录当成自己的；但仍有这些影响（SQLite 和 PostgreSQL 没有）：
+
+- 添加审计目标时，模型名和已有的状态、参考源或基准记录只差大小写、重音或空格（例如 `Model-A` 和 `model-a`），会被拒绝：「Model {{model}} differs only in case, accents or spacing from the fingerprinted model {{other}}」；两个审计目标的模型名或对外名只差这些时也会被拒绝。
+- 同一来源下已经有这样一个模型名的参考源时，再保存另一个写法会被拒绝（「A reference for model … from source … already exists」，提示里是已保存的那个写法）。
+- 被动统计里这类模型名合并成一行计数。
+
+要审计这类模型，请在渠道和模型配置里统一模型名的写法，或者用 SQLite / PostgreSQL。
+
+### 检查与校验
+
+- `GET /api/fingerprints/admin/status` 汇总状态，`warnings` 列出待处理的事（日志未初始化、缺审计账号、基准过期、锚定超时、通知送不到等）；`GET /api/fingerprints/admin/budget` 看当天预算。
+- 校验透明日志：在仓库目录编译 `fpverify`，用 root 的个人访问令牌（范围 `ops:read`；打开 `public_log_enabled` 之后不需要令牌）：
+
+  ```bash
+  go build -o fpverify ./cmd/fpverify
+  read -rs FP_TOKEN && export FP_TOKEN
+  ./fpverify verify-log --base-url https://api.example.com --vkey "$(cat deploy/fingerprint-keys/log-verifier.vkey)" --bearer-env FP_TOKEN
+  ```
+
+  退出码 0 为通过、1 为校验失败、2 为参数错误、3 为不完整。`--full` 检查每一条，`--state <文件>` 保存信任状态供下次接着校验；`verify-entry <序号>`、`verify-batch <批次 id>` 校验单条和已揭示的题库批次。
+
+### 实验实例（验收用）
+
+- 单独的实例、数据库和密钥，origin 用自己的（例如 `lab.example.com/fingerprint-log`），自己初始化日志。实验密钥绝不签生产检查点，生产密钥也不要拿到实验实例上。
+- 设置 `log_rekor_url=https://rekor.sigstage.dev`、`log_rekor_log_id=d32f30a3c32d639c2b762205a21c7bb07788e68283a4ae6f42118723a1bea496`（Rekor staging）；`public_log_enabled` 始终关闭，实验日志不公开。出站白名单里用 `rekor.sigstage.dev` 代替 `rekor.sigstore.dev`。
+- `FINGERPRINT_E2E_LAB_ORIGIN`：被审计的实验源站（http 或 https 源，可以带端口，不带路径；IP 地址不能是链路本地、未指定或组播地址）。compose 不透传它，要在实验实例自己的 `environment` 里加。值不合法时启动日志里有一行 SysError，这个变量被忽略。设置了它的实例只跑评估场景，不做每日审计计划、复核审计、渠道诊断和被动统计。
+- 评估证据包：`GET /api/fingerprints/admin/evals/bundle?model=<模型>&method_version=<版本>` 导出，在另一个实例上用浏览器会话 `POST /api/fingerprints/admin/evals/import` 导入（只认浏览器会话）。服务器只保存证据包的哈希，**每个导出、导入过的文件都要自己存档**。生产实例只在某个方法版本需要引用评估结果时才导入。
+- 用 `fpverify` 读实验实例时加 `--rekor-log-id d32f30a3c32d639c2b762205a21c7bb07788e68283a4ae6f42118723a1bea496`；实验实例在本机用 http 时加 `--allow-http`（只允许回环地址）。
+
+### 关闭
+
+把 `enabled` 改回关：不再开始新的审计、复核、诊断和漂移复查，正在运行的审计在下一次检查时停止发送；之后重新打开时，停住的运行记为 `interrupted` 结束。透明日志初始化之后，检查点、锚定和题库批次的退役与揭示照常运行，已承诺的批次到期仍会公开，日志不会因为关闭而中断。
+
+### 尚待决定的事项（目前只保留名字，设置这些名字会被拒绝）
+
+1. 填充请求：`filler_source`、`filler_corpus_version`；`filler_ratio` 目前不起作用。
+2. 探针伪装：`disguise_enabled`、`disguise_version`；目前探针按原样发送。
+3. 诚实场景评估的规模、填充和声称模型：评估的指标名已定、取值未定；导入接口已有。
+4. 预算单位和预算日边界：token 和估算美元都记录，目前只按 token 上限生效；`budget_unit`、`daily_e2e_usd_budget`、`daily_reference_usd_budget`；预算日暂按 UTC。
+5. 推理强度固定检查和长上下文检查：`effort_pin_check_enabled`、`effort_pin_checks_per_model_per_day`、`long_context_check_enabled`、`long_context_checks_per_model_per_day`、`long_context_input_tokens`。
+
+另有 `audit_account_rotation_days`（审计账号定期轮换），共 13 个保留名。
+
+### 需要确认的选择和已知限制
+
+- 端到端路径上 L1 只记标记、LINEUP 只作参考、L0 型号不符只记标记；改成硬证据要发布新的方法版本，并引用已导入的诚实场景评估。
+- 渠道诊断默认 5 / 1，会产生上面说的「Model test」消费记录和排行数据；公开条目里有渠道标签。
+- 通知只发给 root（「通知管理员」的含义）；`channel_reject` 按渠道和模型去重。一次连续出现很多不通过时，10 分钟 2 条的限制仍可能丢掉第 3 条，丢掉的不记为已发，同一渠道和模型下次不通过时会再通知。
+- 题库启用要等锚定，第一次最多约一天；分帧测量约 0.004 美元；证据包只存哈希，文件由运维存档。
+- 被动统计：关机时不补写，重启最多丢 60 秒样本；「疑似填充」用启发式判断；`passive_channel_diagnosis` 默认关。
+- 派生的基准会重新校准；登记时空的选项题答案也记为无效；生成登记计划不再自动激活方法版本。
+- **管理员重置审计账号的密码：只能发现，不能阻止。** 普通管理员默认有「充值与订阅管理」的查看权限（`billing:read`），可以重置普通用户的密码，再登录读出令牌；发生后审计以 `audit_account_tampered` 停止并通知 root。要避免，就在权限表里取消这些管理员的这项查看权限，或把他们设为副管理员（第十七节）；否则接受这个风险。
+- 没有测试过 ClickHouse、MySQL 5.7.8、PostgreSQL 9.6。
+
+**升级与回滚：** 只新增表、列和索引（共 24 张 `fp_*` 表；第 2 阶段新增 8 张表、68 个列、6 个索引），启动时自动迁移，重复启动不再改表；总开关默认关，现有行为不变。回滚到旧版本时新表和新列被忽略；已初始化的透明日志在回滚期间不追加检查点、不锚定，升级回来后接着用（期间可能收到锚定超时的通知）。
