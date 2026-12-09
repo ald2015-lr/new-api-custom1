@@ -1200,6 +1200,23 @@ func GetFpReference(id int64) (*FpReference, error) {
 	return &ref, nil
 }
 
+// LockFpReferenceTx locks the reference row id until tx ends, or returns
+// gorm.ErrRecordNotFound. It serializes the writers that must not create a
+// second run of one kind for the same reference.
+func LockFpReferenceTx(tx *gorm.DB, id int64) error {
+	var ref FpReference
+	return lockForUpdate(tx).Select("id").First(&ref, "id = ?", id).Error
+}
+
+// HasActiveFpRunOfReferenceTx reports, read with tx, whether a run of kind
+// for reference referenceID is pending or running.
+func HasActiveFpRunOfReferenceTx(tx *gorm.DB, kind string, referenceID int64) (bool, error) {
+	var ids []int64
+	err := tx.Model(&FpRun{}).Where("kind = ? AND reference_id = ? AND status IN ?", kind, referenceID, fpRunActiveStatuses).
+		Limit(1).Pluck("id", &ids).Error
+	return len(ids) > 0, err
+}
+
 // GetFpReferenceByModelSource returns (nil, nil) when the model, exactly
 // modelKey, has no reference of that source type. The unique index allows
 // one row per key under the collation, so one row is read.
@@ -2324,6 +2341,15 @@ func ActivateFpRunRequest(id, dueAt int64) (bool, error) {
 func SkipPlannedFpRunRequests(tx *gorm.DB, runID int64) (int64, error) {
 	result := tx.Model(&FpRunRequest{}).
 		Where("run_id = ? AND status = ?", runID, FpRunRequestStatusPlanned).
+		Updates(map[string]any{"status": FpRunRequestStatusSkipped, "done_at": common.GetTimestamp()})
+	return result.RowsAffected, result.Error
+}
+
+// SkipPlannedFpRunRequestsOfLayer marks the run's remaining planned rows of
+// layer skipped and returns how many it changed.
+func SkipPlannedFpRunRequestsOfLayer(tx *gorm.DB, runID int64, layer string) (int64, error) {
+	result := tx.Model(&FpRunRequest{}).
+		Where("run_id = ? AND layer = ? AND status = ?", runID, layer, FpRunRequestStatusPlanned).
 		Updates(map[string]any{"status": FpRunRequestStatusSkipped, "done_at": common.GetTimestamp()})
 	return result.RowsAffected, result.Error
 }
@@ -3800,10 +3826,10 @@ func ListUnhandledFpPassiveAlarms(now int64, limit int) ([]FpPassiveAlarm, error
 	return alarms, err
 }
 
-// DeleteFpPassiveAlarmsBefore deletes the alarms that expired before cut and
-// returns how many it deleted.
+// DeleteFpPassiveAlarmsBefore deletes the alarms last seen before cut (dp
+// §11.1 step 4) and returns how many it deleted.
 func DeleteFpPassiveAlarmsBefore(cut int64) (int64, error) {
-	result := DB.Where("expires_at < ?", cut).Delete(&FpPassiveAlarm{})
+	result := DB.Where("last_seen_at < ?", cut).Delete(&FpPassiveAlarm{})
 	return result.RowsAffected, result.Error
 }
 

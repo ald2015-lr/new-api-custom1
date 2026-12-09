@@ -116,9 +116,10 @@ func assertReference(t *testing.T, want string, got float64, msgAndArgs ...any) 
 }
 
 // TestStatsReferenceValues checks the special functions, intervals and
-// tests against references computed with mpmath at 40 digits (binomial
-// sums in exact arithmetic, Pearson statistics as exact rationals); the
-// inputs are the exact binary values written here.
+// tests (the pooled G-test of homogeneity with its Jensen–Shannon
+// divergence included) against references computed with mpmath at 40
+// digits (binomial sums in exact arithmetic, Pearson statistics as exact
+// rationals); the inputs are the exact binary values written here.
 func TestStatsReferenceValues(t *testing.T) {
 	// ClopperPearsonUpper(k, n, conf): one-sided upper bound.
 	cpUpper := []struct {
@@ -363,6 +364,61 @@ func TestStatsReferenceValues(t *testing.T) {
 	for _, c := range logGamma {
 		assertReference(t, c.want, stats.LogGamma(c.x), "LogGamma(%v)", c.x)
 	}
+	// GTestHomogeneityPooled(x, y, minExpected) and JensenShannonBits on the
+	// pooled groups; G, p and JS from mpmath at 40 digits (cross-checked with
+	// SciPy's log-likelihood chi2_contingency and jensenshannon(base=2)²).
+	gtest := []struct {
+		x, y          []int
+		minExpected   float64
+		pooledX       []int
+		pooledY       []int
+		g             string
+		df            int
+		p             string
+		jensenShannon string
+	}{
+		{[]int{10, 20, 30, 40}, []int{30, 60, 90, 120}, 5.0, []int{10, 20, 30, 40}, []int{30, 60, 90, 120}, "0", 3, "1.0", "0"},
+		{[]int{5, 10, 40, 30, 15}, []int{60, 90, 90, 45, 15}, 5.0, []int{5, 10, 40, 30, 15}, []int{60, 90, 90, 45, 15}, "4.65734615064432969403228779695e+1", 4, "1.87098536527541756085491424525e-9", "1.14929140527091696129581651875e-1"},
+		{[]int{0, 1, 2, 30, 40, 20, 5, 1, 1, 0}, []int{2, 3, 5, 100, 120, 50, 15, 3, 1, 1}, 5.0, []int{33, 40, 20, 7}, []int{110, 120, 50, 20}, "7.61584556578034867871435858864e-1", 3, "8.58631673255041696905599050159e-1", "1.82014599163997615658616699266e-3"},
+		{[]int{1, 2, 3, 50, 44}, []int{10, 10, 10, 150, 120}, 5.0, []int{3, 53, 44}, []int{20, 160, 120}, "2.30296528176946198582949879684", 2, "3.16167658606502331045104411863e-1", "5.83508973264123377095139724654e-3"},
+		{[]int{0, 0, 3, 97, 0, 0}, []int{0, 0, 200, 100, 0, 0}, 5.0, []int{3, 97}, []int{200, 100}, "1.45570806459811421877500505749e+2", 1, "1.61127668032496499316897760999e-33", "3.7622692063271597862993748305e-1"},
+		{[]int{2, 2, 2, 2}, []int{10, 10, 10, 10}, 5.0, []int{8}, []int{40}, "0", 0, "1.0", "0"},
+		{[]int{2, 2, 2, 2}, []int{10, 10, 10, 10}, 0.0, []int{2, 2, 2, 2}, []int{10, 10, 10, 10}, "0", 3, "1.0", "0"},
+		{[]int{0, 5, 0, 5}, []int{10, 0, 0, 10}, 0.0, []int{0, 5, 5}, []int{10, 0, 10}, "1.90954250488443845535127146785e+1", 2, "7.13643206412864756876603911364e-5", "5.0e-1"},
+		{[]int{3, 7, 12, 25, 41, 60, 72, 80, 70, 50, 30, 20, 12, 8, 5, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0}, []int{10, 30, 60, 120, 200, 310, 400, 450, 420, 330, 250, 170, 110, 70, 40, 20, 10, 5, 2, 1, 1, 1, 0, 0, 0, 0}, 5.0, []int{10, 12, 25, 41, 60, 72, 80, 70, 50, 30, 20, 12, 8, 5, 5}, []int{40, 60, 120, 200, 310, 400, 450, 420, 330, 250, 170, 110, 70, 40, 40}, "1.56503888629411218425871862794e+1", 14, "3.35187464420996082497928219828e-1", "6.68018040457658556634401582778e-3"},
+		{[]int{0, 0, 0, 0, 0, 10, 40, 60, 80, 60, 30, 20}, []int{50, 150, 300, 400, 300, 150, 50, 0, 0, 0, 0, 0}, 5.0, []int{0, 0, 0, 0, 0, 10, 40, 60, 80, 60, 50}, []int{50, 150, 300, 400, 300, 150, 50, 0, 0, 0, 0}, "1.38593105909395955915732197993e+3", 10, "1.08153391673448831258153867423e-291", "8.81599532637874246209861399882e-1"},
+		{[]int{500, 0}, []int{0, 500}, 5.0, []int{500, 0}, []int{0, 500}, "1.38629436111989061883446424292e+3", 1, "1.99849909005512429130052753094e-303", "1.0"},
+		{[]int{100, 0, 0}, []int{0, 0, 300}, 5.0, []int{100, 0}, []int{0, 300}, "4.4986811569504668023042425218e+2", 1, "7.70579168741682005037866143286e-100", "1.0"},
+	}
+	for _, c := range gtest {
+		got := stats.GTestHomogeneityPooled(c.x, c.y, c.minExpected)
+		assert.Equal(t, c.pooledX, got.X, "G-test pooled x %v %v", c.x, c.y)
+		assert.Equal(t, c.pooledY, got.Y, "G-test pooled y %v %v", c.x, c.y)
+		assertReference(t, c.g, got.G, "G-test G %v %v", c.x, c.y)
+		assertReference(t, c.p, got.P, "G-test p %v %v", c.x, c.y)
+		assert.Equal(t, c.df, got.DF, "G-test df %v %v", c.x, c.y)
+		assertReference(t, c.jensenShannon, stats.JensenShannonBits(got.X, got.Y), "JS %v %v", got.X, got.Y)
+	}
+	for _, c := range []struct {
+		name string
+		x, y []int
+		p    string
+	}{
+		{"lengths differ", []int{1, 2}, []int{1}, "NaN"},
+		{"negative count", []int{1, -1}, []int{1, 1}, "NaN"},
+		{"empty current row", []int{0, 0}, []int{5, 5}, "1.0"},
+		{"empty reference row", []int{5, 5}, []int{0, 0}, "1.0"},
+		{"no buckets", []int{}, []int{}, "1.0"},
+	} {
+		got := stats.GTestHomogeneityPooled(c.x, c.y, 5)
+		assertReference(t, c.p, got.P, c.name)
+		assert.Zero(t, got.G, c.name)
+		assert.Zero(t, got.DF, c.name)
+		assert.Empty(t, got.X, c.name)
+		assert.Empty(t, got.Y, c.name)
+		assert.True(t, math.IsNaN(stats.JensenShannonBits(c.x, c.y)), c.name)
+	}
+
 	// Results below the smallest normal double: a correct value is 0 or
 	// tiny, never a large relative error turned into a sizeable number.
 	for _, got := range []float64{
@@ -421,61 +477,6 @@ func TestStatsTestsAndCombinations(t *testing.T) {
 		assertReference(t, c.p, got.P, "Pearson p %v %v", c.ref, c.obs)
 		assert.Equal(t, c.df, got.DF, "Pearson df %v %v", c.ref, c.obs)
 		assert.Equal(t, c.merged, got.Merged, "Pearson merged %v %v", c.ref, c.obs)
-	}
-
-	// GTestHomogeneityPooled(x, y, minExpected) and JensenShannonBits on the
-	// pooled groups; G, p and JS from mpmath at 40 digits (cross-checked with
-	// SciPy's log-likelihood chi2_contingency and jensenshannon(base=2)²).
-	gtest := []struct {
-		x, y          []int
-		minExpected   float64
-		pooledX       []int
-		pooledY       []int
-		g             string
-		df            int
-		p             string
-		jensenShannon string
-	}{
-		{[]int{10, 20, 30, 40}, []int{30, 60, 90, 120}, 5.0, []int{10, 20, 30, 40}, []int{30, 60, 90, 120}, "0", 3, "1.0", "0"},
-		{[]int{5, 10, 40, 30, 15}, []int{60, 90, 90, 45, 15}, 5.0, []int{5, 10, 40, 30, 15}, []int{60, 90, 90, 45, 15}, "4.65734615064432969403228779695e+1", 4, "1.87098536527541756085491424525e-9", "1.14929140527091696129581651875e-1"},
-		{[]int{0, 1, 2, 30, 40, 20, 5, 1, 1, 0}, []int{2, 3, 5, 100, 120, 50, 15, 3, 1, 1}, 5.0, []int{33, 40, 20, 7}, []int{110, 120, 50, 20}, "7.61584556578034867871435858864e-1", 3, "8.58631673255041696905599050159e-1", "1.82014599163997615658616699266e-3"},
-		{[]int{1, 2, 3, 50, 44}, []int{10, 10, 10, 150, 120}, 5.0, []int{3, 53, 44}, []int{20, 160, 120}, "2.30296528176946198582949879684", 2, "3.16167658606502331045104411863e-1", "5.83508973264123377095139724654e-3"},
-		{[]int{0, 0, 3, 97, 0, 0}, []int{0, 0, 200, 100, 0, 0}, 5.0, []int{3, 97}, []int{200, 100}, "1.45570806459811421877500505749e+2", 1, "1.61127668032496499316897760999e-33", "3.7622692063271597862993748305e-1"},
-		{[]int{2, 2, 2, 2}, []int{10, 10, 10, 10}, 5.0, []int{8}, []int{40}, "0", 0, "1.0", "0"},
-		{[]int{2, 2, 2, 2}, []int{10, 10, 10, 10}, 0.0, []int{2, 2, 2, 2}, []int{10, 10, 10, 10}, "0", 3, "1.0", "0"},
-		{[]int{0, 5, 0, 5}, []int{10, 0, 0, 10}, 0.0, []int{0, 5, 5}, []int{10, 0, 10}, "1.90954250488443845535127146785e+1", 2, "7.13643206412864756876603911364e-5", "5.0e-1"},
-		{[]int{3, 7, 12, 25, 41, 60, 72, 80, 70, 50, 30, 20, 12, 8, 5, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0}, []int{10, 30, 60, 120, 200, 310, 400, 450, 420, 330, 250, 170, 110, 70, 40, 20, 10, 5, 2, 1, 1, 1, 0, 0, 0, 0}, 5.0, []int{10, 12, 25, 41, 60, 72, 80, 70, 50, 30, 20, 12, 8, 5, 5}, []int{40, 60, 120, 200, 310, 400, 450, 420, 330, 250, 170, 110, 70, 40, 40}, "1.56503888629411218425871862794e+1", 14, "3.35187464420996082497928219828e-1", "6.68018040457658556634401582778e-3"},
-		{[]int{0, 0, 0, 0, 0, 10, 40, 60, 80, 60, 30, 20}, []int{50, 150, 300, 400, 300, 150, 50, 0, 0, 0, 0, 0}, 5.0, []int{0, 0, 0, 0, 0, 10, 40, 60, 80, 60, 50}, []int{50, 150, 300, 400, 300, 150, 50, 0, 0, 0, 0}, "1.38593105909395955915732197993e+3", 10, "1.08153391673448831258153867423e-291", "8.81599532637874246209861399882e-1"},
-		{[]int{500, 0}, []int{0, 500}, 5.0, []int{500, 0}, []int{0, 500}, "1.38629436111989061883446424292e+3", 1, "1.99849909005512429130052753094e-303", "1.0"},
-		{[]int{100, 0, 0}, []int{0, 0, 300}, 5.0, []int{100, 0}, []int{0, 300}, "4.4986811569504668023042425218e+2", 1, "7.70579168741682005037866143286e-100", "1.0"},
-	}
-	for _, c := range gtest {
-		got := stats.GTestHomogeneityPooled(c.x, c.y, c.minExpected)
-		assert.Equal(t, c.pooledX, got.X, "G-test pooled x %v %v", c.x, c.y)
-		assert.Equal(t, c.pooledY, got.Y, "G-test pooled y %v %v", c.x, c.y)
-		assertReference(t, c.g, got.G, "G-test G %v %v", c.x, c.y)
-		assertReference(t, c.p, got.P, "G-test p %v %v", c.x, c.y)
-		assert.Equal(t, c.df, got.DF, "G-test df %v %v", c.x, c.y)
-		assertReference(t, c.jensenShannon, stats.JensenShannonBits(got.X, got.Y), "JS %v %v", got.X, got.Y)
-	}
-	for _, c := range []struct {
-		name string
-		x, y []int
-		p    string
-	}{
-		{"lengths differ", []int{1, 2}, []int{1}, "NaN"},
-		{"negative count", []int{1, -1}, []int{1, 1}, "NaN"},
-		{"empty current row", []int{0, 0}, []int{5, 5}, "1.0"},
-		{"empty reference row", []int{5, 5}, []int{0, 0}, "1.0"},
-		{"no buckets", []int{}, []int{}, "1.0"},
-	} {
-		got := stats.GTestHomogeneityPooled(c.x, c.y, 5)
-		assertReference(t, c.p, got.P, c.name)
-		assert.Zero(t, got.G, c.name)
-		assert.Zero(t, got.DF, c.name)
-		assert.Empty(t, got.X, c.name)
-		assert.Empty(t, got.Y, c.name)
-		assert.True(t, math.IsNaN(stats.JensenShannonBits(c.x, c.y)), c.name)
 	}
 
 	cauchy := []struct {
@@ -4264,14 +4265,15 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.Len(t, plan.Hash, 64)
 	assert.Equal(t, "v1", plan.MethodVersion)
 	assert.Equal(t, []int64{f.disc.Id}, plan.DiscriminatorIDs)
-	assert.Equal(t, RegistrationOptions{Layers: []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}, KBFDomains: f.options.KBFDomains,
-		KBFTargetItems: 60, FCQuestions: 8, MaxUSD: f.settings.RegistrationMaxUSD}, plan.Options)
+	assert.Equal(t, RegistrationOptions{Layers: []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0, LayerFraming}, KBFDomains: f.options.KBFDomains,
+		KBFTargetItems: 60, FCQuestions: 8, MaxUSD: f.settings.RegistrationMaxUSD}, plan.Options,
+		"every layer by default, the token framing too for an OpenAI reference")
 	var stepNames []string
 	for _, s := range plan.Steps {
 		stepNames = append(stepNames, s.Name)
 	}
 	assert.Equal(t, []string{"l1", "fc_generation", "fc_derivation", "fc_reference", "fc_holdout", "fc_substitution",
-		"kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution", "l3", "l0", "calibration"}, stepNames,
+		"kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution", "l3", "l0", "framing", "calibration"}, stepNames,
 		"the plan lists the steps in run order: FC before KBF")
 	assert.Positive(t, plan.Requests)
 	assert.Positive(t, plan.CostUSD)
@@ -4360,6 +4362,22 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	l1Rows, err := model.ListFpProbeResults(run.Id, LayerL1, "")
 	require.NoError(t, err)
 	assert.Len(t, l1Rows, 2*12*3, "the resumed run did not repeat committed steps")
+	// The framing layer: 11 requests sent twice as rows of the run. The
+	// fake target's tokenizer has no exact OpenAI encoding, so the framing
+	// the finalize step stored is invalid.
+	framingRows, err := model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	require.Len(t, framingRows, 2*11)
+	for _, row := range framingRows {
+		assert.Equal(t, [3]any{LayerFraming, model.FpSlotRoleReference, model.FpRunRequestStatusAnswered}, [3]any{row.Layer, row.SlotRole, row.Status}, row.Seq)
+	}
+	storedFramings, err := model.ListFpTokenFramings("model-a")
+	require.NoError(t, err)
+	require.Len(t, storedFramings, 1)
+	assert.Equal(t, [4]any{f.target.Id, done.Id, FramingMethodChatMeasured, model.FpTokenFramingStatusInvalid},
+		[4]any{storedFramings[0].ReferenceId, storedFramings[0].RunId, storedFramings[0].Method, storedFramings[0].Status})
+	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
+	assert.Equal(t, []string{"l3", "l0", "framing", "finalize", "calibration"}, progress.Completed[len(progress.Completed)-5:])
 	require.NoError(t, RunRegistration(context.Background(), run.Id, nil), "a succeeded run is left alone")
 	// Every request ran under a context deadline: the generation timeout
 	// (300 s) for generation, the request timeout (10 s) for the others.
@@ -4542,6 +4560,9 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, active)
 	assert.Equal(t, baseline.Id, active.Id, "a partial registration supersedes nothing")
+	partialRows, err := model.ListFpRunRequests(partialRun.Id)
+	require.NoError(t, err)
+	assert.Empty(t, partialRows, "without the framing layer no framing request is sent")
 
 	// The model is registered again. The target repeats its generated lists
 	// (a model asked the same question may), and once its FC reference
@@ -4742,6 +4763,183 @@ func TestRegistrationRefusals(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "caf\uFFFD!", got.Error)
 	require.NoError(t, model.DeleteFpReference(f.disc.Id), "no registration is pending or running any more")
+}
+
+// framingRouteSource is a registration target whose chat framing is
+// chat's: it sends the framing requests (every message framingText) to
+// chat, after the failures the fake source is set up for, and the others to
+// the fake source, and counts input tokens with the request's tokenizer
+// plus c1.
+type framingRouteSource struct {
+	*fakeSource
+	chat *framingTestSource
+	c1   int
+}
+
+func (s *framingRouteSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	framing := len(req.Messages) > 0
+	for _, m := range req.Messages {
+		framing = framing && m.Content == framingText
+	}
+	if !framing {
+		return s.fakeSource.Do(ctx, req)
+	}
+	if resp, refused := s.refuse(framingText, req); refused {
+		return resp, nil
+	}
+	return s.chat.Do(ctx, req)
+}
+
+func (s *framingRouteSource) CountInputTokens(ctx context.Context, req ProbeRequest) (int, error) {
+	if _, err := s.fakeSource.CountInputTokens(ctx, req); err != nil {
+		return 0, err
+	}
+	n, _ := tokenkit.CountExact(req.Model, req.Messages[len(req.Messages)-1].Content)
+	return n + s.c1, nil
+}
+
+// TestRegistrationFramingLayer checks the token framing layer of a
+// registration (dp §7.3): on by default for an OpenAI reference only and
+// refused for another vendor, its own plan step, its calls written as rows
+// of the registration run and charged in the registration's budget, a step
+// cut short measured again from the start, the framing stored by the
+// finalize step, and no framing call without the layer.
+func TestRegistrationFramingLayer(t *testing.T) {
+	f := newRegistrationFixture(t)
+	// The target counts with an OpenAI encoding, and its L1 counts carry
+	// the overhead of 7 tokens its chat framing has.
+	var profile ReferenceProfile
+	require.NoError(t, common.UnmarshalJsonStr(f.target.ParamsProfile, &profile))
+	profile.UpstreamModel = passiveTestTokenizer
+	f.target.ParamsProfile = testJSON(t, profile)
+	require.NoError(t, model.SaveFpReference(f.target))
+	chat := &framingTestSource{c1: map[string]int{"": 7, "high": 9},
+		roles: map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4, roleDeveloper: 6}}
+	target := &framingRouteSource{fakeSource: f.sources["model-a"], chat: chat, c1: 7}
+	Configure(Deps{Seed: 11, NewExecutor: func(ref *model.FpReference) (ProbeExecutor, error) {
+		if ref.ModelKey == "model-a" {
+			return target, nil
+		}
+		return f.sources[ref.ModelKey], nil
+	}})
+	other := &model.FpReference{ModelKey: "model-c", SourceType: SourceTypeOfficial, Vendor: VendorAnthropic, Role: model.FpReferenceRoleReference,
+		ParamsProfile: testJSON(t, DefaultReferenceProfile(VendorAnthropic, SourceTypeOfficial, false)), PriceInputPerM: 3, PriceOutputPerM: 15, Enabled: true}
+	require.NoError(t, model.SaveFpReference(other))
+	probes := framingProbes(profile.Audit)
+	require.Len(t, probes, 11)
+
+	all := []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}
+	for _, tc := range []struct {
+		name   string
+		ref    *model.FpReference
+		layers []string
+		want   []string
+		err    string
+	}{
+		{"an OpenAI reference by default", f.target, nil, append(slices.Clone(all), LayerFraming), ""},
+		{"an OpenAI reference with the layer chosen", f.target, []string{LayerFraming, LayerL1}, []string{LayerL1, LayerFraming}, ""},
+		{"an OpenAI reference without it", f.target, []string{LayerL1}, []string{LayerL1}, ""},
+		{"another vendor by default", other, nil, all, ""},
+		{"another vendor with the layer chosen", other, []string{LayerL1, LayerFraming}, nil,
+			"Token framing measurements are only available for OpenAI references"},
+	} {
+		opts := f.options
+		opts.Layers = tc.layers
+		plan, err := PlanRegistration(tc.ref, []*model.FpReference{f.disc}, opts, &f.settings)
+		if tc.err != "" {
+			require.EqualError(t, err, tc.err, tc.name)
+			continue
+		}
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.want, plan.Options.Layers, tc.name)
+		i := slices.IndexFunc(plan.Steps, func(s PlanStep) bool { return s.Name == LayerFraming })
+		if !slices.Contains(tc.want, LayerFraming) {
+			assert.Equal(t, -1, i, tc.name)
+			continue
+		}
+		require.GreaterOrEqual(t, i, 0, tc.name)
+		tcProfile, err := ReferenceProfileOf(tc.ref)
+		require.NoError(t, err)
+		assert.Equal(t, framingPlanStep(tc.ref, tcProfile), plan.Steps[i], tc.name)
+		assert.Equal(t, 2*len(probes), plan.Steps[i].Requests, tc.name)
+	}
+
+	// Framing on: the target stops answering at its sixth framing call,
+	// after its 37 L1 counts and 5 framing answers. The resumed run closes
+	// the rows of the cut step and measures again from the start.
+	opts := f.options
+	opts.Layers = []string{LayerL1, LayerFraming}
+	_, run := f.startRun(t, opts)
+	target.failAfter.Store(37 + 5)
+	var message *common.Message
+	require.ErrorAs(t, RunRegistration(context.Background(), run.Id, nil), &message)
+	assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+	rows, err := model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 2*len(probes))
+	target.failAfter.Store(0)
+	require.NoError(t, RunRegistration(context.Background(), run.Id, nil))
+
+	done, err := model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
+	rows, err = model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 4*len(probes))
+	var retriedCost float64
+	for i, row := range rows {
+		want := model.FpRunRequestStatusAnswered
+		switch {
+		case i == 5:
+			want = model.FpRunRequestStatusFailed
+			assert.Equal(t, http.StatusUnauthorized, row.HttpStatus)
+		case i > 5 && i < 2*len(probes):
+			want = model.FpRunRequestStatusSkipped
+		case i >= 2*len(probes):
+			retriedCost += row.CostUsd
+			assert.Equal(t, [2]any{probes[(i-2*len(probes))/2].ID, (i-2*len(probes))%2 + 1}, [2]any{row.ProbeId, row.Round}, row.Seq)
+		}
+		assert.Equal(t, [4]any{i + 1, LayerFraming, model.FpSlotRoleReference, want}, [4]any{row.Seq, row.Layer, row.SlotRole, row.Status})
+	}
+	results, err := model.ListFpProbeResults(run.Id, LayerFraming, sourceTarget)
+	require.NoError(t, err)
+	assert.Len(t, results, 5+2*len(probes), "one probe result per answer of both attempts")
+	var progress RegistrationProgress
+	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
+	disc := "l1_disc_" + strconv.FormatInt(f.disc.Id, 10)
+	assert.Equal(t, []string{"l1_target", disc, LayerFraming, "finalize"}, progress.Completed)
+	step := progress.Steps[slices.IndexFunc(progress.Steps, func(s RegistrationStep) bool { return s.Name == LayerFraming })]
+	assert.Equal(t, 2*len(probes), step.Requests, "the resumed step's calls")
+	assert.InDelta(t, retriedCost, step.CostUSD, 1e-12, "the registration's budget charges what the rows record")
+
+	stored, err := model.GetActiveFpTokenFraming(f.target.Id)
+	require.NoError(t, err)
+	require.NotNil(t, stored, "the finalize step stored the framing")
+	assert.Equal(t, [4]any{done.Id, "model-a", SourceTypeOfficial, FramingMethodChatMeasured},
+		[4]any{stored.RunId, stored.ModelKey, stored.SourceType, stored.Method})
+	var framing TokenFraming
+	require.NoError(t, common.UnmarshalJsonStr(stored.Data, &framing))
+	consistent := true
+	assert.Equal(t, TokenFraming{Method: FramingMethodChatMeasured, TokenizerModel: passiveTestTokenizer,
+		C1ByEffort:   map[string]int{"": 7, "none": 7, "minimal": 7, "low": 7, "medium": 7, "high": 9, "xhigh": 7},
+		RoleCost:     map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4, roleDeveloper: 6},
+		L1Consistent: &consistent, Samples: 2 * len(probes), CapturedAt: stored.CapturedAt}, framing,
+		"the measured framing agrees with the L1 derivation of the run's own vector")
+	baseline, err := model.GetFpBaseline(done.BaselineId)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusPartial, baseline.Status)
+
+	// Framing off: no framing call, no framing stored.
+	opts.Layers = []string{LayerL1}
+	_, off := f.startRun(t, opts)
+	require.NoError(t, RunRegistration(context.Background(), off.Id, nil))
+	rows, err = model.ListFpRunRequests(off.Id)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	framings, err := model.ListFpTokenFramings("model-a")
+	require.NoError(t, err)
+	require.Len(t, framings, 1)
+	assert.Equal(t, stored.Id, framings[0].Id)
 }
 
 // scriptedSource answers request n (from 0) with HTTP status(n, effort),
@@ -6058,9 +6256,18 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(2), total)
 		assert.Len(t, alarms, 1)
-		deleted, err := model.DeleteFpPassiveAlarmsBefore(now)
+		// Deleted by when they were last seen, whatever their expiry: the
+		// channel 8 alarm expires after the cut but was last seen before it.
+		deleted, err := model.DeleteFpPassiveAlarmsBefore(now - 60)
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), deleted)
+		assert.Equal(t, int64(2), deleted)
+		var kept []model.FpPassiveAlarm
+		require.NoError(t, model.DB.Where("model_key = ?", "model-p").Order("id").Find(&kept).Error)
+		keptKeys := [][2]any{}
+		for _, a := range kept {
+			keptKeys = append(keptKeys, [2]any{a.ChannelId, a.Detector})
+		}
+		assert.Equal(t, [][2]any{{7, "latency"}, {7, "usage"}, {7, "token"}}, keptKeys)
 
 		for i := range 2 {
 			framing := model.FpTokenFraming{ReferenceId: 4, ModelKey: "model-p", Method: "chat_measured", Data: fmt.Sprintf(`{"samples":%d}`, i)}
@@ -17276,7 +17483,7 @@ func TestPassiveTokenFraming(t *testing.T) {
 	t.Run("audit seam", func(t *testing.T) {
 		data := BaselineData{ModelKey: "model-x", Profile: ReferenceProfile{UpstreamModel: tok}, L1: l1Of(vector)}
 		require.NotNil(t, auditTokenFraming, "the passive package wires the seam")
-		count, framed := auditTokenFraming(data)
+		count, framed := auditTokenFraming(data, nil)
 		require.True(t, framed)
 		n, exact := count("Hello there")
 		assert.Equal(t, [2]any{passiveTestCount(t, "Hello there"), true}, [2]any{n, exact})
@@ -17305,10 +17512,28 @@ func TestPassiveTokenFraming(t *testing.T) {
 		} {
 			broken := data
 			edit(&broken)
-			count, framed := auditTokenFraming(broken)
+			count, framed := auditTokenFraming(broken, nil)
 			assert.False(t, framed, name)
 			assert.Nil(t, count, name)
 			assert.True(t, CheckUsageConsistency(samples(rule.OutputTolTokens+1), framed, count, L3TokenStats{}, rule).Off, name)
+		}
+
+		// The agreement threshold is the run method's: 9 of 12 strings agree.
+		loose := data
+		loose.L1 = l1Of(perturbed(3))
+		lenient := suite
+		lenient.Token.FramingMinL1Agree = 9
+		for _, tc := range []struct {
+			name   string
+			suite  *PassiveSuite
+			framed bool
+		}{
+			{"a method whose passive suite accepts 9 agreeing strings", &lenient, true},
+			{"a method with the default passive suite", &suite, false},
+			{"a method without a passive suite takes the default", nil, false},
+		} {
+			_, framed := auditTokenFraming(loose, tc.suite)
+			assert.Equal(t, tc.framed, framed, tc.name)
 		}
 	})
 
@@ -17343,11 +17568,16 @@ func TestPassiveTokenFraming(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, f, "a baseline measured outside OpenAI has none, even with a stored framing")
 
-		require.NoError(t, model.ActivateFpTokenFraming(&model.FpTokenFraming{ReferenceId: 5, ModelKey: "model-x",
-			Method: FramingMethodChatMeasured, Data: "{"}))
-		f, err = PassiveTokenFraming(5, data, suite)
-		require.NoError(t, err)
-		assert.Equal(t, &derived, f, "an unreadable stored framing falls back to the derivation")
+		unreadable := &model.FpTokenFraming{ReferenceId: 5, ModelKey: "model-x", Method: FramingMethodChatMeasured, Data: "{"}
+		require.NoError(t, model.ActivateFpTokenFraming(unreadable))
+		unreadableFramings.Delete(unreadable.Id)
+		for refresh := range 2 {
+			f, err = PassiveTokenFraming(5, data, suite)
+			require.NoError(t, err)
+			assert.Equal(t, &derived, f, "refresh %d: an unreadable stored framing falls back to the derivation", refresh)
+			_, logged := unreadableFramings.Load(unreadable.Id)
+			assert.True(t, logged, "refresh %d: its read error is logged on the first refresh only", refresh)
+		}
 	})
 
 	t.Run("measurement", func(t *testing.T) {
@@ -17400,7 +17630,9 @@ func TestPassiveTokenFraming(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, [4]string{model.FpRunKindFraming, model.FpPathReference, model.FpRunStatusPending, model.FpBudgetLineFraming},
 			[4]string{run.Kind, run.Path, run.Status, run.BudgetLine})
-		assert.Equal(t, BudgetDayStart(logTestNow), run.BudgetDay)
+		assert.Zero(t, run.BudgetDay, "the budget day is the one the run starts on")
+		_, err = CreateFramingRun(ref, plan.Hash)
+		require.EqualError(t, err, "A token framing measurement is already running", "one framing run per reference at a time")
 		planned, err := model.ListFpRunRequests(run.Id)
 		require.NoError(t, err)
 		require.Len(t, planned, 2*len(ids))
@@ -17413,7 +17645,8 @@ func TestPassiveTokenFraming(t *testing.T) {
 		run, err = model.GetFpRun(run.Id)
 		require.NoError(t, err)
 		assert.Equal(t, model.FpRunStatusSucceeded, run.Status)
-		assert.Equal(t, logTestNow, run.SettledAt)
+		assert.Equal(t, [4]int64{logTestNow, logTestNow, logTestNow, BudgetDayStart(logTestNow)},
+			[4]int64{run.SettledAt, run.StartedAt, run.HeartbeatAt, run.BudgetDay})
 		assert.Equal(t, 2*len(ids)+1, run.ProbesSent, "every call, the retry included")
 		var progress FramingProgress
 		require.NoError(t, common.UnmarshalJsonStr(run.Progress, &progress))
@@ -17495,14 +17728,20 @@ func TestPassiveTokenFraming(t *testing.T) {
 			}
 			return d
 		}())
+		// It starts a day after it was created: it is booked on the day it
+		// starts on.
 		run2, err := CreateFramingRun(ref, plan.Hash)
 		require.NoError(t, err)
+		lf.now.Add(secondsPerDay)
 		require.NoError(t, RunFramingMeasurement(ctx, run2.Id))
 		run2, err = model.GetFpRun(run2.Id)
 		require.NoError(t, err)
 		require.NoError(t, common.UnmarshalJsonStr(run2.Progress, &progress))
 		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, model.FpTokenFramingStatusInvalid, "unstable:F2"},
 			[3]any{run2.Status, progress.FramingStatus, progress.Reason})
+		assert.Equal(t, [2]int64{BudgetDayStart(logTestNow) + secondsPerDay, BudgetDayStart(logTestNow) + secondsPerDay},
+			[2]int64{run2.BudgetDay, BudgetDayStart(run2.SettledAt)})
+		assert.Equal(t, BudgetDayStart(logTestNow), BudgetDayStart(run2.CreatedAt))
 		active, err := model.GetActiveFpTokenFraming(ref.Id)
 		require.NoError(t, err)
 		assert.Equal(t, stored.Id, active.Id, "an invalid framing supersedes nothing")
@@ -17514,41 +17753,100 @@ func TestPassiveTokenFraming(t *testing.T) {
 		}
 		assert.ElementsMatch(t, []string{model.FpTokenFramingStatusActive, model.FpTokenFramingStatusInvalid}, statuses)
 
-		// A run found running lost its worker: it fails, its sent call is
-		// charged at the worst case and the planned ones are skipped.
-		run3, err := CreateFramingRun(ref, plan.Hash)
-		require.NoError(t, err)
-		rows, err = model.ListFpRunRequests(run3.Id)
-		require.NoError(t, err)
-		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-			claimed, err := model.ClaimPendingFpRun(tx, run3.Id, logTestNow)
-			require.True(t, claimed)
-			if err != nil {
+		// startElsewhere starts a run as another worker does, at now, and
+		// sends its first call; it returns the run as read before.
+		startElsewhere := func(now int64) model.FpRun {
+			run, err := CreateFramingRun(ref, plan.Hash)
+			require.NoError(t, err)
+			rows, err := model.ListFpRunRequests(run.Id)
+			require.NoError(t, err)
+			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+				claimed, err := model.ClaimPendingFpRun(tx, run.Id, now)
+				require.True(t, claimed)
+				if err != nil {
+					return err
+				}
+				claimed, err = model.ClaimFpRunRequest(tx, rows[0].Id, 1, now)
+				require.True(t, claimed)
 				return err
+			}))
+			return *run
+		}
+		worstIn, worstOut := worstCaseTokens(framingRequest(framingProbe{ID: "F1", Roles: []string{RoleUser}}, profile, "model-x"))
+		// checkInterrupted checks a run failed as interrupted: its sent call
+		// is charged at the worst case and the planned ones are skipped.
+		checkInterrupted := func(id int64) {
+			t.Helper()
+			run, err := model.GetFpRun(id)
+			require.NoError(t, err)
+			assert.Equal(t, [2]string{model.FpRunStatusFailed, "The framing measurement was interrupted; plan it again"},
+				[2]string{run.Status, run.Error})
+			assert.Positive(t, run.SettledAt)
+			rows, err := model.ListFpRunRequests(id)
+			require.NoError(t, err)
+			assert.Equal(t, [5]any{model.FpRunRequestStatusFailed, true, int64(worstIn), int64(worstOut), float64(2*worstIn+8*worstOut) / 1e6},
+				[5]any{rows[0].Status, rows[0].Estimated, rows[0].InputTokens, rows[0].OutputTokens, rows[0].CostUsd})
+			for _, row := range rows[1:] {
+				assert.Equal(t, model.FpRunRequestStatusSkipped, row.Status)
 			}
-			claimed, err = model.ClaimFpRunRequest(tx, rows[0].Id, 1, logTestNow)
-			require.True(t, claimed)
-			return err
-		}))
+			assert.Equal(t, int64(worstIn+worstOut), run.TokensUsed)
+		}
+		// checkUntouched checks that a running run still has its sent call
+		// and its planned ones.
+		checkUntouched := func(id int64, msg string) {
+			t.Helper()
+			run, err := model.GetFpRun(id)
+			require.NoError(t, err)
+			assert.Equal(t, [2]any{model.FpRunStatusRunning, int64(0)}, [2]any{run.Status, run.SettledAt}, msg)
+			rows, err := model.ListFpRunRequests(id)
+			require.NoError(t, err)
+			assert.Equal(t, model.FpRunRequestStatusSent, rows[0].Status, msg)
+			for _, row := range rows[1:] {
+				assert.Equal(t, model.FpRunRequestStatusPlanned, row.Status, msg)
+			}
+		}
+
+		// Another worker started the run between reading and claiming it:
+		// the claim is lost and the run left alone.
+		run3 := startElsewhere(lf.now.Load())
+		require.Equal(t, model.FpRunStatusPending, run3.Status)
+		require.ErrorIs(t, runFramingMeasurement(ctx, &run3), ErrFramingClaimLost)
+		checkUntouched(run3.Id, "a lost claim")
+		// A run found running belongs to its worker while its heartbeat is
+		// within the lease; once older, the worker is gone and the run fails.
+		require.NoError(t, RunFramingMeasurement(ctx, run3.Id), "a run another worker measures is left alone")
+		checkUntouched(run3.Id, "a running run within its lease")
+		_, err = CreateFramingRun(ref, plan.Hash)
+		require.EqualError(t, err, "A token framing measurement is already running")
+		lf.now.Add(orphanHeartbeatSeconds + 1)
 		err = RunFramingMeasurement(ctx, run3.Id)
 		require.EqualError(t, err, "The framing measurement was interrupted; plan it again")
-		run3, err = model.GetFpRun(run3.Id)
-		require.NoError(t, err)
-		assert.Equal(t, model.FpRunStatusFailed, run3.Status)
-		assert.Positive(t, run3.SettledAt)
-		rows, err = model.ListFpRunRequests(run3.Id)
-		require.NoError(t, err)
-		worstIn, worstOut := worstCaseTokens(framingRequest(framingProbe{ID: "F1", Roles: []string{RoleUser}}, profile, "model-x"))
-		assert.Equal(t, [5]any{model.FpRunRequestStatusFailed, true, int64(worstIn), int64(worstOut), float64(2*worstIn+8*worstOut) / 1e6},
-			[5]any{rows[0].Status, rows[0].Estimated, rows[0].InputTokens, rows[0].OutputTokens, rows[0].CostUsd})
-		for _, row := range rows[1:] {
-			assert.Equal(t, model.FpRunRequestStatusSkipped, row.Status)
-		}
-		assert.Equal(t, int64(worstIn+worstOut), run3.TokensUsed)
+		checkInterrupted(run3.Id)
 		framings, err = model.ListFpTokenFramings("model-x")
 		require.NoError(t, err)
 		assert.Len(t, framings, 2, "an interrupted run stores no framing")
 		require.NoError(t, RunFramingMeasurement(ctx, run3.Id), "a finished run is left alone")
+
+		// The passive maintenance fails a running run whose heartbeat is
+		// older than the lease, and only that one.
+		started := lf.now.Load()
+		run4 := startElsewhere(started)
+		for _, tc := range []struct {
+			now    int64
+			failed int
+		}{
+			{started + orphanHeartbeatSeconds, 0},
+			{started + orphanHeartbeatSeconds + 1, 1},
+			{started + orphanHeartbeatSeconds + 2, 0},
+		} {
+			result, err := RunPassiveMaintenance(ctx, tc.now)
+			require.NoError(t, err)
+			assert.Equal(t, tc.failed, result.FramingRunsFailed, tc.now-started)
+			if tc.now == started+orphanHeartbeatSeconds {
+				checkUntouched(run4.Id, "a running run within its lease")
+			}
+		}
+		checkInterrupted(run4.Id)
 	})
 }
 
@@ -17965,22 +18263,49 @@ func TestPassiveStatsMergeAndRollup(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, rows, daily())
 
-		// The retention deletes daily rows and alarms older than
-		// passive_retention_days.
+		// The retention deletes the daily rows older than
+		// passive_retention_days and the alarms last seen before then,
+		// whatever their expiry.
 		expired := BudgetDayStart(now - 31*secondsPerDay)
 		require.NoError(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: expired, NodeId: model.FpPassiveDailyNode, ChannelId: 3, ModelKey: "model-r"},
 			func(row *model.FpPassiveStat) error { row.N = 1; return nil }, now))
-		for _, expiresAt := range []int64{now - 31*secondsPerDay, now - 29*secondsPerDay} {
+		for _, a := range []struct{ lastSeen, expiresAt int64 }{
+			{now - 31*secondsPerDay, now - 31*secondsPerDay + 3600}, // seen and expired before the cut
+			{now - 31*secondsPerDay, now - 29*secondsPerDay},        // seen before the cut, expiring after it
+			{now - 29*secondsPerDay, now - 29*secondsPerDay + 3600}, // seen after the cut
+		} {
 			require.NoError(t, model.CreateFpPassiveAlarm(&model.FpPassiveAlarm{ModelKey: "model-r", ChannelId: 3, Detector: PassiveDetectorUsageMissing,
-				Flag: PassiveFlagUsageMissing, Action: model.FpPassiveActionFlagOnly, ExpiresAt: expiresAt, CreatedAt: expiresAt - 3600}))
+				Flag: PassiveFlagUsageMissing, Action: model.FpPassiveActionFlagOnly, ExpiresAt: a.expiresAt, CreatedAt: a.lastSeen - 3600,
+				LastSeenAt: a.lastSeen}))
 		}
 		result, err = RunPassiveMaintenance(ctx, now)
 		require.NoError(t, err)
-		assert.Equal(t, PassiveMaintenanceResult{DeletedRows: 2}, result)
+		assert.Equal(t, PassiveMaintenanceResult{DeletedRows: 3}, result)
 		assert.Equal(t, rows, daily())
-		var alarms int64
-		require.NoError(t, model.DB.Model(&model.FpPassiveAlarm{}).Where("model_key = ?", "model-r").Count(&alarms).Error)
-		assert.Equal(t, int64(1), alarms)
+		var left []model.FpPassiveAlarm
+		require.NoError(t, model.DB.Where("model_key = ?", "model-r").Find(&left).Error)
+		require.Len(t, left, 1)
+		assert.Equal(t, now-29*secondsPerDay, left[0].LastSeenAt)
+
+		// A failing part does not keep the later ones from running: with an
+		// active method version that cannot be read, the detectors are
+		// skipped, the error is returned, and the rollup and the retention
+		// still run.
+		require.NoError(t, model.DB.Create(&model.FpMethodVersion{Version: "v-unreadable", SuiteHash: "00", Definition: "{}",
+			Status: model.FpMethodStatusActive, LogIndex: model.FpLogIndexNone}).Error)
+		write(old+14400, "node-c", 3, 120, nil)
+		require.NoError(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: expired - secondsPerDay, NodeId: model.FpPassiveDailyNode, ChannelId: 3, ModelKey: "model-r"},
+			func(row *model.FpPassiveStat) error { row.N = 1; return nil }, now))
+		result, err = RunPassiveMaintenance(ctx, now)
+		var message *common.Message
+		require.ErrorAs(t, err, &message)
+		assert.Equal(t, "Method version {{version}} does not match its suite hash", message.Key)
+		assert.Equal(t, PassiveMaintenanceResult{RolledUpRows: 1, DeletedRows: 1, MethodVersion: "v-unreadable"}, result)
+		ctxDone, cancel := context.WithCancel(ctx)
+		cancel()
+		result, err = RunPassiveMaintenance(ctxDone, now)
+		require.ErrorIs(t, err, context.Canceled, "a cancelled run stops")
+		assert.Equal(t, PassiveMaintenanceResult{MethodVersion: "v-unreadable"}, result)
 	})
 }
 
@@ -18368,7 +18693,7 @@ func TestPassiveAlarmActions(t *testing.T) {
 	assert.Equal(t, [4]any{"model-a", stateReasonPurityFlags, []string{PassiveFlagUsageMissing}, t0},
 		[4]any{change.Model, change.Reason, change.PurityFlags, change.At})
 
-	// The same firings an hour later refresh their open episodes: no
+	// The same firings ten minutes later refresh their open episodes: no
 	// action, notice or state refresh.
 	result = run(t, t0+600)
 	assert.Equal(t, PassiveMaintenanceResult{Pairs: 3, Fired: 3, MethodVersion: f.version}, result)

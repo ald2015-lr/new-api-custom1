@@ -457,7 +457,7 @@ func loadFinalizeInput(run *model.FpRun) (finalizeInput, *auditRunCtx, error) {
 	in := finalizeInput{run: run, def: rc.def, suite: rc.suite, baseline: rc.baseline, data: rc.data, seed: rc.seed, source: rc.source,
 		batchIDs: rc.batchIDs, fcQuestions: rc.fc, catalogue: catalogue, l1Library: auditL1Library(rc.baseline, rc.data, catalogue)}
 	if auditTokenFraming != nil {
-		_, in.framed = auditTokenFraming(in.data)
+		_, in.framed = auditTokenFraming(in.data, in.def.Suite.Passive)
 	}
 	return in, rc, nil
 }

@@ -19,12 +19,14 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -243,7 +245,10 @@ func PassiveTokenFraming(referenceID int64, data BaselineData, suite PassiveSuit
 	if stored != nil {
 		var f TokenFraming
 		if err := common.UnmarshalJsonStr(stored.Data, &f); err != nil {
-			common.SysError(common.LogText("fingerprint token framing %d cannot be read; the L1 derivation is used: %v", stored.Id, err))
+			// Every refresh of the framing cache reads it again: logged once.
+			if _, logged := unreadableFramings.LoadOrStore(stored.Id, true); !logged {
+				common.SysError(common.LogText("fingerprint token framing %d cannot be read; the L1 derivation is used: %v", stored.Id, err))
+			}
 		} else if f.Method == FramingMethodChatMeasured && tokenkit.ModelFamily(f.TokenizerModel) == tokenkit.FamilyOpenAI {
 			return &f, nil
 		}
@@ -255,22 +260,35 @@ func PassiveTokenFraming(referenceID int64, data BaselineData, suite PassiveSuit
 	return &f, nil
 }
 
+// unreadableFramings holds the ids of the stored framings whose read error
+// PassiveTokenFraming logged.
+var unreadableFramings sync.Map
+
+// passiveSuiteOr is *suite, or the default passive suite when the method
+// has none (suite nil).
+func passiveSuiteOr(suite *PassiveSuite) PassiveSuite {
+	if suite == nil {
+		return DefaultPassiveSuite()
+	}
+	return *suite
+}
+
 func init() {
 	auditTokenFraming = auditUsageFraming
 }
 
 // auditUsageFraming is the token framing of the audits' usage_inconsistent
 // rule (dr §7.6): the exact local count with the baseline's tokenizer,
-// enabled only when DeriveL1Framing succeeds for the baseline, so a
-// tokenkit encoding that does not match the model's tokenizer cannot raise
-// false flags. The seam has no method argument, so the agreement threshold
-// is the current method's.
-func auditUsageFraming(data BaselineData) (func(text string) (int, bool), bool) {
+// enabled only when DeriveL1Framing succeeds for the baseline under the
+// passive suite of the run's method (suite; the default suite when the
+// method has none), so a tokenkit encoding that does not match the model's
+// tokenizer cannot raise false flags.
+func auditUsageFraming(data BaselineData, suite *PassiveSuite) (func(text string) (int, bool), bool) {
 	tokenizer := baselineTokenizerModel(data)
 	if !framingAllowed(data, tokenizer) {
 		return nil, false
 	}
-	if _, err := DeriveL1Framing(data.L1, tokenizer, DefaultPassiveSuite()); err != nil {
+	if _, err := DeriveL1Framing(data.L1, tokenizer, passiveSuiteOr(suite)); err != nil {
 		return nil, false
 	}
 	return func(text string) (int, bool) { return tokenkit.CountExact(tokenizer, text) }, true
@@ -476,13 +494,14 @@ type FramingProgress struct {
 	Unsupported []string `json:"unsupported,omitempty"`
 }
 
-// framingRunRows are the planned rows of a framing run: every request
-// framingRepeats times, in probe order.
-func framingRunRows(runID int64, probes []framingProbe, now int64) []model.FpRunRequest {
+// framingRunRows are the planned rows of a framing measurement in run
+// runID: every request framingRepeats times, in probe order, numbered from
+// firstSeq.
+func framingRunRows(runID int64, probes []framingProbe, firstSeq int, now int64) []model.FpRunRequest {
 	rows := make([]model.FpRunRequest, 0, framingRepeats*len(probes))
 	for _, p := range probes {
 		for round := 1; round <= framingRepeats; round++ {
-			rows = append(rows, model.FpRunRequest{RunId: runID, Seq: len(rows) + 1, Layer: LayerFraming,
+			rows = append(rows, model.FpRunRequest{RunId: runID, Seq: firstSeq + len(rows), Layer: LayerFraming,
 				SlotRole: model.FpSlotRoleReference, ProbeId: p.ID, Round: round, CreatedAt: now})
 		}
 	}
@@ -490,10 +509,12 @@ func framingRunRows(runID int64, probes []framingProbe, now int64) []model.FpRun
 }
 
 // CreateFramingRun turns a confirmed framing plan into a pending run: it
-// recomputes the plan from the current reference row and settings, refuses
-// when its hash is not planHash, and inserts the fp_runs row (kind framing,
-// path reference, budget line framing, the budget day of now) and its
-// planned fp_run_requests rows in one transaction. The caller starts the
+// recomputes the plan from the current reference row and settings and
+// refuses when its hash is not planHash; then, in one transaction that
+// locks the reference row, it refuses while a framing run of the reference
+// is pending or running, and inserts the fp_runs row (kind framing, path
+// reference, budget line framing; the budget day is the one the run starts
+// on) and its planned fp_run_requests rows. The caller starts the
 // fingerprint_framing task with the run id.
 func CreateFramingRun(ref *model.FpReference, planHash string) (*model.FpRun, error) {
 	plan, err := PlanFramingMeasurement(ref, nil)
@@ -513,13 +534,23 @@ func CreateFramingRun(ref *model.FpReference, planHash string) (*model.FpRun, er
 		return nil, err
 	}
 	run := &model.FpRun{Kind: model.FpRunKindFraming, Path: model.FpPathReference, ModelKey: ref.ModelKey, ReferenceId: ref.Id,
-		Status: model.FpRunStatusPending, PlanHash: plan.Hash, BudgetDay: BudgetDayStart(now), BudgetLine: model.FpBudgetLineFraming,
+		Status: model.FpRunStatusPending, PlanHash: plan.Hash, BudgetLine: model.FpBudgetLineFraming,
 		Progress: string(progress), CreatedAt: now, LogIndex: model.FpLogIndexNone}
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.LockFpReferenceTx(tx, ref.Id); err != nil {
+			return err
+		}
+		running, err := model.HasActiveFpRunOfReferenceTx(tx, model.FpRunKindFraming, ref.Id)
+		if err != nil {
+			return err
+		}
+		if running {
+			return common.NewMessage("A token framing measurement is already running")
+		}
 		if err := model.CreateFpRunTx(tx, run); err != nil {
 			return err
 		}
-		return model.InsertFpRunRequests(tx, framingRunRows(run.Id, framingProbes(profile.Audit), now))
+		return model.InsertFpRunRequests(tx, framingRunRows(run.Id, framingProbes(profile.Audit), 1, now))
 	})
 	if err != nil {
 		return nil, err
@@ -536,6 +567,385 @@ type framingOutcome struct {
 	noUsage int
 }
 
+// framingSession sends the calls of one framing measurement (dp §7.3) as
+// the fp_run_requests rows (layer framing) of run runID: a planned row is
+// marked sent before its request is sent and completed after it with its
+// outcome and its charge (ChargeOf at the reference's list prices), an
+// answer gets an fp_probe_results row (no text), and a call answered
+// without input tokens or failing transiently is retried up to
+// framingMaxRetries times as a new row. A framing run and the framing step
+// of a registration both measure with it; they differ in how a call is
+// budgeted (reserve, settle) and in what the run row records (standalone).
+type framingSession struct {
+	ctx     context.Context
+	runID   int64
+	ref     *model.FpReference
+	profile ReferenceProfile
+	exec    ProbeExecutor
+	price   Price
+	timeout time.Duration
+	now     func() int64
+	// reserve admits a call of worst-case cost worst before its row is
+	// claimed; its error stops the measurement.
+	reserve func(worst float64) error
+	// settle follows every call reserve admitted, with the response, the
+	// executor's error and the row's charge, all zero when the call was
+	// not sent.
+	settle func(worst float64, resp ProbeResponse, sendErr error, charge RequestCharge)
+	// standalone is set for a framing run: a row is claimed only while the
+	// run is running, the claim touches the run's heartbeat, and a charge
+	// is added to the run's usage. A registration keeps its spending in its
+	// own budget.
+	standalone bool
+	nextSeq    int
+}
+
+// worstCharge is the charge of req at its worst case (worstCaseTokens) at
+// price.
+func worstCharge(req ProbeRequest, price Price) RequestCharge {
+	input, output := worstCaseTokens(req)
+	return RequestCharge{InputTokens: input, OutputTokens: output, Estimated: true,
+		USD: (float64(input)*price.InPerM + float64(output)*price.OutPerM) / 1e6}
+}
+
+// measure sends the planned framing rows of the run in order and returns
+// what each request gave.
+func (s *framingSession) measure() (map[string]*framingOutcome, error) {
+	rows, err := model.ListFpRunRequests(s.runID)
+	if err != nil {
+		return nil, err
+	}
+	probes := map[string]framingProbe{}
+	for _, p := range framingProbes(s.profile.Audit) {
+		probes[p.ID] = p
+	}
+	for _, row := range rows {
+		s.nextSeq = max(s.nextSeq, row.Seq+1)
+	}
+	outcomes := map[string]*framingOutcome{}
+	for _, row := range rows {
+		if row.Layer != LayerFraming || row.Status != model.FpRunRequestStatusPlanned || row.ParentSeq != 0 {
+			continue
+		}
+		p, ok := probes[row.ProbeId]
+		if !ok {
+			return nil, fmt.Errorf("fingerprint: framing run %d has an unknown request %q", s.runID, row.ProbeId)
+		}
+		o := outcomes[p.ID]
+		if o == nil {
+			o = &framingOutcome{}
+			outcomes[p.ID] = o
+		}
+		if err := s.repeat(row, framingRequest(p, s.profile, s.ref.ModelKey), o); err != nil {
+			return nil, err
+		}
+	}
+	return outcomes, nil
+}
+
+// repeat sends one repeat of a request, retrying on a new row after an
+// answer without input tokens or a transient failure, and records the
+// repeat's result in o.
+func (s *framingSession) repeat(row model.FpRunRequest, req ProbeRequest, o *framingOutcome) error {
+	for retry := 0; ; retry++ {
+		resp, sendErr, err := s.call(row, req)
+		if err != nil {
+			return err
+		}
+		class := ClassifyE2EFailure(resp, sendErr)
+		switch {
+		case class == FailureNone && resp.Usage.Input != nil && *resp.Usage.Input > 0:
+			o.values = append(o.values, *resp.Usage.Input)
+			return nil
+		case resp.Status == 401 || resp.Status == 403 || resp.Status == 404 || resp.Status >= 300 && resp.Status < 400:
+			return common.NewMessage("Reference {{id}} rejected the request with HTTP {{status}}: {{message}}",
+				map[string]any{"id": s.ref.Id, "status": resp.Status, "message": upstreamDetail(upstreamFailure(resp))})
+		case resp.Status >= 400 && resp.Status < 500 && resp.Status != 408 && resp.Status != 429:
+			o.rejected++
+			return nil
+		}
+		if retry == framingMaxRetries {
+			if class == FailureNone {
+				o.noUsage++
+				return nil
+			}
+			reason := string(class)
+			if sendErr != nil {
+				reason = sendErr.Error()
+			}
+			return common.NewMessage("Reference {{id}} did not answer after {{attempts}} attempts: {{error}}",
+				map[string]any{"id": s.ref.Id, "attempts": retry + 1, "error": reason})
+		}
+		if err := auditSleep(s.ctx, registrationRetryDelays[min(retry, len(registrationRetryDelays)-1)]); err != nil {
+			return err
+		}
+		next := model.FpRunRequest{RunId: s.runID, Seq: s.nextSeq, Layer: LayerFraming, SlotRole: model.FpSlotRoleReference,
+			ProbeId: row.ProbeId, Round: row.Round, Attempts: row.Attempts + 1, CreatedAt: s.now()}
+		rows := []model.FpRunRequest{next}
+		if err := model.InsertFpRunRequests(model.DB, rows); err != nil {
+			return err
+		}
+		s.nextSeq++
+		row = rows[0]
+	}
+}
+
+// call makes one call of row: reserve admits it, the row is marked sent,
+// the request is sent, settle gets its outcome, and the outcome, charge and
+// probe result are written in one transaction (for a framing run, one that
+// locks the run row first). err stops the measurement; sendErr is the
+// executor's error, part of the outcome.
+func (s *framingSession) call(row model.FpRunRequest, req ProbeRequest) (resp ProbeResponse, sendErr, err error) {
+	if err := s.ctx.Err(); err != nil {
+		return resp, nil, err
+	}
+	worst := worstCharge(req, s.price).USD
+	if err := s.reserve(worst); err != nil {
+		return resp, nil, err
+	}
+	attempt := row.Attempts + 1
+	claimed, err := s.claim(row, attempt)
+	if err != nil || !claimed {
+		s.settle(worst, ProbeResponse{}, nil, RequestCharge{})
+		if err == nil {
+			err = fmt.Errorf("fingerprint: framing run %d lost request %d", s.runID, row.Seq)
+		}
+		return resp, nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(s.ctx, s.timeout)
+	resp, sendErr = s.exec.Do(reqCtx, req)
+	cancel()
+	charge := ChargeOf(req, resp, sendErr, s.price)
+	s.settle(worst, resp, sendErr, charge)
+	class := ClassifyE2EFailure(resp, sendErr)
+	now := s.now()
+	fields := map[string]any{"status": model.FpRunRequestStatusFailed, "http_status": resp.Status, "failure_class": string(class),
+		"usage_state": UsageStateOf(resp, sendErr), "input_tokens": charge.InputTokens, "output_tokens": charge.OutputTokens,
+		"cost_usd": charge.USD, "estimated": charge.Estimated, "done_at": now}
+	if class == FailureNone {
+		fields["status"] = model.FpRunRequestStatusAnswered
+		if resp.Usage.Input == nil || *resp.Usage.Input <= 0 {
+			fields["failure_class"] = "invalid_usage"
+		}
+	}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if s.standalone {
+			if _, err := model.LockFpRun(tx, s.runID); err != nil {
+				return err
+			}
+		}
+		if class == FailureNone {
+			usage := resp.Usage
+			results := []model.FpProbeResult{{RunId: s.runID, Layer: LayerFraming, Source: sourceTarget, ProbeId: row.ProbeId,
+				Round: row.Round, RequestIdx: row.Seq, Match: model.FpMatchNotApplicable,
+				Valid:       usage.Input != nil && *usage.Input > 0,
+				InputTokens: tokenColumn(usage.Input), OutputTokens: tokenColumn(usage.Output), CachedTokens: tokenColumn(usage.Cached),
+				ReasoningTokens: tokenColumn(usage.Reasoning), TtftMs: int(resp.TTFT.Milliseconds()),
+				LatencyMs: int(resp.Latency.Milliseconds()), CreatedAt: now}}
+			if err := model.InsertFpProbeResults(tx, results); err != nil {
+				return err
+			}
+			fields["result_id"] = results[0].Id
+		}
+		done, err := model.CompleteFpRunRequest(tx, row.Id, attempt, fields)
+		if err != nil {
+			return err
+		}
+		if !done {
+			return fmt.Errorf("fingerprint: framing run %d lost request %d", s.runID, row.Seq)
+		}
+		if !s.standalone {
+			return nil
+		}
+		return model.AddFpRunUsage(tx, s.runID, model.FpRunUsageDelta{Tokens: charge.InputTokens + charge.OutputTokens,
+			CostUsd: charge.USD, ProbesSent: 1})
+	})
+	return resp, sendErr, err
+}
+
+// claim marks row sent for attempt. For a framing run it does so only
+// while the run is running (a run the maintenance failed as stale stops
+// its worker) and touches the run's heartbeat in the same transaction.
+func (s *framingSession) claim(row model.FpRunRequest, attempt int) (bool, error) {
+	now := s.now()
+	claimed := false
+	err := model.DB.Transaction(func(tx *gorm.DB) (err error) {
+		if s.standalone {
+			run, err := model.LockFpRun(tx, s.runID)
+			if err != nil || run.Status != model.FpRunStatusRunning {
+				return err
+			}
+		}
+		if claimed, err = model.ClaimFpRunRequest(tx, row.Id, attempt, now); err != nil || !claimed || !s.standalone {
+			return err
+		}
+		return model.UpdateFpRunTx(tx, s.runID, map[string]any{"heartbeat_at": now})
+	})
+	return claimed && err == nil, err
+}
+
+// framingRowRequest rebuilds the request of a framing row of a reference
+// with profile, false when the reference is unknown (nil) or the probe is.
+func framingRowRequest(ref *model.FpReference, profile ReferenceProfile, row model.FpRunRequest) (ProbeRequest, bool) {
+	if ref == nil {
+		return ProbeRequest{}, false
+	}
+	for _, p := range framingProbes(profile.Audit) {
+		if p.ID == row.ProbeId {
+			return framingRequest(p, profile, ref.ModelKey), true
+		}
+	}
+	return ProbeRequest{}, false
+}
+
+// closeLostFramingRows closes, with tx, the framing rows of run runID
+// (rows, as read with tx) that an interrupted measurement left: a row sent
+// without an outcome is failed and charged at the worst case of its
+// request, its answer being lost, and a planned row is skipped. ref (nil
+// when it cannot be read) and profile rebuild the requests. It returns what
+// the failed rows add to the run's usage.
+func closeLostFramingRows(tx *gorm.DB, runID int64, rows []model.FpRunRequest, ref *model.FpReference, profile ReferenceProfile, price Price, now int64) (model.FpRunUsageDelta, error) {
+	var usage model.FpRunUsageDelta
+	for _, row := range rows {
+		if row.Layer != LayerFraming || row.Status != model.FpRunRequestStatusSent {
+			continue
+		}
+		charge := RequestCharge{Estimated: true}
+		if req, ok := framingRowRequest(ref, profile, row); ok {
+			charge = worstCharge(req, price)
+		}
+		done, err := model.CompleteFpRunRequest(tx, row.Id, row.Attempts, map[string]any{"status": model.FpRunRequestStatusFailed,
+			"failure_class": string(failureInterrupted), "usage_state": model.FpUsageNone, "input_tokens": charge.InputTokens,
+			"output_tokens": charge.OutputTokens, "cost_usd": charge.USD, "estimated": true, "done_at": now})
+		if err != nil {
+			return usage, err
+		}
+		if done {
+			usage.Tokens += charge.InputTokens + charge.OutputTokens
+			usage.CostUsd += charge.USD
+		}
+	}
+	_, err := model.SkipPlannedFpRunRequestsOfLayer(tx, runID, LayerFraming)
+	return usage, err
+}
+
+// framingUnsupported lists the probes whose every repeat the reference
+// rejected.
+func framingUnsupported(probes []framingProbe, outcomes map[string]*framingOutcome) []string {
+	var ids []string
+	for _, p := range probes {
+		if o := outcomes[p.ID]; o != nil && o.rejected == framingRepeats {
+			ids = append(ids, p.ID)
+		}
+	}
+	return ids
+}
+
+// framingL1Consistent compares the measured C1ByEffort[""] of f with the
+// c1 DeriveL1Framing derives under suite from the L1 vector of data; nil
+// when f has no such value or the baseline allows no derivation.
+func framingL1Consistent(f TokenFraming, data BaselineData, suite PassiveSuite) *bool {
+	c1, ok := f.C1ByEffort[""]
+	if !ok || !framingAllowed(data, f.TokenizerModel) {
+		return nil
+	}
+	derived, err := DeriveL1Framing(data.L1, f.TokenizerModel, suite)
+	if err != nil {
+		return nil
+	}
+	consistent := derived.C1ByEffort[""] == c1
+	return &consistent
+}
+
+// framingResult is a measured framing and, when it is not usable, why. A
+// registration keeps it in its working state until its finalize step
+// stores it.
+type framingResult struct {
+	Framing TokenFraming `json:"framing"`
+	Reason  string       `json:"reason,omitempty"`
+	// Unsupported lists the probes the reference rejected.
+	Unsupported []string `json:"unsupported,omitempty"`
+}
+
+// row is the fp_token_framings row of the result for reference ref,
+// measured by run runID: active, or invalid when the result has a reason.
+func (res *framingResult) row(ref *model.FpReference, runID, now int64) (*model.FpTokenFraming, error) {
+	data, err := common.Marshal(res.Framing)
+	if err != nil {
+		return nil, err
+	}
+	row := &model.FpTokenFraming{ReferenceId: ref.Id, ModelKey: ref.ModelKey, SourceType: ref.SourceType,
+		Method: FramingMethodChatMeasured, Status: model.FpTokenFramingStatusActive, RunId: runID, Data: string(data),
+		CapturedAt: cmp.Or(res.Framing.CapturedAt, now), CreatedAt: now}
+	if res.Reason != "" {
+		row.Status = model.FpTokenFramingStatusInvalid
+	}
+	return row, nil
+}
+
+// stepFraming measures the target's chat framing (dp §7.3) when the plan
+// has the framing layer. The calls are rows of the registration run, made
+// as a framing run makes them, but admitted and settled by the
+// registration's budget (answerCost); the framing stays in the working
+// state until stepFinalize stores it. A measurement cannot be resumed: a
+// step an earlier attempt left unfinished first closes that attempt's rows
+// (closeLostFramingRows) and then measures again from the start.
+func (r *registrationRun) stepFraming() error {
+	if !r.layer(LayerFraming) || r.done(stepFraming) {
+		return nil
+	}
+	r.begin(stepFraming)
+	t := r.target
+	probes := framingProbes(t.own.Audit)
+	price := Price{InPerM: t.ref.PriceInputPerM, OutPerM: t.ref.PriceOutputPerM, Basis: PriceBasisReferenceList}
+	now := r.now()
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		rows, err := model.ListFpRunRequestsTx(tx, r.run.Id)
+		if err != nil {
+			return err
+		}
+		// The rows of an earlier attempt were charged in the registration's
+		// budget, which a resumed run starts from its recorded ceiling.
+		if _, err := closeLostFramingRows(tx, r.run.Id, rows, t.ref, t.own, price, now); err != nil {
+			return err
+		}
+		next := 1
+		for _, row := range rows {
+			next = max(next, row.Seq+1)
+		}
+		return model.InsertFpRunRequests(tx, framingRunRows(r.run.Id, probes, next, now))
+	})
+	if err != nil {
+		return err
+	}
+	s := &framingSession{ctx: r.ctx, runID: r.run.Id, ref: t.ref, profile: t.own, exec: t.exec, price: price,
+		timeout: time.Duration(r.progress.Settings.RequestTimeoutSeconds) * time.Second, now: r.now,
+		reserve: func(worst float64) error { return r.budget.reserve(r.ctx, worst) },
+		settle: func(worst float64, resp ProbeResponse, sendErr error, _ RequestCharge) {
+			usd, input, output := answerCost(t.ref, resp, sendErr, worst)
+			r.budget.settle(worst, usd, input, output)
+			r.advance(1)
+		}}
+	outcomes, err := s.measure()
+	if err != nil {
+		return err
+	}
+	data := BaselineData{ModelKey: t.ref.ModelKey, Profile: t.own, L1: r.state.L1[sourceTarget]}
+	framing, reason := measuredFraming(baselineTokenizerModel(data), t.own.Audit.ReasoningEffort, outcomes, r.now())
+	framing.L1Consistent = framingL1Consistent(framing, data, passiveSuiteOr(r.def.Suite.Passive))
+	r.state.Framing = &framingResult{Framing: framing, Reason: reason, Unsupported: framingUnsupported(probes, outcomes)}
+	return r.commitStep(stepFraming, stepCommit{})
+}
+
+// framingRow is the fp_token_framings row of the framing the run measured,
+// which stepFinalize stores; nil without the framing layer.
+func (r *registrationRun) framingRow() (*model.FpTokenFraming, error) {
+	if r.state.Framing == nil {
+		return nil, nil
+	}
+	return r.state.Framing.row(r.target.ref, r.run.Id, r.now())
+}
+
 // framingRunner executes one framing run.
 type framingRunner struct {
 	ctx      context.Context
@@ -547,27 +957,33 @@ type framingRunner struct {
 	price    Price
 	progress FramingProgress
 	spentUSD float64
-	nextSeq  int
 }
 
-// errFramingInterrupted is the error of a framing run found running at
-// its start: its worker died, and a measurement cannot be resumed.
+// ErrFramingClaimLost is RunFramingMeasurement's error for a run that was
+// no longer pending when it tried to start it: another worker started it,
+// or it was cancelled or failed in between. The run is left alone.
+var ErrFramingClaimLost = errors.New("fingerprint: the framing run is no longer pending")
+
+// errFramingInterrupted is the error of a framing run whose worker died:
+// a measurement cannot be resumed.
 var errFramingInterrupted = common.NewMessage("The framing measurement was interrupted; plan it again")
 
 // RunFramingMeasurement executes the framing run runID (dp §7.3) through
-// Deps.NewExecutor: every planned call is marked sent before it is made and
-// completed after it with its charge (ChargeOf at the reference's list
-// prices), an answer gets an fp_probe_results row (no text), and a call
-// answered without input tokens or failing transiently is retried up to
-// framingMaxRetries times as a new row. The resulting fp_token_framings
-// row is active (the reference's previous active framing superseded), or
-// invalid when two valid repeats differ ("reference source unstable") or a
-// required request yields no value. The run then finishes, and is settled
-// into pool registration, line framing, in the same transaction. A run
-// found running (its worker died) is failed and settled with its sent but
-// unanswered calls charged at their worst case; a finished run is left
-// alone.
-func RunFramingMeasurement(ctx context.Context, runID int64) (err error) {
+// Deps.NewExecutor with a framingSession, after claiming the pending run
+// and booking it on the budget day it starts on; the run's heartbeat is
+// touched with every call. The resulting fp_token_framings row is active
+// (the reference's previous active framing superseded), or invalid when
+// two valid repeats differ ("reference source unstable") or a required
+// request yields no value. The run then finishes, and is settled into pool
+// registration, line framing, in the same transaction.
+//
+// A run that is no longer pending when it is claimed is left alone
+// (ErrFramingClaimLost). A run found running belongs to another worker
+// unless it is stale (framingRunStale): only then is it failed, with
+// errFramingInterrupted returned, and settled with its sent but unanswered
+// calls charged at their worst case; a running run that is not stale, and
+// a finished run, are left alone (nil).
+func RunFramingMeasurement(ctx context.Context, runID int64) error {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		return err
@@ -575,29 +991,42 @@ func RunFramingMeasurement(ctx context.Context, runID int64) (err error) {
 	if run.Kind != model.FpRunKindFraming {
 		return fmt.Errorf("fingerprint: run %d is not a framing measurement", runID)
 	}
+	return runFramingMeasurement(ctx, run)
+}
+
+// runFramingMeasurement is RunFramingMeasurement for the framing run as it
+// was read.
+func runFramingMeasurement(ctx context.Context, run *model.FpRun) (err error) {
+	runID := run.Id
 	r := &framingRunner{ctx: ctx, deps: CurrentDeps(), run: run}
 	switch run.Status {
 	case model.FpRunStatusPending:
 	case model.FpRunStatusRunning:
-		return r.finish(model.FpRunStatusFailed, errFramingInterrupted, nil)
+		ended, err := r.end(model.FpRunStatusFailed, errFramingInterrupted, nil, r.now(), framingRunStale)
+		if err != nil || !ended {
+			return err
+		}
+		return errFramingInterrupted
 	default:
 		return nil
 	}
-	if run.Progress != "" {
-		if err := common.UnmarshalJsonStr(run.Progress, &r.progress); err != nil {
-			return r.finish(model.FpRunStatusFailed, fmt.Errorf("fingerprint: decode the progress of run %d: %w", runID, err), nil)
-		}
+	claimed, err := r.claim()
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return ErrFramingClaimLost
 	}
 	defer func() {
 		if p := recover(); p != nil {
 			common.SysError(common.LogText("fingerprint framing run %d panicked (%T)", runID, p))
-			err = r.finish(model.FpRunStatusFailed, common.NewMessage("The registration stopped because of an internal error"), nil)
+			err = r.finish(model.FpRunStatusFailed, common.NewMessage("The framing measurement stopped because of an internal error"), nil)
 		}
 	}()
 	if err := r.prepare(); err != nil {
 		return r.finish(model.FpRunStatusFailed, err, nil)
 	}
-	outcomes, err := r.measure()
+	outcomes, err := r.session().measure()
 	if err != nil {
 		status := model.FpRunStatusFailed
 		if errors.Is(err, context.Canceled) {
@@ -608,19 +1037,53 @@ func RunFramingMeasurement(ctx context.Context, runID int64) (err error) {
 	framing, reason := measuredFraming(baselineTokenizerModel(BaselineData{ModelKey: r.ref.ModelKey, Profile: r.profile}),
 		r.profile.Audit.ReasoningEffort, outcomes, r.now())
 	framing.L1Consistent = r.l1Consistent(framing)
-	for _, p := range framingProbes(r.profile.Audit) {
-		if o := outcomes[p.ID]; o != nil && o.rejected == framingRepeats {
-			r.progress.Unsupported = append(r.progress.Unsupported, p.ID)
-		}
-	}
-	return r.finish(model.FpRunStatusSucceeded, nil, &framingResult{framing: framing, reason: reason})
+	r.progress.Unsupported = framingUnsupported(framingProbes(r.profile.Audit), outcomes)
+	return r.finish(model.FpRunStatusSucceeded, nil, &framingResult{Framing: framing, Reason: reason})
 }
 
 func (r *framingRunner) now() int64 { return r.deps.Now().Unix() }
 
-// prepare checks the confirmed plan against the current reference and
-// settings, claims the run and builds the executor.
+// framingRunStale reports whether a framing run's worker is gone at now: a
+// running run whose heartbeat (or start) is older than
+// orphanHeartbeatSeconds, or a pending run created that long ago that no
+// worker started.
+func framingRunStale(run *model.FpRun, now int64) bool {
+	cut := now - orphanHeartbeatSeconds
+	switch run.Status {
+	case model.FpRunStatusRunning:
+		return max(run.HeartbeatAt, run.StartedAt) < cut
+	case model.FpRunStatusPending:
+		return run.CreatedAt < cut
+	}
+	return false
+}
+
+// claim moves the pending run to running and books it on the budget day it
+// starts on, false when it is no longer pending.
+func (r *framingRunner) claim() (bool, error) {
+	now := r.now()
+	claimed := false
+	err := model.DB.Transaction(func(tx *gorm.DB) (err error) {
+		if claimed, err = model.ClaimPendingFpRun(tx, r.run.Id, now); err != nil || !claimed {
+			return err
+		}
+		return model.UpdateFpRunTx(tx, r.run.Id, map[string]any{"budget_day": BudgetDayStart(now)})
+	})
+	if err != nil || !claimed {
+		return false, err
+	}
+	r.run.Status, r.run.StartedAt, r.run.HeartbeatAt, r.run.BudgetDay = model.FpRunStatusRunning, now, now, BudgetDayStart(now)
+	return true, nil
+}
+
+// prepare reads the claimed run's progress, checks the confirmed plan
+// against the current reference and settings and builds the executor.
 func (r *framingRunner) prepare() error {
+	if r.run.Progress != "" {
+		if err := common.UnmarshalJsonStr(r.run.Progress, &r.progress); err != nil {
+			return fmt.Errorf("fingerprint: decode the progress of run %d: %w", r.run.Id, err)
+		}
+	}
 	ref, err := model.GetFpReference(r.run.ReferenceId)
 	if err != nil {
 		return err
@@ -642,181 +1105,31 @@ func (r *framingRunner) prepare() error {
 	if r.progress.Settings.RequestTimeoutSeconds < 1 {
 		r.progress.Settings = plan.Settings
 	}
-	claimed := false
-	if err := model.DB.Transaction(func(tx *gorm.DB) (err error) {
-		claimed, err = model.ClaimPendingFpRun(tx, r.run.Id, r.now())
-		return err
-	}); err != nil {
-		return err
-	}
-	if !claimed {
-		return fmt.Errorf("fingerprint: framing run %d is no longer pending", r.run.Id)
-	}
-	r.run.Status = model.FpRunStatusRunning
-	if r.exec, err = r.deps.NewExecutor(ref); err != nil {
-		return err
-	}
-	return nil
+	r.exec, err = r.deps.NewExecutor(ref)
+	return err
 }
 
-// measure sends the planned calls in order and returns what each request
-// gave.
-func (r *framingRunner) measure() (map[string]*framingOutcome, error) {
-	rows, err := model.ListFpRunRequests(r.run.Id)
-	if err != nil {
-		return nil, err
-	}
-	probes := map[string]framingProbe{}
-	for _, p := range framingProbes(r.profile.Audit) {
-		probes[p.ID] = p
-	}
-	for _, row := range rows {
-		r.nextSeq = max(r.nextSeq, row.Seq+1)
-	}
-	outcomes := map[string]*framingOutcome{}
-	for _, row := range rows {
-		if row.Status != model.FpRunRequestStatusPlanned || row.ParentSeq != 0 {
-			continue
-		}
-		p, ok := probes[row.ProbeId]
-		if !ok {
-			return nil, fmt.Errorf("fingerprint: framing run %d has an unknown request %q", r.run.Id, row.ProbeId)
-		}
-		o := outcomes[p.ID]
-		if o == nil {
-			o = &framingOutcome{}
-			outcomes[p.ID] = o
-		}
-		if err := r.repeat(row, framingRequest(p, r.profile, r.ref.ModelKey), o); err != nil {
-			return nil, err
-		}
-	}
-	return outcomes, nil
-}
-
-// repeat sends one repeat of a request, retrying on a new row after an
-// answer without input tokens or a transient failure, and records the
-// repeat's result in o.
-func (r *framingRunner) repeat(row model.FpRunRequest, req ProbeRequest, o *framingOutcome) error {
-	for retry := 0; ; retry++ {
-		resp, sendErr, err := r.call(row, req)
-		if err != nil {
-			return err
-		}
-		class := ClassifyE2EFailure(resp, sendErr)
-		switch {
-		case class == FailureNone && resp.Usage.Input != nil && *resp.Usage.Input > 0:
-			o.values = append(o.values, *resp.Usage.Input)
+// session is the framingSession of the run: the run's own spending against
+// the plan's cap admits a call.
+func (r *framingRunner) session() *framingSession {
+	return &framingSession{ctx: r.ctx, runID: r.run.Id, ref: r.ref, profile: r.profile, exec: r.exec, price: r.price,
+		timeout: time.Duration(r.progress.Settings.RequestTimeoutSeconds) * time.Second, now: r.now, standalone: true,
+		reserve: func(worst float64) error {
+			if r.spentUSD+worst > r.progress.MaxUSD {
+				return common.NewMessage("The registration budget of {{max}} USD is exhausted", map[string]any{"max": r.progress.MaxUSD})
+			}
 			return nil
-		case resp.Status == 401 || resp.Status == 403 || resp.Status == 404 || resp.Status >= 300 && resp.Status < 400:
-			return common.NewMessage("Reference {{id}} rejected the request with HTTP {{status}}: {{message}}",
-				map[string]any{"id": r.ref.Id, "status": resp.Status, "message": upstreamDetail(upstreamFailure(resp))})
-		case resp.Status >= 400 && resp.Status < 500 && resp.Status != 408 && resp.Status != 429:
-			o.rejected++
-			return nil
-		}
-		if retry == framingMaxRetries {
-			if class == FailureNone {
-				o.noUsage++
-				return nil
-			}
-			reason := string(class)
-			if sendErr != nil {
-				reason = sendErr.Error()
-			}
-			return common.NewMessage("Reference {{id}} did not answer after {{attempts}} attempts: {{error}}",
-				map[string]any{"id": r.ref.Id, "attempts": retry + 1, "error": reason})
-		}
-		if err := auditSleep(r.ctx, registrationRetryDelays[min(retry, len(registrationRetryDelays)-1)]); err != nil {
-			return err
-		}
-		next := model.FpRunRequest{RunId: r.run.Id, Seq: r.nextSeq, Layer: LayerFraming, SlotRole: model.FpSlotRoleReference,
-			ProbeId: row.ProbeId, Round: row.Round, Attempts: row.Attempts + 1, CreatedAt: r.now()}
-		rows := []model.FpRunRequest{next}
-		if err := model.InsertFpRunRequests(model.DB, rows); err != nil {
-			return err
-		}
-		r.nextSeq++
-		row = rows[0]
+		},
+		settle: func(_ float64, _ ProbeResponse, _ error, charge RequestCharge) { r.spentUSD += charge.USD },
 	}
-}
-
-// call makes one call of row: the row is marked sent first, then the
-// request is sent and its outcome, charge and probe result written in one
-// transaction that locks the run row first. err stops the run; sendErr is
-// the executor's error, part of the outcome.
-func (r *framingRunner) call(row model.FpRunRequest, req ProbeRequest) (resp ProbeResponse, sendErr, err error) {
-	if err := r.ctx.Err(); err != nil {
-		return resp, nil, err
-	}
-	worstIn, worstOut := worstCaseTokens(req)
-	worst := (float64(worstIn)*r.price.InPerM + float64(worstOut)*r.price.OutPerM) / 1e6
-	if r.spentUSD+worst > r.progress.MaxUSD {
-		return resp, nil, common.NewMessage("The registration budget of {{max}} USD is exhausted", map[string]any{"max": r.progress.MaxUSD})
-	}
-	attempt := row.Attempts + 1
-	var claimed bool
-	if err := model.DB.Transaction(func(tx *gorm.DB) (err error) {
-		claimed, err = model.ClaimFpRunRequest(tx, row.Id, attempt, r.now())
-		return err
-	}); err != nil {
-		return resp, nil, err
-	}
-	if !claimed {
-		return resp, nil, fmt.Errorf("fingerprint: framing run %d lost request %d", r.run.Id, row.Seq)
-	}
-	reqCtx, cancel := context.WithTimeout(r.ctx, time.Duration(r.progress.Settings.RequestTimeoutSeconds)*time.Second)
-	resp, sendErr = r.exec.Do(reqCtx, req)
-	cancel()
-	charge := ChargeOf(req, resp, sendErr, r.price)
-	r.spentUSD += charge.USD
-	class := ClassifyE2EFailure(resp, sendErr)
-	now := r.now()
-	fields := map[string]any{"status": model.FpRunRequestStatusFailed, "http_status": resp.Status, "failure_class": string(class),
-		"usage_state": UsageStateOf(resp, sendErr), "input_tokens": charge.InputTokens, "output_tokens": charge.OutputTokens,
-		"cost_usd": charge.USD, "estimated": charge.Estimated, "done_at": now}
-	if class == FailureNone {
-		fields["status"] = model.FpRunRequestStatusAnswered
-		if resp.Usage.Input == nil || *resp.Usage.Input <= 0 {
-			fields["failure_class"] = "invalid_usage"
-		}
-	}
-	err = model.DB.Transaction(func(tx *gorm.DB) error {
-		if _, err := model.LockFpRun(tx, r.run.Id); err != nil {
-			return err
-		}
-		if class == FailureNone {
-			usage := resp.Usage
-			results := []model.FpProbeResult{{RunId: r.run.Id, Layer: LayerFraming, Source: sourceTarget, ProbeId: row.ProbeId,
-				Round: row.Round, RequestIdx: row.Seq, Match: model.FpMatchNotApplicable,
-				Valid:       usage.Input != nil && *usage.Input > 0,
-				InputTokens: tokenColumn(usage.Input), OutputTokens: tokenColumn(usage.Output), CachedTokens: tokenColumn(usage.Cached),
-				ReasoningTokens: tokenColumn(usage.Reasoning), TtftMs: int(resp.TTFT.Milliseconds()),
-				LatencyMs: int(resp.Latency.Milliseconds()), CreatedAt: now}}
-			if err := model.InsertFpProbeResults(tx, results); err != nil {
-				return err
-			}
-			fields["result_id"] = results[0].Id
-		}
-		done, err := model.CompleteFpRunRequest(tx, row.Id, attempt, fields)
-		if err != nil {
-			return err
-		}
-		if !done {
-			return fmt.Errorf("fingerprint: framing run %d lost request %d", r.run.Id, row.Seq)
-		}
-		return model.AddFpRunUsage(tx, r.run.Id, model.FpRunUsageDelta{Tokens: charge.InputTokens + charge.OutputTokens,
-			CostUsd: charge.USD, ProbesSent: 1})
-	})
-	return resp, sendErr, err
 }
 
 // l1Consistent compares the measured C1ByEffort[""] with the L1-derived c1
-// of the reference's newest active or stale baseline; nil when there is no
-// such baseline or no derivation.
+// of the reference's newest active or stale baseline, under the active
+// method's passive suite (the default one when it has none); nil when there
+// is no such baseline or no derivation.
 func (r *framingRunner) l1Consistent(f TokenFraming) *bool {
-	c1, ok := f.C1ByEffort[""]
-	if !ok {
+	if _, ok := f.C1ByEffort[""]; !ok {
 		return nil
 	}
 	baselines, err := model.ListFpBaselinesByStatusTx(model.DB, r.ref.ModelKey,
@@ -824,20 +1137,19 @@ func (r *framingRunner) l1Consistent(f TokenFraming) *bool {
 	if err != nil {
 		return nil
 	}
+	suite, _, err := activePassiveSuite()
+	if err != nil {
+		suite = nil
+	}
 	for _, b := range baselines { // newest first
 		if b.ReferenceId != r.ref.Id {
 			continue
 		}
 		var data BaselineData
-		if err := common.UnmarshalJsonStr(string(b.Data), &data); err != nil || !framingAllowed(data, f.TokenizerModel) {
+		if err := common.UnmarshalJsonStr(string(b.Data), &data); err != nil {
 			return nil
 		}
-		derived, err := DeriveL1Framing(data.L1, f.TokenizerModel, DefaultPassiveSuite())
-		if err != nil {
-			return nil
-		}
-		consistent := derived.C1ByEffort[""] == c1
-		return &consistent
+		return framingL1Consistent(f, data, passiveSuiteOr(suite))
 	}
 	return nil
 }
@@ -911,20 +1223,25 @@ func measuredFraming(tokenizerModel, auditEffort string, outcomes map[string]*fr
 	return f, ""
 }
 
-// framingResult is the framing a successful run stores.
-type framingResult struct {
-	framing TokenFraming
-	reason  string
+// finish ends the run (end) and returns runErr, or the error of recording
+// the end of a successful run.
+func (r *framingRunner) finish(status string, runErr error, result *framingResult) error {
+	_, err := r.end(status, runErr, result, r.now(), nil)
+	if runErr != nil {
+		return runErr
+	}
+	return err
 }
 
-// finish ends the run with status (and the error of a failure), storing
-// the framing of a measured run, and settles it, in one transaction that
-// locks the run row first: the sent calls left without an outcome are
-// failed and charged at their worst case, the planned ones skipped, the
+// end ends the run at now with status (and the error of a failure),
+// storing the framing of a measured run, and settles it, in one
+// transaction that locks the run row first: the framing rows left without
+// an outcome are closed (closeLostFramingRows) and charged to the run, the
 // fp_token_framings row written, the run finished and settled into pool
-// registration. It returns runErr.
-func (r *framingRunner) finish(status string, runErr error, result *framingResult) error {
-	now := r.now()
+// registration. A run that is no longer pending or running is left alone,
+// and so is one guard refuses (nil accepts any). It reports whether it
+// ended the run; err is the error of the transaction, which is logged.
+func (r *framingRunner) end(status string, runErr error, result *framingResult, now int64, guard func(run *model.FpRun, now int64) bool) (bool, error) {
 	// Read before the transaction: SQLite has one connection, which the
 	// transaction holds.
 	r.loadReference()
@@ -935,6 +1252,7 @@ func (r *framingRunner) finish(status string, runErr error, result *framingResul
 			text = string([]rune(text)[:maxRunErrorRunes])
 		}
 	}
+	ended := false
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		run, err := model.LockFpRun(tx, r.run.Id)
 		if err != nil {
@@ -943,57 +1261,32 @@ func (r *framingRunner) finish(status string, runErr error, result *framingResul
 		if run.Status != model.FpRunStatusPending && run.Status != model.FpRunStatusRunning {
 			return nil
 		}
+		if guard != nil && !guard(run, now) {
+			return nil
+		}
 		if run.Progress != "" && r.progress.PlanHash == "" {
 			_ = common.UnmarshalJsonStr(run.Progress, &r.progress)
 		}
-		var usage model.FpRunUsageDelta
 		rows, err := model.ListFpRunRequestsTx(tx, run.Id)
 		if err != nil {
 			return err
 		}
-		for _, row := range rows {
-			if row.Status != model.FpRunRequestStatusSent {
-				continue
-			}
-			// The call was written and its answer lost: charged at the
-			// worst case of its request.
-			charge := RequestCharge{Estimated: true}
-			if req, ok := r.rowRequest(row); ok {
-				charge.InputTokens, charge.OutputTokens = worstCaseTokens(req)
-				charge.USD = (float64(charge.InputTokens)*r.price.InPerM + float64(charge.OutputTokens)*r.price.OutPerM) / 1e6
-			}
-			done, err := model.CompleteFpRunRequest(tx, row.Id, row.Attempts, map[string]any{"status": model.FpRunRequestStatusFailed,
-				"failure_class": string(failureInterrupted), "usage_state": model.FpUsageNone, "input_tokens": charge.InputTokens,
-				"output_tokens": charge.OutputTokens, "cost_usd": charge.USD, "estimated": true, "done_at": now})
-			if err != nil {
-				return err
-			}
-			if done {
-				usage.Tokens += charge.InputTokens + charge.OutputTokens
-				usage.CostUsd += charge.USD
-			}
+		usage, err := closeLostFramingRows(tx, run.Id, rows, r.ref, r.profile, r.price, now)
+		if err != nil {
+			return err
 		}
 		if err := model.AddFpRunUsage(tx, run.Id, usage); err != nil {
 			return err
 		}
-		if _, err := model.SkipPlannedFpRunRequests(tx, run.Id); err != nil {
-			return err
-		}
 		if result != nil {
-			data, err := common.Marshal(result.framing)
+			row, err := result.row(r.ref, run.Id, now)
 			if err != nil {
 				return err
-			}
-			row := &model.FpTokenFraming{ReferenceId: run.ReferenceId, ModelKey: run.ModelKey, SourceType: r.ref.SourceType,
-				Method: FramingMethodChatMeasured, Status: model.FpTokenFramingStatusActive, RunId: run.Id, Data: string(data),
-				CapturedAt: now, CreatedAt: now}
-			if result.reason != "" {
-				row.Status = model.FpTokenFramingStatusInvalid
 			}
 			if err := model.StoreFpTokenFramingTx(tx, row); err != nil {
 				return err
 			}
-			r.progress.FramingID, r.progress.FramingStatus, r.progress.Reason = row.Id, row.Status, result.reason
+			r.progress.FramingID, r.progress.FramingStatus, r.progress.Reason = row.Id, row.Status, result.Reason
 		}
 		progress, err := common.Marshal(r.progress)
 		if err != nil {
@@ -1003,19 +1296,20 @@ func (r *framingRunner) finish(status string, runErr error, result *framingResul
 			"progress": string(progress)}); err != nil {
 			return err
 		}
-		_, err = SettleRun(tx, run.Id, now)
-		return err
+		if _, err := SettleRun(tx, run.Id, now); err != nil {
+			return err
+		}
+		ended = true
+		return nil
 	})
 	if err != nil {
 		common.SysError(common.LogText("fingerprint framing run %d: cannot record its end: %v", r.run.Id, err))
-		if runErr == nil {
-			return err
-		}
+		return false, err
 	}
-	if runErr != nil {
+	if ended && runErr != nil {
 		common.SysError(common.LogText("fingerprint framing run %d %s: %s", r.run.Id, status, text))
 	}
-	return runErr
+	return ended, nil
 }
 
 // loadReference reads the run's reference, its profile and prices when
@@ -1037,16 +1331,33 @@ func (r *framingRunner) loadReference() {
 	r.price = Price{InPerM: ref.PriceInputPerM, OutPerM: ref.PriceOutputPerM, Basis: PriceBasisReferenceList}
 }
 
-// rowRequest rebuilds the request of a run request row, false when the
-// reference (see loadReference) or the probe is unknown.
-func (r *framingRunner) rowRequest(row model.FpRunRequest) (ProbeRequest, bool) {
-	if r.ref == nil {
-		return ProbeRequest{}, false
+// failStaleFramingRuns fails, as interrupted, the framing runs whose worker
+// is gone at now (framingRunStale, checked again under the run's row lock),
+// settling each with its lost calls charged at their worst case, and
+// returns how many it failed. It goes on past a run it cannot end.
+func failStaleFramingRuns(ctx context.Context, now int64) (int, error) {
+	runs, err := model.ListFpRunsByStatus([]string{model.FpRunKindFraming},
+		[]string{model.FpRunStatusPending, model.FpRunStatusRunning}, maintenanceSettleLimit)
+	if err != nil {
+		return 0, err
 	}
-	for _, p := range framingProbes(r.profile.Audit) {
-		if p.ID == row.ProbeId {
-			return framingRequest(p, r.profile, r.ref.ModelKey), true
+	failed := 0
+	var errs []error
+	for i := range runs {
+		if err := ctx.Err(); err != nil {
+			return failed, errors.Join(append(errs, err)...)
+		}
+		if !framingRunStale(&runs[i], now) {
+			continue
+		}
+		r := &framingRunner{ctx: ctx, deps: CurrentDeps(), run: &runs[i]}
+		ended, err := r.end(model.FpRunStatusFailed, errFramingInterrupted, nil, now, framingRunStale)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if ended {
+			failed++
 		}
 	}
-	return ProbeRequest{}, false
+	return failed, errors.Join(errs...)
 }

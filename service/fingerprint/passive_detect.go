@@ -21,6 +21,7 @@ package fingerprint
 import (
 	"cmp"
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
@@ -458,9 +459,12 @@ type PassiveMaintenanceResult struct {
 	StateRefreshes int `json:"state_refreshes"`
 	// RolledUpRows counts the hourly rows merged into daily rows;
 	// DeletedRows the daily rows and alarms the retention deleted.
-	RolledUpRows  int64  `json:"rolled_up_rows"`
-	DeletedRows   int64  `json:"deleted_rows"`
-	MethodVersion string `json:"method_version"`
+	RolledUpRows int64 `json:"rolled_up_rows"`
+	DeletedRows  int64 `json:"deleted_rows"`
+	// FramingRunsFailed counts the stale framing runs failed as
+	// interrupted.
+	FramingRunsFailed int    `json:"framing_runs_failed"`
+	MethodVersion     string `json:"method_version"`
 }
 
 // activePassiveSuite is the passive suite of the active method version,
@@ -482,40 +486,57 @@ func activePassiveSuite() (*PassiveSuite, string, error) {
 // it evaluates the detectors over every node's hourly rows and handles the
 // alarms (first the unexpired ones left without an action, then the new
 // firings, then RefreshModelState for every model with a new flagged
-// episode); it then rolls old hourly rows up into daily rows and applies
-// the retention of daily rows and alarms. ctx is honoured between pairs
-// and batches.
+// episode); it fails the stale framing runs (failStaleFramingRuns); it
+// then rolls old hourly rows up into daily rows and applies the retention
+// of daily rows and alarms. A failing part does not keep the later ones
+// from running; the errors are returned joined. ctx is honoured between
+// pairs and batches, and a cancelled ctx stops the run.
 func RunPassiveMaintenance(ctx context.Context, now int64) (PassiveMaintenanceResult, error) {
 	var result PassiveMaintenanceResult
+	var errs []error
 	s := operation_setting.GetFingerprintSetting()
 	suite, version, err := activePassiveSuite()
-	if err != nil {
-		return result, err
-	}
 	result.MethodVersion = version
-	if s.Enabled && suite != nil {
+	if err != nil {
+		errs = append(errs, err)
+	} else if s.Enabled && suite != nil {
 		firings, pairs, err := detectPassive(ctx, *suite, now)
 		if err != nil {
-			return result, err
-		}
-		result.Pairs, result.Fired = pairs, len(firings)
-		h := passiveAlarmHandler{ctx: ctx, now: now, suite: *suite, settings: s, version: version, result: &result,
-			flagModels: map[string]bool{}}
-		if err := h.handle(firings); err != nil {
-			return result, err
+			errs = append(errs, err)
+		} else {
+			result.Pairs, result.Fired = pairs, len(firings)
+			h := passiveAlarmHandler{ctx: ctx, now: now, suite: *suite, settings: s, version: version, result: &result,
+				flagModels: map[string]bool{}}
+			if err := h.handle(firings); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return result, errors.Join(append(errs, err)...)
+	}
+	failed, err := failStaleFramingRuns(ctx, now)
+	result.FramingRunsFailed = failed
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return result, errors.Join(append(errs, err)...)
 	}
 	rolled, err := rollupPassiveStats(ctx, s, now)
 	result.RolledUpRows = rolled
 	if err != nil {
-		return result, err
+		errs = append(errs, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return result, errors.Join(append(errs, err)...)
 	}
 	deleted, err := applyPassiveRetention(ctx, s, now)
 	result.DeletedRows = deleted
-	return result, err
+	if err != nil {
+		errs = append(errs, err)
+	}
+	return result, errors.Join(errs...)
 }
 
 // detectPassive reads the windows of every node's hourly rows in pages and
@@ -586,7 +607,9 @@ func statisticText(statistic map[string]any) string {
 
 // handle recovers the unexpired alarms left without an action, handles the
 // firings and refreshes the state of every model with a new flagged
-// episode.
+// episode. An alarm, firing or model that fails is left for the next run
+// and does not stop the others; the errors are returned joined. Without
+// the audited models no alarm is handled, and a cancelled ctx stops it.
 func (h *passiveAlarmHandler) handle(firings []PassiveFiring) error {
 	targets, err := AuditedModels(h.now)
 	if err != nil {
@@ -598,47 +621,31 @@ func (h *passiveAlarmHandler) handle(firings []PassiveFiring) error {
 			h.targets[t.ModelKey] = t
 		}
 	}
+	var errs []error
+	stopped := func() error {
+		if err := h.ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		return nil
+	}
 	pending, err := model.ListUnhandledFpPassiveAlarms(h.now, passiveRecoveryLimit)
 	if err != nil {
-		return err
+		errs = append(errs, err)
 	}
 	for i := range pending {
-		if err := h.ctx.Err(); err != nil {
+		if err := stopped(); err != nil {
 			return err
 		}
 		if err := h.act(&pending[i]); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	ttl := int64(h.suite.FlagTTLHours) * secondsPerHour
 	for _, f := range firings {
-		if err := h.ctx.Err(); err != nil {
+		if err := stopped(); err != nil {
 			return err
 		}
-		statistic := statisticText(f.Statistic)
-		open, err := model.OpenFpPassiveAlarm(f.ModelKey, f.ChannelID, f.Detector, h.now)
-		if err != nil {
-			return err
-		}
-		if open != nil && open.Action != "" {
-			if err := model.RefreshFpPassiveAlarm(open.Id, map[string]any{"last_seen_at": h.now, "expires_at": h.now + ttl,
-				"statistic": statistic, "p_value": f.PValue}); err != nil {
-				return err
-			}
-			continue
-		}
-		alarm := open
-		if alarm == nil {
-			cStart, cEnd, _, _ := PassiveWindows(h.suite, h.now)
-			alarm = &model.FpPassiveAlarm{ModelKey: f.ModelKey, ChannelId: f.ChannelID, Detector: f.Detector,
-				ExpiresAt: h.now + ttl, Flag: f.Flag, MethodVersion: h.version, WindowStart: cStart,
-				WindowEnd: cEnd + secondsPerHour, PValue: f.PValue, Statistic: statistic, CreatedAt: h.now, LastSeenAt: h.now}
-			if err := model.CreateFpPassiveAlarm(alarm); err != nil {
-				return err
-			}
-		}
-		if err := h.act(alarm); err != nil {
-			return err
+		if err := h.fire(f); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if h.enqueueFailed > 0 {
@@ -653,15 +660,44 @@ func (h *passiveAlarmHandler) handle(firings []PassiveFiring) error {
 	}
 	slices.Sort(models)
 	for _, m := range models {
-		if err := h.ctx.Err(); err != nil {
+		if err := stopped(); err != nil {
 			return err
 		}
 		if err := RefreshModelState(h.ctx, m, h.now); err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		h.result.StateRefreshes++
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// fire records one firing: it refreshes the open alarm of its model,
+// channel and detector when that one already has an action, and otherwise
+// creates the alarm (or takes the open one left without an action) and
+// acts on it.
+func (h *passiveAlarmHandler) fire(f PassiveFiring) error {
+	ttl := int64(h.suite.FlagTTLHours) * secondsPerHour
+	statistic := statisticText(f.Statistic)
+	open, err := model.OpenFpPassiveAlarm(f.ModelKey, f.ChannelID, f.Detector, h.now)
+	if err != nil {
+		return err
+	}
+	if open != nil && open.Action != "" {
+		return model.RefreshFpPassiveAlarm(open.Id, map[string]any{"last_seen_at": h.now, "expires_at": h.now + ttl,
+			"statistic": statistic, "p_value": f.PValue})
+	}
+	alarm := open
+	if alarm == nil {
+		cStart, cEnd, _, _ := PassiveWindows(h.suite, h.now)
+		alarm = &model.FpPassiveAlarm{ModelKey: f.ModelKey, ChannelId: f.ChannelID, Detector: f.Detector,
+			ExpiresAt: h.now + ttl, Flag: f.Flag, MethodVersion: h.version, WindowStart: cStart,
+			WindowEnd: cEnd + secondsPerHour, PValue: f.PValue, Statistic: statistic, CreatedAt: h.now, LastSeenAt: h.now}
+		if err := model.CreateFpPassiveAlarm(alarm); err != nil {
+			return err
+		}
+	}
+	return h.act(alarm)
 }
 
 // act decides and records the action of an alarm with an empty action: a
@@ -796,8 +832,8 @@ func rollupPassiveStats(ctx context.Context, s *operation_setting.FingerprintSet
 }
 
 // applyPassiveRetention deletes the daily rows older than
-// passive_retention_days in batches, and the alarms that expired before
-// that, and returns how many rows it deleted.
+// passive_retention_days in batches, and the alarms last seen before that,
+// and returns how many rows it deleted.
 func applyPassiveRetention(ctx context.Context, s *operation_setting.FingerprintSetting, now int64) (int64, error) {
 	if s.PassiveRetentionDays < 1 {
 		return 0, nil
