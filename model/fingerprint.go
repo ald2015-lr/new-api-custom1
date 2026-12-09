@@ -958,14 +958,16 @@ type FpAuditTarget struct {
 	// Family is the vendor family ('' = the baseline vendor); AuditGroup the
 	// audited user group ('' = "default"); AuditProtocol overrides the
 	// baseline protocol ('' = no override); AuditsPerDay overrides the
-	// setting audits_per_model_per_day (0 = the setting).
-	Family        string `json:"family" gorm:"type:varchar(64);not null;default:''"`
-	AuditGroup    string `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
-	AuditProtocol string `json:"audit_protocol" gorm:"type:varchar(32);not null;default:''"`
-	AuditsPerDay  int    `json:"audits_per_day" gorm:"not null;default:0"`
-	Enabled       bool   `json:"enabled" gorm:"not null"`
-	CreatedAt     int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
-	UpdatedAt     int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	// setting audits_per_model_per_day (0 = the setting); AuditIntervalDays
+	// overrides the setting audit_interval_days (0 = the setting).
+	Family            string `json:"family" gorm:"type:varchar(64);not null;default:''"`
+	AuditGroup        string `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
+	AuditProtocol     string `json:"audit_protocol" gorm:"type:varchar(32);not null;default:''"`
+	AuditsPerDay      int    `json:"audits_per_day" gorm:"not null;default:0"`
+	AuditIntervalDays int    `json:"audit_interval_days" gorm:"not null;default:0"`
+	Enabled           bool   `json:"enabled" gorm:"not null"`
+	CreatedAt         int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt         int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
@@ -2632,6 +2634,17 @@ func CountFpSpendingScheduledRunsTx(tx *gorm.DB, auditTargetID, from, to int64) 
 		FpRunKindE2E, auditTargetID, FpTriggerScheduled, from, to).
 		Where("(status <> ? OR probes_sent > 0)", FpRunStatusCancelled).Count(&count).Error
 	return count, err
+}
+
+// ListFpScheduledRunReasonsTx returns the decision_reason of every e2e run
+// of the audit target with trigger kind scheduled and scheduled_at in
+// [from, to), whatever its status, read with tx: why the runs of an audit
+// window ended without an audit.
+func ListFpScheduledRunReasonsTx(tx *gorm.DB, auditTargetID, from, to int64) ([]string, error) {
+	reasons := []string{}
+	err := tx.Model(&FpRun{}).Where("kind = ? AND audit_target_id = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+		FpRunKindE2E, auditTargetID, FpTriggerScheduled, from, to).Order("id").Pluck("decision_reason", &reasons).Error
+	return reasons, err
 }
 
 // TouchFpRun writes heartbeat_at and progress of a running run, the

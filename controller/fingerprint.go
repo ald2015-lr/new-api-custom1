@@ -1896,7 +1896,9 @@ type fingerprintAuditTargetRequest struct {
 	AuditGroup    string `json:"audit_group"`
 	AuditProtocol string `json:"audit_protocol"`
 	AuditsPerDay  int    `json:"audits_per_day"`
-	Enabled       *bool  `json:"enabled"`
+	// AuditIntervalDays is 0 (the setting audit_interval_days) to 30.
+	AuditIntervalDays int   `json:"audit_interval_days"`
+	Enabled           *bool `json:"enabled"`
 }
 
 // fingerprintAuditTargetResponse is an audit target with what the audit
@@ -1916,9 +1918,13 @@ var fingerprintAuditProtocols = []string{
 	string(fingerprint.ProtocolAnthropic), string(fingerprint.ProtocolGemini),
 }
 
-// fingerprintMaxAuditsPerDay bounds a target's audits_per_day as the
-// setting audits_per_model_per_day is bounded.
-const fingerprintMaxAuditsPerDay = 48
+// fingerprintMaxAuditsPerDay and fingerprintMaxAuditIntervalDays bound a
+// target's audits_per_day and audit_interval_days as the settings
+// audits_per_model_per_day and audit_interval_days are bounded.
+const (
+	fingerprintMaxAuditsPerDay      = 48
+	fingerprintMaxAuditIntervalDays = 30
+)
 
 // ListFingerprintAuditTargets lists the audit targets with the planner's
 // view of the enabled ones (cached for up to a minute).
@@ -2001,6 +2007,9 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	if all || present["audits_per_day"] {
 		target.AuditsPerDay = req.AuditsPerDay
 	}
+	if all || present["audit_interval_days"] {
+		target.AuditIntervalDays = req.AuditIntervalDays
+	}
 	if present["enabled"] && req.Enabled != nil {
 		target.Enabled = *req.Enabled
 	}
@@ -2027,7 +2036,7 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	err = model.UpdateFpAuditTarget(existing.Id, map[string]any{
 		"model_key": target.ModelKey, "public_name": target.PublicName, "family": target.Family,
 		"audit_group": target.AuditGroup, "audit_protocol": target.AuditProtocol,
-		"audits_per_day": target.AuditsPerDay, "enabled": target.Enabled,
+		"audits_per_day": target.AuditsPerDay, "audit_interval_days": target.AuditIntervalDays, "enabled": target.Enabled,
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -2062,6 +2071,9 @@ func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
 	case t.AuditsPerDay < 0 || t.AuditsPerDay > fingerprintMaxAuditsPerDay:
 		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}",
 			map[string]any{"field": "audits_per_day", "min": 0, "max": fingerprintMaxAuditsPerDay})
+	case t.AuditIntervalDays < 0 || t.AuditIntervalDays > fingerprintMaxAuditIntervalDays:
+		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}",
+			map[string]any{"field": "audit_interval_days", "min": 0, "max": fingerprintMaxAuditIntervalDays})
 	}
 	return nil
 }

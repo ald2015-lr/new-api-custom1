@@ -230,6 +230,8 @@ fingerprint.budget_confirm_overdraft_subject: "模型指纹审计：复核审计
 fingerprint.budget_confirm_overdraft_content: "复核审计总会执行；{{.Day}} 的复核审计使 {{.Pool}} 预算超出上限 {{.Over}}。"
 fingerprint.reference_unpriced_subject: "模型指纹审计：参考源 {{.Reference}} 没有单价"
 fingerprint.reference_unpriced_content: "预算上限按美元计算，但模型 {{.Model}} 的基准所用的参考源 {{.Reference}} 输入或输出单价为 0，或已被删除。该模型的端到端审计、渠道诊断和漂移检查不会开始，复核审计照常执行。请填写参考源的每百万 token 单价。"
+fingerprint.audit_window_missed_subject: "模型指纹审计：模型 {{.Model}} 有一个周期没有定期审计"
+fingerprint.audit_window_missed_content: "模型 {{.Model}} 每 {{.Days}} 天审计一次，但从 {{.Start}}（UTC）开始的 {{.Days}} 天周期结束时没有做成定期审计：每一天都被预算、复核审计或停机占掉了。这个周期不补，下个周期照常安排。经常出现时请调高预算或检查服务器。"
 fingerprint.method_incompatible_subject: "模型指纹审计：模型 {{.Model}} 的基准与审计方法不兼容"
 fingerprint.method_incompatible_content: "模型 {{.Model}} 的基准 {{.Baseline}} 与方法版本 {{.Version}} 不兼容，该模型暂不审计。请登记新的基准，或启用兼容的方法版本。"
 fingerprint.lineup_review_pending_subject: "模型指纹审计：LINEUP 探针批次待审核"

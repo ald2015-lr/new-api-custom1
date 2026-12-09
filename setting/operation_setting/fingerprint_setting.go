@@ -45,8 +45,14 @@ type FingerprintSetting struct {
 	Enabled bool `json:"enabled"`
 	// StrictMode adds the same-history lineup test to each audit.
 	StrictMode bool `json:"strict_mode"`
-	// AuditsPerModelPerDay is how many end-to-end audits each model gets.
+	// AuditsPerModelPerDay is how many end-to-end audits each model gets a
+	// day while it is audited every day (AuditIntervalDays 1).
 	AuditsPerModelPerDay int `json:"audits_per_model_per_day"`
+	// AuditIntervalDays is N: each audit target gets one scheduled audit per
+	// window of N UTC days (1: every day, AuditsPerModelPerDay audits). A
+	// target may set its own; it takes effect only under a method version
+	// with an interval rule.
+	AuditIntervalDays int `json:"audit_interval_days"`
 	// AlphaAudit is the significance level of one audit; AlphaMonitor that of
 	// the e-value monitor; BHQ the false discovery rate of the daily
 	// Benjamini-Hochberg pass.
@@ -182,6 +188,7 @@ var defaultFingerprintSetting = FingerprintSetting{
 	Enabled:                      false,
 	StrictMode:                   true,
 	AuditsPerModelPerDay:         2,
+	AuditIntervalDays:            1,
 	AlphaAudit:                   0.01,
 	AlphaMonitor:                 0.01,
 	BHQ:                          0.05,
@@ -304,6 +311,7 @@ var fingerprintBoolOptions = []string{
 // layer's 8 tested questions (method activation checks them again).
 var fingerprintIntOptions = map[string]fingerprintIntOption{
 	"audits_per_model_per_day":           {1, 48, func(s *FingerprintSetting) *int { return &s.AuditsPerModelPerDay }},
+	"audit_interval_days":                {1, 30, func(s *FingerprintSetting) *int { return &s.AuditIntervalDays }},
 	"daily_e2e_token_budget":             {0, 2_000_000_000, func(s *FingerprintSetting) *int { return &s.DailyE2ETokenBudget }},
 	"daily_reference_token_budget":       {0, 2_000_000_000, func(s *FingerprintSetting) *int { return &s.DailyReferenceTokenBudget }},
 	"self_test_per_user_per_hour":        {1, 1000, func(s *FingerprintSetting) *int { return &s.SelfTestPerUserPerHour }},

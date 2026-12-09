@@ -32,6 +32,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/hmac"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
@@ -2096,6 +2097,20 @@ func TestNextModelState(t *testing.T) {
 	assert.True(t, judge.IsBaselineFresh(now-14*day, now, th))
 	assert.False(t, judge.IsBaselineFresh(now-14*day-1, now, th))
 	assert.False(t, judge.IsBaselineFresh(0, now, th))
+
+	// The window of a model audited every N days: WindowDays 0 (the cases
+	// above) is 7 days; 16 (N = 3) reaches passes up to 16 days back.
+	for _, c := range []struct {
+		name   string
+		runs   []judge.RunSummary
+		reason string
+	}{
+		{"16 days", []judge.RunSummary{run(15, pass), run(10, pass), run(5, pass)}, "passes_in_window"},
+		{"16 days, the oldest pass 17 days back", []judge.RunSummary{run(17, pass), run(10, pass), run(5, pass)}, "too_few_passes"},
+	} {
+		_, reason := judge.NextModelState(judge.StateInput{Now: now, Runs: c.runs, BaselineFresh: true, WindowDays: 16}, th)
+		assert.Equal(t, c.reason, reason, c.name)
+	}
 }
 
 // TestReview checks judge.Review (dr §9.4): the open review and the
@@ -3571,6 +3586,8 @@ func TestMethodVersions(t *testing.T) {
 		MixG1:       "attributed_else_envelope",
 		Monitor:     "reset_after_conclusive_alarm_confirm",
 		BH:          "utc_day_by_finish;provisional_at_finish;final_after_day_end",
+		Interval: &AuditIntervalRule{Plan: "one scheduled audit per window of N UTC days on a keyed secret day with a keyed secret phase; " +
+			"N from audit_interval_days or the target; N=1 is audits_per_day", StateWindowMinDays: 7, PerInterval: 5, SlackDays: 1},
 		Triggers: AuditTriggers{ConfirmDelayMinutes: [2]int{5, 55}, ConfirmMaxPerReview: 3, LayerFlagCooldownHours: 24,
 			ReviewRecheck: &AuditReviewRecheck{ReuseHours: 24}},
 		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
@@ -3727,6 +3744,7 @@ func TestMethodVersions(t *testing.T) {
 		{"audit.l1.strings_per_round", func(a *AuditSuite) { a.L1.StringsPerRound = 11 }},
 		{"audit.triggers.confirm_delay_minutes", func(a *AuditSuite) { a.Triggers.ConfirmDelayMinutes = [2]int{55, 5} }},
 		{"audit.triggers.review_recheck.reuse_hours", func(a *AuditSuite) { a.Triggers.ReviewRecheck = &AuditReviewRecheck{} }},
+		{"audit.interval.per_interval", func(a *AuditSuite) { a.Interval.PerInterval = 0 }},
 		{"audit.drift.fc_fraction", func(a *AuditSuite) { a.Drift.FCFraction = 0 }},
 		{"audit.channel_diag.fc_samples", func(a *AuditSuite) { a.ChannelDiag.FCSamples = 0 }},
 		{"audit.results_hash", func(a *AuditSuite) { a.ResultsHash = "probe-results-v1" }},
@@ -3737,6 +3755,18 @@ func TestMethodVersions(t *testing.T) {
 		assert.Equal(t, "Fingerprint threshold {{name}} is out of range", message.Key, row.name)
 		assert.Equal(t, row.name, message.Params["name"])
 	}
+	// The interval rule is optional: a version stored before it has none,
+	// keeps its hash, and audits daily.
+	daily := DefaultAuditSuite()
+	daily.Interval = nil
+	require.NoError(t, daily.Validate())
+	withoutInterval := CurrentMethodDefinition(s)
+	withoutInterval.Suite.Audit = &daily
+	hashWithout, err := SuiteHash(withoutInterval)
+	require.NoError(t, err)
+	hashWith, err := SuiteHash(CurrentMethodDefinition(s))
+	require.NoError(t, err)
+	assert.NotEqual(t, hashWithout, hashWith, "the interval rule makes a new version")
 	for name, edit := range map[string]func(p *PassiveSuite){
 		"passive.latency.ttft_edges_ms": func(p *PassiveSuite) { p.Latency.TTFTEdgesMs[3] = p.Latency.TTFTEdgesMs[2] },
 		"passive.latency.tps_edges":     func(p *PassiveSuite) { p.Latency.TPSEdges = append(p.Latency.TPSEdges, math.Inf(1)) },
@@ -7064,6 +7094,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		{"passive_hourly_retention_days", 9, 90},
 		{"passive_retention_days", 30, 3650},
 		{"passive_confirms_per_day", 0, 48},
+		{"audit_interval_days", 1, 30},
 	} {
 		rows = append(rows,
 			row{r.name, strconv.Itoa(r.min), ""}, row{r.name, strconv.Itoa(r.max), ""},
@@ -7264,10 +7295,11 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, headerKey, key)
 	assert.Equal(t, map[string]any{"id": "auth", "header": "Cookie"}, params)
 
-	// The budget defaults: USD caps of $5 and $2 a UTC day, no token cap.
+	// The budget defaults: USD caps of $5 and $2 a UTC day, no token cap;
+	// audits every day.
 	s := operation_setting.GetFingerprintSetting()
-	assert.Equal(t, [5]any{"usd", 5.0, 2.0, 0, 0}, [5]any{s.BudgetUnit, s.DailyE2EUSDBudget, s.DailyReferenceUSDBudget,
-		s.DailyE2ETokenBudget, s.DailyReferenceTokenBudget})
+	assert.Equal(t, [6]any{"usd", 5.0, 2.0, 0, 0, 1}, [6]any{s.BudgetUnit, s.DailyE2EUSDBudget, s.DailyReferenceUSDBudget,
+		s.DailyE2ETokenBudget, s.DailyReferenceTokenBudget, s.AuditIntervalDays})
 
 	// Every field validates at its default, so every field is in a table.
 	defaults, err := config.ConfigToMap(s)
@@ -7280,7 +7312,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+32, fieldCount)
+	assert.Equal(t, 38+33, fieldCount)
 
 	// The clamping getter, with values loaded as the option loader loads them.
 	saved := map[string]string{}
@@ -7304,6 +7336,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		prefix + "passive_hourly_retention_days": "60",
 		prefix + "budget_unit":                   "dollars",
 		prefix + "daily_e2e_usd_budget":          "0",
+		prefix + "audit_interval_days":           "31",
 	}))
 	s = operation_setting.GetFingerprintSetting()
 	assert.Equal(t, "https://rekor.sigstore.dev", s.LogRekorURL)
@@ -7317,7 +7350,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 	assert.Equal(t, 0.25, s.ConfirmReserveShare)
 	assert.Equal(t, 40, s.PassiveRetentionDays)
 	assert.Equal(t, 40, s.PassiveHourlyRetentionDays, "hourly retention is clamped to the retention")
-	assert.Equal(t, [2]any{"usd", 5.0}, [2]any{s.BudgetUnit, s.DailyE2EUSDBudget}, "stored values outside the range read as the defaults")
+	assert.Equal(t, [3]any{"usd", 5.0, 1}, [3]any{s.BudgetUnit, s.DailyE2EUSDBudget, s.AuditIntervalDays},
+		"stored values outside the range read as the defaults")
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
 		prefix + "passive_retention_days":        "30",
 		prefix + "passive_hourly_retention_days": "14",
@@ -12166,6 +12200,7 @@ func TestRootNotices(t *testing.T) {
 		{NoticeBudgetFrequencyLowered, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Skipped": 2}},
 		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Over": "US$0.42"}},
 		{NoticeReferenceUnpriced, "reference:11", map[string]any{"Reference": 11, "Model": modelKey}},
+		{NoticeAuditWindowMissed, "window:" + modelKey + ":2027-01-12", map[string]any{"Model": modelKey, "Start": "2027-01-12", "Days": 3}},
 		{NoticeMethodIncompatible, "model:" + modelKey, map[string]any{"Model": modelKey, "Version": "v3", "Baseline": 3}},
 		{NoticeLineupReviewPending, "lineup", map[string]any{"Count": 2}},
 		{NoticeAuditStopped, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 81, "Reason": "account_forbidden"}},
@@ -12195,7 +12230,7 @@ func TestRootNotices(t *testing.T) {
 		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
 		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
 	}
-	assert.Len(t, rendered, 34)
+	assert.Len(t, rendered, 35)
 	for kind := range noticeKinds {
 		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
 	}
@@ -13441,6 +13476,21 @@ func TestBudgetLedger(t *testing.T) {
 		setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "0", "daily_reference_token_budget": "0"})
 		ctx := context.Background()
 		now := f.log.now.Load()
+		// GET budget's estimates: one audit on both sides at the list
+		// price, and a day at the target's audit rate.
+		for _, c := range []struct {
+			interval string
+			rate     float64
+		}{{"1", 2}, {"4", 0.25}} {
+			setFingerprintOptions(t, map[string]string{"audit_interval_days": c.interval})
+			budgets, err := TargetBudgets()
+			require.NoError(t, err)
+			require.Len(t, budgets, 1)
+			b := budgets[0]
+			assert.Equal(t, [3]any{f.target.Id, c.rate, scaleAmount(b.PerAudit, c.rate)}, [3]any{b.TargetID, b.AuditsPerDay, b.PerDay})
+			assert.Positive(t, b.PerAudit.USD)
+			assert.Positive(t, b.RefPerAudit.USD, "the LINEUP references")
+		}
 		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.reference.Id).Update("price_output_per_m", 0).Error)
 		overview, err := BuildAdminOverview(ctx, now)
 		require.NoError(t, err)
@@ -13722,6 +13772,208 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Equal(t, PlanDaySummary{Day: day0 + 2*86400, Lab: true}, summary)
 		Configure(deps)
 		assert.Empty(t, scheduled(t, day0+2*86400, day0+3*86400))
+	})
+
+	// Audits every N days: one scheduled run per window of N UTC days on the
+	// window's keyed day, a later day of the window when that day lost its
+	// audit, audit_window_missed when a whole window did, never two runs in
+	// a window, and daily audits under a method without the interval rule.
+	t.Run("every N days", func(t *testing.T) {
+		useTestDatabase(t)
+		useTestLog(t)
+		t.Setenv(DataKeyEnv, strings.Repeat("01", 32))
+		setFingerprintOptions(t, map[string]string{"audit_window_minutes": "180", "audits_per_model_per_day": "3",
+			"audit_interval_days": "3", "filler_source": "none"})
+		var missed atomic.Int64
+		deps := *configuredDeps.Load()
+		deps.NotifyRoot = func(kind string, _ func(string) (string, string)) int {
+			if kind == "fingerprint_"+NoticeAuditWindowMissed {
+				missed.Add(1)
+			}
+			return 1
+		}
+		Configure(deps)
+		_, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+		require.NoError(t, err)
+		def, err := activeAuditMethod(model.DB)
+		require.NoError(t, err)
+		s := operation_setting.GetFingerprintSetting()
+
+		// The grid recomputed from its definition for target 7 and N = 3: K
+		// is HKDF-SHA256 of the data key with info fp-audit-interval-v1, H
+		// the first 8 bytes of HMAC-SHA256 under K.
+		key, err := hkdf.Key(sha256.New, bytes.Repeat([]byte{1}, 32), nil, "fp-audit-interval-v1", 32)
+		require.NoError(t, err)
+		subkey, err := DataSubkey(auditIntervalKeyLabel)
+		require.NoError(t, err)
+		require.Equal(t, key, subkey)
+		h := func(x string) uint64 {
+			mac := hmac.New(sha256.New, key)
+			mac.Write([]byte(x))
+			return binary.BigEndian.Uint64(mac.Sum(nil)[:8])
+		}
+		phase := int64(h("phase|7|3") % 3)
+		for d := range 12 - phase {
+			index := (d + phase) / 3
+			want := AuditWindow{Days: 3, Index: index, Start: (index*3 - phase) * 86400, Day: int((d + phase) % 3),
+				Keyed: int(h(fmt.Sprintf("day|7|3|%d", index)) % 3)}
+			assert.Equal(t, want, auditWindowOf(key, 7, 3, d*86400, windowLabelAudit), "day %d", d)
+		}
+		assert.NotEqual(t, auditWindowOf(key, 7, 3, 0, windowLabelAudit), auditWindowOf(key, 8, 3, 0, windowLabelAudit), "each target its own grid")
+
+		// N: the target's own, else the setting's; 1 without the rule.
+		for _, c := range []struct{ override, global, want int }{{0, 2, 2}, {5, 2, 5}} {
+			global := *s
+			global.AuditIntervalDays = c.global
+			assert.Equal(t, c.want, auditIntervalDays(def, &global, &model.FpAuditTarget{AuditIntervalDays: c.override}), "%+v", c)
+		}
+		dailyDef := def
+		dailyAudit := *def.Suite.Audit
+		dailyAudit.Interval = nil
+		dailyDef.Suite.Audit = &dailyAudit
+		assert.Equal(t, 1, auditIntervalDays(dailyDef, s, &model.FpAuditTarget{AuditIntervalDays: 5}))
+
+		runsOf := func(target *model.FpAuditTarget, from, to int64) []model.FpRun {
+			t.Helper()
+			var runs []model.FpRun
+			require.NoError(t, model.DB.Where("audit_target_id = ? AND kind = ? AND trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?",
+				target.Id, model.FpRunKindE2E, model.FpTriggerScheduled, from, to).Order("id").Find(&runs).Error)
+			return runs
+		}
+		newTarget := func(modelKey string, interval int, createdAt int64) *model.FpAuditTarget {
+			t.Helper()
+			target := &model.FpAuditTarget{ModelKey: modelKey, AuditIntervalDays: interval, Enabled: true}
+			require.NoError(t, model.CreateFpAuditTarget(target))
+			require.NoError(t, model.DB.Model(target).UpdateColumns(map[string]any{"created_at": createdAt, "updated_at": createdAt}).Error)
+			target.CreatedAt, target.UpdatedAt = createdAt, createdAt
+			return target
+		}
+		disable := func(targets ...*model.FpAuditTarget) {
+			t.Helper()
+			for _, target := range targets {
+				require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"enabled": false}))
+			}
+		}
+		plan := func(day, now int64) PlanDaySummary {
+			t.Helper()
+			summary, err := PlanAuditDay(day, now)
+			require.NoError(t, err)
+			return summary
+		}
+
+		// Day by day over six weeks without budget pressure: N = 3 (the
+		// setting; audits_per_model_per_day does not apply) and N = 7 (the
+		// target's own) get exactly one run in every complete window, on
+		// its keyed day.
+		a := newTarget("model-a", 0, day0-30*86400)
+		b := newTarget("model-b", 7, day0-30*86400)
+		const days = 42
+		for d := range int64(days) {
+			plan(day0+d*86400, day0+d*86400+60)
+		}
+		for _, c := range []struct {
+			target *model.FpAuditTarget
+			n      int
+		}{{a, 3}, {b, 7}} {
+			windows := 0
+			for d := range int64(days) {
+				w := auditWindowOf(key, c.target.Id, c.n, day0+d*86400, windowLabelAudit)
+				if w.Day != 0 || w.End() > day0+days*86400 {
+					continue
+				}
+				runs := runsOf(c.target, w.Start, w.End())
+				require.Len(t, runs, 1, "%s window %d", c.target.ModelKey, w.Index)
+				assert.Equal(t, w.Start+int64(w.Keyed)*86400, BudgetDayStart(runs[0].ScheduledAt), "%s window %d", c.target.ModelKey, w.Index)
+				windows++
+			}
+			assert.GreaterOrEqual(t, windows, 4, c.target.ModelKey)
+		}
+		assert.Zero(t, missed.Load())
+		disable(a, b)
+
+		// The keyed day's run refused for budget: not planned again that
+		// day, caught up the next day of the window; the window's audit of
+		// yesterday adds nothing to today's earlier cost.
+		start := day0 + 60*86400
+		var w AuditWindow
+		c := newTarget("model-c", 7, 0)
+		for d := range int64(14) {
+			if w = auditWindowOf(key, c.Id, 7, start+d*86400, windowLabelAudit); w.Day == 0 && w.Keyed >= 1 && w.Keyed <= 4 {
+				break
+			}
+		}
+		require.True(t, w.Day == 0 && w.Keyed >= 1 && w.Keyed <= 4, "a window with room after its keyed day")
+		require.NoError(t, model.DB.Model(c).UpdateColumns(map[string]any{"created_at": w.Start - 3600, "updated_at": w.Start - 3600}).Error)
+		assert.Equal(t, PlanDaySummary{Day: w.Start, NotDue: 1}, plan(w.Start, w.Start+60))
+		keyed := w.Start + int64(w.Keyed)*86400
+		assert.Equal(t, PlanDaySummary{Day: keyed, Planned: 1}, plan(keyed, keyed+60))
+		runs := runsOf(c, keyed, keyed+86400)
+		require.Len(t, runs, 1)
+		require.NoError(t, model.UpdateFpRun(runs[0].Id, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditGateBudget}))
+		assert.Equal(t, PlanDaySummary{Day: keyed, AlreadyPlanned: 1}, plan(keyed, keyed+3600), "a refused start is not planned again that day")
+		next := keyed + 86400
+		assert.Equal(t, PlanDaySummary{Day: next, Planned: 1, CaughtUp: 1}, plan(next, next+60))
+		assert.Equal(t, PlanDaySummary{Day: next, AlreadyPlanned: 1}, plan(next, next+3600))
+		for _, day := range []struct {
+			start, spending int64
+		}{{next, 1}, {next + 86400, 0}} {
+			var summary PlanDaySummary
+			pt, spending, err := planWindowTarget(&summary, *c, auditWindowOf(key, c.Id, 7, day.start, windowLabelAudit), day.start, day.start+60)
+			require.NoError(t, err)
+			assert.Equal(t, [3]any{(*planTarget)(nil), day.spending, 1}, [3]any{pt, spending, summary.AlreadyPlanned}, "day %d", day.start)
+		}
+		disable(c)
+
+		// Every day of a window lost to the budget: audit_window_missed once
+		// on the first day of the next window, which gets its one run.
+		start = day0 + 90*86400
+		d := newTarget("model-d", 0, 0)
+		w = auditWindowOf(key, d.Id, 3, start, windowLabelAudit)
+		w = auditWindowOf(key, d.Id, 3, w.End(), windowLabelAudit)
+		require.NoError(t, model.DB.Model(d).UpdateColumns(map[string]any{"created_at": w.Start - 3600, "updated_at": w.Start - 3600}).Error)
+		for day := w.Start; day < w.End(); day += 86400 {
+			plan(day, day+60)
+			for _, run := range runsOf(d, day, day+86400) {
+				require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditGateBudget}))
+			}
+		}
+		assert.Len(t, runsOf(d, w.Start, w.End()), 3, "the keyed day and every later day tried")
+		assert.Zero(t, missed.Load())
+		next = w.End()
+		assert.Equal(t, 1, plan(next, next+60).Missed)
+		assert.Equal(t, 1, plan(next, next+3600).Missed)
+		assert.Equal(t, int64(1), missed.Load(), "sent once")
+		assert.JSONEq(t, fmt.Sprintf(`{"Model":"model-d","Start":%q,"Days":3}`, BudgetDayName(w.Start)),
+			noticeDetail(t, NoticeAuditWindowMissed, "window:model-d:"+BudgetDayName(w.Start)))
+		for day := next + 86400; day < next+3*86400; day += 86400 {
+			plan(day, day+60)
+		}
+		assert.Len(t, runsOf(d, next, next+3*86400), 1)
+		disable(d)
+
+		// Two planners of one window, such as today's and tomorrow's at
+		// 23:00: the second inserts nothing.
+		e := newTarget("model-e", 0, 0)
+		start = day0 + 120*86400
+		for w = auditWindowOf(key, e.Id, 3, start, windowLabelAudit); w.Day != 0; w = auditWindowOf(key, e.Id, 3, start, windowLabelAudit) {
+			start += 86400
+		}
+		inserted, err := insertScheduledRuns(*e, []int64{w.Start + 7200}, w.Start, &w)
+		require.NoError(t, err)
+		assert.Equal(t, 1, inserted)
+		inserted, err = insertScheduledRuns(*e, []int64{w.Start + 86400 + 7200}, w.Start+86400, &w)
+		require.NoError(t, err)
+		assert.Zero(t, inserted, "the window has its audit")
+
+		// A method without the interval rule audits daily whatever N says,
+		// and the overview warns.
+		_, err = ActivateMethod(dailyDef, logTestNow-500)
+		require.NoError(t, err)
+		later := day0 + 150*86400
+		assert.Equal(t, PlanDaySummary{Day: later, Planned: 3}, plan(later, later+60), "audits_per_model_per_day")
+		overview, err := BuildAdminOverview(ctx, later)
+		require.NoError(t, err)
+		assert.Contains(t, overview.Warnings, OverviewWarningIntervalNeedsMethod)
 	})
 
 	t.Run("lowering", func(t *testing.T) {
@@ -14504,6 +14756,37 @@ func TestAuditedModelsAndRetention(t *testing.T) {
 		require.NoError(t, err)
 		assert.Zero(t, n)
 		assert.Equal(t, [2]int64{2, 2}, rows(unlogged))
+	})
+
+	// bank_low counts the days the eligible batches last at the target's
+	// audit rate (1/N every N days), but no more than the days until the
+	// last of them reaches its age limit: at a low rate batches retire by
+	// age, so the notice warns then too. Two KBF batches with 20 uses left
+	// each, at most 30 days old.
+	t.Run("bank_low days", func(t *testing.T) {
+		const day = int64(86400)
+		now := int64(1_800_000_000)
+		def := CurrentMethodDefinition(nil)
+		s := operation_setting.GetFingerprintSetting()
+		bank := BankSuite{MaxUses: 20, MaxDays: 30}
+		for _, c := range []struct {
+			name      string
+			target    model.FpAuditTarget
+			activated int64
+			days      int
+			notice    bool
+		}{
+			{"every 7 days, activated 21 days ago", model.FpAuditTarget{AuditIntervalDays: 7}, 21, 9, false},
+			{"every 7 days, activated 25 days ago", model.FpAuditTarget{AuditIntervalDays: 7}, 25, 5, true},
+			{"two a day, activated 25 days ago (by uses 20)", model.FpAuditTarget{AuditsPerDay: 2}, 25, 5, true},
+		} {
+			batches := []model.FpProbeBatch{
+				{BatchId: "kbf-1", Status: model.FpBatchStatusActive, ActivatedAt: now - c.activated*day},
+				{BatchId: "kbf-2", Status: model.FpBatchStatusActive, ActivatedAt: now - c.activated*day},
+			}
+			eligible, days := bankLevel(batches, bank, auditRate(def, s, &c.target), now)
+			assert.Equal(t, [3]any{2, c.days, c.notice}, [3]any{eligible, days, days < bankLowDays}, c.name)
+		}
 	})
 }
 
@@ -16760,6 +17043,66 @@ func TestModelStatePipeline(t *testing.T) {
 		assert.JSONEq(t, `["model-e"]`, statusNote(t, modelStatusOf(t, "model-a"), "indistinguishable_from"), "the target's family")
 	})
 
+	// The state window of a model audited every N days: W = max(7, 5N+1)
+	// days under a method with the interval rule (16 at N = 3), stated in
+	// the state_change entry; 7 days and no window_days at N = 1 or under a
+	// method without the rule.
+	t.Run("state window every N days", func(t *testing.T) {
+		const day = int64(86400)
+		for _, c := range []struct {
+			name         string
+			interval     bool
+			n            string
+			ago          []int64
+			inconclusive int64
+			reason       string
+			window       int
+			runs, passes int
+		}{
+			{"N=3", true, "3", []int64{14, 8, 2}, 0, model.FpModelStatusReasonPassesInWindow, 16, 3, 3},
+			{"N=3 with an INCONCLUSIVE audit in the window", true, "3", []int64{14, 8, 2}, 11, model.FpModelStatusReasonPassesInWindow, 16, 4, 3},
+			{"N=3 under a method without the interval rule", false, "3", []int64{14, 8, 2}, 0, "too_few_passes", 0, 1, 1},
+			{"N=1", true, "1", []int64{6, 4, 2}, 0, model.FpModelStatusReasonPassesInWindow, 0, 3, 3},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				f := newAuditStartFixtureWith(t, func(def *MethodDefinition) {
+					if !c.interval {
+						audit := *def.Suite.Audit
+						audit.Interval = nil
+						def.Suite.Audit = &audit
+					}
+				})
+				f.openLog(t)
+				setFingerprintOptions(t, map[string]string{"audit_interval_days": c.n, "filler_source": "none"})
+				now := f.log.now.Add(20 * day)
+				require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"verified_at": now - 3600}))
+				finish := func(daysAgo int64, result string) {
+					at := now - daysAgo*day
+					require.NoError(t, model.CreateFpRun(&model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: "model-a",
+						AuditTargetId: f.target.Id, MethodVersion: f.version, BaselineId: f.baseline.Id, Status: model.FpRunStatusSucceeded,
+						Result: result, PAudit: 0.5, ValidLayers: 2, BatchIds: "[]", NetworkPolicy: model.FpNetworkPolicyPublic,
+						ScheduledAt: at - 600, StartedAt: at - 600, FinishedAt: at, SettledAt: at, MonitoredAt: at, LogIndex: model.FpLogIndexNone}))
+				}
+				for _, ago := range c.ago {
+					finish(ago, judge.ResultPass)
+				}
+				if c.inconclusive > 0 {
+					finish(c.inconclusive, judge.ResultInconclusive)
+				}
+				require.NoError(t, RefreshModelState(ctx, "model-a", now))
+				st := modelStatusOf(t, "model-a")
+				assert.Equal(t, [3]any{c.reason, c.runs, c.passes}, [3]any{st.Reason, st.Runs7d, st.Pass7d}, "the counts are of the window")
+				bodies, indexes := stateChangeEntries(t, "model-a")
+				require.NotEmpty(t, bodies)
+				assert.Equal(t, c.window, bodies[len(bodies)-1].WindowDays)
+				entry, err := model.GetFpLogEntry(indexes[len(indexes)-1])
+				require.NoError(t, err)
+				assert.Equal(t, c.window != 0, strings.Contains(string(entry.CanonicalJSON), `"window_days"`),
+					"a daily model's entry has no window_days")
+			})
+		}
+	})
+
 	t.Run("maintenance replay and sweep", func(t *testing.T) {
 		rt := newAuditRunTest(t)
 		now := rt.log.now.Load()
@@ -17280,6 +17623,40 @@ func TestChannelDiagnosis(t *testing.T) {
 		n, err = DailyChannelDiagnosis(ctx, ct.log.now.Load())
 		require.NoError(t, err)
 		assert.Zero(t, n)
+	})
+
+	// A model audited every N days gets its daily diagnosis once per
+	// window, on the window's own keyed day (label diag).
+	t.Run("daily diagnosis every N days", func(t *testing.T) {
+		ct := newChannelDiagTest(t, ChannelCandidate{ID: 51}, ChannelCandidate{ID: 52}, ChannelCandidate{ID: 53},
+			ChannelCandidate{ID: 54}, ChannelCandidate{ID: 55})
+		require.NoError(t, model.UpdateFpRun(ct.trigger.Id, map[string]any{"result": judge.ResultPass}))
+		setFingerprintOptions(t, map[string]string{"audit_interval_days": "3", "filler_source": "none"})
+		key, err := DataSubkey(auditIntervalKeyLabel)
+		require.NoError(t, err)
+		first := BudgetDayStart(ct.log.now.Load())
+		const days = 13
+		for d := range int64(days) {
+			_, err := DailyChannelDiagnosis(ctx, first+d*86400+3600)
+			require.NoError(t, err)
+		}
+		runs := channelRuns(t)
+		windows := 0
+		for d := range int64(days) {
+			w := auditWindowOf(key, ct.target.Id, 3, first+d*86400, windowLabelDiagnosis)
+			if w.Day != 0 || w.End() > first+days*86400 {
+				continue
+			}
+			var created []int64
+			for _, r := range runs {
+				if r.CreatedAt >= w.Start && r.CreatedAt < w.End() {
+					created = append(created, r.CreatedAt)
+				}
+			}
+			assert.Equal(t, []int64{w.Start + int64(w.Keyed)*86400 + 3600}, created, "window %d", w.Index)
+			windows++
+		}
+		assert.GreaterOrEqual(t, windows, 3)
 	})
 }
 

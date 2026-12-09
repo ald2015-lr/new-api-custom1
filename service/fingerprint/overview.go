@@ -47,6 +47,10 @@ const (
 	// baseline reference of an enabled audit target has no list price on a
 	// side or was deleted (referenceUnpriced).
 	OverviewWarningReferenceUnpriced = "reference_unpriced"
+	// OverviewWarningIntervalNeedsMethod: audit_interval_days or an
+	// enabled target asks for N ≥ 2, but the active method version has no
+	// interval rule, so audits stay daily (auditIntervalDays).
+	OverviewWarningIntervalNeedsMethod = "interval_needs_method"
 )
 
 // Values of AdminOverview.Fillers.
@@ -156,6 +160,7 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	if err != nil {
 		return o, err
 	}
+	hasInterval := false
 	if version != nil {
 		o.Method.ActiveVersion = version.Version
 		def, err := LoadMethodDefinition(version)
@@ -163,6 +168,7 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			return o, err
 		}
 		o.Method.HasAuditSuite = def.Suite.Audit != nil
+		hasInterval = def.Suite.Audit != nil && def.Suite.Audit.Interval != nil
 	}
 
 	// The log. The anchors are overdue by the anchor task's rule: the newest
@@ -212,8 +218,9 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		return o, err
 	}
 	o.Targets.Enabled = len(targets)
-	unpriced := false
+	unpriced, everyNDays := false, s.AuditIntervalDays >= 2
 	for i := range targets {
+		everyNDays = everyNDays || targets[i].AuditIntervalDays >= 2
 		if err := ctx.Err(); err != nil {
 			return o, err
 		}
@@ -327,6 +334,7 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		{o.LineupReviewsPending > 0, OverviewWarningLineupReviewPending},
 		{!reachable, OverviewWarningRootNoticeUnreachable},
 		{unpriced, OverviewWarningReferenceUnpriced},
+		{everyNDays && !hasInterval, OverviewWarningIntervalNeedsMethod},
 	} {
 		if w.on {
 			o.Warnings = append(o.Warnings, w.code)

@@ -79,6 +79,18 @@ func DataKey() ([]byte, error) {
 	return nil, ErrDataKeyMissing
 }
 
+// DataSubkey derives from the data key the 32-byte key of one purpose:
+// HKDF-SHA256 with the data key as the secret, no salt and label as the
+// info. Keys of different labels are independent, and none reveals the
+// data key.
+func DataSubkey(label string) ([]byte, error) {
+	key, err := DataKey()
+	if err != nil {
+		return nil, err
+	}
+	return hkdf.Key(sha256.New, key, nil, label, dataKeySize)
+}
+
 // SecretBox seals values with AES-256-GCM as "fpenc:v1:" followed by the
 // standard base64 of a random 12-byte nonce and the ciphertext with its tag.
 type SecretBox struct {

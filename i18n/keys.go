@@ -274,6 +274,8 @@ const (
 	MsgFingerprintBudgetConfirmOverdraftContent    = "fingerprint.budget_confirm_overdraft_content"
 	MsgFingerprintReferenceUnpricedSubject         = "fingerprint.reference_unpriced_subject"
 	MsgFingerprintReferenceUnpricedContent         = "fingerprint.reference_unpriced_content"
+	MsgFingerprintAuditWindowMissedSubject         = "fingerprint.audit_window_missed_subject"
+	MsgFingerprintAuditWindowMissedContent         = "fingerprint.audit_window_missed_content"
 	MsgFingerprintMethodIncompatibleSubject        = "fingerprint.method_incompatible_subject"
 	MsgFingerprintMethodIncompatibleContent        = "fingerprint.method_incompatible_content"
 	MsgFingerprintLineupReviewPendingSubject       = "fingerprint.lineup_review_pending_subject"

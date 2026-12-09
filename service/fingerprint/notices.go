@@ -68,6 +68,7 @@ const (
 	NoticeBudgetFrequencyLowered = "budget_frequency_lowered"
 	NoticeBudgetConfirmOverdraft = "budget_confirm_overdraft"
 	NoticeReferenceUnpriced      = "reference_unpriced"
+	NoticeAuditWindowMissed      = "audit_window_missed"
 	NoticeMethodIncompatible     = "method_incompatible"
 	NoticeLineupReviewPending    = "lineup_review_pending"
 	NoticeAuditStopped           = "audit_stopped"
@@ -177,6 +178,10 @@ var noticeKinds = map[string]noticeKind{
 	// a side (or was deleted) while the caps are in USD.
 	NoticeReferenceUnpriced: {i18n.MsgFingerprintReferenceUnpricedSubject, i18n.MsgFingerprintReferenceUnpricedContent,
 		noticeForms("reference:<id>", "Reference", "Model")},
+	// The window of Days UTC days from Start (YYYY-MM-DD) of model Model
+	// ended without a scheduled audit.
+	NoticeAuditWindowMissed: {i18n.MsgFingerprintAuditWindowMissedSubject, i18n.MsgFingerprintAuditWindowMissedContent,
+		noticeForms("window:<model_key>:<day>", "Model", "Start", "Days")},
 	NoticeMethodIncompatible: {i18n.MsgFingerprintMethodIncompatibleSubject, i18n.MsgFingerprintMethodIncompatibleContent,
 		noticeForms("model:<key>", "Model", "Version", "Baseline")},
 	NoticeLineupReviewPending: {i18n.MsgFingerprintLineupReviewPendingSubject, i18n.MsgFingerprintLineupReviewPendingContent,

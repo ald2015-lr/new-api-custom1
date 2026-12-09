@@ -366,9 +366,16 @@ var newSecretRand = func() *mrand.Rand { return mrand.New(cryptoSource{}) }
 type PlanDaySummary struct {
 	Day int64 `json:"day"`
 	// Planned runs were inserted; AlreadyPlanned targets had runs for the
-	// day before.
+	// day before (or, audited every N days, their window had its audit).
 	Planned        int `json:"planned"`
 	AlreadyPlanned int `json:"already_planned"`
+	// Of the targets audited every N days: NotDue are before the keyed day
+	// of their window, CaughtUp were planned on a later day of the window
+	// because the keyed day had no audit, and Missed had a previous window
+	// end without one (audit_window_missed).
+	NotDue   int `json:"not_due"`
+	CaughtUp int `json:"caught_up"`
+	Missed   int `json:"missed"`
 	// Lowered: the budget lowered the frequency; Removed audits were taken
 	// off the day, and Dropped models got none.
 	Lowered bool     `json:"lowered"`
@@ -399,26 +406,38 @@ func PlanAuditDays(now int64) ([]PlanDaySummary, error) {
 	return summaries, nil
 }
 
-// planTarget is one target in the daily plan.
+// planTarget is one target in the daily plan; window is set for a target
+// audited every N days.
 type planTarget struct {
 	target   model.FpAuditTarget
 	n        int
 	expected Amount
 	lastRun  int64
+	window   *AuditWindow
 }
 
 // PlanAuditDay plans the scheduled e2e audits of the UTC day starting at
-// dayStart, from now on (dr §6.1). Each enabled target with no scheduled run
-// that day gets its audits_per_day (or the setting) runs, lowered when their
-// expected cost, together with that of the day's scheduled runs planned
-// earlier, exceeds the e2e cap less the confirm reserve: the largest counts
-// first, then, at one audit each, the models audited least recently are
-// kept. Counting the earlier runs keeps a lowering in force for the rest of
-// the day: a model it dropped is not planned again at the next tick. Start
-// times come from crypto/rand, uniform on [max(day, now+5 min), day end −
-// window] and a window plus 30 minutes apart, and are persisted: a seeded
-// stream would make the schedule predictable. Nothing is planned on a lab
-// instance, nor without an active method that has an audit suite.
+// dayStart, from now on (dr §6.1). Each enabled target audited daily (N =
+// 1) with no scheduled run that day gets its audits_per_day (or the
+// setting) runs. A target audited every N ≥ 2 days (auditIntervalDays)
+// gets one run in its window (AuditWindow), planned on the window's keyed
+// day or, when that day ended without an audit, on the next day of the
+// window that fits: none when the window has a scheduled run that spent or
+// may spend, none on a day that already holds a scheduled run of any
+// status (a refused start is not planned again that day), and none before
+// the keyed day; a window that ends without an audit is not made up, and
+// on the first day of the next one root gets audit_window_missed when the
+// budget, a confirm or downtime lost it (auditWindowMissed). The counts
+// are lowered when their expected cost, together with that of the day's
+// scheduled runs planned earlier, exceeds the e2e cap less the confirm
+// reserve: the largest counts first, then, at one audit each, the models
+// audited least recently are kept. Counting the earlier runs keeps a
+// lowering in force for the rest of the day: a model it dropped is not
+// planned again at the next tick. Start times come from crypto/rand,
+// uniform on [max(day, now+5 min), day end − window] and a window plus 30
+// minutes apart, and are persisted: a seeded stream would make the
+// schedule predictable. Nothing is planned on a lab instance, nor without
+// an active method that has an audit suite.
 func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 	summary := PlanDaySummary{Day: dayStart}
 	if BudgetDayStart(dayStart) != dayStart {
@@ -453,10 +472,29 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 	dayEnd := dayStart + budgetDaySeconds
 	var plan []*planTarget
 	var earlier Amount
+	var windowKey []byte
 	for _, target := range targets {
 		expected, _, err := auditExpectedCost(def, target.ModelKey)
 		if err != nil {
 			return summary, err
+		}
+		if n := auditIntervalDays(def, s, &target); n >= 2 {
+			if windowKey == nil {
+				if windowKey, err = DataSubkey(auditIntervalKeyLabel); err != nil {
+					return summary, err
+				}
+			}
+			w := auditWindowOf(windowKey, target.Id, n, dayStart, windowLabelAudit)
+			pt, spendingToday, err := planWindowTarget(&summary, target, w, dayStart, now)
+			if err != nil {
+				return summary, err
+			}
+			earlier = earlier.Add(scaleAmount(expected, float64(spendingToday)))
+			if pt != nil {
+				pt.expected = expected
+				plan = append(plan, pt)
+			}
+			continue
 		}
 		count, err := model.CountFpScheduledRunsTx(model.DB, target.Id, dayStart, dayEnd)
 		if err != nil {
@@ -495,6 +533,9 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 		if pt.n == 0 {
 			summary.Dropped = append(summary.Dropped, pt.target.ModelKey)
 		}
+		if pt.n > 0 && pt.window != nil && pt.window.Day > pt.window.Keyed {
+			summary.CaughtUp++
+		}
 	}
 	summary.Removed = before - summary.Removed
 	summary.Lowered = summary.Removed > 0
@@ -502,7 +543,7 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 
 	r := newSecretRand()
 	for _, pt := range plan {
-		inserted, err := insertScheduledRuns(pt.target, drawAuditStarts(pt.n, lo, hi, window+planSeparationExtra, r), dayStart)
+		inserted, err := insertScheduledRuns(pt.target, drawAuditStarts(pt.n, lo, hi, window+planSeparationExtra, r), dayStart, pt.window)
 		if err != nil {
 			return summary, err
 		}
@@ -516,6 +557,61 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 		}
 	}
 	return summary, nil
+}
+
+// planWindowTarget is the daily plan of a target audited every N days on
+// the day starting at dayStart of its window w (see PlanAuditDay): the
+// candidate of one audit, or nil when the window has its audit, the day
+// holds a scheduled run, or the keyed day is still ahead, counted in
+// summary; and how many of the day's scheduled runs spent or may spend,
+// whose cost the plan counts before it. On the first day of a window that
+// has begun it first sends audit_window_missed about the previous window.
+func planWindowTarget(summary *PlanDaySummary, target model.FpAuditTarget, w AuditWindow, dayStart, now int64) (*planTarget, int64, error) {
+	dayEnd := dayStart + budgetDaySeconds
+	if w.Day == 0 && now >= dayStart {
+		missed, err := auditWindowMissed(target, w)
+		if err != nil {
+			return nil, 0, err
+		}
+		if missed {
+			summary.Missed++
+			start := BudgetDayName(w.Start - int64(w.Days)*budgetDaySeconds)
+			if _, err := NotifyRoot(NoticeAuditWindowMissed, "window:"+target.ModelKey+":"+start,
+				map[string]any{"Model": target.ModelKey, "Start": start, "Days": w.Days}); err != nil {
+				common.SysError(common.LogText("fingerprint audit_window_missed notice of model %s could not be sent: %v", target.ModelKey, err))
+			}
+		}
+	}
+	spending, err := model.CountFpSpendingScheduledRunsTx(model.DB, target.Id, w.Start, w.End())
+	if err != nil {
+		return nil, 0, err
+	}
+	if spending > 0 {
+		summary.AlreadyPlanned++
+		today, err := model.CountFpSpendingScheduledRunsTx(model.DB, target.Id, dayStart, dayEnd)
+		return nil, today, err
+	}
+	count, err := model.CountFpScheduledRunsTx(model.DB, target.Id, dayStart, dayEnd)
+	if err != nil {
+		return nil, 0, err
+	}
+	switch {
+	case count > 0:
+		summary.AlreadyPlanned++
+		return nil, 0, nil
+	case w.Day < w.Keyed:
+		summary.NotDue++
+		return nil, 0, nil
+	}
+	pt := &planTarget{target: target, n: 1, window: &w}
+	status, err := model.GetFpModelStatus(target.ModelKey, model.FpPathE2E)
+	if err != nil {
+		return nil, 0, err
+	}
+	if status != nil {
+		pt.lastRun = status.LastRunAt
+	}
+	return pt, 0, nil
 }
 
 // lowerAuditFrequency lowers the planned counts until their expected cost,
@@ -609,8 +705,11 @@ func drawAuditStarts(n int, lo, hi, sep int64, r stats.Rand) []int64 {
 
 // insertScheduledRuns inserts the scheduled runs of a target for the day
 // in one transaction under the model's status row lock, unless the day was
-// planned meanwhile, and returns how many it inserted.
-func insertScheduledRuns(target model.FpAuditTarget, starts []int64, dayStart int64) (int, error) {
+// planned meanwhile or, for a target audited every N days (window set),
+// its window got a run that spent or may spend: two planners, such as
+// today's and tomorrow's at 23:00, never give one window two audits. It
+// returns how many it inserted.
+func insertScheduledRuns(target model.FpAuditTarget, starts []int64, dayStart int64, window *AuditWindow) (int, error) {
 	inserted := 0
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if _, err := model.LockFpModelStatus(tx, target.ModelKey, model.FpPathE2E); err != nil {
@@ -619,6 +718,11 @@ func insertScheduledRuns(target model.FpAuditTarget, starts []int64, dayStart in
 		count, err := model.CountFpScheduledRunsTx(tx, target.Id, dayStart, dayStart+budgetDaySeconds)
 		if err != nil || count > 0 {
 			return err
+		}
+		if window != nil {
+			if count, err = model.CountFpSpendingScheduledRunsTx(tx, target.Id, window.Start, window.End()); err != nil || count > 0 {
+				return err
+			}
 		}
 		for _, start := range starts {
 			run := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: target.ModelKey, AuditTargetId: target.Id,
@@ -660,7 +764,8 @@ func auditExpectedCost(def MethodDefinition, modelKey string) (expected, refExpe
 // TargetBudget is the expected cost of the scheduled audits of one enabled
 // audit target (GET …/budget): per audit on the audited side and on the
 // reference side (auditExpectedCost; zero without a baseline), the
-// scheduled audits it gets a day, and their expected cost a day.
+// scheduled audits it gets a day (auditRate: its audits_per_day, or 1/N
+// when it is audited every N days), and their expected cost a day.
 type TargetBudget struct {
 	TargetID     int64   `json:"target_id"`
 	Model        string  `json:"model"`
@@ -689,7 +794,7 @@ func TargetBudgets() ([]TargetBudget, error) {
 		return nil, err
 	}
 	for _, target := range targets {
-		b := TargetBudget{TargetID: target.Id, Model: target.ModelKey, AuditsPerDay: float64(cmp.Or(max(target.AuditsPerDay, 0), s.AuditsPerModelPerDay))}
+		b := TargetBudget{TargetID: target.Id, Model: target.ModelKey, AuditsPerDay: auditRate(def, s, &target)}
 		if b.PerAudit, b.RefPerAudit, err = auditExpectedCost(def, target.ModelKey); err != nil {
 			return nil, err
 		}
@@ -1469,14 +1574,10 @@ func (a *auditStart) open(layer string, batch *model.FpProbeBatch) error {
 }
 
 // bankLowNotice is the bank_low notice of a layer with too few eligible
-// batches: how many are left and the days their remaining uses last at the
-// model's audit frequency.
+// batches: how many are left and the days they last at the model's audit
+// rate (bankLevel).
 func (a *auditStart) bankLowNotice(layer string, candidates []model.FpProbeBatch) startNotice {
-	perDay := a.s.AuditsPerModelPerDay
-	if a.target != nil && a.target.AuditsPerDay > 0 {
-		perDay = a.target.AuditsPerDay
-	}
-	eligible, days := bankLevel(candidates, a.def.Suite.Bank, perDay, a.now)
+	eligible, days := bankLevel(candidates, a.def.Suite.Bank, auditRate(a.def, a.s, a.target), a.now)
 	return startNotice{NoticeBankLow, "bank:" + layer + ":" + a.run.ModelKey, map[string]any{
 		"Model": a.run.ModelKey, "Layer": layer, "Eligible": eligible, "Days": days}}
 }
