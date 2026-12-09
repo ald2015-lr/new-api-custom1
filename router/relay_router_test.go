@@ -42,6 +42,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -216,6 +217,17 @@ func TestRelayRoutesApplyThePerModelRateLimitAfterDistribute(t *testing.T) {
 	}
 }
 
+// legacyNovelAIPrices turns the NovelAI price table off for a test of the
+// model prices: nai-diffusion-* models are billed by their own price (per
+// call, ratio or expression), exactly as before the table, and no account is
+// read.
+func legacyNovelAIPrices(t *testing.T) {
+	t.Helper()
+	billing_setting.LoadNovelAIPricing(`{"enabled":false}`)
+	require.False(t, billing_setting.GetNovelAIPricing().Enabled)
+	t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+}
+
 // novelAIUpstream is a NovelAI forwarder that records each request and
 // answers with the configured response.
 type novelAIUpstream struct {
@@ -270,6 +282,7 @@ func TestNovelAIImageRoutesRelayAndBillPerImage(t *testing.T) {
 }
 
 func testNovelAIImageRoutes(t *testing.T, channelType int) {
+	legacyNovelAIPrices(t)
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
 	require.NoError(t, i18n.Init())
@@ -698,6 +711,7 @@ func testNovelAIImageRoutes(t *testing.T, channelType int) {
 // before anything reaches NovelAI, and charges nothing
 // (TestNovelAIChannelConvertsOpenAIImages covers the OpenAI routes).
 func TestNovelAIChannelServesOnlyTheNativeRoutes(t *testing.T) {
+	legacyNovelAIPrices(t)
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
 	require.NoError(t, i18n.Init())
@@ -793,6 +807,7 @@ func TestNovelAIChannelServesOnlyTheNativeRoutes(t *testing.T) {
 // the OpenAI image route. The ingress hook of a bound instance cannot change
 // the body, so the log shows it as unchecked.
 func TestNovelAINativeRoutesRunTheRequestPluginEgress(t *testing.T) {
+	legacyNovelAIPrices(t)
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
 	require.NoError(t, i18n.Init())
@@ -1009,6 +1024,7 @@ func novelAIZip(t *testing.T, images ...[]byte) []byte {
 // upstream failure keeps its status in an OpenAI error and charges nothing,
 // and an answer without images after a 2xx is final.
 func TestNovelAIChannelConvertsOpenAIImages(t *testing.T) {
+	legacyNovelAIPrices(t)
 	setupRelayRouterTestDB(t)
 	// Refunds and quota cache updates finish on gopool workers, which read
 	// globals the fixture restores: wait for them before it does.
@@ -1814,7 +1830,6 @@ export function outbound(ctx, req) {
 		}{
 			{http.StatusBadRequest, "A validation error occurred."},
 			{http.StatusUnauthorized, "Access Token is incorrect."},
-			{http.StatusPaymentRequired, "Insufficient Anlas"},
 			{http.StatusTooManyRequests, "Concurrent generation is locked"},
 			{http.StatusInternalServerError, "Error generating image"},
 		} {
@@ -1829,6 +1844,18 @@ export function outbound(ctx, req) {
 			assert.Contains(t, payload["error"]["message"], tc.message)
 			assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond)
 		}
+		// NovelAI's English 402 never reaches the client: the relay's own
+		// message, in a 503 that is not retried and charges nothing.
+		upstream.queue(http.StatusPaymentRequired, "application/json", []byte(`{"statusCode":402,"message":"Insufficient Anlas"}`))
+		before := walletQuota()
+		recorder := send("/v1/images/generations", "application/json", []byte(`{"model":"nai-diffusion-4-5-full","prompt":"a cat"}`))
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		var payload map[string]map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		assert.Contains(t, payload["error"]["message"], i18n.Translate("", i18n.MsgNovelAINoAnlas))
+		assert.NotContains(t, payload["error"]["message"], "Insufficient Anlas")
+		assert.Equal(t, "service_quota_exhausted", payload["error"]["code"])
+		assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond)
 	})
 
 	t.Run("a 2xx without images is final and charges nothing", func(t *testing.T) {
@@ -1843,11 +1870,12 @@ export function outbound(ctx, req) {
 		assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond)
 	})
 
-	// HD, NovelAI's 1.5x Enhance, is on by default: novelai-hd serves V4.5
-	// Full and V5 Full ahead of novelai-official, which would take a retry.
-	// Each HD request is one more call to NovelAI and costs the user exactly
-	// what it costs without HD, in quota and in usage tokens, whatever HD
-	// manages; HD never fails or retries a request.
+	// HD, NovelAI's 1.5x Enhance, runs when a request asks for it ("hd":
+	// true, or quality hd or high): novelai-hd serves V4.5 Full and V5 Full
+	// ahead of novelai-official, which would take a retry. Each HD request
+	// is one more call to NovelAI; with the price table off it costs the
+	// user exactly what it costs without HD, in quota and in usage tokens,
+	// whatever HD manages; HD never fails or retries a request.
 	hdPriority := int64(5)
 	hdChannel := model.Channel{Name: "novelai-hd", Key: "pst-hd", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeNovelAI, Group: "default",
 		Models: "nai-diffusion-4-5-full,nai-diffusion-5-full", BaseURL: common.GetPointer(server.URL), Priority: &hdPriority}
@@ -1865,13 +1893,14 @@ export function outbound(ctx, req) {
 		return slices.Clone(upstream.requests[calls:])
 	}
 	const hdPrompt = `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1216x832"`
+	const hdAsked = hdPrompt + `,"hd":true`
 
 	t.Run("HD images cost what standard ones do", func(t *testing.T) {
 		upstream.queue(http.StatusOK, "application/zip", novelAIZip(t, base))
 		upstream.queue(http.StatusOK, "application/zip", enhanced)
 		calls, before := upstream.calls(), walletQuota()
 
-		response := decode(send("/v1/images/generations", "application/json", []byte(hdPrompt+`}`)))
+		response := decode(send("/v1/images/generations", "application/json", []byte(hdAsked+`}`)))
 
 		sent := requested(calls)
 		require.Len(t, sent, 2)
@@ -1898,7 +1927,7 @@ export function outbound(ctx, req) {
 		upstream.queue(http.StatusPaymentRequired, "application/json", []byte(`{"statusCode":402,"message":"Insufficient Anlas"}`))
 		calls, before := upstream.calls(), walletQuota()
 
-		response := decode(send("/v1/images/generations", "application/json", []byte(hdPrompt+`}`)))
+		response := decode(send("/v1/images/generations", "application/json", []byte(hdAsked+`}`)))
 
 		assert.Equal(t, calls+2, upstream.calls())
 		assert.Equal(t, "1216x832", response.Size)
@@ -1920,7 +1949,7 @@ export function outbound(ctx, req) {
 
 		upstream.queue(http.StatusOK, "application/zip", novelAIZip(t, base))
 		calls = upstream.calls()
-		decode(send("/v1/images/generations", "application/json", []byte(hdPrompt+`}`)))
+		decode(send("/v1/images/generations", "application/json", []byte(hdAsked+`}`)))
 		assert.Equal(t, calls+1, upstream.calls(), "the key skips HD after its 402")
 		assert.Contains(t, lastLog().Content, "HD unavailable, delivered at the standard size")
 	})
@@ -1933,7 +1962,7 @@ export function outbound(ctx, req) {
 		upstream.queue(http.StatusInternalServerError, "application/json", failed)
 		calls, before := upstream.calls(), walletQuota()
 
-		response := decode(send("/v1/images/generations", "application/json", []byte(hdPrompt+`}`)))
+		response := decode(send("/v1/images/generations", "application/json", []byte(hdAsked+`}`)))
 
 		sent := requested(calls)
 		require.Len(t, sent, 2, "the base and its one enhance")
@@ -1969,7 +1998,7 @@ export function outbound(ctx, req) {
 			}
 			calls, before := upstream.calls(), walletQuota()
 
-			response := decode(send("/v1/images/generations", "application/json", []byte(`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1216x832","n":2}`)))
+			response := decode(send("/v1/images/generations", "application/json", []byte(`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1216x832","n":2,"quality":"high"}`)))
 
 			assert.Equal(t, calls+len(tc.answers), upstream.calls(), tc.name)
 			assert.Len(t, response.Data, tc.images, tc.name)
@@ -1980,8 +2009,8 @@ export function outbound(ctx, req) {
 		}
 	})
 
-	t.Run("hd false and quality low skip HD", func(t *testing.T) {
-		for _, extra := range []string{`,"hd":false`, `,"quality":"low"`} {
+	t.Run("a request that does not ask for HD gets none", func(t *testing.T) {
+		for _, extra := range []string{``, `,"hd":false`, `,"quality":"low"`, `,"quality":"standard"`, `,"quality":"hd","hd":false`} {
 			upstream.queue(http.StatusOK, "application/zip", novelAIZip(t, base))
 			calls := upstream.calls()
 
@@ -1997,7 +2026,7 @@ export function outbound(ctx, req) {
 		upstream.queue(http.StatusOK, "application/zip", enhanced)
 		before := walletQuota()
 
-		events := streamEvents(send("/v1/chat/completions", "application/json", []byte(`{"model":"nai-diffusion-4-5-full","size":"1216x832","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"1girl"}]}`)))
+		events := streamEvents(send("/v1/chat/completions", "application/json", []byte(`{"model":"nai-diffusion-4-5-full","size":"1216x832","hd":true,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"1girl"}]}`)))
 
 		require.Len(t, events, 5, "role, image, stop, usage, [DONE]")
 		content := events[1].data["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)["content"].(string)
@@ -2010,8 +2039,8 @@ export function outbound(ctx, req) {
 	})
 
 	// The upscale, NovelAI's 2x upscaler, is a channel's opt-in: novelai-upscale
-	// serves V4.5 Curated ahead of novelai-override, with HD on as by
-	// default. Each upscale is one
+	// serves V4.5 Curated ahead of novelai-override; its requests say
+	// "hd": false. Each upscale is one
 	// more call to NovelAI after the base (and HD), and the user pays exactly
 	// what a request without it costs, in quota and in usage tokens; the
 	// consume log notes what became of each image.
@@ -2061,7 +2090,7 @@ export function outbound(ctx, req) {
 		upstream.queue(http.StatusOK, "application/zip", novelAIZip(t, novelAIPNG(t, 3072, 3072, color.NRGBA{R: 255, A: 255})))
 		calls, before := upstream.calls(), walletQuota()
 
-		response := decode(send("/v1/images/generations", "application/json", []byte(upscalePrompt+`}`)))
+		response := decode(send("/v1/images/generations", "application/json", []byte(upscalePrompt+`,"hd":true}`)))
 
 		sent := requested(calls)
 		assert.Equal(t, []string{"/ai/generate-image", "/ai/generate-image", "/ai/upscale"}, paths(sent))
@@ -2160,7 +2189,8 @@ export function outbound(ctx, req) {
 	// 402 for want of Anlas goes again within Opus's free limits, on every
 	// route, and the user pays for the images generated; the consume log says
 	// what changed without naming Anlas, and the admins' diagnostic why. A
-	// fallback that makes no image returns NovelAI's 402 and charges nothing.
+	// fallback that makes no image fails with the relay's own message, never
+	// NovelAI's 402, and charges nothing.
 	freePriority := int64(20)
 	for _, freeChannel := range []model.Channel{
 		{Name: "novelai-free", Key: "pst-free", Models: "nai-diffusion-4-curated-preview", OtherSettings: `{"novelai_free_fallback":true}`},
@@ -2264,10 +2294,323 @@ export function outbound(ctx, req) {
 		upstream.queue(http.StatusPaymentRequired, "application/json", []byte(`{"statusCode":402,"message":"Not enough Anlas. Required: 20, Available: 0"}`))
 		calls, before = upstream.calls(), walletQuota()
 		recorder = send("/ai/generate-image", "application/json", []byte(`{"input":"1girl","model":"nai-diffusion-4-curated-preview","action":"generate","parameters":{"width":1536,"height":1536,"n_samples":1}}`))
-		require.Equal(t, http.StatusPaymentRequired, recorder.Code, recorder.Body.String())
-		assert.Equal(t, string(refused), recorder.Body.String(), "NovelAI's first 402 as sent")
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		var payload map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		assert.Equal(t, float64(http.StatusServiceUnavailable), payload["statusCode"], "NovelAI's error shape")
+		assert.Contains(t, payload["message"], i18n.Translate("", i18n.MsgNovelAINoAnlas), "the relay's own message")
+		assert.NotContains(t, payload["message"], "Required", "never NovelAI's English 402")
 		assert.Equal(t, calls+2, upstream.calls())
 		assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "nothing charged")
+	})
+}
+
+// novelAIPricedUpstream is NovelAI's host for the price table test, reached
+// through a channel's proxy: it answers each key's account read
+// (/user/subscription) with its subscription, a generation with its key's
+// queued answers first and then with a zip of n_samples PNGs at the canvas,
+// and records each generation's key and canvas.
+type novelAIPricedUpstream struct {
+	mu            sync.Mutex
+	subscriptions map[string]string
+	answers       map[string][]novelAIQueuedResponse
+	reads         map[string]int
+	generations   []novelAIRecordedRequest
+}
+
+func (u *novelAIPricedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	w.Header().Set("Content-Type", "application/json")
+	u.mu.Lock()
+	if r.URL.Path == "/user/subscription" {
+		u.reads[key]++
+		subscription := u.subscriptions[key]
+		u.mu.Unlock()
+		if subscription == "" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"statusCode":404,"message":"Not found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(subscription))
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	var decoded map[string]any
+	_ = common.Unmarshal(body, &decoded)
+	u.generations = append(u.generations, novelAIRecordedRequest{path: r.URL.Path, authorization: r.Header.Get("Authorization"), body: decoded})
+	var answer *novelAIQueuedResponse
+	if queued := u.answers[key]; len(queued) > 0 {
+		answer, u.answers[key] = &queued[0], queued[1:]
+	}
+	u.mu.Unlock()
+	if answer != nil {
+		w.Header().Set("Content-Type", answer.contentType)
+		w.WriteHeader(answer.status)
+		_, _ = w.Write(answer.body)
+		return
+	}
+	parameters, _ := decoded["parameters"].(map[string]any)
+	width, _ := parameters["width"].(float64)
+	height, _ := parameters["height"].(float64)
+	samples, _ := parameters["n_samples"].(float64)
+	var images [][]byte
+	for range max(int(samples), 1) {
+		images = append(images, novelAIPNGNoTest(int(width), int(height)))
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	_, _ = w.Write(novelAIZipNoTest(images...))
+}
+
+func (u *novelAIPricedUpstream) answer(key string, status int, body string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.answers[key] = append(u.answers[key], novelAIQueuedResponse{status, "application/json", []byte(body)})
+}
+
+// since is what NovelAI generated after the first n generations.
+func (u *novelAIPricedUpstream) since(n int) []novelAIRecordedRequest {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return slices.Clone(u.generations[n:])
+}
+
+func (u *novelAIPricedUpstream) count() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.generations)
+}
+
+func (u *novelAIPricedUpstream) readsOf(key string) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.reads[key]
+}
+
+// novelAIPNGNoTest is novelAIPNG for the fake server's goroutine.
+func novelAIPNGNoTest(width, height int) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, max(width, 1), max(height, 1)))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.NRGBA{G: 160, B: 90, A: 255}), image.Point{}, draw.Src)
+	var buffer bytes.Buffer
+	_ = png.Encode(&buffer, img)
+	return buffer.Bytes()
+}
+
+// novelAIZipNoTest is novelAIZip for the fake server's goroutine.
+func novelAIZipNoTest(images ...[]byte) []byte {
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	for i, data := range images {
+		entry, _ := writer.Create(fmt.Sprintf("image_%d.png", i))
+		_, _ = entry.Write(data)
+	}
+	_ = writer.Close()
+	return archive.Bytes()
+}
+
+// With the NovelAI price table on (the default), a NovelAI channel on
+// NovelAI's host bills each request by the table through the real router:
+// the key's account is read (tier, Anlas, the V5 allowance), an Opus image
+// within the free limits costs its class price, anything else its Anlas at
+// the table's price, and the consume log lists the items without naming
+// Anlas while admin_info carries the whole bill. A model priced by the table
+// needs no model price. A request the key cannot generate without Anlas
+// fails with the relay's own message, in the client's language or the
+// channel's own words, refunds its reservation and disables nothing. With
+// the table off, the model's own price applies as before and no account is
+// read.
+func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
+	billing_setting.ResetNovelAIPricingForTest()
+	t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	logConsume, batchUpdate, autoDisable := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.AutomaticDisableChannelEnabled
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	savedOptions := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		savedOptions[key] = value
+		return nil
+	}))
+	t.Cleanup(func() {
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.AutomaticDisableChannelEnabled = logConsume, batchUpdate, autoDisable
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.AutomaticDisableChannelEnabled = true, false, true
+	// No model price: the table prices nai-diffusion-* models.
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	pricing := billing_setting.GetNovelAIPricing()
+	require.True(t, pricing.Enabled)
+
+	const opus = `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":500},"usage":{"percent":40,"purchasedPercent":0,"isNegative":false}}`
+	const usedUp = `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":1},"usage":{"percent":0,"purchasedPercent":0,"isNegative":true}}`
+	const opusWithoutAnlas = `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":0},"usage":{"percent":40,"purchasedPercent":0,"isNegative":false}}`
+	upstream := &novelAIPricedUpstream{subscriptions: map[string]string{
+		"pst-price-opus": opus, "pst-price-used-up": usedUp, "pst-price-custom": usedUp, "pst-price-free": opusWithoutAnlas, "pst-price-legacy": opus,
+	}, answers: map[string][]novelAIQueuedResponse{}, reads: map[string]int{}}
+	server := httptest.NewServer(upstream)
+	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+	})
+
+	user := model.User{Id: 6400000 + int(relayRouterTestUsers.Add(1)), Username: "novelai-priced", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "novelaipricedkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	// serve makes the next requests go to a NovelAI channel on NovelAI's
+	// host (the proxy plays it) with key and its other settings, alone.
+	host, proxy := "http://image.novelai.net", `{"proxy":"`+server.URL+`"}`
+	serve := func(t *testing.T, key, otherSettings string) model.Channel {
+		t.Helper()
+		require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Ability{}).Error)
+		channel := model.Channel{Name: "novelai-" + key, Key: key, Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeNovelAI, Group: "default",
+			Models: "nai-diffusion-5-full,nai-diffusion-4-5-full", BaseURL: &host, Setting: &proxy, OtherSettings: otherSettings, AutoBan: common.GetPointer(1)}
+		require.NoError(t, model.DB.Create(&channel).Error)
+		for _, name := range channel.GetModels() {
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true}).Error)
+		}
+		return channel
+	}
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	send := func(path, body string, header ...string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer novelaipricedkey")
+		for i := 0; i+1 < len(header); i += 2 {
+			request.Header.Set(header[i], header[i+1])
+		}
+		engine.ServeHTTP(recorder, request)
+		return recorder
+	}
+	walletQuota := func() int {
+		quota, err := model.GetUserQuota(user.Id, true)
+		require.NoError(t, err)
+		return quota
+	}
+	consumeLogs := func() []model.Log {
+		var logs []model.Log
+		require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Order("id").Find(&logs).Error)
+		return logs
+	}
+	quotaOf := func(usd float64) int { return int(math.Round(usd * common.QuotaPerUnit)) }
+	providerBill := func(t *testing.T, log model.Log) map[string]any {
+		t.Helper()
+		var other map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+		assert.Equal(t, "novelai", other["provider_bill"])
+		adminInfo, ok := other["admin_info"].(map[string]any)
+		require.True(t, ok, log.Other)
+		bill, ok := adminInfo["provider_bill"].(map[string]any)
+		require.True(t, ok, log.Other)
+		return bill
+	}
+
+	t.Run("an Opus image within the free limits costs its class", func(t *testing.T) {
+		serve(t, "pst-price-opus", "")
+		for _, tc := range []struct {
+			name, path, body, note string
+			usd                    float64
+		}{
+			{"V5 at 28 steps", "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, "V5 image (24 steps or more) ×1", pricing.V5LongImage},
+			{"the chat's random image on V5", "/v1/chat/completions", `{"model":"nai-diffusion-5-full","messages":[{"role":"user","content":"随机图片"}]}`, "V5 image (24 steps or more) ×1", pricing.V5LongImage},
+			{"V4.5", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl"}`, "Image ×1", pricing.UnlimitedImage},
+			{"three V4.5 images: one free, two by their Anlas", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","n":3,"size":"832x1216"}`, "Extra image ×2", pricing.UnlimitedImage + 2*20*pricing.Anlas},
+			{"native V5 at 1024x1536", "/ai/generate-image", `{"input":"1girl","model":"nai-diffusion-5-full","action":"generate","parameters":{"width":1024,"height":1536,"n_samples":1}}`, "Full-price image ×1", 45 * pricing.Anlas},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before, logged := walletQuota(), len(consumeLogs())
+				recorder := send(tc.path, tc.body)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				logs := consumeLogs()
+				require.Len(t, logs, logged+1)
+				log := logs[len(logs)-1]
+				assert.Equal(t, quotaOf(tc.usd), log.Quota)
+				assert.Equal(t, before-log.Quota, walletQuota())
+				assert.Contains(t, log.Content, tc.note)
+				assert.NotContains(t, log.Content, "Anlas", "the account's Anlas are the operator's business")
+				bill := providerBill(t, log)
+				assert.LessOrEqual(t, bill["actual_usd"].(float64), bill["reserved_usd"].(float64)+1e-9, "the reservation covers the bill")
+				detail := bill["detail"].(map[string]any)
+				assert.Equal(t, "available", detail["account"].(map[string]any)["v5_allowance"])
+			})
+		}
+		assert.Equal(t, 1, upstream.readsOf("pst-price-opus"), "one account read a minute")
+	})
+
+	t.Run("the production case: V5 without its allowance or Anlas", func(t *testing.T) {
+		channel := serve(t, "pst-price-used-up", `{"novelai_free_fallback":true}`)
+		upstream.answer("pst-price-used-up", http.StatusPaymentRequired, `{"statusCode":402,"message":"Not enough Anlas. Required: 30, Available: 1"}`)
+		before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
+
+		recorder := send("/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, "Accept-Language", "zh-CN")
+
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		var payload map[string]map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		message := payload["error"]["message"].(string)
+		assert.True(t, strings.HasPrefix(message, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"), message)
+		assert.NotContains(t, message, "Required")
+		assert.Equal(t, "service_quota_exhausted", payload["error"]["code"])
+		assert.Len(t, upstream.since(calls), 1, "sent once, never to another channel")
+		assert.Len(t, consumeLogs(), logged, "nothing billed")
+		assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
+		var stored model.Channel
+		require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+		assert.Equal(t, common.ChannelStatusEnabled, stored.Status, "an account out of Anlas disables nothing")
+	})
+
+	t.Run("the channel's own message", func(t *testing.T) {
+		serve(t, "pst-price-custom", `{"novelai_free_fallback":true,"novelai_no_anlas_message":"绘图额度暂时用完了，请联系客服。"}`)
+		upstream.answer("pst-price-custom", http.StatusPaymentRequired, `{"statusCode":402,"message":"Not enough Anlas. Required: 30, Available: 1"}`)
+		before := walletQuota()
+		recorder := send("/ai/generate-image", `{"input":"1girl","model":"nai-diffusion-5-full","action":"generate","parameters":{"width":1024,"height":1024,"n_samples":1}}`)
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		var payload map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+		assert.True(t, strings.HasPrefix(payload["message"].(string), "绘图额度暂时用完了，请联系客服。"), payload["message"])
+		assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
+	})
+
+	t.Run("the fallback's reduced images cost their class", func(t *testing.T) {
+		serve(t, "pst-price-free", `{"novelai_free_fallback":true}`)
+		before, calls := walletQuota(), upstream.count()
+
+		recorder := send("/ai/generate-image", `{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"width":1536,"height":1536,"n_samples":2,"steps":40}}`, "Accept", "application/json")
+
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		sent := upstream.since(calls)
+		require.Len(t, sent, 2, "known out of Anlas: the free form at once, one image a call")
+		for _, request := range sent {
+			parameters := request.body["parameters"].(map[string]any)
+			assert.Equal(t, [4]any{1024.0, 1024.0, 28.0, 1.0}, [4]any{parameters["width"], parameters["height"], parameters["steps"], parameters["n_samples"]})
+		}
+		log := consumeLogs()[len(consumeLogs())-1]
+		assert.Equal(t, quotaOf(2*pricing.UnlimitedImage), log.Quota)
+		assert.Equal(t, before-log.Quota, walletQuota())
+		assert.Contains(t, log.Content, "Image ×2")
+		assert.Contains(t, log.Content, "Size 1536x1536 → 1024x1024")
+		assert.Equal(t, true, providerBill(t, log)["detail"].(map[string]any)["free_fallback"])
+	})
+
+	t.Run("with the table off the model's price applies as before", func(t *testing.T) {
+		billing_setting.LoadNovelAIPricing(`{"enabled":false}`)
+		t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"nai-diffusion-4-5-full":0.02}`))
+		serve(t, "pst-price-legacy", "")
+		before := walletQuota()
+
+		recorder := send("/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","n":2,"size":"1024x1024"}`)
+
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		log := consumeLogs()[len(consumeLogs())-1]
+		assert.Equal(t, 20_000, log.Quota, "two images at $0.02")
+		assert.Equal(t, before-20_000, walletQuota())
+		assert.NotContains(t, log.Other, "provider_bill")
+		assert.Zero(t, upstream.readsOf("pst-price-legacy"), "no account read")
 	})
 }
 
@@ -2370,6 +2713,7 @@ func (u *novelAIQueueUpstream) holding(key string) int {
 // answer does not wait behind its own attempt. The queue works alike with
 // the channels read from the database and from the memory cache.
 func TestNovelAIChannelQueuesGenerationsPerKey(t *testing.T) {
+	legacyNovelAIPrices(t)
 	for _, run := range []struct {
 		name        string
 		memoryCache bool

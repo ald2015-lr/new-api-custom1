@@ -183,7 +183,8 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `web/src/features/system-settings/auth/keep-login-field.tsx`，以及 `auth/basic-auth-section.tsx`（把它放在第一项）、`auth/section-registry.tsx`、`auth/index.tsx`、`features/system-settings/types.ts`、`features/channels/components/channel-moderation-settings.tsx`（安全标识说明），测试 `auth/__tests__/keep-login-settings.test.tsx`、`auth/__tests__/registration-abuse-settings.test.tsx` | 「重启或更新后保持用户登录」开关、`SESSION_SECRET` 覆盖提示和「下次重启生效」提示（见第二十二节）。上游改基本身份验证设置页时保留这一项 |
 | `controller/task_plugin.go`（`GetTaskPluginOptions` 和 `relayRouteOptions` 里的 `models`），测试 `controller/task_plugin_test.go`（`TestGetTaskPluginOptionsReportChannelCapabilities`）；前端 `web/src/features/channels/api.ts`（`TaskPluginOption.models` 可缺失或为 null）、`features/channels/components/channel-plugin-extensions.tsx`、`components/dialogs/configure-models-dialog.tsx`、`components/drawers/{channel-provider-picker,channel-mutate-drawer}.tsx`，测试 `components/__tests__/{provider-selection,channel-configuration,plugin-channel-routes}.test.tsx` | provider 插件可以不写 `meta.models`：`/api/task_plugin_options` 对插件和不限模型的路由都返回 `"models": []`（上游返回 null），前端读插件选项的地方都按空列表处理。上游 rc.52 及以前，只要装了一个这样的插件，点「创建渠道」或任何渠道（包括普通的 OpenAI 渠道）的「更换提供商」，提供商列表都会读它的 `models.length` 报 TypeError，整个控制台变成「糟糕！出错了」，所有管理员都建不了渠道（编辑抽屉本身能打开，创建渠道的抽屉一打开就是提供商列表）。上游改这几处时保留接口里的空数组和前端的 `?? []`；上游自己修好后以上游为准 |
 | `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时（`relay/relay_task.go` 的 `ResolveOriginTask` 给 remix 锁定原任务的渠道时只换 KEY 和地址），`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
-| `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`）及 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`common/log_text.zh-CN.json`（免费规格重发的 4 行日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文）、`i18n/i18n_test.go`、`router/relay_router_test.go`、`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除免费规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 不足时按 Opus 免费规格出图」（见第二十三节；其余在定制版自己的 `relay/channel/novelai/free.go`、`adaptor.go`、`slots.go`、`enhance.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉或使用日志内容渲染时保留这一项 |
+| `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`、`NovelAINoAnlasMessage` / `novelai_no_anlas_message` 及其校验，`NovelAIHDDisabled` 的说明）、`model/channel.go`（保存渠道时校验提示长度）、`i18n/keys.go` 和 `i18n/locales/{en,zh-CN,zh-TW}.yaml`（Anlas 用完的两条内置提示）、`common/log_text.zh-CN.json`（免费规格重发、直接按免费规格发送、Anlas 用完无法生成、账号读取失败的日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文），测试 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`i18n/i18n_test.go`、`router/relay_router_test.go`；`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除免费规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,constants.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 用完时改用不花 Anlas 的出图」、「Anlas 用完时返回给用户的错误」和按需 HD（见第二十三节；其余在定制版自己的 `relay/channel/novelai/{free,adaptor,account,billing,generation,enhance,slots}.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉、i18n 键或使用日志内容渲染时保留这一项 |
+| 新文件 `setting/billing_setting/novelai_pricing.go`（`novelai_pricing` 选项、默认价、校验、最低分组倍率、账单项目和日志说明）、`relay/common/provider_bill.go`（`RelayInfo.ProviderBill`：每次尝试的预扣和实际账单）、`service/provider_bill.go`（预扣 `ReserveNovelAIBill`、选渠道前的估算、结算替换模型价、`other.admin_info.provider_bill`），以及 `relay/common/relay_info.go`、`relay/request_billing.go`、`relay/compatible_handler.go`、`service/image_billing.go`、`service/text_quota.go`（按账单结算、分组倍率下限）、`controller/option.go`、`model/option.go`（选项读写和校验）、`controller/pricing.go`（模型广场按价格表显示 `nai-*`，返回 `novelai_pricing`）；`relay/helper/valid_request.go`（原生请求里参与计价的 `parameters` 字段类型校验）、`common/log_text.zh-CN.json`（账单超出预扣、预估无效、价格表加载失败三行日志）；测试 `service/text_quota_test.go`、`setting/billing_setting/tiered_billing_test.go`、`relay/convert_request_error_test.go`、`relay/helper/openai_image_request_test.go`、`controller/model_list_test.go`、`model/option_task_plugin_test.go`、`relay/channel/novelai/adaptor_test.go`、`router/relay_router_test.go`、`i18n/i18n_test.go`；前端新文件 `web/src/features/system-settings/billing/{novelai-pricing-section.tsx,novelai-pricing.ts}`，以及 `billing/{index.tsx,section-meta.ts,section-registry.tsx}`、`system-settings/types.ts`、`web/src/features/pricing/{index.tsx,types.ts,lib/price.ts,hooks/use-pricing-data.ts,components/model-details.tsx}`，`web/src/features/pricing/lib/model-helpers.ts`（`nai-*` 的分组价格按最低分组倍率抬高），`web/src/i18n/static-keys.ts` 和 7 个语言包（价格表、校验提示、使用日志项目），测试 `system-settings/__tests__/group-billing.test.tsx`、`pricing/__tests__/model-details-page.test.tsx` | NovelAI 价格表：NovelAI 渠道和 `nai-diffusion-*` 按实际操作计费，替换模型价（见第二十三节；分类和账号读取在定制版自己的 `relay/channel/novelai/{billing,account}.go` 里）。上游改 `PrepareImageBillingForRequest` / `PrepareChatImageBilling` / `PostTextConsumeQuota`、`RelayInfo`、选项加载或模型广场接口时保留这些钩子 |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -1323,32 +1324,99 @@ services:
 
 NovelAI 渠道（类型 64）的功能说明放在这一节。
 
-### Anlas 不足时按 Opus 免费规格出图
+### NovelAI 价格表（按实际操作计费）
 
-**是什么：** 开关「Anlas 不足时按 Opus 免费规格出图」，**默认关**。打开后，NovelAI 因 Anlas 不足拒绝一次生成（HTTP 402）时不再直接报错，而是在同一个 KEY 上按 NovelAI Opus 的免费规格重发，成功就把图给用户。Opus 订阅每次请求的一张图、不超过 1024×1024（1,048,576 像素）、不超过 28 步时不花 Anlas（V5 模型只在账号的 V5 免费用量没用完时）。其他订阅（Tablet、Scroll）没有免费出图：重发的小图照常花 Anlas，账号剩下的 Anlas 够付才出图。
+**是什么：** 系统设置 → 计费 →「NovelAI 价格」，一张全站共用的价格表，**默认开启**。开启时，NovelAI 渠道处理的请求、以及任何渠道上 `nai-diffusion-*` 模型（含 inpainting）的请求，都按这张表计费，**不再用模型自己的价格**（按次、倍率、表达式都一样被替换），和其他模型一样从用户余额（钱包或订阅）扣，分组倍率照常生效。关闭后 `nai-*` 按模型自己的价格计费；账号只在渠道开了「Anlas 用完时改用不花 Anlas 的出图」时读取；HD 改为按需、Anlas 用完时返回 503 提示（见下面几小节）与价格表开关无关。
 
-**位置：** 渠道 → 编辑 NovelAI 渠道 →「请求与响应」→「请求处理」里 NovelAI 的几个开关（「放大（2 倍超分）」下面）。
+**价格表（默认值，单位元；保存后按美元存储，和模型价格一样，控制台按站点币种显示）：**
+
+| 项目 | 默认 | 含义 |
+|---|---|---|
+| 普通图（unlimited_image） | 0.02 | V4.5 / V4 / V3 / Furry 在免费规格内的一张图（V5 Curated 的局部重绘实际跑在 V4.5 Curated inpainting 上，也按这个价） |
+| V5 Medium 图（v5_medium_image） | 0.06 | V5 Full Medium 免费规格内一张图（≤14 步、不带精准参考） |
+| V5 图（v5_image） | 0.10 | V5 Full / Curated 免费规格内一张图，≤23 步（Medium 超过 14 步或带精准参考时也按这一档） |
+| V5 长步数图（v5_long_image） | 0.12 | 同上，24–28 步 |
+| 精准参考（precise_reference） | 0.12 | 每张参考图 × 每张生成的图 |
+| 放大（upscale） | 0.09 | 每次实际完成的 2 倍放大 |
+| Anlas（anlas） | 0.0225 | 其他一切花 Anlas 的部分，每 Anlas |
+| 最低分组倍率（min_group_ratio） | 0.8 | 分组倍率低于它时按它算；倍率正好为 0 的分组（明确设为免费）仍然免费 |
+| 免费规格内的图生图按图片价（edits_free_on_opus） | 开 | 关掉后免费规格内的图生图、局部重绘也按 Anlas 计费 |
+
+默认值的来由：前四项、精准参考、放大是运营给的价格；0.0225 元/Anlas 正好还原运营表里按 Anlas 计价的几行（15→0.34、26→0.585≈0.59、45→1.01、35→0.79），按 0.8 的最低分组倍率打折后正好等于（不低于）Anlas 最贵的可信成本（2000 Anlas 包原价，约 0.018 元/Anlas）：在最低分组倍率上这一项没有余量。从未保存过时，价格是这些元数按站点的「美元汇率」（`USDExchangeRate`）换算的美元，所以人民币站点显示的正好是上面的数；保存一次后就固定为保存的美元值，之后改汇率不再跟着变。保存时校验：每项大于 0、单项不超过 5 美元、每 Anlas 不超过 0.5 美元，最低分组倍率在 0 到 1 之间。
+
+**一次请求怎么算：** 按**实际发给 NovelAI 的请求**（参数覆盖、请求处理插件、免费规格改写之后）和**实际完成的工作**计费：
+
+- 账号是有效的 Opus（tier 3），图不超过 1,048,576 像素（1024×1024）、不超过 28 步、没开 Enhance Max，V5 模型还要求账号的 V5 免费额度没用完：这次调用的**第一张图**按上面对应的图片价（普通图 / V5 Medium / V5 / V5 长步数）；同一次调用的其他图按 Anlas 计。
+- 其他情况（超过 1 MP、超过 28 步、Enhance Max、V5 免费额度用完、不是 Opus 或读不到账号）每张图都按 Anlas：NovelAI 网页端的公式（与 `relay/channel/novelai/enhance.go` 的 `imageAnlas` 相同；V5 ×1.5，图生图乘强度，V3 开 SMEA ×1.2、SMEA 加 DYN ×1.4；V5 Full Medium 固定跑 14 步，发的步数更少也按 14 步计；Enhance Max 按放大后的尺寸计：两边各翻倍、按 32 取整、总像素不超过 3,145,728，例如 832×1216 → 1440×2144，再乘图生图强度）。
+- 另加：精准参考每张参考图每张图一份 precise_reference（带精准参考的 V5 Medium 按 High 算）；Vibe 参考（V3 不收）每张图每个超过第 4 个的 Vibe 2 Anlas，每个需要 NovelAI 编码的原图 Vibe 每次调用 2 Anlas（已编码的 Vibe 不收）；HD 每张实际增强的图按增强的 Anlas；放大每次实际完成的放大一份 upscale。
+- 账号读不到（转发地址、读取失败）时一律当作不是 Opus：每张图都按 Anlas，宁可多收不少收。
+- 合计 × max(分组倍率, 最低分组倍率)（用户分组特殊倍率生效时用它），换算成额度。
+
+**例子（默认价格、分组倍率 1）：**
+
+| 请求 | 扣费 |
+|---|---|
+| 聊天里发「随机图片」，V5 默认 28 步，Opus 有 V5 额度 | 0.12 元（V5 长步数图 ×1） |
+| V4.5 一张 | 0.02 元 |
+| V5 1024×1536（超过 1 MP） | 45 Anlas × 0.0225 = 1.0125 元 |
+| V4.5 `n=3`（832×1216） | 0.02 + 2 × 20 Anlas × 0.0225 = 0.92 元 |
+| V5 832×1216 加 HD（`"hd": true`） | 图片价另加 35 Anlas × 0.0225 = 0.7875 元 |
+| V5 1024×1024 28 步，V5 额度已用完（账号有 Anlas） | 30 Anlas × 0.0225 = 0.675 元 |
+| V5 832×1216 28 步图生图，强度 0.5，Enhance Max | 按 1440×2144 计 45 Anlas × 0.0225 = 1.0125 元（强度 1 时 89 Anlas，2.0025 元） |
+
+**预扣与结算：** 请求开始前按「最坏情况」预扣：每张图取「按 Anlas」与「同系列最贵的图片价」中较高的一个，加上精准参考、Vibe，要求高清且渠道允许时加每张图的 HD，渠道开了放大时加每张图一次放大；选定 KEY、读到账号后如有需要再补扣。所以**用户余额要够付最坏情况**：例如 V5 1024×1024 实际只收 0.12 元，余额却要有约 0.675 元才能发起；V4.5 一张实收 0.02 元，要有约 0.45 元。请求完成后按实际结算，多扣的退回；失败（含下面的 Anlas 用完报错）全额退回；逐张生成中途停止按已生成的张数收；客户端在 NovelAI 回答后才断开的，按已经做完的调用收；HD 或放大失败、跳过的不收。
+
+**日志：** 用户的使用日志按项目列出「V5 图片（24 步及以上）×1」「额外图片 ×2」「全价图片 ×1」「高清 ×1」「放大 ×1」「精准参考 ×2」等（不出现 Anlas），以及原有的尺寸、步数、逐张生成说明；日志的价格字段显示这次账单的金额（乘分组倍率之前），不再是模型自己的价格，分组倍率显示实际使用的倍率（已按最低分组倍率抬高）。完整账单（每项的数量、单价、Anlas、分类、账号状态（tier、Anlas、V5 额度：available / used up / unknown）、预扣与实收、所用分组倍率）只给管理员：`other.admin_info.provider_bill`。
+
+**模型广场：** 开启时 `nai-*` 模型显示免费规格内、按模型默认步数一张图的价格（V4.5 等为普通图价，V5 Medium 为 V5 Medium 图价，V5 Full / Curated 为 V5 长步数图价，因为默认 28 步），列出价格表各项，并注明其他尺寸、步数和功能按 NovelAI 价格表计费；按分组的价格表对这些模型用抬高到最低分组倍率后的倍率（`/api/pricing` 的 `novelai_pricing` 带 `min_group_ratio`）。
+
+**自定义模型名：** 渠道用「模型重定向」把别的模型名映射到 NovelAI 模型时，选渠道之前的价格检查不认识这个名字，仍需要给它配一个模型价格（任意值），否则报「价格未配置」；真正扣费时按价格表算。`nai-diffusion-*` 本身不需要配置模型价格。非 NovelAI 渠道（例如转发到另一个 new-api 的 OpenAI 渠道）上的 `nai-*` 模型按请求本身估算，收的就是下面的预扣额（不读账号、不分类，每张图按「按 Anlas」与同系列最贵图片价中较高的一个）。
+
+**账号读取：** 只对 NovelAI 官方地址（`image.novelai.net`）读 `GET /user/subscription`（不花 Anlas，走渠道代理和请求头覆盖），每个 KEY 读到的结果缓存 60 秒（V5 额度剩余 `percent + purchasedPercent` 不到 6% 时只缓存 10 秒，免得额度用完后还按免费价收），读取失败缓存 15 秒（服务器日志「读取 NovelAI 渠道 #N 的 KEY #M 的账户信息失败，图片按 Anlas 计价」）。只在价格表开启或渠道开了下面的开关时才读。V5 额度可用的判断：`usage.isNegative` 为 false 且 `percent + purchasedPercent ≥ 2`。
+
+**尚未实测（按对我方更稳妥的一边处理）：** V5 Medium 832×1216 14 步的额外图按公式是 17 Anlas（0.3825 元；不计 Medium 的步数系数是 18），实测见过 15；Enhance Max 按网页端的算法以放大后的尺寸计价（V5 832×1216 28 步、强度 0.5 算出 45 Anlas，与实测一致；以前按原尺寸 ×1.5 计会少收约一半）；免费规格内的图生图、局部重绘在 Opus 上是否真的不花 Anlas（两次实测不花，官方文档写法相反；可用 edits_free_on_opus 改为按 Anlas）；放大超过 1 MP 的图要几 Anlas（按表收 upscale 一份）。
+
+### Anlas 用完时改用不花 Anlas 的出图
+
+**是什么：** 渠道开关「Anlas 用完时改用不花 Anlas 的出图」（键名仍是 `novelai_free_fallback`），**默认关**。打开后，知道这个 KEY 的 Anlas 不够付这次请求时（NovelAI 返回 402「Not enough Anlas. Required: X, Available: Y」、这个 KEY 10 分钟内被拒过同样贵的请求、或读到的账号余额低于请求所需），不再报错，而是在同一个 KEY 上按 NovelAI Opus 不花 Anlas 的方式出图：每次请求一张、不超过 1024×1024（1,048,576 像素）、不超过 28 步（V5 模型只在 V5 免费额度没用完时）。
+
+**位置：** 渠道 → 编辑 NovelAI 渠道 →「请求与响应」→「请求处理」里 NovelAI 的几个开关（「放大（2 倍超分）」下面），下面紧跟「Anlas 用完时返回给用户的错误」输入框。
 
 **怎么降：**
 
-| 请求里 | 重发时 |
+| 请求里 | 改成 |
 |---|---|
 | 画布超过 1 MP | 按接近原比例缩到约 1 MP，边长为 64 的倍数（1536×1536→1024×1024，1024×1536→832×1216，1920×1088→1344×768）；图生图、局部重绘的原图和蒙版一起缩放 |
 | 步数超过 28 | 28 |
 | 一次多张（`n`、`n_samples`） | 逐张生成，种子依次为 seed、seed+1…（与 NovelAI 一次出多张时相同），用时约为张数倍；OpenAI 流式请求此时没有预览图 |
 | Enhance Max（`upscaled_enhance`） | 关闭 |
-| Precise Reference、超过 4 张 Vibe、模型 | 不改：这些 Opus 也要 Anlas，账号付不起时按原样报 402 |
+| HD、放大 | 跳过（都要花 Anlas），不收费；用户日志写「高清不可用，已按普通尺寸返回」「未放大（不适用）：N 张」（不写原因） |
 
-**仍然报 402 的情况：** 账号连缩小后的请求也付不起（不是 Opus 且 Anlas 不够、V5 免费用量已用完、带 Precise Reference 等）；订阅已过期；请求本来就在免费规格内（不重发）。这时用户收到的是 NovelAI 第一次的 402 原文（KEY 已记为 Anlas 不足、请求直接按免费规格发送时，见下面「之后的请求」，是那一次的回答），换渠道重试、「隐藏上游余额不足报错」都和以前一样。
+按实际生成的内容计费：价格表开启时每张图按它的图片价（例如 V4.5 1536×1536 两张降为两次 1024×1024 → 2 × 0.02 元），关闭时按实际生成的张数和尺寸。用户日志多出「尺寸 1536x1536 → 1024x1024、步数 40 → 28、2 张逐张生成」这样的说明（只写改了什么，不写为什么），管理员在这条日志的 `other.admin_info.conversion_diagnostics` 里看到 `novelai_free_fallback`，含 NovelAI 402 的原文和约需的 Anlas，账单明细里 `free_fallback` 为 true。服务器日志有「改按 Opus 免费规格重发」或「直接按 Opus 免费规格发送」一行（中文日志需 `DEFAULT_LANGUAGE=zh-CN`）。
 
-**计费与日志：** 按实际生成的张数计费（逐张时中途被拒或客户端断开，少生成几张就少扣几张），用量 token 按实际生成的尺寸。用户的使用日志多出「尺寸 1536x1536 → 1024x1024、步数 40 → 28、4 张逐张生成」这样的说明（只写改了什么，不写「按免费规格生成」），原来要做 HD 的还有「高清不可用，已按普通尺寸返回」（开着 2 倍放大且有图片放大成功时是「高清不可用」），都不提 Anlas。原因只记给管理员：这条日志的 `other.admin_info.conversion_diagnostics` 里有一条 `novelai_free_fallback`，含 NovelAI 402 的文字和约需的 Anlas（KEY 已记为 Anlas 不足、直接按免费规格发送的请求，写的是记录到几点和被拒请求约需的 Anlas）。控制台的日志详情不显示转换诊断，要看服务器日志里同一请求的 `格式转换诊断: code="novelai_free_fallback" …` 一行，或管理员接口 `/api/log/` 返回的这条日志的 `other` 字段。服务器日志还有「改按 Opus 免费规格重发」或「直接按 Opus 免费规格发送」一行；逐张生成中途停止、重发没有成功时各有一行警告，直接发送的那次被 NovelAI 拒绝时不写警告，用户收到的就是那一次的回答（中文日志需 `DEFAULT_LANGUAGE=zh-CN`，否则诊断行开头是 `conversion diagnostic:`；查看：`docker compose logs new-api | grep -E '免费规格|free limits|free fallback'`，诊断行也会列出）。客户端在图片送达前断开时，服务器日志「按 N 张图片计费」那行警告里的 N 是实际计费的张数（重发时是实际生成的张数，不是预留的张数）。
+**直接报错的情况（开关开或关都一样）：** 账号 Anlas 用完，而请求怎么降都要花 Anlas：V5 模型且 V5 免费额度已用完、带精准参考、超过 4 个 Vibe 或需要 NovelAI 编码的 Vibe、账号已知不是有效的 Opus（含订阅过期）、模型不认识；请求本来就在免费规格内仍被拒（例如线上出现过的 V5 1024×1024 28 步、额度用完、「Required: 30, Available: 1」）；降下来的请求也被拒或没出图。**不会**把 V5 换成 V4.5，也不会去掉参考图。开关关闭时，NovelAI 的 402 一律这样报错，不降级。
 
-**之后的请求：** 一次 402 之后 10 分钟内，这个 KEY 上不比被拒请求便宜的请求直接按免费规格发送，不再先被拒一次；更便宜的请求照常先按原样发。多 KEY 渠道里，不比被拒请求便宜的新请求（从请求里读不出价格的也算）先发给其他还有空位的 KEY（按原尺寸出图），其他 KEY 的队列都满了（或所有 KEY 都 Anlas 不足）才用这个 KEY 按免费规格出图；更便宜的请求照常可以分到这个 KEY，按原样发送，例如 Opus 本来就不花 Anlas 的请求（不超过 1024×1024、28 步、一张）在空闲的这个 KEY 上直接按原尺寸出图，不用排在其他 KEY 后面。单 KEY 渠道在账号充值后到渠道列表更新一次余额即可恢复（多 KEY 渠道没有余额查询，等 10 分钟），按原样发送的请求成功一次也会恢复。只对 NovelAI 官方地址生效，其他转发地址每次都先按原样发送。这些记录只在内存里，重启后清空，多节点各记各的。
+**报错内容：** 用户永远看不到 NovelAI 的英文 402。返回 HTTP 503、错误码 `service_quota_exhausted`，提示按用户语言（中文、繁体、英文；用户没设置语言、客户端也不带 `Accept-Language` 时按 `DEFAULT_LANGUAGE`，未设置时为英文，要统一返回中文请设 `DEFAULT_LANGUAGE=zh-CN`，或填写下面的「Anlas 用完时返回给用户的错误」）：
 
-**HD、放大：** 按免费规格出的图不做 HD（HD 要花 Anlas）；2 倍放大照旧尝试，Anlas 不够时返回放大前的图。
+- V5 且额度用完：「NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。」
+- 其他：「NovelAI 账号的 Anlas 已用完，这次请求需要 Anlas（例如精准参考、多张参考图、超大尺寸），暂时无法生成。」
 
-**多渠道：** 重发成功的请求不会再换渠道。需要原尺寸时，把有 Anlas 的渠道放在更高优先级，或不打开这个开关。逐张生成期间这个 KEY 一直被占用，排队的请求等得更久。
+渠道的「Anlas 用完时返回给用户的错误」（`novelai_no_anlas_message`）填了时原样返回这段文字代替内置提示（开关开关都生效；首尾空白去掉，最多 500 个字，保存时服务端校验）；和其他 new-api 自己的报错一样，结尾会带「(request id: …)」，原生接口按 NovelAI 的 `{"statusCode":503,"message":…}` 格式返回。选 503 的原因：它是 new-api 自己的错误，不计入自动禁用渠道（不会因 Anlas 用完禁用渠道或 KEY），也不换渠道重试（换渠道会丢掉这条提示，且「隐藏上游余额不足报错」不会改写它）。预扣全部退回。NovelAI 的原文、账号和请求的 Anlas 写在服务器日志「NovelAI 渠道 #N 的 KEY #M Anlas 不足，这次请求不花 Anlas 无法生成：…」和诊断 `novelai_no_anlas` 里（服务器日志的「格式转换诊断」一行；开启错误日志时也在这条错误日志的 `other.admin_info.conversion_diagnostics` 里）。
 
-**限制：** 原生 `/ai/generate-image-stream` 一次要多张时只返回第一张（按 1 张计费）；原图或蒙版用缓存密钥（`image_cache_secret_key`、`mask_cache_secret_key`，例如原生 multipart 请求里作为表单文件上传）时，超过 1 MP 的图生图、局部重绘无法缩放，不重发；带透明像素的蒙版不缩放，超过 1 MP 时不重发；V5 每张都占用 Opus 的 V5 免费用量。以下尚未在 NovelAI 上实测：服务器对免费尺寸的图生图是否收费、402 是否完全不扣 Anlas、Opus 账号 402 的确切文字。
+**之后的请求：** 一次 402 之后 10 分钟内（或读到的余额不够时），这个 KEY 上不比被拒请求便宜的请求直接按免费方式发送，不再先被拒一次；更便宜的请求照常先按原样发。直接发送前判断不能降的请求（见上）照原样发一次，由 NovelAI 的回答决定，被拒就报上面的错。多 KEY 渠道里，不比被拒请求便宜的新请求先发给其他还有空位的 KEY（按原尺寸出图），其他 KEY 的队列都满了才用这个 KEY；Opus 本来就不花 Anlas 的请求照常可以分到这个 KEY。充值后，账号读取（每个 KEY 最多每 60 秒一次）读到的余额够付被拒的请求时即恢复；单 KEY 渠道在渠道列表更新一次余额也会恢复，按原样发送的付费请求成功一次也会恢复，否则等 10 分钟。只对 NovelAI 官方地址生效，其他转发地址每次都先按原样发送。这些记录只在内存里，重启后清空，多节点各记各的。
 
-**升级与回滚：** 无数据库变化；默认关，现有渠道行为不变；回滚后旧版本忽略这个设置。
+**多渠道：** 降级成功的请求不会再换渠道。需要原尺寸时，把有 Anlas 的渠道放在更高优先级，或不打开这个开关。逐张生成期间这个 KEY 一直被占用，排队的请求等得更久。
+
+**限制：** 原生 `/ai/generate-image-stream` 一次要多张时只返回第一张；原图或蒙版用缓存密钥（`image_cache_secret_key`、`mask_cache_secret_key`，例如原生 multipart 请求里作为表单文件上传）时超过 1 MP 的图生图、局部重绘无法缩放，带透明像素的蒙版不缩放，这些请求报上面的错；V5 每张都占用 Opus 的 V5 免费额度。
+
+### HD（1.5 倍增强）改为按需
+
+渠道开关「NovelAI 高清（1.5 倍增强）」（键名仍是 `novelai_hd_disabled`，默认允许）现在只表示**渠道允许**高清。HD 只用于 OpenAI 格式的图片和聊天接口里 V4 及以上模型的文生图（图片约 1.4 MP 以内），且只有请求要求时才做：`"hd": true`（顶层，或 `extra_fields` / `extra_body` 里），或没写 `hd` 时 `quality` 为 `hd` / `high`；`"hd": false`、其他 `quality`（`standard`、`low`、`medium`、`auto`）或都不写都不做，写了 `hd` 时以它为准（`"hd": true` 配 `quality: "low"` 也做）。HD 要花账号的 Anlas（832×1216 28 步时 V4/V4.5 约 23、V5 约 35），价格表开启时按实际增强的张数向用户收费；KEY 的 Anlas 不够时跳过、不收费，返回普通尺寸。
+
+### 升级说明
+
+- 升级后价格表**默认开启**：NovelAI 渠道和 `nai-diffusion-*` 模型立即按价格表计费，不再用这些模型原来的价格；要先保持原样，到「NovelAI 价格」关掉开关。之前给 `nai-*` 配的模型价格在关闭时仍然生效。
+- HD 从「默认做」改为「要求才做」：以前不带 `hd` 的请求都会做 HD，现在不做；需要 HD 的客户端加 `"hd": true` 或 `quality: "hd"`。
+- 开关打开时 NovelAI 的 402 不再原样返回，改为上面的 503 提示；开关关闭时也一样。
+- 原生接口（`/ai/generate-image`、`/ai/generate-image-stream`）的 `parameters` 里参与计价的字段类型必须正确，否则返回 400「parameters.xxx 的值无效」：`steps` 为整数，`strength`、`inpaintImg2ImgStrength`、`img2img.strength` 为数字（`img2img` 为对象），`upscaled_enhance`、`sm`、`sm_dyn` 为布尔值（`null` 等于不写）。以前 `"steps":"50"` 这样的字符串会按默认值计价。
+- 数据库：只新增 `options` 表的一项 `novelai_pricing`（保存过价格表才有）和渠道设置里的 `novelai_no_anlas_message`，没有表结构变化。回滚到旧版本时这两项被忽略，旧版本按模型价格计费（`nai-*` 没配模型价格时会报「价格未配置」，回滚前先配好或在新版本里关掉价格表试运行）、HD 恢复默认做、402 恢复原样返回。

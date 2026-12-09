@@ -12,6 +12,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -20,7 +21,9 @@ import (
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -171,6 +174,79 @@ func TestImageRequestReservesFinalQuantityBeforeUpstream(t *testing.T) {
 				assert.Equal(t, tc.body, string(info.BillingRequestInput.Body))
 				assert.Equal(t, 1, *info.BillingRequestInput.ImageCount)
 			}
+		})
+	}
+}
+
+// Before a channel is chosen, a nai-diffusion-* model needs no price of its
+// own while the NovelAI price table is enabled: the request reserves the
+// table's estimate at the floored group ratio instead.
+func TestPrepareRequestBillingReservesNovelAIEstimateWithoutModelPrice(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousPrices, previousRatios, previousGroups := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroups))
+		billing_setting.ResetNovelAIPricingForTest()
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"cheap":0.5,"vip":2,"free":0}`))
+	var counts []int
+	previous := service.RegisterNovelAIBillEstimator(func(_ *gin.Context, info *relaycommon.RelayInfo, imageCount int) (float64, bool) {
+		counts = append(counts, imageCount)
+		_, image := info.Request.(*dto.ImageRequest)
+		return 0.05, image
+	})
+	t.Cleanup(func() { service.RegisterNovelAIBillEstimator(previous) })
+
+	for _, tc := range []struct {
+		name, model, group, table string
+		chat                      bool
+		held                      int
+		free                      bool
+	}{
+		{name: "estimate at the group ratio", model: "nai-diffusion-4-5-full", group: "default", held: 25000},
+		{name: "cheaper group raised to the floor", model: "nai-diffusion-5-full", group: "cheap", held: 20000},
+		{name: "dearer group kept", model: "nai-diffusion-3-inpainting", group: "vip", held: 50000},
+		{name: "free group reserves nothing", model: "nai-diffusion-4-5-full", group: "free", free: true},
+		{name: "disabled table needs a model price", model: "nai-diffusion-4-5-full", group: "default", table: `{"enabled":false}`},
+		{name: "custom model names need a model price", model: "my-anime-model", group: "default"},
+		{name: "a request the estimator declines needs a model price", model: "nai-diffusion-4-5-full", group: "default", chat: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			billing_setting.ResetNovelAIPricingForTest()
+			if tc.table != "" {
+				billing_setting.LoadNovelAIPricing(tc.table)
+			}
+			counts = nil
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			var request dto.Request = &dto.ImageRequest{Model: tc.model, Prompt: "cat", N: common.GetPointer(uint(2))}
+			if tc.chat {
+				request = &dto.GeneralOpenAIRequest{Model: tc.model}
+			}
+			reservation := &imageReservation{limit: 1_000_000}
+			info := &relaycommon.RelayInfo{Request: request, OriginModelName: tc.model, UserGroup: tc.group, UsingGroup: tc.group, Billing: reservation}
+
+			apiErr := PrepareRequestBilling(c, info)
+			if tc.held == 0 && !tc.free {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCodeModelPriceError, apiErr.GetErrorCode())
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.Zero(t, info.ProviderRequestEstimateUSD)
+				assert.Zero(t, reservation.held)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, []int{0}, counts, "the estimate reads the image count from the request")
+			assert.Equal(t, 0.05, info.ProviderRequestEstimateUSD)
+			assert.Equal(t, tc.held, info.PriceData.QuotaToPreConsume)
+			assert.Equal(t, tc.held, reservation.held)
+			assert.False(t, info.PriceData.UsePrice)
+			assert.Zero(t, info.PriceData.ModelPrice)
+			assert.Nil(t, info.ProviderBill, "the attempt plans its own bill")
 		})
 	}
 }

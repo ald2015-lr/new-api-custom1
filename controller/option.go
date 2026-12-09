@@ -88,7 +88,7 @@ func GetOptions(c *gin.Context) {
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
-			k == model.KeepLoginAcrossRestartSourceOptionKey {
+			k == model.KeepLoginAcrossRestartSourceOptionKey || k == billing_setting.NovelAIPricingOptionKey {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -131,6 +131,8 @@ func GetOptions(c *gin.Context) {
 		}
 		options = append(options, &model.Option{Key: key, Value: string(encoded)})
 	}
+	// The NovelAI price table in effect: its defaults until it is first saved.
+	options = append(options, &model.Option{Key: billing_setting.NovelAIPricingOptionKey, Value: billing_setting.NovelAIPricingJSON()})
 	options = append(options, &model.Option{
 		Key:   "CompletionRatioMeta",
 		Value: buildCompletionRatioMetaValue(optionValues),
@@ -326,6 +328,13 @@ func UpdateOption(c *gin.Context) {
 		}
 	case operation_setting.ToolPriceOptionKey:
 		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	case billing_setting.NovelAIPricingOptionKey:
+		// Members left out keep their value in effect; every member is stored.
+		option.Value, err = billing_setting.NormalizeNovelAIPricingJSON(option.Value.(string))
 		if err != nil {
 			common.ApiError(c, err)
 			return

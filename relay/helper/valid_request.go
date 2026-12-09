@@ -528,6 +528,9 @@ func GetAndValidateNovelAIImageRequest(c *gin.Context) (*dto.ImageRequest, error
 		if canvas > relayconstant.NovelAIMaxPixels {
 			return nil, errors.New(i18n.T(c, i18n.MsgNovelAIDimensionsInvalid, map[string]any{"Max": relayconstant.NovelAIMaxPixels}))
 		}
+		if err := validateNovelAIPricedParameters(c, parameters); err != nil {
+			return nil, err
+		}
 	}
 	// The prompt feeds the sensitive word check and token estimation.
 	input, err := novelAIRequestMember(c, request, "input")
@@ -539,6 +542,53 @@ func GetAndValidateNovelAIImageRequest(c *gin.Context) (*dto.ImageRequest, error
 		imageRequest.Prompt = input.String()
 	}
 	return imageRequest, nil
+}
+
+// validateNovelAIPricedParameters checks the parameters the NovelAI price
+// table reads besides the image count and canvas (novelai readCall): steps a
+// whole number, an edit's strengths numbers (img2img an object), Enhance Max
+// and SMEA booleans, each at most once. A value of another type, such as
+// "50" for steps, would be priced at NovelAI's default while an upstream
+// that coerces it charges what it reads.
+func validateNovelAIPricedParameters(c *gin.Context, parameters ojson.Result) error {
+	invalid := func(field string) error {
+		return errors.New(i18n.T(c, i18n.MsgNovelAIFieldInvalid, map[string]any{"Field": "parameters." + field}))
+	}
+	for _, member := range [...]struct {
+		key     string
+		boolean bool
+	}{{key: "steps"}, {key: "strength"}, {key: "inpaintImg2ImgStrength"}, {key: "upscaled_enhance", boolean: true}, {key: "sm", boolean: true}, {key: "sm_dyn", boolean: true}} {
+		value, err := novelAIRequestMember(c, parameters, member.key)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !value.Exists() || value.Type == ojson.Null:
+		case member.boolean:
+			if value.Type != ojson.True && value.Type != ojson.False {
+				return invalid(member.key)
+			}
+		case value.Type != ojson.Number:
+			return invalid(member.key)
+		case member.key == "steps" && value.Num != math.Trunc(value.Num):
+			return invalid(member.key)
+		}
+	}
+	img2img, err := novelAIRequestMember(c, parameters, "img2img")
+	if err != nil || !img2img.Exists() || img2img.Type == ojson.Null {
+		return err
+	}
+	if !img2img.IsObject() {
+		return invalid("img2img")
+	}
+	strength, err := novelAIRequestMember(c, img2img, "strength")
+	if err != nil {
+		return err
+	}
+	if strength.Exists() && strength.Type != ojson.Null && strength.Type != ojson.Number {
+		return invalid("img2img.strength")
+	}
+	return nil
 }
 
 // novelAIRequestMember returns the member key of a NovelAI request object.

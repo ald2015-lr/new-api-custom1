@@ -18,6 +18,7 @@ import (
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -921,4 +922,148 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
+}
+
+// The NovelAI price table is saved through PUT /api/option/, listed by GET
+// /api/option/ (its defaults before the first save), and while enabled it
+// prices every nai-diffusion-* model on the pricing page.
+func TestNovelAIPricingOptionAndPricingPage(t *testing.T) {
+	originalGroups := setting.UserUsableGroups2JSONString()
+	previousRate := operation_setting.USDExchangeRate
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalGroups))
+		operation_setting.USDExchangeRate = previousRate
+		billing_setting.ResetNovelAIPricingForTest()
+	})
+	key := billing_setting.NovelAIPricingOptionKey
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			billing_setting.ResetNovelAIPricingForTest()
+			operation_setting.USDExchangeRate = 7.3
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Public"}`))
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"nai-diffusion-4-5-full":0.5,"gpt-image-1":0.03}`))
+			require.NoError(t, db.Create(&[]model.Ability{
+				{Model: "nai-diffusion-4-5-full", Group: "default", ChannelId: 1, Enabled: true},
+				{Model: "nai-diffusion-5-full-medium", Group: "default", ChannelId: 1, Enabled: true},
+				{Model: "nai-diffusion-5-full", Group: "default", ChannelId: 1, Enabled: true},
+				{Model: "gpt-image-1", Group: "default", ChannelId: 2, Enabled: true},
+			}).Error)
+			model.InvalidatePricingCache()
+			t.Cleanup(model.InvalidatePricingCache)
+
+			put := func(value string) map[string]any {
+				t.Helper()
+				body, err := common.Marshal(OptionUpdateRequest{Key: key, Value: value})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set("id", 9999)
+				c.Set("role", common.RoleRootUser)
+				c.Set("username", "root-operator")
+				UpdateOption(c)
+				var response map[string]any
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+				return response
+			}
+			listed := func() billing_setting.NovelAIPricing {
+				t.Helper()
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+				GetOptions(c)
+				var response struct {
+					Data []model.Option `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+				var found []billing_setting.NovelAIPricing
+				for _, option := range response.Data {
+					if option.Key == key {
+						var pricing billing_setting.NovelAIPricing
+						require.NoError(t, common.UnmarshalJsonStr(option.Value, &pricing))
+						found = append(found, pricing)
+					}
+				}
+				require.Len(t, found, 1, "GET /api/option/ lists the table once")
+				return found[0]
+			}
+			pricingPage := func() (map[string]model.Pricing, map[string]any) {
+				t.Helper()
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+				GetPricing(c)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				var response struct {
+					Data           []model.Pricing `json:"data"`
+					NovelAIPricing map[string]any  `json:"novelai_pricing"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+				return pricingByModelName(response.Data), response.NovelAIPricing
+			}
+
+			// Never saved: the operator's yuan defaults at the site's rate.
+			defaults := listed()
+			assert.Equal(t, billing_setting.DefaultNovelAIPricing(), defaults)
+			assert.InDelta(t, 0.12, defaults.V5LongImage*7.3, 1e-12)
+			items, table := pricingPage()
+			assert.Equal(t, map[string]any{
+				"enabled": true, "unlimited_image": defaults.UnlimitedImage, "v5_medium_image": defaults.V5MediumImage,
+				"v5_image": defaults.V5Image, "v5_long_image": defaults.V5LongImage, "precise_reference": defaults.PreciseReference,
+				"upscale": defaults.Upscale, "anlas": defaults.Anlas, "min_group_ratio": defaults.MinGroupRatio,
+			}, table)
+			for name, price := range map[string]float64{
+				"nai-diffusion-4-5-full":      defaults.UnlimitedImage,
+				"nai-diffusion-5-full-medium": defaults.V5MediumImage,
+				"nai-diffusion-5-full":        defaults.V5LongImage,
+			} {
+				assert.Equal(t, 1, items[name].QuotaType, name)
+				assert.Equal(t, price, items[name].ModelPrice, name)
+				assert.Zero(t, items[name].ModelRatio, name)
+				assert.Empty(t, items[name].BillingMode, name)
+			}
+			assert.Equal(t, 0.03, items["gpt-image-1"].ModelPrice, "other models keep their price")
+			// The shared pricing cache keeps the model's own price.
+			assert.Equal(t, 0.5, pricingByModelName(model.GetPricing())["nai-diffusion-4-5-full"].ModelPrice)
+
+			// A save stores every member: the submitted ones over the table in effect.
+			response := put(`{"v5_long_image":0.02,"min_group_ratio":0.9}`)
+			require.Equal(t, true, response["success"], response)
+			var row model.Option
+			require.NoError(t, db.Where(&model.Option{Key: key}).Take(&row).Error)
+			var saved map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(row.Value, &saved))
+			assert.Len(t, saved, 10)
+			want := defaults
+			want.V5LongImage, want.MinGroupRatio = 0.02, 0.9
+			assert.Equal(t, want, listed())
+			items, table = pricingPage()
+			assert.Equal(t, 0.02, items["nai-diffusion-5-full"].ModelPrice)
+			assert.Equal(t, 0.9, table["min_group_ratio"], "the page floors the group prices")
+
+			// An invalid table is refused with a console message key.
+			response = put(`{"anlas":1}`)
+			assert.Equal(t, false, response["success"])
+			assert.Equal(t, "The NovelAI price {{field}} must be greater than 0 and at most {{max}} USD", response["message_key"])
+			assert.Equal(t, map[string]any{"field": "anlas", "max": 0.5}, response["message_params"])
+			response = put(`[1]`)
+			assert.Equal(t, "The NovelAI price table must be a JSON object", response["message_key"])
+			assert.Equal(t, want, listed())
+
+			// Disabled: the models show their own prices and the table is gone.
+			response = put(`{"enabled":false}`)
+			require.Equal(t, true, response["success"], response)
+			items, table = pricingPage()
+			assert.Nil(t, table)
+			assert.Equal(t, 0.5, items["nai-diffusion-4-5-full"].ModelPrice)
+			assert.NotEqual(t, defaults.V5MediumImage, items["nai-diffusion-5-full-medium"].ModelPrice)
+			want.Enabled = false
+			assert.Equal(t, want, listed())
+		})
+	}
 }

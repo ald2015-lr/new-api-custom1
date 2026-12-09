@@ -18,12 +18,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -36,36 +38,47 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// The free fallback is a NovelAI channel's novelai_free_fallback: a base
-// generation NovelAI refuses with 402 (the account cannot pay its Anlas) goes
-// again on the key the request holds, within what NovelAI Opus generates for
-// free: a canvas of at most freePixels at about the same aspect ratio
-// (freeCanvas), at most freeSteps, one image a call, and Enhance Max off. A
-// request for N images becomes N calls with the seeds seed, seed+1, ...
-// (NovelAI's own for a batch), answered as one zip, or as NovelAI's JSON for a
-// native client that accepts JSON; a native stream gets its first image only,
-// its events passed through. An edit's image and mask are resized with the
-// canvas. Everything else goes as sent. Only an active Opus subscription
-// generates these for free (V5 models while its allowance lasts); any other
-// pays their smaller price, and a split stops at its first refusal. A
-// fallback that makes no image returns NovelAI's first 402, so retries,
-// masking and the native verbatim body behave as without it.
+// The free fallback is a NovelAI channel's novelai_free_fallback ("Anlas 用完时
+// 改用不花 Anlas 的出图"): a base generation the key cannot pay the Anlas of
+// (NovelAI's 402, a mark below, or the account read) goes on the key the
+// request holds within what NovelAI Opus generates for free: a canvas of at
+// most freePixels at about the same aspect ratio (freeCanvas), at most
+// freeSteps, one image a call, and Enhance Max off. A request for N images
+// becomes N calls with the seeds seed, seed+1, ... (NovelAI's own for a
+// batch), answered as one zip, or as NovelAI's JSON for a native client that
+// accepts JSON; a native stream gets its first image only, its events passed
+// through. An edit's image and mask are resized with the canvas. Everything
+// else goes as sent. Only an active Opus subscription generates these for
+// free (V5 models while its allowance lasts); any other pays their smaller
+// price, and a split stops at its first refusal.
 //
-// The user is billed per image generated, at the usage of the canvas
-// generated (freeOutcome). The consume log notes what changed, never why: the
-// account's Anlas are the operator's business, so NovelAI's message and the
-// Anlas the request would have cost go to the admins' diagnostic. A request
-// the fallback serves gets no HD.
+// A request with no free form (noFreeForm: a V5 model whose allowance is
+// used up, Precise Reference, vibes NovelAI charges for, an account known
+// not to be Opus), one already within the free limits, and a fallback that
+// makes no image fail with the relay's own error (noAnlasError), as every
+// 402 does with the fallback off: NovelAI's English text never reaches the
+// client. The relay never drops references or switches models to make a
+// request free.
+//
+// The user is billed by the NovelAI price table at the class of each image
+// generated (billing.go), or with the table off per image generated at the
+// usage of the canvas generated (freeOutcome). The consume log notes what
+// changed, never why: the account's Anlas are the operator's business, so
+// NovelAI's message and the Anlas the request would have cost go to the
+// admins' diagnostic. A request the fallback serves gets no HD.
 //
 // On NovelAI's own host a base 402 also marks the key out of Anlas for
 // freeCooldown (baseCannotPay): the key's requests that cost at least as much
-// as the cheapest one NovelAI refused go to the free shape at once, and a
-// multi-key channel sends every request not known to cost less to its keys
-// with Anlas first (holdGeneration); a cheaper one may go to the marked key
-// and is sent there as asked. A balance read with enough Anlas (NoteAnlas), a paid
-// request NovelAI accepts on the key, or a direct free call NovelAI rejects
-// for another reason than Anlas lifts the mark. A forwarder base URL may front
-// several accounts, so there every request is first sent as asked.
+// as the cheapest one NovelAI refused go to the free shape at once, as do
+// those that cost more than the account read shows, and a multi-key channel
+// sends every request not known to cost less to its keys with Anlas first
+// (holdGeneration); a cheaper one may go to the marked key and is sent there
+// as asked. A balance read with enough Anlas (NoteAnlas), a paid request
+// NovelAI accepts on the key, or a direct free call NovelAI rejects for
+// another reason than Anlas lifts the mark. A forwarder base URL may front
+// several accounts and is never read, so there every request is first sent
+// as asked. Before sending, the relay only ever reduces: a request it would
+// not reduce goes as asked, and NovelAI's 402 decides.
 
 const (
 	// freePixels and freeSteps are what NovelAI Opus generates for free: one
@@ -87,8 +100,9 @@ var (
 	// key whose base generation NovelAI refused with 402, for the channels
 	// with the free fallback on NovelAI's own host.
 	baseCannotPay sync.Map
-	// errFreeUnprepared stops direct free calls that could not start (an
-	// edit's inputs did not resize): the request goes as asked instead.
+	// errFreeUnprepared stops a direct free call the relay would not make
+	// (no free form, already within the free limits) or that could not start
+	// (an edit's inputs did not resize): the request goes as asked instead.
 	errFreeUnprepared = errors.New("the free request could not be prepared")
 )
 
@@ -720,37 +734,187 @@ func (k *keptAnswer) response() *http.Response {
 	}
 }
 
-// freeFallback answers a base generation NovelAI refused with 402 (refused)
-// within the free limits, from sent, the body as it went, and plan, the free
-// plan DoRequest made of it while the key was marked out of Anlas (nil, with
-// why it made none, or without one, when it did not look). Whatever it does
-// not serve gets NovelAI's 402 as sent: a client already gone, a request with
-// no plan or already within the free shape, a fallback that made no image.
-func (a *Adaptor) freeFallback(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader, plan *freePlan, why string, refused *http.Response) (*http.Response, error) {
-	kept := keepAnswer(refused)
-	if c.Request.Context().Err() != nil {
-		return kept.response(), nil
-	}
-	if plan == nil && why == "" {
-		plan, why = planFree(c, info, sent)
-	}
-	if plan == nil {
-		logger.LogDebug(c, "NovelAI free fallback skipped: %s", why)
-		return kept.response(), nil
-	}
-	if isNovelAIImageHost(info.ChannelBaseUrl) && plan.anlas > 0 {
-		noteBaseRefusal(info.ApiKey, plan.anlas)
-	}
-	if !plan.reduces() {
-		logger.LogDebug(c, "NovelAI free fallback skipped: already within the free limits")
-		return kept.response(), nil
-	}
+// anlasFigures matches the figures of NovelAI's 402 message, "Not enough
+// Anlas. Required: X, Available: Y".
+var anlasFigures = regexp.MustCompile(`(?i)required:\s*(\d+)\D+?available:\s*(-?\d+)`)
+
+// noteRefusal records NovelAI's 402 to the base call on the key: on NovelAI's
+// own host the key goes behind the channel's keys with Anlas
+// (noteGenerationAnswer), the Anlas NovelAI said it has left update its
+// account read, and with the free fallback on it is marked out of Anlas for
+// calls that cost what NovelAI asked (noteBaseRefusal). It returns the
+// refusal for the logs, with NovelAI's message.
+func (a *Adaptor) noteRefusal(c *gin.Context, info *relaycommon.RelayInfo, kept *keptAnswer) string {
 	message := upstreamMessage(kept.body)
-	logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s",
-		info.ChannelId, info.ChannelMultiKeyIndex, message, plan.anlas, a.freeChanges(plan)))
-	diagnostic := fmt.Sprintf("NovelAI answered 402 (%s) to a request of about %d Anlas; generated within Opus's free limits", message, plan.anlas)
-	return a.serveFree(c, info, plan, kept, diagnostic)
+	official := isNovelAIImageHost(info.ChannelBaseUrl)
+	if official {
+		noteGenerationAnswer(c, info, http.StatusPaymentRequired)
+	}
+	needed := a.accountAnlas()
+	if figures := anlasFigures.FindStringSubmatch(message); figures != nil {
+		required, requiredErr := strconv.Atoi(figures[1])
+		available, availableErr := strconv.ParseInt(figures[2], 10, 64)
+		if requiredErr == nil && required > 0 {
+			needed = required
+		}
+		if availableErr == nil && official {
+			noteAccountAnlas(info.ApiKey, max(available, 0))
+		}
+	}
+	if official && info.ChannelOtherSettings.NovelAIFreeFallback && needed > 0 {
+		noteBaseRefusal(info.ApiKey, needed)
+	}
+	return "NovelAI answered 402 (" + message + ")"
 }
+
+// outOfAnlas says why the key cannot pay the call's Anlas, "" when it is not
+// known to: the call costs the account as much as one NovelAI refused on the
+// key with 402 (marked, refusal), or more than the Anlas its account read
+// shows.
+func (a *Adaptor) outOfAnlas(refusal anlasRefusal, marked bool) string {
+	needed := a.accountAnlas()
+	switch {
+	case needed <= 0:
+	case marked && needed >= refusal.needed:
+		return fmt.Sprintf("the key was out of Anlas until %s (NovelAI refused about %d Anlas)", refusal.until.Format(time.TimeOnly), refusal.needed)
+	case a.account != nil && a.account.Anlas != nil && *a.account.Anlas < int64(needed):
+		return fmt.Sprintf("the account has %d Anlas, the request costs about %d", *a.account.Anlas, needed)
+	}
+	return ""
+}
+
+// hdUnaffordable says why HD is not run for a key that cannot pay for it,
+// "" when it may: the key is marked out of Anlas, or its account read shows
+// less than the call and an enhance of each of its images cost.
+func (a *Adaptor) hdUnaffordable(info *relaycommon.RelayInfo) string {
+	if refusal, marked := baseRefused(info.ApiKey); marked {
+		return refusal.reason()
+	}
+	if a.call == nil || a.account == nil || a.account.Anlas == nil {
+		return ""
+	}
+	if needed := a.accountAnlas() + a.call.samples*a.hd.anlas(); *a.account.Anlas < int64(needed) {
+		return fmt.Sprintf("the account has %d Anlas, the request with HD costs about %d", *a.account.Anlas, needed)
+	}
+	return ""
+}
+
+// noFreeForm says why the call has no form NovelAI generates without Anlas,
+// "" when it may: a model the relay does not know, an account known not to
+// be an active Opus subscription, a V5 model whose free allowance the
+// account read shows used up, Precise Reference, vibes past the fourth or
+// vibes NovelAI must encode. The free limits change none of them. An account
+// not read, or read without its allowance, is tried.
+func (a *Adaptor) noFreeForm() string {
+	call := a.call
+	switch {
+	case call == nil:
+		return "the request could not be read"
+	case call.profile == nil:
+		return "the model " + call.model + " is unknown"
+	case a.account != nil && !a.account.Opus():
+		return "the account is not an active Opus subscription"
+	case call.v5() && a.account != nil && a.account.Usage != nil && !a.account.V5Available():
+		return "the V5 free allowance is used up"
+	case call.precise > 0:
+		return "Precise Reference"
+	case call.vibeCharges(1, 1) > 0:
+		return "vibes NovelAI charges for"
+	}
+	return ""
+}
+
+// withoutAnlas answers a base generation the key cannot pay Anlas for (why;
+// kept is NovelAI's 402 to it, nil when known before sending) within the
+// free limits on the same key, from sent, the body as it goes. After a 402,
+// a request that has no free form (noFreeForm), is already within the free
+// limits or cannot be planned, a client already gone, and a fallback that
+// made no image fail with noAnlasError; NovelAI's 402 never goes on. Before
+// sending (kept nil) the relay only ever reduces: a request it would not
+// reduce is errFreeUnprepared, and the caller sends it as asked for NovelAI
+// to decide; a free call NovelAI refuses fails with noAnlasError.
+func (a *Adaptor) withoutAnlas(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader, kept *keptAnswer, why string) (*http.Response, error) {
+	if c.Request.Context().Err() != nil {
+		return nil, a.noAnlasError(c, info, why+"; the client left")
+	}
+	reason := a.noFreeForm()
+	var plan *freePlan
+	if reason == "" {
+		var unplanned string
+		switch plan, unplanned = planFree(c, info, sent); {
+		case plan == nil:
+			reason = "no free form: " + unplanned
+		case !plan.reduces():
+			reason = "the request is already within the free limits"
+		}
+	}
+	switch {
+	case reason == "":
+	case kept == nil:
+		return nil, fmt.Errorf("%w: %s", errFreeUnprepared, reason)
+	default:
+		return nil, a.noAnlasError(c, info, why+"; "+reason)
+	}
+	var diagnostic string
+	if kept != nil {
+		logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s",
+			info.ChannelId, info.ChannelMultiKeyIndex, upstreamMessage(kept.body), plan.anlas, a.freeChanges(plan)))
+		diagnostic = fmt.Sprintf("%s to a request of about %d Anlas; generated within Opus's free limits", why, plan.anlas)
+	} else {
+		logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas (%s), sending a request of about %d Anlas within Opus's free limits directly: %s",
+			info.ChannelId, info.ChannelMultiKeyIndex, why, plan.anlas, a.freeChanges(plan)))
+		diagnostic = why + "; sent within Opus's free limits directly"
+	}
+	resp, err := a.serveFree(c, info, plan, kept, diagnostic)
+	var failure *freeFailure
+	switch {
+	case errors.As(err, &failure):
+		return nil, a.noAnlasError(c, info, why+"; the free form failed: "+failure.reason)
+	case err != nil:
+		return nil, err
+	case kept == nil && resp.StatusCode == http.StatusPaymentRequired:
+		refused := keepAnswer(resp)
+		return nil, a.noAnlasError(c, info, why+"; the free form was refused too: "+a.noteRefusal(c, info, refused))
+	}
+	return resp, nil
+}
+
+// noAnlasError is the error of a request the key cannot generate without the
+// Anlas it lacks (why, NovelAI's 402 message included): the channel's own
+// message (novelai_no_anlas_message) when it sets one, otherwise the
+// built-in one, for a V5 model without its free allowance or for any other
+// request. why and the Anlas go to the server log and the admins'
+// diagnostic, never to the client. It is new-api's own 503: never retried on
+// another channel, which would lose the message, and never a reason to
+// disable the channel or the key.
+func (a *Adaptor) noAnlasError(c *gin.Context, info *relaycommon.RelayInfo, why string) *types.NewAPIError {
+	detail := why
+	if a.call != nil {
+		detail += fmt.Sprintf("; the request costs the account about %d Anlas", a.accountAnlas())
+	}
+	if a.account != nil && a.account.Anlas != nil {
+		detail += fmt.Sprintf("; the account had %d Anlas when read", *a.account.Anlas)
+	}
+	logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", info.ChannelId, info.ChannelMultiKeyIndex, detail))
+	info.RecordConversionDiagnostics(c, []types.ConversionDiagnostic{{
+		Code: "novelai_no_anlas", Path: "free", Severity: types.ConversionDiagnosticWarning,
+		From: info.RelayFormat, To: relayconstant.RelayFormatNovelAI, Message: detail,
+	}})
+	message := info.ChannelOtherSettings.EffectiveNovelAINoAnlasMessage()
+	if message == "" {
+		key := i18n.MsgNovelAINoAnlas
+		if call := a.call; call != nil && call.profile != nil && call.v5() && call.precise == 0 && call.vibeCharges(1, 1) == 0 && !a.account.V5Available() {
+			key = i18n.MsgNovelAINoAnlasV5
+		}
+		message = i18n.T(c, key)
+	}
+	return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeServiceQuotaExhausted, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+}
+
+// freeFailure is a free fallback after NovelAI's 402 that made no image.
+type freeFailure struct{ reason string }
+
+func (f *freeFailure) Error() string { return "the free fallback made no image: " + f.reason }
 
 // freeChanges is plan's change list for the logs, HD included.
 func (a *Adaptor) freeChanges(plan *freePlan) string {
@@ -766,21 +930,19 @@ func (a *Adaptor) freeChanges(plan *freePlan) string {
 // key is out of Anlas (refused nil), and returns the answer the relay goes on
 // with. One call returns NovelAI's own answer, its stream included; a split
 // reads each answer and returns its images as one answer (freeAnswer). A
-// first call NovelAI does not answer with images returns the 402 refused kept,
-// or on the direct path that call's own answer; a later one ends the split
-// with the images made so far. A first call that failed on its way to NovelAI
-// returns the send's error, which DoRequest settles as any send's. diagnostic
-// begins the admins' diagnostic of a served request.
+// first call NovelAI does not answer with images is a freeFailure after a
+// refusal, and on the direct path that call's own answer (errFreeUnprepared
+// when it could not be built); a later one ends the split with the images
+// made so far. A first call that failed on its way to NovelAI returns the
+// send's error, which DoRequest settles as any send's. diagnostic begins the
+// admins' diagnostic of a served request.
 func (a *Adaptor) serveFree(c *gin.Context, info *relaycommon.RelayInfo, plan *freePlan, refused *keptAnswer, diagnostic string) (*http.Response, error) {
 	ctx := c.Request.Context()
 	failed := func(reason string) (*http.Response, error) {
 		if refused == nil {
 			return nil, fmt.Errorf("%w: %s", errFreeUnprepared, reason)
 		}
-		if ctx.Err() == nil {
-			logger.LogWarn(c, common.LogText("NovelAI free fallback of channel #%d key #%d did not succeed (%s), returning NovelAI's 402", info.ChannelId, info.ChannelMultiKeyIndex, reason))
-		}
-		return refused.response(), nil
+		return nil, &freeFailure{reason: reason}
 	}
 	if err := plan.prepareInputs(ctx); err != nil {
 		return failed("the edit's image could not be resized: " + err.Error())
@@ -908,6 +1070,15 @@ func (a *Adaptor) freeCall(c *gin.Context, info *relaycommon.RelayInfo, body []b
 // images), what the consume log notes, and the admins' diagnostic.
 func (a *Adaptor) servedFree(c *gin.Context, info *relaycommon.RelayInfo, plan *freePlan, delivered int, counted []byte, diagnostic, stopped string) {
 	a.free = freeOutcome{served: true, asked: plan.samples, delivered: delivered, oneByOne: plan.calls > 1, enhanceMaxOff: plan.enhanceMax, tokens: RequestTokens(counted)}
+	if a.call != nil {
+		// One image a call, of the free canvas and steps.
+		shape := *a.call
+		shape.width, shape.height, shape.samples, shape.enhanceMax = plan.freeWidth, plan.freeHeight, 1, false
+		if plan.toSteps > 0 {
+			shape.steps = plan.toSteps
+		}
+		a.servedShape = &shape
+	}
 	if plan.freeWidth != plan.width || plan.freeHeight != plan.height {
 		a.free.from, a.free.to = fmt.Sprintf("%dx%d", plan.width, plan.height), fmt.Sprintf("%dx%d", plan.freeWidth, plan.freeHeight)
 	}

@@ -807,6 +807,42 @@ func TestChannelOtherSettingsNovelAIFreeFallback(t *testing.T) {
 	assert.JSONEq(t, `{"novelai_free_fallback":true}`, string(encoded))
 }
 
+// A NovelAI channel's message for an account out of Anlas is its own text,
+// trimmed; blank or unset means the built-in message (""), and saving
+// rejects one over 500 characters once trimmed (Chinese counts per
+// character). A stored longer one still acts at 500.
+func TestChannelOtherSettingsNovelAINoAnlasMessage(t *testing.T) {
+	long := strings.Repeat("额", NovelAINoAnlasMessageMaxRunes)
+	for _, tc := range []struct {
+		name      string
+		message   string
+		wantErr   string
+		effective string
+	}{
+		{name: "unset"},
+		{name: "blank", message: " \t\n"},
+		{name: "Chinese message is trimmed", message: "  Anlas 用完了，请改用 V4.5  ", effective: "Anlas 用完了，请改用 V4.5"},
+		{name: "500 characters", message: " " + long + " ", effective: long},
+		{name: "501 characters", message: long + "x", wantErr: "novelai_no_anlas_message must be at most 500 characters", effective: long},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := ChannelOtherSettings{NovelAINoAnlasMessage: tc.message}
+			if tc.wantErr == "" {
+				assert.NoError(t, settings.ValidateNovelAINoAnlasMessage())
+			} else {
+				assert.EqualError(t, settings.ValidateNovelAINoAnlasMessage(), tc.wantErr)
+			}
+			assert.Equal(t, tc.effective, settings.EffectiveNovelAINoAnlasMessage())
+		})
+	}
+	var unset *ChannelOtherSettings
+	assert.NoError(t, unset.ValidateNovelAINoAnlasMessage())
+	assert.Empty(t, unset.EffectiveNovelAINoAnlasMessage())
+	encoded, err := json.Marshal(ChannelOtherSettings{NovelAINoAnlasMessage: "额度用完"})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"novelai_no_anlas_message":"额度用完"}`, string(encoded))
+}
+
 // A channel that hides upstream balance errors answers with its own message
 // and status: blank or unset are the defaults, a stored value outside the
 // allowed range still acts within it, and saving rejects a message over 500

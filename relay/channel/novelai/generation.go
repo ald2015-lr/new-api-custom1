@@ -93,9 +93,10 @@ type GenerationIntent struct {
 	// as in NovelAI's web client.
 	PresetsOff bool
 	// HDOff turns the HD pass off (the channel's novelai_hd_disabled
-	// setting): a request can turn HD off, never on past it.
+	// setting): a request can then not ask for it.
 	HDOff bool
-	// Quality is the OpenAI images quality; "low" turns HD off.
+	// Quality is the OpenAI images quality: "hd" or "high" asks for the HD
+	// pass when the request sends no "hd" (asksHD).
 	Quality string
 	// Upscale turns NovelAI's 2x upscale on (the channel's
 	// novelai_upscale_enabled setting): a request can turn it off with
@@ -623,10 +624,8 @@ func BuildGeneration(c *gin.Context, intent GenerationIntent) (*Generation, *typ
 	switch {
 	case intent.HDOff:
 		generation.hdSkip = "the channel turned HD off"
-	case hd != nil && !*hd:
-		generation.hdSkip = "the request turned HD off"
-	case strings.EqualFold(intent.Quality, "low"):
-		generation.hdSkip = "quality low"
+	case !asksHD(hd, intent.Quality):
+		generation.hdSkip = "the request did not ask for HD"
 	default:
 		generation.hdSkip = hdEligible(generation, modelProfile, intent.Parameters)
 		generation.HD = generation.hdSkip == ""
@@ -645,6 +644,16 @@ func BuildGeneration(c *gin.Context, intent GenerationIntent) (*Generation, *typ
 		generation.UpscaleExcluded = "WebP output"
 	}
 	return generation, nil
+}
+
+// asksHD tells that a request asks for the HD pass, which costs Anlas and
+// runs only when asked: "hd": true, or with no "hd" the OpenAI images quality
+// "hd" or "high". "hd": false, any other quality and neither ask for none.
+func asksHD(hd *bool, quality string) bool {
+	if hd != nil {
+		return *hd
+	}
+	return strings.EqualFold(quality, "hd") || strings.EqualFold(quality, "high")
 }
 
 // ddimFailingSteps are the step counts at which V3's DDIM fails on NovelAI.

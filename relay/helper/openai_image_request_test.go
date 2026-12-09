@@ -257,6 +257,9 @@ func TestGetAndValidateNovelAIImageRequestBoundsBillingFields(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	boundErr := i18n.Translate("", i18n.MsgNovelAINSamplesInvalid, map[string]any{"Max": dto.MaxImageN})
 	canvasErr := i18n.Translate("", i18n.MsgNovelAIDimensionsInvalid, map[string]any{"Max": relayconstant.NovelAIMaxPixels})
+	fieldErr := func(field string) string {
+		return i18n.Translate("", i18n.MsgNovelAIFieldInvalid, map[string]any{"Field": "parameters." + field})
+	}
 
 	newContext := func(t *testing.T, transport, requestJSON string) (*gin.Context, []byte) {
 		var body bytes.Buffer
@@ -328,6 +331,22 @@ func TestGetAndValidateNovelAIImageRequestBoundsBillingFields(t *testing.T) {
 		{name: "a wrapped negative side", request: `{"model":"nai-diffusion-4-5-full","parameters":{"width":18446744073709550000,"height":64}}`, wantErr: canvasErr},
 		{name: "width repeated in another case", request: `{"model":"nai-diffusion-4-5-full","parameters":{"width":64,"Width":2048}}`,
 			wantErr: i18n.Translate("", i18n.MsgNovelAIFieldRepeated, map[string]any{"Field": "width"})},
+		// The other members the NovelAI price table reads: a value of another
+		// type would be priced at NovelAI's default while an upstream that
+		// coerces it charges what it reads.
+		{name: "priced members of NovelAI's types", request: `{"input":"a cat","model":"nai-diffusion-4-5-full","parameters":{"steps":28,"strength":0.5,"inpaintImg2ImgStrength":1,` +
+			`"img2img":{"strength":0.7},"upscaled_enhance":false,"sm":true,"sm_dyn":null}}`, count: 1},
+		{name: "steps string", request: `{"model":"nai-diffusion-4-5-full","parameters":{"steps":"50"}}`, wantErr: fieldErr("steps")},
+		{name: "steps fractional", request: `{"model":"nai-diffusion-4-5-full","parameters":{"steps":28.5}}`, wantErr: fieldErr("steps")},
+		{name: "strength string", request: `{"model":"nai-diffusion-4-5-full","parameters":{"strength":"1"}}`, wantErr: fieldErr("strength")},
+		{name: "infill strength boolean", request: `{"model":"nai-diffusion-4-5-full","parameters":{"inpaintImg2ImgStrength":true}}`, wantErr: fieldErr("inpaintImg2ImgStrength")},
+		{name: "img2img not an object", request: `{"model":"nai-diffusion-4-5-full","parameters":{"img2img":"strong"}}`, wantErr: fieldErr("img2img")},
+		{name: "img2img strength string", request: `{"model":"nai-diffusion-4-5-full","parameters":{"img2img":{"strength":"1"}}}`, wantErr: fieldErr("img2img.strength")},
+		{name: "Enhance Max string", request: `{"model":"nai-diffusion-5-full","parameters":{"upscaled_enhance":"true"}}`, wantErr: fieldErr("upscaled_enhance")},
+		{name: "Enhance Max number", request: `{"model":"nai-diffusion-5-full","parameters":{"upscaled_enhance":1}}`, wantErr: fieldErr("upscaled_enhance")},
+		{name: "SMEA string", request: `{"model":"nai-diffusion-3","parameters":{"sm":"true"}}`, wantErr: fieldErr("sm")},
+		{name: "steps repeated in another case", request: `{"model":"nai-diffusion-4-5-full","parameters":{"steps":28,"Steps":50}}`,
+			wantErr: i18n.Translate("", i18n.MsgNovelAIFieldRepeated, map[string]any{"Field": "steps"})},
 		{name: "model missing", request: `{"input":"a cat","parameters":{"n_samples":1}}`, wantErr: i18n.Translate("", i18n.MsgDistributorModelNameRequired)},
 		{name: "not a JSON object", request: `["nai-diffusion-4-5-full"]`, wantErr: i18n.Translate("", i18n.MsgNovelAIRequestInvalid)},
 	} {
