@@ -417,7 +417,7 @@ func (r *registrationRun) call(ctx context.Context, c probeCall) (callOutcome, e
 		if attempt == len(registrationRetryDelays) {
 			reason := "no answer"
 			if out.err != nil {
-				reason = r.reportedError(out.err).Error()
+				reason = reportedError(out.err).Error()
 			}
 			return out, common.NewMessage("Reference {{id}} did not answer after {{attempts}} attempts: {{error}}",
 				map[string]any{"id": c.src.ref.Id, "attempts": attempt + 1, "error": reason})
@@ -515,7 +515,7 @@ func (r *registrationRun) send(ctx context.Context, c *probeCall) (callOutcome, 
 func (r *registrationRun) rejected(c *probeCall, out callOutcome) (callOutcome, sendVerdict, error) {
 	s := c.src
 	status := out.resp.Status
-	detail := upstreamDetail(r.reportedError(out.err))
+	detail := upstreamDetail(reportedError(out.err))
 	fatal := common.NewMessage("Reference {{id}} rejected the request with HTTP {{status}}: {{message}}",
 		map[string]any{"id": s.ref.Id, "status": status, "message": detail})
 	if status < 400 || status == 401 || status == 403 || status == 404 {
@@ -628,13 +628,15 @@ func upstreamFailure(resp ProbeResponse) error {
 	return &UpstreamError{Status: resp.Status}
 }
 
-// reportedError is err as the run reports it in fp_runs.error and the
-// server log. A LINEUP pool run's requests carry the unrevealed sessions,
-// which an upstream error message can echo (dr §19), so its upstream
-// errors keep their status, code and type only.
-func (r *registrationRun) reportedError(err error) error {
+// reportedError is err as a registration run reports it in fp_runs.error,
+// progress.error_message and the server log. The run's requests carry
+// unrevealed probe text (the KBF items and FC questions of a baseline
+// registration, the sessions of a LINEUP pool run), which an upstream
+// error message can echo (cx §6.1, dr §19), so its upstream errors keep
+// their status, code and type only.
+func reportedError(err error) error {
 	var upstream *UpstreamError
-	if r.run.Kind != model.FpRunKindLineupPool || !errors.As(err, &upstream) || upstream.Message == "" {
+	if !errors.As(err, &upstream) || upstream.Message == "" {
 		return err
 	}
 	return &UpstreamError{Status: upstream.Status, Type: upstream.Type, Code: upstream.Code}

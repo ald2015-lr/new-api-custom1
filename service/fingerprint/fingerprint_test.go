@@ -5338,7 +5338,8 @@ func TestRegistrationFramingLayer(t *testing.T) {
 }
 
 // scriptedSource answers request n (from 0) with HTTP status(n, effort),
-// a 4xx carrying code, and records the reasoning effort of every request.
+// a 4xx carrying code and a message that echoes the probe, and records the
+// reasoning effort of every request.
 type scriptedSource struct {
 	status  func(n int, effort string) int
 	code    string
@@ -5349,7 +5350,8 @@ func (s *scriptedSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse,
 	status := s.status(len(s.efforts), req.Params.ReasoningEffort)
 	s.efforts = append(s.efforts, req.Params.ReasoningEffort)
 	if status != http.StatusOK {
-		return ProbeResponse{Status: status, Error: &UpstreamError{Status: status, Code: s.code}}, nil
+		echo := "Cannot process the input: " + req.Messages[0].Content
+		return ProbeResponse{Status: status, Error: &UpstreamError{Status: status, Code: s.code, Message: echo}}, nil
 	}
 	return ProbeResponse{Status: status, Text: "42", FinishReason: FinishStop, Usage: fakeUsage(10, 2)}, nil
 }
@@ -5359,8 +5361,10 @@ func (s *scriptedSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse,
 // the floor of the charge, a request that does not fit beside the ones in
 // flight waits for them, the spending ceiling is written ahead of the
 // spending, a passing or content-specific rejection never switches a
-// discriminator to its own profile, and a source that keeps rejecting one
-// kind of request stops the run instead of filtering every probe out.
+// discriminator to its own profile, a source that keeps rejecting one
+// kind of request stops the run instead of filtering every probe out, and
+// an error message that echoes the probe reaches neither the run's error
+// nor the server log.
 func TestRegistrationCallPolicy(t *testing.T) {
 	ref := &model.FpReference{Id: 2, ModelKey: "model-b", PriceInputPerM: 10, PriceOutputPerM: 30}
 	million := fakeUsage(1_000_000, 1_000_000)
@@ -5465,19 +5469,27 @@ func TestRegistrationCallPolicy(t *testing.T) {
 			answer.Audit.ReasoningEffort = "low"
 			src := &referenceSource{key: "disc_2", ref: ref, exec: exec, protocol: ProtocolOpenAIChat, own: own, answer: answer,
 				substitutes: c.substitutes, answered: map[string]bool{}, rejections: map[string]int{}}
-			r := &registrationRun{ctx: ctx, run: &model.FpRun{Id: 1}, budget: &registrationBudget{maxUSD: 100},
+			r := &registrationRun{ctx: ctx, run: &model.FpRun{Id: 1, Kind: model.FpRunKindBaseline}, budget: &registrationBudget{maxUSD: 100},
 				progress: RegistrationProgress{Current: "kbf_r01_discriminate", Settings: RegistrationSettings{Concurrency: 1, RequestTimeoutSeconds: 10, GenerationTimeoutSeconds: 10}}}
+			// The source's error message echoes the unrevealed probe, so
+			// neither the run's error nor the server log keeps it: only
+			// the status and the code or type (cx §6.1).
+			const probeText = "Which synthetic probe 3e7b is this?"
+			serverLog := captureServerLog(t)
 			for i, p := range c.probes {
-				_, err := r.call(ctx, src.newCall("What?", limitKBF, p.variant, false))
+				_, err := r.call(ctx, src.newCall(probeText, limitKBF, p.variant, false))
 				if !p.fatal {
 					require.NoError(t, err, "probe %d", i)
 					continue
 				}
 				require.ErrorAs(t, err, &message, "probe %d", i)
 				assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+				assert.Equal(t, c.code, message.Params["message"])
+				assert.NotContains(t, err.Error(), probeText)
 			}
 			assert.Equal(t, c.efforts, exec.efforts)
 			assert.Equal(t, c.fallback, src.fallback)
+			assert.NotContains(t, serverLog.String(), probeText)
 		})
 	}
 }
