@@ -311,25 +311,39 @@ func CommitEligible(tx *gorm.DB, b *model.FpProbeBatch) (listing *model.FpBaseli
 	if method == nil {
 		return nil, false, CommitReasonMethodNotLogged, nil
 	}
-	plain, err := CanonicalJSON(content)
-	if err != nil {
-		return nil, false, "", err
-	}
-	reveal := BatchRevealBody{BatchID: b.BatchId, CommitLogIndex: widestLogInteger, MerkleRoot: b.MerkleRoot,
-		ActivatedAt: widestLogInteger, RetiredAt: widestLogInteger, Uses: widestLogInteger, Content: json.RawMessage(plain)}
+	var reference json.RawMessage
 	if b.Layer == LayerFC {
-		if reveal.Reference, err = revealReference(listing, content); err != nil {
+		if reference, err = revealReference(listing, content); err != nil {
 			return nil, false, "", err
 		}
 	}
-	entry, err := CanonicalJSON(LogEnvelope{Schema: LogEntrySchemaV1, Type: LogEntryBatchReveal, Time: widestLogInteger, Body: reveal})
+	size, err := revealEntryBytes(b, content, reference)
 	if err != nil {
 		return nil, false, "", err
 	}
-	if len(entry) > MaxLogEntryBytes {
+	if size > MaxLogEntryBytes {
 		return nil, false, CommitReasonTooLarge, nil
 	}
 	return listing, true, "", nil
+}
+
+// revealEntryBytes is the length of the batch_reveal entry that would
+// publish content, the plaintext of batch b, with reference (an FC
+// batch's reference counts, nil for the other layers) and every log
+// integer at its widest. A batch is committed only when it is at most
+// MaxLogEntryBytes, so that its reveal can always be appended.
+func revealEntryBytes(b *model.FpProbeBatch, content BatchContent, reference json.RawMessage) (int, error) {
+	plain, err := CanonicalJSON(content)
+	if err != nil {
+		return 0, err
+	}
+	reveal := BatchRevealBody{BatchID: b.BatchId, CommitLogIndex: widestLogInteger, MerkleRoot: b.MerkleRoot,
+		ActivatedAt: widestLogInteger, RetiredAt: widestLogInteger, Uses: widestLogInteger, Content: json.RawMessage(plain), Reference: reference}
+	entry, err := CanonicalJSON(LogEnvelope{Schema: LogEntrySchemaV1, Type: LogEntryBatchReveal, Time: widestLogInteger, Body: reveal})
+	if err != nil {
+		return 0, err
+	}
+	return len(entry), nil
 }
 
 // commitBatch commits the draft batch batchID at now (dt §8 step 1). In one

@@ -5531,6 +5531,8 @@ type lineupPoolSource struct {
 	asks                map[string]int
 	scriptMax, replyMax int
 	badHistory          int
+	// pad lengthens every reply.
+	pad string
 }
 
 func (s *lineupPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
@@ -5576,7 +5578,7 @@ func (s *lineupPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeRespons
 	for i, message := range req.Messages {
 		want := ProbeMessage{Role: RoleUser, Content: lineupPoolUser(session, i/2+1)}
 		if i%2 == 1 {
-			want = ProbeMessage{Role: RoleAssistant, Content: lineupPoolReply(session, i/2+1)}
+			want = ProbeMessage{Role: RoleAssistant, Content: lineupPoolReply(session, i/2+1) + s.pad}
 		}
 		if message != want {
 			s.badHistory++
@@ -5587,7 +5589,7 @@ func (s *lineupPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeRespons
 	if (session == 3 && turn == 2) || (session == 4 && turn == 1 && s.asks[key] == 1) {
 		return answer("")
 	}
-	return answer(lineupPoolReply(session, turn))
+	return answer(lineupPoolReply(session, turn) + s.pad)
 }
 
 // emptyLineupSite is an audited side that answers its first LINEUP turn (the
@@ -5987,6 +5989,52 @@ func TestLineupPool(t *testing.T) {
 		_, err = NewLineupPoolRun(f.target, plan)
 		key, _ = fpMessageKey(t, err)
 		assert.Equal(t, "The estimate has changed, please review it again", key)
+	})
+
+	t.Run("batches fit the log", func(t *testing.T) {
+		// Replies near their length limit in Chinese: the usable sessions
+		// of a batch of 60 would make a reveal entry too large for the
+		// log, so the run seals them as batches of equal size that each
+		// fit, and keeps every session.
+		f := newRegistrationFixture(t)
+		src := &lineupPoolSource{pad: " " + strings.Repeat("长", 2300)}
+		Configure(Deps{Seed: 11, NewExecutor: func(*model.FpReference) (ProbeExecutor, error) { return src, nil }})
+		plan, err := PlanLineupPool(f.target, LineupPoolOptions{SessionsPerBatch: 60, Batches: 1}, &f.settings)
+		require.NoError(t, err)
+		run, err := NewLineupPoolRun(f.target, plan)
+		require.NoError(t, err)
+		require.NoError(t, model.CreateFpRun(run))
+		serverLog := captureServerLog(t)
+		require.NoError(t, RunRegistration(context.Background(), run.Id, nil))
+		done, err := model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		require.Equal(t, model.FpRunStatusSucceeded, done.Status, done.Error)
+		var batchIDs []string
+		require.NoError(t, common.UnmarshalJsonStr(string(done.BatchIds), &batchIDs))
+		var sealed []LineupSession
+		var sizes []int
+		for _, id := range batchIDs {
+			row, err := model.GetFpProbeBatchByBatchID(id)
+			require.NoError(t, err)
+			content, err := OpenBatch(row)
+			require.NoError(t, err)
+			sessions, err := content.LineupSessions()
+			require.NoError(t, err)
+			entryBytes, err := revealEntryBytes(row, content, nil)
+			require.NoError(t, err)
+			assert.LessOrEqual(t, entryBytes, MaxLogEntryBytes, id)
+			sizes = append(sizes, len(sessions))
+			sealed = append(sealed, sessions...)
+		}
+		// The source fails four sessions (its sessions 1 and 3, and the two
+		// whose script prompts repeat theirs); the other 56 are split in two.
+		assert.Equal(t, []int{28, 28}, sizes)
+		assert.Contains(t, serverLog.String(), "56 sessions would not fit one log entry as one batch and were sealed as 2 batches")
+		whole, content, err := BuildBatch("model-a", "v1", sealed)
+		require.NoError(t, err)
+		entryBytes, err := revealEntryBytes(whole, content, nil)
+		require.NoError(t, err)
+		assert.Greater(t, entryBytes, MaxLogEntryBytes, "as one batch they would never be committed")
 	})
 
 	t.Run("audit turns", func(t *testing.T) {

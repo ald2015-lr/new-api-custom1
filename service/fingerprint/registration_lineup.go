@@ -597,7 +597,11 @@ func (r *registrationRun) lineupChunk(chunk []*lineupSessionState) ([]model.FpPr
 // stepLineupBatches seals the complete sessions into draft LINEUP batches
 // of the reference's model: lineup_sessions_per_batch sessions each, a
 // last partial batch kept only with at least half as many and at least the
-// sessions an audit draws (PartitionBatchItems).
+// sessions an audit draws (PartitionBatchItems). A group whose batch would
+// be too large to commit (its worst-case batch_reveal entry over
+// MaxLogEntryBytes, which long replies and CJK text reach) is sealed as
+// two or more batches of equal size instead, so that no reviewed batch
+// stays a draft for its size and no session is lost.
 func (r *registrationRun) stepLineupBatches() error {
 	if r.done(stepLineupBatches) {
 		return nil
@@ -625,12 +629,35 @@ func (r *registrationRun) stepLineupBatches() error {
 	var batches []*model.FpProbeBatch
 	r.state.BatchIDs = nil
 	for _, group := range groups {
-		batch, _, err := BuildBatch(r.target.ref.ModelKey, r.run.MethodVersion, group)
-		if err != nil {
-			return err
+		var sealed []*model.FpProbeBatch
+		for parts := 1; sealed == nil; parts++ {
+			if len(group)/parts < need {
+				return ErrLogEntryTooLarge
+			}
+			for i := range parts {
+				batch, content, err := BuildBatch(r.target.ref.ModelKey, r.run.MethodVersion, group[i*len(group)/parts:(i+1)*len(group)/parts])
+				if err != nil {
+					return err
+				}
+				entryBytes, err := revealEntryBytes(batch, content, nil)
+				if err != nil {
+					return err
+				}
+				if entryBytes > MaxLogEntryBytes {
+					sealed = nil
+					break
+				}
+				sealed = append(sealed, batch)
+			}
 		}
-		batches = append(batches, batch)
-		r.state.BatchIDs = append(r.state.BatchIDs, batch.BatchId)
+		if len(sealed) > 1 {
+			common.SysLog(common.LogText("fingerprint LINEUP pool run %d: %d sessions would not fit one log entry as one batch and were sealed as %d batches",
+				r.run.Id, len(group), len(sealed)))
+		}
+		for _, batch := range sealed {
+			batches = append(batches, batch)
+			r.state.BatchIDs = append(r.state.BatchIDs, batch.BatchId)
+		}
 	}
 	common.SysLog(common.LogText("fingerprint LINEUP pool run %d: %d sessions in %d draft batches, %d sessions dropped",
 		r.run.Id, len(usable), len(batches), dropped))
