@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -2806,6 +2807,13 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
+// setupRelayRouterTestDB opens the test's database through model.InitDB, as
+// the gateway does, and uses it for the logs too. By default it is an
+// in-memory SQLite database of the test's own. TEST_RELAY_ROUTER_DIALECT=mysql
+// or postgres runs the test on the database that TEST_MYSQL_DSN or
+// TEST_POSTGRES_DSN names instead, which must be empty when each test starts:
+// the test's tables are dropped after it, so the next test finds it empty
+// again.
 func setupRelayRouterTestDB(t *testing.T) {
 	t.Helper()
 
@@ -2817,13 +2825,30 @@ func setupRelayRouterTestDB(t *testing.T) {
 	originalLogDatabaseType := common.LogDatabaseType()
 	originalSQLDSN, hadSQLDSN := os.LookupEnv("SQL_DSN")
 
+	dialect := cmp.Or(os.Getenv("TEST_RELAY_ROUTER_DIALECT"), "sqlite")
+	dsn := "local"
+	switch dialect {
+	case "sqlite":
+	case "mysql", "postgres":
+		envName := "TEST_" + strings.ToUpper(dialect) + "_DSN"
+		dsn = os.Getenv(envName)
+		require.NotEmpty(t, dsn, "TEST_RELAY_ROUTER_DIALECT=%s needs %s naming an empty database", dialect, envName)
+	default:
+		t.Fatalf("TEST_RELAY_ROUTER_DIALECT must be sqlite, mysql or postgres, not %q", dialect)
+	}
 	common.IsMasterNode = false
 	common.RedisEnabled = false
 	common.SQLitePath = fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, os.Setenv("SQL_DSN", "local"))
+	require.NoError(t, os.Setenv("SQL_DSN", dsn))
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
+	common.SetLogDatabaseType(common.MainDatabaseType())
+	if dialect != "sqlite" {
+		tables, err := model.DB.Migrator().GetTables()
+		require.NoError(t, err)
+		require.Empty(t, tables, "TEST_RELAY_ROUTER_DIALECT=%s needs an empty database", dialect)
+	}
 	// A shared in-memory SQLite database lives only while one of its
 	// connections is open, and the pool closes each connection after
 	// SQL_MAX_LIFETIME (60s by default), which a long test outlives under
@@ -2847,6 +2872,17 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
 		}
 	})
+	if dialect != "sqlite" {
+		// Runs before the cleanup above closes the connections.
+		db := model.DB
+		t.Cleanup(func() {
+			tables, err := db.Migrator().GetTables()
+			require.NoError(t, err)
+			for _, table := range tables {
+				require.NoError(t, db.Migrator().DropTable(table))
+			}
+		})
+	}
 }
 
 // upstreamQuotaBody is new-api's own answer when the account a channel uses
