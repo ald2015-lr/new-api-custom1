@@ -85,17 +85,9 @@ const (
 // auditTickKinds are the run kinds RunAuditTick advances.
 var auditTickKinds = []string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift}
 
-// Seams the later parts of the runner fill in. Until they exist a pending
-// channel or drift run stays pending, a drift run cannot be finalized, and
-// a finished audit has no post-audit pipeline.
+// Seams of the runner: tests replace them, and the token framing is filled
+// by the passive part.
 var (
-	// startChannelRun and startDriftRun start a pending channel diagnosis
-	// run (dr §12.2) or drift run (dr §13.1).
-	startChannelRun func(ctx context.Context, runID, now int64) (StartOutcome, error)
-	startDriftRun   func(ctx context.Context, runID, now int64) (StartOutcome, error)
-	// finalizeDriftRun decides and logs a complete drift run (dr §13.2,
-	// §13.3).
-	finalizeDriftRun func(ctx context.Context, runID int64) error
 	// afterAudit is the post-audit pipeline of a finalized e2e or confirm
 	// run (dr §9): monitor, BH, model state and triggers. It runs after the
 	// finalize transaction commits, never inside it.
@@ -104,14 +96,6 @@ var (
 	// exact local count of an answer text, or false when the baseline has
 	// none; the usage_inconsistent rule is off without it.
 	auditTokenFraming func(data BaselineData) (func(text string) (int, bool), bool)
-	// channelRejectIncident is the incident action of a channel run's
-	// REJECT (dr §12.3), filled by the channel diagnosis part. The finalize
-	// transaction calls it after the settlement, before the audit entry is
-	// appended, so it locks the model's open incident row in the lock order
-	// of dr §2.3; the function it returns runs after the entry is appended
-	// and the run's log index written, in the same transaction, and records
-	// the action and its incident entry. Both may do nothing.
-	channelRejectIncident func(tx *gorm.DB, run *model.FpRun) (func(tx *gorm.DB, entry AppendedEntry) error, error)
 )
 
 // auditSleep waits d or until ctx ends. Tests replace it to advance a fake
@@ -149,16 +133,18 @@ var newAuditedExecutor = func(acc *model.FpAuditAccount, s *operation_setting.Fi
 
 // TickSummary is what one tick did; it is the system task's result.
 type TickSummary struct {
-	Kind          string `json:"kind"`
-	DaysPlanned   int    `json:"days_planned,omitempty"`
-	RunsStarted   int    `json:"runs_started"`
-	RunsDeferred  int    `json:"runs_deferred,omitempty"`
-	RunsCancelled int    `json:"runs_cancelled,omitempty"`
-	SlotsSent     int    `json:"slots_sent"`
-	SlotsAnswered int    `json:"slots_answered"`
-	RunsFinalized int    `json:"runs_finalized"`
-	Stops         int    `json:"stops"`
-	Errors        int    `json:"errors,omitempty"`
+	Kind        string `json:"kind"`
+	DaysPlanned int    `json:"days_planned,omitempty"`
+	// RunsPlanned are the drift checks the reference task queued.
+	RunsPlanned   int `json:"runs_planned,omitempty"`
+	RunsStarted   int `json:"runs_started"`
+	RunsDeferred  int `json:"runs_deferred,omitempty"`
+	RunsCancelled int `json:"runs_cancelled,omitempty"`
+	SlotsSent     int `json:"slots_sent"`
+	SlotsAnswered int `json:"slots_answered"`
+	RunsFinalized int `json:"runs_finalized"`
+	Stops         int `json:"stops"`
+	Errors        int `json:"errors,omitempty"`
 }
 
 // auditProgress is a running run's progress JSON (fp_runs.progress),
@@ -306,12 +292,9 @@ func (t *auditTick) startDue() {
 	starter := StartAuditRun
 	switch t.kind {
 	case model.FpRunKindChannel:
-		starter = startChannelRun
+		starter = StartChannelRun
 	case model.FpRunKindDrift:
-		starter = startDriftRun
-	}
-	if starter == nil {
-		return
+		starter = StartDriftRun
 	}
 	now := t.now()
 	runs, err := model.ListDuePendingFpRuns([]string{t.kind}, now, auditRunListLimit)

@@ -59,6 +59,11 @@ type Deps struct {
 	// which sends probes through one channel's relay adaptor; nil means a
 	// builder that refuses with "Channel probing is not configured".
 	NewChannelExecutor func(channelID int) (ProbeExecutor, error)
+	// ChannelCandidates lists the channels a channel diagnosis of a model
+	// may probe (dr §12.1): the enabled channels that serve publicModel (or
+	// its routing name) to the groups group can use, never a channel of the
+	// reference group. nil means channel diagnosis is not configured.
+	ChannelCandidates func(group, publicModel string) ([]ChannelCandidate, error)
 	// NewE2EClient builds the origin-locked HTTP client of one end-to-end
 	// run; nil means end-to-end audits are not configured. Production code
 	// never builds an end-to-end client any other way.
@@ -83,6 +88,13 @@ type Deps struct {
 	// decision 1): plans hold no filler and runs record
 	// FillersNoneConfigured.
 	Fillers FillerSource
+}
+
+// ChannelCandidate is a channel a channel diagnosis may probe, with the
+// routing order of its ability: priority, then weight.
+type ChannelCandidate struct {
+	ID, Type, Priority int
+	Weight             uint
 }
 
 var configuredDeps atomic.Pointer[Deps]

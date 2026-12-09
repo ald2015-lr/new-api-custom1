@@ -53,6 +53,26 @@ type AuditRecord struct {
 	// Budget is what the run's admission reserved at its start (dr §16.3).
 	// Admin-only: the audit entry does not carry it.
 	Budget *AuditBudget `json:"budget,omitempty"`
+	// Drift is what a drift check measured besides its KBF and FC layers
+	// (dr §13.2); nil for every other run.
+	Drift *AuditDrift `json:"drift,omitempty"`
+}
+
+// AuditDrift is the L1 recount and the KBF self-agreement of a drift
+// check.
+type AuditDrift struct {
+	L1  *AuditDriftL1 `json:"l1,omitempty"`
+	KBF *DriftKBF     `json:"kbf,omitempty"`
+}
+
+// AuditDriftL1 is the L1 recount of a drift check: the valid recounts by
+// string, and the strings whose recount differs from the baseline's vector
+// (hard evidence l1_changed).
+type AuditDriftL1 struct {
+	Planned int            `json:"planned"`
+	Valid   int            `json:"valid"`
+	Recount map[string]int `json:"recount"`
+	Changed []string       `json:"changed"`
 }
 
 // AuditBudget are the reservations a run's admission took on each side.

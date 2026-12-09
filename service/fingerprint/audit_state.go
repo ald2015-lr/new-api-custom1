@@ -96,8 +96,7 @@ var (
 	errIncidentAction       = "Incident action {{kind}} is not supported"
 )
 
-// Seams of the channel diagnosis part (dr §12). Until it exists a finding
-// starts no channel diagnosis and the maintenance task runs no daily one.
+// Seams of the channel diagnosis (dr §12), which tests replace.
 var (
 	// enqueueChannelDiagnosis queues the diagnosis of the model's channels
 	// after a finding (trigger reject, pending or inconsistent) of the run
@@ -110,6 +109,8 @@ var (
 
 func init() {
 	afterAudit = runAfterAudit
+	enqueueChannelDiagnosis = queueChannelDiagnosis
+	dailyChannelDiagnosis = DailyChannelDiagnosis
 }
 
 // ConfirmJoin is a trigger that joined a confirm run already queued: it is

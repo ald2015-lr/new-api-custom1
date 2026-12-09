@@ -260,8 +260,8 @@ func (m *maintenance) refreshStates(done map[string]bool) {
 // finalize settles them, see model.ListUnsettledFinishedFpRuns), and
 // cancels the pending e2e, confirm and channel runs whose window passed
 // unstarted (dr §11 step 3). It reads heartbeat_at, never the progress
-// JSON. Drift runs wait for the drift part's finalize; a drift run has no
-// scheduled window.
+// JSON. A pending drift run has no window to miss: it waits for the
+// reference task, which postpones it while the budget refuses it.
 func (m *maintenance) sweepOrphans() {
 	running, err := model.ListFpRunsByStatus(auditTickKinds, []string{model.FpRunStatusRunning}, 0)
 	if err != nil {
@@ -273,8 +273,7 @@ func (m *maintenance) sweepOrphans() {
 		if m.ctx.Err() != nil {
 			return
 		}
-		if r.HeartbeatAt >= m.now-orphanHeartbeatSeconds || r.WindowEnd+grace >= m.now ||
-			r.Kind == model.FpRunKindDrift && finalizeDriftRun == nil {
+		if r.HeartbeatAt >= m.now-orphanHeartbeatSeconds || r.WindowEnd+grace >= m.now {
 			continue
 		}
 		if err := FinalizeAuditRunStopped(m.ctx, r.Id, AuditStopInterrupted); err != nil {
@@ -292,7 +291,7 @@ func (m *maintenance) sweepOrphans() {
 		if m.ctx.Err() != nil {
 			return
 		}
-		if r.HeartbeatAt >= m.now-orphanHeartbeatSeconds || r.Kind == model.FpRunKindDrift && finalizeDriftRun == nil {
+		if r.HeartbeatAt >= m.now-orphanHeartbeatSeconds {
 			continue
 		}
 		wrote, err := finalizeAuditRun(m.ctx, r.Id, "", false)
@@ -343,9 +342,6 @@ func (m *maintenance) replayLog() {
 		if m.ctx.Err() != nil {
 			return
 		}
-		if r.Kind == model.FpRunKindDrift && finalizeDriftRun == nil {
-			continue
-		}
 		if err := FinalizeAuditRun(m.ctx, r.Id); err != nil {
 			m.fail(fmt.Errorf("log replay of run %d: %w", r.Id, err))
 			continue
@@ -381,7 +377,7 @@ func (m *maintenance) replayPipeline() {
 // dailyDiagnosis queues the day's channel diagnoses (dr §11 step 6, §12.3);
 // not on a lab instance.
 func (m *maintenance) dailyDiagnosis() {
-	if m.deps.E2ELabOrigin != "" || dailyChannelDiagnosis == nil {
+	if m.deps.E2ELabOrigin != "" {
 		return
 	}
 	n, err := dailyChannelDiagnosis(m.ctx, m.now)
@@ -656,8 +652,9 @@ func AuditTaskEnabled(taskType string) bool {
 // (dr §17): the e2e audit task ticks every 15 s while an e2e run is running
 // or due within 10 minutes (cached for 15 s) and every 10 minutes
 // otherwise; the confirm and channel diagnosis tasks every 15 s; the
-// reference task every 15 s while a drift run is running and hourly
-// otherwise; the maintenance task hourly.
+// reference task every 15 s while a drift run is running or due (a manual
+// check starts within a minute; cached for 15 s) and hourly otherwise; the
+// maintenance task hourly.
 func AuditTaskInterval(taskType string) time.Duration {
 	now := CurrentDeps().Now().Unix()
 	switch taskType {
@@ -671,11 +668,9 @@ func AuditTaskInterval(taskType string) time.Duration {
 	case model.SystemTaskTypeFingerprintConfirm, model.SystemTaskTypeFingerprintChannelDiag:
 		return auditTaskFastInterval
 	case model.SystemTaskTypeFingerprintReference:
-		running, err := model.ListFpRunsByStatus([]string{model.FpRunKindDrift}, []string{model.FpRunStatusRunning}, 1)
-		if err != nil {
-			common.SysError(common.LogText("fingerprint task schedule query %s failed: %v", taskType, err))
-		}
-		if len(running) > 0 {
+		if cachedTaskAnswer("due:drift", auditTaskDueTTL, now, func() (bool, error) {
+			return model.HasDueFpRuns([]string{model.FpRunKindDrift}, now)
+		}) {
 			return auditTaskFastInterval
 		}
 		return auditTaskHourly

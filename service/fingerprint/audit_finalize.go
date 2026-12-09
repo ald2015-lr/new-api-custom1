@@ -134,17 +134,16 @@ func FinalizeAuditRunStopped(ctx context.Context, runID int64, reason string) er
 // AppendForSubject runs, retried the same way on model.IsFpLogRetryable,
 // whose append is skipped for a run that gets no entry. The rows the
 // judgement reads are read inside it, so the record, the probe count and the
-// entry's results digest describe the same rows.
+// entry's results digest describe the same rows. A channel run's REJECT
+// records its incident action in that transaction and notifies root after
+// it (dr §12.3); a drift run is finalized by finalizeDrift (dr §13.3).
 func finalizeAuditRun(ctx context.Context, runID int64, stop string, requireComplete bool) (bool, error) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		return false, err
 	}
 	if run.Kind == model.FpRunKindDrift {
-		if finalizeDriftRun == nil {
-			return false, ErrAuditFinalizeUnsupported
-		}
-		return true, finalizeDriftRun(ctx, runID)
+		return finalizeDrift(ctx, run, stop, requireComplete)
 	}
 	if !slices.Contains([]string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel}, run.Kind) {
 		return false, ErrAuditFinalizeUnsupported
@@ -195,10 +194,10 @@ func finalizeAuditRun(ctx context.Context, runID int64, stop string, requireComp
 			return err
 		}
 		var incident func(tx *gorm.DB, e AppendedEntry) error
-		if current.Kind == model.FpRunKindChannel && current.Result == judge.ResultReject && channelRejectIncident != nil {
+		if current.Kind == model.FpRunKindChannel && current.Result == judge.ResultReject {
 			// Its incident row is locked after the budget rows and before
 			// the log state (dr §2.3, §12.3).
-			if incident, err = channelRejectIncident(tx, current); err != nil {
+			if incident, err = channelIncidentAction(tx, current, now); err != nil {
 				return err
 			}
 		}
@@ -231,6 +230,9 @@ func finalizeAuditRun(ctx context.Context, runID int64, stop string, requireComp
 	if err != nil {
 		return false, err
 	}
+	if wrote && run.Kind == model.FpRunKindChannel {
+		notifyChannelReject(runID)
+	}
 	return wrote, nil
 }
 
@@ -240,16 +242,41 @@ func finalizeAuditRun(ctx context.Context, runID int64, stop string, requireComp
 // the remaining planned rows and settles the run. It reports whether it
 // wrote the columns.
 func finalizeLocked(tx *gorm.DB, in finalizeInput, rc *auditRunCtx, locked *model.FpRun, stop string, requireComplete bool, now int64) (bool, error) {
+	in, err := finalizeRows(tx, in, rc, locked, stop, requireComplete, now)
+	if err != nil {
+		return false, err
+	}
+	out := judgeAudit(in)
+	if out.decision.Result == judge.ResultReject {
+		attr, err := loadAttributionInput(tx, in)
+		if err != nil {
+			return false, err
+		}
+		out.attribute(in, attr)
+	}
+	if err := finalizeWrite(tx, in, out); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// finalizeRows completes in for the judgement of a run whose row tx holds:
+// the run, its record and progress, its stop reason (cancelled for a run
+// root cancelled, else its stored stop, else stop), and, after the rows
+// whose outcome was lost are charged, its rows and its results of the
+// run's source. requireComplete refuses a running run that is neither
+// stopped, done, nor past its window's grace with ErrAuditRunIncomplete.
+func finalizeRows(tx *gorm.DB, in finalizeInput, rc *auditRunCtx, locked *model.FpRun, stop string, requireComplete bool, now int64) (finalizeInput, error) {
 	runID := locked.Id
 	rows, err := model.ListFpRunRequestsTx(tx, runID)
 	if err != nil {
-		return false, err
+		return in, err
 	}
 	in.run, in.now, in.progress = locked, now, decodeAuditProgress(locked)
 	in.record = AuditRecord{}
 	if locked.LayerResults != "" {
 		if err := common.UnmarshalJsonStr(string(locked.LayerResults), &in.record); err != nil {
-			return false, fmt.Errorf("fingerprint: decode the record of run %d: %w", runID, err)
+			return in, fmt.Errorf("fingerprint: decode the record of run %d: %w", runID, err)
 		}
 	}
 	switch {
@@ -263,47 +290,43 @@ func finalizeLocked(tx *gorm.DB, in finalizeInput, rc *auditRunCtx, locked *mode
 	timeout := int64(max(operation_setting.GetFingerprintSetting().AuditRequestTimeoutSeconds, 1))
 	if requireComplete && in.stop == "" && now <= locked.WindowEnd+auditGraceSeconds(timeout) {
 		if done, _ := auditSlotsDone(rows, in.record, in.def.Suite.Lineup.Turns); !done {
-			return false, ErrAuditRunIncomplete
+			return in, ErrAuditRunIncomplete
 		}
 	}
 	recovered, err := rc.recoverSentTx(tx, rows, now)
 	if err != nil {
-		return false, err
+		return in, err
 	}
 	if recovered > 0 {
 		if rows, err = model.ListFpRunRequestsTx(tx, runID); err != nil {
-			return false, err
+			return in, err
 		}
 		if in.run, err = model.GetFpRunTx(tx, runID); err != nil {
-			return false, err
+			return in, err
 		}
 	}
 	in.requests = rows
 	if in.results, err = model.ListFpProbeResultsTx(tx, runID, "", in.source); err != nil {
-		return false, err
+		return in, err
 	}
-	out := judgeAudit(in)
-	if out.decision.Result == judge.ResultReject {
-		attr, err := loadAttributionInput(tx, in)
-		if err != nil {
-			return false, err
-		}
-		out.attribute(in, attr)
-	}
+	return in, nil
+}
+
+// finalizeWrite writes the run's final columns of out, skips its remaining
+// planned rows and settles it, in tx, which holds the run row.
+func finalizeWrite(tx *gorm.DB, in finalizeInput, out auditOutcome) error {
 	final, err := out.columns(in)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if err := model.UpdateFpRunTx(tx, runID, final); err != nil {
-		return false, err
+	if err := model.UpdateFpRunTx(tx, in.run.Id, final); err != nil {
+		return err
 	}
-	if _, err := model.SkipPlannedFpRunRequests(tx, runID); err != nil {
-		return false, err
+	if _, err := model.SkipPlannedFpRunRequests(tx, in.run.Id); err != nil {
+		return err
 	}
-	if _, err := SettleRun(tx, runID, now); err != nil {
-		return false, err
-	}
-	return true, nil
+	_, err = SettleRun(tx, in.run.Id, in.now)
+	return err
 }
 
 // finalizable reports whether a run's final columns are still to write:
@@ -1026,6 +1049,9 @@ func (out *auditOutcome) columns(in finalizeInput) (map[string]any, error) {
 	}
 	bh := ""
 	switch {
+	case in.run.Kind == model.FpRunKindChannel || in.run.Kind == model.FpRunKindDrift:
+		// Never in the model's monitoring (dr §12.2, §13.3).
+		bh = model.FpBHStateNone
 	case len(d.HardEvidence) > 0:
 		bh = model.FpBHStateHard
 	case d.ValidLayers == 0:

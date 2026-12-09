@@ -2111,6 +2111,72 @@ func ListActiveFpRunsOfModelTx(tx *gorm.DB, modelKey string, kinds []string) ([]
 	return runs, err
 }
 
+// GetLatestDecidedFpRunTx returns the newest decided run of kind for the
+// model (finished, outside the lab, with a result; by finished_at and id),
+// or (nil, nil), read with tx. LayerResults is not loaded.
+func GetLatestDecidedFpRunTx(tx *gorm.DB, modelKey, kind string) (*FpRun, error) {
+	runs := []FpRun{}
+	err := fpDecidedRuns(tx.Model(&FpRun{})).Where("model_key = ? AND kind = ?", modelKey, kind).
+		Omit("layer_results").Order("finished_at DESC, id DESC").Limit(1).Find(&runs).Error
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	return &runs[0], nil
+}
+
+// ListFpChannelIDsByTriggerRefTx returns the channels of the model's channel
+// runs with trigger_ref triggerRef, whatever their status, read with tx.
+func ListFpChannelIDsByTriggerRefTx(tx *gorm.DB, modelKey, triggerRef string) ([]int, error) {
+	ids := []int{}
+	err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ? AND trigger_ref = ?", FpRunKindChannel, modelKey, triggerRef).
+		Distinct().Pluck("channel_id", &ids).Error
+	return ids, err
+}
+
+// CountFpRunsCreatedBetweenTx counts the runs of kind for the model with
+// trigger kind triggerKind created in [from, to), whatever their status,
+// read with tx.
+func CountFpRunsCreatedBetweenTx(tx *gorm.DB, kind, modelKey, triggerKind string, from, to int64) (int64, error) {
+	var count int64
+	err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ? AND trigger_kind = ? AND created_at >= ? AND created_at < ?",
+		kind, modelKey, triggerKind, from, to).Count(&count).Error
+	return count, err
+}
+
+// ListLatestFpChannelRunsTx returns the newest channel run of each channel
+// of the model, ordered by channel id, read with tx. LayerResults is loaded
+// only with withResults.
+func ListLatestFpChannelRunsTx(tx *gorm.DB, modelKey string, withResults bool) ([]FpRun, error) {
+	ids := []int64{}
+	if err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ?", FpRunKindChannel, modelKey).
+		Group("channel_id").Pluck("MAX(id)", &ids).Error; err != nil {
+		return nil, err
+	}
+	runs := []FpRun{}
+	if len(ids) == 0 {
+		return runs, nil
+	}
+	query := tx.Where("id IN ?", ids)
+	if !withResults {
+		query = query.Omit("layer_results")
+	}
+	err := query.Order("channel_id, id").Find(&runs).Error
+	return runs, err
+}
+
+// ListFpRunsOfBaselineTx returns the runs of kind that use the baseline,
+// newest first, at most limit rows (limit <= 0 for every row), read with
+// tx. LayerResults is not loaded.
+func ListFpRunsOfBaselineTx(tx *gorm.DB, kind string, baselineID int64, limit int) ([]FpRun, error) {
+	query := tx.Model(&FpRun{}).Where("kind = ? AND baseline_id = ?", kind, baselineID).Omit("layer_results").Order("id DESC")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	runs := []FpRun{}
+	err := query.Find(&runs).Error
+	return runs, err
+}
+
 // CountFpScheduledRunsTx counts the e2e runs of the audit target with
 // trigger kind scheduled and scheduled_at in [from, to), whatever their
 // status, read with tx: the daily plan's idempotency check.

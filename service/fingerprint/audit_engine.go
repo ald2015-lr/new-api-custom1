@@ -815,7 +815,7 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	if run.ScheduledAt > 0 && run.ScheduledAt < now-window {
 		return cancelAtStart(run, &startRefusal{reason: AuditGateMissedSchedule})
 	}
-	prep, err := prepareAuditStart(run.ModelKey)
+	prep, err := prepareAuditStart(run.ModelKey, now)
 	if err != nil {
 		return StartOutcome{}, err
 	}
@@ -890,10 +890,13 @@ func cancelAtStart(run *model.FpRun, refusal *startRefusal) (StartOutcome, error
 	return StartOutcome{Cancelled: true, Reason: refusal.reason}, nil
 }
 
-// auditRunWindow is the send window of a run in seconds: confirm runs use
-// confirm_window_minutes, an evaluation run its WindowSeconds when set, and
-// e2e runs audit_window_minutes.
+// auditRunWindow is the send window of a run in seconds: channel runs have
+// 20 minutes, confirm runs confirm_window_minutes, an evaluation run its
+// WindowSeconds when set, and e2e runs audit_window_minutes.
 func auditRunWindow(run *model.FpRun, s *operation_setting.FingerprintSetting, opts AuditRunOptions) int64 {
+	if run.Kind == model.FpRunKindChannel {
+		return channelDiagWindowSeconds
+	}
 	if run.Kind == model.FpRunKindConfirm {
 		return int64(s.ConfirmWindowMinutes) * 60
 	}
@@ -904,17 +907,33 @@ func auditRunWindow(run *model.FpRun, s *operation_setting.FingerprintSetting, o
 }
 
 // auditStartPrep is what a start reads before its transaction: the
-// baseline it expects, its measured token means, its reference's price and
+// baseline it expects, its measured token means, its reference's price,
 // whether the reference can answer (LINEUP is skipped
-// reference_unavailable otherwise).
+// reference_unavailable otherwise), and the expected reference cost of the
+// drift checks due on the start's day, which the reference part leaves
+// room for (dr §16.3).
 type auditStartPrep struct {
 	baselineID         int64
 	profile            BaselineTokenProfile
 	price              Price
 	referenceAvailable bool
+	driftAhead         Amount
 }
 
-func prepareAuditStart(modelKey string) (auditStartPrep, error) {
+func prepareAuditStart(modelKey string, now int64) (auditStartPrep, error) {
+	prep, err := prepareStart(modelKey)
+	if err != nil {
+		return auditStartPrep{}, err
+	}
+	if prep.driftAhead, err = driftDueAhead(now); err != nil {
+		return auditStartPrep{}, err
+	}
+	return prep, nil
+}
+
+// prepareStart is the part of auditStartPrep every audit start reads: the
+// baseline, its token means and its reference's price and availability.
+func prepareStart(modelKey string) (auditStartPrep, error) {
 	baseline, _, err := SelectAuditBaseline(modelKey)
 	if err != nil || baseline == nil {
 		return auditStartPrep{}, err
@@ -1365,9 +1384,7 @@ func (a *auditStart) plan(l1Strings []string) error {
 	var est RunEstimate
 	est.Expected, est.Worst, est.RefExpected, est.RefWorst = EstimateRun(rows, prof, a.data.Profile.Limits, refs, a.prep.price)
 	est.NoRefExpected, est.NoRefWorst, _, _ = EstimateRun(slices.DeleteFunc(slices.Clone(rows), needsRef), prof, a.data.Profile.Limits, refs, a.prep.price)
-	if est.RefAhead, err = driftDueAhead(a.tx, BudgetDayStart(a.now)); err != nil {
-		return err
-	}
+	est.RefAhead = a.prep.driftAhead
 	run.BudgetLine = BudgetLineOf(run.Kind)
 	if a.admission, err = AdmitRun(a.tx, run, est); err != nil {
 		return err
@@ -1497,12 +1514,4 @@ func pickLineupTurns(sessions []LineupSession, n int, spec AuditRequestSpec, sui
 		input += float64(in)
 	}
 	return picks, input / float64(n), nil
-}
-
-// driftDueAhead is the expected reference cost of the drift checks due on
-// the day, which an e2e audit's reference part leaves room for (dr §16.3).
-// The drift task (dr §13) estimates its checks; until it does, none are
-// counted.
-func driftDueAhead(_ *gorm.DB, _ int64) (Amount, error) {
-	return Amount{}, nil
 }
