@@ -336,12 +336,6 @@ func newCalibrationGate(a CalibrationAcceptance, inconclusiveRate, maxInconclusi
 // left partial by the calibration acceptance gate.
 const errBaselineNotAccepted = "Baseline {{id}} was not activated: its calibration failed the acceptance ({{criteria}})"
 
-// baselineNotAcceptedMessage is errBaselineNotAccepted for baseline id and
-// the gate's failed criteria.
-func baselineNotAcceptedMessage(id int64, refusal string) *common.Message {
-	return common.NewMessage(errBaselineNotAccepted, map[string]any{"id": id, "criteria": refusal})
-}
-
 // notifyBaselineNotAccepted sends root the baseline_not_accepted notice: the
 // calibration of baseline id failed the acceptance gate with refusal, so
 // the baseline it was made for (id itself, or one derived from it) was not

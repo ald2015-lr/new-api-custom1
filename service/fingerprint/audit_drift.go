@@ -376,6 +376,9 @@ func StartDriftRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	case out.Lost:
 		return out, nil
 	}
+	if err := NotifyBudgetOverdraft(start.admission); err != nil {
+		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
+	}
 	return StartOutcome{Started: true, Admission: start.admission}, nil
 }
 

@@ -57,6 +57,9 @@ type RunSummary struct {
 	// BaselineID is the baseline the run was judged against (0 when
 	// unknown); only StateInput.StaleBaselines reads it.
 	BaselineID int64 `json:"baseline_id,omitempty"`
+	// StartedAt is when the run started (0 when unknown); only the review
+	// re-check guard reads it, for a confirmation.
+	StartedAt int64 `json:"started_at,omitempty"`
 }
 
 // StateInput is what NextModelState needs about one model and path. Runs
@@ -76,10 +79,12 @@ type StateInput struct {
 	IncidentResolvedAt int64        `json:"incident_resolved_at"`
 	Current            string       `json:"current"`
 	// StaleBaselines maps a baseline to when it was marked stale; nil
-	// unless the review re-check guard is on. A run judged against a
-	// baseline that was stale when it finished decides no review, and an
-	// open review closes unconfirmed when a baseline one of its REJECTs was
-	// judged against is marked stale.
+	// unless the review re-check guard is on, non-nil (possibly empty)
+	// while it is. A run judged against a baseline that was stale when it
+	// finished decides no review, an open review closes unconfirmed when a
+	// baseline one of its REJECTs was judged against is marked stale, and a
+	// confirmation that started before the review's first REJECT finished
+	// does not decide it.
 	StaleBaselines map[int64]int64 `json:"stale_baselines,omitempty"`
 }
 
@@ -105,7 +110,10 @@ func IsBaselineFresh(verifiedAt, now int64, th Thresholds) bool {
 //     marked stale: the reference itself moved, so the REJECT is no
 //     evidence against the channel. A run judged against a baseline that
 //     was already stale when it finished neither opens, joins nor ends a
-//     review. Neither rule touches an open episode.
+//     review. A confirmation that started (StartedAt) before the review's
+//     first REJECT finished was never held for that review's re-check: it
+//     counts like an ordinary audit. None of these rules touches an open
+//     episode.
 //   - An episode lasts until InconsistentClearPasses consecutive PASS audits
 //     have run and its incident is handled (spec §4.2 rule 1); any other
 //     result restarts the count. A stored state "inconsistent" counts as an
@@ -269,7 +277,10 @@ func replay(in StateInput, th Thresholds) replayState {
 		overlaps := slices.ContainsFunc(run.BatchIDs, func(id string) bool {
 			return id != "" && slices.Contains(r.reviewBatches, id)
 		})
-		if r.reviewOpen && run.Confirm && conclusive && !overlaps {
+		// Under the guard, a confirmation already running when the review
+		// opened was not held for its re-check, so it decides nothing.
+		early := in.StaleBaselines != nil && r.reviewOpen && run.StartedAt > 0 && run.StartedAt < in.Runs[r.reviewRuns[0]].At
+		if r.reviewOpen && run.Confirm && conclusive && !overlaps && !early {
 			r.episode, r.confirmedAt = run.Result == ResultReject, run.At
 			if r.episode {
 				r.confirmedRuns = append(slices.Clone(r.reviewRuns), i)

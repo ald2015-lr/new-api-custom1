@@ -3599,6 +3599,20 @@ func GetActiveFpAuditAccountTx(tx *gorm.DB, group string) (*FpAuditAccount, erro
 	return &accounts[0], nil
 }
 
+// GetFpAuditAccountBalanceTx returns the quota of an audit account's user
+// read with tx, as a run's start reads it in its own transaction; found is
+// false when the user row is gone (deleted, or soft-deleted).
+func GetFpAuditAccountBalanceTx(tx *gorm.DB, userID int) (quota int, found bool, err error) {
+	var quotas []int
+	if err := tx.Model(&User{}).Where("id = ?", userID).Limit(1).Pluck("quota", &quotas).Error; err != nil {
+		return 0, false, err
+	}
+	if len(quotas) == 0 {
+		return 0, false, nil
+	}
+	return quotas[0], true, nil
+}
+
 // UpdateFpAuditAccountCheck records the last health check of the account.
 func UpdateFpAuditAccountCheck(id int64, status string, at int64) error {
 	return DB.Model(&FpAuditAccount{}).Where("id = ?", id).Updates(map[string]any{

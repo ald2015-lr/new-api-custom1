@@ -156,15 +156,16 @@ func DeriveBaselineFCEmptyInvalid(ctx context.Context, baselineID int64) (int64,
 	if err != nil {
 		return 0, err
 	}
+	// The calibration acceptance gate, first as the registration's
+	// activation reads it: nothing is derived, the old baseline stays as it
+	// is, and root is told with the failed criteria.
+	if refusal := report.Acceptance.Refusal(); refusal != "" {
+		notifyBaselineNotAccepted(old.Id, refusal)
+		return 0, common.NewMessage(errBaselineDeriveNotAccepted, map[string]any{"id": old.Id, "criteria": refusal})
+	}
 	honest := report.Honest
 	if !(honest.PassRate > 0 && honest.Layers[judge.LayerKBF].Valid > 0 && honest.Layers[judge.LayerFC].Valid > 0) {
 		return 0, common.NewMessage(errBaselineNotPassing, params)
-	}
-	if refusal := report.Acceptance.Refusal(); refusal != "" {
-		// The calibration acceptance gate: nothing is derived, the old
-		// baseline stays as it is, and root is told.
-		notifyBaselineNotAccepted(old.Id, refusal)
-		return 0, common.NewMessage(errBaselineDeriveNotAccepted, map[string]any{"id": old.Id, "criteria": refusal})
 	}
 	report.MethodVersion = active.Version
 	now := deps.Now().Unix()

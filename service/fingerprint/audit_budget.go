@@ -349,6 +349,9 @@ type Admission struct {
 	// (zero when it did not): the budget_confirm_overdraft notice, sent
 	// after commit.
 	Overdraft Amount
+	// RefOverdraft is how far an always-admitted review re-check went over
+	// the reference cap: the same notice, of the reference pool.
+	RefOverdraft Amount
 }
 
 // AdmitRun admits a starting run in tx (dr §16.3; spec §11.3), after the
@@ -401,8 +404,12 @@ func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error)
 		switch adm.Line {
 		case model.FpBudgetLineConfirm:
 		case model.FpBudgetLineDrift:
-			// The review re-check is admitted like the confirm it holds.
-			adm.RefAdmitted = run.TriggerKind == model.FpTriggerReviewRecheck || fits(spent, reserved, refReserve, caps.Reference, 1)
+			// The review re-check is admitted like the confirm it holds, and
+			// reported when it goes past the cap.
+			adm.RefAdmitted = fits(spent, reserved, refReserve, caps.Reference, 1)
+			if !adm.RefAdmitted && run.TriggerKind == model.FpTriggerReviewRecheck {
+				adm.RefAdmitted, adm.RefOverdraft = true, overdraft(spent.Add(reserved).Add(refReserve), caps.Reference)
+			}
 		default:
 			adm.RefAdmitted = fits(spent, reserved, refReserve.Add(est.RefAhead), caps.Reference, 1)
 		}
@@ -480,16 +487,24 @@ func overdraft(total, cap Amount) Amount {
 }
 
 // NotifyBudgetOverdraft sends the budget_confirm_overdraft notice of an
-// admission that went over the e2e cap; call it after commit.
+// admission that went over the e2e cap, or the reference cap; call it after
+// commit.
 func NotifyBudgetOverdraft(adm Admission) error {
-	if adm.Overdraft.IsZero() {
-		return nil
-	}
 	day := BudgetDayName(adm.DayStart)
-	_, err := NotifyRoot(NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day, map[string]any{
-		"Pool": model.FpBudgetPoolE2E, "Day": day, "Tokens": adm.Overdraft.Tokens,
-	})
-	return err
+	var errs []error
+	for _, o := range []struct {
+		pool string
+		over Amount
+	}{{model.FpBudgetPoolE2E, adm.Overdraft}, {model.FpBudgetPoolReference, adm.RefOverdraft}} {
+		if o.over.IsZero() {
+			continue
+		}
+		_, err := NotifyRoot(NoticeBudgetConfirmOverdraft, "budget:"+o.pool+":"+day, map[string]any{
+			"Pool": o.pool, "Day": day, "Tokens": o.over.Tokens,
+		})
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // GuardRunRequest is the per-request budget guard (dr §16.4), in a

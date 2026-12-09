@@ -822,9 +822,17 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 		return StartOutcome{}, err
 	}
 
-	if run.Kind == model.FpRunKindConfirm && heldForRecheck(run) {
-		if err := ensureRecheckDrift(*decodeAuditProgress(run).Recheck, now); err != nil {
-			return StartOutcome{}, err
+	if hold := decodeAuditProgress(run).Recheck; run.Kind == model.FpRunKindConfirm && hold != nil && hold.Outcome == "" {
+		// The drift check a held confirm waits for, queued here when none
+		// was since its hold (the queue after commit failed). A failure
+		// leaves the hold to its time limit.
+		outcome, driftRunID, _, err := recheckVerdict(model.DB, *hold, now)
+		if err == nil && outcome == "" && driftRunID == 0 {
+			_, err = queueRecheckDrift(hold.BaselineID, now)
+		}
+		if err != nil {
+			common.SysError(common.LogText("fingerprint review re-check of baseline %d for confirm run %d could not be queued: %v",
+				hold.BaselineID, run.Id, err))
 		}
 	}
 	start := &auditStart{run: run, s: s, deps: CurrentDeps(), now: now, window: window, opts: opts, prep: prep, rand: newSecretRand(),
@@ -880,16 +888,12 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	if err := NotifyBudgetOverdraft(start.admission); err != nil {
 		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
 	}
-	// dx §2.3: the audit account's balance, read from the database at the
-	// start; one below e2e_low_balance_quota is reported and the run goes on.
-	if acc := start.account; acc != nil && s.E2ELowBalanceQuota > 0 {
-		quota, err := model.GetUserQuota(acc.UserId, true)
-		if err == nil && quota < s.E2ELowBalanceQuota {
-			_, err = NotifyRoot(NoticeAuditAccountLowBalance, "account:"+strconv.FormatInt(acc.Id, 10),
-				map[string]any{"Id": acc.Id, "Quota": quota})
-		}
-		if err != nil {
-			common.SysError(common.LogText("fingerprint audit account %d balance check of run %d failed: %v", acc.Id, run.Id, err))
+	// dx §2.3: a balance below e2e_low_balance_quota, read in the start
+	// transaction, is reported and the run goes on.
+	if acc := start.account; acc != nil && start.balanceKnown && s.E2ELowBalanceQuota > 0 && start.balance < s.E2ELowBalanceQuota {
+		if _, err := NotifyRoot(NoticeAuditAccountLowBalance, "account:"+strconv.FormatInt(acc.Id, 10),
+			map[string]any{"Id": acc.Id, "Quota": start.balance}); err != nil {
+			common.SysError(common.LogText("fingerprint audit_account_low_balance notice of run %d could not be sent: %v", run.Id, err))
 		}
 	}
 	return out, nil
@@ -989,9 +993,14 @@ type auditStart struct {
 	data     BaselineData
 	target   *model.FpAuditTarget
 	account  *model.FpAuditAccount
-	batches  map[string]*model.FpProbeBatch
-	contents map[string]BatchContent
-	skipped  map[string]string
+	// balance is the quota of the account's user read in the start
+	// transaction; balanceKnown is false when the user row is gone, which
+	// the executor's row check stops the run for (audit_account_tampered).
+	balance      int
+	balanceKnown bool
+	batches      map[string]*model.FpProbeBatch
+	contents     map[string]BatchContent
+	skipped      map[string]string
 
 	admission Admission
 }
@@ -1047,18 +1056,6 @@ func (a *auditStart) awaitRecheck(out *StartOutcome) error {
 	}
 	out.Deferred = true
 	return nil
-}
-
-// ensureRecheckDrift queues the drift check a held confirm waits for when
-// none was queued since its hold (the queue after the REJECT's commit
-// failed), read before the start transaction.
-func ensureRecheckDrift(hold ReviewRecheck, now int64) error {
-	outcome, _, _, err := recheckVerdict(model.DB, hold)
-	if err != nil || outcome != RecheckOutcomeMissing {
-		return err
-	}
-	_, err = queueRecheckDrift(hold.BaselineID, now)
-	return err
 }
 
 // begin runs the gates and writes the plan of the claimed run.
@@ -1136,6 +1133,15 @@ func (a *auditStart) begin() error {
 	if a.account == nil {
 		return refuse(AuditGateAccountMissing, startNotice{NoticeAccountMissing, "group:" + group,
 			map[string]any{"Group": group, "Model": run.ModelKey}})
+	}
+	// dx §2.3: an account whose balance is used up is unfunded; the run
+	// stops before any probe, as on a 403 insufficient_user_quota.
+	if a.balance, a.balanceKnown, err = model.GetFpAuditAccountBalanceTx(a.tx, a.account.UserId); err != nil {
+		return err
+	}
+	if a.balanceKnown && a.balance <= 0 {
+		return refuse(AuditStopAccountUnfunded, startNotice{NoticeAuditAccountUnfunded, "account:" + strconv.FormatInt(a.account.Id, 10),
+			map[string]any{"Id": a.account.Id}})
 	}
 	return a.plan(l1Strings)
 }

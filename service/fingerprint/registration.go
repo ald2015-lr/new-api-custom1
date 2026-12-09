@@ -882,7 +882,7 @@ func (r *registrationRun) activate() error {
 	case r.plan.Activates && r.state.Refusal != "":
 		// The calibration acceptance gate refused it: the run succeeds, its
 		// error says why the baseline stays partial, and root is told.
-		runError = baselineNotAcceptedMessage(r.run.BaselineId, r.state.Refusal).Error()
+		runError = common.NewMessage(errBaselineNotAccepted, map[string]any{"id": r.run.BaselineId, "criteria": r.state.Refusal}).Error()
 		common.SysLog(common.LogText("fingerprint registration run %d: baseline %d stays partial: its calibration failed the acceptance (%s)",
 			r.run.Id, r.run.BaselineId, r.state.Refusal))
 	case r.plan.Activates && !r.state.Activatable:

@@ -268,7 +268,10 @@ type CalibrationSuite struct {
 	// rate's upper 95% bound are both at most HonestFPRFactor·α_audit and at
 	// most this share of its honest simulated audits are INCONCLUSIVE. Zero
 	// (absent in a method version stored before the gate) leaves the gate
-	// off and keeps that version's bytes and hash.
+	// off and keeps that version's bytes and hash. Gating on the bound
+	// departs from phase-1 M7, which flags on the point estimate and only
+	// stores the bound; a method with the gate needs HonestRuns large
+	// enough for the bound to pass with no false positive.
 	HonestInconclusiveMax float64 `json:"honest_inconclusive_max,omitempty"`
 }
 
@@ -1173,8 +1176,17 @@ func nextMethodVersion(def MethodDefinition, versions []model.FpMethodVersion, n
 		return nil, false, err
 	}
 	// Written so that NaN fails it.
-	if m := def.Suite.Calibration.HonestInconclusiveMax; !(m >= 0 && m <= 1) {
+	cal := def.Suite.Calibration
+	if m := cal.HonestInconclusiveMax; !(m >= 0 && m <= 1) {
 		return nil, false, firstFailedCheck([]suiteCheck{{"calibration.honest_inconclusive_max", false}})
+	}
+	// The acceptance gate needs the upper 95% bound of the honest
+	// false-positive rate within HonestFPRFactor·α_audit: with too few honest
+	// simulated audits not even zero false positives show it (fewer than 199
+	// at the default α_audit 0.01 and factor 1.5), and no baseline could
+	// activate after the registration spent its budget.
+	if cal.HonestInconclusiveMax > 0 && !(stats.ClopperPearsonUpper(0, cal.HonestRuns, calibrationConf) <= cal.HonestFPRFactor*def.Thresholds.AlphaAudit) {
+		return nil, false, firstFailedCheck([]suiteCheck{{"calibration.honest_runs", false}})
 	}
 	if def.Suite.Passive != nil {
 		if err := def.Suite.Passive.Validate(); err != nil {

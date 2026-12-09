@@ -2158,9 +2158,13 @@ func TestReview(t *testing.T) {
 	// The review re-check guard (StaleBaselines): a review ends unconfirmed
 	// when a baseline one of its REJECTs was judged against is marked stale,
 	// and a run judged against a baseline already stale decides nothing;
-	// an episode confirmed before the baseline went stale stays. Without
-	// the map the same runs replay as before.
+	// an episode confirmed before the baseline went stale stays. A confirm
+	// that started before the review's first REJECT finished was never held
+	// for its re-check and counts like an ordinary audit. Without the map
+	// the same runs replay as before.
 	on := func(baseline int64, r judge.RunSummary) judge.RunSummary { r.BaselineID = baseline; return r }
+	started := func(daysAgo float64, r judge.RunSummary) judge.RunSummary { r.StartedAt = at(daysAgo); return r }
+	guardOn := map[int64]int64{}
 	for _, c := range []struct {
 		name          string
 		runs          []judge.RunSummary
@@ -2180,6 +2184,17 @@ func TestReview(t *testing.T) {
 		{"another baseline went stale", []judge.RunSummary{on(2, run(3, reject, "b"))}, map[int64]int64{1: at(2)},
 			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b"}, Runs: []int{0}},
 			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b"}, Runs: []int{0}}},
+		{"a REJECT confirm running before the REJECT finished joins the review",
+			[]judge.RunSummary{on(1, run(3, reject, "b")), on(1, started(3.5, confirm(run(2, reject, "c"))))}, guardOn,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b", "c"}, Runs: []int{0, 1}},
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(2), Confirmed: []int{0, 1}}},
+		{"a PASS confirm running before the REJECT finished leaves the review open",
+			[]judge.RunSummary{on(1, run(3, reject, "b")), on(1, started(3.5, confirm(run(2, pass, "c"))))}, guardOn,
+			judge.ReviewInfo{Open: true, Shown: true, Since: at(3), BatchIDs: []string{"b"}, Runs: []int{0}}, closed},
+		{"a confirm started after the REJECT finished decides the review",
+			[]judge.RunSummary{on(1, run(3, reject, "b")), on(1, started(2.5, confirm(run(2, reject, "c"))))}, guardOn,
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(2), Confirmed: []int{0, 1}},
+			judge.ReviewInfo{BatchIDs: []string{}, Runs: []int{}, EpisodeOpen: true, ConfirmedAt: at(2), Confirmed: []int{0, 1}}},
 	} {
 		in := judge.StateInput{Now: now, Runs: c.runs, BaselineFresh: true, StaleBaselines: c.stale}
 		assert.Equal(t, c.want, judge.Review(in, th), c.name)
@@ -3755,6 +3770,28 @@ func TestMethodVersions(t *testing.T) {
 		require.ErrorAs(t, err, &message, "%v", bad)
 		assert.Equal(t, "calibration.honest_inconclusive_max", message.Params["name"])
 	}
+	// The gate needs the upper 95% bound of the honest false-positive rate
+	// within 1.5·α_audit = 0.015, which no number of honest simulated audits
+	// below 199 can show even with no false positive (1-0.05^(1/198) ≈
+	// 0.01502): such a method is refused before a registration spends
+	// anything; without the gate it is accepted.
+	for _, row := range []struct {
+		runs  int
+		gate  float64
+		valid bool
+	}{{198, 0.2, false}, {199, 0.2, true}, {20, 0.2, false}, {20, 0, true}} {
+		few := *s
+		few.HonestControlRuns = row.runs
+		def := CurrentMethodDefinition(&few)
+		def.Suite.Calibration.HonestInconclusiveMax = row.gate
+		_, _, err := nextMethodVersion(def, nil, 667)
+		if row.valid {
+			assert.NoError(t, err, "%d runs, gate %v", row.runs, row.gate)
+			continue
+		}
+		require.ErrorAs(t, err, &message, "%d runs", row.runs)
+		assert.Equal(t, "calibration.honest_runs", message.Params["name"])
+	}
 	// The two guards beyond the phase-2 design (the review re-check and the
 	// calibration acceptance gate) are additive: a definition without them,
 	// as a version stored before them, keeps its bytes, so its suite hash
@@ -4731,13 +4768,15 @@ func TestRegistrationEndToEnd(t *testing.T) {
 // TestRegistrationCalibrationGate checks the calibration acceptance gate on
 // the registration path (an operator decision beyond the phase-2 design): a
 // registration whose calibration passes the gate activates its baseline,
-// whose log entry shows the acceptance. Registered again under a method
-// version that simulates 20 honest audits, too few to bound the
-// false-positive rate, the registration succeeds with its baseline left
-// partial and the previous baseline active: the run's error, the report's
-// notes and the baseline_not_accepted notice name the failed criterion with
-// its numbers, and the baseline's entry shows it not activatable. A method
-// version without the gate activates such a baseline as before.
+// whose log entry shows the acceptance. A method version with the gate that
+// simulates 20 honest audits, too few to bound the false-positive rate, is
+// refused at activation. Registered again under a method version whose
+// honest simulated audits all end INCONCLUSIVE, the registration succeeds
+// with its baseline left partial and the previous baseline active: the
+// run's error, the report's notes and the baseline_not_accepted notice name
+// the failed criterion with its numbers, and the baseline's entry shows it
+// not activatable. A method version without the gate activates a baseline
+// of 20 honest simulated audits as before.
 func TestRegistrationCalibrationGate(t *testing.T) {
 	f := newRegistrationFixture(t)
 	deps := *configuredDeps.Load()
@@ -4787,16 +4826,28 @@ func TestRegistrationCalibrationGate(t *testing.T) {
 		InconclusiveRate: report.Honest.InconclusiveRate, MaxInconclusive: 0.2, InconclusiveOK: true, Accepted: true}, *entry(good).Acceptance)
 	assert.True(t, entry(good).Activatable)
 
-	// Twenty honest simulated audits cannot show the bound: their upper 95%
-	// bound without a false positive is 1-0.05^(1/20) ≈ 0.139.
-	f.settings.HonestControlRuns = 20
-	_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
+	// A method with the gate whose honest simulated audits cannot show the
+	// bound (twenty of them: 1-0.05^(1/20) ≈ 0.139 > 0.015 even with no
+	// false positive) is refused before a registration spends anything.
+	few := f.settings
+	few.HonestControlRuns = 20
+	_, err := ActivateMethod(CurrentMethodDefinition(&few), CurrentDeps().Now().Unix())
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "calibration.honest_runs", message.Params["name"])
+
+	// Under a method that asks a PASS for three valid layers every honest
+	// simulated audit of the KBF and FC layers ends INCONCLUSIVE: the
+	// registration succeeds, its baseline stays partial and the previous one
+	// active, and the run, the report, the notice and the log entry say why.
+	strict := CurrentMethodDefinition(&f.settings)
+	strict.Thresholds.MinValidLayers = 3
+	_, err = ActivateMethod(strict, CurrentDeps().Now().Unix())
 	require.NoError(t, err)
 	run, refused, report := register()
-	failed := fmt.Sprintf("honest_fpr_upper95=%.4f>0.0150", stats.ClopperPearsonUpper(0, 20, 0.95))
+	failed := "honest_inconclusive=1.0000>0.2000"
 	assert.Equal(t, model.FpBaselineStatusPartial, refused.Status)
 	assert.Equal(t, good.Id, active(), "the previous baseline stays active")
-	assert.Positive(t, report.Honest.PassRate, "the phase-2 criterion alone would activate it")
 	require.NotNil(t, report.Acceptance.Gate)
 	assert.Equal(t, []string{failed}, report.Acceptance.Gate.Failed)
 	assert.Contains(t, report.Notes, "not_activated_calibration_acceptance: "+failed)
@@ -4806,10 +4857,12 @@ func TestRegistrationCalibrationGate(t *testing.T) {
 	calibration := entry(refused)
 	assert.False(t, calibration.Activatable)
 	require.NotNil(t, calibration.Acceptance)
-	assert.Equal(t, [3]bool{true, false, false}, [3]bool{calibration.Acceptance.HonestFPROK, calibration.Acceptance.Upper95OK, calibration.Acceptance.Accepted})
+	assert.Equal(t, [4]bool{true, true, false, false}, [4]bool{calibration.Acceptance.HonestFPROK, calibration.Acceptance.Upper95OK,
+		calibration.Acceptance.InconclusiveOK, calibration.Acceptance.Accepted})
 
-	// The same under a method version without the gate.
-	ungated := CurrentMethodDefinition(&f.settings)
+	// Without the gate the twenty-run method is accepted, and its baseline
+	// activates although the bound is above the limit.
+	ungated := CurrentMethodDefinition(&few)
 	ungated.Suite.Calibration.HonestInconclusiveMax = 0
 	_, err = ActivateMethod(ungated, CurrentDeps().Now().Unix())
 	require.NoError(t, err)
@@ -5959,19 +6012,20 @@ func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
 			require.NoError(t, err)
 		}, errMethodEmptyRule},
 		// The calibration acceptance gate (an operator decision beyond the
-		// phase-2 design): 20 honest simulated audits cannot bound the
-		// false-positive rate.
+		// phase-2 design): under a method that asks a PASS for three valid
+		// layers every honest simulated audit of the KBF and FC layers ends
+		// INCONCLUSIVE.
 		{"the calibration fails the acceptance", func() {
-			few := f.settings
-			few.HonestControlRuns = 20
-			_, err := ActivateMethod(CurrentMethodDefinition(&few), CurrentDeps().Now().Unix())
+			strict := CurrentMethodDefinition(&f.settings)
+			strict.Thresholds.MinValidLayers = 3
+			_, err := ActivateMethod(strict, CurrentDeps().Now().Unix())
 			require.NoError(t, err)
 		}, func() {
 			_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
 			require.NoError(t, err)
 		}, errBaselineDeriveNotAccepted},
 	}
-	failed := fmt.Sprintf("honest_fpr_upper95=%.4f>0.0150", stats.ClopperPearsonUpper(0, 20, 0.95))
+	failed := "honest_inconclusive=1.0000>0.2000"
 	for _, c := range refusals {
 		c.change()
 		_, err := DeriveBaselineFCEmptyInvalid(context.Background(), original.Id)
@@ -12986,10 +13040,11 @@ func (f *auditStartFixture) newRun(t *testing.T, kind string, scheduledAt int64)
 // database: the planned counts and their separation, an idempotent plan,
 // the 23:00 rule, the lab rule, the budget lowering and its notice, the
 // audited models, and the start transaction: deferral behind a confirm,
-// every gate in order with its notice, a refusal that leaves nothing behind,
-// two concurrent starts of which one wins, the written plan, seed, batches
-// and budget, the reference part dropped by the budget, and the batches a
-// confirm leaves out.
+// every gate in order with its notice (an unfunded audit account among
+// them), a refusal that leaves nothing behind, two concurrent starts of
+// which one wins, no low-balance notice at the setting or with it off
+// (dx §2.3), the written plan, seed, batches and budget, the reference
+// part dropped by the budget, and the batches a confirm leaves out.
 func TestAuditDayPlanning(t *testing.T) {
 	ctx := context.Background()
 	const window = int64(3 * 3600)
@@ -13280,6 +13335,18 @@ func TestAuditDayPlanning(t *testing.T) {
 				require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("batch_id IN ?", f.kbf[1:]).Update("uses", n).Error)
 			}
 		}
+		// The audit account's user and its balance (dx §2.3); the fixture
+		// has no user row, whose balance is then not read.
+		var account model.FpAuditAccount
+		require.NoError(t, model.DB.Where("user_id = ?", 7).First(&account).Error)
+		accountSubject := "account:" + strconv.FormatInt(account.Id, 10)
+		accountUser := func(quota int) func() {
+			return func() {
+				require.NoError(t, model.DB.Create(&model.User{Id: 7, Username: "audit-7", DisplayName: "audit-7", Group: auditDefaultGroup,
+					Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: quota}).Error)
+			}
+		}
+		noAccountUser := func() { require.NoError(t, model.DB.Unscoped().Delete(&model.User{}, 7).Error) }
 		for _, c := range []struct {
 			reason         string
 			setup, restore func()
@@ -13302,6 +13369,8 @@ func TestAuditDayPlanning(t *testing.T) {
 				[3]string{NoticeBankLow, "bank:kbf:model-a", `{"Model":"model-a","Layer":"kbf","Eligible":1,"Days":2}`}},
 			{AuditGateAccountMissing, updateTarget("audit_group", "vip"), updateTarget("audit_group", ""),
 				[3]string{NoticeAccountMissing, "group:vip", `{"Group":"vip","Model":"model-a"}`}},
+			{AuditStopAccountUnfunded, accountUser(0), noAccountUser,
+				[3]string{NoticeAuditAccountUnfunded, accountSubject, fmt.Sprintf(`{"Id":%d}`, account.Id)}},
 			{AuditGateBudget, func() { setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "1"}) },
 				func() { setFingerprintOptions(t, map[string]string{"daily_e2e_token_budget": "3000000"}) }, [3]string{}},
 		} {
@@ -13350,7 +13419,10 @@ func TestAuditDayPlanning(t *testing.T) {
 			"recheck": ReviewRecheck{BaselineID: f.baseline.Id, RunID: 1, Since: now - secondsPerDay, At: now}})}))
 		require.True(t, heldForRecheck(getRun(held.Id)))
 
-		// Two nodes start the same run: one claims it, the other loses.
+		// Two nodes start the same run: one claims it, the other loses. The
+		// account's balance equals e2e_low_balance_quota: not reported.
+		accountUser(500)()
+		setFingerprintOptions(t, map[string]string{"e2e_low_balance_quota": "500"})
 		run := f.newRun(t, model.FpRunKindE2E, now)
 		before := uses()
 		outs := make([]StartOutcome, 2)
@@ -13370,6 +13442,7 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.True(t, out.Admission.Admitted && out.Admission.RefAdmitted)
 		assert.Empty(t, out.Skipped)
 		assert.Equal(t, StartOutcome{Lost: true}, start(run, now), "a started run is not started again")
+		assert.Empty(t, noticeDetail(t, NoticeAuditAccountLowBalance, accountSubject), "a balance at the setting")
 		cancelled, err = model.CancelFpRun(held.Id, AuditStopCancelled)
 		require.NoError(t, err)
 		require.True(t, cancelled)
@@ -13438,12 +13511,15 @@ func TestAuditDayPlanning(t *testing.T) {
 		// Without room in the reference pool the audit starts without its
 		// LINEUP and L0 slots: the LINEUP batch is not drawn (no use, not in
 		// batch_ids or the seed), and the e2e reservation covers the rest.
-		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1"})
+		// With e2e_low_balance_quota 0 no balance is reported.
+		require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 7).Update("quota", 100).Error)
+		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "1", "e2e_low_balance_quota": "0"})
 		noRef := f.newRun(t, model.FpRunKindE2E, now)
 		before = uses()
 		out = start(noRef, now)
 		setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
 		assert.True(t, out.Started)
+		assert.Empty(t, noticeDetail(t, NoticeAuditAccountLowBalance, accountSubject), "the setting is off")
 		assert.Equal(t, map[string]string{LayerLineup: AuditSkipBudget, LayerL0: AuditSkipBudget}, out.Skipped)
 		requests, err = model.ListFpRunRequests(noRef.Id)
 		require.NoError(t, err)
@@ -14955,7 +15031,8 @@ func finishPendingFpRun(t *testing.T, f *auditStartFixture, id int64, r finished
 }
 
 // setPendingFpRunFinished finishes the pending run id as r says, a minute
-// later, without the post-audit pipeline.
+// later, without the post-audit pipeline. It started ten minutes before,
+// though not before it was queued.
 func setPendingFpRunFinished(t *testing.T, f *auditStartFixture, id int64, r finishedRun) {
 	t.Helper()
 	now := f.log.now.Add(60)
@@ -14963,9 +15040,10 @@ func setPendingFpRunFinished(t *testing.T, f *auditStartFixture, id int64, r fin
 	if batches == nil {
 		batches = []string{}
 	}
+	started := max(now-600, getFpRun(t, id).CreatedAt)
 	require.NoError(t, model.UpdateFpRun(id, map[string]any{"status": model.FpRunStatusSucceeded, "result": r.result, "p_audit": r.p,
 		"valid_layers": r.layers, "batch_ids": testJSON(t, batches), "network_policy": model.FpNetworkPolicyPublic,
-		"method_version": f.version, "baseline_id": f.baseline.Id, "started_at": now - 600, "finished_at": now, "settled_at": now}))
+		"method_version": f.version, "baseline_id": f.baseline.Id, "started_at": started, "finished_at": now, "settled_at": now}))
 }
 
 // statusNote is the JSON of one key of a status row's notes, "" when the
@@ -15090,7 +15168,10 @@ func (r *diagnosisRecorder) take() []string {
 // final BH dismissal, the e-value alarm and its reset, a run without a
 // valid layer, the baseline choice and the notes, the review re-check
 // guard (its reuse window, one check per baseline, the held confirm's
-// start and an INCONCLUSIVE check), and the maintenance replay and sweeps.
+// start, an INCONCLUSIVE check, another confirm of the review, a lost
+// check, the time limit, a stale baseline at the start, a review a confirm
+// opened and a confirm already running when the review opened), and the
+// maintenance replay and sweeps.
 func TestModelStatePipeline(t *testing.T) {
 	ctx := context.Background()
 
@@ -15583,6 +15664,158 @@ func TestModelStatePipeline(t *testing.T) {
 		assert.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
 		afterDrift(ctx, drifts[0].Id, false, now+60)
 		assert.Equal(t, released.ScheduledAt, getFpRun(t, confirmID).ScheduledAt, "a released confirm is left alone")
+	})
+
+	t.Run("review re-check: another confirm of the review, a lost check and the time limit", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		f.log.now.Add(2 * secondsPerDay)
+		reject := reviewReject(t, f, f.kbf[0], f.fc[0])
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		drifts := pendingDrifts(t)
+		require.Len(t, drifts, 1)
+
+		// Root cancels the held confirm and a passive alarm queues another
+		// while the review is open: it is held too, on the same REJECT, and
+		// the pending check serves it.
+		cancelled, err := model.CancelFpRun(confirms[0].Id, AuditStopCancelled)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		queuedAt := f.log.now.Add(60)
+		id, created, err := EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerPassive})
+		require.NoError(t, err)
+		require.True(t, created)
+		confirm := getFpRun(t, id)
+		hold := decodeAuditProgress(confirm).Recheck
+		assert.Equal(t, &ReviewRecheck{BaselineID: f.baseline.Id, RunID: reject.Id, Since: reject.StartedAt - 24*3600, At: queuedAt}, hold)
+		assert.Equal(t, [2]int64{reject.Id, queuedAt + recheckPollSeconds}, [2]int64{confirm.ConfirmOf, confirm.ScheduledAt})
+		again := pendingDrifts(t)
+		require.Len(t, again, 1, "one check of the baseline")
+		assert.Equal(t, [2]int64{drifts[0].Id, drifts[0].ScheduledAt}, [2]int64{again[0].Id, again[0].ScheduledAt})
+
+		// The check is lost (its queue after commit failed): the confirm's
+		// start queues another and waits.
+		require.NoError(t, model.DB.Delete(&model.FpRun{}, drifts[0].Id).Error)
+		now := f.log.now.Add(60)
+		out, err := StartAuditRun(ctx, id, now)
+		require.NoError(t, err)
+		assert.Equal(t, StartOutcome{Deferred: true}, out)
+		requeued := pendingDrifts(t)
+		require.Len(t, requeued, 1)
+		assert.Equal(t, [3]any{model.FpTriggerReviewRecheck, f.baseline.Id, now},
+			[3]any{requeued[0].TriggerKind, requeued[0].BaselineId, requeued[0].ScheduledAt})
+		assert.Equal(t, now+recheckPollSeconds, getFpRun(t, id).ScheduledAt)
+
+		// The check does not end (the reference task is paused): the start
+		// looks again every hour until the time limit, then releases the
+		// confirm to the delay rule with the pending check.
+		for polls := 0; decodeAuditProgress(getFpRun(t, id)).Recheck.Outcome == ""; polls++ {
+			require.Less(t, polls, 10)
+			now = getFpRun(t, id).ScheduledAt
+			f.log.now.Store(now)
+			out, err = StartAuditRun(ctx, id, now)
+			require.NoError(t, err)
+			require.Equal(t, StartOutcome{Deferred: true}, out)
+		}
+		assert.True(t, now >= hold.At+recheckTimeoutSeconds && now < hold.At+recheckTimeoutSeconds+recheckPollSeconds,
+			"released at the first look past the limit: %d s after the hold", now-hold.At)
+		released := getFpRun(t, id)
+		resolved := *hold
+		resolved.Outcome, resolved.DriftRunID, resolved.Reason, resolved.ResolvedAt = RecheckOutcomeTimeout, requeued[0].Id, model.FpRunStatusPending, now
+		assert.Equal(t, &resolved, decodeAuditProgress(released).Recheck)
+		assert.Equal(t, model.FpRunStatusPending, released.Status)
+		assert.True(t, released.ScheduledAt >= now+5*60 && released.ScheduledAt <= now+55*60, "the delay rule: %d s", released.ScheduledAt-now)
+		assert.Equal(t, judge.StatePendingReview, modelStatusOf(t, "model-a").State)
+	})
+
+	t.Run("review re-check: a stale baseline at the confirm's start", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		f.log.now.Add(2 * secondsPerDay)
+		reviewReject(t, f, f.kbf[0], f.fc[0])
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		hold := decodeAuditProgress(&confirms[0]).Recheck
+		require.NotNil(t, hold)
+		drifts := pendingDrifts(t)
+		require.Len(t, drifts, 1)
+
+		// The check ends REJECT and marks the baseline stale, but its end
+		// does not reach the confirm (afterDrift is not run): the confirm's
+		// start cancels it baseline_stale, with the check.
+		staleAt := f.log.now.Add(600)
+		require.NoError(t, model.UpdateFpRun(drifts[0].Id, map[string]any{"status": model.FpRunStatusSucceeded, "result": judge.ResultReject,
+			"started_at": staleAt - 300, "finished_at": staleAt}))
+		marked, err := model.MarkFpBaselineStaleTx(model.DB, f.baseline.Id, model.FpBaselineStaleReasonDriftReject, staleAt)
+		require.NoError(t, err)
+		require.True(t, marked)
+		now := f.log.now.Add(60)
+		out, err := StartAuditRun(ctx, confirms[0].Id, now)
+		require.NoError(t, err)
+		assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditGateBaselineStale}, out)
+		stored := getFpRun(t, confirms[0].Id)
+		resolved := *hold
+		resolved.Outcome, resolved.DriftRunID, resolved.Reason, resolved.ResolvedAt = RecheckOutcomeStale, drifts[0].Id,
+			model.FpBaselineStaleReasonDriftReject, now
+		assert.Equal(t, [4]any{model.FpRunStatusCancelled, AuditGateBaselineStale, now, &resolved},
+			[4]any{stored.Status, stored.DecisionReason, stored.FinishedAt, decodeAuditProgress(stored).Recheck})
+		assert.Empty(t, pendingConfirms(t, "model-a"))
+	})
+
+	t.Run("review re-check: a review a confirm opened", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		f.log.now.Add(2 * secondsPerDay)
+		// A passive alarm's confirm, queued while no review is open, is not
+		// held; it ends REJECT and opens a review, whose retry is held for
+		// the re-check of the confirm's baseline.
+		id, created, err := EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerPassive})
+		require.NoError(t, err)
+		require.True(t, created)
+		assert.Nil(t, decodeAuditProgress(getFpRun(t, id)).Recheck)
+		assert.Empty(t, pendingDrifts(t))
+		opened := finishPendingFpRun(t, f, id, finishedRun{result: judge.ResultReject, p: 0.001, layers: 2, batches: []string{f.kbf[0], f.fc[0]}})
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]any{judge.StatePendingReview, opened.FinishedAt}, [2]any{st.State, st.ReviewSince})
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		assert.Equal(t, [2]any{model.FpTriggerConfirmRetry, opened.Id}, [2]any{confirms[0].TriggerKind, confirms[0].ConfirmOf})
+		assert.Equal(t, &ReviewRecheck{BaselineID: f.baseline.Id, RunID: opened.Id, Since: opened.StartedAt - 24*3600, At: opened.MonitoredAt},
+			decodeAuditProgress(&confirms[0]).Recheck)
+		drifts := pendingDrifts(t)
+		require.Len(t, drifts, 1)
+		assert.Equal(t, [2]any{model.FpTriggerReviewRecheck, opened.MonitoredAt}, [2]any{drifts[0].TriggerKind, drifts[0].ScheduledAt})
+	})
+
+	t.Run("review re-check: a confirm already running when the review opened", func(t *testing.T) {
+		f := newAuditStartFixture(t)
+		f.openLog(t)
+		f.log.now.Add(2 * secondsPerDay)
+		// A manual confirm is running when an e2e REJECT opens a review: the
+		// REJECT joins it and it cannot be held.
+		id, created, err := EnqueueConfirmAudit(ConfirmRequest{ModelKey: "model-a", Trigger: model.FpTriggerManual})
+		require.NoError(t, err)
+		require.True(t, created)
+		require.NoError(t, model.UpdateFpRun(id, map[string]any{"status": model.FpRunStatusRunning, "started_at": f.log.now.Load()}))
+		reject := reviewReject(t, f, f.kbf[0], f.fc[0])
+		assert.Nil(t, decodeAuditProgress(getFpRun(t, id)).Recheck)
+		assert.Empty(t, pendingDrifts(t))
+
+		// It ends REJECT on other batches: started before the review, it
+		// does not confirm it; the review stays open and its retry is held.
+		early := finishPendingFpRun(t, f, id, finishedRun{result: judge.ResultReject, p: 0.001, layers: 2, batches: []string{f.kbf[1], f.fc[1]}})
+		require.Less(t, early.StartedAt, reject.FinishedAt)
+		st := modelStatusOf(t, "model-a")
+		assert.Equal(t, [2]any{judge.StatePendingReview, reject.FinishedAt}, [2]any{st.State, st.ReviewSince})
+		confirms := pendingConfirms(t, "model-a")
+		require.Len(t, confirms, 1)
+		assert.Equal(t, [2]any{model.FpTriggerConfirmRetry, reject.Id}, [2]any{confirms[0].TriggerKind, confirms[0].ConfirmOf})
+		assert.Equal(t, &ReviewRecheck{BaselineID: f.baseline.Id, RunID: reject.Id, Since: reject.StartedAt - 24*3600, At: early.MonitoredAt},
+			decodeAuditProgress(&confirms[0]).Recheck)
+		drifts := pendingDrifts(t)
+		require.Len(t, drifts, 1)
+		assert.Equal(t, model.FpTriggerReviewRecheck, drifts[0].TriggerKind)
 	})
 
 	// zRuns inserts five PASS runs of another model, p 0.9, that finish
@@ -16601,8 +16834,8 @@ func TestDriftCheck(t *testing.T) {
 	// the channel answers as another model and its e2e audit REJECTs; its
 	// confirm waits for a drift check of the baseline (trigger
 	// review_recheck), which runs past the reference budget, as a confirm
-	// would, and is booked on the drift line and logged as a drift entry
-	// with its trigger. When the reference answers as the channel does (an
+	// would, with the overdraft notice of the reference pool, and is booked
+	// on the drift line and logged as a drift entry with its trigger. When the reference answers as the channel does (an
 	// official update moved it) the check REJECTs: the baseline goes stale,
 	// the confirm is cancelled and the review closes unconfirmed, with no
 	// incident and the baseline_stale notice. When the reference still
@@ -16651,6 +16884,16 @@ func TestDriftCheck(t *testing.T) {
 			assert.Equal(t, [2]int{1, 0}, [2]int{total.RunsStarted, total.Errors}, "never refused by the budget")
 			drift := dt.run(t, driftID)
 			assert.Equal(t, model.FpBudgetLineDrift, drift.BudgetLine)
+			// Root is told how far it took the reference pool past its cap.
+			day := BudgetDayName(drift.BudgetDay)
+			var over struct {
+				Pool, Day string
+				Tokens    int64
+			}
+			require.NoError(t, common.UnmarshalJsonStr(noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolReference+":"+day), &over))
+			assert.Equal(t, [2]string{model.FpBudgetPoolReference, day}, [2]string{over.Pool, over.Day})
+			assert.GreaterOrEqual(t, over.Tokens, drift.RefReservedTokens-1, "at least its reservation past the cap of 1")
+			assert.Empty(t, noticeDetail(t, NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day))
 			setFingerprintOptions(t, map[string]string{"daily_reference_token_budget": "500000"})
 			days, err := model.ListFpBudgetDays(drift.BudgetDay, drift.BudgetDay)
 			require.NoError(t, err)
