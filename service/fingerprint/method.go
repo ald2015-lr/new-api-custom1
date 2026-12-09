@@ -644,12 +644,8 @@ func (a AuditSuite) Validate() error {
 		return err
 	}
 	for _, key := range slices.Sorted(maps.Keys(a.Evaluation)) {
-		scenario, _, err := ParseEvalKey(key)
-		if err != nil {
+		if _, _, err := parseEvalKeyBase(key); err != nil {
 			return err
-		}
-		if base, _, _ := strings.Cut(scenario, "-"); !slices.Contains(EvalScenarioBaseNames, base) {
-			return common.NewMessage("Evaluation scenario {{scenario}} is not valid", map[string]any{"scenario": key})
 		}
 		if _, err := ParseEvalCriterion(a.Evaluation[key]); err != nil {
 			return err

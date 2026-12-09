@@ -1000,5 +1000,6 @@
   "fingerprint LINEUP pool run %d model %s: succeeded with %d draft batches awaiting review (%.4f USD)": "指纹 LINEUP 会话池运行 %d 模型 %s：已成功，%d 个草稿批次等待人工抽检（%.4f 美元）",
   "fingerprint LINEUP batch %s approved by user %d": "指纹 LINEUP 批次 %s 已由用户 %d 抽检批准",
   "fingerprint LINEUP batch %s discarded by user %d after dropping %d sessions; rebuilt as %q": "指纹 LINEUP 批次 %s 已由用户 %d 剔除 %d 个会话后丢弃；重建为 %q",
-  "fingerprint baseline %d derived from baseline %d (%s): %d FC questions in %d draft batches, honest false-positive rate %.4f": "指纹基准 %d 由基准 %d 派生（%s）：%d 道 FC 题目装入 %d 个草稿批次，诚实误报率 %.4f"
+  "fingerprint baseline %d derived from baseline %d (%s): %d FC questions in %d draft batches, honest false-positive rate %.4f": "指纹基准 %d 由基准 %d 派生（%s）：%d 道 FC 题目装入 %d 个草稿批次，诚实误报率 %.4f",
+  "fingerprint evaluation bundle %s imported: %d bytes, %d runs, %d eval entries": "指纹评测证据包 %s 已导入：%d 字节，%d 次运行，%d 条 eval 条目"
 }

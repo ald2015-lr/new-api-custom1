@@ -1093,16 +1093,8 @@ func (a *auditStart) l1Strings() []string {
 // evalKeyRegistered reports whether the evaluation run's scenario
 // (trigger_ref eval:<scenario>) has a key in the method's audit.evaluation.
 func (a *auditStart) evalKeyRegistered() bool {
-	scenario, ok := strings.CutPrefix(a.run.TriggerRef, "eval:")
-	if !ok || scenario == "" {
-		return false
-	}
-	for key := range a.def.Suite.Audit.Evaluation {
-		if keyScenario, _, err := ParseEvalKey(key); err == nil && keyScenario == scenario {
-			return true
-		}
-	}
-	return false
+	scenario, ok := strings.CutPrefix(a.run.TriggerRef, evalTriggerRefPrefix)
+	return ok && evalKeysCover(a.def.Suite.Audit.Evaluation, scenario)
 }
 
 // logGate is gate 0 (dr §6.2 step 4): the log can back the audit with the
