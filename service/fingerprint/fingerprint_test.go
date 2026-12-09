@@ -14499,6 +14499,25 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Len(t, runsOf(d, next, next+3*86400), 1)
 		disable(d)
 
+		// A window lost to a gate with a notice of its own (here bank_low)
+		// gets no audit_window_missed.
+		start = day0 + 100*86400
+		g := newTarget("model-g", 0, 0)
+		w = auditWindowOf(key, g.Id, 3, start, windowLabelAudit)
+		w = auditWindowOf(key, g.Id, 3, w.End(), windowLabelAudit)
+		require.NoError(t, model.DB.Model(g).UpdateColumns(map[string]any{"created_at": w.Start - 3600, "updated_at": w.Start - 3600}).Error)
+		for day := w.Start; day < w.End(); day += 86400 {
+			plan(day, day+60)
+			for _, run := range runsOf(g, day, day+86400) {
+				require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusCancelled, "decision_reason": AuditGateBankLow}))
+			}
+		}
+		require.NotEmpty(t, runsOf(g, w.Start, w.End()))
+		sent := missed.Load()
+		assert.Zero(t, plan(w.End(), w.End()+60).Missed)
+		assert.Equal(t, sent, missed.Load(), "no notice")
+		disable(g)
+
 		// Two planners of one window, such as today's and tomorrow's at
 		// 23:00: the second inserts nothing.
 		e := newTarget("model-e", 0, 0)
