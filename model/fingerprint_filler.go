@@ -63,7 +63,9 @@ const fpFillerDigestChunk = 500
 
 // FpFillerCorpus is one filler corpus. NextIndex is the first item not yet
 // reserved: items are taken in idx order, each at most once. Languages is
-// the JSON of the plan's language shares.
+// the JSON of the plan's language shares, stored as text: up to 16 shares
+// of any precision pass the plan's checks, and their JSON can be longer
+// than a varchar(255), which MySQL and PostgreSQL refuse to store.
 type FpFillerCorpus struct {
 	Id          int64  `json:"id" gorm:"primaryKey;autoIncrement"`
 	CorpusId    string `json:"corpus_id" gorm:"type:varchar(32);not null;default:'';uniqueIndex:idx_fp_filler_corpora_corpus_id"`
@@ -72,7 +74,7 @@ type FpFillerCorpus struct {
 	ReferenceId int64  `json:"reference_id" gorm:"type:bigint;not null;default:0"`
 	ItemCount   int    `json:"item_count" gorm:"not null;default:0"`
 	NextIndex   int    `json:"next_index" gorm:"not null;default:0"`
-	Languages   string `json:"languages" gorm:"type:varchar(255);not null;default:''"`
+	Languages   string `json:"languages" gorm:"type:text"`
 	CreatedAt   int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
 	ReviewedAt  int64  `json:"reviewed_at" gorm:"type:bigint;not null;default:0"`
 	ActivatedAt int64  `json:"activated_at" gorm:"type:bigint;not null;default:0"`

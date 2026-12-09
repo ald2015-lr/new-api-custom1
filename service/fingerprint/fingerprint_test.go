@@ -5754,8 +5754,9 @@ func (s *fillerPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeRespons
 // server log; root's spot check (browser only, never cached) and its
 // approval, which wipes the topic list; the retirement, whose items stay
 // until no unfinished run holds one unsent; a discarded draft wiped by the
-// maintenance; and a generation stopped by its budget, which keeps what it
-// stored.
+// maintenance; a generation stopped by its budget, which keeps what it
+// stored; and the language shares of a twelve-language plan, which the
+// corpus row keeps on every database.
 func TestFillerPool(t *testing.T) {
 	f := newRegistrationFixture(t)
 	src := &fillerPoolSource{}
@@ -5958,6 +5959,23 @@ func TestFillerPool(t *testing.T) {
 	assert.Equal(t, progress.FillerResult.Items, draft.ItemCount)
 	assert.True(t, draft.ItemCount > 0 && draft.ItemCount < result.Items, "fewer items than a full generation")
 	assert.Positive(t, progress.FillerResult.ByLanguage["zh"], "Chinese items by the language shares")
+
+	// Twelve equal shares pass the plan's checks, and the corpus row keeps
+	// their JSON, longer than 255 bytes, on every database.
+	twelve := map[string]float64{}
+	for _, lang := range []string{"de", "en", "es", "fr", "it", "ja", "ko", "pt", "ru", "vi", "zh", "zh-TW"} {
+		twelve[lang] = 1.0 / 12
+	}
+	plan, err = PlanFillerPool(target, FillerPoolOptions{Items: 500, Languages: twelve, MaxUSD: 5}, &f.settings)
+	require.NoError(t, err)
+	shares, err := common.Marshal(plan.Options.Languages)
+	require.NoError(t, err)
+	require.Greater(t, len(shares), 255)
+	require.NoError(t, model.CreateFpFillerCorpusTx(model.DB, &model.FpFillerCorpus{CorpusId: "filler-00000000000e", Status: model.FpFillerStatusDraft,
+		Languages: string(shares), CreatedAt: logTestNow}))
+	views, err = ListFillerCorpora()
+	require.NoError(t, err)
+	assert.Equal(t, twelve, views[len(views)-1].Languages)
 }
 
 // TestLineupPool checks the LINEUP session pool (dr §14, §21 item 14): the
