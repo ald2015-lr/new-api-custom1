@@ -5751,10 +5751,12 @@ func (s *fillerPoolSource) Do(_ context.Context, req ProbeRequest) (ProbeRespons
 // cut reply and drops a contact, a short text, a probe phrase and a
 // duplicate, seals each item in its own row at a shuffled idx, and keeps
 // every text out of the corpus row, the run's progress and error and the
-// server log; root's spot check (browser only, never cached) and its
-// approval, which wipes the topic list; the retirement, whose items stay
-// until no unfinished run holds one unsent; a discarded draft wiped by the
-// maintenance; a generation stopped by its budget, which keeps what it
+// server log, and wipes its sealed working state (the topic list) when it
+// succeeds; root's spot check (browser only, never cached), refused while
+// the generation run is pending or running, and its approval; the
+// retirement, whose items stay until no unfinished run holds one unsent;
+// the maintenance wiping a working state written back after the review;
+// a discarded draft wiped by the maintenance; a generation stopped by its budget, which keeps what it
 // stored; and the language shares of a twelve-language plan, which the
 // corpus row keeps on every database.
 func TestFillerPool(t *testing.T) {
@@ -5878,12 +5880,34 @@ func TestFillerPool(t *testing.T) {
 		assert.NotContains(t, text, "花园")
 		assert.NotContains(t, text, "Garden topic")
 	}
-	assert.NotContains(t, string(run.LayerResults), "Garden topic", "the topic list is sealed")
+	assert.Empty(t, run.LayerResults, "the success wipes the sealed working state, topic list included")
 	// The generator saw only the meta-prompts, the specifications and its
 	// own topics.
 	for _, prompt := range src.prompts {
 		assert.True(t, strings.HasPrefix(prompt, "I am preparing a varied set of realistic requests"), prompt[:40])
 	}
+
+	// While its run is pending or running (a node that stopped after the
+	// seal) the draft awaits no review: the run would write its working
+	// state back after the review wiped it.
+	notReviewable := "Filler corpus {{id}} is not a draft awaiting review"
+	for _, status := range []string{model.FpRunStatusRunning, model.FpRunStatusPending} {
+		require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": status}))
+		_, err = GetFillerReview(corpus.CorpusId)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, notReviewable, key, status)
+		for _, approve := range []bool{true, false} {
+			key, _ = fpMessageKey(t, ReviewFillerCorpus(corpus.CorpusId, approve, 1))
+			assert.Equal(t, notReviewable, key, "%s, approve %v", status, approve)
+		}
+		pending, err := fillerReviewsPending()
+		require.NoError(t, err)
+		assert.Zero(t, pending, status)
+	}
+	require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusSucceeded}))
+	pending, err := fillerReviewsPending()
+	require.NoError(t, err)
+	assert.Equal(t, 1, pending)
 
 	// The spot check and the approval.
 	review, err := GetFillerReview(corpus.CorpusId)
@@ -5901,7 +5925,7 @@ func TestFillerPool(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, run.LayerResults, "the approval wipes the topic list")
 	key4, _ := fpMessageKey(t, ReviewFillerCorpus(corpus.CorpusId, false, 1))
-	assert.Equal(t, "Filler corpus {{id}} is not a draft awaiting review", key4)
+	assert.Equal(t, notReviewable, key4)
 	views, err := ListFillerCorpora()
 	require.NoError(t, err)
 	require.Len(t, views, 1)
@@ -5929,6 +5953,21 @@ func TestFillerPool(t *testing.T) {
 	stored, err = model.CountFpFillerItems(corpus.CorpusId)
 	require.NoError(t, err)
 	assert.Zero(t, stored, "wiped once the last run holding one ended")
+	// A sealed working state written back by the generation run after the
+	// corpus left review (the run was still running then) is wiped by the
+	// maintenance once the run no longer runs.
+	recipe, err := Seal([]byte(`{"filler":{"topics":{"en":[{"topic":"Garden topic 1"}]}}}`))
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusRunning, "layer_results": recipe}))
+	fillerMaintenanceNotices(m)
+	run, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, recipe, string(run.LayerResults), "a running run keeps its state")
+	require.NoError(t, model.UpdateFpRun(run.Id, map[string]any{"status": model.FpRunStatusSucceeded}))
+	fillerMaintenanceNotices(m)
+	run, err = model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Empty(t, run.LayerResults, "wiped once the run ended")
 
 	// A discarded draft is wiped by the maintenance.
 	fillerTestCorpus(t, "filler-00000000000d", 3)

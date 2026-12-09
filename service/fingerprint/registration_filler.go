@@ -804,8 +804,9 @@ func (r *registrationRun) stepFillerSeal() error {
 	}})
 }
 
-// finishFiller marks the run succeeded with its corpus and counts and asks
-// root for the spot check.
+// finishFiller marks the run succeeded with its corpus and counts, wipes
+// its sealed working state (the topic list is no longer needed once the
+// corpus is sealed) and asks root for the spot check.
 func (r *registrationRun) finishFiller() error {
 	f := r.state.Filler
 	r.progress.Current = ""
@@ -821,6 +822,7 @@ func (r *registrationRun) finishFiller() error {
 		"finished_at":   r.now(),
 		"error":         "",
 		"progress":      string(progressText),
+		"layer_results": "",
 		"cost_estimate": usd,
 		"tokens_used":   tokens,
 	}); err != nil {
@@ -847,12 +849,46 @@ func fillerReviewsPending() (int, error) {
 		return 0, err
 	}
 	n := 0
-	for _, c := range corpora {
-		if c.Status == model.FpFillerStatusDraft && c.ItemCount > 0 {
+	for i := range corpora {
+		awaits, err := fillerAwaitsReview(&corpora[i])
+		if err != nil {
+			return 0, err
+		}
+		if awaits {
 			n++
 		}
 	}
 	return n, nil
+}
+
+// fillerAwaitsReview reports whether corpus c is a draft whose generation
+// finished: its items sealed (item_count set) by a run that succeeded, or
+// whose run is gone. A run that is pending or still running (its node may
+// have stopped after the seal) would write its sealed working state back
+// after a review wiped it, so its draft waits until the run is resumed to
+// its end.
+func fillerAwaitsReview(c *model.FpFillerCorpus) (bool, error) {
+	if c.Status != model.FpFillerStatusDraft || c.ItemCount <= 0 {
+		return false, nil
+	}
+	status, err := fillerGenerationStatus(c)
+	return err == nil && (status == "" || status == model.FpRunStatusSucceeded), err
+}
+
+// fillerGenerationStatus is the status of the run that generated corpus c,
+// "" when there is none.
+func fillerGenerationStatus(c *model.FpFillerCorpus) (string, error) {
+	if c.RunId <= 0 {
+		return "", nil
+	}
+	run, err := model.GetFpRun(c.RunId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return run.Status, nil
 }
 
 // FillerCorpusView is a corpus as GET fillers lists it: no item text.
@@ -905,7 +941,7 @@ type FillerReview struct {
 }
 
 // reviewableFillerCorpus is the corpus corpusID when it is a draft whose
-// generation finished, else the refusal.
+// generation finished (fillerAwaitsReview), else the refusal.
 func reviewableFillerCorpus(corpusID string) (*model.FpFillerCorpus, error) {
 	c, err := model.GetFpFillerCorpus(corpusID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -914,7 +950,11 @@ func reviewableFillerCorpus(corpusID string) (*model.FpFillerCorpus, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.Status != model.FpFillerStatusDraft || c.ItemCount <= 0 {
+	awaits, err := fillerAwaitsReview(c)
+	if err != nil {
+		return nil, err
+	}
+	if !awaits {
 		return nil, common.NewMessage(errFillerNotReviewable, map[string]any{"id": corpusID})
 	}
 	return c, nil

@@ -355,16 +355,16 @@ func fillerItemsLeft(pinned string) (int, error) {
 
 // fillerMaintenanceNotices is the filler step of the maintenance notices:
 // it retires the used-up corpora, wipes the items of retired and discarded
-// corpora once no unfinished run holds an unsent filler of theirs (and the
-// sealed working state of their generation run), and sends
-// filler_review_pending and filler_corpus_low.
+// corpora once no unfinished run holds an unsent filler of theirs and the
+// sealed working state of their generation run once it no longer runs
+// (wipeFillerRecipeTx), and sends filler_review_pending and
+// filler_corpus_low.
 func fillerMaintenanceNotices(m *maintenance) {
 	corpora, err := model.ListFpFillerCorpora()
 	if err != nil {
 		m.fail(err)
 		return
 	}
-	reviews := 0
 	for _, c := range corpora {
 		if m.ctx.Err() != nil {
 			return
@@ -375,14 +375,13 @@ func fillerMaintenanceNotices(m *maintenance) {
 				_, err := retireFillerCorpus(c.CorpusId, []string{model.FpFillerStatusActive}, m.now)
 				m.fail(err)
 			}
-		case model.FpFillerStatusDraft:
-			if c.ItemCount > 0 {
-				reviews++
-			}
 		case model.FpFillerStatusRetired, model.FpFillerStatusDiscarded:
 			m.fail(wipeFillerCorpus(c.CorpusId))
+			m.fail(wipeFillerRecipeTx(model.DB, c.CorpusId))
 		}
 	}
+	reviews, err := fillerReviewsPending()
+	m.fail(err)
 	if reviews > 0 {
 		m.notify(NoticeFillerReviewPending, "fillers_review", map[string]any{"Count": reviews})
 	}
@@ -469,7 +468,9 @@ func retireFillerCorpus(corpusID string, from []string, now int64) (bool, error)
 }
 
 // wipeFillerRecipeTx empties the sealed working state (the topic list) of
-// the run that generated corpus corpusID.
+// the run that generated corpus corpusID, unless that run is running: it
+// would write the state back at its next step. The maintenance repeats the
+// wipe for retired and discarded corpora until it holds.
 func wipeFillerRecipeTx(tx *gorm.DB, corpusID string) error {
 	var c model.FpFillerCorpus
 	if err := tx.Where("corpus_id = ?", corpusID).First(&c).Error; err != nil {
@@ -478,8 +479,8 @@ func wipeFillerRecipeTx(tx *gorm.DB, corpusID string) error {
 	if c.RunId <= 0 {
 		return nil
 	}
-	return tx.Model(&model.FpRun{}).Where("id = ? AND kind = ? AND status <> ?", c.RunId, model.FpRunKindFillerPool, model.FpRunStatusRunning).
-		Update("layer_results", "").Error
+	return tx.Model(&model.FpRun{}).Where("id = ? AND kind = ? AND status <> ? AND layer_results <> ?", c.RunId, model.FpRunKindFillerPool,
+		model.FpRunStatusRunning, "").Update("layer_results", "").Error
 }
 
 // wipeFillerCorpus deletes the items of a retired or discarded corpus once
