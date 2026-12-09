@@ -213,6 +213,8 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s", 3, 1, "Not enough Anlas", 62, "1536x1536 → 1024x1024, steps 40 → 28"))
 	assert.Equal(t, "NovelAI 响应在发送 9459 字节后中断，按 1 张图片计费: context canceled",
 		common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", 9459, 1, "context canceled"))
+	assert.Equal(t, "指纹基准登记运行 7：发往参考源 3 的请求发生 panic：string\n(stack)",
+		common.LogText("fingerprint registration run %d: a request to reference %d panicked: %T\n%s", 7, 3, "a panic value", "(stack)"))
 	common.SetLogLanguage("en")
 	assert.Equal(t, "channel #7 has 2 unfinished tasks", common.LogText(line, 7, 2))
 }

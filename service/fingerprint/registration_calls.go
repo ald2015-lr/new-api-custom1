@@ -698,11 +698,13 @@ func (r *registrationRun) runCalls(calls []probeCall) ([]callOutcome, error) {
 // callGuarded is call for a worker goroutine of runCalls: a panic while
 // sending or parsing (an executor or decoder bug, or an unexpected upstream
 // body) becomes the call's error, which stops the run, instead of
-// terminating the process, since no recover covers those goroutines.
+// terminating the process, since no recover covers those goroutines. Only
+// the panic value's type is logged, with the stack: the value can carry
+// probe or answer text.
 func (r *registrationRun) callGuarded(ctx context.Context, c probeCall) (out callOutcome, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			common.SysError(common.LogText("fingerprint registration run %d: a request to reference %d panicked: %v\n%s",
+			common.SysError(common.LogText("fingerprint registration run %d: a request to reference %d panicked: %T\n%s",
 				r.run.Id, c.src.ref.Id, p, string(debug.Stack())))
 			err = common.NewMessage("The registration stopped because of an internal error")
 		}

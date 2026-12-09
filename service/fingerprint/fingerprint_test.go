@@ -4773,10 +4773,11 @@ func TestRegistrationEndToEnd(t *testing.T) {
 // refused at activation. Registered again under a method version whose
 // honest simulated audits all end INCONCLUSIVE, the registration succeeds
 // with its baseline left partial and the previous baseline active: the
-// run's error, the report's notes and the baseline_not_accepted notice name
-// the failed criterion with its numbers, and the baseline's entry shows it
-// not activatable. A method version without the gate activates a baseline
-// of 20 honest simulated audits as before.
+// run's error (English text, and in its progress the console message the
+// console translates), the report's notes and the baseline_not_accepted
+// notice name the failed criterion with its numbers, and the baseline's
+// entry shows it not activatable. A method version without the gate
+// activates a baseline of 20 honest simulated audits as before.
 func TestRegistrationCalibrationGate(t *testing.T) {
 	f := newRegistrationFixture(t)
 	deps := *configuredDeps.Load()
@@ -4816,9 +4817,21 @@ func TestRegistrationCalibrationGate(t *testing.T) {
 		return b.Id
 	}
 
+	// errorMessage is the run's error as the console reads it: the
+	// error_message of the run's progress.
+	errorMessage := func(run *model.FpRun) string {
+		t.Helper()
+		var progress struct {
+			ErrorMessage common.RawMessage `json:"error_message"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(run.Progress, &progress))
+		return string(progress.ErrorMessage)
+	}
+
 	run, good, report := register()
 	assert.Equal(t, model.FpBaselineStatusActive, good.Status)
 	assert.Empty(t, run.Error)
+	assert.Empty(t, errorMessage(run))
 	gate := report.Acceptance.Gate
 	require.NotNil(t, gate)
 	assert.Equal(t, [3]any{true, true, []string{}}, [3]any{gate.Accepted, gate.InconclusiveOK, gate.Failed})
@@ -4852,6 +4865,8 @@ func TestRegistrationCalibrationGate(t *testing.T) {
 	assert.Equal(t, []string{failed}, report.Acceptance.Gate.Failed)
 	assert.Contains(t, report.Notes, "not_activated_calibration_acceptance: "+failed)
 	assert.Equal(t, fmt.Sprintf("Baseline %d was not activated: its calibration failed the acceptance (%s)", refused.Id, failed), run.Error)
+	assert.JSONEq(t, testJSON(t, common.NewMessage("Baseline {{id}} was not activated: its calibration failed the acceptance ({{criteria}})",
+		map[string]any{"id": refused.Id, "criteria": failed})), errorMessage(run), "the console translates the message key with its params")
 	assert.JSONEq(t, fmt.Sprintf(`{"Id":%d,"Model":"model-a","Source":"official","Failed":%q}`, refused.Id, failed),
 		noticeDetail(t, NoticeBaselineNotAccepted, baselineSubject(refused.Id)))
 	calibration := entry(refused)
@@ -4948,6 +4963,9 @@ func TestRegistrationRefusals(t *testing.T) {
 	assert.Equal(t, model.FpRunStatusFailed, got.Status)
 	assert.LessOrEqual(t, got.CostEstimate, 0.05)
 
+	// A request that panics in a worker stops the run; the server log names
+	// only the panic value's type, since the value can carry probe text.
+	logs := captureServerLog(t)
 	f.sources["model-a"].panicOn = "I am collecting short"
 	fcOnly := f.options
 	fcOnly.Layers = []string{LayerFC}
@@ -4958,6 +4976,8 @@ func TestRegistrationRefusals(t *testing.T) {
 	got, err = model.GetFpRun(panicked.Id)
 	require.NoError(t, err)
 	assert.Equal(t, model.FpRunStatusFailed, got.Status)
+	assert.Contains(t, logs.String(), fmt.Sprintf("fingerprint registration run %d: a request to reference %d panicked: string\n", panicked.Id, f.target.Id))
+	assert.NotContains(t, logs.String(), "fake upstream parser failure")
 
 	// A request the executor refuses itself, here a model name holding the
 	// key (redacted on the way out), stops the run at once: no retry.
@@ -5025,7 +5045,10 @@ func (s *framingRouteSource) CountInputTokens(ctx context.Context, req ProbeRequ
 // refused for another vendor, its own plan step, its calls written as rows
 // of the registration run and charged in the registration's budget, a step
 // cut short measured again from the start, the framing stored by the
-// finalize step, and no framing call without the layer.
+// finalize step, and no framing call without the layer. A panic during the
+// step fails the run with the internal-error message and logs only the
+// panic value's type; the call it cut short is charged once, at its worst
+// case, when the resumed run closes it.
 func TestRegistrationFramingLayer(t *testing.T) {
 	f := newRegistrationFixture(t)
 	// The target counts with an OpenAI encoding, and its L1 counts carry
@@ -5162,6 +5185,58 @@ func TestRegistrationFramingLayer(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, framings, 1)
 	assert.Equal(t, stored.Id, framings[0].Id)
+
+	// Framing alone, and the first framing call panics on the run's own
+	// goroutine: the run fails with the internal-error message, and the
+	// server log names only the panic value's type. The cut call stays
+	// sent; the resumed run closes it as failed at its worst case, which
+	// the failed run's spending already held, so the run's spending is what
+	// its rows record.
+	logs := captureServerLog(t)
+	opts.Layers = []string{LayerFraming}
+	_, cut := f.startRun(t, opts)
+	target.panicOn = framingText
+	require.ErrorAs(t, RunRegistration(context.Background(), cut.Id, nil), &message)
+	assert.Equal(t, "The registration stopped because of an internal error", message.Key)
+	assert.Contains(t, logs.String(), fmt.Sprintf("fingerprint registration run %d panicked: string\n", cut.Id))
+	assert.NotContains(t, logs.String(), "fake upstream parser failure")
+	failed, err := model.GetFpRun(cut.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusFailed, failed.Status)
+	rows, err = model.ListFpRunRequests(cut.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 2*len(probes))
+	assert.Equal(t, model.FpRunRequestStatusSent, rows[0].Status)
+	assert.Positive(t, failed.CostEstimate, "the failed run holds the cut call's worst case")
+
+	target.panicOn = ""
+	require.NoError(t, RunRegistration(context.Background(), cut.Id, nil))
+	done, err = model.GetFpRun(cut.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
+	rows, err = model.ListFpRunRequests(cut.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 4*len(probes))
+	lost := rows[0]
+	assert.Equal(t, [3]any{model.FpRunRequestStatusFailed, string(failureInterrupted), true}, [3]any{lost.Status, lost.FailureClass, lost.Estimated})
+	assert.InDelta(t, failed.CostEstimate, lost.CostUsd, 1e-12, "the cut call's row records its worst case")
+	var rowsCost float64
+	for i, row := range rows {
+		want := model.FpRunRequestStatusAnswered
+		switch {
+		case i == 0:
+			want = model.FpRunRequestStatusFailed
+		case i < 2*len(probes):
+			want = model.FpRunRequestStatusSkipped
+		}
+		assert.Equal(t, want, row.Status, row.Seq)
+		rowsCost += row.CostUsd
+	}
+	assert.InDelta(t, rowsCost, done.CostEstimate, 1e-12, "the cut call is charged once")
+	stored, err = model.GetActiveFpTokenFraming(f.target.Id)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, cut.Id, stored.RunId)
 }
 
 // scriptedSource answers request n (from 0) with HTTP status(n, effort),

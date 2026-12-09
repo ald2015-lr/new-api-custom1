@@ -188,6 +188,11 @@ type RegistrationProgress struct {
 	// Lineup holds the resolved options of a LINEUP pool generation (run
 	// kind lineup_pool); Options then carries its budget only.
 	Lineup *LineupPoolOptions `json:"lineup,omitempty"`
+	// ErrorMessage is the run's error as a console message (key and
+	// params), which the console translates; fp_runs.error keeps its
+	// English text. It is set on a run that succeeded with its baseline
+	// left partial by the calibration acceptance gate.
+	ErrorMessage *common.Message `json:"error_message,omitempty"`
 }
 
 // RegistrationStep is one completed step of a run.
@@ -503,7 +508,9 @@ func RunRegistration(ctx context.Context, runID int64, progress func(done, total
 	r := &registrationRun{ctx: ctx, deps: CurrentDeps(), run: run, report: progress}
 	defer func() {
 		if p := recover(); p != nil {
-			common.SysError(common.LogText("fingerprint registration run %d panicked: %v\n%s", runID, p, string(debug.Stack())))
+			// Only the panic value's type is logged, with the stack: the
+			// value can carry probe or answer text.
+			common.SysError(common.LogText("fingerprint registration run %d panicked: %T\n%s", runID, p, string(debug.Stack())))
 			err = r.fail(common.NewMessage("The registration stopped because of an internal error"))
 		}
 	}()
@@ -877,12 +884,12 @@ func (r *registrationRun) fail(err error) error {
 func (r *registrationRun) activate() error {
 	status := model.FpBaselineStatusActive
 	var err error
-	runError := ""
+	var runError *common.Message
 	switch {
 	case r.plan.Activates && r.state.Refusal != "":
 		// The calibration acceptance gate refused it: the run succeeds, its
 		// error says why the baseline stays partial, and root is told.
-		runError = common.NewMessage(errBaselineNotAccepted, map[string]any{"id": r.run.BaselineId, "criteria": r.state.Refusal}).Error()
+		runError = common.NewMessage(errBaselineNotAccepted, map[string]any{"id": r.run.BaselineId, "criteria": r.state.Refusal})
 		common.SysLog(common.LogText("fingerprint registration run %d: baseline %d stays partial: its calibration failed the acceptance (%s)",
 			r.run.Id, r.run.BaselineId, r.state.Refusal))
 	case r.plan.Activates && !r.state.Activatable:
@@ -914,7 +921,15 @@ func (r *registrationRun) activate() error {
 		return err
 	}
 	r.progress.Current = ""
-	progressText, err := common.Marshal(r.progress)
+	// The message is set on a copy: when this update fails, fail stores
+	// r.progress next to its own error, without the message.
+	progress := r.progress
+	progress.ErrorMessage = runError
+	errorText := ""
+	if runError != nil {
+		errorText = runError.Error()
+	}
+	progressText, err := common.Marshal(progress)
 	if err != nil {
 		return err
 	}
@@ -922,7 +937,7 @@ func (r *registrationRun) activate() error {
 	err = model.UpdateFpRun(r.run.Id, map[string]any{
 		"status":        model.FpRunStatusSucceeded,
 		"finished_at":   r.now(),
-		"error":         runError,
+		"error":         errorText,
 		"batch_ids":     model.LongText(batchIDs),
 		"progress":      string(progressText),
 		"cost_estimate": usd,
@@ -939,7 +954,7 @@ func (r *registrationRun) activate() error {
 	r.reportMu.Unlock()
 	common.SysLog(common.LogText("fingerprint registration run %d succeeded: baseline %d %s, %d batches, %.4f USD",
 		r.run.Id, r.run.BaselineId, status, len(r.state.BatchIDs), usd))
-	if runError != "" {
+	if runError != nil {
 		notifyBaselineNotAccepted(r.run.BaselineId, r.state.Refusal)
 	}
 	return nil
