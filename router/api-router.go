@@ -367,6 +367,77 @@ func SetApiRouter(router *gin.Engine) {
 			fingerprintAdminRoute.GET("/methods", controller.ListFingerprintMethods)
 			fingerprintAdminRoute.POST("/methods/activate", controller.ActivateFingerprintMethod)
 			fingerprintAdminRoute.GET("/evals", controller.ListFingerprintEvals)
+
+			// Transparency log administration (controller/fingerprint_log.go).
+			fingerprintAdminRoute.GET("/log/status", controller.GetFingerprintLogStatus)
+			fingerprintAdminRoute.POST("/log/init", controller.InitFingerprintLog)
+			fingerprintAdminRoute.POST("/log/checkpoint", controller.QueueFingerprintLogCheckpoint)
+			fingerprintAdminRoute.POST("/log/anchor", controller.QueueFingerprintLogAnchor)
+			fingerprintAdminRoute.POST("/log/keys", controller.ChangeFingerprintLogKeys)
+			fingerprintAdminRoute.POST("/log/annotations", controller.AddFingerprintLogAnnotation)
+			fingerprintAdminRoute.POST("/batches/lifecycle", controller.QueueFingerprintBatchLifecycle)
+			fingerprintAdminRoute.POST("/batches/:batch_id/discard", controller.DiscardFingerprintBatch)
+			fingerprintAdminRoute.GET("/evals/bundle", controller.GetFingerprintEvalBundle)
+			fingerprintAdminRoute.POST("/evals/import", controller.ImportFingerprintEvalBundle)
+
+			// Passive statistics and token framing.
+			fingerprintAdminRoute.GET("/passive/summary", controller.GetFingerprintPassiveSummary)
+			fingerprintAdminRoute.GET("/passive/alarms", controller.ListFingerprintPassiveAlarms)
+			fingerprintAdminRoute.GET("/passive/runtime", controller.GetFingerprintPassiveRuntime)
+			fingerprintAdminRoute.GET("/references/:id/framing", controller.GetFingerprintFraming)
+			fingerprintAdminRoute.POST("/references/:id/framing/plan", controller.PlanFingerprintFraming)
+			fingerprintAdminRoute.POST("/references/:id/framing", controller.StartFingerprintFraming)
+
+			// End-to-end audits and audit accounts.
+			fingerprintAdminRoute.GET("/e2e", controller.GetFingerprintE2EStatus)
+			fingerprintAdminRoute.GET("/audit-accounts", controller.ListFingerprintAuditAccounts)
+			fingerprintAdminRoute.POST("/audit-accounts", controller.CreateFingerprintAuditAccount)
+			fingerprintAdminRoute.POST("/audit-accounts/:id/rotate", controller.RotateFingerprintAuditAccount)
+			fingerprintAdminRoute.POST("/audit-accounts/:id/retire", controller.RetireFingerprintAuditAccount)
+			fingerprintAdminRoute.POST("/audit-accounts/:id/check", controller.CheckFingerprintAuditAccount)
+
+			// Audit runner.
+			fingerprintAdminRoute.GET("/audit-targets", controller.ListFingerprintAuditTargets)
+			fingerprintAdminRoute.POST("/audit-targets", controller.CreateFingerprintAuditTarget)
+			fingerprintAdminRoute.PUT("/audit-targets/:id", controller.UpdateFingerprintAuditTarget)
+			fingerprintAdminRoute.DELETE("/audit-targets/:id", controller.DeleteFingerprintAuditTarget)
+			fingerprintAdminRoute.POST("/audit-targets/:id/audit", controller.StartFingerprintAudit)
+			fingerprintAdminRoute.POST("/audit-targets/:id/confirm", controller.StartFingerprintConfirm)
+			fingerprintAdminRoute.POST("/audit-targets/:id/channel-diagnosis", controller.StartFingerprintChannelDiagnosis)
+			fingerprintAdminRoute.GET("/audit-targets/:id/channels", controller.ListFingerprintChannelDiagnosis)
+			fingerprintAdminRoute.POST("/runs/:id/cancel", controller.CancelFingerprintRun)
+			fingerprintAdminRoute.GET("/runs/:id/requests", controller.ListFingerprintRunRequests)
+			fingerprintAdminRoute.GET("/model-status", controller.ListFingerprintModelStatus)
+			fingerprintAdminRoute.GET("/incidents", controller.ListFingerprintIncidents)
+			fingerprintAdminRoute.GET("/incidents/:id", controller.GetFingerprintIncident)
+			fingerprintAdminRoute.POST("/incidents/:id/actions", controller.AddFingerprintIncidentAction)
+			fingerprintAdminRoute.POST("/incidents/:id/resolve", controller.ResolveFingerprintIncident)
+			fingerprintAdminRoute.GET("/budget", controller.GetFingerprintBudget)
+			fingerprintAdminRoute.POST("/baselines/:id/drift", controller.StartFingerprintDriftCheck)
+			fingerprintAdminRoute.POST("/baselines/:id/derive-fc-empty-invalid", controller.DeriveFingerprintBaselineFC)
+			fingerprintAdminRoute.POST("/references/:id/lineup-pool/plan", controller.PlanFingerprintLineupPool)
+			fingerprintAdminRoute.POST("/references/:id/lineup-pool", controller.StartFingerprintLineupPool)
+			fingerprintAdminRoute.GET("/batches/:batch_id/review", controller.GetFingerprintBatchReview)
+			fingerprintAdminRoute.POST("/batches/:batch_id/review", controller.ReviewFingerprintBatch)
+
+			// System overview.
+			fingerprintAdminRoute.GET("/status", controller.GetFingerprintAdminStatus)
+		}
+		// Read-only transparency log (dt §9.1): anonymous while the log is
+		// public, root only (RootAuth, ops:read) otherwise.
+		fingerprintLogRoute := apiRouter.Group("/fingerprints/log")
+		fingerprintLogRoute.Use(middleware.FingerprintPublicLog())
+		{
+			fingerprintLogRoute.GET("/checkpoint", controller.GetFingerprintLogCheckpoint)
+			fingerprintLogRoute.GET("/checkpoints", controller.ListFingerprintLogCheckpoints)
+			fingerprintLogRoute.GET("/checkpoints/:size", controller.GetFingerprintLogCheckpointBySize)
+			fingerprintLogRoute.GET("/entries", controller.ListFingerprintLogEntries)
+			fingerprintLogRoute.GET("/entries/:index", controller.GetFingerprintLogEntry)
+			fingerprintLogRoute.GET("/proof/inclusion", controller.GetFingerprintLogInclusionProof)
+			fingerprintLogRoute.GET("/proof/consistency", controller.GetFingerprintLogConsistencyProof)
+			fingerprintLogRoute.GET("/anchors", controller.ListFingerprintLogAnchors)
+			fingerprintLogRoute.GET("/anchors/:id/ots", controller.GetFingerprintLogAnchorOTS)
+			fingerprintLogRoute.GET("/pubkeys", controller.GetFingerprintLogPubKeys)
 		}
 
 		dataRoute := apiRouter.Group("/data")

@@ -1020,5 +1020,7 @@
   "fingerprint task %s panicked: %T\n%s": "指纹系统任务 %s 发生 panic：%T\n%s",
   "FINGERPRINT_E2E_LAB_ORIGIN is ignored: %v": "FINGERPRINT_E2E_LAB_ORIGIN 设置无效，已忽略：%v",
   "FINGERPRINT_E2E_LAB_ORIGIN is set: end-to-end audits go to the lab origin %s and are lab evidence only; never set it in production": "已设置 FINGERPRINT_E2E_LAB_ORIGIN：端到端审计改发到实验来源 %s，结果只作实验证据；生产环境不要设置",
-  "fingerprint log genesis: task %s could not be queued: %v": "指纹透明日志已创建，但任务 %s 未能加入队列：%v"
+  "fingerprint log genesis: task %s could not be queued: %v": "指纹透明日志已创建，但任务 %s 未能加入队列：%v",
+  "fingerprint audit account %d: its old token %d could not be revoked: %v": "指纹审计账号 %d 的旧令牌 %d 仍未能吊销：%v",
+  "fingerprint: the stop annotation of model %s on log entry %d failed: %v": "指纹审计：模型 %s 停止审计的透明日志注释（针对条目 %d）写入失败：%v"
 }

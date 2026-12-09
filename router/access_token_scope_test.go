@@ -1,6 +1,16 @@
 package router
 
 import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -17,12 +27,14 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/mod/sumdb/note"
 	"gorm.io/gorm"
 )
 
@@ -459,4 +471,289 @@ func TestModelSquareOptionsRouteIsRootOnly(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"success":true`)
 	assert.True(t, operation_setting.GetModelSquareDisplay().FilterSections.Tags)
 	assert.Equal(t, "true", stored()[operation_setting.ModelSquareShowTagFilterOptionKey])
+}
+
+// useFingerprintRouterTest adds the fingerprint and system task tables to
+// the router test database and turns the global API rate limit off for the
+// engines built afterwards (these tests send hundreds of requests); the
+// fingerprint options are restored after the test.
+func useFingerprintRouterTest(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{},
+		&model.FpMethodVersion{}, &model.FpReference{}, &model.FpBaseline{}, &model.FpProbeBatch{},
+		&model.FpRun{}, &model.FpProbeResult{}, &model.FpPassiveStat{}, &model.FpModelStatus{},
+		&model.FpIncident{}, &model.FpEvalResult{}, &model.FpSentinel{}, &model.FpLogEntry{},
+		&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
+		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
+		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
+		&model.Token{}, &model.Channel{}, &model.Ability{}))
+	previousLimit := common.GlobalApiRateLimitEnable
+	common.GlobalApiRateLimitEnable = false
+	saved := map[string]string{}
+	for key, value := range config.GlobalConfig.ExportAllConfigs() {
+		if strings.HasPrefix(key, operation_setting.FingerprintOptionKeyPrefix) {
+			saved[key] = value
+		}
+	}
+	t.Cleanup(func() {
+		common.GlobalApiRateLimitEnable = previousLimit
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+	})
+}
+
+// setFingerprintRouterOptions sets the audit switch and the public log flag.
+func setFingerprintRouterOptions(t *testing.T, enabled, public bool) {
+	t.Helper()
+	prefix := operation_setting.FingerprintOptionKeyPrefix
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		prefix + "enabled":            strconv.FormatBool(enabled),
+		prefix + "public_log_enabled": strconv.FormatBool(public),
+	}))
+}
+
+// createRouterLegacyRootUser creates an enabled root user with the legacy
+// users.access_token raw, which skips scope checks but not session rules.
+func createRouterLegacyRootUser(t *testing.T, db *gorm.DB, name, raw string) {
+	t.Helper()
+	user := &model.User{Username: name, Password: "password-placeholder", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "router-" + name, AccessToken: &raw}
+	require.NoError(t, db.Create(user).Error)
+}
+
+// routerRequest sends method path (a JSON body for writes) with token, or
+// anonymously when token is empty.
+func routerRequest(engine *gin.Engine, method, path, token string) *httptest.ResponseRecorder {
+	var request *http.Request
+	if method == http.MethodGet {
+		request = httptest.NewRequest(method, path, nil)
+	} else {
+		request = httptest.NewRequest(method, path, strings.NewReader("{}"))
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+	return response
+}
+
+// Every /api/fingerprints/admin route behaves as its declared rule (ds §4,
+// §8): the role check runs first, so an admin gets 403 whatever its scopes;
+// a scope route needs exactly its scope, ops:read or ops:write (no
+// write-implies-read); and exactly the five session routes refuse every
+// access token, legacy ones included. The feature stays off, so no handler
+// starts work.
+func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	useFingerprintRouterTest(t, db)
+	setFingerprintRouterOptions(t, false, false)
+	_, adminToken := createRouterTokenUser(t, db, "fp-admin", common.RoleAdminUser, "ops:read", "ops:write")
+	_, profileToken := createRouterTokenUser(t, db, "fp-root-profile", common.RoleRootUser, "profile:read")
+	scopeTokens := map[string]string{}
+	_, scopeTokens["ops:read"] = createRouterTokenUser(t, db, "fp-root-read", common.RoleRootUser, "ops:read")
+	_, scopeTokens["ops:write"] = createRouterTokenUser(t, db, "fp-root-write", common.RoleRootUser, "ops:write")
+	_, everyScopeToken := createRouterTokenUser(t, db, "fp-root-every", common.RoleRootUser, "ops:read", "ops:write", "profile:read")
+	const legacyToken = "fp-legacy-root-token-0123456789"
+	createRouterLegacyRootUser(t, db, "fp-root-legacy", legacyToken)
+	engine := newAccessTokenScopeTestEngine(t)
+
+	refused := func(response *httptest.ResponseRecorder, code string) bool {
+		return response.Code == http.StatusForbidden && strings.Contains(response.Body.String(), `"code":"`+code+`"`)
+	}
+	sessionRoutes := []string{}
+	routes := 0
+	for _, route := range engine.Routes() {
+		if !strings.HasPrefix(route.Path, "/api/fingerprints/admin/") {
+			continue
+		}
+		routes++
+		key := route.Method + " " + route.Path
+		rule, declared := middleware.AccessTokenRouteRule(key)
+		require.True(t, declared, key)
+		segments := strings.Split(route.Path, "/")
+		for i, segment := range segments {
+			if strings.HasPrefix(segment, ":") {
+				segments[i] = "1"
+			}
+		}
+		path := strings.Join(segments, "/")
+		send := func(token string) *httptest.ResponseRecorder {
+			return routerRequest(engine, route.Method, path, token)
+		}
+
+		response := send(adminToken)
+		assert.True(t, refused(response, "AUTH_INSUFFICIENT_PRIVILEGE"), "%s admin: %d %s", key, response.Code, response.Body.String())
+
+		switch rule.Kind() {
+		case "session":
+			sessionRoutes = append(sessionRoutes, key)
+			for name, token := range map[string]string{"every scope": everyScopeToken, "legacy": legacyToken} {
+				response = send(token)
+				assert.True(t, refused(response, "AUTH_SESSION_REQUIRED"), "%s %s: %d %s", key, name, response.Code, response.Body.String())
+			}
+		case "scope":
+			want := "ops:write"
+			if route.Method == http.MethodGet {
+				want = "ops:read"
+			}
+			require.Equal(t, want, rule.Scope(), key)
+			other := map[string]string{"ops:read": "ops:write", "ops:write": "ops:read"}[want]
+			for name, token := range map[string]string{"profile:read": profileToken, other: scopeTokens[other]} {
+				response = send(token)
+				assert.True(t, refused(response, "ACCESS_TOKEN_SCOPE_DENIED"), "%s %s: %d %s", key, name, response.Code, response.Body.String())
+			}
+			for name, token := range map[string]string{want: scopeTokens[want], "legacy": legacyToken} {
+				response = send(token)
+				assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, response.Code, "%s %s: %s", key, name, response.Body.String())
+			}
+		default:
+			t.Errorf("%s has rule kind %s", key, rule.Kind())
+		}
+	}
+	assert.Equal(t, 60, routes, "15 phase-1 and 45 phase-2 admin routes")
+	assert.ElementsMatch(t, []string{
+		"POST /api/fingerprints/admin/log/init",
+		"POST /api/fingerprints/admin/log/keys",
+		"POST /api/fingerprints/admin/evals/import",
+		"GET /api/fingerprints/admin/batches/:batch_id/review",
+		"POST /api/fingerprints/admin/batches/:batch_id/review",
+	}, sessionRoutes)
+}
+
+// The read-only log (dt §9.1, §13.2) is anonymous only while audits are
+// enabled and the log is public, with cache headers by route and errors
+// never cached; otherwise it is RootAuth with ops:read and never cached.
+func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	useFingerprintRouterTest(t, db)
+	skey, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{1}, 32)), "log.example.test/fingerprint-log")
+	require.NoError(t, err)
+	anchorKey, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), bytes.Repeat([]byte{0x11}, 32))
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(anchorKey)
+	require.NoError(t, err)
+	for _, name := range []string{fingerprint.EnvLogSigningKeyFile, fingerprint.EnvLogPreviousSigningKey,
+		fingerprint.EnvLogPreviousSigningKeyFile, fingerprint.EnvAnchorKeyFile} {
+		t.Setenv(name, "")
+	}
+	t.Setenv(fingerprint.EnvLogSigningKey, skey)
+	t.Setenv(fingerprint.EnvAnchorKey, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})))
+	t.Setenv(fingerprint.DataKeyEnv, strings.Repeat("ab", 32))
+
+	ctx := context.Background()
+	setFingerprintRouterOptions(t, true, false)
+	_, err = fingerprint.InitLog(ctx)
+	require.NoError(t, err)
+	_, err = fingerprint.AppendAnnotation(ctx, 0, "Synthetic annotation of the genesis entry")
+	require.NoError(t, err)
+	checkpoint, err := fingerprint.SignCheckpoint(ctx)
+	require.NoError(t, err)
+	size := checkpoint.TreeSize
+	require.EqualValues(t, 2, size)
+	// A pending OpenTimestamps anchor of the checkpoint: the digest with a
+	// pending attestation of a synthetic calendar.
+	digest := sha256.Sum256([]byte("synthetic anchored checkpoint"))
+	const calendar = "https://calendar.example.test"
+	stamp := append([]byte{0x00, 0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9, 0x0c, 0x8e, byte(len(calendar) + 1), byte(len(calendar))}, calendar...)
+	receipt, err := common.Marshal(fingerprint.OTSReceipt{Calendar: calendar, TimestampB64: base64.StdEncoding.EncodeToString(stamp)})
+	require.NoError(t, err)
+	anchor := &model.FpAnchor{CheckpointSize: size, Kind: model.FpAnchorKindOTS, Target: calendar, Digest: hex.EncodeToString(digest[:]),
+		Status: model.FpAnchorStatusPending, Receipt: model.LongText(receipt), LastError: "synthetic error", RequestBody: "synthetic body"}
+	require.NoError(t, db.Create(anchor).Error)
+
+	_, readToken := createRouterTokenUser(t, db, "fp-log-root-read", common.RoleRootUser, "ops:read")
+	_, profileToken := createRouterTokenUser(t, db, "fp-log-root-profile", common.RoleRootUser, "profile:read")
+	_, adminToken := createRouterTokenUser(t, db, "fp-log-admin", common.RoleAdminUser, "ops:read", "ops:write")
+	engine := newAccessTokenScopeTestEngine(t)
+	const jsonType = "application/json; charset=utf-8"
+
+	for _, state := range []struct{ enabled, public bool }{{false, false}, {true, false}, {false, true}} {
+		setFingerprintRouterOptions(t, state.enabled, state.public)
+		name := fmt.Sprintf("enabled=%t public=%t", state.enabled, state.public)
+		response := routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", "")
+		assert.Equal(t, http.StatusUnauthorized, response.Code, name)
+		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+
+		response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", readToken)
+		assert.Equal(t, http.StatusOK, response.Code, name)
+		assert.Contains(t, response.Body.String(), `"success":true`, name)
+		assert.Equal(t, jsonType, response.Header().Get("Content-Type"), name)
+		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+
+		response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/entries/999", readToken)
+		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+		assert.Contains(t, response.Body.String(), `"success":false`, name)
+
+		response = routerRequest(engine, http.MethodGet, fmt.Sprintf("/api/fingerprints/log/anchors/%d/ots", anchor.Id), readToken)
+		assert.Equal(t, http.StatusOK, response.Code, name)
+		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+
+		for caller, want := range map[string]struct{ token, code string }{
+			"root without ops:read": {profileToken, "ACCESS_TOKEN_SCOPE_DENIED"},
+			"admin":                 {adminToken, "AUTH_INSUFFICIENT_PRIVILEGE"},
+		} {
+			response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", want.token)
+			assert.Equal(t, http.StatusForbidden, response.Code, "%s %s", name, caller)
+			assert.Contains(t, response.Body.String(), `"code":"`+want.code+`"`, "%s %s", name, caller)
+		}
+	}
+
+	setFingerprintRouterOptions(t, true, true)
+	const immutable, short = "public, max-age=86400, immutable", "public, max-age=60"
+	for _, tc := range []struct {
+		path, cache string
+	}{
+		{"/api/fingerprints/log/checkpoint", short},
+		{"/api/fingerprints/log/checkpoints?after_size=0&limit=5", short},
+		{fmt.Sprintf("/api/fingerprints/log/checkpoints/%d", size), immutable},
+		{"/api/fingerprints/log/entries?from=0", immutable},
+		{"/api/fingerprints/log/entries/0", immutable},
+		{fmt.Sprintf("/api/fingerprints/log/proof/inclusion?index=0&size=%d", size), immutable},
+		{fmt.Sprintf("/api/fingerprints/log/proof/consistency?old=1&new=%d", size), immutable},
+		{"/api/fingerprints/log/anchors?from_size=0", short},
+		{"/api/fingerprints/log/pubkeys", short},
+	} {
+		response := routerRequest(engine, http.MethodGet, tc.path, "")
+		assert.Equal(t, http.StatusOK, response.Code, tc.path)
+		assert.Contains(t, response.Body.String(), `"success":true`, tc.path)
+		assert.Equal(t, jsonType, response.Header().Get("Content-Type"), tc.path)
+		assert.Equal(t, tc.cache, response.Header().Get("Cache-Control"), tc.path)
+	}
+	response := routerRequest(engine, http.MethodGet, "/api/fingerprints/log/anchors?from_size=0", "")
+	assert.NotContains(t, response.Body.String(), "synthetic error", "the anchors view hides last_error")
+	assert.NotContains(t, response.Body.String(), "synthetic body", "the anchors view hides request_body")
+
+	response = routerRequest(engine, http.MethodGet, fmt.Sprintf("/api/fingerprints/log/anchors/%d/ots", anchor.Id), "")
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, "application/octet-stream", response.Header().Get("Content-Type"))
+	assert.Equal(t, short, response.Header().Get("Cache-Control"))
+	assert.Equal(t, fmt.Sprintf(`attachment; filename="fp-anchor-%d.ots"`, anchor.Id), response.Header().Get("Content-Disposition"))
+	assert.True(t, bytes.HasPrefix(response.Body.Bytes(), []byte("\x00OpenTimestamps\x00\x00Proof\x00")))
+	assert.True(t, bytes.Contains(response.Body.Bytes(), digest[:]), "the file commits to the anchored digest")
+
+	// Errors are never cached: an index past the tree, a missing
+	// checkpoint, a parameter that is not a number, an anchor without a
+	// timestamp.
+	for _, path := range []string{
+		fmt.Sprintf("/api/fingerprints/log/entries/%d", size),
+		"/api/fingerprints/log/checkpoints/999",
+		"/api/fingerprints/log/entries?from=x",
+		"/api/fingerprints/log/anchors/999/ots",
+	} {
+		response := routerRequest(engine, http.MethodGet, path, "")
+		assert.Equal(t, http.StatusOK, response.Code, path)
+		assert.Contains(t, response.Body.String(), `"success":false`, path)
+		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), path)
+	}
+
+	// Genesis stays a root browser-session action while the log is public.
+	_, rootToken := createRouterTokenUser(t, db, "fp-log-root-every", common.RoleRootUser, "ops:read", "ops:write")
+	for caller, want := range map[string]struct{ token, code string }{
+		"admin":    {adminToken, "AUTH_INSUFFICIENT_PRIVILEGE"},
+		"root PAT": {rootToken, "AUTH_SESSION_REQUIRED"},
+	} {
+		response := routerRequest(engine, http.MethodPost, "/api/fingerprints/admin/log/init", want.token)
+		assert.Equal(t, http.StatusForbidden, response.Code, caller)
+		assert.Contains(t, response.Body.String(), `"code":"`+want.code+`"`, caller)
+	}
 }

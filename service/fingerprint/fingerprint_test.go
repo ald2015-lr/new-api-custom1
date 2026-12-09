@@ -9125,6 +9125,191 @@ func TestLogGenesisBackfill(t *testing.T) {
 	assert.Equal(t, [2]any{int64(12), true}, [2]any{signed.TreeSize, signed.Created})
 }
 
+// TestLogReadAPI checks the read functions behind /api/fingerprints/log
+// (dt §9.1) on every database: entry pages stop at 1000 indexes and at
+// 4 MiB of canonical JSON with next_from, the bounds errors, the checkpoint
+// reads, the public key ranges after a log key rotation, the anchors view
+// without request bodies, errors or attempts, and the .ots download.
+func TestLogReadAPI(t *testing.T) {
+	useTestDatabase(t)
+	f := useTestLog(t)
+	ctx := context.Background()
+
+	_, err := GetLogCheckpoint()
+	require.ErrorIs(t, err, ErrLogNotInitialized)
+	_, err = InitLog(ctx)
+	require.NoError(t, err)
+	genesis, err := GetLogCheckpoint()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), genesis.TreeSize, "genesis signs the first checkpoint")
+
+	// Five entries of about 0.9 MiB: a page from 0 stops before the one
+	// that would pass 4 MiB and says where to go on.
+	big := strings.Repeat("x", 900_000)
+	for range 5 {
+		appendTestAnnotation(t, big)
+	}
+	page, err := ListLogEntries(LogEntriesQuery{})
+	require.NoError(t, err)
+	assert.Equal(t, [2]int64{5, 6}, [2]int64{page.NextFrom, page.TreeSize})
+	require.Len(t, page.Entries, 5)
+	total := 0
+	for i, e := range page.Entries {
+		assert.Equal(t, int64(i), e.Index)
+		total += len(e.CanonicalJSON)
+	}
+	assert.LessOrEqual(t, total, LogEntriesMaxBytes)
+	page, err = ListLogEntries(LogEntriesQuery{From: page.NextFrom})
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1), page.NextFrom)
+	require.Len(t, page.Entries, 1)
+	assert.Equal(t, int64(5), page.Entries[0].Index)
+
+	// 1000 more small entries, in one transaction: a page is at most 1000
+	// indexes wide.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		for i := range 1000 {
+			if _, err := AppendLogEntryTx(tx, LogAppend{Type: LogEntryAnnotation, Body: AnnotationBody{Note: fmt.Sprintf("small %d", i)}, Subject: "entry:0"}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	const size = 1006
+	page, err = ListLogEntries(LogEntriesQuery{From: 5})
+	require.NoError(t, err)
+	assert.Equal(t, [2]int64{-1, size}, [2]int64{page.NextFrom, page.TreeSize})
+	require.Len(t, page.Entries, LogEntriesMaxRange)
+	assert.Equal(t, [2]int64{5, 1004}, [2]int64{page.Entries[0].Index, page.Entries[LogEntriesMaxRange-1].Index})
+	page, err = ListLogEntries(LogEntriesQuery{From: 1000, To: 1003, Type: string(LogEntryAnnotation), Subject: "entry:0"})
+	require.NoError(t, err)
+	require.Len(t, page.Entries, 3)
+	assert.Equal(t, int64(1002), page.Entries[2].Index)
+	page, err = ListLogEntries(LogEntriesQuery{From: 0, To: 10, Type: string(LogEntryKeys)})
+	require.NoError(t, err)
+	require.Len(t, page.Entries, 1, "the type filter")
+	assert.Equal(t, int64(0), page.Entries[0].Index)
+	page, err = ListLogEntries(LogEntriesQuery{From: size})
+	require.NoError(t, err)
+	assert.Equal(t, LogEntriesPage{Entries: []LogEntryView{}, NextFrom: -1, TreeSize: size}, page, "a page at the end is empty")
+
+	// Bounds errors.
+	for _, c := range []struct {
+		name  string
+		call  func() error
+		key   string
+		index int64
+	}{
+		{"negative from", func() error { _, err := ListLogEntries(LogEntriesQuery{From: -1}); return err }, "Log index {{index}} is out of range", -1},
+		{"from past the tree", func() error { _, err := ListLogEntries(LogEntriesQuery{From: size + 1}); return err }, "Log index {{index}} is out of range", size + 1},
+		{"to past the tree", func() error { _, err := ListLogEntries(LogEntriesQuery{From: 1000, To: size + 1}); return err }, "Log index {{index}} is out of range", size + 1},
+		{"to before from", func() error { _, err := ListLogEntries(LogEntriesQuery{From: 10, To: 9}); return err }, "Log index {{index}} is out of range", 9},
+		{"wider than 1000", func() error { _, err := ListLogEntries(LogEntriesQuery{From: 0, To: 1001}); return err }, "Log index {{index}} is out of range", 1001},
+		{"negative entry", func() error { _, err := GetLogEntry(-1); return err }, "Log index {{index}} is out of range", -1},
+		{"entry at the tree size", func() error { _, err := GetLogEntry(size); return err }, "Log index {{index}} is out of range", size},
+		{"inclusion past the tree", func() error { _, err := GetInclusionProof(size, size); return err }, "Log index {{index}} is out of range", size},
+	} {
+		key, params := fpMessageKey(t, c.call())
+		assert.Equal(t, c.key, key, c.name)
+		assert.Equal(t, map[string]any{"index": c.index}, params, c.name)
+	}
+	_, err = GetConsistencyProof(0, size)
+	key, _ := fpMessageKey(t, err)
+	assert.Equal(t, "Tree size {{size}} is out of range", key)
+	_, err = GetLogCheckpointBySize(size)
+	key, params := fpMessageKey(t, err)
+	assert.Equal(t, [2]any{"Checkpoint {{size}} was not found", map[string]any{"size": int64(size)}}, [2]any{key, params})
+
+	// The checkpoint reads.
+	signed, err := SignCheckpoint(ctx)
+	require.NoError(t, err)
+	latest, err := GetLogCheckpoint()
+	require.NoError(t, err)
+	bySize, err := GetLogCheckpointBySize(size)
+	require.NoError(t, err)
+	assert.Equal(t, latest, bySize)
+	assert.Equal(t, [2]any{int64(size), signed.RootHash}, [2]any{latest.TreeSize, latest.RootHash})
+	checkpoints, err := ListLogCheckpoints(size-1, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []LogCheckpointView{latest}, checkpoints)
+	checkpoints, err = ListLogCheckpoints(size, 0)
+	require.NoError(t, err)
+	assert.Empty(t, checkpoints)
+
+	// A log key rotation: the old key is listed from genesis until the
+	// entry that retires it, the new one from the entry that adds it.
+	key2 := newLogTestKey(t, 2, logTestOrigin)
+	t.Setenv(EnvLogSigningKey, key2.skey)
+	t.Setenv(EnvLogPreviousSigningKey, f.key.skey)
+	added, err := ChangeLogKeys(ctx, LogKeysAddLogKey, LogKeyReasonScheduled)
+	require.NoError(t, err)
+	_, err = SignCheckpoint(ctx)
+	require.NoError(t, err)
+	retired, err := ChangeLogKeys(ctx, LogKeysRetireLogKey, "")
+	require.NoError(t, err)
+	assert.Equal(t, [2]int64{size, size + 1}, [2]int64{added.LogIndex, retired.LogIndex})
+	pub, err := GetLogPubKeys()
+	require.NoError(t, err)
+	assert.Equal(t, []LogKeyRange{{VKey: f.key.vkey, FromLogIndex: 0, ToLogIndex: retired.LogIndex}, {VKey: key2.vkey, FromLogIndex: added.LogIndex, ToLogIndex: -1}}, pub.LogKeys)
+	require.Len(t, pub.AnchorKeys, 1)
+	assert.Equal(t, [2]int64{0, -1}, [2]int64{pub.AnchorKeys[0].FromLogIndex, pub.AnchorKeys[0].ToLogIndex})
+	assert.Equal(t, [2]string{logTestOrigin, LogEntrySchemaV1}, [2]string{pub.Origin, pub.EntrySchema})
+
+	// The anchors view leaves out the request body, the error and the
+	// attempts; a receipt that is not JSON is served as a JSON string.
+	digest := sha256.Sum256([]byte("synthetic checkpoint bytes"))
+	const calendar = "https://calendar.example.test"
+	stamp := &otsStamp{Msg: digest[:], Attestations: []otsAttestation{testPendingAttestation(calendar + "/pending")}}
+	receipt, err := common.Marshal(OTSReceipt{Calendar: calendar, SubmittedAt: logTestNow, TimestampB64: base64.StdEncoding.EncodeToString(stamp.bytes()),
+		Pending: []OTSPending{{URI: calendar + "/pending", CommitmentHex: hex.EncodeToString(digest[:])}}})
+	require.NoError(t, err)
+	ots := &model.FpAnchor{CheckpointSize: size, Kind: model.FpAnchorKindOTS, Target: calendar, Digest: hex.EncodeToString(digest[:]), Status: model.FpAnchorStatusPending,
+		Receipt: model.LongText(receipt), RequestBody: "synthetic request body 3e1f", LastError: "synthetic upstream error 3e1f", Attempts: 4, CreatedAt: logTestNow}
+	rekor := &model.FpAnchor{CheckpointSize: size + 2, Kind: model.FpAnchorKindRekor, Target: "https://rekor.example.test", Digest: hex.EncodeToString(digest[:]),
+		Status: model.FpAnchorStatusFailed, Receipt: "not json", RequestBody: "synthetic request body 3e1f", LastError: "synthetic upstream error 3e1f", CreatedAt: logTestNow}
+	for _, a := range []*model.FpAnchor{ots, rekor} {
+		created, err := model.CreateFpAnchor(a)
+		require.NoError(t, err)
+		require.True(t, created)
+	}
+	anchors, err := ListLogAnchors(0, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, anchors, 2)
+	served, err := common.Marshal(anchors)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(receipt), string(anchors[0].Receipt))
+	assert.JSONEq(t, `"not json"`, string(anchors[1].Receipt))
+	anchors[0].Receipt = nil
+	assert.Equal(t, LogAnchorView{Id: ots.Id, Kind: model.FpAnchorKindOTS, Target: calendar, CheckpointSize: size, Digest: ots.Digest,
+		Status: model.FpAnchorStatusPending, CreatedAt: logTestNow}, anchors[0])
+	for _, hidden := range []string{"request_body", "last_error", "attempts", "3e1f"} {
+		assert.NotContains(t, string(served), hidden)
+	}
+	anchors, err = ListLogAnchors(0, size+2, 0)
+	require.NoError(t, err)
+	require.Len(t, anchors, 1)
+	assert.Equal(t, rekor.Id, anchors[0].Id, "checkpoint_size selects one checkpoint")
+	anchors, err = ListLogAnchors(size+1, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, anchors, 1, "from_size")
+	anchors, err = ListLogAnchors(0, 0, 1)
+	require.NoError(t, err)
+	assert.Len(t, anchors, 1, "limit")
+
+	// The .ots download parses as a detached proof of the digest.
+	file, err := LogAnchorOTSFile(ots.Id)
+	require.NoError(t, err)
+	fileDigest, parsed, err := parseOTSFile(file)
+	require.NoError(t, err)
+	assert.Equal(t, digest[:], fileDigest)
+	assert.Equal(t, []OTSPending{{URI: calendar + "/pending", CommitmentHex: hex.EncodeToString(digest[:])}}, parsed.pending())
+	for _, id := range []int64{rekor.Id, rekor.Id + 100} {
+		_, err = LogAnchorOTSFile(id)
+		key, params = fpMessageKey(t, err)
+		assert.Equal(t, [2]any{"Anchor {{id}} has no OpenTimestamps proof", map[string]any{"id": id}}, [2]any{key, params})
+	}
+}
+
 // TestCheckpointSigning checks the checkpoints and the key handling: the
 // exact C2SP signed note, no new row for an unchanged tree, the self-check
 // and key refusals with their root notices (through NotifyRoot: the

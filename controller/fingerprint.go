@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"runtime/debug"
@@ -42,6 +43,7 @@ import (
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -615,10 +617,11 @@ func StartFingerprintRegistration(c *gin.Context) {
 	})
 }
 
-// ResumeFingerprintRegistration queues an unfinished registration run again:
-// one that failed or was cancelled, or one whose node stopped while it ran.
-// The run resumes after its last committed step, and refuses to start if
-// anything its confirmed plan depends on changed since.
+// ResumeFingerprintRegistration queues an unfinished registration run (a
+// baseline registration or a LINEUP pool generation) again: one that
+// failed or was cancelled, or one whose node stopped while it ran. The run
+// resumes after its last committed step, and refuses to start if anything
+// its confirmed plan depends on changed since.
 func ResumeFingerprintRegistration(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -628,7 +631,7 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if run.Kind != model.FpRunKindBaseline {
+	if run.Kind != model.FpRunKindBaseline && run.Kind != model.FpRunKindLineupPool {
 		common.ApiErrorT(c, "Fingerprint run {{id}} is not a baseline registration", map[string]any{"id": run.Id})
 		return
 	}
@@ -655,7 +658,11 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 	if !ok {
 		return
 	}
-	common.ApiSuccessT(c, "Baseline registration started in the background", gin.H{
+	started := "Baseline registration started in the background"
+	if run.Kind == model.FpRunKindLineupPool {
+		started = "LINEUP pool generation started in the background"
+	}
+	common.ApiSuccessT(c, started, gin.H{
 		"run_id":  run.Id,
 		"task_id": task.TaskID,
 		"status":  task.Status,
@@ -1110,7 +1117,7 @@ func GetFingerprintRun(c *gin.Context) {
 		return
 	}
 	view := fingerprintRunView(run)
-	if run.Kind == model.FpRunKindBaseline {
+	if run.Kind == model.FpRunKindBaseline || run.Kind == model.FpRunKindLineupPool {
 		task, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
 		if err != nil {
 			common.ApiError(c, err)
@@ -1305,6 +1312,1412 @@ func ListFingerprintEvals(c *gin.Context) {
 		}
 	}
 	common.ApiSuccess(c, items)
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+
+// GetFingerprintAdminStatus answers the system overview (ds §4.1): what is
+// configured, what is queued and the warnings that keep audits from running
+// as configured. It names no channel and no group.
+func GetFingerprintAdminStatus(c *gin.Context) {
+	overview, err := fingerprint.BuildAdminOverview(c.Request.Context(), fingerprintNow())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, overview)
+}
+
+// ---------------------------------------------------------------------------
+// Passive observation (dp §11.2)
+// ---------------------------------------------------------------------------
+
+// fingerprintPassiveAlarmResponse is a passive alarm as root sees it, with
+// its channel id (the model struct hides it from every other view).
+type fingerprintPassiveAlarmResponse struct {
+	model.FpPassiveAlarm
+	ChannelId int               `json:"channel_id"`
+	Statistic common.RawMessage `json:"statistic"`
+}
+
+// GetFingerprintPassiveSummary summarizes the passive statistics of every
+// (model, channel) pair over the current and reference windows
+// (?model_key=&channel_id=, exact matches).
+func GetFingerprintPassiveSummary(c *gin.Context) {
+	modelKey := c.Query("model_key")
+	channelID, ok := fingerprintQueryID(c, "channel_id")
+	if !ok || len(modelKey) > fingerprintMaxModelKeyBytes || channelID > math.MaxInt32 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	view, err := fingerprint.PassiveAdminSummary(c.Request.Context(), fingerprintNow(), modelKey, int(channelID))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, view)
+}
+
+// ListFingerprintPassiveAlarms pages through the passive alarms, newest
+// first (?model_key=&detector=).
+func ListFingerprintPassiveAlarms(c *gin.Context) {
+	filter := model.FpPassiveAlarmFilter{ModelKey: c.Query("model_key"), Detector: c.Query("detector")}
+	if len(filter.ModelKey) > fingerprintMaxModelKeyBytes || len(filter.Detector) > 32 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	pageInfo := logPageQuery(c)
+	alarms, total, err := model.ListFpPassiveAlarms(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]fingerprintPassiveAlarmResponse, len(alarms))
+	for i, a := range alarms {
+		items[i] = fingerprintPassiveAlarmResponse{FpPassiveAlarm: a, ChannelId: a.ChannelId, Statistic: fingerprintStoredJSON(a.Statistic)}
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(items)
+	common.ApiSuccess(c, pageInfo)
+}
+
+// GetFingerprintPassiveRuntime answers the counters of the passive
+// aggregator of the node serving this request only: each node aggregates
+// its own traffic.
+func GetFingerprintPassiveRuntime(c *gin.Context) {
+	aggregator := fingerprintPassive.Load()
+	data := gin.H{"running": aggregator != nil, "runtime": fingerprint.PassiveRuntime{}}
+	if aggregator != nil {
+		data["runtime"] = aggregator.Runtime()
+	}
+	common.ApiSuccess(c, data)
+}
+
+// GetFingerprintFraming answers the token framing of reference :id: the
+// framing the passive token check uses and the stored measurements.
+func GetFingerprintFraming(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	ref, ok := loadFingerprintReference(c, id)
+	if !ok {
+		return
+	}
+	view, err := fingerprint.ReferenceFramingStatus(ref)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, view)
+}
+
+// PlanFingerprintFraming estimates the token framing measurement of
+// reference :id without calling any upstream; its hash is what the start
+// endpoint confirms.
+func PlanFingerprintFraming(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct{}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	ref, ok := loadFingerprintReference(c, id)
+	if !ok {
+		return
+	}
+	plan, err := fingerprint.PlanFramingMeasurement(ref, nil)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, plan)
+}
+
+// fingerprintPlanHashRequest confirms a plan by its hash.
+type fingerprintPlanHashRequest struct {
+	PlanHash string `json:"plan_hash"`
+}
+
+// StartFingerprintFraming confirms a framing plan: it recomputes the plan,
+// refuses on a hash mismatch, creates the framing run with its planned
+// requests and queues the fingerprint_framing task.
+func StartFingerprintFraming(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req fingerprintPlanHashRequest
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if !fingerprintPlanHashValid(req.PlanHash) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	ref, ok := loadFingerprintReference(c, id)
+	if !ok {
+		return
+	}
+	run, err := fingerprint.CreateFramingRun(ref, req.PlanHash)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeFingerprintFraming, fingerprintFramingPayload{
+		ReferenceID: ref.Id, RunID: run.Id, PlanHash: req.PlanHash,
+	})
+	if err != nil || !created {
+		// A run whose task was not queued never counts as running.
+		var refusal error = errFingerprintFramingRunning
+		if err != nil {
+			refusal = err
+		}
+		closeFingerprintRun(run.Id, model.FpRunStatusCancelled, refusal.Error())
+		common.ApiError(c, refusal)
+		return
+	}
+	common.ApiSuccessT(c, "Token framing measurement started in the background", gin.H{
+		"run_id": run.Id, "task_id": task.TaskID, "status": task.Status,
+	})
+}
+
+// errFingerprintFramingRunning refuses a framing measurement while another
+// one is queued or running: the framing task takes one run at a time.
+var errFingerprintFramingRunning = common.NewMessage("A token framing measurement is already running")
+
+// ---------------------------------------------------------------------------
+// End-to-end audits and audit accounts (dx §4.2)
+// ---------------------------------------------------------------------------
+
+// fingerprintAuditAccountResponse is an audit account as root sees it: its
+// user and token ids, groups, balance and last check. The key, the password
+// and the top-ups are never part of it. OldTokenLive marks a retired
+// account whose token is still live (its revocation failed).
+type fingerprintAuditAccountResponse struct {
+	Id              int64  `json:"id"`
+	UserId          int    `json:"user_id"`
+	Username        string `json:"username"`
+	TokenId         int    `json:"token_id"`
+	AccountGroup    string `json:"account_group"`
+	TokenGroup      string `json:"token_group"`
+	Status          string `json:"status"`
+	Quota           int    `json:"quota"`
+	UsedQuota       int    `json:"used_quota"`
+	CreatedAt       int64  `json:"created_at"`
+	RetiredAt       int64  `json:"retired_at"`
+	ReplacedBy      int64  `json:"replaced_by"`
+	LastCheckAt     int64  `json:"last_check_at"`
+	LastCheckStatus string `json:"last_check_status"`
+	OldTokenLive    bool   `json:"old_token_live"`
+}
+
+// fingerprintAuditAccountView reads the user (and, for a retired account,
+// the token) of acc for its view.
+func fingerprintAuditAccountView(acc *model.FpAuditAccount) (fingerprintAuditAccountResponse, error) {
+	view := fingerprintAuditAccountResponse{
+		Id: acc.Id, UserId: acc.UserId, TokenId: acc.TokenId, AccountGroup: acc.AccountGroup, TokenGroup: acc.TokenGroup,
+		Status: acc.Status, CreatedAt: acc.CreatedAt, RetiredAt: acc.RetiredAt, ReplacedBy: acc.ReplacedBy,
+		LastCheckAt: acc.LastCheckAt, LastCheckStatus: acc.LastCheckStatus,
+	}
+	if acc.UserId > 0 {
+		user, err := model.GetUserById(acc.UserId, false)
+		switch {
+		case err == nil:
+			view.Username, view.Quota, view.UsedQuota = user.Username, user.Quota, user.UsedQuota
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return view, err
+		}
+	}
+	if acc.Status != model.FpAuditAccountStatusActive && acc.TokenId > 0 {
+		live, err := fingerprintTokenLive(acc.TokenId)
+		if err != nil {
+			return view, err
+		}
+		view.OldTokenLive = live
+	}
+	return view, nil
+}
+
+// fingerprintTokenLive reports whether token id still exists (not deleted).
+func fingerprintTokenLive(id int) (bool, error) {
+	_, err := model.GetTokenById(id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// fingerprintAuditAccountViews lists every audit account, newest first.
+func fingerprintAuditAccountViews() ([]fingerprintAuditAccountResponse, error) {
+	accounts, err := model.ListFpAuditAccounts()
+	if err != nil {
+		return nil, err
+	}
+	views := make([]fingerprintAuditAccountResponse, 0, len(accounts))
+	for i := range accounts {
+		view, err := fingerprintAuditAccountView(&accounts[i])
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
+	}
+	return views, nil
+}
+
+// GetFingerprintE2EStatus answers where end-to-end audits go: the base URL
+// setting, the resolved origin and policy (or why it does not resolve), the
+// lab origin when one overrides the setting, the site address as a
+// suggestion for the base URL, and the audit accounts.
+func GetFingerprintE2EStatus(c *gin.Context) {
+	s := operation_setting.GetFingerprintSetting()
+	deps := fingerprint.CurrentDeps()
+	accounts, err := fingerprintAuditAccountViews()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	data := gin.H{
+		"base_url":                 s.E2EBaseURL,
+		"allow_private_resolution": s.E2EAllowPrivateResolution,
+		"lab_override_active":      deps.E2ELabOrigin != "",
+		"lab_origin":               deps.E2ELabOrigin,
+		"server_address":           system_setting.ServerAddress,
+		"configured":               false,
+		"origin":                   "",
+		"policy":                   "",
+		"problem":                  nil,
+		"default_token_group":      fingerprint.DefaultAuditTokenGroup(),
+		"accounts":                 accounts,
+	}
+	target, err := fingerprint.ResolveE2ETarget(s, deps)
+	var message *common.Message
+	switch {
+	case err == nil:
+		data["configured"], data["origin"], data["policy"] = true, target.Origin, string(target.Policy)
+	case errors.As(err, &message):
+		data["problem"] = message
+	default:
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, data)
+}
+
+// ListFingerprintAuditAccounts lists the audit accounts, active and retired.
+func ListFingerprintAuditAccounts(c *gin.Context) {
+	accounts, err := fingerprintAuditAccountViews()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, accounts)
+}
+
+// fingerprintAuditAccountRequest is the body of the create and rotate
+// endpoints; rotation keeps the groups of the old account.
+type fingerprintAuditAccountRequest struct {
+	Username   string `json:"username"`
+	Group      string `json:"group"`
+	TokenName  string `json:"token_name"`
+	TokenGroup string `json:"token_group"`
+}
+
+// fingerprintAuditAccountParams are the operation audit parameters of an
+// account action: ids and the group, never a key, password or token.
+func fingerprintAuditAccountParams(acc *model.FpAuditAccount) map[string]any {
+	return map[string]any{"account_id": acc.Id, "user_id": acc.UserId, "token_id": acc.TokenId, "group": acc.AccountGroup}
+}
+
+// CreateFingerprintAuditAccount provisions an audit account (an ordinary
+// user and token in the group) and records the operation audit action
+// fingerprint.audit_account.create.
+func CreateFingerprintAuditAccount(c *gin.Context) {
+	var req fingerprintAuditAccountRequest
+	present, err := decodeFingerprintRequest(c, &req)
+	if err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	tokenGroup := fingerprint.DefaultAuditTokenGroup()
+	if present["token_group"] {
+		tokenGroup = req.TokenGroup
+	}
+	acc, err := fingerprint.ProvisionAuditAccount(c.Request.Context(), fingerprint.AuditAccountRequest{
+		Username: req.Username, Group: req.Group, TokenGroup: tokenGroup, TokenName: req.TokenName,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "fingerprint.audit_account.create", fingerprintAuditAccountParams(acc))
+	answerFingerprintAuditAccount(c, acc, nil)
+}
+
+// RotateFingerprintAuditAccount replaces active account :id with a new
+// user and token in the same groups, then revokes the old token; the
+// operation audit action fingerprint.audit_account.rotate names the new
+// account. old_token_revoked is false when the revocation failed (checking
+// the old account retries it).
+func RotateFingerprintAuditAccount(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Username  string `json:"username"`
+		TokenName string `json:"token_name"`
+	}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	acc, revokeErr, err := fingerprint.RotateAuditAccount(c.Request.Context(), id, fingerprint.AuditAccountRequest{
+		Username: req.Username, TokenName: req.TokenName,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "fingerprint.audit_account.rotate", fingerprintAuditAccountParams(acc))
+	answerFingerprintAuditAccount(c, acc, revokeErr)
+}
+
+// answerFingerprintAuditAccount answers a created or rotated account with
+// old_token_revoked, and revokeErr as the message when the old token is
+// still live.
+func answerFingerprintAuditAccount(c *gin.Context, acc *model.FpAuditAccount, revokeErr error) {
+	view, err := fingerprintAuditAccountView(acc)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	data := gin.H{"account": view, "old_token_revoked": revokeErr == nil}
+	var message *common.Message
+	if errors.As(revokeErr, &message) {
+		common.ApiSuccessT(c, message.Key, data, message.Params)
+		return
+	}
+	common.ApiSuccess(c, data)
+}
+
+// RetireFingerprintAuditAccount revokes the token of active account :id
+// and retires it, recording fingerprint.audit_account.retire.
+func RetireFingerprintAuditAccount(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	if err := fingerprint.RetireAuditAccount(c.Request.Context(), id); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	acc, err := model.GetFpAuditAccount(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "fingerprint.audit_account.retire", fingerprintAuditAccountParams(acc))
+	answerFingerprintAuditAccount(c, acc, nil)
+}
+
+// CheckFingerprintAuditAccount checks account :id now. On an active
+// account it runs the health check of a run start (dx §2.5): the sealed
+// key, the user and token rows, the groups, the end-to-end origin and
+// GET /v1/models with the account's key; the outcome ("ok", a failure
+// class or a stop reason) is stored as the account's last check. On a
+// retired account whose token is still live it retries the revocation.
+func CheckFingerprintAuditAccount(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	acc, err := model.GetFpAuditAccount(id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorT(c, "Audit account {{id}} was not found", map[string]any{"id": id})
+		return
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if acc.Status != model.FpAuditAccountStatusActive {
+		checkRetiredFingerprintAuditAccount(c, acc)
+		return
+	}
+	status, problem, models, err := checkFingerprintAuditAccount(c.Request.Context(), acc)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	now := fingerprintNow()
+	if err := model.UpdateFpAuditAccountCheck(acc.Id, status, now); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	acc.LastCheckAt, acc.LastCheckStatus = now, status
+	view, err := fingerprintAuditAccountView(acc)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"account": view, "status": status, "problem": problem, "models_listed": models})
+}
+
+// checkFingerprintAuditAccount runs the health check of active account
+// acc: the status to store, the console message of a refused build (nil
+// when there is none), and how many models GET /v1/models listed. A
+// database error is returned as err, with no status.
+func checkFingerprintAuditAccount(ctx context.Context, acc *model.FpAuditAccount) (string, *common.Message, int, error) {
+	s := operation_setting.GetFingerprintSetting()
+	deps := fingerprint.CurrentDeps()
+	profile := fingerprint.SelectClientProfile(fingerprint.ClientProfiles(s),
+		deps.NewRand("audit_account_check", strconv.FormatInt(acc.Id, 10), strconv.FormatInt(fingerprintNow(), 10)))
+	executor, _, err := fingerprint.NewAuditAccountExecutor(acc, s, deps, profile)
+	if err != nil {
+		var message *common.Message
+		switch {
+		case errors.Is(err, fingerprint.ErrAuditAccountTampered):
+			errors.As(err, &message)
+			return fingerprint.AuditStopAccountTampered, message, 0, nil
+		case errors.Is(err, fingerprint.ErrAuditAccountKeyUnreadable):
+			errors.As(err, &message)
+			return fingerprint.AuditStopAccountKeyUnreadable, message, 0, nil
+		case errors.As(err, &message) && message.Key == fingerprintReferenceGroupKey:
+			return fingerprint.AuditStopReferenceGroupLeak, message, 0, nil
+		case errors.As(err, &message):
+			return fingerprint.AuditStopStopped, message, 0, nil
+		}
+		return "", nil, 0, err
+	}
+	defer executor.Close()
+	models, class, err := executor.ListModels(ctx)
+	if class != fingerprint.FailureNone {
+		// The upstream text of the failure stays out of the response.
+		return string(class), nil, 0, nil
+	}
+	if err != nil {
+		return "", nil, 0, err
+	}
+	return "ok", nil, len(models), nil
+}
+
+// fingerprintReferenceGroupKey is the group check's refusal of a group that
+// can use the reference group.
+const fingerprintReferenceGroupKey = "Group {{group}} can use the reference group and cannot be audited"
+
+// checkRetiredFingerprintAuditAccount retries the revocation of the token
+// of retired account acc when it is still live.
+func checkRetiredFingerprintAuditAccount(c *gin.Context, acc *model.FpAuditAccount) {
+	live, err := fingerprintTokenLive(acc.TokenId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if live {
+		err := model.DeleteTokenById(acc.TokenId, acc.UserId)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.SysError(common.LogText("fingerprint audit account %d: its old token %d could not be revoked: %v", acc.Id, acc.TokenId, err))
+			common.ApiErrorT(c, "The old token of audit account {{id}} could not be revoked; check that account again to retry",
+				map[string]any{"id": acc.Id})
+			return
+		}
+	}
+	view, err := fingerprintAuditAccountView(acc)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"account": view, "status": acc.Status, "problem": nil, "models_listed": 0})
+}
+
+// ---------------------------------------------------------------------------
+// Audit runner (dr §18)
+// ---------------------------------------------------------------------------
+
+// errFingerprintAuditsDisabled refuses the routes that start audits while
+// the feature is off (dr §18).
+var errFingerprintAuditsDisabled = common.NewMessage("Model fingerprint audits are disabled")
+
+// fingerprintAuditStopNote is the annotation logged on a model's latest
+// state when its audits are stopped (ds §4.4), also the admin's message.
+const fingerprintAuditStopNote = "Audits of this model were stopped by the operator"
+
+// fingerprintAuditsEnabled answers the request itself and returns false
+// while audits are disabled.
+func fingerprintAuditsEnabled(c *gin.Context) bool {
+	if !operation_setting.GetFingerprintSetting().Enabled {
+		common.ApiError(c, errFingerprintAuditsDisabled)
+		return false
+	}
+	return true
+}
+
+// fingerprintNow is the clock of the audit package (time.Now in production).
+func fingerprintNow() int64 {
+	return fingerprint.CurrentDeps().Now().Unix()
+}
+
+// fingerprintAuditTargetRequest is the body of the create and update
+// endpoints of an audit target. On update, a member left out keeps the
+// stored value.
+type fingerprintAuditTargetRequest struct {
+	ModelKey      string `json:"model_key"`
+	PublicName    string `json:"public_name"`
+	Family        string `json:"family"`
+	AuditGroup    string `json:"audit_group"`
+	AuditProtocol string `json:"audit_protocol"`
+	AuditsPerDay  int    `json:"audits_per_day"`
+	Enabled       *bool  `json:"enabled"`
+}
+
+// fingerprintAuditTargetResponse is an audit target with what the audit
+// planner makes of it (enabled targets only): the baseline it picks,
+// whether that is stale, and why audits are skipped ("" when they run).
+type fingerprintAuditTargetResponse struct {
+	model.FpAuditTarget
+	BaselineId    int64  `json:"baseline_id"`
+	BaselineStale bool   `json:"baseline_stale"`
+	Skip          string `json:"skip"`
+}
+
+// fingerprintAuditProtocols are the protocols an audit target may override
+// the baseline's with: the public API's.
+var fingerprintAuditProtocols = []string{
+	string(fingerprint.ProtocolOpenAIChat), string(fingerprint.ProtocolOpenAIResponses),
+	string(fingerprint.ProtocolAnthropic), string(fingerprint.ProtocolGemini),
+}
+
+// fingerprintMaxAuditsPerDay bounds a target's audits_per_day as the
+// setting audits_per_model_per_day is bounded.
+const fingerprintMaxAuditsPerDay = 48
+
+// ListFingerprintAuditTargets lists the audit targets with the planner's
+// view of the enabled ones (cached for up to a minute).
+func ListFingerprintAuditTargets(c *gin.Context) {
+	targets, err := model.ListFpAuditTargets(false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	audited, err := fingerprint.AuditedModels(fingerprintNow())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]fingerprintAuditTargetResponse, len(targets))
+	for i, t := range targets {
+		items[i] = fingerprintAuditTargetResponse{FpAuditTarget: t}
+		if j := slices.IndexFunc(audited, func(m fingerprint.AuditedModel) bool { return m.TargetID == t.Id }); j >= 0 {
+			items[i].BaselineId, items[i].BaselineStale, items[i].Skip = audited[j].BaselineID, audited[j].BaselineStale, audited[j].Skip
+		}
+	}
+	common.ApiSuccess(c, items)
+}
+
+// CreateFingerprintAuditTarget creates an audit target. An empty public
+// name becomes the model key; an enabled target must pass the checks of
+// checkFingerprintAuditTarget.
+func CreateFingerprintAuditTarget(c *gin.Context) {
+	saveFingerprintAuditTarget(c, nil)
+}
+
+// UpdateFingerprintAuditTarget changes audit target :id. Disabling a
+// target whose model has a public state annotates that state in the log.
+func UpdateFingerprintAuditTarget(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	target, ok := loadFingerprintAuditTarget(c, id)
+	if !ok {
+		return
+	}
+	saveFingerprintAuditTarget(c, target)
+}
+
+// saveFingerprintAuditTarget creates (existing nil) or updates a target
+// from the request body.
+func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
+	var req fingerprintAuditTargetRequest
+	present, err := decodeFingerprintRequest(c, &req)
+	if err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	target := &model.FpAuditTarget{Enabled: true}
+	if existing != nil {
+		copied := *existing
+		target = &copied
+	}
+	set := func(name string) bool { return existing == nil || present[name] }
+	if set("model_key") {
+		target.ModelKey = strings.TrimSpace(req.ModelKey)
+	}
+	if set("public_name") {
+		target.PublicName = strings.TrimSpace(req.PublicName)
+		if target.PublicName == "" {
+			target.PublicName = target.ModelKey
+		}
+	}
+	if set("family") {
+		target.Family = strings.TrimSpace(req.Family)
+	}
+	if set("audit_group") {
+		target.AuditGroup = strings.TrimSpace(req.AuditGroup)
+	}
+	if set("audit_protocol") {
+		target.AuditProtocol = strings.TrimSpace(req.AuditProtocol)
+	}
+	if set("audits_per_day") {
+		target.AuditsPerDay = req.AuditsPerDay
+	}
+	if present["enabled"] && req.Enabled != nil {
+		target.Enabled = *req.Enabled
+	}
+	if err := validateFingerprintAuditTarget(target); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// A disabled target is never audited, so it is saved without the
+	// audit checks (disabling must work whatever the baseline's state).
+	if target.Enabled {
+		if err := checkFingerprintAuditTarget(target); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	if existing == nil {
+		if err := model.CreateFpAuditTarget(target); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, target)
+		return
+	}
+	err = model.UpdateFpAuditTarget(existing.Id, map[string]any{
+		"model_key": target.ModelKey, "public_name": target.PublicName, "family": target.Family,
+		"audit_group": target.AuditGroup, "audit_protocol": target.AuditProtocol,
+		"audits_per_day": target.AuditsPerDay, "enabled": target.Enabled,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	saved, err := model.GetFpAuditTarget(existing.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if existing.Enabled && !saved.Enabled {
+		answerFingerprintAuditStop(c, existing.ModelKey, saved)
+		return
+	}
+	common.ApiSuccess(c, saved)
+}
+
+// validateFingerprintAuditTarget checks the fields of a target.
+func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
+	invalidName := func(name string) bool {
+		return name == "" || len(name) > fingerprintMaxModelKeyBytes ||
+			strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f })
+	}
+	switch {
+	case invalidName(t.ModelKey):
+		return common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": t.ModelKey})
+	case invalidName(t.PublicName):
+		return common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": t.PublicName})
+	case t.Family != "" && fingerprint.DefaultProviderOnly(t.Family) == nil:
+		return common.NewMessage("Vendor must be openai, anthropic or google")
+	case len(t.AuditGroup) > 64 || strings.ContainsFunc(t.AuditGroup, func(r rune) bool { return r < ' ' || r == 0x7f }):
+		return common.NewMessage("Invalid parameters")
+	case t.AuditProtocol != "" && !slices.Contains(fingerprintAuditProtocols, t.AuditProtocol):
+		return common.NewMessage("Audit protocol {{protocol}} is not supported", map[string]any{"protocol": t.AuditProtocol})
+	case t.AuditsPerDay < 0 || t.AuditsPerDay > fingerprintMaxAuditsPerDay:
+		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}",
+			map[string]any{"field": "audits_per_day", "min": 0, "max": fingerprintMaxAuditsPerDay})
+	}
+	return nil
+}
+
+// checkFingerprintAuditTarget refuses an enabled target that audits could
+// not serve safely (dr §18): its model needs an active or stale baseline;
+// its audit group must pass Deps.AuditGroupCheck (with the token group of
+// the group's active audit account, or the default token group); and every
+// channel-backed reference of the baseline, discriminators included, must
+// sit only in the reference group.
+func checkFingerprintAuditTarget(t *model.FpAuditTarget) error {
+	baseline, data, err := fingerprint.SelectAuditBaseline(t.ModelKey)
+	if err != nil {
+		return err
+	}
+	if baseline == nil {
+		return common.NewMessage("Model {{model}} has no baseline that can be audited", map[string]any{"model": t.ModelKey})
+	}
+	group := cmp.Or(t.AuditGroup, "default")
+	check := fingerprint.CurrentDeps().AuditGroupCheck
+	if check == nil {
+		return common.NewMessage("End-to-end audits are not configured")
+	}
+	tokenGroup := fingerprint.DefaultAuditTokenGroup()
+	account, err := model.GetActiveFpAuditAccount(group)
+	if err != nil {
+		return err
+	}
+	if account != nil {
+		tokenGroup = account.TokenGroup
+	}
+	if err := check(group, tokenGroup); err != nil {
+		return err
+	}
+	ids := []int64{baseline.ReferenceId}
+	for _, d := range data.Discriminators {
+		ids = append(ids, d.ReferenceID)
+	}
+	refs, err := model.GetFpReferencesByIDs(ids)
+	if err != nil {
+		return err
+	}
+	var channels []int
+	for _, ref := range refs {
+		if ref.ChannelId > 0 {
+			channels = append(channels, ref.ChannelId)
+		}
+	}
+	return fingerprint.CheckReferenceChannelGroups(channels)
+}
+
+// DeleteFingerprintAuditTarget deletes audit target :id unless it has
+// active runs. Deleting a target whose model has a public state annotates
+// that state in the log.
+func DeleteFingerprintAuditTarget(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	target, ok := loadFingerprintAuditTarget(c, id)
+	if !ok {
+		return
+	}
+	if err := model.DeleteFpAuditTarget(id); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if target.Enabled {
+		answerFingerprintAuditStop(c, target.ModelKey, gin.H{"id": id})
+		return
+	}
+	common.ApiSuccessT(c, "Deleted successfully", gin.H{"id": id})
+}
+
+// answerFingerprintAuditStop answers a target disabled or deleted after
+// its write: when the model has a public state, it first appends the
+// fixed annotation to the model's latest state_change entry (ds §4.4). A
+// failed annotation does not undo the write; the answer says so, and root
+// can add it on the log page.
+func answerFingerprintAuditStop(c *gin.Context, modelKey string, data any) {
+	statuses, err := model.ListFpModelStatuses()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	latest := model.FpLogIndexNone
+	for _, st := range statuses {
+		if st.ModelKey == modelKey {
+			latest = max(latest, st.StateLogIndex)
+		}
+	}
+	if latest < 0 {
+		common.ApiSuccess(c, data)
+		return
+	}
+	if _, err := fingerprint.AppendAnnotation(c.Request.Context(), latest, fingerprintAuditStopNote); err != nil {
+		common.SysError(common.LogText("fingerprint: the stop annotation of model %s on log entry %d failed: %v", modelKey, latest, err))
+		common.ApiSuccessT(c, "Audits were stopped, but the transparency log annotation failed; add it on the log page", data)
+		return
+	}
+	common.ApiSuccessT(c, fingerprintAuditStopNote, data)
+}
+
+// loadFingerprintAuditTarget loads a target, answering the request itself
+// when it cannot.
+func loadFingerprintAuditTarget(c *gin.Context, id int64) (*model.FpAuditTarget, bool) {
+	target, err := model.GetFpAuditTarget(id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorT(c, "Audit target {{id}} was not found", map[string]any{"id": id})
+		return nil, false
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return nil, false
+	}
+	return target, true
+}
+
+// fingerprintAuditRequest is the body of POST /audit-targets/:id/audit:
+// window_minutes for a manual audit, or eval for lab evaluation runs.
+type fingerprintAuditRequest struct {
+	WindowMinutes int                        `json:"window_minutes"`
+	Eval          *fingerprintEvalRunRequest `json:"eval"`
+}
+
+// fingerprintEvalRunRequest asks for count evaluation runs of a scenario
+// (dr §26.2), spacing_seconds apart.
+type fingerprintEvalRunRequest struct {
+	Scenario       string `json:"scenario"`
+	Count          int    `json:"count"`
+	AuditGroup     string `json:"audit_group"`
+	WindowMinutes  int64  `json:"window_minutes"`
+	CountBatchUse  *bool  `json:"count_batch_use"`
+	SpacingSeconds int64  `json:"spacing_seconds"`
+}
+
+// StartFingerprintAudit queues a manual end-to-end audit of target :id,
+// due a minute from now; on a lab instance, with eval, the evaluation runs
+// instead.
+func StartFingerprintAudit(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req fingerprintAuditRequest
+	present, err := decodeFingerprintRequest(c, &req)
+	if err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if !fingerprintAuditsEnabled(c) {
+		return
+	}
+	if req.Eval == nil {
+		runID, err := fingerprint.EnqueueManualAudit(id, req.WindowMinutes)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccessT(c, "Audit queued", gin.H{"run_id": runID})
+		return
+	}
+	if present["window_minutes"] || req.Eval.WindowMinutes < 0 || req.Eval.WindowMinutes > 24*60 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	opts := fingerprint.AuditRunOptions{Scenario: req.Eval.Scenario, AuditGroup: req.Eval.AuditGroup,
+		WindowSeconds: req.Eval.WindowMinutes * 60, CountBatchUse: req.Eval.CountBatchUse == nil || *req.Eval.CountBatchUse}
+	runIDs, err := fingerprint.StartEvalRuns(id, opts, req.Eval.Count, req.Eval.SpacingSeconds)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccessT(c, "Audit queued", gin.H{"run_ids": runIDs})
+}
+
+// StartFingerprintConfirm queues a manual confirm audit of target :id's
+// model, or joins its pending or running one (created false).
+func StartFingerprintConfirm(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct{}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if !fingerprintAuditsEnabled(c) {
+		return
+	}
+	target, ok := loadFingerprintAuditTarget(c, id)
+	if !ok {
+		return
+	}
+	runID, created, err := fingerprint.EnqueueConfirmAudit(fingerprint.ConfirmRequest{ModelKey: target.ModelKey, Trigger: model.FpTriggerManual})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccessT(c, "Confirm audit queued", gin.H{"run_id": runID, "created": created})
+}
+
+// fingerprintMaxDiagnosedChannels bounds the channel ids of one request.
+const fingerprintMaxDiagnosedChannels = 64
+
+// StartFingerprintChannelDiagnosis queues a manual diagnosis of target
+// :id's channels ({channel_ids?}: the given candidates, else the planner's
+// choice).
+func StartFingerprintChannelDiagnosis(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		ChannelIDs []int `json:"channel_ids"`
+	}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if len(req.ChannelIDs) > fingerprintMaxDiagnosedChannels || slices.ContainsFunc(req.ChannelIDs, func(id int) bool { return id <= 0 }) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if !fingerprintAuditsEnabled(c) {
+		return
+	}
+	target, ok := loadFingerprintAuditTarget(c, id)
+	if !ok {
+		return
+	}
+	runIDs, err := fingerprint.EnqueueChannelDiagnosis(fingerprint.ChannelDiagRequest{
+		ModelKey: target.ModelKey, Trigger: model.FpTriggerManual, ChannelIDs: req.ChannelIDs,
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccessT(c, "Channel diagnosis queued", gin.H{"run_ids": runIDs})
+}
+
+// ListFingerprintChannelDiagnosis lists the latest channel diagnosis of
+// each channel of target :id's model.
+func ListFingerprintChannelDiagnosis(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	diagnoses, err := fingerprint.ListChannelDiagnoses(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, diagnoses)
+}
+
+// fingerprintCancellableKinds are the run kinds root may cancel here.
+var fingerprintCancellableKinds = []string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift}
+
+// CancelFingerprintRun cancels audit run :id while it is pending or
+// running. A run that already sent a probe is finalized by its next tick
+// and logged INCONCLUSIVE with abort reason cancelled.
+func CancelFingerprintRun(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	run, ok := loadFingerprintRun(c, id)
+	if !ok {
+		return
+	}
+	if !slices.Contains(fingerprintCancellableKinds, run.Kind) {
+		common.ApiErrorT(c, "Fingerprint run {{id}} is not an audit run", map[string]any{"id": id})
+		return
+	}
+	cancelled, err := model.CancelFpRun(id, fingerprint.AuditStopCancelled)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !cancelled {
+		common.ApiErrorT(c, "Fingerprint run {{id}} has already finished", map[string]any{"id": id})
+		return
+	}
+	common.ApiSuccessT(c, "Cancellation requested", gin.H{"run_id": id, "status": model.FpRunStatusCancelled})
+}
+
+// fingerprintRunRequestResponse is a request row of a run with its site
+// request id, for a manual lookup by root (the model struct hides it).
+type fingerprintRunRequestResponse struct {
+	model.FpRunRequest
+	SiteRequestId string `json:"site_request_id"`
+}
+
+// ListFingerprintRunRequests lists the request rows of run :id: due times,
+// states and charges, never a probe or answer text.
+func ListFingerprintRunRequests(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	if _, ok := loadFingerprintRun(c, id); !ok {
+		return
+	}
+	rows, err := model.ListFpRunRequests(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]fingerprintRunRequestResponse, len(rows))
+	for i, r := range rows {
+		items[i] = fingerprintRunRequestResponse{FpRunRequest: r, SiteRequestId: r.SiteRequestId}
+	}
+	common.ApiSuccess(c, items)
+}
+
+// fingerprintModelStatusResponse is a model's state on one path, its JSON
+// columns passed through as JSON.
+type fingerprintModelStatusResponse struct {
+	model.FpModelStatus
+	PurityFlags common.RawMessage `json:"purity_flags"`
+	MixEstimate common.RawMessage `json:"mix_estimate"`
+	Attribution common.RawMessage `json:"attribution"`
+	Layers      common.RawMessage `json:"layers"`
+	Notes       common.RawMessage `json:"notes"`
+}
+
+// ListFingerprintModelStatus lists every model's state on each path, with
+// its reason, open review, e-value and alarm.
+func ListFingerprintModelStatus(c *gin.Context) {
+	statuses, err := model.ListFpModelStatuses()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]fingerprintModelStatusResponse, len(statuses))
+	for i, st := range statuses {
+		items[i] = fingerprintModelStatusResponse{FpModelStatus: st,
+			PurityFlags: fingerprintStoredJSON(st.PurityFlags), MixEstimate: fingerprintStoredJSON(st.MixEstimate),
+			Attribution: fingerprintStoredJSON(st.Attribution), Layers: fingerprintStoredJSON(st.Layers),
+			Notes: fingerprintStoredJSON(st.Notes)}
+	}
+	common.ApiSuccess(c, items)
+}
+
+// fingerprintIncidentResponse is an incident with its JSON columns passed
+// through as JSON.
+type fingerprintIncidentResponse struct {
+	model.FpIncident
+	TriggerRunIds common.RawMessage `json:"trigger_run_ids"`
+	Actions       common.RawMessage `json:"actions"`
+	LogIndexes    common.RawMessage `json:"log_indexes"`
+}
+
+func fingerprintIncidentView(inc *model.FpIncident) fingerprintIncidentResponse {
+	return fingerprintIncidentResponse{FpIncident: *inc, TriggerRunIds: fingerprintStoredJSON(inc.TriggerRunIds),
+		Actions: fingerprintStoredJSON(string(inc.Actions)), LogIndexes: fingerprintStoredJSON(inc.LogIndexes)}
+}
+
+// ListFingerprintIncidents pages through the incidents, newest first
+// (?model_key=, exact).
+func ListFingerprintIncidents(c *gin.Context) {
+	modelKey := c.Query("model_key")
+	if len(modelKey) > fingerprintMaxModelKeyBytes {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	pageInfo := logPageQuery(c)
+	incidents, total, err := model.ListFpIncidents(modelKey, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]fingerprintIncidentResponse, len(incidents))
+	for i := range incidents {
+		items[i] = fingerprintIncidentView(&incidents[i])
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(items)
+	common.ApiSuccess(c, pageInfo)
+}
+
+// GetFingerprintIncident answers incident :id with its actions and log
+// indexes.
+func GetFingerprintIncident(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	answerFingerprintIncident(c, id)
+}
+
+// answerFingerprintIncident answers incident id, or that it was not found.
+func answerFingerprintIncident(c *gin.Context, id int64) {
+	inc, err := model.GetFpIncident(id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		common.ApiErrorT(c, "Incident {{id}} was not found", map[string]any{"id": id})
+		return
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, fingerprintIncidentView(inc))
+}
+
+// AddFingerprintIncidentAction records root's action on incident :id
+// ({action, note}); the note is public and must pass the public-note
+// check. After genesis the action is logged as an incident entry.
+func AddFingerprintIncidentAction(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		Note   string `json:"note"`
+	}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if err := fingerprint.AddIncidentAction(c.Request.Context(), id, req.Action, req.Note, fingerprintNow()); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	answerFingerprintIncident(c, id)
+}
+
+// ResolveFingerprintIncident marks incident :id handled ({note?}, public)
+// and refreshes its model's state.
+func ResolveFingerprintIncident(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Note string `json:"note"`
+	}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if err := fingerprint.ResolveIncident(c.Request.Context(), id, req.Note, fingerprintNow()); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	answerFingerprintIncident(c, id)
+}
+
+// Bounds of GET /budget?days=.
+const (
+	fingerprintBudgetDefaultDays = 7
+	fingerprintBudgetMaxDays     = 60
+)
+
+// GetFingerprintBudget answers the budget ledger of the last days (?days=,
+// 1 to 60, today included) and the caps in force.
+func GetFingerprintBudget(c *gin.Context) {
+	days := fingerprintBudgetDefaultDays
+	if text := c.Query("days"); text != "" {
+		n, err := strconv.Atoi(text)
+		if err != nil || n < 1 || n > fingerprintBudgetMaxDays {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		days = n
+	}
+	today := fingerprint.BudgetDayStart(fingerprintNow())
+	from := today - int64(days-1)*86400
+	rows, err := model.ListFpBudgetDays(from, today)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	caps := fingerprint.CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
+	common.ApiSuccess(c, gin.H{
+		"today": today,
+		"from":  from,
+		"days":  rows,
+		"caps":  gin.H{"e2e_tokens": caps.E2E.Tokens, "reference_tokens": caps.Reference.Tokens},
+	})
+}
+
+// StartFingerprintDriftCheck queues a drift check of baseline :id now, or
+// answers its pending or running one (created false).
+func StartFingerprintDriftCheck(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	if !fingerprintAuditsEnabled(c) {
+		return
+	}
+	runID, created, err := fingerprint.EnqueueDriftCheck(id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccessT(c, "Drift check queued", gin.H{"run_id": runID, "created": created})
+}
+
+// DeriveFingerprintBaselineFC derives from baseline :id the baseline that
+// counts empty FC answers as invalid (deployment step 2, before genesis).
+// No upstream request is made.
+func DeriveFingerprintBaselineFC(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	baselineID, err := fingerprint.DeriveBaselineFCEmptyInvalid(c.Request.Context(), id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"baseline_id": baselineID, "derived_from": id})
+}
+
+// fingerprintLineupPoolRequest is the body of the LINEUP pool endpoints;
+// options left zero take the settings.
+type fingerprintLineupPoolRequest struct {
+	PlanHash string                        `json:"plan_hash"`
+	Options  fingerprint.LineupPoolOptions `json:"options"`
+}
+
+// PlanFingerprintLineupPool estimates the LINEUP pool generation of
+// reference :id without calling any upstream.
+func PlanFingerprintLineupPool(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Options fingerprint.LineupPoolOptions `json:"options"`
+	}
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	ref, ok := loadFingerprintReference(c, id)
+	if !ok {
+		return
+	}
+	plan, err := fingerprint.PlanLineupPool(ref, req.Options, nil)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, plan)
+}
+
+// StartFingerprintLineupPool confirms a LINEUP pool plan: it recomputes
+// the plan, refuses on a hash mismatch, creates the lineup_pool run and
+// queues it on the fingerprint_register task (one registration at a time).
+func StartFingerprintLineupPool(c *gin.Context) {
+	id, ok := fingerprintPathID(c)
+	if !ok {
+		return
+	}
+	var req fingerprintLineupPoolRequest
+	if _, err := decodeFingerprintRequest(c, &req); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if !fingerprintPlanHashValid(req.PlanHash) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if !fingerprintAuditsEnabled(c) {
+		return
+	}
+	active, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if active != nil {
+		common.ApiError(c, errFingerprintRegistrationRunning)
+		return
+	}
+	ref, ok := loadFingerprintReference(c, id)
+	if !ok {
+		return
+	}
+	plan, err := fingerprint.PlanLineupPool(ref, req.Options, nil)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if plan.Hash != req.PlanHash {
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("The estimate has changed, please review it again"), gin.H{"data": plan})
+		return
+	}
+	run, err := fingerprint.NewLineupPoolRun(ref, plan)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.CreateFpRun(run); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	task, ok := enqueueFingerprintRegistration(c, run, plan.Hash, fingerprintLineupOptions(plan.MaxUSD))
+	if !ok {
+		return
+	}
+	common.ApiSuccessT(c, "LINEUP pool generation started in the background", gin.H{
+		"run_id": run.Id, "task_id": task.TaskID, "status": task.Status, "plan": plan,
+	})
+}
+
+// fingerprintLineupOptions are the registration options a lineup_pool run
+// stores (NewLineupPoolRun); the task payload copies them.
+func fingerprintLineupOptions(maxUSD float64) fingerprint.RegistrationOptions {
+	return fingerprint.RegistrationOptions{Layers: []string{fingerprint.LayerLineup}, KBFDomains: []string{}, MaxUSD: maxUSD}
+}
+
+// fingerprintPlanHashValid reports whether text is a plan hash: a
+// lower-case hex SHA-256.
+func fingerprintPlanHashValid(text string) bool {
+	_, err := hex.DecodeString(text)
+	return err == nil && len(text) == 64 && strings.ToLower(text) == text
+}
+
+// fingerprintMaxBatchIDBytes bounds a batch id in a path.
+const fingerprintMaxBatchIDBytes = 64
+
+// fingerprintBatchID reads the :batch_id path parameter, answering the
+// request itself when it is empty or too long.
+func fingerprintBatchID(c *gin.Context) (string, bool) {
+	batchID := c.Param("batch_id")
+	if batchID == "" || len(batchID) > fingerprintMaxBatchIDBytes {
+		common.ApiErrorT(c, "Invalid parameters")
+		return "", false
+	}
+	return batchID, true
+}
+
+// GetFingerprintBatchReview answers the draft LINEUP batch :batch_id with
+// its decrypted sessions for root's spot check. Root browser session only;
+// never cached.
+func GetFingerprintBatchReview(c *gin.Context) {
+	batchID, ok := fingerprintBatchID(c)
+	if !ok {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	review, err := fingerprint.GetLineupReview(batchID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, review)
+}
+
+// ReviewFingerprintBatch applies root's decision on the draft LINEUP batch
+// :batch_id ({approve} or {drop: [session ids]}); a drop rebuilds the
+// batch without those sessions under a new id, which needs its own review.
+func ReviewFingerprintBatch(c *gin.Context) {
+	batchID, ok := fingerprintBatchID(c)
+	if !ok {
+		return
+	}
+	var decision fingerprint.LineupReviewDecision
+	if _, err := decodeFingerprintRequest(c, &decision); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	rebuilt, err := fingerprint.ReviewLineupBatch(batchID, decision, c.GetInt("id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"batch_id": batchID, "approved": decision.Approve, "rebuilt_batch_id": rebuilt})
 }
 
 // ---------------------------------------------------------------------------
