@@ -373,6 +373,16 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 			})
 
 			t.Run("admin handlers", func(t *testing.T) {
+				// Run alone, the subtest makes the log itself, with the keys
+				// of the log genesis subtest.
+				initialized, err := fingerprint.LogInitialized()
+				require.NoError(t, err)
+				if !initialized {
+					setFingerprintLogTestKeys(t, 0x11)
+					setFeature(true)
+					_, err := initFingerprintLog(context.Background())
+					require.NoError(t, err)
+				}
 				// A new anchor key, so set_anchor_key has a change to log.
 				setFingerprintLogTestKeys(t, 0x22)
 				root := &model.User{Username: "fp-handler-root", Password: "password-placeholder", Role: common.RoleRootUser,
@@ -385,15 +395,13 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					MessageParams map[string]any `json:"message_params"`
 					Data          map[string]any `json:"data"`
 				}
-				call := func(handler gin.HandlerFunc, method, body string, id int64) reply {
+				serve := func(handler gin.HandlerFunc, method, target, body string, params gin.Params) (*httptest.ResponseRecorder, reply) {
 					t.Helper()
 					recorder := httptest.NewRecorder()
 					c, _ := gin.CreateTestContext(recorder)
-					c.Request = httptest.NewRequest(method, "/api/fingerprints/admin", strings.NewReader(body))
+					c.Request = httptest.NewRequest(method, target, strings.NewReader(body))
 					c.Request.Header.Set("Content-Type", "application/json")
-					if id != 0 {
-						c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(id, 10)}}
-					}
+					c.Params = params
 					c.Set("id", root.Id)
 					c.Set("role", common.RoleRootUser)
 					c.Set("username", root.Username)
@@ -401,6 +409,15 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 					var r reply
 					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &r))
+					return recorder, r
+				}
+				call := func(handler gin.HandlerFunc, method, body string, id int64) reply {
+					t.Helper()
+					var params gin.Params
+					if id != 0 {
+						params = gin.Params{{Key: "id", Value: strconv.FormatInt(id, 10)}}
+					}
+					_, r := serve(handler, method, "/api/fingerprints/admin", body, params)
 					return r
 				}
 				lastAudit := func(action string) model.AuditLog {
@@ -436,12 +453,66 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [4]any{root.Id, "Changed transparency log keys: set_anchor_key", `"set_anchor_key"`, `"` + anchor.KeyID + `"`},
 					[4]any{audit.UserId, audit.Content, param(audit, "action"), param(audit, "key_id")})
 
+				logSize := func() int64 {
+					t.Helper()
+					size, _, err := fingerprint.LogTreeHead()
+					require.NoError(t, err)
+					return size
+				}
+
+				// An annotation names its target: a missing or null target
+				// is refused, never taken as the genesis entry.
+				before := logSize()
+				for _, body := range []string{`{"note":"Synthetic note"}`, `{"target_log_index":null,"note":"Synthetic note"}`} {
+					r := call(AddFingerprintLogAnnotation, http.MethodPost, body, 0)
+					assert.Equal(t, [2]any{false, "Invalid parameters"}, [2]any{r.Success, r.MessageKey}, body)
+				}
+				assert.Equal(t, before, logSize())
+				r := call(AddFingerprintLogAnnotation, http.MethodPost, `{"target_log_index":0,"note":"Synthetic note"}`, 0)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, before+1, logSize())
+
+				// A batch id is bounded before any lookup.
+				for batchID, key := range map[string]string{
+					strings.Repeat("b", 65): "Invalid parameters",
+					"synthetic-batch":       "Probe batch {{batch_id}} is not a draft",
+				} {
+					_, r := serve(DiscardFingerprintBatch, http.MethodPost, "/api/fingerprints/admin", ``, gin.Params{{Key: "batch_id", Value: batchID}})
+					assert.Equal(t, [2]any{false, key}, [2]any{r.Success, r.MessageKey}, batchID)
+				}
+
+				// The evaluation bundle: a download needs a model and a
+				// method version and has no file headers when refused; an
+				// upload is bounded (the request reader stops past one byte
+				// over the limit, the import at the limit) and must be the
+				// canonical bundle; a refused upload appends nothing.
+				for target, key := range map[string]string{
+					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model":                                      "Invalid parameters",
+					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model&method_version=v9&checkpoint_size=-1": "Invalid parameters",
+					"/api/fingerprints/admin/evals/bundle?model=synthetic-stop-model&method_version=v9":                    "No finished evaluation runs for model {{model}} under method version {{version}}",
+				} {
+					recorder, r := serve(GetFingerprintEvalBundle, http.MethodGet, target, ``, nil)
+					assert.Equal(t, [2]any{false, key}, [2]any{r.Success, r.MessageKey}, target)
+					assert.Empty(t, recorder.Header().Get("Content-Disposition"), target)
+					assert.Empty(t, recorder.Header().Get("X-Fingerprint-Bundle-Sha256"), target)
+				}
+				before = logSize()
+				for size, key := range map[int]string{
+					fingerprint.EvalBundleMaxBytes:     "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1",
+					fingerprint.EvalBundleMaxBytes + 1: "The evaluation bundle is too large",
+					fingerprint.EvalBundleMaxBytes + 2: "The evaluation bundle is too large",
+				} {
+					_, r := serve(ImportFingerprintEvalBundle, http.MethodPost, "/api/fingerprints/admin/evals/import", strings.Repeat("x", size), nil)
+					assert.Equal(t, [2]any{false, key}, [2]any{r.Success, r.MessageKey}, size)
+				}
+				assert.Equal(t, before, logSize())
+
 				// Target validation, and the baseline check of an enabled
 				// target; a disabled target is saved without it.
 				for body, key := range map[string]string{
 					`{"model_key":"bad model","enabled":false}`:                         "Model name {{model}} is invalid",
 					`{"model_key":"synthetic-stop-model","family":"other"}`:             "Vendor must be openai, anthropic or google",
-					`{"model_key":"synthetic-stop-model","audit_protocol":"smtp"}`:      "Audit protocol {{protocol}} is not supported",
+					`{"model_key":"synthetic-stop-model","audit_protocol":"smtp"}`:      "Invalid parameters",
 					`{"model_key":"synthetic-stop-model","audits_per_day":49}`:          "Field {{field}} must be between {{min}} and {{max}}",
 					`{"model_key":"synthetic-stop-model","audit_group":"default"}`:      "Model {{model}} has no baseline that can be audited",
 					`{"model_key":"synthetic-stop-model","unknown_field":true}`:         "Invalid request parameters: {{error}}",
@@ -454,13 +525,17 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.True(t, created.Success, created.MessageKey)
 				targetID := int64(created.Data["id"].(float64))
 				assert.Equal(t, [2]any{"synthetic-stop-model", false}, [2]any{created.Data["public_name"], created.Data["enabled"]}, "the public name defaults to the model")
-				r := call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":true}`, targetID)
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":true}`, targetID)
 				assert.Equal(t, [2]any{"Model {{model}} has no baseline that can be audited", map[string]any{"model": "synthetic-stop-model"}},
 					[2]any{r.MessageKey, r.MessageParams})
 
-				// Audits refuse to start while the feature is off.
+				// Audits refuse to start while the feature is off, and a
+				// LINEUP pool generation refuses to resume.
 				setFeature(false)
 				planHash := strings.Repeat("a", 64)
+				lineupRun := &model.FpRun{Kind: model.FpRunKindLineupPool, ModelKey: "synthetic-stop-model", Status: model.FpRunStatusFailed,
+					Progress: `{"plan_hash":"` + planHash + `","options":{"layers":["lineup"],"kbf_domains":[],"max_usd":1}}`, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(lineupRun))
 				for name, start := range map[string]func() reply{
 					"audit":   func() reply { return call(StartFingerprintAudit, http.MethodPost, `{}`, targetID) },
 					"confirm": func() reply { return call(StartFingerprintConfirm, http.MethodPost, `{}`, targetID) },
@@ -469,6 +544,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					"lineup": func() reply {
 						return call(StartFingerprintLineupPool, http.MethodPost, `{"plan_hash":"`+planHash+`"}`, 1)
 					},
+					"lineup resume": func() reply { return call(ResumeFingerprintRegistration, http.MethodPost, `{}`, lineupRun.Id) },
 				} {
 					r := start()
 					assert.Equal(t, [2]any{false, "Model fingerprint audits are disabled"}, [2]any{r.Success, r.MessageKey}, name)
@@ -476,22 +552,37 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				var runs int64
 				require.NoError(t, db.Model(&model.FpRun{}).Where("audit_target_id = ?", targetID).Count(&runs).Error)
 				assert.Zero(t, runs, "a refused start queues nothing")
+				registering, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
+				require.NoError(t, err)
+				assert.Nil(t, registering, "a refused resume queues nothing")
+
+				// A framing measurement serves passive statistics only, and
+				// only an OpenAI reference has a token framing.
+				framingRef := &model.FpReference{ModelKey: "synthetic-framing-model", SourceType: "official", Vendor: "anthropic", Enabled: true}
+				require.NoError(t, db.Create(framingRef).Error)
+				prefix := operation_setting.FingerprintOptionKeyPrefix
+				t.Cleanup(func() {
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "passive_sample_rate": "0.05"}))
+				})
+				for _, state := range []struct{ enabled, rate string }{{"false", "0.05"}, {"true", "0"}} {
+					setFeature(state.enabled == "true")
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "passive_sample_rate": state.rate}))
+					r := call(StartFingerprintFraming, http.MethodPost, `{"plan_hash":"`+planHash+`"}`, framingRef.Id)
+					assert.Equal(t, [2]any{false, "Passive statistics are disabled"}, [2]any{r.Success, r.MessageKey}, state)
+				}
+				setFeature(false)
+				r = call(GetFingerprintFraming, http.MethodGet, ``, framingRef.Id)
+				assert.Equal(t, [2]any{false, "The token framing of this reference is not available"}, [2]any{r.Success, r.MessageKey})
 
 				// Stopping the audits of a model with a public state
 				// annotates its last state entry; a model without one, or a
 				// disabled target, appends nothing.
-				logSize := func() int64 {
-					t.Helper()
-					size, _, err := fingerprint.LogTreeHead()
-					require.NoError(t, err)
-					return size
-				}
 				enable := func(id int64) {
 					t.Helper()
 					require.NoError(t, model.UpdateFpAuditTarget(id, map[string]any{"enabled": true}))
 				}
 				enable(targetID)
-				before := logSize()
+				before = logSize()
 				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":false}`, targetID)
 				assert.Equal(t, [3]any{true, "", false}, [3]any{r.Success, r.MessageKey, r.Data["enabled"]}, "no public state yet")
 				assert.Equal(t, before, logSize())
@@ -557,6 +648,72 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.False(t, r.Success, "a retired account is not retired twice")
 				assert.Equal(t, int64(1), countAudits("fingerprint.audit_account.retire"))
 
+				// Checking an active account stores the outcome of the run
+				// start check: a stop reason with its message when the run
+				// could not start, the failure class of GET /v1/models, or
+				// ok with the number of models listed.
+				r = call(CreateFingerprintAuditAccount, http.MethodPost, `{"username":"fpaudit3","group":"default","token_name":"synthetic audit"}`, 0)
+				require.True(t, r.Success, r.Message)
+				third := r.Data["account"].(map[string]any)
+				thirdID := int64(third["id"].(float64))
+				checked := func(id int64, status string, problem any, models float64) {
+					t.Helper()
+					r := call(CheckFingerprintAuditAccount, http.MethodPost, `{}`, id)
+					require.True(t, r.Success, r.MessageKey)
+					assert.Equal(t, [3]any{status, problem, models}, [3]any{r.Data["status"], r.Data["problem"], r.Data["models_listed"]})
+					assert.Equal(t, status, r.Data["account"].(map[string]any)["last_check_status"])
+					stored, err := model.GetFpAuditAccount(id)
+					require.NoError(t, err)
+					assert.Equal(t, status, stored.LastCheckStatus)
+				}
+				checked(thirdID, fingerprint.AuditStopStopped,
+					map[string]any{"key": "The public API base URL of end-to-end audits is not configured"}, 0)
+				var models atomic.Int64 // the status GET /v1/models answers
+				models.Store(http.StatusOK)
+				gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.URL.Path != "/v1/models" {
+						http.NotFound(w, req)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(int(models.Load()))
+					if models.Load() == http.StatusOK {
+						_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m-1"},{"id":"m-2"}]}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"error":{"message":"synthetic refusal","type":"invalid_request_error"}}`))
+				}))
+				t.Cleanup(gateway.Close)
+				lab := fingerprintDeps(gateway.URL)
+				lab.Now = deps.Now
+				fingerprint.Configure(lab)
+				checked(thirdID, "ok", nil, 2)
+				models.Store(http.StatusUnauthorized)
+				checked(thirdID, string(fingerprint.FailureUnauthorized), nil, 0)
+				fingerprint.Configure(deps)
+				require.NoError(t, db.Model(&model.User{}).Where("id = ?", int(third["user_id"].(float64))).Update("group", "vip").Error)
+				checked(thirdID, fingerprint.AuditStopAccountTampered,
+					map[string]any{"key": "Audit account {{id}} no longer matches its user and token ({{field}})",
+						"params": map[string]any{"id": float64(thirdID), "field": "user.group"}}, 0)
+
+				// Checking a retired account whose token is still live
+				// revokes that token and writes no check status.
+				firstAccount, err := model.GetFpAuditAccount(firstID)
+				require.NoError(t, err)
+				live := &model.Token{UserId: firstAccount.UserId, Name: "synthetic live", Key: "synthetic-live-token-key", Status: common.TokenStatusEnabled}
+				require.NoError(t, db.Create(live).Error)
+				require.NoError(t, db.Model(&model.FpAuditAccount{}).Where("id = ?", firstID).Update("token_id", live.Id).Error)
+				firstAccount.TokenId = live.Id
+				view, err := fingerprintAuditAccountView(firstAccount)
+				require.NoError(t, err)
+				assert.True(t, view.OldTokenLive)
+				r = call(CheckFingerprintAuditAccount, http.MethodPost, `{}`, firstID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{model.FpAuditAccountStatusRetired, false, ""}, [3]any{r.Data["status"],
+					r.Data["account"].(map[string]any)["old_token_live"], r.Data["account"].(map[string]any)["last_check_status"]})
+				_, err = model.GetTokenById(live.Id)
+				assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
 				// The overview: the log exists, and each missing piece is a
 				// warning; a root that a webhook reaches clears its warning.
 				overview := func() []any {
@@ -570,6 +727,25 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Subset(t, warnings, []any{fingerprint.OverviewWarningMethodWithoutAudit, fingerprint.OverviewWarningE2EBaseURLMissing,
 					fingerprint.OverviewWarningFillersNotConfigured, fingerprint.OverviewWarningRootNoticeUnreachable})
 				assert.NotContains(t, warnings, fingerprint.OverviewWarningLogNotInitialized)
+				// The base URL flag is the setting's; a lab origin is not a
+				// base URL, but audits need none while it overrides it.
+				e2e := func() map[string]any {
+					t.Helper()
+					r := call(GetFingerprintAdminStatus, http.MethodGet, ``, 0)
+					require.True(t, r.Success, r.MessageKey)
+					return r.Data["e2e"].(map[string]any)
+				}
+				assert.Equal(t, map[string]any{"base_url_configured": false, "policy": "", "lab_override_active": false}, e2e())
+				fingerprint.Configure(lab)
+				assert.Equal(t, map[string]any{"base_url_configured": false, "policy": string(fingerprint.OriginPolicyLab), "lab_override_active": true}, e2e())
+				assert.NotContains(t, overview(), fingerprint.OverviewWarningE2EBaseURLMissing)
+				fingerprint.Configure(deps)
+				t.Cleanup(func() {
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "e2e_base_url": ""}))
+				})
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "e2e_base_url": "https://api.example.com"}))
+				assert.Equal(t, map[string]any{"base_url_configured": true, "policy": string(fingerprint.OriginPolicyPublic), "lab_override_active": false}, e2e())
+				assert.NotContains(t, overview(), fingerprint.OverviewWarningE2EBaseURLMissing)
 				root.SetSetting(dto.UserSetting{NotifyType: dto.NotifyTypeWebhook, WebhookUrl: "https://hooks.example.test/notify"})
 				require.NoError(t, db.Model(root).Update("setting", root.Setting).Error)
 				assert.NotContains(t, overview(), fingerprint.OverviewWarningRootNoticeUnreachable)

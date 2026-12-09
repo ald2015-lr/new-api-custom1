@@ -85,9 +85,10 @@ type OverviewLog struct {
 	LastConfirmedAnchorAt int64 `json:"last_confirmed_anchor_at"`
 }
 
-// OverviewE2E is where end-to-end audits go: whether the base URL (or the
-// lab origin) resolves, its network policy ("" when it does not), and
-// whether a lab origin overrides the base URL.
+// OverviewE2E is where end-to-end audits go: whether the e2e_base_url
+// setting holds a valid base URL, the network policy of the resolved
+// target ("" when nothing resolves), and whether a lab origin overrides
+// the base URL.
 type OverviewE2E struct {
 	BaseURLConfigured bool   `json:"base_url_configured"`
 	Policy            string `json:"policy"`
@@ -142,7 +143,6 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	deps := CurrentDeps()
 	o := AdminOverview{Enabled: s.Enabled, PublicLogEnabled: s.PublicLogEnabled, BudgetToday: []OverviewBudget{},
 		Fillers: OverviewFillersNotConfigured, Warnings: []string{}}
-	warn := func(code string) { o.Warnings = append(o.Warnings, code) }
 
 	version, err := model.GetActiveFpMethodVersion()
 	if err != nil {
@@ -156,23 +156,47 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 		o.Method.HasAuditSuite = def.Suite.Audit != nil
 	}
-	if !o.Method.HasAuditSuite {
-		warn(OverviewWarningMethodWithoutAudit)
-	}
 
-	overdue, err := overviewLog(&o.Log, now)
+	// The log. The anchors are overdue by the anchor task's rule: the newest
+	// confirmed Rekor anchor, or the log's creation when there is none, is
+	// more than 36 hours old.
+	anchorOverdue := false
+	state, err := model.GetFpLogState(model.DB)
 	if err != nil {
 		return o, err
 	}
-	if !o.Log.Initialized {
-		warn(OverviewWarningLogNotInitialized)
+	if state != nil {
+		o.Log.Initialized, o.Log.TreeSize = true, state.TreeSize
+		checkpoint, err := model.GetLatestFpCheckpoint()
+		if err != nil {
+			return o, err
+		}
+		if checkpoint != nil {
+			o.Log.LatestCheckpointAt = checkpoint.CreatedAt
+		}
+		since := state.CreatedAt
+		for _, kind := range []string{model.FpAnchorKindRekor, model.FpAnchorKindOTS} {
+			anchor, err := model.GetLatestConfirmedFpAnchor(kind)
+			if err != nil {
+				return o, err
+			}
+			if anchor == nil {
+				continue
+			}
+			o.Log.LastConfirmedAnchorAt = max(o.Log.LastConfirmedAnchorAt, anchor.ConfirmedAt)
+			if kind == model.FpAnchorKindRekor {
+				since = anchor.ConfirmedAt
+			}
+		}
+		anchorOverdue = now-since > anchorOverdueAfter
 	}
 
+	// The end-to-end target: the base URL setting itself, and the policy
+	// audits use (a lab origin overrides the setting).
+	o.E2E.BaseURLConfigured = s.E2EBaseURL != "" && operation_setting.ValidateFingerprintE2EBaseURL(s.E2EBaseURL) == nil
 	o.E2E.LabOverrideActive = deps.E2ELabOrigin != ""
 	if target, err := ResolveE2ETarget(s, deps); err == nil {
-		o.E2E.BaseURLConfigured, o.E2E.Policy = true, string(target.Policy)
-	} else {
-		warn(OverviewWarningE2EBaseURLMissing)
+		o.E2E.Policy = string(target.Policy)
 	}
 
 	targets, err := model.ListFpAuditTargets(true)
@@ -192,15 +216,44 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			o.Targets.WithoutActiveAccount++
 		}
 	}
-	if o.Targets.WithoutActiveAccount > 0 {
-		warn(OverviewWarningNoAuditAccount)
+
+	// Today's ledger of every pool, with the caps in force.
+	day := BudgetDayStart(now)
+	days, err := model.ListFpBudgetDays(day, day)
+	if err != nil {
+		return o, err
+	}
+	caps := CurrentBudgetCaps(s)
+	for _, pool := range overviewBudgetPools {
+		b := OverviewBudget{Pool: pool}
+		switch pool {
+		case model.FpBudgetPoolE2E:
+			b.CapTokens = caps.E2E.Tokens
+		case model.FpBudgetPoolReference:
+			b.CapTokens = caps.Reference.Tokens
+		}
+		if i := slices.IndexFunc(days, func(d model.FpBudgetDay) bool { return d.Pool == pool }); i >= 0 {
+			d := days[i]
+			b.ReservedTokens, b.SpentTokens, b.SpentUSD = d.ReservedTokens, d.SpentTokens, d.SpentUsd
+			b.Requests, b.EstimatedRequests = d.Requests, d.EstimatedRequests
+		}
+		o.BudgetToday = append(o.BudgetToday, b)
 	}
 
-	if o.BudgetToday, err = overviewBudget(s, now); err != nil {
+	// The audit runs that have not ended.
+	pending, running := model.FpRunStatusPending, model.FpRunStatusRunning
+	counts, err := model.CountFpRunsByKindStatus(
+		[]string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift},
+		[]string{pending, running})
+	if err != nil {
 		return o, err
 	}
-	if o.Queues, err = overviewQueues(); err != nil {
-		return o, err
+	o.Queues = OverviewQueues{
+		E2EPending:    counts[model.FpRunKindE2E][pending],
+		E2ERunning:    counts[model.FpRunKindE2E][running],
+		ConfirmActive: counts[model.FpRunKindConfirm][pending] + counts[model.FpRunKindConfirm][running],
+		ChannelActive: counts[model.FpRunKindChannel][pending] + counts[model.FpRunKindChannel][running],
+		DriftActive:   counts[model.FpRunKindDrift][pending] + counts[model.FpRunKindDrift][running],
 	}
 
 	baselines, _, err := model.ListFpBaselines("", 0, 0)
@@ -215,18 +268,9 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			o.Baselines.Stale++
 		}
 	}
-	if o.Baselines.Stale > 0 {
-		warn(OverviewWarningBaselineStale)
-	}
 
 	if deps.Fillers != nil {
 		o.Fillers = OverviewFillersConfigured
-	} else {
-		warn(OverviewWarningFillersNotConfigured)
-	}
-
-	if overdue {
-		warn(OverviewWarningAnchorOverdue)
 	}
 
 	drafts, err := model.ListFpProbeBatchesByStatus(model.FpBatchStatusDraft, 0)
@@ -238,9 +282,6 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			o.LineupReviewsPending++
 		}
 	}
-	if o.LineupReviewsPending > 0 {
-		warn(OverviewWarningLineupReviewPending)
-	}
 
 	if err := ctx.Err(); err != nil {
 		return o, err
@@ -249,91 +290,27 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	if err != nil {
 		return o, err
 	}
-	if !reachable {
-		warn(OverviewWarningRootNoticeUnreachable)
+
+	// A missing base URL is no problem while a lab origin overrides it.
+	for _, w := range []struct {
+		on   bool
+		code string
+	}{
+		{!o.Method.HasAuditSuite, OverviewWarningMethodWithoutAudit},
+		{!o.Log.Initialized, OverviewWarningLogNotInitialized},
+		{!o.E2E.BaseURLConfigured && !o.E2E.LabOverrideActive, OverviewWarningE2EBaseURLMissing},
+		{o.Targets.WithoutActiveAccount > 0, OverviewWarningNoAuditAccount},
+		{o.Baselines.Stale > 0, OverviewWarningBaselineStale},
+		{o.Fillers == OverviewFillersNotConfigured, OverviewWarningFillersNotConfigured},
+		{anchorOverdue, OverviewWarningAnchorOverdue},
+		{o.LineupReviewsPending > 0, OverviewWarningLineupReviewPending},
+		{!reachable, OverviewWarningRootNoticeUnreachable},
+	} {
+		if w.on {
+			o.Warnings = append(o.Warnings, w.code)
+		}
 	}
 	return o, nil
-}
-
-// overviewLog fills the log part of the overview and reports whether the
-// anchors are overdue by the anchor task's rule: the newest confirmed
-// Rekor anchor, or the log's creation when there is none, is more than 36
-// hours old.
-func overviewLog(view *OverviewLog, now int64) (overdue bool, err error) {
-	state, err := model.GetFpLogState(model.DB)
-	if err != nil || state == nil {
-		return false, err
-	}
-	view.Initialized, view.TreeSize = true, state.TreeSize
-	checkpoint, err := model.GetLatestFpCheckpoint()
-	if err != nil {
-		return false, err
-	}
-	if checkpoint != nil {
-		view.LatestCheckpointAt = checkpoint.CreatedAt
-	}
-	since := state.CreatedAt
-	for _, kind := range []string{model.FpAnchorKindRekor, model.FpAnchorKindOTS} {
-		anchor, err := model.GetLatestConfirmedFpAnchor(kind)
-		if err != nil {
-			return false, err
-		}
-		if anchor == nil {
-			continue
-		}
-		view.LastConfirmedAnchorAt = max(view.LastConfirmedAnchorAt, anchor.ConfirmedAt)
-		if kind == model.FpAnchorKindRekor {
-			since = anchor.ConfirmedAt
-		}
-	}
-	return now-since > anchorOverdueAfter, nil
-}
-
-// overviewBudget is today's ledger of every pool, with the caps in force.
-func overviewBudget(s *operation_setting.FingerprintSetting, now int64) ([]OverviewBudget, error) {
-	day := BudgetDayStart(now)
-	rows, err := model.ListFpBudgetDays(day, day)
-	if err != nil {
-		return nil, err
-	}
-	caps := CurrentBudgetCaps(s)
-	budget := make([]OverviewBudget, 0, len(overviewBudgetPools))
-	for _, pool := range overviewBudgetPools {
-		b := OverviewBudget{Pool: pool}
-		switch pool {
-		case model.FpBudgetPoolE2E:
-			b.CapTokens = caps.E2E.Tokens
-		case model.FpBudgetPoolReference:
-			b.CapTokens = caps.Reference.Tokens
-		}
-		if i := slices.IndexFunc(rows, func(d model.FpBudgetDay) bool { return d.Pool == pool }); i >= 0 {
-			d := rows[i]
-			b.ReservedTokens, b.SpentTokens, b.SpentUSD = d.ReservedTokens, d.SpentTokens, d.SpentUsd
-			b.Requests, b.EstimatedRequests = d.Requests, d.EstimatedRequests
-		}
-		budget = append(budget, b)
-	}
-	return budget, nil
-}
-
-// overviewQueues counts the pending and running audit runs by kind.
-func overviewQueues() (OverviewQueues, error) {
-	counts, err := model.CountFpRunsByKindStatus(
-		[]string{model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift},
-		[]string{model.FpRunStatusPending, model.FpRunStatusRunning})
-	if err != nil {
-		return OverviewQueues{}, err
-	}
-	active := func(kind string) int64 {
-		return counts[kind][model.FpRunStatusPending] + counts[kind][model.FpRunStatusRunning]
-	}
-	return OverviewQueues{
-		E2EPending:    counts[model.FpRunKindE2E][model.FpRunStatusPending],
-		E2ERunning:    counts[model.FpRunKindE2E][model.FpRunStatusRunning],
-		ConfirmActive: active(model.FpRunKindConfirm),
-		ChannelActive: active(model.FpRunKindChannel),
-		DriftActive:   active(model.FpRunKindDrift),
-	}, nil
 }
 
 // rootNoticesReachable reports whether every enabled root user, and at

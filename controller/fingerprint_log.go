@@ -54,14 +54,27 @@ const (
 	fingerprintLogCacheShort     = "public, max-age=60"
 )
 
+// errFingerprintLogInternal answers an anonymous caller of the public log
+// in place of an error that is not a console message.
+var errFingerprintLogInternal = common.NewMessage("Internal Server Error!")
+
 // fingerprintLogReply answers a public log request: the data in the
 // project envelope with the cache policy while the log is public, or the
-// error. An error is never cached.
+// error. An error is never cached. While the log is public, an anonymous
+// caller only sees the console message of an error: any other error (a
+// database, decode or signer failure, whose text can name hosts, tables or
+// paths) is logged and answered as errFingerprintLogInternal.
 func fingerprintLogReply(c *gin.Context, cache string, data any, err error) {
 	public := c.GetBool(middleware.FingerprintPublicLogContextKey)
 	if err != nil {
 		if public {
 			c.Header("Cache-Control", "no-store")
+			var message *common.Message
+			if !errors.As(err, &message) {
+				common.SysError(common.LogText("fingerprint public log %s failed: %v", c.FullPath(), err))
+				message = errFingerprintLogInternal
+			}
+			err = message
 		}
 		common.ApiError(c, err)
 		return
@@ -151,7 +164,9 @@ func GetFingerprintLogCheckpointBySize(c *gin.Context) {
 // ListFingerprintLogEntries answers the entries with index in [from, to)
 // (?from=&to=&type=&subject=&model=; at most 1000 indexes and 4 MiB of
 // canonical JSON, next_from saying where to continue). The subject and
-// model filters match exactly.
+// model filters match exactly. Only a page of a non-empty range with an
+// explicit to is immutable; without to, the page ends at the current tree
+// size, so it is cached briefly like the checkpoint.
 func ListFingerprintLogEntries(c *gin.Context) {
 	params, ok := fingerprintLogInts(c, "from", "to")
 	if !ok {
@@ -162,8 +177,12 @@ func ListFingerprintLogEntries(c *gin.Context) {
 		fingerprintLogInvalid(c)
 		return
 	}
+	cache := fingerprintLogCacheShort
+	if c.Query("to") != "" && q.To > q.From {
+		cache = fingerprintLogCacheImmutable
+	}
 	page, err := fingerprint.ListLogEntries(q)
-	fingerprintLogReply(c, fingerprintLogCacheImmutable, page, err)
+	fingerprintLogReply(c, cache, page, err)
 }
 
 // GetFingerprintLogEntry answers the entry at :index.
@@ -338,21 +357,27 @@ func ChangeFingerprintLogKeys(c *gin.Context) {
 	common.ApiSuccess(c, change)
 }
 
-// fingerprintAnnotationRequest is the body of POST /log/annotations.
+// fingerprintAnnotationRequest is the body of POST /log/annotations; the
+// target is required.
 type fingerprintAnnotationRequest struct {
-	TargetLogIndex int64  `json:"target_log_index"`
+	TargetLogIndex *int64 `json:"target_log_index"`
 	Note           string `json:"note"`
 }
 
 // AddFingerprintLogAnnotation appends an annotation about an entry, after
-// the public-note check.
+// the public-note check. The target must be named: a permanent public note
+// never defaults to the genesis entry.
 func AddFingerprintLogAnnotation(c *gin.Context) {
 	var req fingerprintAnnotationRequest
 	if _, err := decodeFingerprintRequest(c, &req); err != nil {
 		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
-	entry, err := fingerprint.AppendAnnotation(c.Request.Context(), req.TargetLogIndex, req.Note)
+	if req.TargetLogIndex == nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	entry, err := fingerprint.AppendAnnotation(c.Request.Context(), *req.TargetLogIndex, req.Note)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -363,7 +388,10 @@ func AddFingerprintLogAnnotation(c *gin.Context) {
 // DiscardFingerprintBatch moves the draft probe batch :batch_id to
 // discarded (dt §8.1). A draft was never public, so nothing is logged.
 func DiscardFingerprintBatch(c *gin.Context) {
-	batchID := c.Param("batch_id")
+	batchID, ok := fingerprintBatchID(c)
+	if !ok {
+		return
+	}
 	discarded, err := model.DiscardFpDraftBatch(model.DB, batchID)
 	if err != nil {
 		common.ApiError(c, err)

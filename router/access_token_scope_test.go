@@ -706,7 +706,11 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		{"/api/fingerprints/log/checkpoint", short},
 		{"/api/fingerprints/log/checkpoints?after_size=0&limit=5", short},
 		{fmt.Sprintf("/api/fingerprints/log/checkpoints/%d", size), immutable},
-		{"/api/fingerprints/log/entries?from=0", immutable},
+		{fmt.Sprintf("/api/fingerprints/log/entries?from=0&to=%d", size), immutable},
+		// Without to, or for an empty range, the page depends on the
+		// current tree size.
+		{"/api/fingerprints/log/entries?from=0", short},
+		{fmt.Sprintf("/api/fingerprints/log/entries?from=%d&to=%d", size, size), short},
 		{"/api/fingerprints/log/entries/0", immutable},
 		{fmt.Sprintf("/api/fingerprints/log/proof/inclusion?index=0&size=%d", size), immutable},
 		{fmt.Sprintf("/api/fingerprints/log/proof/consistency?old=1&new=%d", size), immutable},
@@ -745,6 +749,19 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		assert.Contains(t, response.Body.String(), `"success":false`, path)
 		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), path)
 	}
+	response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoints/999", "")
+	assert.Contains(t, response.Body.String(), `"message_key":"Checkpoint {{size}} was not found"`, "a console message reaches the public as it is")
+
+	// A failure that is not a console message (here a missing table) is
+	// answered generically to the public, its text kept on the server.
+	require.NoError(t, db.Migrator().DropTable(&model.FpAnchor{}))
+	response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/anchors?from_size=0", "")
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	assert.Contains(t, response.Body.String(), `"message_key":"Internal Server Error!"`)
+	assert.NotContains(t, response.Body.String(), "fp_anchors")
+	assert.NotContains(t, response.Body.String(), "no such table")
+	assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
 
 	// Genesis stays a root browser-session action while the log is public.
 	_, rootToken := createRouterTokenUser(t, db, "fp-log-root-every", common.RoleRootUser, "ops:read", "ops:write")

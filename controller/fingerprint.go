@@ -621,7 +621,8 @@ func StartFingerprintRegistration(c *gin.Context) {
 // baseline registration or a LINEUP pool generation) again: one that
 // failed or was cancelled, or one whose node stopped while it ran. The run
 // resumes after its last committed step, and refuses to start if anything
-// its confirmed plan depends on changed since.
+// its confirmed plan depends on changed since. A LINEUP pool generation,
+// like its start, resumes only while audits are enabled.
 func ResumeFingerprintRegistration(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -633,6 +634,9 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 	}
 	if run.Kind != model.FpRunKindBaseline && run.Kind != model.FpRunKindLineupPool {
 		common.ApiErrorT(c, "Fingerprint run {{id}} is not a baseline registration", map[string]any{"id": run.Id})
+		return
+	}
+	if run.Kind == model.FpRunKindLineupPool && !fingerprintAuditsEnabled(c) {
 		return
 	}
 	if run.Status == model.FpRunStatusSucceeded {
@@ -658,15 +662,12 @@ func ResumeFingerprintRegistration(c *gin.Context) {
 	if !ok {
 		return
 	}
-	started := "Baseline registration started in the background"
+	data := gin.H{"run_id": run.Id, "task_id": task.TaskID, "status": task.Status}
 	if run.Kind == model.FpRunKindLineupPool {
-		started = "LINEUP pool generation started in the background"
+		common.ApiSuccess(c, data)
+		return
 	}
-	common.ApiSuccessT(c, started, gin.H{
-		"run_id":  run.Id,
-		"task_id": task.TaskID,
-		"status":  task.Status,
-	})
+	common.ApiSuccessT(c, "Baseline registration started in the background", data)
 }
 
 // planFingerprintRegistration plans the registration of ref with the
@@ -1396,7 +1397,9 @@ func GetFingerprintPassiveRuntime(c *gin.Context) {
 }
 
 // GetFingerprintFraming answers the token framing of reference :id: the
-// framing the passive token check uses and the stored measurements.
+// framing the passive token check uses and the stored measurements. Only
+// an OpenAI reference has one (the token check and its measurement are
+// OpenAI only).
 func GetFingerprintFraming(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -1404,6 +1407,10 @@ func GetFingerprintFraming(c *gin.Context) {
 	}
 	ref, ok := loadFingerprintReference(c, id)
 	if !ok {
+		return
+	}
+	if ref.Vendor != fingerprint.VendorOpenAI {
+		common.ApiErrorT(c, "The token framing of this reference is not available")
 		return
 	}
 	view, err := fingerprint.ReferenceFramingStatus(ref)
@@ -1446,7 +1453,9 @@ type fingerprintPlanHashRequest struct {
 
 // StartFingerprintFraming confirms a framing plan: it recomputes the plan,
 // refuses on a hash mismatch, creates the framing run with its planned
-// requests and queues the fingerprint_framing task.
+// requests and queues the fingerprint_framing task. The measurement only
+// serves the passive token check, so it is refused while passive
+// statistics are off (audits disabled, or a sample rate of 0).
 func StartFingerprintFraming(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -1459,6 +1468,10 @@ func StartFingerprintFraming(c *gin.Context) {
 	}
 	if !fingerprintPlanHashValid(req.PlanHash) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if s := operation_setting.GetFingerprintSetting(); !s.Enabled || !(s.PassiveSampleRate > 0) {
+		common.ApiErrorT(c, "Passive statistics are disabled")
 		return
 	}
 	ref, ok := loadFingerprintReference(c, id)
@@ -1483,9 +1496,7 @@ func StartFingerprintFraming(c *gin.Context) {
 		common.ApiError(c, refusal)
 		return
 	}
-	common.ApiSuccessT(c, "Token framing measurement started in the background", gin.H{
-		"run_id": run.Id, "task_id": task.TaskID, "status": task.Status,
-	})
+	common.ApiSuccess(c, gin.H{"run_id": run.Id, "task_id": task.TaskID, "status": task.Status})
 }
 
 // errFingerprintFramingRunning refuses a framing measurement while another
@@ -1956,26 +1967,27 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 		copied := *existing
 		target = &copied
 	}
-	set := func(name string) bool { return existing == nil || present[name] }
-	if set("model_key") {
+	// A new target takes every member; an update only those sent.
+	all := existing == nil
+	if all || present["model_key"] {
 		target.ModelKey = strings.TrimSpace(req.ModelKey)
 	}
-	if set("public_name") {
+	if all || present["public_name"] {
 		target.PublicName = strings.TrimSpace(req.PublicName)
 		if target.PublicName == "" {
 			target.PublicName = target.ModelKey
 		}
 	}
-	if set("family") {
+	if all || present["family"] {
 		target.Family = strings.TrimSpace(req.Family)
 	}
-	if set("audit_group") {
+	if all || present["audit_group"] {
 		target.AuditGroup = strings.TrimSpace(req.AuditGroup)
 	}
-	if set("audit_protocol") {
+	if all || present["audit_protocol"] {
 		target.AuditProtocol = strings.TrimSpace(req.AuditProtocol)
 	}
-	if set("audits_per_day") {
+	if all || present["audits_per_day"] {
 		target.AuditsPerDay = req.AuditsPerDay
 	}
 	if present["enabled"] && req.Enabled != nil {
@@ -2024,21 +2036,18 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 
 // validateFingerprintAuditTarget checks the fields of a target.
 func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
-	invalidName := func(name string) bool {
-		return name == "" || len(name) > fingerprintMaxModelKeyBytes ||
-			strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f })
+	for _, name := range []string{t.ModelKey, t.PublicName} {
+		if name == "" || len(name) > fingerprintMaxModelKeyBytes ||
+			strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+			return common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": name})
+		}
 	}
 	switch {
-	case invalidName(t.ModelKey):
-		return common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": t.ModelKey})
-	case invalidName(t.PublicName):
-		return common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": t.PublicName})
 	case t.Family != "" && fingerprint.DefaultProviderOnly(t.Family) == nil:
 		return common.NewMessage("Vendor must be openai, anthropic or google")
-	case len(t.AuditGroup) > 64 || strings.ContainsFunc(t.AuditGroup, func(r rune) bool { return r < ' ' || r == 0x7f }):
+	case len(t.AuditGroup) > 64 || strings.ContainsFunc(t.AuditGroup, func(r rune) bool { return r < ' ' || r == 0x7f }),
+		t.AuditProtocol != "" && !slices.Contains(fingerprintAuditProtocols, t.AuditProtocol):
 		return common.NewMessage("Invalid parameters")
-	case t.AuditProtocol != "" && !slices.Contains(fingerprintAuditProtocols, t.AuditProtocol):
-		return common.NewMessage("Audit protocol {{protocol}} is not supported", map[string]any{"protocol": t.AuditProtocol})
 	case t.AuditsPerDay < 0 || t.AuditsPerDay > fingerprintMaxAuditsPerDay:
 		return common.NewMessage("Field {{field}} must be between {{min}} and {{max}}",
 			map[string]any{"field": "audits_per_day", "min": 0, "max": fingerprintMaxAuditsPerDay})
@@ -2645,19 +2654,14 @@ func StartFingerprintLineupPool(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	task, ok := enqueueFingerprintRegistration(c, run, plan.Hash, fingerprintLineupOptions(plan.MaxUSD))
+	// The task payload copies the registration options the run stores
+	// (NewLineupPoolRun).
+	task, ok := enqueueFingerprintRegistration(c, run, plan.Hash,
+		fingerprint.RegistrationOptions{Layers: []string{fingerprint.LayerLineup}, KBFDomains: []string{}, MaxUSD: plan.MaxUSD})
 	if !ok {
 		return
 	}
-	common.ApiSuccessT(c, "LINEUP pool generation started in the background", gin.H{
-		"run_id": run.Id, "task_id": task.TaskID, "status": task.Status, "plan": plan,
-	})
-}
-
-// fingerprintLineupOptions are the registration options a lineup_pool run
-// stores (NewLineupPoolRun); the task payload copies them.
-func fingerprintLineupOptions(maxUSD float64) fingerprint.RegistrationOptions {
-	return fingerprint.RegistrationOptions{Layers: []string{fingerprint.LayerLineup}, KBFDomains: []string{}, MaxUSD: maxUSD}
+	common.ApiSuccess(c, gin.H{"run_id": run.Id, "task_id": task.TaskID, "status": task.Status, "plan": plan})
 }
 
 // fingerprintPlanHashValid reports whether text is a plan hash: a
