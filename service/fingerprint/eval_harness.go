@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
 )
@@ -53,17 +54,20 @@ const (
 // FINGERPRINT_E2E_LAB_ORIGIN: production never runs them.
 var ErrEvalRunsNeedLab = common.NewMessage("Evaluation runs need a lab instance")
 
-// SummarizeEvalScenario applies the counting rule (dt §3.10.2) to one
+// SummarizeEvalScenario applies the counting rule v2 (dt §3.10.2) to one
 // evaluation key over a bundle's runs. Taking the runs whose tag is the
 // key's scenario, by ascending run id (a repeated id is an error), it lists
-// a run with an abort reason as aborted and does not count it; every other
-// run is counted, and is a detection when the criterion matches its audit
-// record. The p-values are the counted runs' non-null p_audit, ascending;
-// the interval is the two-sided Clopper–Pearson 95% interval, (0, 1) for
-// N 0. Slices are empty, never nil, so the canonical bytes are fixed. It is
-// pure: the export, the import and fpverify count the same way.
+// a run with an abort reason as aborted and does not count it; for a key
+// whose aspect names a layer (evalLayerAspects) it lists a run whose audit
+// entry does not have that layer valid as not applicable and does not count
+// it; every other run is counted, and is a detection when the criterion
+// matches its audit record. The p-values are the counted runs' non-null
+// p_audit, ascending; the interval is the two-sided Clopper–Pearson 95%
+// interval, (0, 1) for N 0. Slices are empty, never nil, so the canonical
+// bytes are fixed. It is pure: the export, the import and fpverify count
+// the same way.
 func SummarizeEvalScenario(key, criterion string, runs []EvalBundleRun) (EvalBundleScenario, error) {
-	scenario, _, err := parseEvalKeyBase(key)
+	scenario, aspect, err := parseEvalKeyBase(key)
 	if err != nil {
 		return EvalBundleScenario{}, err
 	}
@@ -78,13 +82,19 @@ func SummarizeEvalScenario(key, criterion string, runs []EvalBundleRun) (EvalBun
 		}
 	}
 	slices.SortFunc(tagged, func(a, b AuditBody) int { return cmp.Compare(a.RunID, b.RunID) })
-	summary := EvalBundleScenario{Key: key, Criterion: criterion, PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{}}
+	summary := EvalBundleScenario{Key: key, Criterion: criterion, PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{},
+		NotApplicableRunIDs: []int64{}}
+	layerKey := slices.Contains(evalLayerAspects, aspect)
 	for i, audit := range tagged {
 		if i > 0 && tagged[i-1].RunID == audit.RunID {
 			return EvalBundleScenario{}, fmt.Errorf("fingerprint: evaluation run %d appears twice", audit.RunID)
 		}
 		if audit.AbortReason != "" {
 			summary.AbortedRunIDs = append(summary.AbortedRunIDs, audit.RunID)
+			continue
+		}
+		if layerKey && !slices.ContainsFunc(audit.Layers, func(l AuditLayer) bool { return l.Layer == aspect && l.Valid }) {
+			summary.NotApplicableRunIDs = append(summary.NotApplicableRunIDs, audit.RunID)
 			continue
 		}
 		summary.N++
@@ -110,7 +120,10 @@ func SummarizeEvalScenario(key, criterion string, runs []EvalBundleRun) (EvalBun
 // refused on an instance without a lab origin, for a scenario the active
 // method registers no key for, and for options out of range: spacing up to
 // a day, a window of 0 (audit_window_minutes) or 600 to 86400 seconds, an
-// audit group of at most 64 bytes, and no fillers until pending decision 1.
+// audit group of at most 64 bytes. A probe_aware scenario needs
+// filler_ratio at its default, a method with a filler rule and active
+// filler items for count runs; a fake_usage scenario needs a baseline with
+// token framing.
 func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSeconds int64) ([]int64, error) {
 	deps := CurrentDeps()
 	if deps.E2ELabOrigin == "" {
@@ -128,9 +141,6 @@ func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSecon
 		return nil, outOfRange("window_seconds", evalRunsMinWindow, evalRunsMaxWindow)
 	case len(opts.AuditGroup) > evalAuditGroupMaxBytes || !utf8.ValidString(opts.AuditGroup) || strings.ContainsFunc(opts.AuditGroup, unicode.IsControl):
 		return nil, common.NewMessage("Invalid parameters")
-	case opts.Fillers != 0:
-		// Fillers stay 0 until pending decision 1.
-		return nil, outOfRange("fillers", 0, 0)
 	}
 	scenario, aspect, err := parseEvalKeyBase(opts.Scenario)
 	if err != nil {
@@ -154,6 +164,9 @@ func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSecon
 	if err != nil || !evalKeysCover(def.Suite.Audit.Evaluation, scenario) {
 		return nil, common.NewMessage("The active method version has no evaluation criterion for scenario {{scenario}}", map[string]any{"scenario": scenario})
 	}
+	if err := checkEvalScenarioNeeds(def, target, evalScenarioBase(scenario), count); err != nil {
+		return nil, err
+	}
 	progress, err := common.Marshal(map[string]any{"eval": opts})
 	if err != nil {
 		return nil, err
@@ -176,4 +189,57 @@ func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSecon
 		return nil, err
 	}
 	return ids, nil
+}
+
+// Console messages of the scenario needs of StartEvalRuns.
+const (
+	errEvalProbeAwareRatio = "Evaluation scenario probe_aware needs filler_ratio {{ratio}}"
+	errEvalFillersShort    = "The filler corpus cannot cover {{count}} evaluation runs"
+	errEvalFakeUsageFrame  = "Evaluation scenario fake_usage needs a baseline with token framing"
+)
+
+// checkEvalScenarioNeeds refuses evaluation runs whose scenario base cannot
+// be measured as pre-registered: probe_aware needs filler_ratio at its
+// default, a filler rule in the method and, for count runs, at least
+// count × round(filler_ratio × nominal probe requests) active filler items;
+// fake_usage needs the token framing of the claimed model's baseline, since
+// without it the usage rule is off.
+func checkEvalScenarioNeeds(def MethodDefinition, target *model.FpAuditTarget, base string, count int) error {
+	switch base {
+	case evalScenarioProbeAware:
+		s := operation_setting.GetFingerprintSetting()
+		ratio := operation_setting.DefaultFingerprintFillerRatio
+		if s.FillerRatio != ratio || def.Suite.Audit.FillerRule == nil {
+			return common.NewMessage(errEvalProbeAwareRatio, map[string]any{"ratio": ratio})
+		}
+		baseline, data, err := SelectAuditBaseline(target.ModelKey)
+		if err != nil {
+			return err
+		}
+		if baseline == nil {
+			return common.NewMessage("Model {{model}} has no baseline that can be audited", map[string]any{"model": target.ModelKey})
+		}
+		left := 0
+		if s.FillerSource == operation_setting.FingerprintFillerSourceCorpus {
+			if left, err = fillerItemsLeft(s.FillerCorpusVersion); err != nil {
+				return err
+			}
+		}
+		if left < count*FillerCount(ratio, nominalProbeCounts(def, data).total()) {
+			return common.NewMessage(errEvalFillersShort, map[string]any{"count": count})
+		}
+	case "fake_usage":
+		baseline, data, err := SelectAuditBaseline(target.ModelKey)
+		if err != nil {
+			return err
+		}
+		framed := false
+		if baseline != nil && auditTokenFraming != nil {
+			_, framed = auditTokenFraming(data, def.Suite.Passive)
+		}
+		if !framed {
+			return common.NewMessage(errEvalFakeUsageFrame)
+		}
+	}
+	return nil
 }

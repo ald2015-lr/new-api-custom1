@@ -57,6 +57,9 @@ const (
 	// measure: a short probe, and a LINEUP history (several turns).
 	budgetInputFallback       = 128
 	budgetLineupInputFallback = 2048
+	// A filler's input estimate and the mean of its expected output.
+	budgetFillerInputFallback = 300
+	budgetFillerOutputMean    = 400
 )
 
 // Budget sides of a request: the audited side (the e2e or channel path) or
@@ -270,8 +273,10 @@ type RunEstimate struct {
 // unmeasured; LINEUP always), worst output the limit. Conditional rows count
 // toward the worst case only. A LINEUP turn adds refs reference calls and an
 // L0 check up to two further mints and one short paid replay on the
-// reference (its counts are free). Fillers count as FC requests. Both sides
-// are priced at price, the baseline reference's list price.
+// reference (its counts are free). A filler's limit is its Round (the
+// max_tokens it is sent with), its input budgetFillerInputFallback and its
+// expected output min(limit, 400). Both sides are priced at price, the
+// baseline reference's list price.
 func EstimateRun(slots []model.FpRunRequest, prof BaselineTokenProfile, limits OutputLimits, refs int, price Price) (expected, worst, refExpected, refWorst Amount) {
 	cost := func(in, out float64) Amount {
 		tokens := int64(math.Ceil(in)) + int64(math.Ceil(out))
@@ -301,7 +306,10 @@ func EstimateRun(slots []model.FpRunRequest, prof BaselineTokenProfile, limits O
 		case LayerL0:
 			limit = l0MintMaxTokens
 			in, out = or(prof.L0In, budgetInputFallback), or(prof.L0Out, limit/2)
-		default: // FC and fillers
+		case LayerFiller:
+			limit = float64(slot.Round)
+			in, out = budgetFillerInputFallback, min(limit, budgetFillerOutputMean)
+		default: // FC
 			limit = float64(limits.FC)
 			in, out = or(prof.FCIn, budgetInputFallback), or(prof.FCOut, limit/2)
 		}
@@ -552,6 +560,24 @@ func GuardRunRequest(tx *gorm.DB, runID int64, side string, worst Amount) (bool,
 	return extendRunReservation(tx, run, side, chunk)
 }
 
+// GuardFillerRequest is the budget guard of a filler, in the transaction
+// that claims it: the run's actual spend on the audited side plus worst
+// must fit the run's current reservation. It never extends the
+// reservation, so a filler can neither take budget from the probes nor
+// stop the run; a refused filler is skipped.
+func GuardFillerRequest(tx *gorm.DB, runID int64, worst Amount) (bool, error) {
+	run, err := lockFpRunBudget(tx, runID)
+	if err != nil {
+		return false, err
+	}
+	actual, reserved, err := runSide(run, BudgetSideAudited)
+	if err != nil {
+		return false, err
+	}
+	need := actual.Add(worst)
+	return need.Tokens <= reserved.Tokens && need.USD <= reserved.USD+1e-9, nil
+}
+
 // ExtendRunReservation grows the run's reservation on side by chunk under
 // the admission rules of its line, locking the run row before the pool row
 // (dr §2.3). It reports whether the extension was granted.
@@ -672,16 +698,21 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 		pool             string
 		reserved, actual Amount
 		requests, est    int64
+		// filler is the part of actual and requests booked on the filler
+		// line instead of the run's line.
+		filler         Amount
+		fillerRequests int64
 	}
 	var parts []part
 	switch run.Kind {
 	case model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift:
 		if run.Kind != model.FpRunKindDrift {
-			parts = append(parts, part{model.FpBudgetPoolE2E, Amount{run.ReservedTokens, run.ReservedUsd},
-				Amount{run.TokensUsed, run.CostEstimate}, counts.Audited, counts.AuditedEstimated})
+			parts = append(parts, part{pool: model.FpBudgetPoolE2E, reserved: Amount{run.ReservedTokens, run.ReservedUsd},
+				actual: Amount{run.TokensUsed, run.CostEstimate}, requests: counts.Audited, est: counts.AuditedEstimated,
+				filler: Amount{counts.FillerTokens, counts.FillerUSD}, fillerRequests: counts.Filler})
 		}
-		parts = append(parts, part{model.FpBudgetPoolReference, Amount{run.RefReservedTokens, run.RefReservedUsd},
-			Amount{run.RefTokensUsed, run.RefCostUsd}, counts.Reference, counts.ReferenceEstimated})
+		parts = append(parts, part{pool: model.FpBudgetPoolReference, reserved: Amount{run.RefReservedTokens, run.RefReservedUsd},
+			actual: Amount{run.RefTokensUsed, run.RefCostUsd}, requests: counts.Reference, est: counts.ReferenceEstimated})
 	default:
 		if !finished(run) {
 			// A resumed run that a settlement read as ended before the
@@ -700,9 +731,9 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 			}
 		}
 		charge, booked := registrationCharge(run, counts), progress.Settled
-		parts = append(parts, part{model.FpBudgetPoolRegistration, Amount{run.ReservedTokens, run.ReservedUsd},
-			Amount{charge.Tokens - booked.Tokens, charge.USD - booked.USD}, charge.Requests - booked.Requests,
-			charge.EstimatedRequests - booked.EstimatedRequests})
+		parts = append(parts, part{pool: model.FpBudgetPoolRegistration, reserved: Amount{run.ReservedTokens, run.ReservedUsd},
+			actual: Amount{charge.Tokens - booked.Tokens, charge.USD - booked.USD}, requests: charge.Requests - booked.Requests,
+			est: charge.EstimatedRequests - booked.EstimatedRequests})
 	}
 	for _, p := range parts {
 		if p.reserved.IsZero() && p.actual.IsZero() && p.requests == 0 {
@@ -724,11 +755,20 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 				return false, fmt.Errorf("fingerprint: decode the line totals of budget day %d pool %s: %w", day, p.pool, err)
 			}
 		}
+		// The run's own line gets its spend without the fillers, which the
+		// filler line gets; the pool keeps the whole spend.
 		total := totals[line]
-		total.Tokens += p.actual.Tokens
-		total.USD += p.actual.USD
-		total.Requests += p.requests
+		total.Tokens += p.actual.Tokens - p.filler.Tokens
+		total.USD += p.actual.USD - p.filler.USD
+		total.Requests += p.requests - p.fillerRequests
 		totals[line] = total
+		if p.fillerRequests > 0 || !p.filler.IsZero() {
+			filler := totals[model.FpBudgetLineFiller]
+			filler.Tokens += p.filler.Tokens
+			filler.USD += p.filler.USD
+			filler.Requests += p.fillerRequests
+			totals[model.FpBudgetLineFiller] = filler
+		}
 		text, err := common.Marshal(totals)
 		if err != nil {
 			return false, err

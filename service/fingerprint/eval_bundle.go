@@ -58,8 +58,23 @@ const (
 
 // evalScenarioHonest is the honest control; its aspect keys honest/l1,
 // honest/l0 and honest/lineup are the evidence basis of a hard or scored
-// end-to-end layer mode (AuditSuite).
-const evalScenarioHonest = "honest"
+// end-to-end layer mode (AuditSuite). evalScenarioProbeAware is the only
+// scenario whose runs carry fillers.
+const (
+	evalScenarioHonest     = "honest"
+	evalScenarioProbeAware = "probe_aware"
+)
+
+// evalScenarioBase is the base name of a run's scenario tag: its part
+// before the first "-".
+func evalScenarioBase(scenario string) string {
+	base, _, _ := strings.Cut(scenario, "-")
+	return base
+}
+
+// evalLayerAspects are the aspects that name a layer: a key with one counts
+// only the runs whose audit entry has that layer valid.
+var evalLayerAspects = []string{LayerL1, LayerL0, LayerLineup, LayerKBF, LayerFC}
 
 // evalKeyMaxBytes is the length of fp_eval_results.scenario.
 const evalKeyMaxBytes = 64
@@ -99,7 +114,7 @@ func parseEvalKeyBase(key string) (scenario, aspect string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	if base, _, _ := strings.Cut(scenario, "-"); !slices.Contains(EvalScenarioBaseNames, base) {
+	if !slices.Contains(EvalScenarioBaseNames, evalScenarioBase(scenario)) {
 		return "", "", common.NewMessage("Evaluation scenario {{scenario}} is not valid", map[string]any{"scenario": key})
 	}
 	return scenario, aspect, nil
@@ -221,8 +236,19 @@ func (c EvalCriterion) Match(audit AuditBody) bool {
 	return false
 }
 
-// EvalBundleSchemaV1 is the schema of a lab evidence bundle (dt §3.10.3).
-const EvalBundleSchemaV1 = "fp-eval-bundle/v1"
+// EvalBundleSchemaV2 is the schema of a lab evidence bundle (dt §3.10.3):
+// v1 with the scenario manifest and the not-applicable runs of a layer
+// key. No v1 bundle exists (no method registered a key before v2), and v1
+// is refused.
+const EvalBundleSchemaV2 = "fp-eval-bundle/v2"
+
+// EvalManifestSchemaV1 is the schema of the scenario manifest the lab
+// pre-registers: canonical JSON of an object whose schema member is this.
+const EvalManifestSchemaV1 = "fp-eval-manifest/v1"
+
+// evalManifestNotePrefix starts the note of the annotation that registers
+// a manifest on its method entry, followed by the manifest's hex SHA-256.
+const evalManifestNotePrefix = "eval_manifest sha256:"
 
 // EvalBundleMaxBytes is the largest bundle ImportEvalBundle reads; the
 // import route reads at most one byte more (dt §3.10.4).
@@ -245,6 +271,10 @@ type EvalBundle struct {
 	CreatedAt     int64  `json:"created_at"`
 	Model         string `json:"model"`
 	MethodVersion string `json:"method_version"`
+	// Manifest is the exact text of the scenario manifest, whose SHA-256 an
+	// annotation of the method entry registered before the first run; the
+	// annotation is one of Source.Entries.
+	Manifest string `json:"manifest"`
 	// Source is the log the runs cite.
 	Source EvalBundleSource `json:"source"`
 	// Scenarios has one summary per evaluation key of the method, by key;
@@ -285,27 +315,30 @@ type EvalBundleRun struct {
 // EvalBundleScenario is the summary of one evaluation key
 // (SummarizeEvalScenario): the counted runs, the detections among them,
 // the two-sided Clopper–Pearson 95% interval, the counted runs' p_audit
-// values ascending, and the runs listed but not counted (aborted).
+// values ascending, and the runs listed but not counted: aborted, or, for a
+// key whose aspect names a layer, without that layer valid.
 type EvalBundleScenario struct {
-	Key           string    `json:"key"`
-	Criterion     string    `json:"criterion"`
-	N             int       `json:"n"`
-	Detections    int       `json:"detections"`
-	CILo          float64   `json:"ci_lo"`
-	CIHi          float64   `json:"ci_hi"`
-	PValues       []float64 `json:"p_values"`
-	RunIDs        []int64   `json:"run_ids"`
-	AbortedRunIDs []int64   `json:"aborted_run_ids"`
+	Key                 string    `json:"key"`
+	Criterion           string    `json:"criterion"`
+	N                   int       `json:"n"`
+	Detections          int       `json:"detections"`
+	CILo                float64   `json:"ci_lo"`
+	CIHi                float64   `json:"ci_hi"`
+	PValues             []float64 `json:"p_values"`
+	RunIDs              []int64   `json:"run_ids"`
+	AbortedRunIDs       []int64   `json:"aborted_run_ids"`
+	NotApplicableRunIDs []int64   `json:"not_applicable_run_ids"`
 }
 
 // EvalBundleSpec selects a bundle: the claimed model and the method version
-// of its runs, the stored checkpoint (0 for the latest) and the bundle's
-// time (0 for now).
+// of its runs, the stored checkpoint (0 for the latest), the bundle's time
+// (0 for now) and the text of its scenario manifest.
 type EvalBundleSpec struct {
 	Model          string
 	MethodVersion  string
 	CheckpointSize int64
 	CreatedAt      int64
+	Manifest       string
 }
 
 // EvalImportResult is the answer of an import: the bundle's hash, whether
@@ -327,7 +360,8 @@ type EvalImportEntry struct {
 // import refusal says which check failed and, for a run rule, which run.
 var (
 	errEvalBundleTooLarge   = common.NewMessage("The evaluation bundle is too large")
-	errEvalBundleForm       = common.NewMessage("The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1")
+	errEvalBundleForm       = common.NewMessage("The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v2")
+	errEvalManifest         = common.NewMessage("The evaluation bundle's manifest is not registered before its runs")
 	errEvalBundleProofs     = common.NewMessage("The evaluation bundle's source log proofs do not verify")
 	errEvalBundleSummaries  = common.NewMessage("The evaluation bundle's summaries do not match its runs")
 	errEvalBundleIncomplete = common.NewMessage("The evaluation bundle does not match the evaluation runs of this instance")
@@ -423,12 +457,17 @@ func buildEvalBundle(ctx context.Context, spec EvalBundleSpec) (EvalBundle, erro
 		return EvalBundle{}, noRuns
 	}
 
+	manifest, err := evalManifestAnnotation(db, spec.Manifest, method.LogIndex)
+	if err != nil {
+		return EvalBundle{}, err
+	}
 	bundle := EvalBundle{
-		Schema:        EvalBundleSchemaV1,
+		Schema:        EvalBundleSchemaV2,
 		Environment:   EvalEnvironmentLab,
 		CreatedAt:     spec.CreatedAt,
 		Model:         spec.Model,
 		MethodVersion: spec.MethodVersion,
+		Manifest:      spec.Manifest,
 		Source:        EvalBundleSource{Origin: state.Origin, Entries: []EvalBundleEntry{}},
 		Scenarios:     []EvalBundleScenario{},
 		Runs:          []EvalBundleRun{},
@@ -437,7 +476,7 @@ func buildEvalBundle(ctx context.Context, spec EvalBundleSpec) (EvalBundle, erro
 	if bundle.CreatedAt == 0 {
 		bundle.CreatedAt = CurrentDeps().Now().Unix()
 	}
-	cited := map[int64]bool{method.LogIndex: true}
+	cited := map[int64]bool{method.LogIndex: true, manifest.index: true}
 	for i := range runs {
 		run := &runs[i]
 		if !finished(run) || finalizable(run) {
@@ -454,6 +493,9 @@ func buildEvalBundle(ctx context.Context, spec EvalBundleSpec) (EvalBundle, erro
 		audit, err := evalRunAudit(db, run)
 		if err != nil {
 			return EvalBundle{}, err
+		}
+		if manifest.time > audit.StartedAt {
+			return EvalBundle{}, errEvalManifest
 		}
 		cited[audit.MethodLogIndex], cited[audit.BaselineLogIndex] = true, true
 		for _, b := range audit.Batches {
@@ -497,6 +539,74 @@ func buildEvalBundle(ctx context.Context, spec EvalBundleSpec) (EvalBundle, erro
 		return EvalBundle{}, err
 	}
 	return bundle, nil
+}
+
+// evalManifestSHA256 is the hex SHA-256 of a scenario manifest's text, or
+// false when the text is not canonical JSON of an fp-eval-manifest/v1
+// object.
+func evalManifestSHA256(text string) (string, bool) {
+	canonical, err := CanonicalJSON(json.RawMessage(text))
+	var head struct {
+		Schema string `json:"schema"`
+	}
+	if err != nil || string(canonical) != text || common.UnmarshalJsonStr(text, &head) != nil || head.Schema != EvalManifestSchemaV1 {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:]), true
+}
+
+// evalManifestAnnotation is the earliest annotation of method entry
+// methodIndex that registers manifest ("eval_manifest sha256:<hex>"), as a
+// source entry; errEvalManifest when the manifest is not one or none does.
+func evalManifestAnnotation(db *gorm.DB, manifest string, methodIndex int64) (evalSourceEntry, error) {
+	sum, ok := evalManifestSHA256(manifest)
+	if !ok {
+		return evalSourceEntry{}, errEvalManifest
+	}
+	entries, err := model.ListFpLogEntriesTx(db, model.FpLogEntryFilter{Type: string(LogEntryAnnotation),
+		Subject: "entry:" + strconv.FormatInt(methodIndex, 10)}, 0, 0)
+	if err != nil {
+		return evalSourceEntry{}, err
+	}
+	for _, e := range entries {
+		var envelope struct {
+			Time int64          `json:"time"`
+			Body AnnotationBody `json:"body"`
+		}
+		if err := common.UnmarshalJsonStr(string(e.CanonicalJSON), &envelope); err != nil {
+			return evalSourceEntry{}, fmt.Errorf("fingerprint: decode log entry %d: %w", e.LogIndex, err)
+		}
+		if envelope.Body.TargetLogIndex == methodIndex && envelope.Body.Note == evalManifestNotePrefix+sum {
+			return evalSourceEntry{index: e.LogIndex, typ: LogEntryAnnotation, time: envelope.Time}, nil
+		}
+	}
+	return evalSourceEntry{}, errEvalManifest
+}
+
+// checkEvalBundleManifest checks a bundle's manifest at its import: an
+// fp-eval-manifest/v1 text whose SHA-256 an embedded annotation of the
+// bundle's method entry registers, no later than the start of every run.
+func checkEvalBundleManifest(bundle EvalBundle, src evalSourceLog, method evalSourceMethod) error {
+	sum, ok := evalManifestSHA256(bundle.Manifest)
+	if !ok {
+		return errEvalManifest
+	}
+	for _, index := range slices.Sorted(maps.Keys(src.entries)) {
+		e := src.entries[index]
+		var body AnnotationBody
+		if e.typ != LogEntryAnnotation || common.Unmarshal(e.body, &body) != nil || body.TargetLogIndex != method.index ||
+			body.Note != evalManifestNotePrefix+sum {
+			continue
+		}
+		for _, r := range bundle.Runs {
+			if e.time > r.Audit.StartedAt {
+				return errEvalManifest
+			}
+		}
+		return nil
+	}
+	return errEvalManifest
 }
 
 // evalRunAudit is the audit record of a finished lab run that sent probes,
@@ -612,7 +722,7 @@ func ImportEvalBundle(ctx context.Context, body []byte) (EvalImportResult, error
 		return EvalImportResult{}, errEvalBundleForm
 	}
 	canonical, err := CanonicalJSON(bundle)
-	if err != nil || !bytes.Equal(canonical, body) || bundle.Schema != EvalBundleSchemaV1 || bundle.Environment != EvalEnvironmentLab {
+	if err != nil || !bytes.Equal(canonical, body) || bundle.Schema != EvalBundleSchemaV2 || bundle.Environment != EvalEnvironmentLab {
 		return EvalImportResult{}, errEvalBundleForm
 	}
 	sum := sha256.Sum256(body)
@@ -633,6 +743,9 @@ func ImportEvalBundle(ctx context.Context, body []byte) (EvalImportResult, error
 	now := CurrentDeps().Now().Unix()
 	baselines, err := checkEvalBundleRuns(bundle, src, method, evaluation, now)
 	if err != nil {
+		return EvalImportResult{}, err
+	}
+	if err := checkEvalBundleManifest(bundle, src, method); err != nil {
 		return EvalImportResult{}, err
 	}
 	for _, s := range bundle.Scenarios {
@@ -693,6 +806,7 @@ func ImportEvalBundle(ctx context.Context, body []byte) (EvalImportResult, error
 				CIHi:             s.CIHi,
 				PValues:          s.PValues,
 				Aborted:          len(s.AbortedRunIDs),
+				NotApplicable:    len(s.NotApplicableRunIDs),
 				DataSHA256:       dataSHA256,
 				Bundle:           &ref,
 			}
@@ -701,7 +815,7 @@ func ImportEvalBundle(ctx context.Context, body []byte) (EvalImportResult, error
 				return err
 			}
 			detail, err := CanonicalJSON(evalImportDetail{Source: EvalSourceE2EEvaluation, Environment: EvalEnvironmentLab, Model: bundle.Model,
-				Criterion: s.Criterion, DataSHA256: dataSHA256, Aborted: len(s.AbortedRunIDs), Bundle: ref})
+				Criterion: s.Criterion, DataSHA256: dataSHA256, Aborted: len(s.AbortedRunIDs), NotApplicable: len(s.NotApplicableRunIDs), Bundle: ref})
 			if err != nil {
 				return err
 			}
@@ -745,13 +859,15 @@ type evalImportValues struct {
 
 // evalImportDetail is the detail of an imported row.
 type evalImportDetail struct {
-	Source      string        `json:"source"`
-	Environment string        `json:"environment"`
-	Model       string        `json:"model"`
-	Criterion   string        `json:"criterion"`
-	DataSHA256  string        `json:"data_sha256"`
-	Aborted     int           `json:"aborted"`
-	Bundle      EvalBundleRef `json:"bundle"`
+	Source      string `json:"source"`
+	Environment string `json:"environment"`
+	Model       string `json:"model"`
+	Criterion   string `json:"criterion"`
+	DataSHA256  string `json:"data_sha256"`
+	Aborted     int    `json:"aborted"`
+	// NotApplicable counts the runs a layer key did not count.
+	NotApplicable int           `json:"not_applicable"`
+	Bundle        EvalBundleRef `json:"bundle"`
 }
 
 // evalImportedEntries are the eval entries logged for subject, Created
@@ -901,8 +1017,9 @@ func checkEvalBundleCriteria(bundle EvalBundle, src evalSourceLog) (evalSourceMe
 // model and, per batch, an embedded batch_commit entry of that batch and
 // layer; the method entry (pre-registration) and every cited commit
 // (committed before use) are no later than its start; it finished by the
-// bundle's time, which is not in the future. A bundle without a run or an
-// unsent run id is refused, as the export refuses to build one.
+// bundle's time, which is not in the future; and it states its fillers,
+// more than none exactly when its scenario is probe_aware. A bundle without
+// a run or an unsent run id is refused, as the export refuses to build one.
 func checkEvalBundleRuns(bundle EvalBundle, src evalSourceLog, method evalSourceMethod, evaluation map[string]string, now int64) ([]int64, error) {
 	if len(bundle.Runs)+len(bundle.UnsentRunIDs) == 0 {
 		return nil, errEvalNoRuns(bundle.Model, bundle.MethodVersion)
@@ -924,6 +1041,9 @@ func checkEvalBundleRuns(bundle EvalBundle, src evalSourceLog, method evalSource
 			return nil, fail
 		}
 		if method.time > a.StartedAt || a.FinishedAt > bundle.CreatedAt || bundle.CreatedAt > now {
+			return nil, fail
+		}
+		if a.Fillers == nil || *a.Fillers < 0 || (*a.Fillers > 0) != (evalScenarioBase(r.Scenario) == evalScenarioProbeAware) {
 			return nil, fail
 		}
 		baseline, ok := src.entries[a.BaselineLogIndex]
@@ -983,7 +1103,7 @@ func checkEvalSameOrigin(ctx context.Context, db *gorm.DB, bundle EvalBundle, sr
 		return errEvalBundleIncomplete
 	}
 	rebuilt, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: bundle.Model, MethodVersion: bundle.MethodVersion,
-		CheckpointSize: src.size, CreatedAt: bundle.CreatedAt})
+		CheckpointSize: src.size, CreatedAt: bundle.CreatedAt, Manifest: bundle.Manifest})
 	if err != nil {
 		return err
 	}

@@ -3132,6 +3132,7 @@ func fpTestTables() []any {
 		&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
 		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
 		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
+		&model.FpFillerCorpus{}, &model.FpFillerItem{},
 	}
 }
 
@@ -3575,11 +3576,17 @@ func TestMethodVersions(t *testing.T) {
 			ReviewRecheck: &AuditReviewRecheck{ReuseHours: 24}},
 		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
 		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
-		Fillers:     "none",
+		Fillers:     "unscored_generated_corpus_v1",
 		ResultsHash: ResultsDigestSchemeV1,
 	}
-	// The validity and seed rules are texts; their parts are checked below.
+	// The validity, seed and filler rules are texts; their parts are checked
+	// below, and the evaluation keys apart.
 	wantAudit.Validity, wantAudit.Seed = def.Suite.Audit.Validity, def.Suite.Audit.Seed
+	require.NotNil(t, def.Suite.Audit.FillerRule)
+	wantAudit.FillerRule = &AuditFillerRule{Source: def.Suite.Audit.FillerRule.Source, Count: def.Suite.Audit.FillerRule.Count,
+		Placement: def.Suite.Audit.FillerRule.Placement, Path: def.Suite.Audit.FillerRule.Path,
+		OutputLimit: def.Suite.Audit.FillerRule.OutputLimit, MaxOutputTokens: 4096, Answer: def.Suite.Audit.FillerRule.Answer}
+	wantAudit.Evaluation = def.Suite.Audit.Evaluation
 	assert.Equal(t, wantAudit, *def.Suite.Audit)
 	ttftEdges := []float64{50, 71, 100, 141, 200, 283, 400, 566, 800, 1131, 1600, 2263, 3200, 4525, 6400, 9051, 12800, 18102, 25600, 36204, 51200, 72408, 102400, 144815, 204800}
 	assert.Equal(t, PassiveSuite{
@@ -6772,6 +6779,7 @@ var fpPhase2AddedIndexes = []string{
 var fpPhase2NewTables = []string{
 	"fp_log_state", "fp_audit_accounts", "fp_passive_alarms", "fp_token_framings",
 	"fp_audit_targets", "fp_run_requests", "fp_budget_days", "fp_admin_notices",
+	"fp_filler_corpora", "fp_filler_items",
 }
 
 // fpPhase1Shape derives the phase-1 shape of a table from its model: the
@@ -7032,6 +7040,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		userAgentKey = "Client profile {{id}} must set a User-Agent header"
 		reservedKey  = "Setting {{key}} is reserved for a later version"
 		unknownKey   = "Unknown fingerprint setting: {{key}}"
+		choiceKey    = "Setting {{key}} must be one of {{values}}"
+		corpusIDKey  = "Setting {{key}} must be empty or a filler corpus id"
 	)
 	prefix := operation_setting.FingerprintOptionKeyPrefix
 
@@ -7209,7 +7219,13 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		row{"e2e_client_profiles", list(manyProfiles[:20]...), ""},
 		row{"e2e_client_profiles", list(manyProfiles...), profilesKey},
 	)
-	for _, name := range []string{"filler_source", "filler_corpus_version", "disguise_enabled", "disguise_version",
+	rows = append(rows,
+		row{"filler_source", "corpus", ""}, row{"filler_source", "none", ""}, row{"filler_source", "Corpus", choiceKey},
+		row{"filler_corpus_version", "", ""}, row{"filler_corpus_version", "filler-0123456789ab", ""},
+		row{"filler_corpus_version", "filler-0123456789AB", corpusIDKey}, row{"filler_corpus_version", "filler-123", corpusIDKey},
+		row{"filler_ratio", "0", ""}, row{"filler_ratio", "10", ""}, row{"filler_ratio", "10.01", numberKey},
+	)
+	for _, name := range []string{"disguise_enabled", "disguise_version",
 		"budget_unit", "daily_e2e_usd_budget", "daily_reference_usd_budget", "effort_pin_check_enabled",
 		"effort_pin_checks_per_model_per_day", "long_context_check_enabled", "long_context_checks_per_model_per_day",
 		"long_context_input_tokens", "audit_account_rotation_days"} {
@@ -7257,7 +7273,9 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+29, fieldCount)
+	assert.Equal(t, 38+31, fieldCount)
+	assert.Equal(t, [3]any{0.25, "corpus", ""}, [3]any{operation_setting.GetFingerprintSetting().FillerRatio,
+		operation_setting.GetFingerprintSetting().FillerSource, operation_setting.GetFingerprintSetting().FillerCorpusVersion}, "the filler defaults")
 
 	// The clamping getter, with values loaded as the option loader loads them.
 	saved := map[string]string{}
@@ -12141,6 +12159,9 @@ func TestRootNotices(t *testing.T) {
 		{NoticeBudgetConfirmOverdraft, "budget:e2e:2027-01-15", map[string]any{"Pool": "e2e", "Day": "2027-01-15", "Tokens": int64(5000)}},
 		{NoticeMethodIncompatible, "model:" + modelKey, map[string]any{"Model": modelKey, "Version": "v3", "Baseline": 3}},
 		{NoticeLineupReviewPending, "lineup", map[string]any{"Count": 2}},
+		{NoticeFillersUnavailable, "fillers", map[string]any{"Reason": "no_active_corpus"}},
+		{NoticeFillerCorpusLow, "filler_corpus:filler-0123456789ab", map[string]any{"Corpus": "filler-0123456789ab", "Left": 420, "Days": 2}},
+		{NoticeFillerReviewPending, "fillers_review", map[string]any{"Count": 1}},
 		{NoticeAuditStopped, "model:" + modelKey, map[string]any{"Model": modelKey, "Run": 81, "Reason": "account_forbidden"}},
 		{NoticeAccountMissing, "group:vip", map[string]any{"Group": "vip", "Model": modelKey}},
 		{NoticeReferenceGroupLeak, "reference:11", map[string]any{"Reference": 11, "Run": 82}},
@@ -12168,7 +12189,7 @@ func TestRootNotices(t *testing.T) {
 		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
 		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
 	}
-	assert.Len(t, rendered, 33)
+	assert.Len(t, rendered, 36)
 	for kind := range noticeKinds {
 		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
 	}
@@ -12290,14 +12311,6 @@ func TestRootNotices(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Len(t, notices(), stored)
-}
-
-// fakeFillerSource is a filler source that FillerCount sees; no plan asks
-// it for a filler.
-type fakeFillerSource struct{}
-
-func (fakeFillerSource) Filler(context.Context, AuditedModel, Protocol, stats.Rand) (ProbeRequest, string, error) {
-	return ProbeRequest{}, "", errors.New("fingerprint test: no filler")
 }
 
 // lineupTestSessions are n synthetic LINEUP sessions of four turns.
@@ -12454,37 +12467,57 @@ func TestAuditPlan(t *testing.T) {
 		}
 	}
 
-	// Fillers: none without a source, else round(ratio × probe slots).
+	// Fillers: round(ratio × probe requests), placed uniformly on the window
+	// as filler rows that carry their item and output limit.
 	for _, c := range []struct {
-		source FillerSource
-		ratio  float64
-		slots  int
-		want   int
+		ratio float64
+		slots int
+		want  int
 	}{
-		{nil, 1, 304, 0},
-		{fakeFillerSource{}, 1, 10, 10},
-		{fakeFillerSource{}, 0.25, 10, 3},
-		{fakeFillerSource{}, 0, 10, 0},
-		{fakeFillerSource{}, math.NaN(), 10, 0},
-		{fakeFillerSource{}, math.Inf(1), 10, 0},
-		{fakeFillerSource{}, 1, 0, 0},
+		{0.25, 303, 76}, {0, 303, 0}, {0.25, 0, 0}, {math.NaN(), 303, 0}, {math.Inf(1), 303, 0}, {1, 10, 10},
 	} {
-		assert.Equal(t, c.want, FillerCount(c.source, c.ratio, c.slots), "%v %v %v", c.source, c.ratio, c.slots)
+		assert.Equal(t, c.want, FillerCount(c.ratio, c.slots), "%v %v", c.ratio, c.slots)
 	}
-	withFillers := in
-	withFillers.Fillers, withFillers.StreamShare = 3, 1
-	filled, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
-	require.NoError(t, err)
-	var fillers []int
-	for _, row := range filled {
-		if row.Layer == LayerFiller {
+	slots := make([]FillerSlot, 76)
+	for i := range slots {
+		slots[i] = FillerSlot{ProbeID: FillerProbeID("filler-0123456789ab", i), MaxTokens: 32 << (i % 4)}
+	}
+	for _, share := range []float64{0, 1} {
+		withFillers := in
+		withFillers.Fillers, withFillers.StreamShare = slots, share
+		filled, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
+		require.NoError(t, err)
+		var fillers []FillerSlot
+		for _, row := range filled {
+			if row.Layer != LayerFiller {
+				continue
+			}
 			assert.Equal(t, model.FpSlotRoleFiller, row.SlotRole)
-			assert.True(t, row.Stream, "fillers follow the stream policy")
-			fillers = append(fillers, row.SampleIdx)
+			assert.Equal(t, share == 1, row.Stream, "fillers follow the stream share")
+			assert.True(t, row.DueAt >= start && row.DueAt <= start+window, "filler due on the window")
+			fillers = append(fillers, FillerSlot{ProbeID: row.ProbeId, MaxTokens: row.Round})
+		}
+		assert.ElementsMatch(t, slots, fillers)
+		if share == 1 {
+			hash, err := AuditPlanHash(filled, start)
+			require.NoError(t, err)
+			swapped := slices.Clone(withFillers.Fillers)
+			swapped[0].ProbeID = FillerProbeID("filler-0123456789ab", 999)
+			withFillers.Fillers = swapped
+			changed, err := BuildAuditPlan(withFillers, suite, stats.NewSeededRand(1))
+			require.NoError(t, err)
+			other, err := AuditPlanHash(changed, start)
+			require.NoError(t, err)
+			assert.NotEqual(t, hash, other, "the plan hash covers the fillers' items")
 		}
 	}
-	slices.Sort(fillers)
-	assert.Equal(t, []int{0, 1, 2}, fillers)
+	// A filler's max_tokens is that of a probe request of the plan, drawn by
+	// the layers' counts (L1, KBF, FC, LINEUP, L0), at most the cap.
+	plainLimits := OutputLimits{FC: 32, KBF: 128, Lineup: 512, Generation: 4096}
+	layerCounts := FillerLayerCounts{L1: 18, KBF: 120, FC: 160, Lineup: 4, L0: 1}
+	draws := []float64{0.0, 0.3, 0.5, 0.99, 0.999}
+	assert.Equal(t, []int{32, 128, 32, 512, 2048}, FillerLimits(layerCounts, plainLimits, 4096, 5, &scriptedRand{floats: slices.Clone(draws)}))
+	assert.Equal(t, []int{32, 100, 32, 100, 100}, FillerLimits(layerCounts, plainLimits, 100, 5, &scriptedRand{floats: slices.Clone(draws)}))
 
 	// The plan hash: the hex SHA-256 of the canonical JSON of the planned
 	// rows in seq order, each with its due time as an offset from the start.
@@ -13329,15 +13362,22 @@ func TestBudgetLedger(t *testing.T) {
 	// the reference side, child rows not at all.
 	prof := BaselineTokenProfile{L1In: 10, L1Out: 4, KBFIn: 20, KBFOut: 6, FCIn: 30, FCOut: 2, L0In: 50, L0Out: 300}
 	limits := OutputLimits{FC: 16, KBF: 32, Lineup: 512}
-	slots := []model.FpRunRequest{{Layer: LayerL1}, {Layer: LayerKBF}, {Layer: LayerFC}, {Layer: LayerFiller}, {Layer: LayerLineup},
+	slots := []model.FpRunRequest{{Layer: LayerL1}, {Layer: LayerKBF}, {Layer: LayerFC}, {Layer: LayerLineup},
 		{Layer: LayerLineup, Conditional: true}, {Layer: LayerL0}, {Layer: LayerLineup, ParentSeq: 1}}
 	expected, worst, refExpected, refWorst := EstimateRun(slots, prof, limits, 4, Price{InPerM: 1, OutPerM: 10})
-	assert.Equal(t, [4]int64{14 + 26 + 32 + 32 + 2304 + 350, 26 + 52 + 46 + 46 + 2560 + 2560 + 3*2098, 4*2304 + 366, 2*4*2560 + 2114},
+	assert.Equal(t, [4]int64{14 + 26 + 32 + 2304 + 350, 26 + 52 + 46 + 2560 + 2560 + 3*2098, 4*2304 + 366, 2*4*2560 + 2114},
 		[4]int64{expected.Tokens, worst.Tokens, refExpected.Tokens, refWorst.Tokens})
-	assert.InDelta(t, (50+80+50+50+4608+3050)/1e6, expected.USD, 1e-12)
-	assert.InDelta(t, (170+340+190+190+2*7168+3*20530)/1e6, worst.USD, 1e-12)
+	assert.InDelta(t, (50+80+50+4608+3050)/1e6, expected.USD, 1e-12)
+	assert.InDelta(t, (170+340+190+2*7168+3*20530)/1e6, worst.USD, 1e-12)
 	assert.InDelta(t, (4*4608+510)/1e6, refExpected.USD, 1e-12)
 	assert.InDelta(t, (2*4*7168+2258)/1e6, refWorst.USD, 1e-12)
+	// A filler: its Round is its limit, 300 input tokens, min(limit, 400)
+	// expected output; nothing on the reference side.
+	expected, worst, refExpected, refWorst = EstimateRun([]model.FpRunRequest{{Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, Round: 1024}},
+		prof, limits, 4, Price{InPerM: 2, OutPerM: 10})
+	assert.Equal(t, [4]int64{700, 1324, 0, 0}, [4]int64{expected.Tokens, worst.Tokens, refExpected.Tokens, refWorst.Tokens})
+	assert.InDelta(t, 0.0046, expected.USD, 1e-12)
+	assert.InDelta(t, 0.01084, worst.USD, 1e-12)
 	expected, worst, _, _ = EstimateRun([]model.FpRunRequest{{Layer: LayerL1}}, BaselineTokenProfile{}, limits, 4, Price{})
 	assert.Equal(t, [2]int64{128 + 8, 128 + 16}, [2]int64{expected.Tokens, worst.Tokens}, "unmeasured: a short input and half the limit")
 	assert.Equal(t, Amount{Tokens: 120, USD: 1.5}, reservationOf(Amount{Tokens: 100, USD: 1}, Amount{Tokens: 120, USD: 2}, 1.5))
@@ -13952,7 +13992,7 @@ func TestAuditDayPlanning(t *testing.T) {
 		assert.Equal(t, [5]any{AuditRecordVersionV1, stored.Seed, stored.PlanHash, now, now + window},
 			[5]any{record.Version, record.Seed, record.PlanHash, record.WindowStart, record.WindowEnd})
 		assert.Equal(t, 50, record.Requests.Planned)
-		assert.Equal(t, []string{"fillers: " + FillersNoneConfigured}, record.Notes)
+		assert.Equal(t, []string{"fillers: " + FillersSourceOff}, record.Notes, "no filler source is configured")
 		assert.Positive(t, stored.ReservedTokens)
 		assert.Positive(t, stored.RefReservedTokens, "LINEUP references and the L0 replay")
 		assert.Equal(t, &AuditBudget{Reserved: Amount{Tokens: stored.ReservedTokens, USD: stored.ReservedUsd},
@@ -14890,8 +14930,8 @@ func TestAuditRunEndToEnd(t *testing.T) {
 		}
 		require.NotNil(t, record.L0)
 		assert.Equal(t, [3]any{string(probe.L0Verified), 150, 100}, [3]any{record.L0.Verdict, record.L0.Check.TokensWithBlock, record.L0.Check.TokensWithoutBlock})
-		assert.Equal(t, AuditRequestStats{Planned: 49, Sent: 49, Answered: 49, Children: 4*4 + 2}, record.Requests,
-			"the spare turn was not needed; 16 LINEUP reference calls and the two L0 counts")
+		assert.Equal(t, AuditRequestStats{Planned: 49, Sent: 49, Answered: 49, Children: 4*4 + 2, FillersSent: new(0)}, record.Requests,
+			"the spare turn was not needed; 16 LINEUP reference calls and the two L0 counts; no filler source")
 		assert.Equal(t, judge.Decision{Result: judge.ResultPass, PAudit: run.PAudit, HardEvidence: []string{}, ValidLayers: 2, Reason: "valid_layers"}, record.Decision)
 		assert.Contains(t, record.Notes, noteUsageInconsistentOff)
 		assert.NotEmpty(t, record.ClientProfile)
@@ -19270,7 +19310,8 @@ func createGoldenLabRun(t *testing.T, version string, baselineID int64, batchID 
 		run.Status, run.DecisionReason = model.FpRunStatusFailed, r.stop
 	}
 	record := AuditRecord{Version: AuditRecordVersionV1, Seed: run.Seed, PlanHash: run.PlanHash, WindowStart: run.ScheduledAt, WindowEnd: run.WindowEnd,
-		KBF: &AuditKBF{BatchID: batchID, Result: kbf}, Decision: judge.Decision{Result: r.result, HardEvidence: r.hard}}
+		Requests: AuditRequestStats{FillersSent: new(0)},
+		KBF:      &AuditKBF{BatchID: batchID, Result: kbf}, Decision: judge.Decision{Result: r.result, HardEvidence: r.hard}}
 	run.LayerResults = model.LongText(testJSON(t, record))
 	require.NoError(t, model.CreateFpRun(run))
 	if r.probes == 0 {
@@ -19660,6 +19701,8 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	at(8*hour + day + 240)
 	evalMethod, err := ActivateMethod(evalDef, logTestNow+8*hour+day+240)
 	require.NoError(t, err)
+	at(8*hour + day + 250)
+	manifest := testEvalManifest(t, evalMethod.Version)
 	for _, r := range []goldenLabRun{
 		{scenario: "honest", start: 300, result: judge.ResultPass, p: new(0.42), probes: 2},
 		{scenario: "honest", start: 360, result: judge.ResultPass, p: new(0.03), flags: `[{"name":"l1_mismatch","value":null}]`, probes: 2},
@@ -19672,18 +19715,21 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		r.start += logTestNow + 8*hour + day
 		createGoldenLabRun(t, evalMethod.Version, baseline.Id, k2.BatchId, r)
 	}
-	sign(8*hour+day+1200, 20)
+	sign(8*hour+day+1200, 21)
 	at(8*hour + day + 1260)
-	sameOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalMethod.Version, CheckpointSize: 20, CreatedAt: f.now.Load()})
+	sameOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalMethod.Version, CheckpointSize: 21, CreatedAt: f.now.Load(),
+		Manifest: manifest})
 	require.NoError(t, err)
 	var sameOriginBundle EvalBundle
 	require.NoError(t, common.Unmarshal(sameOrigin, &sameOriginBundle))
-	counts := map[string][3]int{}
+	// Counting rule v2: honest/kbf counts the runs with a valid KBF layer,
+	// honest/l1 none (the runs have no L1 layer).
+	counts := map[string][4]int{}
 	for _, s := range sameOriginBundle.Scenarios {
-		counts[s.Key] = [3]int{s.N, s.Detections, len(s.AbortedRunIDs)}
+		counts[s.Key] = [4]int{s.N, s.Detections, len(s.AbortedRunIDs), len(s.NotApplicableRunIDs)}
 	}
-	assert.Equal(t, map[string][3]int{"honest": {3, 0, 1}, "honest/kbf": {3, 1, 1}, "honest/l1": {3, 1, 1}, "probe_aware": {0, 0, 0},
-		"substitute_downgrade": {1, 1, 0}}, counts)
+	assert.Equal(t, map[string][4]int{"honest": {3, 0, 1, 0}, "honest/kbf": {2, 1, 1, 1}, "honest/l1": {0, 0, 1, 3}, "probe_aware": {0, 0, 0, 0},
+		"substitute_downgrade": {1, 1, 0, 0}}, counts)
 	assert.Len(t, sameOriginBundle.UnsentRunIDs, 1)
 	imported, err := ImportEvalBundle(ctx, sameOrigin)
 	require.NoError(t, err)
@@ -19715,7 +19761,9 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	_, err = InitLog(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, lifecycle(8*hour+day+1380).Committed)
-	sign(8*hour+day+1440, 4)
+	at(8*hour + day + 1420)
+	labManifest := testEvalManifest(t, labMethod.Version)
+	sign(8*hour+day+1440, 5)
 	for _, r := range []goldenLabRun{
 		{scenario: "honest", start: 1500, result: judge.ResultPass, p: new(0.5), probes: 2},
 		{scenario: "substitute_downgrade", start: 1560, result: judge.ResultReject, p: new(0.001), probes: 2},
@@ -19723,7 +19771,8 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		r.start += logTestNow + 8*hour + day
 		createGoldenLabRun(t, labMethod.Version, labBaseline.Id, labBatch.BatchId, r)
 	}
-	crossOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: labMethod.Version, CreatedAt: logTestNow + 8*hour + day + 1800})
+	crossOrigin, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: labMethod.Version, CreatedAt: logTestNow + 8*hour + day + 1800,
+		Manifest: labManifest})
 	require.NoError(t, err)
 	model.DB = golden
 	t.Setenv(EnvLogSigningKey, key2.skey)
@@ -19733,7 +19782,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, imported.Created)
 	require.Len(t, imported.Entries, len(criteria))
-	sign(8*hour+day+1920, 30)
+	sign(8*hour+day+1920, 31)
 
 	// What the public endpoints serve.
 	stored := requireLogConsistent(t)
@@ -19745,7 +19794,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		sizes = append(sizes, c.TreeSize)
 		checkpointLines = append(checkpointLines, c)
 	}
-	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19, 20, 30}, sizes)
+	require.Equal(t, []int64{5, 7, 15, 16, 17, 18, 19, 21, 31}, sizes)
 	page, err := ListLogEntries(LogEntriesQuery{})
 	require.NoError(t, err)
 	require.Len(t, page.Entries, len(stored))
@@ -19757,7 +19806,7 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 		subjects[i], types[i] = stored[i].Subject, e.Type
 	}
 	assert.Equal(t, []string{"keys", "method", "baseline", "eval", "eval", "batch_commit", "batch_commit", "anchor", "audit", "audit", "audit",
-		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor", "method",
+		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor", "method", "annotation",
 		"eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval", "eval"}, types)
 	for i, size := range sizes {
 		for index := range size {
@@ -19873,6 +19922,21 @@ func fpTestActiveGroup(group string) *string {
 	return &hash
 }
 
+// testEvalManifest registers a synthetic scenario manifest on the method
+// entry of version, as the lab does before its first run, and returns its
+// text.
+func testEvalManifest(t *testing.T, version string) string {
+	t.Helper()
+	const text = `{"planned_runs":55,"scenarios":{"honest":{"stand_in":"none"}},"schema":"fp-eval-manifest/v1"}`
+	method, err := model.GetFpMethodVersion(version)
+	require.NoError(t, err)
+	require.NotNil(t, method)
+	sum := sha256.Sum256([]byte(text))
+	_, err = AppendAnnotation(context.Background(), method.LogIndex, "eval_manifest sha256:"+hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	return text
+}
+
 // TestEvalHarness checks the spec §13.1 evaluation harness (dr §26, §21
 // item 17). SummarizeEvalScenario: the runs of the key's tag only (a label
 // is part of the tag), an aborted run listed and not counted, each
@@ -19919,22 +19983,25 @@ func TestEvalHarness(t *testing.T) {
 		{Scenario: "honest", Audit: aborted},
 	}
 	honestIDs := []int64{1, 3, 5}
+	// Counting rule v2: a key whose aspect names a layer counts only the
+	// runs with that layer valid and lists the others as not applicable.
 	for _, row := range []struct {
 		key, criterion string
 		detections     int
 		runIDs         []int64
 		pValues        []float64
+		notApplicable  []int64
 	}{
-		{"honest", "result:REJECT", 1, honestIDs, []float64{0.001, 0.4}},
-		{"honest/pass", "result:PASS|result:INCONCLUSIVE", 2, honestIDs, []float64{0.001, 0.4}},
-		{"honest/l1", "hard:l1_mismatch", 1, honestIDs, []float64{0.001, 0.4}},
-		{"honest/usage", "flag:usage_missing|flag:hidden_prompt", 2, honestIDs, []float64{0.001, 0.4}},
-		{"honest/kbf", "layer_p<=kbf:0.2", 2, honestIDs, []float64{0.001, 0.4}},
-		{"honest/lineup", "layer_p<=lineup:0.05", 1, honestIDs, []float64{0.001, 0.4}},
-		{"honest/fc", "layer_p<=fc:0.5", 0, honestIDs, []float64{0.001, 0.4}},
-		{"honest-b", "result:REJECT", 1, []int64{6}, []float64{0.002}},
-		{"substitute_downgrade-flash", "result:REJECT", 1, []int64{4}, []float64{0.0001}},
-		{"substitute_downgrade", "result:REJECT", 0, []int64{}, []float64{}},
+		{"honest", "result:REJECT", 1, honestIDs, []float64{0.001, 0.4}, []int64{}},
+		{"honest/pass", "result:PASS|result:INCONCLUSIVE", 2, honestIDs, []float64{0.001, 0.4}, []int64{}},
+		{"honest/l1", "hard:l1_mismatch", 0, []int64{}, []float64{}, honestIDs},
+		{"honest/usage", "flag:usage_missing|flag:hidden_prompt", 2, honestIDs, []float64{0.001, 0.4}, []int64{}},
+		{"honest/kbf", "layer_p<=kbf:0.2", 2, []int64{1, 3}, []float64{0.001, 0.4}, []int64{5}},
+		{"honest/lineup", "layer_p<=lineup:0.05", 1, []int64{3}, []float64{0.4}, []int64{1, 5}},
+		{"honest/fc", "layer_p<=fc:0.5", 0, []int64{3}, []float64{0.4}, []int64{1, 5}},
+		{"honest-b", "result:REJECT", 1, []int64{6}, []float64{0.002}, []int64{}},
+		{"substitute_downgrade-flash", "result:REJECT", 1, []int64{4}, []float64{0.0001}, []int64{}},
+		{"substitute_downgrade", "result:REJECT", 0, []int64{}, []float64{}, []int64{}},
 	} {
 		got, err := SummarizeEvalScenario(row.key, row.criterion, runs)
 		require.NoError(t, err, row.key)
@@ -19944,12 +20011,38 @@ func TestEvalHarness(t *testing.T) {
 		}
 		lo, hi := stats.ClopperPearson(row.detections, len(row.runIDs), 0.95)
 		assert.Equal(t, EvalBundleScenario{Key: row.key, Criterion: row.criterion, N: len(row.runIDs), Detections: row.detections,
-			CILo: lo, CIHi: hi, PValues: row.pValues, RunIDs: row.runIDs, AbortedRunIDs: aborted}, got, row.key)
+			CILo: lo, CIHi: hi, PValues: row.pValues, RunIDs: row.runIDs, AbortedRunIDs: aborted, NotApplicableRunIDs: row.notApplicable}, got, row.key)
+	}
+	// The layer keys of the method: valid L0 means verified, failed or
+	// mismatch, and LINEUP at p 0.009 is a detection, at 0.011 none.
+	l0 := func(id int64, valid bool, flags ...string) EvalBundleRun {
+		a := audit(id, judge.ResultPass, p(0.5), AuditLayer{Layer: LayerL0, Role: AuditModeFlagOnly, Valid: valid})
+		for _, f := range flags {
+			a.PurityFlags = append(a.PurityFlags, PurityFlag{Flag: f})
+		}
+		return EvalBundleRun{Scenario: "honest", Audit: a}
+	}
+	abortedL0 := l0(16, true)
+	abortedL0.Audit.AbortReason = AuditStopAccountUnauthorized
+	l0Runs := []EvalBundleRun{l0(10, true), l0(11, true), l0(12, true),
+		{Scenario: "honest", Audit: audit(13, judge.ResultPass, p(0.5))}, {Scenario: "honest", Audit: audit(14, judge.ResultPass, p(0.5))}, abortedL0}
+	got, err := SummarizeEvalScenario("honest/l0", DefaultAuditSuite().Evaluation["honest/l0"], l0Runs)
+	require.NoError(t, err)
+	assert.Equal(t, [5]any{3, 0, []int64{10, 11, 12}, []int64{13, 14}, []int64{16}},
+		[5]any{got.N, got.Detections, got.RunIDs, got.NotApplicableRunIDs, got.AbortedRunIDs})
+	for _, c := range []struct {
+		p    float64
+		want int
+	}{{0.009, 1}, {0.011, 0}} {
+		run := EvalBundleRun{Scenario: "honest", Audit: audit(20, judge.ResultPass, p(0.5), layer(LayerLineup, p(c.p)))}
+		got, err := SummarizeEvalScenario("honest/lineup", DefaultAuditSuite().Evaluation["honest/lineup"], []EvalBundleRun{run})
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{1, c.want}, [2]int{got.N, got.Detections}, "LINEUP p %v", c.p)
 	}
 	empty, err := SummarizeEvalScenario("probe_aware", "result:REJECT", nil)
 	require.NoError(t, err)
 	assert.Equal(t, EvalBundleScenario{Key: "probe_aware", Criterion: "result:REJECT", CILo: 0, CIHi: 1,
-		PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{}}, empty, "N 0 gives (0, 1) and empty lists")
+		PValues: []float64{}, RunIDs: []int64{}, AbortedRunIDs: []int64{}, NotApplicableRunIDs: []int64{}}, empty, "N 0 gives (0, 1) and empty lists")
 	var message *common.Message
 	for _, key := range []string{"sentinel", "honest/", "Honest"} {
 		_, err := SummarizeEvalScenario(key, "result:REJECT", runs)
@@ -19965,7 +20058,7 @@ func TestEvalHarness(t *testing.T) {
 	assert.False(t, EvalCriterion{Events: []EvalEvent{{Kind: EvalEventLayerP, Name: LayerL1, MaxP: 1}}}.Match(l1))
 	assert.True(t, EvalCriterion{Events: []EvalEvent{{Kind: EvalEventLayerP, Name: LayerKBF, MaxP: 0.2}}}.Match(pass))
 
-	longTag := "probe_aware-" + strings.Repeat("v", 36)
+	longTag := "honest-" + strings.Repeat("v", 41)
 	evaluation := map[string]string{
 		"honest":               "result:REJECT",
 		"honest/lineup":        "layer_p<=lineup:1",
@@ -20017,7 +20110,6 @@ func TestEvalHarness(t *testing.T) {
 			map[string]any{"field": "window_seconds", "min": int64(600), "max": int64(86400)}},
 		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = strings.Repeat("g", 65) }), 1, 0, rt.target.Id, invalidKey, nil},
 		{withOpts(func(o *AuditRunOptions) { o.AuditGroup = "eval\nhonest" }), 1, 0, rt.target.Id, invalidKey, nil},
-		{withOpts(func(o *AuditRunOptions) { o.Fillers = 1 }), 1, 0, rt.target.Id, rangeKey, map[string]any{"field": "fillers", "min": int64(0), "max": int64(0)}},
 		{AuditRunOptions{Scenario: "honest/lineup"}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": "honest/lineup"}},
 		{AuditRunOptions{Scenario: "sentinel"}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": "sentinel"}},
 		{AuditRunOptions{}, 1, 0, rt.target.Id, scenarioKey, map[string]any{"scenario": ""}},
@@ -20048,6 +20140,7 @@ func TestEvalHarness(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditGateLogNotReady}, out)
 	rt.openLog(t)
+	manifest := testEvalManifest(t, rt.version)
 
 	// Honest runs through the scenario group's account, without a use.
 	scenarioGroup := "eval_honest"
@@ -20104,11 +20197,11 @@ func TestEvalHarness(t *testing.T) {
 
 	_, err = SignCheckpoint(ctx)
 	require.NoError(t, err)
-	body, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: rt.version})
+	body, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: rt.version, Manifest: manifest})
 	require.NoError(t, err)
 	var bundle EvalBundle
 	require.NoError(t, common.Unmarshal(body, &bundle))
-	assert.Equal(t, [4]any{EvalBundleSchemaV1, EvalEnvironmentLab, logTestOrigin, rt.log.key.vkey},
+	assert.Equal(t, [4]any{EvalBundleSchemaV2, EvalEnvironmentLab, logTestOrigin, rt.log.key.vkey},
 		[4]any{bundle.Schema, bundle.Environment, bundle.Source.Origin, bundle.Source.VKey})
 	assert.Equal(t, unsent, bundle.UnsentRunIDs)
 	var runIDs, tags []any
@@ -20150,7 +20243,7 @@ func TestEvalHarness(t *testing.T) {
 	// method version is refused (eval_key_missing), and so is an evaluation
 	// run on an instance without a lab origin (not_lab); neither counts a
 	// use although both would.
-	keyLost, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "probe_aware", CountBatchUse: true}, 1, 0)
+	keyLost, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "substitute_downgrade", CountBatchUse: true}, 1, 0)
 	require.NoError(t, err)
 	notLab, err := StartEvalRuns(rt.target.Id, AuditRunOptions{Scenario: "honest", CountBatchUse: true}, 1, 0)
 	require.NoError(t, err)
@@ -20160,7 +20253,7 @@ func TestEvalHarness(t *testing.T) {
 	require.NoError(t, err)
 	narrowedAudit := *narrowed.Suite.Audit
 	narrowedAudit.Evaluation = maps.Clone(evaluation)
-	delete(narrowedAudit.Evaluation, "probe_aware")
+	delete(narrowedAudit.Evaluation, "substitute_downgrade")
 	narrowed.Suite.Audit = &narrowedAudit
 	_, err = ActivateMethod(narrowed, rt.log.now.Load())
 	require.NoError(t, err)
@@ -20237,7 +20330,8 @@ func TestEvalBundleImport(t *testing.T) {
 		return message.Key
 	}
 	_, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: rt.version})
-	assert.Equal(t, "Method version {{version}} registers no evaluation criteria", messageKey(err))
+	assert.Equal(t, "No finished evaluation runs for model {{model}} under method version {{version}}", messageKey(err),
+		"the default method registers its evaluation criteria")
 	plain, err := model.GetFpMethodVersion(rt.version)
 	require.NoError(t, err)
 	sourceDef, err := LoadMethodDefinition(plain)
@@ -20253,10 +20347,12 @@ func TestEvalBundleImport(t *testing.T) {
 	rt.log.now.Add(600)
 	evalVersion, err := ActivateMethod(sourceDef, rt.log.now.Load())
 	require.NoError(t, err)
+	rt.log.now.Add(60)
+	manifest := testEvalManifest(t, evalVersion.Version)
 	lab := *configuredDeps.Load()
 	lab.E2ELabOrigin = "http://lab.example.test:3000"
 	Configure(lab)
-	spec := EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version}
+	spec := EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, Manifest: manifest}
 	_, err = BuildEvalBundle(ctx, spec)
 	assert.Equal(t, "No finished evaluation runs for model {{model}} under method version {{version}}", messageKey(err))
 
@@ -20278,6 +20374,10 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, err)
 	rt.runToEnd(t, model.FpRunKindE2E, substitute[0])
 	require.Equal(t, [2]string{judge.ResultPass, judge.ResultReject}, [2]string{rt.run(t, honest[0]).Result, rt.run(t, substitute[0]).Result})
+	for _, text := range []string{`{"schema":"fp-eval-manifest/v1"}`, "", `{ "schema":"fp-eval-manifest/v1"}`} {
+		_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, Manifest: text})
+		assert.Equal(t, "The evaluation bundle's manifest is not registered before its runs", messageKey(err), "manifest %q", text)
+	}
 
 	// A LINEUP batch reviewed and committed after the runs started.
 	row, _, err := BuildBatch("model-a", rt.version, lineupTestSessions(6))
@@ -20296,12 +20396,12 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, err)
 	checkpoint, err := model.GetLatestFpCheckpoint()
 	require.NoError(t, err)
-	_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize + 7})
+	_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize + 7, Manifest: manifest})
 	assert.Equal(t, "Checkpoint {{size}} was not found", messageKey(err))
 	spec.CreatedAt = rt.log.now.Load()
 	body, err := BuildEvalBundle(ctx, spec)
 	require.NoError(t, err)
-	again, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize, CreatedAt: spec.CreatedAt})
+	again, err := BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: evalVersion.Version, CheckpointSize: checkpoint.TreeSize, CreatedAt: spec.CreatedAt, Manifest: manifest})
 	require.NoError(t, err)
 	assert.Equal(t, body, again, "two exports of one spec are byte-identical")
 	decode := func(data []byte) EvalBundle {
@@ -20385,8 +20485,25 @@ func TestEvalBundleImport(t *testing.T) {
 		return EvalBundleEntry{Index: index, CanonicalJSON: string(entry.CanonicalJSON), Proof: hashes}
 	}
 	refusedImport(bytes.Repeat([]byte(" "), EvalBundleMaxBytes+1), "The evaluation bundle is too large")
-	form := "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v1"
+	form := "The evaluation bundle is not canonical JSON of schema fp-eval-bundle/v2"
 	refusedImport(bytes.Replace(body, []byte(`{"`), []byte(`{ "`), 1), form)
+	refusedImport(mutate(func(b *EvalBundle) { b.Schema = "fp-eval-bundle/v1" }), form)
+	manifestKey := "The evaluation bundle's manifest is not registered before its runs"
+	refusedImport(mutate(func(b *EvalBundle) { b.Manifest = `{"planned_runs":56,"schema":"fp-eval-manifest/v1"}` }), manifestKey)
+	refusedImport(mutate(func(b *EvalBundle) { b.Manifest = `{"schema":"fp-eval-manifest/v0"}` }), manifestKey)
+	var annotationTime int64
+	for _, e := range bundle.Source.Entries {
+		var envelope struct {
+			Type LogEntryType `json:"type"`
+			Time int64        `json:"time"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(e.CanonicalJSON, &envelope))
+		if envelope.Type == LogEntryAnnotation {
+			annotationTime = envelope.Time
+		}
+	}
+	require.Greater(t, annotationTime, methodEnvelope.Time, "the bundle embeds the manifest annotation")
+	refusedImport(mutate(func(b *EvalBundle) { b.Runs[0].Audit.StartedAt = annotationTime - 1 }), manifestKey)
 	var members map[string]any
 	require.NoError(t, common.Unmarshal(body, &members))
 	members["runs"].([]any)[0].(map[string]any)["audit"].(map[string]any)["operator_note"] = "unknown"
@@ -20406,6 +20523,30 @@ func TestEvalBundleImport(t *testing.T) {
 	runRules := "Evaluation run {{id}} breaks the import rules"
 	message = refusedImport(mutate(func(b *EvalBundle) { b.Runs[0].Audit.StartedAt = methodEnvelope.Time - 1 }), runRules)
 	assert.Equal(t, honest[0], message.Params["id"], "the criterion must be public before the run")
+	for name, fillers := range map[string]*int{"no filler count": nil, "fillers outside probe_aware": new(3)} {
+		message = refusedImport(mutate(func(b *EvalBundle) { b.Runs[0].Audit.Fillers = fillers }), runRules)
+		assert.Equal(t, honest[0], message.Params["id"], name)
+	}
+	// The filler rule of the runs: more than none exactly for probe_aware.
+	src, err := checkEvalBundleSource(bundle.Source)
+	require.NoError(t, err)
+	sourceMethod, evaluation, err := checkEvalBundleCriteria(bundle, src)
+	require.NoError(t, err)
+	evaluation = maps.Clone(evaluation)
+	evaluation["probe_aware"] = "result:REJECT"
+	for _, c := range []struct {
+		fillers int
+		ok      bool
+	}{{0, false}, {76, true}} {
+		b := decode(body)
+		b.Runs[0].Scenario, b.Runs[0].Audit.Fillers = "probe_aware", new(c.fillers)
+		_, err := checkEvalBundleRuns(b, src, sourceMethod, evaluation, rt.log.now.Load())
+		if c.ok {
+			assert.NoError(t, err, "probe_aware with %d fillers", c.fillers)
+		} else {
+			assert.Equal(t, runRules, messageKey(err), "probe_aware with %d fillers", c.fillers)
+		}
+	}
 	message = refusedImport(mutate(func(b *EvalBundle) {
 		for i, ref := range b.Runs[0].Audit.Batches {
 			if ref.Layer == LayerLineup {
@@ -20451,7 +20592,8 @@ func TestEvalBundleImport(t *testing.T) {
 			assert.Equal(t, [3]string{string(LogEntryEval), "bundle:" + sha, "model-a"}, [3]string{entry.Type, entry.Subject, entry.ModelKey})
 			assert.Equal(t, EvalBody{EvalID: e.EvalID, Model: "model-a", MethodVersion: version, MethodLogIndex: methodIndex, BaselineLogIndex: baselineLogIndex,
 				Source: EvalSourceE2EEvaluation, Environment: EvalEnvironmentLab, Scenario: s.Key, Criterion: s.Criterion, N: s.N, Detections: s.Detections,
-				CILo: s.CILo, CIHi: s.CIHi, PValues: s.PValues, DataSHA256: sha, Bundle: ref}, logEntryBody[EvalBody](t, *entry))
+				CILo: s.CILo, CIHi: s.CIHi, PValues: s.PValues, NotApplicable: len(s.NotApplicableRunIDs), DataSHA256: sha, Bundle: ref},
+				logEntryBody[EvalBody](t, *entry))
 			stored, err := model.GetFpEvalResult(e.EvalID)
 			require.NoError(t, err)
 			require.NotNil(t, stored)
@@ -20462,8 +20604,8 @@ func TestEvalBundleImport(t *testing.T) {
 			assert.JSONEq(t, `{"p_audit":`+string(values)+`}`, string(stored.FprValues))
 			refJSON, err := common.Marshal(ref)
 			require.NoError(t, err)
-			assert.JSONEq(t, fmt.Sprintf(`{"source":"e2e_evaluation","environment":"lab","model":"model-a","criterion":%q,"data_sha256":%q,"aborted":0,"bundle":%s}`,
-				s.Criterion, sha, refJSON), stored.Detail)
+			assert.JSONEq(t, fmt.Sprintf(`{"source":"e2e_evaluation","environment":"lab","model":"model-a","criterion":%q,"data_sha256":%q,"aborted":0,"not_applicable":%d,"bundle":%s}`,
+				s.Criterion, sha, len(s.NotApplicableRunIDs), refJSON), stored.Detail)
 		}
 		requireLogConsistent(t)
 	}
@@ -20519,6 +20661,8 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, model.CreateFpBaseline(model.DB, copied))
 	_, err = InitLog(ctx)
 	require.NoError(t, err)
+	_, err = BuildEvalBundle(ctx, EvalBundleSpec{Model: "model-a", MethodVersion: second.Version, Manifest: manifest})
+	assert.Equal(t, "Method version {{version}} registers no evaluation criteria", messageKey(err))
 	refusedImport(body, "The evaluated method version is not logged here")
 	target, err := ActivateMethod(sourceDef, now)
 	require.NoError(t, err)

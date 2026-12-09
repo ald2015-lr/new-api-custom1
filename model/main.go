@@ -408,6 +408,8 @@ func migrateDB() error {
 		&FpRunRequest{},
 		&FpBudgetDay{},
 		&FpAdminNotice{},
+		&FpFillerCorpus{},
+		&FpFillerItem{},
 	)
 	if err != nil {
 		return err

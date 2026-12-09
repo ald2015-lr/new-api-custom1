@@ -46,6 +46,9 @@ const (
 	AuditGateMethodIncompatible = "method_incompatible"
 	AuditGateTargetDisabled     = "target_disabled"
 	AuditGateEvalKeyMissing     = "eval_key_missing"
+	// AuditGateFillersUnavailable refuses a probe_aware evaluation run whose
+	// fillers the corpora cannot supply in full.
+	AuditGateFillersUnavailable = "fillers_unavailable"
 	AuditGateLogNotReady        = "log_not_ready"
 	AuditGateBankLow            = "bank_low"
 	AuditGateNoFreshBatches     = "no_fresh_batches"

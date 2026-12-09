@@ -189,6 +189,11 @@ type RegistrationProgress struct {
 	// Lineup holds the resolved options of a LINEUP pool generation (run
 	// kind lineup_pool); Options then carries its budget only.
 	Lineup *LineupPoolOptions `json:"lineup,omitempty"`
+	// Filler holds the resolved options of a filler corpus generation (run
+	// kind filler_pool), and FillerResult its corpus and counts once it
+	// succeeded; Options then carries its budget only.
+	Filler       *FillerPoolOptions `json:"filler,omitempty"`
+	FillerResult *FillerPoolResult  `json:"filler_result,omitempty"`
 	// Settled is what the settlements of the run booked into the
 	// registration pool before its last resume (SettleRun books only the
 	// rest).
@@ -388,6 +393,8 @@ type registrationState struct {
 	Refusal     string `json:"refusal,omitempty"`
 	// Lineup is the working state of a LINEUP pool generation.
 	Lineup *lineupPoolState `json:"lineup,omitempty"`
+	// Filler is the working state of a filler corpus generation.
+	Filler *fillerPoolState `json:"filler,omitempty"`
 }
 
 // registrationRun is one running registration.
@@ -496,14 +503,18 @@ func NewRegistrationRun(ref *model.FpReference, plan RegistrationPlan) (*model.F
 // far recorded. A run that already succeeded is left alone.
 //
 // The fingerprint_register task runs every spending registration-type run
-// through here, so a run of kind lineup_pool goes to RunLineupPool.
+// through here, so a run of kind lineup_pool goes to RunLineupPool and one
+// of kind filler_pool to RunFillerPool.
 func RunRegistration(ctx context.Context, runID int64, progress func(done, total int)) (err error) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		return err
 	}
-	if run.Kind == model.FpRunKindLineupPool {
+	switch run.Kind {
+	case model.FpRunKindLineupPool:
 		return RunLineupPool(ctx, runID, progress)
+	case model.FpRunKindFillerPool:
+		return RunFillerPool(ctx, runID, progress)
 	}
 	if run.Kind != model.FpRunKindBaseline {
 		return common.NewMessage("Fingerprint run {{id}} is not a baseline registration", map[string]any{"id": runID})
@@ -797,6 +808,9 @@ type stepCommit struct {
 	run      map[string]any
 	// framing is the reference's measured token framing (stepFinalize).
 	framing *model.FpTokenFraming
+	// also writes further rows of the step in its transaction (the filler
+	// corpus and its items).
+	also func(tx *gorm.DB) error
 }
 
 // commitStep records the completed step with its results, the sealed state,
@@ -860,6 +874,11 @@ func (r *registrationRun) commitStep(step string, c stepCommit) error {
 		}
 		if c.framing != nil {
 			if err := model.StoreFpTokenFramingTx(tx, c.framing); err != nil {
+				return err
+			}
+		}
+		if c.also != nil {
+			if err := c.also(tx); err != nil {
 				return err
 			}
 		}

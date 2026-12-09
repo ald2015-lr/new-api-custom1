@@ -672,8 +672,11 @@ func baselineReference(b *model.FpBaseline) (Price, bool, error) {
 
 // nominalAuditSlots are the planned rows of a typical audit under def for
 // a cost estimate: full L1 rounds, a full KBF batch asked in every round, a
-// full FC batch, the LINEUP turns with their spares in strict mode, and the
-// L0 check where it applies. They carry layers only.
+// full FC batch, the LINEUP turns with their spares in strict mode, the L0
+// check where it applies, and, when fillers would be sent now
+// (fillersUsable), round(filler_ratio × probe requests) filler slots at the
+// probes' count-weighted mean output limit. They carry layers only (a
+// filler slot its limit in Round).
 func nominalAuditSlots(def MethodDefinition, data BaselineData) []model.FpRunRequest {
 	suite := def.Suite
 	var slots []model.FpRunRequest
@@ -682,17 +685,41 @@ func nominalAuditSlots(def MethodDefinition, data BaselineData) []model.FpRunReq
 			slots = append(slots, model.FpRunRequest{Layer: layer, Conditional: conditional})
 		}
 	}
-	add(LayerL1, suite.L1.AuditRounds*suite.Audit.L1.StringsPerRound, false)
-	add(LayerKBF, suite.KBF.BatchSize*suite.KBF.AuditRounds, false)
-	add(LayerFC, suite.FC.QuestionsPerBatch*suite.FC.AuditSamples, false)
+	counts := nominalProbeCounts(def, data)
+	add(LayerL1, counts.L1, false)
+	add(LayerKBF, counts.KBF, false)
+	add(LayerFC, counts.FC, false)
 	if suite.Lineup.Enabled {
-		add(LayerLineup, suite.Lineup.Turns, false)
+		add(LayerLineup, counts.Lineup, false)
 		add(LayerLineup, suite.Audit.Lineup.SpareTurns, true)
 	}
-	if L0Applies(suite.Audit.L0, data) {
-		add(LayerL0, 1, false)
+	add(LayerL0, counts.L0, false)
+	s := operation_setting.GetFingerprintSetting()
+	if usable, _, err := fillersUsable(def, s); err == nil && usable {
+		limit := fillerMeanLimit(counts, data.Profile.Limits, suite.Audit.FillerRule.MaxOutputTokens)
+		for range FillerCount(s.FillerRatio, counts.total()) {
+			slots = append(slots, model.FpRunRequest{Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, Round: limit})
+		}
 	}
 	return slots
+}
+
+// nominalProbeCounts are the probe requests per layer of a typical audit
+// under def (nominalAuditSlots without the spares and fillers).
+func nominalProbeCounts(def MethodDefinition, data BaselineData) FillerLayerCounts {
+	suite := def.Suite
+	counts := FillerLayerCounts{
+		L1:  suite.L1.AuditRounds * suite.Audit.L1.StringsPerRound,
+		KBF: suite.KBF.BatchSize * suite.KBF.AuditRounds,
+		FC:  suite.FC.QuestionsPerBatch * suite.FC.AuditSamples,
+	}
+	if suite.Lineup.Enabled {
+		counts.Lineup = suite.Lineup.Turns
+	}
+	if L0Applies(suite.Audit.L0, data) {
+		counts.L0 = 1
+	}
+	return counts
 }
 
 // ---------------------------------------------------------------------------
@@ -733,10 +760,9 @@ type AuditRunOptions struct {
 	// WindowSeconds is the send window; 0 means audit_window_minutes.
 	WindowSeconds int64 `json:"window_seconds,omitempty"`
 	// CountBatchUse false leaves the batch uses unchanged (deviation R20):
-	// the run still needs active batches, re-read under lock.
+	// the run still needs active batches, re-read under lock. A member a
+	// run stored before (fillers) is ignored.
 	CountBatchUse bool `json:"count_batch_use"`
-	// Fillers is 0 until pending decision 1.
-	Fillers int `json:"fillers,omitempty"`
 }
 
 // auditRunOptions are the start options of run: an evaluation run's from
@@ -952,6 +978,11 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 		return out, nil
 	}
 	out.Started, out.Skipped, out.Admission = true, start.skipped, start.admission
+	for _, n := range start.notices {
+		if _, err := NotifyRoot(n.kind, n.subject, n.params); err != nil {
+			common.SysError(common.LogText("fingerprint %s notice of run %d could not be sent: %v", n.kind, run.Id, err))
+		}
+	}
 	if err := NotifyBudgetOverdraft(start.admission); err != nil {
 		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
 	}
@@ -1081,6 +1112,11 @@ type auditStart struct {
 	batches      map[string]*model.FpProbeBatch
 	contents     map[string]BatchContent
 	skipped      map[string]string
+	// fillerReason is why the run has fewer fillers than its ratio asks
+	// for ("" when it has them all, or under a method without fillers).
+	fillerReason string
+	// notices go out after a successful start.
+	notices []startNotice
 
 	admission Admission
 }
@@ -1509,12 +1545,15 @@ func (a *auditStart) plan(l1Strings []string) error {
 	} else {
 		a.skipped[LayerL0] = AuditSkipVendorUnsupported
 	}
-	probes := in.L1Rounds*suite.L1.StringsPerRound + len(in.KBFItems)*in.KBFRounds + len(in.FCQuestions)*in.FCSamples +
-		max(len(in.Lineup)-suite.Lineup.SpareTurns, 0)
+	counts := FillerLayerCounts{L1: in.L1Rounds * suite.L1.StringsPerRound, KBF: len(in.KBFItems) * in.KBFRounds,
+		FC: len(in.FCQuestions) * in.FCSamples, Lineup: max(len(in.Lineup)-suite.Lineup.SpareTurns, 0)}
 	if in.L0 {
-		probes++
+		counts.L0 = 1
 	}
-	in.Fillers = FillerCount(a.deps.Fillers, a.s.FillerRatio, probes)
+	var err error
+	if in.Fillers, err = a.fillers(counts, spec); err != nil {
+		return err
+	}
 	rows, err := BuildAuditPlan(in, suite, a.rand)
 	if err != nil {
 		return err
@@ -1578,6 +1617,55 @@ func (a *auditStart) plan(l1Strings []string) error {
 	return a.write(rows, AuditSeed(run.Id, roots, a.now), planHash, batchIDs, spec)
 }
 
+// fillers reserves the run's fillers in the start transaction (before its
+// admission, so a refusal rolls the cursors back) and draws their output
+// limits: round(filler_ratio × probe requests) of them when the method has
+// a filler rule, the source is the corpora and the ratio is positive; an
+// evaluation run has none unless its scenario is probe_aware, which takes
+// its full count or is refused fillers_unavailable. A shortfall is kept in
+// fillerReason, and a shortage of items queues the fillers_unavailable
+// notice.
+func (a *auditStart) fillers(counts FillerLayerCounts, spec AuditRequestSpec) ([]FillerSlot, error) {
+	rule := a.def.Suite.Audit.FillerRule
+	if rule == nil {
+		return nil, nil
+	}
+	n := FillerCount(a.s.FillerRatio, counts.total())
+	eval := a.run.TriggerKind == model.FpTriggerEval
+	probeAware := eval && evalScenarioBase(strings.TrimPrefix(a.run.TriggerRef, evalTriggerRefPrefix)) == evalScenarioProbeAware
+	switch {
+	case eval && !probeAware:
+		return nil, nil
+	case a.deps.Fillers == nil || a.s.FillerSource != operation_setting.FingerprintFillerSourceCorpus:
+		a.fillerReason = FillersSourceOff
+	case n == 0:
+		a.fillerReason = FillersRatioZero
+	}
+	if a.fillerReason != "" {
+		if probeAware {
+			return nil, refuse(AuditGateFillersUnavailable)
+		}
+		return nil, nil
+	}
+	ids, reason, err := a.deps.Fillers.Reserve(a.tx, n, a.s.FillerCorpusVersion, a.rand)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) < n && probeAware {
+		return nil, refuse(AuditGateFillersUnavailable)
+	}
+	a.fillerReason = reason
+	if fillerShortage(reason) {
+		a.notices = append(a.notices, startNotice{NoticeFillersUnavailable, "fillers", map[string]any{"Reason": reason}})
+	}
+	limits := FillerLimits(counts, spec.Limits, rule.MaxOutputTokens, len(ids), a.rand)
+	slots := make([]FillerSlot, len(ids))
+	for i, id := range ids {
+		slots[i] = FillerSlot{ProbeID: id, MaxTokens: limits[i]}
+	}
+	return slots, nil
+}
+
 // write stores the started run's columns and its start record.
 func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash string, batchIDs []string, spec AuditRequestSpec) error {
 	suite := a.def.Suite.Audit
@@ -1597,8 +1685,8 @@ func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash stri
 	if len(a.skipped) > 0 {
 		record.Skipped = a.skipped
 	}
-	if a.deps.Fillers == nil {
-		record.Notes = append(record.Notes, "fillers: "+FillersNoneConfigured)
+	if a.fillerReason != "" {
+		record.Notes = append(record.Notes, "fillers: "+a.fillerReason)
 	}
 	recordText, err := common.Marshal(record)
 	if err != nil {

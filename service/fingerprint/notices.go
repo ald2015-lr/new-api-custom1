@@ -69,6 +69,9 @@ const (
 	NoticeBudgetConfirmOverdraft = "budget_confirm_overdraft"
 	NoticeMethodIncompatible     = "method_incompatible"
 	NoticeLineupReviewPending    = "lineup_review_pending"
+	NoticeFillersUnavailable     = "fillers_unavailable"
+	NoticeFillerCorpusLow        = "filler_corpus_low"
+	NoticeFillerReviewPending    = "filler_review_pending"
 	NoticeAuditStopped           = "audit_stopped"
 	NoticeAccountMissing         = "account_missing"
 	NoticeReferenceGroupLeak     = "reference_group_leak"
@@ -175,6 +178,15 @@ var noticeKinds = map[string]noticeKind{
 		noticeForms("model:<key>", "Model", "Version", "Baseline")},
 	NoticeLineupReviewPending: {i18n.MsgFingerprintLineupReviewPendingSubject, i18n.MsgFingerprintLineupReviewPendingContent,
 		noticeForms("lineup", "Count")},
+	// Reason: a shortage code of the fillers (no_active_corpus,
+	// pinned_corpus_unavailable, corpus_exhausted, corpus_short).
+	NoticeFillersUnavailable: {i18n.MsgFingerprintFillersUnavailableSubject, i18n.MsgFingerprintFillersUnavailableContent,
+		noticeForms("fillers", "Reason")},
+	// Left: the items left; Days: the days they last at the audits' use.
+	NoticeFillerCorpusLow: {i18n.MsgFingerprintFillerCorpusLowSubject, i18n.MsgFingerprintFillerCorpusLowContent,
+		noticeForms("filler_corpus:<id_text>", "Corpus", "Left", "Days")},
+	NoticeFillerReviewPending: {i18n.MsgFingerprintFillerReviewPendingSubject, i18n.MsgFingerprintFillerReviewPendingContent,
+		noticeForms("fillers_review", "Count")},
 	NoticeAuditStopped: {i18n.MsgFingerprintAuditStoppedSubject, i18n.MsgFingerprintAuditStoppedContent,
 		noticeForms("model:<key>", "Model", "Run", "Reason")},
 	NoticeAccountMissing: {i18n.MsgFingerprintAccountMissingSubject, i18n.MsgFingerprintAccountMissingContent,
