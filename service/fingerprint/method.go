@@ -87,6 +87,14 @@ const (
 	// many consecutive requests to one backend, to show how far the interval
 	// of the substitution-rate estimate falls when its assumption fails.
 	suiteCalibrationStickyRunLength = 10
+	// Calibration acceptance gate (operator decision beyond the phase-2
+	// design): at most this share of the honest simulated audits may be
+	// INCONCLUSIVE for a baseline to activate.
+	suiteHonestInconclusiveMax = 0.20
+	// Review re-check guard (operator decision beyond the phase-2 design): a
+	// drift PASS verified at most this many hours before a REJECT run started
+	// stands in for the re-check of its baseline.
+	suiteReviewRecheckReuseHours = 24
 )
 
 const (
@@ -254,6 +262,17 @@ type CalibrationSuite struct {
 	// report the interval coverage when the no-stickiness assumption of the
 	// mix interval fails.
 	StickyRunLength int `json:"sticky_run_length"`
+	// HonestInconclusiveMax turns on the calibration acceptance gate of
+	// baseline activation (an operator decision beyond the phase-2 design):
+	// a baseline activates only when its honest false-positive rate and that
+	// rate's upper 95% bound are both at most HonestFPRFactor·α_audit and at
+	// most this share of its honest simulated audits are INCONCLUSIVE. Zero
+	// (absent in a method version stored before the gate) leaves the gate
+	// off and keeps that version's bytes and hash. Gating on the bound
+	// departs from phase-1 M7, which flags on the point estimate and only
+	// stores the bound; a method with the gate needs HonestRuns large
+	// enough for the bound to pass with no false positive.
+	HonestInconclusiveMax float64 `json:"honest_inconclusive_max,omitempty"`
 }
 
 // Evidence modes of the end-to-end audit layers. They are also the role of
@@ -430,6 +449,23 @@ type AuditTriggers struct {
 	// LayerFlagCooldownHours: one confirm per model in this window for the
 	// flags of flag_only layers.
 	LayerFlagCooldownHours int `json:"layer_flag_cooldown_hours"`
+	// ReviewRecheck turns on the review re-check guard: absent (a method
+	// version stored before the guard) it is off and keeps that version's
+	// bytes and hash.
+	ReviewRecheck *AuditReviewRecheck `json:"review_recheck,omitempty"`
+}
+
+// AuditReviewRecheck is the review re-check guard, an operator decision
+// beyond the phase-2 design: before the first confirm of a review opened by
+// an end-to-end REJECT, the baseline the REJECT was judged against is
+// checked against its reference (a drift run with trigger review_recheck),
+// unless a drift PASS of that baseline was verified at most ReuseHours
+// before the REJECT run started. The confirm waits for that check: on PASS
+// it is scheduled as without the guard; on REJECT the baseline goes stale
+// and the review closes unconfirmed; on any other end the confirm runs, and
+// the reason is kept in its progress.
+type AuditReviewRecheck struct {
+	ReuseHours int `json:"reuse_hours"`
 }
 
 // AuditDriftRule is the weekly drift check of a baseline against its
@@ -511,6 +547,7 @@ func DefaultAuditSuite() AuditSuite {
 			ConfirmDelayMinutes:    [2]int{5, 55},
 			ConfirmMaxPerReview:    3,
 			LayerFlagCooldownHours: 24,
+			ReviewRecheck:          &AuditReviewRecheck{ReuseHours: suiteReviewRecheckReuseHours},
 		},
 		Drift:       AuditDriftRule{KBFPasses: 1, FCFraction: 0.25, L1Recount: true},
 		ChannelDiag: AuditChannelDiagRule{L1Rounds: 1, KBFRounds: 1, FCSamples: 10},
@@ -621,6 +658,7 @@ func (a AuditSuite) Validate() error {
 		{"audit.triggers.confirm_delay_minutes", a.Triggers.ConfirmDelayMinutes[0] >= 0 && a.Triggers.ConfirmDelayMinutes[0] <= a.Triggers.ConfirmDelayMinutes[1]},
 		{"audit.triggers.confirm_max_per_review", a.Triggers.ConfirmMaxPerReview >= 1},
 		{"audit.triggers.layer_flag_cooldown_hours", a.Triggers.LayerFlagCooldownHours >= 1},
+		{"audit.triggers.review_recheck.reuse_hours", a.Triggers.ReviewRecheck == nil || a.Triggers.ReviewRecheck.ReuseHours >= 1},
 		{"audit.drift.kbf_passes", a.Drift.KBFPasses >= 1},
 		{"audit.drift.fc_fraction", a.Drift.FCFraction > 0 && a.Drift.FCFraction <= 1},
 		{"audit.channel_diag.l1_rounds", a.ChannelDiag.L1Rounds >= 1},
@@ -999,6 +1037,7 @@ func CurrentMethodDefinition(s *operation_setting.FingerprintSetting) MethodDefi
 				HonestFPRFactor:       suiteHonestFPRFactor,
 				FCDoublingAlphaFactor: suiteFCDoublingAlphaFactor,
 				StickyRunLength:       suiteCalibrationStickyRunLength,
+				HonestInconclusiveMax: suiteHonestInconclusiveMax,
 			},
 			Audit:   &audit,
 			Passive: &passive,
@@ -1135,6 +1174,19 @@ func nextMethodVersion(def MethodDefinition, versions []model.FpMethodVersion, n
 	}
 	if err := def.checkBatchSizes(); err != nil {
 		return nil, false, err
+	}
+	// Written so that NaN fails it.
+	cal := def.Suite.Calibration
+	if m := cal.HonestInconclusiveMax; !(m >= 0 && m <= 1) {
+		return nil, false, firstFailedCheck([]suiteCheck{{"calibration.honest_inconclusive_max", false}})
+	}
+	// The acceptance gate needs the upper 95% bound of the honest
+	// false-positive rate within HonestFPRFactor·α_audit: with too few honest
+	// simulated audits not even zero false positives show it (fewer than 199
+	// at the default α_audit 0.01 and factor 1.5), and no baseline could
+	// activate after the registration spent its budget.
+	if cal.HonestInconclusiveMax > 0 && !(stats.ClopperPearsonUpper(0, cal.HonestRuns, calibrationConf) <= cal.HonestFPRFactor*def.Thresholds.AlphaAudit) {
+		return nil, false, firstFailedCheck([]suiteCheck{{"calibration.honest_runs", false}})
 	}
 	if def.Suite.Passive != nil {
 		if err := def.Suite.Passive.Validate(); err != nil {

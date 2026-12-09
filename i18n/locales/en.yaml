@@ -205,6 +205,8 @@ fingerprint.baseline_stale_subject: "Model fingerprint audit: baseline {{.Id}} o
 fingerprint.baseline_stale_content: "Baseline {{.Id}} of model {{.Model}} (source {{.Source}}) is stale ({{.Reason}}), so the public state of the model is insufficient evidence until a new baseline is registered. Review the re-registration estimate under Model fingerprint → References; nothing is spent until you confirm it."
 fingerprint.baseline_aging_subject: "Model fingerprint audit: baseline {{.Id}} of model {{.Model}} is aging"
 fingerprint.baseline_aging_content: "Baseline {{.Id}} of model {{.Model}} has passed no drift check for {{.Days}} days."
+fingerprint.baseline_not_accepted_subject: "Model fingerprint audit: a baseline of model {{.Model}} failed the calibration acceptance"
+fingerprint.baseline_not_accepted_content: "The calibration of baseline {{.Id}} of model {{.Model}} (source {{.Source}}) failed the acceptance ({{.Failed}}), so the baseline it was made for was not activated. The model keeps its active baseline, if any."
 fingerprint.drift_failed_subject: "Model fingerprint audit: drift check of baseline {{.Id}} failed"
 fingerprint.drift_failed_content: "The drift check of baseline {{.Id}} (model {{.Model}}) reached no result; the last check was run {{.Run}} ({{.Class}}). It is tried again in 24 hours."
 fingerprint.bank_low_subject: "Model fingerprint audit: probe bank of model {{.Model}} is running low"

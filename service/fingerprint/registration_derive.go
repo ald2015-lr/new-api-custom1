@@ -47,10 +47,11 @@ const FCEmptyInvalidRule = "fc_empty_invalid_v1"
 
 // Console messages of a baseline that cannot be derived.
 const (
-	errBaselineNotDerivable = "Baseline {{id}} cannot be derived: it has been published or its batches are no longer drafts"
-	errBaselineNoFC         = "Baseline {{id}} cannot be derived: only an active or stale baseline with an FC fingerprint can"
-	errBaselineNotPassing   = "Baseline {{id}} cannot be derived: no honest simulated audit passes when empty FC answers are invalid"
-	errMethodEmptyRule      = "Baseline {{id}} cannot be derived: the active method version does not treat empty FC answers as invalid"
+	errBaselineNotDerivable      = "Baseline {{id}} cannot be derived: it has been published or its batches are no longer drafts"
+	errBaselineNoFC              = "Baseline {{id}} cannot be derived: only an active or stale baseline with an FC fingerprint can"
+	errBaselineNotPassing        = "Baseline {{id}} cannot be derived: no honest simulated audit passes when empty FC answers are invalid"
+	errMethodEmptyRule           = "Baseline {{id}} cannot be derived: the active method version does not treat empty FC answers as invalid"
+	errBaselineDeriveNotAccepted = "Baseline {{id}} cannot be derived: the new calibration failed the acceptance ({{criteria}})"
 )
 
 // BaselineDerivation records how a derived baseline was made from another
@@ -85,7 +86,8 @@ type derivedFC struct {
 // the old data (KBF, L1, L3, L0 and discriminators, the KBF batches
 // included) with the new FC section and data.derivation, keeps captured_at
 // and the registration run, takes the active method version, and is
-// calibrated again from the stored answers. In one transaction it becomes
+// calibrated again from the stored answers; a calibration that fails the
+// acceptance gate of the method derives nothing. In one transaction it becomes
 // active (the old one superseded), or stale like the old one, with the old
 // one's drift check, its FC batches are stored as drafts with its id, the
 // old FC drafts are discarded and the calibration and its evaluation
@@ -153,6 +155,13 @@ func DeriveBaselineFCEmptyInvalid(ctx context.Context, baselineID int64) (int64,
 	report, err := Calibrate(in, def, deps)
 	if err != nil {
 		return 0, err
+	}
+	// The calibration acceptance gate, first as the registration's
+	// activation reads it: nothing is derived, the old baseline stays as it
+	// is, and root is told with the failed criteria.
+	if refusal := report.Acceptance.Refusal(); refusal != "" {
+		notifyBaselineNotAccepted(old.Id, refusal)
+		return 0, common.NewMessage(errBaselineDeriveNotAccepted, map[string]any{"id": old.Id, "criteria": refusal})
 	}
 	honest := report.Honest
 	if !(honest.PassRate > 0 && honest.Layers[judge.LayerKBF].Valid > 0 && honest.Layers[judge.LayerFC].Valid > 0) {

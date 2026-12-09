@@ -177,6 +177,8 @@ type auditProgress struct {
 	// Joined are the triggers that joined a pending or running confirm run
 	// (dr §10).
 	Joined []ConfirmJoin `json:"joined,omitempty"`
+	// Recheck is a confirm run's hold on its review re-check.
+	Recheck *ReviewRecheck `json:"recheck,omitempty"`
 }
 
 // decodeAuditProgress reads a run's progress JSON; an unreadable one is
@@ -869,9 +871,9 @@ func (rc *auditRunCtx) touch(force bool) {
 }
 
 // adoptStored merges what another node wrote into the run's progress since
-// it was opened: a stop, a pause, the counters this tick does not own and
-// the confirm triggers that joined the run. A stop found there stops the
-// run here too, without a second notice.
+// it was opened: a stop, a pause, the counters this tick does not own, the
+// confirm triggers that joined the run and its review re-check. A stop
+// found there stops the run here too, without a second notice.
 func (rc *auditRunCtx) adoptStored(stored auditProgress) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -888,6 +890,9 @@ func (rc *auditRunCtx) adoptStored(stored auditProgress) {
 	}
 	if len(stored.Joined) > len(p.Joined) {
 		p.Joined = stored.Joined
+	}
+	if p.Recheck == nil {
+		p.Recheck = stored.Recheck
 	}
 }
 

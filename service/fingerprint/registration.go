@@ -371,8 +371,10 @@ type registrationState struct {
 	Framing  *framingResult `json:"framing,omitempty"`
 	BatchIDs []string       `json:"batch_ids,omitempty"`
 	// Activatable is set by the calibration when an honest simulated audit
-	// passed, with both the KBF and the FC layer valid.
-	Activatable bool `json:"activatable,omitempty"`
+	// passed, with both the KBF and the FC layer valid, and the calibration
+	// passed its acceptance gate; Refusal is the gate's failed criteria.
+	Activatable bool   `json:"activatable,omitempty"`
+	Refusal     string `json:"refusal,omitempty"`
 	// Lineup is the working state of a LINEUP pool generation.
 	Lineup *lineupPoolState `json:"lineup,omitempty"`
 }
@@ -875,7 +877,15 @@ func (r *registrationRun) fail(err error) error {
 func (r *registrationRun) activate() error {
 	status := model.FpBaselineStatusActive
 	var err error
-	if r.plan.Activates && !r.state.Activatable {
+	runError := ""
+	switch {
+	case r.plan.Activates && r.state.Refusal != "":
+		// The calibration acceptance gate refused it: the run succeeds, its
+		// error says why the baseline stays partial, and root is told.
+		runError = common.NewMessage(errBaselineNotAccepted, map[string]any{"id": r.run.BaselineId, "criteria": r.state.Refusal}).Error()
+		common.SysLog(common.LogText("fingerprint registration run %d: baseline %d stays partial: its calibration failed the acceptance (%s)",
+			r.run.Id, r.run.BaselineId, r.state.Refusal))
+	case r.plan.Activates && !r.state.Activatable:
 		common.SysLog(common.LogText("fingerprint registration run %d: baseline %d stays partial: no honest simulated audit passed with both the KBF and the FC layer valid",
 			r.run.Id, r.run.BaselineId))
 	}
@@ -912,7 +922,7 @@ func (r *registrationRun) activate() error {
 	err = model.UpdateFpRun(r.run.Id, map[string]any{
 		"status":        model.FpRunStatusSucceeded,
 		"finished_at":   r.now(),
-		"error":         "",
+		"error":         runError,
 		"batch_ids":     model.LongText(batchIDs),
 		"progress":      string(progressText),
 		"cost_estimate": usd,
@@ -929,5 +939,8 @@ func (r *registrationRun) activate() error {
 	r.reportMu.Unlock()
 	common.SysLog(common.LogText("fingerprint registration run %d succeeded: baseline %d %s, %d batches, %.4f USD",
 		r.run.Id, r.run.BaselineId, status, len(r.state.BatchIDs), usd))
+	if runError != "" {
+		notifyBaselineNotAccepted(r.run.BaselineId, r.state.Refusal)
+	}
 	return nil
 }

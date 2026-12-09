@@ -349,13 +349,17 @@ type Admission struct {
 	// (zero when it did not): the budget_confirm_overdraft notice, sent
 	// after commit.
 	Overdraft Amount
+	// RefOverdraft is how far an always-admitted review re-check went over
+	// the reference cap: the same notice, of the reference pool.
+	RefOverdraft Amount
 }
 
 // AdmitRun admits a starting run in tx (dr §16.3; spec §11.3), after the
 // run row and its batches in the canonical lock order: it locks the e2e pool
 // row, then the reference pool row, of the UTC budget day of the run's
 // start, and reserves min(worst, expected × budget_reserve_factor) on each
-// side it admits. Of the reference pool, a confirm is always admitted, a
+// side it admits. Of the reference pool, a confirm and a review re-check
+// (a drift check with trigger review_recheck) are always admitted, any other
 // drift check while it fits, and an e2e audit's reference part while it
 // fits with the drift checks due (est.RefAhead); an e2e audit whose
 // reference part is refused is weighed and reserved without its LINEUP and
@@ -400,7 +404,12 @@ func AdmitRun(tx *gorm.DB, run *model.FpRun, est RunEstimate) (Admission, error)
 		switch adm.Line {
 		case model.FpBudgetLineConfirm:
 		case model.FpBudgetLineDrift:
+			// The review re-check is admitted like the confirm it holds, and
+			// reported when it goes past the cap.
 			adm.RefAdmitted = fits(spent, reserved, refReserve, caps.Reference, 1)
+			if !adm.RefAdmitted && run.TriggerKind == model.FpTriggerReviewRecheck {
+				adm.RefAdmitted, adm.RefOverdraft = true, overdraft(spent.Add(reserved).Add(refReserve), caps.Reference)
+			}
 		default:
 			adm.RefAdmitted = fits(spent, reserved, refReserve.Add(est.RefAhead), caps.Reference, 1)
 		}
@@ -478,16 +487,24 @@ func overdraft(total, cap Amount) Amount {
 }
 
 // NotifyBudgetOverdraft sends the budget_confirm_overdraft notice of an
-// admission that went over the e2e cap; call it after commit.
+// admission that went over the e2e cap, or the reference cap; call it after
+// commit.
 func NotifyBudgetOverdraft(adm Admission) error {
-	if adm.Overdraft.IsZero() {
-		return nil
-	}
 	day := BudgetDayName(adm.DayStart)
-	_, err := NotifyRoot(NoticeBudgetConfirmOverdraft, "budget:"+model.FpBudgetPoolE2E+":"+day, map[string]any{
-		"Pool": model.FpBudgetPoolE2E, "Day": day, "Tokens": adm.Overdraft.Tokens,
-	})
-	return err
+	var errs []error
+	for _, o := range []struct {
+		pool string
+		over Amount
+	}{{model.FpBudgetPoolE2E, adm.Overdraft}, {model.FpBudgetPoolReference, adm.RefOverdraft}} {
+		if o.over.IsZero() {
+			continue
+		}
+		_, err := NotifyRoot(NoticeBudgetConfirmOverdraft, "budget:"+o.pool+":"+day, map[string]any{
+			"Pool": o.pool, "Day": day, "Tokens": o.over.Tokens,
+		})
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // GuardRunRequest is the per-request budget guard (dr §16.4), in a
@@ -562,7 +579,9 @@ func extendRunReservation(tx *gorm.DB, run *model.FpRun, side string, chunk Amou
 		return false, err
 	}
 	spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
-	if run.BudgetLine != model.FpBudgetLineConfirm && !fits(spent, reserved, chunk, cap, scale) {
+	always := run.BudgetLine == model.FpBudgetLineConfirm ||
+		run.BudgetLine == model.FpBudgetLineDrift && run.TriggerKind == model.FpTriggerReviewRecheck
+	if !always && !fits(spent, reserved, chunk, cap, scale) {
 		return false, nil
 	}
 	pool.ReservedTokens += chunk.Tokens

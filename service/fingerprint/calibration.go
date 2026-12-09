@@ -21,10 +21,12 @@ package fingerprint
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -280,12 +282,82 @@ type CalibrationMix struct {
 // criterion. FPRUpper95 is the one-sided 95% Clopper–Pearson upper bound of
 // that rate, stored with Upper95OK (the bound within MaxFPR) because a
 // finite number of simulated audits cannot show more than that.
+//
+// Gate is the calibration acceptance gate of baseline activation, set when
+// the method's calibration suite has honest_inconclusive_max (an operator
+// decision beyond the phase-2 design).
 type CalibrationAcceptance struct {
-	MaxFPR      float64 `json:"max_fpr"`
-	FPR         float64 `json:"fpr"`
-	FPRUpper95  float64 `json:"fpr_upper95"`
-	HonestFPROK bool    `json:"honest_fpr_ok"`
-	Upper95OK   bool    `json:"upper95_ok"`
+	MaxFPR      float64          `json:"max_fpr"`
+	FPR         float64          `json:"fpr"`
+	FPRUpper95  float64          `json:"fpr_upper95"`
+	HonestFPROK bool             `json:"honest_fpr_ok"`
+	Upper95OK   bool             `json:"upper95_ok"`
+	Gate        *CalibrationGate `json:"gate,omitempty"`
+}
+
+// CalibrationGate is the acceptance a baseline needs to activate: HonestFPROK
+// and Upper95OK, and an honest INCONCLUSIVE share InconclusiveRate of at most
+// MaxInconclusive (InconclusiveOK). Accepted says whether all three hold;
+// Failed lists the failed criteria with their numbers, as
+// "<criterion>=<value>><limit>" with criterion honest_fpr,
+// honest_fpr_upper95 or honest_inconclusive.
+type CalibrationGate struct {
+	MaxInconclusive  float64  `json:"max_inconclusive"`
+	InconclusiveRate float64  `json:"inconclusive_rate"`
+	InconclusiveOK   bool     `json:"inconclusive_ok"`
+	Accepted         bool     `json:"accepted"`
+	Failed           []string `json:"failed"`
+}
+
+// newCalibrationGate is the acceptance gate of a calibration whose honest
+// false-positive criteria are a and whose honest simulated audits ended
+// INCONCLUSIVE at inconclusiveRate, under the limit maxInconclusive.
+func newCalibrationGate(a CalibrationAcceptance, inconclusiveRate, maxInconclusive float64) *CalibrationGate {
+	gate := &CalibrationGate{MaxInconclusive: maxInconclusive, InconclusiveRate: inconclusiveRate, Failed: []string{}}
+	gate.InconclusiveOK = inconclusiveRate <= maxInconclusive
+	for _, c := range []struct {
+		name         string
+		ok           bool
+		value, limit float64
+	}{
+		{"honest_fpr", a.HonestFPROK, a.FPR, a.MaxFPR},
+		{"honest_fpr_upper95", a.Upper95OK, a.FPRUpper95, a.MaxFPR},
+		{"honest_inconclusive", gate.InconclusiveOK, inconclusiveRate, maxInconclusive},
+	} {
+		if !c.ok {
+			gate.Failed = append(gate.Failed, fmt.Sprintf("%s=%.4f>%.4f", c.name, c.value, c.limit))
+		}
+	}
+	gate.Accepted = len(gate.Failed) == 0
+	return gate
+}
+
+// errBaselineNotAccepted is the console message of a registered baseline
+// left partial by the calibration acceptance gate.
+const errBaselineNotAccepted = "Baseline {{id}} was not activated: its calibration failed the acceptance ({{criteria}})"
+
+// notifyBaselineNotAccepted sends root the baseline_not_accepted notice: the
+// calibration of baseline id failed the acceptance gate with refusal, so
+// the baseline it was made for (id itself, or one derived from it) was not
+// activated. A failure is logged.
+func notifyBaselineNotAccepted(id int64, refusal string) {
+	b, err := model.GetFpBaseline(id)
+	if err == nil {
+		_, err = NotifyRoot(NoticeBaselineNotAccepted, baselineSubject(id),
+			map[string]any{"Id": id, "Model": b.ModelKey, "Source": b.SourceType, "Failed": refusal})
+	}
+	if err != nil {
+		common.SysError(common.LogText("fingerprint baseline_not_accepted notice of baseline %d could not be sent: %v", id, err))
+	}
+}
+
+// Refusal is the failed criteria of the gate, joined, or "" when there is
+// no gate or the calibration passes it.
+func (a CalibrationAcceptance) Refusal() string {
+	if a.Gate == nil || a.Gate.Accepted {
+		return ""
+	}
+	return strings.Join(a.Gate.Failed, ", ")
 }
 
 // calibrationValues are a scenario's p-values, stored with its evaluation
@@ -370,6 +442,9 @@ func Calibrate(in CalibrationInput, def MethodDefinition, d Deps) (CalibrationRe
 	}
 	acceptance.HonestFPROK = acceptance.FPR <= acceptance.MaxFPR
 	acceptance.Upper95OK = acceptance.FPRUpper95 <= acceptance.MaxFPR
+	if cal.HonestInconclusiveMax > 0 {
+		acceptance.Gate = newCalibrationGate(acceptance, report.Honest.InconclusiveRate, cal.HonestInconclusiveMax)
+	}
 	report.Acceptance = acceptance
 	if in.FC != nil {
 		fc := report.Honest.Layers[judge.LayerFC]
@@ -909,11 +984,17 @@ func (r *registrationRun) stepCalibration() error {
 	}
 	report.MethodVersion, report.BaselineID = r.run.MethodVersion, r.run.BaselineId
 	// A baseline can back audits only when an honest audit can pass, which
-	// needs both the KBF and the FC layer valid; otherwise it stays partial.
+	// needs both the KBF and the FC layer valid, and its calibration passes
+	// the acceptance gate of its method; otherwise it stays partial.
 	honest := report.Honest
-	r.state.Activatable = honest.PassRate > 0 && honest.Layers[judge.LayerKBF].Valid > 0 && honest.Layers[judge.LayerFC].Valid > 0
-	if r.plan.Activates && !r.state.Activatable {
+	passing := honest.PassRate > 0 && honest.Layers[judge.LayerKBF].Valid > 0 && honest.Layers[judge.LayerFC].Valid > 0
+	r.state.Refusal = report.Acceptance.Refusal()
+	r.state.Activatable = passing && r.state.Refusal == ""
+	if r.plan.Activates && !passing {
 		report.Notes = append(report.Notes, "not_activated_honest_audits_never_pass")
+	}
+	if r.plan.Activates && r.state.Refusal != "" {
+		report.Notes = append(report.Notes, "not_activated_calibration_acceptance: "+r.state.Refusal)
 	}
 	evals, err := calibrationEvalResults(report, r.now())
 	if err != nil {

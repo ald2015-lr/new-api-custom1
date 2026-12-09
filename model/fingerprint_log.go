@@ -784,6 +784,24 @@ func GetFpBaselineTx(tx *gorm.DB, id int64) (*FpBaseline, error) {
 	return &baseline, nil
 }
 
+// ListFpBaselineStaleAtTx returns, of the baselines ids, those marked
+// stale with when they were (stale_at), read with tx without a lock; only
+// the two columns are read.
+func ListFpBaselineStaleAtTx(tx *gorm.DB, ids []int64) (map[int64]int64, error) {
+	staleAt := map[int64]int64{}
+	if len(ids) == 0 {
+		return staleAt, nil
+	}
+	var rows []FpBaseline
+	if err := tx.Model(&FpBaseline{}).Select("id", "stale_at").Where("id IN ? AND stale_at > ?", ids, 0).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		staleAt[r.Id] = r.StaleAt
+	}
+	return staleAt, nil
+}
+
 // ListFpBaselinesByStatusTx returns the baselines of exactly modelKey in one
 // of statuses, newest first, read with tx (DB or a transaction) without a
 // lock.

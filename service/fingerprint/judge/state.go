@@ -54,6 +54,12 @@ type RunSummary struct {
 	BatchIDs    []string `json:"batch_ids"`
 	Confirm     bool     `json:"confirm"`
 	BHDismissed bool     `json:"bh_dismissed"`
+	// BaselineID is the baseline the run was judged against (0 when
+	// unknown); only StateInput.StaleBaselines reads it.
+	BaselineID int64 `json:"baseline_id,omitempty"`
+	// StartedAt is when the run started (0 when unknown); only the review
+	// re-check guard reads it, for a confirmation.
+	StartedAt int64 `json:"started_at,omitempty"`
 }
 
 // StateInput is what NextModelState needs about one model and path. Runs
@@ -72,6 +78,14 @@ type StateInput struct {
 	IncidentOpen       bool         `json:"incident_open"`
 	IncidentResolvedAt int64        `json:"incident_resolved_at"`
 	Current            string       `json:"current"`
+	// StaleBaselines maps a baseline to when it was marked stale; nil
+	// unless the review re-check guard is on, non-nil (possibly empty)
+	// while it is. A run judged against a baseline that was stale when it
+	// finished decides no review, an open review closes unconfirmed when a
+	// baseline one of its REJECTs was judged against is marked stale, and a
+	// confirmation that started before the review's first REJECT finished
+	// does not decide it.
+	StaleBaselines map[int64]int64 `json:"stale_baselines,omitempty"`
 }
 
 // IsBaselineFresh reports whether a baseline whose last passed drift check
@@ -91,6 +105,15 @@ func IsBaselineFresh(verifiedAt, now int64, th Thresholds) bool {
 //     non-overlapping batch): PASS dismisses the REJECT, REJECT confirms it
 //     and opens an "inconsistent" episode. Ordinary audits, inconclusive
 //     confirmations and confirmations that reuse a batch leave it open.
+//   - With StaleBaselines (the review re-check guard), a review also ends,
+//     unconfirmed, when a baseline one of its REJECTs was judged against is
+//     marked stale: the reference itself moved, so the REJECT is no
+//     evidence against the channel. A run judged against a baseline that
+//     was already stale when it finished neither opens, joins nor ends a
+//     review. A confirmation that started (StartedAt) before the review's
+//     first REJECT finished was never held for that review's re-check: it
+//     counts like an ordinary audit. None of these rules touches an open
+//     episode.
 //   - An episode lasts until InconsistentClearPasses consecutive PASS audits
 //     have run and its incident is handled (spec §4.2 rule 1); any other
 //     result restarts the count. A stored state "inconsistent" counts as an
@@ -232,6 +255,9 @@ func replay(in StateInput, th Thresholds) replayState {
 
 	for _, i := range r.order {
 		run := in.Runs[i]
+		if !r.episode && r.reviewOpen && r.reviewStaleAt(in) <= run.At {
+			r.closeReview()
+		}
 		if r.episode {
 			if run.Result == ResultPass {
 				r.streak++
@@ -244,18 +270,24 @@ func replay(in StateInput, th Thresholds) replayState {
 			}
 			continue
 		}
+		if staleAt, ok := in.StaleBaselines[run.BaselineID]; ok && run.BaselineID != 0 && staleAt <= run.At {
+			continue
+		}
 		conclusive := run.Result == ResultPass || run.Result == ResultReject
 		overlaps := slices.ContainsFunc(run.BatchIDs, func(id string) bool {
 			return id != "" && slices.Contains(r.reviewBatches, id)
 		})
-		if r.reviewOpen && run.Confirm && conclusive && !overlaps {
+		// Under the guard, a confirmation already running when the review
+		// opened was not held for its re-check, so it decides nothing.
+		early := in.StaleBaselines != nil && r.reviewOpen && run.StartedAt > 0 && run.StartedAt < in.Runs[r.reviewRuns[0]].At
+		if r.reviewOpen && run.Confirm && conclusive && !overlaps && !early {
 			r.episode, r.confirmedAt = run.Result == ResultReject, run.At
 			if r.episode {
 				r.confirmedRuns = append(slices.Clone(r.reviewRuns), i)
 			} else {
 				r.confirmedAt = math.MinInt64
 			}
-			r.reviewOpen, r.reviewShown, r.reviewBatches, r.reviewRuns = false, false, nil, nil
+			r.closeReview()
 			continue
 		}
 		if run.Result == ResultReject {
@@ -265,5 +297,26 @@ func replay(in StateInput, th Thresholds) replayState {
 			r.reviewRuns = append(r.reviewRuns, i)
 		}
 	}
+	if !r.episode && r.reviewOpen && r.reviewStaleAt(in) <= in.Now {
+		r.closeReview()
+	}
 	return r
+}
+
+// closeReview ends the open review.
+func (r *replayState) closeReview() {
+	r.reviewOpen, r.reviewShown, r.reviewBatches, r.reviewRuns = false, false, nil, nil
+}
+
+// reviewStaleAt is the earliest time a baseline one of the open review's
+// REJECTs was judged against was marked stale (in.StaleBaselines), or
+// math.MaxInt64.
+func (r *replayState) reviewStaleAt(in StateInput) int64 {
+	at := int64(math.MaxInt64)
+	for _, i := range r.reviewRuns {
+		if staleAt, ok := in.StaleBaselines[in.Runs[i].BaselineID]; ok && in.Runs[i].BaselineID != 0 {
+			at = min(at, staleAt)
+		}
+	}
+	return at
 }

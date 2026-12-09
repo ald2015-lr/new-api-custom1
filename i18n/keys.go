@@ -248,6 +248,8 @@ const (
 	MsgFingerprintBaselineStaleContent             = "fingerprint.baseline_stale_content"
 	MsgFingerprintBaselineAgingSubject             = "fingerprint.baseline_aging_subject"
 	MsgFingerprintBaselineAgingContent             = "fingerprint.baseline_aging_content"
+	MsgFingerprintBaselineNotAcceptedSubject       = "fingerprint.baseline_not_accepted_subject"
+	MsgFingerprintBaselineNotAcceptedContent       = "fingerprint.baseline_not_accepted_content"
 	MsgFingerprintDriftFailedSubject               = "fingerprint.drift_failed_subject"
 	MsgFingerprintDriftFailedContent               = "fingerprint.drift_failed_content"
 	MsgFingerprintBankLowSubject                   = "fingerprint.bank_low_subject"

@@ -162,6 +162,10 @@ const (
 	FpTriggerInconsistent = "inconsistent"
 	FpTriggerDaily        = "daily"
 	FpTriggerEval         = "eval"
+	// FpTriggerReviewRecheck: a drift check of the baseline a review was
+	// opened against, queued before the review's confirm (the review
+	// re-check guard of the audit suite).
+	FpTriggerReviewRecheck = "review_recheck"
 )
 
 // Benjamini–Hochberg states of a run (FpRun.BhState); empty until the
@@ -2475,7 +2479,7 @@ func ClaimPendingFpRun(tx *gorm.DB, id, now int64) (bool, error) {
 }
 
 // fpRunBudgetColumns are the columns LockFpRunBudget reads.
-var fpRunBudgetColumns = []string{"id", "kind", "status", "result", "model_key", "created_at", "started_at", "budget_day", "budget_line",
+var fpRunBudgetColumns = []string{"id", "kind", "status", "result", "model_key", "trigger_kind", "created_at", "started_at", "budget_day", "budget_line",
 	"tokens_used", "cost_estimate", "ref_tokens_used", "ref_cost_usd", "reserved_tokens", "reserved_usd",
 	"ref_reserved_tokens", "ref_reserved_usd", "settled_at"}
 
@@ -3593,6 +3597,20 @@ func GetActiveFpAuditAccountTx(tx *gorm.DB, group string) (*FpAuditAccount, erro
 		return nil, nil
 	}
 	return &accounts[0], nil
+}
+
+// GetFpAuditAccountBalanceTx returns the quota of an audit account's user
+// read with tx, as a run's start reads it in its own transaction; found is
+// false when the user row is gone (deleted, or soft-deleted).
+func GetFpAuditAccountBalanceTx(tx *gorm.DB, userID int) (quota int, found bool, err error) {
+	var quotas []int
+	if err := tx.Model(&User{}).Where("id = ?", userID).Limit(1).Pluck("quota", &quotas).Error; err != nil {
+		return 0, false, err
+	}
+	if len(quotas) == 0 {
+		return 0, false, nil
+	}
+	return quotas[0], true, nil
 }
 
 // UpdateFpAuditAccountCheck records the last health check of the account.

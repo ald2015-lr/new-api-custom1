@@ -609,6 +609,14 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   // Logs
   'log.clear': 'Cleared historical logs',
   'log.cleanup_start': 'Log cleanup task started.',
+  // Model fingerprint audit
+  'fingerprint.audit_account.create':
+    'Created fingerprint audit account {{account_id}} (user {{user_id}}, group {{group}})',
+  'fingerprint.audit_account.rotate':
+    'Rotated the fingerprint audit account of group {{group}} to account {{account_id}} (user {{user_id}})',
+  'fingerprint.audit_account.retire':
+    'Retired fingerprint audit account {{account_id}} (user {{user_id}}, group {{group}})',
+  'fingerprint.log_keys': 'Changed transparency log keys: {{action}}',
   // Generic middleware fallback
   generic: '{{method}} {{route}}',
 }

@@ -195,6 +195,24 @@ type CalibrationPublic struct {
 	PassRate         float64            `json:"pass_rate"`
 	Activatable      bool               `json:"activatable"`
 	Distinguish      map[string]float64 `json:"distinguish"`
+	// Acceptance is the calibration acceptance gate of activation, absent
+	// for a calibration made without it.
+	Acceptance *CalibrationAcceptancePublic `json:"acceptance,omitempty"`
+}
+
+// CalibrationAcceptancePublic is the calibration acceptance gate of a
+// baseline's activation (CalibrationGate): the honest false-positive rate
+// limit and whether the rate and its upper 95% bound kept within it, the
+// honest INCONCLUSIVE share and its limit, and whether the baseline was
+// accepted.
+type CalibrationAcceptancePublic struct {
+	MaxFPR           float64 `json:"max_fpr"`
+	HonestFPROK      bool    `json:"honest_fpr_ok"`
+	Upper95OK        bool    `json:"upper95_ok"`
+	InconclusiveRate float64 `json:"inconclusive_rate"`
+	MaxInconclusive  float64 `json:"max_inconclusive"`
+	InconclusiveOK   bool    `json:"inconclusive_ok"`
+	Accepted         bool    `json:"accepted"`
 }
 
 // BatchCommitBody is a batch_commit entry. BaselineID is the listing
@@ -349,6 +367,9 @@ type DriftBody struct {
 	PDrift           *float64     `json:"p_drift"`
 	Decision         string       `json:"decision"`
 	KBF              *DriftKBF    `json:"kbf,omitempty"`
+	// TriggerKind is why the check ran (scheduled, manual or
+	// review_recheck); absent in entries logged before it was added.
+	TriggerKind string `json:"trigger_kind,omitempty"`
 }
 
 // DriftKBF is the KBF self-agreement of a drift check.
@@ -526,12 +547,18 @@ func newBaselineAppend(b *model.FpBaseline, method *model.FpMethodVersion, metho
 			HonestFPR:        report.Acceptance.FPR,
 			HonestFPRUpper95: report.Acceptance.FPRUpper95,
 			PassRate:         honest.PassRate,
-			Activatable:      honest.PassRate > 0 && honest.Layers[judge.LayerKBF].Valid > 0 && honest.Layers[judge.LayerFC].Valid > 0,
-			Distinguish:      map[string]float64{},
+			Activatable: honest.PassRate > 0 && honest.Layers[judge.LayerKBF].Valid > 0 && honest.Layers[judge.LayerFC].Valid > 0 &&
+				report.Acceptance.Refusal() == "",
+			Distinguish: map[string]float64{},
 		},
 		SupersedesLogIndex: supersedesLogIndex,
 	}
 	maps.Copy(body.Calibration.Distinguish, report.Distinguish)
+	if a := report.Acceptance; a.Gate != nil {
+		body.Calibration.Acceptance = &CalibrationAcceptancePublic{MaxFPR: a.MaxFPR, HonestFPROK: a.HonestFPROK, Upper95OK: a.Upper95OK,
+			InconclusiveRate: a.Gate.InconclusiveRate, MaxInconclusive: a.Gate.MaxInconclusive, InconclusiveOK: a.Gate.InconclusiveOK,
+			Accepted: a.Gate.Accepted}
+	}
 	if data.L1 != nil {
 		body.L1 = data.L1.Vector
 	}

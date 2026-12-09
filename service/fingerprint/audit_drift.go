@@ -376,6 +376,9 @@ func StartDriftRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	case out.Lost:
 		return out, nil
 	}
+	if err := NotifyBudgetOverdraft(start.admission); err != nil {
+		common.SysError(common.LogText("fingerprint budget overdraft notice of run %d could not be sent: %v", run.Id, err))
+	}
 	return StartOutcome{Started: true, Admission: start.admission}, nil
 }
 
@@ -922,7 +925,7 @@ func NewDriftEntry(tx *gorm.DB, run *model.FpRun) (LogAppend, error) {
 	}
 	body := DriftBody{Model: run.ModelKey, SourceType: refs.BaselineSource, BaselineLogIndex: refs.BaselineLogIndex,
 		MethodVersion: run.MethodVersion, MethodLogIndex: refs.MethodLogIndex, RunID: run.Id, CheckedAt: run.FinishedAt,
-		Layers: layers, Decision: decision}
+		Layers: layers, Decision: decision, TriggerKind: run.TriggerKind}
 	if record.Drift != nil {
 		if l1 := record.Drift.L1; l1 != nil {
 			detail, err := common.Marshal(l1)
@@ -944,16 +947,22 @@ func NewDriftEntry(tx *gorm.DB, run *model.FpRun) (LogAppend, error) {
 }
 
 // afterDrift does what a finalized drift check calls for after its
-// transaction committed: for a baseline it moved to stale, the
-// baseline_stale notice and the refresh of the model's state when the
-// model is audited (no registration run is created: re-registration needs
-// the admin's cost approval); for the second INCONCLUSIVE check in a row,
-// the drift_failed notice. Failures are logged: the run is stored.
+// transaction committed: the holds of the model's confirms on the review
+// re-check of the baseline end (resolveRecheckHolds); for a baseline it
+// moved to stale, the baseline_stale notice and the refresh of the model's
+// state when the model is audited (no registration run is created:
+// re-registration needs the admin's cost approval); for the second
+// INCONCLUSIVE check in a row, the drift_failed notice. Failures are
+// logged: the run is stored.
 func afterDrift(ctx context.Context, runID int64, staled bool, now int64) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		common.SysError(common.LogText("fingerprint drift run %d could not be read after its finalize: %v", runID, err))
 		return
+	}
+	if err := resolveRecheckHolds(ctx, run.ModelKey, run.BaselineId, now); err != nil {
+		common.SysError(common.LogText("fingerprint confirms of model %s held for the review re-check of baseline %d could not be released: %v",
+			run.ModelKey, run.BaselineId, err))
 	}
 	subject := baselineSubject(run.BaselineId)
 	switch {
