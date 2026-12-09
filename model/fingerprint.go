@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -1177,6 +1178,41 @@ func fpExactModelIDs(query *gorm.DB, modelKey string) ([]int64, error) {
 	return ids, nil
 }
 
+// fpFirstExactRunPage is how many id and model_key pairs fpFirstExactRun
+// reads at a time after the first row.
+const fpFirstExactRunPage = 256
+
+// fpFirstExactRun returns the first fp_runs row, in the order of the query
+// that newQuery builds (a fresh one per call, ordered down to a unique
+// column), whose model_key is exactly modelKey, without layer_results, or
+// (nil, nil). It reads the id and model_key of one row first, since a
+// collated match of another key is rare, then of pages of rows, and loads
+// the full row by id with tx.
+func fpFirstExactRun(tx *gorm.DB, newQuery func() *gorm.DB, modelKey string) (*FpRun, error) {
+	for offset, size := 0, 1; ; offset, size = offset+size, fpFirstExactRunPage {
+		var rows []struct {
+			Id       int64
+			ModelKey string
+		}
+		if err := newQuery().Select("id", "model_key").Offset(offset).Limit(size).Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if row.ModelKey != modelKey {
+				continue
+			}
+			var run FpRun
+			if err := tx.Omit("layer_results").First(&run, "id = ?", row.Id).Error; err != nil {
+				return nil, err
+			}
+			return &run, nil
+		}
+		if len(rows) < size {
+			return nil, nil
+		}
+	}
+}
+
 // pageFpRows is paginateFp on rows already read: rows[start:start+num], or
 // every row from start on when num <= 0.
 func pageFpRows[T any](rows []T, start, num int) []T {
@@ -1329,19 +1365,22 @@ func GetActiveFpMethodVersion() (*FpMethodVersion, error) {
 	return GetActiveFpMethodVersionTx(DB)
 }
 
-// GetFpMethodVersion returns the version with the given name, or (nil, nil).
+// GetFpMethodVersion returns the version named exactly version, or (nil,
+// nil).
 func GetFpMethodVersion(version string) (*FpMethodVersion, error) {
 	return GetFpMethodVersionTx(DB, version)
 }
 
 // GetFpMethodVersionTx is GetFpMethodVersion read with tx (DB or a
-// transaction).
+// transaction). The unique index allows one row per name under the
+// collation, which on MySQL also matches names that differ only in case,
+// accents or trailing spaces, so one row is read and compared exactly.
 func GetFpMethodVersionTx(tx *gorm.DB, version string) (*FpMethodVersion, error) {
 	var versions []FpMethodVersion
 	if err := tx.Where("version = ?", version).Limit(1).Find(&versions).Error; err != nil {
 		return nil, err
 	}
-	if len(versions) == 0 {
+	if len(versions) == 0 || versions[0].Version != version {
 		return nil, nil
 	}
 	return &versions[0], nil
@@ -2402,22 +2441,21 @@ func LockFpRunBudget(tx *gorm.DB, id int64) (*FpRun, error) {
 // for the model, oldest first, read with tx. LayerResults is not loaded.
 func ListActiveFpRunsOfModelTx(tx *gorm.DB, modelKey string, kinds []string) ([]FpRun, error) {
 	runs := []FpRun{}
-	err := tx.Model(&FpRun{}).Where("model_key = ? AND kind IN ? AND status IN ?", modelKey, kinds, fpRunActiveStatuses).
-		Omit("layer_results").Order("id").Find(&runs).Error
-	return runs, err
+	if err := tx.Model(&FpRun{}).Where("model_key = ? AND kind IN ? AND status IN ?", modelKey, kinds, fpRunActiveStatuses).
+		Omit("layer_results").Order("id").Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(runs, func(r FpRun) bool { return r.ModelKey != modelKey }), nil
 }
 
 // GetLatestDecidedFpRunTx returns the newest decided run of kind for the
 // model (finished, outside the lab, with a result; by finished_at and id),
 // or (nil, nil), read with tx. LayerResults is not loaded.
 func GetLatestDecidedFpRunTx(tx *gorm.DB, modelKey, kind string) (*FpRun, error) {
-	runs := []FpRun{}
-	err := fpDecidedRuns(tx.Model(&FpRun{})).Where("model_key = ? AND kind = ?", modelKey, kind).
-		Omit("layer_results").Order("finished_at DESC, id DESC").Limit(1).Find(&runs).Error
-	if err != nil || len(runs) == 0 {
-		return nil, err
-	}
-	return &runs[0], nil
+	return fpFirstExactRun(tx, func() *gorm.DB {
+		return fpDecidedRuns(tx.Model(&FpRun{})).Where("model_key = ? AND kind = ?", modelKey, kind).
+			Order("finished_at DESC, id DESC")
+	}, modelKey)
 }
 
 // fpChannelDiagnosisCondition selects the channel runs that diagnose their
@@ -2427,22 +2465,44 @@ const fpChannelDiagnosisCondition = "(status IN ? OR started_at > 0)"
 
 // ListFpChannelIDsByTriggerRefTx returns the channels of the model's channel
 // runs with trigger_ref triggerRef that are pending or running or that
-// started, read with tx.
+// started, ascending, read with tx.
 func ListFpChannelIDsByTriggerRefTx(tx *gorm.DB, modelKey, triggerRef string) ([]int, error) {
-	ids := []int{}
+	var rows []struct {
+		ChannelId int
+		ModelKey  string
+	}
 	err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ? AND trigger_ref = ?", FpRunKindChannel, modelKey, triggerRef).
-		Where(fpChannelDiagnosisCondition, fpRunActiveStatuses).Distinct().Pluck("channel_id", &ids).Error
-	return ids, err
+		Where(fpChannelDiagnosisCondition, fpRunActiveStatuses).Distinct("channel_id", "model_key").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	ids := []int{}
+	for _, row := range rows {
+		if row.ModelKey == modelKey {
+			ids = append(ids, row.ChannelId)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
 }
 
 // CountFpRunsCreatedBetweenTx counts the runs of kind for the model with
 // trigger kind triggerKind created in [from, to), whatever their status,
 // read with tx.
 func CountFpRunsCreatedBetweenTx(tx *gorm.DB, kind, modelKey, triggerKind string, from, to int64) (int64, error) {
-	var count int64
+	keys := []string{}
 	err := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ? AND trigger_kind = ? AND created_at >= ? AND created_at < ?",
-		kind, modelKey, triggerKind, from, to).Count(&count).Error
-	return count, err
+		kind, modelKey, triggerKind, from, to).Pluck("model_key", &keys).Error
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	for _, key := range keys {
+		if key == modelKey {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // ListLatestFpChannelRunsTx returns the newest channel run of each channel
@@ -2450,14 +2510,25 @@ func CountFpRunsCreatedBetweenTx(tx *gorm.DB, kind, modelKey, triggerKind string
 // the newest of those pending or running or started. LayerResults is
 // loaded only with withResults.
 func ListLatestFpChannelRunsTx(tx *gorm.DB, modelKey string, diagnosingOnly, withResults bool) ([]FpRun, error) {
-	ids := []int64{}
+	var rows []struct {
+		Id        int64
+		ChannelId int
+		ModelKey  string
+	}
 	latest := tx.Model(&FpRun{}).Where("kind = ? AND model_key = ?", FpRunKindChannel, modelKey)
 	if diagnosingOnly {
 		latest = latest.Where(fpChannelDiagnosisCondition, fpRunActiveStatuses)
 	}
-	if err := latest.Group("channel_id").Pluck("MAX(id)", &ids).Error; err != nil {
+	if err := latest.Select("id", "channel_id", "model_key").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
+	newest := map[int]int64{}
+	for _, row := range rows {
+		if row.ModelKey == modelKey && row.Id > newest[row.ChannelId] {
+			newest[row.ChannelId] = row.Id
+		}
+	}
+	ids := slices.Collect(maps.Values(newest))
 	runs := []FpRun{}
 	if len(ids) == 0 {
 		return runs, nil
@@ -2592,14 +2663,11 @@ func ListFpRunsForStateTx(tx *gorm.DB, modelKey, path string, since int64) ([]Fp
 // finished_at and id), or (nil, nil), read with tx. LayerResults is not
 // loaded.
 func GetLatestFpRunForStateTx(tx *gorm.DB, modelKey, path string) (*FpRun, error) {
-	runs := []FpRun{}
-	err := fpDecidedRuns(tx.Model(&FpRun{})).
-		Where("model_key = ? AND path = ? AND kind IN ?", modelKey, path, []string{FpRunKindE2E, FpRunKindConfirm}).
-		Omit("layer_results").Order("finished_at DESC, id DESC").Limit(1).Find(&runs).Error
-	if err != nil || len(runs) == 0 {
-		return nil, err
-	}
-	return &runs[0], nil
+	return fpFirstExactRun(tx, func() *gorm.DB {
+		return fpDecidedRuns(tx.Model(&FpRun{})).
+			Where("model_key = ? AND path = ? AND kind IN ?", modelKey, path, []string{FpRunKindE2E, FpRunKindConfirm}).
+			Order("finished_at DESC, id DESC")
+	}, modelKey)
 }
 
 // ListFpRunsFinishedBetween returns the decided runs of kinds that finished

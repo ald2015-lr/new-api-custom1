@@ -6468,6 +6468,59 @@ func TestPhase2ModelQueries(t *testing.T) {
 			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error { return model.CreateFpIncidentTx(tx, &incident) }))
 			incidentIDs = append(incidentIDs, incident.Id)
 		}
+		// Pending and channel runs of both keys, the other key's always
+		// newer: channel 5 is diagnosed for both keys under one trigger_ref,
+		// channel 6 for the other key only.
+		var pendingIDs, channelIDs []int64
+		for _, modelKey := range []string{"Case/Model-S", "case/model-s"} {
+			pending := model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: modelKey}
+			require.NoError(t, model.CreateFpRun(&pending))
+			pendingIDs = append(pendingIDs, pending.Id)
+			channels := map[string][]int{"Case/Model-S": {5}, "case/model-s": {5, 6}}[modelKey]
+			for _, channel := range channels {
+				run := model.FpRun{Kind: model.FpRunKindChannel, ModelKey: modelKey, ChannelId: channel, Status: model.FpRunStatusSucceeded,
+					TriggerKind: model.FpTriggerDaily, TriggerRef: "case-ref", CreatedAt: now, StartedAt: now, FinishedAt: now}
+				require.NoError(t, model.CreateFpRun(&run))
+				channelIDs = append(channelIDs, run.Id)
+			}
+		}
+		require.NoError(t, model.DB.Create(&model.FpMethodVersion{Version: "Case-V1", Status: "superseded", Definition: "{}"}).Error)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			active, err := model.ListActiveFpRunsOfModelTx(tx, "Case/Model-S", []string{model.FpRunKindE2E})
+			require.NoError(t, err)
+			require.Len(t, active, 1)
+			assert.Equal(t, pendingIDs[0], active[0].Id)
+			decided, err := model.GetLatestDecidedFpRunTx(tx, "Case/Model-S", model.FpRunKindE2E)
+			require.NoError(t, err)
+			require.NotNil(t, decided)
+			assert.Equal(t, runIDs[0], decided.Id)
+			forState, err := model.GetLatestFpRunForStateTx(tx, "Case/Model-S", model.FpPathE2E)
+			require.NoError(t, err)
+			require.NotNil(t, forState)
+			assert.Equal(t, runIDs[0], forState.Id)
+			channels, err := model.ListFpChannelIDsByTriggerRefTx(tx, "Case/Model-S", "case-ref")
+			require.NoError(t, err)
+			assert.Equal(t, []int{5}, channels)
+			created, err := model.CountFpRunsCreatedBetweenTx(tx, model.FpRunKindChannel, "Case/Model-S", model.FpTriggerDaily, now, now+1)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), created)
+			for _, diagnosingOnly := range []bool{false, true} {
+				latest, err := model.ListLatestFpChannelRunsTx(tx, "Case/Model-S", diagnosingOnly, false)
+				require.NoError(t, err)
+				require.Len(t, latest, 1, "diagnosing only: %v", diagnosingOnly)
+				assert.Equal(t, channelIDs[0], latest[0].Id, "diagnosing only: %v", diagnosingOnly)
+			}
+			latest, err := model.ListLatestFpChannelRunsTx(tx, "case/model-s", false, false)
+			require.NoError(t, err)
+			require.Len(t, latest, 2)
+			assert.Equal(t, [2]int64{channelIDs[1], channelIDs[2]}, [2]int64{latest[0].Id, latest[1].Id})
+			for version, found := range map[string]bool{"Case-V1": true, "case-v1": false, "Case-V1 ": false} {
+				v, err := model.GetFpMethodVersionTx(tx, version)
+				require.NoError(t, err)
+				assert.Equal(t, found, v != nil, "%q", version)
+			}
+			return nil
+		}))
 		for _, batch := range []model.FpProbeBatch{
 			{BatchId: "case-b1", Layer: "kbf", ModelKey: "Case/Model-B", Status: model.FpBatchStatusActive},
 			{BatchId: "case-b2", Layer: "kbf", ModelKey: "case/model-b", Status: model.FpBatchStatusActive},
