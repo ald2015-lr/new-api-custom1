@@ -495,17 +495,16 @@ func checkStateChangeEntry(e *logEntry, lookup entryLookup) error {
 	return nil
 }
 
-// checkEvalEntry checks an eval entry: its interval is the 95 %
-// Clopper–Pearson interval of (detections, n) within 1e-9, at most n
-// p-values in ascending order, an earlier method entry of its version and,
-// for an end-to-end evaluation, the lab environment, a 64-hex data hash, a
-// bundle reference and the method's criterion for its scenario.
+// checkEvalEntry checks an eval entry: its own rules (checkEvalOwn), an
+// earlier method entry of its version and, for a calibration, an earlier
+// baseline entry, for an end-to-end evaluation the method's criterion for
+// its scenario.
 func checkEvalEntry(e *logEntry, lookup entryLookup) error {
 	var v evalBody
 	if err := e.body(&v); err != nil {
 		return err
 	}
-	if err := checkEvalInterval(e.Index, &v); err != nil {
+	if err := checkEvalOwn(e.Index, &v); err != nil {
 		return err
 	}
 	method, err := citedMethod(lookup, v.MethodLogIndex, e.Index, v.MethodVersion)
@@ -518,15 +517,6 @@ func checkEvalEntry(e *logEntry, lookup entryLookup) error {
 			return err
 		}
 	case evalSourceE2E:
-		if v.Environment != evalEnvironmentLab {
-			return fmt.Errorf("eval entry %d is an end-to-end evaluation in the %q environment, not lab", e.Index, v.Environment)
-		}
-		if !hex64Pattern.MatchString(v.DataSHA256) {
-			return fmt.Errorf("eval entry %d has no 64-hex data_sha256", e.Index)
-		}
-		if v.Bundle == nil {
-			return fmt.Errorf("eval entry %d names no evaluation bundle", e.Index)
-		}
 		var definition methodDefinition
 		if err := decodeJSON(method.Definition, &definition); err != nil {
 			return fmt.Errorf("eval entry %d: the cited method definition does not decode: %w", e.Index, err)
@@ -537,15 +527,31 @@ func checkEvalEntry(e *logEntry, lookup entryLookup) error {
 		if want := definition.Suite.Audit.Evaluation[v.Scenario]; v.Criterion != want {
 			return fmt.Errorf("eval entry %d has the criterion %q; method %s states %q for %s", e.Index, v.Criterion, v.MethodVersion, want, v.Scenario)
 		}
-	default:
-		return fmt.Errorf("eval entry %d has the unknown source %q", e.Index, v.Source)
 	}
 	return nil
 }
 
-// checkEvalInterval checks the counts, the interval and the p-values of an
-// evaluation.
-func checkEvalInterval(index int64, v *evalBody) error {
+// checkEvalOwn checks the rules of an eval entry that need no other entry:
+// a known source; the interval is the 95 % Clopper–Pearson interval of
+// (detections, n) within 1e-9, with at most n p-values in ascending order;
+// an end-to-end evaluation ran in the lab and names its bundle by a 64-hex
+// data hash.
+func checkEvalOwn(index int64, v *evalBody) error {
+	switch v.Source {
+	case evalSourceCalibration:
+	case evalSourceE2E:
+		if v.Environment != evalEnvironmentLab {
+			return fmt.Errorf("eval entry %d is an end-to-end evaluation in the %q environment, not lab", index, v.Environment)
+		}
+		if !hex64Pattern.MatchString(v.DataSHA256) {
+			return fmt.Errorf("eval entry %d has no 64-hex data_sha256", index)
+		}
+		if v.Bundle == nil {
+			return fmt.Errorf("eval entry %d names no evaluation bundle", index)
+		}
+	default:
+		return fmt.Errorf("eval entry %d has the unknown source %q", index, v.Source)
+	}
 	lo, hi, ok := clopperPearson95(v.Detections, v.N)
 	if !ok {
 		return fmt.Errorf("eval entry %d has %d detections in %d runs", index, v.Detections, v.N)

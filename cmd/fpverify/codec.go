@@ -31,20 +31,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 // rawJSON is JSON text kept as it was received.
 type rawJSON = json.RawMessage
 
-// decodeJSON decodes JSON text into out.
+// decodeJSON decodes JSON text into out, with member names matched exactly
+// (checkExactMembers).
 func decodeJSON(data []byte, out any) error {
+	if err := checkExactMembers(data, out); err != nil {
+		return err
+	}
 	return json.Unmarshal(data, out)
 }
 
-// decodeJSONStrict decodes JSON text into out, refusing unknown fields and
-// trailing data.
+// decodeJSONStrict decodes JSON text into out like decodeJSON, refusing
+// unknown fields and trailing data too.
 func decodeJSONStrict(data []byte, out any) error {
+	if err := checkExactMembers(data, out); err != nil {
+		return err
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
@@ -93,7 +103,7 @@ func (e *errServerRefused) Error() string {
 // decodeAPIData decodes the data of an API envelope into out.
 func decodeAPIData(body []byte, out any) error {
 	var envelope apiEnvelope
-	if err := json.Unmarshal(body, &envelope); err != nil {
+	if err := decodeJSON(body, &envelope); err != nil {
 		return fmt.Errorf("the response is not a JSON API envelope: %w", err)
 	}
 	if !envelope.Success {
@@ -102,10 +112,158 @@ func decodeAPIData(body []byte, out any) error {
 	if len(envelope.Data) == 0 {
 		return errors.New("the response envelope has no data")
 	}
-	if err := json.Unmarshal(envelope.Data, out); err != nil {
+	if err := decodeJSON(envelope.Data, out); err != nil {
 		return fmt.Errorf("the response data does not decode: %w", err)
 	}
 	return nil
+}
+
+// checkExactMembers refuses JSON text that encoding/json would decode into
+// out by matching a member name only up to case. encoding/json accepts a
+// name equal to a field's json name under Unicode case folding ("Kind", or
+// "\u212aind" with the Kelvin sign, for "kind"), and of two such members
+// the later wins, so one signed entry could read one way here and another
+// way in a case-exact reader. Every object decoded into a struct must name
+// its fields exactly and hold no two members equal up to case. Maps,
+// interfaces and raw JSON values take any member names; raw values are
+// checked when they are decoded in turn.
+func checkExactMembers(data []byte, out any) error {
+	z, err := newJSONTokenizer(data)
+	if err != nil {
+		return err
+	}
+	tok, err := z.next()
+	if err != nil {
+		return err
+	}
+	return checkMembers(z, tok, reflect.TypeOf(out), 0)
+}
+
+var rawJSONType = reflect.TypeFor[rawJSON]()
+
+// checkMembers checks the value that starts with tok, decoded into a value
+// of type t (nil when nothing is checked below it).
+func checkMembers(z *jsonTokenizer, tok jsonToken, t reflect.Type, depth int) error {
+	if depth > jcsMaxDepth {
+		return errors.New("JSON value nested too deeply")
+	}
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == rawJSONType || t != nil && t.Kind() == reflect.Interface {
+		t = nil
+	}
+	switch tok.Kind {
+	case tokenObjectStart:
+		var fields map[string]reflect.Type
+		var folded map[string]string
+		var elem reflect.Type
+		switch {
+		case t != nil && t.Kind() == reflect.Struct:
+			fields, folded = map[string]reflect.Type{}, map[string]string{}
+			addJSONFields(t, fields)
+			for name := range fields {
+				folded[foldName(name)] = name
+			}
+		case t != nil && t.Kind() == reflect.Map:
+			elem = t.Elem()
+		}
+		members := map[string]string{}
+		for {
+			name, err := z.next()
+			if err != nil {
+				return err
+			}
+			if name.Kind == tokenObjectEnd {
+				return nil
+			}
+			member := elem
+			if fields != nil {
+				key := foldName(name.Text)
+				if seen, ok := members[key]; ok {
+					return fmt.Errorf("the object has the members %q and %q, equal up to case", seen, name.Text)
+				}
+				members[key] = name.Text
+				var ok bool
+				if member, ok = fields[name.Text]; !ok {
+					if field, ok := folded[key]; ok {
+						return fmt.Errorf("the member %q is not %q: the names differ in case only", name.Text, field)
+					}
+				}
+			}
+			value, err := z.next()
+			if err != nil {
+				return err
+			}
+			if err := checkMembers(z, value, member, depth+1); err != nil {
+				return err
+			}
+		}
+	case tokenArrayStart:
+		var elem reflect.Type
+		if t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
+			elem = t.Elem()
+		}
+		for {
+			value, err := z.next()
+			if err != nil {
+				return err
+			}
+			if value.Kind == tokenArrayEnd {
+				return nil
+			}
+			if err := checkMembers(z, value, elem, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// addJSONFields adds the json names of struct type t's fields, with their
+// types, as encoding/json maps them (the fields of an untagged embedded
+// struct are promoted).
+func addJSONFields(t reflect.Type, fields map[string]reflect.Type) {
+	for f := range t.Fields() {
+		if !f.IsExported() && !f.Anonymous {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		ft := f.Type
+		for ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			addJSONFields(ft, fields)
+			continue
+		}
+		if !f.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+}
+
+// foldName maps every rune of s to the smallest rune of its Unicode simple
+// case folding orbit: foldName(a) == foldName(b) exactly when
+// strings.EqualFold(a, b), the matching encoding/json applies to names.
+func foldName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		least := r
+		for c := unicode.SimpleFold(r); c != r; c = unicode.SimpleFold(c) {
+			least = min(least, c)
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
 }
 
 // jsonTokenKind is the kind of a jsonToken.

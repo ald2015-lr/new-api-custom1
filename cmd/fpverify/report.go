@@ -130,16 +130,6 @@ func (r *report) record(check string, err error) {
 	r.add(statusFail, check, "%s", err.Error())
 }
 
-// failed reports whether any check failed.
-func (r *report) failed() bool {
-	for _, l := range r.Lines {
-		if l.Status == statusFail {
-			return true
-		}
-	}
-	return false
-}
-
 // finish sets the result and the exit code.
 func (r *report) finish() {
 	r.Result, r.ExitCode = resultVerified, exitVerified

@@ -27,6 +27,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"go/parser"
@@ -68,8 +69,11 @@ const (
 	fxE2EAudit     = 8  // e2e audit of k1
 	fxConfirmAudit = 9  // its confirm audit
 	fxChannelAudit = 10 // channel audit of k1
+	fxStateChange  = 11
+	fxDrift        = 13
 	fxAnnotation   = 14
 	fxAddKey       = 15 // keys: add_log_key
+	fxRetireKey    = 16 // keys: retire_log_key
 	fxReveal       = 17 // batch_reveal of k1
 	fxSoloKey1     = 15 // the last checkpoint signed by the first key alone
 	fxDualSigned   = 16 // the checkpoint signed by both keys
@@ -117,6 +121,14 @@ func loadFixture(t *testing.T) *logFixture {
 	require.NoError(t, err)
 	var fx logFixture
 	require.NoError(t, decodeJSONStrict(data, &fx))
+	// The fx* positions the tests edit; TestTransparencyLogGoldenFixture
+	// pins the whole layout.
+	require.Len(t, fx.Entries, fxLatest)
+	for index, typ := range map[int64]string{fxFirstCommit: typeBatchCommit, fxSecondCommit: typeBatchCommit, fxFirstAnchor: typeAnchor,
+		fxE2EAudit: typeAudit, fxConfirmAudit: typeAudit, fxChannelAudit: typeAudit, fxStateChange: typeStateChange, fxDrift: typeDrift,
+		fxAnnotation: typeAnnotation, fxAddKey: typeKeys, fxRetireKey: typeKeys, fxReveal: typeBatchReveal} {
+		require.Equal(t, typ, fx.Entries[index].Type, "entry %d", index)
+	}
 	return &fx
 }
 
@@ -129,6 +141,34 @@ func (fx *logFixture) checkpoint(size int64) *checkpointView {
 		}
 	}
 	return nil
+}
+
+func (fx *logFixture) inclusionProof(index, size int64) inclusionProofView {
+	for _, p := range fx.InclusionProofs {
+		if p.Index == index && p.TreeSize == size {
+			return p
+		}
+	}
+	panic(fmt.Sprintf("no inclusion proof of entry %d in size %d", index, size))
+}
+
+func (fx *logFixture) consistencyProof(oldSize, newSize int64) consistencyProofView {
+	for _, p := range fx.ConsistencyProofs {
+		if p.OldSize == oldSize && p.NewSize == newSize {
+			return p
+		}
+	}
+	panic(fmt.Sprintf("no consistency proof of %d → %d", oldSize, newSize))
+}
+
+// keysListing is a page of the keys entries at indexes, as a server that
+// leaves others out would serve it.
+func (fx *logFixture) keysListing(view int64, indexes ...int64) entriesPage {
+	page := entriesPage{NextFrom: -1, TreeSize: view}
+	for _, index := range indexes {
+		page.Entries = append(page.Entries, fx.Entries[index])
+	}
+	return page
 }
 
 // envelopeOf decodes entry index as a generic JSON object.
@@ -144,15 +184,21 @@ func (fx *logFixture) batchID(t *testing.T, commitIndex int64) string {
 	return fx.envelopeOf(t, commitIndex)["body"].(map[string]any)["batch_id"].(string)
 }
 
-// editEntry changes entry index and re-canonicalizes it; rebuild makes the
-// log consistent again.
-func (fx *logFixture) editEntry(t *testing.T, index int64, edit func(body map[string]any)) {
+// editEnvelope changes entry index and re-canonicalizes it; rebuild makes
+// the log consistent again.
+func (fx *logFixture) editEnvelope(t *testing.T, index int64, edit func(env map[string]any)) {
 	t.Helper()
 	env := fx.envelopeOf(t, index)
-	edit(env["body"].(map[string]any))
+	edit(env)
 	canonical, err := canonicalJSON(env)
 	require.NoError(t, err)
 	fx.Entries[index].CanonicalJSON = string(canonical)
+}
+
+// editEntry is editEnvelope of the body.
+func (fx *logFixture) editEntry(t *testing.T, index int64, edit func(body map[string]any)) {
+	t.Helper()
+	fx.editEnvelope(t, index, func(env map[string]any) { edit(env["body"].(map[string]any)) })
 }
 
 // appendEntry appends a copy of entry from, under subject and one second
@@ -195,6 +241,20 @@ func (fx *logFixture) keysAt(t *testing.T, size int64) []string {
 	}
 	t.Fatalf("no keys entry in the tree of size %d", size)
 	return nil
+}
+
+// signWithUnknownKey replaces the signatures of c with one by a key the log
+// never listed.
+func (fx *logFixture) signWithUnknownKey(t *testing.T, c *checkpointView) {
+	t.Helper()
+	skey, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 32)), fx.Origin)
+	require.NoError(t, err)
+	signer, err := note.NewSigner(skey)
+	require.NoError(t, err)
+	text, _, _ := strings.Cut(c.SignedNote, "\n\n")
+	signed, err := note.Sign(&note.Note{Text: text + "\n"}, signer)
+	require.NoError(t, err)
+	c.SignedNote = string(signed)
 }
 
 func hexHashes(hashes []tlog.Hash) []string {
@@ -259,12 +319,20 @@ type fakeNet struct {
 	view    int64
 	hidden  map[int64]bool
 	headers map[string]map[string]string // Esplora host → height → header hex
+	// blockHashes replaces the block hash the Esplora sources serve for a
+	// height (they then serve the height's header for that hash).
+	blockHashes map[string]string
+	// override replaces the data the log serves for one request, keyed by
+	// its path under the API prefix and its query ("/entries/8",
+	// "/proof/consistency?new=19&old=15").
+	override map[string]any
 	// authorized counts the requests with an Authorization header by host.
 	authorized map[string]int
 }
 
 func newFakeNet(t *testing.T, fx *logFixture, view int64) *fakeNet {
-	n := &fakeNet{t: t, fx: fx, view: view, hidden: map[int64]bool{}, headers: map[string]map[string]string{}, authorized: map[string]int{}}
+	n := &fakeNet{t: t, fx: fx, view: view, hidden: map[int64]bool{}, headers: map[string]map[string]string{}, blockHashes: map[string]string{},
+		override: map[string]any{}, authorized: map[string]int{}}
 	for _, source := range fx.TestOnly.BTCSources {
 		u, err := url.Parse(source)
 		require.NoError(t, err)
@@ -314,6 +382,14 @@ func (n *fakeNet) serveLog(w http.ResponseWriter, r *http.Request) {
 		require.NoError(n.t, err)
 		w.WriteHeader(status)
 		_, _ = w.Write(text)
+	}
+	key := path
+	if r.URL.RawQuery != "" {
+		key += "?" + r.URL.RawQuery
+	}
+	if data, found := n.override[key]; ok && found {
+		reply(data)
+		return
 	}
 	switch {
 	case !ok:
@@ -412,20 +488,24 @@ func (n *fakeNet) serveRekor(w http.ResponseWriter, r *http.Request) {
 
 func (n *fakeNet) serveEsplora(w http.ResponseWriter, r *http.Request) {
 	headers := n.headers[r.URL.Host]
+	servedHash := func(height, text string) string {
+		if hash, ok := n.blockHashes[height]; ok {
+			return hash
+		}
+		raw, err := hex.DecodeString(text)
+		require.NoError(n.t, err)
+		return blockHash(raw)
+	}
 	if height, ok := strings.CutPrefix(r.URL.Path, "/api/block-height/"); ok {
 		if text, found := headers[height]; found {
-			raw, err := hex.DecodeString(text)
-			require.NoError(n.t, err)
-			_, _ = w.Write([]byte(blockHash(raw)))
+			_, _ = w.Write([]byte(servedHash(height, text)))
 			return
 		}
 	}
 	if rest, ok := strings.CutPrefix(r.URL.Path, "/api/block/"); ok {
 		if hash, ok := strings.CutSuffix(rest, "/header"); ok {
-			for _, text := range headers {
-				raw, err := hex.DecodeString(text)
-				require.NoError(n.t, err)
-				if blockHash(raw) == hash {
+			for height, text := range headers {
+				if servedHash(height, text) == hash {
 					_, _ = w.Write([]byte(text))
 					return
 				}
@@ -452,12 +532,18 @@ func newHarness(t *testing.T) *harness {
 	fx := loadFixture(t)
 	dir := t.TempDir()
 	h := &harness{fx: fx, n: newFakeNet(t, fx, fxLatest), dir: dir, state: filepath.Join(dir, "state", "log.json"), now: fx.TestOnly.ExportedAt,
-		env: map[string]string{}}
-	text, err := encodeJSON(fx.BTCHeaders)
-	require.NoError(t, err)
-	h.headers = filepath.Join(dir, "headers.json")
-	require.NoError(t, os.WriteFile(h.headers, text, 0o600))
+		env: map[string]string{}, headers: filepath.Join(dir, "headers.json")}
+	h.writeHeaders(t)
 	return h
+}
+
+// writeHeaders writes the fixture's Bitcoin headers to the offline headers
+// file.
+func (h *harness) writeHeaders(t *testing.T) {
+	t.Helper()
+	text, err := encodeJSON(h.fx.BTCHeaders)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(h.headers, text, 0o600))
 }
 
 type runResult struct {
@@ -514,27 +600,6 @@ func requireContainsAll(t *testing.T, text string, parts ...string) {
 	}
 }
 
-// TestFixtureLayout pins what the tests assume about the golden log.
-func TestFixtureLayout(t *testing.T) {
-	fx := loadFixture(t)
-	var types []string
-	for i, e := range fx.Entries {
-		require.Equal(t, int64(i), e.Index)
-		types = append(types, e.Type)
-	}
-	assert.Equal(t, []string{"keys", "method", "baseline", "eval", "eval", "batch_commit", "batch_commit", "anchor", "audit", "audit", "audit",
-		"state_change", "incident", "drift", "annotation", "keys", "keys", "batch_reveal", "anchor"}, types)
-	var sizes []int64
-	for _, c := range fx.Checkpoints {
-		sizes = append(sizes, c.TreeSize)
-	}
-	assert.Equal(t, []int64{5, 7, fxSoloKey1, fxDualSigned, 17, 18, fxLatest}, sizes)
-	assert.Len(t, fx.Subjects, len(fx.Entries))
-	assert.Equal(t, "batch:"+fx.batchID(t, fxFirstCommit), fx.Subjects[fxReveal])
-	assert.Len(t, fx.TestOnly.LogKeys, 2)
-	assert.Contains(t, fx.Description, "Synthetic")
-}
-
 // TestVerifyLogFixture verifies the golden log as a user would over time:
 // a first run pins the first key on the tree of size 15 and checks its
 // anchors (a Rekor entry, a calendar proof in a Bitcoin block from the
@@ -563,7 +628,7 @@ func TestVerifyLogFixture(t *testing.T) {
 		"pending    anchor 3 (ots, checkpoint 7): pending at https://cal-b.example.test",
 		"pending    anchor 4 (ots, checkpoint 7): pending at https://cal-c.example.test",
 		"info       anchors: the anchors of checkpoint 18 are newer than the verified tree",
-		"ok         anchor coverage: every UTC day from 2027-01-15T08:00:00Z has a verified anchor",
+		"ok         anchor coverage: no UTC day before the latest checkpoint's day 2027-01-15 is left to check",
 		"ok         full scan: the 15 entries hash to the checkpoint's root",
 		"ok         entry rules: every entry is canonical",
 		"result: verified (exit 0)")
@@ -572,15 +637,19 @@ func TestVerifyLogFixture(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	st, err := loadTrustState(h.state)
 	require.NoError(t, err)
-	assert.Equal(t, [4]int64{15, 15, 7, 0}, [4]int64{st.Checkpoint.Size, st.KeysThrough, st.LastAnchoredSize, int64(len(st.AnchorKeys) - 1)})
+	firstDay := fx.Anchors[0].ConfirmedAt / 86400 // Rekor's signed integration time of checkpoint 7's anchor
+	assert.Equal(t, [5]int64{15, 15, 7, firstDay, 0},
+		[5]int64{st.Checkpoint.Size, st.KeysThrough, st.LastAnchoredSize, st.LastAnchoredDay, int64(len(st.AnchorKeys) - 1)})
 	assert.Equal(t, []keyRange{{Key: fx.key(0), FromLogIndex: -1, ToLogIndex: -1}}, st.LogKeys)
 
 	// The grown tree: the rotation is vouched for by the dual-signed
-	// checkpoint, the new anchors are checked online.
+	// checkpoint, the new anchors are checked online. The first checkpoint
+	// after the anchored one is from the day the first run found anchored,
+	// so every day stays covered across runs.
 	h.n.view = fxLatest
 	h.env["FP_TOKEN"] = "secret-token"
 	second := h.verifyLog("--full", "--rekor-online", "--btc-source", fx.TestOnly.BTCSources[0], "--btc-source", fx.TestOnly.BTCSources[1],
-		"--btc-headers", "", "--bearer-env", "FP_TOKEN", "--json")
+		"--btc-headers", "", "--bearer-env", "FP_TOKEN", "--json", "--require-anchors")
 	require.Equal(t, exitVerified, second.code, second.String())
 	var rep report
 	require.NoError(t, decodeJSON([]byte(second.stdout), &rep))
@@ -598,6 +667,8 @@ func TestVerifyLogFixture(t *testing.T) {
 	for _, id := range []int{6, 7, 8} {
 		assert.Equal(t, statusPending, lines[fmt.Sprintf("anchor %d (ots, checkpoint 18)", id)].Status)
 	}
+	assert.Equal(t, reportLine{Status: statusOK, Check: "anchor coverage", Detail: "no UTC day before the latest checkpoint's day 2027-01-16 is left to check"},
+		lines["anchor coverage"])
 	assert.Equal(t, "the 19 entries hash to the checkpoint's root", lines["full scan"].Detail)
 	assert.Equal(t, statusOK, lines["entry rules"].Status, lines["entry rules"].Detail)
 	assert.NotContains(t, lines, "anchor 1 (rekor, checkpoint 7)", "--anchors new checks only anchors after the last anchored size")
@@ -606,7 +677,7 @@ func TestVerifyLogFixture(t *testing.T) {
 	assert.NotContains(t, second.String(), "secret-token")
 	st, err = loadTrustState(h.state)
 	require.NoError(t, err)
-	assert.Equal(t, [3]int64{19, 19, 18}, [3]int64{st.Checkpoint.Size, st.KeysThrough, st.LastAnchoredSize})
+	assert.Equal(t, [4]int64{19, 19, 18, fx.Anchors[4].ConfirmedAt / 86400}, [4]int64{st.Checkpoint.Size, st.KeysThrough, st.LastAnchoredSize, st.LastAnchoredDay})
 	assert.Equal(t, []keyRange{{Key: fx.key(0), FromLogIndex: -1, ToLogIndex: 16}, {Key: fx.key(1), FromLogIndex: fxAddKey, ToLogIndex: -1}}, st.LogKeys)
 
 	third := h.verifyLog()
@@ -615,8 +686,16 @@ func TestVerifyLogFixture(t *testing.T) {
 }
 
 // TestVerifyLogRejects runs verify-log on broken variants of the golden log
-// and the expected failures (exit 1) and incomplete runs (exit 3).
+// and the expected failures (exit 1) and incomplete runs (exit 3), and on
+// the few variants that must still pass.
 func TestVerifyLogRejects(t *testing.T) {
+	fx := loadFixture(t)
+	k1, k2 := fx.batchID(t, fxFirstCommit), fx.batchID(t, fxSecondCommit)
+	header, err := hex.DecodeString(fx.BTCHeaders["800000"])
+	require.NoError(t, err)
+	timeOf := func(index int64) int64 { return int64(fx.envelopeOf(t, index)["time"].(float64)) }
+	suiteHash := fx.envelopeOf(t, 1)["body"].(map[string]any)["suite_hash"].(string)
+
 	appendAudits := func(t *testing.T, h *harness, from int64, count int, edit func(body map[string]any)) {
 		for i := range count {
 			runID := 100 + i
@@ -627,10 +706,32 @@ func TestVerifyLogRejects(t *testing.T) {
 		}
 		h.n.view = h.fx.addCheckpoint(t)
 	}
-	citeSecondBatch := func(t *testing.T, h *harness) func(body map[string]any) {
-		batch := h.fx.batchID(t, fxSecondCommit)
-		return func(body map[string]any) {
-			body["batches"] = []any{map[string]any{"batch_id": batch, "commit_log_index": fxSecondCommit, "layer": "kbf"}}
+	citeSecondBatch := func(body map[string]any) {
+		body["batches"] = []any{map[string]any{"batch_id": k2, "commit_log_index": fxSecondCommit, "layer": "kbf"}}
+	}
+	// edited changes one entry and re-signs the log; the run checks every
+	// entry.
+	edited := func(index int64, edit func(body map[string]any)) func(t *testing.T, h *harness) []string {
+		return func(t *testing.T, h *harness) []string {
+			h.fx.editEntry(t, index, edit)
+			h.fx.rebuild(t)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}
+	}
+	// appended appends a copy of entry from with its body edited, and a
+	// checkpoint; the run checks every entry.
+	appended := func(from int64, subject string, edit func(body map[string]any)) func(t *testing.T, h *harness) []string {
+		return func(t *testing.T, h *harness) []string {
+			h.fx.appendEntry(t, from, subject, edit)
+			h.n.view = h.fx.addCheckpoint(t)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}
+	}
+	// withAnchors checks every anchor after setup.
+	withAnchors := func(setup func(h *harness)) func(t *testing.T, h *harness) []string {
+		return func(t *testing.T, h *harness) []string {
+			setup(h)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "all"}
 		}
 	}
 	cases := []struct {
@@ -640,6 +741,7 @@ func TestVerifyLogRejects(t *testing.T) {
 		want  string
 		check func(t *testing.T, h *harness)
 	}{
+		// Trust: checkpoints, keys and consistency.
 		{"fork", func(t *testing.T, h *harness) []string {
 			h.pin(t, fxSoloKey1)
 			h.fx.editEntry(t, fxAnnotation, func(body map[string]any) { body["note"] = "Another history" })
@@ -673,7 +775,13 @@ func TestVerifyLogRejects(t *testing.T) {
 			c.SignedNote = text + "\n\n" + fields[0] + " " + fields[1] + " " + base64.StdEncoding.EncodeToString(sig) + "\n"
 			h.n.view = fxSoloKey1
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none"}
-		}, exitFailed, "the checkpoint of size 15 carries an invalid signature by " + "log.example.test/fingerprint-log", nil},
+		}, exitFailed, "FAIL       log keys: the checkpoint of size 15 carries an invalid signature by " + fx.Origin + "\n", nil},
+		{"checkpoint that states another size than its note", func(t *testing.T, h *harness) []string {
+			c := *h.fx.checkpoint(fxSoloKey1)
+			c.TreeSize = 14
+			h.n.view, h.n.override["/checkpoint"] = fxSoloKey1, c
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none"}
+		}, exitFailed, "FAIL       latest checkpoint: the checkpoint of size 14 states another size or root than its signed note", nil},
 		{"tampered consistency proof", func(t *testing.T, h *harness) []string {
 			h.pin(t, fxSoloKey1)
 			for i, p := range h.fx.ConsistencyProofs {
@@ -684,6 +792,11 @@ func TestVerifyLogRejects(t *testing.T) {
 			h.n.view = fxLatest
 			return []string{"--anchors", "none"}
 		}, exitFailed, "the tree of size 19 is not consistent with the tree of size 16", nil},
+		{"consistency proof of other sizes", func(t *testing.T, h *harness) []string {
+			h.pin(t, fxSoloKey1)
+			h.n.view, h.n.override["/proof/consistency?new=19&old=15"] = fxLatest, h.fx.consistencyProof(fxDualSigned, fxLatest)
+			return []string{"--anchors", "none"}
+		}, exitFailed, "FAIL       consistency: the server proved 16 → 19 instead of 15 → 19", nil},
 		{"unknown pinned key", func(t *testing.T, h *harness) []string {
 			_, vkey, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 32)), h.fx.Origin)
 			require.NoError(t, err)
@@ -692,22 +805,14 @@ func TestVerifyLogRejects(t *testing.T) {
 		}, exitFailed, "FAIL       log keys: " + errKeyChangeUnverified.Error(), nil},
 		{"checkpoint signed by an unknown key", func(t *testing.T, h *harness) []string {
 			h.pin(t, fxLatest)
-			skey, _, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 32)), h.fx.Origin)
-			require.NoError(t, err)
-			signer, err := note.NewSigner(skey)
-			require.NoError(t, err)
-			c := h.fx.checkpoint(fxLatest)
-			text, _, _ := strings.Cut(c.SignedNote, "\n\n")
-			signed, err := note.Sign(&note.Note{Text: text + "\n"}, signer)
-			require.NoError(t, err)
-			c.SignedNote = string(signed)
+			h.fx.signWithUnknownKey(t, h.fx.checkpoint(fxLatest))
 			return []string{"--anchors", "none"}
 		}, exitFailed, "the checkpoint of size 19 is not signed by a trusted log key", nil},
 		{"key of another origin", func(t *testing.T, h *harness) []string {
 			_, vkey, err := note.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{9}, 32)), "other.example.test/fingerprint-log")
 			require.NoError(t, err)
 			return []string{"--vkey", vkey}
-		}, exitFailed, "the pinned key names other.example.test/fingerprint-log, but the log's origin is log.example.test/fingerprint-log", nil},
+		}, exitFailed, "the pinned key names other.example.test/fingerprint-log, but the log's origin is " + fx.Origin, nil},
 		{"rotation without a checkpoint of the old key", func(t *testing.T, h *harness) []string {
 			h.pin(t, fxSoloKey1)
 			h.n.view, h.n.hidden[fxDualSigned] = fxLatest, true
@@ -717,6 +822,26 @@ func TestVerifyLogRejects(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, int64(fxSoloKey1), st.Checkpoint.Size, "nothing is saved")
 		}},
+		// After a rotation no old key vouched for, a first run trusts the
+		// key pinned out of band, and only that one.
+		{"rotation without a checkpoint of the old key, new key pinned", func(t *testing.T, h *harness) []string {
+			h.n.hidden[fxDualSigned] = true
+			return []string{"--vkey", h.fx.key(1), "--anchors", "none", "--full"}
+		}, exitVerified, "ok         checkpoint signature: signed by " + fx.key(1) + "; 3 keys entries applied", nil},
+		{"rotation without a checkpoint of the old key, old key pinned", func(t *testing.T, h *harness) []string {
+			h.n.hidden[fxDualSigned] = true
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none"}
+		}, exitFailed, "FAIL       log keys: " + errKeyChangeUnverified.Error() + "\n", nil},
+		{"entries page that does not advance", func(t *testing.T, h *harness) []string {
+			h.n.override["/entries?from=0&to=19&type=keys"] = entriesPage{Entries: []entryView{}, NextFrom: 0, TreeSize: fxLatest}
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none"}
+		}, exitIncomplete, "incomplete log keys: the entries page [0, 19) continues at 0", nil},
+		{"gateway down", func(t *testing.T, h *harness) []string {
+			h.n.view = 99
+			return []string{"--vkey", h.fx.key(0)}
+		}, exitIncomplete, "incomplete latest checkpoint", nil},
+
+		// Entries under --full.
 		{"non-canonical entry", func(t *testing.T, h *harness) []string {
 			e := &h.fx.Entries[fxAnnotation]
 			e.CanonicalJSON = strings.Replace(e.CanonicalJSON, `{"body":`, `{ "body":`, 1)
@@ -727,6 +852,58 @@ func TestVerifyLogRejects(t *testing.T) {
 			h.fx.Entries[fxAnnotation].LeafHash = strings.Repeat("0", 64)
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
 		}, exitFailed, "entry 14: the served leaf hash 0000", nil},
+		{"member name equal to a field name up to case", func(t *testing.T, h *harness) []string {
+			// "\u212aind" (Kelvin sign) is "kind" to a case-folding reader:
+			// three e2e uses of k2 would read as channel audits.
+			appendAudits(t, h, fxE2EAudit, 3, func(body map[string]any) {
+				citeSecondBatch(body)
+				delete(body, "kind")
+				body["\u212aind"] = "channel"
+			})
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}, exitFailed, "entry 19: the audit body does not decode: the member \"\u212aind\" is not \"kind\": the names differ in case only", nil},
+		{"entry time before its predecessor's", func(t *testing.T, h *harness) []string {
+			h.fx.editEnvelope(t, fxAnnotation, func(env map[string]any) { env["time"] = timeOf(fxDrift) - 1 })
+			h.fx.rebuild(t)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}, exitFailed, fmt.Sprintf("entry 14 has time %d, before the previous entry's %d", timeOf(fxDrift)-1, timeOf(fxDrift)), nil},
+		{"method definition changed", edited(1, func(body map[string]any) { body["definition"].(map[string]any)["version"] = "v1-changed" }),
+			exitFailed, "method entry 1: suite hash " + suiteHash + " is not SHA-256 of the definition", nil},
+		{"confirm audit of a non-audit", edited(fxConfirmAudit, func(body map[string]any) { body["confirm_of_log_index"] = 3 }),
+			exitFailed, "entry 9 cites confirmed audit entry 3, which is a eval entry, not audit", nil},
+		{"state change citing a later entry", edited(fxStateChange, func(body map[string]any) { body["audit_log_indexes"] = []any{8, 12} }),
+			exitFailed, "entry 11 cites audit entry 12, which is not an earlier entry", nil},
+		{"drift citing a non-baseline", edited(fxDrift, func(body map[string]any) { body["baseline_log_index"] = 3 }),
+			exitFailed, "entry 13 cites baseline entry 3, which is a eval entry, not baseline", nil},
+		{"annotation of a later entry", edited(fxAnnotation, func(body map[string]any) { body["target_log_index"] = 15 }),
+			exitFailed, "annotation entry 14 is about entry 15, which is not an earlier entry", nil},
+		{"anchor entry with another submission time", edited(fxFirstAnchor, func(body map[string]any) {
+			ots := body["ots"].([]any)[0].(map[string]any)
+			ots["submitted_at"] = ots["submitted_at"].(float64) + 1
+		}), exitFailed, "anchor entry 7 states an OpenTimestamps submission to https://cal-a.example.test that the log's anchors do not hold", nil},
+		{"keys entry left out of the keys listing", func(t *testing.T, h *harness) []string {
+			h.fx.appendEntry(t, fxRetireKey, "keys:retire_log_key", func(map[string]any) {})
+			h.n.view = h.fx.addCheckpoint(t)
+			h.n.override["/entries?from=0&to=20&type=keys"] = h.fx.keysListing(h.n.view, 0, fxAddKey, fxRetireKey)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}, exitFailed, "keys entry 19 was left out of the keys listing", nil},
+		{"second genesis left out of an earlier run's keys listing", func(t *testing.T, h *harness) []string {
+			h.fx.appendEntry(t, 0, "keys:genesis", func(body map[string]any) { body["log_verifier_keys"] = []any{h.fx.key(1)} })
+			h.n.view = h.fx.addCheckpoint(t)
+			h.n.override["/entries?from=0&to=20&type=keys"] = h.fx.keysListing(h.n.view, 0, fxAddKey, fxRetireKey)
+			r := h.verifyLog("--vkey", h.fx.key(0), "--anchors", "none")
+			require.Equal(t, exitVerified, r.code, r.String())
+			return []string{"--anchors", "none", "--full"}
+		}, exitFailed, `keys entry 19 records the change "genesis"; only entry 0 is the genesis`, nil},
+		{"batch committed twice", appended(fxFirstCommit, "batch:"+k1, func(map[string]any) {}),
+			exitFailed, "batch " + k1 + " is committed twice (entry 19)", nil},
+		{"audit of a batch in another layer", func(t *testing.T, h *harness) []string {
+			appendAudits(t, h, fxE2EAudit, 1, func(body map[string]any) {
+				citeSecondBatch(body)
+				body["batches"].([]any)[0].(map[string]any)["layer"] = "fc"
+			})
+			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
+		}, exitFailed, "audit entry 19 cites batch " + k2 + " (fc) at entry 6, which commits batch " + k2 + " (kbf)", nil},
 		{"e2e audit of a revealed batch", func(t *testing.T, h *harness) []string {
 			appendAudits(t, h, fxE2EAudit, 1, func(map[string]any) {})
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
@@ -736,11 +913,11 @@ func TestVerifyLogRejects(t *testing.T) {
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
 		}, exitFailed, "audit entry 19 (channel) cites batch ", nil},
 		{"more uses than committed", func(t *testing.T, h *harness) []string {
-			appendAudits(t, h, fxE2EAudit, 3, citeSecondBatch(t, h))
+			appendAudits(t, h, fxE2EAudit, 3, citeSecondBatch)
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
 		}, exitFailed, "was used by 3 e2e and confirm audits [19 20 21], more than its max_uses 2", nil},
 		{"channel audits are not counted", func(t *testing.T, h *harness) []string {
-			appendAudits(t, h, fxChannelAudit, 3, citeSecondBatch(t, h))
+			appendAudits(t, h, fxChannelAudit, 3, citeSecondBatch)
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
 		}, exitVerified, "ok         entry rules: every entry is canonical", nil},
 		{"lab run", func(t *testing.T, h *harness) []string {
@@ -751,30 +928,75 @@ func TestVerifyLogRejects(t *testing.T) {
 			appendAudits(t, h, fxE2EAudit, 1, func(body map[string]any) { body["result"], body["batches"] = "ABORTED", []any{} })
 			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
 		}, exitFailed, "audit entry 19 has the result ABORTED", nil},
-		{"evaluation interval", func(t *testing.T, h *harness) []string {
-			h.fx.appendEntry(t, 3, "baseline:1", func(body map[string]any) { body["ci_hi"] = body["ci_hi"].(float64) + 0.001 })
-			h.n.view = h.fx.addCheckpoint(t)
-			return []string{"--vkey", h.fx.key(0), "--anchors", "none", "--full"}
-		}, exitFailed, "eval entry 19 states the interval", nil},
-		{"anchored digest", func(t *testing.T, h *harness) []string {
-			h.fx.Anchors[0].Digest = strings.Repeat("0", 64)
+		{"evaluation interval", appended(3, "baseline:1", func(body map[string]any) { body["ci_hi"] = body["ci_hi"].(float64) + 0.001 }),
+			exitFailed, "eval entry 19 states the interval", nil},
+		{"evaluation p-values out of order", appended(3, "baseline:1", func(body map[string]any) { body["p_values"] = []any{0.5, 0.2, 0.01} }),
+			exitFailed, "eval entry 19: the p-values are not in ascending order", nil},
+		{"more evaluation p-values than runs", appended(4, "baseline:1", func(body map[string]any) {
+			values := make([]any, 101)
+			for i := range values {
+				values[i] = float64(i) / 1000
+			}
+			body["p_values"] = values
+		}), exitFailed, "eval entry 19 has 101 p-values for 100 runs", nil},
+
+		// Anchors.
+		{"anchored digest", withAnchors(func(h *harness) { h.fx.Anchors[0].Digest = strings.Repeat("0", 64) }),
+			exitFailed, "anchor 1 (rekor, checkpoint 7): the anchored digest 0000", nil},
+		{"anchored checkpoint signed by an unknown key", func(t *testing.T, h *harness) []string {
+			h.fx.signWithUnknownKey(t, h.fx.checkpoint(fxFirstAnchor))
 			return []string{"--vkey", h.fx.key(0), "--anchors", "all"}
-		}, exitFailed, "anchor 1 (rekor, checkpoint 7): the anchored digest 0000", nil},
+		}, exitFailed, "FAIL       anchored checkpoint 7: the checkpoint of size 7 is not signed by a trusted log key", nil},
+		{"anchored checkpoint served for another size", withAnchors(func(h *harness) { h.n.override["/checkpoints/7"] = *h.fx.checkpoint(fxSoloKey1) }),
+			exitFailed, "FAIL       anchored checkpoint 7: the server returned checkpoint 15 of " + fx.Origin + " for checkpoint 7", nil},
 		{"Rekor log other than the pinned one", func(t *testing.T, h *harness) []string {
 			return []string{"--vkey", h.fx.key(0), "--rekor-log-id", productionRekorLogID}
 		}, exitFailed, "this log is not anchored to the pinned Rekor instance", nil},
+		{"stored raw Rekor reply without the entry", withAnchors(func(h *harness) {
+			var receipt map[string]any
+			require.NoError(t, decodeJSON(h.fx.Anchors[0].Receipt, &receipt))
+			receipt["raw_response_b64"] = base64.StdEncoding.EncodeToString([]byte(`{}`))
+			text, err := encodeJSON(receipt)
+			require.NoError(t, err)
+			h.fx.Anchors[0].Receipt = text
+		}), exitFailed, "FAIL       anchor 1 (rekor, checkpoint 7): the stored raw Rekor reply does not hold the receipt's entry", nil},
+		// The online check asks the Rekor instance of the genesis keys
+		// entry, never the host an anchor is listed with (the fake network
+		// has no route to it).
+		{"Rekor anchors listed at another host", func(t *testing.T, h *harness) []string {
+			for i := range h.fx.Anchors {
+				if h.fx.Anchors[i].Kind == anchorKindRekor {
+					h.fx.Anchors[i].Target = "https://attacker.example.test"
+				}
+			}
+			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--rekor-online"}
+		}, exitVerified, "ok         anchor 1 (rekor, checkpoint 7) online: ", nil},
+		{"Rekor inconsistent online", func(t *testing.T, h *harness) []string {
+			for i := range h.fx.RekorOnline {
+				h.fx.RekorOnline[i].Proof.Hashes[0] = strings.Repeat("0", 64)
+			}
+			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--rekor-online"}
+		}, exitFailed, "Rekor's tree of size 10 is not consistent with the stored tree of size 7", nil},
 		{"proof pending for more than 48 hours", func(t *testing.T, h *harness) []string {
 			h.now = h.fx.TestOnly.ExportedAt + 17*3600
 			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--require-ots"}
-		}, exitFailed, "FAIL       anchor 3 (ots, checkpoint 7): still pending 49h0m0s after its submission to https://cal-b.example.test", nil},
+		}, exitFailed, "FAIL       anchor 3 (ots, checkpoint 7): still unconfirmed 49h0m0s after its submission to https://cal-b.example.test (listed as pending)", nil},
+		{"proof given up for more than 48 hours", func(t *testing.T, h *harness) []string {
+			h.now = h.fx.TestOnly.ExportedAt + 17*3600
+			h.fx.Anchors[2].Status = anchorFailed
+			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--require-ots"}
+		}, exitFailed, "FAIL       anchor 3 (ots, checkpoint 7): still unconfirmed 49h0m0s after its submission to https://cal-b.example.test (listed as failed)", nil},
+		{"proof given up, not required", withAnchors(func(h *harness) { h.fx.Anchors[2].Status = anchorFailed }),
+			exitVerified, "warn       anchor 3 (ots, checkpoint 7): given up unconfirmed by the log; the proof is pending at https://cal-b.example.test", nil},
+		{"proof listed as confirmed without a Bitcoin attestation", withAnchors(func(h *harness) { h.fx.Anchors[2].Status = anchorConfirmed }),
+			exitFailed, "FAIL       anchor 3 (ots, checkpoint 7): listed as confirmed, but the proof holds no Bitcoin attestation", nil},
 		{"a day without an anchor", func(t *testing.T, h *harness) []string {
 			h.fx.Anchors = slices.DeleteFunc(h.fx.Anchors, func(a anchorView) bool { return a.CheckpointSize == 7 })
 			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--require-anchors"}
 		}, exitFailed, "FAIL       anchor coverage: no verified anchor on 2027-01-15", nil},
-		{"a day without an anchor, not required", func(t *testing.T, h *harness) []string {
+		{"a day without an anchor, not required", withAnchors(func(h *harness) {
 			h.fx.Anchors = slices.DeleteFunc(h.fx.Anchors, func(a anchorView) bool { return a.CheckpointSize == 7 })
-			return []string{"--vkey", h.fx.key(0), "--anchors", "all"}
-		}, exitVerified, "warn       anchor coverage: no verified anchor on 2027-01-15", nil},
+		}), exitVerified, "warn       anchor coverage: no verified anchor on 2027-01-15", nil},
 		{"header sources disagree", func(t *testing.T, h *harness) []string {
 			for height, text := range h.n.headers["btc-b.example.test"] {
 				raw, err := hex.DecodeString(text)
@@ -785,19 +1007,25 @@ func TestVerifyLogRejects(t *testing.T) {
 			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--btc-headers", "",
 				"--btc-source", h.fx.TestOnly.BTCSources[0], "--btc-source", h.fx.TestOnly.BTCSources[1]}
 		}, exitFailed, "the header sources disagree on the block at height 800000", nil},
+		{"header sources serve another block hash", func(t *testing.T, h *harness) []string {
+			h.n.blockHashes["800000"] = strings.Repeat("ab", 32)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--btc-headers", "",
+				"--btc-source", h.fx.TestOnly.BTCSources[0], "--btc-source", h.fx.TestOnly.BTCSources[1]}
+		}, exitFailed, "FAIL       anchor 2 (ots, checkpoint 7): the Bitcoin attestation at height 800000: the header hashes to block " + blockHash(header) +
+			", not " + strings.Repeat("ab", 32), nil},
 		{"one header source", func(t *testing.T, h *harness) []string {
 			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--btc-headers", "", "--btc-source", h.fx.TestOnly.BTCSources[0]}
 		}, exitIncomplete, "fewer than two header sources on distinct hosts answered for height 800000", nil},
-		{"Rekor inconsistent online", func(t *testing.T, h *harness) []string {
-			for i := range h.fx.RekorOnline {
-				h.fx.RekorOnline[i].Proof.Hashes[0] = strings.Repeat("0", 64)
+		{"header that does not meet its target", func(t *testing.T, h *harness) []string {
+			for height, text := range h.fx.BTCHeaders {
+				raw, err := hex.DecodeString(text)
+				require.NoError(t, err)
+				binary.LittleEndian.PutUint32(raw[72:76], 0x1d00ffff) // the mainnet genesis target
+				h.fx.BTCHeaders[height] = hex.EncodeToString(raw)
 			}
-			return []string{"--vkey", h.fx.key(0), "--anchors", "all", "--rekor-online"}
-		}, exitFailed, "Rekor's tree of size 10 is not consistent with the stored tree of size 7", nil},
-		{"gateway down", func(t *testing.T, h *harness) []string {
-			h.n.view = 99
-			return []string{"--vkey", h.fx.key(0)}
-		}, exitIncomplete, "incomplete latest checkpoint", nil},
+			h.writeHeaders(t)
+			return []string{"--vkey", h.fx.key(0), "--anchors", "all"}
+		}, exitFailed, "does not meet its target", nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -825,7 +1053,9 @@ func TestVerifyLogRejects(t *testing.T) {
 // TestVerifyEntryAndBatchFixture verifies single entries (with and without
 // what they cite) and the revealed batch: its items hash to the committed
 // root, its usage counts the e2e and confirm audits but lists the channel
-// audit, and one changed item byte fails.
+// audit. A commit served for another batch id, a reveal that differs from
+// its commit, an audit after the reveal, an entry or proof served for
+// another index and an evaluation that breaks its own rules fail.
 func TestVerifyEntryAndBatchFixture(t *testing.T) {
 	h := newHarness(t)
 	fx := h.fx
@@ -871,23 +1101,77 @@ func TestVerifyEntryAndBatchFixture(t *testing.T) {
 	assert.Equal(t, exitIncomplete, r.code, r.String())
 	assert.Contains(t, r.stdout, "is not revealed in the tree of size 19 yet")
 
-	// One changed item byte: the reveal no longer matches its commitment.
-	changed := newHarness(t)
-	changed.fx.editEntry(t, fxReveal, func(body map[string]any) {
-		item := body["content"].(map[string]any)["items"].([]any)[0].(map[string]any)
-		keys := slices.Sorted(maps.Keys(item))
-		for _, key := range keys {
-			if s, ok := item[key].(string); ok {
-				item[key] = s + "x"
-				return
-			}
-		}
-		t.Fatal("the item has no string field")
-	})
-	changed.fx.rebuild(t)
-	r = changed.run("verify-batch", k1, "--base-url", testBaseURL, "--state", changed.state, "--vkey", fx.key(0))
-	assert.Equal(t, exitFailed, r.code, r.String())
-	assert.Contains(t, r.stdout, "FAIL       batch root: batch "+k1+": the revealed items hash to ")
+	// Broken variants: each fails (exit 1).
+	revealItem := func(body map[string]any) map[string]any {
+		return body["content"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, h *harness) []string
+		want  string
+	}{
+		// The subject is the server's index: a commit served for another
+		// batch id is refused.
+		{"commit served for another batch", func(t *testing.T, h *harness) []string {
+			h.fx.Subjects[fxFirstCommit], h.fx.Subjects[fxReveal] = "batch:kbf_attacker_chosen", "batch:kbf_attacker_chosen"
+			return []string{"verify-batch", "kbf_attacker_chosen"}
+		}, "FAIL       batch commit: entry 5, served for batch:kbf_attacker_chosen, commits batch " + k1},
+		{"revealed layer", func(t *testing.T, h *harness) []string {
+			h.fx.editEntry(t, fxReveal, func(body map[string]any) { body["content"].(map[string]any)["layer"] = "fc" })
+			h.fx.rebuild(t)
+			return []string{"verify-batch", k1}
+		}, "FAIL       batch root: batch " + k1 + ": the revealed layer fc is not the committed layer kbf"},
+		{"committed item count", func(t *testing.T, h *harness) []string {
+			h.fx.editEntry(t, fxFirstCommit, func(body map[string]any) { body["item_count"] = 2 })
+			h.fx.rebuild(t)
+			return []string{"verify-batch", k1}
+		}, "FAIL       batch root: batch " + k1 + ": 3 items revealed, 2 committed"},
+		// One changed item byte: the reveal no longer matches its commitment.
+		{"changed item", func(t *testing.T, h *harness) []string {
+			h.fx.editEntry(t, fxReveal, func(body map[string]any) {
+				item := revealItem(body)
+				for _, key := range slices.Sorted(maps.Keys(item)) {
+					if s, ok := item[key].(string); ok {
+						item[key] = s + "x"
+						return
+					}
+				}
+				t.Fatal("the item has no string field")
+			})
+			h.fx.rebuild(t)
+			return []string{"verify-batch", k1}
+		}, "FAIL       batch root: batch " + k1 + ": the revealed items hash to "},
+		{"audit after the reveal", func(t *testing.T, h *harness) []string {
+			h.fx.appendEntry(t, fxChannelAudit, "run:100", func(body map[string]any) { body["run_id"] = 100 })
+			h.n.view = h.fx.addCheckpoint(t)
+			return []string{"verify-batch", k1, "--check-usage"}
+		}, "FAIL       batch usage: audit entry 19 cites the batch outside its commit (5) and reveal (17)"},
+		{"another entry served", func(t *testing.T, h *harness) []string {
+			h.n.override["/entries/8"] = h.fx.Entries[fxConfirmAudit]
+			return []string{"verify-entry", "8"}
+		}, "FAIL       entry 8: the server returned entry 9 for entry 8"},
+		{"inclusion proof of another entry", func(t *testing.T, h *harness) []string {
+			h.n.override["/proof/inclusion?index=8&size=19"] = h.fx.inclusionProof(fxConfirmAudit, fxLatest)
+			return []string{"verify-entry", "8"}
+		}, "FAIL       entry 8: the server proved entry 9 in the tree of size 19 instead of entry 8 in size 19"},
+		// verify-entry without --deep still checks an evaluation's own rules.
+		{"end-to-end evaluation outside the lab", func(t *testing.T, h *harness) []string {
+			h.fx.appendEntry(t, 3, "baseline:1", func(body map[string]any) {
+				body["source"], body["environment"] = "e2e_evaluation", "production"
+			})
+			h.n.view = h.fx.addCheckpoint(t)
+			return []string{"verify-entry", "19"}
+		}, `FAIL       entry 19 rules: eval entry 19 is an end-to-end evaluation in the "production" environment, not lab`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			args := append(c.setup(t, h), "--base-url", testBaseURL, "--state", h.state, "--vkey", h.fx.key(0))
+			r := h.run(args...)
+			assert.Equal(t, exitFailed, r.code, r.String())
+			assert.Contains(t, r.stdout, c.want)
+		})
+	}
 }
 
 // TestRekorReceiptFixture checks a stored Rekor receipt of the golden log
@@ -930,7 +1214,10 @@ func TestRekorReceiptFixture(t *testing.T) {
 	badProof.Inclusion.Hashes[0] = strings.Repeat("0", 64)
 	assert.ErrorContains(t, verifyRekorReceipt(badProof, digest, ids, logID), "inclusion proof does not verify")
 
-	assert.Error(t, verifyRekorReceipt(receipt, digest, ids, productionRekorLogID))
+	assert.ErrorContains(t, verifyRekorReceipt(receipt, digest, ids, productionRekorLogID), "the Rekor public key has log id "+logID)
+	otherLog := receipt
+	otherLog.LogID = strings.Repeat("cd", 32)
+	assert.EqualError(t, verifyRekorReceipt(otherLog, digest, ids, logID), "the Rekor entry is in log "+otherLog.LogID+", not "+logID)
 	assert.ErrorContains(t, verifyRekorReceipt(receipt, digest, []string{strings.Repeat("ab", 32)}, logID), "a key the log does not list")
 	otherDigest := sha256.Sum256([]byte("another checkpoint"))
 	assert.Error(t, verifyRekorReceipt(receipt, otherDigest, ids, logID))
@@ -944,6 +1231,16 @@ func TestRekorReceiptFixture(t *testing.T) {
 	require.NoError(t, err)
 	assert.Error(t, verifyRekorCheckpoint(receipt.Inclusion.Checkpoint, &other.PublicKey, receipt.Inclusion.TreeSize, root))
 	assert.Error(t, verifyRekorCheckpoint(receipt.Inclusion.Checkpoint, rekorKey, receipt.Inclusion.TreeSize+1, root))
+	// The same checkpoint signed by another key under Rekor's key hash.
+	text, _, ok := strings.Cut(receipt.Inclusion.Checkpoint, "\n\n")
+	require.True(t, ok)
+	name, _, _ := strings.Cut(text, "\n")
+	name, _, _ = strings.Cut(name, " - ")
+	genuine, err := newRekorVerifier(name, rekorKey)
+	require.NoError(t, err)
+	forged, err := note.Sign(&note.Note{Text: text + "\n"}, ecdsaNoteSigner{name: name, hash: genuine.KeyHash(), key: other})
+	require.NoError(t, err)
+	assert.EqualError(t, verifyRekorCheckpoint(string(forged), rekorKey, receipt.Inclusion.TreeSize, root), "the Rekor checkpoint signature does not verify")
 
 	leaf := tlog.RecordHash(body)
 	proof, err := parseHashes(receipt.Inclusion.Hashes)
@@ -953,6 +1250,22 @@ func TestRekorReceiptFixture(t *testing.T) {
 	noEntry := receipt
 	noEntry.RawResponseB64 = base64.StdEncoding.EncodeToString([]byte(`{}`))
 	assert.False(t, rawResponseMatches(noEntry))
+}
+
+// ecdsaNoteSigner signs a note the way Rekor does, with any key under any
+// key hash.
+type ecdsaNoteSigner struct {
+	name string
+	hash uint32
+	key  *ecdsa.PrivateKey
+}
+
+func (s ecdsaNoteSigner) Name() string    { return s.name }
+func (s ecdsaNoteSigner) KeyHash() uint32 { return s.hash }
+
+func (s ecdsaNoteSigner) Sign(msg []byte) ([]byte, error) {
+	sum := sha256.Sum256(msg)
+	return ecdsa.SignASN1(rand.Reader, s.key, sum[:])
 }
 
 // TestOTSFixture checks the Bitcoin-confirmed calendar proof of the golden
@@ -1156,7 +1469,7 @@ func TestImportClosure(t *testing.T) {
 	out, err := cmd.Output()
 	require.NoError(t, err)
 	var deps []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		if line != "" && !strings.HasSuffix(line, "/cmd/fpverify") {
 			deps = append(deps, line)
 		}

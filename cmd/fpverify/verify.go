@@ -42,9 +42,16 @@ import (
 // maxReportedProblems bounds the problems one scan reports.
 const maxReportedProblems = 20
 
-// otsUnconfirmedAfter is how long an OpenTimestamps proof may stay pending
-// before --require-ots fails it.
+// otsUnconfirmedAfter is how long an OpenTimestamps proof may stay
+// unconfirmed before --require-ots fails it.
 const otsUnconfirmedAfter = 48 * time.Hour
+
+// Bounds of the anchor coverage check: the UTC days one run checks, and the
+// missing days it lists by date.
+const (
+	maxCoverageDays    = 3660
+	maxListedDaysShown = 31
+)
 
 // usageError is a command line that cannot run (exit 2).
 type usageError struct {
@@ -265,7 +272,7 @@ func (v *verifier) listViews(ctx context.Context, from, to int64, typ, subject s
 		switch {
 		case page.NextFrom < 0:
 			from = end
-		case page.NextFrom <= last || page.NextFrom > end:
+		case page.NextFrom <= max(last, from) || page.NextFrom > end:
 			return incompletef("the entries page [%d, %d) continues at %d", from, end, page.NextFrom)
 		default:
 			from = page.NextFrom
@@ -349,6 +356,7 @@ const (
 	anchorKindOTS   = "ots"
 	anchorConfirmed = "confirmed"
 	anchorPending   = "pending"
+	anchorFailed    = "failed"
 )
 
 // anchorOptions are the anchor flags of verify-log.
@@ -411,9 +419,15 @@ func (v *verifier) checkAnchors(ctx context.Context, opts anchorOptions) []ancho
 	}
 	v.rep.ok("rekor log", "the genesis keys entry names the pinned Rekor log %s", logID)
 
-	fromSize := int64(0)
+	// --anchors new checks the anchors of checkpoints after the last
+	// anchored one, and the UTC days after the last one earlier runs found
+	// anchored: those before were checked then.
+	fromSize, checkedThrough := int64(0), int64(-1)
 	if opts.mode == "new" {
 		fromSize = v.state.LastAnchoredSize + 1
+		if v.state.LastAnchoredSize > 0 {
+			checkedThrough = v.state.LastAnchoredDay
+		}
 	}
 	anchors, err := v.listAnchors(ctx, fromSize)
 	if err != nil {
@@ -429,7 +443,11 @@ func (v *verifier) checkAnchors(ctx context.Context, opts anchorOptions) []ancho
 		}
 		bySize[a.CheckpointSize] = append(bySize[a.CheckpointSize], a)
 	}
-	covered := map[int64]bool{} // UTC day → a verified anchor
+	// A UTC day is covered by a verified anchor made on it, by the time an
+	// external party vouches for: Rekor's signed integration time or the
+	// time of the Bitcoin block. The checkpoints' own times are only what
+	// the server reports.
+	covered := map[int64]bool{}
 	for _, size := range sizes {
 		if size > v.cp.Size {
 			v.rep.info("anchors", "the anchors of checkpoint %d are newer than the verified tree", size)
@@ -440,30 +458,30 @@ func (v *verifier) checkAnchors(ctx context.Context, opts anchorOptions) []ancho
 			continue
 		}
 		digest := sha256.Sum256([]byte(c.Note))
-		verified := false
 		for _, a := range bySize[size] {
 			check := fmt.Sprintf("anchor %d (%s, checkpoint %d)", a.ID, a.Kind, size)
 			if a.Digest != hex.EncodeToString(digest[:]) {
 				v.rep.fail(check, "the anchored digest %s is not SHA-256 of the signed checkpoint %s", a.Digest, hex.EncodeToString(digest[:]))
 				continue
 			}
-			var ok bool
+			var anchoredAt int64
 			switch a.Kind {
 			case anchorKindRekor:
-				ok = v.checkRekorAnchor(ctx, check, a, digest, size, opts)
+				anchoredAt = v.checkRekorAnchor(ctx, check, a, digest, size, opts)
 			case anchorKindOTS:
-				ok = v.checkOTSAnchor(ctx, check, a, digest, headers, opts)
+				anchoredAt = v.checkOTSAnchor(ctx, check, a, digest, headers, opts)
 			default:
 				v.rep.warn(check, "unknown anchor kind")
 			}
-			verified = verified || ok
-		}
-		if verified {
-			covered[c.CreatedAt/86400] = true
-			v.state.LastAnchoredSize = max(v.state.LastAnchoredSize, size)
+			if anchoredAt > 0 {
+				day := anchoredAt / 86400
+				covered[day] = true
+				v.state.LastAnchoredSize = max(v.state.LastAnchoredSize, size)
+				v.state.LastAnchoredDay = max(v.state.LastAnchoredDay, day)
+			}
 		}
 	}
-	v.checkCoverage(ctx, opts, fromSize, covered)
+	v.checkCoverage(ctx, opts, fromSize, checkedThrough, covered)
 	return anchors
 }
 
@@ -494,71 +512,83 @@ func (v *verifier) anchoredCheckpoint(ctx context.Context, size int64) (checkpoi
 	return c, true
 }
 
-func (v *verifier) checkRekorAnchor(ctx context.Context, check string, a anchorView, digest [32]byte, size int64, opts anchorOptions) bool {
+// checkRekorAnchor verifies a Rekor anchor of the checkpoint of size and
+// returns Rekor's signed integration time, or 0 when it does not verify.
+// The online check asks the Rekor instance the genesis keys entry names:
+// the anchor's listed target is only what the server reports.
+func (v *verifier) checkRekorAnchor(ctx context.Context, check string, a anchorView, digest [32]byte, size int64, opts anchorOptions) int64 {
 	if a.Status != anchorConfirmed {
 		v.rep.pending(check, "Rekor anchor %s at %s", a.Status, a.Target)
-		return false
+		return 0
 	}
 	var receipt rekorReceipt
 	if err := decodeJSON(a.Receipt, &receipt); err != nil {
 		v.rep.fail(check, "the Rekor receipt does not decode: %s", err.Error())
-		return false
+		return 0
 	}
 	if err := verifyRekorReceipt(receipt, digest, keysAt(v.state.AnchorKeys, size), opts.rekorLogID); err != nil {
 		v.rep.fail(check, "%s", err.Error())
-		return false
+		return 0
 	}
 	if !rawResponseMatches(receipt) {
 		v.rep.fail(check, "the stored raw Rekor reply does not hold the receipt's entry")
-		return false
+		return 0
 	}
 	v.rep.ok(check, "Rekor entry %s (log index %d) integrated at %s", receipt.UUID, receipt.LogIndex, utc(receipt.IntegratedTime))
 	if opts.rekorOnline {
-		detail, err := checkRekorOnline(ctx, v.f, a.Target, receipt, digest, keysAt(v.state.AnchorKeys, size), opts.rekorLogID)
+		detail, err := checkRekorOnline(ctx, v.f, v.state.Rekor.URL, receipt, digest, keysAt(v.state.AnchorKeys, size), opts.rekorLogID)
 		if err != nil {
 			v.rep.record(check+" online", err)
-			return false
+			return 0
 		}
 		v.rep.ok(check+" online", "%s", detail)
 	}
-	return true
+	return receipt.IntegratedTime
 }
 
-func (v *verifier) checkOTSAnchor(ctx context.Context, check string, a anchorView, digest [32]byte, headers btcHeaders, opts anchorOptions) bool {
-	if a.Status != anchorConfirmed && a.Status != anchorPending {
+// checkOTSAnchor verifies an OpenTimestamps anchor and returns the time of
+// the Bitcoin block it is confirmed in, or 0 when it is not. A proof listed
+// as failed (given up unconfirmed) is checked like a pending one: it may
+// still hold an attestation, and --require-ots fails it when it does not.
+func (v *verifier) checkOTSAnchor(ctx context.Context, check string, a anchorView, digest [32]byte, headers btcHeaders, opts anchorOptions) int64 {
+	if a.Status != anchorConfirmed && a.Status != anchorPending && a.Status != anchorFailed {
 		v.rep.warn(check, "OpenTimestamps anchor %s at %s", a.Status, a.Target)
-		return false
+		return 0
 	}
 	var receipt otsReceipt
 	if err := decodeJSON(a.Receipt, &receipt); err != nil {
 		v.rep.fail(check, "the OpenTimestamps receipt does not decode: %s", err.Error())
-		return false
+		return 0
 	}
 	timestamp, err := decodeBase64(receipt.TimestampB64)
 	if err != nil {
 		v.rep.fail(check, "the OpenTimestamps timestamp is not base64")
-		return false
+		return 0
 	}
 	result, err := verifyOTSTimestamp(ctx, timestamp, digest[:], headers)
 	if err != nil {
 		v.rep.record(check, err)
-		return false
+		return 0
 	}
 	if result.Block != nil {
 		v.rep.ok(check, "in Bitcoin block %d (%s) of %s, headers from %s", result.Block.Height, result.Block.Hash, utc(result.Block.Time), strings.Join(result.Block.Sources, ", "))
-		return true
+		return result.Block.Time
 	}
 	if a.Status == anchorConfirmed {
 		v.rep.fail(check, "listed as confirmed, but the proof holds no Bitcoin attestation")
-		return false
+		return 0
 	}
 	age := v.deps.now().Sub(time.Unix(receipt.SubmittedAt, 0))
 	if opts.requireOTS && age > otsUnconfirmedAfter {
-		v.rep.fail(check, "still pending %s after its submission to %s", age.Truncate(time.Minute), receipt.Calendar)
-		return false
+		v.rep.fail(check, "still unconfirmed %s after its submission to %s (listed as %s)", age.Truncate(time.Minute), receipt.Calendar, a.Status)
+		return 0
+	}
+	if a.Status == anchorFailed {
+		v.rep.warn(check, "given up unconfirmed by the log; the proof is pending at %s", strings.Join(result.Pending, ", "))
+		return 0
 	}
 	v.rep.pending(check, "pending at %s", strings.Join(result.Pending, ", "))
-	return false
+	return 0
 }
 
 // btcHeaders returns the header source of the run.
@@ -586,10 +616,12 @@ func (h failingHeaders) header(context.Context, uint64) ([]byte, string, []strin
 	return nil, "", nil, h.err
 }
 
-// checkCoverage lists the UTC days between the first checkpoint of the
-// range and the latest checkpoint's day (which may still be waiting for
-// its anchor) without a verified anchor.
-func (v *verifier) checkCoverage(ctx context.Context, opts anchorOptions, fromSize int64, covered map[int64]bool) {
+// checkCoverage lists the UTC days without a verified anchor from the day
+// of the first checkpoint of the range, or the day after checkedThrough
+// when that is later, to the day before the latest checkpoint's (which may
+// still be waiting for its anchor). The checkpoint days are what the
+// server reports; covered holds the days external parties vouch for.
+func (v *verifier) checkCoverage(ctx context.Context, opts anchorOptions, fromSize, checkedThrough int64, covered map[int64]bool) {
 	var first []checkpointView
 	if err := v.f.api(ctx, "/checkpoints", queryOf("after_size", itoa(max(fromSize-1, 0)), "limit", "1"), &first); err != nil {
 		v.rep.record("anchor coverage", err)
@@ -599,21 +631,36 @@ func (v *verifier) checkCoverage(ctx context.Context, opts anchorOptions, fromSi
 		v.rep.ok("anchor coverage", "no checkpoint in the range")
 		return
 	}
+	firstDay, endDay := max(first[0].CreatedAt/86400, checkedThrough+1), v.cp.CreatedAt/86400
+	if endDay <= firstDay {
+		v.rep.ok("anchor coverage", "no UTC day before the latest checkpoint's day %s is left to check", date(endDay))
+		return
+	}
+	if endDay-firstDay > maxCoverageDays {
+		v.rep.record("anchor coverage", incompletef("the checkpoints from %s to %s span more than %d UTC days", date(firstDay), date(endDay), maxCoverageDays))
+		return
+	}
 	var missing []string
-	for day := first[0].CreatedAt / 86400; day < v.cp.CreatedAt/86400; day++ {
+	for day := firstDay; day < endDay; day++ {
 		if !covered[day] {
-			missing = append(missing, time.Unix(day*86400, 0).UTC().Format(time.DateOnly))
+			missing = append(missing, date(day))
 		}
+	}
+	if len(missing) > maxListedDaysShown {
+		missing = append(missing[:maxListedDaysShown], fmt.Sprintf("and %d more days", len(missing)-maxListedDaysShown))
 	}
 	switch {
 	case len(missing) == 0:
-		v.rep.ok("anchor coverage", "every UTC day from %s has a verified anchor", utc(first[0].CreatedAt))
+		v.rep.ok("anchor coverage", "every UTC day from %s through %s has a verified anchor", date(firstDay), date(endDay-1))
 	case opts.requireAnchors:
 		v.rep.fail("anchor coverage", "no verified anchor on %s", strings.Join(missing, ", "))
 	default:
 		v.rep.warn("anchor coverage", "no verified anchor on %s", strings.Join(missing, ", "))
 	}
 }
+
+// date is the UTC date of a day number (days since the Unix epoch).
+func date(day int64) string { return time.Unix(day*86400, 0).UTC().Format(time.DateOnly) }
 
 func utc(unix int64) string { return time.Unix(unix, 0).UTC().Format(time.RFC3339) }
 
@@ -623,6 +670,7 @@ func utc(unix int64) string { return time.Unix(unix, 0).UTC().Format(time.RFC333
 
 // fullScan is the state of the semantic rules over the whole log.
 type fullScan struct {
+	origin   string
 	entries  []*logEntry
 	commits  map[string]*batchCommitBody
 	revealed map[string]int64
@@ -646,7 +694,7 @@ func (s *fullScan) problem(err error) {
 // checkFull is step 5 of verify-log: every entry of the tree, its bytes,
 // the root rebuilt from them and the semantic rules.
 func (v *verifier) checkFull(ctx context.Context, walkFrom int64, anchors []anchorView, anchorsListed bool) {
-	s := &fullScan{commits: map[string]*batchCommitBody{}, revealed: map[string]int64{}, uses: map[string][]int64{}}
+	s := &fullScan{origin: v.origin, commits: map[string]*batchCommitBody{}, revealed: map[string]int64{}, uses: map[string][]int64{}}
 	var tree memoryTree
 	var lastTime int64
 	err := v.listViews(ctx, 0, v.cp.Size, "", "", func(view entryView) error {
@@ -709,14 +757,10 @@ func (v *verifier) checkFull(ctx context.Context, walkFrom int64, anchors []anch
 func (s *fullScan) check(e *logEntry) {
 	switch e.Type {
 	case typeKeys:
-		if e.Index == 0 {
-			return
-		}
-		var k keysBody
-		s.problem(e.body(&k))
-		if k.Change == "genesis" {
-			s.problem(fmt.Errorf("keys entry %d is a second genesis", e.Index))
-		}
+		// The key walk checked the keys entries it was served; this checks
+		// every one, also those an earlier run's keys listing left out.
+		_, err := checkKeysEntry(e, s.origin)
+		s.problem(err)
 	case typeMethod:
 		s.problem(checkMethodEntry(e))
 	case typeBatchCommit:
@@ -873,7 +917,7 @@ func (v *verifier) verifyEntry(ctx context.Context, index int64, deep bool) {
 		} else {
 			var body evalBody
 			if ruleErr = e.body(&body); ruleErr == nil {
-				ruleErr = checkEvalInterval(e.Index, &body)
+				ruleErr = checkEvalOwn(e.Index, &body)
 			}
 		}
 	case typeAudit:

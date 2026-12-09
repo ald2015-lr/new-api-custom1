@@ -129,6 +129,18 @@ func (v *verifier) verifyBatch(ctx context.Context, batchID string, opts batchOp
 		v.rep.record("batch commit", err)
 		return
 	}
+	// The subject is the server's index, not part of the entry: the commit
+	// it finds must commit the batch asked for. checkBatchPair binds the
+	// reveal and its content to this commit.
+	var committed batchCommitBody
+	if err := commit.body(&committed); err != nil {
+		v.rep.fail("batch commit", "%s", err.Error())
+		return
+	}
+	if committed.BatchID != batchID {
+		v.rep.fail("batch commit", "entry %d, served for %s, commits batch %s", commit.Index, subject, committed.BatchID)
+		return
+	}
 	v.rep.ok("batch commit", "batch %s committed in entry %d", batchID, commit.Index)
 	reveal, err := v.uniqueEntry(ctx, typeBatchReveal, subject)
 	if err != nil {

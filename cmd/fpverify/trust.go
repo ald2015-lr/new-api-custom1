@@ -74,9 +74,13 @@ type trustState struct {
 	// every keys entry with a smaller index has been applied.
 	KeysThrough int64 `json:"keys_through"`
 	// Rekor is the Rekor instance the genesis keys entry names.
-	Rekor            *rekorTarget     `json:"rekor,omitempty"`
-	Checkpoint       *savedCheckpoint `json:"checkpoint,omitempty"`
-	LastAnchoredSize int64            `json:"last_anchored_size"`
+	Rekor      *rekorTarget     `json:"rekor,omitempty"`
+	Checkpoint *savedCheckpoint `json:"checkpoint,omitempty"`
+	// LastAnchoredSize is the largest checkpoint with a verified anchor,
+	// LastAnchoredDay the latest UTC day (days since the Unix epoch) a
+	// verified anchor was made on: --anchors new starts after both.
+	LastAnchoredSize int64 `json:"last_anchored_size"`
+	LastAnchoredDay  int64 `json:"last_anchored_day"`
 }
 
 // openKeys returns the keys of ranges still listed.
@@ -222,15 +226,21 @@ func saveTrustState(path string, s *trustState) error {
 
 // walkKeys applies the keys entries in [state.KeysThrough, cp.Size) to the
 // state (step 2 of verify-log). Each entry r must be vouched for by a
-// checkpoint C of a tree larger than r that a key trusted before r signed:
-// the latest checkpoint when it is, otherwise the first stored checkpoint
-// after r that is. r is proved included in C, C consistent with the latest
-// checkpoint and with the saved one, and then r's keys replace the trusted
+// checkpoint C of a tree larger than r that a key trusted before r, or a
+// key pinned on this run, signed: the latest checkpoint when it is,
+// otherwise the first stored checkpoint after r that is. A pin is the
+// user's out-of-band trust in the current tree, so it also vouches for a
+// rotation no old key signed for (a compromised key). r is proved included
+// in C and C consistent with the latest checkpoint (checkSaved then ties
+// that one to the saved checkpoint), and r's keys replace the trusted
 // ones. The latest checkpoint must then be signed by the keys trusted at
 // its size.
 func (v *verifier) walkKeys(ctx context.Context) error {
 	st, cp := v.state, v.cp
 	var applied int
+	// changed is whether a keys entry after genesis changed the trusted
+	// log keys: only then can a bad latest signature be a key change.
+	changed := false
 	if st.KeysThrough < cp.Size {
 		var keysEntries []*logEntry
 		err := v.listEntries(ctx, st.KeysThrough, cp.Size, typeKeys, "", func(e *logEntry) error {
@@ -245,12 +255,16 @@ func (v *verifier) walkKeys(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			voucher, err := v.voucher(ctx, r.Index, openKeys(st.LogKeys))
+			trusted := openKeys(st.LogKeys)
+			voucher, err := v.voucher(ctx, r.Index, slices.Concat(trusted, v.pinned))
 			if err != nil {
 				return err
 			}
 			if err := v.proveIncludedIn(ctx, r, voucher); err != nil {
 				return err
+			}
+			if r.Index > 0 && !sameKeySet(trusted, body.LogVerifierKeys) {
+				changed = true
 			}
 			st.LogKeys = applyKeys(st.LogKeys, r.Index, body.LogVerifierKeys)
 			anchorIDs := make([]string, len(body.AnchorKeys))
@@ -267,7 +281,7 @@ func (v *verifier) walkKeys(ctx context.Context) error {
 	}
 	signers, err := checkpointSigners(cp, keysAt(st.LogKeys, cp.Size))
 	if err != nil {
-		if applied > 0 {
+		if changed {
 			return fmt.Errorf("%w (%s)", errKeyChangeUnverified, err.Error())
 		}
 		return err
@@ -277,12 +291,18 @@ func (v *verifier) walkKeys(ctx context.Context) error {
 	return nil
 }
 
+// sameKeySet reports whether a and b hold the same keys.
+func sameKeySet(a, b []string) bool {
+	return !slices.ContainsFunc(a, func(k string) bool { return !slices.Contains(b, k) }) &&
+		!slices.ContainsFunc(b, func(k string) bool { return !slices.Contains(a, k) })
+}
+
 // voucher finds the checkpoint that vouches for the keys entry at index: a
 // checkpoint of a tree larger than index signed by one of trusted, proved
-// consistent with the latest checkpoint and the saved one.
+// consistent with the latest checkpoint.
 func (v *verifier) voucher(ctx context.Context, index int64, trusted []string) (checkpoint, error) {
 	if _, err := checkpointSigners(v.cp, trusted); err == nil {
-		return v.cp, v.consistentWithSaved(ctx, v.cp)
+		return v.cp, nil
 	}
 	after := index
 	for after < v.cp.Size {
@@ -311,22 +331,8 @@ func (v *verifier) voucher(ctx context.Context, index int64, trusted []string) (
 			if err := v.consistent(ctx, c.Size, c.Root, v.cp.Size, v.cp.Root); err != nil {
 				return checkpoint{}, err
 			}
-			return c, v.consistentWithSaved(ctx, c)
+			return c, nil
 		}
 	}
 	return checkpoint{}, errKeyChangeUnverified
-}
-
-// consistentWithSaved proves c consistent with the saved checkpoint, when
-// there is one no larger than c.
-func (v *verifier) consistentWithSaved(ctx context.Context, c checkpoint) error {
-	saved := v.state.Checkpoint
-	if saved == nil || saved.Size > c.Size {
-		return nil
-	}
-	root, err := parseHash(saved.Root)
-	if err != nil {
-		return fmt.Errorf("the saved checkpoint root is malformed: %w", err)
-	}
-	return v.consistent(ctx, saved.Size, root, c.Size, c.Root)
 }
