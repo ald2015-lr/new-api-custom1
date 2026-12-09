@@ -185,6 +185,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时（`relay/relay_task.go` 的 `ResolveOriginTask` 给 remix 锁定原任务的渠道时只换 KEY 和地址），`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
 | `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`、`NovelAINoAnlasMessage` / `novelai_no_anlas_message` 及其校验，`NovelAIHDDisabled` 的说明）、`model/channel.go`（保存渠道时校验提示长度）、`i18n/keys.go` 和 `i18n/locales/{en,zh-CN,zh-TW}.yaml`（Anlas 用完的两条内置提示）、`common/log_text.zh-CN.json`（免费规格重发、直接按免费规格发送、Anlas 用完无法生成、账号读取失败的日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文），测试 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`i18n/i18n_test.go`、`router/relay_router_test.go`；`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除免费规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,constants.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 用完时改用不花 Anlas 的出图」、「Anlas 用完时返回给用户的错误」和按需 HD（见第二十三节；其余在定制版自己的 `relay/channel/novelai/{free,adaptor,account,billing,generation,enhance,slots}.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉、i18n 键或使用日志内容渲染时保留这一项 |
 | 新文件 `setting/billing_setting/novelai_pricing.go`（`novelai_pricing` 选项、默认价、校验、最低分组倍率、账单项目和日志说明）、`relay/common/provider_bill.go`（`RelayInfo.ProviderBill`：每次尝试的预扣和实际账单）、`service/provider_bill.go`（预扣 `ReserveNovelAIBill`、选渠道前的估算、结算替换模型价、`other.admin_info.provider_bill`），以及 `relay/common/relay_info.go`、`relay/request_billing.go`、`relay/compatible_handler.go`、`service/image_billing.go`、`service/text_quota.go`（按账单结算、分组倍率下限）、`controller/option.go`、`model/option.go`（选项读写和校验）、`controller/pricing.go`（模型广场按价格表显示 `nai-*`，返回 `novelai_pricing`）；`relay/helper/valid_request.go`（原生请求里参与计价的 `parameters` 字段类型校验）、`common/log_text.zh-CN.json`（账单超出预扣、预估无效、价格表加载失败三行日志）；测试 `service/text_quota_test.go`、`setting/billing_setting/tiered_billing_test.go`、`relay/convert_request_error_test.go`、`relay/helper/openai_image_request_test.go`、`controller/model_list_test.go`、`model/option_task_plugin_test.go`、`relay/channel/novelai/adaptor_test.go`、`router/relay_router_test.go`、`i18n/i18n_test.go`；前端新文件 `web/src/features/system-settings/billing/{novelai-pricing-section.tsx,novelai-pricing.ts}`，以及 `billing/{index.tsx,section-meta.ts,section-registry.tsx}`、`system-settings/types.ts`、`web/src/features/pricing/{index.tsx,types.ts,lib/price.ts,hooks/use-pricing-data.ts,components/model-details.tsx}`，`web/src/features/pricing/lib/model-helpers.ts`（`nai-*` 的分组价格按最低分组倍率抬高），`web/src/i18n/static-keys.ts` 和 7 个语言包（价格表、校验提示、使用日志项目），测试 `system-settings/__tests__/group-billing.test.tsx`、`pricing/__tests__/model-details-page.test.tsx` | NovelAI 价格表：NovelAI 渠道和 `nai-diffusion-*` 按实际操作计费，替换模型价（见第二十三节；分类和账号读取在定制版自己的 `relay/channel/novelai/{billing,account}.go` 里）。上游改 `PrepareImageBillingForRequest` / `PrepareChatImageBilling` / `PostTextConsumeQuota`、`RelayInfo`、选项加载或模型广场接口时保留这些钩子 |
+| `relaykit/dto/channel_settings.go`（`MiniMaxVoiceMapping` / `minimax_voice_mapping` 和 `ValidateMiniMaxVoiceMapping`）、`model/channel.go`（保存渠道时校验）、`relay/channel/minimax/tts.go`（内置映射表 `defaultMiniMaxVoiceMapping`、`miniMaxVoiceID`）、`relay/channel/minimax/adaptor.go`（`ConvertAudioRequest` 用它填 `voice_setting.voice_id`），测试 `relay/channel/minimax/adaptor_test.go`（`TestConvertAudioRequestForSpeech`）、`relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`；前端 `web/src/components/json-editor.tsx`（可选的 `templateLabel`，按钮文字可改）、`web/src/features/channels/{types.ts,constants.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`，测试 `components/__tests__/channel-configuration.test.tsx`，7 个语言包 | MiniMax 语音合成的 OpenAI 音色映射（见第二十四节）。上游改 MiniMax 的 `ConvertAudioRequest` 时，音色要在合并 `metadata` 之前换好，让 `metadata.voice_setting.voice_id` 仍然优先；前端的 `MINIMAX_BUILTIN_VOICE_MAPPING`（`web/src/features/channels/constants.ts`）要和 Go 的内置表保持一致 |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -1420,3 +1421,32 @@ NovelAI 渠道（类型 64）的功能说明放在这一节。
 - 开关打开时 NovelAI 的 402 不再原样返回，改为上面的 503 提示；开关关闭时也一样。
 - 原生接口（`/ai/generate-image`、`/ai/generate-image-stream`）的 `parameters` 里参与计价的字段类型必须正确，否则返回 400「parameters.xxx 的值无效」：`steps` 为整数，`strength`、`inpaintImg2ImgStrength`、`img2img.strength` 为数字（`img2img` 为对象），`upscaled_enhance`、`sm`、`sm_dyn` 为布尔值（`null` 等于不写）。以前 `"steps":"50"` 这样的字符串会按默认值计价。
 - 数据库：只新增 `options` 表的一项 `novelai_pricing`（保存过价格表才有）和渠道设置里的 `novelai_no_anlas_message`，没有表结构变化。回滚到旧版本时这两项被忽略，旧版本按模型价格计费（`nai-*` 没配模型价格时会报「价格未配置」，回滚前先配好或在新版本里关掉价格表试运行）、HD 恢复默认做、402 恢复原样返回。
+
+## 二十四、MiniMax 语音合成：OpenAI 音色映射
+
+**是什么：** OpenAI 格式的语音合成（`/v1/audio/speech`）请求里的 `voice` 是 OpenAI 的音色名（`alloy`、`nova` 等），MiniMax 不认识。以前原样填进 `voice_setting.voice_id`，上游报错；不带 `voice` 的请求也报错。现在 MiniMax 渠道（类型 35）先把音色名换成 MiniMax 的音色 ID 再发送。
+
+**怎么换：** `voice` 去掉首尾空白、转成小写后查表（没写 `voice` 时查 `default`）：先查渠道的「OpenAI 音色映射」（键名同样不区分大小写），再查下面的内置表。查到就发表里的音色 ID（去掉首尾空白）；两张表都没有就按请求里写的发送，不转小写（MiniMax 的音色 ID 区分大小写，例如 `English_Graceful_Lady`），所以直接写 MiniMax 音色 ID 的客户端不受影响。请求 `metadata` 里的 `voice_setting.voice_id` 仍然优先。格式、`output_format`、采样率等其他字段不变；计费与音色无关，也不变。
+
+**位置：** 渠道 → 编辑 MiniMax 渠道 →「请求与响应」→「请求处理」→「OpenAI 音色映射」（渠道设置 `minimax_voice_mapping`，JSON 对象：键是客户端发的音色名，值是 MiniMax 音色 ID）。留空只用内置表；这里的条目覆盖或补充内置表，不会让内置条目失效；「填入内置映射」把内置表填进来，方便在它的基础上改。保存时服务端校验：最多 64 条；音色名去掉首尾空白后 1～64 个字，不能有两个只差大小写的名字；音色 ID 去掉首尾空白后 1～256 个字。控制台保存时去掉首尾空白，大小写照原样保存。
+
+**内置表：** 音色 ID 在 MiniMax 国内站（platform.minimaxi.com）和国际站（platform.minimax.io）的系统音色列表里都有，拼写以列表为准。OpenAI 没有公布音色的性别和风格，下表按通常的听感配对。
+
+| OpenAI 音色 | MiniMax 音色 ID | 音色名 |
+|---|---|---|
+| `alloy` | `Chinese (Mandarin)_News_Anchor` | 新闻女声 |
+| `ash` | `Chinese (Mandarin)_Gentle_Youth` | 温润青年 |
+| `ballad` | `Chinese (Mandarin)_Lyrical_Voice` | 抒情男声 |
+| `coral` | `Chinese (Mandarin)_Warm_Bestie` | 温暖闺蜜 |
+| `echo` | `Chinese (Mandarin)_Gentleman` | 温润男声 |
+| `fable` | `Chinese (Mandarin)_Radio_Host` | 电台男主播 |
+| `nova` | `Chinese (Mandarin)_Crisp_Girl` | 清脆少女 |
+| `onyx` | `Chinese (Mandarin)_Reliable_Executive` | 沉稳高管 |
+| `sage` | `Chinese (Mandarin)_Wise_Women` | 阅历姐姐 |
+| `shimmer` | `Chinese (Mandarin)_Gentle_Senior` | 温柔学姐 |
+| `verse` | `Chinese (Mandarin)_Unrestrained_Young_Man` | 不羁青年 |
+| `marin` | `Chinese (Mandarin)_Sweet_Lady` | 甜美女声 |
+| `cedar` | `Chinese (Mandarin)_Male_Announcer` | 播报男声 |
+| 没写 `voice`（`default`） | `Chinese (Mandarin)_News_Anchor` | 新闻女声 |
+
+**升级说明：** 没有数据库结构变化，只在渠道设置里新增 `minimax_voice_mapping`（保存过才有）。回滚到旧版本时它被忽略，OpenAI 音色名又会原样发给 MiniMax。

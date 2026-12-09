@@ -34,6 +34,8 @@ type JsonEditorProps = {
   valueLabel?: string
   emptyMessage?: string
   template?: Record<string, unknown>
+  /** The button that fills in the template; "Fill Template" when unset. */
+  templateLabel?: string
   valueType?: 'string' | 'number' | 'any'
 }
 
@@ -70,6 +72,7 @@ export function JsonEditor({
   valueLabel,
   emptyMessage,
   template,
+  templateLabel,
   valueType = 'string',
 }: JsonEditorProps) {
   const { t } = useTranslation()
@@ -216,7 +219,7 @@ export function JsonEditor({
               onClick={handleFillTemplate}
               disabled={disabled}
             >
-              {t('Fill Template')}
+              {templateLabel ?? t('Fill Template')}
             </Button>
           )}
         </div>

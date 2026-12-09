@@ -58,6 +58,36 @@ export const NOVELAI_QUEUE_LIMIT_MAX = 100
 // bound). Characters are Unicode code points.
 export const NOVELAI_NO_ANLAS_MESSAGE_MAX = 500
 
+export const CHANNEL_TYPE_MINIMAX = 35
+
+// The MiniMax voice each of OpenAI's speech voices is sent as when a MiniMax
+// channel's own mapping (settings.minimax_voice_mapping) does not name it;
+// "default" is the voice of a request that names none. Mirrors
+// defaultMiniMaxVoiceMapping in relay/channel/minimax/tts.go.
+export const MINIMAX_BUILTIN_VOICE_MAPPING: Readonly<Record<string, string>> = {
+  alloy: 'Chinese (Mandarin)_News_Anchor',
+  ash: 'Chinese (Mandarin)_Gentle_Youth',
+  ballad: 'Chinese (Mandarin)_Lyrical_Voice',
+  coral: 'Chinese (Mandarin)_Warm_Bestie',
+  echo: 'Chinese (Mandarin)_Gentleman',
+  fable: 'Chinese (Mandarin)_Radio_Host',
+  nova: 'Chinese (Mandarin)_Crisp_Girl',
+  onyx: 'Chinese (Mandarin)_Reliable_Executive',
+  sage: 'Chinese (Mandarin)_Wise_Women',
+  shimmer: 'Chinese (Mandarin)_Gentle_Senior',
+  verse: 'Chinese (Mandarin)_Unrestrained_Young_Man',
+  marin: 'Chinese (Mandarin)_Sweet_Lady',
+  cedar: 'Chinese (Mandarin)_Male_Announcer',
+  default: 'Chinese (Mandarin)_News_Anchor',
+}
+
+// Bounds of a MiniMax channel's voice mapping (settings.minimax_voice_mapping;
+// the server applies the same): entries, and characters (Unicode code
+// points, once trimmed) of a voice name and of a MiniMax voice ID.
+export const MINIMAX_VOICE_MAPPING_MAX_ENTRIES = 64
+export const MINIMAX_VOICE_MAPPING_NAME_MAX = 64
+export const MINIMAX_VOICE_MAPPING_VOICE_ID_MAX = 256
+
 // What a channel that hides upstream balance errors answers in their place
 // when it sets nothing (settings.upstream_quota_error_message and
 // upstream_quota_error_status_code; the server applies the same defaults and
@@ -573,6 +603,16 @@ export const ERROR_MESSAGES = {
     'Queue limit per key must be a whole number from 0 to 100',
   INVALID_NOVELAI_NO_ANLAS_MESSAGE:
     'The out-of-Anlas error must be at most 500 characters',
+  INVALID_MINIMAX_VOICE_MAPPING:
+    'OpenAI voice mapping must be a JSON object of voice names and MiniMax voice IDs',
+  MINIMAX_VOICE_MAPPING_TOO_MANY:
+    'OpenAI voice mapping can have at most 64 entries',
+  MINIMAX_VOICE_MAPPING_NAME_LENGTH:
+    'Each voice name must be 1 to 64 characters',
+  MINIMAX_VOICE_MAPPING_VOICE_ID_LENGTH:
+    'Each MiniMax voice ID must be 1 to 256 characters',
+  MINIMAX_VOICE_MAPPING_DUPLICATE_NAME:
+    'Each voice name can be listed only once, whatever its letter case',
   INVALID_UPSTREAM_QUOTA_ERROR_MESSAGE:
     'The error returned to users must be at most 500 characters',
   INVALID_UPSTREAM_QUOTA_ERROR_STATUS_CODE:

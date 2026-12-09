@@ -1252,6 +1252,9 @@ func (channel *Channel) ValidateSettings() error {
 	if err := channelOtherSettings.ValidateNovelAINoAnlasMessage(); err != nil {
 		return err
 	}
+	if err := channelOtherSettings.ValidateMiniMaxVoiceMapping(); err != nil {
+		return err
+	}
 	if err := channelOtherSettings.ValidateUpstreamQuotaError(); err != nil {
 		return err
 	}

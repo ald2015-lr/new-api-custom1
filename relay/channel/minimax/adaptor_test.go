@@ -153,8 +153,17 @@ func TestConvertAudioRequestForSpeech(t *testing.T) {
 	speed := 1.25
 	// model is the mapped model; voice and speed carry over unchanged.
 	const prefix = `"model":"speech-02-hd","text":"你好","voice_setting":{"voice_id":"male-qn-qingse","speed":1.25}`
+	// mp3Voice is the body of an mp3 request sent to MiniMax with voiceID.
+	mp3Voice := func(voiceID string) string {
+		return `{"model":"speech-02-hd","text":"你好","voice_setting":{"voice_id":"` + voiceID + `","speed":1.25},"audio_setting":{"format":"mp3"},"output_format":"hex"}`
+	}
 	tests := []struct {
-		name           string
+		name string
+		// voice is the request's voice; nil sends male-qn-qingse, a MiniMax
+		// ID in neither table.
+		voice *string
+		// voiceMapping is the channel's minimax_voice_mapping.
+		voiceMapping   map[string]string
 		responseFormat string
 		metadata       string
 		want           string
@@ -202,6 +211,47 @@ func TestConvertAudioRequestForSpeech(t *testing.T) {
 			metadata:       `{"audio_setting":{"format":"mp3"}}`,
 			want:           `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"hex"}`,
 		},
+		{name: "OpenAI voice sent as its built-in MiniMax voice", voice: new("nova"), want: mp3Voice("Chinese (Mandarin)_Crisp_Girl")},
+		{name: "OpenAI voice matched ignoring case and spaces", voice: new("Alloy "), want: mp3Voice("Chinese (Mandarin)_News_Anchor")},
+		{name: "MiniMax ID in no table sent with its case", voice: new("English_Graceful_Lady"), want: mp3Voice("English_Graceful_Lady")},
+		{name: "no voice sent as the built-in default", voice: new(""), want: mp3Voice("Chinese (Mandarin)_News_Anchor")},
+		{
+			name:         "channel entry overrides the built-in one",
+			voice:        new("alloy"),
+			voiceMapping: map[string]string{"alloy": "female-shaonv"},
+			want:         mp3Voice("female-shaonv"),
+		},
+		{
+			name:         "channel adds a name of its own, voice ID trimmed",
+			voice:        new("narrator"),
+			voiceMapping: map[string]string{"narrator": " audiobook_male_1 "},
+			want:         mp3Voice("audiobook_male_1"),
+		},
+		{
+			name:         "channel name matched ignoring case and spaces",
+			voice:        new("SHIMMER"),
+			voiceMapping: map[string]string{" Shimmer ": "female-tianmei"},
+			want:         mp3Voice("female-tianmei"),
+		},
+		{
+			name:         "channel mapping keeps the built-in voices it does not name",
+			voice:        new("onyx"),
+			voiceMapping: map[string]string{"narrator": "audiobook_male_1"},
+			want:         mp3Voice("Chinese (Mandarin)_Reliable_Executive"),
+		},
+		{
+			name:         "channel default is the voice of a request without one",
+			voice:        new(" "),
+			voiceMapping: map[string]string{"Default": "male-qn-jingying"},
+			want:         mp3Voice("male-qn-jingying"),
+		},
+		{
+			name:         "metadata voice_id wins over the mapped voice",
+			voice:        new("alloy"),
+			voiceMapping: map[string]string{"alloy": "female-shaonv"},
+			metadata:     `{"voice_setting":{"voice_id":"male-qn-badao"}}`,
+			want:         mp3Voice("male-qn-badao"),
+		},
 	}
 
 	for _, tt := range tests {
@@ -212,11 +262,18 @@ func TestConvertAudioRequestForSpeech(t *testing.T) {
 			info := &relaycommon.RelayInfo{
 				RelayMode:       relayconstant.RelayModeAudioSpeech,
 				OriginModelName: "tts-1",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelOtherSettings: dto.ChannelOtherSettings{MiniMaxVoiceMapping: tt.voiceMapping},
+				},
+			}
+			voice := "male-qn-qingse"
+			if tt.voice != nil {
+				voice = *tt.voice
 			}
 			request := dto.AudioRequest{
 				Model:          "speech-02-hd",
 				Input:          "你好",
-				Voice:          "male-qn-qingse",
+				Voice:          voice,
 				Speed:          &speed,
 				ResponseFormat: tt.responseFormat,
 				Metadata:       json.RawMessage(tt.metadata),
@@ -280,7 +337,10 @@ func TestDoResponseForSpeech(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
-			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioSpeech}
+			info := &relaycommon.RelayInfo{
+				RelayMode:   relayconstant.RelayModeAudioSpeech,
+				ChannelMeta: &relaycommon.ChannelMeta{},
+			}
 			adaptor := &Adaptor{}
 			_, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
 				Model:          "speech-02-hd",

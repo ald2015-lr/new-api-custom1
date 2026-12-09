@@ -146,6 +146,7 @@ import {
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_STATUS_LABELS,
   CHANNEL_TYPE_GEMINI,
+  CHANNEL_TYPE_MINIMAX,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_NOVELAI,
   CHANNEL_TYPE_OLLAMA,
@@ -158,6 +159,7 @@ import {
   FIELD_PASSTHROUGH_TYPES,
   FIELD_DESCRIPTIONS,
   FIELD_PLACEHOLDERS,
+  MINIMAX_BUILTIN_VOICE_MAPPING,
   MODEL_FETCHABLE_TYPES,
   NOVELAI_QUEUE_LIMIT_DEFAULT,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
@@ -370,6 +372,7 @@ const SENSITIVE_FORM_FIELDS = [
   'novelai_free_fallback',
   'novelai_no_anlas_message',
   'novelai_queue_limit',
+  'minimax_voice_mapping',
   'upstream_quota_error_mask_enabled',
   'upstream_quota_error_message',
   'upstream_quota_error_status_code',
@@ -2400,6 +2403,46 @@ export function ChannelMutateDrawer({
         )}
       />
     </>
+  )
+
+  // A group, so that the editor's buttons and rows are found by the label.
+  const miniMaxVoiceMappingFields = currentType === CHANNEL_TYPE_MINIMAX && (
+    <FormField
+      control={form.control}
+      name='minimax_voice_mapping'
+      render={({ field }) => (
+        <FormItem
+          role='group'
+          aria-label={t('OpenAI voice mapping')}
+          className='space-y-3 px-4 py-3'
+        >
+          <div className='space-y-1'>
+            <FormLabel>{t('OpenAI voice mapping')}</FormLabel>
+            <FormDescription>
+              {t(
+                'Requests that use an OpenAI voice name, such as alloy or nova, are sent to MiniMax with the voice mapped to it. Leave empty to use the built-in table; entries here override it or add to it, and names match whatever their letter case. "default" is used when a request has no voice. Names in neither table are sent to MiniMax unchanged.'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <JsonEditor
+              value={field.value || ''}
+              onChange={field.onChange}
+              disabled={sensitiveLocked || isSubmitting}
+              keyPlaceholder='alloy'
+              valuePlaceholder='Chinese (Mandarin)_News_Anchor'
+              keyLabel={t('OpenAI voice')}
+              valueLabel={t('MiniMax voice ID')}
+              emptyMessage={t('No entries: the built-in table applies.')}
+              template={MINIMAX_BUILTIN_VOICE_MAPPING}
+              templateLabel={t('Fill in built-in mapping')}
+              valueType='string'
+            />
+          </FormControl>
+          <FormMessage />
+        </FormItem>
+      )}
+    />
   )
 
   // The rules sit in a list under the switch row, which keeps the switch
@@ -5444,6 +5487,7 @@ export function ChannelMutateDrawer({
                 {formatFields}
                 {ollamaOpenAIChatFields}
                 {novelAIFields}
+                {miniMaxVoiceMappingFields}
                 {thinkingFields}
                 {passthroughFields}
                 {systemPromptFields}

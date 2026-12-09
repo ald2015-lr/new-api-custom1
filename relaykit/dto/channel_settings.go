@@ -3,6 +3,7 @@ package dto
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -189,6 +190,14 @@ type ChannelOtherSettings struct {
 	// NovelAI channel on NovelAI's host, the generating one aside; nil means
 	// NovelAIQueueLimitDefault, 0 no waiting.
 	NovelAIQueueLimit *int `json:"novelai_queue_limit,omitempty"`
+	// MiniMaxVoiceMapping maps the voice names a client may send in an
+	// OpenAI-format speech request on a MiniMax channel (such as alloy) to
+	// MiniMax voice IDs. Names match ignoring case and surrounding spaces;
+	// the key "default" is the voice of a request that names none. Entries
+	// add to or override the host's built-in table for OpenAI's voices and
+	// never disable it; a name in neither is sent to MiniMax as written.
+	// Stored as the operator typed it.
+	MiniMaxVoiceMapping map[string]string `json:"minimax_voice_mapping,omitempty"`
 	// UpstreamQuotaErrorMaskEnabled replaces the error an upstream answers
 	// when its own account is out of balance or quota with the channel's
 	// message and status before it reaches the user. Off (unset) passes the
@@ -373,6 +382,56 @@ func (s *ChannelOtherSettings) ValidateNovelAIQueueLimit() error {
 	}
 	if limit := *s.NovelAIQueueLimit; limit < 0 || limit > NovelAIQueueLimitMax {
 		return fmt.Errorf("novelai_queue_limit must be between 0 and %d", NovelAIQueueLimitMax)
+	}
+	return nil
+}
+
+const (
+	// MiniMaxVoiceMappingMaxEntries bounds the entries of a MiniMax
+	// channel's voice mapping.
+	MiniMaxVoiceMappingMaxEntries = 64
+	// MiniMaxVoiceMappingNameMaxRunes bounds a voice name once trimmed.
+	MiniMaxVoiceMappingNameMaxRunes = 64
+	// MiniMaxVoiceMappingVoiceIDMaxRunes bounds a MiniMax voice ID once
+	// trimmed (MiniMax's own limit for the IDs of cloned voices).
+	MiniMaxVoiceMappingVoiceIDMaxRunes = 256
+)
+
+// ValidateMiniMaxVoiceMapping rejects a voice mapping of more than
+// MiniMaxVoiceMappingMaxEntries entries, a voice name that is blank or longer
+// than MiniMaxVoiceMappingNameMaxRunes once trimmed, a voice ID that is
+// blank or longer than MiniMaxVoiceMappingVoiceIDMaxRunes once trimmed, and
+// two names that are the same once trimmed and lower-cased.
+func (s *ChannelOtherSettings) ValidateMiniMaxVoiceMapping() error {
+	if s == nil {
+		return nil
+	}
+	if len(s.MiniMaxVoiceMapping) > MiniMaxVoiceMappingMaxEntries {
+		return fmt.Errorf("minimax_voice_mapping must have at most %d entries", MiniMaxVoiceMappingMaxEntries)
+	}
+	// Sorted, so that a mapping with several problems is refused for the
+	// same one every time.
+	seen := make(map[string]string, len(s.MiniMaxVoiceMapping))
+	for _, name := range slices.Sorted(maps.Keys(s.MiniMaxVoiceMapping)) {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return fmt.Errorf("minimax_voice_mapping must not have a blank voice name")
+		}
+		if utf8.RuneCountInString(trimmed) > MiniMaxVoiceMappingNameMaxRunes {
+			return fmt.Errorf("minimax_voice_mapping voice name %q must be at most %d characters", trimmed, MiniMaxVoiceMappingNameMaxRunes)
+		}
+		voiceID := strings.TrimSpace(s.MiniMaxVoiceMapping[name])
+		if voiceID == "" {
+			return fmt.Errorf("minimax_voice_mapping[%q] must not be blank", trimmed)
+		}
+		if utf8.RuneCountInString(voiceID) > MiniMaxVoiceMappingVoiceIDMaxRunes {
+			return fmt.Errorf("minimax_voice_mapping[%q] must be at most %d characters", trimmed, MiniMaxVoiceMappingVoiceIDMaxRunes)
+		}
+		folded := strings.ToLower(trimmed)
+		if other, ok := seen[folded]; ok {
+			return fmt.Errorf("minimax_voice_mapping has both %q and %q, which are the same voice name", other, trimmed)
+		}
+		seen[folded] = trimmed
 	}
 	return nil
 }
