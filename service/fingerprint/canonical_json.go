@@ -19,9 +19,9 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 // Canonical JSON writes JSON text by hand instead of through common.Marshal
-// (FINGERPRINT_SPEC §0 rule 4). Transparency-log entries, Merkle leaves and
-// suite hashes are hashed, so their bytes must be identical for every
-// implementation and every version of the JSON engine: RFC 8785 (JSON
+// (the audit design's canonical-JSON rule). Transparency-log entries, Merkle
+// leaves and suite hashes are hashed, so their bytes must be identical for
+// every implementation and every version of the JSON engine: RFC 8785 (JSON
 // Canonicalization Scheme) fixes member order, number formatting and string
 // escaping, which a general-purpose encoder does not promise. The value is
 // first encoded with common.Marshal; that text is then parsed here keeping
