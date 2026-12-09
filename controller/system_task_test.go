@@ -550,6 +550,51 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.True(t, review.Success, review.MessageKey)
 				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
 
+				// Filler corpora: the list carries no item text; the spot
+				// check is never cached and refuses a malformed id, a body
+				// without approve and an unknown member; only an active
+				// corpus retires; a plan refuses an unknown member and bad
+				// shares.
+				sealed, err := fingerprint.Seal([]byte(`{"l":"en","s":"","u":"Synthetic filler request about a garden plan."}`))
+				require.NoError(t, err)
+				require.NoError(t, model.CreateFpFillerCorpusTx(model.DB, &model.FpFillerCorpus{CorpusId: "filler-0123456789ab",
+					Status: model.FpFillerStatusDraft, ItemCount: 1, Languages: `{"en":1}`}))
+				require.NoError(t, model.InsertFpFillerItemsTx(model.DB, []model.FpFillerItem{{CorpusId: "filler-0123456789ab", Digest: "0123456789abcdef", Content: sealed}}))
+				recorder, fillerListed := serve(ListFingerprintFillers, http.MethodGet, "/api/fingerprints/admin/fillers", ``, nil)
+				require.True(t, fillerListed.Success, fillerListed.MessageKey)
+				assert.NotContains(t, recorder.Body.String(), "Synthetic filler request")
+				assert.Contains(t, recorder.Body.String(), `"corpus_id":"filler-0123456789ab"`)
+				corpusParam := gin.Params{{Key: "corpus_id", Value: "filler-0123456789ab"}}
+				recorder, fillerReview := serve(GetFingerprintFillerReview, http.MethodGet, "/api/fingerprints/admin", ``, corpusParam)
+				require.True(t, fillerReview.Success, fillerReview.MessageKey)
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				assert.Contains(t, recorder.Body.String(), "Synthetic filler request", "root's spot check shows the items")
+				for _, c := range []struct {
+					handler gin.HandlerFunc
+					body    string
+					params  gin.Params
+					key     string
+				}{
+					{GetFingerprintFillerReview, ``, gin.Params{{Key: "corpus_id", Value: "filler-XYZ"}}, "Invalid parameters"},
+					{ReviewFingerprintFiller, `{}`, corpusParam, "Invalid parameters"},
+					{ReviewFingerprintFiller, `{"approve":true,"drop":[]}`, corpusParam, "Invalid request parameters: {{error}}"},
+					{RetireFingerprintFiller, ``, corpusParam, "Filler corpus {{id}} is not active"},
+					{RetireFingerprintFiller, `{"now":true}`, corpusParam, "Invalid request parameters: {{error}}"},
+					{RetireFingerprintFiller, ``, gin.Params{{Key: "corpus_id", Value: "filler-ffffffffffff"}}, "Filler corpus {{id}} was not found"},
+					{PlanFingerprintFillerPool, `{"items":1000,"languages":{"en":1},"unknown":1}`, gin.Params{{Key: "id", Value: "1"}}, "Invalid request parameters: {{error}}"},
+					{PlanFingerprintFillerPool, `{"items":1000,"languages":{"en":1},"plan_hash":"x"}`, gin.Params{{Key: "id", Value: "1"}}, "Invalid parameters"},
+					{StartFingerprintFillerPool, `{"items":1000,"languages":{"en":1},"plan_hash":"short"}`, gin.Params{{Key: "id", Value: "1"}}, "Invalid parameters"},
+				} {
+					_, r := serve(c.handler, http.MethodPost, "/api/fingerprints/admin", c.body, c.params)
+					assert.Equal(t, [2]any{false, c.key}, [2]any{r.Success, r.MessageKey}, c.body)
+				}
+				recorder, fillerDecided := serve(ReviewFingerprintFiller, http.MethodPost, "/api/fingerprints/admin", `{"approve":true}`, corpusParam)
+				require.True(t, fillerDecided.Success, fillerDecided.MessageKey)
+				assert.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+				_, fillerRetired := serve(RetireFingerprintFiller, http.MethodPost, "/api/fingerprints/admin", ``, corpusParam)
+				require.True(t, fillerRetired.Success, fillerRetired.MessageKey)
+				assert.Equal(t, model.FpFillerStatusRetired, fillerRetired.Data["status"])
+
 				// The evaluation bundle: a download needs a model and a
 				// method version and has no file headers when refused; an
 				// upload is bounded (the request reader stops past one byte

@@ -653,6 +653,9 @@ func (r *registrationRun) fillerGroup(group []fillerChunk, digestKey []byte) ([]
 				f.Dropped[reason]++
 				continue
 			}
+			// The digest is of the generated text: a surface change must not
+			// make a duplicate look new.
+			digest := fillerDigest(digestKey, message)
 			message = probe.FillerSurface(message, spec.Lang, rng)
 			if reason := probe.ValidateFillerItem(message, spec.Lang); reason != "" {
 				f.Dropped[reason]++
@@ -662,7 +665,7 @@ func (r *registrationRun) fillerGroup(group []fillerChunk, digestKey []byte) ([]
 			if lines := probe.FillerSystemLines[spec.Lang]; rng.Float64() < probe.FillerSystemShare && len(lines) > 0 {
 				item.System = lines[rng.IntN(len(lines))]
 			}
-			candidates = append(candidates, candidate{item: item, digest: fillerDigest(digestKey, message)})
+			candidates = append(candidates, candidate{item: item, digest: digest})
 			kept++
 		}
 		if outs[i].resp.Status != 0 || outs[i].err != nil {

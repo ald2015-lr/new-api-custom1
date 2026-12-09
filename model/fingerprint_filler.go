@@ -131,12 +131,12 @@ func GetFpFillerCorpus(corpusID string) (*FpFillerCorpus, error) {
 	return &c, nil
 }
 
-// ListActiveFpFillerCorporaTx returns the active corpora with items left,
-// by id, read without a lock: a run start locks the ones it takes from
+// ListActiveFpFillerCorporaTx returns the active corpora by id, used up or
+// not, read without a lock: a run start locks the ones it takes from
 // (LockFpFillerCorpusTx) and takes their items with a conditional update.
 func ListActiveFpFillerCorporaTx(tx *gorm.DB) ([]FpFillerCorpus, error) {
 	rows := []FpFillerCorpus{}
-	err := tx.Where("status = ? AND next_index < item_count", FpFillerStatusActive).Order("id").Find(&rows).Error
+	err := tx.Where("status = ?", FpFillerStatusActive).Order("id").Find(&rows).Error
 	return rows, err
 }
 
