@@ -14336,9 +14336,12 @@ func TestAuditDayPlanning(t *testing.T) {
 		require.NoError(t, err)
 		s := operation_setting.GetFingerprintSetting()
 
-		// The grid recomputed from its definition for target 7 and N = 3: K
-		// is HKDF-SHA256 of the data key with info fp-audit-interval-v1, H
-		// the first 8 bytes of HMAC-SHA256 under K.
+		// The grid recomputed from its definition over four windows: K is
+		// HKDF-SHA256 of the data key with info fp-audit-interval-v1, H the
+		// first 8 bytes of HMAC-SHA256 under K. Under this key target 7 at
+		// N = 3 has phase 0, so the vectors of target 8 at N = 3 and target
+		// 7 at N = 7 (phases 1 and 5) are the ones that tell a keyed phase
+		// from none.
 		key, err := hkdf.Key(sha256.New, bytes.Repeat([]byte{1}, 32), nil, "fp-audit-interval-v1", 32)
 		require.NoError(t, err)
 		subkey, err := DataSubkey(auditIntervalKeyLabel)
@@ -14349,12 +14352,20 @@ func TestAuditDayPlanning(t *testing.T) {
 			mac.Write([]byte(x))
 			return binary.BigEndian.Uint64(mac.Sum(nil)[:8])
 		}
-		phase := int64(h("phase|7|3") % 3)
-		for d := range 12 - phase {
-			index := (d + phase) / 3
-			want := AuditWindow{Days: 3, Index: index, Start: (index*3 - phase) * 86400, Day: int((d + phase) % 3),
-				Keyed: int(h(fmt.Sprintf("day|7|3|%d", index)) % 3)}
-			assert.Equal(t, want, auditWindowOf(key, 7, 3, d*86400, windowLabelAudit), "day %d", d)
+		for _, v := range []struct {
+			target int64
+			n      int
+			phase  int64
+		}{{7, 3, 0}, {8, 3, 1}, {7, 7, 5}} {
+			days := int64(v.n)
+			phase := int64(h(fmt.Sprintf("phase|%d|%d", v.target, v.n)) % uint64(v.n))
+			require.Equal(t, v.phase, phase, "%+v", v)
+			for d := range 4*days - phase {
+				index := (d + phase) / days
+				want := AuditWindow{Days: v.n, Index: index, Start: (index*days - phase) * 86400, Day: int((d + phase) % days),
+					Keyed: int(h(fmt.Sprintf("day|%d|%d|%d", v.target, v.n, index)) % uint64(v.n))}
+				assert.Equal(t, want, auditWindowOf(key, v.target, v.n, d*86400, windowLabelAudit), "%+v day %d", v, d)
+			}
 		}
 		assert.NotEqual(t, auditWindowOf(key, 7, 3, 0, windowLabelAudit), auditWindowOf(key, 8, 3, 0, windowLabelAudit), "each target its own grid")
 
