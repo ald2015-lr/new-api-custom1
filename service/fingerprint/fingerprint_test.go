@@ -17151,8 +17151,6 @@ func TestDriftCheck(t *testing.T) {
 				[4]any{baseline.Status, baseline.StaleAt, baseline.StaleReason, baseline.VerifiedAt})
 			st := modelStatusOf(t, "model-a")
 			assert.Equal(t, [2]string{judge.StateInsufficient, "baseline_stale"}, [2]string{st.State, st.Reason})
-			_, _, err = EnqueueDriftCheck(dt.baseline.Id)
-			require.EqualError(t, err, "Model model-a has no baseline that can be audited")
 
 			// The baseline_stale notice: sent once, by the finalize or, when
 			// that one reached no root user, by the next maintenance run;
@@ -17175,6 +17173,35 @@ func TestDriftCheck(t *testing.T) {
 			dt.log.now.Add(7 * secondsPerDay)
 			maintain()
 			assert.Equal(t, 2, dt.sent(NoticeBaselineStale), "the weekly reminder")
+
+			// Root may still check a stale baseline (ds §5.1). The check is
+			// logged, and even a passed one leaves the baseline stale, with
+			// no notice, until a re-registration whose cost root confirmed
+			// replaces it. A baseline in any other status cannot be checked.
+			dt.ref.site.substitute, dt.ref.l1Changed = false, false
+			recheck, created, err := EnqueueDriftCheck(dt.baseline.Id)
+			require.NoError(t, err)
+			require.True(t, created)
+			total = dt.runToEnd(t, model.FpRunKindDrift, recheck)
+			assert.Equal(t, [2]int{1, 0}, [2]int{total.RunsStarted, total.Errors})
+			checked := dt.run(t, recheck)
+			assert.Equal(t, [3]any{model.FpRunStatusSucceeded, judge.ResultPass, model.FpTriggerManual},
+				[3]any{checked.Status, checked.Result, checked.TriggerKind})
+			bodies, indexes = driftEntries(t, dt.baseline.Id)
+			require.Len(t, bodies, 2)
+			assert.Equal(t, [3]any{recheck, DriftDecisionFresh, checked.LogIndex}, [3]any{bodies[1].RunID, bodies[1].Decision, indexes[1]})
+			still, err := model.GetFpBaseline(dt.baseline.Id)
+			require.NoError(t, err)
+			assert.Equal(t, [4]any{model.FpBaselineStatusStale, baseline.StaleAt, model.FpBaselineStaleReasonDriftReject, int64(0)},
+				[4]any{still.Status, still.StaleAt, still.StaleReason, still.VerifiedAt})
+			assert.Equal(t, 2, dt.sent(NoticeBaselineStale), "no new notice")
+			st = modelStatusOf(t, "model-a")
+			assert.Equal(t, [2]string{judge.StateInsufficient, "baseline_stale"}, [2]string{st.State, st.Reason})
+			require.NoError(t, model.UpdateFpBaseline(dt.baseline.Id, map[string]any{"status": model.FpBaselineStatusSuperseded}))
+			_, _, err = EnqueueDriftCheck(dt.baseline.Id)
+			var refusal *common.Message
+			require.ErrorAs(t, err, &refusal)
+			assert.Equal(t, &common.Message{Key: "Only an active or stale baseline can be checked for drift"}, refusal)
 		})
 	}
 

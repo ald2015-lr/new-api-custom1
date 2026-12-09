@@ -5013,6 +5013,7 @@
     "Only {{count}} usable FC questions were produced; at least {{min}} are needed": "使用できる FC 問題は {{count}} 件しか生成されませんでした。少なくとも {{min}} 件必要です",
     "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed": "使用できる LINEUP セッションは {{count}} 件しか生成されませんでした。少なくとも {{min}} 件必要です",
     "Only allow specific email domains": "特定のEメール ドメインのみを許可する",
+    "Only an active or stale baseline can be checked for drift": "ドリフトチェックができるのは有効または期限切れのベースラインだけです",
     "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.": "管理者のみ利用可能です。有効にすると、スケジュールされたモデルチェックでアップストリームモデルの変更やチェック失敗が検出された際に、選択した方法で概要通知を受け取ります。",
     "Only available for exact matching": "完全一致のみ",
     "Only available to specific users": "特定のユーザーのみ利用できます",

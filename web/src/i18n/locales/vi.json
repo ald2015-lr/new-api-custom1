@@ -5013,6 +5013,7 @@
     "Only {{count}} usable FC questions were produced; at least {{min}} are needed": "Chỉ tạo được {{count}} câu FC dùng được; cần ít nhất {{min}} câu",
     "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed": "Chỉ tạo được {{count}} phiên LINEUP dùng được; cần ít nhất {{min}}",
     "Only allow specific email domains": "Chỉ cho phép các tên miền email cụ thể",
+    "Only an active or stale baseline can be checked for drift": "Chỉ đường cơ sở đang hiệu lực hoặc đã lỗi thời mới kiểm tra độ trôi được",
     "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.": "Chỉ khả dụng cho quản trị viên. Khi bật, bạn sẽ nhận được thông báo tổng hợp qua phương thức đã chọn khi kiểm tra mô hình định kỳ phát hiện thay đổi mô hình nguồn hoặc lỗi kiểm tra.",
     "Only available for exact matching": "Chỉ dùng cho khớp chính xác",
     "Only available to specific users": "Chỉ dành cho một số người dùng",

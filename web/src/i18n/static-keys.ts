@@ -1227,6 +1227,7 @@ export const STATIC_I18N_KEYS = [
   'No checkpoint signed by the previous key covers the key rotation yet',
   'No configured transparency log signing key is listed in the log',
   'No finished evaluation runs for model {{model}} under method version {{version}}',
+  'Only an active or stale baseline can be checked for drift',
   'Only evaluation runs can be started on a lab instance',
   'Only {{count}} KBF items passed selection; one batch needs at least {{min}}',
   'Only {{count}} usable FC questions were produced; at least {{min}} are needed',

@@ -5013,6 +5013,7 @@
     "Only {{count}} usable FC questions were produced; at least {{min}} are needed": "Only {{count}} usable FC questions were produced; at least {{min}} are needed",
     "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed": "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed",
     "Only allow specific email domains": "Only allow specific email domains",
+    "Only an active or stale baseline can be checked for drift": "Only an active or stale baseline can be checked for drift",
     "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.": "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.",
     "Only available for exact matching": "Only available for exact matching",
     "Only available to specific users": "Only available to specific users",

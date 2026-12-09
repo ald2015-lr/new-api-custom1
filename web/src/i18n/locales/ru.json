@@ -5013,6 +5013,7 @@
     "Only {{count}} usable FC questions were produced; at least {{min}} are needed": "Получено только {{count}} пригодных вопросов FC; нужно не меньше {{min}}",
     "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed": "Получено только {{count}} пригодных сессий LINEUP; нужно не менее {{min}}",
     "Only allow specific email domains": "Разрешить только определенные домены электронной почты",
+    "Only an active or stale baseline can be checked for drift": "Проверить дрейф можно только для активной или устаревшей базовой линии",
     "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.": "Доступно только для администраторов. При включении вы будете получать сводное уведомление выбранным способом, когда запланированная проверка моделей обнаружит изменения в вышестоящих моделях или сбои проверки.",
     "Only available for exact matching": "Только при точном совпадении",
     "Only available to specific users": "Доступно только определённым пользователям",

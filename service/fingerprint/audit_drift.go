@@ -68,16 +68,28 @@ const (
 )
 
 var (
-	// errDriftBaselineInactive: the baseline is no longer active, so no
-	// drift check is queued for it.
-	errDriftBaselineInactive = errors.New("fingerprint: the baseline is not active")
+	// errDriftBaselineInactive: the baseline cannot be checked for drift
+	// (driftCheckable), so no drift check is queued for it.
+	errDriftBaselineInactive = errors.New("fingerprint: the baseline cannot be checked for drift")
 	// errDriftPostponed rolls back a drift start the reference budget
 	// refused.
 	errDriftPostponed = errors.New("fingerprint: the reference budget postponed the drift check")
-	// errNoAuditableBaseline is the console message of a drift check asked
-	// for a baseline that is not active.
-	errNoAuditableBaseline = "Model {{model}} has no baseline that can be audited"
+	// errDriftNotCheckable is the console message of a drift check asked
+	// for a baseline that is neither active nor stale (ds §5.1).
+	errDriftNotCheckable = "Only an active or stale baseline can be checked for drift"
 )
+
+// driftCheckable reports whether a drift check with trigger may check a
+// baseline in status: an active one always; a stale one only on root's
+// request (POST /baselines/:id/drift; ds §5.1), never by the schedule or a
+// review re-check. A check of a stale baseline records in the log whether
+// its reference still answers as registered; it leaves the baseline stale
+// whatever its result, since only a re-registration whose cost root
+// confirmed replaces it (binding decision 4, dr §13.3).
+func driftCheckable(status, trigger string) bool {
+	return status == model.FpBaselineStatusActive ||
+		status == model.FpBaselineStatusStale && trigger == model.FpTriggerManual
+}
 
 // RunReferenceTask is the run of the fingerprint_reference system task (dr
 // §17): it queues the drift checks that are due, then runs one drift tick.
@@ -132,26 +144,24 @@ func PlanDriftChecks(now int64) (int, error) {
 
 // EnqueueDriftCheck queues a drift check of the baseline now (dr §18 POST
 // /baselines/:id/drift) and returns its run, or the baseline's pending or
-// running check with created false. An unknown id is refused with "Invalid
-// ID", a baseline that is not active with "Model {{model}} has no baseline
-// that can be audited".
+// running check with created false. An active or a stale baseline can be
+// checked (driftCheckable). An unknown id is refused with "Invalid ID", a
+// baseline in any other status with "Only an active or stale baseline can
+// be checked for drift".
 func EnqueueDriftCheck(baselineID int64) (runID int64, created bool, err error) {
-	baseline, err := model.GetFpBaseline(baselineID)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return 0, false, common.NewMessage("Invalid ID")
-	}
-	if err != nil {
-		return 0, false, err
-	}
 	runID, created, err = enqueueDrift(baselineID, model.FpTriggerManual, CurrentDeps().Now().Unix())
-	if errors.Is(err, errDriftBaselineInactive) {
-		return 0, false, common.NewMessage(errNoAuditableBaseline, map[string]any{"model": baseline.ModelKey})
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		return 0, false, common.NewMessage("Invalid ID")
+	case errors.Is(err, errDriftBaselineInactive):
+		return 0, false, common.NewMessage(errDriftNotCheckable)
 	}
 	return runID, created, err
 }
 
-// enqueueDrift queues a drift check of an active baseline at now, under its
-// row lock, unless one is pending or running; it returns that one then.
+// enqueueDrift queues a drift check with trigger of a baseline it may check
+// (driftCheckable) at now, under the baseline's row lock, unless one is
+// pending or running; it returns that one then.
 func enqueueDrift(baselineID int64, trigger string, now int64) (runID int64, created bool, err error) {
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		runID, created = 0, false
@@ -159,7 +169,7 @@ func enqueueDrift(baselineID int64, trigger string, now int64) (runID int64, cre
 		if err != nil {
 			return err
 		}
-		if baseline.Status != model.FpBaselineStatusActive {
+		if !driftCheckable(baseline.Status, trigger) {
 			return errDriftBaselineInactive
 		}
 		active, err := model.ListActiveFpRunsOfModelTx(tx, baseline.ModelKey, []string{model.FpRunKindDrift})
@@ -315,8 +325,9 @@ func driftFCSamples(data BaselineData, rule AuditDriftRule, s *operation_setting
 
 // StartDriftRun starts a pending drift run at now (dr §13.1): §6.2 without
 // the status row and the batch draw. In one transaction it claims the run,
-// passes the gates (feature, method, the baseline still active and
-// compatible, log gate 0 with the baseline and no batch), plans every
+// passes the gates (feature, method, the baseline still one the run's
+// trigger may check (driftCheckable) and compatible, log gate 0 with the
+// baseline and no batch), plans every
 // request at the start (the L1 recount, each KBF item KBFPasses times, each
 // FC question driftFCSamples times) on the baseline's reference, and admits
 // the run to the reference pool. A refused admission rolls the start back
@@ -498,9 +509,9 @@ func (d *driftStart) begin() error {
 	if err != nil {
 		return err
 	}
-	switch baseline.Status {
-	case model.FpBaselineStatusActive:
-	case model.FpBaselineStatusStale:
+	switch {
+	case driftCheckable(baseline.Status, d.run.TriggerKind):
+	case baseline.Status == model.FpBaselineStatusStale:
 		return refuse(AuditGateBaselineStale)
 	default:
 		return refuse(AuditGateNoBaseline)

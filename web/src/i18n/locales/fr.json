@@ -5013,6 +5013,7 @@
     "Only {{count}} usable FC questions were produced; at least {{min}} are needed": "Seules {{count}} questions FC utilisables ont été produites ; il en faut au moins {{min}}",
     "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed": "Seules {{count}} sessions LINEUP utilisables ont été produites ; il en faut au moins {{min}}",
     "Only allow specific email domains": "Autoriser uniquement des domaines d'e-mail spécifiques",
+    "Only an active or stale baseline can be checked for drift": "Seule une ligne de base active ou périmée peut faire l’objet d’une vérification de dérive",
     "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.": "Uniquement disponible pour les administrateurs. Lorsque cette option est activée, vous recevrez une notification récapitulative via votre méthode sélectionnée lorsque la vérification planifiée des modèles détecte des changements de modèles en amont ou des échecs de vérification.",
     "Only available for exact matching": "Uniquement pour une correspondance exacte",
     "Only available to specific users": "Réservé à certains utilisateurs",

@@ -5013,6 +5013,7 @@
     "Only {{count}} usable FC questions were produced; at least {{min}} are needed": "僅產生了 {{count}} 道可用的 FC 題，至少需要 {{min}} 道",
     "Only {{count}} usable LINEUP sessions were produced; at least {{min}} are needed": "僅產生了 {{count}} 個可用的 LINEUP 會話，至少需要 {{min}} 個",
     "Only allow specific email domains": "僅允許特定的電郵域名",
+    "Only an active or stale baseline can be checked for drift": "只有啟用中或已過期的基準才能進行漂移檢查",
     "Only available for admins. When enabled, you will receive a summary notification via your selected method when the scheduled model check detects upstream model changes or check failures.": "僅管理員可用。啟用後，當定時模型檢查偵測到上游模型變更或檢查失敗時，您將透過所選方式收到摘要通知。",
     "Only available for exact matching": "僅精確比對可用",
     "Only available to specific users": "僅限特定用戶使用",
