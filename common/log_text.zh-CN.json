@@ -983,5 +983,16 @@
   "fingerprint audit run %d (%s) model %s failed after three finalize attempts": "指纹审计运行 %d（%s）模型 %s 连续三次收尾失败，已标记为失败",
   "fingerprint incident_opened notice of incident %d could not be sent: %v": "指纹事件 %d 的开启提醒发送失败：%v",
   "fingerprint channel diagnosis of model %s (%s, run %d) could not be queued: %v": "指纹模型 %s 的渠道诊断（%s，运行 %d）未能加入队列：%v",
-  "fingerprint task schedule query %s failed: %v": "指纹任务调度查询 %s 失败：%v"
+  "fingerprint task schedule query %s failed: %v": "指纹任务调度查询 %s 失败：%v",
+  "fingerprint channel run %d could not be read for its notice: %v": "指纹渠道运行 %d 无法读取，未能发送其提醒：%v",
+  "fingerprint channel_reject notice of run %d could not be sent: %v": "指纹运行 %d 的渠道拒绝提醒发送失败：%v",
+  "fingerprint drift planning failed: %v": "指纹漂移检查规划失败：%v",
+  "fingerprint drift run %d model %s: the stored data of baseline %d cannot be read": "指纹漂移运行 %d 模型 %s：基准 %d 存储的数据无法读取",
+  "fingerprint drift run %d model %s: its stored data cannot be read": "指纹漂移运行 %d 模型 %s：存储的数据无法读取",
+  "fingerprint drift run %d could not be read after its finalize: %v": "指纹漂移运行 %d 收尾后无法读取：%v",
+  "fingerprint baseline %d could not be read after drift run %d: %v": "指纹基准 %d 在漂移运行 %d 之后无法读取：%v",
+  "fingerprint baseline_stale notice of baseline %d could not be sent: %v": "指纹基准 %d 的过期提醒发送失败：%v",
+  "fingerprint model state of %s could not be refreshed after drift run %d: %v": "指纹模型 %s 的状态在漂移运行 %d 之后未能刷新：%v",
+  "fingerprint drift runs of baseline %d could not be read: %v": "指纹基准 %d 的漂移运行无法读取：%v",
+  "fingerprint drift_failed notice of baseline %d could not be sent: %v": "指纹基准 %d 的漂移检查失败提醒发送失败：%v"
 }
