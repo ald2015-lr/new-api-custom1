@@ -50,10 +50,13 @@ const generateImagePath = "/ai/generate-image"
 // (billing.go): reserved at its worst case once DoRequest read the call and
 // the key's account, settled at what NovelAI made when DoResponse is done.
 //
-// A channel with the free fallback on (free.go) answers a generation its key
-// cannot pay Anlas for, on every route, within NovelAI Opus's free limits on
-// the same key; a request without such a form fails with the channel's
-// message for an account out of Anlas, as a 402 does with the fallback off.
+// A generation a key cannot pay Anlas for goes, unchanged, to the channel's
+// other keys (failover.go), and once none can, to another channel when the
+// relay retries. A channel with the free fallback on (free.go) answers it on
+// the relay's last attempt, on every route, within NovelAI Opus's free limits
+// on a key whose account generates that for free; a request without such a
+// form fails with the channel's message for an account out of Anlas, as a
+// 402 does with the fallback off.
 //
 // Every other route fails with a 400. On NovelAI's own host the generations
 // of one key run one at a time, and the others wait in line for a key of the
@@ -167,18 +170,21 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 // A base answer other than 200 (201 is NovelAI's 200) drops both and frees
 // the key at once, as the relay does not call DoResponse for it.
 //
-// Once the key is held, DoRequest reads the call it sends (readCall) and, on
-// NovelAI's own host while the attempt is priced by the table or the
-// channel's free fallback is on, the key's account (readAccount). HD is
-// blocked on a key that cannot pay for it. Before anything is sent, the
-// attempt's reservation is raised to its worst case (service.ReserveNovelAIBill).
+// DoRequest reads the call it sends (readCall) and sends it to the first key
+// of the channel that can pay for it (sendOnChannelKeys). Once a key is held
+// it reads, on NovelAI's own host while the attempt is priced by the table
+// or the channel's free fallback is on, the key's account (readAccount), and
+// blocks HD on a key that cannot pay for it (useKey). Before anything is sent
+// on a key, the attempt's reservation is raised to its worst case
+// (service.ReserveNovelAIBill).
 //
-// The answer DoRequest records and returns is the one sendBase settled on:
-// the call as sent, or with the free fallback on the free calls of a key out
-// of Anlas. A request the fallback served gets no HD; when HD was due the
-// consume log says it was unavailable, as for any request that was due HD
-// and got none. A request that cannot be generated without the Anlas the
-// key lacks fails with the channel's message (noAnlasError).
+// The answer DoRequest records and returns is the one the keys settled on:
+// the call as sent, or on the relay's last attempt with the free fallback on
+// the free calls of a key out of Anlas. A request the fallback served gets no
+// HD; when HD was due the consume log says it was unavailable, as for any
+// request that was due HD and got none. A request no key can generate
+// without the Anlas it lacks fails with the channel's message
+// (noAnlasError).
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	// Checked here as well as by the request conversions, which a pass-through
 	// body skips.
@@ -208,44 +214,12 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	} else if a.generation != nil && a.generation.hdSkip != "" {
 		logger.LogDebug(c, "NovelAI HD skipped: %s", a.generation.hdSkip)
 	}
-	release, apiErr := holdGeneration(c, info, requestBody)
-	if apiErr != nil {
-		a.hd, a.upscale = nil, false
-		return nil, apiErr
-	}
 	if requestJSON := sentRequestJSON(c, info, requestBody); requestJSON != nil {
 		call := readCall(requestJSON)
 		a.call = &call
 	}
-	switch {
-	case info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl):
-		a.accountNote = "not NovelAI's own host"
-	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback:
-		a.accountNote = "not needed"
-	default:
-		// The key the queue chose.
-		a.account, a.accountNote = readAccount(c, info)
-	}
-	if a.hd != nil {
-		// The key the queue chose.
-		if refusal, refused := hdRefused(info.ApiKey); refused {
-			a.hdBlocked = refusal.reason()
-		} else if why := a.hdUnaffordable(info); why != "" {
-			a.hdBlocked = why
-		}
-	}
-	// The host reserved the as-asked estimate; the call as sent, and the
-	// passes and fallback it may take on this key, may cost more.
-	if worst := a.worstUSD(); worst > 0 {
-		if apiErr := service.ReserveNovelAIBill(c, info, worst); apiErr != nil {
-			release()
-			a.hd, a.upscale = nil, false
-			return nil, apiErr
-		}
-	}
-	resp, err := a.sendBase(c, info, requestBody)
+	resp, release, err := a.sendOnChannelKeys(c, info, requestBody)
 	if err != nil {
-		release()
 		a.hd, a.upscale = nil, false
 		if RequestMayHaveReachedUpstream(err) {
 			return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
@@ -297,51 +271,106 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	return resp, nil
 }
 
-// sendBase sends the base generation and returns the answer the request goes
-// on with. NovelAI's 402 (the key cannot pay the call's Anlas) never reaches
-// the client: with the channel's free fallback on the request is generated
-// without Anlas where it can be (withoutAnlas), and otherwise, as with the
-// fallback off, it fails with the channel's message (noAnlasError). With the
-// fallback on, a key known to be out of Anlas for the call (a 402 marked it,
-// or its account read shows less than the call costs it) goes to the free
-// form at once; when that form cannot be prepared the call goes as asked. A
-// paid answer on a marked key lifts the mark, as does a direct free call
-// NovelAI rejects for another reason than Anlas: the shape itself may be
-// what it rejects.
-func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*http.Response, error) {
-	fallback := info.ChannelOtherSettings.NovelAIFreeFallback
+// useKey makes the attempt's account and HD what the key the request holds
+// allows: the key's account read on NovelAI's own host while the attempt is
+// priced by the table or the free fallback is on (nil otherwise, accountNote
+// says why), and HD blocked on a key that cannot pay for it.
+func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
+	a.account, a.accountNote, a.hdBlocked = nil, "", ""
+	switch {
+	case info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl):
+		a.accountNote = "not NovelAI's own host"
+	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback:
+		a.accountNote = "not needed"
+	default:
+		a.account, a.accountNote = readAccount(c, info)
+	}
+	if a.hd == nil {
+		return
+	}
+	if refusal, refused := hdRefused(info.ApiKey); refused {
+		a.hdBlocked = refusal.reason()
+	} else if why := a.hdUnaffordable(info); why != "" {
+		a.hdBlocked = why
+	}
+}
+
+// reserveWorst raises the attempt's reservation to its worst case on the key
+// the request holds before anything is sent on it: the host reserved the
+// as-asked estimate, and the call as sent, with the passes and the fallback
+// it may take on this key, may cost more.
+func (a *Adaptor) reserveWorst(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if worst := a.worstUSD(); worst > 0 {
+		return service.ReserveNovelAIBill(c, info, worst)
+	}
+	return nil
+}
+
+// sendAsAsked sends the base generation as asked on the key the request
+// holds, body being the request's bytes. NovelAI's 402 is read, closed and
+// returned as refused, with why for the logs (noteRefusal); any other answer
+// is returned unread. A paid answer on a key marked out of Anlas lifts the
+// mark: the key has Anlas again.
+func (a *Adaptor) sendAsAsked(c *gin.Context, info *relaycommon.RelayInfo, body io.Reader) (resp *http.Response, refused *keptAnswer, why string, err error) {
 	var refusal anlasRefusal
-	marked, directTried, skipped := false, false, ""
-	if fallback && isNovelAIImageHost(info.ChannelBaseUrl) {
+	marked := false
+	if isNovelAIImageHost(info.ChannelBaseUrl) {
 		refusal, marked = baseRefused(info.ApiKey)
 	}
-	if why := a.outOfAnlas(refusal, marked); fallback && why != "" {
-		resp, err := a.withoutAnlas(c, info, requestBody, nil, why)
-		if !errors.Is(err, errFreeUnprepared) {
-			if err == nil && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices) && resp.StatusCode != http.StatusTooManyRequests {
-				forgetBaseRefusal(info.ApiKey, refusal)
-			}
-			return resp, err
-		}
-		// Sent as asked; its 402, if any, ends the request.
-		logger.LogDebug(c, "NovelAI free fallback skipped: %s", err.Error())
-		directTried, skipped = true, "; "+why+"; "+strings.TrimPrefix(err.Error(), errFreeUnprepared.Error()+": ")
-	}
-	resp, err := channel.DoApiRequest(a, c, info, requestBody)
+	resp, err = channel.DoApiRequest(a, c, info, body)
 	switch {
 	case err != nil:
+		return nil, nil, "", err
 	case resp.StatusCode == http.StatusPaymentRequired:
-		kept := keepAnswer(resp)
-		why := a.noteRefusal(c, info, kept)
-		if fallback && !directTried {
-			return a.withoutAnlas(c, info, requestBody, kept, why)
-		}
-		return nil, a.noAnlasError(c, info, why+skipped)
-	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && marked && a.accountAnlas() > 0:
-		// NovelAI charged a paid request on the key: it has Anlas again.
+		refused = keepAnswer(resp)
+		return nil, refused, a.noteRefusal(c, info, refused), nil
+	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && marked && a.call != nil &&
+		a.call.chargedAnlas(pricedAccount(a.call, a.account, refusal, marked)) > 0:
 		forgetBaseRefusal(info.ApiKey, refusal)
 	}
-	return resp, err
+	return resp, nil, "", nil
+}
+
+// sendBase sends the base generation on the key of the relay's last attempt
+// that has not got it yet, body being the request's bytes for it and
+// requestBody the request's own body, and returns the answer the request
+// goes on with. NovelAI's 402 (the key cannot pay the call's Anlas) never
+// reaches the client: with the channel's free fallback on the request is
+// generated without Anlas where it can be (withoutAnlas), and otherwise, as
+// with the fallback off, it fails with the channel's message (noAnlasError).
+// With the fallback on, a key known to be out of Anlas for the call
+// (keyCannotPay) goes to the free form at once; when that form cannot be
+// prepared the call goes as asked. A direct free call NovelAI rejects for
+// another reason than Anlas lifts the key's mark: the shape itself may be
+// what it rejects.
+func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestBody, body io.Reader) (*http.Response, error) {
+	fallback := info.ChannelOtherSettings.NovelAIFreeFallback
+	directTried, skipped := false, ""
+	if fallback && isNovelAIImageHost(info.ChannelBaseUrl) {
+		if why := keyCannotPay(a.call, a.account, info.ApiKey); why != "" {
+			refusal, _ := baseRefused(info.ApiKey)
+			resp, err := a.withoutAnlas(c, info, requestBody, nil, why)
+			if !errors.Is(err, errFreeUnprepared) {
+				if err == nil && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices) && resp.StatusCode != http.StatusTooManyRequests {
+					forgetBaseRefusal(info.ApiKey, refusal)
+				}
+				return resp, err
+			}
+			// Sent as asked; its 402, if any, ends the request.
+			logger.LogDebug(c, "NovelAI free fallback skipped: %s", err.Error())
+			directTried, skipped = true, "; "+why+"; "+strings.TrimPrefix(err.Error(), errFreeUnprepared.Error()+": ")
+		}
+	}
+	resp, refused, why, err := a.sendAsAsked(c, info, body)
+	switch {
+	case err != nil:
+		return nil, err
+	case refused == nil:
+		return resp, nil
+	case fallback && !directTried:
+		return a.withoutAnlas(c, info, requestBody, refused, why)
+	}
+	return nil, a.noAnlasError(c, info, why+skipped)
 }
 
 // errorBodyLimit bounds the NovelAI error answer a converted request keeps.

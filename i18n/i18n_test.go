@@ -240,6 +240,10 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", 3, 1, "NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 1)"))
 	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 Anlas 不足（the account has 1 Anlas, the request costs about 62），约需 62 Anlas 的请求直接按 Opus 免费规格发送：steps 40 → 28",
 		common.LogText("NovelAI channel #%d key #%d is out of Anlas (%s), sending a request of about %d Anlas within Opus's free limits directly: %s", 3, 1, "the account has 1 Anlas, the request costs about 62", 62, "steps 40 → 28"))
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 付不起这次请求（NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 0)），改用渠道的其他 KEY",
+		common.LogText("NovelAI channel #%d key #%d cannot pay the request (%s), trying another key of the channel", 3, 1, "NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 0)"))
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #0 已跳过：the account has 5 Anlas, the request costs about 62",
+		common.LogText("NovelAI channel #%d key #%d skipped: %s", 3, 0, "the account has 5 Anlas, the request costs about 62"))
 	assert.Equal(t, "读取 NovelAI 渠道 #3 的 KEY #1 的账户信息失败，图片按 Anlas 计价：HTTP 401",
 		common.LogText("NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s", 3, 1, "HTTP 401"))
 	common.SetLogLanguage("en")
