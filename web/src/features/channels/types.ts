@@ -147,9 +147,12 @@ export interface ChannelOtherSettings {
   novelai_presets_disabled?: boolean
   novelai_hd_disabled?: boolean
   novelai_upscale_enabled?: boolean
-  // NovelAI: send a generation NovelAI refuses for want of Anlas (402) again
-  // within Opus's free limits; off when unset.
+  // NovelAI: once the account is out of Anlas, generate in a form that
+  // spends none instead of failing; off when unset.
   novelai_free_fallback?: boolean
+  // NovelAI: returned verbatim in place of the built-in error when the
+  // account is out of Anlas; the built-in message when unset.
+  novelai_no_anlas_message?: string
   novelai_queue_limit?: number
   // Hide an upstream's out-of-balance error behind the channel's message
   // and status (any channel type); off when unset.

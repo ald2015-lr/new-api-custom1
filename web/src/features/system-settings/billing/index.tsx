@@ -55,6 +55,8 @@ const defaultBillingSettings: BillingSettings = {
   'billing_setting.billing_expr': '{}',
   'billing_setting.plugin_billing_expr': '{}',
   'tool_price_setting.prices': '{}',
+  // The server sends the table in effect, its defaults until saved.
+  novelai_pricing: '',
   TopupGroupRatio: '',
   GroupRatio: '',
   UserUsableGroups: '',

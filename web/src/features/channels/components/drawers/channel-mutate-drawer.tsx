@@ -368,6 +368,7 @@ const SENSITIVE_FORM_FIELDS = [
   'novelai_hd_disabled',
   'novelai_upscale_enabled',
   'novelai_free_fallback',
+  'novelai_no_anlas_message',
   'novelai_queue_limit',
   'upstream_quota_error_mask_enabled',
   'upstream_quota_error_message',
@@ -2271,7 +2272,7 @@ export function ChannelMutateDrawer({
               <FormLabel>{t('NovelAI HD (1.5× Enhance)')}</FormLabel>
               <FormDescription>
                 {t(
-                  'On by default. OpenAI-format text-to-image requests on V4 and later, for images up to about 1.4 MP, get a second img2img pass at 1.5× size at the same user price. Each HD image spends the account\'s Anlas (about 23 on V4/V4.5 and 35 on V5 at 28 steps), the same Anlas paid standard images use, and takes about twice as long; on a forwarder base URL it is one more paid call there. When the account cannot pay, the standard image is returned. A request can turn it off with "hd": false.'
+                  'On by default: the channel allows HD. HD runs only when an OpenAI-format text-to-image request on V4 or later asks for it, for images up to about 1.4 MP: with "hd": true, or without "hd" with quality "hd" or "high" ("hd": false and other qualities get none). It is a second img2img pass at 1.5× size that takes about twice as long. Each HD image spends the account\'s Anlas (about 23 on V4/V4.5 and 35 on V5 at 28 steps), and with NovelAI pricing on the user is charged for each image HD enhances; on a forwarder base URL it is one more paid call there. When the account is out of Anlas, HD is skipped and not charged, and the standard image is returned. Off: requests that ask for HD get the standard image.'
                 )}
               </FormDescription>
             </div>
@@ -2296,7 +2297,7 @@ export function ChannelMutateDrawer({
               <FormLabel>{t('Upscale images 2x')}</FormLabel>
               <FormDescription>
                 {t(
-                  'Off by default. After generation (and after HD when it is on), NovelAI\'s own upscaler doubles each image\'s width and height: it sharpens the image without redrawing it, and users are billed as before. NovelAI charges the account by the size of the image sent: 1 Anlas up to 1 MP, 3 Anlas for an HD image (4 for the largest), Opus included. NovelAI is not yet confirmed to accept images over 1 MP, such as HD images; when it refuses one, the Anlas run out or the upscale fails, the image from before it is returned. Not applied to masked edits, transparent backgrounds or WebP output. A request can skip it with "upscale": false.'
+                  'Off by default. After generation (and after HD when it is on), NovelAI\'s own upscaler doubles each image\'s width and height: it sharpens the image without redrawing it, and with NovelAI pricing on, users pay the upscale price for each image it upscales. NovelAI charges the account by the size of the image sent: 1 Anlas up to 1 MP, 3 Anlas for an HD image (4 for the largest), Opus included. NovelAI is not yet confirmed to accept images over 1 MP, such as HD images; when it refuses one, the Anlas run out or the upscale fails, the image from before it is returned. Not applied to masked edits, transparent backgrounds or WebP output. A request can skip it with "upscale": false.'
                 )}
               </FormDescription>
             </div>
@@ -2317,11 +2318,11 @@ export function ChannelMutateDrawer({
           <FormItem className='flex items-center justify-between px-4 py-3'>
             <div className='space-y-0.5'>
               <FormLabel>
-                {t("Generate within Opus's free limits when Anlas run out")}
+                {t('Generate without spending Anlas when Anlas run out')}
               </FormLabel>
               <FormDescription>
                 {t(
-                  "Off by default. When NovelAI refuses a generation for lack of Anlas (HTTP 402), it is sent again on the same key within NovelAI Opus's free limits instead of failing: a canvas over 1024x1024 (1 MP) is scaled down to about 1 MP at about the same aspect ratio, more than 28 steps become 28, several images are generated one at a time, and Enhance Max is turned off. Images can therefore be smaller and use fewer steps than asked, and get no HD. Only NovelAI Opus generates them for free (V5 models only while the account's V5 allowance lasts); other subscriptions pay for them in Anlas as usual. Requests that cost Anlas even on Opus (Precise Reference, more than 4 vibes) still fail with 402 when the account cannot pay. A native stream asking for several images returns the first one. Users are billed per image generated, and their usage log notes what was changed. For 10 minutes after a 402, the key's requests that cost as much go straight to the free limits, and a multi-key channel sends them to its other keys first; updating the balance of a single-key channel ends this once the account has Anlas again."
+                  "Off by default. When the NovelAI account is out of Anlas (NovelAI refuses with HTTP 402, or the account's balance is below what the request costs), the request is generated in the form NovelAI Opus generates without Anlas instead of failing: a canvas over 1024x1024 (1 MP) is scaled down to about 1 MP at about the same aspect ratio, more than 28 steps become 28, several images are generated one at a time, Enhance Max is turned off, and HD and upscaling are skipped. Images can therefore be smaller and use fewer steps than asked; users are billed at the image price of what was generated (by the NovelAI price table, or by the model's own price while the table is off), and their usage log notes what was changed. V5 models are generated this way only while the account's V5 allowance lasts. These fail with the out-of-Anlas error below, without switching to another model: requests that need Anlas whatever their form (Precise Reference, more than 4 vibes, vibe images NovelAI must encode), V5 requests once the allowance is used up, accounts known not to be an active Opus subscription, models the relay does not know, and requests already within these limits that NovelAI still refuses. A native stream asking for several images returns the first one. For 10 minutes after a 402, the key's requests that cost as much go straight to this form, and a multi-key channel sends them to its other keys first; this ends once the account has Anlas again, as the account read (at most once a minute) sees, or when the balance of a single-key channel is updated."
                 )}
               </FormDescription>
             </div>
@@ -2332,6 +2333,34 @@ export function ChannelMutateDrawer({
                 onCheckedChange={field.onChange}
               />
             </FormControl>
+          </FormItem>
+        )}
+      />
+      {/* Shown with the switch off too: a request that cannot be served
+          without Anlas fails with this message either way. */}
+      <FormField
+        control={form.control}
+        name='novelai_no_anlas_message'
+        render={({ field }) => (
+          <FormItem className='px-4 py-3'>
+            <FormLabel>{t('Out-of-Anlas error returned to users')}</FormLabel>
+            <FormControl>
+              {/* No maxLength: the browser would cut the text short before
+                  the form shows its message for the field. */}
+              <Textarea
+                rows={2}
+                placeholder={t('Built-in message')}
+                {...field}
+                value={field.value ?? ''}
+                disabled={sensitiveLocked}
+              />
+            </FormControl>
+            <FormDescription>
+              {t(
+                "Returned to users word for word, in place of the built-in message, when the account is out of Anlas and the request cannot be generated (whether the switch above is on or off). NovelAI's own error stays in the administrator's log. Up to 500 characters; leave empty for the built-in message."
+              )}
+            </FormDescription>
+            <FormMessage />
           </FormItem>
         )}
       />

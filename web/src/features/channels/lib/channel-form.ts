@@ -44,6 +44,7 @@ import {
   MODERATION_MAX_CHARS_DEFAULT,
   MODERATION_SETTINGS_KEYS,
   MODERATION_TIMEOUT_SECONDS_DEFAULT,
+  NOVELAI_NO_ANLAS_MESSAGE_MAX,
   NOVELAI_QUEUE_LIMIT_DEFAULT,
   NOVELAI_QUEUE_LIMIT_MAX,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
@@ -329,7 +330,10 @@ export const channelFormSchema = z
     novelai_presets_disabled: z.boolean().optional(), // NovelAI: no quality tags or UC preset on OpenAI-format requests by default
     novelai_hd_disabled: z.boolean().optional(), // NovelAI: no HD (1.5× Enhance) pass on OpenAI-format text-to-image requests
     novelai_upscale_enabled: z.boolean().optional(), // NovelAI: 2x upscale after generation (and HD)
-    novelai_free_fallback: z.boolean().optional(), // NovelAI: retry a 402 within Opus's free limits
+    novelai_free_fallback: z.boolean().optional(), // NovelAI: generate in a form that spends no Anlas once the account is out of them
+    // NovelAI: returned verbatim in place of the built-in error when the
+    // account is out of Anlas; empty is the built-in message.
+    novelai_no_anlas_message: z.string().optional(),
     // NovelAI: requests that may wait for each busy key; null is a cleared
     // field, saved as the default (react-hook-form shows the default value
     // again for undefined).
@@ -547,6 +551,18 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_NOVELAI_QUEUE_LIMIT
       )
     }
+    // The server counts characters (code points) after trimming.
+    if (
+      data.type === CHANNEL_TYPE_NOVELAI &&
+      [...(data.novelai_no_anlas_message?.trim() ?? '')].length >
+        NOVELAI_NO_ANLAS_MESSAGE_MAX
+    ) {
+      addRequiredIssue(
+        ctx,
+        'novelai_no_anlas_message',
+        ERROR_MESSAGES.INVALID_NOVELAI_NO_ANLAS_MESSAGE
+      )
+    }
 
     if (!isValidUpstreamQuotaErrorMessage(data.upstream_quota_error_message)) {
       addRequiredIssue(
@@ -715,6 +731,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   novelai_hd_disabled: false,
   novelai_upscale_enabled: false,
   novelai_free_fallback: false,
+  novelai_no_anlas_message: '',
   novelai_queue_limit: NOVELAI_QUEUE_LIMIT_DEFAULT,
   upstream_quota_error_mask_enabled: false,
   upstream_quota_error_message: '',
@@ -827,6 +844,7 @@ export function transformChannelToFormDefaults(
   let novelAIHDDisabled = false
   let novelAIUpscaleEnabled = false
   let novelAIFreeFallback = false
+  let novelAINoAnlasMessage = ''
   let novelAIQueueLimit = NOVELAI_QUEUE_LIMIT_DEFAULT
   let upstreamQuotaErrorMaskEnabled = false
   let upstreamQuotaErrorMessage = ''
@@ -879,6 +897,10 @@ export function transformChannelToFormDefaults(
       novelAIHDDisabled = parsed.novelai_hd_disabled === true
       novelAIUpscaleEnabled = parsed.novelai_upscale_enabled === true
       novelAIFreeFallback = parsed.novelai_free_fallback === true
+      novelAINoAnlasMessage =
+        typeof parsed.novelai_no_anlas_message === 'string'
+          ? parsed.novelai_no_anlas_message
+          : ''
       // The limit the server applies: unset or invalid is the default, and
       // a stored value above the maximum acts as the maximum.
       if (
@@ -1041,6 +1063,7 @@ export function transformChannelToFormDefaults(
     novelai_hd_disabled: novelAIHDDisabled,
     novelai_upscale_enabled: novelAIUpscaleEnabled,
     novelai_free_fallback: novelAIFreeFallback,
+    novelai_no_anlas_message: novelAINoAnlasMessage,
     novelai_queue_limit: novelAIQueueLimit,
     upstream_quota_error_mask_enabled: upstreamQuotaErrorMaskEnabled,
     upstream_quota_error_message: upstreamQuotaErrorMessage,
@@ -1235,8 +1258,10 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   }
 
   // Only the NovelAI adaptor adds the web client's prompt presets, enhances
-  // (HD) and upscales its images, falls back to Opus's free limits on a 402
-  // and queues generations per key.
+  // (HD) and upscales its images, generates without Anlas once the account
+  // is out of them (or answers its out-of-Anlas message) and queues
+  // generations per key. An empty message is not saved: the built-in one
+  // applies.
   if (formData.type === CHANNEL_TYPE_NOVELAI) {
     settingsObj.novelai_presets_disabled =
       formData.novelai_presets_disabled === true
@@ -1244,6 +1269,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     settingsObj.novelai_upscale_enabled =
       formData.novelai_upscale_enabled === true
     settingsObj.novelai_free_fallback = formData.novelai_free_fallback === true
+    const noAnlasMessage = formData.novelai_no_anlas_message?.trim()
+    if (noAnlasMessage) {
+      settingsObj.novelai_no_anlas_message = noAnlasMessage
+    } else {
+      delete settingsObj.novelai_no_anlas_message
+    }
     settingsObj.novelai_queue_limit =
       formData.novelai_queue_limit ?? NOVELAI_QUEUE_LIMIT_DEFAULT
   } else {
@@ -1251,6 +1282,7 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.novelai_hd_disabled
     delete settingsObj.novelai_upscale_enabled
     delete settingsObj.novelai_free_fallback
+    delete settingsObj.novelai_no_anlas_message
     delete settingsObj.novelai_queue_limit
   }
 

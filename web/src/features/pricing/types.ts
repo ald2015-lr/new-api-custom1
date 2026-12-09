@@ -130,6 +130,32 @@ export type GroupAccessRequirement = {
   whitelist_only: boolean
 }
 
+/**
+ * The NovelAI price table in USD, before group ratios. The nai-diffusion-*
+ * models list the price of one image within the free size; a request is
+ * billed by what it generates at these prices.
+ */
+export type NovelAIPricing = {
+  enabled: boolean
+  /** One image on V4.5, V4, V3 or Furry. */
+  unlimited_image: number
+  v5_medium_image: number
+  /** One V5 image at up to 23 steps. */
+  v5_image: number
+  /** One V5 image at 24 to 28 steps. */
+  v5_long_image: number
+  /** Per reference image, per generated image. */
+  precise_reference: number
+  upscale: number
+  /** Per Anlas of any other work NovelAI charges Anlas for. */
+  anlas: number
+  /**
+   * The lowest group ratio a NovelAI bill applies (0 keeps a free group
+   * free); absent on older backends.
+   */
+  min_group_ratio?: number
+}
+
 /** Model names in each server-ordered sort; unlisted models follow by name. */
 export type ModelOrder = Record<'recommended' | 'requests' | 'tokens', string[]>
 
@@ -172,6 +198,8 @@ export type PricingData = {
     }
   }
   model_order?: ModelOrder
+  /** Present while the table prices NovelAI requests; absent on older backends. */
+  novelai_pricing?: NovelAIPricing
 }
 
 export type TokenUnit = 'M' | 'K'

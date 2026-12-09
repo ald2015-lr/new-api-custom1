@@ -382,6 +382,8 @@ export type BillingSettings = {
   'billing_setting.billing_expr': string
   'billing_setting.plugin_billing_expr': string
   'tool_price_setting.prices': string
+  /** JSON string of the NovelAI price table, prices in USD. */
+  novelai_pricing: string
   TopupGroupRatio: string
   GroupRatio: string
   UserUsableGroups: string
