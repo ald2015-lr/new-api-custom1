@@ -1,19 +1,33 @@
 package minimax
 
 import (
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// TestMain sets gin's mode once: the parallel tests below read it.
+func TestMain(m *testing.M) {
+	gin.SetMode(gin.TestMode)
+	os.Exit(m.Run())
+}
 
 func TestGetRequestURLForImageGeneration(t *testing.T) {
 	t.Parallel()
@@ -87,7 +101,6 @@ func TestConvertImageRequest(t *testing.T) {
 func TestDoResponseForImageGeneration(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 
@@ -134,4 +147,181 @@ func ioNopCloser(body string) nopReadCloser {
 
 func uintPtr(v uint) *uint {
 	return &v
+}
+
+func TestConvertAudioRequestForSpeech(t *testing.T) {
+	t.Parallel()
+
+	speed := 1.25
+	// model is the mapped model; voice and speed carry over unchanged.
+	const prefix = `"model":"speech-02-hd","text":"你好","voice_setting":{"voice_id":"male-qn-qingse","speed":1.25}`
+	tests := []struct {
+		name           string
+		responseFormat string
+		metadata       string
+		want           string
+	}{
+		{name: "default", responseFormat: "", want: `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"hex"}`},
+		{name: "mp3", responseFormat: "mp3", want: `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"hex"}`},
+		{name: "wav", responseFormat: "wav", want: `{` + prefix + `,"audio_setting":{"format":"wav"},"output_format":"hex"}`},
+		{name: "flac", responseFormat: "flac", want: `{` + prefix + `,"audio_setting":{"format":"flac"},"output_format":"hex"}`},
+		{name: "pcm at OpenAI's 24 kHz", responseFormat: "pcm", want: `{` + prefix + `,"audio_setting":{"format":"pcm","sample_rate":24000},"output_format":"hex"}`},
+		{name: "opus becomes mp3", responseFormat: "opus", want: `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"hex"}`},
+		{name: "aac becomes mp3", responseFormat: "aac", want: `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"hex"}`},
+		{
+			name:           "metadata asks for url delivery",
+			responseFormat: "mp3",
+			metadata:       `{"output_format":"url"}`,
+			want:           `{` + prefix + `,"audio_setting":{"format":"mp3"},"output_format":"url"}`,
+		},
+		{
+			name:           "metadata container in output_format is not sent",
+			responseFormat: "wav",
+			metadata:       `{"output_format":"mp3"}`,
+			want:           `{` + prefix + `,"audio_setting":{"format":"wav"},"output_format":"hex"}`,
+		},
+		{
+			name:           "metadata audio_setting merges over the mapped format",
+			responseFormat: "wav",
+			metadata:       `{"audio_setting":{"sample_rate":44100,"bitrate":256000}}`,
+			want:           `{` + prefix + `,"audio_setting":{"format":"wav","sample_rate":44100,"bitrate":256000},"output_format":"hex"}`,
+		},
+		{
+			name:           "metadata audio_setting format wins",
+			responseFormat: "mp3",
+			metadata:       `{"audio_setting":{"format":"flac"},"language_boost":"auto"}`,
+			want:           `{` + prefix + `,"audio_setting":{"format":"flac"},"language_boost":"auto","output_format":"hex"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{
+				RelayMode:       relayconstant.RelayModeAudioSpeech,
+				OriginModelName: "tts-1",
+			}
+			request := dto.AudioRequest{
+				Model:          "speech-02-hd",
+				Input:          "你好",
+				Voice:          "male-qn-qingse",
+				Speed:          &speed,
+				ResponseFormat: tt.responseFormat,
+				Metadata:       json.RawMessage(tt.metadata),
+			}
+
+			reader, err := (&Adaptor{}).ConvertAudioRequest(c, info, request)
+			require.NoError(t, err)
+			body, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(body))
+		})
+	}
+}
+
+func TestDoResponseForSpeech(t *testing.T) {
+	t.Parallel()
+
+	audio := []byte("ID3\x04\x00fake audio")
+	hexBody := `{"data":{"audio":"` + hex.EncodeToString(audio) + `","status":2},"extra_info":{"usage_characters":7,"audio_format":"mp3"},"trace_id":"t-1","base_resp":{"status_code":0,"status_msg":"success"}}`
+	const fileURL = "https://minimax-algeng-chat-tts.example.com/audio/t-1.mp3"
+	urlBody := `{"data":{"audio":"` + fileURL + `","status":2},"extra_info":{"usage_characters":7},"trace_id":"t-1","base_resp":{"status_code":0,"status_msg":"success"}}`
+
+	tests := []struct {
+		name            string
+		responseFormat  string
+		metadata        string
+		upstreamBody    string
+		wantStatus      int
+		wantContentType string
+		wantBody        []byte
+		wantLocation    string
+	}{
+		{name: "default mp3", upstreamBody: hexBody, wantStatus: http.StatusOK, wantContentType: "audio/mpeg", wantBody: audio},
+		{name: "wav", responseFormat: "wav", upstreamBody: hexBody, wantStatus: http.StatusOK, wantContentType: "audio/wav", wantBody: audio},
+		{name: "flac", responseFormat: "flac", upstreamBody: hexBody, wantStatus: http.StatusOK, wantContentType: "audio/flac", wantBody: audio},
+		{name: "pcm", responseFormat: "pcm", upstreamBody: hexBody, wantStatus: http.StatusOK, wantContentType: "audio/pcm", wantBody: audio},
+		{name: "opus is served as mp3", responseFormat: "opus", upstreamBody: hexBody, wantStatus: http.StatusOK, wantContentType: "audio/mpeg", wantBody: audio},
+		{
+			name:            "metadata audio_setting format",
+			responseFormat:  "mp3",
+			metadata:        `{"audio_setting":{"format":"wav"}}`,
+			upstreamBody:    hexBody,
+			wantStatus:      http.StatusOK,
+			wantContentType: "audio/wav",
+			wantBody:        audio,
+		},
+		{
+			name:           "metadata url delivery redirects",
+			responseFormat: "mp3",
+			metadata:       `{"output_format":"url"}`,
+			upstreamBody:   urlBody,
+			wantStatus:     http.StatusFound,
+			wantLocation:   fileURL,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioSpeech}
+			adaptor := &Adaptor{}
+			_, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{
+				Model:          "speech-02-hd",
+				Input:          "你好",
+				Voice:          "male-qn-qingse",
+				ResponseFormat: tt.responseFormat,
+				Metadata:       json.RawMessage(tt.metadata),
+			})
+			require.NoError(t, err)
+
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: ioNopCloser(tt.upstreamBody)}
+			usage, apiErr := adaptor.DoResponse(c, resp, info)
+			require.Nil(t, apiErr)
+			// gin sends a status no body was written with when the request ends.
+			c.Writer.WriteHeaderNow()
+			require.IsType(t, &dto.Usage{}, usage)
+			assert.Equal(t, 7, usage.(*dto.Usage).TotalTokens)
+
+			assert.Equal(t, tt.wantStatus, recorder.Code)
+			if tt.wantLocation != "" {
+				assert.Equal(t, tt.wantLocation, recorder.Header().Get("Location"))
+				return
+			}
+			assert.Equal(t, tt.wantContentType, recorder.Header().Get("Content-Type"))
+			assert.Equal(t, tt.wantBody, recorder.Body.Bytes())
+		})
+	}
+}
+
+func TestDoResponseForSpeechUpstreamError(t *testing.T) {
+	// Not parallel: it switches on automatic channel disabling.
+	previous := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = previous })
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioSpeech}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       ioNopCloser(`{"trace_id":"t-2","base_resp":{"status_code":2013,"status_msg":"invalid params, param 'output_format' only supports 'hex' and 'url'"}}`),
+	}
+
+	usage, apiErr := (&Adaptor{}).DoResponse(c, resp, info)
+	require.NotNil(t, apiErr)
+	assert.Nil(t, usage)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, types.ErrorCodeBadResponse, apiErr.GetErrorCode())
+	assert.Equal(t, "minimax TTS error: 2013 - invalid params, param 'output_format' only supports 'hex' and 'url'", apiErr.Error())
+	// A parameter error is the request's fault: it must not disable the channel.
+	assert.False(t, service.ShouldDisableChannel(apiErr))
+	assert.False(t, c.Writer.Written())
 }
