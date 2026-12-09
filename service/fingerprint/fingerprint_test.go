@@ -3889,6 +3889,9 @@ type fakeSource struct {
 	// source's first fcAnswerAfter answers to it.
 	fcAnswer      string
 	fcAnswerAfter int
+	// fcBlankEvery > 0 answers a blank to every fcBlankEvery-th ask of an
+	// FC question.
+	fcBlankEvery int
 	// err is returned by every request when set.
 	err   error
 	calls atomic.Int64
@@ -4015,6 +4018,9 @@ func (f *fakeSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, e
 		return answer("ready")
 	case strings.HasPrefix(text, "Name a colour for card"):
 		n := f.ask(text)
+		if f.fcBlankEvery > 0 && n%f.fcBlankEvery == 0 {
+			return answer(" ")
+		}
 		if f.fcAnswer != "" && n > f.fcAnswerAfter {
 			return answer(f.fcAnswer)
 		}
@@ -4830,6 +4836,779 @@ func TestRegistrationCallPolicy(t *testing.T) {
 			assert.Equal(t, c.fallback, src.fallback)
 		})
 	}
+}
+
+// fakeLineupScriptTurns finds the number of user messages a LINEUP script
+// prompt asks for; fakeLineupSession finds the session a user message of
+// lineupPoolSource's scripts belongs to.
+var (
+	fakeLineupScriptTurns = regexp.MustCompile(`Write exactly (\d+) user messages`)
+	fakeLineupSession     = regexp.MustCompile(`\(session (\d+)\)`)
+)
+
+// lineupPoolUser is user message i of session in lineupPoolSource's
+// scripts, and lineupPoolReply its reply to user message turn.
+func lineupPoolUser(session, i int) string {
+	return fmt.Sprintf("Please help with part %d of this task (session %d).", i, session)
+}
+
+func lineupPoolReply(session, turn int) string {
+	return fmt.Sprintf("Here is a short answer to part %d for session %d.", turn, session)
+}
+
+// lineupPoolSource is the reference of a LINEUP pool run. It numbers the
+// sessions in the order their script prompts first arrive, answers a script
+// prompt with a preamble and the numbered messages it asks for, and a
+// rollout request with the reply to its last user message. Session 1's
+// script never parses and session 2's only at the second request; session
+// 3 always gets an empty reply to its second message, session 4 once to its
+// first. From call failAfter on it answers 401. It records the output limit
+// and the longest time left before the deadline of the script and of the
+// rollout requests, and counts the rollout requests whose conversation is
+// not the session's so far.
+type lineupPoolSource struct {
+	failAfter atomic.Int64
+	calls     atomic.Int64
+
+	mu                    sync.Mutex
+	sessions              map[string]int
+	asks                  map[string]int
+	scriptMax, replyMax   int
+	scriptLeft, replyLeft time.Duration
+	badHistory            int
+}
+
+func (s *lineupPoolSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	if fail := s.failAfter.Load(); s.calls.Add(1) >= fail && fail > 0 {
+		return ProbeResponse{Status: 401, Error: &UpstreamError{Status: 401, Code: "invalid_api_key", Message: "bad key"}}, nil
+	}
+	answer := func(text string) (ProbeResponse, error) {
+		return ProbeResponse{Status: 200, Text: text, FinishReason: FinishStop, Usage: fakeUsage(60, 20)}, nil
+	}
+	var left time.Duration
+	if deadline, ok := ctx.Deadline(); ok {
+		left = time.Until(deadline)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions == nil {
+		s.sessions, s.asks = map[string]int{}, map[string]int{}
+	}
+	first := req.Messages[0].Content
+	if m := fakeLineupScriptTurns.FindStringSubmatch(first); m != nil && len(req.Messages) == 1 {
+		s.scriptMax, s.scriptLeft = max(s.scriptMax, req.MaxTokens), max(s.scriptLeft, left)
+		session, seen := s.sessions[first]
+		if !seen {
+			session = len(s.sessions)
+			s.sessions[first] = session
+		}
+		s.asks[first]++
+		if session == 1 || (session == 2 && s.asks[first] == 1) {
+			return answer("Sure! Here is the conversation:\n- " + lineupPoolUser(session, 1))
+		}
+		n, _ := strconv.Atoi(m[1])
+		var b strings.Builder
+		b.WriteString("Here are the messages.\n\n")
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&b, "%d. %s\n", i, lineupPoolUser(session, i))
+		}
+		return answer(b.String())
+	}
+	m := fakeLineupSession.FindStringSubmatch(first)
+	if m == nil {
+		return answer("?")
+	}
+	s.replyMax, s.replyLeft = max(s.replyMax, req.MaxTokens), max(s.replyLeft, left)
+	session, _ := strconv.Atoi(m[1])
+	turn := (len(req.Messages) + 1) / 2
+	for i, message := range req.Messages {
+		want := ProbeMessage{Role: RoleUser, Content: lineupPoolUser(session, i/2+1)}
+		if i%2 == 1 {
+			want = ProbeMessage{Role: RoleAssistant, Content: lineupPoolReply(session, i/2+1)}
+		}
+		if message != want {
+			s.badHistory++
+		}
+	}
+	key := fmt.Sprintf("%d/%d", session, turn)
+	s.asks[key]++
+	if (session == 3 && turn == 2) || (session == 4 && turn == 1 && s.asks[key] == 1) {
+		return answer("")
+	}
+	return answer(lineupPoolReply(session, turn))
+}
+
+// emptyLineupSite is an audited side that answers its first LINEUP turn (the
+// only probe sent with a conversation history) with an empty reply.
+type emptyLineupSite struct {
+	*fakeAuditSite
+	emptied atomic.Bool
+}
+
+func (s *emptyLineupSite) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	if len(req.Messages) >= 3 && s.emptied.CompareAndSwap(false, true) {
+		s.calls.Add(1)
+		return ProbeResponse{Status: 200, FinishReason: FinishStop, Usage: fakeUsage(40, 0)}, nil
+	}
+	return s.fakeAuditSite.Do(ctx, req)
+}
+
+// TestLineupPool checks the LINEUP session pool (dr §14, §21 item 14): the
+// topics, the script prompt and its parser; the plan and its hash; a pool
+// run through the registration task that drops a session whose script
+// never parses and one whose rollout keeps failing, retries the others,
+// resumes after a failure without repeating its committed chunk and seals
+// draft LINEUP batches, storing no text outside them; root's spot check
+// (approve; drop, which discards the draft and rebuilds it unreviewed, or
+// not at all when too few sessions remain; the refusals) and the commit
+// gate; the refusals of a changed reference or method. On the audit side,
+// an invalid turn activates the spare, u comes from the run's seeded stream
+// of the turn, and the scores and reply hashes are recorded, never a text.
+func TestLineupPool(t *testing.T) {
+	t.Run("topics and scripts", func(t *testing.T) {
+		kinds := map[string]int{}
+		seen := map[string]bool{}
+		for _, topic := range probe.LineupTopics {
+			kinds[topic.Kind+"/"+topic.Lang]++
+			assert.True(t, probe.LineupTextAllowed(topic.Text, probe.LineupMaxUserRunes), topic.Text)
+			assert.False(t, seen[topic.Text], "topic %q is listed once", topic.Text)
+			seen[topic.Text] = true
+		}
+		want := map[string]int{}
+		for _, kind := range []string{"coding", "writing", "translation", "explanation"} {
+			want[kind+"/en"], want[kind+"/zh"] = 4, 4
+		}
+		assert.Equal(t, want, kinds, "four topics of each kind in each language")
+
+		prompt := probe.LineupScriptPrompt("  Plan a   picnic ", 4, "zh")
+		assert.Contains(t, prompt, "about this task: Plan a picnic.\n")
+		assert.Contains(t, prompt, "Write exactly 4 user messages")
+		assert.Contains(t, prompt, "in Simplified Chinese,")
+		assert.Contains(t, prompt, "Output exactly 4 lines")
+		clamped := probe.LineupScriptPrompt("Plan a picnic", 9, "fr")
+		assert.Contains(t, clamped, "Write exactly 6 user messages")
+		assert.Contains(t, clamped, "in English,", "an unknown language is English")
+		assert.Contains(t, probe.LineupScriptPrompt("Plan a picnic", 1, "en"), "Write exactly 3 user messages")
+
+		long := strings.Repeat("a", probe.LineupMaxUserRunes+1)
+		cases := []struct {
+			name, text string
+			n          int
+			want       []string
+		}{
+			{"numbered lines", "1. Hi there\n2. Make it shorter\n3. Thanks, now in French", 3, []string{"Hi there", "Make it shorter", "Thanks, now in French"}},
+			{"preamble, quotes, bold and other markers", "Here you go:\n\n**1. Start a list**\n2、再短一点\n3: “Add a title”\n4) \"Explain the second line\"\nHope this helps!", 4,
+				[]string{"Start a list", "再短一点", "Add a title", "Explain the second line"}},
+			{"a space after the number", "1 Start\n2 Go on\n3 Stop here", 3, []string{"Start", "Go on", "Stop here"}},
+			{"too few", "1. A\n2. B", 3, nil},
+			{"too many", "1. A\n2. B\n3. C\n4. D", 3, nil},
+			{"out of order", "1. A\n3. C\n2. B", 3, nil},
+			{"repeated number", "1. A\n1. B\n2. C", 3, nil},
+			{"sensitive term", "1. A\n2. Describe a gun\n3. C", 3, nil},
+			{"too long", "1. A\n2. " + long + "\n3. C", 3, nil},
+			{"blank message", "1. A\n2. \"\"\n3. C", 3, nil},
+			{"control character", "1. A\n2. Tab\there\n3. C", 3, nil},
+			{"no numbers", "Start a list\nMake it shorter\nThanks", 3, nil},
+			{"n below the range", "1. A\n2. B", 2, nil},
+			{"n above the range", "1. A\n2. B\n3. C\n4. D\n5. E\n6. F\n7. G", 7, nil},
+		}
+		for _, c := range cases {
+			got, ok := probe.ParseLineupScript(c.text, c.n)
+			assert.Equal(t, c.want != nil, ok, c.name)
+			assert.Equal(t, c.want, got, c.name)
+		}
+	})
+
+	t.Run("plan, run and review", func(t *testing.T) {
+		f := newRegistrationFixture(t)
+		src := &lineupPoolSource{}
+		Configure(Deps{Seed: 11, NewExecutor: func(*model.FpReference) (ProbeExecutor, error) { return src, nil }})
+		ctx := context.Background()
+		getRun := func(id int64) *model.FpRun {
+			run, err := model.GetFpRun(id)
+			require.NoError(t, err)
+			return run
+		}
+
+		// The plan: one script per session and one reply per user message
+		// but the last, sessions of 3, 4, 5 and 6 turns in turn.
+		opts := LineupPoolOptions{SessionsPerBatch: 8, Batches: 2}
+		plan, err := PlanLineupPool(f.target, opts, &f.settings)
+		require.NoError(t, err)
+		again, err := PlanLineupPool(f.target, opts, &f.settings)
+		require.NoError(t, err)
+		assert.Equal(t, plan, again, "a plan is reproducible")
+		assert.Len(t, plan.Hash, 64)
+		assert.Equal(t, [4]any{f.target.Id, "model-a", "v1", 16}, [4]any{plan.ReferenceID, plan.ModelKey, plan.MethodVersion, plan.Sessions})
+		assert.Equal(t, LineupPoolOptions{SessionsPerBatch: 8, Batches: 2, MaxUSD: f.settings.RegistrationMaxUSD}, plan.Options)
+		assert.Equal(t, RegistrationSettings{Concurrency: 1, RequestTimeoutSeconds: 10, GenerationTimeoutSeconds: f.settings.GenerationTimeoutSeconds}, plan.Settings)
+		require.Len(t, plan.Steps, 2)
+		assert.Equal(t, [2]string{"lineup_script", "lineup_rollout"}, [2]string{plan.Steps[0].Name, plan.Steps[1].Name})
+		assert.Equal(t, [3]int{16, 4 * (2 + 3 + 4 + 5), 72}, [3]int{plan.Steps[0].Requests, plan.Steps[1].Requests, plan.Requests})
+		assert.Positive(t, plan.CostUSD)
+		assert.InDelta(t, plan.Steps[0].CostUSD+plan.Steps[1].CostUSD, plan.CostUSD, 1e-12)
+		defaults, err := PlanLineupPool(f.target, LineupPoolOptions{}, &f.settings)
+		require.NoError(t, err)
+		assert.Equal(t, LineupPoolOptions{SessionsPerBatch: f.settings.LineupSessionsPerBatch, Batches: f.settings.LineupBatches, MaxUSD: f.settings.RegistrationMaxUSD},
+			defaults.Options, "zero options take the settings")
+		assert.NotEqual(t, plan.Hash, defaults.Hash)
+
+		bounds := "Registration option {{name}} must be between {{min}} and {{max}}"
+		refusals := []struct {
+			name string
+			ref  *model.FpReference
+			opts LineupPoolOptions
+			key  string
+			opt  string
+		}{
+			{"discriminator", f.disc, opts, "Discriminator reference {{id}} cannot be registered as a model", ""},
+			{"fewer sessions than a batch needs", f.target, LineupPoolOptions{SessionsPerBatch: 7, Batches: 2}, bounds, "lineup_sessions_per_batch"},
+			{"too many sessions", f.target, LineupPoolOptions{SessionsPerBatch: 201, Batches: 2}, bounds, "lineup_sessions_per_batch"},
+			{"negative batches", f.target, LineupPoolOptions{SessionsPerBatch: 8, Batches: -1}, bounds, "lineup_batches"},
+			{"too many batches", f.target, LineupPoolOptions{SessionsPerBatch: 8, Batches: 21}, bounds, "lineup_batches"},
+			{"negative budget", f.target, LineupPoolOptions{SessionsPerBatch: 8, Batches: 2, MaxUSD: -1}, bounds, "max_usd"},
+			{"NaN budget", f.target, LineupPoolOptions{SessionsPerBatch: 8, Batches: 2, MaxUSD: math.NaN()}, bounds, "max_usd"},
+		}
+		for _, c := range refusals {
+			_, err := PlanLineupPool(c.ref, c.opts, &f.settings)
+			key, params := fpMessageKey(t, err)
+			assert.Equal(t, c.key, key, c.name)
+			if c.opt != "" {
+				assert.Equal(t, c.opt, params["name"], c.name)
+			}
+		}
+
+		run, err := NewLineupPoolRun(f.target, plan)
+		require.NoError(t, err)
+		assert.Equal(t, [7]any{model.FpRunKindLineupPool, model.FpBudgetLineLineupPool, "model-a", f.target.Id, "v1", model.FpRunStatusPending, model.FpLogIndexNone},
+			[7]any{run.Kind, run.BudgetLine, run.ModelKey, run.ReferenceId, run.MethodVersion, run.Status, run.LogIndex})
+		require.NoError(t, model.CreateFpRun(run))
+
+		// The reference stops answering in the second chunk. The first chunk
+		// of 8 sessions took 36 requests: 8 scripts, 2 more for session 1's
+		// and 1 for session 2's; 25 replies, the 2+4+5+2+3+4+5 of sessions
+		// 0 and 2 to 7, one less for session 3 (one reply and 3 failed ones
+		// instead of 5) and one more for session 4 (a failed first reply).
+		src.failAfter.Store(40)
+		err = RunRegistration(ctx, run.Id, nil)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", key)
+		failed := getRun(run.Id)
+		assert.Equal(t, model.FpRunStatusFailed, failed.Status)
+		var progress RegistrationProgress
+		require.NoError(t, common.UnmarshalJsonStr(failed.Progress, &progress))
+		assert.Equal(t, []string{stepLineupPlan, "lineup_g001"}, progress.Completed)
+		assert.Equal(t, 36, progress.Requests)
+		var lineupBatches int64
+		require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("layer = ?", LayerLineup).Count(&lineupBatches).Error)
+		assert.Zero(t, lineupBatches, "no batch before the last step")
+
+		// The resumed run makes the second chunk's 8 scripts and 28 replies
+		// only.
+		src.failAfter.Store(0)
+		before := src.calls.Load()
+		var reports [][2]int
+		require.NoError(t, RunRegistration(ctx, run.Id, func(done, total int) { reports = append(reports, [2]int{done, total}) }))
+		assert.Equal(t, int64(8+28), src.calls.Load()-before, "the resumed run did not repeat the committed chunk")
+		done := getRun(run.Id)
+		assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
+		assert.Empty(t, done.Error)
+		require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
+		assert.Equal(t, []string{stepLineupPlan, "lineup_g001", "lineup_g002", stepLineupBatches}, progress.Completed)
+		assert.Equal(t, 72, progress.Requests)
+		require.NotEmpty(t, reports)
+		assert.Equal(t, [2]int{72, 72}, reports[len(reports)-1], "progress reaches 100 percent at the end")
+		assert.Positive(t, done.CostEstimate)
+		assert.LessOrEqual(t, done.CostEstimate, plan.MaxUSD)
+		assert.Positive(t, done.TokensUsed)
+		assert.True(t, strings.HasPrefix(string(done.LayerResults), "fpenc:v1:"), "the working state holds the sessions and is sealed")
+		var batchIDs []string
+		require.NoError(t, common.UnmarshalJsonStr(string(done.BatchIds), &batchIDs))
+		require.Len(t, batchIDs, 2)
+		for _, text := range []string{done.Progress, string(done.BatchIds), string(done.LayerResults)} {
+			assert.NotContains(t, text, "Please help")
+			assert.NotContains(t, text, "short answer")
+		}
+		// Scripts are generation requests, replies answers of the LINEUP
+		// limit: each with its own output limit and timeout.
+		profile, err := ReferenceProfileOf(f.target)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{profile.Limits.Generation, profile.Limits.Lineup}, [2]int{src.scriptMax, src.replyMax})
+		assert.InDelta(t, float64(f.settings.GenerationTimeoutSeconds), src.scriptLeft.Seconds(), 5)
+		assert.InDelta(t, 10, src.replyLeft.Seconds(), 5)
+		assert.LessOrEqual(t, src.replyLeft, 10*time.Second)
+		assert.Zero(t, src.badHistory, "every reply was asked with the session's conversation so far")
+		require.NoError(t, RunRegistration(ctx, run.Id, nil), "a succeeded run is left alone")
+		assert.Equal(t, before+8+28, src.calls.Load())
+
+		plain, err := Open(string(done.LayerResults))
+		require.NoError(t, err)
+		var state registrationState
+		require.NoError(t, common.Unmarshal(plain, &state))
+		require.NotNil(t, state.Lineup)
+		require.Len(t, state.Lineup.Sessions, 16)
+		langs := map[string]string{}
+		for _, topic := range probe.LineupTopics {
+			langs[topic.Text] = topic.Lang
+		}
+		dropped, topics := map[int]string{}, map[string]bool{}
+		for i, s := range state.Lineup.Sessions {
+			assert.Equal(t, lineupSessionTurns(i), s.Turns, "session %d", i)
+			assert.Equal(t, langs[s.Topic], s.Lang, "session %d has a topic of the list in its language", i)
+			assert.False(t, topics[s.Topic], "session %d has a topic of its own", i)
+			topics[s.Topic] = true
+			if s.Dropped != "" {
+				dropped[i] = s.Dropped
+			}
+		}
+		assert.Equal(t, map[int]string{1: lineupDroppedScript, 3: lineupDroppedRollout}, dropped)
+
+		// The probe results hold the counts of every committed request and
+		// no text: 19 scripts (15 parsed) and 53 replies, 4 of them empty.
+		rows, err := model.ListFpProbeResults(run.Id, LayerLineup, "")
+		require.NoError(t, err)
+		results := map[string][2]int{}
+		for _, row := range rows {
+			c := results[row.Source]
+			c[0]++
+			if row.Valid {
+				c[1]++
+			}
+			results[row.Source] = c
+			assert.NotContains(t, row.AnswerNorm+row.Category+row.Envelope, "session")
+		}
+		assert.Equal(t, map[string][2]int{sourceLineupScript: {19, 15}, sourceLineupRollout: {53, 49}}, results)
+
+		// The batches: the 14 complete sessions in order, 8 and 6, each turn
+		// the script's message with the reference's reply, the last reply
+		// empty; sealed and matching their Merkle roots (OpenBatch).
+		contents := map[string][]LineupSession{}
+		var kept []int
+		for i, id := range batchIDs {
+			row := batchByID(t, id)
+			assert.Equal(t, [5]any{LayerLineup, "model-a", model.FpBatchStatusDraft, int64(0), int64(0)},
+				[5]any{row.Layer, row.ModelKey, row.Status, row.ReviewedAt, row.BaselineId}, "batch %d", i)
+			assert.NotContains(t, string(row.Content), "Please help", "the batch is sealed")
+			content, err := OpenBatch(row)
+			require.NoError(t, err)
+			assert.Equal(t, "v1", content.MethodVersion)
+			sessions, err := content.LineupSessions()
+			require.NoError(t, err)
+			assert.Len(t, sessions, []int{8, 6}[i])
+			contents[id] = sessions
+			for _, s := range sessions {
+				m := fakeLineupSession.FindStringSubmatch(s.Turns[0].User)
+				require.NotNil(t, m)
+				n, _ := strconv.Atoi(m[1])
+				kept = append(kept, n)
+				assert.Equal(t, state.Lineup.Sessions[n].ID, s.ID)
+				require.Len(t, s.Turns, lineupSessionTurns(n))
+				for turn, tt := range s.Turns {
+					reply := ""
+					if turn < len(s.Turns)-1 {
+						reply = lineupPoolReply(n, turn+1)
+					}
+					assert.Equal(t, LineupTurn{User: lineupPoolUser(n, turn+1), Assistant: reply}, tt, "session %d turn %d", n, turn+1)
+				}
+			}
+		}
+		assert.Equal(t, []int{0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, kept, "sessions 1 and 3 were dropped, 2 and 4 retried")
+
+		// Root's spot check.
+		a, b := batchIDs[0], batchIDs[1]
+		review, err := GetLineupReview(a)
+		require.NoError(t, err)
+		assert.Equal(t, LineupReview{BatchID: a, ModelKey: "model-a", CreatedAt: batchByID(t, a).CreatedAt, Sessions: contents[a]}, *review)
+		eligible := func(id string) string {
+			t.Helper()
+			_, ok, reason, err := CommitEligible(model.DB, batchByID(t, id))
+			require.NoError(t, err)
+			assert.False(t, ok)
+			return reason
+		}
+		assert.Equal(t, CommitReasonNotReviewed, eligible(a), "an unreviewed LINEUP batch is never committed")
+
+		fcRow, _, err := BuildBatch("model-a", "v1", []probe.FCQuestion{{ID: "q1", Prompt: "Pick a colour. One word only.", Categories: []string{"red", "blue"}, Separate: 1}})
+		require.NoError(t, err)
+		require.NoError(t, model.CreateFpProbeBatch(model.DB, fcRow))
+		notReview := "Probe batch {{batch_id}} is not a LINEUP batch awaiting review"
+		for name, id := range map[string]string{"an FC batch": fcRow.BatchId, "an unknown batch": "0123456789abcdef0123456789abcdef", "a trailing space": a + " "} {
+			_, err := GetLineupReview(id)
+			key, params := fpMessageKey(t, err)
+			assert.Equal(t, [2]any{notReview, id}, [2]any{key, params["batch_id"]}, name)
+			_, err = ReviewLineupBatch(id, LineupReviewDecision{Approve: true}, 7)
+			key, _ = fpMessageKey(t, err)
+			assert.Equal(t, notReview, key, name)
+		}
+		for name, decision := range map[string]LineupReviewDecision{
+			"neither":         {},
+			"both":            {Approve: true, Drop: []string{contents[a][0].ID}},
+			"unknown session": {Drop: []string{"0123456789abcdef"}},
+		} {
+			_, err := ReviewLineupBatch(a, decision, 7)
+			key, _ := fpMessageKey(t, err)
+			assert.Equal(t, "Invalid parameters", key, name)
+		}
+		assert.Equal(t, [2]any{model.FpBatchStatusDraft, int64(0)}, [2]any{batchByID(t, a).Status, batchByID(t, a).ReviewedAt}, "a refused decision changes nothing")
+
+		rebuilt, err := ReviewLineupBatch(a, LineupReviewDecision{Approve: true}, 7)
+		require.NoError(t, err)
+		assert.Empty(t, rebuilt)
+		approved := batchByID(t, a)
+		assert.Equal(t, [3]any{model.FpBatchStatusDraft, 7, approved.BatchId}, [3]any{approved.Status, approved.ReviewedBy, a})
+		assert.Positive(t, approved.ReviewedAt)
+		_, err = ReviewLineupBatch(a, LineupReviewDecision{Approve: true}, 7)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, notReview, key, "a batch is reviewed once")
+		_, err = GetLineupReview(a)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, notReview, key)
+		assert.Equal(t, CommitReasonNoAuditBaseline, eligible(a), "a reviewed batch waits for the model's logged audit baseline")
+
+		// Dropping a session discards the draft (its row stays) and rebuilds
+		// the rest under a new id and nonce, unreviewed.
+		oldContent, err := OpenBatch(batchByID(t, b))
+		require.NoError(t, err)
+		rebuilt, err = ReviewLineupBatch(b, LineupReviewDecision{Drop: []string{contents[b][0].ID}}, 7)
+		require.NoError(t, err)
+		require.NotEmpty(t, rebuilt)
+		assert.NotEqual(t, b, rebuilt)
+		assert.Equal(t, model.FpBatchStatusDiscarded, batchByID(t, b).Status)
+		fresh := batchByID(t, rebuilt)
+		assert.Equal(t, [6]any{LayerLineup, "model-a", model.FpBatchStatusDraft, int64(0), 0, 5},
+			[6]any{fresh.Layer, fresh.ModelKey, fresh.Status, fresh.ReviewedAt, fresh.ReviewedBy, fresh.ItemCount})
+		freshContent, err := OpenBatch(fresh)
+		require.NoError(t, err)
+		assert.NotEqual(t, oldContent.Nonce, freshContent.Nonce)
+		assert.Equal(t, oldContent.MethodVersion, freshContent.MethodVersion)
+		sessions, err := freshContent.LineupSessions()
+		require.NoError(t, err)
+		assert.Equal(t, contents[b][1:], sessions)
+		assert.Equal(t, CommitReasonNotReviewed, eligible(rebuilt))
+		_, err = GetLineupReview(b)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, notReview, key, "a discarded batch is not reviewed")
+
+		// One more leaves 4 sessions, fewer than an audit draws (4 turns and
+		// a spare): the draft is discarded and nothing is rebuilt.
+		rebuilt, err = ReviewLineupBatch(rebuilt, LineupReviewDecision{Drop: []string{contents[b][1].ID}}, 7)
+		require.NoError(t, err)
+		assert.Empty(t, rebuilt)
+		var statuses []string
+		require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("layer = ?", LayerLineup).Order("id").Pluck("status", &statuses).Error)
+		assert.Equal(t, []string{model.FpBatchStatusDraft, model.FpBatchStatusDiscarded, model.FpBatchStatusDiscarded}, statuses)
+
+		// A run whose reference changed after its plan was confirmed sends
+		// nothing; under a method without an audit suite nothing is planned
+		// and a confirmed plan is stale.
+		plan, err = PlanLineupPool(f.target, opts, &f.settings)
+		require.NoError(t, err)
+		stale, err := NewLineupPoolRun(f.target, plan)
+		require.NoError(t, err)
+		require.NoError(t, model.CreateFpRun(stale))
+		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.target.Id).Update("price_output_per_m", 12).Error)
+		before = src.calls.Load()
+		err = RunRegistration(ctx, stale.Id, nil)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, "The estimate has changed, please review it again", key)
+		assert.Equal(t, model.FpRunStatusFailed, getRun(stale.Id).Status)
+		assert.Equal(t, before, src.calls.Load(), "nothing was sent")
+
+		noAudit := CurrentMethodDefinition(&f.settings)
+		noAudit.Suite.Audit = nil
+		_, err = ActivateMethod(noAudit, CurrentDeps().Now().Unix())
+		require.NoError(t, err)
+		_, err = PlanLineupPool(f.target, opts, &f.settings)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, errNoAuditSuite, key)
+		_, err = NewLineupPoolRun(f.target, plan)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, "The estimate has changed, please review it again", key)
+	})
+
+	t.Run("audit turns", func(t *testing.T) {
+		rt := newAuditRunTest(t)
+		site := &emptyLineupSite{fakeAuditSite: rt.site}
+		previous := newAuditedExecutor
+		newAuditedExecutor = func(*model.FpAuditAccount, *operation_setting.FingerprintSetting, Deps, ClientProfile) (auditedExecutor, E2ETarget, error) {
+			return site, E2ETarget{Origin: "https://api.example.com"}, nil
+		}
+		t.Cleanup(func() { newAuditedExecutor = previous })
+		created := rt.newRun(t, model.FpRunKindE2E, rt.log.now.Load())
+		rt.runToEnd(t, model.FpRunKindE2E, created.Id)
+		run := rt.run(t, created.Id)
+		assert.Equal(t, model.FpRunStatusSucceeded, run.Status)
+		require.True(t, site.emptied.Load())
+
+		record := rt.record(t, run)
+		require.NotNil(t, record.Lineup)
+		require.Len(t, record.Lineup.Turns, 5, "four turns and the spare")
+		seed, err := strconv.ParseUint(record.Seed, 16, 64)
+		require.NoError(t, err)
+		sum := sha256.Sum256([]byte(fakeLineupReply))
+		replyHash := hex.EncodeToString(sum[:])
+		valid := map[int]float64{}
+		for _, turn := range record.Lineup.Turns {
+			if !turn.Valid {
+				assert.Equal(t, AnswerInvalidEmpty, turn.Reason)
+				assert.Empty(t, turn.Scores)
+				assert.Empty(t, turn.ReplySHA256)
+				continue
+			}
+			require.Len(t, turn.Scores, 5)
+			assert.Equal(t, probe.LineupU(turn.Scores, 0, AuditStream(seed, "lineup", turn.Seq)), turn.U, "turn %d: u comes from the run's stream of the turn", turn.Seq)
+			assert.Equal(t, slices.Repeat([]string{replyHash}, 5), turn.ReplySHA256, "the audited reply and the 4 references'")
+			valid[turn.Seq] = turn.U
+		}
+		assert.Len(t, valid, 4)
+		assert.Equal(t, [2]int{4, 1}, [2]int{record.Lineup.Result.K, record.Lineup.Result.Invalid})
+		assert.Equal(t, int64(4*4), rt.ref.calls.Load(), "an invalid turn makes no reference call")
+		assert.NotContains(t, string(run.LayerResults), "garden plan", "no reply text is stored")
+
+		requests, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		// The spare, planned conditional, was activated (made an ordinary
+		// row) and sent; without the invalid turn it is not (TestAuditRunEndToEnd).
+		turns := 0
+		for _, r := range requests {
+			if r.ParentSeq == 0 && r.Layer == LayerLineup {
+				turns++
+				assert.False(t, r.Conditional, "row %d", r.Seq)
+				assert.Equal(t, model.FpRunRequestStatusAnswered, r.Status, "row %d", r.Seq)
+			}
+		}
+		assert.Equal(t, 5, turns)
+		results, err := model.ListFpProbeResults(run.Id, LayerLineup, "")
+		require.NoError(t, err)
+		ranks := map[int]float64{}
+		for _, r := range results {
+			if r.Valid {
+				ranks[r.RequestIdx] = r.RankU
+			}
+		}
+		assert.Equal(t, valid, ranks, "each valid turn's result keeps its u")
+	})
+}
+
+// TestDeriveBaselineFCEmptyInvalid derives, without any upstream request, a
+// baseline whose FC layer treats empty answers as invalid from one
+// registered under the legacy rule, which counted them in the other
+// category (dr §15, §21 item 13): the registration answered every seventh
+// FC ask blank, and its baseline and answers are rewritten as the legacy
+// rule left them. The derivation drops the blanks from the counts, the
+// layouts and the sample count, so it gives back what the registration
+// computed under the invalid rule, keeps the question ids under new batch
+// ids that carry the new baseline's id, discards the old drafts (their rows
+// stay), makes the new baseline active and the old one superseded, and
+// calibrates it again. It is refused for a logged baseline, a batch that
+// is no longer a draft, a created transparency log, a baseline that is not
+// active or stale or has no FC layer, and a method without an audit suite.
+func TestDeriveBaselineFCEmptyInvalid(t *testing.T) {
+	f := newRegistrationFixture(t)
+	f.sources["model-a"].fcBlankEvery = 7
+	opts := f.options
+	opts.Layers = []string{LayerL1, LayerKBF, LayerFC}
+	_, run := f.startRun(t, opts)
+	require.NoError(t, RunRegistration(context.Background(), run.Id, nil))
+	run, err := model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	original, err := model.GetFpBaseline(run.BaselineId)
+	require.NoError(t, err)
+	require.Equal(t, model.FpBaselineStatusActive, original.Status)
+	var registered BaselineData
+	require.NoError(t, common.UnmarshalJsonStr(string(original.Data), &registered))
+	require.NotNil(t, registered.FC)
+	require.NotNil(t, registered.KBF)
+	assert.Equal(t, FCEmptyRuleInvalid, registered.FC.EmptyRule)
+	var questions [][]probe.FCQuestion
+	for _, id := range registered.FC.BatchIDs {
+		content, err := OpenBatch(batchByID(t, id))
+		require.NoError(t, err)
+		qs, err := content.FCQuestions()
+		require.NoError(t, err)
+		questions = append(questions, qs)
+	}
+	require.NotEmpty(t, questions)
+
+	// The legacy rule: the blank answers valid, in the other category, and
+	// counted in the reference row; no rule stated; the sample count with
+	// them. Each of the 8 questions had 2 blank derivation answers (asks 7
+	// and 14), 3 blank reference answers (21, 28, 35) and 3 blank holdout
+	// answers (42, 49, 56).
+	rows, err := model.ListFpProbeResults(run.Id, LayerFC, "")
+	require.NoError(t, err)
+	legacyCounts := map[string][]int{}
+	for id, counts := range registered.FC.Counts {
+		legacyCounts[id] = slices.Clone(counts)
+	}
+	blanks := 0
+	for _, row := range rows {
+		if row.Valid || row.AnswerNorm != "" || !isTargetAuditAnswer(row) {
+			continue
+		}
+		blanks++
+		if counts, ok := legacyCounts[row.ProbeId]; ok && row.Source == sourceFCReference {
+			counts[len(counts)-1]++
+		}
+		require.NoError(t, model.DB.Model(&model.FpProbeResult{}).Where("id = ?", row.Id).
+			Updates(map[string]any{"valid": true, "category": probe.FCOther}).Error)
+	}
+	assert.Equal(t, 8*(2+3+3), blanks)
+	legacy := registered
+	legacyFC := *registered.FC
+	legacyFC.EmptyRule, legacyFC.Counts = "", legacyCounts
+	legacy.FC = &legacyFC
+	legacyText, err := common.Marshal(legacy)
+	require.NoError(t, err)
+	require.NotContains(t, string(legacyText), "empty_rule")
+	require.NoError(t, model.UpdateFpBaseline(original.Id, map[string]any{"data": model.LongText(legacyText), "sample_count": original.SampleCount + blanks}))
+
+	// From here on no upstream may be called.
+	deps := *configuredDeps.Load()
+	executors := 0
+	deps.NewExecutor = func(*model.FpReference) (ProbeExecutor, error) {
+		executors++
+		return nil, errors.New("no upstream request is allowed")
+	}
+	Configure(deps)
+	sent := f.sources["model-a"].calls.Load() + f.sources["model-b"].calls.Load()
+
+	notDerivable := "Baseline {{id}} cannot be derived: it has been published or its batches are no longer drafts"
+	noFC := "Baseline {{id}} cannot be derived: only an active or stale baseline with an FC fingerprint can"
+	setBaseline := func(fields map[string]any) func() {
+		return func() { require.NoError(t, model.UpdateFpBaseline(original.Id, fields)) }
+	}
+	setBatch := func(status string) func() {
+		return func() {
+			require.NoError(t, model.DB.Model(&model.FpProbeBatch{}).Where("batch_id = ?", registered.FC.BatchIDs[0]).Update("status", status).Error)
+		}
+	}
+	noFCData := legacy
+	noFCData.FC = nil
+	noFCText, err := common.Marshal(noFCData)
+	require.NoError(t, err)
+	refusals := []struct {
+		name         string
+		change, undo func()
+		key          string
+	}{
+		{"logged", setBaseline(map[string]any{"log_index": int64(3)}), setBaseline(map[string]any{"log_index": model.FpLogIndexNone}), notDerivable},
+		{"a published FC batch", setBatch(model.FpBatchStatusCommitted), setBatch(model.FpBatchStatusDraft), notDerivable},
+		{"the transparency log exists", func() {
+			require.NoError(t, model.DB.Create(&model.FpLogState{Id: model.FpLogStateID, Origin: "example.com/log"}).Error)
+		}, func() {
+			require.NoError(t, model.DB.Delete(&model.FpLogState{}, model.FpLogStateID).Error)
+		}, notDerivable},
+		{"superseded", setBaseline(map[string]any{"status": model.FpBaselineStatusSuperseded}), setBaseline(map[string]any{"status": model.FpBaselineStatusActive}), noFC},
+		{"building", setBaseline(map[string]any{"status": model.FpBaselineStatusBuilding}), setBaseline(map[string]any{"status": model.FpBaselineStatusActive}), noFC},
+		{"no FC layer", setBaseline(map[string]any{"data": model.LongText(noFCText)}), setBaseline(map[string]any{"data": model.LongText(legacyText)}), noFC},
+		{"no audit suite", func() {
+			noAudit := CurrentMethodDefinition(&f.settings)
+			noAudit.Suite.Audit = nil
+			_, err := ActivateMethod(noAudit, CurrentDeps().Now().Unix())
+			require.NoError(t, err)
+		}, func() {
+			_, err := ActivateMethod(CurrentMethodDefinition(&f.settings), CurrentDeps().Now().Unix())
+			require.NoError(t, err)
+		}, errNoAuditSuite},
+	}
+	for _, c := range refusals {
+		c.change()
+		_, err := DeriveBaselineFCEmptyInvalid(context.Background(), original.Id)
+		key, _ := fpMessageKey(t, err)
+		assert.Equal(t, c.key, key, c.name)
+		c.undo()
+	}
+	var baselines int64
+	require.NoError(t, model.DB.Model(&model.FpBaseline{}).Count(&baselines).Error)
+	assert.Equal(t, int64(1), baselines, "a refusal creates nothing")
+	active, err := model.GetActiveFpMethodVersion()
+	require.NoError(t, err)
+	require.NotEqual(t, "v1", active.Version, "the method was activated again under a new version")
+
+	derivedID, err := DeriveBaselineFCEmptyInvalid(context.Background(), original.Id)
+	require.NoError(t, err)
+	assert.Zero(t, executors, "no executor was built")
+	assert.Equal(t, sent, f.sources["model-a"].calls.Load()+f.sources["model-b"].calls.Load(), "no upstream request")
+
+	old, err := model.GetFpBaseline(original.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusSuperseded, old.Status)
+	assert.Equal(t, string(legacyText), string(old.Data), "the old baseline is left as it was")
+	derived, err := model.GetFpBaseline(derivedID)
+	require.NoError(t, err)
+	assert.Equal(t, [8]any{model.FpBaselineStatusActive, "model-a", original.ReferenceId, original.SourceType, original.CapturedAt, original.RegistrationRunId, original.SampleCount, active.Version},
+		[8]any{derived.Status, derived.ModelKey, derived.ReferenceId, derived.SourceType, derived.CapturedAt, derived.RegistrationRunId, derived.SampleCount, derived.MethodVersion},
+		"the blanks leave the sample count")
+	assert.Equal(t, model.FpLogIndexNone, derived.LogIndex)
+
+	var got struct {
+		BaselineData
+		Derivation *BaselineDerivation `json:"derivation"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(string(derived.Data), &got))
+	assert.Equal(t, &BaselineDerivation{FromBaselineID: original.Id, Rule: FCEmptyInvalidRule, At: derived.CreatedAt}, got.Derivation)
+	assert.Equal(t, [4]any{registered.L1, registered.KBF, registered.Discriminators, registered.MethodVersion},
+		[4]any{got.L1, got.KBF, got.Discriminators, got.MethodVersion}, "everything but the FC layer is copied")
+	fc := got.FC
+	require.NotNil(t, fc)
+	assert.Equal(t, FCEmptyRuleInvalid, fc.EmptyRule)
+	assert.Equal(t, registered.FC.Counts, fc.Counts, "the counts without the blanks")
+	assert.NotEqual(t, legacyCounts, fc.Counts)
+	assert.Equal(t, [6]int{registered.FC.Questions, registered.FC.Dropped, registered.FC.DerivationSamples, registered.FC.ReferenceSamples, registered.FC.HoldoutSamples, registered.FC.SubstituteSamples},
+		[6]int{fc.Questions, fc.Dropped, fc.DerivationSamples, fc.ReferenceSamples, fc.HoldoutSamples, fc.SubstituteSamples})
+	require.Len(t, fc.BatchIDs, len(registered.FC.BatchIDs))
+	for i, id := range fc.BatchIDs {
+		assert.NotEqual(t, registered.FC.BatchIDs[i], id)
+		row := batchByID(t, id)
+		assert.Equal(t, [4]any{LayerFC, "model-a", model.FpBatchStatusDraft, derivedID}, [4]any{row.Layer, row.ModelKey, row.Status, row.BaselineId})
+		content, err := OpenBatch(row)
+		require.NoError(t, err)
+		qs, err := content.FCQuestions()
+		require.NoError(t, err)
+		assert.Equal(t, questions[i], qs, "the same questions with the layouts the registration derived without the blanks")
+		_, _, reason, err := CommitEligible(model.DB, row)
+		require.NoError(t, err)
+		assert.Equal(t, CommitReasonBaselineNotLogged, reason, "listed by the derived baseline")
+		discarded := batchByID(t, registered.FC.BatchIDs[i])
+		assert.Equal(t, [2]any{model.FpBatchStatusDiscarded, original.Id}, [2]any{discarded.Status, discarded.BaselineId}, "the old draft is discarded, its row kept")
+	}
+	for _, id := range registered.KBF.BatchIDs {
+		row := batchByID(t, id)
+		assert.Equal(t, [2]any{model.FpBatchStatusDraft, original.Id}, [2]any{row.Status, row.BaselineId}, "the KBF batches are untouched")
+		_, _, reason, err := CommitEligible(model.DB, row)
+		require.NoError(t, err)
+		assert.Equal(t, CommitReasonBaselineNotLogged, reason, "the derived baseline lists the KBF batches")
+	}
+
+	// The calibration ran again from the stored answers: with the blanks
+	// invalid again it is the registration's.
+	var before, after CalibrationReport
+	require.NoError(t, common.UnmarshalJsonStr(string(original.Calibration), &before))
+	require.NoError(t, common.UnmarshalJsonStr(string(derived.Calibration), &after))
+	assert.Equal(t, [2]any{derivedID, active.Version}, [2]any{after.BaselineID, after.MethodVersion})
+	assert.Equal(t, before.Honest, after.Honest)
+	assert.Equal(t, before.Substitution, after.Substitution)
+	assert.Positive(t, after.Honest.PassRate)
+	originalEvals, err := model.ListFpEvalResults(original.Id)
+	require.NoError(t, err)
+	derivedEvals, err := model.ListFpEvalResults(derivedID)
+	require.NoError(t, err)
+	require.Len(t, derivedEvals, len(originalEvals))
+	for i, e := range derivedEvals {
+		assert.Equal(t, [4]any{originalEvals[i].Scenario, originalEvals[i].N, active.Version, derivedID}, [4]any{e.Scenario, e.N, e.MethodVersion, e.BaselineId})
+	}
+	_, err = DeriveBaselineFCEmptyInvalid(context.Background(), original.Id)
+	key, _ := fpMessageKey(t, err)
+	assert.Equal(t, noFC, key, "the superseded baseline is not derived again")
+}
+
+// batchByID reads a probe batch with its content.
+func batchByID(t *testing.T, id string) *model.FpProbeBatch {
+	t.Helper()
+	row, err := model.GetFpProbeBatchByBatchID(id)
+	require.NoError(t, err)
+	return row
 }
 
 // TestCalibrationHonestControl checks the calibration on a
