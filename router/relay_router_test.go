@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -5531,6 +5532,8 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 // fingerprintDiffUpstream answers the four client protocols of the
 // no-special-branch test with fixed synthetic replies and records every
 // request it receives. The Messages reply without a stream reports no usage.
+// The Responses stream stays open after its last event until the relay
+// closes it.
 type fingerprintDiffUpstream struct {
 	mu       sync.Mutex
 	received []fingerprintDiffUpstreamRequest
@@ -5591,6 +5594,18 @@ func (u *fingerprintDiffUpstream) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("Content-Type", "text/event-stream")
 	}
 	_, _ = io.WriteString(w, reply)
+	if r.URL.Path != "/v1/responses" || !request.Stream {
+		return
+	}
+	// Hold the Responses stream open after response.completed, so the relay
+	// always ends it at that event (end_reason "done") and never at an EOF
+	// that races with it. The relay then closes the upstream body, which
+	// ends this handler; the timer only bounds a relay that never does.
+	_ = http.NewResponseController(w).Flush()
+	select {
+	case <-r.Context().Done():
+	case <-time.After(30 * time.Second):
+	}
 }
 
 // take returns the requests received since the last call.
@@ -5634,10 +5649,13 @@ func (o *fingerprintDiffObserver) take() []relaycommon.UsageObservation {
 // policy, the origin-locked client) to the real relay router, for the four
 // client protocols with and without a stream, with fingerprint audits off
 // and on, and with the passive observer registered at sampling 1.0 in both
-// arms. The upstream receives the same bytes, the clients get the same
-// answers, and billing writes the same rows apart from the user and token
-// identity. After rotation the new audit account is still ordinary, and the
-// revoked and retired keys get the same 401 as any deleted key. The account
+// arms. Every model has a lower-priority standby channel, and the first
+// pass is funded above the wallet trust threshold, the rotated pass below
+// it (pre-consume and settlement). The upstream receives the same bytes
+// from the same channel, the clients get the same answers (a relayed 0/0
+// usage is cleared as missing in both), and billing writes the same rows
+// apart from the user and token identity. After rotation the new audit
+// account is still ordinary, and the revoked and retired keys get the same 401 as any deleted key. The account
 // routes record exactly their operation audit rows, without a secret, and
 // a misspelt member is refused before anything is written.
 //
@@ -5679,7 +5697,14 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	common.LogConsumeEnabled, common.DataExportEnabled, constant.CountToken, common.BatchUpdateEnabled = true, true, true, false
 	common.QuotaForNewUser, common.RetryTimes, setting.ModelRequestRateLimitEnabled, constant.StreamingTimeout = 0, 0, false, 30
 	relaycommon.SetUsageObservationEnabled(true)
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	// The wallet trust threshold is $10: the first pass is funded above it
+	// (no pre-consume), the rotated pass below it (pre-consume, then the
+	// settlement of the difference), so both billing branches are compared.
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false", "quota_setting.trust_quota_usd": "10"}))
+	const trustedFunding, preConsumeFunding = 50_000_000, 2_000_000
+	trustThreshold := operation_setting.GetQuotaSetting().TrustQuotaUSD * common.QuotaPerUnit
+	require.Greater(t, float64(trustedFunding), trustThreshold)
+	require.Less(t, float64(preConsumeFunding), trustThreshold)
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"fp-diff-gpt":1.25,"fp-diff-gpt-sid":1.25,"fp-diff-messages":1.5,"fp-diff-gemini":0.75}`))
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"fp-diff-gpt":4,"fp-diff-gpt-sid":4,"fp-diff-messages":5,"fp-diff-gemini":3}`))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
@@ -5687,6 +5712,10 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	upstream := &fingerprintDiffUpstream{}
 	upstreamServer := httptest.NewServer(upstream)
 	t.Cleanup(upstreamServer.Close)
+	// Each model has a primary channel (priority 10) and an eligible standby
+	// of the same type and upstream with its own key (priority 0): a branch
+	// that sent one account to another channel would show in the log's
+	// channel id and in the upstream key. channelIDs holds the primaries.
 	channelIDs := map[string]int{}
 	for _, spec := range []struct {
 		name, model, settings string
@@ -5698,10 +5727,18 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 		// An OpenAI channel that sends the gateway's safety_identifier.
 		{"fp-diff-openai-sid", "fp-diff-gpt-sid", `{"send_safety_identifier":true}`, constant.ChannelTypeOpenAI},
 	} {
-		channel := model.Channel{Name: spec.name, Key: "upstream-key-" + spec.name, Status: common.ChannelStatusEnabled, Type: spec.channelType, Group: "default", Models: spec.model, BaseURL: &upstreamServer.URL, OtherSettings: spec.settings}
-		require.NoError(t, model.DB.Create(&channel).Error)
-		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: spec.model, Group: "default", Enabled: true}).Error)
-		channelIDs[spec.model] = channel.Id
+		for _, tier := range []struct {
+			suffix   string
+			priority int64
+		}{{"", 10}, {"-standby", 0}} {
+			priority := tier.priority
+			channel := model.Channel{Name: spec.name + tier.suffix, Key: "upstream-key-" + spec.name + tier.suffix, Status: common.ChannelStatusEnabled, Type: spec.channelType, Group: "default", Models: spec.model, BaseURL: &upstreamServer.URL, OtherSettings: spec.settings, Priority: &priority}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: spec.model, Group: "default", Enabled: true, Priority: &priority}).Error)
+			if tier.suffix == "" {
+				channelIDs[spec.model] = channel.Id
+			}
+		}
 	}
 
 	// The production routes (the admin API, the relay and the host protocol
@@ -5774,7 +5811,6 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	assert.Contains(t, refused.Body.String(), `unknown field \"usernme\"`)
 	assert.Equal(t, before, rowCounts(t))
 
-	const funding = 50_000_000
 	// diffArm is one side of the comparison: an account and the executor
 	// that sends as it.
 	type diffArm struct {
@@ -5782,7 +5818,7 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 		key             string
 		executor        *fingerprint.EndToEndExecutor
 	}
-	auditArm := func(t *testing.T, accountID int64) diffArm {
+	auditArm := func(t *testing.T, accountID int64, funding int) diffArm {
 		t.Helper()
 		account, err := model.GetFpAuditAccount(accountID)
 		require.NoError(t, err)
@@ -5799,7 +5835,7 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	// ordinaryArm makes a user as "Add user" makes one and a token with the
 	// fields of a new dashboard token (AddToken), in the audit account's
 	// group, funded as the audit account is.
-	ordinaryArm := func(t *testing.T, username string) diffArm {
+	ordinaryArm := func(t *testing.T, username string, funding int) diffArm {
 		t.Helper()
 		password, err := common.GenerateRandomCharsKey(32)
 		require.NoError(t, err)
@@ -5832,6 +5868,12 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 		for i, arm := range []diffArm{a, b} {
 			require.NoError(t, model.DB.First(&users[i], arm.userID).Error)
 			require.NoError(t, model.DB.First(&tokens[i], arm.tokenID).Error)
+			// The blanked members are there, and the key has the shape of
+			// every generated key.
+			assert.NotEmpty(t, users[i].AffCode)
+			assert.NotEmpty(t, users[i].Password)
+			assert.Positive(t, users[i].CreatedAt)
+			assert.Len(t, tokens[i].Key, 48)
 			users[i].Id, users[i].Username, users[i].DisplayName, users[i].Password, users[i].AffCode, users[i].CreatedAt = 0, "", "", "", "", 0
 			tokens[i].Id, tokens[i].UserId, tokens[i].Key, tokens[i].CreatedTime, tokens[i].AccessedTime = 0, 0, "", 0, 0
 		}
@@ -5841,12 +5883,16 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	send := func(t *testing.T, arm diffArm, req fingerprint.ProbeRequest) fingerprint.ProbeResponse {
 		t.Helper()
 		response, err := arm.executor.Do(context.Background(), req)
-		require.NoError(t, err)
-		select {
-		case <-served:
-		case <-time.After(30 * time.Second):
-			require.FailNow(t, "the relay router did not finish the request")
+		// Wait for the relay to finish a request it received before failing,
+		// so a failed send leaves no signal behind for the next one.
+		if err == nil || response.RequestSent {
+			select {
+			case <-served:
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "the relay router did not finish the request")
+			}
 		}
+		require.NoError(t, err)
 		return response
 	}
 	// normalizedAnswer is what a client can compare of two answers: the
@@ -5961,7 +6007,12 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 		{"chat stream", fingerprint.ProtocolOpenAIChat, "fp-diff-gpt", true},
 		{"responses", fingerprint.ProtocolOpenAIResponses, "fp-diff-gpt", false},
 		{"responses stream", fingerprint.ProtocolOpenAIResponses, "fp-diff-gpt", true},
+		// The Messages upstream reports no usage without a stream. The
+		// Messages client gets that body as it is; the chat client gets the
+		// 0/0 usage new-api builds for it, which the executor clears as
+		// missing (dx §1.5).
 		{"messages without usage", fingerprint.ProtocolAnthropic, "fp-diff-messages", false},
+		{"chat from a messages channel without usage", fingerprint.ProtocolOpenAIChat, "fp-diff-messages", false},
 		{"messages stream", fingerprint.ProtocolAnthropic, "fp-diff-messages", true},
 		{"gemini", fingerprint.ProtocolGemini, "fp-diff-gemini", false},
 		{"gemini stream", fingerprint.ProtocolGemini, "fp-diff-gemini", true},
@@ -6005,12 +6056,30 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 					assert.Equal(t, channelIDs[tc.model], ra.log.ChannelId)
 					assert.Equal(t, channelIDs[tc.model], rb.log.ChannelId)
 
-					// 4. The same answer; the Messages reply without usage
-					// reaches the client as missing usage (dx §1.5).
-					assert.Equal(t, normalizedAnswer(ra.response), normalizedAnswer(rb.response))
-					if tc.protocol == fingerprint.ProtocolAnthropic && !tc.stream {
-						assert.Equal(t, fingerprint.ProbeUsage{}, ra.response.Usage)
-						assert.Equal(t, fingerprint.ProbeUsage{}, rb.response.Usage)
+					// 4. The same answer. Without upstream usage the
+					// Messages client sees no usage, and the relayed 0/0 of
+					// the chat client is cleared as missing (UsageZeroed);
+					// every other answer reports its usage.
+					answers := [2]fingerprint.ProbeResponse{normalizedAnswer(ra.response), normalizedAnswer(rb.response)}
+					if tc.protocol == fingerprint.ProtocolOpenAIChat && tc.model == "fp-diff-messages" {
+						// new-api builds this chat body from the Messages
+						// reply and stamps created with its own clock, which
+						// can tick between the two arms; the rest stays exact.
+						created := regexp.MustCompile(`"created":\d+,`)
+						for i := range answers {
+							require.Len(t, created.FindAll(answers[i].Body, -1), 1)
+							answers[i].Body = created.ReplaceAll(answers[i].Body, []byte(`"created":0,`))
+						}
+					}
+					assert.Equal(t, answers[0], answers[1])
+					noUsage := tc.model == "fp-diff-messages" && !tc.stream
+					for _, response := range []fingerprint.ProbeResponse{ra.response, rb.response} {
+						assert.Equal(t, noUsage && tc.protocol != fingerprint.ProtocolAnthropic, response.UsageZeroed)
+						if noUsage {
+							assert.Equal(t, fingerprint.ProbeUsage{}, response.Usage)
+						} else {
+							assert.NotNil(t, response.Usage.Output)
+						}
 					}
 
 					// 5. The consume log rows, apart from the user and token
@@ -6031,7 +6100,7 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 					}
 					assert.Equal(t, rows[0], rows[1])
 					assert.Equal(t, others[0], others[1])
-					if tc.protocol == fingerprint.ProtocolAnthropic && !tc.stream {
+					if noUsage {
 						// Upstream reported no usage, so nothing was charged.
 						assert.Zero(t, ra.log.Quota)
 					} else {
@@ -6073,8 +6142,8 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 
 	// A is made through the admin route, B as an ordinary user.
 	accountID, created := admin(t, "/api/fingerprints/admin/audit-accounts", `{"username":"fpdiffaudit","group":"default","token_name":"fp-diff","token_group":""}`)
-	a := auditArm(t, accountID)
-	b := ordinaryArm(t, "fpdiffuser")
+	a := auditArm(t, accountID, trustedFunding)
+	b := ordinaryArm(t, "fpdiffuser", trustedFunding)
 	t.Run("audit account and ordinary user", func(t *testing.T) { comparePass(t, a, b) })
 
 	// Rotation: A gets a new user and token and its old token is revoked;
@@ -6082,8 +6151,8 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	// old token deleted.
 	rotatedID, rotated := admin(t, fmt.Sprintf("/api/fingerprints/admin/audit-accounts/%d/rotate", accountID), `{"username":"fpdiffaudit2","token_name":"fp-diff"}`)
 	assert.Contains(t, rotated, `"old_token_revoked":true`)
-	rotatedA := auditArm(t, rotatedID)
-	rotatedB := ordinaryArm(t, "fpdiffuser2")
+	rotatedA := auditArm(t, rotatedID, preConsumeFunding)
+	rotatedB := ordinaryArm(t, "fpdiffuser2", preConsumeFunding)
 	require.NoError(t, model.DeleteTokenById(b.tokenID, b.userID))
 	t.Run("revoked keys get the same 401", func(t *testing.T) { assert.Equal(t, unauthorized(t, a), unauthorized(t, b)) })
 	t.Run("rotated audit account and ordinary user", func(t *testing.T) { comparePass(t, rotatedA, rotatedB) })
