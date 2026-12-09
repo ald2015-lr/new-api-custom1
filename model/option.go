@@ -323,6 +323,9 @@ func validateOptionValue(key string, value string) error {
 	if operation_setting.IsGroupBillingOptionKey(key) {
 		return operation_setting.ValidateGroupBillingOption(key, value)
 	}
+	if operation_setting.IsFingerprintOptionKey(key) {
+		return operation_setting.ValidateFingerprintOption(key, value)
+	}
 	if operation_setting.IsModelSquareOptionKey(key) {
 		return operation_setting.ValidateModelSquareOption(key, value)
 	}

@@ -47,6 +47,10 @@ const (
 	// request, which differs from the base URL for absolute Advanced Custom routes
 	// and for adaptors that build official endpoints themselves.
 	ContextKeyUpstreamRequestOrigin ContextKey = "upstream_request_origin"
+	// ContextKeyUpstreamRequestIDClass is the format class of the last upstream
+	// response's request id (never the id itself), set while the passive usage
+	// observation is on.
+	ContextKeyUpstreamRequestIDClass ContextKey = "upstream_request_id_class"
 
 	ContextKeyAutoGroup           ContextKey = "auto_group"
 	ContextKeyAutoGroupIndex      ContextKey = "auto_group_index"

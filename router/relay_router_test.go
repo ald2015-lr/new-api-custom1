@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -41,6 +43,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -55,6 +58,23 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestMain runs the package with the passive usage observer registered at
+// sampling rate 1.0 when FP_TEST_OBSERVER=1, so the whole suite proves that
+// observing every reply changes no response, settlement or log.
+func TestMain(m *testing.M) {
+	if os.Getenv("FP_TEST_OBSERVER") == "1" {
+		service.RegisterRelayUsageObserver(fpTestObserver{})
+		relaycommon.SetUsageObservationEnabled(true)
+	}
+	os.Exit(m.Run())
+}
+
+// fpTestObserver samples every reply, asks for its texts and drops it.
+type fpTestObserver struct{}
+
+func (fpTestObserver) Sample(string) (bool, bool)           { return true, true }
+func (fpTestObserver) Observe(relaycommon.UsageObservation) {}
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)
@@ -3225,6 +3245,13 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
+// setupRelayRouterTestDB opens the test's database through model.InitDB, as
+// the gateway does, and uses it for the logs too. By default it is an
+// in-memory SQLite database of the test's own. TEST_RELAY_ROUTER_DIALECT=mysql
+// or postgres runs the test on the database that TEST_MYSQL_DSN or
+// TEST_POSTGRES_DSN names instead, which must be empty when each test starts:
+// the test's tables are dropped after it, so the next test finds it empty
+// again.
 func setupRelayRouterTestDB(t *testing.T) {
 	t.Helper()
 
@@ -3236,13 +3263,30 @@ func setupRelayRouterTestDB(t *testing.T) {
 	originalLogDatabaseType := common.LogDatabaseType()
 	originalSQLDSN, hadSQLDSN := os.LookupEnv("SQL_DSN")
 
+	dialect := cmp.Or(os.Getenv("TEST_RELAY_ROUTER_DIALECT"), "sqlite")
+	dsn := "local"
+	switch dialect {
+	case "sqlite":
+	case "mysql", "postgres":
+		envName := "TEST_" + strings.ToUpper(dialect) + "_DSN"
+		dsn = os.Getenv(envName)
+		require.NotEmpty(t, dsn, "TEST_RELAY_ROUTER_DIALECT=%s needs %s naming an empty database", dialect, envName)
+	default:
+		t.Fatalf("TEST_RELAY_ROUTER_DIALECT must be sqlite, mysql or postgres, not %q", dialect)
+	}
 	common.IsMasterNode = false
 	common.RedisEnabled = false
 	common.SQLitePath = fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, os.Setenv("SQL_DSN", "local"))
+	require.NoError(t, os.Setenv("SQL_DSN", dsn))
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
+	common.SetLogDatabaseType(common.MainDatabaseType())
+	if dialect != "sqlite" {
+		tables, err := model.DB.Migrator().GetTables()
+		require.NoError(t, err)
+		require.Empty(t, tables, "TEST_RELAY_ROUTER_DIALECT=%s needs an empty database", dialect)
+	}
 	// A shared in-memory SQLite database lives only while one of its
 	// connections is open, and the pool closes each connection after
 	// SQL_MAX_LIFETIME (60s by default), which a long test outlives under
@@ -3266,6 +3310,17 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
 		}
 	})
+	if dialect != "sqlite" {
+		// Runs before the cleanup above closes the connections.
+		db := model.DB
+		t.Cleanup(func() {
+			tables, err := db.Migrator().GetTables()
+			require.NoError(t, err)
+			for _, table := range tables {
+				require.NoError(t, db.Migrator().DropTable(table))
+			}
+		})
+	}
 }
 
 // upstreamQuotaBody is new-api's own answer when the account a channel uses
@@ -5945,5 +6000,676 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 			require.True(t, ok)
 			assert.NotContains(t, adminInfo, "reject_reason", "the next channel answered with candidates")
 		})
+	}
+}
+
+// fingerprintDiffUpstream answers the four client protocols of the
+// no-special-branch test with fixed synthetic replies and records every
+// request it receives. The Messages reply without a stream reports no usage.
+// The Responses stream stays open after its last event until the relay
+// closes it.
+type fingerprintDiffUpstream struct {
+	mu       sync.Mutex
+	received []fingerprintDiffUpstreamRequest
+}
+
+// fingerprintDiffUpstreamRequest is one request as the upstream received it.
+type fingerprintDiffUpstreamRequest struct {
+	Method, Path, Query string
+	Header              http.Header
+	Body                []byte
+}
+
+func (u *fingerprintDiffUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	u.mu.Lock()
+	u.received = append(u.received, fingerprintDiffUpstreamRequest{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Header: r.Header.Clone(), Body: body})
+	u.mu.Unlock()
+	var request struct {
+		Stream bool `json:"stream"`
+	}
+	_ = common.Unmarshal(body, &request)
+	reply := ""
+	switch {
+	case strings.HasSuffix(r.URL.Path, ":generateContent"):
+		reply = `{"candidates":[{"content":{"role":"model","parts":[{"text":"Synthetic answer."}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"totalTokenCount":18},"modelVersion":"fp-diff-gemini","responseId":"fp-diff-response"}`
+	case strings.HasSuffix(r.URL.Path, ":streamGenerateContent"):
+		reply = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Synthetic \"}]},\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":11,\"totalTokenCount\":11},\"modelVersion\":\"fp-diff-gemini\",\"responseId\":\"fp-diff-response\"}\n\n" +
+			"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"answer.\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7,\"totalTokenCount\":18},\"modelVersion\":\"fp-diff-gemini\",\"responseId\":\"fp-diff-response\"}\n\n"
+	case r.URL.Path == "/v1/chat/completions" && !request.Stream:
+		reply = `{"id":"chatcmpl-fp-diff","object":"chat.completion","created":1700000000,"model":"fp-diff-gpt","choices":[{"index":0,"message":{"role":"assistant","content":"Synthetic answer."},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}`
+	case r.URL.Path == "/v1/chat/completions":
+		reply = "data: {\"id\":\"chatcmpl-fp-diff\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fp-diff-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Synthetic \"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"id\":\"chatcmpl-fp-diff\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fp-diff-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer.\"},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: {\"id\":\"chatcmpl-fp-diff\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fp-diff-gpt\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n" +
+			"data: [DONE]\n\n"
+	case r.URL.Path == "/v1/responses" && !request.Stream:
+		reply = `{"id":"resp_fp_diff","object":"response","created_at":1700000000,"status":"completed","model":"fp-diff-gpt","output":[{"type":"message","id":"msg_fp_diff","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Synthetic answer.","annotations":[]}]}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}`
+	case r.URL.Path == "/v1/responses":
+		reply = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_fp_diff\",\"object\":\"response\",\"created_at\":1700000000,\"status\":\"in_progress\",\"model\":\"fp-diff-gpt\",\"output\":[]}}\n\n" +
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_fp_diff\",\"output_index\":0,\"content_index\":0,\"delta\":\"Synthetic answer.\"}\n\n" +
+			"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_fp_diff\",\"object\":\"response\",\"created_at\":1700000000,\"status\":\"completed\",\"model\":\"fp-diff-gpt\",\"output\":[{\"type\":\"message\",\"id\":\"msg_fp_diff\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Synthetic answer.\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7,\"total_tokens\":18}}}\n\n"
+	case r.URL.Path == "/v1/messages" && !request.Stream:
+		reply = `{"id":"msg_fp_diff","type":"message","role":"assistant","model":"fp-diff-messages","content":[{"type":"text","text":"Synthetic answer."}],"stop_reason":"end_turn","stop_sequence":null}`
+	case r.URL.Path == "/v1/messages":
+		reply = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fp_diff\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fp-diff-messages\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\n" +
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Synthetic answer.\"}}\n\n" +
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":7}}\n\n" +
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if strings.HasPrefix(reply, "{") {
+		w.Header().Set("Content-Type", "application/json")
+	} else {
+		w.Header().Set("Content-Type", "text/event-stream")
+	}
+	_, _ = io.WriteString(w, reply)
+	if r.URL.Path != "/v1/responses" || !request.Stream {
+		return
+	}
+	// Hold the Responses stream open after response.completed, so the relay
+	// always ends it at that event (end_reason "done") and never at an EOF
+	// that races with it. The relay then closes the upstream body, which
+	// ends this handler; the timer only bounds a relay that never does.
+	_ = http.NewResponseController(w).Flush()
+	select {
+	case <-r.Context().Done():
+	case <-time.After(30 * time.Second):
+	}
+}
+
+// take returns the requests received since the last call.
+func (u *fingerprintDiffUpstream) take() []fingerprintDiffUpstreamRequest {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	received := u.received
+	u.received = nil
+	return received
+}
+
+// fingerprintDiffObserver is the passive usage observer of the
+// no-special-branch test: it samples every reply (rate 1.0), asks for the
+// prompt texts and records each observation.
+type fingerprintDiffObserver struct {
+	mu           sync.Mutex
+	observations []relaycommon.UsageObservation
+}
+
+func (o *fingerprintDiffObserver) Sample(string) (bool, bool) { return true, true }
+
+func (o *fingerprintDiffObserver) Observe(s relaycommon.UsageObservation) {
+	o.mu.Lock()
+	o.observations = append(o.observations, s)
+	o.mu.Unlock()
+}
+
+// take returns the observations recorded since the last call.
+func (o *fingerprintDiffObserver) take() []relaycommon.UsageObservation {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	observations := o.observations
+	o.observations = nil
+	return observations
+}
+
+// The fingerprint audit account takes no special branch in the gateway
+// (dx §2.9). An audit account made through the real admin routes and an
+// ordinary user with the same group, token shape and balance send the same
+// probes through the real EndToEndExecutor (same client profile, lab
+// policy, the origin-locked client) to the real relay router, for the four
+// client protocols with and without a stream, with fingerprint audits off
+// and on, and with the passive observer registered at sampling 1.0 in both
+// arms. Every model has a lower-priority standby channel, and the first
+// pass is funded above the wallet trust threshold, the rotated pass below
+// it (pre-consume and settlement). The upstream receives the same bytes
+// from the same channel, the clients get the same answers (a relayed 0/0
+// usage is cleared as missing in both), and billing writes the same rows
+// apart from the user and token identity. After rotation the new audit
+// account is still ordinary, and the revoked and retired keys get the same 401 as any deleted key. The account
+// routes record exactly their operation audit rows, without a secret, and
+// a misspelt member is refused before anything is written.
+//
+// Scope: this proves equal relay-path behaviour (middleware, distributor,
+// relay, billing, logs, the passive observer) for identical configuration,
+// also after rotation. Configuration that targets a user id (group
+// whitelist, operator hooks, future sentinel aliases) is by design outside
+// it, and there is no static import guard.
+func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	useFingerprintRouterTest(t, model.DB)
+	require.NoError(t, model.DB.AutoMigrate(&model.Log{}, &model.QuotaData{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	t.Setenv(fingerprint.DataKeyEnv, strings.Repeat("ab", 32))
+	logConsume, dataExport, countToken, batchUpdate := common.LogConsumeEnabled, common.DataExportEnabled, constant.CountToken, common.BatchUpdateEnabled
+	newUserQuota, retryTimes, modelLimit, streamingTimeout := common.QuotaForNewUser, common.RetryTimes, setting.ModelRequestRateLimitEnabled, constant.StreamingTimeout
+	savedRatios, savedCompletionRatios, savedGroupRatios := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
+	savedOptions := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		savedOptions[key] = value
+		return nil
+	}))
+	observer := &fingerprintDiffObserver{}
+	previousObserver, observing := service.RegisterRelayUsageObserver(observer), relaycommon.UsageObservationEnabled()
+	t.Cleanup(func() {
+		// Quota reminders finish on gopool workers.
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		service.RegisterRelayUsageObserver(previousObserver)
+		relaycommon.SetUsageObservationEnabled(observing)
+		fingerprint.Configure(fingerprint.Deps{})
+		common.LogConsumeEnabled, common.DataExportEnabled, constant.CountToken, common.BatchUpdateEnabled = logConsume, dataExport, countToken, batchUpdate
+		common.QuotaForNewUser, common.RetryTimes, setting.ModelRequestRateLimitEnabled, constant.StreamingTimeout = newUserQuota, retryTimes, modelLimit, streamingTimeout
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(savedCompletionRatios))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedGroupRatios))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
+	})
+	// Consume logs and quota_data are written at once (no batch update).
+	common.LogConsumeEnabled, common.DataExportEnabled, constant.CountToken, common.BatchUpdateEnabled = true, true, true, false
+	common.QuotaForNewUser, common.RetryTimes, setting.ModelRequestRateLimitEnabled, constant.StreamingTimeout = 0, 0, false, 30
+	relaycommon.SetUsageObservationEnabled(true)
+	// The wallet trust threshold is $10: the first pass is funded above it
+	// (no pre-consume), the rotated pass below it (pre-consume, then the
+	// settlement of the difference), so both billing branches are compared.
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false", "quota_setting.trust_quota_usd": "10"}))
+	const trustedFunding, preConsumeFunding = 50_000_000, 2_000_000
+	trustThreshold := operation_setting.GetQuotaSetting().TrustQuotaUSD * common.QuotaPerUnit
+	require.Greater(t, float64(trustedFunding), trustThreshold)
+	require.Less(t, float64(preConsumeFunding), trustThreshold)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"fp-diff-gpt":1.25,"fp-diff-gpt-sid":1.25,"fp-diff-messages":1.5,"fp-diff-gemini":0.75}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"fp-diff-gpt":4,"fp-diff-gpt-sid":4,"fp-diff-messages":5,"fp-diff-gemini":3}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	upstream := &fingerprintDiffUpstream{}
+	upstreamServer := httptest.NewServer(upstream)
+	t.Cleanup(upstreamServer.Close)
+	// Each model has a primary channel (priority 10) and an eligible standby
+	// of the same type and upstream with its own key (priority 0): a branch
+	// that sent one account to another channel would show in the log's
+	// channel id and in the upstream key. channelIDs holds the primaries.
+	channelIDs := map[string]int{}
+	for _, spec := range []struct {
+		name, model, settings string
+		channelType           int
+	}{
+		{"fp-diff-openai", "fp-diff-gpt", "", constant.ChannelTypeOpenAI},
+		{"fp-diff-anthropic", "fp-diff-messages", "", constant.ChannelTypeAnthropic},
+		{"fp-diff-gemini", "fp-diff-gemini", "", constant.ChannelTypeGemini},
+		// An OpenAI channel that sends the gateway's safety_identifier.
+		{"fp-diff-openai-sid", "fp-diff-gpt-sid", `{"send_safety_identifier":true}`, constant.ChannelTypeOpenAI},
+	} {
+		for _, tier := range []struct {
+			suffix   string
+			priority int64
+		}{{"", 10}, {"-standby", 0}} {
+			priority := tier.priority
+			channel := model.Channel{Name: spec.name + tier.suffix, Key: "upstream-key-" + spec.name + tier.suffix, Status: common.ChannelStatusEnabled, Type: spec.channelType, Group: "default", Models: spec.model, BaseURL: &upstreamServer.URL, OtherSettings: spec.settings, Priority: &priority}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: spec.model, Group: "default", Enabled: true, Priority: &priority}).Error)
+			if tier.suffix == "" {
+				channelIDs[spec.model] = channel.Id
+			}
+		}
+	}
+
+	// The production routes (the admin API, the relay and the host protocol
+	// routes that serve POST /v1/responses) behind a real listener, as the
+	// executor needs one; served signals each request the engine finished,
+	// settlement included.
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetApiRouter(engine)
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	served := make(chan struct{}, 8)
+	relayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		engine.ServeHTTP(w, r)
+		served <- struct{}{}
+	}))
+	t.Cleanup(relayServer.Close)
+	// The production end-to-end wiring with the lab origin: the
+	// origin-locked client of the lab policy. The host group check is not on
+	// the relay path; accepting the group keeps the controller out of it.
+	fingerprint.Configure(fingerprint.Deps{
+		E2ELabOrigin: relayServer.URL,
+		NewE2EClient: func(target fingerprint.E2ETarget) (*http.Client, error) {
+			return service.NewOriginLockedFetchHTTPClient(target.Origin, true, true)
+		},
+		AuditGroupCheck: func(string, string) error { return nil },
+	})
+	profile := fingerprint.ClientProfiles(nil)[0]
+
+	// The admin routes, called by root with an ops:write access token.
+	rootID, rootToken := createRouterTokenUser(t, model.DB, "fp-diff-root", common.RoleRootUser, "ops:write")
+	admin := func(t *testing.T, path, body string) (int64, string) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+rootToken)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var answer struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Account struct {
+					ID int64 `json:"id"`
+				} `json:"account"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &answer), response.Body.String())
+		require.True(t, answer.Success, response.Body.String())
+		return answer.Data.Account.ID, response.Body.String()
+	}
+	rowCounts := func(t *testing.T) [3]int64 {
+		t.Helper()
+		var counts [3]int64
+		require.NoError(t, model.DB.Model(&model.User{}).Unscoped().Count(&counts[0]).Error)
+		require.NoError(t, model.DB.Model(&model.Token{}).Unscoped().Count(&counts[1]).Error)
+		require.NoError(t, model.DB.Model(&model.FpAuditAccount{}).Count(&counts[2]).Error)
+		return counts
+	}
+
+	// Strict decoding (ds §9, ASVS 2.2.1): a misspelt member is refused
+	// before provisioning writes anything.
+	before := rowCounts(t)
+	request := httptest.NewRequest(http.MethodPost, "/api/fingerprints/admin/audit-accounts", strings.NewReader(`{"usernme":"fpdiffaudit","group":"default","token_name":"fp-diff","token_group":""}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+rootToken)
+	refused := httptest.NewRecorder()
+	engine.ServeHTTP(refused, request)
+	assert.Contains(t, refused.Body.String(), `"success":false`)
+	assert.Contains(t, refused.Body.String(), `unknown field \"usernme\"`)
+	assert.Equal(t, before, rowCounts(t))
+
+	// diffArm is one side of the comparison: an account and the executor
+	// that sends as it.
+	type diffArm struct {
+		userID, tokenID int
+		key             string
+		executor        *fingerprint.EndToEndExecutor
+	}
+	auditArm := func(t *testing.T, accountID int64, funding int) diffArm {
+		t.Helper()
+		account, err := model.GetFpAuditAccount(accountID)
+		require.NoError(t, err)
+		_, err = model.AdjustUserQuota(account.UserId, common.RoleRootUser, "add", funding)
+		require.NoError(t, err)
+		token, err := model.GetTokenById(account.TokenId)
+		require.NoError(t, err)
+		executor, target, err := fingerprint.NewAuditAccountExecutor(account, operation_setting.GetFingerprintSetting(), fingerprint.CurrentDeps(), profile)
+		require.NoError(t, err)
+		require.Equal(t, fingerprint.OriginPolicyLab, target.Policy)
+		t.Cleanup(executor.Close)
+		return diffArm{userID: account.UserId, tokenID: account.TokenId, key: token.Key, executor: executor}
+	}
+	// ordinaryArm makes a user as "Add user" makes one and a token with the
+	// fields of a new dashboard token (AddToken), in the audit account's
+	// group, funded as the audit account is.
+	ordinaryArm := func(t *testing.T, username string, funding int) diffArm {
+		t.Helper()
+		password, err := common.GenerateRandomCharsKey(32)
+		require.NoError(t, err)
+		user := model.User{Username: username, Password: password, DisplayName: username, Role: common.RoleCommonUser, Group: "default"}
+		require.NoError(t, user.Insert(0))
+		key, err := common.GenerateKey()
+		require.NoError(t, err)
+		now := common.GetTimestamp()
+		token := model.Token{UserId: user.Id, Name: "fp-diff", Key: key, CreatedTime: now, AccessedTime: now, ExpiredTime: -1, UnlimitedQuota: true, AllowUserQuotaQuery: true}
+		require.NoError(t, token.Insert())
+		_, err = model.AdjustUserQuota(user.Id, common.RoleRootUser, "add", funding)
+		require.NoError(t, err)
+		deps := fingerprint.CurrentDeps()
+		target, err := fingerprint.ResolveE2ETarget(operation_setting.GetFingerprintSetting(), deps)
+		require.NoError(t, err)
+		client, err := deps.NewE2EClient(target)
+		require.NoError(t, err)
+		executor, err := fingerprint.NewEndToEndExecutor(fingerprint.E2EConfig{Target: target, TokenKey: key, Profile: profile}, client)
+		require.NoError(t, err)
+		t.Cleanup(executor.Close)
+		return diffArm{userID: user.Id, tokenID: token.Id, key: key, executor: executor}
+	}
+	// assertOrdinaryRows checks assertion 1: the user rows are equal but for
+	// the id, the names, the password, the aff code value and the times; the
+	// token rows but for the id, the user id, the key and the times.
+	assertOrdinaryRows := func(t *testing.T, a, b diffArm) {
+		t.Helper()
+		var users [2]model.User
+		var tokens [2]model.Token
+		for i, arm := range []diffArm{a, b} {
+			require.NoError(t, model.DB.First(&users[i], arm.userID).Error)
+			require.NoError(t, model.DB.First(&tokens[i], arm.tokenID).Error)
+			// The blanked members are there, and the key has the shape of
+			// every generated key.
+			assert.NotEmpty(t, users[i].AffCode)
+			assert.NotEmpty(t, users[i].Password)
+			assert.Positive(t, users[i].CreatedAt)
+			assert.Len(t, tokens[i].Key, 48)
+			users[i].Id, users[i].Username, users[i].DisplayName, users[i].Password, users[i].AffCode, users[i].CreatedAt = 0, "", "", "", "", 0
+			tokens[i].Id, tokens[i].UserId, tokens[i].Key, tokens[i].CreatedTime, tokens[i].AccessedTime = 0, 0, "", 0, 0
+		}
+		assert.Equal(t, users[0], users[1])
+		assert.Equal(t, tokens[0], tokens[1])
+	}
+	send := func(t *testing.T, arm diffArm, req fingerprint.ProbeRequest) fingerprint.ProbeResponse {
+		t.Helper()
+		response, err := arm.executor.Do(context.Background(), req)
+		// Wait for the relay to finish a request it received before failing,
+		// so a failed send leaves no signal behind for the next one.
+		if err == nil || response.RequestSent {
+			select {
+			case <-served:
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "the relay router did not finish the request")
+			}
+		}
+		require.NoError(t, err)
+		return response
+	}
+	// normalizedAnswer is what a client can compare of two answers: the
+	// whole probe response, raw body and every stream event byte for byte,
+	// with only its timings zeroed and new-api's per-request id (the
+	// x-oneapi-request-id header, and wherever an error message quotes it)
+	// replaced by a placeholder. Nothing else is dropped: the synthetic
+	// upstream answers both arms with the same bytes, so ids and creation
+	// times in the relayed documents must match as well.
+	normalizedAnswer := func(response fingerprint.ProbeResponse) fingerprint.ProbeResponse {
+		requestID := response.Headers["x-oneapi-request-id"]
+		redact := func(text string) string {
+			if requestID == "" {
+				return text
+			}
+			return strings.ReplaceAll(text, requestID, "<request-id>")
+		}
+		response.Headers = maps.Clone(response.Headers)
+		delete(response.Headers, "x-oneapi-request-id")
+		response.Body = []byte(redact(string(response.Body)))
+		events := make([]fingerprint.SSEEvent, 0, len(response.SSEEvents))
+		for _, event := range response.SSEEvents {
+			events = append(events, fingerprint.SSEEvent{Name: event.Name, Data: redact(event.Data)})
+		}
+		response.SSEEvents = events
+		if response.Error != nil {
+			upstreamError := *response.Error
+			upstreamError.Message = redact(upstreamError.Message)
+			response.Error = &upstreamError
+		}
+		response.TTFT, response.Latency = 0, 0
+		return response
+	}
+
+	// diffResult is what one request of an arm left behind.
+	type diffResult struct {
+		response    fingerprint.ProbeResponse
+		upstream    fingerprintDiffUpstreamRequest
+		log         model.Log
+		other       map[string]any
+		observation relaycommon.UsageObservation
+		// delta is the change of the user's quota, used quota and request
+		// count and of the token's used and remaining quota.
+		delta [5]int
+	}
+	balances := func(t *testing.T, arm diffArm) [5]int {
+		t.Helper()
+		var user model.User
+		var token model.Token
+		require.NoError(t, model.DB.First(&user, arm.userID).Error)
+		require.NoError(t, model.DB.First(&token, arm.tokenID).Error)
+		return [5]int{user.Quota, user.UsedQuota, user.RequestCount, token.UsedQuota, token.RemainQuota}
+	}
+	run := func(t *testing.T, arm diffArm, req fingerprint.ProbeRequest) diffResult {
+		t.Helper()
+		upstream.take()
+		observer.take()
+		before := balances(t, arm)
+		var result diffResult
+		result.response = send(t, arm, req)
+		require.Equal(t, http.StatusOK, result.response.Status, string(result.response.Body))
+		text, invalid := fingerprint.AnswerText(result.response, nil)
+		require.Empty(t, invalid)
+		require.Equal(t, "Synthetic answer.", text)
+		requestID := result.response.Headers["x-oneapi-request-id"]
+		require.NotEmpty(t, requestID)
+		received := upstream.take()
+		require.Len(t, received, 1)
+		result.upstream = received[0]
+		observations := observer.take()
+		require.Len(t, observations, 1, "one observation per settled request")
+		result.observation = observations[0]
+		var logs []model.Log
+		require.NoError(t, model.LOG_DB.Where("request_id = ?", requestID).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		require.Equal(t, model.LogTypeConsume, logs[0].Type)
+		result.log = logs[0]
+		other, err := common.StrToMap(result.log.Other)
+		require.NoError(t, err)
+		result.other = other
+		after := balances(t, arm)
+		for i := range result.delta {
+			result.delta[i] = after[i] - before[i]
+		}
+		return result
+	}
+	quotaDataTotals := func(t *testing.T, userID int) map[string][5]int64 {
+		t.Helper()
+		var rows []model.QuotaData
+		require.NoError(t, model.DB.Where("user_id = ?", userID).Find(&rows).Error)
+		totals := map[string][5]int64{}
+		for _, row := range rows {
+			key := fmt.Sprintf("%s/%s/%d/%s", row.ModelName, row.UseGroup, row.ChannelID, row.NodeName)
+			total := totals[key]
+			total[0] += int64(row.Count)
+			total[1] += int64(row.Quota)
+			total[2] += int64(row.TokenUsed)
+			total[3] += row.CacheReadTokens
+			total[4] += row.CacheCreationTokens
+			totals[key] = total
+		}
+		return totals
+	}
+
+	cases := []struct {
+		name     string
+		protocol fingerprint.Protocol
+		model    string
+		stream   bool
+	}{
+		{"chat", fingerprint.ProtocolOpenAIChat, "fp-diff-gpt", false},
+		{"chat stream", fingerprint.ProtocolOpenAIChat, "fp-diff-gpt", true},
+		{"responses", fingerprint.ProtocolOpenAIResponses, "fp-diff-gpt", false},
+		{"responses stream", fingerprint.ProtocolOpenAIResponses, "fp-diff-gpt", true},
+		// The Messages upstream reports no usage without a stream. The
+		// Messages client gets that body as it is; the chat client gets the
+		// 0/0 usage new-api builds for it, which the executor clears as
+		// missing (dx §1.5).
+		{"messages without usage", fingerprint.ProtocolAnthropic, "fp-diff-messages", false},
+		{"chat from a messages channel without usage", fingerprint.ProtocolOpenAIChat, "fp-diff-messages", false},
+		{"messages stream", fingerprint.ProtocolAnthropic, "fp-diff-messages", true},
+		{"gemini", fingerprint.ProtocolGemini, "fp-diff-gemini", false},
+		{"gemini stream", fingerprint.ProtocolGemini, "fp-diff-gemini", true},
+		// The one documented difference (D9): an OpenAI channel with
+		// send_safety_identifier on sends each user's own identifier.
+		{"chat with safety_identifier", fingerprint.ProtocolOpenAIChat, "fp-diff-gpt-sid", false},
+	}
+	probe := func(protocol fingerprint.Protocol, modelName string, stream bool) fingerprint.ProbeRequest {
+		return fingerprint.ProbeRequest{
+			Protocol: protocol, Model: modelName, Stream: stream, MaxTokens: 64,
+			Messages: []fingerprint.ProbeMessage{{Role: fingerprint.RoleUser, Content: "Synthetic probe: name one primary color."}},
+		}
+	}
+	// comparePass sends every case as a and as b, with fingerprint audits
+	// off and on, and checks assertions 1 to 8 of dx §2.9 between them.
+	comparePass := func(t *testing.T, a, b diffArm) {
+		assertOrdinaryRows(t, a, b)
+		for _, enabled := range []bool{false, true} {
+			setFingerprintRouterOptions(t, enabled, false)
+			for _, tc := range cases {
+				t.Run(fmt.Sprintf("%s enabled=%t", tc.name, enabled), func(t *testing.T) {
+					req := probe(tc.protocol, tc.model, tc.stream)
+					ra, rb := run(t, a, req), run(t, b, req)
+
+					// 2. The upstream request: same method, path, query,
+					// headers (the channel key included) and body bytes.
+					ua, ub := ra.upstream, rb.upstream
+					if tc.model == "fp-diff-gpt-sid" {
+						ida, idb := relaycommon.GatewaySafetyIdentifier(a.userID), relaycommon.GatewaySafetyIdentifier(b.userID)
+						require.NotEqual(t, ida, idb)
+						require.Contains(t, string(ua.Body), `"safety_identifier":"`+ida+`"`)
+						require.Contains(t, string(ub.Body), `"safety_identifier":"`+idb+`"`)
+						ua.Body = bytes.ReplaceAll(ua.Body, []byte(ida), []byte("<safety-identifier>"))
+						ub.Body = bytes.ReplaceAll(ub.Body, []byte(idb), []byte("<safety-identifier>"))
+					}
+					assert.Equal(t, ua, ub)
+					assert.NotContains(t, string(ra.upstream.Body)+string(rb.upstream.Body), a.key)
+					assert.NotContains(t, string(ra.upstream.Body)+string(rb.upstream.Body), b.key)
+
+					// 3. The same channel answered.
+					assert.Equal(t, channelIDs[tc.model], ra.log.ChannelId)
+					assert.Equal(t, channelIDs[tc.model], rb.log.ChannelId)
+
+					// 4. The same answer. Without upstream usage the
+					// Messages client sees no usage, and the relayed 0/0 of
+					// the chat client is cleared as missing (UsageZeroed);
+					// every other answer reports its usage.
+					answers := [2]fingerprint.ProbeResponse{normalizedAnswer(ra.response), normalizedAnswer(rb.response)}
+					if tc.protocol == fingerprint.ProtocolOpenAIChat && tc.model == "fp-diff-messages" {
+						// new-api builds this chat body from the Messages
+						// reply and stamps created with its own clock, which
+						// can tick between the two arms; the rest stays exact.
+						created := regexp.MustCompile(`"created":\d+,`)
+						for i := range answers {
+							require.Len(t, created.FindAll(answers[i].Body, -1), 1)
+							answers[i].Body = created.ReplaceAll(answers[i].Body, []byte(`"created":0,`))
+						}
+					}
+					assert.Equal(t, answers[0], answers[1])
+					noUsage := tc.model == "fp-diff-messages" && !tc.stream
+					for _, response := range []fingerprint.ProbeResponse{ra.response, rb.response} {
+						assert.Equal(t, noUsage && tc.protocol != fingerprint.ProtocolAnthropic, response.UsageZeroed)
+						if noUsage {
+							assert.Equal(t, fingerprint.ProbeUsage{}, response.Usage)
+						} else {
+							assert.NotNil(t, response.Usage.Output)
+						}
+					}
+
+					// 5. The consume log rows, apart from the user and token
+					// identity, the request id, the time and the address,
+					// and the timings in other (the first response time
+					// and the elapsed time of each routing decision).
+					rows := [2]model.Log{ra.log, rb.log}
+					others := [2]map[string]any{ra.other, rb.other}
+					for i := range rows {
+						rows[i].Id, rows[i].UserId, rows[i].Username, rows[i].TokenId, rows[i].TokenName = 0, 0, "", 0, ""
+						rows[i].CreatedAt, rows[i].RequestId, rows[i].UseTime, rows[i].Ip, rows[i].Other = 0, "", 0, "", ""
+						delete(others[i], "frt")
+						adminInfo, _ := others[i]["admin_info"].(map[string]any)
+						decisions, _ := adminInfo["request_policy"].([]any)
+						for _, decision := range decisions {
+							delete(decision.(map[string]any), "elapsed_ms")
+						}
+					}
+					assert.Equal(t, rows[0], rows[1])
+					assert.Equal(t, others[0], others[1])
+					if noUsage {
+						// Upstream reported no usage, so nothing was charged.
+						assert.Zero(t, ra.log.Quota)
+					} else {
+						assert.Positive(t, ra.log.Quota)
+					}
+
+					// 6. The same quota deltas of user and token.
+					assert.Equal(t, ra.delta, rb.delta)
+
+					// 8. One observation each, equal apart from the times.
+					observations := [2]relaycommon.UsageObservation{ra.observation, rb.observation}
+					for i := range observations {
+						observations[i].EndUnixMilli, observations[i].TotalMillis = 0, 0
+						observations[i].TTFTMillis, observations[i].GenMillis = min(observations[i].TTFTMillis, 0), min(observations[i].GenMillis, 0)
+					}
+					assert.Equal(t, observations[0], observations[1])
+				})
+			}
+		}
+		// 7. The dashboard data rows, apart from user, token and hour.
+		model.SaveQuotaDataCache()
+		totals := quotaDataTotals(t, a.userID)
+		assert.NotEmpty(t, totals)
+		assert.Equal(t, totals, quotaDataTotals(t, b.userID))
+	}
+	// unauthorized sends one probe with a key that no longer works and
+	// returns the comparable answer: 401, and nothing reached the upstream.
+	unauthorized := func(t *testing.T, arm diffArm) fingerprint.ProbeResponse {
+		t.Helper()
+		upstream.take()
+		observer.take()
+		response := send(t, arm, probe(fingerprint.ProtocolOpenAIChat, "fp-diff-gpt", false))
+		require.Equal(t, http.StatusUnauthorized, response.Status, string(response.Body))
+		assert.Equal(t, fingerprint.FailureUnauthorized, fingerprint.ClassifyE2EFailure(response, nil))
+		assert.Empty(t, upstream.take())
+		assert.Empty(t, observer.take())
+		return normalizedAnswer(response)
+	}
+
+	// A is made through the admin route, B as an ordinary user.
+	accountID, created := admin(t, "/api/fingerprints/admin/audit-accounts", `{"username":"fpdiffaudit","group":"default","token_name":"fp-diff","token_group":""}`)
+	a := auditArm(t, accountID, trustedFunding)
+	b := ordinaryArm(t, "fpdiffuser", trustedFunding)
+	t.Run("audit account and ordinary user", func(t *testing.T) { comparePass(t, a, b) })
+
+	// Rotation: A gets a new user and token and its old token is revoked;
+	// B replaces its key as a user does, with a new user and token and the
+	// old token deleted.
+	rotatedID, rotated := admin(t, fmt.Sprintf("/api/fingerprints/admin/audit-accounts/%d/rotate", accountID), `{"username":"fpdiffaudit2","token_name":"fp-diff"}`)
+	assert.Contains(t, rotated, `"old_token_revoked":true`)
+	rotatedA := auditArm(t, rotatedID, preConsumeFunding)
+	rotatedB := ordinaryArm(t, "fpdiffuser2", preConsumeFunding)
+	require.NoError(t, model.DeleteTokenById(b.tokenID, b.userID))
+	t.Run("revoked keys get the same 401", func(t *testing.T) { assert.Equal(t, unauthorized(t, a), unauthorized(t, b)) })
+	t.Run("rotated audit account and ordinary user", func(t *testing.T) { comparePass(t, rotatedA, rotatedB) })
+
+	// Retirement revokes the rotated account's token like a deleted key.
+	_, retired := admin(t, fmt.Sprintf("/api/fingerprints/admin/audit-accounts/%d/retire", rotatedID), `{}`)
+	require.NoError(t, model.DeleteTokenById(rotatedB.tokenID, rotatedB.userID))
+	t.Run("retired key gets the same 401", func(t *testing.T) { assert.Equal(t, unauthorized(t, rotatedA), unauthorized(t, rotatedB)) })
+
+	// Operation audit: the refused request has the fallback row of every
+	// refused root write; create, rotate and retire have exactly their own
+	// rows, by root, with the ids and the group and nothing else.
+	var operations []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("category = ?", model.AuditCategoryOperation).Order("id").Find(&operations).Error)
+	require.Len(t, operations, 4)
+	assert.Equal(t, "generic", operations[0].Action)
+	assert.False(t, operations[0].Success)
+	for i, want := range []struct {
+		action  string
+		account int64
+		arm     diffArm
+	}{
+		{"fingerprint.audit_account.create", accountID, a},
+		{"fingerprint.audit_account.rotate", rotatedID, rotatedA},
+		{"fingerprint.audit_account.retire", rotatedID, rotatedA},
+	} {
+		row := operations[i+1]
+		assert.Equal(t, want.action, row.Action)
+		assert.Equal(t, rootID, row.UserId)
+		assert.Equal(t, common.RoleRootUser, row.ActorRole)
+		assert.True(t, row.Success)
+		require.NotNil(t, row.Other.Op)
+		params, err := common.Marshal(row.Other.Op.Params)
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf(`{"account_id":%d,"user_id":%d,"token_id":%d,"group":"default"}`, want.account, want.arm.userID, want.arm.tokenID), string(params))
+	}
+	var everyAuditRow []model.AuditLog
+	require.NoError(t, model.LOG_DB.Find(&everyAuditRow).Error)
+	serialized, err := common.Marshal(everyAuditRow)
+	require.NoError(t, err)
+	for _, text := range []string{string(serialized), created, rotated, retired} {
+		for _, secret := range []string{a.key, rotatedA.key, b.key, rotatedB.key, "sk-"} {
+			assert.NotContains(t, text, secret)
+		}
 	}
 }

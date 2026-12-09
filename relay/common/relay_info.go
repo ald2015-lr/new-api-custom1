@@ -342,6 +342,12 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.UseRuntimeHeadersOverride = false
 	info.RequestPluginHeaders = nil
 	info.RequestPluginRecord = info.RequestPluginRecord[:min(info.requestPluginIngressRecord, len(info.RequestPluginRecord))]
+	// The request-id class belongs to the attempt that answers: an attempt
+	// that does not go through the relay HTTP client (AWS SDK, upstream
+	// WebSocket) must not inherit the class of an earlier attempt.
+	if UsageObservationEnabled() {
+		common.SetContextKey(c, constant.ContextKeyUpstreamRequestIDClass, "")
+	}
 	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
 	paramOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelParamOverride)
 	headerOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelHeaderOverride)

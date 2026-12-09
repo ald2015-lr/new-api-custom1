@@ -81,6 +81,11 @@ var auditContentTemplates = map[string]string{
 	"subscription.plan_reset":       "Reset active subscriptions for plan ${plan_id}",
 	"subscription.user_plan_reset":  "Reset active plan ${plan_id} subscriptions for user ${target_user_id}",
 	"subscription.user_quota_reset": "Administrator reset the quota of subscription plan ${plan_title} (ID: ${plan_id})",
+
+	"fingerprint.audit_account.create": "Created fingerprint audit account ${account_id} (user ${user_id}, group ${group})",
+	"fingerprint.audit_account.rotate": "Rotated the fingerprint audit account of group ${group} to account ${account_id} (user ${user_id})",
+	"fingerprint.audit_account.retire": "Retired fingerprint audit account ${account_id} (user ${user_id}, group ${group})",
+	"fingerprint.log_keys":             "Changed transparency log keys: ${action}",
 }
 
 func recordPasskeyDomainAudit(c *gin.Context, change *model.PasskeyDomainChange, confirmed bool, err error) {

@@ -6,8 +6,13 @@ import (
 	"math"
 	"net/http/httptest"
 	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -18,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -91,14 +97,31 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database: %s", version)
-			runFixedPriceAccountingCases(t, db, logDB)
-			runNovelAIBillAccountingCases(t, db, logDB)
-			runNovelAIDisabledLegacyCases(t, db, logDB)
+			// Settlement must be identical with the passive observer off and
+			// on. The off arm unregisters any observer, so it keeps its meaning
+			// under FP_TEST_OBSERVER=1.
+			for _, observed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("observer=%t", observed), func(t *testing.T) {
+					var recorder *relayUsageRecorder
+					if observed {
+						recorder = &relayUsageRecorder{}
+						useRelayUsageObserver(t, recorder, true)
+					} else {
+						useRelayUsageObserver(t, nil, false)
+					}
+					runFixedPriceAccountingCases(t, db, logDB, recorder)
+					runNovelAIBillAccountingCases(t, db, logDB)
+					runNovelAIDisabledLegacyCases(t, db, logDB)
+				})
+			}
 		})
 	}
 }
 
-func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
+// runFixedPriceAccountingCases settles every fixed-price case; recorder, when
+// set, is the registered passive observer, which must see exactly the text
+// replies that reach PostTextConsumeQuota.
+func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB, recorder *relayUsageRecorder) {
 	t.Helper()
 	const mixed = `len <= 32000 ? tier("short", fixed(0.01)) : tier("long", p * 2)`
 	const flat = `tier("request", fixed(0.01))`
@@ -183,6 +206,16 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
+			// Text cases carry the chat request the passive observer snapshots;
+			// image and audio cases are not text replies to it.
+			textCase := tc.requestedImages == 0 && tc.expression != imageExpression && !tc.audio && !tc.realtime
+			if textCase {
+				info.Request = &dto.GeneralOpenAIRequest{Model: info.OriginModelName}
+				info.RelayMode = relayconstant.RelayModeChatCompletions
+			}
+			if recorder != nil {
+				recorder.take()
+			}
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 			if tc.expression == imageExpression {
@@ -309,6 +342,16 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			assert.Equal(t, tc.want, token.UsedQuota)
 			if !tc.refund && !tc.insufficient {
 				assert.Equal(t, 1, user.RequestCount)
+			}
+			if recorder != nil {
+				observed := recorder.take()
+				if textCase && !tc.refund && !tc.insufficient {
+					require.Len(t, observed, 1)
+					assert.Equal(t, info.OriginModelName, observed[0].PublicModel)
+					assert.Equal(t, channel.Id, observed[0].ChannelID)
+				} else {
+					assert.Empty(t, observed)
+				}
 			}
 		})
 	}
@@ -2031,4 +2074,634 @@ func TestPostTextConsumeQuotaLogsMissingUsageAsStructuredContent(t *testing.T) {
 	assert.Equal(t, []any{
 		map[string]any{"key": "Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"},
 	}, other["content_parts"])
+}
+
+// relayUsageRecorder is a RelayUsageObserver for tests: it samples every
+// reply and wants its texts unless skip is set, can panic in either method,
+// and keeps what it observed.
+type relayUsageRecorder struct {
+	skip     bool
+	panicIn  string // "sample" or "observe"
+	mu       sync.Mutex
+	observed []relaycommon.UsageObservation
+}
+
+func (r *relayUsageRecorder) Sample(string) (bool, bool) {
+	if r.panicIn == "sample" {
+		panic("observer sample failure")
+	}
+	return !r.skip, !r.skip
+}
+
+func (r *relayUsageRecorder) Observe(s relaycommon.UsageObservation) {
+	if r.panicIn == "observe" {
+		panic("observer observe failure")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.observed = append(r.observed, s)
+}
+
+func (r *relayUsageRecorder) take() []relaycommon.UsageObservation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	observed := r.observed
+	r.observed = nil
+	return observed
+}
+
+// useRelayUsageObserver registers o (nil: none) with the observation switch
+// set to enabled for one test, then restores the observer and switch it
+// replaced, so a FP_TEST_OBSERVER observer survives the test.
+func useRelayUsageObserver(t *testing.T, o RelayUsageObserver, enabled bool) {
+	t.Helper()
+	previous := RegisterRelayUsageObserver(o)
+	previousEnabled := relaycommon.UsageObservationEnabled()
+	relaycommon.SetUsageObservationEnabled(enabled)
+	t.Cleanup(func() {
+		RegisterRelayUsageObserver(previous)
+		relaycommon.SetUsageObservationEnabled(previousEnabled)
+	})
+}
+
+// relayUsageBillingOutcome is everything one settlement writes. Only identity
+// and timing are cleared: the log id, creation and use time, the request
+// policy's elapsed milliseconds, and the dashboard row's hour.
+type relayUsageBillingOutcome struct {
+	Log         model.Log
+	OtherRaw    string
+	Other       map[string]any
+	User        [3]int // quota, used quota, request count
+	Token       [2]int // remain quota, used quota
+	ChannelUsed int64
+	QuotaData   []model.QuotaData
+	UsageAfter  *dto.Usage
+	InfoAfter   relayUsageInfoBillingFields
+	CtxKeys     map[string]any
+}
+
+type relayUsageInfoBillingFields struct {
+	FinalPreConsumedQuota   int
+	PerformanceOutputTokens int64
+	QuotaClamp              *common.QuotaClamp
+	BillingSource           string
+	SubscriptionPostDelta   int64
+	FirstResponseTime       time.Time
+	IsStream                bool
+	ResponseModel           *relaycommon.ResponseModel
+	BillingImageCount       *int
+	Request                 dto.Request
+}
+
+var relayUsageElapsedMS = regexp.MustCompile(`"elapsed_ms":-?\d+`)
+
+func collectRelayUsageBillingOutcome(t *testing.T, ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, userID, tokenID, channelID int) relayUsageBillingOutcome {
+	t.Helper()
+	outcome := relayUsageBillingOutcome{UsageAfter: usage}
+	require.NoError(t, model.LOG_DB.Where("user_id = ?", userID).Order("id desc").First(&outcome.Log).Error)
+	outcome.OtherRaw = relayUsageElapsedMS.ReplaceAllString(outcome.Log.Other, `"elapsed_ms":0`)
+	require.NoError(t, common.UnmarshalJsonStr(outcome.OtherRaw, &outcome.Other))
+	outcome.Log.Id, outcome.Log.CreatedAt, outcome.Log.UseTime, outcome.Log.Other = 0, 0, 0, ""
+	var user model.User
+	require.NoError(t, model.DB.First(&user, userID).Error)
+	outcome.User = [3]int{user.Quota, user.UsedQuota, user.RequestCount}
+	var token model.Token
+	require.NoError(t, model.DB.First(&token, tokenID).Error)
+	outcome.Token = [2]int{token.RemainQuota, token.UsedQuota}
+	var channel model.Channel
+	require.NoError(t, model.DB.First(&channel, channelID).Error)
+	outcome.ChannelUsed = channel.UsedQuota
+	model.CacheQuotaDataLock.Lock()
+	for _, data := range model.CacheQuotaData {
+		row := *data
+		row.CreatedAt = 0
+		outcome.QuotaData = append(outcome.QuotaData, row)
+	}
+	model.CacheQuotaDataLock.Unlock()
+	slices.SortFunc(outcome.QuotaData, func(a, b model.QuotaData) int { return strings.Compare(a.ModelName, b.ModelName) })
+	outcome.InfoAfter = relayUsageInfoBillingFields{
+		FinalPreConsumedQuota:   info.FinalPreConsumedQuota,
+		PerformanceOutputTokens: info.PerformanceOutputTokens,
+		QuotaClamp:              info.QuotaClamp,
+		BillingSource:           info.BillingSource,
+		SubscriptionPostDelta:   info.SubscriptionPostDelta,
+		FirstResponseTime:       info.FirstResponseTime,
+		IsStream:                info.IsStream,
+		ResponseModel:           info.ResponseModel,
+		BillingImageCount:       info.BillingImageCount,
+		Request:                 info.Request,
+	}
+	outcome.CtxKeys = make(map[string]any, len(ctx.Keys))
+	for key, value := range ctx.Keys {
+		switch v := value.(type) {
+		case *model.RecordConsumeLogParams:
+			params := *v
+			// Other is the log's Other, compared as OtherRaw.
+			params.UseTimeSeconds, params.Other = 0, nil
+			value = params
+		case *RequestPolicyState:
+			events := v.Events()
+			for i := range events {
+				events[i].ElapsedMS = 0
+			}
+			value = []any{v.FinalLogged, v.Attempts, v.SelectedGroup, v.SessionMode, v.SessionModeSource, v.RuleName, v.Successful, v.OutcomeRecorded, events}
+		}
+		outcome.CtxKeys[key] = value
+	}
+	return outcome
+}
+
+// The passive observer only reads: settlement with no observer, with the
+// observation switched off, sampling nothing, sampling everything, or
+// panicking in either observer method writes the same consume log, quota
+// rows, dashboard data, relay-info billing fields and context keys, field
+// by field, and leaves usage and request untouched.
+func TestPostTextConsumeQuotaRelayUsageObserverIsBillingNeutral(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const userID, tokenID, channelID = 64, 64, 64
+	const tokenKey = "observer-neutral-token"
+	previousExport := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = previousExport })
+	t0 := time.Now().Add(-3 * time.Second)
+	ratio := hosttypes.PriceData{ModelRatio: 1.5, CompletionRatio: 4, CacheRatio: 0.1, CacheCreationRatio: 1.25, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}
+	const systemText, userText = "You answer in one word.", "Name a prime number."
+	newFixture := func() (*relaycommon.RelayInfo, *gin.Context) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		ctx.Set(common.RequestIdKey, "observer-neutral-request")
+		return &relaycommon.RelayInfo{
+			UserId: userID, TokenId: tokenID, TokenKey: tokenKey, UsingGroup: "default", UserGroup: "default",
+			OriginModelName: "observer-neutral", StartTime: t0, FirstResponseTime: t0.Add(-time.Second),
+			RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+			ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channelID},
+			PriceData:   ratio,
+			Request:     &dto.GeneralOpenAIRequest{Model: "observer-neutral", Messages: []dto.Message{{Role: "user", Content: userText}}},
+		}, ctx
+	}
+	stream := func(info *relaycommon.RelayInfo, mark func(*relaycommon.StreamStatus)) {
+		info.IsStream = true
+		info.FirstResponseTime = t0.Add(250 * time.Millisecond)
+		info.StreamStatus = relaycommon.NewStreamStatus()
+		mark(info.StreamStatus)
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	}
+	for _, tc := range []struct {
+		name  string
+		build func(*relaycommon.RelayInfo, *gin.Context) *dto.Usage
+		// What the sampling observer records.
+		state, outcome, skip string
+		check                *relaycommon.TokenCheckInput
+	}{
+		{name: "nil usage OpenAI non-stream", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.SetEstimatePromptTokens(120)
+			return nil
+		}, state: relaycommon.UsageStateMissingOther, outcome: relaycommon.UsageOutcomeNonStream},
+		{name: "zero usage OpenAI non-stream", build: func(*relaycommon.RelayInfo, *gin.Context) *dto.Usage {
+			return &dto.Usage{}
+		}, state: relaycommon.UsageStateMissingOther, outcome: relaycommon.UsageOutcomeNonStream},
+		{name: "zero usage from a Claude upstream to an OpenAI client", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.FinalRequestRelayFormat = types.RelayFormatClaude
+			return &dto.Usage{}
+		}, state: relaycommon.UsageStateMissingClaudeNonStream, outcome: relaycommon.UsageOutcomeNonStream},
+		{name: "Claude cache-only usage", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.RelayFormat, info.FinalRequestRelayFormat, info.RelayMode = types.RelayFormatClaude, types.RelayFormatClaude, relayconstant.RelayModeUnknown
+			info.Request = &dto.ClaudeRequest{Model: "observer-neutral"}
+			return &dto.Usage{UsageSemantic: "anthropic", PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 500}}
+		}, state: relaycommon.UsageStateReported, outcome: relaycommon.UsageOutcomeNonStream},
+		{name: "OpenAI stream with cache and reasoning", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			stream(info, (*relaycommon.StreamStatus).MarkCompleted)
+			info.Request = &dto.GeneralOpenAIRequest{Model: "observer-neutral", ReasoningEffort: "high", Messages: []dto.Message{{Role: "system", Content: systemText}, {Role: "user", Content: userText}}}
+			return &dto.Usage{PromptTokens: 1500, CompletionTokens: 200, TotalTokens: 1700,
+				PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 1024}, CompletionTokenDetails: dto.OutputTokenDetails{ReasoningTokens: 64}}
+		}, state: relaycommon.UsageStateReported, outcome: relaycommon.UsageOutcomeCompleted,
+			check: &relaycommon.TokenCheckInput{Effort: "high", Messages: []relaycommon.TokenCheckMessage{{Role: "system", Text: systemText}, {Role: "user", Text: userText}}}},
+		{name: "Responses non-stream zero usage", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.RelayFormat, info.RelayMode = types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses
+			info.Request = &dto.OpenAIResponsesRequest{Model: "observer-neutral"}
+			return &dto.Usage{}
+		}, state: relaycommon.UsageStateMissingResponsesNonStream, outcome: relaycommon.UsageOutcomeNonStream},
+		{name: "failed stream zero usage", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			stream(info, func(status *relaycommon.StreamStatus) { status.MarkFailed("server_error", "", 0) })
+			return &dto.Usage{}
+		}, state: relaycommon.UsageStateFailed, outcome: relaycommon.UsageOutcomeFailed},
+		{name: "locally counted usage", build: func(_ *relaycommon.RelayInfo, ctx *gin.Context) *dto.Usage {
+			common.SetContextKey(ctx, constant.ContextKeyLocalCountTokens, true)
+			return &dto.Usage{PromptTokens: 300, CompletionTokens: 40, TotalTokens: 340}
+		}, state: relaycommon.UsageStateEstimated, outcome: relaycommon.UsageOutcomeNonStream},
+		{name: "prompt filled with the estimate", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.SetEstimatePromptTokens(300)
+			return &dto.Usage{PromptTokens: 300, CompletionTokens: 40, TotalTokens: 340}
+		}, state: relaycommon.UsageStateReported, outcome: relaycommon.UsageOutcomeNonStream, skip: relaycommon.TokenSkipFillSuspect},
+		{name: "eligible OpenAI chat", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.Request = &dto.GeneralOpenAIRequest{Model: "observer-neutral", Messages: []dto.Message{
+				{Role: "system", Content: systemText},
+				{Role: "user", Content: []any{map[string]any{"type": "text", "text": userText}}},
+			}}
+			return &dto.Usage{PromptTokens: 31, CompletionTokens: 2, TotalTokens: 33}
+		}, state: relaycommon.UsageStateReported, outcome: relaycommon.UsageOutcomeNonStream,
+			check: &relaycommon.TokenCheckInput{Messages: []relaycommon.TokenCheckMessage{{Role: "system", Text: systemText}, {Role: "user", Text: userText}}}},
+		{name: "tiered fixed price without usage", build: func(info *relaycommon.RelayInfo, _ *gin.Context) *dto.Usage {
+			info.SetEstimatePromptTokens(80)
+			info.TieredBillingSnapshot = makeSnapshot(`tier("request", fixed(0.01))`, 1, 80, 0)
+			return nil
+		}, state: relaycommon.UsageStateMissingOther, outcome: relaycommon.UsageOutcomeNonStream},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcomes := map[string]relayUsageBillingOutcome{}
+			for _, mode := range []struct {
+				name     string
+				register bool
+				enabled  bool
+				skip     bool
+				panicIn  string
+			}{
+				{name: "none"},
+				{name: "disabled", register: true},
+				{name: "rate0", register: true, enabled: true, skip: true},
+				{name: "rate1", register: true, enabled: true},
+				{name: "panic_sample", register: true, enabled: true, panicIn: "sample"},
+				{name: "panic_observe", register: true, enabled: true, panicIn: "observe"},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					truncate(t)
+					seedUser(t, userID, 1_000_000)
+					seedToken(t, tokenID, userID, tokenKey, 1_000_000)
+					seedChannel(t, channelID)
+					model.CacheQuotaDataLock.Lock()
+					model.CacheQuotaData = make(map[string]*model.QuotaData)
+					model.CacheQuotaDataLock.Unlock()
+					recorder := &relayUsageRecorder{skip: mode.skip, panicIn: mode.panicIn}
+					if mode.register {
+						useRelayUsageObserver(t, recorder, mode.enabled)
+					} else {
+						useRelayUsageObserver(t, nil, false)
+					}
+					info, ctx := newFixture()
+					usage := tc.build(info, ctx)
+					untouchedInfo, untouchedCtx := newFixture()
+					untouchedUsage := tc.build(untouchedInfo, untouchedCtx)
+
+					PostTextConsumeQuota(ctx, info, usage, nil)
+
+					outcomes[mode.name] = collectRelayUsageBillingOutcome(t, ctx, info, usage, userID, tokenID, channelID)
+					assert.Equal(t, untouchedUsage, usage, "settlement input usage must not change")
+					assert.Equal(t, untouchedInfo.Request, info.Request, "the request DTO must not change, not even a parse cache")
+					observed := recorder.take()
+					if mode.name != "rate1" {
+						assert.Empty(t, observed)
+						return
+					}
+					require.Len(t, observed, 1)
+					assert.Equal(t, channelID, observed[0].ChannelID)
+					assert.Equal(t, "observer-neutral", observed[0].PublicModel)
+					assert.Equal(t, tc.state, observed[0].UsageState)
+					assert.Equal(t, tc.outcome, observed[0].Outcome)
+					assert.Equal(t, tc.skip, observed[0].TokenSkip)
+					assert.Equal(t, tc.check, observed[0].TokenCheck)
+				})
+			}
+			require.Contains(t, outcomes, "none")
+			for name, outcome := range outcomes {
+				assert.Equal(t, outcomes["none"], outcome, "mode %s changed settlement", name)
+			}
+		})
+	}
+}
+
+// buildUsageObservation snapshots only whitelisted text replies, classifies
+// usage, outcome and requested reasoning from read-only fields, and copies
+// numbers and categories only.
+func TestBuildUsageObservation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	start := time.UnixMilli(1_800_000_000_000)
+	now := start.Add(1500 * time.Millisecond)
+	streamStatus := func(mark func(*relaycommon.StreamStatus), end relaycommon.StreamEndReason) func(*relaycommon.RelayInfo, *gin.Context) {
+		return func(info *relaycommon.RelayInfo, _ *gin.Context) {
+			info.IsStream = true
+			info.StreamStatus = relaycommon.NewStreamStatus()
+			if mark != nil {
+				mark(info.StreamStatus)
+			}
+			info.StreamStatus.SetEndReason(end, nil)
+		}
+	}
+	incomplete := func(reason string) func(*relaycommon.StreamStatus) {
+		return func(status *relaycommon.StreamStatus) { status.MarkIncomplete(reason) }
+	}
+	rejected := func(reason string) func(*relaycommon.RelayInfo, *gin.Context) {
+		return func(_ *relaycommon.RelayInfo, c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, reason)
+		}
+	}
+	request := func(req dto.Request) func(*relaycommon.RelayInfo, *gin.Context) {
+		return func(info *relaycommon.RelayInfo, _ *gin.Context) {
+			info.Request = req
+			switch req.(type) {
+			case *dto.ClaudeRequest:
+				info.RelayFormat, info.RelayMode = types.RelayFormatClaude, relayconstant.RelayModeUnknown
+			case *dto.OpenAIResponsesRequest:
+				info.RelayFormat, info.RelayMode = types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses
+			case *dto.GeminiChatRequest:
+				info.RelayFormat, info.RelayMode = types.RelayFormatGemini, relayconstant.RelayModeGemini
+			}
+		}
+	}
+	reasoning := func(value int8) func(*relaycommon.UsageObservation) {
+		return func(s *relaycommon.UsageObservation) { s.ReasoningRequested = value }
+	}
+	format := func(f types.RelayFormat, value int8) func(*relaycommon.UsageObservation) {
+		return func(s *relaycommon.UsageObservation) {
+			s.ClientFormat, s.FinalFormat, s.ReasoningRequested = f, f, value
+			if f == types.RelayFormatClaude {
+				s.Semantic = "anthropic"
+			}
+		}
+	}
+	outcome := func(value string) func(*relaycommon.UsageObservation) {
+		return func(s *relaycommon.UsageObservation) { s.Stream, s.Outcome = true, value }
+	}
+	estimatedBilling := dto.NewOpenAIChatBillingUsage(&dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120})
+	estimatedBilling.Estimated = true
+	for _, tc := range []struct {
+		name        string
+		setup       func(*relaycommon.RelayInfo, *gin.Context)
+		usage       *dto.Usage
+		noUsage     bool
+		notObserved bool
+		want        func(*relaycommon.UsageObservation)
+	}{
+		{name: "chat completions"},
+		{name: "completions", setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.RelayMode = relayconstant.RelayModeCompletions }},
+		{name: "embedding request", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) {
+			info.Request, info.RelayMode = &dto.EmbeddingRequest{Model: "observed-model"}, relayconstant.RelayModeEmbeddings
+		}},
+		{name: "chat request on another route", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.RelayMode = relayconstant.RelayModeEmbeddings }},
+		{name: "responses compaction", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) {
+			info.Request, info.RelayMode = &dto.OpenAIResponsesCompactionRequest{Model: "observed-model"}, relayconstant.RelayModeResponsesCompact
+		}},
+		{name: "responses request on another route", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) {
+			info.Request, info.RelayMode = &dto.OpenAIResponsesRequest{Model: "observed-model"}, relayconstant.RelayModeResponsesCompact
+		}},
+		{name: "no request", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.Request = nil }},
+		{name: "channel test", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.IsChannelTest = true }},
+		{name: "reserved image quantity", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.ImageRequestCount = 2 }},
+		{name: "settled image quantity", notObserved: true, setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.BillingImageCount = common.GetPointer(1) }},
+
+		{name: "missing usage on a Claude stream", setup: func(info *relaycommon.RelayInfo, c *gin.Context) {
+			info.FinalRequestRelayFormat = types.RelayFormatClaude
+			info.IsStream = true
+		}, noUsage: true, want: func(s *relaycommon.UsageObservation) {
+			s.FinalFormat, s.Stream, s.Outcome, s.Semantic = types.RelayFormatClaude, true, relaycommon.UsageOutcomeUnknown, "anthropic"
+			s.UsageState, s.PromptTokens, s.CompletionTokens = relaycommon.UsageStateMissingOther, 0, 0
+		}},
+		{name: "estimated billing usage", usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120, BillingUsage: estimatedBilling},
+			want: func(s *relaycommon.UsageObservation) { s.UsageState = relaycommon.UsageStateEstimated }},
+		{name: "cache write only usage", usage: &dto.Usage{PromptTokensDetails: dto.InputTokenDetails{CacheWriteTokens: 300}}, want: func(s *relaycommon.UsageObservation) {
+			s.PromptTokens, s.CompletionTokens, s.CacheCreateTokens = 0, 0, 300
+		}},
+		{name: "Responses input cache only usage", usage: &dto.Usage{InputTokensDetails: &dto.InputTokenDetails{CachedTokens: 64}}, want: func(s *relaycommon.UsageObservation) {
+			s.PromptTokens, s.CompletionTokens = 0, 0
+		}},
+		{name: "token details", usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, PromptCacheHitTokens: 40,
+			ClaudeCacheCreation5mTokens: 10, ClaudeCacheCreation1hTokens: 20, PromptTokensDetails: dto.InputTokenDetails{CachedCreationTokens: 25},
+			CompletionTokenDetails: dto.OutputTokenDetails{ReasoningTokens: 12}}, want: func(s *relaycommon.UsageObservation) {
+			s.CacheReadTokens, s.CacheCreateTokens, s.ReasoningTokens = 40, 30, 12
+		}},
+		{name: "cached tokens win over the hit count", usage: &dto.Usage{PromptTokens: 100, CompletionTokens: 20, PromptCacheHitTokens: 40,
+			PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 40}}, want: func(s *relaycommon.UsageObservation) { s.CacheReadTokens = 40 }},
+		{name: "request id class", setup: func(_ *relaycommon.RelayInfo, c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUpstreamRequestIDClass, "request-id:req_:b62:29")
+		}, want: func(s *relaycommon.UsageObservation) { s.RequestIDClass = "request-id:req_:b62:29" }},
+
+		{name: "content filter", setup: rejected("openai_finish_reason=content_filter"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedContentFilter }},
+		{name: "refusal", setup: rejected("claude_stop_reason=refusal"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedRefusal }},
+		{name: "blocked", setup: rejected("gemini_block_reason=SAFETY"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedBlocked }},
+		{name: "other rejection", setup: rejected("gemini_empty_candidates"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedOther }},
+		{name: "stream without status", setup: func(info *relaycommon.RelayInfo, _ *gin.Context) { info.IsStream = true }, want: outcome(relaycommon.UsageOutcomeUnknown)},
+		{name: "completed stream timing", setup: func(info *relaycommon.RelayInfo, c *gin.Context) {
+			streamStatus((*relaycommon.StreamStatus).MarkCompleted, relaycommon.StreamEndReasonDone)(info, c)
+			info.FirstResponseTime = start.Add(200 * time.Millisecond)
+		}, want: func(s *relaycommon.UsageObservation) {
+			s.Stream, s.Outcome, s.TTFTMillis, s.GenMillis = true, relaycommon.UsageOutcomeCompleted, 200, 1300
+		}},
+		{name: "incomplete at the output limit", setup: streamStatus(incomplete("max_output_tokens"), relaycommon.StreamEndReasonDone), want: outcome("incomplete:max_output_tokens")},
+		{name: "incomplete with an unsafe reason", setup: streamStatus(incomplete("Content-Filter"), relaycommon.StreamEndReasonDone), want: outcome("incomplete:other")},
+		{name: "incomplete with a long reason", setup: streamStatus(incomplete(strings.Repeat("a", 25)), relaycommon.StreamEndReasonDone), want: outcome("incomplete:other")},
+		{name: "incomplete without a reason", setup: streamStatus(incomplete(""), relaycommon.StreamEndReasonDone), want: outcome("incomplete:other")},
+		{name: "failed stream", setup: streamStatus(func(status *relaycommon.StreamStatus) { status.MarkFailed("", "", 500) }, relaycommon.StreamEndReasonDone),
+			want: func(s *relaycommon.UsageObservation) {
+				s.Stream, s.Outcome, s.UsageState = true, relaycommon.UsageOutcomeFailed, relaycommon.UsageStateFailed
+			}},
+		{name: "cancelled stream", setup: streamStatus((*relaycommon.StreamStatus).MarkCancelled, relaycommon.StreamEndReasonDone), want: outcome(relaycommon.UsageOutcomeCancelled)},
+		{name: "stream done", setup: streamStatus(nil, relaycommon.StreamEndReasonDone), want: outcome(relaycommon.UsageOutcomeEnded)},
+		{name: "stream eof", setup: streamStatus(nil, relaycommon.StreamEndReasonEOF), want: outcome(relaycommon.UsageOutcomeEnded)},
+		{name: "stream handler stop", setup: streamStatus(nil, relaycommon.StreamEndReasonHandlerStop), want: outcome(relaycommon.UsageOutcomeEnded)},
+		{name: "client gone", setup: streamStatus(nil, relaycommon.StreamEndReasonClientGone), want: outcome(relaycommon.UsageOutcomeClientGone)},
+		{name: "ping failure", setup: streamStatus(nil, relaycommon.StreamEndReasonPingFail), want: outcome(relaycommon.UsageOutcomeClientGone)},
+		{name: "timeout", setup: streamStatus(nil, relaycommon.StreamEndReasonTimeout), want: outcome(relaycommon.UsageOutcomeInterrupted)},
+		{name: "scanner error", setup: streamStatus(nil, relaycommon.StreamEndReasonScannerErr), want: outcome(relaycommon.UsageOutcomeInterrupted)},
+		{name: "stream panic", setup: streamStatus(nil, relaycommon.StreamEndReasonPanic), want: outcome(relaycommon.UsageOutcomeInterrupted)},
+		{name: "stream without end", setup: streamStatus(nil, relaycommon.StreamEndReasonNone), want: outcome(relaycommon.UsageOutcomeUnknown)},
+
+		{name: "chat effort from relay info wins", setup: func(info *relaycommon.RelayInfo, _ *gin.Context) {
+			info.ReasoningEffort = "high"
+			info.Request = &dto.GeneralOpenAIRequest{Model: "observed-model", ReasoningEffort: "none"}
+		}, want: reasoning(relaycommon.ReasoningRequestedYes)},
+		{name: "chat effort minimal", setup: request(&dto.GeneralOpenAIRequest{ReasoningEffort: "minimal"}), want: reasoning(relaycommon.ReasoningRequestedNo)},
+		{name: "chat effort none", setup: request(&dto.GeneralOpenAIRequest{ReasoningEffort: "none"}), want: reasoning(relaycommon.ReasoningRequestedNo)},
+		{name: "responses without reasoning", setup: request(&dto.OpenAIResponsesRequest{}), want: format(types.RelayFormatOpenAIResponses, relaycommon.ReasoningRequestedUnknown)},
+		{name: "responses without effort", setup: request(&dto.OpenAIResponsesRequest{Reasoning: &dto.Reasoning{Summary: "auto"}}), want: format(types.RelayFormatOpenAIResponses, relaycommon.ReasoningRequestedUnknown)},
+		{name: "responses effort none", setup: request(&dto.OpenAIResponsesRequest{Reasoning: &dto.Reasoning{Effort: "none"}}), want: format(types.RelayFormatOpenAIResponses, relaycommon.ReasoningRequestedNo)},
+		{name: "responses effort xhigh", setup: request(&dto.OpenAIResponsesRequest{Reasoning: &dto.Reasoning{Effort: "xhigh"}}), want: format(types.RelayFormatOpenAIResponses, relaycommon.ReasoningRequestedYes)},
+		{name: "claude without thinking", setup: request(&dto.ClaudeRequest{}), want: format(types.RelayFormatClaude, relaycommon.ReasoningRequestedNo)},
+		{name: "claude thinking disabled", setup: request(&dto.ClaudeRequest{Thinking: &dto.Thinking{Type: "disabled"}}), want: format(types.RelayFormatClaude, relaycommon.ReasoningRequestedNo)},
+		{name: "claude thinking enabled", setup: request(&dto.ClaudeRequest{Thinking: &dto.Thinking{Type: "enabled", BudgetTokens: common.GetPointer(2048)}}), want: format(types.RelayFormatClaude, relaycommon.ReasoningRequestedYes)},
+		{name: "claude thinking adaptive", setup: request(&dto.ClaudeRequest{Thinking: &dto.Thinking{Type: "adaptive"}}), want: format(types.RelayFormatClaude, relaycommon.ReasoningRequestedYes)},
+		{name: "claude thinking of an unknown type", setup: request(&dto.ClaudeRequest{Thinking: &dto.Thinking{Type: "auto"}}), want: format(types.RelayFormatClaude, relaycommon.ReasoningRequestedUnknown)},
+		{name: "gemini without thinking config", setup: request(&dto.GeminiChatRequest{}), want: format(types.RelayFormatGemini, relaycommon.ReasoningRequestedUnknown)},
+		{name: "gemini thinking budget 0", setup: request(&dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{ThinkingConfig: &dto.GeminiThinkingConfig{ThinkingBudget: common.GetPointer(0)}}}),
+			want: format(types.RelayFormatGemini, relaycommon.ReasoningRequestedNo)},
+		{name: "gemini thinking level minimal", setup: request(&dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{ThinkingConfig: &dto.GeminiThinkingConfig{ThinkingLevel: "minimal"}}}),
+			want: format(types.RelayFormatGemini, relaycommon.ReasoningRequestedNo)},
+		{name: "gemini thinking budget", setup: request(&dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{ThinkingConfig: &dto.GeminiThinkingConfig{ThinkingBudget: common.GetPointer(1024)}}}),
+			want: format(types.RelayFormatGemini, relaycommon.ReasoningRequestedYes)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "observed-model", StartTime: start, FirstResponseTime: start.Add(-time.Second), RetryIndex: 1,
+				RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 9},
+				Request:     &dto.GeneralOpenAIRequest{Model: "observed-model"},
+			}
+			if tc.setup != nil {
+				tc.setup(info, c)
+			}
+			usage := tc.usage
+			if usage == nil && !tc.noUsage {
+				usage = &dto.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120}
+			}
+
+			s, ok := buildUsageObservation(c, info, usage, effectiveBillingUsage(usage), false, now)
+
+			if tc.notObserved {
+				assert.False(t, ok)
+				return
+			}
+			require.True(t, ok)
+			want := relaycommon.UsageObservation{
+				EndUnixMilli: now.UnixMilli(), ChannelID: 9, PublicModel: "observed-model",
+				ClientFormat: types.RelayFormatOpenAI, FinalFormat: types.RelayFormatOpenAI, RetryIndex: 1,
+				TTFTMillis: -1, GenMillis: -1, TotalMillis: 1500,
+				UsageState: relaycommon.UsageStateReported, Semantic: "openai", PromptTokens: 100, CompletionTokens: 20,
+				Outcome: relaycommon.UsageOutcomeNonStream, ReasoningRequested: relaycommon.ReasoningRequestedUnknown,
+			}
+			if tc.want != nil {
+				tc.want(&want)
+			}
+			assert.Equal(t, want, s)
+		})
+	}
+}
+
+// Only an OpenAI pure-text chat whose upstream prompt the token framing can
+// model gets its texts copied; every other sampled reply of a framed model
+// names the reason. The copy never changes the request DTO.
+func TestRelayUsageTokenCheckEligibility(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const systemText, userText = "You answer in one word.", "Name a prime number."
+	globalSettings := model_setting.GetGlobalSettings()
+	previousPassThrough := globalSettings.PassThroughRequestEnabled
+	t.Cleanup(func() { globalSettings.PassThroughRequestEnabled = previousPassThrough })
+	plain := []relaycommon.TokenCheckMessage{{Role: "system", Text: systemText}, {Role: "user", Text: userText}}
+	type fixture struct {
+		info  *relaycommon.RelayInfo
+		req   *dto.GeneralOpenAIRequest
+		ctx   *gin.Context
+		usage *dto.Usage
+		want  bool // wantTexts from Sample
+	}
+	message := func(f *fixture) *dto.Message { return &f.req.Messages[len(f.req.Messages)-1] }
+	for _, tc := range []struct {
+		name   string
+		setup  func(*fixture)
+		skip   string
+		check  *relaycommon.TokenCheckInput
+		global bool // PassThroughRequestEnabled
+	}{
+		{name: "string contents", check: &relaycommon.TokenCheckInput{Messages: plain}},
+		{name: "one text part", setup: func(f *fixture) { message(f).Content = []any{map[string]any{"type": "text", "text": userText}} },
+			check: &relaycommon.TokenCheckInput{Messages: plain}},
+		{name: "one media text part", setup: func(f *fixture) { message(f).Content = []dto.MediaContent{{Type: dto.ContentTypeText, Text: userText}} },
+			check: &relaycommon.TokenCheckInput{Messages: plain}},
+		{name: "developer and assistant turns", setup: func(f *fixture) {
+			f.req.Messages = []dto.Message{{Role: "developer", Content: systemText}, {Role: "user", Content: userText}, {Role: "assistant", Content: "7"}, {Role: "user", Content: userText}}
+		}, check: &relaycommon.TokenCheckInput{Messages: []relaycommon.TokenCheckMessage{{Role: "developer", Text: systemText}, {Role: "user", Text: userText}, {Role: "assistant", Text: "7"}, {Role: "user", Text: userText}}}},
+		{name: "request effort", setup: func(f *fixture) { f.req.ReasoningEffort = "low" }, check: &relaycommon.TokenCheckInput{Effort: "low", Messages: plain}},
+		{name: "relay info effort wins", setup: func(f *fixture) { f.req.ReasoningEffort, f.info.ReasoningEffort = "low", "high" },
+			check: &relaycommon.TokenCheckInput{Effort: "high", Messages: plain}},
+		{name: "plain text modality and response format", setup: func(f *fixture) {
+			f.req.Modalities, f.req.ResponseFormat = []byte(`["text"]`), &dto.ResponseFormat{Type: "text"}
+		}, check: &relaycommon.TokenCheckInput{Messages: plain}},
+		{name: "explicit null tool calls", setup: func(f *fixture) { message(f).ToolCalls = []byte(`null`) }, check: &relaycommon.TokenCheckInput{Messages: plain}},
+		{name: "text at the size limit", setup: func(f *fixture) {
+			f.req.Messages = []dto.Message{{Role: "user", Content: strings.Repeat("x", relaycommon.TokenCheckMaxTextBytes)}}
+		}, check: &relaycommon.TokenCheckInput{Messages: []relaycommon.TokenCheckMessage{{Role: "user", Text: strings.Repeat("x", relaycommon.TokenCheckMaxTextBytes)}}}},
+
+		{name: "no framing", setup: func(f *fixture) { f.want = false }},
+		{name: "estimated usage", setup: func(f *fixture) { common.SetContextKey(f.ctx, constant.ContextKeyLocalCountTokens, true) }},
+		{name: "zero prompt", setup: func(f *fixture) { f.usage.PromptTokens = 0 }},
+		{name: "prompt equals the estimate", setup: func(f *fixture) { f.info.SetEstimatePromptTokens(f.usage.PromptTokens) }, skip: relaycommon.TokenSkipFillSuspect},
+
+		{name: "claude client", setup: func(f *fixture) {
+			f.info.RelayFormat, f.info.RelayMode, f.info.Request = types.RelayFormatClaude, relayconstant.RelayModeUnknown, &dto.ClaudeRequest{}
+		}, skip: relaycommon.TokenSkipNotOpenAIChat},
+		{name: "completions", setup: func(f *fixture) { f.info.RelayMode = relayconstant.RelayModeCompletions }, skip: relaycommon.TokenSkipNotOpenAIChat},
+		{name: "claude upstream", setup: func(f *fixture) { f.info.FinalRequestRelayFormat = types.RelayFormatClaude }, skip: relaycommon.TokenSkipNotOpenAIChat},
+		{name: "chat via responses", setup: func(f *fixture) {
+			f.info.RequestConversionChain = []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAI}
+		}, skip: relaycommon.TokenSkipNotOpenAIChat},
+		{name: "channel pass-through", setup: func(f *fixture) { f.info.ChannelSetting.PassThroughBodyEnabled = true }, skip: relaycommon.TokenSkipPassthrough},
+		{name: "global pass-through", global: true, skip: relaycommon.TokenSkipPassthrough},
+		{name: "channel system prompt", setup: func(f *fixture) { f.info.ChannelSetting.SystemPrompt = "Be brief." }, skip: relaycommon.TokenSkipPromptRewritten},
+		{name: "param override", setup: func(f *fixture) { f.info.ParamOverride = map[string]any{"temperature": 0} }, skip: relaycommon.TokenSkipPromptRewritten},
+		{name: "request plugin", setup: func(f *fixture) { f.info.RequestPluginSteps = []relaycommon.RequestPluginStep{{Name: "rewrite"}} }, skip: relaycommon.TokenSkipPromptRewritten},
+
+		{name: "tools", setup: func(f *fixture) { f.req.Tools = []dto.ToolCallRequest{{Type: "function"}} }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "tool choice", setup: func(f *fixture) { f.req.ToolChoice = "none" }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "functions", setup: func(f *fixture) { f.req.Functions = []byte(`[]`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "function call", setup: func(f *fixture) { f.req.FunctionCall = []byte(`"none"`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "audio", setup: func(f *fixture) { f.req.Audio = []byte(`{"voice":"alloy"}`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "prediction", setup: func(f *fixture) { f.req.Prediction = []byte(`{"type":"content","content":"x"}`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "web search options", setup: func(f *fixture) { f.req.WebSearchOptions = &dto.WebSearchOptions{} }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "web search", setup: func(f *fixture) { f.req.WebSearch = []byte(`{"enable":true}`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "audio modality", setup: func(f *fixture) { f.req.Modalities = []byte(`["text","audio"]`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "json response format", setup: func(f *fixture) { f.req.ResponseFormat = &dto.ResponseFormat{Type: "json_object"} }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "no messages", setup: func(f *fixture) { f.req.Messages = nil }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "tool message", setup: func(f *fixture) { message(f).Role = "tool" }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "named participant", setup: func(f *fixture) { message(f).Name = common.GetPointer("alice") }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "assistant tool calls", setup: func(f *fixture) { message(f).ToolCalls = []byte(`[{"id":"call_1"}]`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "tool call id", setup: func(f *fixture) { message(f).ToolCallId = "call_1" }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "message tools", setup: func(f *fixture) { message(f).Tools = []byte(`[]`) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "reasoning content", setup: func(f *fixture) { message(f).ReasoningContent = common.GetPointer("thought") }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "reasoning", setup: func(f *fixture) { message(f).Reasoning = common.GetPointer("thought") }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "prefix", setup: func(f *fixture) { message(f).Prefix = common.GetPointer(true) }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "two text parts", setup: func(f *fixture) {
+			message(f).Content = []any{map[string]any{"type": "text", "text": "a"}, map[string]any{"type": "text", "text": "b"}}
+		}, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "text part with cache control", setup: func(f *fixture) {
+			message(f).Content = []any{map[string]any{"type": "text", "text": userText, "cache_control": map[string]any{"type": "ephemeral"}}}
+		}, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "image part", setup: func(f *fixture) {
+			message(f).Content = []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}}}
+		}, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "media image part", setup: func(f *fixture) {
+			message(f).Content = []dto.MediaContent{{Type: dto.ContentTypeText, Text: userText, ImageUrl: "https://example.com/a.png"}}
+		}, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "empty text", setup: func(f *fixture) { message(f).Content = "" }, skip: relaycommon.TokenSkipNotPlainText},
+		{name: "text over the size limit", setup: func(f *fixture) {
+			f.req.Messages = []dto.Message{{Role: "system", Content: "s"}, {Role: "user", Content: strings.Repeat("x", relaycommon.TokenCheckMaxTextBytes)}}
+		}, skip: relaycommon.TokenSkipTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			globalSettings.PassThroughRequestEnabled = tc.global
+			newFixture := func() *fixture {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				req := &dto.GeneralOpenAIRequest{Model: "framed-model", Messages: []dto.Message{{Role: "system", Content: systemText}, {Role: "user", Content: userText}}}
+				f := &fixture{
+					info: &relaycommon.RelayInfo{
+						OriginModelName: "framed-model", StartTime: time.UnixMilli(1_800_000_000_000),
+						RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+						ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 3}, Request: req,
+					},
+					req: req, ctx: ctx, usage: &dto.Usage{PromptTokens: 31, CompletionTokens: 2, TotalTokens: 33}, want: true,
+				}
+				if tc.setup != nil {
+					tc.setup(f)
+				}
+				return f
+			}
+			f, untouched := newFixture(), newFixture()
+
+			s, ok := buildUsageObservation(f.ctx, f.info, f.usage, f.usage, f.want, time.UnixMilli(1_800_000_001_000))
+
+			require.True(t, ok)
+			assert.Equal(t, tc.skip, s.TokenSkip)
+			assert.Equal(t, tc.check, s.TokenCheck)
+			assert.Equal(t, untouched.info.Request, f.info.Request, "the request DTO must not change, not even a parse cache")
+			if s.TokenCheck == nil {
+				return
+			}
+			if text, ok := f.req.Messages[0].Content.(string); ok {
+				assert.NotSame(t, unsafe.StringData(text), unsafe.StringData(s.TokenCheck.Messages[0].Text), "texts are cloned off the request buffer")
+			}
+			for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+				printed := fmt.Sprintf(verb, s)
+				for _, m := range s.TokenCheck.Messages {
+					assert.NotContains(t, printed, m.Text, "verb %s", verb)
+				}
+			}
+		})
+	}
 }
