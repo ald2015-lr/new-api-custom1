@@ -14616,6 +14616,25 @@ func TestAuditDayPlanning(t *testing.T) {
 		var count int64
 		require.NoError(t, model.DB.Model(&model.FpRun{}).Where("model_key = ? AND status = ?", "model-c", model.FpRunStatusPending).Count(&count).Error)
 		assert.Equal(t, int64(1), count)
+
+		// The next day a target audited every 3 days holds its window's run
+		// that day: its expected cost counts as planned earlier, so one daily
+		// audit fits the cap instead of two.
+		require.NoError(t, model.CreateFpBaseline(model.DB, &model.FpBaseline{ModelKey: "model-d", SourceType: SourceTypeOfficial,
+			CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, testBaselineData(t, "model-d"))),
+			LogIndex: model.FpLogIndexNone}))
+		windowed := &model.FpAuditTarget{ModelKey: "model-d", Enabled: true, AuditIntervalDays: 3}
+		require.NoError(t, model.CreateFpAuditTarget(windowed))
+		day1 := day0 + 86400
+		key, err := DataSubkey(auditIntervalKeyLabel)
+		require.NoError(t, err)
+		w := auditWindowOf(key, windowed.Id, 3, day1, windowLabelAudit)
+		inserted, err := insertScheduledRuns(*windowed, []int64{day1 + 7200}, day1, &w)
+		require.NoError(t, err)
+		require.Equal(t, 1, inserted)
+		summary, err = PlanAuditDay(day1, day1+60)
+		require.NoError(t, err)
+		assert.Equal(t, PlanDaySummary{Day: day1, Planned: 1, AlreadyPlanned: 1, Lowered: true, Removed: 2, Dropped: []string{"model-b", "model-c"}}, summary)
 	})
 
 	t.Run("start", func(t *testing.T) {
