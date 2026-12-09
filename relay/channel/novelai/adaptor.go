@@ -274,7 +274,10 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // useKey makes the attempt's account and HD what the key the request holds
 // allows: the key's account read on NovelAI's own host while the attempt is
 // priced by the table or the free fallback is on (nil otherwise, accountNote
-// says why), and HD blocked on a key that cannot pay for it.
+// says why), with its V5 allowance used up while a 402 marked the key for
+// charging V5 images the read prices free (the mark's v5NotFree), as the
+// mark prices them and the bill classifies them; and HD blocked on a key
+// that cannot pay for it.
 func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 	a.account, a.accountNote, a.hdBlocked = nil, "", ""
 	switch {
@@ -284,6 +287,9 @@ func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 		a.accountNote = "not needed"
 	default:
 		a.account, a.accountNote = readAccount(c, info)
+		if refusal, marked := baseRefused(info.ApiKey); marked && refusal.v5NotFree {
+			a.account = a.account.withV5UsedUp()
+		}
 	}
 	if a.hd == nil {
 		return
@@ -332,18 +338,18 @@ func (a *Adaptor) sendAsAsked(c *gin.Context, info *relaycommon.RelayInfo, body 
 }
 
 // sendBase sends the base generation on the key of the relay's last attempt
-// that has not got it yet, body being the request's bytes for it and
-// requestBody the request's own body, and returns the answer the request
-// goes on with. NovelAI's 402 (the key cannot pay the call's Anlas) never
-// reaches the client: with the channel's free fallback on the request is
-// generated without Anlas where it can be (withoutAnlas), and otherwise, as
-// with the fallback off, it fails with the channel's message (noAnlasError).
-// With the fallback on, a key known to be out of Anlas for the call
-// (keyCannotPay) goes to the free form at once; when that form cannot be
-// prepared the call goes as asked. A direct free call NovelAI rejects for
-// another reason than Anlas lifts the key's mark: the shape itself may be
-// what it rejects.
-func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestBody, body io.Reader) (*http.Response, error) {
+// that has not got it yet, requestBody being the request's own body, which
+// the attempt sent sends times before (bodyForKey), and returns the answer
+// the request goes on with. NovelAI's 402 (the key cannot pay the call's
+// Anlas) never reaches the client: with the channel's free fallback on the
+// request is generated without Anlas where it can be (withoutAnlas), and
+// otherwise, as with the fallback off, it fails with the channel's message
+// (noAnlasError). With the fallback on, a key known to be out of Anlas for
+// the call (keyCannotPay) goes to the free form at once; when that form
+// cannot be prepared the call goes as asked. A direct free call NovelAI
+// rejects for another reason than Anlas lifts the key's mark: the shape
+// itself may be what it rejects.
+func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader, sends int) (*http.Response, error) {
 	fallback := info.ChannelOtherSettings.NovelAIFreeFallback
 	directTried, skipped := false, ""
 	if fallback && isNovelAIImageHost(info.ChannelBaseUrl) {
@@ -360,6 +366,12 @@ func (a *Adaptor) sendBase(c *gin.Context, info *relaycommon.RelayInfo, requestB
 			logger.LogDebug(c, "NovelAI free fallback skipped: %s", err.Error())
 			directTried, skipped = true, "; "+why+"; "+strings.TrimPrefix(err.Error(), errFreeUnprepared.Error()+": ")
 		}
+	}
+	// A fresh reader only for a call sent as asked: the free form reads the
+	// body itself.
+	body, err := bodyForKey(requestBody, sends)
+	if err != nil {
+		return nil, err
 	}
 	resp, refused, why, err := a.sendAsAsked(c, info, body)
 	switch {

@@ -752,8 +752,9 @@ var anlasFigures = regexp.MustCompile(`(?i)required:\s*(\d+)\D+?available:\s*(-?
 // NovelAI asked (noteBaseRefusal), whether the free fallback is on or off.
 // NovelAI asking more than the relay priced a V5 call whose image it priced
 // free (or naming no figures for a call priced 0) tells that the account's
-// V5 allowance is used up whatever its read shows: the mark then prices the
-// key's V5 calls without it. It returns the refusal for the logs, with
+// V5 allowance is used up whatever its read shows: the read records it for
+// the rest of its time, and the mark prices the key's V5 calls without it,
+// also once the read is renewed. It returns the refusal for the logs, with
 // NovelAI's message.
 func (a *Adaptor) noteRefusal(c *gin.Context, info *relaycommon.RelayInfo, kept *keptAnswer) string {
 	message := upstreamMessage(kept.body)
@@ -768,20 +769,20 @@ func (a *Adaptor) noteRefusal(c *gin.Context, info *relaycommon.RelayInfo, kept 
 	if a.call != nil {
 		price = a.call.chargedAnlas(priced)
 	}
+	var available *int64
 	if figures := anlasFigures.FindStringSubmatch(message); figures != nil {
 		if value, err := strconv.Atoi(figures[1]); err == nil && value > 0 {
 			required = value
 		}
-		if available, err := strconv.ParseInt(figures[2], 10, 64); err == nil {
-			noteAccountAnlas(info.ApiKey, max(available, 0))
+		if left, err := strconv.ParseInt(figures[2], 10, 64); err == nil {
+			available = new(max(left, 0))
 		}
 	}
 	needed := cmp.Or(required, price)
 	v5NotFree := a.call != nil && a.call.profile != nil && a.call.v5() && a.call.freeFor(priced) && (required > price || required == 0 && price == 0)
+	noteAccountRefusal(info.ApiKey, available, v5NotFree)
 	if needed <= 0 && v5NotFree {
-		usedUp := *priced
-		usedUp.Usage = &SubscriptionUsage{Negative: true}
-		needed = a.call.chargedAnlas(&usedUp)
+		needed = a.call.chargedAnlas(priced.withV5UsedUp())
 	}
 	if needed > 0 {
 		noteBaseRefusal(info.ApiKey, needed, v5NotFree)
@@ -917,8 +918,8 @@ func (a *Adaptor) noAnlasError(c *gin.Context, info *relaycommon.RelayInfo, why 
 	logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", info.ChannelId, info.ChannelMultiKeyIndex, detail))
 	// One diagnostic an attempt: the relay keeps one of each path.
 	path := "free"
-	if info.RetryIndex > 0 {
-		path += ", attempt " + strconv.Itoa(info.RetryIndex+1)
+	if attempt := relayAttempt(c); attempt > 1 {
+		path += ", attempt " + strconv.Itoa(attempt)
 	}
 	info.RecordConversionDiagnostics(c, []types.ConversionDiagnostic{{
 		Code: "novelai_no_anlas", Path: path, Severity: types.ConversionDiagnosticWarning,

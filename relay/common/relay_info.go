@@ -167,6 +167,12 @@ type RelayInfo struct {
 	RuntimeHeadersOverride                map[string]any
 	UseRuntimeHeadersOverride             bool
 	ParamOverrideAudit                    []string
+	// RetryAttemptsLeft is how many more attempts the relay's retry loop
+	// makes after this one (service.RetryParam.AttemptsLeft), set by
+	// controller.Relay once the attempt's channel is chosen; 0 outside that
+	// loop. Unlike common.RetryTimes-RetryIndex it follows auto cross-group
+	// retry, which starts the count again in each group.
+	RetryAttemptsLeft int
 	// RequestPluginSteps is the audit of the request plugin runs, every
 	// stage and attempt in order.
 	RequestPluginSteps []RequestPluginStep

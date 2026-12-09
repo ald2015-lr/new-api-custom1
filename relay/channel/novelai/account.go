@@ -95,6 +95,21 @@ func (s *Subscription) V5Available() bool {
 	return s != nil && s.Usage != nil && !s.Usage.Negative && s.Usage.Percent+s.Usage.PurchasedPercent >= v5AllowanceMargin
 }
 
+// withV5UsedUp is the account with its V5 allowance used up (Negative), the
+// figures of its read kept: what NovelAI showed of it by charging a V5 image
+// the read prices free. An account read without its allowance stays as it
+// is.
+func (s *Subscription) withV5UsedUp() *Subscription {
+	if s == nil || s.Usage == nil {
+		return s
+	}
+	usage := *s.Usage
+	usage.Negative = true
+	account := *s
+	account.Usage = &usage
+	return &account
+}
+
 // Opus tells an active Opus subscription (tier 3), whose one image a request
 // within the free limits NovelAI generates without Anlas.
 func (s *Subscription) Opus() bool {

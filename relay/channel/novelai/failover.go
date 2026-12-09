@@ -37,12 +37,14 @@ import (
 // Once no key of the channel can pay, the attempt fails with the relay's
 // own no-Anlas 503 when the relay will try another channel
 // (relayTriesAnotherChannel): another channel may serve the request in full.
-// On the relay's last attempt the request goes to one key of the channel:
-// with the free fallback on, to one whose account can make the free form,
-// which serves it within Opus's free limits (withoutAnlas); otherwise as
-// asked, unless the key already refused it in the attempt, and NovelAI's
-// answer decides. A key that refused costs nothing: NovelAI made no image,
-// and the attempt is billed by the key that served it (settleBill).
+// On the relay's last attempt, with the free fallback on, a key whose
+// account can make the free form serves it within Opus's free limits
+// (withoutAnlas), also when the lines of the keys not tried yet are full.
+// Otherwise the attempt fails with the no-Anlas 503 once a key refused the
+// request in it; when every key was skipped before it was held, the request
+// goes as asked to one of them and NovelAI's answer decides. A key that
+// refused costs nothing: NovelAI made no image, and the attempt is billed by
+// the key that served it (settleBill).
 
 // keyTry is what one key of the channel did with the request in one
 // attempt: skipped (outcome says why), refused it with NovelAI's 402
@@ -63,6 +65,7 @@ type keyTry struct {
 func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*http.Response, func(), error) {
 	ctx := c.Request.Context()
 	official := info.ChannelType == constant.ChannelTypeNovelAI && isNovelAIImageHost(info.ChannelBaseUrl)
+	fallback := info.ChannelOtherSettings.NovelAIFreeFallback
 	choice := channelKeyChoice(info)
 	deadline := time.Now().Add(generationMaxWait)
 	_, resendable := requestBody.(common.ReplayableBody)
@@ -84,6 +87,13 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		}
 		var apiErr *types.NewAPIError
 		if release, apiErr = holdGeneration(c, info, candidates, deadline); apiErr != nil {
+			// The lines of the keys left are full. On the relay's last
+			// attempt a key the request already went to may still serve it
+			// within the free limits.
+			if apiErr.GetErrorCode() == types.ErrorCodeNovelAIKeyBusy && fallback && official && (resendable || sends == 0) &&
+				slices.ContainsFunc(tries, func(try keyTry) bool { return a.makesFreeForm(try.key) }) && !relayTriesAnotherChannel(c, info) {
+				break
+			}
 			a.recordKeyTries(c, info, choice, tries)
 			return nil, nil, apiErr
 		}
@@ -141,12 +151,11 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 	}
 
 	// The relay's last attempt: the request goes to one key of the channel.
-	fallback := info.ChannelOtherSettings.NovelAIFreeFallback
 	if fallback && official && (resendable || sends == 0) && (release == nil || noFreeForm(a.call, a.account, info.ApiKey) != "") {
 		held := generationKey{index: info.ChannelMultiKeyIndex, key: info.ApiKey}
 		able := keyChoice{preferred: -1, mode: choice.mode}
 		for _, try := range tries {
-			if (release == nil || try.key != held) && noFreeForm(a.call, storedAccount(try.key.key), try.key.key) == "" {
+			if (release == nil || try.key != held) && a.makesFreeForm(try.key) {
 				able.keys = append(able.keys, try.key)
 			}
 		}
@@ -166,6 +175,14 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		}
 	}
 	if release == nil {
+		if slices.ContainsFunc(tries, func(try keyTry) bool { return try.refused != nil }) {
+			// A key refused the request in this attempt and the others are
+			// known not to pay for it: it waits in no line again.
+			return nil, nil, a.noAnlasError(c, info, why)
+		}
+		// No key refused the request in this attempt, each was known not
+		// to pay for it before anything was sent to it: one of them gets
+		// it, and NovelAI's answer decides.
 		if len(tries) > 0 && ctx.Err() != nil {
 			return nil, nil, clientLeftError(ctx.Err())
 		}
@@ -193,12 +210,7 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		release()
 		return nil, nil, apiErr
 	}
-	body, err := bodyForKey(requestBody, sends)
-	if err != nil {
-		release()
-		return nil, nil, err
-	}
-	resp, err := a.sendBase(c, info, requestBody, body)
+	resp, err := a.sendBase(c, info, requestBody, sends)
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -264,21 +276,35 @@ func pricedAccount(call *callShape, account *Subscription, refusal anlasRefusal,
 		account = opusAccount
 	}
 	if marked && refusal.v5NotFree && call != nil && call.v5() && account.V5Available() {
-		usedUp := *account
-		usedUp.Usage = &SubscriptionUsage{Negative: true}
-		return &usedUp
+		return account.withV5UsedUp()
 	}
 	return account
 }
 
+// makesFreeForm tells that key's account, as its read stands, may make the
+// call's free form (noFreeForm): a key the free fallback may serve the
+// request on.
+func (a *Adaptor) makesFreeForm(key generationKey) bool {
+	return noFreeForm(a.call, storedAccount(key.key), key.key) == ""
+}
+
 // relayTriesAnotherChannel tells that the relay will try another channel
-// after this attempt fails with the no-Anlas 503: its retry decision
-// (service.DecideRelayRetry) for that error with the attempts left. The
-// free fallback waits for the attempt after which it will not, so that a
-// channel that can serve the request in full gets it first.
+// after this attempt fails with the no-Anlas 503: the retry loop's decision
+// (service.DecideRelayRetry) for that error with the attempts it has left
+// after this one (info.RetryAttemptsLeft, which follows auto cross-group
+// retry to its last group). The free fallback waits for the attempt after
+// which it will not, so that a channel that can serve the request in full
+// gets it first.
 func relayTriesAnotherChannel(c *gin.Context, info *relaycommon.RelayInfo) bool {
 	probe := types.NewErrorWithStatusCode(errors.New("no key of the channel can pay the request"), types.ErrorCodeServiceQuotaExhausted, http.StatusServiceUnavailable)
-	return service.DecideRelayRetry(c, probe, common.RetryTimes-info.RetryIndex).Action == "retry"
+	return service.DecideRelayRetry(c, probe, info.RetryAttemptsLeft).Action == "retry"
+}
+
+// relayAttempt is the attempt's 1-based place in the request's retry chain
+// (the channels it used, admin_info.use_channel), which, unlike RetryIndex,
+// never repeats when cross-group retry moves on to the next auto group.
+func relayAttempt(c *gin.Context) int {
+	return max(len(c.GetStringSlice("use_channel")), 1)
 }
 
 // resentBody is a fresh reader of a replayable body for another key, itself
@@ -323,7 +349,7 @@ func (a *Adaptor) recordKeyTries(c *gin.Context, info *relaycommon.RelayInfo, ch
 		outcomes = append(outcomes, fmt.Sprintf("key #%d: %s", try.key.index, try.outcome))
 	}
 	info.RecordConversionDiagnostics(c, []types.ConversionDiagnostic{{
-		Code: "novelai_key_failover", Path: "attempt " + strconv.Itoa(info.RetryIndex+1), Severity: types.ConversionDiagnosticWarning,
+		Code: "novelai_key_failover", Path: "attempt " + strconv.Itoa(relayAttempt(c)), Severity: types.ConversionDiagnosticWarning,
 		From: info.RelayFormat, To: relayconstant.RelayFormatNovelAI, Message: strings.Join(outcomes, "; "),
 	}})
 }

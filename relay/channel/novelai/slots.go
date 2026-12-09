@@ -290,7 +290,10 @@ func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo, choice keyChoic
 	case errors.Is(err, errGenerationQueueStopped):
 		return nil, novelAIQueueStoppedError(c)
 	case err != nil:
-		logger.LogWarn(c, common.LogText("NovelAI channel #%d: every key is generating with %d requests waiting (the channel's limit), rejected with 429", info.ChannelId, limit))
+		// The caller answers with this 429, or on the relay's last attempt
+		// may still serve the request within the free limits on a key it
+		// already sent it to (sendOnChannelKeys).
+		logger.LogWarn(c, common.LogText("NovelAI channel #%d: every key the request may take is generating with %d requests waiting (the channel's limit)", info.ChannelId, limit))
 		return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgNovelAIQueueFull)), types.ErrorCodeNovelAIKeyBusy, http.StatusTooManyRequests)
 	}
 	// From here until wait returns nothing may return: the ticket holds the
@@ -302,7 +305,7 @@ func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo, choice keyChoic
 	case errors.Is(err, errGenerationQueueStopped):
 		return nil, novelAIQueueStoppedError(c)
 	case errors.Is(err, errGenerationWaitExpired):
-		logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d: no turn after waiting %s, rejected with 429", info.ChannelId, ticket.key.index, time.Since(queuedAt).Round(time.Second)))
+		logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d: no turn after waiting %s", info.ChannelId, ticket.key.index, time.Since(queuedAt).Round(time.Second)))
 		return nil, types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgNovelAIQueueTimeout, map[string]any{"Minutes": int(generationMaxWait.Minutes())})), types.ErrorCodeNovelAIKeyBusy, http.StatusTooManyRequests)
 	case err != nil: // the client left
 		return nil, clientLeftError(err)

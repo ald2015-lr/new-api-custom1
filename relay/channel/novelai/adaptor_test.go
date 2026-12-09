@@ -38,6 +38,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
@@ -3986,7 +3987,13 @@ func runConverted(t *testing.T, ctx context.Context, meta relaycommon.ChannelMet
 	if prepare != nil {
 		prepare(run.info)
 	}
-	resp, err := run.adaptor.DoRequest(c, run.info, outbound)
+	var requestBody io.Reader = outbound
+	if value, ok := c.Get(countedBodyKey); ok {
+		counted := value.(*countedBody)
+		counted.ReplayableBody = outbound
+		requestBody = counted
+	}
+	resp, err := run.adaptor.DoRequest(c, run.info, requestBody)
 	if run.err = err; err != nil {
 		return run
 	}
@@ -3999,6 +4006,36 @@ func runConverted(t *testing.T, ctx context.Context, meta relaycommon.ChannelMet
 		}
 	}
 	return run
+}
+
+// countedBody is a replayable request body that counts the readers opened on
+// it and those closed. A runConverted setup that sets one under
+// countedBodyKey has the request sent with it.
+type countedBody struct {
+	common.ReplayableBody
+	opened, closed atomic.Int32
+}
+
+const countedBodyKey = "novelai_test_counted_body"
+
+func (b *countedBody) NewReader() (io.ReadCloser, error) {
+	reader, err := b.ReplayableBody.NewReader()
+	if err != nil {
+		return nil, err
+	}
+	b.opened.Add(1)
+	return &countedReader{ReadCloser: reader, body: b}, nil
+}
+
+type countedReader struct {
+	io.ReadCloser
+	body *countedBody
+	once sync.Once
+}
+
+func (r *countedReader) Close() error {
+	r.once.Do(func() { r.body.closed.Add(1) })
+	return r.ReadCloser.Close()
 }
 
 type hdImagesResponse struct {
@@ -7144,18 +7181,23 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		common.RetryTimes = 1
 		t.Cleanup(func() { common.RetryTimes = savedRetries })
 		before := len(upstream.recorded())
-		run := runConverted(t, context.Background(), meta, "/v1/images/generations", large, nil)
+		// The relay's loop makes one more attempt after this one.
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations", large, func(info *relaycommon.RelayInfo) { info.RetryAttemptsLeft = 1 })
 
 		assert.Equal(t, []string{"#0 1536x1536 steps 40 n 1", "#1 1536x1536 steps 40 n 1", "#2 1536x1536 steps 40 n 1"}, sent(keys, before), "no free call")
 		var apiErr *types.NewAPIError
 		require.ErrorAs(t, run.err, &apiErr)
 		assert.Equal(t, types.ErrorCodeServiceQuotaExhausted, apiErr.GetErrorCode())
-		assert.Equal(t, "retry", service.DecideRelayRetry(run.c, apiErr, common.RetryTimes-run.info.RetryIndex).Action, "another channel may serve it in full")
+		assert.Equal(t, "retry", service.DecideRelayRetry(run.c, apiErr, run.info.RetryAttemptsLeft).Action, "another channel may serve it in full")
 		assert.Empty(t, diagnostic(run, "novelai_free_fallback"))
 		assert.Contains(t, diagnostic(run, "novelai_no_anlas"), "; another channel may serve it")
 
-		// A failed later attempt keeps its own diagnostic.
-		run.info.RetryIndex = 1
+		// A failed later attempt keeps its own diagnostic, numbered by the
+		// channels the request used: the retry index starts again in each
+		// auto group under cross-group retry.
+		secondAttempt := func(c *gin.Context) { c.Set("use_channel", []string{"964120", "964120"}) }
+		secondAttempt(run.c)
+		run.info.RetryIndex = 0
 		run.adaptor.noAnlasError(run.c, run.info, "a later attempt")
 		diagnostics := run.info.ConversionDiagnostics()
 		assert.Equal(t, [2]string{"novelai_no_anlas", "free, attempt 2"}, [2]string{diagnostics[len(diagnostics)-1].Code, diagnostics[len(diagnostics)-1].Path})
@@ -7163,7 +7205,7 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		// The relay's last attempt lands on the same channel: every key is
 		// known not to pay, so the free form goes at once to one of them.
 		before = len(upstream.recorded())
-		run = runConverted(t, context.Background(), meta, "/v1/images/generations", large, func(info *relaycommon.RelayInfo) { info.RetryIndex = 1 })
+		run = runConverted(t, context.Background(), meta, "/v1/images/generations", large, nil, secondAttempt)
 		require.NoError(t, run.err)
 		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1"}, sent(keys, before))
 		_, images := run.images(t)
@@ -7178,6 +7220,36 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		assert.Equal(t, "key #0: skipped: "+skippedUntil(keys[0], 62)+"; key #1: skipped: "+skippedUntil(keys[1], 62)+"; key #2: skipped: "+skippedUntil(keys[2], 62), diagnostics[0].Message)
 		assert.Equal(t, "novelai_free_fallback", diagnostics[1].Code)
 	})
+
+	// The relay makes no other attempt, whatever the attempts left, when it
+	// does not retry the 503 or the channel is pinned: the fallback serves
+	// the request on this one.
+	for i, tc := range []struct {
+		name  string
+		setup func(*gin.Context)
+	}{
+		{"503 is not a retry status", func(*gin.Context) {
+			operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 500, End: 502}}
+		}},
+		{"a pinned channel", func(c *gin.Context) {
+			service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: 964_160, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken, RetryMode: appdto.PinRetrySingleAttempt})
+		}},
+	} {
+		t.Run("with an attempt left the free fallback serves when the relay will not retry: "+tc.name, func(t *testing.T) {
+			ranges := operation_setting.AutomaticRetryStatusCodeRanges
+			t.Cleanup(func() { operation_setting.AutomaticRetryStatusCodeRanges = ranges })
+			keys := keySet("pst-fo-stop-"+strconv.Itoa(i), 2)
+			upstream.answerBase(t, upstream.opusWithoutAnlas)
+			meta := multiKeyMeta(t, server, 964_160+i, 0, free, keys...)
+			common.RetryTimes = 1
+			t.Cleanup(func() { common.RetryTimes = savedRetries })
+			before := len(upstream.recorded())
+			run := runConverted(t, context.Background(), meta, "/v1/images/generations", large, func(info *relaycommon.RelayInfo) { info.RetryAttemptsLeft = 1 }, tc.setup)
+			require.NoError(t, run.err)
+			assert.Equal(t, []string{"#0 1536x1536 steps 40 n 1", "#1 1536x1536 steps 40 n 1", "#1 1024x1024 steps 28 n 1"}, sent(keys, before))
+			assert.NotEmpty(t, diagnostic(run, "novelai_free_fallback"))
+		})
+	}
 
 	t.Run("on the last attempt the free fallback comes after every key", func(t *testing.T) {
 		keys := keySet("pst-fo-last", 3)
@@ -7211,6 +7283,23 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		assert.Equal(t, true, bill.Detail["free_fallback"])
 		assert.Equal(t, 50.0, bill.Detail["account"].(map[string]any)["usage_percent"], "billed by the first key's account")
 		assert.Equal(t, "v5_long_image", bill.Detail["class"])
+
+		// Every key skipped from its stored read: the fallback passes over the
+		// first key, whose V5 allowance is used up, for the one whose account
+		// makes the free form.
+		keys = keySet("pst-fo-v5-stored", 2)
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: opus(0, 0, true), keys[1]: opus(0, 50, false)})
+		upstream.answerBase(t, upstream.opusWithoutAnlas)
+		meta = multiKeyMeta(t, server, 964_133, 0, free, keys...)
+		runConverted(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1536x1536"}`, priced)
+		before = len(upstream.recorded())
+		run = runConverted(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1536x1536"}`, priced)
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#1 1024x1024 steps 28 n 1"}, sent(keys, before), "nothing sent to the first key")
+		assert.Equal(t, keys[1], run.info.ApiKey)
+		assert.Contains(t, diagnostic(run, "novelai_key_failover"), "key #0: skipped: the account has 0 Anlas")
+		require.True(t, run.info.ProviderBill.Settled)
+		assert.Equal(t, true, run.info.ProviderBill.Detail["free_fallback"])
 	})
 
 	t.Run("NovelAI's other answers end the attempt as before", func(t *testing.T) {
@@ -7250,6 +7339,118 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		assert.True(t, keyIsFree(keys[0]), "released before the other lines")
 		assert.Equal(t, []int{1, 1}, []int{waitingFor(keys[1]), waitingFor(keys[2])})
 		assert.Equal(t, "key #0: "+requiredLarge, diagnostic(run, "novelai_key_failover"))
+	})
+
+	t.Run("every other key's line full on the last attempt: the free fallback on the key that refused", func(t *testing.T) {
+		keys := keySet("pst-fo-full-free", 2)
+		upstream.answerBase(t, keyAnswers(map[string]func(http.ResponseWriter, *http.Request, hdCall){keys[0]: upstream.opusWithoutAnlas}))
+		t.Cleanup(occupy(t, keys[1], 1))
+		settings := free
+		settings.NovelAIQueueLimit = common.GetPointer(1)
+		meta := multiKeyMeta(t, server, 964_134, 0, settings, keys...)
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations", large, nil)
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 1536x1536 steps 40 n 1", "#0 1024x1024 steps 28 n 1"}, sent(keys, before))
+		assert.NotEmpty(t, diagnostic(run, "novelai_free_fallback"))
+		assert.Equal(t, 1, waitingFor(keys[1]), "never queued for the busy key")
+
+		// With an attempt left the busy 429 goes to the relay's retry.
+		keys = keySet("pst-fo-full-retry", 2)
+		upstream.answerBase(t, keyAnswers(map[string]func(http.ResponseWriter, *http.Request, hdCall){keys[0]: upstream.opusWithoutAnlas}))
+		t.Cleanup(occupy(t, keys[1], 1))
+		meta = multiKeyMeta(t, server, 964_135, 0, settings, keys...)
+		common.RetryTimes = 1
+		t.Cleanup(func() { common.RetryTimes = savedRetries })
+		run = runConverted(t, context.Background(), meta, "/v1/images/generations", large, func(info *relaycommon.RelayInfo) { info.RetryAttemptsLeft = 1 })
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, run.err, &apiErr)
+		assert.Equal(t, types.ErrorCodeNovelAIKeyBusy, apiErr.GetErrorCode())
+	})
+
+	// The keys that refused the request in the attempt are not offered to it
+	// again: on the relay's last attempt, with the fallback off, the request
+	// fails with the no-Anlas 503 at once, whatever the lines of the keys.
+	t.Run("on the last attempt a request every key refused waits in no line again", func(t *testing.T) {
+		keys := keySet("pst-fo-rehold", 3)
+		onSecond, gate := make(chan struct{}), make(chan struct{})
+		upstream.answerBase(t, func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if strings.TrimPrefix(call.authorization, "Bearer ") == keys[1] {
+				close(onSecond)
+				<-gate
+			}
+			notEnoughAnlas(62, 1)(w, r, call)
+		})
+		settings := plain
+		settings.NovelAIQueueLimit = common.GetPointer(10)
+		meta := multiKeyMeta(t, server, 964_136, 0, settings, keys...)
+		// Another request generates on the third key.
+		t.Cleanup(occupy(t, keys[2], 0))
+		done := make(chan hdRun, 1)
+		before := len(upstream.recorded())
+		go func() { done <- runConverted(t, context.Background(), meta, "/v1/images/generations", large, nil) }()
+		<-onSecond
+		// While the second key has it, the request on the third key gets
+		// NovelAI's 402, another request takes the first key and one waits
+		// for the second.
+		noteBaseRefusal(keys[2], 62, false)
+		t.Cleanup(occupy(t, keys[0], 0))
+		waiter, err := enterGenerationLine([]generationKey{{key: keys[1]}}, 0, "", dto.NovelAIQueueLimitMax)
+		require.NoError(t, err)
+		close(gate)
+		var run hdRun
+		select {
+		case run = <-done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the request queued again")
+		}
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, run.err, &apiErr)
+		assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeServiceQuotaExhausted, apiErr.GetErrorCode())
+		assert.Equal(t, []string{"#0 1536x1536 steps 40 n 1", "#1 1536x1536 steps 40 n 1"}, sent(keys, before))
+		assert.Equal(t, "key #0: "+requiredLarge+"; key #1: "+requiredLarge+"; key #2: skipped: "+skippedUntil(keys[2], 62), diagnostic(run, "novelai_key_failover"))
+		assert.Equal(t, []int{0, 0}, []int{waitingFor(keys[0]), waitingFor(keys[2])})
+		release, err := waiter.wait(context.Background(), time.Now().Add(time.Second))
+		require.NoError(t, err)
+		release()
+	})
+
+	t.Run("a reader opened for another key is closed when the free form serves", func(t *testing.T) {
+		keys := keySet("pst-fo-reader", 2)
+		// The first key's account is not Opus: no free form there.
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: `{"tier":1,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":1000}}`, keys[1]: opus(0, 50, false)})
+		upstream.answerBase(t, keyAnswers(map[string]func(http.ResponseWriter, *http.Request, hdCall){keys[0]: notEnoughAnlas(62, 1), keys[1]: upstream.opusWithoutAnlas}))
+		noteBaseRefusal(keys[1], 62, false)
+		meta := multiKeyMeta(t, server, 964_137, 0, free, keys...)
+		var body *countedBody
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations", large, nil, func(c *gin.Context) {
+			body = &countedBody{}
+			c.Set(countedBodyKey, body)
+		})
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 1536x1536 steps 40 n 1", "#1 1024x1024 steps 28 n 1"}, sent(keys, before))
+		require.NotNil(t, body.ReplayableBody)
+		assert.Equal(t, body.opened.Load(), body.closed.Load(), "every reader opened is closed")
+	})
+
+	// A forwarder in front of several accounts gets the same failover from
+	// the distributor's pick on, without marks or account reads.
+	t.Run("a forwarder's 402 goes to the channel's next key", func(t *testing.T) {
+		keys := keySet("pst-fo-forwarder", 3)
+		upstream.answerBase(t, keyAnswers(map[string]func(http.ResponseWriter, *http.Request, hdCall){keys[2]: notEnoughAnlas(62, 1)}))
+		meta := multiKeyMeta(t, server, 964_138, 2, plain, keys...)
+		meta.ChannelBaseUrl, meta.ChannelSetting = server.URL, dto.ChannelSettings{}
+		for range 2 {
+			before := len(upstream.recorded())
+			run := runConverted(t, context.Background(), meta, "/v1/images/generations", large, nil)
+			require.NoError(t, run.err)
+			assert.Equal(t, []string{"#2 1536x1536 steps 40 n 1", "#0 1536x1536 steps 40 n 1"}, sent(keys, before), "from the pick on, every time")
+			assert.Equal(t, "key #2: "+requiredLarge+"; key #0: served", diagnostic(run, "novelai_key_failover"))
+			_, marked := baseRefused(keys[2])
+			assert.False(t, marked)
+		}
 	})
 
 	t.Run("a client that leaves while waiting for the next key", func(t *testing.T) {
@@ -7399,7 +7600,9 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 
 	t.Run("HD runs on the key that served", func(t *testing.T) {
 		keys := keySet("pst-fo-hd", 2)
-		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: opus(1000, 40, false), keys[1]: opus(1000, 40, false)})
+		// HD is blocked on the first key, whose read is short of it: the
+		// reservation is raised for it before the second key's send.
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: opus(5, 40, false), keys[1]: opus(1000, 40, false)})
 		upstream.answerBase(t, keyAnswers(map[string]func(http.ResponseWriter, *http.Request, hdCall){keys[0]: notEnoughAnlas(20, 1)}))
 		meta := multiKeyMeta(t, server, 964_131, 0, dto.ChannelOtherSettings{}, keys...)
 		before := len(upstream.recorded())
@@ -7669,6 +7872,41 @@ func TestNovelAIAttemptBilling(t *testing.T) {
 		assert.Equal(t, map[string]int{"full_price_image": 1}, settled(t, b))
 		assert.InDelta(t, 0.675, yuan(b.bill.ActualUSD().InexactFloat64()), 1e-9)
 		assert.Equal(t, "used up", b.bill.Detail["account"].(map[string]any)["v5_allowance"])
+	})
+
+	// A 402 to a V5 image the read prices free shows NovelAI charging the
+	// key's V5 images: the read records the allowance used up for the rest
+	// of its time, and while the key's mark lasts a renewed read is taken
+	// so as well, so a V5 image NovelAI then serves on the key is billed by
+	// its Anlas, as the relay priced it.
+	t.Run("V5 images NovelAI charges although the read shows the allowance are billed by their Anlas", func(t *testing.T) {
+		const key = "pst-bill-v5-charged"
+		upstream.answerSubscription(t, `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":20},"usage":{"percent":40,"purchasedPercent":0,"isNegative":false}}`)
+		upstream.answerBase(t, notEnoughAnlas(30, 20))
+		const small = `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"512x512"}`
+		b := send(t, official(key, dto.ChannelOtherSettings{}), "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`)
+		require.Error(t, b.run.err)
+		refusal, marked := baseRefused(key)
+		require.True(t, marked)
+		require.True(t, refusal.v5NotFree)
+
+		upstream.answerBase(t, hdAnswered)
+		for _, round := range []string{"marked", "the mark lifted by the paid answer"} {
+			b = send(t, official(key, dto.ChannelOtherSettings{}), "/v1/images/generations", small)
+			assert.Equal(t, map[string]int{"full_price_image": 1}, settled(t, b), round)
+			assert.Equal(t, "used up", b.bill.Detail["account"].(map[string]any)["v5_allowance"], round)
+			assert.InDelta(t, 8*0.0225, yuan(b.bill.ActualUSD().InexactFloat64()), 1e-9, round)
+		}
+		_, marked = baseRefused(key)
+		assert.False(t, marked)
+
+		// A read renewed while a mark lasts.
+		accounts.Clear()
+		noteBaseRefusal(key, 30, true)
+		reads := upstream.reads()
+		b = send(t, official(key, dto.ChannelOtherSettings{}), "/v1/images/generations", small)
+		assert.Equal(t, reads+1, upstream.reads(), "read again")
+		assert.Equal(t, map[string]int{"full_price_image": 1}, settled(t, b))
 	})
 
 	t.Run("an account that cannot be read is priced by its Anlas", func(t *testing.T) {

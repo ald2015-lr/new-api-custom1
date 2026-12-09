@@ -768,9 +768,15 @@ func storedAccount(key string) *Subscription {
 	return nil
 }
 
-// noteAccountAnlas records the Anlas NovelAI said key has left (a 402's
-// "Available"), for the rest of the key's last read.
-func noteAccountAnlas(key string, anlas int64) {
+// noteAccountRefusal records what NovelAI's 402 told of key's account, for
+// the rest of the key's last read: the Anlas it said the account has left
+// (the 402's "Available", nil when it named none), and with v5UsedUp that
+// it charged a V5 image the read shows the allowance for, which is then used
+// up: the read prices and bills the key's next V5 images by their Anlas.
+func noteAccountRefusal(key string, available *int64, v5UsedUp bool) {
+	if available == nil && !v5UsedUp {
+		return
+	}
 	id := sha256.Sum256([]byte(key))
 	value, ok := accounts.Load(id)
 	if !ok {
@@ -780,7 +786,14 @@ func noteAccountAnlas(key string, anlas int64) {
 	if read.subscription == nil || !time.Now().Before(read.until) {
 		return
 	}
-	updated := *read.subscription
-	updated.Anlas = &anlas
-	accounts.CompareAndSwap(id, value, accountRead{subscription: &updated, until: read.until})
+	updated := read.subscription
+	if v5UsedUp {
+		updated = updated.withV5UsedUp()
+	}
+	if available != nil {
+		withAnlas := *updated
+		withAnlas.Anlas = available
+		updated = &withAnlas
+	}
+	accounts.CompareAndSwap(id, value, accountRead{subscription: updated, until: read.until})
 }
