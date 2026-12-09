@@ -155,6 +155,133 @@ func PearsonChiSquare2xC(ref, obs []int, minExpected float64) ChiSquareResult {
 	return result
 }
 
+// GTestResult is the outcome of GTestHomogeneityPooled.
+type GTestResult struct {
+	G  float64 `json:"g"`
+	DF int     `json:"df"`
+	P  float64 `json:"p"`
+	// X and Y hold the pooled counts of the two rows, one entry per group in
+	// bucket order. They are never nil.
+	X []int `json:"x"`
+	Y []int `json:"y"`
+}
+
+// GTestHomogeneityPooled runs the likelihood-ratio (G) test of homogeneity on
+// the 2×B table whose rows are the histogram counts x (the current window)
+// and y (the reference window), after pooling adjacent buckets.
+//
+// Pooling walks the buckets from left to right and accumulates them into a
+// group until the group's expected count in row x, n_x·(Σx_g + Σy_g)/N with
+// N = n_x + n_y, reaches minExpected; the group is then closed and the next
+// one starts. Buckets left over after the last closed group join it (or form
+// the only group when none was closed). Groups whose total is 0 are dropped.
+// A NaN or non-positive minExpected closes every bucket as its own group.
+//
+// With G groups left, G = 2 Σ_g Σ_row O·ln(O/E), E = n_row·t_g/N (cells with
+// O = 0 contribute 0), DF = G − 1 and P = ChiSquareSF(G, DF). G equals 2N
+// times the Jensen–Shannon divergence in nats of the two row distributions
+// weighted by n_x/N and n_y/N.
+//
+// Edge cases: rows of different lengths or a negative count → P NaN, DF 0,
+// empty X and Y. A row total of 0 or fewer than 2 groups → G 0, DF 0, P 1.
+func GTestHomogeneityPooled(x, y []int, minExpected float64) GTestResult {
+	result := GTestResult{P: 1, X: []int{}, Y: []int{}}
+	if len(x) != len(y) {
+		result.P = math.NaN()
+		return result
+	}
+	var nx, ny int
+	for i := range x {
+		if x[i] < 0 || y[i] < 0 {
+			result.P = math.NaN()
+			return result
+		}
+		nx += x[i]
+		ny += y[i]
+	}
+	if nx == 0 || ny == 0 {
+		return result
+	}
+	n := float64(nx) + float64(ny)
+	poolEach := math.IsNaN(minExpected) || minExpected <= 0
+	var accX, accY int
+	for i := range x {
+		accX += x[i]
+		accY += y[i]
+		if poolEach || float64(nx)*float64(accX+accY)/n >= minExpected {
+			if accX+accY > 0 {
+				result.X = append(result.X, accX)
+				result.Y = append(result.Y, accY)
+			}
+			accX, accY = 0, 0
+		}
+	}
+	if accX+accY > 0 {
+		if last := len(result.X) - 1; last >= 0 {
+			result.X[last] += accX
+			result.Y[last] += accY
+		} else {
+			result.X = append(result.X, accX)
+			result.Y = append(result.Y, accY)
+		}
+	}
+	if len(result.X) < 2 {
+		return result
+	}
+	cell := func(o, row, total float64) float64 {
+		if o == 0 {
+			return 0
+		}
+		return o * math.Log(o*n/(row*total))
+	}
+	var g compensatedSum
+	for i := range result.X {
+		t := float64(result.X[i] + result.Y[i])
+		g.add(cell(float64(result.X[i]), float64(nx), t))
+		g.add(cell(float64(result.Y[i]), float64(ny), t))
+	}
+	result.G = max(2*g.value(), 0)
+	result.DF = len(result.X) - 1
+	result.P = ChiSquareSF(result.G, result.DF)
+	return result
+}
+
+// JensenShannonBits returns the Jensen–Shannon divergence in bits, with equal
+// weights, between the distributions x/Σx and y/Σy:
+// JS = ½ Σ p·log2(p/m) + ½ Σ q·log2(q/m), m = (p + q)/2. It lies in [0, 1].
+//
+// Edge cases: rows of different lengths, a negative count, or a row whose
+// total is 0 → NaN.
+func JensenShannonBits(x, y []int) float64 {
+	if len(x) != len(y) {
+		return math.NaN()
+	}
+	var nx, ny int
+	for i := range x {
+		if x[i] < 0 || y[i] < 0 {
+			return math.NaN()
+		}
+		nx += x[i]
+		ny += y[i]
+	}
+	if nx == 0 || ny == 0 {
+		return math.NaN()
+	}
+	var js compensatedSum
+	for i := range x {
+		p := float64(x[i]) / float64(nx)
+		q := float64(y[i]) / float64(ny)
+		m := (p + q) / 2
+		if p > 0 {
+			js.add(p * math.Log2(p/m) / 2)
+		}
+		if q > 0 {
+			js.add(q * math.Log2(q/m) / 2)
+		}
+	}
+	return min(max(js.value(), 0), 1)
+}
+
 // PermutationTieTolerance is the relative tolerance below which a drawn
 // statistic of PermutationChiSquare2xC counts as equal to the observed one,
 // so that rounding never turns a tie into a smaller value.

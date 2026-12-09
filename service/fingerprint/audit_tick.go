@@ -92,10 +92,11 @@ var (
 	// run (dr §9): monitor, BH, model state and triggers. It runs after the
 	// finalize transaction commits, never inside it.
 	afterAudit func(ctx context.Context, runID int64) error
-	// auditTokenFraming is the token framing of a baseline (dr §7.6): the
-	// exact local count of an answer text, or false when the baseline has
-	// none; the usage_inconsistent rule is off without it.
-	auditTokenFraming func(data BaselineData) (func(text string) (int, bool), bool)
+	// auditTokenFraming is the token framing of a baseline (dr §7.6) under
+	// the run's method passive suite (nil: the method has none): the exact
+	// local count of an answer text, or false when the baseline has none;
+	// the usage_inconsistent rule is off without it.
+	auditTokenFraming func(data BaselineData, suite *PassiveSuite) (func(text string) (int, bool), bool)
 )
 
 // auditSleep waits d or until ctx ends. Tests replace it to advance a fake
@@ -1633,7 +1634,7 @@ func (rc *auditRunCtx) usageEdit(row model.FpRunRequest, resp ProbeResponse, err
 	if out.Action != SlotRecord || auditTokenFraming == nil || rc.data.L3 == nil {
 		return nil
 	}
-	count, framed := auditTokenFraming(rc.data)
+	count, framed := auditTokenFraming(rc.data, rc.def.Suite.Passive)
 	if !framed {
 		return nil
 	}

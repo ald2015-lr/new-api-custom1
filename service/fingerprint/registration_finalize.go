@@ -28,8 +28,9 @@ import (
 )
 
 // stepFinalize seals the KBF and FC batches (status draft: committing them
-// needs the transparency log of phase 2) and writes the baseline data,
-// together, so a resumed run never stores a batch twice.
+// needs the transparency log of phase 2) and writes the baseline data and
+// the measured token framing, together, so a resumed run never stores a
+// batch or a framing twice.
 func (r *registrationRun) stepFinalize() error {
 	if r.done(stepFinalize) {
 		return nil
@@ -98,8 +99,13 @@ func (r *registrationRun) stepFinalize() error {
 	if err != nil {
 		return err
 	}
+	framing, err := r.framingRow()
+	if err != nil {
+		return err
+	}
 	return r.commitStep(stepFinalize, stepCommit{
 		batches: batches,
+		framing: framing,
 		baseline: map[string]any{
 			"data":         model.LongText(dataText),
 			"captured_at":  r.now(),

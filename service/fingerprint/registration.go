@@ -58,7 +58,7 @@ import (
 
 // Registration layers (RegistrationOptions.Layers) in the order a plan lists
 // them, which its hash covers. A run takes FC before KBF (RunRegistration).
-var registrationLayers = []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}
+var registrationLayers = []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0, LayerFraming}
 
 // Names of the steps that are not per round, pass or question.
 const (
@@ -67,6 +67,7 @@ const (
 	stepFCGenerate  = "fc_generate"
 	stepL3          = "l3"
 	stepL0          = "l0"
+	stepFraming     = LayerFraming
 	stepFinalize    = "finalize"
 	stepCalibration = "calibration"
 )
@@ -99,11 +100,13 @@ const (
 )
 
 // RegistrationOptions choose what a registration builds. Zero values take
-// the defaults: every layer, the KBF domains enabled by default, the
-// method's KBF target and FC questions per batch, and the
-// registration_max_usd setting. A plan carries them resolved.
+// the defaults: every layer (framing only for an OpenAI reference), the KBF
+// domains enabled by default, the method's KBF target and FC questions per
+// batch, and the registration_max_usd setting. A plan carries them
+// resolved.
 type RegistrationOptions struct {
-	// Layers is a subset of l1, kbf, fc, l3 and l0.
+	// Layers is a subset of l1, kbf, fc, l3, l0 and framing (the measured
+	// chat token framing, dp §7.3, available for OpenAI references only).
 	Layers []string `json:"layers"`
 	// KBFDomains are ids of the method's KBF domains.
 	KBFDomains     []string `json:"kbf_domains"`
@@ -364,7 +367,9 @@ type registrationState struct {
 	FC       fcState                `json:"fc"`
 	L3       *BaselineL3            `json:"l3,omitempty"`
 	L0       *BaselineL0            `json:"l0,omitempty"`
-	BatchIDs []string               `json:"batch_ids,omitempty"`
+	// Framing is the measured chat framing, stored by stepFinalize.
+	Framing  *framingResult `json:"framing,omitempty"`
+	BatchIDs []string       `json:"batch_ids,omitempty"`
 	// Activatable is set by the calibration when an honest simulated audit
 	// passed, with both the KBF and the FC layer valid.
 	Activatable bool `json:"activatable,omitempty"`
@@ -508,7 +513,7 @@ func RunRegistration(ctx context.Context, runID int64, progress func(done, total
 	// before them counts at its actual cost rather than at the plan's
 	// estimate, which assumes long answers and can be far above it.
 	steps := []func() error{
-		r.stepL1, r.stepFC, r.stepKBF, r.stepL3, r.stepL0, r.stepFinalize, r.stepCalibration, r.activate,
+		r.stepL1, r.stepFC, r.stepKBF, r.stepL3, r.stepL0, r.stepFraming, r.stepFinalize, r.stepCalibration, r.activate,
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {
@@ -742,6 +747,8 @@ type stepCommit struct {
 	evals    []model.FpEvalResult
 	baseline map[string]any
 	run      map[string]any
+	// framing is the reference's measured token framing (stepFinalize).
+	framing *model.FpTokenFraming
 }
 
 // commitStep records the completed step with its results, the sealed state,
@@ -802,6 +809,11 @@ func (r *registrationRun) commitStep(step string, c stepCommit) error {
 		}
 		if err := model.UpdateFpBaselineTx(tx, r.run.BaselineId, c.baseline); err != nil {
 			return err
+		}
+		if c.framing != nil {
+			if err := model.StoreFpTokenFramingTx(tx, c.framing); err != nil {
+				return err
+			}
 		}
 		return model.UpdateFpRunTx(tx, r.run.Id, fields)
 	})

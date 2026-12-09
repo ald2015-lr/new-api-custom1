@@ -71,12 +71,14 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/tokenkit"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -115,9 +117,10 @@ func assertReference(t *testing.T, want string, got float64, msgAndArgs ...any) 
 }
 
 // TestStatsReferenceValues checks the special functions, intervals and
-// tests against references computed with mpmath at 40 digits (binomial
-// sums in exact arithmetic, Pearson statistics as exact rationals); the
-// inputs are the exact binary values written here.
+// tests (the pooled G-test of homogeneity with its Jensen–Shannon
+// divergence included) against references computed with mpmath at 40
+// digits (binomial sums in exact arithmetic, Pearson statistics as exact
+// rationals); the inputs are the exact binary values written here.
 func TestStatsReferenceValues(t *testing.T) {
 	// ClopperPearsonUpper(k, n, conf): one-sided upper bound.
 	cpUpper := []struct {
@@ -362,6 +365,61 @@ func TestStatsReferenceValues(t *testing.T) {
 	for _, c := range logGamma {
 		assertReference(t, c.want, stats.LogGamma(c.x), "LogGamma(%v)", c.x)
 	}
+	// GTestHomogeneityPooled(x, y, minExpected) and JensenShannonBits on the
+	// pooled groups; G, p and JS from mpmath at 40 digits (cross-checked with
+	// SciPy's log-likelihood chi2_contingency and jensenshannon(base=2)²).
+	gtest := []struct {
+		x, y          []int
+		minExpected   float64
+		pooledX       []int
+		pooledY       []int
+		g             string
+		df            int
+		p             string
+		jensenShannon string
+	}{
+		{[]int{10, 20, 30, 40}, []int{30, 60, 90, 120}, 5.0, []int{10, 20, 30, 40}, []int{30, 60, 90, 120}, "0", 3, "1.0", "0"},
+		{[]int{5, 10, 40, 30, 15}, []int{60, 90, 90, 45, 15}, 5.0, []int{5, 10, 40, 30, 15}, []int{60, 90, 90, 45, 15}, "4.65734615064432969403228779695e+1", 4, "1.87098536527541756085491424525e-9", "1.14929140527091696129581651875e-1"},
+		{[]int{0, 1, 2, 30, 40, 20, 5, 1, 1, 0}, []int{2, 3, 5, 100, 120, 50, 15, 3, 1, 1}, 5.0, []int{33, 40, 20, 7}, []int{110, 120, 50, 20}, "7.61584556578034867871435858864e-1", 3, "8.58631673255041696905599050159e-1", "1.82014599163997615658616699266e-3"},
+		{[]int{1, 2, 3, 50, 44}, []int{10, 10, 10, 150, 120}, 5.0, []int{3, 53, 44}, []int{20, 160, 120}, "2.30296528176946198582949879684", 2, "3.16167658606502331045104411863e-1", "5.83508973264123377095139724654e-3"},
+		{[]int{0, 0, 3, 97, 0, 0}, []int{0, 0, 200, 100, 0, 0}, 5.0, []int{3, 97}, []int{200, 100}, "1.45570806459811421877500505749e+2", 1, "1.61127668032496499316897760999e-33", "3.7622692063271597862993748305e-1"},
+		{[]int{2, 2, 2, 2}, []int{10, 10, 10, 10}, 5.0, []int{8}, []int{40}, "0", 0, "1.0", "0"},
+		{[]int{2, 2, 2, 2}, []int{10, 10, 10, 10}, 0.0, []int{2, 2, 2, 2}, []int{10, 10, 10, 10}, "0", 3, "1.0", "0"},
+		{[]int{0, 5, 0, 5}, []int{10, 0, 0, 10}, 0.0, []int{0, 5, 5}, []int{10, 0, 10}, "1.90954250488443845535127146785e+1", 2, "7.13643206412864756876603911364e-5", "5.0e-1"},
+		{[]int{3, 7, 12, 25, 41, 60, 72, 80, 70, 50, 30, 20, 12, 8, 5, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0}, []int{10, 30, 60, 120, 200, 310, 400, 450, 420, 330, 250, 170, 110, 70, 40, 20, 10, 5, 2, 1, 1, 1, 0, 0, 0, 0}, 5.0, []int{10, 12, 25, 41, 60, 72, 80, 70, 50, 30, 20, 12, 8, 5, 5}, []int{40, 60, 120, 200, 310, 400, 450, 420, 330, 250, 170, 110, 70, 40, 40}, "1.56503888629411218425871862794e+1", 14, "3.35187464420996082497928219828e-1", "6.68018040457658556634401582778e-3"},
+		{[]int{0, 0, 0, 0, 0, 10, 40, 60, 80, 60, 30, 20}, []int{50, 150, 300, 400, 300, 150, 50, 0, 0, 0, 0, 0}, 5.0, []int{0, 0, 0, 0, 0, 10, 40, 60, 80, 60, 50}, []int{50, 150, 300, 400, 300, 150, 50, 0, 0, 0, 0}, "1.38593105909395955915732197993e+3", 10, "1.08153391673448831258153867423e-291", "8.81599532637874246209861399882e-1"},
+		{[]int{500, 0}, []int{0, 500}, 5.0, []int{500, 0}, []int{0, 500}, "1.38629436111989061883446424292e+3", 1, "1.99849909005512429130052753094e-303", "1.0"},
+		{[]int{100, 0, 0}, []int{0, 0, 300}, 5.0, []int{100, 0}, []int{0, 300}, "4.4986811569504668023042425218e+2", 1, "7.70579168741682005037866143286e-100", "1.0"},
+	}
+	for _, c := range gtest {
+		got := stats.GTestHomogeneityPooled(c.x, c.y, c.minExpected)
+		assert.Equal(t, c.pooledX, got.X, "G-test pooled x %v %v", c.x, c.y)
+		assert.Equal(t, c.pooledY, got.Y, "G-test pooled y %v %v", c.x, c.y)
+		assertReference(t, c.g, got.G, "G-test G %v %v", c.x, c.y)
+		assertReference(t, c.p, got.P, "G-test p %v %v", c.x, c.y)
+		assert.Equal(t, c.df, got.DF, "G-test df %v %v", c.x, c.y)
+		assertReference(t, c.jensenShannon, stats.JensenShannonBits(got.X, got.Y), "JS %v %v", got.X, got.Y)
+	}
+	for _, c := range []struct {
+		name string
+		x, y []int
+		p    string
+	}{
+		{"lengths differ", []int{1, 2}, []int{1}, "NaN"},
+		{"negative count", []int{1, -1}, []int{1, 1}, "NaN"},
+		{"empty current row", []int{0, 0}, []int{5, 5}, "1.0"},
+		{"empty reference row", []int{5, 5}, []int{0, 0}, "1.0"},
+		{"no buckets", []int{}, []int{}, "1.0"},
+	} {
+		got := stats.GTestHomogeneityPooled(c.x, c.y, 5)
+		assertReference(t, c.p, got.P, c.name)
+		assert.Zero(t, got.G, c.name)
+		assert.Zero(t, got.DF, c.name)
+		assert.Empty(t, got.X, c.name)
+		assert.Empty(t, got.Y, c.name)
+		assert.True(t, math.IsNaN(stats.JensenShannonBits(c.x, c.y)), c.name)
+	}
+
 	// Results below the smallest normal double: a correct value is 0 or
 	// tiny, never a large relative error turned into a sizeable number.
 	for _, got := range []float64{
@@ -4214,14 +4272,15 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.Len(t, plan.Hash, 64)
 	assert.Equal(t, "v1", plan.MethodVersion)
 	assert.Equal(t, []int64{f.disc.Id}, plan.DiscriminatorIDs)
-	assert.Equal(t, RegistrationOptions{Layers: []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}, KBFDomains: f.options.KBFDomains,
-		KBFTargetItems: 60, FCQuestions: 8, MaxUSD: f.settings.RegistrationMaxUSD}, plan.Options)
+	assert.Equal(t, RegistrationOptions{Layers: []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0, LayerFraming}, KBFDomains: f.options.KBFDomains,
+		KBFTargetItems: 60, FCQuestions: 8, MaxUSD: f.settings.RegistrationMaxUSD}, plan.Options,
+		"every layer by default, the token framing too for an OpenAI reference")
 	var stepNames []string
 	for _, s := range plan.Steps {
 		stepNames = append(stepNames, s.Name)
 	}
 	assert.Equal(t, []string{"l1", "fc_generation", "fc_derivation", "fc_reference", "fc_holdout", "fc_substitution",
-		"kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution", "l3", "l0", "calibration"}, stepNames,
+		"kbf_generation", "kbf_discrimination", "kbf_stability", "kbf_self_check", "kbf_fresh", "kbf_substitution", "l3", "l0", "framing", "calibration"}, stepNames,
 		"the plan lists the steps in run order: FC before KBF")
 	assert.Positive(t, plan.Requests)
 	assert.Positive(t, plan.CostUSD)
@@ -4310,6 +4369,22 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	l1Rows, err := model.ListFpProbeResults(run.Id, LayerL1, "")
 	require.NoError(t, err)
 	assert.Len(t, l1Rows, 2*12*3, "the resumed run did not repeat committed steps")
+	// The framing layer: 11 requests sent twice as rows of the run. The
+	// fake target's tokenizer has no exact OpenAI encoding, so the framing
+	// the finalize step stored is invalid.
+	framingRows, err := model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	require.Len(t, framingRows, 2*11)
+	for _, row := range framingRows {
+		assert.Equal(t, [3]any{LayerFraming, model.FpSlotRoleReference, model.FpRunRequestStatusAnswered}, [3]any{row.Layer, row.SlotRole, row.Status}, row.Seq)
+	}
+	storedFramings, err := model.ListFpTokenFramings("model-a")
+	require.NoError(t, err)
+	require.Len(t, storedFramings, 1)
+	assert.Equal(t, [4]any{f.target.Id, done.Id, FramingMethodChatMeasured, model.FpTokenFramingStatusInvalid},
+		[4]any{storedFramings[0].ReferenceId, storedFramings[0].RunId, storedFramings[0].Method, storedFramings[0].Status})
+	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
+	assert.Equal(t, []string{"l3", "l0", "framing", "finalize", "calibration"}, progress.Completed[len(progress.Completed)-5:])
 	require.NoError(t, RunRegistration(context.Background(), run.Id, nil), "a succeeded run is left alone")
 	// Every request ran under a context deadline: the generation timeout
 	// (300 s) for generation, the request timeout (10 s) for the others.
@@ -4492,6 +4567,9 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, active)
 	assert.Equal(t, baseline.Id, active.Id, "a partial registration supersedes nothing")
+	partialRows, err := model.ListFpRunRequests(partialRun.Id)
+	require.NoError(t, err)
+	assert.Empty(t, partialRows, "without the framing layer no framing request is sent")
 
 	// The model is registered again. The target repeats its generated lists
 	// (a model asked the same question may), and once its FC reference
@@ -4692,6 +4770,183 @@ func TestRegistrationRefusals(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "caf\uFFFD!", got.Error)
 	require.NoError(t, model.DeleteFpReference(f.disc.Id), "no registration is pending or running any more")
+}
+
+// framingRouteSource is a registration target whose chat framing is
+// chat's: it sends the framing requests (every message framingText) to
+// chat, after the failures the fake source is set up for, and the others to
+// the fake source, and counts input tokens with the request's tokenizer
+// plus c1.
+type framingRouteSource struct {
+	*fakeSource
+	chat *framingTestSource
+	c1   int
+}
+
+func (s *framingRouteSource) Do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	framing := len(req.Messages) > 0
+	for _, m := range req.Messages {
+		framing = framing && m.Content == framingText
+	}
+	if !framing {
+		return s.fakeSource.Do(ctx, req)
+	}
+	if resp, refused := s.refuse(framingText, req); refused {
+		return resp, nil
+	}
+	return s.chat.Do(ctx, req)
+}
+
+func (s *framingRouteSource) CountInputTokens(ctx context.Context, req ProbeRequest) (int, error) {
+	if _, err := s.fakeSource.CountInputTokens(ctx, req); err != nil {
+		return 0, err
+	}
+	n, _ := tokenkit.CountExact(req.Model, req.Messages[len(req.Messages)-1].Content)
+	return n + s.c1, nil
+}
+
+// TestRegistrationFramingLayer checks the token framing layer of a
+// registration (dp §7.3): on by default for an OpenAI reference only and
+// refused for another vendor, its own plan step, its calls written as rows
+// of the registration run and charged in the registration's budget, a step
+// cut short measured again from the start, the framing stored by the
+// finalize step, and no framing call without the layer.
+func TestRegistrationFramingLayer(t *testing.T) {
+	f := newRegistrationFixture(t)
+	// The target counts with an OpenAI encoding, and its L1 counts carry
+	// the overhead of 7 tokens its chat framing has.
+	var profile ReferenceProfile
+	require.NoError(t, common.UnmarshalJsonStr(f.target.ParamsProfile, &profile))
+	profile.UpstreamModel = passiveTestTokenizer
+	f.target.ParamsProfile = testJSON(t, profile)
+	require.NoError(t, model.SaveFpReference(f.target))
+	chat := &framingTestSource{c1: map[string]int{"": 7, "high": 9},
+		roles: map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4, roleDeveloper: 6}}
+	target := &framingRouteSource{fakeSource: f.sources["model-a"], chat: chat, c1: 7}
+	Configure(Deps{Seed: 11, NewExecutor: func(ref *model.FpReference) (ProbeExecutor, error) {
+		if ref.ModelKey == "model-a" {
+			return target, nil
+		}
+		return f.sources[ref.ModelKey], nil
+	}})
+	other := &model.FpReference{ModelKey: "model-c", SourceType: SourceTypeOfficial, Vendor: VendorAnthropic, Role: model.FpReferenceRoleReference,
+		ParamsProfile: testJSON(t, DefaultReferenceProfile(VendorAnthropic, SourceTypeOfficial, false)), PriceInputPerM: 3, PriceOutputPerM: 15, Enabled: true}
+	require.NoError(t, model.SaveFpReference(other))
+	probes := framingProbes(profile.Audit)
+	require.Len(t, probes, 11)
+
+	all := []string{LayerL1, LayerKBF, LayerFC, LayerL3, LayerL0}
+	for _, tc := range []struct {
+		name   string
+		ref    *model.FpReference
+		layers []string
+		want   []string
+		err    string
+	}{
+		{"an OpenAI reference by default", f.target, nil, append(slices.Clone(all), LayerFraming), ""},
+		{"an OpenAI reference with the layer chosen", f.target, []string{LayerFraming, LayerL1}, []string{LayerL1, LayerFraming}, ""},
+		{"an OpenAI reference without it", f.target, []string{LayerL1}, []string{LayerL1}, ""},
+		{"another vendor by default", other, nil, all, ""},
+		{"another vendor with the layer chosen", other, []string{LayerL1, LayerFraming}, nil,
+			"Token framing measurements are only available for OpenAI references"},
+	} {
+		opts := f.options
+		opts.Layers = tc.layers
+		plan, err := PlanRegistration(tc.ref, []*model.FpReference{f.disc}, opts, &f.settings)
+		if tc.err != "" {
+			require.EqualError(t, err, tc.err, tc.name)
+			continue
+		}
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.want, plan.Options.Layers, tc.name)
+		i := slices.IndexFunc(plan.Steps, func(s PlanStep) bool { return s.Name == LayerFraming })
+		if !slices.Contains(tc.want, LayerFraming) {
+			assert.Equal(t, -1, i, tc.name)
+			continue
+		}
+		require.GreaterOrEqual(t, i, 0, tc.name)
+		tcProfile, err := ReferenceProfileOf(tc.ref)
+		require.NoError(t, err)
+		assert.Equal(t, framingPlanStep(tc.ref, tcProfile), plan.Steps[i], tc.name)
+		assert.Equal(t, 2*len(probes), plan.Steps[i].Requests, tc.name)
+	}
+
+	// Framing on: the target stops answering at its sixth framing call,
+	// after its 37 L1 counts and 5 framing answers. The resumed run closes
+	// the rows of the cut step and measures again from the start.
+	opts := f.options
+	opts.Layers = []string{LayerL1, LayerFraming}
+	_, run := f.startRun(t, opts)
+	target.failAfter.Store(37 + 5)
+	var message *common.Message
+	require.ErrorAs(t, RunRegistration(context.Background(), run.Id, nil), &message)
+	assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+	rows, err := model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 2*len(probes))
+	target.failAfter.Store(0)
+	require.NoError(t, RunRegistration(context.Background(), run.Id, nil))
+
+	done, err := model.GetFpRun(run.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRunStatusSucceeded, done.Status)
+	rows, err = model.ListFpRunRequests(run.Id)
+	require.NoError(t, err)
+	require.Len(t, rows, 4*len(probes))
+	var retriedCost float64
+	for i, row := range rows {
+		want := model.FpRunRequestStatusAnswered
+		switch {
+		case i == 5:
+			want = model.FpRunRequestStatusFailed
+			assert.Equal(t, http.StatusUnauthorized, row.HttpStatus)
+		case i > 5 && i < 2*len(probes):
+			want = model.FpRunRequestStatusSkipped
+		case i >= 2*len(probes):
+			retriedCost += row.CostUsd
+			assert.Equal(t, [2]any{probes[(i-2*len(probes))/2].ID, (i-2*len(probes))%2 + 1}, [2]any{row.ProbeId, row.Round}, row.Seq)
+		}
+		assert.Equal(t, [4]any{i + 1, LayerFraming, model.FpSlotRoleReference, want}, [4]any{row.Seq, row.Layer, row.SlotRole, row.Status})
+	}
+	results, err := model.ListFpProbeResults(run.Id, LayerFraming, sourceTarget)
+	require.NoError(t, err)
+	assert.Len(t, results, 5+2*len(probes), "one probe result per answer of both attempts")
+	var progress RegistrationProgress
+	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
+	disc := "l1_disc_" + strconv.FormatInt(f.disc.Id, 10)
+	assert.Equal(t, []string{"l1_target", disc, LayerFraming, "finalize"}, progress.Completed)
+	step := progress.Steps[slices.IndexFunc(progress.Steps, func(s RegistrationStep) bool { return s.Name == LayerFraming })]
+	assert.Equal(t, 2*len(probes), step.Requests, "the resumed step's calls")
+	assert.InDelta(t, retriedCost, step.CostUSD, 1e-12, "the registration's budget charges what the rows record")
+
+	stored, err := model.GetActiveFpTokenFraming(f.target.Id)
+	require.NoError(t, err)
+	require.NotNil(t, stored, "the finalize step stored the framing")
+	assert.Equal(t, [4]any{done.Id, "model-a", SourceTypeOfficial, FramingMethodChatMeasured},
+		[4]any{stored.RunId, stored.ModelKey, stored.SourceType, stored.Method})
+	var framing TokenFraming
+	require.NoError(t, common.UnmarshalJsonStr(stored.Data, &framing))
+	consistent := true
+	assert.Equal(t, TokenFraming{Method: FramingMethodChatMeasured, TokenizerModel: passiveTestTokenizer,
+		C1ByEffort:   map[string]int{"": 7, "none": 7, "minimal": 7, "low": 7, "medium": 7, "high": 9, "xhigh": 7},
+		RoleCost:     map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4, roleDeveloper: 6},
+		L1Consistent: &consistent, Samples: 2 * len(probes), CapturedAt: stored.CapturedAt}, framing,
+		"the measured framing agrees with the L1 derivation of the run's own vector")
+	baseline, err := model.GetFpBaseline(done.BaselineId)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpBaselineStatusPartial, baseline.Status)
+
+	// Framing off: no framing call, no framing stored.
+	opts.Layers = []string{LayerL1}
+	_, off := f.startRun(t, opts)
+	require.NoError(t, RunRegistration(context.Background(), off.Id, nil))
+	rows, err = model.ListFpRunRequests(off.Id)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	framings, err := model.ListFpTokenFramings("model-a")
+	require.NoError(t, err)
+	require.Len(t, framings, 1)
+	assert.Equal(t, stored.Id, framings[0].Id)
 }
 
 // scriptedSource answers request n (from 0) with HTTP status(n, effort),
@@ -6836,63 +7091,6 @@ func TestPhase2ModelQueries(t *testing.T) {
 	})
 
 	t.Run("passive and framings", func(t *testing.T) {
-		key := model.FpPassiveStatKey{BucketHour: 3600, NodeId: "node-1", ChannelId: 7, ModelKey: "model-p"}
-		for range 3 {
-			require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
-				row.N += 2
-				row.NStream++
-				return nil
-			}, now))
-		}
-		readStats := func(key model.FpPassiveStatKey) []model.FpPassiveStat {
-			var stats []model.FpPassiveStat
-			require.NoError(t, model.DB.Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
-				key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).Find(&stats).Error)
-			return stats
-		}
-		stats := readStats(key)
-		require.Len(t, stats, 1)
-		assert.Equal(t, int64(6), stats[0].N)
-		assert.Equal(t, int64(3), stats[0].NStream)
-		assert.Equal(t, now, stats[0].UpdatedAt)
-
-		// Two nodes sharing a name merge the same new key at once: both
-		// deltas land in one row (on MySQL, locking reads of the missing row
-		// used to deadlock the two inserts and lose one merge).
-		fresh := model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ChannelId: 7, ModelKey: "model-p"}
-		if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-			// Two idle connections, so that neither merge waits for a dial
-			// while the other runs (the SQLite test database has one).
-			first, second := model.DB.Begin(), model.DB.Begin()
-			require.NoError(t, errors.Join(first.Error, second.Error))
-			require.NoError(t, errors.Join(first.Rollback().Error, second.Rollback().Error))
-		}
-		start := make(chan struct{})
-		errs := make([]error, 2)
-		var wg sync.WaitGroup
-		for i := range 2 {
-			wg.Go(func() {
-				<-start
-				errs[i] = model.MergeFpPassiveStat(fresh, func(row *model.FpPassiveStat) error {
-					row.N += int64(i + 1)
-					return nil
-				}, now)
-			})
-		}
-		close(start)
-		wg.Wait()
-		require.NoError(t, errors.Join(errs...))
-		stats = readStats(fresh)
-		require.Len(t, stats, 1)
-		assert.Equal(t, int64(3), stats[0].N)
-		require.Error(t, model.MergeFpPassiveStat(fresh, func(*model.FpPassiveStat) error { return errors.New("refused") }, now))
-		stats = readStats(fresh)
-		require.Len(t, stats, 1)
-		assert.Equal(t, int64(3), stats[0].N, "a failed apply changes nothing")
-		require.Error(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ModelKey: "model-q"},
-			func(*model.FpPassiveStat) error { return errors.New("refused") }, now))
-		assert.Empty(t, readStats(model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ModelKey: "model-q"}),
-			"a failed first merge leaves no row")
 
 		for _, alarm := range []model.FpPassiveAlarm{
 			{ModelKey: "model-p", ChannelId: 7, Detector: "latency", Flag: "latency_unstable", ExpiresAt: now + 100, CreatedAt: now - 50},
@@ -6923,9 +7121,18 @@ func TestPhase2ModelQueries(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(2), total)
 		assert.Len(t, alarms, 1)
-		deleted, err := model.DeleteFpPassiveAlarmsBefore(now)
+		// Deleted by when they were last seen, whatever their expiry: the
+		// channel 8 alarm expires after the cut but was last seen before it.
+		deleted, err := model.DeleteFpPassiveAlarmsBefore(now - 60)
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), deleted)
+		assert.Equal(t, int64(2), deleted)
+		var kept []model.FpPassiveAlarm
+		require.NoError(t, model.DB.Where("model_key = ?", "model-p").Order("id").Find(&kept).Error)
+		keptKeys := [][2]any{}
+		for _, a := range kept {
+			keptKeys = append(keptKeys, [2]any{a.ChannelId, a.Detector})
+		}
+		assert.Equal(t, [][2]any{{7, "latency"}, {7, "usage"}, {7, "token"}}, keptKeys)
 
 		for i := range 2 {
 			framing := model.FpTokenFraming{ReferenceId: 4, ModelKey: "model-p", Method: "chat_measured", Data: fmt.Sprintf(`{"samples":%d}`, i)}
@@ -18853,4 +19060,1479 @@ func TestEvalBundleImport(t *testing.T) {
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, copiedBaseline.LogIndex, int64(0))
 	requireImported(imported, "v3", targetEntry.LogIndex, copiedBaseline.LogIndex, copied.Id)
+}
+
+// passiveTestTokenizer is the synthetic OpenAI-family model name the
+// passive tests count tokens with.
+const passiveTestTokenizer = "gpt-test-passive"
+
+// passiveTestL1Vector is the L1 vector an honest OpenAI source with the
+// single-user-message framing c1 reports under tokenizer.
+func passiveTestL1Vector(t *testing.T, tokenizer string, c1 int) judge.L1Vector {
+	t.Helper()
+	vector := judge.L1Vector{}
+	for _, s := range probe.L1Strings {
+		n, exact := tokenkit.CountExact(tokenizer, s.Text)
+		require.True(t, exact, s.ID)
+		vector[s.ID] = n + c1
+	}
+	return vector
+}
+
+// passiveTestCount is the exact local count of text.
+func passiveTestCount(t *testing.T, text string) int {
+	t.Helper()
+	n, exact := tokenkit.CountExact(passiveTestTokenizer, text)
+	require.True(t, exact)
+	return n
+}
+
+// framingTestSource is a chat source with a fixed framing: the prompt
+// tokens of a request are c1[effort] − roles["user"] plus, per message,
+// roles[role] and the message's tokens. It rejects effort reject with 400,
+// answers the first call of zeroOnce without input tokens, and the second
+// call of unstable with one token more. A key is the roles joined by ","
+// and "@" the effort.
+type framingTestSource struct {
+	mu       sync.Mutex
+	calls    map[string]int
+	c1       map[string]int
+	roles    map[string]int
+	reject   string
+	zeroOnce string
+	unstable string
+}
+
+func (s *framingTestSource) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
+	roles := make([]string, len(req.Messages))
+	for i, m := range req.Messages {
+		roles[i] = m.Role
+	}
+	effort := req.Params.ReasoningEffort
+	key := strings.Join(roles, ",") + "@" + effort
+	s.mu.Lock()
+	if s.calls == nil {
+		s.calls = map[string]int{}
+	}
+	s.calls[key]++
+	call := s.calls[key]
+	s.mu.Unlock()
+	if effort != "" && effort == s.reject {
+		return ProbeResponse{Status: 400, Error: &UpstreamError{Status: 400, Code: "unsupported_value", Message: "unsupported reasoning effort"}}, nil
+	}
+	c1, ok := s.c1[effort]
+	if !ok {
+		c1 = s.c1[""]
+	}
+	input := c1 - s.roles[RoleUser]
+	for _, m := range req.Messages {
+		n, _ := tokenkit.CountExact(req.Model, m.Content)
+		input += s.roles[m.Role] + n
+	}
+	switch {
+	case key == s.zeroOnce && call == 1:
+		input = 0
+	case key == s.unstable && call == 2:
+		input++
+	}
+	return ProbeResponse{Status: 200, Text: "Hello", FinishReason: FinishStop, Usage: fakeUsage(input, 2)}, nil
+}
+
+// TestPassiveTokenFraming checks the token framing (dp §7): the L1
+// derivation with its agreement threshold and tie rule, the expected prompt
+// tokens of both methods with every skip reason, the usage_inconsistent
+// seam of the audits (which raises the flag on an OpenAI baseline and stays
+// off otherwise), the framing the passive check picks, and the measured
+// chat framing: its plan, run rows, retries, charges, probe results,
+// settlement into the registration pool, the stored framing, an unstable
+// source and an interrupted run.
+func TestPassiveTokenFraming(t *testing.T) {
+	const tok = passiveTestTokenizer
+	suite := DefaultPassiveSuite()
+	require.Len(t, probe.L1Strings, 12)
+	vector := passiveTestL1Vector(t, tok, 7)
+	l1Of := func(v judge.L1Vector) *BaselineL1 {
+		return &BaselineL1{Method: "count_endpoint", Family: VendorOpenAI, Vector: v}
+	}
+	perturbed := func(k int) judge.L1Vector {
+		v := maps.Clone(vector)
+		for i := range k {
+			v[probe.L1Strings[i].ID] += 3 + i
+		}
+		return v
+	}
+
+	t.Run("l1 derivation", func(t *testing.T) {
+		f, err := DeriveL1Framing(l1Of(vector), tok, suite)
+		require.NoError(t, err)
+		assert.Equal(t, TokenFraming{Method: FramingMethodL1Derived, TokenizerModel: tok, C1ByEffort: map[string]int{"": 7},
+			RoleCost: map[string]int{}, L1Agree: 12, Samples: 12}, f)
+
+		f, err = DeriveL1Framing(l1Of(perturbed(2)), tok, suite)
+		require.NoError(t, err, "10 of 12 strings agree: the threshold")
+		assert.Equal(t, [3]int{7, 10, 12}, [3]int{f.C1ByEffort[""], f.L1Agree, f.Samples})
+		_, err = DeriveL1Framing(l1Of(perturbed(3)), tok, suite)
+		require.ErrorIs(t, err, ErrFramingInconsistent, "9 of 12 strings agree")
+
+		ties := maps.Clone(vector)
+		for i := range 6 {
+			ties[probe.L1Strings[i].ID] -= 2
+		}
+		lenient := suite
+		lenient.Token.FramingMinL1Agree = 6
+		f, err = DeriveL1Framing(l1Of(ties), tok, lenient)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{5, 6}, [2]int{f.C1ByEffort[""], f.L1Agree}, "a tie takes the smaller overhead")
+
+		zeros := maps.Clone(vector)
+		for i := range 3 {
+			zeros[probe.L1Strings[i].ID] = 0
+		}
+		_, err = DeriveL1Framing(l1Of(zeros), tok, suite)
+		require.ErrorIs(t, err, ErrFramingInconsistent, "counts of 0 are left out")
+		f, err = DeriveL1Framing(l1Of(zeros), tok, lenient)
+		require.NoError(t, err)
+		assert.Equal(t, [2]int{9, 9}, [2]int{f.L1Agree, f.Samples})
+
+		for name, call := range map[string]func() (TokenFraming, error){
+			"inexact tokenizer": func() (TokenFraming, error) { return DeriveL1Framing(l1Of(vector), "model-a", suite) },
+			"no vector":         func() (TokenFraming, error) { return DeriveL1Framing(nil, tok, suite) },
+			"empty vector":      func() (TokenFraming, error) { return DeriveL1Framing(l1Of(judge.L1Vector{}), tok, suite) },
+		} {
+			_, err := call()
+			assert.ErrorIs(t, err, ErrFramingInconsistent, name)
+		}
+	})
+
+	t.Run("expected", func(t *testing.T) {
+		count := func(text string) int { return passiveTestCount(t, text) }
+		l1 := &TokenFraming{Method: FramingMethodL1Derived, TokenizerModel: tok, C1ByEffort: map[string]int{"": 7}}
+		measured := &TokenFraming{Method: FramingMethodChatMeasured, TokenizerModel: tok, C1ByEffort: map[string]int{"": 7, "high": 9},
+			RoleCost: map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4}}
+		withDeveloper := func(cost int) *TokenFraming {
+			f := *measured
+			f.RoleCost = maps.Clone(measured.RoleCost)
+			f.RoleCost[roleDeveloper] = cost
+			return &f
+		}
+		msg := func(role, text string) relaycommon.TokenCheckMessage {
+			return relaycommon.TokenCheckMessage{Role: role, Text: text}
+		}
+		in := func(effort string, messages ...relaycommon.TokenCheckMessage) *relaycommon.TokenCheckInput {
+			return &relaycommon.TokenCheckInput{Effort: effort, Messages: messages}
+		}
+		const a, b, c = "Be brief.", "Hello there, how are you?", "Fine, thanks."
+		long := strings.Repeat("a", 2000)
+		for _, tc := range []struct {
+			name     string
+			framing  *TokenFraming
+			input    *relaycommon.TokenCheckInput
+			expected int
+			skip     string
+		}{
+			{"l1 one user message", l1, in("", msg(RoleUser, b)), 7 + count(b), ""},
+			{"l1 two messages", l1, in("", msg(RoleSystem, a), msg(RoleUser, b)), 0, TokenSkipFramingSingleOnly},
+			{"l1 one system message", l1, in("", msg(RoleSystem, a)), 0, TokenSkipFramingSingleOnly},
+			{"l1 explicit effort", l1, in("low", msg(RoleUser, b)), 0, TokenSkipFramingEffort},
+			{"l1 long run", l1, in("", msg(RoleUser, long)), 0, TokenSkipLongRun},
+			{"measured system and user", measured, in("", msg(RoleSystem, a), msg(RoleUser, b)), 7 - 4 + 4 + count(a) + 4 + count(b), ""},
+			{"measured effort with assistant", measured, in("high", msg(RoleUser, b), msg(RoleAssistant, c), msg(RoleUser, a)),
+				9 - 4 + 4 + count(b) + 5 + count(c) + 4 + count(a), ""},
+			{"measured unknown effort", measured, in("minimal", msg(RoleUser, b)), 0, TokenSkipFramingEffort},
+			{"measured unknown role", measured, in("", msg("tool", a), msg(RoleUser, b)), 0, TokenSkipFramingRole},
+			{"system when developer costs differently", withDeveloper(6), in("", msg(RoleSystem, a), msg(RoleUser, b)), 0, TokenSkipFramingRole},
+			{"system when developer costs the same", withDeveloper(4), in("", msg(RoleSystem, a), msg(RoleUser, b)), 7 - 4 + 4 + count(a) + 4 + count(b), ""},
+			{"developer message", withDeveloper(6), in("", msg(roleDeveloper, a), msg(RoleUser, b)), 7 - 4 + 6 + count(a) + 4 + count(b), ""},
+			{"measured long run", measured, in("", msg(RoleUser, b), msg(RoleUser, long)), 0, TokenSkipLongRun},
+			{"measured without a user cost", &TokenFraming{Method: FramingMethodChatMeasured, TokenizerModel: tok, C1ByEffort: map[string]int{"": 7}},
+				in("", msg(RoleUser, b)), 0, TokenSkipFramingRole},
+			{"no framing", nil, in("", msg(RoleUser, b)), 0, TokenSkipFramingRole},
+			{"unknown method", &TokenFraming{Method: "other", C1ByEffort: map[string]int{"": 7}}, in("", msg(RoleUser, b)), 0, TokenSkipFramingRole},
+		} {
+			expected, skip := tc.framing.Expected(tc.input)
+			assert.Equal(t, [2]any{tc.expected, tc.skip}, [2]any{expected, skip}, tc.name)
+		}
+	})
+
+	t.Run("audit seam", func(t *testing.T) {
+		data := BaselineData{ModelKey: "model-x", Profile: ReferenceProfile{UpstreamModel: tok}, L1: l1Of(vector)}
+		require.NotNil(t, auditTokenFraming, "the passive package wires the seam")
+		count, framed := auditTokenFraming(data, nil)
+		require.True(t, framed)
+		n, exact := count("Hello there")
+		assert.Equal(t, [2]any{passiveTestCount(t, "Hello there"), true}, [2]any{n, exact})
+
+		rule := DefaultAuditSuite().Purity
+		samples := func(extra int) []UsageSample {
+			out := make([]UsageSample, rule.MinAnswers)
+			for i := range out {
+				text := fmt.Sprintf("Answer number %d is short.", i)
+				out[i] = UsageSample{Valid: true, UsageState: model.FpUsageReported, Text: text,
+					Usage: fakeUsage(9, passiveTestCount(t, text)+extra)}
+			}
+			return out
+		}
+		raised := CheckUsageConsistency(samples(rule.OutputTolTokens+1), framed, count, L3TokenStats{}, rule)
+		assert.Equal(t, UsageConsistency{Eligible: rule.MinAnswers, Mismatched: rule.MinAnswers, Raised: true}, raised,
+			"usage_inconsistent fires on an OpenAI baseline")
+		honest := CheckUsageConsistency(samples(rule.OutputTolTokens), framed, count, L3TokenStats{}, rule)
+		assert.Equal(t, UsageConsistency{Eligible: rule.MinAnswers}, honest)
+
+		for name, edit := range map[string]func(d *BaselineData){
+			"tokenizer outside OpenAI": func(d *BaselineData) { d.Profile.UpstreamModel = "" },
+			"vector of another family": func(d *BaselineData) { d.L1 = &BaselineL1{Family: VendorAnthropic, Vector: vector} },
+			"inconsistent vector":      func(d *BaselineData) { d.L1 = l1Of(perturbed(3)) },
+			"no vector":                func(d *BaselineData) { d.L1 = nil },
+		} {
+			broken := data
+			edit(&broken)
+			count, framed := auditTokenFraming(broken, nil)
+			assert.False(t, framed, name)
+			assert.Nil(t, count, name)
+			assert.True(t, CheckUsageConsistency(samples(rule.OutputTolTokens+1), framed, count, L3TokenStats{}, rule).Off, name)
+		}
+
+		// The agreement threshold is the run method's: 9 of 12 strings agree.
+		loose := data
+		loose.L1 = l1Of(perturbed(3))
+		lenient := suite
+		lenient.Token.FramingMinL1Agree = 9
+		for _, tc := range []struct {
+			name   string
+			suite  *PassiveSuite
+			framed bool
+		}{
+			{"a method whose passive suite accepts 9 agreeing strings", &lenient, true},
+			{"a method with the default passive suite", &suite, false},
+			{"a method without a passive suite takes the default", nil, false},
+		} {
+			_, framed := auditTokenFraming(loose, tc.suite)
+			assert.Equal(t, tc.framed, framed, tc.name)
+		}
+	})
+
+	t.Run("passive framing", func(t *testing.T) {
+		useTestDatabase(t)
+		data := BaselineData{ModelKey: "model-x", Profile: ReferenceProfile{UpstreamModel: tok}, L1: l1Of(vector)}
+		derived, err := DeriveL1Framing(data.L1, tok, suite)
+		require.NoError(t, err)
+		f, err := PassiveTokenFraming(5, data, suite)
+		require.NoError(t, err)
+		assert.Equal(t, &derived, f, "no stored framing: the L1 derivation")
+
+		measured := TokenFraming{Method: FramingMethodChatMeasured, TokenizerModel: tok, C1ByEffort: map[string]int{"": 7, "high": 9},
+			RoleCost: map[string]int{RoleUser: 4}, Samples: 20, CapturedAt: logTestNow}
+		require.NoError(t, model.ActivateFpTokenFraming(&model.FpTokenFraming{ReferenceId: 5, ModelKey: "model-x",
+			Method: FramingMethodChatMeasured, Data: testJSON(t, measured)}))
+		f, err = PassiveTokenFraming(5, data, suite)
+		require.NoError(t, err)
+		assert.Equal(t, &measured, f, "the active measured framing")
+		f, err = PassiveTokenFraming(6, data, suite)
+		require.NoError(t, err)
+		assert.Equal(t, &derived, f, "another reference's framing is not used")
+
+		inconsistent := data
+		inconsistent.L1 = l1Of(perturbed(3))
+		f, err = PassiveTokenFraming(6, inconsistent, suite)
+		require.NoError(t, err)
+		assert.Nil(t, f, "no framing without a consistent vector")
+		refused := data
+		refused.L1 = &BaselineL1{Family: VendorAnthropic, Vector: vector}
+		f, err = PassiveTokenFraming(5, refused, suite)
+		require.NoError(t, err)
+		assert.Nil(t, f, "a baseline measured outside OpenAI has none, even with a stored framing")
+
+		unreadable := &model.FpTokenFraming{ReferenceId: 5, ModelKey: "model-x", Method: FramingMethodChatMeasured, Data: "{"}
+		require.NoError(t, model.ActivateFpTokenFraming(unreadable))
+		unreadableFramings.Delete(unreadable.Id)
+		for refresh := range 2 {
+			f, err = PassiveTokenFraming(5, data, suite)
+			require.NoError(t, err)
+			assert.Equal(t, &derived, f, "refresh %d: an unreadable stored framing falls back to the derivation", refresh)
+			_, logged := unreadableFramings.Load(unreadable.Id)
+			assert.True(t, logged, "refresh %d: its read error is logged on the first refresh only", refresh)
+		}
+	})
+
+	t.Run("measurement", func(t *testing.T) {
+		useTestDatabase(t)
+		lf := useTestLog(t)
+		ctx := context.Background()
+		previousSleep := auditSleep
+		auditSleep = func(ctx context.Context, d time.Duration) error { return ctx.Err() }
+		t.Cleanup(func() { auditSleep = previousSleep })
+
+		profile := DefaultReferenceProfile(VendorOpenAI, SourceTypeOfficial, false)
+		profile.UpstreamModel = tok
+		ref := &model.FpReference{ModelKey: "model-x", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Enabled: true,
+			PriceInputPerM: 2, PriceOutputPerM: 8, ParamsProfile: testJSON(t, profile)}
+		require.NoError(t, model.SaveFpReference(ref))
+		other := &model.FpReference{ModelKey: "model-y", SourceType: SourceTypeOfficial, Vendor: VendorAnthropic, Enabled: true,
+			PriceInputPerM: 2, PriceOutputPerM: 8}
+		require.NoError(t, model.SaveFpReference(other))
+		_, err := PlanFramingMeasurement(other, nil)
+		require.EqualError(t, err, "Token framing measurements are only available for OpenAI references")
+
+		// The reference's baseline: its L1 derivation is 7.
+		baselineData := testBaselineData(t, "model-x")
+		baselineData["profile"] = profile
+		baselineData["l1"].(map[string]any)["vector"] = vector
+		require.NoError(t, model.CreateFpBaseline(model.DB, &model.FpBaseline{ModelKey: "model-x", SourceType: SourceTypeOfficial,
+			ReferenceId: ref.Id, MethodVersion: "v1", CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive,
+			Data: model.LongText(testJSON(t, baselineData)), LogIndex: model.FpLogIndexNone}))
+
+		plan, err := PlanFramingMeasurement(ref, nil)
+		require.NoError(t, err)
+		ids := []string{"F1", "F1:none", "F1:minimal", "F1:low", "F1:medium", "F1:high", "F1:xhigh", "F5", "F2", "F3", "F4"}
+		assert.Equal(t, []string{LayerFraming}, plan.Options.Layers)
+		require.Len(t, plan.Steps, 1)
+		assert.Equal(t, LayerFraming, plan.Steps[0].Name)
+		assert.Equal(t, 2*len(ids), plan.Requests)
+		assert.Positive(t, plan.CostUSD)
+		assert.Len(t, plan.Hash, 64)
+		_, err = CreateFramingRun(ref, "")
+		require.EqualError(t, err, "The estimate has changed, please review it again")
+
+		source := &framingTestSource{c1: map[string]int{"": 7, "high": 9},
+			roles:  map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4, roleDeveloper: 6},
+			reject: "xhigh", zeroOnce: "user,user@none"}
+		deps := *configuredDeps.Load()
+		deps.NewExecutor = func(*model.FpReference) (ProbeExecutor, error) { return source, nil }
+		Configure(deps)
+
+		run, err := CreateFramingRun(ref, plan.Hash)
+		require.NoError(t, err)
+		assert.Equal(t, [4]string{model.FpRunKindFraming, model.FpPathReference, model.FpRunStatusPending, model.FpBudgetLineFraming},
+			[4]string{run.Kind, run.Path, run.Status, run.BudgetLine})
+		assert.Zero(t, run.BudgetDay, "the budget day is the one the run starts on")
+		_, err = CreateFramingRun(ref, plan.Hash)
+		require.EqualError(t, err, "A token framing measurement is already running", "one framing run per reference at a time")
+		planned, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		require.Len(t, planned, 2*len(ids))
+		for i, row := range planned {
+			assert.Equal(t, [5]any{i + 1, ids[i/2], i%2 + 1, LayerFraming, model.FpRunRequestStatusPlanned},
+				[5]any{row.Seq, row.ProbeId, row.Round, row.Layer, row.Status})
+		}
+
+		require.NoError(t, RunFramingMeasurement(ctx, run.Id))
+		run, err = model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		assert.Equal(t, model.FpRunStatusSucceeded, run.Status)
+		assert.Equal(t, [4]int64{logTestNow, logTestNow, logTestNow, BudgetDayStart(logTestNow)},
+			[4]int64{run.SettledAt, run.StartedAt, run.HeartbeatAt, run.BudgetDay})
+		assert.Equal(t, 2*len(ids)+1, run.ProbesSent, "every call, the retry included")
+		var progress FramingProgress
+		require.NoError(t, common.UnmarshalJsonStr(run.Progress, &progress))
+		assert.Equal(t, [3]any{model.FpTokenFramingStatusActive, "", []string{"F1:xhigh"}},
+			[3]any{progress.FramingStatus, progress.Reason, progress.Unsupported})
+
+		stored, err := model.GetActiveFpTokenFraming(ref.Id)
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, [5]any{progress.FramingID, run.Id, FramingMethodChatMeasured, "model-x", SourceTypeOfficial},
+			[5]any{stored.Id, stored.RunId, stored.Method, stored.ModelKey, stored.SourceType})
+		var framing TokenFraming
+		require.NoError(t, common.UnmarshalJsonStr(stored.Data, &framing))
+		consistent := true
+		assert.Equal(t, TokenFraming{Method: FramingMethodChatMeasured, TokenizerModel: tok,
+			C1ByEffort:   map[string]int{"": 7, "none": 7, "minimal": 7, "low": 7, "medium": 7, "high": 9},
+			RoleCost:     map[string]int{RoleUser: 4, RoleAssistant: 5, RoleSystem: 4, roleDeveloper: 6},
+			L1Consistent: &consistent, Samples: 2 * (len(ids) - 1), CapturedAt: logTestNow}, framing)
+
+		rows, err := model.ListFpRunRequests(run.Id)
+		require.NoError(t, err)
+		require.Len(t, rows, 2*len(ids)+1)
+		var cost float64
+		var tokens int64
+		for _, row := range rows {
+			cost += row.CostUsd
+			tokens += row.InputTokens + row.OutputTokens
+			switch {
+			case row.ProbeId == "F1:xhigh":
+				assert.Equal(t, [2]any{model.FpRunRequestStatusFailed, 400}, [2]any{row.Status, row.HttpStatus}, row.Seq)
+			case row.ProbeId == "F5" && row.Round == 1 && row.Seq == 15:
+				assert.Equal(t, [3]any{model.FpRunRequestStatusAnswered, "invalid_usage", 1}, [3]any{row.Status, row.FailureClass, row.Attempts})
+			case row.Seq == 2*len(ids)+1:
+				assert.Equal(t, [5]any{"F5", 1, 2, model.FpRunRequestStatusAnswered, ""},
+					[5]any{row.ProbeId, row.Round, row.Attempts, row.Status, row.FailureClass}, "the retry is a new row")
+				input := 7 - 4 + 2*(4+passiveTestCount(t, framingText))
+				assert.Equal(t, [3]any{int64(input), int64(2), float64(2*input+8*2) / 1e6}, [3]any{row.InputTokens, row.OutputTokens, row.CostUsd})
+				assert.Equal(t, model.FpUsageReported, row.UsageState)
+			default:
+				assert.Equal(t, [2]any{model.FpRunRequestStatusAnswered, ""}, [2]any{row.Status, row.FailureClass}, row.Seq)
+			}
+		}
+		assert.InDelta(t, cost, run.CostEstimate, 1e-12)
+		assert.Equal(t, tokens, run.TokensUsed)
+		results, err := model.ListFpProbeResults(run.Id, LayerFraming, "")
+		require.NoError(t, err)
+		require.Len(t, results, 2*len(ids)-1, "one per answered call")
+		valid := 0
+		for _, r := range results {
+			if r.Valid {
+				valid++
+			}
+		}
+		assert.Equal(t, 2*len(ids)-2, valid, "the answer without input tokens is not valid")
+		days, err := model.ListFpBudgetDays(run.BudgetDay, run.BudgetDay)
+		require.NoError(t, err)
+		require.Len(t, days, 1)
+		assert.Equal(t, model.FpBudgetPoolRegistration, days[0].Pool)
+		var totals map[string]budgetLineTotal
+		require.NoError(t, common.UnmarshalJsonStr(days[0].LineTotals, &totals))
+		require.Contains(t, totals, model.FpBudgetLineFraming)
+		assert.Equal(t, [2]any{tokens, int64(2*len(ids) + 1)}, [2]any{totals[model.FpBudgetLineFraming].Tokens, totals[model.FpBudgetLineFraming].Requests})
+		assert.InDelta(t, cost, totals[model.FpBudgetLineFraming].USD, 1e-12)
+
+		// The passive check now uses the measured framing.
+		var data BaselineData
+		require.NoError(t, common.UnmarshalJsonStr(testJSON(t, baselineData), &data))
+		chosen, err := PassiveTokenFraming(ref.Id, data, suite)
+		require.NoError(t, err)
+		assert.Equal(t, &framing, chosen)
+
+		// An unstable source: the framing is stored invalid and the active
+		// one stays.
+		lf.now.Add(60)
+		Configure(func() Deps {
+			d := *configuredDeps.Load()
+			d.NewExecutor = func(*model.FpReference) (ProbeExecutor, error) {
+				return &framingTestSource{c1: source.c1, roles: source.roles, unstable: "user,assistant,user@none"}, nil
+			}
+			return d
+		}())
+		// It starts a day after it was created: it is booked on the day it
+		// starts on.
+		run2, err := CreateFramingRun(ref, plan.Hash)
+		require.NoError(t, err)
+		lf.now.Add(secondsPerDay)
+		require.NoError(t, RunFramingMeasurement(ctx, run2.Id))
+		run2, err = model.GetFpRun(run2.Id)
+		require.NoError(t, err)
+		require.NoError(t, common.UnmarshalJsonStr(run2.Progress, &progress))
+		assert.Equal(t, [3]any{model.FpRunStatusSucceeded, model.FpTokenFramingStatusInvalid, "unstable:F2"},
+			[3]any{run2.Status, progress.FramingStatus, progress.Reason})
+		assert.Equal(t, [2]int64{BudgetDayStart(logTestNow) + secondsPerDay, BudgetDayStart(logTestNow) + secondsPerDay},
+			[2]int64{run2.BudgetDay, BudgetDayStart(run2.SettledAt)})
+		assert.Equal(t, BudgetDayStart(logTestNow), BudgetDayStart(run2.CreatedAt))
+		active, err := model.GetActiveFpTokenFraming(ref.Id)
+		require.NoError(t, err)
+		assert.Equal(t, stored.Id, active.Id, "an invalid framing supersedes nothing")
+		framings, err := model.ListFpTokenFramings("model-x")
+		require.NoError(t, err)
+		statuses := []string{}
+		for _, f := range framings {
+			statuses = append(statuses, f.Status)
+		}
+		assert.ElementsMatch(t, []string{model.FpTokenFramingStatusActive, model.FpTokenFramingStatusInvalid}, statuses)
+
+		// startElsewhere starts a run as another worker does, at now, and
+		// sends its first call; it returns the run as read before.
+		startElsewhere := func(now int64) model.FpRun {
+			run, err := CreateFramingRun(ref, plan.Hash)
+			require.NoError(t, err)
+			rows, err := model.ListFpRunRequests(run.Id)
+			require.NoError(t, err)
+			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+				claimed, err := model.ClaimPendingFpRun(tx, run.Id, now)
+				require.True(t, claimed)
+				if err != nil {
+					return err
+				}
+				claimed, err = model.ClaimFpRunRequest(tx, rows[0].Id, 1, now)
+				require.True(t, claimed)
+				return err
+			}))
+			return *run
+		}
+		worstIn, worstOut := worstCaseTokens(framingRequest(framingProbe{ID: "F1", Roles: []string{RoleUser}}, profile, "model-x"))
+		// checkInterrupted checks a run failed as interrupted: its sent call
+		// is charged at the worst case and the planned ones are skipped.
+		checkInterrupted := func(id int64) {
+			t.Helper()
+			run, err := model.GetFpRun(id)
+			require.NoError(t, err)
+			assert.Equal(t, [2]string{model.FpRunStatusFailed, "The framing measurement was interrupted; plan it again"},
+				[2]string{run.Status, run.Error})
+			assert.Positive(t, run.SettledAt)
+			rows, err := model.ListFpRunRequests(id)
+			require.NoError(t, err)
+			assert.Equal(t, [5]any{model.FpRunRequestStatusFailed, true, int64(worstIn), int64(worstOut), float64(2*worstIn+8*worstOut) / 1e6},
+				[5]any{rows[0].Status, rows[0].Estimated, rows[0].InputTokens, rows[0].OutputTokens, rows[0].CostUsd})
+			for _, row := range rows[1:] {
+				assert.Equal(t, model.FpRunRequestStatusSkipped, row.Status)
+			}
+			assert.Equal(t, int64(worstIn+worstOut), run.TokensUsed)
+		}
+		// checkUntouched checks that a running run still has its sent call
+		// and its planned ones.
+		checkUntouched := func(id int64, msg string) {
+			t.Helper()
+			run, err := model.GetFpRun(id)
+			require.NoError(t, err)
+			assert.Equal(t, [2]any{model.FpRunStatusRunning, int64(0)}, [2]any{run.Status, run.SettledAt}, msg)
+			rows, err := model.ListFpRunRequests(id)
+			require.NoError(t, err)
+			assert.Equal(t, model.FpRunRequestStatusSent, rows[0].Status, msg)
+			for _, row := range rows[1:] {
+				assert.Equal(t, model.FpRunRequestStatusPlanned, row.Status, msg)
+			}
+		}
+
+		// Another worker started the run between reading and claiming it:
+		// the claim is lost and the run left alone.
+		run3 := startElsewhere(lf.now.Load())
+		require.Equal(t, model.FpRunStatusPending, run3.Status)
+		require.ErrorIs(t, runFramingMeasurement(ctx, &run3), ErrFramingClaimLost)
+		checkUntouched(run3.Id, "a lost claim")
+		// A run found running belongs to its worker while its heartbeat is
+		// within the lease; once older, the worker is gone and the run fails.
+		require.NoError(t, RunFramingMeasurement(ctx, run3.Id), "a run another worker measures is left alone")
+		checkUntouched(run3.Id, "a running run within its lease")
+		_, err = CreateFramingRun(ref, plan.Hash)
+		require.EqualError(t, err, "A token framing measurement is already running")
+		lf.now.Add(orphanHeartbeatSeconds + 1)
+		err = RunFramingMeasurement(ctx, run3.Id)
+		require.EqualError(t, err, "The framing measurement was interrupted; plan it again")
+		checkInterrupted(run3.Id)
+		framings, err = model.ListFpTokenFramings("model-x")
+		require.NoError(t, err)
+		assert.Len(t, framings, 2, "an interrupted run stores no framing")
+		require.NoError(t, RunFramingMeasurement(ctx, run3.Id), "a finished run is left alone")
+
+		// The passive maintenance fails a running run whose heartbeat is
+		// older than the lease, and only that one.
+		started := lf.now.Load()
+		run4 := startElsewhere(started)
+		for _, tc := range []struct {
+			now    int64
+			failed int
+		}{
+			{started + orphanHeartbeatSeconds, 0},
+			{started + orphanHeartbeatSeconds + 1, 1},
+			{started + orphanHeartbeatSeconds + 2, 0},
+		} {
+			result, err := RunPassiveMaintenance(ctx, tc.now)
+			require.NoError(t, err)
+			assert.Equal(t, tc.failed, result.FramingRunsFailed, tc.now-started)
+			if tc.now == started+orphanHeartbeatSeconds {
+				checkUntouched(run4.Id, "a running run within its lease")
+			}
+		}
+		checkInterrupted(run4.Id)
+	})
+}
+
+// passiveTestHist decodes version v1 of a stored histogram column.
+func passiveTestHist(t *testing.T, text string) passiveHist {
+	t.Helper()
+	var h passiveHists
+	require.NoError(t, common.UnmarshalJsonStr(text, &h))
+	require.Contains(t, h, "v1")
+	return *h["v1"]
+}
+
+// passiveTestBuckets is a histogram's bucket counts: size buckets, with
+// counts at the given indexes.
+func passiveTestBuckets(size int, counts map[int]int64) []int64 {
+	c := make([]int64, size)
+	for i, n := range counts {
+		c[i] = n
+	}
+	return c
+}
+
+// passiveTestCounts decodes a stored count map.
+func passiveTestCounts(t *testing.T, text string) map[string]int64 {
+	t.Helper()
+	m := map[string]int64{}
+	require.NoError(t, common.UnmarshalJsonStr(text, &m))
+	return m
+}
+
+// passiveTestRows reads the fp_passive_stats rows of a node, by bucket and
+// channel.
+func passiveTestRows(t *testing.T, node string) []model.FpPassiveStat {
+	t.Helper()
+	var rows []model.FpPassiveStat
+	require.NoError(t, model.DB.Where("node_id = ?", node).Order("bucket_hour, channel_id, model_key").Find(&rows).Error)
+	return rows
+}
+
+// TestPassiveAggregator checks one node's aggregator (dp §6): the sampling
+// gate before and after a refresh, the model index by public name with the
+// L1-derived framing, the counters and histograms one flush writes, the
+// token check with its mismatch delta and skip reasons, the blanked texts,
+// a second flush merged into the same row, the queue and text budgets, the
+// node id of a node named like the daily rows, the worker path, and the
+// switch-off.
+func TestPassiveAggregator(t *testing.T) {
+	f := newAuditStartFixture(t)
+	f.data["profile"].(map[string]any)["upstream_model"] = passiveTestTokenizer
+	f.data["l1"].(map[string]any)["vector"] = passiveTestL1Vector(t, passiveTestTokenizer, 7)
+	f.setData(t, f.data)
+	setFingerprintOptions(t, map[string]string{"passive_sample_rate": "1"})
+	t.Cleanup(func() { relaycommon.SetUsageObservationEnabled(false) })
+	ctx := context.Background()
+	now := time.Unix(logTestNow+120, 0)
+	clock := func() time.Time { return now }
+	hour := logTestNow - logTestNow%3600
+	suite := DefaultPassiveSuite()
+	lat := suite.Latency
+
+	a := StartPassive(ctx, PassiveOptions{NodeID: "node-a", FlushInterval: -1, Now: clock})
+	observe, texts := a.Sample("public-a")
+	assert.False(t, observe || texts, "nothing is observed before the first refresh")
+	require.NoError(t, a.Refresh(ctx))
+	assert.True(t, relaycommon.UsageObservationEnabled())
+	rt := a.Runtime()
+	assert.Equal(t, [3]any{true, 1.0, 1}, [3]any{rt.Enabled, rt.SampleRate, rt.Models})
+	observe, texts = a.Sample("public-a")
+	assert.Equal(t, [2]bool{true, true}, [2]bool{observe, texts}, "every reply at rate 1, with texts for a framed model")
+	observe, texts = a.Sample("model-a")
+	assert.False(t, observe || texts, "models are indexed by their public name")
+
+	const text = "Hello there, how are you?"
+	expected := 7 + passiveTestCount(t, text)
+	single := func() *relaycommon.TokenCheckInput {
+		return &relaycommon.TokenCheckInput{Messages: []relaycommon.TokenCheckMessage{{Role: RoleUser, Text: text}}}
+	}
+	observation := func(edit func(s *relaycommon.UsageObservation)) relaycommon.UsageObservation {
+		s := relaycommon.UsageObservation{EndUnixMilli: (hour + 60) * 1000, ChannelID: 3, PublicModel: "public-a",
+			ClientFormat: "openai", FinalFormat: "openai", TTFTMillis: -1, GenMillis: -1, UsageState: relaycommon.UsageStateReported,
+			Semantic: "openai", RequestIDClass: "uuid", Outcome: relaycommon.UsageOutcomeNonStream}
+		edit(&s)
+		return s
+	}
+	first := single()
+	streamed := func(s *relaycommon.UsageObservation) {
+		s.Stream, s.TTFTMillis, s.GenMillis, s.TotalMillis = true, 120, 1000, 1500
+		s.Outcome, s.PromptTokens, s.CompletionTokens = relaycommon.UsageOutcomeCompleted, expected, 64
+	}
+	observations := []relaycommon.UsageObservation{
+		observation(func(s *relaycommon.UsageObservation) { streamed(s); s.TokenCheck = first }),
+		// Three tokens over the framing, with reasoning.
+		observation(func(s *relaycommon.UsageObservation) {
+			s.TotalMillis, s.PromptTokens, s.CompletionTokens, s.TokenCheck = 800, expected+3, 40, single()
+			s.ReasoningRequested, s.ReasoningTokens = relaycommon.ReasoningRequestedYes, 12
+		}),
+		// Two messages, which an L1-derived framing cannot check; a long
+		// prompt with cached tokens.
+		observation(func(s *relaycommon.UsageObservation) {
+			s.TotalMillis, s.PromptTokens, s.CacheReadTokens, s.CompletionTokens = 900, 2000, 512, 10
+			s.TokenCheck = &relaycommon.TokenCheckInput{Messages: []relaycommon.TokenCheckMessage{{Role: RoleSystem, Text: "Be brief."}, {Role: RoleUser, Text: text}}}
+		}),
+		// A retry with estimated usage that the observer could not check.
+		observation(func(s *relaycommon.UsageObservation) {
+			s.RetryIndex, s.TotalMillis, s.UsageState, s.TokenSkip, s.RequestIDClass = 1, 700, relaycommon.UsageStateEstimated,
+				relaycommon.TokenSkipPassthrough, ""
+		}),
+		// A failed stream without usage: no latency.
+		observation(func(s *relaycommon.UsageObservation) {
+			s.Stream, s.TTFTMillis, s.TotalMillis, s.Outcome = true, 300, 400, relaycommon.UsageOutcomeFailed
+			s.UsageState, s.RequestIDClass = relaycommon.UsageStateMissingOther, "req_"
+		}),
+		observation(func(s *relaycommon.UsageObservation) { s.PublicModel = "public-z" }),
+	}
+	var held int64
+	for _, s := range observations {
+		a.Observe(s)
+		held += tokenCheckBytes(s.TokenCheck)
+	}
+	rt = a.Runtime()
+	assert.Equal(t, [3]int64{6, int64(len(observations)), held}, [3]int64{rt.Received, int64(rt.QueueLen), rt.TextInFlight})
+	assert.Empty(t, passiveTestRows(t, "node-a"), "Observe never touches the database")
+	require.NoError(t, a.Flush(ctx))
+	rt = a.Runtime()
+	assert.Equal(t, [6]int64{6, 5, 1, 0, 0, now.Unix()}, [6]int64{rt.Received, rt.Processed, rt.Unaudited, int64(rt.QueueLen), rt.TextInFlight, rt.LastFlushAt})
+	assert.Empty(t, first.Messages[0].Text, "the prompt text is blanked once counted")
+
+	rows := passiveTestRows(t, "node-a")
+	require.Len(t, rows, 1)
+	row := rows[0]
+	assert.Equal(t, [4]any{hour, 3, "model-a", now.Unix()}, [4]any{row.BucketHour, row.ChannelId, row.ModelKey, row.UpdatedAt})
+	assert.Equal(t, [10]int64{5, 2, 1, 1, 2, 1, 1, 1, 1, 1}, [10]int64{row.N, row.NStream, row.NUsageMissing, row.NUsageEstimated,
+		row.NTokenChecked, row.NTokenMismatch, row.NCacheEligible, row.NCachedNonzero, row.NReasoningEligible, row.NReasoningNonzero})
+	assert.Equal(t, passiveHist{C: passiveTestBuckets(len(lat.TTFTEdgesMs)+1, map[int]int64{3: 1}), N: 1, S: 120, Q: 14400},
+		passiveTestHist(t, row.TtftHist))
+	assert.Equal(t, passiveHist{C: passiveTestBuckets(len(lat.TPSEdges)+1, map[int]int64{13: 1}), N: 1, S: 64, Q: 4096},
+		passiveTestHist(t, row.TpsHist))
+	assert.Equal(t, passiveHist{C: passiveTestBuckets(len(lat.LatencyEdgesMs)+1, map[int]int64{9: 2, 10: 1}), N: 3, S: 3200, Q: 3700000},
+		passiveTestHist(t, row.LatencyHist))
+	assert.Equal(t, passiveHist{C: passiveTestBuckets(len(lat.TPSEdges)+1, map[int]int64{12: 1}), N: 1, S: 50, Q: 2500},
+		passiveTestHist(t, row.TpsNsHist))
+	for _, tc := range []struct {
+		column, text string
+		want         map[string]int64
+	}{
+		{"usage_states", row.UsageStates, map[string]int64{"reported": 3, "estimated": 1, "missing_other": 1}},
+		{"finish_reasons", row.FinishReasons, map[string]int64{"completed": 1, "nonstream": 3, "failed": 1}},
+		{"envelope_classes", row.EnvelopeClasses, map[string]int64{"openai>openai:s": 2, "openai>openai:n": 3}},
+		{"request_id_classes", row.RequestIdClasses, map[string]int64{"uuid": 3, "unset": 1, "req_": 1}},
+		{"token_delta_hist", row.TokenDeltaHist, map[string]int64{"3": 1}},
+		{"token_skip_reasons", row.TokenSkipReasons, map[string]int64{TokenSkipFramingSingleOnly: 1, relaycommon.TokenSkipPassthrough: 1}},
+	} {
+		assert.Equal(t, tc.want, passiveTestCounts(t, tc.text), tc.column)
+	}
+
+	// A later flush of the same cell adds to the row.
+	a.Observe(observation(func(s *relaycommon.UsageObservation) { streamed(s); s.TokenCheck = single() }))
+	require.NoError(t, a.Flush(ctx))
+	rows = passiveTestRows(t, "node-a")
+	require.Len(t, rows, 1)
+	assert.Equal(t, [3]int64{6, 3, 1}, [3]int64{rows[0].N, rows[0].NTokenChecked, rows[0].NTokenMismatch})
+	assert.Equal(t, passiveHist{C: passiveTestBuckets(len(lat.TTFTEdgesMs)+1, map[int]int64{3: 2}), N: 2, S: 240, Q: 28800},
+		passiveTestHist(t, rows[0].TtftHist))
+	require.NoError(t, a.Flush(ctx), "an empty flush writes nothing")
+	assert.Equal(t, rows, passiveTestRows(t, "node-a"))
+
+	// The queue and the text budget drop without blocking; a node named
+	// like the daily rows gets another id.
+	small := StartPassive(ctx, PassiveOptions{NodeID: "@daily", QueueSize: 1, TextBudgetBytes: int64(len(text)) - 1, FlushInterval: -1, Now: clock})
+	require.NoError(t, small.Refresh(ctx))
+	small.Observe(observation(func(s *relaycommon.UsageObservation) { s.TokenCheck = single() }))
+	small.Observe(observation(func(*relaycommon.UsageObservation) {}))
+	rt = small.Runtime()
+	assert.Equal(t, [5]int64{2, 1, 1, 1, 0}, [5]int64{rt.Received, rt.TextDropped, rt.Dropped, int64(rt.QueueLen), rt.TextInFlight})
+	require.NoError(t, small.Flush(ctx))
+	rows = passiveTestRows(t, "_daily")
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(1), rows[0].N)
+	assert.Equal(t, map[string]int64{TokenSkipTextBudget: 1}, passiveTestCounts(t, rows[0].TokenSkipReasons))
+	assert.Empty(t, passiveTestRows(t, model.FpPassiveDailyNode))
+
+	// The worker processes the queue and flushes on request.
+	workerCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	w := StartPassive(workerCtx, PassiveOptions{NodeID: "node-w", StartWorker: true, FlushInterval: -1, Now: clock})
+	w.Observe(observation(func(s *relaycommon.UsageObservation) { s.ChannelID = 4 }))
+	require.NoError(t, w.Flush(ctx))
+	rows = passiveTestRows(t, "node-w")
+	require.Len(t, rows, 1)
+	assert.Equal(t, [2]int64{4, 1}, [2]int64{int64(rows[0].ChannelId), rows[0].N})
+	cancel()
+
+	// Switched off, or at rate 0, nothing is observed.
+	setFingerprintOptions(t, map[string]string{"passive_sample_rate": "0"})
+	require.NoError(t, a.Refresh(ctx))
+	assert.False(t, relaycommon.UsageObservationEnabled())
+	observe, _ = a.Sample("public-a")
+	assert.False(t, observe)
+	setFingerprintOptions(t, map[string]string{"enabled": "false", "passive_sample_rate": "1"})
+	require.NoError(t, a.Refresh(ctx))
+	assert.False(t, relaycommon.UsageObservationEnabled())
+	assert.False(t, a.Runtime().Enabled)
+	observe, texts = a.Sample("public-a")
+	assert.False(t, observe || texts)
+}
+
+// TestPassiveStatsMergeAndRollup checks the stored passive rows (dp §6.5,
+// §8.1): the merge of one key (repeated, by two nodes at once, refused),
+// the merge of counts into a row (the map cap, the uncapped token deltas,
+// histogram versions side by side, unreadable columns replaced), the
+// rollup of old hourly rows into daily rows (idempotent, a late row merged
+// into the existing daily row, an unreadable source column left out,
+// stale ids) and the retention of daily rows and expired alarms.
+func TestPassiveStatsMergeAndRollup(t *testing.T) {
+	useTestDatabase(t)
+	now := int64(logTestNow)
+
+	t.Run("merge", func(t *testing.T) {
+		key := model.FpPassiveStatKey{BucketHour: 3600, NodeId: "node-1", ChannelId: 7, ModelKey: "model-p"}
+		for range 3 {
+			require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
+				row.N += 2
+				row.NStream++
+				return nil
+			}, now))
+		}
+		readStats := func(key model.FpPassiveStatKey) []model.FpPassiveStat {
+			var stats []model.FpPassiveStat
+			require.NoError(t, model.DB.Where("bucket_hour = ? AND node_id = ? AND channel_id = ? AND model_key = ?",
+				key.BucketHour, key.NodeId, key.ChannelId, key.ModelKey).Find(&stats).Error)
+			return stats
+		}
+		stats := readStats(key)
+		require.Len(t, stats, 1)
+		assert.Equal(t, int64(6), stats[0].N)
+		assert.Equal(t, int64(3), stats[0].NStream)
+		assert.Equal(t, now, stats[0].UpdatedAt)
+
+		// Two nodes sharing a name merge the same new key at once: both
+		// deltas land in one row (on MySQL, locking reads of the missing row
+		// used to deadlock the two inserts and lose one merge).
+		fresh := model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ChannelId: 7, ModelKey: "model-p"}
+		if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			// Two idle connections, so that neither merge waits for a dial
+			// while the other runs (the SQLite test database has one).
+			first, second := model.DB.Begin(), model.DB.Begin()
+			require.NoError(t, errors.Join(first.Error, second.Error))
+			require.NoError(t, errors.Join(first.Rollback().Error, second.Rollback().Error))
+		}
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range 2 {
+			wg.Go(func() {
+				<-start
+				errs[i] = model.MergeFpPassiveStat(fresh, func(row *model.FpPassiveStat) error {
+					row.N += int64(i + 1)
+					return nil
+				}, now)
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...))
+		stats = readStats(fresh)
+		require.Len(t, stats, 1)
+		assert.Equal(t, int64(3), stats[0].N)
+		require.Error(t, model.MergeFpPassiveStat(fresh, func(*model.FpPassiveStat) error { return errors.New("refused") }, now))
+		stats = readStats(fresh)
+		require.Len(t, stats, 1)
+		assert.Equal(t, int64(3), stats[0].N, "a failed apply changes nothing")
+		require.Error(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ModelKey: "model-q"},
+			func(*model.FpPassiveStat) error { return errors.New("refused") }, now))
+		assert.Empty(t, readStats(model.FpPassiveStatKey{BucketHour: 7200, NodeId: "node-1", ModelKey: "model-q"}),
+			"a failed first merge leaves no row")
+	})
+
+	t.Run("counts", func(t *testing.T) {
+		edges := []float64{100, 200}
+		var c passiveCounts
+		c.N = 1
+		c.TTFT.add("v1", edges, 150)
+		c.Latency.add("v1", edges, 50)
+		c.TPSNs.add("v1", edges, 250)
+		c.addKey(&c.UsageStates, "reported", 1, true)
+		for i := range 40 {
+			c.addKey(&c.FinishReasons, fmt.Sprintf("reason-%02d", i), 1, true)
+			c.addKey(&c.TokenDelta, strconv.Itoa(i-20), 1, false)
+		}
+		assert.Len(t, c.FinishReasons, passiveMapMaxKeys)
+		assert.Equal(t, int64(9), c.FinishReasons[passiveMapOther], "keys past the cap count as other")
+		assert.Len(t, c.TokenDelta, 40, "token deltas are not capped")
+
+		key := model.FpPassiveStatKey{BucketHour: 5 * 3600, NodeId: "node-c", ChannelId: 1, ModelKey: "model-c"}
+		require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
+			row.N = 4
+			row.TtftHist = `{"v1":{"c":[1,0,0],"n":2,"s":1,"q":1}}`
+			row.LatencyHist = `{"v1":{"c":[1,0],"n":1,"s":5,"q":25}}`
+			row.TpsNsHist = `{"v0":{"c":[0,1],"n":1,"s":7,"q":49}}`
+			row.TpsHist = "not json"
+			row.FinishReasons = `{"completed":-1}`
+			row.UsageStates = `{"reported":4,"estimated":1}`
+			return nil
+		}, now))
+		var corrupt []string
+		require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
+			c.mergeInto(row, func(_ int64, column string) { corrupt = append(corrupt, column) })
+			return nil
+		}, now))
+		assert.Equal(t, []string{"ttft_hist", "latency_hist", "finish_reasons"}, corrupt)
+		var row model.FpPassiveStat
+		require.NoError(t, model.DB.Where("node_id = ? AND model_key = ?", "node-c", "model-c").First(&row).Error)
+		assert.Equal(t, int64(5), row.N)
+		assert.Equal(t, passiveHist{C: []int64{0, 1, 0}, N: 1, S: 150, Q: 22500}, passiveTestHist(t, row.TtftHist), "replaced")
+		assert.Equal(t, passiveHist{C: []int64{1, 0, 0}, N: 1, S: 50, Q: 2500}, passiveTestHist(t, row.LatencyHist), "other bucket count: replaced")
+		var tpsNs passiveHists
+		require.NoError(t, common.UnmarshalJsonStr(row.TpsNsHist, &tpsNs))
+		assert.Equal(t, passiveHists{"v0": {C: []int64{0, 1}, N: 1, S: 7, Q: 49}, "v1": {C: []int64{0, 0, 1}, N: 1, S: 250, Q: 62500}}, tpsNs)
+		assert.Equal(t, "not json", row.TpsHist, "a column without new counts is left as stored")
+		assert.Equal(t, map[string]int64{"reported": 5, "estimated": 1}, passiveTestCounts(t, row.UsageStates))
+		assert.Equal(t, c.FinishReasons, passiveTestCounts(t, row.FinishReasons))
+		assert.Len(t, passiveTestCounts(t, row.TokenDeltaHist), 40)
+
+		// A stored map at the cap sends new keys to other.
+		require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
+			var more passiveCounts
+			more.addKey(&more.FinishReasons, "reason-00", 2, true)
+			more.addKey(&more.FinishReasons, "fresh", 3, true)
+			more.mergeInto(row, nil)
+			return nil
+		}, now))
+		require.NoError(t, model.DB.Where("node_id = ? AND model_key = ?", "node-c", "model-c").First(&row).Error)
+		reasons := passiveTestCounts(t, row.FinishReasons)
+		assert.Len(t, reasons, passiveMapMaxKeys)
+		assert.Equal(t, [3]int64{3, 12, 0}, [3]int64{reasons["reason-00"], reasons[passiveMapOther], reasons["fresh"]})
+	})
+
+	t.Run("rollup and retention", func(t *testing.T) {
+		setFingerprintOptions(t, map[string]string{"enabled": "false", "passive_hourly_retention_days": "9", "passive_retention_days": "30"})
+		require.NoError(t, model.DB.Where("1 = 1").Delete(&model.FpPassiveStat{}).Error)
+		ctx := context.Background()
+		lat := DefaultPassiveSuite().Latency
+		old := BudgetDayStart(now - 10*secondsPerDay)
+		recent := BudgetDayStart(now - 8*secondsPerDay)
+		write := func(hour int64, node string, channel int, ttft float64, edit func(row *model.FpPassiveStat)) {
+			var c passiveCounts
+			c.N, c.NStream = 2, 1
+			c.TTFT.add(lat.HistVersion, lat.TTFTEdgesMs, ttft)
+			c.addKey(&c.UsageStates, "reported", 2, true)
+			require.NoError(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: hour, NodeId: node, ChannelId: channel, ModelKey: "model-r"},
+				func(row *model.FpPassiveStat) error {
+					c.mergeInto(row, nil)
+					if edit != nil {
+						edit(row)
+					}
+					return nil
+				}, now))
+		}
+		daily := func() []model.FpPassiveStat {
+			var rows []model.FpPassiveStat
+			require.NoError(t, model.DB.Where("node_id = ? AND model_key = ?", model.FpPassiveDailyNode, "model-r").
+				Order("bucket_hour, channel_id").Find(&rows).Error)
+			return rows
+		}
+		hourly := func() []int64 {
+			var hours []int64
+			require.NoError(t, model.DB.Model(&model.FpPassiveStat{}).Where("node_id <> ? AND model_key = ?", model.FpPassiveDailyNode, "model-r").
+				Order("bucket_hour").Pluck("bucket_hour", &hours).Error)
+			return hours
+		}
+		write(old+3600, "node-a", 3, 120, nil)
+		write(old+7200, "node-a", 3, 120, nil)
+		write(old+3600, "node-b", 3, 3000, nil)
+		write(old+3600, "node-a", 4, 120, func(row *model.FpPassiveStat) { row.UsageStates = "{" })
+		write(recent+3600, "node-a", 3, 120, nil)
+
+		result, err := RunPassiveMaintenance(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, PassiveMaintenanceResult{RolledUpRows: 4}, result)
+		assert.Equal(t, []int64{recent + 3600}, hourly(), "rows younger than the hourly retention stay")
+		rows := daily()
+		require.Len(t, rows, 2)
+		buckets := func(counts map[int]int64) []int64 { return passiveTestBuckets(len(lat.TTFTEdgesMs)+1, counts) }
+		assert.Equal(t, [5]any{old, 3, int64(6), int64(3), now}, [5]any{rows[0].BucketHour, rows[0].ChannelId, rows[0].N, rows[0].NStream, rows[0].UpdatedAt})
+		assert.Equal(t, passiveHist{C: buckets(map[int]int64{3: 2, 12: 1}), N: 3, S: 3240, Q: 2*14400 + 9e6}, passiveTestHist(t, rows[0].TtftHist))
+		assert.Equal(t, map[string]int64{"reported": 6}, passiveTestCounts(t, rows[0].UsageStates))
+		assert.Equal(t, [3]any{4, int64(2), ""}, [3]any{rows[1].ChannelId, rows[1].N, rows[1].UsageStates}, "the unreadable column is left out")
+		assert.Equal(t, passiveHist{C: buckets(map[int]int64{3: 1}), N: 1, S: 120, Q: 14400}, passiveTestHist(t, rows[1].TtftHist))
+
+		result, err = RunPassiveMaintenance(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, PassiveMaintenanceResult{}, result, "a repeated rollup finds nothing")
+		assert.Equal(t, rows, daily())
+
+		// A late hourly row of a rolled-up day merges into its daily row.
+		write(old+10800, "node-c", 3, 120, nil)
+		result, err = RunPassiveMaintenance(ctx, now+60)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), result.RolledUpRows)
+		rows = daily()
+		require.Len(t, rows, 2)
+		assert.Equal(t, [3]int64{8, 4, now + 60}, [3]int64{rows[0].N, rows[0].NStream, rows[0].UpdatedAt})
+		assert.Equal(t, int64(4), passiveTestHist(t, rows[0].TtftHist).N)
+
+		// Ids an earlier rollup took merge nothing; a rollup writes daily
+		// rows only.
+		dailyKey := model.FpPassiveStatKey{BucketHour: old, NodeId: model.FpPassiveDailyNode, ChannelId: 3, ModelKey: "model-r"}
+		n, err := model.RollupFpPassiveStats(dailyKey, []int64{rows[0].Id, 1 << 40}, func(*model.FpPassiveStat, []model.FpPassiveStat) error {
+			return errors.New("nothing to apply")
+		}, now)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		_, err = model.RollupFpPassiveStats(model.FpPassiveStatKey{BucketHour: old, NodeId: "node-a", ModelKey: "model-r"}, []int64{1}, nil, now)
+		require.Error(t, err)
+		assert.Equal(t, rows, daily())
+
+		// The retention deletes the daily rows older than
+		// passive_retention_days and the alarms last seen before then,
+		// whatever their expiry.
+		expired := BudgetDayStart(now - 31*secondsPerDay)
+		require.NoError(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: expired, NodeId: model.FpPassiveDailyNode, ChannelId: 3, ModelKey: "model-r"},
+			func(row *model.FpPassiveStat) error { row.N = 1; return nil }, now))
+		for _, a := range []struct{ lastSeen, expiresAt int64 }{
+			{now - 31*secondsPerDay, now - 31*secondsPerDay + 3600}, // seen and expired before the cut
+			{now - 31*secondsPerDay, now - 29*secondsPerDay},        // seen before the cut, expiring after it
+			{now - 29*secondsPerDay, now - 29*secondsPerDay + 3600}, // seen after the cut
+		} {
+			require.NoError(t, model.CreateFpPassiveAlarm(&model.FpPassiveAlarm{ModelKey: "model-r", ChannelId: 3, Detector: PassiveDetectorUsageMissing,
+				Flag: PassiveFlagUsageMissing, Action: model.FpPassiveActionFlagOnly, ExpiresAt: a.expiresAt, CreatedAt: a.lastSeen - 3600,
+				LastSeenAt: a.lastSeen}))
+		}
+		result, err = RunPassiveMaintenance(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, PassiveMaintenanceResult{DeletedRows: 3}, result)
+		assert.Equal(t, rows, daily())
+		var left []model.FpPassiveAlarm
+		require.NoError(t, model.DB.Where("model_key = ?", "model-r").Find(&left).Error)
+		require.Len(t, left, 1)
+		assert.Equal(t, now-29*secondsPerDay, left[0].LastSeenAt)
+
+		// A failing part does not keep the later ones from running: with an
+		// active method version that cannot be read, the detectors are
+		// skipped, the error is returned, and the rollup and the retention
+		// still run.
+		require.NoError(t, model.DB.Create(&model.FpMethodVersion{Version: "v-unreadable", SuiteHash: "00", Definition: "{}",
+			Status: model.FpMethodStatusActive, LogIndex: model.FpLogIndexNone}).Error)
+		write(old+14400, "node-c", 3, 120, nil)
+		require.NoError(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: expired - secondsPerDay, NodeId: model.FpPassiveDailyNode, ChannelId: 3, ModelKey: "model-r"},
+			func(row *model.FpPassiveStat) error { row.N = 1; return nil }, now))
+		result, err = RunPassiveMaintenance(ctx, now)
+		var message *common.Message
+		require.ErrorAs(t, err, &message)
+		assert.Equal(t, "Method version {{version}} does not match its suite hash", message.Key)
+		assert.Equal(t, PassiveMaintenanceResult{RolledUpRows: 1, DeletedRows: 1, MethodVersion: "v-unreadable"}, result)
+		ctxDone, cancel := context.WithCancel(ctx)
+		cancel()
+		result, err = RunPassiveMaintenance(ctxDone, now)
+		require.ErrorIs(t, err, context.Canceled, "a cancelled run stops")
+		assert.Equal(t, PassiveMaintenanceResult{MethodVersion: "v-unreadable"}, result)
+	})
+}
+
+// passiveTestStat is an fp_passive_stats row of model-d on channel 3 that
+// holds the counts edit sets.
+func passiveTestStat(hour int64, node string, edit func(c *passiveCounts)) model.FpPassiveStat {
+	var c passiveCounts
+	edit(&c)
+	row := model.FpPassiveStat{BucketHour: hour, NodeId: node, ChannelId: 3, ModelKey: "model-d"}
+	c.mergeInto(&row, nil)
+	return row
+}
+
+// passiveTestValues counts every value of values (value: count) into h.
+func passiveTestValues(h *passiveHists, edges []float64, values map[float64]int) {
+	for x, n := range values {
+		for range n {
+			h.add("v1", edges, x)
+		}
+	}
+}
+
+// passiveTestIntBuckets is the version v1 bucket counts of values over
+// edges.
+func passiveTestIntBuckets(edges []float64, values map[float64]int) []int {
+	var h passiveHists
+	passiveTestValues(&h, edges, values)
+	out := make([]int, len(edges)+1)
+	for i, c := range h["v1"].C {
+		out[i] = int(c)
+	}
+	return out
+}
+
+// TestPassiveDetectors checks the pure statistics of SummarizePassive (dp
+// §9): the windows, the pairs and their sums (other nodes summed, daily
+// rows and rows outside both windows left out), and every detector below,
+// at and above its thresholds: the tokenizer mismatch and offset, the
+// latency shift and coefficient of variation, the cache and reasoning
+// disappearance and the usage disappearance.
+func TestPassiveDetectors(t *testing.T) {
+	suite := DefaultPassiveSuite()
+	lat := suite.Latency
+	hour := logTestNow - logTestNow%3600
+	now := hour + 1800
+	cStart, cEnd, rStart, rEnd := PassiveWindows(suite, now)
+	assert.Equal(t, [4]int64{hour - 23*3600, hour, hour - 191*3600, hour - 24*3600}, [4]int64{cStart, cEnd, rStart, rEnd})
+	cur := func(edit func(c *passiveCounts)) model.FpPassiveStat { return passiveTestStat(cEnd, "node-a", edit) }
+	ref := func(edit func(c *passiveCounts)) model.FpPassiveStat { return passiveTestStat(rEnd, "node-a", edit) }
+	summarize := func(t *testing.T, rows ...model.FpPassiveStat) PassivePairSummary {
+		t.Helper()
+		out := SummarizePassive(rows, suite, now)
+		require.Len(t, out, 1)
+		return out[0]
+	}
+	fired := func(s PassivePairSummary) []string {
+		names := []string{}
+		for _, f := range s.Firings {
+			names = append(names, f.Detector)
+		}
+		return names
+	}
+
+	t.Run("windows and pairs", func(t *testing.T) {
+		n := func(hour int64, node string, channel int, modelKey string, count int64) model.FpPassiveStat {
+			row := passiveTestStat(hour, node, func(c *passiveCounts) { c.N = count })
+			row.ChannelId, row.ModelKey = channel, modelKey
+			return row
+		}
+		corrupt := n(cStart, "node-a", 3, "model-d", 1)
+		corrupt.TtftHist = "{"
+		out := SummarizePassive([]model.FpPassiveStat{
+			n(cEnd, "node-a", 3, "model-d", 5), n(cEnd, "node-b", 3, "model-d", 7), corrupt,
+			n(rEnd, "node-a", 3, "model-d", 3), n(rStart, "node-b", 3, "model-d", 2),
+			n(rStart-3600, "node-a", 3, "model-d", 100), n(cEnd+3600, "node-a", 3, "model-d", 100),
+			n(cEnd, model.FpPassiveDailyNode, 3, "model-d", 100), n(BudgetDayStart(rEnd), model.FpPassiveDailyNode, 3, "model-d", 100),
+			n(cStart, "node-a", 2, "model-d", 4), n(rEnd, "node-a", 9, "model-c", 6), n(cEnd, "node-a", 3, "Model-D", 8),
+		}, suite, now)
+		got := [][4]any{}
+		for _, s := range out {
+			got = append(got, [4]any{s.ModelKey, s.ChannelID, s.Current.N, s.Reference.N})
+			assert.Equal(t, [4]int64{cStart, cEnd, rStart, rEnd}, [4]int64{s.CurrentStart, s.CurrentEnd, s.ReferenceStart, s.ReferenceEnd})
+			assert.Empty(t, s.Firings)
+		}
+		assert.Equal(t, [][4]any{{"Model-D", 3, int64(8), int64(0)}, {"model-c", 9, int64(0), int64(6)},
+			{"model-d", 2, int64(4), int64(0)}, {"model-d", 3, int64(13), int64(5)}}, got)
+		assert.Empty(t, SummarizePassive(nil, suite, now))
+	})
+
+	t.Run("token", func(t *testing.T) {
+		token := func(checked, mismatched int64, deltas map[string]int64) model.FpPassiveStat {
+			return cur(func(c *passiveCounts) {
+				c.N, c.NTokenChecked, c.NTokenMismatch = checked, checked, mismatched
+				for k, n := range deltas {
+					c.addKey(&c.TokenDelta, k, n, false)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name  string
+			row   model.FpPassiveStat
+			fired []string
+			delta string
+			share float64
+		}{
+			{"below the checked minimum", token(29, 29, map[string]int64{"5": 29}), []string{}, "5", 1},
+			{"below the mismatch minimum", token(100, 2, map[string]int64{"1": 2}), []string{}, "1", 1},
+			{"p above alpha", token(30, 3, map[string]int64{"1": 1, "2": 1, "-1": 1}), []string{}, "-1", 1.0 / 3},
+			{"mismatch", token(30, 4, map[string]int64{"1": 2, "-3": 1, "gt": 1}), []string{PassiveDetectorTokenMismatch}, "1", 0.5},
+			{"offset", token(30, 4, map[string]int64{"2": 4}), []string{PassiveDetectorTokenOffset}, "2", 1},
+			{"a clipped offset is a mismatch", token(30, 4, map[string]int64{"gt": 4}), []string{PassiveDetectorTokenMismatch}, "gt", 1},
+			{"offset share at the threshold", token(100, 10, map[string]int64{"4": 8, "1": 2}), []string{PassiveDetectorTokenOffset}, "4", 0.8},
+			{"offset share below the threshold", token(100, 10, map[string]int64{"4": 7, "1": 3}), []string{PassiveDetectorTokenMismatch}, "4", 0.7},
+		} {
+			s := summarize(t, tc.row)
+			assert.Equal(t, tc.fired, fired(s), tc.name)
+			assert.Equal(t, [2]any{tc.delta, tc.share}, [2]any{s.Token.Delta, s.Token.Share}, tc.name)
+			p := stats.BinomialUpperTail(int(s.Token.Checked), int(s.Token.Mismatched), suite.Token.P0)
+			assert.InDelta(t, p, s.Token.P, 1e-15, tc.name)
+			if len(tc.fired) == 1 {
+				f := s.Firings[0]
+				assert.Equal(t, [4]any{"model-d", 3, "", p}, [4]any{f.ModelKey, f.ChannelID, f.Flag, f.PValue}, tc.name)
+				assert.Equal(t, map[string]any{"n": s.Token.Checked, "k": s.Token.Mismatched, "p0": suite.Token.P0, "delta": tc.delta,
+					"share": tc.share}, f.Statistic, tc.name)
+			}
+		}
+		assert.InDelta(t, 0.021717834543617438, summarize(t, token(30, 3, nil)).Token.P, 1e-12)
+		assert.InDelta(t, 0.0028934812835583325, summarize(t, token(30, 4, nil)).Token.P, 1e-12)
+	})
+
+	t.Run("latency", func(t *testing.T) {
+		ttft := func(at func(edit func(c *passiveCounts)) model.FpPassiveStat, values map[float64]int) model.FpPassiveStat {
+			return at(func(c *passiveCounts) { passiveTestValues(&c.TTFT, lat.TTFTEdgesMs, values) })
+		}
+		reference := ttft(ref, map[float64]int{400: 150, 600: 150})
+		for _, tc := range []struct {
+			name  string
+			rows  []model.FpPassiveStat
+			fired []string
+			gated bool
+		}{
+			{"shift", []model.FpPassiveStat{reference, ttft(cur, map[float64]int{3000: 100})}, []string{"latency_shift:ttft"}, false},
+			{"same distribution", []model.FpPassiveStat{reference, ttft(cur, map[float64]int{400: 50, 600: 50})}, []string{}, false},
+			{"current below its minimum", []model.FpPassiveStat{reference, ttft(cur, map[float64]int{3000: 99})}, []string{}, true},
+			{"reference below its minimum", []model.FpPassiveStat{ttft(ref, map[float64]int{400: 299}), ttft(cur, map[float64]int{3000: 100})},
+				[]string{}, true},
+			{"rare outliers raise the variation", []model.FpPassiveStat{ttft(ref, map[float64]int{100: 300}),
+				ttft(cur, map[float64]int{100: 98, 200000: 2})}, []string{"latency_cv:ttft"}, false},
+			{"a varied reference raises the bar", []model.FpPassiveStat{ttft(ref, map[float64]int{100: 290, 200000: 10}),
+				ttft(cur, map[float64]int{100: 98, 200000: 2})}, []string{}, false},
+			{"shift and variation", []model.FpPassiveStat{ttft(ref, map[float64]int{100: 300}),
+				ttft(cur, map[float64]int{100: 75, 200000: 25})}, []string{"latency_shift:ttft", "latency_cv:ttft"}, false},
+		} {
+			s := summarize(t, tc.rows...)
+			assert.Equal(t, tc.fired, fired(s), tc.name)
+			require.Len(t, s.Latency, 3)
+			stat := s.Latency[0]
+			assert.Equal(t, [2]any{PassiveMetricTTFT, tc.gated}, [2]any{stat.Metric, stat.Gated}, tc.name)
+			for _, f := range s.Firings {
+				assert.Equal(t, [2]any{PassiveFlagLatencyUnstable, stat.P}, [2]any{f.Flag, f.PValue}, tc.name)
+			}
+		}
+
+		s := summarize(t, reference, ttft(cur, map[float64]int{3000: 100}))
+		stat := s.Latency[0]
+		assert.Equal(t, [4]any{int64(100), int64(300), 2, 3}, [4]any{stat.Current, stat.Reference, stat.DF, stat.Groups})
+		g := stats.GTestHomogeneityPooled(passiveTestIntBuckets(lat.TTFTEdgesMs, map[float64]int{3000: 100}),
+			passiveTestIntBuckets(lat.TTFTEdgesMs, map[float64]int{400: 150, 600: 150}), lat.PoolMinExpected)
+		assert.InDelta(t, g.G, stat.G, 1e-9)
+		assert.InDelta(t, 1.0, stat.JSBits, 1e-12, "disjoint distributions")
+		assert.Equal(t, map[string]any{"metric": "ttft", "n_cur": int64(100), "n_ref": int64(300), "g": stat.G, "df": 2, "js_bits": stat.JSBits,
+			"groups": 3}, s.Firings[0].Statistic)
+
+		cv := summarize(t, ttft(ref, map[float64]int{100: 300}), ttft(cur, map[float64]int{100: 98, 200000: 2})).Latency[0]
+		mean := (98*100.0 + 2*200000) / 100
+		sd := math.Sqrt((98*math.Pow(100-mean, 2) + 2*math.Pow(200000-mean, 2)) / 99)
+		assert.InDelta(t, sd/mean, cv.CVCurrent, 1e-9)
+		assert.Equal(t, [4]any{0.0, 1, 1.0, false}, [4]any{cv.CVReference, cv.Groups, cv.P, cv.Shift}, "the outliers pool into one group")
+
+		// The non-streamed throughput, and a histogram of another version.
+		s = summarize(t, ref(func(c *passiveCounts) { passiveTestValues(&c.TPSNs, lat.TPSEdges, map[float64]int{50: 300}) }),
+			cur(func(c *passiveCounts) { passiveTestValues(&c.TPSNs, lat.TPSEdges, map[float64]int{5: 100}) }))
+		assert.Equal(t, []string{"latency_shift:tps_ns"}, fired(s))
+		s = summarize(t, ref(func(c *passiveCounts) { passiveTestValues(&c.TTFT, lat.TTFTEdgesMs, map[float64]int{400: 300}) }),
+			cur(func(c *passiveCounts) { c.TTFT.add("v0", lat.TTFTEdgesMs, 3000) }))
+		assert.True(t, s.Latency[0].Gated, "another version is not compared")
+	})
+
+	t.Run("purity and usage", func(t *testing.T) {
+		purity := func(reasoning bool, refElig, refNonzero, curElig, curNonzero int64) []model.FpPassiveStat {
+			set := func(elig, nonzero int64) func(c *passiveCounts) {
+				return func(c *passiveCounts) {
+					if reasoning {
+						c.NReasoningEligible, c.NReasoningNonzero = elig, nonzero
+					} else {
+						c.NCacheEligible, c.NCachedNonzero = elig, nonzero
+					}
+				}
+			}
+			return []model.FpPassiveStat{ref(set(refElig, refNonzero)), cur(set(curElig, curNonzero))}
+		}
+		for _, reasoning := range []bool{false, true} {
+			detector, index := PassiveDetectorPromptCacheAbsent, 0
+			if reasoning {
+				detector, index = PassiveDetectorReasoningAbsent, 1
+			}
+			for _, tc := range []struct {
+				name                             string
+				refElig, refNonzero, cur, curHit int64
+				fired                            bool
+			}{
+				{"at the thresholds", 50, 16, 30, 0, true},
+				{"reference rate below its minimum", 50, 15, 30, 0, false},
+				{"reference too small", 49, 49, 30, 0, false},
+				{"current too small", 100, 60, 29, 0, false},
+				{"one current hit", 100, 60, 100, 1, false},
+			} {
+				s := summarize(t, purity(reasoning, tc.refElig, tc.refNonzero, tc.cur, tc.curHit)...)
+				require.Len(t, s.Purity, 2)
+				stat := s.Purity[index]
+				lower, _ := stats.Wilson(int(tc.refNonzero), int(tc.refElig), 0.95)
+				assert.Equal(t, detector, stat.Detector)
+				assert.InDelta(t, lower, stat.RefLower, 1e-12, tc.name)
+				assert.InDelta(t, math.Pow(1-lower, float64(tc.cur)), stat.ZeroRunP, 1e-15, tc.name)
+				assert.Equal(t, tc.fired, stat.Fired, "%s %s", detector, tc.name)
+				if tc.fired {
+					require.Len(t, s.Firings, 1)
+					assert.Equal(t, [3]any{detector, detector, stat.ZeroRunP}, [3]any{s.Firings[0].Detector, s.Firings[0].Flag, s.Firings[0].PValue})
+				} else {
+					assert.Empty(t, s.Firings, "%s %s", detector, tc.name)
+				}
+			}
+		}
+		lower, _ := stats.Wilson(16, 50, 0.95)
+		assert.InDelta(t, 0.20758216260656845, lower, 1e-12)
+
+		for _, tc := range []struct {
+			name                  string
+			n, missing, estimated int64
+			fired                 bool
+		}{
+			{"at the rate", 20, 6, 4, true},
+			{"below the rate", 20, 9, 0, false},
+			{"too few replies", 19, 19, 0, false},
+		} {
+			s := summarize(t, cur(func(c *passiveCounts) { c.N, c.NUsageMissing, c.NUsageEstimated = tc.n, tc.missing, tc.estimated }))
+			assert.Equal(t, tc.fired, s.Usage.Fired, tc.name)
+			assert.InDelta(t, float64(tc.missing+tc.estimated)/float64(tc.n), s.Usage.Rate, 1e-15)
+			if tc.fired {
+				assert.Equal(t, []PassiveFiring{{ModelKey: "model-d", ChannelID: 3, Detector: PassiveDetectorUsageMissing, Flag: PassiveFlagUsageMissing,
+					Statistic: map[string]any{"n": tc.n, "missing": tc.missing, "estimated": tc.estimated, "rate": 0.5}}}, s.Firings)
+			} else {
+				assert.Empty(t, s.Firings, tc.name)
+			}
+		}
+	})
+}
+
+// passiveTestTokenRow writes node-a's row of a tokenizer mismatch of
+// modelKey on channel at hour: 30 checked replies, 4 of them off by 1 or −2.
+func passiveTestTokenRow(t *testing.T, hour int64, modelKey string, channel int) {
+	t.Helper()
+	key := model.FpPassiveStatKey{BucketHour: hour, NodeId: "node-a", ChannelId: channel, ModelKey: modelKey}
+	require.NoError(t, model.MergeFpPassiveStat(key, func(row *model.FpPassiveStat) error {
+		var c passiveCounts
+		c.N, c.NTokenChecked, c.NTokenMismatch = 30, 30, 4
+		c.addKey(&c.TokenDelta, "1", 2, false)
+		c.addKey(&c.TokenDelta, "-2", 2, false)
+		c.mergeInto(row, nil)
+		return nil
+	}, hour))
+}
+
+// TestPassiveAlarmActions checks the alarm handling of the hourly passive
+// task (dp §10, §14 #10): a confirm audit enqueued by a tokenizer firing
+// (trigger passive, its alarm as reference), a flag-only purity alarm that
+// refreshes the model state (a state_change with reason purity_flags), a
+// model without a baseline, one root notice per new episode and none for a
+// refreshed episode, an alarm a crashed run left without an action
+// recovered and joined to the pending confirm while its detector is
+// silent, the passive channel diagnosis, the cooldown, the daily cap and a
+// skipped target.
+func TestPassiveAlarmActions(t *testing.T) {
+	f := newAuditStartFixture(t)
+	f.openLog(t)
+	ctx := context.Background()
+	var mu sync.Mutex
+	var sent int
+	deps := *configuredDeps.Load()
+	deps.NotifyRoot = func(kind string, _ func(string) (string, string)) int {
+		mu.Lock()
+		defer mu.Unlock()
+		if kind == "fingerprint_"+NoticePassiveAlarm {
+			sent++
+		}
+		return 1
+	}
+	deps.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) {
+		return []ChannelCandidate{{ID: 3, Priority: 1}, {ID: 7}}, nil
+	}
+	Configure(deps)
+	takeSent := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := sent
+		sent = 0
+		return n
+	}
+	require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: "model-b", PublicName: "public-b", Enabled: true}))
+	type alarmRow struct {
+		Model, Detector, Flag, Action string
+		Channel                       int
+		RunID                         int64
+	}
+	alarms := func() ([]alarmRow, []model.FpPassiveAlarm) {
+		var rows []model.FpPassiveAlarm
+		require.NoError(t, model.DB.Order("id").Find(&rows).Error)
+		out := []alarmRow{}
+		for _, a := range rows {
+			out = append(out, alarmRow{a.ModelKey, a.Detector, a.Flag, a.Action, a.ChannelId, a.ConfirmRunId})
+		}
+		return out, rows
+	}
+	run := func(t *testing.T, now int64) PassiveMaintenanceResult {
+		t.Helper()
+		f.log.now.Store(now)
+		result, err := RunPassiveMaintenance(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, f.version, result.MethodVersion)
+		return result
+	}
+	hour := logTestNow - logTestNow%3600
+	t0 := hour + 600
+	f.log.now.Store(t0 - 60)
+	require.NoError(t, RefreshModelState(ctx, "model-a", t0-60))
+
+	passiveTestTokenRow(t, hour, "model-a", 3)
+	passiveTestTokenRow(t, hour, "model-b", 3)
+	require.NoError(t, model.MergeFpPassiveStat(model.FpPassiveStatKey{BucketHour: hour, NodeId: "node-b", ChannelId: 5, ModelKey: "model-a"},
+		func(row *model.FpPassiveStat) error { row.N, row.NUsageMissing = 20, 10; return nil }, hour))
+
+	// New episodes: a confirm, a flag and a model without a baseline.
+	result := run(t, t0)
+	assert.Equal(t, PassiveMaintenanceResult{Pairs: 3, Fired: 3, NewEpisodes: 3, Confirms: 1, StateRefreshes: 1, MethodVersion: f.version}, result)
+	got, rows := alarms()
+	require.Len(t, rows, 3)
+	confirmID := rows[0].ConfirmRunId
+	require.Positive(t, confirmID)
+	assert.Equal(t, []alarmRow{
+		{"model-a", PassiveDetectorTokenMismatch, "", model.FpPassiveActionConfirmEnqueued, 3, confirmID},
+		{"model-a", PassiveDetectorUsageMissing, PassiveFlagUsageMissing, model.FpPassiveActionFlagOnly, 5, 0},
+		{"model-b", PassiveDetectorTokenMismatch, "", model.FpPassiveActionBaselineStale, 3, 0},
+	}, got)
+	for _, a := range rows {
+		assert.Equal(t, [6]any{f.version, hour - 23*3600, hour + 3600, t0, t0, t0 + 72*3600},
+			[6]any{a.MethodVersion, a.WindowStart, a.WindowEnd, a.CreatedAt, a.LastSeenAt, a.ExpiresAt})
+	}
+	assert.InDelta(t, stats.BinomialUpperTail(30, 4, 0.02), rows[0].PValue, 1e-15)
+	assert.JSONEq(t, `{"n":30,"k":4,"p0":0.02,"delta":"-2","share":0.5}`, rows[0].Statistic)
+	assert.JSONEq(t, `{"n":20,"missing":10,"estimated":0,"rate":0.5}`, rows[1].Statistic)
+	confirm, err := model.GetFpRun(confirmID)
+	require.NoError(t, err)
+	assert.Equal(t, [5]any{model.FpRunKindConfirm, model.FpRunStatusPending, "model-a", model.FpTriggerPassive, fmt.Sprintf("fp_passive_alarms:%d", rows[0].Id)},
+		[5]any{confirm.Kind, confirm.Status, confirm.ModelKey, confirm.TriggerKind, confirm.TriggerRef})
+	assert.Equal(t, 3, takeSent(), "one root notice per new episode")
+	var notices []model.FpAdminNotice
+	require.NoError(t, model.DB.Where("kind = ?", NoticePassiveAlarm).Order("subject").Find(&notices).Error)
+	require.Len(t, notices, 3)
+	assert.Equal(t, [3]string{"model-a/token_mismatch", "model-a/usage_missing", "model-b/token_mismatch"},
+		[3]string{notices[0].Subject, notices[1].Subject, notices[2].Subject})
+	assert.JSONEq(t, `{"Model":"model-a","Detector":"token_mismatch","Action":"confirm_enqueued"}`, notices[0].LastDetail)
+	st, err := model.GetFpModelStatus("model-a", model.FpPathE2E)
+	require.NoError(t, err)
+	var flags []RunPurityFlag
+	require.NoError(t, common.UnmarshalJsonStr(st.PurityFlags, &flags))
+	assert.Equal(t, []RunPurityFlag{{Name: PassiveFlagUsageMissing, Source: purityFlagSourcePassive, Since: t0}}, flags)
+	var change *StateChangeBody
+	for _, e := range requireLogConsistent(t) {
+		if e.Type == string(LogEntryStateChange) {
+			body := logEntryBody[StateChangeBody](t, e)
+			change = &body
+		}
+	}
+	require.NotNil(t, change)
+	assert.Equal(t, [4]any{"model-a", stateReasonPurityFlags, []string{PassiveFlagUsageMissing}, t0},
+		[4]any{change.Model, change.Reason, change.PurityFlags, change.At})
+
+	// The same firings ten minutes later refresh their open episodes: no
+	// action, notice or state refresh.
+	result = run(t, t0+600)
+	assert.Equal(t, PassiveMaintenanceResult{Pairs: 3, Fired: 3, MethodVersion: f.version}, result)
+	again, rows := alarms()
+	assert.Equal(t, got, again)
+	for _, a := range rows {
+		assert.Equal(t, [3]int64{t0, t0 + 600, t0 + 600 + 72*3600}, [3]int64{a.CreatedAt, a.LastSeenAt, a.ExpiresAt})
+	}
+	assert.Zero(t, takeSent())
+	var confirms int64
+	require.NoError(t, model.DB.Model(&model.FpRun{}).Where("kind = ?", model.FpRunKindConfirm).Count(&confirms).Error)
+	assert.Equal(t, int64(1), confirms)
+
+	// A day later: an alarm a crashed run left without an action joins the
+	// pending confirm (its detector is silent now) and diagnoses its
+	// channel; a new firing is within the cooldown of that confirm.
+	t1 := t0 + 25*3600
+	setFingerprintOptions(t, map[string]string{"passive_channel_diagnosis": "true"})
+	f.log.now.Store(t1 - 120)
+	insertFinishedRun(t, f, finishedRun{kind: model.FpRunKindE2E, result: judge.ResultPass, p: 0.5, layers: 2, batches: []string{f.kbf[0], f.fc[0]}})
+	left := &model.FpPassiveAlarm{ModelKey: "model-a", ChannelId: 3, Detector: PassiveDetectorTokenOffset, MethodVersion: f.version,
+		Statistic: `{"n":30}`, ExpiresAt: t1 + 3600, CreatedAt: t0 + 7200, LastSeenAt: t0 + 7200}
+	require.NoError(t, model.CreateFpPassiveAlarm(left))
+	passiveTestTokenRow(t, t1-t1%3600, "model-a", 7)
+	result = run(t, t1)
+	assert.Equal(t, PassiveMaintenanceResult{Pairs: 4, Fired: 1, NewEpisodes: 2, Confirms: 1, ChannelRuns: 1, MethodVersion: f.version}, result)
+	got, rows = alarms()
+	require.Len(t, got, 5)
+	assert.Equal(t, []alarmRow{
+		{"model-a", PassiveDetectorTokenOffset, "", model.FpPassiveActionConfirmJoined, 3, confirmID},
+		{"model-a", PassiveDetectorTokenMismatch, "", model.FpPassiveActionCooldown, 7, 0},
+	}, got[3:])
+	assert.Equal(t, [2]int64{t0 + 7200, t0 + 7200}, [2]int64{rows[3].CreatedAt, rows[3].LastSeenAt}, "a recovered alarm keeps its times")
+	confirm, err = model.GetFpRun(confirmID)
+	require.NoError(t, err)
+	progress := decodeAuditProgress(confirm)
+	assert.Equal(t, []ConfirmJoin{{Trigger: model.FpTriggerPassive, Ref: fmt.Sprintf("fp_passive_alarms:%d", rows[3].Id), At: t1}}, progress.Joined)
+	var channelRuns []model.FpRun
+	require.NoError(t, model.DB.Where("kind = ?", model.FpRunKindChannel).Find(&channelRuns).Error)
+	require.Len(t, channelRuns, 1, "channel 7, a candidate too, gets no diagnosis without a confirm")
+	assert.Equal(t, [3]any{3, model.FpTriggerPassive, model.FpRunStatusPending},
+		[3]any{channelRuns[0].ChannelId, channelRuns[0].TriggerKind, channelRuns[0].Status})
+	assert.Equal(t, 2, takeSent(), "the token_mismatch notice is due again after a day")
+
+	// Two days later the cooldown is over and the daily cap is 0.
+	t2 := t0 + 50*3600
+	setFingerprintOptions(t, map[string]string{"passive_channel_diagnosis": "false", "passive_confirms_per_day": "0"})
+	passiveTestTokenRow(t, t2-t2%3600, "model-a", 8)
+	result = run(t, t2)
+	assert.Equal(t, [2]int{1, 0}, [2]int{result.NewEpisodes, result.Confirms})
+	got, _ = alarms()
+	assert.Equal(t, alarmRow{"model-a", PassiveDetectorTokenMismatch, "", model.FpPassiveActionCapped, 8, 0}, got[len(got)-1])
+
+	// A target the audits skip gets no confirm; the alarm names the reason.
+	t3 := t0 + 75*3600
+	setFingerprintOptions(t, map[string]string{"passive_confirms_per_day": "4"})
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.FpAuditAccount{}).Error)
+	passiveTestTokenRow(t, t3-t3%3600, "model-a", 9)
+	result = run(t, t3)
+	assert.Equal(t, [2]int{1, 0}, [2]int{result.NewEpisodes, result.Confirms})
+	got, rows = alarms()
+	assert.Equal(t, alarmRow{"model-a", PassiveDetectorTokenMismatch, "", model.FpPassiveActionTargetSkipped, 9, 0}, got[len(got)-1])
+	var statistic map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(rows[len(rows)-1].Statistic, &statistic))
+	assert.Equal(t, AuditGateAccountMissing, statistic["skip"])
+	require.NoError(t, model.DB.Model(&model.FpRun{}).Where("kind = ?", model.FpRunKindConfirm).Count(&confirms).Error)
+	assert.Equal(t, int64(1), confirms)
 }

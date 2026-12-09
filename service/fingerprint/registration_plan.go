@@ -127,7 +127,7 @@ func PlanRegistration(ref *model.FpReference, discs []*model.FpReference, opts R
 // planRegistration is PlanRegistration with the method and the settings
 // given; a run recomputes its plan with it to check the confirmed hash.
 func planRegistration(ref *model.FpReference, discs []*model.FpReference, opts RegistrationOptions, settings RegistrationSettings, version *model.FpMethodVersion, def MethodDefinition) (RegistrationPlan, error) {
-	opts, err := resolveRegistrationOptions(opts, def)
+	opts, err := resolveRegistrationOptions(opts, def, ref)
 	if err != nil {
 		return RegistrationPlan{}, err
 	}
@@ -171,9 +171,10 @@ func planRegistration(ref *model.FpReference, discs []*model.FpReference, opts R
 	return plan, err
 }
 
-// resolveRegistrationOptions fills in the defaults of opts and checks them
-// against the method.
-func resolveRegistrationOptions(opts RegistrationOptions, def MethodDefinition) (RegistrationOptions, error) {
+// resolveRegistrationOptions fills in the defaults of opts for reference
+// ref and checks them against the method. No layers means every layer,
+// framing only when ref is an OpenAI reference.
+func resolveRegistrationOptions(opts RegistrationOptions, def MethodDefinition, ref *model.FpReference) (RegistrationOptions, error) {
 	if err := def.checkBatchSizes(); err != nil {
 		return RegistrationOptions{}, err
 	}
@@ -190,7 +191,8 @@ func resolveRegistrationOptions(opts RegistrationOptions, def MethodDefinition) 
 		}
 	}
 	for _, layer := range registrationLayers {
-		if len(opts.Layers) == 0 || slices.Contains(opts.Layers, layer) {
+		byDefault := len(opts.Layers) == 0 && (layer != LayerFraming || ref != nil && ref.Vendor == VendorOpenAI)
+		if byDefault || slices.Contains(opts.Layers, layer) {
 			out.Layers = append(out.Layers, layer)
 		}
 	}
@@ -255,6 +257,11 @@ func checkRegistrationReferences(ref *model.FpReference, discs []*model.FpRefere
 		}
 		seen[d.Id] = true
 		if err := checkRegistrationSource(d); err != nil {
+			return err
+		}
+	}
+	if slices.Contains(opts.Layers, LayerFraming) {
+		if _, err := checkFramingSource(ref); err != nil {
 			return err
 		}
 	}
@@ -340,6 +347,9 @@ func (e *registrationEstimator) estimate() []PlanStep {
 	}
 	if e.layer(LayerL0) {
 		steps = append(steps, e.l0())
+	}
+	if e.layer(LayerFraming) {
+		steps = append(steps, framingPlanStep(e.target, e.profile))
 	}
 	if e.layer(LayerKBF) || e.layer(LayerFC) {
 		cal := e.def.Suite.Calibration

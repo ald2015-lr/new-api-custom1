@@ -18,6 +18,7 @@ services:
     volumes:
       - ./data:/data
       - ./logs:/app/logs
+      # - ./fingerprint-keys:/run/fingerprint-keys:ro   # 模型真伪审计密钥（见 environment 里的说明）
     environment:
       - SQL_DSN=${SQL_DSN}
       - REDIS_CONN_STRING=redis://redis
@@ -45,11 +46,25 @@ services:
       # 改动它会让之前发出的任务结果下载链接失效；已设 SESSION_SECRET 的
       # 部署可以留空或设成与它相同的值。
       - CRYPTO_SECRET=${CRYPTO_SECRET:-}
-      # 模型真伪审计的数据密钥（可选，在 .env 里设置）：加密参考源 Key 和未揭示的题库。
+      # 模型真伪审计的数据密钥（可选，在 .env 里设置）：加密参考源 Key、未揭示的题库、
+      # 透明日志的标签密钥和审计账号令牌的副本。
       # 生成：openssl rand -hex 32。留空时由上面的 CRYPTO_SECRET 派生（CRYPTO_SECRET 也空时
       # 既不能保存参考源 Key，也不能发起基准登记）。保存第一个参考源之前定下来，之后不要再改：
       # 改动、或原来靠 CRYPTO_SECRET 派生后来再设置它，都会让已保存的 Key 和题库无法解密。
+      # 另存一份到安全的地方，和数据库备份分开：两者合在一起就能解开所有加密内容。
       - FINGERPRINT_DATA_KEY=${FINGERPRINT_DATA_KEY:-}
+      # 模型真伪审计的透明日志签名密钥与外部锚定密钥（可选，只在用审计和透明日志时需要，
+      # 见 DEPLOY.md 第二十四节）。在本目录生成一次：
+      # docker compose run --rm --no-deps --entrypoint /new-api -v "$PWD/fingerprint-keys:/out" new-api fingerprint keygen --origin <API 域名>/fingerprint-log --out /out
+      # 生成到 ./fingerprint-keys 后，取消上面 volumes 里那一行的注释，在 .env 里填容器里的路径
+      # /run/fingerprint-keys/log-signing.key 和 /run/fingerprint-keys/anchor-signing.pem
+      # （keygen 打印的是 /out 下的路径）。密钥文件不要放在 ./data（SQLite 数据库所在目录），
+      # 不要提交进 Git，不要和数据库备份放在一起；多个主节点要用同一套密钥。
+      # 这里只透传 _FILE 变量，密钥本身不要写进 .env；PREVIOUS 那一行只在轮换日志签名密钥时填。
+      # 实验环境专用的 FINGERPRINT_E2E_LAB_ORIGIN 故意不在这里，生产不要设置。
+      - FINGERPRINT_LOG_SIGNING_KEY_FILE=${FINGERPRINT_LOG_SIGNING_KEY_FILE:-}
+      - FINGERPRINT_LOG_PREVIOUS_SIGNING_KEY_FILE=${FINGERPRINT_LOG_PREVIOUS_SIGNING_KEY_FILE:-}
+      - FINGERPRINT_ANCHOR_KEY_FILE=${FINGERPRINT_ANCHOR_KEY_FILE:-}
       # 前面有 CDN / 反向代理时必须填它的回源网段，否则所有用户会被算成同一个 IP
       # 共用一个限流桶。默认只信任回环和内网段（10/8、172.16/12、192.168/16）。
       # - TRUSTED_PROXIES=<CDN 或反代的回源网段，逗号分隔>
