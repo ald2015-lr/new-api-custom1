@@ -105,6 +105,8 @@ func observeResponsesWS(t *testing.T, observed bool) *responsesWSObservations {
 
 func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	t.Helper()
+	// Rate-limit and credential refusals render their message through i18n.
+	require.NoError(t, i18n.Init())
 	previousDB := model.DB
 	previousLogDB := model.LOG_DB
 	previousType := common.MainDatabaseType()
