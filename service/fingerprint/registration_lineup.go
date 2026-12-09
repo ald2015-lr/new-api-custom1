@@ -469,15 +469,8 @@ func (r *registrationRun) prepareLineup() error {
 	if r.target, err = r.newSource(ref, sourceTarget); err != nil {
 		return err
 	}
-	startedAt := r.run.StartedAt
-	if startedAt == 0 {
-		startedAt = r.now()
-	}
-	r.run.Status = model.FpRunStatusRunning
 	common.SysLog(common.LogText("fingerprint LINEUP pool run %d model %s: started", r.run.Id, r.run.ModelKey))
-	return model.UpdateFpRun(r.run.Id, map[string]any{
-		"status": model.FpRunStatusRunning, "started_at": startedAt, "finished_at": int64(0), "error": "",
-	})
+	return r.markRunning()
 }
 
 // stepLineupPlan plans the sessions: an id, a topic (LineupTopics in an

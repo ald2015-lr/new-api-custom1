@@ -623,13 +623,34 @@ type budgetLineTotal struct {
 	Requests int64   `json:"requests"`
 }
 
+// PoolCharge is what a run costs its budget pool: its spend in both units
+// and its request rows, of which EstimatedRequests were charged at an
+// estimate.
+type PoolCharge struct {
+	Amount
+	Requests          int64 `json:"requests"`
+	EstimatedRequests int64 `json:"estimated_requests"`
+}
+
+// registrationCharge is all that a run of the registration pool
+// (registration, LINEUP pool, framing) has cost so far: its spend on both
+// sides and every request row it sent (counts).
+func registrationCharge(run *model.FpRun, counts model.FpRunRequestCharges) PoolCharge {
+	return PoolCharge{Amount: Amount{run.TokensUsed + run.RefTokensUsed, run.CostEstimate + run.RefCostUsd},
+		Requests: counts.Audited + counts.Reference, EstimatedRequests: counts.AuditedEstimated + counts.ReferenceEstimated}
+}
+
 // SettleRun books a finished run into the ledger (dr §16.5), inside the
 // finalize transaction that holds the run row: it releases the run's
 // reservations, adds its actual spend, requests and estimated requests to
 // the pool rows of its budget day (e2e, then reference; registration and
 // LINEUP-pool runs into registration) and to its line's totals, and sets
 // settled_at. A settled run is left alone, so a retried finalize or the
-// maintenance task can call it again.
+// maintenance task can call it again. A run of the registration pool is
+// settled only once it ended, and for what it cost beyond the settled
+// charge its progress records: a resume of a settled registration or
+// LINEUP-pool run reopens its settlement (registrationRun.markRunning), so
+// the spend after the resume is booked when the run ends again.
 func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 	run, err := lockFpRunBudget(tx, runID)
 	if err != nil {
@@ -662,12 +683,26 @@ func SettleRun(tx *gorm.DB, runID int64, now int64) (bool, error) {
 		parts = append(parts, part{model.FpBudgetPoolReference, Amount{run.RefReservedTokens, run.RefReservedUsd},
 			Amount{run.RefTokensUsed, run.RefCostUsd}, counts.Reference, counts.ReferenceEstimated})
 	default:
+		if !finished(run) {
+			// A resumed run that a settlement read as ended before the
+			// resume committed.
+			return false, nil
+		}
 		if line == "" {
 			line = run.Kind
 		}
+		var progress struct {
+			Settled PoolCharge `json:"settled"`
+		}
+		if run.Progress != "" {
+			if err := common.UnmarshalJsonStr(run.Progress, &progress); err != nil {
+				return false, fmt.Errorf("fingerprint: decode the progress of run %d: %w", run.Id, err)
+			}
+		}
+		charge, booked := registrationCharge(run, counts), progress.Settled
 		parts = append(parts, part{model.FpBudgetPoolRegistration, Amount{run.ReservedTokens, run.ReservedUsd},
-			Amount{run.TokensUsed + run.RefTokensUsed, run.CostEstimate + run.RefCostUsd}, counts.Audited + counts.Reference,
-			counts.AuditedEstimated + counts.ReferenceEstimated})
+			Amount{charge.Tokens - booked.Tokens, charge.USD - booked.USD}, charge.Requests - booked.Requests,
+			charge.EstimatedRequests - booked.EstimatedRequests})
 	}
 	for _, p := range parts {
 		if p.reserved.IsZero() && p.actual.IsZero() && p.requests == 0 {

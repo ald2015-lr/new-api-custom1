@@ -2481,11 +2481,12 @@ func ClaimPendingFpRun(tx *gorm.DB, id, now int64) (bool, error) {
 // fpRunBudgetColumns are the columns LockFpRunBudget reads.
 var fpRunBudgetColumns = []string{"id", "kind", "status", "result", "model_key", "trigger_kind", "created_at", "started_at", "budget_day", "budget_line",
 	"tokens_used", "cost_estimate", "ref_tokens_used", "ref_cost_usd", "reserved_tokens", "reserved_usd",
-	"ref_reserved_tokens", "ref_reserved_usd", "settled_at"}
+	"ref_reserved_tokens", "ref_reserved_usd", "settled_at", "progress"}
 
-// LockFpRunBudget returns the kind, status, result, times and budget
-// columns of a run, locked until tx ends, or gorm.ErrRecordNotFound: the run
-// row lock the budget guard and settlement take before the pool rows.
+// LockFpRunBudget returns the kind, status, result, times, budget columns
+// and progress of a run, locked until tx ends, or gorm.ErrRecordNotFound:
+// the run row lock the budget guard and settlement take before the pool
+// rows.
 func LockFpRunBudget(tx *gorm.DB, id int64) (*FpRun, error) {
 	var run FpRun
 	if err := lockForUpdate(tx).Select(fpRunBudgetColumns).First(&run, "id = ?", id).Error; err != nil {

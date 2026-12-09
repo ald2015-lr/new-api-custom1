@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -188,6 +189,10 @@ type RegistrationProgress struct {
 	// Lineup holds the resolved options of a LINEUP pool generation (run
 	// kind lineup_pool); Options then carries its budget only.
 	Lineup *LineupPoolOptions `json:"lineup,omitempty"`
+	// Settled is what the settlements of the run booked into the
+	// registration pool before its last resume (SettleRun books only the
+	// rest).
+	Settled *PoolCharge `json:"settled,omitempty"`
 	// ErrorMessage is the run's error as a console message (key and
 	// params), which the console translates; fp_runs.error keeps its
 	// English text. It is set on a run that succeeded with its baseline
@@ -588,14 +593,45 @@ func (r *registrationRun) prepare() error {
 	if err := r.ensureBaseline(); err != nil {
 		return err
 	}
-	startedAt := r.run.StartedAt
-	if startedAt == 0 {
-		startedAt = r.now()
+	return r.markRunning()
+}
+
+// markRunning marks the run running for this attempt, keeping the start of
+// its first one. In one transaction under the run's row lock it reopens the
+// settlement of a run that ended and was settled before (dr §16.5): its
+// progress records the charge booked so far (Settled) and settled_at goes
+// back to 0, so the settlement after this attempt books the spend beyond
+// it. A settlement waiting for the lock then finds the run running and
+// books nothing.
+func (r *registrationRun) markRunning() error {
+	fields := map[string]any{
+		"status": model.FpRunStatusRunning, "started_at": cmp.Or(r.run.StartedAt, r.now()), "finished_at": int64(0), "error": "",
+	}
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		locked, err := model.LockFpRunBudget(tx, r.run.Id)
+		if err != nil {
+			return err
+		}
+		if locked.SettledAt > 0 {
+			counts, err := model.CountFpRunRequestCharges(tx, r.run.Id)
+			if err != nil {
+				return err
+			}
+			settled := registrationCharge(locked, counts)
+			r.progress.Settled = &settled
+			text, err := common.Marshal(r.progress)
+			if err != nil {
+				return err
+			}
+			fields["progress"], fields["settled_at"] = string(text), int64(0)
+		}
+		return model.UpdateFpRunTx(tx, r.run.Id, fields)
+	})
+	if err != nil {
+		return err
 	}
 	r.run.Status = model.FpRunStatusRunning
-	return model.UpdateFpRun(r.run.Id, map[string]any{
-		"status": model.FpRunStatusRunning, "started_at": startedAt, "finished_at": int64(0), "error": "",
-	})
+	return nil
 }
 
 // confirmPlan recomputes the plan from the stored options and settings and

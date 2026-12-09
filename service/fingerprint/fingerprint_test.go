@@ -4425,6 +4425,35 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.InDelta(t, bill.usd, failed.CostEstimate, 1e-12, "a failed run records exactly what it spent")
 	bill.mu.Unlock()
 
+	// The maintenance task settles each ended attempt into the registration
+	// pool of the run's start day; a resume reopens the settlement, so the
+	// ledger always ends up with everything the run spent (dr §16.5).
+	settle := func() budgetLineTotal {
+		t.Helper()
+		ids, err := model.ListUnsettledFinishedFpRuns(0)
+		require.NoError(t, err)
+		require.Contains(t, ids, run.Id)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			settled, err := SettleRun(tx, run.Id, CurrentDeps().Now().Unix())
+			assert.True(t, settled)
+			return err
+		}))
+		row, err := model.GetFpRun(run.Id)
+		require.NoError(t, err)
+		days, err := model.ListFpBudgetDays(row.BudgetDay, row.BudgetDay)
+		require.NoError(t, err)
+		totals := map[string]budgetLineTotal{}
+		for _, d := range days {
+			if d.Pool == model.FpBudgetPoolRegistration {
+				require.NoError(t, common.UnmarshalJsonStr(d.LineTotals, &totals))
+			}
+		}
+		return totals[model.FpRunKindBaseline]
+	}
+	booked := settle()
+	assert.Equal(t, failed.TokensUsed+failed.RefTokensUsed, booked.Tokens)
+	assert.InDelta(t, failed.CostEstimate+failed.RefCostUsd, booked.USD, 1e-12)
+
 	// It stops again during the first KBF stability step, after the whole FC
 	// layer: its 38 requests so far, one FC generation request, the answers
 	// to the 8 FC questions and the 2 requests of the first KBF generation
@@ -4434,10 +4463,15 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	err = RunRegistration(context.Background(), run.Id, nil)
 	require.ErrorAs(t, err, &message)
 	assert.Equal(t, "Reference {{id}} rejected the request with HTTP {{status}}: {{message}}", message.Key)
+	first := booked
 	failed, err = model.GetFpRun(run.Id)
 	require.NoError(t, err)
 	assert.Equal(t, model.FpRunStatusFailed, failed.Status)
 	assert.Contains(t, failed.Error, "HTTP 401")
+	booked = settle()
+	assert.Greater(t, booked.USD, first.USD, "the spend after the resume is booked")
+	assert.Equal(t, failed.TokensUsed+failed.RefTokensUsed, booked.Tokens)
+	assert.InDelta(t, failed.CostEstimate+failed.RefCostUsd, booked.USD, 1e-12)
 	baseline, err := model.GetFpBaseline(failed.BaselineId)
 	require.NoError(t, err)
 	assert.Equal(t, model.FpBaselineStatusFailed, baseline.Status, "a baseline that is not finished never counts")
@@ -4459,6 +4493,13 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	bill.mu.Lock()
 	assert.InDelta(t, bill.usd, done.CostEstimate, 1e-12, "a finished run records exactly what it spent")
 	bill.mu.Unlock()
+	require.NoError(t, common.UnmarshalJsonStr(done.Progress, &progress))
+	require.NotNil(t, progress.Settled)
+	assert.Equal(t, [2]any{booked.Tokens, booked.Requests}, [2]any{progress.Settled.Tokens, progress.Settled.Requests}, "the charge booked before the last resume")
+	booked = settle()
+	assert.Equal(t, [2]int64{done.TokensUsed + done.RefTokensUsed, 2 * 11}, [2]int64{booked.Tokens, booked.Requests},
+		"the whole run, its 22 framing request rows once")
+	assert.InDelta(t, done.CostEstimate+done.RefCostUsd, booked.USD, 1e-12)
 	assert.Empty(t, done.Error)
 	require.NotEmpty(t, reports)
 	last := reports[len(reports)-1]
@@ -13160,6 +13201,12 @@ func TestBudgetLedger(t *testing.T) {
 	require.NoError(t, model.UpdateFpRun(drift.Id, map[string]any{"ref_tokens_used": 180}))
 	registration := newRun(model.FpRunKindBaseline, day0+7200)
 	require.NoError(t, model.UpdateFpRun(registration.Id, map[string]any{"tokens_used": 70, "ref_tokens_used": 5, "cost_estimate": 1.5}))
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		settled, err := SettleRun(tx, registration.Id, day0+86000)
+		assert.False(t, settled, "a registration is settled once it ended")
+		return err
+	}))
+	require.NoError(t, model.UpdateFpRun(registration.Id, map[string]any{"status": model.FpRunStatusFailed}))
 	for _, run := range []*model.FpRun{drift, registration} {
 		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
 			settled, err := SettleRun(tx, run.Id, day0+86000)
