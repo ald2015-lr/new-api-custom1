@@ -993,5 +993,12 @@
   "fingerprint baseline_stale notice of baseline %d could not be sent: %v": "指纹基准 %d 的过期提醒发送失败：%v",
   "fingerprint model state of %s could not be refreshed after drift run %d: %v": "指纹模型 %s 的状态在漂移运行 %d 之后未能刷新：%v",
   "fingerprint drift runs of baseline %d could not be read: %v": "指纹基准 %d 的漂移运行无法读取：%v",
-  "fingerprint drift_failed notice of baseline %d could not be sent: %v": "指纹基准 %d 的漂移检查失败提醒发送失败：%v"
+  "fingerprint drift_failed notice of baseline %d could not be sent: %v": "指纹基准 %d 的漂移检查失败提醒发送失败：%v",
+  "fingerprint LINEUP pool run %d panicked: %T\n%s": "指纹 LINEUP 会话池运行 %d 发生 panic：%T\n%s",
+  "fingerprint LINEUP pool run %d model %s: started": "指纹 LINEUP 会话池运行 %d 模型 %s：已开始",
+  "fingerprint LINEUP pool run %d: %d sessions in %d draft batches, %d sessions dropped": "指纹 LINEUP 会话池运行 %d：%d 个会话装入 %d 个草稿批次，剔除 %d 个会话",
+  "fingerprint LINEUP pool run %d model %s: succeeded with %d draft batches awaiting review (%.4f USD)": "指纹 LINEUP 会话池运行 %d 模型 %s：已成功，%d 个草稿批次等待人工抽检（%.4f 美元）",
+  "fingerprint LINEUP batch %s approved by user %d": "指纹 LINEUP 批次 %s 已由用户 %d 抽检批准",
+  "fingerprint LINEUP batch %s discarded by user %d after dropping %d sessions; rebuilt as %q": "指纹 LINEUP 批次 %s 已由用户 %d 剔除 %d 个会话后丢弃；重建为 %q",
+  "fingerprint baseline %d derived from baseline %d (%s): %d FC questions in %d draft batches, honest false-positive rate %.4f": "指纹基准 %d 由基准 %d 派生（%s）：%d 道 FC 题目装入 %d 个草稿批次，诚实误报率 %.4f"
 }
