@@ -497,12 +497,9 @@ func judgeAudit(in finalizeInput) auditOutcome {
 	// KBF (dr §7.2): an item without an answer is an invalid observation.
 	if rows := layerRows(planned, LayerKBF); len(rows) > 0 && in.data.KBF != nil {
 		kbf := &AuditKBF{BatchID: in.batchIDs[LayerKBF]}
-		for _, row := range rows {
-			res, ok := resultByID[row.ResultId]
-			obs := judge.KBFObs{ItemID: row.ProbeId, Round: row.Round, RequestID: row.Seq, Valid: ok && res.Valid,
-				Match: ok && res.Valid && res.Match == model.FpMatchYes}
-			out.kbfObs = append(out.kbfObs, obs)
-			if row.Round == judge.KBFSecondRound && obs.Valid {
+		out.kbfObs = kbfObservations(rows, resultByID)
+		for _, obs := range out.kbfObs {
+			if obs.Round == judge.KBFSecondRound && obs.Valid {
 				kbf.Round2Valid++
 				if !obs.Match {
 					kbf.Round2Disagree++
@@ -515,22 +512,8 @@ func judgeAudit(in finalizeInput) auditOutcome {
 	}
 	// FC (dr §7.3): the valid answers' categories per question.
 	if rows := layerRows(planned, LayerFC); len(rows) > 0 && in.data.FC != nil {
-		fc := &AuditFC{BatchID: in.batchIDs[LayerFC], Answered: map[string]int{}}
-		out.fcObs = judge.FCCounts{}
-		for q := range in.fcQuestions {
-			out.fcObs[q] = map[string]int{}
-		}
-		for _, row := range rows {
-			res, ok := resultByID[row.ResultId]
-			if !ok || !res.Valid {
-				continue
-			}
-			if out.fcObs[row.ProbeId] == nil {
-				out.fcObs[row.ProbeId] = map[string]int{}
-			}
-			out.fcObs[row.ProbeId][res.Category]++
-			fc.Answered[row.ProbeId]++
-		}
+		fc := &AuditFC{BatchID: in.batchIDs[LayerFC]}
+		out.fcObs, fc.Answered = fcObservations(rows, resultByID, in.fcQuestions)
 		fc.Result = judge.JudgeFC(fcReference(in.data.FC, in.fcQuestions), out.fcObs, in.fcQuestions, th, in.seed)
 		r.FC = fc
 		layers = append(layers, fc.Result.Layer())
@@ -568,6 +551,40 @@ func judgeAudit(in finalizeInput) auditOutcome {
 	}
 	out.flags = purityFlags(in, r, l0Flag, l0Detail, resultByID, planned)
 	return out
+}
+
+// kbfObservations are the KBF observations of a run's planned KBF rows in
+// planned order; an item without a valid answer is an invalid observation.
+func kbfObservations(rows []model.FpRunRequest, resultByID map[int64]model.FpProbeResult) []judge.KBFObs {
+	obs := make([]judge.KBFObs, 0, len(rows))
+	for _, row := range rows {
+		res, ok := resultByID[row.ResultId]
+		obs = append(obs, judge.KBFObs{ItemID: row.ProbeId, Round: row.Round, RequestID: row.Seq, Valid: ok && res.Valid,
+			Match: ok && res.Valid && res.Match == model.FpMatchYes})
+	}
+	return obs
+}
+
+// fcObservations counts the categories of the valid answers of a run's
+// planned FC rows per question, every question of questions included, and
+// the valid answers per question.
+func fcObservations(rows []model.FpRunRequest, resultByID map[int64]model.FpProbeResult, questions map[string]probe.FCQuestion) (judge.FCCounts, map[string]int) {
+	counts, answered := judge.FCCounts{}, map[string]int{}
+	for q := range questions {
+		counts[q] = map[string]int{}
+	}
+	for _, row := range rows {
+		res, ok := resultByID[row.ResultId]
+		if !ok || !res.Valid {
+			continue
+		}
+		if counts[row.ProbeId] == nil {
+			counts[row.ProbeId] = map[string]int{}
+		}
+		counts[row.ProbeId][res.Category]++
+		answered[row.ProbeId]++
+	}
+	return counts, answered
 }
 
 // plannedRows are the run's planned rows (not children) that count: a

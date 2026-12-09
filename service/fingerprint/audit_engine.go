@@ -1252,51 +1252,40 @@ func (a *auditStart) open(layer string, batch *model.FpProbeBatch) error {
 // batches: how many are left and the days their remaining uses last at the
 // model's audit frequency.
 func (a *auditStart) bankLowNotice(layer string, candidates []model.FpProbeBatch) startNotice {
-	bank := a.def.Suite.Bank
-	eligible, remaining := 0, 0
-	for _, b := range candidates {
-		if BatchEligible(b, bank.MaxUses, bank.MaxDays, a.now) {
-			eligible++
-			uses := bank.MaxUses
-			if b.MaxUses > 0 {
-				uses = b.MaxUses
-			}
-			remaining += max(uses-b.Uses, 0)
-		}
-	}
 	perDay := a.s.AuditsPerModelPerDay
 	if a.target != nil && a.target.AuditsPerDay > 0 {
 		perDay = a.target.AuditsPerDay
 	}
+	eligible, days := bankLevel(candidates, a.def.Suite.Bank, perDay, a.now)
 	return startNotice{NoticeBankLow, "bank:" + layer + ":" + a.run.ModelKey, map[string]any{
-		"Model": a.run.ModelKey, "Layer": layer, "Eligible": eligible, "Days": remaining / max(perDay, 1)}}
+		"Model": a.run.ModelKey, "Layer": layer, "Eligible": eligible, "Days": days}}
 }
 
 // confirmExclusion is the batches a confirm must not reuse (dr §6.3):
-// during an open review every batch of the model's decided runs since the
-// review began, otherwise the batches of the model's latest decided run.
-// judge.Review's batch set replaces the review part once the post-audit
-// pipeline exists.
+// during an open review the review's batch set (judge.Review), otherwise
+// the batches of the model's latest decided run.
 func (a *auditStart) confirmExclusion() (map[string]bool, error) {
-	runs, err := model.ListFpRunsForStateTx(a.tx, a.run.ModelKey, model.FpPathE2E, a.status.ReviewSince)
+	exclude := map[string]bool{}
+	review, _, err := confirmReview(a.tx, a.status, a.now)
 	if err != nil {
 		return nil, err
 	}
-	if a.status.ReviewSince == 0 && len(runs) > 0 {
-		runs = runs[len(runs)-1:]
-	}
-	exclude := map[string]bool{}
-	for _, r := range runs {
-		if r.BatchIds == "" {
-			continue
-		}
-		var ids []string
-		if err := common.UnmarshalJsonStr(string(r.BatchIds), &ids); err != nil {
-			return nil, fmt.Errorf("fingerprint: decode the batches of run %d: %w", r.Id, err)
-		}
-		for _, id := range ids {
+	if review.Open {
+		for _, id := range review.BatchIDs {
 			exclude[id] = true
 		}
+		return exclude, nil
+	}
+	runs, err := model.ListFpRunsForStateTx(a.tx, a.run.ModelKey, model.FpPathE2E, 0)
+	if err != nil || len(runs) == 0 {
+		return exclude, err
+	}
+	ids, err := runBatchIDs(&runs[len(runs)-1])
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		exclude[id] = true
 	}
 	return exclude, nil
 }
@@ -1462,6 +1451,10 @@ func (a *auditStart) write(rows []model.FpRunRequest, seed uint64, planHash stri
 	progress := map[string]any{"planned": len(rows)}
 	if a.run.TriggerKind == model.FpTriggerEval {
 		progress["eval"] = a.opts
+	}
+	// The triggers that joined the pending confirm stay with the run.
+	if joined := decodeAuditProgress(a.run).Joined; len(joined) > 0 {
+		progress["joined"] = joined
 	}
 	progressText, err := common.Marshal(progress)
 	if err != nil {

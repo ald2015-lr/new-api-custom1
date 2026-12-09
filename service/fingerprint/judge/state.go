@@ -119,68 +119,25 @@ func IsBaselineFresh(verifiedAt, now int64, th Thresholds) bool {
 //  6. otherwise insufficient, too_few_passes (spec §4.2: too few audits or
 //     too many failed ones).
 func NextModelState(in StateInput, th Thresholds) (state string, reason string) {
-	runs := make([]RunSummary, 0, len(in.Runs))
-	for _, run := range in.Runs {
-		if run.At <= in.Now {
-			runs = append(runs, run)
-		}
-	}
-	slices.SortStableFunc(runs, func(a, b RunSummary) int { return cmp.Compare(a.At, b.At) })
-
-	clearPasses := max(th.InconsistentClearPasses, 1)
-	episode := in.Current == StateInconsistent
-	// confirmedAt is when the open episode was confirmed; an episode carried
-	// in by Current was confirmed before Runs.
-	confirmedAt := int64(math.MinInt64)
-	streak := 0
-	reviewOpen, reviewShown := false, false
-	var reviewBatches []string
-	for _, run := range runs {
-		if episode {
-			if run.Result == ResultPass {
-				streak++
-			} else {
-				streak = 0
-			}
-			if streak >= clearPasses && !in.IncidentOpen && in.IncidentResolvedAt >= confirmedAt {
-				episode, streak = false, 0
-			}
-			continue
-		}
-		conclusive := run.Result == ResultPass || run.Result == ResultReject
-		overlaps := slices.ContainsFunc(run.BatchIDs, func(id string) bool {
-			return id != "" && slices.Contains(reviewBatches, id)
-		})
-		if reviewOpen && run.Confirm && conclusive && !overlaps {
-			episode, confirmedAt = run.Result == ResultReject, run.At
-			reviewOpen, reviewShown, reviewBatches = false, false, nil
-			continue
-		}
-		if run.Result == ResultReject {
-			reviewOpen = true
-			reviewShown = reviewShown || !run.BHDismissed
-			reviewBatches = append(reviewBatches, run.BatchIDs...)
-		}
-	}
-
+	r := replay(in, th)
 	switch {
-	case episode && in.Current != StateInconsistent:
+	case r.episode && in.Current != StateInconsistent:
 		return StateInconsistent, "confirmed_reject"
-	case episode && streak >= clearPasses:
+	case r.episode && r.streak >= r.clearPasses:
 		return StateInconsistent, "incident_open"
-	case episode:
+	case r.episode:
 		return StateInconsistent, "awaiting_clear_passes"
 	case !in.BaselineFresh:
 		return StateInsufficient, "baseline_stale"
-	case reviewOpen && reviewShown:
+	case r.reviewOpen && r.reviewShown:
 		return StatePendingReview, "review_pending"
-	case reviewOpen:
+	case r.reviewOpen:
 		return StateInsufficient, "review_unconfirmed"
 	}
 	passes := 0
 	since := in.Now - consistentWindowDays*secondsPerDay
-	for _, run := range runs {
-		if run.Result == ResultPass && run.At > since {
+	for _, i := range r.order {
+		if run := in.Runs[i]; run.Result == ResultPass && run.At > since {
 			passes++
 		}
 	}
@@ -188,4 +145,125 @@ func NextModelState(in StateInput, th Thresholds) (state string, reason string) 
 		return StateConsistent, "passes_in_window"
 	}
 	return StateInsufficient, "too_few_passes"
+}
+
+// ReviewInfo is the open review after replaying in.Runs exactly as
+// NextModelState does, and the episode the replay ends in.
+//
+// Open is set while a REJECT waits for its confirmation; Shown when one of
+// its REJECTs was not dismissed by the daily BH pass; Since is the At of its
+// oldest REJECT (0 when no review is open); BatchIDs is the union of its
+// REJECTs' batches, the batches its confirmation must not reuse. Runs are
+// the positions in in.Runs of its REJECTs, oldest first.
+//
+// EpisodeOpen is set while an "inconsistent" episode lasts. ConfirmedAt is
+// the At of the confirmation that opened it within Runs (0 for an episode
+// carried in by Current or when none is open), and Confirmed the positions
+// in in.Runs of the REJECTs of the review that confirmation closed followed
+// by the confirmation itself (nil for an episode carried in by Current).
+type ReviewInfo struct {
+	Open        bool     `json:"open"`
+	Shown       bool     `json:"shown"`
+	Since       int64    `json:"since"`
+	BatchIDs    []string `json:"batch_ids"`
+	Runs        []int    `json:"runs"`
+	EpisodeOpen bool     `json:"episode_open"`
+	ConfirmedAt int64    `json:"confirmed_at"`
+	Confirmed   []int    `json:"confirmed"`
+}
+
+// Review replays in.Runs as NextModelState does and returns the open review
+// and episode (spec §4.2).
+func Review(in StateInput, th Thresholds) ReviewInfo {
+	r := replay(in, th)
+	info := ReviewInfo{BatchIDs: []string{}, Runs: []int{}}
+	if r.reviewOpen {
+		info.Open, info.Shown = true, r.reviewShown
+		info.Since = in.Runs[r.reviewRuns[0]].At
+		info.Runs = r.reviewRuns
+		for _, i := range r.reviewRuns {
+			for _, id := range in.Runs[i].BatchIDs {
+				if id != "" && !slices.Contains(info.BatchIDs, id) {
+					info.BatchIDs = append(info.BatchIDs, id)
+				}
+			}
+		}
+	}
+	if r.episode {
+		info.EpisodeOpen = true
+		if r.confirmedAt != math.MinInt64 {
+			info.ConfirmedAt, info.Confirmed = r.confirmedAt, r.confirmedRuns
+		}
+	}
+	return info
+}
+
+// replayState is where the replay of a model's runs ends.
+type replayState struct {
+	// order are the positions in in.Runs of the runs at or before Now, in
+	// time order (equal times keep their input order).
+	order       []int
+	clearPasses int
+	episode     bool
+	// confirmedAt is when the open episode was confirmed; an episode carried
+	// in by Current was confirmed before Runs (math.MinInt64).
+	confirmedAt int64
+	// confirmedRuns are the REJECTs of the review the episode's
+	// confirmation closed, then the confirmation.
+	confirmedRuns []int
+	streak        int
+	reviewOpen    bool
+	reviewShown   bool
+	reviewBatches []string
+	// reviewRuns are the open review's REJECTs.
+	reviewRuns []int
+}
+
+// replay replays the runs in time order (see NextModelState).
+func replay(in StateInput, th Thresholds) replayState {
+	r := replayState{order: make([]int, 0, len(in.Runs)), clearPasses: max(th.InconsistentClearPasses, 1),
+		episode: in.Current == StateInconsistent, confirmedAt: math.MinInt64}
+	for i, run := range in.Runs {
+		if run.At <= in.Now {
+			r.order = append(r.order, i)
+		}
+	}
+	slices.SortStableFunc(r.order, func(a, b int) int { return cmp.Compare(in.Runs[a].At, in.Runs[b].At) })
+
+	for _, i := range r.order {
+		run := in.Runs[i]
+		if r.episode {
+			if run.Result == ResultPass {
+				r.streak++
+			} else {
+				r.streak = 0
+			}
+			if r.streak >= r.clearPasses && !in.IncidentOpen && in.IncidentResolvedAt >= r.confirmedAt {
+				r.episode, r.streak = false, 0
+				r.confirmedAt, r.confirmedRuns = math.MinInt64, nil
+			}
+			continue
+		}
+		conclusive := run.Result == ResultPass || run.Result == ResultReject
+		overlaps := slices.ContainsFunc(run.BatchIDs, func(id string) bool {
+			return id != "" && slices.Contains(r.reviewBatches, id)
+		})
+		if r.reviewOpen && run.Confirm && conclusive && !overlaps {
+			r.episode, r.confirmedAt = run.Result == ResultReject, run.At
+			if r.episode {
+				r.confirmedRuns = append(slices.Clone(r.reviewRuns), i)
+			} else {
+				r.confirmedAt = math.MinInt64
+			}
+			r.reviewOpen, r.reviewShown, r.reviewBatches, r.reviewRuns = false, false, nil, nil
+			continue
+		}
+		if run.Result == ResultReject {
+			r.reviewOpen = true
+			r.reviewShown = r.reviewShown || !run.BHDismissed
+			r.reviewBatches = append(r.reviewBatches, run.BatchIDs...)
+			r.reviewRuns = append(r.reviewRuns, i)
+		}
+	}
+	return r
 }

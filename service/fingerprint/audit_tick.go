@@ -187,6 +187,9 @@ type auditProgress struct {
 	FinalizeFailures int `json:"finalize_failures,omitempty"`
 	// Eval are an evaluation run's start options.
 	Eval *AuditRunOptions `json:"eval,omitempty"`
+	// Joined are the triggers that joined a pending or running confirm run
+	// (dr §10).
+	Joined []ConfirmJoin `json:"joined,omitempty"`
 }
 
 // decodeAuditProgress reads a run's progress JSON; an unreadable one is
@@ -902,6 +905,9 @@ func (rc *auditRunCtx) adoptStored(stored auditProgress) {
 	p.FinalizeFailures = max(p.FinalizeFailures, stored.FinalizeFailures)
 	if p.Eval == nil {
 		p.Eval = stored.Eval
+	}
+	if len(stored.Joined) > len(p.Joined) {
+		p.Joined = stored.Joined
 	}
 }
 

@@ -1180,8 +1180,14 @@ func GetActiveFpMethodVersion() (*FpMethodVersion, error) {
 
 // GetFpMethodVersion returns the version with the given name, or (nil, nil).
 func GetFpMethodVersion(version string) (*FpMethodVersion, error) {
+	return GetFpMethodVersionTx(DB, version)
+}
+
+// GetFpMethodVersionTx is GetFpMethodVersion read with tx (DB or a
+// transaction).
+func GetFpMethodVersionTx(tx *gorm.DB, version string) (*FpMethodVersion, error) {
 	var versions []FpMethodVersion
-	if err := DB.Where("version = ?", version).Limit(1).Find(&versions).Error; err != nil {
+	if err := tx.Where("version = ?", version).Limit(1).Find(&versions).Error; err != nil {
 		return nil, err
 	}
 	if len(versions) == 0 {
@@ -1756,7 +1762,20 @@ func GetFpAuditTargetTx(tx *gorm.DB, id int64) (*FpAuditTarget, error) {
 
 // GetFpAuditTargetByModel returns the target of modelKey, or (nil, nil).
 func GetFpAuditTargetByModel(modelKey string) (*FpAuditTarget, error) {
-	return findFpAuditTarget("model_key = ?", modelKey)
+	return GetFpAuditTargetByModelTx(DB, modelKey)
+}
+
+// GetFpAuditTargetByModelTx is GetFpAuditTargetByModel read with tx (DB or
+// a transaction).
+func GetFpAuditTargetByModelTx(tx *gorm.DB, modelKey string) (*FpAuditTarget, error) {
+	var targets []FpAuditTarget
+	if err := tx.Where("model_key = ?", modelKey).Limit(1).Find(&targets).Error; err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	return &targets[0], nil
 }
 
 // GetFpAuditTargetByPublicName returns the target sent under name, or
@@ -2204,6 +2223,136 @@ func ListUnloggedFinishedFpRuns(limit int) ([]FpRun, error) {
 	return runs, err
 }
 
+// fpBHRuns restricts a run query to the runs of the daily
+// Benjamini–Hochberg pass: decided non-lab e2e and confirm runs with a
+// p-value (valid_layers > 0) that hard evidence did not decide.
+func fpBHRuns(query *gorm.DB) *gorm.DB {
+	return fpDecidedRuns(query).Where("kind IN ? AND valid_layers > 0 AND bh_state <> ?",
+		[]string{FpRunKindE2E, FpRunKindConfirm}, FpBHStateHard)
+}
+
+// ListFpBHRunsTx returns the runs of the daily Benjamini–Hochberg pass that
+// finished in [from, to), ordered by finished_at and id, read with tx. Only
+// id, model_key, method_version, p_audit, bh_state and finished_at are
+// loaded.
+func ListFpBHRunsTx(tx *gorm.DB, from, to int64) ([]FpRun, error) {
+	runs := []FpRun{}
+	err := fpBHRuns(tx.Model(&FpRun{})).Select("id", "model_key", "method_version", "p_audit", "bh_state", "finished_at").
+		Where("finished_at >= ? AND finished_at < ?", from, to).Order("finished_at, id").Find(&runs).Error
+	return runs, err
+}
+
+// ListFpBHPendingFinishTimes returns the finish times, oldest first, of at
+// most limit runs of the daily Benjamini–Hochberg pass that finished before
+// before and still have a provisional or empty bh_state: the days whose
+// final pass is due.
+func ListFpBHPendingFinishTimes(before int64, limit int) ([]int64, error) {
+	var times []int64
+	err := fpBHRuns(DB.Model(&FpRun{})).
+		Where("finished_at < ? AND bh_state IN ?", before,
+			[]string{"", FpBHStateProvisionalDiscovery, FpBHStateProvisionalDismissed}).
+		Order("finished_at").Limit(limit).Pluck("finished_at", &times).Error
+	return times, err
+}
+
+// SetFpRunBHStateTx writes the final Benjamini–Hochberg state of a run
+// with tx; a run decided by hard evidence keeps "hard". It reports whether
+// the row changed.
+func SetFpRunBHStateTx(tx *gorm.DB, id int64, state string) (bool, error) {
+	result := tx.Model(&FpRun{}).Where("id = ? AND bh_state <> ? AND bh_state <> ?", id, FpBHStateHard, state).
+		Update("bh_state", state)
+	return result.RowsAffected == 1, result.Error
+}
+
+// MarkFpRunMonitoredTx records the monitor step of a run with tx: its
+// e-value and monitored_at, once; and bhState, unless the run already has
+// a final or hard state (or bhState is ""). It reports false, without an
+// error, when the run was already monitored.
+func MarkFpRunMonitoredTx(tx *gorm.DB, id, now int64, eValue float64, bhState string) (bool, error) {
+	if math.IsNaN(eValue) || math.IsInf(eValue, 0) {
+		return false, errors.New("fp_runs.e_value must be a finite number")
+	}
+	result := tx.Model(&FpRun{}).Where("id = ? AND monitored_at = 0", id).
+		Updates(map[string]any{"monitored_at": now, "e_value": eValue})
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, result.Error
+	}
+	if bhState != "" {
+		if err := tx.Model(&FpRun{}).Where("id = ? AND bh_state NOT IN ?", id,
+			[]string{FpBHStateHard, FpBHStateDiscovery, FpBHStateDismissed}).Update("bh_state", bhState).Error; err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// ListUnmonitoredFpRuns returns at most limit succeeded non-lab e2e and
+// confirm runs with a result whose monitor step has not run, oldest first:
+// the post-audit replay of the maintenance task. LayerResults is not
+// loaded.
+func ListUnmonitoredFpRuns(limit int) ([]FpRun, error) {
+	runs := []FpRun{}
+	query := DB.Where("kind IN ? AND status = ? AND result <> ? AND network_policy <> ? AND monitored_at = 0",
+		[]string{FpRunKindE2E, FpRunKindConfirm}, FpRunStatusSucceeded, "", FpNetworkPolicyLab).Omit("layer_results").Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	err := query.Find(&runs).Error
+	return runs, err
+}
+
+// ListUnsettledFinishedFpRuns returns the ids of at most limit finished
+// runs that are not settled yet, oldest first.
+func ListUnsettledFinishedFpRuns(limit int) ([]int64, error) {
+	var ids []int64
+	query := DB.Model(&FpRun{}).Where("status IN ? AND settled_at = 0", fpRunFinishedStatuses).Order("id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	err := query.Pluck("id", &ids).Error
+	return ids, err
+}
+
+// HasDueFpRuns reports whether a run of kinds is running or pending with
+// scheduled_at at or before dueBy.
+func HasDueFpRuns(kinds []string, dueBy int64) (bool, error) {
+	var ids []int64
+	err := DB.Model(&FpRun{}).Where("kind IN ?", kinds).
+		Where("status = ? OR (status = ? AND scheduled_at <= ?)", FpRunStatusRunning, FpRunStatusPending, dueBy).
+		Limit(1).Pluck("id", &ids).Error
+	return len(ids) > 0, err
+}
+
+// fpAuditResultKinds are the run kinds whose probe results the retention
+// deletes; registration rows (baseline, lineup_pool, framing) are kept.
+var fpAuditResultKinds = []string{FpRunKindE2E, FpRunKindConfirm, FpRunKindChannel, FpRunKindDrift}
+
+// DeleteFpAuditProbeResultsFinishedBefore deletes up to limit probe results
+// of audit runs (e2e, confirm, channel, drift) that finished before cut, and
+// returns how many it deleted. Rows of registration runs, and of a run that
+// still waits for its log entry, are kept. The ids are selected first and
+// deleted by id list, two statements, because MySQL refuses LIMIT inside an
+// IN subquery.
+func DeleteFpAuditProbeResultsFinishedBefore(cut int64, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	finishedRuns := DB.Model(&FpRun{}).Select("id").
+		Where("kind IN ? AND status IN ? AND finished_at > 0 AND finished_at < ?", fpAuditResultKinds, fpRunFinishedStatuses, cut).
+		Where("NOT (kind IN ? AND network_policy <> ? AND probes_sent > 0 AND log_index = ?)",
+			fpLoggedRunKinds, FpNetworkPolicyLab, FpLogIndexNone)
+	var ids []int64
+	if err := DB.Model(&FpProbeResult{}).Where("run_id IN (?)", finishedRuns).
+		Order("id").Limit(limit).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := DB.Where("id IN ?", ids).Delete(&FpProbeResult{})
+	return result.RowsAffected, result.Error
+}
+
 // ListFpEvalRuns returns the lab e2e runs of an evaluation of the model
 // under methodVersion, ordered by id.
 func ListFpEvalRuns(modelKey, methodVersion string) ([]FpRun, error) {
@@ -2488,6 +2637,27 @@ func GetLatestFpIncidentTx(tx *gorm.DB, modelKey string, lock bool) (*FpIncident
 	return &incidents[0], nil
 }
 
+// LockFpIncident returns the incident locked until tx ends, or
+// gorm.ErrRecordNotFound.
+func LockFpIncident(tx *gorm.DB, id int64) (*FpIncident, error) {
+	var incident FpIncident
+	if err := lockForUpdate(tx).First(&incident, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &incident, nil
+}
+
+// UpdateFpIncidentTx writes the given columns of an incident with tx.
+func UpdateFpIncidentTx(tx *gorm.DB, id int64, fields map[string]any) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	if err := checkFpUpdateFields("fp_incidents", fields); err != nil {
+		return err
+	}
+	return tx.Model(&FpIncident{}).Where("id = ?", id).Updates(fields).Error
+}
+
 // GetFpIncident returns gorm.ErrRecordNotFound when id does not exist.
 func GetFpIncident(id int64) (*FpIncident, error) {
 	var incident FpIncident
@@ -2598,6 +2768,13 @@ func ListFpBudgetDays(from, to int64) ([]FpBudgetDay, error) {
 	days := []FpBudgetDay{}
 	err := DB.Where("day_start >= ? AND day_start <= ?", from, to).Order("day_start, pool").Find(&days).Error
 	return days, err
+}
+
+// DeleteFpBudgetDaysBefore deletes the ledger rows of the days that started
+// before cut and returns how many it deleted.
+func DeleteFpBudgetDaysBefore(cut int64) (int64, error) {
+	result := DB.Where("day_start < ?", cut).Delete(&FpBudgetDay{})
+	return result.RowsAffected, result.Error
 }
 
 // ---------------------------------------------------------------------------
@@ -3000,11 +3177,17 @@ func ListFpPassiveAlarms(filter FpPassiveAlarmFilter, start, num int) ([]FpPassi
 // raise, one per flag name with the oldest creation time, sorted by name.
 // They carry no channel id.
 func ListActiveFpPassiveFlags(modelKey string, now int64) ([]FpPassiveFlag, error) {
+	return ListActiveFpPassiveFlagsTx(DB, modelKey, now)
+}
+
+// ListActiveFpPassiveFlagsTx is ListActiveFpPassiveFlags read with tx (DB
+// or a transaction).
+func ListActiveFpPassiveFlagsTx(tx *gorm.DB, modelKey string, now int64) ([]FpPassiveFlag, error) {
 	var rows []struct {
 		Flag  string
 		Since int64
 	}
-	if err := DB.Model(&FpPassiveAlarm{}).
+	if err := tx.Model(&FpPassiveAlarm{}).
 		Select("flag, MIN(created_at) AS since").
 		Where("model_key = ? AND flag <> ? AND expires_at > ?", modelKey, "", now).
 		Group("flag").Order("flag").Scan(&rows).Error; err != nil {
