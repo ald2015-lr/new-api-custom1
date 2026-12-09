@@ -154,6 +154,10 @@ export interface ChannelOtherSettings {
   // account is out of Anlas; the built-in message when unset.
   novelai_no_anlas_message?: string
   novelai_queue_limit?: number
+  // MiniMax: the voice ID each voice name of an OpenAI-format speech request
+  // is sent as, over the built-in table ("default" for a request without a
+  // voice); the built-in table alone when unset.
+  minimax_voice_mapping?: Record<string, string>
   // Hide an upstream's out-of-balance error behind the channel's message
   // and status (any channel type); off when unset.
   upstream_quota_error_mask_enabled?: boolean

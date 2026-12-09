@@ -121,6 +121,29 @@ func TestChannelValidateSettingsBoundsTheNovelAINoAnlasMessage(t *testing.T) {
 	}
 }
 
+// Saving a MiniMax channel checks its voice mapping (the rules themselves
+// are covered in relaykit/dto), naming the field, and rejects one that is
+// not an object of strings.
+func TestChannelValidateSettingsChecksTheMiniMaxVoiceMapping(t *testing.T) {
+	for settings, wantErr := range map[string]string{
+		`{"minimax_voice_mapping":{"alloy":"female-shaonv","Narrator":"audiobook_male_1"}}`: "",
+		`{"minimax_voice_mapping":{"Alloy":"female-shaonv","alloy":"female-yujie"}}`:        "minimax_voice_mapping has both",
+		`{"minimax_voice_mapping":{"alloy":42}}`:                                            "minimax_voice_mapping",
+		`{"minimax_voice_mapping":["alloy"]}`:                                               "minimax_voice_mapping",
+	} {
+		t.Run(settings, func(t *testing.T) {
+			channel := &Channel{Type: constant.ChannelTypeMiniMax, OtherSettings: settings}
+			err := channel.ValidateSettings()
+			if wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), wantErr)
+		})
+	}
+}
+
 // Saving any channel rejects an upstream balance error message over 500
 // characters once trimmed and a status outside 400 to 599, naming the field;
 // the switch alone, a blank message and the default status are accepted.

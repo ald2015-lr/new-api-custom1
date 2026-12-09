@@ -843,6 +843,57 @@ func TestChannelOtherSettingsNovelAINoAnlasMessage(t *testing.T) {
 	assert.JSONEq(t, `{"novelai_no_anlas_message":"额度用完"}`, string(encoded))
 }
 
+// Saving a MiniMax channel's voice mapping rejects more than 64 entries, a
+// voice name blank or over 64 characters once trimmed, a voice ID blank or
+// over 256 characters once trimmed (Chinese counts per character), and two
+// names that are the same once trimmed and lower-cased. The mapping is kept
+// as typed, and none is not stored.
+func TestChannelOtherSettingsMiniMaxVoiceMapping(t *testing.T) {
+	entries := func(n int) map[string]string {
+		mapping := make(map[string]string, n)
+		for i := range n {
+			mapping[fmt.Sprintf("voice-%d", i)] = "female-shaonv"
+		}
+		return mapping
+	}
+	for _, tc := range []struct {
+		name    string
+		mapping map[string]string
+		wantErr string
+	}{
+		{name: "unset"},
+		{name: "empty", mapping: map[string]string{}},
+		{name: "names and IDs with spaces", mapping: map[string]string{"alloy": "female-shaonv", " Narrator ": " audiobook_male_1 ", "default": "Chinese (Mandarin)_News_Anchor"}},
+		{name: "64 entries", mapping: entries(MiniMaxVoiceMappingMaxEntries)},
+		{name: "65 entries", mapping: entries(MiniMaxVoiceMappingMaxEntries + 1), wantErr: "minimax_voice_mapping must have at most 64 entries"},
+		{name: "blank name", mapping: map[string]string{"alloy": "female-shaonv", "  ": "male-qn-qingse"}, wantErr: "minimax_voice_mapping must not have a blank voice name"},
+		{name: "name of 64 characters", mapping: map[string]string{" " + strings.Repeat("音", 64) + " ": "female-shaonv"}},
+		{name: "name of 65 characters", mapping: map[string]string{strings.Repeat("音", 65): "female-shaonv"}, wantErr: "minimax_voice_mapping voice name \"" + strings.Repeat("音", 65) + "\" must be at most 64 characters"},
+		{name: "blank voice ID", mapping: map[string]string{"alloy": " \t"}, wantErr: `minimax_voice_mapping["alloy"] must not be blank`},
+		{name: "voice ID of 256 characters", mapping: map[string]string{"alloy": " " + strings.Repeat("音", 256) + " "}},
+		{name: "voice ID of 257 characters", mapping: map[string]string{" alloy ": strings.Repeat("音", 257)}, wantErr: `minimax_voice_mapping["alloy"] must be at most 256 characters`},
+		{name: "same name in another case", mapping: map[string]string{"Alloy": "female-shaonv", " alloy ": "female-yujie"}, wantErr: `minimax_voice_mapping has both "alloy" and "Alloy", which are the same voice name`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := ChannelOtherSettings{MiniMaxVoiceMapping: tc.mapping}
+			if tc.wantErr == "" {
+				assert.NoError(t, settings.ValidateMiniMaxVoiceMapping())
+			} else {
+				assert.EqualError(t, settings.ValidateMiniMaxVoiceMapping(), tc.wantErr)
+			}
+		})
+	}
+	var unset *ChannelOtherSettings
+	assert.NoError(t, unset.ValidateMiniMaxVoiceMapping())
+
+	encoded, err := json.Marshal(ChannelOtherSettings{MiniMaxVoiceMapping: map[string]string{"Narrator": "audiobook_male_1"}})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"minimax_voice_mapping":{"Narrator":"audiobook_male_1"}}`, string(encoded))
+	encoded, err = json.Marshal(ChannelOtherSettings{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{}`, string(encoded))
+}
+
 // A channel that hides upstream balance errors answers with its own message
 // and status: blank or unset are the defaults, a stored value outside the
 // allowed range still acts within it, and saving rejects a message over 500

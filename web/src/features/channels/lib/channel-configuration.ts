@@ -21,6 +21,7 @@ import type { FieldErrors, FieldPath } from 'react-hook-form'
 import type { TaskPluginOption } from '../api'
 import {
   CHANNEL_TYPE_GEMINI,
+  CHANNEL_TYPE_MINIMAX,
   CHANNEL_TYPE_NOVELAI,
   CHANNEL_TYPE_OLLAMA,
   CHANNEL_TYPE_TASK_PLUGIN,
@@ -81,6 +82,7 @@ const CONFIGURATION_BLOCKS = {
       'novelai_free_fallback',
       'novelai_no_anlas_message',
       'novelai_queue_limit',
+      'minimax_voice_mapping',
       'gemini_free_key_enabled',
       'gemini_free_key_reveal_tier_errors',
       'gemini_free_key_token_counter',
@@ -219,6 +221,8 @@ export function getChannelConfigurationState(
           values.novelai_no_anlas_message?.trim() ||
           (values.novelai_queue_limit ?? NOVELAI_QUEUE_LIMIT_DEFAULT) !==
             NOVELAI_QUEUE_LIMIT_DEFAULT)) ||
+      (values.type === CHANNEL_TYPE_MINIMAX &&
+        hasConfiguredJson(values.minimax_voice_mapping)) ||
       (values.type === CHANNEL_TYPE_GEMINI &&
         (values.gemini_free_key_enabled ||
           values.gemini_thinking_suffix_enabled)) ||

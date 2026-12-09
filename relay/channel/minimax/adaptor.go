@@ -52,7 +52,9 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 		Model: request.Model,
 		Text:  request.Input,
 		VoiceSetting: VoiceSetting{
-			VoiceID: request.Voice,
+			// OpenAI voice names such as alloy are not MiniMax voices; a
+			// voice_id in metadata, merged below, still wins.
+			VoiceID: miniMaxVoiceID(request.Voice, info.ChannelOtherSettings.MiniMaxVoiceMapping),
 			Speed:   lo.FromPtrOr(request.Speed, 0.0),
 		},
 		AudioSetting: audioSetting,

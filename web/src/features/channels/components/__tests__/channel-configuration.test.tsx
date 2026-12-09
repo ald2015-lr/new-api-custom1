@@ -52,6 +52,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import type { TaskPluginOption } from '../../api'
 import {
+  CHANNEL_TYPE_MINIMAX,
   CHANNEL_TYPE_NOVELAI,
   CHANNEL_TYPE_OLLAMA,
   CHANNEL_TYPE_SGLANG,
@@ -67,6 +68,7 @@ import {
   GEMINI_FREE_KEY_MODEL_NAME_MAX,
   GEMINI_FREE_KEY_TOKEN_COUNTER_DEFAULT,
   GEMINI_FREE_KEY_TOKEN_COUNTERS,
+  MINIMAX_BUILTIN_VOICE_MAPPING,
 } from '../../constants'
 import { validateGeminiFreeKeyModelLimitRows } from '../../lib/gemini-free-key'
 import {
@@ -2535,6 +2537,288 @@ test.each(['-1', '101', '2.5'])(
     expect(put).not.toHaveBeenCalled()
   }
 )
+
+const MINIMAX_VOICE_MAPPING = 'OpenAI voice mapping'
+
+async function openMiniMaxVoiceMapping(settings: string) {
+  editingChannel = { ...editingChannel, type: CHANNEL_TYPE_MINIMAX, settings }
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const requestTab = screen.getByRole('tab', { name: /Request & Response/ })
+  return { user, requestTab }
+}
+
+// Types the mapping's JSON text in the editor's JSON mode.
+async function typeMiniMaxVoiceMappingJSON(
+  user: ReturnType<typeof userEvent.setup>,
+  text: string
+) {
+  const mapping = screen.getByRole('group', { name: MINIMAX_VOICE_MAPPING })
+  await user.click(within(mapping).getByRole('button', { name: 'JSON Mode' }))
+  fireEvent.input(within(mapping).getByRole('textbox', { name: 'JSON' }), {
+    target: { value: text },
+  })
+}
+
+test('a MiniMax channel without a voice mapping shows it empty and unmarked, and filling in the built-in mapping marks Request & Response and saves it with the other settings intact', async () => {
+  const { user, requestTab } = await openMiniMaxVoiceMapping(
+    '{"future_option":{"level":2}}'
+  )
+  expect(requestTab).not.toHaveAccessibleName(/Configured/)
+  await user.click(requestTab)
+  const mapping = screen.getByRole('group', { name: MINIMAX_VOICE_MAPPING })
+  expect(
+    within(mapping).getByText('No entries: the built-in table applies.')
+  ).toBeVisible()
+  expect(
+    within(mapping).getByText(/"default" is used when a request has no voice/)
+  ).toBeVisible()
+  await user.click(
+    within(mapping).getByRole('button', { name: 'Fill in built-in mapping' })
+  )
+  expect(within(mapping).getByDisplayValue('nova')).toBeVisible()
+  expect(
+    within(mapping).getByDisplayValue('Chinese (Mandarin)_Crisp_Girl')
+  ).toBeVisible()
+  expect(requestTab).toHaveAccessibleName(/Configured/)
+  const settings = await saveAndReadSettings(user)
+  expect(settings.minimax_voice_mapping).toEqual(MINIMAX_BUILTIN_VOICE_MAPPING)
+  expect(settings).toMatchObject({ future_option: { level: 2 } })
+})
+
+test('a MiniMax channel saved with a voice mapping shows its entries marked, and saves typed names and voice IDs trimmed with their letter case', async () => {
+  const { user, requestTab } = await openMiniMaxVoiceMapping(
+    '{"minimax_voice_mapping":{"Narrator":"audiobook_male_1"}}'
+  )
+  expect(requestTab).toHaveAccessibleName(/Configured/)
+  await user.click(requestTab)
+  const mapping = screen.getByRole('group', { name: MINIMAX_VOICE_MAPPING })
+  expect(within(mapping).getByDisplayValue('Narrator')).toBeVisible()
+  expect(within(mapping).getByDisplayValue('audiobook_male_1')).toBeVisible()
+  await typeMiniMaxVoiceMappingJSON(
+    user,
+    '{" Narrator ":" audiobook_male_1 ","Alloy":"English_Graceful_Lady"}'
+  )
+  const settings = await saveAndReadSettings(user)
+  expect(settings.minimax_voice_mapping).toEqual({
+    Narrator: 'audiobook_male_1',
+    Alloy: 'English_Graceful_Lady',
+  })
+})
+
+test.each([
+  ['emptied', ''],
+  ['an empty object', '{}'],
+])(
+  'a MiniMax channel whose voice mapping is %s saves without one and is unmarked',
+  async (_case, text) => {
+    const { user, requestTab } = await openMiniMaxVoiceMapping(
+      '{"minimax_voice_mapping":{"alloy":"female-shaonv"},"future_option":{"level":2}}'
+    )
+    await user.click(requestTab)
+    await typeMiniMaxVoiceMappingJSON(user, text)
+    expect(requestTab).not.toHaveAccessibleName(/Configured/)
+    const settings = await saveAndReadSettings(user)
+    expect(settings).not.toHaveProperty('minimax_voice_mapping')
+    expect(settings).toMatchObject({ future_option: { level: 2 } })
+  }
+)
+
+const manyVoices = (count: number) =>
+  JSON.stringify(
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`voice-${i}`, 'female-shaonv'])
+    )
+  )
+
+// The server applies the same rules, counting code points once trimmed.
+test.each([
+  ['64 entries', manyVoices(64)],
+  ['a name of 64 characters', `{"${'😀'.repeat(64)}":"female-shaonv"}`],
+  ['a voice ID of 256 characters', `{"alloy":"${'音'.repeat(256)}"}`],
+])('a MiniMax channel saves a voice mapping with %s', async (_case, text) => {
+  const { user, requestTab } = await openMiniMaxVoiceMapping('{}')
+  await user.click(requestTab)
+  await typeMiniMaxVoiceMappingJSON(user, text)
+  const settings = await saveAndReadSettings(user)
+  expect(settings.minimax_voice_mapping).toEqual(JSON.parse(text))
+})
+
+test.each([
+  [
+    'is not JSON',
+    '{"alloy":',
+    'OpenAI voice mapping must be a JSON object of voice names and MiniMax voice IDs',
+  ],
+  [
+    'has a voice ID that is not a string',
+    '{"alloy":1}',
+    'OpenAI voice mapping must be a JSON object of voice names and MiniMax voice IDs',
+  ],
+  [
+    'has 65 entries',
+    manyVoices(65),
+    'OpenAI voice mapping can have at most 64 entries',
+  ],
+  [
+    'has a blank name',
+    '{" ":"female-shaonv"}',
+    'Each voice name must be 1 to 64 characters',
+  ],
+  [
+    'has a name of 65 characters',
+    `{"${'😀'.repeat(65)}":"female-shaonv"}`,
+    'Each voice name must be 1 to 64 characters',
+  ],
+  [
+    'has a blank voice ID',
+    '{"alloy":"  "}',
+    'Each MiniMax voice ID must be 1 to 256 characters',
+  ],
+  [
+    'has a voice ID of 257 characters',
+    `{"alloy":"${'音'.repeat(257)}"}`,
+    'Each MiniMax voice ID must be 1 to 256 characters',
+  ],
+  [
+    'has one name twice in another letter case',
+    '{"Alloy":"female-shaonv","alloy ":"female-yujie"}',
+    'Each voice name can be listed only once, whatever its letter case',
+  ],
+])(
+  'a MiniMax channel whose voice mapping %s is not saved and shows why',
+  async (_case, text, message) => {
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const { user, requestTab } = await openMiniMaxVoiceMapping('{}')
+    await user.click(requestTab)
+    await typeMiniMaxVoiceMappingJSON(user, text)
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    expect(await screen.findByText(message)).toBeVisible()
+    expect(requestTab).toHaveAccessibleName(/Error/)
+    expect(put).not.toHaveBeenCalled()
+  }
+)
+
+test.each([
+  [
+    'a JSON syntax error in the JSON mode',
+    '{"alloy":"x",}',
+    'JSON',
+    'OpenAI voice mapping must be a JSON object of voice names and MiniMax voice IDs',
+  ],
+  [
+    'one name twice in the JSON mode',
+    '{"alloy":"x","Alloy":"y"}',
+    'JSON',
+    'Each voice name can be listed only once, whatever its letter case',
+  ],
+  [
+    'one name twice in the table',
+    '{"alloy":"x","Alloy":"y"}',
+    'Visual',
+    'Each voice name can be listed only once, whatever its letter case',
+  ],
+])(
+  'saving from another tab with %s in the voice mapping reveals the mapping and focuses its editor',
+  async (_case, text, mode, message) => {
+    const { user, requestTab } = await openMiniMaxVoiceMapping('{}')
+    await user.click(requestTab)
+    await typeMiniMaxVoiceMappingJSON(user, text)
+    const mapping = screen.getByRole('group', { name: MINIMAX_VOICE_MAPPING })
+    if (mode === 'Visual') {
+      await user.click(
+        within(mapping).getByRole('button', { name: 'Visual Mode' })
+      )
+    }
+    await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() =>
+      expect(requestTab).toHaveAttribute('aria-selected', 'true')
+    )
+    // The JSON text in the JSON mode, the first voice name in the table.
+    const editor =
+      mode === 'JSON'
+        ? within(mapping).getByRole('textbox', { name: 'JSON' })
+        : within(mapping).getAllByRole('textbox')[0]
+    await waitFor(() => expect(editor).toHaveFocus())
+    expect(editor).toHaveAttribute('aria-invalid', 'true')
+    expect(editor).toHaveAccessibleDescription(expect.stringContaining(message))
+  }
+)
+
+test('saving from another tab with an invalid status code mapping reveals the mapping and focuses its first code', async () => {
+  editingChannel = { ...editingChannel, status_code_mapping: '{"4xx":"500"}' }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  const code = screen.getByLabelText('Status Code Mapping')
+  await waitFor(() => expect(code).toHaveFocus())
+  expect(
+    screen.getByRole('tab', { name: /Request & Response/ })
+  ).toHaveAttribute('aria-selected', 'true')
+  expect(code).toHaveValue('4xx')
+  expect(code).toHaveAttribute('aria-invalid', 'true')
+  expect(code).toHaveAccessibleDescription(
+    expect.stringContaining(
+      'Status code mapping must use valid HTTP status codes'
+    )
+  )
+  expect(put).not.toHaveBeenCalled()
+})
+
+test('an OpenAI channel saved with a MiniMax voice mapping shows no voice mapping and saves its other settings without it', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: 1,
+    settings:
+      '{"minimax_voice_mapping":{"alloy":"female-shaonv"},"future_option":{"level":2}}',
+  }
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  expect(
+    screen.queryByRole('group', { name: MINIMAX_VOICE_MAPPING })
+  ).not.toBeInTheDocument()
+  const settings = await saveAndReadSettings(user)
+  expect(settings).not.toHaveProperty('minimax_voice_mapping')
+  expect(settings).toMatchObject({ future_option: { level: 2 } })
+})
+
+test('the MiniMax voice mapping is locked without sensitive channel write permission', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 10,
+        username: 'operator',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: { channel: { read: true, write: true } },
+        },
+      },
+    },
+  })
+  const { user, requestTab } = await openMiniMaxVoiceMapping(
+    '{"minimax_voice_mapping":{"alloy":"female-shaonv"}}'
+  )
+  await user.click(requestTab)
+  const mapping = screen.getByRole('group', { name: MINIMAX_VOICE_MAPPING })
+  expect(within(mapping).getByDisplayValue('alloy')).toBeDisabled()
+  expect(
+    within(mapping).getByRole('button', { name: 'Fill in built-in mapping' })
+  ).toBeDisabled()
+  expect(
+    within(mapping).getByRole('button', { name: 'Add Row' })
+  ).toBeDisabled()
+})
 
 test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request & Response and saves the toggled value', async () => {
   editingChannel = {
