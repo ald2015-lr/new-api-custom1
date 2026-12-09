@@ -448,7 +448,8 @@ type RequestCharge struct {
 	InputTokens, OutputTokens int64
 	// Estimated: the usage was missing or zeroed (or 0/0 next to a
 	// non-empty answer, as references report it), so the counts are the
-	// worst case.
+	// worst case; on the audited side also a reported count past the worst
+	// case, booked at the worst case (ChargeOf).
 	Estimated bool
 	// USD is the charge at the price.
 	USD float64
@@ -456,13 +457,37 @@ type RequestCharge struct {
 	PriceBasis string
 }
 
-// ChargeOf is what req cost: the reported usage when there is any; else,
-// whenever the upstream may have generated (a 2xx or 5xx answer, or a
-// request that got no answer after it was written or was cancelled), the
+// ChargeOf is what req cost on the audited side: usageCharge, with each
+// reported count bounded by the worst case of req (worstCaseTokens; the
+// output by max_tokens when the request sets one). The audited channel
+// writes the usage it reports, so a count past the worst case is booked at
+// the worst case and the charge marked estimated: a channel cannot drain
+// the e2e pool by inflating it.
+func ChargeOf(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestCharge {
+	charge := usageCharge(req, resp, err, p)
+	if charge.Estimated {
+		return charge
+	}
+	input, output := worstCaseTokens(req)
+	if req.MaxTokens <= 0 {
+		output = charge.OutputTokens
+	}
+	if charge.InputTokens <= input && charge.OutputTokens <= output {
+		return charge
+	}
+	charge.InputTokens, charge.OutputTokens = min(charge.InputTokens, input), min(charge.OutputTokens, output)
+	charge.Estimated = true
+	charge.USD = (float64(charge.InputTokens)*p.InPerM + float64(charge.OutputTokens)*p.OutPerM) / 1e6
+	return charge
+}
+
+// usageCharge is what req cost at p: the reported usage when there is any;
+// else, whenever the upstream may have generated (a 2xx or 5xx answer, or
+// a request that got no answer after it was written or was cancelled), the
 // worst case registration also charges: one input token per two bytes plus
 // overheads and the whole output limit. A rejection or a request that
 // never left costs nothing.
-func ChargeOf(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestCharge {
+func usageCharge(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestCharge {
 	charge := RequestCharge{PriceBasis: p.Basis}
 	u := resp.Usage
 	reported := u.Input != nil || u.Output != nil
@@ -486,14 +511,15 @@ func ChargeOf(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestC
 }
 
 // ReferenceChargeOf is what a call to the reference cost (a LINEUP
-// reference call, the L0 replay, a drift check's request): ChargeOf at the
-// list price, raised to the cost the router reported (usage.cost plus, for
-// a request billed to the account's own provider key, the upstream cost)
-// when that is higher, as registration charges it (answerCost). The
-// audited side stays at ChargeOf: a cost field in a relayed response is
-// under the audited channel's control.
+// reference call, the L0 replay, a drift check's request): usageCharge at
+// the list price, its counts not bounded (the reference bills the
+// operator for what it reports), raised to the cost the router reported
+// (usage.cost plus, for a request billed to the account's own provider
+// key, the upstream cost) when that is higher, as registration charges it
+// (answerCost). The audited side stays at ChargeOf: a cost field in a
+// relayed response is under the audited channel's control.
 func ReferenceChargeOf(req ProbeRequest, resp ProbeResponse, err error, p Price) RequestCharge {
-	charge := ChargeOf(req, resp, err, p)
+	charge := usageCharge(req, resp, err, p)
 	charge.USD = max(charge.USD, reportedCost(resp))
 	return charge
 }

@@ -722,7 +722,7 @@ func (s *framingSession) call(row model.FpRunRequest, req ProbeRequest) (resp Pr
 	reqCtx, cancel := context.WithTimeout(s.ctx, s.timeout)
 	resp, sendErr = s.exec.Do(reqCtx, req)
 	cancel()
-	charge := ChargeOf(req, resp, sendErr, s.price)
+	charge := usageCharge(req, resp, sendErr, s.price)
 	class := ClassifyE2EFailure(resp, sendErr)
 	now := s.now()
 	fields := map[string]any{"status": model.FpRunRequestStatusFailed, "http_status": resp.Status, "failure_class": string(class),

@@ -1614,7 +1614,7 @@ async function fp(method, path, body) {
 ### 预算
 
 - 上限按美元（`budget_unit=usd`，默认）：端到端池 `daily_e2e_usd_budget`（默认 5），参考源池 `daily_reference_usd_budget`（默认 2），预算日按 UTC 日（已定）。token 数照常记录；`daily_*_token_budget` 大于 0 时作为第二道上限，两道都要满足。`budget_unit=tokens` 时只按 token 上限，美元上限不起作用。
-- 记的美元金额是这样算的：每个请求的 token 数 × 这次运行所用基准的参考源填写的单价（`price_input_per_m`、`price_output_per_m`）；没有用量、用量为 0 或结果丢失时按最坏情况算。参考源这一侧（LINEUP 参考调用、L0 回放、漂移复查）和登记类运行取这个数和 OpenRouter 报告的费用（自带 Key 时加上游费用）中较大的一个。被审计路径一律按单价算，响应里带的费用字段不用，因为被审计方可以改它。
+- 记的美元金额是这样算的：每个请求的 token 数 × 这次运行所用基准的参考源填写的单价（`price_input_per_m`、`price_output_per_m`）；没有用量、用量为 0 或结果丢失时按最坏情况算。参考源这一侧（LINEUP 参考调用、L0 回放、漂移复查）和登记类运行取这个数和 OpenRouter 报告的费用（自带 Key 时加上游费用）中较大的一个。被审计路径一律按单价算，响应里带的费用字段不用，因为被审计方可以改它；报告的 token 数同样由被审计方填写，超过这个请求的最坏情况（输入按文字长度估算，输出按 `max_tokens`）时按最坏情况记，并标为估算，所以虚报用量耗不光端到端预算。
 - 这不是供应商的账单，也不是本站对审计账号的售价。审计账号在本站的花费看它的余额。
 - 参考源单价为 0 或参考源已删除时，在美元上限下，端到端审计、渠道诊断和漂移复查开始时以 `reference_unpriced` 取消并通知 root；复核审计照常运行，同样通知。
 - 怎么定上限：`GET …/budget` 返回上限的单位（`unit`）和两种上限（`caps`），并对每个启用的审计目标给出每次审计的预计花费（`per_audit` 审计路径、`ref_per_audit` 参考源）、按当前频率每天的审计次数（`audits_per_day`，每 N 天审计时为 1/N）和每天的预计花费（`per_day`、`ref_per_day`）。复核超额的通知写超出的金额，例如 `US$0.42`（按 token 上限超出时写 token 数）。

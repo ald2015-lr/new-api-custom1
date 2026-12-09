@@ -11625,6 +11625,10 @@ func TestClientRequestAndReadResponse(t *testing.T) {
 		{"cancelled", ProbeResponse{}, context.Canceled, 130, 50, true},
 		{"deadline", ProbeResponse{}, fmt.Errorf("fingerprint: send request: %w", context.DeadlineExceeded), 130, 50, true},
 		{"never left", ProbeResponse{}, errors.New("dial refused"), 0, 0, false},
+		// The audited channel writes its usage: counts past the worst case
+		// are booked at it, as an estimate.
+		{"inflated usage", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(1_000_000), Output: n(10_000_000)}}, nil, 130, 50, true},
+		{"output past max_tokens", ProbeResponse{Status: 200, Text: "46", Usage: ProbeUsage{Input: n(7), Output: n(51)}}, nil, 7, 50, true},
 	}
 	for _, c := range chargeCases {
 		charge := ChargeOf(chargeReq, c.resp, c.err, price)
@@ -11634,6 +11638,15 @@ func TestClientRequestAndReadResponse(t *testing.T) {
 		assert.InDelta(t, (float64(c.in)*2+float64(c.out)*10)/1e6, charge.USD, 1e-15, c.name)
 		assert.Equal(t, PriceBasisReferenceList, charge.PriceBasis, c.name)
 	}
+	inflated := chargeCases[len(chargeCases)-2].resp
+	unlimited := chargeReq
+	unlimited.MaxTokens = 0
+	charge := ChargeOf(unlimited, inflated, nil, price)
+	assert.Equal(t, [3]any{int64(130), int64(10_000_000), true}, [3]any{charge.InputTokens, charge.OutputTokens, charge.Estimated},
+		"without max_tokens the output has no bound")
+	charge = ReferenceChargeOf(chargeReq, inflated, nil, price)
+	assert.Equal(t, [3]any{int64(1_000_000), int64(10_000_000), false}, [3]any{charge.InputTokens, charge.OutputTokens, charge.Estimated},
+		"the reference's usage is its bill, not bounded")
 
 	baseline := BaselineData{Protocol: ProtocolAnthropic}
 	assert.Equal(t, ProtocolAnthropic, AuditProtocol(baseline, ""))
@@ -13718,8 +13731,9 @@ func TestBudgetLedger(t *testing.T) {
 	}
 	// The booked USD of a call: the list price on the audited side whatever
 	// the response reports; on the reference side the router's reported
-	// cost when that is higher.
-	req := ProbeRequest{MaxTokens: 1000}
+	// cost when that is higher. The request's worst case covers the 1000
+	// tokens each way it reports.
+	req := ProbeRequest{Messages: []ProbeMessage{{Role: RoleUser, Content: strings.Repeat("x", 2000)}}, MaxTokens: 1000}
 	thousand := 1000
 	answered := func(cost *float64) ProbeResponse {
 		resp := ProbeResponse{Status: http.StatusOK, Text: "ok", CostUSD: cost}
