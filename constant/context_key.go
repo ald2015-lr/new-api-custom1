@@ -21,6 +21,9 @@ const (
 	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
 	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
 	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
+	// ContextKeyTokenNovelAIAnlas is the token's NovelAI Anlas choice
+	// (common.TokenNovelAIAnlas*).
+	ContextKeyTokenNovelAIAnlas ContextKey = "token_novelai_anlas"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"

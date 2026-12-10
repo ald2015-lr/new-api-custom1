@@ -1038,7 +1038,8 @@ func TestNovelAIPricingOptionAndPricingPage(t *testing.T) {
 			require.NoError(t, db.Where(&model.Option{Key: key}).Take(&row).Error)
 			var saved map[string]any
 			require.NoError(t, common.UnmarshalJsonStr(row.Value, &saved))
-			assert.Len(t, saved, 10)
+			assert.Len(t, saved, 11)
+			assert.Equal(t, false, saved["free_only"])
 			want := defaults
 			want.V5LongImage, want.MinGroupRatio = 0.02, 0.9
 			assert.Equal(t, want, listed())

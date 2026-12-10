@@ -351,6 +351,25 @@ const (
 	TokenStatusExhausted = 4
 )
 
+// A token's NovelAI Anlas choice (Token.NovelAIAnlas): whether its NovelAI
+// requests may spend Anlas. Site follows the NovelAI price table's site
+// default (novelai_pricing.free_only); FreeOnly generates within NovelAI
+// Opus's free allowance only; Allow allows Anlas.
+const (
+	TokenNovelAIAnlasSite     = ""
+	TokenNovelAIAnlasFreeOnly = "free_only"
+	TokenNovelAIAnlasAllow    = "allow_anlas"
+)
+
+// ValidTokenNovelAIAnlas tells one of the token NovelAI Anlas choices.
+func ValidTokenNovelAIAnlas(choice string) bool {
+	switch choice {
+	case TokenNovelAIAnlasSite, TokenNovelAIAnlasFreeOnly, TokenNovelAIAnlasAllow:
+		return true
+	}
+	return false
+}
+
 const (
 	RedemptionCodeStatusEnabled  = 1 // don't use 0, 0 is the default value!
 	RedemptionCodeStatusDisabled = 2 // also don't use 0
