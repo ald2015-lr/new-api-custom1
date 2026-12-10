@@ -58,6 +58,12 @@ const generateImagePath = "/ai/generate-image"
 // form fails with the channel's message for an account out of Anlas, as a
 // 402 does with the fallback off.
 //
+// A request of a token that uses NovelAI's free allowance only (the token's
+// choice or the site default it follows) is turned into that free form up
+// front, on every route, and goes only to keys whose account generates it
+// free; it never spends Anlas, and fails with a message saying why when no
+// key can (free_only.go).
+//
 // Every other route fails with a 400. On NovelAI's own host the generations
 // of one key run one at a time, and the others wait in line for a key of the
 // channel (holdGeneration).
@@ -95,6 +101,11 @@ type Adaptor struct {
 	accountNote string
 	pricing     billing_setting.NovelAIPricing
 	passes      passCounts
+	// freeOnly tells that the attempt uses NovelAI's free allowance only
+	// (the token's choice, FreeOnlyFor), and freePlan is its free form, nil
+	// until planned.
+	freeOnly bool
+	freePlan *freePlan
 }
 
 // ErrNativeOnly rejects a request this channel cannot serve. It is final:
@@ -184,7 +195,8 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 // HD; when HD was due the consume log says it was unavailable, as for any
 // request that was due HD and got none. A request no key can generate
 // without the Anlas it lacks fails with the channel's message
-// (noAnlasError).
+// (noAnlasError). A request that uses the free allowance only goes as its
+// free form to the keys that generate it free instead (sendFreeOnly).
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	// Checked here as well as by the request conversions, which a pass-through
 	// body skips.
@@ -200,6 +212,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	a.upscale, a.upscaleResult, a.free, a.servedShape = false, upscaleResult{}, freeOutcome{}, nil
 	a.call, a.account, a.accountNote, a.passes = nil, nil, "", passCounts{}
 	a.pricing = billing_setting.GetNovelAIPricing()
+	a.freeOnly, a.freePlan = a.pricing.FreeOnlyFor(info.TokenNovelAIAnlas), nil
 	if a.generation != nil && isConvertedMode(info.RelayMode) {
 		a.upscale = a.generation.UpscalePlanned()
 		if a.generation.Upscale && !a.upscale {
@@ -218,7 +231,14 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		call := readCall(requestJSON)
 		a.call = &call
 	}
-	resp, release, err := a.sendOnChannelKeys(c, info, requestBody)
+	var resp *http.Response
+	var release func()
+	var err error
+	if a.freeOnly {
+		resp, release, err = a.sendFreeOnly(c, info, requestBody)
+	} else {
+		resp, release, err = a.sendOnChannelKeys(c, info, requestBody)
+	}
 	if err != nil {
 		a.hd, a.upscale = nil, false
 		if RequestMayHaveReachedUpstream(err) {
@@ -227,8 +247,8 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		return nil, err
 	}
 	if a.free.served {
-		// The key is out of Anlas: the HD pass and the upscale, which spend
-		// them, are skipped.
+		// The key is out of Anlas, or the request uses the free allowance
+		// only: the HD pass and the upscale, which spend them, are skipped.
 		if a.hd != nil {
 			a.hdResult = hdOutcome{info: info, canvas: a.hd.canvas(), delivered: a.free.delivered}
 		}
@@ -273,17 +293,17 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 
 // useKey makes the attempt's account and HD what the key the request holds
 // allows: the key's account read on NovelAI's own host while the attempt is
-// priced by the table or the free fallback is on (nil otherwise, accountNote
-// says why), with its V5 allowance used up while a 402 marked the key for
-// charging V5 images the read prices free (the mark's v5NotFree), as the
-// mark prices them and the bill classifies them; and HD blocked on a key
-// that cannot pay for it.
+// priced by the table, the free fallback is on or the request uses the free
+// allowance only (nil otherwise, accountNote says why), with its V5
+// allowance used up while a 402 marked the key for charging V5 images the
+// read prices free (the mark's v5NotFree), as the mark prices them and the
+// bill classifies them; and HD blocked on a key that cannot pay for it.
 func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 	a.account, a.accountNote, a.hdBlocked = nil, "", ""
 	switch {
 	case info.ChannelType != constant.ChannelTypeNovelAI || !isNovelAIImageHost(info.ChannelBaseUrl):
 		a.accountNote = "not NovelAI's own host"
-	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback:
+	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback && !a.freeOnly:
 		a.accountNote = "not needed"
 	default:
 		a.account, a.accountNote = readAccount(c, info)

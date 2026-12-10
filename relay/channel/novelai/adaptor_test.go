@@ -53,6 +53,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/image/draw"
@@ -160,6 +161,9 @@ func TestFetchSubscriptionReadsTheAccount(t *testing.T) {
 	service.InitHttpClient()
 	const valid = `{"tier":3,"active":true,"expiresAt":1790000000,"trainingStepsLeft":{"fixedTrainingStepsLeft":10000,"purchasedTrainingSteps":250},"accountType":0}`
 	anlas := func(value int64) *int64 { return &value }
+	usage := func(timeUntilNextPercent string) string {
+		return `{"tier":3,"active":true,"usage":{"percent":42,"purchasedPercent":0,"isNegative":false,"timeUntilNextPercent":` + timeUntilNextPercent + `}}`
+	}
 	for _, tc := range []struct {
 		name, body string
 		status     int
@@ -182,6 +186,15 @@ func TestFetchSubscriptionReadsTheAccount(t *testing.T) {
 		{name: "training steps as an array", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":[]}`, want: &Subscription{Tier: 3, Active: true}},
 		{name: "training steps as a string", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":"x"}`, want: &Subscription{Tier: 3, Active: true}},
 		{name: "largest exact balance", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":9007199254740990,"purchasedTrainingSteps":1}}`, want: &Subscription{Tier: 3, Active: true, Anlas: anlas(1<<53 - 1)}},
+		// timeUntilNextPercent is the seconds the bar takes to refill one
+		// percent; 0 (no refill), a value past 30 days or of another type
+		// leaves it unknown, and the usage readable.
+		{name: "refill period", status: http.StatusOK, body: usage(`864`), want: &Subscription{Tier: 3, Active: true, Usage: &SubscriptionUsage{Percent: 42, RefillPeriod: 864 * time.Second}}},
+		{name: "no refill", status: http.StatusOK, body: usage(`0`), want: &Subscription{Tier: 3, Active: true, Usage: &SubscriptionUsage{Percent: 42}}},
+		{name: "negative refill period", status: http.StatusOK, body: usage(`-5`), want: &Subscription{Tier: 3, Active: true, Usage: &SubscriptionUsage{Percent: 42}}},
+		{name: "refill period as a string", status: http.StatusOK, body: usage(`"864"`), want: &Subscription{Tier: 3, Active: true, Usage: &SubscriptionUsage{Percent: 42}}},
+		{name: "refill period past 30 days", status: http.StatusOK, body: usage(`3e6`), want: &Subscription{Tier: 3, Active: true, Usage: &SubscriptionUsage{Percent: 42}}},
+		{name: "no refill period", status: http.StatusOK, body: `{"tier":3,"active":true,"usage":{"percent":42,"purchasedPercent":0,"isNegative":false}}`, want: &Subscription{Tier: 3, Active: true, Usage: &SubscriptionUsage{Percent: 42}}},
 		{name: "tier missing", status: http.StatusOK, body: `{"active":true}`, wantStatus: http.StatusInternalServerError, wantMessage: "NovelAI account response is not a subscription"},
 		{name: "active missing", status: http.StatusOK, body: `{"tier":3}`, wantStatus: http.StatusInternalServerError, wantMessage: "NovelAI account response is not a subscription"},
 		{name: "tier of another type", status: http.StatusOK, body: `{"tier":"3","active":true}`, wantStatus: http.StatusInternalServerError, wantMessage: "NovelAI account response is not a subscription"},
@@ -271,6 +284,42 @@ func TestFetchSubscriptionReadsTheAccount(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, []string{"CONNECT image.novelai.net:443"}, tunnels)
 	})
+}
+
+// About how long until an Opus account's V5 images are free again (2% of the
+// bar left, not negative) at the refill rate its read shows: unknown while
+// they are free, while the bar does not refill, when the read contradicts
+// itself (a positive bar NovelAI counts as used up) and past 7 days.
+func TestV5Recovery(t *testing.T) {
+	opus := func(percent, purchased float64, negative bool, seconds float64) *Subscription {
+		return &Subscription{Tier: opusTier, Active: true, Usage: &SubscriptionUsage{
+			Percent: percent, PurchasedPercent: purchased, Negative: negative, RefillPeriod: time.Duration(seconds * float64(time.Second)),
+		}}
+	}
+	scroll := opus(0, 0, true, 864)
+	scroll.Tier = 2
+	for _, tc := range []struct {
+		name    string
+		account *Subscription
+		want    time.Duration
+		ok      bool
+	}{
+		{"used up at 864 s a percent", opus(0, 0, true, 864), 1728 * time.Second, true},
+		{"1% left", opus(1, 0, false, 1800), 1800 * time.Second, true},
+		{"1% of bought usage left", opus(0, 1, false, 600), 600 * time.Second, true},
+		{"a negative bar", opus(-3, 0, true, 1000), 5000 * time.Second, true},
+		{"a positive bar counted as used up", opus(40, 0, true, 864), 0, false},
+		{"free now", opus(5, 0, false, 864), 0, false},
+		{"no refill", opus(0, 0, true, 0), 0, false},
+		{"past 7 days", opus(0, 0, true, 400000), 0, false},
+		{"not Opus", scroll, 0, false},
+		{"no usage", &Subscription{Tier: opusTier, Active: true}, 0, false},
+		{"not read", nil, 0, false},
+	} {
+		wait, ok := tc.account.V5Recovery()
+		assert.Equal(t, tc.ok, ok, tc.name)
+		assert.Equal(t, tc.want, wait, tc.name)
+	}
 }
 
 var updateGolden = flag.Bool("update", false, "update the golden NovelAI request bodies in testdata")
@@ -7739,6 +7788,371 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 	})
 }
 
+// A token that uses the free allowance only has its request turned into the
+// free form before anything is sent (a canvas within 1,048,576 pixels at
+// about its aspect ratio, at most 28 steps, one image a call, no HD, Enhance
+// Max or upscale), sent only to keys whose account generates it free, and
+// each image billed at its image price; a request within the free limits
+// goes as it is. A key whose standing read cannot make it free is skipped, a
+// key not read is read first, and NovelAI's 402 to the free form moves the
+// request to the next key, never to a paid form. A request no key can
+// generate free fails with new-api's own 503 in the user's language (for V5
+// with about when the allowance is back); one that needs Anlas whatever
+// happens fails at once with a 400 saying why. Nothing is billed for a
+// refusal, and no key is left held.
+func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
+	resetGenerationQueue(t)
+	resetUpscale(t)
+	resetFree(t)
+	billing_setting.ResetNovelAIPricingForTest()
+	t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+	pricing := billing_setting.GetNovelAIPricing()
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, hdAnswered)
+	opus := func(percent float64, negative bool, secondsPerPercent float64) string {
+		return fmt.Sprintf(`{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":500},"usage":{"percent":%g,"purchasedPercent":0,"isNegative":%t,"timeUntilNextPercent":%g}}`, percent, negative, secondsPerPercent)
+	}
+	const scroll = `{"tier":2,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":500}}`
+	keySet := func(prefix string, count int) []string {
+		keys := make([]string, count)
+		for i := range keys {
+			keys[i] = prefix + "-" + strconv.Itoa(i)
+		}
+		return keys
+	}
+	sent := func(keys []string, before int) []string {
+		var sent []string
+		for _, call := range upstream.recorded()[before:] {
+			width, height := call.canvas()
+			sent = append(sent, fmt.Sprintf("#%d %dx%d steps %v n %v", slices.Index(keys, strings.TrimPrefix(call.authorization, "Bearer ")), width, height, call.parameter("steps"), call.parameter("n_samples")))
+		}
+		return sent
+	}
+	diagnostic := func(run hdRun, code string) string {
+		for _, diagnostic := range run.info.ConversionDiagnostics() {
+			if diagnostic.Code == code {
+				return diagnostic.Message
+			}
+		}
+		return ""
+	}
+	kinds := func(bill *relaycommon.ProviderBill) map[string]int {
+		kinds := map[string]int{}
+		for _, item := range bill.Items {
+			kinds[item.Kind] += item.Count
+		}
+		return kinds
+	}
+	// freeOnly plans the attempt's bill at a low estimate, as the host does
+	// with the price table on, for a token that uses the free allowance only.
+	freeOnly := func(info *relaycommon.RelayInfo) {
+		info.Billing = &billingSession{balance: 1 << 40}
+		info.PriceData.GroupRatioInfo.GroupRatio = 1
+		info.PlanProviderBill(service.ProviderNovelAI, 1e-6, pricing.MinGroupRatio)
+		info.TokenNovelAIAnlas = common.TokenNovelAIAnlasFreeOnly
+	}
+	official := func(key string, settings dto.ChannelOtherSettings) relaycommon.ChannelMeta {
+		meta := officialMeta(server, key, settings)
+		meta.ChannelType = constant.ChannelTypeNovelAI
+		return meta
+	}
+	zhCN := func(c *gin.Context) { c.Request.Header.Set("Accept-Language", "zh-CN") }
+	freeAllowanceOnly := common.NewMessage("Free allowance only")
+	jsonHeader := http.Header{"Content-Type": {"application/json"}}
+	// siteFreeOnly makes the free allowance only the site default.
+	siteFreeOnly := func(t *testing.T, table string) {
+		billing_setting.LoadNovelAIPricing(table)
+		t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+	}
+	// refusedBefore is the error of a request refused before any key: a 400
+	// the relay does not retry, nothing read or sent, no key held.
+	refusedBefore := func(t *testing.T, run hdRun, reads, before int, keys ...string) *types.NewAPIError {
+		t.Helper()
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, run.err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
+		assert.True(t, types.IsSkipRetryError(apiErr), "no channel generates it free")
+		assert.Equal(t, reads, upstream.reads(), "nothing read")
+		assert.Len(t, upstream.recorded()[before:], 0, "nothing sent")
+		assert.NotEmpty(t, diagnostic(run, "novelai_free_only_refused"))
+		for _, key := range keys {
+			assert.True(t, keyIsFree(key), key)
+		}
+		return apiErr
+	}
+
+	t.Run("a request outside the free limits goes as its free form, one image a call", func(t *testing.T) {
+		const key = "pst-fonly-split"
+		upstream.answerSubscription(t, opus(40, false, 864))
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/images/generations",
+			`{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","steps":40,"n":2,"seed":42}`, freeOnly)
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1", "#0 1024x1024 steps 28 n 1"}, sent([]string{key}, before), "never sent as asked")
+		calls := upstream.recorded()[before:]
+		assert.Equal(t, []any{42.0, 43.0}, []any{calls[0].parameter("seed"), calls[1].parameter("seed")})
+		_, images := run.images(t)
+		assert.Len(t, images, 2)
+		bill := run.info.ProviderBill
+		require.True(t, bill.Settled)
+		assert.Equal(t, map[string]int{"unlimited_image": 2}, kinds(bill))
+		assert.InDelta(t, 2*pricing.UnlimitedImage, bill.ActualUSD().InexactFloat64(), 1e-12)
+		assert.True(t, bill.ActualUSD().LessThanOrEqual(bill.ReservedAmount()))
+		assert.Equal(t, true, bill.Detail["free_only"])
+		assert.Equal(t, false, bill.Detail["free_fallback"])
+		assert.Equal(t, 864.0, bill.Detail["account"].(map[string]any)["usage_seconds_per_percent"])
+		assert.Equal(t, []*common.Message{
+			freeAllowanceOnly,
+			common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": "1536x1536", "to": "1024x1024"}),
+			common.NewMessage("Steps {{from}} → {{to}}", map[string]any{"from": 40, "to": 28}),
+			common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2}),
+		}, run.adaptor.ConsumeLogContent())
+		assert.Equal(t, "free allowance only: 1536x1536 → 1024x1024, steps 40 → 28, 2 images one at a time, 2 of 2 images", diagnostic(run, "novelai_free_only"))
+		_, marked := baseRefused(key)
+		assert.False(t, marked)
+		assert.True(t, keyIsFree(key))
+	})
+
+	t.Run("a request within the free limits goes as it is", func(t *testing.T) {
+		const key = "pst-fonly-within"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/images/generations",
+			`{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"832x1216","steps":28}`, freeOnly)
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 832x1216 steps 28 n 1"}, sent([]string{key}, before))
+		require.True(t, run.info.ProviderBill.Settled)
+		assert.Equal(t, map[string]int{"unlimited_image": 1}, kinds(run.info.ProviderBill))
+		assert.Equal(t, []*common.Message{freeAllowanceOnly}, run.adaptor.ConsumeLogContent())
+		assert.Equal(t, "free allowance only: no change, 1 of 1 images", diagnostic(run, "novelai_free_only"))
+	})
+
+	t.Run("HD and the upscale, which spend Anlas, are skipped", func(t *testing.T) {
+		const key = "pst-fonly-hd"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{NovelAIUpscaleEnabled: true}), "/v1/images/generations",
+			`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"832x1216","hd":true}`, freeOnly)
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 832x1216 steps 28 n 1"}, sent([]string{key}, before), "no enhance")
+		assert.Empty(t, upstream.upscaleCalls(before))
+		_, images := run.images(t)
+		assert.Len(t, images, 1)
+		assert.Equal(t, []*common.Message{
+			freeAllowanceOnly,
+			common.NewMessage("HD unavailable, delivered at the standard size"),
+			upscaleNote(upscaleNotApplicable, 1),
+		}, run.adaptor.ConsumeLogContent())
+		assert.Equal(t, map[string]int{"v5_long_image": 1}, kinds(run.info.ProviderBill), "no HD or upscale item")
+		assert.True(t, keyIsFree(key))
+	})
+
+	t.Run("keys that cannot make it free are skipped, the free one comes first", func(t *testing.T) {
+		keys := keySet("pst-fonly-rank", 3)
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: scroll, keys[2]: opus(40, false, 0)})
+		// The first key's and the last key's reads stand; the second was
+		// never read.
+		for _, key := range []string{keys[0], keys[2]} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			meta := official(key, dto.ChannelOtherSettings{})
+			readAccount(c, &relaycommon.RelayInfo{ChannelMeta: &meta})
+		}
+		meta := multiKeyMeta(t, server, 964_301, 0, dto.ChannelOtherSettings{}, keys...)
+		reads, before := upstream.reads(), len(upstream.recorded())
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, freeOnly)
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#2 1024x1024 steps 28 n 1"}, sent(keys, before))
+		assert.Equal(t, reads, upstream.reads(), "chosen and served from the reads that stand")
+		assert.Equal(t, "key #0: skipped: the account is not an active Opus subscription; key #2: served", diagnostic(run, "novelai_key_failover"))
+		assert.Equal(t, map[string]int{"v5_long_image": 1}, kinds(run.info.ProviderBill))
+	})
+
+	t.Run("NovelAI's 402 to the free form moves it to the next key, never to a paid form", func(t *testing.T) {
+		keys := keySet("pst-fonly-402", 2)
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: opus(40, false, 0), keys[1]: opus(40, false, 0)})
+		upstream.answerBase(t, keyAnswers(map[string]func(http.ResponseWriter, *http.Request, hdCall){keys[0]: notEnoughAnlas(30, 1)}))
+		meta := multiKeyMeta(t, server, 964_302, 0, dto.ChannelOtherSettings{}, keys...)
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, freeOnly)
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1", "#1 1024x1024 steps 28 n 1"}, sent(keys, before))
+		refusal, marked := baseRefused(keys[0])
+		require.True(t, marked)
+		assert.Equal(t, 30, refusal.needed)
+		assert.True(t, refusal.v5NotFree, "NovelAI charged for the allowance the read showed")
+		assert.Equal(t, keys[1], run.info.ApiKey)
+		assert.Equal(t, "key #0: NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 1); key #1: served", diagnostic(run, "novelai_key_failover"))
+		assert.Equal(t, map[string]int{"v5_long_image": 1}, kinds(run.info.ProviderBill))
+		for _, key := range keys {
+			assert.True(t, keyIsFree(key), key)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, language string
+		periods        [2]float64
+		want           string
+	}{
+		{"about when it is back", "zh-CN", [2]float64{864, 1800}, "V5 免费额度已用完，约 29 分钟后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"},
+		{"no refill shown", "zh-CN", [2]float64{0, 0}, "V5 免费额度已用完，暂时无法生成；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"},
+		{"in English", "en-US", [2]float64{864, 1800}, "The V5 free allowance is used up and should be back in about 29 min. You can use V4.5, or allow Anlas in the token settings."},
+	} {
+		t.Run("V5 with the allowance used up on every key: "+tc.name, func(t *testing.T) {
+			disable := common.AutomaticDisableChannelEnabled
+			common.AutomaticDisableChannelEnabled = true
+			t.Cleanup(func() { common.AutomaticDisableChannelEnabled = disable })
+			keys := keySet("pst-fonly-used-up-"+strings.ReplaceAll(tc.name, " ", "-"), 2)
+			// The soonest is the first key: (2 - 0) x 864 s = 28.8 minutes.
+			upstream.answerKeySubscriptions(t, map[string]string{keys[0]: opus(0, true, tc.periods[0]), keys[1]: opus(1, false, tc.periods[1])})
+			meta := multiKeyMeta(t, server, 964_310+len(tc.name), 0, dto.ChannelOtherSettings{}, keys...)
+			before := len(upstream.recorded())
+			run := runConverted(t, context.Background(), meta, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, freeOnly,
+				func(c *gin.Context) { c.Request.Header.Set("Accept-Language", tc.language) })
+
+			assert.Empty(t, upstream.recorded()[before:], "nothing generated")
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, run.err, &apiErr)
+			assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+			assert.Equal(t, types.ErrorCodeServiceQuotaExhausted, apiErr.GetErrorCode())
+			assert.False(t, types.IsSkipRetryError(apiErr), "another channel may serve it")
+			assert.Equal(t, "local", service.RelayErrorSource(apiErr))
+			assert.False(t, service.ShouldDisableChannel(apiErr), "never disables the channel or a key")
+			assert.Equal(t, tc.want, apiErr.Error())
+			assert.False(t, run.info.ProviderBill.Settled, "the host refunds a failed attempt")
+			message := diagnostic(run, "novelai_free_only_refused")
+			assert.Contains(t, message, "key #0: tier 3, active true, 500 Anlas, percent 0, purchasedPercent 0, isNegative true")
+			assert.Contains(t, message, "key #1: tier 3, active true, 500 Anlas, percent 1, purchasedPercent 0, isNegative false")
+			for _, key := range keys {
+				assert.True(t, keyIsFree(key), key)
+				_, marked := baseRefused(key)
+				assert.False(t, marked, key)
+			}
+		})
+	}
+
+	t.Run("a request that needs Anlas whatever happens is refused at once", func(t *testing.T) {
+		siteFreeOnly(t, `{"free_only":true}`)
+		const key = "pst-fonly-precise"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		reads, before := upstream.reads(), len(upstream.recorded())
+		run := runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
+			[]byte(`{"input":"1girl","model":"nai-diffusion-5-full","action":"generate","parameters":{"width":1024,"height":1024,"director_reference_images":["aGk="]}}`), 1, zhCN)
+		apiErr := refusedBefore(t, run, reads, before, key)
+		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：精准参考。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
+	})
+
+	t.Run("an edit that cannot be resized, or that the table bills by Anlas, is refused at once", func(t *testing.T) {
+		siteFreeOnly(t, `{"free_only":true}`)
+		const key = "pst-fonly-edit"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		var form bytes.Buffer
+		writer := multipart.NewWriter(&form)
+		part, err := writer.CreateFormFile("image", "source.png")
+		require.NoError(t, err)
+		_, err = part.Write(hdPNG(64, 64, hdBaseColor(0)))
+		require.NoError(t, err)
+		part, err = writer.CreateFormFile("request", "blob")
+		require.NoError(t, err)
+		_, err = part.Write([]byte(`{"input":"a fox","model":"nai-diffusion-4-5-full","action":"img2img","parameters":{"width":1536,"height":1536,"n_samples":1,"image_cache_secret_key":"pst-cache"}}`))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		reads, before := upstream.reads(), len(upstream.recorded())
+		run := runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, http.Header{"Content-Type": {writer.FormDataContentType()}}, form.Bytes(), 1)
+		apiErr := refusedBefore(t, run, reads, before, key)
+		assert.Equal(t, i18n.T(run.c, i18n.MsgNovelAIFreeOnlyNeedsAnlas, map[string]any{"Reason": i18n.T(run.c, i18n.MsgNovelAIFreeOnlyReasonEdit)}), apiErr.Error())
+
+		siteFreeOnly(t, `{"free_only":true,"edits_free_on_opus":false}`)
+		run = runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
+			[]byte(`{"input":"a fox","model":"nai-diffusion-4-5-full","action":"img2img","parameters":{"width":512,"height":512,"image":"aGk=","strength":0.5}}`), 1, zhCN)
+		apiErr = refusedBefore(t, run, reads, before, key)
+		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：图生图和局部重绘（本站按 Anlas 计费）。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
+	})
+
+	t.Run("a native stream asking for several images gets the first, by the site default", func(t *testing.T) {
+		siteFreeOnly(t, `{"free_only":true}`)
+		const key = "pst-fonly-stream"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		events := "event: final\ndata: {\"event_type\":\"final\",\"samp_ix\":0,\"image\":\"aGk=\"}\n\n"
+		upstream.answerBase(t, func(w http.ResponseWriter, _ *http.Request, _ hdCall) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, events)
+		})
+		before := len(upstream.recorded())
+		run := runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImageStream, jsonHeader,
+			[]byte(`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":3,"stream":"sse"}}`), 3)
+
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		calls := upstream.recorded()[before:]
+		require.Len(t, calls, 1, "never sent as asked")
+		assert.Equal(t, generateImageStreamPath, calls[0].path)
+		assert.Equal(t, []any{1.0, "sse"}, []any{calls[0].parameter("n_samples"), calls[0].parameter("stream")})
+		assert.Equal(t, events, run.recorder.Body.String())
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		assert.Equal(t, []*common.Message{freeAllowanceOnly, common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 3})}, run.adaptor.ConsumeLogContent())
+	})
+
+	t.Run("a token's own choice beats the site default", func(t *testing.T) {
+		siteFreeOnly(t, `{"free_only":true}`)
+		const key = "pst-fonly-choice"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		for _, tc := range []struct {
+			choice string
+			sent   string
+		}{
+			{common.TokenNovelAIAnlasAllow, "#0 1536x1536 steps 40 n 1"},
+			{common.TokenNovelAIAnlasSite, "#0 1024x1024 steps 28 n 1"},
+		} {
+			before := len(upstream.recorded())
+			run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/images/generations",
+				`{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","steps":40}`, func(info *relaycommon.RelayInfo) {
+					freeOnly(info)
+					info.TokenNovelAIAnlas = tc.choice
+				})
+			require.NoError(t, run.err, tc.choice)
+			assert.Equal(t, []string{tc.sent}, sent([]string{key}, before), tc.choice)
+		}
+	})
+
+	t.Run("a forwarder is never read: the free form is sent and billed at its image price", func(t *testing.T) {
+		reads, before := upstream.reads(), len(upstream.recorded())
+		meta := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "pst-fonly-forwarder"}
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations",
+			`{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","steps":40,"n":2}`, freeOnly)
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1", "#0 1024x1024 steps 28 n 1"}, sent([]string{meta.ApiKey}, before))
+		assert.Equal(t, reads, upstream.reads())
+		require.True(t, run.info.ProviderBill.Settled)
+		assert.Equal(t, map[string]int{"unlimited_image": 2}, kinds(run.info.ProviderBill))
+		assert.Equal(t, true, run.info.ProviderBill.Detail["free_only"])
+	})
+
+	t.Run("with the table off the account is still read, and the images generated are billed", func(t *testing.T) {
+		siteFreeOnly(t, `{"enabled":false}`)
+		const key = "pst-fonly-table-off"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		reads, before := upstream.reads(), len(upstream.recorded())
+		run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/images/generations",
+			`{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1536x1536","n":2}`, func(info *relaycommon.RelayInfo) {
+				info.TokenNovelAIAnlas = common.TokenNovelAIAnlasFreeOnly
+			})
+
+		require.NoError(t, run.err)
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1", "#0 1024x1024 steps 28 n 1"}, sent([]string{key}, before))
+		assert.Equal(t, reads+1, upstream.reads(), "read to know the key makes the free form free")
+		assert.Nil(t, run.info.ProviderBill)
+		assert.Equal(t, 2, run.info.SettledImageCount())
+	})
+}
+
 // The NovelAI price table classifies each call by the body sent and the key's
 // account: an active Opus subscription's one image within the free limits
 // (and, for V5, with its usage allowance left) at its class price, every
@@ -8243,6 +8657,68 @@ func TestNovelAIAttemptBilling(t *testing.T) {
 		assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
 		assert.Empty(t, upstream.recorded()[before:], "nothing sent")
 		assert.True(t, keyIsFree("pst-bill-poor"))
+	})
+
+	// The free allowance only reserves the free form at its image price, so a
+	// balance that covers it is enough; the same request allowed to spend
+	// Anlas needs its worst case.
+	t.Run("free-only needs balance only for the free form", func(t *testing.T) {
+		upstream.answerSubscription(t, opusWithAllowance)
+		upstream.answerBase(t, hdAnswered)
+		usd := relaycommon.SumProviderBillUSD([]relaycommon.ProviderBillItem{billing_setting.NovelAIBillItem(billing_setting.NovelAIItemV5LongImage, 2, pricing.V5LongImage, 0)})
+		quota, err := common.QuotaFromDecimalStrict(decimal.NewFromFloat(usd).Mul(decimal.NewFromFloat(common.QuotaPerUnit)))
+		require.NoError(t, err)
+		for _, choice := range []string{common.TokenNovelAIAnlasFreeOnly, common.TokenNovelAIAnlasAllow} {
+			before := len(upstream.recorded())
+			session := &billingSession{balance: quota}
+			run := runConverted(t, context.Background(), official("pst-bill-free-only-"+choice, dto.ChannelOtherSettings{}), "/v1/images/generations",
+				`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1536x1536","n":2}`, func(info *relaycommon.RelayInfo) {
+					info.Billing = session
+					info.PriceData.GroupRatioInfo.GroupRatio = 1
+					info.PlanProviderBill(service.ProviderNovelAI, 1e-9, pricing.MinGroupRatio)
+					info.TokenNovelAIAnlas = choice
+				})
+			if choice == common.TokenNovelAIAnlasAllow {
+				var apiErr *types.NewAPIError
+				require.ErrorAs(t, run.err, &apiErr)
+				assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+				assert.Empty(t, upstream.recorded()[before:], "nothing sent")
+				continue
+			}
+			require.NoError(t, run.err)
+			assert.Len(t, upstream.recorded()[before:], 2)
+			assert.Equal(t, quota, session.reserved)
+			require.True(t, run.info.ProviderBill.Settled)
+			assert.InDelta(t, 2*pricing.V5LongImage, run.info.ProviderBill.ActualUSD().InexactFloat64(), 1e-12)
+		}
+	})
+
+	// Before a channel is chosen, and on a NovelAI channel, the estimate of a
+	// request that uses the free allowance only is each image at its model's
+	// dearest image price, without HD or the upscale; on a channel of another
+	// type (which refuses it) it is the request as asked.
+	t.Run("the estimate is the free form at the family's dearest image price", func(t *testing.T) {
+		estimate := func(meta *relaycommon.ChannelMeta, choice string) float64 {
+			t.Helper()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1536x1536","n":2,"hd":true}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			request := &dto.ImageRequest{}
+			require.NoError(t, common.UnmarshalBodyReusable(c, request))
+			info := &relaycommon.RelayInfo{ChannelMeta: meta, Request: request, RelayMode: relayconstant.RelayModeImagesGenerations, OriginModelName: request.Model, TokenNovelAIAnlas: choice}
+			if meta != nil {
+				info.UpstreamModelName = request.Model
+			}
+			usd, ok := estimateBill(c, info, 0)
+			require.True(t, ok)
+			return usd
+		}
+		novelAI := &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeNovelAI, ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIUpscaleEnabled: true}}
+		openAI := &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI}
+		assert.InDelta(t, 2*pricing.V5LongImage, estimate(nil, common.TokenNovelAIAnlasFreeOnly), 1e-12, "before a channel is chosen")
+		assert.InDelta(t, 2*pricing.V5LongImage, estimate(novelAI, common.TokenNovelAIAnlasFreeOnly), 1e-12)
+		assert.Greater(t, estimate(novelAI, common.TokenNovelAIAnlasAllow), 2*pricing.V5LongImage)
+		assert.Equal(t, estimate(openAI, common.TokenNovelAIAnlasAllow), estimate(openAI, common.TokenNovelAIAnlasFreeOnly))
 	})
 
 	t.Run("without a bill nothing is read or settled", func(t *testing.T) {

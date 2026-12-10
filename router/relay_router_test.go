@@ -2709,6 +2709,101 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 		})
 	})
 
+	// A token that uses the free allowance only gets the free form, billed at
+	// the image prices, and never pays Anlas: by its own choice or by the site
+	// default it follows. A request no key generates free fails with the
+	// relay's own message, refunded, disabling nothing; another channel type
+	// does not get a NovelAI model of such a token at all.
+	t.Run("the free allowance only", func(t *testing.T) {
+		upstream.mu.Lock()
+		upstream.subscriptions["pst-price-free-only"] = opus
+		upstream.subscriptions["pst-price-free-only-used-up"] = `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":500},"usage":{"percent":0,"purchasedPercent":0,"isNegative":true,"timeUntilNextPercent":5400}}`
+		upstream.mu.Unlock()
+		for key, choice := range map[string]string{"novelaifreeonlykey": common.TokenNovelAIAnlasFreeOnly, "novelaiallowanlaskey": common.TokenNovelAIAnlasAllow} {
+			require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: key, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, NovelAIAnlas: choice}).Error)
+		}
+		const large = `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1536x1536","n":2}`
+		canvases := func(calls int) []string {
+			var canvases []string
+			for _, request := range upstream.since(calls) {
+				parameters := request.body["parameters"].(map[string]any)
+				canvases = append(canvases, fmt.Sprintf("%vx%v steps %v n %v", parameters["width"], parameters["height"], parameters["steps"], parameters["n_samples"]))
+			}
+			return canvases
+		}
+		errorMessage := func(t *testing.T, recorder *httptest.ResponseRecorder) string {
+			t.Helper()
+			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+			var payload map[string]map[string]any
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+			assert.Equal(t, "service_quota_exhausted", payload["error"]["code"])
+			return payload["error"]["message"].(string)
+		}
+
+		t.Run("two V5 images as two free images", func(t *testing.T) {
+			serve(t, "pst-price-free-only", "")
+			before, calls := walletQuota(), upstream.count()
+			recorder := send("/v1/images/generations", large, "Authorization", "Bearer novelaifreeonlykey")
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.Equal(t, []string{"1024x1024 steps 28 n 1", "1024x1024 steps 28 n 1"}, canvases(calls))
+			log := consumeLogs()[len(consumeLogs())-1]
+			assert.Equal(t, quotaOf(2*pricing.V5LongImage), log.Quota)
+			assert.Equal(t, before-log.Quota, walletQuota())
+			for _, note := range []string{"Free allowance only", "Size 1536x1536 → 1024x1024", "V5 image (24 steps or more) ×2"} {
+				assert.Contains(t, log.Content, note)
+			}
+			assert.NotContains(t, log.Content, "Anlas")
+			bill := providerBill(t, log)
+			assert.InDelta(t, 2*pricing.V5LongImage, bill["reserved_usd"].(float64), 1e-12, "reserved at the free form, not at its Anlas")
+			assert.Equal(t, true, bill["detail"].(map[string]any)["free_only"])
+		})
+
+		t.Run("the site default, and a token's own choice over it", func(t *testing.T) {
+			billing_setting.LoadNovelAIPricing(`{"free_only":true}`)
+			t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+			serve(t, "pst-price-free-only", "")
+			calls := upstream.count()
+			require.Equal(t, http.StatusOK, send("/v1/images/generations", large).Code)
+			assert.Equal(t, []string{"1024x1024 steps 28 n 1", "1024x1024 steps 28 n 1"}, canvases(calls), "a token that follows the site")
+			calls = upstream.count()
+			require.Equal(t, http.StatusOK, send("/v1/images/generations", large, "Authorization", "Bearer novelaiallowanlaskey").Code)
+			assert.Equal(t, []string{"1536x1536 steps 28 n 2"}, canvases(calls), "a token that allows Anlas")
+		})
+
+		t.Run("V5 with its allowance used up: about when it is back", func(t *testing.T) {
+			channel := serve(t, "pst-price-free-only-used-up", "")
+			before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
+			recorder := send("/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, "Authorization", "Bearer novelaifreeonlykey", "Accept-Language", "zh-CN")
+			message := errorMessage(t, recorder)
+			assert.True(t, strings.HasPrefix(message, "V5 免费额度已用完，约 3 小时后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"), message)
+			assert.Empty(t, upstream.since(calls), "nothing generated")
+			assert.Len(t, consumeLogs(), logged, "nothing billed")
+			assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+		})
+
+		t.Run("another channel type does not get a NovelAI model", func(t *testing.T) {
+			require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Ability{}).Error)
+			baseURL := server.URL
+			channel := model.Channel{Name: "openai-nai", Key: "sk-forwarder", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default",
+				Models: "nai-diffusion-4-5-full", BaseURL: &baseURL, AutoBan: common.GetPointer(1)}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: "nai-diffusion-4-5-full", Group: "default", Enabled: true}).Error)
+			before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
+			recorder := send("/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl"}`, "Authorization", "Bearer novelaifreeonlykey", "Accept-Language", "zh-CN")
+			message := errorMessage(t, recorder)
+			assert.True(t, strings.HasPrefix(message, "只用免费额度时，这个渠道不能生成 NovelAI 图片；请稍后再试，或在令牌设置里允许使用 Anlas。"), message)
+			assert.Equal(t, calls, upstream.count(), "nothing sent")
+			assert.Len(t, consumeLogs(), logged)
+			assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+		})
+	})
+
 	t.Run("with the table off the model's price applies as before", func(t *testing.T) {
 		billing_setting.LoadNovelAIPricing(`{"enabled":false}`)
 		t.Cleanup(billing_setting.ResetNovelAIPricingForTest)

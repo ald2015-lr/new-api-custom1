@@ -71,12 +71,23 @@ type Subscription struct {
 // SubscriptionUsage is the V5 usage allowance of a NovelAI Opus account: the
 // share of the regular bar left (Percent, 0 to 100 and above) and of the
 // bought Extra Usage (PurchasedPercent), and Negative once NovelAI counts it
-// as used up (isNegative), when its V5 images cost Anlas.
+// as used up (isNegative), when its V5 images cost Anlas. RefillPeriod is how
+// long the bar takes to refill by one percent (timeUntilNextPercent, in
+// seconds, as NovelAI's community clients read it), 0 when the read names
+// none, one past maxRefillPeriod, or 0 (the bar does not refill now).
 type SubscriptionUsage struct {
 	Percent          float64
 	PurchasedPercent float64
 	Negative         bool
+	RefillPeriod     time.Duration
 }
+
+// maxRefillPeriod bounds a refill period the relay takes from a read: a
+// longer one (or one in another unit) is not believed.
+const maxRefillPeriod = 30 * 24 * time.Hour
+
+// v5RecoveryMax bounds the wait V5Recovery tells.
+const v5RecoveryMax = 7 * 24 * time.Hour
 
 // v5AllowanceMargin is how much of the allowance must be left for a V5 image
 // to count as free: the bar only shows whole percents and one image can take
@@ -93,6 +104,27 @@ const v5AllowanceNearPercent = 6
 // known, not negative, and at least v5AllowanceMargin percent is left.
 func (s *Subscription) V5Available() bool {
 	return s != nil && s.Usage != nil && !s.Usage.Negative && s.Usage.Percent+s.Usage.PurchasedPercent >= v5AllowanceMargin
+}
+
+// V5Recovery is about how long until the account's V5 images are free again
+// (V5Available) at the refill rate its read shows; ok is false when they are
+// free now, when the rate is unknown or the bar does not refill, when the
+// read contradicts itself (a positive bar NovelAI counts as used up, as
+// withV5UsedUp records a refused V5 image), and past v5RecoveryMax. A
+// negative bar counts at most 0, the bought share at least 0.
+func (s *Subscription) V5Recovery() (time.Duration, bool) {
+	if !s.Opus() || s.Usage == nil || s.V5Available() || s.Usage.RefillPeriod <= 0 {
+		return 0, false
+	}
+	if s.Usage.Negative && s.Usage.Percent > 0 {
+		return 0, false
+	}
+	level := s.Usage.Percent + max(0, s.Usage.PurchasedPercent)
+	seconds := (v5AllowanceMargin - level) * s.Usage.RefillPeriod.Seconds()
+	if !(seconds > 0) || seconds > v5RecoveryMax.Seconds() {
+		return 0, false
+	}
+	return time.Duration(seconds * float64(time.Second)), true
 }
 
 // withV5UsedUp is the account with its V5 allowance used up (Negative), the
@@ -215,9 +247,15 @@ func FetchSubscription(ctx context.Context, baseURL, key string, setting dto.Cha
 		Percent          *float64 `json:"percent"`
 		PurchasedPercent *float64 `json:"purchasedPercent"`
 		IsNegative       *bool    `json:"isNegative"`
+		// Decoded on its own: an odd period leaves the usage readable.
+		TimeUntilNextPercent common.RawMessage `json:"timeUntilNextPercent"`
 	}
 	if common.Unmarshal(account.Usage, &usage) == nil && usage.Percent != nil && usage.PurchasedPercent != nil && usage.IsNegative != nil {
 		subscription.Usage = &SubscriptionUsage{Percent: *usage.Percent, PurchasedPercent: *usage.PurchasedPercent, Negative: *usage.IsNegative}
+		var seconds *float64
+		if common.Unmarshal(usage.TimeUntilNextPercent, &seconds) == nil && seconds != nil && *seconds > 0 && *seconds <= maxRefillPeriod.Seconds() {
+			subscription.Usage.RefillPeriod = time.Duration(*seconds * float64(time.Second))
+		}
 	}
 	var steps struct {
 		Fixed     common.RawMessage `json:"fixedTrainingStepsLeft"`

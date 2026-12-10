@@ -272,9 +272,10 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 // keysToTry are the keys of choice the request may still go to in the
 // attempt: not tried yet, and on NovelAI's own host not known to be unable
 // to pay for it from what is stored (a 402's mark, the account read that
-// stands), with preferred at the distributor's pick while it is among them,
-// ranked for the call there (keyRank); and the keys it skips for that, with
-// why.
+// stands), or with the free allowance only not known to be unable to make
+// its free form free (freeOnlyBlocked), with preferred at the distributor's
+// pick while it is among them, ranked for the call there (keyRank); and the
+// keys it skips for that, with why.
 func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (keyChoice, []keyTry) {
 	candidates := keyChoice{preferred: -1, mode: choice.mode}
 	var skipped []keyTry
@@ -283,7 +284,18 @@ func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (ke
 			continue
 		}
 		if official {
-			if why := keyCannotPay(a.call, storedAccount(key.key), key.key); why != "" {
+			var why string
+			if a.freeOnly {
+				// No key a 402 or the standing read (a failed one too) shows
+				// cannot generate the free form free.
+				why = noFreeForm(a.call, nil, key.key)
+				if read, standing := standingRead(key.key); why == "" && standing {
+					why = freeOnlyBlocked(a.call, read.subscription, read.failure, key.key)
+				}
+			} else {
+				why = keyCannotPay(a.call, storedAccount(key.key), key.key)
+			}
+			if why != "" {
 				skipped = append(skipped, keyTry{key: key, outcome: "skipped: " + why, why: why})
 				continue
 			}

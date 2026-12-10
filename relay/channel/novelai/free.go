@@ -554,9 +554,10 @@ func (p *freePlan) seedOf(call int) int64 {
 // (novelAIMask), which reports a mask with no white 8x8 block left. A mask
 // with a fully transparent pixel is not read, as novelAIMask would read it in
 // OpenAI's convention, the reverse of a native client's. Its memory comes from
-// imageWork as the request builder's does; ctx bounds the wait.
+// imageWork as the request builder's does; ctx bounds the wait. Inputs
+// prepared once are not prepared again.
 func (p *freePlan) prepareInputs(ctx context.Context) error {
-	if !p.resizeImage {
+	if !p.resizeImage || p.image != "" {
 		return nil
 	}
 	imageData, sourceHeader, err := inlineImage(p.parameterValue("image"))
@@ -918,6 +919,9 @@ func (a *Adaptor) noAnlasError(c *gin.Context, info *relaycommon.RelayInfo, hold
 	if a.account != nil && a.account.Usage != nil {
 		usage := a.account.Usage
 		detail += fmt.Sprintf("; its V5 allowance read percent %g, purchasedPercent %g, isNegative %t", usage.Percent, usage.PurchasedPercent, usage.Negative)
+		if usage.RefillPeriod > 0 {
+			detail += fmt.Sprintf(", %g seconds per percent", usage.RefillPeriod.Seconds())
+		}
 	}
 	if holdsKey {
 		logger.LogWarn(c, common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", info.ChannelId, info.ChannelMultiKeyIndex, detail))
@@ -1104,7 +1108,7 @@ func (a *Adaptor) freeCall(c *gin.Context, info *relaycommon.RelayInfo, body []b
 // canvas, steps and seeds, the usage of counted, the request JSON without
 // images), what the consume log notes, and the admins' diagnostic.
 func (a *Adaptor) servedFree(c *gin.Context, info *relaycommon.RelayInfo, plan *freePlan, delivered int, counted []byte, diagnostic, stopped string) {
-	a.free = freeOutcome{served: true, asked: plan.samples, delivered: delivered, oneByOne: plan.calls > 1, enhanceMaxOff: plan.enhanceMax, tokens: RequestTokens(counted)}
+	a.free = freeOutcome{served: true, freeOnly: a.freeOnly, asked: plan.samples, delivered: delivered, oneByOne: plan.calls > 1, enhanceMaxOff: plan.enhanceMax, tokens: RequestTokens(counted)}
 	if a.call != nil {
 		// One image a call, of the free canvas and steps.
 		shape := a.call.freeForm()
@@ -1132,12 +1136,21 @@ func (a *Adaptor) servedFree(c *gin.Context, info *relaycommon.RelayInfo, plan *
 			}
 		}
 	}
-	message := fmt.Sprintf("%s: %s, %d of %d images", diagnostic, a.freeChanges(plan), delivered, plan.samples)
+	changes := a.freeChanges(plan)
+	if changes == "" {
+		// A request of the free allowance only already within the free limits.
+		changes = "no change"
+	}
+	message := fmt.Sprintf("%s: %s, %d of %d images", diagnostic, changes, delivered, plan.samples)
 	if stopped != "" {
 		message += "; stopped: " + stopped
 	}
+	code, path := "novelai_free_fallback", "free"
+	if a.freeOnly {
+		code, path = "novelai_free_only", "free only"
+	}
 	info.RecordConversionDiagnostics(c, []types.ConversionDiagnostic{{
-		Code: "novelai_free_fallback", Path: "free", Severity: types.ConversionDiagnosticWarning,
+		Code: code, Path: path, Severity: types.ConversionDiagnosticWarning,
 		From: info.RelayFormat, To: relayconstant.RelayFormatNovelAI, Message: message,
 	}})
 }
@@ -1180,10 +1193,11 @@ func freeAnswer(images [][]byte, asJSON bool) ([]byte, string, error) {
 	return archive.Bytes(), "application/x-zip-compressed", nil
 }
 
-// freeOutcome is what the free fallback did for a request it served, for its
-// consume log and its usage.
+// freeOutcome is what the free fallback, or the free allowance only
+// (freeOnly), did for a request it served, for its consume log and its
+// usage.
 type freeOutcome struct {
-	served bool
+	served, freeOnly bool
 	// from and to are the canvas as asked and as generated, "" when the
 	// canvas stayed; stepsFrom and stepsTo the steps, 0 when they stayed.
 	from, to           string
@@ -1196,13 +1210,17 @@ type freeOutcome struct {
 }
 
 // notes are the consume log's notes of a served request: what changed, never
-// why (no note names the account's Anlas or the free limits). They stay when
-// the client left: they explain the charge.
+// why (no note names the account's Anlas or the free limits), after "Free
+// allowance only" for a token that chose it. They stay when the client left:
+// they explain the charge.
 func (o freeOutcome) notes() []*common.Message {
 	if !o.served {
 		return nil
 	}
 	var notes []*common.Message
+	if o.freeOnly {
+		notes = append(notes, common.NewMessage("Free allowance only"))
+	}
 	if o.from != "" {
 		notes = append(notes, common.NewMessage("Size {{from}} → {{to}}", map[string]any{"from": o.from, "to": o.to}))
 	}
