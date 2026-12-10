@@ -3822,6 +3822,10 @@ type hdUpstream struct {
 	subscription      string
 	subscriptions     map[string]string
 	subscriptionReads int
+	// readKeys are the keys of the account reads, in order; onRead, when
+	// set, runs before a read is answered.
+	readKeys []string
+	onRead   func(r *http.Request, key string)
 }
 
 // answerKeySubscriptions makes the account reads of each key answer its
@@ -3892,13 +3896,19 @@ func newHDUpstream(t *testing.T) (*hdUpstream, *httptest.Server) {
 
 func (u *hdUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/user/subscription" {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		u.mu.Lock()
 		u.subscriptionReads++
+		u.readKeys = append(u.readKeys, key)
 		subscription := u.subscription
-		if keyed, ok := u.subscriptions[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]; ok {
+		if keyed, ok := u.subscriptions[key]; ok {
 			subscription = keyed
 		}
+		onRead := u.onRead
 		u.mu.Unlock()
+		if onRead != nil {
+			onRead(r, key)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if subscription == "" {
 			w.WriteHeader(http.StatusNotFound)
@@ -7119,7 +7129,11 @@ func multiKeyMeta(t *testing.T, server *httptest.Server, id, pick int, settings 
 // reached NovelAI, a full line on every other key and a client that leaves
 // end the attempt as before, and no slot stays held. The admins'
 // diagnostic and the server log name each key by its index; the user's
-// log names neither keys nor Anlas.
+// log names neither keys nor Anlas. A key taken as one that may generate the
+// call free whose read shows it costing Anlas waits, released, for the keys
+// not known to cost Anlas for it: the request is served on the first whose
+// read shows it free, and pays as asked on the first key put off only when
+// none does, each key read once in the attempt.
 func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 	resetGenerationQueue(t)
 	resetFree(t)
@@ -7786,6 +7800,214 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		assert.Equal(t, map[string]int{"unlimited_image": 1, "hd": 1}, kinds)
 		assert.True(t, bill.ActualUSD().LessThanOrEqual(bill.ReservedAmount()), "the reservation covers HD")
 	})
+
+	// V5 within the free limits: free on an Opus account with its V5
+	// allowance, 30 Anlas on one without.
+	const v5 = `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024","steps":28}`
+	const putOff = "the call costs Anlas on its account, so it goes after the keys that may generate it free"
+	usedUp, allowance := opus(1000, 0, true), opus(0, 50, false)
+	// read lists the account reads since the first before, each by its
+	// key's index among keys.
+	read := func(keys []string, before int) []int {
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		var read []int
+		for _, key := range upstream.readKeys[before:] {
+			read = append(read, slices.Index(keys, key))
+		}
+		return read
+	}
+	billed := func(run hdRun) map[string]int {
+		bill := run.info.ProviderBill
+		require.True(t, bill.Settled)
+		kinds := map[string]int{}
+		for _, item := range bill.Items {
+			kinds[item.Kind] += item.Count
+		}
+		return kinds
+	}
+
+	t.Run("a key whose read shows the call costing Anlas waits for the keys that may generate it free", func(t *testing.T) {
+		const refusal = "NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 0)"
+		for i, tc := range []struct {
+			name     string
+			accounts []string
+			pick     int
+			// refused are the keys that answer the base generation with
+			// NovelAI's 402.
+			refused []int
+			// expired reads stand no time: every key ranks as not read.
+			expired bool
+			read    []int
+			sent    []string
+			// served is the key that served, -1 for the no-Anlas 503.
+			served   int
+			kinds    map[string]int
+			failover string
+		}{
+			{"no read stands, the distributor picked a key without the V5 allowance: free on the next key",
+				[]string{usedUp, allowance, opus(1000, 50, false)}, 0, nil, false, []int{0, 1}, []string{"#1 1024x1024 steps 28 n 1"}, 1,
+				map[string]int{"v5_long_image": 1}, "key #0: " + putOff + "; key #1: served"},
+			{"free on the pick: no other key is read",
+				[]string{usedUp, allowance}, 1, nil, false, []int{1}, []string{"#1 1024x1024 steps 28 n 1"}, 1,
+				map[string]int{"v5_long_image": 1}, ""},
+			{"the allowance used up on every key: paid as asked on the first, each key read once",
+				[]string{usedUp, usedUp, usedUp}, 0, nil, true, []int{0, 1, 2}, []string{"#0 1024x1024 steps 28 n 1"}, 0,
+				map[string]int{"full_price_image": 1}, "key #0: " + putOff + "; key #1: " + putOff + "; key #2: " + putOff + "; key #0: served"},
+			{"NovelAI's 402 on the key whose read showed it free: paid as asked on the key put off",
+				[]string{usedUp, allowance}, 0, []int{1}, false, []int{0, 1}, []string{"#1 1024x1024 steps 28 n 1", "#0 1024x1024 steps 28 n 1"}, 0,
+				map[string]int{"full_price_image": 1}, "key #0: " + putOff + "; key #1: " + refusal + "; key #0: served"},
+			{"NovelAI's 402 on the first key put off: the next one",
+				[]string{usedUp, usedUp}, 0, []int{0}, false, []int{0, 1}, []string{"#0 1024x1024 steps 28 n 1", "#1 1024x1024 steps 28 n 1"}, 1,
+				map[string]int{"full_price_image": 1}, "key #0: " + putOff + "; key #1: " + putOff + "; key #0: " + refusal + "; key #1: served"},
+			{"NovelAI's 402 on every key put off: each sent the request once, then the no-Anlas 503",
+				[]string{usedUp, usedUp}, 0, []int{0, 1}, false, []int{0, 1}, []string{"#0 1024x1024 steps 28 n 1", "#1 1024x1024 steps 28 n 1"}, -1,
+				nil, "key #0: " + putOff + "; key #1: " + putOff + "; key #0: " + refusal + "; key #1: " + refusal},
+		} {
+			ttl := accountTTL
+			if tc.expired {
+				accountTTL = 0
+			}
+			keys := keySet("pst-fo-3a-"+strconv.Itoa(i), len(tc.accounts))
+			subscriptions := map[string]string{}
+			for j, key := range keys {
+				subscriptions[key] = tc.accounts[j]
+			}
+			upstream.answerKeySubscriptions(t, subscriptions)
+			answers := map[string]func(http.ResponseWriter, *http.Request, hdCall){}
+			for _, j := range tc.refused {
+				answers[keys[j]] = notEnoughAnlas(30, 0)
+			}
+			upstream.answerBase(t, keyAnswers(answers))
+			meta := multiKeyMeta(t, server, 964_190+i, tc.pick, plain, keys...)
+			reads, before := upstream.reads(), len(upstream.recorded())
+			run := runConverted(t, context.Background(), meta, "/v1/images/generations", v5, priced)
+			accountTTL = ttl
+
+			assert.Equal(t, tc.read, read(keys, reads), tc.name)
+			assert.Equal(t, tc.sent, sent(keys, before), tc.name)
+			assert.Equal(t, tc.failover, diagnostic(run, "novelai_key_failover"), tc.name)
+			for _, key := range keys {
+				assert.True(t, keyIsFree(key), tc.name)
+			}
+			if tc.served < 0 {
+				var apiErr *types.NewAPIError
+				require.ErrorAs(t, run.err, &apiErr, tc.name)
+				assert.Equal(t, types.ErrorCodeServiceQuotaExhausted, apiErr.GetErrorCode(), tc.name)
+				continue
+			}
+			require.NoError(t, run.err, tc.name)
+			assert.Equal(t, keys[tc.served], run.info.ApiKey, tc.name)
+			assert.Equal(t, tc.kinds, billed(run), "%s: billed by the key that served", tc.name)
+		}
+	})
+
+	t.Run("the key that may generate it free busy: the request waits in its line; full: paid at once", func(t *testing.T) {
+		keys := keySet("pst-fo-3a-busy", 2)
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: usedUp, keys[1]: allowance})
+		upstream.answerBase(t, hdAnswered)
+		giveUp := sync.OnceFunc(occupy(t, keys[1], 0))
+		t.Cleanup(giveUp)
+		meta := multiKeyMeta(t, server, 964_185, 0, plain, keys...)
+		reads, before := upstream.reads(), len(upstream.recorded())
+		done := make(chan hdRun, 1)
+		go func() { done <- runConverted(t, context.Background(), meta, "/v1/images/generations", v5, priced) }()
+		require.Eventually(t, func() bool { return waitingFor(keys[1]) == 1 }, 5*time.Second, 5*time.Millisecond, "waiting for the key that may generate it free")
+		assert.True(t, keyIsFree(keys[0]), "the key put off is released while the request waits")
+		giveUp()
+		var run hdRun
+		select {
+		case run = <-done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the request kept waiting")
+		}
+		require.NoError(t, run.err)
+		assert.Equal(t, []int{0, 1}, read(keys, reads))
+		assert.Equal(t, []string{"#1 1024x1024 steps 28 n 1"}, sent(keys, before))
+		assert.Equal(t, map[string]int{"v5_long_image": 1}, billed(run))
+		assert.Equal(t, "key #0: "+putOff+"; key #1: served", diagnostic(run, "novelai_key_failover"))
+
+		keys = keySet("pst-fo-3a-full", 2)
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: usedUp, keys[1]: allowance})
+		t.Cleanup(occupy(t, keys[1], 1))
+		settings := plain
+		settings.NovelAIQueueLimit = common.GetPointer(1)
+		meta = multiKeyMeta(t, server, 964_186, 0, settings, keys...)
+		reads, before = upstream.reads(), len(upstream.recorded())
+		run = runConverted(t, context.Background(), meta, "/v1/images/generations", v5, priced)
+		require.NoError(t, run.err)
+		assert.Equal(t, []int{0}, read(keys, reads), "the key with a full line is not read")
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1"}, sent(keys, before), "never released")
+		assert.Equal(t, 1, waitingFor(keys[1]))
+		assert.Equal(t, map[string]int{"full_price_image": 1}, billed(run))
+		assert.Empty(t, diagnostic(run, "novelai_key_failover"))
+	})
+
+	for i, during := range []string{"its wait for", "its account read of"} {
+		t.Run("a client that leaves during "+during+" the key that may generate it free", func(t *testing.T) {
+			keys := keySet("pst-fo-3a-left-"+strconv.Itoa(i), 2)
+			upstream.answerKeySubscriptions(t, map[string]string{keys[0]: usedUp, keys[1]: allowance})
+			upstream.answerBase(t, hdAnswered)
+			probing := func() bool { return waitingFor(keys[1]) == 1 }
+			if i == 0 {
+				t.Cleanup(occupy(t, keys[1], 0))
+			} else {
+				reading := make(chan struct{})
+				upstream.mu.Lock()
+				upstream.onRead = func(r *http.Request, key string) {
+					if key != keys[1] {
+						return
+					}
+					close(reading)
+					select {
+					case <-r.Context().Done():
+					case <-time.After(10 * time.Second):
+					}
+				}
+				upstream.mu.Unlock()
+				t.Cleanup(func() {
+					upstream.mu.Lock()
+					upstream.onRead = nil
+					upstream.mu.Unlock()
+				})
+				probing = func() bool {
+					select {
+					case <-reading:
+						return true
+					default:
+						return false
+					}
+				}
+			}
+			meta := multiKeyMeta(t, server, 964_187+i, 0, plain, keys...)
+			ctx, leave := context.WithCancel(context.Background())
+			defer leave()
+			before := len(upstream.recorded())
+			done := make(chan hdRun, 1)
+			go func() { done <- runConverted(t, ctx, meta, "/v1/images/generations", v5, priced) }()
+			require.Eventually(t, probing, 5*time.Second, 5*time.Millisecond, "probing the other key")
+			leave()
+			var run hdRun
+			select {
+			case run = <-done:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the request kept going")
+			}
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, run.err, &apiErr)
+			assert.Equal(t, types.ErrorCodeDoRequestFailed, apiErr.GetErrorCode())
+			assert.Equal(t, context.Canceled.Error(), apiErr.Error())
+			assert.False(t, types.IsSkipRetryError(apiErr), "nothing reached NovelAI")
+			assert.Empty(t, sent(keys, before))
+			assert.Equal(t, "key #0: "+putOff, diagnostic(run, "novelai_key_failover"))
+			assert.True(t, keyIsFree(keys[0]))
+			if i == 0 {
+				assert.Equal(t, 0, waitingFor(keys[1]), "it left the line")
+			} else {
+				assert.True(t, keyIsFree(keys[1]))
+			}
+		})
+	}
 }
 
 // A token that uses the free allowance only has its request turned into the

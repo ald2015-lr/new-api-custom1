@@ -101,6 +101,10 @@ type Adaptor struct {
 	accountNote string
 	pricing     billing_setting.NovelAIPricing
 	passes      passCounts
+	// keyReads are the account reads the attempt made, by key: a key held
+	// again in the attempt is judged by its standing read, or by the read
+	// the attempt made once that no longer stands, and never read twice.
+	keyReads map[string]accountRead
 	// freeOnly tells that the attempt uses NovelAI's free allowance only
 	// (the token's choice, FreeOnlyFor), and freePlan is its free form, nil
 	// until planned.
@@ -210,7 +214,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	}
 	a.hd, a.hdBlocked, a.releaseSlot, a.hdResult = nil, "", nil, hdOutcome{}
 	a.upscale, a.upscaleResult, a.free, a.servedShape = false, upscaleResult{}, freeOutcome{}, nil
-	a.call, a.account, a.accountNote, a.passes = nil, nil, "", passCounts{}
+	a.call, a.account, a.accountNote, a.passes, a.keyReads = nil, nil, "", passCounts{}, map[string]accountRead{}
 	a.pricing = billing_setting.GetNovelAIPricing()
 	a.freeOnly, a.freePlan = a.pricing.FreeOnlyFor(info.TokenNovelAIAnlas), nil
 	if a.generation != nil && isConvertedMode(info.RelayMode) {
@@ -302,10 +306,11 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // useKey makes the attempt's account and HD what the key the request holds
 // allows: the key's account read on NovelAI's own host while the attempt is
 // priced by the table, the free fallback is on or the request uses the free
-// allowance only (nil otherwise, accountNote says why), with its V5
-// allowance used up while a 402 marked the key for charging V5 images the
-// read prices free (the mark's v5NotFree), as the mark prices them and the
-// bill classifies them; and HD blocked on a key that cannot pay for it.
+// allowance only (nil otherwise, accountNote says why), read at most once
+// in the attempt (keyReads), with its V5 allowance used up while a 402
+// marked the key for charging V5 images the read prices free (the mark's
+// v5NotFree), as the mark prices them and the bill classifies them; and HD
+// blocked on a key that cannot pay for it.
 func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 	a.account, a.accountNote, a.hdBlocked = nil, "", ""
 	switch {
@@ -314,7 +319,15 @@ func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback && !a.freeOnly:
 		a.accountNote = "not needed"
 	default:
-		a.account, a.accountNote = readAccount(c, info)
+		if read, made := a.keyReads[info.ApiKey]; made {
+			if standing, ok := standingRead(info.ApiKey); ok {
+				read = standing
+			}
+			a.account, a.accountNote = read.subscription, read.failure
+		} else {
+			a.account, a.accountNote = readAccount(c, info)
+			a.keyReads[info.ApiKey] = accountRead{subscription: a.account, failure: a.accountNote}
+		}
 		if refusal, marked := baseRefused(info.ApiKey); marked && refusal.v5NotFree {
 			a.account = a.account.withV5UsedUp()
 		}

@@ -36,10 +36,12 @@ import (
 // sends each request to its least busy enabled key among those on which it
 // costs the account the least, as far as is known (keyRank): a key whose
 // account generates it free while that key's line has room, before a key
-// not read yet, and a key on which it costs Anlas last. Once every key has a
-// full line, a request fails at once with a 429 another channel may take
-// (ErrorCodeNovelAIKeyBusy, never a reason to disable the channel). A
-// NovelAI-compatible forwarder (any other host) queues for itself.
+// not read yet, and a key on which it costs Anlas last; a request a key's
+// read then shows costing Anlas goes on to the keys that may generate it
+// free first (sendOnChannelKeys). Once every key has a full line, a request
+// fails at once with a 429 another channel may take (ErrorCodeNovelAIKeyBusy,
+// never a reason to disable the channel). A NovelAI-compatible forwarder (any
+// other host) queues for itself.
 
 // generationKey is a key a generation can use: its index among the channel's
 // keys (0 on a single-key channel) and the key, which goes upstream and is
@@ -218,6 +220,18 @@ func enterGenerationLine(keys []generationKey, ranks []int, preferred int, mode 
 	ticket.element = line.waiting.PushBack(ticket.waiter)
 	ticket.position = line.waiting.Len()
 	return ticket, nil
+}
+
+// lineHasRoom tells that a request entering now could take one of keys or a
+// place in its line (enterGenerationLine): one is free or has fewer than
+// limit requests waiting. It takes nothing.
+func lineHasRoom(keys []generationKey, limit int) bool {
+	generationLinesMu.Lock()
+	defer generationLinesMu.Unlock()
+	return slices.ContainsFunc(keys, func(key generationKey) bool {
+		line, held := generationLines[sha256.Sum256([]byte(key.key))]
+		return !held || line.waiting.Len() < limit
+	})
 }
 
 // wait waits for the ticket's turn, until deadline and as long as ctx
