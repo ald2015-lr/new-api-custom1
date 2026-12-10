@@ -123,13 +123,13 @@ func TestNovelAINoAnlasMessages(t *testing.T) {
 		want     string
 		wait     string // the wait key of MsgNovelAIFreeOnlyV5Wait, at 3
 	}{
-		{"zh-CN", MsgNovelAINoAnlasV5, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。", ""},
+		{"zh-CN", MsgNovelAINoAnlasV5, "NovelAI 账号的 Anlas 已用完，V5 非 Anlas 额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。", ""},
 		{"zh-CN", MsgNovelAINoAnlas, "NovelAI 账号的 Anlas 已用完，这次请求需要 Anlas（例如精准参考、多张参考图、超大尺寸），暂时无法生成。", ""},
-		{"zh-TW", MsgNovelAINoAnlasV5, "NovelAI 帳號的 Anlas 已用完，V5 免費額度也已用完，暫時無法生成，請改用 V4.5 或更早的模型，或稍後再試。", ""},
+		{"zh-TW", MsgNovelAINoAnlasV5, "NovelAI 帳號的 Anlas 已用完，V5 非 Anlas 額度也已用完，暫時無法生成，請改用 V4.5 或更早的模型，或稍後再試。", ""},
 		{"en", MsgNovelAINoAnlas, "The NovelAI account is out of Anlas, and this request needs Anlas (for example Precise Reference, many reference images or a very large size), so it cannot be generated for now.", ""},
 		// The free allowance only: the V5 allowance back in about a wait.
-		{"zh-CN", MsgNovelAIFreeOnlyV5Wait, "V5 免费额度已用完，约 3 小时后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。", MsgNovelAIWaitHours},
-		{"zh-TW", MsgNovelAIFreeOnlyV5Wait, "V5 免費額度已用完，約 3 小時後恢復；可以改用 V4.5，或在令牌設定裡允許使用 Anlas。", MsgNovelAIWaitHours},
+		{"zh-CN", MsgNovelAIFreeOnlyV5Wait, "V5 非 Anlas 额度已用完，约 3 小时后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。", MsgNovelAIWaitHours},
+		{"zh-TW", MsgNovelAIFreeOnlyV5Wait, "V5 非 Anlas 額度已用完，約 3 小時後恢復；可以改用 V4.5，或在令牌設定裡允許使用 Anlas。", MsgNovelAIWaitHours},
 		{"en", MsgNovelAIFreeOnlyV5Wait, "The V5 free allowance is used up and should be back in about 3 min. You can use V4.5, or allow Anlas in the token settings.", MsgNovelAIWaitMinutes},
 	} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -240,7 +240,7 @@ func TestServerLogLanguage(t *testing.T) {
 	assert.Equal(t, "渠道 #3 开启了向 OpenAI 发送用户安全标识，但本次启动的加密密钥是随机的（没有设置 CRYPTO_SECRET 或 SESSION_SECRET，也没有使用数据库里保存的登录签名密钥），发送给 OpenAI 的标识重启后会改变", common.LogText("send_safety_identifier is on for channel #%d but the crypto secret is random for this start (no CRYPTO_SECRET or SESSION_SECRET, and no login signing key kept in the database is in use); the identifier sent to OpenAI changes after a restart", 3))
 	assert.Equal(t, "已设置 SESSION_SECRET：用它签名登录，「重启或更新后保持用户登录」开关不起作用", common.LogText("SESSION_SECRET is set: it signs logins, and the keep users signed in after restarts setting has no effect"))
 	assert.Equal(t, "重启或更新后保持用户登录：无法读取或保存登录签名密钥（sqlite error 1），本次启动使用随机密钥，所有用户现在要重新登录，下次重启后也要再登录一次", common.LogText("keep users signed in after restarts: could not load the login signing key (%s); this start uses a random key, so every user must sign in again now and after the next restart", "sqlite error 1"))
-	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 返回 402（Not enough Anlas），该请求约需 62 Anlas；改按 Opus 免费规格重发：1536x1536 → 1024x1024, steps 40 → 28",
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 返回 402（Not enough Anlas），该请求约需 62 Anlas；改按 Opus 基础规格重发：1536x1536 → 1024x1024, steps 40 → 28",
 		common.LogText("NovelAI channel #%d key #%d answered 402 (%s) to a request of about %d Anlas; sending it again within Opus's free limits: %s", 3, 1, "Not enough Anlas", 62, "1536x1536 → 1024x1024, steps 40 → 28"))
 	assert.Equal(t, "NovelAI 响应在发送 9459 字节后中断，按 1 张图片计费: context canceled",
 		common.LogText("NovelAI response stopped after %d bytes, billing %d images: %s", 9459, 1, "context canceled"))
@@ -252,13 +252,13 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("NovelAI channel #%d key #%d is out of Anlas and the request cannot be generated without them: %s", 3, 1, "NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 1)"))
 	assert.Equal(t, "NovelAI 渠道 #3 没有付得起这次请求的 KEY，这次请求不花 Anlas 无法生成：the account has 0 Anlas, the request costs about 30; another channel may serve it",
 		common.LogText("NovelAI channel #%d has no key that can pay the request, which cannot be generated without Anlas: %s", 3, "the account has 0 Anlas, the request costs about 30; another channel may serve it"))
-	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 Anlas 不足（the account has 1 Anlas, the request costs about 62），约需 62 Anlas 的请求直接按 Opus 免费规格发送：steps 40 → 28",
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 Anlas 不足（the account has 1 Anlas, the request costs about 62），约需 62 Anlas 的请求直接按 Opus 基础规格发送：steps 40 → 28",
 		common.LogText("NovelAI channel #%d key #%d is out of Anlas (%s), sending a request of about %d Anlas within Opus's free limits directly: %s", 3, 1, "the account has 1 Anlas, the request costs about 62", 62, "steps 40 → 28"))
 	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #1 付不起这次请求（NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 0)），改用渠道的其他 KEY",
 		common.LogText("NovelAI channel #%d key #%d cannot pay the request (%s), trying another key of the channel", 3, 1, "NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 0)"))
 	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #0 已跳过：the account has 5 Anlas, the request costs about 62",
 		common.LogText("NovelAI channel #%d key #%d skipped: %s", 3, 0, "the account has 5 Anlas, the request costs about 62"))
-	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #0 上这次请求要花 Anlas，先试渠道里可能免费出图的其他 KEY",
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #0 上这次请求要花 Anlas，先试渠道里可能不花 Anlas 出图的其他 KEY",
 		common.LogText("NovelAI channel #%d key #%d: the request costs Anlas there, so the channel's keys that may generate it free are tried first", 3, 0))
 	assert.Equal(t, "读取 NovelAI 渠道 #3 的 KEY #1 的账户信息失败，图片按 Anlas 计价：HTTP 401",
 		common.LogText("NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s", 3, 1, "HTTP 401"))
