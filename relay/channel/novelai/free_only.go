@@ -42,7 +42,9 @@ import (
 // account read is not an active Opus subscription, shows the V5 allowance
 // used up for a V5 model, or failed; a key not read yet is held and read
 // first. NovelAI's 402 to the free form marks the key as any 402 does and
-// moves the request to the channel's next key, never to a paid form. Once no
+// moves the request to the channel's next key, never to a paid form; part way
+// through a split it moves the images not made yet, with their seeds, and
+// once no key takes them the images made are delivered and billed. Once no
 // key can, the attempt fails with new-api's own 503, which the relay may
 // retry on another channel and which never disables the channel or a key;
 // for a V5 model whose allowance the accounts show used up it says about
@@ -62,8 +64,11 @@ const freeOnlyDiagnostic = "novelai_free_only_refused"
 // allowance only, as its free form, to the first of the channel's keys whose
 // account generates it free, and returns NovelAI's answer with the release
 // of the key that gave it. The answer is never NovelAI's 402: the request
-// fails with freeOnlyRequestRefusal or freeOnlyKeysRefusal instead. On an
-// error every key it held is released.
+// fails with freeOnlyRequestRefusal or freeOnlyKeysRefusal instead. A 402 to
+// a later call of a split marks the key as any 402 does and sends the rest
+// of the images, with their own seeds, to the channel's next key; once no key
+// takes them, the answer is the images made, with no release: no key gave
+// it. On an error every key it held is released.
 func (a *Adaptor) sendFreeOnly(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*http.Response, func(), error) {
 	ctx := c.Request.Context()
 	call := a.call
@@ -107,6 +112,8 @@ func (a *Adaptor) sendFreeOnly(c *gin.Context, info *relaycommon.RelayInfo, requ
 	choice := channelKeyChoice(info)
 	deadline := time.Now().Add(generationMaxWait)
 	var tries []keyTry
+	// stopped is why the rest of a split a key refused were not made.
+	stopped := ""
 	for {
 		candidates, skipped := a.keysToTry(choice, tries, official)
 		for _, skip := range skipped {
@@ -117,11 +124,19 @@ func (a *Adaptor) sendFreeOnly(c *gin.Context, info *relaycommon.RelayInfo, requ
 			break
 		}
 		if len(tries) > 0 && ctx.Err() != nil {
+			if len(plan.made) > 0 {
+				stopped = "the client left"
+				break
+			}
 			a.recordKeyTries(c, info, choice, tries)
 			return nil, nil, clientLeftError(ctx.Err())
 		}
 		release, apiErr := holdGeneration(c, info, candidates, deadline)
 		if apiErr != nil {
+			if len(plan.made) > 0 {
+				stopped = "no key took the rest: " + apiErr.Error()
+				break
+			}
 			a.recordKeyTries(c, info, choice, tries)
 			return nil, nil, apiErr
 		}
@@ -149,10 +164,15 @@ func (a *Adaptor) sendFreeOnly(c *gin.Context, info *relaycommon.RelayInfo, requ
 			return nil, nil, err
 		case resp.StatusCode == http.StatusPaymentRequired:
 			// The key cannot make the free form free: marked as any 402
-			// marks it, and never sent a paid form.
+			// marks it, and never sent a paid form. A split goes on from
+			// the images it made.
 			try.refused = keepAnswer(resp)
 			try.why = a.noteRefusal(c, info, try.refused)
 			try.outcome = try.why
+			if len(plan.made) > 0 {
+				try.outcome = fmt.Sprintf("%s after %d of %d images", try.why, len(plan.made), plan.calls)
+				stopped = try.why
+			}
 			tries = append(tries, try)
 			release()
 			continue
@@ -165,6 +185,16 @@ func (a *Adaptor) sendFreeOnly(c *gin.Context, info *relaycommon.RelayInfo, requ
 		return resp, release, nil
 	}
 	a.recordKeyTries(c, info, choice, tries)
+	if len(plan.made) > 0 {
+		// The keys refused the rest of a split: the images made are billed
+		// and delivered.
+		counted, err := plan.requestJSON(0, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		resp, err := a.madeAnswer(c, info, plan, counted, "free allowance only", stopped)
+		return resp, nil, err
+	}
 	return nil, nil, a.freeOnlyKeysRefusal(c, info, choice, tries)
 }
 

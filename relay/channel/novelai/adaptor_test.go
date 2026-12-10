@@ -8019,6 +8019,90 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		}
 	})
 
+	// refusedForAMinute tells that a refusal put key behind the channel's
+	// other keys (noteGenerationAnswer).
+	refusedForAMinute := func(key string) bool {
+		generationLinesMu.Lock()
+		defer generationLinesMu.Unlock()
+		_, refused := generationRefused[sha256.Sum256([]byte(key))]
+		return refused
+	}
+	// refusesAfterFirst answers the first free call on key with images and
+	// the later ones with NovelAI's 402, every call on another key with
+	// images.
+	refusesAfterFirst := func(key string) func(http.ResponseWriter, *http.Request, hdCall) {
+		var mu sync.Mutex
+		calls := 0
+		return func(w http.ResponseWriter, r *http.Request, call hdCall) {
+			if strings.TrimPrefix(call.authorization, "Bearer ") != key {
+				hdAnswered(w, r, call)
+				return
+			}
+			mu.Lock()
+			calls++
+			first := calls == 1
+			mu.Unlock()
+			if first {
+				hdAnswered(w, r, call)
+				return
+			}
+			notEnoughAnlas(30, 1)(w, r, call)
+		}
+	}
+
+	t.Run("NovelAI's 402 part way through a split sends the rest to the next key, with their seeds", func(t *testing.T) {
+		keys := keySet("pst-fonly-mid-402", 2)
+		upstream.answerKeySubscriptions(t, map[string]string{keys[0]: opus(40, false, 0), keys[1]: opus(40, false, 0)})
+		upstream.answerBase(t, refusesAfterFirst(keys[0]))
+		meta := multiKeyMeta(t, server, 964_303, 0, dto.ChannelOtherSettings{}, keys...)
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), meta, "/v1/images/generations",
+			`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024","n":2,"seed":42}`, freeOnly)
+
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1", "#0 1024x1024 steps 28 n 1", "#1 1024x1024 steps 28 n 1"}, sent(keys, before))
+		calls := upstream.recorded()[before:]
+		assert.Equal(t, []any{42.0, 43.0, 43.0}, []any{calls[0].parameter("seed"), calls[1].parameter("seed"), calls[2].parameter("seed")}, "the second image keeps its seed")
+		_, images := run.images(t)
+		assert.Len(t, images, 2)
+		assert.Equal(t, 2, run.info.SettledImageCount())
+		assert.Equal(t, map[string]int{"v5_long_image": 2}, kinds(run.info.ProviderBill))
+		assert.Equal(t, []*common.Message{freeAllowanceOnly, common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2})}, run.adaptor.ConsumeLogContent())
+		refusal, marked := baseRefused(keys[0])
+		require.True(t, marked, "the next V5 request skips the key")
+		assert.True(t, refusal.v5NotFree)
+		assert.True(t, refusedForAMinute(keys[0]))
+		assert.False(t, refusedForAMinute(keys[1]))
+		assert.Equal(t, keys[1], run.info.ApiKey)
+		assert.Equal(t, "key #0: NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 1) after 1 of 2 images; key #1: served", diagnostic(run, "novelai_key_failover"))
+		for _, key := range keys {
+			assert.True(t, keyIsFree(key), key)
+		}
+	})
+
+	t.Run("when no other key takes the rest of a split, the images made are delivered and billed", func(t *testing.T) {
+		const key = "pst-fonly-mid-402-alone"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		upstream.answerBase(t, refusesAfterFirst(key))
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/images/generations",
+			`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024","n":2}`, freeOnly)
+
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		assert.Equal(t, []string{"#0 1024x1024 steps 28 n 1", "#0 1024x1024 steps 28 n 1"}, sent([]string{key}, before), "never a paid form")
+		_, images := run.images(t)
+		assert.Len(t, images, 1)
+		assert.Equal(t, map[string]int{"v5_long_image": 1}, kinds(run.info.ProviderBill))
+		assert.Equal(t, []*common.Message{freeAllowanceOnly, common.NewMessage("{{count}} of {{total}} images generated", map[string]any{"count": 1, "total": 2})}, run.adaptor.ConsumeLogContent())
+		assert.Equal(t, "free allowance only: 2 images one at a time, 1 of 2 images; stopped: NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 1)", diagnostic(run, "novelai_free_only"))
+		_, marked := baseRefused(key)
+		assert.True(t, marked)
+		assert.True(t, refusedForAMinute(key), "the answer delivered is no key's: the refusal stands")
+		assert.True(t, keyIsFree(key))
+	})
+
 	for _, tc := range []struct {
 		name, language string
 		periods        [2]float64

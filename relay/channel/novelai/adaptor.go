@@ -254,12 +254,20 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		}
 		a.hd, a.hdBlocked, a.upscale = nil, "", false
 	}
+	// No release: the images of a split whose keys refused the rest, an
+	// answer no key gave (sendFreeOnly), their refusals noted.
+	keyless := release == nil
+	if keyless {
+		release = func() {}
+	}
 	holdsKey := a.hd != nil && a.hdBlocked == "" || a.upscale
 	if holdsKey {
 		a.releaseSlot = release
 	}
 	if isNovelAIImageHost(info.ChannelBaseUrl) {
-		noteGenerationAnswer(c, info, resp.StatusCode)
+		if !keyless {
+			noteGenerationAnswer(c, info, resp.StatusCode)
+		}
 		// The key is free for the next in line once NovelAI's answer
 		// arrived, whatever the client still has to receive; with HD or the
 		// upscale, once their last answer arrived.

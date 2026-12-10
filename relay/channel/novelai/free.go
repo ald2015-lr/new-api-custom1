@@ -162,6 +162,13 @@ type freePlan struct {
 	// anlas is about what the request as sent costs an Opus account
 	// (opusAnlas).
 	anlas int
+	// made are the images a split's calls made so far, in call order, of
+	// madeBytes in all, the last answered to madeBy: with the free allowance
+	// only, the rest of a split a key refused with 402 goes on another key of
+	// the channel from the next call (sendFreeOnly).
+	made      [][]byte
+	madeBytes int
+	madeBy    *http.Request
 }
 
 // freeForm is a native client's multipart form: its boundary and its parts
@@ -968,13 +975,16 @@ func (a *Adaptor) freeChanges(plan *freePlan) string {
 // refused the request as sent (refused, its answer kept) or at once while the
 // key is out of Anlas (refused nil), and returns the answer the relay goes on
 // with. One call returns NovelAI's own answer, its stream included; a split
-// reads each answer and returns its images as one answer (freeAnswer). A
+// reads each answer and returns its images as one answer (madeAnswer),
+// starting from the call after the images it made before (plan.made). A
 // first call NovelAI does not answer with images is a freeFailure after a
 // refusal, and on the direct path that call's own answer (errFreeUnprepared
 // when it could not be built); a later one ends the split with the images
-// made so far. A first call that failed on its way to NovelAI returns the
-// send's error, which DoRequest settles as any send's. diagnostic begins the
-// admins' diagnostic of a served request.
+// made so far, but for NovelAI's 402 with the free allowance only: that
+// answer is returned, the images made kept in plan, for the caller to send
+// the rest on the channel's next key. A first call that failed on its way to
+// NovelAI returns the send's error, which DoRequest settles as any send's.
+// diagnostic begins the admins' diagnostic of a served request.
 func (a *Adaptor) serveFree(c *gin.Context, info *relaycommon.RelayInfo, plan *freePlan, refused *keptAnswer, diagnostic string) (*http.Response, error) {
 	ctx := c.Request.Context()
 	failed := func(reason string) (*http.Response, error) {
@@ -994,15 +1004,15 @@ func (a *Adaptor) serveFree(c *gin.Context, info *relaycommon.RelayInfo, plan *f
 		// The calls of a split go to /ai/generate-image.
 		a.streamed = false
 	}
-	var images [][]byte
-	var request *http.Request
-	held, stopped := 0, ""
-	for call := range plan.calls {
+	// Each call that answered made one image: the next call is the image
+	// after the last made, 0 for the request's first.
+	stopped := ""
+	for call := len(plan.made); call < plan.calls; call++ {
 		if call > 0 && ctx.Err() != nil {
 			stopped = "the client left"
 			break
 		}
-		if held >= responseLimit {
+		if plan.madeBytes >= responseLimit {
 			stopped = fmt.Sprintf("the images reached %d bytes", responseLimit)
 			break
 		}
@@ -1020,7 +1030,10 @@ func (a *Adaptor) serveFree(c *gin.Context, info *relaycommon.RelayInfo, plan *f
 			return nil, err
 		case err != nil:
 			stopped = "the call failed: " + err.Error()
-		case answer != nil && call == 0 && refused == nil:
+		case answer != nil && call == 0 && refused == nil,
+			answer != nil && a.freeOnly && answer.status == http.StatusPaymentRequired:
+			// The caller reads it: with the free allowance only a 402 sends
+			// the rest of a split to the channel's next key.
 			return answer.response(), nil
 		case answer != nil && call == 0:
 			return failed(fmt.Sprintf("NovelAI answered HTTP %d: %s", answer.status, upstreamMessage(answer.body)))
@@ -1055,13 +1068,20 @@ func (a *Adaptor) serveFree(c *gin.Context, info *relaycommon.RelayInfo, plan *f
 		if len(parsed) > 1 {
 			logger.LogDebug(c, "NovelAI free call %d answered %d images, keeping the first", call+1, len(parsed))
 		}
-		images, held, request = append(images, parsed[0]), held+len(parsed[0]), resp.Request
+		plan.made, plan.madeBytes, plan.madeBy = append(plan.made, parsed[0]), plan.madeBytes+len(parsed[0]), resp.Request
 	}
-	if len(images) < plan.calls {
-		logger.LogWarn(c, common.LogText("NovelAI free fallback of channel #%d key #%d stopped after %d of %d images: %s", info.ChannelId, info.ChannelMultiKeyIndex, len(images), plan.calls, stopped))
+	return a.madeAnswer(c, info, plan, counted, diagnostic, stopped)
+}
+
+// madeAnswer records a split whose calls made plan.made, stopped being why
+// the rest were not made ("" when none is missing), and returns its images as
+// one answer (freeAnswer). counted is the free body the request counts as.
+func (a *Adaptor) madeAnswer(c *gin.Context, info *relaycommon.RelayInfo, plan *freePlan, counted []byte, diagnostic, stopped string) (*http.Response, error) {
+	if len(plan.made) < plan.calls {
+		logger.LogWarn(c, common.LogText("NovelAI free calls of channel #%d key #%d stopped after %d of %d images: %s", info.ChannelId, info.ChannelMultiKeyIndex, len(plan.made), plan.calls, stopped))
 	}
-	a.servedFree(c, info, plan, len(images), counted, diagnostic, stopped)
-	body, contentType, err := freeAnswer(images, plan.answerJSON)
+	a.servedFree(c, info, plan, len(plan.made), counted, diagnostic, stopped)
+	body, contentType, err := freeAnswer(plan.made, plan.answerJSON)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 	}
@@ -1070,7 +1090,7 @@ func (a *Adaptor) serveFree(c *gin.Context, info *relaycommon.RelayInfo, plan *f
 		Header:        http.Header{"Content-Type": {contentType}, "Content-Length": {strconv.Itoa(len(body))}},
 		Body:          io.NopCloser(bytes.NewReader(body)),
 		ContentLength: int64(len(body)),
-		Request:       request,
+		Request:       plan.madeBy,
 	}, nil
 }
 
