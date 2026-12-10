@@ -7930,6 +7930,30 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		assert.Equal(t, "free allowance only: no change, 1 of 1 images", diagnostic(run, "novelai_free_only"))
 	})
 
+	t.Run("a chat asking for HD gets its images one at a time, without HD", func(t *testing.T) {
+		const key = "pst-fonly-chat"
+		upstream.answerSubscription(t, opus(40, false, 0))
+		before := len(upstream.recorded())
+		run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/chat/completions",
+			`{"model":"nai-diffusion-4-5-full","size":"832x1216","n":2,"hd":true,"messages":[{"role":"user","content":"1girl"}]}`, freeOnly)
+
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		assert.Equal(t, []string{"#0 832x1216 steps 28 n 1", "#0 832x1216 steps 28 n 1"}, sent([]string{key}, before), "no enhance")
+		for _, call := range upstream.recorded()[before:] {
+			assert.Equal(t, generateImagePath, call.path)
+		}
+		var response dto.OpenAITextResponse
+		require.NoError(t, common.Unmarshal(run.recorder.Body.Bytes(), &response))
+		assert.Equal(t, 2, strings.Count(response.Choices[0].Message.StringContent(), "![image](data:image/png;base64,"))
+		assert.Equal(t, []*common.Message{
+			freeAllowanceOnly,
+			common.NewMessage("{{count}} images generated one at a time", map[string]any{"count": 2}),
+			common.NewMessage("HD unavailable, delivered at the standard size"),
+		}, run.adaptor.ConsumeLogContent())
+		assert.Equal(t, map[string]int{"unlimited_image": 2}, kinds(run.info.ProviderBill))
+	})
+
 	t.Run("HD and the upscale, which spend Anlas, are skipped", func(t *testing.T) {
 		const key = "pst-fonly-hd"
 		upstream.answerSubscription(t, opus(40, false, 0))
