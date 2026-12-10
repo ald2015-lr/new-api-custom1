@@ -58,6 +58,14 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   Sheet,
   SheetClose,
   SheetContent,
@@ -236,6 +244,14 @@ export function ApiKeysMutateDrawer({
   const schema = useMemo(
     () => getApiKeyFormSchema(t, maxAutoGroups),
     [t, maxAutoGroups]
+  )
+  const novelAIAnlasOptions = useMemo(
+    () => [
+      { value: 'site', label: t('Follow site default') },
+      { value: 'free_only', label: t('Free allowance only') },
+      { value: 'allow_anlas', label: t('Allow Anlas') },
+    ],
+    [t]
   )
 
   const form = useForm<ApiKeyFormValues>({
@@ -720,6 +736,45 @@ export function ApiKeysMutateDrawer({
                         onCheckedChange={field.onChange}
                       />
                     </FormControl>
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='novelai_anlas'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('NovelAI Anlas')}</FormLabel>
+                    <Select
+                      items={novelAIAnlasOptions}
+                      onValueChange={(value) => {
+                        if (value === null) return
+                        field.onChange(value)
+                      }}
+                      value={field.value}
+                    >
+                      <FormControl>
+                        <SelectTrigger>
+                          <SelectValue />
+                        </SelectTrigger>
+                      </FormControl>
+                      <SelectContent alignItemWithTrigger={false}>
+                        <SelectGroup>
+                          {novelAIAnlasOptions.map((option) => (
+                            <SelectItem key={option.value} value={option.value}>
+                              {option.label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                    <FormDescription>
+                      {t(
+                        "Free allowance only: NovelAI images are generated within NovelAI Opus's free limits (up to 1 MP and 28 steps, one image per call, no HD or upscale) and never spend Anlas; a request that needs Anlas is refused at no charge. Allow Anlas: larger, longer or more images are billed by the Anlas they cost."
+                      )}
+                    </FormDescription>
+                    <FormMessage />
                   </FormItem>
                 )}
               />

@@ -129,6 +129,11 @@ export const STATIC_I18N_KEYS = [
   '{{count}} images generated one at a time',
   '{{count}} of {{total}} images generated',
   'Enhance Max turned off',
+  // The consume log's first note of a request of a token that uses the
+  // NovelAI free allowance only, and the token API's refusal of a choice
+  // that is not one of the token's NovelAI Anlas choices.
+  'Free allowance only',
+  'Invalid NovelAI Anlas choice',
   // NovelAI price table (system settings): the rows' labels, descriptions
   // and units (NOVELAI_PRICE_ROWS) and the section's save label.
   'Save NovelAI pricing',

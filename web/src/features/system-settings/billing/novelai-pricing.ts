@@ -135,6 +135,7 @@ export type NovelAIPricingFormInput = {
   enabled: boolean
   min_group_ratio: string
   edits_free_on_opus: boolean
+  free_only: boolean
 } & Record<NovelAIPriceField, string>
 
 /**
@@ -175,6 +176,7 @@ export function parseNovelAIPricing(
       typeof stored.edits_free_on_opus === 'boolean'
         ? stored.edits_free_on_opus
         : true,
+    free_only: typeof stored.free_only === 'boolean' ? stored.free_only : false,
   }
 }
 
@@ -216,6 +218,7 @@ export function createNovelAIPricingSchema(formatUSD: (usd: number) => string) {
       { error: () => i18next.t('Enter a number from 0 to 1') }
     ),
     edits_free_on_opus: z.boolean(),
+    free_only: z.boolean(),
   }) satisfies z.ZodType<NovelAIPricingFormInput>
 }
 
@@ -232,5 +235,6 @@ export function serializeNovelAIPricing(
     ...prices,
     min_group_ratio: Number(values.min_group_ratio),
     edits_free_on_opus: values.edits_free_on_opus,
+    free_only: values.free_only,
   })
 }
