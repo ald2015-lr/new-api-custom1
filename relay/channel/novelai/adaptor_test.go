@@ -8330,8 +8330,8 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		periods        [2]float64
 		want           string
 	}{
-		{"about when it is back", "zh-CN", [2]float64{864, 1800}, "V5 免费额度已用完，约 29 分钟后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"},
-		{"no refill shown", "zh-CN", [2]float64{0, 0}, "V5 免费额度已用完，暂时无法生成；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"},
+		{"about when it is back", "zh-CN", [2]float64{864, 1800}, "V5 非 Anlas 额度已用完，约 29 分钟后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"},
+		{"no refill shown", "zh-CN", [2]float64{0, 0}, "V5 非 Anlas 额度已用完，暂时无法生成；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"},
 		{"in English", "en-US", [2]float64{864, 1800}, "The V5 free allowance is used up and should be back in about 29 min. You can use V4.5, or allow Anlas in the token settings."},
 	} {
 		t.Run("V5 with the allowance used up on every key: "+tc.name, func(t *testing.T) {
@@ -8375,7 +8375,7 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		run := runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
 			[]byte(`{"input":"1girl","model":"nai-diffusion-5-full","action":"generate","parameters":{"width":1024,"height":1024,"director_reference_images":["aGk="]}}`), 1, zhCN)
 		apiErr := refusedBefore(t, run, reads, before, key)
-		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：精准参考。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
+		assert.Equal(t, "只用非 Anlas 额度时无法生成，这次请求要花 Anlas：精准参考。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
 
 		// On a forwarder too, whose keys are never read: a vibe past the
 		// fourth costs Anlas.
@@ -8438,7 +8438,7 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		edit := []byte(`{"input":"a fox","model":"nai-diffusion-4-5-full","action":"img2img","parameters":{"width":512,"height":512,"image":"aGk=","strength":0.5}}`)
 		run = runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader, edit, 1, zhCN)
 		apiErr = refusedBefore(t, run, reads, before, key)
-		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：图生图和局部重绘（本站按 Anlas 计费）。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
+		assert.Equal(t, "只用非 Anlas 额度时无法生成，这次请求要花 Anlas：图生图和局部重绘（本站按 Anlas 计费）。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
 
 		// With the table off nothing is billed by Anlas: the edit within the
 		// free limits goes as it is, billed at the model's price.
@@ -8896,8 +8896,8 @@ func TestNovelAIAttemptBilling(t *testing.T) {
 			settings dto.ChannelOtherSettings
 			want     string
 		}{
-			{"the fallback off", dto.ChannelOtherSettings{}, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"},
-			{"the fallback on", dto.ChannelOtherSettings{NovelAIFreeFallback: true}, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"},
+			{"the fallback off", dto.ChannelOtherSettings{}, "NovelAI 账号的 Anlas 已用完，V5 非 Anlas 额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"},
+			{"the fallback on", dto.ChannelOtherSettings{NovelAIFreeFallback: true}, "NovelAI 账号的 Anlas 已用完，V5 非 Anlas 额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"},
 			{"the channel's own message", dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAINoAnlasMessage: "  绘图额度暂时用完了，请联系客服。 "}, "绘图额度暂时用完了，请联系客服。"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -8983,7 +8983,7 @@ func TestNovelAIAttemptBilling(t *testing.T) {
 			assert.Len(t, upstream.recorded()[before:], 1, "sent once")
 			var apiErr *types.NewAPIError
 			require.ErrorAs(t, b.run.err, &apiErr)
-			assert.Equal(t, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。", apiErr.Error())
+			assert.Equal(t, "NovelAI 账号的 Anlas 已用完，V5 非 Anlas 额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。", apiErr.Error())
 			assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 			assert.False(t, b.bill.Settled, "a failed attempt is refunded by the host")
 			diagnostics := b.run.info.ConversionDiagnostics()

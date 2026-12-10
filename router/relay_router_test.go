@@ -2572,7 +2572,7 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 		var payload map[string]map[string]any
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 		message := payload["error"]["message"].(string)
-		assert.True(t, strings.HasPrefix(message, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"), message)
+		assert.True(t, strings.HasPrefix(message, "NovelAI 账号的 Anlas 已用完，V5 非 Anlas 额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"), message)
 		assert.NotContains(t, message, "Required")
 		assert.Equal(t, "service_quota_exhausted", payload["error"]["code"])
 		assert.Len(t, upstream.since(calls), 1, "sent once, never to another channel")
@@ -2830,7 +2830,7 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 			before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
 			recorder := send("/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`, "Authorization", "Bearer novelaifreeonlykey", "Accept-Language", "zh-CN")
 			message := errorMessage(t, recorder)
-			assert.True(t, strings.HasPrefix(message, "V5 免费额度已用完，约 3 小时后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"), message)
+			assert.True(t, strings.HasPrefix(message, "V5 非 Anlas 额度已用完，约 3 小时后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。"), message)
 			assert.Empty(t, upstream.since(calls), "nothing generated")
 			assert.Len(t, consumeLogs(), logged, "nothing billed")
 			assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
@@ -2869,7 +2869,7 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 					}
 					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 					message := cmp.Or(payload.Error.Message, payload.Message)
-					assert.True(t, strings.HasPrefix(message, "只用免费额度时，这个渠道不能生成 NovelAI 图片；请稍后再试，或在令牌设置里允许使用 Anlas。"), message)
+					assert.True(t, strings.HasPrefix(message, "只用非 Anlas 额度时，这个渠道不能生成 NovelAI 图片；请稍后再试，或在令牌设置里允许使用 Anlas。"), message)
 					if payload.Error.Message != "" {
 						assert.Equal(t, "service_quota_exhausted", payload.Error.Code)
 					}
