@@ -52,6 +52,7 @@ const baseApiKey: ApiKey = {
   model_limits: '',
   allow_ips: '',
   allow_user_quota_query: false,
+  novelai_anlas: '',
 }
 
 describe('API key Auto group form mapping', () => {
@@ -206,6 +207,44 @@ describe('API key user quota query form mapping', () => {
       expect(transformFormDataToPayload(defaults).allow_user_quota_query).toBe(
         stored
       )
+    }
+  )
+})
+
+describe('API key NovelAI Anlas form mapping', () => {
+  test('a new key follows the site default, sent as an empty choice', () => {
+    for (const defaultUseAutoGroup of [true, false]) {
+      const defaults = getApiKeyFormDefaultValues(defaultUseAutoGroup)
+
+      expect(defaults.novelai_anlas).toBe('site')
+      expect(transformFormDataToPayload(defaults).novelai_anlas).toBe('')
+    }
+  })
+
+  test.each(['free_only', 'allow_anlas'] as const)(
+    'keeps the stored choice %s when an existing key is edited and saved',
+    (stored) => {
+      const defaults = transformApiKeyToFormDefaults({
+        ...baseApiKey,
+        novelai_anlas: stored,
+      })
+
+      expect(defaults.novelai_anlas).toBe(stored)
+      expect(transformFormDataToPayload(defaults).novelai_anlas).toBe(stored)
+    }
+  )
+
+  test.each(['', 'x', null])(
+    'shows a stored choice %j that is not one of the choices as the site default',
+    (stored) => {
+      const apiKey = apiKeySchema.parse({
+        ...baseApiKey,
+        novelai_anlas: stored,
+      })
+      const defaults = transformApiKeyToFormDefaults(apiKey)
+
+      expect(defaults.novelai_anlas).toBe('site')
+      expect(transformFormDataToPayload(defaults).novelai_anlas).toBe('')
     }
   )
 })

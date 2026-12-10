@@ -28,6 +28,12 @@ import type { ApiKey, ApiKeyFormData } from '../types'
 // Form Schema
 // ============================================================================
 
+/**
+ * A token's NovelAI Anlas choice in the form: 'site' follows the site
+ * default, which the API stores as '' (a select's value must not be empty).
+ */
+const NOVELAI_ANLAS_CHOICES = ['site', 'free_only', 'allow_anlas'] as const
+
 export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
   const autoGroupLimit =
     Number.isInteger(maxAutoGroups) && maxAutoGroups > 0 ? maxAutoGroups : 5
@@ -41,6 +47,7 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       model_limits: z.array(z.string()),
       allow_ips: z.string().optional(),
       allow_user_quota_query: z.boolean(),
+      novelai_anlas: z.enum(NOVELAI_ANLAS_CHOICES),
       group: z.string().optional(),
       auto_groups_mode: z.enum(['inherit', 'custom']),
       auto_groups: z.array(z.string()),
@@ -112,6 +119,7 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   model_limits: [],
   allow_ips: '',
   allow_user_quota_query: true,
+  novelai_anlas: 'site',
   group: DEFAULT_GROUP,
   auto_groups_mode: 'inherit',
   auto_groups: [],
@@ -154,6 +162,7 @@ export function transformFormDataToPayload(
     model_limits: data.model_limits.join(','),
     allow_ips: data.allow_ips || '',
     allow_user_quota_query: data.allow_user_quota_query,
+    novelai_anlas: data.novelai_anlas === 'site' ? '' : data.novelai_anlas,
     group: data.group || '',
     auto_groups:
       data.group === 'auto' && data.auto_groups_mode === 'custom'
@@ -191,6 +200,11 @@ export function transformApiKeyToFormDefaults(
       : [],
     allow_ips: apiKey.allow_ips || '',
     allow_user_quota_query: !!apiKey.allow_user_quota_query,
+    novelai_anlas:
+      apiKey.novelai_anlas === 'free_only' ||
+      apiKey.novelai_anlas === 'allow_anlas'
+        ? apiKey.novelai_anlas
+        : 'site',
     group: apiKey.group || DEFAULT_GROUP,
     auto_groups_mode: autoGroupsMode,
     auto_groups: autoGroups,

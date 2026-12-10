@@ -121,15 +121,25 @@ func TestNovelAINoAnlasMessages(t *testing.T) {
 		language string
 		key      string
 		want     string
+		wait     string // the wait key of MsgNovelAIFreeOnlyV5Wait, at 3
 	}{
-		{"zh-CN", MsgNovelAINoAnlasV5, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。"},
-		{"zh-CN", MsgNovelAINoAnlas, "NovelAI 账号的 Anlas 已用完，这次请求需要 Anlas（例如精准参考、多张参考图、超大尺寸），暂时无法生成。"},
-		{"zh-TW", MsgNovelAINoAnlasV5, "NovelAI 帳號的 Anlas 已用完，V5 免費額度也已用完，暫時無法生成，請改用 V4.5 或更早的模型，或稍後再試。"},
-		{"en", MsgNovelAINoAnlas, "The NovelAI account is out of Anlas, and this request needs Anlas (for example Precise Reference, many reference images or a very large size), so it cannot be generated for now."},
+		{"zh-CN", MsgNovelAINoAnlasV5, "NovelAI 账号的 Anlas 已用完，V5 免费额度也已用完，暂时无法生成，请改用 V4.5 或更早的模型，或稍后再试。", ""},
+		{"zh-CN", MsgNovelAINoAnlas, "NovelAI 账号的 Anlas 已用完，这次请求需要 Anlas（例如精准参考、多张参考图、超大尺寸），暂时无法生成。", ""},
+		{"zh-TW", MsgNovelAINoAnlasV5, "NovelAI 帳號的 Anlas 已用完，V5 免費額度也已用完，暫時無法生成，請改用 V4.5 或更早的模型，或稍後再試。", ""},
+		{"en", MsgNovelAINoAnlas, "The NovelAI account is out of Anlas, and this request needs Anlas (for example Precise Reference, many reference images or a very large size), so it cannot be generated for now.", ""},
+		// The free allowance only: the V5 allowance back in about a wait.
+		{"zh-CN", MsgNovelAIFreeOnlyV5Wait, "V5 免费额度已用完，约 3 小时后恢复；可以改用 V4.5，或在令牌设置里允许使用 Anlas。", MsgNovelAIWaitHours},
+		{"zh-TW", MsgNovelAIFreeOnlyV5Wait, "V5 免費額度已用完，約 3 小時後恢復；可以改用 V4.5，或在令牌設定裡允許使用 Anlas。", MsgNovelAIWaitHours},
+		{"en", MsgNovelAIFreeOnlyV5Wait, "The V5 free allowance is used up and should be back in about 3 min. You can use V4.5, or allow Anlas in the token settings.", MsgNovelAIWaitMinutes},
 	} {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
 		c.Request.Header.Set("Accept-Language", tc.language)
+		if tc.wait != "" {
+			wait := T(c, tc.wait, map[string]any{"Count": 3})
+			assert.Equal(t, tc.want, T(c, tc.key, map[string]any{"Wait": wait}), tc.language+" "+tc.key)
+			continue
+		}
 		assert.Equal(t, tc.want, T(c, tc.key), tc.language+" "+tc.key)
 	}
 }
@@ -248,6 +258,8 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("NovelAI channel #%d key #%d cannot pay the request (%s), trying another key of the channel", 3, 1, "NovelAI answered 402 (Not enough Anlas. Required: 30, Available: 0)"))
 	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #0 已跳过：the account has 5 Anlas, the request costs about 62",
 		common.LogText("NovelAI channel #%d key #%d skipped: %s", 3, 0, "the account has 5 Anlas, the request costs about 62"))
+	assert.Equal(t, "NovelAI 渠道 #3 的 KEY #0 上这次请求要花 Anlas，先试渠道里可能免费出图的其他 KEY",
+		common.LogText("NovelAI channel #%d key #%d: the request costs Anlas there, so the channel's keys that may generate it free are tried first", 3, 0))
 	assert.Equal(t, "读取 NovelAI 渠道 #3 的 KEY #1 的账户信息失败，图片按 Anlas 计价：HTTP 401",
 		common.LogText("NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s", 3, 1, "HTTP 401"))
 	common.SetLogLanguage("en")

@@ -33,10 +33,15 @@ import (
 // the requests that find their key busy wait in line for it, first come
 // first served, up to the channel's queue limit per key
 // (ChannelOtherSettings.EffectiveNovelAIQueueLimit). A multi-key channel
-// sends each request to its least busy enabled key. Once every key has a
-// full line, a request fails at once with a 429 another channel may take
-// (ErrorCodeNovelAIKeyBusy, never a reason to disable the channel). A
-// NovelAI-compatible forwarder (any other host) queues for itself.
+// sends each request to its least busy enabled key among those on which it
+// costs the account the least, as far as is known (keyRank): a key whose
+// account generates it free while that key's line has room, before a key
+// not read yet, and a key on which it costs Anlas last; a request a key's
+// read then shows costing Anlas goes on to the keys that may generate it
+// free first (sendOnChannelKeys). Once every key has a full line, a request
+// fails at once with a 429 another channel may take (ErrorCodeNovelAIKeyBusy,
+// never a reason to disable the channel). A NovelAI-compatible forwarder (any
+// other host) queues for itself.
 
 // generationKey is a key a generation can use: its index among the channel's
 // keys (0 on a single-key channel) and the key, which goes upstream and is
@@ -49,9 +54,12 @@ type generationKey struct {
 // keyChoice is the keys a request may take on its channel: the enabled keys
 // of a multi-key channel (the one key of a single-key channel), preferred
 // the position of the distributor's pick among them (-1 for none) and mode
-// the channel's multi-key mode, as enterGenerationLine reads them.
+// the channel's multi-key mode, as enterGenerationLine reads them. ranks,
+// parallel to keys, is each key's rank for the request (keyRank); nil ranks
+// them all alike.
 type keyChoice struct {
 	keys      []generationKey
+	ranks     []int
 	preferred int
 	mode      constant.MultiKeyMode
 }
@@ -126,13 +134,15 @@ func isNovelAIImageHost(baseURL string) bool {
 // enterGenerationLine chooses one of keys for a request and takes it, or a
 // place at the back of its line, without waiting. Only keys with room count:
 // a free key, or one with fewer than limit requests waiting; none with room
-// is errGenerationQueueFull. Among them the keys NovelAI has not just refused
-// come first, then the least loaded (holding and waiting), then the
-// preferred position (the distributor's polling or random pick, -1 for
-// none), then the next tie after it under polling, a random tie under
-// random, and the first tie otherwise. Choosing and taking happen under one
-// lock, so concurrent arrivals see each other's choice.
-func enterGenerationLine(keys []generationKey, preferred int, mode constant.MultiKeyMode, limit int) (*generationTicket, error) {
+// is errGenerationQueueFull. Among them only those of the best rank count
+// (ranks, parallel to keys: a lower rank is better; nil ranks them alike),
+// and within that class the keys NovelAI has not just refused come first,
+// then the least loaded (holding and waiting), then the preferred position
+// (the distributor's polling or random pick, -1 for none), then the next tie
+// after it under polling, a random tie under random, and the first tie
+// otherwise. Choosing and taking happen under one lock, so concurrent
+// arrivals see each other's choice.
+func enterGenerationLine(keys []generationKey, ranks []int, preferred int, mode constant.MultiKeyMode, limit int) (*generationTicket, error) {
 	ids := make([][sha256.Size]byte, len(keys))
 	for i, key := range keys {
 		ids[i] = sha256.Sum256([]byte(key.key))
@@ -158,6 +168,13 @@ func enterGenerationLine(keys []generationKey, preferred int, mode constant.Mult
 	}
 	if len(open) == 0 {
 		return nil, errGenerationQueueFull
+	}
+	if len(ranks) == len(keys) {
+		best := ranks[open[0]]
+		for _, i := range open[1:] {
+			best = min(best, ranks[i])
+		}
+		open = slices.DeleteFunc(open, func(i int) bool { return ranks[i] != best })
 	}
 	for _, i := range open {
 		if until, refused := generationRefused[ids[i]]; !refused || !until.After(now) {
@@ -203,6 +220,18 @@ func enterGenerationLine(keys []generationKey, preferred int, mode constant.Mult
 	ticket.element = line.waiting.PushBack(ticket.waiter)
 	ticket.position = line.waiting.Len()
 	return ticket, nil
+}
+
+// lineHasRoom tells that a request entering now could take one of keys or a
+// place in its line (enterGenerationLine): one is free or has fewer than
+// limit requests waiting. It takes nothing.
+func lineHasRoom(keys []generationKey, limit int) bool {
+	generationLinesMu.Lock()
+	defer generationLinesMu.Unlock()
+	return slices.ContainsFunc(keys, func(key generationKey) bool {
+		line, held := generationLines[sha256.Sum256([]byte(key.key))]
+		return !held || line.waiting.Len() < limit
+	})
 }
 
 // wait waits for the ticket's turn, until deadline and as long as ctx
@@ -285,7 +314,7 @@ func holdGeneration(c *gin.Context, info *relaycommon.RelayInfo, choice keyChoic
 		return func() {}, nil
 	}
 	limit := info.ChannelOtherSettings.EffectiveNovelAIQueueLimit()
-	ticket, err := enterGenerationLine(choice.keys, choice.preferred, choice.mode, limit)
+	ticket, err := enterGenerationLine(choice.keys, choice.ranks, choice.preferred, choice.mode, limit)
 	switch {
 	case errors.Is(err, errGenerationQueueStopped):
 		return nil, novelAIQueueStoppedError(c)

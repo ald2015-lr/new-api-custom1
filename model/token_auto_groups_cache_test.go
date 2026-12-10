@@ -41,6 +41,26 @@ func TestTokenAllowUserQuotaQueryRoundTripsThroughRedisHashCache(t *testing.T) {
 	assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)))
 }
 
+// A token's NovelAI Anlas choice survives the Redis token cache, and a
+// cached hash that lacks it (written before the column existed, or altered)
+// fails the integrity check, so the token is read from the database again
+// and a stale cache never turns "free allowance only" into the site default.
+func TestTokenNovelAIAnlasRoundTripsThroughRedisHashCache(t *testing.T) {
+	server := useUserCacheMiniRedis(t)
+	token := Token{Id: 44, UserId: 7, Key: "token-novelai-anlas-cache-key", Name: "novelai-anlas-cache", NovelAIAnlas: common.TokenNovelAIAnlasFreeOnly}
+
+	initialized, err := cacheInitToken(token)
+	require.NoError(t, err)
+	require.Equal(t, 1, initialized)
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, common.TokenNovelAIAnlasFreeOnly, cached.NovelAIAnlas)
+
+	server.HDel(getTokenCacheKey(token.Key), "NovelAIAnlas")
+	_, err = cacheGetTokenByKey(token.Key)
+	assert.ErrorContains(t, err, "integrity")
+}
+
 func TestTokenUpdateSynchronouslyNarrowsPreheatedAutoGroupsCache(t *testing.T) {
 	truncateTables(t)
 	useUserCacheMiniRedis(t)

@@ -104,6 +104,24 @@ const (
 	// without them: a V5 model without its free allowance, and any other.
 	MsgNovelAINoAnlasV5 = "novelai.no_anlas_v5"
 	MsgNovelAINoAnlas   = "novelai.no_anlas"
+	// A request of a token that uses NovelAI's free allowance only that
+	// cannot be generated within it: the V5 allowance used up (with about
+	// when it is back, Wait being one of the wait keys), the channel's
+	// accounts, a channel that is not a NovelAI channel, and a request that
+	// needs Anlas (Reason being one of the reason keys) or has no free form.
+	MsgNovelAIFreeOnlyV5Wait          = "novelai.free_only_v5_wait"
+	MsgNovelAIFreeOnlyV5              = "novelai.free_only_v5"
+	MsgNovelAIFreeOnlyAccounts        = "novelai.free_only_accounts"
+	MsgNovelAIFreeOnlyChannel         = "novelai.free_only_channel"
+	MsgNovelAIFreeOnlyNeedsAnlas      = "novelai.free_only_needs_anlas"
+	MsgNovelAIFreeOnlyUnplanned       = "novelai.free_only_unplanned"
+	MsgNovelAIFreeOnlyReasonPrecise   = "novelai.free_only_reason_precise"
+	MsgNovelAIFreeOnlyReasonVibes     = "novelai.free_only_reason_vibes"
+	MsgNovelAIFreeOnlyReasonModel     = "novelai.free_only_reason_model"
+	MsgNovelAIFreeOnlyReasonEdit      = "novelai.free_only_reason_edit"
+	MsgNovelAIFreeOnlyReasonEditsPaid = "novelai.free_only_reason_edits_paid"
+	MsgNovelAIWaitMinutes             = "novelai.wait_minutes"
+	MsgNovelAIWaitHours               = "novelai.wait_hours"
 
 	// Gemini channels in free key mode. Users never see these: a channel in
 	// that mode answers them as Google's plain rate limit and keeps them for

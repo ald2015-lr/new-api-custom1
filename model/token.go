@@ -31,9 +31,14 @@ type Token struct {
 	AutoGroups         string         `json:"-" gorm:"type:text"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
-	AllowUserQuotaQuery bool   `json:"allow_user_quota_query"`
-	CacheExpiresAt      int64  `json:"-" gorm:"-"`
-	CacheMAC            string `json:"-" gorm:"-"`
+	AllowUserQuotaQuery bool `json:"allow_user_quota_query"`
+	// NovelAIAnlas is whether this token's NovelAI requests may spend Anlas
+	// (common.TokenNovelAIAnlas*): "" follows the site default
+	// (novelai_pricing.free_only), "free_only" uses NovelAI's free allowance
+	// only, "allow_anlas" allows Anlas.
+	NovelAIAnlas   string `json:"novelai_anlas" gorm:"column:novelai_anlas;type:varchar(16);not null;default:''"`
+	CacheExpiresAt int64  `json:"-" gorm:"-"`
+	CacheMAC       string `json:"-" gorm:"-"`
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -318,7 +323,7 @@ func (token *Token) Update() (err error) {
 	}
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query").Updates(token).Error
+		"allow_user_quota_query", "novelai_anlas").Updates(token).Error
 }
 
 func (token *Token) SelectUpdate() (err error) {

@@ -27,6 +27,11 @@ import (
 // Until the option is first saved, the prices are the operator's yuan
 // amounts below converted at the site's USDExchangeRate, so a CNY site shows
 // exactly those amounts; once saved, the stored USD values apply.
+//
+// The table also holds the site default of "free allowance only"
+// (free_only, off by default): the NovelAI requests of a token that follows
+// it, or that chose it itself (Token.NovelAIAnlas), never spend Anlas,
+// whether or not the table is enabled (relay/channel/novelai/free_only.go).
 // ---------------------------------------------------------------------------
 
 // NovelAIPricingOptionKey is the option holding the NovelAI price table.
@@ -93,6 +98,10 @@ type NovelAIPricing struct {
 	// EditsFreeOnOpus prices img2img and infill within the free shape at the
 	// model's free-shape class (true) or by Anlas (false).
 	EditsFreeOnOpus bool `json:"edits_free_on_opus"`
+	// FreeOnly is the site default of the tokens that follow it: their
+	// NovelAI requests use NovelAI Opus's free allowance only, never Anlas
+	// (FreeOnlyFor). It applies whether or not the table is enabled.
+	FreeOnly bool `json:"free_only"`
 }
 
 // NovelAIPublicPricing is the part of the table the public pricing page
@@ -233,6 +242,20 @@ func (p NovelAIPricing) Validate() error {
 		return common.NewMessage("The NovelAI minimum group ratio must be between 0 and 1")
 	}
 	return nil
+}
+
+// FreeOnlyFor tells that the NovelAI requests of a token whose NovelAI Anlas
+// choice is tokenChoice (common.TokenNovelAIAnlas*) use NovelAI's free
+// allowance only: the token's own choice, or the site default (FreeOnly) for
+// a token that follows it ("") and for any value the token cannot hold.
+func (p NovelAIPricing) FreeOnlyFor(tokenChoice string) bool {
+	switch tokenChoice {
+	case common.TokenNovelAIAnlasFreeOnly:
+		return true
+	case common.TokenNovelAIAnlasAllow:
+		return false
+	}
+	return p.FreeOnly
 }
 
 // BilledGroupRatio is the group ratio a NovelAI bill is multiplied by under

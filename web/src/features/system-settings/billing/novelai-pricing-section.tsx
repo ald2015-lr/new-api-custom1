@@ -185,6 +185,31 @@ export function NovelAIPricingSection(props: NovelAIPricingSectionProps) {
             )}
           />
 
+          <FormField
+            control={form.control}
+            name='free_only'
+            render={({ field }) => (
+              <SettingsSwitchItem>
+                <SettingsSwitchContent>
+                  <FormLabel>
+                    {t('Use only the free allowance by default')}
+                  </FormLabel>
+                  <FormDescription>
+                    {t(
+                      "On: NovelAI requests of tokens that follow the site default never spend Anlas. They are generated within NovelAI Opus's free limits (up to 1 MP and 28 steps, one image per call, no HD, Enhance Max or upscale) and billed at this table's image prices, or at each model's own price while this table is off. A request that cannot be generated free is refused at no charge, and so is every edit (image-to-image or inpainting) while this table is on and “Bill edits within the free size as images” is off. Each token can override this."
+                    )}
+                  </FormDescription>
+                </SettingsSwitchContent>
+                <FormControl>
+                  <Switch
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                </FormControl>
+              </SettingsSwitchItem>
+            )}
+          />
+
           {NOVELAI_PRICE_ROWS.map((row) => {
             const defaultUSD = novelAIDefaultPriceUSD(
               row,

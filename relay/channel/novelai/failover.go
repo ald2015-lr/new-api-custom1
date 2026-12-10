@@ -45,16 +45,79 @@ import (
 // goes as asked to one of them and NovelAI's answer decides. A key that
 // refused costs nothing: NovelAI made no image, and the attempt is billed by
 // the key that served it (settleBill).
+//
+// Among the keys a request may take, the line it waits in is chosen by rank
+// first (keyRank, from what is stored only: the standing account read and a
+// 402's mark): a key on which the call is free, then one whose account is
+// not known, and one on which it costs Anlas last. So a request NovelAI may
+// generate free waits for a free key while that key's line has room, rather
+// than spend another key's Anlas.
+//
+// A key taken as one that may make the call free whose account read then
+// shows it costing Anlas there is put off (paidKeys) while another key not
+// known to cost Anlas for it (no standing read, or one showing it free) has
+// room in its line: the request releases the key and goes on to those keys,
+// each read once as it is held, and is served on the first whose read shows
+// the call free there. Once a key was put off, a key whose read does not show
+// the call free is put off too. When no key is left that may make it free,
+// the request goes as asked to the keys put off, the first one preferred,
+// each at most once, and is billed by the key that served it. A key is read
+// once an attempt (Adaptor.useKey). A body that cannot be sent again is not
+// put off: a 402 on the next key would leave it nowhere to go.
+
+const (
+	// keyRankFree: the key's account read shows the call's first image free
+	// on the key, or the call costs the same on every key.
+	keyRankFree = 0
+	// keyRankUnknown: no account read (none, or the read failed).
+	keyRankUnknown = 1
+	// keyRankPaid: the account read, or a 402 to a V5 image priced free,
+	// shows that the call costs Anlas on the key.
+	keyRankPaid = 2
+)
+
+// keyRank is key's rank for call by account (the key's account read, nil
+// when there is none or it failed) and a 402's mark on the key; it never
+// reads. A call outside the free limits costs Anlas on every key: no
+// preference.
+func keyRank(call *callShape, account *Subscription, key string) int {
+	if call == nil || !call.freeShape() {
+		return keyRankFree
+	}
+	refusal, marked := baseRefused(key)
+	switch {
+	case account != nil && call.freeFor(pricedAccount(call, account, refusal, marked)):
+		return keyRankFree
+	case account != nil, marked && refusal.v5NotFree && call.v5():
+		return keyRankPaid
+	}
+	return keyRankUnknown
+}
+
+// ranked is choice with each key ranked for call by its standing read
+// (keyRank) on NovelAI's own host, where the request's line is chosen;
+// elsewhere it is choice as it is.
+func ranked(choice keyChoice, call *callShape, official bool) keyChoice {
+	if !official {
+		return choice
+	}
+	choice.ranks = make([]int, len(choice.keys))
+	for i, key := range choice.keys {
+		choice.ranks[i] = keyRank(call, storedAccount(key.key), key.key)
+	}
+	return choice
+}
 
 // keyTry is what one key of the channel did with the request in one
 // attempt: skipped (outcome says why), refused it with NovelAI's 402
-// (refused), or answered it. why is the reason the key cannot pay, for the
-// error of a request no key serves.
+// (refused), put off for costing Anlas (costsAnlas), or answered it. why is
+// the reason the key cannot pay, for the error of a request no key serves.
 type keyTry struct {
-	key     generationKey
-	outcome string
-	refused *keptAnswer
-	why     string
+	key        generationKey
+	outcome    string
+	refused    *keptAnswer
+	why        string
+	costsAnlas bool
 }
 
 // sendOnChannelKeys sends the base generation to the first of the channel's
@@ -69,7 +132,10 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 	choice := channelKeyChoice(info)
 	deadline := time.Now().Add(generationMaxWait)
 	_, resendable := requestBody.(common.ReplayableBody)
+	limit := info.ChannelOtherSettings.EffectiveNovelAIQueueLimit()
 	var tries []keyTry
+	// paidKeys are the keys put off for costing Anlas, in the order put off.
+	var paidKeys []generationKey
 	var release func()
 	sends := 0
 	for {
@@ -78,6 +144,14 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 			logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d skipped: %s", info.ChannelId, skip.key.index, skip.why))
 		}
 		tries = append(tries, skipped...)
+		// The keys put off come last, the first one preferred among them.
+		if len(paidKeys) > 0 && candidates.preferred < 0 {
+			candidates.preferred = len(candidates.keys)
+		}
+		for _, key := range paidKeys {
+			candidates.keys = append(candidates.keys, key)
+			candidates.ranks = append(candidates.ranks, keyRankPaid)
+		}
 		if len(candidates.keys) == 0 {
 			break
 		}
@@ -97,10 +171,41 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 			a.recordKeyTries(c, info, choice, tries)
 			return nil, nil, apiErr
 		}
-		try := keyTry{key: generationKey{index: info.ChannelMultiKeyIndex, key: info.ApiKey}}
+		held := generationKey{index: info.ChannelMultiKeyIndex, key: info.ApiKey}
+		// A key put off gets the request once.
+		paidKeys = slices.DeleteFunc(paidKeys, func(key generationKey) bool { return key == held })
+		try := keyTry{key: held}
 		a.useKey(c, info)
+		if ctx.Err() != nil {
+			// The client left during the account read: nothing was sent.
+			release()
+			a.recordKeyTries(c, info, choice, tries)
+			return nil, nil, clientLeftError(ctx.Err())
+		}
 		if official {
 			try.why = keyCannotPay(a.call, a.account, info.ApiKey)
+		}
+		if try.why == "" && official && resendable && candidates.ranks[slices.Index(candidates.keys, held)] != keyRankPaid {
+			// Taken as a key that may make the call free.
+			rank := keyRank(a.call, a.account, info.ApiKey)
+			putOff := len(paidKeys) > 0 && rank != keyRankFree
+			if len(paidKeys) == 0 && a.account != nil && rank == keyRankPaid {
+				var mayBeFree []generationKey
+				for _, key := range candidates.keys {
+					if key != held && keyRank(a.call, storedAccount(key.key), key.key) != keyRankPaid {
+						mayBeFree = append(mayBeFree, key)
+					}
+				}
+				putOff = lineHasRoom(mayBeFree, limit)
+			}
+			if putOff {
+				try.costsAnlas, try.outcome = true, "the call costs Anlas on its account, so it goes after the keys that may generate it free"
+				tries, paidKeys = append(tries, try), append(paidKeys, held)
+				logger.LogInfo(c, common.LogText("NovelAI channel #%d key #%d: the request costs Anlas there, so the channel's keys that may generate it free are tried first", info.ChannelId, held.index))
+				release()
+				release = nil
+				continue
+			}
 		}
 		if try.why == "" {
 			if apiErr := a.reserveWorst(c, info); apiErr != nil {
@@ -139,9 +244,13 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 		release = nil
 	}
 	a.recordKeyTries(c, info, choice, tries)
+	// The last reason a key could not pay; a key put off for costing Anlas
+	// has none.
 	why := "no key of the channel can pay the request"
-	if len(tries) > 0 {
-		why = tries[len(tries)-1].why
+	for _, try := range tries {
+		if try.why != "" {
+			why = try.why
+		}
 	}
 	if relayTriesAnotherChannel(c, info) {
 		holdsKey := release != nil
@@ -168,8 +277,9 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 			if ctx.Err() != nil {
 				return nil, nil, clientLeftError(ctx.Err())
 			}
+			freeForm := a.call.freeForm()
 			var apiErr *types.NewAPIError
-			if release, apiErr = holdGeneration(c, info, able, deadline); apiErr != nil {
+			if release, apiErr = holdGeneration(c, info, ranked(able, &freeForm, official), deadline); apiErr != nil {
 				return nil, nil, apiErr
 			}
 			a.useKey(c, info)
@@ -188,7 +298,7 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 			return nil, nil, clientLeftError(ctx.Err())
 		}
 		var apiErr *types.NewAPIError
-		if release, apiErr = holdGeneration(c, info, choice, deadline); apiErr != nil {
+		if release, apiErr = holdGeneration(c, info, ranked(choice, a.call, official), deadline); apiErr != nil {
 			return nil, nil, apiErr
 		}
 		a.useKey(c, info)
@@ -222,8 +332,10 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 // keysToTry are the keys of choice the request may still go to in the
 // attempt: not tried yet, and on NovelAI's own host not known to be unable
 // to pay for it from what is stored (a 402's mark, the account read that
-// stands), with preferred at the distributor's pick while it is among them;
-// and the keys it skips for that, with why.
+// stands), or with the free allowance only not known to be unable to make
+// its free form free (freeOnlyBlocked), with preferred at the distributor's
+// pick while it is among them, ranked for the call there (keyRank); and the
+// keys it skips for that, with why.
 func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (keyChoice, []keyTry) {
 	candidates := keyChoice{preferred: -1, mode: choice.mode}
 	var skipped []keyTry
@@ -232,7 +344,18 @@ func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (ke
 			continue
 		}
 		if official {
-			if why := keyCannotPay(a.call, storedAccount(key.key), key.key); why != "" {
+			var why string
+			if a.freeOnly {
+				// No key a 402 or the standing read (a failed one too) shows
+				// cannot generate the free form free.
+				why = noFreeForm(a.call, nil, key.key)
+				if read, standing := standingRead(key.key); why == "" && standing {
+					why = freeOnlyBlocked(a.call, read.subscription, read.failure, key.key)
+				}
+			} else {
+				why = keyCannotPay(a.call, storedAccount(key.key), key.key)
+			}
+			if why != "" {
 				skipped = append(skipped, keyTry{key: key, outcome: "skipped: " + why, why: why})
 				continue
 			}
@@ -242,7 +365,7 @@ func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (ke
 		}
 		candidates.keys = append(candidates.keys, key)
 	}
-	return candidates, skipped
+	return ranked(candidates, a.call, official), skipped
 }
 
 // keyCannotPay says why key, on NovelAI's own host, is known not to pay for
@@ -340,9 +463,10 @@ func bodyForKey(requestBody io.Reader, sends int) (io.Reader, error) {
 
 // recordKeyTries records, for the admins, what each key of a multi-key
 // channel did with the request in the attempt (by index only), once one was
-// skipped or refused it: diagnostic novelai_key_failover of the attempt.
+// skipped, refused it or was put off for costing Anlas: diagnostic
+// novelai_key_failover of the attempt.
 func (a *Adaptor) recordKeyTries(c *gin.Context, info *relaycommon.RelayInfo, choice keyChoice, tries []keyTry) {
-	if len(choice.keys) < 2 || !slices.ContainsFunc(tries, func(try keyTry) bool { return try.why != "" }) {
+	if len(choice.keys) < 2 || !slices.ContainsFunc(tries, func(try keyTry) bool { return try.why != "" || try.costsAnlas }) {
 		return
 	}
 	outcomes := make([]string, 0, len(tries))

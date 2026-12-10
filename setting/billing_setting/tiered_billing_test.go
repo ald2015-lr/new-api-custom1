@@ -150,10 +150,11 @@ func TestNovelAIPricingDefaultsFollowTheExchangeRateUntilSaved(t *testing.T) {
 		assert.Equal(t, true, stored["enabled"])
 		assert.Equal(t, 0.8, stored["min_group_ratio"])
 		assert.Equal(t, true, stored["edits_free_on_opus"])
+		assert.Equal(t, false, stored["free_only"], "Anlas allowed by default: an upgrade changes nothing")
 		for field, cny := range yuan {
 			assert.InDelta(t, cny, stored[field].(float64)*rate, 1e-12, "%s at %g", field, rate)
 		}
-		assert.Len(t, stored, 10, "every member is shown before the table is saved")
+		assert.Len(t, stored, 11, "every member is shown before the table is saved")
 	}
 	// A rate that is not a positive number converts at the fallback rate.
 	for _, rate := range []float64{0, -1, math.NaN(), math.Inf(1)} {
@@ -172,6 +173,30 @@ func TestNovelAIPricingDefaultsFollowTheExchangeRateUntilSaved(t *testing.T) {
 	assert.Equal(t, 0.001, GetNovelAIPricing().Anlas)
 	LoadNovelAIPricing(`not json`)
 	assert.Equal(t, 0.01, GetNovelAIPricing().UnlimitedImage)
+
+	// The site default of "free allowance only" is saved with the table.
+	LoadNovelAIPricing(`{"free_only":true}`)
+	assert.True(t, GetNovelAIPricing().FreeOnly)
+}
+
+// A token's NovelAI Anlas choice decides whether its NovelAI requests use the
+// free allowance only; a token that follows the site, or holds a value no
+// token can be saved with, takes the site default.
+func TestNovelAIPricingFreeOnlyFor(t *testing.T) {
+	for _, tc := range []struct {
+		choice   string
+		siteFree bool
+		want     bool
+	}{
+		{common.TokenNovelAIAnlasSite, false, false},
+		{common.TokenNovelAIAnlasSite, true, true},
+		{common.TokenNovelAIAnlasFreeOnly, false, true},
+		{common.TokenNovelAIAnlasAllow, true, false},
+		{"bogus", true, true},
+		{"bogus", false, false},
+	} {
+		assert.Equal(t, tc.want, NovelAIPricing{FreeOnly: tc.siteFree}.FreeOnlyFor(tc.choice), "%q with the site default %t", tc.choice, tc.siteFree)
+	}
 }
 
 func TestNovelAIPricingValidation(t *testing.T) {
@@ -189,6 +214,7 @@ func TestNovelAIPricingValidation(t *testing.T) {
 		{name: "empty", value: ``, key: "The NovelAI price table must be a JSON object"},
 		{name: "null", value: `null`, key: "The NovelAI price table must be a JSON object"},
 		{name: "wrong member type", value: `{"anlas":"0.01"}`, key: "The NovelAI price table must be a JSON object"},
+		{name: "free_only not a boolean", value: `{"free_only":"yes"}`, key: "The NovelAI price table must be a JSON object"},
 		{name: "zero price", value: `{"upscale":0}`, key: "The NovelAI price {{field}} must be greater than 0 and at most {{max}} USD", params: map[string]any{"field": "upscale", "max": 5.0}},
 		{name: "negative price", value: `{"precise_reference":-0.01}`, key: "The NovelAI price {{field}} must be greater than 0 and at most {{max}} USD", params: map[string]any{"field": "precise_reference", "max": 5.0}},
 		{name: "item above cap", value: `{"v5_long_image":5.01}`, key: "The NovelAI price {{field}} must be greater than 0 and at most {{max}} USD", params: map[string]any{"field": "v5_long_image", "max": 5.0}},

@@ -308,6 +308,7 @@ it.each([
     'Remaining quota, Auto Group Chain, Cross-group retry',
   ],
   [['allow_user_quota_query'], 'Allow querying user quota'],
+  [['novelai_anlas'], 'NovelAI Anlas'],
 ])(
   'describes token configuration changes %j',
   async (changedFields, expected) => {

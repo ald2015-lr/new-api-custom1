@@ -271,6 +271,7 @@ function novelAIServerTable(overrides: Record<string, unknown> = {}) {
     ...prices,
     min_group_ratio: 0.8,
     edits_free_on_opus: true,
+    free_only: false,
     ...overrides,
   })
 }
@@ -353,6 +354,22 @@ describe('NovelAI price table option value', () => {
     }
   })
 
+  it.each([
+    [true, true],
+    [false, false],
+    [undefined, false],
+  ])(
+    'reads the site default of the free allowance only stored as %s as %s',
+    (stored, shown) => {
+      const table = JSON.parse(novelAIServerTable()) as Record<string, unknown>
+      if (stored === undefined) delete table.free_only
+      else table.free_only = stored
+      expect(
+        parseNovelAIPricing(JSON.stringify(table), NOVELAI_RATE).free_only
+      ).toBe(shown)
+    }
+  )
+
   it('converts the defaults at the server fallback rate when the site rate is not positive', () => {
     const values = parseNovelAIPricing('{}', 0)
     expect(Number(values.unlimited_image)).toBeCloseTo(0.02 / 7.3, 12)
@@ -364,12 +381,14 @@ describe('NovelAI price table option value', () => {
       anlas: '0.004',
       min_group_ratio: '0.9',
       edits_free_on_opus: false,
+      free_only: true,
     })
     expect(JSON.parse(value)).toMatchObject({
       enabled: true,
       anlas: 0.004,
       min_group_ratio: 0.9,
       edits_free_on_opus: false,
+      free_only: true,
     })
   })
 })
@@ -408,6 +427,45 @@ describe('NovelAI price table settings section', () => {
         name: 'Bill edits within the free size as images',
       })
     ).toHaveAttribute('aria-checked', 'true')
+    expect(
+      screen.getByRole('switch', {
+        name: 'Use only the free allowance by default',
+      })
+    ).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('describes the free allowance only as billed at the model price while the table is off', async () => {
+    render(<NovelAIPricingFixture pricing={novelAIServerTable()} />)
+
+    const freeOnly = await screen.findByRole('switch', {
+      name: 'Use only the free allowance by default',
+    })
+    expect(freeOnly).toHaveAccessibleDescription(
+      /billed at this table's image prices, or at each model's own price while this table is off\./
+    )
+    expect(freeOnly).toHaveAccessibleDescription(
+      /every edit \(image-to-image or inpainting\) while this table is on and “Bill edits within the free size as images” is off\./
+    )
+  })
+
+  it('saves the site default of the free allowance only when switched on', async () => {
+    const user = userEvent.setup()
+    render(<NovelAIPricingFixture pricing={novelAIServerTable()} />)
+
+    const freeOnly = await screen.findByRole('switch', {
+      name: 'Use only the free allowance by default',
+    })
+    await user.click(freeOnly)
+    expect(freeOnly).toHaveAttribute('aria-checked', 'true')
+    await user.click(
+      screen.getByRole('button', { name: 'Save NovelAI pricing' })
+    )
+
+    await waitFor(() => expect(savedOptions).toHaveLength(1))
+    expect(savedNovelAITable()).toMatchObject({
+      enabled: true,
+      free_only: true,
+    })
   })
 
   it('shows USD amounts on a USD site', async () => {
@@ -440,6 +498,7 @@ describe('NovelAI price table settings section', () => {
       enabled: true,
       min_group_ratio: 0.8,
       edits_free_on_opus: true,
+      free_only: false,
     })
   })
 

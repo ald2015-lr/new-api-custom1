@@ -309,6 +309,63 @@ func getTokenAutoGroupsColumnType(t *testing.T, db *gorm.DB, dialect string) str
 	}
 }
 
+// getTokenNovelAIAnlasColumn is the tokens.novelai_anlas column as the
+// database describes it, written alike for every dialect: its type, "not
+// null" or "null", and the string its default is (there must be one).
+func getTokenNovelAIAnlasColumn(t *testing.T, db *gorm.DB, dialect string) [3]string {
+	t.Helper()
+
+	nullability := func(notNull bool) string {
+		if notNull {
+			return "not null"
+		}
+		return "null"
+	}
+	switch dialect {
+	case "sqlite":
+		var columns []struct {
+			Name    string         `gorm:"column:name"`
+			Type    string         `gorm:"column:type"`
+			NotNull bool           `gorm:"column:notnull"`
+			Default sql.NullString `gorm:"column:dflt_value"`
+		}
+		require.NoError(t, db.Raw("PRAGMA table_info(tokens)").Scan(&columns).Error)
+		for _, column := range columns {
+			if column.Name == "novelai_anlas" {
+				// SQLite reads a double-quoted default as a string too.
+				require.True(t, column.Default.Valid, "a default")
+				return [3]string{strings.ToLower(column.Type), nullability(column.NotNull), strings.Trim(column.Default.String, `'"`)}
+			}
+		}
+		require.FailNow(t, "column novelai_anlas not found")
+	case "mysql":
+		var column struct {
+			ColumnType string         `gorm:"column:COLUMN_TYPE"`
+			IsNullable string         `gorm:"column:IS_NULLABLE"`
+			Default    sql.NullString `gorm:"column:COLUMN_DEFAULT"`
+		}
+		require.NoError(t, db.Raw(`SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, "tokens", "novelai_anlas").Scan(&column).Error)
+		require.True(t, column.Default.Valid, "a default")
+		return [3]string{strings.ToLower(column.ColumnType), nullability(column.IsNullable == "NO"), column.Default.String}
+	case "postgres":
+		var column struct {
+			DataType   string         `gorm:"column:data_type"`
+			MaxLength  sql.NullInt64  `gorm:"column:character_maximum_length"`
+			IsNullable string         `gorm:"column:is_nullable"`
+			Default    sql.NullString `gorm:"column:column_default"`
+		}
+		require.NoError(t, db.Raw(`SELECT data_type, character_maximum_length, is_nullable, column_default FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, "tokens", "novelai_anlas").Scan(&column).Error)
+		require.Equal(t, "character varying", column.DataType)
+		require.True(t, column.Default.Valid, "a default")
+		literal, _, _ := strings.Cut(column.Default.String, "::")
+		return [3]string{fmt.Sprintf("varchar(%d)", column.MaxLength.Int64), nullability(column.IsNullable == "NO"), strings.Trim(literal, "'")}
+	}
+	require.FailNow(t, "unsupported dialect "+dialect)
+	return [3]string{}
+}
+
 func runTokenMigrationCompatibilityTest(t *testing.T, db *gorm.DB, dialect string, managedTokensTable *bool) {
 	t.Helper()
 
@@ -372,6 +429,12 @@ func runTokenMigrationCompatibilityTest(t *testing.T, db *gorm.DB, dialect strin
 	}
 	require.True(t, db.Migrator().HasColumn(&model.Token{}, "allow_user_quota_query"))
 	assert.False(t, migratedToken.AllowUserQuotaQuery, "tokens created before the upgrade keep user quota queries off")
+	require.True(t, db.Migrator().HasColumn(&model.Token{}, "novelai_anlas"))
+	assert.Equal(t, common.TokenNovelAIAnlasSite, migratedToken.NovelAIAnlas, "tokens created before the upgrade follow the site default")
+	assert.Equal(t, [3]string{"varchar(16)", "not null", ""}, getTokenNovelAIAnlasColumn(t, db, dialect))
+	// A second start migrates nothing more and keeps the column as it is.
+	migrateTokenControllerTestDB(t, db)
+	assert.Equal(t, [3]string{"varchar(16)", "not null", ""}, getTokenNovelAIAnlasColumn(t, db, dialect))
 
 	inserted := model.Token{
 		UserId:             8,
@@ -639,6 +702,92 @@ func TestTokenAllowUserQuotaQueryOnCreateAndUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A token's NovelAI Anlas choice is saved on create and update and listed
+// with the token: absent on create follows the site (""), absent on update
+// keeps the stored choice, and a value that is none of the choices is
+// refused with nothing saved.
+func TestTokenNovelAIAnlasOnCreateAndUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stored *string // nil creates the token through the API
+		field  any     // nil omits novelai_anlas from the request
+		want   string
+		error  bool
+	}{
+		{name: "create without the field follows the site", want: common.TokenNovelAIAnlasSite},
+		{name: "create with free allowance only", field: common.TokenNovelAIAnlasFreeOnly, want: common.TokenNovelAIAnlasFreeOnly},
+		{name: "create allowing Anlas", field: common.TokenNovelAIAnlasAllow, want: common.TokenNovelAIAnlasAllow},
+		{name: "create with an invalid choice", field: "sometimes", error: true},
+		{name: "update without the field keeps the choice", stored: common.GetPointer(common.TokenNovelAIAnlasFreeOnly), want: common.TokenNovelAIAnlasFreeOnly},
+		{name: "update back to the site default", stored: common.GetPointer(common.TokenNovelAIAnlasFreeOnly), field: "", want: common.TokenNovelAIAnlasSite},
+		{name: "update allowing Anlas", stored: common.GetPointer(common.TokenNovelAIAnlasFreeOnly), field: common.TokenNovelAIAnlasAllow, want: common.TokenNovelAIAnlasAllow},
+		{name: "update with an invalid choice", stored: common.GetPointer(common.TokenNovelAIAnlasFreeOnly), field: "Free_Only", want: common.TokenNovelAIAnlasFreeOnly, error: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			body := map[string]any{"name": "novelai-anlas", "expired_time": -1, "unlimited_quota": true, "status": common.TokenStatusEnabled}
+			if tc.field != nil {
+				body["novelai_anlas"] = tc.field
+			}
+			var recorder *httptest.ResponseRecorder
+			if tc.stored == nil {
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+				AddToken(ctx)
+			} else {
+				token := seedToken(t, db, 1, "novelai-anlas", "novelai-anlas-key")
+				require.NoError(t, db.Model(token).Update("novelai_anlas", *tc.stored).Error)
+				body["id"] = token.Id
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
+				UpdateToken(ctx)
+			}
+			response := decodeAPIResponse(t, recorder)
+			var saved []model.Token
+			require.NoError(t, db.Where("name = ?", "novelai-anlas").Find(&saved).Error)
+			if tc.error {
+				assert.False(t, response.Success)
+				assert.Equal(t, "Invalid NovelAI Anlas choice", response.Message)
+				if tc.stored == nil {
+					assert.Empty(t, saved, "nothing created")
+					return
+				}
+			} else {
+				require.True(t, response.Success, response.Message)
+			}
+			require.Len(t, saved, 1)
+			assert.Equal(t, tc.want, saved[0].NovelAIAnlas)
+			if tc.stored != nil && !tc.error {
+				var returned struct {
+					NovelAIAnlas *string `json:"novelai_anlas"`
+				}
+				require.NoError(t, common.Unmarshal(response.Data, &returned))
+				require.NotNil(t, returned.NovelAIAnlas)
+				assert.Equal(t, tc.want, *returned.NovelAIAnlas)
+			}
+		})
+	}
+
+	t.Run("the token list carries the choice", func(t *testing.T) {
+		db := setupTokenControllerTestDB(t)
+		token := seedToken(t, db, 1, "novelai-anlas-list", "novelai-anlas-list-key")
+		require.NoError(t, db.Model(token).Update("novelai_anlas", common.TokenNovelAIAnlasAllow).Error)
+		ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=10", nil, 1)
+		GetAllTokens(ctx)
+		response := decodeAPIResponse(t, recorder)
+		require.True(t, response.Success, response.Message)
+		var page struct {
+			Items []struct {
+				NovelAIAnlas *string `json:"novelai_anlas"`
+			} `json:"items"`
+		}
+		require.NoError(t, common.Unmarshal(response.Data, &page))
+		require.Len(t, page.Items, 1)
+		require.NotNil(t, page.Items[0].NovelAIAnlas)
+		assert.Equal(t, common.TokenNovelAIAnlasAllow, *page.Items[0].NovelAIAnlas)
+	})
 }
 
 func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {

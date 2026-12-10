@@ -70,6 +70,11 @@ func NovelAIImageHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 		// Retryable: another channel of the model may serve it.
 		return types.NewError(errors.New(i18n.T(c, i18n.MsgNovelAIChannelUnsupported)), types.ErrorCodeInvalidRequest)
 	}
+	// A forwarder cannot be kept from spending Anlas: a token that uses the
+	// free allowance only is served by NovelAI channels alone.
+	if apiErr := novelai.FreeOnlyChannelError(c, info); apiErr != nil {
+		return apiErr
+	}
 
 	request, ok := info.Request.(*dto.ImageRequest)
 	if !ok {

@@ -57,6 +57,11 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
 	}
+	// A NovelAI model of a token that uses the free allowance only goes to
+	// NovelAI channels alone, before anything is billed.
+	if apiErr := novelai.FreeOnlyChannelError(c, info); apiErr != nil {
+		return apiErr
+	}
 
 	adaptor := GetAdaptor(info.ApiType)
 	if adaptor == nil {

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import type { ApiKey } from '../../types'
@@ -117,6 +118,7 @@ function buildExistingKey(overrides: Partial<ApiKey>): ApiKey {
     model_limits: '',
     allow_ips: '',
     allow_user_quota_query: false,
+    novelai_anlas: '',
     ...overrides,
   }
 }
@@ -348,6 +350,56 @@ describe('API keys mutate drawer Auto group integration', () => {
   })
 })
 
+describe('API keys mutate drawer NovelAI Anlas', () => {
+  test('a new key set to use the free allowance only sends free_only', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    const choice = screen.getByRole('combobox', { name: 'NovelAI Anlas' })
+    expect(choice).toHaveTextContent('Follow site default')
+    await userEvent.click(choice)
+    await userEvent.click(
+      await screen.findByRole('option', { name: 'Free allowance only' })
+    )
+    expect(choice).toHaveTextContent('Free allowance only')
+
+    changeInput(getControlByLabel('Name'), 'novelai')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]?.novelai_anlas).toBe('free_only')
+  })
+
+  test('the choice describes Allow Anlas without promising Anlas billing', async () => {
+    installApiFixtures([])
+    await renderDrawer()
+
+    expect(
+      screen.getByRole('combobox', { name: 'NovelAI Anlas' })
+    ).toHaveAccessibleDescription(
+      /Allow Anlas: requests are generated as asked, including larger, longer or more images that spend Anlas, and may cost more\.$/
+    )
+  })
+
+  test('an existing key that allows Anlas shows it and keeps it on save', async () => {
+    const updatedPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures([])
+    installUpdateFixture(updatedPayloads)
+    await renderDrawer({
+      currentRow: buildExistingKey({ novelai_anlas: 'allow_anlas' }),
+    })
+
+    expect(
+      screen.getByRole('combobox', { name: 'NovelAI Anlas' })
+    ).toHaveTextContent('Allow Anlas')
+
+    changeInput(getControlByLabel('Name'), 'renamed')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(updatedPayloads).toHaveLength(1))
+    expect(updatedPayloads[0]?.novelai_anlas).toBe('allow_anlas')
+  })
+})
+
 describe('API keys mutate drawer recharge-gated groups', () => {
   test('leaves a locked group out of the Auto group order candidates', async () => {
     installApiFixtures([])
@@ -478,6 +530,7 @@ describe('API key expiry across editing sessions', () => {
         model_limits: '',
         allow_ips: '',
         allow_user_quota_query: true,
+        novelai_anlas: '',
       }
       const second = { ...first, id: 2, name: 'non-expiring', expired_time: -1 }
       let resolveDetail!: (value: { data: unknown }) => void

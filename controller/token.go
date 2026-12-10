@@ -37,6 +37,19 @@ type tokenRequest struct {
 	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
+	// NovelAI 是否允许花 Anlas（common.TokenNovelAIAnlas*）：新建时未传为跟随站点，
+	// 更新时未传则保留原值，旧客户端和脚本不会把它清掉。
+	NovelAIAnlas *string `json:"novelai_anlas"`
+}
+
+// rejectInvalidNovelAIAnlas answers a request whose NovelAI Anlas choice is
+// none of the token's choices, and tells that it did.
+func rejectInvalidNovelAIAnlas(c *gin.Context, choice *string) bool {
+	if choice == nil || common.ValidTokenNovelAIAnlas(*choice) {
+		return false
+	}
+	common.ApiErrorT(c, "Invalid NovelAI Anlas choice")
+	return true
 }
 
 type tokenResponse struct {
@@ -331,6 +344,9 @@ func AddToken(c *gin.Context) {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
+	if rejectInvalidNovelAIAnlas(c, request.NovelAIAnlas) {
+		return
+	}
 	params := tokenAuditParams(c)
 	params["name"] = token.Name
 	// 非无限额度时，检查额度值是否超出有效范围
@@ -390,6 +406,9 @@ func AddToken(c *gin.Context) {
 		AutoGroups:         token.AutoGroups,
 	}
 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
+	if request.NovelAIAnlas != nil {
+		cleanToken.NovelAIAnlas = *request.NovelAIAnlas
+	}
 	err = cleanToken.Insert()
 	if err != nil {
 		common.ApiError(c, err)
@@ -443,6 +462,9 @@ func UpdateToken(c *gin.Context) {
 		common.ApiErrorT(c, "Token name is too long")
 		return
 	}
+	if statusOnly == "" && rejectInvalidNovelAIAnlas(c, request.NovelAIAnlas) {
+		return
+	}
 	if !token.UnlimitedQuota {
 		if token.RemainQuota < 0 {
 			common.ApiErrorT(c, "Quota value cannot be negative")
@@ -488,6 +510,9 @@ func UpdateToken(c *gin.Context) {
 		if request.AllowUserQuotaQuery != nil {
 			cleanToken.AllowUserQuotaQuery = *request.AllowUserQuotaQuery
 		}
+		if request.NovelAIAnlas != nil {
+			cleanToken.NovelAIAnlas = *request.NovelAIAnlas
+		}
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 		if token.Group != "auto" {
@@ -522,6 +547,7 @@ func UpdateToken(c *gin.Context) {
 			{"allow_ips", (previous.AllowIps == nil) != (cleanToken.AllowIps == nil) ||
 				(previous.AllowIps != nil && cleanToken.AllowIps != nil && *previous.AllowIps != *cleanToken.AllowIps)},
 			{"allow_user_quota_query", previous.AllowUserQuotaQuery != cleanToken.AllowUserQuotaQuery},
+			{"novelai_anlas", previous.NovelAIAnlas != cleanToken.NovelAIAnlas},
 			{"group", previous.Group != cleanToken.Group},
 			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
 			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},

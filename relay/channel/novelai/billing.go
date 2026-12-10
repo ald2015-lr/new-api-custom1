@@ -147,6 +147,17 @@ func enhanceMaxCanvas(width, height int) (int, int) {
 	return targetWidth, targetHeight
 }
 
+// freeForm is the call within what Opus generates for free, as the free
+// plan sends it: the free canvas (freeCanvas), at most freeSteps, one image,
+// Enhance Max off.
+func (s *callShape) freeForm() callShape {
+	free := *s
+	free.width, free.height = freeCanvas(s.width, s.height)
+	free.steps = min(s.steps, freeSteps)
+	free.samples, free.enhanceMax = 1, false
+	return free
+}
+
 // freeShape tells that the call is within what Opus generates for free.
 func (s *callShape) freeShape() bool {
 	return s.profile != nil && s.width*s.height <= freePixels && s.steps <= freeSteps && !s.enhanceMax
@@ -247,6 +258,19 @@ func (s *callShape) items(pricing billing_setting.NovelAIPricing, calls, images 
 	return items
 }
 
+// dearestFreePrice is the dearest free-shape image price of the call's
+// model family: every class for a model the relay does not know, the V5
+// classes for V5, the unlimited image otherwise.
+func (s *callShape) dearestFreePrice(pricing billing_setting.NovelAIPricing) float64 {
+	switch {
+	case s.profile == nil:
+		return max(pricing.UnlimitedImage, pricing.V5MediumImage, pricing.V5Image, pricing.V5LongImage)
+	case s.v5():
+		return max(pricing.V5MediumImage, pricing.V5Image, pricing.V5LongImage)
+	}
+	return pricing.UnlimitedImage
+}
+
 // worstItems are the most the call may cost by the table, whatever the
 // account and whatever the free fallback makes of it: each image at the
 // higher of its Anlas and the dearest free-shape price of its model (the
@@ -254,15 +278,7 @@ func (s *callShape) items(pricing billing_setting.NovelAIPricing, calls, images 
 // references and vibes.
 func (s *callShape) worstItems(pricing billing_setting.NovelAIPricing) []relaycommon.ProviderBillItem {
 	anlas := s.imageAnlas()
-	perImage := float64(anlas) * pricing.Anlas
-	switch {
-	case s.profile == nil:
-		perImage = max(perImage, pricing.UnlimitedImage, pricing.V5MediumImage, pricing.V5Image, pricing.V5LongImage)
-	case s.v5():
-		perImage = max(perImage, pricing.V5MediumImage, pricing.V5Image, pricing.V5LongImage)
-	default:
-		perImage = max(perImage, pricing.UnlimitedImage)
-	}
+	perImage := max(float64(anlas)*pricing.Anlas, s.dearestFreePrice(pricing))
 	items := []relaycommon.ProviderBillItem{billing_setting.NovelAIBillItem(billing_setting.NovelAIItemFullPriceImage, s.samples, perImage, anlas)}
 	if s.precise > 0 {
 		items = append(items, billing_setting.NovelAIBillItem(billing_setting.NovelAIItemPreciseReference, s.samples*s.precise, pricing.PreciseReference, preciseReferenceAnlas))
@@ -466,11 +482,19 @@ func sentRequestJSON(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader
 // count, references), with HD on every image when it asks for HD on a
 // NovelAI channel that allows it, and an upscale on each where the channel
 // upscales. ok is false for a request of another kind.
+//
+// A request of a token that uses the free allowance only, before a channel
+// is chosen or on a NovelAI channel, is generated within the free limits one
+// image a call, without HD or the upscale (free_only.go): each image is
+// estimated at the dearest free-shape price of its model, a native stream at
+// one image (FreeOnlyStreamsOneImage). (One with references or vibes NovelAI
+// charges for is refused.)
 func estimateBill(c *gin.Context, info *relaycommon.RelayInfo, imageCount int) (float64, bool) {
 	if c == nil || info == nil {
 		return 0, false
 	}
 	pricing := billing_setting.GetNovelAIPricing()
+	freeOnly := pricing.FreeOnlyFor(info.TokenNovelAIAnlas) && (info.ChannelMeta == nil || info.ChannelType == constant.ChannelTypeNovelAI)
 	var call callShape
 	hdAnlas, upscale := 0, false
 	if _, native := relayconstant.NovelAIPath(info.RelayMode); native {
@@ -487,6 +511,14 @@ func estimateBill(c *gin.Context, info *relaycommon.RelayInfo, imageCount int) (
 	}
 	if imageCount > 0 {
 		call.samples = min(imageCount, dto.MaxImageN)
+	}
+	if freeOnly {
+		if FreeOnlyStreamsOneImage(info) {
+			call.samples = 1
+		}
+		return relaycommon.SumProviderBillUSD([]relaycommon.ProviderBillItem{
+			billing_setting.NovelAIBillItem(billing_setting.NovelAIItemFullPriceImage, call.samples, call.dearestFreePrice(pricing), 0),
+		}), true
 	}
 	items := call.worstItems(pricing)
 	if hdAnlas > 0 {
@@ -607,10 +639,15 @@ type passCounts struct {
 // worstUSD is the most the attempt DoRequest planned may cost by the table:
 // the call as sent or as the free fallback sends it, HD on every image while
 // HD is planned and not blocked, an upscale on every image while planned. 0
-// when the call could not be read: the host's estimate stays.
+// when the call could not be read: the host's estimate stays. With the free
+// allowance only it is the free calls at their image price, and nothing
+// else.
 func (a *Adaptor) worstUSD() float64 {
 	if a.call == nil {
 		return 0
+	}
+	if a.freeOnly && a.freePlan != nil {
+		return relaycommon.SumProviderBillUSD(a.call.items(a.pricing, a.freePlan.calls, 1, true))
 	}
 	items := a.call.worstItems(a.pricing)
 	if a.hd != nil && a.hdBlocked == "" {
@@ -628,7 +665,9 @@ func (a *Adaptor) worstUSD() float64 {
 // client left before receiving them), or the free fallback's calls of one
 // image each, then the HD enhances and the upscales NovelAI made. Nothing
 // for an attempt without a bill, or whose call could not be read: it pays
-// its reservation.
+// its reservation. With the free allowance only each image is billed at its
+// image price whatever is known of the account (a forwarder's is never
+// read): the request was generated within the free limits.
 func (a *Adaptor) settleBill(info *relaycommon.RelayInfo) {
 	if info.ProviderBill == nil || a.call == nil {
 		return
@@ -638,7 +677,7 @@ func (a *Adaptor) settleBill(info *relaycommon.RelayInfo) {
 	if a.free.served && a.servedShape != nil {
 		shape, calls, images = a.servedShape, delivered, 1
 	}
-	free := shape.billedFree(a.account, a.pricing)
+	free := shape.billedFree(a.account, a.pricing) || a.free.freeOnly
 	items := shape.items(a.pricing, calls, images, free)
 	if a.passes.enhanced > 0 {
 		items = append(items, billing_setting.NovelAIBillItem(billing_setting.NovelAIItemHD, a.passes.enhanced, float64(a.passes.hdAnlas)*a.pricing.Anlas, a.passes.hdAnlas))
@@ -659,7 +698,8 @@ func (a *Adaptor) settleBill(info *relaycommon.RelayInfo) {
 		"images":        calls * images,
 		"image_anlas":   shape.imageAnlas(),
 		"class":         class,
-		"free_fallback": a.free.served,
+		"free_fallback": a.free.served && !a.free.freeOnly,
+		"free_only":     a.free.freeOnly,
 		"account":       a.accountDetail(),
 		"anlas_usd":     a.pricing.Anlas,
 	})
@@ -688,6 +728,9 @@ func (a *Adaptor) accountDetail() map[string]any {
 		detail["usage_percent"] = account.Usage.Percent
 		detail["usage_purchased_percent"] = account.Usage.PurchasedPercent
 		detail["usage_negative"] = account.Usage.Negative
+		if account.Usage.RefillPeriod > 0 {
+			detail["usage_seconds_per_percent"] = account.Usage.RefillPeriod.Seconds()
+		}
 	}
 	return detail
 }
@@ -754,15 +797,22 @@ func readAccount(c *gin.Context, info *relaycommon.RelayInfo) (*Subscription, st
 	return subscription, ""
 }
 
+// standingRead is the read of key's account that stands now, failed or
+// not; ok is false when none does. It reads nothing.
+func standingRead(key string) (accountRead, bool) {
+	value, ok := accounts.Load(sha256.Sum256([]byte(key)))
+	if !ok {
+		return accountRead{}, false
+	}
+	read := value.(accountRead)
+	return read, time.Now().Before(read.until)
+}
+
 // storedAccount is the read of key's account that stands now, nil when none
 // does or it failed. It reads nothing: a request weighs the keys it has not
 // held yet by it.
 func storedAccount(key string) *Subscription {
-	value, ok := accounts.Load(sha256.Sum256([]byte(key)))
-	if !ok {
-		return nil
-	}
-	if read := value.(accountRead); time.Now().Before(read.until) {
+	if read, ok := standingRead(key); ok {
 		return read.subscription
 	}
 	return nil
