@@ -2839,23 +2839,48 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
 		})
 
+		// On every route a NovelAI model reaches, as asked or as the channel
+		// maps a name of its own (priced by its model price) to it.
 		t.Run("another channel type does not get a NovelAI model", func(t *testing.T) {
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"house-painter":0.02}`))
+			t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`)) })
 			require.NoError(t, model.DB.Where("1 = 1").Delete(&model.Ability{}).Error)
-			baseURL := server.URL
+			baseURL, mapping := server.URL, `{"house-painter":"nai-diffusion-4-5-full"}`
 			channel := model.Channel{Name: "openai-nai", Key: "sk-forwarder", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default",
-				Models: "nai-diffusion-4-5-full", BaseURL: &baseURL, AutoBan: common.GetPointer(1)}
+				Models: "nai-diffusion-4-5-full,house-painter", BaseURL: &baseURL, ModelMapping: &mapping, AutoBan: common.GetPointer(1)}
 			require.NoError(t, model.DB.Create(&channel).Error)
-			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: "nai-diffusion-4-5-full", Group: "default", Enabled: true}).Error)
-			before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
-			recorder := send("/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl"}`, "Authorization", "Bearer novelaifreeonlykey", "Accept-Language", "zh-CN")
-			message := errorMessage(t, recorder)
-			assert.True(t, strings.HasPrefix(message, "只用免费额度时，这个渠道不能生成 NovelAI 图片；请稍后再试，或在令牌设置里允许使用 Anlas。"), message)
-			assert.Equal(t, calls, upstream.count(), "nothing sent")
-			assert.Len(t, consumeLogs(), logged)
-			assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
-			var stored model.Channel
-			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
-			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+			for _, name := range channel.GetModels() {
+				require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true}).Error)
+			}
+			for _, tc := range []struct{ name, path, body string }{
+				{"images", "/v1/images/generations", `{"model":"nai-diffusion-4-5-full","prompt":"1girl"}`},
+				{"chat", "/v1/chat/completions", `{"model":"nai-diffusion-4-5-full","messages":[{"role":"user","content":"1girl"}]}`},
+				{"native", "/ai/generate-image", `{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"n_samples":1}}`},
+				{"a name the channel maps to a NovelAI model", "/v1/images/generations", `{"model":"house-painter","prompt":"1girl"}`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()
+					recorder := send(tc.path, tc.body, "Authorization", "Bearer novelaifreeonlykey", "Accept-Language", "zh-CN")
+					require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+					// The native routes answer in NovelAI's error shape.
+					var payload struct {
+						Error   struct{ Message, Code string }
+						Message string
+					}
+					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+					message := cmp.Or(payload.Error.Message, payload.Message)
+					assert.True(t, strings.HasPrefix(message, "只用免费额度时，这个渠道不能生成 NovelAI 图片；请稍后再试，或在令牌设置里允许使用 Anlas。"), message)
+					if payload.Error.Message != "" {
+						assert.Equal(t, "service_quota_exhausted", payload.Error.Code)
+					}
+					assert.Equal(t, calls, upstream.count(), "nothing sent")
+					assert.Len(t, consumeLogs(), logged)
+					assert.Eventually(t, func() bool { return walletQuota() == before }, 5*time.Second, 10*time.Millisecond, "the reservation is refunded")
+					var stored model.Channel
+					require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+					assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+				})
+			}
 		})
 	})
 
