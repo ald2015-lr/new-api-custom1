@@ -8156,7 +8156,7 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：精准参考。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
 	})
 
-	t.Run("an edit that cannot be resized, or that the table bills by Anlas, is refused at once", func(t *testing.T) {
+	t.Run("an edit that cannot be resized, or that the table on bills by Anlas, is refused at once", func(t *testing.T) {
 		siteFreeOnly(t, `{"free_only":true}`)
 		const key = "pst-fonly-edit"
 		upstream.answerSubscription(t, opus(40, false, 0))
@@ -8177,10 +8177,25 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 		assert.Equal(t, i18n.T(run.c, i18n.MsgNovelAIFreeOnlyNeedsAnlas, map[string]any{"Reason": i18n.T(run.c, i18n.MsgNovelAIFreeOnlyReasonEdit)}), apiErr.Error())
 
 		siteFreeOnly(t, `{"free_only":true,"edits_free_on_opus":false}`)
-		run = runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
-			[]byte(`{"input":"a fox","model":"nai-diffusion-4-5-full","action":"img2img","parameters":{"width":512,"height":512,"image":"aGk=","strength":0.5}}`), 1, zhCN)
+		edit := []byte(`{"input":"a fox","model":"nai-diffusion-4-5-full","action":"img2img","parameters":{"width":512,"height":512,"image":"aGk=","strength":0.5}}`)
+		run = runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader, edit, 1, zhCN)
 		apiErr = refusedBefore(t, run, reads, before, key)
 		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：图生图和局部重绘（本站按 Anlas 计费）。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
+
+		// With the table off nothing is billed by Anlas: the edit within the
+		// free limits goes as it is, billed at the model's price.
+		siteFreeOnly(t, `{"enabled":false,"free_only":true,"edits_free_on_opus":false}`)
+		run = runNative(t, official(key, dto.ChannelOtherSettings{}), relayconstant.RelayModeNovelAIGenerateImage, jsonHeader, edit, 1, zhCN)
+		require.NoError(t, run.err)
+		require.Nil(t, run.apiErr)
+		calls := upstream.recorded()[before:]
+		require.Len(t, calls, 1)
+		assert.Equal(t, ActionImg2Img, calls[0].body["action"])
+		assert.Equal(t, []any{512.0, 512.0}, []any{calls[0].parameter("width"), calls[0].parameter("height")})
+		assert.Nil(t, run.info.ProviderBill)
+		assert.Equal(t, 1, run.info.SettledImageCount())
+		assert.Equal(t, []*common.Message{freeAllowanceOnly}, run.adaptor.ConsumeLogContent())
+		assert.True(t, keyIsFree(key))
 	})
 
 	t.Run("a native stream asking for several images gets the first, by the site default", func(t *testing.T) {

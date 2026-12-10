@@ -34,9 +34,9 @@ import (
 //
 // A request that has no free form fails before any key is held, with a 400
 // the relay does not retry: a model the relay does not know, Precise
-// Reference, vibes NovelAI charges for, an edit while the table bills edits
-// by Anlas (edits_free_on_opus off), or an edit over the free area whose
-// image or mask cannot be resized. Otherwise the request goes only to keys
+// Reference, vibes NovelAI charges for, an edit while the table is on and
+// bills edits by Anlas (edits_free_on_opus off), or an edit over the free
+// area whose image or mask cannot be resized. Otherwise the request goes only to keys
 // whose account generates the free form free: on NovelAI's own host a key is
 // skipped when a 402 marked its V5 images paid (v5NotFree) or its standing
 // account read is not an active Opus subscription, shows the V5 allowance
@@ -81,7 +81,8 @@ func (a *Adaptor) sendFreeOnly(c *gin.Context, info *relaycommon.RelayInfo, requ
 		return nil, nil, a.freeOnlyRequestRefusal(c, info, i18n.MsgNovelAIFreeOnlyReasonPrecise, "Precise Reference")
 	case call.vibeCharges(1, 1) > 0:
 		return nil, nil, a.freeOnlyRequestRefusal(c, info, i18n.MsgNovelAIFreeOnlyReasonVibes, "vibes NovelAI charges for")
-	case call.action != ActionGenerate && !a.pricing.EditsFreeOnOpus:
+	case call.action != ActionGenerate && a.pricing.Enabled && !a.pricing.EditsFreeOnOpus:
+		// The table bills them by Anlas; off, it bills nothing.
 		return nil, nil, a.freeOnlyRequestRefusal(c, info, i18n.MsgNovelAIFreeOnlyReasonEditsPaid, "the price table bills edits by Anlas")
 	}
 	plan, unplanned := planFree(c, info, requestBody)
