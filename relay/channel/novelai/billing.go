@@ -147,6 +147,17 @@ func enhanceMaxCanvas(width, height int) (int, int) {
 	return targetWidth, targetHeight
 }
 
+// freeForm is the call within what Opus generates for free, as the free
+// plan sends it: the free canvas (freeCanvas), at most freeSteps, one image,
+// Enhance Max off.
+func (s *callShape) freeForm() callShape {
+	free := *s
+	free.width, free.height = freeCanvas(s.width, s.height)
+	free.steps = min(s.steps, freeSteps)
+	free.samples, free.enhanceMax = 1, false
+	return free
+}
+
 // freeShape tells that the call is within what Opus generates for free.
 func (s *callShape) freeShape() bool {
 	return s.profile != nil && s.width*s.height <= freePixels && s.steps <= freeSteps && !s.enhanceMax

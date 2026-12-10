@@ -45,6 +45,55 @@ import (
 // goes as asked to one of them and NovelAI's answer decides. A key that
 // refused costs nothing: NovelAI made no image, and the attempt is billed by
 // the key that served it (settleBill).
+//
+// Among the keys a request may take, the line it waits in is chosen by rank
+// first (keyRank, from what is stored only: the standing account read and a
+// 402's mark): a key on which the call is free, then one whose account is
+// not known, and one on which it costs Anlas last. So a request NovelAI may
+// generate free waits for a free key while that key's line has room, rather
+// than spend another key's Anlas.
+
+const (
+	// keyRankFree: the standing read shows the call's first image free on
+	// the key, or the call costs the same on every key.
+	keyRankFree = 0
+	// keyRankUnknown: no standing read (none, or the read failed).
+	keyRankUnknown = 1
+	// keyRankPaid: the standing read, or a 402 to a V5 image priced free,
+	// shows that the call costs Anlas on the key.
+	keyRankPaid = 2
+)
+
+// keyRank is key's rank for call from what is stored only (the standing
+// account read, a 402's mark); it never reads. A call outside the free limits
+// costs Anlas on every key: no preference.
+func keyRank(call *callShape, key string) int {
+	if call == nil || !call.freeShape() {
+		return keyRankFree
+	}
+	refusal, marked := baseRefused(key)
+	account := storedAccount(key)
+	switch {
+	case account != nil && call.freeFor(pricedAccount(call, account, refusal, marked)):
+		return keyRankFree
+	case account != nil, marked && refusal.v5NotFree && call.v5():
+		return keyRankPaid
+	}
+	return keyRankUnknown
+}
+
+// ranked is choice with each key ranked for call (keyRank) on NovelAI's own
+// host, where the request's line is chosen; elsewhere it is choice as it is.
+func ranked(choice keyChoice, call *callShape, official bool) keyChoice {
+	if !official {
+		return choice
+	}
+	choice.ranks = make([]int, len(choice.keys))
+	for i, key := range choice.keys {
+		choice.ranks[i] = keyRank(call, key.key)
+	}
+	return choice
+}
 
 // keyTry is what one key of the channel did with the request in one
 // attempt: skipped (outcome says why), refused it with NovelAI's 402
@@ -168,8 +217,9 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 			if ctx.Err() != nil {
 				return nil, nil, clientLeftError(ctx.Err())
 			}
+			freeForm := a.call.freeForm()
 			var apiErr *types.NewAPIError
-			if release, apiErr = holdGeneration(c, info, able, deadline); apiErr != nil {
+			if release, apiErr = holdGeneration(c, info, ranked(able, &freeForm, official), deadline); apiErr != nil {
 				return nil, nil, apiErr
 			}
 			a.useKey(c, info)
@@ -188,7 +238,7 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 			return nil, nil, clientLeftError(ctx.Err())
 		}
 		var apiErr *types.NewAPIError
-		if release, apiErr = holdGeneration(c, info, choice, deadline); apiErr != nil {
+		if release, apiErr = holdGeneration(c, info, ranked(choice, a.call, official), deadline); apiErr != nil {
 			return nil, nil, apiErr
 		}
 		a.useKey(c, info)
@@ -222,8 +272,9 @@ func (a *Adaptor) sendOnChannelKeys(c *gin.Context, info *relaycommon.RelayInfo,
 // keysToTry are the keys of choice the request may still go to in the
 // attempt: not tried yet, and on NovelAI's own host not known to be unable
 // to pay for it from what is stored (a 402's mark, the account read that
-// stands), with preferred at the distributor's pick while it is among them;
-// and the keys it skips for that, with why.
+// stands), with preferred at the distributor's pick while it is among them,
+// ranked for the call there (keyRank); and the keys it skips for that, with
+// why.
 func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (keyChoice, []keyTry) {
 	candidates := keyChoice{preferred: -1, mode: choice.mode}
 	var skipped []keyTry
@@ -242,7 +293,7 @@ func (a *Adaptor) keysToTry(choice keyChoice, tries []keyTry, official bool) (ke
 		}
 		candidates.keys = append(candidates.keys, key)
 	}
-	return candidates, skipped
+	return ranked(candidates, a.call, official), skipped
 }
 
 // keyCannotPay says why key, on NovelAI's own host, is known not to pay for

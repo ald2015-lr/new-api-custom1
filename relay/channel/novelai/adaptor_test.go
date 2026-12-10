@@ -1439,7 +1439,7 @@ func waitingFor(key string) int {
 // keyIsFree takes key and gives it back at once when nobody holds it, and
 // tells whether it could; it never waits.
 func keyIsFree(key string) bool {
-	ticket, err := enterGenerationLine([]generationKey{{key: key}}, 0, "", 0)
+	ticket, err := enterGenerationLine([]generationKey{{key: key}}, nil, 0, "", 0)
 	if err != nil {
 		return false
 	}
@@ -1497,7 +1497,7 @@ func rejectedAtOnce(t *testing.T, info *relaycommon.RelayInfo) *types.NewAPIErro
 func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 	resetGenerationQueue(t)
 	key := []generationKey{{key: "pst-fifo"}}
-	holder, err := enterGenerationLine(key, 0, "", 10)
+	holder, err := enterGenerationLine(key, nil, 0, "", 10)
 	require.NoError(t, err)
 	assert.Zero(t, holder.position, "the key was free")
 	release, err := holder.wait(context.Background(), time.Now().Add(generationMaxWait))
@@ -1505,7 +1505,7 @@ func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 
 	grants := make(chan grantedKey)
 	for want := 1; want <= 3; want++ {
-		ticket, err := enterGenerationLine(key, 0, "", 10)
+		ticket, err := enterGenerationLine(key, nil, 0, "", 10)
 		require.NoError(t, err)
 		require.Equal(t, want, ticket.position)
 		go func() {
@@ -1513,14 +1513,14 @@ func TestGenerationQueueServesAKeyInArrivalOrder(t *testing.T) {
 			grants <- grantedKey{ticket.position, release, err}
 		}()
 	}
-	other, err := enterGenerationLine([]generationKey{{key: "pst-fifo-other"}}, 0, "", 10)
+	other, err := enterGenerationLine([]generationKey{{key: "pst-fifo-other"}}, nil, 0, "", 10)
 	require.NoError(t, err)
 	assert.Nil(t, other.waiter, "another key has its own line")
 	releaseGenerationKey(other.id)
 
 	for want := 1; want <= 3; want++ {
 		release()
-		_, err := enterGenerationLine(key, 0, "", 0)
+		_, err := enterGenerationLine(key, nil, 0, "", 0)
 		assert.ErrorIs(t, err, errGenerationQueueFull, "the key went to the head of its line, not to whoever comes next")
 		grant := awaitGrant(t, grants)
 		require.NoError(t, grant.err)
@@ -1704,11 +1704,11 @@ func TestGenerationQueueCancellation(t *testing.T) {
 		key := []generationKey{{key: "pst-cancel-race"}}
 		left := 0
 		for range 20 {
-			holder, err := enterGenerationLine(key, 0, "", 10)
+			holder, err := enterGenerationLine(key, nil, 0, "", 10)
 			require.NoError(t, err)
 			release, err := holder.wait(context.Background(), time.Now().Add(generationMaxWait))
 			require.NoError(t, err)
-			waiter, err := enterGenerationLine(key, 0, "", 10)
+			waiter, err := enterGenerationLine(key, nil, 0, "", 10)
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(context.Background())
 			release()
@@ -1790,12 +1790,12 @@ func TestGenerationQueueCancellation(t *testing.T) {
 // and returns what gives them all up again.
 func occupy(t *testing.T, key string, waiting int) func() {
 	t.Helper()
-	holder, err := enterGenerationLine([]generationKey{{key: key}}, 0, "", dto.NovelAIQueueLimitMax)
+	holder, err := enterGenerationLine([]generationKey{{key: key}}, nil, 0, "", dto.NovelAIQueueLimitMax)
 	require.NoError(t, err)
 	require.Nil(t, holder.waiter, "%s was free", key)
 	waiters := make([]*generationTicket, waiting)
 	for i := range waiters {
-		waiters[i], err = enterGenerationLine([]generationKey{{key: key}}, 0, "", dto.NovelAIQueueLimitMax)
+		waiters[i], err = enterGenerationLine([]generationKey{{key: key}}, nil, 0, "", dto.NovelAIQueueLimitMax)
 		require.NoError(t, err)
 	}
 	return func() {
@@ -1816,7 +1816,10 @@ func occupy(t *testing.T, key string, waiting int) func() {
 // the next tie after it under polling, a random tie under random, and the
 // first tie otherwise. A request fails only when every key's line is full. A
 // key a 402 marked out of Anlas is not offered at all for a request not known
-// to cost less than NovelAI refused there, whatever the free fallback.
+// to cost less than NovelAI refused there, whatever the free fallback. Before
+// all of that the keys with room are ranked (keyRank): a key on which the
+// call is free while its line has room, then a key not read yet, and a key
+// on which it costs Anlas last; the rules above apply within the class.
 func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 	resetGenerationQueue(t)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -1835,6 +1838,7 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 		chosen    []string // the keys the choice may be
 		queued    bool
 		full      bool
+		ranks     map[string]int // key → rank; nil ranks every key alike
 	}{
 		{name: "all idle: the distributor's pick", preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
 		{name: "polling passes over a busy pick", busy: map[string]int{"a": 0}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
@@ -1852,6 +1856,13 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 		{name: "a refusal ends after generationCooldown", busy: map[string]int{"a": 0, "c": 0}, answers: []string{"b 402"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
 		{name: "other answers leave a refusal", busy: map[string]int{"a": 0, "c": 0}, answers: []string{"b 402", "b 400", "b 500"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"c"}, queued: true},
 		{name: "other answers refuse nothing", busy: map[string]int{"a": 0, "c": 0}, answers: []string{"b 400", "b 500"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
+		{name: "a free key's line beats an idle unknown key", busy: map[string]int{"a": 0}, ranks: map[string]int{"a": 0, "b": 1, "c": 2}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"a"}, queued: true},
+		{name: "a full free line passes to the unknown key", busy: map[string]int{"a": 1}, ranks: map[string]int{"a": 0, "b": 1, "c": 2}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
+		{name: "the paid key only when the others are full", busy: map[string]int{"a": 1, "b": 1}, ranks: map[string]int{"a": 0, "b": 1, "c": 2}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"c"}},
+		{name: "the cooldown within the class", ranks: map[string]int{"a": 0, "b": 0, "c": 1}, answers: []string{"a 429"}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
+		{name: "a refused free key still beats an unknown key", ranks: map[string]int{"a": 0, "b": 1, "c": 1}, answers: []string{"a 429"}, preferred: 1, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"a"}},
+		{name: "polling within the class", ranks: map[string]int{"a": 1, "b": 0, "c": 0}, preferred: 0, mode: constant.MultiKeyModePolling, limit: 1, chosen: []string{"b"}},
+		{name: "random within the class", ranks: map[string]int{"a": 0, "b": 0, "c": 1}, preferred: -1, mode: constant.MultiKeyModeRandom, limit: 1, chosen: []string{"a", "b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			generationCooldown = time.Minute
@@ -1869,8 +1880,12 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 				answer(prefix+key, code)
 			}
 			keys := []generationKey{{index: 0, key: prefix + "a"}, {index: 1, key: prefix + "b"}, {index: 2, key: prefix + "c"}}
+			var ranks []int
+			if tc.ranks != nil {
+				ranks = []int{tc.ranks["a"], tc.ranks["b"], tc.ranks["c"]}
+			}
 
-			ticket, err := enterGenerationLine(keys, tc.preferred, tc.mode, tc.limit)
+			ticket, err := enterGenerationLine(keys, ranks, tc.preferred, tc.mode, tc.limit)
 
 			if tc.full {
 				require.ErrorIs(t, err, errGenerationQueueFull)
@@ -1936,6 +1951,63 @@ func TestGenerationQueuePicksTheLeastLoadedKey(t *testing.T) {
 			release()
 		}
 	})
+
+	// The keys a request offers are ranked from what is stored only: a key
+	// whose standing read makes the call free first, then a key not read, and
+	// a key on which it costs Anlas last. A call outside the free limits costs
+	// Anlas everywhere: the distributor's pick.
+	t.Run("a multi-key channel prefers the keys whose standing read makes the call free", func(t *testing.T) {
+		cacheEnabled := common.MemoryCacheEnabled
+		common.MemoryCacheEnabled = true
+		t.Cleanup(func() {
+			common.MemoryCacheEnabled = cacheEnabled
+			accounts.Clear()
+		})
+		const channelID = 964_002
+		keys := []string{"pst-pick-rank-a", "pst-pick-rank-b", "pst-pick-rank-c"}
+		model.CacheUpdateChannel(&model.Channel{Id: channelID, Key: strings.Join(keys, "\n"), Status: common.ChannelStatusEnabled,
+			ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModePolling}})
+		anlas := int64(500)
+		stored := func(key string, usage SubscriptionUsage) {
+			accounts.Store(sha256.Sum256([]byte(key)), accountRead{subscription: &Subscription{Tier: opusTier, Active: true, Anlas: &anlas, Usage: &usage}, until: time.Now().Add(time.Minute)})
+		}
+		// a: Opus with its V5 allowance used up; b: never read; c: Opus with
+		// 40% of the allowance left.
+		stored(keys[0], SubscriptionUsage{Negative: true})
+		stored(keys[2], SubscriptionUsage{Percent: 40})
+		generation := func(model, parameters string) string {
+			return `{"input":"1girl","model":"` + model + `","action":"generate","parameters":{` + parameters + `}}`
+		}
+		for _, tc := range []struct {
+			name, body string
+			full       string
+			chosen     string
+		}{
+			{"V5 within the free limits: the free key", generation("nai-diffusion-5-full", `"width":1024,"height":1024,"steps":28`), "", keys[2]},
+			{"the free key's line full: the key not read", generation("nai-diffusion-5-full", `"width":1024,"height":1024,"steps":28`), keys[2], keys[1]},
+			{"V4.5 is free on both read keys: the pick", generation("nai-diffusion-4-5-full", `"width":1024,"height":1024`), "", keys[0]},
+			{"outside the free limits: the pick", generation("nai-diffusion-5-full", `"width":1536,"height":1536`), "", keys[0]},
+		} {
+			var giveUp func()
+			if tc.full != "" {
+				giveUp = occupy(t, tc.full, 1)
+			}
+			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeNovelAIGenerateImage, ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId: channelID, ChannelType: constant.ChannelTypeNovelAI, ChannelBaseUrl: "https://image.novelai.net", ChannelIsMultiKey: true,
+				ChannelMultiKeyIndex: 0, ApiKey: keys[0], ChannelOtherSettings: dto.ChannelOtherSettings{NovelAIQueueLimit: common.GetPointer(1)},
+			}}
+			call := readCall([]byte(tc.body))
+			candidates, skipped := (&Adaptor{call: &call}).keysToTry(channelKeyChoice(info), nil, true)
+			require.Empty(t, skipped, tc.name)
+			release, apiErr := holdGeneration(queuedRequest(context.Background()), info, candidates, time.Now().Add(generationMaxWait))
+			require.Nil(t, apiErr, tc.name)
+			assert.Equal(t, tc.chosen, info.ApiKey, tc.name)
+			release()
+			if giveUp != nil {
+				giveUp()
+			}
+		}
+	})
 }
 
 // Requests arriving at once see each other's choice: with two keys and a
@@ -1951,7 +2023,7 @@ func TestGenerationQueueUnderConcurrentArrivals(t *testing.T) {
 	for range 40 {
 		arrivals.Go(func() {
 			<-start
-			ticket, err := enterGenerationLine(keys, -1, constant.MultiKeyModeRandom, 10)
+			ticket, err := enterGenerationLine(keys, nil, -1, constant.MultiKeyModeRandom, 10)
 			if err != nil {
 				assert.ErrorIs(t, err, errGenerationQueueFull)
 				rejected.Add(1)
@@ -5617,7 +5689,7 @@ func TestAdaptorHoldsTheKeyThroughTheUpscale(t *testing.T) {
 
 		free := occupy(t, other, 9)
 		defer free()
-		ticket, err := enterGenerationLine([]generationKey{{index: 0, key: key}, {index: 1, key: other}}, 1, constant.MultiKeyModePolling, 10)
+		ticket, err := enterGenerationLine([]generationKey{{index: 0, key: key}, {index: 1, key: other}}, nil, 1, constant.MultiKeyModePolling, 10)
 		require.NoError(t, err)
 		if ticket.waiter == nil {
 			releaseGenerationKey(ticket.id)
@@ -7437,7 +7509,7 @@ func TestBaseGenerationGoesToTheChannelsKeysThatCanPay(t *testing.T) {
 		// for the second.
 		noteBaseRefusal(keys[2], 62, false)
 		t.Cleanup(occupy(t, keys[0], 0))
-		waiter, err := enterGenerationLine([]generationKey{{key: keys[1]}}, 0, "", dto.NovelAIQueueLimitMax)
+		waiter, err := enterGenerationLine([]generationKey{{key: keys[1]}}, nil, 0, "", dto.NovelAIQueueLimitMax)
 		require.NoError(t, err)
 		close(gate)
 		var run hdRun

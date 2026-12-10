@@ -1107,11 +1107,7 @@ func (a *Adaptor) servedFree(c *gin.Context, info *relaycommon.RelayInfo, plan *
 	a.free = freeOutcome{served: true, asked: plan.samples, delivered: delivered, oneByOne: plan.calls > 1, enhanceMaxOff: plan.enhanceMax, tokens: RequestTokens(counted)}
 	if a.call != nil {
 		// One image a call, of the free canvas and steps.
-		shape := *a.call
-		shape.width, shape.height, shape.samples, shape.enhanceMax = plan.freeWidth, plan.freeHeight, 1, false
-		if plan.toSteps > 0 {
-			shape.steps = plan.toSteps
-		}
+		shape := a.call.freeForm()
 		a.servedShape = &shape
 	}
 	if plan.freeWidth != plan.width || plan.freeHeight != plan.height {
