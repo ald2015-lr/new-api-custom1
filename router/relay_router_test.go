@@ -2770,6 +2770,61 @@ func TestNovelAIPriceTableBillsThroughTheRouter(t *testing.T) {
 			assert.Equal(t, []string{"1536x1536 steps 28 n 2"}, canvases(calls), "a token that allows Anlas")
 		})
 
+		// The free form of a native stream streams its first image alone: a
+		// balance that covers one image is enough for three asked, with the
+		// table on (its image price) and off (the model's price). The balance
+		// covers one image of each, never three of either.
+		t.Run("a native stream is reserved and billed as one image", func(t *testing.T) {
+			const modelPriceImage = 10_000 // $0.02, the model's price with the table off
+			poor := model.User{Id: 6400000 + int(relayRouterTestUsers.Add(1)), Username: "novelai-free-only-poor", AffCode: "nfop", Status: common.UserStatusEnabled, Group: "default",
+				Quota: quotaOf(pricing.V5LongImage) + modelPriceImage + 1_000}
+			require.NoError(t, model.DB.Create(&poor).Error)
+			require.NoError(t, model.DB.Create(&model.Token{UserId: poor.Id, Key: "novelaifreeonlypoorkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true,
+				NovelAIAnlas: common.TokenNovelAIAnlasFreeOnly}).Error)
+			const stream = "event: final\ndata: {\"event_type\":\"final\",\"samp_ix\":0,\"image\":\"aGk=\"}\n\n"
+			serve(t, "pst-price-free-only", "")
+			for _, tc := range []struct {
+				name, table string
+				quota       int
+			}{
+				{"by the table", "", quotaOf(pricing.V5LongImage)},
+				{"with the table off", `{"enabled":false}`, modelPriceImage},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.table != "" {
+						billing_setting.LoadNovelAIPricing(tc.table)
+						t.Cleanup(billing_setting.ResetNovelAIPricingForTest)
+						require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"nai-diffusion-5-full":0.02}`))
+						t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`)) })
+					}
+					upstream.mu.Lock()
+					upstream.answers["pst-price-free-only"] = append(upstream.answers["pst-price-free-only"], novelAIQueuedResponse{http.StatusOK, "text/event-stream", []byte(stream)})
+					upstream.mu.Unlock()
+					var balance model.User
+					require.NoError(t, model.DB.First(&balance, poor.Id).Error)
+					require.Less(t, balance.Quota, 3*tc.quota, "three images are past the balance")
+					calls := upstream.count()
+
+					recorder := send("/ai/generate-image-stream", `{"input":"1girl","model":"nai-diffusion-5-full","action":"generate","parameters":{"width":1024,"height":1024,"n_samples":3,"stream":"sse"}}`,
+						"Authorization", "Bearer novelaifreeonlypoorkey")
+
+					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+					assert.Equal(t, stream, recorder.Body.String())
+					sent := upstream.since(calls)
+					require.Len(t, sent, 1)
+					assert.Equal(t, 1.0, sent[0].body["parameters"].(map[string]any)["n_samples"])
+					var logs []model.Log
+					require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", poor.Id, model.LogTypeConsume).Order("id").Find(&logs).Error)
+					require.NotEmpty(t, logs)
+					assert.Equal(t, tc.quota, logs[len(logs)-1].Quota)
+					assert.Eventually(t, func() bool {
+						var after model.User
+						return model.DB.First(&after, poor.Id).Error == nil && after.Quota == balance.Quota-tc.quota
+					}, 5*time.Second, 10*time.Millisecond)
+				})
+			}
+		})
+
 		t.Run("V5 with its allowance used up: about when it is back", func(t *testing.T) {
 			channel := serve(t, "pst-price-free-only-used-up", "")
 			before, logged, calls := walletQuota(), len(consumeLogs()), upstream.count()

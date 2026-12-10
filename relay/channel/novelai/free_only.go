@@ -328,6 +328,17 @@ func (a *Adaptor) recordFreeOnlyRefusal(c *gin.Context, info *relaycommon.RelayI
 	}})
 }
 
+// FreeOnlyStreamsOneImage tells a native image stream
+// (/ai/generate-image-stream) of a nai-diffusion-* model for a token that
+// uses NovelAI's free allowance only. Served by NovelAI channels alone
+// (FreeOnlyChannelError) as its free form, which streams the first image only
+// (planFree), it is reserved and billed as one image, whatever n_samples it
+// asks, before a channel is chosen and on every attempt.
+func FreeOnlyStreamsOneImage(info *relaycommon.RelayInfo) bool {
+	return info.RelayMode == relayconstant.RelayModeNovelAIGenerateImageStream &&
+		billing_setting.IsNovelAIModel(info.OriginModelName) && billing_setting.GetNovelAIPricing().FreeOnlyFor(info.TokenNovelAIAnlas)
+}
+
 // FreeOnlyChannelError refuses a nai-diffusion-* model (as asked or as the
 // channel maps it) of a token that uses NovelAI's free allowance only on a
 // channel that is not a NovelAI channel, whose accounts the relay can

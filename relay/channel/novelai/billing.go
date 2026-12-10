@@ -486,8 +486,9 @@ func sentRequestJSON(c *gin.Context, info *relaycommon.RelayInfo, sent io.Reader
 // A request of a token that uses the free allowance only, before a channel
 // is chosen or on a NovelAI channel, is generated within the free limits one
 // image a call, without HD or the upscale (free_only.go): each image is
-// estimated at the dearest free-shape price of its model. (One with
-// references or vibes NovelAI charges for is refused.)
+// estimated at the dearest free-shape price of its model, a native stream at
+// one image (FreeOnlyStreamsOneImage). (One with references or vibes NovelAI
+// charges for is refused.)
 func estimateBill(c *gin.Context, info *relaycommon.RelayInfo, imageCount int) (float64, bool) {
 	if c == nil || info == nil {
 		return 0, false
@@ -512,6 +513,9 @@ func estimateBill(c *gin.Context, info *relaycommon.RelayInfo, imageCount int) (
 		call.samples = min(imageCount, dto.MaxImageN)
 	}
 	if freeOnly {
+		if FreeOnlyStreamsOneImage(info) {
+			call.samples = 1
+		}
 		return relaycommon.SumProviderBillUSD([]relaycommon.ProviderBillItem{
 			billing_setting.NovelAIBillItem(billing_setting.NovelAIItemFullPriceImage, call.samples, call.dearestFreePrice(pricing), 0),
 		}), true
