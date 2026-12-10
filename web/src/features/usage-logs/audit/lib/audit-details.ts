@@ -128,6 +128,8 @@ export function auditFieldLabel(
       return t('IP Whitelist (supports CIDR)')
     case 'allow_user_quota_query':
       return t('Allow querying user quota')
+    case 'novelai_anlas':
+      return t('NovelAI Anlas')
     case 'auto_groups':
       return t('Auto Group Chain')
     case 'cross_group_retry':
