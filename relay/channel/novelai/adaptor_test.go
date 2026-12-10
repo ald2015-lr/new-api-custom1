@@ -8154,7 +8154,43 @@ func TestFreeOnlyGeneratesWithinTheFreeAllowance(t *testing.T) {
 			[]byte(`{"input":"1girl","model":"nai-diffusion-5-full","action":"generate","parameters":{"width":1024,"height":1024,"director_reference_images":["aGk="]}}`), 1, zhCN)
 		apiErr := refusedBefore(t, run, reads, before, key)
 		assert.Equal(t, "只用免费额度时无法生成，这次请求要花 Anlas：精准参考。可以在令牌设置里允许使用 Anlas。", apiErr.Error())
+
+		// On a forwarder too, whose keys are never read: a vibe past the
+		// fourth costs Anlas.
+		forwarder := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "pst-fonly-vibes"}
+		run = runNative(t, forwarder, relayconstant.RelayModeNovelAIGenerateImage, jsonHeader,
+			[]byte(`{"input":"1girl","model":"nai-diffusion-4-5-full","action":"generate","parameters":{"reference_image_multiple":["dmliZQ==","dmliZQ==","dmliZQ==","dmliZQ==","dmliZQ=="]}}`), 1, zhCN)
+		apiErr = refusedBefore(t, run, reads, before, forwarder.ApiKey)
+		assert.Equal(t, i18n.T(run.c, i18n.MsgNovelAIFreeOnlyNeedsAnlas, map[string]any{"Reason": i18n.T(run.c, i18n.MsgNovelAIFreeOnlyReasonVibes)}), apiErr.Error())
 	})
+
+	// A key whose account is not known to make the free form free, its read
+	// failed or showing no V5 allowance for a V5 model, is never sent it.
+	for _, tc := range []struct {
+		name, subscription, body string
+	}{
+		{"the account read failed", "", `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"832x1216"}`},
+		{"the read shows no V5 allowance", `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":500}}`,
+			`{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024"}`},
+	} {
+		t.Run("a key not known to make it free is not sent it: "+tc.name, func(t *testing.T) {
+			key := "pst-fonly-unknown-" + strings.ReplaceAll(tc.name, " ", "-")
+			upstream.answerSubscription(t, tc.subscription)
+			reads, before := upstream.reads(), len(upstream.recorded())
+			run := runConverted(t, context.Background(), official(key, dto.ChannelOtherSettings{}), "/v1/images/generations", tc.body, freeOnly)
+
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, run.err, &apiErr)
+			assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+			assert.Equal(t, types.ErrorCodeServiceQuotaExhausted, apiErr.GetErrorCode())
+			assert.Equal(t, i18n.T(run.c, i18n.MsgNovelAIFreeOnlyAccounts), apiErr.Error())
+			assert.Equal(t, reads+1, upstream.reads(), "read once")
+			assert.Empty(t, upstream.recorded()[before:], "nothing sent")
+			assert.False(t, run.info.ProviderBill.Settled)
+			assert.NotEmpty(t, diagnostic(run, "novelai_free_only_refused"))
+			assert.True(t, keyIsFree(key))
+		})
+	}
 
 	t.Run("an edit that cannot be resized, or that the table on bills by Anlas, is refused at once", func(t *testing.T) {
 		siteFreeOnly(t, `{"free_only":true}`)
