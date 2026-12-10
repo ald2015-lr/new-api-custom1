@@ -771,7 +771,7 @@ export function ApiKeysMutateDrawer({
                     </Select>
                     <FormDescription>
                       {t(
-                        "Free allowance only: NovelAI images are generated within NovelAI Opus's free limits (up to 1 MP and 28 steps, one image per call, no HD or upscale) and never spend Anlas; a request that needs Anlas is refused at no charge. Allow Anlas: larger, longer or more images are billed by the Anlas they cost."
+                        "Free allowance only: NovelAI images are generated within NovelAI Opus's free limits (up to 1 MP and 28 steps, one image per call, no HD or upscale) and never spend Anlas; a request that needs Anlas is refused at no charge. Allow Anlas: requests are generated as asked, including larger, longer or more images that spend Anlas, and may cost more."
                       )}
                     </FormDescription>
                     <FormMessage />

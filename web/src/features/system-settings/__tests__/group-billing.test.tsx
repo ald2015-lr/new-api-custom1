@@ -434,6 +434,20 @@ describe('NovelAI price table settings section', () => {
     ).toHaveAttribute('aria-checked', 'false')
   })
 
+  it('describes the free allowance only as billed at the model price while the table is off', async () => {
+    render(<NovelAIPricingFixture pricing={novelAIServerTable()} />)
+
+    const freeOnly = await screen.findByRole('switch', {
+      name: 'Use only the free allowance by default',
+    })
+    expect(freeOnly).toHaveAccessibleDescription(
+      /billed at this table's image prices, or at each model's own price while this table is off\./
+    )
+    expect(freeOnly).toHaveAccessibleDescription(
+      /every edit \(image-to-image or inpainting\) while this table is on and “Bill edits within the free size as images” is off\./
+    )
+  })
+
   it('saves the site default of the free allowance only when switched on', async () => {
     const user = userEvent.setup()
     render(<NovelAIPricingFixture pricing={novelAIServerTable()} />)

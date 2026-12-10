@@ -370,6 +370,17 @@ describe('API keys mutate drawer NovelAI Anlas', () => {
     expect(createdPayloads[0]?.novelai_anlas).toBe('free_only')
   })
 
+  test('the choice describes Allow Anlas without promising Anlas billing', async () => {
+    installApiFixtures([])
+    await renderDrawer()
+
+    expect(
+      screen.getByRole('combobox', { name: 'NovelAI Anlas' })
+    ).toHaveAccessibleDescription(
+      /Allow Anlas: requests are generated as asked, including larger, longer or more images that spend Anlas, and may cost more\.$/
+    )
+  })
+
   test('an existing key that allows Anlas shows it and keeps it on save', async () => {
     const updatedPayloads: Array<Record<string, unknown>> = []
     installApiFixtures([])
