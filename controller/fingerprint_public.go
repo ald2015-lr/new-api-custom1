@@ -1,0 +1,67 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+package controller
+
+import (
+	"errors"
+	"slices"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/fingerprint"
+
+	"github.com/gin-gonic/gin"
+)
+
+// errFingerprintModelsInternal answers a summary failure that is not a
+// console message; its text stays in the server log.
+var errFingerprintModelsInternal = common.NewMessage("Internal Server Error!")
+
+// ListFingerprintPublicModels answers GET /api/fingerprints/models (behind
+// FingerprintPublicStatus): the status summary of every enabled audit
+// target for root, and for any other user of the names their groups can
+// call, as GET /api/user/models lists them. A summary names no channel,
+// cost, batch, key, group or run.
+func ListFingerprintPublicModels(c *gin.Context) {
+	items, at, err := fingerprint.PublicModelSummaries(fingerprintNow())
+	if err != nil {
+		var message *common.Message
+		if !errors.As(err, &message) {
+			common.SysError(common.LogText("fingerprint model summaries failed: %v", err))
+			message = errFingerprintModelsInternal
+		}
+		common.ApiError(c, message)
+		return
+	}
+	if c.GetInt("role") < common.RoleRootUser {
+		user, err := model.GetUserCache(c.GetInt("id"))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		var groups []string
+		for group := range service.GetUserUsableGroups(user.Group) {
+			groups = append(groups, group)
+		}
+		usable := service.GetGroupsEnabledModelsCached(groups)
+		items = slices.DeleteFunc(items, func(item fingerprint.PublicModelSummary) bool { return !slices.Contains(usable, item.Name) })
+	}
+	common.ApiSuccess(c, gin.H{"generated_at": at, "items": items})
+}

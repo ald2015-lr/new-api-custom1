@@ -100,7 +100,11 @@ type fingerprintReferenceRequest struct {
 	ParamsProfile common.RawMessage `json:"params_profile"`
 	// Reasoning picks the default profile when no params_profile is given:
 	// on create (default true), and on update to reset the profile.
-	Reasoning        *bool   `json:"reasoning"`
+	Reasoning *bool `json:"reasoning"`
+	// UpstreamModel sets the profile's upstream model id ("" clears it)
+	// without sending a whole params_profile: on the default profile (on
+	// create, or with reasoning) or on the stored one.
+	UpstreamModel    *string `json:"upstream_model"`
 	PriceInputPerM   float64 `json:"price_input_per_m"`
 	PriceOutputPerM  float64 `json:"price_output_per_m"`
 	Role             string  `json:"role"`
@@ -162,13 +166,15 @@ type fingerprintRegisterSummary struct {
 	TokensUsed int64   `json:"tokens_used"`
 }
 
-// fingerprintRunResponse is a run without its layer results, which for a
-// registration hold the sealed working state (secret probe content), and
-// without its channel id. TriggerKind and TriggerRef say what queued the
-// run (a review re-check drift run has trigger_kind review_recheck) and
-// DecisionReason why it ended as it did, for example the reason a run was
-// cancelled at its start (audit_account_unfunded, baseline_stale,
-// log_not_ready).
+// fingerprintRunResponse is a run without its raw layer results, which for
+// a registration hold the sealed working state (secret probe content).
+// TriggerKind and TriggerRef say what queued the run (a review re-check
+// drift run has trigger_kind review_recheck) and DecisionReason why it
+// ended as it did, for example the reason a run was cancelled at its start
+// (audit_account_unfunded, baseline_stale, log_not_ready). The detail view
+// (root only) adds the audit record of an e2e, confirm, channel or drift
+// run, the channel runs an e2e or confirm run queued, and the channel id
+// and name of a channel run; FpRun.ChannelId itself is never encoded.
 type fingerprintRunResponse struct {
 	Id             int64                     `json:"id"`
 	Kind           string                    `json:"kind"`
@@ -203,6 +209,11 @@ type fingerprintRunResponse struct {
 	Error          string                    `json:"error"`
 	LogIndex       int64                     `json:"log_index"`
 	Task           *model.SystemTaskResponse `json:"task,omitempty"`
+	// Set by GetFingerprintRun only.
+	Audit       *fingerprint.AuditRecord       `json:"audit,omitempty"`        // kinds e2e, confirm, channel, drift
+	ChannelRuns []fingerprint.ChannelDiagnosis `json:"channel_runs,omitempty"` // kinds e2e, confirm
+	ChannelId   int                            `json:"channel_id,omitempty"`   // kind channel
+	ChannelName string                         `json:"channel_name,omitempty"` // kind channel
 }
 
 // fingerprintBaselineResponse is a baseline; Data and Calibration are set
@@ -374,18 +385,38 @@ func saveFingerprintReference(c *gin.Context, existing *model.FpReference) {
 
 	// The parameter profile: an explicit one (an object, or its JSON text)
 	// wins; otherwise a new reference, or one whose reasoning flag is given,
-	// gets the default of its source.
+	// gets the default of its source. An upstream model sent alone is set on
+	// that default or on the stored profile.
 	var profile *fingerprint.ReferenceProfile
-	if text := common.JsonRawMessageToString(req.ParamsProfile); text != "" {
+	text := common.JsonRawMessageToString(req.ParamsProfile)
+	switch {
+	case text != "" && req.UpstreamModel != nil:
+		common.ApiErrorT(c, "upstream_model cannot be sent together with params_profile")
+		return
+	case text != "":
 		parsed, err := fingerprint.ParseReferenceProfile(text)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
 		profile = &parsed
-	} else if creating || req.Reasoning != nil {
+	case creating || req.Reasoning != nil:
 		defaults := fingerprint.DefaultReferenceProfile(ref.Vendor, ref.SourceType, req.Reasoning == nil || *req.Reasoning)
 		profile = &defaults
+	case req.UpstreamModel != nil:
+		stored, err := fingerprint.ReferenceProfileOf(ref)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		profile = &stored
+	}
+	if req.UpstreamModel != nil {
+		profile.UpstreamModel = strings.TrimSpace(*req.UpstreamModel)
+		if err := profile.Validate(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	if profile != nil {
 		text, err := common.Marshal(profile)
@@ -1095,15 +1126,17 @@ func initFingerprintLog(ctx context.Context) (fingerprint.LogInitResult, error) 
 // Runs, baselines, batches, methods and evaluations
 // ---------------------------------------------------------------------------
 
-// ListFingerprintRuns pages through the runs, newest first (?kind=).
+// ListFingerprintRuns pages through the runs, newest first (?kind=,
+// ?model_key=).
 func ListFingerprintRuns(c *gin.Context) {
-	kind := c.Query("kind")
-	if len(kind) > 16 || strings.ContainsFunc(kind, func(r rune) bool { return (r < 'a' || r > 'z') && r != '_' }) {
+	kind, modelKey := c.Query("kind"), c.Query("model_key")
+	if len(kind) > 16 || strings.ContainsFunc(kind, func(r rune) bool { return (r < 'a' || r > 'z') && r != '_' }) ||
+		len(modelKey) > fingerprintMaxModelKeyBytes {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	pageInfo := logPageQuery(c)
-	runs, total, err := model.ListFpRuns(kind, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	runs, total, err := model.ListFpRuns(kind, modelKey, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1118,7 +1151,10 @@ func ListFingerprintRuns(c *gin.Context) {
 }
 
 // GetFingerprintRun answers a run's status and progress, with its system
-// task while that is queued or running.
+// task while that is queued or running. An audit run (e2e, confirm,
+// channel, drift) carries its stored audit record, which holds no probe or
+// answer text; an e2e or confirm run the channel runs it queued; a channel
+// run its channel. Registration runs never carry their layer results.
 func GetFingerprintRun(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -1129,6 +1165,27 @@ func GetFingerprintRun(c *gin.Context) {
 		return
 	}
 	view := fingerprintRunView(run)
+	switch run.Kind {
+	case model.FpRunKindE2E, model.FpRunKindConfirm, model.FpRunKindChannel, model.FpRunKindDrift:
+		var record fingerprint.AuditRecord
+		if run.LayerResults != "" && common.UnmarshalJsonStr(string(run.LayerResults), &record) == nil {
+			view.Audit = &record
+		}
+	}
+	switch run.Kind {
+	case model.FpRunKindE2E, model.FpRunKindConfirm:
+		channelRuns, err := fingerprint.ListChannelRunsOfTrigger(run)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		view.ChannelRuns = channelRuns
+	case model.FpRunKindChannel:
+		view.ChannelId = run.ChannelId
+		if channel, err := model.GetChannelById(run.ChannelId, false); err == nil {
+			view.ChannelName = channel.Name
+		}
+	}
 	if slices.Contains([]string{model.FpRunKindBaseline, model.FpRunKindLineupPool, model.FpRunKindFillerPool}, run.Kind) {
 		task, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
 		if err != nil {
@@ -1890,8 +1947,14 @@ func fingerprintNow() int64 {
 // endpoints of an audit target. On update, a member left out keeps the
 // stored value.
 type fingerprintAuditTargetRequest struct {
-	ModelKey      string `json:"model_key"`
-	PublicName    string `json:"public_name"`
+	ModelKey   string `json:"model_key"`
+	PublicName string `json:"public_name"`
+	// BaselineModelKey is the model key whose baseline audits the target;
+	// empty, or the model key itself, for the target's own.
+	BaselineModelKey string `json:"baseline_model_key"`
+	// Relay marks a site name served through relays that add their own
+	// prompts.
+	Relay         *bool  `json:"relay"`
 	Family        string `json:"family"`
 	AuditGroup    string `json:"audit_group"`
 	AuditProtocol string `json:"audit_protocol"`
@@ -1995,6 +2058,12 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 			target.PublicName = target.ModelKey
 		}
 	}
+	if all || present["baseline_model_key"] {
+		target.BaselineModelKey = strings.TrimSpace(req.BaselineModelKey)
+	}
+	if present["relay"] && req.Relay != nil {
+		target.Relay = *req.Relay
+	}
 	if all || present["family"] {
 		target.Family = strings.TrimSpace(req.Family)
 	}
@@ -2013,6 +2082,10 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	if present["enabled"] && req.Enabled != nil {
 		target.Enabled = *req.Enabled
 	}
+	// One spelling for "audited against its own key".
+	if target.BaselineModelKey == target.ModelKey {
+		target.BaselineModelKey = ""
+	}
 	if err := validateFingerprintAuditTarget(target); err != nil {
 		common.ApiError(c, err)
 		return
@@ -2030,18 +2103,21 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 			common.ApiError(c, err)
 			return
 		}
+		fingerprint.InvalidatePublicModelSummaries()
 		common.ApiSuccess(c, target)
 		return
 	}
+	// A new model key is refused while the target has active runs.
 	err = model.UpdateFpAuditTarget(existing.Id, map[string]any{
-		"model_key": target.ModelKey, "public_name": target.PublicName, "family": target.Family,
-		"audit_group": target.AuditGroup, "audit_protocol": target.AuditProtocol,
+		"model_key": target.ModelKey, "public_name": target.PublicName, "baseline_model_key": target.BaselineModelKey,
+		"relay": target.Relay, "family": target.Family, "audit_group": target.AuditGroup, "audit_protocol": target.AuditProtocol,
 		"audits_per_day": target.AuditsPerDay, "audit_interval_days": target.AuditIntervalDays, "enabled": target.Enabled,
 	})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	fingerprint.InvalidatePublicModelSummaries()
 	saved, err := model.GetFpAuditTarget(existing.Id)
 	if err != nil {
 		common.ApiError(c, err)
@@ -2056,7 +2132,11 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 
 // validateFingerprintAuditTarget checks the fields of a target.
 func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
-	for _, name := range []string{t.ModelKey, t.PublicName} {
+	names := []string{t.ModelKey, t.PublicName}
+	if t.BaselineModelKey != "" {
+		names = append(names, t.BaselineModelKey)
+	}
+	for _, name := range names {
 		if name == "" || len(name) > fingerprintMaxModelKeyBytes ||
 			strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
 			return common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": name})
@@ -2079,18 +2159,27 @@ func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
 }
 
 // checkFingerprintAuditTarget refuses an enabled target that audits could
-// not serve safely (dr §18): its model needs an active or stale baseline;
-// its audit group must pass Deps.AuditGroupCheck (with the token group of
-// the group's active audit account, or the default token group); and every
-// channel-backed reference of the baseline, discriminators included, must
-// sit only in the reference group.
+// not serve safely (dr §18): its baseline key needs an active or stale
+// baseline; a target audited on the Gemini path (the baseline's protocol or
+// its own audit protocol is gemini) needs a public name the Gemini path can
+// carry; its audit group must pass Deps.AuditGroupCheck (with the token
+// group of the group's active audit account, or the default token group);
+// and every channel-backed reference of the baseline, discriminators
+// included, must sit only in the reference group.
 func checkFingerprintAuditTarget(t *model.FpAuditTarget) error {
-	baseline, data, err := fingerprint.SelectAuditBaseline(t.ModelKey)
+	baseline, data, err := fingerprint.SelectAuditBaseline(t.BaselineKey())
 	if err != nil {
 		return err
 	}
 	if baseline == nil {
-		return common.NewMessage("Model {{model}} has no baseline that can be audited", map[string]any{"model": t.ModelKey})
+		return common.NewMessage("Model {{model}} has no baseline that can be audited", map[string]any{"model": t.BaselineKey()})
+	}
+	// The audits skip such a target (name_invalid_for_protocol); refuse it
+	// here while root can still choose another key or protocol.
+	gemini := data.Protocol == fingerprint.ProtocolGemini ||
+		fingerprint.AuditProtocol(data, fingerprint.Protocol(t.AuditProtocol)) == fingerprint.ProtocolGemini
+	if gemini && !fingerprint.GeminiModelNameValid(t.PublicName) {
+		return common.NewMessage("Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": t.PublicName})
 	}
 	group := cmp.Or(t.AuditGroup, "default")
 	check := fingerprint.CurrentDeps().AuditGroupCheck
@@ -2125,6 +2214,27 @@ func checkFingerprintAuditTarget(t *model.FpAuditTarget) error {
 	return fingerprint.CheckReferenceChannelGroups(channels)
 }
 
+// GetFingerprintTargetSuggestion answers what root needs to add or convert
+// the audit target of site name ?name (1-255 bytes, as abilities store
+// it), audited in group ?audit_group (at most 64 bytes; empty for the
+// default group): whether it is served and auditable, the channels behind
+// it with their upstream models, and the model keys whose references and
+// baselines match (fingerprint.SuggestTarget). It never saves anything.
+func GetFingerprintTargetSuggestion(c *gin.Context) {
+	name, group := c.Query("name"), strings.TrimSpace(c.Query("audit_group"))
+	if name == "" || len(name) > 255 || len(group) > 64 ||
+		strings.ContainsFunc(name+group, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	suggestion, err := fingerprint.SuggestTarget(name, group, fingerprintNow())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, suggestion)
+}
+
 // DeleteFingerprintAuditTarget deletes audit target :id unless it has
 // active runs. Deleting a target whose model has a public state annotates
 // that state in the log.
@@ -2141,6 +2251,7 @@ func DeleteFingerprintAuditTarget(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	fingerprint.InvalidatePublicModelSummaries()
 	if target.Enabled {
 		answerFingerprintAuditStop(c, target.ModelKey, gin.H{"id": id})
 		return

@@ -132,7 +132,10 @@ type FingerprintSetting struct {
 	// fetched only from LogOTSUpgradeHosts (a JSON list of host names), and
 	// Bitcoin block headers from LogBTCHeaderSources (a JSON list of https
 	// URLs).
-	PublicLogEnabled    bool   `json:"public_log_enabled"`
+	PublicLogEnabled bool `json:"public_log_enabled"`
+	// PublicStatusEnabled lets signed-in users read the model status summary
+	// (GET /api/fingerprints/models) while Enabled is on; root always can.
+	PublicStatusEnabled bool   `json:"public_status_enabled"`
 	LogRekorURL         string `json:"log_rekor_url"`
 	LogRekorLogID       string `json:"log_rekor_log_id"`
 	LogOTSCalendars     string `json:"log_ots_calendars"`
@@ -236,6 +239,7 @@ var defaultFingerprintSetting = FingerprintSetting{
 	RequestTimeoutSeconds:        60,
 	GenerationTimeoutSeconds:     300,
 	PublicLogEnabled:             false,
+	PublicStatusEnabled:          false,
 	LogRekorURL:                  "https://rekor.sigstore.dev",
 	LogRekorLogID:                "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d",
 	LogOTSCalendars:              `["https://a.pool.opentimestamps.org","https://a.pool.eternitywall.com","https://ots.btc.catallaxy.com"]`,
@@ -311,7 +315,7 @@ type fingerprintStringOption struct {
 // of them.
 var fingerprintBoolOptions = []string{
 	"enabled", "strict_mode", "self_test_enabled",
-	"public_log_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis",
+	"public_log_enabled", "public_status_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis",
 }
 
 // The batch sizes start at the method's minimums: a KBF batch must reach

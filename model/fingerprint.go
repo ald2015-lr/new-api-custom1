@@ -1852,12 +1852,18 @@ func GetFpRunTx(tx *gorm.DB, id int64) (*FpRun, error) {
 }
 
 // ListFpRuns pages through the runs of kind (an empty kind for every
-// kind), newest first, with the total count. LayerResults is not loaded; read one run
-// with GetFpRun. num <= 0 returns every row from start on.
-func ListFpRuns(kind string, start, num int) ([]FpRun, int64, error) {
+// kind) and of modelKey (an empty key for every model), newest first, with
+// the total count. The model key matches under the column's collation
+// (case-insensitive on MySQL), which two audit targets cannot differ by.
+// LayerResults is not loaded; read one run with GetFpRun. num <= 0 returns
+// every row from start on.
+func ListFpRuns(kind, modelKey string, start, num int) ([]FpRun, int64, error) {
 	query := DB.Model(&FpRun{})
 	if kind != "" {
 		query = query.Where("kind = ?", kind)
+	}
+	if modelKey != "" {
+		query = query.Where("model_key = ?", modelKey)
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
@@ -2600,6 +2606,30 @@ func ListFpChannelIDsByTriggerRefTx(tx *gorm.DB, modelKey, triggerRef string) ([
 	}
 	slices.Sort(ids)
 	return slices.Compact(ids), nil
+}
+
+// ListFpChannelRunsByTriggerRefTx returns the model's channel runs with
+// trigger_ref ref, by id, with their layer results, read with tx.
+func ListFpChannelRunsByTriggerRefTx(tx *gorm.DB, modelKey, ref string) ([]FpRun, error) {
+	runs := []FpRun{}
+	if err := tx.Where("kind = ? AND model_key = ? AND trigger_ref = ?", FpRunKindChannel, modelKey, ref).
+		Order("id").Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(runs, func(r FpRun) bool { return r.ModelKey != modelKey }), nil
+}
+
+// ListFpChannelRunResultsSinceTx returns the decided channel runs of
+// exactly modelKey that finished at or after since (outside the lab, with
+// a result), with id, model_key, result and finished_at only, read with tx.
+func ListFpChannelRunResultsSinceTx(tx *gorm.DB, modelKey string, since int64) ([]FpRun, error) {
+	runs := []FpRun{}
+	if err := fpDecidedRuns(tx.Model(&FpRun{})).
+		Where("kind = ? AND model_key = ? AND finished_at >= ?", FpRunKindChannel, modelKey, since).
+		Select("id", "model_key", "result", "finished_at").Order("id").Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(runs, func(r FpRun) bool { return r.ModelKey != modelKey }), nil
 }
 
 // CountFpRunsCreatedBetweenTx counts the runs of kind for the model with

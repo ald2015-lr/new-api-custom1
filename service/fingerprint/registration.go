@@ -164,6 +164,13 @@ type RegistrationPlan struct {
 	CostUSD          float64              `json:"cost_usd"`
 	MaxUSD           float64              `json:"max_usd"`
 	Hash             string               `json:"hash"`
+	// FCQuestionsPerBatch is the FC batch size of the active method
+	// (Suite.FC.QuestionsPerBatch), and FCBatchesMax the FC batches the plan's
+	// fc_questions yield when no question is dropped (PartitionBatchItems with
+	// the method's FCMinQuestions; 0 without the FC layer). Neither is part
+	// of the hash: the method's suite hash covers the batch size.
+	FCQuestionsPerBatch int `json:"fc_questions_per_batch"`
+	FCBatchesMax        int `json:"fc_batches_max"`
 
 	// kbfRoundUSD and postRoundUSD let a run decide whether another KBF
 	// generation round still fits the budget. postRoundUSD estimates the

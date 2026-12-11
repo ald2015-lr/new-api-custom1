@@ -4478,6 +4478,15 @@ func TestRegistrationEndToEnd(t *testing.T) {
 	assert.Positive(t, plan.Requests)
 	assert.Positive(t, plan.CostUSD)
 	assert.True(t, plan.Activates, "a registration with L1, KBF and FC activates its baseline")
+	// The plan states the method's FC batch size and the FC batches its
+	// questions yield, outside the hash.
+	assert.Equal(t, [2]int{8, 1}, [2]int{plan.FCQuestionsPerBatch, plan.FCBatchesMax}, "8 FC questions make one batch of 8")
+	twice := f.options
+	twice.FCQuestions = 16
+	doubled, err := PlanRegistration(f.target, []*model.FpReference{f.disc}, twice, &f.settings)
+	require.NoError(t, err)
+	assert.Equal(t, [2]int{8, 2}, [2]int{doubled.FCQuestionsPerBatch, doubled.FCBatchesMax})
+	assert.NotEqual(t, plan.Hash, doubled.Hash, "the hash covers the options")
 
 	// Every answer is billed at the references' prices; at any moment the
 	// run row records at least what was billed, so a resumed run (after a
@@ -7539,7 +7548,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		name, value, wantKey string
 	}
 	var rows []row
-	for _, name := range []string{"public_log_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis"} {
+	for _, name := range []string{"public_log_enabled", "public_status_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis"} {
 		rows = append(rows, row{name, "true", ""}, row{name, "false", ""}, row{name, "1", boolKey})
 	}
 	for _, r := range []struct {
@@ -7785,7 +7794,8 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+35, fieldCount)
+	assert.Equal(t, 38+36, fieldCount)
+	assert.False(t, s.PublicStatusEnabled, "the model status page is closed to users by default")
 	assert.Equal(t, [3]any{0.25, "corpus", ""}, [3]any{s.FillerRatio, s.FillerSource, s.FillerCorpusVersion}, "the filler defaults")
 
 	// The clamping getter, with values loaded as the option loader loads them.
@@ -8723,6 +8733,10 @@ func TestPhase2ModelQueries(t *testing.T) {
 			channels, err := model.ListFpChannelIDsByTriggerRefTx(tx, "Case/Model-S", "case-ref")
 			require.NoError(t, err)
 			assert.Equal(t, []int{5}, channels)
+			byRef, err := model.ListFpChannelRunsByTriggerRefTx(tx, "Case/Model-S", "case-ref")
+			require.NoError(t, err)
+			require.Len(t, byRef, 1)
+			assert.Equal(t, channelIDs[0], byRef[0].Id)
 			for _, modelKey := range []string{"Twin/Model-T", "twin/model-t"} {
 				channels, err = model.ListFpChannelIDsByTriggerRefTx(tx, modelKey, "twin-ref")
 				require.NoError(t, err)
@@ -15877,6 +15891,257 @@ func TestRelayTargets(t *testing.T) {
 	})
 }
 
+// TestPublicModelSummaries checks what a signed-in user may read about the
+// audited names (GET /api/fingerprints/models): a verified name's e2e state
+// and reason as stored, not_audited without one, a relay name's state
+// withheld, only indistinguishable_from of the notes, the alarms and
+// decided channel checks of the last 7 days, the UTC day of the last audit,
+// disabled targets left out, and the per-node cache.
+func TestPublicModelSummaries(t *testing.T) {
+	useTestDatabase(t)
+	InvalidatePublicModelSummaries()
+	t.Cleanup(InvalidatePublicModelSummaries)
+	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC).Unix()
+	lastRun := time.Date(2026, 12, 10, 23, 30, 0, 0, time.UTC).Unix()
+	const day = secondsPerDay
+
+	targets := map[string]*model.FpAuditTarget{}
+	for _, name := range []string{"[A]model-a", "[B]model-a", "[C]model-a", "[D]model-a", "[N]model-a", "[R]model-a", "[X]model-a"} {
+		target := &model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: "model-a", Enabled: true, Relay: name == "[R]model-a"}
+		require.NoError(t, model.CreateFpAuditTarget(target))
+		targets[name] = target
+	}
+	require.NoError(t, model.UpdateFpAuditTarget(targets["[X]model-a"].Id, map[string]any{"enabled": false}))
+	statuses := []model.FpModelStatus{
+		{ModelKey: "[A]model-a", State: judge.StateConsistent, Reason: "passes_in_window", BaselineSource: SourceTypeOpenRouter, Runs7d: 12, Pass7d: 12,
+			LastRunAt: lastRun, Notes: `{"indistinguishable_from":["model-a-lite"],"bank":{"kbf":{"eligible":1}},"budget":{"usd":0.5}}`},
+		{ModelKey: "[B]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", BaselineSource: SourceTypeOfficial, Runs7d: 9, Pass7d: 4,
+			LastRunAt: lastRun - day, Notes: `not json`},
+		{ModelKey: "[C]model-a", State: judge.StatePendingReview, Reason: "review_pending", BaselineSource: SourceTypeOpenRouter, Runs7d: 3, Pass7d: 2},
+		{ModelKey: "[D]model-a", State: judge.StateInsufficient, Reason: "baseline_stale", BaselineSource: SourceTypeOpenRouter, Runs7d: 1, Pass7d: 1},
+		// Only the e2e path counts.
+		{ModelKey: "[N]model-a", Path: model.FpPathReference, State: judge.StateConsistent, Reason: "passes_in_window", LastRunAt: lastRun},
+		{ModelKey: "[R]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", BaselineSource: SourceTypeOpenRouter, Runs7d: 5, Pass7d: 0,
+			LastRunAt: lastRun, Notes: `{"indistinguishable_from":["model-a-lite"]}`},
+		{ModelKey: "[X]model-a", State: judge.StateConsistent, Reason: "passes_in_window"},
+	}
+	for _, st := range statuses {
+		st.Path = cmp.Or(st.Path, model.FpPathE2E)
+		st.StateLogIndex = model.FpLogIndexNone
+		require.NoError(t, model.DB.Create(&st).Error)
+	}
+	for _, alarm := range []struct {
+		name string
+		at   int64
+	}{{"[A]model-a", now - 2*day}, {"[A]model-a", now - 8*day}, {"[R]model-a", now - day}} {
+		require.NoError(t, model.CreateFpPassiveAlarm(&model.FpPassiveAlarm{ModelKey: alarm.name, ChannelId: 5, Detector: "token_offset",
+			CreatedAt: alarm.at, ExpiresAt: alarm.at + day}))
+	}
+	channelRun := func(name, status, result string, finishedAt int64) {
+		t.Helper()
+		run := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: name, AuditTargetId: targets[name].Id, ChannelId: 5,
+			Status: status, Result: result, FinishedAt: finishedAt, NetworkPolicy: model.FpNetworkPolicyPublic, TriggerKind: model.FpTriggerDaily,
+			LogIndex: model.FpLogIndexNone}
+		if finishedAt > 0 {
+			run.StartedAt = finishedAt - 600
+		}
+		require.NoError(t, model.CreateFpRun(run))
+	}
+	// A REJECT 3 days ago stays the finding after a newer pending run and
+	// a run cancelled before it started on the same channel.
+	channelRun("[A]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-3*day)
+	channelRun("[A]model-a", model.FpRunStatusCancelled, "", now-day)
+	channelRun("[A]model-a", model.FpRunStatusPending, "", 0)
+	channelRun("[B]model-a", model.FpRunStatusSucceeded, judge.ResultPass, now-2*day)
+	channelRun("[B]model-a", model.FpRunStatusSucceeded, judge.ResultInconclusive, now-day)
+	channelRun("[C]model-a", model.FpRunStatusSucceeded, judge.ResultInconclusive, now-day)
+	channelRun("[D]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-8*day)
+	channelRun("[R]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-day)
+
+	items, at, err := PublicModelSummaries(now)
+	require.NoError(t, err)
+	assert.Equal(t, now, at)
+	none := []string{}
+	assert.Equal(t, []PublicModelSummary{
+		{Name: "[A]model-a", State: judge.StateConsistent, Reason: "passes_in_window", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 12,
+			PassesInWindow: 12, IndistinguishableFrom: []string{"model-a-lite"}, LastCheckedDay: "2026-12-10", LiveAlerts7d: 1,
+			ChannelChecks7d: ChannelChecksDifference},
+		{Name: "[B]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", ReferenceSource: SourceTypeOfficial, AuditsInWindow: 9,
+			PassesInWindow: 4, IndistinguishableFrom: none, LastCheckedDay: "2026-12-09", ChannelChecks7d: ChannelChecksNoDifference},
+		{Name: "[C]model-a", State: judge.StatePendingReview, Reason: "review_pending", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 3,
+			PassesInWindow: 2, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksInconclusive},
+		{Name: "[D]model-a", State: judge.StateInsufficient, Reason: "baseline_stale", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 1,
+			PassesInWindow: 1, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone},
+		{Name: "[N]model-a", State: PublicStateNotAudited, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone},
+		{Name: "[R]model-a", Relay: true, State: PublicStateRelay, IndistinguishableFrom: none, LastCheckedDay: "2026-12-10", LiveAlerts7d: 1,
+			ChannelChecks7d: ChannelChecksDifference},
+	}, items)
+	encoded, err := common.Marshal(items)
+	require.NoError(t, err)
+	for _, member := range []string{"bank", "budget", "eligible", "model_key", "[X]model-a"} {
+		assert.NotContains(t, string(encoded), member)
+	}
+
+	// The cache: the same build within a minute, a new one after it, and at
+	// once after an invalidation.
+	relayOf := func(items []PublicModelSummary, name string) bool {
+		t.Helper()
+		i := slices.IndexFunc(items, func(item PublicModelSummary) bool { return item.Name == name })
+		require.GreaterOrEqual(t, i, 0, name)
+		return items[i].Relay
+	}
+	require.NoError(t, model.UpdateFpAuditTarget(targets["[B]model-a"].Id, map[string]any{"relay": true}))
+	items, at, err = PublicModelSummaries(now + publicSummariesTTL - 1)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{now, false}, [2]any{at, relayOf(items, "[B]model-a")})
+	items, at, err = PublicModelSummaries(now + publicSummariesTTL)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{now + publicSummariesTTL, true}, [2]any{at, relayOf(items, "[B]model-a")})
+	require.NoError(t, model.UpdateFpAuditTarget(targets["[B]model-a"].Id, map[string]any{"relay": false}))
+	items, _, err = PublicModelSummaries(now + publicSummariesTTL + 1)
+	require.NoError(t, err)
+	assert.True(t, relayOf(items, "[B]model-a"), "still the cached build")
+	InvalidatePublicModelSummaries()
+	items, at, err = PublicModelSummaries(now + publicSummariesTTL + 2)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{now + publicSummariesTTL + 2, false}, [2]any{at, relayOf(items, "[B]model-a")})
+}
+
+// TestSuggestTarget checks the suggestion for a site name: where the
+// channels behind it in the audit group send it (the relay's model mapping
+// walk, pinned by a parity table), the references and baselines those
+// upstream ids and the name without its line tag match, with a baseline
+// first, the unmatched ids, the name checks, the audit account and an
+// existing legacy target.
+func TestSuggestTarget(t *testing.T) {
+	useTestDatabase(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
+	now := logTestNow
+
+	t.Run("mapping parity with the relay", func(t *testing.T) {
+		// Expected values follow relay/helper/model_mapped.go
+		// (ModelMappedHelper).
+		for _, tc := range []struct {
+			name, mapping, model, upstream, mappingError string
+		}{
+			{"no mapping", "", "n", "n", ""},
+			{"empty object", "{}", "n", "n", ""},
+			{"no entry", `{"other":"x"}`, "n", "n", ""},
+			{"empty entry", `{"n":""}`, "n", "n", ""},
+			{"chain", `{"n":"n-alias","n-alias":"m"}`, "n", "m", ""},
+			{"self-mapping at the origin", `{"n":"n"}`, "n", "n", ""},
+			{"self-mapping mid-chain", `{"n":"a","a":"a"}`, "n", "a", ""},
+			{"base model name", `{"gpt-5":"model-g"}`, "gpt-5-high", "model-g", ""},
+			{"own entry before the base name", `{"gpt-5-high":"model-h","gpt-5":"model-g"}`, "gpt-5-high", "model-h", ""},
+			{"cycle", `{"n":"a","a":"b","b":"a"}`, "n", "", SuggestionMappingCycle},
+			{"back to the origin", `{"n":"a","a":"n"}`, "n", "", SuggestionMappingCycle},
+			{"not JSON", `{"n":`, "n", "", SuggestionMappingUnreadable},
+			{"not an object of strings", `{"n":1}`, "n", "", SuggestionMappingUnreadable},
+		} {
+			upstream, mappingError := mappedUpstreamModel(tc.mapping, tc.model)
+			assert.Equal(t, [2]string{tc.upstream, tc.mappingError}, [2]string{upstream, mappingError}, tc.name)
+		}
+	})
+
+	const name = "[按次]model-m"
+	mappings := map[int]string{
+		1: `{"[按次]model-m":"model-m-alias","model-m-alias":"model-m"}`,
+		2: `{"[按次]model-m":"google/model-m"}`,
+		3: `{"[按次]model-m":"vendor/model-p-0601"}`,
+		4: `{"[按次]model-m":"model-unknown"}`,
+		5: `{"[按次]model-m":"vendor/model-p-0601"}`,
+		6: `{"[按次]model-m":"vendor/model-p-0601"}`,
+		7: `{"[按次]model-m":"x","x":"[按次]model-m"}`,
+	}
+	var candidates []ChannelCandidate
+	for id := 7; id >= 1; id-- {
+		mapping := mappings[id]
+		ch := model.Channel{Id: id, Name: fmt.Sprintf("synthetic-%d", id), Type: 1, Key: "synthetic-key", Group: "default",
+			Models: name, Status: common.ChannelStatusEnabled, ModelMapping: &mapping}
+		require.NoError(t, model.DB.Create(&ch).Error)
+		candidates = append(candidates, ChannelCandidate{ID: id, Type: 1})
+	}
+	require.NoError(t, model.DB.Create(&model.Ability{Group: "default", Model: name, ChannelId: 1, Enabled: true}).Error)
+	previous := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	Configure(Deps{ChannelCandidates: func(group, publicModel string) ([]ChannelCandidate, error) {
+		if group != "default" || publicModel != name {
+			return nil, nil
+		}
+		return candidates, nil
+	}})
+
+	profile := func(upstream string) string {
+		p := DefaultReferenceProfile(VendorGoogle, SourceTypeOpenRouter, true)
+		p.UpstreamModel = upstream
+		return testJSON(t, p)
+	}
+	refM := &model.FpReference{ModelKey: "model-m", SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle, Role: model.FpReferenceRoleReference,
+		ParamsProfile: profile("google/model-m"), Enabled: true}
+	refP := &model.FpReference{ModelKey: "model-p", SourceType: SourceTypeOpenRouter, Vendor: VendorOpenAI, Role: model.FpReferenceRoleReference,
+		ParamsProfile: profile("vendor/model-p-0601"), Enabled: true}
+	disabled := &model.FpReference{ModelKey: "model-unknown", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Enabled: false}
+	for _, ref := range []*model.FpReference{refM, refP, disabled} {
+		require.NoError(t, model.SaveFpReference(ref))
+	}
+	baseline := &model.FpBaseline{ModelKey: "model-m", SourceType: SourceTypeOpenRouter, ReferenceId: refM.Id, CapturedAt: now - 500,
+		Status: model.FpBaselineStatusActive, Data: model.LongText(`{"protocol":"openai_chat"}`), LogIndex: model.FpLogIndexNone}
+	require.NoError(t, model.CreateFpBaseline(model.DB, baseline))
+	legacy := &model.FpAuditTarget{ModelKey: "model-m", PublicName: name, Enabled: true}
+	require.NoError(t, model.CreateFpAuditTarget(legacy))
+	require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 7, TokenId: 9, AccountGroup: "default", TokenGroup: "default",
+		ActiveGroup: fpTestActiveGroup("default"), Status: model.FpAuditAccountStatusActive}).Error)
+
+	got, err := SuggestTarget(name, "", now)
+	require.NoError(t, err)
+	channels := []SuggestionChannel{
+		{ChannelID: 1, ChannelName: "synthetic-1", UpstreamModel: "model-m"},
+		{ChannelID: 2, ChannelName: "synthetic-2", UpstreamModel: "google/model-m"},
+		{ChannelID: 3, ChannelName: "synthetic-3", UpstreamModel: "vendor/model-p-0601"},
+		{ChannelID: 4, ChannelName: "synthetic-4", UpstreamModel: "model-unknown"},
+		{ChannelID: 5, ChannelName: "synthetic-5", UpstreamModel: "vendor/model-p-0601"},
+		{ChannelID: 6, ChannelName: "synthetic-6", UpstreamModel: "vendor/model-p-0601"},
+		{ChannelID: 7, ChannelName: "synthetic-7", MappingError: SuggestionMappingCycle},
+	}
+	assert.Equal(t, TargetSuggestion{
+		Name: name, StrippedName: "model-m", Served: true, Auditable: true, GeminiNameValid: false,
+		AuditGroup: "default", AuditAccountActive: true,
+		ExistingTarget:  &SuggestionTarget{ID: legacy.Id, ModelKey: "model-m", Legacy: true},
+		SuggestedVendor: VendorGoogle,
+		Channels:        channels,
+		Suggestions: []BaselineKeySuggestion{
+			// A baseline first, though model-p has more channels.
+			{BaselineModelKey: "model-m", Evidence: []string{SuggestionEvidenceChannelMapping, SuggestionEvidenceLineTag}, Channels: 2,
+				References: []SuggestionRef{{ID: refM.Id, Role: model.FpReferenceRoleReference, SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle,
+					UpstreamModel: "google/model-m"}},
+				Baseline: &SuggestionBaseline{ID: baseline.Id, Status: model.FpBaselineStatusActive, Fresh: true, SourceType: SourceTypeOpenRouter,
+					Protocol: string(ProtocolOpenAIChat)},
+				SharingTargets: 1},
+			{BaselineModelKey: "model-p", Evidence: []string{SuggestionEvidenceChannelMapping}, Channels: 3,
+				References: []SuggestionRef{{ID: refP.Id, Role: model.FpReferenceRoleReference, SourceType: SourceTypeOpenRouter, Vendor: VendorOpenAI,
+					UpstreamModel: "vendor/model-p-0601"}}},
+		},
+		Unmatched: []string{"model-unknown"},
+	}, got)
+
+	// Another group: no account and no channel there.
+	got, err = SuggestTarget(name, "vip", now)
+	require.NoError(t, err)
+	assert.Equal(t, [4]any{"vip", false, []SuggestionChannel{}, 1}, [4]any{got.AuditGroup, got.AuditAccountActive, got.Channels, len(got.Suggestions)},
+		"the name without its line tag still matches")
+
+	// The name checks, and the vendor of a name nothing matches.
+	got, err = SuggestTarget("[Y] claude-opus-9", "", now)
+	require.NoError(t, err)
+	assert.Equal(t, [7]any{"claude-opus-9", false, SuggestionNameInvalid, false, false, VendorAnthropic, []string{"claude-opus-9"}},
+		[7]any{got.StrippedName, got.Auditable, got.NotAuditableReason, got.GeminiNameValid, got.Served, got.SuggestedVendor, got.Unmatched})
+	assert.Nil(t, got.ExistingTarget)
+	got, err = SuggestTarget("model-m", "", now)
+	require.NoError(t, err)
+	assert.Equal(t, [4]any{true, "", true, false}, [4]any{got.Auditable, got.NotAuditableReason, got.GeminiNameValid, got.Served})
+	assert.Equal(t, []string{SuggestionEvidenceLineTag}, got.Suggestions[0].Evidence)
+}
+
 // TestConfirmQueue checks EnqueueConfirmAudit (dr §10) on the configured
 // database: a confirm is created once and later triggers join it, kept in
 // its progress; reject and confirm_retry count against the review's cap;
@@ -18868,6 +19133,18 @@ func TestChannelDiagnosis(t *testing.T) {
 		assert.Equal(t, model.FpTriggerReject, view[1].Trigger)
 		_, err = ListChannelDiagnoses(ct.target.Id + 100)
 		require.EqualError(t, err, fmt.Sprintf("Audit target %d was not found", ct.target.Id+100))
+		// The trigger run's detail lists the channel runs it queued, and
+		// the run list filters by model.
+		queued, err := ListChannelRunsOfTrigger(ct.trigger)
+		require.NoError(t, err)
+		assert.Equal(t, view, queued, "the runs of both channels, the same projection")
+		listed, count, err := model.ListFpRuns(model.FpRunKindChannel, "model-a", 0, 0)
+		require.NoError(t, err)
+		require.Len(t, listed, 2)
+		assert.Equal(t, [3]int64{2, ids[1], ids[0]}, [3]int64{count, listed[0].Id, listed[1].Id}, "newest first")
+		_, count, err = model.ListFpRuns("", "model-z", 0, 0)
+		require.NoError(t, err)
+		assert.Zero(t, count)
 	})
 
 	t.Run("revealed batch and a label that cannot be made", func(t *testing.T) {

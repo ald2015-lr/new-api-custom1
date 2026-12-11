@@ -839,37 +839,60 @@ func ListChannelDiagnoses(targetID int64) ([]ChannelDiagnosis, error) {
 	}
 	out := make([]ChannelDiagnosis, 0, len(runs))
 	for _, run := range runs {
-		d := ChannelDiagnosis{ChannelID: run.ChannelId, RunID: run.Id, Trigger: run.TriggerKind, Status: run.Status, Result: run.Result,
-			DecisionReason: run.DecisionReason, PurityFlags: []string{}, ScheduledAt: run.ScheduledAt, FinishedAt: run.FinishedAt}
-		if channel, err := model.GetChannelById(run.ChannelId, false); err == nil {
-			d.ChannelName = channel.Name
-		}
-		if run.ValidLayers > 0 {
-			p := run.PAudit
-			d.PAudit = &p
-		}
-		var record AuditRecord
-		if run.LayerResults != "" && common.UnmarshalJsonStr(string(run.LayerResults), &record) == nil {
-			if record.KBF != nil && !record.KBF.Result.Inconclusive {
-				p := record.KBF.Result.P
-				d.KBFP = &p
-			}
-			if record.FC != nil && !record.FC.Result.Inconclusive {
-				p := record.FC.Result.P
-				d.FCP = &p
-			}
-			if record.L1 != nil {
-				d.L1Outcome = string(record.L1.Result.Outcome)
-			}
-			d.Skipped = record.Skipped
-		}
-		var flags []RunPurityFlag
-		if run.PurityFlags != "" && common.UnmarshalJsonStr(run.PurityFlags, &flags) == nil {
-			for _, f := range flags {
-				d.PurityFlags = append(d.PurityFlags, f.Name)
-			}
-		}
-		out = append(out, d)
+		out = append(out, channelDiagnosisOf(run))
 	}
 	return out, nil
+}
+
+// ListChannelRunsOfTrigger lists the channel runs that the e2e or confirm
+// run queued (trigger_ref fp_runs:<id>, of the run's model), by id, as
+// ListChannelDiagnoses shows a channel's latest run. It is root-only: it
+// names the channels.
+func ListChannelRunsOfTrigger(run *model.FpRun) ([]ChannelDiagnosis, error) {
+	runs, err := model.ListFpChannelRunsByTriggerRefTx(model.DB, run.ModelKey, confirmTriggerRefPrefix+strconv.FormatInt(run.Id, 10))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChannelDiagnosis, 0, len(runs))
+	for _, r := range runs {
+		out = append(out, channelDiagnosisOf(r))
+	}
+	return out, nil
+}
+
+// channelDiagnosisOf is the admin view of channel run run (its layer
+// results loaded): the channel's name, the result, the layer p-values
+// (null for an invalid layer), L1 outcome, skipped layers and purity flags.
+func channelDiagnosisOf(run model.FpRun) ChannelDiagnosis {
+	d := ChannelDiagnosis{ChannelID: run.ChannelId, RunID: run.Id, Trigger: run.TriggerKind, Status: run.Status, Result: run.Result,
+		DecisionReason: run.DecisionReason, PurityFlags: []string{}, ScheduledAt: run.ScheduledAt, FinishedAt: run.FinishedAt}
+	if channel, err := model.GetChannelById(run.ChannelId, false); err == nil {
+		d.ChannelName = channel.Name
+	}
+	if run.ValidLayers > 0 {
+		p := run.PAudit
+		d.PAudit = &p
+	}
+	var record AuditRecord
+	if run.LayerResults != "" && common.UnmarshalJsonStr(string(run.LayerResults), &record) == nil {
+		if record.KBF != nil && !record.KBF.Result.Inconclusive {
+			p := record.KBF.Result.P
+			d.KBFP = &p
+		}
+		if record.FC != nil && !record.FC.Result.Inconclusive {
+			p := record.FC.Result.P
+			d.FCP = &p
+		}
+		if record.L1 != nil {
+			d.L1Outcome = string(record.L1.Result.Outcome)
+		}
+		d.Skipped = record.Skipped
+	}
+	var flags []RunPurityFlag
+	if run.PurityFlags != "" && common.UnmarshalJsonStr(run.PurityFlags, &flags) == nil {
+		for _, f := range flags {
+			d.PurityFlags = append(d.PurityFlags, f.Name)
+		}
+	}
+	return d
 }

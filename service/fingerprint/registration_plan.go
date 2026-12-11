@@ -157,6 +157,14 @@ func planRegistration(ref *model.FpReference, discs []*model.FpReference, opts R
 		MaxUSD:           opts.MaxUSD,
 		kbfRoundUSD:      e.kbfRoundUSD,
 		postRoundUSD:     e.postRoundUSD,
+
+		FCQuestionsPerBatch: def.Suite.FC.QuestionsPerBatch,
+	}
+	if slices.Contains(opts.Layers, LayerFC) {
+		// The batches registration_finalize.go cuts from the usable
+		// questions, here all of them.
+		plan.FCBatchesMax = len(PartitionBatchItems(make([]struct{}, opts.FCQuestions), max(def.Suite.FC.QuestionsPerBatch, 1),
+			def.Thresholds.FCMinQuestions))
 	}
 	for i, d := range discs {
 		plan.DiscriminatorIDs[i] = d.Id
