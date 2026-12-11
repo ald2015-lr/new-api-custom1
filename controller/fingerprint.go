@@ -1126,36 +1126,67 @@ func checkFingerprintAuditGroup(userGroup, tokenGroup string) error {
 // its auto groups), one entry per ability. The reference group and any
 // channel that belongs to it are left out.
 func fingerprintChannelCandidates(group, publicModel string) ([]fingerprint.ChannelCandidate, error) {
-	groups := fingerprintUsableGroups(group)
-	if len(groups) == 0 {
-		return nil, nil
-	}
-	names := []string{publicModel}
-	if routing := ratio_setting.RoutingMatchModelName(publicModel); routing != "" && routing != publicModel {
-		names = append(names, routing)
-	}
-	var abilities []model.Ability
-	if err := model.DB.Where(map[string]any{"group": groups, "model": names, "enabled": true}).Find(&abilities).Error; err != nil {
+	candidates, err := fingerprintChannelCandidatesMany(group, []string{publicModel})
+	if err != nil {
 		return nil, err
 	}
+	return candidates[publicModel], nil
+}
+
+// fingerprintChannelCandidatesMany is Deps.ChannelCandidatesMany: the
+// candidates of fingerprintChannelCandidates for several public names of
+// one group, read in one abilities statement and one channel statement per
+// 500 names or channels, whatever the number of names.
+func fingerprintChannelCandidatesMany(group string, publicModels []string) (map[string][]fingerprint.ChannelCandidate, error) {
+	out := make(map[string][]fingerprint.ChannelCandidate, len(publicModels))
+	groups := fingerprintUsableGroups(group)
+	if len(groups) == 0 || len(publicModels) == 0 {
+		return out, nil
+	}
+	// Each name is served under itself and under its routing name.
+	servedAs := map[string][]string{}
+	var names []string
+	for _, publicModel := range publicModels {
+		for _, name := range []string{publicModel, ratio_setting.RoutingMatchModelName(publicModel)} {
+			if name == "" || slices.Contains(servedAs[name], publicModel) {
+				continue
+			}
+			if len(servedAs[name]) == 0 {
+				names = append(names, name)
+			}
+			servedAs[name] = append(servedAs[name], publicModel)
+		}
+	}
+	var abilities []model.Ability
+	for start := 0; start < len(names); start += 500 {
+		var chunk []model.Ability
+		if err := model.DB.Where(map[string]any{"group": groups, "model": names[start:min(start+500, len(names))], "enabled": true}).
+			Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		abilities = append(abilities, chunk...)
+	}
 	if len(abilities) == 0 {
-		return nil, nil
+		return out, nil
 	}
 	ids := make([]int, 0, len(abilities))
 	for _, a := range abilities {
 		ids = append(ids, a.ChannelId)
 	}
-	channels, err := model.GetChannelsByIds(ids)
-	if err != nil {
-		return nil, err
-	}
-	usable := make(map[int]int, len(channels))
-	for _, ch := range channels {
-		if ch.Status == common.ChannelStatusEnabled && !slices.Contains(ch.GetGroups(), fingerprint.ReferenceGroup) {
-			usable[ch.Id] = ch.Type
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	usable := make(map[int]int, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		channels, err := model.GetChannelsByIds(ids[start:min(start+500, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range channels {
+			if ch.Status == common.ChannelStatusEnabled && !slices.Contains(ch.GetGroups(), fingerprint.ReferenceGroup) {
+				usable[ch.Id] = ch.Type
+			}
 		}
 	}
-	var candidates []fingerprint.ChannelCandidate
 	for _, a := range abilities {
 		channelType, ok := usable[a.ChannelId]
 		if !ok {
@@ -1165,9 +1196,20 @@ func fingerprintChannelCandidates(group, publicModel string) ([]fingerprint.Chan
 		if a.Priority != nil {
 			candidate.Priority = int(*a.Priority)
 		}
-		candidates = append(candidates, candidate)
+		served := servedAs[a.Model]
+		if len(served) == 0 {
+			// MySQL matched the name without regard to case.
+			for name, list := range servedAs {
+				if strings.EqualFold(name, a.Model) {
+					served = append(served, list...)
+				}
+			}
+		}
+		for _, publicModel := range served {
+			out[publicModel] = append(out[publicModel], candidate)
+		}
 	}
-	return candidates, nil
+	return out, nil
 }
 
 // initFingerprintLog creates the transparency log (fingerprint.InitLog,

@@ -341,11 +341,26 @@ func TouchFpQuickCheck(id, now int64) (string, error) {
 	return statuses[0], nil
 }
 
-// CancelFpQuickCheck cancels a pending or running check; false when it had
-// already ended (or does not exist).
-func CancelFpQuickCheck(id int64, now int64) (bool, error) {
-	result := DB.Model(&FpQuickCheck{}).Where("id = ? AND status IN ?", id, fpQuickCheckActiveStatuses).
-		Updates(map[string]any{"status": FpQuickCheckStatusCancelled, "finished_at": now})
+// CancelFpQuickCheck cancels a pending or running check; cancelled is false
+// when it had already ended (or does not exist), and pending says that the
+// cancelled check had not started, so no runner holds it. A check claimed
+// between the two conditional updates is cancelled as running.
+func CancelFpQuickCheck(id int64, now int64) (cancelled, pending bool, err error) {
+	fields := map[string]any{"status": FpQuickCheckStatusCancelled, "finished_at": now}
+	result := DB.Model(&FpQuickCheck{}).Where("id = ? AND status = ?", id, FpQuickCheckStatusPending).Updates(fields)
+	if result.Error != nil || result.RowsAffected > 0 {
+		return result.RowsAffected > 0, result.RowsAffected > 0, result.Error
+	}
+	result = DB.Model(&FpQuickCheck{}).Where("id = ? AND status = ?", id, FpQuickCheckStatusRunning).Updates(fields)
+	return result.RowsAffected > 0, false, result.Error
+}
+
+// ReserveFpQuickCheckTx records with tx the budget day and reservation of
+// a running check; false (nothing written) when the check is no longer
+// running, e.g. cancelled right after its claim.
+func ReserveFpQuickCheckTx(tx *gorm.DB, id, day, tokens int64, usd float64) (bool, error) {
+	result := tx.Model(&FpQuickCheck{}).Where("id = ? AND status = ?", id, FpQuickCheckStatusRunning).
+		Updates(map[string]any{"budget_day": day, "reserved_tokens": tokens, "reserved_usd": usd})
 	return result.RowsAffected > 0, result.Error
 }
 
@@ -408,14 +423,30 @@ func ListFpQuickCheckSignals(ids []int64) ([]FpQuickCheck, error) {
 // ListLatestFpQuickCheckIDs returns the id of the newest finished check per
 // (target, path, channel) created since since: one GROUP BY, whatever the
 // volume, so a key with no recent row is never dropped by newer rows of
-// other keys.
-func ListLatestFpQuickCheckIDs(since int64) ([]int64, error) {
+// other keys. With targetIDs, only the checks of those targets (one
+// statement per 500 targets).
+func ListLatestFpQuickCheckIDs(since int64, targetIDs ...int64) ([]int64, error) {
+	chunks := [][]int64{nil}
+	if len(targetIDs) > 0 {
+		chunks = nil
+		for start := 0; start < len(targetIDs); start += fpEasyChunk {
+			chunks = append(chunks, targetIDs[start:min(start+fpEasyChunk, len(targetIDs))])
+		}
+	}
 	var ids []int64
-	err := DB.Model(&FpQuickCheck{}).
-		Where("created_at >= ? AND status IN ?", since, fpQuickCheckFinishedStatuses).
-		Group("target_id").Group("path").Group("channel_id").Pluck("MAX(id)", &ids).Error
+	for _, targets := range chunks {
+		query := DB.Model(&FpQuickCheck{}).Where("created_at >= ? AND status IN ?", since, fpQuickCheckFinishedStatuses)
+		if targets != nil {
+			query = query.Where("target_id IN ?", targets)
+		}
+		var chunk []int64
+		if err := query.Group("target_id").Group("path").Group("channel_id").Pluck("MAX(id)", &chunk).Error; err != nil {
+			return nil, err
+		}
+		ids = append(ids, chunk...)
+	}
 	slices.Sort(ids)
-	return ids, err
+	return ids, nil
 }
 
 // ListFpQuickChecksBrief returns the checks among ids without signals,

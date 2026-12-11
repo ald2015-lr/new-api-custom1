@@ -193,9 +193,9 @@ type FingerprintSetting struct {
 	// audit): QuickCheckEnabled plans a daily check of every site name
 	// marked quick_check with probe set QuickCheckSet (lite or standard).
 	// Pool quick is capped at QuickCheckDailyUSDBudget whatever BudgetUnit
-	// says (per-call prices cannot be expressed in tokens) and at
-	// QuickCheckDailyTokenBudget tokens (0: 300000), so a check whose price
-	// is unknown is still bounded. A name is checked on at most
+	// says (per-call prices cannot be expressed in tokens); the checks whose
+	// price is unknown (booked at 0 USD) are also capped at
+	// QuickCheckDailyTokenBudget tokens (0: 300000). A name is checked on at most
 	// QuickCheckMaxChannels channels on the channel path. QuickCheckPublic
 	// lets the user page show a strong finding. Rows are kept
 	// QuickCheckRetentionDays days.

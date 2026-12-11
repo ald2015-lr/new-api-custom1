@@ -64,6 +64,11 @@ type Deps struct {
 	// its routing name) to the groups group can use, never a channel of the
 	// reference group. nil means channel diagnosis is not configured.
 	ChannelCandidates func(group, publicModel string) ([]ChannelCandidate, error)
+	// ChannelCandidatesMany is ChannelCandidates of several public names of
+	// one group, in a number of statements that does not grow with the
+	// names (the quick-check estimate and the one-click proposal list many
+	// names at once). nil means ChannelCandidates once per name.
+	ChannelCandidatesMany func(group string, publicModels []string) (map[string][]ChannelCandidate, error)
 	// NewE2EClient builds the origin-locked HTTP client of one end-to-end
 	// run; nil means end-to-end audits are not configured. Production code
 	// never builds an end-to-end client any other way.
@@ -92,9 +97,11 @@ type Deps struct {
 	// ChannelCandidates). nil means only the group itself.
 	UsableGroups func(group string) []string
 	// SitePrice is what the site charges for one request of a model name
-	// in a group (the public price list and group ratio; an estimate for
-	// quick checks, never billing). nil means the price is unknown.
-	SitePrice func(name, group string) (SitePrice, error)
+	// by a user of userGroup through a token of tokenGroup ("" for the
+	// user's group, "auto" for its auto groups): the public price list and
+	// the group ratio, read from memory. An estimate for quick checks,
+	// never billing. nil means the price is unknown.
+	SitePrice func(name, userGroup, tokenGroup string) (SitePrice, error)
 }
 
 // Price bases of a SitePrice.
@@ -122,12 +129,38 @@ func (d Deps) usableGroups(group string) []string {
 	return d.UsableGroups(group)
 }
 
-// sitePrice is Deps.SitePrice, or unknown without one.
-func (d Deps) sitePrice(name, group string) (SitePrice, error) {
+// sitePrice is Deps.SitePrice for a name checked in group with the audit
+// account of that group (nil: the default token group), or unknown without
+// a SitePrice.
+func (d Deps) sitePrice(name, group string, account *model.FpAuditAccount) (SitePrice, error) {
 	if d.SitePrice == nil {
 		return SitePrice{Basis: SitePriceUnknown}, nil
 	}
-	return d.SitePrice(name, group)
+	tokenGroup := DefaultAuditTokenGroup()
+	if account != nil {
+		tokenGroup = account.TokenGroup
+	}
+	return d.SitePrice(name, group, tokenGroup)
+}
+
+// channelCandidatesOf is Deps.ChannelCandidatesMany, or ChannelCandidates
+// once per name without it (an empty map without either).
+func (d Deps) channelCandidatesOf(group string, names []string) (map[string][]ChannelCandidate, error) {
+	if d.ChannelCandidatesMany != nil {
+		return d.ChannelCandidatesMany(group, names)
+	}
+	out := make(map[string][]ChannelCandidate, len(names))
+	if d.ChannelCandidates == nil {
+		return out, nil
+	}
+	for _, name := range names {
+		list, err := d.ChannelCandidates(group, name)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = list
+	}
+	return out, nil
 }
 
 // ChannelCandidate is a channel a channel diagnosis may probe, with the

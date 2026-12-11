@@ -90,68 +90,82 @@ type CatalogModel struct {
 	PriceKnown    bool    `json:"-"`
 }
 
-// catalogState is this node's cached catalog.
+// catalogState is this node's cached catalog, kept for ttl from at.
+// generation changes on every reset, so a fetch started before a reset
+// never stores its answer after it.
 var catalogState struct {
 	sync.Mutex
-	fetching  chan struct{}
-	at        time.Time
-	ok        bool
-	models    []CatalogModel
-	fetchedAt int64
+	generation int64
+	fetching   chan struct{}
+	at         time.Time
+	ttl        time.Duration
+	ok         bool
+	models     []CatalogModel
+	fetchedAt  int64
 }
 
 // catalogURL is the public OpenRouter model list.
 var catalogURL = "https://" + openRouterHost + "/api/v1/models"
 
 // Catalog returns the cached OpenRouter catalog, fetching it when the cache
-// expired (one fetch at a time; other callers wait for it or for ctx). ok
-// is false when the list could not be loaded.
+// expired (one fetch at a time). The fetch is shared and not tied to the
+// request that started it: it runs to its own 10-second time-out, so a
+// caller that gives up (a closed dialog, a newer search) never leaves a
+// failure cached for five minutes. A refresh that fails while an earlier
+// list is held keeps serving that list (its fetched_at says how old it is)
+// and tries again after five minutes. A caller waits for the fetch or for
+// its ctx. ok is false when no list could be loaded.
 func Catalog(ctx context.Context) (models []CatalogModel, fetchedAt int64, ok bool) {
 	for {
 		catalogState.Lock()
 		now := CurrentDeps().Now()
-		ttl := catalogFailureTTL
-		if catalogState.ok {
-			ttl = catalogTTL
-		}
-		if !catalogState.at.IsZero() && now.Sub(catalogState.at) < ttl && !now.Before(catalogState.at) {
+		if !catalogState.at.IsZero() && now.Sub(catalogState.at) < catalogState.ttl && !now.Before(catalogState.at) {
 			models, fetchedAt, ok = catalogState.models, catalogState.fetchedAt, catalogState.ok
 			catalogState.Unlock()
 			return models, fetchedAt, ok
 		}
-		if wait := catalogState.fetching; wait != nil {
-			catalogState.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return nil, 0, false
-			}
+		wait := catalogState.fetching
+		if wait == nil {
+			wait = make(chan struct{})
+			catalogState.fetching = wait
+			go refreshCatalog(context.WithoutCancel(ctx), catalogState.generation, wait)
 		}
-		done := make(chan struct{})
-		catalogState.fetching = done
 		catalogState.Unlock()
-
-		fetched, err := fetchCatalog(ctx)
-		catalogState.Lock()
-		catalogState.at, catalogState.fetching = CurrentDeps().Now(), nil
-		if err != nil {
-			common.SysError(common.LogText("fingerprint catalog: the OpenRouter model list could not be loaded: %v", err))
-			catalogState.ok = false
-		} else {
-			catalogState.ok, catalogState.models, catalogState.fetchedAt = true, fetched, catalogState.at.Unix()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, 0, false
 		}
-		models, fetchedAt, ok = catalogState.models, catalogState.fetchedAt, catalogState.ok
-		catalogState.Unlock()
-		close(done)
-		return models, fetchedAt, ok
 	}
+}
+
+// refreshCatalog fetches the catalog and stores the answer (a failure for
+// five minutes) unless the cache was reset meanwhile, then closes done.
+func refreshCatalog(ctx context.Context, generation int64, done chan struct{}) {
+	defer close(done)
+	fetched, err := fetchCatalog(ctx)
+	if err != nil {
+		common.SysError(common.LogText("fingerprint catalog: the OpenRouter model list could not be loaded: %v", err))
+	}
+	catalogState.Lock()
+	defer catalogState.Unlock()
+	if catalogState.generation != generation {
+		return
+	}
+	catalogState.at, catalogState.fetching, catalogState.ttl = CurrentDeps().Now(), nil, catalogFailureTTL
+	if err != nil {
+		// An earlier list, if any, stays in use until the next try.
+		catalogState.ok = catalogState.ok && len(catalogState.models) > 0
+		return
+	}
+	catalogState.ok, catalogState.models, catalogState.fetchedAt, catalogState.ttl = true, fetched, catalogState.at.Unix(), catalogTTL
 }
 
 // resetCatalogCache drops the cached catalog, endpoints and official lists.
 func resetCatalogCache() {
 	catalogState.Lock()
-	catalogState.at, catalogState.ok, catalogState.models = time.Time{}, false, nil
+	catalogState.generation++
+	catalogState.at, catalogState.ttl, catalogState.ok, catalogState.models, catalogState.fetching = time.Time{}, 0, false, nil, nil
 	catalogState.Unlock()
 	endpointsCache.Range(func(k, _ any) bool { endpointsCache.Delete(k); return true })
 	officialListCache.Range(func(k, _ any) bool { officialListCache.Delete(k); return true })

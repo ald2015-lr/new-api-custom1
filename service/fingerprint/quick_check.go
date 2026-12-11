@@ -87,6 +87,7 @@ var (
 	errQuickCheckPanicked     = common.NewMessage("The quick check stopped because of an internal error")
 	errQuickCheckStale        = common.NewMessage("Quick check {{id}} stopped unexpectedly")
 	errQuickBudget            = common.NewMessage("Not enough quick-check budget today: {{left}} USD left, {{needed}} USD needed")
+	errQuickTokenBudget       = common.NewMessage("Not enough quick-check token budget today: {{left}} tokens left, {{needed}} tokens needed")
 )
 
 // ---------------------------------------------------------------------------
@@ -404,9 +405,16 @@ type QuickCheckEstimate struct {
 	AuditAccount      *QuickCheckAccountView   `json:"audit_account"`
 	OverCapNames      int                      `json:"over_cap_names"`
 
-	totalTokens int64
-	path        quickcheck.Path
-	set         quickcheck.Set
+	// fitsUSD and fitsTokens say which cap of pool quick FitsToday failed;
+	// spent and reserved are today's pool, unknownTokens the worst-case
+	// tokens of the items without a price (the only ones the token cap
+	// bounds).
+	fitsUSD         bool
+	fitsTokens      bool
+	spent, reserved Amount
+	unknownTokens   int64
+	path            quickcheck.Path
+	set             quickcheck.Set
 }
 
 // quickCheckPath maps the request's path ("site" or "channels").
@@ -461,10 +469,15 @@ func estimateCheck(name string, claim quickcheck.Claim, set quickcheck.Set, path
 	return len(plan), tokens, usd
 }
 
-// lastPaddings is the relay padding the newest finished check of each
-// target observed (ref_tokens minus the reference prompt's own estimate).
-func lastPaddings(now int64) (map[int64]int, error) {
-	ids, err := model.ListLatestFpQuickCheckIDs(now - quickCheckLatestDays*budgetDaySeconds)
+// lastPaddings is the relay padding the newest finished check of each of
+// targetIDs observed (ref_tokens minus the reference prompt's own
+// estimate). Only the rows of those targets are read: their signals are
+// the large column.
+func lastPaddings(now int64, targetIDs []int64) (map[int64]int, error) {
+	if len(targetIDs) == 0 {
+		return map[int64]int{}, nil
+	}
+	ids, err := model.ListLatestFpQuickCheckIDs(now-quickCheckLatestDays*budgetDaySeconds, targetIDs...)
 	if err != nil || len(ids) == 0 {
 		return map[int64]int{}, err
 	}
@@ -485,38 +498,52 @@ func lastPaddings(now int64) (map[int64]int, error) {
 	return paddings, nil
 }
 
-// quickCheckChannels are the channels a check of name in group may use, in
-// routing order, and the upstream each maps it to.
-func quickCheckChannels(name, group string) ([]int, []string, error) {
-	list := CurrentDeps().ChannelCandidates
-	if list == nil {
-		return nil, nil, nil
+// quickChannels are the channels a check of a name may use, in routing
+// order, and the upstream model each maps the name to.
+type quickChannels struct {
+	ids       []int
+	upstreams []string
+}
+
+// quickCheckChannelsOf lists the quickChannels of every name in group: one
+// Deps.ChannelCandidatesMany call and one channel read for all the names,
+// so an estimate of hundreds of names stays a few statements.
+func quickCheckChannelsOf(group string, names []string) (map[string]quickChannels, error) {
+	out := make(map[string]quickChannels, len(names))
+	if len(names) == 0 {
+		return out, nil
 	}
-	candidates, err := list(group, name)
+	candidates, err := CurrentDeps().channelCandidatesOf(group, names)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	ordered := orderChannelCandidates(candidates)
-	ids := make([]int, len(ordered))
-	for i, c := range ordered {
-		ids[i] = c.ID
-	}
-	s := &consoleSnapshot{channels: map[int]*model.Channel{}}
-	if err := s.loadChannels(ids); err != nil {
-		return nil, nil, err
-	}
-	var kept []int
-	var upstreams []string
-	for _, id := range ids {
-		ch := s.channels[id]
-		if ch == nil {
-			continue
+	ordered := make(map[string][]ChannelCandidate, len(candidates))
+	var all []int
+	for name, list := range candidates {
+		ordered[name] = orderChannelCandidates(list)
+		for _, c := range ordered[name] {
+			all = append(all, c.ID)
 		}
-		upstream, _ := mappedUpstreamModel(ch.GetModelMapping(), name)
-		kept = append(kept, id)
-		upstreams = append(upstreams, upstream)
 	}
-	return kept, upstreams, nil
+	slices.Sort(all)
+	s := &consoleSnapshot{channels: map[int]*model.Channel{}}
+	if err := s.loadChannels(slices.Compact(all)); err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		var channels quickChannels
+		for _, c := range ordered[name] {
+			ch := s.channels[c.ID]
+			if ch == nil {
+				continue
+			}
+			upstream, _ := mappedUpstreamModel(ch.GetModelMapping(), name)
+			channels.ids = append(channels.ids, c.ID)
+			channels.upstreams = append(channels.upstreams, upstream)
+		}
+		out[name] = channels
+	}
+	return out, nil
 }
 
 // EstimateQuickChecks estimates the checks of the request at now.
@@ -579,7 +606,17 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		}
 	}
 
-	paddings, err := lastPaddings(now)
+	var targetIDs []int64
+	byGroup := map[string][]string{}
+	for _, sub := range subjects {
+		if sub.targetID > 0 {
+			targetIDs = append(targetIDs, sub.targetID)
+		}
+		if TargetNameValid(sub.name) && !slices.Contains(byGroup[sub.group], sub.name) {
+			byGroup[sub.group] = append(byGroup[sub.group], sub.name)
+		}
+	}
+	paddings, err := lastPaddings(now, targetIDs)
 	if err != nil {
 		return est, err
 	}
@@ -595,6 +632,13 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 	for i := range accounts {
 		accountOf[accounts[i].AccountGroup] = &accounts[i]
 	}
+	// The channels of every name, one lookup per audit group.
+	channelsOf := map[string]map[string]quickChannels{}
+	for group, names := range byGroup {
+		if channelsOf[group], err = quickCheckChannelsOf(group, names); err != nil {
+			return est, err
+		}
+	}
 	_, e2eErr := ResolveE2ETarget(s, deps)
 
 	for _, sub := range subjects {
@@ -604,14 +648,12 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 			est.Items = append(est.Items, item)
 			continue
 		}
-		ids, upstreams, err := quickCheckChannels(sub.name, sub.group)
-		if err != nil {
-			return est, err
-		}
-		real, _ := RealModelOf(sub.name, upstreams)
+		channels := channelsOf[sub.group][sub.name]
+		ids := channels.ids
+		real, _ := RealModelOf(sub.name, channels.upstreams)
 		item.claim = quickcheck.NewClaim(real)
 		item.ClaimedFamily, item.ClaimedModel = item.claim.Family, real
-		if item.price, err = deps.sitePrice(sub.name, sub.group); err != nil {
+		if item.price, err = deps.sitePrice(sub.name, sub.group, accountOf[sub.group]); err != nil {
 			return est, err
 		}
 		item.PriceBasis, item.PerCallUSD = item.price.Basis, item.price.PerCallUSD
@@ -648,44 +690,61 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		est.Items = append(est.Items, item)
 	}
 
-	// Totals of the runnable items, the audit account and the pool.
-	siteUSD := map[string]float64{}
+	// The audit accounts of the site path: a check the account cannot pay
+	// would spend its requests for nothing (the site answers "quota
+	// insufficient"), so it is skipped before the totals are summed.
+	if path == quickcheck.PathSite && len(est.Items) > 0 {
+		siteUSD := map[string]float64{}
+		for _, item := range est.Items {
+			if item.Skip == "" {
+				siteUSD[item.group] += item.EstimateUSD
+			}
+		}
+		groups := []string{est.Items[0].group}
+		for group := range siteUSD {
+			if !slices.Contains(groups, group) {
+				groups = append(groups, group)
+			}
+		}
+		for _, group := range groups {
+			view := &QuickCheckAccountView{Group: group}
+			if account := accountOf[group]; account != nil {
+				user, err := model.GetUserById(account.UserId, false)
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return est, err
+				}
+				if user != nil {
+					view.BalanceUSD = float64(user.Quota) / common.QuotaPerUnit
+				}
+			}
+			view.Covers = view.BalanceUSD+1e-9 >= siteUSD[group]
+			if est.AuditAccount == nil {
+				est.AuditAccount = view
+			}
+			if view.Covers {
+				continue
+			}
+			for i := range est.Items {
+				if est.Items[i].Skip == "" && est.Items[i].group == group && est.Items[i].EstimateUSD > view.BalanceUSD {
+					est.Items[i].Skip = QuickSkipAccountBalanceLow
+				}
+			}
+		}
+	}
+
+	// Totals of the runnable items. The token cap bounds only the checks
+	// whose price is unknown (quickPoolCap), so only their tokens count
+	// against it.
+	var unknownTokens int64
 	for _, item := range est.Items {
 		if item.Skip != "" {
 			continue
 		}
 		est.TotalRequestsMax += item.RequestsMax
 		est.TotalUSD += item.EstimateUSD
-		est.totalTokens += item.tokens
 		if !item.EstimateKnown {
 			est.UnknownPriceNames++
-		}
-		if path == quickcheck.PathSite {
-			siteUSD[item.group] += item.EstimateUSD
-		}
-	}
-	if path == quickcheck.PathSite && len(est.Items) > 0 {
-		group := est.Items[0].group
-		view := &QuickCheckAccountView{Group: group}
-		if account := accountOf[group]; account != nil {
-			user, err := model.GetUserById(account.UserId, false)
-			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-				return est, err
-			}
-			if user != nil {
-				view.BalanceUSD = float64(user.Quota) / common.QuotaPerUnit
-			}
-		}
-		view.Covers = view.BalanceUSD+1e-9 >= siteUSD[group]
-		est.AuditAccount = view
-		// A check the account cannot pay would spend its requests for
-		// nothing: the site answers "quota insufficient".
-		if !view.Covers {
-			for i := range est.Items {
-				if est.Items[i].Skip == "" && est.Items[i].group == group && est.Items[i].EstimateUSD > view.BalanceUSD {
-					est.Items[i].Skip = QuickSkipAccountBalanceLow
-				}
-			}
+			unknownTokens += item.tokens
 		}
 	}
 	caps := CurrentBudgetCaps(s)
@@ -700,33 +759,83 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 	}
 	est.Budget = QuickCheckBudgetView{Unit: caps.Unit, CapUSD: caps.Quick.USD, CapTokens: caps.Quick.Tokens,
 		SpentTodayUSD: spent.USD, ReservedTodayUSD: reserved.USD, SpentTodayTokens: spent.Tokens}
-	total := Amount{Tokens: est.totalTokens, USD: est.TotalUSD}
 	if req.Daily {
-		est.FitsToday = fits(Amount{}, Amount{}, total, caps.Quick, 1)
-		if !est.FitsToday {
-			// The names a full day leaves unchecked, in target order.
-			left := caps.Quick
-			for _, item := range est.Items {
-				if item.Skip != "" {
-					continue
-				}
-				left = Amount{Tokens: left.Tokens - item.tokens, USD: left.USD - item.EstimateUSD}
-				if left.Tokens < 0 || left.USD < -1e-9 {
-					est.OverCapNames++
-				}
+		// A full day on its own, against an empty pool.
+		spent, reserved = Amount{}, Amount{}
+	}
+	est.spent, est.reserved, est.unknownTokens = spent, reserved, unknownTokens
+	est.fitsUSD = fits(Amount{USD: spent.USD}, Amount{USD: reserved.USD}, Amount{USD: est.TotalUSD}, Amount{USD: caps.Quick.USD}, 1)
+	est.fitsTokens = unknownTokens == 0 ||
+		fits(Amount{Tokens: spent.Tokens}, Amount{Tokens: reserved.Tokens}, Amount{Tokens: unknownTokens}, Amount{Tokens: caps.Quick.Tokens}, 1)
+	est.FitsToday = est.fitsUSD && est.fitsTokens
+	if req.Daily && !est.FitsToday {
+		// The names a full day leaves unchecked, in target order.
+		left := caps.Quick
+		for _, item := range est.Items {
+			if item.Skip != "" {
+				continue
+			}
+			left.USD -= item.EstimateUSD
+			if !item.EstimateKnown {
+				left.Tokens -= item.tokens
+			}
+			if left.Tokens < 0 || left.USD < -1e-9 {
+				est.OverCapNames++
 			}
 		}
-	} else {
-		est.FitsToday = fits(spent, reserved, total, caps.Quick, 1)
 	}
-	if !est.FitsToday {
-		need := spent.USD + reserved.USD + est.TotalUSD
-		if req.Daily {
-			need = est.TotalUSD
-		}
-		est.RaiseCapToUSD = math.Ceil(need * 1.3)
+	if !est.fitsUSD {
+		// Raising the USD cap helps only when the USD cap is what binds.
+		est.RaiseCapToUSD = math.Ceil((spent.USD + reserved.USD + est.TotalUSD) * 1.3)
 	}
 	return est, nil
+}
+
+// quickPoolCap is the cap of pool quick that a check priced on basis must
+// fit. The token cap is there for the checks whose price is unknown: a
+// priced check is bounded by the USD cap alone, because its worst case
+// counts the relay padding allowance on every request (about 100,000
+// tokens for a lite check), so under the token cap a day would admit only
+// a few priced checks whatever the USD cap allows. Without a USD cap (never
+// the case for a validated setting) both caps apply.
+func quickPoolCap(caps BudgetCaps, basis string) Amount {
+	if basis == SitePriceUnknown || caps.Quick.USD <= 0 {
+		return caps.Quick
+	}
+	return Amount{USD: caps.Quick.USD}
+}
+
+// quickBudgetRefusal is the refusal of a check or a start that pool quick
+// cannot fit: in USD when the USD cap binds, else in tokens (only checks
+// without a price count against the token cap).
+func quickBudgetRefusal(limit, spent, reserved, needed Amount) error {
+	if !fits(Amount{USD: spent.USD}, Amount{USD: reserved.USD}, Amount{USD: needed.USD}, Amount{USD: limit.USD}, 1) {
+		return common.NewMessage(errQuickBudget.Key, map[string]any{
+			"left":   strconv.FormatFloat(max(limit.USD-spent.USD-reserved.USD, 0), 'f', 2, 64),
+			"needed": strconv.FormatFloat(needed.USD, 'f', 2, 64)})
+	}
+	return common.NewMessage(errQuickTokenBudget.Key, map[string]any{
+		"left":   max(limit.Tokens-spent.Tokens-reserved.Tokens, 0),
+		"needed": needed.Tokens})
+}
+
+// quickSkipMessages are the refusals of a start left with nothing to
+// check, by its commonest skip reason: the console's own labels of those
+// reasons, so the owner reads a sentence instead of a code.
+var quickSkipMessages = map[string]string{
+	QuickSkipNoAuditAccount:    "No audit account",
+	QuickSkipE2ENotConfigured:  "The site address is not set yet",
+	QuickSkipAccountBalanceLow: "The audit account's balance is too low",
+	QuickSkipNoChannel:         "No channel serves it",
+	QuickSkipNameInvalid:       "The name is too long or has spaces, so it cannot be audited",
+	QuickSkipAlreadyQueued:     "Already being checked",
+	QuickSkipPriceUnknown:      "Cost cannot be estimated, so it is not checked automatically",
+}
+
+// errNothingToCheck is the refusal of a start whose items were all
+// skipped, reason being the commonest skip reason (kept as a parameter).
+func errNothingToCheck(reason string) error {
+	return common.NewMessage(cmp.Or(quickSkipMessages[reason], "Nothing to check: {{reason}}"), map[string]any{"reason": reason})
 }
 
 // ---------------------------------------------------------------------------
@@ -779,9 +888,8 @@ func StartQuickChecks(req QuickCheckStartRequest, userID int, now int64) (QuickC
 		return result, common.NewMessage("{{count}} names have no price estimate; confirm them explicitly", map[string]any{"count": est.UnknownPriceNames})
 	}
 	if !est.FitsToday {
-		left := max(est.Budget.CapUSD-est.Budget.SpentTodayUSD-est.Budget.ReservedTodayUSD, 0)
-		return result, common.NewMessage(errQuickBudget.Key, map[string]any{
-			"left": strconv.FormatFloat(left, 'f', 2, 64), "needed": strconv.FormatFloat(est.TotalUSD, 'f', 2, 64)})
+		caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
+		return result, quickBudgetRefusal(caps.Quick, est.spent, est.reserved, Amount{Tokens: est.unknownTokens, USD: est.TotalUSD})
 	}
 	var rows []model.FpQuickCheck
 	reasons := map[string]int{}
@@ -808,7 +916,7 @@ func StartQuickChecks(req QuickCheckStartRequest, userID int, now int64) (QuickC
 				reason, best = r, n
 			}
 		}
-		return result, common.NewMessage("Nothing to check: {{reason}}", map[string]any{"reason": reason})
+		return result, errNothingToCheck(reason)
 	}
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		var keep []model.FpQuickCheck
@@ -835,7 +943,7 @@ func StartQuickChecks(req QuickCheckStartRequest, userID int, now int64) (QuickC
 		return result, err
 	}
 	if len(result.CheckIDs) == 0 {
-		return result, common.NewMessage("Nothing to check: {{reason}}", map[string]any{"reason": QuickSkipAlreadyQueued})
+		return result, errNothingToCheck(QuickSkipAlreadyQueued)
 	}
 	resetQuickTaskCache()
 	InvalidateConsoleCaches()
@@ -1240,7 +1348,7 @@ func (r *quickRun) extendReservation(chunk Amount) bool {
 		if err != nil {
 			return err
 		}
-		if !fits(Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}, chunk, caps.Quick, 1) {
+		if !fits(Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}, chunk, quickPoolCap(caps, r.price.Basis), 1) {
 			return nil
 		}
 		pool.ReservedTokens += chunk.Tokens
@@ -1259,22 +1367,29 @@ func (r *quickRun) extendReservation(chunk Amount) bool {
 	return err == nil && ok
 }
 
-// admitQuickCheck reserves the row's worst case in pool quick; false when
-// the pool does not fit it (the row is then cancelled with budget).
-func admitQuickCheck(q *model.FpQuickCheck, worst Amount, now int64) (bool, error) {
+// admitQuickCheck reserves the row's worst case in pool quick under the
+// cap of its price basis (quickPoolCap); false when the pool does not fit
+// it (the row is then cancelled with budget) or when the row stopped
+// running meanwhile (a cancel right after the claim: nothing is reserved).
+func admitQuickCheck(q *model.FpQuickCheck, worst Amount, basis string, now int64) (bool, error) {
 	caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
+	limit := quickPoolCap(caps, basis)
 	day := BudgetDayStart(now)
 	admitted := false
-	var left float64
+	var refusal error
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		pool, err := model.LockFpBudgetDay(tx, day, model.FpBudgetPoolQuick)
 		if err != nil {
 			return err
 		}
 		spent, reserved := Amount{pool.SpentTokens, pool.SpentUsd}, Amount{pool.ReservedTokens, pool.ReservedUsd}
-		if !fits(spent, reserved, worst, caps.Quick, 1) {
-			left = max(caps.Quick.USD-spent.USD-reserved.USD, 0)
+		if !fits(spent, reserved, worst, limit, 1) {
+			refusal = quickBudgetRefusal(limit, spent, reserved, worst)
 			return nil
+		}
+		running, err := model.ReserveFpQuickCheckTx(tx, q.Id, day, worst.Tokens, worst.USD)
+		if err != nil || !running {
+			return err
 		}
 		pool.ReservedTokens += worst.Tokens
 		pool.ReservedUsd += worst.USD
@@ -1284,16 +1399,15 @@ func admitQuickCheck(q *model.FpQuickCheck, worst Amount, now int64) (bool, erro
 		}
 		admitted = true
 		q.BudgetDay, q.ReservedTokens, q.ReservedUsd = day, worst.Tokens, worst.USD
-		return model.UpdateFpQuickCheckTx(tx, q.Id, map[string]any{"budget_day": day, "reserved_tokens": worst.Tokens, "reserved_usd": worst.USD})
+		return nil
 	})
-	if err != nil || admitted {
+	if err != nil || admitted || refusal == nil {
 		return admitted, err
 	}
 	signals, _ := common.Marshal(storedSignals{Abstain: []string{"budget"}, Decisive: []string{}})
 	_, err = model.FinishFpQuickCheck(q.Id, map[string]any{"status": model.FpQuickCheckStatusCancelled, "finished_at": now,
 		"strength": quickcheck.StrengthNone, "verdict": quickcheck.VerdictNoReading, "signals": string(signals),
-		"error": messageText(common.NewMessage(errQuickBudget.Key, map[string]any{
-			"left": strconv.FormatFloat(left, 'f', 2, 64), "needed": strconv.FormatFloat(worst.USD, 'f', 2, 64)}))})
+		"error": messageText(refusal)})
 	return false, err
 }
 
@@ -1362,10 +1476,11 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 
 	// The claim: the site path judges the majority mapping of the name's
 	// channels, the channel path that channel's own mapping.
-	ids, upstreams, err := quickCheckChannels(q.PublicName, q.AuditGroup)
+	channels, err := quickCheckChannelsOf(q.AuditGroup, []string{q.PublicName})
 	if err != nil {
 		return fail(err)
 	}
+	ids, upstreams := channels[q.PublicName].ids, channels[q.PublicName].upstreams
 	if q.ChannelId > 0 {
 		i := slices.Index(ids, q.ChannelId)
 		if i < 0 {
@@ -1375,17 +1490,20 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 	}
 	real, _ := RealModelOf(q.PublicName, upstreams)
 	run := &quickRun{q: q, claim: quickcheck.NewClaim(real), path: quickcheck.Path(q.Path), set: quickcheck.Set(q.CheckSet)}
-	if run.price, err = deps.sitePrice(q.PublicName, q.AuditGroup); err != nil {
+	// The price is the site's for the group's audit account, on both paths
+	// (on the channel path a stand-in for what the upstream charges), as
+	// the estimate priced it.
+	account, err := model.GetActiveFpAuditAccount(q.AuditGroup)
+	if err != nil {
+		return fail(err)
+	}
+	if run.price, err = deps.sitePrice(q.PublicName, q.AuditGroup, account); err != nil {
 		return fail(err)
 	}
 
 	// The executor of the path.
 	switch run.path {
 	case quickcheck.PathSite:
-		account, err := model.GetActiveFpAuditAccount(q.AuditGroup)
-		if err != nil {
-			return fail(err)
-		}
 		if account == nil {
 			return fail(common.NewMessage("No audit account for group {{group}}", map[string]any{"group": q.AuditGroup}))
 		}
@@ -1403,12 +1521,12 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 	}
 
 	// Admission: the worst case of the plan, with the padding allowance.
-	paddings, err := lastPaddings(now)
+	paddings, err := lastPaddings(now, []int64{q.TargetId})
 	if err != nil {
 		return fail(err)
 	}
 	requests, tokens, usd := estimateCheck(q.PublicName, run.claim, run.set, run.path, run.price, paddings[q.TargetId])
-	admitted, err := admitQuickCheck(q, Amount{Tokens: tokens, USD: usd}, now)
+	admitted, err := admitQuickCheck(q, Amount{Tokens: tokens, USD: usd}, run.price.Basis, now)
 	if err != nil || !admitted {
 		InvalidateConsoleCaches()
 		return err
@@ -1611,17 +1729,19 @@ func quickCheckRepeated(q *model.FpQuickCheck, verdict, key string, now int64) (
 // already ended. A running check stops before its next request.
 func CancelQuickCheck(id int64) (bool, error) {
 	now := CurrentDeps().Now().Unix()
-	q, err := model.GetFpQuickCheck(id)
-	if err != nil {
+	if _, err := model.GetFpQuickCheck(id); err != nil {
 		return false, err
 	}
-	cancelled, err := model.CancelFpQuickCheck(id, now)
+	cancelled, pending, err := model.CancelFpQuickCheck(id, now)
 	if err != nil || !cancelled {
 		return cancelled, err
 	}
-	// A pending row holds no reservation and is settled now; a running one
-	// is settled by its runner once it sees the cancel (or by the sweep).
-	if q.Status == model.FpQuickCheckStatusPending {
+	// A check cancelled before its claim holds no reservation and is
+	// settled now; a running one is settled by its runner once it sees the
+	// cancel (or by the sweep), with what it spent. Which of the two it was
+	// comes from the conditional update, not from an earlier read, so a
+	// claim in between never leaves a reservation unsettled.
+	if pending {
 		if err := settleQuickCheck(id, now); err != nil {
 			return true, err
 		}

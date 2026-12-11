@@ -33,7 +33,6 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -57,11 +56,20 @@ const (
 
 var fingerprintProviderSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
+// fingerprintReadOnlyPosts are the admin POST routes that only read (an
+// estimate, a proposal): the console calls them while the owner types or
+// picks names, and dropping the caches on each would rebuild the heavy
+// views (the site's model names, the overview) for nothing.
+var fingerprintReadOnlyPosts = []string{
+	"/api/fingerprints/admin/quick-checks/estimate",
+	"/api/fingerprints/admin/quick-setup/propose",
+}
+
 // FingerprintConsoleWrites drops this node's console caches after every
 // write of the admin API, so the next read of this node is current.
 func FingerprintConsoleWrites(c *gin.Context) {
 	c.Next()
-	if c.Request.Method != http.MethodGet {
+	if c.Request.Method != http.MethodGet && !slices.Contains(fingerprintReadOnlyPosts, c.FullPath()) {
 		fingerprint.InvalidateConsoleCaches()
 	}
 }
@@ -460,6 +468,11 @@ func ApplyFingerprintQuickSetup(c *gin.Context) {
 		return
 	}
 	reasoning := req.Reasoning == nil || *req.Reasoning
+	if req.ReferenceId > 0 && req.ReferenceId == req.Discriminator.ReferenceId ||
+		req.ReferenceId == 0 && req.Discriminator.ReferenceId == 0 && strings.TrimSpace(req.Discriminator.ModelKey) == req.ModelKey {
+		common.ApiErrorT(c, "A reference cannot be its own discriminator")
+		return
+	}
 
 	// 1. The discriminator.
 	var disc *model.FpReference
@@ -490,6 +503,10 @@ func ApplyFingerprintQuickSetup(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if ref.Id == disc.Id {
+		common.ApiErrorT(c, "A reference cannot be its own discriminator")
+		return
+	}
 	if !created {
 		ids, err := ref.GetDiscriminatorIDs()
 		if err != nil {
@@ -497,6 +514,11 @@ func ApplyFingerprintQuickSetup(c *gin.Context) {
 			return
 		}
 		if !slices.Contains(ids, disc.Id) {
+			// The bound a reference edit enforces.
+			if len(ids) >= fingerprintMaxDiscriminators {
+				common.ApiErrorT(c, "A reference can have at most {{max}} discriminators", map[string]any{"max": fingerprintMaxDiscriminators})
+				return
+			}
 			if err := ref.SetDiscriminatorIDs(append(ids, disc.Id)); err != nil {
 				common.ApiError(c, err)
 				return
@@ -649,12 +671,16 @@ func RegisterFingerprintQuickSetup(c *gin.Context) {
 	var started gin.H
 	rest := items
 	if active == nil {
+		// Another start between the check and here makes this one wait in
+		// the queue with the rest, as confirmed, instead of failing.
 		run, _, err := startFingerprintRegistration(items[0].ref, items[0].plan)
-		if err != nil {
+		switch {
+		case err == nil:
+			started, rest = gin.H{"reference_id": items[0].ref.Id, "run_id": run.Id}, items[1:]
+		case !errors.Is(err, errFingerprintRegistrationRunning):
 			common.ApiError(c, err)
 			return
 		}
-		started, rest = gin.H{"reference_id": items[0].ref.Id, "run_id": run.Id}, items[1:]
 	}
 	rows := make([]model.FpRegistrationQueue, 0, len(rest))
 	for _, item := range rest {
@@ -962,12 +988,14 @@ func fingerprintUsableGroups(group string) []string {
 }
 
 // fingerprintSitePrice is Deps.SitePrice: what the site charges for one
-// request of name in group, from the public price list (model.GetPricing,
-// the data of GET /api/pricing) and the group ratio of the token group the
-// audit account uses (with "auto", the highest ratio the account may be
-// routed to, so the estimate is an upper bound). An estimate for quick
-// checks only: it books nothing.
-func fingerprintSitePrice(name, group string) (fingerprint.SitePrice, error) {
+// request of name by a user of userGroup through a token of tokenGroup,
+// from the public price list (model.GetPricing, the data of GET
+// /api/pricing) and the ratio of that user group using that token group
+// (service.GetUserGroupRatio: a special user-group ratio first, else the
+// group's ratio; with "auto", the highest ratio the token may be routed
+// to, so the estimate is an upper bound). Memory only. An estimate for
+// quick checks: it books nothing.
+func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SitePrice, error) {
 	unknown := fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}
 	var price *model.Pricing
 	for _, p := range model.GetPricing() {
@@ -980,24 +1008,16 @@ func fingerprintSitePrice(name, group string) (fingerprint.SitePrice, error) {
 	if price == nil || price.BillingExpr != "" || len(price.BillingPluginVariants) > 0 {
 		return unknown, nil
 	}
-	tokenGroup := fingerprint.DefaultAuditTokenGroup()
-	account, err := model.GetActiveFpAuditAccount(group)
-	if err != nil {
-		return unknown, err
-	}
-	if account != nil {
-		tokenGroup = account.TokenGroup
-	}
 	ratio := 0.0
 	switch tokenGroup {
 	case "auto":
-		for _, g := range service.GetUserAutoGroup(group) {
-			ratio = max(ratio, ratio_setting.GetGroupRatio(g))
+		for _, g := range service.GetUserAutoGroup(userGroup) {
+			ratio = max(ratio, service.GetUserGroupRatio(userGroup, g))
 		}
 	case "":
-		ratio = ratio_setting.GetGroupRatio(group)
+		ratio = service.GetUserGroupRatio(userGroup, userGroup)
 	default:
-		ratio = ratio_setting.GetGroupRatio(tokenGroup)
+		ratio = service.GetUserGroupRatio(userGroup, tokenGroup)
 	}
 	switch price.QuotaType {
 	case 1:

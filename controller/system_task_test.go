@@ -1334,14 +1334,17 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [2]any{false, false}, [2]any{r.Data["enabled"], r.Data["pending_enable"]}, "an explicit disable ends the wait")
 
 				// The site price of a quick-check estimate: per call or per
-				// token from the public price list and the group ratio of the
-				// audit account's token group (with auto, the highest ratio it
-				// may be routed to); unknown for a name the list lacks.
+				// token from the public price list and the ratio of the audit
+				// user's group using the token group (a special user-group
+				// ratio first; with auto, the highest ratio it may be routed
+				// to); unknown for a name the list lacks.
 				previousUsable := setting.UserUsableGroups2JSONString()
 				previousAuto := setting.AutoGroups2JsonString()
+				previousGroupGroup := ratio_setting.GroupGroupRatio2JSONString()
 				t.Cleanup(func() {
 					require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsable))
 					require.NoError(t, setting.UpdateAutoGroupsByJsonString(previousAuto))
+					require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousGroupGroup))
 					model.InvalidatePricingCache()
 				})
 				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
@@ -1365,19 +1368,29 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					want             fingerprint.SitePrice
 				}{
 					{flashName, "default", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.05}},
+					{flashName, "", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.05}},
 					{flashName, "vip", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.125}},
 					{flashName, "auto", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.125}},
 					{"synthetic-token-model", "default", fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: 3, OutputPerM: 12}},
 					{"synthetic-unlisted-model", "default", fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}},
 				} {
 					setTokenGroup(tc.tokenGroup)
-					price, err := fingerprintSitePrice(tc.name, "default")
+					price, err := fingerprintSitePrice(tc.name, "default", tc.tokenGroup)
 					require.NoError(t, err)
 					assert.Equal(t, tc.want.Basis, price.Basis, tc)
 					assert.InDelta(t, tc.want.PerCallUSD, price.PerCallUSD, 1e-9, tc)
 					assert.InDelta(t, tc.want.InputPerM, price.InputPerM, 1e-9, tc)
 					assert.InDelta(t, tc.want.OutputPerM, price.OutputPerM, 1e-9, tc)
 				}
+				// The site bills a special ratio of the user's group for a
+				// token group, so the estimate does too.
+				require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"default":{"vip":4}}`))
+				for tokenGroup, want := range map[string]float64{"vip": 0.2, "auto": 0.2, "default": 0.05} {
+					price, err := fingerprintSitePrice(flashName, "default", tokenGroup)
+					require.NoError(t, err)
+					assert.InDelta(t, want, price.PerCallUSD, 1e-9, tokenGroup)
+				}
+				require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousGroupGroup))
 				setTokenGroup("default")
 
 				// Quick checks: the start re-estimates and refuses a changed
@@ -1401,7 +1414,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					[3]any{r.Success, r.MessageKey, r.MessageParams})
 				assert.InDelta(t, 0.6, r.Data["total_usd"].(float64), 1e-9, "the new estimate comes with the refusal")
 				unpriced := deps
-				unpriced.SitePrice = func(string, string) (fingerprint.SitePrice, error) {
+				unpriced.SitePrice = func(string, string, string) (fingerprint.SitePrice, error) {
 					return fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}, nil
 				}
 				fingerprint.Configure(unpriced)
@@ -1430,7 +1443,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.NoError(t, err)
 				assert.NotNil(t, quickTask, "the start queues the quick-check task")
 				r = startQuick(`,"confirm_usd":0.6`)
-				assert.Equal(t, [3]any{false, "Nothing to check: {{reason}}", map[string]any{"reason": fingerprint.QuickSkipAlreadyQueued}},
+				assert.Equal(t, [3]any{false, "Already being checked", map[string]any{"reason": fingerprint.QuickSkipAlreadyQueued}},
 					[3]any{r.Success, r.MessageKey, r.MessageParams}, "a double submit")
 				assert.Equal(t, fingerprint.QuickSkipAlreadyQueued, r.Data["items"].([]any)[0].(map[string]any)["skip"])
 				r = call(GetFingerprintQuickCheck, http.MethodGet, ``, checkID)
@@ -1481,6 +1494,10 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				unpricedRef, err := model.GetFpReferenceByModelSource("gemini-3.8-ultra", fingerprint.SourceTypeOpenRouter)
 				require.NoError(t, err)
 				assert.Nil(t, unpricedRef)
+				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
+					applyBody("gemini-3.8-flash-lite", 0.1, 0.4, ``), nil)
+				assert.Equal(t, [2]any{false, "A reference cannot be its own discriminator"}, [2]any{r.Success, r.MessageKey},
+					"a model is never its own comparison model")
 				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
 					applyBody("gemini-3.8-pro", 1.25, 10, ``), nil)
 				require.True(t, r.Success, r.MessageKey)

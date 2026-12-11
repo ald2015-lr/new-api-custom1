@@ -63,14 +63,15 @@ func fingerprintDeps(labOrigin string) fingerprint.Deps {
 			lab := t.Policy == fingerprint.OriginPolicyLab
 			return service.NewOriginLockedFetchHTTPClient(t.Origin, lab || t.Policy == fingerprint.OriginPolicyPrivateResolution, lab)
 		},
-		E2ELabOrigin:       labOrigin,
-		NewChannelExecutor: newChannelProbeExecutor,
-		AuditGroupCheck:    checkFingerprintAuditGroup,
-		ChannelCandidates:  fingerprintChannelCandidates,
-		NotifyRoot:         service.NotifyRootUsers,
-		Fillers:            fingerprint.CorpusFillers(),
-		UsableGroups:       fingerprintUsableGroups,
-		SitePrice:          fingerprintSitePrice,
+		E2ELabOrigin:          labOrigin,
+		NewChannelExecutor:    newChannelProbeExecutor,
+		AuditGroupCheck:       checkFingerprintAuditGroup,
+		ChannelCandidates:     fingerprintChannelCandidates,
+		ChannelCandidatesMany: fingerprintChannelCandidatesMany,
+		NotifyRoot:            service.NotifyRootUsers,
+		Fillers:               fingerprint.CorpusFillers(),
+		UsableGroups:          fingerprintUsableGroups,
+		SitePrice:             fingerprintSitePrice,
 	}
 }
 

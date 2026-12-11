@@ -24555,12 +24555,14 @@ type easyCatalogNet struct {
 	requests []*http.Request
 	hang     map[string]bool
 	catalog  string
+	// gate, when set, holds the catalog answer until it is closed.
+	gate chan struct{}
 }
 
 func (n *easyCatalogNet) roundTrip(r *http.Request) (*http.Response, error) {
 	n.mu.Lock()
 	n.requests = append(n.requests, r)
-	hang := n.hang[r.URL.Host]
+	hang, gate, catalog := n.hang[r.URL.Host], n.gate, n.catalog
 	n.mu.Unlock()
 	if hang {
 		<-r.Context().Done()
@@ -24568,7 +24570,10 @@ func (n *easyCatalogNet) roundTrip(r *http.Request) (*http.Response, error) {
 	}
 	switch {
 	case r.URL.Path == "/api/v1/models":
-		return easyJSONResponse(200, n.catalog), nil
+		if gate != nil {
+			<-gate
+		}
+		return easyJSONResponse(200, catalog), nil
 	case strings.HasSuffix(r.URL.Path, "/endpoints"):
 		if strings.Contains(r.URL.Path, "claude") {
 			return easyJSONResponse(200, `{"data":{"endpoints":[{"provider_name":"Anthropic"},{"tag":"amazon-bedrock"}]}}`), nil
@@ -24642,6 +24647,38 @@ func TestOpenRouterCatalog(t *testing.T) {
 		assert.Error(t, err, id)
 	}
 	assert.Len(t, n.requests, before, "an id outside the pattern or the catalog is never requested")
+
+	// A refresh that fails keeps serving the list it had.
+	catalogState.Lock()
+	catalogState.at = catalogState.at.Add(-catalogTTL - time.Minute)
+	catalogState.Unlock()
+	n.mu.Lock()
+	n.catalog = `{"data":"not a list"}`
+	n.mu.Unlock()
+	models, _, ok = Catalog(ctx)
+	assert.True(t, ok, "the earlier list stays in use")
+	assert.Len(t, models, 5)
+	n.mu.Lock()
+	n.catalog = easyCatalogBody
+	n.mu.Unlock()
+
+	// A caller that gives up (a closed dialog) leaves no failure behind:
+	// the fetch it started finishes for the next caller.
+	resetCatalogCache()
+	gate := make(chan struct{})
+	n.mu.Lock()
+	n.gate = gate
+	n.mu.Unlock()
+	gaveUp, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, ok = Catalog(gaveUp)
+	assert.False(t, ok)
+	close(gate)
+	_, _, ok = Catalog(ctx)
+	assert.True(t, ok, "the shared fetch was not cancelled with its first caller")
+	n.mu.Lock()
+	n.gate = nil
+	n.mu.Unlock()
 
 	// An oversized body is refused, then cached as a failure.
 	resetCatalogCache()
@@ -24907,13 +24944,36 @@ func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, bulk.Created, 150)
 			counted["bulk_150"] = statements()
+
+			// A quick-check estimate of every site name on the channel path:
+			// the channels of all names are read at once, the price comes
+			// from memory, and only these targets' latest checks are read.
+			require.NoError(t, model.DB.Create(&model.Channel{Id: 7, Name: "kiro-7", Status: common.ChannelStatusEnabled, Group: "default"}).Error)
+			easyDeps(t, func(d *Deps) {
+				d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) { return []ChannelCandidate{{ID: 7, Type: 1}}, nil }
+				d.SitePrice = func(string, string, string) (SitePrice, error) {
+					return SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}, nil
+				}
+			})
+			targets, err := model.ListFpAuditTargets(false)
+			require.NoError(t, err)
+			var targetIDs []int64
+			for _, target := range targets {
+				targetIDs = append(targetIDs, target.Id)
+			}
+			reset()
+			est, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: targetIDs, Path: "channels", CheckSet: "lite"}, logTestNow)
+			require.NoError(t, err)
+			require.Len(t, est.Items, len(targetIDs))
+			assert.Equal(t, 1, est.Items[0].Channels)
+			counted["quick_estimate"] = statements()
 			counts[n] = counted
 		})
 	}
 	// quick_latest reads the target names too (rows of deleted targets are
 	// left out): three quick-check reads and one of the targets.
 	ceilings := map[string]int{"status": 24, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
-		"enable_ready": 13, "bulk_150": 12 + 2}
+		"enable_ready": 13, "bulk_150": 12 + 2, "quick_estimate": 8}
 	t.Logf("statements per read, 2 and 12 site names: %v / %v", counts[2], counts[12])
 	for read, ceiling := range ceilings {
 		assert.Equal(t, counts[2][read], counts[12][read], "%s does not grow with the site names", read)
@@ -24989,7 +25049,7 @@ func newEasyQuickFixture(t *testing.T, mapping8 string) *easyQuickFixture {
 			return []ChannelCandidate{{ID: 7, Type: 1, Priority: 1}, {ID: 8, Type: 1}}, nil
 		}
 		d.NewChannelExecutor = func(id int) (ProbeExecutor, error) { return f.executors[id], nil }
-		d.SitePrice = func(string, string) (SitePrice, error) { return f.price, nil }
+		d.SitePrice = func(string, string, string) (SitePrice, error) { return f.price, nil }
 		d.AuditGroupCheck = func(string, string) error { return nil }
 	})
 	setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
@@ -25074,11 +25134,60 @@ func TestQuickCheckRunner(t *testing.T) {
 		key, _ = fpMessageKey(t, err)
 		assert.Equal(t, "Not enough quick-check budget today: {{left}} USD left, {{needed}} USD needed", key)
 		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+
+		// The token cap bounds only the checks without a price: a priced
+		// check's worst case (the padding allowance on every request) is
+		// far above a small token cap and still fits; an unpriced one is
+		// refused in tokens, and raising the USD cap is not offered.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_token_budget": "1000"})
+		est, err = EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{true, 0.0}, [2]any{est.FitsToday, est.RaiseCapToUSD}, "a priced check is bounded by the USD cap")
+		f.price = SitePrice{Basis: SitePriceUnknown}
+		est, err = EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{false, 0.0}, [2]any{est.FitsToday, est.RaiseCapToUSD}, "an unpriced check is bounded by the token cap")
+		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 0,
+			ConfirmUnknownPrice: true}, 1, now)
+		key, params = fpMessageKey(t, err)
+		assert.Equal(t, "Not enough quick-check token budget today: {{left}} tokens left, {{needed}} tokens needed", key)
+		assert.EqualValues(t, 1000, params["left"])
+		f.price = SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_token_budget": "0"})
+
 		ids := f.start(t, "channels", "lite")
 		assert.Len(t, ids, 2)
 		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 1.2}, 1, now)
 		key, params = fpMessageKey(t, err)
-		assert.Equal(t, [2]any{"Nothing to check: {{reason}}", QuickSkipAlreadyQueued}, [2]any{key, params["reason"]}, "a double click never pays twice")
+		assert.Equal(t, [2]any{"Already being checked", QuickSkipAlreadyQueued}, [2]any{key, params["reason"]},
+			"a double click never pays twice, and the refusal is a sentence, not a code")
+	})
+
+	t.Run("a cancel right after the claim", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		ids := f.start(t, "channels", "lite")
+		claimed, err := model.ClaimDueFpQuickCheck(time.Now().Unix())
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		cancelled, err := CancelQuickCheck(claimed.Id)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		assert.Zero(t, quickRow(t, claimed.Id).SettledAt, "a running check is settled by its runner, not by the cancel")
+		admitted, err := admitQuickCheck(claimed, Amount{Tokens: 1000, USD: 0.6}, SitePricePerCall, time.Now().Unix())
+		require.NoError(t, err)
+		assert.False(t, admitted)
+		row := quickRow(t, claimed.Id)
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusCancelled, int64(0), 0.0}, [3]any{row.Status, row.BudgetDay, row.ReservedUsd},
+			"nothing is reserved for a cancelled check")
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9)
+		other := ids[0]
+		if other == claimed.Id {
+			other = ids[1]
+		}
+		cancelled, err = CancelQuickCheck(other)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		assert.NotZero(t, quickRow(t, other).SettledAt, "a check cancelled before its claim is settled at once")
 	})
 
 	t.Run("a channel-path check and its settlement", func(t *testing.T) {
@@ -25193,7 +25302,7 @@ func TestQuickCheckRunner(t *testing.T) {
 		require.NoError(t, model.CreateFpAuditTarget(other))
 		prices := map[string]SitePrice{f.target.PublicName: {Basis: SitePricePerCall, PerCallUSD: 0.05}, "unpriced-name": {Basis: SitePriceUnknown}}
 		easyDeps(t, func(d *Deps) {
-			d.SitePrice = func(name, _ string) (SitePrice, error) { return prices[name], nil }
+			d.SitePrice = func(name, _, _ string) (SitePrice, error) { return prices[name], nil }
 		})
 		now := time.Now().Unix()
 		var wg sync.WaitGroup

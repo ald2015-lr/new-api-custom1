@@ -179,11 +179,13 @@ func ProposeSetup(ctx context.Context, names []string, auditGroup string) (Setup
 	_, keyErr := DataKey()
 	out.DataKeyOK = keyErr == nil
 
-	// Group the names by their real model.
+	// Group the names by their real model (the channels of every name in
+	// one lookup).
 	type key struct{ vendor, real string }
 	var order []key
 	byKey := map[key]*SetupProposal{}
 	seen := map[string]bool{}
+	var valid []string
 	for _, name := range names {
 		name = strings.TrimSpace(name)
 		if seen[name] {
@@ -195,11 +197,14 @@ func ProposeSetup(ctx context.Context, names []string, auditGroup string) (Setup
 			out.Skipped = append(out.Skipped, SetupSkipped{name, SetupSkipNameInvalid})
 			continue
 		}
-		_, upstreams, err := quickCheckChannels(name, group)
-		if err != nil {
-			return out, err
-		}
-		real, evidence := RealModelOf(name, upstreams)
+		valid = append(valid, name)
+	}
+	channels, err := quickCheckChannelsOf(group, valid)
+	if err != nil {
+		return out, err
+	}
+	for _, name := range valid {
+		real, evidence := RealModelOf(name, channels[name].upstreams)
 		vendor := VendorOf(real)
 		if vendor == "" {
 			out.Skipped = append(out.Skipped, SetupSkipped{name, SetupSkipVendorUnsupported})
@@ -252,18 +257,31 @@ func ProposeSetup(ctx context.Context, names []string, auditGroup string) (Setup
 			lookups = append(lookups, func() { proposeProvider(ctx, p, catalog, skip) })
 		}
 		proposeDiscriminator(ctx, p, refs, catalog, available, skip)
-		baseline, _, err := SelectAuditBaseline(p.ModelKey)
-		if err != nil {
-			return out, err
+	}
+	// The audit baseline of every model key, in one read without the
+	// baselines' data. Fresh as apply judges it (BaselineFreshNow): only
+	// under an active method, so a proposal never says "no registration
+	// needed" where apply would plan one.
+	keys := make([]string, 0, len(order))
+	for _, k := range order {
+		keys = append(keys, byKey[k].ModelKey)
+	}
+	metas, err := model.ListFpBaselinesMetaByKeysTx(model.DB, keys, []string{model.FpBaselineStatusActive, model.FpBaselineStatusStale})
+	if err != nil {
+		return out, err
+	}
+	for _, k := range order {
+		p := byKey[k]
+		baseline := auditBaseline(slices.DeleteFunc(slices.Clone(metas), func(b model.FpBaseline) bool { return b.ModelKey != p.ModelKey }))
+		if baseline == nil {
+			continue
 		}
-		if baseline != nil {
-			fresh := baseline.Status == model.FpBaselineStatusActive && (defErr != nil || baselineFresh(baseline, now, def.Thresholds))
-			p.Baseline = &SiteModelBaseline{ID: baseline.Id, Status: baseline.Status, Fresh: fresh}
-			if fresh {
-				p.Notes = append(p.Notes, SetupNoteBaselineFresh)
-			} else {
-				p.Notes = append(p.Notes, SetupNoteSharesBaseline)
-			}
+		fresh := defErr == nil && baselineFresh(baseline, now, def.Thresholds)
+		p.Baseline = &SiteModelBaseline{ID: baseline.Id, Status: baseline.Status, Fresh: fresh}
+		if fresh {
+			p.Notes = append(p.Notes, SetupNoteBaselineFresh)
+		} else {
+			p.Notes = append(p.Notes, SetupNoteSharesBaseline)
 		}
 	}
 	// Endpoint lookups, four at a time, within the deadline.
@@ -317,17 +335,21 @@ func proposeSource(ctx context.Context, p *SetupProposal, refs []model.FpReferen
 	default:
 		p.SourceType, p.SourceReason = SourceTypeOpenRouter, SetupSourceNoKey
 	}
-	if !p.KeyConfigured {
-		p.Blockers = append(p.Blockers, SetupBlockerNoKey)
-	}
 	reference := SetupReference{KeySource: "none"}
 	if p.KeyConfigured {
 		reference.KeySource = "vendor"
 	}
-	if existing := sourceReference(nil, p.ModelKey, p.SourceType); existing != nil {
-		reference = SetupReference{ID: existing.Id, Exists: true}
+	// A reference of the model and source that is not reused as is (it is
+	// disabled or a discriminator) is still the one apply finds; its own
+	// key or channel counts as a key.
+	if existing := sourceReference(refs, p.ModelKey, p.SourceType); existing != nil {
+		reference = SetupReference{ID: existing.Id, Exists: true, KeySource: ReferenceKeySource(existing, stored)}
+		p.KeyConfigured = reference.KeySource != "none"
 	}
 	p.Reference = reference
+	if !p.KeyConfigured {
+		p.Blockers = append(p.Blockers, SetupBlockerNoKey)
+	}
 	if p.SourceType == SourceTypeOpenRouter {
 		p.ProviderOnly = slices.Clone(DefaultProviderOnly(p.Vendor))
 	}
