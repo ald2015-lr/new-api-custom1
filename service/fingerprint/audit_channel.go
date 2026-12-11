@@ -583,7 +583,7 @@ func (c *channelStart) begin() error {
 		return err
 	}
 	if referenceUnpriced(c.s, c.prep.price) {
-		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(c.baseline.ReferenceId, run.ModelKey))
+		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(c.baseline.ReferenceId, c.baselineKey))
 	}
 	if err := c.lockBatches(); err != nil {
 		return err

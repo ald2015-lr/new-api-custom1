@@ -15537,6 +15537,12 @@ func TestSharedBaselineTargets(t *testing.T) {
 		overview, err := BuildAdminOverview(ctx, now)
 		require.NoError(t, err)
 		assert.Contains(t, overview.Warnings, OverviewWarningReferenceUnpriced)
+		// The reference_unpriced notice of a shared reference names its
+		// baseline's model, not the site name that started first.
+		assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditGateReferenceUnpriced}, start(newRun(a, model.FpRunKindE2E)))
+		assert.JSONEq(t, fmt.Sprintf(`{"Reference":%d,"Model":"model-a"}`, f.reference.Id),
+			noticeDetail(t, NoticeReferenceUnpriced, "reference:"+strconv.FormatInt(f.reference.Id, 10)))
+		clearNotices(NoticeReferenceUnpriced)
 		require.NoError(t, model.DB.Model(&model.FpReference{}).Where("id = ?", f.reference.Id).Update("price_output_per_m", 8).Error)
 	})
 

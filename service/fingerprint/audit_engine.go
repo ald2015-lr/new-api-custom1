@@ -1453,7 +1453,9 @@ func (a *auditStart) begin() error {
 		return refuse(AuditGateMethodIncompatible, incompatible)
 	}
 	if referenceUnpriced(a.s, a.prep.price) {
-		notice := referenceUnpricedNotice(a.baseline.ReferenceId, run.ModelKey)
+		// The notice is one per reference and names the model whose
+		// baseline uses it, which the targets sharing it have in common.
+		notice := referenceUnpricedNotice(a.baseline.ReferenceId, a.baselineKey)
 		if run.Kind != model.FpRunKindConfirm {
 			return refuse(AuditGateReferenceUnpriced, notice)
 		}
