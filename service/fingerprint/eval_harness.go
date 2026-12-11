@@ -54,6 +54,10 @@ const (
 // FINGERPRINT_E2E_LAB_ORIGIN: production never runs them.
 var ErrEvalRunsNeedLab = common.NewMessage("Evaluation runs need a lab instance")
 
+// ErrEvalTargetSharesBaseline refuses evaluation runs of an audit target
+// whose model key is not its baseline's model key (BaselineModelKey set).
+var ErrEvalTargetSharesBaseline = common.NewMessage("Evaluation runs need an audit target whose model key is its baseline's model key")
+
 // SummarizeEvalScenario applies the counting rule v2 (dt §3.10.2) to one
 // evaluation key over a bundle's runs. Taking the runs whose tag is the
 // key's scenario, by ascending run id (a repeated id is an error), it lists
@@ -118,7 +122,8 @@ func SummarizeEvalScenario(key, criterion string, runs []EvalBundleRun) (EvalBun
 // as an ordinary end-to-end audit through the gates of StartAuditRun,
 // against this instance's own log, and is never logged as an audit. It is
 // refused on an instance without a lab origin, for a scenario the active
-// method registers no key for, and for options out of range: spacing up to
+// method registers no key for, for a target audited against another model
+// key's baseline, and for options out of range: spacing up to
 // a day, a window of 0 (audit_window_minutes) or 600 to 86400 seconds, an
 // audit group of at most 64 bytes. A probe_aware scenario needs
 // filler_ratio at its default, a method with a filler rule and active
@@ -156,6 +161,12 @@ func StartEvalRuns(targetID int64, opts AuditRunOptions, count int, spacingSecon
 	}
 	if err != nil {
 		return nil, err
+	}
+	// fpverify requires every evaluation run's model to be its bundle's and
+	// its baseline's, so a target audited against another key's baseline
+	// cannot be evaluated.
+	if target.BaselineKey() != target.ModelKey {
+		return nil, ErrEvalTargetSharesBaseline
 	}
 	def, err := activeAuditMethod(model.DB)
 	if err != nil && !errors.Is(err, ErrAuditIncompatible) {

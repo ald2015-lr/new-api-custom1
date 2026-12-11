@@ -51,6 +51,15 @@ const (
 	// enabled target asks for N ≥ 2, but the active method version has no
 	// interval rule, so audits stay daily (auditIntervalDays).
 	OverviewWarningIntervalNeedsMethod = "interval_needs_method"
+	// OverviewWarningRelayPublicLog: public_log_enabled is on and an
+	// enabled target is marked relay. Anyone can then read the state_change
+	// and audit entries of the relay names, whatever the user summary
+	// withholds.
+	OverviewWarningRelayPublicLog = "relay_targets_in_public_log"
+	// OverviewWarningTargetNameInvalid: an enabled target is audited on the
+	// Gemini path with a public name that cannot be sent there, so its
+	// audits are skipped (AuditGateNameInvalidForProtocol).
+	OverviewWarningTargetNameInvalid = "target_name_invalid_for_protocol"
 )
 
 // Values of AdminOverview.Fillers.
@@ -221,8 +230,10 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	}
 	o.Targets.Enabled = len(targets)
 	unpriced, everyNDays := false, s.AuditIntervalDays >= 2
+	relayTargets, nameInvalid := false, false
 	for i := range targets {
 		everyNDays = everyNDays || targets[i].AuditIntervalDays >= 2
+		relayTargets = relayTargets || targets[i].Relay
 		if err := ctx.Err(); err != nil {
 			return o, err
 		}
@@ -233,10 +244,11 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		if account == nil {
 			o.Targets.WithoutActiveAccount++
 		}
-		baseline, _, err := SelectAuditBaseline(targets[i].ModelKey)
+		baseline, data, err := SelectAuditBaseline(targets[i].BaselineKey())
 		if err != nil {
 			return o, err
 		}
+		nameInvalid = nameInvalid || baseline != nil && nameInvalidForProtocol(&targets[i], data)
 		if baseline != nil && !unpriced {
 			price, _, err := baselineReference(baseline)
 			if err != nil {
@@ -340,6 +352,8 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		{!reachable, OverviewWarningRootNoticeUnreachable},
 		{unpriced, OverviewWarningReferenceUnpriced},
 		{everyNDays && !hasInterval, OverviewWarningIntervalNeedsMethod},
+		{s.PublicLogEnabled && relayTargets, OverviewWarningRelayPublicLog},
+		{nameInvalid, OverviewWarningTargetNameInvalid},
 	} {
 		if w.on {
 			o.Warnings = append(o.Warnings, w.code)

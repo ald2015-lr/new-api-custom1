@@ -126,8 +126,9 @@ var (
 	openAIReasoningLimits = OutputLimits{FC: 1024, KBF: 2048, Lineup: 2048, Generation: 16000}
 	// Anthropic models with adaptive thinking.
 	anthropicReasoningLimits = OutputLimits{FC: 1024, KBF: 4096, Lineup: 4096, Generation: 16000}
-	// Google's thinking models still think at "minimal" and occasionally
-	// spend about 4,000 reasoning tokens on one KBF question.
+	// Google's thinking models think even at their lowest effort and
+	// occasionally spend about 4,000 reasoning tokens on one KBF question;
+	// measured at "minimal", not yet at "low".
 	googleReasoningLimits = OutputLimits{FC: 1024, KBF: 8192, Lineup: 8192, Generation: 16000}
 )
 
@@ -143,8 +144,8 @@ var (
 //	                       thinking, and a router drops it)
 //	anthropic, no reasoning audit thinking disabled; variant adaptive
 //	                       thinking + effort low
-//	google, reasoning      audit effort minimal (the lowest level a thinking
-//	                       model accepts); variant temperature 0.7
+//	google, reasoning      audit effort low (accepted by every Gemini level
+//	                       model); variant effort low, temperature 0.7
 //	google, no reasoning   audit model defaults; variant temperature 0.7
 //
 // An unknown vendor gets empty parameters. The output limits leave room
@@ -184,8 +185,8 @@ func DefaultReferenceProfile(vendor, sourceType string, reasoning bool) Referenc
 	case VendorGoogle:
 		if reasoning {
 			return ReferenceProfile{
-				Audit:   ParamsProfile{ReasoningEffort: "minimal"},
-				Variant: ParamsProfile{ReasoningEffort: "minimal", Temperature: common.GetPointer(variantTemperature)},
+				Audit:   ParamsProfile{ReasoningEffort: "low"},
+				Variant: ParamsProfile{ReasoningEffort: "low", Temperature: common.GetPointer(variantTemperature)},
 				Limits:  googleReasoningLimits,
 			}
 		}

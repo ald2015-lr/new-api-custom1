@@ -277,14 +277,19 @@ func monitorRun(ctx context.Context, run *model.FpRun, now int64) (monitorOutcom
 }
 
 // provisionalBH is the provisional BH state of run (dr §9.3): the daily
-// pass over the p-values of the BH runs that finished in its UTC day so
-// far, this run included, decides this run only.
+// pass over the p-values of the BH runs of its family (bhFamily) that
+// finished in its UTC day so far, this run included, decides this run only.
 func provisionalBH(tx *gorm.DB, run *model.FpRun, th judge.Thresholds) (string, error) {
 	day := BudgetDayStart(run.FinishedAt)
 	runs, err := model.ListFpBHRunsTx(tx, day, day+budgetDaySeconds)
 	if err != nil {
 		return "", err
 	}
+	relayKeys, err := relayModelKeysTx(tx)
+	if err != nil {
+		return "", err
+	}
+	runs = bhFamily(runs, relayKeys, relayKeys[run.ModelKey])
 	ps := make([]float64, 0, len(runs)+1)
 	self := -1
 	for i, r := range runs {
@@ -300,6 +305,36 @@ func provisionalBH(tx *gorm.DB, run *model.FpRun, th judge.Thresholds) (string, 
 		return model.FpBHStateProvisionalDiscovery, nil
 	}
 	return model.FpBHStateProvisionalDismissed, nil
+}
+
+// relayModelKeysTx are the model keys of the audit targets marked relay,
+// enabled or not, read with tx.
+func relayModelKeysTx(tx *gorm.DB) (map[string]bool, error) {
+	targets, err := model.ListFpAuditTargetsTx(tx, false)
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for _, t := range targets {
+		if t.Relay {
+			keys[t.ModelKey] = true
+		}
+	}
+	return keys, nil
+}
+
+// bhFamily keeps the runs of one daily BH family: those of relay targets
+// (relay true) or those of every other model (relay false). Relay names
+// are expected to reject with tiny p-values; pooled with the verified
+// names they would turn the marginal rejects of those into discoveries.
+func bhFamily(runs []model.FpRun, relayKeys map[string]bool, relay bool) []model.FpRun {
+	family := make([]model.FpRun, 0, len(runs))
+	for _, r := range runs {
+		if relayKeys[r.ModelKey] == relay {
+			family = append(family, r)
+		}
+	}
+	return family
 }
 
 // bhDismissed reports whether a BH state dismisses a p-value REJECT.
@@ -318,6 +353,9 @@ type stateRuns struct {
 	// def is the method of the newest run, the active one without runs.
 	def    MethodDefinition
 	target *model.FpAuditTarget
+	// baselineKey is the model key whose baseline audits the model
+	// (baselineKeyOf its target).
+	baselineKey string
 	// window is the look-back window of the state in seconds: W days
 	// (stateWindowDays; 7 for a model audited daily).
 	window int64
@@ -335,10 +373,11 @@ type stateRuns struct {
 func loadStateRuns(tx *gorm.DB, st *model.FpModelStatus, now int64, lockIncident bool) (stateRuns, bool, error) {
 	var rs stateRuns
 	var err error
-	if rs.baseline, rs.data, err = selectAuditBaseline(tx, st.ModelKey); err != nil {
+	if rs.target, err = model.GetFpAuditTargetByModelTx(tx, st.ModelKey); err != nil {
 		return rs, false, err
 	}
-	if rs.target, err = model.GetFpAuditTargetByModelTx(tx, st.ModelKey); err != nil {
+	rs.baselineKey = baselineKeyOf(rs.target, st.ModelKey)
+	if rs.baseline, rs.data, err = selectAuditBaseline(tx, rs.baselineKey); err != nil {
 		return rs, false, err
 	}
 	since := func(days int) int64 {
@@ -854,9 +893,9 @@ func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thr
 		var report CalibrationReport
 		matrix := judge.DistinguishMatrix{}
 		if b.Calibration != "" && common.UnmarshalJsonStr(string(b.Calibration), &report) == nil && report.Distinguish != nil {
-			matrix[st.ModelKey] = report.Distinguish
+			matrix[rs.baselineKey] = report.Distinguish
 		}
-		indistinguishable = judge.IndistinguishableFrom(st.ModelKey, sameFamily, matrix, th)
+		indistinguishable = judge.IndistinguishableFrom(rs.baselineKey, sameFamily, matrix, th)
 	}
 	notes["indistinguishable_from"] = indistinguishable
 
@@ -877,7 +916,11 @@ func stateNotes(tx *gorm.DB, st *model.FpModelStatus, rs stateRuns, th judge.Thr
 	s := operation_setting.GetFingerprintSetting()
 	delete(notes, "bank")
 	if def, err := activeAuditMethod(tx); err == nil && rs.baseline != nil {
-		levels, err := modelBankLevels(tx, st.ModelKey, rs.data, def.Suite.Bank, auditRate(def, s, target), now)
+		rate, err := baselineAuditRate(tx, def, s, rs.baselineKey)
+		if err != nil {
+			return "", err
+		}
+		levels, err := modelBankLevels(tx, rs.baselineKey, rs.data, def.Suite.Bank, rate, now)
 		if err != nil {
 			return "", err
 		}

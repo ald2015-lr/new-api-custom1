@@ -73,16 +73,19 @@ var ErrAuditIncompatible = errors.New("fingerprint: the baseline was not measure
 // they use and why it is not audited now (Skip). DP's passive index maps a
 // public name to it.
 type AuditedModel struct {
-	TargetID      int64
-	PublicName    string
-	ModelKey      string
+	TargetID   int64
+	PublicName string
+	ModelKey   string
+	// BaselineKey is the model key whose baseline audits the target
+	// (FpAuditTarget.BaselineKey).
+	BaselineKey   string
 	AuditGroup    string
 	ReferenceID   int64
 	SourceType    string
 	BaselineID    int64
 	BaselineStale bool
-	// Skip is "" or a reason: no_baseline, method_incompatible, bank_low or
-	// account_missing.
+	// Skip is "" or a reason: no_baseline, method_incompatible,
+	// name_invalid_for_protocol, bank_low or account_missing.
 	Skip string
 }
 
@@ -125,8 +128,8 @@ func auditedModels(now int64) ([]AuditedModel, error) {
 	models := make([]AuditedModel, 0, len(targets))
 	for _, target := range targets {
 		m := AuditedModel{TargetID: target.Id, PublicName: target.PublicName, ModelKey: target.ModelKey,
-			AuditGroup: auditGroup(&target)}
-		baseline, data, err := selectAuditBaseline(model.DB, target.ModelKey)
+			BaselineKey: target.BaselineKey(), AuditGroup: auditGroup(&target)}
+		baseline, data, err := selectAuditBaseline(model.DB, m.BaselineKey)
 		if err != nil {
 			return nil, err
 		}
@@ -143,9 +146,12 @@ func auditedModels(now int64) ([]AuditedModel, error) {
 			m.Skip = AuditGateMethodIncompatible
 		}
 		m.BaselineStale = baseline.Status == model.FpBaselineStatusStale || defErr == nil && !baselineFresh(baseline, now, def.Thresholds)
+		if m.Skip == "" && nameInvalidForProtocol(&target, data) {
+			m.Skip = AuditGateNameInvalidForProtocol
+		}
 		if m.Skip == "" {
 			for _, layer := range []string{LayerKBF, LayerFC} {
-				candidates, err := auditBatchCandidates(model.DB, target.ModelKey, layer, data)
+				candidates, err := auditBatchCandidates(model.DB, m.BaselineKey, layer, data)
 				if err != nil {
 					return nil, err
 				}
@@ -175,6 +181,66 @@ func auditGroup(target *model.FpAuditTarget) string {
 		return auditDefaultGroup
 	}
 	return target.AuditGroup
+}
+
+// runBaselineKey is the baseline key a run is started with, read with db:
+// a drift run's own model key; else BaselineKey of the target named by
+// audit_target_id; the run's model key when it names none or the target
+// is gone. It must pick the key begin() picks (it loads the target by id
+// only), or the start would race forever (errStartRaced).
+func runBaselineKey(db *gorm.DB, run *model.FpRun) (string, error) {
+	if run.Kind == model.FpRunKindDrift || run.AuditTargetId <= 0 {
+		return run.ModelKey, nil
+	}
+	target, err := model.GetFpAuditTargetTx(db, run.AuditTargetId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return run.ModelKey, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return target.BaselineKey(), nil
+}
+
+// baselineKeyOf is target.BaselineKey(), or fallback for a nil target.
+func baselineKeyOf(target *model.FpAuditTarget, fallback string) string {
+	if target == nil {
+		return fallback
+	}
+	return target.BaselineKey()
+}
+
+// targetsSharingBaseline are the audit targets whose BaselineKey is key,
+// read with db (ListFpAuditTargetsTx filtered in Go: exact on MySQL too).
+func targetsSharingBaseline(db *gorm.DB, key string, enabledOnly bool) ([]model.FpAuditTarget, error) {
+	targets, err := model.ListFpAuditTargetsTx(db, enabledOnly)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(targets, func(t model.FpAuditTarget) bool { return t.BaselineKey() != key }), nil
+}
+
+// baselineAuditRate is the scheduled audits a day that draw on the bank of
+// baseline key: auditRate summed over the enabled targets sharing it.
+func baselineAuditRate(db *gorm.DB, def MethodDefinition, s *operation_setting.FingerprintSetting, key string) (float64, error) {
+	targets, err := targetsSharingBaseline(db, key, true)
+	if err != nil {
+		return 0, err
+	}
+	rate := 0.0
+	for i := range targets {
+		rate += auditRate(def, s, &targets[i])
+	}
+	return rate, nil
+}
+
+// nameInvalidForProtocol reports the gate name_invalid_for_protocol of
+// target over the baseline data: the target is audited on the Gemini path
+// (the baseline's protocol, or the protocol AuditProtocol gives with the
+// target's override, is gemini) and its public name cannot be sent there.
+func nameInvalidForProtocol(target *model.FpAuditTarget, data BaselineData) bool {
+	gemini := data.Protocol == ProtocolGemini || AuditProtocol(data, Protocol(target.AuditProtocol)) == ProtocolGemini
+	return gemini && !GeminiModelNameValid(target.PublicName)
 }
 
 // activeAuditMethod is the active method read with db; an error when none is
@@ -474,7 +540,7 @@ func PlanAuditDay(dayStart, now int64) (PlanDaySummary, error) {
 	var earlier Amount
 	var windowKey []byte
 	for _, target := range targets {
-		expected, _, err := auditExpectedCost(def, target.ModelKey)
+		expected, _, err := auditExpectedCost(def, target.BaselineKey())
 		if err != nil {
 			return summary, err
 		}
@@ -795,7 +861,7 @@ func TargetBudgets() ([]TargetBudget, error) {
 	}
 	for _, target := range targets {
 		b := TargetBudget{TargetID: target.Id, Model: target.ModelKey, AuditsPerDay: auditRate(def, s, &target)}
-		if b.PerAudit, b.RefPerAudit, err = auditExpectedCost(def, target.ModelKey); err != nil {
+		if b.PerAudit, b.RefPerAudit, err = auditExpectedCost(def, target.BaselineKey()); err != nil {
 			return nil, err
 		}
 		b.PerDay, b.RefPerDay = scaleAmount(b.PerAudit, b.AuditsPerDay), scaleAmount(b.RefPerAudit, b.AuditsPerDay)
@@ -1059,7 +1125,11 @@ func StartAuditRun(ctx context.Context, runID, now int64) (StartOutcome, error) 
 	if run.ScheduledAt > 0 && run.ScheduledAt < now-window {
 		return cancelAtStart(run, &startRefusal{reason: AuditGateMissedSchedule})
 	}
-	prep, err := prepareAuditStart(run.ModelKey, now)
+	key, err := runBaselineKey(model.DB, run)
+	if err != nil {
+		return StartOutcome{}, err
+	}
+	prep, err := prepareAuditStart(key, now)
 	if err != nil {
 		return startFailure(run, err)
 	}
@@ -1252,7 +1322,10 @@ type auditStart struct {
 	baseline *model.FpBaseline
 	data     BaselineData
 	target   *model.FpAuditTarget
-	account  *model.FpAuditAccount
+	// baselineKey is the model key whose baseline, batches and LINEUP pool
+	// the run uses (baselineKeyOf its target).
+	baselineKey string
+	account     *model.FpAuditAccount
 	// balance is the quota of the account's user read in the start
 	// transaction; balanceKnown is false when the user row is gone, which
 	// the executor's row check stops the run for (audit_account_tampered).
@@ -1346,7 +1419,16 @@ func (a *auditStart) begin() error {
 		}
 		return err
 	}
-	if a.baseline, a.data, err = selectAuditBaseline(a.tx, run.ModelKey); err != nil {
+	// The target is loaded first because it names the baseline key; its
+	// refusal keeps its place in the gate order.
+	if run.AuditTargetId > 0 {
+		a.target, err = model.GetFpAuditTargetTx(a.tx, run.AuditTargetId)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+	}
+	a.baselineKey = baselineKeyOf(a.target, run.ModelKey)
+	if a.baseline, a.data, err = selectAuditBaseline(a.tx, a.baselineKey); err != nil {
 		return err
 	}
 	if a.baseline == nil {
@@ -1358,8 +1440,8 @@ func (a *auditStart) begin() error {
 	if !baselineFresh(a.baseline, a.now, a.def.Thresholds) {
 		return refuse(AuditGateBaselineStale)
 	}
-	incompatible := startNotice{NoticeMethodIncompatible, "model:" + run.ModelKey,
-		map[string]any{"Model": run.ModelKey, "Version": a.def.Version, "Baseline": a.baseline.Id}}
+	incompatible := startNotice{NoticeMethodIncompatible, "model:" + a.baselineKey,
+		map[string]any{"Model": a.baselineKey, "Version": a.def.Version, "Baseline": a.baseline.Id}}
 	if err := auditCompatible(a.tx, a.def, a.data); err != nil {
 		if errors.Is(err, ErrAuditIncompatible) {
 			return refuse(AuditGateMethodIncompatible, incompatible)
@@ -1377,14 +1459,11 @@ func (a *auditStart) begin() error {
 		}
 		a.notices = append(a.notices, notice)
 	}
-	if run.AuditTargetId > 0 {
-		a.target, err = model.GetFpAuditTargetTx(a.tx, run.AuditTargetId)
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-	}
 	if a.target == nil || !a.target.Enabled || a.target.ModelKey != run.ModelKey {
 		return refuse(AuditGateTargetDisabled)
+	}
+	if nameInvalidForProtocol(a.target, a.data) {
+		return refuse(AuditGateNameInvalidForProtocol)
 	}
 	if eval && !a.evalKeyRegistered() {
 		return refuse(AuditGateEvalKeyMissing)
@@ -1475,7 +1554,7 @@ func (a *auditStart) drawBatches() error {
 		}
 		eligible := eligibleBatches(candidates, a.def.Suite.Bank, exclude, a.now)
 		if !confirm && eligible < auditBatchMinPerLayer {
-			return refuse(AuditGateBankLow, a.bankLowNotice(layer, candidates))
+			return a.refuseBankLow(layer, candidates)
 		}
 		batch, err := a.drawBatch(candidates, exclude, a.opts.CountBatchUse)
 		if err != nil {
@@ -1483,7 +1562,7 @@ func (a *auditStart) drawBatches() error {
 		}
 		if batch == nil {
 			if !confirm {
-				return refuse(AuditGateBankLow, a.bankLowNotice(layer, candidates))
+				return a.refuseBankLow(layer, candidates)
 			}
 			a.skipped[layer] = AuditSkipNoFreshBatch
 			continue
@@ -1510,7 +1589,7 @@ func (a *auditStart) drawBatches() error {
 // not count batch uses (a lab evaluation run, dr §26.1) sees them with their
 // uses left out: it needs active batches only.
 func (a *auditStart) candidates(layer string) ([]model.FpProbeBatch, error) {
-	candidates, err := auditBatchCandidates(a.tx, a.run.ModelKey, layer, a.data)
+	candidates, err := auditBatchCandidates(a.tx, a.baselineKey, layer, a.data)
 	if err != nil || a.opts.CountBatchUse {
 		return candidates, err
 	}
@@ -1602,13 +1681,18 @@ func (a *auditStart) open(layer string, batch *model.FpProbeBatch) error {
 	return nil
 }
 
-// bankLowNotice is the bank_low notice of a layer with too few eligible
-// batches: how many are left and the days they last at the model's audit
-// rate (bankLevel).
-func (a *auditStart) bankLowNotice(layer string, candidates []model.FpProbeBatch) startNotice {
-	eligible, days := bankLevel(candidates, a.def.Suite.Bank, auditRate(a.def, a.s, a.target), a.now)
-	return startNotice{NoticeBankLow, "bank:" + layer + ":" + a.run.ModelKey, map[string]any{
-		"Model": a.run.ModelKey, "Layer": layer, "Eligible": eligible, "Days": days}}
+// refuseBankLow refuses the start bank_low with the notice of a layer with
+// too few eligible batches: how many are left and the days they last at the
+// audit rate of every target sharing the baseline (bankLevel). The notice
+// names the baseline key, so the targets sharing a bank send one notice.
+func (a *auditStart) refuseBankLow(layer string, candidates []model.FpProbeBatch) error {
+	rate, err := baselineAuditRate(a.tx, a.def, a.s, a.baselineKey)
+	if err != nil {
+		return err
+	}
+	eligible, days := bankLevel(candidates, a.def.Suite.Bank, rate, a.now)
+	return refuse(AuditGateBankLow, startNotice{NoticeBankLow, "bank:" + layer + ":" + a.baselineKey, map[string]any{
+		"Model": a.baselineKey, "Layer": layer, "Eligible": eligible, "Days": days}})
 }
 
 // confirmExclusion is the batches a confirm must not reuse (dr §6.3):

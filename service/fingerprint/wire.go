@@ -94,6 +94,15 @@ func geminiPath(model string, stream bool) string {
 	return path + ":generateContent"
 }
 
+// GeminiModelNameValid reports whether name can be sent on the Gemini path,
+// whose model name is a URL path segment: after a "models/" prefix is
+// dropped, it holds only the characters A-Z, a-z, 0-9, '.', '-' and '_'.
+func GeminiModelNameValid(name string) bool {
+	return !strings.ContainsFunc(strings.TrimPrefix(name, "models/"), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_')
+	})
+}
+
 // ValidateProbeRequest checks req independently of any source: a known
 // protocol, a model name without spaces or control characters (for Gemini
 // only the characters of a URL path segment), message roles, RawHistory as
@@ -110,13 +119,8 @@ func ValidateProbeRequest(req ProbeRequest) ([]common.RawMessage, error) {
 		model = strings.TrimPrefix(model, "models/")
 	}
 	invalidModel := model == "" || len(model) > maxModelLen ||
-		strings.ContainsFunc(model, func(r rune) bool { return r <= ' ' || r == 0x7f })
-	if req.Protocol == ProtocolGemini {
-		// The Gemini model name is a URL path segment.
-		invalidModel = invalidModel || strings.ContainsFunc(model, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_')
-		})
-	}
+		strings.ContainsFunc(model, func(r rune) bool { return r <= ' ' || r == 0x7f }) ||
+		req.Protocol == ProtocolGemini && !GeminiModelNameValid(req.Model)
 	if invalidModel {
 		return nil, common.NewMessage("Model name {{model}} is invalid", map[string]any{"model": req.Model})
 	}
