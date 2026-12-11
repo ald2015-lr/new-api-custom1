@@ -30,10 +30,108 @@ import (
 	"github.com/QuantumNous/new-api/setting/reasoning"
 )
 
-// fingerprintLineTag is the leading "[...]" line tag of a site model name.
-// It is the pattern of model/pricing_default.go (modelLineTagPattern), kept
+// fingerprintLineTags are the leading line tags of a site model name:
+// every "[...]" or "【...】" at its start, with spaces between them. One tag
+// is the pattern of model/pricing_default.go (modelLineTagPattern), kept
 // here so that this feature does not edit a billing-gated file.
-var fingerprintLineTag = regexp.MustCompile(`^\[[^\]]+\]`)
+var fingerprintLineTags = regexp.MustCompile(`^(?:\s*(?:\[[^\]]+\]|【[^】]+】))+\s*`)
+
+// Further patterns of normalizeRealModel: a date suffix, two small numbers
+// joined by "-" (a version written 4-7 for 4.7), and the vendor prefixes a
+// name may carry.
+var (
+	realModelDateSuffix    = regexp.MustCompile(`-(?:\d{8}|\d{4}-\d{2}-\d{2})$`)
+	realModelDashedVersion = regexp.MustCompile(`(^|[^0-9])(\d{1,2})-(\d{1,2})($|[^0-9])`)
+	realModelPrefixes      = []string{"google/", "anthropic/", "openai/", "models/"}
+)
+
+// stripLineTags is name without its leading line tags, trimmed.
+func stripLineTags(name string) string {
+	return strings.TrimSpace(fingerprintLineTags.ReplaceAllString(name, ""))
+}
+
+// Evidence of RealModelOf besides the channel mapping and the line tag: the
+// name itself.
+const SuggestionEvidenceName = "name"
+
+// normalizeRealModel is the comparable form of a model name: trimmed;
+// without its leading line tags; without one leading vendor prefix
+// (google/, anthropic/, openai/, models/); reasoning.BaseModelName; lower
+// case; without a trailing -YYYYMMDD or -YYYY-MM-DD; and with a "-" between
+// two 1-2 digit numbers written "." ("claude-opus-4-7" and
+// "claude-opus-4.7" are one model).
+func normalizeRealModel(s string) string {
+	s = stripLineTags(s)
+	for _, prefix := range realModelPrefixes {
+		if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	s = strings.ToLower(strings.TrimSpace(reasoning.BaseModelName(s)))
+	// An "@..." effort modifier the reasoning settings may not know.
+	s, _, _ = strings.Cut(s, "@")
+	s = realModelDateSuffix.ReplaceAllString(s, "")
+	for {
+		next := realModelDashedVersion.ReplaceAllString(s, "$1$2.$3$4")
+		if next == s {
+			return s
+		}
+		s = next
+	}
+}
+
+// RealModelOf is the model a site name most likely serves, and why: the
+// upstream model most of its channels map it to, when that differs from the
+// name ("channel_mapping"), else the name without its leading tags
+// ("line_tag"), else the name itself ("name"). Both are normalized by
+// normalizeRealModel. A tie between upstreams is never channel_mapping.
+// "" when the name is empty after normalization.
+func RealModelOf(name string, upstreams []string) (string, string) {
+	counts := map[string]int{}
+	for _, upstream := range upstreams {
+		if upstream == "" || upstream == name {
+			counts[""]++
+			continue
+		}
+		counts[normalizeRealModel(upstream)]++
+	}
+	best, bestCount, tie := "", 0, false
+	for key, count := range counts {
+		switch {
+		case count > bestCount:
+			best, bestCount, tie = key, count, false
+		case count == bestCount:
+			tie = true
+		}
+	}
+	if best != "" && !tie {
+		return best, SuggestionEvidenceChannelMapping
+	}
+	model := normalizeRealModel(name)
+	if model == "" {
+		return "", ""
+	}
+	if stripLineTags(name) != strings.TrimSpace(name) {
+		return model, SuggestionEvidenceLineTag
+	}
+	return model, SuggestionEvidenceName
+}
+
+// VendorOf is the vendor of a real model: google for gemini*, anthropic for
+// claude*, openai for gpt-*, chatgpt*, o1*, o3* and o4*; "" otherwise.
+func VendorOf(model string) string {
+	model = strings.ToLower(model)
+	switch {
+	case strings.HasPrefix(model, "gemini"):
+		return VendorGoogle
+	case strings.HasPrefix(model, "claude"):
+		return VendorAnthropic
+	case slices.ContainsFunc([]string{"gpt-", "chatgpt", "o1", "o3", "o4"}, func(p string) bool { return strings.HasPrefix(model, p) }):
+		return VendorOpenAI
+	}
+	return ""
+}
 
 // Values of TargetSuggestion and its members.
 const (
@@ -129,7 +227,7 @@ type SuggestionBaseline struct {
 func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error) {
 	s := TargetSuggestion{
 		Name:            name,
-		StrippedName:    strings.TrimSpace(fingerprintLineTag.ReplaceAllString(name, "")),
+		StrippedName:    stripLineTags(name),
 		Auditable:       true,
 		GeminiNameValid: GeminiModelNameValid(name),
 		AuditGroup:      cmp.Or(auditGroup, auditDefaultGroup),
@@ -142,7 +240,7 @@ func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error)
 	if name == "" || len(name) > targetNameMaxBytes || strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
 		s.Auditable, s.NotAuditableReason = false, SuggestionNameInvalid
 	}
-	s.Served = slices.Contains(model.GetEnabledModels(), name)
+	s.Served = slices.Contains(model.GetEnabledModelsCached(), name)
 	existing, err := model.GetFpAuditTargetByPublicName(name)
 	if err != nil {
 		return s, err
@@ -294,15 +392,7 @@ func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error)
 		s.SuggestedVendor = s.Suggestions[0].References[0].Vendor
 		return s, nil
 	}
-	stripped := strings.ToLower(s.StrippedName)
-	switch {
-	case strings.HasPrefix(stripped, "gemini"):
-		s.SuggestedVendor = VendorGoogle
-	case strings.HasPrefix(stripped, "claude"):
-		s.SuggestedVendor = VendorAnthropic
-	case slices.ContainsFunc([]string{"gpt-", "chatgpt", "o1", "o3", "o4"}, func(p string) bool { return strings.HasPrefix(stripped, p) }):
-		s.SuggestedVendor = VendorOpenAI
-	}
+	s.SuggestedVendor = VendorOf(s.StrippedName)
 	return s, nil
 }
 

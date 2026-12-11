@@ -232,6 +232,10 @@ func (e *EndToEndExecutor) do(ctx context.Context, req ProbeRequest) (ProbeRespo
 		return ProbeResponse{}, fmt.Errorf("fingerprint: build request: %w", err)
 	}
 	e.setHeaders(httpReq.Header, req.Protocol)
+	// ValidateProbeRequest (in ClientRequest) allowed only anthropic-beta.
+	for name, value := range req.Headers {
+		httpReq.Header.Set(name, value)
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if httpReq.Header.Get("Accept") == "" {
 		if call.Stream {

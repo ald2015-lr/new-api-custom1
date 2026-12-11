@@ -77,6 +77,12 @@ func ClientRequest(req ProbeRequest) (ClientCall, error) {
 	case ProtocolGemini:
 		payload, path = geminiRequestBody(req, history), geminiPath(req.Model, req.Stream)
 	}
+	for key, value := range req.Extra {
+		if _, taken := payload[key]; taken {
+			return ClientCall{}, fmt.Errorf("fingerprint: extra body member %q is already set", key)
+		}
+		payload[key] = value
+	}
 	body, err := common.Marshal(payload)
 	if err != nil {
 		return ClientCall{}, fmt.Errorf("fingerprint: encode request: %w", err)
@@ -144,6 +150,11 @@ func ValidateProbeRequest(req ProbeRequest) ([]common.RawMessage, error) {
 	for _, tool := range req.Tools {
 		if tool.Name == "" {
 			return nil, errors.New("fingerprint: a tool has no name")
+		}
+	}
+	for name := range req.Headers {
+		if !slices.Contains(probeHeaderAllowed, strings.ToLower(name)) {
+			return nil, fmt.Errorf("fingerprint: request header %q is not allowed", name)
 		}
 	}
 	return history, nil

@@ -96,6 +96,35 @@ type AdminOverview struct {
 	Fillers         string   `json:"fillers"`
 	FillerItemsLeft int      `json:"filler_items_left"`
 	Warnings        []string `json:"warnings"`
+	// QuickCheck is the quick-check switch, set and queue; RegistrationQueue
+	// the confirmed registrations waiting their turn and those dropped in
+	// the last 7 days; Setup what the first-time setup still lacks.
+	QuickCheck        OverviewQuickCheck        `json:"quick_check"`
+	RegistrationQueue OverviewRegistrationQueue `json:"registration_queue"`
+	Setup             OverviewSetup             `json:"setup"`
+}
+
+// OverviewQuickCheck is the daily quick-check switch and set, and the
+// checks waiting or running.
+type OverviewQuickCheck struct {
+	Enabled  bool   `json:"enabled"`
+	CheckSet string `json:"check_set"`
+	Pending  int64  `json:"pending"`
+	Running  int64  `json:"running"`
+}
+
+// OverviewRegistrationQueue counts the queued (or starting) registrations
+// and those dropped in the last 7 days because their estimate changed.
+type OverviewRegistrationQueue struct {
+	Queued          int64 `json:"queued"`
+	DroppedRecently int64 `json:"dropped_recently"`
+}
+
+// OverviewSetup is the setup summary (see SetupStatus).
+type OverviewSetup struct {
+	NextStep   string `json:"next_step"`
+	QuickReady bool   `json:"quick_ready"`
+	AuditReady bool   `json:"audit_ready"`
 }
 
 // OverviewMethod is the active method version ("" for none).
@@ -128,6 +157,10 @@ type OverviewE2E struct {
 type OverviewTargets struct {
 	Enabled              int `json:"enabled"`
 	WithoutActiveAccount int `json:"without_active_account"`
+	// PendingEnable counts the targets saved before their baseline was
+	// ready; ReadyToEnable those of them whose checks pass now.
+	PendingEnable int `json:"pending_enable"`
+	ReadyToEnable int `json:"ready_to_enable"`
 }
 
 // OverviewBudget is today's ledger of one budget pool with its caps in
@@ -160,15 +193,36 @@ type OverviewBaselines struct {
 }
 
 // overviewBudgetPools are the pools the overview lists, in this order.
-var overviewBudgetPools = []string{model.FpBudgetPoolE2E, model.FpBudgetPoolReference, model.FpBudgetPoolRegistration}
+var overviewBudgetPools = []string{model.FpBudgetPoolE2E, model.FpBudgetPoolReference, model.FpBudgetPoolRegistration, model.FpBudgetPoolQuick}
 
 // BuildAdminOverview reads the system overview at now (ds §4.1): the
 // settings, the active method, the log, the end-to-end target, the audit
 // targets and their accounts, today's budget, the run queues, the baseline
 // counts and the LINEUP batches awaiting review, with a warning code for
-// each condition that keeps audits from running as configured. It only
-// reads.
+// each condition that keeps audits from running as configured, the
+// quick-check and registration queues and the setup summary. It only reads,
+// in a number of statements that does not depend on the number of targets,
+// and is cached for 10 seconds (BuildAdminOverviewAt with fresh recomputes).
 func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
+	return BuildAdminOverviewAt(ctx, now, false)
+}
+
+// BuildAdminOverviewAt is BuildAdminOverview; fresh bypasses the cache.
+func BuildAdminOverviewAt(ctx context.Context, now int64, fresh bool) (AdminOverview, error) {
+	if !fresh {
+		if o, ok := overviewCache.get(now); ok {
+			return o, nil
+		}
+	}
+	o, err := buildAdminOverview(ctx, now)
+	if err != nil {
+		return o, err
+	}
+	overviewCache.put(now, o)
+	return o, nil
+}
+
+func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	s := operation_setting.GetFingerprintSetting()
 	deps := CurrentDeps()
 	o := AdminOverview{Enabled: s.Enabled, PublicLogEnabled: s.PublicLogEnabled, BudgetToday: []OverviewBudget{},
@@ -231,9 +285,23 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		o.E2E.Policy = string(target.Policy)
 	}
 
-	targets, err := model.ListFpAuditTargets(true)
+	snapshot, err := loadConsoleSnapshot(model.DB, now, consoleSnapshotOptions{})
 	if err != nil {
 		return o, err
+	}
+	var targets []model.FpAuditTarget
+	for i := range snapshot.targets {
+		t := &snapshot.targets[i]
+		if t.Enabled {
+			targets = append(targets, *t)
+			continue
+		}
+		if t.PendingEnable {
+			o.Targets.PendingEnable++
+			if snapshot.readiness(t) == nil {
+				o.Targets.ReadyToEnable++
+			}
+		}
 	}
 	o.Targets.Enabled = len(targets)
 	unpriced, everyNDays := false, s.AuditIntervalDays >= 2
@@ -241,28 +309,21 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	for i := range targets {
 		everyNDays = everyNDays || targets[i].AuditIntervalDays >= 2
 		relayTargets = relayTargets || targets[i].Relay
-		if err := ctx.Err(); err != nil {
-			return o, err
-		}
-		account, err := model.GetActiveFpAuditAccount(auditGroup(&targets[i]))
-		if err != nil {
-			return o, err
-		}
-		if account == nil {
+		if snapshot.accounts[auditGroup(&targets[i])] == nil {
 			o.Targets.WithoutActiveAccount++
 		}
-		baseline, data, err := SelectAuditBaseline(targets[i].BaselineKey())
-		if err != nil {
-			return o, err
-		}
+		baseline, data := snapshot.baseline(targets[i].BaselineKey())
 		nameInvalid = nameInvalid || baseline != nil && nameInvalidForProtocol(&targets[i], data)
 		if baseline != nil && !unpriced {
-			price, _, err := baselineReference(baseline)
-			if err != nil {
-				return o, err
+			price := Price{Basis: PriceBasisReferenceList}
+			if ref := snapshot.refs[baseline.ReferenceId]; ref != nil {
+				price.InPerM, price.OutPerM = ref.PriceInputPerM, ref.PriceOutputPerM
 			}
 			unpriced = referenceUnpriced(s, price)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return o, err
 	}
 
 	// A public log names every audited model key; a target keyed by its
@@ -303,6 +364,8 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			b.CapTokens, b.CapUSD = caps.E2E.Tokens, caps.E2E.USD
 		case model.FpBudgetPoolReference:
 			b.CapTokens, b.CapUSD = caps.Reference.Tokens, caps.Reference.USD
+		case model.FpBudgetPoolQuick:
+			b.CapTokens, b.CapUSD = caps.Quick.Tokens, caps.Quick.USD
 		}
 		if i := slices.IndexFunc(days, func(d model.FpBudgetDay) bool { return d.Pool == pool }); i >= 0 {
 			d := days[i]
@@ -328,18 +391,26 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		DriftActive:   counts[model.FpRunKindDrift][pending] + counts[model.FpRunKindDrift][running],
 	}
 
-	baselines, _, err := model.ListFpBaselines("", 0, 0)
+	baselineCounts, err := model.CountFpBaselinesByStatus([]string{model.FpBaselineStatusActive, model.FpBaselineStatusStale})
 	if err != nil {
 		return o, err
 	}
-	for _, b := range baselines {
-		switch b.Status {
-		case model.FpBaselineStatusActive:
-			o.Baselines.Active++
-		case model.FpBaselineStatusStale:
-			o.Baselines.Stale++
-		}
+	o.Baselines.Active = int(baselineCounts[model.FpBaselineStatusActive])
+	o.Baselines.Stale = int(baselineCounts[model.FpBaselineStatusStale])
+
+	// The quick checks waiting or running, and the registration queue.
+	o.QuickCheck.Enabled, o.QuickCheck.CheckSet = s.QuickCheckEnabled, s.QuickCheckSet
+	quickCounts, err := model.CountFpQuickChecksByStatus([]string{model.FpQuickCheckStatusPending, model.FpQuickCheckStatusRunning})
+	if err != nil {
+		return o, err
 	}
+	o.QuickCheck.Pending, o.QuickCheck.Running = quickCounts[model.FpQuickCheckStatusPending], quickCounts[model.FpQuickCheckStatusRunning]
+	queueCounts, err := model.CountFpRegistrationQueue(now - registrationQueueDroppedDays*budgetDaySeconds)
+	if err != nil {
+		return o, err
+	}
+	o.RegistrationQueue.Queued = queueCounts[model.FpRegQueueQueued] + queueCounts[model.FpRegQueueStarting]
+	o.RegistrationQueue.DroppedRecently = queueCounts[model.FpRegQueueDropped]
 
 	if o.FillerItemsLeft, err = fillerItemsLeft(s.FillerCorpusVersion); err != nil {
 		return o, err
@@ -365,6 +436,11 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	if err != nil {
 		return o, err
 	}
+	setup, err := setupSummaryOf(s, deps, snapshot.accounts[auditDefaultGroup], o.Method, o.Log.Initialized)
+	if err != nil {
+		return o, err
+	}
+	o.Setup = OverviewSetup{NextStep: setup.NextStep, QuickReady: setup.QuickReady, AuditReady: setup.AuditReady}
 
 	// A missing base URL is no problem while a lab origin overrides it.
 	for _, w := range []struct {

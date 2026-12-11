@@ -69,6 +69,8 @@ func fingerprintDeps(labOrigin string) fingerprint.Deps {
 		ChannelCandidates:  fingerprintChannelCandidates,
 		NotifyRoot:         service.NotifyRootUsers,
 		Fillers:            fingerprint.CorpusFillers(),
+		UsableGroups:       fingerprintUsableGroups,
+		SitePrice:          fingerprintSitePrice,
 	}
 }
 

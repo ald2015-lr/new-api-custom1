@@ -78,6 +78,29 @@ type fpAuditTargetBeforeSharedBaselines struct {
 
 func (fpAuditTargetBeforeSharedBaselines) TableName() string { return "fp_audit_targets" }
 
+// fpAuditTargetBeforeEasy is fp_audit_targets as released before the
+// pending_enable and quick_check columns, with the same table and index
+// names.
+type fpAuditTargetBeforeEasy struct {
+	Id                int64  `gorm:"primaryKey;autoIncrement"`
+	ModelKey          string `gorm:"type:varchar(128);not null;uniqueIndex:idx_fp_audit_targets_model"`
+	PublicName        string `gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_fp_audit_targets_public"`
+	ModelKeyFold      string `gorm:"type:varchar(64);not null;default:'';uniqueIndex:idx_fp_audit_targets_model_fold"`
+	PublicNameFold    string `gorm:"type:varchar(64);not null;default:'';uniqueIndex:idx_fp_audit_targets_public_fold"`
+	Family            string `gorm:"type:varchar(64);not null;default:''"`
+	AuditGroup        string `gorm:"type:varchar(64);not null;default:''"`
+	AuditProtocol     string `gorm:"type:varchar(32);not null;default:''"`
+	AuditsPerDay      int    `gorm:"not null;default:0"`
+	AuditIntervalDays int    `gorm:"not null;default:0"`
+	BaselineModelKey  string `gorm:"type:varchar(128);not null;default:''"`
+	Relay             bool
+	Enabled           bool  `gorm:"not null"`
+	CreatedAt         int64 `gorm:"type:bigint;not null;default:0"`
+	UpdatedAt         int64 `gorm:"type:bigint;not null;default:0"`
+}
+
+func (fpAuditTargetBeforeEasy) TableName() string { return "fp_audit_targets" }
+
 func TestMigrationSchemaStability(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -217,6 +240,91 @@ func TestMigrationSchemaStability(t *testing.T) {
 				assert.True(t, saved.Relay)
 				assert.Equal(t, "m", saved.BaselineKey())
 				assert.Error(t, db.Create(&FpAuditTarget{ModelKey: "m-legacy", PublicName: "[Other]m-legacy", Enabled: true}).Error)
+			})
+
+			t.Run("fp_audit_target_easy_columns", func(t *testing.T) {
+				// Same disposable-database rule as fp_audit_target_columns.
+				if dialect != "sqlite" {
+					query := "SELECT DATABASE()"
+					if dialect == "postgres" {
+						query = "SELECT current_database()"
+					}
+					var name string
+					require.NoError(t, db.Raw(query).Scan(&name).Error)
+					if !strings.HasPrefix(name, "new_api_migration_test") {
+						t.Skipf("the DSN names database %q; this subtest drops fp_audit_targets and needs a database named new_api_migration_test*", name)
+					}
+				}
+				require.NoError(t, db.Migrator().DropTable(&FpAuditTarget{}))
+				t.Cleanup(func() { _ = db.Migrator().DropTable(&FpAuditTarget{}) })
+				require.NoError(t, db.AutoMigrate(&fpAuditTargetBeforeEasy{}))
+				released := fpAuditTargetBeforeEasy{ModelKey: "m-site", PublicName: "[按次]m-site",
+					ModelKeyFold: fpFoldedKeyHash("m-site"), PublicNameFold: fpFoldedKeyHash("[按次]m-site"),
+					BaselineModelKey: "m", Relay: true, Enabled: true}
+				require.NoError(t, db.Create(&released).Error)
+
+				require.NoError(t, db.AutoMigrate(&FpAuditTarget{}))
+				for _, column := range []string{"pending_enable", "quick_check"} {
+					assert.True(t, db.Migrator().HasColumn(&FpAuditTarget{}, column), column)
+				}
+				var upgraded FpAuditTarget
+				require.NoError(t, db.First(&upgraded, "id = ?", released.Id).Error)
+				assert.False(t, upgraded.PendingEnable, "a row older than the column reads false")
+				assert.False(t, upgraded.QuickCheck)
+				assert.True(t, upgraded.Relay)
+				assert.Equal(t, "m", upgraded.BaselineKey())
+				for _, index := range []string{"idx_fp_audit_targets_model", "idx_fp_audit_targets_public",
+					"idx_fp_audit_targets_model_fold", "idx_fp_audit_targets_public_fold"} {
+					assert.True(t, db.Migrator().HasIndex(&FpAuditTarget{}, index), index)
+				}
+
+				recorder.reset()
+				require.NoError(t, db.AutoMigrate(&FpAuditTarget{}))
+				assert.Empty(t, recorder.schemaMutations())
+
+				upgraded.PendingEnable, upgraded.QuickCheck = true, true
+				require.NoError(t, db.Save(&upgraded).Error)
+				var saved FpAuditTarget
+				require.NoError(t, db.First(&saved, "id = ?", released.Id).Error)
+				assert.True(t, saved.PendingEnable)
+				assert.True(t, saved.QuickCheck)
+				assert.Error(t, db.Create(&FpAuditTarget{ModelKey: "m-site", PublicName: "[Other]m-site", Enabled: true}).Error)
+			})
+
+			t.Run("fp_easy_tables", func(t *testing.T) {
+				tables := []any{&FpVendorKey{}, &FpQuickCheck{}, &FpRegistrationQueue{}}
+				require.NoError(t, db.Migrator().DropTable(tables...))
+				t.Cleanup(func() { _ = db.Migrator().DropTable(tables...) })
+				require.NoError(t, db.AutoMigrate(tables...))
+				recorder.reset()
+				require.NoError(t, db.AutoMigrate(tables...))
+				assert.Empty(t, recorder.schemaMutations())
+
+				for table, indexes := range map[any][]string{
+					&FpVendorKey{}:         {"idx_fp_vendor_keys_source"},
+					&FpQuickCheck{}:        {"idx_fp_quick_checks_target", "idx_fp_quick_checks_status", "idx_fp_quick_checks_created"},
+					&FpRegistrationQueue{}: {"idx_fp_registration_queue_reference", "idx_fp_registration_queue_status"},
+				} {
+					for _, index := range indexes {
+						assert.True(t, db.Migrator().HasIndex(table, index), index)
+					}
+				}
+				require.NoError(t, db.Create(&FpVendorKey{Source: "openrouter", KeyEnc: "sealed"}).Error)
+				assert.Error(t, db.Create(&FpVendorKey{Source: "openrouter", KeyEnc: "other"}).Error, "one key per source")
+				require.NoError(t, db.Create(&FpRegistrationQueue{ReferenceId: 7, Status: FpRegQueueQueued}).Error)
+				assert.Error(t, db.Create(&FpRegistrationQueue{ReferenceId: 7, Status: FpRegQueueQueued}).Error, "one row per reference")
+
+				rows := []FpQuickCheck{
+					{TargetId: 1, Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusSucceeded, CreatedAt: 100},
+					{TargetId: 1, Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusFailed, CreatedAt: 110},
+					{TargetId: 1, Path: FpQuickCheckPathChannel, ChannelId: 3, Status: FpQuickCheckStatusSucceeded, CreatedAt: 120},
+					{TargetId: 2, Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusPending, CreatedAt: 130},
+				}
+				require.NoError(t, db.Create(&rows).Error)
+				var latest []int64
+				require.NoError(t, db.Model(&FpQuickCheck{}).Where("created_at >= ? AND status IN ?", 0, fpQuickCheckFinishedStatuses).
+					Group("target_id").Group("path").Group("channel_id").Pluck("MAX(id)", &latest).Error)
+				assert.ElementsMatch(t, []int64{rows[1].Id, rows[2].Id}, latest, "the newest finished row per target, path and channel")
 			})
 
 			if dialect == "postgres" {

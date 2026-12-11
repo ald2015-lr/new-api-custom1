@@ -350,7 +350,7 @@ func SetApiRouter(router *gin.Engine) {
 		// Model fingerprint audit administration (reference sources, baseline
 		// registration and its results).
 		fingerprintAdminRoute := apiRouter.Group("/fingerprints/admin")
-		fingerprintAdminRoute.Use(middleware.RootAuth())
+		fingerprintAdminRoute.Use(middleware.RootAuth(), controller.FingerprintConsoleWrites)
 		{
 			fingerprintAdminRoute.GET("/references", controller.ListFingerprintReferences)
 			fingerprintAdminRoute.POST("/references", controller.CreateFingerprintReference)
@@ -430,6 +430,29 @@ func SetApiRouter(router *gin.Engine) {
 
 			// System overview.
 			fingerprintAdminRoute.GET("/status", controller.GetFingerprintAdminStatus)
+			// Simpler setup (controller/fingerprint_easy.go): vendor keys,
+			// the site's model names, bulk add, one-click setup and its
+			// registration queue, the setup status and the quick checks.
+			fingerprintAdminRoute.GET("/vendor-keys", controller.ListFingerprintVendorKeys)
+			fingerprintAdminRoute.PUT("/vendor-keys/:source", controller.SetFingerprintVendorKey)
+			fingerprintAdminRoute.DELETE("/vendor-keys/:source", controller.DeleteFingerprintVendorKey)
+			fingerprintAdminRoute.POST("/vendor-keys/:source/check", controller.CheckFingerprintVendorKey)
+			fingerprintAdminRoute.GET("/site-models", controller.ListFingerprintSiteModels)
+			fingerprintAdminRoute.POST("/audit-targets/bulk", controller.BulkAddFingerprintAuditTargets)
+			fingerprintAdminRoute.POST("/audit-targets/enable-ready", controller.EnableReadyFingerprintAuditTargets)
+			fingerprintAdminRoute.GET("/catalog/models", controller.SearchFingerprintCatalog)
+			fingerprintAdminRoute.POST("/quick-setup/propose", controller.ProposeFingerprintQuickSetup)
+			fingerprintAdminRoute.POST("/quick-setup/apply", controller.ApplyFingerprintQuickSetup)
+			fingerprintAdminRoute.POST("/quick-setup/register", controller.RegisterFingerprintQuickSetup)
+			fingerprintAdminRoute.GET("/registration-queue", controller.ListFingerprintRegistrationQueue)
+			fingerprintAdminRoute.DELETE("/registration-queue/:id", controller.DeleteFingerprintRegistrationQueueItem)
+			fingerprintAdminRoute.GET("/setup", controller.GetFingerprintSetup)
+			fingerprintAdminRoute.GET("/quick-checks", controller.ListFingerprintQuickChecks)
+			fingerprintAdminRoute.GET("/quick-checks/latest", controller.ListLatestFingerprintQuickChecks)
+			fingerprintAdminRoute.GET("/quick-checks/:id", controller.GetFingerprintQuickCheck)
+			fingerprintAdminRoute.POST("/quick-checks/estimate", controller.EstimateFingerprintQuickChecks)
+			fingerprintAdminRoute.POST("/quick-checks", controller.StartFingerprintQuickChecks)
+			fingerprintAdminRoute.POST("/quick-checks/:id/cancel", controller.CancelFingerprintQuickCheck)
 		}
 		// Read-only transparency log (dt §9.1): anonymous while the log is
 		// public, root only (RootAuth, ops:read) otherwise.

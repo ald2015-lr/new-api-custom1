@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -298,6 +299,23 @@ func GetRandomSatisfiedChannel(
 	}
 	// return null if no channel is not found
 	return nil, errors.New("channel not found")
+}
+
+// CacheGetGroupModelChannelIDs returns a copy of the enabled channel ids
+// that serve model to group in the memory channel cache, in the cache's
+// order; false when the memory cache is off or not loaded, so the caller
+// reads the abilities instead. (Fork addition: keep it when merging
+// upstream; the model audit console reads it.)
+func CacheGetGroupModelChannelIDs(group, model string) ([]int, bool) {
+	if !common.MemoryCacheEnabled {
+		return nil, false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2model2channels == nil {
+		return nil, false
+	}
+	return slices.Clone(group2model2channels[group][model]), true
 }
 
 func CacheGetChannel(id int) (*Channel, error) {

@@ -87,6 +87,47 @@ type Deps struct {
 	// §7.1): CorpusFillers in production. nil sends none, as filler_source
 	// none does.
 	Fillers FillerSource
+	// UsableGroups lists the groups a user group can call, "auto" expanded
+	// to its auto groups, the reference group left out (the expansion of
+	// ChannelCandidates). nil means only the group itself.
+	UsableGroups func(group string) []string
+	// SitePrice is what the site charges for one request of a model name
+	// in a group (the public price list and group ratio; an estimate for
+	// quick checks, never billing). nil means the price is unknown.
+	SitePrice func(name, group string) (SitePrice, error)
+}
+
+// Price bases of a SitePrice.
+const (
+	SitePricePerCall = "per_call"
+	SitePriceTokens  = "tokens"
+	SitePriceUnknown = "unknown"
+)
+
+// SitePrice is the site's own price of a model name for a group: per call,
+// or per million input and output tokens, or unknown (a billing expression,
+// a plugin variant, or a name without a price).
+type SitePrice struct {
+	Basis      string  `json:"price_basis"`
+	PerCallUSD float64 `json:"per_call_usd"`
+	InputPerM  float64 `json:"input_per_m"`
+	OutputPerM float64 `json:"output_per_m"`
+}
+
+// usableGroups is Deps.UsableGroups, or the group alone without one.
+func (d Deps) usableGroups(group string) []string {
+	if d.UsableGroups == nil {
+		return []string{group}
+	}
+	return d.UsableGroups(group)
+}
+
+// sitePrice is Deps.SitePrice, or unknown without one.
+func (d Deps) sitePrice(name, group string) (SitePrice, error) {
+	if d.SitePrice == nil {
+		return SitePrice{Basis: SitePriceUnknown}, nil
+	}
+	return d.SitePrice(name, group)
 }
 
 // ChannelCandidate is a channel a channel diagnosis may probe, with the
@@ -178,7 +219,9 @@ func NewReferenceExecutor(ref *model.FpReference, client *http.Client) (ProbeExe
 //
 // Vendor, SourceType and ProviderOnly always come from the row. A
 // reference with ChannelId 0 carries its own source: BaseURL from the row
-// and the key sealed in APIKeyEnc. A reference with ChannelId > 0 takes the
+// and the key sealed in APIKeyEnc, or, without one, the vendor key of its
+// source (VendorKey); with neither it is refused with
+// ErrVendorKeyMissingKey. A reference with ChannelId > 0 takes the
 // key and base URL from that channel instead: the first enabled key of the
 // channel, read without touching the channel's key rotation (no database
 // write), and the channel's base URL, which must still be the official or
@@ -232,10 +275,15 @@ func ReferenceDirectConfig(ref *model.FpReference) (DirectConfig, error) {
 			}
 		}
 		cfg.BaseURL = base
-	} else {
-		if strings.TrimSpace(ref.APIKeyEnc) == "" {
-			return DirectConfig{}, common.NewMessage("Reference {{id}} has no API key", map[string]any{"id": ref.Id})
+	} else if strings.TrimSpace(ref.APIKeyEnc) == "" {
+		// No key of its own: the vendor key of its source (root's one key
+		// per source), opened for this build only.
+		key, err := VendorKeyFor(ref.SourceType, ref.Vendor)
+		if err != nil {
+			return DirectConfig{}, err
 		}
+		cfg.APIKey = key
+	} else {
 		key, err := Open(ref.APIKeyEnc)
 		if err != nil {
 			return DirectConfig{}, err

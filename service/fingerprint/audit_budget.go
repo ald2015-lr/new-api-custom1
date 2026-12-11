@@ -114,7 +114,14 @@ func scaleAmount(a Amount, f float64) Amount {
 type BudgetCaps struct {
 	Unit           string
 	E2E, Reference Amount
+	// Quick is the cap of the quick-check pool in both units whatever Unit
+	// says: quick_check_daily_usd_budget and quick_check_daily_token_budget
+	// (0 taking 300,000), so a check whose price is unknown stays bounded.
+	Quick Amount
 }
+
+// budgetQuickTokensCap is the quick pool's token cap when the setting is 0.
+const budgetQuickTokensCap int64 = 300_000
 
 // CurrentBudgetCaps are the caps in force (decision 4). Under budget_unit
 // usd: the USD caps daily_e2e_usd_budget and daily_reference_usd_budget,
@@ -133,6 +140,7 @@ func CurrentBudgetCaps(s *operation_setting.FingerprintSetting) BudgetCaps {
 		caps.E2E = Amount{Tokens: cmp.Or(caps.E2E.Tokens, budgetTokensUnitE2ECap)}
 		caps.Reference = Amount{Tokens: cmp.Or(caps.Reference.Tokens, budgetTokensUnitReferenceCap)}
 	}
+	caps.Quick = Amount{Tokens: cmp.Or(int64(max(s.QuickCheckDailyTokenBudget, 0)), budgetQuickTokensCap), USD: s.QuickCheckDailyUSDBudget}
 	return caps
 }
 

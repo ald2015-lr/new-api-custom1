@@ -612,7 +612,7 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 			t.Errorf("%s has rule kind %s", key, rule.Kind())
 		}
 	}
-	assert.Equal(t, 67, routes, "15 phase-1 and 52 phase-2 admin routes")
+	assert.Equal(t, 87, routes, "15 phase-1, 52 phase-2 and 20 setup and quick-check admin routes")
 	assert.ElementsMatch(t, []string{
 		"POST /api/fingerprints/admin/log/init",
 		"POST /api/fingerprints/admin/log/keys",
@@ -718,7 +718,7 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		keys = append(keys, key)
 	}
 	assert.ElementsMatch(t, []string{"name", "relay", "state", "reason", "reference_source", "audits_in_window", "passes_in_window",
-		"indistinguishable_from", "last_checked_day", "live_alerts_7d", "channel_checks_7d"}, keys,
+		"indistinguishable_from", "last_checked_day", "live_alerts_7d", "channel_checks_7d", "quick_check"}, keys,
 		"no model_key, notes, channel, cost, batch, baseline_id or audit_group")
 	assert.Equal(t, []any{"model-a-lite"}, a.Data.Items[0]["indistinguishable_from"])
 	code, a, _ = get("/api/fingerprints/models", rootToken)

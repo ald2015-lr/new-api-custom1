@@ -1071,5 +1071,17 @@
   "fingerprint run %d: cannot record its end: %v": "指纹运行 %d：无法记录运行结束：%v",
   "fingerprint run %d: cannot mark baseline %d failed: %v": "指纹运行 %d：无法将基准 %d 标记为失败：%v",
   "fingerprint baseline %d: unreadable data: %v": "指纹基准 %d：数据无法读取：%v",
-  "fingerprint baseline %d: unreadable calibration: %v": "指纹基准 %d：校准报告无法读取：%v"
+  "fingerprint baseline %d: unreadable calibration: %v": "指纹基准 %d：校准报告无法读取：%v",
+  "fingerprint catalog: the OpenRouter model list could not be loaded: %v": "指纹模型目录：OpenRouter 模型列表加载失败：%v",
+  "fingerprint console: %v": "指纹控制台：%v",
+  "fingerprint quick check %d failed: %v": "指纹快速检测 %d 失败：%v",
+  "fingerprint quick check %d panicked: %T\n%s": "指纹快速检测 %d 发生 panic：%T\n%s",
+  "fingerprint quick check %d: a request panicked: %T\n%s": "指纹快速检测 %d：发出的请求发生 panic：%T\n%s",
+  "fingerprint quick check %d: cannot record its end: %v": "指纹快速检测 %d：无法记录结束状态：%v",
+  "fingerprint quick check %d: cannot settle: %v": "指纹快速检测 %d：无法结算：%v",
+  "fingerprint quick checks: claim failed: %v": "指纹快速检测：领取待运行的检测失败：%v",
+  "fingerprint quick checks: the daily plan failed: %v": "指纹快速检测：生成每日计划失败：%v",
+  "fingerprint quick checks: the task could not be queued: %v": "指纹快速检测：任务排队失败：%v",
+  "fingerprint registration queue: %v": "指纹基准登记队列：%v",
+  "fingerprint registration queue: the quick-check task could not be queued: %v": "指纹基准登记队列：快速检测任务排队失败：%v"
 }

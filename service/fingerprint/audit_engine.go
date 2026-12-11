@@ -120,59 +120,18 @@ func resetAuditedModelsCache() {
 }
 
 func auditedModels(now int64) ([]AuditedModel, error) {
-	targets, err := model.ListFpAuditTargets(true)
+	snapshot, err := loadConsoleSnapshot(model.DB, now, consoleSnapshotOptions{audit: true})
 	if err != nil {
 		return nil, err
 	}
-	def, defErr := activeAuditMethod(model.DB)
-	models := make([]AuditedModel, 0, len(targets))
-	for _, target := range targets {
-		m := AuditedModel{TargetID: target.Id, PublicName: target.PublicName, ModelKey: target.ModelKey,
-			BaselineKey: target.BaselineKey(), AuditGroup: auditGroup(&target)}
-		baseline, data, err := selectAuditBaseline(model.DB, m.BaselineKey)
-		if err != nil {
-			return nil, err
-		}
-		if baseline == nil {
-			m.Skip = AuditGateNoBaseline
-			models = append(models, m)
-			continue
-		}
-		m.ReferenceID, m.SourceType, m.BaselineID = baseline.ReferenceId, baseline.SourceType, baseline.Id
-		switch {
-		case defErr != nil:
-			m.Skip = AuditGateMethodIncompatible
-		case auditCompatible(model.DB, def, data) != nil:
-			m.Skip = AuditGateMethodIncompatible
-		}
-		m.BaselineStale = baseline.Status == model.FpBaselineStatusStale || defErr == nil && !baselineFresh(baseline, now, def.Thresholds)
-		if m.Skip == "" && nameInvalidForProtocol(&target, data) {
-			m.Skip = AuditGateNameInvalidForProtocol
-		}
-		if m.Skip == "" {
-			for _, layer := range []string{LayerKBF, LayerFC} {
-				candidates, err := auditBatchCandidates(model.DB, m.BaselineKey, layer, data)
-				if err != nil {
-					return nil, err
-				}
-				if eligibleBatches(candidates, def.Suite.Bank, nil, now) < auditBatchMinPerLayer {
-					m.Skip = AuditGateBankLow
-					break
-				}
-			}
-		}
-		if m.Skip == "" {
-			account, err := model.GetActiveFpAuditAccount(m.AuditGroup)
-			if err != nil {
-				return nil, err
-			}
-			if account == nil {
-				m.Skip = AuditGateAccountMissing
-			}
-		}
-		models = append(models, m)
-	}
-	return models, nil
+	return snapshot.auditedModels(), nil
+}
+
+// AuditedModelsFresh recomputes AuditedModels at now and refreshes the
+// cache (the console's ?fresh=1).
+func AuditedModelsFresh(now int64) ([]AuditedModel, error) {
+	resetAuditedModelsCache()
+	return AuditedModels(now)
 }
 
 // auditGroup is the user group the target is audited in.
@@ -289,6 +248,13 @@ func selectAuditBaseline(db *gorm.DB, modelKey string) (*model.FpBaseline, Basel
 	return picked, data, nil
 }
 
+// BaselineFreshNow reports whether audits may rely on b now under the
+// active method (baselineFresh); false without an active audit method.
+func BaselineFreshNow(b *model.FpBaseline) bool {
+	def, err := activeAuditMethod(model.DB)
+	return err == nil && baselineFresh(b, CurrentDeps().Now().Unix(), def.Thresholds)
+}
+
 // baselineFresh reports whether an audit may rely on the baseline at now:
 // it is active and its last passed drift check, or its capture when it was
 // never checked, is at most BaselineMaxAgeDays old (dr §5.3).
@@ -308,6 +274,14 @@ func AuditCompatible(def MethodDefinition, b BaselineData) error {
 }
 
 func auditCompatible(db *gorm.DB, def MethodDefinition, b BaselineData) error {
+	return auditCompatibleWith(def, b, func() ([]model.FpMethodVersion, error) {
+		return model.ListFpMethodVersionsTx(db, false)
+	})
+}
+
+// auditCompatibleWith is auditCompatible with the method versions read by
+// versions, called only when b was measured under another version.
+func auditCompatibleWith(def MethodDefinition, b BaselineData, versions func() ([]model.FpMethodVersion, error)) error {
 	refuse := func(format string, args ...any) error {
 		return fmt.Errorf("%w: "+format, append([]any{ErrAuditIncompatible}, args...)...)
 	}
@@ -325,15 +299,15 @@ func auditCompatible(db *gorm.DB, def MethodDefinition, b BaselineData) error {
 	}
 	baselineDef := def
 	if b.MethodVersion != def.Version {
-		versions, err := model.ListFpMethodVersionsTx(db, false)
+		list, err := versions()
 		if err != nil {
 			return err
 		}
-		i := slices.IndexFunc(versions, func(v model.FpMethodVersion) bool { return v.Version == b.MethodVersion })
+		i := slices.IndexFunc(list, func(v model.FpMethodVersion) bool { return v.Version == b.MethodVersion })
 		if i < 0 {
 			return refuse("the baseline's method version %s does not exist", b.MethodVersion)
 		}
-		if baselineDef, err = LoadMethodDefinition(&versions[i]); err != nil {
+		if baselineDef, err = LoadMethodDefinition(&list[i]); err != nil {
 			return err
 		}
 	}
@@ -844,30 +818,29 @@ type TargetBudget struct {
 
 // TargetBudgets are the TargetBudget of every enabled audit target under
 // the active method, in target order; none without an active method that
-// has an audit suite.
+// has an audit suite. One console snapshot and one token sum per uncached
+// baseline set, cached 10 seconds unless fresh.
 func TargetBudgets() ([]TargetBudget, error) {
-	budgets := []TargetBudget{}
-	def, err := activeAuditMethod(model.DB)
-	if errors.Is(err, ErrAuditIncompatible) {
-		return budgets, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	s := operation_setting.GetFingerprintSetting()
-	targets, err := model.ListFpAuditTargets(true)
-	if err != nil {
-		return nil, err
-	}
-	for _, target := range targets {
-		b := TargetBudget{TargetID: target.Id, Model: target.ModelKey, AuditsPerDay: auditRate(def, s, &target)}
-		if b.PerAudit, b.RefPerAudit, err = auditExpectedCost(def, target.BaselineKey()); err != nil {
-			return nil, err
+	return TargetBudgetsAt(CurrentDeps().Now().Unix(), false)
+}
+
+// TargetBudgetsAt is TargetBudgets at now; fresh recomputes.
+func TargetBudgetsAt(now int64, fresh bool) ([]TargetBudget, error) {
+	if !fresh {
+		if budgets, ok := targetBudgetsCache.get(now); ok {
+			return slices.Clone(budgets), nil
 		}
-		b.PerDay, b.RefPerDay = scaleAmount(b.PerAudit, b.AuditsPerDay), scaleAmount(b.RefPerAudit, b.AuditsPerDay)
-		budgets = append(budgets, b)
 	}
-	return budgets, nil
+	snapshot, err := loadConsoleSnapshot(model.DB, now, consoleSnapshotOptions{})
+	if err != nil {
+		return nil, err
+	}
+	budgets, err := snapshot.targetBudgets(operation_setting.GetFingerprintSetting())
+	if err != nil {
+		return nil, err
+	}
+	targetBudgetsCache.put(now, budgets)
+	return slices.Clone(budgets), nil
 }
 
 // baselineReference is the list price of the baseline's reference and
@@ -892,6 +865,14 @@ func baselineReference(b *model.FpBaseline) (Price, bool, error) {
 // probes' count-weighted mean output limit. They carry layers only (a
 // filler slot its limit in Round).
 func nominalAuditSlots(def MethodDefinition, data BaselineData) []model.FpRunRequest {
+	s := operation_setting.GetFingerprintSetting()
+	usable, _, err := fillersUsable(def, s)
+	return nominalAuditSlotsWith(def, data, s, err == nil && usable)
+}
+
+// nominalAuditSlotsWith is nominalAuditSlots with fillersUsable already
+// read (once for every target of a console read).
+func nominalAuditSlotsWith(def MethodDefinition, data BaselineData, s *operation_setting.FingerprintSetting, fillers bool) []model.FpRunRequest {
 	suite := def.Suite
 	var slots []model.FpRunRequest
 	add := func(layer string, n int, conditional bool) {
@@ -908,8 +889,7 @@ func nominalAuditSlots(def MethodDefinition, data BaselineData) []model.FpRunReq
 		add(LayerLineup, suite.Audit.Lineup.SpareTurns, true)
 	}
 	add(LayerL0, counts.L0, false)
-	s := operation_setting.GetFingerprintSetting()
-	if usable, _, err := fillersUsable(def, s); err == nil && usable {
+	if fillers {
 		limit := fillerMeanLimit(counts, data.Profile.Limits, suite.Audit.FillerRule.MaxOutputTokens)
 		for range FillerCount(s.FillerRatio, counts.total()) {
 			slots = append(slots, model.FpRunRequest{Layer: LayerFiller, SlotRole: model.FpSlotRoleFiller, Round: limit})
