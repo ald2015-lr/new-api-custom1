@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { QuickSetupDialog } from '../components/quick-setup-dialog'
@@ -386,6 +387,35 @@ describe('one-click setup', () => {
         'The first registration started; 1 more are queued and start one after another. When they finish, come back to the overview and click "Enable all".'
       )
     ).toBeVisible()
+  })
+
+  it('announces a single started registration without a queue count', async () => {
+    const success = vi.spyOn(toast, 'success')
+    serve(proposed([proposal()]), {
+      [`${ADMIN}/quick-setup/apply`]: () =>
+        ok(applied(plan({ fc_batches_max: 3 }))),
+      [`${ADMIN}/quick-setup/register`]: () =>
+        ok({ started: { reference_id: 5, run_id: 900 }, queued: [] }),
+    })
+    renderDialog()
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Prepare and estimate the cost',
+      })
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Start registration' })
+    )
+    await userEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Continue',
+      })
+    )
+
+    await waitFor(() =>
+      expect(success).toHaveBeenCalledWith('Registration started')
+    )
   })
 
   it('shows the new plans when the estimate changed and asks again', async () => {

@@ -155,8 +155,8 @@ type setupFacts struct {
 
 // summarizeSetup is the readiness of quick checks and of full audits, and
 // the first step not done: data key, site address, audit account, its
-// funds, a vendor key or reference, the method, the log key files, the log
-// itself and the master switch.
+// funds, a vendor key or reference, the method, the log key files, the
+// master switch and the log itself (InitLog needs audits on).
 func summarizeSetup(f setupFacts) setupSummary {
 	summary := setupSummary{NextStep: SetupStepDone}
 	summary.QuickReady = f.dataKeyOK && f.e2eReady && f.account && f.funded
@@ -172,8 +172,9 @@ func summarizeSetup(f setupFacts) setupSummary {
 		{SetupStepVendorKeys, f.haveSource},
 		{SetupStepMethod, f.methodReady},
 		{SetupStepLogKeys, f.logInitialized || f.logKeysOK},
-		{SetupStepLogInit, f.logInitialized},
+		// InitLog refuses while audits are off: the switch comes first.
 		{SetupStepEnable, f.enabled},
+		{SetupStepLogInit, f.logInitialized},
 	} {
 		if !step.done {
 			summary.NextStep = step.step

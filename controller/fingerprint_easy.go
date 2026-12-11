@@ -766,11 +766,22 @@ func DeleteFingerprintRegistrationQueueItem(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if !cancelled {
-		common.ApiErrorT(c, "Queue item {{id}} has already started", map[string]any{"id": id})
+	if cancelled {
+		common.ApiSuccessT(c, "Removed from the queue", gin.H{"id": id})
 		return
 	}
-	common.ApiSuccessT(c, "Removed from the queue", gin.H{"id": id})
+	row, err := model.GetFpRegistrationQueue(id)
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		common.ApiErrorT(c, "Queue item {{id}} was not found", map[string]any{"id": id})
+	case err != nil:
+		common.ApiError(c, err)
+	case row.Status == model.FpRegQueueCancelled || row.Status == model.FpRegQueueDropped:
+		// Already out of the queue: a repeated remove answers as the first.
+		common.ApiSuccessT(c, "Removed from the queue", gin.H{"id": id})
+	default:
+		common.ApiErrorT(c, "Queue item {{id}} has already started", map[string]any{"id": id})
+	}
 }
 
 // startNextQueuedRegistration starts the oldest queued registration when no

@@ -260,9 +260,25 @@ describe('setup tab', () => {
     expect(api.post).not.toHaveBeenCalled()
   })
 
+  it('keeps the log blocked until audits are on, with the switch listed first', async () => {
+    serve(setupStatus({ next_step: 'enable' }))
+    renderWithClient(<SetupSection />)
+
+    const init = await screen.findByRole('button', {
+      name: 'Initialize the transparency log',
+    })
+    expect(init).toBeDisabled()
+    const steps = [...document.querySelectorAll('[data-step]')].map((item) =>
+      item.getAttribute('data-step')
+    )
+    expect(steps.indexOf('enable')).toBeLessThan(steps.indexOf('log_init'))
+  })
+
   it('initializes the log only after the checklist and the typed origin', async () => {
     const api = serve(
       setupStatus({
+        enabled: true,
+        next_step: 'log_init',
         log_keys: { origin: 'api.example.com/fingerprint-log' },
       })
     )

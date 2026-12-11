@@ -1595,7 +1595,14 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
 				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey})
 				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
+				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey}, "a repeated remove")
+				require.NoError(t, db.Model(&model.FpRegistrationQueue{}).Where("id = ?", staleID).
+					Update("status", model.FpRegQueueStarted).Error)
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
 				assert.Equal(t, [3]any{false, "Queue item {{id}} has already started", map[string]any{"id": float64(staleID)}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID+1000)
+				assert.Equal(t, [3]any{false, "Queue item {{id}} was not found", map[string]any{"id": float64(staleID + 1000)}},
 					[3]any{r.Success, r.MessageKey, r.MessageParams})
 			})
 		})

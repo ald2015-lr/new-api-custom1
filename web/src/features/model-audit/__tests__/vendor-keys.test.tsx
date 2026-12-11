@@ -26,6 +26,7 @@ import {
   ADMIN,
   mockApi,
   ok,
+  refused,
   renderWithClient,
   vendorKeysAnswer,
 } from './fixtures'
@@ -93,6 +94,37 @@ describe('vendor keys', () => {
       )
     ).toBeVisible()
     expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('shows the stored outcome after a check the server refuses', async () => {
+    let answer = vendorKeysAnswer(['openrouter'])
+    const api = mockApi({
+      get: { [`${ADMIN}/vendor-keys`]: () => answer },
+      post: {
+        [`${ADMIN}/vendor-keys/openrouter/check`]: () => {
+          answer = vendorKeysAnswer(['openrouter'], {
+            item: {
+              last_check_at: 1765400100,
+              last_check_status: 'unreachable',
+            },
+          })
+          return refused('{{source}} could not be reached', {
+            source: 'openrouter',
+          })
+        },
+      },
+    })
+    renderWithClient(<VendorKeysSection />)
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Check: OpenRouter' })
+    )
+
+    const row = (await screen.findByText('OpenRouter')).closest('tr')
+    expect(
+      await within(row as HTMLElement).findByText('Unreachable')
+    ).toBeVisible()
+    expect(api.get).toHaveBeenCalledTimes(2)
   })
 
   it('asks before deleting and names the references that lose their key', async () => {

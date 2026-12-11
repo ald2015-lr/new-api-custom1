@@ -92,6 +92,7 @@ function serve(
   options: {
     list?: SiteModelList
     bulk?: () => unknown
+    estimate?: QuickCheckEstimate
   } = {}
 ) {
   return mockApi({
@@ -100,7 +101,8 @@ function serve(
       '/api/option/': () => ok([]),
     },
     post: {
-      [`${ADMIN}/quick-checks/estimate`]: () => ok(ESTIMATE),
+      [`${ADMIN}/quick-checks/estimate`]: () =>
+        ok(options.estimate ?? ESTIMATE),
       [`${ADMIN}/audit-targets/bulk`]:
         options.bulk ??
         (() =>
@@ -247,6 +249,18 @@ describe('adding site names', () => {
     expect(screen.queryByText(/more per day/)).not.toBeInTheDocument()
   })
 
+  it('says that names without a price are left out of the daily cost', async () => {
+    serve({ estimate: { ...ESTIMATE, total_usd: 0, unknown_price_names: 2 } })
+    renderDialog()
+    await selectAll()
+
+    expect(
+      await screen.findByText(
+        /2 names have no price estimate, so they are not checked automatically/
+      )
+    ).toBeVisible()
+  })
+
   it('warns about restricted names only while the public log is on', async () => {
     serve({
       list: siteModels(
@@ -277,6 +291,29 @@ describe('adding site names', () => {
       screen.queryByText(
         'These names are open to some groups only; once audited they appear in the public log for good'
       )
+    ).not.toBeInTheDocument()
+  })
+
+  it('lists fifty added names and counts the rest after a large add', async () => {
+    const created = Array.from({ length: 60 }, (_, i) => ({
+      id: 100 + i,
+      public_name: `[线路${i}]gemini-3.8-flash`,
+      enabled: false,
+      pending_enable: true,
+      baseline_model_key: 'gemini-3.8-flash',
+    }))
+    serve({
+      bulk: () =>
+        ok({ created, skipped: [], enabled_count: 0, pending_count: 60 }),
+    })
+    renderDialog()
+    await selectAll()
+    await userEvent.click(screen.getByRole('button', { name: 'Add 2' }))
+
+    expect(await screen.findByText('and 10 more')).toBeVisible()
+    expect(screen.getByText('[线路49]gemini-3.8-flash')).toBeVisible()
+    expect(
+      screen.queryByText('[线路50]gemini-3.8-flash')
     ).not.toBeInTheDocument()
   })
 
@@ -407,9 +444,8 @@ describe('adding site names', () => {
           .map(([, body]) => (body as { names: string[] }).names.length)
       ).toEqual([500, 1])
     )
-    expect(
-      await screen.findByText('gemini-3.8-flash-500', { selector: 'span' })
-    ).toBeVisible()
+    // Both requests' names are in the one outcome: 50 listed, 451 counted.
+    expect(await screen.findByText('and 451 more')).toBeVisible()
   })
 
   it('says that flagged names wait until daily quick checks are turned on', async () => {

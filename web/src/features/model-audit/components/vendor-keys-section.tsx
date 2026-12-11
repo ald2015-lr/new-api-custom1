@@ -184,6 +184,8 @@ export function VendorKeysSection() {
     invalidates: VENDOR_KEY_CHANGE_KEYS,
     successMessage: 'The key works',
     errorMessage: 'The check failed',
+    // A refused or unreachable check is stored too: show it in Last check.
+    refreshOnError: true,
   })
   const remove = useAuditMutation({
     mutationFn: (source: VendorKeySource) => deleteVendorKey(source),

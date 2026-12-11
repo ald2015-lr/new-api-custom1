@@ -318,16 +318,17 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
         return
       }
       markAuditWrite()
-      toast.success(
-        started
-          ? t('Registration started; {{count}} more queued', {
-              count: queued.length,
-            })
-          : t(
-              '{{count}} models are queued for registration and start one after another',
-              { count: queued.length }
-            )
+      let message = t(
+        '{{count}} models are queued for registration and start one after another',
+        { count: queued.length }
       )
+      if (started && queued.length === 0) message = t('Registration started')
+      else if (started) {
+        message = t('Registration started; {{count}} more queued', {
+          count: queued.length,
+        })
+      }
+      toast.success(message)
       setDone({ started, queued })
       refresh([...REGISTRATION_CHANGE_KEYS, ...TARGET_CHANGE_KEYS])
     } catch (error) {

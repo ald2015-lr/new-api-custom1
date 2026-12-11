@@ -81,6 +81,9 @@ function OptionCheckbox(props: {
   )
 }
 
+/** Outcome rows listed one by one; a bulk add of thousands lists the rest as a count. */
+const RESULT_LIST_MAX = 50
+
 /** What a daily quick check of the selected names would add per day. */
 function DailyCostLine(props: {
   names: string[]
@@ -112,6 +115,16 @@ function DailyCostLine(props: {
           cap: formatUsd(estimate.budget.cap_usd, locale),
         }
       )}
+      {/* The total leaves out names without a price; daily checks skip them. */}
+      {estimate.unknown_price_names > 0 && (
+        <>
+          {' '}
+          {t(
+            '{{count}} names have no price estimate, so they are not checked automatically',
+            { count: formatNumber(estimate.unknown_price_names, locale) }
+          )}
+        </>
+      )}
     </p>
   )
 }
@@ -132,7 +145,7 @@ function BulkResultView(props: {
     <div className='space-y-3 text-sm'>
       {created.length > 0 && (
         <ul className='space-y-1'>
-          {created.map((item) => (
+          {created.slice(0, RESULT_LIST_MAX).map((item) => (
             <li key={item.id} className='flex flex-wrap items-center gap-2'>
               <span className='font-mono'>{item.public_name}</span>
               <span className='text-muted-foreground'>
@@ -145,16 +158,30 @@ function BulkResultView(props: {
               )}
             </li>
           ))}
+          {created.length > RESULT_LIST_MAX && (
+            <li className='text-muted-foreground'>
+              {t('and {{count}} more', {
+                count: formatNumber(created.length - RESULT_LIST_MAX, locale),
+              })}
+            </li>
+          )}
         </ul>
       )}
       {skipped.length > 0 && (
         <ul className='text-muted-foreground space-y-1'>
-          {skipped.map((item) => (
+          {skipped.slice(0, RESULT_LIST_MAX).map((item) => (
             <li key={item.name}>
               <span className='font-mono'>{item.name}</span>:{' '}
               {codeLabel(t, SKIP_REASONS, item.reason)}
             </li>
           ))}
+          {skipped.length > RESULT_LIST_MAX && (
+            <li>
+              {t('and {{count}} more', {
+                count: formatNumber(skipped.length - RESULT_LIST_MAX, locale),
+              })}
+            </li>
+          )}
         </ul>
       )}
       {auditsStart > 0 && (

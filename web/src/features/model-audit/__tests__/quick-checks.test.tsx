@@ -161,6 +161,14 @@ describe('quick-check cost', () => {
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
   })
 
+  it('opens wider than a plain confirmation so the price column fits', async () => {
+    serve(() => ok(estimate()))
+    renderCost()
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveClass('data-[size=default]:sm:max-w-3xl')
+  })
+
   it("blocks the confirmation when today's budget is short and offers to raise the cap", async () => {
     const api = serve(() =>
       ok(estimate({ fits_today: false, raise_cap_to_usd: 2 }))
@@ -477,6 +485,61 @@ function renderSection() {
 }
 
 describe('quick-check tab', () => {
+  it('says how many daily names have no price and are not checked', async () => {
+    mockApi({
+      get: {
+        [`${ADMIN}/audit-targets`]: () =>
+          ok([
+            auditTarget({ id: 5, quick_check: true }),
+            auditTarget({
+              id: 9,
+              public_name: '[线路]x-model',
+              quick_check: true,
+            }),
+          ]),
+        [`${ADMIN}/quick-checks/latest`]: () => ok([]),
+        '/api/option/': () => ok([]),
+        [`${ADMIN}/budget`]: () =>
+          ok({
+            today: 0,
+            from: 0,
+            days: [],
+            unit: 'usd',
+            caps: {
+              e2e_tokens: 0,
+              reference_tokens: 0,
+              e2e_usd: 5,
+              reference_usd: 2,
+            },
+            targets: [],
+          }),
+      },
+      post: {
+        [`${ADMIN}/quick-checks/estimate`]: () =>
+          ok(
+            estimate({
+              items: [
+                item(),
+                item({
+                  target_id: 9,
+                  estimate_known: false,
+                  skip: 'price_unknown',
+                }),
+              ],
+              total_usd: 0.6,
+            })
+          ),
+      },
+    })
+    renderSection()
+
+    expect(
+      await screen.findByText(
+        /1 names have no price estimate, so they are not checked automatically/
+      )
+    ).toBeVisible()
+  })
+
   it('summarizes each name through the site and per channel, and estimates a per-channel check before it runs', async () => {
     const brief = {
       path: 'channel' as const,

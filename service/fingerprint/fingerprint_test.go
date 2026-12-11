@@ -24756,6 +24756,31 @@ func TestDiscriminatorRules(t *testing.T) {
 // key, the official source with an Anthropic key, bracketed names that the
 // Gemini path cannot carry, reuse of an existing reference, and a dead
 // catalog host that costs one deadline, not minutes.
+// The setup's next step follows what the server accepts: InitLog refuses
+// while audits are off, so the master switch comes before the log.
+func TestSetupNextStepOrder(t *testing.T) {
+	ready := setupFacts{dataKeyOK: true, e2eReady: true, account: true, funded: true, haveSource: true, methodReady: true, logKeysOK: true}
+	cases := []struct {
+		name          string
+		enabled, init bool
+		want          string
+	}{
+		{"keys ready, audits off", false, false, SetupStepEnable},
+		{"audits on, log not initialized", true, false, SetupStepLogInit},
+		{"audits on, log initialized", true, true, SetupStepDone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := ready
+			f.enabled, f.logInitialized = c.enabled, c.init
+			assert.Equal(t, c.want, summarizeSetup(f).NextStep)
+		})
+	}
+	f := ready
+	f.logKeysOK = false
+	assert.Equal(t, SetupStepLogKeys, summarizeSetup(f).NextStep, "the key files come before the switch")
+}
+
 func TestProposeSetup(t *testing.T) {
 	useTestDatabase(t)
 	n := useEasyCatalogNet(t)

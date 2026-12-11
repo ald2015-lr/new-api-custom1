@@ -22,7 +22,6 @@ import { useTranslation } from 'react-i18next'
 import { CopyButton } from '@/components/copy-button'
 import {
   DataTableRowActionMenu,
-  StaticDataTable,
   type StaticDataTableColumn,
 } from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
@@ -47,6 +46,7 @@ import {
 import { quickCheckChip } from '../lib/quick-check'
 import { type StatusRow, isLegacyTarget } from '../lib/status-rows'
 import type { AuditTarget } from '../types'
+import { PagedNameTable } from './paged-name-table'
 
 export type TargetRowAction =
   | 'audit'
@@ -324,11 +324,16 @@ export function SiteNamesTable(props: SiteNamesTableProps) {
   )
 
   return (
-    <StaticDataTable
+    <PagedNameTable
       columns={columns}
-      data={props.rows}
+      rows={props.rows}
       getRowKey={(row) => row.target.id}
-      className='overflow-x-auto'
+      searchText={siteNameSearchText}
     />
   )
+}
+
+/** A site name row matches by its name or the model whose baseline it uses. */
+function siteNameSearchText(row: StatusRow) {
+  return `${row.target.public_name} ${row.baselineKey}`
 }

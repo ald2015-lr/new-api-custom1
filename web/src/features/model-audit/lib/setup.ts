@@ -87,7 +87,11 @@ function cryptoRandom(n: number) {
 
 export type StepState = 'done' | 'todo' | 'blocked'
 
-/** The steps of the Setup tab in their order (spec 8.7), budgets included. */
+/**
+ * The steps of the Setup tab in their order (spec 8.7), budgets included;
+ * the master switch comes before the log, which the server initializes only
+ * while audits are on.
+ */
 export const SETUP_TAB_STEPS = [
   'data_key',
   'e2e_base_url',
@@ -97,8 +101,8 @@ export const SETUP_TAB_STEPS = [
   'budgets',
   'method',
   'log_keys',
-  'log_init',
   'enable',
+  'log_init',
 ] as const
 
 export type SetupTabStep = (typeof SETUP_TAB_STEPS)[number]
@@ -132,8 +136,11 @@ export function stepState(status: SetupStatus, step: SetupTabStep): StepState {
         ? 'done'
         : 'todo'
     case 'log_init':
+      // The server initializes the log only while audits are on.
       if (status.log.initialized) return 'done'
-      return status.log_keys.signer_ok && status.log_keys.anchor_ok
+      return status.log_keys.signer_ok &&
+        status.log_keys.anchor_ok &&
+        status.enabled
         ? 'todo'
         : 'blocked'
     case 'enable':

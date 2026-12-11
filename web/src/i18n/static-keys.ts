@@ -1417,6 +1417,7 @@ export const STATIC_I18N_KEYS = [
   'Registration started; {{count}} more queued',
   'Removed from the queue',
   'Queue item {{id}} has already started',
+  'Queue item {{id}} was not found',
   'Set the fingerprint vendor key of {{source}}',
   'Deleted the fingerprint vendor key of {{source}}',
   // Model audit console and model status page: code labels held in

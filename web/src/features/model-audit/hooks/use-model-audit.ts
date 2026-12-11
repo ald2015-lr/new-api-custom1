@@ -491,6 +491,11 @@ type AuditMutationOptions<TVariables, TData> = {
   errorMessage: string
   /** False when the caller presents failures itself (form field errors). */
   toastErrors?: boolean
+  /**
+   * Also refresh after a refusal that still changed what the server stores
+   * (a vendor key check records its outcome either way).
+   */
+  refreshOnError?: boolean
 }
 
 /**
@@ -513,6 +518,12 @@ export function useAuditMutation<TVariables, TData>(
       }
     },
     onError: (error) => {
+      if (options.refreshOnError) {
+        markAuditWrite()
+        for (const queryKey of options.invalidates) {
+          void queryClient.invalidateQueries({ queryKey })
+        }
+      }
       if (options.toastErrors === false) return
       handleServerError(error, t(options.errorMessage))
     },

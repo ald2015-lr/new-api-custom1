@@ -359,7 +359,9 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
       onOpenChange={props.onOpenChange}
       title={daily ? t('Check every day') : t('Quick check')}
       desc={t("Estimated at this site's prices")}
-      className='sm:max-w-3xl'
+      // The alert dialog's default size caps the width at max-w-sm, which
+      // clips the price column: widen it the way other wide confirms do.
+      className='data-[size=default]:max-w-[calc(100%-2rem)] data-[size=default]:sm:max-w-3xl'
       disabled={!canConfirm || estimateQuery.isFetching}
       isLoading={starting || props.confirmDailyPending === true}
       handleConfirm={() => {

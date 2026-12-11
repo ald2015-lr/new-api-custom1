@@ -77,10 +77,9 @@ export function buildStatusRows(
   const namesByBaseline = new Map<string, string[]>()
   for (const target of targets) {
     const key = effectiveBaselineKey(target)
-    namesByBaseline.set(key, [
-      ...(namesByBaseline.get(key) ?? []),
-      target.public_name,
-    ])
+    const names = namesByBaseline.get(key)
+    if (names) names.push(target.public_name)
+    else namesByBaseline.set(key, [target.public_name])
   }
   return targets.map((target) => {
     const status = byKey.get(target.model_key)

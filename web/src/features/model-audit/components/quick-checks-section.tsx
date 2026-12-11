@@ -24,7 +24,6 @@ import { useTranslation } from 'react-i18next'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   DataTableRowActionMenu,
-  StaticDataTable,
   type StaticDataTableColumn,
 } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
@@ -72,6 +71,7 @@ import type {
   QuickCheckSet,
 } from '../types'
 import { BudgetCaps } from './budget-caps'
+import { PagedNameTable } from './paged-name-table'
 import { QuickCheckCostDialog } from './quick-check-cost-dialog'
 import { QuickCheckDetailDialog } from './quick-check-detail-dialog'
 import { QuickCheckHistory } from './quick-check-history'
@@ -200,6 +200,10 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
   const syncNote = t(
     'Other servers apply this at their next sync (within a minute by default)'
   )
+  // Names without a price never run unattended: say so next to the cost.
+  const unpricedDaily = (dailyEstimate.data?.items ?? []).filter(
+    (item) => item.skip === 'price_unknown'
+  ).length
 
   return (
     <section className='bg-card space-y-3 rounded-lg border p-4'>
@@ -226,6 +230,15 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
               {t('{{count}} names would not be checked that day', {
                 count: formatNumber(dailyEstimate.data.over_cap_names, locale),
               })}
+            </>
+          )}
+          {unpricedDaily > 0 && (
+            <>
+              {' '}
+              {t(
+                '{{count}} names have no price estimate, so they are not checked automatically',
+                { count: formatNumber(unpricedDaily, locale) }
+              )}
             </>
           )}
         </p>
@@ -442,12 +455,12 @@ export function QuickChecksSection() {
     )
   } else if (targetsQuery.data && latestQuery.data) {
     table = (
-      <StaticDataTable
+      <PagedNameTable
         columns={columns}
-        data={rows}
+        rows={rows}
         getRowKey={(row) => row.target.id}
+        searchText={(row) => row.target.public_name}
         emptyContent={t('No site name is audited yet')}
-        className='overflow-x-auto'
       />
     )
   }
