@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
+
 import { getServerErrorSources } from '@/lib/server-error-message'
+
+import type { ServerMessage } from '../types'
 
 /** The console message key and params a refused request answered with. */
 export type ServerRefusal = {
@@ -36,4 +40,17 @@ export function serverRefusal(error: unknown): ServerRefusal | null {
     }
   }
   return null
+}
+
+/**
+ * The translated text of a stored server message (`{key, params}`), or of
+ * an English message text; '' for none.
+ */
+export function messageText(
+  t: TFunction,
+  message: ServerMessage | string | null | undefined
+): string {
+  if (!message) return ''
+  if (typeof message === 'string') return t(message)
+  return t(message.key, message.params ?? {})
 }

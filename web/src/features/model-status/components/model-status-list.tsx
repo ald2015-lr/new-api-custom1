@@ -35,7 +35,12 @@ import { getServerErrorStatus } from '@/lib/server-error-message'
 import { STATUS_QUERY_KEY, STATUS_STORAGE_KEY } from '@/lib/status-query'
 
 import { getModelStatus } from '../api'
-import { MODEL_STATUS_QUERY_KEY, MODEL_STATUS_REFRESH_MS } from '../constants'
+import {
+  MODEL_STATUS_QUERY_KEY,
+  MODEL_STATUS_REFRESH_MS,
+  QUICK_CHECK_FAMILY_LABEL_KEYS,
+  QUICK_CHECK_LINE_KEYS,
+} from '../constants'
 import { modelStatusFacts, modelStatusLabel } from '../lib/facts'
 import type { PublicModelSummary } from '../types'
 
@@ -84,11 +89,28 @@ export function ModelStatusList() {
       {
         accessorKey: 'name',
         header: t('Model'),
-        cell: ({ row }) => (
-          <span className='font-medium wrap-anywhere whitespace-normal'>
-            {row.original.name}
-          </span>
-        ),
+        cell: ({ row }) => {
+          const finding = row.original.quick_check
+          const familyKey = finding
+            ? QUICK_CHECK_FAMILY_LABEL_KEYS[finding.family]
+            : undefined
+          return (
+            <div className='flex flex-col gap-0.5 whitespace-normal'>
+              <span className='font-medium wrap-anywhere'>
+                {row.original.name}
+              </span>
+              {finding && (
+                <span className='text-muted-foreground text-xs'>
+                  {t(QUICK_CHECK_LINE_KEYS[finding.kind], {
+                    day: finding.day,
+                    family: familyKey ? t(familyKey) : finding.family,
+                    model: finding.model,
+                  })}
+                </span>
+              )}
+            </div>
+          )
+        },
         meta: { label: t('Model') },
       },
       {

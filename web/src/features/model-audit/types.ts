@@ -64,6 +64,21 @@ export type AdminOverview = {
   budget_unit: string
   budget_today: OverviewBudget[]
   warnings: string[]
+  /** Spec 4.8; absent on a server older than the easy setup. */
+  targets?: {
+    enabled: number
+    without_active_account: number
+    pending_enable: number
+    ready_to_enable: number
+  }
+  quick_check?: {
+    enabled: boolean
+    check_set: string
+    pending: number
+    running: number
+  }
+  registration_queue?: { queued: number; dropped_recently: number }
+  setup?: { next_step: SetupStep; quick_ready: boolean; audit_ready: boolean }
 }
 
 export type BudgetDay = {
@@ -98,6 +113,8 @@ export type BudgetResponse = {
     reference_tokens: number
     e2e_usd: number
     reference_usd: number
+    quick_usd?: number
+    quick_tokens?: number
   }
   targets: TargetBudget[] | null
 }
@@ -136,6 +153,19 @@ export type AuditTarget = {
   enabled: boolean
   created_at: number
   updated_at: number
+  /** Saved before its baseline was ready: kept off until enabled. */
+  pending_enable?: boolean
+  /** Included in the daily quick checks. */
+  quick_check?: boolean
+  /** List only: a pending target whose checks pass now. */
+  ready?: boolean
+  ready_error?: ServerMessage | null
+  /** List only: skip bank_low and committed batches await anchoring. */
+  bank_waiting_anchor?: boolean
+  /** List only: the newest site-path quick check of the last 30 days. */
+  latest_quick_check?: QuickCheckBrief | null
+  /** The model key has a state in the transparency log. */
+  logged_state?: boolean
   /** Planner view, set for enabled targets in the list only. */
   baseline_id?: number
   baseline_stale?: boolean
@@ -152,6 +182,8 @@ export type AuditTargetRequest = {
   audit_interval_days?: number
   audit_protocol?: string
   enabled?: boolean
+  enable_when_ready?: boolean
+  quick_check?: boolean
 }
 
 export type SuggestionTarget = {
@@ -430,7 +462,11 @@ export type Reference = {
   role: string
   discriminator_ids: number[] | null
   enabled: boolean
+  /** Where its API key comes from (spec 4.2); absent on an older server. */
+  key_source?: KeySource
 }
+
+export type KeySource = 'own' | 'channel' | 'vendor' | 'none'
 
 export type ReferenceRequest = {
   model_key?: string
@@ -536,4 +572,491 @@ export type AlarmListParams = {
   detector?: string
   page: number
   pageSize: number
+}
+
+// ---------------------------------------------------------------------------
+// Vendor keys (spec 4.2)
+// ---------------------------------------------------------------------------
+
+export type VendorKeySource = 'openrouter' | 'openai' | 'anthropic' | 'google'
+
+export type VendorKeyCheckStatus =
+  | ''
+  | 'ok'
+  | 'unauthorized'
+  | 'unreachable'
+  | 'error'
+
+export type VendorKeyView = {
+  source: VendorKeySource
+  configured: boolean
+  /** "…" and the key's last four characters; the key is never sent. */
+  key_hint: string
+  updated_at: number
+  last_check_at: number
+  last_check_status: VendorKeyCheckStatus
+  references_using: number
+  /** Configured items: whether the answering server could open the key. */
+  readable?: boolean
+}
+
+/** GET /vendor-keys: the four sources, the data key state and the node. */
+export type VendorKeys = {
+  items: VendorKeyView[]
+  data_key_ok: boolean
+  node: string
+}
+
+// ---------------------------------------------------------------------------
+// Site model names, bulk add, enable-ready (spec 4.3, 4.4)
+// ---------------------------------------------------------------------------
+
+export type SiteModelChannel = {
+  id: number
+  upstream_model: string
+  mapping_error: '' | 'unreadable' | 'cycle'
+}
+
+export type SiteModelTarget = {
+  id: number
+  enabled: boolean
+  pending_enable: boolean
+  quick_check: boolean
+}
+
+export type SiteModelName = {
+  name: string
+  auditable: boolean
+  not_auditable_reason: '' | 'name_invalid'
+  evidence: string
+  /** All channels serving the name; `channels` holds at most 5. */
+  channel_count: number
+  channels: SiteModelChannel[]
+  /** Not served to every group while the public log is on. */
+  restricted: boolean
+  target: SiteModelTarget | null
+}
+
+export type SiteModelBaseline = { id: number; status: string; fresh: boolean }
+
+export type SiteModelGroup = {
+  /** '' for the names whose real model was not detected. */
+  real_model: string
+  vendor: string
+  baseline: SiteModelBaseline | null
+  reference_ids: number[]
+  names: SiteModelName[]
+}
+
+export type SiteModelList = {
+  audit_group: string
+  /** Every matching name, also beyond the 5000 sent. */
+  total: number
+  built_at: number
+  groups: SiteModelGroup[]
+  /** Channel id → name, sent once for all names. */
+  channel_names: Record<string, string>
+  public_log_enabled: boolean
+}
+
+export type BulkTargetsRequest = {
+  names: string[]
+  audit_group: string
+  relay: boolean
+  quick_check: boolean
+}
+
+export type BulkCreatedTarget = {
+  id: number
+  public_name: string
+  enabled: boolean
+  pending_enable: boolean
+  baseline_model_key: string
+  not_ready?: ServerMessage | null
+}
+
+export type SkippedName = { name: string; reason: string }
+
+export type BulkTargetsResult = {
+  created: BulkCreatedTarget[]
+  skipped: SkippedName[]
+  enabled_count: number
+  pending_count: number
+  /** Names saved enabled while audits are on: their daily audits start. */
+  audits_start?: number
+}
+
+export type EnableReadyResult = {
+  enabled: number[]
+  failed: { id: number; public_name: string; error: ServerMessage }[]
+}
+
+// ---------------------------------------------------------------------------
+// Catalog and one-click setup (spec 4.5)
+// ---------------------------------------------------------------------------
+
+/** A server message, or its English text (catalog errors). */
+export type MessageLike = ServerMessage | string | null | undefined
+
+export type CatalogItem = {
+  id: string
+  name: string
+  vendor: string
+  input_per_m: number
+  output_per_m: number
+  request_usd: number
+  context_length: number
+  created: number
+}
+
+export type CatalogState = {
+  available: boolean
+  fetched_at: number
+  error: MessageLike
+}
+
+export type CatalogSearch = CatalogState & { items: CatalogItem[] | null }
+
+export type ProposalPrices = {
+  input_per_m: number
+  output_per_m: number
+  known: boolean
+}
+
+export type ProposalDiscriminator = {
+  model_key: string
+  upstream_model: string
+  prices: ProposalPrices
+  reference_id: number
+  exists: boolean
+  rule: string
+}
+
+export type SetupProposal = {
+  model_key: string
+  vendor: string
+  names: string[]
+  evidence: string[]
+  source_type: 'official' | 'openrouter'
+  source_reason: string
+  key_configured: boolean
+  upstream_model: string
+  provider_only: string[] | null
+  provider_ok: boolean | null
+  prices: ProposalPrices
+  reference: { id: number; exists: boolean; key_source: string }
+  discriminator: ProposalDiscriminator | null
+  baseline: SiteModelBaseline | null
+  blockers: string[] | null
+  notes: string[] | null
+}
+
+export type ProposeResult = {
+  catalog: CatalogState
+  data_key_ok: boolean
+  proposals: SetupProposal[]
+  skipped: SkippedName[] | null
+}
+
+export type ApplySetupRequest = {
+  model_key: string
+  vendor: string
+  source_type: string
+  upstream_model: string
+  provider_only: string[]
+  price_input_per_m: number
+  price_output_per_m: number
+  reasoning: boolean
+  reference_id: number
+  discriminator: {
+    reference_id: number
+    model_key: string
+    upstream_model: string
+    price_input_per_m: number
+    price_output_per_m: number
+  }
+  names: string[]
+  audit_group: string
+  relay: boolean
+  quick_check: boolean
+  options: { max_usd: number; fc_questions: number }
+}
+
+export type ApplySetupResult = {
+  reference: Reference & { created: boolean; changed?: boolean }
+  discriminator: Reference & { created: boolean }
+  targets: {
+    id: number
+    public_name: string
+    enabled: boolean
+    pending_enable: boolean
+    created: boolean
+  }[]
+  skipped_names: SkippedName[] | null
+  baseline: SiteModelBaseline | null
+  plan: RegistrationPlan | null
+  plan_error: ServerMessage | null
+}
+
+export type RegisterQueueItem = {
+  reference_id: number
+  plan_hash: string
+  options: RegistrationOptions
+}
+
+export type RegisterRequest = {
+  items: RegisterQueueItem[]
+  confirm_total_usd: number
+}
+
+export type RegisterResult = {
+  started: { reference_id: number; run_id: number } | null
+  queued: number[]
+}
+
+export type RegistrationQueueStatus =
+  | 'queued'
+  | 'starting'
+  | 'started'
+  | 'dropped'
+  | 'cancelled'
+
+export type RegistrationQueueEntry = {
+  id: number
+  reference_id: number
+  model_key: string
+  source_type: string
+  plan_hash: string
+  confirmed_usd: number
+  status: RegistrationQueueStatus
+  queued_at: number
+  run_id: number
+  error: ServerMessage | null
+  updated_at: number
+}
+
+// ---------------------------------------------------------------------------
+// Setup status (spec 4.6)
+// ---------------------------------------------------------------------------
+
+export type SetupStep =
+  | 'data_key'
+  | 'e2e_base_url'
+  | 'audit_account'
+  | 'fund_account'
+  | 'vendor_keys'
+  | 'method'
+  | 'log_keys'
+  | 'log_init'
+  | 'enable'
+  | 'done'
+
+export type SetupStatus = {
+  node: string
+  data_key: {
+    ok: boolean
+    source: '' | 'env' | 'crypto_secret'
+    error: ServerMessage | null
+    vendor_keys_readable: boolean
+  }
+  log_keys: {
+    signer_ok: boolean
+    anchor_ok: boolean
+    origin: string
+    errors: Record<string, ServerMessage> | null
+  }
+  e2e: {
+    base_url: string
+    valid: boolean
+    policy: string
+    lab_override: boolean
+    suggested: string
+  }
+  budgets: {
+    unit: string
+    e2e_usd: number
+    reference_usd: number
+    quick_usd: number
+    registration_max_usd: number
+    e2e_tokens?: number
+    reference_tokens?: number
+  }
+  audit_account: {
+    group: string
+    exists: boolean
+    id: number
+    user_id: number
+    username: string
+    quota: number
+    low_balance_quota: number
+    last_check_status: string
+  }
+  vendor_keys: Record<VendorKeySource, boolean>
+  method: {
+    active_version: string
+    has_audit_suite: boolean
+    settings_changed: boolean
+    baselines: number
+  }
+  log: { initialized: boolean; tree_size: number }
+  notices_reachable: boolean
+  enabled: boolean
+  quick_check_enabled: boolean
+  quick_ready: boolean
+  audit_ready: boolean
+  next_step: SetupStep
+}
+
+// ---------------------------------------------------------------------------
+// Quick checks (spec 4.7)
+// ---------------------------------------------------------------------------
+
+export type QuickCheckPath = 'site' | 'channel'
+export type QuickCheckSet = 'lite' | 'standard'
+
+export type QuickCheckBrief = {
+  id: number
+  path: QuickCheckPath
+  channel_id: number
+  status: string
+  verdict: string
+  detected_family: string
+  detected_model: string
+  strength: string
+  finished_at: number
+  channel_name?: string
+}
+
+/** fp_quick_checks.signals: codes, counts and model ids only. */
+export type QuickCheckSignals = {
+  engine?: string
+  set?: string
+  path?: string
+  claim?: { family?: string; generation?: string; model?: string }
+  tokenizer?: {
+    ref_tokens?: number
+    inflated?: boolean
+    n?: number
+    d?: Record<string, number> | null
+    claude?: {
+      tokenizer?: string | null
+      reason?: string | null
+      evaluated?: number
+      old_hits?: number
+      new_hits?: number
+    } | null
+    gemini?: {
+      cls?: string | null
+      sub?: string | null
+      hits?: number
+      evaluated?: number
+      reason?: string | null
+    } | null
+    local_count?: string
+  } | null
+  requests?: { planned?: number; sent?: number; answered?: number }
+  [signal: string]: unknown
+}
+
+export type QuickCheckView = QuickCheckBrief & {
+  target_id: number
+  public_name: string
+  audit_group: string
+  check_set: string
+  trigger_kind: string
+  claimed_family: string
+  claimed_model: string
+  decisive: string[] | null
+  abstain: string[] | null
+  requests_planned: number
+  requests_sent: number
+  tokens_used: number
+  cost_usd: number
+  estimate_usd: number
+  price_basis: string
+  error: ServerMessage | null
+  created_at: number
+  started_at: number
+  engine_version?: string
+  /** GET /quick-checks/:id only. */
+  signals?: QuickCheckSignals | null
+}
+
+export type QuickCheckLatest = {
+  target_id: number
+  public_name: string
+  site: QuickCheckBrief | null
+  channels: QuickCheckBrief[] | null
+  active: {
+    id: number
+    path: QuickCheckPath
+    channel_id: number
+    status: string
+  }[]
+}
+
+export type QuickCheckListParams = {
+  targetId?: number
+  status?: string
+  page: number
+  pageSize: number
+}
+
+/** The path a request names: one site-path check, or one per channel. */
+export type QuickCheckRequestPath = 'site' | 'channels'
+
+export type QuickCheckEstimateRequest = {
+  target_ids?: number[]
+  names?: string[]
+  audit_group?: string
+  path: QuickCheckRequestPath
+  check_set: QuickCheckSet
+  daily: boolean
+}
+
+export type QuickCheckEstimateItem = {
+  target_id: number
+  public_name: string
+  claimed_family: string
+  claimed_model: string
+  channels: number
+  requests_max: number
+  price_basis: string
+  per_call_usd: number
+  input_per_m: number
+  output_per_m: number
+  estimate_usd: number
+  estimate_known: boolean
+  skip: string
+}
+
+export type QuickCheckEstimate = {
+  items: QuickCheckEstimateItem[]
+  total_requests_max: number
+  total_usd: number
+  unknown_price_names: number
+  budget: {
+    unit: string
+    cap_usd: number
+    cap_tokens: number
+    spent_today_usd: number
+    reserved_today_usd: number
+  }
+  fits_today: boolean
+  raise_cap_to_usd?: number
+  over_cap_names?: number
+  audit_account?: { group: string; balance_usd: number; covers: boolean }
+}
+
+export type StartQuickChecksRequest = {
+  target_ids: number[]
+  path: QuickCheckRequestPath
+  check_set: QuickCheckSet
+  confirm_usd: number
+  confirm_unknown_price: boolean
+}
+
+export type StartQuickChecksResult = {
+  check_ids: number[]
+  skipped: { target_id: number; reason: string }[] | null
 }

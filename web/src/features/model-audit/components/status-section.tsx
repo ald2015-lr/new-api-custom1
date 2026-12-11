@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Plus } from 'lucide-react'
-import { useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { EmptyState } from '@/components/empty-state'
@@ -36,12 +36,18 @@ import {
   useTargets,
 } from '../hooks/use-model-audit'
 import { buildStatusRows } from '../lib/status-rows'
+import type { ModelAuditSectionProps } from '../section-meta'
 import type { AuditTarget } from '../types'
+import { AddSiteNamesDialog } from './add-site-names-dialog'
 import { ChannelChecksDialog } from './channel-checks-dialog'
 import {
   type ConvertibleTarget,
   ConvertTargetDialog,
 } from './convert-target-dialog'
+import { PendingEnableBanner } from './pending-enable-banner'
+import { QuickCheckCostDialog } from './quick-check-cost-dialog'
+import { QuickCheckDetailDialog } from './quick-check-detail-dialog'
+import { QuickSetupDialog } from './quick-setup-dialog'
 import { SettingsCard } from './settings-card'
 import { SiteNamesTable, type TargetRowAction } from './site-names-table'
 import {
@@ -50,15 +56,24 @@ import {
 } from './target-action-dialogs'
 import { TargetDialog } from './target-dialog'
 
-type TargetDialogState = { target: AuditTarget | null } | null
+const EMPTY_TARGETS: AuditTarget[] = []
 
-/** Overview warnings, settings, and the audited site names. */
-export function StatusSection() {
+/**
+ * Overview warnings, waiting names, settings, and the audited site names.
+ * Its first load sends five requests whatever the number of names (spec
+ * 7.3); dialogs load their data when opened.
+ */
+export function StatusSection(props: ModelAuditSectionProps) {
   const { t } = useTranslation()
+  const onOpenSection = props.onOpenSection
   const overviewQuery = useOverview()
   const targetsQuery = useTargets()
   const statusesQuery = useModelStatuses()
-  const [dialog, setDialog] = useState<TargetDialogState>(null)
+  const [editing, setEditing] = useState<AuditTarget | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [setupNames, setSetupNames] = useState<string[] | null>(null)
+  const [quickCheckIds, setQuickCheckIds] = useState<number[] | null>(null)
+  const [detailId, setDetailId] = useState<number | null>(null)
   const [confirmed, setConfirmed] = useState<ConfirmedTargetAction | null>(null)
   const [converting, setConverting] = useState<ConvertibleTarget | null>(null)
   const [channelsTarget, setChannelsTarget] = useState<AuditTarget | null>(null)
@@ -69,15 +84,52 @@ export function StatusSection() {
     successMessage: 'Saved successfully',
     errorMessage: 'Save failed',
   })
+  const toggleMutate = toggle.mutate
 
-  const onAction = (action: TargetRowAction, target: AuditTarget) => {
-    if (action === 'edit') setDialog({ target })
-    else if (action === 'toggle') toggle.mutate(target)
-    else if (action === 'convert') setConverting(target)
-    else setConfirmed({ kind: action, target })
-  }
+  const onAction = useCallback(
+    (action: TargetRowAction, target: AuditTarget) => {
+      switch (action) {
+        case 'edit':
+          setEditing(target)
+          return
+        case 'toggle':
+          // Disabling a logged name writes a permanent log entry: confirm.
+          if (target.enabled && target.logged_state) {
+            setConfirmed({ kind: 'disable', target })
+            return
+          }
+          toggleMutate(target)
+          return
+        case 'convert':
+          setConverting(target)
+          return
+        case 'prepare':
+          setSetupNames([target.public_name])
+          return
+        case 'quick_check':
+          // The Quick checks tab holds the history; without it, the reading.
+          if (onOpenSection) onOpenSection('quick-checks')
+          else setDetailId(target.latest_quick_check?.id ?? null)
+          return
+        default:
+          setConfirmed({ kind: action, target })
+      }
+    },
+    [toggleMutate, onOpenSection]
+  )
 
-  const targets = targetsQuery.data ?? []
+  const targets = targetsQuery.data ?? EMPTY_TARGETS
+  const rows = useMemo(
+    () =>
+      targetsQuery.data && statusesQuery.data
+        ? buildStatusRows(targetsQuery.data, statusesQuery.data)
+        : null,
+    [targetsQuery.data, statusesQuery.data]
+  )
+  const overview = overviewQuery.data
+  const setupLeft =
+    overview?.setup != null && overview.setup.next_step !== 'done'
+
   let table = <LoadingState />
   if (targetsQuery.isError || statusesQuery.isError) {
     table = (
@@ -93,24 +145,36 @@ export function StatusSection() {
       <EmptyState
         title={t('No site name is audited yet')}
         action={
-          <Button size='sm' onClick={() => setDialog({ target: null })}>
-            {t('Add site name')}
+          <Button size='sm' onClick={() => setAdding(true)}>
+            {t('Add site names')}
           </Button>
         }
       />
     )
-  } else if (targetsQuery.data && statusesQuery.data) {
-    table = (
-      <SiteNamesTable
-        rows={buildStatusRows(targets, statusesQuery.data)}
-        onAction={onAction}
-      />
-    )
+  } else if (rows) {
+    table = <SiteNamesTable rows={rows} onAction={onAction} />
   }
 
   return (
     <div className='space-y-4'>
-      {(overviewQuery.data?.warnings ?? []).map((code) => (
+      {setupLeft && (
+        <Alert>
+          <AlertDescription className='flex flex-wrap items-center gap-2'>
+            <span>{t('A few setup steps are left: open the "Setup" tab')}</span>
+            {onOpenSection && (
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                onClick={() => onOpenSection('setup')}
+              >
+                {t('Setup')}
+              </Button>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
+      {(overview?.warnings ?? []).map((code) => (
         <Alert key={code} variant='destructive'>
           <AlertDescription>
             {codeLabel(t, OVERVIEW_WARNINGS, code)}
@@ -120,26 +184,66 @@ export function StatusSection() {
       {overviewQuery.isError && (
         <ErrorState onRetry={() => void overviewQuery.refetch()} />
       )}
-      <SettingsCard overview={overviewQuery.data} targets={targets} />
+      <PendingEnableBanner
+        overview={overview}
+        targets={targets}
+        onPrepare={setSetupNames}
+      />
+      <SettingsCard overview={overview} targets={targets} />
       <section className='space-y-3'>
         <div className='flex items-center justify-between gap-2'>
           <h2 className='text-base font-semibold'>{t('Site name')}</h2>
-          <Button size='sm' onClick={() => setDialog({ target: null })}>
+          <Button size='sm' onClick={() => setAdding(true)}>
             <Plus className='size-4' aria-hidden='true' />
-            {t('Add site name')}
+            {t('Add site names')}
           </Button>
         </div>
         {table}
       </section>
-      <TargetDialog
-        open={dialog != null}
+      {adding && (
+        <AddSiteNamesDialog
+          open
+          onOpenChange={setAdding}
+          onPrepare={setSetupNames}
+          onQuickCheck={setQuickCheckIds}
+        />
+      )}
+      {setupNames && (
+        <QuickSetupDialog
+          names={setupNames}
+          onOpenChange={(open) => {
+            if (!open) setSetupNames(null)
+          }}
+          onOpenSection={onOpenSection}
+        />
+      )}
+      {quickCheckIds && (
+        <QuickCheckCostDialog
+          request={{
+            target_ids: quickCheckIds,
+            path: 'site',
+            check_set: 'lite',
+            daily: false,
+          }}
+          onOpenChange={(open) => {
+            if (!open) setQuickCheckIds(null)
+          }}
+        />
+      )}
+      <QuickCheckDetailDialog
+        checkId={detailId}
         onOpenChange={(open) => {
-          if (!open) setDialog(null)
+          if (!open) setDetailId(null)
         }}
-        target={dialog?.target ?? null}
+      />
+      <TargetDialog
+        target={editing}
+        onOpenChange={(open) => {
+          if (!open) setEditing(null)
+        }}
         onConvert={(target) => {
-          // The name is audited already: converting replaces adding it.
-          setDialog(null)
+          // The name is audited under another key: converting fixes it.
+          setEditing(null)
           setConverting(target)
         }}
       />

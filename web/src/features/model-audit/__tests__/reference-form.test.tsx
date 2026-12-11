@@ -22,13 +22,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ReferenceDialog } from '../components/reference-dialog'
 import { ReferencesSection } from '../components/references-section'
-import type { Baseline, Reference } from '../types'
-import { ADMIN, mockApi, ok, reference, renderWithClient } from './fixtures'
+import type { Baseline, Reference, VendorKeySource } from '../types'
+import {
+  ADMIN,
+  mockApi,
+  ok,
+  reference,
+  renderWithClient,
+  vendorKeysAnswer,
+} from './fixtures'
 
 const PROFILE_WARNING =
   'Audits keep using the registered profile until this model is registered again. LINEUP pool and filler generation use the new one.'
 const DISCRIMINATOR_NOTICE =
   'Registration needs at least one discriminator: a cheaper model this one could be swapped for.'
+const LOCKED_HINT =
+  'Cannot be changed after creation. To change it, delete it and create it again.'
 
 const DISCRIMINATOR = reference({
   id: 4,
@@ -41,16 +50,39 @@ function page<T>(items: T[]) {
   return ok({ page: 1, page_size: 100, total: items.length, items })
 }
 
-function serve(references: Reference[], baselines: Partial<Baseline>[] = []) {
+function serve(
+  references: Reference[],
+  baselines: Partial<Baseline>[] = [],
+  vendorKeys: VendorKeySource[] = []
+) {
   return mockApi({
     get: {
       [`${ADMIN}/references`]: () => ok(references),
       [`${ADMIN}/baselines`]: () => page(baselines),
       [`${ADMIN}/runs`]: () => page([]),
       [`${ADMIN}/audit-targets`]: () => ok([]),
+      [`${ADMIN}/vendor-keys`]: () => vendorKeysAnswer(vendorKeys),
+      [`${ADMIN}/registration-queue`]: () => ok([]),
     },
+    post: { [`${ADMIN}/references`]: () => ok(reference({ id: 6 })) },
     put: { [`${ADMIN}/references/5`]: () => ok(reference()) },
   })
+}
+
+/** Fills the fields a new OpenRouter reference needs, except the key. */
+async function fillNewReference() {
+  await userEvent.type(
+    await screen.findByRole('textbox', { name: 'Model key' }),
+    'gemini-3.8-flash'
+  )
+  for (const name of [
+    'Input price per million tokens (USD)',
+    'Output price per million tokens (USD)',
+  ]) {
+    const price = screen.getByRole('spinbutton', { name })
+    await userEvent.clear(price)
+    await userEvent.type(price, '0.3')
+  }
 }
 
 afterEach(() => {
@@ -184,6 +216,7 @@ describe('creating a discriminator from the reference form', () => {
       get: {
         [`${ADMIN}/references`]: () => ok([]),
         [`${ADMIN}/baselines`]: () => page([]),
+        [`${ADMIN}/vendor-keys`]: () => vendorKeysAnswer(),
       },
       post: {
         [`${ADMIN}/references`]: () => ok(DISCRIMINATOR),
@@ -236,27 +269,103 @@ describe('creating a discriminator from the reference form', () => {
   })
 })
 
+describe('locked fields and vendor keys', () => {
+  it('explains under model key, source and vendor that they cannot change after creation', async () => {
+    serve([reference(), DISCRIMINATOR])
+    renderWithClient(
+      <ReferenceDialog open onOpenChange={vi.fn()} reference={reference()} />
+    )
+
+    await screen.findByRole('textbox', { name: 'Model key' })
+
+    expect(screen.getAllByText(LOCKED_HINT)).toHaveLength(3)
+  })
+
+  it('shows no locked-field hint while creating', async () => {
+    serve([])
+    renderWithClient(
+      <ReferenceDialog open onOpenChange={vi.fn()} reference={null} />
+    )
+
+    await screen.findByRole('textbox', { name: 'Model key' })
+
+    expect(screen.queryByText(LOCKED_HINT)).not.toBeInTheDocument()
+  })
+
+  it('creates a reference without a key when the vendor key of its source is stored', async () => {
+    const api = serve([], [], ['openrouter'])
+    renderWithClient(
+      <ReferenceDialog open onOpenChange={vi.fn()} reference={null} />
+    )
+    expect(
+      await screen.findByText(
+        'Leave empty to use the OpenRouter key from Vendor keys'
+      )
+    ).toBeVisible()
+
+    await fillNewReference()
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(api.post).toHaveBeenCalled())
+    expect(api.post.mock.calls[0][1]).not.toHaveProperty('api_key')
+  })
+
+  it('asks for a key when neither the reference nor its source has one', async () => {
+    const api = serve([], [], ['openai'])
+    renderWithClient(
+      <ReferenceDialog open onOpenChange={vi.fn()} reference={null} />
+    )
+
+    await fillNewReference()
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(
+      await screen.findByText(
+        'Enter 8 to 1024 printable ASCII characters without spaces'
+      )
+    ).toBeVisible()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+})
+
 describe('references table', () => {
   it('offers registration for a reference but not for a discriminator', async () => {
     serve([reference(), DISCRIMINATOR])
     renderWithClient(<ReferencesSection />)
 
-    const referenceRow = (await screen.findByText('gemini-3.8-flash')).closest(
-      'tr'
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Actions for gemini-3.8-flash',
+      })
     )
-    const discriminatorRow = screen
-      .getByText('gemini-3.8-flash-lite')
-      .closest('tr')
+    expect(
+      await screen.findByRole('menuitem', { name: 'Plan registration' })
+    ).toBeVisible()
+    await userEvent.keyboard('{Escape}')
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Actions for gemini-3.8-flash-lite' })
+    )
 
     expect(
-      within(referenceRow as HTMLElement).getByRole('button', {
-        name: 'Plan registration',
-      })
+      await screen.findByRole('menuitem', { name: 'Delete reference' })
     ).toBeVisible()
     expect(
-      within(discriminatorRow as HTMLElement).queryByRole('button', {
-        name: 'Plan registration',
-      })
+      screen.queryByRole('menuitem', { name: 'Plan registration' })
     ).not.toBeInTheDocument()
+  })
+
+  it('names where each key comes from', async () => {
+    serve([
+      reference({ key_source: 'vendor' }),
+      reference({ ...DISCRIMINATOR, key_source: 'none' }),
+    ])
+    renderWithClient(<ReferencesSection />)
+
+    const row = (await screen.findByText('gemini-3.8-flash')).closest('tr')
+    expect(
+      within(row as HTMLElement).getByText('From vendor keys')
+    ).toBeVisible()
+    const other = screen.getByText('gemini-3.8-flash-lite').closest('tr')
+    expect(within(other as HTMLElement).getByText('No key')).toBeVisible()
   })
 })

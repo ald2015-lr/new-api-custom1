@@ -92,6 +92,7 @@ export function auditFieldLabel(
   if (action.startsWith('fingerprint.')) {
     if (key === 'account_id') return t('Audit account ID')
     if (key === 'key_id') return t('Public key ID')
+    if (key === 'source') return t('Key source')
   }
   switch (key) {
     case 'status':

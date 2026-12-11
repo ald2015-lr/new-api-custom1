@@ -23,9 +23,12 @@ import { createSectionMeta } from '@/features/system-settings/utils/section-meta
  * the route guards and the sidebar do not pull the page into their chunks.
  */
 const MODEL_AUDIT_SECTIONS = [
-  { id: 'status', titleKey: 'Status' },
+  { id: 'status', titleKey: 'Overview' },
+  { id: 'quick-checks', titleKey: 'Quick checks' },
   { id: 'runs', titleKey: 'Runs' },
   { id: 'references', titleKey: 'References' },
+  { id: 'keys', titleKey: 'Vendor keys' },
+  { id: 'setup', titleKey: 'Setup' },
   { id: 'alarms', titleKey: 'Alarms and incidents' },
 ] as const
 
@@ -41,3 +44,8 @@ const modelAuditMeta = createSectionMeta<ModelAuditSectionId>({
 export const MODEL_AUDIT_SECTIONS_META = MODEL_AUDIT_SECTIONS
 export const MODEL_AUDIT_SECTION_IDS = modelAuditMeta.sectionIds
 export const MODEL_AUDIT_DEFAULT_SECTION = modelAuditMeta.defaultSection
+
+/** Props every section gets: a way to open another section. */
+export type ModelAuditSectionProps = {
+  onOpenSection?: (section: ModelAuditSectionId) => void
+}

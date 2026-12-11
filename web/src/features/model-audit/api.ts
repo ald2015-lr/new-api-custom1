@@ -23,26 +23,62 @@ import type {
   AdminOverview,
   AlarmListParams,
   ApiEnvelope,
+  ApplySetupRequest,
+  ApplySetupResult,
   AuditTarget,
   AuditTargetRequest,
   Baseline,
   BudgetResponse,
+  BulkTargetsRequest,
+  BulkTargetsResult,
+  CatalogSearch,
   ChannelDiagnosis,
+  EnableReadyResult,
   Incident,
   ModelStatusRow,
   PageData,
   PassiveAlarm,
   ProbeBatch,
+  ProposeResult,
+  QuickCheckEstimate,
+  QuickCheckEstimateRequest,
+  QuickCheckLatest,
+  QuickCheckListParams,
+  QuickCheckView,
   Reference,
   ReferenceRequest,
+  RegisterRequest,
+  RegisterResult,
   RegistrationOptions,
   RegistrationPlan,
+  RegistrationQueueEntry,
   Run,
   RunListParams,
+  SetupStatus,
+  SiteModelList,
+  StartQuickChecksRequest,
+  StartQuickChecksResult,
   TargetSuggestion,
+  VendorKeys,
+  VendorKeySource,
+  VendorKeyView,
 } from './types'
 
 const BASE = '/api/fingerprints/admin'
+
+/**
+ * `fresh` reads bypass the server's short console caches (spec D7): the
+ * console asks for them for a while after its own writes, so another node
+ * never answers a write with a stale read.
+ */
+export type ReadOptions = { fresh?: boolean }
+
+function freshParams(
+  options: ReadOptions | undefined,
+  params: Record<string, unknown> = {}
+) {
+  return options?.fresh ? { ...params, fresh: 1 } : params
+}
 
 /** The data of a successful read; a `success: false` answer throws. */
 async function readData<T>(url: string, params?: Record<string, unknown>) {
@@ -65,26 +101,28 @@ async function write<T>(
 
 // Overview, budget, model status
 
-export function getOverview() {
-  return readData<AdminOverview>(`${BASE}/status`)
+export function getOverview(options?: ReadOptions) {
+  return readData<AdminOverview>(`${BASE}/status`, freshParams(options))
 }
 
-export function getBudget(days: number) {
-  return readData<BudgetResponse>(`${BASE}/budget`, { days })
+export function getBudget(days: number, options?: ReadOptions) {
+  return readData<BudgetResponse>(
+    `${BASE}/budget`,
+    freshParams(options, { days })
+  )
 }
 
-export function getModelStatuses() {
-  return readData<ModelStatusRow[]>(`${BASE}/model-status`)
+export function getModelStatuses(options?: ReadOptions) {
+  return readData<ModelStatusRow[]>(
+    `${BASE}/model-status`,
+    freshParams(options)
+  )
 }
 
 // Audit targets
 
-export function getTargets() {
-  return readData<AuditTarget[]>(`${BASE}/audit-targets`)
-}
-
-export function createTarget(body: AuditTargetRequest) {
-  return write<AuditTarget>('post', `${BASE}/audit-targets`, body)
+export function getTargets(options?: ReadOptions) {
+  return readData<AuditTarget[]>(`${BASE}/audit-targets`, freshParams(options))
 }
 
 export function updateTarget(id: number, body: AuditTargetRequest) {
@@ -142,8 +180,12 @@ export function resumeRun(id: number) {
 
 // References, registration, baselines, batches
 
-export function getReferences() {
-  return readData<Reference[]>(`${BASE}/references`)
+export function getReferences(options?: ReadOptions) {
+  return readData<Reference[]>(`${BASE}/references`, freshParams(options))
+}
+
+export function deleteReference(id: number) {
+  return write<{ id: number }>('delete', `${BASE}/references/${id}`)
 }
 
 export function createReference(body: ReferenceRequest) {
@@ -229,4 +271,197 @@ export function addIncidentAction(id: number, action: string, note: string) {
 
 export function resolveIncident(id: number, note: string) {
   return write<Incident>('post', `${BASE}/incidents/${id}/resolve`, { note })
+}
+
+// Audit accounts, methods and the transparency log (existing endpoints the
+// setup steps call)
+
+export function createAuditAccount(username: string, group: string) {
+  return write<{ id: number; user_id: number }>(
+    'post',
+    `${BASE}/audit-accounts`,
+    { username, group, token_name: 'model-audit' }
+  )
+}
+
+export function activateMethod() {
+  return write<{ created: boolean }>('post', `${BASE}/methods/activate`)
+}
+
+export function initLog() {
+  return write<unknown>('post', `${BASE}/log/init`)
+}
+
+// Vendor keys (spec 4.2)
+
+type VendorKeysEnvelope = ApiEnvelope<
+  VendorKeyView[] | (Partial<VendorKeys> & { items?: VendorKeyView[] })
+> & { data_key_ok?: boolean; node?: string }
+
+/**
+ * The four vendor keys. `data_key_ok` and `node` travel next to `data` in
+ * the envelope (spec 4.2); an answer that nests them in `data` is read too.
+ */
+export async function getVendorKeys(
+  options?: ReadOptions
+): Promise<VendorKeys> {
+  const res = await api.get<VendorKeysEnvelope>(`${BASE}/vendor-keys`, {
+    params: freshParams(options),
+  })
+  const envelope = requireServerSuccess(res.data)
+  const data = envelope.data
+  if (Array.isArray(data)) {
+    return {
+      items: data,
+      data_key_ok: envelope.data_key_ok === true,
+      node: envelope.node ?? '',
+    }
+  }
+  return {
+    items: data?.items ?? [],
+    data_key_ok: (data?.data_key_ok ?? envelope.data_key_ok) === true,
+    node: data?.node ?? envelope.node ?? '',
+  }
+}
+
+export function saveVendorKey(source: VendorKeySource, apiKey: string) {
+  return write<VendorKeyView>('put', `${BASE}/vendor-keys/${source}`, {
+    api_key: apiKey,
+  })
+}
+
+export function deleteVendorKey(source: VendorKeySource) {
+  return write<{ source: string; references_using: number }>(
+    'delete',
+    `${BASE}/vendor-keys/${source}`
+  )
+}
+
+export function checkVendorKey(source: VendorKeySource) {
+  return write<unknown>('post', `${BASE}/vendor-keys/${source}/check`)
+}
+
+// Site model names, bulk add, enable-ready (spec 4.3, 4.4)
+
+export function getSiteModels(
+  group: string,
+  query: string,
+  options?: ReadOptions
+) {
+  const params: Record<string, unknown> = {}
+  if (group) params.audit_group = group
+  if (query) params.q = query
+  return readData<SiteModelList>(
+    `${BASE}/site-models`,
+    freshParams(options, params)
+  )
+}
+
+export function bulkAddTargets(body: BulkTargetsRequest) {
+  return write<BulkTargetsResult>('post', `${BASE}/audit-targets/bulk`, body)
+}
+
+export function enableReadyTargets(ids?: number[]) {
+  return write<EnableReadyResult>(
+    'post',
+    `${BASE}/audit-targets/enable-ready`,
+    ids && ids.length > 0 ? { ids } : {}
+  )
+}
+
+// Catalog and one-click setup (spec 4.5)
+
+export function searchCatalog(query: string, vendor: string, limit = 20) {
+  const params: Record<string, unknown> = { limit }
+  if (query) params.q = query
+  if (vendor) params.vendor = vendor
+  return readData<CatalogSearch>(`${BASE}/catalog/models`, params)
+}
+
+export function proposeSetup(names: string[], auditGroup: string) {
+  return write<ProposeResult>('post', `${BASE}/quick-setup/propose`, {
+    names,
+    audit_group: auditGroup,
+  }).then((res) => res.data as ProposeResult)
+}
+
+export function applySetup(body: ApplySetupRequest) {
+  return write<ApplySetupResult>('post', `${BASE}/quick-setup/apply`, body)
+}
+
+/**
+ * Starts or queues the confirmed plans. Not run through
+ * requireServerSuccess: a changed estimate answers `success: false` with the
+ * new plans in `data.plans`, which the dialog shows for another
+ * confirmation.
+ */
+export async function registerSetup(body: RegisterRequest) {
+  const res = await api.post<
+    ApiEnvelope<RegisterResult | { plans?: RegistrationPlan[] }>
+  >(`${BASE}/quick-setup/register`, body)
+  return res.data
+}
+
+export function getRegistrationQueue(options?: ReadOptions) {
+  return readData<RegistrationQueueEntry[]>(
+    `${BASE}/registration-queue`,
+    freshParams(options)
+  )
+}
+
+export function removeRegistrationQueueEntry(id: number) {
+  return write<unknown>('delete', `${BASE}/registration-queue/${id}`)
+}
+
+// Setup status (spec 4.6)
+
+export function getSetup() {
+  return readData<SetupStatus>(`${BASE}/setup`)
+}
+
+// Quick checks (spec 4.7)
+
+export function getQuickChecks(params: QuickCheckListParams) {
+  const query: Record<string, unknown> = {
+    p: params.page,
+    page_size: params.pageSize,
+  }
+  if (params.targetId) query.target_id = params.targetId
+  if (params.status) query.status = params.status
+  return readData<PageData<QuickCheckView>>(`${BASE}/quick-checks`, query)
+}
+
+export function getQuickChecksLatest(options?: ReadOptions) {
+  return readData<QuickCheckLatest[]>(
+    `${BASE}/quick-checks/latest`,
+    freshParams(options)
+  )
+}
+
+export function getQuickCheck(id: number) {
+  return readData<QuickCheckView>(`${BASE}/quick-checks/${id}`)
+}
+
+export function estimateQuickChecks(body: QuickCheckEstimateRequest) {
+  return write<QuickCheckEstimate>(
+    'post',
+    `${BASE}/quick-checks/estimate`,
+    body
+  ).then((res) => res.data as QuickCheckEstimate)
+}
+
+/**
+ * Queues quick checks. Not run through requireServerSuccess: a changed
+ * estimate answers `success: false` with the new estimate in `data`, which
+ * the cost dialog shows for another confirmation.
+ */
+export async function startQuickChecks(body: StartQuickChecksRequest) {
+  const res = await api.post<
+    ApiEnvelope<StartQuickChecksResult | QuickCheckEstimate>
+  >(`${BASE}/quick-checks`, body)
+  return res.data
+}
+
+export function cancelQuickCheck(id: number) {
+  return write<unknown>('post', `${BASE}/quick-checks/${id}/cancel`)
 }

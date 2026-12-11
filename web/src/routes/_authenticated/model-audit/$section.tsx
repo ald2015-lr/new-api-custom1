@@ -38,6 +38,9 @@ const modelAuditSearchSchema = z.object({
   aPageSize: z.number().optional().catch(20),
   iPage: z.number().optional().catch(1),
   iPageSize: z.number().optional().catch(20),
+  qTarget: z.number().optional().catch(undefined),
+  qPage: z.number().optional().catch(1),
+  qPageSize: z.number().optional().catch(20),
 })
 
 export const Route = createFileRoute('/_authenticated/model-audit/$section')({

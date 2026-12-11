@@ -99,6 +99,7 @@ export const targetFormSchema = z
       .max(MAX_INTERVAL_DAYS, 'Enter a whole number from 0 to 30'),
     auditProtocol: z.enum(['', ...AUDIT_PROTOCOLS]),
     enabled: z.boolean(),
+    quickCheck: z.boolean(),
   })
   .superRefine((values, ctx) => {
     if (values.auditProtocol === 'gemini' && !geminiNameValid(values.name)) {
@@ -112,17 +113,6 @@ export const targetFormSchema = z
 
 export type TargetFormValues = z.infer<typeof targetFormSchema>
 
-export const EMPTY_TARGET_FORM: TargetFormValues = {
-  name: '',
-  auditGroup: '',
-  baselineModelKey: '',
-  relay: false,
-  auditsPerDay: 0,
-  auditIntervalDays: 0,
-  auditProtocol: '',
-  enabled: true,
-}
-
 /** The form values of a stored target. */
 export function targetFormValues(target: AuditTarget): TargetFormValues {
   const protocol = AUDIT_PROTOCOLS.find((p) => p === target.audit_protocol)
@@ -135,23 +125,7 @@ export function targetFormValues(target: AuditTarget): TargetFormValues {
     auditIntervalDays: target.audit_interval_days,
     auditProtocol: protocol ?? '',
     enabled: target.enabled,
-  }
-}
-
-/** A create request: the site name is both the model key and public name. */
-export function createTargetRequest(
-  values: TargetFormValues
-): AuditTargetRequest {
-  return {
-    model_key: values.name,
-    public_name: values.name,
-    baseline_model_key: values.baselineModelKey,
-    relay: values.relay,
-    audit_group: values.auditGroup,
-    audits_per_day: values.auditsPerDay,
-    audit_interval_days: values.auditIntervalDays,
-    audit_protocol: values.auditProtocol,
-    enabled: values.enabled,
+    quickCheck: target.quick_check === true,
   }
 }
 
@@ -181,7 +155,17 @@ export function changedTargetMembers(
   if (values.auditProtocol !== target.audit_protocol) {
     changes.audit_protocol = values.auditProtocol
   }
-  if (values.enabled !== target.enabled) changes.enabled = values.enabled
+  if (values.enabled !== target.enabled) {
+    changes.enabled = values.enabled
+    // A name still waiting for its baseline stays saved off, instead of
+    // being refused, while the baseline is not ready (spec 4.4).
+    if (values.enabled && target.pending_enable) {
+      changes.enable_when_ready = true
+    }
+  }
+  if (values.quickCheck !== (target.quick_check === true)) {
+    changes.quick_check = values.quickCheck
+  }
   return changes
 }
 

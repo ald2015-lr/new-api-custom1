@@ -63,6 +63,21 @@ export type PublicModelSummary = {
   last_checked_day: string
   live_alerts_7d: number
   channel_checks_7d: ChannelChecks7d
+  /**
+   * A strong automatic quick-check finding of the last 7 days, sent only
+   * while root shows them; absent on an older server.
+   */
+  quick_check?: PublicQuickCheck | null
+}
+
+/** A strong quick-check finding as users may see it (no channel or cost). */
+export type PublicQuickCheck = {
+  kind: 'other_family' | 'named_other'
+  family: string
+  /** Set for named_other only. */
+  model: string
+  /** UTC date (YYYY-MM-DD) of the finding. */
+  day: string
 }
 
 /** `data` of GET /api/fingerprints/models. */
