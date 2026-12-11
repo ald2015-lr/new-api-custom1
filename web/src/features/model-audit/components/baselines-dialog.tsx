@@ -102,7 +102,7 @@ export function BaselinesDialog(props: BaselinesDialogProps) {
   })
 
   const columns: StaticDataTableColumn<Baseline>[] = [
-    { id: 'id', header: 'ID', cell: (b) => <TableId value={b.id} /> },
+    { id: 'id', header: t('ID'), cell: (b) => <TableId value={b.id} /> },
     {
       id: 'source',
       header: t('Source'),

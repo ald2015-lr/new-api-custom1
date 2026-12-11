@@ -89,11 +89,13 @@ export function RegistrationDialog(props: RegistrationDialogProps) {
     setRunId(null)
   }, [referenceId])
 
-  // The stored defaults: POST /plan calls no upstream.
+  // The stored defaults: POST /plan calls no upstream. Both plan queries
+  // show a refusal in place (the server's message), so they do not toast.
   const defaultsQuery = useQuery({
     queryKey: ['fingerprint', 'plan', referenceId, 'defaults'],
     queryFn: () => planRegistration(referenceId, {}),
     enabled: reference != null,
+    meta: { errorToast: false, errorPage: false },
   })
   const questionsPerBatch = defaultsQuery.data?.fc_questions_per_batch ?? 0
   const current: RegistrationInputs | null =
@@ -119,6 +121,7 @@ export function RegistrationDialog(props: RegistrationDialogProps) {
     queryKey: planKey,
     queryFn: () => planRegistration(referenceId, options ?? {}),
     enabled: reference != null && options != null && runId == null,
+    meta: { errorToast: false, errorPage: false },
   })
   const plan = planQuery.data
 
@@ -160,24 +163,42 @@ export function RegistrationDialog(props: RegistrationDialogProps) {
       : []
   const blockers = plan ? registrationBlockers(plan) : null
 
+  // A refused plan (an option out of the server's bounds) keeps the options
+  // on screen, so root can correct the option it names.
+  let planView = <LoadingState size='sm' />
+  if (planQuery.isError) {
+    planView = (
+      <Alert variant='destructive'>
+        <AlertDescription className='flex flex-wrap items-center gap-2'>
+          {getServerErrorMessage(planQuery.error)}
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={() => void planQuery.refetch()}
+          >
+            {t('Retry')}
+          </Button>
+        </AlertDescription>
+      </Alert>
+    )
+  } else if (plan) {
+    planView = <RegistrationPlanView plan={plan} />
+  }
+
   let body = <LoadingState />
-  if (defaultsQuery.isError || planQuery.isError) {
+  if (defaultsQuery.isError) {
     body = (
       <ErrorState
-        description={getServerErrorMessage(
-          defaultsQuery.error ?? planQuery.error
-        )}
-        onRetry={() => {
-          void defaultsQuery.refetch()
-          void planQuery.refetch()
-        }}
+        description={getServerErrorMessage(defaultsQuery.error)}
+        onRetry={() => void defaultsQuery.refetch()}
       />
     )
   } else if (runId != null) {
     body = (
       <RegistrationProgress
         runId={runId}
-        stepNames={(plan?.steps ?? []).map((step) => step.name)}
+        plannedRequests={plan?.requests ?? 0}
       />
     )
   } else if (current) {
@@ -208,11 +229,7 @@ export function RegistrationDialog(props: RegistrationDialogProps) {
             </AlertDescription>
           </Alert>
         )}
-        {plan ? (
-          <RegistrationPlanView plan={plan} />
-        ) : (
-          <LoadingState size='sm' />
-        )}
+        {planView}
         {plan && !plan.activates && (
           <p className='text-sm'>
             {t('This plan does not activate a baseline.')}

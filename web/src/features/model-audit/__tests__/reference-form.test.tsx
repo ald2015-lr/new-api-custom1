@@ -78,7 +78,10 @@ describe('editing a reference', () => {
   })
 
   it('warns that audits keep the registered profile when the upstream id of a registered model changes', async () => {
-    serve([reference(), DISCRIMINATOR], [{ id: 9, status: 'active' }])
+    serve(
+      [reference(), DISCRIMINATOR],
+      [{ id: 9, reference_id: 5, status: 'active' }]
+    )
     renderWithClient(
       <ReferenceDialog open onOpenChange={vi.fn()} reference={reference()} />
     )
@@ -90,6 +93,29 @@ describe('editing a reference', () => {
     await userEvent.type(upstream, '-001')
 
     expect(await screen.findByText(PROFILE_WARNING)).toBeVisible()
+  })
+
+  it('does not warn about the profile when only another reference of the model has a baseline', async () => {
+    const api = serve(
+      [reference(), DISCRIMINATOR],
+      [{ id: 10, reference_id: 6, status: 'active' }]
+    )
+    renderWithClient(
+      <ReferenceDialog open onOpenChange={vi.fn()} reference={reference()} />
+    )
+    const upstream = await screen.findByRole('textbox', {
+      name: 'OpenRouter model id',
+    })
+    await waitFor(() =>
+      expect(api.get).toHaveBeenCalledWith(
+        `${ADMIN}/baselines`,
+        expect.anything()
+      )
+    )
+
+    await userEvent.type(upstream, '-001')
+
+    expect(screen.queryByText(PROFILE_WARNING)).not.toBeInTheDocument()
   })
 
   it('does not warn about the profile for a model without a baseline', async () => {

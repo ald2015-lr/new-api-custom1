@@ -27,7 +27,14 @@ import type {
   BudgetResponse,
   ModelStatusRow,
 } from '../types'
-import { ADMIN, auditTarget, mockApi, ok, renderWithClient } from './fixtures'
+import {
+  ADMIN,
+  auditTarget,
+  mockApi,
+  ok,
+  refused,
+  renderWithClient,
+} from './fixtures'
 
 const SWITCH_LABEL = 'Show the model status page to users'
 const RELAY_EXPLANATION =
@@ -92,6 +99,8 @@ type Setup = {
   targets?: AuditTarget[]
   budget?: BudgetResponse
   batches?: { layer: string; status: string }[]
+  /** The answer of GET /api/option/ (the stored options by default). */
+  options?: () => unknown
 }
 
 function serve(setup: Setup = {}) {
@@ -117,12 +126,20 @@ function serve(setup: Setup = {}) {
         }),
       [`${ADMIN}/references`]: () => ok([]),
       '/api/channel/models_enabled': () => ok([]),
-      '/api/option/': () =>
-        ok([
-          { key: 'fingerprint_setting.public_status_enabled', value: 'false' },
-          { key: 'fingerprint_setting.daily_e2e_usd_budget', value: '5' },
-          { key: 'fingerprint_setting.daily_reference_usd_budget', value: '2' },
-        ]),
+      '/api/option/':
+        setup.options ??
+        (() =>
+          ok([
+            {
+              key: 'fingerprint_setting.public_status_enabled',
+              value: 'false',
+            },
+            { key: 'fingerprint_setting.daily_e2e_usd_budget', value: '5' },
+            {
+              key: 'fingerprint_setting.daily_reference_usd_budget',
+              value: '2',
+            },
+          ])),
     },
     put: { '/api/option/': () => ok(null) },
   })
@@ -137,7 +154,9 @@ describe('user-page switch', () => {
     const api = serve()
     renderWithClient(<StatusSection />)
     const toggle = await screen.findByRole('switch', { name: SWITCH_LABEL })
-    await waitFor(() => expect(toggle).toBeEnabled())
+    await waitFor(() =>
+      expect(toggle).not.toHaveAttribute('aria-disabled', 'true')
+    )
 
     await userEvent.click(toggle)
     const dialog = await screen.findByRole('alertdialog', {
@@ -159,7 +178,9 @@ describe('user-page switch', () => {
     const api = serve()
     renderWithClient(<StatusSection />)
     const toggle = await screen.findByRole('switch', { name: SWITCH_LABEL })
-    await waitFor(() => expect(toggle).toBeEnabled())
+    await waitFor(() =>
+      expect(toggle).not.toHaveAttribute('aria-disabled', 'true')
+    )
 
     await userEvent.click(toggle)
     const dialog = await screen.findByRole('alertdialog')
@@ -173,6 +194,16 @@ describe('user-page switch', () => {
         value: 'true',
       })
     )
+  })
+
+  it('keeps the switch disabled while the stored setting cannot be read', async () => {
+    const api = serve({ options: () => refused('Internal error') })
+    renderWithClient(<StatusSection />)
+    const toggle = await screen.findByRole('switch', { name: SWITCH_LABEL })
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('/api/option/'))
+    await screen.findByText('Model audits: on')
+
+    expect(toggle).toHaveAttribute('aria-disabled', 'true')
   })
 })
 

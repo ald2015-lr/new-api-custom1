@@ -97,8 +97,12 @@ export function ReferenceDialog(props: ReferenceDialogProps) {
   const others = (referencesQuery.data ?? []).filter(
     (ref) => ref.id !== props.reference?.id
   )
+  // The model key may have baselines of another reference (another source);
+  // only this reference's own baseline keeps its registered profile.
   const hasBaseline = (baselinesQuery.data?.items ?? []).some(
-    (baseline) => baseline.status === 'active' || baseline.status === 'stale'
+    (baseline) =>
+      baseline.reference_id === props.reference?.id &&
+      (baseline.status === 'active' || baseline.status === 'stale')
   )
   const profileWarning =
     !creating &&

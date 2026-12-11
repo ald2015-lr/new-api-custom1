@@ -93,7 +93,9 @@ export function SettingsCard(props: SettingsCardProps) {
       <SettingsSwitchField
         controlId={SWITCH_ID}
         checked={publicStatus}
-        disabled={updateOption.isPending || optionsQuery.isLoading}
+        // Until the stored value is read the switch could show "off" for a
+        // page that is on, so it stays disabled (also when the read failed).
+        disabled={updateOption.isPending || !optionsQuery.data}
         onCheckedChange={(checked) => {
           if (checked) {
             setConfirmOpen(true)

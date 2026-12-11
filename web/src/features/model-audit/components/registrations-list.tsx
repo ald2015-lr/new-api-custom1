@@ -47,7 +47,7 @@ export function RegistrationsList(props: { onOpenRun: (id: number) => void }) {
   const query = useRegistrations()
 
   const columns: StaticDataTableColumn<Run>[] = [
-    { id: 'id', header: 'ID', cell: (run) => <TableId value={run.id} /> },
+    { id: 'id', header: t('ID'), cell: (run) => <TableId value={run.id} /> },
     {
       id: 'model',
       header: t('Model key'),

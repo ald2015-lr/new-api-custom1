@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next'
 
 import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
+import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -35,31 +36,55 @@ import { formatUsd } from '../lib/format'
 
 type RegistrationProgressProps = {
   runId: number
-  /** The plan's step names, the denominator of the bar. */
-  stepNames: string[]
+  /** The plan's estimated requests, the denominator of the bar. */
+  plannedRequests: number
 }
 
-/** A started registration, polled every 5 s while it runs. */
+/**
+ * A started registration, polled every 5 s while it runs. The bar counts the
+ * requests of the completed steps against the plan's estimate and stays
+ * below 100% until the run succeeded, as the server reports its progress:
+ * a run names its steps per round and question, so their count does not
+ * match the plan's steps.
+ */
 export function RegistrationProgress(props: RegistrationProgressProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const runQuery = useRun(props.runId, 5000)
   const run = runQuery.data
-  if (!run) return <LoadingState size='sm' />
+  // Polling stops after a failed read (the failure was toasted); retrying
+  // reads the run again and resumes it.
+  const retry = runQuery.isError ? (
+    <Button
+      type='button'
+      size='sm'
+      variant='outline'
+      onClick={() => void runQuery.refetch()}
+    >
+      {t('Retry')}
+    </Button>
+  ) : null
+  if (!run) return retry ?? <LoadingState size='sm' />
 
   const progress = run.progress ?? {}
-  const completed = progress.completed ?? []
-  const total = Math.max(props.stepNames.length, 1)
-  const percent = Math.min(100, Math.round((completed.length / total) * 100))
+  const planned = Math.max(props.plannedRequests, 1)
+  const done =
+    run.status === 'succeeded'
+      ? planned
+      : Math.min(progress.requests ?? 0, planned - 1)
+  const percent = Math.round((done / planned) * 100)
   const message = progress.error_message
 
   return (
     <div className='space-y-3' aria-live='polite'>
-      <StatusBadge
-        label={codeLabel(t, RUN_STATUSES, run.status)}
-        variant={codeVariant(RUN_STATUSES, run.status)}
-        copyable={false}
-      />
+      <div className='flex flex-wrap items-center gap-2'>
+        <StatusBadge
+          label={codeLabel(t, RUN_STATUSES, run.status)}
+          variant={codeVariant(RUN_STATUSES, run.status)}
+          copyable={false}
+        />
+        {retry}
+      </div>
       <Progress value={percent} aria-label={t('Registration progress')} />
       <dl className='grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]'>
         <dt className='text-muted-foreground'>{t('Current step')}</dt>

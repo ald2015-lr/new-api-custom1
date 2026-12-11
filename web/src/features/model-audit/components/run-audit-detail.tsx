@@ -132,10 +132,14 @@ function layerRows(
 function countList(
   t: TFunction,
   table: CodeTable,
-  counts: Record<string, number> | undefined
+  counts: Record<string, number> | undefined,
+  locale: string | undefined
 ) {
   return Object.entries(counts ?? {})
-    .map(([code, count]) => `${codeLabel(t, table, code)}: ${count}`)
+    .map(
+      ([code, count]) =>
+        `${codeLabel(t, table, code)}: ${formatNumber(count, locale)}`
+    )
     .join(', ')
 }
 
@@ -153,26 +157,29 @@ export function RunAuditDetail(props: { run: Run }) {
     { id: 'p', header: 'p', cell: (row) => formatPValue(row.p, locale) },
     { id: 'detail', header: t('Details'), cell: (row) => row.detail },
   ]
+  const n = (value: number) => formatNumber(value, locale)
   const requests = audit?.requests
   const facts: { label: string; value: string }[] = []
   if (requests) {
     facts.push({
       label: t('Requests'),
       value: [
-        `${t('Planned')}: ${requests.planned}`,
-        `${t('Sent')}: ${requests.sent}`,
-        `${t('Answered')}: ${requests.answered}`,
-        `${t('Invalid')}: ${requests.invalid}`,
-        `${t('Failed')}: ${requests.failed}`,
+        `${t('Planned')}: ${n(requests.planned)}`,
+        `${t('Sent')}: ${n(requests.sent)}`,
+        `${t('Answered')}: ${n(requests.answered)}`,
+        `${t('Invalid')}: ${n(requests.invalid)}`,
+        `${t('Failed')}: ${n(requests.failed)}`,
       ].join(' · '),
     })
     facts.push({
       label: t('Failure classes'),
-      value: countList(t, FAILURE_CLASSES, requests.failure_classes) || '-',
+      value:
+        countList(t, FAILURE_CLASSES, requests.failure_classes, locale) || '-',
     })
     facts.push({
       label: t('Invalid reasons'),
-      value: countList(t, INVALID_REASONS, requests.invalid_reasons) || '-',
+      value:
+        countList(t, INVALID_REASONS, requests.invalid_reasons, locale) || '-',
     })
   }
   facts.push({
@@ -224,12 +231,12 @@ export function RunAuditDetail(props: { run: Run }) {
     const parts = []
     if (kbf) {
       parts.push(
-        `KBF p0 ${formatPValue(kbf.p0_registered, locale)} → ${formatPValue(kbf.p0_remeasured, locale)} (K ${kbf.k}, N ${kbf.n})`
+        `KBF p0 ${formatPValue(kbf.p0_registered, locale)} → ${formatPValue(kbf.p0_remeasured, locale)} (K ${n(kbf.k)}, N ${n(kbf.n)})`
       )
     }
     if (l1) {
       parts.push(
-        `L1 ${l1.valid}/${l1.planned}: ${(l1.changed ?? []).join(', ') || '-'}`
+        `L1 ${n(l1.valid)}/${n(l1.planned)}: ${(l1.changed ?? []).join(', ') || '-'}`
       )
     }
     facts.push({ label: t('Drift check'), value: parts.join(' · ') || '-' })

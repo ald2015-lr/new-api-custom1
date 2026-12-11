@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -98,6 +99,13 @@ export function IncidentDialog(props: IncidentDialogProps) {
     resolver: zodResolver(resolveSchema),
     defaultValues: { note: '' },
   })
+
+  // Notes are public and cannot be deleted: a note typed for one incident
+  // must not stay in the form when another one is opened.
+  useEffect(() => {
+    actionForm.reset()
+    resolveForm.reset()
+  }, [actionForm, resolveForm, props.incidentId])
   const addAction = useAuditMutation({
     mutationFn: (values: ActionValues) =>
       addIncidentAction(id, values.action, values.note),
@@ -247,7 +255,7 @@ export function IncidentDialog(props: IncidentDialogProps) {
     <Dialog
       open={props.incidentId != null}
       onOpenChange={props.onOpenChange}
-      title={t('Audit incidents')}
+      title={t('Incident {{id}}', { id })}
       description={incident?.model_key}
       contentClassName='sm:max-w-3xl'
     >

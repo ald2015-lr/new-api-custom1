@@ -89,7 +89,7 @@ export function RunsSection() {
   const columns: ColumnDef<Run>[] = [
     {
       id: 'id',
-      header: 'ID',
+      header: t('ID'),
       cell: ({ row }) => <TableId value={row.original.id} />,
     },
     {
@@ -172,7 +172,7 @@ export function RunsSection() {
           aria-label={t('Run detail {{id}}', { id: row.original.id })}
           onClick={() => setDetailId(row.original.id)}
         >
-          {t('Details')}
+          {t('Run detail')}
         </Button>
       ),
     },

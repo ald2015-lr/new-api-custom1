@@ -42,7 +42,24 @@ type ServeOptions = {
   /** The estimate of a plan for these options (cost 5 by default). */
   costFor?: (options: RegistrationOptions) => number
   register?: () => unknown
+  /** The answer of GET /runs/900 instead of the running registration. */
+  readRun?: () => unknown
 }
+
+// A run names its steps per question and round, so it completes more steps
+// than the plan lists: 15 of the plan's 60 requests are done.
+const RUNNING = run({
+  id: 900,
+  kind: 'baseline',
+  status: 'running',
+  result: '',
+  decision_reason: '',
+  progress: {
+    current: 'fc_q004',
+    completed: ['fc_generate', 'fc_q001', 'fc_q002', 'fc_q003'],
+    requests: 15,
+  },
+})
 
 /**
  * A fake server: the defaults plan (empty options) answers the method's FC
@@ -54,21 +71,7 @@ function serve(serveOptions: ServeOptions = {}) {
     get: {
       [`${ADMIN}/baselines`]: () =>
         ok({ page: 1, page_size: 100, total: 0, items: [] }),
-      [`${ADMIN}/runs/900`]: () =>
-        ok(
-          run({
-            id: 900,
-            kind: 'baseline',
-            status: 'running',
-            result: '',
-            decision_reason: '',
-            progress: {
-              current: 'fc_generation',
-              completed: ['l1'],
-              requests: 20,
-            },
-          })
-        ),
+      [`${ADMIN}/runs/900`]: serveOptions.readRun ?? (() => ok(RUNNING)),
     },
     post: {
       [PLAN_URL]: ({ body }) => {
@@ -217,6 +220,53 @@ describe('starting a registration', () => {
     )
   })
 
+  it('keeps the options when a plan is refused, so the option can be corrected', async () => {
+    const refusal =
+      'Registration option kbf_target_items must be between 20 and 5000'
+    mockApi({
+      get: {
+        [`${ADMIN}/baselines`]: () =>
+          ok({ page: 1, page_size: 100, total: 0, items: [] }),
+      },
+      post: {
+        [PLAN_URL]: ({ body }) => {
+          const options = (body as { options: RegistrationOptions }).options
+          if (!options.fc_questions) return ok(plan())
+          if ((options.kbf_target_items ?? 20) < 20) {
+            return refused(
+              'Registration option {{name}} must be between {{min}} and {{max}}',
+              { name: 'kbf_target_items', min: 20, max: 5000 }
+            )
+          }
+          return ok(plan({ options, fc_batches_max: 2 }))
+        },
+      },
+    })
+    renderDialog()
+    const items = await screen.findByRole('spinbutton', {
+      name: 'KBF target items',
+    })
+
+    await userEvent.type(items, '5')
+
+    expect(await screen.findByText(refusal)).toBeVisible()
+    expect(screen.getByRole('spinbutton', { name: 'KBF target items' })).toBe(
+      items
+    )
+
+    await userEvent.type(items, '0')
+
+    await waitFor(() =>
+      expect(screen.queryByText(refusal)).not.toBeInTheDocument()
+    )
+    expect(items).toHaveValue(50)
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Start registration' })
+      ).toBeEnabled()
+    )
+  })
+
   it('confirms, registers the shown plan and follows its progress', async () => {
     const api = serve()
     renderDialog()
@@ -243,7 +293,34 @@ describe('starting a registration', () => {
     const progress = await screen.findByRole('progressbar', {
       name: 'Registration progress',
     })
-    expect(progress).toHaveAttribute('aria-valuenow', '50')
+    expect(progress).toHaveAttribute('aria-valuenow', '25')
+  })
+
+  it('offers a retry when the progress cannot be read, and reads it again', async () => {
+    const readRun = vi
+      .fn()
+      .mockReturnValueOnce(
+        refused('Fingerprint run {{id}} was not found', { id: 900 })
+      )
+      .mockReturnValue(ok(RUNNING))
+    serve({ readRun })
+    renderDialog()
+    const start = await screen.findByRole('button', {
+      name: 'Start registration',
+    })
+    await waitFor(() => expect(start).toBeEnabled())
+    await userEvent.click(start)
+    await userEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Continue',
+      })
+    )
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+
+    expect(
+      await screen.findByRole('progressbar', { name: 'Registration progress' })
+    ).toHaveAttribute('aria-valuenow', '25')
   })
 
   it('shows the new plan when the estimate changed and asks again', async () => {

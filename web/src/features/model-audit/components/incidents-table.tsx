@@ -58,7 +58,7 @@ export function IncidentsTable() {
   const columns: ColumnDef<Incident>[] = [
     {
       id: 'id',
-      header: 'ID',
+      header: t('ID'),
       cell: ({ row }) => <TableId value={row.original.id} />,
     },
     {
@@ -103,10 +103,10 @@ export function IncidentsTable() {
         <Button
           size='sm'
           variant='ghost'
-          aria-label={t('Incident {{id}}', { id: row.original.id })}
           onClick={() => setOpenId(row.original.id)}
         >
           {t('Details')}
+          <span className='sr-only'> #{row.original.id}</span>
         </Button>
       ),
     },

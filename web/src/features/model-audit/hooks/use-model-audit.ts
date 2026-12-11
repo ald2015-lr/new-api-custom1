@@ -33,7 +33,13 @@ import {
 } from '@/lib/server-error-message'
 
 import * as auditApi from '../api'
-import type { AlarmListParams, RunListParams } from '../types'
+import type {
+  AlarmListParams,
+  ChannelDiagnosis,
+  PageData,
+  Run,
+  RunListParams,
+} from '../types'
 
 /** Query keys of the model audit console, all under ['fingerprint']. */
 export const modelAuditKeys = {
@@ -93,6 +99,23 @@ export function isRunActive(status: string | undefined) {
   return status !== undefined && ACTIVE_RUN_STATUSES.has(status)
 }
 
+/**
+ * The refetchInterval of a polled query: every pollMs while its data shows
+ * work that has not ended, and not after a failed fetch. The shared query
+ * client toasts each failure, so polling on through an outage would repeat
+ * the toast; the view offers a retry instead, which resumes polling.
+ */
+export function pollWhileActive<TData>(
+  pollMs: number,
+  active: (data: TData) => boolean
+) {
+  return (query: { state: { status: string; data: TData | undefined } }) => {
+    const data = query.state.data
+    if (query.state.status === 'error' || data === undefined) return false
+    return active(data) ? pollMs : false
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Queries
 // ---------------------------------------------------------------------------
@@ -140,8 +163,9 @@ export function useRun(id: number | null, pollMs: number) {
     queryKey: modelAuditKeys.runDetail(id ?? 0),
     queryFn: () => auditApi.getRun(id ?? 0),
     enabled: id != null,
-    refetchInterval: (query) =>
-      isRunActive(query.state.data?.status) ? pollMs : false,
+    refetchInterval: pollWhileActive<Run>(pollMs, (run) =>
+      isRunActive(run.status)
+    ),
   })
 }
 
@@ -150,8 +174,9 @@ export function useTargetChannels(id: number | null) {
     queryKey: modelAuditKeys.targetChannelList(id ?? 0),
     queryFn: () => auditApi.getTargetChannels(id ?? 0),
     enabled: id != null,
-    refetchInterval: (query) =>
-      query.state.data?.some((run) => isRunActive(run.status)) ? 10_000 : false,
+    refetchInterval: pollWhileActive<ChannelDiagnosis[]>(10_000, (runs) =>
+      runs.some((run) => isRunActive(run.status))
+    ),
   })
 }
 
@@ -171,12 +196,18 @@ export function useReferences() {
   })
 }
 
-/** The 20 newest registrations, to follow one after its dialog closed. */
+/**
+ * The 20 newest registrations, to follow one after its dialog closed;
+ * polled while one of them has not ended.
+ */
 export function useRegistrations() {
   return useQuery({
     queryKey: modelAuditKeys.registrations,
     queryFn: () =>
       auditApi.getRuns({ kind: 'baseline', page: 1, pageSize: 20 }),
+    refetchInterval: pollWhileActive<PageData<Run>>(10_000, (page) =>
+      (page.items ?? []).some((run) => isRunActive(run.status))
+    ),
   })
 }
 
