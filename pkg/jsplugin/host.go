@@ -44,6 +44,8 @@ var reservedRouteNamespaces = []string{
 	"/dashboard",
 	"/errors",
 	"/keys",
+	"/model-audit",
+	"/model-status",
 	"/models",
 	"/playground",
 	"/profile",
