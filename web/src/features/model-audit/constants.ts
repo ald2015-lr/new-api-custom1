@@ -413,6 +413,20 @@ export const PASSIVE_METRICS: CodeTable = {
   tps_ns: { labelKey: 'Tokens per second (non-streamed)' },
 }
 
+/** The detectors whose alarms carry a metric after a colon. */
+const METRIC_DETECTORS = new Set(['latency_shift', 'latency_cv'])
+
+/**
+ * The detector values alarms are stored, and filtered, with: a latency
+ * detector once per metric ("latency_shift:ttft").
+ */
+export const PASSIVE_DETECTOR_VALUES = Object.keys(PASSIVE_DETECTORS).flatMap(
+  (detector) =>
+    METRIC_DETECTORS.has(detector)
+      ? Object.keys(PASSIVE_METRICS).map((metric) => `${detector}:${metric}`)
+      : [detector]
+)
+
 /** A detector code, with the metric of a latency detector ("latency_shift:ttft"). */
 export function detectorLabel(t: TFunction, code: string) {
   const [detector, metric] = code.split(':', 2)
@@ -478,6 +492,10 @@ export const OVERVIEW_WARNINGS: CodeTable = {
   target_name_invalid_for_protocol: {
     labelKey:
       'A site name cannot be sent on the Gemini path; its audits are skipped',
+  },
+  restricted_names_in_public_log: {
+    labelKey:
+      'The public log names site names that not every user group serves',
   },
 }
 

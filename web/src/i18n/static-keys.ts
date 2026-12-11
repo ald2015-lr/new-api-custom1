@@ -1616,6 +1616,7 @@ export const STATIC_I18N_KEYS = [
   'Target disabled',
   'Target skipped',
   'The active method has no audit suite',
+  'The public log names site names that not every user group serves',
   'The public log publishes the verdicts of relay names',
   'This line goes through a relay that adds its own instructions, so this page does not show whether it matches the official model.',
   'Time to first token',

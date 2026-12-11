@@ -75,14 +75,24 @@ export function SettingsCard(props: SettingsCardProps) {
 
   return (
     <section className='bg-card space-y-3 rounded-lg border p-4'>
-      <ul className='text-sm'>
-        <li>{auditsOn ? t('Model audits: on') : t('Model audits: off')}</li>
-        <li>
-          {publicLogOn
-            ? t('Public transparency log: on')
-            : t('Public transparency log: off')}
-        </li>
-      </ul>
+      {/* Until the overview is read the state is unknown, not "off". */}
+      {props.overview && (
+        <ul className='text-sm'>
+          <li>{auditsOn ? t('Model audits: on') : t('Model audits: off')}</li>
+          <li>
+            {publicLogOn
+              ? t('Public transparency log: on')
+              : t('Public transparency log: off')}
+          </li>
+        </ul>
+      )}
+      {publicLogOn && (
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'The public log names every audited model and its verdicts, whatever the user page shows.'
+          )}
+        </p>
+      )}
       {relayInPublicLog && (
         <Alert variant='destructive'>
           <AlertDescription>

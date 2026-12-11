@@ -479,6 +479,19 @@ describe('a 403 after the page was turned off', () => {
   })
 })
 
+describe('page scope', () => {
+  it('says that each model is audited through one user group', async () => {
+    serve([[summary({})]])
+    renderPage()
+
+    expect(
+      await screen.findByText(
+        'Each model is audited through one user group; requests through other groups may be served by other channels.'
+      )
+    ).toBeVisible()
+  })
+})
+
 describe('root visibility banner', () => {
   it.each([
     [true, 'Users can see this page.'],

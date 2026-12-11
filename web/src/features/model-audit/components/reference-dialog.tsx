@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -63,9 +63,10 @@ type ReferenceDialogProps = {
 export function ReferenceDialog(props: ReferenceDialogProps) {
   const { t } = useTranslation()
   const creating = props.reference == null
-  const formId = creating
-    ? 'fp-reference-create'
-    : `fp-reference-${props.reference?.id}`
+  // Unique per dialog: a stacked "Create discriminator" dialog is another
+  // create dialog, and its Save button must submit its own form.
+  const instanceId = useId()
+  const formId = `fp-reference-${instanceId}`
   const referencesQuery = useReferences()
   const baselinesQuery = useBaselines(props.reference?.model_key ?? null)
   const [discriminatorPrefill, setDiscriminatorPrefill] =

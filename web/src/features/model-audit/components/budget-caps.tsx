@@ -23,6 +23,8 @@ import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
 
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -104,7 +106,13 @@ export function BudgetCaps() {
     form.reset({ e2e: storedE2E, reference: storedReference })
   }, [form, storedE2E, storedReference])
 
-  if (!budget) return null
+  if (!budget) {
+    return budgetQuery.isError ? (
+      <ErrorState onRetry={() => void budgetQuery.refetch()} />
+    ) : (
+      <LoadingState />
+    )
+  }
 
   if (budget.unit === 'tokens') {
     const pools = [

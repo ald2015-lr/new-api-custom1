@@ -288,6 +288,66 @@ describe('budget and log state', () => {
     ).toHaveValue(2)
   })
 
+  it('shows no audit or log state while the overview cannot be read', async () => {
+    mockApi({
+      get: {
+        [`${ADMIN}/status`]: () => refused('Internal error'),
+        [`${ADMIN}/audit-targets`]: () => ok([auditTarget()]),
+        [`${ADMIN}/model-status`]: () => ok([statusRow()]),
+        [`${ADMIN}/budget`]: () => ok(budget()),
+        [`${ADMIN}/references`]: () => ok([]),
+        '/api/channel/models_enabled': () => ok([]),
+        '/api/option/': () => ok([]),
+      },
+    })
+    renderWithClient(<StatusSection />)
+
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(screen.queryByText('Model audits: off')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Public transparency log: off')
+    ).not.toBeInTheDocument()
+  })
+
+  it('offers a retry when the budget cannot be read, and shows the caps once it can', async () => {
+    let budgetAnswers = 0
+    const api = mockApi({
+      get: {
+        [`${ADMIN}/status`]: () => ok(overview()),
+        [`${ADMIN}/audit-targets`]: () => ok([auditTarget()]),
+        [`${ADMIN}/model-status`]: () => ok([statusRow()]),
+        [`${ADMIN}/budget`]: () =>
+          budgetAnswers++ === 0 ? refused('Internal error') : ok(budget()),
+        [`${ADMIN}/references`]: () => ok([]),
+        '/api/channel/models_enabled': () => ok([]),
+        '/api/option/': () => ok([]),
+      },
+    })
+    renderWithClient(<StatusSection />)
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+
+    expect(
+      await screen.findByRole('spinbutton', {
+        name: 'Daily end-to-end budget (USD)',
+      })
+    ).toBeVisible()
+    expect(
+      api.get.mock.calls.filter(([url]) => url === `${ADMIN}/budget`)
+    ).toHaveLength(2)
+  })
+
+  it('notes that a public log names every audited model', async () => {
+    serve({ overview: overview({ public_log_enabled: true }) })
+    renderWithClient(<StatusSection />)
+
+    expect(
+      await screen.findByText(
+        'The public log names every audited model and its verdicts, whatever the user page shows.'
+      )
+    ).toBeVisible()
+  })
+
   it('warns when the public log is on and a relay name is enabled', async () => {
     serve({
       overview: overview({ public_log_enabled: true }),

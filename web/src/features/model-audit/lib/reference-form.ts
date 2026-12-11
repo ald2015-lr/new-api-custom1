@@ -201,7 +201,8 @@ function sameIds(a: string[], b: string[]) {
  * The members of an edit that changed. `reasoning` goes only when its box
  * changed, `upstream_model` only when its field changed, `params_profile`
  * only when the advanced editor is used and its text changed: sending
- * `reasoning` would reset the stored profile (spec 6.3).
+ * `reasoning` resets the stored profile to the default (spec 6.3), so a
+ * non-empty upstream model goes with it, or the reset would drop it.
  */
 export function changedReferenceMembers(
   initial: ReferenceFormValues,
@@ -229,7 +230,10 @@ export function changedReferenceMembers(
   if (values.reasoning !== initial.reasoning) {
     changes.reasoning = values.reasoning
   }
-  if (values.upstreamModel !== initial.upstreamModel) {
+  if (
+    values.upstreamModel !== initial.upstreamModel ||
+    (changes.reasoning !== undefined && values.upstreamModel !== '')
+  ) {
     changes.upstream_model = values.upstreamModel
   }
   return changes

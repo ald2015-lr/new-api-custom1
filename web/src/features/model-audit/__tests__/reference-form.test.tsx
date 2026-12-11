@@ -77,6 +77,25 @@ describe('editing a reference', () => {
     })
   })
 
+  it('keeps the OpenRouter model id when only the reasoning box changes, as the server resets the profile then', async () => {
+    const api = serve([reference(), DISCRIMINATOR])
+    renderWithClient(
+      <ReferenceDialog open onOpenChange={vi.fn()} reference={reference()} />
+    )
+    const reasoning = await screen.findByRole('checkbox', {
+      name: 'Reasoning model',
+    })
+
+    await userEvent.click(reasoning)
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(api.put).toHaveBeenCalled())
+    expect(api.put).toHaveBeenCalledWith(`${ADMIN}/references/5`, {
+      reasoning: false,
+      upstream_model: 'google/gemini-3.8-flash',
+    })
+  })
+
   it('warns that audits keep the registered profile when the upstream id of a registered model changes', async () => {
     serve(
       [reference(), DISCRIMINATOR],
@@ -156,6 +175,64 @@ describe('editing a reference', () => {
 
     await screen.findByRole('textbox', { name: 'OpenRouter model id' })
     expect(screen.queryByText(DISCRIMINATOR_NOTICE)).not.toBeInTheDocument()
+  })
+})
+
+describe('creating a discriminator from the reference form', () => {
+  it('saves the stacked dialog through its own form and leaves the parent form open', async () => {
+    const api = mockApi({
+      get: {
+        [`${ADMIN}/references`]: () => ok([]),
+        [`${ADMIN}/baselines`]: () => page([]),
+      },
+      post: {
+        [`${ADMIN}/references`]: () => ok(DISCRIMINATOR),
+      },
+    })
+    const onOpenChange = vi.fn()
+    renderWithClient(
+      <ReferenceDialog
+        open
+        onOpenChange={onOpenChange}
+        reference={null}
+        prefill={{ modelKey: 'parent-model', vendor: 'google' }}
+      />
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Create discriminator' })
+    )
+    const stacked = (await screen.findAllByRole('dialog')).at(-1) as HTMLElement
+    await userEvent.type(
+      within(stacked).getByRole('textbox', { name: 'Model key' }),
+      'gemini-3.8-flash-lite'
+    )
+    await userEvent.type(
+      within(stacked).getByLabelText('API key'),
+      'sk-or-synthetic-key'
+    )
+    for (const name of [
+      'Input price per million tokens (USD)',
+      'Output price per million tokens (USD)',
+    ]) {
+      const price = within(stacked).getByRole('spinbutton', { name })
+      await userEvent.clear(price)
+      await userEvent.type(price, '0.1')
+    }
+    await userEvent.click(within(stacked).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(1))
+    expect(api.post).toHaveBeenCalledWith(
+      `${ADMIN}/references`,
+      expect.objectContaining({
+        model_key: 'gemini-3.8-flash-lite',
+        role: 'discriminator',
+      })
+    )
+    await waitFor(() => expect(screen.getAllByRole('dialog')).toHaveLength(1))
+    expect(onOpenChange).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox', { name: 'Model key' })).toHaveValue(
+      'parent-model'
+    )
   })
 })
 

@@ -129,10 +129,11 @@ describe('adding a site name', () => {
 
     await typeName('[Build]gemini-3.8-flash')
     const useFlash = await screen.findByRole('button', {
-      name: 'Use gemini-3.8-flash',
+      name: 'Use this key: gemini-3.8-flash',
     })
+    expect(useFlash).toHaveTextContent('Use this key')
     expect(
-      screen.getByRole('button', { name: 'Use gemini-3.8-pro' })
+      screen.getByRole('button', { name: 'Use this key: gemini-3.8-pro' })
     ).toBeVisible()
     const baseline = screen.getByRole('textbox', { name: 'Baseline model key' })
     expect(baseline).toHaveValue('')

@@ -30,7 +30,7 @@ import { formatTimestampToDate } from '@/lib/format'
 
 import {
   PASSIVE_ACTIONS,
-  PASSIVE_DETECTORS,
+  PASSIVE_DETECTOR_VALUES,
   PURITY_FLAGS,
   codeLabel,
   detectorLabel,
@@ -156,9 +156,9 @@ export function PassiveAlarmsTable() {
           onChange={(event) => setFilter('aDetector', event.target.value)}
         >
           <NativeSelectOption value=''>{t('All')}</NativeSelectOption>
-          {Object.keys(PASSIVE_DETECTORS).map((code) => (
+          {PASSIVE_DETECTOR_VALUES.map((code) => (
             <NativeSelectOption key={code} value={code}>
-              {codeLabel(t, PASSIVE_DETECTORS, code)}
+              {detectorLabel(t, code)}
             </NativeSelectOption>
           ))}
         </NativeSelect>

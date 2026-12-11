@@ -67,6 +67,11 @@ export function ModelStatus() {
             </p>
             <p>
               {t(
+                'Each model is audited through one user group; requests through other groups may be served by other channels.'
+              )}
+            </p>
+            <p>
+              {t(
                 'This page refreshes every minute; audits run on a schedule. Dates are in UTC.'
               )}
             </p>

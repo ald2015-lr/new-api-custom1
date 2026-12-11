@@ -207,7 +207,9 @@ export function SuggestionPanel(props: SuggestionPanelProps) {
                 type='button'
                 size='sm'
                 variant='outline'
-                aria-label={t('Use {{key}}', {
+                // The name starts with the visible text (WCAG 2.5.3) and
+                // tells the suggestions apart.
+                aria-label={t('Use this key: {{key}}', {
                   key: suggestion.baseline_model_key,
                 })}
                 onClick={() => props.onUseKey(suggestion.baseline_model_key)}

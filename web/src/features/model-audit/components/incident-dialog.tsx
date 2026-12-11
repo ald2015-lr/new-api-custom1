@@ -17,11 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   StaticDataTable,
   type StaticDataTableColumn,
@@ -81,6 +82,11 @@ const resolveSchema = z.object({
 })
 type ResolveValues = z.infer<typeof resolveSchema>
 
+/** A validated submit that waits for root's confirmation. */
+type PendingSubmit =
+  | { kind: 'action'; values: ActionValues }
+  | { kind: 'resolve'; values: ResolveValues }
+
 type IncidentDialogProps = {
   incidentId: number | null
   onOpenChange: (open: boolean) => void
@@ -99,12 +105,16 @@ export function IncidentDialog(props: IncidentDialogProps) {
     resolver: zodResolver(resolveSchema),
     defaultValues: { note: '' },
   })
+  // Both writes are public log entries that cannot be deleted, and a
+  // resolve cannot be undone: each is confirmed first.
+  const [pending, setPending] = useState<PendingSubmit | null>(null)
 
   // Notes are public and cannot be deleted: a note typed for one incident
   // must not stay in the form when another one is opened.
   useEffect(() => {
     actionForm.reset()
     resolveForm.reset()
+    setPending(null)
   }, [actionForm, resolveForm, props.incidentId])
   const addAction = useAuditMutation({
     mutationFn: (values: ActionValues) =>
@@ -120,6 +130,17 @@ export function IncidentDialog(props: IncidentDialogProps) {
     errorMessage: 'Save failed',
   })
   const incident = query.data
+
+  const confirmPending = () => {
+    if (pending?.kind === 'action') {
+      addAction.mutate(pending.values, {
+        onSuccess: () => actionForm.reset(),
+        onSettled: () => setPending(null),
+      })
+    } else if (pending?.kind === 'resolve') {
+      resolve.mutate(pending.values, { onSettled: () => setPending(null) })
+    }
+  }
 
   const columns: StaticDataTableColumn<IncidentActionEntry>[] = [
     {
@@ -167,9 +188,7 @@ export function IncidentDialog(props: IncidentDialogProps) {
             onSubmit={(event) => {
               event.stopPropagation()
               void actionForm.handleSubmit((values) =>
-                addAction.mutate(values, {
-                  onSuccess: () => actionForm.reset(),
-                })
+                setPending({ kind: 'action', values })
               )(event)
             }}
           >
@@ -218,7 +237,7 @@ export function IncidentDialog(props: IncidentDialogProps) {
               onSubmit={(event) => {
                 event.stopPropagation()
                 void resolveForm.handleSubmit((values) =>
-                  resolve.mutate(values)
+                  setPending({ kind: 'resolve', values })
                 )(event)
               }}
             >
@@ -260,6 +279,31 @@ export function IncidentDialog(props: IncidentDialogProps) {
       contentClassName='sm:max-w-3xl'
     >
       {content}
+      <ConfirmDialog
+        open={pending != null}
+        onOpenChange={(open) => {
+          if (!open) setPending(null)
+        }}
+        title={
+          pending?.kind === 'resolve'
+            ? t('Resolve this incident?')
+            : t('Add this action to the incident?')
+        }
+        desc={
+          pending?.kind === 'resolve'
+            ? t(
+                'Resolving cannot be undone. The note is published in the transparency log and cannot be deleted.'
+              )
+            : t(
+                'The action and its note are published in the transparency log and cannot be deleted.'
+              )
+        }
+        confirmText={
+          pending?.kind === 'resolve' ? t('Resolve incident') : t('Add action')
+        }
+        isLoading={addAction.isPending || resolve.isPending}
+        handleConfirm={confirmPending}
+      />
     </Dialog>
   )
 }
