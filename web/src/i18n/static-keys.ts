@@ -1404,6 +1404,8 @@ export const STATIC_I18N_KEYS = [
   'No audit account for group {{group}}',
   'The estimate changed to {{amount}} USD; confirm again',
   'Not enough quick-check budget today: {{left}} USD left, {{needed}} USD needed',
+  'Not enough quick-check token budget today: {{left}} tokens left, {{needed}} tokens needed',
+  'Reference prices must be above 0 while the daily caps are in USD',
   'Nothing to check: {{reason}}',
   'Quick checks queued: {{count}}',
   'Quick check {{id}} was not found',
