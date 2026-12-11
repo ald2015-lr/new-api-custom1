@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
@@ -60,6 +61,12 @@ const (
 	// Gemini path with a public name that cannot be sent there, so its
 	// audits are skipped (AuditGateNameInvalidForProtocol).
 	OverviewWarningTargetNameInvalid = "target_name_invalid_for_protocol"
+	// OverviewWarningRestrictedNamesPublicLog: public_log_enabled is on and
+	// an enabled target keyed by its site name has a name that some user
+	// group does not serve. The log names the model key of every audit, so
+	// anyone can read that name and its verdicts, though the user summary
+	// hides it from users who cannot call it through the target's group.
+	OverviewWarningRestrictedNamesPublicLog = "restricted_names_in_public_log"
 )
 
 // Values of AdminOverview.Fillers.
@@ -258,6 +265,29 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 	}
 
+	// A public log names every audited model key; a target keyed by its
+	// site name puts that name there.
+	restrictedInLog := false
+	if s.PublicLogEnabled {
+		var names, groups []string
+		for i := range targets {
+			if targets[i].ModelKey == targets[i].PublicName {
+				names = append(names, targets[i].PublicName)
+			}
+		}
+		// The "auto" group routes through the others and serves nothing.
+		for group := range setting.GetUserUsableGroupsCopy() {
+			if group != "auto" {
+				groups = append(groups, group)
+			}
+		}
+		missing, err := model.ListFpModelsNotServedByEveryGroup(names, groups)
+		if err != nil {
+			return o, err
+		}
+		restrictedInLog = len(missing) > 0
+	}
+
 	// Today's ledger of every pool, with the caps in force.
 	day := BudgetDayStart(now)
 	days, err := model.ListFpBudgetDays(day, day)
@@ -354,6 +384,7 @@ func BuildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		{everyNDays && !hasInterval, OverviewWarningIntervalNeedsMethod},
 		{s.PublicLogEnabled && relayTargets, OverviewWarningRelayPublicLog},
 		{nameInvalid, OverviewWarningTargetNameInvalid},
+		{restrictedInLog, OverviewWarningRestrictedNamesPublicLog},
 	} {
 		if w.on {
 			o.Warnings = append(o.Warnings, w.code)

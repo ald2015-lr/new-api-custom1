@@ -15607,25 +15607,21 @@ func TestSharedBaselineTargets(t *testing.T) {
 	})
 
 	t.Run("the use cap holds across names", func(t *testing.T) {
+		// The starts of [A] and [B] both found fc[0] eligible with one use
+		// left; each counts the use in its own start transaction, and only
+		// the first is granted it.
 		setUses(f.kbf, 0, 0, 0)
-		setUses(f.fc, maxUses-1, 0, maxUses)
-		first := newRun(a, model.FpRunKindE2E)
-		require.True(t, start(first).Started)
-		firstIDs, err := runBatchIDs(getFpRun(t, first.Id))
-		require.NoError(t, err)
-		second := newRun(b, model.FpRunKindE2E)
-		out := start(second)
-		if out.Started {
-			ids, err := runBatchIDs(getFpRun(t, second.Id))
-			require.NoError(t, err)
-			assert.NotEqual(t, f.fc[2], ids[1], "a used-up batch is not drawn")
-		} else {
-			assert.Equal(t, StartOutcome{Cancelled: true, Reason: AuditGateBankLow}, out)
-			assert.Equal(t, f.fc[0], firstIDs[1], "refused only when [A] took the batch at its last use")
+		setUses(f.fc, maxUses-1, 0, 0)
+		var granted []bool
+		for range 2 {
+			require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+				ok, err := IncrementFpProbeBatchUses(tx, f.fc[0])
+				granted = append(granted, ok)
+				return err
+			}))
 		}
-		for id, n := range batchUses(t) {
-			assert.LessOrEqual(t, n, maxUses, "batch %s", id)
-		}
+		assert.Equal(t, []bool{true, false}, granted)
+		assert.Equal(t, maxUses, batchUses(t)[f.fc[0]])
 	})
 
 	t.Run("bank_low: one notice per baseline at the summed rate", func(t *testing.T) {
@@ -15814,6 +15810,7 @@ func TestRelayTargets(t *testing.T) {
 	})
 
 	t.Run("overview warnings", func(t *testing.T) {
+		require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
 		warnings := func() []string {
 			t.Helper()
 			overview, err := BuildAdminOverview(ctx, now)
@@ -15828,7 +15825,27 @@ func TestRelayTargets(t *testing.T) {
 		assert.NotContains(t, warnings(), OverviewWarningRelayPublicLog, "a disabled relay name is not audited")
 		require.NoError(t, model.UpdateFpAuditTarget(relay.Id, map[string]any{"enabled": true, "relay": false}))
 		assert.NotContains(t, warnings(), OverviewWarningRelayPublicLog)
+
+		// The log names the site names of the per-name targets [A] and [R]
+		// (the fixture's target is keyed by its real model): the warning
+		// shows while one of them is not served in every usable group.
+		previousGroups := setting.UserUsableGroups2JSONString()
+		t.Cleanup(func() { require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousGroups)) })
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default group","vip":"VIP group","auto":"Auto"}`))
+		for _, ability := range []model.Ability{
+			{Group: "default", Model: "[A]model-a", ChannelId: 1, Enabled: true},
+			{Group: "vip", Model: "[A]model-a", ChannelId: 2, Enabled: true},
+			{Group: "default", Model: "[R]model-a", ChannelId: 1, Enabled: true},
+			{Group: "vip", Model: "[R]model-a", ChannelId: 2, Enabled: false},
+		} {
+			require.NoError(t, model.DB.Create(&ability).Error)
+		}
+		assert.Contains(t, warnings(), OverviewWarningRestrictedNamesPublicLog, "group vip does not serve [R]")
+		require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", 2).Update("enabled", true).Error)
+		assert.NotContains(t, warnings(), OverviewWarningRestrictedNamesPublicLog, "every group but auto serves both names")
+		require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ? AND model = ?", 2, "[R]model-a").Update("enabled", false).Error)
 		setFingerprintOptions(t, map[string]string{"public_log_enabled": "false"})
+		assert.NotContains(t, warnings(), OverviewWarningRestrictedNamesPublicLog, "the log is not public")
 		assert.NotContains(t, warnings(), OverviewWarningTargetNameInvalid)
 	})
 
@@ -15908,6 +15925,9 @@ func TestPublicModelSummaries(t *testing.T) {
 	targets := map[string]*model.FpAuditTarget{}
 	for _, name := range []string{"[A]model-a", "[B]model-a", "[C]model-a", "[D]model-a", "[N]model-a", "[R]model-a", "[X]model-a"} {
 		target := &model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: "model-a", Enabled: true, Relay: name == "[R]model-a"}
+		if name == "[C]model-a" {
+			target.AuditGroup = "vip"
+		}
 		require.NoError(t, model.CreateFpAuditTarget(target))
 		targets[name] = target
 	}
@@ -15965,20 +15985,21 @@ func TestPublicModelSummaries(t *testing.T) {
 	assert.Equal(t, []PublicModelSummary{
 		{Name: "[A]model-a", State: judge.StateConsistent, Reason: "passes_in_window", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 12,
 			PassesInWindow: 12, IndistinguishableFrom: []string{"model-a-lite"}, LastCheckedDay: "2026-12-10", LiveAlerts7d: 1,
-			ChannelChecks7d: ChannelChecksDifference},
+			ChannelChecks7d: ChannelChecksDifference, AuditGroup: auditDefaultGroup},
 		{Name: "[B]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", ReferenceSource: SourceTypeOfficial, AuditsInWindow: 9,
-			PassesInWindow: 4, IndistinguishableFrom: none, LastCheckedDay: "2026-12-09", ChannelChecks7d: ChannelChecksNoDifference},
+			PassesInWindow: 4, IndistinguishableFrom: none, LastCheckedDay: "2026-12-09", ChannelChecks7d: ChannelChecksNoDifference,
+			AuditGroup: auditDefaultGroup},
 		{Name: "[C]model-a", State: judge.StatePendingReview, Reason: "review_pending", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 3,
-			PassesInWindow: 2, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksInconclusive},
+			PassesInWindow: 2, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksInconclusive, AuditGroup: "vip"},
 		{Name: "[D]model-a", State: judge.StateInsufficient, Reason: "baseline_stale", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 1,
-			PassesInWindow: 1, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone},
-		{Name: "[N]model-a", State: PublicStateNotAudited, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone},
+			PassesInWindow: 1, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone, AuditGroup: auditDefaultGroup},
+		{Name: "[N]model-a", State: PublicStateNotAudited, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone, AuditGroup: auditDefaultGroup},
 		{Name: "[R]model-a", Relay: true, State: PublicStateRelay, IndistinguishableFrom: none, LastCheckedDay: "2026-12-10", LiveAlerts7d: 1,
-			ChannelChecks7d: ChannelChecksDifference},
+			ChannelChecks7d: ChannelChecksDifference, AuditGroup: auditDefaultGroup},
 	}, items)
 	encoded, err := common.Marshal(items)
 	require.NoError(t, err)
-	for _, member := range []string{"bank", "budget", "eligible", "model_key", "[X]model-a"} {
+	for _, member := range []string{"bank", "budget", "eligible", "model_key", "[X]model-a", "group", "vip"} {
 		assert.NotContains(t, string(encoded), member)
 	}
 

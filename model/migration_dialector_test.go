@@ -164,6 +164,21 @@ func TestMigrationSchemaStability(t *testing.T) {
 			})
 
 			t.Run("fp_audit_target_columns", func(t *testing.T) {
+				// The subtest drops and recreates the application's own
+				// fp_audit_targets table, so it runs only in a disposable
+				// database: SQLite's temporary file, or a server database
+				// named new_api_migration_test*.
+				if dialect != "sqlite" {
+					query := "SELECT DATABASE()"
+					if dialect == "postgres" {
+						query = "SELECT current_database()"
+					}
+					var name string
+					require.NoError(t, db.Raw(query).Scan(&name).Error)
+					if !strings.HasPrefix(name, "new_api_migration_test") {
+						t.Skipf("the DSN names database %q; this subtest drops fp_audit_targets and needs a database named new_api_migration_test*", name)
+					}
+				}
 				require.NoError(t, db.Migrator().DropTable(&FpAuditTarget{}))
 				t.Cleanup(func() { _ = db.Migrator().DropTable(&FpAuditTarget{}) })
 				require.NoError(t, db.AutoMigrate(&fpAuditTargetBeforeSharedBaselines{}))

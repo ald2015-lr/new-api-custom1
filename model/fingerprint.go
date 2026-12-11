@@ -2235,6 +2235,36 @@ func ListFpAuditTargetsTx(tx *gorm.DB, enabledOnly bool) ([]FpAuditTarget, error
 	return targets, err
 }
 
+// ListFpModelsNotServedByEveryGroup returns those of names that some group
+// of groups does not serve through an enabled ability, compared by exact
+// name, in the order of names.
+func ListFpModelsNotServedByEveryGroup(names, groups []string) ([]string, error) {
+	if len(names) == 0 || len(groups) == 0 {
+		return nil, nil
+	}
+	var abilities []Ability
+	if err := DB.Where(map[string]any{"group": groups, "model": names, "enabled": true}).Find(&abilities).Error; err != nil {
+		return nil, err
+	}
+	served := make(map[string]map[string]bool, len(names))
+	for _, a := range abilities {
+		if served[a.Model] == nil {
+			served[a.Model] = map[string]bool{}
+		}
+		served[a.Model][a.Group] = true
+	}
+	var missing []string
+	for _, name := range names {
+		for _, group := range groups {
+			if !served[name][group] {
+				missing = append(missing, name)
+				break
+			}
+		}
+	}
+	return missing, nil
+}
+
 // DeleteFpAuditTarget deletes a target unless a pending or running run
 // audits it: the refusal is a *common.Message with the key of
 // ErrFpAuditTargetBusy. Deleting an id that does not exist is not an error.

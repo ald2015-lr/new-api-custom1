@@ -70,6 +70,10 @@ type PublicModelSummary struct {
 	LastCheckedDay        string   `json:"last_checked_day"`       // UTC YYYY-MM-DD of LastRunAt; "" when none
 	LiveAlerts7d          int      `json:"live_alerts_7d"`         // passive alarms of the last 7 days
 	ChannelChecks7d       string   `json:"channel_checks_7d"`      // none | no_difference | difference_found | inconclusive
+	// AuditGroup is the user group the target's audits and channel checks
+	// go through. It is never sent: the handler keeps a user's item only
+	// when the user can call the name through that group.
+	AuditGroup string `json:"-"`
 }
 
 // publicSummariesCache is this node's last built summaries.
@@ -106,7 +110,8 @@ func PublicModelSummaries(now int64) ([]PublicModelSummary, int64, error) {
 	since := now - publicSummaryWindowDays*secondsPerDay
 	items := make([]PublicModelSummary, 0, len(targets))
 	for _, t := range targets {
-		item := PublicModelSummary{Name: t.PublicName, Relay: t.Relay, State: PublicStateNotAudited, IndistinguishableFrom: []string{}}
+		item := PublicModelSummary{Name: t.PublicName, Relay: t.Relay, State: PublicStateNotAudited, IndistinguishableFrom: []string{},
+			AuditGroup: auditGroup(&t)}
 		st := byModel[t.ModelKey]
 		switch {
 		case t.Relay:

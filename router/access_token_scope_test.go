@@ -649,16 +649,24 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	for _, target := range []*model.FpAuditTarget{
 		{ModelKey: "[A]model-a", PublicName: "[A]model-a", BaselineModelKey: "model-a", AuditGroup: "default", Enabled: true},
 		{ModelKey: "[H]model-a", PublicName: "[H]model-a", BaselineModelKey: "model-a", Enabled: true, Relay: true},
+		{ModelKey: "[S]model-a", PublicName: "[S]model-a", BaselineModelKey: "model-a", AuditGroup: "hidden", Enabled: true},
+		{ModelKey: "[V]model-a", PublicName: "[V]model-a", BaselineModelKey: "model-a", AuditGroup: "vip", Enabled: true},
 	} {
 		require.NoError(t, model.CreateFpAuditTarget(target))
 	}
 	require.NoError(t, db.Create(&model.FpModelStatus{ModelKey: "[A]model-a", Path: model.FpPathE2E, State: "consistent", Reason: "passes_in_window",
 		BaselineSource: "openrouter", BaselineId: 7, Runs7d: 3, Pass7d: 3, StateLogIndex: model.FpLogIndexNone,
 		Notes: `{"indistinguishable_from":["model-a-lite"],"bank":{"kbf":{"eligible":2}},"budget":{"usd":0.5}}`}).Error)
-	// The user's group (default) can call [A]; only group hidden serves [H].
+	// The user (group default, usable groups default and vip) can call [A]
+	// and [V] through their audit groups; only group hidden serves [H]. [S]
+	// is audited through group hidden, so its verdict covers none of the
+	// channels default sends it to.
 	require.NoError(t, db.Create(&[]model.Ability{
 		{Group: "default", Model: "[A]model-a", ChannelId: 1, Enabled: true},
 		{Group: "hidden", Model: "[H]model-a", ChannelId: 2, Enabled: true},
+		{Group: "default", Model: "[S]model-a", ChannelId: 1, Enabled: true},
+		{Group: "hidden", Model: "[S]model-a", ChannelId: 2, Enabled: true},
+		{Group: "vip", Model: "[V]model-a", ChannelId: 3, Enabled: true},
 	}).Error)
 	_, userToken := createRouterTokenUser(t, db, "fp-models-user", common.RoleCommonUser, "profile:read")
 	_, rootToken := createRouterTokenUser(t, db, "fp-models-root", common.RoleRootUser, "profile:read")
@@ -693,7 +701,7 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		code, a, _ := get("/api/fingerprints/models", userToken)
 		assert.Equal(t, [2]any{http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE"}, [2]any{code, a.Code}, name)
 		code, a, _ = get("/api/fingerprints/models", rootToken)
-		assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a"}}, [2]any{code, names(a)}, name)
+		assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a"}}, [2]any{code, names(a)}, name)
 		code, a, _ = get("/api/fingerprints/models", opsToken)
 		assert.Equal(t, [2]any{http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED"}, [2]any{code, a.Code}, "%s: a root token needs profile:read", name)
 	}
@@ -704,7 +712,7 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	code, a, cache := get("/api/fingerprints/models", userToken)
 	require.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "no-store, no-cache, must-revalidate, private, max-age=0", cache)
-	require.Equal(t, []string{"[A]model-a"}, names(a), "only the names the user's groups can call")
+	require.Equal(t, []string{"[A]model-a", "[V]model-a"}, names(a), "only the names the user can call through their audit group")
 	var keys []string
 	for key := range a.Data.Items[0] {
 		keys = append(keys, key)
@@ -714,7 +722,7 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		"no model_key, notes, channel, cost, batch, baseline_id or audit_group")
 	assert.Equal(t, []any{"model-a-lite"}, a.Data.Items[0]["indistinguishable_from"])
 	code, a, _ = get("/api/fingerprints/models", rootToken)
-	assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a"}}, [2]any{code, names(a)})
+	assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a"}}, [2]any{code, names(a)})
 
 	// /api/status: the page is open only with both switches on.
 	for _, state := range []struct{ enabled, open, want bool }{{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true}} {

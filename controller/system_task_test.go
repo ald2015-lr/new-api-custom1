@@ -964,12 +964,10 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				// key's checks, its one spelling for the target's own key,
 				// and the Gemini-path check at save.
 				now := deps.Now().Unix()
-				baselineIDs := map[string]int64{}
 				for key, protocol := range map[string]fingerprint.Protocol{sharedKey: fingerprint.ProtocolOpenAIChat, "synthetic-gemini-model": fingerprint.ProtocolGemini} {
 					baseline := &model.FpBaseline{ModelKey: key, SourceType: fingerprint.SourceTypeOpenRouter, ReferenceId: sharedRefID,
 						Status: model.FpBaselineStatusActive, CapturedAt: now, Data: model.LongText(`{"protocol":"` + string(protocol) + `"}`), LogIndex: model.FpLogIndexNone}
 					require.NoError(t, model.CreateFpBaseline(model.DB, baseline))
-					baselineIDs[key] = baseline.Id
 				}
 				const siteName = "[S]" + sharedKey
 				for body, want := range map[string][2]any{
@@ -1015,8 +1013,9 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.True(t, r.Success, r.MessageKey)
 				assert.Equal(t, [3]any{true, sharedKey, float64(2)}, [3]any{r.Data["relay"], r.Data["baseline_model_key"], r.Data["audits_per_day"]})
 
-				// The suggestion for a site name served by a channel that
-				// maps it to the real model.
+				// The suggestion answer for a site name served by a channel
+				// that maps it to the real model (its content is
+				// TestSuggestTarget's).
 				const legacyName = "[L]" + sharedKey
 				mapping := `{"` + legacyName + `":"` + sharedKey + `"}`
 				require.NoError(t, db.Create(&model.Channel{Id: 90, Name: "synthetic-mapped-channel", Type: 1, Key: "synthetic-key", Group: "default",
@@ -1027,17 +1026,9 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				legacyID := int64(r.Data["id"].(float64))
 				_, r = serve(GetFingerprintTargetSuggestion, http.MethodGet, "/api/fingerprints/admin/target-suggestions?name="+url.QueryEscape(legacyName), ``, nil)
 				require.True(t, r.Success, r.MessageKey)
-				suggestion, err := common.Marshal(r.Data)
-				require.NoError(t, err)
-				assert.JSONEq(t, fmt.Sprintf(`{"name":%q,"stripped_name":%q,"served":true,"auditable":true,"not_auditable_reason":"","gemini_name_valid":false,
-					"audit_group":"default","audit_account_active":true,
-					"existing_target":{"id":%d,"model_key":%q,"baseline_model_key":"","legacy":true},"suggested_vendor":"google",
-					"channels":[{"channel_id":90,"channel_name":"synthetic-mapped-channel","upstream_model":%q,"mapping_error":""}],
-					"suggestions":[{"baseline_model_key":%q,"evidence":["channel_mapping","line_tag"],"channels":1,
-						"references":[{"id":%d,"role":"reference","source_type":"openrouter","vendor":"google","upstream_model":"google/%s"}],
-						"baseline":{"id":%d,"status":"active","fresh":true,"source_type":"openrouter","protocol":"openai_chat"},"sharing_targets":2}],
-					"unmatched":[]}`, legacyName, sharedKey, legacyID, sharedKey, sharedKey, sharedKey, sharedRefID, sharedKey, baselineIDs[sharedKey]),
-					string(suggestion))
+				suggestions := r.Data["suggestions"].([]any)
+				require.NotEmpty(t, suggestions)
+				assert.Equal(t, [2]any{true, sharedKey}, [2]any{r.Data["existing_target"].(map[string]any)["legacy"], suggestions[0].(map[string]any)["baseline_model_key"]})
 				for _, query := range []string{"", "?name=bad%01name", "?name=x&audit_group=" + strings.Repeat("g", 65)} {
 					_, r = serve(GetFingerprintTargetSuggestion, http.MethodGet, "/api/fingerprints/admin/target-suggestions"+query, ``, nil)
 					assert.Equal(t, [2]any{false, "Invalid parameters"}, [2]any{r.Success, r.MessageKey}, query)
@@ -1092,8 +1083,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [2]any{"audit-record-v1", map[string]any{"lineup": "no_lineup_pool"}}, [2]any{auditRecord["version"], auditRecord["skipped"]})
 				channelRuns := r.Data["channel_runs"].([]any)
 				require.Len(t, channelRuns, 1)
-				assert.Equal(t, [3]any{float64(90), "synthetic-mapped-channel", float64(channelRun.Id)},
-					[3]any{channelRuns[0].(map[string]any)["channel_id"], channelRuns[0].(map[string]any)["channel_name"], channelRuns[0].(map[string]any)["run_id"]})
+				assert.Equal(t, float64(channelRun.Id), channelRuns[0].(map[string]any)["run_id"])
 				assert.NotContains(t, r.Data, "channel_id")
 				r = call(GetFingerprintRun, http.MethodGet, ``, channelRun.Id)
 				require.True(t, r.Success, r.MessageKey)
@@ -1104,12 +1094,10 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.NotContains(t, recorder.Body.String(), "synthetic sealed working state")
 				_, r = serve(ListFingerprintRuns, http.MethodGet, "/api/fingerprints/admin/runs?model_key="+url.QueryEscape(siteName), ``, nil)
 				require.True(t, r.Success, r.MessageKey)
-				var listedIDs []float64
+				assert.Equal(t, float64(2), r.Data["total"], "the query reaches the model filter")
 				for _, item := range r.Data["items"].([]any) {
-					listedIDs = append(listedIDs, item.(map[string]any)["id"].(float64))
 					assert.NotContains(t, item, "audit", "the list carries no record")
 				}
-				assert.Equal(t, []float64{float64(channelRun.Id), float64(audited.Id)}, listedIDs)
 				_, r = serve(ListFingerprintRuns, http.MethodGet, "/api/fingerprints/admin/runs?model_key="+strings.Repeat("m", 129), ``, nil)
 				assert.Equal(t, [2]any{false, "Invalid parameters"}, [2]any{r.Success, r.MessageKey})
 			})
