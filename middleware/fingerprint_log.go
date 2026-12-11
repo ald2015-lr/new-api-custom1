@@ -30,3 +30,18 @@ func FingerprintPublicLog() gin.HandlerFunc {
 		rootAuth(c)
 	}
 }
+
+// FingerprintPublicStatus admits signed-in users while audits are enabled
+// and fingerprint_setting.public_status_enabled is on; otherwise RootAuth.
+// The decision is made on every request and never cached.
+func FingerprintPublicStatus() gin.HandlerFunc {
+	userAuth, rootAuth := UserAuth(), RootAuth()
+	return func(c *gin.Context) {
+		s := operation_setting.GetFingerprintSetting()
+		if s.Enabled && s.PublicStatusEnabled {
+			userAuth(c)
+			return
+		}
+		rootAuth(c)
+	}
+}

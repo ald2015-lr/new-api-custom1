@@ -964,22 +964,36 @@ func NewDriftEntry(tx *gorm.DB, run *model.FpRun) (LogAppend, error) {
 }
 
 // afterDrift does what a finalized drift check calls for after its
-// transaction committed: the holds of the model's confirms on the review
-// re-check of the baseline end (resolveRecheckHolds); for a baseline it
-// moved to stale, the baseline_stale notice and the refresh of the model's
-// state when the model is audited (no registration run is created:
-// re-registration needs the admin's cost approval); for the second
-// INCONCLUSIVE check in a row, the drift_failed notice. Failures are
-// logged: the run is stored.
+// transaction committed, for the baseline's model and every audit target
+// sharing the baseline (targetsSharingBaseline): the holds of their
+// confirms on the review re-check of the baseline end
+// (resolveRecheckHolds); for a baseline it moved to stale, the
+// baseline_stale notice and the refresh of the state of every enabled
+// sharing target (no registration run is created: re-registration needs
+// the admin's cost approval); for the second INCONCLUSIVE check in a row,
+// the drift_failed notice. Failures are logged: the run is stored.
 func afterDrift(ctx context.Context, runID int64, staled bool, now int64) {
 	run, err := model.GetFpRun(runID)
 	if err != nil {
 		common.SysError(common.LogText("fingerprint drift run %d could not be read after its finalize: %v", runID, err))
 		return
 	}
-	if err := resolveRecheckHolds(ctx, run.ModelKey, run.BaselineId, now); err != nil {
-		common.SysError(common.LogText("fingerprint confirms of model %s held for the review re-check of baseline %d could not be released: %v",
-			run.ModelKey, run.BaselineId, err))
+	targets, err := targetsSharingBaseline(model.DB, run.ModelKey, false)
+	if err != nil {
+		common.SysError(common.LogText("fingerprint audit targets of model %s could not be read after drift run %d: %v", run.ModelKey, run.Id, err))
+	}
+	// The baseline's own key covers a confirm created without a target.
+	keys := []string{run.ModelKey}
+	for _, t := range targets {
+		if !slices.Contains(keys, t.ModelKey) {
+			keys = append(keys, t.ModelKey)
+		}
+	}
+	for _, key := range keys {
+		if err := resolveRecheckHolds(ctx, key, run.BaselineId, now); err != nil {
+			common.SysError(common.LogText("fingerprint confirms of model %s held for the review re-check of baseline %d could not be released: %v",
+				key, run.BaselineId, err))
+		}
 	}
 	subject := baselineSubject(run.BaselineId)
 	switch {
@@ -994,12 +1008,13 @@ func afterDrift(ctx context.Context, runID int64, staled bool, now int64) {
 		if _, err := NotifyRoot(NoticeBaselineStale, subject, params); err != nil {
 			common.SysError(common.LogText("fingerprint baseline_stale notice of baseline %d could not be sent: %v", baseline.Id, err))
 		}
-		target, err := model.GetFpAuditTargetByModel(run.ModelKey)
-		if err == nil && target != nil {
-			err = RefreshModelState(ctx, run.ModelKey, now)
-		}
-		if err != nil {
-			common.SysError(common.LogText("fingerprint model state of %s could not be refreshed after drift run %d: %v", run.ModelKey, run.Id, err))
+		for _, t := range targets {
+			if !t.Enabled {
+				continue
+			}
+			if err := RefreshModelState(ctx, t.ModelKey, now); err != nil {
+				common.SysError(common.LogText("fingerprint model state of %s could not be refreshed after drift run %d: %v", t.ModelKey, run.Id, err))
+			}
 		}
 	case run.Result == judge.ResultInconclusive:
 		runs, err := model.ListFpRunsOfBaselineTx(model.DB, model.FpRunKindDrift, run.BaselineId, driftFailedRunsLookback)

@@ -184,9 +184,10 @@ func (m *maintenance) finalBH() map[string]bool {
 }
 
 // finalBHDay sets the final BH state of every BH run that finished in the
-// UTC day starting at day, in one transaction, under the thresholds of the
-// method of the day's last run. It returns how many runs changed and the
-// models whose dismissal changed.
+// UTC day starting at day, in one transaction: one pass per non-empty
+// family (bhFamily: the verified names, then the relay names), each under
+// the thresholds of the method of the day's last run. It returns how many
+// runs changed and the models whose dismissal changed.
 func finalBHDay(ctx context.Context, day int64) (int, []string, error) {
 	n := 0
 	var models []string
@@ -203,26 +204,36 @@ func finalBHDay(ctx context.Context, day int64) (int, []string, error) {
 		if !ok {
 			return errors.New("fingerprint: no method version to run the final BH pass with")
 		}
-		ps := make([]float64, len(runs))
-		for i, r := range runs {
-			ps[i] = r.PAudit
+		relayKeys, err := relayModelKeysTx(tx)
+		if err != nil {
+			return err
 		}
-		discoveries := judge.DailyBH(ps, def.Thresholds)
-		for i, r := range runs {
-			state := model.FpBHStateDismissed
-			if discoveries[i] {
-				state = model.FpBHStateDiscovery
-			}
-			updated, err := model.SetFpRunBHStateTx(tx, r.Id, state)
-			if err != nil {
-				return err
-			}
-			if !updated {
+		for _, relay := range []bool{false, true} {
+			family := bhFamily(runs, relayKeys, relay)
+			if len(family) == 0 {
 				continue
 			}
-			n++
-			if bhDismissed(r.BhState) != bhDismissed(state) && !slices.Contains(models, r.ModelKey) {
-				models = append(models, r.ModelKey)
+			ps := make([]float64, len(family))
+			for i, r := range family {
+				ps[i] = r.PAudit
+			}
+			discoveries := judge.DailyBH(ps, def.Thresholds)
+			for i, r := range family {
+				state := model.FpBHStateDismissed
+				if discoveries[i] {
+					state = model.FpBHStateDiscovery
+				}
+				updated, err := model.SetFpRunBHStateTx(tx, r.Id, state)
+				if err != nil {
+					return err
+				}
+				if !updated {
+					continue
+				}
+				n++
+				if bhDismissed(r.BhState) != bhDismissed(state) && !slices.Contains(models, r.ModelKey) {
+					models = append(models, r.ModelKey)
+				}
 			}
 		}
 		return nil
@@ -406,11 +417,14 @@ func (m *maintenance) notices() {
 		return
 	}
 	def, defErr := activeAuditMethod(model.DB)
+	// bankChecked are the baseline keys whose bank was checked in this
+	// pass: the targets sharing a baseline share its bank and its notice.
+	bankChecked := map[string]bool{}
 	for _, am := range models {
 		if m.ctx.Err() != nil {
 			return
 		}
-		baseline, data, err := SelectAuditBaseline(am.ModelKey)
+		baseline, data, err := SelectAuditBaseline(am.BaselineKey)
 		if err != nil {
 			m.fail(err)
 			continue
@@ -422,24 +436,28 @@ func (m *maintenance) notices() {
 		if age := m.now - max(baseline.VerifiedAt, baseline.CapturedAt); baseline.Status == model.FpBaselineStatusActive &&
 			age > baselineAgingDays*budgetDaySeconds {
 			m.notify(NoticeBaselineAging, "baseline:"+strconv.FormatInt(baseline.Id, 10),
-				map[string]any{"Id": baseline.Id, "Model": am.ModelKey, "Days": age / budgetDaySeconds})
+				map[string]any{"Id": baseline.Id, "Model": am.BaselineKey, "Days": age / budgetDaySeconds})
 		}
-		if defErr != nil || am.Skip != "" && am.Skip != AuditGateBankLow {
+		// A target skipped for another reason leaves the bank to a later
+		// target of the same baseline.
+		if defErr != nil || am.Skip != "" && am.Skip != AuditGateBankLow || bankChecked[am.BaselineKey] {
 			continue
 		}
-		target, err := model.GetFpAuditTarget(am.TargetID)
-		if err != nil {
-			target = nil
-		}
-		levels, err := modelBankLevels(model.DB, am.ModelKey, data, def.Suite.Bank, auditRate(def, m.s, target), m.now)
+		rate, err := baselineAuditRate(model.DB, def, m.s, am.BaselineKey)
 		if err != nil {
 			m.fail(err)
 			continue
 		}
+		levels, err := modelBankLevels(model.DB, am.BaselineKey, data, def.Suite.Bank, rate, m.now)
+		if err != nil {
+			m.fail(err)
+			continue
+		}
+		bankChecked[am.BaselineKey] = true
 		for _, layer := range []string{LayerKBF, LayerFC} {
 			if level := levels[layer]; level.Eligible < auditBatchMinPerLayer || level.Days < bankLowDays {
-				m.notify(NoticeBankLow, "bank:"+layer+":"+am.ModelKey,
-					map[string]any{"Model": am.ModelKey, "Layer": layer, "Eligible": level.Eligible, "Days": level.Days})
+				m.notify(NoticeBankLow, "bank:"+layer+":"+am.BaselineKey,
+					map[string]any{"Model": am.BaselineKey, "Layer": layer, "Eligible": level.Eligible, "Days": level.Days})
 			}
 		}
 	}

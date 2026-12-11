@@ -236,6 +236,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/fingerprints/admin/audit-targets/:id/confirm":             accessTokenScopeRule("ops:write"),
 	"POST /api/fingerprints/admin/audit-targets/:id/channel-diagnosis":   accessTokenScopeRule("ops:write"),
 	"GET /api/fingerprints/admin/audit-targets/:id/channels":             accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/target-suggestions":                     accessTokenScopeRule("ops:read"),
 	"POST /api/fingerprints/admin/runs/:id/cancel":                       accessTokenScopeRule("ops:write"),
 	"GET /api/fingerprints/admin/runs/:id/requests":                      accessTokenScopeRule("ops:read"),
 	"GET /api/fingerprints/admin/model-status":                           accessTokenScopeRule("ops:read"),
@@ -274,6 +275,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/fingerprints/log/anchors":           accessTokenScopeRule("ops:read"),
 	"GET /api/fingerprints/log/anchors/:id/ots":   accessTokenScopeRule("ops:read"),
 	"GET /api/fingerprints/log/pubkeys":           accessTokenScopeRule("ops:read"),
+	// The model status summary (FingerprintPublicStatus): signed-in users
+	// while the page is open to them, root otherwise; read like the
+	// caller's own model list.
+	"GET /api/fingerprints/models": accessTokenScopeRule("profile:read"),
 
 	// router/api-router.go: /api/plugin/task
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),

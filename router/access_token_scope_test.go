@@ -612,7 +612,7 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 			t.Errorf("%s has rule kind %s", key, rule.Kind())
 		}
 	}
-	assert.Equal(t, 66, routes, "15 phase-1 and 51 phase-2 admin routes")
+	assert.Equal(t, 67, routes, "15 phase-1 and 52 phase-2 admin routes")
 	assert.ElementsMatch(t, []string{
 		"POST /api/fingerprints/admin/log/init",
 		"POST /api/fingerprints/admin/log/keys",
@@ -622,6 +622,119 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 		"GET /api/fingerprints/admin/fillers/:corpus_id/review",
 		"POST /api/fingerprints/admin/fillers/:corpus_id/review",
 	}, sessionRoutes)
+}
+
+// GET /api/fingerprints/models is root-only until audits are enabled and
+// fingerprint_setting.public_status_enabled opens it to signed-in users
+// (personal access tokens need profile:read); a user then sees only the
+// names their groups can call, in the public shape. /api/status says
+// whether the page is open.
+func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	useFingerprintRouterTest(t, db)
+	// InitLogDB (LOG_DB = DB) also sets the quoted column names the ability
+	// queries use, which the directly opened test database skips.
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	fingerprint.InvalidatePublicModelSummaries()
+	t.Cleanup(fingerprint.InvalidatePublicModelSummaries)
+	setOptions := func(enabled, open bool) {
+		t.Helper()
+		prefix := operation_setting.FingerprintOptionKeyPrefix
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			prefix + "enabled":               strconv.FormatBool(enabled),
+			prefix + "public_status_enabled": strconv.FormatBool(open),
+		}))
+	}
+	for _, target := range []*model.FpAuditTarget{
+		{ModelKey: "[A]model-a", PublicName: "[A]model-a", BaselineModelKey: "model-a", AuditGroup: "default", Enabled: true},
+		{ModelKey: "[H]model-a", PublicName: "[H]model-a", BaselineModelKey: "model-a", Enabled: true, Relay: true},
+		{ModelKey: "[S]model-a", PublicName: "[S]model-a", BaselineModelKey: "model-a", AuditGroup: "hidden", Enabled: true},
+		{ModelKey: "[V]model-a", PublicName: "[V]model-a", BaselineModelKey: "model-a", AuditGroup: "vip", Enabled: true},
+	} {
+		require.NoError(t, model.CreateFpAuditTarget(target))
+	}
+	require.NoError(t, db.Create(&model.FpModelStatus{ModelKey: "[A]model-a", Path: model.FpPathE2E, State: "consistent", Reason: "passes_in_window",
+		BaselineSource: "openrouter", BaselineId: 7, Runs7d: 3, Pass7d: 3, StateLogIndex: model.FpLogIndexNone,
+		Notes: `{"indistinguishable_from":["model-a-lite"],"bank":{"kbf":{"eligible":2}},"budget":{"usd":0.5}}`}).Error)
+	// The user (group default, usable groups default and vip) can call [A]
+	// and [V] through their audit groups; only group hidden serves [H]. [S]
+	// is audited through group hidden, so its verdict covers none of the
+	// channels default sends it to.
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "[A]model-a", ChannelId: 1, Enabled: true},
+		{Group: "hidden", Model: "[H]model-a", ChannelId: 2, Enabled: true},
+		{Group: "default", Model: "[S]model-a", ChannelId: 1, Enabled: true},
+		{Group: "hidden", Model: "[S]model-a", ChannelId: 2, Enabled: true},
+		{Group: "vip", Model: "[V]model-a", ChannelId: 3, Enabled: true},
+	}).Error)
+	_, userToken := createRouterTokenUser(t, db, "fp-models-user", common.RoleCommonUser, "profile:read")
+	_, rootToken := createRouterTokenUser(t, db, "fp-models-root", common.RoleRootUser, "profile:read")
+	_, opsToken := createRouterTokenUser(t, db, "fp-models-root-ops", common.RoleRootUser, "ops:read")
+	engine := newAccessTokenScopeTestEngine(t)
+	type answer struct {
+		Code string `json:"code"`
+		Data struct {
+			Items []map[string]any `json:"items"`
+		} `json:"data"`
+	}
+	get := func(path, token string) (int, answer, string) {
+		t.Helper()
+		response := routerRequest(engine, http.MethodGet, path, token)
+		var a answer
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &a), response.Body.String())
+		return response.Code, a, response.Header().Get("Cache-Control")
+	}
+	names := func(a answer) []string {
+		var out []string
+		for _, item := range a.Data.Items {
+			out = append(out, item["name"].(string))
+		}
+		return out
+	}
+
+	for _, state := range []struct{ enabled, open bool }{{false, false}, {true, false}, {false, true}} {
+		setOptions(state.enabled, state.open)
+		name := fmt.Sprintf("enabled=%t open=%t", state.enabled, state.open)
+		code, _, _ := get("/api/fingerprints/models", "")
+		assert.Equal(t, http.StatusUnauthorized, code, name)
+		code, a, _ := get("/api/fingerprints/models", userToken)
+		assert.Equal(t, [2]any{http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE"}, [2]any{code, a.Code}, name)
+		code, a, _ = get("/api/fingerprints/models", rootToken)
+		assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a"}}, [2]any{code, names(a)}, name)
+		code, a, _ = get("/api/fingerprints/models", opsToken)
+		assert.Equal(t, [2]any{http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED"}, [2]any{code, a.Code}, "%s: a root token needs profile:read", name)
+	}
+
+	setOptions(true, true)
+	code, _, _ := get("/api/fingerprints/models", "")
+	assert.Equal(t, http.StatusUnauthorized, code)
+	code, a, cache := get("/api/fingerprints/models", userToken)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "no-store, no-cache, must-revalidate, private, max-age=0", cache)
+	require.Equal(t, []string{"[A]model-a", "[V]model-a"}, names(a), "only the names the user can call through their audit group")
+	var keys []string
+	for key := range a.Data.Items[0] {
+		keys = append(keys, key)
+	}
+	assert.ElementsMatch(t, []string{"name", "relay", "state", "reason", "reference_source", "audits_in_window", "passes_in_window",
+		"indistinguishable_from", "last_checked_day", "live_alerts_7d", "channel_checks_7d"}, keys,
+		"no model_key, notes, channel, cost, batch, baseline_id or audit_group")
+	assert.Equal(t, []any{"model-a-lite"}, a.Data.Items[0]["indistinguishable_from"])
+	code, a, _ = get("/api/fingerprints/models", rootToken)
+	assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a"}}, [2]any{code, names(a)})
+
+	// /api/status: the page is open only with both switches on.
+	for _, state := range []struct{ enabled, open, want bool }{{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true}} {
+		setOptions(state.enabled, state.open)
+		response := routerRequest(engine, http.MethodGet, "/api/status", "")
+		require.Equal(t, http.StatusOK, response.Code)
+		var status struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &status))
+		assert.Equal(t, state.want, status.Data["fingerprint_public_status_enabled"], "enabled=%t open=%t", state.enabled, state.open)
+	}
 }
 
 // The read-only log (dt §9.1, §13.2) is anonymous only while audits are

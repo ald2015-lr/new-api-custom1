@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -933,6 +935,171 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.NoError(t, common.Unmarshal(body, &fields))
 				assert.Equal(t, [5]any{fingerprint.EvalBundleSchemaV2, spec.Model, spec.MethodVersion, []any{float64(evalRun.Id)}, manifest},
 					[5]any{fields["schema"], fields["model"], fields["method_version"], fields["unsent_run_ids"], fields["manifest"]})
+
+				// A reference's upstream model without a whole profile: on
+				// the default profile when created, on the stored one when
+				// updated; never together with params_profile.
+				const sharedKey = "synthetic-shared-model"
+				referenceBody := `{"model_key":"` + sharedKey + `","source_type":"openrouter","vendor":"google","api_key":"sk-or-synthetic-0123456789",` +
+					`"price_input_per_m":0.3,"price_output_per_m":2.5,"role":"reference"`
+				r = call(CreateFingerprintReference, http.MethodPost, referenceBody+`,"upstream_model":"google/`+sharedKey+`","params_profile":{}}`, 0)
+				assert.Equal(t, [2]any{false, "upstream_model cannot be sent together with params_profile"}, [2]any{r.Success, r.MessageKey})
+				r = call(CreateFingerprintReference, http.MethodPost, referenceBody+`,"upstream_model":" google/`+sharedKey+` "}`, 0)
+				require.True(t, r.Success, r.MessageKey)
+				sharedRefID := int64(r.Data["id"].(float64))
+				refProfile := r.Data["params_profile"].(map[string]any)
+				assert.Equal(t, [2]any{"google/" + sharedKey, "low"}, [2]any{refProfile["upstream_model"], refProfile["audit"].(map[string]any)["reasoning_effort"]},
+					"the Google default profile with the upstream model")
+				r = call(UpdateFingerprintReference, http.MethodPut, `{"upstream_model":"bad model"}`, sharedRefID)
+				assert.Equal(t, [2]any{false, "Model name {{model}} is invalid"}, [2]any{r.Success, r.MessageKey})
+				r = call(UpdateFingerprintReference, http.MethodPut, `{"upstream_model":""}`, sharedRefID)
+				require.True(t, r.Success, r.MessageKey)
+				refProfile = r.Data["params_profile"].(map[string]any)
+				assert.Equal(t, [2]any{nil, "low"}, [2]any{refProfile["upstream_model"], refProfile["audit"].(map[string]any)["reasoning_effort"]},
+					"cleared on the stored profile")
+				r = call(UpdateFingerprintReference, http.MethodPut, `{"upstream_model":"google/`+sharedKey+`"}`, sharedRefID)
+				require.True(t, r.Success, r.MessageKey)
+
+				// Site names audited against a shared baseline: the baseline
+				// key's checks, its one spelling for the target's own key,
+				// and the Gemini-path check at save.
+				now := deps.Now().Unix()
+				for key, protocol := range map[string]fingerprint.Protocol{sharedKey: fingerprint.ProtocolOpenAIChat, "synthetic-gemini-model": fingerprint.ProtocolGemini} {
+					baseline := &model.FpBaseline{ModelKey: key, SourceType: fingerprint.SourceTypeOpenRouter, ReferenceId: sharedRefID,
+						Status: model.FpBaselineStatusActive, CapturedAt: now, Data: model.LongText(`{"protocol":"` + string(protocol) + `"}`), LogIndex: model.FpLogIndexNone}
+					require.NoError(t, model.CreateFpBaseline(model.DB, baseline))
+				}
+				const siteName = "[S]" + sharedKey
+				for body, want := range map[string][2]any{
+					`{"model_key":"` + siteName + `","baseline_model_key":"bad key","enabled":false}`:                     {"Model name {{model}} is invalid", map[string]any{"model": "bad key"}},
+					`{"model_key":"` + siteName + `","baseline_model_key":"synthetic-missing-model"}`:                     {"Model {{model}} has no baseline that can be audited", map[string]any{"model": "synthetic-missing-model"}},
+					`{"model_key":"` + siteName + `","baseline_model_key":"synthetic-gemini-model"}`:                      {"Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": siteName}},
+					`{"model_key":"` + siteName + `","baseline_model_key":"` + sharedKey + `","audit_protocol":"gemini"}`: {"Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": siteName}},
+					`{"model_key":"` + siteName + `","relay":"yes"}`:                                                      {"Invalid request parameters: {{error}}", nil},
+				} {
+					r := call(CreateFingerprintAuditTarget, http.MethodPost, body, 0)
+					if want[1] == nil {
+						assert.Equal(t, [2]any{false, want[0]}, [2]any{r.Success, r.MessageKey}, body)
+						continue
+					}
+					assert.Equal(t, [3]any{false, want[0], want[1]}, [3]any{r.Success, r.MessageKey, r.MessageParams}, body)
+				}
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"synthetic-plain-name","baseline_model_key":"synthetic-gemini-model"}`, 0)
+				require.True(t, r.Success, "a name of URL path characters goes on the Gemini path: %s", r.MessageKey)
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"synthetic-own-model","baseline_model_key":" synthetic-own-model ","enabled":false}`, 0)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{"", false}, [2]any{r.Data["baseline_model_key"], r.Data["relay"]}, "its own key is stored empty")
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"`+siteName+`","baseline_model_key":"`+sharedKey+`","audit_group":"default"}`, 0)
+				require.True(t, r.Success, r.MessageKey)
+				sharedID := int64(r.Data["id"].(float64))
+				assert.Equal(t, [3]any{siteName, sharedKey, false}, [3]any{r.Data["public_name"], r.Data["baseline_model_key"], r.Data["relay"]})
+
+				// The relay flag: shown at once in this node's summaries,
+				// and kept by a PUT that leaves it out.
+				summaryOf := func() fingerprint.PublicModelSummary {
+					t.Helper()
+					items, _, err := fingerprint.PublicModelSummaries(now)
+					require.NoError(t, err)
+					i := slices.IndexFunc(items, func(item fingerprint.PublicModelSummary) bool { return item.Name == siteName })
+					require.GreaterOrEqual(t, i, 0)
+					return items[i]
+				}
+				t.Cleanup(fingerprint.InvalidatePublicModelSummaries)
+				assert.Equal(t, [2]any{false, fingerprint.PublicStateNotAudited}, [2]any{summaryOf().Relay, summaryOf().State})
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"relay":true}`, sharedID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{true, fingerprint.PublicStateRelay}, [2]any{summaryOf().Relay, summaryOf().State}, "not the cached build")
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"audits_per_day":2}`, sharedID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{true, sharedKey, float64(2)}, [3]any{r.Data["relay"], r.Data["baseline_model_key"], r.Data["audits_per_day"]})
+
+				// The suggestion answer for a site name served by a channel
+				// that maps it to the real model (its content is
+				// TestSuggestTarget's).
+				const legacyName = "[L]" + sharedKey
+				mapping := `{"` + legacyName + `":"` + sharedKey + `"}`
+				require.NoError(t, db.Create(&model.Channel{Id: 90, Name: "synthetic-mapped-channel", Type: 1, Key: "synthetic-key", Group: "default",
+					Models: legacyName, Status: common.ChannelStatusEnabled, ModelMapping: &mapping}).Error)
+				require.NoError(t, db.Create(&model.Ability{Group: "default", Model: legacyName, ChannelId: 90, Enabled: true}).Error)
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"`+sharedKey+`","public_name":"`+legacyName+`","audit_group":"default"}`, 0)
+				require.True(t, r.Success, r.MessageKey)
+				legacyID := int64(r.Data["id"].(float64))
+				_, r = serve(GetFingerprintTargetSuggestion, http.MethodGet, "/api/fingerprints/admin/target-suggestions?name="+url.QueryEscape(legacyName), ``, nil)
+				require.True(t, r.Success, r.MessageKey)
+				suggestions := r.Data["suggestions"].([]any)
+				require.NotEmpty(t, suggestions)
+				assert.Equal(t, [2]any{true, sharedKey}, [2]any{r.Data["existing_target"].(map[string]any)["legacy"], suggestions[0].(map[string]any)["baseline_model_key"]})
+				for _, query := range []string{"", "?name=bad%01name", "?name=x&audit_group=" + strings.Repeat("g", 65)} {
+					_, r = serve(GetFingerprintTargetSuggestion, http.MethodGet, "/api/fingerprints/admin/target-suggestions"+query, ``, nil)
+					assert.Equal(t, [2]any{false, "Invalid parameters"}, [2]any{r.Success, r.MessageKey}, query)
+				}
+
+				// Converting the legacy target to per-name keying waits for
+				// its active runs, and stops the audits of its old key: the
+				// old key's public state is annotated as for a disabled
+				// target.
+				legacyStatus := &model.FpModelStatus{ModelKey: sharedKey, Path: model.FpPathE2E, State: "ok"}
+				require.NoError(t, db.Create(legacyStatus).Error)
+				legacyStateIndex := logSize() - 1
+				require.NoError(t, db.Model(legacyStatus).Update("state_log_index", legacyStateIndex).Error)
+				pending := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: sharedKey, AuditTargetId: legacyID,
+					Status: model.FpRunStatusPending, TriggerKind: model.FpTriggerManual, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(pending))
+				convert := `{"model_key":"` + legacyName + `","baseline_model_key":"` + sharedKey + `"}`
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, convert, legacyID)
+				assert.Equal(t, [3]any{false, "Audit target {{id}} has active runs", map[string]any{"id": float64(legacyID)}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				assert.Equal(t, legacyStateIndex+1, logSize(), "a refused conversion annotates nothing")
+				cancelled, err := model.CancelFpRun(pending.Id, fingerprint.AuditStopCancelled)
+				require.NoError(t, err)
+				require.True(t, cancelled)
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, convert, legacyID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [4]any{"Audits of this model were stopped by the operator", legacyName, legacyName, sharedKey},
+					[4]any{r.MessageKey, r.Data["model_key"], r.Data["public_name"], r.Data["baseline_model_key"]})
+				annotation, err := fingerprint.GetLogEntry(logSize() - 1)
+				require.NoError(t, err)
+				assert.Equal(t, string(fingerprint.LogEntryAnnotation), annotation.Type)
+				assert.Contains(t, annotation.CanonicalJSON, `"target_log_index":`+strconv.FormatInt(legacyStateIndex, 10))
+
+				// The run detail: an audit's record and the channel runs it
+				// queued; a channel run's channel; never a registration's
+				// layer results. The list filters by model.
+				record := `{"version":"audit-record-v1","protocol":"openai_chat","decision":{"result":"REJECT","reason":"p_audit_below_alpha"},` +
+					`"skipped":{"lineup":"no_lineup_pool"},"l3":{}}`
+				audited := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: siteName, AuditTargetId: sharedID,
+					Status: model.FpRunStatusSucceeded, Result: "REJECT", LayerResults: model.LongText(record), LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(audited))
+				channelRun := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: siteName, AuditTargetId: sharedID, ChannelId: 90,
+					Status: model.FpRunStatusSucceeded, Result: "PASS", TriggerKind: model.FpTriggerReject, TriggerRef: "fp_runs:" + strconv.FormatInt(audited.Id, 10),
+					LayerResults: model.LongText(record), LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(channelRun))
+				registration := &model.FpRun{Kind: model.FpRunKindBaseline, ModelKey: sharedKey, Status: model.FpRunStatusFailed,
+					LayerResults: `{"sealed":"synthetic sealed working state"}`, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(registration))
+				r = call(GetFingerprintRun, http.MethodGet, ``, audited.Id)
+				require.True(t, r.Success, r.MessageKey)
+				auditRecord := r.Data["audit"].(map[string]any)
+				assert.Equal(t, [2]any{"audit-record-v1", map[string]any{"lineup": "no_lineup_pool"}}, [2]any{auditRecord["version"], auditRecord["skipped"]})
+				channelRuns := r.Data["channel_runs"].([]any)
+				require.Len(t, channelRuns, 1)
+				assert.Equal(t, float64(channelRun.Id), channelRuns[0].(map[string]any)["run_id"])
+				assert.NotContains(t, r.Data, "channel_id")
+				r = call(GetFingerprintRun, http.MethodGet, ``, channelRun.Id)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{float64(90), "synthetic-mapped-channel", true}, [3]any{r.Data["channel_id"], r.Data["channel_name"], r.Data["audit"] != nil})
+				recorder, r = serve(GetFingerprintRun, http.MethodGet, "/api/fingerprints/admin", ``, gin.Params{{Key: "id", Value: strconv.FormatInt(registration.Id, 10)}})
+				require.True(t, r.Success, r.MessageKey)
+				assert.NotContains(t, r.Data, "audit")
+				assert.NotContains(t, recorder.Body.String(), "synthetic sealed working state")
+				_, r = serve(ListFingerprintRuns, http.MethodGet, "/api/fingerprints/admin/runs?model_key="+url.QueryEscape(siteName), ``, nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, float64(2), r.Data["total"], "the query reaches the model filter")
+				for _, item := range r.Data["items"].([]any) {
+					assert.NotContains(t, item, "audit", "the list carries no record")
+				}
+				_, r = serve(ListFingerprintRuns, http.MethodGet, "/api/fingerprints/admin/runs?model_key="+strings.Repeat("m", 129), ``, nil)
+				assert.Equal(t, [2]any{false, "Invalid parameters"}, [2]any{r.Success, r.MessageKey})
 			})
 		})
 	}

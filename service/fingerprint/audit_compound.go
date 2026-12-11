@@ -523,7 +523,9 @@ func (t *auditTick) dispatchL0(rc *auditRunCtx, row model.FpRunRequest, state *s
 			break
 		}
 	}
-	obs := probe.L0Observation{Vendor: probe.L0VendorOpenAI, ClaimedModel: rc.run.ModelKey, HistoryVerified: true}
+	// The claimed model is the baseline's: a site name audited against a shared
+	// baseline claims the real model it is compared with.
+	obs := probe.L0Observation{Vendor: probe.L0VendorOpenAI, ClaimedModel: rc.data.ModelKey, HistoryVerified: true}
 	if !minted.ok() {
 		obs.SignatureMissing = true
 	} else if reason := rc.l0Replay(row, &seq, check.Effort, nonce, minted, &obs); reason != "" {

@@ -63,6 +63,11 @@ const (
 	// AuditGateE2ENotConfigured: the end-to-end origin does not resolve (no
 	// valid e2e_base_url, or an invalid lab origin), so audits fail closed.
 	AuditGateE2ENotConfigured = "e2e_not_configured"
+	// AuditGateNameInvalidForProtocol: the target is audited on the Gemini
+	// path (the baseline's protocol or the target's audit protocol is
+	// gemini) and its public name cannot be sent there
+	// (GeminiModelNameValid).
+	AuditGateNameInvalidForProtocol = "name_invalid_for_protocol"
 )
 
 // Reasons a started run stops (fp_runs.decision_reason; dr §6.6).

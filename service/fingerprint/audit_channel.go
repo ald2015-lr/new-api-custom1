@@ -127,7 +127,7 @@ func DailyChannelDiagnosis(ctx context.Context, now int64) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return queued, err
 		}
-		if m.BaselineID == 0 || m.BaselineStale || m.Skip == AuditGateMethodIncompatible {
+		if m.BaselineID == 0 || m.BaselineStale || m.Skip == AuditGateMethodIncompatible || m.Skip == AuditGateNameInvalidForProtocol {
 			continue
 		}
 		ids, err := queueChannelRuns(ChannelDiagRequest{ModelKey: m.ModelKey, Trigger: model.FpTriggerDaily}, now)
@@ -399,7 +399,11 @@ func StartChannelRun(ctx context.Context, runID, now int64) (StartOutcome, error
 	if run.ScheduledAt > 0 && run.ScheduledAt < now-channelDiagWindowSeconds {
 		return cancelAtStart(run, &startRefusal{reason: AuditGateMissedSchedule})
 	}
-	prep, err := prepareStart(run.ModelKey)
+	key, err := runBaselineKey(model.DB, run)
+	if err != nil {
+		return StartOutcome{}, err
+	}
+	prep, err := prepareStart(key)
 	if err != nil {
 		return startFailure(run, err)
 	}
@@ -451,7 +455,9 @@ func StartChannelRun(ctx context.Context, runID, now int64) (StartOutcome, error
 
 // scheduledAuditsAhead is the expected audited-side cost of the scheduled
 // e2e audits still pending for the budget day of now (dr §16.3): a channel
-// diagnosis is admitted only while they still fit after it.
+// diagnosis is admitted only while they still fit after it. Each run is
+// priced at the baseline of its target (the run's model key when the
+// target is gone).
 func scheduledAuditsAhead(now int64) (Amount, error) {
 	def, err := activeAuditMethod(model.DB)
 	if errors.Is(err, ErrAuditIncompatible) {
@@ -465,18 +471,27 @@ func scheduledAuditsAhead(now int64) (Amount, error) {
 	if err != nil {
 		return Amount{}, err
 	}
+	targets, err := model.ListFpAuditTargets(false)
+	if err != nil {
+		return Amount{}, err
+	}
+	baselineKeys := make(map[int64]string, len(targets))
+	for i := range targets {
+		baselineKeys[targets[i].Id] = targets[i].BaselineKey()
+	}
 	costs := map[string]Amount{}
 	var total Amount
 	for _, r := range pending {
 		if r.TriggerKind != model.FpTriggerScheduled || r.ScheduledAt >= end {
 			continue
 		}
-		cost, ok := costs[r.ModelKey]
+		key := cmp.Or(baselineKeys[r.AuditTargetId], r.ModelKey)
+		cost, ok := costs[key]
 		if !ok {
-			if cost, _, err = auditExpectedCost(def, r.ModelKey); err != nil {
+			if cost, _, err = auditExpectedCost(def, key); err != nil {
 				return Amount{}, err
 			}
-			costs[r.ModelKey] = cost
+			costs[key] = cost
 		}
 		total = total.Add(cost)
 	}
@@ -498,9 +513,12 @@ type channelStart struct {
 	baseline *model.FpBaseline
 	data     BaselineData
 	target   *model.FpAuditTarget
-	batches  map[string]*model.FpProbeBatch
-	contents map[string]BatchContent
-	skipped  map[string]string
+	// baselineKey is the model key whose baseline and batches the run uses
+	// (baselineKeyOf its target).
+	baselineKey string
+	batches     map[string]*model.FpProbeBatch
+	contents    map[string]BatchContent
+	skipped     map[string]string
 
 	admission Admission
 }
@@ -521,7 +539,16 @@ func (c *channelStart) begin() error {
 		}
 		return err
 	}
-	if c.baseline, c.data, err = selectAuditBaseline(c.tx, run.ModelKey); err != nil {
+	// The target is loaded first because it names the baseline key; its
+	// refusal keeps its place in the gate order.
+	if run.AuditTargetId > 0 {
+		c.target, err = model.GetFpAuditTargetTx(c.tx, run.AuditTargetId)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+	}
+	c.baselineKey = baselineKeyOf(c.target, run.ModelKey)
+	if c.baseline, c.data, err = selectAuditBaseline(c.tx, c.baselineKey); err != nil {
 		return err
 	}
 	if c.baseline == nil {
@@ -543,14 +570,11 @@ func (c *channelStart) begin() error {
 	if c.def.Suite.Audit.ChannelDiag.L1Rounds > 0 && len(l1Strings) < c.def.Suite.Audit.L1.StringsPerRound {
 		return refuse(AuditGateMethodIncompatible)
 	}
-	if run.AuditTargetId > 0 {
-		c.target, err = model.GetFpAuditTargetTx(c.tx, run.AuditTargetId)
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-	}
 	if c.target == nil || !c.target.Enabled || c.target.ModelKey != run.ModelKey {
 		return refuse(AuditGateTargetDisabled)
+	}
+	if nameInvalidForProtocol(c.target, c.data) {
+		return refuse(AuditGateNameInvalidForProtocol)
 	}
 	if _, err := AuditLogRefs(c.tx, c.def.Version, c.baseline.Id, nil); err != nil {
 		if errors.Is(err, ErrAuditNotLoggable) {
@@ -559,7 +583,7 @@ func (c *channelStart) begin() error {
 		return err
 	}
 	if referenceUnpriced(c.s, c.prep.price) {
-		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(c.baseline.ReferenceId, run.ModelKey))
+		return refuse(AuditGateReferenceUnpriced, referenceUnpricedNotice(c.baseline.ReferenceId, c.baselineKey))
 	}
 	if err := c.lockBatches(); err != nil {
 		return err
@@ -598,7 +622,7 @@ func (c *channelStart) lockBatches() error {
 			continue
 		}
 		usable := (batch.Status == model.FpBatchStatusActive || batch.Status == model.FpBatchStatusRetired) && batch.CommitLogIndex >= 0 &&
-			batch.ModelKey == c.run.ModelKey && slices.Contains(listed[layer], id)
+			batch.ModelKey == c.baselineKey && slices.Contains(listed[layer], id)
 		switch {
 		case batch.Status == model.FpBatchStatusRevealed:
 			c.skipped[layer] = AuditSkipBatchRevealed
@@ -776,9 +800,10 @@ func notifyChannelReject(runID int64) {
 	}
 }
 
-// ChannelDiagnosis is the latest diagnosis of one channel of a model, as
-// the admin view lists it (dr §12.3). It is root-only: it names the
-// channel.
+// ChannelDiagnosis is one channel run of a model as the admin views list
+// it (dr §12.3): the latest of each channel (ListChannelDiagnoses), or the
+// runs an audit queued (ListChannelRunsOfTrigger). It is root-only: it
+// names the channel.
 type ChannelDiagnosis struct {
 	ChannelID      int               `json:"channel_id"`
 	ChannelName    string            `json:"channel_name"`
@@ -815,37 +840,60 @@ func ListChannelDiagnoses(targetID int64) ([]ChannelDiagnosis, error) {
 	}
 	out := make([]ChannelDiagnosis, 0, len(runs))
 	for _, run := range runs {
-		d := ChannelDiagnosis{ChannelID: run.ChannelId, RunID: run.Id, Trigger: run.TriggerKind, Status: run.Status, Result: run.Result,
-			DecisionReason: run.DecisionReason, PurityFlags: []string{}, ScheduledAt: run.ScheduledAt, FinishedAt: run.FinishedAt}
-		if channel, err := model.GetChannelById(run.ChannelId, false); err == nil {
-			d.ChannelName = channel.Name
-		}
-		if run.ValidLayers > 0 {
-			p := run.PAudit
-			d.PAudit = &p
-		}
-		var record AuditRecord
-		if run.LayerResults != "" && common.UnmarshalJsonStr(string(run.LayerResults), &record) == nil {
-			if record.KBF != nil && !record.KBF.Result.Inconclusive {
-				p := record.KBF.Result.P
-				d.KBFP = &p
-			}
-			if record.FC != nil && !record.FC.Result.Inconclusive {
-				p := record.FC.Result.P
-				d.FCP = &p
-			}
-			if record.L1 != nil {
-				d.L1Outcome = string(record.L1.Result.Outcome)
-			}
-			d.Skipped = record.Skipped
-		}
-		var flags []RunPurityFlag
-		if run.PurityFlags != "" && common.UnmarshalJsonStr(run.PurityFlags, &flags) == nil {
-			for _, f := range flags {
-				d.PurityFlags = append(d.PurityFlags, f.Name)
-			}
-		}
-		out = append(out, d)
+		out = append(out, channelDiagnosisOf(run))
 	}
 	return out, nil
+}
+
+// ListChannelRunsOfTrigger lists the channel runs that the e2e or confirm
+// run queued (trigger_ref fp_runs:<id>, of the run's model), by id, as
+// ListChannelDiagnoses shows a channel's latest run. It is root-only: it
+// names the channels.
+func ListChannelRunsOfTrigger(run *model.FpRun) ([]ChannelDiagnosis, error) {
+	runs, err := model.ListFpChannelRunsByTriggerRefTx(model.DB, run.ModelKey, confirmTriggerRefPrefix+strconv.FormatInt(run.Id, 10))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChannelDiagnosis, 0, len(runs))
+	for _, r := range runs {
+		out = append(out, channelDiagnosisOf(r))
+	}
+	return out, nil
+}
+
+// channelDiagnosisOf is the admin view of channel run run (its layer
+// results loaded): the channel's name, the result, the layer p-values
+// (null for an invalid layer), L1 outcome, skipped layers and purity flags.
+func channelDiagnosisOf(run model.FpRun) ChannelDiagnosis {
+	d := ChannelDiagnosis{ChannelID: run.ChannelId, RunID: run.Id, Trigger: run.TriggerKind, Status: run.Status, Result: run.Result,
+		DecisionReason: run.DecisionReason, PurityFlags: []string{}, ScheduledAt: run.ScheduledAt, FinishedAt: run.FinishedAt}
+	if channel, err := model.GetChannelById(run.ChannelId, false); err == nil {
+		d.ChannelName = channel.Name
+	}
+	if run.ValidLayers > 0 {
+		p := run.PAudit
+		d.PAudit = &p
+	}
+	var record AuditRecord
+	if run.LayerResults != "" && common.UnmarshalJsonStr(string(run.LayerResults), &record) == nil {
+		if record.KBF != nil && !record.KBF.Result.Inconclusive {
+			p := record.KBF.Result.P
+			d.KBFP = &p
+		}
+		if record.FC != nil && !record.FC.Result.Inconclusive {
+			p := record.FC.Result.P
+			d.FCP = &p
+		}
+		if record.L1 != nil {
+			d.L1Outcome = string(record.L1.Result.Outcome)
+		}
+		d.Skipped = record.Skipped
+	}
+	var flags []RunPurityFlag
+	if run.PurityFlags != "" && common.UnmarshalJsonStr(run.PurityFlags, &flags) == nil {
+		for _, f := range flags {
+			d.PurityFlags = append(d.PurityFlags, f.Name)
+		}
+	}
+	return d
 }

@@ -405,6 +405,7 @@ func SetApiRouter(router *gin.Engine) {
 			fingerprintAdminRoute.POST("/audit-targets/:id/confirm", controller.StartFingerprintConfirm)
 			fingerprintAdminRoute.POST("/audit-targets/:id/channel-diagnosis", controller.StartFingerprintChannelDiagnosis)
 			fingerprintAdminRoute.GET("/audit-targets/:id/channels", controller.ListFingerprintChannelDiagnosis)
+			fingerprintAdminRoute.GET("/target-suggestions", controller.GetFingerprintTargetSuggestion)
 			fingerprintAdminRoute.POST("/runs/:id/cancel", controller.CancelFingerprintRun)
 			fingerprintAdminRoute.GET("/runs/:id/requests", controller.ListFingerprintRunRequests)
 			fingerprintAdminRoute.GET("/model-status", controller.ListFingerprintModelStatus)
@@ -446,6 +447,9 @@ func SetApiRouter(router *gin.Engine) {
 			fingerprintLogRoute.GET("/anchors/:id/ots", controller.GetFingerprintLogAnchorOTS)
 			fingerprintLogRoute.GET("/pubkeys", controller.GetFingerprintLogPubKeys)
 		}
+		// Model status summary: signed-in users while the page is open to
+		// them, root always (FingerprintPublicStatus).
+		apiRouter.GET("/fingerprints/models", middleware.DisableCache(), middleware.FingerprintPublicStatus(), controller.ListFingerprintPublicModels)
 
 		dataRoute := apiRouter.Group("/data")
 		dataRoute.GET("/perf-metrics/summary", middleware.DisableCache(), middleware.AdminAuth(), controller.GetDashboardPerfMetricsSummary)

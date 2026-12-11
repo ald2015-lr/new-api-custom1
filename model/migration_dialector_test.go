@@ -57,6 +57,27 @@ type migrationDecimalV3 struct {
 	Price float64 `gorm:"type:decimal(12,6);not null;default:1.25"`
 }
 
+// fpAuditTargetBeforeSharedBaselines is fp_audit_targets as created before
+// the baseline_model_key and relay columns, with the same table and index
+// names.
+type fpAuditTargetBeforeSharedBaselines struct {
+	Id                int64  `gorm:"primaryKey;autoIncrement"`
+	ModelKey          string `gorm:"type:varchar(128);not null;uniqueIndex:idx_fp_audit_targets_model"`
+	PublicName        string `gorm:"type:varchar(128);not null;default:'';uniqueIndex:idx_fp_audit_targets_public"`
+	ModelKeyFold      string `gorm:"type:varchar(64);not null;default:'';uniqueIndex:idx_fp_audit_targets_model_fold"`
+	PublicNameFold    string `gorm:"type:varchar(64);not null;default:'';uniqueIndex:idx_fp_audit_targets_public_fold"`
+	Family            string `gorm:"type:varchar(64);not null;default:''"`
+	AuditGroup        string `gorm:"type:varchar(64);not null;default:''"`
+	AuditProtocol     string `gorm:"type:varchar(32);not null;default:''"`
+	AuditsPerDay      int    `gorm:"not null;default:0"`
+	AuditIntervalDays int    `gorm:"not null;default:0"`
+	Enabled           bool   `gorm:"not null"`
+	CreatedAt         int64  `gorm:"type:bigint;not null;default:0"`
+	UpdatedAt         int64  `gorm:"type:bigint;not null;default:0"`
+}
+
+func (fpAuditTargetBeforeSharedBaselines) TableName() string { return "fp_audit_targets" }
+
 func TestMigrationSchemaStability(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -140,6 +161,62 @@ func TestMigrationSchemaStability(t *testing.T) {
 				assert.Empty(t, recorder.schemaMutations())
 				require.NoError(t, db.Table(table).AutoMigrate(&migrationConstraintV1{}))
 				require.NoError(t, db.Table(table).Create(&migrationConstraintV1{Name: "existing"}).Error)
+			})
+
+			t.Run("fp_audit_target_columns", func(t *testing.T) {
+				// The subtest drops and recreates the application's own
+				// fp_audit_targets table, so it runs only in a disposable
+				// database: SQLite's temporary file, or a server database
+				// named new_api_migration_test*.
+				if dialect != "sqlite" {
+					query := "SELECT DATABASE()"
+					if dialect == "postgres" {
+						query = "SELECT current_database()"
+					}
+					var name string
+					require.NoError(t, db.Raw(query).Scan(&name).Error)
+					if !strings.HasPrefix(name, "new_api_migration_test") {
+						t.Skipf("the DSN names database %q; this subtest drops fp_audit_targets and needs a database named new_api_migration_test*", name)
+					}
+				}
+				require.NoError(t, db.Migrator().DropTable(&FpAuditTarget{}))
+				t.Cleanup(func() { _ = db.Migrator().DropTable(&FpAuditTarget{}) })
+				require.NoError(t, db.AutoMigrate(&fpAuditTargetBeforeSharedBaselines{}))
+				legacy := fpAuditTargetBeforeSharedBaselines{ModelKey: "m-legacy", PublicName: "[Build]m-legacy",
+					ModelKeyFold: fpFoldedKeyHash("m-legacy"), PublicNameFold: fpFoldedKeyHash("[Build]m-legacy"),
+					AuditsPerDay: 2, Enabled: true}
+				require.NoError(t, db.Create(&legacy).Error)
+
+				require.NoError(t, db.AutoMigrate(&FpAuditTarget{}))
+				for _, column := range []string{"baseline_model_key", "relay"} {
+					assert.True(t, db.Migrator().HasColumn(&FpAuditTarget{}, column), column)
+				}
+				var upgraded FpAuditTarget
+				require.NoError(t, db.First(&upgraded, "id = ?", legacy.Id).Error)
+				assert.Equal(t, "m-legacy", upgraded.ModelKey)
+				assert.Equal(t, "[Build]m-legacy", upgraded.PublicName)
+				assert.Equal(t, 2, upgraded.AuditsPerDay)
+				assert.True(t, upgraded.Enabled)
+				assert.Empty(t, upgraded.BaselineModelKey)
+				assert.False(t, upgraded.Relay)
+				assert.Equal(t, "m-legacy", upgraded.BaselineKey())
+				for _, index := range []string{"idx_fp_audit_targets_model", "idx_fp_audit_targets_public",
+					"idx_fp_audit_targets_model_fold", "idx_fp_audit_targets_public_fold"} {
+					assert.True(t, db.Migrator().HasIndex(&FpAuditTarget{}, index), index)
+				}
+
+				recorder.reset()
+				require.NoError(t, db.AutoMigrate(&FpAuditTarget{}))
+				assert.Empty(t, recorder.schemaMutations())
+
+				upgraded.Relay = true
+				upgraded.BaselineModelKey = "m"
+				require.NoError(t, db.Save(&upgraded).Error)
+				var saved FpAuditTarget
+				require.NoError(t, db.First(&saved, "id = ?", legacy.Id).Error)
+				assert.True(t, saved.Relay)
+				assert.Equal(t, "m", saved.BaselineKey())
+				assert.Error(t, db.Create(&FpAuditTarget{ModelKey: "m-legacy", PublicName: "[Other]m-legacy", Enabled: true}).Error)
 			})
 
 			if dialect == "postgres" {

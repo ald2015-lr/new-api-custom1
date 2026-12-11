@@ -436,7 +436,7 @@ func fillersPerDay(def MethodDefinition, s *operation_setting.FingerprintSetting
 	}
 	perDay := 0.0
 	for _, target := range targets {
-		baseline, data, err := SelectAuditBaseline(target.ModelKey)
+		baseline, data, err := SelectAuditBaseline(target.BaselineKey())
 		if err != nil {
 			return 0, err
 		}

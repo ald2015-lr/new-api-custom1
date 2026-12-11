@@ -70,7 +70,8 @@ function sidebarFor(
   admin?: object,
   user?: object,
   canConfigure = true,
-  headerNav?: object
+  headerNav?: object,
+  viewer: { role?: number; modelStatusEnabled?: boolean } = {}
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -78,11 +79,12 @@ function sidebarFor(
   client.setQueryData(['status'], {
     SidebarModulesAdmin: admin ? JSON.stringify(admin) : '',
     HeaderNavModules: headerNav ? JSON.stringify(headerNav) : '',
+    fingerprint_public_status_enabled: viewer.modelStatusEnabled ?? false,
   })
   useAuthStore.getState().auth.setUser({
     id: 1,
     username: 'alice',
-    role: 1,
+    role: viewer.role ?? ROLE.USER,
     permissions: { sidebar_settings: canConfigure },
     sidebar_modules: user ? JSON.stringify(user) : '',
   })
@@ -366,42 +368,43 @@ describe('model pricing badge', () => {
   })
 })
 
+/** Lists the admin entries of the main sidebar as the user sees them. */
+function AdminEntries() {
+  const { navGroups } = useSidebarView()
+  const items = navGroups.find((group) => group.id === 'admin')?.items ?? []
+  return (
+    <ul aria-label='Admin entries'>
+      {items.map((item) => (
+        <li key={item.title}>{item.title}</li>
+      ))}
+    </ul>
+  )
+}
+
+async function renderAdminEntries(user: AuthUser) {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: [] },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+  useAuthStore.getState().auth.setUser(user)
+  const router = createRouter({
+    routeTree: createRootRoute({ component: AdminEntries }),
+    history: createMemoryHistory({ initialEntries: ['/dashboard/overview'] }),
+  })
+  await router.load()
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
+  const list = await screen.findByRole('list', { name: 'Admin entries' })
+  return Array.from(list.querySelectorAll('li'), (item) => item.textContent)
+}
+
 describe('recharge admin entries', () => {
-  function AdminEntries() {
-    const { navGroups } = useSidebarView()
-    const items = navGroups.find((group) => group.id === 'admin')?.items ?? []
-    return (
-      <ul aria-label='Admin entries'>
-        {items.map((item) => (
-          <li key={item.title}>{item.title}</li>
-        ))}
-      </ul>
-    )
-  }
-
-  async function renderAdminEntries(user: AuthUser) {
-    vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: [] },
-    })
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
-    useAuthStore.getState().auth.setUser(user)
-    const router = createRouter({
-      routeTree: createRootRoute({ component: AdminEntries }),
-      history: createMemoryHistory({ initialEntries: ['/dashboard/overview'] }),
-    })
-    await router.load()
-    render(
-      <QueryClientProvider client={client}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>
-    )
-    const list = await screen.findByRole('list', { name: 'Admin entries' })
-    return Array.from(list.querySelectorAll('li'), (item) => item.textContent)
-  }
-
   function recharge(granted: boolean) {
     return {
       admin_permissions: {
@@ -465,5 +468,82 @@ describe('recharge admin entries', () => {
     const titles = await renderAdminEntries(user)
     expect(titles).toContain('Redemption Codes')
     expect(titles).toContain('Subscriptions')
+  })
+})
+
+describe('model status sidebar entry', () => {
+  function generalItems(viewer: { role: number; modelStatusEnabled: boolean }) {
+    const { result } = sidebarFor(undefined, undefined, true, undefined, viewer)
+    return result.current.find((group) => group.id === 'general')?.items ?? []
+  }
+
+  it('root sees Model status after Task Logs while the user page is off', () => {
+    const items = generalItems({
+      role: ROLE.SUPER_ADMIN,
+      modelStatusEnabled: false,
+    })
+    const taskLogsIndex = items.findIndex((item) => item.title === 'Task Logs')
+    expect(items[taskLogsIndex + 1]).toMatchObject({
+      title: 'Model status',
+      url: '/model-status',
+    })
+  })
+
+  it('a user does not see Model status while the user page is off', () => {
+    const items = generalItems({ role: ROLE.USER, modelStatusEnabled: false })
+    expect(items.map((item) => item.title)).not.toContain('Model status')
+  })
+
+  it('a user sees Model status while the user page is on', () => {
+    const items = generalItems({ role: ROLE.USER, modelStatusEnabled: true })
+    expect(items.map((item) => item.title)).toContain('Model status')
+  })
+
+  it('Model Square stays right after Dashboard when Model status is listed', () => {
+    const items = generalItems({ role: ROLE.USER, modelStatusEnabled: true })
+    const dashboardIndex = items.findIndex((item) => item.title === 'Dashboard')
+    expect(items[dashboardIndex + 1]).toMatchObject({ title: 'Model Square' })
+  })
+})
+
+describe('model audit sidebar entry', () => {
+  it('links to the status section and stays selected on every section', () => {
+    const { result } = sidebarFor(undefined, undefined, true, undefined, {
+      role: ROLE.SUPER_ADMIN,
+    })
+    const items =
+      result.current.find((group) => group.id === 'admin')?.items ?? []
+    const requestProcessingIndex = items.findIndex(
+      (item) => item.title === 'Request processing'
+    )
+    const entry = items[requestProcessingIndex + 1]
+    expect(entry).toMatchObject({
+      title: 'Model audit',
+      url: '/model-audit/status',
+    })
+    for (const section of ['status', 'runs', 'references', 'alarms']) {
+      expect(checkIsActive(`/model-audit/${section}`, entry)).toBe(true)
+    }
+    expect(checkIsActive('/models/metadata', entry)).toBe(false)
+  })
+
+  it('root sees Model audit', async () => {
+    const titles = await renderAdminEntries({
+      id: 1,
+      username: 'root',
+      role: ROLE.SUPER_ADMIN,
+    })
+    expect(titles).toContain('Model audit')
+  })
+
+  it('an admin does not see Model audit', async () => {
+    const titles = await renderAdminEntries({
+      id: 2,
+      username: 'admin',
+      role: ROLE.ADMIN,
+      admin_role: 'admin',
+    })
+    expect(titles).toContain('Users')
+    expect(titles).not.toContain('Model audit')
   })
 })

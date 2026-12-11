@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -294,9 +295,9 @@ var ErrFpReferenceInUse = common.NewMessage("This reference is used by an active
 // reference from the source (parameter "source").
 var ErrFpReferenceTaken = common.NewMessage("A reference for model {{model}} from source {{source}} already exists")
 
-// ErrFpAuditTargetBusy holds the key of the refusal DeleteFpAuditTarget
-// returns, with the target id as parameter "id", while a pending or running
-// run audits the target.
+// ErrFpAuditTargetBusy holds the key of the refusal DeleteFpAuditTarget, and
+// UpdateFpAuditTarget for a new model key, return, with the target id as
+// parameter "id", while a pending or running run audits the target.
 var ErrFpAuditTargetBusy = common.NewMessage("Audit target {{id}} has active runs")
 
 // ErrFpAuditAccountGroupTaken holds the key of the refusal returned, with the
@@ -965,9 +966,21 @@ type FpAuditTarget struct {
 	AuditProtocol     string `json:"audit_protocol" gorm:"type:varchar(32);not null;default:''"`
 	AuditsPerDay      int    `json:"audits_per_day" gorm:"not null;default:0"`
 	AuditIntervalDays int    `json:"audit_interval_days" gorm:"not null;default:0"`
-	Enabled           bool   `json:"enabled" gorm:"not null"`
-	CreatedAt         int64  `json:"created_at" gorm:"type:bigint;not null;default:0"`
-	UpdatedAt         int64  `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	// BaselineModelKey is the model key whose references, baseline, KBF/FC
+	// batches and LINEUP pool audit this target ('' = ModelKey). Several
+	// targets (site names of one real model) may share one. Admin data.
+	BaselineModelKey string `json:"baseline_model_key" gorm:"type:varchar(128);not null;default:''"`
+	// Relay marks a site name served through relays that add their own
+	// prompts. Its state is computed as for any target, its runs form their
+	// own daily BH family, and the user summary shows facts instead of its
+	// state. The column is nullable so that AutoMigrate can add it to a
+	// populated table on every database; a row older than the column holds
+	// NULL, which scans as false into a new struct, and every save writes the
+	// value. Never filter on relay = false in SQL.
+	Relay     bool  `json:"relay"`
+	Enabled   bool  `json:"enabled" gorm:"not null"`
+	CreatedAt int64 `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt int64 `json:"updated_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
@@ -977,6 +990,9 @@ func (t *FpAuditTarget) BeforeSave(*gorm.DB) error {
 	t.PublicNameFold = fpFoldedKeyHash(t.PublicName)
 	return nil
 }
+
+// BaselineKey is the model key whose baseline audits t.
+func (t *FpAuditTarget) BaselineKey() string { return cmp.Or(t.BaselineModelKey, t.ModelKey) }
 
 // FpRunRequest is one request (one call) of a run: its due time, state and
 // charge. Planned rows (ParentSeq 0, Seq from 1) are the plan; a compound
@@ -1836,12 +1852,18 @@ func GetFpRunTx(tx *gorm.DB, id int64) (*FpRun, error) {
 }
 
 // ListFpRuns pages through the runs of kind (an empty kind for every
-// kind), newest first, with the total count. LayerResults is not loaded; read one run
-// with GetFpRun. num <= 0 returns every row from start on.
-func ListFpRuns(kind string, start, num int) ([]FpRun, int64, error) {
+// kind) and of modelKey (an empty key for every model), newest first, with
+// the total count. The model key matches under the column's collation
+// (case-insensitive on MySQL), which two audit targets cannot differ by.
+// LayerResults is not loaded; read one run with GetFpRun. num <= 0 returns
+// every row from start on.
+func ListFpRuns(kind, modelKey string, start, num int) ([]FpRun, int64, error) {
 	query := DB.Model(&FpRun{})
 	if kind != "" {
 		query = query.Where("kind = ?", kind)
+	}
+	if modelKey != "" {
+		query = query.Where("model_key = ?", modelKey)
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
@@ -1997,8 +2019,10 @@ func CreateFpAuditTarget(t *FpAuditTarget) error {
 // UpdateFpAuditTarget writes the given columns (zero values included) and
 // updated_at. An empty public_name is replaced by the target's model key. It
 // returns gorm.ErrRecordNotFound when id does not exist, and the refusals of
-// CreateFpAuditTarget for the new model key or public name. A field may be
-// named by its column or its struct field; the fold columns cannot be set.
+// CreateFpAuditTarget for the new model key or public name. A new model key
+// is refused with the key of ErrFpAuditTargetBusy while a pending or running
+// run audits the target. A field may be named by its column or its struct
+// field; the fold columns cannot be set.
 func UpdateFpAuditTarget(id int64, fields map[string]any) error {
 	updates, err := fpUpdateColumns(&FpAuditTarget{}, fields)
 	if err != nil {
@@ -2020,6 +2044,20 @@ func UpdateFpAuditTarget(id int64, fields map[string]any) error {
 			key, _ := value.(string)
 			if key == "" {
 				return errors.New("fp_audit_targets.model_key is required")
+			}
+			// A pending run would keep the old key and a running run's
+			// tick reloads its target by key, so the key changes only
+			// while no run is active.
+			if key != target.ModelKey {
+				var active int64
+				if err := tx.Model(&FpRun{}).
+					Where("audit_target_id = ? AND status IN ?", id, fpRunActiveStatuses).
+					Count(&active).Error; err != nil {
+					return err
+				}
+				if active > 0 {
+					return common.NewMessage(ErrFpAuditTargetBusy.Key, map[string]any{"id": id})
+				}
 			}
 			modelKey, target.ModelKey = key, key
 			updates["model_key_fold"] = fpFoldedKeyHash(key)
@@ -2183,13 +2221,48 @@ func findFpAuditTargetTx(tx *gorm.DB, condition string, value string) (*FpAuditT
 // ListFpAuditTargets returns the targets ordered by id; enabledOnly leaves
 // out the disabled ones.
 func ListFpAuditTargets(enabledOnly bool) ([]FpAuditTarget, error) {
-	query := DB.Model(&FpAuditTarget{})
+	return ListFpAuditTargetsTx(DB, enabledOnly)
+}
+
+// ListFpAuditTargetsTx is ListFpAuditTargets read with tx.
+func ListFpAuditTargetsTx(tx *gorm.DB, enabledOnly bool) ([]FpAuditTarget, error) {
+	query := tx.Model(&FpAuditTarget{})
 	if enabledOnly {
 		query = query.Where("enabled = ?", true)
 	}
 	targets := []FpAuditTarget{}
 	err := query.Order("id").Find(&targets).Error
 	return targets, err
+}
+
+// ListFpModelsNotServedByEveryGroup returns those of names that some group
+// of groups does not serve through an enabled ability, compared by exact
+// name, in the order of names.
+func ListFpModelsNotServedByEveryGroup(names, groups []string) ([]string, error) {
+	if len(names) == 0 || len(groups) == 0 {
+		return nil, nil
+	}
+	var abilities []Ability
+	if err := DB.Where(map[string]any{"group": groups, "model": names, "enabled": true}).Find(&abilities).Error; err != nil {
+		return nil, err
+	}
+	served := make(map[string]map[string]bool, len(names))
+	for _, a := range abilities {
+		if served[a.Model] == nil {
+			served[a.Model] = map[string]bool{}
+		}
+		served[a.Model][a.Group] = true
+	}
+	var missing []string
+	for _, name := range names {
+		for _, group := range groups {
+			if !served[name][group] {
+				missing = append(missing, name)
+				break
+			}
+		}
+	}
+	return missing, nil
 }
 
 // DeleteFpAuditTarget deletes a target unless a pending or running run
@@ -2563,6 +2636,30 @@ func ListFpChannelIDsByTriggerRefTx(tx *gorm.DB, modelKey, triggerRef string) ([
 	}
 	slices.Sort(ids)
 	return slices.Compact(ids), nil
+}
+
+// ListFpChannelRunsByTriggerRefTx returns the model's channel runs with
+// trigger_ref ref, by id, with their layer results, read with tx.
+func ListFpChannelRunsByTriggerRefTx(tx *gorm.DB, modelKey, ref string) ([]FpRun, error) {
+	runs := []FpRun{}
+	if err := tx.Where("kind = ? AND model_key = ? AND trigger_ref = ?", FpRunKindChannel, modelKey, ref).
+		Order("id").Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(runs, func(r FpRun) bool { return r.ModelKey != modelKey }), nil
+}
+
+// ListFpChannelRunResultsSinceTx returns the decided channel runs of
+// exactly modelKey that finished at or after since (outside the lab, with
+// a result), with id, model_key, result and finished_at only, read with tx.
+func ListFpChannelRunResultsSinceTx(tx *gorm.DB, modelKey string, since int64) ([]FpRun, error) {
+	runs := []FpRun{}
+	if err := fpDecidedRuns(tx.Model(&FpRun{})).
+		Where("kind = ? AND model_key = ? AND finished_at >= ?", FpRunKindChannel, modelKey, since).
+		Select("id", "model_key", "result", "finished_at").Order("id").Find(&runs).Error; err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(runs, func(r FpRun) bool { return r.ModelKey != modelKey }), nil
 }
 
 // CountFpRunsCreatedBetweenTx counts the runs of kind for the model with
