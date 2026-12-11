@@ -57,21 +57,24 @@ const registrationQueueDroppedDays = 7
 
 // SetupStatus is the first-time setup view.
 type SetupStatus struct {
-	Node              string            `json:"node"`
-	DataKey           SetupDataKey      `json:"data_key"`
-	LogKeys           SetupLogKeys      `json:"log_keys"`
-	E2E               SetupE2E          `json:"e2e"`
-	Budgets           SetupBudgets      `json:"budgets"`
-	AuditAccount      SetupAuditAccount `json:"audit_account"`
-	VendorKeys        map[string]bool   `json:"vendor_keys"`
-	Method            SetupMethod       `json:"method"`
-	Log               SetupLog          `json:"log"`
-	NoticesReachable  bool              `json:"notices_reachable"`
-	Enabled           bool              `json:"enabled"`
-	QuickCheckEnabled bool              `json:"quick_check_enabled"`
-	QuickReady        bool              `json:"quick_ready"`
-	AuditReady        bool              `json:"audit_ready"`
-	NextStep          string            `json:"next_step"`
+	Node         string            `json:"node"`
+	DataKey      SetupDataKey      `json:"data_key"`
+	LogKeys      SetupLogKeys      `json:"log_keys"`
+	E2E          SetupE2E          `json:"e2e"`
+	Budgets      SetupBudgets      `json:"budgets"`
+	AuditAccount SetupAuditAccount `json:"audit_account"`
+	VendorKeys   map[string]bool   `json:"vendor_keys"`
+	// HaveSource: a vendor key or any reference exists, a source baselines
+	// can be registered from (the vendor_keys step is done).
+	HaveSource        bool        `json:"have_source"`
+	Method            SetupMethod `json:"method"`
+	Log               SetupLog    `json:"log"`
+	NoticesReachable  bool        `json:"notices_reachable"`
+	Enabled           bool        `json:"enabled"`
+	QuickCheckEnabled bool        `json:"quick_check_enabled"`
+	QuickReady        bool        `json:"quick_ready"`
+	AuditReady        bool        `json:"audit_ready"`
+	NextStep          string      `json:"next_step"`
 }
 
 // SetupDataKey is this node's data key: whether it is usable, where it comes
@@ -391,13 +394,12 @@ func BuildSetupStatus(ctx context.Context) (SetupStatus, error) {
 		return st, err
 	}
 
-	haveSource, err := setupHasSource(st.VendorKeys)
-	if err != nil {
+	if st.HaveSource, err = setupHasSource(st.VendorKeys); err != nil {
 		return st, err
 	}
 	summary := summarizeSetup(setupFacts{
 		dataKeyOK: st.DataKey.OK, e2eReady: st.E2E.Valid || st.E2E.LabOverride, account: account != nil,
-		funded: st.AuditAccount.Quota > 0, haveSource: haveSource,
+		funded: st.AuditAccount.Quota > 0, haveSource: st.HaveSource,
 		methodReady: method.ActiveVersion != "" && method.HasAuditSuite, logKeysOK: st.LogKeys.SignerOK && st.LogKeys.AnchorOK,
 		logInitialized: st.Log.Initialized, enabled: s.Enabled,
 	})

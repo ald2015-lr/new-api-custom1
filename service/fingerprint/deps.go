@@ -131,16 +131,33 @@ func (d Deps) usableGroups(group string) []string {
 
 // sitePrice is Deps.SitePrice for a name checked in group with the audit
 // account of that group (nil: the default token group), or unknown without
-// a SitePrice.
+// a SitePrice. A price that books 0 USD (a free model, a group ratio of 0)
+// is unknown too: the checks still cost the operator the upstream's
+// price, so the token cap bounds them, and daily checks skip them.
 func (d Deps) sitePrice(name, group string, account *model.FpAuditAccount) (SitePrice, error) {
+	unknown := SitePrice{Basis: SitePriceUnknown}
 	if d.SitePrice == nil {
-		return SitePrice{Basis: SitePriceUnknown}, nil
+		return unknown, nil
 	}
 	tokenGroup := DefaultAuditTokenGroup()
 	if account != nil {
 		tokenGroup = account.TokenGroup
 	}
-	return d.SitePrice(name, group, tokenGroup)
+	price, err := d.SitePrice(name, group, tokenGroup)
+	if err != nil {
+		return price, err
+	}
+	switch price.Basis {
+	case SitePricePerCall:
+		if !(price.PerCallUSD > 0) {
+			return unknown, nil
+		}
+	case SitePriceTokens:
+		if !(price.InputPerM > 0) && !(price.OutputPerM > 0) {
+			return unknown, nil
+		}
+	}
+	return price, nil
 }
 
 // channelCandidatesOf is Deps.ChannelCandidatesMany, or ChannelCandidates

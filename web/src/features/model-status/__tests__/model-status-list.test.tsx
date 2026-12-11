@@ -368,7 +368,7 @@ describe('quick-check line', () => {
 
     expect(
       await screen.findByText(
-        '2026-12-10 automatic quick check: answers looked like a Anthropic Claude model (for reference only)'
+        '2026-12-10 automatic quick check: answers looked like Anthropic Claude (for reference only)'
       )
     ).toBeInTheDocument()
   })

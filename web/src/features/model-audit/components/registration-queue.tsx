@@ -48,7 +48,8 @@ import type { RegistrationQueueEntry } from '../types'
 
 /**
  * Registrations confirmed while another one ran (spec D10): they start one
- * after another. A dropped entry says why and offers a new estimate.
+ * after another. A dropped entry says why and offers a new estimate, or
+ * can be removed; it also goes away once its model's registration starts.
  */
 export function RegistrationQueue(props: {
   onEstimateAgain: (entry: RegistrationQueueEntry) => void
@@ -116,15 +117,6 @@ export function RegistrationQueue(props: {
       header: <span className='sr-only'>{t('Actions')}</span>,
       cell: (entry) => (
         <div className='flex flex-wrap justify-end gap-1'>
-          {entry.status === 'queued' && (
-            <Button
-              size='sm'
-              variant='ghost'
-              onClick={() => setRemoving(entry)}
-            >
-              {t('Remove from the queue')}
-            </Button>
-          )}
           {entry.status === 'dropped' && (
             <Button
               size='sm'
@@ -132,6 +124,15 @@ export function RegistrationQueue(props: {
               onClick={() => props.onEstimateAgain(entry)}
             >
               {t('Estimate again')}
+            </Button>
+          )}
+          {(entry.status === 'queued' || entry.status === 'dropped') && (
+            <Button
+              size='sm'
+              variant='ghost'
+              onClick={() => setRemoving(entry)}
+            >
+              {t('Remove from the queue')}
             </Button>
           )}
         </div>

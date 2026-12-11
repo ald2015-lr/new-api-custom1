@@ -892,6 +892,8 @@ export type SetupStatus = {
     last_check_status: string
   }
   vendor_keys: Record<VendorKeySource, boolean>
+  /** A vendor key or any reference exists: a source to register from. */
+  have_source?: boolean
   method: {
     active_version: string
     has_audit_suite: boolean

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronDown, ChevronRight } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
@@ -59,6 +59,11 @@ type SiteNamePickerProps = {
   group: string
   selected: string[]
   onChange: (names: string[]) => void
+  /**
+   * The names a server search found past the first list's bound, so the
+   * caller knows them (served, restricted) like the listed ones.
+   */
+  onSearchFound?: (names: SiteModelName[]) => void
 }
 
 /** Whether a row takes keyboard focus: a box that can be ticked. */
@@ -72,10 +77,15 @@ function namesLoaded(list: SiteModelList | undefined) {
   return (list?.groups ?? []).reduce((sum, g) => sum + g.names.length, 0)
 }
 
-/** The channels behind a name, in a tooltip: at most 5 and how many more. */
+/**
+ * The channels behind a name, in a tooltip: at most 5 and how many more.
+ * The rows move focus with the arrow keys, so the tooltip's trigger takes
+ * none: the same list is the description (descriptionId) of the row's box.
+ */
 function ChannelsCell(props: {
   name: SiteModelName
   channelNames: Record<string, string>
+  descriptionId: string
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -83,46 +93,77 @@ function ChannelsCell(props: {
   const label = t('{{count}} channels', {
     count: formatNumber(name.channel_count, locale),
   })
-  if (name.channels.length === 0) {
-    return <span className='text-muted-foreground text-xs'>{label}</span>
-  }
   const more = name.channel_count - name.channels.length
+  const entries = name.channels.map((channel) => {
+    let upstream = channel.upstream_model
+    if (channel.mapping_error === 'unreadable') {
+      upstream = t('Mapping cannot be read')
+    } else if (channel.mapping_error === 'cycle') {
+      upstream = t('Mapping loops')
+    }
+    return {
+      id: channel.id,
+      channel: props.channelNames[String(channel.id)] ?? `#${channel.id}`,
+      upstream,
+    }
+  })
+  const moreText =
+    more > 0
+      ? t('and {{count}} more', { count: formatNumber(more, locale) })
+      : ''
+  const description = [
+    label,
+    ...entries.map((entry) => `${entry.channel} → ${entry.upstream}`),
+    moreText,
+  ]
+    .filter(Boolean)
+    .join('; ')
+  const srDescription = (
+    <span id={props.descriptionId} className='sr-only'>
+      {description}
+    </span>
+  )
+  if (name.channels.length === 0) {
+    return (
+      <>
+        <span className='text-muted-foreground text-xs' aria-hidden='true'>
+          {label}
+        </span>
+        {srDescription}
+      </>
+    )
+  }
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type='button'
-            variant='ghost'
-            size='sm'
-            tabIndex={-1}
-            className='h-6 px-1 text-xs'
-          />
-        }
-      >
-        {label}
-      </TooltipTrigger>
-      <TooltipContent>
-        <ul className='space-y-0.5'>
-          {name.channels.map((channel) => (
-            <li key={channel.id}>
-              {props.channelNames[String(channel.id)] ?? `#${channel.id}`} →{' '}
-              <span className='font-mono'>
-                {channel.mapping_error === 'unreadable' &&
-                  t('Mapping cannot be read')}
-                {channel.mapping_error === 'cycle' && t('Mapping loops')}
-                {channel.mapping_error === '' && channel.upstream_model}
-              </span>
-            </li>
-          ))}
-          {more > 0 && (
-            <li>
-              {t('and {{count}} more', { count: formatNumber(more, locale) })}
-            </li>
-          )}
-        </ul>
-      </TooltipContent>
-    </Tooltip>
+    <>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type='button'
+              variant='ghost'
+              size='sm'
+              tabIndex={-1}
+              aria-hidden='true'
+              className='h-6 px-1 text-xs'
+            />
+          }
+        >
+          {label}
+        </TooltipTrigger>
+        <TooltipContent>
+          <ul className='space-y-0.5'>
+            {entries.map((entry) => (
+              <li key={entry.id}>
+                {entry.channel} →{' '}
+                <span className='font-mono'>{entry.upstream}</span>
+              </li>
+            ))}
+            {moreText && <li>{moreText}</li>}
+          </ul>
+        </TooltipContent>
+      </Tooltip>
+      {srDescription}
+    </>
   )
 }
 
@@ -185,6 +226,7 @@ export function SiteNamePicker(props: SiteNamePickerProps) {
   const [active, setActive] = useState(0)
   const focusPending = useRef(false)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
 
   const baseQuery = useSiteModels(props.group, '')
   // Past the server's 5000-name bound the search also asks the server.
@@ -199,6 +241,11 @@ export function SiteNamePicker(props: SiteNamePickerProps) {
     truncated && debouncedQuery !== '' && searchQuery.data
       ? searchQuery.data
       : baseQuery.data
+  const onSearchFound = props.onSearchFound
+  useEffect(() => {
+    if (!searchQuery.data || !onSearchFound) return
+    onSearchFound(searchQuery.data.groups.flatMap((g) => g.names))
+  }, [searchQuery.data, onSearchFound])
 
   const selected = useMemo(() => new Set(props.selected), [props.selected])
   const groups = useMemo(
@@ -348,11 +395,16 @@ export function SiteNamePicker(props: SiteNamePickerProps) {
           checked={canSelect && selected.has(name.name)}
           disabled={!canSelect}
           aria-label={name.name}
+          aria-describedby={`${listId}-channels-${index}`}
           onCheckedChange={() => toggleName(name.name)}
           onFocus={() => setActive(index)}
         />
         <span className='min-w-0 truncate font-mono text-sm'>{name.name}</span>
-        <ChannelsCell name={name} channelNames={channelNames} />
+        <ChannelsCell
+          name={name}
+          channelNames={channelNames}
+          descriptionId={`${listId}-channels-${index}`}
+        />
         <span className='ms-auto'>
           <NameState name={name} />
         </span>

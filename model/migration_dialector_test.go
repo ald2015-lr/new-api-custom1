@@ -186,22 +186,28 @@ func TestMigrationSchemaStability(t *testing.T) {
 				require.NoError(t, db.Table(table).Create(&migrationConstraintV1{Name: "existing"}).Error)
 			})
 
-			t.Run("fp_audit_target_columns", func(t *testing.T) {
-				// The subtest drops and recreates the application's own
-				// fp_audit_targets table, so it runs only in a disposable
-				// database: SQLite's temporary file, or a server database
-				// named new_api_migration_test*.
-				if dialect != "sqlite" {
-					query := "SELECT DATABASE()"
-					if dialect == "postgres" {
-						query = "SELECT current_database()"
-					}
-					var name string
-					require.NoError(t, db.Raw(query).Scan(&name).Error)
-					if !strings.HasPrefix(name, "new_api_migration_test") {
-						t.Skipf("the DSN names database %q; this subtest drops fp_audit_targets and needs a database named new_api_migration_test*", name)
-					}
+			// requireDisposableDatabase skips a subtest that drops and
+			// recreates application tables unless the database is
+			// disposable: SQLite's temporary file, or a server database
+			// named new_api_migration_test*.
+			requireDisposableDatabase := func(t *testing.T) {
+				t.Helper()
+				if dialect == "sqlite" {
+					return
 				}
+				query := "SELECT DATABASE()"
+				if dialect == "postgres" {
+					query = "SELECT current_database()"
+				}
+				var name string
+				require.NoError(t, db.Raw(query).Scan(&name).Error)
+				if !strings.HasPrefix(name, "new_api_migration_test") {
+					t.Skipf("the DSN names database %q; this subtest drops application tables and needs a database named new_api_migration_test*", name)
+				}
+			}
+
+			t.Run("fp_audit_target_columns", func(t *testing.T) {
+				requireDisposableDatabase(t)
 				require.NoError(t, db.Migrator().DropTable(&FpAuditTarget{}))
 				t.Cleanup(func() { _ = db.Migrator().DropTable(&FpAuditTarget{}) })
 				require.NoError(t, db.AutoMigrate(&fpAuditTargetBeforeSharedBaselines{}))
@@ -243,18 +249,7 @@ func TestMigrationSchemaStability(t *testing.T) {
 			})
 
 			t.Run("fp_audit_target_easy_columns", func(t *testing.T) {
-				// Same disposable-database rule as fp_audit_target_columns.
-				if dialect != "sqlite" {
-					query := "SELECT DATABASE()"
-					if dialect == "postgres" {
-						query = "SELECT current_database()"
-					}
-					var name string
-					require.NoError(t, db.Raw(query).Scan(&name).Error)
-					if !strings.HasPrefix(name, "new_api_migration_test") {
-						t.Skipf("the DSN names database %q; this subtest drops fp_audit_targets and needs a database named new_api_migration_test*", name)
-					}
-				}
+				requireDisposableDatabase(t)
 				require.NoError(t, db.Migrator().DropTable(&FpAuditTarget{}))
 				t.Cleanup(func() { _ = db.Migrator().DropTable(&FpAuditTarget{}) })
 				require.NoError(t, db.AutoMigrate(&fpAuditTargetBeforeEasy{}))
@@ -292,6 +287,7 @@ func TestMigrationSchemaStability(t *testing.T) {
 			})
 
 			t.Run("fp_easy_tables", func(t *testing.T) {
+				requireDisposableDatabase(t)
 				tables := []any{&FpVendorKey{}, &FpQuickCheck{}, &FpRegistrationQueue{}}
 				require.NoError(t, db.Migrator().DropTable(tables...))
 				t.Cleanup(func() { _ = db.Migrator().DropTable(tables...) })

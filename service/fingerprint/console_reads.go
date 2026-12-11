@@ -906,8 +906,14 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 			key = ""
 		}
 		usedFolds[fold] = &model.FpAuditTarget{PublicName: name}
-		fresh = append(fresh, model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: key, Relay: req.Relay,
-			QuickCheck: req.QuickCheck, AuditGroup: group})
+		target := model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: key, Relay: req.Relay,
+			QuickCheck: req.QuickCheck, AuditGroup: group}
+		if req.Relay {
+			// A relay name starts at one audit a day (spec 9.1 item 1): its
+			// REJECTs queue confirm audits, which are always admitted.
+			target.AuditsPerDay = 1
+		}
+		fresh = append(fresh, target)
 	}
 
 	// One snapshot answers every readiness check.

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ChevronDown } from 'lucide-react'
-import { useId, useMemo, useState } from 'react'
+import { useCallback, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -46,6 +46,7 @@ import {
   useSiteModels,
 } from '../hooks/use-model-audit'
 import { formatUsd } from '../lib/format'
+import type { SetupRequest } from '../lib/registration'
 import { messageText } from '../lib/server-refusal'
 import { parsePastedNames, selectableName } from '../lib/site-name-picker'
 import type { BulkTargetsResult, QuickCheckSet, SiteModelName } from '../types'
@@ -54,8 +55,8 @@ import { SiteNamePicker } from './site-name-picker'
 type AddSiteNamesDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** "Prepare baselines in one click" for the names that wait. */
-  onPrepare: (names: string[]) => void
+  /** "Prepare baselines in one click" for the names that wait, in their group. */
+  onPrepare: (request: SetupRequest) => void
   /** "Quick check now" for the created site names. */
   onQuickCheck: (targetIds: number[]) => void
 }
@@ -239,6 +240,22 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
   const [result, setResult] = useState<BulkTargetsResult | null>(null)
   const debouncedGroup = useDebounce(group.trim(), 400)
   const listQuery = useSiteModels(debouncedGroup, '')
+  // Names a picker search found past the list's bound, of one group.
+  const [found, setFound] = useState<{
+    group: string
+    names: ReadonlyMap<string, SiteModelName>
+  }>({ group: '', names: new Map() })
+  const rememberFound = useCallback(
+    (names: SiteModelName[]) =>
+      setFound((previous) => {
+        const next = new Map(
+          previous.group === debouncedGroup ? previous.names : []
+        )
+        for (const name of names) next.set(name.name, name)
+        return { group: debouncedGroup, names: next }
+      }),
+    [debouncedGroup]
+  )
   const optionsQuery = useSystemOptions()
   const option = (key: string) =>
     optionsQuery.data?.data?.find((o) => o.key === key)?.value
@@ -262,12 +279,14 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
   })
 
   const served = useMemo(() => {
-    const byName = new Map<string, SiteModelName>()
+    const byName = new Map<string, SiteModelName>(
+      found.group === debouncedGroup ? found.names : []
+    )
     for (const g of listQuery.data?.groups ?? []) {
       for (const name of g.names) byName.set(name.name, name)
     }
     return byName
-  }, [listQuery.data])
+  }, [listQuery.data, found, debouncedGroup])
   const notServed = selected.filter((name) => !served.has(name))
   const restricted = listQuery.data?.public_log_enabled
     ? selected.filter((name) => served.get(name)?.restricted)
@@ -334,7 +353,7 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
           result={result}
           onPrepare={(names) => {
             close()
-            props.onPrepare(names)
+            props.onPrepare({ names, auditGroup: debouncedGroup })
           }}
           onQuickCheck={(ids) => {
             close()
@@ -347,6 +366,7 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
             group={debouncedGroup}
             selected={selected}
             onChange={setSelected}
+            onSearchFound={rememberFound}
           />
           <div className='space-y-2'>
             <Label htmlFor='fp-paste-names'>
@@ -402,6 +422,13 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
               onChange={setRelay}
               label={t('These names go through relays that add hidden prompts')}
             />
+            {relay && (
+              <p className='text-muted-foreground ps-6 text-sm'>
+                {t(
+                  'Relay names start at one audit a day (each failed audit adds confirm audits); you can change it per name later.'
+                )}
+              </p>
+            )}
             <OptionCheckbox
               checked={quickCheck}
               onChange={setQuickCheck}

@@ -103,7 +103,7 @@ export const QUICK_CHECK_FAMILY_LABEL_KEYS: Record<string, string> = {
 /** i18n keys of the quick-check line under a name, by finding kind. */
 export const QUICK_CHECK_LINE_KEYS = {
   other_family:
-    '{{day}} automatic quick check: answers looked like a {{family}} model (for reference only)',
+    '{{day}} automatic quick check: answers looked like {{family}} (for reference only)',
   named_other:
     '{{day}} automatic quick check: the upstream reported model {{model}} (for reference only)',
 } as const

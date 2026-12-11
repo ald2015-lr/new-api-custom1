@@ -780,6 +780,29 @@ describe('registration queue', () => {
     )
   })
 
+  it('removes a dropped registration too, so it stops asking to be confirmed again', async () => {
+    const api = mockApi({
+      get: {
+        [`${ADMIN}/registration-queue`]: () =>
+          ok([queueEntry({ id: 2, status: 'dropped' })]),
+      },
+      delete: { [`${ADMIN}/registration-queue/2`]: () => ok(null) },
+    })
+    renderWithClient(<RegistrationQueue onEstimateAgain={vi.fn()} />)
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Remove from the queue' })
+    )
+    const dialog = await screen.findByRole('alertdialog')
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Continue' })
+    )
+
+    await waitFor(() =>
+      expect(api.delete).toHaveBeenCalledWith(`${ADMIN}/registration-queue/2`)
+    )
+  })
+
   it('removes a queued registration after confirmation', async () => {
     const api = mockApi({
       get: { [`${ADMIN}/registration-queue`]: () => ok([queueEntry()]) },

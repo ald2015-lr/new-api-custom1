@@ -169,7 +169,7 @@ describe('quick-check cost', () => {
     expect(dialog).toHaveClass('data-[size=default]:sm:max-w-3xl')
   })
 
-  it("blocks the confirmation when today's budget is short and offers to raise the cap", async () => {
+  it("blocks the confirmation when today's budget is short and offers to raise the daily cap, saying it stays raised", async () => {
     const api = serve(() =>
       ok(estimate({ fits_today: false, raise_cap_to_usd: 2 }))
     )
@@ -177,9 +177,14 @@ describe('quick-check cost', () => {
 
     expect(await screen.findByText('Not enough budget today')).toBeVisible()
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+    expect(
+      screen.getByText(
+        'The cap stays raised on the following days too, daily checks included, until you lower it under Budgets.'
+      )
+    ).toBeVisible()
     await userEvent.click(
       screen.getByRole('button', {
-        name: "Raise today's quick-check cap to $2.00",
+        name: 'Raise the daily quick-check cap to $2.00',
       })
     )
 
@@ -266,16 +271,18 @@ describe('quick-check cost', () => {
     expect(await screen.findByText('Not enough budget today')).toBeVisible()
     expect(
       screen.getByRole('button', {
-        name: "Raise today's quick-check cap to $2.00",
+        name: 'Raise the daily quick-check cap to $2.00',
       })
     ).toBeVisible()
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
     expect(onOpenChange).not.toHaveBeenCalled()
   })
 
-  it('estimates and checks the first 50 of more selected names, and says so', async () => {
+  it('checks more than 50 selected names in turns: after the first 50 are queued, the next ones are estimated and confirmed', async () => {
     const ids = Array.from({ length: 60 }, (_, index) => index + 1)
     const api = serve(() => ok(estimate()))
+    const onOpenChange = vi.fn()
+    const onStarted = vi.fn()
     renderWithClient(
       <QuickCheckCostDialog
         request={{
@@ -284,27 +291,48 @@ describe('quick-check cost', () => {
           check_set: 'lite',
           daily: false,
         }}
-        onOpenChange={vi.fn()}
+        onOpenChange={onOpenChange}
+        onStarted={onStarted}
       />
     )
 
     expect(
       screen.getByText(
-        '60 names are selected, and one check takes at most 50: the first 50 are estimated and checked now. Check the others afterwards.'
+        'One check takes at most 50 names: names 1 to 50 of 60 are estimated here. Once you confirm them, the next ones are estimated here.'
       )
     ).toBeVisible()
     await screen.findByText('Estimated total: $1.20')
     await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
-
     await waitFor(() =>
-      expect(api.post).toHaveBeenCalledWith(
-        `${ADMIN}/quick-checks`,
-        expect.objectContaining({ target_ids: ids.slice(0, 50) })
-      )
+      expect(onStarted).toHaveBeenCalledWith(ids.slice(0, 50))
     )
     expect(api.post).toHaveBeenCalledWith(
-      `${ADMIN}/quick-checks/estimate`,
+      `${ADMIN}/quick-checks`,
       expect.objectContaining({ target_ids: ids.slice(0, 50) })
+    )
+
+    expect(
+      await screen.findByText(
+        'One check takes at most 50 names: names 51 to 60 of 60 are estimated here. Once you confirm them, the next ones are estimated here.'
+      )
+    ).toBeVisible()
+    expect(onOpenChange).not.toHaveBeenCalled()
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/quick-checks/estimate`,
+        expect.objectContaining({ target_ids: ids.slice(50) })
+      )
+    )
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled()
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+    expect(onStarted).toHaveBeenLastCalledWith(ids.slice(50))
+    expect(api.post).toHaveBeenCalledWith(
+      `${ADMIN}/quick-checks`,
+      expect.objectContaining({ target_ids: ids.slice(50) })
     )
   })
 
@@ -383,6 +411,42 @@ describe('quick-check detail', () => {
         'Detected: Gemini 3.x (3.5–3.8 Flash, Flash-Lite and 3.1 Pro cannot be told apart)'
       )
     ).toBeVisible()
+  })
+})
+
+describe('stopping a running quick check', () => {
+  it('asks before stopping, and only then cancels the check', async () => {
+    const api = mockApi({
+      get: {
+        [`${ADMIN}/quick-checks/31`]: () =>
+          ok(view({ status: 'running', finished_at: 0 })),
+      },
+      post: { [`${ADMIN}/quick-checks/31/cancel`]: () => ok(null) },
+    })
+    renderWithClient(
+      <QuickCheckDetailDialog checkId={31} onOpenChange={vi.fn()} />
+    )
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Stop this check' })
+    )
+    const confirm = await screen.findByRole('alertdialog')
+    expect(
+      within(confirm).getByText(
+        'Stop this quick check? The requests it already sent are still charged.'
+      )
+    ).toBeVisible()
+    expect(api.post).not.toHaveBeenCalled()
+    await userEvent.click(
+      within(confirm).getByRole('button', { name: 'Continue' })
+    )
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/quick-checks/31/cancel`,
+        {}
+      )
+    )
   })
 })
 
@@ -635,5 +699,143 @@ describe('quick-check tab', () => {
       })
     )
     expect(await screen.findByRole('alertdialog')).toBeVisible()
+  })
+})
+
+const EMPTY_BUDGET = {
+  today: 0,
+  from: 0,
+  days: [],
+  unit: 'usd',
+  caps: { e2e_tokens: 0, reference_tokens: 0, e2e_usd: 5, reference_usd: 2 },
+  targets: [],
+}
+
+/** The quick-check tab's reads, two names, and the given extra routes. */
+function serveSection(
+  extra: {
+    get?: Record<string, () => unknown>
+    post?: Record<string, () => unknown>
+    put?: Record<string, () => unknown>
+  } = {}
+) {
+  return mockApi({
+    get: {
+      [`${ADMIN}/audit-targets`]: () =>
+        ok([
+          auditTarget({ id: 5, public_name: '[按次]gemini-3.8-flash' }),
+          auditTarget({ id: 9, public_name: '[线路]x-model' }),
+        ]),
+      [`${ADMIN}/quick-checks/latest`]: () => ok([]),
+      '/api/option/': () => ok([]),
+      [`${ADMIN}/budget`]: () => ok(EMPTY_BUDGET),
+      ...extra.get,
+    },
+    post: {
+      [`${ADMIN}/quick-checks/estimate`]: () => ok(estimate()),
+      ...extra.post,
+    },
+    put: extra.put,
+  })
+}
+
+describe('quick-check tab actions', () => {
+  it('leaves only the names still to check selected after a check of the selection is queued', async () => {
+    serveSection({
+      post: {
+        [`${ADMIN}/quick-checks`]: () => ok({ check_ids: [31], skipped: [] }),
+      },
+    })
+    renderSection()
+
+    const box = await screen.findByRole('checkbox', {
+      name: 'Select [按次]gemini-3.8-flash',
+    })
+    await userEvent.click(box)
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Check selected names' })
+    )
+    await screen.findByText('Estimated total: $1.20')
+    await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await waitFor(() => expect(box).not.toBeChecked())
+    expect(
+      screen.getByRole('button', { name: 'Check selected names' })
+    ).toBeDisabled()
+  })
+
+  it("opens a name's history in a dialog, paged on the server, and closes it", async () => {
+    const api = serveSection({
+      get: {
+        [`${ADMIN}/quick-checks`]: () =>
+          ok({ page: 1, page_size: 20, total: 1, items: [view()] }),
+      },
+    })
+    renderSection()
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Actions for [按次]gemini-3.8-flash',
+      })
+    )
+    await userEvent.click(
+      await screen.findByRole('menuitem', { name: 'History' })
+    )
+
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('[按次]gemini-3.8-flash')).toBeVisible()
+    expect(await within(dialog).findByText('kiro-a')).toBeVisible()
+    expect(api.get).toHaveBeenCalledWith(`${ADMIN}/quick-checks`, {
+      params: { p: 1, page_size: 20, target_id: 5 },
+    })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    )
+  })
+
+  it("saves a name's daily quick check from its row", async () => {
+    const api = serveSection({
+      put: {
+        [`${ADMIN}/audit-targets/5`]: () =>
+          ok(auditTarget({ id: 5, quick_check: true })),
+      },
+    })
+    renderSection()
+
+    await userEvent.click(
+      await screen.findByRole('checkbox', {
+        name: 'Check [按次]gemini-3.8-flash every day',
+      })
+    )
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith(`${ADMIN}/audit-targets/5`, {
+        quick_check: true,
+      })
+    )
+  })
+
+  it('asks before showing strong findings on the user page', async () => {
+    const api = serveSection({ put: { '/api/option/': () => ok(null) } })
+    renderSection()
+
+    await userEvent.click(
+      await screen.findByRole('switch', {
+        name: 'Show strong findings on the user page',
+      })
+    )
+    const confirm = await screen.findByRole('alertdialog')
+    expect(api.put).not.toHaveBeenCalled()
+    await userEvent.click(
+      within(confirm).getByRole('button', { name: 'Continue' })
+    )
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith('/api/option/', {
+        key: 'fingerprint_setting.quick_check_public',
+        value: 'true',
+      })
+    )
   })
 })

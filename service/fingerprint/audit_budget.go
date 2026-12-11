@@ -117,7 +117,8 @@ type BudgetCaps struct {
 	// Quick is the cap of the quick-check pool in both units whatever Unit
 	// says: quick_check_daily_usd_budget and quick_check_daily_token_budget
 	// (0 taking 300,000). The token cap bounds the checks whose price is
-	// unknown; a priced check fits the USD cap alone (quickPoolCap).
+	// unknown, the only ones the pool's token counters hold; a priced check
+	// fits the USD cap alone (quickPoolCap, quickPoolAmount).
 	Quick Amount
 }
 

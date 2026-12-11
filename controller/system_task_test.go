@@ -1244,7 +1244,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: 91, Enabled: true}).Error)
 				}
 				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
-					`{"names":["[B]`+sharedKey+`"," `+flashName+` ","bad\u0001name","`+siteName+`"],"audit_group":"default","quick_check":true}`, nil)
+					`{"names":["[B]`+sharedKey+`"," `+flashName+` ","bad\u0001name","`+siteName+`"],"audit_group":"default","quick_check":true,"relay":true}`, nil)
 				require.True(t, r.Success, r.MessageKey)
 				assert.Equal(t, [2]any{"Added {{created}} site names, {{pending}} wait for their baseline", map[string]any{"created": float64(2), "pending": float64(1)}},
 					[2]any{r.MessageKey, r.MessageParams})
@@ -1256,6 +1256,11 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [4]any{true, false, sharedKey, nil}, [4]any{enabledItem["enabled"], enabledItem["pending_enable"], enabledItem["baseline_model_key"], enabledItem["not_ready"]})
 				assert.Equal(t, [4]any{false, true, "gemini-3.8-flash", "Model {{model}} has no baseline that can be audited"},
 					[4]any{pendingItem["enabled"], pendingItem["pending_enable"], pendingItem["baseline_model_key"], pendingItem["not_ready"].(map[string]any)["key"]})
+				for _, item := range []map[string]any{enabledItem, pendingItem} {
+					created, err := model.GetFpAuditTarget(int64(item["id"].(float64)))
+					require.NoError(t, err)
+					assert.Equal(t, [2]any{true, 1}, [2]any{created.Relay, created.AuditsPerDay}, "a relay name starts at one audit a day")
+				}
 				flashID := int64(pendingItem["id"].(float64))
 				assert.ElementsMatch(t, []any{
 					map[string]any{"name": "bad\u0001name", "reason": fingerprint.BulkSkipNameInvalid},
@@ -1266,6 +1271,9 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					`{"names":["[C]`+sharedKey+`"],"audit_group":"default"}`, nil)
 				require.True(t, r.Success, r.MessageKey)
 				assert.Equal(t, [2]any{float64(1), float64(1)}, [2]any{r.Data["enabled_count"], r.Data["audits_start"]})
+				plain, err := model.GetFpAuditTarget(int64(r.Data["created"].([]any)[0].(map[string]any)["id"].(float64)))
+				require.NoError(t, err)
+				assert.Equal(t, [2]any{false, 0}, [2]any{plain.Relay, plain.AuditsPerDay}, "other names follow the global frequency")
 				setFeature(false)
 				// A name another request adds between this request's read and
 				// its insert is reported as existing, not as an error.
@@ -1582,6 +1590,21 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [3]any{float64(droppedID), model.FpRegQueueDropped, "The estimate has changed, please review it again"},
 					[3]any{queue[0].(map[string]any)["id"], queue[0].(map[string]any)["status"], queue[0].(map[string]any)["error"].(map[string]any)["key"]})
 				assert.Equal(t, int64(2), countRegistrations(), "a dropped item starts nothing")
+				// Starting the reference's registration again dismisses its
+				// dropped item, so the console stops asking to confirm it.
+				var flashOptions fingerprint.RegistrationOptions
+				optionsJSON, err := common.Marshal(flashPlan["options"])
+				require.NoError(t, err)
+				require.NoError(t, common.Unmarshal(optionsJSON, &flashOptions))
+				flash, err := model.GetFpReference(int64(flashRef["id"].(float64)))
+				require.NoError(t, err)
+				again, err := planFingerprintRegistration(flash, flashOptions)
+				require.NoError(t, err)
+				_, _, err = startFingerprintRegistration(flash, again)
+				require.NoError(t, err)
+				assert.Equal(t, model.FpRegQueueCancelled, queued(droppedID).Status)
+				assert.Empty(t, list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data)
+				finishRegistration()
 				require.NoError(t, model.QueueFpRegistrations([]model.FpRegistrationQueue{{ReferenceId: int64(proRef["id"].(float64)),
 					PlanHash: proPlan["hash"].(string), Options: `{}`}}, deps.Now().Unix()))
 				queue = list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data
@@ -1596,6 +1619,11 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey})
 				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
 				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey}, "a repeated remove")
+				require.NoError(t, db.Model(&model.FpRegistrationQueue{}).Where("id = ?", staleID).
+					Update("status", model.FpRegQueueDropped).Error)
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
+				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey})
+				assert.Equal(t, model.FpRegQueueCancelled, queued(staleID).Status, "removing a dropped item dismisses it")
 				require.NoError(t, db.Model(&model.FpRegistrationQueue{}).Where("id = ?", staleID).
 					Update("status", model.FpRegQueueStarted).Error)
 				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)

@@ -127,13 +127,6 @@ func auditedModels(now int64) ([]AuditedModel, error) {
 	return snapshot.auditedModels(), nil
 }
 
-// AuditedModelsFresh recomputes AuditedModels at now and refreshes the
-// cache (the console's ?fresh=1).
-func AuditedModelsFresh(now int64) ([]AuditedModel, error) {
-	resetAuditedModelsCache()
-	return AuditedModels(now)
-}
-
 // auditGroup is the user group the target is audited in.
 func auditGroup(target *model.FpAuditTarget) string {
 	if target.AuditGroup == "" {

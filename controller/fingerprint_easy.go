@@ -755,7 +755,8 @@ func ListFingerprintRegistrationQueue(c *gin.Context) {
 	common.ApiSuccess(c, views)
 }
 
-// DeleteFingerprintRegistrationQueueItem removes a queued registration.
+// DeleteFingerprintRegistrationQueueItem removes a queued registration, or
+// dismisses a dropped one.
 func DeleteFingerprintRegistrationQueueItem(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -776,7 +777,7 @@ func DeleteFingerprintRegistrationQueueItem(c *gin.Context) {
 		common.ApiErrorT(c, "Queue item {{id}} was not found", map[string]any{"id": id})
 	case err != nil:
 		common.ApiError(c, err)
-	case row.Status == model.FpRegQueueCancelled || row.Status == model.FpRegQueueDropped:
+	case row.Status == model.FpRegQueueCancelled:
 		// Already out of the queue: a repeated remove answers as the first.
 		common.ApiSuccessT(c, "Removed from the queue", gin.H{"id": id})
 	default:
@@ -786,8 +787,11 @@ func DeleteFingerprintRegistrationQueueItem(c *gin.Context) {
 
 // startNextQueuedRegistration starts the oldest queued registration when no
 // registration task is active: re-planned, it starts only on the confirmed
-// hash; a changed hash or a plan error drops it with the reason. At most
-// one start per call.
+// hash; a changed hash or a plan error drops it with the reason. The run is
+// created in the transaction that marks the row started, so a row left
+// starting by a stopped node is queued again only when no run was created
+// for it, and one confirmation never pays twice. At most one start per
+// call.
 func startNextQueuedRegistration(now int64) error {
 	if _, err := model.RequeueStaleFpRegistrations(now); err != nil {
 		return err
@@ -826,16 +830,41 @@ func startNextQueuedRegistration(now int64) error {
 	if plan.Hash != row.PlanHash {
 		return drop(errFingerprintEstimateChanged)
 	}
-	run, _, err := startFingerprintRegistration(ref, plan)
+	run, err := fingerprint.NewRegistrationRun(ref, plan)
 	if err != nil {
+		return drop(err)
+	}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.CreateFpRunTx(tx, run); err != nil {
+			return err
+		}
+		started, err := model.StartFpRegistrationQueueTx(tx, row.Id, run.Id, now)
+		if err == nil && !started {
+			// Another node took the row back: no run is created.
+			return errFingerprintQueueRowMoved
+		}
+		return err
+	})
+	if errors.Is(err, errFingerprintQueueRowMoved) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	fingerprint.InvalidateConsoleCaches()
+	if _, err := queueFingerprintRegistration(run, plan.Hash, plan.Options); err != nil {
 		if errors.Is(err, errFingerprintRegistrationRunning) {
+			// The run was closed cancelled; the row waits again.
 			return model.FinishFpRegistrationQueue(row.Id, model.FpRegQueueQueued, 0, "", now)
 		}
 		return drop(err)
 	}
-	fingerprint.InvalidateConsoleCaches()
-	return model.FinishFpRegistrationQueue(row.Id, model.FpRegQueueStarted, run.Id, "", now)
+	return nil
 }
+
+// errFingerprintQueueRowMoved rolls back a queued registration's start when
+// its row is no longer starting.
+var errFingerprintQueueRowMoved = errors.New("fingerprint registration queue: the row is no longer starting")
 
 // runFingerprintQuickCheckTask is the fingerprint_quick_check task: it
 // starts the next queued registration, then runs the quick-check work.

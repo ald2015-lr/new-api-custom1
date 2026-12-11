@@ -24692,7 +24692,9 @@ func TestOpenRouterCatalog(t *testing.T) {
 	// The Anthropic list stops after five pages.
 	_, err = SetVendorKey("anthropic", "sk-ant-0123456789", 1)
 	require.NoError(t, err)
-	ids, err := OfficialModelIDs(ctx, VendorAnthropic)
+	row, err := model.GetFpVendorKey(VendorAnthropic)
+	require.NoError(t, err)
+	ids, err := OfficialModelIDs(ctx, VendorAnthropic, row)
 	require.NoError(t, err)
 	assert.Len(t, ids, 10)
 	assert.Equal(t, 5, n.count(func(r *http.Request) bool { return r.URL.Host == "api.anthropic.com" }))
@@ -24733,7 +24735,7 @@ func TestDiscriminatorRules(t *testing.T) {
 	require.True(t, ok)
 	propose := func(modelKey, vendor string, prices SetupPrices, catalog []CatalogModel, available bool) *SetupProposal {
 		p := &SetupProposal{ModelKey: modelKey, Vendor: vendor, SourceType: SourceTypeOpenRouter, Prices: prices, Blockers: []string{}}
-		proposeDiscriminator(context.Background(), p, nil, catalog, available, &hostSkip{failed: map[string]bool{}})
+		proposeDiscriminator(context.Background(), p, nil, proposeKeys{}, catalog, available, &hostSkip{failed: map[string]bool{}})
 		return p
 	}
 	p := propose("gemini-3.8-flash", VendorGoogle, SetupPrices{InputPerM: 0.3, OutputPerM: 2.5, Known: true}, models, true)
@@ -24952,8 +24954,9 @@ func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
 			require.NoError(t, err)
 			counted["quick_latest"] = statements()
 			reset()
-			_, err = BuildSetupStatus(context.Background())
+			setup, err := BuildSetupStatus(context.Background())
 			require.NoError(t, err)
+			assert.True(t, setup.HaveSource, "the seeded references are a source without any vendor key")
 			counted["setup"] = statements()
 			reset()
 			result, err := EnableReadyTargets(nil, logTestNow)
@@ -24992,13 +24995,25 @@ func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
 			require.Len(t, est.Items, len(targetIDs))
 			assert.Equal(t, 1, est.Items[0].Channels)
 			counted["quick_estimate"] = statements()
+
+			// Starting checks of n names re-reads their active checks once,
+			// whatever the number of rows it inserts.
+			setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+			startEst, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: targetIDs[:n], Path: "channels", CheckSet: "lite"}, logTestNow)
+			require.NoError(t, err)
+			reset()
+			started, err := StartQuickChecks(QuickCheckStartRequest{TargetIDs: targetIDs[:n], Path: "channels", CheckSet: "lite",
+				ConfirmUSD: startEst.TotalUSD}, 1, logTestNow)
+			require.NoError(t, err)
+			assert.Len(t, started.CheckIDs, n)
+			counted["quick_start"] = statements()
 			counts[n] = counted
 		})
 	}
 	// quick_latest reads the target names too (rows of deleted targets are
 	// left out): three quick-check reads and one of the targets.
 	ceilings := map[string]int{"status": 24, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
-		"enable_ready": 13, "bulk_150": 12 + 2, "quick_estimate": 8}
+		"enable_ready": 13, "bulk_150": 12 + 2, "quick_estimate": 8, "quick_start": 12}
 	t.Logf("statements per read, 2 and 12 site names: %v / %v", counts[2], counts[12])
 	for read, ceiling := range ceilings {
 		assert.Equal(t, counts[2][read], counts[12][read], "%s does not grow with the site names", read)
@@ -25010,14 +25025,16 @@ func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
 // model with the given tokenizer vector would, behind a relay adding pad
 // tokens to every request.
 type easyChannelExecutor struct {
-	mu       sync.Mutex
-	vector   map[quickcheck.ProbeID]int
-	pad      int
-	sent     []quickcheck.ProbeID
-	noUsage  bool
-	onSend   func(n int)
-	panicAt  int
-	byPrompt map[string]quickcheck.ProbeID
+	mu      sync.Mutex
+	vector  map[quickcheck.ProbeID]int
+	pad     int
+	sent    []quickcheck.ProbeID
+	noUsage bool
+	// failStatus, when set, is the status of every answer (without usage).
+	failStatus int
+	onSend     func(n int)
+	panicAt    int
+	byPrompt   map[string]quickcheck.ProbeID
 }
 
 func newEasyChannelExecutor(vector map[quickcheck.ProbeID]int, pad int) *easyChannelExecutor {
@@ -25039,6 +25056,9 @@ func (e *easyChannelExecutor) Do(_ context.Context, req ProbeRequest) (ProbeResp
 	}
 	if e.onSend != nil {
 		e.onSend(n)
+	}
+	if e.failStatus != 0 {
+		return ProbeResponse{Status: e.failStatus, RequestSent: true, Body: []byte(`{"error":{"message":"upstream failed"}}`)}, nil
 	}
 	resp := ProbeResponse{Status: 200, Body: []byte(`{"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}`)}
 	if !e.noUsage {
@@ -25177,6 +25197,16 @@ func TestQuickCheckRunner(t *testing.T) {
 		key, params = fpMessageKey(t, err)
 		assert.Equal(t, "Not enough quick-check token budget today: {{left}} tokens left, {{needed}} tokens needed", key)
 		assert.EqualValues(t, 1000, params["left"])
+		// A price of 0 (a free model, a group ratio of 0) books nothing
+		// while the upstream still bills the operator: it counts as
+		// unknown, so the token cap bounds it.
+		for _, free := range []SitePrice{{Basis: SitePricePerCall}, {Basis: SitePriceTokens}} {
+			f.price = free
+			est, err = EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+			require.NoError(t, err)
+			assert.Equal(t, [4]any{SitePriceUnknown, false, 1, false}, [4]any{est.Items[0].PriceBasis, est.Items[0].EstimateKnown,
+				est.UnknownPriceNames, est.FitsToday}, free.Basis)
+		}
 		f.price = SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}
 		setFingerprintOptions(t, map[string]string{"quick_check_daily_token_budget": "0"})
 
@@ -25233,7 +25263,13 @@ func TestQuickCheckRunner(t *testing.T) {
 		pool := quickPool(t)
 		assert.InDelta(t, 1.2, pool.SpentUsd, 1e-9)
 		assert.InDelta(t, 0, pool.ReservedUsd, 1e-9)
-		assert.Contains(t, pool.LineTotals, `"quick_check"`)
+		// The pool's token counters hold only unpriced checks' tokens (the
+		// ones the token cap bounds); a priced check's tokens go to the
+		// line total.
+		assert.Equal(t, [3]int64{0, 0, 0}, [3]int64{first.ReservedTokens, pool.ReservedTokens, pool.SpentTokens})
+		var totals map[string]budgetLineTotal
+		require.NoError(t, common.UnmarshalJsonStr(pool.LineTotals, &totals))
+		assert.Equal(t, first.TokensUsed+second.TokensUsed, totals[model.FpBudgetLineQuickCheck].Tokens)
 		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
 			settled, err := model.SettleFpQuickCheckTx(tx, ids[0], time.Now().Unix())
 			assert.False(t, settled, "a check is booked once")
@@ -25255,6 +25291,23 @@ func TestQuickCheckRunner(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, latest, 1)
 		assert.Len(t, latest[0].Channels, 2)
+	})
+
+	t.Run("requests without usage are booked at their worst case", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		f.executors[7].failStatus = http.StatusBadGateway
+		f.executors[8].noUsage = true
+		ids := f.start(t, "channels", "lite")
+		_, err := RunQuickCheckTask(ctx, time.Now().Unix())
+		require.NoError(t, err)
+		failed, noUsage := quickRow(t, ids[0]), quickRow(t, ids[1])
+		for _, row := range []*model.FpQuickCheck{failed, noUsage} {
+			assert.Equal(t, 1, row.RequestsSent, "the check stops after symbol_exact")
+			assert.InDelta(t, 0.05, row.CostUsd, 1e-9, "a 5xx and a 2xx without usage may have generated: booked at the call price")
+			assert.Positive(t, row.TokensUsed, "at the worst case of the request")
+		}
+		assert.Equal(t, failed.TokensUsed, noUsage.TokensUsed)
+		assert.InDelta(t, 0.1, quickPool(t).SpentUsd, 1e-9)
 	})
 
 	t.Run("stops: no usage, padding, cancel, panic, sweep", func(t *testing.T) {
@@ -25304,9 +25357,18 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.NotZero(t, stopped.SettledAt)
 		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
 
-		stale := model.FpQuickCheck{TargetId: f.target.Id, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusRunning,
-			HeartbeatAt: time.Now().Unix() - 3600, CreatedAt: time.Now().Unix() - 3600}
-		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{stale}))
+		// A runner that stopped after its checkpoint recorded 0.15 USD of
+		// a 0.4 USD reservation: what it sent afterwards is unknown, so
+		// it is booked at the reservation.
+		stale := []model.FpQuickCheck{{TargetId: f.target.Id, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusRunning,
+			CreatedAt: time.Now().Unix() - 3600}}
+		require.NoError(t, model.CreateFpQuickChecks(stale))
+		admitted, err := admitQuickCheck(&stale[0], Amount{Tokens: 50_000, USD: 0.4}, SitePricePerCall, time.Now().Unix())
+		require.NoError(t, err)
+		require.True(t, admitted)
+		_, err = model.TouchFpQuickCheck(stale[0].Id, time.Now().Unix()-3600, 3, 900, 0.15)
+		require.NoError(t, err)
+		spentBefore := quickPool(t).SpentUsd
 		rows, err := model.ListStaleRunningFpQuickChecks(time.Now().Unix())
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
@@ -25315,6 +25377,11 @@ func TestQuickCheckRunner(t *testing.T) {
 		swept := quickRow(t, rows[0].Id)
 		assert.Equal(t, model.FpQuickCheckStatusFailed, swept.Status)
 		assert.Contains(t, swept.Error, "Quick check {{id}} stopped unexpectedly")
+		assert.Equal(t, [3]any{3, int64(900), 0.4}, [3]any{swept.RequestsSent, swept.TokensUsed, swept.CostUsd})
+		require.NoError(t, settleQuickCheck(swept.Id, time.Now().Unix()))
+		pool := quickPool(t)
+		assert.InDelta(t, spentBefore+0.4, pool.SpentUsd, 1e-9)
+		assert.InDelta(t, 0, pool.ReservedUsd, 1e-9)
 	})
 
 	t.Run("daily plan and retention", func(t *testing.T) {
@@ -25344,12 +25411,65 @@ func TestQuickCheckRunner(t *testing.T) {
 		day := BudgetDayStart(now)
 		assert.True(t, rows[0].ScheduledAt >= day && rows[0].ScheduledAt < day+quickCheckDailyWindow)
 
+		// Root turns daily checks off: the day's planned rows are cancelled
+		// when due, never run.
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "false"})
+		require.NoError(t, model.UpdateFpQuickCheck(rows[0].Id, map[string]any{"scheduled_at": now - 1}))
+		_, err = RunQuickCheckTask(ctx, now)
+		require.NoError(t, err)
+		off := quickRow(t, rows[0].Id)
+		assert.Equal(t, model.FpQuickCheckStatusCancelled, off.Status)
+		assert.Zero(t, off.RequestsSent)
+		assert.NotZero(t, off.SettledAt)
+
 		require.NoError(t, model.DB.Model(&model.FpQuickCheck{}).Where("id = ?", rows[0].Id).
 			Updates(map[string]any{"status": model.FpQuickCheckStatusSucceeded, "created_at": now - 100*86400}).Error)
 		deleted, err := model.DeleteFpQuickChecksBefore(now-90*86400, 1000)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), deleted)
 	})
+}
+
+// TestRegistrationQueueRows checks the queue rows' conditional writes on
+// each database: a claimed row is marked started once (a second start,
+// or one after the row was queued again, writes nothing), and a dropped
+// row is dismissed by a new start of its reference or by its removal.
+func TestRegistrationQueueRows(t *testing.T) {
+	useTestDatabase(t)
+	const now = int64(1_800_000_000)
+	require.NoError(t, model.QueueFpRegistrations([]model.FpRegistrationQueue{{ReferenceId: 7, PlanHash: "a"}, {ReferenceId: 8, PlanHash: "b"}}, now))
+	row, err := model.ClaimNextFpRegistrationQueue(now)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	start := func(runID int64) bool {
+		var started bool
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			started, err = model.StartFpRegistrationQueueTx(tx, row.Id, runID, now)
+			return err
+		}))
+		return started
+	}
+	assert.True(t, start(41))
+	assert.False(t, start(42), "a row is started once")
+	stored, err := model.GetFpRegistrationQueue(row.Id)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{model.FpRegQueueStarted, int64(41)}, [2]any{stored.Status, stored.RunId})
+
+	other, err := model.ClaimNextFpRegistrationQueue(now)
+	require.NoError(t, err)
+	require.NoError(t, model.FinishFpRegistrationQueue(other.Id, model.FpRegQueueDropped, 0, `{"key":"x"}`, now))
+	require.NoError(t, model.DismissDroppedFpRegistration(other.ReferenceId, now+1))
+	dismissed, err := model.GetFpRegistrationQueue(other.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRegQueueCancelled, dismissed.Status)
+	require.NoError(t, model.FinishFpRegistrationQueue(other.Id, model.FpRegQueueDropped, 0, `{"key":"x"}`, now))
+	removed, err := model.CancelFpRegistrationQueue(other.Id, now+2)
+	require.NoError(t, err)
+	assert.True(t, removed, "a dropped row can be removed")
+	counts, err := model.CountFpRegistrationQueue(now - 86400)
+	require.NoError(t, err)
+	assert.Zero(t, counts[model.FpRegQueueDropped])
 }
 
 // TestListLatestQuickCheckIDs checks that the newest finished check of a

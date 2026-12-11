@@ -121,7 +121,12 @@ export function stepState(status: SetupStatus, step: SetupTabStep): StepState {
       return status.audit_account.quota > 0 ? 'done' : 'todo'
     case 'vendor_keys':
       if (!status.data_key.ok) return 'blocked'
-      return Object.values(status.vendor_keys).some(Boolean) ? 'done' : 'todo'
+      // References with their own key or channel are a source too, as the
+      // server counts them.
+      return status.have_source === true ||
+        Object.values(status.vendor_keys).some(Boolean)
+        ? 'done'
+        : 'todo'
     case 'budgets':
       return 'done'
     case 'method':

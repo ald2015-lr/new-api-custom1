@@ -75,6 +75,8 @@ type QuickCheckCostDialogProps = {
    */
   onConfirmDaily?: () => void
   confirmDailyPending?: boolean
+  /** Called with the target ids of each start that was queued. */
+  onStarted?: (targetIds: number[]) => void
 }
 
 /** A price basis as a sentence: per call with its price, tokens, or unknown. */
@@ -111,12 +113,13 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
   const [acceptUnknown, setAcceptUnknown] = useState(false)
   const [starting, setStarting] = useState(false)
   // One start takes at most QUICK_CHECK_START_MAX names: more are estimated
-  // and checked in turns, the first ones here, so the cost shown is the
-  // cost of what this confirmation runs.
+  // and checked in turns, each turn here after the previous one was
+  // queued, so the cost shown is the cost of what this confirmation runs.
   const selectedIds = props.request.target_ids ?? []
-  const overLimit = !daily && selectedIds.length > QUICK_CHECK_START_MAX
-  const targetIds = overLimit
-    ? selectedIds.slice(0, QUICK_CHECK_START_MAX)
+  const [startedCount, setStartedCount] = useState(0)
+  const inTurns = !daily && selectedIds.length > QUICK_CHECK_START_MAX
+  const targetIds = inTurns
+    ? selectedIds.slice(startedCount, startedCount + QUICK_CHECK_START_MAX)
     : selectedIds
   const body: QuickCheckEstimateRequest = {
     ...props.request,
@@ -167,6 +170,14 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
         )
         for (const queryKey of QUICK_CHECK_CHANGE_KEYS) {
           void queryClient.invalidateQueries({ queryKey })
+        }
+        props.onStarted?.(targetIds)
+        const next = startedCount + targetIds.length
+        if (next < selectedIds.length) {
+          // The next turn is estimated here and confirmed on its own.
+          setStartedCount(next)
+          setAcceptUnknown(false)
+          return
         }
         props.onOpenChange(false)
       } else if (response.data && 'items' in response.data) {
@@ -309,17 +320,24 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
               <span>{t('Not enough budget today')}</span>
               {estimate.raise_cap_to_usd != null &&
                 estimate.raise_cap_to_usd > 0 && (
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='outline'
-                    disabled={updateOption.isPending}
-                    onClick={() => raiseCap(estimate.raise_cap_to_usd ?? 0)}
-                  >
-                    {t("Raise today's quick-check cap to {{amount}}", {
-                      amount: formatUsd(estimate.raise_cap_to_usd, locale),
-                    })}
-                  </Button>
+                  <>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      disabled={updateOption.isPending}
+                      onClick={() => raiseCap(estimate.raise_cap_to_usd ?? 0)}
+                    >
+                      {t('Raise the daily quick-check cap to {{amount}}', {
+                        amount: formatUsd(estimate.raise_cap_to_usd, locale),
+                      })}
+                    </Button>
+                    <span className='text-muted-foreground w-full text-xs'>
+                      {t(
+                        'The cap stays raised on the following days too, daily checks included, until you lower it under Budgets.'
+                      )}
+                    </span>
+                  </>
                 )}
             </AlertDescription>
           </Alert>
@@ -374,14 +392,16 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
       }}
     >
       <div className='max-h-[60vh] space-y-3 overflow-y-auto'>
-        {overLimit && (
+        {inTurns && (
           <Alert>
             <AlertDescription>
               {t(
-                '{{count}} names are selected, and one check takes at most {{max}}: the first {{max}} are estimated and checked now. Check the others afterwards.',
+                'One check takes at most {{max}} names: names {{from}} to {{to}} of {{count}} are estimated here. Once you confirm them, the next ones are estimated here.',
                 {
                   count: formatNumber(selectedIds.length, locale),
                   max: formatNumber(QUICK_CHECK_START_MAX, locale),
+                  from: formatNumber(startedCount + 1, locale),
+                  to: formatNumber(startedCount + targetIds.length, locale),
                 }
               )}
             </AlertDescription>

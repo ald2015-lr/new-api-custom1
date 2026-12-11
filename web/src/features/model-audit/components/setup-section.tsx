@@ -331,8 +331,17 @@ function LogInitStep(props: { status: SetupStatus; origin: string }) {
   })
   const state = stepState(props.status, 'log_init')
   if (state === 'done') return null
+  const keysReady =
+    props.status.log_keys.signer_ok && props.status.log_keys.anchor_ok
   return (
     <>
+      {state === 'blocked' && (
+        <p className='text-muted-foreground'>
+          {keysReady
+            ? t('Turn on the master switch first')
+            : t('Add the log key files first')}
+        </p>
+      )}
       <Button
         type='button'
         size='sm'
@@ -445,6 +454,16 @@ function SetupSteps(props: {
   const configured = VENDOR_KEY_SOURCES.filter(
     (source) => status.vendor_keys[source]
   )
+  let vendorKeysText = t('Not filled in')
+  if (configured.length > 0) {
+    vendorKeysText = configured
+      .map((source) => codeLabel(t, VENDOR_KEY_LABELS, source))
+      .join(', ')
+  } else if (status.have_source) {
+    vendorKeysText = t(
+      'None: the existing references use their own keys or channels'
+    )
+  }
   const sentences: Record<SetupTabStep, ReactNode> = {
     data_key: status.data_key.ok ? (
       <p className='text-muted-foreground font-mono'>
@@ -463,13 +482,7 @@ function SetupSteps(props: {
     fund_account: <FundAccountStep status={status} />,
     vendor_keys: (
       <div className='flex flex-wrap items-center gap-2'>
-        <span>
-          {configured.length > 0
-            ? configured
-                .map((source) => codeLabel(t, VENDOR_KEY_LABELS, source))
-                .join(', ')
-            : t('Not filled in')}
-        </span>
+        <span>{vendorKeysText}</span>
         {props.onOpenSection && (
           <Button
             type='button'

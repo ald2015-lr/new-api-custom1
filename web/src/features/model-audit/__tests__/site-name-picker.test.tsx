@@ -252,6 +252,15 @@ describe('site name picker', () => {
     expect(box).toHaveAttribute('aria-disabled', 'true')
   })
 
+  it("describes each name's box with the channels and upstream models behind it, for keyboard and screen-reader users", async () => {
+    serve(list([FLASH, OTHER]))
+    renderPicker()
+
+    expect(
+      await screen.findByRole('checkbox', { name: '[按次]gemini-3.8-flash' })
+    ).toHaveAccessibleDescription('1 channels; kiro-a → gemini-3.8-flash')
+  })
+
   it('moves between rows with the arrow keys and toggles with Space', async () => {
     serve(list([FLASH, OTHER]))
     const onChange = renderPicker()

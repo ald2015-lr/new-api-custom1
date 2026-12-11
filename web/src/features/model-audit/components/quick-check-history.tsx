@@ -17,16 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { getRouteApi } from '@tanstack/react-router'
+import type { ColumnDef } from '@tanstack/react-table'
 import { useTranslation } from 'react-i18next'
 
-import {
-  StaticDataTable,
-  type StaticDataTableColumn,
-} from '@/components/data-table'
+import { DataTablePage, useDataTable } from '@/components/data-table'
+import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
-import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatTimestampToDate } from '@/lib/format'
 
@@ -39,63 +38,78 @@ import type { QuickCheckView } from '../types'
 const route = getRouteApi('/_authenticated/model-audit/$section')
 
 /**
- * The quick checks of one site name, newest first; the name and the page
- * live in the URL (qTarget, qPage, qPageSize).
+ * The quick checks of one site name in a dialog, newest first, paged on
+ * the server with the shared table pager; the name and the page live in
+ * the URL (qTarget, qPage, qPageSize), and closing clears them.
  */
 export function QuickCheckHistory(props: {
-  targetId: number
-  name: string
+  /** The name whose history is open; null keeps the dialog closed. */
+  target: { id: number; name: string } | null
   onOpenCheck: (id: number) => void
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const search = route.useSearch()
   const navigate = route.useNavigate()
-  const page = search.qPage ?? 1
-  const pageSize = search.qPageSize ?? 20
-  const query = useQuickCheckHistory({
-    targetId: props.targetId,
-    page,
-    pageSize,
-  })
-  const setPage = (next: number) =>
-    void navigate({ search: (previous) => ({ ...previous, qPage: next }) })
+  const { pagination, onPaginationChange, ensurePageInRange } =
+    useTableUrlState({
+      search,
+      navigate,
+      pagination: {
+        pageKey: 'qPage',
+        pageSizeKey: 'qPageSize',
+        defaultPageSize: 20,
+      },
+      globalFilter: { enabled: false },
+    })
+  const query = useQuickCheckHistory(
+    {
+      targetId: props.target?.id,
+      page: pagination.pageIndex + 1,
+      pageSize: pagination.pageSize,
+    },
+    props.target != null
+  )
   const close = () =>
     void navigate({
       search: (previous) => ({
         ...previous,
         qTarget: undefined,
         qPage: undefined,
+        qPageSize: undefined,
       }),
     })
 
-  const columns: StaticDataTableColumn<QuickCheckView>[] = [
+  const columns: ColumnDef<QuickCheckView>[] = [
     {
       id: 'time',
       header: t('Time'),
-      cell: (check) =>
-        formatTimestampToDate(check.finished_at || check.created_at),
+      cell: ({ row }) =>
+        formatTimestampToDate(
+          row.original.finished_at || row.original.created_at
+        ),
     },
     {
       id: 'path',
       header: t('Path'),
-      cell: (check) =>
-        check.path === 'channel'
-          ? check.channel_name || `#${check.channel_id}`
+      cell: ({ row }) =>
+        row.original.path === 'channel'
+          ? row.original.channel_name || `#${row.original.channel_id}`
           : t('Through the site'),
     },
     {
       id: 'result',
       header: t('Result'),
-      cell: (check) => {
-        const chip = quickCheckChip(t, check)
+      meta: { mobileTitle: true },
+      cell: ({ row }) => {
+        const chip = quickCheckChip(t, row.original)
         return (
           <Button
             type='button'
             variant='link'
             size='sm'
             className='h-auto p-0'
-            onClick={() => props.onOpenCheck(check.id)}
+            onClick={() => props.onOpenCheck(row.original.id)}
           >
             <StatusBadge
               label={chip.label}
@@ -109,69 +123,60 @@ export function QuickCheckHistory(props: {
     {
       id: 'detected',
       header: t('Detected'),
-      cell: (check) => detectedText(t, check) || '-',
+      cell: ({ row }) => detectedText(t, row.original) || '-',
     },
     {
       id: 'set',
       header: t('Check set'),
-      cell: (check) => codeLabel(t, QUICK_CHECK_SET_LABELS, check.check_set),
+      cell: ({ row }) =>
+        codeLabel(t, QUICK_CHECK_SET_LABELS, row.original.check_set),
     },
     {
       id: 'cost',
       header: t('Cost'),
-      cell: (check) => formatUsd(check.cost_usd, locale),
+      cell: ({ row }) => formatUsd(row.original.cost_usd, locale),
     },
   ]
 
-  let table = <LoadingState size='sm' />
-  if (query.isError) {
-    table = <ErrorState onRetry={() => void query.refetch()} />
-  } else if (query.data) {
-    const total = query.data.total
-    table = (
-      <div className='space-y-2'>
-        <StaticDataTable
-          columns={columns}
-          data={query.data.items ?? []}
-          getRowKey={(check) => check.id}
-          emptyContent={t('No quick check yet')}
-          className='overflow-x-auto'
-        />
-        <div className='flex justify-end gap-2'>
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={page <= 1}
-            onClick={() => setPage(page - 1)}
-          >
-            {t('Previous page')}
-          </Button>
-          <Button
-            type='button'
-            size='sm'
-            variant='outline'
-            disabled={page * pageSize >= total}
-            onClick={() => setPage(page + 1)}
-          >
-            {t('Next page')}
-          </Button>
-        </div>
-      </div>
-    )
-  }
+  const { table } = useDataTable({
+    data: query.data?.items ?? [],
+    columns,
+    totalCount: query.data?.total ?? 0,
+    pagination,
+    onPaginationChange,
+    manualPagination: true,
+    withSortedRowModel: false,
+    ensurePageInRange,
+    isPlaceholderData: query.isPlaceholderData,
+  })
 
   return (
-    <section className='space-y-2'>
-      <div className='flex items-center justify-between gap-2'>
-        <h2 className='text-base font-semibold'>
-          {t('History')}: <span className='font-mono'>{props.name}</span>
-        </h2>
-        <Button type='button' size='sm' variant='ghost' onClick={close}>
-          {t('Close')}
-        </Button>
-      </div>
-      {table}
-    </section>
+    <Dialog
+      open={props.target != null}
+      onOpenChange={(open) => {
+        if (!open) close()
+      }}
+      title={t('History')}
+      description={
+        <span className='font-mono'>{props.target?.name ?? ''}</span>
+      }
+      contentClassName='sm:max-w-4xl'
+    >
+      {query.isError && !query.data ? (
+        <ErrorState onRetry={() => void query.refetch()} />
+      ) : (
+        <DataTablePage
+          table={table}
+          columns={columns}
+          isLoading={query.isLoading}
+          isFetching={query.isFetching}
+          emptyTitle={t('No quick check yet')}
+          toolbarProps={null}
+          fixedHeight={false}
+          paginationInFooter={false}
+          skeletonKeyPrefix='fp-quick-history'
+        />
+      )}
+    </Dialog>
   )
 }

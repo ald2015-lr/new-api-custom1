@@ -19,7 +19,6 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
-	"errors"
 	"slices"
 	"strings"
 
@@ -94,8 +93,11 @@ func SaveFpVendorKey(k *FpVendorKey) error {
 	k.UpdatedAt, k.LastCheckAt, k.LastCheckStatus = now, 0, ""
 	update := func() error {
 		existing, err := GetFpVendorKey(k.Source)
-		if err != nil || existing == nil {
-			return cmpErr(err, gorm.ErrRecordNotFound)
+		if err != nil {
+			return err
+		}
+		if existing == nil {
+			return gorm.ErrRecordNotFound
 		}
 		k.Id, k.CreatedAt = existing.Id, existing.CreatedAt
 		return DB.Model(&FpVendorKey{}).Where("id = ?", existing.Id).Updates(map[string]any{
@@ -116,14 +118,6 @@ func SaveFpVendorKey(k *FpVendorKey) error {
 		return update()
 	}
 	return nil
-}
-
-// cmpErr is err, or fallback when err is nil.
-func cmpErr(err, fallback error) error {
-	if err != nil {
-		return err
-	}
-	return fallback
 }
 
 // DeleteFpVendorKey deletes the key of source (no error when absent).
@@ -153,20 +147,6 @@ func ListFpReferencesWithoutOwnKey() ([]FpReferenceKeySlot, error) {
 		Where("channel_id = ? AND (api_key_enc IS NULL OR api_key_enc = ?)", 0, "").
 		Scan(&rows).Error
 	return rows, err
-}
-
-// CountFpReferencesUsingVendorKey counts the direct references without a
-// key of their own of sourceType (for openrouter any vendor, for official
-// the given vendor).
-func CountFpReferencesUsingVendorKey(sourceType, vendor string) (int64, error) {
-	query := DB.Model(&FpReference{}).
-		Where("channel_id = ? AND (api_key_enc IS NULL OR api_key_enc = ?) AND source_type = ?", 0, "", sourceType)
-	if sourceType != "openrouter" {
-		query = query.Where("vendor = ?", vendor)
-	}
-	var count int64
-	err := query.Count(&count).Error
-	return count, err
 }
 
 // ---------------------------------------------------------------------------
@@ -324,11 +304,17 @@ func FinishFpQuickCheck(id int64, fields map[string]any) (bool, error) {
 	return result.RowsAffected > 0, result.Error
 }
 
-// TouchFpQuickCheck writes the heartbeat of a running check and returns its
-// status, so a runner sees a cancel.
-func TouchFpQuickCheck(id, now int64) (string, error) {
+// TouchFpQuickCheck writes the heartbeat of a running check with what it
+// has spent so far (so a check whose runner stops is booked at least that)
+// and returns its status, so a runner sees a cancel.
+func TouchFpQuickCheck(id, now int64, requestsSent int, tokensUsed int64, costUSD float64) (string, error) {
+	updates, err := fpUpdateColumns(&FpQuickCheck{}, map[string]any{"heartbeat_at": now, "requests_sent": requestsSent,
+		"tokens_used": tokensUsed, "cost_usd": costUSD})
+	if err != nil {
+		return "", err
+	}
 	if err := DB.Model(&FpQuickCheck{}).Where("id = ? AND status = ?", id, FpQuickCheckStatusRunning).
-		Update("heartbeat_at", now).Error; err != nil {
+		Updates(updates).Error; err != nil {
 		return "", err
 	}
 	var statuses []string
@@ -355,12 +341,12 @@ func CancelFpQuickCheck(id int64, now int64) (cancelled, pending bool, err error
 	return result.RowsAffected > 0, false, result.Error
 }
 
-// ReserveFpQuickCheckTx records with tx the budget day and reservation of
-// a running check; false (nothing written) when the check is no longer
-// running, e.g. cancelled right after its claim.
-func ReserveFpQuickCheckTx(tx *gorm.DB, id, day, tokens int64, usd float64) (bool, error) {
+// ReserveFpQuickCheckTx records with tx the budget day, price basis and
+// reservation of a running check; false (nothing written) when the check
+// is no longer running, e.g. cancelled right after its claim.
+func ReserveFpQuickCheckTx(tx *gorm.DB, id, day int64, basis string, tokens int64, usd float64) (bool, error) {
 	result := tx.Model(&FpQuickCheck{}).Where("id = ? AND status = ?", id, FpQuickCheckStatusRunning).
-		Updates(map[string]any{"budget_day": day, "reserved_tokens": tokens, "reserved_usd": usd})
+		Updates(map[string]any{"budget_day": day, "price_basis": basis, "reserved_tokens": tokens, "reserved_usd": usd})
 	return result.RowsAffected > 0, result.Error
 }
 
@@ -480,21 +466,28 @@ func HasActiveFpQuickChecks() (bool, error) {
 	return len(ids) > 0, err
 }
 
-// HasActiveFpQuickCheckTx reports, read with tx, whether a check of the
-// target, path and channel is pending or running.
-func HasActiveFpQuickCheckTx(tx *gorm.DB, targetID int64, path string, channelID int) (bool, error) {
-	var ids []int64
-	err := tx.Model(&FpQuickCheck{}).
-		Where("target_id = ? AND path = ? AND channel_id = ? AND status IN ?", targetID, path, channelID, fpQuickCheckActiveStatuses).
-		Limit(1).Pluck("id", &ids).Error
-	return len(ids) > 0, err
+// ListActiveFpQuickChecksOfTargetsTx returns, read with tx, the id,
+// target, path and channel of the pending and running checks of targetIDs
+// (one statement per 500 targets).
+func ListActiveFpQuickChecksOfTargetsTx(tx *gorm.DB, targetIDs []int64) ([]FpQuickCheck, error) {
+	rows := []FpQuickCheck{}
+	for start := 0; start < len(targetIDs); start += fpEasyChunk {
+		var chunk []FpQuickCheck
+		if err := tx.Select("id", "target_id", "path", "channel_id").
+			Where("target_id IN ? AND status IN ?", targetIDs[start:min(start+fpEasyChunk, len(targetIDs))], fpQuickCheckActiveStatuses).
+			Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, chunk...)
+	}
+	return rows, nil
 }
 
 // ListStaleRunningFpQuickChecks returns the running checks whose heartbeat
-// is older than before.
+// is older than before, without signals.
 func ListStaleRunningFpQuickChecks(before int64) ([]FpQuickCheck, error) {
 	rows := []FpQuickCheck{}
-	err := DB.Select(fpQuickCheckBriefColumns).Where("status = ? AND heartbeat_at < ?", FpQuickCheckStatusRunning, before).
+	err := DB.Omit("signals").Where("status = ? AND heartbeat_at < ?", FpQuickCheckStatusRunning, before).
 		Order("id").Find(&rows).Error
 	return rows, err
 }
@@ -553,15 +546,6 @@ func CountFpQuickChecksByStatus(statuses []string) (map[string]int64, error) {
 	return counts, err
 }
 
-// ListFpQuickChecksFinishedSince returns the checks finished since since,
-// ordered by id, without signals.
-func ListFpQuickChecksFinishedSince(since int64) ([]FpQuickCheck, error) {
-	rows := []FpQuickCheck{}
-	err := DB.Select(fpQuickCheckBriefColumns).Where("status IN ? AND finished_at >= ?", fpQuickCheckFinishedStatuses, since).
-		Order("id").Find(&rows).Error
-	return rows, err
-}
-
 // ---------------------------------------------------------------------------
 // Registration queue
 // ---------------------------------------------------------------------------
@@ -605,9 +589,10 @@ func (q *FpRegistrationQueue) BeforeSave(*gorm.DB) error {
 // starter takes it for a node that stopped while starting it.
 const fpRegQueueStartingTimeout int64 = 600
 
-// ErrFpRegistrationQueueStarting is returned by QueueFpRegistrations when a
-// reference's row is being started.
-var ErrFpRegistrationQueueStarting = errors.New("a registration of this reference is being started")
+// ErrFpRegistrationQueueStarting holds the key of the refusal
+// QueueFpRegistrations returns when a reference's row is being started,
+// with the reference id as "id".
+var ErrFpRegistrationQueueStarting = common.NewMessage("A registration of reference {{id}} is being started; try again in a few minutes")
 
 // QueueFpRegistrations queues rows in one transaction. The existing row of
 // a reference is replaced unless it is starting.
@@ -620,7 +605,7 @@ func QueueFpRegistrations(rows []FpRegistrationQueue, now int64) error {
 			}
 			if len(existing) > 0 {
 				if existing[0].Status == FpRegQueueStarting {
-					return ErrFpRegistrationQueueStarting
+					return common.NewMessage(ErrFpRegistrationQueueStarting.Key, map[string]any{"id": rows[i].ReferenceId})
 				}
 				if err := tx.Where("id = ?", existing[0].Id).Delete(&FpRegistrationQueue{}).Error; err != nil {
 					return err
@@ -669,6 +654,16 @@ func ClaimNextFpRegistrationQueue(now int64) (*FpRegistrationQueue, error) {
 	return nil, nil
 }
 
+// StartFpRegistrationQueueTx marks with tx a starting row started with the
+// run id, in the transaction that creates the run, so a row is never
+// started twice; false (nothing written) when the row is no longer
+// starting.
+func StartFpRegistrationQueueTx(tx *gorm.DB, id, runID, now int64) (bool, error) {
+	result := tx.Model(&FpRegistrationQueue{}).Where("id = ? AND status = ?", id, FpRegQueueStarting).
+		Updates(map[string]any{"status": FpRegQueueStarted, "run_id": runID, "error": "", "updated_at": now})
+	return result.RowsAffected > 0, result.Error
+}
+
 // FinishFpRegistrationQueue records the outcome of a starting row: started
 // with the run id, dropped with the message JSON, or queued again.
 func FinishFpRegistrationQueue(id int64, status string, runID int64, errMsg string, now int64) error {
@@ -704,12 +699,20 @@ func CountFpRegistrationQueue(droppedSince int64) (map[string]int64, error) {
 	return counts, err
 }
 
-// CancelFpRegistrationQueue cancels a queued row; false when it is not
-// queued (started, starting or gone).
+// CancelFpRegistrationQueue cancels a queued row, or dismisses a dropped
+// one; false when it is neither (started, starting, cancelled or gone).
 func CancelFpRegistrationQueue(id int64, now int64) (bool, error) {
-	result := DB.Model(&FpRegistrationQueue{}).Where("id = ? AND status = ?", id, FpRegQueueQueued).
+	result := DB.Model(&FpRegistrationQueue{}).Where("id = ? AND status IN ?", id, []string{FpRegQueueQueued, FpRegQueueDropped}).
 		Updates(map[string]any{"status": FpRegQueueCancelled, "updated_at": now})
 	return result.RowsAffected > 0, result.Error
+}
+
+// DismissDroppedFpRegistration cancels the dropped row of a reference
+// whose registration was started again, so the console stops asking to
+// confirm it again.
+func DismissDroppedFpRegistration(referenceID, now int64) error {
+	return DB.Model(&FpRegistrationQueue{}).Where("reference_id = ? AND status = ?", referenceID, FpRegQueueDropped).
+		Updates(map[string]any{"status": FpRegQueueCancelled, "updated_at": now}).Error
 }
 
 // GetFpRegistrationQueue returns gorm.ErrRecordNotFound when id does not
@@ -850,21 +853,6 @@ func ListFpAuditTargetsByPublicNames(names []string) ([]FpAuditTarget, error) {
 // FpFoldedKeyHash is the fold hash a unique index of fp_audit_targets
 // compares (exported for the bulk add, which checks folds in memory).
 func FpFoldedKeyHash(key string) string { return fpFoldedKeyHash(key) }
-
-// ListFpRecordedModelKeysTx returns, read with tx, every model key of the
-// status, reference and baseline tables (three statements): the keys a new
-// target's key may not collide with under the collation.
-func ListFpRecordedModelKeysTx(tx *gorm.DB) ([]string, error) {
-	var all []string
-	for _, table := range []any{&FpModelStatus{}, &FpReference{}, &FpBaseline{}} {
-		var keys []string
-		if err := tx.Model(table).Order("id").Pluck("model_key", &keys).Error; err != nil {
-			return nil, err
-		}
-		all = append(all, keys...)
-	}
-	return uniqueFpStrings(all), nil
-}
 
 // InsertFpAuditTargetsTx inserts new targets with tx in one statement (the
 // caller chunks them), setting the timestamps and fold hashes. A unique

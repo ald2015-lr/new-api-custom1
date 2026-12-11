@@ -35,6 +35,7 @@ import {
   useOverview,
   useTargets,
 } from '../hooks/use-model-audit'
+import type { SetupRequest } from '../lib/registration'
 import { buildStatusRows } from '../lib/status-rows'
 import type { ModelAuditSectionProps } from '../section-meta'
 import type { AuditTarget } from '../types'
@@ -71,7 +72,7 @@ export function StatusSection(props: ModelAuditSectionProps) {
   const statusesQuery = useModelStatuses()
   const [editing, setEditing] = useState<AuditTarget | null>(null)
   const [adding, setAdding] = useState(false)
-  const [setupNames, setSetupNames] = useState<string[] | null>(null)
+  const [setup, setSetup] = useState<SetupRequest | null>(null)
   const [quickCheckIds, setQuickCheckIds] = useState<number[] | null>(null)
   const [detailId, setDetailId] = useState<number | null>(null)
   const [confirmed, setConfirmed] = useState<ConfirmedTargetAction | null>(null)
@@ -104,18 +105,20 @@ export function StatusSection(props: ModelAuditSectionProps) {
           setConverting(target)
           return
         case 'prepare':
-          setSetupNames([target.public_name])
+          setSetup({
+            names: [target.public_name],
+            auditGroup: target.audit_group ?? '',
+          })
           return
         case 'quick_check':
-          // The Quick checks tab holds the history; without it, the reading.
-          if (onOpenSection) onOpenSection('quick-checks')
-          else setDetailId(target.latest_quick_check?.id ?? null)
+          // The chip opens the reading of this name's newest check.
+          setDetailId(target.latest_quick_check?.id ?? null)
           return
         default:
           setConfirmed({ kind: action, target })
       }
     },
-    [toggleMutate, onOpenSection]
+    [toggleMutate]
   )
 
   const targets = targetsQuery.data ?? EMPTY_TARGETS
@@ -187,7 +190,7 @@ export function StatusSection(props: ModelAuditSectionProps) {
       <PendingEnableBanner
         overview={overview}
         targets={targets}
-        onPrepare={setSetupNames}
+        onPrepare={setSetup}
         onOpenSection={onOpenSection}
       />
       <SettingsCard overview={overview} targets={targets} />
@@ -205,15 +208,16 @@ export function StatusSection(props: ModelAuditSectionProps) {
         <AddSiteNamesDialog
           open
           onOpenChange={setAdding}
-          onPrepare={setSetupNames}
+          onPrepare={setSetup}
           onQuickCheck={setQuickCheckIds}
         />
       )}
-      {setupNames && (
+      {setup && (
         <QuickSetupDialog
-          names={setupNames}
+          names={setup.names}
+          auditGroup={setup.auditGroup}
           onOpenChange={(open) => {
-            if (!open) setSetupNames(null)
+            if (!open) setSetup(null)
           }}
           onOpenSection={onOpenSection}
         />

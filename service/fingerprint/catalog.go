@@ -456,18 +456,14 @@ type officialListEntry struct {
 	keyUpdate int64
 }
 
-// OfficialModelIDs lists the model ids of a vendor's official API with the
-// stored vendor key (cached an hour per source, keyed by the key's
-// updated_at so a replaced key is not answered from the old key's list).
-// Anthropic and Google lists are paged; at most five pages are read, and a
-// page token is sent as an escaped query value. The key goes only in its
-// header.
-func OfficialModelIDs(ctx context.Context, vendor string) ([]string, error) {
-	row, err := model.GetFpVendorKey(vendor)
-	if err != nil {
-		return nil, err
-	}
-	if row == nil {
+// OfficialModelIDs lists the model ids of a vendor's official API with
+// row, the vendor's stored key the caller read (nil when it has none),
+// cached an hour per source and keyed by the key's updated_at so a
+// replaced key is not answered from the old key's list. Anthropic and
+// Google lists are paged; at most five pages are read, and a page token is
+// sent as an escaped query value. The key goes only in its header.
+func OfficialModelIDs(ctx context.Context, vendor string, row *model.FpVendorKey) ([]string, error) {
+	if row == nil || row.Source != vendor {
 		return nil, common.NewMessage(ErrVendorKeyMissingKey.Key, map[string]any{"source": vendor})
 	}
 	now := CurrentDeps().Now()

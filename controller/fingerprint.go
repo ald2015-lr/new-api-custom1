@@ -700,8 +700,9 @@ var errFingerprintEstimateChanged = common.NewMessage("The estimate has changed,
 
 // startFingerprintRegistration creates the pending run of a confirmed plan
 // and queues its fingerprint_register task: the start of POST
-// /references/:id/register, of POST /quick-setup/register and of the
-// registration queue. A run whose task could not be queued is closed.
+// /references/:id/register and of POST /quick-setup/register (the
+// registration queue starts its rows in startNextQueuedRegistration). A
+// run whose task could not be queued is closed.
 func startFingerprintRegistration(ref *model.FpReference, plan fingerprint.RegistrationPlan) (*model.FpRun, *model.SystemTask, error) {
 	run, err := fingerprint.NewRegistrationRun(ref, plan)
 	if err != nil {
@@ -713,6 +714,11 @@ func startFingerprintRegistration(ref *model.FpReference, plan fingerprint.Regis
 	task, err := queueFingerprintRegistration(run, plan.Hash, plan.Options)
 	if err != nil {
 		return nil, nil, err
+	}
+	// A queued registration of the reference dropped earlier is settled by
+	// this start: the console stops asking to confirm it again.
+	if err := model.DismissDroppedFpRegistration(ref.Id, fingerprintNow()); err != nil {
+		common.SysError(common.LogText("fingerprint registration queue: cannot dismiss the dropped item of reference %d: %v", ref.Id, err))
 	}
 	return run, task, nil
 }

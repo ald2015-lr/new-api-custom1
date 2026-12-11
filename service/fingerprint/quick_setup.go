@@ -231,9 +231,14 @@ func ProposeSetup(ctx context.Context, names []string, auditGroup string) (Setup
 	if err != nil {
 		return out, err
 	}
-	stored, err := StoredVendorKeySources()
+	// The vendor keys, read once for every proposal and official list.
+	keyRows, err := model.ListFpVendorKeys()
 	if err != nil {
 		return out, err
+	}
+	vendorKeys := proposeKeys{stored: map[string]bool{}, rows: map[string]*model.FpVendorKey{}}
+	for i := range keyRows {
+		vendorKeys.stored[keyRows[i].Source], vendorKeys.rows[keyRows[i].Source] = true, &keyRows[i]
 	}
 	skip := &hostSkip{failed: map[string]bool{}}
 	catalog, fetchedAt, available := Catalog(ctx)
@@ -252,11 +257,11 @@ func ProposeSetup(ctx context.Context, names []string, auditGroup string) (Setup
 		if !out.DataKeyOK {
 			p.Blockers = append(p.Blockers, SetupBlockerDataKeyMissing)
 		}
-		proposeSource(ctx, p, refs, stored, catalog, available, skip)
+		proposeSource(ctx, p, refs, vendorKeys, catalog, available, skip)
 		if p.SourceType == SourceTypeOpenRouter && p.UpstreamModel != "" && p.Reference.ID == 0 {
 			lookups = append(lookups, func() { proposeProvider(ctx, p, catalog, skip) })
 		}
-		proposeDiscriminator(ctx, p, refs, catalog, available, skip)
+		proposeDiscriminator(ctx, p, refs, vendorKeys, catalog, available, skip)
 	}
 	// The audit baseline of every model key, in one read without the
 	// baselines' data. Fresh as apply judges it (BaselineFreshNow): only
@@ -301,11 +306,19 @@ func ProposeSetup(ctx context.Context, names []string, auditGroup string) (Setup
 	return out, nil
 }
 
+// proposeKeys are root's vendor keys, read once per proposal: the sources
+// that have one, and the rows the official lists are read with.
+type proposeKeys struct {
+	stored map[string]bool
+	rows   map[string]*model.FpVendorKey
+}
+
 // proposeSource picks the source of p: an enabled reference of the real
 // model (official first), else root's official key, else OpenRouter; and
 // the source's id and prices.
-func proposeSource(ctx context.Context, p *SetupProposal, refs []model.FpReference, stored map[string]bool,
+func proposeSource(ctx context.Context, p *SetupProposal, refs []model.FpReference, keys proposeKeys,
 	catalog []CatalogModel, available bool, skip *hostSkip) {
+	stored := keys.stored
 	if ref := matchingReference(refs, p.ModelKey, model.FpReferenceRoleReference); ref != nil {
 		p.ModelKey, p.SourceType, p.SourceReason = ref.ModelKey, ref.SourceType, SetupSourceExistingReference
 		p.Reference = SetupReference{ID: ref.Id, Exists: true, KeySource: ReferenceKeySource(ref, stored)}
@@ -375,7 +388,7 @@ func proposeSource(ctx context.Context, p *SetupProposal, refs []model.FpReferen
 			p.Blockers = append(p.Blockers, SetupBlockerNotFoundOnSource)
 			return
 		}
-		ids, err := OfficialModelIDs(ctx, p.Vendor)
+		ids, err := OfficialModelIDs(ctx, p.Vendor, keys.rows[p.Vendor])
 		if err != nil {
 			skip.fail(host, err)
 			p.Blockers = append(p.Blockers, SetupBlockerNotFoundOnSource)
@@ -583,7 +596,8 @@ func cheaperSameVendor(claim string, claimCost float64, ids map[string]CatalogMo
 // cheaper than the claim), else the cheaper same-vendor model with the
 // longest common id; without a catalog only the first candidate's name,
 // with price_unknown.
-func proposeDiscriminator(ctx context.Context, p *SetupProposal, refs []model.FpReference, catalog []CatalogModel, available bool, skip *hostSkip) {
+func proposeDiscriminator(ctx context.Context, p *SetupProposal, refs []model.FpReference, keys proposeKeys, catalog []CatalogModel,
+	available bool, skip *hostSkip) {
 	if p.Reference.Exists {
 		if ref := findReference(refs, p.Reference.ID); ref != nil {
 			if ids, err := ref.GetDiscriminatorIDs(); err == nil && len(ids) > 0 {
@@ -629,7 +643,7 @@ func proposeDiscriminator(ctx context.Context, p *SetupProposal, refs []model.Fp
 			if skip.skip(officialHosts[p.Vendor]) {
 				return false
 			}
-			official, err := OfficialModelIDs(ctx, p.Vendor)
+			official, err := OfficialModelIDs(ctx, p.Vendor, keys.rows[p.Vendor])
 			if err != nil {
 				return false
 			}

@@ -33,16 +33,17 @@ import {
   modelAuditKeys,
   useAuditMutation,
 } from '../hooks/use-model-audit'
-import { namesSharingKey } from '../lib/registration'
+import { type SetupRequest, setupRequestsOf } from '../lib/registration'
 import { messageText } from '../lib/server-refusal'
+import { effectiveBaselineKey } from '../lib/status-rows'
 import type { ModelAuditSectionProps } from '../section-meta'
 import type { AdminOverview, AuditTarget, EnableReadyResult } from '../types'
 
 type PendingEnableBannerProps = {
   overview: AdminOverview | undefined
   targets: AuditTarget[]
-  /** Opens one-click setup for these site names. */
-  onPrepare: (names: string[]) => void
+  /** Opens one-click setup for these site names of one audit group. */
+  onPrepare: (request: SetupRequest) => void
   onOpenSection?: ModelAuditSectionProps['onOpenSection']
 }
 
@@ -54,7 +55,7 @@ type PendingEnableBannerProps = {
 function DroppedRegistrations(props: {
   count: number
   targets: AuditTarget[]
-  onPrepare: (names: string[]) => void
+  onPrepare: (request: SetupRequest) => void
   onOpenSection?: ModelAuditSectionProps['onOpenSection']
 }) {
   const { t, i18n } = useTranslation()
@@ -71,16 +72,18 @@ function DroppedRegistrations(props: {
         // This click shows its own failure; the page stays.
         meta: { errorToast: false, errorPage: false },
       })
-      const names = [
-        ...new Set(
-          entries
-            .filter((entry) => entry.status === 'dropped')
-            .flatMap((entry) => namesSharingKey(props.targets, entry.model_key))
-        ),
-      ]
-      // Without a site name of their models, the queue in References says
-      // which they are.
-      if (names.length > 0) props.onPrepare(names)
+      const keys = new Set(
+        entries
+          .filter((entry) => entry.status === 'dropped')
+          .map((entry) => entry.model_key)
+      )
+      const sharing = props.targets.filter((target) =>
+        keys.has(effectiveBaselineKey(target))
+      )
+      // One audit group at a time; without a site name of their models,
+      // the queue in References says which they are.
+      const request = setupRequestsOf(sharing)[0]
+      if (request) props.onPrepare(request)
       else props.onOpenSection?.('references')
     } catch (error) {
       handleServerError(error, t('Failed to load'))
@@ -130,10 +133,13 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
   const waiting = Math.max(0, (targets?.pending_enable ?? 0) - ready)
   const queued = queue?.queued ?? 0
   const dropped = queue?.dropped_recently ?? 0
-  // Names still waiting for a baseline, for one-click setup.
-  const waitingNames = props.targets
-    .filter((target) => target.pending_enable && target.ready !== true)
-    .map((target) => target.public_name)
+  // Names still waiting for a baseline, for one-click setup: one button
+  // per audit group, since setup looks up channels in one group.
+  const waitingRequests = setupRequestsOf(
+    props.targets.filter(
+      (target) => target.pending_enable && target.ready !== true
+    )
+  )
   if (ready === 0 && waiting === 0 && queued === 0 && dropped === 0) {
     return null
   }
@@ -187,16 +193,21 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
                 count: formatNumber(waiting, locale),
               })}
             </span>
-            {waitingNames.length > 0 && (
+            {waitingRequests.map((request) => (
               <Button
+                key={request.auditGroup}
                 type='button'
                 size='sm'
                 variant='outline'
-                onClick={() => props.onPrepare(waitingNames)}
+                onClick={() => props.onPrepare(request)}
               >
-                {t('Prepare baselines in one click')}
+                {waitingRequests.length > 1
+                  ? t('Prepare baselines in one click: group {{group}}', {
+                      group: request.auditGroup || 'default',
+                    })
+                  : t('Prepare baselines in one click')}
               </Button>
-            )}
+            ))}
           </div>
         )}
         {queued > 0 && (

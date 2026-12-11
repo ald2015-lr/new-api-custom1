@@ -268,10 +268,49 @@ describe('setup tab', () => {
       name: 'Initialize the transparency log',
     })
     expect(init).toBeDisabled()
+    expect(
+      within(step('log_init')).getByText('Turn on the master switch first')
+    ).toBeVisible()
     const steps = [...document.querySelectorAll('[data-step]')].map((item) =>
       item.getAttribute('data-step')
     )
     expect(steps.indexOf('enable')).toBeLessThan(steps.indexOf('log_init'))
+  })
+
+  it('says the log key files come first while they are missing', async () => {
+    serve(
+      setupStatus({
+        enabled: true,
+        log_keys: { signer_ok: false, anchor_ok: false },
+        next_step: 'log_keys',
+      })
+    )
+    renderWithClient(<SetupSection />)
+
+    await screen.findByRole('button', {
+      name: 'Initialize the transparency log',
+    })
+    expect(
+      within(step('log_init')).getByText('Add the log key files first')
+    ).toBeVisible()
+  })
+
+  it('counts the vendor-key step as done when references bring their own keys', async () => {
+    serve(
+      setupStatus({
+        vendor_keys: { openrouter: false },
+        have_source: true,
+        next_step: 'method',
+      })
+    )
+    renderWithClient(<SetupSection />)
+
+    expect(
+      await screen.findByText(
+        'None: the existing references use their own keys or channels'
+      )
+    ).toBeVisible()
+    expect(within(step('vendor_keys')).getByLabelText('Done')).toBeVisible()
   })
 
   it('initializes the log only after the checklist and the typed origin', async () => {

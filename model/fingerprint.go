@@ -289,11 +289,6 @@ const (
 // parameter limits of every supported database.
 const fpProbeResultInsertBatchSize = 500
 
-// ErrFpReferenceInUse is returned by DeleteFpReference while a baseline or a
-// registration run still uses the reference, as its target or as one of its
-// discriminators.
-var ErrFpReferenceInUse = common.NewMessage("This reference is used by an active baseline or a running registration")
-
 // ErrFpReferenceBaselineInUse and ErrFpReferenceRunActive hold the keys of
 // the refusals DeleteFpReference returns, with the reference id as "id" and
 // the blocking baseline ("baseline") or run ("run").

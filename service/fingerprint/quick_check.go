@@ -734,7 +734,8 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 
 	// Totals of the runnable items. The token cap bounds only the checks
 	// whose price is unknown (quickPoolCap), so only their tokens count
-	// against it.
+	// against it, as only theirs are in the pool's token counters
+	// (quickPoolAmount).
 	var unknownTokens int64
 	for _, item := range est.Items {
 		if item.Skip != "" {
@@ -805,6 +806,18 @@ func quickPoolCap(caps BudgetCaps, basis string) Amount {
 	return Amount{USD: caps.Quick.USD}
 }
 
+// quickPoolAmount is the part of a check's amount that pool quick reserves
+// and books: a priced check's USD, an unpriced check's tokens (it costs 0
+// USD). The pool's token counters so hold only the tokens of unpriced
+// checks, the ones the token cap bounds; a priced check's tokens go to the
+// quick_check line total alone.
+func quickPoolAmount(basis string, a Amount) Amount {
+	if basis == SitePriceUnknown {
+		return Amount{Tokens: a.Tokens}
+	}
+	return Amount{USD: a.USD}
+}
+
 // quickBudgetRefusal is the refusal of a check or a start that pool quick
 // cannot fit: in USD when the USD cap binds, else in tokens (only checks
 // without a price count against the token cap).
@@ -868,8 +881,10 @@ type QuickCheckStartResult struct {
 // StartQuickChecks recomputes the estimate and, when it still matches what
 // root confirmed, fits today's pool and has runnable items, inserts one
 // pending row per target (site path) or per channel, re-checking in the
-// same transaction that no check of the same target, path and channel is
-// active. The caller queues the task.
+// same transaction, under the lock of today's pool quick row (so two
+// starts take turns), that no check of the same target, path and channel
+// is active: one read of the targets' active checks, whatever the number
+// of rows. The caller queues the task.
 func StartQuickChecks(req QuickCheckStartRequest, userID int, now int64) (QuickCheckStartResult, error) {
 	result := QuickCheckStartResult{CheckIDs: []int64{}, Skipped: []QuickCheckSkipped{}}
 	if len(req.TargetIDs) == 0 || len(req.TargetIDs) > quickCheckMaxTargets || math.IsNaN(req.ConfirmUSD) || req.ConfirmUSD < 0 {
@@ -919,13 +934,24 @@ func StartQuickChecks(req QuickCheckStartRequest, userID int, now int64) (QuickC
 		return result, errNothingToCheck(reason)
 	}
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := model.LockFpBudgetDay(tx, BudgetDayStart(now), model.FpBudgetPoolQuick); err != nil {
+			return err
+		}
+		var targetIDs []int64
+		for _, row := range rows {
+			if !slices.Contains(targetIDs, row.TargetId) {
+				targetIDs = append(targetIDs, row.TargetId)
+			}
+		}
+		active, err := model.ListActiveFpQuickChecksOfTargetsTx(tx, targetIDs)
+		if err != nil {
+			return err
+		}
 		var keep []model.FpQuickCheck
 		for _, row := range rows {
-			busy, err := model.HasActiveFpQuickCheckTx(tx, row.TargetId, row.Path, row.ChannelId)
-			if err != nil {
-				return err
-			}
-			if busy {
+			if slices.ContainsFunc(active, func(q model.FpQuickCheck) bool {
+				return q.TargetId == row.TargetId && q.Path == row.Path && q.ChannelId == row.ChannelId
+			}) {
 				result.Skipped = append(result.Skipped, QuickCheckSkipped{TargetId: row.TargetId, Reason: QuickSkipAlreadyQueued})
 				continue
 			}
@@ -1024,9 +1050,8 @@ func sweepQuickChecks(now int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, q := range stale {
-		if _, err := model.FinishFpQuickCheck(q.Id, map[string]any{"status": model.FpQuickCheckStatusFailed, "finished_at": now,
-			"strength": quickcheck.StrengthNone, "error": messageText(common.NewMessage(errQuickCheckStale.Key, map[string]any{"id": q.Id}))}); err != nil {
+	for i := range stale {
+		if err := failQuickCheckUnknownEnd(&stale[i], common.NewMessage(errQuickCheckStale.Key, map[string]any{"id": stale[i].Id}), now); err != nil {
 			return 0, err
 		}
 	}
@@ -1153,14 +1178,18 @@ func runDueQuickChecks(ctx context.Context, now int64) int {
 }
 
 // runQuickCheckRecovered runs one claimed check; a panic ends only its row
-// failed (the value's type is logged, never the value) and settles it.
+// failed (the value's type is logged, never the value), booked as its
+// runner stopped unexpectedly (failQuickCheckUnknownEnd), and settles it.
 func runQuickCheckRecovered(ctx context.Context, q *model.FpQuickCheck) {
 	defer func() {
 		if r := recover(); r != nil {
 			common.SysError(common.LogText("fingerprint quick check %d panicked: %T\n%s", q.Id, r, string(debug.Stack())))
 			now := CurrentDeps().Now().Unix()
-			if _, err := model.FinishFpQuickCheck(q.Id, map[string]any{"status": model.FpQuickCheckStatusFailed, "finished_at": now,
-				"strength": quickcheck.StrengthNone, "error": messageText(errQuickCheckPanicked)}); err != nil {
+			row, err := model.GetFpQuickCheck(q.Id)
+			if err != nil {
+				row = q
+			}
+			if err := failQuickCheckUnknownEnd(row, errQuickCheckPanicked, now); err != nil {
 				common.SysError(common.LogText("fingerprint quick check %d: cannot record its end: %v", q.Id, err))
 			}
 			if err := settleQuickCheck(q.Id, now); err != nil {
@@ -1174,6 +1203,18 @@ func runQuickCheckRecovered(ctx context.Context, q *model.FpQuickCheck) {
 	}
 }
 
+// failQuickCheckUnknownEnd ends a running check whose runner stopped
+// without recording its end (a stopped heartbeat, a panic) failed with
+// reason. What it sent after its last checkpoint is unknown, so it is
+// booked at the larger of the spend that checkpoint recorded and its
+// reservation, the most it was allowed to spend.
+func failQuickCheckUnknownEnd(q *model.FpQuickCheck, reason error, now int64) error {
+	_, err := model.FinishFpQuickCheck(q.Id, map[string]any{"status": model.FpQuickCheckStatusFailed, "finished_at": now,
+		"strength": quickcheck.StrengthNone, "error": messageText(reason),
+		"tokens_used": max(q.TokensUsed, q.ReservedTokens), "cost_usd": max(q.CostUsd, q.ReservedUsd)})
+	return err
+}
+
 // quickRun is the state of one running check.
 type quickRun struct {
 	q        *model.FpQuickCheck
@@ -1182,6 +1223,10 @@ type quickRun struct {
 	claim    quickcheck.Claim
 	path     quickcheck.Path
 	set      quickcheck.Set
+
+	// budgetMu serializes guardBudget and project, so requests finishing
+	// together extend the reservation once, from its current amount.
+	budgetMu sync.Mutex
 
 	mu        sync.Mutex
 	sent      int
@@ -1195,31 +1240,34 @@ type quickRun struct {
 	panicked  bool
 }
 
-// charge books one answered request.
-func (r *quickRun) charge(resp *ProbeResponse, sent bool) {
+// charge books one request that was sent, as usageCharge prices it: the
+// reported usage, else the worst case whenever the upstream may have
+// generated (a 2xx without usage, a 5xx, a request written but unanswered
+// or cancelled), its output the probe's WorstOutput (a cap probe asks for
+// far more than it can get). Per call, a request that may have generated
+// costs the call price.
+func (r *quickRun) charge(req ProbeRequest, p quickcheck.Probe, resp ProbeResponse, err error) {
+	price := Price{InPerM: r.price.InputPerM, OutPerM: r.price.OutputPerM}
+	c := usageCharge(req, resp, err, price)
+	if c.Estimated {
+		c.OutputTokens = int64(p.WorstOutput)
+		c.USD = quickTokenPrice(c.InputTokens, price.InPerM) + quickTokenPrice(c.OutputTokens, price.OutPerM)
+	}
+	answered := resp.Status >= 200 && resp.Status < 300
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !sent {
-		return
-	}
 	r.sent++
-	if resp == nil || resp.Status < 200 || resp.Status >= 300 {
-		return
+	if answered {
+		r.answered++
 	}
-	r.answered++
-	in, out := 0, 0
-	if resp.Usage.Input != nil {
-		in = *resp.Usage.Input
-	}
-	if resp.Usage.Output != nil {
-		out = *resp.Usage.Output
-	}
-	r.tokens += int64(in + out)
+	r.tokens += c.InputTokens + c.OutputTokens
 	switch r.price.Basis {
 	case SitePricePerCall:
-		r.costUSD += r.price.PerCallUSD
+		if answered || c.Estimated || c.InputTokens+c.OutputTokens > 0 {
+			r.costUSD += r.price.PerCallUSD
+		}
 	case SitePriceTokens:
-		r.costUSD += quickTokenPrice(int64(in), r.price.InputPerM) + quickTokenPrice(int64(out), r.price.OutputPerM)
+		r.costUSD += c.USD
 	}
 }
 
@@ -1238,17 +1286,19 @@ func (r *quickRun) isStopped() bool {
 	return r.stopped
 }
 
-// checkpoint writes the heartbeat and reads the status every fifth request
-// (and before each active probe when force): a cancelled row stops.
+// checkpoint writes the heartbeat with the spend so far and reads the
+// status every fifth request (and before each active probe when force): a
+// cancelled row stops.
 func (r *quickRun) checkpoint(force bool) {
 	r.mu.Lock()
 	r.touched++
 	due := force || r.touched%quickCheckTouchEvery == 0
+	sent, tokens, cost := r.sent, r.tokens, r.costUSD
 	r.mu.Unlock()
 	if !due {
 		return
 	}
-	status, err := model.TouchFpQuickCheck(r.q.Id, CurrentDeps().Now().Unix())
+	status, err := model.TouchFpQuickCheck(r.q.Id, CurrentDeps().Now().Unix(), sent, tokens, cost)
 	if err == nil && status != model.FpQuickCheckStatusRunning {
 		r.stop(common.NewMessage("Cancelled"))
 	}
@@ -1280,11 +1330,14 @@ func (r *quickRun) send(ctx context.Context, p quickcheck.Probe) (*quickcheck.Ca
 	timeout := cmp.Or(p.Timeout, quickCheckRequestTimeout)
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	resp, ok, err := r.do(callCtx, p)
+	req := r.probeRequest(p)
+	resp, ok, err := r.do(callCtx, req)
 	if !ok {
 		return nil, true
 	}
-	r.charge(&resp, err == nil || resp.RequestSent || resp.Status != 0)
+	if err == nil || resp.RequestSent || resp.Status != 0 {
+		r.charge(req, p, resp, err)
+	}
 	r.checkpoint(false)
 	r.guardBudget()
 	if resp.Status == 0 {
@@ -1307,7 +1360,7 @@ func (r *quickRun) send(ctx context.Context, p quickcheck.Probe) (*quickcheck.Ca
 // do sends one request; a panic of the executor (which may run in a
 // worker goroutine, out of reach of the run's own recover) stops the run
 // failed, its value never logged.
-func (r *quickRun) do(ctx context.Context, p quickcheck.Probe) (resp ProbeResponse, ok bool, err error) {
+func (r *quickRun) do(ctx context.Context, req ProbeRequest) (resp ProbeResponse, ok bool, err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			common.SysError(common.LogText("fingerprint quick check %d: a request panicked: %T\n%s", r.q.Id, v, string(debug.Stack())))
@@ -1318,25 +1371,29 @@ func (r *quickRun) do(ctx context.Context, p quickcheck.Probe) (resp ProbeRespon
 			ok = false
 		}
 	}()
-	resp, err = r.executor.Do(ctx, r.probeRequest(p))
+	resp, err = r.executor.Do(ctx, req)
 	return resp, true, err
 }
 
-// guardBudget stops a check that spent its reservation and cannot extend it.
+// guardBudget stops a check that spent its reservation (in pool terms,
+// quickPoolAmount) and cannot extend it.
 func (r *quickRun) guardBudget() {
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
 	r.mu.Lock()
-	spent := Amount{Tokens: r.tokens, USD: r.costUSD}
+	spent := quickPoolAmount(r.price.Basis, Amount{Tokens: r.tokens, USD: r.costUSD})
+	reserved := r.reserved
 	r.mu.Unlock()
-	if spent.Tokens <= r.reserved.Tokens && spent.USD <= r.reserved.USD+1e-9 {
+	if spent.Tokens <= reserved.Tokens && spent.USD <= reserved.USD+1e-9 {
 		return
 	}
-	if !r.extendReservation(Amount{Tokens: max(spent.Tokens-r.reserved.Tokens, 0), USD: max(spent.USD-r.reserved.USD, 0)}) {
+	if !r.extendReservation(Amount{Tokens: max(spent.Tokens-reserved.Tokens, 0), USD: max(spent.USD-reserved.USD, 0)}) {
 		r.stop(errQuickCheckRelayPadding)
 	}
 }
 
-// extendReservation adds chunk to the row's reservation in pool quick when
-// the pool fits it.
+// extendReservation adds chunk (in pool terms) to the row's reservation in
+// pool quick when the pool fits it; the caller holds budgetMu.
 func (r *quickRun) extendReservation(chunk Amount) bool {
 	if chunk.IsZero() {
 		return true
@@ -1367,13 +1424,15 @@ func (r *quickRun) extendReservation(chunk Amount) bool {
 	return err == nil && ok
 }
 
-// admitQuickCheck reserves the row's worst case in pool quick under the
-// cap of its price basis (quickPoolCap); false when the pool does not fit
-// it (the row is then cancelled with budget) or when the row stopped
-// running meanwhile (a cancel right after the claim: nothing is reserved).
+// admitQuickCheck reserves the row's worst case in pool quick (its part
+// quickPoolAmount) under the cap of its price basis (quickPoolCap); false
+// when the pool does not fit it (the row is then cancelled with budget) or
+// when the row stopped running meanwhile (a cancel right after the claim:
+// nothing is reserved).
 func admitQuickCheck(q *model.FpQuickCheck, worst Amount, basis string, now int64) (bool, error) {
 	caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
 	limit := quickPoolCap(caps, basis)
+	worst = quickPoolAmount(basis, worst)
 	day := BudgetDayStart(now)
 	admitted := false
 	var refusal error
@@ -1387,7 +1446,7 @@ func admitQuickCheck(q *model.FpQuickCheck, worst Amount, basis string, now int6
 			refusal = quickBudgetRefusal(limit, spent, reserved, worst)
 			return nil
 		}
-		running, err := model.ReserveFpQuickCheckTx(tx, q.Id, day, worst.Tokens, worst.USD)
+		running, err := model.ReserveFpQuickCheckTx(tx, q.Id, day, basis, worst.Tokens, worst.USD)
 		if err != nil || !running {
 			return err
 		}
@@ -1398,7 +1457,7 @@ func admitQuickCheck(q *model.FpQuickCheck, worst Amount, basis string, now int6
 			return err
 		}
 		admitted = true
-		q.BudgetDay, q.ReservedTokens, q.ReservedUsd = day, worst.Tokens, worst.USD
+		q.BudgetDay, q.PriceBasis, q.ReservedTokens, q.ReservedUsd = day, basis, worst.Tokens, worst.USD
 		return nil
 	})
 	if err != nil || admitted || refusal == nil {
@@ -1412,7 +1471,8 @@ func admitQuickCheck(q *model.FpQuickCheck, worst Amount, basis string, now int6
 }
 
 // settleQuickCheck books a finished check once: the settled mark comes
-// first, and the pool is booked only when this call set it.
+// first, and the pool is booked only when this call set it, with the
+// check's part quickPoolAmount (the line total gets all of its spend).
 func settleQuickCheck(id, now int64) error {
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		var q model.FpQuickCheck
@@ -1431,10 +1491,11 @@ func settleQuickCheck(id, now int64) error {
 		if err != nil {
 			return err
 		}
+		booked := quickPoolAmount(q.PriceBasis, Amount{Tokens: q.TokensUsed, USD: q.CostUsd})
 		pool.ReservedTokens = max(pool.ReservedTokens-q.ReservedTokens, 0)
 		pool.ReservedUsd = max(pool.ReservedUsd-q.ReservedUsd, 0)
-		pool.SpentTokens += q.TokensUsed
-		pool.SpentUsd += q.CostUsd
+		pool.SpentTokens += booked.Tokens
+		pool.SpentUsd += booked.USD
 		pool.Requests += int64(q.RequestsSent)
 		totals := map[string]budgetLineTotal{}
 		if pool.LineTotals != "" {
@@ -1472,6 +1533,23 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 		}
 		InvalidateConsoleCaches()
 		return settleQuickCheck(q.Id, end)
+	}
+
+	// A daily check planned before root turned daily checks off, or took
+	// the name off them, is cancelled instead of run.
+	if q.TriggerKind == model.FpQuickCheckTriggerDaily {
+		target, err := model.GetFpAuditTarget(q.TargetId)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fail(err)
+		}
+		if !s.QuickCheckEnabled || target == nil || !target.QuickCheck {
+			if _, err := model.FinishFpQuickCheck(q.Id, map[string]any{"status": model.FpQuickCheckStatusCancelled, "finished_at": now,
+				"strength": quickcheck.StrengthNone, "error": messageText(common.NewMessage("Cancelled"))}); err != nil {
+				return err
+			}
+			InvalidateConsoleCaches()
+			return settleQuickCheck(q.Id, now)
+		}
 	}
 
 	// The claim: the site path judges the majority mapping of the name's
@@ -1533,7 +1611,7 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 	}
 	run.reserved = Amount{q.ReservedTokens, q.ReservedUsd}
 	if err := model.UpdateFpQuickCheck(q.Id, map[string]any{"claimed_family": run.claim.Family, "claimed_model": real,
-		"requests_planned": requests, "price_basis": run.price.Basis}); err != nil {
+		"requests_planned": requests}); err != nil {
 		return fail(err)
 	}
 
@@ -1616,16 +1694,19 @@ func (r *quickRun) project(remaining []quickcheck.ProbeID, refTokens int) {
 		out += int64(p.WorstOutput)
 	}
 	projected := Amount{Tokens: in + out, USD: quickTokenPrice(in, r.price.InputPerM) + quickTokenPrice(out, r.price.OutputPerM)}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
 	r.mu.Lock()
-	spent := Amount{Tokens: r.tokens, USD: r.costUSD}
+	total := Amount{Tokens: r.tokens, USD: r.costUSD}.Add(projected)
+	reserved := r.reserved
 	r.mu.Unlock()
-	total := spent.Add(projected)
 	if r.q.TriggerKind == model.FpQuickCheckTriggerManual && r.q.EstimateUsd > 0 && total.USD > quickCheckManualOverrun*r.q.EstimateUsd {
 		r.stop(errQuickCheckRelayPadding)
 		return
 	}
-	if total.Tokens > r.reserved.Tokens || total.USD > r.reserved.USD+1e-9 {
-		chunk := Amount{Tokens: max(total.Tokens-r.reserved.Tokens, 0), USD: max(total.USD-r.reserved.USD, 0)}
+	pool := quickPoolAmount(r.price.Basis, total)
+	if pool.Tokens > reserved.Tokens || pool.USD > reserved.USD+1e-9 {
+		chunk := Amount{Tokens: max(pool.Tokens-reserved.Tokens, 0), USD: max(pool.USD-reserved.USD, 0)}
 		if !r.extendReservation(chunk) {
 			r.stop(errQuickCheckRelayPadding)
 		}
@@ -1653,9 +1734,11 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	if status != model.FpQuickCheckStatusSucceeded {
 		strength = quickcheck.StrengthNone
 	} else if key, ok := quickcheck.StrongCandidate(result, r.path); ok {
+		// A failed lookup leaves the reading weak: the spend is still
+		// written and settled below.
 		repeated, err := quickCheckRepeated(r.q, result.Verdict, key, now)
 		if err != nil {
-			return err
+			common.SysError(common.LogText("fingerprint quick check %d: cannot read the earlier checks: %v", r.q.Id, err))
 		}
 		if repeated {
 			strength = quickcheck.StrengthStrong
@@ -1663,7 +1746,7 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	}
 	signals, err := common.Marshal(storedSignals{Signals: result.Signals, Decisive: result.Decisive, Abstain: result.Abstain})
 	if err != nil {
-		return err
+		common.SysError(common.LogText("fingerprint quick check %d: cannot encode its signals: %v", r.q.Id, err))
 	}
 	r.mu.Lock()
 	fields := map[string]any{"status": status, "finished_at": now, "verdict": result.Verdict, "detected_family": result.DetectedFamily,

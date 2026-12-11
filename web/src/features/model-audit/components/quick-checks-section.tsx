@@ -502,19 +502,32 @@ export function QuickChecksSection() {
         </div>
         {table}
       </section>
-      {historyTarget && (
-        <QuickCheckHistory
-          targetId={historyTarget.target.id}
-          name={historyTarget.target.public_name}
-          onOpenCheck={setDetailId}
-        />
-      )}
+      <QuickCheckHistory
+        target={
+          historyTarget
+            ? {
+                id: historyTarget.target.id,
+                name: historyTarget.target.public_name,
+              }
+            : null
+        }
+        onOpenCheck={setDetailId}
+      />
       {costRequest && (
         <QuickCheckCostDialog
           request={costRequest}
           onOpenChange={(open) => {
             if (!open) setCostRequest(null)
           }}
+          // Queued names leave the selection, so a closed dialog leaves
+          // only the names still to check selected.
+          onStarted={(ids) =>
+            setSelected((previous) => {
+              const next = new Set(previous)
+              for (const id of ids) next.delete(id)
+              return next
+            })
+          }
         />
       )}
       <QuickCheckDetailDialog

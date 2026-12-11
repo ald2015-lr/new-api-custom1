@@ -170,7 +170,45 @@ describe('names waiting to be enabled', () => {
       screen.getByRole('button', { name: 'Prepare baselines in one click' })
     )
 
-    expect(onPrepare).toHaveBeenCalledWith(['[Build]gemini-3.8-flash'])
+    expect(onPrepare).toHaveBeenCalledWith({
+      names: ['[Build]gemini-3.8-flash'],
+      auditGroup: '',
+    })
+  })
+
+  it('offers one-click setup per audit group when the waiting names are in several groups', async () => {
+    mockApi({})
+    const waiting = { enabled: false, pending_enable: true, ready: false }
+    const onPrepare = renderBanner(overview({ pending: 3 }), [
+      auditTarget({ id: 8, public_name: '[按次]gemini-3.8-flash', ...waiting }),
+      auditTarget({
+        id: 9,
+        public_name: '[vip]gemini-3.8-flash',
+        audit_group: 'vip',
+        ...waiting,
+      }),
+      auditTarget({
+        id: 10,
+        public_name: '[Build]gemini-3.8-flash',
+        ...waiting,
+      }),
+    ])
+
+    await userEvent.click(
+      screen.getByRole('button', {
+        name: 'Prepare baselines in one click: group vip',
+      })
+    )
+
+    expect(onPrepare).toHaveBeenCalledWith({
+      names: ['[vip]gemini-3.8-flash'],
+      auditGroup: 'vip',
+    })
+    expect(
+      screen.getByRole('button', {
+        name: 'Prepare baselines in one click: group default',
+      })
+    ).toBeVisible()
   })
 
   it('reports queued registrations and reads the queue only when asked to estimate dropped ones again', async () => {
@@ -212,7 +250,10 @@ describe('names waiting to be enabled', () => {
     )
 
     await waitFor(() =>
-      expect(onPrepare).toHaveBeenCalledWith(['[Build]gemini-3.8-flash'])
+      expect(onPrepare).toHaveBeenCalledWith({
+        names: ['[Build]gemini-3.8-flash'],
+        auditGroup: '',
+      })
     )
     expect(api.get).toHaveBeenCalledWith(`${ADMIN}/registration-queue`, {
       params: { fresh: 1 },

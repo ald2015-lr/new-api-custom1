@@ -100,6 +100,8 @@ type Setup = {
   budget?: BudgetResponse
   /** The answer of GET /api/option/ (the stored options by default). */
   options?: () => unknown
+  /** More GET routes. */
+  get?: Record<string, () => unknown>
 }
 
 function serve(setup: Setup = {}) {
@@ -109,6 +111,7 @@ function serve(setup: Setup = {}) {
       [`${ADMIN}/audit-targets`]: () => ok(setup.targets ?? [auditTarget()]),
       [`${ADMIN}/model-status`]: () => ok([statusRow()]),
       [`${ADMIN}/budget`]: () => ok(setup.budget ?? budget()),
+      ...setup.get,
       '/api/option/':
         setup.options ??
         (() =>
@@ -259,6 +262,65 @@ describe('site-name table', () => {
       await screen.findByText("Looks like another vendor's model")
     ).toBeVisible()
     expect(screen.getByText('For reference only')).toBeVisible()
+  })
+
+  it("opens the reading of a name's latest quick check from its chip, staying on the Overview", async () => {
+    const latest = {
+      id: 31,
+      path: 'site' as const,
+      channel_id: 0,
+      status: 'succeeded',
+      verdict: 'other_family',
+      detected_family: 'anthropic',
+      detected_model: '',
+      strength: 'weak',
+      finished_at: 1765400000,
+    }
+    const api = serve({
+      targets: [auditTarget({ latest_quick_check: latest })],
+      get: {
+        [`${ADMIN}/quick-checks/31`]: () =>
+          ok({
+            ...latest,
+            target_id: 7,
+            public_name: '[Build]gemini-3.8-flash',
+            channel_name: '',
+            audit_group: 'default',
+            check_set: 'lite',
+            trigger_kind: 'manual',
+            claimed_family: 'google',
+            claimed_model: 'gemini-3.8-flash',
+            decisive: [],
+            abstain: [],
+            requests_planned: 12,
+            requests_sent: 12,
+            tokens_used: 5000,
+            cost_usd: 0.6,
+            estimate_usd: 0.6,
+            price_basis: 'per_call',
+            error: null,
+            created_at: 1765399900,
+            started_at: 1765399910,
+          }),
+      },
+    })
+    const onOpenSection = vi.fn()
+    renderWithClient(<StatusSection onOpenSection={onOpenSection} />)
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: "Looks like another vendor's model",
+      })
+    )
+
+    const dialog = await screen.findByRole('dialog', { name: 'Quick check' })
+    expect(
+      await within(dialog).findByText('The name says gemini-3.8-flash')
+    ).toBeVisible()
+    expect(api.get).toHaveBeenCalledWith(`${ADMIN}/quick-checks/31`, {
+      params: undefined,
+    })
+    expect(onOpenSection).not.toHaveBeenCalled()
   })
 })
 

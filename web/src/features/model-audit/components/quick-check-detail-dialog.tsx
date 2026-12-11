@@ -18,8 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 import { ChevronDown } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
@@ -153,6 +155,7 @@ function CheckBody(props: { check: QuickCheckView }) {
   const strength = Object.hasOwn(QUICK_CHECK_STRENGTHS, check.strength)
     ? codeLabel(t, QUICK_CHECK_STRENGTHS, check.strength)
     : '-'
+  const [confirmStop, setConfirmStop] = useState(false)
   const cancel = useAuditMutation({
     mutationFn: () => cancelQuickCheck(check.id),
     invalidates: QUICK_CHECK_CHANGE_KEYS,
@@ -175,12 +178,25 @@ function CheckBody(props: { check: QuickCheckView }) {
             size='sm'
             variant='outline'
             disabled={cancel.isPending}
-            onClick={() => cancel.mutate(undefined)}
+            onClick={() => setConfirmStop(true)}
           >
-            {t('Cancel')}
+            {t('Stop this check')}
           </Button>
         )}
       </div>
+      <ConfirmDialog
+        open={confirmStop}
+        onOpenChange={setConfirmStop}
+        title={t('Stop this check')}
+        desc={t(
+          'Stop this quick check? The requests it already sent are still charged.'
+        )}
+        destructive
+        isLoading={cancel.isPending}
+        handleConfirm={() =>
+          cancel.mutate(undefined, { onSuccess: () => setConfirmStop(false) })
+        }
+      />
       <dl className='grid gap-x-4 gap-y-1 sm:grid-cols-[auto_1fr]'>
         <dt className='text-muted-foreground'>{t('Site name')}</dt>
         <dd className='font-mono'>{check.public_name}</dd>

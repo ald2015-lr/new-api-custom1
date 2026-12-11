@@ -278,6 +278,62 @@ describe('adding site names', () => {
     ).toBeVisible()
   })
 
+  it('knows a name found by a server search past the list bound: served, and warned about when restricted', async () => {
+    const base = { ...siteModels(NAMES, true), total: 6000 }
+    const found = siteModels(
+      [siteName('[far]gemini-3.8-flash', { restricted: true })],
+      true
+    )
+    mockApi({
+      get: {
+        [`${ADMIN}/site-models`]: (request) =>
+          ok((request.params as { q?: string } | undefined)?.q ? found : base),
+        '/api/option/': () => ok([]),
+      },
+      post: { [`${ADMIN}/quick-checks/estimate`]: () => ok(ESTIMATE) },
+    })
+    renderDialog()
+    await screen.findByRole('checkbox', {
+      name: 'Select all names of gemini-3.8-flash',
+    })
+
+    await userEvent.type(
+      screen.getByRole('textbox', { name: 'Search names or models' }),
+      'far'
+    )
+    await userEvent.click(
+      await screen.findByRole(
+        'checkbox',
+        { name: '[far]gemini-3.8-flash' },
+        { timeout: 3000 }
+      )
+    )
+
+    expect(
+      screen.getByText(
+        'These names are open to some groups only; once audited they appear in the public log for good'
+      )
+    ).toBeVisible()
+    expect(
+      screen.queryByText('These names are not served by this site')
+    ).not.toBeInTheDocument()
+  })
+
+  it('says that relay names start at one audit a day while the relay box is ticked', async () => {
+    serve()
+    renderDialog()
+    const note =
+      'Relay names start at one audit a day (each failed audit adds confirm audits); you can change it per name later.'
+
+    expect(await screen.findByText(note)).toBeVisible()
+    await userEvent.click(
+      screen.getByRole('checkbox', {
+        name: 'These names go through relays that add hidden prompts',
+      })
+    )
+    expect(screen.queryByText(note)).not.toBeInTheDocument()
+  })
+
   it('does not warn about restricted names while the public log is off', async () => {
     serve({
       list: siteModels([
@@ -356,7 +412,10 @@ describe('adding site names', () => {
     await userEvent.click(
       screen.getByRole('button', { name: 'Prepare baselines in one click' })
     )
-    expect(onPrepare).toHaveBeenCalledWith(['[按次]gemini-3.8-flash'])
+    expect(onPrepare).toHaveBeenCalledWith({
+      names: ['[按次]gemini-3.8-flash'],
+      auditGroup: '',
+    })
     expect(onQuickCheck).not.toHaveBeenCalled()
   })
 

@@ -43,7 +43,7 @@ import {
 import { useReferences, useTargets } from '../hooks/use-model-audit'
 import { formatUsd } from '../lib/format'
 import { referenceKeySource } from '../lib/reference-form'
-import { namesSharingKey } from '../lib/registration'
+import { type SetupRequest, setupRequestSharingKey } from '../lib/registration'
 import type { ModelAuditSectionProps } from '../section-meta'
 import type { Reference, RegistrationQueueEntry } from '../types'
 import { BaselinesDialog } from './baselines-dialog'
@@ -68,14 +68,18 @@ export function ReferencesSection(props: ModelAuditSectionProps) {
   const [baselinesOf, setBaselinesOf] = useState<Reference | null>(null)
   const [deleting, setDeleting] = useState<Reference | null>(null)
   const [runId, setRunId] = useState<number | null>(null)
-  const [setupNames, setSetupNames] = useState<string[] | null>(null)
+  const [setup, setSetup] = useState<SetupRequest | null>(null)
 
   // A dropped queue entry is planned again through one-click setup with the
-  // names that use its model; without such a name, through its reference.
+  // names that use its model, in their audit group; without such a name,
+  // through its reference.
   const estimateAgain = (entry: RegistrationQueueEntry) => {
-    const names = namesSharingKey(targetsQuery.data ?? [], entry.model_key)
-    if (names.length > 0) {
-      setSetupNames(names)
+    const request = setupRequestSharingKey(
+      targetsQuery.data ?? [],
+      entry.model_key
+    )
+    if (request) {
+      setSetup(request)
       return
     }
     const ref = referencesQuery.data?.find((r) => r.id === entry.reference_id)
@@ -229,11 +233,12 @@ export function ReferencesSection(props: ModelAuditSectionProps) {
           if (!open) setRunId(null)
         }}
       />
-      {setupNames && (
+      {setup && (
         <QuickSetupDialog
-          names={setupNames}
+          names={setup.names}
+          auditGroup={setup.auditGroup}
           onOpenChange={(open) => {
-            if (!open) setSetupNames(null)
+            if (!open) setSetup(null)
           }}
           onOpenSection={props.onOpenSection}
         />
