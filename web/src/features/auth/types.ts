@@ -223,6 +223,8 @@ export interface SystemStatus {
   quota_remind_enabled?: boolean
   /** Site default low balance reminder threshold, in quota units */
   quota_remind_threshold?: number
+  /** Signed-in users may open the model status page (audits on and the switch on) */
+  fingerprint_public_status_enabled?: boolean
   [key: string]: unknown
 }
 

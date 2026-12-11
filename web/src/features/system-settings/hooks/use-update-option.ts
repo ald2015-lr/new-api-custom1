@@ -60,6 +60,7 @@ const STATUS_RELATED_KEYS = new Set([
   'PasswordResetEmailLimitEnabled',
   'PasswordResetEmailCooldownSeconds',
   'EmailQQNumericOnlyEnabled',
+  'fingerprint_setting.public_status_enabled',
 ])
 
 export function useUpdateOption() {

@@ -18,10 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import {
   Activity,
+  BadgeCheck,
   Box,
   ClipboardList,
   CreditCard,
   FileText,
+  Fingerprint,
   FlaskConical,
   Key,
   LayoutDashboard,
@@ -47,6 +49,7 @@ import type {
   SidebarData,
 } from '@/components/layout/types'
 import { prefetchDashboardSection } from '@/features/dashboard/lib/section-chunks'
+import { canViewModelStatus } from '@/features/model-status/lib/access'
 import { useStatus } from '@/hooks/use-status'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -54,6 +57,7 @@ import {
 } from '@/lib/admin-permissions'
 import { getModuleAccessFromStatus } from '@/lib/nav-modules'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -64,6 +68,7 @@ import { ROLE } from '@/lib/roles'
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
   const { status } = useStatus()
+  const role = useAuthStore((s) => s.auth.user?.role)
 
   // The model square lives at /pricing, outside the console. Its header link
   // is hidden below the lg breakpoint, so phones reach it from here. The entry
@@ -74,6 +79,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     'pricing'
   ).enabled
     ? [{ title: t('Model Square'), url: '/pricing', icon: Store }]
+    : []
+
+  // Root always sees the model status page; other users while /api/status
+  // says it is on. `requiredRole` cannot express "root or a switch".
+  const modelStatus: NavItem[] = canViewModelStatus(role, status)
+    ? [{ title: t('Model status'), url: '/model-status', icon: BadgeCheck }]
     : []
 
   return {
@@ -133,6 +144,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             configUrls: ['/usage-logs/drawing', '/usage-logs/task'],
             icon: ListTodo,
           },
+          ...modelStatus,
         ],
       },
       {
@@ -209,6 +221,19 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Request processing'),
             url: '/request-processing',
             icon: Workflow,
+            requiredRole: ROLE.SUPER_ADMIN,
+          },
+          {
+            title: t('Model audit'),
+            url: '/model-audit/status',
+            // activeUrls match exactly: list every section of the page.
+            activeUrls: [
+              '/model-audit',
+              '/model-audit/runs',
+              '/model-audit/references',
+              '/model-audit/alarms',
+            ],
+            icon: Fingerprint,
             requiredRole: ROLE.SUPER_ADMIN,
           },
           {
