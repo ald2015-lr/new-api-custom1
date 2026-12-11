@@ -21632,11 +21632,15 @@ type goldenRekorOnline struct {
 // The files are compared byte for byte; FP_GOLDEN_UPDATE=1 writes them
 // instead. The randomness (batch ids and nonces, the label keys, ECDSA
 // signatures) comes from cryptotest.SetGlobalRandom and the network is in
-// memory, so the files are the same on every database. A Go release that
-// changes how its crypto draws randomness changes them; they are then
-// regenerated.
+// memory, so the files are the same on every database. Both databases are
+// opened before the randomness is fixed: a PostgreSQL login with
+// SCRAM-SHA-256 draws its client nonce from crypto/rand, which would shift
+// every later draw. A Go release that changes how its crypto draws
+// randomness changes them; they are then regenerated.
 func TestTransparencyLogGoldenFixture(t *testing.T) {
 	useTestDatabase(t)
+	labDB, _ := openTestDatabase(t, "_lab")
+	require.NoError(t, labDB.AutoMigrate(append(fpTestTables(), &model.Channel{}, &model.User{}, &model.Token{})...))
 	f := useTestLog(t)
 	cryptotest.SetGlobalRandom(t, 14)
 	ctx := context.Background()
@@ -21881,8 +21885,6 @@ func TestTransparencyLogGoldenFixture(t *testing.T) {
 	// the same definition is method version v1: its bundle of two runs is
 	// imported here under v2.
 	golden := model.DB
-	labDB, _ := openTestDatabase(t, "_lab")
-	require.NoError(t, labDB.AutoMigrate(append(fpTestTables(), &model.Channel{}, &model.User{}, &model.Token{})...))
 	model.DB = labDB
 	t.Setenv(EnvLogSigningKey, newLogTestKey(t, 3, goldenLabOrigin).skey)
 	at(8*hour + day + 1300)
