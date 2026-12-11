@@ -225,7 +225,10 @@ func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error)
 	var order []string
 	for _, key := range keys {
 		channels, lineTag := channelsByKey[key], key == s.StrippedName
-		matched := false
+		// The suggested keys this candidate leads to; its channels count
+		// once per key, however many of the key's references it matches
+		// (an official and an OpenRouter reference, for example).
+		var matched []string
 		for i := range refs {
 			r, upstream := &refs[i], upstreams[i]
 			// An OpenRouter-style vendor/model id may stand on either side.
@@ -233,7 +236,6 @@ func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error)
 				!strings.HasSuffix(key, "/"+r.ModelKey) {
 				continue
 			}
-			matched = true
 			sug, ok := byKey[r.ModelKey]
 			if !ok {
 				sug = &BaselineKeySuggestion{BaselineModelKey: r.ModelKey, Evidence: []string{}, References: []SuggestionRef{}}
@@ -243,6 +245,10 @@ func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error)
 			if !slices.ContainsFunc(sug.References, func(ref SuggestionRef) bool { return ref.ID == r.Id }) {
 				sug.References = append(sug.References, SuggestionRef{ID: r.Id, Role: r.Role, SourceType: r.SourceType, Vendor: r.Vendor, UpstreamModel: upstream})
 			}
+			if slices.Contains(matched, r.ModelKey) {
+				continue
+			}
+			matched = append(matched, r.ModelKey)
 			sug.Channels += channels
 			if channels > 0 && !slices.Contains(sug.Evidence, SuggestionEvidenceChannelMapping) {
 				sug.Evidence = append(sug.Evidence, SuggestionEvidenceChannelMapping)
@@ -251,7 +257,7 @@ func SuggestTarget(name, auditGroup string, now int64) (TargetSuggestion, error)
 				sug.Evidence = append(sug.Evidence, SuggestionEvidenceLineTag)
 			}
 		}
-		if !matched {
+		if len(matched) == 0 {
 			s.Unmatched = append(s.Unmatched, key)
 		}
 	}

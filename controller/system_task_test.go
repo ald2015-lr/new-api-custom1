@@ -1044,7 +1044,13 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				}
 
 				// Converting the legacy target to per-name keying waits for
-				// its active runs.
+				// its active runs, and stops the audits of its old key: the
+				// old key's public state is annotated as for a disabled
+				// target.
+				legacyStatus := &model.FpModelStatus{ModelKey: sharedKey, Path: model.FpPathE2E, State: "ok"}
+				require.NoError(t, db.Create(legacyStatus).Error)
+				legacyStateIndex := logSize() - 1
+				require.NoError(t, db.Model(legacyStatus).Update("state_log_index", legacyStateIndex).Error)
 				pending := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: sharedKey, AuditTargetId: legacyID,
 					Status: model.FpRunStatusPending, TriggerKind: model.FpTriggerManual, LogIndex: model.FpLogIndexNone}
 				require.NoError(t, model.CreateFpRun(pending))
@@ -1052,12 +1058,18 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				r = call(UpdateFingerprintAuditTarget, http.MethodPut, convert, legacyID)
 				assert.Equal(t, [3]any{false, "Audit target {{id}} has active runs", map[string]any{"id": float64(legacyID)}},
 					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				assert.Equal(t, legacyStateIndex+1, logSize(), "a refused conversion annotates nothing")
 				cancelled, err := model.CancelFpRun(pending.Id, fingerprint.AuditStopCancelled)
 				require.NoError(t, err)
 				require.True(t, cancelled)
 				r = call(UpdateFingerprintAuditTarget, http.MethodPut, convert, legacyID)
 				require.True(t, r.Success, r.MessageKey)
-				assert.Equal(t, [3]any{legacyName, legacyName, sharedKey}, [3]any{r.Data["model_key"], r.Data["public_name"], r.Data["baseline_model_key"]})
+				assert.Equal(t, [4]any{"Audits of this model were stopped by the operator", legacyName, legacyName, sharedKey},
+					[4]any{r.MessageKey, r.Data["model_key"], r.Data["public_name"], r.Data["baseline_model_key"]})
+				annotation, err := fingerprint.GetLogEntry(logSize() - 1)
+				require.NoError(t, err)
+				assert.Equal(t, string(fingerprint.LogEntryAnnotation), annotation.Type)
+				assert.Contains(t, annotation.CanonicalJSON, `"target_log_index":`+strconv.FormatInt(legacyStateIndex, 10))
 
 				// The run detail: an audit's record and the channel runs it
 				// queued; a channel run's channel; never a registration's

@@ -16081,7 +16081,10 @@ func TestSuggestTarget(t *testing.T) {
 	refP := &model.FpReference{ModelKey: "model-p", SourceType: SourceTypeOpenRouter, Vendor: VendorOpenAI, Role: model.FpReferenceRoleReference,
 		ParamsProfile: profile("vendor/model-p-0601"), Enabled: true}
 	disabled := &model.FpReference{ModelKey: "model-unknown", SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Enabled: false}
-	for _, ref := range []*model.FpReference{refM, refP, disabled} {
+	// A second reference of model-m: its channels still count once.
+	officialM := &model.FpReference{ModelKey: "model-m", SourceType: SourceTypeOfficial, Vendor: VendorGoogle, Role: model.FpReferenceRoleReference,
+		Enabled: true}
+	for _, ref := range []*model.FpReference{refM, refP, disabled, officialM} {
 		require.NoError(t, model.SaveFpReference(ref))
 	}
 	baseline := &model.FpBaseline{ModelKey: "model-m", SourceType: SourceTypeOpenRouter, ReferenceId: refM.Id, CapturedAt: now - 500,
@@ -16113,7 +16116,8 @@ func TestSuggestTarget(t *testing.T) {
 			// A baseline first, though model-p has more channels.
 			{BaselineModelKey: "model-m", Evidence: []string{SuggestionEvidenceChannelMapping, SuggestionEvidenceLineTag}, Channels: 2,
 				References: []SuggestionRef{{ID: refM.Id, Role: model.FpReferenceRoleReference, SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle,
-					UpstreamModel: "google/model-m"}},
+					UpstreamModel: "google/model-m"}, {ID: officialM.Id, Role: model.FpReferenceRoleReference, SourceType: SourceTypeOfficial,
+					Vendor: VendorGoogle}},
 				Baseline: &SuggestionBaseline{ID: baseline.Id, Status: model.FpBaselineStatusActive, Fresh: true, SourceType: SourceTypeOpenRouter,
 					Protocol: string(ProtocolOpenAIChat)},
 				SharingTargets: 1},

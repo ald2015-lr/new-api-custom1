@@ -800,9 +800,10 @@ func notifyChannelReject(runID int64) {
 	}
 }
 
-// ChannelDiagnosis is the latest diagnosis of one channel of a model, as
-// the admin view lists it (dr §12.3). It is root-only: it names the
-// channel.
+// ChannelDiagnosis is one channel run of a model as the admin views list
+// it (dr §12.3): the latest of each channel (ListChannelDiagnoses), or the
+// runs an audit queued (ListChannelRunsOfTrigger). It is root-only: it
+// names the channel.
 type ChannelDiagnosis struct {
 	ChannelID      int               `json:"channel_id"`
 	ChannelName    string            `json:"channel_name"`

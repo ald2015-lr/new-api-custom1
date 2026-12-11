@@ -2020,7 +2020,9 @@ func CreateFingerprintAuditTarget(c *gin.Context) {
 }
 
 // UpdateFingerprintAuditTarget changes audit target :id. Disabling a
-// target whose model has a public state annotates that state in the log.
+// target, or giving an enabled one a new model key (converting a legacy
+// target), stops the audits of its model key: when that key has a public
+// state, the state is annotated in the log.
 func UpdateFingerprintAuditTarget(c *gin.Context) {
 	id, ok := fingerprintPathID(c)
 	if !ok {
@@ -2123,7 +2125,7 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 		common.ApiError(c, err)
 		return
 	}
-	if existing.Enabled && !saved.Enabled {
+	if existing.Enabled && (!saved.Enabled || saved.ModelKey != existing.ModelKey) {
 		answerFingerprintAuditStop(c, existing.ModelKey, saved)
 		return
 	}
@@ -2259,8 +2261,8 @@ func DeleteFingerprintAuditTarget(c *gin.Context) {
 	common.ApiSuccessT(c, "Deleted successfully", gin.H{"id": id})
 }
 
-// answerFingerprintAuditStop answers a target disabled or deleted after
-// its write: when the model has a public state, it first appends the
+// answerFingerprintAuditStop answers a target disabled, re-keyed or deleted
+// after its write: when the model has a public state, it first appends the
 // fixed annotation to the model's latest state_change entry (ds §4.4). A
 // failed annotation does not undo the write; the answer says so, and root
 // can add it on the log page.
