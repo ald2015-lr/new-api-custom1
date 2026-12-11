@@ -27,6 +27,38 @@ export function namesSharingKey(targets: AuditTarget[], modelKey: string) {
     .map((target) => target.public_name)
 }
 
+/** Site names for one-click setup, which proposes within one audit group. */
+export type SetupRequest = { names: string[]; auditGroup: string }
+
+/**
+ * The site names of targets by audit group ('' is the default group), in
+ * the order the groups first appear: one-click setup looks up the channels
+ * of a name in its own group, so each group is prepared on its own.
+ */
+export function setupRequestsOf(targets: AuditTarget[]): SetupRequest[] {
+  const byGroup = new Map<string, string[]>()
+  for (const target of targets) {
+    const group = target.audit_group ?? ''
+    byGroup.set(group, [...(byGroup.get(group) ?? []), target.public_name])
+  }
+  return [...byGroup].map(([auditGroup, names]) => ({ auditGroup, names }))
+}
+
+/**
+ * One-click setup for the site names sharing modelKey: those of the first
+ * audit group that has one (the model is the same in every group); null
+ * without such a name.
+ */
+export function setupRequestSharingKey(
+  targets: AuditTarget[],
+  modelKey: string
+): SetupRequest | null {
+  const sharing = targets.filter(
+    (target) => effectiveBaselineKey(target) === modelKey
+  )
+  return setupRequestsOf(sharing)[0] ?? null
+}
+
 /** Default of "How many site names will use this model?": at least 1. */
 export function defaultNamesCount(targets: AuditTarget[], modelKey: string) {
   return Math.max(1, namesSharingKey(targets, modelKey).length)

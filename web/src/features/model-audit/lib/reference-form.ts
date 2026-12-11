@@ -19,7 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import * as z from 'zod'
 
 import { VENDORS } from '../constants'
-import type { Reference, ReferenceProfile, ReferenceRequest } from '../types'
+import type {
+  KeySource,
+  Reference,
+  ReferenceProfile,
+  ReferenceRequest,
+  VendorKeySource,
+} from '../types'
 import { controlFree, modelNameValid, utf8Length } from './target-form'
 
 /** Bounds the server applies to a reference (controller/fingerprint.go). */
@@ -27,15 +33,48 @@ const MAX_PRICE_PER_M = 10000
 const MAX_DISCRIMINATORS = 16
 const MAX_UPSTREAM_MODEL_BYTES = 200
 /** An API key: 8 to 1024 printable ASCII characters, no space. */
-const API_KEY_PATTERN = /^[\x21-\x7e]{8,1024}$/
+export const API_KEY_PATTERN = /^[\x21-\x7e]{8,1024}$/
 
 const priceSchema = z
   .number('Enter a price above 0 and at most 10,000')
   .gt(0, 'Enter a price above 0 and at most 10,000')
   .max(MAX_PRICE_PER_M, 'Enter a price above 0 and at most 10,000')
 
-/** The reference form; the API key is required only when creating. */
-export function referenceFormSchema(creating: boolean) {
+/**
+ * The vendor key a direct reference of sourceType and vendor uses: the
+ * OpenRouter key for any OpenRouter reference, else its vendor's official
+ * key.
+ */
+export function vendorKeySourceOf(
+  sourceType: string,
+  vendor: string
+): VendorKeySource | null {
+  if (sourceType === 'openrouter') return 'openrouter'
+  if (vendor === 'openai' || vendor === 'anthropic' || vendor === 'google') {
+    return vendor
+  }
+  return null
+}
+
+/**
+ * Where a reference's key comes from; a server older than key_source is
+ * read from has_api_key and channel_id.
+ */
+export function referenceKeySource(reference: Reference): KeySource {
+  if (reference.key_source) return reference.key_source
+  if (reference.has_api_key) return 'own'
+  if (reference.channel_id > 0) return 'channel'
+  return 'none'
+}
+
+/**
+ * The reference form. When creating, the API key may stay empty if the
+ * vendor key of the reference's source is stored (vendorKeySources).
+ */
+export function referenceFormSchema(
+  creating: boolean,
+  vendorKeySources: ReadonlySet<string> = new Set()
+) {
   return z
     .object({
       modelKey: z
@@ -70,7 +109,10 @@ export function referenceFormSchema(creating: boolean) {
       paramsProfile: z.string(),
     })
     .superRefine((values, ctx) => {
-      const keyRequired = creating || values.apiKey !== ''
+      const vendorSource = vendorKeySourceOf(values.sourceType, values.vendor)
+      const vendorKeyStored =
+        vendorSource != null && vendorKeySources.has(vendorSource)
+      const keyRequired = (creating && !vendorKeyStored) || values.apiKey !== ''
       if (keyRequired && !API_KEY_PATTERN.test(values.apiKey)) {
         ctx.addIssue({
           code: 'custom',
@@ -175,13 +217,14 @@ export function createReferenceRequest(
     model_key: values.modelKey,
     source_type: values.sourceType,
     vendor: values.vendor,
-    api_key: values.apiKey,
     price_input_per_m: values.priceInput,
     price_output_per_m: values.priceOutput,
     role: values.role,
     discriminator_ids: values.discriminatorIds.map(Number),
     enabled: values.enabled,
   }
+  // An empty key uses the vendor key of the source (spec 4.2).
+  if (values.apiKey !== '') request.api_key = values.apiKey
   if (values.useProfile) {
     request.params_profile = parseProfileText(values.paramsProfile)
     return request

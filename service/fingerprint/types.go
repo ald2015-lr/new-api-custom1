@@ -94,7 +94,18 @@ type ProbeRequest struct {
 	// Include is the Responses "include" list (for example
 	// "reasoning.encrypted_content"); other protocols ignore it.
 	Include []string
+	// Extra holds top-level body members added after the built payload
+	// (quick checks only: tool_choice, a raw tool list, speed, a thinking
+	// object with a budget); a member the builder already set is refused.
+	// Headers holds extra request headers: only anthropic-beta is allowed,
+	// and only the end-to-end executor sends it. The reference executors
+	// refuse a request with either.
+	Extra   map[string]any
+	Headers map[string]string
 }
+
+// probeHeaderAllowed lists the request headers a ProbeRequest may add.
+var probeHeaderAllowed = []string{"anthropic-beta"}
 
 // ProbeUsage holds the token counts a response reported; nil means the
 // response did not report that count.

@@ -30,6 +30,8 @@ import type {
   RegistrationPlan,
   Run,
   TargetSuggestion,
+  VendorKeySource,
+  VendorKeyView,
 } from '../types'
 
 /** A successful envelope, as common.ApiSuccess answers. */
@@ -258,5 +260,46 @@ export function run(overrides: Partial<Run> = {}): Run {
     mix_estimate: null,
     progress: null,
     ...overrides,
+  }
+}
+
+const VENDOR_KEY_ORDER: VendorKeySource[] = [
+  'openrouter',
+  'openai',
+  'anthropic',
+  'google',
+]
+
+/**
+ * The GET /vendor-keys envelope: the four sources, `configured` ones saved,
+ * with `data_key_ok` and the answering node next to `data`.
+ */
+export function vendorKeysAnswer(
+  configured: VendorKeySource[] = [],
+  options: {
+    dataKeyOk?: boolean
+    node?: string
+    item?: Partial<VendorKeyView>
+  } = {}
+) {
+  return {
+    success: true,
+    message: '',
+    data: VENDOR_KEY_ORDER.map((source) => {
+      const saved = configured.includes(source)
+      return {
+        source,
+        configured: saved,
+        key_hint: saved ? '…a1b2' : '',
+        updated_at: saved ? 1765400000 : 0,
+        last_check_at: 0,
+        last_check_status: '',
+        references_using: saved ? 3 : 0,
+        ...(saved ? { readable: true } : {}),
+        ...(saved ? options.item : {}),
+      }
+    }),
+    data_key_ok: options.dataKeyOk ?? true,
+    node: options.node ?? 'node-a',
   }
 }

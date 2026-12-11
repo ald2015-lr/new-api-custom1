@@ -46,6 +46,10 @@ const (
 	SystemTaskTypeFingerprintBatchLifecycle = "fingerprint_batch_lifecycle"
 	SystemTaskTypeFingerprintPassive        = "fingerprint_passive"
 	SystemTaskTypeFingerprintFraming        = "fingerprint_framing"
+	// SystemTaskTypeFingerprintQuickCheck runs the key-less quick checks
+	// (daily and manual) and starts queued baseline registrations one
+	// after another.
+	SystemTaskTypeFingerprintQuickCheck = "fingerprint_quick_check"
 
 	systemTaskCleanupBatchSize = 500
 )

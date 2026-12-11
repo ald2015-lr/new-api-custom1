@@ -617,6 +617,9 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'fingerprint.audit_account.retire':
     'Retired fingerprint audit account {{account_id}} (user {{user_id}}, group {{group}})',
   'fingerprint.log_keys': 'Changed transparency log keys: {{action}}',
+  'fingerprint.vendor_key.set': 'Set the fingerprint vendor key of {{source}}',
+  'fingerprint.vendor_key.delete':
+    'Deleted the fingerprint vendor key of {{source}}',
   // Generic middleware fallback
   generic: '{{method}} {{route}}',
 }

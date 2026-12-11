@@ -170,6 +170,14 @@ Transitive dependencies should be audited before a final external release.
 | electron | development | npm       | `electron`                                              | `41.10.6`                            | MIT                     |
 | electron | development | npm       | `electron-builder`                                      | `26.15.3`                            | MIT                     |
 
+## Ported source (not a dependency)
+
+| Area     | Scope       | Ecosystem                  | Source                                                  | Commit                               | License                 |
+|----------|-------------|----------------------------|---------------------------------------------------------|--------------------------------------|-------------------------|
+| backend  | production  | Go (port of TypeScript)    | `LLMprobe-engine`                                       | `c9af112`                            | AGPL-3.0-only           |
+
+LLMprobe-engine (https://github.com/Bazaarlinkorg/LLMprobe-engine) is not linked as a dependency: its identity-signal checks are ported to Go and modified in `service/fingerprint/quickcheck/` (file headers, `LICENSE.llmprobe-engine` and the notice in `NOTICE`). Its `package.json` declares `AGPL-3.0-only` and its `LICENSE` is the AGPL-3.0 notice with an additional term under Section 7, while its README also mentions MIT; the stricter declaration is followed.
+
 ## License Texts
 
 ### Apache-2.0

@@ -75,6 +75,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/probe"
+	"github.com/QuantumNous/new-api/service/fingerprint/quickcheck"
 	"github.com/QuantumNous/new-api/service/fingerprint/stats"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -3148,6 +3149,7 @@ func fpTestTables() []any {
 		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
 		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
 		&model.FpFillerCorpus{}, &model.FpFillerItem{},
+		&model.FpVendorKey{}, &model.FpQuickCheck{}, &model.FpRegistrationQueue{},
 	}
 }
 
@@ -3172,9 +3174,14 @@ func useTestDatabase(t *testing.T) {
 	previousDB, previousType := model.DB, common.MainDatabaseType()
 	model.DB = db
 	common.SetMainDatabaseType(kind)
+	// The console caches are per process; a new database starts empty.
+	InvalidateConsoleCaches()
+	resetBaselineDataCache()
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
+		InvalidateConsoleCaches()
+		resetBaselineDataCache()
 	})
 	t.Setenv(DataKeyEnv, testDataKey)
 }
@@ -4094,7 +4101,7 @@ func TestDepsAndReferenceSources(t *testing.T) {
 		ref *model.FpReference
 		key string
 	}{
-		{&model.FpReference{Id: 6, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI}, "Reference {{id}} has no API key"},
+		{&model.FpReference{Id: 6, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI}, "No API key for {{source}}: add one under Vendor keys"},
 		{&model.FpReference{Id: 7, SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, APIKeyEnc: sealed, ProviderOnly: "[anthropic"}, "The provider list of reference {{id}} is not valid JSON"},
 		{&model.FpReference{Id: 8, SourceType: SourceTypeOpenRouter, Vendor: VendorAnthropic, ChannelId: 99, ProviderOnly: `["anthropic"]`}, "Reference channel {{id}} was not found"},
 		{&model.FpReference{Id: 9, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, BaseURL: "https://api.openai.com.evil.example", APIKeyEnc: sealed}, "Base URL host must be {{host}} for this source"},
@@ -5098,7 +5105,9 @@ func TestRegistrationRefusals(t *testing.T) {
 
 	_, changed := f.startRun(t, f.options)
 	for _, id := range []int64{f.target.Id, f.disc.Id} {
-		assert.ErrorIs(t, model.DeleteFpReference(id), model.ErrFpReferenceInUse, "reference %d", id)
+		key, params := fpMessageKey(t, model.DeleteFpReference(id))
+		assert.Equal(t, [3]any{model.ErrFpReferenceRunActive.Key, id, changed.Id}, [3]any{key, params["id"], params["run"]},
+			"reference %d names the run that blocks it", id)
 	}
 	f.target.PriceOutputPerM = 12
 	require.NoError(t, model.SaveFpReference(f.target))
@@ -7794,7 +7803,7 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+36, fieldCount)
+	assert.Equal(t, 38+36+7, fieldCount, "with the seven quick-check settings")
 	assert.False(t, s.PublicStatusEnabled, "the model status page is closed to users by default")
 	assert.Equal(t, [3]any{0.25, "corpus", ""}, [3]any{s.FillerRatio, s.FillerSource, s.FillerCorpusVersion}, "the filler defaults")
 
@@ -7988,8 +7997,8 @@ func TestPhase2ModelQueries(t *testing.T) {
 		run := model.FpRun{Kind: model.FpRunKindE2E, ModelKey: "model-a", AuditTargetId: target.Id}
 		require.NoError(t, model.CreateFpRun(&run))
 		key, params = fpMessageKey(t, model.DeleteFpAuditTarget(target.Id))
-		assert.Equal(t, model.ErrFpAuditTargetBusy.Key, key)
-		assert.Equal(t, target.Id, params["id"])
+		assert.Equal(t, model.ErrFpAuditTargetDeleteBusy.Key, key)
+		assert.Equal(t, map[string]any{"id": target.Id, "name": "model-a", "run": run.Id}, params, "the refusal names the site name and the run")
 		cancelled, err := model.CancelFpRun(run.Id, "cancelled")
 		require.NoError(t, err)
 		require.True(t, cancelled)
@@ -13745,11 +13754,11 @@ func TestBudgetLedger(t *testing.T) {
 	} {
 		caps := CurrentBudgetCaps(&operation_setting.FingerprintSetting{BudgetUnit: c.unit, DailyE2EUSDBudget: 5, DailyReferenceUSDBudget: 2,
 			DailyE2ETokenBudget: c.tokens, DailyReferenceTokenBudget: c.tokens})
-		assert.Equal(t, BudgetCaps{Unit: c.unit, E2E: c.e2e, Reference: c.reference}, caps, "%s %d", c.unit, c.tokens)
+		assert.Equal(t, BudgetCaps{Unit: c.unit, E2E: c.e2e, Reference: c.reference, Quick: Amount{Tokens: 300_000}}, caps, "%s %d", c.unit, c.tokens)
 	}
 	caps := CurrentBudgetCaps(operation_setting.GetFingerprintSetting())
 	assert.Equal(t, BudgetCaps{Unit: operation_setting.FingerprintBudgetUnitUSD, E2E: Amount{Tokens: 1000, USD: 5},
-		Reference: Amount{Tokens: 400, USD: 2}}, caps, "the defaults are in USD")
+		Reference: Amount{Tokens: 400, USD: 2}, Quick: Amount{Tokens: 300_000, USD: 1}}, caps, "the defaults are in USD; the quick pool in both units")
 	// Admission in USD on day 6: $2.60 spent leaves no room for a scheduled
 	// $1.20 under the usable 3.75; a confirm is always admitted, and its
 	// notice states the overdraft in cents rounded up.
@@ -14218,6 +14227,10 @@ func newAuditStartFixtureWith(t *testing.T, edit func(def *MethodDefinition)) *a
 func (f *auditStartFixture) setData(t *testing.T, data map[string]any) {
 	t.Helper()
 	require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"data": testJSON(t, data)}))
+	// Production never rewrites an active baseline's data; the fixture
+	// does, so it drops what the console decoded.
+	resetBaselineDataCache()
+	InvalidateConsoleCaches()
 }
 
 // openLog creates the log, which logs the method and the baseline, and
@@ -15813,6 +15826,9 @@ func TestRelayTargets(t *testing.T) {
 		require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
 		warnings := func() []string {
 			t.Helper()
+			// The overview is cached for 10 seconds; the writes below go
+			// around the admin API, which would drop the cache.
+			InvalidateConsoleCaches()
 			overview, err := BuildAdminOverview(ctx, now)
 			require.NoError(t, err)
 			return overview.Warnings
@@ -24402,4 +24418,1129 @@ func TestPassiveAlarmActions(t *testing.T) {
 	assert.Equal(t, AuditGateAccountMissing, statistic["skip"])
 	require.NoError(t, model.DB.Model(&model.FpRun{}).Where("kind = ?", model.FpRunKindConfirm).Count(&confirms).Error)
 	assert.Equal(t, int64(1), confirms)
+}
+
+// ---------------------------------------------------------------------------
+// Simpler setup and key-less quick checks
+// ---------------------------------------------------------------------------
+
+// easyDeps installs d over the configured dependencies for one test.
+func easyDeps(t *testing.T, edit func(d *Deps)) {
+	t.Helper()
+	previous := configuredDeps.Load()
+	t.Cleanup(func() { configuredDeps.Store(previous) })
+	d := Deps{}
+	if previous != nil {
+		d = *previous
+	}
+	edit(&d)
+	Configure(d)
+}
+
+// easyJSONResponse is a 200 JSON answer.
+func easyJSONResponse(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+// TestVendorKeys checks root's vendor keys: sealed at rest with a hint of
+// the last four characters, never in a view, the reference key order
+// (own, channel, vendor, refusal), readability under another data key, and
+// the free check that sends the key only in its header and stores the
+// status (OWASP ASVS 5.0.0 V13 secret management, V16 logging).
+func TestVendorKeys(t *testing.T) {
+	useTestDatabase(t)
+	_, err := SetVendorKey("openrouter", " ab ", 1)
+	key, _ := fpMessageKey(t, err)
+	assert.Equal(t, "The API key must be 8 to 1024 characters without spaces", key)
+	_, err = SetVendorKey("mistral", testAPIKey, 1)
+	key, _ = fpMessageKey(t, err)
+	assert.Equal(t, "Unknown key source {{source}}", key)
+
+	row, err := SetVendorKey("openrouter", " "+testAPIKey+" ", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "…cdef", row.KeyHint)
+	stored, err := model.GetFpVendorKey("openrouter")
+	require.NoError(t, err)
+	assert.NotContains(t, stored.KeyEnc, testAPIKey, "sealed at rest")
+	plain, ok, err := VendorKey("openrouter")
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{testAPIKey, true}, [2]any{plain, ok})
+
+	// Reference key order: own sealed key, then the vendor key, else refused.
+	direct := &model.FpReference{Id: 1, ModelKey: "m", SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle, ProviderOnly: `["google-ai-studio"]`}
+	cfg, err := ReferenceDirectConfig(direct)
+	require.NoError(t, err)
+	assert.Equal(t, testAPIKey, cfg.APIKey, "no own key: the OpenRouter vendor key")
+	own, err := Seal([]byte("sk-own-0123456789"))
+	require.NoError(t, err)
+	direct.APIKeyEnc = own
+	cfg, err = ReferenceDirectConfig(direct)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-own-0123456789", cfg.APIKey, "the reference's own key wins")
+	_, err = ReferenceDirectConfig(&model.FpReference{Id: 2, SourceType: SourceTypeOfficial, Vendor: VendorAnthropic})
+	key, params := fpMessageKey(t, err)
+	assert.Equal(t, [2]any{"No API key for {{source}}: add one under Vendor keys", "anthropic"}, [2]any{key, params["source"]})
+	require.NoError(t, model.SaveFpReference(&model.FpReference{ModelKey: "m", SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle, Enabled: true}))
+	assert.Equal(t, "vendor", ReferenceKeySource(&model.FpReference{SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle}, map[string]bool{"openrouter": true}))
+	assert.Equal(t, "none", ReferenceKeySource(&model.FpReference{SourceType: SourceTypeOfficial, Vendor: VendorGoogle}, map[string]bool{"openrouter": true}))
+
+	views, err := ListVendorKeyViews()
+	require.NoError(t, err)
+	require.Len(t, views, 4)
+	assert.Equal(t, []string{"openrouter", "openai", "anthropic", "google"}, []string{views[0].Source, views[1].Source, views[2].Source, views[3].Source})
+	assert.Equal(t, [3]any{true, int64(1), true}, [3]any{views[0].Configured, views[0].ReferencesUsing, *views[0].Readable})
+	assert.NotContains(t, testJSON(t, views), testAPIKey, "a view never carries the key")
+	t.Setenv(DataKeyEnv, strings.Repeat("cd", 32))
+	views, err = ListVendorKeyViews()
+	require.NoError(t, err)
+	assert.False(t, *views[0].Readable, "another node's data key cannot open it")
+	assert.False(t, VendorKeysReadable(views))
+	t.Setenv(DataKeyEnv, testDataKey)
+
+	// The check: the key only in its header, the status stored.
+	var seen []*http.Request
+	answers := map[string]func() (*http.Response, error){}
+	easyDeps(t, func(d *Deps) {
+		d.HTTPClient = &http.Client{Transport: e2eRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seen = append(seen, r)
+			return answers[r.URL.Host]()
+		})}
+	})
+	_, err = SetVendorKey("anthropic", "sk-ant-0123456789", 1)
+	require.NoError(t, err)
+	_, err = SetVendorKey("google", "AIza-0123456789", 1)
+	require.NoError(t, err)
+	answers["openrouter.ai"] = func() (*http.Response, error) { return easyJSONResponse(200, `{}`), nil }
+	answers["api.anthropic.com"] = func() (*http.Response, error) { return easyJSONResponse(401, `{"error":{}}`), nil }
+	answers["generativelanguage.googleapis.com"] = func() (*http.Response, error) { return nil, errors.New("dial: timeout") }
+	for source, want := range map[string]string{"openrouter": VendorKeyCheckOK, "anthropic": VendorKeyCheckUnauthorized, "google": VendorKeyCheckUnreachable} {
+		result, err := CheckVendorKey(context.Background(), source)
+		require.NoError(t, err, source)
+		assert.Equal(t, want, result.Status, source)
+		row, err := model.GetFpVendorKey(source)
+		require.NoError(t, err)
+		assert.Equal(t, want, row.LastCheckStatus, source)
+	}
+	for _, r := range seen {
+		assert.Empty(t, r.URL.RawQuery, "never a key in the URL")
+		switch r.URL.Host {
+		case "openrouter.ai":
+			assert.Equal(t, "Bearer "+testAPIKey, r.Header.Get("Authorization"))
+		case "api.anthropic.com":
+			assert.Equal(t, "sk-ant-0123456789", r.Header.Get("x-api-key"))
+		case "generativelanguage.googleapis.com":
+			assert.Equal(t, "AIza-0123456789", r.Header.Get("x-goog-api-key"))
+		}
+	}
+	_, err = CheckVendorKey(context.Background(), "openai")
+	key, _ = fpMessageKey(t, err)
+	assert.Equal(t, "No API key for {{source}}: add one under Vendor keys", key)
+}
+
+// easyCatalogBody is an OpenRouter model list with the shapes the parser
+// must survive: prices as strings, a missing price, a non-numeric price,
+// an item without an id, and extra members.
+const easyCatalogBody = `{"data":[
+ {"id":"google/gemini-3.8-flash","name":"Google: Gemini 3.8 Flash","created":1764000000,"context_length":1048576,"pricing":{"prompt":"0.0000003","completion":"0.0000025","request":"0"},"extra":{"x":1}},
+ {"id":"google/gemini-3.5-flash-lite","name":"Google: Gemini 3.5 Flash Lite","created":1760000000,"pricing":{"prompt":"0.0000001","completion":"0.0000004"}},
+ {"id":"google/gemini-3.8-flash-lite","created":1763000000,"pricing":{"prompt":"x","completion":"0.0000004"}},
+ {"id":"anthropic/claude-opus-4.7","created":1762000000,"pricing":{"prompt":"0.000015","completion":"0.000075"}},
+ {"id":"anthropic/claude-sonnet-4.7","created":1762000001,"pricing":{"prompt":"0.000003","completion":"0.000015"}},
+ {"name":"no id"}
+]}`
+
+// easyCatalogNet answers the catalog, endpoints and official lists.
+type easyCatalogNet struct {
+	mu       sync.Mutex
+	requests []*http.Request
+	hang     map[string]bool
+	catalog  string
+	// gate, when set, holds the catalog answer until it is closed.
+	gate chan struct{}
+}
+
+func (n *easyCatalogNet) roundTrip(r *http.Request) (*http.Response, error) {
+	n.mu.Lock()
+	n.requests = append(n.requests, r)
+	hang, gate, catalog := n.hang[r.URL.Host], n.gate, n.catalog
+	n.mu.Unlock()
+	if hang {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	switch {
+	case r.URL.Path == "/api/v1/models":
+		if gate != nil {
+			<-gate
+		}
+		return easyJSONResponse(200, catalog), nil
+	case strings.HasSuffix(r.URL.Path, "/endpoints"):
+		if strings.Contains(r.URL.Path, "claude") {
+			return easyJSONResponse(200, `{"data":{"endpoints":[{"provider_name":"Anthropic"},{"tag":"amazon-bedrock"}]}}`), nil
+		}
+		return easyJSONResponse(200, `{"data":{"endpoints":[{"tag":"google-ai-studio"},{"tag":"google-vertex/global"}]}}`), nil
+	case r.URL.Host == "api.anthropic.com":
+		page := r.URL.Query().Get("after_id")
+		next, _ := strconv.Atoi(strings.TrimPrefix(page, "p"))
+		body := fmt.Sprintf(`{"data":[{"id":"claude-opus-4-7"},{"id":"claude-sonnet-4-7"}],"has_more":true,"last_id":"p%d"}`, next+1)
+		return easyJSONResponse(200, body), nil
+	}
+	return easyJSONResponse(404, `{}`), nil
+}
+
+func (n *easyCatalogNet) count(match func(*http.Request) bool) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := 0
+	for _, r := range n.requests {
+		if match(r) {
+			c++
+		}
+	}
+	return c
+}
+
+func useEasyCatalogNet(t *testing.T) *easyCatalogNet {
+	t.Helper()
+	n := &easyCatalogNet{hang: map[string]bool{}, catalog: easyCatalogBody}
+	easyDeps(t, func(d *Deps) { d.HTTPClient = &http.Client{Transport: e2eRoundTripFunc(n.roundTrip)} })
+	resetCatalogCache()
+	t.Cleanup(resetCatalogCache)
+	return n
+}
+
+// TestOpenRouterCatalog checks the catalog client: the defensive parse, the
+// search, the cache and its negative cache, one fetch at a time, no key on
+// the public calls, the endpoints read with and without tag, ids that are
+// never requested, an oversized body refused, and the bounded pagination of
+// an official list.
+func TestOpenRouterCatalog(t *testing.T) {
+	useTestDatabase(t)
+	n := useEasyCatalogNet(t)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { _, _, ok := Catalog(ctx); assert.True(t, ok) })
+	}
+	wg.Wait()
+	models, _, ok := Catalog(ctx)
+	require.True(t, ok)
+	assert.Equal(t, 1, n.count(func(r *http.Request) bool { return r.URL.Path == "/api/v1/models" }), "one fetch for concurrent callers and the cache")
+	require.Len(t, models, 5, "an item without an id is skipped")
+	flash := models[0]
+	assert.Equal(t, [5]any{"google", 0.3, 2.5, true, int64(1048576)}, [5]any{flash.Vendor, math.Round(flash.InputPerM*1e6) / 1e6, math.Round(flash.OutputPerM*1e6) / 1e6, flash.PriceKnown, flash.ContextLength})
+	assert.False(t, models[2].PriceKnown, "a non-numeric price leaves the prices unknown")
+	assert.Empty(t, n.requests[0].Header.Get("Authorization"), "the public list is fetched without a key")
+	found := SearchCatalog(models, "FLASH", "google", 2)
+	assert.Equal(t, []string{"google/gemini-3.8-flash", "google/gemini-3.8-flash-lite"}, []string{found[0].ID, found[1].ID}, "newest first, at most the limit")
+
+	providers, err := EndpointProviders(ctx, "google/gemini-3.8-flash", models)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"google-ai-studio", "google-vertex"}, providers)
+	providers, err = EndpointProviders(ctx, "anthropic/claude-opus-4.7", models)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"anthropic", "amazon-bedrock"}, providers, "provider_name when there is no tag")
+	before := len(n.requests)
+	for _, id := range []string{"google/../../admin", "google/unknown-model", "UPPER/Case"} {
+		_, err := EndpointProviders(ctx, id, models)
+		assert.Error(t, err, id)
+	}
+	assert.Len(t, n.requests, before, "an id outside the pattern or the catalog is never requested")
+
+	// A refresh that fails keeps serving the list it had.
+	catalogState.Lock()
+	catalogState.at = catalogState.at.Add(-catalogTTL - time.Minute)
+	catalogState.Unlock()
+	n.mu.Lock()
+	n.catalog = `{"data":"not a list"}`
+	n.mu.Unlock()
+	models, _, ok = Catalog(ctx)
+	assert.True(t, ok, "the earlier list stays in use")
+	assert.Len(t, models, 5)
+	n.mu.Lock()
+	n.catalog = easyCatalogBody
+	n.mu.Unlock()
+
+	// A caller that gives up (a closed dialog) leaves no failure behind:
+	// the fetch it started finishes for the next caller.
+	resetCatalogCache()
+	gate := make(chan struct{})
+	n.mu.Lock()
+	n.gate = gate
+	n.mu.Unlock()
+	gaveUp, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, ok = Catalog(gaveUp)
+	assert.False(t, ok)
+	close(gate)
+	_, _, ok = Catalog(ctx)
+	assert.True(t, ok, "the shared fetch was not cancelled with its first caller")
+	n.mu.Lock()
+	n.gate = nil
+	n.mu.Unlock()
+
+	// An oversized body is refused, then cached as a failure.
+	resetCatalogCache()
+	n.catalog = `{"data":[` + strings.Repeat(`{"id":"x/y"},`, catalogMaxBody/12) + `{"id":"x/z"}]}`
+	_, _, ok = Catalog(ctx)
+	assert.False(t, ok)
+	n.catalog = easyCatalogBody
+	_, _, ok = Catalog(ctx)
+	assert.False(t, ok, "the failure is cached for five minutes")
+
+	// The Anthropic list stops after five pages.
+	_, err = SetVendorKey("anthropic", "sk-ant-0123456789", 1)
+	require.NoError(t, err)
+	row, err := model.GetFpVendorKey(VendorAnthropic)
+	require.NoError(t, err)
+	ids, err := OfficialModelIDs(ctx, VendorAnthropic, row)
+	require.NoError(t, err)
+	assert.Len(t, ids, 10)
+	assert.Equal(t, 5, n.count(func(r *http.Request) bool { return r.URL.Host == "api.anthropic.com" }))
+}
+
+// TestRealModelOf checks the detection of the real model of a site name.
+func TestRealModelOf(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		upstreams []string
+		model     string
+		evidence  string
+	}{
+		{"[按次]gemini-3.8-flash", nil, "gemini-3.8-flash", SuggestionEvidenceLineTag},
+		{"[正价kiro]claude-opus-4.7", nil, "claude-opus-4.7", SuggestionEvidenceLineTag},
+		{"[正价kiro]claude-opus-4.7", []string{"claude-opus-4-7-20260101"}, "claude-opus-4.7", SuggestionEvidenceChannelMapping},
+		{"[Build]【测试】gemini-3.5-flash@high", nil, "gemini-3.5-flash", SuggestionEvidenceLineTag},
+		{"[x]gemini-3.8-flash", []string{"gemini-3.5-flash", "gemini-3.5-flash", "[x]gemini-3.8-flash"}, "gemini-3.5-flash", SuggestionEvidenceChannelMapping},
+		{"[x]gemini-3.8-flash", []string{"gemini-3.8-flash", "gemini-3.5-flash"}, "gemini-3.8-flash", SuggestionEvidenceLineTag},
+		{"gpt-4o-2024-08-06", nil, "gpt-4o", SuggestionEvidenceName},
+		{"dall-e-3", nil, "dall-e-3", SuggestionEvidenceName},
+	} {
+		model, evidence := RealModelOf(c.name, c.upstreams)
+		assert.Equal(t, [2]string{c.model, c.evidence}, [2]string{model, evidence}, "%s %v", c.name, c.upstreams)
+	}
+	for model, vendor := range map[string]string{"gemini-3.8-flash": VendorGoogle, "claude-opus-4.7": VendorAnthropic, "gpt-5.4": VendorOpenAI,
+		"o3-mini": VendorOpenAI, "dall-e-3": "", "deepseek-v4": ""} {
+		assert.Equal(t, vendor, VendorOf(model), model)
+	}
+}
+
+// TestDiscriminatorRules checks the cheaper same-family model of a claim,
+// with and without the catalog.
+func TestDiscriminatorRules(t *testing.T) {
+	useTestDatabase(t)
+	useEasyCatalogNet(t)
+	models, _, ok := Catalog(context.Background())
+	require.True(t, ok)
+	propose := func(modelKey, vendor string, prices SetupPrices, catalog []CatalogModel, available bool) *SetupProposal {
+		p := &SetupProposal{ModelKey: modelKey, Vendor: vendor, SourceType: SourceTypeOpenRouter, Prices: prices, Blockers: []string{}}
+		proposeDiscriminator(context.Background(), p, nil, proposeKeys{}, catalog, available, &hostSkip{failed: map[string]bool{}})
+		return p
+	}
+	p := propose("gemini-3.8-flash", VendorGoogle, SetupPrices{InputPerM: 0.3, OutputPerM: 2.5, Known: true}, models, true)
+	require.NotNil(t, p.Discriminator)
+	assert.Equal(t, [3]string{"gemini-3.5-flash-lite", "google/gemini-3.5-flash-lite", "flash_to_flash_lite"},
+		[3]string{p.Discriminator.ModelKey, p.Discriminator.UpstreamModel, p.Discriminator.Rule}, "the newest other flash-lite with a known price")
+	p = propose("claude-opus-4.7", VendorAnthropic, SetupPrices{InputPerM: 15, OutputPerM: 75, Known: true}, models, true)
+	assert.Equal(t, [2]string{"claude-sonnet-4.7", "opus_to_sonnet"}, [2]string{p.Discriminator.ModelKey, p.Discriminator.Rule})
+	p = propose("claude-sonnet-4.7", VendorAnthropic, SetupPrices{InputPerM: 3, OutputPerM: 15, Known: true}, models, true)
+	assert.Nil(t, p.Discriminator)
+	assert.Contains(t, p.Blockers, SetupBlockerNoDiscriminator, "no cheaper Claude in the catalog")
+	p = propose("gemini-3.8-flash", VendorGoogle, SetupPrices{}, nil, false)
+	assert.Equal(t, "gemini-3.8-flash-lite", p.Discriminator.ModelKey, "without a catalog only the first candidate's name")
+	assert.Contains(t, p.Blockers, SetupBlockerPriceUnknown)
+	p = propose("gpt-5.4", VendorOpenAI, SetupPrices{}, nil, false)
+	assert.Equal(t, [2]string{"gpt-5.4-mini", "gpt_to_mini"}, [2]string{p.Discriminator.ModelKey, p.Discriminator.Rule})
+}
+
+// TestProposeSetup checks one-click proposals: OpenRouter without a Google
+// key, the official source with an Anthropic key, bracketed names that the
+// Gemini path cannot carry, reuse of an existing reference, and a dead
+// catalog host that costs one deadline, not minutes.
+// The setup's next step follows what the server accepts: InitLog refuses
+// while audits are off, so the master switch comes before the log.
+func TestSetupNextStepOrder(t *testing.T) {
+	ready := setupFacts{dataKeyOK: true, e2eReady: true, account: true, funded: true, haveSource: true, methodReady: true, logKeysOK: true}
+	cases := []struct {
+		name          string
+		enabled, init bool
+		want          string
+	}{
+		{"keys ready, audits off", false, false, SetupStepEnable},
+		{"audits on, log not initialized", true, false, SetupStepLogInit},
+		{"audits on, log initialized", true, true, SetupStepDone},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := ready
+			f.enabled, f.logInitialized = c.enabled, c.init
+			assert.Equal(t, c.want, summarizeSetup(f).NextStep)
+		})
+	}
+	f := ready
+	f.logKeysOK = false
+	assert.Equal(t, SetupStepLogKeys, summarizeSetup(f).NextStep, "the key files come before the switch")
+}
+
+func TestProposeSetup(t *testing.T) {
+	useTestDatabase(t)
+	n := useEasyCatalogNet(t)
+	easyDeps(t, func(d *Deps) {
+		d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) { return nil, nil }
+	})
+	ctx := context.Background()
+	_, err := SetVendorKey("openrouter", testAPIKey, 1)
+	require.NoError(t, err)
+	_, err = SetVendorKey("anthropic", "sk-ant-0123456789", 1)
+	require.NoError(t, err)
+
+	out, err := ProposeSetup(ctx, []string{"[按次]gemini-3.8-flash", "[Build]gemini-3.8-flash", "dall-e-3", "[按次]gemini-3.8-flash", "bad name"}, "")
+	require.NoError(t, err)
+	require.True(t, out.Catalog.Available)
+	require.Len(t, out.Proposals, 1)
+	gemini := out.Proposals[0]
+	assert.Equal(t, [5]any{"gemini-3.8-flash", SourceTypeOpenRouter, SetupSourceNoOfficialKey, "google/gemini-3.8-flash", true},
+		[5]any{gemini.ModelKey, gemini.SourceType, gemini.SourceReason, gemini.UpstreamModel, *gemini.ProviderOK})
+	assert.Equal(t, []string{"[按次]gemini-3.8-flash", "[Build]gemini-3.8-flash"}, gemini.Names)
+	assert.Empty(t, gemini.Blockers)
+	assert.Equal(t, "vendor", gemini.Reference.KeySource)
+	assert.ElementsMatch(t, []SetupSkipped{{"dall-e-3", SetupSkipVendorUnsupported}, {"[按次]gemini-3.8-flash", SetupSkipDuplicate},
+		{"bad name", SetupSkipNameInvalid}}, out.Skipped)
+
+	_, err = SetVendorKey("google", "AIza-0123456789", 1)
+	require.NoError(t, err)
+	out, err = ProposeSetup(ctx, []string{"[按次]gemini-3.8-flash"}, "")
+	require.NoError(t, err)
+	assert.Equal(t, [2]string{SourceTypeOpenRouter, SetupSourceGeminiNamesChat}, [2]string{out.Proposals[0].SourceType, out.Proposals[0].SourceReason},
+		"a Google key cannot carry bracketed names on the Gemini path")
+
+	out, err = ProposeSetup(ctx, []string{"[正价kiro]claude-opus-4.7"}, "")
+	require.NoError(t, err)
+	claude := out.Proposals[0]
+	assert.Equal(t, [4]any{SourceTypeOfficial, SetupSourceOfficialKey, "claude-opus-4-7", "claude-sonnet-4.7"},
+		[4]any{claude.SourceType, claude.SourceReason, claude.UpstreamModel, claude.Discriminator.ModelKey})
+	assert.Equal(t, "claude-sonnet-4-7", claude.Discriminator.UpstreamModel, "the discriminator's id on the official list")
+
+	existing := &model.FpReference{ModelKey: "gemini-3.8-flash", SourceType: SourceTypeOpenRouter, Vendor: VendorGoogle, Role: model.FpReferenceRoleReference,
+		Enabled: true, PriceInputPerM: 0.3, PriceOutputPerM: 2.5}
+	require.NoError(t, model.SaveFpReference(existing))
+	out, err = ProposeSetup(ctx, []string{"[Build]gemini-3.8-flash"}, "")
+	require.NoError(t, err)
+	assert.Equal(t, [3]any{SetupSourceExistingReference, existing.Id, true}, [3]any{out.Proposals[0].SourceReason, out.Proposals[0].Reference.ID, out.Proposals[0].Reference.Exists})
+
+	// A host that hangs until its request is cancelled: the proposal
+	// still answers (here at the caller's shorter deadline), the catalog
+	// unavailable and the lookups skipped.
+	resetCatalogCache()
+	n.mu.Lock()
+	n.hang["openrouter.ai"] = true
+	n.mu.Unlock()
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err = ProposeSetup(short, []string{"[按次]gemini-3.5-flash"}, "")
+	require.NoError(t, err)
+	assert.False(t, out.Catalog.Available)
+	assert.Nil(t, out.Proposals[0].ProviderOK)
+	assert.Contains(t, out.Proposals[0].Blockers, SetupBlockerCatalogUnavailable)
+}
+
+// easyCountStatements counts the statements DB runs from now on.
+func easyCountStatements(t *testing.T) func() int {
+	t.Helper()
+	var n atomic.Int32
+	count := func(*gorm.DB) { n.Add(1) }
+	name := "test:easy_count_" + strings.ReplaceAll(t.Name(), "/", "_")
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(name, count))
+	require.NoError(t, model.DB.Callback().Row().Before("gorm:row").Register(name, count))
+	require.NoError(t, model.DB.Callback().Raw().Before("gorm:raw").Register(name, count))
+	require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register(name, count))
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(name, count))
+	t.Cleanup(func() {
+		_ = model.DB.Callback().Query().Remove(name)
+		_ = model.DB.Callback().Row().Remove(name)
+		_ = model.DB.Callback().Raw().Remove(name)
+		_ = model.DB.Callback().Create().Remove(name)
+		_ = model.DB.Callback().Update().Remove(name)
+	})
+	return func() int { return int(n.Swap(0)) }
+}
+
+// easySeedTargets seeds n audited models: a reference, an active baseline
+// with data and active batches, a target each, and the default group's
+// audit account.
+func easySeedTargets(t *testing.T, version string, n int) {
+	t.Helper()
+	for i := range n {
+		key := fmt.Sprintf("easy-model-%02d", i)
+		ref := &model.FpReference{ModelKey: key, SourceType: SourceTypeOfficial, Vendor: VendorOpenAI, Enabled: true, PriceInputPerM: 2, PriceOutputPerM: 8}
+		require.NoError(t, model.SaveFpReference(ref))
+		data := testBaselineData(t, key)
+		data["method_version"] = version
+		var kbf, fc []string
+		for j := range 2 {
+			for _, layer := range []string{LayerKBF, LayerFC} {
+				id := fmt.Sprintf("%s-%s-%d", key, layer, j)
+				require.NoError(t, model.DB.Create(&model.FpProbeBatch{BatchId: id, Layer: layer, ModelKey: key, Status: model.FpBatchStatusActive,
+					ActivatedAt: logTestNow - 100, CommitLogIndex: model.FpLogIndexNone, RevealLogIndex: model.FpLogIndexNone}).Error)
+				if layer == LayerKBF {
+					kbf = append(kbf, id)
+				} else {
+					fc = append(fc, id)
+				}
+			}
+		}
+		data["kbf"].(map[string]any)["batch_ids"] = kbf
+		data["fc"].(map[string]any)["batch_ids"] = fc
+		require.NoError(t, model.CreateFpBaseline(model.DB, &model.FpBaseline{ModelKey: key, SourceType: SourceTypeOfficial, ReferenceId: ref.Id,
+			MethodVersion: version, CapturedAt: logTestNow - 500, Status: model.FpBaselineStatusActive, Data: model.LongText(testJSON(t, data)),
+			LogIndex: model.FpLogIndexNone}))
+		require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: key, PublicName: "[x]" + key, Enabled: true}))
+	}
+}
+
+// TestConsoleReadsUseFixedQueryCounts checks that every console read runs
+// a number of statements that does not grow with the site names, within
+// its ceiling: a remote database pays a round trip per statement.
+func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
+	counts := map[int]map[string]int{}
+	for _, n := range []int{2, 12} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			useTestDatabase(t)
+			easyDeps(t, func(d *Deps) {
+				d.Now = func() time.Time { return time.Unix(logTestNow, 0) }
+				d.AuditGroupCheck = func(string, string) error { return nil }
+				d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) { return nil, nil }
+			})
+			require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
+			method, err := ActivateMethod(CurrentMethodDefinition(nil), logTestNow-1000)
+			require.NoError(t, err)
+			easySeedTargets(t, method.Version, n)
+			require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 7, TokenId: 9, AccountGroup: auditDefaultGroup, TokenGroup: auditDefaultGroup,
+				ActiveGroup: fpTestActiveGroup(auditDefaultGroup), Status: model.FpAuditAccountStatusActive}).Error)
+			require.NoError(t, model.DB.Create(&model.FpAuditTarget{ModelKey: "easy-pending", PublicName: "easy-pending", BaselineModelKey: "easy-model-00",
+				PendingEnable: true, ModelKeyFold: model.FpFoldedKeyHash("easy-pending"), PublicNameFold: model.FpFoldedKeyHash("easy-pending")}).Error)
+			statements := easyCountStatements(t)
+			counted := map[string]int{}
+			reset := func() {
+				InvalidateConsoleCaches()
+				baselineDataCache.Lock()
+				baselineDataCache.data, baselineDataCache.order = nil, nil
+				baselineDataCache.Unlock()
+				baselineTokensCache.Clear()
+				statements()
+			}
+			reset()
+			_, err = BuildAdminOverview(context.Background(), logTestNow)
+			require.NoError(t, err)
+			counted["status"] = statements()
+			reset()
+			models, err := AuditedModels(logTestNow)
+			require.NoError(t, err)
+			require.Len(t, models, n)
+			counted["audited_models"] = statements()
+			reset()
+			views, err := AuditTargetViews(logTestNow, false)
+			require.NoError(t, err)
+			require.Len(t, views, n+1)
+			assert.True(t, views[n].Ready, "the pending target's baseline is ready")
+			counted["audit_targets"] = statements()
+			reset()
+			_, err = TargetBudgets()
+			require.NoError(t, err)
+			counted["budget"] = statements()
+			reset()
+			_, err = LatestQuickChecks(logTestNow, true)
+			require.NoError(t, err)
+			counted["quick_latest"] = statements()
+			reset()
+			setup, err := BuildSetupStatus(context.Background())
+			require.NoError(t, err)
+			assert.True(t, setup.HaveSource, "the seeded references are a source without any vendor key")
+			counted["setup"] = statements()
+			reset()
+			result, err := EnableReadyTargets(nil, logTestNow)
+			require.NoError(t, err)
+			assert.Len(t, result.Enabled, 1)
+			counted["enable_ready"] = statements()
+			reset()
+			names := make([]string, 0, 150)
+			for i := range 150 {
+				names = append(names, fmt.Sprintf("[bulk]easy-new-%03d", i))
+			}
+			bulk, err := BulkAddTargets(BulkAddRequest{Names: names, Relay: true}, logTestNow)
+			require.NoError(t, err)
+			require.Len(t, bulk.Created, 150)
+			counted["bulk_150"] = statements()
+
+			// A quick-check estimate of every site name on the channel path:
+			// the channels of all names are read at once, the price comes
+			// from memory, and only these targets' latest checks are read.
+			require.NoError(t, model.DB.Create(&model.Channel{Id: 7, Name: "kiro-7", Status: common.ChannelStatusEnabled, Group: "default"}).Error)
+			easyDeps(t, func(d *Deps) {
+				d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) { return []ChannelCandidate{{ID: 7, Type: 1}}, nil }
+				d.SitePrice = func(string, string, string) (SitePrice, error) {
+					return SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}, nil
+				}
+			})
+			targets, err := model.ListFpAuditTargets(false)
+			require.NoError(t, err)
+			var targetIDs []int64
+			for _, target := range targets {
+				targetIDs = append(targetIDs, target.Id)
+			}
+			reset()
+			est, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: targetIDs, Path: "channels", CheckSet: "lite"}, logTestNow)
+			require.NoError(t, err)
+			require.Len(t, est.Items, len(targetIDs))
+			assert.Equal(t, 1, est.Items[0].Channels)
+			counted["quick_estimate"] = statements()
+
+			// Starting checks of n names re-reads their active checks once,
+			// whatever the number of rows it inserts.
+			setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+			startEst, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: targetIDs[:n], Path: "channels", CheckSet: "lite"}, logTestNow)
+			require.NoError(t, err)
+			reset()
+			started, err := StartQuickChecks(QuickCheckStartRequest{TargetIDs: targetIDs[:n], Path: "channels", CheckSet: "lite",
+				ConfirmUSD: startEst.TotalUSD}, 1, logTestNow)
+			require.NoError(t, err)
+			assert.Len(t, started.CheckIDs, n)
+			counted["quick_start"] = statements()
+			counts[n] = counted
+		})
+	}
+	// quick_latest reads the target names too (rows of deleted targets are
+	// left out): three quick-check reads and one of the targets.
+	ceilings := map[string]int{"status": 24, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
+		"enable_ready": 13, "bulk_150": 12 + 2, "quick_estimate": 8, "quick_start": 12}
+	t.Logf("statements per read, 2 and 12 site names: %v / %v", counts[2], counts[12])
+	for read, ceiling := range ceilings {
+		assert.Equal(t, counts[2][read], counts[12][read], "%s does not grow with the site names", read)
+		assert.LessOrEqual(t, counts[12][read], ceiling, read)
+	}
+}
+
+// easyChannelExecutor answers quick-check probes as a channel serving a
+// model with the given tokenizer vector would, behind a relay adding pad
+// tokens to every request.
+type easyChannelExecutor struct {
+	mu      sync.Mutex
+	vector  map[quickcheck.ProbeID]int
+	pad     int
+	sent    []quickcheck.ProbeID
+	noUsage bool
+	// failStatus, when set, is the status of every answer (without usage).
+	failStatus int
+	onSend     func(n int)
+	panicAt    int
+	byPrompt   map[string]quickcheck.ProbeID
+}
+
+func newEasyChannelExecutor(vector map[quickcheck.ProbeID]int, pad int) *easyChannelExecutor {
+	e := &easyChannelExecutor{vector: vector, pad: pad, byPrompt: map[string]quickcheck.ProbeID{}}
+	for _, id := range quickcheck.TokenizerPlan(quickcheck.NewClaim("gemini-3.8-flash"), quickcheck.SetStandard) {
+		e.byPrompt[quickcheck.ProbeOf(id).Prompt] = id
+	}
+	return e
+}
+
+func (e *easyChannelExecutor) Do(_ context.Context, req ProbeRequest) (ProbeResponse, error) {
+	e.mu.Lock()
+	id := e.byPrompt[req.Messages[0].Content]
+	e.sent = append(e.sent, id)
+	n := len(e.sent)
+	e.mu.Unlock()
+	if e.panicAt > 0 && n == e.panicAt {
+		panic("synthetic answer text 9c1e")
+	}
+	if e.onSend != nil {
+		e.onSend(n)
+	}
+	if e.failStatus != 0 {
+		return ProbeResponse{Status: e.failStatus, RequestSent: true, Body: []byte(`{"error":{"message":"upstream failed"}}`)}, nil
+	}
+	resp := ProbeResponse{Status: 200, Body: []byte(`{"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}`)}
+	if !e.noUsage {
+		in, out := 60+e.pad+e.vector[id], 3
+		resp.Usage = ProbeUsage{Input: &in, Output: &out}
+	}
+	return resp, nil
+}
+
+// easyQuickFixture is one site name served by channels 7 and 8, its target
+// marked for quick checks, the channel executor and the site price.
+type easyQuickFixture struct {
+	target    *model.FpAuditTarget
+	executors map[int]*easyChannelExecutor
+	price     SitePrice
+}
+
+func newEasyQuickFixture(t *testing.T, mapping8 string) *easyQuickFixture {
+	t.Helper()
+	useTestDatabase(t)
+	f := &easyQuickFixture{executors: map[int]*easyChannelExecutor{}, price: SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}}
+	for _, id := range []int{7, 8} {
+		ch := &model.Channel{Id: id, Name: fmt.Sprintf("kiro-%d", id), Status: common.ChannelStatusEnabled, Group: "default"}
+		if id == 8 && mapping8 != "" {
+			ch.ModelMapping = &mapping8
+		}
+		require.NoError(t, model.DB.Create(ch).Error)
+		f.executors[id] = newEasyChannelExecutor(geminiTestVector(), 4000)
+	}
+	easyDeps(t, func(d *Deps) {
+		d.Now = time.Now
+		d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) {
+			return []ChannelCandidate{{ID: 7, Type: 1, Priority: 1}, {ID: 8, Type: 1}}, nil
+		}
+		d.NewChannelExecutor = func(id int) (ProbeExecutor, error) { return f.executors[id], nil }
+		d.SitePrice = func(string, string, string) (SitePrice, error) { return f.price, nil }
+		d.AuditGroupCheck = func(string, string) error { return nil }
+	})
+	setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+	f.target = &model.FpAuditTarget{ModelKey: "[按次]gemini-3.8-flash", QuickCheck: true}
+	require.NoError(t, model.CreateFpAuditTarget(f.target))
+	resetQuickTaskCache()
+	return f
+}
+
+// geminiTestVector is the engine's Gemini 3.x vector on the 18 probes.
+func geminiTestVector() map[quickcheck.ProbeID]int {
+	g3 := map[quickcheck.ProbeID]int{"bedrock_probe": -4, "cap_letter_count": -25, "cap_needle_tiny": 6, "cap_reverse_words": -19,
+		"cap_tower_of_hanoi": 0, "identity_style_en": -10, "identity_style_zh_tw": -20, "ling_kr_num": -25, "tok_count_num": -15,
+		"tok_edge_zwj": -19, "tok_self_knowledge": -30, "tok_split_word": -11, "zh_creator_plain": -17}
+	return g3
+}
+
+func (f *easyQuickFixture) start(t *testing.T, path, set string) []int64 {
+	t.Helper()
+	now := time.Now().Unix()
+	est, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: path, CheckSet: set}, now)
+	require.NoError(t, err)
+	result, err := StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: path, CheckSet: set, ConfirmUSD: est.TotalUSD,
+		ConfirmUnknownPrice: true}, 1, now)
+	require.NoError(t, err)
+	return result.CheckIDs
+}
+
+func quickRow(t *testing.T, id int64) *model.FpQuickCheck {
+	t.Helper()
+	q, err := model.GetFpQuickCheck(id)
+	require.NoError(t, err)
+	return q
+}
+
+func quickPool(t *testing.T) model.FpBudgetDay {
+	t.Helper()
+	day := BudgetDayStart(time.Now().Unix())
+	days, err := model.ListFpBudgetDays(day, day)
+	require.NoError(t, err)
+	for _, d := range days {
+		if d.Pool == model.FpBudgetPoolQuick {
+			return d
+		}
+	}
+	return model.FpBudgetDay{}
+}
+
+// TestQuickCheckRunner runs quick checks with fake channels: the estimate
+// and its refusals, a full channel-path check with the claim of each
+// channel's own mapping, settlement into pool quick exactly once, a check
+// stopped after a usage-less first request, the padding projection that
+// stops a manual check, a cancel and a panic mid-run, the stale sweep, the
+// daily plan (once per day, never an unknown price), retention, and that
+// nothing reaches fp_runs, the log or a model status.
+func TestQuickCheckRunner(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("estimate and refusals", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		now := time.Now().Unix()
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+		require.NoError(t, err)
+		require.Len(t, est.Items, 1)
+		item := est.Items[0]
+		assert.Equal(t, [5]any{2, 24, "per_call", true, "gemini-3.8-flash"}, [5]any{item.Channels, item.RequestsMax, item.PriceBasis, item.EstimateKnown, item.ClaimedModel})
+		assert.InDelta(t, 24*0.05, est.TotalUSD, 1e-9)
+		site, err := EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "site", CheckSet: "lite"}, now)
+		require.NoError(t, err)
+		assert.Equal(t, QuickSkipNoAuditAccount, site.Items[0].Skip, "the site path needs the audit account")
+
+		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 0.5}, 1, now)
+		key, params := fpMessageKey(t, err)
+		assert.Equal(t, [2]any{"The estimate changed to {{amount}} USD; confirm again", "1.20"}, [2]any{key, params["amount"]})
+		f.price = SitePrice{Basis: SitePriceUnknown}
+		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 0}, 1, now)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, "{{count}} names have no price estimate; confirm them explicitly", key)
+		f.price = SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1"})
+		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 1.2}, 1, now)
+		key, _ = fpMessageKey(t, err)
+		assert.Equal(t, "Not enough quick-check budget today: {{left}} USD left, {{needed}} USD needed", key)
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+
+		// The token cap bounds only the checks without a price: a priced
+		// check's worst case (the padding allowance on every request) is
+		// far above a small token cap and still fits; an unpriced one is
+		// refused in tokens, and raising the USD cap is not offered.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_token_budget": "1000"})
+		est, err = EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{true, 0.0}, [2]any{est.FitsToday, est.RaiseCapToUSD}, "a priced check is bounded by the USD cap")
+		f.price = SitePrice{Basis: SitePriceUnknown}
+		est, err = EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{false, 0.0}, [2]any{est.FitsToday, est.RaiseCapToUSD}, "an unpriced check is bounded by the token cap")
+		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 0,
+			ConfirmUnknownPrice: true}, 1, now)
+		key, params = fpMessageKey(t, err)
+		assert.Equal(t, "Not enough quick-check token budget today: {{left}} tokens left, {{needed}} tokens needed", key)
+		assert.EqualValues(t, 1000, params["left"])
+		// A price of 0 (a free model, a group ratio of 0) books nothing
+		// while the upstream still bills the operator: it counts as
+		// unknown, so the token cap bounds it.
+		for _, free := range []SitePrice{{Basis: SitePricePerCall}, {Basis: SitePriceTokens}} {
+			f.price = free
+			est, err = EstimateQuickChecks(QuickCheckEstimateRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite"}, now)
+			require.NoError(t, err)
+			assert.Equal(t, [4]any{SitePriceUnknown, false, 1, false}, [4]any{est.Items[0].PriceBasis, est.Items[0].EstimateKnown,
+				est.UnknownPriceNames, est.FitsToday}, free.Basis)
+		}
+		f.price = SitePrice{Basis: SitePricePerCall, PerCallUSD: 0.05}
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_token_budget": "0"})
+
+		ids := f.start(t, "channels", "lite")
+		assert.Len(t, ids, 2)
+		_, err = StartQuickChecks(QuickCheckStartRequest{TargetIDs: []int64{f.target.Id}, Path: "channels", CheckSet: "lite", ConfirmUSD: 1.2}, 1, now)
+		key, params = fpMessageKey(t, err)
+		assert.Equal(t, [2]any{"Already being checked", QuickSkipAlreadyQueued}, [2]any{key, params["reason"]},
+			"a double click never pays twice, and the refusal is a sentence, not a code")
+	})
+
+	t.Run("a cancel right after the claim", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		ids := f.start(t, "channels", "lite")
+		claimed, err := model.ClaimDueFpQuickCheck(time.Now().Unix())
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		cancelled, err := CancelQuickCheck(claimed.Id)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		assert.Zero(t, quickRow(t, claimed.Id).SettledAt, "a running check is settled by its runner, not by the cancel")
+		admitted, err := admitQuickCheck(claimed, Amount{Tokens: 1000, USD: 0.6}, SitePricePerCall, time.Now().Unix())
+		require.NoError(t, err)
+		assert.False(t, admitted)
+		row := quickRow(t, claimed.Id)
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusCancelled, int64(0), 0.0}, [3]any{row.Status, row.BudgetDay, row.ReservedUsd},
+			"nothing is reserved for a cancelled check")
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9)
+		other := ids[0]
+		if other == claimed.Id {
+			other = ids[1]
+		}
+		cancelled, err = CancelQuickCheck(other)
+		require.NoError(t, err)
+		require.True(t, cancelled)
+		assert.NotZero(t, quickRow(t, other).SettledAt, "a check cancelled before its claim is settled at once")
+	})
+
+	t.Run("a channel-path check and its settlement", func(t *testing.T) {
+		f := newEasyQuickFixture(t, `{"[按次]gemini-3.8-flash":"claude-opus-4-7"}`)
+		f.executors[8] = newEasyChannelExecutor(map[quickcheck.ProbeID]int{"cap_letter_count": -43, "cap_needle_tiny": 15, "cap_reverse_words": -27,
+			"identity_style_en": -27, "identity_style_zh_tw": -28, "ling_kr_num": -38, "tok_count_num": -38, "tok_edge_zwj": -29,
+			"tok_self_knowledge": -47, "tok_split_word": -19, "zh_creator_plain": -29}, 0)
+		ids := f.start(t, "channels", "lite")
+		summary, err := RunQuickCheckTask(ctx, time.Now().Unix())
+		require.NoError(t, err)
+		assert.Equal(t, 2, summary.Ran)
+		first, second := quickRow(t, ids[0]), quickRow(t, ids[1])
+		assert.Equal(t, [5]any{model.FpQuickCheckStatusSucceeded, quickcheck.VerdictConsistent, "gemini-3.8-flash", 12, quickcheck.StrengthWeak},
+			[5]any{first.Status, first.Verdict, first.ClaimedModel, first.RequestsSent, first.Strength})
+		assert.Equal(t, [3]any{"claude-opus-4.7", quickcheck.VerdictConsistent, "claude_new_tokenizer"},
+			[3]any{second.ClaimedModel, second.Verdict, second.DetectedModel}, "channel 8 is judged against what it asks its upstream for")
+		assert.InDelta(t, 0.6, first.CostUsd, 1e-9)
+		pool := quickPool(t)
+		assert.InDelta(t, 1.2, pool.SpentUsd, 1e-9)
+		assert.InDelta(t, 0, pool.ReservedUsd, 1e-9)
+		// The pool's token counters hold only unpriced checks' tokens (the
+		// ones the token cap bounds); a priced check's tokens go to the
+		// line total.
+		assert.Equal(t, [3]int64{0, 0, 0}, [3]int64{first.ReservedTokens, pool.ReservedTokens, pool.SpentTokens})
+		var totals map[string]budgetLineTotal
+		require.NoError(t, common.UnmarshalJsonStr(pool.LineTotals, &totals))
+		assert.Equal(t, first.TokensUsed+second.TokensUsed, totals[model.FpBudgetLineQuickCheck].Tokens)
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			settled, err := model.SettleFpQuickCheckTx(tx, ids[0], time.Now().Unix())
+			assert.False(t, settled, "a check is booked once")
+			return err
+		}))
+		require.NoError(t, settleQuickCheck(ids[0], time.Now().Unix()))
+		assert.InDelta(t, 1.2, quickPool(t).SpentUsd, 1e-9)
+		var runs, entries, statuses int64
+		require.NoError(t, model.DB.Model(&model.FpRun{}).Count(&runs).Error)
+		require.NoError(t, model.DB.Model(&model.FpLogEntry{}).Count(&entries).Error)
+		require.NoError(t, model.DB.Model(&model.FpModelStatus{}).Count(&statuses).Error)
+		assert.Equal(t, [3]int64{0, 0, 0}, [3]int64{runs, entries, statuses}, "never a run, a log entry or a model state")
+		view, err := GetQuickCheckView(ids[1])
+		require.NoError(t, err)
+		assert.Equal(t, "kiro-8", view.ChannelName)
+		assert.Contains(t, view.Decisive, "tokenizer")
+		assert.NotContains(t, string(view.Signals), "synthetic", "signals hold codes and counts only")
+		latest, err := LatestQuickChecks(time.Now().Unix(), true)
+		require.NoError(t, err)
+		require.Len(t, latest, 1)
+		assert.Len(t, latest[0].Channels, 2)
+	})
+
+	t.Run("requests without usage are booked at their worst case", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		f.executors[7].failStatus = http.StatusBadGateway
+		f.executors[8].noUsage = true
+		ids := f.start(t, "channels", "lite")
+		_, err := RunQuickCheckTask(ctx, time.Now().Unix())
+		require.NoError(t, err)
+		failed, noUsage := quickRow(t, ids[0]), quickRow(t, ids[1])
+		for _, row := range []*model.FpQuickCheck{failed, noUsage} {
+			assert.Equal(t, 1, row.RequestsSent, "the check stops after symbol_exact")
+			assert.InDelta(t, 0.05, row.CostUsd, 1e-9, "a 5xx and a 2xx without usage may have generated: booked at the call price")
+			assert.Positive(t, row.TokensUsed, "at the worst case of the request")
+		}
+		assert.Equal(t, failed.TokensUsed, noUsage.TokensUsed)
+		assert.InDelta(t, 0.1, quickPool(t).SpentUsd, 1e-9)
+	})
+
+	t.Run("stops: no usage, padding, cancel, panic, sweep", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		f.executors[7].noUsage = true
+		f.executors[8].panicAt = 3
+		ids := f.start(t, "channels", "lite")
+		_, err := RunQuickCheckTask(ctx, time.Now().Unix())
+		require.NoError(t, err)
+		noUsage, panicked := quickRow(t, ids[0]), quickRow(t, ids[1])
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusSucceeded, 1, quickcheck.VerdictNoReading}, [3]any{noUsage.Status, noUsage.RequestsSent, noUsage.Verdict})
+		assert.Contains(t, noUsage.Signals, `"no_usage"`)
+		assert.Equal(t, model.FpQuickCheckStatusFailed, panicked.Status, "a panic ends only its own row")
+		assert.Contains(t, panicked.Error, "The quick check stopped because of an internal error")
+		assert.NotZero(t, panicked.SettledAt)
+
+		// A relay padding every request far beyond the estimate.
+		f.executors[7] = newEasyChannelExecutor(geminiTestVector(), 400_000)
+		f.executors[8] = newEasyChannelExecutor(geminiTestVector(), 0)
+		f.price = SitePrice{Basis: SitePriceTokens, InputPerM: 1, OutputPerM: 4}
+		cancelled := false
+		// Root cancels channel 8's check while its first request is out.
+		f.executors[8].onSend = func(n int) {
+			if n == 1 && !cancelled {
+				cancelled = true
+				rows, err := model.ListActiveFpQuickChecks()
+				require.NoError(t, err)
+				for _, q := range rows {
+					if q.ChannelId == 8 {
+						ok, err := CancelQuickCheck(q.Id)
+						require.NoError(t, err)
+						require.True(t, ok)
+					}
+				}
+			}
+		}
+		ids = f.start(t, "channels", "lite")
+		_, err = RunQuickCheckTask(ctx, time.Now().Unix())
+		require.NoError(t, err)
+		padded, stopped := quickRow(t, ids[0]), quickRow(t, ids[1])
+		assert.Equal(t, [2]any{model.FpQuickCheckStatusCancelled, 1}, [2]any{padded.Status, padded.RequestsSent}, "stopped after symbol_exact")
+		assert.Contains(t, padded.Error, "The relay adds a long hidden prompt")
+		assert.Contains(t, padded.Signals, `"budget"`)
+		assert.Equal(t, model.FpQuickCheckStatusCancelled, stopped.Status)
+		assert.Equal(t, `{"key":"Cancelled"}`, stopped.Error, "it stays cancelled, with what it sent booked")
+		assert.Positive(t, stopped.RequestsSent)
+		assert.NotZero(t, stopped.SettledAt)
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
+
+		// A runner that stopped after its checkpoint recorded 0.15 USD of
+		// a 0.4 USD reservation: what it sent afterwards is unknown, so
+		// it is booked at the reservation.
+		stale := []model.FpQuickCheck{{TargetId: f.target.Id, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusRunning,
+			CreatedAt: time.Now().Unix() - 3600}}
+		require.NoError(t, model.CreateFpQuickChecks(stale))
+		admitted, err := admitQuickCheck(&stale[0], Amount{Tokens: 50_000, USD: 0.4}, SitePricePerCall, time.Now().Unix())
+		require.NoError(t, err)
+		require.True(t, admitted)
+		_, err = model.TouchFpQuickCheck(stale[0].Id, time.Now().Unix()-3600, 3, 900, 0.15)
+		require.NoError(t, err)
+		spentBefore := quickPool(t).SpentUsd
+		rows, err := model.ListStaleRunningFpQuickChecks(time.Now().Unix())
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		_, err = RunQuickCheckTask(ctx, time.Now().Unix())
+		require.NoError(t, err)
+		swept := quickRow(t, rows[0].Id)
+		assert.Equal(t, model.FpQuickCheckStatusFailed, swept.Status)
+		assert.Contains(t, swept.Error, "Quick check {{id}} stopped unexpectedly")
+		assert.Equal(t, [3]any{3, int64(900), 0.4}, [3]any{swept.RequestsSent, swept.TokensUsed, swept.CostUsd})
+		require.NoError(t, settleQuickCheck(swept.Id, time.Now().Unix()))
+		pool := quickPool(t)
+		assert.InDelta(t, spentBefore+0.4, pool.SpentUsd, 1e-9)
+		assert.InDelta(t, 0, pool.ReservedUsd, 1e-9)
+	})
+
+	t.Run("daily plan and retention", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 7, TokenId: 9, AccountGroup: auditDefaultGroup, TokenGroup: auditDefaultGroup,
+			ActiveGroup: fpTestActiveGroup(auditDefaultGroup), Status: model.FpAuditAccountStatusActive}).Error)
+		require.NoError(t, model.DB.Create(&model.User{Id: 7, Username: "audit7", Quota: 10_000_000, Status: 1, Group: "default"}).Error)
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "true", "e2e_base_url": "https://api.example.com"})
+		other := &model.FpAuditTarget{ModelKey: "unpriced-name", QuickCheck: true}
+		require.NoError(t, model.CreateFpAuditTarget(other))
+		prices := map[string]SitePrice{f.target.PublicName: {Basis: SitePricePerCall, PerCallUSD: 0.05}, "unpriced-name": {Basis: SitePriceUnknown}}
+		easyDeps(t, func(d *Deps) {
+			d.SitePrice = func(name, _, _ string) (SitePrice, error) { return prices[name], nil }
+		})
+		now := time.Now().Unix()
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { _, err := planDailyQuickChecks(now); assert.NoError(t, err) })
+		}
+		wg.Wait()
+		_, err := planDailyQuickChecks(now)
+		require.NoError(t, err)
+		var rows []model.FpQuickCheck
+		require.NoError(t, model.DB.Where("trigger_kind = ?", model.FpQuickCheckTriggerDaily).Find(&rows).Error)
+		require.Len(t, rows, 1, "planned once per day, never a name whose price is unknown")
+		assert.Equal(t, f.target.Id, rows[0].TargetId)
+		day := BudgetDayStart(now)
+		assert.True(t, rows[0].ScheduledAt >= day && rows[0].ScheduledAt < day+quickCheckDailyWindow)
+
+		// Root turns daily checks off: the day's planned rows are cancelled
+		// when due, never run.
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "false"})
+		require.NoError(t, model.UpdateFpQuickCheck(rows[0].Id, map[string]any{"scheduled_at": now - 1}))
+		_, err = RunQuickCheckTask(ctx, now)
+		require.NoError(t, err)
+		off := quickRow(t, rows[0].Id)
+		assert.Equal(t, model.FpQuickCheckStatusCancelled, off.Status)
+		assert.Zero(t, off.RequestsSent)
+		assert.NotZero(t, off.SettledAt)
+
+		require.NoError(t, model.DB.Model(&model.FpQuickCheck{}).Where("id = ?", rows[0].Id).
+			Updates(map[string]any{"status": model.FpQuickCheckStatusSucceeded, "created_at": now - 100*86400}).Error)
+		deleted, err := model.DeleteFpQuickChecksBefore(now-90*86400, 1000)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deleted)
+	})
+}
+
+// TestRegistrationQueueRows checks the queue rows' conditional writes on
+// each database: a claimed row is marked started once (a second start,
+// or one after the row was queued again, writes nothing), and a dropped
+// row is dismissed by a new start of its reference or by its removal.
+func TestRegistrationQueueRows(t *testing.T) {
+	useTestDatabase(t)
+	const now = int64(1_800_000_000)
+	require.NoError(t, model.QueueFpRegistrations([]model.FpRegistrationQueue{{ReferenceId: 7, PlanHash: "a"}, {ReferenceId: 8, PlanHash: "b"}}, now))
+	row, err := model.ClaimNextFpRegistrationQueue(now)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	start := func(runID int64) bool {
+		var started bool
+		require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+			var err error
+			started, err = model.StartFpRegistrationQueueTx(tx, row.Id, runID, now)
+			return err
+		}))
+		return started
+	}
+	assert.True(t, start(41))
+	assert.False(t, start(42), "a row is started once")
+	stored, err := model.GetFpRegistrationQueue(row.Id)
+	require.NoError(t, err)
+	assert.Equal(t, [2]any{model.FpRegQueueStarted, int64(41)}, [2]any{stored.Status, stored.RunId})
+
+	other, err := model.ClaimNextFpRegistrationQueue(now)
+	require.NoError(t, err)
+	require.NoError(t, model.FinishFpRegistrationQueue(other.Id, model.FpRegQueueDropped, 0, `{"key":"x"}`, now))
+	require.NoError(t, model.DismissDroppedFpRegistration(other.ReferenceId, now+1))
+	dismissed, err := model.GetFpRegistrationQueue(other.Id)
+	require.NoError(t, err)
+	assert.Equal(t, model.FpRegQueueCancelled, dismissed.Status)
+	require.NoError(t, model.FinishFpRegistrationQueue(other.Id, model.FpRegQueueDropped, 0, `{"key":"x"}`, now))
+	removed, err := model.CancelFpRegistrationQueue(other.Id, now+2)
+	require.NoError(t, err)
+	assert.True(t, removed, "a dropped row can be removed")
+	counts, err := model.CountFpRegistrationQueue(now - 86400)
+	require.NoError(t, err)
+	assert.Zero(t, counts[model.FpRegQueueDropped])
+}
+
+// TestListLatestQuickCheckIDs checks that the newest finished check of a
+// key is found however many newer rows other keys have.
+func TestListLatestQuickCheckIDs(t *testing.T) {
+	useTestDatabase(t)
+	rows := []model.FpQuickCheck{{TargetId: 1, Path: "site", Status: model.FpQuickCheckStatusSucceeded, CreatedAt: 100}}
+	for i := range 300 {
+		rows = append(rows, model.FpQuickCheck{TargetId: 2, Path: "channel", ChannelId: 1 + i%3, Status: model.FpQuickCheckStatusFailed, CreatedAt: int64(200 + i)})
+	}
+	rows = append(rows, model.FpQuickCheck{TargetId: 1, Path: "site", Status: model.FpQuickCheckStatusPending, CreatedAt: 900})
+	require.NoError(t, model.CreateFpQuickChecks(rows))
+	ids, err := model.ListLatestFpQuickCheckIDs(0)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{rows[0].Id, rows[298].Id, rows[299].Id, rows[300].Id}, ids)
+}
+
+// TestPublicQuickCheckLine checks the user page line: only with
+// quick_check_public, only for a strong finding of the last 7 days, and
+// withdrawn by a later different reading of the same channel.
+func TestPublicQuickCheckLine(t *testing.T) {
+	useTestDatabase(t)
+	target := &model.FpAuditTarget{ModelKey: "[按次]gemini-3.8-flash", Enabled: true}
+	require.NoError(t, model.CreateFpAuditTarget(target))
+	now := time.Now().Unix()
+	strong := model.FpQuickCheck{TargetId: target.Id, Path: "channel", ChannelId: 7, Status: model.FpQuickCheckStatusSucceeded, Verdict: quickcheck.VerdictOtherFamily,
+		DetectedFamily: "anthropic", Strength: quickcheck.StrengthStrong, CreatedAt: now - 60, FinishedAt: now - 30}
+	require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{strong}))
+	line := func() *PublicQuickCheck {
+		InvalidatePublicModelSummaries()
+		items, _, err := PublicModelSummaries(now)
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		return items[0].QuickCheck
+	}
+	assert.Nil(t, line(), "off by default")
+	setFingerprintOptions(t, map[string]string{"quick_check_public": "true"})
+	got := line()
+	require.NotNil(t, got)
+	assert.Equal(t, [3]string{quickcheck.VerdictOtherFamily, "anthropic", ""}, [3]string{got.Kind, got.Family, got.Model})
+	require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{{TargetId: target.Id, Path: "channel", ChannelId: 7,
+		Status: model.FpQuickCheckStatusSucceeded, Verdict: quickcheck.VerdictConsistent, Strength: quickcheck.StrengthWeak, CreatedAt: now - 10, FinishedAt: now - 5}}))
+	assert.Nil(t, line(), "a later consistent reading withdraws the line")
+}
+
+// TestTargetReadiness checks the readiness rules the bulk add, enable-ready
+// and the target save share.
+func TestTargetReadiness(t *testing.T) {
+	newAuditStartFixture(t)
+	easyDeps(t, func(d *Deps) {
+		d.AuditGroupCheck = func(group, _ string) error {
+			if group == "closed" {
+				return common.NewMessage("Group {{group}} does not exist", map[string]any{"group": group})
+			}
+			return nil
+		}
+	})
+	targets := []model.FpAuditTarget{
+		{ModelKey: "x", PublicName: "x", BaselineModelKey: "no-such-model"},
+		{ModelKey: "y", PublicName: "[按次]y", BaselineModelKey: "model-a", AuditProtocol: string(ProtocolGemini)},
+		{ModelKey: "z", PublicName: "z", BaselineModelKey: "model-a", AuditGroup: "closed"},
+		{ModelKey: "w", PublicName: "w", BaselineModelKey: "model-a"},
+	}
+	errs, err := TargetReadiness(targets)
+	require.NoError(t, err)
+	keys := make([]string, len(errs))
+	for i, e := range errs {
+		if e != nil {
+			keys[i], _ = fpMessageKey(t, e)
+		}
+	}
+	assert.Equal(t, []string{"Model {{model}} has no baseline that can be audited", "Model name {{model}} cannot be audited on the Gemini protocol",
+		"Group {{group}} does not exist", ""}, keys)
 }

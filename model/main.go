@@ -410,6 +410,9 @@ func migrateDB() error {
 		&FpAdminNotice{},
 		&FpFillerCorpus{},
 		&FpFillerItem{},
+		&FpVendorKey{},
+		&FpQuickCheck{},
+		&FpRegistrationQueue{},
 	)
 	if err != nil {
 		return err

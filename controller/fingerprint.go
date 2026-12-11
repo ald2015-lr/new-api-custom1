@@ -115,14 +115,17 @@ type fingerprintReferenceRequest struct {
 // fingerprintReferenceResponse is a reference as the console sees it: the
 // stored key is never returned, only whether there is one.
 type fingerprintReferenceResponse struct {
-	Id               int64                         `json:"id"`
-	ModelKey         string                        `json:"model_key"`
-	SourceType       string                        `json:"source_type"`
-	Vendor           string                        `json:"vendor"`
-	Protocol         string                        `json:"protocol"`
-	ChannelId        int                           `json:"channel_id"`
-	BaseURL          string                        `json:"base_url"`
-	HasAPIKey        bool                          `json:"has_api_key"`
+	Id         int64  `json:"id"`
+	ModelKey   string `json:"model_key"`
+	SourceType string `json:"source_type"`
+	Vendor     string `json:"vendor"`
+	Protocol   string `json:"protocol"`
+	ChannelId  int    `json:"channel_id"`
+	BaseURL    string `json:"base_url"`
+	HasAPIKey  bool   `json:"has_api_key"`
+	// KeySource is where the key comes from: own, channel, vendor (the
+	// vendor key of its source) or none.
+	KeySource        string                        `json:"key_source"`
 	ProviderOnly     []string                      `json:"provider_only"`
 	ParamsProfile    *fingerprint.ReferenceProfile `json:"params_profile"`
 	PriceInputPerM   float64                       `json:"price_input_per_m"`
@@ -274,9 +277,14 @@ func ListFingerprintReferences(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	stored, err := fingerprint.StoredVendorKeySources()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	items := make([]fingerprintReferenceResponse, len(refs))
 	for i := range refs {
-		items[i] = fingerprintReferenceView(&refs[i])
+		items[i] = fingerprintReferenceView(&refs[i], stored)
 	}
 	common.ApiSuccess(c, items)
 }
@@ -334,8 +342,7 @@ func saveFingerprintReference(c *gin.Context, existing *model.FpReference) {
 		common.ApiErrorT(c, "The model, source type and vendor of a reference cannot be changed; create a new reference instead")
 		return
 	}
-	if ref.ModelKey == "" || len(ref.ModelKey) > fingerprintMaxModelKeyBytes ||
-		strings.ContainsFunc(ref.ModelKey, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+	if !fingerprintModelKeyValid(ref.ModelKey) {
 		common.ApiErrorT(c, "Model name {{model}} is invalid", map[string]any{"model": ref.ModelKey})
 		return
 	}
@@ -364,11 +371,8 @@ func saveFingerprintReference(c *gin.Context, existing *model.FpReference) {
 	if present["price_output_per_m"] {
 		ref.PriceOutputPerM = req.PriceOutputPerM
 	}
-	// Written so that NaN fails the range check.
-	if !(ref.PriceInputPerM >= 0 && ref.PriceInputPerM <= fingerprintMaxTokenPriceUSD) ||
-		!(ref.PriceOutputPerM >= 0 && ref.PriceOutputPerM <= fingerprintMaxTokenPriceUSD) {
-		common.ApiErrorT(c, "Token prices must be between {{min}} and {{max}} USD per million tokens",
-			map[string]any{"min": 0, "max": fingerprintMaxTokenPriceUSD})
+	if err := checkFingerprintReferencePrices(ref); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -465,49 +469,16 @@ func saveFingerprintReference(c *gin.Context, existing *model.FpReference) {
 	if present["channel_id"] {
 		ref.ChannelId = req.ChannelId
 	}
-	if ref.ChannelId != 0 {
-		if apiKey != "" || (present["base_url"] && baseURL != "") {
-			common.ApiErrorT(c, "A reference that uses a channel takes its base URL and API key from the channel")
-			return
-		}
-		ref.BaseURL, ref.APIKeyEnc = "", ""
-		if err := checkFingerprintReferenceChannel(ref); err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	} else {
-		if present["base_url"] {
-			ref.BaseURL = baseURL
-		}
-		plainKey := apiKey
-		if plainKey == "" && ref.APIKeyEnc != "" {
-			stored, err := fingerprint.Open(ref.APIKeyEnc)
-			if err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			plainKey = string(stored)
-		}
-		err := fingerprint.ValidateDirectConfig(fingerprint.DirectConfig{
-			SourceType:   ref.SourceType,
-			Vendor:       ref.Vendor,
-			BaseURL:      ref.BaseURL,
-			APIKey:       plainKey,
-			ProviderOnly: providers,
-		})
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		// A valid base URL can only name the source's own origin, which is
-		// what the executor calls; store it in one spelling.
-		ref.BaseURL = fingerprint.DefaultBaseURL(ref.SourceType, ref.Vendor)
-		if apiKey != "" {
-			if ref.APIKeyEnc, err = fingerprint.Seal([]byte(apiKey)); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-		}
+	if ref.ChannelId != 0 && (apiKey != "" || (present["base_url"] && baseURL != "")) {
+		common.ApiErrorT(c, "A reference that uses a channel takes its base URL and API key from the channel")
+		return
+	}
+	if ref.ChannelId == 0 && present["base_url"] {
+		ref.BaseURL = baseURL
+	}
+	if err := checkFingerprintReferenceSource(ref, apiKey, providers); err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
 	if creating {
@@ -526,7 +497,79 @@ func saveFingerprintReference(c *gin.Context, existing *model.FpReference) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccessT(c, "Saved successfully", fingerprintReferenceView(ref))
+	fingerprint.InvalidateConsoleCaches()
+	stored, err := fingerprint.StoredVendorKeySources()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccessT(c, "Saved successfully", fingerprintReferenceView(ref, stored))
+}
+
+// fingerprintModelKeyValid reports whether key can be a model key: 1 to 128
+// bytes without spaces or control characters.
+func fingerprintModelKeyValid(key string) bool {
+	return key != "" && len(key) <= fingerprintMaxModelKeyBytes &&
+		!strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r == 0x7f })
+}
+
+// checkFingerprintReferencePrices refuses list prices outside 0 to
+// fingerprintMaxTokenPriceUSD per million tokens (NaN included).
+func checkFingerprintReferencePrices(ref *model.FpReference) error {
+	if !(ref.PriceInputPerM >= 0 && ref.PriceInputPerM <= fingerprintMaxTokenPriceUSD) ||
+		!(ref.PriceOutputPerM >= 0 && ref.PriceOutputPerM <= fingerprintMaxTokenPriceUSD) {
+		return common.NewMessage("Token prices must be between {{min}} and {{max}} USD per million tokens",
+			map[string]any{"min": 0, "max": fingerprintMaxTokenPriceUSD})
+	}
+	return nil
+}
+
+// checkFingerprintReferenceSource checks where a reference's calls go, as
+// the registration will make them, and seals a new key: a channel-backed
+// reference must use a channel of its source's type (base URL and key
+// cleared on the row); a direct one is validated with apiKey (a new key,
+// sealed into the row), else its stored key, else the vendor key of its
+// source (fingerprint.VendorKeyFor), and its base URL is stored in the
+// source's one spelling. providers is the provider pin it will use.
+func checkFingerprintReferenceSource(ref *model.FpReference, apiKey string, providers []string) error {
+	if ref.ChannelId != 0 {
+		ref.BaseURL, ref.APIKeyEnc = "", ""
+		return checkFingerprintReferenceChannel(ref)
+	}
+	plainKey := apiKey
+	if plainKey == "" && ref.APIKeyEnc != "" {
+		stored, err := fingerprint.Open(ref.APIKeyEnc)
+		if err != nil {
+			return err
+		}
+		plainKey = string(stored)
+	}
+	if plainKey == "" {
+		key, err := fingerprint.VendorKeyFor(ref.SourceType, ref.Vendor)
+		if err != nil {
+			return err
+		}
+		plainKey = key
+	}
+	err := fingerprint.ValidateDirectConfig(fingerprint.DirectConfig{
+		SourceType:   ref.SourceType,
+		Vendor:       ref.Vendor,
+		BaseURL:      ref.BaseURL,
+		APIKey:       plainKey,
+		ProviderOnly: providers,
+	})
+	if err != nil {
+		return err
+	}
+	// A valid base URL can only name the source's own origin, which is
+	// what the executor calls; store it in one spelling.
+	ref.BaseURL = fingerprint.DefaultBaseURL(ref.SourceType, ref.Vendor)
+	if apiKey != "" {
+		if ref.APIKeyEnc, err = fingerprint.Seal([]byte(apiKey)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteFingerprintReference deletes a reference unless a building or
@@ -635,20 +678,12 @@ func StartFingerprintRegistration(c *gin.Context) {
 		return
 	}
 	if plan.Hash != req.PlanHash {
-		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("The estimate has changed, please review it again"), gin.H{"data": plan})
+		common.ApiErrorStatus(c, http.StatusOK, errFingerprintEstimateChanged, gin.H{"data": plan})
 		return
 	}
-	run, err := fingerprint.NewRegistrationRun(ref, plan)
+	run, task, err := startFingerprintRegistration(ref, plan)
 	if err != nil {
 		common.ApiError(c, err)
-		return
-	}
-	if err := model.CreateFpRun(run); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	task, ok := enqueueFingerprintRegistration(c, run, plan.Hash, plan.Options)
-	if !ok {
 		return
 	}
 	common.ApiSuccessT(c, "Baseline registration started in the background", gin.H{
@@ -657,6 +692,35 @@ func StartFingerprintRegistration(c *gin.Context) {
 		"status":  task.Status,
 		"plan":    plan,
 	})
+}
+
+// errFingerprintEstimateChanged refuses a registration whose plan hash no
+// longer matches the confirmed one.
+var errFingerprintEstimateChanged = common.NewMessage("The estimate has changed, please review it again")
+
+// startFingerprintRegistration creates the pending run of a confirmed plan
+// and queues its fingerprint_register task: the start of POST
+// /references/:id/register and of POST /quick-setup/register (the
+// registration queue starts its rows in startNextQueuedRegistration). A
+// run whose task could not be queued is closed.
+func startFingerprintRegistration(ref *model.FpReference, plan fingerprint.RegistrationPlan) (*model.FpRun, *model.SystemTask, error) {
+	run, err := fingerprint.NewRegistrationRun(ref, plan)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := model.CreateFpRun(run); err != nil {
+		return nil, nil, err
+	}
+	task, err := queueFingerprintRegistration(run, plan.Hash, plan.Options)
+	if err != nil {
+		return nil, nil, err
+	}
+	// A queued registration of the reference dropped earlier is settled by
+	// this start: the console stops asking to confirm it again.
+	if err := model.DismissDroppedFpRegistration(ref.Id, fingerprintNow()); err != nil {
+		common.SysError(common.LogText("fingerprint registration queue: cannot dismiss the dropped item of reference %d: %v", ref.Id, err))
+	}
+	return run, task, nil
 }
 
 // ResumeFingerprintRegistration queues an unfinished registration run (a
@@ -749,9 +813,21 @@ func planFingerprintRegistration(ref *model.FpReference, opts fingerprint.Regist
 }
 
 // enqueueFingerprintRegistration queues the fingerprint_register task of a
-// run and answers the request itself when that fails. A run whose task could
-// not be queued is closed with the reason, so it never counts as running.
+// run and answers the request itself when that fails (see
+// queueFingerprintRegistration).
 func enqueueFingerprintRegistration(c *gin.Context, run *model.FpRun, planHash string, opts fingerprint.RegistrationOptions) (*model.SystemTask, bool) {
+	task, err := queueFingerprintRegistration(run, planHash, opts)
+	if err != nil {
+		common.ApiError(c, err)
+		return nil, false
+	}
+	return task, true
+}
+
+// queueFingerprintRegistration queues the fingerprint_register task of a
+// run. A run whose task could not be queued is closed with the reason, so
+// it never counts as running.
+func queueFingerprintRegistration(run *model.FpRun, planHash string, opts fingerprint.RegistrationOptions) (*model.SystemTask, error) {
 	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeFingerprintRegister, fingerprintRegisterPayload{
 		ReferenceID: run.ReferenceId,
 		RunID:       run.Id,
@@ -762,18 +838,16 @@ func enqueueFingerprintRegistration(c *gin.Context, run *model.FpRun, planHash s
 		if run.Status == model.FpRunStatusPending {
 			closeFingerprintRun(run.Id, model.FpRunStatusFailed, err.Error())
 		}
-		common.ApiError(c, err)
-		return nil, false
+		return nil, err
 	}
 	if !created {
 		// Another registration was queued in between.
 		if run.Status == model.FpRunStatusPending {
 			closeFingerprintRun(run.Id, model.FpRunStatusCancelled, errFingerprintRegistrationRunning.Error())
 		}
-		common.ApiError(c, errFingerprintRegistrationRunning)
-		return nil, false
+		return nil, errFingerprintRegistrationRunning
 	}
-	return task, true
+	return task, nil
 }
 
 // closeFingerprintRun ends a run that did not finish by itself; a run that
@@ -920,6 +994,14 @@ func fingerprintSystemTaskHandlers() []service.SystemTaskHandler {
 			return fingerprint.RunBatchLifecycle(ctx, now())
 		}),
 		fingerprintTask{
+			taskType: model.SystemTaskTypeFingerprintQuickCheck,
+			enabled:  fingerprint.QuickCheckTaskEnabled,
+			interval: func() time.Duration { return 5 * time.Minute },
+			run: func(ctx context.Context, _ func(done, total int)) (any, error) {
+				return runFingerprintQuickCheckTask(ctx, now())
+			},
+		},
+		fingerprintTask{
 			taskType: model.SystemTaskTypeFingerprintPassive,
 			enabled:  func() bool { return operation_setting.GetFingerprintSetting().Enabled },
 			interval: hourly,
@@ -1050,44 +1132,67 @@ func checkFingerprintAuditGroup(userGroup, tokenGroup string) error {
 // its auto groups), one entry per ability. The reference group and any
 // channel that belongs to it are left out.
 func fingerprintChannelCandidates(group, publicModel string) ([]fingerprint.ChannelCandidate, error) {
-	var groups []string
-	for usable := range service.GetUserUsableGroups(group) {
-		if usable == "auto" {
-			groups = append(groups, service.GetUserAutoGroup(group)...)
-		} else {
-			groups = append(groups, usable)
-		}
-	}
-	groups = slices.DeleteFunc(groups, func(g string) bool { return g == fingerprint.ReferenceGroup })
-	if len(groups) == 0 {
-		return nil, nil
-	}
-	names := []string{publicModel}
-	if routing := ratio_setting.RoutingMatchModelName(publicModel); routing != "" && routing != publicModel {
-		names = append(names, routing)
-	}
-	var abilities []model.Ability
-	if err := model.DB.Where(map[string]any{"group": groups, "model": names, "enabled": true}).Find(&abilities).Error; err != nil {
+	candidates, err := fingerprintChannelCandidatesMany(group, []string{publicModel})
+	if err != nil {
 		return nil, err
 	}
+	return candidates[publicModel], nil
+}
+
+// fingerprintChannelCandidatesMany is Deps.ChannelCandidatesMany: the
+// candidates of fingerprintChannelCandidates for several public names of
+// one group, read in one abilities statement and one channel statement per
+// 500 names or channels, whatever the number of names.
+func fingerprintChannelCandidatesMany(group string, publicModels []string) (map[string][]fingerprint.ChannelCandidate, error) {
+	out := make(map[string][]fingerprint.ChannelCandidate, len(publicModels))
+	groups := fingerprintUsableGroups(group)
+	if len(groups) == 0 || len(publicModels) == 0 {
+		return out, nil
+	}
+	// Each name is served under itself and under its routing name.
+	servedAs := map[string][]string{}
+	var names []string
+	for _, publicModel := range publicModels {
+		for _, name := range []string{publicModel, ratio_setting.RoutingMatchModelName(publicModel)} {
+			if name == "" || slices.Contains(servedAs[name], publicModel) {
+				continue
+			}
+			if len(servedAs[name]) == 0 {
+				names = append(names, name)
+			}
+			servedAs[name] = append(servedAs[name], publicModel)
+		}
+	}
+	var abilities []model.Ability
+	for start := 0; start < len(names); start += 500 {
+		var chunk []model.Ability
+		if err := model.DB.Where(map[string]any{"group": groups, "model": names[start:min(start+500, len(names))], "enabled": true}).
+			Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		abilities = append(abilities, chunk...)
+	}
 	if len(abilities) == 0 {
-		return nil, nil
+		return out, nil
 	}
 	ids := make([]int, 0, len(abilities))
 	for _, a := range abilities {
 		ids = append(ids, a.ChannelId)
 	}
-	channels, err := model.GetChannelsByIds(ids)
-	if err != nil {
-		return nil, err
-	}
-	usable := make(map[int]int, len(channels))
-	for _, ch := range channels {
-		if ch.Status == common.ChannelStatusEnabled && !slices.Contains(ch.GetGroups(), fingerprint.ReferenceGroup) {
-			usable[ch.Id] = ch.Type
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	usable := make(map[int]int, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		channels, err := model.GetChannelsByIds(ids[start:min(start+500, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		for _, ch := range channels {
+			if ch.Status == common.ChannelStatusEnabled && !slices.Contains(ch.GetGroups(), fingerprint.ReferenceGroup) {
+				usable[ch.Id] = ch.Type
+			}
 		}
 	}
-	var candidates []fingerprint.ChannelCandidate
 	for _, a := range abilities {
 		channelType, ok := usable[a.ChannelId]
 		if !ok {
@@ -1097,9 +1202,20 @@ func fingerprintChannelCandidates(group, publicModel string) ([]fingerprint.Chan
 		if a.Priority != nil {
 			candidate.Priority = int(*a.Priority)
 		}
-		candidates = append(candidates, candidate)
+		served := servedAs[a.Model]
+		if len(served) == 0 {
+			// MySQL matched the name without regard to case.
+			for name, list := range servedAs {
+				if strings.EqualFold(name, a.Model) {
+					served = append(served, list...)
+				}
+			}
+		}
+		for _, publicModel := range served {
+			out[publicModel] = append(out[publicModel], candidate)
+		}
 	}
-	return candidates, nil
+	return out, nil
 }
 
 // initFingerprintLog creates the transparency log (fingerprint.InitLog,
@@ -1309,15 +1425,12 @@ func ListFingerprintMethods(c *gin.Context) {
 			continue
 		}
 		activeVersion = versions[i].Version
-		// fingerprint.ActivateMethod makes the same comparison.
-		current := fingerprint.CurrentMethodDefinition(nil)
-		current.Version = activeVersion
-		canonical, err := fingerprint.CanonicalJSON(current)
+		changed, err := fingerprint.MethodSettingsChanged(&versions[i])
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		settingsChanged = !bytes.Equal(canonical, []byte(versions[i].Definition))
+		settingsChanged = changed
 	}
 	common.ApiSuccess(c, gin.H{
 		"versions":         items,
@@ -1391,7 +1504,7 @@ func ListFingerprintEvals(c *gin.Context) {
 // configured, what is queued and the warnings that keep audits from running
 // as configured. It names no channel and no group.
 func GetFingerprintAdminStatus(c *gin.Context) {
-	overview, err := fingerprint.BuildAdminOverview(c.Request.Context(), fingerprintNow())
+	overview, err := fingerprint.BuildAdminOverviewAt(c.Request.Context(), fingerprintNow(), c.Query("fresh") == "1")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1962,16 +2075,11 @@ type fingerprintAuditTargetRequest struct {
 	// AuditIntervalDays is 0 (the setting audit_interval_days) to 30.
 	AuditIntervalDays int   `json:"audit_interval_days"`
 	Enabled           *bool `json:"enabled"`
-}
-
-// fingerprintAuditTargetResponse is an audit target with what the audit
-// planner makes of it (enabled targets only): the baseline it picks,
-// whether that is stale, and why audits are skipped ("" when they run).
-type fingerprintAuditTargetResponse struct {
-	model.FpAuditTarget
-	BaselineId    int64  `json:"baseline_id"`
-	BaselineStale bool   `json:"baseline_stale"`
-	Skip          string `json:"skip"`
+	// EnableWhenReady saves an enabled target whose baseline is not ready
+	// yet disabled and pending, instead of refusing it.
+	EnableWhenReady bool `json:"enable_when_ready"`
+	// QuickCheck includes the name in the daily quick checks.
+	QuickCheck *bool `json:"quick_check"`
 }
 
 // fingerprintAuditProtocols are the protocols an audit target may override
@@ -1990,26 +2098,16 @@ const (
 )
 
 // ListFingerprintAuditTargets lists the audit targets with the planner's
-// view of the enabled ones (cached for up to a minute).
+// view of the enabled ones, whether pending ones are ready, the latest
+// site-path quick check and whether the model has a logged state (one
+// console snapshot, cached 10 seconds; ?fresh=1 recomputes).
 func ListFingerprintAuditTargets(c *gin.Context) {
-	targets, err := model.ListFpAuditTargets(false)
+	views, err := fingerprint.AuditTargetViews(fingerprintNow(), c.Query("fresh") == "1")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	audited, err := fingerprint.AuditedModels(fingerprintNow())
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	items := make([]fingerprintAuditTargetResponse, len(targets))
-	for i, t := range targets {
-		items[i] = fingerprintAuditTargetResponse{FpAuditTarget: t}
-		if j := slices.IndexFunc(audited, func(m fingerprint.AuditedModel) bool { return m.TargetID == t.Id }); j >= 0 {
-			items[i].BaselineId, items[i].BaselineStale, items[i].Skip = audited[j].BaselineID, audited[j].BaselineStale, audited[j].Skip
-		}
-	}
-	common.ApiSuccess(c, items)
+	common.ApiSuccess(c, views)
 }
 
 // CreateFingerprintAuditTarget creates an audit target. An empty public
@@ -2083,6 +2181,12 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	}
 	if present["enabled"] && req.Enabled != nil {
 		target.Enabled = *req.Enabled
+		// An explicit disable, like any save that ends enabled, ends the
+		// wait for the baseline.
+		target.PendingEnable = false
+	}
+	if present["quick_check"] && req.QuickCheck != nil {
+		target.QuickCheck = *req.QuickCheck
 	}
 	// One spelling for "audited against its own key".
 	if target.BaselineModelKey == target.ModelKey {
@@ -2094,11 +2198,27 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	}
 	// A disabled target is never audited, so it is saved without the
 	// audit checks (disabling must work whatever the baseline's state).
+	// With enable_when_ready, a target whose only problem is a missing
+	// baseline is saved disabled and pending instead of refused.
+	waiting := false
 	if target.Enabled {
 		if err := checkFingerprintAuditTarget(target); err != nil {
-			common.ApiError(c, err)
+			var message *common.Message
+			if !req.EnableWhenReady || !errors.As(err, &message) || message.Key != fingerprintNoBaselineKey {
+				common.ApiError(c, err)
+				return
+			}
+			target.Enabled, target.PendingEnable, waiting = false, true, true
+		} else {
+			target.PendingEnable = false
+		}
+	}
+	answer := func(data any) {
+		if waiting {
+			common.ApiSuccessT(c, "Saved. Audits start after the baseline is ready", data)
 			return
 		}
+		common.ApiSuccess(c, data)
 	}
 	if existing == nil {
 		if err := model.CreateFpAuditTarget(target); err != nil {
@@ -2106,7 +2226,7 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 			return
 		}
 		fingerprint.InvalidatePublicModelSummaries()
-		common.ApiSuccess(c, target)
+		answer(target)
 		return
 	}
 	// A new model key is refused while the target has active runs.
@@ -2114,6 +2234,7 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 		"model_key": target.ModelKey, "public_name": target.PublicName, "baseline_model_key": target.BaselineModelKey,
 		"relay": target.Relay, "family": target.Family, "audit_group": target.AuditGroup, "audit_protocol": target.AuditProtocol,
 		"audits_per_day": target.AuditsPerDay, "audit_interval_days": target.AuditIntervalDays, "enabled": target.Enabled,
+		"pending_enable": target.PendingEnable, "quick_check": target.QuickCheck,
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -2129,8 +2250,12 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 		answerFingerprintAuditStop(c, existing.ModelKey, saved)
 		return
 	}
-	common.ApiSuccess(c, saved)
+	answer(saved)
 }
+
+// fingerprintNoBaselineKey is the key of the readiness refusal of a target
+// without an auditable baseline.
+const fingerprintNoBaselineKey = "Model {{model}} has no baseline that can be audited"
 
 // validateFingerprintAuditTarget checks the fields of a target.
 func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
@@ -2161,59 +2286,14 @@ func validateFingerprintAuditTarget(t *model.FpAuditTarget) error {
 }
 
 // checkFingerprintAuditTarget refuses an enabled target that audits could
-// not serve safely (dr §18): its baseline key needs an active or stale
-// baseline; a target audited on the Gemini path (the baseline's protocol or
-// its own audit protocol is gemini) needs a public name the Gemini path can
-// carry; its audit group must pass Deps.AuditGroupCheck (with the token
-// group of the group's active audit account, or the default token group);
-// and every channel-backed reference of the baseline, discriminators
-// included, must sit only in the reference group.
+// not serve safely (dr §18): fingerprint.TargetReadiness on a snapshot of
+// this one target, the same rules the bulk add and enable-ready apply.
 func checkFingerprintAuditTarget(t *model.FpAuditTarget) error {
-	baseline, data, err := fingerprint.SelectAuditBaseline(t.BaselineKey())
+	errs, err := fingerprint.TargetReadiness([]model.FpAuditTarget{*t})
 	if err != nil {
 		return err
 	}
-	if baseline == nil {
-		return common.NewMessage("Model {{model}} has no baseline that can be audited", map[string]any{"model": t.BaselineKey()})
-	}
-	// The audits skip such a target (name_invalid_for_protocol); refuse it
-	// here while root can still choose another key or protocol.
-	gemini := data.Protocol == fingerprint.ProtocolGemini ||
-		fingerprint.AuditProtocol(data, fingerprint.Protocol(t.AuditProtocol)) == fingerprint.ProtocolGemini
-	if gemini && !fingerprint.GeminiModelNameValid(t.PublicName) {
-		return common.NewMessage("Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": t.PublicName})
-	}
-	group := cmp.Or(t.AuditGroup, "default")
-	check := fingerprint.CurrentDeps().AuditGroupCheck
-	if check == nil {
-		return common.NewMessage("End-to-end audits are not configured")
-	}
-	tokenGroup := fingerprint.DefaultAuditTokenGroup()
-	account, err := model.GetActiveFpAuditAccount(group)
-	if err != nil {
-		return err
-	}
-	if account != nil {
-		tokenGroup = account.TokenGroup
-	}
-	if err := check(group, tokenGroup); err != nil {
-		return err
-	}
-	ids := []int64{baseline.ReferenceId}
-	for _, d := range data.Discriminators {
-		ids = append(ids, d.ReferenceID)
-	}
-	refs, err := model.GetFpReferencesByIDs(ids)
-	if err != nil {
-		return err
-	}
-	var channels []int
-	for _, ref := range refs {
-		if ref.ChannelId > 0 {
-			channels = append(channels, ref.ChannelId)
-		}
-	}
-	return fingerprint.CheckReferenceChannelGroups(channels)
+	return errs[0]
 }
 
 // GetFingerprintTargetSuggestion answers what root needs to add or convert
@@ -2665,7 +2745,7 @@ func GetFingerprintBudget(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	targets, err := fingerprint.TargetBudgets()
+	targets, err := fingerprint.TargetBudgetsAt(fingerprintNow(), c.Query("fresh") == "1")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -2677,7 +2757,8 @@ func GetFingerprintBudget(c *gin.Context) {
 		"days":  rows,
 		"unit":  caps.Unit,
 		"caps": gin.H{"e2e_tokens": caps.E2E.Tokens, "reference_tokens": caps.Reference.Tokens,
-			"e2e_usd": caps.E2E.USD, "reference_usd": caps.Reference.USD},
+			"e2e_usd": caps.E2E.USD, "reference_usd": caps.Reference.USD,
+			"quick_usd": caps.Quick.USD, "quick_tokens": caps.Quick.Tokens},
 		"targets": targets,
 	})
 }
@@ -2880,12 +2961,18 @@ func ReviewFingerprintBatch(c *gin.Context) {
 // struct fields, so that a misspelt member (an "api-key" meant as
 // "api_key") cannot be silently ignored. An empty body is an empty object.
 func decodeFingerprintRequest(c *gin.Context, v any) (map[string]bool, error) {
-	data, err := io.ReadAll(io.LimitReader(c.Request.Body, fingerprintMaxBodyBytes+1))
+	return decodeFingerprintRequestLimit(c, v, fingerprintMaxBodyBytes)
+}
+
+// decodeFingerprintRequestLimit is decodeFingerprintRequest with a body
+// limit of limit bytes (the bulk add's 256 KiB).
+func decodeFingerprintRequestLimit(c *gin.Context, v any, limit int) (map[string]bool, error) {
+	data, err := io.ReadAll(io.LimitReader(c.Request.Body, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > fingerprintMaxBodyBytes {
-		return nil, fmt.Errorf("the request body is larger than %d bytes", fingerprintMaxBodyBytes)
+	if len(data) > limit {
+		return nil, fmt.Errorf("the request body is larger than %d bytes", limit)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
 		data = []byte("{}")
@@ -3073,8 +3160,9 @@ func fingerprintStoredJSON(text string) common.RawMessage {
 	return common.RawMessage(text)
 }
 
-func fingerprintReferenceView(ref *model.FpReference) fingerprintReferenceResponse {
+func fingerprintReferenceView(ref *model.FpReference, stored map[string]bool) fingerprintReferenceResponse {
 	view := fingerprintReferenceResponse{
+		KeySource:        fingerprint.ReferenceKeySource(ref, stored),
 		Id:               ref.Id,
 		ModelKey:         ref.ModelKey,
 		SourceType:       ref.SourceType,

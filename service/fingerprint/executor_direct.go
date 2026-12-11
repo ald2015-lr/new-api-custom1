@@ -281,6 +281,10 @@ func (e *DirectExecutor) Do(ctx context.Context, req ProbeRequest) (ProbeRespons
 }
 
 func (e *DirectExecutor) do(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
+	// Quick checks never use the reference path.
+	if len(req.Extra) > 0 || len(req.Headers) > 0 {
+		return ProbeResponse{}, errors.New("fingerprint: a reference request cannot carry extra members or headers")
+	}
 	history, err := e.checkRequest(req)
 	if err != nil {
 		return ProbeResponse{}, err

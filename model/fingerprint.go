@@ -214,6 +214,9 @@ const (
 	FpBudgetPoolE2E          = "e2e"
 	FpBudgetPoolReference    = "reference"
 	FpBudgetPoolRegistration = "registration"
+	// FpBudgetPoolQuick is the pool of the key-less quick checks, charged
+	// on line FpBudgetLineQuickCheck.
+	FpBudgetPoolQuick = "quick"
 
 	FpBudgetLineE2E         = "e2e"
 	FpBudgetLineConfirm     = "confirm"
@@ -221,6 +224,7 @@ const (
 	FpBudgetLineDrift       = "drift"
 	FpBudgetLineLineupPool  = "lineup_pool"
 	FpBudgetLineFraming     = "framing"
+	FpBudgetLineQuickCheck  = "quick_check"
 )
 
 // FpBaselineStaleReasonDriftReject is the stale reason of a baseline whose
@@ -285,10 +289,18 @@ const (
 // parameter limits of every supported database.
 const fpProbeResultInsertBatchSize = 500
 
-// ErrFpReferenceInUse is returned by DeleteFpReference while a baseline or a
-// registration run still uses the reference, as its target or as one of its
-// discriminators.
-var ErrFpReferenceInUse = common.NewMessage("This reference is used by an active baseline or a running registration")
+// ErrFpReferenceBaselineInUse and ErrFpReferenceRunActive hold the keys of
+// the refusals DeleteFpReference returns, with the reference id as "id" and
+// the blocking baseline ("baseline") or run ("run").
+var (
+	ErrFpReferenceBaselineInUse = common.NewMessage("Reference {{id}} cannot be deleted: baseline #{{baseline}} is built from it")
+	ErrFpReferenceRunActive     = common.NewMessage("Reference {{id}} cannot be deleted: run #{{run}} has not finished")
+)
+
+// ErrFpAuditTargetDeleteBusy holds the key of the refusal DeleteFpAuditTarget
+// returns while a run of the target has not finished: parameters "id",
+// "name" (the public name) and "run" (the oldest such run).
+var ErrFpAuditTargetDeleteBusy = common.NewMessage("Site name {{name}} cannot be deleted: run #{{run}} has not finished")
 
 // ErrFpReferenceTaken holds the key of the refusal SaveFpReference returns
 // when the model (parameter "model", the stored key) already has a
@@ -977,10 +989,20 @@ type FpAuditTarget struct {
 	// populated table on every database; a row older than the column holds
 	// NULL, which scans as false into a new struct, and every save writes the
 	// value. Never filter on relay = false in SQL.
-	Relay     bool  `json:"relay"`
-	Enabled   bool  `json:"enabled" gorm:"not null"`
-	CreatedAt int64 `json:"created_at" gorm:"type:bigint;not null;default:0"`
-	UpdatedAt int64 `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	Relay bool `json:"relay"`
+	// PendingEnable marks a site name saved before its baseline was ready:
+	// it is kept disabled and the console offers to enable it once the
+	// baseline and the audit checks pass. Cleared when the target is
+	// enabled, or when root disables it explicitly. Nullable like Relay
+	// (rows older than the column hold NULL, which scans as false); never
+	// filter on pending_enable = false in SQL.
+	PendingEnable bool `json:"pending_enable"`
+	// QuickCheck includes the site name in the daily key-less quick checks
+	// (fingerprint_setting.quick_check_enabled). Nullable like Relay.
+	QuickCheck bool  `json:"quick_check"`
+	Enabled    bool  `json:"enabled" gorm:"not null"`
+	CreatedAt  int64 `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt  int64 `json:"updated_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
@@ -1349,30 +1371,35 @@ func SaveFpReference(ref *FpReference) error {
 }
 
 // DeleteFpReference deletes a reference unless a building or active
-// baseline, or a pending or running run, refers to it (ErrFpReferenceInUse).
-// A registration run refers to its target (reference_id) and to the
-// discriminators listed in its progress, which its confirmed plan covers:
-// deleting one would make the run impossible to resume. Deleting an id that
-// does not exist is not an error. Ids kept in other references'
+// baseline, or a pending or running run, refers to it. The refusal names
+// the blocker: ErrFpReferenceBaselineInUse with the newest such baseline,
+// or ErrFpReferenceRunActive with the oldest such run (callers compare the
+// message key). A registration run refers to its target (reference_id) and
+// to the discriminators listed in its progress, which its confirmed plan
+// covers: deleting one would make the run impossible to resume. Deleting an
+// id that does not exist is not an error. Ids kept in other references'
 // DiscriminatorIds are not cleaned up: readers skip missing ids.
 func DeleteFpReference(id int64) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
-		var baselines int64
+		var baselines []int64
 		if err := tx.Model(&FpBaseline{}).
 			Where("reference_id = ? AND status IN ?", id, []string{FpBaselineStatusBuilding, FpBaselineStatusActive}).
-			Count(&baselines).Error; err != nil {
+			Order("id DESC").Limit(1).Pluck("id", &baselines).Error; err != nil {
 			return err
+		}
+		if len(baselines) > 0 {
+			return common.NewMessage(ErrFpReferenceBaselineInUse.Key, map[string]any{"id": id, "baseline": baselines[0]})
 		}
 		// Few runs are pending or running at a time; the discriminator ids
 		// are inside the progress JSON, which no SQL filters portably.
 		var runs []FpRun
 		if err := tx.Select("id", "reference_id", "progress").
 			Where("status IN ?", []string{FpRunStatusPending, FpRunStatusRunning}).
-			Find(&runs).Error; err != nil {
+			Order("id").Find(&runs).Error; err != nil {
 			return err
 		}
-		if baselines > 0 || slices.ContainsFunc(runs, func(run FpRun) bool { return run.usesReference(id) }) {
-			return ErrFpReferenceInUse
+		if i := slices.IndexFunc(runs, func(run FpRun) bool { return run.usesReference(id) }); i >= 0 {
+			return common.NewMessage(ErrFpReferenceRunActive.Key, map[string]any{"id": id, "run": runs[i].Id})
 		}
 		return tx.Where("id = ?", id).Delete(&FpReference{}).Error
 	})
@@ -2267,27 +2294,33 @@ func ListFpModelsNotServedByEveryGroup(names, groups []string) ([]string, error)
 
 // DeleteFpAuditTarget deletes a target unless a pending or running run
 // audits it: the refusal is a *common.Message with the key of
-// ErrFpAuditTargetBusy. Deleting an id that does not exist is not an error.
-// Finished runs keep their audit_target_id. The target row is locked before
-// the runs are counted, so a run that CreateFpRunTx adds concurrently is
-// either counted or refused.
+// ErrFpAuditTargetDeleteBusy naming the oldest such run. In the same
+// transaction the target's pending and running quick checks are cancelled;
+// finished ones stay until retention. Deleting an id that does not exist is
+// not an error. Finished runs keep their audit_target_id. The target row is
+// locked before the runs are counted, so a run that CreateFpRunTx adds
+// concurrently is either counted or refused.
 func DeleteFpAuditTarget(id int64) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var targets []FpAuditTarget
-		if err := lockForUpdate(tx).Select("id").Where("id = ?", id).Find(&targets).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id", "public_name").Where("id = ?", id).Find(&targets).Error; err != nil {
 			return err
 		}
 		if len(targets) == 0 {
 			return nil
 		}
-		var active int64
+		var active []int64
 		if err := tx.Model(&FpRun{}).
 			Where("audit_target_id = ? AND status IN ?", id, fpRunActiveStatuses).
-			Count(&active).Error; err != nil {
+			Order("id").Limit(1).Pluck("id", &active).Error; err != nil {
 			return err
 		}
-		if active > 0 {
-			return common.NewMessage(ErrFpAuditTargetBusy.Key, map[string]any{"id": id})
+		if len(active) > 0 {
+			return common.NewMessage(ErrFpAuditTargetDeleteBusy.Key,
+				map[string]any{"id": id, "name": targets[0].PublicName, "run": active[0]})
+		}
+		if err := CancelFpQuickChecksOfTargetTx(tx, id); err != nil {
+			return err
 		}
 		return tx.Where("id = ?", id).Delete(&FpAuditTarget{}).Error
 	})

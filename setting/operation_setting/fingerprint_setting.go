@@ -189,6 +189,23 @@ type FingerprintSetting struct {
 	PassiveRetentionDays       int  `json:"passive_retention_days"`
 	PassiveConfirmsPerDay      int  `json:"passive_confirms_per_day"`
 	PassiveChannelDiagnosis    bool `json:"passive_channel_diagnosis"`
+	// Key-less quick checks (heuristic identity readings, never part of an
+	// audit): QuickCheckEnabled plans a daily check of every site name
+	// marked quick_check with probe set QuickCheckSet (lite or standard).
+	// Pool quick is capped at QuickCheckDailyUSDBudget whatever BudgetUnit
+	// says (per-call prices cannot be expressed in tokens); the checks whose
+	// price is unknown or 0 (booked at 0 USD) are also capped at
+	// QuickCheckDailyTokenBudget tokens (0: 300000). A name is checked on at most
+	// QuickCheckMaxChannels channels on the channel path. QuickCheckPublic
+	// lets the user page show a strong finding. Rows are kept
+	// QuickCheckRetentionDays days.
+	QuickCheckEnabled          bool    `json:"quick_check_enabled"`
+	QuickCheckSet              string  `json:"quick_check_set"`
+	QuickCheckDailyUSDBudget   float64 `json:"quick_check_daily_usd_budget"`
+	QuickCheckDailyTokenBudget int     `json:"quick_check_daily_token_budget"`
+	QuickCheckMaxChannels      int     `json:"quick_check_max_channels"`
+	QuickCheckPublic           bool    `json:"quick_check_public"`
+	QuickCheckRetentionDays    int     `json:"quick_check_retention_days"`
 }
 
 // defaultFingerprintSetting is never changed after start; normalization
@@ -268,6 +285,13 @@ var defaultFingerprintSetting = FingerprintSetting{
 	PassiveRetentionDays:         180,
 	PassiveConfirmsPerDay:        4,
 	PassiveChannelDiagnosis:      false,
+	QuickCheckEnabled:            false,
+	QuickCheckSet:                FingerprintQuickCheckSetLite,
+	QuickCheckDailyUSDBudget:     1,
+	QuickCheckDailyTokenBudget:   0,
+	QuickCheckMaxChannels:        10,
+	QuickCheckPublic:             false,
+	QuickCheckRetentionDays:      90,
 }
 
 var fingerprintSetting = defaultFingerprintSetting
@@ -316,6 +340,7 @@ type fingerprintStringOption struct {
 var fingerprintBoolOptions = []string{
 	"enabled", "strict_mode", "self_test_enabled",
 	"public_log_enabled", "public_status_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis",
+	"quick_check_enabled", "quick_check_public",
 }
 
 // The batch sizes start at the method's minimums: a KBF batch must reach
@@ -359,16 +384,19 @@ var fingerprintIntOptions = map[string]fingerprintIntOption{
 	"audit_request_timeout_seconds":      {30, 600, func(s *FingerprintSetting) *int { return &s.AuditRequestTimeoutSeconds }},
 	"confirm_window_minutes":             {10, 240, func(s *FingerprintSetting) *int { return &s.ConfirmWindowMinutes }},
 	// Below the method's 14-day maximum baseline age.
-	"drift_interval_days":           {1, 13, func(s *FingerprintSetting) *int { return &s.DriftIntervalDays }},
-	"channel_diag_max_channels":     {0, 50, func(s *FingerprintSetting) *int { return &s.ChannelDiagMaxChannels }},
-	"channel_diag_daily_per_model":  {0, 10, func(s *FingerprintSetting) *int { return &s.ChannelDiagDailyPerModel }},
-	"lineup_sessions_per_batch":     {8, 200, func(s *FingerprintSetting) *int { return &s.LineupSessionsPerBatch }},
-	"lineup_batches":                {1, 20, func(s *FingerprintSetting) *int { return &s.LineupBatches }},
-	"probe_result_retention_days":   {30, 3650, func(s *FingerprintSetting) *int { return &s.ProbeResultRetentionDays }},
-	"run_request_retention_days":    {7, 365, func(s *FingerprintSetting) *int { return &s.RunRequestRetentionDays }},
-	"passive_hourly_retention_days": {9, 90, func(s *FingerprintSetting) *int { return &s.PassiveHourlyRetentionDays }},
-	"passive_retention_days":        {30, 3650, func(s *FingerprintSetting) *int { return &s.PassiveRetentionDays }},
-	"passive_confirms_per_day":      {0, 48, func(s *FingerprintSetting) *int { return &s.PassiveConfirmsPerDay }},
+	"drift_interval_days":            {1, 13, func(s *FingerprintSetting) *int { return &s.DriftIntervalDays }},
+	"channel_diag_max_channels":      {0, 50, func(s *FingerprintSetting) *int { return &s.ChannelDiagMaxChannels }},
+	"channel_diag_daily_per_model":   {0, 10, func(s *FingerprintSetting) *int { return &s.ChannelDiagDailyPerModel }},
+	"lineup_sessions_per_batch":      {8, 200, func(s *FingerprintSetting) *int { return &s.LineupSessionsPerBatch }},
+	"lineup_batches":                 {1, 20, func(s *FingerprintSetting) *int { return &s.LineupBatches }},
+	"probe_result_retention_days":    {30, 3650, func(s *FingerprintSetting) *int { return &s.ProbeResultRetentionDays }},
+	"run_request_retention_days":     {7, 365, func(s *FingerprintSetting) *int { return &s.RunRequestRetentionDays }},
+	"passive_hourly_retention_days":  {9, 90, func(s *FingerprintSetting) *int { return &s.PassiveHourlyRetentionDays }},
+	"passive_retention_days":         {30, 3650, func(s *FingerprintSetting) *int { return &s.PassiveRetentionDays }},
+	"passive_confirms_per_day":       {0, 48, func(s *FingerprintSetting) *int { return &s.PassiveConfirmsPerDay }},
+	"quick_check_daily_token_budget": {0, 100_000_000, func(s *FingerprintSetting) *int { return &s.QuickCheckDailyTokenBudget }},
+	"quick_check_max_channels":       {1, 50, func(s *FingerprintSetting) *int { return &s.QuickCheckMaxChannels }},
+	"quick_check_retention_days":     {7, 365, func(s *FingerprintSetting) *int { return &s.QuickCheckRetentionDays }},
 }
 
 var fingerprintFloatOptions = map[string]fingerprintFloatOption{
@@ -381,8 +409,9 @@ var fingerprintFloatOptions = map[string]fingerprintFloatOption{
 	"confirm_reserve_share": {0, 0.9, false, func(s *FingerprintSetting) *float64 { return &s.ConfirmReserveShare }},
 	"budget_reserve_factor": {1, 10, false, func(s *FingerprintSetting) *float64 { return &s.BudgetReserveFactor }},
 	// The USD caps are positive: under budget_unit usd they are the caps.
-	"daily_e2e_usd_budget":       {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.DailyE2EUSDBudget }},
-	"daily_reference_usd_budget": {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.DailyReferenceUSDBudget }},
+	"daily_e2e_usd_budget":         {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.DailyE2EUSDBudget }},
+	"daily_reference_usd_budget":   {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.DailyReferenceUSDBudget }},
+	"quick_check_daily_usd_budget": {0, 100000, true, func(s *FingerprintSetting) *float64 { return &s.QuickCheckDailyUSDBudget }},
 }
 
 var fingerprintStringOptions = map[string]fingerprintStringOption{
@@ -411,6 +440,10 @@ var fingerprintStringOptions = map[string]fingerprintStringOption{
 		fingerprintEnumOption(FingerprintFillerSourceCorpus, FingerprintFillerSourceNone),
 		func(s *FingerprintSetting) *string { return &s.FillerSource },
 	},
+	"quick_check_set": {
+		fingerprintEnumOption(FingerprintQuickCheckSetLite, FingerprintQuickCheckSetStandard),
+		func(s *FingerprintSetting) *string { return &s.QuickCheckSet },
+	},
 	"filler_corpus_version": {
 		func(key, value string) error {
 			if value == "" || fingerprintFillerCorpusIDPattern.MatchString(value) {
@@ -426,6 +459,12 @@ var fingerprintStringOptions = map[string]fingerprintStringOption{
 const (
 	FingerprintBudgetUnitUSD    = "usd"
 	FingerprintBudgetUnitTokens = "tokens"
+)
+
+// Values of the setting quick_check_set: the probe sets of a quick check.
+const (
+	FingerprintQuickCheckSetLite     = "lite"
+	FingerprintQuickCheckSetStandard = "standard"
 )
 
 // DefaultFingerprintFillerRatio is the default filler_ratio: one filler per

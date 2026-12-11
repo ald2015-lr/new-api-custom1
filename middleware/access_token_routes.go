@@ -261,6 +261,27 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/fingerprints/admin/fillers/:corpus_id/retire":       accessTokenScopeRule("ops:write"),
 	// System overview (ds §4.1).
 	"GET /api/fingerprints/admin/status": accessTokenScopeRule("ops:read"),
+	// Simpler setup and quick checks (controller/fingerprint_easy.go).
+	"GET /api/fingerprints/admin/vendor-keys":                 accessTokenScopeRule("ops:read"),
+	"PUT /api/fingerprints/admin/vendor-keys/:source":         accessTokenScopeRule("ops:write"),
+	"DELETE /api/fingerprints/admin/vendor-keys/:source":      accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/vendor-keys/:source/check":  accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/site-models":                 accessTokenScopeRule("ops:read"),
+	"POST /api/fingerprints/admin/audit-targets/bulk":         accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/audit-targets/enable-ready": accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/catalog/models":              accessTokenScopeRule("ops:read"),
+	"POST /api/fingerprints/admin/quick-setup/propose":        accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/quick-setup/apply":          accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/quick-setup/register":       accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/registration-queue":          accessTokenScopeRule("ops:read"),
+	"DELETE /api/fingerprints/admin/registration-queue/:id":   accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/setup":                       accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/quick-checks":                accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/quick-checks/latest":         accessTokenScopeRule("ops:read"),
+	"GET /api/fingerprints/admin/quick-checks/:id":            accessTokenScopeRule("ops:read"),
+	"POST /api/fingerprints/admin/quick-checks/estimate":      accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/quick-checks":               accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/quick-checks/:id/cancel":    accessTokenScopeRule("ops:write"),
 
 	// router/api-router.go: /api/fingerprints/log (dt §9.1). These rules
 	// apply only while the log is not public: FingerprintPublicLog then

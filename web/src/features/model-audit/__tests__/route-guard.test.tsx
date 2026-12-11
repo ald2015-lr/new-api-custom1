@@ -82,7 +82,15 @@ describe('model audit routes', () => {
   it('lets root open every section', async () => {
     useAuthStore.getState().auth.setUser(ROOT)
 
-    for (const section of ['status', 'runs', 'references', 'alarms']) {
+    for (const section of [
+      'status',
+      'quick-checks',
+      'runs',
+      'references',
+      'keys',
+      'setup',
+      'alarms',
+    ]) {
       expect(await landingPath(`/model-audit/${section}`)).toBe(
         `/model-audit/${section}`
       )

@@ -123,6 +123,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 		model.SystemTaskTypeFingerprintLogAnchor:      true,
 		model.SystemTaskTypeFingerprintBatchLifecycle: true,
 		model.SystemTaskTypeFingerprintPassive:        true,
+		model.SystemTaskTypeFingerprintQuickCheck:     true,
 	}, scheduled)
 
 	t.Run("lab origin", func(t *testing.T) {
@@ -161,7 +162,8 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
 				&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
 				&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
-				&model.FpFillerCorpus{}, &model.FpFillerItem{}, &model.Token{}))
+				&model.FpFillerCorpus{}, &model.FpFillerItem{}, &model.Token{},
+				&model.FpVendorKey{}, &model.FpQuickCheck{}, &model.FpRegistrationQueue{}))
 
 			// Every step moves the clock on by two minutes, past the cached
 			// answers of the e2e schedule.
@@ -208,7 +210,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					model.SystemTaskTypeFingerprintChannelDiag: false, model.SystemTaskTypeFingerprintReference: true,
 					model.SystemTaskTypeFingerprintMaintenance: true, model.SystemTaskTypeFingerprintPassive: true,
 					model.SystemTaskTypeFingerprintLogCheckpoint: false, model.SystemTaskTypeFingerprintLogAnchor: false,
-					model.SystemTaskTypeFingerprintBatchLifecycle: false,
+					model.SystemTaskTypeFingerprintBatchLifecycle: false, model.SystemTaskTypeFingerprintQuickCheck: false,
 				}
 				enabled, intervals := schedule()
 				assert.Equal(t, idle, enabled)
@@ -859,6 +861,9 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				// warning; a root that a webhook reaches clears its warning.
 				overview := func() []any {
 					t.Helper()
+					// The overview is cached for 10 seconds; the console
+					// reads it fresh after a change.
+					fingerprint.InvalidateConsoleCaches()
 					r := call(GetFingerprintAdminStatus, http.MethodGet, ``, 0)
 					require.True(t, r.Success, r.MessageKey)
 					assert.Equal(t, true, r.Data["log"].(map[string]any)["initialized"])
@@ -1100,6 +1105,533 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				}
 				_, r = serve(ListFingerprintRuns, http.MethodGet, "/api/fingerprints/admin/runs?model_key="+strings.Repeat("m", 129), ``, nil)
 				assert.Equal(t, [2]any{false, "Invalid parameters"}, [2]any{r.Success, r.MessageKey})
+
+				// The simpler setup (spec §10.1): vendor keys, the delete
+				// refusals, bulk add and enable-ready, quick checks, one-click
+				// setup with its registration queue, and the site price.
+				type listReply struct {
+					Success    bool    `json:"success"`
+					MessageKey string  `json:"message_key"`
+					Data       []any   `json:"data"`
+					DataKeyOK  *bool   `json:"data_key_ok"`
+					Node       *string `json:"node"`
+				}
+				list := func(handler gin.HandlerFunc, target string) listReply {
+					t.Helper()
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodGet, target, nil)
+					c.Set("id", root.Id)
+					c.Set("role", common.RoleRootUser)
+					handler(c)
+					var r listReply
+					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &r), recorder.Body.String())
+					require.True(t, r.Success, recorder.Body.String())
+					return r
+				}
+				vendorCall := func(handler gin.HandlerFunc, method, source, body string) (*httptest.ResponseRecorder, reply) {
+					t.Helper()
+					return serve(handler, method, "/api/fingerprints/admin/vendor-keys/"+source, body, gin.Params{{Key: "source", Value: source}})
+				}
+				idOf := func(r reply) int64 {
+					t.Helper()
+					require.True(t, r.Success, r.MessageKey)
+					return int64(r.Data["id"].(float64))
+				}
+				findItem := func(items []any, field string, value any) map[string]any {
+					t.Helper()
+					for _, item := range items {
+						if m := item.(map[string]any); m[field] == value {
+							return m
+						}
+					}
+					require.Failf(t, "item not found", "%s = %v", field, value)
+					return nil
+				}
+
+				// Vendor keys: a reference without a key of its own is refused
+				// until the vendor key of its source exists, then saved with
+				// key_source vendor. The key is never answered; the operation
+				// audits name the source only.
+				const vendorSecret = "sk-or-v1-synthetic-vendor-0123456789abcdef"
+				waitRefBody := `{"model_key":"synthetic-wait-model","source_type":"openrouter","vendor":"google",` +
+					`"price_input_per_m":0.3,"price_output_per_m":2.5,"role":"reference"}`
+				r = call(CreateFingerprintReference, http.MethodPost, waitRefBody, 0)
+				assert.Equal(t, [3]any{false, "No API key for {{source}}: add one under Vendor keys", map[string]any{"source": "openrouter"}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				_, r = vendorCall(SetFingerprintVendorKey, http.MethodPut, "mistral", `{"api_key":"`+vendorSecret+`"}`)
+				assert.Equal(t, [2]any{false, "Unknown key source {{source}}"}, [2]any{r.Success, r.MessageKey})
+				recorder, r = vendorCall(SetFingerprintVendorKey, http.MethodPut, "openrouter", `{"api_key":"`+vendorSecret+`"}`)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [4]any{"Vendor key saved", true, "…cdef", true}, [4]any{r.MessageKey, r.Data["configured"], r.Data["key_hint"], r.Data["readable"]})
+				assert.NotContains(t, recorder.Body.String(), vendorSecret)
+				vendorAudit := lastAudit("fingerprint.vendor_key.set")
+				vendorParams, err := common.Marshal(vendorAudit.Other.Op.Params)
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"source":"openrouter"}`, string(vendorParams))
+				assert.Equal(t, "Set the fingerprint vendor key of openrouter", vendorAudit.Content)
+				keys := list(ListFingerprintVendorKeys, "/api/fingerprints/admin/vendor-keys")
+				require.Len(t, keys.Data, 4)
+				require.NotNil(t, keys.DataKeyOK)
+				require.NotNil(t, keys.Node)
+				assert.Equal(t, [3]any{true, "openrouter", "anthropic"}, [3]any{*keys.DataKeyOK, keys.Data[0].(map[string]any)["source"], keys.Data[2].(map[string]any)["source"]})
+				r = call(CreateFingerprintReference, http.MethodPost, waitRefBody, 0)
+				waitRefID := idOf(r)
+				assert.Equal(t, [2]any{"vendor", false}, [2]any{r.Data["key_source"], r.Data["has_api_key"]})
+				refs := list(ListFingerprintReferences, "/api/fingerprints/admin/references")
+				assert.Equal(t, "own", findItem(refs.Data, "id", float64(sharedRefID))["key_source"])
+				_, r = vendorCall(SetFingerprintVendorKey, http.MethodPut, "google", `{"api_key":"`+vendorSecret+`"}`)
+				require.True(t, r.Success, r.MessageKey)
+				_, r = vendorCall(DeleteFingerprintVendorKey, http.MethodDelete, "google", ``)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{"Vendor key deleted", "google", float64(0)}, [3]any{r.MessageKey, r.Data["source"], r.Data["references_using"]})
+				vendorAudit = lastAudit("fingerprint.vendor_key.delete")
+				vendorParams, err = common.Marshal(vendorAudit.Other.Op.Params)
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"source":"google"}`, string(vendorParams))
+				var vendorAudits []model.AuditLog
+				require.NoError(t, model.LOG_DB.Where("action LIKE ?", "fingerprint.vendor_key.%").Find(&vendorAudits).Error)
+				require.Len(t, vendorAudits, 3)
+				stored, err = common.Marshal(vendorAudits)
+				require.NoError(t, err)
+				assert.NotContains(t, string(stored), vendorSecret)
+
+				// A reference is not deleted while a run uses it or a baseline
+				// is built from it; a target not while one of its runs has not
+				// finished. The refusals name the blocking row.
+				waitRun := &model.FpRun{Kind: model.FpRunKindBaseline, ModelKey: "synthetic-wait-model", ReferenceId: waitRefID,
+					Status: model.FpRunStatusPending, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(waitRun))
+				r = call(DeleteFingerprintReference, http.MethodDelete, ``, waitRefID)
+				assert.Equal(t, [3]any{false, "Reference {{id}} cannot be deleted: run #{{run}} has not finished",
+					map[string]any{"id": float64(waitRefID), "run": float64(waitRun.Id)}}, [3]any{r.Success, r.MessageKey, r.MessageParams})
+				cancelled, err = model.CancelFpRun(waitRun.Id, fingerprint.AuditStopCancelled)
+				require.NoError(t, err)
+				require.True(t, cancelled)
+				var sharedBaselines []int64
+				require.NoError(t, db.Model(&model.FpBaseline{}).Where("reference_id = ?", sharedRefID).Order("id DESC").Limit(1).Pluck("id", &sharedBaselines).Error)
+				require.Len(t, sharedBaselines, 1)
+				r = call(DeleteFingerprintReference, http.MethodDelete, ``, sharedRefID)
+				assert.Equal(t, [3]any{false, "Reference {{id}} cannot be deleted: baseline #{{baseline}} is built from it",
+					map[string]any{"id": float64(sharedRefID), "baseline": float64(sharedBaselines[0])}}, [3]any{r.Success, r.MessageKey, r.MessageParams})
+				busyRun := &model.FpRun{Kind: model.FpRunKindE2E, Path: model.FpPathE2E, ModelKey: siteName, AuditTargetId: sharedID,
+					Status: model.FpRunStatusPending, TriggerKind: model.FpTriggerManual, LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpRun(busyRun))
+				r = call(DeleteFingerprintAuditTarget, http.MethodDelete, ``, sharedID)
+				assert.Equal(t, [3]any{false, "Site name {{name}} cannot be deleted: run #{{run}} has not finished",
+					map[string]any{"id": float64(sharedID), "name": siteName, "run": float64(busyRun.Id)}}, [3]any{r.Success, r.MessageKey, r.MessageParams})
+				cancelled, err = model.CancelFpRun(busyRun.Id, fingerprint.AuditStopCancelled)
+				require.NoError(t, err)
+				require.True(t, cancelled)
+
+				// logged_state: only a target whose model key has a public
+				// state in the log (deleting it annotates that state).
+				siteStatus := &model.FpModelStatus{ModelKey: siteName, Path: model.FpPathE2E, State: "ok"}
+				require.NoError(t, db.Create(siteStatus).Error)
+				require.NoError(t, db.Model(siteStatus).Update("state_log_index", logSize()-1).Error)
+				views := list(ListFingerprintAuditTargets, "/api/fingerprints/admin/audit-targets?fresh=1")
+				assert.Equal(t, [2]any{true, false}, [2]any{findItem(views.Data, "id", float64(sharedID))["logged_state"],
+					findItem(views.Data, "id", float64(legacyID))["logged_state"]})
+
+				// Bulk add: a name with a reference of its real model is
+				// enabled, one whose real model has no baseline waits
+				// (disabled, pending), a malformed or existing name is
+				// skipped; audits start only while the feature is on.
+				const flashName = "[按次]gemini-3.8-flash"
+				require.NoError(t, db.Create(&model.Channel{Id: 91, Name: "synthetic-flash-channel", Type: 1, Key: "synthetic-key", Group: "default",
+					Models: flashName + ",[B]" + sharedKey + ",[C]" + sharedKey + ",synthetic-token-model", Status: common.ChannelStatusEnabled}).Error)
+				for _, name := range []string{flashName, "[B]" + sharedKey, "[C]" + sharedKey, "synthetic-token-model"} {
+					require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: 91, Enabled: true}).Error)
+				}
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
+					`{"names":["[B]`+sharedKey+`"," `+flashName+` ","bad\u0001name","`+siteName+`"],"audit_group":"default","quick_check":true,"relay":true}`, nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{"Added {{created}} site names, {{pending}} wait for their baseline", map[string]any{"created": float64(2), "pending": float64(1)}},
+					[2]any{r.MessageKey, r.MessageParams})
+				assert.Equal(t, [3]any{float64(1), float64(1), float64(0)}, [3]any{r.Data["enabled_count"], r.Data["pending_count"], r.Data["audits_start"]},
+					"no audit starts while the feature is off")
+				bulkCreated := r.Data["created"].([]any)
+				require.Len(t, bulkCreated, 2)
+				enabledItem, pendingItem := findItem(bulkCreated, "public_name", "[B]"+sharedKey), findItem(bulkCreated, "public_name", flashName)
+				assert.Equal(t, [4]any{true, false, sharedKey, nil}, [4]any{enabledItem["enabled"], enabledItem["pending_enable"], enabledItem["baseline_model_key"], enabledItem["not_ready"]})
+				assert.Equal(t, [4]any{false, true, "gemini-3.8-flash", "Model {{model}} has no baseline that can be audited"},
+					[4]any{pendingItem["enabled"], pendingItem["pending_enable"], pendingItem["baseline_model_key"], pendingItem["not_ready"].(map[string]any)["key"]})
+				for _, item := range []map[string]any{enabledItem, pendingItem} {
+					created, err := model.GetFpAuditTarget(int64(item["id"].(float64)))
+					require.NoError(t, err)
+					assert.Equal(t, [2]any{true, 1}, [2]any{created.Relay, created.AuditsPerDay}, "a relay name starts at one audit a day")
+				}
+				flashID := int64(pendingItem["id"].(float64))
+				assert.ElementsMatch(t, []any{
+					map[string]any{"name": "bad\u0001name", "reason": fingerprint.BulkSkipNameInvalid},
+					map[string]any{"name": siteName, "reason": fingerprint.BulkSkipExists},
+				}, r.Data["skipped"])
+				setFeature(true)
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
+					`{"names":["[C]`+sharedKey+`"],"audit_group":"default"}`, nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{float64(1), float64(1)}, [2]any{r.Data["enabled_count"], r.Data["audits_start"]})
+				plain, err := model.GetFpAuditTarget(int64(r.Data["created"].([]any)[0].(map[string]any)["id"].(float64)))
+				require.NoError(t, err)
+				assert.Equal(t, [2]any{false, 0}, [2]any{plain.Relay, plain.AuditsPerDay}, "other names follow the global frequency")
+				setFeature(false)
+				// A name another request adds between this request's read and
+				// its insert is reported as existing, not as an error.
+				const raceName = "[R]" + sharedKey
+				var raced atomic.Bool
+				raced.Store(true)
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register("fp_test:concurrent_bulk_add", func(tx *gorm.DB) {
+					if tx.Statement.Table == "fp_audit_targets" && raced.CompareAndSwap(true, false) {
+						other := &model.FpAuditTarget{ModelKey: raceName, PublicName: raceName, AuditGroup: "default"}
+						require.NoError(t, tx.Session(&gorm.Session{NewDB: true}).Create(other).Error)
+					}
+				}))
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
+					`{"names":["`+raceName+`"],"audit_group":"default"}`, nil)
+				require.NoError(t, db.Callback().Query().Remove("fp_test:concurrent_bulk_add"))
+				require.False(t, raced.Load(), "the concurrent insert ran")
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{[]any{}, []any{map[string]any{"name": raceName, "reason": fingerprint.BulkSkipExists}}},
+					[2]any{r.Data["created"], r.Data["skipped"]})
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk", `{"names":[],"audit_group":"default"}`, nil)
+				assert.Equal(t, [2]any{false, "Field {{field}} must be between {{min}} and {{max}}"}, [2]any{r.Success, r.MessageKey})
+
+				// Saved before its baseline: enable_when_ready saves the target
+				// disabled and pending; enable-ready enables those whose checks
+				// pass and lists the others; an enable or an explicit disable
+				// ends the wait.
+				waitIDs := make([]int64, 2)
+				for i := range waitIDs {
+					body := fmt.Sprintf(`{"model_key":"[W%d]synthetic-wait-model","baseline_model_key":"synthetic-wait-model","audit_group":"default","enable_when_ready":true}`, i)
+					r = call(CreateFingerprintAuditTarget, http.MethodPost, body, 0)
+					waitIDs[i] = idOf(r)
+					assert.Equal(t, [3]any{"Saved. Audits start after the baseline is ready", false, true}, [3]any{r.MessageKey, r.Data["enabled"], r.Data["pending_enable"]})
+				}
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"[W9]synthetic-wait-model","baseline_model_key":"bad key","enable_when_ready":true}`, 0)
+				assert.Equal(t, [2]any{false, "Model name {{model}} is invalid"}, [2]any{r.Success, r.MessageKey}, "only a missing baseline waits")
+				waitBaseline := &model.FpBaseline{ModelKey: "synthetic-wait-model", SourceType: fingerprint.SourceTypeOpenRouter, ReferenceId: waitRefID,
+					Status: model.FpBaselineStatusActive, CapturedAt: now, Data: model.LongText(`{"protocol":"openai_chat"}`), LogIndex: model.FpLogIndexNone}
+				require.NoError(t, model.CreateFpBaseline(model.DB, waitBaseline))
+				r = call(DeleteFingerprintReference, http.MethodDelete, ``, waitRefID)
+				assert.Equal(t, [3]any{false, "Reference {{id}} cannot be deleted: baseline #{{baseline}} is built from it",
+					map[string]any{"id": float64(waitRefID), "baseline": float64(waitBaseline.Id)}}, [3]any{r.Success, r.MessageKey, r.MessageParams})
+				_, r = serve(EnableReadyFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/enable-ready",
+					fmt.Sprintf(`{"ids":[%d,%d]}`, waitIDs[0], flashID), nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{"Enabled {{count}} site names", []any{float64(waitIDs[0])}}, [2]any{r.MessageKey, r.Data["enabled"]})
+				failed := r.Data["failed"].([]any)
+				require.Len(t, failed, 1)
+				assert.Equal(t, [3]any{float64(flashID), flashName, "Model {{model}} has no baseline that can be audited"},
+					[3]any{failed[0].(map[string]any)["id"], failed[0].(map[string]any)["public_name"], failed[0].(map[string]any)["error"].(map[string]any)["key"]})
+				for _, want := range []struct {
+					id             int64
+					enabled, waits bool
+				}{{waitIDs[0], true, false}, {waitIDs[1], false, true}, {flashID, false, true}} {
+					target, err := model.GetFpAuditTarget(want.id)
+					require.NoError(t, err)
+					assert.Equal(t, [2]bool{want.enabled, want.waits}, [2]bool{target.Enabled, target.PendingEnable}, want.id)
+				}
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":true}`, waitIDs[1])
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{true, false}, [2]any{r.Data["enabled"], r.Data["pending_enable"]}, "an enable ends the wait")
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"relay":true}`, flashID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{false, true}, [2]any{r.Data["enabled"], r.Data["pending_enable"]}, "another change keeps the wait")
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":false}`, flashID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{false, false}, [2]any{r.Data["enabled"], r.Data["pending_enable"]}, "an explicit disable ends the wait")
+
+				// The site price of a quick-check estimate: per call or per
+				// token from the public price list and the ratio of the audit
+				// user's group using the token group (a special user-group
+				// ratio first; with auto, the highest ratio it may be routed
+				// to); unknown for a name the list lacks.
+				previousUsable := setting.UserUsableGroups2JSONString()
+				previousAuto := setting.AutoGroups2JsonString()
+				previousGroupGroup := ratio_setting.GroupGroupRatio2JSONString()
+				t.Cleanup(func() {
+					require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsable))
+					require.NoError(t, setting.UpdateAutoGroupsByJsonString(previousAuto))
+					require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousGroupGroup))
+					model.InvalidatePricingCache()
+				})
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP"}`))
+				require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["default","vip"]`))
+				require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2.5,"fp_reference":1}`))
+				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"`+flashName+`":0.05}`))
+				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"synthetic-token-model":1.5}`))
+				require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"synthetic-token-model":4}`))
+				model.InvalidatePricingCache()
+				auditAccount, err := model.GetActiveFpAuditAccount("default")
+				require.NoError(t, err)
+				require.NotNil(t, auditAccount)
+				setTokenGroup := func(group string) {
+					t.Helper()
+					require.NoError(t, db.Model(&model.FpAuditAccount{}).Where("id = ?", auditAccount.Id).Update("token_group", group).Error)
+				}
+				t.Cleanup(func() { setTokenGroup(auditAccount.TokenGroup) })
+				setTokenGroup("default")
+				for _, tc := range []struct {
+					name, tokenGroup string
+					want             fingerprint.SitePrice
+				}{
+					{flashName, "default", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.05}},
+					{flashName, "", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.05}},
+					{flashName, "vip", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.125}},
+					{flashName, "auto", fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.125}},
+					{"synthetic-token-model", "default", fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: 3, OutputPerM: 12}},
+					{"synthetic-unlisted-model", "default", fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}},
+				} {
+					setTokenGroup(tc.tokenGroup)
+					price, err := fingerprintSitePrice(tc.name, "default", tc.tokenGroup)
+					require.NoError(t, err)
+					assert.Equal(t, tc.want.Basis, price.Basis, tc)
+					assert.InDelta(t, tc.want.PerCallUSD, price.PerCallUSD, 1e-9, tc)
+					assert.InDelta(t, tc.want.InputPerM, price.InputPerM, 1e-9, tc)
+					assert.InDelta(t, tc.want.OutputPerM, price.OutputPerM, 1e-9, tc)
+				}
+				// The site bills a special ratio of the user's group for a
+				// token group, so the estimate does too.
+				require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"default":{"vip":4}}`))
+				for tokenGroup, want := range map[string]float64{"vip": 0.2, "auto": 0.2, "default": 0.05} {
+					price, err := fingerprintSitePrice(flashName, "default", tokenGroup)
+					require.NoError(t, err)
+					assert.InDelta(t, want, price.PerCallUSD, 1e-9, tokenGroup)
+				}
+				require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousGroupGroup))
+				setTokenGroup("default")
+
+				// Quick checks: the start re-estimates and refuses a changed
+				// total, unknown prices without their confirmation, a total
+				// over today's quick budget, and a check already queued; a
+				// start queues the task and no fingerprint run.
+				quickBody := fmt.Sprintf(`{"target_ids":[%d],"path":"channels","check_set":"lite"`, flashID)
+				_, r = serve(EstimateFingerprintQuickChecks, http.MethodPost, "/api/fingerprints/admin/quick-checks/estimate", quickBody+`}`, nil)
+				require.True(t, r.Success, r.MessageKey)
+				estimated := r.Data["items"].([]any)[0].(map[string]any)
+				assert.Equal(t, [5]any{float64(1), float64(12), "per_call", "gemini-3.8-flash", ""},
+					[5]any{estimated["channels"], estimated["requests_max"], estimated["price_basis"], estimated["claimed_model"], estimated["skip"]})
+				assert.InDelta(t, 0.6, r.Data["total_usd"].(float64), 1e-9)
+				startQuick := func(confirm string) reply {
+					t.Helper()
+					_, r := serve(StartFingerprintQuickChecks, http.MethodPost, "/api/fingerprints/admin/quick-checks", quickBody+confirm+`}`, nil)
+					return r
+				}
+				r = startQuick(`,"confirm_usd":0.1`)
+				assert.Equal(t, [3]any{false, "The estimate changed to {{amount}} USD; confirm again", map[string]any{"amount": "0.60"}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				assert.InDelta(t, 0.6, r.Data["total_usd"].(float64), 1e-9, "the new estimate comes with the refusal")
+				unpriced := deps
+				unpriced.SitePrice = func(string, string, string) (fingerprint.SitePrice, error) {
+					return fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}, nil
+				}
+				fingerprint.Configure(unpriced)
+				r = startQuick(`,"confirm_usd":0.6`)
+				assert.Equal(t, [3]any{false, "{{count}} names have no price estimate; confirm them explicitly", map[string]any{"count": float64(1)}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				fingerprint.Configure(deps)
+				t.Cleanup(func() {
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "quick_check_daily_usd_budget": "1"}))
+				})
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "quick_check_daily_usd_budget": "0.5"}))
+				r = startQuick(`,"confirm_usd":0.6`)
+				assert.Equal(t, [3]any{false, "Not enough quick-check budget today: {{left}} USD left, {{needed}} USD needed",
+					map[string]any{"left": "0.50", "needed": "0.60"}}, [3]any{r.Success, r.MessageKey, r.MessageParams})
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{prefix + "quick_check_daily_usd_budget": "1"}))
+				var quickRows int64
+				require.NoError(t, db.Model(&model.FpQuickCheck{}).Count(&quickRows).Error)
+				assert.Zero(t, quickRows, "a refused start queues nothing")
+				r = startQuick(`,"confirm_usd":0.6`)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{"Quick checks queued: {{count}}", map[string]any{"count": float64(1)}}, [2]any{r.MessageKey, r.MessageParams})
+				checkIDs := r.Data["check_ids"].([]any)
+				require.Len(t, checkIDs, 1)
+				checkID := int64(checkIDs[0].(float64))
+				quickTask, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintQuickCheck)
+				require.NoError(t, err)
+				assert.NotNil(t, quickTask, "the start queues the quick-check task")
+				r = startQuick(`,"confirm_usd":0.6`)
+				assert.Equal(t, [3]any{false, "Already being checked", map[string]any{"reason": fingerprint.QuickSkipAlreadyQueued}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams}, "a double submit")
+				assert.Equal(t, fingerprint.QuickSkipAlreadyQueued, r.Data["items"].([]any)[0].(map[string]any)["skip"])
+				r = call(GetFingerprintQuickCheck, http.MethodGet, ``, checkID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{model.FpQuickCheckStatusPending, flashName, float64(91)}, [3]any{r.Data["status"], r.Data["public_name"], r.Data["channel_id"]})
+				r = call(CancelFingerprintQuickCheck, http.MethodPost, ``, checkID)
+				assert.Equal(t, [2]any{true, "Cancelled"}, [2]any{r.Success, r.MessageKey})
+				r = call(CancelFingerprintQuickCheck, http.MethodPost, ``, checkID)
+				assert.Equal(t, [2]any{false, "Quick check {{id}} has already ended"}, [2]any{r.Success, r.MessageKey})
+				require.NoError(t, db.Model(&model.FpRun{}).Where("audit_target_id = ?", flashID).Count(&runs).Error)
+				assert.Zero(t, runs, "a quick check is never a fingerprint run")
+
+				// One-click setup: apply creates the discriminator and the
+				// reference on the vendor key, points the names at the key
+				// and plans the registration; a repeat reuses everything; a
+				// reference without prices is refused under USD caps.
+				applyBody := func(key string, in, out float64, names string) string {
+					return fmt.Sprintf(`{"model_key":%q,"vendor":"google","source_type":"openrouter","upstream_model":"google/%s",`+
+						`"price_input_per_m":%g,"price_output_per_m":%g,"discriminator":{"model_key":"gemini-3.8-flash-lite",`+
+						`"upstream_model":"google/gemini-3.8-flash-lite","price_input_per_m":0.1,"price_output_per_m":0.4},`+
+						`"names":[%s],"audit_group":"default","options":{"layers":["l1"]}}`, key, key, in, out, names)
+				}
+				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
+					applyBody("gemini-3.8-flash", 0.3, 2.5, `"`+flashName+`"`), nil)
+				require.True(t, r.Success, r.MessageKey)
+				flashRef := r.Data["reference"].(map[string]any)
+				discRef := r.Data["discriminator"].(map[string]any)
+				assert.Equal(t, [6]any{true, false, "vendor", "vendor", true, model.FpReferenceRoleDiscriminator},
+					[6]any{flashRef["created"], flashRef["changed"], flashRef["key_source"], discRef["key_source"], discRef["created"], discRef["role"]})
+				assert.NotContains(t, discRef, "changed")
+				assert.Equal(t, []any{discRef["id"]}, flashRef["discriminator_ids"])
+				pointed := r.Data["targets"].([]any)
+				require.Len(t, pointed, 1)
+				assert.Equal(t, [4]any{float64(flashID), false, false, true}, [4]any{pointed[0].(map[string]any)["id"], pointed[0].(map[string]any)["created"],
+					pointed[0].(map[string]any)["enabled"], pointed[0].(map[string]any)["pending_enable"]}, "the disabled target is pointed at the key and waits again")
+				flashPlan := r.Data["plan"].(map[string]any)
+				assert.Len(t, flashPlan["hash"], 64)
+				assert.Equal(t, [2]any{nil, nil}, [2]any{r.Data["baseline"], r.Data["plan_error"]})
+				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
+					applyBody("gemini-3.8-flash", 0.3, 2.5, `"`+flashName+`"`), nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [4]any{false, false, false, flashPlan["hash"]}, [4]any{r.Data["reference"].(map[string]any)["created"],
+					r.Data["reference"].(map[string]any)["changed"], r.Data["discriminator"].(map[string]any)["created"], r.Data["plan"].(map[string]any)["hash"]},
+					"a repeat changes nothing")
+				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
+					applyBody("gemini-3.8-ultra", 0, 0, ``), nil)
+				assert.Equal(t, [2]any{false, "Reference prices must be above 0 while the daily caps are in USD"}, [2]any{r.Success, r.MessageKey})
+				unpricedRef, err := model.GetFpReferenceByModelSource("gemini-3.8-ultra", fingerprint.SourceTypeOpenRouter)
+				require.NoError(t, err)
+				assert.Nil(t, unpricedRef)
+				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
+					applyBody("gemini-3.8-flash-lite", 0.1, 0.4, ``), nil)
+				assert.Equal(t, [2]any{false, "A reference cannot be its own discriminator"}, [2]any{r.Success, r.MessageKey},
+					"a model is never its own comparison model")
+				_, r = serve(ApplyFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/apply",
+					applyBody("gemini-3.8-pro", 1.25, 10, ``), nil)
+				require.True(t, r.Success, r.MessageKey)
+				proRef := r.Data["reference"].(map[string]any)
+				proPlan := r.Data["plan"].(map[string]any)
+
+				// Registering two plans at once: a changed hash refuses both
+				// with the new plans and starts nothing; confirmed, the first
+				// starts and the second waits in the queue.
+				registerItem := func(ref, plan map[string]any, hash string) string {
+					options, err := common.Marshal(plan["options"])
+					require.NoError(t, err)
+					return fmt.Sprintf(`{"reference_id":%d,"plan_hash":%q,"options":%s}`, int64(ref["id"].(float64)), hash, options)
+				}
+				total := flashPlan["cost_usd"].(float64) + proPlan["cost_usd"].(float64)
+				registerBody := func(proHash string) string {
+					return fmt.Sprintf(`{"items":[%s,%s],"confirm_total_usd":%g}`, registerItem(flashRef, flashPlan, flashPlan["hash"].(string)),
+						registerItem(proRef, proPlan, proHash), total)
+				}
+				countRegistrations := func() int64 {
+					t.Helper()
+					var n int64
+					require.NoError(t, db.Model(&model.FpRun{}).Where("kind = ? AND reference_id IN ?", model.FpRunKindBaseline,
+						[]int64{int64(flashRef["id"].(float64)), int64(proRef["id"].(float64))}).Count(&n).Error)
+					return n
+				}
+				_, r = serve(RegisterFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/register", registerBody(strings.Repeat("d", 64)), nil)
+				assert.Equal(t, [2]any{false, "The estimate has changed, please review it again"}, [2]any{r.Success, r.MessageKey})
+				assert.Len(t, r.Data["plans"], 2)
+				registering, err = model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
+				require.NoError(t, err)
+				assert.Nil(t, registering, "a refused register starts nothing")
+				assert.Zero(t, countRegistrations())
+				assert.Empty(t, list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data)
+				_, r = serve(RegisterFingerprintQuickSetup, http.MethodPost, "/api/fingerprints/admin/quick-setup/register", registerBody(proPlan["hash"].(string)), nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{"Registration started; {{count}} more queued", map[string]any{"count": float64(1)}}, [2]any{r.MessageKey, r.MessageParams})
+				assert.Equal(t, flashRef["id"], r.Data["started"].(map[string]any)["reference_id"])
+				require.Len(t, r.Data["queued"], 1)
+				queueID := int64(r.Data["queued"].([]any)[0].(float64))
+				assert.Equal(t, int64(1), countRegistrations())
+				queue := list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data
+				require.Len(t, queue, 1)
+				assert.Equal(t, [3]any{float64(queueID), "gemini-3.8-pro", model.FpRegQueueQueued},
+					[3]any{queue[0].(map[string]any)["id"], queue[0].(map[string]any)["model_key"], queue[0].(map[string]any)["status"]})
+
+				// The starter: nothing while a registration task is active;
+				// then the next item on its confirmed hash; an item whose
+				// plan changed is dropped with the reason; an item left
+				// starting by a stopped node is queued again.
+				finishRegistration := func() {
+					t.Helper()
+					task, err := model.GetActiveSystemTask(model.SystemTaskTypeFingerprintRegister)
+					require.NoError(t, err)
+					require.NotNil(t, task)
+					require.NoError(t, db.Model(&model.SystemTask{}).Where("id = ?", task.ID).
+						Updates(map[string]any{"status": model.SystemTaskStatusSucceeded, "active_key": nil}).Error)
+				}
+				queued := func(id int64) *model.FpRegistrationQueue {
+					t.Helper()
+					row, err := model.GetFpRegistrationQueue(id)
+					require.NoError(t, err)
+					return row
+				}
+				require.NoError(t, startNextQueuedRegistration(deps.Now().Unix()))
+				assert.Equal(t, model.FpRegQueueQueued, queued(queueID).Status, "the first registration still runs")
+				finishRegistration()
+				require.NoError(t, startNextQueuedRegistration(deps.Now().Unix()))
+				started := queued(queueID)
+				assert.Equal(t, model.FpRegQueueStarted, started.Status)
+				assert.NotZero(t, started.RunId)
+				assert.Equal(t, int64(2), countRegistrations())
+				finishRegistration()
+				require.NoError(t, model.QueueFpRegistrations([]model.FpRegistrationQueue{{ReferenceId: int64(flashRef["id"].(float64)),
+					PlanHash: strings.Repeat("e", 64), Options: `{"layers":["l1"]}`}}, deps.Now().Unix()))
+				queue = list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data
+				require.Len(t, queue, 1)
+				droppedID := int64(queue[0].(map[string]any)["id"].(float64))
+				require.NoError(t, startNextQueuedRegistration(deps.Now().Unix()))
+				queue = list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data
+				require.Len(t, queue, 1, "a dropped item is listed with its reason")
+				assert.Equal(t, [3]any{float64(droppedID), model.FpRegQueueDropped, "The estimate has changed, please review it again"},
+					[3]any{queue[0].(map[string]any)["id"], queue[0].(map[string]any)["status"], queue[0].(map[string]any)["error"].(map[string]any)["key"]})
+				assert.Equal(t, int64(2), countRegistrations(), "a dropped item starts nothing")
+				// Starting the reference's registration again dismisses its
+				// dropped item, so the console stops asking to confirm it.
+				var flashOptions fingerprint.RegistrationOptions
+				optionsJSON, err := common.Marshal(flashPlan["options"])
+				require.NoError(t, err)
+				require.NoError(t, common.Unmarshal(optionsJSON, &flashOptions))
+				flash, err := model.GetFpReference(int64(flashRef["id"].(float64)))
+				require.NoError(t, err)
+				again, err := planFingerprintRegistration(flash, flashOptions)
+				require.NoError(t, err)
+				_, _, err = startFingerprintRegistration(flash, again)
+				require.NoError(t, err)
+				assert.Equal(t, model.FpRegQueueCancelled, queued(droppedID).Status)
+				assert.Empty(t, list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data)
+				finishRegistration()
+				require.NoError(t, model.QueueFpRegistrations([]model.FpRegistrationQueue{{ReferenceId: int64(proRef["id"].(float64)),
+					PlanHash: proPlan["hash"].(string), Options: `{}`}}, deps.Now().Unix()))
+				queue = list(ListFingerprintRegistrationQueue, "/api/fingerprints/admin/registration-queue").Data
+				staleID := int64(findItem(queue, "status", model.FpRegQueueQueued)["id"].(float64))
+				require.NoError(t, db.Model(&model.FpRegistrationQueue{}).Where("id = ?", staleID).
+					Updates(map[string]any{"status": model.FpRegQueueStarting, "updated_at": deps.Now().Unix() - 601}).Error)
+				_, _, err = service.EnqueueSystemTask(model.SystemTaskTypeFingerprintRegister, nil)
+				require.NoError(t, err)
+				require.NoError(t, startNextQueuedRegistration(deps.Now().Unix()))
+				assert.Equal(t, model.FpRegQueueQueued, queued(staleID).Status, "a stale starting item is queued again")
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
+				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey})
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
+				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey}, "a repeated remove")
+				require.NoError(t, db.Model(&model.FpRegistrationQueue{}).Where("id = ?", staleID).
+					Update("status", model.FpRegQueueDropped).Error)
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
+				assert.Equal(t, [2]any{true, "Removed from the queue"}, [2]any{r.Success, r.MessageKey})
+				assert.Equal(t, model.FpRegQueueCancelled, queued(staleID).Status, "removing a dropped item dismisses it")
+				require.NoError(t, db.Model(&model.FpRegistrationQueue{}).Where("id = ?", staleID).
+					Update("status", model.FpRegQueueStarted).Error)
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID)
+				assert.Equal(t, [3]any{false, "Queue item {{id}} has already started", map[string]any{"id": float64(staleID)}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
+				r = call(DeleteFingerprintRegistrationQueueItem, http.MethodDelete, ``, staleID+1000)
+				assert.Equal(t, [3]any{false, "Queue item {{id}} was not found", map[string]any{"id": float64(staleID + 1000)}},
+					[3]any{r.Success, r.MessageKey, r.MessageParams})
 			})
 		})
 	}

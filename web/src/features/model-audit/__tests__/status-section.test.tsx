@@ -98,9 +98,10 @@ type Setup = {
   overview?: AdminOverview
   targets?: AuditTarget[]
   budget?: BudgetResponse
-  batches?: { layer: string; status: string }[]
   /** The answer of GET /api/option/ (the stored options by default). */
   options?: () => unknown
+  /** More GET routes. */
+  get?: Record<string, () => unknown>
 }
 
 function serve(setup: Setup = {}) {
@@ -110,22 +111,7 @@ function serve(setup: Setup = {}) {
       [`${ADMIN}/audit-targets`]: () => ok(setup.targets ?? [auditTarget()]),
       [`${ADMIN}/model-status`]: () => ok([statusRow()]),
       [`${ADMIN}/budget`]: () => ok(setup.budget ?? budget()),
-      [`${ADMIN}/batches`]: () =>
-        ok({
-          page: 1,
-          page_size: 100,
-          total: setup.batches?.length ?? 0,
-          items: (setup.batches ?? []).map((batch, index) => ({
-            id: index + 1,
-            batch_id: `b${index}`,
-            model_key: 'gemini-3.8-flash',
-            baseline_id: 9,
-            uses: 0,
-            ...batch,
-          })),
-        }),
-      [`${ADMIN}/references`]: () => ok([]),
-      '/api/channel/models_enabled': () => ok([]),
+      ...setup.get,
       '/api/option/':
         setup.options ??
         (() =>
@@ -219,13 +205,9 @@ describe('site-name table', () => {
     expect(badge).toHaveAccessibleDescription(RELAY_EXPLANATION)
   })
 
-  it('shows a low bank with committed batches as waiting for anchoring', async () => {
+  it('shows a low bank whose batches await anchoring as waiting for anchoring', async () => {
     serve({
-      targets: [auditTarget({ skip: 'bank_low' })],
-      batches: [
-        { layer: 'kbf', status: 'active' },
-        { layer: 'fc', status: 'committed' },
-      ],
+      targets: [auditTarget({ skip: 'bank_low', bank_waiting_anchor: true })],
     })
     renderWithClient(<StatusSection />)
 
@@ -235,14 +217,146 @@ describe('site-name table', () => {
     expect(screen.queryByText('Bank low')).not.toBeInTheDocument()
   })
 
-  it('shows a low bank without committed batches as bank low', async () => {
-    serve({
-      targets: [auditTarget({ skip: 'bank_low' })],
-      batches: [{ layer: 'kbf', status: 'active' }],
-    })
+  it('shows a low bank without batches awaiting anchoring as bank low', async () => {
+    serve({ targets: [auditTarget({ skip: 'bank_low' })] })
     renderWithClient(<StatusSection />)
 
     expect(await screen.findByText('Bank low')).toBeVisible()
+  })
+
+  it('shows a name saved before its baseline as waiting, with its explanation', async () => {
+    serve({
+      targets: [auditTarget({ enabled: false, pending_enable: true })],
+    })
+    renderWithClient(<StatusSection />)
+
+    const badge = await screen.findByRole('button', {
+      name: 'Waiting for baseline',
+    })
+    expect(badge).toHaveAccessibleDescription(
+      'This name was saved before its baseline was ready, so it is off for now. When the baseline is ready, click "Enable all" on the overview.'
+    )
+  })
+
+  it('shows the latest quick check of a name with its strength', async () => {
+    serve({
+      targets: [
+        auditTarget({
+          latest_quick_check: {
+            id: 31,
+            path: 'site',
+            channel_id: 0,
+            status: 'succeeded',
+            verdict: 'other_family',
+            detected_family: 'anthropic',
+            detected_model: '',
+            strength: 'weak',
+            finished_at: 1765400000,
+          },
+        }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+
+    expect(
+      await screen.findByText("Looks like another vendor's model")
+    ).toBeVisible()
+    expect(screen.getByText('For reference only')).toBeVisible()
+  })
+
+  it("opens the reading of a name's latest quick check from its chip, staying on the Overview", async () => {
+    const latest = {
+      id: 31,
+      path: 'site' as const,
+      channel_id: 0,
+      status: 'succeeded',
+      verdict: 'other_family',
+      detected_family: 'anthropic',
+      detected_model: '',
+      strength: 'weak',
+      finished_at: 1765400000,
+    }
+    const api = serve({
+      targets: [auditTarget({ latest_quick_check: latest })],
+      get: {
+        [`${ADMIN}/quick-checks/31`]: () =>
+          ok({
+            ...latest,
+            target_id: 7,
+            public_name: '[Build]gemini-3.8-flash',
+            channel_name: '',
+            audit_group: 'default',
+            check_set: 'lite',
+            trigger_kind: 'manual',
+            claimed_family: 'google',
+            claimed_model: 'gemini-3.8-flash',
+            decisive: [],
+            abstain: [],
+            requests_planned: 12,
+            requests_sent: 12,
+            tokens_used: 5000,
+            cost_usd: 0.6,
+            estimate_usd: 0.6,
+            price_basis: 'per_call',
+            error: null,
+            created_at: 1765399900,
+            started_at: 1765399910,
+          }),
+      },
+    })
+    const onOpenSection = vi.fn()
+    renderWithClient(<StatusSection onOpenSection={onOpenSection} />)
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: "Looks like another vendor's model",
+      })
+    )
+
+    const dialog = await screen.findByRole('dialog', { name: 'Quick check' })
+    expect(
+      await within(dialog).findByText('The name says gemini-3.8-flash')
+    ).toBeVisible()
+    expect(api.get).toHaveBeenCalledWith(`${ADMIN}/quick-checks/31`, {
+      params: undefined,
+    })
+    expect(onOpenSection).not.toHaveBeenCalled()
+  })
+})
+
+describe('first load', () => {
+  it('sends exactly the five overview requests whatever the rows need', async () => {
+    const api = serve({
+      targets: [
+        auditTarget({ id: 7, skip: 'bank_low', bank_waiting_anchor: true }),
+        auditTarget({
+          id: 8,
+          public_name: '[按次]gemini-3.8-flash',
+          model_key: '[按次]gemini-3.8-flash',
+          skip: 'bank_low',
+        }),
+        auditTarget({ id: 9, enabled: false, pending_enable: true }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+
+    await screen.findByText('Waiting for log anchoring (up to a day)')
+    await screen.findByRole('spinbutton', {
+      name: 'Daily end-to-end budget (USD)',
+    })
+
+    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(
+      [
+        `${ADMIN}/audit-targets`,
+        `${ADMIN}/budget`,
+        `${ADMIN}/model-status`,
+        `${ADMIN}/status`,
+        '/api/option/',
+      ].sort()
+    )
+    expect(api.get).toHaveBeenCalledWith(`${ADMIN}/budget`, {
+      params: expect.objectContaining({ days: 1 }),
+    })
   })
 })
 
@@ -295,8 +409,6 @@ describe('budget and log state', () => {
         [`${ADMIN}/audit-targets`]: () => ok([auditTarget()]),
         [`${ADMIN}/model-status`]: () => ok([statusRow()]),
         [`${ADMIN}/budget`]: () => ok(budget()),
-        [`${ADMIN}/references`]: () => ok([]),
-        '/api/channel/models_enabled': () => ok([]),
         '/api/option/': () => ok([]),
       },
     })
@@ -318,8 +430,6 @@ describe('budget and log state', () => {
         [`${ADMIN}/model-status`]: () => ok([statusRow()]),
         [`${ADMIN}/budget`]: () =>
           budgetAnswers++ === 0 ? refused('Internal error') : ok(budget()),
-        [`${ADMIN}/references`]: () => ok([]),
-        '/api/channel/models_enabled': () => ok([]),
         '/api/option/': () => ok([]),
       },
     })

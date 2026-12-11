@@ -350,6 +350,60 @@ describe('fact lines', () => {
   })
 })
 
+describe('quick-check line', () => {
+  it('shows a strong other-family finding under the name, for reference only', async () => {
+    serve([
+      [
+        summary({
+          quick_check: {
+            kind: 'other_family',
+            family: 'anthropic',
+            model: '',
+            day: '2026-12-10',
+          },
+        }),
+      ],
+    ])
+    renderPage()
+
+    expect(
+      await screen.findByText(
+        '2026-12-10 automatic quick check: answers looked like Anthropic Claude (for reference only)'
+      )
+    ).toBeInTheDocument()
+  })
+
+  it('names the model the upstream reported', async () => {
+    serve([
+      [
+        summary({
+          quick_check: {
+            kind: 'named_other',
+            family: 'openai',
+            model: 'gpt-5-mini',
+            day: '2026-12-09',
+          },
+        }),
+      ],
+    ])
+    renderPage()
+
+    expect(
+      await screen.findByText(
+        '2026-12-09 automatic quick check: the upstream reported model gpt-5-mini (for reference only)'
+      )
+    ).toBeInTheDocument()
+  })
+
+  it('shows no quick-check line without a finding', async () => {
+    serve([[summary({ quick_check: null })]])
+    renderPage()
+
+    await screen.findByText('gemini-3.8-flash')
+    expect(screen.queryByText(/automatic quick check/)).not.toBeInTheDocument()
+  })
+})
+
 describe('phone layout', () => {
   it('gives every field a labelled full-width row whose text wraps', async () => {
     const original = window.matchMedia

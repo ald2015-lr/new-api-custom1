@@ -38,11 +38,15 @@ import { Switch } from '@/components/ui/switch'
 import {
   REFERENCE_ROLES,
   REFERENCE_SOURCES,
+  VENDOR_KEY_LABELS,
   VENDOR_NAMES,
   VENDORS,
   codeLabel,
 } from '../constants'
-import type { ReferenceFormValues } from '../lib/reference-form'
+import {
+  type ReferenceFormValues,
+  vendorKeySourceOf,
+} from '../lib/reference-form'
 import type { Reference } from '../types'
 import { NumberInput } from './number-input'
 
@@ -51,6 +55,20 @@ type ReferenceFormFieldsProps = {
   reference: Reference | null
   /** Other references, offered as discriminators. */
   others: Reference[]
+  /** The vendor-key sources whose key is stored. */
+  vendorKeySources: ReadonlySet<string>
+}
+
+/** Under a field that a saved reference keeps for good. */
+function LockedFieldHint() {
+  const { t } = useTranslation()
+  return (
+    <FormDescription>
+      {t(
+        'Cannot be changed after creation. To change it, delete it and create it again.'
+      )}
+    </FormDescription>
+  )
 }
 
 /** The fields of the reference form. */
@@ -59,7 +77,21 @@ export function ReferenceFormFields(props: ReferenceFormFieldsProps) {
   const form = props.form
   const editing = props.reference != null
   const sourceType = form.watch('sourceType')
+  const vendor = form.watch('vendor')
   const useProfile = form.watch('useProfile')
+  const vendorSource = vendorKeySourceOf(sourceType, vendor)
+  const vendorKeyStored =
+    vendorSource != null && props.vendorKeySources.has(vendorSource)
+  let apiKeyHint = ''
+  if (editing && props.reference?.has_api_key) {
+    apiKeyHint = t('Leave empty to keep the stored key')
+  } else if (vendorKeyStored && vendorSource) {
+    apiKeyHint = t('Leave empty to use the {{source}} key from Vendor keys', {
+      source: codeLabel(t, VENDOR_KEY_LABELS, vendorSource),
+    })
+  } else if (editing) {
+    apiKeyHint = t('Leave empty to keep the stored key')
+  }
   const discriminatorOptions = props.others.map((ref) => ({
     value: String(ref.id),
     label: `${ref.model_key} (${codeLabel(t, REFERENCE_SOURCES, ref.source_type)})`,
@@ -77,6 +109,7 @@ export function ReferenceFormFields(props: ReferenceFormFieldsProps) {
               <FormControl>
                 <Input {...field} className='font-mono' disabled={editing} />
               </FormControl>
+              {editing && <LockedFieldHint />}
               <FormMessage />
             </FormItem>
           )}
@@ -96,6 +129,7 @@ export function ReferenceFormFields(props: ReferenceFormFieldsProps) {
                   ))}
                 </NativeSelect>
               </FormControl>
+              {editing && <LockedFieldHint />}
             </FormItem>
           )}
         />
@@ -107,13 +141,14 @@ export function ReferenceFormFields(props: ReferenceFormFieldsProps) {
               <FormLabel>{t('Vendor')}</FormLabel>
               <FormControl>
                 <NativeSelect className='w-full' {...field} disabled={editing}>
-                  {VENDORS.map((vendor) => (
-                    <NativeSelectOption key={vendor} value={vendor}>
-                      {VENDOR_NAMES[vendor]}
+                  {VENDORS.map((option) => (
+                    <NativeSelectOption key={option} value={option}>
+                      {VENDOR_NAMES[option]}
                     </NativeSelectOption>
                   ))}
                 </NativeSelect>
               </FormControl>
+              {editing && <LockedFieldHint />}
             </FormItem>
           )}
         />
@@ -127,11 +162,7 @@ export function ReferenceFormFields(props: ReferenceFormFieldsProps) {
             <FormControl>
               <PasswordInput {...field} autoComplete='off' />
             </FormControl>
-            {editing && (
-              <FormDescription>
-                {t('Leave empty to keep the stored key')}
-              </FormDescription>
-            )}
+            {apiKeyHint && <FormDescription>{apiKeyHint}</FormDescription>}
             <FormMessage />
           </FormItem>
         )}

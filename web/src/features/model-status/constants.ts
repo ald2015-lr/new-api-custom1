@@ -89,3 +89,21 @@ export const CHANNEL_CHECK_FACT_KEYS: Record<ChannelChecks7d, string> = {
     'Channel spot checks in the last 7 days found at least one differing channel',
   inconclusive: 'Channel spot checks in the last 7 days were inconclusive',
 }
+
+/** Family names of a quick-check finding; another family shows as is. */
+export const QUICK_CHECK_FAMILY_LABEL_KEYS: Record<string, string> = {
+  google: 'Google Gemini',
+  anthropic: 'Anthropic Claude',
+  openai: 'OpenAI GPT',
+  deepseek: 'DeepSeek',
+  glm: 'Zhipu GLM',
+  qwen: 'Qwen',
+}
+
+/** i18n keys of the quick-check line under a name, by finding kind. */
+export const QUICK_CHECK_LINE_KEYS = {
+  other_family:
+    '{{day}} automatic quick check: answers looked like {{family}} (for reference only)',
+  named_other:
+    '{{day}} automatic quick check: the upstream reported model {{model}} (for reference only)',
+} as const

@@ -64,6 +64,11 @@ type Deps struct {
 	// its routing name) to the groups group can use, never a channel of the
 	// reference group. nil means channel diagnosis is not configured.
 	ChannelCandidates func(group, publicModel string) ([]ChannelCandidate, error)
+	// ChannelCandidatesMany is ChannelCandidates of several public names of
+	// one group, in a number of statements that does not grow with the
+	// names (the quick-check estimate and the one-click proposal list many
+	// names at once). nil means ChannelCandidates once per name.
+	ChannelCandidatesMany func(group string, publicModels []string) (map[string][]ChannelCandidate, error)
 	// NewE2EClient builds the origin-locked HTTP client of one end-to-end
 	// run; nil means end-to-end audits are not configured. Production code
 	// never builds an end-to-end client any other way.
@@ -87,6 +92,92 @@ type Deps struct {
 	// §7.1): CorpusFillers in production. nil sends none, as filler_source
 	// none does.
 	Fillers FillerSource
+	// UsableGroups lists the groups a user group can call, "auto" expanded
+	// to its auto groups, the reference group left out (the expansion of
+	// ChannelCandidates). nil means only the group itself.
+	UsableGroups func(group string) []string
+	// SitePrice is what the site charges for one request of a model name
+	// by a user of userGroup through a token of tokenGroup ("" for the
+	// user's group, "auto" for its auto groups): the public price list and
+	// the group ratio, read from memory. An estimate for quick checks,
+	// never billing. nil means the price is unknown.
+	SitePrice func(name, userGroup, tokenGroup string) (SitePrice, error)
+}
+
+// Price bases of a SitePrice.
+const (
+	SitePricePerCall = "per_call"
+	SitePriceTokens  = "tokens"
+	SitePriceUnknown = "unknown"
+)
+
+// SitePrice is the site's own price of a model name for a group: per call,
+// or per million input and output tokens, or unknown (a billing expression,
+// a plugin variant, or a name without a price).
+type SitePrice struct {
+	Basis      string  `json:"price_basis"`
+	PerCallUSD float64 `json:"per_call_usd"`
+	InputPerM  float64 `json:"input_per_m"`
+	OutputPerM float64 `json:"output_per_m"`
+}
+
+// usableGroups is Deps.UsableGroups, or the group alone without one.
+func (d Deps) usableGroups(group string) []string {
+	if d.UsableGroups == nil {
+		return []string{group}
+	}
+	return d.UsableGroups(group)
+}
+
+// sitePrice is Deps.SitePrice for a name checked in group with the audit
+// account of that group (nil: the default token group), or unknown without
+// a SitePrice. A price that books 0 USD (a free model, a group ratio of 0)
+// is unknown too: the checks still cost the operator the upstream's
+// price, so the token cap bounds them, and daily checks skip them.
+func (d Deps) sitePrice(name, group string, account *model.FpAuditAccount) (SitePrice, error) {
+	unknown := SitePrice{Basis: SitePriceUnknown}
+	if d.SitePrice == nil {
+		return unknown, nil
+	}
+	tokenGroup := DefaultAuditTokenGroup()
+	if account != nil {
+		tokenGroup = account.TokenGroup
+	}
+	price, err := d.SitePrice(name, group, tokenGroup)
+	if err != nil {
+		return price, err
+	}
+	switch price.Basis {
+	case SitePricePerCall:
+		if !(price.PerCallUSD > 0) {
+			return unknown, nil
+		}
+	case SitePriceTokens:
+		if !(price.InputPerM > 0) && !(price.OutputPerM > 0) {
+			return unknown, nil
+		}
+	}
+	return price, nil
+}
+
+// channelCandidatesOf is Deps.ChannelCandidatesMany, or ChannelCandidates
+// once per name without it (an empty map without either).
+func (d Deps) channelCandidatesOf(group string, names []string) (map[string][]ChannelCandidate, error) {
+	if d.ChannelCandidatesMany != nil {
+		return d.ChannelCandidatesMany(group, names)
+	}
+	out := make(map[string][]ChannelCandidate, len(names))
+	if d.ChannelCandidates == nil {
+		return out, nil
+	}
+	for _, name := range names {
+		list, err := d.ChannelCandidates(group, name)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = list
+	}
+	return out, nil
 }
 
 // ChannelCandidate is a channel a channel diagnosis may probe, with the
@@ -178,7 +269,9 @@ func NewReferenceExecutor(ref *model.FpReference, client *http.Client) (ProbeExe
 //
 // Vendor, SourceType and ProviderOnly always come from the row. A
 // reference with ChannelId 0 carries its own source: BaseURL from the row
-// and the key sealed in APIKeyEnc. A reference with ChannelId > 0 takes the
+// and the key sealed in APIKeyEnc, or, without one, the vendor key of its
+// source (VendorKey); with neither it is refused with
+// ErrVendorKeyMissingKey. A reference with ChannelId > 0 takes the
 // key and base URL from that channel instead: the first enabled key of the
 // channel, read without touching the channel's key rotation (no database
 // write), and the channel's base URL, which must still be the official or
@@ -232,10 +325,15 @@ func ReferenceDirectConfig(ref *model.FpReference) (DirectConfig, error) {
 			}
 		}
 		cfg.BaseURL = base
-	} else {
-		if strings.TrimSpace(ref.APIKeyEnc) == "" {
-			return DirectConfig{}, common.NewMessage("Reference {{id}} has no API key", map[string]any{"id": ref.Id})
+	} else if strings.TrimSpace(ref.APIKeyEnc) == "" {
+		// No key of its own: the vendor key of its source (root's one key
+		// per source), opened for this build only.
+		key, err := VendorKeyFor(ref.SourceType, ref.Vendor)
+		if err != nil {
+			return DirectConfig{}, err
 		}
+		cfg.APIKey = key
+	} else {
 		key, err := Open(ref.APIKeyEnc)
 		if err != nil {
 			return DirectConfig{}, err

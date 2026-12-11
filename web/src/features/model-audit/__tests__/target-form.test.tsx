@@ -16,10 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { screen, waitFor } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  type ConfirmedTargetAction,
+  TargetActionDialogs,
+} from '../components/target-action-dialogs'
 import { TargetDialog } from '../components/target-dialog'
 import type { AuditTarget, TargetSuggestion } from '../types'
 import {
@@ -32,28 +36,27 @@ import {
   suggestion,
 } from './fixtures'
 
-const ENABLED_MODELS = ['[Build]gemini-3.8-flash', 'gpt-5']
+const LOCKED_HINT =
+  'Cannot be changed after creation. To change it, delete it and create it again.'
+const LOG_WARNING =
+  'This site name already has public audit results. Deleting or disabling it leaves a permanent "audits stopped" entry in the transparency log that cannot be undone.'
 
 function serve(
-  post: () => unknown = () => ok(auditTarget()),
+  put: () => unknown = () => ok(auditTarget()),
   suggested: TargetSuggestion = suggestion()
 ) {
   return mockApi({
     get: {
-      '/api/channel/models_enabled': () => ok(ENABLED_MODELS),
       [`${ADMIN}/target-suggestions`]: () => ok(suggested),
-      [`${ADMIN}/references`]: () => ok([]),
     },
-    post: { [`${ADMIN}/audit-targets`]: post },
-    put: { [`${ADMIN}/audit-targets/7`]: () => ok(auditTarget()) },
+    put: { [`${ADMIN}/audit-targets/7`]: put },
   })
 }
 
-function renderDialog(target: AuditTarget | null = null) {
+function renderDialog(target: AuditTarget) {
   const onOpenChange = vi.fn()
   renderWithClient(
     <TargetDialog
-      open
       onOpenChange={onOpenChange}
       target={target}
       onConvert={vi.fn()}
@@ -62,139 +65,8 @@ function renderDialog(target: AuditTarget | null = null) {
   return { onOpenChange }
 }
 
-/** Types name literally: user-event reads "[" as a key descriptor. */
-async function typeName(name: string) {
-  const input = screen.getByRole('combobox', { name: 'Site name' })
-  await userEvent.type(input, name.replaceAll('[', '[['))
-  expect(input).toHaveValue(name)
-}
-
 afterEach(() => {
   vi.restoreAllMocks()
-})
-
-describe('adding a site name', () => {
-  it('sends exactly the target members with the site name as model key and public name', async () => {
-    const api = serve()
-    renderDialog()
-
-    await typeName('gpt-5')
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
-
-    await waitFor(() => expect(api.post).toHaveBeenCalled())
-    expect(api.post).toHaveBeenCalledWith(`${ADMIN}/audit-targets`, {
-      model_key: 'gpt-5',
-      public_name: 'gpt-5',
-      baseline_model_key: '',
-      relay: false,
-      audit_group: '',
-      audits_per_day: 0,
-      audit_interval_days: 0,
-      audit_protocol: '',
-      enabled: true,
-    })
-  })
-
-  it('shows a field error for a name with a space and sends nothing', async () => {
-    const api = serve()
-    renderDialog()
-
-    await typeName('bad name')
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
-
-    expect(
-      await screen.findByText(
-        'Enter 1 to 128 bytes without spaces or control characters'
-      )
-    ).toBeVisible()
-    expect(screen.getByRole('combobox', { name: 'Site name' })).toHaveAttribute(
-      'aria-invalid',
-      'true'
-    )
-    expect(api.post).not.toHaveBeenCalled()
-  })
-
-  it('fills the baseline key only when a suggestion button is clicked', async () => {
-    const flash = suggestion().suggestions[0]
-    serve(
-      undefined,
-      suggestion({
-        suggestions: [
-          flash,
-          { ...flash, baseline_model_key: 'gemini-3.8-pro', baseline: null },
-        ],
-      })
-    )
-    renderDialog()
-
-    await typeName('[Build]gemini-3.8-flash')
-    const useFlash = await screen.findByRole('button', {
-      name: 'Use this key: gemini-3.8-flash',
-    })
-    expect(useFlash).toHaveTextContent('Use this key')
-    expect(
-      screen.getByRole('button', { name: 'Use this key: gemini-3.8-pro' })
-    ).toBeVisible()
-    const baseline = screen.getByRole('textbox', { name: 'Baseline model key' })
-    expect(baseline).toHaveValue('')
-
-    await userEvent.click(useFlash)
-
-    expect(baseline).toHaveValue('gemini-3.8-flash')
-  })
-
-  it('disables the gemini protocol for a bracketed name', async () => {
-    serve()
-    renderDialog()
-
-    await typeName('[Build]gemini-3.8-flash')
-
-    expect(screen.getByRole('option', { name: 'gemini' })).toBeDisabled()
-    expect(screen.getByRole('option', { name: 'openai_chat' })).toBeEnabled()
-    expect(
-      screen.getByText('This name cannot be sent on the Gemini path.')
-    ).toBeVisible()
-  })
-
-  it('sets one audit a day when relay is ticked and the field was not changed', async () => {
-    serve()
-    renderDialog()
-
-    await userEvent.click(
-      screen.getByRole('checkbox', {
-        name: 'Served through relays that add their own prompts',
-      })
-    )
-
-    expect(
-      screen.getByRole('spinbutton', { name: 'Audits per day' })
-    ).toHaveValue(1)
-  })
-
-  it('maps a server refusal of the baseline to the baseline field', async () => {
-    serve(() =>
-      refused('Model {{model}} has no baseline that can be audited', {
-        model: 'gemini-3.8-flash',
-      })
-    )
-    renderDialog()
-
-    await typeName('[Build]gemini-3.8-flash')
-    await userEvent.type(
-      screen.getByRole('textbox', { name: 'Baseline model key' }),
-      'gemini-3.8-flash'
-    )
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
-
-    expect(
-      await screen.findByText(
-        'Model gemini-3.8-flash has no baseline that can be audited'
-      )
-    ).toBeVisible()
-    expect(
-      screen.getByRole('textbox', { name: 'Baseline model key' })
-    ).toHaveAttribute('aria-invalid', 'true')
-  })
 })
 
 describe('editing a site name', () => {
@@ -218,5 +90,208 @@ describe('editing a site name', () => {
       audits_per_day: 3,
     })
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
+  })
+
+  it('explains that the site name and model key cannot change', () => {
+    serve()
+    renderDialog(auditTarget())
+
+    expect(screen.getByText(LOCKED_HINT)).toBeVisible()
+    expect(
+      screen.queryByRole('combobox', { name: 'Site name' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('sends quick_check when the daily quick-check switch is turned on', async () => {
+    const api = serve()
+    renderDialog(auditTarget({ quick_check: false }))
+
+    await userEvent.click(
+      screen.getByRole('switch', { name: 'Check every day (quick check)' })
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith(`${ADMIN}/audit-targets/7`, {
+        quick_check: true,
+      })
+    )
+  })
+
+  it('enables a name that waits for its baseline only once the baseline is ready', async () => {
+    const api = serve()
+    renderDialog(auditTarget({ enabled: false, pending_enable: true }))
+
+    expect(
+      screen.getByText(
+        'This name was saved before its baseline was ready, so it is off for now. When the baseline is ready, click "Enable all" on the overview.'
+      )
+    ).toBeVisible()
+    await userEvent.click(screen.getByRole('switch', { name: 'Enabled' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith(`${ADMIN}/audit-targets/7`, {
+        enabled: true,
+        enable_when_ready: true,
+      })
+    )
+  })
+
+  it('fills the baseline key only when a suggestion button is clicked', async () => {
+    const flash = suggestion().suggestions[0]
+    serve(
+      undefined,
+      suggestion({
+        suggestions: [
+          flash,
+          { ...flash, baseline_model_key: 'gemini-3.8-pro', baseline: null },
+        ],
+      })
+    )
+    renderDialog(auditTarget({ baseline_model_key: '' }))
+
+    const usePro = await screen.findByRole('button', {
+      name: 'Use this key: gemini-3.8-pro',
+    })
+    const baseline = screen.getByRole('textbox', { name: 'Baseline model key' })
+    expect(baseline).toHaveValue('')
+
+    await userEvent.click(usePro)
+
+    expect(baseline).toHaveValue('gemini-3.8-pro')
+  })
+
+  it('does not call the name being edited "already audited"', async () => {
+    serve(
+      undefined,
+      suggestion({
+        existing_target: {
+          id: 7,
+          model_key: '[Build]gemini-3.8-flash',
+          baseline_model_key: 'gemini-3.8-flash',
+          legacy: false,
+        },
+      })
+    )
+    renderDialog(auditTarget())
+
+    await screen.findByRole('button', {
+      name: 'Use this key: gemini-3.8-flash',
+    })
+
+    expect(
+      screen.queryByText('This name is already audited.')
+    ).not.toBeInTheDocument()
+  })
+
+  it('disables the gemini protocol for a bracketed name', () => {
+    serve()
+    renderDialog(auditTarget())
+
+    expect(screen.getByRole('option', { name: 'gemini' })).toBeDisabled()
+    expect(screen.getByRole('option', { name: 'openai_chat' })).toBeEnabled()
+  })
+
+  it('maps a server refusal of the baseline to the baseline field', async () => {
+    serve(() =>
+      refused('Model {{model}} has no baseline that can be audited', {
+        model: 'gemini-3.9-flash',
+      })
+    )
+    renderDialog(auditTarget())
+    const baseline = screen.getByRole('textbox', { name: 'Baseline model key' })
+
+    await userEvent.clear(baseline)
+    await userEvent.type(baseline, 'gemini-3.9-flash')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(
+      await screen.findByText(
+        'Model gemini-3.9-flash has no baseline that can be audited'
+      )
+    ).toBeVisible()
+    expect(baseline).toHaveAttribute('aria-invalid', 'true')
+  })
+})
+
+function renderAction(action: ConfirmedTargetAction) {
+  renderWithClient(
+    <TargetActionDialogs
+      action={action}
+      onClose={vi.fn()}
+      onChannelsQueued={vi.fn()}
+    />
+  )
+}
+
+describe('deleting and disabling a site name', () => {
+  it('warns about the permanent log entry when the name has a logged state', async () => {
+    mockApi({})
+    renderAction({
+      kind: 'delete',
+      target: auditTarget({ logged_state: true }),
+    })
+
+    expect(await screen.findByText(LOG_WARNING)).toBeVisible()
+  })
+
+  it('does not warn about the log for a name without a logged state', async () => {
+    mockApi({})
+    renderAction({ kind: 'delete', target: auditTarget() })
+
+    await screen.findByRole('alertdialog', { name: 'Delete site name' })
+    expect(screen.queryByText(LOG_WARNING)).not.toBeInTheDocument()
+  })
+
+  it('warns about the log before disabling a logged name', async () => {
+    mockApi({})
+    renderAction({
+      kind: 'disable',
+      target: auditTarget({ logged_state: true }),
+    })
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(within(dialog).getByText(LOG_WARNING)).toBeVisible()
+  })
+
+  it('keeps a busy refusal in the dialog and offers to cancel the run', async () => {
+    const api = mockApi({
+      delete: {
+        [`${ADMIN}/audit-targets/7`]: () =>
+          refused(
+            'Site name {{name}} cannot be deleted: run #{{run}} has not finished',
+            { id: 7, name: '[Build]gemini-3.8-flash', run: 812 }
+          ),
+      },
+      post: { [`${ADMIN}/runs/812/cancel`]: () => ok({ run_id: 812 }) },
+    })
+    renderAction({ kind: 'delete', target: auditTarget() })
+    const dialog = await screen.findByRole('alertdialog')
+
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Delete' })
+    )
+
+    expect(
+      await within(dialog).findByText(
+        'Site name [Build]gemini-3.8-flash cannot be deleted: run #812 has not finished'
+      )
+    ).toBeVisible()
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Cancel this run' })
+    )
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(`${ADMIN}/runs/812/cancel`, {})
+    )
+    // The run is cancelled: the refusal goes, so Delete can be tried again.
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByRole('button', { name: 'Cancel this run' })
+      ).not.toBeInTheDocument()
+    )
+    expect(
+      within(dialog).queryByText(/cannot be deleted: run #812/)
+    ).not.toBeInTheDocument()
   })
 })
