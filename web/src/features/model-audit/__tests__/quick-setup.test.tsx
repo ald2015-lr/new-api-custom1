@@ -22,6 +22,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { QuickSetupDialog } from '../components/quick-setup-dialog'
 import { RegistrationQueue } from '../components/registration-queue'
+import { EMPTY_EDITS, proposalBlocked } from '../lib/quick-setup'
 import type {
   ApplySetupResult,
   ProposeResult,
@@ -424,6 +425,276 @@ describe('one-click setup', () => {
     expect(
       screen.getByRole('button', { name: 'Start registration' })
     ).toBeEnabled()
+  })
+})
+
+describe('one-click setup at scale and after changes', () => {
+  it('prepares a model whose blocker was fixed after the first preparation', async () => {
+    const api = serve(
+      proposed([
+        proposal(),
+        proposal({
+          model_key: 'gemini-3.8-pro',
+          names: ['[按次]gemini-3.8-pro'],
+          blockers: ['price_unknown'],
+          prices: { input_per_m: 0, output_per_m: 0, known: false },
+        }),
+      ]),
+      {
+        [`${ADMIN}/quick-setup/apply`]: () =>
+          ok(applied(plan({ fc_batches_max: 3 }))),
+      }
+    )
+    renderDialog()
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Prepare all and estimate the cost',
+      })
+    )
+    await screen.findByRole('button', { name: 'Start registration' })
+
+    const blocker = screen.getByText('The price is unknown', {
+      selector: 'span',
+    })
+    await userEvent.click(
+      within(blocker.parentElement as HTMLElement).getByRole('button', {
+        name: 'Enter by hand',
+      })
+    )
+    for (const [name, value] of [
+      ['Input price per million tokens (USD)', '1.25'],
+      ['Output price per million tokens (USD)', '10'],
+    ]) {
+      const field = screen.getByRole('spinbutton', { name })
+      await userEvent.clear(field)
+      await userEvent.type(field, value)
+    }
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Prepare and estimate the cost' })
+    )
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/quick-setup/apply`,
+        expect.objectContaining({
+          model_key: 'gemini-3.8-pro',
+          price_input_per_m: 1.25,
+          price_output_per_m: 10,
+        })
+      )
+    )
+    // The model prepared first is not applied twice.
+    expect(
+      api.post.mock.calls.filter(
+        ([url, body]) =>
+          url === `${ADMIN}/quick-setup/apply` &&
+          (body as { model_key: string }).model_key === 'gemini-3.8-flash'
+      )
+    ).toHaveLength(1)
+  })
+
+  it('never puts the names it creates into the daily quick checks', async () => {
+    const api = serve(proposed([proposal()]), {
+      [`${ADMIN}/quick-setup/apply`]: () => ok(applied(plan())),
+    })
+    renderDialog()
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Prepare and estimate the cost',
+      })
+    )
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/quick-setup/apply`,
+        expect.objectContaining({ quick_check: false })
+      )
+    )
+  })
+
+  it('says every model waits its turn when another registration is running', async () => {
+    serve(proposed([proposal()]), {
+      [`${ADMIN}/quick-setup/apply`]: () =>
+        ok(applied(plan({ fc_batches_max: 3 }))),
+      [`${ADMIN}/quick-setup/register`]: () =>
+        ok({ started: null, queued: [4] }),
+    })
+    renderDialog()
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Prepare and estimate the cost',
+      })
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Start registration' })
+    )
+    await userEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Continue',
+      })
+    )
+
+    expect(
+      await screen.findByText(
+        'Another registration is running, so these 1 models are queued and start one after another. When they finish, come back to the overview and click "Enable all".'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText(/The first registration started/)).toBeNull()
+  })
+
+  it('shows the new plans when the server reports a higher total', async () => {
+    serve(proposed([proposal()]), {
+      [`${ADMIN}/quick-setup/apply`]: () =>
+        ok(applied(plan({ fc_batches_max: 3 }))),
+      [`${ADMIN}/quick-setup/register`]: () =>
+        refused(
+          'The estimate changed to {{amount}} USD; confirm again',
+          { amount: '6.50' },
+          { plans: [plan({ cost_usd: 6.5, fc_batches_max: 3 })] }
+        ),
+    })
+    renderDialog()
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Prepare and estimate the cost',
+      })
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Start registration' })
+    )
+    await userEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Continue',
+      })
+    )
+
+    expect(
+      await screen.findByText('Registration costs about $6.50 (cap $20.00)')
+    ).toBeVisible()
+  })
+
+  it('proposes more than 50 names in requests of 50 and joins the names of one model', async () => {
+    const names = Array.from(
+      { length: 60 },
+      (_, index) => `[线路${index}]gemini-3.8-flash`
+    )
+    const api = mockApi({
+      post: {
+        [`${ADMIN}/quick-setup/propose`]: ({ body }) =>
+          ok(
+            proposed([proposal({ names: (body as { names: string[] }).names })])
+          ),
+      },
+    })
+    renderWithClient(<QuickSetupDialog names={names} onOpenChange={vi.fn()} />)
+
+    expect(
+      await screen.findByText(names.join(', '), { selector: 'p' })
+    ).toBeVisible()
+    expect(
+      api.post.mock.calls.map(
+        ([, body]) => (body as { names: string[] }).names.length
+      )
+    ).toEqual([50, 10])
+    expect(
+      screen.getAllByText('Real model: gemini-3.8-flash (Google)')
+    ).toHaveLength(1)
+  })
+
+  it('registers more than 20 models in requests of 20 after one confirmation', async () => {
+    const keys = Array.from({ length: 21 }, (_, index) => `gemini-3.${index}`)
+    const api = serve(
+      proposed(keys.map((key) => proposal({ model_key: key, names: [key] }))),
+      {
+        [`${ADMIN}/quick-setup/apply`]: ({ body }) => {
+          const key = (body as { model_key: string }).model_key
+          return ok(
+            applied(
+              plan({
+                reference_id: 100 + keys.indexOf(key),
+                model_key: key,
+                cost_usd: 1,
+                fc_batches_max: 3,
+              })
+            )
+          )
+        },
+        [`${ADMIN}/quick-setup/register`]: ({ body }) => {
+          const items = (body as { items: unknown[] }).items
+          return ok({
+            started:
+              items.length === 20 ? { reference_id: 100, run_id: 9 } : null,
+            queued: items.slice(items.length === 20 ? 1 : 0).map((_, i) => i),
+          })
+        },
+      }
+    )
+    renderDialog()
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Prepare all and estimate the cost',
+      })
+    )
+    await screen.findByText('Estimated total: $21.00')
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Start registration' })
+    )
+    await userEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', {
+        name: 'Continue',
+      })
+    )
+
+    await waitFor(() =>
+      expect(
+        api.post.mock.calls
+          .filter(([url]) => url === `${ADMIN}/quick-setup/register`)
+          .map(
+            ([, body]) =>
+              body as { items: unknown[]; confirm_total_usd: number }
+          )
+          .map((body) => [body.items.length, body.confirm_total_usd])
+      ).toEqual([
+        [20, 20],
+        [1, 1],
+      ])
+    )
+    expect(
+      await screen.findByText(/The first registration started; 20 more/)
+    ).toBeVisible()
+  })
+})
+
+describe('proposal blockers', () => {
+  it('keeps an unknown price blocked until the comparison model has a price too', () => {
+    const unpriced = proposal({
+      blockers: ['price_unknown'],
+      prices: { input_per_m: 0, output_per_m: 0, known: false },
+      discriminator: {
+        model_key: 'gemini-3.5-flash-lite',
+        upstream_model: 'google/gemini-3.5-flash-lite',
+        prices: { input_per_m: 0, output_per_m: 0, known: false },
+        reference_id: 0,
+        exists: false,
+        rule: 'flash_to_flash_lite',
+      },
+    })
+    const modelPriced = { ...EMPTY_EDITS, priceInput: 0.3, priceOutput: 2.5 }
+
+    expect(proposalBlocked(unpriced, modelPriced)).toEqual(['price_unknown'])
+    expect(
+      proposalBlocked(unpriced, {
+        ...modelPriced,
+        discriminatorModelKey: 'gemini-3.5-flash-lite',
+        discriminatorUpstream: 'google/gemini-3.5-flash-lite',
+        discriminatorPriceInput: 0.1,
+        discriminatorPriceOutput: 0.4,
+      })
+    ).toEqual([])
   })
 })
 

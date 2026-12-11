@@ -284,5 +284,14 @@ describe('deleting and disabling a site name', () => {
     await waitFor(() =>
       expect(api.post).toHaveBeenCalledWith(`${ADMIN}/runs/812/cancel`, {})
     )
+    // The run is cancelled: the refusal goes, so Delete can be tried again.
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByRole('button', { name: 'Cancel this run' })
+      ).not.toBeInTheDocument()
+    )
+    expect(
+      within(dialog).queryByText(/cannot be deleted: run #812/)
+    ).not.toBeInTheDocument()
   })
 })

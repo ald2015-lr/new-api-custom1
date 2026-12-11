@@ -41,7 +41,7 @@ import {
   getServerMessage,
 } from '@/lib/server-error-message'
 
-import { startQuickChecks } from '../api'
+import { QUICK_CHECK_START_MAX, startQuickChecks } from '../api'
 import {
   OPTION_KEYS,
   QUICK_CHECK_SET_LABELS,
@@ -110,8 +110,17 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
   )
   const [acceptUnknown, setAcceptUnknown] = useState(false)
   const [starting, setStarting] = useState(false)
+  // One start takes at most QUICK_CHECK_START_MAX names: more are estimated
+  // and checked in turns, the first ones here, so the cost shown is the
+  // cost of what this confirmation runs.
+  const selectedIds = props.request.target_ids ?? []
+  const overLimit = !daily && selectedIds.length > QUICK_CHECK_START_MAX
+  const targetIds = overLimit
+    ? selectedIds.slice(0, QUICK_CHECK_START_MAX)
+    : selectedIds
   const body: QuickCheckEstimateRequest = {
     ...props.request,
+    ...(props.request.target_ids ? { target_ids: targetIds } : {}),
     check_set: checkSet,
   }
   const estimateQuery = useQuickCheckEstimate(body)
@@ -141,7 +150,7 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
     setStarting(true)
     try {
       const response = await startQuickChecks({
-        target_ids: props.request.target_ids ?? [],
+        target_ids: targetIds,
         path: props.request.path,
         check_set: checkSet,
         confirm_usd: shown.total_usd,
@@ -160,13 +169,18 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
           void queryClient.invalidateQueries({ queryKey })
         }
         props.onOpenChange(false)
-      } else if (response.message_key === ESTIMATE_CHANGED && response.data) {
+      } else if (response.data && 'items' in response.data) {
+        // Every refusal of a start (changed estimate, budget, unknown
+        // prices) carries the server's estimate now: show it and ask again.
         queryClient.setQueryData(
           modelAuditKeys.quickCheckEstimateFor(body),
           response.data
         )
-        setAcceptUnknown(false)
-        toast.warning(t(ESTIMATE_CHANGED, response.message_params ?? {}))
+        if (response.message_key === ESTIMATE_CHANGED) setAcceptUnknown(false)
+        toast.warning(
+          getServerMessage(response) ||
+            t(ESTIMATE_CHANGED, response.message_params ?? {})
+        )
       } else {
         handleServerError(response, t('Failed to start the quick checks'))
       }
@@ -358,6 +372,19 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
       }}
     >
       <div className='max-h-[60vh] space-y-3 overflow-y-auto'>
+        {overLimit && (
+          <Alert>
+            <AlertDescription>
+              {t(
+                '{{count}} names are selected, and one check takes at most {{max}}: the first {{max}} are estimated and checked now. Check the others afterwards.',
+                {
+                  count: formatNumber(selectedIds.length, locale),
+                  max: formatNumber(QUICK_CHECK_START_MAX, locale),
+                }
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
         {!daily && (
           <div className='flex flex-wrap items-center gap-2 text-sm'>
             <Label htmlFor='fp-quick-set'>{t('Check set')}</Label>

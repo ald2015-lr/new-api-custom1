@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -23,16 +24,18 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
 
-import { enableReadyTargets } from '../api'
+import { enableReadyTargets, getRegistrationQueue } from '../api'
 import {
   REGISTRATION_CHANGE_KEYS,
   TARGET_CHANGE_KEYS,
+  modelAuditKeys,
   useAuditMutation,
-  useRegistrationQueue,
 } from '../hooks/use-model-audit'
 import { namesSharingKey } from '../lib/registration'
 import { messageText } from '../lib/server-refusal'
+import type { ModelAuditSectionProps } from '../section-meta'
 import type { AdminOverview, AuditTarget, EnableReadyResult } from '../types'
 
 type PendingEnableBannerProps = {
@@ -40,25 +43,51 @@ type PendingEnableBannerProps = {
   targets: AuditTarget[]
   /** Opens one-click setup for these site names. */
   onPrepare: (names: string[]) => void
+  onOpenSection?: ModelAuditSectionProps['onOpenSection']
 }
 
-/** The names of dropped registrations' models, for "confirm again". */
+/**
+ * Dropped registrations and "confirm again". The queue is read only when
+ * the button is clicked: the Overview's first load stays at its five
+ * requests and nothing polls on it.
+ */
 function DroppedRegistrations(props: {
   count: number
   targets: AuditTarget[]
   onPrepare: (names: string[]) => void
+  onOpenSection?: ModelAuditSectionProps['onOpenSection']
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  // Read only while the overview reports dropped entries.
-  const queueQuery = useRegistrationQueue()
-  const names = [
-    ...new Set(
-      (queueQuery.data ?? [])
-        .filter((entry) => entry.status === 'dropped')
-        .flatMap((entry) => namesSharingKey(props.targets, entry.model_key))
-    ),
-  ]
+  const queryClient = useQueryClient()
+  const [loading, setLoading] = useState(false)
+  const estimateAgain = async () => {
+    setLoading(true)
+    try {
+      const entries = await queryClient.fetchQuery({
+        queryKey: modelAuditKeys.registrationQueue,
+        queryFn: () => getRegistrationQueue({ fresh: true }),
+        staleTime: 0,
+        // This click shows its own failure; the page stays.
+        meta: { errorToast: false, errorPage: false },
+      })
+      const names = [
+        ...new Set(
+          entries
+            .filter((entry) => entry.status === 'dropped')
+            .flatMap((entry) => namesSharingKey(props.targets, entry.model_key))
+        ),
+      ]
+      // Without a site name of their models, the queue in References says
+      // which they are.
+      if (names.length > 0) props.onPrepare(names)
+      else props.onOpenSection?.('references')
+    } catch (error) {
+      handleServerError(error, t('Failed to load'))
+    } finally {
+      setLoading(false)
+    }
+  }
   return (
     <div className='flex flex-wrap items-center gap-2'>
       <span>
@@ -67,16 +96,15 @@ function DroppedRegistrations(props: {
           { count: formatNumber(props.count, locale) }
         )}
       </span>
-      {names.length > 0 && (
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          onClick={() => props.onPrepare(names)}
-        >
-          {t('Estimate again')}
-        </Button>
-      )}
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={loading}
+        onClick={() => void estimateAgain()}
+      >
+        {t('Estimate again')}
+      </Button>
     </div>
   )
 }
@@ -102,6 +130,10 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
   const waiting = Math.max(0, (targets?.pending_enable ?? 0) - ready)
   const queued = queue?.queued ?? 0
   const dropped = queue?.dropped_recently ?? 0
+  // Names still waiting for a baseline, for one-click setup.
+  const waitingNames = props.targets
+    .filter((target) => target.pending_enable && target.ready !== true)
+    .map((target) => target.public_name)
   if (ready === 0 && waiting === 0 && queued === 0 && dropped === 0) {
     return null
   }
@@ -149,11 +181,23 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
           </ul>
         )}
         {waiting > 0 && (
-          <p className='text-muted-foreground'>
-            {t('{{count}} names are still waiting for their baseline', {
-              count: formatNumber(waiting, locale),
-            })}
-          </p>
+          <div className='flex flex-wrap items-center gap-2'>
+            <span className='text-muted-foreground'>
+              {t('{{count}} names are still waiting for their baseline', {
+                count: formatNumber(waiting, locale),
+              })}
+            </span>
+            {waitingNames.length > 0 && (
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                onClick={() => props.onPrepare(waitingNames)}
+              >
+                {t('Prepare baselines in one click')}
+              </Button>
+            )}
+          </div>
         )}
         {queued > 0 && (
           <p>
@@ -168,6 +212,7 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
             count={dropped}
             targets={props.targets}
             onPrepare={props.onPrepare}
+            onOpenSection={props.onOpenSection}
           />
         )}
       </AlertDescription>

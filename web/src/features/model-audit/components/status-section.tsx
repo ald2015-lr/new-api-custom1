@@ -188,6 +188,7 @@ export function StatusSection(props: ModelAuditSectionProps) {
         overview={overview}
         targets={targets}
         onPrepare={setSetupNames}
+        onOpenSection={onOpenSection}
       />
       <SettingsCard overview={overview} targets={targets} />
       <section className='space-y-3'>

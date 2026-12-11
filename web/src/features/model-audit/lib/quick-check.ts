@@ -28,7 +28,8 @@ import {
   codeLabel,
   codeVariant,
 } from '../constants'
-import type { QuickCheckBrief } from '../types'
+import type { QuickCheckBrief, QuickCheckEstimate } from '../types'
+import { raisedCap } from './registration'
 
 /** Verdicts that point at another model than the name claims. */
 const OTHER_VERDICTS = new Set([
@@ -116,4 +117,43 @@ export function channelSummary(briefs: QuickCheckBrief[]): ChannelSummary {
     .map(([verdict, count]) => ({ verdict, count }))
     .sort((a, b) => order.indexOf(a.verdict) - order.indexOf(b.verdict))
   return { total: briefs.length, counts }
+}
+
+/**
+ * One estimate of several partial ones (a request too large for one call):
+ * items and totals summed, today's budget and the account read from the
+ * first part, whether the sum fits and the account covers it recomputed.
+ */
+export function mergeEstimates(
+  parts: QuickCheckEstimate[]
+): QuickCheckEstimate {
+  if (parts.length === 1) return parts[0]
+  const first = parts[0]
+  const total = parts.reduce((sum, part) => sum + part.total_usd, 0)
+  const budget = first.budget
+  const needed = budget.spent_today_usd + budget.reserved_today_usd + total
+  const fits = needed <= budget.cap_usd + 0.005
+  const account = first.audit_account
+  return {
+    items: parts.flatMap((part) => part.items),
+    total_requests_max: parts.reduce(
+      (sum, part) => sum + part.total_requests_max,
+      0
+    ),
+    total_usd: total,
+    unknown_price_names: parts.reduce(
+      (sum, part) => sum + part.unknown_price_names,
+      0
+    ),
+    budget,
+    fits_today: fits,
+    raise_cap_to_usd: fits ? undefined : raisedCap(needed),
+    over_cap_names: parts.reduce(
+      (sum, part) => sum + (part.over_cap_names ?? 0),
+      0
+    ),
+    audit_account: account
+      ? { ...account, covers: account.balance_usd >= total }
+      : undefined,
+  }
 }

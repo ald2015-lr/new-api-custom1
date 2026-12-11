@@ -36,7 +36,9 @@ import {
 } from '@/lib/server-error-message'
 
 import {
+  REGISTER_MAX_ITEMS,
   applySetup,
+  inChunks,
   planRegistration,
   proposeSetup,
   registerSetup,
@@ -172,6 +174,9 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
   const [raising, setRaising] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [registering, setRegistering] = useState(false)
+  // References whose registration already started or queued here (a
+  // confirmation larger than one request may be cut short by a change).
+  const [registered, setRegistered] = useState<ReadonlySet<number>>(new Set())
   const [done, setDone] = useState<RegisterResult | null>(null)
 
   // POST /propose writes nothing; it is read once per opening.
@@ -189,10 +194,17 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
   const ready = proposals.filter(
     (proposal) => proposalBlocked(proposal, editsOf(proposal)).length === 0
   )
+  // Ready proposals not prepared yet, or whose preparation failed: a blocker
+  // fixed after the first "Prepare" is prepared with another click.
+  const toPrepare = ready.filter((proposal) => {
+    const entry = prepared[proposal.model_key]
+    return entry == null || entry.error !== '' || entry.planError != null
+  })
   const preparedDone = Object.keys(prepared).length > 0
   const plans = proposals.flatMap((proposal) => {
     const entry = prepared[proposal.model_key]
     if (!entry?.plan || entry.baselineFresh || entry.planError) return []
+    if (registered.has(entry.plan.reference_id)) return []
     return planStartable(entry.plan) ? [entry.plan] : []
   })
   const total = plans.reduce((sum, plan) => sum + plan.cost_usd, 0)
@@ -211,14 +223,16 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
   const prepareAll = async () => {
     setPreparing(true)
     const next: Record<string, PreparedModel> = { ...prepared }
-    // One after another: each creates references the next may reuse.
-    for (const proposal of ready) {
+    // One after another: each creates references the next may reuse. Names
+    // created here never join the daily quick checks: that costs money
+    // every day, and its cost is shown where it is switched on.
+    for (const proposal of toPrepare) {
       try {
         const response = await applySetup(
           applyRequestFrom(proposal, editsOf(proposal), {
             auditGroup,
             relay: true,
-            quickCheck: true,
+            quickCheck: false,
           })
         )
         const data = response.data
@@ -261,35 +275,63 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
     }
   }
 
+  // At most REGISTER_MAX_ITEMS plans per request; the first request starts
+  // one registration when none runs, the rest queue behind it.
   const register = async () => {
     setRegistering(true)
+    let started: RegisterResult['started'] = null
+    const queued: number[] = []
+    const accepted: number[] = []
+    const acceptPartial = () => {
+      if (accepted.length === 0) return
+      markAuditWrite()
+      setRegistered((previous) => new Set([...previous, ...accepted]))
+      refresh([...REGISTRATION_CHANGE_KEYS, ...TARGET_CHANGE_KEYS])
+    }
     try {
-      const response = await registerSetup(registerRequestFrom(plans))
-      if (response.success && response.data && 'queued' in response.data) {
-        markAuditWrite()
-        toast.success(getServerMessage(response) || t('Registration started'))
-        setDone(response.data)
-        refresh([...REGISTRATION_CHANGE_KEYS, ...TARGET_CHANGE_KEYS])
-      } else if (
-        response.message_key === ESTIMATE_CHANGED &&
-        response.data &&
-        'plans' in response.data
-      ) {
-        const fresh = response.data.plans ?? []
-        setPrepared((previous) => {
-          const next = { ...previous }
-          for (const plan of fresh) {
-            if (next[plan.model_key]) {
-              next[plan.model_key] = { ...next[plan.model_key], plan }
+      for (const chunk of inChunks(plans, REGISTER_MAX_ITEMS)) {
+        const response = await registerSetup(registerRequestFrom(chunk))
+        if (response.success && response.data && 'queued' in response.data) {
+          started = started ?? response.data.started
+          queued.push(...response.data.queued)
+          accepted.push(...chunk.map((plan) => plan.reference_id))
+          continue
+        }
+        acceptPartial()
+        // A changed estimate answers with the new plans: show them and ask
+        // again; nothing of this request started or queued.
+        if (response.data && 'plans' in response.data) {
+          const fresh = response.data.plans ?? []
+          setPrepared((previous) => {
+            const next = { ...previous }
+            for (const plan of fresh) {
+              if (next[plan.model_key]) {
+                next[plan.model_key] = { ...next[plan.model_key], plan }
+              }
             }
-          }
-          return next
-        })
-        toast.warning(t(ESTIMATE_CHANGED))
-      } else {
-        handleServerError(response, t('Failed to start the registration'))
+            return next
+          })
+          toast.warning(getServerMessage(response) || t(ESTIMATE_CHANGED))
+        } else {
+          handleServerError(response, t('Failed to start the registration'))
+        }
+        return
       }
+      markAuditWrite()
+      toast.success(
+        started
+          ? t('Registration started; {{count}} more queued', {
+              count: queued.length,
+            })
+          : t(
+              '{{count}} models are queued for registration and start one after another',
+              { count: queued.length }
+            )
+      )
+      setDone({ started, queued })
+      refresh([...REGISTRATION_CHANGE_KEYS, ...TARGET_CHANGE_KEYS])
     } catch (error) {
+      acceptPartial()
       handleServerError(error, t('Failed to start the registration'))
     } finally {
       setRegistering(false)
@@ -306,18 +348,22 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
       />
     )
   } else if (done) {
-    body = (
-      <p className='text-sm'>
-        {done.queued.length > 0
-          ? t(
-              'The first registration started; {{count}} more are queued and start one after another. When they finish, come back to the overview and click "Enable all".',
-              { count: formatNumber(done.queued.length, locale) }
-            )
-          : t(
-              'Registration started. When it finishes, come back to the overview and click "Enable all".'
-            )}
-      </p>
+    let text = t(
+      'Registration started. When it finishes, come back to the overview and click "Enable all".'
     )
+    if (done.started == null) {
+      // Another registration was running: every model waits its turn.
+      text = t(
+        'Another registration is running, so these {{count}} models are queued and start one after another. When they finish, come back to the overview and click "Enable all".',
+        { count: formatNumber(done.queued.length, locale) }
+      )
+    } else if (done.queued.length > 0) {
+      text = t(
+        'The first registration started; {{count}} more are queued and start one after another. When they finish, come back to the overview and click "Enable all".',
+        { count: formatNumber(done.queued.length, locale) }
+      )
+    }
+    body = <p className='text-sm'>{text}</p>
   } else if (result) {
     body = (
       <div className='space-y-3'>
@@ -381,17 +427,19 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
     )
   }
 
-  let footer = (
+  const prepareButton = (
     <Button
       type='button'
-      disabled={ready.length === 0 || preparing || !result}
+      variant={preparedDone ? 'outline' : 'default'}
+      disabled={toPrepare.length === 0 || preparing || registering || !result}
       onClick={() => void prepareAll()}
     >
-      {proposals.length > 1
+      {toPrepare.length > 1 || (!preparedDone && proposals.length > 1)
         ? t('Prepare all and estimate the cost')
         : t('Prepare and estimate the cost')}
     </Button>
   )
+  let footer = prepareButton
   if (done) {
     footer = (
       <Button
@@ -404,13 +452,16 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
     )
   } else if (preparedDone) {
     footer = (
-      <Button
-        type='button'
-        disabled={plans.length === 0 || preparing || registering}
-        onClick={() => setConfirmOpen(true)}
-      >
-        {t('Start registration')}
-      </Button>
+      <>
+        {toPrepare.length > 0 && prepareButton}
+        <Button
+          type='button'
+          disabled={plans.length === 0 || preparing || registering}
+          onClick={() => setConfirmOpen(true)}
+        >
+          {t('Start registration')}
+        </Button>
+      </>
     )
   }
 

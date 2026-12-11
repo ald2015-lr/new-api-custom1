@@ -134,10 +134,13 @@ function BaseUrlStep(props: { status: SetupStatus }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const updateOption = useUpdateOption()
-  const [value, setValue] = useState(() => suggestedBaseUrl(props.status))
+  const suggested = suggestedBaseUrl(props.status)
+  const [value, setValue] = useState(suggested)
+  // Follows the stored address only when it changes: other steps refresh
+  // the status and must not wipe what root is typing here.
   useEffect(() => {
-    setValue(suggestedBaseUrl(props.status))
-  }, [props.status])
+    setValue(suggested)
+  }, [suggested])
   return (
     <div className='space-y-2'>
       <p className='text-muted-foreground'>

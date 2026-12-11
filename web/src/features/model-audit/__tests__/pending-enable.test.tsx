@@ -146,8 +146,35 @@ describe('names waiting to be enabled', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('reports queued registrations and offers to estimate dropped ones again', async () => {
-    mockApi({
+  it('offers one-click setup for the names still waiting for their baseline', async () => {
+    mockApi({})
+    const onPrepare = renderBanner(overview({ pending: 2, ready: 1 }), [
+      auditTarget({
+        id: 8,
+        public_name: '[按次]gemini-3.8-flash',
+        enabled: false,
+        pending_enable: true,
+        ready: true,
+      }),
+      auditTarget({
+        id: 9,
+        public_name: '[Build]gemini-3.8-flash',
+        enabled: false,
+        pending_enable: true,
+        ready: false,
+      }),
+      auditTarget({ id: 10, public_name: 'gemini-3.8-flash' }),
+    ])
+
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Prepare baselines in one click' })
+    )
+
+    expect(onPrepare).toHaveBeenCalledWith(['[Build]gemini-3.8-flash'])
+  })
+
+  it('reports queued registrations and reads the queue only when asked to estimate dropped ones again', async () => {
+    const api = mockApi({
       get: {
         [`${ADMIN}/registration-queue`]: () =>
           ok([
@@ -178,10 +205,17 @@ describe('names waiting to be enabled', () => {
         '2 models are queued for registration and start one after another'
       )
     ).toBeVisible()
+    // The Overview's first load stays at its own requests: no queue read.
+    expect(api.get).not.toHaveBeenCalled()
     await userEvent.click(
-      await screen.findByRole('button', { name: 'Estimate again' })
+      screen.getByRole('button', { name: 'Estimate again' })
     )
 
-    expect(onPrepare).toHaveBeenCalledWith(['[Build]gemini-3.8-flash'])
+    await waitFor(() =>
+      expect(onPrepare).toHaveBeenCalledWith(['[Build]gemini-3.8-flash'])
+    )
+    expect(api.get).toHaveBeenCalledWith(`${ADMIN}/registration-queue`, {
+      params: { fresh: 1 },
+    })
   })
 })

@@ -240,6 +240,66 @@ describe('quick-check cost', () => {
     expect(onOpenChange).not.toHaveBeenCalled()
   })
 
+  it("shows the server's estimate when a start is refused for today's budget", async () => {
+    serve(
+      () => ok(estimate()),
+      () =>
+        refused(
+          'Not enough quick-check budget today: {{left}} USD left, {{needed}} USD needed',
+          { left: '0.10', needed: '1.20' },
+          estimate({ fits_today: false, raise_cap_to_usd: 2 })
+        )
+    )
+    const onOpenChange = renderCost()
+
+    await screen.findByText('Estimated total: $1.20')
+    await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(await screen.findByText('Not enough budget today')).toBeVisible()
+    expect(
+      screen.getByRole('button', {
+        name: "Raise today's quick-check cap to $2.00",
+      })
+    ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+    expect(onOpenChange).not.toHaveBeenCalled()
+  })
+
+  it('estimates and checks the first 50 of more selected names, and says so', async () => {
+    const ids = Array.from({ length: 60 }, (_, index) => index + 1)
+    const api = serve(() => ok(estimate()))
+    renderWithClient(
+      <QuickCheckCostDialog
+        request={{
+          target_ids: ids,
+          path: 'site',
+          check_set: 'lite',
+          daily: false,
+        }}
+        onOpenChange={vi.fn()}
+      />
+    )
+
+    expect(
+      screen.getByText(
+        '60 names are selected, and one check takes at most 50: the first 50 are estimated and checked now. Check the others afterwards.'
+      )
+    ).toBeVisible()
+    await screen.findByText('Estimated total: $1.20')
+    await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/quick-checks`,
+        expect.objectContaining({ target_ids: ids.slice(0, 50) })
+      )
+    )
+    expect(api.post).toHaveBeenCalledWith(
+      `${ADMIN}/quick-checks/estimate`,
+      expect.objectContaining({ target_ids: ids.slice(0, 50) })
+    )
+  })
+
   it('warns when the audit account cannot pay for the checks', async () => {
     serve(() =>
       ok(
@@ -315,6 +375,36 @@ describe('quick-check detail', () => {
         'Detected: Gemini 3.x (3.5–3.8 Flash, Flash-Lite and 3.1 Pro cannot be told apart)'
       )
     ).toBeVisible()
+  })
+})
+
+describe('quick-check detail of a consistent reading', () => {
+  it('says that no problem found is not proof', async () => {
+    mockApi({
+      get: {
+        [`${ADMIN}/quick-checks/31`]: () =>
+          ok(view({ verdict: 'consistent', abstain: [] })),
+      },
+    })
+    renderWithClient(
+      <QuickCheckDetailDialog checkId={31} onOpenChange={vi.fn()} />
+    )
+
+    expect(
+      await screen.findByText(
+        '"No problem found" is not proof: the test questions are public, so a relay that recognises them can answer them honestly and still serve another model otherwise.'
+      )
+    ).toBeVisible()
+  })
+
+  it('does not add the note to other readings', async () => {
+    mockApi({ get: { [`${ADMIN}/quick-checks/31`]: () => ok(view()) } })
+    renderWithClient(
+      <QuickCheckDetailDialog checkId={31} onOpenChange={vi.fn()} />
+    )
+
+    await screen.findByText('The name says gemini-3.8-flash')
+    expect(screen.queryByText(/is not proof/)).not.toBeInTheDocument()
   })
 })
 

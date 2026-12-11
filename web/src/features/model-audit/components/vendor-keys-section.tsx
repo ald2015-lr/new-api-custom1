@@ -98,9 +98,6 @@ function VendorKeyDialog(props: {
     resolver: zodResolver(keySchema),
     defaultValues: { apiKey: '' },
   })
-  useEffect(() => {
-    if (props.source) form.reset({ apiKey: '' })
-  }, [form, props.source])
   const save = useAuditMutation({
     mutationFn: (values: KeyValues) =>
       saveVendorKey(props.source ?? 'openrouter', values.apiKey),
@@ -108,6 +105,13 @@ function VendorKeyDialog(props: {
     successMessage: 'Vendor key saved',
     errorMessage: 'Save failed',
   })
+  const resetSave = save.reset
+  // Opening or closing drops the typed key from the form and from the
+  // finished request, so it does not stay in the page's memory.
+  useEffect(() => {
+    form.reset({ apiKey: '' })
+    resetSave()
+  }, [form, resetSave, props.source])
   const label = props.source
     ? codeLabel(t, VENDOR_KEY_LABELS, props.source)
     : ''
@@ -334,10 +338,23 @@ export function VendorKeysSection() {
           if (!open) setDeleting(null)
         }}
         title={t('Delete')}
-        desc={t(
-          'After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.',
-          { count: formatNumber(deleting?.references_using ?? 0, locale) }
-        )}
+        desc={
+          (deleting?.references_using ?? 0) > 0
+            ? t(
+                'After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.',
+                { count: formatNumber(deleting?.references_using ?? 0, locale) }
+              )
+            : t(
+                'Delete the saved {{source}} key? Automatic setup cannot use it afterwards.',
+                {
+                  source: codeLabel(
+                    t,
+                    VENDOR_KEY_LABELS,
+                    deleting?.source ?? ''
+                  ),
+                }
+              )
+        }
         destructive
         confirmText={t('Delete')}
         isLoading={remove.isPending}

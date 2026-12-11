@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { mergeEstimates } from './lib/quick-check'
+import { mergeProposeResults } from './lib/quick-setup'
 import type {
   AdminOverview,
   AlarmListParams,
@@ -65,6 +67,22 @@ import type {
 } from './types'
 
 const BASE = '/api/fingerprints/admin'
+
+/** Per-request limits of the server (spec 4.3, 4.5, 4.7). */
+export const BULK_MAX_NAMES = 500
+export const ESTIMATE_MAX_NAMES = 500
+export const PROPOSE_MAX_NAMES = 50
+export const REGISTER_MAX_ITEMS = 20
+export const QUICK_CHECK_START_MAX = 50
+
+/** items in consecutive slices of at most size, in order. */
+export function inChunks<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let start = 0; start < items.length; start += size) {
+    chunks.push(items.slice(start, start + size))
+  }
+  return chunks
+}
 
 /**
  * `fresh` reads bypass the server's short console caches (spec D7): the
@@ -357,8 +375,48 @@ export function getSiteModels(
   )
 }
 
-export function bulkAddTargets(body: BulkTargetsRequest) {
-  return write<BulkTargetsResult>('post', `${BASE}/audit-targets/bulk`, body)
+/**
+ * Adds site names; more than one request's worth (BULK_MAX_NAMES) is sent
+ * in consecutive requests and answered as one result.
+ */
+export async function bulkAddTargets(
+  body: BulkTargetsRequest
+): Promise<ApiEnvelope<BulkTargetsResult>> {
+  const chunks = inChunks(body.names, BULK_MAX_NAMES)
+  if (chunks.length <= 1) {
+    return write<BulkTargetsResult>('post', `${BASE}/audit-targets/bulk`, body)
+  }
+  const merged: BulkTargetsResult = {
+    created: [],
+    skipped: [],
+    enabled_count: 0,
+    pending_count: 0,
+    audits_start: 0,
+  }
+  for (const names of chunks) {
+    const res = await write<BulkTargetsResult>(
+      'post',
+      `${BASE}/audit-targets/bulk`,
+      { ...body, names }
+    )
+    const part = res.data
+    merged.created.push(...(part?.created ?? []))
+    merged.skipped.push(...(part?.skipped ?? []))
+    merged.enabled_count += part?.enabled_count ?? 0
+    merged.pending_count += part?.pending_count ?? 0
+    merged.audits_start = (merged.audits_start ?? 0) + (part?.audits_start ?? 0)
+  }
+  return {
+    success: true,
+    message: '',
+    message_key:
+      'Added {{created}} site names, {{pending}} wait for their baseline',
+    message_params: {
+      created: merged.created.length,
+      pending: merged.pending_count,
+    },
+    data: merged,
+  }
 }
 
 export function enableReadyTargets(ids?: number[]) {
@@ -378,11 +436,21 @@ export function searchCatalog(query: string, vendor: string, limit = 20) {
   return readData<CatalogSearch>(`${BASE}/catalog/models`, params)
 }
 
-export function proposeSetup(names: string[], auditGroup: string) {
-  return write<ProposeResult>('post', `${BASE}/quick-setup/propose`, {
-    names,
-    audit_group: auditGroup,
-  }).then((res) => res.data as ProposeResult)
+/**
+ * Proposes the setup of names; more than PROPOSE_MAX_NAMES are proposed in
+ * consecutive requests and their proposals merged by model.
+ */
+export async function proposeSetup(names: string[], auditGroup: string) {
+  const results: ProposeResult[] = []
+  for (const chunk of inChunks([...new Set(names)], PROPOSE_MAX_NAMES)) {
+    const res = await write<ProposeResult>(
+      'post',
+      `${BASE}/quick-setup/propose`,
+      { names: chunk, audit_group: auditGroup }
+    )
+    results.push(res.data as ProposeResult)
+  }
+  return mergeProposeResults(results)
 }
 
 export function applySetup(body: ApplySetupRequest) {
@@ -442,12 +510,23 @@ export function getQuickCheck(id: number) {
   return readData<QuickCheckView>(`${BASE}/quick-checks/${id}`)
 }
 
-export function estimateQuickChecks(body: QuickCheckEstimateRequest) {
-  return write<QuickCheckEstimate>(
-    'post',
-    `${BASE}/quick-checks/estimate`,
-    body
-  ).then((res) => res.data as QuickCheckEstimate)
+/**
+ * The estimate of quick checks; more names than one request takes
+ * (ESTIMATE_MAX_NAMES) are estimated in consecutive requests and summed.
+ */
+export async function estimateQuickChecks(body: QuickCheckEstimateRequest) {
+  const names = body.names ?? []
+  const chunks = names.length > 0 ? inChunks(names, ESTIMATE_MAX_NAMES) : [[]]
+  const parts: QuickCheckEstimate[] = []
+  for (const chunk of chunks) {
+    const res = await write<QuickCheckEstimate>(
+      'post',
+      `${BASE}/quick-checks/estimate`,
+      chunk.length > 0 ? { ...body, names: chunk } : body
+    )
+    parts.push(res.data as QuickCheckEstimate)
+  }
+  return mergeEstimates(parts)
 }
 
 /**

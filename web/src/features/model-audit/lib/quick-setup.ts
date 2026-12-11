@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type {
   ApplySetupRequest,
+  ProposeResult,
   RegisterRequest,
   RegistrationPlan,
   SetupProposal,
@@ -67,10 +68,11 @@ export function manuallyFixable(blocker: string) {
 
 /**
  * The blockers left once the manual fields are taken into account: a model
- * id with prices fixes the catalog blockers, prices fix an unknown price,
- * a comparison model with its id and prices fixes a missing one. Missing
- * keys, a missing data key and a provider that does not serve the model
- * need a fix elsewhere.
+ * id with prices fixes the catalog blockers; an unknown price is fixed once
+ * both the model and its comparison model have a price (known, reused from
+ * an existing reference, or typed); a comparison model with its id and
+ * prices fixes a missing one. Missing keys, a missing data key and a
+ * provider that does not serve the model need a fix elsewhere.
  */
 export function proposalBlocked(
   proposal: SetupProposal,
@@ -83,14 +85,68 @@ export function proposalBlocked(
     edits.discriminatorModelKey.trim() !== '' &&
     edits.discriminatorUpstream.trim() !== '' &&
     pricesGiven(edits.discriminatorPriceInput, edits.discriminatorPriceOutput)
+  const modelPriced =
+    proposal.reference.exists ||
+    proposal.prices.known ||
+    pricesGiven(edits.priceInput, edits.priceOutput)
+  const discriminator = proposal.discriminator
+  const discriminatorPriced =
+    discriminatorGiven ||
+    discriminator == null ||
+    discriminator.exists ||
+    discriminator.prices.known
   return (proposal.blockers ?? []).filter((blocker) => {
     if (MODEL_BLOCKERS.has(blocker)) return !modelGiven
     if (blocker === 'price_unknown') {
-      return !pricesGiven(edits.priceInput, edits.priceOutput)
+      return !(modelPriced && discriminatorPriced)
     }
     if (blocker === 'discriminator_missing') return !discriminatorGiven
     return true
   })
+}
+
+/**
+ * One propose answer of several (more names than one request takes): the
+ * proposals of one model merged (its names joined, the copy with fewer
+ * blockers kept), the skipped names joined, the catalog available when any
+ * answer had it, the data key usable only when every answer said so.
+ */
+export function mergeProposeResults(results: ProposeResult[]): ProposeResult {
+  if (results.length === 1) return results[0]
+  const byModel = new Map<string, SetupProposal>()
+  for (const result of results) {
+    for (const proposal of result.proposals ?? []) {
+      const previous = byModel.get(proposal.model_key)
+      if (!previous) {
+        byModel.set(proposal.model_key, proposal)
+        continue
+      }
+      const kept =
+        (proposal.blockers ?? []).length < (previous.blockers ?? []).length
+          ? proposal
+          : previous
+      byModel.set(proposal.model_key, {
+        ...kept,
+        names: [...new Set([...previous.names, ...proposal.names])],
+        evidence: [
+          ...new Set([
+            ...(previous.evidence ?? []),
+            ...(proposal.evidence ?? []),
+          ]),
+        ],
+      })
+    }
+  }
+  const withCatalog =
+    results.find((result) => result.catalog.available) ??
+    results.at(-1) ??
+    results[0]
+  return {
+    catalog: withCatalog.catalog,
+    data_key_ok: results.every((result) => result.data_key_ok),
+    proposals: [...byModel.values()],
+    skipped: results.flatMap((result) => result.skipped ?? []),
+  }
 }
 
 type ApplyOptions = { auditGroup: string; relay: boolean; quickCheck: boolean }

@@ -124,14 +124,15 @@ function BulkResultView(props: {
 }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const result = props.result
-  const pending = result.created.filter((item) => item.pending_enable)
-  const auditsStart = result.audits_start ?? 0
+  const created = props.result.created ?? []
+  const skipped = props.result.skipped ?? []
+  const pending = created.filter((item) => item.pending_enable)
+  const auditsStart = props.result.audits_start ?? 0
   return (
     <div className='space-y-3 text-sm'>
-      {result.created.length > 0 && (
+      {created.length > 0 && (
         <ul className='space-y-1'>
-          {result.created.map((item) => (
+          {created.map((item) => (
             <li key={item.id} className='flex flex-wrap items-center gap-2'>
               <span className='font-mono'>{item.public_name}</span>
               <span className='text-muted-foreground'>
@@ -146,9 +147,9 @@ function BulkResultView(props: {
           ))}
         </ul>
       )}
-      {result.skipped.length > 0 && (
+      {skipped.length > 0 && (
         <ul className='text-muted-foreground space-y-1'>
-          {result.skipped.map((item) => (
+          {skipped.map((item) => (
             <li key={item.name}>
               <span className='font-mono'>{item.name}</span>:{' '}
               {codeLabel(t, SKIP_REASONS, item.reason)}
@@ -177,13 +178,11 @@ function BulkResultView(props: {
             {t('Prepare baselines in one click')}
           </Button>
         )}
-        {result.created.length > 0 && (
+        {created.length > 0 && (
           <Button
             type='button'
             variant='outline'
-            onClick={() =>
-              props.onQuickCheck(result.created.map((item) => item.id))
-            }
+            onClick={() => props.onQuickCheck(created.map((item) => item.id))}
           >
             {t('Quick check now (no official key needed)')}
           </Button>
@@ -205,17 +204,22 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
   const [group, setGroup] = useState('')
   const [selected, setSelected] = useState<string[]>([])
   const [pasted, setPasted] = useState('')
+  // Pasted names left out because they are added already or cannot be
+  // audited: said, never dropped silently.
+  const [pasteLeftOut, setPasteLeftOut] = useState(0)
   const [relay, setRelay] = useState(true)
   const [quickCheck, setQuickCheck] = useState(true)
   const [result, setResult] = useState<BulkTargetsResult | null>(null)
   const debouncedGroup = useDebounce(group.trim(), 400)
   const listQuery = useSiteModels(debouncedGroup, '')
   const optionsQuery = useSystemOptions()
+  const option = (key: string) =>
+    optionsQuery.data?.data?.find((o) => o.key === key)?.value
   const checkSet: QuickCheckSet =
-    optionsQuery.data?.data?.find((o) => o.key === OPTION_KEYS.quickSet)
-      ?.value === 'standard'
-      ? 'standard'
-      : 'lite'
+    option(OPTION_KEYS.quickSet) === 'standard' ? 'standard' : 'lite'
+  // Flagged names are checked only while daily quick checks are on.
+  const dailyOff =
+    optionsQuery.data != null && option(OPTION_KEYS.quickEnabled) !== 'true'
 
   const add = useAuditMutation({
     mutationFn: () =>
@@ -244,12 +248,16 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
 
   const addPasted = () => {
     const current = new Set(selected)
-    const names = parsePastedNames(pasted).filter((name) => {
-      if (current.has(name)) return false
+    const names: string[] = []
+    let leftOut = 0
+    for (const name of parsePastedNames(pasted)) {
+      if (current.has(name)) continue
       const known = served.get(name)
-      return known == null || selectableName(known)
-    })
+      if (known == null || selectableName(known)) names.push(name)
+      else leftOut++
+    }
     setSelected([...selected, ...names])
+    setPasteLeftOut(leftOut)
     setPasted('')
   }
 
@@ -332,6 +340,14 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
             >
               {t('Add to selection')}
             </Button>
+            {pasteLeftOut > 0 && (
+              <p className='text-muted-foreground text-sm'>
+                {t(
+                  '{{count}} pasted names were left out: they are added already or cannot be audited',
+                  { count: formatNumber(pasteLeftOut, locale) }
+                )}
+              </p>
+            )}
           </div>
           {notServed.length > 0 && (
             <div className='space-y-1 text-sm'>
@@ -370,6 +386,13 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
                 group={debouncedGroup}
                 checkSet={checkSet}
               />
+            )}
+            {quickCheck && dailyOff && (
+              <p className='text-muted-foreground ps-6 text-sm'>
+                {t(
+                  'Daily quick checks are off for now: these names are checked every day once you turn them on in the Quick checks tab.'
+                )}
+              </p>
             )}
           </div>
           {restricted.length > 0 && (

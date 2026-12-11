@@ -194,7 +194,11 @@ export function TargetActionDialogs(props: TargetActionDialogsProps) {
                   variant='outline'
                   disabled={cancel.isPending}
                   onClick={() => {
-                    if (refusal.runId != null) cancel.mutate(refusal.runId)
+                    if (refusal.runId == null) return
+                    // The run is cancelled: "Delete" can be tried again.
+                    cancel.mutate(refusal.runId, {
+                      onSuccess: () => setRefusal(null),
+                    })
                   }}
                 >
                   {t('Cancel this run')}

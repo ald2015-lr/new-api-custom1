@@ -224,6 +224,13 @@ function CheckBody(props: { check: QuickCheckView }) {
         <dt className='text-muted-foreground'>{t('Time')}</dt>
         <dd>{formatTimestampToDate(check.finished_at || check.created_at)}</dd>
       </dl>
+      {check.status === 'succeeded' && check.verdict === 'consistent' && (
+        <p className='text-muted-foreground'>
+          {t(
+            '"No problem found" is not proof: the test questions are public, so a relay that recognises them can answer them honestly and still serve another model otherwise.'
+          )}
+        </p>
+      )}
       {check.error && (
         <p className='text-destructive'>{messageText(t, check.error)}</p>
       )}

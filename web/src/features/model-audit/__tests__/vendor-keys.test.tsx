@@ -117,6 +117,23 @@ describe('vendor keys', () => {
     )
   })
 
+  it('asks plainly before deleting a key no reference uses', async () => {
+    serve(vendorKeysAnswer(['openrouter'], { item: { references_using: 0 } }))
+    renderWithClient(<VendorKeysSection />)
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Delete: OpenRouter' })
+    )
+
+    const dialog = await screen.findByRole('alertdialog')
+    expect(
+      within(dialog).getByText(
+        'Delete the saved OpenRouter key? Automatic setup cannot use it afterwards.'
+      )
+    ).toBeVisible()
+    expect(within(dialog).queryByText(/0 references/)).not.toBeInTheDocument()
+  })
+
   it('disables key entry and shows the fix while the data key is missing', async () => {
     serve(vendorKeysAnswer([], { dataKeyOk: false }))
     renderWithClient(<VendorKeysSection />)

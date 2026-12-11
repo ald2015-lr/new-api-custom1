@@ -188,6 +188,41 @@ describe('adding site names', () => {
     )
   })
 
+  it('says which pasted names were left out because they are added already', async () => {
+    serve({
+      list: siteModels([
+        siteName('[按次]gemini-3.8-flash', {
+          target: {
+            id: 5,
+            enabled: true,
+            pending_enable: false,
+            quick_check: false,
+          },
+        }),
+        siteName('[Build]gemini-3.8-flash'),
+      ]),
+    })
+    renderDialog()
+    await screen.findByText('[Build]gemini-3.8-flash')
+
+    await userEvent.click(
+      screen.getByRole('textbox', {
+        name: 'Paste several names (one per line, or separated by commas)',
+      })
+    )
+    await userEvent.paste('[按次]gemini-3.8-flash,[Build]gemini-3.8-flash')
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Add to selection' })
+    )
+
+    expect(
+      screen.getByText(
+        '1 pasted names were left out: they are added already or cannot be audited'
+      )
+    ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Add 1' })).toBeEnabled()
+  })
+
   it('states the daily cost of the selection while daily quick checks are on', async () => {
     const api = serve()
     renderDialog()
@@ -319,6 +354,93 @@ describe('adding site names', () => {
     expect(onQuickCheck).toHaveBeenCalledWith([9])
     expect(
       screen.queryByRole('button', { name: 'Prepare baselines in one click' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('adds more names than one request takes in requests of 500 and reports them together', async () => {
+    const many = Array.from({ length: 501 }, (_, index) =>
+      siteName(`gemini-3.8-flash-${index}`)
+    )
+    const api = mockApi({
+      get: {
+        [`${ADMIN}/site-models`]: () => ok(siteModels(many)),
+        '/api/option/': () => ok([]),
+      },
+      post: {
+        [`${ADMIN}/quick-checks/estimate`]: () => ok(ESTIMATE),
+        [`${ADMIN}/audit-targets/bulk`]: ({ body }) => {
+          const names = (body as { names: string[] }).names
+          return ok({
+            created: names.map((name, index) => ({
+              id: index + 1,
+              public_name: name,
+              enabled: false,
+              pending_enable: true,
+              baseline_model_key: 'gemini-3.8-flash',
+            })),
+            skipped: [],
+            enabled_count: 0,
+            pending_count: names.length,
+          })
+        },
+      },
+    })
+    renderDialog()
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Select all not yet added (501)',
+      })
+    )
+
+    // The daily cost covers every selected name, estimated 500 at a time.
+    expect(
+      await screen.findByText(
+        "About $1.20 more per day (estimated at this site's prices; daily cap $1.00, names over the cap are skipped that day)"
+      )
+    ).toBeVisible()
+    await userEvent.click(screen.getByRole('button', { name: 'Add 501' }))
+
+    await waitFor(() =>
+      expect(
+        api.post.mock.calls
+          .filter(([url]) => url === `${ADMIN}/audit-targets/bulk`)
+          .map(([, body]) => (body as { names: string[] }).names.length)
+      ).toEqual([500, 1])
+    )
+    expect(
+      await screen.findByText('gemini-3.8-flash-500', { selector: 'span' })
+    ).toBeVisible()
+  })
+
+  it('says that flagged names wait until daily quick checks are turned on', async () => {
+    serve()
+    renderDialog()
+    await selectAll()
+
+    expect(
+      await screen.findByText(
+        'Daily quick checks are off for now: these names are checked every day once you turn them on in the Quick checks tab.'
+      )
+    ).toBeVisible()
+  })
+
+  it('does not say so while daily quick checks are on', async () => {
+    mockApi({
+      get: {
+        [`${ADMIN}/site-models`]: () => ok(siteModels(NAMES)),
+        '/api/option/': () =>
+          ok([
+            { key: 'fingerprint_setting.quick_check_enabled', value: 'true' },
+          ]),
+      },
+      post: { [`${ADMIN}/quick-checks/estimate`]: () => ok(ESTIMATE) },
+    })
+    renderDialog()
+    await selectAll()
+
+    await screen.findByText(/more per day/)
+    expect(
+      screen.queryByText(/Daily quick checks are off for now/)
     ).not.toBeInTheDocument()
   })
 

@@ -220,6 +220,14 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
             amount: formatUsd(dailyEstimate.data.total_usd, locale),
             cap: formatUsd(dailyEstimate.data.budget.cap_usd, locale),
           })}
+          {(dailyEstimate.data.over_cap_names ?? 0) > 0 && (
+            <>
+              {' '}
+              {t('{{count}} names would not be checked that day', {
+                count: formatNumber(dailyEstimate.data.over_cap_names, locale),
+              })}
+            </>
+          )}
         </p>
       )}
       <div className='flex flex-wrap items-center gap-2 text-sm'>

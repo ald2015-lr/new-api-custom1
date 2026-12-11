@@ -181,6 +181,45 @@ describe('setup tab', () => {
     ).toHaveValue(window.location.origin)
   })
 
+  it('keeps a typed site address when another step refreshes the status', async () => {
+    let reads = 0
+    mockApi({
+      get: {
+        // Each read differs (the method gets activated), as after a write.
+        [`${ADMIN}/setup`]: () =>
+          ok(
+            setupStatus({
+              method:
+                reads++ === 0
+                  ? {}
+                  : {
+                      active_version: 'v1',
+                      has_audit_suite: true,
+                      settings_changed: false,
+                    },
+            })
+          ),
+        [`${ADMIN}/budget`]: () => ok(BUDGET),
+        '/api/option/': () => ok([]),
+      },
+      post: { [`${ADMIN}/methods/activate`]: () => ok({ created: true }) },
+    })
+    renderWithClient(<SetupSection />)
+    const field = await screen.findByRole('textbox', { name: 'Site address' })
+    await userEvent.clear(field)
+    await userEvent.type(field, 'https://api.example.org')
+
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Use the current settings' })
+    )
+
+    // The refreshed status is on screen: the method step shows its version.
+    expect(await screen.findByText('v1')).toBeVisible()
+    expect(screen.getByRole('textbox', { name: 'Site address' })).toHaveValue(
+      'https://api.example.org'
+    )
+  })
+
   it('activates the first method version without asking', async () => {
     const api = serve(setupStatus())
     renderWithClient(<SetupSection />)
