@@ -209,9 +209,15 @@ export function RunAuditDetail(props: { run: Run }) {
   })
   if (run.mix_estimate) {
     const mix = run.mix_estimate
+    const eps =
+      mix.eps == null
+        ? `${n(mix.eps_min ?? 0)}–${n(mix.eps_max ?? 0)}`
+        : n(mix.eps)
     facts.push({
       label: t('Mix estimate'),
-      value: `${formatNumber(mix.eps, locale)} (${formatNumber(mix.lo, locale)}–${formatNumber(mix.hi, locale)})${mix.valid ? '' : ` · ${t('Invalid')}`}`,
+      value: [`${eps} (${n(mix.lo)}–${n(mix.hi)})`, mix.model]
+        .filter(Boolean)
+        .join(' · '),
     })
   }
   if (run.attribution) {

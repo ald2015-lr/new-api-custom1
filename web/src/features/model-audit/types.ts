@@ -367,7 +367,22 @@ export type Run = {
     ok: boolean
     posterior: Record<string, number> | null
   } | null
-  mix_estimate: { eps: number; lo: number; hi: number; valid: boolean } | null
+  /**
+   * The substitution rate estimate, stored only when it is valid: `eps`
+   * when a model was attributed (named in `model`), otherwise the range
+   * `eps_min`..`eps_max` over the discriminators.
+   */
+  mix_estimate: {
+    eps?: number
+    eps_min?: number
+    eps_max?: number
+    lo: number
+    hi: number
+    g1_source?: string
+    model?: string
+    n: number
+    r_bar: number
+  } | null
   progress: RunProgress | null
   /** Detail only (GET /runs/:id). */
   audit?: AuditRecord
@@ -512,6 +527,7 @@ export type Incident = {
   opened_at: number
   resolved_at: number
   recovered_at: number
+  /** Detail only (GET /incidents/:id); null in the list. */
   actions: IncidentActionEntry[] | null
 }
 

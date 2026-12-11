@@ -190,6 +190,12 @@ export const FAILURE_CLASSES: CodeTable = {
   transport: { labelKey: 'Transport error' },
   upstream_error: { labelKey: 'Upstream error' },
   incomplete: { labelKey: 'Incomplete answer' },
+  // The runner's own classes (audit_tick.go): a slot that failed inside the
+  // runner or lost its outcome, and a filler row that was not sent.
+  internal: { labelKey: 'Internal error' },
+  interrupted: { labelKey: 'Interrupted' },
+  filler_unavailable: { labelKey: 'Fillers unavailable' },
+  budget_skipped: { labelKey: 'Budget' },
 }
 
 export const INVALID_REASONS: CodeTable = {

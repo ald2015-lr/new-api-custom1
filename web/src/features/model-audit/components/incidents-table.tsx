@@ -31,6 +31,7 @@ import { formatTimestampToDate } from '@/lib/format'
 
 import { INCIDENT_EVENTS, codeLabel } from '../constants'
 import { useIncidents } from '../hooks/use-model-audit'
+import { latestIncidentEvent } from '../lib/incidents'
 import type { Incident } from '../types'
 import { IncidentDialog } from './incident-dialog'
 
@@ -72,10 +73,8 @@ export function IncidentsTable() {
     {
       id: 'event',
       header: t('Incident event'),
-      cell: ({ row }) => {
-        const last = row.original.actions?.at(-1)
-        return last ? codeLabel(t, INCIDENT_EVENTS, last.kind) : '-'
-      },
+      cell: ({ row }) =>
+        codeLabel(t, INCIDENT_EVENTS, latestIncidentEvent(row.original)),
     },
     {
       id: 'opened',

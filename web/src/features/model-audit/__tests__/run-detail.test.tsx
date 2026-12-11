@@ -149,6 +149,69 @@ describe('audit runs', () => {
     expect(screen.getByRole('cell', { name: 'kiro-a #12' })).toBeVisible()
   })
 
+  it('shows the substitution range of an unattributed run without marking it invalid', async () => {
+    serve(
+      run({
+        audit: AUDIT,
+        mix_estimate: {
+          eps_min: 0.1,
+          eps_max: 0.4,
+          lo: 0.05,
+          hi: 0.6,
+          g1_source: 'envelope',
+          n: 96,
+          r_bar: 0.3,
+        },
+      })
+    )
+    renderDetail(812)
+
+    expect(await screen.findByText('0.1–0.4 (0.05–0.6)')).toBeVisible()
+  })
+
+  it('shows the substitution estimate of an attributed run with its model', async () => {
+    serve(
+      run({
+        audit: AUDIT,
+        mix_estimate: {
+          eps: 0.42,
+          lo: 0.18,
+          hi: 0.66,
+          g1_source: 'attributed',
+          model: 'gemini-3.8-flash-lite',
+          n: 96,
+          r_bar: 0.31,
+        },
+      })
+    )
+    renderDetail(812)
+
+    expect(
+      await screen.findByText('0.42 (0.18–0.66) · gemini-3.8-flash-lite')
+    ).toBeVisible()
+  })
+
+  it('labels the failure classes the runner records for its own failures', async () => {
+    serve(
+      run({
+        audit: {
+          ...AUDIT,
+          requests: {
+            ...AUDIT.requests,
+            failure_classes: { interrupted: 2, internal: 1 },
+          },
+        },
+        progress: { stopped: 'internal_error', stop_class: 'internal' },
+      })
+    )
+    renderDetail(812)
+
+    expect(
+      await screen.findByText('Interrupted: 2, Internal error: 1')
+    ).toBeVisible()
+    expect(screen.getByText('Stop class: Internal error')).toBeVisible()
+  })
+
   it('marks the run of a relay name as reference only', async () => {
     serve(run({ audit: AUDIT }), true)
     renderDetail(812)
