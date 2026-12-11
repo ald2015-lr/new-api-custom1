@@ -244,6 +244,49 @@ describe('registration runs', () => {
     expect(screen.getByRole('cell', { name: 'L1 token counts' })).toBeVisible()
   })
 
+  it('labels the numbered steps of a running registration and shows an unknown step code as is', async () => {
+    const step = (name: string) => ({
+      name,
+      requests: 1,
+      input_tokens: 10,
+      output_tokens: 1,
+      cost_usd: 0.01,
+    })
+    serve(
+      run({
+        id: 901,
+        kind: 'baseline',
+        status: 'running',
+        result: '',
+        decision_reason: '',
+        audit_target_id: 0,
+        progress: {
+          current: 'kbf_r02_stability',
+          requests: 5,
+          steps: [
+            step('l1_disc_12'),
+            step('kbf_r01_generate'),
+            step('kbf_subst_disc_12_3'),
+            step('fc_q004'),
+            step('step_from_a_newer_server'),
+          ],
+        },
+      })
+    )
+    renderDetail(901)
+
+    expect(await screen.findByText('KBF round 2: stability')).toBeVisible()
+    for (const label of [
+      'L1 token counts: discriminator 12',
+      'KBF round 1: question generation',
+      'KBF substitution: discriminator 12, pass 3',
+      'FC question 4',
+      'step_from_a_newer_server',
+    ]) {
+      expect(screen.getByRole('cell', { name: label })).toBeVisible()
+    }
+  })
+
   it('asks before resuming a failed registration', async () => {
     const api = serve(failed)
     renderDetail(900)

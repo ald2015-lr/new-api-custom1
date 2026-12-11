@@ -29,11 +29,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber, formatTimestampToDate } from '@/lib/format'
 
 import { resumeRun } from '../api'
-import {
-  REGISTRATION_STEPS,
-  RESUMABLE_RUN_KINDS,
-  codeLabel,
-} from '../constants'
+import { RESUMABLE_RUN_KINDS, registrationStepLabel } from '../constants'
 import {
   REGISTRATION_CHANGE_KEYS,
   modelAuditKeys,
@@ -63,7 +59,7 @@ export function RunRegistrationDetail(props: { run: Run }) {
     {
       id: 'step',
       header: t('Steps'),
-      cell: (step) => codeLabel(t, REGISTRATION_STEPS, step.name),
+      cell: (step) => registrationStepLabel(t, step.name),
     },
     {
       id: 'requests',
@@ -87,9 +83,7 @@ export function RunRegistrationDetail(props: { run: Run }) {
       <dl className='grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]'>
         <dt className='text-muted-foreground'>{t('Current step')}</dt>
         <dd>
-          {progress.current
-            ? codeLabel(t, REGISTRATION_STEPS, progress.current)
-            : '-'}
+          {progress.current ? registrationStepLabel(t, progress.current) : '-'}
         </dd>
         <dt className='text-muted-foreground'>{t('Requests')}</dt>
         <dd>{formatNumber(progress.requests ?? 0, locale)}</dd>

@@ -30,10 +30,10 @@ import { Button } from '@/components/ui/button'
 import { formatTimestampToDate } from '@/lib/format'
 
 import {
-  REGISTRATION_STEPS,
   RUN_STATUSES,
   codeLabel,
   codeVariant,
+  registrationStepLabel,
 } from '../constants'
 import { useRegistrations } from '../hooks/use-model-audit'
 import type { Run } from '../types'
@@ -69,7 +69,7 @@ export function RegistrationsList(props: { onOpenRun: (id: number) => void }) {
       header: t('Current step'),
       cell: (run) =>
         run.progress?.current
-          ? codeLabel(t, REGISTRATION_STEPS, run.progress.current)
+          ? registrationStepLabel(t, run.progress.current)
           : '-',
     },
     {

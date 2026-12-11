@@ -297,6 +297,100 @@ export const REGISTRATION_STEPS: CodeTable = {
   framing: { labelKey: 'Token framing' },
 }
 
+/**
+ * The step codes a registration, LINEUP pool or filler corpus run reports
+ * (service/fingerprint/registration*.go), with the plan's step names.
+ */
+const REGISTRATION_RUN_STEPS: CodeTable = {
+  ...REGISTRATION_STEPS,
+  l1_target: { labelKey: 'L1 token counts: target model' },
+  kbf_select: { labelKey: 'KBF question selection' },
+  kbf_self: { labelKey: 'KBF self-check' },
+  fc_generate: { labelKey: 'FC question generation' },
+  finalize: { labelKey: 'Finalize baseline' },
+  filler_topics: { labelKey: 'Filler topic generation' },
+  filler_shuffle: { labelKey: 'Filler order shuffle' },
+  filler_seal: { labelKey: 'Filler corpus sealing' },
+  lineup_plan: { labelKey: 'LINEUP session planning' },
+  lineup_batches: { labelKey: 'LINEUP batch sealing' },
+}
+
+/**
+ * Step codes numbered per discriminator, round, pass, question or group:
+ * each capture of `pattern` fills the parameter of the same position.
+ */
+const NUMBERED_RUN_STEPS: ReadonlyArray<{
+  pattern: RegExp
+  labelKey: string
+  params: readonly string[]
+}> = [
+  {
+    pattern: /^l1_disc_(\d+)$/,
+    labelKey: 'L1 token counts: discriminator {{id}}',
+    params: ['id'],
+  },
+  {
+    pattern: /^kbf_r(\d+)_generate$/,
+    labelKey: 'KBF round {{round}}: question generation',
+    params: ['round'],
+  },
+  {
+    pattern: /^kbf_r(\d+)_discriminate$/,
+    labelKey: 'KBF round {{round}}: discrimination',
+    params: ['round'],
+  },
+  {
+    pattern: /^kbf_r(\d+)_stability$/,
+    labelKey: 'KBF round {{round}}: stability',
+    params: ['round'],
+  },
+  {
+    pattern: /^kbf_fresh_(\d+)$/,
+    labelKey: 'KBF fresh answers, pass {{pass}}',
+    params: ['pass'],
+  },
+  {
+    pattern: /^kbf_subst_disc_(\d+)_(\d+)$/,
+    labelKey: 'KBF substitution: discriminator {{id}}, pass {{pass}}',
+    params: ['id', 'pass'],
+  },
+  {
+    pattern: /^fc_q(\d+)$/,
+    labelKey: 'FC question {{number}}',
+    params: ['number'],
+  },
+  {
+    pattern: /^filler_g(\d+)$/,
+    labelKey: 'Filler item generation, group {{number}}',
+    params: ['number'],
+  },
+  {
+    pattern: /^lineup_g(\d+)$/,
+    labelKey: 'LINEUP session generation, group {{number}}',
+    params: ['number'],
+  },
+]
+
+/**
+ * The translated label of a plan or run step; numbers lose their leading
+ * zeros ("kbf_r02_stability" is round 2). A code it does not know shows as
+ * is.
+ */
+export function registrationStepLabel(t: TFunction, code: string) {
+  if (Object.hasOwn(REGISTRATION_RUN_STEPS, code)) {
+    return t(REGISTRATION_RUN_STEPS[code].labelKey)
+  }
+  for (const step of NUMBERED_RUN_STEPS) {
+    const match = step.pattern.exec(code)
+    if (!match) continue
+    const params = Object.fromEntries(
+      step.params.map((name, i) => [name, String(Number(match[i + 1]))])
+    )
+    return t(step.labelKey, params)
+  }
+  return code
+}
+
 export const PASSIVE_DETECTORS: CodeTable = {
   token_mismatch: { labelKey: 'Token mismatch' },
   token_offset: { labelKey: 'Token offset' },

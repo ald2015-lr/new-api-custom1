@@ -26,10 +26,10 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
 import {
-  REGISTRATION_STEPS,
   RUN_STATUSES,
   codeLabel,
   codeVariant,
+  registrationStepLabel,
 } from '../constants'
 import { useRun } from '../hooks/use-model-audit'
 import { formatUsd } from '../lib/format'
@@ -89,9 +89,7 @@ export function RegistrationProgress(props: RegistrationProgressProps) {
       <dl className='grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_1fr]'>
         <dt className='text-muted-foreground'>{t('Current step')}</dt>
         <dd>
-          {progress.current
-            ? codeLabel(t, REGISTRATION_STEPS, progress.current)
-            : '-'}
+          {progress.current ? registrationStepLabel(t, progress.current) : '-'}
         </dd>
         <dt className='text-muted-foreground'>{t('Requests')}</dt>
         <dd>{formatNumber(progress.requests ?? 0, locale)}</dd>
