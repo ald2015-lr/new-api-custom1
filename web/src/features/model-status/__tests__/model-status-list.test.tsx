@@ -173,8 +173,10 @@ describe('status labels', () => {
     }
   )
 
-  it.each(['relay', 'inconsistent'] as const)(
-    'a relay name with state %s shows Relay line, its explanation and no verdict',
+  // The server sends state 'relay' with empty evidence; the page must not
+  // show a verdict or audit evidence for a relay name even if it got some.
+  it.each(['relay', 'inconsistent', 'consistent'] as const)(
+    'a relay name with state %s shows Relay line, its explanation and no verdict or evidence',
     async (state) => {
       serve([
         [
@@ -182,10 +184,11 @@ describe('status labels', () => {
             name: '[kiro]claude-opus-4-8',
             relay: true,
             state,
-            reason: '',
-            reference_source: '',
-            audits_in_window: 0,
-            passes_in_window: 0,
+            reason: 'passes_in_window',
+            reference_source: 'official',
+            audits_in_window: 12,
+            passes_in_window: 12,
+            indistinguishable_from: ['claude-sonnet-4-8'],
           }),
         ],
       ])
@@ -200,6 +203,11 @@ describe('status labels', () => {
       for (const label of VERIFIED_LABELS) {
         expect(screen.queryByText(label)).not.toBeInTheDocument()
       }
+      expect(
+        screen.queryByText(/^Recent audits passed/)
+      ).not.toBeInTheDocument()
+      expect(screen.queryByText(/^Reference:/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/cannot tell it apart/)).not.toBeInTheDocument()
     }
   )
 })
@@ -278,6 +286,36 @@ describe('fact lines', () => {
     ).toBeInTheDocument()
   })
 
+  it('a name without audits in the window shows no pass count', async () => {
+    serve([
+      [
+        summary({
+          state: 'not_audited',
+          reason: '',
+          reference_source: '',
+          audits_in_window: 0,
+          passes_in_window: 0,
+          last_checked_day: '',
+        }),
+      ],
+    ])
+    renderPage()
+
+    expect(
+      await screen.findByText('Live traffic alerts in the last 7 days: 0')
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/^Recent audits passed/)).not.toBeInTheDocument()
+  })
+
+  it('the last checked day is a machine-readable UTC date', async () => {
+    serve([[summary({ last_checked_day: '2026-12-10' })]])
+    renderPage()
+
+    expect(
+      (await screen.findByText('2026-12-10')).closest('time')
+    ).toHaveAttribute('datetime', '2026-12-10')
+  })
+
   it('a name never checked says so in the Last checked column', async () => {
     serve([
       [summary({ state: 'not_audited', reason: '', last_checked_day: '' })],
@@ -309,6 +347,45 @@ describe('fact lines', () => {
       await act(() => i18next.changeLanguage('en'))
       i18next.removeResourceBundle('fr', 'translation')
     }
+  })
+})
+
+describe('phone layout', () => {
+  it('gives every field a labelled full-width row whose text wraps', async () => {
+    const original = window.matchMedia
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...original(query),
+      matches: query === '(max-width: 640px)',
+    }))
+    serve([
+      [
+        summary({
+          state: 'inconsistent',
+          reason: 'confirmed_reject',
+          channel_checks_7d: 'difference_found',
+        }),
+      ],
+    ])
+    renderPage()
+
+    const label = await screen.findByText(
+      'A confirmed audit found it does not match the official model'
+    )
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    for (const field of ['Model', 'Status', 'Last checked', 'Details']) {
+      expect(screen.getByText(field)).toBeInTheDocument()
+    }
+    // A 60-character label and sentence-long details wrap in their row
+    // instead of a nowrap badge or a minimum width overflowing the card.
+    expect(label.closest('[data-slot=status-badge]')).toHaveClass(
+      'max-sm:whitespace-normal'
+    )
+    const details = screen
+      .getByText(
+        'Channel spot checks in the last 7 days found at least one differing channel'
+      )
+      .closest('ul')
+    expect(details).not.toHaveClass('min-w-64')
   })
 })
 
@@ -411,7 +488,9 @@ describe('root visibility banner', () => {
     serve([[summary({})]], status)
     renderPage({ role: ROLE.SUPER_ADMIN, status })
 
-    expect(await screen.findByText(text)).toBeInTheDocument()
+    // A note, read in place: not an alert announced on every visit.
+    expect(await screen.findByRole('note')).toHaveTextContent(text)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('a user sees no visibility banner', async () => {

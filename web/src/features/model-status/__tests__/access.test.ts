@@ -16,9 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClient } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, renderHook } from '@testing-library/react'
+import { createElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { useUpdateOption } from '@/features/system-settings/hooks/use-update-option'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -122,6 +125,32 @@ describe('resolveModelStatusAccess', () => {
     await client.invalidateQueries({ queryKey: ['status'] })
     answerStatus({ fingerprint_public_status_enabled: false })
 
+    expect(await resolveModelStatusAccess(client)).toBe(false)
+  })
+})
+
+describe('saving the user page switch', () => {
+  it('makes the guard read the new flag instead of the cached one', async () => {
+    signInAs(ROLE.USER)
+    const client = newQueryClient()
+    const enabled = { fingerprint_public_status_enabled: true }
+    client.setQueryData(['status'], enabled)
+    window.localStorage.setItem('status', JSON.stringify(enabled))
+    vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
+    answerStatus({ fingerprint_public_status_enabled: false })
+    const { result } = renderHook(() => useUpdateOption(), {
+      wrapper: (props: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client }, props.children),
+    })
+
+    await act(() =>
+      result.current.mutateAsync({
+        key: 'fingerprint_setting.public_status_enabled',
+        value: 'false',
+      })
+    )
+
+    expect(window.localStorage.getItem('status')).toBeNull()
     expect(await resolveModelStatusAccess(client)).toBe(false)
   })
 })

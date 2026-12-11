@@ -75,17 +75,21 @@ export function ModelStatusList() {
   }, [forbidden, queryClient])
 
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  // Phones get the shared label/value card rows (no mobileTitle/mobileBadge
+  // meta): a status label runs to 60 characters and the details are
+  // sentences, so each needs a full-width row that wraps instead of a
+  // half-width card cell that clips it.
   const columns = useMemo<ColumnDef<PublicModelSummary>[]>(
     () => [
       {
         accessorKey: 'name',
         header: t('Model'),
         cell: ({ row }) => (
-          <span className='font-medium break-all whitespace-normal'>
+          <span className='font-medium wrap-anywhere whitespace-normal'>
             {row.original.name}
           </span>
         ),
-        meta: { label: t('Model'), mobileTitle: true },
+        meta: { label: t('Model') },
       },
       {
         id: 'status',
@@ -94,22 +98,29 @@ export function ModelStatusList() {
           const label = modelStatusLabel(row.original)
           return (
             <StatusBadge
-              label={t(label.labelKey)}
               variant={label.variant}
               copyable={false}
-            />
+              className='max-sm:whitespace-normal'
+            >
+              <span className='min-w-0 leading-normal'>
+                {t(label.labelKey)}
+              </span>
+            </StatusBadge>
           )
         },
-        meta: { label: t('Status'), mobileBadge: true },
+        meta: { label: t('Status') },
       },
       {
         accessorKey: 'last_checked_day',
         header: t('Last checked'),
         cell: ({ row }) =>
           row.original.last_checked_day ? (
-            <span className='tabular-nums'>
+            <time
+              dateTime={row.original.last_checked_day}
+              className='tabular-nums'
+            >
               {row.original.last_checked_day}
-            </span>
+            </time>
           ) : (
             <span className='text-muted-foreground'>
               {t('Not checked yet')}
@@ -121,7 +132,7 @@ export function ModelStatusList() {
         id: 'details',
         header: t('Details'),
         cell: ({ row }) => (
-          <ul className='min-w-64 space-y-0.5 whitespace-normal'>
+          <ul className='space-y-0.5 whitespace-normal sm:min-w-64'>
             {modelStatusFacts(row.original, locale).map((fact) => (
               <li key={fact.key}>{t(fact.key, fact.params)}</li>
             ))}

@@ -32,7 +32,9 @@ function RootVisibilityBanner() {
   const { t } = useTranslation()
   const { status } = useStatus()
   return (
-    <Alert>
+    // Advisory, not urgent: a note is read in place instead of being
+    // announced on load as the Alert's default role='alert' would be.
+    <Alert role='note'>
       <Info aria-hidden='true' />
       <AlertDescription>
         {status?.fingerprint_public_status_enabled === true
