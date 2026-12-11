@@ -28,10 +28,11 @@ import { Form } from '@/components/ui/form'
 
 import { createReference, updateReference } from '../api'
 import {
-  modelAuditKeys,
+  REFERENCE_CHANGE_KEYS,
   useAuditMutation,
   useBaselines,
   useReferences,
+  useVendorKeys,
 } from '../hooks/use-model-audit'
 import {
   type ReferenceFormValues,
@@ -44,11 +45,6 @@ import {
 } from '../lib/reference-form'
 import type { ApiEnvelope, Reference, ReferenceRequest } from '../types'
 import { ReferenceFormFields } from './reference-form-fields'
-
-const REFERENCE_SAVE_KEYS = [
-  modelAuditKeys.references,
-  modelAuditKeys.suggestion,
-]
 
 type ReferenceDialogProps = {
   open: boolean
@@ -68,6 +64,16 @@ export function ReferenceDialog(props: ReferenceDialogProps) {
   const instanceId = useId()
   const formId = `fp-reference-${instanceId}`
   const referencesQuery = useReferences()
+  const vendorKeysQuery = useVendorKeys(props.open)
+  const vendorKeySources = useMemo(
+    () =>
+      new Set(
+        (vendorKeysQuery.data?.items ?? [])
+          .filter((item) => item.configured)
+          .map((item) => item.source)
+      ),
+    [vendorKeysQuery.data]
+  )
   const baselinesQuery = useBaselines(props.reference?.model_key ?? null)
   const [discriminatorPrefill, setDiscriminatorPrefill] =
     useState<ReferencePrefill | null>(null)
@@ -76,7 +82,7 @@ export function ReferenceDialog(props: ReferenceDialogProps) {
     [props.reference, props.prefill]
   )
   const form = useForm<ReferenceFormValues>({
-    resolver: zodResolver(referenceFormSchema(creating)),
+    resolver: zodResolver(referenceFormSchema(creating, vendorKeySources)),
     defaultValues: initial,
   })
 
@@ -89,7 +95,7 @@ export function ReferenceDialog(props: ReferenceDialogProps) {
       props.reference
         ? updateReference(props.reference.id, request)
         : createReference(request),
-    invalidates: REFERENCE_SAVE_KEYS,
+    invalidates: REFERENCE_CHANGE_KEYS,
     successMessage: 'Saved successfully',
     errorMessage: 'Save failed',
   })
@@ -180,6 +186,7 @@ export function ReferenceDialog(props: ReferenceDialogProps) {
             form={form}
             reference={props.reference}
             others={others}
+            vendorKeySources={vendorKeySources}
           />
           {needsDiscriminator && (
             <Alert>

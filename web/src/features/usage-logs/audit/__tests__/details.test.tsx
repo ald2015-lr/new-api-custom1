@@ -234,6 +234,21 @@ it('labels every parameter of the fingerprint audit account and log key actions'
   ])
 })
 
+it('summarizes a vendor-key action by its source alone', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+
+  const detail = buildAuditDetails(
+    fingerprintAuditEntry('fingerprint.vendor_key.set', {
+      source: 'openrouter',
+    }),
+    i18n.t
+  )
+
+  expect(detail.summary).toBe('Set the fingerprint vendor key of openrouter')
+  expect(detail.fields).toEqual([{ label: 'Key source', value: 'openrouter' }])
+})
+
 it('does not give the fingerprint account and key labels to other actions', async () => {
   const i18n = createInstance()
   await i18n.init({ lng: 'en', resources: {} })

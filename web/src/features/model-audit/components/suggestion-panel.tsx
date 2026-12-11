@@ -34,6 +34,8 @@ import type { ConvertibleTarget } from './convert-target-dialog'
 type SuggestionPanelProps = {
   name: string
   auditGroup: string
+  /** The target being edited: its own row is not "already audited". */
+  editingTargetId?: number
   onUseKey: (key: string) => void
   onCreateReference: (upstreamId: string, suggestedVendor: string) => void
   onConvert: (target: ConvertibleTarget) => void
@@ -47,6 +49,7 @@ const EVIDENCE_LABELS: Record<string, string> = {
 /** The warnings of a suggestion, each a translated sentence. */
 function SuggestionWarnings(props: {
   suggestion: TargetSuggestion
+  editingTargetId?: number
   onConvert: (target: ConvertibleTarget) => void
 }) {
   const { t } = useTranslation()
@@ -76,7 +79,10 @@ function SuggestionWarnings(props: {
       )
     )
   }
-  const existing = s.existing_target
+  const existing =
+    s.existing_target && s.existing_target.id !== props.editingTargetId
+      ? s.existing_target
+      : null
   if (existing) warnings.push(t('This name is already audited.'))
   if (warnings.length === 0) return null
 
@@ -140,7 +146,11 @@ export function SuggestionPanel(props: SuggestionPanelProps) {
 
   return (
     <div className='bg-muted/30 space-y-3 rounded-lg border p-3 text-sm'>
-      <SuggestionWarnings suggestion={s} onConvert={props.onConvert} />
+      <SuggestionWarnings
+        suggestion={s}
+        editingTargetId={props.editingTargetId}
+        onConvert={props.onConvert}
+      />
       {s.channels.length > 0 && (
         <div>
           <h4 className='font-medium'>{t('Channels behind this name')}</h4>

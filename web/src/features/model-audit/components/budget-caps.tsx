@@ -51,7 +51,11 @@ const capSchema = z
   .gt(0, 'Enter an amount above 0 and at most 100,000')
   .max(MAX_DAILY_BUDGET_USD, 'Enter an amount above 0 and at most 100,000')
 
-const budgetCapsSchema = z.object({ e2e: capSchema, reference: capSchema })
+const budgetCapsSchema = z.object({
+  e2e: capSchema,
+  reference: capSchema,
+  quick: capSchema,
+})
 type BudgetCapsValues = z.infer<typeof budgetCapsSchema>
 
 const CAP_FIELDS = [
@@ -65,7 +69,15 @@ const CAP_FIELDS = [
     optionKey: OPTION_KEYS.referenceBudget,
     labelKey: 'Daily reference budget (USD)',
   },
+  {
+    name: 'quick',
+    optionKey: OPTION_KEYS.quickBudget,
+    labelKey: 'Daily quick-check budget (USD)',
+  },
 ] as const
+
+/** The quick-check cap is in USD whatever budget_unit says (spec 3.5). */
+const QUICK_CAP_FIELDS = CAP_FIELDS.filter((field) => field.name === 'quick')
 
 function todaySpend(budget: BudgetResponse, pool: string) {
   const row = budget.days?.find(
@@ -76,7 +88,8 @@ function todaySpend(budget: BudgetResponse, pool: string) {
 
 /**
  * Today's spend against the daily caps. USD caps are edited here; caps set
- * in tokens (budget_unit) are shown read-only.
+ * in tokens (budget_unit) are shown read-only, and the quick-check cap,
+ * always in USD, stays editable.
  */
 export function BudgetCaps() {
   const { t, i18n } = useTranslation()
@@ -96,15 +109,27 @@ export function BudgetCaps() {
     OPTION_KEYS.referenceBudget,
     budget?.caps.reference_usd
   )
+  const storedQuick = storedValue(
+    OPTION_KEYS.quickBudget,
+    budget?.caps.quick_usd ?? 1
+  )
 
   const form = useForm<BudgetCapsValues>({
     resolver: zodResolver(budgetCapsSchema),
-    defaultValues: { e2e: storedE2E, reference: storedReference },
+    defaultValues: {
+      e2e: storedE2E,
+      reference: storedReference,
+      quick: storedQuick,
+    },
   })
 
   useEffect(() => {
-    form.reset({ e2e: storedE2E, reference: storedReference })
-  }, [form, storedE2E, storedReference])
+    form.reset({
+      e2e: storedE2E,
+      reference: storedReference,
+      quick: storedQuick,
+    })
+  }, [form, storedE2E, storedReference, storedQuick])
 
   if (!budget) {
     return budgetQuery.isError ? (
@@ -114,48 +139,28 @@ export function BudgetCaps() {
     )
   }
 
-  if (budget.unit === 'tokens') {
-    const pools = [
-      {
-        pool: 'e2e',
-        labelKey: 'End-to-end audit',
-        cap: budget.caps.e2e_tokens,
-      },
-      {
-        pool: 'reference',
-        labelKey: 'Reference',
-        cap: budget.caps.reference_tokens,
-      },
-    ]
-    return (
-      <div className='space-y-2 text-sm'>
-        <p className='text-muted-foreground'>
-          {t(
-            'Caps are set in tokens (budget_unit). This page edits USD caps only.'
-          )}
-        </p>
-        <dl className='grid gap-1 sm:grid-cols-2'>
-          {pools.map((entry) => (
-            <div key={entry.pool}>
-              <dt className='text-muted-foreground'>{t(entry.labelKey)}</dt>
-              <dd>
-                {t('Spent today')}:{' '}
-                {formatNumber(todaySpend(budget, entry.pool).tokens, locale)} /{' '}
-                {formatNumber(entry.cap, locale)}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      </div>
-    )
-  }
+  const tokensUnit = budget.unit === 'tokens'
+  const fields = tokensUnit ? QUICK_CAP_FIELDS : CAP_FIELDS
+  const tokenPools = [
+    {
+      pool: 'e2e',
+      labelKey: 'End-to-end audit',
+      cap: budget.caps.e2e_tokens,
+    },
+    {
+      pool: 'reference',
+      labelKey: 'Reference',
+      cap: budget.caps.reference_tokens,
+    },
+  ]
 
   const stored: BudgetCapsValues = {
     e2e: storedE2E,
     reference: storedReference,
+    quick: storedQuick,
   }
   const onSubmit = (values: BudgetCapsValues) => {
-    for (const field of CAP_FIELDS) {
+    for (const field of fields) {
       if (values[field.name] === stored[field.name]) continue
       updateOption.mutate(
         { key: field.optionKey, value: String(values[field.name]) },
@@ -174,51 +179,74 @@ export function BudgetCaps() {
   }
 
   return (
-    <Form {...form}>
-      <form
-        noValidate
-        className='grid gap-3 sm:grid-cols-2'
-        onSubmit={(event) => {
-          event.stopPropagation()
-          void form.handleSubmit(onSubmit)(event)
-        }}
-      >
-        {CAP_FIELDS.map((field) => (
-          <FormField
-            key={field.name}
-            control={form.control}
-            name={field.name}
-            render={({ field: input }) => (
-              <FormItem>
-                <FormLabel>{t(field.labelKey)}</FormLabel>
-                <FormControl>
-                  <NumberInput
-                    name={input.name}
-                    ref={input.ref}
-                    onBlur={input.onBlur}
-                    value={input.value}
-                    onValueChange={input.onChange}
-                  />
-                </FormControl>
-                <FormDescription>
-                  {t('Spent today')}:{' '}
-                  {formatUsd(todaySpend(budget, field.name).usd, locale)}
-                </FormDescription>
-                <FormMessage />
-              </FormItem>
+    <div className='space-y-3'>
+      {tokensUnit && (
+        <div className='space-y-2 text-sm'>
+          <p className='text-muted-foreground'>
+            {t(
+              'Caps are set in tokens (budget_unit). This page edits USD caps only.'
             )}
-          />
-        ))}
-        <div className='sm:col-span-2'>
-          <Button
-            type='submit'
-            size='sm'
-            disabled={!form.formState.isDirty || updateOption.isPending}
-          >
-            {t('Save')}
-          </Button>
+          </p>
+          <dl className='grid gap-1 sm:grid-cols-2'>
+            {tokenPools.map((entry) => (
+              <div key={entry.pool}>
+                <dt className='text-muted-foreground'>{t(entry.labelKey)}</dt>
+                <dd>
+                  {t('Spent today')}:{' '}
+                  {formatNumber(todaySpend(budget, entry.pool).tokens, locale)}{' '}
+                  / {formatNumber(entry.cap, locale)}
+                </dd>
+              </div>
+            ))}
+          </dl>
         </div>
-      </form>
-    </Form>
+      )}
+      <Form {...form}>
+        <form
+          noValidate
+          className='grid gap-3 sm:grid-cols-2'
+          onSubmit={(event) => {
+            event.stopPropagation()
+            void form.handleSubmit(onSubmit)(event)
+          }}
+        >
+          {fields.map((field) => (
+            <FormField
+              key={field.name}
+              control={form.control}
+              name={field.name}
+              render={({ field: input }) => (
+                <FormItem>
+                  <FormLabel>{t(field.labelKey)}</FormLabel>
+                  <FormControl>
+                    <NumberInput
+                      name={input.name}
+                      ref={input.ref}
+                      onBlur={input.onBlur}
+                      value={input.value}
+                      onValueChange={input.onChange}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    {t('Spent today')}:{' '}
+                    {formatUsd(todaySpend(budget, field.name).usd, locale)}
+                  </FormDescription>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          ))}
+          <div className='sm:col-span-2'>
+            <Button
+              type='submit'
+              size='sm'
+              disabled={!form.formState.isDirty || updateOption.isPending}
+            >
+              {t('Save')}
+            </Button>
+          </div>
+        </form>
+      </Form>
+    </div>
   )
 }

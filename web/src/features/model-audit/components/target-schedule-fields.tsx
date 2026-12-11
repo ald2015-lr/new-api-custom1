@@ -37,10 +37,12 @@ import { NumberInput } from './number-input'
 
 type TargetScheduleFieldsProps = {
   form: UseFormReturn<TargetFormValues>
-  creating: boolean
 }
 
-/** Relay flag, audit frequency, protocol override and enabled switch. */
+/**
+ * Relay flag, audit frequency, protocol override, the enabled switch and
+ * the daily quick-check switch.
+ */
 export function TargetScheduleFields(props: TargetScheduleFieldsProps) {
   const { t } = useTranslation()
   const form = props.form
@@ -57,17 +59,7 @@ export function TargetScheduleFields(props: TargetScheduleFieldsProps) {
             <FormControl>
               <Checkbox
                 checked={field.value}
-                onCheckedChange={(checked) => {
-                  field.onChange(checked)
-                  // A relay name starts at one audit a day (spec 9.1 item 1).
-                  if (
-                    checked &&
-                    props.creating &&
-                    !form.getFieldState('auditsPerDay').isDirty
-                  ) {
-                    form.setValue('auditsPerDay', 1)
-                  }
-                }}
+                onCheckedChange={field.onChange}
               />
             </FormControl>
             <FormLabel className='font-normal'>
@@ -166,6 +158,18 @@ export function TargetScheduleFields(props: TargetScheduleFieldsProps) {
         render={({ field }) => (
           <FormItem className='flex flex-row items-center justify-between gap-4'>
             <FormLabel>{t('Enabled')}</FormLabel>
+            <FormControl>
+              <Switch checked={field.value} onCheckedChange={field.onChange} />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+      <FormField
+        control={form.control}
+        name='quickCheck'
+        render={({ field }) => (
+          <FormItem className='flex flex-row items-center justify-between gap-4'>
+            <FormLabel>{t('Check every day (quick check)')}</FormLabel>
             <FormControl>
               <Switch checked={field.value} onCheckedChange={field.onChange} />
             </FormControl>

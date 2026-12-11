@@ -525,14 +525,236 @@ export const AUDIT_PROTOCOLS = [
   'gemini',
 ] as const
 
-/** Option keys the status section reads and saves. */
+/** Option keys the console reads and saves. */
 export const OPTION_KEYS = {
   publicStatus: 'fingerprint_setting.public_status_enabled',
   e2eBudget: 'fingerprint_setting.daily_e2e_usd_budget',
   referenceBudget: 'fingerprint_setting.daily_reference_usd_budget',
+  quickBudget: 'fingerprint_setting.quick_check_daily_usd_budget',
+  e2eBaseUrl: 'fingerprint_setting.e2e_base_url',
+  enabled: 'fingerprint_setting.enabled',
+  quickEnabled: 'fingerprint_setting.quick_check_enabled',
+  quickSet: 'fingerprint_setting.quick_check_set',
+  quickPublic: 'fingerprint_setting.quick_check_public',
 } as const
 
 /** Upper bound of a daily USD cap (fingerprint_setting.go). */
 export const MAX_DAILY_BUDGET_USD = 100000
 /** Upper bound of a registration's max_usd (registration_plan.go). */
 export const MAX_REGISTRATION_USD = 10000
+
+// ---------------------------------------------------------------------------
+// Easy setup, vendor keys, site names and quick checks (spec 9.3)
+// ---------------------------------------------------------------------------
+
+/** Where a reference's API key comes from (spec 4.2 key_source). */
+export const KEY_SOURCES: CodeTable = {
+  own: { labelKey: 'Own key', variant: 'success' },
+  channel: { labelKey: 'From channel', variant: 'info' },
+  vendor: { labelKey: 'From vendor keys', variant: 'info' },
+  none: { labelKey: 'No key', variant: 'danger' },
+}
+
+/** The vendor-key sources in the order GET /vendor-keys sends them. */
+export const VENDOR_KEY_SOURCES = [
+  'openrouter',
+  'openai',
+  'anthropic',
+  'google',
+] as const
+
+export const VENDOR_KEY_LABELS: CodeTable = {
+  openrouter: { labelKey: 'OpenRouter' },
+  openai: { labelKey: 'OpenAI official' },
+  anthropic: { labelKey: 'Anthropic official' },
+  google: { labelKey: 'Google official' },
+}
+
+export const VENDOR_KEY_CHECKS: CodeTable = {
+  ok: { labelKey: 'Usable', variant: 'success' },
+  unauthorized: { labelKey: 'Refused', variant: 'danger' },
+  unreachable: { labelKey: 'Unreachable', variant: 'warning' },
+  error: { labelKey: 'Check failed', variant: 'danger' },
+  '': { labelKey: 'Not checked yet', variant: 'neutral' },
+}
+
+/** Why a site name, a proposal or a quick check was skipped. */
+export const SKIP_REASONS: CodeTable = {
+  exists: { labelKey: 'Already added' },
+  name_invalid: {
+    labelKey: 'The name is too long or has spaces, so it cannot be audited',
+  },
+  vendor_unsupported: {
+    labelKey:
+      'Not a Google, Anthropic or OpenAI model: only quick checks are possible',
+  },
+  duplicate: { labelKey: 'Duplicate' },
+  no_audit_account: { labelKey: 'No audit account' },
+  e2e_not_configured: { labelKey: 'The site address is not set yet' },
+  no_channel: { labelKey: 'No channel serves it' },
+  already_queued: { labelKey: 'Already being checked' },
+  account_balance_low: { labelKey: "The audit account's balance is too low" },
+  price_unknown: {
+    labelKey: 'Cost cannot be estimated, so it is not checked automatically',
+  },
+}
+
+export const PROPOSAL_BLOCKERS: CodeTable = {
+  data_key_missing: { labelKey: 'No data key' },
+  no_key: { labelKey: 'No usable key' },
+  catalog_unavailable: { labelKey: 'The model list cannot be read' },
+  model_not_found: { labelKey: 'This model was not found' },
+  model_not_found_on_source: {
+    labelKey: "This model was not found in the vendor's official list",
+  },
+  provider_missing: { labelKey: "The vendor's own endpoint does not serve it" },
+  price_unknown: { labelKey: 'The price is unknown' },
+  discriminator_missing: { labelKey: 'No comparison model was found' },
+}
+
+export const PROPOSAL_NOTES: CodeTable = {
+  alt_provider: { labelKey: 'Uses the Google Vertex endpoint instead' },
+  shares_baseline: { labelKey: 'Replaces a shared baseline' },
+  baseline_fresh: { labelKey: 'A usable baseline exists' },
+}
+
+export const SOURCE_REASONS: CodeTable = {
+  existing_reference: { labelKey: 'Uses the existing reference' },
+  official_key: { labelKey: 'Uses the official key' },
+  no_official_key: { labelKey: 'No official key, uses OpenRouter' },
+  gemini_names_need_chat: {
+    labelKey:
+      "The names have brackets or similar characters, so OpenRouter's chat endpoint is used",
+  },
+  no_key: { labelKey: 'No usable key' },
+}
+
+export const REGISTRATION_QUEUE_STATUSES: CodeTable = {
+  queued: { labelKey: 'Queued', variant: 'neutral' },
+  starting: { labelKey: 'Starting', variant: 'info' },
+  started: { labelKey: 'Has started', variant: 'success' },
+  dropped: { labelKey: 'Cost changed, not started', variant: 'warning' },
+  cancelled: { labelKey: 'Removed from the queue', variant: 'neutral' },
+}
+
+export const SETUP_STEPS: CodeTable = {
+  data_key: { labelKey: 'Data key' },
+  e2e_base_url: { labelKey: 'Site address' },
+  audit_account: { labelKey: 'Audit account' },
+  fund_account: { labelKey: 'Top up the audit account' },
+  vendor_keys: { labelKey: 'Vendor keys' },
+  method: { labelKey: 'Method version' },
+  log_keys: { labelKey: 'Log key files' },
+  log_init: { labelKey: 'Initialize the transparency log' },
+  enable: { labelKey: 'Master switch' },
+  done: { labelKey: 'All set' },
+}
+
+export const QUICK_CHECK_VERDICTS: CodeTable = {
+  consistent: { labelKey: 'No problem found', variant: 'success' },
+  other_family: { labelKey: "Looks like another vendor's model" },
+  other_generation: { labelKey: 'Looks like another generation' },
+  other_submodel: {
+    labelKey: 'Looks like another model of the same generation',
+  },
+  named_other: { labelKey: 'The upstream reported another model' },
+  no_reading: { labelKey: 'No reading', variant: 'neutral' },
+}
+
+/** Strengths with a label; `none` and '' show as "-". */
+export const QUICK_CHECK_STRENGTHS: CodeTable = {
+  strong: { labelKey: 'Strong evidence', variant: 'danger' },
+  weak: { labelKey: 'For reference only', variant: 'neutral' },
+}
+
+export const QUICK_CHECK_FAMILIES: CodeTable = {
+  google: { labelKey: 'Google Gemini' },
+  anthropic: { labelKey: 'Anthropic Claude' },
+  openai: { labelKey: 'OpenAI GPT' },
+  deepseek: { labelKey: 'DeepSeek' },
+  glm: { labelKey: 'Zhipu GLM' },
+  qwen: { labelKey: 'Qwen' },
+}
+
+/** Display codes of detected_model; a canonical model id shows as is. */
+export const DETECTED_MODELS: CodeTable = {
+  gemini_3x: {
+    labelKey:
+      'Gemini 3.x (3.5–3.8 Flash, Flash-Lite and 3.1 Pro cannot be told apart)',
+  },
+  gemini_4: { labelKey: 'Gemini 4' },
+  gemini_4_argon: { labelKey: 'Gemini 4 Argon' },
+  claude_old_tokenizer: { labelKey: 'Claude 4.5/4.6 generation' },
+  claude_new_tokenizer: { labelKey: 'Claude 4.7 or later' },
+}
+
+export const QUICK_CHECK_SIGNALS: CodeTable = {
+  tokenizer: { labelKey: 'Token counts' },
+  gemini_active: { labelKey: 'Gemini parameter checks' },
+  claude_behavior: { labelKey: 'Claude parameter errors' },
+  claude_output_cap: { labelKey: 'Claude output limit' },
+  claude_signature: { labelKey: 'Claude thinking signature' },
+  openai_identity: { labelKey: 'GPT reasoning-effort errors' },
+}
+
+export const ABSTAIN_REASONS: CodeTable = {
+  no_usage: { labelKey: 'The answer had no token counts' },
+  usage_zeroed: { labelKey: 'Token counts were all zero' },
+  all_zero: { labelKey: 'Every count was the same' },
+  too_few: { labelKey: 'Too few answers' },
+  no_match: { labelKey: 'Matches no known pattern' },
+  mixed: { labelKey: 'Mixed readings' },
+  not_claude: { labelKey: 'Not a Claude pattern' },
+  inflated: { labelKey: 'The relay adds a long hidden prompt' },
+  usage_counted_locally: {
+    labelKey:
+      'Token counts seem counted by the relay itself, not the model; check each channel',
+  },
+  openai_like_counting: {
+    labelKey:
+      "Counts follow OpenAI's tokenizer: a GPT model, or a relay counting by itself",
+  },
+  claim_not_covered: {
+    labelKey:
+      "This model is not in the method's measured tables, so no verdict is given",
+  },
+  sanitized: { labelKey: 'The relay drops test parameters' },
+  conflict: { labelKey: 'Readings disagree' },
+  masked: { labelKey: 'The relay hides error messages' },
+  refused: { labelKey: 'The model refused' },
+  endpoint_error: { labelKey: 'The request failed' },
+  swallowed: { labelKey: 'The relay ignores the effort setting' },
+  no_info: { labelKey: 'No information' },
+  relay_precheck: { labelKey: 'The relay checks parameters itself' },
+  time_budget: { labelKey: 'Ran out of time' },
+  compact: { labelKey: 'Signature without a model name' },
+  unreadable: { labelKey: 'Signature unreadable' },
+  mixed_channels: { labelKey: 'Requests may land on different channels' },
+  cancelled: { labelKey: 'Cancelled' },
+  budget: { labelKey: 'Budget used up' },
+}
+
+export const QUICK_CHECK_STATUSES: CodeTable = {
+  pending: { labelKey: 'Queued', variant: 'neutral' },
+  running: { labelKey: 'Checking', variant: 'info' },
+  succeeded: { labelKey: 'Completed', variant: 'success' },
+  failed: { labelKey: 'Failed', variant: 'danger' },
+  cancelled: { labelKey: 'Cancelled', variant: 'neutral' },
+}
+
+export const PRICE_BASES: CodeTable = {
+  per_call: { labelKey: 'Per call' },
+  tokens: { labelKey: 'Priced by tokens' },
+  unknown: { labelKey: 'Cost cannot be estimated' },
+}
+
+export const QUICK_CHECK_SET_LABELS: CodeTable = {
+  lite: { labelKey: 'Lite' },
+  standard: { labelKey: 'Standard' },
+}
+
+/**
+ * Requests of one check (spec 6.2), the larger of the claim kinds, for the
+ * per-call price note: lite at most 14, standard at most 26.
+ */
+export const QUICK_CHECK_MAX_REQUESTS = { lite: 14, standard: 26 } as const
