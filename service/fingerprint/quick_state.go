@@ -477,9 +477,12 @@ type quickPlan struct {
 // owed, never checked, then the oldest reading first; ties by the seeded
 // order) under the daily USD cap: the re-checks take at most
 // quickPlanRecheckShare of it while other names wait (all of it when none
-// does), the rotation stops at quickPlanRotationShare of it, and no audit
-// group gets more checks than its capacity. A candidate that does not fit
-// is skipped and the next one tried.
+// does), except the first one picked, which only has to fit the cap (a
+// re-check dearer than the share would otherwise never be planned, and its
+// review never confirmed or cleared); the rotation stops at
+// quickPlanRotationShare of it, and no audit group gets more checks than
+// its capacity. A candidate that does not fit is skipped and the next one
+// tried.
 func selectDailyQuickChecks(candidates []quickPlanCandidate, groupCaps map[string]int, capUSD float64) quickPlan {
 	sorted := slices.Clone(candidates)
 	slices.SortStableFunc(sorted, func(a, b quickPlanCandidate) int {
@@ -516,7 +519,8 @@ func selectDailyQuickChecks(candidates []quickPlanCandidate, groupCaps map[strin
 			continue
 		}
 		if recheck {
-			if recheckUSD+c.expectedUSD > recheckCap+slack || totalUSD+c.expectedUSD > capUSD+slack {
+			overShare := plan.rechecks > 0 && recheckUSD+c.expectedUSD > recheckCap+slack
+			if overShare || totalUSD+c.expectedUSD > capUSD+slack {
 				continue
 			}
 			recheckUSD += c.expectedUSD

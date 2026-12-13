@@ -93,7 +93,8 @@ const (
 	quickPlanDefaultDuration = 90
 	quickPlanMinDuration     = 20
 	// Budget shares of the plan: re-checks take at most half of the daily
-	// cap while other names wait; the rotation stops at 90 % of it.
+	// cap while other names wait (the first one only has to fit the cap);
+	// the rotation stops at 90 % of it.
 	quickPlanRecheckShare  = 0.5
 	quickPlanRotationShare = 0.9
 	// quickPlanExpectedFactor turns the cost of a name's newest check into

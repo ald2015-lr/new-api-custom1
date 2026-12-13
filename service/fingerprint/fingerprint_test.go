@@ -25901,6 +25901,32 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.Zero(t, again, "planned once a day")
 	})
 
+	t.Run("the daily plan: a re-check dearer than the re-check share", func(t *testing.T) {
+		_, now := dailyFixture(t, "1")
+		day := BudgetDayStart(now)
+		// A pending review whose newest check cost 0.45 USD (1.2 × = 0.54,
+		// above half the 1 USD cap) and two rotation names at 0.03 USD.
+		pendingName := addTarget(t, "[P]gemini-3.8-flash", true)
+		r1, r2 := addTarget(t, "[R1]gemini-3.8-flash", true), addTarget(t, "[R2]gemini-3.8-flash", true)
+		consistent := func(target *model.FpAuditTarget, at int64) model.FpQuickCheck {
+			row := siteReading(target, at, model.FpQuickReadingConsistent, quickcheck.StrengthWeak)
+			row.Verdict, row.AccuseKey, row.CostUsd = quickcheck.VerdictConsistent, "", 0.03
+			return row
+		}
+		finding := siteReading(pendingName, day-3*3600, model.FpQuickReadingFinding, quickcheck.StrengthWeak)
+		finding.CostUsd = 0.45
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{finding, consistent(r1, now-10*86400), consistent(r2, now-9*86400)}))
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		assert.Equal(t, [2]int{3, 1}, [2]int{est.PlannedNames, est.RecheckNames},
+			"a re-check above the re-check share is still planned when the day's cap holds it")
+		assert.Contains(t, picked, "[P]gemini-3.8-flash")
+	})
+
 	t.Run("a day of re-checks only is planned once, and the first plan notifies root once", func(t *testing.T) {
 		f, now := dailyFixture(t, "100")
 		require.NoError(t, i18n.Init())
