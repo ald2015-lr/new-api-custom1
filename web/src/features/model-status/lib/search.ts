@@ -22,10 +22,15 @@ import type { ModelStatusSearch } from '../types'
 
 /**
  * Search schema of /model-status. A value this page does not know falls
- * back to none, so a shared or stale address never breaks the page.
+ * back to none, so a shared or stale address never breaks the page. The
+ * router reads each value as JSON first, so a version typed by hand
+ * (`?q=5.5`, `?q=4`) arrives as a number: it is the text of the search.
  */
 export const modelStatusSearchSchema = z.object({
-  q: z.string().optional().catch(undefined),
+  q: z
+    .union([z.string(), z.number().transform((value) => String(value))])
+    .optional()
+    .catch(undefined),
   status: z
     .enum([
       'inconsistent',

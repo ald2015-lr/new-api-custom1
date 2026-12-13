@@ -599,6 +599,17 @@ describe('filters', () => {
     expect(cardNames()).toEqual(['claude-opus-4-7'])
   })
 
+  it('the real route keeps a search typed as a number in the address', async () => {
+    serve([modelStatus([...MIXED, ...manySummaries(6)])])
+    await renderRoute('/model-status?q=5.5', ROLE.SUPER_ADMIN)
+
+    await screen.findByRole('article', { name: 'gpt-5.5' })
+    await waitFor(() => expect(cardNames()).toEqual(['gpt-5.5-pro', 'gpt-5.5']))
+    expect(screen.getByRole('textbox', { name: 'Search models' })).toHaveValue(
+      '5.5'
+    )
+  })
+
   it('the real route ignores an invalid filter value', async () => {
     serve([modelStatus(MIXED)])
     await renderRoute('/model-status?status=bogus', ROLE.SUPER_ADMIN)
