@@ -241,8 +241,8 @@ function OverviewCounters(props: {
 }
 
 /**
- * The overview: what users see per state, warnings, waiting names,
- * settings, and every site name with bulk actions. Its first load sends
+ * The overview: what users see per state, warnings, waiting names, every
+ * site name with bulk actions, then the settings. Its first load sends
  * four requests whatever the number of names (status, targets, budget,
  * options); dialogs load their data when opened.
  */
@@ -420,7 +420,6 @@ export function StatusSection(props: ModelAuditSectionProps) {
         onPrepare={setSetup}
         onOpenSection={onOpenSection}
       />
-      <SettingsCard overview={overview} targets={targets} />
       <section className='space-y-3'>
         <div className='flex items-center justify-between gap-2'>
           <h2 className='text-base font-semibold'>{t('Site name')}</h2>
@@ -450,6 +449,8 @@ export function StatusSection(props: ModelAuditSectionProps) {
           />
         )}
       </section>
+      {/* Settings after the table: the table is what root works in. */}
+      <SettingsCard overview={overview} targets={targets} />
       {adding && (
         <AddSiteNamesDialog
           open

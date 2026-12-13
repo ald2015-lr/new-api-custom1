@@ -817,6 +817,23 @@ describe('warnings', () => {
     expect(screen.queryByText(/about 0 days/)).not.toBeInTheDocument()
   })
 
+  it('puts the site-name table before the settings, so warnings and settings do not push it down', async () => {
+    serve({ overview: overview({ warnings: FIVE }) })
+    renderWithClient(<StatusSection />)
+
+    const heading = await screen.findByRole('heading', {
+      level: 2,
+      name: 'Site name',
+    })
+    const settingsSwitch = await screen.findByRole('switch', {
+      name: SWITCH_LABEL,
+    })
+    expect(
+      heading.compareDocumentPosition(settingsSwitch) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+  })
+
   it('shows up to three warnings without a toggle', async () => {
     serve({ overview: overview({ warnings: FIVE.slice(0, 3) }) })
     renderWithClient(<StatusSection />)
