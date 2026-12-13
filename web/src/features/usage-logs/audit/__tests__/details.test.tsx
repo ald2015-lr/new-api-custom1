@@ -1537,6 +1537,170 @@ describe('password reset and sign-in protection events', () => {
     expect(unlock.fields).toContainEqual({ label: 'Was locked', value: false })
   })
 
+  it.each([
+    ['unknown', 'unknown link'],
+    ['malformed', 'malformed link'],
+    ['expired', 'link expired'],
+    ['used', 'link already used'],
+    ['revoked', 'link no longer works'],
+    ['mismatch', 'link does not match the account'],
+    ['server_error', 'server error'],
+    ['invalid_link', 'invalid or expired link'],
+  ])(
+    'when a reset through the email link failed as %s, names the reason',
+    async (reason, label) => {
+      const detail = buildAuditDetails(
+        authEntry('user.password_reset_failed', { ...address, reason }),
+        await englishT()
+      )
+
+      expect(detail.summary).toBe(
+        `Password reset through the email link failed: ${label}`
+      )
+      expect(detail.fields).toContainEqual({ label: 'Reason', value: label })
+    }
+  )
+
+  it('when a reset link stopped working, names why and labels its diagnosis fields', async () => {
+    const t = await englishT()
+    const revoked = buildAuditDetails(
+      authEntry('user.password_reset_failed', {
+        ...address,
+        reason: 'revoked',
+        revoke_reason: 'reset_by_other_link',
+        link_id: 42,
+      }),
+      t
+    )
+    expect(revoked.fields).toEqual([
+      { label: 'Email', value: 'user@example.com' },
+      { label: 'Reason', value: 'link no longer works' },
+      {
+        label: 'Why the link stopped working',
+        value: 'reset with another link',
+      },
+      { label: 'Reset link ID', value: 42 },
+    ])
+    for (const [revokeReason, label] of [
+      ['password_changed', 'password changed'],
+      ['superseded', 'replaced by newer links'],
+      ['undelivered', 'email not confirmed as sent'],
+    ]) {
+      expect(
+        buildAuditDetails(
+          authEntry('user.password_reset_failed', {
+            reason: 'revoked',
+            revoke_reason: revokeReason,
+          }),
+          t
+        ).fields
+      ).toContainEqual({ label: 'Why the link stopped working', value: label })
+    }
+    for (const [detail, label] of [
+      ['email_changed', 'account email changed'],
+      ['request_email_differs', 'email in the request differs'],
+      ['account_missing', 'account not found'],
+      ['legacy_link', 'link sent before the upgrade'],
+    ]) {
+      expect(
+        buildAuditDetails(
+          authEntry('user.password_reset_failed', {
+            reason: 'mismatch',
+            detail,
+          }),
+          t
+        ).fields
+      ).toContainEqual({ label: 'Detail', value: label })
+    }
+    const expired = buildAuditDetails(
+      authEntry('user.password_reset_failed', {
+        ...address,
+        reason: 'expired',
+        age_seconds: 2400,
+        valid_minutes: 30,
+        used_seconds_ago: 5,
+        token_length: 12,
+        cleaned: true,
+      }),
+      t
+    )
+    expect(expired.fields.map((field) => field.label)).toEqual([
+      'Email',
+      'Reason',
+      'Link age (seconds)',
+      'Link validity (minutes)',
+      'Used (seconds ago)',
+      'Token length',
+      'Extra characters removed from the link',
+    ])
+    const request = buildAuditDetails(
+      authEntry(reset, {
+        ...address,
+        outcome: 'sent',
+        link_host: 'gongyi.example',
+        request_host: 'dazhouzi.example',
+      }),
+      t
+    )
+    expect(request.fields).toContainEqual({
+      label: 'Link host',
+      value: 'gongyi.example',
+    })
+    expect(request.fields).toContainEqual({
+      label: 'Request host',
+      value: 'dazhouzi.example',
+    })
+    expect(
+      buildAuditDetails(
+        authEntry('user.password_reset', {
+          ...address,
+          post_commit_error: 'sessions',
+        }),
+        t
+      ).fields
+    ).toContainEqual({
+      label: 'Error after the password was changed',
+      value: 'sessions',
+    })
+    expect(
+      buildAuditDetails(
+        authEntry(reset, {
+          ...address,
+          outcome: 'send_failed',
+          detail: 'store_error',
+        }),
+        t
+      ).fields
+    ).toContainEqual({
+      label: 'Detail',
+      value: 'reset link could not be saved',
+    })
+  })
+
+  it.each([
+    ['zh', zh, '链接已过期', '已用其他链接重置'],
+    ['en', en, 'link expired', 'reset with another link'],
+  ] as const)(
+    'when the console is in %s, the new reset reasons are translated',
+    async (locale, resources, reason, revokeReason) => {
+      const i18n = createInstance()
+      await i18n.init({
+        lng: locale,
+        fallbackLng: false,
+        nsSeparator: false,
+        resources: { [locale]: resources },
+      })
+      const fields = buildAuditDetails(
+        authEntry('user.password_reset_failed', {
+          reason: 'expired',
+          revoke_reason: 'reset_by_other_link',
+        }),
+        i18n.t
+      ).fields
+      expect(fields.map((field) => field.value)).toEqual([reason, revokeReason])
+    }
+  )
+
   it('labels the fingerprint of a reset input that is not an address', async () => {
     const detail = buildAuditDetails(
       authEntry('user.password_reset_failed', {

@@ -39,7 +39,8 @@ export const AUTH_AUDIT_EVENTS = [
   { value: 'user.login_unlock', labelKey: 'Login unlocks' },
 ] as const
 
-// Events whose `outcome`, `reason` and `detail` params are machine values.
+// Events whose `outcome`, `reason`, `detail` and `revoke_reason` params are
+// machine values.
 const AUTH_GUARD_ACTIONS = new Set<string>([
   'user.login_failed',
   'user.login_2fa_failed',
@@ -49,8 +50,8 @@ const AUTH_GUARD_ACTIONS = new Set<string>([
 ])
 
 /**
- * The reader's wording of an `outcome`, `reason` or `detail` value of a
- * sign-in or password reset event. Other params, other events and values
+ * The reader's wording of an `outcome`, `reason`, `detail` or `revoke_reason`
+ * value of a sign-in or password reset event. Other params, other events and values
  * this page does not know pass through unchanged. `lockStarted` marks the
  * wrong password that started a lock.
  */
@@ -92,6 +93,30 @@ export function authAuditValueLabel(
         return t('email matches several accounts')
       case 'lookup_error':
         return t('account lookup failed')
+      case 'store_error':
+        return t('reset link could not be saved')
+      case 'email_changed':
+        return t('account email changed')
+      case 'request_email_differs':
+        return t('email in the request differs')
+      case 'account_missing':
+        return t('account not found')
+      case 'legacy_link':
+        return t('link sent before the upgrade')
+      default:
+        return value
+    }
+  }
+  if (key === 'revoke_reason') {
+    switch (value) {
+      case 'reset_by_other_link':
+        return t('reset with another link')
+      case 'password_changed':
+        return t('password changed')
+      case 'superseded':
+        return t('replaced by newer links')
+      case 'undelivered':
+        return t('email not confirmed as sent')
       default:
         return value
     }
@@ -115,7 +140,20 @@ export function authAuditValueLabel(
     case 'twofa_locked':
       return t('two-factor authentication temporarily locked')
     case 'invalid_link':
+      // Rows written before reset links were stored in the database.
       return t('invalid or expired link')
+    case 'unknown':
+      return t('unknown link')
+    case 'malformed':
+      return t('malformed link')
+    case 'expired':
+      return t('link expired')
+    case 'used':
+      return t('link already used')
+    case 'revoked':
+      return t('link no longer works')
+    case 'mismatch':
+      return t('link does not match the account')
     case 'server_error':
       return t('server error')
     default:

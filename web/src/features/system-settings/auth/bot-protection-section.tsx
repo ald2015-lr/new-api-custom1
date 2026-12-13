@@ -75,6 +75,11 @@ const botProtectionSchema = z.object({
     100,
     'Password reset email limit must be an integer between 1 and 100 per day'
   ),
+  PasswordResetLinkValidMinutes: integerRangeSchema(
+    5,
+    120,
+    'Password reset link validity must be an integer between 5 and 120 minutes'
+  ),
   LoginCaptchaEnabled: z.boolean(),
   LoginLockoutEnabled: z.boolean(),
   LoginLockoutMaxFailures: integerRangeSchema(
@@ -117,6 +122,7 @@ type NumberName =
   | 'RegisterIPRateLimitMinutes'
   | 'PasswordResetEmailCooldownSeconds'
   | 'PasswordResetEmailDailyMax'
+  | 'PasswordResetLinkValidMinutes'
   | 'LoginLockoutMaxFailures'
   | 'LoginLockoutMinutes'
 
@@ -421,6 +427,17 @@ export function BotProtectionSection({
             description={t('Counted over a rolling 24 hours, 1 to 100')}
             min={1}
             max={100}
+          />
+
+          <ProtectionNumberInput
+            control={form.control}
+            name='PasswordResetLinkValidMinutes'
+            label={t('Reset link validity (minutes)')}
+            description={t(
+              'How long a reset link works after it is sent, 5 to 120. Each link works once; earlier links keep working until they expire, and a successful reset or a password change ends every outstanding link. Links already sent keep the validity they were sent with.'
+            )}
+            min={5}
+            max={120}
           />
 
           <ProtectionSwitch

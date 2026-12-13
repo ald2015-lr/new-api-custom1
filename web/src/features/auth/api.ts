@@ -42,6 +42,7 @@ import type {
   RegisterCaptcha,
   RegisterCaptchaParams,
   ApiResponse,
+  PasswordResetReply,
 } from './types'
 
 // ============================================================================
@@ -172,6 +173,19 @@ export async function sendPasswordResetEmail(
       captcha: captcha?.captcha,
     },
   })
+  return res.data
+}
+
+// Complete a reset with the token of the email link. The server answers a
+// link that cannot be used with success false and a code, read by the page.
+export async function resetPasswordWithLink(
+  token: string
+): Promise<PasswordResetReply> {
+  const res = await api.post(
+    '/api/user/reset',
+    { token },
+    { skipBusinessError: true }
+  )
   return res.data
 }
 

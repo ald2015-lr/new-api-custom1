@@ -59,6 +59,7 @@ const STATUS_RELATED_KEYS = new Set([
   'LoginCaptchaEnabled',
   'PasswordResetEmailLimitEnabled',
   'PasswordResetEmailCooldownSeconds',
+  'PasswordResetLinkValidMinutes',
   'EmailQQNumericOnlyEnabled',
   'fingerprint_setting.public_status_enabled',
 ])

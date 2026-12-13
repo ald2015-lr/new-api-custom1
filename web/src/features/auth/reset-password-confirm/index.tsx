@@ -17,194 +17,197 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useNavigate } from '@tanstack/react-router'
-import { CheckIcon, CopyIcon } from 'lucide-react'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
+import { CopyButton } from '@/components/copy-button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { useCountdown } from '@/hooks/use-countdown'
-import { api } from '@/lib/api'
-import { copyToClipboard } from '@/lib/copy-to-clipboard'
+import { resetPasswordWithLink } from '@/features/auth/api'
+import { serverText } from '@/features/auth/lib/auth-guard'
+import { useStatus } from '@/hooks/use-status'
+import { toIntlLocale } from '@/i18n/languages'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
 import { createServerError } from '@/lib/server-error-message'
 
 import { AuthLayout } from '../auth-layout'
+import { readResetLinkFailure, type ResetLinkFailure } from './lib/reset-link'
 
-export type ResetPasswordSearchParams = {
-  email?: string
+type ResetPasswordConfirmProps = {
+  /** Token of the email link; the link carries no address. */
   token?: string
 }
 
-type ResetPasswordConfirmProps = ResetPasswordSearchParams
-
-export function ResetPasswordConfirm({
-  email,
-  token,
-}: ResetPasswordConfirmProps) {
-  const { t } = useTranslation()
+/**
+ * The page the reset email links to. Nothing is sent until the user taps
+ * confirm, so a mail scanner that opens the link uses nothing up. The new
+ * password is shown once, selectable, with a copy button: an automatic copy
+ * after the answer fails in chat apps' in-app browsers, which allow the
+ * clipboard only during a tap.
+ */
+export function ResetPasswordConfirm(props: ResetPasswordConfirmProps) {
+  const { t, i18n } = useTranslation()
   const navigate = useNavigate()
-  const [newPassword, setNewPassword] = useState('')
+  const { status } = useStatus()
+  const [result, setResult] = useState<{ password: string; email: string }>()
+  const [failure, setFailure] = useState<ResetLinkFailure>()
   const [loading, setLoading] = useState(false)
-  const [copied, setCopied] = useState(false)
-  const {
-    secondsLeft,
-    isActive,
-    start: startCountdown,
-  } = useCountdown({ initialSeconds: 30 })
-
-  const isValidResetLink = Boolean(email && token)
+  const [copied, setCopied] = useState<boolean>()
+  // A second tap before React renders the disabled button sends nothing.
+  const inFlight = useRef(false)
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
   async function handleSubmit() {
-    if (!isValidResetLink || !email || !token) {
-      toast.error(t('Invalid reset link, please request a new password reset'))
-      return
-    }
-
-    startCountdown()
+    if (!props.token || inFlight.current) return
+    inFlight.current = true
     setLoading(true)
     try {
-      const res = await api.post('/api/user/reset', { email, token }, {
-        skipBusinessError: true,
-      } as Record<string, unknown>)
-
-      if (res?.data?.success) {
-        const password = res.data.data
-        setNewPassword(password)
-        const copySuccess = await copyToClipboard(password)
-        if (copySuccess) {
-          toast.success(
-            t('Password reset and copied to clipboard: {{password}}', {
-              password,
-            })
-          )
-        } else {
-          toast.success(t('Password reset: {{password}}', { password }))
-        }
+      const reply = await resetPasswordWithLink(props.token)
+      if (reply?.success && typeof reply.data === 'string') {
+        setResult({ password: reply.data, email: reply.email ?? '' })
+        return
+      }
+      const linkFailure = readResetLinkFailure(reply)
+      if (linkFailure) {
+        setFailure(linkFailure)
       } else {
-        handleServerError(createServerError(res.data, t('Request failed')))
+        handleServerError(createServerError(reply, t('Request failed')))
       }
     } catch (error) {
       handleServerError(AuthOperationError.from(error))
     } finally {
+      inFlight.current = false
       setLoading(false)
     }
   }
 
-  async function handleCopy() {
-    if (!newPassword) return
-
-    const copySuccess = await copyToClipboard(newPassword)
-    if (copySuccess) {
-      setCopied(true)
-      toast.success(
-        t('Password copied to clipboard: {{password}}', {
-          password: newPassword,
-        })
-      )
-      setTimeout(() => setCopied(false), 2000)
-    }
-  }
+  const backToLogin = (
+    <Button
+      variant='link'
+      className='w-full'
+      onClick={() => navigate({ to: '/sign-in', replace: true })}
+    >
+      {t('Back to login')}
+    </Button>
+  )
 
   return (
     <AuthLayout>
+      <meta name='referrer' content='no-referrer' />
       <div className='w-full space-y-8'>
         <div className='space-y-2'>
           <h2 className='text-center text-2xl font-semibold tracking-tight sm:text-left'>
             {t('Reset password')}
           </h2>
           <p className='text-muted-foreground text-left text-sm sm:text-base'>
-            {newPassword
+            {result
               ? t('auth.resetPasswordConfirm.success')
               : t('auth.resetPasswordConfirm.description')}
           </p>
         </div>
 
-        <div className='space-y-4'>
-          {!isValidResetLink && (
-            <Alert variant='destructive'>
-              <AlertDescription>
-                {t('Invalid reset link, please request a new password reset.')}
-              </AlertDescription>
-            </Alert>
-          )}
-
-          <div className='space-y-2'>
-            <Label htmlFor='email'>{t('Email')}</Label>
-            <Input
-              id='email'
-              type='email'
-              value={email || ''}
-              disabled
-              placeholder={t('Waiting for email...')}
-            />
-          </div>
-
-          {newPassword && (
+        {result && (
+          <div className='space-y-4'>
+            {/* Where the confirm button was: a tap here selects, never leaves. */}
             <div className='space-y-2'>
-              <Label htmlFor='password'>{t('New password')}</Label>
+              <Label htmlFor='new-password'>{t('New password')}</Label>
               <div className='flex gap-2'>
                 <Input
-                  id='password'
-                  value={newPassword}
-                  disabled
+                  id='new-password'
+                  value={result.password}
+                  readOnly
+                  autoComplete='off'
+                  autoCapitalize='off'
+                  spellCheck={false}
                   className='font-mono'
+                  onFocus={(event) => event.currentTarget.select()}
                 />
-                <Button
-                  type='button'
-                  size='icon'
+                <CopyButton
+                  value={result.password}
                   variant='outline'
-                  onClick={handleCopy}
-                >
-                  {copied ? (
-                    <CheckIcon className='h-4 w-4' />
-                  ) : (
-                    <CopyIcon className='h-4 w-4' />
-                  )}
-                </Button>
+                  aria-label={t('Copy password')}
+                  onCopyResult={setCopied}
+                />
               </div>
-              <p className='text-muted-foreground text-xs'>
-                {t('Password has been copied to clipboard')}
-              </p>
             </div>
-          )}
+            <div aria-live='polite' className='space-y-2 text-sm'>
+              {copied === true && (
+                <p>{t('Password has been copied to clipboard')}</p>
+              )}
+              {copied === false && (
+                <p className='text-destructive'>
+                  {t(
+                    'Copy failed. Press and hold the password to select and copy it, or write it down before leaving this page.'
+                  )}
+                </p>
+              )}
+              <p className='font-medium'>
+                {t(
+                  'Save this password now: it is shown only once, and opening the reset link again will not show it.'
+                )}
+              </p>
+              {status?.password_login_enabled && result.email && (
+                <p>
+                  {t('Sign in with {{email}} and this password.', {
+                    email: result.email,
+                  })}
+                </p>
+              )}
+            </div>
+            {backToLogin}
+          </div>
+        )}
 
-          <Button
-            className='w-full'
-            onClick={
-              newPassword
-                ? () => navigate({ to: '/sign-in', replace: true })
-                : handleSubmit
-            }
-            disabled={
-              newPassword ? false : loading || isActive || !isValidResetLink
-            }
-          >
-            {newPassword && t('auth.resetPasswordConfirm.backToLogin')}
-            {!newPassword &&
-              isActive &&
-              t('auth.resetPasswordConfirm.retry', {
-                seconds: secondsLeft,
-              })}
-            {!newPassword &&
-              !isActive &&
-              t('auth.resetPasswordConfirm.confirm')}
-          </Button>
-
-          {!newPassword && (
+        {failure && (
+          <div className='space-y-4'>
+            <Alert variant='destructive'>
+              <AlertDescription>
+                <p>{serverText(t, failure.message)}</p>
+                {failure.usedAt !== undefined && (
+                  <p>
+                    {t('Used at {{time}}', {
+                      time: new Date(failure.usedAt * 1000).toLocaleString(
+                        locale
+                      ),
+                    })}
+                  </p>
+                )}
+              </AlertDescription>
+            </Alert>
             <Button
-              variant='link'
               className='w-full'
-              onClick={() => navigate({ to: '/sign-in', replace: true })}
+              onClick={() => navigate({ to: '/forgot-password' })}
             >
-              {t('Back to login')}
+              {t('Request a new reset email')}
             </Button>
-          )}
-        </div>
+            {backToLogin}
+          </div>
+        )}
+
+        {!result && !failure && (
+          <div className='space-y-4'>
+            {!props.token && (
+              <Alert variant='destructive'>
+                <AlertDescription>
+                  {t(
+                    'Invalid reset link, please request a new password reset.'
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
+            <Button
+              className='w-full'
+              onClick={handleSubmit}
+              disabled={loading || !props.token}
+            >
+              {t('auth.resetPasswordConfirm.confirm')}
+            </Button>
+            {backToLogin}
+          </div>
+        )}
       </div>
     </AuthLayout>
   )
