@@ -1452,6 +1452,29 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 						row["deep_status"].(map[string]any)["state"]})
 				assert.NotContains(t, row, "latest_quick_check")
 
+				// A relay name added without deep comparison starts at one audit
+				// a day when deep comparison is turned on later, by the bulk
+				// action (no relay member) or the per-name switch.
+				r = bulkUpdate(`{"ids":` + ids(quickIDs[1]) + `,"deep":true}`)
+				require.True(t, r.Success, r.MessageKey)
+				relayLater, err := model.GetFpAuditTarget(quickIDs[1])
+				require.NoError(t, err)
+				assert.Equal(t, [3]any{true, true, 1}, [3]any{relayLater.Enabled, relayLater.Relay, relayLater.AuditsPerDay})
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
+					`{"names":["[Q4]`+sharedKey+`"],"audit_group":"default","relay":true}`, nil)
+				require.True(t, r.Success, r.MessageKey)
+				q4ID := int64(r.Data["created"].([]any)[0].(map[string]any)["id"].(float64))
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":true,"enable_when_ready":true}`, q4ID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{true, true, float64(1)}, [3]any{r.Data["enabled"], r.Data["relay"], r.Data["audits_per_day"]})
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":false}`, q4ID)
+				require.True(t, r.Success, r.MessageKey)
+				r = call(UpdateFingerprintAuditTarget, http.MethodPut, `{"enabled":true,"audits_per_day":0}`, q4ID)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, float64(0), r.Data["audits_per_day"], "an explicit frequency is kept")
+				require.True(t, bulkUpdate(`{"ids":`+ids(quickIDs[1], q4ID)+`,"deep":false}`).Success)
+				require.NoError(t, model.DeleteFpAuditTarget(q4ID))
+
 				// Saved before its baseline: enable_when_ready saves the target
 				// disabled and pending; enable-ready enables those whose checks
 				// pass and lists the others; an enable or an explicit disable

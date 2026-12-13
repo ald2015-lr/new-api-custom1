@@ -873,6 +873,12 @@ const (
 	bulkChunkSize = 100
 )
 
+// RelayAuditsPerDay is the audit frequency a relay name starts deep
+// comparison with (spec 9.1 item 1), whenever deep comparison is turned on
+// while its frequency follows the setting: its REJECTs queue confirm
+// audits, which are always admitted.
+const RelayAuditsPerDay = 1
+
 // Skip reasons of a bulk add.
 const (
 	BulkSkipExists      = "exists"
@@ -1019,9 +1025,7 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 		target := model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: key, Relay: req.Relay,
 			QuickCheck: req.QuickCheck, AuditGroup: group}
 		if req.Relay && req.Deep {
-			// A relay name starts at one audit a day (spec 9.1 item 1): its
-			// REJECTs queue confirm audits, which are always admitted.
-			target.AuditsPerDay = 1
+			target.AuditsPerDay = RelayAuditsPerDay
 		}
 		fresh = append(fresh, target)
 	}
@@ -1174,8 +1178,9 @@ var (
 // statement per 500 ids). deep true leaves the deep-on targets alone and
 // checks the others on one snapshot: a ready target is switched on, one
 // without an auditable baseline waits for it, any other failure is listed;
-// relay is written for the switched-on targets (one audit a day when their
-// frequency follows the setting). deep false switches deep comparison off
+// relay is written for the switched-on targets, and a relay target (sent or
+// stored) starts at RelayAuditsPerDay when its frequency follows the
+// setting. deep false switches deep comparison off
 // and appends one permanent "audits stopped" annotation per formerly
 // deep-on target whose model has a logged state. Switching checks off never
 // hides a live accusation (the user page's listing rule).
@@ -1262,11 +1267,13 @@ func BulkUpdateTargets(ctx context.Context, req BulkUpdateRequest, now int64) (B
 					continue
 				}
 				fields := map[string]any{"enabled": !waiting, "pending_enable": waiting}
+				relay := t.Relay
 				if req.Relay != nil {
-					fields["relay"] = *req.Relay
-					if *req.Relay && t.AuditsPerDay == 0 {
-						fields["audits_per_day"] = 1
-					}
+					relay = *req.Relay
+					fields["relay"] = relay
+				}
+				if relay && t.AuditsPerDay == 0 {
+					fields["audits_per_day"] = RelayAuditsPerDay
 				}
 				if err := model.UpdateFpAuditTarget(t.Id, fields); err != nil {
 					return result, err
