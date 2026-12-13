@@ -32,8 +32,17 @@ const navigate = vi.fn()
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
-  Link: (props: { to: string; children: ReactNode }) => (
-    <a href={props.to}>{props.children}</a>
+  Link: (props: {
+    to: string
+    reloadDocument?: boolean
+    children: ReactNode
+  }) => (
+    <a
+      href={props.to}
+      data-reload-document={props.reloadDocument ? 'true' : undefined}
+    >
+      {props.children}
+    </a>
   ),
   useNavigate: () => navigate,
 }))
@@ -222,7 +231,34 @@ it('when the reset succeeds, nothing at the confirm position navigates and back 
       Node.DOCUMENT_POSITION_FOLLOWING
   ).toBeTruthy()
   await user.click(back)
-  expect(navigate).toHaveBeenCalledWith({ to: '/sign-in', replace: true })
+  expect(navigate).toHaveBeenCalledWith({
+    to: '/sign-in',
+    replace: true,
+    reloadDocument: true,
+  })
+})
+
+// The reset document's no-referrer policy (response header and meta tag)
+// stays in force for every later page of a single-page navigation: payment
+// form posts would carry `Origin: null`. Leaving by a full page load keeps it
+// on the reset page.
+it('before confirming, back to login and the site link leave the reset page by a full page load', async () => {
+  const user = userEvent.setup()
+  const post = mockReset()
+  renderPage()
+
+  expect(screen.getByRole('link')).toHaveAttribute(
+    'data-reload-document',
+    'true'
+  )
+  await user.click(screen.getByRole('button', { name: 'Back to login' }))
+
+  expect(navigate).toHaveBeenCalledWith({
+    to: '/sign-in',
+    replace: true,
+    reloadDocument: true,
+  })
+  expect(post).not.toHaveBeenCalled()
 })
 
 it.each([
@@ -270,7 +306,10 @@ it.each([
     await user.click(
       screen.getByRole('button', { name: 'Request a new reset email' })
     )
-    expect(navigate).toHaveBeenCalledWith({ to: '/forgot-password' })
+    expect(navigate).toHaveBeenCalledWith({
+      to: '/forgot-password',
+      reloadDocument: true,
+    })
   }
 )
 

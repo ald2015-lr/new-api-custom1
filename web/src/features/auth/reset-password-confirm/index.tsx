@@ -47,6 +47,11 @@ type ResetPasswordConfirmProps = {
  * password is shown once, selectable, with a copy button: an automatic copy
  * after the answer fails in chat apps' in-app browsers, which allow the
  * clipboard only during a tap.
+ *
+ * The page is left by full page loads only: the no-referrer policy of this
+ * document (response header and meta tag) would otherwise stay in force for
+ * every later page of the tab, and payment form posts would carry
+ * `Origin: null`.
  */
 export function ResetPasswordConfirm(props: ResetPasswordConfirmProps) {
   const { t, i18n } = useTranslation()
@@ -88,14 +93,16 @@ export function ResetPasswordConfirm(props: ResetPasswordConfirmProps) {
     <Button
       variant='link'
       className='w-full'
-      onClick={() => navigate({ to: '/sign-in', replace: true })}
+      onClick={() =>
+        navigate({ to: '/sign-in', replace: true, reloadDocument: true })
+      }
     >
       {t('Back to login')}
     </Button>
   )
 
   return (
-    <AuthLayout>
+    <AuthLayout reloadDocument>
       <meta name='referrer' content='no-referrer' />
       <div className='w-full space-y-8'>
         <div className='space-y-2'>
@@ -179,7 +186,9 @@ export function ResetPasswordConfirm(props: ResetPasswordConfirmProps) {
             </Alert>
             <Button
               className='w-full'
-              onClick={() => navigate({ to: '/forgot-password' })}
+              onClick={() =>
+                navigate({ to: '/forgot-password', reloadDocument: true })
+              }
             >
               {t('Request a new reset email')}
             </Button>
