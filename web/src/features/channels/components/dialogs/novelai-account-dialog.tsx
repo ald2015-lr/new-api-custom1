@@ -78,6 +78,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
   const filterId = useId()
   const [attentionOnly, setAttentionOnly] = useState(false)
   const [updating, setUpdating] = useState(false)
+  const [justUpdated, setJustUpdated] = useState<number>()
   const channelId = props.channel.id
   const query = useQuery({
     queryKey: channelsQueryKeys.novelaiAccount(channelId),
@@ -102,8 +103,9 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
     ? keys.filter((key) => key.enabled && novelAINeedsAttention(key.state))
     : keys
   // The Anlas of the enabled keys as last read, which the channel's balance
-  // sums too; the row's balance until the details load.
-  const anlas = detail?.anlas ?? props.channel.balance
+  // sums too; without them, what this dialog's update returned, or else the
+  // row's balance.
+  const anlas = detail?.anlas ?? justUpdated ?? props.channel.balance
   const multiKey = props.channel.channel_info?.is_multi_key === true
   const canOperate = hasPermission(user, 'channel', 'operate')
   const canSeeBilling = hasPermission(user, 'billing', 'read')
@@ -119,6 +121,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
         handleServerError(response, t('Failed to update balance'))
         return
       }
+      setJustUpdated(response.balance)
       toast.success(
         t('Balance updated: {{balance}}', {
           balance: t('{{anlas}} Anlas', {
