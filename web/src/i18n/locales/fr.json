@@ -9534,6 +9534,7 @@
     "Last read failed on {{count}} of {{total}} keys; the details show why": "Échec de la dernière lecture pour {{count}} clé(s) sur {{total}} ; les détails indiquent pourquoi",
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Échec de lecture du compte : {{keys}} clé(s) sur {{channels}} canal(aux)",
     "Account read failed": "Échec de lecture du compte",
-    "V5 used up or low, subscription inactive, or read failed": "V5 épuisé ou faible, abonnement inactif ou échec de lecture"
+    "V5 used up or low, subscription inactive, or read failed": "V5 épuisé ou faible, abonnement inactif ou échec de lecture",
+    "V5 urgency": "Urgence V5"
   }
 }

@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { ColumnFiltersState } from '@tanstack/react-table'
+import type { ColumnFiltersState, SortingState } from '@tanstack/react-table'
 import { toast } from 'sonner'
 
 import type { StatusBadgeProps } from '@/components/status-badge'
@@ -298,6 +298,24 @@ export function toastNovelAIReadGaps(
 
 /** The channel list's filter of NovelAI channels needing attention. */
 export const NOVELAI_V5_FILTER_COLUMN = 'novelai_v5'
+
+// The urgency order of the channels the V5 filter lists, which the server
+// applies when the list names no sort_by.
+const NOVELAI_URGENCY_SORTING: SortingState = [
+  { id: NOVELAI_V5_FILTER_COLUMN, desc: true },
+]
+
+/**
+ * The order the channel list shows: by urgency while the V5 filter is on
+ * and no other sort was picked under it, else the sort picked.
+ */
+export function channelListSorting(
+  sorting: SortingState,
+  v5Filtered: boolean,
+  sortChosen: boolean
+): SortingState {
+  return v5Filtered && !sortChosen ? NOVELAI_URGENCY_SORTING : sorting
+}
 
 /**
  * The column filters with the V5 filter set to value (cleared when empty),

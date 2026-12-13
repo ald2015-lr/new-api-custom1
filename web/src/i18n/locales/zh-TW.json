@@ -9534,6 +9534,7 @@
     "Last read failed on {{count}} of {{total}} keys; the details show why": "{{total}} 個 KEY 中有 {{count}} 個上次讀取失敗，詳情裡有原因",
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} 個渠道（{{keys}} 個 KEY）帳號讀取失敗",
     "Account read failed": "帳號讀取失敗",
-    "V5 used up or low, subscription inactive, or read failed": "V5 額度用完或不足、訂閱失效、讀取失敗"
+    "V5 used up or low, subscription inactive, or read failed": "V5 額度用完或不足、訂閱失效、讀取失敗",
+    "V5 urgency": "V5 緊急程度"
   }
 }

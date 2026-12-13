@@ -9534,6 +9534,7 @@
     "Last read failed on {{count}} of {{total}} keys; the details show why": "{{total}} キー中 {{count}} キーで前回の取得に失敗。理由は詳細にあります",
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} 個のチャネル（キー {{keys}} 個）でアカウントの取得に失敗",
     "Account read failed": "アカウントの取得に失敗",
-    "V5 used up or low, subscription inactive, or read failed": "V5 枠切れ・残りわずか・サブスク無効・取得失敗"
+    "V5 used up or low, subscription inactive, or read failed": "V5 枠切れ・残りわずか・サブスク無効・取得失敗",
+    "V5 urgency": "V5 の緊急度"
   }
 }

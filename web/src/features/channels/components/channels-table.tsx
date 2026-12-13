@@ -74,6 +74,7 @@ import {
   getChannelTypeLabel,
 } from '../lib'
 import {
+  channelListSorting,
   NOVELAI_V5_FILTER_COLUMN,
   withNovelAIV5Filter,
 } from '../lib/novelai-account'
@@ -119,6 +120,8 @@ export function ChannelsTable() {
     enableTagMode,
     sorting,
     setSorting,
+    v5SortChosen,
+    setV5SortChosen,
     batchMode,
     sensitiveVisible,
     setSensitiveVisible,
@@ -186,6 +189,12 @@ export function ChannelsTable() {
             !(f.value as string[] | undefined)?.includes('disabled')
         )
       }
+      // Each new V5 filter lists in urgency order until a sort is picked.
+      const v5Of = (filters: ColumnFiltersState) =>
+        JSON.stringify(
+          filters.find((f) => f.id === NOVELAI_V5_FILTER_COLUMN)?.value ?? []
+        )
+      if (v5Of(next) !== v5Of(previous)) setV5SortChosen(false)
       const status = next.find((f) => f.id === 'status')?.value as
         | string[]
         | undefined
@@ -210,6 +219,11 @@ export function ChannelsTable() {
     (columnFilters.find((f) => f.id === NOVELAI_V5_FILTER_COLUMN)
       ?.value as string[]) || []
   const novelaiV5 = novelaiV5Filter[0]
+  const listSorting = channelListSorting(
+    sorting,
+    novelaiV5Filter.length > 0,
+    v5SortChosen
+  )
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -226,8 +240,10 @@ export function ChannelsTable() {
   // Determine whether to use search or regular list API
   const shouldSearch = Boolean(globalFilter?.trim() || modelFilter.trim())
 
+  // The urgency order is no sortable column: the list names no sort_by and
+  // the server sorts the V5 filter's channels by urgency.
   const sortParams = useMemo(() => {
-    const activeSort = sorting[0]
+    const activeSort = listSorting[0]
     if (
       !activeSort ||
       !CHANNEL_SORTABLE_COLUMNS.has(activeSort.id as ChannelSortBy)
@@ -239,10 +255,11 @@ export function ChannelsTable() {
       sort_by: activeSort.id as ChannelSortBy,
       sort_order: activeSort.desc ? 'desc' : 'asc',
     } as const
-  }, [sorting])
+  }, [listSorting])
 
   const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
-    setSorting(updater)
+    setSorting(typeof updater === 'function' ? updater(listSorting) : updater)
+    if (novelaiV5Filter.length > 0) setV5SortChosen(true)
     if (pagination.pageIndex > 0) {
       onPaginationChange({ ...pagination, pageIndex: 0 })
     }
@@ -384,9 +401,9 @@ export function ChannelsTable() {
     defaultMode: 'card',
   })
   const user = useAuthStore((state) => state.auth.user)
-  const sortField = (sorting[0]?.id ??
+  const sortField = (listSorting[0]?.id ??
     (idSort ? 'id' : 'priority')) as ChannelSortBy
-  const sortDesc = sorting[0]?.desc ?? true
+  const sortDesc = listSorting[0]?.desc ?? true
   const [reorderEnabled, setReorderEnabled] = useState(false)
   const canReorder =
     sortField === 'priority' &&
@@ -399,7 +416,7 @@ export function ChannelsTable() {
   const reorderScope = JSON.stringify([
     viewMode,
     reorderActive,
-    sorting,
+    listSorting,
     idSort,
     enableTagMode,
     columnFilters,
@@ -464,7 +481,7 @@ export function ChannelsTable() {
     data: priorityOrder.items,
     columns,
     totalCount,
-    sorting,
+    sorting: listSorting,
     initialColumnVisibility: {
       models: false,
       tag: false,

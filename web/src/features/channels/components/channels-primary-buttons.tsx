@@ -67,8 +67,14 @@ import {
   handleUpdateAllBalances,
 } from '../lib'
 import { prefetchChannelMutateDrawer } from '../lib/channel-dialog-chunks'
-import type { ChannelSortBy } from '../types'
-import { ChannelSortControl } from './channel-priority-controls'
+import {
+  channelListSorting,
+  NOVELAI_V5_FILTER_COLUMN,
+} from '../lib/novelai-account'
+import {
+  ChannelSortControl,
+  type ChannelSortField,
+} from './channel-priority-controls'
 import { useChannels } from './channels-provider'
 
 const route = getRouteApi('/_authenticated/channels/')
@@ -83,11 +89,17 @@ export function ChannelsPrimaryButtons() {
     setEnableTagMode,
     sorting,
     setSorting,
+    v5SortChosen,
+    setV5SortChosen,
     batchMode,
     setBatchMode,
     setPriorityActionContainer,
     upstream,
   } = useChannels()
+  const v5Filtered = route.useSearch({
+    select: (search) => (search.v5?.length ?? 0) > 0,
+  })
+  const listSorting = channelListSorting(sorting, v5Filtered, v5SortChosen)
   const queryClient = useQueryClient()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
@@ -149,10 +161,16 @@ export function ChannelsPrimaryButtons() {
         </div>
 
         <ChannelSortControl
-          field={(sorting[0]?.id ?? 'priority') as ChannelSortBy}
-          desc={sorting[0]?.desc ?? true}
+          field={(listSorting[0]?.id ?? 'priority') as ChannelSortField}
+          desc={listSorting[0]?.desc ?? true}
+          urgency={v5Filtered}
           onChange={(field, desc) => {
-            setSorting([{ id: field, desc }])
+            if (field === NOVELAI_V5_FILTER_COLUMN) {
+              setV5SortChosen(false)
+            } else {
+              setSorting([{ id: field, desc }])
+              if (v5Filtered) setV5SortChosen(true)
+            }
             void navigate({
               search: (previous) => ({ ...previous, page: 1 }),
               replace: true,

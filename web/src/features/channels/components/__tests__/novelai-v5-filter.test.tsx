@@ -36,6 +36,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { CHANNEL_TYPE_NOVELAI } from '../../constants'
 import { channelSchema, type Channel, type NovelAIUsage } from '../../types'
+import { ChannelsPrimaryButtons } from '../channels-primary-buttons'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
 
@@ -60,9 +61,9 @@ const usage: NovelAIUsage = {
   inactive_channels: 0,
   inactive_keys: 0,
   unknown_keys: 0,
-  unread_keys: 0,
   read_failed_channels: 0,
   read_failed_keys: 0,
+  unread_keys: 0,
   anlas_low_keys: 0,
   stale_attention_keys: 0,
   thresholds: {
@@ -98,7 +99,8 @@ type ListParams = Record<string, unknown>
 
 async function renderChannelsPage(
   initialEntry: string,
-  typeCounts: Record<string, number> = { [CHANNEL_TYPE_NOVELAI]: 1 }
+  typeCounts: Record<string, number> = { [CHANNEL_TYPE_NOVELAI]: 1 },
+  options: { header?: boolean } = {}
 ) {
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/channel/' || url === '/api/channel/search') {
@@ -130,6 +132,11 @@ async function renderChannelsPage(
     path: 'channels/',
     component: () => (
       <ChannelsProvider>
+        {options.header && (
+          <header>
+            <ChannelsPrimaryButtons />
+          </header>
+        )}
         <PriorityActions />
         <ChannelsTable />
       </ChannelsProvider>
@@ -237,10 +244,75 @@ test('the banner keeps an Enabled status filter', async () => {
   )
 })
 
-test('the V5 filter in the URL filters the list request', async () => {
+test('the V5 filter in the URL filters the list request in urgency order', async () => {
   const page = await renderChannelsPage('/channels/?v5=%5B%22used_up%22%5D')
 
   expect(page.listCalls()[0]).toMatchObject({ novelai_v5: 'used_up' })
+  expect(page.listCalls()[0].sort_by).toBeUndefined()
+})
+
+test('the channels needing attention list in urgency order until another sort is picked', async () => {
+  const user = userEvent.setup()
+  const page = await renderChannelsPage('/channels/', undefined, {
+    header: true,
+  })
+  expect(page.listCalls()[0]).toMatchObject({ sort_by: 'priority' })
+  // The sort options, once shown, gain the urgency order with the filter.
+  await user.click(screen.getByRole('combobox', { name: 'Sort channels by' }))
+  await screen.findByRole('option', { name: /^Priority$/ })
+  await user.keyboard('{Escape}')
+
+  await user.click(
+    await screen.findByRole('button', { name: 'Show these channels' })
+  )
+
+  await waitFor(() =>
+    expect(page.listCalls().at(-1)).toMatchObject({ novelai_v5: 'attention' })
+  )
+  expect(page.listCalls().at(-1)?.sort_by).toBeUndefined()
+  const sort = screen.getByRole('combobox', { name: 'Sort channels by' })
+  expect(sort).toHaveTextContent('V5 urgency')
+  expect(screen.getByRole('button', { name: 'Drag mode' })).toBeDisabled()
+
+  await user.click(sort)
+  await user.click(await screen.findByRole('option', { name: /^Name$/ }))
+  await waitFor(() =>
+    expect(page.listCalls().at(-1)).toMatchObject({
+      novelai_v5: 'attention',
+      sort_by: 'name',
+    })
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Show all channels' }))
+  await waitFor(() =>
+    expect(page.listCalls().at(-1)?.novelai_v5).toBeUndefined()
+  )
+  expect(page.listCalls().at(-1)).toMatchObject({ sort_by: 'name' })
+  expect(
+    screen.getByRole('combobox', { name: 'Sort channels by' })
+  ).toHaveTextContent('Name')
+
+  await user.click(
+    await screen.findByRole('button', { name: 'Show these channels' })
+  )
+  await waitFor(() =>
+    expect(page.listCalls().at(-1)).toMatchObject({ novelai_v5: 'attention' })
+  )
+  expect(page.listCalls().at(-1)?.sort_by).toBeUndefined()
+})
+
+test('the urgency order is offered only while the V5 filter is on', async () => {
+  const user = userEvent.setup()
+  await renderChannelsPage('/channels/', undefined, { header: true })
+
+  await user.click(screen.getByRole('combobox', { name: 'Sort channels by' }))
+
+  expect(
+    await screen.findByRole('option', { name: /^Priority$/ })
+  ).toBeInTheDocument()
+  expect(
+    screen.queryByRole('option', { name: 'V5 urgency' })
+  ).not.toBeInTheDocument()
 })
 
 test('the toolbar offers the V5 filter only with NovelAI channels listed or the filter on', async () => {

@@ -9534,6 +9534,7 @@
     "Last read failed on {{count}} of {{total}} keys; the details show why": "Lần đọc cuối thất bại ở {{count}}/{{total}} khóa; xem lý do trong chi tiết",
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} kênh ({{keys}} khóa) đọc tài khoản thất bại",
     "Account read failed": "Đọc tài khoản thất bại",
-    "V5 used up or low, subscription inactive, or read failed": "V5 hết hoặc sắp hết, gói không hoạt động hoặc đọc thất bại"
+    "V5 used up or low, subscription inactive, or read failed": "V5 hết hoặc sắp hết, gói không hoạt động hoặc đọc thất bại",
+    "V5 urgency": "Mức khẩn cấp V5"
   }
 }
