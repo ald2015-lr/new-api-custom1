@@ -656,6 +656,72 @@ describe('filters', () => {
     expect(screen.getAllByRole('article')).toHaveLength(8)
   })
 
+  it('Clear filters in the bar hands the focus to the search box instead of the page', async () => {
+    serve([modelStatus([...MIXED, ...manySummaries(22)])])
+    renderPage({ search: { status: 'inconsistent' } })
+    await screen.findByRole('article', { name: 'gemini-3.1-pro-preview' })
+    const clear = screen.getByRole('button', { name: 'Clear filters' })
+    clear.focus()
+
+    await userEvent.keyboard('{Enter}')
+
+    await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(30))
+    expect(screen.getByRole('textbox', { name: 'Search models' })).toHaveFocus()
+  })
+
+  it('Clear filters without a search box hands the focus to the first card', async () => {
+    serve([modelStatus([...MIXED, ...manySummaries(2)])])
+    renderPage({ search: { status: 'inconsistent' } })
+    await screen.findByRole('article', { name: 'gemini-3.1-pro-preview' })
+    screen.getByRole('button', { name: 'Clear filters' }).focus()
+
+    await userEvent.keyboard('{Enter}')
+
+    await waitFor(() => expect(screen.getAllByRole('article')).toHaveLength(10))
+    expect(screen.getAllByRole('article')[0]).toHaveFocus()
+  })
+
+  it('the status select in the bar keeps the focus when the counters scroll back into view', async () => {
+    const observers: IntersectionObserverCallback[] = []
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          observers.push(callback)
+        }
+        observe() {}
+        disconnect() {}
+      }
+    )
+    const countersInView = (inView: boolean) =>
+      act(() =>
+        observers.at(-1)?.(
+          [{ isIntersecting: inView } as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        )
+      )
+    try {
+      serve([modelStatus(MIXED)])
+      const { onWrite } = renderPage()
+      await screen.findByRole('group', { name: 'Filter by status' })
+      countersInView(false)
+      const select = await screen.findByRole('combobox', {
+        name: 'Filter by status',
+      })
+      select.focus()
+      await userEvent.selectOptions(select, 'inconsistent')
+      expect(onWrite).toHaveBeenLastCalledWith({ status: 'inconsistent' })
+
+      countersInView(true)
+
+      expect(
+        screen.getByRole('combobox', { name: 'Filter by status' })
+      ).toHaveFocus()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('filters survive a refresh', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     const requests = serve([modelStatus(MIXED)])

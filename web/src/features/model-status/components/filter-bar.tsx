@@ -74,6 +74,9 @@ export function FilterBar(props: FilterBarProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [bar, setBar] = useState<HTMLDivElement | null>(null)
+  // The status select stays while it has the focus: picking a status can
+  // shorten the page and scroll the counters back into view.
+  const [statusFocused, setStatusFocused] = useState(false)
   const onHeightChange = props.onHeightChange
   useLayoutEffect(() => {
     if (!bar) return
@@ -142,9 +145,11 @@ export function FilterBar(props: FilterBarProps) {
             )}
           </InputGroup>
         )}
-        {props.showStatusSelect && (
+        {(props.showStatusSelect || statusFocused) && (
           <NativeSelect
             aria-label={t('Filter by status')}
+            onFocus={() => setStatusFocused(true)}
+            onBlur={() => setStatusFocused(false)}
             value={props.status ?? ''}
             onChange={(event) =>
               props.onStatusChange(

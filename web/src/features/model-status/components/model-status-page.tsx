@@ -240,6 +240,20 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
     if (scroller.scrollTop > top) scroller.scrollTop = Math.max(0, top)
   }, [filterKey, scroller, barHeight])
 
+  // "Clear filters" disappears once it has worked: the focus goes to the
+  // search box, or without one to the first card, instead of the page.
+  const refocusAfterClear = useRef(false)
+  useEffect(() => {
+    if (!refocusAfterClear.current) return
+    refocusAfterClear.current = false
+    const target =
+      searchInput ??
+      feedTopRef.current?.querySelector<HTMLElement>(
+        'article[aria-posinset="1"]'
+      )
+    target?.focus({ preventScroll: true })
+  }, [filterKey, searchInput])
+
   const [recordItem, setRecordItem] = useState<PublicModelSummary | null>(null)
   const [recordOpen, setRecordOpen] = useState(false)
   const [detailsItem, setDetailsItem] = useState<PublicModelSummary | null>(
@@ -298,6 +312,7 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
     const filtersActive =
       urlQuery !== '' || applied !== '' || !!status || !!vendor
     const clearFilters = () => {
+      refocusAfterClear.current = true
       setDraft('')
       setApplied('')
       onSearchChange({})
