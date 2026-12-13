@@ -33,11 +33,12 @@ import type {
   BudgetResponse,
   BulkTargetsRequest,
   BulkTargetsResult,
+  BulkUpdateRequest,
+  BulkUpdateResult,
   CatalogSearch,
   ChannelDiagnosis,
   EnableReadyResult,
   Incident,
-  ModelStatusRow,
   PageData,
   PassiveAlarm,
   ProbeBatch,
@@ -74,6 +75,9 @@ export const ESTIMATE_MAX_NAMES = 500
 export const PROPOSE_MAX_NAMES = 50
 export const REGISTER_MAX_ITEMS = 20
 export const QUICK_CHECK_START_MAX = 50
+/** Ids per bulk-update request; requests that change deep take fewer. */
+export const BULK_UPDATE_MAX_IDS = 1000
+export const BULK_UPDATE_DEEP_MAX_IDS = 200
 
 /** items in consecutive slices of at most size, in order. */
 export function inChunks<T>(items: readonly T[], size: number): T[][] {
@@ -127,13 +131,6 @@ export function getBudget(days: number, options?: ReadOptions) {
   return readData<BudgetResponse>(
     `${BASE}/budget`,
     freshParams(options, { days })
-  )
-}
-
-export function getModelStatuses(options?: ReadOptions) {
-  return readData<ModelStatusRow[]>(
-    `${BASE}/model-status`,
-    freshParams(options)
   )
 }
 
@@ -392,6 +389,7 @@ export async function bulkAddTargets(
     enabled_count: 0,
     pending_count: 0,
     audits_start: 0,
+    quick_count: 0,
   }
   for (const names of chunks) {
     const res = await write<BulkTargetsResult>(
@@ -405,16 +403,75 @@ export async function bulkAddTargets(
     merged.enabled_count += part?.enabled_count ?? 0
     merged.pending_count += part?.pending_count ?? 0
     merged.audits_start = (merged.audits_start ?? 0) + (part?.audits_start ?? 0)
+    merged.quick_count = (merged.quick_count ?? 0) + (part?.quick_count ?? 0)
   }
   return {
     success: true,
     message: '',
-    message_key:
-      'Added {{created}} site names, {{pending}} wait for their baseline',
-    message_params: {
-      created: merged.created.length,
-      pending: merged.pending_count,
-    },
+    ...(merged.pending_count > 0
+      ? {
+          message_key:
+            'Added {{created}} site names, {{pending}} wait for their baseline',
+          message_params: {
+            created: merged.created.length,
+            pending: merged.pending_count,
+          },
+        }
+      : {
+          message_key: 'Added {{created}} site names',
+          message_params: { created: merged.created.length },
+        }),
+    data: merged,
+  }
+}
+
+/**
+ * Changes quick checks and/or deep comparison of many names. Long lists go
+ * in consecutive requests (1000 ids, 200 when deep changes) and are
+ * answered as one result.
+ */
+export async function bulkUpdateTargets(
+  body: BulkUpdateRequest
+): Promise<ApiEnvelope<BulkUpdateResult>> {
+  const size =
+    body.deep === undefined ? BULK_UPDATE_MAX_IDS : BULK_UPDATE_DEEP_MAX_IDS
+  const chunks = inChunks(body.ids, size)
+  if (chunks.length <= 1) {
+    return write<BulkUpdateResult>(
+      'post',
+      `${BASE}/audit-targets/bulk-update`,
+      body
+    )
+  }
+  const merged: BulkUpdateResult = {
+    updated: 0,
+    deep_enabled: [],
+    deep_waiting: [],
+    deep_stopped: [],
+    annotated: 0,
+    annotation_failed: [],
+    failed: [],
+  }
+  for (const ids of chunks) {
+    const res = await write<BulkUpdateResult>(
+      'post',
+      `${BASE}/audit-targets/bulk-update`,
+      { ...body, ids }
+    )
+    const part = res.data
+    merged.updated += part?.updated ?? 0
+    merged.deep_enabled.push(...(part?.deep_enabled ?? []))
+    merged.deep_waiting.push(...(part?.deep_waiting ?? []))
+    merged.deep_stopped.push(...(part?.deep_stopped ?? []))
+    merged.annotated += part?.annotated ?? 0
+    merged.annotation_failed.push(...(part?.annotation_failed ?? []))
+    merged.failed.push(...(part?.failed ?? []))
+  }
+  return {
+    success: true,
+    message: '',
+    message_key: 'Updated {{n}} site names',
+    message_params: { n: merged.updated },
     data: merged,
   }
 }

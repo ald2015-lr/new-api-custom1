@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
 import { ChevronDown } from 'lucide-react'
 import { useCallback, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -49,7 +50,12 @@ import { formatUsd } from '../lib/format'
 import type { SetupRequest } from '../lib/registration'
 import { messageText } from '../lib/server-refusal'
 import { parsePastedNames, selectableName } from '../lib/site-name-picker'
-import type { BulkTargetsResult, QuickCheckSet, SiteModelName } from '../types'
+import type {
+  BulkCreatedTarget,
+  BulkTargetsResult,
+  QuickCheckSet,
+  SiteModelName,
+} from '../types'
 import { SiteNamePicker } from './site-name-picker'
 
 type AddSiteNamesDialogProps = {
@@ -130,6 +136,13 @@ function DailyCostLine(props: {
   )
 }
 
+/** What an added name does now: quick checks, deep comparison, or waiting. */
+function addedStateLabel(t: TFunction, item: BulkCreatedTarget): string {
+  if (item.enabled) return t('Deep comparison')
+  if (item.pending_enable) return t('Waiting for baseline')
+  return t('Quick check')
+}
+
 /** The outcome of a bulk add and the next steps it offers. */
 function BulkResultView(props: {
   result: BulkTargetsResult
@@ -150,7 +163,7 @@ function BulkResultView(props: {
             <li key={item.id} className='flex flex-wrap items-center gap-2'>
               <span className='font-mono'>{item.public_name}</span>
               <span className='text-muted-foreground'>
-                {item.pending_enable ? t('Waiting for baseline') : t('Enabled')}
+                {addedStateLabel(t, item)}
               </span>
               {item.not_ready && (
                 <span className='text-muted-foreground text-xs'>
@@ -196,23 +209,23 @@ function BulkResultView(props: {
         </p>
       )}
       <div className='flex flex-wrap gap-2'>
+        {created.length > 0 && (
+          <Button
+            type='button'
+            onClick={() => props.onQuickCheck(created.map((item) => item.id))}
+          >
+            {t('Quick check now (no official key needed)')}
+          </Button>
+        )}
         {pending.length > 0 && (
           <Button
             type='button'
+            variant='outline'
             onClick={() =>
               props.onPrepare(pending.map((item) => item.public_name))
             }
           >
             {t('Prepare baselines in one click')}
-          </Button>
-        )}
-        {created.length > 0 && (
-          <Button
-            type='button'
-            variant='outline'
-            onClick={() => props.onQuickCheck(created.map((item) => item.id))}
-          >
-            {t('Quick check now (no official key needed)')}
           </Button>
         )}
       </div>
@@ -222,9 +235,10 @@ function BulkResultView(props: {
 
 /**
  * Adds several site names at once (spec 8.4): picked from the site's own
- * names or pasted, each saved off until its baseline is ready. The daily
- * quick-check cost and the public-log permanence are stated before the
- * click.
+ * names or pasted. Names get quick checks by default; deep comparison is an
+ * option under Advanced (each such name waits until its baseline is ready).
+ * The daily quick-check cost and the public-log permanence are stated
+ * before the click.
  */
 export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
   const { t, i18n } = useTranslation()
@@ -235,8 +249,10 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
   // Pasted names left out because they are added already or cannot be
   // audited: said, never dropped silently.
   const [pasteLeftOut, setPasteLeftOut] = useState(0)
-  const [relay, setRelay] = useState(true)
   const [quickCheck, setQuickCheck] = useState(true)
+  // Deep comparison is optional and off by default; relay applies only to it.
+  const [deep, setDeep] = useState(false)
+  const [relay, setRelay] = useState(false)
   const [result, setResult] = useState<BulkTargetsResult | null>(null)
   const debouncedGroup = useDebounce(group.trim(), 400)
   const listQuery = useSiteModels(debouncedGroup, '')
@@ -270,8 +286,9 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
       bulkAddTargets({
         names: selected,
         audit_group: debouncedGroup,
-        relay,
+        relay: deep && relay,
         quick_check: quickCheck,
+        deep,
       }),
     invalidates: TARGET_CHANGE_KEYS,
     successMessage: 'Saved successfully',
@@ -288,9 +305,11 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
     return byName
   }, [listQuery.data, found, debouncedGroup])
   const notServed = selected.filter((name) => !served.has(name))
-  const restricted = listQuery.data?.public_log_enabled
-    ? selected.filter((name) => served.get(name)?.restricted)
-    : []
+  // Only deep comparison writes to the public log.
+  const restricted =
+    deep && listQuery.data?.public_log_enabled
+      ? selected.filter((name) => served.get(name)?.restricted)
+      : []
 
   const addPasted = () => {
     const current = new Set(selected)
@@ -367,6 +386,7 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
             selected={selected}
             onChange={setSelected}
             onSearchFound={rememberFound}
+            showBaseline={deep}
           />
           <div className='space-y-2'>
             <Label htmlFor='fp-paste-names'>
@@ -418,21 +438,9 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
           )}
           <div className='space-y-2'>
             <OptionCheckbox
-              checked={relay}
-              onChange={setRelay}
-              label={t('These names go through relays that add hidden prompts')}
-            />
-            {relay && (
-              <p className='text-muted-foreground ps-6 text-sm'>
-                {t(
-                  'Relay names start at one audit a day (each failed audit adds confirm audits); you can change it per name later.'
-                )}
-              </p>
-            )}
-            <OptionCheckbox
               checked={quickCheck}
               onChange={setQuickCheck}
-              label={t('Check these names every day (quick check)')}
+              label={t('Include in regular quick checks')}
             />
             {quickCheck && (
               <DailyCostLine
@@ -469,6 +477,34 @@ export function AddSiteNamesDialog(props: AddSiteNamesDialogProps) {
               <ChevronDown className='size-4' aria-hidden='true' />
             </CollapsibleTrigger>
             <CollapsibleContent className='space-y-2 pt-2'>
+              <OptionCheckbox
+                checked={deep}
+                onChange={setDeep}
+                label={t('Also turn on deep comparison')}
+              />
+              <p className='text-muted-foreground ps-6 text-sm'>
+                {t(
+                  'Needs an official reference first (an official key or OpenRouter) and costs more than quick checks; you can turn it on only for important models.'
+                )}
+              </p>
+              {deep && (
+                <>
+                  <OptionCheckbox
+                    checked={relay}
+                    onChange={setRelay}
+                    label={t(
+                      'These names go through relays that add hidden prompts'
+                    )}
+                  />
+                  {relay && (
+                    <p className='text-muted-foreground ps-6 text-sm'>
+                      {t(
+                        'Relay names start at one audit a day (each failed audit adds confirm audits); you can change it per name later.'
+                      )}
+                    </p>
+                  )}
+                </>
+              )}
               <Label htmlFor='fp-add-group'>{t('Audit group')}</Label>
               <Input
                 id='fp-add-group'

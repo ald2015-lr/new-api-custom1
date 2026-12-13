@@ -64,6 +64,8 @@ type SiteNamePickerProps = {
    * caller knows them (served, restricted) like the listed ones.
    */
   onSearchFound?: (names: SiteModelName[]) => void
+  /** Show baseline readiness (only deep comparison needs a baseline). */
+  showBaseline?: boolean
 }
 
 /** Whether a row takes keyboard focus: a box that can be ticked. */
@@ -184,6 +186,41 @@ function BaselineChip(props: { group: SiteModelGroup }) {
       copyable={false}
     />
   )
+}
+
+/** Whether quick checks can judge the names of a group, when all agree. */
+function QuickSupportChip(props: { names: SiteModelName[] }) {
+  const { t } = useTranslation()
+  const names = props.names
+  if (names.length === 0) return null
+  if (names.every((name) => name.quick_alias === true)) {
+    return (
+      <StatusBadge
+        label={t('Name does not say which model')}
+        variant='neutral'
+        copyable={false}
+      />
+    )
+  }
+  if (names.every((name) => name.quick_supported === true)) {
+    return (
+      <StatusBadge
+        label={t('Quick check supported')}
+        variant='success'
+        copyable={false}
+      />
+    )
+  }
+  if (names.every((name) => name.quick_supported === false)) {
+    return (
+      <StatusBadge
+        label={t('Quick check not supported')}
+        variant='neutral'
+        copyable={false}
+      />
+    )
+  }
+  return null
 }
 
 /** A name's state when it cannot be picked: added, waiting, or invalid. */
@@ -379,7 +416,8 @@ export function SiteNamePicker(props: SiteNamePickerProps) {
               {VENDOR_NAMES[row.group.vendor] ?? row.group.vendor}
             </span>
           )}
-          <BaselineChip group={row.group} />
+          <QuickSupportChip names={row.group.names} />
+          {props.showBaseline && <BaselineChip group={row.group} />}
           <span className='text-muted-foreground ms-auto text-xs'>
             {formatNumber(row.group.names.length, locale)}
           </span>

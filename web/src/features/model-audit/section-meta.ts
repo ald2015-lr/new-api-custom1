@@ -23,13 +23,14 @@ import { createSectionMeta } from '@/features/system-settings/utils/section-meta
  * the route guards and the sidebar do not pull the page into their chunks.
  */
 const MODEL_AUDIT_SECTIONS = [
-  { id: 'status', titleKey: 'Overview' },
-  { id: 'quick-checks', titleKey: 'Quick checks' },
-  { id: 'runs', titleKey: 'Runs' },
-  { id: 'references', titleKey: 'References' },
-  { id: 'keys', titleKey: 'Vendor keys' },
-  { id: 'setup', titleKey: 'Setup' },
-  { id: 'alarms', titleKey: 'Alarms and incidents' },
+  { id: 'status', titleKey: 'Overview', deep: false },
+  { id: 'quick-checks', titleKey: 'Quick checks', deep: false },
+  { id: 'setup', titleKey: 'Setup', deep: false },
+  // Only names with deep comparison (optional) need these.
+  { id: 'runs', titleKey: 'Runs', deep: true },
+  { id: 'references', titleKey: 'References', deep: true },
+  { id: 'keys', titleKey: 'Vendor keys', deep: true },
+  { id: 'alarms', titleKey: 'Alarms and incidents', deep: true },
 ] as const
 
 export type ModelAuditSectionId = (typeof MODEL_AUDIT_SECTIONS)[number]['id']

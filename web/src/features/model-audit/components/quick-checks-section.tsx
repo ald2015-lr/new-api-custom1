@@ -21,7 +21,6 @@ import { getRouteApi } from '@tanstack/react-router'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   DataTableRowActionMenu,
   type StaticDataTableColumn,
@@ -54,11 +53,10 @@ import {
   markAuditWrite,
   modelAuditKeys,
   useAuditMutation,
-  useQuickCheckEstimate,
+  useCachedOverview,
   useQuickChecksLatest,
   useTargets,
 } from '../hooks/use-model-audit'
-import { formatUsd } from '../lib/format'
 import {
   channelSummary,
   detectedText,
@@ -79,7 +77,6 @@ import { QuickCheckHistory } from './quick-check-history'
 const route = getRouteApi('/_authenticated/model-audit/$section')
 
 const DAILY_SWITCH_ID = 'fp-quick-daily-switch'
-const PUBLIC_SWITCH_ID = 'fp-quick-public-switch'
 
 type QuickCheckRow = { target: AuditTarget; latest: QuickCheckLatest | null }
 
@@ -163,24 +160,29 @@ function lastFinished(latest: QuickCheckLatest | null) {
   return Math.max(0, ...times)
 }
 
-/** Daily switch, set, budget and the user-page switch of quick checks. */
-function QuickCheckSettings(props: { anyDaily: boolean }) {
+/** The configured check set (fingerprint_setting.quick_check_set). */
+function useQuickCheckSet(): QuickCheckSet {
+  const optionsQuery = useSystemOptions()
+  const value = (optionsQuery.data?.data ?? []).find(
+    (o) => o.key === OPTION_KEYS.quickSet
+  )?.value
+  return value === 'standard' ? 'standard' : 'lite'
+}
+
+/** Daily switch, check set and budget of quick checks. */
+function QuickCheckSettings() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const optionsQuery = useSystemOptions()
+  const overview = useCachedOverview().data
   const updateOption = useUpdateOption()
   const [dailyOpen, setDailyOpen] = useState(false)
-  const [publicOpen, setPublicOpen] = useState(false)
   const options = optionsQuery.data?.data ?? []
   const option = (key: string) => options.find((o) => o.key === key)?.value
   const dailyOn = option(OPTION_KEYS.quickEnabled) === 'true'
-  const publicOn = option(OPTION_KEYS.quickPublic) === 'true'
-  const checkSet: QuickCheckSet =
-    option(OPTION_KEYS.quickSet) === 'standard' ? 'standard' : 'lite'
-  const dailyEstimate = useQuickCheckEstimate(
-    props.anyDaily ? { path: 'site', check_set: checkSet, daily: true } : null
-  )
+  const checkSet = useQuickCheckSet()
+  const cycleDays = overview?.quick_coverage?.cycle_days ?? 0
   const save = (key: string, value: string, onDone?: () => void) =>
     updateOption.mutate(
       { key, value },
@@ -197,13 +199,6 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
         onSettled: onDone,
       }
     )
-  const syncNote = t(
-    'Other servers apply this at their next sync (within a minute by default)'
-  )
-  // Names without a price never run unattended: say so next to the cost.
-  const unpricedDaily = (dailyEstimate.data?.items ?? []).filter(
-    (item) => item.skip === 'price_unknown'
-  ).length
 
   return (
     <section className='bg-card space-y-3 rounded-lg border p-4'>
@@ -215,31 +210,16 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
           if (checked) setDailyOpen(true)
           else save(OPTION_KEYS.quickEnabled, 'false')
         }}
-        label={t('Check every day')}
-        description={syncNote}
+        label={t('Schedule daily quick checks automatically')}
+        description={t(
+          'Other servers apply this at their next sync (within a minute by default)'
+        )}
       />
-      {dailyEstimate.data && (
+      {dailyOn && cycleDays > 0 && (
         <p className='text-muted-foreground text-sm'>
-          {t('About {{amount}} a day, cap {{cap}}', {
-            amount: formatUsd(dailyEstimate.data.total_usd, locale),
-            cap: formatUsd(dailyEstimate.data.budget.cap_usd, locale),
-          })}
-          {(dailyEstimate.data.over_cap_names ?? 0) > 0 && (
-            <>
-              {' '}
-              {t('{{count}} names would not be checked that day', {
-                count: formatNumber(dailyEstimate.data.over_cap_names, locale),
-              })}
-            </>
-          )}
-          {unpricedDaily > 0 && (
-            <>
-              {' '}
-              {t(
-                '{{count}} names have no price estimate, so they are not checked automatically',
-                { count: formatNumber(unpricedDaily, locale) }
-              )}
-            </>
+          {t(
+            "With today's budget each name is checked about every {{days}} days.",
+            { days: formatNumber(cycleDays, locale) }
           )}
         </p>
       )}
@@ -259,19 +239,6 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
         </NativeSelect>
       </div>
       <BudgetCaps />
-      <SettingsSwitchField
-        controlId={PUBLIC_SWITCH_ID}
-        checked={publicOn}
-        disabled={updateOption.isPending || !optionsQuery.data}
-        onCheckedChange={(checked) => {
-          if (checked) setPublicOpen(true)
-          else save(OPTION_KEYS.quickPublic, 'false')
-        }}
-        label={t('Show strong findings on the user page')}
-        description={t(
-          'Users then see one line such as "answers looked like another vendor\'s model (for reference only)" on names with a strong finding.'
-        )}
-      />
       {dailyOpen && (
         <QuickCheckCostDialog
           request={{ path: 'site', check_set: checkSet, daily: true }}
@@ -282,21 +249,6 @@ function QuickCheckSettings(props: { anyDaily: boolean }) {
           }
         />
       )}
-      <ConfirmDialog
-        open={publicOpen}
-        onOpenChange={setPublicOpen}
-        title={t('Show strong findings on the user page')}
-        desc={t(
-          'Users then see one line such as "answers looked like another vendor\'s model (for reference only)" on names with a strong finding.'
-        )}
-        isLoading={updateOption.isPending}
-        handleConfirm={() =>
-          save(OPTION_KEYS.quickPublic, 'true', () => setPublicOpen(false))
-        }
-        finalFocus={() =>
-          document.querySelector<HTMLElement>(`#${PUBLIC_SWITCH_ID}`)
-        }
-      />
     </section>
   )
 }
@@ -313,6 +265,7 @@ export function QuickChecksSection() {
   const navigate = route.useNavigate()
   const targetsQuery = useTargets()
   const latestQuery = useQuickChecksLatest()
+  const checkSet = useQuickCheckSet()
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set())
   const [costRequest, setCostRequest] =
     useState<QuickCheckEstimateRequest | null>(null)
@@ -334,14 +287,13 @@ export function QuickChecksSection() {
       latest: byTarget.get(target.id) ?? null,
     }))
   }, [targetsQuery.data, latestQuery.data])
-  const anyDaily = rows.some((row) => row.target.quick_check)
   const historyTarget = rows.find((row) => row.target.id === search.qTarget)
 
   const check = (targetIds: number[], path: 'site' | 'channels') =>
     setCostRequest({
       target_ids: targetIds,
       path,
-      check_set: 'lite',
+      check_set: checkSet,
       daily: false,
     })
   const toggleSelected = (id: number) =>
@@ -398,7 +350,7 @@ export function QuickChecksSection() {
     },
     {
       id: 'daily',
-      header: t('Check every day'),
+      header: t('Include in regular quick checks'),
       cell: (row) => (
         <Checkbox
           checked={row.target.quick_check === true}
@@ -470,7 +422,7 @@ export function QuickChecksSection() {
       <section className='space-y-2 text-sm'>
         <p>
           {t(
-            'Quick checks need no official key: the audit account calls the name like a normal user and sends about a dozen short questions, then reads the token counts and error messages to tell which vendor and generation answers. It cannot tell models of one generation apart (for example 3.8 Flash and 3.5 Flash), and the results are for reference only. To confirm the exact model, use the full audit.'
+            'Quick checks need no official key, and their results count on the user page: a first finding shows as pending review, and only the same finding at least 20 hours later on another day counts as a mismatch. They tell the vendor and, for some models, the generation, but not close models of one vendor; turn on deep comparison for names that need that.'
           )}
         </p>
         <p className='text-muted-foreground'>
@@ -488,7 +440,7 @@ export function QuickChecksSection() {
           )}
         </p>
       </section>
-      <QuickCheckSettings anyDaily={anyDaily} />
+      <QuickCheckSettings />
       <section className='space-y-3'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <h2 className='text-base font-semibold'>{t('Quick checks')}</h2>

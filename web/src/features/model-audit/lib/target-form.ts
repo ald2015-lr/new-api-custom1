@@ -124,7 +124,8 @@ export function targetFormValues(target: AuditTarget): TargetFormValues {
     auditsPerDay: target.audits_per_day,
     auditIntervalDays: target.audit_interval_days,
     auditProtocol: protocol ?? '',
-    enabled: target.enabled,
+    // Deep comparison counts as on while it waits for its baseline.
+    enabled: target.enabled || target.pending_enable === true,
     quickCheck: target.quick_check === true,
   }
 }
@@ -155,13 +156,12 @@ export function changedTargetMembers(
   if (values.auditProtocol !== target.audit_protocol) {
     changes.audit_protocol = values.auditProtocol
   }
-  if (values.enabled !== target.enabled) {
+  const deepOn = target.enabled || target.pending_enable === true
+  if (values.enabled !== deepOn) {
     changes.enabled = values.enabled
-    // A name still waiting for its baseline stays saved off, instead of
-    // being refused, while the baseline is not ready (spec 4.4).
-    if (values.enabled && target.pending_enable) {
-      changes.enable_when_ready = true
-    }
+    // Deep comparison turned on waits for its baseline (saved off) instead
+    // of being refused while the baseline is not ready (spec 4.4).
+    if (values.enabled) changes.enable_when_ready = true
   }
   if (values.quickCheck !== (target.quick_check === true)) {
     changes.quick_check = values.quickCheck

@@ -16,69 +16,34 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Info } from 'lucide-react'
+import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { useStatus } from '@/hooks/use-status'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
 
-import { ModelStatusList } from './components/model-status-list'
+import { ModelStatusPage } from './components/model-status-page'
+import { parseModelStatusSearch } from './lib/search'
+import type { ModelStatusSearch } from './types'
 
-/** Tells root whether users can open the page now. */
-function RootVisibilityBanner() {
-  const { t } = useTranslation()
-  const { status } = useStatus()
-  return (
-    // Advisory, not urgent: a note is read in place instead of being
-    // announced on load as the Alert's default role='alert' would be.
-    <Alert role='note'>
-      <Info aria-hidden='true' />
-      <AlertDescription>
-        {status?.fingerprint_public_status_enabled === true
-          ? t('Users can see this page.')
-          : t('Only root can see this page now.')}
-      </AlertDescription>
-    </Alert>
-  )
-}
-
+/** The model status page; its filters live in the address. */
 export function ModelStatus() {
   const { t } = useTranslation()
-  const isRoot = useAuthStore(
-    (state) => (state.auth.user?.role ?? ROLE.GUEST) >= ROLE.SUPER_ADMIN
+  const rawSearch = useSearch({ strict: false })
+  const navigate = useNavigate()
+  const search = parseModelStatusSearch(rawSearch)
+  const onSearchChange = useCallback(
+    (next: ModelStatusSearch) => {
+      void navigate({ to: '.', search: next, replace: true })
+    },
+    [navigate]
   )
 
   return (
-    <SectionPageLayout>
+    <SectionPageLayout fixedContent>
       <SectionPageLayout.Title>{t('Model status')}</SectionPageLayout.Title>
       <SectionPageLayout.Content>
-        <div className='space-y-3'>
-          <div className='text-muted-foreground space-y-1 text-sm'>
-            <p>
-              {t('Results of our regular audits of the models on this site.')}
-            </p>
-            <p>
-              {t(
-                'Audits compare answers to test questions with those of the official model; they do not inspect every request.'
-              )}
-            </p>
-            <p>
-              {t(
-                'Each model is audited through one user group; requests through other groups may be served by other channels.'
-              )}
-            </p>
-            <p>
-              {t(
-                'This page refreshes every minute; audits run on a schedule. Dates are in UTC.'
-              )}
-            </p>
-          </div>
-          {isRoot && <RootVisibilityBanner />}
-          <ModelStatusList />
-        </div>
+        <ModelStatusPage search={search} onSearchChange={onSearchChange} />
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )

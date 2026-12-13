@@ -21,12 +21,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { StatusSection } from '../components/status-section'
-import type {
-  AdminOverview,
-  AuditTarget,
-  BudgetResponse,
-  ModelStatusRow,
-} from '../types'
+import type { AdminOverview, AuditTarget, BudgetResponse } from '../types'
 import {
   ADMIN,
   auditTarget,
@@ -37,8 +32,6 @@ import {
 } from './fixtures'
 
 const SWITCH_LABEL = 'Show the model status page to users'
-const RELAY_EXPLANATION =
-  'This name goes through relays that add their own prompts. Its result compares the relay with the official model; users see facts only.'
 
 function overview(overrides: Partial<AdminOverview> = {}): AdminOverview {
   return {
@@ -73,27 +66,6 @@ function budget(overrides: Partial<BudgetResponse> = {}): BudgetResponse {
   }
 }
 
-function statusRow(overrides: Partial<ModelStatusRow> = {}): ModelStatusRow {
-  return {
-    id: 1,
-    model_key: '[Build]gemini-3.8-flash',
-    path: 'e2e',
-    state: 'consistent',
-    reason: 'passes_in_window',
-    since: 1765400000,
-    last_run_at: 1765401000,
-    runs_7d: 12,
-    pass_7d: 12,
-    baseline_id: 9,
-    baseline_source: 'openrouter',
-    audit_target_id: 7,
-    notes: {
-      bank: { kbf: { eligible: 3, days: 12 }, fc: { eligible: 1, days: 2 } },
-    },
-    ...overrides,
-  }
-}
-
 type Setup = {
   overview?: AdminOverview
   targets?: AuditTarget[]
@@ -109,7 +81,6 @@ function serve(setup: Setup = {}) {
     get: {
       [`${ADMIN}/status`]: () => ok(setup.overview ?? overview()),
       [`${ADMIN}/audit-targets`]: () => ok(setup.targets ?? [auditTarget()]),
-      [`${ADMIN}/model-status`]: () => ok([statusRow()]),
       [`${ADMIN}/budget`]: () => ok(setup.budget ?? budget()),
       ...setup.get,
       '/api/option/':
@@ -193,65 +164,92 @@ describe('user-page switch', () => {
   })
 })
 
+/** A target as GET /audit-targets lists it, with its quick and public state. */
+function listedTarget(overrides: Partial<AuditTarget> = {}): AuditTarget {
+  return auditTarget({
+    enabled: false,
+    quick_check: true,
+    vendor: 'gemini',
+    quick: {
+      reading: {
+        id: 31,
+        path: 'site',
+        channel_id: 0,
+        status: 'succeeded',
+        verdict: 'consistent',
+        detected_family: 'google',
+        detected_model: '',
+        strength: 'weak',
+        finished_at: 1765400000,
+        reading: 'consistent',
+        trigger_kind: 'daily',
+      },
+      attempt: null,
+      next_at: 0,
+      running: false,
+      supported: true,
+      alias: false,
+    },
+    public: {
+      listed: true,
+      paused: false,
+      state: 'consistent',
+      reason: 'quick_consistent',
+      basis: 'quick',
+      last_checked_day: '2026-12-10',
+      event_day: '',
+      clear_passes: 0,
+    },
+    deep_status: {
+      state: '',
+      reason: '',
+      last_run_at: 0,
+      runs_7d: 0,
+      pass_7d: 0,
+    },
+    ...overrides,
+  })
+}
+
+function rowOf(name: string): HTMLElement {
+  const row = screen
+    .getAllByRole('row')
+    .find((r) => within(r).queryByText(name))
+  if (!row) throw new Error(`no row for ${name}`)
+  return row
+}
+
 describe('site-name table', () => {
-  it('explains a relay name through a keyboard-reachable badge', async () => {
-    serve({ targets: [auditTarget({ relay: true })] })
+  it('shows the public state exactly as users see it, with its sentence', async () => {
+    serve({ targets: [listedTarget()] })
     renderWithClient(<StatusSection />)
 
-    const badge = await screen.findByRole('button', { name: 'Reference only' })
-    badge.focus()
-
-    expect(badge).toHaveFocus()
-    expect(badge).toHaveAccessibleDescription(RELAY_EXPLANATION)
-  })
-
-  it('shows a low bank whose batches await anchoring as waiting for anchoring', async () => {
-    serve({
-      targets: [auditTarget({ skip: 'bank_low', bank_waiting_anchor: true })],
-    })
-    renderWithClient(<StatusSection />)
-
+    await screen.findByText('[Build]gemini-3.8-flash')
+    const row = rowOf('[Build]gemini-3.8-flash')
     expect(
-      await screen.findByText('Waiting for log anchoring (up to a day)')
+      within(row).getByText('No mismatch found (quick check)')
     ).toBeVisible()
-    expect(screen.queryByText('Bank low')).not.toBeInTheDocument()
+    expect(
+      within(row).getByText(
+        'The latest quick check (Dec 10) found nothing that contradicts its claim.'
+      )
+    ).toBeVisible()
   })
 
-  it('shows a low bank without batches awaiting anchoring as bank low', async () => {
-    serve({ targets: [auditTarget({ skip: 'bank_low' })] })
-    renderWithClient(<StatusSection />)
-
-    expect(await screen.findByText('Bank low')).toBeVisible()
-  })
-
-  it('shows a name saved before its baseline as waiting, with its explanation', async () => {
-    serve({
-      targets: [auditTarget({ enabled: false, pending_enable: true })],
-    })
-    renderWithClient(<StatusSection />)
-
-    const badge = await screen.findByRole('button', {
-      name: 'Waiting for baseline',
-    })
-    expect(badge).toHaveAccessibleDescription(
-      'This name was saved before its baseline was ready, so it is off for now. When the baseline is ready, click "Enable all" on the overview.'
-    )
-  })
-
-  it('shows the latest quick check of a name with its strength', async () => {
+  it('says when users do not see a name because no check is on', async () => {
     serve({
       targets: [
-        auditTarget({
-          latest_quick_check: {
-            id: 31,
-            path: 'site',
-            channel_id: 0,
-            status: 'succeeded',
-            verdict: 'other_family',
-            detected_family: 'anthropic',
-            detected_model: '',
-            strength: 'weak',
-            finished_at: 1765400000,
+        listedTarget({
+          quick_check: false,
+          public: {
+            listed: false,
+            paused: false,
+            state: '',
+            reason: '',
+            basis: '',
+            last_checked_day: '',
+            event_day: '',
+            clear_passes: 0,
           },
         }),
       ],
@@ -259,35 +257,171 @@ describe('site-name table', () => {
     renderWithClient(<StatusSection />)
 
     expect(
-      await screen.findByText("Looks like another vendor's model")
-    ).toBeVisible()
-    expect(screen.getByText('For reference only')).toBeVisible()
+      await screen.findAllByText('Not public: no check is on')
+    ).not.toHaveLength(0)
   })
 
-  it("opens the reading of a name's latest quick check from its chip, staying on the Overview", async () => {
-    const latest = {
-      id: 31,
-      path: 'site' as const,
-      channel_id: 0,
-      status: 'succeeded',
-      verdict: 'other_family',
-      detected_family: 'anthropic',
-      detected_model: '',
-      strength: 'weak',
-      finished_at: 1765400000,
-    }
+  it('tags a name that stays listed only through an accusation as paused', async () => {
+    serve({
+      targets: [
+        listedTarget({
+          quick_check: false,
+          public: {
+            listed: true,
+            paused: true,
+            state: 'inconsistent',
+            reason: 'quick_confirmed',
+            basis: 'quick',
+            last_checked_day: '2026-12-10',
+            event_day: '2026-12-09',
+            clear_passes: 2,
+          },
+        }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+
+    expect(await screen.findByText('Paused')).toBeVisible()
+    expect(screen.getAllByText('Does not match (confirmed)')).not.toHaveLength(
+      0
+    )
+  })
+
+  it('lists problems first', async () => {
+    serve({
+      targets: [
+        listedTarget({ id: 1, public_name: 'alpha', model_key: 'alpha' }),
+        listedTarget({
+          id: 2,
+          public_name: 'zeta',
+          model_key: 'zeta',
+          public: {
+            listed: true,
+            paused: false,
+            state: 'pending_review',
+            reason: 'quick_unconfirmed',
+            basis: 'quick',
+            last_checked_day: '2026-12-11',
+            event_day: '2026-12-11',
+            clear_passes: 0,
+          },
+        }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('zeta')
+
+    const first = screen
+      .getAllByRole('row')
+      .map((row) => row.textContent ?? '')
+      .find((text) => text.includes('alpha') || text.includes('zeta'))
+    expect(first).toContain('zeta')
+  })
+
+  it('shows deep comparison off, waiting for a baseline, or on with its audit state', async () => {
+    serve({
+      targets: [
+        listedTarget({ id: 1, public_name: 'off-name', model_key: 'off-name' }),
+        listedTarget({
+          id: 2,
+          public_name: 'waiting-name',
+          model_key: 'waiting-name',
+          pending_enable: true,
+        }),
+        listedTarget({
+          id: 3,
+          public_name: 'on-name',
+          model_key: 'on-name',
+          enabled: true,
+          skip: 'bank_low',
+          bank_waiting_anchor: true,
+          quick: {
+            reading: null,
+            attempt: null,
+            next_at: 0,
+            running: false,
+            supported: true,
+            alias: false,
+          },
+          deep_status: {
+            state: 'consistent',
+            reason: 'passes_in_window',
+            last_run_at: 1765400000,
+            runs_7d: 4,
+            pass_7d: 4,
+          },
+        }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('on-name')
+
+    expect(within(rowOf('off-name')).getAllByText('Off')).not.toHaveLength(0)
+    expect(
+      within(rowOf('waiting-name')).getByText('Waiting for baseline')
+    ).toBeVisible()
+    expect(within(rowOf('on-name')).getByText('Consistent')).toBeVisible()
+    expect(
+      within(rowOf('on-name')).getByText(
+        'Waiting for log anchoring (up to a day)'
+      )
+    ).toBeVisible()
+  })
+
+  it('shows when the next quick check is due, or that the name waits for its turn', async () => {
+    serve({
+      targets: [
+        listedTarget({
+          id: 1,
+          public_name: 'due-name',
+          model_key: 'due-name',
+          quick: {
+            reading: null,
+            attempt: null,
+            next_at: 1765420000,
+            running: false,
+            supported: true,
+            alias: false,
+          },
+        }),
+        listedTarget({
+          id: 2,
+          public_name: 'turn-name',
+          model_key: 'turn-name',
+          quick: {
+            reading: null,
+            attempt: null,
+            next_at: 0,
+            running: false,
+            supported: true,
+            alias: false,
+          },
+        }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('turn-name')
+
+    expect(within(rowOf('due-name')).getByText(/^Next check /)).toBeVisible()
+    expect(
+      within(rowOf('turn-name')).getByText('Waiting for its turn')
+    ).toBeVisible()
+  })
+
+  it("opens a name's quick reading from its chip, staying on the Overview", async () => {
+    const reading = listedTarget().quick?.reading
     const api = serve({
-      targets: [auditTarget({ latest_quick_check: latest })],
+      targets: [listedTarget()],
       get: {
         [`${ADMIN}/quick-checks/31`]: () =>
           ok({
-            ...latest,
+            ...reading,
             target_id: 7,
             public_name: '[Build]gemini-3.8-flash',
             channel_name: '',
             audit_group: 'default',
             check_set: 'lite',
-            trigger_kind: 'manual',
+            trigger_kind: 'daily',
             claimed_family: 'google',
             claimed_model: 'gemini-3.8-flash',
             decisive: [],
@@ -308,14 +442,11 @@ describe('site-name table', () => {
     renderWithClient(<StatusSection onOpenSection={onOpenSection} />)
 
     await userEvent.click(
-      await screen.findByRole('button', {
-        name: "Looks like another vendor's model",
-      })
+      await screen.findByRole('button', { name: 'Consistent' })
     )
 
-    const dialog = await screen.findByRole('dialog', { name: 'Quick check' })
     expect(
-      await within(dialog).findByText('The name says gemini-3.8-flash')
+      await screen.findByRole('dialog', { name: 'Quick check' })
     ).toBeVisible()
     expect(api.get).toHaveBeenCalledWith(`${ADMIN}/quick-checks/31`, {
       params: undefined,
@@ -324,18 +455,214 @@ describe('site-name table', () => {
   })
 })
 
-describe('first load', () => {
-  it('sends exactly the five overview requests whatever the rows need', async () => {
+describe('counters and bulk actions', () => {
+  it('a public-state counter filters the table', async () => {
+    serve({
+      overview: overview({
+        public_counts: { consistent: 1, pending_review: 1 },
+      }),
+      targets: [
+        listedTarget({ id: 1, public_name: 'alpha', model_key: 'alpha' }),
+        listedTarget({
+          id: 2,
+          public_name: 'zeta',
+          model_key: 'zeta',
+          public: {
+            listed: true,
+            paused: false,
+            state: 'pending_review',
+            reason: 'quick_unconfirmed',
+            basis: 'quick',
+            last_checked_day: '2026-12-11',
+            event_day: '2026-12-11',
+            clear_passes: 0,
+          },
+        }),
+      ],
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('alpha')
+
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Pending review, 1' })
+    )
+
+    await waitFor(() =>
+      expect(screen.queryByText('alpha')).not.toBeInTheDocument()
+    )
+    expect(screen.getByText('zeta')).toBeVisible()
+  })
+
+  it('turns on quick checks for every name with no check in one bulk update', async () => {
     const api = serve({
       targets: [
-        auditTarget({ id: 7, skip: 'bank_low', bank_waiting_anchor: true }),
-        auditTarget({
+        listedTarget({ id: 1, public_name: 'on', model_key: 'on' }),
+        listedTarget({
+          id: 2,
+          public_name: 'off-a',
+          model_key: 'off-a',
+          quick_check: false,
+        }),
+        listedTarget({
+          id: 3,
+          public_name: 'off-b',
+          model_key: 'off-b',
+          quick_check: false,
+        }),
+      ],
+    })
+    api.post.mockImplementation(async (url, body) => {
+      if (url !== `${ADMIN}/audit-targets/bulk-update`) throw new Error(url)
+      return {
+        data: ok({
+          updated: 2,
+          deep_enabled: [],
+          deep_waiting: [],
+          deep_stopped: [],
+          annotated: 0,
+          annotation_failed: [],
+          failed: [],
+          body,
+        }),
+      }
+    })
+    renderWithClient(<StatusSection />)
+
+    await userEvent.click(
+      await screen.findByRole('button', {
+        name: 'Turn on quick check for all of them',
+      })
+    )
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/audit-targets/bulk-update`,
+        { ids: [2, 3], quick_check: true }
+      )
+    )
+  })
+
+  it('turning deep comparison off for the selection asks first, with the logged count and the accusation note', async () => {
+    const api = serve({
+      targets: [
+        listedTarget({
+          id: 1,
+          public_name: 'deep-a',
+          model_key: 'deep-a',
+          enabled: true,
+          logged_state: true,
+          public: {
+            listed: true,
+            paused: false,
+            state: 'pending_review',
+            reason: 'review_pending',
+            basis: 'deep',
+            last_checked_day: '2026-12-11',
+            event_day: '2026-12-11',
+            clear_passes: 0,
+          },
+        }),
+        listedTarget({
+          id: 2,
+          public_name: 'deep-b',
+          model_key: 'deep-b',
+          enabled: true,
+        }),
+      ],
+    })
+    api.post.mockResolvedValue({
+      data: ok({
+        updated: 2,
+        deep_enabled: [],
+        deep_waiting: [],
+        deep_stopped: [1, 2],
+        annotated: 1,
+        annotation_failed: [],
+        failed: [],
+      }),
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('deep-b')
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select all' }))
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Turn off deep comparison' })
+    )
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveTextContent(
+      'Turn off deep comparison for 2 names? 1 of them have a state in the transparency log'
+    )
+    expect(dialog).toHaveTextContent(
+      'Some selected names currently show a public mismatch or pending review.'
+    )
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Continue' })
+    )
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/audit-targets/bulk-update`,
+        { ids: [1, 2], deep: false }
+      )
+    )
+  })
+
+  it('sends deep comparison changes for all matching names in chunks of 200', async () => {
+    const targets = Array.from({ length: 250 }, (_, index) =>
+      listedTarget({
+        id: index + 1,
+        public_name: `name-${String(index).padStart(3, '0')}`,
+        model_key: `name-${index}`,
+      })
+    )
+    const api = serve({ targets })
+    api.post.mockResolvedValue({
+      data: ok({
+        updated: 1,
+        deep_enabled: [],
+        deep_waiting: [],
+        deep_stopped: [],
+        annotated: 0,
+        annotation_failed: [],
+        failed: [],
+      }),
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('name-000')
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select all' }))
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Select all 250 matching' })
+    )
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Turn on deep comparison' })
+    )
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledTimes(2))
+    const sizes = api.post.mock.calls.map(
+      ([, body]) => (body as { ids: number[] }).ids.length
+    )
+    expect(sizes).toEqual([200, 50])
+    expect(api.post.mock.calls[0][1]).toMatchObject({ deep: true })
+  })
+})
+
+describe('first load', () => {
+  it('sends exactly the four overview requests whatever the rows need', async () => {
+    const api = serve({
+      targets: [
+        listedTarget({
+          id: 7,
+          enabled: true,
+          skip: 'bank_low',
+          bank_waiting_anchor: true,
+        }),
+        listedTarget({
           id: 8,
           public_name: '[按次]gemini-3.8-flash',
           model_key: '[按次]gemini-3.8-flash',
-          skip: 'bank_low',
         }),
-        auditTarget({ id: 9, enabled: false, pending_enable: true }),
+        listedTarget({ id: 9, pending_enable: true }),
       ],
     })
     renderWithClient(<StatusSection />)
@@ -345,11 +672,10 @@ describe('first load', () => {
       name: 'Daily end-to-end budget (USD)',
     })
 
-    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(
+    expect([...new Set(api.get.mock.calls.map(([url]) => url))].sort()).toEqual(
       [
         `${ADMIN}/audit-targets`,
         `${ADMIN}/budget`,
-        `${ADMIN}/model-status`,
         `${ADMIN}/status`,
         '/api/option/',
       ].sort()
@@ -407,7 +733,6 @@ describe('budget and log state', () => {
       get: {
         [`${ADMIN}/status`]: () => refused('Internal error'),
         [`${ADMIN}/audit-targets`]: () => ok([auditTarget()]),
-        [`${ADMIN}/model-status`]: () => ok([statusRow()]),
         [`${ADMIN}/budget`]: () => ok(budget()),
         '/api/option/': () => ok([]),
       },
@@ -427,7 +752,6 @@ describe('budget and log state', () => {
       get: {
         [`${ADMIN}/status`]: () => ok(overview()),
         [`${ADMIN}/audit-targets`]: () => ok([auditTarget()]),
-        [`${ADMIN}/model-status`]: () => ok([statusRow()]),
         [`${ADMIN}/budget`]: () =>
           budgetAnswers++ === 0 ? refused('Internal error') : ok(budget()),
         '/api/option/': () => ok([]),

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import type { TFunction } from 'i18next'
-import { CheckCircle2, Circle, CircleSlash } from 'lucide-react'
+import { CheckCircle2, ChevronDown, Circle, CircleSlash } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -28,6 +28,11 @@ import { LoadingState } from '@/components/loading-state'
 import { RiskAcknowledgementDialog } from '@/components/risk-acknowledgement-dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { useUpdateOption } from '@/features/system-settings/hooks/use-update-option'
@@ -56,7 +61,8 @@ import {
   DATA_KEY_COMMANDS,
   LOG_KEY_ENV_LINES,
   LOG_KEYS_FIX,
-  SETUP_TAB_STEPS,
+  DEEP_TAB_STEPS,
+  QUICK_TAB_STEPS,
   type SetupTabStep,
   type StepState,
   dataKeyFix,
@@ -394,7 +400,11 @@ function MasterSwitchStep(props: { status: SetupStatus }) {
       }
     )
   const caps = budgetQuery.data?.caps
-  const desc =
+  const quickDesc = t(
+    'Scheduled checks start: quick checks spend at most {{quick}} USD a day.',
+    { quick: formatNumber(status.budgets.quick_usd, locale) }
+  )
+  const deepDesc =
     status.budgets.unit === 'tokens'
       ? t(
           'After turning this on, audits run every day and use at most {{e2e}} tokens (audits) + {{ref}} tokens (references) a day.',
@@ -404,12 +414,13 @@ function MasterSwitchStep(props: { status: SetupStatus }) {
           }
         )
       : t(
-          'After turning this on, audits run every day and spend at most {{e2e}} USD (audits) + {{ref}} USD (references) a day.',
+          'Deep comparison spends at most {{e2e}} USD (audits) + {{ref}} USD (references) a day.',
           {
             e2e: formatNumber(status.budgets.e2e_usd, locale),
             ref: formatNumber(status.budgets.reference_usd, locale),
           }
         )
+  const desc = status.deep_needed ? `${quickDesc} ${deepDesc}` : quickDesc
   return (
     <>
       <SettingsSwitchField
@@ -500,6 +511,25 @@ function SetupSteps(props: {
     log_keys: <LogKeysStep status={status} host={host} />,
     log_init: <LogInitStep status={status} origin={origin} />,
     enable: <MasterSwitchStep status={status} />,
+    quick_daily: (
+      <div className='flex flex-wrap items-center gap-2'>
+        <span>
+          {status.quick_check_enabled
+            ? t('On')
+            : t('Schedule daily quick checks automatically')}
+        </span>
+        {!status.quick_check_enabled && props.onOpenSection && (
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={() => props.onOpenSection?.('quick-checks')}
+          >
+            {t('Quick checks')}
+          </Button>
+        )}
+      </div>
+    ),
   }
   const titles: Record<SetupTabStep, string> = {
     data_key: t('Data key'),
@@ -512,10 +542,11 @@ function SetupSteps(props: {
     log_keys: t('Log key files'),
     log_init: t('Initialize the transparency log'),
     enable: t('Master switch'),
+    quick_daily: t('Turn on daily quick checks'),
   }
-  return (
+  const renderSteps = (steps: readonly SetupTabStep[]) => (
     <ol className='space-y-2'>
-      {SETUP_TAB_STEPS.map((step) => (
+      {steps.map((step) => (
         <SetupStepItem
           key={step}
           status={status}
@@ -526,6 +557,33 @@ function SetupSteps(props: {
         </SetupStepItem>
       ))}
     </ol>
+  )
+  return (
+    <div className='space-y-4'>
+      <section className='space-y-2'>
+        <h3 className='text-sm font-semibold'>{t('Quick check (default)')}</h3>
+        {renderSteps(QUICK_TAB_STEPS)}
+      </section>
+      <Collapsible defaultOpen={status.deep_needed === true}>
+        <section className='space-y-2'>
+          <h3 className='text-sm font-semibold'>
+            <CollapsibleTrigger className='group flex items-center gap-1'>
+              {t('Deep comparison (optional)')}
+              <ChevronDown
+                aria-hidden='true'
+                className='size-4 transition-transform group-data-[panel-open]:rotate-180'
+              />
+            </CollapsibleTrigger>
+          </h3>
+          <p className='text-muted-foreground text-sm'>
+            {t(
+              'These steps are needed only for names with deep comparison on.'
+            )}
+          </p>
+          <CollapsibleContent>{renderSteps(DEEP_TAB_STEPS)}</CollapsibleContent>
+        </section>
+      </Collapsible>
+    </div>
   )
 }
 
@@ -549,7 +607,7 @@ export function SetupSection(props: ModelAuditSectionProps) {
           {t('Quick check (no official key needed): {{state}}', {
             state: trackState(
               t,
-              status.quick_ready,
+              stepsLeft(status, 'quick') === 0,
               stepsLeft(status, 'quick')
             ),
           })}
@@ -560,13 +618,13 @@ export function SetupSection(props: ModelAuditSectionProps) {
           )}
         </p>
         <p className='font-medium'>
-          {t('Full audit: {{state}}', {
-            state: trackState(
-              t,
-              status.audit_ready,
-              stepsLeft(status, 'audit')
-            ),
-          })}
+          {t('Deep comparison (optional)')}
+          {': '}
+          {trackState(
+            t,
+            stepsLeft(status, 'deep') === 0,
+            stepsLeft(status, 'deep')
+          )}
         </p>
         <p className='text-muted-foreground'>
           {t(

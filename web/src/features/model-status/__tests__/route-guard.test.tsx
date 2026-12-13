@@ -92,6 +92,41 @@ describe('model status route guard', () => {
     expect(await landingPath()).toBe('/model-status')
   })
 
+  it('does not read the status again when only the filters in the address change', async () => {
+    signInAs(ROLE.USER)
+    answerStatus({ fingerprint_public_status_enabled: true })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const root = createRootRouteWithContext<RouterContext>()()
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({
+          getParentRoute: () => root,
+          path: '/model-status',
+          validateSearch: ModelStatusRoute.options.validateSearch,
+          beforeLoad: ModelStatusRoute.options.beforeLoad as Guard,
+        }),
+        createRoute({ getParentRoute: () => root, path: '/403' }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ['/model-status'] }),
+      context: { queryClient },
+    })
+    await router.load()
+    // The status read is cached as fresh; drop it so a second guard run
+    // would have to read it again.
+    queryClient.removeQueries({ queryKey: ['status'] })
+    const reads = vi.mocked(api.get).mock.calls.length
+
+    await router.navigate({
+      to: '/model-status',
+      search: { status: 'pending_review' },
+    } as never)
+
+    expect(router.state.location.pathname).toBe('/model-status')
+    expect(vi.mocked(api.get).mock.calls.length).toBe(reads)
+  })
+
   it('lets root in while the user page is off', async () => {
     signInAs(ROLE.SUPER_ADMIN)
     answerStatus({ fingerprint_public_status_enabled: false })

@@ -102,12 +102,12 @@ describe('editing a site name', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('sends quick_check when the daily quick-check switch is turned on', async () => {
+  it('sends quick_check when the regular quick-check switch is turned on', async () => {
     const api = serve()
     renderDialog(auditTarget({ quick_check: false }))
 
     await userEvent.click(
-      screen.getByRole('switch', { name: 'Check every day (quick check)' })
+      screen.getByRole('switch', { name: 'Include in regular quick checks' })
     )
     await userEvent.click(screen.getByRole('button', { name: 'Save' }))
 
@@ -118,16 +118,27 @@ describe('editing a site name', () => {
     )
   })
 
-  it('enables a name that waits for its baseline only once the baseline is ready', async () => {
-    const api = serve()
+  it('shows deep comparison on while it waits for its baseline', () => {
+    serve()
     renderDialog(auditTarget({ enabled: false, pending_enable: true }))
 
     expect(
       screen.getByText(
-        'This name was saved before its baseline was ready, so it is off for now. When the baseline is ready, click "Enable all" on the overview.'
+        'Deep comparison of this name waits for its baseline. When the baseline is ready, start it from the overview.'
       )
     ).toBeVisible()
-    await userEvent.click(screen.getByRole('switch', { name: 'Enabled' }))
+    expect(
+      screen.getByRole('switch', { name: 'Deep comparison' })
+    ).toBeChecked()
+  })
+
+  it('turning deep comparison on waits for the baseline instead of being refused', async () => {
+    const api = serve()
+    renderDialog(auditTarget({ enabled: false, pending_enable: false }))
+
+    await userEvent.click(
+      screen.getByRole('switch', { name: 'Deep comparison' })
+    )
     await userEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
@@ -136,6 +147,34 @@ describe('editing a site name', () => {
         enable_when_ready: true,
       })
     )
+  })
+
+  it('turning deep comparison off for a waiting name sends enabled false', async () => {
+    const api = serve()
+    renderDialog(auditTarget({ enabled: false, pending_enable: true }))
+
+    await userEvent.click(
+      screen.getByRole('switch', { name: 'Deep comparison' })
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith(`${ADMIN}/audit-targets/7`, {
+        enabled: false,
+      })
+    )
+  })
+
+  it('hides the deep comparison fields while deep comparison is off', () => {
+    serve()
+    renderDialog(auditTarget({ enabled: false, pending_enable: false }))
+
+    expect(
+      screen.queryByRole('textbox', { name: 'Baseline model key' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('switch', { name: 'Include in regular quick checks' })
+    ).toBeInTheDocument()
   })
 
   it('fills the baseline key only when a suggestion button is clicked', async () => {

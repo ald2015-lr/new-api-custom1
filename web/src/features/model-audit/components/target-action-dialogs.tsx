@@ -36,6 +36,7 @@ import {
   modelAuditKeys,
   useAuditMutation,
 } from '../hooks/use-model-audit'
+import { hasPublicAccusation } from '../lib/public-state'
 import { serverRefusal } from '../lib/server-refusal'
 import type { AuditTarget } from '../types'
 
@@ -183,6 +184,15 @@ export function TargetActionDialogs(props: TargetActionDialogsProps) {
         handleConfirm={confirmDelete}
       >
         <LoggedStateWarning target={action?.target} />
+        {action && hasPublicAccusation(action.target) && (
+          <Alert>
+            <AlertDescription>
+              {t(
+                'This name currently shows a public mismatch or pending review; deleting it removes it from the user page.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
         {refusal && (
           <Alert variant='destructive'>
             <AlertDescription className='flex flex-wrap items-center gap-2'>
@@ -211,7 +221,7 @@ export function TargetActionDialogs(props: TargetActionDialogsProps) {
       <ConfirmDialog
         open={action?.kind === 'disable'}
         onOpenChange={onOpenChange}
-        title={t('Disable site name')}
+        title={t('Turn off deep comparison')}
         desc={t('Stop auditing this site name?')}
         destructive
         confirmText={t('Disable')}
