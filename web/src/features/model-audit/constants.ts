@@ -638,6 +638,10 @@ export const SKIP_REASONS: CodeTable = {
   },
   not_supported: { labelKey: 'Quick checks do not support this model yet' },
   alias_name: { labelKey: 'The name does not say which model it is' },
+  over_daily_cap: {
+    labelKey:
+      'Costs more than the daily cap in the worst case, so it is not checked automatically',
+  },
 }
 
 export const PROPOSAL_BLOCKERS: CodeTable = {

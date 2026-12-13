@@ -848,6 +848,36 @@ describe('quick-check tab actions', () => {
     )
   })
 
+  it('names why the daily plan leaves out a name whose worst case is above the daily cap', async () => {
+    serveSection({
+      post: {
+        [`${ADMIN}/quick-checks/estimate`]: () =>
+          ok(
+            estimate({
+              items: [item({ skip: 'over_daily_cap', estimate_usd: 1.65 })],
+              planned_names: 0,
+            })
+          ),
+      },
+    })
+    renderSection()
+    const toggle = await screen.findByRole('switch', {
+      name: 'Schedule daily quick checks automatically',
+    })
+    await waitFor(() =>
+      expect(toggle).not.toHaveAttribute('aria-disabled', 'true')
+    )
+
+    await userEvent.click(toggle)
+
+    expect(
+      await screen.findByText(
+        'Costs more than the daily cap in the worst case, so it is not checked automatically'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText('over_daily_cap')).not.toBeInTheDocument()
+  })
+
   it('has no user-page switch for quick findings: they always count on the user page', async () => {
     serveSection()
     renderSection()

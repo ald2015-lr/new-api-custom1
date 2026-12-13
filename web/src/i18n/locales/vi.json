@@ -2031,6 +2031,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Chi phí mỗi yêu cầu bằng {{currency}}, không phụ thuộc số token sử dụng.",
     "Cost in USD per request, regardless of tokens used.": "Chi phí bằng USD cho mỗi yêu cầu, bất kể số lượng token được sử dụng.",
     "Cost Tracking": "Theo dõi chi phí",
+    "Costs more than the daily cap in the worst case, so it is not checked automatically": "Trong trường hợp xấu nhất chi phí vượt hạn mức hằng ngày nên không tự động kiểm tra",
     "Could not download from this address. Download the file yourself and paste its code below.": "Không thể tải từ địa chỉ này. Hãy tự tải tệp về và dán mã vào bên dưới.",
     "Could not download the plugin code. Try again later.": "Không thể tải mã plugin. Hãy thử lại sau.",
     "Could not load the changelog": "Không thể tải nhật ký thay đổi",

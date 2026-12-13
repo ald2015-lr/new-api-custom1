@@ -117,6 +117,9 @@ const (
 	// QuickSkipNotSupported: the claim is outside the engine's tables; a
 	// scheduled check could only read no_reading.
 	QuickSkipNotSupported = "not_supported"
+	// QuickSkipOverDailyCap: the worst case a scheduled check reserves is
+	// above the daily USD cap, so admission would refuse it every day.
+	QuickSkipOverDailyCap = "over_daily_cap"
 )
 
 var (
@@ -747,6 +750,7 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		}
 	}
 	_, e2eErr := ResolveE2ETarget(s, deps)
+	caps := CurrentBudgetCaps(s)
 
 	for _, sub := range subjects {
 		item := QuickCheckEstimateItem{TargetId: sub.targetID, PublicName: sub.name, group: sub.group, padding: paddings[sub.targetID], quickOn: sub.quickOn}
@@ -793,6 +797,11 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 			item.Skip = QuickSkipE2ENotConfigured
 		case req.Daily && !item.EstimateKnown:
 			item.Skip = QuickSkipPriceUnknown
+		case req.Daily && caps.Quick.USD > 0 && item.EstimateUSD > caps.Quick.USD+1e-9:
+			// Admission reserves this worst case (the same padding allowance
+			// and claim): it never fits an empty day, and no padding is
+			// observed while the check never runs.
+			item.Skip = QuickSkipOverDailyCap
 		}
 		if item.Skip == "" && sub.targetID > 0 {
 			active := activeOf[quickActiveKey{sub.targetID, string(path)}]
@@ -861,7 +870,6 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 			unknownTokens += item.tokens
 		}
 	}
-	caps := CurrentBudgetCaps(s)
 	day := BudgetDayStart(now)
 	days, err := model.ListFpBudgetDays(day, day)
 	if err != nil {

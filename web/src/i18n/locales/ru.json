@@ -2031,6 +2031,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Стоимость запроса в {{currency}}, независимо от числа токенов.",
     "Cost in USD per request, regardless of tokens used.": "Стоимость в долларах США за запрос, независимо от использованных токенов.",
     "Cost Tracking": "Отслеживание затрат",
+    "Costs more than the daily cap in the worst case, so it is not checked automatically": "В худшем случае стоит больше дневного лимита, поэтому автоматически не проверяется",
     "Could not download from this address. Download the file yourself and paste its code below.": "Не удалось скачать по этому адресу. Скачайте файл сами и вставьте его код ниже.",
     "Could not download the plugin code. Try again later.": "Не удалось скачать код плагина. Повторите попытку позже.",
     "Could not load the changelog": "Не удалось загрузить историю изменений",

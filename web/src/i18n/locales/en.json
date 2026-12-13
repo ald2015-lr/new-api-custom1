@@ -2031,6 +2031,7 @@
     "Cost in {{currency}} per request, regardless of tokens used.": "Cost in {{currency}} per request, regardless of tokens used.",
     "Cost in USD per request, regardless of tokens used.": "Cost in USD per request, regardless of tokens used.",
     "Cost Tracking": "Cost Tracking",
+    "Costs more than the daily cap in the worst case, so it is not checked automatically": "Costs more than the daily cap in the worst case, so it is not checked automatically",
     "Could not download from this address. Download the file yourself and paste its code below.": "Could not download from this address. Download the file yourself and paste its code below.",
     "Could not download the plugin code. Try again later.": "Could not download the plugin code. Try again later.",
     "Could not load the changelog": "Could not load the changelog",

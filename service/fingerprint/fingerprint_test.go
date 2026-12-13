@@ -25927,6 +25927,55 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.Contains(t, picked, "[P]gemini-3.8-flash")
 	})
 
+	t.Run("the daily plan: names whose worst case is above the cap", func(t *testing.T) {
+		// Names whose worst case (the 8000-token padding allowance before
+		// any padding was observed) is above the daily cap could never be
+		// admitted: they are skipped with a reason instead of taking the
+		// day's plan from the rotation every day.
+		f, now := dailyFixture(t, "1")
+		r1, r2 := addTarget(t, "[R1]gemini-3.8-flash", true), addTarget(t, "[R2]gemini-3.8-flash", true)
+		consistent := func(target *model.FpAuditTarget, at int64) model.FpQuickCheck {
+			row := siteReading(target, at, model.FpQuickReadingConsistent, quickcheck.StrengthWeak)
+			row.Verdict, row.AccuseKey, row.CostUsd = quickcheck.VerdictConsistent, "", 0.03
+			return row
+		}
+		over := map[string]bool{}
+		for i := range 3 {
+			name := fmt.Sprintf("[O%d]gemini-3.8-flash", i)
+			addTarget(t, name, true)
+			over[name] = true
+		}
+		easyDeps(t, func(d *Deps) {
+			d.SitePrice = func(name, _, _ string) (SitePrice, error) {
+				if over[name] {
+					return SitePrice{Basis: SitePriceTokens, InputPerM: 15, OutputPerM: 75}, nil
+				}
+				return f.price, nil
+			}
+		})
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{consistent(r1, now-10*86400), consistent(r2, now-9*86400)}))
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		for _, item := range est.Items {
+			if !over[item.PublicName] {
+				continue
+			}
+			require.Greater(t, item.EstimateUSD, 1.0, item.PublicName)
+			require.Less(t, item.TypicalUSD, 0.3, item.PublicName)
+			assert.Equal(t, QuickSkipOverDailyCap, item.Skip, item.PublicName)
+			q := &model.FpQuickCheck{Id: -1, TargetId: item.TargetId}
+			admitted, err := admitQuickCheck(q, Amount{USD: item.EstimateUSD}, SitePriceTokens, now)
+			require.NoError(t, err)
+			assert.False(t, admitted, "its worst case never fits an empty day")
+		}
+		assert.Equal(t, []string{"[R1]gemini-3.8-flash", "[R2]gemini-3.8-flash"}, slices.Sorted(slices.Values(picked)),
+			"the rotation is planned; the names over the cap are not")
+	})
+
 	t.Run("a day of re-checks only is planned once, and the first plan notifies root once", func(t *testing.T) {
 		f, now := dailyFixture(t, "100")
 		require.NoError(t, i18n.Init())

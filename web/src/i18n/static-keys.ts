@@ -1853,6 +1853,7 @@ export const STATIC_I18N_KEYS = [
   'Some names still show a mismatch confirmed by deep comparison, which is now off: turn deep comparison back on to clear it',
   'Quick checks do not support this model yet',
   'The name does not say which model it is',
+  'Costs more than the daily cap in the worst case, so it is not checked automatically',
   'The channels map this name to a different model',
   'Turn on daily quick checks',
   'Finding',
