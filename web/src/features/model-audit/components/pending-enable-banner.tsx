@@ -113,8 +113,9 @@ function DroppedRegistrations(props: {
 }
 
 /**
- * Names saved before their baseline (spec 4.4): how many are ready, a
- * one-click enable, and the registrations still queued for them.
+ * Names whose deep comparison waits for a baseline (spec 4.4): how many
+ * are ready, a one-click start, and the registrations still queued for
+ * them. Names with quick checks only never appear here.
  */
 export function PendingEnableBanner(props: PendingEnableBannerProps) {
   const { t, i18n } = useTranslation()
@@ -150,8 +151,8 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
         {ready > 0 && (
           <div className='flex flex-wrap items-center gap-2'>
             <span className='font-medium'>
-              {t('{{count}} names are waiting to be enabled (baseline ready)', {
-                count: formatNumber(ready, locale),
+              {t('Deep comparison: {{n}} names are ready to start', {
+                n: formatNumber(ready, locale),
               })}
             </span>
             <Button
@@ -189,9 +190,12 @@ export function PendingEnableBanner(props: PendingEnableBannerProps) {
         {waiting > 0 && (
           <div className='flex flex-wrap items-center gap-2'>
             <span className='text-muted-foreground'>
-              {t('{{count}} names are still waiting for their baseline', {
-                count: formatNumber(waiting, locale),
-              })}
+              {t(
+                '{{n}} names with deep comparison are waiting for a baseline',
+                {
+                  n: formatNumber(waiting, locale),
+                }
+              )}
             </span>
             {waitingRequests.map((request) => (
               <Button

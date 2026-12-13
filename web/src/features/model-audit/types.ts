@@ -66,19 +66,54 @@ export type AdminOverview = {
   warnings: string[]
   /** Spec 4.8; absent on a server older than the easy setup. */
   targets?: {
+    /** Deep comparison on. */
     enabled: number
     without_active_account: number
     pending_enable: number
     ready_to_enable: number
+    total?: number
+    quick_on?: number
+    deep_waiting?: number
+    /** Names with neither quick checks nor deep comparison. */
+    unaudited?: number
   }
   quick_check?: {
     enabled: boolean
     check_set: string
     pending: number
     running: number
+    fresh_days?: number
+    daily_usd_budget?: number
   }
+  /** Listed names per public state, as users see them. */
+  public_counts?: Partial<Record<string, number>>
+  /** Listed names per deciding basis. */
+  public_basis?: { deep: number; quick: number }
+  quick_coverage?: QuickCoverage
   registration_queue?: { queued: number; dropped_recently: number }
-  setup?: { next_step: SetupStep; quick_ready: boolean; audit_ready: boolean }
+  setup?: {
+    next_step: SetupStep
+    quick_ready: boolean
+    audit_ready: boolean
+    deep_next_step?: SetupStep | ''
+    deep_needed?: boolean
+  }
+}
+
+/** How far the daily quick checks get with today's budget. */
+export type QuickCoverage = {
+  /** Quick-on names minus unsupported and alias names. */
+  eligible: number
+  unsupported: number
+  alias: number
+  never_checked: number
+  stale: number
+  checked_7d: number
+  checks_7d: number
+  planned_today: number
+  /** Days a full round takes with today's budget. */
+  cycle_days: number
+  fresh_days: number
 }
 
 export type BudgetDay = {
@@ -119,22 +154,6 @@ export type BudgetResponse = {
   targets: TargetBudget[] | null
 }
 
-export type ModelStatusRow = {
-  id: number
-  model_key: string
-  path: string
-  state: string
-  reason: string
-  since: number
-  last_run_at: number
-  runs_7d: number
-  pass_7d: number
-  baseline_id: number
-  baseline_source: string
-  audit_target_id: number
-  notes: unknown
-}
-
 // ---------------------------------------------------------------------------
 // Audit targets and suggestions (spec 4.1, 4.2)
 // ---------------------------------------------------------------------------
@@ -162,14 +181,56 @@ export type AuditTarget = {
   ready_error?: ServerMessage | null
   /** List only: skip bank_low and committed batches await anchoring. */
   bank_waiting_anchor?: boolean
-  /** List only: the newest site-path quick check of the last 30 days. */
-  latest_quick_check?: QuickCheckBrief | null
+  /** List only: vendor bucket of the name's own claim. */
+  vendor?: string
+  /** List only: the name's site-path quick checks. */
+  quick?: AuditTargetQuick
+  /** List only: what users see on the model status page. */
+  public?: AuditTargetPublic
+  /** List only: the deep comparison state (e2e). */
+  deep_status?: AuditTargetDeepStatus
   /** The model key has a state in the transparency log. */
   logged_state?: boolean
   /** Planner view, set for enabled targets in the list only. */
   baseline_id?: number
   baseline_stale?: boolean
   skip?: string
+}
+
+/** The quick checks of one site name (site path). */
+export type AuditTargetQuick = {
+  /** Newest succeeded check, or null. */
+  reading: QuickCheckBrief | null
+  /** Newest finished check when newer than the reading (cancelled, failed). */
+  attempt: QuickCheckBrief | null
+  /** Scheduled time of its pending check; 0 when none. */
+  next_at: number
+  running: boolean
+  /** The name's claim is one quick checks can judge. */
+  supported: boolean
+  /** The name does not say which model it is. */
+  alias: boolean
+}
+
+/** A name's public state, as the user page shows it. */
+export type AuditTargetPublic = {
+  /** false: users do not see the name (no check is on). */
+  listed: boolean
+  paused: boolean
+  state: string
+  reason: string
+  basis: '' | 'deep' | 'quick'
+  last_checked_day: string
+  event_day: string
+  clear_passes: number
+}
+
+export type AuditTargetDeepStatus = {
+  state: string
+  reason: string
+  last_run_at: number
+  runs_7d: number
+  pass_7d: number
 }
 
 export type AuditTargetRequest = {
@@ -635,6 +696,10 @@ export type SiteModelName = {
   /** Not served to every group while the public log is on. */
   restricted: boolean
   target: SiteModelTarget | null
+  /** Quick checks can judge the name's claim. */
+  quick_supported?: boolean
+  /** The name does not say which model it is. */
+  quick_alias?: boolean
 }
 
 export type SiteModelBaseline = { id: number; status: string; fresh: boolean }
@@ -662,8 +727,11 @@ export type SiteModelList = {
 export type BulkTargetsRequest = {
   names: string[]
   audit_group: string
+  /** Honoured only with deep. */
   relay: boolean
   quick_check: boolean
+  /** Also turn on deep comparison (waits for a baseline when none). */
+  deep: boolean
 }
 
 export type BulkCreatedTarget = {
@@ -684,6 +752,27 @@ export type BulkTargetsResult = {
   pending_count: number
   /** Names saved enabled while audits are on: their daily audits start. */
   audits_start?: number
+  /** Created names with quick checks on. */
+  quick_count?: number
+}
+
+/** POST /audit-targets/bulk-update. */
+export type BulkUpdateRequest = {
+  ids: number[]
+  quick_check?: boolean
+  deep?: boolean
+  /** Only together with deep: true. */
+  relay?: boolean
+}
+
+export type BulkUpdateResult = {
+  updated: number
+  deep_enabled: number[]
+  deep_waiting: number[]
+  deep_stopped: number[]
+  annotated: number
+  annotation_failed: string[]
+  failed: { id: number; public_name: string; error: ServerMessage }[]
 }
 
 export type EnableReadyResult = {
@@ -849,6 +938,7 @@ export type SetupStep =
   | 'log_keys'
   | 'log_init'
   | 'enable'
+  | 'quick_daily'
   | 'done'
 
 export type SetupStatus = {
@@ -907,6 +997,12 @@ export type SetupStatus = {
   quick_ready: boolean
   audit_ready: boolean
   next_step: SetupStep
+  /** Some name has deep comparison on or waiting. */
+  deep_needed?: boolean
+  /** First undone step of the deep track; '' when none. */
+  deep_next_step?: SetupStep | ''
+  /** The master switch and scheduled quick checks are on. */
+  quick_daily_ready?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +1023,9 @@ export type QuickCheckBrief = {
   strength: string
   finished_at: number
   channel_name?: string
+  /** consistent | finding | inconclusive | mapping_differs | no_reading | unsupported | '' */
+  reading?: string
+  trigger_kind?: string
 }
 
 /** fp_quick_checks.signals: codes, counts and model ids only. */
@@ -994,6 +1093,8 @@ export type QuickCheckLatest = {
     path: QuickCheckPath
     channel_id: number
     status: string
+    trigger_kind?: string
+    scheduled_at?: number
   }[]
 }
 
@@ -1030,6 +1131,8 @@ export type QuickCheckEstimateItem = {
   estimate_usd: number
   estimate_known: boolean
   skip: string
+  /** Expected cost with the observed padding (daily estimate). */
+  typical_usd?: number
 }
 
 export type QuickCheckEstimate = {
@@ -1048,6 +1151,11 @@ export type QuickCheckEstimate = {
   raise_cap_to_usd?: number
   over_cap_names?: number
   audit_account?: { group: string; balance_usd: number; covers: boolean }
+  /** Daily estimate: names planned today, of them re-checks. */
+  planned_names?: number
+  recheck_names?: number
+  /** Days a full round takes with today's budget. */
+  cycle_days?: number
 }
 
 export type StartQuickChecksRequest = {

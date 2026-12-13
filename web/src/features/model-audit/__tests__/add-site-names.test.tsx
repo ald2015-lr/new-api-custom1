@@ -30,7 +30,9 @@ import type {
 } from '../types'
 import { ADMIN, mockApi, ok, refused, renderWithClient } from './fixtures'
 
-const DAILY_LABEL = 'Check these names every day (quick check)'
+const DAILY_LABEL = 'Include in regular quick checks'
+const DEEP_LABEL = 'Also turn on deep comparison'
+const RELAY_LABEL = 'These names go through relays that add hidden prompts'
 
 function siteName(
   name: string,
@@ -130,6 +132,14 @@ function renderDialog() {
   return { onPrepare, onQuickCheck }
 }
 
+/** Opens Advanced and ticks deep comparison (off by default). */
+async function turnOnDeep() {
+  await userEvent.click(screen.getByRole('button', { name: 'Advanced' }))
+  await userEvent.click(
+    await screen.findByRole('checkbox', { name: DEEP_LABEL })
+  )
+}
+
 async function selectAll() {
   await userEvent.click(
     await screen.findByRole('checkbox', {
@@ -184,9 +194,41 @@ describe('adding site names', () => {
       expect(api.post).toHaveBeenCalledWith(`${ADMIN}/audit-targets/bulk`, {
         names: ['[按次]gemini-3.8-flash', '[Build]gemini-3.8-flash', 'gpt-5'],
         audit_group: '',
-        relay: true,
+        relay: false,
         quick_check: true,
+        deep: false,
       })
+    )
+  })
+
+  it('offers deep comparison only under Advanced, off by default, and relay only with it', async () => {
+    serve()
+    renderDialog()
+    await selectAll()
+
+    expect(screen.queryByRole('checkbox', { name: RELAY_LABEL })).toBeNull()
+    await turnOnDeep()
+
+    expect(screen.getByRole('checkbox', { name: DEEP_LABEL })).toBeChecked()
+    expect(
+      screen.getByRole('checkbox', { name: RELAY_LABEL })
+    ).not.toBeChecked()
+  })
+
+  it('sends deep and relay when deep comparison is ticked', async () => {
+    const api = serve()
+    renderDialog()
+    await selectAll()
+    await turnOnDeep()
+    await userEvent.click(screen.getByRole('checkbox', { name: RELAY_LABEL }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Add 2' }))
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/audit-targets/bulk`,
+        expect.objectContaining({ deep: true, relay: true, quick_check: true })
+      )
     )
   })
 
@@ -270,12 +312,30 @@ describe('adding site names', () => {
     })
     renderDialog()
     await selectAll()
+    await turnOnDeep()
 
     expect(
       screen.getByText(
         'These names are open to some groups only; once audited they appear in the public log for good'
       )
     ).toBeVisible()
+  })
+
+  it('does not warn about restricted names without deep comparison: quick checks are never logged', async () => {
+    serve({
+      list: siteModels(
+        [siteName('[按次]gemini-3.8-flash', { restricted: true })],
+        true
+      ),
+    })
+    renderDialog()
+    await selectAll()
+
+    expect(
+      screen.queryByText(
+        'These names are open to some groups only; once audited they appear in the public log for good'
+      )
+    ).not.toBeInTheDocument()
   })
 
   it('knows a name found by a server search past the list bound: served, and warned about when restricted', async () => {
@@ -308,6 +368,7 @@ describe('adding site names', () => {
         { timeout: 3000 }
       )
     )
+    await turnOnDeep()
 
     expect(
       screen.getByText(
@@ -319,19 +380,17 @@ describe('adding site names', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('says that relay names start at one audit a day while the relay box is ticked', async () => {
+  it('says that relay names start at one audit a day once the relay box is ticked', async () => {
     serve()
     renderDialog()
     const note =
       'Relay names start at one audit a day (each failed audit adds confirm audits); you can change it per name later.'
+    await selectAll()
+    await turnOnDeep()
 
-    expect(await screen.findByText(note)).toBeVisible()
-    await userEvent.click(
-      screen.getByRole('checkbox', {
-        name: 'These names go through relays that add hidden prompts',
-      })
-    )
     expect(screen.queryByText(note)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('checkbox', { name: RELAY_LABEL }))
+    expect(screen.getByText(note)).toBeVisible()
   })
 
   it('does not warn about restricted names while the public log is off', async () => {

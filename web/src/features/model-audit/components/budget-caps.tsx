@@ -58,7 +58,13 @@ const budgetCapsSchema = z.object({
 })
 type BudgetCapsValues = z.infer<typeof budgetCapsSchema>
 
+// The quick-check cap first: quick checks are the default audit.
 const CAP_FIELDS = [
+  {
+    name: 'quick',
+    optionKey: OPTION_KEYS.quickBudget,
+    labelKey: 'Daily quick-check budget (USD)',
+  },
   {
     name: 'e2e',
     optionKey: OPTION_KEYS.e2eBudget,
@@ -68,11 +74,6 @@ const CAP_FIELDS = [
     name: 'reference',
     optionKey: OPTION_KEYS.referenceBudget,
     labelKey: 'Daily reference budget (USD)',
-  },
-  {
-    name: 'quick',
-    optionKey: OPTION_KEYS.quickBudget,
-    labelKey: 'Daily quick-check budget (USD)',
   },
 ] as const
 

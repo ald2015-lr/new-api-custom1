@@ -224,15 +224,15 @@ export function QuickSetupDialog(props: QuickSetupDialogProps) {
     setPreparing(true)
     const next: Record<string, PreparedModel> = { ...prepared }
     // One after another: each creates references the next may reuse. Names
-    // created here never join the daily quick checks: that costs money
-    // every day, and its cost is shown where it is switched on.
+    // created here get quick checks like every other name (the default
+    // audit, within its own daily cap) besides the deep comparison.
     for (const proposal of toPrepare) {
       try {
         const response = await applySetup(
           applyRequestFrom(proposal, editsOf(proposal), {
             auditGroup,
             relay: true,
-            quickCheck: false,
+            quickCheck: true,
           })
         )
         const data = response.data

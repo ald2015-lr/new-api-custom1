@@ -22,16 +22,131 @@ import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { useSystemOptions } from '@/features/system-settings/hooks/use-system-options'
 import { useUpdateOption } from '@/features/system-settings/hooks/use-update-option'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 
-import { OPTION_KEYS, OVERVIEW_WARNINGS, codeLabel } from '../constants'
-import { modelAuditKeys } from '../hooks/use-model-audit'
+import {
+  OPTION_KEYS,
+  OVERVIEW_WARNINGS,
+  QUICK_FRESH_DAYS_DEFAULT,
+  QUICK_FRESH_DAYS_MAX,
+  QUICK_FRESH_DAYS_MIN,
+  codeLabel,
+} from '../constants'
+import { markAuditWrite, modelAuditKeys } from '../hooks/use-model-audit'
 import type { AdminOverview, AuditTarget } from '../types'
 import { BudgetCaps } from './budget-caps'
+import { NumberInput } from './number-input'
+
+/** Rows are never deleted before this many days (quick_check.go). */
+const QUICK_RETENTION_FLOOR_DAYS = 8
+const QUICK_RETENTION_DEFAULT_DAYS = 90
 
 const SWITCH_ID = 'fp-public-status-switch'
+const FRESH_DAYS_ID = 'fp-quick-fresh-days'
+
+/**
+ * How long a quick result stays valid on the user page, and how long its
+ * rows are kept as a result (at least that long).
+ */
+function QuickFreshDaysField() {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const queryClient = useQueryClient()
+  const optionsQuery = useSystemOptions()
+  const updateOption = useUpdateOption()
+  const [draft, setDraft] = useState<number | null>(null)
+  const options = optionsQuery.data?.data ?? []
+  const stored = (key: string, fallback: number) => {
+    const value = Number(options.find((option) => option.key === key)?.value)
+    return Number.isFinite(value) && value > 0 ? value : fallback
+  }
+  const storedFresh = stored(
+    OPTION_KEYS.quickFreshDays,
+    QUICK_FRESH_DAYS_DEFAULT
+  )
+  const retention = stored(
+    OPTION_KEYS.quickRetentionDays,
+    QUICK_RETENTION_DEFAULT_DAYS
+  )
+  const value = draft ?? storedFresh
+  const valid =
+    Number.isInteger(value) &&
+    value >= QUICK_FRESH_DAYS_MIN &&
+    value <= QUICK_FRESH_DAYS_MAX
+  const keptDays = Math.max(
+    retention,
+    (valid ? value : storedFresh) + 1,
+    QUICK_RETENTION_FLOOR_DAYS
+  )
+  const save = () =>
+    updateOption.mutate(
+      { key: OPTION_KEYS.quickFreshDays, value: String(value) },
+      {
+        onSuccess: () => {
+          markAuditWrite()
+          setDraft(null)
+          void queryClient.invalidateQueries({
+            queryKey: modelAuditKeys.overview,
+          })
+        },
+      }
+    )
+  return (
+    <div className='space-y-1.5'>
+      <Label htmlFor={FRESH_DAYS_ID}>
+        {t('Results stay valid for (days)')}
+      </Label>
+      <div className='flex flex-wrap items-center gap-2'>
+        <NumberInput
+          id={FRESH_DAYS_ID}
+          className='w-28'
+          value={value}
+          onValueChange={setDraft}
+          min={QUICK_FRESH_DAYS_MIN}
+          max={QUICK_FRESH_DAYS_MAX}
+          step={1}
+          aria-invalid={!valid}
+          disabled={!optionsQuery.data}
+        />
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          disabled={!valid || value === storedFresh || updateOption.isPending}
+          onClick={save}
+        >
+          {t('Save')}
+        </Button>
+      </div>
+      {!valid && (
+        <p className='text-destructive text-sm'>
+          {t('Field {{field}} must be between {{min}} and {{max}}', {
+            field: t('Results stay valid for (days)'),
+            min: formatNumber(QUICK_FRESH_DAYS_MIN, locale),
+            max: formatNumber(QUICK_FRESH_DAYS_MAX, locale),
+          })}
+        </p>
+      )}
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'If a name has no newer result after this many days, the user page shows "Result out of date".'
+        )}
+      </p>
+      <p className='text-muted-foreground text-sm'>
+        {t(
+          'Quick-check rows are kept at least {{days}} days (results stay valid that long).',
+          { days: formatNumber(keptDays, locale) }
+        )}
+      </p>
+    </div>
+  )
+}
 
 type SettingsCardProps = {
   overview: AdminOverview | undefined
@@ -134,6 +249,7 @@ export function SettingsCard(props: SettingsCardProps) {
         handleConfirm={() => savePublicStatus(true)}
         finalFocus={() => document.querySelector<HTMLElement>(`#${SWITCH_ID}`)}
       />
+      <QuickFreshDaysField />
       <BudgetCaps />
     </section>
   )

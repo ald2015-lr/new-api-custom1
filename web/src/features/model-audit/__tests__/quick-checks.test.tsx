@@ -507,6 +507,51 @@ describe('quick-check polling', () => {
     expect(QUICK_CHECK_POLL_MS).toBe(10_000)
   })
 
+  it('polls while a check root queued by hand waits', () => {
+    expect(
+      quickChecksLatestInterval({
+        state: {
+          status: 'success',
+          data: latest([
+            {
+              id: 31,
+              path: 'site',
+              channel_id: 0,
+              status: 'pending',
+              trigger_kind: 'manual',
+            },
+          ]),
+        },
+      })
+    ).toBe(QUICK_CHECK_POLL_MS)
+  })
+
+  it('does not poll for the scheduled checks the daily plan queued', () => {
+    expect(
+      quickChecksLatestInterval({
+        state: {
+          status: 'success',
+          data: latest([
+            {
+              id: 31,
+              path: 'site',
+              channel_id: 0,
+              status: 'pending',
+              trigger_kind: 'daily',
+            },
+            {
+              id: 32,
+              path: 'site',
+              channel_id: 0,
+              status: 'pending',
+              trigger_kind: 'confirm',
+            },
+          ]),
+        },
+      })
+    ).toBe(false)
+  })
+
   it('stops polling once no check is pending or running, or after a failed read', () => {
     expect(
       quickChecksLatestInterval({
@@ -549,59 +594,17 @@ function renderSection() {
 }
 
 describe('quick-check tab', () => {
-  it('says how many daily names have no price and are not checked', async () => {
-    mockApi({
-      get: {
-        [`${ADMIN}/audit-targets`]: () =>
-          ok([
-            auditTarget({ id: 5, quick_check: true }),
-            auditTarget({
-              id: 9,
-              public_name: '[线路]x-model',
-              quick_check: true,
-            }),
-          ]),
-        [`${ADMIN}/quick-checks/latest`]: () => ok([]),
-        '/api/option/': () => ok([]),
-        [`${ADMIN}/budget`]: () =>
-          ok({
-            today: 0,
-            from: 0,
-            days: [],
-            unit: 'usd',
-            caps: {
-              e2e_tokens: 0,
-              reference_tokens: 0,
-              e2e_usd: 5,
-              reference_usd: 2,
-            },
-            targets: [],
-          }),
-      },
-      post: {
-        [`${ADMIN}/quick-checks/estimate`]: () =>
-          ok(
-            estimate({
-              items: [
-                item(),
-                item({
-                  target_id: 9,
-                  estimate_known: false,
-                  skip: 'price_unknown',
-                }),
-              ],
-              total_usd: 0.6,
-            })
-          ),
-      },
-    })
+  it('does not estimate the daily cost on a visit', async () => {
+    const api = serveSection()
     renderSection()
+    await screen.findByText('[线路]x-model')
 
     expect(
-      await screen.findByText(
-        /1 names have no price estimate, so they are not checked automatically/
-      )
-    ).toBeVisible()
+      screen.getByRole('switch', {
+        name: 'Schedule daily quick checks automatically',
+      })
+    ).toBeInTheDocument()
+    expect(api.post).not.toHaveBeenCalled()
   })
 
   it('summarizes each name through the site and per channel, and estimates a per-channel check before it runs', async () => {
@@ -816,26 +819,72 @@ describe('quick-check tab actions', () => {
     )
   })
 
-  it('asks before showing strong findings on the user page', async () => {
-    const api = serveSection({ put: { '/api/option/': () => ok(null) } })
+  it('estimates the daily plan only when the daily switch is turned on, with the plan figures', async () => {
+    const api = serveSection({
+      post: {
+        [`${ADMIN}/quick-checks/estimate`]: () =>
+          ok(estimate({ planned_names: 3, recheck_names: 1, cycle_days: 9 })),
+      },
+    })
+    renderSection()
+    const toggle = await screen.findByRole('switch', {
+      name: 'Schedule daily quick checks automatically',
+    })
+    await waitFor(() =>
+      expect(toggle).not.toHaveAttribute('aria-disabled', 'true')
+    )
+    expect(api.post).not.toHaveBeenCalled()
+
+    await userEvent.click(toggle)
+
+    expect(
+      await screen.findByText(
+        "Planned today: 3 names (1 re-checks) With today's budget each name is checked about every 9 days."
+      )
+    ).toBeVisible()
+    expect(api.post).toHaveBeenCalledWith(
+      `${ADMIN}/quick-checks/estimate`,
+      expect.objectContaining({ daily: true })
+    )
+  })
+
+  it('has no user-page switch for quick findings: they always count on the user page', async () => {
+    serveSection()
+    renderSection()
+    await screen.findByText('[线路]x-model')
+
+    expect(
+      screen.queryByRole('switch', {
+        name: 'Show strong findings on the user page',
+      })
+    ).not.toBeInTheDocument()
+  })
+
+  it('checks a name with the configured check set', async () => {
+    const api = serveSection({
+      get: {
+        '/api/option/': () =>
+          ok([
+            { key: 'fingerprint_setting.quick_check_set', value: 'standard' },
+          ]),
+      },
+    })
     renderSection()
 
     await userEvent.click(
-      await screen.findByRole('switch', {
-        name: 'Show strong findings on the user page',
+      await screen.findByRole('button', {
+        name: 'Actions for [按次]gemini-3.8-flash',
       })
     )
-    const confirm = await screen.findByRole('alertdialog')
-    expect(api.put).not.toHaveBeenCalled()
     await userEvent.click(
-      within(confirm).getByRole('button', { name: 'Continue' })
+      await screen.findByRole('menuitem', { name: 'Check now' })
     )
 
     await waitFor(() =>
-      expect(api.put).toHaveBeenCalledWith('/api/option/', {
-        key: 'fingerprint_setting.quick_check_public',
-        value: 'true',
-      })
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/quick-checks/estimate`,
+        expect.objectContaining({ target_ids: [5], check_set: 'standard' })
+      )
     )
   })
 })

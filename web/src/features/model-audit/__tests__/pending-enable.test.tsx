@@ -72,15 +72,17 @@ afterEach(() => {
 })
 
 describe('names waiting to be enabled', () => {
-  it('counts the ready names and the ones still waiting', () => {
+  it('counts the deep comparison names that are ready and the ones still waiting', () => {
     mockApi({})
     renderBanner(overview({ pending: 5, ready: 2 }))
 
     expect(
-      screen.getByText('2 names are waiting to be enabled (baseline ready)')
+      screen.getByText('Deep comparison: 2 names are ready to start')
     ).toBeVisible()
     expect(
-      screen.getByText('3 names are still waiting for their baseline')
+      screen.getByText(
+        '3 names with deep comparison are waiting for a baseline'
+      )
     ).toBeVisible()
   })
 
