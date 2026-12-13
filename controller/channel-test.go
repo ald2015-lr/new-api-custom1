@@ -210,13 +210,17 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		// the selected key, which is free. A rejected key fails with the
 		// upstream status, which the automatic disable rules act on.
 		key := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
-		if _, accountErr := novelai.FetchSubscription(ctx, channel.GetBaseURL(), key, channel.GetSetting(), channel.GetHeaderOverride()); accountErr != nil {
+		// The console shows what the test read of the key's account.
+		subscription, accountErr := novelai.FetchSubscription(ctx, channel.GetBaseURL(), key, channel.GetSetting(), channel.GetHeaderOverride())
+		if accountErr != nil {
+			recordNovelAIChannelTest(c, channel, key, nil, accountErr)
 			return testResult{
 				context:     c,
 				localErr:    accountErr,
 				newAPIError: accountErr,
 			}
 		}
+		recordNovelAIChannelTest(c, channel, key, subscription, nil)
 		return testResult{context: c}
 	}
 

@@ -275,7 +275,7 @@ func TestGapsBalanceRunDisablesOnlyWhatIsUsedUp(t *testing.T) {
 		t.Helper()
 		channel := insertPluginChannel(t, "gaps-balance", upstream.URL, key, multiKey)
 		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"balance": 9, "auto_ban": autoBan}).Error)
-		updateBalanceInRun(storedGapsChannel(t, channel.Id))
+		updateBalanceInRun(context.Background(), storedGapsChannel(t, channel.Id))
 		return storedGapsChannel(t, channel.Id)
 	}
 

@@ -72,6 +72,7 @@ func parseStatusFilter(statusParam string) int {
 
 func clearChannelInfo(channel *model.Channel) {
 	channel.BalanceDetail = channel.GetBalanceDetail()
+	channel.ShowNovelAIAccount(time.Now())
 	if channel.ChannelInfo.IsMultiKey {
 		channel.ChannelInfo.MultiKeyDisabledReason = nil
 		channel.ChannelInfo.MultiKeyDisabledTime = nil
@@ -221,6 +222,10 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 }
 
 func GetAllChannels(c *gin.Context) {
+	if filter := c.Query("novelai_v5"); novelAIV5Filters[filter] {
+		respondNovelAIAttention(c, filter, false)
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
 	channelData := make([]*model.Channel, 0)
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
@@ -393,6 +398,10 @@ func FixChannelsAbilities(c *gin.Context) {
 }
 
 func SearchChannels(c *gin.Context) {
+	if filter := c.Query("novelai_v5"); novelAIV5Filters[filter] {
+		respondNovelAIAttention(c, filter, true)
+		return
+	}
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
@@ -1432,6 +1441,7 @@ func UpdateChannel(c *gin.Context) {
 				return err
 			}
 			keyBefore, stored.Key = stored.Key, next
+			model.RemapNovelAIAccountKeys(stored, keyBefore)
 			return nil
 		})
 		if err != nil {
@@ -1439,6 +1449,15 @@ func UpdateChannel(c *gin.Context) {
 			return
 		}
 		keyAfter = stored.Key
+	}
+	if channel.OtherInfo != "" {
+		// Only the server writes a NovelAI channel's account readings.
+		current, err := model.GetChannelById(channel.Id, false)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		channel.OtherInfo = model.KeepNovelAIAccount(channel.OtherInfo, current.OtherInfo)
 	}
 	err = channel.Update()
 	if err != nil {
@@ -1450,6 +1469,10 @@ func UpdateChannel(c *gin.Context) {
 	if channel.Type != originChannel.Type &&
 		(channel.Type == constant.ChannelTypeNovelAI || originChannel.Type == constant.ChannelTypeNovelAI) {
 		channel.ClearBalance()
+	}
+	if keyChanged && channel.Type == constant.ChannelTypeNovelAI {
+		// The balance follows the keys the readings moved with.
+		_, _ = service.RecordNovelAIReadings(channel.Id, nil)
 	}
 	model.InitChannelCache()
 	if proxyChanged {
@@ -2296,6 +2319,7 @@ func ManageMultiKeys(c *gin.Context) {
 			stored.ChannelInfo.MultiKeyStatusList = newStatusList
 			stored.ChannelInfo.MultiKeyDisabledTime = newDisabledTime
 			stored.ChannelInfo.MultiKeyDisabledReason = newDisabledReason
+			model.RemapNovelAIAccountKeys(stored, keyBefore)
 
 			shouldCloseWebSocket = disableMultiKeyChannelIfUnavailable(stored)
 			return nil
@@ -2303,6 +2327,9 @@ func ManageMultiKeys(c *gin.Context) {
 		if err != nil {
 			common.ApiError(c, err)
 			return
+		}
+		if stored.Type == constant.ChannelTypeNovelAI {
+			_, _ = service.RecordNovelAIReadings(stored.Id, nil)
 		}
 		model.InitChannelCache()
 		service.RevokeRemovedChannelCredentials(stored, keyBefore, stored.Key)
@@ -2367,6 +2394,7 @@ func ManageMultiKeys(c *gin.Context) {
 			stored.ChannelInfo.MultiKeyStatusList = newStatusList
 			stored.ChannelInfo.MultiKeyDisabledTime = newDisabledTime
 			stored.ChannelInfo.MultiKeyDisabledReason = newDisabledReason
+			model.RemapNovelAIAccountKeys(stored, keyBefore)
 
 			shouldCloseWebSocket = disableMultiKeyChannelIfUnavailable(stored)
 			return nil
@@ -2374,6 +2402,9 @@ func ManageMultiKeys(c *gin.Context) {
 		if err != nil {
 			common.ApiError(c, err)
 			return
+		}
+		if stored.Type == constant.ChannelTypeNovelAI {
+			_, _ = service.RecordNovelAIReadings(stored.Id, nil)
 		}
 		model.InitChannelCache()
 		service.RevokeRemovedChannelCredentials(stored, keyBefore, stored.Key)
