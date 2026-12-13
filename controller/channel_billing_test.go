@@ -395,10 +395,10 @@ func novelAIReading(readAt int64, percent, purchased float64, negative bool, anl
 }
 
 // getChannelJSON calls handler as a GET of path with params and returns the
-// response, which never carries a key.
+// response, which never carries a key. The test sets gin's mode before: two
+// calls at once would race on it.
 func getChannelJSON(t *testing.T, handler gin.HandlerFunc, path string, params gin.Params) map[string]any {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Set("id", 1)
@@ -419,6 +419,7 @@ func getChannelJSON(t *testing.T, handler gin.HandlerFunc, path string, params g
 // started before the deadline is left for the next update. Two updates of a
 // channel at once read it once.
 func TestNovelAIMultiKeyBalanceReadsEachKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	setupSub2APIBalanceTest(t)
 	previousCache := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = false
@@ -584,6 +585,7 @@ func TestNovelAIBalanceRunReadsEnabledKeys(t *testing.T) {
 // the summary instead of the stored readings, which only the server writes
 // and which follow their keys.
 func TestNovelAIUsageFilterSummaryAndDetail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	initModelListColumnNames(t)
 	setupTaskPluginBindChannelTest(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
@@ -708,7 +710,6 @@ func TestNovelAIUsageFilterSummaryAndDetail(t *testing.T) {
 	recorder = putUpdateChannel(t, 1, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"type":64,"name":"b-pool","models":"nai-diffusion-4-5-full","group":"default","key":"pst-test-more","key_mode":"append"}`, ids["b-pool"]))
 	require.Contains(t, recorder.Body.String(), `"success":true`)
 	assert.Equal(t, 6.0, stored("b-pool").Keys["1"].Usage.Percent)
-	gin.SetMode(gin.TestMode)
 	manage := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(manage)
 	c.Set("id", 1)
