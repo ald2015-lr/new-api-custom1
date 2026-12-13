@@ -25,11 +25,21 @@ import { api } from '@/lib/api'
 
 import RecordDialog from '../components/record-dialog'
 
+/** The canonical JSON of a log entry: the server's envelope around a body. */
+function envelope(body: Record<string, unknown>): string {
+  return JSON.stringify({
+    body,
+    schema: 'fp-log/v1',
+    time: 1765600001,
+    type: 'state_change',
+  })
+}
+
 const ENTRY = {
   index: 123,
   type: 'state_change',
   leaf_hash: 'ab12cd34',
-  canonical_json: JSON.stringify({
+  canonical_json: envelope({
     model: 'secret-model-key',
     path: 'e2e',
     from: 'consistent',
@@ -41,7 +51,7 @@ const ENTRY = {
     baseline_log_index: 66001,
     incident_id: 'incident-9',
   }),
-  created_at: 1765600000,
+  created_at: 1765600001,
 }
 
 function renderDialog() {
@@ -104,7 +114,7 @@ describe('state record dialog', () => {
         success: true,
         data: {
           ...ENTRY,
-          canonical_json: JSON.stringify({
+          canonical_json: envelope({
             from: '',
             to: 'x',
             reason: 'new_code',

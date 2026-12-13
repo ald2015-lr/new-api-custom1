@@ -18,27 +18,30 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { LogEntry, StateChangeRecord } from '../types'
 
+function objectOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
 /**
- * The parts of a state_change record the page shows. Everything else in the
- * record (model key, audit and baseline indexes, purity flags, incident
- * ids) is never read.
+ * The parts of a state_change record the page shows. The canonical JSON is
+ * the log's envelope `{schema, type, time, body}`; the change is in its
+ * body. Everything else in the record (model key, audit and baseline
+ * indexes, purity flags, incident ids) is never read.
  */
 export function stateChangeOf(entry: LogEntry): StateChangeRecord {
-  let parsed: Record<string, unknown> = {}
+  let envelope: Record<string, unknown> = {}
   try {
-    const value: unknown = JSON.parse(entry.canonical_json)
-    if (value && typeof value === 'object') {
-      parsed = value as Record<string, unknown>
-    }
+    envelope = objectOf(JSON.parse(entry.canonical_json))
   } catch {
     /* A record that is not JSON shows only its hash and address. */
   }
+  const body = objectOf(envelope.body)
   const text = (key: string) =>
-    typeof parsed[key] === 'string' ? (parsed[key] as string) : ''
-  return {
-    from: text('from'),
-    to: text('to'),
-    reason: text('reason'),
-    at: typeof parsed.at === 'number' ? parsed.at : entry.created_at,
-  }
+    typeof body[key] === 'string' ? (body[key] as string) : ''
+  let at = entry.created_at
+  if (typeof body.at === 'number') at = body.at
+  else if (typeof envelope.time === 'number') at = envelope.time
+  return { from: text('from'), to: text('to'), reason: text('reason'), at }
 }
