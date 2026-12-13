@@ -228,6 +228,14 @@ describe('the channel list cell', () => {
     ).toBeInTheDocument()
   })
 
+  test('a V5 line too long for a narrow column wraps instead of being cut', () => {
+    renderCell(novelAIChannel(summaryOf(ownerKey)))
+
+    const share = screen.getByText('V5: subscription 0% + purchased 101%')
+    expect(share).toHaveClass('whitespace-normal')
+    expect(share).not.toHaveClass('truncate')
+  })
+
   test('a key NovelAI refused reads as a failed read, not as never read', async () => {
     const user = userEvent.setup()
     renderCell(novelAIChannel(summaryOf(refusedKey)))
@@ -363,6 +371,9 @@ describe('the channel list cell', () => {
 
     expect(screen.getByText('V5 used up: 2/5 keys')).toBeInTheDocument()
     expect(screen.getByText('V5 low: 1/5 keys')).toBeInTheDocument()
+    expect(screen.getByText('V5 used up: 2/5 keys')).toHaveClass(
+      'whitespace-normal'
+    )
   })
 
   test.each([
@@ -959,6 +970,15 @@ describe('the NovelAI account dialog', () => {
       await act(() => i18next.changeLanguage('en'))
       i18next.removeResourceBundle('zh', 'translation')
     }
+  })
+
+  test('a long read failure wraps inside the desktop table', async () => {
+    mockDetail(detailOf([ownerKey, { ...refusedKey, index: 1 }]))
+    renderDialog(novelAIChannel(summaryOf(ownerKey)))
+
+    const failure = await screen.findByText(/^Last read failed:/)
+    expect(failure).toHaveClass('wrap-anywhere')
+    expect(failure.closest('td')).toHaveClass('whitespace-normal')
   })
 
   test('an answer of another shape reads as not read yet, not as an error', async () => {

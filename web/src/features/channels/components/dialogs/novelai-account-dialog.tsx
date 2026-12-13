@@ -277,7 +277,9 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
         masked: !sensitiveVisible,
         now,
       }).map((line) => (
-        <li key={line}>{line}</li>
+        <li key={line} className='wrap-anywhere'>
+          {line}
+        </li>
       ))}
     </ul>
   )
@@ -419,14 +421,26 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
               header: t('Subscription'),
               cell: subscriptionOf,
             },
-            { id: 'allowance', header: t('V5 allowance'), cell: allowanceOf },
+            // Table cells keep text on one line; these columns wrap
+            // inside the dialog instead of running past its edge.
+            {
+              id: 'allowance',
+              header: t('V5 allowance'),
+              cell: allowanceOf,
+              cellClassName: 'min-w-40 whitespace-normal',
+            },
             { id: 'anlas', header: 'Anlas', cell: anlasOf },
-            { id: 'read', header: t('Last read'), cell: readOf },
+            {
+              id: 'read',
+              header: t('Last read'),
+              cell: readOf,
+              cellClassName: 'min-w-28 whitespace-normal',
+            },
             {
               id: 'notes',
               header: '',
               cell: notesOf,
-              cellClassName: 'max-w-xs',
+              cellClassName: 'max-w-xs min-w-48 whitespace-normal',
             },
           ]}
         />

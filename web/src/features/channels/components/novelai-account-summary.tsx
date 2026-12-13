@@ -49,6 +49,8 @@ const NovelAIAccountDialog = lazyWithRetry(() =>
 
 const SENSITIVE_MASK = '••••'
 
+// The badges wrap between words in a narrow column instead of cutting their
+// text: a cut figure such as 101% would read as 10%.
 function Badge(props: { label: string; variant: StatusBadgeProps['variant'] }) {
   return (
     <StatusBadge
@@ -57,8 +59,12 @@ function Badge(props: { label: string; variant: StatusBadgeProps['variant'] }) {
       size='sm'
       copyable={false}
       showDot={false}
-      className='cursor-help'
-    />
+      className='h-auto min-h-5 cursor-help py-0.5'
+    >
+      <span className='leading-tight wrap-anywhere break-keep whitespace-normal'>
+        {props.label}
+      </span>
+    </StatusBadge>
   )
 }
 
@@ -160,7 +166,9 @@ export function NovelAIAccountSummaryRow(props: NovelAIAccountSummaryProps) {
       {badges.length > 0 && (
         <Tooltip>
           <TooltipTrigger
-            render={<span className='inline-flex flex-wrap gap-1' />}
+            render={
+              <span className='inline-flex max-w-full min-w-0 flex-wrap gap-1' />
+            }
           >
             {badges}
           </TooltipTrigger>
