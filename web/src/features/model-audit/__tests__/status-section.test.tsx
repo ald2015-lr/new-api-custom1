@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { StatusSection } from '../components/status-section'
@@ -614,6 +615,53 @@ describe('counters and bulk actions', () => {
         { ids: [1, 2], deep: false }
       )
     )
+  })
+
+  it('bulk delete names the count, shows its progress and says how many went when one is refused', async () => {
+    const targets = [1, 2, 3].map((id) =>
+      listedTarget({ id, public_name: `del-${id}`, model_key: `del-${id}` })
+    )
+    const api = serve({ targets })
+    let releaseFirst: () => void = () => undefined
+    api.delete.mockImplementation(async (url) => {
+      if (url === `${ADMIN}/audit-targets/1`) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      if (url === `${ADMIN}/audit-targets/2`) {
+        return {
+          data: refused('Audit target {{name}} has unfinished runs', {
+            name: 'del-2',
+          }),
+        }
+      }
+      return { data: ok({ id: 0 }) }
+    })
+    const notify = vi.spyOn(toast, 'error').mockReturnValue('toast')
+    renderWithClient(<StatusSection />)
+    await screen.findByText('del-3')
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select all' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveTextContent(
+      'Delete 3 site names? Their history stays in the log.'
+    )
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Delete' })
+    )
+    expect(
+      await within(dialog).findByText('Deleted 0 of 3')
+    ).toBeInTheDocument()
+    releaseFirst()
+
+    await waitFor(() => expect(notify).toHaveBeenCalled())
+    expect(notify).toHaveBeenCalledWith(
+      'Deleted 1 of 3 site names; the others were not deleted',
+      { description: 'Audit target del-2 has unfinished runs' }
+    )
+    expect(api.delete).toHaveBeenCalledTimes(2)
   })
 
   it('sends deep comparison changes for all matching names in chunks of 200', async () => {

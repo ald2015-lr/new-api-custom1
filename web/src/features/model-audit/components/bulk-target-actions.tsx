@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { Table } from '@tanstack/react-table'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -26,6 +26,8 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { bulkUpdateTargets, deleteTarget } from '../api'
 import { TARGET_CHANGE_KEYS, useAuditMutation } from '../hooks/use-model-audit'
@@ -80,15 +82,28 @@ export function BulkTargetActions(props: BulkTargetActionsProps) {
     successMessage: 'Saved successfully',
     errorMessage: 'Save failed',
   })
+  // Bulk delete: no bulk endpoint, so one request per name, in order; the
+  // first refusal stops the rest. The count deleted so far is shown while it
+  // runs and named in the failure toast.
+  const deletedRef = useRef(0)
+  const [deleted, setDeleted] = useState(0)
   const remove = useAuditMutation({
     mutationFn: async (targets: AuditTarget[]) => {
-      // No bulk delete endpoint: one request per name, in order.
-      for (const target of targets) await deleteTarget(target.id)
+      deletedRef.current = 0
+      setDeleted(0)
+      for (const target of targets) {
+        await deleteTarget(target.id)
+        deletedRef.current += 1
+        setDeleted(deletedRef.current)
+      }
       return { success: true }
     },
     invalidates: TARGET_CHANGE_KEYS,
     successMessage: 'Deleted successfully',
     errorMessage: 'Delete failed',
+    // Some names may be gone already: refresh, and say how many.
+    refreshOnError: true,
+    toastErrors: false,
   })
   const run = (body: Omit<BulkUpdateRequest, 'ids'>) =>
     update.mutate(
@@ -220,25 +235,49 @@ export function BulkTargetActions(props: BulkTargetActionsProps) {
         open={confirm === 'delete'}
         onOpenChange={(open) => !open && setConfirm(null)}
         title={t('Delete site name')}
-        desc={t('Delete this site name? Its history stays in the log.')}
+        desc={t('Delete {{n}} site names? Their history stays in the log.', {
+          n: formatNumber(selected.length, locale),
+        })}
         destructive
         confirmText={t('Delete')}
         isLoading={remove.isPending}
-        handleConfirm={() =>
+        handleConfirm={() => {
+          const total = selected.length
           remove.mutate(selected, {
             onSuccess: () => {
               clearSelection()
               setConfirm(null)
             },
+            onError: (error) => {
+              setConfirm(null)
+              handleServerError(error, t('Delete failed'), {
+                title: t(
+                  'Deleted {{deleted}} of {{n}} site names; the others were not deleted',
+                  {
+                    deleted: formatNumber(deletedRef.current, locale),
+                    n: formatNumber(total, locale),
+                  }
+                ),
+                description: getServerErrorMessage(error, t('Delete failed')),
+              })
+            },
           })
-        }
+        }}
       >
         {accused && (
           <AccusationNote
             text={t(
-              'This name currently shows a public mismatch or pending review; deleting it removes it from the user page.'
+              'Some selected names currently show a public mismatch or pending review; deleting them removes them from the user page.'
             )}
           />
+        )}
+        {remove.isPending && (
+          <p role='status' className='text-muted-foreground text-sm'>
+            {t('Deleted {{deleted}} of {{n}}', {
+              deleted: formatNumber(deleted, locale),
+              n: formatNumber(selected.length, locale),
+            })}
+          </p>
         )}
       </ConfirmDialog>
     </>
