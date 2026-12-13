@@ -474,8 +474,9 @@ func TestAutoDisableOfAScheduledPluginKeyBumpsChannelsOnFollowers(t *testing.T) 
 
 // The last reading of each key's NovelAI account lives in the channel's
 // other_info, written through UpdateChannelOtherInfo on every database: a
-// newer reading replaces an older one, a failure only notes the error, a 402
-// marks the stored reading used up, readings follow their keys when keys
+// newer reading replaces an older one, a failure only notes the error,
+// readings and failures keep the order they were taken in, a 402 marks the
+// stored reading used up, readings follow their keys when keys
 // change, the balance is the Anlas of the enabled keys, and a key crossing
 // into used up (or out of an active subscription) is due one notice an
 // episode.
@@ -629,6 +630,77 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 				write, err = UpdateChannelNovelAIAccount(openai.Id, []NovelAIReadingUpdate{{Index: 0, Key: "sk-test", Reading: reading(now.Unix(), 50, 0, false, 1)}}, now)
 				require.NoError(t, err)
 				assert.False(t, write.Written)
+			})
+
+			t.Run("readings and failures keep the order they were taken in", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-a\npst-test-b", true, nil)
+				revoked := NovelAIKeyReading{Error: "NovelAI account answered HTTP 401: Invalid accessToken.", ErrorAt: now.Unix(),
+					ErrorKey: "NovelAI account answered HTTP {{status}}: {{message}}", ErrorParams: map[string]any{"status": 401, "message": "Invalid accessToken."}}
+				timeout := func(at int64) NovelAIKeyReading {
+					return NovelAIKeyReading{Error: "NovelAI account request failed: timeout", ErrorAt: at}
+				}
+				_, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-600, 80, 0, false, 100)},
+					// Written at once, by a relay state change or a channel test.
+					{Index: 1, Key: "pst-test-b", Reading: reading(now.Unix()+30, 80, 0, false, 200)},
+				}, now.Add(30*time.Second))
+				require.NoError(t, err)
+
+				// Key #1 is revoked: a balance update fails with 401. A reading
+				// the relay fetched before that waited in its buffer and comes
+				// later: it is newer than the stored reading, so it shows, but
+				// the failure after it still stands.
+				_, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{{Index: 0, Key: "pst-test-a", Reading: revoked}}, now)
+				require.NoError(t, err)
+				write, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-60, 70, 0, false, 90)},
+				}, now.Add(time.Minute))
+				require.NoError(t, err)
+				got, account := stored(t, channel.Id)
+				key := account.Keys["0"]
+				assert.Equal(t, now.Unix()-60, key.ReadAt)
+				assert.Equal(t, 70.0, key.Usage.Percent)
+				assert.Equal(t, revoked.Error, key.Error, "an older reading does not clear a newer failure")
+				assert.Equal(t, now.Unix(), key.ErrorAt)
+				assert.Equal(t, revoked.ErrorKey, key.ErrorKey)
+				assert.Equal(t, map[string]any{"status": 401.0, "message": "Invalid accessToken."}, key.ErrorParams)
+				assert.Equal(t, 1, write.Summary.KeysReadFailed)
+				assert.Equal(t, NovelAIV5Available, NovelAIV5State(&key), "the reading still shows")
+				assert.Equal(t, 290.0, got.Balance, "the reading's Anlas count")
+				require.NotNil(t, got.GetBalanceDetail())
+				assert.Equal(t, revoked.Error, got.GetBalanceDetail().Error, "the balance keeps the failure the reading came before")
+
+				// A balance update that timed out on key #2 before its stored
+				// reading writes after it: the failure is older and is dropped.
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 1, Key: "pst-test-b", Reading: timeout(now.Unix() + 10)},
+				}, now.Add(20*time.Second))
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.Empty(t, account.Keys["1"].Error, "an older failure does not mark a newer reading failed")
+				assert.Zero(t, account.Keys["1"].ErrorAt)
+				assert.Equal(t, 80.0, account.Keys["1"].Usage.Percent)
+				assert.Equal(t, 1, write.Summary.KeysReadFailed, "only key #1")
+
+				// Within the same second the one written last wins.
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 1, Key: "pst-test-b", Reading: timeout(now.Unix() + 30)},
+				}, now.Add(30*time.Second))
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.Equal(t, "NovelAI account request failed: timeout", account.Keys["1"].Error)
+				assert.Equal(t, 2, write.Summary.KeysReadFailed)
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix(), 60, 0, false, 80)},
+				}, now.Add(time.Minute))
+				require.NoError(t, err)
+				got, account = stored(t, channel.Id)
+				assert.Empty(t, account.Keys["0"].Error, "a reading as new as the failure clears it")
+				assert.Zero(t, account.Keys["0"].ErrorAt)
+				assert.Empty(t, account.Keys["0"].ErrorKey)
+				assert.Nil(t, account.Keys["0"].ErrorParams)
+				assert.Equal(t, 1, write.Summary.KeysReadFailed, "only key #2")
+				assert.Empty(t, got.GetBalanceDetail().Error)
 			})
 
 			t.Run("readings follow their keys", func(t *testing.T) {

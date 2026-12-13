@@ -106,9 +106,10 @@ type NovelAIKeyReading struct {
 	InactiveSince      int64 `json:"inactive_since,omitempty"`
 	InactiveNotifiedAt int64 `json:"inactive_notified_at,omitempty"`
 
-	// Error is the last failed read in English, without the key; ErrorKey
-	// and ErrorParams are the same message for the console to translate,
-	// when it is one of the locale files.
+	// Error is the last failed read in English, without the key, while no
+	// later reading is stored (UpdateChannelNovelAIAccount orders them);
+	// ErrorKey and ErrorParams are the same message for the console to
+	// translate, when it is one of the locale files.
 	Error       string         `json:"error,omitempty"`
 	ErrorAt     int64          `json:"error_at,omitempty"`
 	ErrorKey    string         `json:"error_key,omitempty"`
@@ -265,8 +266,13 @@ type NovelAIAccountWrite struct {
 // enabled keys), through UpdateChannelOtherInfo so that other writers on any
 // node lose nothing. An update whose key is no longer the one at its index is
 // dropped, readings past the keys are pruned, an older reading never replaces
-// a newer one, and a failure only notes its error. With no updates it prunes
-// and recomputes the balance. Another channel type is not written.
+// a newer one, and a failure only notes its error. Readings and failures are
+// ordered by when they were taken, whatever order they come in: a failure
+// older than the stored reading is dropped, and a reading clears the stored
+// failure only when it is not older than it (an older one still replaces an
+// older reading); within the same second the one written last wins. With no
+// updates it prunes and recomputes the balance. Another channel type is not
+// written.
 func UpdateChannelNovelAIAccount(channelID int, updates []NovelAIReadingUpdate, now time.Time) (NovelAIAccountWrite, error) {
 	var write NovelAIAccountWrite
 	written, err := UpdateChannelOtherInfo(channelID, func(stored *Channel) (map[string]any, error) {
@@ -283,6 +289,8 @@ func UpdateChannelNovelAIAccount(channelID int, updates []NovelAIReadingUpdate, 
 				changed = true
 			}
 		}
+		// readOK tells a reading stored without a newer failure of its key,
+		// which also clears the balance's error.
 		readOK, anlasRead, failure := false, false, ""
 		for _, update := range updates {
 			if update.Index < 0 || update.Index >= len(keys) || keys[update.Index] != strings.TrimSpace(update.Key) {
@@ -309,10 +317,20 @@ func UpdateChannelNovelAIAccount(channelID int, updates []NovelAIReadingUpdate, 
 				next.UsedUpSince, next.UsedUpNotifiedAt = old.UsedUpSince, old.UsedUpNotifiedAt
 				next.InactiveSince, next.InactiveNotifiedAt = old.InactiveSince, old.InactiveNotifiedAt
 				next.Error, next.ErrorAt, next.ErrorKey, next.ErrorParams = "", 0, "", nil
-				readOK = true
+				if old.Error != "" && update.Reading.ReadAt < old.ErrorAt {
+					// Fetched before the stored failure (a relay reading
+					// that waited in its buffer): it shows, and the failure
+					// after it stands.
+					next.Error, next.ErrorAt, next.ErrorKey, next.ErrorParams = old.Error, old.ErrorAt, old.ErrorKey, old.ErrorParams
+				} else {
+					readOK = true
+				}
 				anlasRead = anlasRead || next.Anlas != nil
 			default:
-				if update.Reading.Error == "" || had && update.Reading.ErrorAt <= old.ErrorAt {
+				// A failure older than the stored reading (one a balance
+				// update collected before a reading written at once) says
+				// nothing of the key now.
+				if update.Reading.Error == "" || had && (update.Reading.ErrorAt <= old.ErrorAt || update.Reading.ErrorAt < old.ReadAt) {
 					continue
 				}
 				next.Error, next.ErrorAt = update.Reading.Error, update.Reading.ErrorAt
