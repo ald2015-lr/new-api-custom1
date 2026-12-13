@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "Could not load the usage guide",
     "Could not load this source": "Could not load this source",
     "Could not look up the code. Try again later.": "Could not look up the code. Try again later.",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why",
     "Could not show the changelog": "Could not show the changelog",
     "Could not show the usage guide. {{problem}}": "Could not show the usage guide. {{problem}}",
     "Count": "Count",

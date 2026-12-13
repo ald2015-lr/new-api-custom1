@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "Không thể tải hướng dẫn sử dụng",
     "Could not load this source": "Không thể tải nguồn này",
     "Could not look up the code. Try again later.": "Chưa tra được mã này. Hãy thử lại sau.",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "Không đọc được {{failed}}/{{total}} khóa; xem lý do trong chi tiết tài khoản NovelAI",
     "Could not show the changelog": "Không thể hiển thị nhật ký thay đổi",
     "Could not show the usage guide. {{problem}}": "Không thể hiển thị hướng dẫn sử dụng. {{problem}}",
     "Count": "Số lượng",

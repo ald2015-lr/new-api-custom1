@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnFiltersState } from '@tanstack/react-table'
+import { toast } from 'sonner'
 
 import type { StatusBadgeProps } from '@/components/status-badge'
 import {
@@ -25,7 +26,11 @@ import {
   formatTimestampToDate,
 } from '@/lib/format'
 
-import type { NovelAIKeyView, NovelAIV5State } from '../types'
+import type {
+  ChannelBalanceResponse,
+  NovelAIKeyView,
+  NovelAIV5State,
+} from '../types'
 
 // NovelAI's subscription tiers. Product names: shown as they are in every
 // language.
@@ -234,6 +239,38 @@ export function describeNovelAIKey(
     lines.push(t('Last read failed: {{error}}', { error: key.error }))
   }
   return lines
+}
+
+/**
+ * Tells what a balance update of a NovelAI channel did not read: keys it had
+ * no time to start, which another update reads, and keys whose read failed,
+ * whose reason the details show.
+ */
+export function toastNovelAIReadGaps(
+  response: ChannelBalanceResponse,
+  t: Translate
+): void {
+  const total = response.keys_total
+  if (total == null) return
+  if (response.keys_skipped) {
+    toast.info(
+      t('Read {{read}} of {{total}} keys; update again to read the rest', {
+        read: response.keys_read ?? 0,
+        total,
+      })
+    )
+  }
+  if (response.keys_failed) {
+    toast.warning(
+      t(
+        'Could not read {{failed}} of {{total}} keys; the NovelAI account details show why',
+        {
+          failed: response.keys_failed,
+          total,
+        }
+      )
+    )
+  }
 }
 
 /** The channel list's filter of NovelAI channels needing attention. */

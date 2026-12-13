@@ -409,6 +409,50 @@ describe('the channel list cell', () => {
     expect(screen.getByText('Expected back in 3 hours')).toBeInTheDocument()
   })
 
+  test('a balance update from the cell says which keys failed and which wait for another update', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/channel/update_balance/64') {
+        return {
+          data: {
+            success: true,
+            message: '',
+            balance: 300,
+            keys_total: 5,
+            keys_read: 2,
+            keys_failed: 1,
+            keys_skipped: 2,
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+    const info = vi.spyOn(toast, 'info')
+    const warning = vi.spyOn(toast, 'warning')
+    const user = userEvent.setup()
+    renderCell(
+      novelAIChannel(
+        summaryOf(ownerKey, {
+          key: undefined,
+          keys_total: 5,
+          keys_enabled: 5,
+          anlas: 300,
+        }),
+        { channel_info: { is_multi_key: true, multi_key_size: 5 } }
+      )
+    )
+
+    await user.click(screen.getByText('300 Anlas'))
+
+    await waitFor(() =>
+      expect(warning).toHaveBeenCalledWith(
+        'Could not read 1 of 5 keys; the NovelAI account details show why'
+      )
+    )
+    expect(info).toHaveBeenCalledWith(
+      'Read 2 of 5 keys; update again to read the rest'
+    )
+  })
+
   test('hidden sensitive data masks the shares and the Anlas but keeps the state', () => {
     renderCell(
       novelAIChannel(
@@ -786,6 +830,43 @@ describe('the NovelAI account dialog', () => {
     expect(
       screen.queryByText('Subscription 0% + purchased 0%')
     ).not.toBeInTheDocument()
+  })
+
+  test('an update whose missing keys failed says they failed, not to update again', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/channel/64/novelai_account') {
+        return { data: { success: true, data: detailOf([ownerKey]) } }
+      }
+      if (url === '/api/channel/update_balance/64') {
+        return {
+          data: {
+            success: true,
+            message: '',
+            balance: 19641,
+            keys_total: 5,
+            keys_read: 4,
+            keys_failed: 1,
+            keys_skipped: 0,
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+    const info = vi.spyOn(toast, 'info')
+    const warning = vi.spyOn(toast, 'warning')
+    const user = userEvent.setup()
+    renderDialog(novelAIChannel(summaryOf(ownerKey)))
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Update Balance' })
+    )
+
+    await waitFor(() =>
+      expect(warning).toHaveBeenCalledWith(
+        'Could not read 1 of 5 keys; the NovelAI account details show why'
+      )
+    )
+    expect(info).not.toHaveBeenCalled()
   })
 
   test('an answer of another shape reads as not read yet, not as an error', async () => {

@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "無法載入使用說明",
     "Could not load this source": "無法載入該來源",
     "Could not look up the code. Try again later.": "暫時查不到這個外掛碼，請稍後再試。",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "{{total}} 個 KEY 中有 {{failed}} 個讀取失敗；原因見「NovelAI 帳號」詳情",
     "Could not show the changelog": "無法顯示更新日誌",
     "Could not show the usage guide. {{problem}}": "無法顯示使用說明。{{problem}}",
     "Count": "數量",

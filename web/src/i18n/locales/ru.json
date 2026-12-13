@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "Не удалось загрузить руководство",
     "Could not load this source": "Не удалось загрузить этот источник",
     "Could not look up the code. Try again later.": "Не удалось найти код. Попробуйте позже.",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "Не удалось прочитать ключей: {{failed}} из {{total}}; причина — в сведениях об аккаунте NovelAI",
     "Could not show the changelog": "Не удалось показать историю изменений",
     "Could not show the usage guide. {{problem}}": "Не удалось показать руководство. {{problem}}",
     "Count": "Количество",

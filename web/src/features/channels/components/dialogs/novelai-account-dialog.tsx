@@ -47,6 +47,7 @@ import {
   novelAIStateVariant,
   novelAITierName,
   sortNovelAIKeys,
+  toastNovelAIReadGaps,
 } from '../../lib/novelai-account'
 import type { Channel, NovelAIAccountDetail, NovelAIKeyView } from '../../types'
 import { useChannels } from '../channels-provider'
@@ -129,18 +130,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
           }),
         })
       )
-      if (
-        response.keys_total != null &&
-        response.keys_read != null &&
-        response.keys_read < response.keys_total
-      ) {
-        toast.info(
-          t('Read {{read}} of {{total}} keys; update again to read the rest', {
-            read: response.keys_read,
-            total: response.keys_total,
-          })
-        )
-      }
+      toastNovelAIReadGaps(response, t)
       void queryClient.invalidateQueries({
         queryKey: channelsQueryKeys.novelaiAccount(channelId),
       })

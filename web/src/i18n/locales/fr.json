@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "Impossible de charger le guide d'utilisation",
     "Could not load this source": "Impossible de charger cette source",
     "Could not look up the code. Try again later.": "Impossible de rechercher ce code pour le moment. Réessayez plus tard.",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "Échec de lecture de {{failed}} clés sur {{total}} ; les détails du compte NovelAI en donnent la raison",
     "Could not show the changelog": "Impossible d'afficher le journal",
     "Could not show the usage guide. {{problem}}": "Impossible d'afficher le guide d'utilisation. {{problem}}",
     "Count": "Quantité",

@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "无法加载使用说明",
     "Could not load this source": "无法加载该源",
     "Could not look up the code. Try again later.": "暂时查不到这个插件码，请稍后再试。",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "{{total}} 个 KEY 中有 {{failed}} 个读取失败；原因见「NovelAI 账号」详情",
     "Could not show the changelog": "无法显示更新日志",
     "Could not show the usage guide. {{problem}}": "无法显示使用说明。{{problem}}",
     "Count": "数量",

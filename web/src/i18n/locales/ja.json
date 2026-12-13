@@ -2035,6 +2035,7 @@
     "Could not load the usage guide": "使用ガイドを読み込めません",
     "Could not load this source": "このソースを読み込めませんでした",
     "Could not look up the code. Try again later.": "このコードを今は調べられません。しばらくしてからもう一度お試しください。",
+    "Could not read {{failed}} of {{total}} keys; the NovelAI account details show why": "{{total}} キー中 {{failed}} キーの取得に失敗しました。理由は NovelAI アカウントの詳細を確認してください",
     "Could not show the changelog": "変更履歴を表示できません",
     "Could not show the usage guide. {{problem}}": "使用ガイドを表示できません。{{problem}}",
     "Count": "回数",
