@@ -34,6 +34,15 @@ import (
 
 func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	db, _ := setupManageUserTestDatabase(t)
+	return db
+}
+
+// setupManageUserTestDatabase is setupManageUserTestDB that also returns
+// where the main database is (a SQLite file or a DSN), so a test can open it
+// again like a restarted server.
+func setupManageUserTestDatabase(t *testing.T) (*gorm.DB, string) {
+	t.Helper()
 	require.NoError(t, i18n.Init())
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousRedisEnabled, previousSecret := common.RedisEnabled, common.SessionSecret
@@ -47,7 +56,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	}
 	require.Contains(t, databaseTypes, dialect)
 	dsn := os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
-	db, _ := newAuditTestDatabase(t, dialect, dsn)
+	db, location := newAuditTestDatabase(t, dialect, dsn)
 	logDB := db
 	if os.Getenv("TEST_MANAGE_USER_SEPARATE_LOG_DB") == "1" {
 		logDB, _ = newAuditTestDatabase(t, dialect, dsn)
@@ -81,7 +90,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	var version string
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database: %s %s, separate log database: %v", dialect, version, logDB != db)
-	return db
+	return db, location
 }
 
 func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecorder {

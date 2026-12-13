@@ -246,7 +246,8 @@ export function ForgotPasswordForm({
             <Info aria-hidden='true' />
             <AlertDescription>
               {t(
-                'If an account uses this address, the email can take a few minutes to arrive. Check your spam folder too. If you get several, use the newest one: earlier links stop working.'
+                'If an account uses this address, the email can take a few minutes to arrive. Check your spam folder too. Every link works once, for {{minutes}} minutes after it was sent; earlier emails keep working until then.',
+                { minutes: status?.password_reset_link_valid_minutes ?? 30 }
               )}
             </AlertDescription>
           </Alert>

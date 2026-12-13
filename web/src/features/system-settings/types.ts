@@ -210,6 +210,8 @@ export type AuthSettings = {
   PasswordResetEmailCooldownSeconds: number
   /** Reset emails per address in a rolling 24 hours */
   PasswordResetEmailDailyMax: number
+  /** Minutes a reset link works after it is sent */
+  PasswordResetLinkValidMinutes: number
   LoginCaptchaEnabled: boolean
   LoginLockoutEnabled: boolean
   LoginLockoutMaxFailures: number

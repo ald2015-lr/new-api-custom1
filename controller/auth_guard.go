@@ -76,12 +76,16 @@ func lookupResetAccount(email string) *model.User {
 // passwordResetRequest collects the outcome of one GET /api/reset_password
 // request; record writes its audit row.
 type passwordResetRequest struct {
-	email       string
-	user        *model.User
-	outcome     string // sent, not_registered, send_failed, cooldown, daily_limit, captcha_failed, invalid_email
-	detail      string // send_failed only: smtp_error, email_ambiguous, lookup_error
-	code        string // refusal code
-	waitSeconds int64
+	email        string
+	user         *model.User
+	outcome      string // sent, not_registered, send_failed, cooldown, daily_limit, captcha_failed, invalid_email
+	detail       string // send_failed only: smtp_error, store_error, email_ambiguous, lookup_error
+	code         string // refusal code
+	waitSeconds  int64
+	linkID       int64  // the stored link (sent, or send_failed with smtp_error)
+	validMinutes int    // validity of that link
+	linkHost     string // host of ServerAddress, when it differs from requestHost
+	requestHost  string
 }
 
 func (request *passwordResetRequest) record(c *gin.Context) {
@@ -105,21 +109,25 @@ func (request *passwordResetRequest) record(c *gin.Context) {
 	if request.waitSeconds > 0 {
 		params["wait_seconds"] = request.waitSeconds
 	}
+	if request.linkID > 0 {
+		params["link_id"], params["valid_minutes"] = request.linkID, request.validMinutes
+	}
+	if request.linkHost != "" {
+		params["link_host"], params["request_host"] = request.linkHost, request.requestHost
+	}
 	recordAuthGuardAudit(c, user, "user.password_reset_request", params, other, request.outcome == "sent")
 }
 
 // recordPasswordResetAudit writes the row of one POST /api/user/reset
 // request: user.password_reset on success, else user.password_reset_failed
-// with the reason (invalid_request, invalid_link, server_error). The new
-// password never enters the row.
-func recordPasswordResetAudit(c *gin.Context, email string, user *model.User, reason string) {
-	isAddress := common.Validate.Var(email, "required,email") == nil
-	if user == nil && reason != "" && isAddress {
-		user = lookupResetAccount(email)
-	}
-	params := map[string]any{}
+// with the reason (invalid_request, malformed, unknown, expired, used,
+// revoked, mismatch, server_error; rows written before reset links were
+// stored in the database say invalid_link). params carries "email", the
+// address the link was mailed to, only when the link is known, so the email
+// filter finds the row; user is the link's account or nil. The token, its
+// hash and the new password never enter the row.
+func recordPasswordResetAudit(c *gin.Context, user *model.User, reason string, params map[string]any) {
 	other := model.AuditOther{UserAgent: c.Request.UserAgent()}
-	newAuditTypedValue(email, auditEmailMaxRunes, isAddress).apply("email", params)
 	action := "user.password_reset"
 	if reason != "" {
 		action = "user.password_reset_failed"
@@ -141,13 +149,15 @@ func recordAuthGuardAudit(c *gin.Context, user *model.User, action string, param
 
 // writePasswordResetLimited answers a reset email request the per-email
 // limit refused (HTTP 200, the code and the seconds to wait). The texts say
-// the email may come late or land in the spam folder, and that only the
-// newest link works, so users stop clicking again.
+// the email may come late or land in the spam folder, and that every link
+// already sent works once until it expires, so users stop asking again.
 func writePasswordResetLimited(c *gin.Context, refusal *middleware.PasswordResetEmailRefusal) {
-	message := common.NewMessage("A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.",
-		map[string]any{"seconds": refusal.WaitSeconds})
+	minutes := passwordResetLinkValidMinutes()
+	message := common.NewMessage("A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. Every link in these emails works once, for {{minutes}} minutes after it was sent.",
+		map[string]any{"seconds": refusal.WaitSeconds, "minutes": minutes})
 	if refusal.Code == middleware.PasswordResetEmailDailyLimitCode {
-		message = common.NewMessage("Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.")
+		message = common.NewMessage("Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. Every link in them works once, for {{minutes}} minutes after it was sent.",
+			map[string]any{"minutes": minutes})
 	}
 	common.ApiErrorStatus(c, http.StatusOK, message, gin.H{"code": refusal.Code, "wait_seconds": refusal.WaitSeconds})
 }

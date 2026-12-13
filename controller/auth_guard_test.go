@@ -11,12 +11,15 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,10 +31,16 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -46,29 +55,30 @@ const (
 // with its default numbers, Turnstile off, and the in-memory limiter with a
 // clock the test moves through now.
 type authGuardTest struct {
-	db     *gorm.DB
-	router *gin.Engine
-	now    *time.Time
-	ip     string // client IP of the requests
+	db       *gorm.DB
+	router   *gin.Engine
+	now      *time.Time
+	ip       string // client IP of the requests
+	location string // the main database (setupManageUserTestDatabase)
 }
 
 func setupAuthGuardTest(t *testing.T) *authGuardTest {
 	t.Helper()
-	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.TwoFABackupCode{}, &model.UserOAuthBinding{}, &model.Option{}))
+	db, location := setupManageUserTestDatabase(t)
+	require.NoError(t, db.AutoMigrate(&model.TwoFABackupCode{}, &model.UserOAuthBinding{}, &model.Option{}, &model.PasswordResetToken{}))
 	previousBools := []*bool{&common.PasswordResetCaptchaEnabled, &common.PasswordResetEmailLimitEnabled, &common.LoginCaptchaEnabled,
 		&common.LoginLockoutEnabled, &common.TurnstileCheckEnabled, &common.PasswordLoginEnabled, &common.PasswordLoginEncryptionEnabled}
 	previousBoolValues := make([]bool, len(previousBools))
 	for i, value := range previousBools {
 		previousBoolValues[i] = *value
 	}
-	previousInts := []*int{&common.PasswordResetEmailCooldownSeconds, &common.PasswordResetEmailDailyMax, &common.LoginLockoutMaxFailures, &common.LoginLockoutMinutes}
+	previousInts := []*int{&common.PasswordResetEmailCooldownSeconds, &common.PasswordResetEmailDailyMax, &common.LoginLockoutMaxFailures, &common.LoginLockoutMinutes, &common.PasswordResetLinkValidMinutes}
 	previousIntValues := make([]int, len(previousInts))
 	for i, value := range previousInts {
 		previousIntValues[i] = *value
 	}
 	common.PasswordResetCaptchaEnabled, common.PasswordResetEmailLimitEnabled = true, true
-	common.PasswordResetEmailCooldownSeconds, common.PasswordResetEmailDailyMax = 120, 5
+	common.PasswordResetEmailCooldownSeconds, common.PasswordResetEmailDailyMax, common.PasswordResetLinkValidMinutes = 120, 5, 30
 	common.LoginCaptchaEnabled, common.LoginLockoutEnabled = true, true
 	common.LoginLockoutMaxFailures, common.LoginLockoutMinutes = 10, 15
 	common.TurnstileCheckEnabled, common.PasswordLoginEnabled, common.PasswordLoginEncryptionEnabled = false, true, false
@@ -98,7 +108,7 @@ func setupAuthGuardTest(t *testing.T) *authGuardTest {
 	}
 	router.GET("/api/audit", viewer, GetAuditLogs)
 	router.GET("/api/audit/self", viewer, GetAuditLogs)
-	return &authGuardTest{db: db, router: router, now: &now, ip: authGuardTestIP}
+	return &authGuardTest{db: db, router: router, now: &now, ip: authGuardTestIP, location: location}
 }
 
 func (env *authGuardTest) advance(d time.Duration) {
@@ -178,30 +188,55 @@ func mailCount(mailbox *securityMailbox, receiver string) int {
 	return len(mailbox.mail[receiver])
 }
 
-// resetMailToken reads the token of the last reset link mailed to receiver.
+// resetLinkPattern is the reset link of a mail: the token only, no address.
+var resetLinkPattern = regexp.MustCompile(`/user/reset\?token=(pr1[0-9a-f]{64})\b`)
+
+// resetMailToken reads the token of the last reset link mailed to receiver
+// (security notices may have arrived after it).
 func resetMailToken(t *testing.T, mailbox *securityMailbox, receiver string) string {
 	t.Helper()
 	mailbox.mutex.Lock()
 	defer mailbox.mutex.Unlock()
 	messages := mailbox.mail[receiver]
-	require.NotEmpty(t, messages, "no reset email delivered to %s", receiver)
-	match := regexp.MustCompile(`token=([0-9a-zA-Z-]+)`).FindStringSubmatch(messages[len(messages)-1])
-	require.Len(t, match, 2)
-	return match[1]
+	for i := len(messages) - 1; i >= 0; i-- {
+		if match := resetLinkPattern.FindStringSubmatch(messages[i]); match != nil {
+			return match[1]
+		}
+	}
+	require.FailNow(t, "no reset link mailed", "receiver %s, %d messages", receiver, len(messages))
+	return ""
+}
+
+// waitForPasswordNotices waits until count "Password updated" security
+// notices reached receiver; they are sent in the background after a reset.
+func waitForPasswordNotices(t *testing.T, mailbox *securityMailbox, receiver string, count int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		mailbox.mutex.Lock()
+		defer mailbox.mutex.Unlock()
+		notices := 0
+		for _, message := range mailbox.mail[receiver] {
+			if strings.Contains(message, "Password updated") {
+				notices++
+			}
+		}
+		return notices >= count
+	}, 10*time.Second, 10*time.Millisecond, "%d security notices to %s", count, receiver)
 }
 
 const (
-	resetCooldownKey = "A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working."
-	resetDailyKey    = "Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working."
+	resetCooldownKey = "A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. Every link in these emails works once, for {{minutes}} minutes after it was sent."
+	resetDailyKey    = "Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. Every link in them works once, for {{minutes}} minutes after it was sent."
 )
 
 func resetCooldownJSON(seconds int) string {
-	message := strings.ReplaceAll(resetCooldownKey, "{{seconds}}", fmt.Sprint(seconds))
-	return fmt.Sprintf(`{"success":false,"code":"PASSWORD_RESET_EMAIL_COOLDOWN","wait_seconds":%d,"message":%q,"message_key":%q,"message_params":{"seconds":%d}}`, seconds, message, resetCooldownKey, seconds)
+	message := strings.NewReplacer("{{seconds}}", fmt.Sprint(seconds), "{{minutes}}", "30").Replace(resetCooldownKey)
+	return fmt.Sprintf(`{"success":false,"code":"PASSWORD_RESET_EMAIL_COOLDOWN","wait_seconds":%d,"message":%q,"message_key":%q,"message_params":{"seconds":%d,"minutes":30}}`, seconds, message, resetCooldownKey, seconds)
 }
 
 func resetDailyJSON(seconds int) string {
-	return fmt.Sprintf(`{"success":false,"code":"PASSWORD_RESET_EMAIL_DAILY_LIMIT","wait_seconds":%d,"message":%q,"message_key":%q}`, seconds, resetDailyKey, resetDailyKey)
+	message := strings.ReplaceAll(resetDailyKey, "{{minutes}}", "30")
+	return fmt.Sprintf(`{"success":false,"code":"PASSWORD_RESET_EMAIL_DAILY_LIMIT","wait_seconds":%d,"message":%q,"message_key":%q,"message_params":{"minutes":30}}`, seconds, message, resetDailyKey)
 }
 
 // The forgot password request checks the captcha, the address and the
@@ -238,7 +273,8 @@ func TestPasswordResetRequestOrderOutcomesAndAudit(t *testing.T) {
 	assert.JSONEq(t, `{"success":true,"message":""}`, registered.Body.String())
 	assert.Equal(t, 1, mailCount(mailbox, "bob@example.com"))
 	row = lastAuthGuardAudit(t, "user.password_reset_request")
-	assert.Equal(t, map[string]any{"email": "bob@example.com", "outcome": "sent"}, row.Params)
+	link := lastResetLink(t, env.db, bob.Id)
+	assert.Equal(t, map[string]any{"email": "bob@example.com", "outcome": "sent", "link_id": float64(link.Id), "valid_minutes": float64(30)}, row.Params)
 	assert.Equal(t, bob.Id, row.UserId)
 	assert.Equal(t, bob.Username, row.Username)
 	assert.Equal(t, common.RoleCommonUser, row.ActorRole)
@@ -298,8 +334,10 @@ func TestPasswordResetRequestOrderOutcomesAndAudit(t *testing.T) {
 	common.SMTPPort = previousPort
 	assert.JSONEq(t, `{"success":true,"message":""}`, response.Body.String())
 	row = lastAuthGuardAudit(t, "user.password_reset_request")
-	assert.Equal(t, map[string]any{"email": "smtp@example.com", "outcome": "send_failed", "detail": "smtp_error"}, row.Params)
+	link = lastResetLink(t, env.db, row.UserId)
+	assert.Equal(t, map[string]any{"email": "smtp@example.com", "outcome": "send_failed", "detail": "smtp_error", "link_id": float64(link.Id), "valid_minutes": float64(30)}, row.Params)
 	assert.NotZero(t, row.UserId)
+	assert.Equal(t, model.PasswordResetRevokedUndelivered, link.RevokeReason, "the link of an unconfirmed mail is revoked")
 	assert.Equal(t, "PASSWORD_RESET_EMAIL_COOLDOWN", gjsonCode(t, env.requestReset("smtp@example.com", solvedCaptcha())))
 
 	// One address on two accounts: no mail, send_failed without an account.
@@ -314,6 +352,14 @@ func TestPasswordResetRequestOrderOutcomesAndAudit(t *testing.T) {
 	// The captcha off: no captcha needed.
 	common.PasswordResetCaptchaEnabled = false
 	assert.JSONEq(t, `{"success":true,"message":""}`, env.requestReset("other@example.com", "").Body.String())
+}
+
+// lastResetLink is the newest stored reset link of the account.
+func lastResetLink(t *testing.T, db *gorm.DB, userID int) model.PasswordResetToken {
+	t.Helper()
+	var link model.PasswordResetToken
+	require.NoError(t, db.Where("user_id = ?", userID).Order("id desc").First(&link).Error)
+	return link
 }
 
 func gjsonCode(t *testing.T, recorder *httptest.ResponseRecorder) string {
@@ -345,15 +391,16 @@ func TestPasswordResetIgnoresCollationVariants(t *testing.T) {
 		assert.Equal(t, "not_registered", row.Params["outcome"], variant)
 		assert.Zero(t, row.UserId, variant)
 
-		// A token for the variant (as an older version mailed) resets nothing.
-		common.RegisterVerificationCodeWithKey(model.NormalizeEmail(variant), "variant-token", common.PasswordResetPurpose)
-		body, err := common.Marshal(map[string]string{"email": variant, "token": "variant-token"})
+		// A well-formed token this database never issued, sent with the
+		// variant address, resets nothing: it is an unknown link, and its
+		// row names neither the address nor an account.
+		body, err := common.Marshal(map[string]string{"email": variant, "token": "pr1" + strings.Repeat("ab", 32)})
 		require.NoError(t, err)
 		response = env.request(http.MethodPost, "/api/user/reset", string(body))
-		assert.JSONEq(t, `{"success":false,"message":"Password reset link is invalid or has expired","message_key":"Password reset link is invalid or has expired"}`, response.Body.String())
+		assert.Equal(t, "PASSWORD_RESET_LINK_INVALID", gjsonCode(t, response))
 		failed := lastAuthGuardAudit(t, "user.password_reset_failed")
-		assert.Equal(t, "invalid_link", failed.Params["reason"])
-		assert.Zero(t, failed.UserId)
+		assert.Equal(t, map[string]any{"reason": "unknown"}, failed.Params, variant)
+		assert.Zero(t, failed.UserId, variant)
 	}
 	var stored model.User
 	require.NoError(t, env.db.First(&stored, bob.Id).Error)
@@ -383,16 +430,19 @@ func TestPasswordResetCompletionAuditsAndEndsTheLock(t *testing.T) {
 	require.Positive(t, wait, "the account is locked")
 	require.Equal(t, "LOGIN_LOCKED", gjsonCode(t, env.login("carol@example.com", authGuardTestPassword, solvedCaptcha())))
 
-	// Failed completions.
+	// Failed completions. A value that is no reset token names no link, so
+	// its row carries no address and belongs to no account, whatever address
+	// the request names.
 	response := env.request(http.MethodPost, "/api/user/reset", `{"email":"carol@example.com","token":"wrong-token"}`)
-	assert.JSONEq(t, `{"success":false,"message":"Password reset link is invalid or has expired","message_key":"Password reset link is invalid or has expired"}`, response.Body.String())
+	invalidMessage := "This password reset link is invalid. Open the link from the reset email again, or copy the whole link into the browser's address bar. If it still fails, request a new reset email."
+	assert.JSONEq(t, fmt.Sprintf(`{"success":false,"code":"PASSWORD_RESET_LINK_INVALID","message":%q,"message_key":%q}`, invalidMessage, invalidMessage), response.Body.String())
 	row := lastAuthGuardAudit(t, "user.password_reset_failed")
-	assert.Equal(t, map[string]any{"email": "carol@example.com", "reason": "invalid_link"}, row.Params)
-	assert.Equal(t, carol.Id, row.UserId)
+	assert.Equal(t, map[string]any{"reason": "malformed", "token_length": float64(11)}, row.Params)
+	assert.Zero(t, row.UserId)
 	assert.False(t, row.Success)
-	assert.Equal(t, "Password reset through the email link failed for carol@example.com: invalid_link", row.Content)
+	assert.Equal(t, "Password reset through the email link failed for : malformed", row.Content)
 	env.request(http.MethodPost, "/api/user/reset", `{}`)
-	assert.Equal(t, map[string]any{"email": "", "reason": "invalid_request"}, lastAuthGuardAudit(t, "user.password_reset_failed").Params)
+	assert.Equal(t, map[string]any{"reason": "invalid_request"}, lastAuthGuardAudit(t, "user.password_reset_failed").Params)
 	env.request(http.MethodPost, "/api/user/reset", `{"email":`)
 	assert.Equal(t, "invalid_request", lastAuthGuardAudit(t, "user.password_reset_failed").Params["reason"])
 	assert.Len(t, authGuardAudits(t, "user.password_reset_failed"), 3)
@@ -402,15 +452,23 @@ func TestPasswordResetCompletionAuditsAndEndsTheLock(t *testing.T) {
 	// The email link: success, a row, and the lock is gone.
 	require.JSONEq(t, `{"success":true,"message":""}`, env.requestReset("carol@example.com", "").Body.String())
 	token := resetMailToken(t, mailbox, "carol@example.com")
-	response = env.request(http.MethodPost, "/api/user/reset", fmt.Sprintf(`{"email":"carol@example.com","token":%q}`, token))
+	link := lastResetLink(t, env.db, carol.Id)
+	response = env.request(http.MethodPost, "/api/user/reset", fmt.Sprintf(`{"token":%q}`, token))
 	var reset struct {
 		Success bool   `json:"success"`
 		Data    string `json:"data"`
+		Email   string `json:"email"`
 	}
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &reset))
 	require.True(t, reset.Success, response.Body.String())
+	assert.Equal(t, "carol@example.com", reset.Email, "the page shows the address to sign in with")
+	waitForPasswordNotices(t, mailbox, "carol@example.com", 1)
 	row = lastAuthGuardAudit(t, "user.password_reset")
-	assert.Equal(t, map[string]any{"email": "carol@example.com"}, row.Params)
+	assert.Equal(t, "carol@example.com", row.Params["email"])
+	assert.Equal(t, float64(link.Id), row.Params["link_id"])
+	assert.Contains(t, row.Params, "age_seconds")
+	assert.NotContains(t, row.Params, "cleaned")
+	assert.NotContains(t, row.Params, "post_commit_error")
 	assert.Equal(t, carol.Id, row.UserId)
 	assert.True(t, row.Success)
 	assert.Equal(t, model.AuditCategoryLogin, row.Category)
@@ -424,11 +482,14 @@ func TestPasswordResetCompletionAuditsAndEndsTheLock(t *testing.T) {
 	response = env.login("reset-carol", reset.Data, solvedCaptcha())
 	assert.True(t, loginSucceeded(t, response), "the new password signs in at once: %s", response.Body.String())
 
-	// The link is single use: sending its token again resets nothing and is
-	// audited like any invalid link.
+	// The link is single use: sending its token again resets nothing and
+	// says the link was used.
 	response = env.request(http.MethodPost, "/api/user/reset", fmt.Sprintf(`{"email":"carol@example.com","token":%q}`, token))
-	assert.JSONEq(t, `{"success":false,"message":"Password reset link is invalid or has expired","message_key":"Password reset link is invalid or has expired"}`, response.Body.String())
-	assert.Equal(t, map[string]any{"email": "carol@example.com", "reason": "invalid_link"}, lastAuthGuardAudit(t, "user.password_reset_failed").Params)
+	assert.Equal(t, "PASSWORD_RESET_LINK_USED", gjsonCode(t, response))
+	row = lastAuthGuardAudit(t, "user.password_reset_failed")
+	assert.Equal(t, "used", row.Params["reason"])
+	assert.Equal(t, "carol@example.com", row.Params["email"])
+	assert.Equal(t, carol.Id, row.UserId)
 	var stored model.User
 	require.NoError(t, env.db.First(&stored, carol.Id).Error)
 	assert.True(t, common.ValidatePasswordAndHash(reset.Data, stored.Password), "a replayed link does not set another password")
@@ -440,7 +501,455 @@ func TestPasswordResetCompletionAuditsAndEndsTheLock(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, string(encoded), reset.Data, "the new password never enters an audit row")
 		assert.NotContains(t, string(encoded), token, "the reset token never enters an audit row")
+		assert.NotContains(t, string(encoded), link.TokenHash, "nor does its hash")
 	}
+}
+
+// resetAnswer is the body of POST /api/user/reset.
+type resetAnswer struct {
+	Success      bool   `json:"success"`
+	Message      string `json:"message"`
+	MessageKey   string `json:"message_key"`
+	Code         string `json:"code"`
+	Data         string `json:"data"`
+	Email        string `json:"email"`
+	UsedAt       int64  `json:"used_at"`
+	RevokeReason string `json:"revoke_reason"`
+}
+
+func (env *authGuardTest) redeemReset(t *testing.T, token string) resetAnswer {
+	t.Helper()
+	body, err := common.Marshal(map[string]string{"token": token})
+	require.NoError(t, err)
+	recorder := env.request(http.MethodPost, "/api/user/reset", string(body))
+	var answer resetAnswer
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &answer), recorder.Body.String())
+	return answer
+}
+
+// mailResetLink asks for a reset email (captcha and per-email limit off) and
+// returns the token of the link it carried.
+func (env *authGuardTest) mailResetLink(t *testing.T, mailbox *securityMailbox, email string) string {
+	t.Helper()
+	require.JSONEq(t, `{"success":true,"message":""}`, env.requestReset(email, "").Body.String())
+	return resetMailToken(t, mailbox, email)
+}
+
+// reopenDatabase opens the main database again, as a restarted server does,
+// and makes the handlers use it until the test ends.
+func (env *authGuardTest) reopenDatabase(t *testing.T) {
+	t.Helper()
+	var dialector gorm.Dialector
+	switch os.Getenv("TEST_MANAGE_USER_DIALECT") {
+	case "mysql":
+		dialector = mysql.Open(env.location)
+	case "postgres":
+		dialector = postgres.Open(env.location)
+	default:
+		dialector = sqlite.Open(env.location)
+	}
+	db, err := gorm.Open(dialector, &gorm.Config{})
+	require.NoError(t, err)
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	if model.LOG_DB == model.DB {
+		model.LOG_DB = db
+	}
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+}
+
+// setResetLinkColumns changes the stored link of a token, as time or a
+// skipped write would have left it.
+func (env *authGuardTest) setResetLinkColumns(t *testing.T, token string, columns map[string]any) {
+	t.Helper()
+	result := env.db.Model(&model.PasswordResetToken{}).Where("token_hash = ?", fmt.Sprintf("%x", sha256.Sum256([]byte(token)))).Updates(columns)
+	require.NoError(t, result.Error)
+	require.EqualValues(t, 1, result.RowsAffected)
+}
+
+// serializeSQLiteWriters makes the SQLite test database (opened without the
+// busy timeout and BEGIN IMMEDIATE that production uses) queue concurrent
+// transactions on one connection instead of failing them with "database is
+// locked"; MySQL and PostgreSQL run them concurrently.
+func serializeSQLiteWriters(t *testing.T) {
+	t.Helper()
+	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return
+	}
+	sqlDB, err := model.DB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.SetMaxOpenConns(0) })
+}
+
+// concurrentResets sends two redeems of the token at once and returns the
+// codes of the answers ("" for a success).
+func (env *authGuardTest) concurrentResets(t *testing.T, token string) []string {
+	t.Helper()
+	body, err := common.Marshal(map[string]string{"token": token})
+	require.NoError(t, err)
+	start := make(chan struct{})
+	bodies := make(chan string, 2)
+	for range 2 {
+		go func() {
+			<-start
+			bodies <- env.request(http.MethodPost, "/api/user/reset", string(body)).Body.String()
+		}()
+	}
+	close(start)
+	codes := make([]string, 0, 2)
+	for range 2 {
+		var answer resetAnswer
+		raw := <-bodies
+		require.NoError(t, common.UnmarshalJsonStr(raw, &answer), raw)
+		require.True(t, answer.Success || answer.Code != "", raw)
+		codes = append(codes, answer.Code)
+	}
+	slices.Sort(codes)
+	return codes
+}
+
+const (
+	resetExpiredMessage = "This password reset link has expired. Please request a new reset email."
+	resetUsedMessage    = "This password reset link has already been used, so the password was already reset. If you did not save the new password, request a new reset email."
+	resetOtherLinkText  = "The password was already reset with another reset link, so this link no longer works. If you did not save the new password, request a new reset email."
+	resetChangedText    = "This password reset link no longer works because the account password was changed after it was sent. Request a new reset email if you still need one."
+	resetSupersededText = "This password reset link was replaced by newer reset emails. Use the link in one of the newest emails."
+	resetInvalidMessage = "This password reset link is invalid. Open the link from the reset email again, or copy the whole link into the browser's address bar. If it still fails, request a new reset email."
+	resetServerMessage  = "The password could not be reset because of a server error. The link still works: try again in a moment."
+)
+
+// A reset link keeps working until it is used or expires, across restarts
+// and newer requests; a password or address change ends it. Each refusal
+// has its own answer and audit reason, and no refusal costs a password hash.
+// Runs on the database TEST_MANAGE_USER_DIALECT selects.
+func TestPasswordResetLinkLifecycle(t *testing.T) {
+	setup := func(t *testing.T) (*authGuardTest, *securityMailbox, *model.User) {
+		env := setupAuthGuardTest(t)
+		mailbox := newSecurityMailbox(t)
+		common.PasswordResetCaptchaEnabled, common.PasswordResetEmailLimitEnabled = false, false
+		return env, mailbox, createAuthGuardUser(t, env.db, "link-dana", "dana@example.com", common.RoleCommonUser)
+	}
+
+	t.Run("a link survives a restart", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		env.reopenDatabase(t)
+		answer := env.redeemReset(t, token)
+		require.True(t, answer.Success, answer.Message)
+		assert.Equal(t, "dana@example.com", answer.Email)
+		assert.True(t, loginSucceeded(t, env.login("link-dana", answer.Data, solvedCaptcha())))
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+	})
+
+	t.Run("an earlier link works after a newer request and ends the newer one", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		first := env.mailResetLink(t, mailbox, dana.Email)
+		second := env.mailResetLink(t, mailbox, dana.Email)
+		require.NotEqual(t, first, second)
+		answer := env.redeemReset(t, first)
+		require.True(t, answer.Success, answer.Message)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		answer = env.redeemReset(t, second)
+		assert.Equal(t, resetAnswer{Message: resetOtherLinkText, MessageKey: resetOtherLinkText, Code: "PASSWORD_RESET_LINK_REVOKED", RevokeReason: "reset_by_other_link"}, answer)
+		row := lastAuthGuardAudit(t, "user.password_reset_failed")
+		assert.Equal(t, "revoked", row.Params["reason"])
+		assert.Equal(t, "reset_by_other_link", row.Params["revoke_reason"])
+		assert.Equal(t, "dana@example.com", row.Params["email"])
+		assert.Equal(t, dana.Id, row.UserId)
+	})
+
+	t.Run("a second submit is answered as used", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		require.True(t, env.redeemReset(t, token).Success)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		var reset model.User
+		require.NoError(t, env.db.First(&reset, dana.Id).Error)
+		answer := env.redeemReset(t, token)
+		assert.Equal(t, "PASSWORD_RESET_LINK_USED", answer.Code)
+		assert.Equal(t, resetUsedMessage, answer.MessageKey)
+		assert.Positive(t, answer.UsedAt)
+		assert.False(t, answer.Success)
+		assert.Empty(t, answer.Data)
+		var after model.User
+		require.NoError(t, env.db.First(&after, dana.Id).Error)
+		assert.Equal(t, reset.Password, after.Password, "a used link sets no other password")
+		row := lastAuthGuardAudit(t, "user.password_reset_failed")
+		assert.Equal(t, "used", row.Params["reason"])
+		assert.Equal(t, "dana@example.com", row.Params["email"])
+		assert.Contains(t, row.Params, "used_seconds_ago")
+		assert.Equal(t, dana.Id, row.UserId)
+		assert.Equal(t, "Password reset through the email link failed for dana@example.com: used", row.Content)
+	})
+
+	t.Run("of two concurrent submits one resets and the other is answered as used", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		serializeSQLiteWriters(t)
+		assert.Equal(t, []string{"", "PASSWORD_RESET_LINK_USED"}, env.concurrentResets(t, token))
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+	})
+
+	t.Run("an expired link is answered as expired", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		env.setResetLinkColumns(t, token, map[string]any{"created_at": time.Now().Unix() - 1801, "expires_at": time.Now().Unix() - 1})
+		answer := env.redeemReset(t, token)
+		assert.Equal(t, resetAnswer{Message: resetExpiredMessage, MessageKey: resetExpiredMessage, Code: "PASSWORD_RESET_LINK_EXPIRED"}, answer)
+		row := lastAuthGuardAudit(t, "user.password_reset_failed")
+		assert.Equal(t, "expired", row.Params["reason"])
+		assert.Equal(t, float64(30), row.Params["valid_minutes"])
+		assert.Contains(t, row.Params, "age_seconds")
+		assert.Equal(t, "dana@example.com", row.Params["email"])
+		assert.Equal(t, dana.Id, row.UserId)
+	})
+
+	t.Run("a password change ends the links sent before it", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		_, err := model.ResetUserPasswordByEmailUser(dana.Email, "AnotherPass123!")
+		require.NoError(t, err)
+		for range 2 { // the second answer comes from the revoked row
+			answer := env.redeemReset(t, token)
+			assert.Equal(t, resetAnswer{Message: resetChangedText, MessageKey: resetChangedText, Code: "PASSWORD_RESET_LINK_REVOKED", RevokeReason: "password_changed"}, answer)
+		}
+		assert.Equal(t, "password_changed", lastAuthGuardAudit(t, "user.password_reset_failed").Params["revoke_reason"])
+
+		// Two links; after a reset through the first, the second is ended
+		// with its own reason even when the revoke after the reset was
+		// skipped: the password it was sent for is gone.
+		first := env.mailResetLink(t, mailbox, dana.Email)
+		second := env.mailResetLink(t, mailbox, dana.Email)
+		require.True(t, env.redeemReset(t, first).Success)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		env.setResetLinkColumns(t, second, map[string]any{"revoked_at": 0, "revoke_reason": ""})
+		assert.Equal(t, "reset_by_other_link", env.redeemReset(t, second).RevokeReason)
+	})
+
+	t.Run("an address change or a deleted account makes the link invalid", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", dana.Id).Update("email", "dana.new@example.com").Error)
+		answer := env.redeemReset(t, token)
+		assert.Equal(t, resetAnswer{Message: resetInvalidMessage, MessageKey: resetInvalidMessage, Code: "PASSWORD_RESET_LINK_INVALID"}, answer)
+		row := lastAuthGuardAudit(t, "user.password_reset_failed")
+		assert.Equal(t, map[string]any{"reason": "mismatch", "detail": "email_changed", "email": "dana@example.com", "link_id": row.Params["link_id"]}, row.Params)
+		assert.Equal(t, dana.Id, row.UserId)
+
+		erin := createAuthGuardUser(t, env.db, "link-erin", "erin@example.com", common.RoleCommonUser)
+		token = env.mailResetLink(t, mailbox, erin.Email)
+		require.NoError(t, env.db.Delete(&model.User{}, erin.Id).Error)
+		assert.Equal(t, "PASSWORD_RESET_LINK_INVALID", env.redeemReset(t, token).Code)
+		row = lastAuthGuardAudit(t, "user.password_reset_failed")
+		assert.Equal(t, "mismatch", row.Params["reason"])
+		assert.Equal(t, "account_missing", row.Params["detail"])
+		assert.Equal(t, erin.Id, row.UserId)
+		assert.Zero(t, row.ActorRole, "the role of a deleted account is unknown, so the row stays root-only")
+	})
+
+	t.Run("a database error keeps the link working", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		require.NoError(t, env.db.Callback().Update().Before("gorm:update").Register("test:reset_outage", func(tx *gorm.DB) {
+			if tx.Statement.Table == "users" {
+				_ = tx.AddError(errors.New("simulated database outage"))
+			}
+		}))
+		answer := env.redeemReset(t, token)
+		require.NoError(t, env.db.Callback().Update().Remove("test:reset_outage"))
+		assert.Equal(t, resetAnswer{Message: resetServerMessage, MessageKey: resetServerMessage, Code: "PASSWORD_RESET_SERVER_ERROR"}, answer)
+		row := lastAuthGuardAudit(t, "user.password_reset_failed")
+		assert.Equal(t, "server_error", row.Params["reason"])
+		assert.Equal(t, "dana@example.com", row.Params["email"])
+		assert.Equal(t, dana.Id, row.UserId)
+		answer = env.redeemReset(t, token)
+		require.True(t, answer.Success, answer.Message)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+	})
+
+	t.Run("a damaged link works while the token is intact", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		for i, damage := range []func(string) string{
+			func(token string) string { return token + "'" },
+			func(token string) string { return token + "。" },
+			func(token string) string { return token[:30] + "\r\n" + token[30:] },
+			func(token string) string { return " " + strings.ToUpper(token) + "&amp;" },
+		} {
+			token := env.mailResetLink(t, mailbox, dana.Email)
+			answer := env.redeemReset(t, damage(token))
+			require.True(t, answer.Success, "damage %d: %s", i, answer.Message)
+			assert.Equal(t, true, lastAuthGuardAudit(t, "user.password_reset").Params["cleaned"], "damage %d", i)
+		}
+		waitForPasswordNotices(t, mailbox, dana.Email, 4)
+
+		answer := env.redeemReset(t, "pr1"+strings.Repeat("0f", 32))
+		assert.Equal(t, "PASSWORD_RESET_LINK_INVALID", answer.Code)
+		assert.Equal(t, map[string]any{"reason": "unknown"}, lastAuthGuardAudit(t, "user.password_reset_failed").Params)
+		// A link mailed before the upgrade (32 hex characters) has expired
+		// as far as the user is concerned.
+		answer = env.redeemReset(t, "0123456789abcdef0123456789abcdef")
+		assert.Equal(t, "PASSWORD_RESET_LINK_EXPIRED", answer.Code)
+		assert.Equal(t, map[string]any{"reason": "malformed", "detail": "legacy_link", "token_length": float64(32)}, lastAuthGuardAudit(t, "user.password_reset_failed").Params)
+		answer = env.redeemReset(t, "")
+		assert.Equal(t, "Invalid parameters", answer.Message)
+		assert.Equal(t, "invalid_request", lastAuthGuardAudit(t, "user.password_reset_failed").Params["reason"])
+	})
+
+	t.Run("no password is hashed before a link is known to be usable", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		used := env.mailResetLink(t, mailbox, dana.Email)
+		require.True(t, env.redeemReset(t, used).Success)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		expired := env.mailResetLink(t, mailbox, dana.Email)
+		env.setResetLinkColumns(t, expired, map[string]any{"created_at": time.Now().Unix() - 1801, "expires_at": time.Now().Unix() - 1})
+		live := env.mailResetLink(t, mailbox, dana.Email)
+		// Hashing fails from here on, so an answer that is not a server
+		// error proves no hash was computed for it.
+		t.Setenv("ACCOUNT_PASSWORD_HASH_ALGORITHM", "unsupported")
+		assert.Equal(t, "PASSWORD_RESET_LINK_USED", env.redeemReset(t, used).Code)
+		assert.Equal(t, "PASSWORD_RESET_LINK_EXPIRED", env.redeemReset(t, expired).Code)
+		assert.Equal(t, "PASSWORD_RESET_LINK_INVALID", env.redeemReset(t, "pr1"+strings.Repeat("1e", 32)).Code)
+		assert.Equal(t, "PASSWORD_RESET_SERVER_ERROR", env.redeemReset(t, live).Code)
+		require.NoError(t, os.Setenv("ACCOUNT_PASSWORD_HASH_ALGORITHM", ""))
+		require.True(t, env.redeemReset(t, live).Success, "the link still works after the server error")
+		waitForPasswordNotices(t, mailbox, dana.Email, 2)
+	})
+
+	t.Run("only the newest five links of an account stay usable", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		tokens := make([]string, 6)
+		for i := range tokens {
+			tokens[i] = env.mailResetLink(t, mailbox, dana.Email)
+		}
+		var usable int64
+		require.NoError(t, env.db.Model(&model.PasswordResetToken{}).Where("user_id = ? AND used_at = 0 AND revoked_at = 0", dana.Id).Count(&usable).Error)
+		assert.EqualValues(t, 5, usable)
+		assert.Equal(t, resetAnswer{Message: resetSupersededText, MessageKey: resetSupersededText, Code: "PASSWORD_RESET_LINK_REVOKED", RevokeReason: "superseded"}, env.redeemReset(t, tokens[0]))
+		require.True(t, env.redeemReset(t, tokens[1]).Success, "the oldest of the newest five")
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+	})
+
+	t.Run("an unknown link gets the same answer whatever address it names", func(t *testing.T) {
+		env, _, dana := setup(t)
+		unknown := "pr1" + strings.Repeat("cd", 32)
+		registered := env.request(http.MethodPost, "/api/user/reset", fmt.Sprintf(`{"email":%q,"token":%q}`, dana.Email, unknown))
+		unregistered := env.request(http.MethodPost, "/api/user/reset", fmt.Sprintf(`{"email":"ghost@example.com","token":%q}`, unknown))
+		assert.Equal(t, registered.Body.String(), unregistered.Body.String())
+		assert.Equal(t, registered.Code, unregistered.Code)
+		rows := authGuardAudits(t, "user.password_reset_failed")
+		require.Len(t, rows, 2)
+		for _, row := range rows {
+			assert.Zero(t, row.UserId, "no row is planted into the account's audit view")
+			assert.Equal(t, map[string]any{"reason": "unknown"}, row.Params)
+		}
+	})
+
+	t.Run("the mail carries the link, its real validity and what happens next", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		previousAddress, previousName := system_setting.ServerAddress, common.SystemName
+		t.Cleanup(func() { system_setting.ServerAddress, common.SystemName = previousAddress, previousName })
+		system_setting.ServerAddress = "https://gateway.example/"
+		common.SystemName = strings.Repeat("Long System Name ", 20)
+		common.PasswordResetLinkValidMinutes = 45
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		mailbox.mutex.Lock()
+		messages := mailbox.mail[dana.Email]
+		message := messages[len(messages)-1]
+		mailbox.mutex.Unlock()
+		assert.Contains(t, message, "href='https://gateway.example/user/reset?token="+token+"'")
+		assert.NotContains(t, message, "email=")
+		assert.Contains(t, message, "The reset link is valid for 45 minutes.")
+		assert.Contains(t, message, "The link works once. Earlier reset emails keep working until they expire")
+		assert.Contains(t, message, "After you confirm on the page, a new password is shown once. Save it before you leave the page.")
+		assert.Contains(t, message, "\nMIME-Version: 1.0\n")
+		for _, line := range strings.Split(message, "\n") {
+			assert.LessOrEqual(t, len(line), 998, "RFC 5322 line length")
+		}
+		link := lastResetLink(t, env.db, dana.Id)
+		assert.EqualValues(t, 45*60, link.ExpiresAt-link.CreatedAt)
+		row := lastAuthGuardAudit(t, "user.password_reset_request")
+		assert.Equal(t, float64(45), row.Params["valid_minutes"])
+		// The links open gateway.example, but the request came to the
+		// test's host: the row says so.
+		assert.Equal(t, "gateway.example", row.Params["link_host"])
+		assert.Equal(t, "example.com", row.Params["request_host"])
+	})
+
+	t.Run("only the hash of a token is stored", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		var rows []map[string]any
+		require.NoError(t, env.db.Table("password_reset_tokens").Find(&rows).Error)
+		require.Len(t, rows, 1)
+		for column, value := range rows[0] {
+			assert.NotContains(t, fmt.Sprint(value), token[3:], column)
+		}
+		link := lastResetLink(t, env.db, dana.Id)
+		assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(token))), link.TokenHash)
+		require.True(t, env.redeemReset(t, token).Success)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		var audits []model.AuditLog
+		require.NoError(t, model.LOG_DB.Find(&audits).Error)
+		for _, audit := range audits {
+			encoded, err := common.Marshal(audit)
+			require.NoError(t, err)
+			assert.NotContains(t, string(encoded), token[3:])
+			assert.NotContains(t, string(encoded), link.TokenHash)
+		}
+	})
+
+	t.Run("the email filter finds the reset rows of an address", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		root := createAuthGuardUser(t, env.db, "root", "root@example.com", common.RoleRootUser)
+		expired := env.mailResetLink(t, mailbox, dana.Email)
+		env.setResetLinkColumns(t, expired, map[string]any{"created_at": time.Now().Unix() - 1801, "expires_at": time.Now().Unix() - 1})
+		require.Equal(t, "PASSWORD_RESET_LINK_EXPIRED", env.redeemReset(t, expired).Code)
+		token := env.mailResetLink(t, mailbox, dana.Email)
+		require.True(t, env.redeemReset(t, token).Success)
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		require.Equal(t, "PASSWORD_RESET_LINK_USED", env.redeemReset(t, token).Code)
+		filtered := env.audits(t, "/api/audit?email=Dana@example.com", root)
+		require.True(t, filtered.Success, filtered.Message)
+		var found []string
+		for _, item := range filtered.Data.Items {
+			entry := item.Action
+			if reason, ok := item.Other.Op.Params["reason"]; ok {
+				entry += ":" + fmt.Sprint(reason)
+			}
+			found = append(found, entry)
+		}
+		slices.Sort(found)
+		assert.Equal(t, []string{"user.password_reset", "user.password_reset_failed:expired", "user.password_reset_failed:used",
+			"user.password_reset_request", "user.password_reset_request"}, found)
+	})
+
+	t.Run("with Redis the same rules hold and a fence failure keeps the link", func(t *testing.T) {
+		env, mailbox, dana := setup(t)
+		server := miniredis.RunT(t)
+		previousRDB := common.RDB
+		common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+		common.RedisEnabled = true
+		t.Cleanup(func() { _ = common.RDB.Close(); common.RDB = previousRDB })
+		first := env.mailResetLink(t, mailbox, dana.Email)
+		second := env.mailResetLink(t, mailbox, dana.Email)
+		server.SetError("ERR fence unavailable")
+		assert.Equal(t, "PASSWORD_RESET_SERVER_ERROR", env.redeemReset(t, first).Code)
+		server.SetError("")
+		require.True(t, env.redeemReset(t, first).Success, "the link still works after the server error")
+		waitForPasswordNotices(t, mailbox, dana.Email, 1)
+		assert.Equal(t, "PASSWORD_RESET_LINK_USED", env.redeemReset(t, first).Code)
+		assert.Equal(t, "reset_by_other_link", env.redeemReset(t, second).RevokeReason)
+		third := env.mailResetLink(t, mailbox, dana.Email)
+		serializeSQLiteWriters(t)
+		assert.Equal(t, []string{"", "PASSWORD_RESET_LINK_USED"}, env.concurrentResets(t, third))
+		waitForPasswordNotices(t, mailbox, dana.Email, 2)
+	})
 }
 
 func (env *authGuardTest) login(identifier string, password string, captcha string) *httptest.ResponseRecorder {
@@ -935,7 +1444,12 @@ func TestAuthGuardAuditVisibilityMaskingAndFilters(t *testing.T) {
 	for _, email := range []string{"kim@example.com", "jimkim@example.com", "kim_x@example.com", "kimax@example.com"} {
 		env.requestReset(email, "")
 	}
-	env.request(http.MethodPost, "/api/user/reset", `{"email":"kim@example.com","token":"wrong"}`)
+	// kim opens a reset link too late: the row names kim's address and
+	// belongs to kim. A value that is no token names no link and no address.
+	expired, _, err := model.IssuePasswordResetToken(kim, time.Minute, time.Now().Add(-2*time.Minute))
+	require.NoError(t, err)
+	env.request(http.MethodPost, "/api/user/reset", fmt.Sprintf(`{"token":%q}`, expired))
+	require.Equal(t, "expired", lastAuthGuardAudit(t, "user.password_reset_failed").Params["reason"])
 	env.request(http.MethodPost, "/api/user/reset", `{"email":"kim_x@example.com","token":"wrong"}`)
 	// Reset inputs that are not addresses: not stored either.
 	env.requestReset("S3cret!pass", "")
@@ -980,12 +1494,10 @@ func TestAuthGuardAuditVisibilityMaskingAndFilters(t *testing.T) {
 	assert.NotEqual(t, loginPrints[0], loginPrints[2], "another value")
 	requests := authGuardAudits(t, "user.password_reset_request")
 	request, failed := requests[4], lastAuthGuardAudit(t, "user.password_reset_failed")
-	for _, row := range []authGuardAudit{request, failed} {
-		assert.Equal(t, "…", row.Params["email"], row.Action)
-		assert.Equal(t, float64(11), row.Params["identifier_length"], row.Action)
-		assert.Regexp(t, fingerprint, row.Params["identifier_fingerprint"], row.Action)
-	}
-	assert.Equal(t, request.Params["identifier_fingerprint"], failed.Params["identifier_fingerprint"], "the same reset input")
+	assert.Equal(t, "…", request.Params["email"])
+	assert.Equal(t, float64(11), request.Params["identifier_length"])
+	assert.Regexp(t, fingerprint, request.Params["identifier_fingerprint"])
+	assert.Equal(t, map[string]any{"reason": "malformed", "token_length": float64(5)}, failed.Params, "the address in the body of an unknown link is not recorded")
 	assert.Equal(t, "kim@example.com", requests[0].Params["email"], "a valid address is kept as typed")
 	assert.NotContains(t, requests[0].Params, "identifier_fingerprint")
 
@@ -1031,7 +1543,7 @@ func TestAuthGuardAuditVisibilityMaskingAndFilters(t *testing.T) {
 		assert.Equal(t, "kim@example.com", item.Other.Op.Params["email"])
 	}
 	escaped := env.audits(t, "/api/audit?email=kim_x@example.com", root)
-	assert.Equal(t, 2, escaped.Data.Total, "an underscore matches itself only, not kimax")
+	assert.Equal(t, 1, escaped.Data.Total, "an underscore matches itself only, not kimax")
 	for _, item := range escaped.Data.Items {
 		assert.Equal(t, "kim_x@example.com", item.Other.Op.Params["email"])
 	}
