@@ -28,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service/fingerprint/judge"
+	"github.com/QuantumNous/new-api/service/fingerprint/quickcheck"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -81,7 +82,8 @@ const (
 	// cap; quick_price_unknown: a name in the regular checks has no known
 	// price (never scheduled); quick_mapping_differs: a name's newest site
 	// reading of the last 7 days found its channels mapping it to another
-	// model; names_not_audited: a name has no check running (a name only
+	// model, or a decorated name in the regular checks is mapped to a model
+	// of another identity (never scheduled); names_not_audited: a name has no check running (a name only
 	// waiting for its baseline with quick checks off included);
 	// deep_off_inconsistent: a mismatch confirmed by deep comparison is
 	// still shown while deep comparison is off.
@@ -554,6 +556,35 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		return o, err
 	}
 	o.QuickCoverage.FreshDays = s.QuickCheckFreshDays
+	// The decorated names in the regular checks (their own claim is not an
+	// exact model) whose channels map them to a recognised model of another
+	// identity: the daily plan skips them (QuickSkipMappingDiffers), so they
+	// are not counted as eligible and root is told before any check ran.
+	// One channel lookup per audit group, for those names only.
+	decorated := map[string][]string{}
+	decoratedSeen := map[[2]string]bool{}
+	for i := range snapshot.targets {
+		t := &snapshot.targets[i]
+		h := histories[t.PublicName]
+		key := [2]string{auditGroup(t), t.PublicName}
+		if !t.QuickCheck || h.kind != quickNameSupported || quickcheck.NewClaim(h.nameReal).Exact() || decoratedSeen[key] {
+			continue
+		}
+		decoratedSeen[key] = true
+		decorated[key[0]] = append(decorated[key[0]], t.PublicName)
+	}
+	mappedAway := map[[2]string]bool{}
+	for group, names := range decorated {
+		channels, err := quickCheckChannelsOf(group, names)
+		if err != nil {
+			return o, err
+		}
+		for _, name := range names {
+			if qc := quickClaimOf(name, channels[name].upstreams); qc.mappingDiffers && !qc.accusable {
+				mappedAway[[2]string{group, name}] = true
+			}
+		}
+	}
 	priceUnknown, mappingDiffers := false, false
 	seen := map[string]bool{}
 	for i := range snapshot.targets {
@@ -576,6 +607,10 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			continue
 		case quickNameUnsupported:
 			o.QuickCoverage.Unsupported++
+			continue
+		}
+		if mappedAway[[2]string{auditGroup(t), t.PublicName}] {
+			mappingDiffers = true
 			continue
 		}
 		o.QuickCoverage.Eligible++

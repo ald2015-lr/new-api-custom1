@@ -848,13 +848,20 @@ describe('quick-check tab actions', () => {
     )
   })
 
-  it('names why the daily plan leaves out a name whose worst case is above the daily cap', async () => {
+  it('names why the daily plan leaves out a name over the daily cap or mapped to another model', async () => {
     serveSection({
       post: {
         [`${ADMIN}/quick-checks/estimate`]: () =>
           ok(
             estimate({
-              items: [item({ skip: 'over_daily_cap', estimate_usd: 1.65 })],
+              items: [
+                item({ skip: 'over_daily_cap', estimate_usd: 1.65 }),
+                item({
+                  target_id: 9,
+                  public_name: 'gpt-5.5-vip',
+                  skip: 'mapping_differs',
+                }),
+              ],
               planned_names: 0,
             })
           ),
@@ -875,7 +882,11 @@ describe('quick-check tab actions', () => {
         'Costs more than the daily cap in the worst case, so it is not checked automatically'
       )
     ).toBeVisible()
+    expect(
+      screen.getByText('The channels map this name to a different model')
+    ).toBeVisible()
     expect(screen.queryByText('over_daily_cap')).not.toBeInTheDocument()
+    expect(screen.queryByText('mapping_differs')).not.toBeInTheDocument()
   })
 
   it('has no user-page switch for quick findings: they always count on the user page', async () => {

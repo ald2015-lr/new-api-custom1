@@ -25976,6 +25976,43 @@ func TestQuickCheckRunner(t *testing.T) {
 			"the rotation is planned; the names over the cap are not")
 	})
 
+	t.Run("the daily plan: a decorated name its channels map to another model", func(t *testing.T) {
+		_, now := dailyFixture(t, "100")
+		// Channel 8 alone serves both names: it maps gpt-5.5-vip to gpt-5.5
+		// (another identity: no reading can conclude) and gpt-5.5 to gpt-5.4
+		// (an exact name: a finding still accuses).
+		mapping := `{"gpt-5.5-vip":"gpt-5.5","gpt-5.5":"gpt-5.4"}`
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 8).Update("model_mapping", mapping).Error)
+		easyDeps(t, func(d *Deps) {
+			d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) {
+				return []ChannelCandidate{{ID: 8, Type: 1}}, nil
+			}
+		})
+		addTarget(t, "gpt-5.5-vip", true)
+		addTarget(t, "gpt-5.5", true)
+		qc := quickClaimOf("gpt-5.5-vip", []string{"gpt-5.5"})
+		require.Equal(t, [2]bool{false, true}, [2]bool{qc.accusable, qc.mappingDiffers})
+
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		skips := map[string]string{}
+		for _, item := range est.Items {
+			skips[item.PublicName] = item.Skip
+		}
+		assert.Equal(t, map[string]string{"gpt-5.5-vip": QuickSkipMappingDiffers, "gpt-5.5": ""}, skips)
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		assert.Equal(t, []string{"gpt-5.5"}, picked, "a check that can never change the card is not paid for")
+
+		// Root learns why before any check ran.
+		InvalidateConsoleCaches()
+		overview, err := BuildAdminOverviewAt(context.Background(), now, true)
+		require.NoError(t, err)
+		assert.Contains(t, overview.Warnings, OverviewWarningQuickMappingDiffers)
+	})
+
 	t.Run("a day of re-checks only is planned once, and the first plan notifies root once", func(t *testing.T) {
 		f, now := dailyFixture(t, "100")
 		require.NoError(t, i18n.Init())

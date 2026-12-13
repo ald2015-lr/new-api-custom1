@@ -120,6 +120,11 @@ const (
 	// QuickSkipOverDailyCap: the worst case a scheduled check reserves is
 	// above the daily USD cap, so admission would refuse it every day.
 	QuickSkipOverDailyCap = "over_daily_cap"
+	// QuickSkipMappingDiffers: a decorated name (gpt-5.5-vip) its channels
+	// map to a recognised model of another identity: a reading is never
+	// consistent and never accuses, so a scheduled check could not change
+	// its card (deep comparison can check it).
+	QuickSkipMappingDiffers = "mapping_differs"
 )
 
 var (
@@ -634,8 +639,10 @@ type quickActiveKey struct {
 // estimate covers the names in the regular quick checks and the names a
 // re-check is owed (a pending review, a mismatch, a strong reading written
 // before the reading column), judges each by its own claim, skips what a
-// scheduled check could not vouch for, and runs the day's selection
-// (quickPlan) under the daily budget.
+// scheduled check could not vouch for (an alias, an unsupported claim, a
+// decorated name mapped to another identity), could not price or could
+// never be admitted, and runs the day's selection (quickPlan) under the
+// daily budget.
 func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEstimate, error) {
 	s := operation_setting.GetFingerprintSetting()
 	deps := CurrentDeps()
@@ -789,6 +796,8 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 			item.Skip = QuickSkipAliasName
 		case req.Daily && !item.claim.Supported():
 			item.Skip = QuickSkipNotSupported
+		case req.Daily && qc.mappingDiffers && !qc.accusable:
+			item.Skip = QuickSkipMappingDiffers
 		case len(ids) == 0:
 			item.Skip = QuickSkipNoChannel
 		case path == quickcheck.PathSite && accountOf[sub.group] == nil:

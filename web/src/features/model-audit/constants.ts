@@ -642,6 +642,9 @@ export const SKIP_REASONS: CodeTable = {
     labelKey:
       'Costs more than the daily cap in the worst case, so it is not checked automatically',
   },
+  mapping_differs: {
+    labelKey: 'The channels map this name to a different model',
+  },
 }
 
 export const PROPOSAL_BLOCKERS: CodeTable = {
