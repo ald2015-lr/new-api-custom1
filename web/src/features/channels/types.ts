@@ -112,11 +112,14 @@ export interface NovelAIAccountSummary {
   state: NovelAIV5State
   keys_total: number
   keys_enabled: number
+  keys_available: number
   keys_used_up: number
   keys_low: number
   keys_inactive: number
   keys_unknown: number
   keys_unread: number
+  /** Keys on an active subscription below Opus: no V5 allowance. */
+  keys_none: number
   keys_anlas_low: number
   keys_stale_attention: number
   anlas?: number

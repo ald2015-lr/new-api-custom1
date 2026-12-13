@@ -747,6 +747,35 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 	}
 }
 
+// A NovelAI channel's summary counts its enabled keys by state, so the list
+// can tell the Opus keys with V5 allowance from keys below Opus and keys
+// read without usage.
+func TestNovelAIAccountSummaryCountsKeysByState(t *testing.T) {
+	now := time.Unix(1797900000, 0)
+	opus := func(percent float64) NovelAIKeyReading {
+		return NovelAIKeyReading{ReadAt: now.Unix() - 60, Tier: NovelAIOpusTier, Active: true,
+			Usage: &NovelAIUsageReading{Percent: percent}}
+	}
+	scroll := NovelAIKeyReading{ReadAt: now.Unix() - 60, Tier: 2, Active: true}
+	unknown := opus(0)
+	unknown.Usage = nil
+	account := ChannelNovelAIAccount{Keys: map[string]NovelAIKeyReading{
+		"0": opus(50), "1": scroll, "2": unknown, "3": opus(80), "4": scroll,
+	}}
+	encoded, err := common.Marshal(map[string]any{channelNovelAIAccountKey: account})
+	require.NoError(t, err)
+	channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherInfo: string(encoded), ChannelInfo: ChannelInfo{
+		IsMultiKey: true, MultiKeySize: 5, MultiKeyStatusList: map[int]int{4: common.ChannelStatusManuallyDisabled}}}
+
+	summary := NovelAIAccountDetailOf(channel, now).NovelAIAccountSummary
+
+	assert.Equal(t, 4, summary.KeysEnabled)
+	assert.Equal(t, 2, summary.KeysAvailable)
+	assert.Equal(t, 1, summary.KeysNone, "the disabled Scroll key does not count")
+	assert.Equal(t, 1, summary.KeysUnknown)
+	assert.Equal(t, NovelAIV5Unknown, summary.State)
+}
+
 func sortedKeys[V any](values map[string]V) []string {
 	keys := make([]string, 0, len(values))
 	for key := range values {

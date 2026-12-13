@@ -505,11 +505,13 @@ type NovelAIAccountSummary struct {
 	State              string `json:"state"`
 	KeysTotal          int    `json:"keys_total"`
 	KeysEnabled        int    `json:"keys_enabled"`
+	KeysAvailable      int    `json:"keys_available"`
 	KeysUsedUp         int    `json:"keys_used_up"`
 	KeysLow            int    `json:"keys_low"`
 	KeysInactive       int    `json:"keys_inactive"`
 	KeysUnknown        int    `json:"keys_unknown"`
 	KeysUnread         int    `json:"keys_unread"`
+	KeysNone           int    `json:"keys_none"` // below Opus: no V5 allowance
 	KeysAnlasLow       int    `json:"keys_anlas_low"`
 	KeysStaleAttention int    `json:"keys_stale_attention"`
 	Anlas              *int64 `json:"anlas,omitempty"`
@@ -604,6 +606,10 @@ func novelAIAccountSummary(channel *Channel, account ChannelNovelAIAccount, now 
 			worstEnabled, summary.State = rank, view.State
 		}
 		switch view.State {
+		case NovelAIV5Available:
+			summary.KeysAvailable++
+		case NovelAIV5None:
+			summary.KeysNone++
 		case NovelAIV5UsedUp:
 			summary.KeysUsedUp++
 			if view.RecoverAt > 0 && (summary.RecoverAt == 0 || view.RecoverAt < summary.RecoverAt) {

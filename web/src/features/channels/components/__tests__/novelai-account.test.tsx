@@ -78,11 +78,13 @@ function summaryOf(
     state: key.state,
     keys_total: 1,
     keys_enabled: 1,
+    keys_available: key.state === 'available' ? 1 : 0,
     keys_used_up: key.state === 'used_up' ? 1 : 0,
     keys_low: key.state === 'low' ? 1 : 0,
     keys_inactive: key.state === 'inactive' ? 1 : 0,
     keys_unknown: key.state === 'unknown' ? 1 : 0,
     keys_unread: key.state === 'unread' ? 1 : 0,
+    keys_none: key.state === 'none' ? 1 : 0,
     keys_anlas_low: key.anlas_low ? 1 : 0,
     keys_stale_attention: key.stale ? 1 : 0,
     anlas: key.anlas,
@@ -282,7 +284,7 @@ describe('the channel list cell', () => {
     [
       'unknown',
       { state: 'unknown', usage: undefined },
-      ['Opus'],
+      ['Opus', 'V5 unknown'],
       'Opus',
       'V5 allowance unknown; V5 images are priced by their Anlas',
     ],
@@ -321,6 +323,66 @@ describe('the channel list cell', () => {
 
     expect(screen.getByText('V5 used up: 2/5 keys')).toBeInTheDocument()
     expect(screen.getByText('V5 low: 1/5 keys')).toBeInTheDocument()
+  })
+
+  test.each([
+    [
+      'Opus keys with allowance and keys below Opus',
+      { state: 'available', keys_available: 3, keys_none: 2 },
+      ['V5 OK: 3/5 keys', 'Not Opus: 2/5 keys'],
+      'Not an Opus subscription: V5 images always spend Anlas',
+    ],
+    [
+      'only keys below Opus',
+      { state: 'none', keys_available: 0, keys_none: 5 },
+      ['Not Opus: 5/5 keys'],
+      'Not an Opus subscription: V5 images always spend Anlas',
+    ],
+    [
+      'only keys read without usage',
+      { state: 'unknown', keys_available: 0, keys_unknown: 5 },
+      ['V5 unknown: 5/5 keys'],
+      'V5 allowance unknown; V5 images are priced by their Anlas',
+    ],
+  ] as const)(
+    'a multi-key channel of %s counts only the Opus keys with allowance as V5 OK',
+    async (_name, counts, badges, explanation) => {
+      const user = userEvent.setup()
+      renderCell(
+        novelAIChannel(
+          summaryOf(ownerKey, {
+            key: undefined,
+            keys_total: 5,
+            keys_enabled: 5,
+            ...counts,
+          }),
+          { channel_info: { is_multi_key: true, multi_key_size: 5 } }
+        )
+      )
+
+      for (const badge of badges) {
+        expect(screen.getByText(badge)).toBeInTheDocument()
+      }
+      expect(screen.queryByText('V5 OK: 5 keys')).not.toBeInTheDocument()
+      await user.hover(screen.getByText(badges[0]))
+      expect(await screen.findByText(explanation)).toBeInTheDocument()
+    }
+  )
+
+  test('a multi-key channel whose enabled keys all have allowance says V5 OK for all of them', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf(ownerKey, {
+          key: undefined,
+          keys_total: 4,
+          keys_enabled: 3,
+          keys_available: 3,
+        }),
+        { channel_info: { is_multi_key: true, multi_key_size: 4 } }
+      )
+    )
+
+    expect(screen.getByText('V5 OK: 3 keys')).toBeInTheDocument()
   })
 
   test('hidden sensitive data masks the shares and the Anlas but keeps the state', () => {

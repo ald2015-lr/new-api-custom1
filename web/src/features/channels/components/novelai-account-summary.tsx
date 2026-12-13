@@ -95,6 +95,16 @@ export function NovelAIAccountSummaryRow(props: NovelAIAccountSummaryProps) {
     })
   } else {
     badges.push(...multiKeyBadges(summary, t))
+    if (summary.keys_none > 0) {
+      explanation.push(
+        t('Not an Opus subscription: V5 images always spend Anlas')
+      )
+    }
+    if (summary.keys_unknown > 0) {
+      explanation.push(
+        t('V5 allowance unknown; V5 images are priced by their Anlas')
+      )
+    }
     if (summary.keys_unread > 0) {
       explanation.push(
         t('Not read yet: {{count}} keys', { count: summary.keys_unread })
@@ -209,6 +219,8 @@ function singleKeyBadges(
     badges.push(
       <Badge key='state' label={t('Not read yet')} variant='neutral' />
     )
+  } else if (key.state === 'unknown') {
+    badges.push(<Badge key='state' label={t('V5 unknown')} variant='neutral' />)
   }
   // An estimated key's share is from before its refill: the tooltip and the
   // details show it as last read.
@@ -235,7 +247,8 @@ function singleKeyBadges(
 }
 
 // The badges of a multi-key channel: how many enabled keys are used up, low
-// or inactive, or that all are fine.
+// or inactive, or else how many have V5 allowance; and how many are below
+// Opus, read without usage or not read.
 function multiKeyBadges(
   summary: NovelAIAccountSummary,
   t: Translate
@@ -278,12 +291,41 @@ function multiKeyBadges(
       />
     )
   }
-  if (badges.length === 0 && summary.state === 'available') {
+  const available = summary.keys_available
+  if (badges.length === 0 && available > 0) {
     badges.push(
       <Badge
         key='ok'
-        label={t('V5 OK: {{total}} keys', { total })}
+        label={
+          available === total
+            ? t('V5 OK: {{total}} keys', { total })
+            : t('V5 OK: {{count}}/{{total}} keys', { count: available, total })
+        }
         variant='success'
+      />
+    )
+  }
+  if (summary.keys_unknown > 0) {
+    badges.push(
+      <Badge
+        key='unknown'
+        label={t('V5 unknown: {{count}}/{{total}} keys', {
+          count: summary.keys_unknown,
+          total,
+        })}
+        variant='neutral'
+      />
+    )
+  }
+  if (summary.keys_none > 0) {
+    badges.push(
+      <Badge
+        key='none'
+        label={t('Not Opus: {{count}}/{{total}} keys', {
+          count: summary.keys_none,
+          total,
+        })}
+        variant='neutral'
       />
     )
   }
