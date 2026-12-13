@@ -140,8 +140,9 @@ function WindowedFeed(props: FeedLayoutProps) {
   }, [props.items, columns])
 
   // Rows that must stay rendered whatever the scroll position: the row of
-  // the focused card, and the row of a card about to receive focus.
-  const focusedRowRef = useRef(-1)
+  // the focused card, and the row of a card about to receive focus. Card
+  // indexes are kept (not rows), so a column change keeps the right row.
+  const focusedCardRef = useRef(-1)
   const [pendingFocus, setPendingFocus] = useState<number | null>(null)
   const pendingRow =
     pendingFocus === null ? -1 : Math.floor(pendingFocus / columns)
@@ -169,12 +170,16 @@ function WindowedFeed(props: FeedLayoutProps) {
   const rangeExtractor = useCallback(
     (range: Range) => {
       const indexes = new Set(defaultRangeExtractor(range))
-      for (const row of [focusedRowRef.current, pendingRow]) {
+      const focusedRow =
+        focusedCardRef.current < 0
+          ? -1
+          : Math.floor(focusedCardRef.current / columns)
+      for (const row of [focusedRow, pendingRow]) {
         if (row >= 0 && row < range.count) indexes.add(row)
       }
       return [...indexes].sort((a, b) => a - b)
     },
-    [pendingRow]
+    [pendingRow, columns]
   )
 
   const virtualizer = useVirtualizer({
@@ -227,8 +232,7 @@ function WindowedFeed(props: FeedLayoutProps) {
       onFocus={(event) => {
         const card = (event.target as HTMLElement).closest('article')
         if (!card) return
-        const index = Number(card.getAttribute('aria-posinset')) - 1
-        focusedRowRef.current = Math.floor(index / columns)
+        focusedCardRef.current = Number(card.getAttribute('aria-posinset')) - 1
       }}
       className='relative w-full'
       style={{ height: virtualizer.getTotalSize() }}
