@@ -658,6 +658,10 @@ func TestNovelAIUsageFilterSummaryAndDetail(t *testing.T) {
 	assert.Equal(t, []string{"a-used-up", "b-pool", "c-lapsed", "g-refilled"}, names(list("p=1&page_size=20&novelai_v5=attention&sort_by=name&sort_order=asc")))
 	assert.Equal(t, []string{"c-lapsed", "a-used-up"}, names(list("p=1&page_size=2&novelai_v5=attention")))
 	assert.Equal(t, []string{"g-refilled", "b-pool"}, names(list("p=2&page_size=2&novelai_v5=attention")))
+	// A page or page size below 1 lists the first page at the default size.
+	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool"}, names(list("p=-1&page_size=20&novelai_v5=attention")))
+	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool"}, names(list("p=1&page_size=-5&novelai_v5=attention")))
+	assert.Equal(t, []string{"a-used-up"}, names(getChannelJSON(t, SearchChannels, "/api/channel/search?keyword=a-used&novelai_v5=used_up&p=-1&page_size=-5", nil)))
 	assert.Empty(t, names(list("p=1&page_size=20&novelai_v5=attention&status=disabled")))
 	plain := list("p=1&page_size=20")
 	assert.Len(t, names(plain), 7, "without novelai_v5 the list is as before")

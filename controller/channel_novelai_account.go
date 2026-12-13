@@ -388,14 +388,20 @@ func respondNovelAIAttention(c *gin.Context, filter string, search bool) {
 	if c.Query("sort_by") == "" {
 		slices.SortStableFunc(matched, compareNovelAIUrgency)
 	}
+	// GetPageQuery keeps a negative page or page size; like the plain search,
+	// a page below 1 is the first and a size below 1 the default.
 	pageInfo := common.GetPageQuery(c)
-	start := min(pageInfo.GetStartIdx(), len(matched))
-	end := min(start+pageInfo.GetPageSize(), len(matched))
+	page, pageSize := max(pageInfo.GetPage(), 1), pageInfo.GetPageSize()
+	if pageSize < 1 {
+		pageSize = common.ItemsPerPage
+	}
+	start := min((page-1)*pageSize, len(matched))
+	end := min(start+pageSize, len(matched))
 	common.ApiSuccess(c, gin.H{
 		"items":       matched[start:end],
 		"total":       len(matched),
-		"page":        pageInfo.GetPage(),
-		"page_size":   pageInfo.GetPageSize(),
+		"page":        page,
+		"page_size":   pageSize,
 		"type_counts": typeCounts,
 	})
 }
