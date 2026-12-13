@@ -111,8 +111,11 @@ export function NovelAIAccountSummaryRow(props: NovelAIAccountSummaryProps) {
       )
     }
   }
+  // A multi-key channel's soonest refill is of its used-up keys, whatever
+  // its worst state.
+  const usedUp = key ? key.state === 'used_up' : summary.keys_used_up > 0
   const recoverAt = key ? key.recover_at : summary.recover_at
-  if ((key ? key.state : summary.state) === 'used_up' && recoverAt) {
+  if (usedUp && recoverAt) {
     notes.push(
       <span key='recover' className='text-muted-foreground text-xs'>
         {t('Expected back {{when}}', {

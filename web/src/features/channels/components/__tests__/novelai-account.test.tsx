@@ -385,6 +385,30 @@ describe('the channel list cell', () => {
     expect(screen.getByText('V5 OK: 3 keys')).toBeInTheDocument()
   })
 
+  test('a multi-key channel with a lapsed key still says when its used-up keys are expected back', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf(ownerKey, {
+          state: 'inactive',
+          key: undefined,
+          keys_total: 5,
+          keys_enabled: 5,
+          keys_available: 2,
+          keys_inactive: 1,
+          keys_used_up: 2,
+          recover_at: NOW + 3 * 3600,
+        }),
+        { channel_info: { is_multi_key: true, multi_key_size: 5 } }
+      )
+    )
+
+    expect(
+      screen.getByText('Subscription inactive: 1/5 keys')
+    ).toBeInTheDocument()
+    expect(screen.getByText('V5 used up: 2/5 keys')).toBeInTheDocument()
+    expect(screen.getByText('Expected back in 3 hours')).toBeInTheDocument()
+  })
+
   test('hidden sensitive data masks the shares and the Anlas but keeps the state', () => {
     renderCell(
       novelAIChannel(
