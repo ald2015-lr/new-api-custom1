@@ -526,6 +526,23 @@ describe('meta line', () => {
 
     expect(screen.queryByText('Deep comparison')).not.toBeInTheDocument()
   })
+
+  it('has no Deep comparison tag on a relay line, whose deep result is never shown', () => {
+    renderCard({
+      relay: true,
+      deep: true,
+      state: 'relay',
+      reason: '',
+      basis: '',
+    })
+
+    expect(
+      screen.getByText(
+        'This line goes through a relay that adds its own instructions, so this page does not show whether it matches the official model.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Deep comparison')).not.toBeInTheDocument()
+  })
 })
 
 describe('card semantics', () => {

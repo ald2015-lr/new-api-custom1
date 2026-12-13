@@ -62,7 +62,8 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
   const showIndistinguishable =
     item.basis === 'deep' && item.indistinguishable_from.length > 0
   const metaParts: { key: string; node: ReactNode }[] = []
-  if (item.deep) {
+  // A relay line's deep result is never shown here, so no deep tag.
+  if (item.deep && !item.relay) {
     metaParts.push({
       key: 'deep',
       node: (
