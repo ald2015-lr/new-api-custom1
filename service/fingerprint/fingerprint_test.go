@@ -25682,17 +25682,33 @@ func TestQuickCheckRunner(t *testing.T) {
 		consistent := quickcheck.Result{Verdict: quickcheck.VerdictConsistent, Decisive: []string{"tokenizer"}, Abstain: []string{}}
 		qc := quickClaimOf(f.target.PublicName, nil)
 		require.True(t, qc.accusable)
-		publicListCache.Lock()
-		gen := publicListCache.gen
-		publicListCache.Unlock()
+		InvalidatePublicModelSummaries()
+		t.Cleanup(func() {
+			publicListCache.builds.Wait()
+			InvalidatePublicModelSummaries()
+		})
+		stateOf := func(list PublicModelList) string {
+			t.Helper()
+			require.Len(t, list.Items, 1)
+			return list.Items[0].State
+		}
+		before, err := PublicModelSummaries(now)
+		require.NoError(t, err)
+		require.Equal(t, PublicStateNotAudited, stateOf(before))
 		run := &quickRun{q: &rows[0], claim: qc.claim, quick: qc, path: quickcheck.PathSite, set: quickcheck.SetLite, price: f.price}
 		require.NoError(t, run.finish(consistent, nil))
 		row := quickRow(t, rows[0].Id)
 		assert.Equal(t, [3]string{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingConsistent, ""}, [3]string{row.Status, row.Reading, row.AccuseKey})
-		publicListCache.Lock()
-		moved := publicListCache.gen != gen
-		publicListCache.Unlock()
-		assert.True(t, moved, "a succeeded site-path check invalidates the user page's list")
+		// A succeeded site-path check refreshes the user page's list without
+		// making its readers wait for a cold build: the next request gets the
+		// list at once while one background build replaces it.
+		served, err := PublicModelSummaries(now + 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now, PublicStateNotAudited}, [2]any{served.GeneratedAt, stateOf(served)})
+		publicListCache.builds.Wait()
+		served, err = PublicModelSummaries(now + 2)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now + 1, judge.StateConsistent}, [2]any{served.GeneratedAt, stateOf(served)})
 
 		// The channels map the name to another recognised model: a pass
 		// vouches for nothing and is marked in the abstain codes.

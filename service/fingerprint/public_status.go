@@ -392,8 +392,11 @@ var publicListCache struct {
 	// settings are the settings the generation was started with
 	// (publicListSettings): a saved setting moves the generation on.
 	settings string
-	inflight map[uint64]*publicListBuildRun
-	builds   sync.WaitGroup
+	// dirty counts RefreshPublicModelSummaries calls; builtDirty is the
+	// count the value's build started with (a lower one is out of date).
+	dirty, builtDirty uint64
+	inflight          map[uint64]*publicListBuildRun
+	builds            sync.WaitGroup
 }
 
 // publicListSettings are the settings a build reads, as one comparable
@@ -419,12 +422,13 @@ func startPublicListBuildLocked(now int64) *publicListBuildRun {
 	}
 	run := &publicListBuildRun{done: make(chan struct{})}
 	c.inflight[gen] = run
+	dirty := c.dirty
 	c.builds.Go(func() {
 		value, err := buildPublicListRecovered(now)
 		c.Lock()
 		delete(c.inflight, gen)
 		if err == nil && c.gen == gen {
-			c.value, c.builtAt, c.builtGen = &value, now, gen
+			c.value, c.builtAt, c.builtGen, c.builtDirty = &value, now, gen, dirty
 		}
 		c.Unlock()
 		run.value, run.err = value, err
@@ -447,7 +451,8 @@ func buildPublicListRecovered(now int64) (list PublicModelList, err error) {
 
 // PublicModelSummaries returns the shared list of listed site names in
 // problem-first order. A list built for the current generation within a
-// minute is served as it is; one built within two minutes is served at once
+// minute is served as it is; one built within two minutes, or refreshed
+// since its build started (RefreshPublicModelSummaries), is served at once
 // while one background build replaces it; with no list, an older one (an
 // idle node: changes that move no generation here, such as judge updates,
 // other nodes' writes and time passing, must show on its first request), or
@@ -467,7 +472,7 @@ func PublicModelSummaries(now int64) (PublicModelList, error) {
 		}
 		if c.value != nil && c.builtGen == c.gen && now-c.builtAt < publicSummariesMaxStale {
 			value := *c.value
-			if now < c.builtAt || now-c.builtAt >= publicSummariesTTL {
+			if now < c.builtAt || now-c.builtAt >= publicSummariesTTL || c.builtDirty != c.dirty {
 				startPublicListBuildLocked(now)
 			}
 			c.Unlock()
@@ -496,6 +501,18 @@ func PublicModelSummaries(now int64) (PublicModelList, error) {
 		last = &run.value
 	}
 	return *last, nil
+}
+
+// RefreshPublicModelSummaries marks this node's list out of date without
+// making its readers wait: the next request still gets it (while it is
+// younger than publicSummariesMaxStale) and starts one background build. It
+// is for frequent changes that may show a request later, such as a finished
+// site-path quick check: a cold build reads the quick history of the whole
+// retention, and checks can finish every minute or two.
+func RefreshPublicModelSummaries() {
+	publicListCache.Lock()
+	publicListCache.dirty++
+	publicListCache.Unlock()
 }
 
 // InvalidatePublicModelSummaries moves this node's list to a new

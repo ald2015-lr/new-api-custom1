@@ -1965,7 +1965,7 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 		return err
 	}
 	if finished && status == model.FpQuickCheckStatusSucceeded && r.path == quickcheck.PathSite {
-		InvalidatePublicModelSummaries()
+		RefreshPublicModelSummaries()
 		if reading == model.FpQuickReadingFinding {
 			// Best effort: the public state comes from the rows, not from
 			// the notice.
