@@ -116,7 +116,7 @@ function PublicCell(props: { target: AuditTarget; freshDays: number }) {
   const badge = statusBadgeOf(summary)
   const sentence = cardSentence(summary, { locale, now: new Date() })
   return (
-    <div className='flex max-w-md min-w-48 flex-col items-start gap-1'>
+    <div className='flex max-w-md min-w-48 flex-col items-start gap-1 whitespace-normal'>
       <div className='flex flex-wrap items-center gap-1.5'>
         <StatusBadge
           icon={badge.icon ?? undefined}

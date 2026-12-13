@@ -237,6 +237,18 @@ describe('site-name table', () => {
     ).toBeVisible()
   })
 
+  it('wraps a long public sentence inside its column instead of running into the quick-check column', async () => {
+    serve({ targets: [listedTarget()] })
+    renderWithClient(<StatusSection />)
+
+    await screen.findByText('[Build]gemini-3.8-flash')
+    const sentence = within(rowOf('[Build]gemini-3.8-flash')).getByText(
+      'The latest quick check (Dec 10) found nothing that contradicts its claim.'
+    )
+    // Table cells are nowrap; the public cell must turn wrapping back on.
+    expect(sentence.closest('.whitespace-normal')).not.toBeNull()
+  })
+
   it('says when users do not see a name because no check is on', async () => {
     serve({
       targets: [
