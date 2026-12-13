@@ -176,3 +176,21 @@ func TestWebRouterRateLimitSkipsEmbeddedAssets(t *testing.T) {
 	// Assets keep flowing for the same client even after the page budget is spent.
 	assert.Equal(t, http.StatusOK, performWebRequest(engine, "/static/js/app.js", remoteAddr, nil).Code)
 }
+
+// The reset page's address carries the reset token, so its document tells
+// browsers never to send the address to another host as a Referer; other
+// pages keep the browser default.
+func TestWebRouterResetPageSendsNoReferrer(t *testing.T) {
+	engine := newWebRouterTest(t)
+
+	for _, path := range []string{"/user/reset?token=pr1abc", "/reset?token=pr1abc", "/user/reset/"} {
+		response := performWebRequest(engine, path, "192.0.2.15:1234", nil)
+		assert.Equal(t, http.StatusOK, response.Code, path)
+		assert.Equal(t, "no-referrer", response.Header().Get("Referrer-Policy"), path)
+		assert.Equal(t, webRouterTestIndex, response.Body.String(), path)
+	}
+	for _, path := range []string{"/sign-in", "/forgot-password", "/user/reset-other"} {
+		response := performWebRequest(engine, path, "192.0.2.15:1234", nil)
+		assert.Empty(t, response.Header().Get("Referrer-Policy"), path)
+	}
+}

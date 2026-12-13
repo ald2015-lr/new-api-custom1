@@ -67,6 +67,12 @@ func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.Han
 				controller.RelayNotFound(c)
 				return
 			}
+			if page := strings.TrimSuffix(requestPath, "/"); page == "/user/reset" || page == "/reset" {
+				// The address of the reset page carries the reset token: no
+				// browser may send it to another host (the site logo, say)
+				// in a Referer header.
+				c.Header("Referrer-Policy", "no-referrer")
+			}
 			c.Header("Cache-Control", "no-cache")
 			c.Data(http.StatusOK, "text/html; charset=utf-8", assets.IndexPage)
 		},
