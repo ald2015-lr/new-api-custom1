@@ -16,10 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, render, screen, within } from '@testing-library/react'
+import { act, cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import zh from '@/i18n/locales/zh.json'
 
 import { ModelCard } from '../components/model-card'
 import type { PublicModelSummary } from '../types'
@@ -421,6 +423,34 @@ describe('meta line', () => {
       }
     }
   )
+
+  it('writes the Chinese sentences with no space around a day or a vendor name', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 13, 12), toFake: ['Date'] })
+    i18next.addResourceBundle('zhCN', 'translation', zh.translation)
+    await act(() => i18next.changeLanguage('zhCN'))
+    try {
+      renderCard({
+        name: 'gpt-5.5',
+        state: 'pending_review',
+        reason: 'quick_unconfirmed',
+        event_day: '2026-12-10',
+      })
+      expect(
+        screen.getByText(
+          '12月10日的快速检测发现了别的模型的迹象，会换一天再测一次，出结果前不下结论。'
+        )
+      ).toBeInTheDocument()
+
+      cleanup()
+      renderCard({ name: 'glm-5', vendor: 'glm' })
+      expect(
+        screen.getByText('快速检测确认它属于智谱GLM系列，具体型号分辨不了。')
+      ).toBeInTheDocument()
+    } finally {
+      await act(() => i18next.changeLanguage('en'))
+      i18next.removeResourceBundle('zhCN', 'translation')
+    }
+  })
 
   it('formats a day of another year with its year', async () => {
     vi.useFakeTimers({ now: Date.UTC(2026, 11, 13, 12), toFake: ['Date'] })

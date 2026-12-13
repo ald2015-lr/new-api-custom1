@@ -6391,7 +6391,7 @@
     "Quick check supported": "クイックチェック対応",
     "Quick checks": "クイックチェック",
     "Quick checks cannot verify this model yet.": "このモデルはまだクイックチェックで検証できません。",
-    "Quick checks confirm it belongs to the {{vendor}} family; they cannot tell the exact model.": "クイックチェックで {{vendor}} 系列であることは確認できますが、具体的なモデルまでは判別できません。",
+    "Quick checks confirm it belongs to the {{vendor}} family; they cannot tell the exact model.": "クイックチェックで{{vendor}}系列であることは確認できますが、具体的なモデルまでは判別できません。",
     "Quick checks do not support this model yet": "クイックチェックはこのモデルにまだ対応していません",
     "Quick checks found nothing that contradicts its claim ({{n}} in the last {{days}} days).": "クイックチェックでは表示と矛盾する点は見つかっていません（直近 {{days}} 日間で {{n}} 回）。",
     "Quick checks need no official key, and their results count on the user page: a first finding shows as pending review, and only the same finding at least 20 hours later on another day counts as a mismatch. They tell the vendor and, for some models, the generation, but not close models of one vendor; turn on deep comparison for names that need that.": "クイックチェックは公式キー不要で、結果はユーザーページに反映されます。最初の発見は「再審査待ち」と表示され、20 時間以上あけた別の日に同じ発見があった場合だけ不一致とします。提供元と一部のモデルの世代は判別できますが、同じ提供元の近いモデルは区別できません。必要な名前には詳細比較をオンにしてください。",
