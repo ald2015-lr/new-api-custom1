@@ -397,6 +397,25 @@ describe('intro', () => {
     ).not.toBeInTheDocument()
   })
 
+  it('never says every listed model gets a quick check: a name may have deep comparison only', async () => {
+    serve([
+      modelStatus([
+        summary({ name: 'claude-opus-4-7', deep: true, basis: 'deep' }),
+      ]),
+    ])
+    renderPage()
+    await screen.findByRole('article', { name: 'claude-opus-4-7' })
+
+    expect(
+      screen.queryByText(/^Every model gets a quick check/)
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'The quick check needs no official key: it looks at traits such as how text is split into tokens and which model the upstream reports, to tell which vendor a model comes from and, for some models, which generation.'
+      )
+    ).toBeInTheDocument()
+  })
+
   it('says that each model is checked through one user group', async () => {
     serve([modelStatus([summary()])])
     renderPage()

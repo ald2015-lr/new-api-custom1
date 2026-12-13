@@ -46,7 +46,7 @@ export function PageIntro(props: PageIntroProps) {
     <div className='space-y-2'>
       <p>
         {t(
-          'Every model gets a quick check that needs no official key: it looks at traits such as how text is split into tokens and which model the upstream reports, to tell which vendor it comes from and, for some models, which generation.'
+          'The quick check needs no official key: it looks at traits such as how text is split into tokens and which model the upstream reports, to tell which vendor a model comes from and, for some models, which generation.'
         )}
       </p>
       {props.anyDeep && (
