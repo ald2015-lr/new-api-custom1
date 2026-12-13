@@ -9119,7 +9119,6 @@
     "V5 unknown": "V5 chưa rõ",
     "V5 unknown: {{count}}/{{total}} keys": "V5 chưa rõ: {{count}}/{{total}} khóa",
     "V5 used up": "V5 đã hết",
-    "V5 used up, low or subscription inactive": "V5 hết, sắp hết hoặc gói không hoạt động",
     "V5 used up: {{count}}/{{total}} keys": "V5 đã hết: {{count}}/{{total}} khóa",
     "V5: subscription {{percent}}% + purchased {{purchased}}%": "V5: gói {{percent}}% + đã mua {{purchased}}%",
     "Validity": "Hiệu lực",
@@ -9529,6 +9528,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Read failed": "Đọc thất bại",
+    "Read failed: {{count}}/{{total}} keys": "Đọc thất bại: {{count}}/{{total}} khóa",
+    "Last read failed on {{count}} of {{total}} keys; the details show why": "Lần đọc cuối thất bại ở {{count}}/{{total}} khóa; xem lý do trong chi tiết",
+    "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} kênh ({{keys}} khóa) đọc tài khoản thất bại",
+    "Account read failed": "Đọc tài khoản thất bại",
+    "V5 used up or low, subscription inactive, or read failed": "V5 hết hoặc sắp hết, gói không hoạt động hoặc đọc thất bại"
   }
 }

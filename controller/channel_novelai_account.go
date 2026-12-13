@@ -3,6 +3,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -197,9 +198,22 @@ func readNovelAIKey(ctx context.Context, channel *model.Channel, index int, key 
 }
 
 // novelAIFailure is a failed read of update's key for the console, its
-// message without the key.
+// message without the key: the English text and, for a message of the locale
+// files, its key and params for the console to translate.
 func novelAIFailure(update model.NovelAIReadingUpdate, err error, key string) model.NovelAIReadingUpdate {
 	update.Reading = model.NovelAIKeyReading{Error: balanceErrorText(err, key), ErrorAt: time.Now().Unix()}
+	var message *common.Message
+	if !errors.As(err, &message) {
+		return update
+	}
+	params := make(map[string]any, len(message.Params))
+	for name, value := range message.Params {
+		if text, ok := value.(string); ok {
+			value = balanceErrorText(errors.New(text), key)
+		}
+		params[name] = value
+	}
+	update.Reading.ErrorKey, update.Reading.ErrorParams = message.Key, params
 	return update
 }
 
@@ -276,10 +290,12 @@ func recordNovelAIChannelTest(c *gin.Context, channel *model.Channel, key string
 }
 
 // novelAIV5Filters are the values of the novelai_v5 list parameter.
-var novelAIV5Filters = map[string]bool{"attention": true, model.NovelAIV5UsedUp: true, model.NovelAIV5Low: true, model.NovelAIV5Inactive: true}
+var novelAIV5Filters = map[string]bool{"attention": true, model.NovelAIV5UsedUp: true, model.NovelAIV5Low: true,
+	model.NovelAIV5Inactive: true, model.NovelAIV5ReadFailed: true}
 
 // novelAIV5Matches tells a channel summary the filter keeps: one of its
-// enabled keys is used up, low or inactive (any of them for attention).
+// enabled keys is used up, low or inactive, or its last read failed (any of
+// them for attention).
 func novelAIV5Matches(summary *model.NovelAIAccountSummary, filter string) bool {
 	if summary == nil {
 		return false
@@ -291,8 +307,10 @@ func novelAIV5Matches(summary *model.NovelAIAccountSummary, filter string) bool 
 		return summary.KeysLow > 0
 	case model.NovelAIV5Inactive:
 		return summary.KeysInactive > 0
+	case model.NovelAIV5ReadFailed:
+		return summary.KeysReadFailed > 0
 	}
-	return summary.KeysUsedUp+summary.KeysLow+summary.KeysInactive > 0
+	return summary.KeysUsedUp+summary.KeysLow+summary.KeysInactive+summary.KeysReadFailed > 0
 }
 
 // compareNovelAIUrgency orders channels by how urgently their keys need
@@ -419,6 +437,8 @@ type novelAIUsage struct {
 	InactiveChannels   int                     `json:"inactive_channels"`
 	InactiveKeys       int                     `json:"inactive_keys"`
 	UnknownKeys        int                     `json:"unknown_keys"`
+	ReadFailedChannels int                     `json:"read_failed_channels"`
+	ReadFailedKeys     int                     `json:"read_failed_keys"`
 	UnreadKeys         int                     `json:"unread_keys"`
 	AnlasLowKeys       int                     `json:"anlas_low_keys"`
 	StaleAttentionKeys int                     `json:"stale_attention_keys"`
@@ -449,6 +469,8 @@ func GetNovelAIUsage(c *gin.Context) {
 		usage.LowKeys += summary.KeysLow
 		usage.InactiveKeys += summary.KeysInactive
 		usage.UnknownKeys += summary.KeysUnknown
+		usage.ReadFailedKeys += summary.KeysReadFailed
+		usage.ReadFailedChannels += min(summary.KeysReadFailed, 1)
 		usage.UnreadKeys += summary.KeysUnread
 		usage.AnlasLowKeys += summary.KeysAnlasLow
 		usage.StaleAttentionKeys += summary.KeysStaleAttention

@@ -54,7 +54,10 @@ const (
 	// NovelAIV5None is an active subscription below Opus: V5 images always
 	// spend Anlas.
 	NovelAIV5None = "none"
-	// NovelAIV5Unread is a key without a reading.
+	// NovelAIV5ReadFailed is a key never read whose last read failed, such
+	// as one NovelAI refuses (401): nothing is known of its account.
+	NovelAIV5ReadFailed = "read_failed"
+	// NovelAIV5Unread is a key without a reading or a failed read.
 	NovelAIV5Unread = "unread"
 )
 
@@ -103,9 +106,13 @@ type NovelAIKeyReading struct {
 	InactiveSince      int64 `json:"inactive_since,omitempty"`
 	InactiveNotifiedAt int64 `json:"inactive_notified_at,omitempty"`
 
-	// Error is the last failed read, without the key.
-	Error   string `json:"error,omitempty"`
-	ErrorAt int64  `json:"error_at,omitempty"`
+	// Error is the last failed read in English, without the key; ErrorKey
+	// and ErrorParams are the same message for the console to translate,
+	// when it is one of the locale files.
+	Error       string         `json:"error,omitempty"`
+	ErrorAt     int64          `json:"error_at,omitempty"`
+	ErrorKey    string         `json:"error_key,omitempty"`
+	ErrorParams map[string]any `json:"error_params,omitempty"`
 }
 
 // ChannelNovelAIAccount is the other_info member novelai_account: the last
@@ -121,6 +128,8 @@ type ChannelNovelAIAccount struct {
 // used_up is the relay's rule for V5 images that are not free.
 func NovelAIV5State(r *NovelAIKeyReading) string {
 	switch {
+	case r != nil && r.ReadAt == 0 && r.Error != "":
+		return NovelAIV5ReadFailed
 	case r == nil || r.ReadAt == 0:
 		return NovelAIV5Unread
 	case !r.Active:
@@ -149,13 +158,14 @@ func novelAIEffectiveState(r *NovelAIKeyReading, now time.Time) (state string, e
 
 // novelAIStateRanks orders the states from the most urgent down.
 var novelAIStateRanks = map[string]int{
-	NovelAIV5Inactive:  6,
-	NovelAIV5UsedUp:    5,
-	NovelAIV5Low:       4,
-	NovelAIV5Unknown:   3,
-	NovelAIV5Unread:    2,
-	NovelAIV5Available: 1,
-	NovelAIV5None:      0,
+	NovelAIV5Inactive:   7,
+	NovelAIV5UsedUp:     6,
+	NovelAIV5Low:        5,
+	NovelAIV5ReadFailed: 4,
+	NovelAIV5Unknown:    3,
+	NovelAIV5Unread:     2,
+	NovelAIV5Available:  1,
+	NovelAIV5None:       0,
 }
 
 // NovelAIV5StateRank is how urgent a state is, higher first.
@@ -298,7 +308,7 @@ func UpdateChannelNovelAIAccount(channelID int, updates []NovelAIReadingUpdate, 
 				next = update.Reading
 				next.UsedUpSince, next.UsedUpNotifiedAt = old.UsedUpSince, old.UsedUpNotifiedAt
 				next.InactiveSince, next.InactiveNotifiedAt = old.InactiveSince, old.InactiveNotifiedAt
-				next.Error, next.ErrorAt = "", 0
+				next.Error, next.ErrorAt, next.ErrorKey, next.ErrorParams = "", 0, "", nil
 				readOK = true
 				anlasRead = anlasRead || next.Anlas != nil
 			default:
@@ -306,6 +316,7 @@ func UpdateChannelNovelAIAccount(channelID int, updates []NovelAIReadingUpdate, 
 					continue
 				}
 				next.Error, next.ErrorAt = update.Reading.Error, update.Reading.ErrorAt
+				next.ErrorKey, next.ErrorParams = update.Reading.ErrorKey, update.Reading.ErrorParams
 				if failure == "" {
 					failure = update.Reading.Error
 				}
@@ -495,6 +506,8 @@ type NovelAIKeyView struct {
 	RecoverAt      int64                `json:"recover_at,omitempty"`
 	Error          string               `json:"error,omitempty"`
 	ErrorAt        int64                `json:"error_at,omitempty"`
+	ErrorKey       string               `json:"error_key,omitempty"`
+	ErrorParams    map[string]any       `json:"error_params,omitempty"`
 }
 
 // NovelAIAccountSummary sums up a NovelAI channel's keys for its list row;
@@ -502,14 +515,17 @@ type NovelAIKeyView struct {
 type NovelAIAccountSummary struct {
 	// State is the most urgent effective state of the enabled keys (of all
 	// keys when none is enabled).
-	State              string `json:"state"`
-	KeysTotal          int    `json:"keys_total"`
-	KeysEnabled        int    `json:"keys_enabled"`
-	KeysAvailable      int    `json:"keys_available"`
-	KeysUsedUp         int    `json:"keys_used_up"`
-	KeysLow            int    `json:"keys_low"`
-	KeysInactive       int    `json:"keys_inactive"`
-	KeysUnknown        int    `json:"keys_unknown"`
+	State         string `json:"state"`
+	KeysTotal     int    `json:"keys_total"`
+	KeysEnabled   int    `json:"keys_enabled"`
+	KeysAvailable int    `json:"keys_available"`
+	KeysUsedUp    int    `json:"keys_used_up"`
+	KeysLow       int    `json:"keys_low"`
+	KeysInactive  int    `json:"keys_inactive"`
+	KeysUnknown   int    `json:"keys_unknown"`
+	// KeysReadFailed is the keys whose last read failed: those never read
+	// (read_failed) and those that keep an older reading.
+	KeysReadFailed     int    `json:"keys_read_failed"`
 	KeysUnread         int    `json:"keys_unread"`
 	KeysNone           int    `json:"keys_none"` // below Opus: no V5 allowance
 	KeysAnlasLow       int    `json:"keys_anlas_low"`
@@ -564,7 +580,7 @@ func novelAIKeyView(index int, enabled bool, r *NovelAIKeyReading, now time.Time
 	if r == nil {
 		return view
 	}
-	view.Error, view.ErrorAt = r.Error, r.ErrorAt
+	view.Error, view.ErrorAt, view.ErrorKey, view.ErrorParams = r.Error, r.ErrorAt, r.ErrorKey, r.ErrorParams
 	if r.ReadAt == 0 {
 		return view
 	}
@@ -629,6 +645,9 @@ func novelAIAccountSummary(channel *Channel, account ChannelNovelAIAccount, now 
 		}
 		if view.AnlasLow {
 			summary.KeysAnlasLow++
+		}
+		if view.Error != "" {
+			summary.KeysReadFailed++
 		}
 		// Stale for the banner and the list: a used-up, low or inactive key
 		// that may have changed since; an unknown key stays unknown.

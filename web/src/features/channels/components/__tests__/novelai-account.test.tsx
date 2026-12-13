@@ -17,8 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -70,6 +71,17 @@ const ownerKey: NovelAIKeyView = {
   },
 }
 
+// A key whose account NovelAI refused to show (401), never read.
+const refusedKey: NovelAIKeyView = {
+  index: 0,
+  enabled: true,
+  state: 'read_failed',
+  error: 'NovelAI account answered HTTP 401: Invalid accessToken.',
+  error_at: NOW - 60,
+  error_key: 'NovelAI account answered HTTP {{status}}: {{message}}',
+  error_params: { status: 401, message: 'Invalid accessToken.' },
+}
+
 function summaryOf(
   key: NovelAIKeyView,
   extra: Partial<NovelAIAccountSummary> = {}
@@ -83,6 +95,7 @@ function summaryOf(
     keys_low: key.state === 'low' ? 1 : 0,
     keys_inactive: key.state === 'inactive' ? 1 : 0,
     keys_unknown: key.state === 'unknown' ? 1 : 0,
+    keys_read_failed: key.error ? 1 : 0,
     keys_unread: key.state === 'unread' ? 1 : 0,
     keys_none: key.state === 'none' ? 1 : 0,
     keys_anlas_low: key.anlas_low ? 1 : 0,
@@ -213,6 +226,33 @@ describe('the channel list cell', () => {
         'Subscription share used up; V5 images now use the purchased share'
       )
     ).toBeInTheDocument()
+  })
+
+  test('a key NovelAI refused reads as a failed read, not as never read', async () => {
+    const user = userEvent.setup()
+    renderCell(novelAIChannel(summaryOf(refusedKey)))
+
+    expect(screen.getByText('Read failed')).toBeInTheDocument()
+    expect(screen.queryByText('Not read yet')).not.toBeInTheDocument()
+    await user.hover(screen.getByText('Read failed'))
+    expect(
+      await screen.findByText(
+        'Last read failed: NovelAI account answered HTTP 401: Invalid accessToken.'
+      )
+    ).toBeInTheDocument()
+  })
+
+  test('a key whose latest read failed keeps its reading and says the read failed', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf({ ...ownerKey, error: 'timeout', error_at: NOW - 30 })
+      )
+    )
+
+    expect(
+      screen.getByText('V5: subscription 0% + purchased 101%')
+    ).toBeInTheDocument()
+    expect(screen.getByText('Read failed')).toBeInTheDocument()
   })
 
   test('a used-up key shows when it is expected back and that its Anlas are low', () => {
@@ -889,6 +929,36 @@ describe('the NovelAI account dialog', () => {
       )
     )
     expect(info).not.toHaveBeenCalled()
+  })
+
+  test('a key NovelAI refused shows its read as failed and why, in the interface language', async () => {
+    i18next.addResourceBundle('zh', 'translation', {
+      'Read failed': '读取失败',
+      'Last read failed: {{error}}': '上次读取失败：{{error}}',
+      'NovelAI account answered HTTP {{status}}: {{message}}':
+        'NovelAI 账户接口返回 HTTP {{status}}：{{message}}',
+    })
+    await act(() => i18next.changeLanguage('zh'))
+    try {
+      const refused = { ...refusedKey, index: 1 }
+      mockDetail(detailOf([ownerKey, refused], { keys_read_failed: 1 }))
+      renderDialog(
+        novelAIChannel(summaryOf(ownerKey), {
+          channel_info: { is_multi_key: true, multi_key_size: 2 },
+        })
+      )
+
+      const failure = await screen.findByText(
+        '上次读取失败：NovelAI 账户接口返回 HTTP 401：Invalid accessToken.'
+      )
+      const row = failure.closest('tr')
+      if (!row) throw new Error('the failure is not in a table row')
+      expect(within(row).getByText('读取失败')).toBeInTheDocument()
+      expect(within(row).queryByText('Not read yet')).not.toBeInTheDocument()
+    } finally {
+      await act(() => i18next.changeLanguage('en'))
+      i18next.removeResourceBundle('zh', 'translation')
+    }
   })
 
   test('an answer of another shape reads as not read yet, not as an error', async () => {

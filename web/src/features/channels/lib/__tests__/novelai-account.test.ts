@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { createInstance } from 'i18next'
 import { describe, expect, test } from 'vitest'
 
 import { toIntlLocale } from '@/i18n/languages'
@@ -23,6 +24,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import type { NovelAIKeyView } from '../../types'
 import {
   formatRefillPeriod,
+  novelAIReadError,
   novelAITierName,
   sortNovelAIKeys,
 } from '../novelai-account'
@@ -90,13 +92,70 @@ describe('key order', () => {
       key(3, 'inactive'),
       key(4, 'used_up'),
       key(5, 'unread'),
+      key(6, 'unknown'),
+      key(7, 'read_failed'),
     ])
-    expect(sorted.map((item) => item.index)).toEqual([3, 2, 4, 1, 5, 0])
+    expect(sorted.map((item) => item.index)).toEqual([3, 2, 4, 1, 7, 6, 5, 0])
   })
 
   test('sorting leaves the given list as it was', () => {
     const keys = [key(0, 'available'), key(1, 'used_up')]
     sortNovelAIKeys(keys)
     expect(keys.map((item) => item.index)).toEqual([0, 1])
+  })
+})
+
+describe('read failure', () => {
+  const failed: NovelAIKeyView = {
+    index: 2,
+    enabled: true,
+    state: 'read_failed',
+    error: 'NovelAI account answered HTTP 401: Invalid accessToken.',
+    error_at: 1797900000,
+    error_key: 'NovelAI account answered HTTP {{status}}: {{message}}',
+    error_params: { status: 401, message: 'Invalid accessToken.' },
+  }
+
+  async function translator(language: string) {
+    const i18n = createInstance()
+    await i18n.init({
+      lng: language,
+      fallbackLng: 'en',
+      resources: {
+        en: { translation: {} },
+        zh: {
+          translation: {
+            'NovelAI account answered HTTP {{status}}: {{message}}':
+              'NovelAI 账户接口返回 HTTP {{status}}：{{message}}',
+          },
+        },
+      },
+      interpolation: { escapeValue: false },
+    })
+    return i18n.t.bind(i18n)
+  }
+
+  test('a failure the server named as a message reads in the interface language', async () => {
+    expect(novelAIReadError(failed, await translator('zh'))).toBe(
+      'NovelAI 账户接口返回 HTTP 401：Invalid accessToken.'
+    )
+    expect(novelAIReadError(failed, await translator('en'))).toBe(
+      'NovelAI account answered HTTP 401: Invalid accessToken.'
+    )
+  })
+
+  test('a failure stored as text only shows as stored, without interpolating it', async () => {
+    const t = await translator('zh')
+    expect(
+      novelAIReadError(
+        {
+          ...failed,
+          error: 'dial tcp: {{status}} refused',
+          error_key: undefined,
+        },
+        t
+      )
+    ).toBe('dial tcp: {{status}} refused')
+    expect(novelAIReadError({ ...failed, error: undefined }, t)).toBeUndefined()
   })
 })

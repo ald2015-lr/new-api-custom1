@@ -73,6 +73,7 @@ export type NovelAIV5State =
   | 'inactive'
   | 'unknown'
   | 'none'
+  | 'read_failed'
   | 'unread'
 
 /** The V5 allowance NovelAI reported: usage.percent and the bought share. */
@@ -103,8 +104,12 @@ export interface NovelAIKeyView {
   anlas_low?: boolean
   usage?: NovelAIUsageReading
   recover_at?: number
+  /** The last failed read in English, without the key. */
   error?: string
   error_at?: number
+  /** The same failure as a locale key and its params, when it has one. */
+  error_key?: string
+  error_params?: Record<string, unknown>
 }
 
 /** A NovelAI channel's keys summed up; the counts are of enabled keys. */
@@ -117,6 +122,8 @@ export interface NovelAIAccountSummary {
   keys_low: number
   keys_inactive: number
   keys_unknown: number
+  /** Keys whose last read failed, never read or keeping an older reading. */
+  keys_read_failed: number
   keys_unread: number
   /** Keys on an active subscription below Opus: no V5 allowance. */
   keys_none: number
@@ -158,6 +165,8 @@ export interface NovelAIUsage {
   inactive_channels: number
   inactive_keys: number
   unknown_keys: number
+  read_failed_channels: number
+  read_failed_keys: number
   unread_keys: number
   anlas_low_keys: number
   stale_attention_keys: number

@@ -105,6 +105,17 @@ export function NovelAIAccountSummaryRow(props: NovelAIAccountSummaryProps) {
         t('V5 allowance unknown; V5 images are priced by their Anlas')
       )
     }
+    if (summary.keys_read_failed > 0) {
+      explanation.push(
+        t(
+          'Last read failed on {{count}} of {{total}} keys; the details show why',
+          {
+            count: summary.keys_read_failed,
+            total: summary.keys_enabled,
+          }
+        )
+      )
+    }
     if (summary.keys_unread > 0) {
       explanation.push(
         t('Not read yet: {{count}} keys', { count: summary.keys_unread })
@@ -225,6 +236,12 @@ function singleKeyBadges(
   } else if (key.state === 'unknown') {
     badges.push(<Badge key='state' label={t('V5 unknown')} variant='neutral' />)
   }
+  // A failed read shows whether or not an older reading is kept.
+  if (key.error) {
+    badges.push(
+      <Badge key='read-failed' label={t('Read failed')} variant='warning' />
+    )
+  }
   // An estimated key's share is from before its refill: the tooltip and the
   // details show it as last read.
   const shareShown =
@@ -305,6 +322,18 @@ function multiKeyBadges(
             : t('V5 OK: {{count}}/{{total}} keys', { count: available, total })
         }
         variant='success'
+      />
+    )
+  }
+  if (summary.keys_read_failed > 0) {
+    badges.push(
+      <Badge
+        key='read-failed'
+        label={t('Read failed: {{count}}/{{total}} keys', {
+          count: summary.keys_read_failed,
+          total,
+        })}
+        variant='warning'
       />
     )
   }

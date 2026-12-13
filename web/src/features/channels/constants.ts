@@ -484,10 +484,14 @@ export const CHANNEL_STATUS_OPTIONS = [
 // The V5 allowance filter of the channel list: enabled NovelAI channels with
 // an enabled key in the state; the labels are i18n keys.
 export const NOVELAI_V5_FILTER_OPTIONS = [
-  { value: 'attention', label: 'V5 used up, low or subscription inactive' },
+  {
+    value: 'attention',
+    label: 'V5 used up or low, subscription inactive, or read failed',
+  },
   { value: 'used_up', label: 'V5 used up' },
   { value: 'low', label: 'V5 low' },
   { value: 'inactive', label: 'Subscription inactive' },
+  { value: 'read_failed', label: 'Account read failed' },
 ] as const
 
 export const CHANNEL_STATUS_CONFIG = {

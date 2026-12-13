@@ -61,6 +61,8 @@ const usage: NovelAIUsage = {
   inactive_keys: 0,
   unknown_keys: 0,
   unread_keys: 0,
+  read_failed_channels: 0,
+  read_failed_keys: 0,
   anlas_low_keys: 0,
   stale_attention_keys: 0,
   thresholds: {

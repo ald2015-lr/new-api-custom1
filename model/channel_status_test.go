@@ -578,13 +578,16 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 				// An older reading loses; a failure keeps the reading and notes why.
 				_, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
 					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-120, 0, 0, true, 0)},
-					{Index: 1, Key: "pst-test-b", Reading: NovelAIKeyReading{Error: "NovelAI account answered HTTP 429", ErrorAt: now.Unix()}},
+					{Index: 1, Key: "pst-test-b", Reading: NovelAIKeyReading{Error: "NovelAI account answered HTTP 429", ErrorAt: now.Unix(),
+						ErrorKey: "NovelAI account answered HTTP {{status}}", ErrorParams: map[string]any{"status": 429}}},
 				}, now)
 				require.NoError(t, err)
 				_, account = stored(t, channel.Id)
 				assert.Equal(t, 101.0, account.Keys["0"].Usage.PurchasedPercent)
 				assert.Equal(t, 40.0, account.Keys["1"].Usage.Percent)
 				assert.Equal(t, "NovelAI account answered HTTP 429", account.Keys["1"].Error)
+				assert.Equal(t, "NovelAI account answered HTTP {{status}}", account.Keys["1"].ErrorKey, "the console translates the failure")
+				assert.Equal(t, map[string]any{"status": 429.0}, account.Keys["1"].ErrorParams)
 
 				// A 402 for a V5 image the reading shows free marks it used up.
 				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{{Index: 1, Key: "pst-test-b", Refused: true}}, now)
@@ -609,6 +612,8 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 				assert.False(t, account.Keys["1"].Usage.Negative)
 				assert.Zero(t, account.Keys["1"].RefusedAt)
 				assert.Empty(t, account.Keys["1"].Error)
+				assert.Empty(t, account.Keys["1"].ErrorKey)
+				assert.Nil(t, account.Keys["1"].ErrorParams)
 
 				// A refusal without a stored reading has nothing to mark.
 				other := newChannel(t, "pst-test-solo", false, nil)
@@ -759,21 +764,32 @@ func TestNovelAIAccountSummaryCountsKeysByState(t *testing.T) {
 	scroll := NovelAIKeyReading{ReadAt: now.Unix() - 60, Tier: 2, Active: true}
 	unknown := opus(0)
 	unknown.Usage = nil
+	// Key 5 was never read: NovelAI refused its read. Key 6 keeps its last
+	// reading although its latest read failed. Key 7 was never tried.
+	refused := NovelAIKeyReading{Error: "NovelAI account answered HTTP 401: Invalid accessToken.", ErrorAt: now.Unix() - 30}
+	failedAgain := opus(80)
+	failedAgain.Error, failedAgain.ErrorAt = "NovelAI account request failed: timeout", now.Unix()-30
 	account := ChannelNovelAIAccount{Keys: map[string]NovelAIKeyReading{
-		"0": opus(50), "1": scroll, "2": unknown, "3": opus(80), "4": scroll,
+		"0": opus(50), "1": scroll, "2": unknown, "3": opus(80), "4": scroll, "5": refused, "6": failedAgain,
 	}}
 	encoded, err := common.Marshal(map[string]any{channelNovelAIAccountKey: account})
 	require.NoError(t, err)
 	channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherInfo: string(encoded), ChannelInfo: ChannelInfo{
-		IsMultiKey: true, MultiKeySize: 5, MultiKeyStatusList: map[int]int{4: common.ChannelStatusManuallyDisabled}}}
+		IsMultiKey: true, MultiKeySize: 8, MultiKeyStatusList: map[int]int{4: common.ChannelStatusManuallyDisabled}}}
 
-	summary := NovelAIAccountDetailOf(channel, now).NovelAIAccountSummary
+	detail := NovelAIAccountDetailOf(channel, now)
+	summary := detail.NovelAIAccountSummary
 
-	assert.Equal(t, 4, summary.KeysEnabled)
-	assert.Equal(t, 2, summary.KeysAvailable)
+	assert.Equal(t, 7, summary.KeysEnabled)
+	assert.Equal(t, 3, summary.KeysAvailable)
 	assert.Equal(t, 1, summary.KeysNone, "the disabled Scroll key does not count")
 	assert.Equal(t, 1, summary.KeysUnknown)
-	assert.Equal(t, NovelAIV5Unknown, summary.State)
+	assert.Equal(t, 2, summary.KeysReadFailed, "a key never read and a key whose latest read failed")
+	assert.Equal(t, 1, summary.KeysUnread, "a refused key is not unread")
+	assert.Equal(t, NovelAIV5ReadFailed, summary.State, "a key that cannot be read outranks an unknown allowance")
+	assert.Equal(t, NovelAIV5ReadFailed, detail.Keys[5].State)
+	assert.Equal(t, NovelAIV5Available, detail.Keys[6].State, "the last reading still shows")
+	assert.Equal(t, NovelAIV5Unread, detail.Keys[7].State)
 }
 
 // A stale reading counts as one needing attention only for a key the banner

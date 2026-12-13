@@ -9119,7 +9119,6 @@
     "V5 unknown": "V5 inconnu",
     "V5 unknown: {{count}}/{{total}} keys": "V5 inconnu : {{count}}/{{total}} clés",
     "V5 used up": "V5 épuisé",
-    "V5 used up, low or subscription inactive": "V5 épuisé, faible ou abonnement inactif",
     "V5 used up: {{count}}/{{total}} keys": "V5 épuisé : {{count}}/{{total}} clés",
     "V5: subscription {{percent}}% + purchased {{purchased}}%": "V5 : abonnement {{percent}} % + acheté {{purchased}} %",
     "Validity": "Validité",
@@ -9529,6 +9528,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Read failed": "Échec de lecture",
+    "Read failed: {{count}}/{{total}} keys": "Échec de lecture : {{count}}/{{total}} clés",
+    "Last read failed on {{count}} of {{total}} keys; the details show why": "Échec de la dernière lecture pour {{count}} clé(s) sur {{total}} ; les détails indiquent pourquoi",
+    "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Échec de lecture du compte : {{keys}} clé(s) sur {{channels}} canal(aux)",
+    "Account read failed": "Échec de lecture du compte",
+    "V5 used up or low, subscription inactive, or read failed": "V5 épuisé ou faible, abonnement inactif ou échec de lecture"
   }
 }

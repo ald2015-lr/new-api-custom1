@@ -1805,5 +1805,6 @@ export const STATIC_I18N_KEYS = [
   'Read by a request',
   'Read by a balance update',
   'Read by a channel test',
-  'V5 used up, low or subscription inactive',
+  'V5 used up or low, subscription inactive, or read failed',
+  'Account read failed',
 ] as const

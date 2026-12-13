@@ -465,6 +465,8 @@ func TestNovelAIMultiKeyBalanceReadsEachKey(t *testing.T) {
 		summary := response["novelai_account"].(map[string]any)
 		assert.Equal(t, model.NovelAIV5Low, summary["state"])
 		assert.Equal(t, float64(1), summary["keys_low"])
+		assert.Equal(t, float64(1), summary["keys_read_failed"])
+		assert.Equal(t, float64(0), summary["keys_unread"], "a key NovelAI refused was read, and failed")
 
 		stored, err := model.GetChannelById(channel.Id, true)
 		require.NoError(t, err)
@@ -472,6 +474,13 @@ func TestNovelAIMultiKeyBalanceReadsEachKey(t *testing.T) {
 		readings := stored.GetNovelAIAccount().Keys
 		assert.Equal(t, model.NovelAIReadingByBalance, readings["0"].Source)
 		assert.Equal(t, "NovelAI account answered HTTP 401: Invalid accessToken.", readings["2"].Error)
+
+		// The detail names the failure as a message the console translates.
+		account := getChannelJSON(t, GetNovelAIAccount, "/api/channel/novelai_account", gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}})["data"].(map[string]any)
+		failed := account["keys"].([]any)[2].(map[string]any)
+		assert.Equal(t, model.NovelAIV5ReadFailed, failed["state"])
+		assert.Equal(t, "NovelAI account answered HTTP {{status}}: {{message}}", failed["error_key"])
+		assert.Equal(t, map[string]any{"status": 401.0, "message": "Invalid accessToken."}, failed["error_params"])
 	})
 
 	t.Run("the oldest readings first, enabled keys before disabled ones", func(t *testing.T) {
@@ -578,8 +587,8 @@ func TestNovelAIBalanceRunReadsEnabledKeys(t *testing.T) {
 }
 
 // The console finds the NovelAI keys that need attention: the list and the
-// search take novelai_v5 (used_up, low, inactive or attention), keep only
-// the enabled NovelAI channels with such an enabled key and sort them by
+// search take novelai_v5 (used_up, low, inactive, read_failed or attention),
+// keep only the enabled NovelAI channels with such an enabled key and sort them by
 // urgency unless asked otherwise; the usage summary counts them the same
 // way; a channel's detail lists every key by its number. A list row carries
 // the summary instead of the stored readings, which only the server writes
@@ -599,6 +608,7 @@ func TestNovelAIUsageFilterSummaryAndDetail(t *testing.T) {
 	usedUp.RecoverAt = now + 3*3600
 	refilled := novelAIReading(now-8*3600, 0, 0, true, 50)
 	refilled.RecoverAt = now - 3600
+	refused := model.NovelAIKeyReading{Error: "NovelAI account answered HTTP 401: Invalid accessToken.", ErrorAt: now - 60}
 	type fixture struct {
 		name     string
 		kind     int
@@ -617,6 +627,7 @@ func TestNovelAIUsageFilterSummaryAndDetail(t *testing.T) {
 		{name: "e-fine", keys: []string{"pst-test-e"}, readings: map[string]model.NovelAIKeyReading{"0": novelAIReading(now-60, 80, 0, false, 900)}},
 		{name: "f-openai", kind: constant.ChannelTypeOpenAI, keys: []string{"pst-test-f"}},
 		{name: "g-refilled", keys: []string{"pst-test-g"}, readings: map[string]model.NovelAIKeyReading{"0": refilled}},
+		{name: "h-refused", keys: []string{"pst-test-h"}, readings: map[string]model.NovelAIKeyReading{"0": refused}},
 	} {
 		channel := &model.Channel{Type: orDefault(f.kind, constant.ChannelTypeNovelAI), Name: f.name, Key: strings.Join(f.keys, "\n"), Status: orDefault(f.status, common.ChannelStatusEnabled),
 			Models: "nai-diffusion-4-5-full", Group: "default", OtherInfo: `{"status_reason":"kept"}`}
@@ -648,32 +659,35 @@ func TestNovelAIUsageFilterSummaryAndDetail(t *testing.T) {
 	}
 
 	for filter, want := range map[string][]string{
-		"attention": {"c-lapsed", "a-used-up", "g-refilled", "b-pool"},
-		"used_up":   {"a-used-up"},
-		"low":       {"g-refilled", "b-pool"},
-		"inactive":  {"c-lapsed"},
+		"attention":   {"c-lapsed", "a-used-up", "g-refilled", "b-pool", "h-refused"},
+		"used_up":     {"a-used-up"},
+		"low":         {"g-refilled", "b-pool"},
+		"inactive":    {"c-lapsed"},
+		"read_failed": {"h-refused"},
 	} {
 		response := list("p=1&page_size=20&novelai_v5=" + filter)
 		assert.Equal(t, want, names(response), filter)
 		assert.Equal(t, float64(len(want)), response["data"].(map[string]any)["total"], filter)
 	}
-	assert.Equal(t, []string{"a-used-up", "b-pool", "c-lapsed", "g-refilled"}, names(list("p=1&page_size=20&novelai_v5=attention&sort_by=name&sort_order=asc")))
+	assert.Equal(t, []string{"a-used-up", "b-pool", "c-lapsed", "g-refilled", "h-refused"}, names(list("p=1&page_size=20&novelai_v5=attention&sort_by=name&sort_order=asc")))
 	assert.Equal(t, []string{"c-lapsed", "a-used-up"}, names(list("p=1&page_size=2&novelai_v5=attention")))
 	assert.Equal(t, []string{"g-refilled", "b-pool"}, names(list("p=2&page_size=2&novelai_v5=attention")))
 	// A page or page size below 1 lists the first page at the default size.
-	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool"}, names(list("p=-1&page_size=20&novelai_v5=attention")))
-	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool"}, names(list("p=1&page_size=-5&novelai_v5=attention")))
+	assert.Equal(t, []string{"h-refused"}, names(list("p=3&page_size=2&novelai_v5=attention")))
+	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool", "h-refused"}, names(list("p=-1&page_size=20&novelai_v5=attention")))
+	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool", "h-refused"}, names(list("p=1&page_size=-5&novelai_v5=attention")))
 	assert.Equal(t, []string{"a-used-up"}, names(getChannelJSON(t, SearchChannels, "/api/channel/search?keyword=a-used&novelai_v5=used_up&p=-1&page_size=-5", nil)))
 	assert.Empty(t, names(list("p=1&page_size=20&novelai_v5=attention&status=disabled")))
 	plain := list("p=1&page_size=20")
-	assert.Len(t, names(plain), 7, "without novelai_v5 the list is as before")
+	assert.Len(t, names(plain), 8, "without novelai_v5 the list is as before")
 	assert.Equal(t, []string{"a-used-up"}, names(getChannelJSON(t, SearchChannels, "/api/channel/search?keyword=a-used&novelai_v5=used_up", nil)))
-	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool"}, names(getChannelJSON(t, SearchChannels, "/api/channel/search?keyword=&novelai_v5=attention", nil)))
+	assert.Equal(t, []string{"c-lapsed", "a-used-up", "g-refilled", "b-pool", "h-refused"}, names(getChannelJSON(t, SearchChannels, "/api/channel/search?keyword=&novelai_v5=attention", nil)))
 
 	usage := getChannelJSON(t, GetNovelAIUsage, "/api/channel/novelai_usage", nil)["data"].(map[string]any)
 	for field, want := range map[string]float64{
-		"channels": 5, "keys": 6, "used_up_channels": 1, "used_up_keys": 1, "low_channels": 2, "low_keys": 2,
+		"channels": 6, "keys": 7, "used_up_channels": 1, "used_up_keys": 1, "low_channels": 2, "low_keys": 2,
 		"inactive_channels": 1, "inactive_keys": 1, "anlas_low_keys": 2, "recover_at": float64(usedUp.RecoverAt),
+		"read_failed_channels": 1, "read_failed_keys": 1, "unread_keys": 0,
 	} {
 		assert.Equal(t, want, usage[field], field)
 	}

@@ -39,8 +39,9 @@ type NovelAIUsageBannerProps = {
 
 /**
  * Above the channel list: how many NovelAI channels (and keys) have their V5
- * allowance used up or low, or their subscription inactive, counting enabled
- * channels and keys only, with a button that lists just them.
+ * allowance used up or low, their subscription inactive or their account
+ * read failed, counting enabled channels and keys only, with a button that
+ * lists just them.
  */
 export function NovelAIUsageBanner(props: NovelAIUsageBannerProps) {
   const { t, i18n } = useTranslation()
@@ -57,7 +58,11 @@ export function NovelAIUsageBanner(props: NovelAIUsageBannerProps) {
   })
   const usage = query.data
   if (!canRead || !usage?.thresholds) return null
-  const attention = usage.used_up_keys + usage.low_keys + usage.inactive_keys
+  const attention =
+    usage.used_up_keys +
+    usage.low_keys +
+    usage.inactive_keys +
+    usage.read_failed_keys
   if (attention === 0) return null
 
   const parts: string[] = []
@@ -89,6 +94,14 @@ export function NovelAIUsageBanner(props: NovelAIUsageBannerProps) {
       t('Subscription inactive: {{keys}} key(s) on {{channels}} channel(s)', {
         keys: usage.inactive_keys,
         channels: usage.inactive_channels,
+      })
+    )
+  }
+  if (usage.read_failed_keys > 0) {
+    parts.push(
+      t('Account read failed: {{keys}} key(s) on {{channels}} channel(s)', {
+        keys: usage.read_failed_keys,
+        channels: usage.read_failed_channels,
       })
     )
   }

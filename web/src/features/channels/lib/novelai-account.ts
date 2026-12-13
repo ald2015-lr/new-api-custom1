@@ -25,6 +25,7 @@ import {
   formatTimestampRelative,
   formatTimestampToDate,
 } from '@/lib/format'
+import { translateServerText } from '@/lib/server-error-message'
 
 import type {
   ChannelBalanceResponse,
@@ -48,9 +49,10 @@ export function novelAITierName(tier?: number | null): string | undefined {
 
 // How urgently a key needs the owner, most urgent first.
 const NOVELAI_STATE_RANKS: Record<NovelAIV5State, number> = {
-  inactive: 6,
-  used_up: 5,
-  low: 4,
+  inactive: 7,
+  used_up: 6,
+  low: 5,
+  read_failed: 4,
   unknown: 3,
   unread: 2,
   available: 1,
@@ -65,6 +67,7 @@ export function novelAIStateVariant(
     case 'available':
       return 'success'
     case 'low':
+    case 'read_failed':
       return 'warning'
     case 'used_up':
     case 'inactive':
@@ -83,9 +86,17 @@ export function sortNovelAIKeys(keys: NovelAIKeyView[]): NovelAIKeyView[] {
   )
 }
 
-/** Whether a key's V5 allowance needs the owner: used up, low or inactive. */
+/**
+ * Whether a key needs the owner: its V5 allowance used up or low, its
+ * subscription inactive, or its account never read because the read failed.
+ */
 export function novelAINeedsAttention(state: NovelAIV5State): boolean {
-  return state === 'used_up' || state === 'low' || state === 'inactive'
+  return (
+    state === 'used_up' ||
+    state === 'low' ||
+    state === 'inactive' ||
+    state === 'read_failed'
+  )
 }
 
 /**
@@ -116,6 +127,19 @@ const NOVELAI_SOURCE_LABELS: Record<string, string> = {
 }
 
 type Translate = (key: string, options?: Record<string, unknown>) => string
+
+/**
+ * Why a key's last read failed, in the interface language when the server
+ * named the failure as a message of the locale files, else as stored.
+ */
+export function novelAIReadError(
+  key: NovelAIKeyView,
+  t: Translate
+): string | undefined {
+  if (!key.error) return undefined
+  if (key.error_key) return t(key.error_key, { ...key.error_params })
+  return translateServerText(t, key.error)
+}
 
 /**
  * What a key's reading tells, one line each, for its tooltip and the
@@ -235,9 +259,8 @@ export function describeNovelAIKey(
     const source = key.source ? NOVELAI_SOURCE_LABELS[key.source] : undefined
     lines.push(source ? `${read} · ${t(source)}` : read)
   }
-  if (key.error) {
-    lines.push(t('Last read failed: {{error}}', { error: key.error }))
-  }
+  const error = novelAIReadError(key, t)
+  if (error) lines.push(t('Last read failed: {{error}}', { error }))
   return lines
 }
 

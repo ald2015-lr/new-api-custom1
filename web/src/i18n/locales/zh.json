@@ -9119,7 +9119,6 @@
     "V5 unknown": "V5 额度未知",
     "V5 unknown: {{count}}/{{total}} keys": "V5 额度未知：{{count}}/{{total}} 个 KEY",
     "V5 used up": "V5 额度已用完",
-    "V5 used up, low or subscription inactive": "V5 额度用完、不足或订阅失效",
     "V5 used up: {{count}}/{{total}} keys": "V5 额度已用完：{{count}}/{{total}} 个 KEY",
     "V5: subscription {{percent}}% + purchased {{purchased}}%": "V5：订阅 {{percent}}% + 购买 {{purchased}}%",
     "Validity": "有效期",
@@ -9529,6 +9528,12 @@
     "Zhipu": "智谱",
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
-    "Zoom": "缩放"
+    "Zoom": "缩放",
+    "Read failed": "读取失败",
+    "Read failed: {{count}}/{{total}} keys": "读取失败：{{count}}/{{total}} 个 KEY",
+    "Last read failed on {{count}} of {{total}} keys; the details show why": "{{total}} 个 KEY 中有 {{count}} 个上次读取失败，详情里有原因",
+    "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} 个渠道（{{keys}} 个 KEY）账号读取失败",
+    "Account read failed": "账号读取失败",
+    "V5 used up or low, subscription inactive, or read failed": "V5 额度用完或不足、订阅失效、读取失败"
   }
 }

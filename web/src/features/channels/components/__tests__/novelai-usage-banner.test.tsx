@@ -44,6 +44,8 @@ function usageOf(extra: Partial<NovelAIUsage> = {}): NovelAIUsage {
     inactive_channels: 0,
     inactive_keys: 0,
     unknown_keys: 0,
+    read_failed_channels: 0,
+    read_failed_keys: 0,
     unread_keys: 0,
     anlas_low_keys: 0,
     stale_attention_keys: 0,
@@ -137,6 +139,20 @@ describe('the NovelAI usage banner', () => {
       await screen.findByText(
         /Subscription inactive: 2 key\(s\) on 1 channel\(s\)/
       )
+    ).toBeInTheDocument()
+  })
+
+  test('keys whose account could not be read get their own part and the button', async () => {
+    mockUsage(usageOf({ read_failed_channels: 1, read_failed_keys: 2 }))
+    renderBanner()
+
+    expect(
+      await screen.findByText(
+        /Account read failed: 2 key\(s\) on 1 channel\(s\)/
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Show these channels' })
     ).toBeInTheDocument()
   })
 

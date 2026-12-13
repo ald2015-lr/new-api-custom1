@@ -9119,7 +9119,6 @@
     "V5 unknown": "V5 неизвестен",
     "V5 unknown: {{count}}/{{total}} keys": "V5 неизвестен, ключей: {{count}}/{{total}}",
     "V5 used up": "V5 исчерпан",
-    "V5 used up, low or subscription inactive": "V5 исчерпан, на исходе или подписка неактивна",
     "V5 used up: {{count}}/{{total}} keys": "V5 исчерпан, ключей: {{count}}/{{total}}",
     "V5: subscription {{percent}}% + purchased {{purchased}}%": "V5: подписка {{percent}}% + куплено {{purchased}}%",
     "Validity": "Срок действия",
@@ -9529,6 +9528,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Read failed": "Ошибка чтения",
+    "Read failed: {{count}}/{{total}} keys": "Ошибка чтения, ключей: {{count}}/{{total}}",
+    "Last read failed on {{count}} of {{total}} keys; the details show why": "Последнее чтение не удалось у {{count}} из {{total}} ключей; причина — в подробностях",
+    "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Не удалось прочитать аккаунт — каналов: {{channels}}, ключей: {{keys}}",
+    "Account read failed": "Не удалось прочитать аккаунт",
+    "V5 used up or low, subscription inactive, or read failed": "V5 исчерпан или на исходе, подписка неактивна или ошибка чтения"
   }
 }

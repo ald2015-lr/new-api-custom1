@@ -155,7 +155,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
     </span>
   )
   const subscriptionOf = (key: NovelAIKeyView) => {
-    if (key.state === 'unread') return '-'
+    if (key.state === 'unread' || key.state === 'read_failed') return '-'
     const tier =
       novelAITierName(key.tier) ??
       (key.tier != null ? t('Tier {{tier}}', { tier: key.tier }) : '-')
@@ -175,6 +175,15 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
   const allowanceOf = (key: NovelAIKeyView) => {
     if (key.state === 'unread') {
       return <span className='text-muted-foreground'>{t('Not read yet')}</span>
+    }
+    if (key.state === 'read_failed') {
+      return (
+        <StatusBadge
+          label={t('Read failed')}
+          variant={novelAIStateVariant(key.state)}
+          copyable={false}
+        />
+      )
     }
     const shareShown =
       key.usage != null &&

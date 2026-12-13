@@ -9119,7 +9119,6 @@
     "V5 unknown": "V5 不明",
     "V5 unknown: {{count}}/{{total}} keys": "V5 不明：{{count}}/{{total}} キー",
     "V5 used up": "V5 枠を使い切り",
-    "V5 used up, low or subscription inactive": "V5 枠切れ・残りわずか・サブスク無効",
     "V5 used up: {{count}}/{{total}} keys": "V5 枠切れ：{{count}}/{{total}} キー",
     "V5: subscription {{percent}}% + purchased {{purchased}}%": "V5：サブスク {{percent}}% + 購入分 {{purchased}}%",
     "Validity": "有効期間",
@@ -9529,6 +9528,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム"
+    "Zoom": "ズーム",
+    "Read failed": "取得失敗",
+    "Read failed: {{count}}/{{total}} keys": "取得失敗：{{count}}/{{total}} キー",
+    "Last read failed on {{count}} of {{total}} keys; the details show why": "{{total}} キー中 {{count}} キーで前回の取得に失敗。理由は詳細にあります",
+    "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} 個のチャネル（キー {{keys}} 個）でアカウントの取得に失敗",
+    "Account read failed": "アカウントの取得に失敗",
+    "V5 used up or low, subscription inactive, or read failed": "V5 枠切れ・残りわずか・サブスク無効・取得失敗"
   }
 }

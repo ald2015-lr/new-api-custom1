@@ -9119,7 +9119,6 @@
     "V5 unknown": "V5 unknown",
     "V5 unknown: {{count}}/{{total}} keys": "V5 unknown: {{count}}/{{total}} keys",
     "V5 used up": "V5 used up",
-    "V5 used up, low or subscription inactive": "V5 used up, low or subscription inactive",
     "V5 used up: {{count}}/{{total}} keys": "V5 used up: {{count}}/{{total}} keys",
     "V5: subscription {{percent}}% + purchased {{purchased}}%": "V5: subscription {{percent}}% + purchased {{purchased}}%",
     "Validity": "Validity",
@@ -9529,6 +9528,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Read failed": "Read failed",
+    "Read failed: {{count}}/{{total}} keys": "Read failed: {{count}}/{{total}} keys",
+    "Last read failed on {{count}} of {{total}} keys; the details show why": "Last read failed on {{count}} of {{total}} keys; the details show why",
+    "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Account read failed: {{keys}} key(s) on {{channels}} channel(s)",
+    "Account read failed": "Account read failed",
+    "V5 used up or low, subscription inactive, or read failed": "V5 used up or low, subscription inactive, or read failed"
   }
 }
