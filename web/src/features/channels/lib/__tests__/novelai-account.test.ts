@@ -1,0 +1,102 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { describe, expect, test } from 'vitest'
+
+import { toIntlLocale } from '@/i18n/languages'
+
+import type { NovelAIKeyView } from '../../types'
+import {
+  formatRefillPeriod,
+  novelAITierName,
+  sortNovelAIKeys,
+} from '../novelai-account'
+
+// Intl separates a number from its unit with a no-break space in some
+// languages; the tests read any space as one.
+const spaced = (text: string) => text.replaceAll(/\s/g, ' ')
+
+describe('NovelAI tier names', () => {
+  test.each([
+    [3, 'Opus'],
+    [2, 'Scroll'],
+    [1, 'Tablet'],
+    [0, 'Paper'],
+  ])('tier %i is named %s', (tier, name) => {
+    expect(novelAITierName(tier)).toBe(name)
+  })
+
+  test('an unknown tier has no name, so the console shows its number', () => {
+    expect(novelAITierName(7)).toBeUndefined()
+    expect(novelAITierName(undefined)).toBeUndefined()
+  })
+})
+
+describe('refill period', () => {
+  test.each([
+    ['zhCN', '2小时 11分钟'],
+    ['zhTW', '2 小時 11 分鐘'],
+    ['en', '2 hr 11 min'],
+    ['fr', '2 h 11 min'],
+    ['ru', '2 ч 11 мин'],
+    ['ja', '2 時間 11 分'],
+    ['vi', '2 giờ 11 phút'],
+  ])(
+    'the owner refill rate of 7888 seconds reads as hours and minutes in %s',
+    (language, expected) => {
+      expect(spaced(formatRefillPeriod(7888, toIntlLocale(language)))).toBe(
+        expected
+      )
+    }
+  )
+
+  test('an invalid language falls back to the default locale', () => {
+    expect(
+      spaced(formatRefillPeriod(7888, toIntlLocale('not a language')))
+    ).toBe('2 hr 11 min')
+  })
+
+  test('under an hour shows minutes only, whole hours show hours only', () => {
+    expect(spaced(formatRefillPeriod(45 * 60, 'en'))).toBe('45 min')
+    expect(spaced(formatRefillPeriod(3 * 3600, 'en'))).toBe('3 hr')
+    expect(spaced(formatRefillPeriod(10, 'en'))).toBe('1 min')
+  })
+})
+
+describe('key order', () => {
+  const key = (index: number, state: NovelAIKeyView['state']) =>
+    ({ index, enabled: true, state }) satisfies NovelAIKeyView
+
+  test('keys needing attention come first, then by number', () => {
+    const sorted = sortNovelAIKeys([
+      key(0, 'available'),
+      key(1, 'low'),
+      key(2, 'used_up'),
+      key(3, 'inactive'),
+      key(4, 'used_up'),
+      key(5, 'unread'),
+    ])
+    expect(sorted.map((item) => item.index)).toEqual([3, 2, 4, 1, 5, 0])
+  })
+
+  test('sorting leaves the given list as it was', () => {
+    const keys = [key(0, 'available'), key(1, 'used_up')]
+    sortNovelAIKeys(keys)
+    expect(keys.map((item) => item.index)).toEqual([0, 1])
+  })
+})

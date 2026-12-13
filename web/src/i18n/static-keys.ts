@@ -1801,4 +1801,9 @@ export const STATIC_I18N_KEYS = [
   'Overview',
   'Quick checks',
   'Setup',
+  // NovelAI accounts: the source of a reading and the V5 allowance filter.
+  'Read by a request',
+  'Read by a balance update',
+  'Read by a channel test',
+  'V5 used up, low or subscription inactive',
 ] as const

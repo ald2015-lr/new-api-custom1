@@ -45,6 +45,7 @@ import {
   CodexUsageDialog,
   type CodexUsageDialogData,
 } from './codex-usage-dialog'
+import { NovelAIAccountDialog } from './novelai-account-dialog'
 
 type BalanceQueryDialogProps = {
   initialRawResponse?: string
@@ -163,6 +164,19 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
   const formatDate = (timestamp: number) => {
     if (!timestamp) return 'Never'
     return formatTimestampToDate(timestamp)
+  }
+
+  // A NovelAI channel shows each key's account, and updates them there.
+  if (isAnlasBalance) {
+    return (
+      <NovelAIAccountDialog
+        channel={currentRow}
+        open={props.open}
+        onOpenChange={(v) => {
+          if (!v) handleClose()
+        }}
+      />
+    )
   }
 
   if (isCodex) {

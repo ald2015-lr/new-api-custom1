@@ -1,0 +1,565 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { useEffect } from 'react'
+import { toast } from 'sonner'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+
+import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
+
+import { CHANNEL_TYPE_NOVELAI } from '../../constants'
+import {
+  channelSchema,
+  type Channel,
+  type NovelAIAccountDetail,
+  type NovelAIAccountSummary,
+  type NovelAIKeyView,
+} from '../../types'
+import { BalanceCell } from '../channels-columns'
+import { ChannelsProvider, useChannels } from '../channels-provider'
+import { NovelAIAccountDialog } from '../dialogs/novelai-account-dialog'
+
+const NOW = 1797900000
+const thresholds = {
+  free_margin_percent: 2,
+  low_percent: 10,
+  stale_hours: 6,
+  anlas_low_below: 30,
+}
+
+// The owner's key as NovelAI answered it: Opus, the subscription's share
+// used up and 101% bought.
+const ownerKey: NovelAIKeyView = {
+  index: 0,
+  enabled: true,
+  state: 'available',
+  read_at: NOW - 60,
+  source: 'relay',
+  tier: 3,
+  active: true,
+  expires_at: 1797945013,
+  anlas: 19641,
+  anlas_fixed: 0,
+  anlas_purchased: 19641,
+  usage: {
+    percent: 0,
+    purchased_percent: 101,
+    negative: false,
+    seconds_per_percent: 7888,
+  },
+}
+
+function summaryOf(
+  key: NovelAIKeyView,
+  extra: Partial<NovelAIAccountSummary> = {}
+): NovelAIAccountSummary {
+  return {
+    state: key.state,
+    keys_total: 1,
+    keys_enabled: 1,
+    keys_used_up: key.state === 'used_up' ? 1 : 0,
+    keys_low: key.state === 'low' ? 1 : 0,
+    keys_inactive: key.state === 'inactive' ? 1 : 0,
+    keys_unknown: key.state === 'unknown' ? 1 : 0,
+    keys_unread: key.state === 'unread' ? 1 : 0,
+    keys_anlas_low: key.anlas_low ? 1 : 0,
+    keys_stale_attention: key.stale ? 1 : 0,
+    anlas: key.anlas,
+    anlas_keys: key.anlas == null ? 0 : 1,
+    recover_at: key.state === 'used_up' ? key.recover_at : undefined,
+    key,
+    ...extra,
+  }
+}
+
+function novelAIChannel(
+  summary: NovelAIAccountSummary | undefined,
+  overrides: Record<string, unknown> = {}
+): Channel {
+  return channelSchema.parse({
+    id: 64,
+    type: CHANNEL_TYPE_NOVELAI,
+    key: '',
+    name: 'nai-pool',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance: summary?.anlas ?? 0,
+    balance_updated_time: NOW,
+    novelai_account: summary,
+    ...overrides,
+  })
+}
+
+function HideSensitive() {
+  const { setSensitiveVisible } = useChannels()
+  useEffect(() => setSensitiveVisible(false), [setSensitiveVisible])
+  return null
+}
+
+let client: QueryClient
+
+function renderCell(channel: Channel, options: { hidden?: boolean } = {}) {
+  return render(
+    <QueryClientProvider client={client}>
+      <ChannelsProvider>
+        {options.hidden && <HideSensitive />}
+        <BalanceCell channel={channel} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+}
+
+function renderDialog(channel: Channel) {
+  return render(
+    <QueryClientProvider client={client}>
+      <ChannelsProvider>
+        <NovelAIAccountDialog channel={channel} open onOpenChange={vi.fn()} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+}
+
+function mockDetail(detail: NovelAIAccountDetail | unknown[]) {
+  return vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/channel/64/novelai_account') {
+      return { data: { success: true, message: '', data: detail } }
+    }
+    return { data: { success: true, data: [] } }
+  })
+}
+
+function detailOf(
+  keys: NovelAIKeyView[],
+  extra: Partial<NovelAIAccountSummary> = {}
+): NovelAIAccountDetail {
+  return {
+    ...summaryOf(keys[0], {
+      keys_total: keys.length,
+      keys_enabled: keys.filter((key) => key.enabled).length,
+      ...extra,
+    }),
+    key: undefined,
+    keys,
+    thresholds,
+  }
+}
+
+function setMobile(mobile: boolean) {
+  const original = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...original(query),
+    matches: mobile && query === '(max-width: 640px)',
+  }))
+}
+
+beforeEach(() => {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(NOW * 1000))
+  vi.spyOn(api, 'get').mockResolvedValue({ data: { success: true, data: [] } })
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  client.clear()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset()
+  localStorage.clear()
+})
+
+describe('the channel list cell', () => {
+  test('the owner account shows Opus, its Anlas and subscription 0% + purchased 101% without a used-up badge', async () => {
+    const user = userEvent.setup()
+    renderCell(novelAIChannel(summaryOf(ownerKey)))
+
+    expect(screen.getByText('Opus')).toBeInTheDocument()
+    expect(screen.getByText('19,641 Anlas')).toBeInTheDocument()
+    expect(
+      screen.getByText('V5: subscription 0% + purchased 101%')
+    ).toBeInTheDocument()
+    expect(screen.queryByText('V5 used up')).not.toBeInTheDocument()
+
+    await user.hover(screen.getByText('Opus'))
+    expect(
+      await screen.findByText(
+        'Subscription share used up; V5 images now use the purchased share'
+      )
+    ).toBeInTheDocument()
+  })
+
+  test('a used-up key shows when it is expected back and that its Anlas are low', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf({
+          ...ownerKey,
+          state: 'used_up',
+          anlas: 12,
+          anlas_low: true,
+          usage: { percent: 0, purchased_percent: 0, negative: true },
+          recover_at: NOW + 3 * 3600,
+        })
+      )
+    )
+
+    expect(screen.getByText('V5 used up')).toBeInTheDocument()
+    expect(screen.getByText('Expected back in 3 hours')).toBeInTheDocument()
+    expect(screen.getByText('Anlas low')).toBeInTheDocument()
+  })
+
+  test('a reading NovelAI contradicted explains the charge instead of showing a share left', async () => {
+    const user = userEvent.setup()
+    renderCell(
+      novelAIChannel(
+        summaryOf({
+          ...ownerKey,
+          state: 'used_up',
+          contradiction: true,
+          usage: { percent: 40, purchased_percent: 0, negative: true },
+        })
+      )
+    )
+
+    expect(screen.queryByText(/V5: subscription/)).not.toBeInTheDocument()
+    await user.hover(screen.getByText('V5 used up'))
+    expect(
+      await screen.findByText(
+        'NovelAI asked Anlas for a V5 image the reading showed within the allowance'
+      )
+    ).toBeInTheDocument()
+  })
+
+  test.each([
+    [
+      'low',
+      {
+        state: 'low',
+        usage: { percent: 6, purchased_percent: 0, negative: false },
+      },
+      ['V5 low', 'V5: subscription 6% + purchased 0%'],
+      'Opus',
+      'V5 images do not spend Anlas now',
+    ],
+    [
+      'inactive',
+      { state: 'inactive', active: false, usage: undefined },
+      ['Subscription inactive'],
+      'Subscription inactive',
+      'The subscription is not active: every image spends Anlas',
+    ],
+    [
+      'none',
+      { state: 'none', tier: 2, usage: undefined },
+      ['Scroll'],
+      'Scroll',
+      'Not an Opus subscription: V5 images always spend Anlas',
+    ],
+    [
+      'unknown',
+      { state: 'unknown', usage: undefined },
+      ['Opus'],
+      'Opus',
+      'V5 allowance unknown; V5 images are priced by their Anlas',
+    ],
+  ] as const)(
+    'a %s key shows its badges and explains itself',
+    async (_name, key, badges, hoverTarget, explanation) => {
+      const user = userEvent.setup()
+      renderCell(
+        novelAIChannel(summaryOf({ ...ownerKey, ...key } as NovelAIKeyView))
+      )
+
+      for (const badge of badges) {
+        expect(screen.getAllByText(badge).length).toBeGreaterThan(0)
+      }
+      await user.hover(screen.getAllByText(hoverTarget)[0])
+      expect(await screen.findByText(explanation)).toBeInTheDocument()
+    }
+  )
+
+  test('a multi-key channel shows how many keys are used up or low', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf(ownerKey, {
+          state: 'used_up',
+          key: undefined,
+          keys_total: 5,
+          keys_enabled: 5,
+          keys_used_up: 2,
+          keys_low: 1,
+          anlas: 300,
+          anlas_keys: 4,
+        }),
+        { channel_info: { is_multi_key: true, multi_key_size: 5 } }
+      )
+    )
+
+    expect(screen.getByText('V5 used up: 2/5 keys')).toBeInTheDocument()
+    expect(screen.getByText('V5 low: 1/5 keys')).toBeInTheDocument()
+  })
+
+  test('hidden sensitive data masks the shares and the Anlas but keeps the state', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf({
+          ...ownerKey,
+          state: 'low',
+          usage: { percent: 6, purchased_percent: 0, negative: false },
+        })
+      ),
+      { hidden: true }
+    )
+
+    expect(screen.getByText('V5 low')).toBeInTheDocument()
+    expect(screen.queryByText(/6%/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/19,641/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText('V5: subscription ••••% + purchased ••••%')
+    ).toBeInTheDocument()
+  })
+
+  test('a stale reading of a key needing attention says when it was read, an available one does not', () => {
+    const { unmount } = renderCell(
+      novelAIChannel(
+        summaryOf({
+          ...ownerKey,
+          state: 'used_up',
+          stale: true,
+          read_at: NOW - 7 * 3600,
+          usage: { percent: 0, purchased_percent: 0, negative: true },
+        })
+      )
+    )
+    expect(screen.getByText('Read 7 hours ago')).toBeInTheDocument()
+    unmount()
+
+    renderCell(
+      novelAIChannel(summaryOf({ ...ownerKey, read_at: NOW - 7 * 3600 }))
+    )
+    expect(screen.queryByText(/^Read /)).not.toBeInTheDocument()
+  })
+
+  test('an estimated refill says it is an estimate', async () => {
+    const user = userEvent.setup()
+    renderCell(
+      novelAIChannel(
+        summaryOf({
+          ...ownerKey,
+          state: 'low',
+          estimated: true,
+          usage: { percent: 0, purchased_percent: 0, negative: true },
+        })
+      )
+    )
+
+    await user.hover(screen.getByText('V5 low'))
+    expect(
+      await screen.findByText('Estimated from the refill rate')
+    ).toBeInTheDocument()
+  })
+
+  test('a channel of another type shows nothing about V5', () => {
+    renderCell(
+      channelSchema.parse({
+        id: 1,
+        type: 1,
+        key: '',
+        name: 'openai',
+        status: 1,
+        created_time: 1,
+        test_time: 0,
+        response_time: 0,
+        balance: 10,
+        balance_updated_time: 1,
+      })
+    )
+
+    expect(screen.queryByText(/V5/)).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'NovelAI account details' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('the details button opens every key by number with the keyboard, never a key', async () => {
+    const get = mockDetail(
+      detailOf([
+        ownerKey,
+        {
+          ...ownerKey,
+          index: 1,
+          state: 'used_up',
+          usage: { percent: 0, purchased_percent: 0, negative: true },
+        },
+        { ...ownerKey, index: 2, enabled: false },
+      ])
+    )
+    const user = userEvent.setup()
+    renderCell(
+      novelAIChannel(summaryOf(ownerKey, { key: undefined, keys_total: 3 }), {
+        channel_info: { is_multi_key: true, multi_key_size: 3 },
+      })
+    )
+
+    screen.getByRole('button', { name: 'NovelAI account details' }).focus()
+    await user.keyboard('{Enter}')
+
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText('Key #1')).toBeInTheDocument()
+    expect(within(dialog).getByText('Key #2')).toBeInTheDocument()
+    expect(within(dialog).getByText('Key #3')).toBeInTheDocument()
+    expect(within(dialog).getByText('Disabled')).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('pst-test')
+    expect(
+      get.mock.calls.some(([url]) => url === '/api/channel/64/novelai_account')
+    ).toBe(true)
+  })
+})
+
+describe('the NovelAI account dialog', () => {
+  test.each([
+    ['root', { id: 1, username: 'root', role: ROLE.SUPER_ADMIN }, true],
+    [
+      'a deputy admin',
+      {
+        id: 2,
+        username: 'deputy',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: { channel: { read: true, operate: true } },
+        },
+      },
+      false,
+    ],
+    [
+      'an admin who may read billing',
+      {
+        id: 3,
+        username: 'admin',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: {
+            channel: { read: true },
+            billing: { read: true },
+          },
+        },
+      },
+      true,
+    ],
+  ])('%s sees where to buy more: %s', async (_who, account, sees) => {
+    useAuthStore.getState().auth.setUser(account)
+    mockDetail(detailOf([ownerKey]))
+    renderDialog(novelAIChannel(summaryOf(ownerKey)))
+
+    expect(await screen.findByText('Key #1')).toBeInTheDocument()
+    const hint = screen.queryByText(
+      "To buy more, sign in to this key's NovelAI account on NovelAI's website and open its subscription settings."
+    )
+    const after = screen.queryByText(
+      'After buying, update the balance to read the account again.'
+    )
+    expect(Boolean(hint)).toBe(sees)
+    expect(Boolean(after)).toBe(sees)
+  })
+
+  test('the balance update needs the channel operate permission', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 2,
+      username: 'reader',
+      role: ROLE.ADMIN,
+      permissions: { admin_permissions: { channel: { read: true } } },
+    })
+    mockDetail(detailOf([ownerKey]))
+    renderDialog(novelAIChannel(summaryOf(ownerKey)))
+
+    expect(await screen.findByText('Key #1')).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Update Balance' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('a partial update of many keys says how many were read', async () => {
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/channel/64/novelai_account') {
+        return { data: { success: true, data: detailOf([ownerKey]) } }
+      }
+      if (url === '/api/channel/update_balance/64') {
+        return {
+          data: {
+            success: true,
+            message: '',
+            balance: 19641,
+            keys_total: 5,
+            keys_read: 3,
+            keys_failed: 0,
+            keys_skipped: 2,
+          },
+        }
+      }
+      return { data: { success: true, data: [] } }
+    })
+    const info = vi.spyOn(toast, 'info')
+    const user = userEvent.setup()
+    renderDialog(novelAIChannel(summaryOf(ownerKey)))
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Update Balance' })
+    )
+
+    await waitFor(() =>
+      expect(info).toHaveBeenCalledWith(
+        'Read 3 of 5 keys; update again to read the rest'
+      )
+    )
+    expect(
+      get.mock.calls.some(([url]) => url === '/api/channel/update_balance/64')
+    ).toBe(true)
+  })
+
+  test('an answer of another shape reads as not read yet, not as an error', async () => {
+    mockDetail([])
+    renderDialog(novelAIChannel(undefined))
+
+    expect(await screen.findByText('Not read yet')).toBeInTheDocument()
+    expect(
+      screen.queryByText('Failed to load NovelAI account')
+    ).not.toBeInTheDocument()
+  })
+
+  test('a phone lists each key as a card, a desktop as a table', async () => {
+    setMobile(true)
+    mockDetail(detailOf([ownerKey]))
+    const { unmount } = renderDialog(novelAIChannel(summaryOf(ownerKey)))
+    expect(await screen.findByText('Key #1')).toBeInTheDocument()
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    unmount()
+
+    vi.mocked(window.matchMedia).mockRestore()
+    setMobile(false)
+    renderDialog(novelAIChannel(summaryOf(ownerKey)))
+    expect(await screen.findByRole('table')).toBeInTheDocument()
+  })
+})

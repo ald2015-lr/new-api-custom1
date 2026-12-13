@@ -110,6 +110,7 @@ import { useChannels } from './channels-provider'
 import { DataTableRowActions } from './data-table-row-actions'
 import { DataTableTagRowActions } from './data-table-tag-row-actions'
 import type { CodexUsageDialogData } from './dialogs/codex-usage-dialog'
+import { NovelAIAccountSummaryRow } from './novelai-account-summary'
 import { NumericSpinnerInput } from './numeric-spinner-input'
 
 // The balance dialogs are chunks of their own (the raw-response viewer brings
@@ -465,6 +466,7 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       : remainingFull
   // A NovelAI channel's balance is its account's Anlas, not USD.
   const isAnlasBalance = channel.type === CHANNEL_TYPE_NOVELAI
+  const novelai = channel.novelai_account
   if (!balanceQueryable) {
     remainingFull = '-'
     remainingDisplay = '-'
@@ -580,6 +582,18 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         toast.success(
           t('Balance updated: {{balance}}', { balance: updatedBalance })
         )
+        if (
+          response.keys_total != null &&
+          response.keys_read != null &&
+          response.keys_read < response.keys_total
+        ) {
+          toast.info(
+            t(
+              'Read {{read}} of {{total}} keys; update again to read the rest',
+              { read: response.keys_read, total: response.keys_total }
+            )
+          )
+        }
         void queryClient.invalidateQueries({
           queryKey: channelsQueryKeys.lists(),
         })
@@ -684,10 +698,21 @@ export function BalanceCell({ channel }: { channel: Channel }) {
                 updatedTime={channel.balance_updated_time}
               />
             )}
+            {isAnlasBalance && isMultiKeyChannel(channel) && novelai && (
+              <p>{t('Sum of {{count}} keys', { count: novelai.anlas_keys })}</p>
+            )}
+            {isAnlasBalance && novelai && novelai.keys_unread > 0 && (
+              <p>
+                {t('Not read yet: {{count}} keys', {
+                  count: novelai.keys_unread,
+                })}
+              </p>
+            )}
             {balanceQueryHint && <p>{t('Click to update balance')}</p>}
           </TooltipContent>
         </Tooltip>
       </div>
+      {isAnlasBalance && <NovelAIAccountSummaryRow channel={channel} />}
       {quotaLimit && (
         <div
           className={cn(
@@ -1347,6 +1372,17 @@ export function useChannelsColumns(
         header: t('Used / Remaining'),
         cell: ({ row }) => <BalanceCell channel={row.original} />,
         size: 180,
+      },
+
+      // The V5 allowance filter's column, never shown: the server filters.
+      {
+        id: 'novelai_v5',
+        accessorFn: (row) => row.novelai_account?.state,
+        header: t('V5 allowance'),
+        cell: () => null,
+        enableSorting: false,
+        enableHiding: false,
+        meta: { mobileHidden: true },
       },
 
       // Response Time column

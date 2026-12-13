@@ -1,0 +1,244 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import type { ColumnFiltersState } from '@tanstack/react-table'
+
+import type { StatusBadgeProps } from '@/components/status-badge'
+import {
+  formatNumber,
+  formatTimestampRelative,
+  formatTimestampToDate,
+} from '@/lib/format'
+
+import type { NovelAIKeyView, NovelAIV5State } from '../types'
+
+// NovelAI's subscription tiers. Product names: shown as they are in every
+// language.
+const NOVELAI_TIER_NAMES: Record<number, string> = {
+  0: 'Paper',
+  1: 'Tablet',
+  2: 'Scroll',
+  3: 'Opus',
+}
+
+/** The name of a NovelAI subscription tier, undefined for an unknown one. */
+export function novelAITierName(tier?: number | null): string | undefined {
+  return tier == null ? undefined : NOVELAI_TIER_NAMES[tier]
+}
+
+// How urgently a key needs the owner, most urgent first.
+const NOVELAI_STATE_RANKS: Record<NovelAIV5State, number> = {
+  inactive: 6,
+  used_up: 5,
+  low: 4,
+  unknown: 3,
+  unread: 2,
+  available: 1,
+  none: 0,
+}
+
+/** The badge colour of a key's V5 state. */
+export function novelAIStateVariant(
+  state: NovelAIV5State
+): StatusBadgeProps['variant'] {
+  switch (state) {
+    case 'available':
+      return 'success'
+    case 'low':
+      return 'warning'
+    case 'used_up':
+    case 'inactive':
+      return 'danger'
+    default:
+      return 'neutral'
+  }
+}
+
+/** The keys, most urgent first and then by number; the list is not changed. */
+export function sortNovelAIKeys(keys: NovelAIKeyView[]): NovelAIKeyView[] {
+  return [...keys].sort(
+    (a, b) =>
+      NOVELAI_STATE_RANKS[b.state] - NOVELAI_STATE_RANKS[a.state] ||
+      a.index - b.index
+  )
+}
+
+/** Whether a key's V5 allowance needs the owner: used up, low or inactive. */
+export function novelAINeedsAttention(state: NovelAIV5State): boolean {
+  return state === 'used_up' || state === 'low' || state === 'inactive'
+}
+
+/**
+ * How long NovelAI says the bar takes to refill (timeUntilNextPercent), in
+ * hours and minutes of the locale, which must already be an Intl locale.
+ */
+export function formatRefillPeriod(seconds: number, locale?: string): string {
+  const totalMinutes = Math.max(1, Math.round(seconds / 60))
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  const format = (value: number, unit: 'hour' | 'minute') =>
+    new Intl.NumberFormat(locale, {
+      style: 'unit',
+      unit,
+      unitDisplay: 'short',
+    }).format(value)
+  if (hours === 0) return format(minutes, 'minute')
+  if (minutes === 0) return format(hours, 'hour')
+  return `${format(hours, 'hour')} ${format(minutes, 'minute')}`
+}
+
+// The source of a reading as the console names it.
+const NOVELAI_SOURCE_LABELS: Record<string, string> = {
+  relay: 'Read by a request',
+  refusal: 'Read by a request',
+  balance: 'Read by a balance update',
+  test: 'Read by a channel test',
+}
+
+type Translate = (key: string, options?: Record<string, unknown>) => string
+
+/**
+ * What a key's reading tells, one line each, for its tooltip and the
+ * details: the V5 allowance (V5 images only; V4.5 and older at the basic
+ * size never use it), whether V5 images are free now and when they are
+ * expected back, the Anlas, the subscription and when it was read. masked
+ * hides the figures; locale must already be an Intl locale.
+ */
+export function describeNovelAIKey(
+  key: NovelAIKeyView,
+  t: Translate,
+  options: { locale?: string; masked?: boolean; now: number }
+): string[] {
+  const figure = (value: number) =>
+    options.masked ? '••••' : formatNumber(value, options.locale)
+  const lines: string[] = []
+  const usage = key.usage
+  const shareShown =
+    usage != null &&
+    !key.contradiction &&
+    (key.state === 'available' ||
+      key.state === 'low' ||
+      key.state === 'used_up')
+  if (shareShown) {
+    lines.push(
+      t('Subscription {{percent}}% + purchased {{purchased}}%', {
+        percent: figure(usage.percent),
+        purchased: figure(usage.purchased_percent),
+      })
+    )
+  }
+  if (key.state === 'available' || key.state === 'low') {
+    lines.push(t('V5 images do not spend Anlas now'))
+    if (usage && usage.percent <= 0 && usage.purchased_percent > 0) {
+      lines.push(
+        t('Subscription share used up; V5 images now use the purchased share')
+      )
+    }
+  }
+  if (key.state === 'used_up') {
+    lines.push(t('V5 images spend Anlas now'))
+    lines.push(
+      key.recover_at
+        ? t('Expected back at {{time}}', {
+            time: formatTimestampToDate(key.recover_at),
+          })
+        : t('Refill time unknown')
+    )
+  }
+  if (key.estimated) lines.push(t('Estimated from the refill rate'))
+  if (key.state === 'unknown') {
+    lines.push(t('V5 allowance unknown; V5 images are priced by their Anlas'))
+  }
+  if (key.state === 'none') {
+    lines.push(t('Not an Opus subscription: V5 images always spend Anlas'))
+  }
+  if (key.state === 'inactive') {
+    lines.push(t('The subscription is not active: every image spends Anlas'))
+  }
+  if (key.contradiction) {
+    lines.push(
+      t(
+        'NovelAI asked Anlas for a V5 image the reading showed within the allowance'
+      )
+    )
+  }
+  if (
+    usage?.seconds_per_percent &&
+    (key.state === 'used_up' || key.state === 'low')
+  ) {
+    lines.push(
+      t('Next +1% within about {{duration}}', {
+        duration: formatRefillPeriod(usage.seconds_per_percent, options.locale),
+      })
+    )
+  }
+  if (key.anlas_fixed != null && key.anlas_purchased != null) {
+    lines.push(
+      t('Subscription {{fixed}} · purchased {{purchased}}', {
+        fixed: figure(key.anlas_fixed),
+        purchased: figure(key.anlas_purchased),
+      })
+    )
+  }
+  if (key.anlas_low && key.anlas != null) {
+    lines.push(
+      t('Fewer Anlas than one paid V5 image ({{anlas}} Anlas)', {
+        anlas: figure(key.anlas),
+      })
+    )
+  }
+  if (key.expires_at) {
+    const date = options.masked ? '••••' : formatTimestampToDate(key.expires_at)
+    lines.push(
+      key.expires_at < options.now
+        ? t('Ended {{date}}', { date })
+        : t('Until {{date}}', { date })
+    )
+  }
+  if (key.grace_period) lines.push(t('NovelAI reports a grace period'))
+  if (key.read_at) {
+    const read = t('Read {{when}}', {
+      when: formatTimestampRelative(key.read_at, 'seconds', options.locale),
+    })
+    const source = key.source ? NOVELAI_SOURCE_LABELS[key.source] : undefined
+    lines.push(source ? `${read} · ${t(source)}` : read)
+  }
+  if (key.error) {
+    lines.push(t('Last read failed: {{error}}', { error: key.error }))
+  }
+  return lines
+}
+
+/** The channel list's filter of NovelAI channels needing attention. */
+export const NOVELAI_V5_FILTER_COLUMN = 'novelai_v5'
+
+/**
+ * The column filters with the V5 filter set to value (cleared when empty),
+ * every other filter as it was.
+ */
+export function withNovelAIV5Filter(
+  filters: ColumnFiltersState,
+  value: string[]
+): ColumnFiltersState {
+  const others = filters.filter(
+    (filter) => filter.id !== NOVELAI_V5_FILTER_COLUMN
+  )
+  return value.length > 0
+    ? [...others, { id: NOVELAI_V5_FILTER_COLUMN, value }]
+    : others
+}

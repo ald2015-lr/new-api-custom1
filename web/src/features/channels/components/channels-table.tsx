@@ -57,6 +57,8 @@ import {
   DEFAULT_PAGE_SIZE,
   CHANNEL_STATUS,
   CHANNEL_STATUS_OPTIONS,
+  CHANNEL_TYPE_NOVELAI,
+  NOVELAI_V5_FILTER_OPTIONS,
 } from '../constants'
 import { useChannelPriorityDrag } from '../hooks/use-channel-priority-drag'
 import { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
@@ -71,6 +73,10 @@ import {
   isTagAggregateRow,
   getChannelTypeLabel,
 } from '../lib'
+import {
+  NOVELAI_V5_FILTER_COLUMN,
+  withNovelAIV5Filter,
+} from '../lib/novelai-account'
 import type { Channel, ChannelSortBy } from '../types'
 import { ChannelCard } from './channel-card'
 import { ChannelPriorityContext } from './channel-priority-context'
@@ -84,6 +90,7 @@ import { ChannelTypeLogo } from './channel-type-badge'
 import { useChannelsColumns } from './channels-columns'
 import { useChannels } from './channels-provider'
 import { DataTableBulkActions } from './data-table-bulk-actions'
+import { NovelAIUsageBanner } from './novelai-usage-banner'
 
 const route = getRouteApi('/_authenticated/channels/')
 const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility'
@@ -154,6 +161,11 @@ export function ChannelsTable() {
       { columnId: 'type', searchKey: 'type', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
       { columnId: 'model', searchKey: 'model', type: 'string' },
+      {
+        columnId: NOVELAI_V5_FILTER_COLUMN,
+        searchKey: 'v5',
+        type: 'array',
+      },
     ],
   })
 
@@ -182,6 +194,10 @@ export function ChannelsTable() {
   )
   const groupFilter =
     (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
+  const novelaiV5Filter =
+    (columnFilters.find((f) => f.id === NOVELAI_V5_FILTER_COLUMN)
+      ?.value as string[]) || []
+  const novelaiV5 = novelaiV5Filter[0]
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -258,6 +274,7 @@ export function ChannelsTable() {
       ...sortParams,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
+      novelai_v5: novelaiV5,
     }),
     queryFn: async () => {
       if (shouldSearch) {
@@ -282,6 +299,7 @@ export function ChannelsTable() {
             ...sortParams,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
+            novelai_v5: novelaiV5,
           })
         )
       } else {
@@ -304,6 +322,7 @@ export function ChannelsTable() {
             ...sortParams,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
+            novelai_v5: novelaiV5,
           })
         )
       }
@@ -327,6 +346,10 @@ export function ChannelsTable() {
     }
     void queryClient.invalidateQueries({
       queryKey: CHANNEL_QUOTA_LIMITS_QUERY_KEY,
+    })
+    // The NovelAI banner follows balance updates, edits and refreshes.
+    void queryClient.invalidateQueries({
+      queryKey: channelsQueryKeys.novelaiUsage(),
     })
   }, [dataUpdatedAt, queryClient])
 
@@ -433,6 +456,7 @@ export function ChannelsTable() {
     initialColumnVisibility: {
       models: false,
       tag: false,
+      [NOVELAI_V5_FILTER_COLUMN]: false,
     },
     columnVisibilityStorageKey: CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY,
     columnSizingStorageKey: isMobile
@@ -569,6 +593,21 @@ export function ChannelsTable() {
           )}
           cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
           applyHeaderSize
+          beforeTable={
+            <NovelAIUsageBanner
+              active={novelaiV5Filter.length > 0}
+              onShow={() =>
+                onColumnFiltersChange((previous) =>
+                  withNovelAIV5Filter(previous, ['attention'])
+                )
+              }
+              onShowAll={() =>
+                onColumnFiltersChange((previous) =>
+                  withNovelAIV5Filter(previous, [])
+                )
+              }
+            />
+          }
           afterTable={<ChannelPriorityStatus order={priorityOrder} />}
           toolbarProps={{
             collapsibleOnMobile: true,
@@ -606,6 +645,17 @@ export function ChannelsTable() {
                 options: groupFilterOptions,
                 singleSelect: true,
               },
+              ...(Number(typeCounts?.[CHANNEL_TYPE_NOVELAI]) > 0 ||
+              novelaiV5Filter.length > 0
+                ? [
+                    {
+                      columnId: NOVELAI_V5_FILTER_COLUMN,
+                      title: t('V5 allowance'),
+                      options: [...NOVELAI_V5_FILTER_OPTIONS],
+                      singleSelect: true,
+                    },
+                  ]
+                : []),
             ],
             preActions: (
               <>
