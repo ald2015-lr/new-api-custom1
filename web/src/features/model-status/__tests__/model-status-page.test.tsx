@@ -388,6 +388,29 @@ describe('intro', () => {
     ).toBeInTheDocument()
   })
 
+  it('leaves the "Deep comparison" mark out of the intro when only relay lines have deep comparison on, as no card shows it', async () => {
+    serve([
+      modelStatus([
+        summary({
+          name: 'relay-a',
+          relay: true,
+          deep: true,
+          state: 'relay',
+          basis: '',
+        }),
+        summary({ name: 'relay-b', relay: true, deep: true }),
+        summary({ name: 'gpt-5.5', deep: false }),
+      ]),
+    ])
+    renderPage()
+    await screen.findByRole('article', { name: 'gpt-5.5' })
+
+    expect(screen.queryByText('Deep comparison')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Models marked "Deep comparison"/)
+    ).not.toBeInTheDocument()
+  })
+
   it('leaves deep comparison out when no name has it', async () => {
     serve([modelStatus([summary({ deep: false })])])
     renderPage()

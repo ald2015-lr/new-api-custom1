@@ -29,8 +29,8 @@ import {
 type PageIntroProps = {
   /** Phone layout: the method text folds away. */
   compact: boolean
-  /** Some listed name has deep comparison on. */
-  anyDeep: boolean
+  /** Some card carries the "Deep comparison" tag (deep on, not a relay line). */
+  anyDeepTag: boolean
   /** Title of the verify section, when the intro links to it. */
   verifyLinkLabel?: string
   onShowVerify?: () => void
@@ -49,7 +49,7 @@ export function PageIntro(props: PageIntroProps) {
           'The quick check needs no official key: it looks at traits such as how text is split into tokens and which model the upstream reports, to tell which vendor a model comes from and, for some models, which generation.'
         )}
       </p>
-      {props.anyDeep && (
+      {props.anyDeepTag && (
         <p>
           {t(
             'Models marked "Deep comparison" are also asked the same questions as the official model, and their answers are compared item by item.'

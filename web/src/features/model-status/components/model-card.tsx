@@ -25,7 +25,12 @@ import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { cn } from '@/lib/utils'
 
-import { cardSentence, formatDay, statusBadgeOf } from '../lib/view-model'
+import {
+  cardSentence,
+  formatDay,
+  showsDeepTag,
+  statusBadgeOf,
+} from '../lib/view-model'
 import type { PublicModelSummary } from '../types'
 
 /** Link look of the card actions: underlined and AA on the card. */
@@ -63,7 +68,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
     item.basis === 'deep' && item.indistinguishable_from.length > 0
   const metaParts: { key: string; node: ReactNode }[] = []
   // A relay line's deep result is never shown here, so no deep tag.
-  if (item.deep && !item.relay) {
+  if (showsDeepTag(item)) {
     metaParts.push({
       key: 'deep',
       node: (

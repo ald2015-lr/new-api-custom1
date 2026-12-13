@@ -54,6 +54,7 @@ import {
   facetCounts,
   matchesFilters,
   normalizeSearch,
+  showsDeepTag,
   vendorsOf,
   verifyTitleKey,
 } from '../lib/view-model'
@@ -200,7 +201,12 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
     [items, normalizedQuery, vendor]
   )
   const vendors = useMemo(() => vendorsOf(items), [items])
+  // Deep comparison runs on relay lines too, and their results go to the
+  // public log (the verify section says so), but a relay card carries no
+  // "Deep comparison" tag: the intro explains the tag only when a card
+  // shows it (showsDeepTag, the card's own rule).
   const anyDeep = useMemo(() => items.some((item) => item.deep), [items])
+  const anyDeepTag = useMemo(() => items.some(showsDeepTag), [items])
   const anyRelay = useMemo(
     () => items.some((item) => item.state === 'relay'),
     [items]
@@ -330,7 +336,7 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
       <div className='space-y-4'>
         <PageIntro
           compact={compact}
-          anyDeep={anyDeep}
+          anyDeepTag={anyDeepTag}
           verifyLinkLabel={
             verifyAtBottom && items.length > 0
               ? t(verifyTitleKey(data.public_log, anyDeep))

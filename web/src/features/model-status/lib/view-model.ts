@@ -179,6 +179,15 @@ export function formatDay(
   return new Intl.DateTimeFormat(locale, options).format(date)
 }
 
+/**
+ * Whether the card of an item carries the "Deep comparison" tag: deep
+ * comparison on, and not a relay line, whose deep result this page never
+ * shows.
+ */
+export function showsDeepTag(item: PublicModelSummary): boolean {
+  return item.deep && !item.relay
+}
+
 /** The title the verify section has on this install. */
 export function verifyTitleKey(publicLog: boolean, anyDeep: boolean): string {
   return publicLog && anyDeep
