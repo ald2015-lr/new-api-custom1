@@ -1032,6 +1032,48 @@ describe('the NovelAI account dialog', () => {
     }
   })
 
+  test('a key whose latest read failed but keeps an older reading needs attention and says the read failed', async () => {
+    const keys: NovelAIKeyView[] = Array.from({ length: 9 }, (_, index) => ({
+      ...ownerKey,
+      index,
+    }))
+    keys[4] = {
+      ...ownerKey,
+      index: 4,
+      usage: { percent: 80, purchased_percent: 0, negative: false },
+      error: refusedKey.error,
+      error_at: NOW - 30,
+      error_key: refusedKey.error_key,
+      error_params: refusedKey.error_params,
+    }
+    mockDetail(detailOf(keys, { keys_read_failed: 1 }))
+    const user = userEvent.setup()
+    renderDialog(
+      novelAIChannel(summaryOf(ownerKey, { keys_read_failed: 1 }), {
+        channel_info: { is_multi_key: true, multi_key_size: 9 },
+      })
+    )
+
+    expect(await screen.findByText('Key #5')).toBeInTheDocument()
+    const rows = screen.getAllByRole('row').slice(1)
+    expect(rows).toHaveLength(9)
+    expect(within(rows[0]).getByText('Key #5')).toBeInTheDocument()
+    expect(within(rows[0]).getByText('Read failed')).toBeInTheDocument()
+    expect(
+      within(rows[0]).getAllByText('Subscription 80% + purchased 0%')
+    ).not.toHaveLength(0)
+    expect(within(rows[1]).getByText('Key #1')).toBeInTheDocument()
+    expect(within(rows[1]).queryByText('Read failed')).not.toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole('switch', { name: 'Only keys that need attention' })
+    )
+
+    const shown = screen.getAllByRole('row').slice(1)
+    expect(shown).toHaveLength(1)
+    expect(within(shown[0]).getByText('Key #5')).toBeInTheDocument()
+  })
+
   test('a long read failure wraps inside the desktop table', async () => {
     mockDetail(detailOf([ownerKey, { ...refusedKey, index: 1 }]))
     renderDialog(novelAIChannel(summaryOf(ownerKey)))

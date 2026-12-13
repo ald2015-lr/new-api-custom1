@@ -101,7 +101,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
   const attentionFilter =
     attentionOnly && keys.length > NOVELAI_KEYS_FILTER_FROM
   const shownKeys = attentionFilter
-    ? keys.filter((key) => key.enabled && novelAINeedsAttention(key.state))
+    ? keys.filter((key) => key.enabled && novelAINeedsAttention(key))
     : keys
   // The Anlas of the enabled keys as last read, which the channel's balance
   // sums too; without them, what this dialog's update returned, or else the
@@ -219,6 +219,14 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
           <StatusBadge
             label={stateLabel}
             variant={novelAIStateVariant(key.state)}
+            copyable={false}
+          />
+        )}
+        {/* A failed read shows whether or not an older reading is kept. */}
+        {key.error && (
+          <StatusBadge
+            label={t('Read failed')}
+            variant={novelAIStateVariant('read_failed')}
             copyable={false}
           />
         )}

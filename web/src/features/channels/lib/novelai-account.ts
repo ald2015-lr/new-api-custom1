@@ -78,25 +78,35 @@ export function novelAIStateVariant(
   }
 }
 
+// How urgently a key needs the owner: a key whose latest read failed ranks
+// at least with the keys never read because the read failed, although it
+// shows an older reading.
+function novelAIKeyRank(key: Pick<NovelAIKeyView, 'state' | 'error'>): number {
+  const rank = NOVELAI_STATE_RANKS[key.state]
+  return key.error ? Math.max(rank, NOVELAI_STATE_RANKS.read_failed) : rank
+}
+
 /** The keys, most urgent first and then by number; the list is not changed. */
 export function sortNovelAIKeys(keys: NovelAIKeyView[]): NovelAIKeyView[] {
   return [...keys].sort(
-    (a, b) =>
-      NOVELAI_STATE_RANKS[b.state] - NOVELAI_STATE_RANKS[a.state] ||
-      a.index - b.index
+    (a, b) => novelAIKeyRank(b) - novelAIKeyRank(a) || a.index - b.index
   )
 }
 
 /**
  * Whether a key needs the owner: its V5 allowance used up or low, its
- * subscription inactive, or its account never read because the read failed.
+ * subscription inactive, or its latest read failed, whether or not it keeps
+ * an older reading, as the banner and the channel list count it.
  */
-export function novelAINeedsAttention(state: NovelAIV5State): boolean {
+export function novelAINeedsAttention(
+  key: Pick<NovelAIKeyView, 'state' | 'error'>
+): boolean {
   return (
-    state === 'used_up' ||
-    state === 'low' ||
-    state === 'inactive' ||
-    state === 'read_failed'
+    key.state === 'used_up' ||
+    key.state === 'low' ||
+    key.state === 'inactive' ||
+    key.state === 'read_failed' ||
+    Boolean(key.error)
   )
 }
 

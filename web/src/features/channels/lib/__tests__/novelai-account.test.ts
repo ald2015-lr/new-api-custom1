@@ -24,6 +24,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import type { NovelAIKeyView } from '../../types'
 import {
   formatRefillPeriod,
+  novelAINeedsAttention,
   novelAIReadError,
   novelAITierName,
   sortNovelAIKeys,
@@ -103,6 +104,47 @@ describe('key order', () => {
     sortNovelAIKeys(keys)
     expect(keys.map((item) => item.index)).toEqual([0, 1])
   })
+
+  test('a key whose latest read failed ranks with the failed reads even when it keeps an older reading', () => {
+    const failed = (index: number, state: NovelAIKeyView['state']) => ({
+      ...key(index, state),
+      error: 'NovelAI account answered HTTP 401: Invalid accessToken.',
+    })
+    const sorted = sortNovelAIKeys([
+      key(0, 'available'),
+      key(1, 'unknown'),
+      failed(2, 'available'),
+      key(3, 'read_failed'),
+      failed(4, 'used_up'),
+      key(5, 'low'),
+    ])
+    expect(sorted.map((item) => item.index)).toEqual([4, 5, 2, 3, 1, 0])
+  })
+})
+
+describe('keys needing attention', () => {
+  const key = (state: NovelAIKeyView['state'], error?: string) =>
+    ({ index: 0, enabled: true, state, error }) satisfies NovelAIKeyView
+
+  test.each([
+    ['used_up', true],
+    ['low', true],
+    ['inactive', true],
+    ['read_failed', true],
+    ['available', false],
+    ['unknown', false],
+    ['none', false],
+    ['unread', false],
+  ] as const)('a key %s needs attention: %s', (state, needs) => {
+    expect(novelAINeedsAttention(key(state))).toBe(needs)
+  })
+
+  test.each(['available', 'unknown', 'none'] as const)(
+    'a %s key whose latest read failed needs attention',
+    (state) => {
+      expect(novelAINeedsAttention(key(state, 'timeout'))).toBe(true)
+    }
+  )
 })
 
 describe('read failure', () => {
