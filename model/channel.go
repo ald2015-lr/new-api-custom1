@@ -355,6 +355,10 @@ func (channel *Channel) GetOtherInfo() map[string]any {
 			common.SysLog(common.LogText("failed to unmarshal other info: channel_id=%d, tag=%s, name=%s, error=%v", channel.Id, channel.GetTag(), channel.Name, err))
 		}
 	}
+	if otherInfo == nil {
+		// "null" clears the map; callers write into what they get.
+		otherInfo = make(map[string]any)
+	}
 	return otherInfo
 }
 

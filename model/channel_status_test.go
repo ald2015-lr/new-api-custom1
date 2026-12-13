@@ -722,6 +722,26 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 				kept = map[string]any{}
 				require.NoError(t, common.UnmarshalJsonStr(KeepNovelAIAccount(submitted, `{"status_reason":"old"}`), &kept))
 				assert.NotContains(t, kept, "novelai_account")
+
+				// An other_info of null is an empty one: the readings stay, and
+				// none is "null" again.
+				kept = map[string]any{}
+				require.NoError(t, common.UnmarshalJsonStr(KeepNovelAIAccount("null", storedInfo), &kept))
+				assert.Contains(t, kept, "novelai_account")
+				assert.Equal(t, "{}", KeepNovelAIAccount("null", `{"status_reason":"old"}`))
+			})
+
+			t.Run("a stored other_info of null takes readings", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-null", false, nil)
+				require.NoError(t, db.Model(&Channel{}).Where("id = ?", channel.Id).Update("other_info", "null").Error)
+				write, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-null", Reading: reading(now.Unix(), 40, 0, false, 100)},
+				}, now)
+				require.NoError(t, err)
+				assert.True(t, write.Written)
+				got, account := stored(t, channel.Id)
+				assert.Equal(t, 40.0, account.Keys["0"].Usage.Percent)
+				assert.Equal(t, 100.0, got.Balance)
 			})
 		})
 	}

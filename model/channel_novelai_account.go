@@ -452,6 +452,10 @@ func KeepNovelAIAccount(submitted, stored string) string {
 	if common.UnmarshalJsonStr(submitted, &info) != nil {
 		return submitted
 	}
+	if info == nil {
+		// JSON null clears the map: an empty other_info.
+		info = map[string]any{}
+	}
 	storedInfo := map[string]any{}
 	if stored != "" {
 		_ = common.UnmarshalJsonStr(stored, &storedInfo)
