@@ -209,3 +209,97 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 		"root-turned-off":  {notifyType + " Root notice"},
 	}, received)
 }
+
+// A NovelAI key whose V5 allowance becomes used up, or whose subscription
+// stops being active, earns root one notice for the episode, in root's
+// language; other administrators get none, a disabled key none, and the same
+// reading recorded again nothing more.
+func TestNovelAIAccountNoticesGoToRootOncePerEpisode(t *testing.T) {
+	previousDB := model.DB
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	previousNotifyLimit := constant.NotifyLimitCount
+	previousClient, previousWorker := httpClient, system_setting.WorkerUrl
+	previousRunner := novelAINoticeRunner
+	fetch := system_setting.GetFetchSetting()
+	previousFetch := *fetch
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
+		constant.NotifyLimitCount = previousNotifyLimit
+		httpClient, system_setting.WorkerUrl = previousClient, previousWorker
+		novelAINoticeRunner = previousRunner
+		*fetch = previousFetch
+	})
+	require.NoError(t, i18n.Init())
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.User{}))
+	model.DB = database
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
+	constant.NotifyLimitCount = 100
+	novelAINoticeRunner = func(send func()) { send() }
+
+	var mutex sync.Mutex
+	received := map[string][]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload WebhookPayload
+		if err := common.DecodeJson(r.Body, &payload); err == nil {
+			mutex.Lock()
+			recipient := strings.TrimPrefix(r.URL.Path, "/")
+			received[recipient] = append(received[recipient], payload.Type+" "+payload.Title+" | "+payload.Content)
+			mutex.Unlock()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	httpClient, system_setting.WorkerUrl = server.Client(), ""
+	fetch.EnableSSRFProtection = false
+
+	on := true
+	for _, user := range []struct {
+		name     string
+		role     int
+		language string
+	}{
+		{"root", common.RoleRootUser, "zhCN"},
+		{"admin-with-channel-notices", common.RoleAdminUser, ""},
+	} {
+		setting, err := common.Marshal(dto.UserSetting{NotifyType: dto.NotifyTypeWebhook, WebhookUrl: server.URL + "/" + user.name, ChannelNotifyEnabled: &on, Language: user.language})
+		require.NoError(t, err)
+		require.NoError(t, database.Create(&model.User{Username: user.name, Role: user.role, Status: common.UserStatusEnabled, Setting: string(setting), AffCode: user.name}).Error)
+	}
+	channel := &model.Channel{Name: "nai-pool", Type: constant.ChannelTypeNovelAI, Key: "pst-test-a\npst-test-b\npst-test-off", Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 3, MultiKeyStatusList: map[int]int{2: common.ChannelStatusManuallyDisabled}}}
+	require.NoError(t, database.Create(channel).Error)
+
+	now := time.Now().Unix()
+	usedUp := model.NovelAIKeyReading{ReadAt: now, Source: model.NovelAIReadingByRelay, Tier: model.NovelAIOpusTier, Active: true,
+		Usage: &model.NovelAIUsageReading{Percent: 0, PurchasedPercent: 0, Negative: true, SecondsPerPercent: 1800}, RecoverAt: now + 3*3600}
+	record := func(updates ...model.NovelAIReadingUpdate) {
+		t.Helper()
+		_, err := RecordNovelAIReadings(channel.Id, updates)
+		require.NoError(t, err)
+	}
+	record(model.NovelAIReadingUpdate{Index: 0, Key: "pst-test-a", Reading: usedUp})
+	record(model.NovelAIReadingUpdate{Index: 0, Key: "pst-test-a", Reading: usedUp})
+	record(model.NovelAIReadingUpdate{Index: 2, Key: "pst-test-off", Reading: usedUp})
+	lapsed := model.NovelAIKeyReading{ReadAt: now, Source: model.NovelAIReadingByBalance, Tier: model.NovelAIOpusTier, Active: false}
+	record(model.NovelAIReadingUpdate{Index: 1, Key: "pst-test-b", Reading: lapsed})
+
+	usedUpType := fmt.Sprintf("novelai_v5_used_up_%d", channel.Id)
+	inactiveType := fmt.Sprintf("novelai_subscription_inactive_%d", channel.Id)
+	require.Len(t, received["root"], 2, received)
+	assert.NotContains(t, received, "admin-with-channel-notices")
+	assert.True(t, strings.HasPrefix(received["root"][0], usedUpType+" NovelAI 渠道「nai-pool」"), received["root"][0])
+	assert.Contains(t, received["root"][0], "KEY #1 的 V5 非 Anlas 额度已用完")
+	assert.Contains(t, received["root"][0], "预计约 3 小时后恢复")
+	assert.True(t, strings.HasPrefix(received["root"][1], inactiveType+" NovelAI 渠道「nai-pool」"), received["root"][1])
+	assert.Contains(t, received["root"][1], "KEY #2 的 NovelAI 订阅已失效")
+	for _, notice := range received["root"] {
+		assert.NotContains(t, notice, "pst-test")
+	}
+}

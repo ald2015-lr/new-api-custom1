@@ -262,6 +262,10 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("NovelAI channel #%d key #%d: the request costs Anlas there, so the channel's keys that may generate it free are tried first", 3, 0))
 	assert.Equal(t, "读取 NovelAI 渠道 #3 的 KEY #1 的账户信息失败，图片按 Anlas 计价：HTTP 401",
 		common.LogText("NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s", 3, 1, "HTTP 401"))
+	assert.Equal(t, "保存 NovelAI 渠道 #3 的账号读取结果失败：database is locked",
+		common.LogText("failed to store the NovelAI account reading of channel #%d: %v", 3, "database is locked"))
+	assert.Equal(t, "NovelAI 渠道 #3：通知 novelai_v5_used_up_3 没有发给任何 root 用户",
+		common.LogText("NovelAI channel #%d: no root user accepted the notice %s", 3, "novelai_v5_used_up_3"))
 	common.SetLogLanguage("en")
 	assert.Equal(t, "channel #7 has 2 unfinished tasks", common.LogText(line, 7, 2))
 }

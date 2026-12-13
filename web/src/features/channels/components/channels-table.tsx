@@ -57,6 +57,8 @@ import {
   DEFAULT_PAGE_SIZE,
   CHANNEL_STATUS,
   CHANNEL_STATUS_OPTIONS,
+  CHANNEL_TYPE_NOVELAI,
+  NOVELAI_V5_FILTER_OPTIONS,
 } from '../constants'
 import { useChannelPriorityDrag } from '../hooks/use-channel-priority-drag'
 import { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
@@ -71,6 +73,11 @@ import {
   isTagAggregateRow,
   getChannelTypeLabel,
 } from '../lib'
+import {
+  channelListSorting,
+  NOVELAI_V5_FILTER_COLUMN,
+  withNovelAIV5Filter,
+} from '../lib/novelai-account'
 import type { Channel, ChannelSortBy } from '../types'
 import { ChannelCard } from './channel-card'
 import { ChannelPriorityContext } from './channel-priority-context'
@@ -84,6 +91,7 @@ import { ChannelTypeLogo } from './channel-type-badge'
 import { useChannelsColumns } from './channels-columns'
 import { useChannels } from './channels-provider'
 import { DataTableBulkActions } from './data-table-bulk-actions'
+import { NovelAIUsageBanner } from './novelai-usage-banner'
 
 const route = getRouteApi('/_authenticated/channels/')
 const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility'
@@ -112,6 +120,8 @@ export function ChannelsTable() {
     enableTagMode,
     sorting,
     setSorting,
+    v5SortChosen,
+    setV5SortChosen,
     batchMode,
     sensitiveVisible,
     setSensitiveVisible,
@@ -154,6 +164,11 @@ export function ChannelsTable() {
       { columnId: 'type', searchKey: 'type', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
       { columnId: 'model', searchKey: 'model', type: 'string' },
+      {
+        columnId: NOVELAI_V5_FILTER_COLUMN,
+        searchKey: 'v5',
+        type: 'array',
+      },
     ],
   })
 
@@ -161,7 +176,25 @@ export function ChannelsTable() {
     updater
   ) => {
     onColumnFiltersChange((previous) => {
-      const next = typeof updater === 'function' ? updater(previous) : updater
+      let next = typeof updater === 'function' ? updater(previous) : updater
+      // The V5 filter lists enabled channels only: turning it on drops a
+      // Disabled status filter, under which it would list nothing.
+      if (
+        next.some((f) => f.id === NOVELAI_V5_FILTER_COLUMN) &&
+        !previous.some((f) => f.id === NOVELAI_V5_FILTER_COLUMN)
+      ) {
+        next = next.filter(
+          (f) =>
+            f.id !== 'status' ||
+            !(f.value as string[] | undefined)?.includes('disabled')
+        )
+      }
+      // Each new V5 filter lists in urgency order until a sort is picked.
+      const v5Of = (filters: ColumnFiltersState) =>
+        JSON.stringify(
+          filters.find((f) => f.id === NOVELAI_V5_FILTER_COLUMN)?.value ?? []
+        )
+      if (v5Of(next) !== v5Of(previous)) setV5SortChosen(false)
       const status = next.find((f) => f.id === 'status')?.value as
         | string[]
         | undefined
@@ -182,6 +215,15 @@ export function ChannelsTable() {
   )
   const groupFilter =
     (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
+  const novelaiV5Filter =
+    (columnFilters.find((f) => f.id === NOVELAI_V5_FILTER_COLUMN)
+      ?.value as string[]) || []
+  const novelaiV5 = novelaiV5Filter[0]
+  const listSorting = channelListSorting(
+    sorting,
+    novelaiV5Filter.length > 0,
+    v5SortChosen
+  )
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -198,8 +240,10 @@ export function ChannelsTable() {
   // Determine whether to use search or regular list API
   const shouldSearch = Boolean(globalFilter?.trim() || modelFilter.trim())
 
+  // The urgency order is no sortable column: the list names no sort_by and
+  // the server sorts the V5 filter's channels by urgency.
   const sortParams = useMemo(() => {
-    const activeSort = sorting[0]
+    const activeSort = listSorting[0]
     if (
       !activeSort ||
       !CHANNEL_SORTABLE_COLUMNS.has(activeSort.id as ChannelSortBy)
@@ -211,10 +255,11 @@ export function ChannelsTable() {
       sort_by: activeSort.id as ChannelSortBy,
       sort_order: activeSort.desc ? 'desc' : 'asc',
     } as const
-  }, [sorting])
+  }, [listSorting])
 
   const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
-    setSorting(updater)
+    setSorting(typeof updater === 'function' ? updater(listSorting) : updater)
+    if (novelaiV5Filter.length > 0) setV5SortChosen(true)
     if (pagination.pageIndex > 0) {
       onPaginationChange({ ...pagination, pageIndex: 0 })
     }
@@ -258,6 +303,7 @@ export function ChannelsTable() {
       ...sortParams,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
+      novelai_v5: novelaiV5,
     }),
     queryFn: async () => {
       if (shouldSearch) {
@@ -282,6 +328,7 @@ export function ChannelsTable() {
             ...sortParams,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
+            novelai_v5: novelaiV5,
           })
         )
       } else {
@@ -304,6 +351,7 @@ export function ChannelsTable() {
             ...sortParams,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
+            novelai_v5: novelaiV5,
           })
         )
       }
@@ -328,6 +376,10 @@ export function ChannelsTable() {
     void queryClient.invalidateQueries({
       queryKey: CHANNEL_QUOTA_LIMITS_QUERY_KEY,
     })
+    // The NovelAI banner follows balance updates, edits and refreshes.
+    void queryClient.invalidateQueries({
+      queryKey: channelsQueryKeys.novelaiUsage(),
+    })
   }, [dataUpdatedAt, queryClient])
 
   // Apply tag aggregation if tag mode is enabled
@@ -349,9 +401,9 @@ export function ChannelsTable() {
     defaultMode: 'card',
   })
   const user = useAuthStore((state) => state.auth.user)
-  const sortField = (sorting[0]?.id ??
+  const sortField = (listSorting[0]?.id ??
     (idSort ? 'id' : 'priority')) as ChannelSortBy
-  const sortDesc = sorting[0]?.desc ?? true
+  const sortDesc = listSorting[0]?.desc ?? true
   const [reorderEnabled, setReorderEnabled] = useState(false)
   const canReorder =
     sortField === 'priority' &&
@@ -364,7 +416,7 @@ export function ChannelsTable() {
   const reorderScope = JSON.stringify([
     viewMode,
     reorderActive,
-    sorting,
+    listSorting,
     idSort,
     enableTagMode,
     columnFilters,
@@ -429,10 +481,11 @@ export function ChannelsTable() {
     data: priorityOrder.items,
     columns,
     totalCount,
-    sorting,
+    sorting: listSorting,
     initialColumnVisibility: {
       models: false,
       tag: false,
+      [NOVELAI_V5_FILTER_COLUMN]: false,
     },
     columnVisibilityStorageKey: CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY,
     columnSizingStorageKey: isMobile
@@ -569,6 +622,21 @@ export function ChannelsTable() {
           )}
           cardGridClassName='grid grid-cols-1 gap-3 sm:gap-4 lg:grid-cols-3'
           applyHeaderSize
+          beforeTable={
+            <NovelAIUsageBanner
+              active={novelaiV5Filter.length > 0}
+              onShow={() =>
+                handleColumnFiltersChange((previous) =>
+                  withNovelAIV5Filter(previous, ['attention'])
+                )
+              }
+              onShowAll={() =>
+                handleColumnFiltersChange((previous) =>
+                  withNovelAIV5Filter(previous, [])
+                )
+              }
+            />
+          }
           afterTable={<ChannelPriorityStatus order={priorityOrder} />}
           toolbarProps={{
             collapsibleOnMobile: true,
@@ -606,6 +674,17 @@ export function ChannelsTable() {
                 options: groupFilterOptions,
                 singleSelect: true,
               },
+              ...(Number(typeCounts?.[CHANNEL_TYPE_NOVELAI]) > 0 ||
+              novelaiV5Filter.length > 0
+                ? [
+                    {
+                      columnId: NOVELAI_V5_FILTER_COLUMN,
+                      title: t('V5 allowance'),
+                      options: [...NOVELAI_V5_FILTER_OPTIONS],
+                      singleSelect: true,
+                    },
+                  ]
+                : []),
             ],
             preActions: (
               <>

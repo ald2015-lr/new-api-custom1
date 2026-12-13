@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -39,6 +40,9 @@ const (
 	// maxErrorMessageRunes bounds the upstream message kept in an error,
 	// which may become a channel's disable reason.
 	maxErrorMessageRunes = 300
+	// maxExpiresAt bounds an expiry taken as whole seconds: a larger value is
+	// in another unit.
+	maxExpiresAt = 1e11
 )
 
 // AccountBaseURL returns the base URL of the NovelAI account API for a NovelAI
@@ -58,10 +62,18 @@ func AccountBaseURL(baseURL string) string {
 type Subscription struct {
 	Tier   int64
 	Active bool
+	// GracePeriod is isGracePeriod, shown only.
+	GracePeriod bool
+	// ExpiresAt is when the subscription ends (expiresAt, unix seconds), 0
+	// when the answer names none in whole seconds.
+	ExpiresAt int64
 	// Anlas is the account's Anlas, fixedTrainingStepsLeft plus
 	// purchasedTrainingSteps; nil when the answer lacks either or one is not
-	// an integer between 0 and maxAnlas.
-	Anlas *int64
+	// an integer between 0 and maxAnlas. AnlasFixed and AnlasPurchased are
+	// the two, set with it.
+	Anlas          *int64
+	AnlasFixed     *int64
+	AnlasPurchased *int64
 	// Usage is the V5 usage allowance of an Opus account (usage), nil when
 	// the answer has none NovelAI's way: a numeric percent and
 	// purchasedPercent and a boolean isNegative.
@@ -93,7 +105,7 @@ const v5RecoveryMax = 7 * 24 * time.Hour
 // to count as free: the bar only shows whole percents and one image can take
 // it below zero, so a request needs 2% left, as the community clients that
 // check the bar before a V5 request require.
-const v5AllowanceMargin = 2
+const v5AllowanceMargin = model.NovelAIV5FreeMarginPercent
 
 // v5AllowanceNearPercent is the allowance left (percent and purchased
 // percent) below which a read of the account stands only accountNearTTL:
@@ -149,7 +161,7 @@ func (s *Subscription) Opus() bool {
 }
 
 // opusTier is the tier of NovelAI's Opus subscription.
-const opusTier = 3
+const opusTier = model.NovelAIOpusTier
 
 // FetchSubscription reads the NovelAI account behind key with GET
 // AccountBaseURL(baseURL) + /user/subscription, which spends no Anlas. The
@@ -238,11 +250,21 @@ func FetchSubscription(ctx context.Context, baseURL, key string, setting dto.Cha
 		// only Anlas unknown; the usage likewise.
 		TrainingStepsLeft common.RawMessage `json:"trainingStepsLeft"`
 		Usage             common.RawMessage `json:"usage"`
+		ExpiresAt         common.RawMessage `json:"expiresAt"`
+		IsGracePeriod     common.RawMessage `json:"isGracePeriod"`
 	}
 	if err := common.Unmarshal(body, &account); err != nil || account.Tier == nil || account.Active == nil {
 		return nil, types.NewError(common.NewMessage("NovelAI account response is not a subscription"), types.ErrorCodeBadResponseBody)
 	}
 	subscription := &Subscription{Tier: *account.Tier, Active: *account.Active}
+	var expiresAt *float64
+	if common.Unmarshal(account.ExpiresAt, &expiresAt) == nil && expiresAt != nil && *expiresAt > 0 && *expiresAt <= maxExpiresAt && *expiresAt == math.Trunc(*expiresAt) {
+		subscription.ExpiresAt = int64(*expiresAt)
+	}
+	var gracePeriod *bool
+	if common.Unmarshal(account.IsGracePeriod, &gracePeriod) == nil && gracePeriod != nil {
+		subscription.GracePeriod = *gracePeriod
+	}
 	var usage struct {
 		Percent          *float64 `json:"percent"`
 		PurchasedPercent *float64 `json:"purchasedPercent"`
@@ -271,8 +293,9 @@ func FetchSubscription(ctx context.Context, baseURL, key string, setting dto.Cha
 	// conversions are exact.
 	if *fixed >= 0 && *purchased >= 0 && *fixed == math.Trunc(*fixed) && *purchased == math.Trunc(*purchased) &&
 		*purchased <= maxAnlas && *fixed <= maxAnlas-*purchased {
-		anlas := int64(*fixed) + int64(*purchased)
-		subscription.Anlas = &anlas
+		fixedAnlas, purchasedAnlas := int64(*fixed), int64(*purchased)
+		anlas := fixedAnlas + purchasedAnlas
+		subscription.Anlas, subscription.AnlasFixed, subscription.AnlasPurchased = &anlas, &fixedAnlas, &purchasedAnlas
 	}
 	return subscription, nil
 }

@@ -95,6 +95,8 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/:id/plugin_credentials", permission: authz.ChannelRead, handler: controller.GetPluginCredentials},
 	{method: http.MethodGet, path: "/:id/codex/usage", permission: authz.ChannelRead, handler: controller.GetCodexChannelUsage},
 	{method: http.MethodGet, path: "/:id/gemini_free_key_usage", permission: authz.ChannelRead, handler: controller.GetGeminiFreeKeyUsage},
+	{method: http.MethodGet, path: "/novelai_usage", permission: authz.ChannelRead, handler: controller.GetNovelAIUsage},
+	{method: http.MethodGet, path: "/:id/novelai_account", permission: authz.ChannelRead, handler: controller.GetNovelAIAccount},
 	{method: http.MethodGet, path: "/:id/codex/usage/reset-credits", permission: authz.ChannelRead, handler: controller.GetCodexChannelRateLimitResetCredits},
 	{method: http.MethodPost, path: "/:id/codex/usage/reset", permission: authz.ChannelOperate, handler: controller.ResetCodexChannelUsage},
 	{method: http.MethodPost, path: "/ollama/pull", permission: authz.ChannelSensitiveWrite, handler: controller.OllamaPullModel},

@@ -52,6 +52,8 @@ import type {
   GetChannelsResponse,
   MultiKeyManageParams,
   MultiKeyStatusResponse,
+  NovelAIAccountDetail,
+  NovelAIUsage,
   SearchChannelsParams,
   SearchChannelsResponse,
   TagOperationParams,
@@ -531,6 +533,37 @@ export async function getGeminiFreeKeyUsage(
     signal,
     disableDuplicate: true,
   })
+  return requireServerSuccess(response.data).data
+}
+
+/**
+ * Every key of a NovelAI channel as last read: subscription, V5 allowance
+ * and Anlas, by key number, never the keys.
+ */
+export async function getNovelAIAccount(
+  channelId: number,
+  signal?: AbortSignal
+): Promise<NovelAIAccountDetail> {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data: NovelAIAccountDetail
+  }>(`/api/channel/${channelId}/novelai_account`, {
+    signal,
+    disableDuplicate: true,
+  })
+  return requireServerSuccess(response.data).data
+}
+
+/** The NovelAI keys whose V5 allowance is used up, low or inactive. */
+export async function getNovelAIUsage(
+  signal?: AbortSignal
+): Promise<NovelAIUsage> {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data: NovelAIUsage
+  }>('/api/channel/novelai_usage', { signal, disableDuplicate: true })
   return requireServerSuccess(response.data).data
 }
 

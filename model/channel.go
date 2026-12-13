@@ -65,6 +65,9 @@ type Channel struct {
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
+	// NovelAIAccount sums up the stored readings of a NovelAI channel's keys
+	// in channel responses; see ShowNovelAIAccount.
+	NovelAIAccount *NovelAIAccountSummary `json:"novelai_account,omitempty" gorm:"-"`
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
@@ -351,6 +354,10 @@ func (channel *Channel) GetOtherInfo() map[string]any {
 		if err != nil {
 			common.SysLog(common.LogText("failed to unmarshal other info: channel_id=%d, tag=%s, name=%s, error=%v", channel.Id, channel.GetTag(), channel.Name, err))
 		}
+	}
+	if otherInfo == nil {
+		// "null" clears the map; callers write into what they get.
+		otherInfo = make(map[string]any)
 	}
 	return otherInfo
 }
@@ -711,13 +718,15 @@ func (channel *Channel) UpdateBalance(balance float64) {
 
 // ClearBalance forgets the channel's balance, as if it had never been
 // queried, for a balance whose unit no longer matches the channel type: the
-// balance, its time and the stored balance detail. The rest of other_info is
-// kept, as UpdateChannelOtherInfo keeps what other writers store meanwhile.
+// balance, its time, the stored balance detail and the stored NovelAI account
+// readings. The rest of other_info is kept, as UpdateChannelOtherInfo keeps
+// what other writers store meanwhile.
 func (channel *Channel) ClearBalance() {
 	var otherInfo string
 	_, err := UpdateChannelOtherInfo(channel.Id, func(stored *Channel) (map[string]any, error) {
 		info := stored.GetOtherInfo()
 		delete(info, channelBalanceDetailKey)
+		delete(info, channelNovelAIAccountKey)
 		stored.SetOtherInfo(info)
 		otherInfo = stored.OtherInfo
 		return map[string]any{"balance": float64(0), "balance_updated_time": int64(0)}, nil

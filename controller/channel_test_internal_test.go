@@ -612,17 +612,42 @@ func TestNovelAIChannelTestReadsTheAccountInsteadOfGenerating(t *testing.T) {
 
 			require.NotNil(t, result.context, "the test reached the channel")
 			assert.Equal(t, []string{"GET /user/subscription"}, paths)
+			stored, err := model.GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			// The console keeps what the test read, or why it failed.
+			reading := stored.GetNovelAIAccount().Keys["0"]
 			if tc.wantStatus == 0 {
 				require.NoError(t, result.localErr)
 				assert.Nil(t, result.newAPIError)
+				assert.Equal(t, model.NovelAIReadingByTest, reading.Source)
+				assert.Equal(t, int64(model.NovelAIOpusTier), reading.Tier)
+				assert.Equal(t, 10000.0, stored.Balance)
 				return
 			}
 			require.NotNil(t, result.newAPIError)
 			assert.Equal(t, tc.wantStatus, result.newAPIError.StatusCode)
 			assert.Equal(t, "NovelAI account answered HTTP 401: Invalid accessToken.", result.localErr.Error())
 			assert.True(t, service.ShouldDisableChannel(result.newAPIError))
+			assert.Zero(t, reading.ReadAt)
+			assert.Equal(t, "NovelAI account answered HTTP 401: Invalid accessToken.", reading.Error)
 		})
 	}
+
+	t.Run("a multi-key channel keeps the reading at the tested key's index", func(t *testing.T) {
+		channel := &model.Channel{Type: constant.ChannelTypeNovelAI, Key: "pst-revoked\npst-valid", Name: "novelai-pool", Status: common.ChannelStatusEnabled,
+			Group: "default", Models: "nai-diffusion-4-5-full", BaseURL: common.GetPointer(server.URL),
+			ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled}}}
+		require.NoError(t, db.Create(channel).Error)
+
+		result := testChannel(context.Background(), channel, user.Id, "", "", false)
+
+		require.NoError(t, result.localErr)
+		stored, err := model.GetChannelById(channel.Id, true)
+		require.NoError(t, err)
+		readings := stored.GetNovelAIAccount().Keys
+		require.Len(t, readings, 1)
+		assert.Equal(t, model.NovelAIReadingByTest, readings["1"].Source)
+	})
 
 	// The console shows the failure of a test it runs in its own language.
 	t.Run("the console receives the failure as a translatable message", func(t *testing.T) {

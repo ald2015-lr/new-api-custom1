@@ -216,6 +216,12 @@ export type DataTablePageProps<TData> = {
   paginationInFooter?: boolean
 
   /**
+   * Extra content rendered between the toolbar and the table/mobile list.
+   * E.g. a notice about the rows below.
+   */
+  beforeTable?: React.ReactNode
+
+  /**
    * Extra content rendered between the table/mobile list and the pagination.
    * E.g. summary stats, helper text.
    */
@@ -351,6 +357,7 @@ export function DataTablePage<TData>(props: DataTablePageProps<TData>) {
         )}
       >
         {toolbarNode}
+        {props.beforeTable}
         {mobileNode}
         {desktopNode}
         {props.afterTable}

@@ -40,6 +40,7 @@ import { formatNumber } from '@/lib/format'
 
 import { CHANNEL_PRIORITY_GUIDE_KEYS } from '../constants'
 import type { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
+import { NOVELAI_V5_FILTER_COLUMN } from '../lib/novelai-account'
 import type { ChannelSortBy } from '../types'
 import { ChannelPriorityContext } from './channel-priority-context'
 import { ChannelPriorityGuide } from './channel-priority-guide'
@@ -84,14 +85,23 @@ export function ChannelPriorityHandle(props: { id: number }) {
   )
 }
 
+/** The list's own orders and, under the V5 filter, its urgency order. */
+export type ChannelSortField = ChannelSortBy | typeof NOVELAI_V5_FILTER_COLUMN
+
 export function ChannelSortControl(props: {
-  field: ChannelSortBy
+  field: ChannelSortField
   desc: boolean
   disabled?: boolean
-  onChange: (field: ChannelSortBy, desc: boolean) => void
+  /** Offers the urgency order of the channels the V5 filter lists. */
+  urgency?: boolean
+  onChange: (field: ChannelSortField, desc: boolean) => void
 }) {
   const { t } = useTranslation()
+  const urgencyOrder = props.field === NOVELAI_V5_FILTER_COLUMN
   const options = [
+    ...(props.urgency
+      ? [{ value: NOVELAI_V5_FILTER_COLUMN, label: t('V5 urgency') }]
+      : []),
     { value: 'priority', label: t('Priority') },
     { value: 'id', label: t('ID') },
     { value: 'name', label: t('Name') },
@@ -101,11 +111,14 @@ export function ChannelSortControl(props: {
   ]
   return (
     <ButtonGroup aria-label={t('Sort channels by')} className='shrink-0'>
+      {/* A new select when the urgency order comes or goes: one whose
+          options change while mounted may fall back to its first value. */}
       <Select
+        key={props.urgency ? 'with-urgency' : 'without-urgency'}
         value={props.field}
         disabled={props.disabled}
         onValueChange={(value) => {
-          if (value) props.onChange(value as ChannelSortBy, props.desc)
+          if (value) props.onChange(value as ChannelSortField, props.desc)
         }}
         items={options}
       >
@@ -123,11 +136,12 @@ export function ChannelSortControl(props: {
           ))}
         </SelectContent>
       </Select>
+      {/* The urgency order runs one way: the most urgent first. */}
       <Button
         type='button'
         size='icon'
         variant='outline'
-        disabled={props.disabled}
+        disabled={props.disabled || urgencyOrder}
         aria-label={props.desc ? t('Descending') : t('Ascending')}
         title={props.desc ? t('Descending') : t('Ascending')}
         onClick={() => props.onChange(props.field, !props.desc)}

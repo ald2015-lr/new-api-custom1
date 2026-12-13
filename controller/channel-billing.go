@@ -17,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
-	"github.com/QuantumNous/new-api/relay/channel/novelai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -539,26 +538,6 @@ func updateChannelNewAPIBalance(channel *model.Channel) (float64, error) {
 	return balance, nil
 }
 
-// updateChannelNovelAIBalance stores the NovelAI account's Anlas as the
-// channel balance. Anlas are not USD: the web console shows a NovelAI balance
-// as Anlas, and a balance of 0 does not disable the channel (see
-// updateAllChannelsBalance).
-func updateChannelNovelAIBalance(channel *model.Channel) (float64, error) {
-	subscription, apiErr := novelai.FetchSubscription(context.Background(), channel.GetBaseURL(), strings.TrimSpace(channel.Key), channel.GetSetting(), channel.GetHeaderOverride())
-	if apiErr != nil {
-		return 0, apiErr
-	}
-	if subscription.Anlas == nil {
-		return 0, common.NewMessage("NovelAI account response carries no valid Anlas balance")
-	}
-	// Enough Anlas lift what a 402 set on the key: the HD cooldown and the
-	// free fallback's out-of-Anlas mark.
-	novelai.NoteAnlas(strings.TrimSpace(channel.Key), *subscription.Anlas)
-	balance := float64(*subscription.Anlas)
-	channel.UpdateBalance(balance)
-	return balance, nil
-}
-
 func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, error) {
 	key := strings.TrimSpace(channel.Key)
 	info := &relaycommon.RelayInfo{
@@ -648,6 +627,11 @@ func fetchAdvancedCustomBalance(channel *model.Channel) (channelBalanceResult, e
 // updateChannelBalance queries a built-in channel type's balance and stores
 // its detail next to the USD balance the query writes.
 func updateChannelBalance(channel *model.Channel) (channelBalanceResult, error) {
+	if channel.Type == constant.ChannelTypeNovelAI {
+		// The keys' readings and their Anlas are stored together.
+		result, _, err := updateNovelAIBalance(context.Background(), channel, novelAIManualPlan)
+		return result, err
+	}
 	var result channelBalanceResult
 	var err error
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
@@ -695,8 +679,6 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 		return updateChannelSub2APIBalance(channel)
 	case constant.ChannelTypeNewAPI:
 		return updateChannelNewAPIBalance(channel)
-	case constant.ChannelTypeNovelAI:
-		return updateChannelNovelAIBalance(channel)
 	default:
 		return 0, common.NewMessage("Not implemented yet")
 	}
@@ -768,6 +750,11 @@ func UpdateChannelBalance(c *gin.Context) {
 		})
 		return
 	}
+	if channel.Type == constant.ChannelTypeNovelAI {
+		// Every key, of a multi-key channel too.
+		respondNovelAIBalance(c, channel)
+		return
+	}
 	if channel.ChannelInfo.IsMultiKey {
 		common.ApiErrorT(c, "Multi-key channels do not support balance queries")
 		return
@@ -818,7 +805,7 @@ func updateAllChannelsBalance(ctx context.Context, report func(processed, total 
 	for range balanceUpdateConcurrency {
 		workers.Go(func() {
 			for channel := range queue {
-				updateBalanceInRun(channel)
+				updateBalanceInRun(ctx, channel)
 				queried <- struct{}{}
 				time.Sleep(common.RequestInterval)
 			}
