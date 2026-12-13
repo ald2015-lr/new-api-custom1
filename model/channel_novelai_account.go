@@ -521,6 +521,9 @@ type NovelAIAccountSummary struct {
 	RecoverAt    int64 `json:"recover_at,omitempty"`
 	OldestReadAt int64 `json:"oldest_read_at,omitempty"`
 	LatestReadAt int64 `json:"latest_read_at,omitempty"`
+	// StaleReadAt is the oldest reading of the keys KeysStaleAttention
+	// counts.
+	StaleReadAt int64 `json:"stale_read_at,omitempty"`
 	// Key is the one key of a single-key channel.
 	Key *NovelAIKeyView `json:"key,omitempty"`
 	// LeastLeft is the least V5 allowance left (percent plus purchased
@@ -627,8 +630,13 @@ func novelAIAccountSummary(channel *Channel, account ChannelNovelAIAccount, now 
 		if view.AnlasLow {
 			summary.KeysAnlasLow++
 		}
-		if view.Stale {
+		// Stale for the banner and the list: a used-up, low or inactive key
+		// that may have changed since; an unknown key stays unknown.
+		if view.Stale && view.State != NovelAIV5Unknown {
 			summary.KeysStaleAttention++
+			if summary.StaleReadAt == 0 || view.ReadAt < summary.StaleReadAt {
+				summary.StaleReadAt = view.ReadAt
+			}
 		}
 		if view.Anlas != nil {
 			anlas = saturatingAdd(anlas, *view.Anlas)

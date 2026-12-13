@@ -129,7 +129,7 @@ export function NovelAIAccountSummaryRow(props: NovelAIAccountSummaryProps) {
   }
   const staleReadAt = key
     ? key.stale && key.read_at
-    : summary.keys_stale_attention > 0 && summary.oldest_read_at
+    : summary.keys_stale_attention > 0 && summary.stale_read_at
   if (staleReadAt) {
     notes.push(
       <span

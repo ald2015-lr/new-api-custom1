@@ -127,6 +127,8 @@ export interface NovelAIAccountSummary {
   recover_at?: number
   oldest_read_at?: number
   latest_read_at?: number
+  /** The oldest reading of the keys keys_stale_attention counts. */
+  stale_read_at?: number
   /** The one key of a single-key channel. */
   key?: NovelAIKeyView
 }

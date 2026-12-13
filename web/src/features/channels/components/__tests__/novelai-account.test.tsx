@@ -494,6 +494,28 @@ describe('the channel list cell', () => {
     expect(screen.queryByText(/^Read /)).not.toBeInTheDocument()
   })
 
+  test('a multi-key channel says when its stale keys needing attention were read, not its oldest key', () => {
+    renderCell(
+      novelAIChannel(
+        summaryOf(ownerKey, {
+          state: 'used_up',
+          key: undefined,
+          keys_total: 2,
+          keys_enabled: 2,
+          keys_available: 1,
+          keys_used_up: 1,
+          keys_stale_attention: 1,
+          oldest_read_at: NOW - 4 * 86400,
+          stale_read_at: NOW - 7 * 3600,
+        }),
+        { channel_info: { is_multi_key: true, multi_key_size: 2 } }
+      )
+    )
+
+    expect(screen.getByText('Read 7 hours ago')).toBeInTheDocument()
+    expect(screen.queryByText('Read 4 days ago')).not.toBeInTheDocument()
+  })
+
   test('an estimated refill shows a low badge marked as an estimate, not the share last read', async () => {
     const user = userEvent.setup()
     renderCell(

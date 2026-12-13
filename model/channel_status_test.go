@@ -776,6 +776,35 @@ func TestNovelAIAccountSummaryCountsKeysByState(t *testing.T) {
 	assert.Equal(t, NovelAIV5Unknown, summary.State)
 }
 
+// A stale reading counts as one needing attention only for a key the banner
+// counts (used up, low or inactive), and the channel's stale read time is
+// the oldest of those keys, not of every key.
+func TestNovelAIAccountSummaryStaleAttention(t *testing.T) {
+	now := time.Unix(1797900000, 0)
+	read := func(ago time.Duration, percent float64, usage bool) NovelAIKeyReading {
+		reading := NovelAIKeyReading{ReadAt: now.Add(-ago).Unix(), Tier: NovelAIOpusTier, Active: true}
+		if usage {
+			reading.Usage = &NovelAIUsageReading{Percent: percent}
+		}
+		return reading
+	}
+	account := ChannelNovelAIAccount{Keys: map[string]NovelAIKeyReading{
+		"0": read(96*time.Hour, 80, true), // available and idle: never stale
+		"1": read(7*time.Hour, 0, true),   // used up
+		"2": read(9*time.Hour, 0, false),  // unknown
+	}}
+	encoded, err := common.Marshal(map[string]any{channelNovelAIAccountKey: account})
+	require.NoError(t, err)
+	channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherInfo: string(encoded), ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 3}}
+
+	detail := NovelAIAccountDetailOf(channel, now)
+
+	assert.Equal(t, 1, detail.KeysStaleAttention)
+	assert.Equal(t, now.Add(-7*time.Hour).Unix(), detail.StaleReadAt)
+	assert.Equal(t, now.Add(-96*time.Hour).Unix(), detail.OldestReadAt)
+	assert.True(t, detail.Keys[2].Stale, "the details still flag the unknown key's old reading")
+}
+
 func sortedKeys[V any](values map[string]V) []string {
 	keys := make([]string, 0, len(values))
 	for key := range values {
