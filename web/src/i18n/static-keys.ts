@@ -1827,6 +1827,7 @@ export const STATIC_I18N_KEYS = [
   'Claude',
   'Does not match',
   'No result yet',
+  'No mismatch found',
   'Enough audits passed',
   'Too few audits passed',
   'Official reference being updated',

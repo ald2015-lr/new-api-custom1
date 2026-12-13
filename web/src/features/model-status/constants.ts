@@ -216,7 +216,7 @@ export const STATUS_FILTERS: readonly {
 }[] = [
   { value: 'inconsistent', labelKey: 'Does not match' },
   { value: 'pending_review', labelKey: 'Pending review' },
-  { value: 'consistent', labelKey: 'No problem found' },
+  { value: 'consistent', labelKey: 'No mismatch found' },
   { value: 'no_result', labelKey: 'No result yet' },
   { value: 'relay', labelKey: 'Relay line' },
 ]

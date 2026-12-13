@@ -543,6 +543,11 @@ describe('filters', () => {
     expect(
       within(counters).getByRole('button', { name: 'Pending review, 1' })
     ).toBeInTheDocument()
+    // Named like the badges it counts: "No mismatch found (quick check)" and
+    // "Matches the official model (deep comparison)".
+    expect(
+      within(counters).getByRole('button', { name: /^No mismatch found, \d+$/ })
+    ).toBeInTheDocument()
   })
 
   it('shows no counters below 8 names', async () => {

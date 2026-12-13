@@ -5208,6 +5208,7 @@
     "No matching rules": "一致するルールがありません",
     "No matching token and channel usage was found.": "一致するトークンとチャネルの使用量が見つかりませんでした。",
     "No messages yet": "まだメッセージがありません",
+    "No mismatch found": "不一致なし",
     "No mismatch found (quick check)": "不一致なし（クイックチェック）",
     "No missing models found.": "不足しているモデルは見つかりません。",
     "No model found.": "モデルが見つかりません。",

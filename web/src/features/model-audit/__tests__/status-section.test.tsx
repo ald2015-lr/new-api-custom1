@@ -495,6 +495,10 @@ describe('counters and bulk actions', () => {
     })
     renderWithClient(<StatusSection />)
     await screen.findByText('alpha')
+    // Named like the badges it counts, quick and deep alike.
+    expect(
+      screen.getByRole('button', { name: 'No mismatch found, 1' })
+    ).toBeVisible()
 
     await userEvent.click(
       screen.getByRole('button', { name: 'Pending review, 1' })

@@ -83,7 +83,11 @@ const COUNTER_TILES = [
     labelKey: 'Pending review',
     states: ['pending_review'],
   },
-  { value: 'consistent', labelKey: 'No problem found', states: ['consistent'] },
+  {
+    value: 'consistent',
+    labelKey: 'No mismatch found',
+    states: ['consistent'],
+  },
   {
     value: 'no_result',
     labelKey: 'No result yet',
