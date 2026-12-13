@@ -509,13 +509,22 @@ describe('counters and bulk actions', () => {
           model_key: 'off-b',
           quick_check: false,
         }),
+        // Saved by the previous version's one-click setup: waiting for its
+        // baseline with quick checks off, so no check runs yet.
+        listedTarget({
+          id: 4,
+          public_name: 'waiting-a',
+          model_key: 'waiting-a',
+          quick_check: false,
+          pending_enable: true,
+        }),
       ],
     })
     api.post.mockImplementation(async (url, body) => {
       if (url !== `${ADMIN}/audit-targets/bulk-update`) throw new Error(url)
       return {
         data: ok({
-          updated: 2,
+          updated: 3,
           deep_enabled: [],
           deep_waiting: [],
           deep_stopped: [],
@@ -537,7 +546,7 @@ describe('counters and bulk actions', () => {
     await waitFor(() =>
       expect(api.post).toHaveBeenCalledWith(
         `${ADMIN}/audit-targets/bulk-update`,
-        { ids: [2, 3], quick_check: true }
+        { ids: [2, 3, 4], quick_check: true }
       )
     )
   })

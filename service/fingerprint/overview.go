@@ -81,7 +81,8 @@ const (
 	// cap; quick_price_unknown: a name in the regular checks has no known
 	// price (never scheduled); quick_mapping_differs: a name's newest site
 	// reading of the last 7 days found its channels mapping it to another
-	// model; names_not_audited: a name has no check on;
+	// model; names_not_audited: a name has no check running (a name only
+	// waiting for its baseline with quick checks off included);
 	// deep_off_inconsistent: a mismatch confirmed by deep comparison is
 	// still shown while deep comparison is off.
 	OverviewWarningQuickDailyOffMaster = "quick_daily_off_master"
@@ -220,7 +221,8 @@ type OverviewTargets struct {
 	ReadyToEnable int `json:"ready_to_enable"`
 	// Total counts every target; QuickOn those in the regular quick checks;
 	// DeepWaiting those whose deep comparison waits for a baseline;
-	// Unaudited those with no check on.
+	// Unaudited those with no check running (neither quick checks nor deep
+	// comparison on; waiting for a baseline does not count as a check).
 	Total       int `json:"total"`
 	QuickOn     int `json:"quick_on"`
 	DeepWaiting int `json:"deep_waiting"`
@@ -365,7 +367,10 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			o.Targets.QuickOn++
 			quickNoAccount = quickNoAccount || snapshot.accounts[auditGroup(t)] == nil
 		}
-		if !t.QuickCheck && !t.Enabled && !t.PendingEnable {
+		// No check runs: a name only waiting for its baseline with quick
+		// checks off is not checked (nor listed) until the baseline is
+		// ready, so it counts too.
+		if !t.QuickCheck && !t.Enabled {
 			o.Targets.Unaudited++
 		}
 		if t.Enabled {

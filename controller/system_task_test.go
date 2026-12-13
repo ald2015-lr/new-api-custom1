@@ -914,8 +914,13 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				overviewReply := call(GetFingerprintAdminStatus, http.MethodGet, ``, 0)
 				require.True(t, overviewReply.Success, overviewReply.MessageKey)
 				targetCounts, coverage := overviewReply.Data["targets"].(map[string]any), overviewReply.Data["quick_coverage"].(map[string]any)
-				assert.Equal(t, [4]any{float64(1), float64(1), float64(2), float64(1)},
+				// A name only waiting for its baseline with quick checks off
+				// (what the previous version's one-click setup saved) has no
+				// check running yet: it counts as unaudited, so the hint and
+				// its one-click "turn quick on" cover it.
+				assert.Equal(t, [4]any{float64(1), float64(1), float64(3), float64(1)},
 					[4]any{targetCounts["quick_on"], targetCounts["deep_waiting"], targetCounts["unaudited"], coverage["alias"]})
+				assert.Contains(t, warnings, fingerprint.OverviewWarningNamesNotAudited)
 				assert.Equal(t, map[string]any{"consistent": float64(0), "inconsistent": float64(0), "pending_review": float64(0),
 					"insufficient": float64(1), "not_audited": float64(0), "relay": float64(0)}, overviewReply.Data["public_counts"],
 					"the quick name cannot be verified; a name only waiting for deep comparison is not listed")

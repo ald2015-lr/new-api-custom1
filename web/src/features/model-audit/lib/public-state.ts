@@ -105,11 +105,10 @@ export function hasPublicAccusation(target: AuditTarget): boolean {
   return state === 'inconsistent' || state === 'pending_review'
 }
 
-/** Neither quick checks nor deep comparison is on: users do not see it. */
+/**
+ * No check runs: quick checks are off and deep comparison is off or only
+ * waiting for its baseline, so users do not see the name.
+ */
 export function hasNoCheck(target: AuditTarget): boolean {
-  return (
-    target.quick_check !== true &&
-    !target.enabled &&
-    target.pending_enable !== true
-  )
+  return target.quick_check !== true && !target.enabled
 }
