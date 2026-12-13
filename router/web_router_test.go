@@ -17,6 +17,10 @@ var webRouterTestFS embed.FS
 
 const webRouterTestIndex = "<!doctype html><html><body>spa</body></html>"
 
+// webRouterTestPrivateIndex stands for the index page without the analytics
+// scripts.
+const webRouterTestPrivateIndex = "<!doctype html><html><body>spa, no analytics</body></html>"
+
 func newWebRouterTest(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -24,9 +28,10 @@ func newWebRouterTest(t *testing.T) *gin.Engine {
 	engine := gin.New()
 	require.NoError(t, engine.SetTrustedProxies(nil))
 	SetWebRouter(engine, WebAssets{
-		BuildFS:   webRouterTestFS,
-		IndexPage: []byte(webRouterTestIndex),
-		DistPath:  "testdata/dist",
+		BuildFS:          webRouterTestFS,
+		IndexPage:        []byte(webRouterTestIndex),
+		PrivateIndexPage: []byte(webRouterTestPrivateIndex),
+		DistPath:         "testdata/dist",
 	}, func(c *gin.Context) { c.Next() })
 	return engine
 }
@@ -178,19 +183,23 @@ func TestWebRouterRateLimitSkipsEmbeddedAssets(t *testing.T) {
 }
 
 // The reset page's address carries the reset token, so its document tells
-// browsers never to send the address to another host as a Referer; other
-// pages keep the browser default.
-func TestWebRouterResetPageSendsNoReferrer(t *testing.T) {
+// browsers never to send the address to another host as a Referer, and it is
+// the index page without the analytics scripts, which report the full
+// address (query string included) to the analytics provider. The SPA router
+// matches paths without regard to case, so the server does too. Other pages
+// keep the browser default and the analytics.
+func TestWebRouterResetPageSendsNoReferrerAndNoAnalytics(t *testing.T) {
 	engine := newWebRouterTest(t)
 
-	for _, path := range []string{"/user/reset?token=pr1abc", "/reset?token=pr1abc", "/user/reset/"} {
+	for _, path := range []string{"/user/reset?token=pr1abc", "/reset?token=pr1abc", "/user/reset/", "/User/Reset?token=pr1abc"} {
 		response := performWebRequest(engine, path, "192.0.2.15:1234", nil)
 		assert.Equal(t, http.StatusOK, response.Code, path)
 		assert.Equal(t, "no-referrer", response.Header().Get("Referrer-Policy"), path)
-		assert.Equal(t, webRouterTestIndex, response.Body.String(), path)
+		assert.Equal(t, webRouterTestPrivateIndex, response.Body.String(), path)
 	}
 	for _, path := range []string{"/sign-in", "/forgot-password", "/user/reset-other"} {
 		response := performWebRequest(engine, path, "192.0.2.15:1234", nil)
 		assert.Empty(t, response.Header().Get("Referrer-Policy"), path)
+		assert.Equal(t, webRouterTestIndex, response.Body.String(), path)
 	}
 }

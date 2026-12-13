@@ -238,13 +238,18 @@ func main() {
 	server.Use(middleware.Version())
 	server.Use(middleware.I18n())
 	middleware.SetUpLogger(server)
+	// 重置密码页的地址里有重置令牌，统计脚本会把完整地址（含查询参数）发给统计服务，
+	// 所以这些页面用不含统计脚本的首页（保留占位注释）
+	privateIndexPage := bytes.ReplaceAll(indexPage, []byte("<!--umami-->\n"), []byte("<!--Umami QuantumNous-->\n"))
+	privateIndexPage = bytes.ReplaceAll(privateIndexPage, []byte("<!--Google Analytics-->\n"), []byte("<!--Google Analytics QuantumNous-->\n"))
 	InjectUmamiAnalytics()
 	InjectGoogleAnalytics()
 
 	// 设置路由
 	router.SetRouter(server, router.WebAssets{
-		BuildFS:   buildFS,
-		IndexPage: indexPage,
+		BuildFS:          buildFS,
+		IndexPage:        indexPage,
+		PrivateIndexPage: privateIndexPage,
 	})
 	var port = os.Getenv("PORT")
 	if port == "" {
