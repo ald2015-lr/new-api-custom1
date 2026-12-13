@@ -536,6 +536,21 @@ describe('filters', () => {
     ).not.toBeInTheDocument()
   })
 
+  it('below 8 names a filter in the address hides no card, since no filter is offered', async () => {
+    serve([modelStatus(MIXED.slice(0, 6))])
+    renderPage({ search: { status: 'consistent', vendor: 'gpt', q: 'gpt' } })
+    await screen.findByRole('article', { name: 'claude-opus-4-7' })
+
+    expect(cardNames()).toHaveLength(6)
+    expect(cardNames()).toEqual(
+      expect.arrayContaining([
+        'claude-opus-4-7',
+        'gemini-3.1-pro-preview',
+        'gpt-5.5-pro',
+      ])
+    )
+  })
+
   it('a counter filters the cards and writes the status to the URL', async () => {
     serve([modelStatus(MIXED)])
     const { onWrite } = renderPage()

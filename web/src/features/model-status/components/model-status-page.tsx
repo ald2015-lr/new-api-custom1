@@ -151,9 +151,13 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
     setApplied(urlQuery)
   }
   const deferredQuery = useDeferredValue(applied)
-  const normalizedQuery = normalizeSearch(deferredQuery)
-  const status = props.search.status
-  const vendor = props.search.vendor
+  // Below COUNTERS_MIN_ITEMS names the page offers no filter, so a filter
+  // in the address (a shared link, an old bookmark) must not hide cards
+  // without a word.
+  const filtersOffered = items.length >= COUNTERS_MIN_ITEMS
+  const normalizedQuery = filtersOffered ? normalizeSearch(deferredQuery) : ''
+  const status = filtersOffered ? props.search.status : undefined
+  const vendor = filtersOffered ? props.search.vendor : undefined
   const filterKey = `${normalizedQuery}|${status ?? ''}|${vendor ?? ''}`
 
   const onSearchChange = props.onSearchChange
@@ -290,7 +294,7 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
         onOpenChange={setVerifyOpen}
       />
     )
-    const showFilters = items.length >= COUNTERS_MIN_ITEMS
+    const showFilters = filtersOffered
     const filtersActive =
       urlQuery !== '' || applied !== '' || !!status || !!vendor
     const clearFilters = () => {
