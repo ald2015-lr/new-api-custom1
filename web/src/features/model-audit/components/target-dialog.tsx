@@ -56,7 +56,10 @@ import type { AuditTarget, AuditTargetRequest } from '../types'
 import type { ConvertibleTarget } from './convert-target-dialog'
 import { ReferenceDialog } from './reference-dialog'
 import { SuggestionPanel } from './suggestion-panel'
-import { TargetScheduleFields } from './target-schedule-fields'
+import {
+  TargetCheckSwitches,
+  TargetScheduleFields,
+} from './target-schedule-fields'
 
 const TARGET_FORM_ID = 'fp-target-form'
 
@@ -95,6 +98,7 @@ export function TargetDialog(props: TargetDialogProps) {
   })
 
   const group = form.watch('auditGroup') ?? ''
+  const deepOn = form.watch('enabled') === true
   const debouncedGroup = useDebounce(group.trim(), 400)
 
   const onSubmit = async (values: TargetFormValues) => {
@@ -162,7 +166,7 @@ export function TargetDialog(props: TargetDialogProps) {
               <Alert>
                 <AlertDescription>
                   {t(
-                    'This name was saved before its baseline was ready, so it is off for now. When the baseline is ready, click "Enable all" on the overview.'
+                    'Deep comparison of this name waits for its baseline. When the baseline is ready, start it from the overview.'
                   )}
                 </AlertDescription>
               </Alert>
@@ -192,37 +196,44 @@ export function TargetDialog(props: TargetDialogProps) {
                 </FormItem>
               )}
             />
-            <FormField
-              control={form.control}
-              name='baselineModelKey'
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Baseline model key')}</FormLabel>
-                  <FormControl>
-                    <Input {...field} className='font-mono' />
-                  </FormControl>
-                  <FormDescription>
-                    {t('Empty means the site name itself')}
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <div aria-live='polite'>
-              <SuggestionPanel
-                name={target.public_name}
-                auditGroup={debouncedGroup}
-                editingTargetId={target.id}
-                onUseKey={(key) =>
-                  form.setValue('baselineModelKey', key, { shouldDirty: true })
-                }
-                onCreateReference={(id, vendor) =>
-                  setReferencePrefill(prefillFromUpstreamId(id, vendor))
-                }
-                onConvert={props.onConvert}
-              />
-            </div>
-            <TargetScheduleFields form={form} />
+            <TargetCheckSwitches form={form} />
+            {deepOn && (
+              <>
+                <FormField
+                  control={form.control}
+                  name='baselineModelKey'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Baseline model key')}</FormLabel>
+                      <FormControl>
+                        <Input {...field} className='font-mono' />
+                      </FormControl>
+                      <FormDescription>
+                        {t('Empty means the site name itself')}
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+                <div aria-live='polite'>
+                  <SuggestionPanel
+                    name={target.public_name}
+                    auditGroup={debouncedGroup}
+                    editingTargetId={target.id}
+                    onUseKey={(key) =>
+                      form.setValue('baselineModelKey', key, {
+                        shouldDirty: true,
+                      })
+                    }
+                    onCreateReference={(id, vendor) =>
+                      setReferencePrefill(prefillFromUpstreamId(id, vendor))
+                    }
+                    onConvert={props.onConvert}
+                  />
+                </div>
+                <TargetScheduleFields form={form} />
+              </>
+            )}
           </form>
         </Form>
       )}

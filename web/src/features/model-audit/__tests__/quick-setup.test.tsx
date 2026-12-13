@@ -523,7 +523,7 @@ describe('one-click setup at scale and after changes', () => {
     ).toHaveLength(1)
   })
 
-  it('never puts the names it creates into the daily quick checks', async () => {
+  it('puts the names it creates into the regular quick checks, the default audit', async () => {
     const api = serve(proposed([proposal()]), {
       [`${ADMIN}/quick-setup/apply`]: () => ok(applied(plan())),
     })
@@ -538,7 +538,7 @@ describe('one-click setup at scale and after changes', () => {
     await waitFor(() =>
       expect(api.post).toHaveBeenCalledWith(
         `${ADMIN}/quick-setup/apply`,
-        expect.objectContaining({ quick_check: false })
+        expect.objectContaining({ quick_check: true })
       )
     )
   })

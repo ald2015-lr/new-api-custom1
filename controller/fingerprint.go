@@ -2039,7 +2039,7 @@ var errFingerprintAuditsDisabled = common.NewMessage("Model fingerprint audits a
 
 // fingerprintAuditStopNote is the annotation logged on a model's latest
 // state when its audits are stopped (ds §4.4), also the admin's message.
-const fingerprintAuditStopNote = "Audits of this model were stopped by the operator"
+const fingerprintAuditStopNote = fingerprint.AuditStopNote
 
 // fingerprintAuditsEnabled answers the request itself and returns false
 // while audits are disabled.
@@ -2142,7 +2142,9 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
-	target := &model.FpAuditTarget{Enabled: true}
+	// A new site name gets the regular quick checks and no deep comparison
+	// unless the request says otherwise.
+	target := &model.FpAuditTarget{QuickCheck: true}
 	if existing != nil {
 		copied := *existing
 		target = &copied
@@ -2179,11 +2181,17 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 	if all || present["audit_interval_days"] {
 		target.AuditIntervalDays = req.AuditIntervalDays
 	}
+	deepWasOn := existing != nil && (existing.Enabled || existing.PendingEnable)
 	if present["enabled"] && req.Enabled != nil {
 		target.Enabled = *req.Enabled
 		// An explicit disable, like any save that ends enabled, ends the
 		// wait for the baseline.
 		target.PendingEnable = false
+		// A relay name whose deep comparison is turned on starts at one
+		// audit a day unless the request sets its frequency.
+		if target.Enabled && !deepWasOn && target.Relay && target.AuditsPerDay == 0 && !present["audits_per_day"] {
+			target.AuditsPerDay = fingerprint.RelayAuditsPerDay
+		}
 	}
 	if present["quick_check"] && req.QuickCheck != nil {
 		target.QuickCheck = *req.QuickCheck

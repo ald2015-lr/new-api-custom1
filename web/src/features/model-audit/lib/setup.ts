@@ -88,22 +88,32 @@ function cryptoRandom(n: number) {
 export type StepState = 'done' | 'todo' | 'blocked'
 
 /**
- * The steps of the Setup tab in their order (spec 8.7), budgets included;
- * the master switch comes before the log, which the server initializes only
- * while audits are on.
+ * The quick track of the Setup tab: everything the default quick checks
+ * need, budgets included, ending with the master switch and the daily
+ * quick checks.
  */
-export const SETUP_TAB_STEPS = [
+export const QUICK_TAB_STEPS = [
   'data_key',
   'e2e_base_url',
   'audit_account',
   'fund_account',
-  'vendor_keys',
   'budgets',
+  'enable',
+  'quick_daily',
+] as const
+
+/**
+ * The deep track: only names with deep comparison on need it. The log is
+ * last: the server initializes it only while audits are on.
+ */
+export const DEEP_TAB_STEPS = [
+  'vendor_keys',
   'method',
   'log_keys',
-  'enable',
   'log_init',
 ] as const
+
+export const SETUP_TAB_STEPS = [...QUICK_TAB_STEPS, ...DEEP_TAB_STEPS] as const
 
 export type SetupTabStep = (typeof SETUP_TAB_STEPS)[number]
 
@@ -150,20 +160,15 @@ export function stepState(status: SetupStatus, step: SetupTabStep): StepState {
         : 'blocked'
     case 'enable':
       return status.enabled ? 'done' : 'todo'
+    case 'quick_daily':
+      return status.quick_check_enabled ? 'done' : 'todo'
   }
 }
 
-/** The steps the quick-check track needs (spec 4.6 quick_ready). */
-const QUICK_TRACK: readonly SetupTabStep[] = [
-  'data_key',
-  'e2e_base_url',
-  'audit_account',
-  'fund_account',
-]
-
 /** How many steps of a track are not done. */
-export function stepsLeft(status: SetupStatus, track: 'quick' | 'audit') {
-  const steps = track === 'quick' ? QUICK_TRACK : SETUP_TAB_STEPS
+export function stepsLeft(status: SetupStatus, track: 'quick' | 'deep') {
+  const steps: readonly SetupTabStep[] =
+    track === 'quick' ? QUICK_TAB_STEPS : DEEP_TAB_STEPS
   return steps.filter((step) => stepState(status, step) !== 'done').length
 }
 

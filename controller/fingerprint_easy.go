@@ -30,6 +30,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -219,9 +220,14 @@ func ListFingerprintSiteModels(c *gin.Context) {
 // when ready, else disabled until their baseline is ready.
 func BulkAddFingerprintAuditTargets(c *gin.Context) {
 	var req fingerprint.BulkAddRequest
-	if _, err := decodeFingerprintRequestLimit(c, &req, fingerprintBulkMaxBodyBytes); err != nil {
+	present, err := decodeFingerprintRequestLimit(c, &req, fingerprintBulkMaxBodyBytes)
+	if err != nil {
 		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
 		return
+	}
+	// Quick check is the default audit: an absent member means on.
+	if !present["quick_check"] {
+		req.QuickCheck = true
 	}
 	group, ok := fingerprintGroupParam(c, req.AuditGroup)
 	if !ok {
@@ -233,8 +239,29 @@ func BulkAddFingerprintAuditTargets(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if result.PendingCount == 0 {
+		common.ApiSuccessT(c, "Added {{created}} site names", result, map[string]any{"created": len(result.Created)})
+		return
+	}
 	common.ApiSuccessT(c, "Added {{created}} site names, {{pending}} wait for their baseline", result,
 		map[string]any{"created": len(result.Created), "pending": result.PendingCount})
+}
+
+// BulkUpdateFingerprintAuditTargets answers POST
+// /audit-targets/bulk-update: the regular quick checks and deep comparison
+// of up to 1000 targets (200 when deep comparison changes) at once.
+func BulkUpdateFingerprintAuditTargets(c *gin.Context) {
+	var req fingerprint.BulkUpdateRequest
+	if _, err := decodeFingerprintRequestLimit(c, &req, fingerprintBulkMaxBodyBytes); err != nil {
+		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	result, err := fingerprint.BulkUpdateTargets(c.Request.Context(), req, fingerprintNow())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccessT(c, "Updated {{n}} site names", result, map[string]any{"n": result.Updated})
 }
 
 // fingerprintEnableReadyRequest is the body of POST /audit-targets/enable-ready.
@@ -327,21 +354,23 @@ type fingerprintApplyDiscriminator struct {
 
 // fingerprintApplyRequest is the body of POST /quick-setup/apply.
 type fingerprintApplyRequest struct {
-	ModelKey        string                          `json:"model_key"`
-	Vendor          string                          `json:"vendor"`
-	SourceType      string                          `json:"source_type"`
-	UpstreamModel   string                          `json:"upstream_model"`
-	ProviderOnly    []string                        `json:"provider_only"`
-	PriceInputPerM  float64                         `json:"price_input_per_m"`
-	PriceOutputPerM float64                         `json:"price_output_per_m"`
-	Reasoning       *bool                           `json:"reasoning"`
-	ReferenceId     int64                           `json:"reference_id"`
-	Discriminator   fingerprintApplyDiscriminator   `json:"discriminator"`
-	Names           []string                        `json:"names"`
-	AuditGroup      string                          `json:"audit_group"`
-	Relay           bool                            `json:"relay"`
-	QuickCheck      bool                            `json:"quick_check"`
-	Options         fingerprint.RegistrationOptions `json:"options"`
+	ModelKey        string                        `json:"model_key"`
+	Vendor          string                        `json:"vendor"`
+	SourceType      string                        `json:"source_type"`
+	UpstreamModel   string                        `json:"upstream_model"`
+	ProviderOnly    []string                      `json:"provider_only"`
+	PriceInputPerM  float64                       `json:"price_input_per_m"`
+	PriceOutputPerM float64                       `json:"price_output_per_m"`
+	Reasoning       *bool                         `json:"reasoning"`
+	ReferenceId     int64                         `json:"reference_id"`
+	Discriminator   fingerprintApplyDiscriminator `json:"discriminator"`
+	Names           []string                      `json:"names"`
+	AuditGroup      string                        `json:"audit_group"`
+	Relay           bool                          `json:"relay"`
+	// QuickCheck is accepted for older consoles; the names always get the
+	// regular quick checks (the default audit).
+	QuickCheck bool                            `json:"quick_check"`
+	Options    fingerprint.RegistrationOptions `json:"options"`
 }
 
 // errFingerprintUnpricedReference refuses a reference without list prices
@@ -534,8 +563,10 @@ func ApplyFingerprintQuickSetup(c *gin.Context) {
 	// 3. The names.
 	data := gin.H{"targets": []fingerprint.BulkCreated{}, "skipped_names": []fingerprint.BulkSkipped{}, "baseline": nil, "plan": nil, "plan_error": nil}
 	if len(req.Names) > 0 {
+		// One-click setup prepares deep comparison; the names also get the
+		// regular quick checks (the default audit).
 		bulk, err := fingerprint.BulkAddTargets(fingerprint.BulkAddRequest{Names: req.Names, AuditGroup: group, Relay: req.Relay,
-			QuickCheck: req.QuickCheck, BaselineModelKey: ref.ModelKey}, fingerprintNow())
+			QuickCheck: true, Deep: true, BaselineModelKey: ref.ModelKey}, fingerprintNow())
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1034,7 +1065,11 @@ func fingerprintUsableGroups(group string) []string {
 // (service.GetUserGroupRatio: a special user-group ratio first, else the
 // group's ratio; with "auto", the highest ratio the token may be routed
 // to, so the estimate is an upper bound). Memory only. An estimate for
-// quick checks: it books nothing.
+// quick checks: it books nothing. A billing expression is read, never
+// changed (pkg/billingexpr): a single fixed request price is a per-call
+// price; otherwise its token prices are its cost at 1M prompt and at 1M
+// completion tokens of a 4000-token context, less its cost at none (a fixed
+// surcharge inside a token expression and request rules are left out).
 func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SitePrice, error) {
 	unknown := fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}
 	var price *model.Pricing
@@ -1045,7 +1080,7 @@ func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SiteP
 			break
 		}
 	}
-	if price == nil || price.BillingExpr != "" || len(price.BillingPluginVariants) > 0 {
+	if price == nil || len(price.BillingPluginVariants) > 0 {
 		return unknown, nil
 	}
 	ratio := 0.0
@@ -1058,6 +1093,23 @@ func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SiteP
 		ratio = service.GetUserGroupRatio(userGroup, userGroup)
 	default:
 		ratio = service.GetUserGroupRatio(userGroup, tokenGroup)
+	}
+	if expr := price.BillingExpr; expr != "" {
+		if fixed, single, perRequest := billingexpr.FixedRequestPricing(expr); perRequest {
+			if !single {
+				return unknown, nil
+			}
+			return fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: fixed * ratio}, nil
+		}
+		const contextLen = 4000
+		base, _, baseErr := billingexpr.RunExpr(expr, billingexpr.TokenParams{Len: contextLen})
+		prompt, _, promptErr := billingexpr.RunExpr(expr, billingexpr.TokenParams{P: 1e6, Len: contextLen})
+		completion, _, completionErr := billingexpr.RunExpr(expr, billingexpr.TokenParams{C: 1e6, Len: contextLen})
+		in, out := (prompt-base)/1e6, (completion-base)/1e6
+		if baseErr != nil || promptErr != nil || completionErr != nil || !(in >= 0) || !(out >= 0) || math.IsInf(in, 0) || math.IsInf(out, 0) {
+			return unknown, nil
+		}
+		return fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: in * ratio, OutputPerM: out * ratio}, nil
 	}
 	switch price.QuotaType {
 	case 1:

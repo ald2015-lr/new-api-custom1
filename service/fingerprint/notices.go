@@ -77,6 +77,10 @@ const (
 	NoticeAuditStopped           = "audit_stopped"
 	NoticeAccountMissing         = "account_missing"
 	NoticeReferenceGroupLeak     = "reference_group_leak"
+	// Quick checks (the default audit).
+	NoticeQuickFinding      = "quick_finding"
+	NoticeQuickConfirmed    = "quick_confirmed"
+	NoticeQuickDailyStarted = "quick_daily_started"
 )
 
 const (
@@ -207,6 +211,17 @@ var noticeKinds = map[string]noticeKind{
 	// reference group, subject group:<name>).
 	NoticeReferenceGroupLeak: {i18n.MsgFingerprintReferenceGroupLeakSubject, i18n.MsgFingerprintReferenceGroupLeakContent,
 		slices.Concat(noticeForms("reference:<id>", "Reference", "Run"), noticeForms("group:<name>", "Group", "Run"))},
+	// A site-path quick check of site name Model found signs of Detected (a
+	// detected model id or family code): pending review on the user page.
+	NoticeQuickFinding: {i18n.MsgFingerprintQuickFindingSubject, i18n.MsgFingerprintQuickFindingContent,
+		noticeForms("quick:<name>", "Model", "Detected")},
+	// The finding repeated on another day: the user page shows a mismatch.
+	NoticeQuickConfirmed: {i18n.MsgFingerprintQuickConfirmedSubject, i18n.MsgFingerprintQuickConfirmedContent,
+		noticeForms("quick:<name>", "Model", "Detected")},
+	// The first scheduled quick checks of an install: Names planned today,
+	// USD the daily cap as text.
+	NoticeQuickDailyStarted: {i18n.MsgFingerprintQuickDailyStartedSubject, i18n.MsgFingerprintQuickDailyStartedContent,
+		noticeForms("quick_checks", "Names", "USD")},
 }
 
 // noticeSubjectPlaceholder matches a placeholder of a subject form.

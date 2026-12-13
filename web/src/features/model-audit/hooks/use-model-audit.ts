@@ -232,15 +232,6 @@ export function useTargets() {
   })
 }
 
-export function useModelStatuses() {
-  return useQuery({
-    queryKey: modelAuditKeys.modelStatus,
-    queryFn: () => auditApi.getModelStatuses(freshRead()),
-    staleTime: LIST_STALE_MS,
-    placeholderData: (previous) => previous,
-  })
-}
-
 /** Today's ledger and the caps in force (GET /budget?days=1). */
 export function useBudget() {
   return useQuery({
@@ -393,12 +384,23 @@ export function useSetup() {
   })
 }
 
-/** Whether a latest-quick-checks answer shows a check that has not ended. */
+/**
+ * Whether a latest-quick-checks answer shows a check worth watching: one
+ * that runs, or one root queued by hand. The daily plan queues a pending
+ * check per name at the start of the day; those alone do not poll.
+ */
 function hasActiveQuickCheck(items: QuickCheckLatest[]) {
-  return items.some((item) => (item.active ?? []).length > 0)
+  return items.some((item) =>
+    (item.active ?? []).some(
+      (check) =>
+        check.status === 'running' ||
+        check.trigger_kind === undefined ||
+        check.trigger_kind === 'manual'
+    )
+  )
 }
 
-/** Quick checks poll every 10 s, only while one is pending or running. */
+/** Quick checks poll every 10 s while one runs or a manual one waits. */
 export const QUICK_CHECK_POLL_MS = 10_000
 
 export const quickChecksLatestInterval = pollWhileActive<QuickCheckLatest[]>(

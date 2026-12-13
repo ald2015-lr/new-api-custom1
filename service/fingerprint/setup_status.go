@@ -38,18 +38,21 @@ import (
 // environment and disk, so the answer names the node; with several app
 // nodes every one needs the same FINGERPRINT_DATA_KEY and key files.
 
-// Setup steps, in order.
+// Setup steps: the quick track (quick checks, the default audit) in the
+// order data_key, e2e_base_url, audit_account, fund_account, enable,
+// quick_daily; the deep track (deep comparison, optional) in the order
+// vendor_keys, method, log_keys, log_init. "" when a track is done.
 const (
 	SetupStepDataKey      = "data_key"
 	SetupStepE2EBaseURL   = "e2e_base_url"
 	SetupStepAuditAccount = "audit_account"
 	SetupStepFundAccount  = "fund_account"
+	SetupStepEnable       = "enable"
+	SetupStepQuickDaily   = "quick_daily"
 	SetupStepVendorKeys   = "vendor_keys"
 	SetupStepMethod       = "method"
 	SetupStepLogKeys      = "log_keys"
 	SetupStepLogInit      = "log_init"
-	SetupStepEnable       = "enable"
-	SetupStepDone         = "done"
 )
 
 // registrationQueueDroppedDays is how long a dropped registration is shown.
@@ -74,7 +77,15 @@ type SetupStatus struct {
 	QuickCheckEnabled bool        `json:"quick_check_enabled"`
 	QuickReady        bool        `json:"quick_ready"`
 	AuditReady        bool        `json:"audit_ready"`
-	NextStep          string      `json:"next_step"`
+	// QuickDailyReady: scheduled quick checks run (the master switch and
+	// quick_check_enabled); DeepNeeded: some name has deep comparison on or
+	// waiting for its baseline; DeepNextStep: the first undone deep step.
+	// NextStep is the first undone quick step, then, while DeepNeeded, the
+	// first undone deep step.
+	QuickDailyReady bool   `json:"quick_daily_ready"`
+	DeepNeeded      bool   `json:"deep_needed"`
+	DeepNextStep    string `json:"deep_next_step"`
+	NextStep        string `json:"next_step"`
 }
 
 // SetupDataKey is this node's data key: whether it is usable, where it comes
@@ -145,44 +156,61 @@ type SetupLog struct {
 
 // setupSummary is what the overview shows of the setup.
 type setupSummary struct {
-	NextStep   string
-	QuickReady bool
-	AuditReady bool
+	NextStep        string
+	DeepNextStep    string
+	QuickReady      bool
+	AuditReady      bool
+	QuickDailyReady bool
+	DeepNeeded      bool
 }
 
 // setupFacts are the facts the setup steps are judged on.
 type setupFacts struct {
 	dataKeyOK, e2eReady, account, funded, haveSource bool
 	methodReady, logKeysOK, logInitialized, enabled  bool
+	quickDaily, deepNeeded                           bool
 }
 
 // summarizeSetup is the readiness of quick checks and of full audits, and
-// the first step not done: data key, site address, audit account, its
-// funds, a vendor key or reference, the method, the log key files, the
-// master switch and the log itself (InitLog needs audits on).
+// the first step not done of each track: the quick track (data key, site
+// address, audit account, its funds, the master switch, scheduled quick
+// checks) and the deep track (a vendor key or reference, the method, the
+// log key files, the log itself: InitLog needs audits on, which the quick
+// track turns on first). The next step is the quick track's, then the deep
+// track's only while deep comparison is needed.
 func summarizeSetup(f setupFacts) setupSummary {
-	summary := setupSummary{NextStep: SetupStepDone}
+	summary := setupSummary{DeepNeeded: f.deepNeeded}
 	summary.QuickReady = f.dataKeyOK && f.e2eReady && f.account && f.funded
 	summary.AuditReady = summary.QuickReady && f.haveSource && f.methodReady && f.logInitialized
-	for _, step := range []struct {
+	summary.QuickDailyReady = f.enabled && f.quickDaily
+	type step struct {
 		step string
 		done bool
-	}{
+	}
+	firstUndone := func(steps []step) string {
+		for _, s := range steps {
+			if !s.done {
+				return s.step
+			}
+		}
+		return ""
+	}
+	summary.NextStep = firstUndone([]step{
 		{SetupStepDataKey, f.dataKeyOK},
 		{SetupStepE2EBaseURL, f.e2eReady},
 		{SetupStepAuditAccount, f.account},
 		{SetupStepFundAccount, f.funded},
+		{SetupStepEnable, f.enabled},
+		{SetupStepQuickDaily, f.quickDaily},
+	})
+	summary.DeepNextStep = firstUndone([]step{
 		{SetupStepVendorKeys, f.haveSource},
 		{SetupStepMethod, f.methodReady},
 		{SetupStepLogKeys, f.logInitialized || f.logKeysOK},
-		// InitLog refuses while audits are off: the switch comes first.
-		{SetupStepEnable, f.enabled},
 		{SetupStepLogInit, f.logInitialized},
-	} {
-		if !step.done {
-			summary.NextStep = step.step
-			break
-		}
+	})
+	if summary.NextStep == "" && f.deepNeeded {
+		summary.NextStep = summary.DeepNextStep
 	}
 	return summary
 }
@@ -254,7 +282,7 @@ func setupLogKeys(origin string) SetupLogKeys {
 // already read; it reads the account's user row and the vendor keys (and,
 // without any vendor key, whether a reference exists).
 func setupSummaryOf(s *operation_setting.FingerprintSetting, deps Deps, account *model.FpAuditAccount,
-	method OverviewMethod, logInitialized bool) (setupSummary, error) {
+	method OverviewMethod, logInitialized, deepNeeded bool) (setupSummary, error) {
 	_, keyErr := DataKey()
 	e2eValid := deps.E2ELabOrigin != "" || s.E2EBaseURL != "" && operation_setting.ValidateFingerprintE2EBaseURL(s.E2EBaseURL) == nil
 	quota := 0
@@ -279,7 +307,7 @@ func setupSummaryOf(s *operation_setting.FingerprintSetting, deps Deps, account 
 	return summarizeSetup(setupFacts{
 		dataKeyOK: keyErr == nil, e2eReady: e2eValid, account: account != nil, funded: quota > 0, haveSource: haveSource,
 		methodReady: method.ActiveVersion != "" && method.HasAuditSuite, logKeysOK: logKeys.SignerOK && logKeys.AnchorOK,
-		logInitialized: logInitialized, enabled: s.Enabled,
+		logInitialized: logInitialized, enabled: s.Enabled, quickDaily: s.QuickCheckEnabled, deepNeeded: deepNeeded,
 	}), nil
 }
 
@@ -397,12 +425,17 @@ func BuildSetupStatus(ctx context.Context) (SetupStatus, error) {
 	if st.HaveSource, err = setupHasSource(st.VendorKeys); err != nil {
 		return st, err
 	}
+	deepNeeded, err := model.HasFpDeepAuditTargets()
+	if err != nil {
+		return st, err
+	}
 	summary := summarizeSetup(setupFacts{
 		dataKeyOK: st.DataKey.OK, e2eReady: st.E2E.Valid || st.E2E.LabOverride, account: account != nil,
 		funded: st.AuditAccount.Quota > 0, haveSource: st.HaveSource,
 		methodReady: method.ActiveVersion != "" && method.HasAuditSuite, logKeysOK: st.LogKeys.SignerOK && st.LogKeys.AnchorOK,
-		logInitialized: st.Log.Initialized, enabled: s.Enabled,
+		logInitialized: st.Log.Initialized, enabled: s.Enabled, quickDaily: s.QuickCheckEnabled, deepNeeded: deepNeeded,
 	})
 	st.QuickReady, st.AuditReady, st.NextStep = summary.QuickReady, summary.AuditReady, summary.NextStep
+	st.QuickDailyReady, st.DeepNeeded, st.DeepNextStep = summary.QuickDailyReady, summary.DeepNeeded, summary.DeepNextStep
 	return st, nil
 }

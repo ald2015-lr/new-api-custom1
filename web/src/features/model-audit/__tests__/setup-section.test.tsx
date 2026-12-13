@@ -83,6 +83,10 @@ function setupStatus(overrides: StatusOverrides = {}): SetupStatus {
     quick_ready: false,
     audit_ready: false,
     next_step: 'e2e_base_url',
+    // Most cases look at the deep track, which opens when a name needs it.
+    deep_needed: true,
+    deep_next_step: 'method',
+    quick_daily_ready: false,
   }
   const merged = { ...base } as Record<string, unknown>
   for (const [key, value] of Object.entries(overrides)) {
@@ -152,13 +156,48 @@ describe('setup tab', () => {
     expect(current[0]).toHaveAttribute('data-step', 'audit_account')
   })
 
+  it('says all set when the server names no next step', async () => {
+    serve(setupStatus({ next_step: '' }))
+    renderWithClient(<SetupSection />)
+
+    expect(await screen.findByText('All set')).toBeVisible()
+  })
+
   it('counts the steps left of each track', async () => {
     serve(setupStatus())
     renderWithClient(<SetupSection />)
 
     expect(
       await screen.findByText(
-        'Quick check (no official key needed): 3 steps left'
+        'Quick check (no official key needed): 5 steps left'
+      )
+    ).toBeVisible()
+  })
+
+  it('folds the deep comparison steps away while no name needs them', async () => {
+    serve(setupStatus({ deep_needed: false, deep_next_step: '' }))
+    renderWithClient(<SetupSection />)
+
+    const trigger = await screen.findByRole('button', {
+      name: 'Deep comparison (optional)',
+    })
+    expect(document.querySelector('[data-step="method"]')).toBeNull()
+    expect(document.querySelector('[data-step="quick_daily"]')).not.toBeNull()
+    await userEvent.click(trigger)
+    expect(document.querySelector('[data-step="method"]')).not.toBeNull()
+  })
+
+  it('states only the quick-check cap before turning audits on while no name has deep comparison', async () => {
+    serve(setupStatus({ deep_needed: false }))
+    renderWithClient(<SetupSection />)
+
+    await userEvent.click(
+      await screen.findByRole('switch', { name: 'Master switch' })
+    )
+
+    expect(
+      await screen.findByText(
+        'Scheduled checks start: quick checks spend at most 1 USD a day.'
       )
     ).toBeVisible()
   })
@@ -355,7 +394,7 @@ describe('setup tab', () => {
 
     expect(
       await screen.findByText(
-        'After turning this on, audits run every day and spend at most 5 USD (audits) + 2 USD (references) a day.'
+        'Scheduled checks start: quick checks spend at most 1 USD a day. Deep comparison spends at most 5 USD (audits) + 2 USD (references) a day.'
       )
     ).toBeVisible()
   })
@@ -373,7 +412,7 @@ describe('setup tab', () => {
 
     expect(
       await screen.findByText(
-        'After turning this on, audits run every day and use at most 500,000 tokens (audits) + 200,000 tokens (references) a day.'
+        'Scheduled checks start: quick checks spend at most 1 USD a day. After turning this on, audits run every day and use at most 500,000 tokens (audits) + 200,000 tokens (references) a day.'
       )
     ).toBeVisible()
   })

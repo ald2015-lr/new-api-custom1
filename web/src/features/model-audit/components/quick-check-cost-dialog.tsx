@@ -62,6 +62,7 @@ import type {
   QuickCheckSet,
   StartQuickChecksResult,
 } from '../types'
+import { PagedNameTable } from './paged-name-table'
 
 const ESTIMATE_CHANGED = 'The estimate changed to {{amount}} USD; confirm again'
 
@@ -269,12 +270,39 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
     const account = estimate.audit_account
     content = (
       <div className='space-y-3 text-sm'>
-        <StaticDataTable
-          columns={columns}
-          data={estimate.items}
-          getRowKey={(item) => `${item.target_id}:${item.public_name}`}
-          className='overflow-x-auto'
-        />
+        {daily ? (
+          // The daily plan covers every name: paged, never one long list.
+          <PagedNameTable
+            columns={columns}
+            rows={estimate.items}
+            getRowKey={(item) => item.target_id}
+            searchText={(item) => item.public_name}
+          />
+        ) : (
+          <StaticDataTable
+            columns={columns}
+            data={estimate.items}
+            getRowKey={(item) => `${item.target_id}:${item.public_name}`}
+            className='overflow-x-auto'
+          />
+        )}
+        {daily && estimate.planned_names != null && (
+          <p>
+            {t('Planned today: {{planned}} names ({{rechecks}} re-checks)', {
+              planned: formatNumber(estimate.planned_names, locale),
+              rechecks: formatNumber(estimate.recheck_names ?? 0, locale),
+            })}
+            {(estimate.cycle_days ?? 0) > 0 && (
+              <>
+                {' '}
+                {t(
+                  "With today's budget each name is checked about every {{days}} days.",
+                  { days: formatNumber(estimate.cycle_days ?? 0, locale) }
+                )}
+              </>
+            )}
+          </p>
+        )}
         <dl className='grid gap-x-4 gap-y-1 sm:grid-cols-[auto_1fr]'>
           <dt className='text-muted-foreground'>
             {t('At most {{count}} requests', {
@@ -375,7 +403,11 @@ export function QuickCheckCostDialog(props: QuickCheckCostDialogProps) {
     <ConfirmDialog
       open
       onOpenChange={props.onOpenChange}
-      title={daily ? t('Check every day') : t('Quick check')}
+      title={
+        daily
+          ? t('Schedule daily quick checks automatically')
+          : t('Quick check')
+      }
       desc={t("Estimated at this site's prices")}
       // The alert dialog's default size caps the width at max-w-sm, which
       // clips the price column: widen it the way other wide confirms do.

@@ -997,12 +997,18 @@ type FpAuditTarget struct {
 	// (rows older than the column hold NULL, which scans as false); never
 	// filter on pending_enable = false in SQL.
 	PendingEnable bool `json:"pending_enable"`
-	// QuickCheck includes the site name in the daily key-less quick checks
-	// (fingerprint_setting.quick_check_enabled). Nullable like Relay.
-	QuickCheck bool  `json:"quick_check"`
-	Enabled    bool  `json:"enabled" gorm:"not null"`
-	CreatedAt  int64 `json:"created_at" gorm:"type:bigint;not null;default:0"`
-	UpdatedAt  int64 `json:"updated_at" gorm:"type:bigint;not null;default:0"`
+	// QuickCheck includes the site name in the scheduled key-less quick
+	// checks (fingerprint_setting.quick_check_enabled), the default audit
+	// whose readings feed the user page. Nullable like Relay; rows older than
+	// the column are switched on once at startup
+	// (BackfillFpAuditTargetQuickCheckTx), a stored false is kept.
+	QuickCheck bool `json:"quick_check"`
+	// Enabled is "deep comparison on": the optional comparison audit against
+	// a baseline (every e2e, passive, channel and maintenance path keys off
+	// it). A target row itself is the name's membership in the audit.
+	Enabled   bool  `json:"enabled" gorm:"not null"`
+	CreatedAt int64 `json:"created_at" gorm:"type:bigint;not null;default:0"`
+	UpdatedAt int64 `json:"updated_at" gorm:"type:bigint;not null;default:0"`
 }
 
 func (FpAuditTarget) TableName() string { return "fp_audit_targets" }
@@ -2262,6 +2268,21 @@ func ListFpAuditTargetsTx(tx *gorm.DB, enabledOnly bool) ([]FpAuditTarget, error
 	return targets, err
 }
 
+// HasFpDeepAuditTargets reports whether any target has deep comparison on
+// or waiting for its baseline.
+func HasFpDeepAuditTargets() (bool, error) {
+	var ids []int64
+	err := DB.Model(&FpAuditTarget{}).Where("enabled = ? OR pending_enable = ?", true, true).Limit(1).Pluck("id", &ids).Error
+	return len(ids) > 0, err
+}
+
+// HasFpAuditTargets reports whether any audit target exists.
+func HasFpAuditTargets() (bool, error) {
+	var ids []int64
+	err := DB.Model(&FpAuditTarget{}).Limit(1).Pluck("id", &ids).Error
+	return len(ids) > 0, err
+}
+
 // ListFpModelsNotServedByEveryGroup returns those of names that some group
 // of groups does not serve through an enabled ability, compared by exact
 // name, in the order of names.
@@ -2693,6 +2714,25 @@ func ListFpChannelRunResultsSinceTx(tx *gorm.DB, modelKey string, since int64) (
 		return nil, err
 	}
 	return slices.DeleteFunc(runs, func(r FpRun) bool { return r.ModelKey != modelKey }), nil
+}
+
+// ListFpChannelRunResultsSinceByKeysTx returns the decided channel runs of
+// modelKeys that finished at or after since, with id, model_key, result and
+// finished_at only, read with tx: one statement per 500 keys. The database
+// compares the keys (MySQL's collation folds case); the caller compares
+// exactly.
+func ListFpChannelRunResultsSinceByKeysTx(tx *gorm.DB, modelKeys []string, since int64) ([]FpRun, error) {
+	runs := []FpRun{}
+	for start := 0; start < len(modelKeys); start += fpEasyChunk {
+		var chunk []FpRun
+		if err := fpDecidedRuns(tx.Model(&FpRun{})).
+			Where("kind = ? AND model_key IN ? AND finished_at >= ?", FpRunKindChannel, modelKeys[start:min(start+fpEasyChunk, len(modelKeys))], since).
+			Select("id", "model_key", "result", "finished_at").Order("id").Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		runs = append(runs, chunk...)
+	}
+	return runs, nil
 }
 
 // CountFpRunsCreatedBetweenTx counts the runs of kind for the model with
@@ -3303,6 +3343,16 @@ func GetFpModelStatus(modelKey, path string) (*FpModelStatus, error) {
 func ListFpModelStatuses() ([]FpModelStatus, error) {
 	rows := []FpModelStatus{}
 	err := DB.Order("model_key, path").Find(&rows).Error
+	return rows, err
+}
+
+// ListFpModelStatusesE2EPublic returns the e2e status rows with the columns
+// the user page reads (never the large admin columns but notes).
+func ListFpModelStatusesE2EPublic() ([]FpModelStatus, error) {
+	rows := []FpModelStatus{}
+	err := DB.Select("id", "model_key", "path", "state", "reason", "since", "review_since", "last_run_at", "runs_7d", "pass_7d",
+		"baseline_source", "state_log_index", "notes").
+		Where("path = ?", FpPathE2E).Order("model_key").Find(&rows).Error
 	return rows, err
 }
 
@@ -4010,6 +4060,37 @@ func RefreshFpPassiveAlarm(id int64, fields map[string]any) error {
 func SetFpPassiveAlarmAction(id int64, action string, confirmRunID int64) error {
 	return DB.Model(&FpPassiveAlarm{}).Where("id = ?", id).
 		Updates(map[string]any{"action": action, "confirm_run_id": confirmRunID}).Error
+}
+
+// CountFpPassiveAlarmsSinceByKeys counts the alarms created at or after
+// since per model key among modelKeys (by the exact key hash): one GROUP BY
+// per 500 keys. Keys without an alarm are absent.
+func CountFpPassiveAlarmsSinceByKeys(modelKeys []string, since int64) (map[string]int, error) {
+	out := map[string]int{}
+	keyOf := make(map[string]string, len(modelKeys))
+	hashes := make([]string, 0, len(modelKeys))
+	for _, key := range uniqueFpStrings(modelKeys) {
+		hash := fpKeyHash(key)
+		keyOf[hash] = key
+		hashes = append(hashes, hash)
+	}
+	for start := 0; start < len(hashes); start += fpEasyChunk {
+		var rows []struct {
+			ModelKeyHash string
+			N            int
+		}
+		if err := DB.Model(&FpPassiveAlarm{}).Select("model_key_hash, COUNT(*) AS n").
+			Where("model_key_hash IN ? AND created_at >= ?", hashes[start:min(start+fpEasyChunk, len(hashes))], since).
+			Group("model_key_hash").Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if key, ok := keyOf[row.ModelKeyHash]; ok {
+				out[key] += row.N
+			}
+		}
+	}
+	return out, nil
 }
 
 // ListFpPassiveAlarms pages through the alarms that match filter, newest

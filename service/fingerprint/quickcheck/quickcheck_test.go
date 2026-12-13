@@ -711,3 +711,42 @@ func TestNoHarmfulProbeContent(t *testing.T) {
 		}
 	}
 }
+
+// TestClaimSupportedExactIdentity: which claims the engine can read at all
+// (Supported), which name exactly one model it knows (Exact: the only
+// claims whose finding may accuse) and which names one model as far as the
+// id parser can tell (Identity: a -vip suffix keeps a Claude identity, but
+// any suffix makes another GPT identity).
+func TestClaimSupportedExactIdentity(t *testing.T) {
+	for _, c := range []struct {
+		model     string
+		supported bool
+		exact     bool
+		identity  string
+	}{
+		{"gpt-5.5", true, true, "gpt-5-5"},
+		{"gpt-5-5", true, true, "gpt-5-5"},
+		{"gpt-5.5-vip", true, false, "gpt-5-5-vip"},
+		{"gpt-5.5-pro", true, false, "gpt-5-5-pro"},
+		{"gpt-4o", false, false, "gpt-4o"},
+		{"claude-opus-4.7", true, true, "anthropic/claude-opus-4.7"},
+		{"claude-opus-4-7", true, true, "anthropic/claude-opus-4.7"},
+		{"claude-opus-4.7-vip", true, false, "anthropic/claude-opus-4.7"},
+		{"claude-haiku-4.5", true, true, "anthropic/claude-haiku-4.5"},
+		{"deepseek-v4", true, true, "deepseek"},
+		{"qwen3-max", true, true, "qwen"},
+		{"glm-5", true, true, "glm"},
+		{"llama-4", false, false, "llama-4"},
+		{"gemini-3.1-pro-preview", true, true, "gemini-3-1-pro-preview"},
+		{"gemini-3.8-flash", true, true, "gemini-3-8-flash"},
+		{"gemini-4-neon", true, true, "gemini-4-neon"},
+		{"gemini-3.1-pro-preview-vip", true, false, "gemini-3-1-pro-preview-vip"},
+	} {
+		claim := NewClaim(c.model)
+		assert.Equal(t, c.supported, claim.Supported(), "%s supported", c.model)
+		assert.Equal(t, c.exact, claim.Exact(), "%s exact", c.model)
+		assert.Equal(t, c.identity, claim.Identity(), "%s identity", c.model)
+	}
+	assert.Equal(t, NewClaim("claude-opus-4.7-vip").Identity(), NewClaim("claude-opus-4.7").Identity())
+	assert.NotEqual(t, NewClaim("gpt-5.5-vip").Identity(), NewClaim("gpt-5.5").Identity())
+}

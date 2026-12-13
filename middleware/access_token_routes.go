@@ -268,6 +268,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/fingerprints/admin/vendor-keys/:source/check":  accessTokenScopeRule("ops:write"),
 	"GET /api/fingerprints/admin/site-models":                 accessTokenScopeRule("ops:read"),
 	"POST /api/fingerprints/admin/audit-targets/bulk":         accessTokenScopeRule("ops:write"),
+	"POST /api/fingerprints/admin/audit-targets/bulk-update":  accessTokenScopeRule("ops:write"),
 	"POST /api/fingerprints/admin/audit-targets/enable-ready": accessTokenScopeRule("ops:write"),
 	"GET /api/fingerprints/admin/catalog/models":              accessTokenScopeRule("ops:read"),
 	"POST /api/fingerprints/admin/quick-setup/propose":        accessTokenScopeRule("ops:write"),

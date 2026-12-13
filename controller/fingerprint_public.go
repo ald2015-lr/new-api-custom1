@@ -20,7 +20,6 @@ package controller
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -35,32 +34,42 @@ import (
 var errFingerprintModelsInternal = common.NewMessage("Internal Server Error!")
 
 // ListFingerprintPublicModels answers GET /api/fingerprints/models (behind
-// FingerprintPublicStatus): the status summary of every enabled audit
-// target for root, and for any other user of the names audited through a
-// group the user can use and that serves the name there. A verdict covers
-// only the channels of the target's audit group, so a name the user can
-// call only through other groups is left out. A summary names no channel,
-// cost, batch, key, group or run, and an error that is not a console
-// message (a database error names tables) is answered as
+// FingerprintPublicStatus): the shared list of the listed site names for
+// root, and for any other user (the deputy admin included) of the names
+// audited through a group the user can use and that serves the name there.
+// A verdict covers only the channels of the target's audit group, so a name
+// the user can call only through other groups is left out. The per-request
+// work is that filter alone (sets of the served names per group, built on
+// first use); the cached items are never changed. An item names no channel,
+// cost, batch, key, group or run, and an error that is not a console message
+// (a database error names tables) is answered as
 // errFingerprintModelsInternal.
 func ListFingerprintPublicModels(c *gin.Context) {
-	items, at, err := fingerprint.PublicModelSummaries(fingerprintNow())
+	list, err := fingerprint.PublicModelSummaries(fingerprintNow())
 	if err == nil && c.GetInt("role") < common.RoleRootUser {
 		var user *model.UserBase
 		if user, err = model.GetUserCache(c.GetInt("id")); err == nil {
 			usable := service.GetUserUsableGroups(user.Group)
-			served := map[string][]string{}
-			items = slices.DeleteFunc(items, func(item fingerprint.PublicModelSummary) bool {
+			served := map[string]map[string]struct{}{}
+			kept := make([]fingerprint.PublicModelSummary, 0, len(list.Items))
+			for _, item := range list.Items {
 				if _, ok := usable[item.AuditGroup]; !ok {
-					return true
+					continue
 				}
 				names, ok := served[item.AuditGroup]
 				if !ok {
-					names = model.GetGroupEnabledModelsCached(item.AuditGroup)
+					enabled := model.GetGroupEnabledModelsCached(item.AuditGroup)
+					names = make(map[string]struct{}, len(enabled))
+					for _, name := range enabled {
+						names[name] = struct{}{}
+					}
 					served[item.AuditGroup] = names
 				}
-				return !slices.Contains(names, item.Name)
-			})
+				if _, ok := names[item.Name]; ok {
+					kept = append(kept, item)
+				}
+			}
+			list.Items = kept
 		}
 	}
 	if err != nil {
@@ -72,5 +81,5 @@ func ListFingerprintPublicModels(c *gin.Context) {
 		common.ApiError(c, message)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"generated_at": at, "items": items})
+	common.ApiSuccess(c, list)
 }

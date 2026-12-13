@@ -138,7 +138,54 @@ func (c Claim) claudeMeasured() bool {
 func (c Claim) covered() bool { return c.Gemini != nil || c.claudeMeasured() || c.GPT }
 
 func (c Claim) familyCovered() bool {
-	return c.covered() || c.Family == "deepseek" || c.Family == "glm" || c.Family == "qwen"
+	return c.covered() || c.familyLevel()
+}
+
+// familyLevel: deepseek, glm and qwen claims are read at the family level
+// only (the tokenizer tells the family, never the model).
+func (c Claim) familyLevel() bool {
+	return c.Family == "deepseek" || c.Family == "glm" || c.Family == "qwen"
+}
+
+// Supported reports whether a check of the claim can read anything: a
+// measured Gemini, Claude or GPT claim, or a deepseek, glm or qwen family
+// claim. Any other claim only ever reads no_reading.
+func (c Claim) Supported() bool { return c.familyCovered() }
+
+// Exact reports whether the claim names exactly one model the engine knows
+// (or a family-level deepseek, glm or qwen claim): an openaiTable id, a
+// measured Claude id written as its canonical id, or a whole Gemini id. Only
+// an exact claim's finding may accuse publicly; a decorated name such as
+// gpt-5.5-vip may be a marketing suffix or a real variant, which the engine
+// cannot tell apart.
+func (c Claim) Exact() bool {
+	switch {
+	case c.familyLevel():
+		return true
+	case c.Family == FamilyOpenAI:
+		_, ok := openaiTable[normalizeClaimedModel(c.Model)]
+		return ok
+	case c.Family == FamilyAnthropic:
+		canonical, _ := strings.CutPrefix(c.Claude, "anthropic/")
+		return c.claudeMeasured() && normalizeClaimedModel(c.Model) == strings.ReplaceAll(canonical, ".", "-")
+	case c.Family == FamilyGoogle:
+		return c.Gemini != nil && geminiExactClaim.MatchString(strings.ToLower(strings.TrimSpace(c.Model)))
+	}
+	return false
+}
+
+// Identity is the model the claim names as far as the id parser can tell:
+// the canonical Claude id (claude-opus-4-7-vip and claude-opus-4-7 share
+// one), the family of a deepseek, glm or qwen claim, else the normalized id
+// (so gpt-5.5-vip and gpt-5.5 differ).
+func (c Claim) Identity() string {
+	switch {
+	case c.Claude != "":
+		return c.Claude
+	case c.familyLevel():
+		return c.Family
+	}
+	return normalizeClaimedModel(c.Model)
 }
 
 // readsTokenizer: GPT claims on the lite set read the GPT probe only.

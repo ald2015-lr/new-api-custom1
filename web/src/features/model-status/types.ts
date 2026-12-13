@@ -16,10 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-/**
- * State of an audited site name: the five states of a verified name, or
- * `relay` for a name served through relays (whose state is never sent).
- */
+/** Public state of a site name in the audit. */
 export type PublicModelState =
   | 'consistent'
   | 'inconsistent'
@@ -28,8 +25,8 @@ export type PublicModelState =
   | 'not_audited'
   | 'relay'
 
-/** Reason code of a verified name's state; '' for not_audited and relay. */
-export type PublicModelReason =
+/** Reason codes of a state decided by deep comparison. */
+export type DeepReason =
   | 'passes_in_window'
   | 'too_few_passes'
   | 'baseline_stale'
@@ -38,7 +35,33 @@ export type PublicModelReason =
   | 'confirmed_reject'
   | 'incident_open'
   | 'awaiting_clear_passes'
-  | ''
+
+/** Reason codes of a state decided by quick checks. */
+export type QuickReason =
+  | 'quick_consistent'
+  | 'quick_unconfirmed'
+  | 'quick_confirmed'
+  | 'quick_inconclusive'
+  | 'quick_no_reading'
+  | 'quick_unsupported'
+  | 'quick_alias'
+  | 'quick_stale'
+
+/** '' for not_audited and relay. */
+export type PublicModelReason = DeepReason | QuickReason | ''
+
+/** Which kind of check decided the state; '' for relay and not_audited. */
+export type PublicBasis = 'deep' | 'quick' | ''
+
+/** Vendor bucket of the name's own claim. */
+export type Vendor =
+  | 'claude'
+  | 'gpt'
+  | 'gemini'
+  | 'deepseek'
+  | 'qwen'
+  | 'glm'
+  | 'other'
 
 /** Outcome of the channel spot checks that finished in the last 7 days. */
 export type ChannelChecks7d =
@@ -47,48 +70,98 @@ export type ChannelChecks7d =
   | 'difference_found'
   | 'inconclusive'
 
-/** What a signed-in user may read about one audited site name. */
+/**
+ * What a signed-in user may read about one site name. A newer server may
+ * send codes this page does not know: they render as neutral raw codes.
+ */
 export type PublicModelSummary = {
   name: string
+  vendor: Vendor
   relay: boolean
+  /** Deep comparison is on for this name. */
+  deep: boolean
+  /** Listed only because of a live accusation: its regular checks are off. */
+  paused: boolean
   state: PublicModelState
   reason: PublicModelReason
-  /** '' for relay names and names without an audit. */
-  reference_source: 'official' | 'openrouter' | ''
+  basis: PublicBasis
+  /** UTC day (YYYY-MM-DD) of the newest check of the shown basis; ''. */
+  last_checked_day: string
+  /** UTC day the current pending or mismatch episode started; ''. */
+  event_day: string
+  /** Passes needed to clear a mismatch; 0 otherwise. */
+  clear_passes: number
   audits_in_window: number
   passes_in_window: number
-  /** Reference models the checks cannot tell this name apart from. */
+  /** 7 for deep, the freshness window for quick, 0 otherwise. */
+  window_days: number
+  /** Log index of the current deep state; -1 when there is none to link. */
+  record_index: number
+  /** Basis deep only. */
+  reference_source: 'official' | 'openrouter' | ''
+  /** Reference models the deep audit cannot tell apart (basis deep only). */
   indistinguishable_from: string[]
-  /** UTC date (YYYY-MM-DD) of the newest decided audit; '' when none. */
-  last_checked_day: string
+  /** Deep-on names only. */
   live_alerts_7d: number
+  /** Deep-on names only. */
   channel_checks_7d: ChannelChecks7d
-  /**
-   * A strong automatic quick-check finding of the last 7 days, sent only
-   * while root shows them; absent on an older server.
-   */
-  quick_check?: PublicQuickCheck | null
-}
-
-/** A strong quick-check finding as users may see it (no channel or cost). */
-export type PublicQuickCheck = {
-  kind: 'other_family' | 'named_other'
-  family: string
-  /** Set for named_other only. */
-  model: string
-  /** UTC date (YYYY-MM-DD) of the finding. */
-  day: string
 }
 
 /** `data` of GET /api/fingerprints/models. */
 export type PublicModelStatus = {
-  /** Unix seconds at which the server built the summaries. */
+  /** Unix seconds of the shared build. */
   generated_at: number
+  /** Days a quick result stays valid. */
+  fresh_days: number
+  /** The public transparency log is open (record links work). */
+  public_log: boolean
+  /** The log has a confirmed Rekor and a confirmed OTS anchor. */
+  log_anchored: boolean
+  /** Listed names in problem-first order. */
   items: PublicModelSummary[]
 }
 
 export type PublicModelStatusResponse = {
   success: boolean
   message?: string
-  data?: PublicModelStatus
+  data?: Partial<PublicModelStatus>
+}
+
+/** Status filter values held in the URL. */
+export type StatusFilter =
+  | 'inconsistent'
+  | 'pending_review'
+  | 'consistent'
+  | 'no_result'
+  | 'relay'
+
+/** URL search of /model-status. */
+export type ModelStatusSearch = {
+  q?: string
+  status?: StatusFilter
+  vendor?: Vendor
+}
+
+/** `data` of GET /api/fingerprints/log/entries/{index}. */
+export type LogEntry = {
+  index: number
+  type: string
+  leaf_hash: string
+  canonical_json: string
+  created_at: number
+}
+
+export type LogEntryResponse = {
+  success: boolean
+  message?: string
+  data?: LogEntry
+}
+
+/** The parts of a state_change record the page shows. */
+export type StateChangeRecord = {
+  from: string
+  to: string
+  reason: string
+  /** Unix seconds; 0 when absent. */
+  at: number
 }

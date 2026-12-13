@@ -30,8 +30,11 @@ import {
 } from '@/components/ui/form'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 
 import { AUDIT_PROTOCOLS } from '../constants'
+import { useCachedOverview } from '../hooks/use-model-audit'
 import { type TargetFormValues, geminiNameValid } from '../lib/target-form'
 import { NumberInput } from './number-input'
 
@@ -40,8 +43,65 @@ type TargetScheduleFieldsProps = {
 }
 
 /**
- * Relay flag, audit frequency, protocol override, the enabled switch and
- * the daily quick-check switch.
+ * The two checks of a name: regular quick checks (the default) and the
+ * optional deep comparison (`enabled`; saved off until its baseline is
+ * ready).
+ */
+export function TargetCheckSwitches(props: TargetScheduleFieldsProps) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const form = props.form
+  const cycleDays = useCachedOverview().data?.quick_coverage?.cycle_days ?? 0
+  return (
+    <>
+      <FormField
+        control={form.control}
+        name='quickCheck'
+        render={({ field }) => (
+          <FormItem className='flex flex-row items-center justify-between gap-4'>
+            <div className='space-y-1'>
+              <FormLabel>{t('Include in regular quick checks')}</FormLabel>
+              {cycleDays > 0 && (
+                <FormDescription>
+                  {t(
+                    'With the current budget, about once every {{days}} days',
+                    { days: formatNumber(cycleDays, locale) }
+                  )}
+                </FormDescription>
+              )}
+            </div>
+            <FormControl>
+              <Switch checked={field.value} onCheckedChange={field.onChange} />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+      <FormField
+        control={form.control}
+        name='enabled'
+        render={({ field }) => (
+          <FormItem className='flex flex-row items-center justify-between gap-4'>
+            <div className='space-y-1'>
+              <FormLabel>{t('Deep comparison')}</FormLabel>
+              <FormDescription>
+                {t(
+                  'Needs an official reference first (an official key or OpenRouter) and costs more than quick checks; you can turn it on only for important models.'
+                )}
+              </FormDescription>
+            </div>
+            <FormControl>
+              <Switch checked={field.value} onCheckedChange={field.onChange} />
+            </FormControl>
+          </FormItem>
+        )}
+      />
+    </>
+  )
+}
+
+/**
+ * The deep comparison schedule of a name: relay flag, audit frequency and
+ * protocol override. Shown only while deep comparison is on.
  */
 export function TargetScheduleFields(props: TargetScheduleFieldsProps) {
   const { t } = useTranslation()
@@ -149,30 +209,6 @@ export function TargetScheduleFields(props: TargetScheduleFieldsProps) {
               </FormDescription>
             )}
             <FormMessage />
-          </FormItem>
-        )}
-      />
-      <FormField
-        control={form.control}
-        name='enabled'
-        render={({ field }) => (
-          <FormItem className='flex flex-row items-center justify-between gap-4'>
-            <FormLabel>{t('Enabled')}</FormLabel>
-            <FormControl>
-              <Switch checked={field.value} onCheckedChange={field.onChange} />
-            </FormControl>
-          </FormItem>
-        )}
-      />
-      <FormField
-        control={form.control}
-        name='quickCheck'
-        render={({ field }) => (
-          <FormItem className='flex flex-row items-center justify-between gap-4'>
-            <FormLabel>{t('Check every day (quick check)')}</FormLabel>
-            <FormControl>
-              <Switch checked={field.value} onCheckedChange={field.onChange} />
-            </FormControl>
           </FormItem>
         )}
       />

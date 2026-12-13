@@ -109,6 +109,7 @@ export const RUN_TRIGGERS: CodeTable = {
   daily: { labelKey: 'Daily check' },
   eval: { labelKey: 'Evaluation' },
   review_recheck: { labelKey: 'Review re-check' },
+  confirm: { labelKey: 'Re-check' },
 }
 
 export const DECISION_REASONS: CodeTable = {
@@ -497,7 +498,62 @@ export const OVERVIEW_WARNINGS: CodeTable = {
     labelKey:
       'The public log names site names that not every user group serves',
   },
+  quick_daily_off_master: {
+    labelKey:
+      'Site names wait for quick checks, but the master switch is off: turn on the master switch',
+  },
+  quick_daily_off_quick: {
+    labelKey:
+      'Site names wait for quick checks, but scheduled quick checks are off: turn on "Schedule daily quick checks automatically"',
+  },
+  quick_cycle_too_long: {
+    labelKey:
+      "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer",
+  },
+  quick_cycle_capacity: {
+    labelKey:
+      'A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer',
+  },
+  quick_account_low: {
+    labelKey:
+      'The audit account balance covers less than 3 days of the quick-check budget: top up the audit account',
+  },
+  quick_price_unknown: {
+    labelKey:
+      'Some site names have no known price and are not checked daily: set a price for them in model pricing',
+  },
+  quick_mapping_differs: {
+    labelKey:
+      'Some site names are mapped by their channels to a model with a different name, so quick checks cannot vouch for them: check the channel model mapping, or turn on deep comparison for these names',
+  },
+  names_not_audited: {
+    labelKey:
+      'Some site names have no check turned on: turn on quick check for them',
+  },
+  deep_off_inconsistent: {
+    labelKey:
+      'Some names still show a mismatch confirmed by deep comparison, which is now off: turn deep comparison back on to clear it',
+  },
 }
+
+/**
+ * The overview warnings shown first, most severe first: a mismatch shown to
+ * users that root cannot clear, then what stops or soon stops the default
+ * daily quick checks. The others follow in the order the server sends them,
+ * so the "Show N more warnings" cut never hides these behind setup notes.
+ */
+export const OVERVIEW_WARNING_PRIORITY = [
+  'deep_off_inconsistent',
+  'quick_daily_off_master',
+  'quick_daily_off_quick',
+  'no_audit_account',
+  'e2e_base_url_missing',
+  'quick_account_low',
+  'quick_cycle_too_long',
+  'quick_cycle_capacity',
+  'quick_price_unknown',
+  'quick_mapping_differs',
+] as const
 
 export const REFERENCE_SOURCES: CodeTable = {
   official: { labelKey: 'Official API' },
@@ -535,8 +591,14 @@ export const OPTION_KEYS = {
   enabled: 'fingerprint_setting.enabled',
   quickEnabled: 'fingerprint_setting.quick_check_enabled',
   quickSet: 'fingerprint_setting.quick_check_set',
-  quickPublic: 'fingerprint_setting.quick_check_public',
+  quickFreshDays: 'fingerprint_setting.quick_check_fresh_days',
+  quickRetentionDays: 'fingerprint_setting.quick_check_retention_days',
 } as const
+
+/** Bounds of quick_check_fresh_days (fingerprint_setting.go). */
+export const QUICK_FRESH_DAYS_MIN = 3
+export const QUICK_FRESH_DAYS_MAX = 60
+export const QUICK_FRESH_DAYS_DEFAULT = 14
 
 /** Upper bound of a daily USD cap (fingerprint_setting.go). */
 export const MAX_DAILY_BUDGET_USD = 100000
@@ -597,6 +659,15 @@ export const SKIP_REASONS: CodeTable = {
   price_unknown: {
     labelKey: 'Cost cannot be estimated, so it is not checked automatically',
   },
+  not_supported: { labelKey: 'Quick checks do not support this model yet' },
+  alias_name: { labelKey: 'The name does not say which model it is' },
+  over_daily_cap: {
+    labelKey:
+      'Costs more than the daily cap in the worst case, so it is not checked automatically',
+  },
+  mapping_differs: {
+    labelKey: 'The channels map this name to a different model',
+  },
 }
 
 export const PROPOSAL_BLOCKERS: CodeTable = {
@@ -647,7 +718,37 @@ export const SETUP_STEPS: CodeTable = {
   log_keys: { labelKey: 'Log key files' },
   log_init: { labelKey: 'Initialize the transparency log' },
   enable: { labelKey: 'Master switch' },
+  quick_daily: { labelKey: 'Turn on daily quick checks' },
+  /** Shown when the server names no next step (next_step ''). */
   done: { labelKey: 'All set' },
+}
+
+/** The quick track of the setup, in order (deep comparison needs none). */
+export const QUICK_SETUP_TRACK = [
+  'data_key',
+  'e2e_base_url',
+  'audit_account',
+  'fund_account',
+  'enable',
+  'quick_daily',
+] as const
+
+/** The steps only names with deep comparison need, in order. */
+export const DEEP_SETUP_TRACK = [
+  'vendor_keys',
+  'method',
+  'log_keys',
+  'log_init',
+] as const
+
+/** What one finished quick check read (QuickCheckBrief.reading). */
+export const QUICK_CHECK_READINGS: CodeTable = {
+  consistent: { labelKey: 'Consistent', variant: 'success' },
+  finding: { labelKey: 'Finding', variant: 'danger' },
+  inconclusive: { labelKey: 'Inconclusive', variant: 'neutral' },
+  mapping_differs: { labelKey: 'Mapped to another model', variant: 'warning' },
+  no_reading: { labelKey: 'No reading', variant: 'neutral' },
+  unsupported: { labelKey: 'Unsupported', variant: 'neutral' },
 }
 
 export const QUICK_CHECK_VERDICTS: CodeTable = {
@@ -732,6 +833,9 @@ export const ABSTAIN_REASONS: CodeTable = {
   mixed_channels: { labelKey: 'Requests may land on different channels' },
   cancelled: { labelKey: 'Cancelled' },
   budget: { labelKey: 'Budget used up' },
+  mapping_differs: {
+    labelKey: 'The channels map this name to a different model',
+  },
 }
 
 export const QUICK_CHECK_STATUSES: CodeTable = {

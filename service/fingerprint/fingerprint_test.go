@@ -7803,8 +7803,20 @@ func TestFingerprintSettingsPhase2(t *testing.T) {
 		assert.NoError(t, operation_setting.ValidateFingerprintOption(prefix+tag, value), tag)
 		fieldCount++
 	}
-	assert.Equal(t, 38+36+7, fieldCount, "with the seven quick-check settings")
+	assert.Equal(t, 38+36+7, fieldCount, "with the seven quick-check settings (quick_check_public gave way to quick_check_fresh_days)")
 	assert.False(t, s.PublicStatusEnabled, "the model status page is closed to users by default")
+	// Quick checks are the default audit (scheduled only while enabled is
+	// on too); a quick result stays valid 14 days.
+	assert.Equal(t, [2]any{true, 14}, [2]any{s.QuickCheckEnabled, s.QuickCheckFreshDays})
+	key, params = fpMessageKey(t, operation_setting.ValidateFingerprintOption(prefix+"quick_check_public", "true"))
+	assert.Equal(t, "Unknown fingerprint setting: {{key}}", key, "quick_check_public was removed: quick results always count")
+	assert.Equal(t, prefix+"quick_check_public", params["key"])
+	for _, value := range []string{"2", "61", "x"} {
+		key, _ = fpMessageKey(t, operation_setting.ValidateFingerprintOption(prefix+"quick_check_fresh_days", value))
+		assert.Equal(t, "Setting {{key}} must be an integer between {{min}} and {{max}}", key, value)
+	}
+	require.NoError(t, operation_setting.ValidateFingerprintOption(prefix+"quick_check_fresh_days", "3"))
+	require.NoError(t, operation_setting.ValidateFingerprintOption(prefix+"quick_check_fresh_days", "60"))
 	assert.Equal(t, [3]any{0.25, "corpus", ""}, [3]any{s.FillerRatio, s.FillerSource, s.FillerCorpusVersion}, "the filler defaults")
 
 	// The clamping getter, with values loaded as the option loader loads them.
@@ -12720,6 +12732,9 @@ func TestRootNotices(t *testing.T) {
 		{NoticeAccountMissing, "group:vip", map[string]any{"Group": "vip", "Model": modelKey}},
 		{NoticeReferenceGroupLeak, "reference:11", map[string]any{"Reference": 11, "Run": 82}},
 		{NoticeReferenceGroupLeak, "group:vip", map[string]any{"Group": "vip", "Run": 83}},
+		{NoticeQuickFinding, "quick:gpt-5.5", map[string]any{"Model": "gpt-5.5", "Detected": "openai/gpt-5.4"}},
+		{NoticeQuickConfirmed, "quick:gpt-5.5", map[string]any{"Model": "gpt-5.5", "Detected": "openai/gpt-5.4"}},
+		{NoticeQuickDailyStarted, "quick_checks", map[string]any{"Names": 62, "USD": "1"}},
 	}
 	rendered := map[string]delivered{}
 	for _, c := range kinds {
@@ -12743,7 +12758,7 @@ func TestRootNotices(t *testing.T) {
 		assert.NotEqual(t, got.subject[i18n.LangEn], got.subject[i18n.LangZhCN], c.kind)
 		assert.NotEqual(t, got.subject[i18n.LangZhCN], got.subject[i18n.LangZhTW], c.kind)
 	}
-	assert.Len(t, rendered, 38)
+	assert.Len(t, rendered, 41)
 	for kind := range noticeKinds {
 		assert.Contains(t, rendered, kind, "kind %s is not rendered by this test", kind)
 	}
@@ -15924,124 +15939,375 @@ func TestRelayTargets(t *testing.T) {
 	})
 }
 
-// TestPublicModelSummaries checks what a signed-in user may read about the
-// audited names (GET /api/fingerprints/models): a verified name's e2e state
-// and reason as stored, not_audited without one, a relay name's state
-// withheld, only indistinguishable_from of the notes, the alarms and
-// decided channel checks of the last 7 days, the UTC day of the last audit,
-// disabled targets left out, and the per-node cache.
+// TestPublicModelSummaries checks the shared list of the user page: the
+// listing rule (a check on, or a live accusation), each name's state, basis,
+// vendor and counts, the members a user may read, the statement count of a
+// build of 2000 names, and the cache (a minute, stale while revalidating,
+// generations, a failed or panicking build).
 func TestPublicModelSummaries(t *testing.T) {
-	useTestDatabase(t)
-	InvalidatePublicModelSummaries()
-	t.Cleanup(InvalidatePublicModelSummaries)
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC).Unix()
 	lastRun := time.Date(2026, 12, 10, 23, 30, 0, 0, time.UTC).Unix()
 	const day = secondsPerDay
+	reading := func(target *model.FpAuditTarget, finishedAt int64, status, reading, strength string) model.FpQuickCheck {
+		return model.FpQuickCheck{TargetId: target.Id, PublicName: target.PublicName, Path: model.FpQuickCheckPathSite, Status: status,
+			Verdict: quickcheck.VerdictConsistent, Reading: reading, Strength: strength, ScheduledAt: finishedAt - 600, FinishedAt: finishedAt,
+			CreatedAt: finishedAt - 600, TriggerKind: model.FpQuickCheckTriggerDaily}
+	}
+	succeeded := func(target *model.FpAuditTarget, finishedAt int64, r string) model.FpQuickCheck {
+		return reading(target, finishedAt, model.FpQuickCheckStatusSucceeded, r, quickcheck.StrengthWeak)
+	}
 
-	targets := map[string]*model.FpAuditTarget{}
-	for _, name := range []string{"[A]model-a", "[B]model-a", "[C]model-a", "[D]model-a", "[N]model-a", "[R]model-a", "[X]model-a"} {
-		target := &model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: "model-a", Enabled: true, Relay: name == "[R]model-a"}
-		if name == "[C]model-a" {
-			target.AuditGroup = "vip"
+	t.Run("items", func(t *testing.T) {
+		useTestDatabase(t)
+		InvalidatePublicModelSummaries()
+		t.Cleanup(InvalidatePublicModelSummaries)
+		targets := map[string]*model.FpAuditTarget{}
+		for _, spec := range []struct {
+			name             string
+			quick, deep, rel bool
+		}{
+			{"[A]model-a", false, true, false}, {"[B]model-a", false, true, false}, {"[C]model-a", false, true, false},
+			{"[R]model-a", false, true, true}, {"[X]model-a", false, false, false},
+			{"gpt-5.5", true, false, false}, {"claude-opus-4-7", true, false, false}, {"gemini-3.1-pro-preview", true, false, false},
+			{"best-coder", true, false, false}, {"gpt-4o", true, false, false}, {"deepseek-v4", false, false, false},
+			{"qwen3-max", true, false, false}, {"glm-5", true, false, false},
+		} {
+			target := &model.FpAuditTarget{ModelKey: spec.name, PublicName: spec.name, BaselineModelKey: "model-a", Enabled: spec.deep,
+				QuickCheck: spec.quick, Relay: spec.rel}
+			if spec.name == "[C]model-a" {
+				target.AuditGroup = "vip"
+			}
+			require.NoError(t, model.CreateFpAuditTarget(target))
+			targets[spec.name] = target
 		}
+		statuses := []model.FpModelStatus{
+			{ModelKey: "[A]model-a", State: judge.StateConsistent, Reason: "passes_in_window", BaselineSource: SourceTypeOpenRouter, Runs7d: 12, Pass7d: 12,
+				LastRunAt: lastRun, Notes: `{"indistinguishable_from":["model-a-lite"],"bank":{"kbf":{"eligible":1}},"budget":{"usd":0.5}}`},
+			{ModelKey: "[B]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", BaselineSource: SourceTypeOfficial, Runs7d: 9, Pass7d: 4,
+				LastRunAt: lastRun - day, Since: now - 3*day, Notes: `not json`},
+			{ModelKey: "[C]model-a", State: judge.StatePendingReview, Reason: "review_pending", BaselineSource: SourceTypeOpenRouter, Runs7d: 3, Pass7d: 2,
+				ReviewSince: now - day},
+			// Only the e2e path counts.
+			{ModelKey: "gpt-5.5", Path: model.FpPathReference, State: judge.StateInconsistent, Reason: "confirmed_reject", LastRunAt: lastRun},
+			{ModelKey: "[R]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", BaselineSource: SourceTypeOpenRouter, Runs7d: 5,
+				LastRunAt: lastRun, Notes: `{"indistinguishable_from":["model-a-lite"]}`},
+			{ModelKey: "[X]model-a", State: judge.StateConsistent, Reason: "passes_in_window"},
+		}
+		for _, st := range statuses {
+			st.Path = cmp.Or(st.Path, model.FpPathE2E)
+			st.StateLogIndex = 17
+			require.NoError(t, model.DB.Create(&st).Error)
+		}
+		for _, alarm := range []struct {
+			name string
+			at   int64
+		}{{"[A]model-a", now - 2*day}, {"[A]model-a", now - 8*day}, {"[R]model-a", now - day}} {
+			require.NoError(t, model.CreateFpPassiveAlarm(&model.FpPassiveAlarm{ModelKey: alarm.name, ChannelId: 5, Detector: "token_offset",
+				CreatedAt: alarm.at, ExpiresAt: alarm.at + day}))
+		}
+		channelRun := func(name, status, result string, finishedAt int64) {
+			t.Helper()
+			run := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: name, AuditTargetId: targets[name].Id, ChannelId: 5,
+				Status: status, Result: result, FinishedAt: finishedAt, NetworkPolicy: model.FpNetworkPolicyPublic, TriggerKind: model.FpTriggerDaily,
+				LogIndex: model.FpLogIndexNone}
+			if finishedAt > 0 {
+				run.StartedAt = finishedAt - 600
+			}
+			require.NoError(t, model.CreateFpRun(run))
+		}
+		// A REJECT 3 days ago stays the finding after a newer pending run and a
+		// run cancelled before it started on the same channel.
+		channelRun("[A]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-3*day)
+		channelRun("[A]model-a", model.FpRunStatusCancelled, "", now-day)
+		channelRun("[A]model-a", model.FpRunStatusPending, "", 0)
+		channelRun("[B]model-a", model.FpRunStatusSucceeded, judge.ResultPass, now-2*day)
+		channelRun("[B]model-a", model.FpRunStatusSucceeded, judge.ResultInconclusive, now-day)
+		channelRun("[C]model-a", model.FpRunStatusSucceeded, judge.ResultInconclusive, now-day)
+		channelRun("[R]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-day)
+
+		finding := succeeded(targets["claude-opus-4-7"], now-day, model.FpQuickReadingFinding)
+		finding.AccuseKey = "anthropic/claude-haiku-4.5"
+		confirmed := reading(targets["deepseek-v4"], now-2*day, model.FpQuickCheckStatusSucceeded, model.FpQuickReadingFinding, quickcheck.StrengthStrong)
+		confirmed.AccuseKey = "openai"
+		budgetCancelled := reading(targets["qwen3-max"], now-day, model.FpQuickCheckStatusCancelled, "", quickcheck.StrengthNone)
+		budgetCancelled.Verdict = quickcheck.VerdictNoReading
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{
+			succeeded(targets["gpt-5.5"], now-3*day, model.FpQuickReadingConsistent),
+			succeeded(targets["gpt-5.5"], now-2*day, model.FpQuickReadingConsistent),
+			finding,
+			confirmed,
+			succeeded(targets["qwen3-max"], now-2*day, model.FpQuickReadingConsistent),
+			budgetCancelled,
+			succeeded(targets["glm-5"], now-20*day, model.FpQuickReadingConsistent),
+			// A channel-path reading never counts publicly.
+			{TargetId: targets["gemini-3.1-pro-preview"].Id, PublicName: "gemini-3.1-pro-preview", Path: model.FpQuickCheckPathChannel, ChannelId: 3,
+				Status: model.FpQuickCheckStatusSucceeded, Reading: model.FpQuickReadingConsistent, ScheduledAt: now - day, FinishedAt: now - day},
+		}))
+
+		list, err := PublicModelSummaries(now)
+		require.NoError(t, err)
+		assert.Equal(t, [4]any{now, 14, false, false}, [4]any{list.GeneratedAt, list.FreshDays, list.PublicLog, list.LogAnchored})
+		type row struct {
+			Name, Vendor, State, Reason, Basis string
+			Deep, Paused                       bool
+		}
+		var rows []row
+		for _, item := range list.Items {
+			rows = append(rows, row{item.Name, item.Vendor, item.State, item.Reason, item.Basis, item.Deep, item.Paused})
+		}
+		assert.Equal(t, []row{
+			{"[B]model-a", "other", judge.StateInconsistent, "confirmed_reject", PublicBasisDeep, true, false},
+			{"deepseek-v4", "deepseek", judge.StateInconsistent, QuickReasonConfirmed, PublicBasisQuick, false, true},
+			{"[C]model-a", "other", judge.StatePendingReview, "review_pending", PublicBasisDeep, true, false},
+			{"claude-opus-4-7", "claude", judge.StatePendingReview, QuickReasonUnconfirmed, PublicBasisQuick, false, false},
+			{"[A]model-a", "other", judge.StateConsistent, "passes_in_window", PublicBasisDeep, true, false},
+			{"gpt-5.5", "gpt", judge.StateConsistent, QuickReasonConsistent, PublicBasisQuick, false, false},
+			{"qwen3-max", "qwen", judge.StateConsistent, QuickReasonConsistent, PublicBasisQuick, false, false},
+			{"glm-5", "glm", judge.StateInsufficient, QuickReasonStale, PublicBasisQuick, false, false},
+			{"gemini-3.1-pro-preview", "gemini", PublicStateNotAudited, "", "", false, false},
+			{"best-coder", "other", judge.StateInsufficient, QuickReasonAlias, PublicBasisQuick, false, false},
+			{"gpt-4o", "gpt", judge.StateInsufficient, QuickReasonUnsupported, PublicBasisQuick, false, false},
+			{"[R]model-a", "other", PublicStateRelay, "", "", true, false},
+		}, rows)
+		byName := map[string]PublicModelSummary{}
+		for _, item := range list.Items {
+			byName[item.Name] = item
+		}
+		assert.Equal(t, PublicModelSummary{Name: "[A]model-a", Vendor: "other", Deep: true, State: judge.StateConsistent, Reason: "passes_in_window",
+			Basis: PublicBasisDeep, LastCheckedDay: "2026-12-10", AuditsInWindow: 12, PassesInWindow: 12, WindowDays: 7, RecordIndex: -1,
+			ReferenceSource: SourceTypeOpenRouter, IndistinguishableFrom: []string{"model-a-lite"}, LiveAlerts7d: 1, ChannelChecks7d: ChannelChecksDifference,
+			TargetId: targets["[A]model-a"].Id, AuditGroup: auditDefaultGroup}, byName["[A]model-a"])
+		assert.Equal(t, [5]any{"2026-12-08", 3, ChannelChecksNoDifference, SourceTypeOfficial, []string{}},
+			[5]any{byName["[B]model-a"].EventDay, byName["[B]model-a"].ClearPasses, byName["[B]model-a"].ChannelChecks7d,
+				byName["[B]model-a"].ReferenceSource, byName["[B]model-a"].IndistinguishableFrom})
+		assert.Equal(t, [3]any{"2026-12-10", ChannelChecksInconclusive, "vip"},
+			[3]any{byName["[C]model-a"].EventDay, byName["[C]model-a"].ChannelChecks7d, byName["[C]model-a"].AuditGroup})
+		assert.Equal(t, [5]any{"2026-12-10", "2026-12-10", 1, 0, 14},
+			[5]any{byName["claude-opus-4-7"].EventDay, byName["claude-opus-4-7"].LastCheckedDay, byName["claude-opus-4-7"].AuditsInWindow,
+				byName["claude-opus-4-7"].PassesInWindow, byName["claude-opus-4-7"].WindowDays})
+		assert.Equal(t, [4]any{2, 2, "2026-12-09", ChannelChecksNone},
+			[4]any{byName["gpt-5.5"].AuditsInWindow, byName["gpt-5.5"].PassesInWindow, byName["gpt-5.5"].LastCheckedDay, byName["gpt-5.5"].ChannelChecks7d})
+		assert.Equal(t, "2026-12-09", byName["qwen3-max"].LastCheckedDay, "a newer budget-cancelled check hides no reading")
+		assert.Equal(t, [3]any{"2026-11-21", 0, int64(-1)}, [3]any{byName["glm-5"].LastCheckedDay, byName["glm-5"].AuditsInWindow, byName["glm-5"].RecordIndex})
+		assert.Equal(t, [3]any{"2026-12-09", 2, 0}, [3]any{byName["deepseek-v4"].EventDay, byName["deepseek-v4"].ClearPasses, byName["deepseek-v4"].LiveAlerts7d})
+		assert.Equal(t, [2]any{1, ChannelChecksDifference}, [2]any{byName["[R]model-a"].LiveAlerts7d, byName["[R]model-a"].ChannelChecks7d},
+			"a relay name with deep comparison on keeps its facts")
+
+		// The members a user reads, and nothing else.
+		encoded, err := common.Marshal(list)
+		require.NoError(t, err)
+		var decoded struct {
+			Items []map[string]any `json:"items"`
+		}
+		require.NoError(t, common.Unmarshal(encoded, &decoded))
+		keys := slices.Sorted(maps.Keys(decoded.Items[0]))
+		assert.Equal(t, []string{"audits_in_window", "basis", "channel_checks_7d", "clear_passes", "deep", "event_day", "indistinguishable_from",
+			"last_checked_day", "live_alerts_7d", "name", "passes_in_window", "paused", "reason", "record_index", "reference_source", "relay",
+			"state", "vendor", "window_days"}, keys)
+		for _, member := range []string{"bank", "budget", "eligible", "model_key", "[X]model-a", "group", "vip", "channel_id", "cost", "claimed",
+			"detected", "target", "haiku", "scheduled"} {
+			assert.NotContains(t, string(encoded), member)
+		}
+
+		// The public log: record links of the deep basis only.
+		setFingerprintOptions(t, map[string]string{"enabled": "true", "public_log_enabled": "true"})
+		require.NoError(t, model.DB.Create(&model.FpLogState{Id: model.FpLogStateID, Origin: "example.com/log"}).Error)
+		for _, kind := range []string{model.FpAnchorKindRekor, model.FpAnchorKindOTS} {
+			require.NoError(t, model.DB.Create(&model.FpAnchor{CheckpointSize: 3, Kind: kind, Target: "https://anchor.example.org",
+				Status: model.FpAnchorStatusConfirmed}).Error)
+		}
+		InvalidatePublicModelSummaries()
+		list, err = PublicModelSummaries(now + 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]bool{true, true}, [2]bool{list.PublicLog, list.LogAnchored})
+		for _, item := range list.Items {
+			want := int64(-1)
+			if item.Basis == PublicBasisDeep {
+				want = 17
+			}
+			assert.Equal(t, want, item.RecordIndex, item.Name)
+		}
+
+		// A delete and re-add keeps the quick history of the name.
+		require.NoError(t, model.DeleteFpAuditTarget(targets["gpt-5.5"].Id))
+		readded := &model.FpAuditTarget{ModelKey: "gpt-5.5-new", PublicName: "gpt-5.5", QuickCheck: true}
+		require.NoError(t, model.CreateFpAuditTarget(readded))
+		InvalidatePublicModelSummaries()
+		list, err = PublicModelSummaries(now + 2)
+		require.NoError(t, err)
+		i := slices.IndexFunc(list.Items, func(item PublicModelSummary) bool { return item.Name == "gpt-5.5" })
+		require.GreaterOrEqual(t, i, 0)
+		assert.Equal(t, [4]any{judge.StateConsistent, 2, readded.Id, false}, [4]any{list.Items[i].State, list.Items[i].AuditsInWindow, list.Items[i].TargetId, list.Items[i].Deep})
+	})
+
+	t.Run("statements", func(t *testing.T) {
+		useTestDatabase(t)
+		InvalidatePublicModelSummaries()
+		t.Cleanup(InvalidatePublicModelSummaries)
+		setFingerprintOptions(t, map[string]string{"enabled": "true", "public_log_enabled": "true"})
+		require.NoError(t, model.DB.Create(&model.FpLogState{Id: model.FpLogStateID, Origin: "example.com/log"}).Error)
+		var targets []model.FpAuditTarget
+		for i := range 2000 {
+			name := fmt.Sprintf("[%04d]gpt-5.5", i)
+			targets = append(targets, model.FpAuditTarget{ModelKey: name, PublicName: name, QuickCheck: i%7 != 0, Enabled: i%20 == 0})
+		}
+		for start := 0; start < len(targets); start += 500 {
+			require.NoError(t, model.InsertFpAuditTargetsTx(model.DB, targets[start:start+500]))
+		}
+		var rows []model.FpQuickCheck
+		var statuses []model.FpModelStatus
+		readings := []string{model.FpQuickReadingConsistent, model.FpQuickReadingInconclusive, model.FpQuickReadingFinding, model.FpQuickReadingNoReading}
+		checked := 0
+		for i := range targets {
+			target := &targets[i]
+			first := readings[i%4]
+			if !target.QuickCheck && !target.Enabled {
+				first = model.FpQuickReadingConsistent
+			}
+			rows = append(rows, succeeded(target, now-int64(i%10+1)*day, first), succeeded(target, now-int64(i%3)*day-3600, model.FpQuickReadingConsistent))
+			if target.Enabled {
+				statuses = append(statuses, model.FpModelStatus{ModelKey: target.ModelKey, Path: model.FpPathE2E, State: judge.StateConsistent,
+					Reason: "passes_in_window", StateLogIndex: int64(i)})
+			}
+			if target.QuickCheck || target.Enabled {
+				checked++
+			}
+		}
+		require.NoError(t, model.CreateFpQuickChecks(rows))
+		require.NoError(t, model.DB.CreateInBatches(statuses, 100).Error)
+		count := easyCountStatements(t)
+		list, err := PublicModelSummaries(now)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, count(), 10, "a build of 2000 names (100 with deep comparison) is a fixed number of statements")
+		assert.Len(t, list.Items, checked, "the names with a check on (none of the others is accused)")
+
+		// A name whose mismatch is older than the window adds one read.
+		old := reading(&targets[1], now-20*day, model.FpQuickCheckStatusSucceeded, model.FpQuickReadingFinding, quickcheck.StrengthStrong)
+		old.AccuseKey = "openai/gpt-5.4"
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{old}))
+		InvalidatePublicModelSummaries()
+		count()
+		list, err = PublicModelSummaries(now + 1)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, count(), 11)
+		i := slices.IndexFunc(list.Items, func(item PublicModelSummary) bool { return item.Name == targets[1].PublicName })
+		require.GreaterOrEqual(t, i, 0)
+		assert.Equal(t, judge.StateInconsistent, list.Items[i].State, "the mismatch was never cleared by passes on two days 20 hours apart")
+	})
+
+	t.Run("cache", func(t *testing.T) {
+		useTestDatabase(t)
+		InvalidatePublicModelSummaries()
+		t.Cleanup(func() {
+			publicListCache.builds.Wait()
+			publicListBuild = buildPublicModelList
+			InvalidatePublicModelSummaries()
+		})
+		target := &model.FpAuditTarget{ModelKey: "gpt-5.5", PublicName: "gpt-5.5", QuickCheck: true}
 		require.NoError(t, model.CreateFpAuditTarget(target))
-		targets[name] = target
-	}
-	require.NoError(t, model.UpdateFpAuditTarget(targets["[X]model-a"].Id, map[string]any{"enabled": false}))
-	statuses := []model.FpModelStatus{
-		{ModelKey: "[A]model-a", State: judge.StateConsistent, Reason: "passes_in_window", BaselineSource: SourceTypeOpenRouter, Runs7d: 12, Pass7d: 12,
-			LastRunAt: lastRun, Notes: `{"indistinguishable_from":["model-a-lite"],"bank":{"kbf":{"eligible":1}},"budget":{"usd":0.5}}`},
-		{ModelKey: "[B]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", BaselineSource: SourceTypeOfficial, Runs7d: 9, Pass7d: 4,
-			LastRunAt: lastRun - day, Notes: `not json`},
-		{ModelKey: "[C]model-a", State: judge.StatePendingReview, Reason: "review_pending", BaselineSource: SourceTypeOpenRouter, Runs7d: 3, Pass7d: 2},
-		{ModelKey: "[D]model-a", State: judge.StateInsufficient, Reason: "baseline_stale", BaselineSource: SourceTypeOpenRouter, Runs7d: 1, Pass7d: 1},
-		// Only the e2e path counts.
-		{ModelKey: "[N]model-a", Path: model.FpPathReference, State: judge.StateConsistent, Reason: "passes_in_window", LastRunAt: lastRun},
-		{ModelKey: "[R]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", BaselineSource: SourceTypeOpenRouter, Runs7d: 5, Pass7d: 0,
-			LastRunAt: lastRun, Notes: `{"indistinguishable_from":["model-a-lite"]}`},
-		{ModelKey: "[X]model-a", State: judge.StateConsistent, Reason: "passes_in_window"},
-	}
-	for _, st := range statuses {
-		st.Path = cmp.Or(st.Path, model.FpPathE2E)
-		st.StateLogIndex = model.FpLogIndexNone
-		require.NoError(t, model.DB.Create(&st).Error)
-	}
-	for _, alarm := range []struct {
-		name string
-		at   int64
-	}{{"[A]model-a", now - 2*day}, {"[A]model-a", now - 8*day}, {"[R]model-a", now - day}} {
-		require.NoError(t, model.CreateFpPassiveAlarm(&model.FpPassiveAlarm{ModelKey: alarm.name, ChannelId: 5, Detector: "token_offset",
-			CreatedAt: alarm.at, ExpiresAt: alarm.at + day}))
-	}
-	channelRun := func(name, status, result string, finishedAt int64) {
-		t.Helper()
-		run := &model.FpRun{Kind: model.FpRunKindChannel, Path: model.FpPathChannel, ModelKey: name, AuditTargetId: targets[name].Id, ChannelId: 5,
-			Status: status, Result: result, FinishedAt: finishedAt, NetworkPolicy: model.FpNetworkPolicyPublic, TriggerKind: model.FpTriggerDaily,
-			LogIndex: model.FpLogIndexNone}
-		if finishedAt > 0 {
-			run.StartedAt = finishedAt - 600
+		relayOf := func(list PublicModelList) bool {
+			t.Helper()
+			require.Len(t, list.Items, 1)
+			return list.Items[0].Relay
 		}
-		require.NoError(t, model.CreateFpRun(run))
-	}
-	// A REJECT 3 days ago stays the finding after a newer pending run and
-	// a run cancelled before it started on the same channel.
-	channelRun("[A]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-3*day)
-	channelRun("[A]model-a", model.FpRunStatusCancelled, "", now-day)
-	channelRun("[A]model-a", model.FpRunStatusPending, "", 0)
-	channelRun("[B]model-a", model.FpRunStatusSucceeded, judge.ResultPass, now-2*day)
-	channelRun("[B]model-a", model.FpRunStatusSucceeded, judge.ResultInconclusive, now-day)
-	channelRun("[C]model-a", model.FpRunStatusSucceeded, judge.ResultInconclusive, now-day)
-	channelRun("[D]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-8*day)
-	channelRun("[R]model-a", model.FpRunStatusSucceeded, judge.ResultReject, now-day)
+		list, err := PublicModelSummaries(now)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now, false}, [2]any{list.GeneratedAt, relayOf(list)})
 
-	items, at, err := PublicModelSummaries(now)
-	require.NoError(t, err)
-	assert.Equal(t, now, at)
-	none := []string{}
-	assert.Equal(t, []PublicModelSummary{
-		{Name: "[A]model-a", State: judge.StateConsistent, Reason: "passes_in_window", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 12,
-			PassesInWindow: 12, IndistinguishableFrom: []string{"model-a-lite"}, LastCheckedDay: "2026-12-10", LiveAlerts7d: 1,
-			ChannelChecks7d: ChannelChecksDifference, AuditGroup: auditDefaultGroup},
-		{Name: "[B]model-a", State: judge.StateInconsistent, Reason: "confirmed_reject", ReferenceSource: SourceTypeOfficial, AuditsInWindow: 9,
-			PassesInWindow: 4, IndistinguishableFrom: none, LastCheckedDay: "2026-12-09", ChannelChecks7d: ChannelChecksNoDifference,
-			AuditGroup: auditDefaultGroup},
-		{Name: "[C]model-a", State: judge.StatePendingReview, Reason: "review_pending", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 3,
-			PassesInWindow: 2, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksInconclusive, AuditGroup: "vip"},
-		{Name: "[D]model-a", State: judge.StateInsufficient, Reason: "baseline_stale", ReferenceSource: SourceTypeOpenRouter, AuditsInWindow: 1,
-			PassesInWindow: 1, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone, AuditGroup: auditDefaultGroup},
-		{Name: "[N]model-a", State: PublicStateNotAudited, IndistinguishableFrom: none, ChannelChecks7d: ChannelChecksNone, AuditGroup: auditDefaultGroup},
-		{Name: "[R]model-a", Relay: true, State: PublicStateRelay, IndistinguishableFrom: none, LastCheckedDay: "2026-12-10", LiveAlerts7d: 1,
-			ChannelChecks7d: ChannelChecksDifference, AuditGroup: auditDefaultGroup},
-	}, items)
-	encoded, err := common.Marshal(items)
-	require.NoError(t, err)
-	for _, member := range []string{"bank", "budget", "eligible", "model_key", "[X]model-a", "group", "vip"} {
-		assert.NotContains(t, string(encoded), member)
-	}
+		// Within a minute the same build; after it the old build at once while
+		// one background build replaces it.
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": true}))
+		list, err = PublicModelSummaries(now + publicSummariesTTL - 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now, false}, [2]any{list.GeneratedAt, relayOf(list)})
+		list, err = PublicModelSummaries(now + publicSummariesTTL)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now, false}, [2]any{list.GeneratedAt, relayOf(list)}, "served stale while revalidating")
+		publicListCache.builds.Wait()
+		list, err = PublicModelSummaries(now + publicSummariesTTL + 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now + publicSummariesTTL, true}, [2]any{list.GeneratedAt, relayOf(list)})
 
-	// The cache: the same build within a minute, a new one after it, and at
-	// once after an invalidation.
-	relayOf := func(items []PublicModelSummary, name string) bool {
-		t.Helper()
-		i := slices.IndexFunc(items, func(item PublicModelSummary) bool { return item.Name == name })
-		require.GreaterOrEqual(t, i, 0, name)
-		return items[i].Relay
-	}
-	require.NoError(t, model.UpdateFpAuditTarget(targets["[B]model-a"].Id, map[string]any{"relay": true}))
-	items, at, err = PublicModelSummaries(now + publicSummariesTTL - 1)
-	require.NoError(t, err)
-	assert.Equal(t, [2]any{now, false}, [2]any{at, relayOf(items, "[B]model-a")})
-	items, at, err = PublicModelSummaries(now + publicSummariesTTL)
-	require.NoError(t, err)
-	assert.Equal(t, [2]any{now + publicSummariesTTL, true}, [2]any{at, relayOf(items, "[B]model-a")})
-	require.NoError(t, model.UpdateFpAuditTarget(targets["[B]model-a"].Id, map[string]any{"relay": false}))
-	items, _, err = PublicModelSummaries(now + publicSummariesTTL + 1)
-	require.NoError(t, err)
-	assert.True(t, relayOf(items, "[B]model-a"), "still the cached build")
-	InvalidatePublicModelSummaries()
-	items, at, err = PublicModelSummaries(now + publicSummariesTTL + 2)
-	require.NoError(t, err)
-	assert.Equal(t, [2]any{now + publicSummariesTTL + 2, false}, [2]any{at, relayOf(items, "[B]model-a")})
+		// An invalidation: the next request waits for a fresh build.
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": false}))
+		InvalidatePublicModelSummaries()
+		list, err = PublicModelSummaries(now + publicSummariesTTL + 2)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now + publicSummariesTTL + 2, false}, [2]any{list.GeneratedAt, relayOf(list)})
+
+		// An invalidation during a build: the waiting request gets a build of
+		// the new generation.
+		read, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int32
+		publicListBuild = func(at int64) (PublicModelList, error) {
+			built, err := buildPublicModelList(at)
+			if calls.Add(1) == 1 {
+				close(read)
+				<-release
+			}
+			return built, err
+		}
+		InvalidatePublicModelSummaries()
+		result := make(chan PublicModelList, 1)
+		go func() {
+			list, _ := PublicModelSummaries(now + 100)
+			result <- list
+		}()
+		<-read
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": true}))
+		InvalidatePublicModelSummaries()
+		close(release)
+		list = <-result
+		assert.True(t, relayOf(list), "the build of the old generation is not what the waiting request gets")
+		assert.Equal(t, int32(2), calls.Load())
+
+		// A failing build serves the last list; with none, the error.
+		failure := errors.New("database is down")
+		publicListBuild = func(int64) (PublicModelList, error) { return PublicModelList{}, failure }
+		InvalidatePublicModelSummaries()
+		list, err = PublicModelSummaries(now + 200)
+		require.NoError(t, err)
+		assert.Equal(t, now+100, list.GeneratedAt)
+		publicListCache.Lock()
+		publicListCache.value = nil
+		publicListCache.Unlock()
+		_, err = PublicModelSummaries(now + 201)
+		assert.ErrorIs(t, err, failure)
+
+		// A panicking build is recovered: an error without a list, the stale
+		// list in the background.
+		publicListBuild = func(int64) (PublicModelList, error) { panic("boom") }
+		_, err = PublicModelSummaries(now + 300)
+		assert.ErrorIs(t, err, errPublicListPanicked)
+		publicListBuild = buildPublicModelList
+		list, err = PublicModelSummaries(now + 400)
+		require.NoError(t, err)
+		require.Equal(t, now+400, list.GeneratedAt)
+		publicListBuild = func(int64) (PublicModelList, error) { panic("boom") }
+		list, err = PublicModelSummaries(now + 400 + publicSummariesTTL)
+		require.NoError(t, err)
+		publicListCache.builds.Wait()
+		list, err = PublicModelSummaries(now + 401 + publicSummariesTTL)
+		require.NoError(t, err)
+		assert.Equal(t, now+400, list.GeneratedAt, "the background panic left the last list in place")
+		publicListCache.builds.Wait()
+
+		// An idle node: a change no invalidation reaches here (a judge
+		// update, another node's write, time passing) shows on the first
+		// request after the gap, because a list older than twice the TTL is
+		// never served; that request waits for a fresh build.
+		publicListBuild = buildPublicModelList
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": false}))
+		idle := now + 400 + 3*secondsPerDay
+		list, err = PublicModelSummaries(idle)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{idle, false}, [2]any{list.GeneratedAt, relayOf(list)}, "a list days old is never served")
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": true}))
+		list, err = PublicModelSummaries(idle + 2*publicSummariesTTL - 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{idle, false}, [2]any{list.GeneratedAt, relayOf(list)}, "under twice the TTL: served while it is rebuilt")
+		publicListCache.builds.Wait()
+	})
 }
 
 // TestSuggestTarget checks the suggestion for a site name: where the
@@ -24754,35 +25020,46 @@ func TestDiscriminatorRules(t *testing.T) {
 	assert.Equal(t, [2]string{"gpt-5.4-mini", "gpt_to_mini"}, [2]string{p.Discriminator.ModelKey, p.Discriminator.Rule})
 }
 
-// TestProposeSetup checks one-click proposals: OpenRouter without a Google
-// key, the official source with an Anthropic key, bracketed names that the
-// Gemini path cannot carry, reuse of an existing reference, and a dead
-// catalog host that costs one deadline, not minutes.
-// The setup's next step follows what the server accepts: InitLog refuses
-// while audits are off, so the master switch comes before the log.
+// The setup's next step: the quick track first (data key, site address,
+// audit account and funds, the master switch, scheduled quick checks), then
+// the deep track only while some name has deep comparison on or waiting
+// (vendor keys, method, log keys, log init: InitLog refuses while audits are
+// off, so the master switch, in the quick track, comes before the log).
 func TestSetupNextStepOrder(t *testing.T) {
-	ready := setupFacts{dataKeyOK: true, e2eReady: true, account: true, funded: true, haveSource: true, methodReady: true, logKeysOK: true}
+	ready := setupFacts{dataKeyOK: true, e2eReady: true, account: true, funded: true, haveSource: true, methodReady: true, logKeysOK: true,
+		enabled: true, quickDaily: true, logInitialized: true, deepNeeded: true}
 	cases := []struct {
-		name          string
-		enabled, init bool
-		want          string
+		name       string
+		edit       func(f *setupFacts)
+		next, deep string
 	}{
-		{"keys ready, audits off", false, false, SetupStepEnable},
-		{"audits on, log not initialized", true, false, SetupStepLogInit},
-		{"audits on, log initialized", true, true, SetupStepDone},
+		{"everything ready", func(*setupFacts) {}, "", ""},
+		{"audits off", func(f *setupFacts) { f.enabled, f.logInitialized = false, false }, SetupStepEnable, SetupStepLogInit},
+		{"scheduled quick checks off", func(f *setupFacts) { f.quickDaily = false }, SetupStepQuickDaily, ""},
+		{"no audit account", func(f *setupFacts) { f.account, f.funded = false, false }, SetupStepAuditAccount, ""},
+		{"log not initialized", func(f *setupFacts) { f.logInitialized = false }, SetupStepLogInit, SetupStepLogInit},
+		{"the key files come before the log", func(f *setupFacts) { f.logInitialized, f.logKeysOK = false, false }, SetupStepLogKeys, SetupStepLogKeys},
+		{"no deep comparison: the deep track waits", func(f *setupFacts) { f.deepNeeded, f.haveSource, f.methodReady = false, false, false }, "", SetupStepVendorKeys},
+		{"deep comparison without a source", func(f *setupFacts) { f.haveSource = false }, SetupStepVendorKeys, SetupStepVendorKeys},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := ready
-			f.enabled, f.logInitialized = c.enabled, c.init
-			assert.Equal(t, c.want, summarizeSetup(f).NextStep)
+			c.edit(&f)
+			summary := summarizeSetup(f)
+			assert.Equal(t, [2]string{c.next, c.deep}, [2]string{summary.NextStep, summary.DeepNextStep})
 		})
 	}
-	f := ready
-	f.logKeysOK = false
-	assert.Equal(t, SetupStepLogKeys, summarizeSetup(f).NextStep, "the key files come before the switch")
+	quick := ready
+	quick.enabled = false
+	assert.False(t, summarizeSetup(quick).QuickDailyReady)
+	assert.True(t, summarizeSetup(ready).QuickDailyReady)
 }
 
+// TestProposeSetup checks one-click proposals: OpenRouter without a Google
+// key, the official source with an Anthropic key, bracketed names that the
+// Gemini path cannot carry, reuse of an existing reference, and a dead
+// catalog host that costs one deadline, not minutes.
 func TestProposeSetup(t *testing.T) {
 	useTestDatabase(t)
 	n := useEasyCatalogNet(t)
@@ -25011,8 +25288,10 @@ func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
 		})
 	}
 	// quick_latest reads the target names too (rows of deleted targets are
-	// left out): three quick-check reads and one of the targets.
-	ceilings := map[string]int{"status": 24, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
+	// left out): three quick-check reads and one of the targets. status also
+	// builds the user page's shared list here (cold; a minute's cache
+	// otherwise) and reads the quick coverage.
+	ceilings := map[string]int{"status": 30, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
 		"enable_ready": 13, "bulk_150": 12 + 2, "quick_estimate": 8, "quick_start": 12}
 	t.Logf("statements per read, 2 and 12 site names: %v / %v", counts[2], counts[12])
 	for read, ceiling := range ceilings {
@@ -25030,8 +25309,11 @@ type easyChannelExecutor struct {
 	pad     int
 	sent    []quickcheck.ProbeID
 	noUsage bool
-	// failStatus, when set, is the status of every answer (without usage).
+	// failStatus, when set, is the status of every answer (without usage);
+	// failError its error envelope (new-api's own error when its type is
+	// new_api_error).
 	failStatus int
+	failError  *UpstreamError
 	onSend     func(n int)
 	panicAt    int
 	byPrompt   map[string]quickcheck.ProbeID
@@ -25058,7 +25340,7 @@ func (e *easyChannelExecutor) Do(_ context.Context, req ProbeRequest) (ProbeResp
 		e.onSend(n)
 	}
 	if e.failStatus != 0 {
-		return ProbeResponse{Status: e.failStatus, RequestSent: true, Body: []byte(`{"error":{"message":"upstream failed"}}`)}, nil
+		return ProbeResponse{Status: e.failStatus, RequestSent: true, Body: []byte(`{"error":{"message":"upstream failed"}}`), Error: e.failError}, nil
 	}
 	resp := ProbeResponse{Status: 200, Body: []byte(`{"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}`)}
 	if !e.noUsage {
@@ -25221,7 +25503,7 @@ func TestQuickCheckRunner(t *testing.T) {
 	t.Run("a cancel right after the claim", func(t *testing.T) {
 		f := newEasyQuickFixture(t, "")
 		ids := f.start(t, "channels", "lite")
-		claimed, err := model.ClaimDueFpQuickCheck(time.Now().Unix())
+		claimed, err := model.ClaimDueFpQuickCheck(time.Now().Unix(), nil)
 		require.NoError(t, err)
 		require.NotNil(t, claimed)
 		cancelled, err := CancelQuickCheck(claimed.Id)
@@ -25255,10 +25537,15 @@ func TestQuickCheckRunner(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, summary.Ran)
 		first, second := quickRow(t, ids[0]), quickRow(t, ids[1])
-		assert.Equal(t, [5]any{model.FpQuickCheckStatusSucceeded, quickcheck.VerdictConsistent, "gemini-3.8-flash", 12, quickcheck.StrengthWeak},
-			[5]any{first.Status, first.Verdict, first.ClaimedModel, first.RequestsSent, first.Strength})
-		assert.Equal(t, [3]any{"claude-opus-4.7", quickcheck.VerdictConsistent, "claude_new_tokenizer"},
-			[3]any{second.ClaimedModel, second.Verdict, second.DetectedModel}, "channel 8 is judged against what it asks its upstream for")
+		assert.Equal(t, [7]any{model.FpQuickCheckStatusSucceeded, quickcheck.VerdictConsistent, "gemini-3.8-flash", 12, quickcheck.StrengthWeak,
+			model.FpQuickReadingConsistent, ""}, [7]any{first.Status, first.Verdict, first.ClaimedModel, first.RequestsSent, first.Strength,
+			first.Reading, first.AccuseKey})
+		// Channel 8 maps the name to another model: it is still judged
+		// against the name's own (exact) claim, and its Claude tokenizer is a
+		// finding that names the family; the first finding stays weak.
+		assert.Equal(t, [6]any{"gemini-3.8-flash", quickcheck.VerdictOtherFamily, "anthropic", model.FpQuickReadingFinding, "anthropic", quickcheck.StrengthWeak},
+			[6]any{second.ClaimedModel, second.Verdict, second.DetectedFamily, second.Reading, second.AccuseKey, second.Strength},
+			"channel 8 is judged against what the name claims")
 		assert.InDelta(t, 0.6, first.CostUsd, 1e-9)
 		pool := quickPool(t)
 		assert.InDelta(t, 1.2, pool.SpentUsd, 1e-9)
@@ -25310,6 +25597,136 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.InDelta(t, 0.1, quickPool(t).SpentUsd, 1e-9)
 	})
 
+	t.Run("a site that turns the check away itself gives no reading and costs nothing", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		now := time.Now().Unix()
+		qc := quickClaimOf(f.target.PublicName, nil)
+		InvalidatePublicModelSummaries()
+		t.Cleanup(func() {
+			publicListCache.builds.Wait()
+			InvalidatePublicModelSummaries()
+		})
+		runSite := func(exec *easyChannelExecutor) *model.FpQuickCheck {
+			t.Helper()
+			rows := []model.FpQuickCheck{{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite,
+				AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusRunning, TriggerKind: model.FpQuickCheckTriggerDaily,
+				CheckSet: string(quickcheck.SetLite), ScheduledAt: now, StartedAt: now}}
+			require.NoError(t, model.CreateFpQuickChecks(rows))
+			admitted, err := admitQuickCheck(&rows[0], Amount{USD: 0.6}, SitePricePerCall, now)
+			require.NoError(t, err)
+			require.True(t, admitted)
+			run := &quickRun{q: &rows[0], claim: qc.claim, quick: qc, path: quickcheck.PathSite, set: quickcheck.SetLite, price: f.price,
+				executor: exec, reserved: Amount{USD: 0.6}}
+			result, stopErr := run.execute(ctx)
+			require.NoError(t, run.finish(result, stopErr))
+			return quickRow(t, rows[0].Id)
+		}
+		// The site's own CPU guard answers every request with a 503.
+		overloaded := newEasyChannelExecutor(geminiTestVector(), 0)
+		overloaded.failStatus = http.StatusServiceUnavailable
+		overloaded.failError = &UpstreamError{Status: http.StatusServiceUnavailable, Type: "new_api_error", Code: "system_cpu_overloaded"}
+		row := runSite(overloaded)
+		assert.Equal(t, [5]any{model.FpQuickCheckStatusFailed, "", quickcheck.StrengthNone, 1, 0.0},
+			[5]any{row.Status, row.Reading, row.Strength, row.RequestsSent, row.CostUsd}, "the first refusal stops the check; nothing is booked")
+		assert.Contains(t, row.Error, quickSiteRefusedKey)
+		assert.Contains(t, row.Error, "system_cpu_overloaded")
+		assert.InDelta(t, 0, quickPool(t).SpentUsd, 1e-9)
+		histories, err := quickHistories(now+60, []model.FpAuditTarget{*f.target}, operation_setting.GetFingerprintSetting())
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{0, ""}, [2]any{len(histories[f.target.PublicName].rows), histories[f.target.PublicName].state.State},
+			"no reading for the user page and none for the next plan's cost")
+
+		// An upstream's 5xx relayed by the site is still booked at the call
+		// price (it may have generated), and a 400 of new-api about the
+		// request itself stays an observation of the probe.
+		relayed := newEasyChannelExecutor(geminiTestVector(), 0)
+		relayed.failStatus = http.StatusBadGateway
+		relayed.failError = &UpstreamError{Status: http.StatusBadGateway, Type: "upstream_error"}
+		row = runSite(relayed)
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingNoReading, 0.05}, [3]any{row.Status, row.Reading, row.CostUsd})
+		assert.InDelta(t, 0.05, quickPool(t).SpentUsd, 1e-9)
+		badRequest := newEasyChannelExecutor(geminiTestVector(), 0)
+		badRequest.failStatus = http.StatusBadRequest
+		badRequest.failError = &UpstreamError{Status: http.StatusBadRequest, Type: "new_api_error", Code: "invalid_request"}
+		row = runSite(badRequest)
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingNoReading, 0.0}, [3]any{row.Status, row.Reading, row.CostUsd},
+			"new-api's own error answer is never billed")
+		assert.InDelta(t, 0.05, quickPool(t).SpentUsd, 1e-9)
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
+
+		// new-api's own 5xx after the upstream was called (the request was
+		// written and the connection dropped, a 2xx body it could not read
+		// or convert, a retry that found no channel left) or with no code
+		// (its Anthropic error shape carries none) may follow a paid
+		// generation: booked at the call price like a relayed 5xx, an
+		// ordinary failed probe, never "the site refused the check".
+		spent := quickPool(t).SpentUsd
+		for _, code := range []string{"do_request_failed", "bad_response_body", "get_channel_failed", ""} {
+			afterUpstream := newEasyChannelExecutor(geminiTestVector(), 0)
+			afterUpstream.failStatus = http.StatusInternalServerError
+			afterUpstream.failError = &UpstreamError{Status: http.StatusInternalServerError, Type: "new_api_error", Code: code}
+			row = runSite(afterUpstream)
+			assert.Equal(t, [4]any{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingNoReading, 1, 0.05},
+				[4]any{row.Status, row.Reading, row.RequestsSent, row.CostUsd}, "code %q", code)
+			assert.Positive(t, row.TokensUsed, "code %q: at the worst case of the request", code)
+			assert.NotContains(t, row.Error, "cost nothing", "code %q", code)
+			spent += 0.05
+			assert.InDelta(t, spent, quickPool(t).SpentUsd, 1e-9, "code %q", code)
+		}
+		// The refusals new-api gives before any upstream call stay free
+		// failures: the overload guard, no channel for the model.
+		for _, refusal := range []UpstreamError{{Status: http.StatusServiceUnavailable, Code: "system_memory_overloaded"},
+			{Status: http.StatusServiceUnavailable, Code: "model_not_found"}} {
+			refused := newEasyChannelExecutor(geminiTestVector(), 0)
+			refused.failStatus = refusal.Status
+			refused.failError = &UpstreamError{Status: refusal.Status, Type: "new_api_error", Code: refusal.Code}
+			row = runSite(refused)
+			assert.Equal(t, [3]any{model.FpQuickCheckStatusFailed, "", 0.0}, [3]any{row.Status, row.Reading, row.CostUsd}, refusal.Code)
+			assert.Contains(t, row.Error, quickSiteRefusedKey)
+			assert.InDelta(t, spent, quickPool(t).SpentUsd, 1e-9, refusal.Code)
+		}
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
+	})
+
+	t.Run("only new-api's refusals before any upstream call are free site refusals", func(t *testing.T) {
+		answer := func(status int, typ, code string) ProbeResponse {
+			return ProbeResponse{Status: status, Error: &UpstreamError{Status: status, Type: typ, Code: code}}
+		}
+		cases := []struct {
+			resp          ProbeResponse
+			refusal, free bool
+		}{
+			{answer(http.StatusUnauthorized, "new_api_error", ""), true, true},
+			{answer(http.StatusForbidden, "new_api_error", "insufficient_user_quota"), true, true},
+			{answer(http.StatusTooManyRequests, "new_api_error", ""), true, true},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "system_cpu_overloaded"), true, true},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "system_disk_overloaded"), true, true},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "model_not_found"), true, true},
+			{answer(http.StatusInternalServerError, "new_api_error", "gen_relay_info_failed"), true, true},
+			{answer(http.StatusBadRequest, "new_api_error", "invalid_request"), false, true},
+			{answer(http.StatusRequestEntityTooLarge, "new_api_error", "read_request_body_failed"), false, true},
+			{answer(http.StatusInternalServerError, "new_api_error", "do_request_failed"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "bad_response_body"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "bad_response"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "read_response_body_failed"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "empty_response"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "get_channel_failed"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", ""), false, false},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "something_new"), false, false},
+			{answer(http.StatusBadGateway, "upstream_error", ""), false, false},
+			{answer(http.StatusTooManyRequests, "rate_limit_error", ""), false, false},
+			{ProbeResponse{Status: http.StatusOK}, false, false},
+		}
+		for _, c := range cases {
+			name := fmt.Sprint(c.resp.Status)
+			if c.resp.Error != nil {
+				name = fmt.Sprintf("%d %s %s", c.resp.Status, c.resp.Error.Type, c.resp.Error.Code)
+			}
+			assert.Equal(t, c.refusal, quickSiteRefusal(c.resp), "refusal: %s", name)
+			assert.Equal(t, c.free, quickSiteFree(c.resp), "free: %s", name)
+		}
+	})
+
 	t.Run("stops: no usage, padding, cancel, panic, sweep", func(t *testing.T) {
 		f := newEasyQuickFixture(t, "")
 		f.executors[7].noUsage = true
@@ -25353,6 +25770,7 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.Contains(t, padded.Signals, `"budget"`)
 		assert.Equal(t, model.FpQuickCheckStatusCancelled, stopped.Status)
 		assert.Equal(t, `{"key":"Cancelled"}`, stopped.Error, "it stays cancelled, with what it sent booked")
+		assert.Equal(t, [2]string{"", ""}, [2]string{stopped.Reading, stopped.AccuseKey}, "a cancelled check says nothing publicly")
 		assert.Positive(t, stopped.RequestsSent)
 		assert.NotZero(t, stopped.SettledAt)
 		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
@@ -25384,6 +25802,104 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.InDelta(t, 0, pool.ReservedUsd, 1e-9)
 	})
 
+	t.Run("finish: reading, root cancel, public list", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		now := time.Now().Unix()
+		rows := []model.FpQuickCheck{
+			{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusRunning,
+				TriggerKind: model.FpQuickCheckTriggerDaily, ScheduledAt: now, StartedAt: now},
+			{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusRunning,
+				TriggerKind: model.FpQuickCheckTriggerDaily, ScheduledAt: now, StartedAt: now},
+		}
+		require.NoError(t, model.CreateFpQuickChecks(rows))
+		consistent := quickcheck.Result{Verdict: quickcheck.VerdictConsistent, Decisive: []string{"tokenizer"}, Abstain: []string{}}
+		qc := quickClaimOf(f.target.PublicName, nil)
+		require.True(t, qc.accusable)
+		InvalidatePublicModelSummaries()
+		t.Cleanup(func() {
+			publicListCache.builds.Wait()
+			InvalidatePublicModelSummaries()
+		})
+		stateOf := func(list PublicModelList) string {
+			t.Helper()
+			require.Len(t, list.Items, 1)
+			return list.Items[0].State
+		}
+		before, err := PublicModelSummaries(now)
+		require.NoError(t, err)
+		require.Equal(t, PublicStateNotAudited, stateOf(before))
+		run := &quickRun{q: &rows[0], claim: qc.claim, quick: qc, path: quickcheck.PathSite, set: quickcheck.SetLite, price: f.price}
+		require.NoError(t, run.finish(consistent, nil))
+		row := quickRow(t, rows[0].Id)
+		assert.Equal(t, [3]string{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingConsistent, ""}, [3]string{row.Status, row.Reading, row.AccuseKey})
+		// A succeeded site-path check refreshes the user page's list without
+		// making its readers wait for a cold build: the next request gets the
+		// list at once while one background build replaces it.
+		served, err := PublicModelSummaries(now + 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now, PublicStateNotAudited}, [2]any{served.GeneratedAt, stateOf(served)})
+		publicListCache.builds.Wait()
+		served, err = PublicModelSummaries(now + 2)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{now + 1, judge.StateConsistent}, [2]any{served.GeneratedAt, stateOf(served)})
+
+		// The channels map the name to another recognised model: a pass
+		// vouches for nothing and is marked in the abstain codes.
+		mapped := quickClaimOf(f.target.PublicName, []string{"gemini-4-neon"})
+		require.True(t, mapped.mappingDiffers)
+		run = &quickRun{q: &rows[1], claim: mapped.claim, quick: mapped, path: quickcheck.PathSite, set: quickcheck.SetLite, price: f.price}
+		ok, err := CancelQuickCheck(rows[1].Id)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NoError(t, run.finish(consistent, nil))
+		row = quickRow(t, rows[1].Id)
+		assert.Equal(t, [3]string{model.FpQuickCheckStatusCancelled, "", ""}, [3]string{row.Status, row.Reading, row.AccuseKey},
+			"root cancelled it meanwhile: no reading")
+		require.NoError(t, model.UpdateFpQuickCheck(rows[1].Id, map[string]any{"status": model.FpQuickCheckStatusRunning, "settled_at": 0}))
+		require.NoError(t, run.finish(quickcheck.Result{Verdict: quickcheck.VerdictConsistent, Decisive: []string{}, Abstain: []string{}}, nil))
+		row = quickRow(t, rows[1].Id)
+		assert.Equal(t, model.FpQuickReadingMappingDiffers, row.Reading)
+		assert.Contains(t, row.Signals, `"mapping_differs"`)
+
+		// A site-path finding of an exact claim: weak and a quick_finding
+		// notice the first time; strong and quick_confirmed when an earlier
+		// finding with the same key is more than 20 hours older, on an
+		// earlier day.
+		require.NoError(t, i18n.Init())
+		var notices []string
+		easyDeps(t, func(d *Deps) {
+			d.NotifyRoot = func(notifyType string, render func(lang string) (string, string)) int {
+				subject, _ := render(i18n.LangEn)
+				notices = append(notices, notifyType+"|"+subject)
+				return 1
+			}
+		})
+		gpt := &model.FpAuditTarget{ModelKey: "gpt-5.5", PublicName: "gpt-5.5", QuickCheck: true}
+		require.NoError(t, model.CreateFpAuditTarget(gpt))
+		gptClaim := quickClaimOf("gpt-5.5", nil)
+		named := quickcheck.Read(gptClaim.claim, quickcheck.SetLite, quickcheck.PathSite, "gpt-5.5", nil,
+			quickcheck.Active{OpenAI: &quickcheck.OpenAIIdentity{Status: "ok", Outcome: quickcheck.VerdictNamedOther, NamedModel: "openai/gpt-5.4", NamedOther: true}},
+			quickcheck.RequestCounts{})
+		runFinding := func() *model.FpQuickCheck {
+			t.Helper()
+			running := []model.FpQuickCheck{{TargetId: gpt.Id, PublicName: gpt.PublicName, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusRunning,
+				TriggerKind: model.FpQuickCheckTriggerDaily, ScheduledAt: now, StartedAt: now}}
+			require.NoError(t, model.CreateFpQuickChecks(running))
+			run := &quickRun{q: &running[0], claim: gptClaim.claim, quick: gptClaim, path: quickcheck.PathSite, set: quickcheck.SetLite, price: f.price}
+			require.NoError(t, run.finish(named, nil))
+			return quickRow(t, running[0].Id)
+		}
+		first := runFinding()
+		assert.Equal(t, [3]string{model.FpQuickReadingFinding, "openai/gpt-5.4", quickcheck.StrengthWeak}, [3]string{first.Reading, first.AccuseKey, first.Strength})
+		require.NoError(t, model.UpdateFpQuickCheck(first.Id, map[string]any{"finished_at": time.Now().Unix() - 25*3600}))
+		second := runFinding()
+		assert.Equal(t, quickcheck.StrengthStrong, second.Strength)
+		assert.Equal(t, []string{
+			"fingerprint_" + NoticeQuickFinding + "|Model fingerprint audit: a quick check of gpt-5.5 found signs of openai/gpt-5.4",
+			"fingerprint_" + NoticeQuickConfirmed + "|Model fingerprint audit: quick checks confirmed gpt-5.5 does not match",
+		}, notices)
+	})
+
 	t.Run("daily plan and retention", func(t *testing.T) {
 		f := newEasyQuickFixture(t, "")
 		require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 7, TokenId: 9, AccountGroup: auditDefaultGroup, TokenGroup: auditDefaultGroup,
@@ -25409,7 +25925,7 @@ func TestQuickCheckRunner(t *testing.T) {
 		require.Len(t, rows, 1, "planned once per day, never a name whose price is unknown")
 		assert.Equal(t, f.target.Id, rows[0].TargetId)
 		day := BudgetDayStart(now)
-		assert.True(t, rows[0].ScheduledAt >= day && rows[0].ScheduledAt < day+quickCheckDailyWindow)
+		assert.True(t, rows[0].ScheduledAt >= day+quickRotationStart && rows[0].ScheduledAt < day+quickRotationStart+quickRotationWindow)
 
 		// Root turns daily checks off: the day's planned rows are cancelled
 		// when due, never run.
@@ -25427,6 +25943,548 @@ func TestQuickCheckRunner(t *testing.T) {
 		deleted, err := model.DeleteFpQuickChecksBefore(now-90*86400, 1000)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), deleted)
+
+		// Rows are kept at least as long as a result stays valid: fresh 30
+		// days and retention 7 keep 31 days.
+		setFingerprintOptions(t, map[string]string{"quick_check_fresh_days": "30", "quick_check_retention_days": "7"})
+		kept := []model.FpQuickCheck{
+			{TargetId: f.target.Id, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusSucceeded, CreatedAt: now - 31*86400 + 3600},
+			{TargetId: f.target.Id, Path: model.FpQuickCheckPathSite, Status: model.FpQuickCheckStatusSucceeded, CreatedAt: now - 32*86400},
+		}
+		require.NoError(t, model.CreateFpQuickChecks(kept))
+		_, err = RunQuickCheckTask(ctx, now)
+		require.NoError(t, err)
+		var left []int64
+		require.NoError(t, model.DB.Model(&model.FpQuickCheck{}).Where("id IN ?", []int64{kept[0].Id, kept[1].Id}).Pluck("id", &left).Error)
+		assert.Equal(t, []int64{kept[0].Id}, left)
+	})
+
+	// dailyFixture is the quick fixture with the site path configured (an
+	// audit account with funds, the site address) and scheduled checks on,
+	// at a fixed future day so nothing planned is due on the real clock.
+	dailyFixture := func(t *testing.T, budget string) (*easyQuickFixture, int64) {
+		t.Helper()
+		f := newEasyQuickFixture(t, "")
+		require.NoError(t, model.DB.Create(&model.FpAuditAccount{UserId: 7, TokenId: 9, AccountGroup: auditDefaultGroup, TokenGroup: auditDefaultGroup,
+			ActiveGroup: fpTestActiveGroup(auditDefaultGroup), Status: model.FpAuditAccountStatusActive}).Error)
+		require.NoError(t, model.DB.Create(&model.User{Id: 7, Username: "audit7", Quota: 100_000_000, Status: 1, Group: "default"}).Error)
+		setFingerprintOptions(t, map[string]string{"enabled": "true", "quick_check_enabled": "true", "e2e_base_url": "https://api.example.com",
+			"quick_check_daily_usd_budget": budget})
+		require.NoError(t, model.UpdateFpAuditTarget(f.target.Id, map[string]any{"quick_check": false}))
+		return f, time.Date(2030, 6, 10, 0, 30, 0, 0, time.UTC).Unix()
+	}
+	addTarget := func(t *testing.T, name string, quickOn bool) *model.FpAuditTarget {
+		t.Helper()
+		target := &model.FpAuditTarget{ModelKey: name, PublicName: name, QuickCheck: quickOn}
+		require.NoError(t, model.CreateFpAuditTarget(target))
+		return target
+	}
+	siteReading := func(target *model.FpAuditTarget, finishedAt int64, reading, strength string) model.FpQuickCheck {
+		return model.FpQuickCheck{TargetId: target.Id, PublicName: target.PublicName, Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup,
+			Status: model.FpQuickCheckStatusSucceeded, Verdict: quickcheck.VerdictNamedOther, Reading: reading, AccuseKey: "openai/gpt-5.4",
+			Strength: strength, TriggerKind: model.FpQuickCheckTriggerManual, ScheduledAt: finishedAt - 600, StartedAt: finishedAt - 60,
+			FinishedAt: finishedAt, CreatedAt: finishedAt - 600}
+	}
+
+	t.Run("the daily plan: tiers, budget shares and re-check times", func(t *testing.T) {
+		_, now := dailyFixture(t, "3")
+		day := BudgetDayStart(now)
+		const hour = 3600
+		named := map[string]*model.FpAuditTarget{}
+		for _, name := range []string{"[P1]gemini-3.8-flash", "[P2]gemini-3.8-flash", "[P3]gemini-3.8-flash", "[C1]gemini-3.8-flash", "[C2]gemini-3.8-flash",
+			"[L1]gemini-3.8-flash", "[T1]gemini-3.8-flash", "[N1]gemini-3.8-flash", "[N2]gemini-3.8-flash", "[R1]gemini-3.8-flash", "[R2]gemini-3.8-flash"} {
+			named[name] = addTarget(t, name, true)
+		}
+		pending := func(name string, at int64) model.FpQuickCheck {
+			return siteReading(named[name], at, model.FpQuickReadingFinding, quickcheck.StrengthWeak)
+		}
+		consistent := func(name string, at int64) model.FpQuickCheck {
+			row := siteReading(named[name], at, model.FpQuickReadingConsistent, quickcheck.StrengthWeak)
+			row.Verdict, row.AccuseKey = quickcheck.VerdictConsistent, ""
+			return row
+		}
+		legacy := siteReading(named["[L1]gemini-3.8-flash"], day-5*hour, "", quickcheck.StrengthStrong)
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{
+			pending("[P1]gemini-3.8-flash", day-2*hour), pending("[P2]gemini-3.8-flash", day-3*hour), pending("[P3]gemini-3.8-flash", day-4*hour),
+			siteReading(named["[C1]gemini-3.8-flash"], now-50*hour, model.FpQuickReadingFinding, quickcheck.StrengthStrong),
+			siteReading(named["[C2]gemini-3.8-flash"], now-30*hour, model.FpQuickReadingFinding, quickcheck.StrengthStrong),
+			legacy,
+			pending("[T1]gemini-3.8-flash", day+10*60),
+			consistent("[R1]gemini-3.8-flash", now-5*86400), consistent("[R2]gemini-3.8-flash", now-2*86400),
+		}))
+
+		// $3 a day, $0.60 a check: the re-checks take at most half while
+		// other names wait (two of the three pending names), the rotation
+		// stops at 90 % (never checked first): two names, a round of the
+		// four takes two days.
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		assert.Equal(t, [4]int{4, 2, 2, 5}, [4]int{est.PlannedNames, est.RecheckNames, est.CycleDays, est.OverCapNames})
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		assert.Subset(t, []string{"[P1]gemini-3.8-flash", "[P2]gemini-3.8-flash", "[P3]gemini-3.8-flash"}, picked[:2])
+		assert.Equal(t, []string{"[N1]gemini-3.8-flash", "[N2]gemini-3.8-flash"}, slices.Sorted(slices.Values(picked[2:])))
+		for _, item := range est.Items {
+			assert.InDelta(t, 0.6, item.TypicalUSD, 1e-9, item.PublicName)
+		}
+
+		// $6: every owed re-check fits (pending, then the old strong reading,
+		// then the mismatch read 50 hours ago), and the whole rotation; never
+		// the mismatch read 30 hours ago or the finding of today.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "6"})
+		planned, err := planDailyQuickChecks(now)
+		require.NoError(t, err)
+		assert.Equal(t, 9, planned)
+		var rows []model.FpQuickCheck
+		require.NoError(t, model.DB.Where("scheduled_at >= ? AND target_id > ? AND status = ?", day, 0, model.FpQuickCheckStatusPending).Order("id").Find(&rows).Error)
+		byName := map[string]model.FpQuickCheck{}
+		for _, row := range rows {
+			byName[row.PublicName] = row
+		}
+		assert.NotContains(t, byName, "[C2]gemini-3.8-flash")
+		assert.NotContains(t, byName, "[T1]gemini-3.8-flash")
+		for name, finding := range map[string]int64{"[P1]gemini-3.8-flash": day - 2*hour, "[P2]gemini-3.8-flash": day - 3*hour, "[P3]gemini-3.8-flash": day - 4*hour} {
+			row := byName[name]
+			assert.Equal(t, model.FpQuickCheckTriggerConfirm, row.TriggerKind, name)
+			assert.GreaterOrEqual(t, row.ScheduledAt, finding+quickRepeatMinGap, "a re-check comes at least 20 hours after the finding: %s", name)
+			assert.Less(t, row.ScheduledAt, day+secondsPerDay, name)
+		}
+		for _, name := range []string{"[L1]gemini-3.8-flash", "[C1]gemini-3.8-flash"} {
+			row := byName[name]
+			assert.Equal(t, model.FpQuickCheckTriggerConfirm, row.TriggerKind, name)
+			assert.True(t, row.ScheduledAt >= day && row.ScheduledAt < day+quickRecheckWindow, name)
+		}
+		for _, name := range []string{"[N1]gemini-3.8-flash", "[N2]gemini-3.8-flash", "[R1]gemini-3.8-flash", "[R2]gemini-3.8-flash"} {
+			row := byName[name]
+			assert.Equal(t, model.FpQuickCheckTriggerDaily, row.TriggerKind, name)
+			assert.True(t, row.ScheduledAt >= day+quickRotationStart && row.ScheduledAt < day+quickRotationStart+quickRotationWindow, name)
+		}
+		again, err := planDailyQuickChecks(now + 600)
+		require.NoError(t, err)
+		assert.Zero(t, again, "planned once a day")
+	})
+
+	t.Run("the daily plan: a re-check dearer than the re-check share", func(t *testing.T) {
+		_, now := dailyFixture(t, "1")
+		day := BudgetDayStart(now)
+		// A pending review whose newest check cost 0.45 USD (1.2 × = 0.54,
+		// above half the 1 USD cap) and two rotation names at 0.03 USD.
+		pendingName := addTarget(t, "[P]gemini-3.8-flash", true)
+		r1, r2 := addTarget(t, "[R1]gemini-3.8-flash", true), addTarget(t, "[R2]gemini-3.8-flash", true)
+		consistent := func(target *model.FpAuditTarget, at int64) model.FpQuickCheck {
+			row := siteReading(target, at, model.FpQuickReadingConsistent, quickcheck.StrengthWeak)
+			row.Verdict, row.AccuseKey, row.CostUsd = quickcheck.VerdictConsistent, "", 0.03
+			return row
+		}
+		finding := siteReading(pendingName, day-3*3600, model.FpQuickReadingFinding, quickcheck.StrengthWeak)
+		finding.CostUsd = 0.45
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{finding, consistent(r1, now-10*86400), consistent(r2, now-9*86400)}))
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		assert.Equal(t, [2]int{3, 1}, [2]int{est.PlannedNames, est.RecheckNames},
+			"a re-check above the re-check share is still planned when the day's cap holds it")
+		assert.Contains(t, picked, "[P]gemini-3.8-flash")
+	})
+
+	t.Run("the daily plan: names whose worst case is above the cap", func(t *testing.T) {
+		// Names whose worst case (the 8000-token padding allowance before
+		// any padding was observed) is above the daily cap could never be
+		// admitted: they are skipped with a reason instead of taking the
+		// day's plan from the rotation every day.
+		f, now := dailyFixture(t, "1")
+		r1, r2 := addTarget(t, "[R1]gemini-3.8-flash", true), addTarget(t, "[R2]gemini-3.8-flash", true)
+		consistent := func(target *model.FpAuditTarget, at int64) model.FpQuickCheck {
+			row := siteReading(target, at, model.FpQuickReadingConsistent, quickcheck.StrengthWeak)
+			row.Verdict, row.AccuseKey, row.CostUsd = quickcheck.VerdictConsistent, "", 0.03
+			return row
+		}
+		over := map[string]bool{}
+		for i := range 3 {
+			name := fmt.Sprintf("[O%d]gemini-3.8-flash", i)
+			addTarget(t, name, true)
+			over[name] = true
+		}
+		easyDeps(t, func(d *Deps) {
+			d.SitePrice = func(name, _, _ string) (SitePrice, error) {
+				if over[name] {
+					return SitePrice{Basis: SitePriceTokens, InputPerM: 15, OutputPerM: 75}, nil
+				}
+				return f.price, nil
+			}
+		})
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{consistent(r1, now-10*86400), consistent(r2, now-9*86400)}))
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		for _, item := range est.Items {
+			if !over[item.PublicName] {
+				continue
+			}
+			require.Greater(t, item.EstimateUSD, 1.0, item.PublicName)
+			require.Less(t, item.TypicalUSD, 0.3, item.PublicName)
+			assert.Equal(t, QuickSkipOverDailyCap, item.Skip, item.PublicName)
+			q := &model.FpQuickCheck{Id: -1, TargetId: item.TargetId}
+			admitted, err := admitQuickCheck(q, Amount{USD: item.EstimateUSD}, SitePriceTokens, now)
+			require.NoError(t, err)
+			assert.False(t, admitted, "its worst case never fits an empty day")
+		}
+		assert.Equal(t, []string{"[R1]gemini-3.8-flash", "[R2]gemini-3.8-flash"}, slices.Sorted(slices.Values(picked)),
+			"the rotation is planned; the names over the cap are not")
+	})
+
+	t.Run("the daily plan: a decorated name its channels map to another model", func(t *testing.T) {
+		_, now := dailyFixture(t, "100")
+		// Channel 8 alone serves both names: it maps gpt-5.5-vip to gpt-5.5
+		// (another identity: no reading can conclude) and gpt-5.5 to gpt-5.4
+		// (an exact name: a finding still accuses).
+		mapping := `{"gpt-5.5-vip":"gpt-5.5","gpt-5.5":"gpt-5.4"}`
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 8).Update("model_mapping", mapping).Error)
+		easyDeps(t, func(d *Deps) {
+			d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) {
+				return []ChannelCandidate{{ID: 8, Type: 1}}, nil
+			}
+		})
+		addTarget(t, "gpt-5.5-vip", true)
+		addTarget(t, "gpt-5.5", true)
+		qc := quickClaimOf("gpt-5.5-vip", []string{"gpt-5.5"})
+		require.Equal(t, [2]bool{false, true}, [2]bool{qc.accusable, qc.mappingDiffers})
+
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		skips := map[string]string{}
+		for _, item := range est.Items {
+			skips[item.PublicName] = item.Skip
+		}
+		assert.Equal(t, map[string]string{"gpt-5.5-vip": QuickSkipMappingDiffers, "gpt-5.5": ""}, skips)
+		var picked []string
+		for _, c := range est.plan.picked {
+			picked = append(picked, est.Items[c.item].PublicName)
+		}
+		assert.Equal(t, []string{"gpt-5.5"}, picked, "a check that can never change the card is not paid for")
+
+		// Root learns why before any check ran.
+		InvalidateConsoleCaches()
+		overview, err := BuildAdminOverviewAt(context.Background(), now, true)
+		require.NoError(t, err)
+		assert.Contains(t, overview.Warnings, OverviewWarningQuickMappingDiffers)
+	})
+
+	t.Run("a day of re-checks only is planned once, and the first plan notifies root once", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		require.NoError(t, i18n.Init())
+		var mu sync.Mutex
+		var notices []string
+		easyDeps(t, func(d *Deps) {
+			d.NotifyRoot = func(notifyType string, render func(lang string) (string, string)) int {
+				mu.Lock()
+				defer mu.Unlock()
+				subject, content := render(i18n.LangEn)
+				notices = append(notices, notifyType+"|"+subject+"|"+content)
+				return 1
+			}
+		})
+		_ = f
+		owed := addTarget(t, "gpt-5.5", false)
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{siteReading(owed, BudgetDayStart(now)-3600, model.FpQuickReadingFinding, quickcheck.StrengthWeak)}))
+		for range 2 {
+			_, err := planDailyQuickChecks(now)
+			require.NoError(t, err)
+		}
+		var rows []model.FpQuickCheck
+		require.NoError(t, model.DB.Where("scheduled_at >= ? AND trigger_kind <> ?", BudgetDayStart(now), model.FpQuickCheckTriggerManual).Order("id").Find(&rows).Error)
+		require.Len(t, rows, 2, "one re-check and the day's marker")
+		assert.Equal(t, [3]any{owed.Id, model.FpQuickCheckTriggerConfirm, model.FpQuickCheckStatusPending}, [3]any{rows[0].TargetId, rows[0].TriggerKind, rows[0].Status},
+			"a pending review is re-checked even out of the regular checks")
+		assert.Equal(t, [3]any{int64(0), model.FpQuickCheckTriggerDaily, model.FpQuickCheckStatusCancelled}, [3]any{rows[1].TargetId, rows[1].TriggerKind, rows[1].Status})
+		require.Len(t, notices, 1)
+		assert.Equal(t, "fingerprint_"+NoticeQuickDailyStarted+"|Model fingerprint audit: scheduled quick checks started|"+
+			"Scheduled quick checks started today with 1 site names. They spend at most 100 USD a day (setting quick_check_daily_usd_budget); "+
+			`turn off "Schedule daily quick checks automatically" in the model audit console to stop them.`, notices[0])
+		_, err := planDailyQuickChecks(now + secondsPerDay)
+		require.NoError(t, err)
+		assert.Len(t, notices, 1, "only the first plan of an install")
+	})
+
+	t.Run("the daily plan: group capacity, backlog, skips", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		now = BudgetDayStart(now)
+		for i := range 6 {
+			addTarget(t, fmt.Sprintf("[N%d]gemini-3.8-flash", i), true)
+		}
+		// 8460-second checks: 0.4 × 86400 / 8460 = 4 a day, less one left
+		// over from an earlier day.
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{
+			{TargetId: 999, PublicName: "elsewhere", Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusSucceeded,
+				StartedAt: now - 9000, FinishedAt: now - 540, ScheduledAt: now - 9000, CreatedAt: now - 9000},
+			{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup,
+				Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerDaily, ScheduledAt: now - 3600, CreatedAt: now - 3600},
+		}))
+		// Names a scheduled check could not vouch for are skipped before any
+		// spending.
+		addTarget(t, "gpt-4o", true)
+		addTarget(t, "best-coder", true)
+		addTarget(t, "grok-4", true)
+		addTarget(t, "[U]gemini-3.8-flash", true)
+		easyDeps(t, func(d *Deps) {
+			d.SitePrice = func(name, _, _ string) (SitePrice, error) {
+				if name == "[U]gemini-3.8-flash" {
+					return SitePrice{Basis: SitePriceUnknown}, nil
+				}
+				return f.price, nil
+			}
+		})
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		require.NoError(t, err)
+		skips := map[string]string{}
+		for _, item := range est.Items {
+			skips[item.PublicName] = item.Skip
+		}
+		assert.Equal(t, [4]string{QuickSkipNotSupported, QuickSkipAliasName, QuickSkipNotSupported, QuickSkipPriceUnknown},
+			[4]string{skips["gpt-4o"], skips["best-coder"], skips["grok-4"], skips["[U]gemini-3.8-flash"]})
+		assert.Equal(t, 3, est.PlannedNames, "the group's capacity less its backlog")
+		assert.Equal(t, 2, est.CycleDays)
+	})
+
+	t.Run("the overview's coverage: eligible names, the cycle from the budget, unchecked names users do not see", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		var eligible []*model.FpAuditTarget
+		for i := range 6 {
+			eligible = append(eligible, addTarget(t, fmt.Sprintf("[N%d]gemini-3.8-flash", i), true))
+		}
+		alias, unsupported := addTarget(t, "best-coder", true), addTarget(t, "gpt-4o", true)
+		// A confirmed quick mismatch with every check off stays on the user
+		// page (paused); a name with no check and no reading does not.
+		accused := addTarget(t, "gpt-5.5", false)
+		addTarget(t, "glm-5", false)
+		recent := now - 5*3600
+		var rows []model.FpQuickCheck
+		for _, target := range []*model.FpAuditTarget{eligible[0], eligible[1], alias, unsupported, f.target} {
+			rows = append(rows, siteReading(target, recent, model.FpQuickReadingConsistent, quickcheck.StrengthWeak))
+		}
+		rows = append(rows, siteReading(accused, recent, model.FpQuickReadingFinding, quickcheck.StrengthStrong))
+		require.NoError(t, model.CreateFpQuickChecks(rows))
+		coverage := func() (OverviewQuickCoverage, int) {
+			t.Helper()
+			InvalidateConsoleCaches()
+			InvalidatePublicModelSummaries()
+			o, err := BuildAdminOverview(ctx, now)
+			require.NoError(t, err)
+			return o.QuickCoverage, o.Targets.Unaudited
+		}
+		got, unaudited := coverage()
+		assert.Equal(t, [3]int{6, 2, 2}, [3]int{got.Eligible, got.Checked7d, got.Checks7d},
+			"only the eligible names count as checked: not the alias, the unsupported or the quick-off name")
+		assert.Equal(t, 1, got.CycleDays, "a budget of 100 USD plans every name today")
+		assert.Equal(t, 2, unaudited, "the paused accused name is on the user page; the target and glm-5 are not")
+		// The user page's list may be up to two minutes old on another node:
+		// a name it still shows paused but that has a check on again now is
+		// not taken off twice.
+		require.NoError(t, model.UpdateFpAuditTarget(accused.Id, map[string]any{"quick_check": true}))
+		InvalidateConsoleCaches()
+		stale, err := BuildAdminOverview(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, 2, stale.Targets.Unaudited)
+		require.NoError(t, model.UpdateFpAuditTarget(accused.Id, map[string]any{"quick_check": false}))
+
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1"})
+		got, _ = coverage()
+		assert.Equal(t, 6, got.CycleDays, "one 0.6 USD check fits 90 % of 1 USD a day")
+		// Nothing runs without the audit account or with scheduled checks off:
+		// no cycle is promised.
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "false"})
+		got, _ = coverage()
+		assert.Zero(t, got.CycleDays)
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "true"})
+		require.NoError(t, model.DB.Where("1 = 1").Delete(&model.FpAuditAccount{}).Error)
+		got, _ = coverage()
+		assert.Zero(t, got.CycleDays)
+	})
+
+	t.Run("the overview's cycle is a full day's plan and blames the budget only when the budget is the limit", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		day := BudgetDayStart(now)
+		var names []*model.FpAuditTarget
+		for i := range 6 {
+			names = append(names, addTarget(t, fmt.Sprintf("[N%d]gemini-3.8-flash", i), true))
+		}
+		overview := func(at int64) AdminOverview {
+			t.Helper()
+			InvalidateConsoleCaches()
+			InvalidatePublicModelSummaries()
+			o, err := BuildAdminOverview(ctx, at)
+			require.NoError(t, err)
+			return o
+		}
+		clock := func(at int64) string { return time.Unix(at, 0).UTC().Format("15:04") }
+		// 100 USD plans every name in a day, whenever the overview is read:
+		// late in the UTC day the rest of the day fits few checks, but a
+		// round is planned a full day at a time.
+		for _, at := range []int64{day + 1800, day + 20*3600, day + 23*3600 + 50*60, day + 23*3600 + 59*60} {
+			o := overview(at)
+			assert.Equal(t, 1, o.QuickCoverage.CycleDays, "at %s", clock(at))
+			assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleTooLong, "at %s", clock(at))
+			assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleCapacity, "at %s", clock(at))
+		}
+
+		// 1 USD a day fits one 0.6 USD check: a round of the six takes six
+		// days, longer than results stay valid (3 days), and the budget is
+		// what limits it. The names today's plan already queued still belong
+		// to the round.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1", "quick_check_fresh_days": "3"})
+		var queued []model.FpQuickCheck
+		for _, target := range names[:3] {
+			queued = append(queued, model.FpQuickCheck{TargetId: target.Id, PublicName: target.PublicName, Path: model.FpQuickCheckPathSite,
+				AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerDaily,
+				ScheduledAt: day + 23*3600, CreatedAt: day + 60})
+		}
+		require.NoError(t, model.CreateFpQuickChecks(queued))
+		for _, at := range []int64{day + 1800, day + 23*3600 + 59*60} {
+			o := overview(at)
+			assert.Equal(t, 6, o.QuickCoverage.CycleDays, "at %s", clock(at))
+			assert.Contains(t, o.Warnings, OverviewWarningQuickCycleTooLong, "at %s", clock(at))
+			assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleCapacity, "at %s", clock(at))
+		}
+		require.NoError(t, model.DB.Where("id IN ?", []int64{queued[0].Id, queued[1].Id, queued[2].Id}).Delete(&model.FpQuickCheck{}).Error)
+
+		// Checks of 30000 seconds: the audit group runs one a day
+		// (0.4 × 86400 / 30000), so a round takes six days with 100 USD:
+		// the group's capacity is the limit, and raising the budget would
+		// not help.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{{TargetId: f.target.Id, PublicName: f.target.PublicName,
+			Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusSucceeded,
+			TriggerKind: model.FpQuickCheckTriggerManual, StartedAt: day - 40000, FinishedAt: day - 10000, ScheduledAt: day - 40000, CreatedAt: day - 40000}}))
+		o := overview(day + 1800)
+		assert.Equal(t, 6, o.QuickCoverage.CycleDays)
+		assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleTooLong, "the budget is not what limits the round")
+		assert.Contains(t, o.Warnings, OverviewWarningQuickCycleCapacity)
+	})
+
+	t.Run("claims skip a busy group; scheduled rows need both switches", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		owed := addTarget(t, "gpt-5.5", false)
+		due := now - 60
+		rows := []model.FpQuickCheck{
+			{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup,
+				Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerDaily, ScheduledAt: due, CreatedAt: now},
+			{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite, AuditGroup: "vip",
+				Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerManual, ScheduledAt: due + 1, CreatedAt: now},
+		}
+		require.NoError(t, model.CreateFpQuickChecks(rows))
+		claimed, err := model.ClaimDueFpQuickCheck(now, []string{auditDefaultGroup})
+		require.NoError(t, err)
+		require.NotNil(t, claimed)
+		assert.Equal(t, rows[1].Id, claimed.Id, "the site-path check of a busy group waits")
+		require.NoError(t, model.UpdateFpQuickCheck(rows[1].Id, map[string]any{"status": model.FpQuickCheckStatusCancelled}))
+
+		// Root turns the master switch off: the scheduled rows are cancelled
+		// when due; a re-check owed by an accused name out of the regular
+		// checks is not cancelled for that while both switches are on.
+		confirm := []model.FpQuickCheck{{TargetId: owed.Id, PublicName: owed.PublicName, Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup,
+			Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerConfirm, ScheduledAt: due, CreatedAt: now}}
+		require.NoError(t, model.CreateFpQuickChecks(confirm))
+		setFingerprintOptions(t, map[string]string{"enabled": "false"})
+		_, err = RunQuickCheckTask(ctx, now)
+		require.NoError(t, err)
+		for _, id := range []int64{rows[0].Id, confirm[0].Id} {
+			assert.Equal(t, model.FpQuickCheckStatusCancelled, quickRow(t, id).Status)
+		}
+		var planned int64
+		require.NoError(t, model.DB.Model(&model.FpQuickCheck{}).Where("scheduled_at >= ?", BudgetDayStart(now)).Count(&planned).Error)
+		assert.Equal(t, int64(3), planned, "nothing is planned with the master switch off")
+		setFingerprintOptions(t, map[string]string{"enabled": "true"})
+		owedAgain := []model.FpQuickCheck{{TargetId: owed.Id, PublicName: owed.PublicName, Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup,
+			Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerConfirm, ScheduledAt: due, CreatedAt: now}}
+		require.NoError(t, model.CreateFpQuickChecks(owedAgain))
+		_, err = RunQuickCheckTask(ctx, now)
+		require.NoError(t, err)
+		assert.NotEqual(t, model.FpQuickCheckStatusCancelled, quickRow(t, owedAgain[0].Id).Status, "it runs (here it fails: no audit key)")
+	})
+
+	t.Run("the claim rule, the repeat rule and the padding allowance", func(t *testing.T) {
+		useTestDatabase(t)
+		named := func(name, upstream string) quickcheck.Result {
+			qc := quickClaimOf(name, nil)
+			active := quickcheck.Active{OpenAI: &quickcheck.OpenAIIdentity{Status: "ok", Outcome: quickcheck.VerdictNamedOther, NamedModel: upstream, NamedOther: true}}
+			return quickcheck.Read(qc.claim, quickcheck.SetLite, quickcheck.PathSite, name, nil, active, quickcheck.RequestCounts{})
+		}
+		consistent := quickcheck.Result{Verdict: quickcheck.VerdictConsistent}
+		for _, c := range []struct {
+			name      string
+			upstreams []string
+			result    quickcheck.Result
+			claimed   string
+			reading   string
+		}{
+			{"gpt-5.5-vip", []string{"gpt-5.5"}, named("gpt-5.5-vip", "openai/gpt-5.5"), "gpt-5.5-vip", model.FpQuickReadingInconclusive},
+			{"gpt-5.5-vip", []string{"gpt-5.5"}, named("gpt-5.5-vip", "openai/gpt-5.4"), "gpt-5.5-vip", model.FpQuickReadingInconclusive},
+			{"gpt-5.5-vip", []string{"gpt-5.5"}, consistent, "gpt-5.5-vip", model.FpQuickReadingMappingDiffers},
+			{"gpt-5.5-pro", []string{"gpt-5.5"}, consistent, "gpt-5.5-pro", model.FpQuickReadingMappingDiffers},
+			{"gpt-5.5-vip", nil, named("gpt-5.5-vip", "openai/gpt-5.5"), "gpt-5.5-vip", model.FpQuickReadingInconclusive},
+			{"gpt-5.5", []string{"gpt-5.4"}, named("gpt-5.5", "openai/gpt-5.4"), "gpt-5.5", model.FpQuickReadingFinding},
+			{"gpt-5.5", []string{"my-azure-deployment-01"}, named("gpt-5.5", "openai/gpt-5.4"), "gpt-5.5", model.FpQuickReadingFinding},
+			{"claude-opus-4-7", []string{"claude-haiku-4-5"}, consistent, "claude-opus-4.7", model.FpQuickReadingMappingDiffers},
+			{"claude-opus-4-7-vip", []string{"claude-opus-4-7"}, consistent, "claude-opus-4.7", model.FpQuickReadingConsistent},
+			{"best-coder", []string{"gpt-5.5"}, named("gpt-5.5", "openai/gpt-5.4"), "gpt-5.5", model.FpQuickReadingInconclusive},
+		} {
+			qc := quickClaimOf(c.name, c.upstreams)
+			reading, key := quickReadingFor(c.result, quickcheck.PathSite, qc)
+			assert.Equal(t, [2]string{c.claimed, c.reading}, [2]string{qc.claim.Model, reading}, "%s %v", c.name, c.upstreams)
+			if reading == model.FpQuickReadingFinding {
+				assert.Equal(t, "openai/gpt-5.4", key)
+			}
+		}
+		assert.False(t, quickClaimOf("gpt-4o", []string{"gpt-5.5"}).claim.Supported(), "gpt-4o is judged by its own claim: not supported")
+
+		// The repeat rule: an earlier site-path finding with the same key at
+		// least 20 hours before, on an earlier UTC day within 7 days.
+		target := &model.FpAuditTarget{ModelKey: "gpt-5.5", PublicName: "gpt-5.5", QuickCheck: true}
+		require.NoError(t, model.CreateFpAuditTarget(target))
+		at := func(day, hour, minute int) int64 { return time.Date(2030, 6, day, hour, minute, 0, 0, time.UTC).Unix() }
+		repeated := func(earlier model.FpQuickCheck, now int64) bool {
+			t.Helper()
+			require.NoError(t, model.DB.Where("1 = 1").Delete(&model.FpQuickCheck{}).Error)
+			require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{earlier}))
+			ok, err := quickCheckRepeated(&model.FpQuickCheck{TargetId: target.Id, Path: model.FpQuickCheckPathSite}, quickcheck.VerdictNamedOther, "openai/gpt-5.4", now)
+			require.NoError(t, err)
+			return ok
+		}
+		finding := func(at int64) model.FpQuickCheck {
+			return siteReading(target, at, model.FpQuickReadingFinding, quickcheck.StrengthWeak)
+		}
+		assert.False(t, repeated(finding(at(10, 23, 50)), at(11, 0, 10)), "20 minutes apart across midnight")
+		assert.False(t, repeated(finding(at(10, 20, 0)), at(11, 9, 0)), "13 hours apart on two days")
+		assert.True(t, repeated(finding(at(10, 3, 0)), at(11, 0, 0)), "21 hours apart on two days")
+		assert.False(t, repeated(finding(at(11, 0, 0)), at(11, 23, 0)), "the same day")
+		other := finding(at(10, 3, 0))
+		other.AccuseKey = "openai/gpt-5.2"
+		assert.False(t, repeated(other, at(11, 3, 0)), "another named model")
+		channel := finding(at(10, 3, 0))
+		channel.Path, channel.ChannelId = model.FpQuickCheckPathChannel, 7
+		assert.False(t, repeated(channel, at(11, 3, 0)), "a channel-path finding never confirms a site-path one")
+		legacy := finding(at(10, 3, 0))
+		legacy.Reading = ""
+		assert.False(t, repeated(legacy, at(11, 3, 0)), "rows written before the reading column never confirm")
+		assert.False(t, repeated(finding(at(1, 3, 0)), at(11, 3, 0)), "older than 7 days")
+
+		// The padding allowance: a scheduled check reserves for what it last
+		// observed.
+		for _, c := range []struct {
+			last      int
+			scheduled bool
+			want      int
+		}{{0, true, 8000}, {2000, true, 3000}, {300, true, 1000}, {0, false, 8000}, {2000, false, 8000}, {10000, false, 12000}} {
+			assert.Equal(t, c.want, quickPaddingAllowance(c.last, c.scheduled), "%+v", c)
+		}
 	})
 }
 
@@ -25485,34 +26543,23 @@ func TestListLatestQuickCheckIDs(t *testing.T) {
 	ids, err := model.ListLatestFpQuickCheckIDs(0)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{rows[0].Id, rows[298].Id, rows[299].Id, rows[300].Id}, ids)
-}
 
-// TestPublicQuickCheckLine checks the user page line: only with
-// quick_check_public, only for a strong finding of the last 7 days, and
-// withdrawn by a later different reading of the same channel.
-func TestPublicQuickCheckLine(t *testing.T) {
-	useTestDatabase(t)
-	target := &model.FpAuditTarget{ModelKey: "[按次]gemini-3.8-flash", Enabled: true}
-	require.NoError(t, model.CreateFpAuditTarget(target))
-	now := time.Now().Unix()
-	strong := model.FpQuickCheck{TargetId: target.Id, Path: "channel", ChannelId: 7, Status: model.FpQuickCheckStatusSucceeded, Verdict: quickcheck.VerdictOtherFamily,
-		DetectedFamily: "anthropic", Strength: quickcheck.StrengthStrong, CreatedAt: now - 60, FinishedAt: now - 30}
-	require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{strong}))
-	line := func() *PublicQuickCheck {
-		InvalidatePublicModelSummaries()
-		items, _, err := PublicModelSummaries(now)
-		require.NoError(t, err)
-		require.Len(t, items, 1)
-		return items[0].QuickCheck
+	// The console list: targets in id order, each with its newest site
+	// reading and its active checks with their trigger and time.
+	for _, key := range []string{"m-1", "m-2"} {
+		require.NoError(t, model.CreateFpAuditTarget(&model.FpAuditTarget{ModelKey: key}))
 	}
-	assert.Nil(t, line(), "off by default")
-	setFingerprintOptions(t, map[string]string{"quick_check_public": "true"})
-	got := line()
-	require.NotNil(t, got)
-	assert.Equal(t, [3]string{quickcheck.VerdictOtherFamily, "anthropic", ""}, [3]string{got.Kind, got.Family, got.Model})
-	require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{{TargetId: target.Id, Path: "channel", ChannelId: 7,
-		Status: model.FpQuickCheckStatusSucceeded, Verdict: quickcheck.VerdictConsistent, Strength: quickcheck.StrengthWeak, CreatedAt: now - 10, FinishedAt: now - 5}}))
-	assert.Nil(t, line(), "a later consistent reading withdraws the line")
+	require.NoError(t, model.DB.Model(&model.FpQuickCheck{}).Where("id = ?", rows[301].Id).
+		Updates(map[string]any{"trigger_kind": model.FpQuickCheckTriggerConfirm, "scheduled_at": 950}).Error)
+	latest, err := LatestQuickChecks(1000, true)
+	require.NoError(t, err)
+	require.Len(t, latest, 2)
+	assert.Equal(t, [2]int64{1, 2}, [2]int64{latest[0].TargetId, latest[1].TargetId})
+	require.NotNil(t, latest[0].Site)
+	assert.Equal(t, rows[0].Id, latest[0].Site.Id)
+	assert.Equal(t, []QuickCheckActive{{Id: rows[301].Id, Path: "site", Status: model.FpQuickCheckStatusPending,
+		TriggerKind: model.FpQuickCheckTriggerConfirm, ScheduledAt: 950}}, latest[0].Active)
+	assert.Len(t, latest[1].Channels, 3)
 }
 
 // TestTargetReadiness checks the readiness rules the bulk add, enable-ready
@@ -25543,4 +26590,208 @@ func TestTargetReadiness(t *testing.T) {
 	}
 	assert.Equal(t, []string{"Model {{model}} has no baseline that can be audited", "Model name {{model}} cannot be audited on the Gemini protocol",
 		"Group {{group}} does not exist", ""}, keys)
+}
+
+// TestPublicStateOf checks the public state of a site name: the quick basis
+// derived from its site-path readings (a first finding is only pending
+// review, a repeated one on another day at least 20 hours later is a
+// mismatch that clears only after two passing readings on two days at
+// least 20 hours apart), the deep basis, how the two combine ("worst
+// decided wins, tie goes to deep"), the listing rule and the problem-first
+// rank.
+func TestPublicStateOf(t *testing.T) {
+	at := func(day, hour int) int64 { return time.Date(2026, 12, day, hour, 0, 0, 0, time.UTC).Unix() }
+	now := at(13, 12)
+	const fresh = 14
+	r := func(ts int64, reading string) quickReading { return quickReading{at: ts, reading: reading} }
+	strong := func(ts int64) quickReading {
+		return quickReading{at: ts, reading: model.FpQuickReadingFinding, strong: true, key: "openai/gpt-5.4"}
+	}
+	finding := func(ts int64) quickReading {
+		return quickReading{at: ts, reading: model.FpQuickReadingFinding, key: "openai/gpt-5.4"}
+	}
+	const (
+		ok    = model.FpQuickReadingConsistent
+		inc   = model.FpQuickReadingInconclusive
+		mapd  = model.FpQuickReadingMappingDiffers
+		none  = model.FpQuickReadingNoReading
+		unsup = model.FpQuickReadingUnsupported
+	)
+
+	for _, c := range []struct {
+		name          string
+		rows          []quickReading
+		lastSuccess   int64
+		kind          string
+		state, reason string
+		eventDay      string
+		clearPasses   int
+		lastDay       string
+	}{
+		{"first finding", []quickReading{finding(at(12, 3))}, at(12, 3), quickNameSupported,
+			judge.StatePendingReview, QuickReasonUnconfirmed, "2026-12-12", 0, "2026-12-12"},
+		{"finding then a pass", []quickReading{finding(at(11, 3)), r(at(12, 3), ok)}, at(12, 3), quickNameSupported,
+			judge.StateConsistent, QuickReasonConsistent, "", 0, "2026-12-12"},
+		{"repeated finding", []quickReading{finding(at(10, 3)), strong(at(11, 3))}, at(11, 3), quickNameSupported,
+			judge.StateInconsistent, QuickReasonConfirmed, "2026-12-11", 2, "2026-12-11"},
+		{"mismatch and one pass", []quickReading{strong(at(10, 3)), r(at(11, 3), ok)}, at(11, 3), quickNameSupported,
+			judge.StateInconsistent, QuickReasonConfirmed, "2026-12-10", 2, "2026-12-11"},
+		{"mismatch and two passes on one day", []quickReading{strong(at(10, 3)), r(at(11, 1), ok), r(at(11, 23), ok)}, at(11, 23), quickNameSupported,
+			judge.StateInconsistent, QuickReasonConfirmed, "2026-12-10", 2, "2026-12-11"},
+		{"mismatch and two passes 10 hours apart on two days", []quickReading{strong(at(10, 3)), r(at(11, 23), ok), r(at(12, 9), ok)}, at(12, 9),
+			quickNameSupported, judge.StateInconsistent, QuickReasonConfirmed, "2026-12-10", 2, "2026-12-12"},
+		{"mismatch cleared by two passes 21 hours apart", []quickReading{strong(at(10, 3)), r(at(10, 20), ok), r(at(11, 17), ok)}, at(11, 17),
+			quickNameSupported, judge.StateConsistent, QuickReasonConsistent, "", 0, "2026-12-11"},
+		{"a finding after one clearing pass restarts the clearing", []quickReading{strong(at(8, 3)), r(at(9, 1), ok), finding(at(10, 0)), r(at(11, 2), ok)},
+			at(11, 2), quickNameSupported, judge.StateInconsistent, QuickReasonConfirmed, "2026-12-08", 2, "2026-12-11"},
+		{"no reading after a finding keeps it pending", []quickReading{finding(at(11, 3)), r(at(12, 3), none)}, at(12, 3), quickNameSupported,
+			judge.StatePendingReview, QuickReasonUnconfirmed, "2026-12-11", 0, "2026-12-12"},
+		{"inconclusive", []quickReading{r(at(10, 3), ok), r(at(12, 3), inc)}, at(12, 3), quickNameSupported,
+			judge.StateInsufficient, QuickReasonInconclusive, "", 0, "2026-12-12"},
+		{"mapped to another model", []quickReading{r(at(12, 3), mapd)}, at(12, 3), quickNameSupported,
+			judge.StateInsufficient, QuickReasonInconclusive, "", 0, "2026-12-12"},
+		{"no reading", []quickReading{r(at(12, 3), none)}, at(12, 3), quickNameSupported,
+			judge.StateInsufficient, QuickReasonNoReading, "", 0, "2026-12-12"},
+		{"claim not covered", []quickReading{r(at(12, 3), unsup)}, at(12, 3), quickNameSupported,
+			judge.StateInsufficient, QuickReasonUnsupported, "", 0, "2026-12-12"},
+		{"out of date", nil, at(13, 12) - 20*secondsPerDay, quickNameSupported,
+			judge.StateInsufficient, QuickReasonStale, "", 0, "2026-11-23"},
+		{"a confirmed mismatch older than the window stays", []quickReading{strong(at(13, 12) - 20*secondsPerDay)}, at(13, 12) - 20*secondsPerDay,
+			quickNameSupported, judge.StateInconsistent, QuickReasonConfirmed, "2026-11-23", 2, "2026-11-23"},
+		{"never checked", nil, 0, quickNameSupported, "", "", "", 0, ""},
+		{"unsupported, never checked", nil, 0, quickNameUnsupported, judge.StateInsufficient, QuickReasonUnsupported, "", 0, ""},
+		{"alias with passing readings", []quickReading{r(at(12, 3), ok)}, at(12, 3), quickNameAlias,
+			judge.StateInsufficient, QuickReasonAlias, "", 0, "2026-12-12"},
+		{"alias, never checked", nil, 0, quickNameAlias, judge.StateInsufficient, QuickReasonAlias, "", 0, ""},
+	} {
+		got := quickStateOf(c.rows, c.lastSuccess, now, fresh, c.kind)
+		assert.Equal(t, [5]any{c.state, c.reason, c.eventDay, c.clearPasses, c.lastDay},
+			[5]any{got.State, got.Reason, got.EventDay, got.ClearPasses, got.LastCheckedDay}, c.name)
+	}
+	window := quickStateOf([]quickReading{r(at(-5, 3), ok), r(at(10, 3), ok), r(at(11, 3), inc), r(at(12, 3), ok)}, at(12, 3), now, fresh, quickNameSupported)
+	assert.Equal(t, [3]int{3, 2, fresh}, [3]int{window.Audits, window.Passes, window.WindowDays}, "only the readings of the window count")
+
+	// Rows written before the reading column never accuse: a strong named_other
+	// is inconclusive, a consistent one only when it judged the name itself.
+	legacy := []struct {
+		row  model.FpQuickCheck
+		kind string
+		want string
+	}{
+		{model.FpQuickCheck{Verdict: quickcheck.VerdictNamedOther, Strength: quickcheck.StrengthStrong, DetectedModel: "openai/gpt-5.4"}, quickNameSupported, inc},
+		{model.FpQuickCheck{Verdict: quickcheck.VerdictConsistent, ClaimedModel: "gpt-5.5"}, quickNameSupported, ok},
+		{model.FpQuickCheck{Verdict: quickcheck.VerdictConsistent, ClaimedModel: "gpt-5.4"}, quickNameSupported, inc},
+		{model.FpQuickCheck{Verdict: quickcheck.VerdictNoReading}, quickNameSupported, none},
+		{model.FpQuickCheck{Verdict: quickcheck.VerdictNoReading}, quickNameUnsupported, unsup},
+		{model.FpQuickCheck{Verdict: quickcheck.VerdictConsistent, ClaimedModel: "gpt-5.5", Reading: mapd}, quickNameSupported, mapd},
+	}
+	for _, c := range legacy {
+		assert.Equal(t, c.want, effectiveQuickReading(&c.row, "gpt-5.5", c.kind), "%+v", c.row)
+	}
+	legacyStrong := quickReadingOf(&legacy[0].row, "gpt-5.5", quickNameSupported)
+	assert.Equal(t, [2]any{false, true}, [2]any{legacyStrong.strong, legacyStrong.legacyStrong})
+
+	// The combination.
+	deep := func(state, reason string) *model.FpModelStatus {
+		return &model.FpModelStatus{ModelKey: "m", Path: model.FpPathE2E, State: state, Reason: reason, Since: at(9, 5), ReviewSince: at(12, 4),
+			LastRunAt: at(12, 6), Runs7d: 6, Pass7d: 5, BaselineSource: SourceTypeOfficial, StateLogIndex: 41,
+			Notes: `{"indistinguishable_from":["m-lite"]}`}
+	}
+	quick := func(state, reason string) quickState {
+		return quickState{State: state, Reason: reason, LastCheckedDay: "2026-12-12", Audits: 3, Passes: 3, WindowDays: fresh}
+	}
+	target := func(quickOn, deepOn, relay bool) *model.FpAuditTarget {
+		return &model.FpAuditTarget{Id: 7, ModelKey: "m", PublicName: "claude-opus-4-7", QuickCheck: quickOn, Enabled: deepOn, Relay: relay}
+	}
+	never := quickState{}
+	for _, c := range []struct {
+		name                 string
+		target               *model.FpAuditTarget
+		deep                 *model.FpModelStatus
+		quick                quickState
+		publicLog            bool
+		listed, paused       bool
+		state, reason, basis string
+		recordIndex          int64
+	}{
+		{"deep and quick agree", target(true, true, false), deep(judge.StateConsistent, "passes_in_window"), quick(judge.StateConsistent, QuickReasonConsistent),
+			true, true, false, judge.StateConsistent, "passes_in_window", PublicBasisDeep, 41},
+		{"quick decides when deep has too few passes", target(true, true, false), deep(judge.StateInsufficient, "too_few_passes"),
+			quick(judge.StateConsistent, QuickReasonConsistent), true, true, false, judge.StateConsistent, QuickReasonConsistent, PublicBasisQuick, -1},
+		{"an unconfirmed deep anomaly beats a quick pass", target(true, true, false), deep(judge.StateInsufficient, "review_unconfirmed"),
+			quick(judge.StateConsistent, QuickReasonConsistent), true, true, false, judge.StateInsufficient, "review_unconfirmed", PublicBasisDeep, 41},
+		{"a quick finding beats a deep pass", target(true, true, false), deep(judge.StateConsistent, "passes_in_window"),
+			quick(judge.StatePendingReview, QuickReasonUnconfirmed), true, true, false, judge.StatePendingReview, QuickReasonUnconfirmed, PublicBasisQuick, -1},
+		{"a deep mismatch stays after both checks are off", target(false, false, false), deep(judge.StateInconsistent, "confirmed_reject"), never,
+			false, true, true, judge.StateInconsistent, "confirmed_reject", PublicBasisDeep, -1},
+		{"a quick mismatch stays after both checks are off", target(false, false, false), nil, quick(judge.StateInconsistent, QuickReasonConfirmed),
+			true, true, true, judge.StateInconsistent, QuickReasonConfirmed, PublicBasisQuick, -1},
+		{"a deep review of a name whose deep comparison is off is not shown", target(true, false, false), deep(judge.StatePendingReview, "review_pending"),
+			quick(judge.StateConsistent, QuickReasonConsistent), true, true, false, judge.StateConsistent, QuickReasonConsistent, PublicBasisQuick, -1},
+		{"a relay name shows its quick result", target(true, true, true), deep(judge.StateInconsistent, "confirmed_reject"),
+			quick(judge.StateConsistent, QuickReasonConsistent), true, true, false, judge.StateConsistent, QuickReasonConsistent, PublicBasisQuick, -1},
+		{"a relay name without quick checks", target(false, true, true), deep(judge.StateConsistent, "passes_in_window"), never,
+			true, true, false, PublicStateRelay, "", "", -1},
+		{"quick on, never checked", target(true, false, false), nil, never, true, true, false, PublicStateNotAudited, "", "", -1},
+		{"no check on and nothing to show", target(false, false, false), nil, quick(judge.StateConsistent, QuickReasonConsistent),
+			true, false, false, judge.StateConsistent, QuickReasonConsistent, PublicBasisQuick, -1},
+		{"deep only, insufficient", target(false, true, false), deep(judge.StateInsufficient, "baseline_stale"), never,
+			true, true, false, judge.StateInsufficient, "baseline_stale", PublicBasisDeep, 41},
+	} {
+		item, listed := publicStateOf(c.target, c.deep, c.quick, 3, c.publicLog)
+		assert.Equal(t, [7]any{c.listed, c.paused, c.state, c.reason, c.basis, c.recordIndex, c.target.Enabled},
+			[7]any{listed, item.Paused, item.State, item.Reason, item.Basis, item.RecordIndex, item.Deep}, c.name)
+		if item.Basis == PublicBasisDeep {
+			assert.Equal(t, [3]any{SourceTypeOfficial, []string{"m-lite"}, 7}, [3]any{item.ReferenceSource, item.IndistinguishableFrom, item.WindowDays}, c.name)
+		} else {
+			assert.Equal(t, [2]any{"", []string{}}, [2]any{item.ReferenceSource, item.IndistinguishableFrom}, c.name)
+		}
+	}
+	deepPending, _ := publicStateOf(target(false, true, false), deep(judge.StatePendingReview, "review_pending"), never, 3, false)
+	assert.Equal(t, [4]any{"2026-12-12", 0, "2026-12-12", 6}, [4]any{deepPending.EventDay, deepPending.ClearPasses, deepPending.LastCheckedDay, deepPending.AuditsInWindow})
+	deepBad, _ := publicStateOf(target(false, true, false), deep(judge.StateInconsistent, "awaiting_clear_passes"), never, 4, false)
+	assert.Equal(t, [2]any{"2026-12-09", 4}, [2]any{deepBad.EventDay, deepBad.ClearPasses})
+	quickBad, _ := publicStateOf(target(true, false, false), nil,
+		quickState{State: judge.StateInconsistent, Reason: QuickReasonConfirmed, EventDay: "2026-12-10", ClearPasses: 2, WindowDays: fresh}, 3, false)
+	assert.Equal(t, [3]any{"2026-12-10", 2, fresh}, [3]any{quickBad.EventDay, quickBad.ClearPasses, quickBad.WindowDays})
+	unsupported, _ := publicStateOf(&model.FpAuditTarget{PublicName: "gpt-4o", QuickCheck: true}, nil,
+		quickStateOf(nil, 0, now, fresh, quickNameKindOf("gpt-4o")), 3, false)
+	assert.Equal(t, [2]string{judge.StateInsufficient, QuickReasonUnsupported}, [2]string{unsupported.State, unsupported.Reason})
+	alias, _ := publicStateOf(&model.FpAuditTarget{PublicName: "best-coder", QuickCheck: true}, nil,
+		quickStateOf([]quickReading{r(at(12, 3), ok)}, at(12, 3), now, fresh, quickNameKindOf("best-coder")), 3, false)
+	assert.Equal(t, [2]string{judge.StateInsufficient, QuickReasonAlias}, [2]string{alias.State, alias.Reason})
+	// A model id of a vendor the engine has no tables for names a model: it
+	// is not an alias, and a reading judged against its channel mapping
+	// never shows it as consistent.
+	for _, name := range []string{"grok-4", "llama-4-maverick", "kimi-k2", "mistral-large", "[Pro]grok-4"} {
+		for _, rows := range [][]quickReading{nil, {r(at(12, 3), ok)}} {
+			other, _ := publicStateOf(&model.FpAuditTarget{PublicName: name, QuickCheck: true}, nil,
+				quickStateOf(rows, 0, now, fresh, quickNameKindOf(name)), 3, false)
+			assert.Equal(t, [3]string{judge.StateInsufficient, QuickReasonUnsupported, PublicBasisQuick},
+				[3]string{other.State, other.Reason, other.Basis}, "%s with %d readings", name, len(rows))
+		}
+	}
+
+	// Problem first: mismatches, reviews, insufficient with evidence, passes,
+	// out of date, not tested, unverifiable, relay lines, unknown codes.
+	ranked := []PublicModelSummary{
+		{Name: "z-relay", State: PublicStateRelay},
+		{Name: "unknown", State: "future_state"},
+		{Name: "alias", State: judge.StateInsufficient, Reason: QuickReasonAlias},
+		{Name: "B-ok", State: judge.StateConsistent, Reason: QuickReasonConsistent},
+		{Name: "a-ok", State: judge.StateConsistent, Reason: "passes_in_window"},
+		{Name: "stale", State: judge.StateInsufficient, Reason: QuickReasonStale},
+		{Name: "untested", State: PublicStateNotAudited},
+		{Name: "unsupported", State: judge.StateInsufficient, Reason: QuickReasonUnsupported},
+		{Name: "evidence", State: judge.StateInsufficient, Reason: QuickReasonInconclusive},
+		{Name: "deep-evidence", State: judge.StateInsufficient, Reason: "baseline_stale"},
+		{Name: "pending", State: judge.StatePendingReview, Reason: QuickReasonUnconfirmed},
+		{Name: "bad", State: judge.StateInconsistent, Reason: QuickReasonConfirmed},
+	}
+	sortPublicItems(ranked)
+	var order []string
+	for _, item := range ranked {
+		order = append(order, item.Name)
+	}
+	assert.Equal(t, []string{"bad", "pending", "deep-evidence", "evidence", "a-ok", "B-ok", "stale", "untested", "alias", "unsupported", "z-relay", "unknown"}, order)
 }

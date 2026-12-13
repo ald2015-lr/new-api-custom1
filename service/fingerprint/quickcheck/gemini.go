@@ -43,6 +43,10 @@ type GeminiClaim struct {
 var (
 	geminiG4Claim = regexp.MustCompile(`gemini[-_ ]?4[-_ ]?(argon|carbon|neon|hydrogen)`)
 	geminiG3Claim = regexp.MustCompile(`gemini[-_ ]?3(?:\.\d+)?[-_ ]?(?:flash|pro)`)
+	// geminiExactClaim is a whole Gemini id the engine measured (written as
+	// RealModelOf normalizes it): a 3.x Flash or Pro, optionally -preview, or
+	// a Gemini 4 sub-model; a decorated id ("-vip") is not exact.
+	geminiExactClaim = regexp.MustCompile(`^gemini-3(?:\.\d+)?-(?:flash|pro)(?:-preview)?$|^gemini-4-(?:argon|carbon|neon|hydrogen)$`)
 )
 
 // geminiClaimOf parses a claim; decorations such as "[tag]" or "-suffix"

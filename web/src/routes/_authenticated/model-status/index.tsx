@@ -20,9 +20,14 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { ModelStatus } from '@/features/model-status'
 import { resolveModelStatusAccess } from '@/features/model-status/lib/access'
+import { modelStatusSearchSchema } from '@/features/model-status/lib/search'
 
 export const Route = createFileRoute('/_authenticated/model-status/')({
-  beforeLoad: async ({ context }) => {
+  validateSearch: modelStatusSearchSchema,
+  beforeLoad: async ({ context, cause }) => {
+    // A filter change re-runs the guard with cause 'stay': access was
+    // already decided for this page.
+    if (cause === 'stay') return
     if (!(await resolveModelStatusAccess(context.queryClient))) {
       throw redirect({ to: '/403' })
     }

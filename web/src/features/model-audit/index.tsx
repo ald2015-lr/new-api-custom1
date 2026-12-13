@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { getRouteApi, useNavigate } from '@tanstack/react-router'
-import { type ComponentType, Suspense } from 'react'
+import { type ComponentType, Fragment, Suspense } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
@@ -91,8 +91,8 @@ const SECTION_CONTENT: Record<
 function SetupBadge() {
   const { t } = useTranslation()
   const overview = useCachedOverview().data
-  const step = overview?.setup?.next_step
-  if (!step || step === 'done') return null
+  // The server names no step ('') when every needed step is done.
+  if (!overview?.setup?.next_step) return null
   return (
     <>
       <span className='bg-warning size-2 rounded-full' aria-hidden='true' />
@@ -139,11 +139,21 @@ export function ModelAudit() {
             }}
           >
             <TabsList className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'>
-              {MODEL_AUDIT_SECTIONS_META.map((meta) => (
-                <TabsTrigger key={meta.id} value={meta.id}>
-                  {t(meta.titleKey)}
-                  {meta.id === 'setup' && <SetupBadge />}
-                </TabsTrigger>
+              {MODEL_AUDIT_SECTIONS_META.map((meta, index) => (
+                <Fragment key={meta.id}>
+                  {meta.deep && !MODEL_AUDIT_SECTIONS_META[index - 1]?.deep && (
+                    <span
+                      aria-hidden='true'
+                      className='text-muted-foreground border-s ps-2 text-xs'
+                    >
+                      {t('Deep comparison (optional)')}
+                    </span>
+                  )}
+                  <TabsTrigger value={meta.id}>
+                    {t(meta.titleKey)}
+                    {meta.id === 'setup' && <SetupBadge />}
+                  </TabsTrigger>
+                </Fragment>
               ))}
             </TabsList>
           </Tabs>
