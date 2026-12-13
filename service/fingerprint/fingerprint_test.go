@@ -25309,8 +25309,11 @@ type easyChannelExecutor struct {
 	pad     int
 	sent    []quickcheck.ProbeID
 	noUsage bool
-	// failStatus, when set, is the status of every answer (without usage).
+	// failStatus, when set, is the status of every answer (without usage);
+	// failError its error envelope (new-api's own error when its type is
+	// new_api_error).
 	failStatus int
+	failError  *UpstreamError
 	onSend     func(n int)
 	panicAt    int
 	byPrompt   map[string]quickcheck.ProbeID
@@ -25337,7 +25340,7 @@ func (e *easyChannelExecutor) Do(_ context.Context, req ProbeRequest) (ProbeResp
 		e.onSend(n)
 	}
 	if e.failStatus != 0 {
-		return ProbeResponse{Status: e.failStatus, RequestSent: true, Body: []byte(`{"error":{"message":"upstream failed"}}`)}, nil
+		return ProbeResponse{Status: e.failStatus, RequestSent: true, Body: []byte(`{"error":{"message":"upstream failed"}}`), Error: e.failError}, nil
 	}
 	resp := ProbeResponse{Status: 200, Body: []byte(`{"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}`)}
 	if !e.noUsage {
@@ -25592,6 +25595,64 @@ func TestQuickCheckRunner(t *testing.T) {
 		}
 		assert.Equal(t, failed.TokensUsed, noUsage.TokensUsed)
 		assert.InDelta(t, 0.1, quickPool(t).SpentUsd, 1e-9)
+	})
+
+	t.Run("a site that turns the check away itself gives no reading and costs nothing", func(t *testing.T) {
+		f := newEasyQuickFixture(t, "")
+		now := time.Now().Unix()
+		qc := quickClaimOf(f.target.PublicName, nil)
+		InvalidatePublicModelSummaries()
+		t.Cleanup(func() {
+			publicListCache.builds.Wait()
+			InvalidatePublicModelSummaries()
+		})
+		runSite := func(exec *easyChannelExecutor) *model.FpQuickCheck {
+			t.Helper()
+			rows := []model.FpQuickCheck{{TargetId: f.target.Id, PublicName: f.target.PublicName, Path: model.FpQuickCheckPathSite,
+				AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusRunning, TriggerKind: model.FpQuickCheckTriggerDaily,
+				CheckSet: string(quickcheck.SetLite), ScheduledAt: now, StartedAt: now}}
+			require.NoError(t, model.CreateFpQuickChecks(rows))
+			admitted, err := admitQuickCheck(&rows[0], Amount{USD: 0.6}, SitePricePerCall, now)
+			require.NoError(t, err)
+			require.True(t, admitted)
+			run := &quickRun{q: &rows[0], claim: qc.claim, quick: qc, path: quickcheck.PathSite, set: quickcheck.SetLite, price: f.price,
+				executor: exec, reserved: Amount{USD: 0.6}}
+			result, stopErr := run.execute(ctx)
+			require.NoError(t, run.finish(result, stopErr))
+			return quickRow(t, rows[0].Id)
+		}
+		// The site's own CPU guard answers every request with a 503.
+		overloaded := newEasyChannelExecutor(geminiTestVector(), 0)
+		overloaded.failStatus = http.StatusServiceUnavailable
+		overloaded.failError = &UpstreamError{Status: http.StatusServiceUnavailable, Type: "new_api_error", Code: "system_cpu_overloaded"}
+		row := runSite(overloaded)
+		assert.Equal(t, [5]any{model.FpQuickCheckStatusFailed, "", quickcheck.StrengthNone, 1, 0.0},
+			[5]any{row.Status, row.Reading, row.Strength, row.RequestsSent, row.CostUsd}, "the first refusal stops the check; nothing is booked")
+		assert.Contains(t, row.Error, quickSiteRefusedKey)
+		assert.Contains(t, row.Error, "system_cpu_overloaded")
+		assert.InDelta(t, 0, quickPool(t).SpentUsd, 1e-9)
+		histories, err := quickHistories(now+60, []model.FpAuditTarget{*f.target}, operation_setting.GetFingerprintSetting())
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{0, ""}, [2]any{len(histories[f.target.PublicName].rows), histories[f.target.PublicName].state.State},
+			"no reading for the user page and none for the next plan's cost")
+
+		// An upstream's 5xx relayed by the site is still booked at the call
+		// price (it may have generated), and a 400 of new-api about the
+		// request itself stays an observation of the probe.
+		relayed := newEasyChannelExecutor(geminiTestVector(), 0)
+		relayed.failStatus = http.StatusBadGateway
+		relayed.failError = &UpstreamError{Status: http.StatusBadGateway, Type: "upstream_error"}
+		row = runSite(relayed)
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingNoReading, 0.05}, [3]any{row.Status, row.Reading, row.CostUsd})
+		assert.InDelta(t, 0.05, quickPool(t).SpentUsd, 1e-9)
+		badRequest := newEasyChannelExecutor(geminiTestVector(), 0)
+		badRequest.failStatus = http.StatusBadRequest
+		badRequest.failError = &UpstreamError{Status: http.StatusBadRequest, Type: "new_api_error", Code: "invalid_request"}
+		row = runSite(badRequest)
+		assert.Equal(t, [3]any{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingNoReading, 0.0}, [3]any{row.Status, row.Reading, row.CostUsd},
+			"new-api's own error answer is never billed")
+		assert.InDelta(t, 0.05, quickPool(t).SpentUsd, 1e-9)
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
 	})
 
 	t.Run("stops: no usage, padding, cancel, panic, sweep", func(t *testing.T) {

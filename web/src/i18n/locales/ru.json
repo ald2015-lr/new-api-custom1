@@ -8201,6 +8201,7 @@
     "The site address is not set yet": "Адрес сайта ещё не задан",
     "The site exchange rate is invalid. Prices are shown in USD.": "Курс сайта недействителен. Цены отображаются в USD.",
     "The site is not available at the moment.": "Сайт в данный момент недоступен.",
+    "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing": "Сайт сам отклонил быструю проверку (HTTP {{status}}, {{code}}): это не результат проверки, и она ничего не стоила",
     "The slug is appended to the URL:": "Слаг добавляется к URL:",
     "The source gives an invalid address for this plugin.": "Источник указывает неверный адрес этого плагина.",
     "The source of the login signing key is read-only": "Источник ключа подписи входа доступен только для чтения",

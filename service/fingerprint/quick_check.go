@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -126,6 +127,10 @@ const (
 	// its card (deep comparison can check it).
 	QuickSkipMappingDiffers = "mapping_differs"
 )
+
+// quickSiteRefusedKey is the error of a site-path check the site turned
+// away itself (quickSiteRefusal): a failure of the site, not a reading.
+const quickSiteRefusedKey = "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing"
 
 var (
 	errQuickCheckRelayPadding = common.NewMessage("The relay adds a long hidden prompt; the check would cost more than confirmed and was stopped")
@@ -1419,8 +1424,16 @@ type quickRun struct {
 // generated (a 2xx without usage, a 5xx, a request written but unanswered
 // or cancelled), its output the probe's WorstOutput (a cap probe asks for
 // far more than it can get). Per call, a request that may have generated
-// costs the call price.
+// costs the call price. On the site path an error answer new-api produced
+// itself (quickGatewayError) costs nothing: the site bills no request it
+// answered with an error of its own.
 func (r *quickRun) charge(req ProbeRequest, p quickcheck.Probe, resp ProbeResponse, err error) {
+	if r.path == quickcheck.PathSite && quickGatewayError(resp) {
+		r.mu.Lock()
+		r.sent++
+		r.mu.Unlock()
+		return
+	}
 	price := Price{InPerM: r.price.InputPerM, OutPerM: r.price.OutputPerM}
 	c := usageCharge(req, resp, err, price)
 	if c.Estimated {
@@ -1443,6 +1456,30 @@ func (r *quickRun) charge(req ProbeRequest, p quickcheck.Probe, resp ProbeRespon
 	case SitePriceTokens:
 		r.costUSD += c.USD
 	}
+}
+
+// quickGatewayError reports whether an answer is a non-2xx error new-api
+// produced itself (error.type new_api_error).
+func quickGatewayError(resp ProbeResponse) bool {
+	return resp.Error != nil && resp.Error.Type == "new_api_error" && (resp.Status < 200 || resp.Status >= 300)
+}
+
+// quickSiteRefusal reports whether an answer on the site path is the site
+// turning the request away itself before any model answered: new-api's
+// own error with an authorization, quota, rate-limit or server status (its
+// CPU guard's 503 system_cpu_overloaded, no channel for the model, an
+// unfunded audit account). Such a check is a failure of the site, never a
+// reading of the model. new-api's own error about the request itself (400,
+// 413, 422) stays an observation of the probe.
+func quickSiteRefusal(resp ProbeResponse) bool {
+	if !quickGatewayError(resp) {
+		return false
+	}
+	switch resp.Status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return resp.Status >= 500
 }
 
 // stop marks the run stopped with err (the first stop wins).
@@ -1511,6 +1548,10 @@ func (r *quickRun) send(ctx context.Context, p quickcheck.Probe) (*quickcheck.Ca
 	}
 	if err == nil || resp.RequestSent || resp.Status != 0 {
 		r.charge(req, p, resp, err)
+	}
+	if r.path == quickcheck.PathSite && quickSiteRefusal(resp) {
+		// The rest would be turned away too: the check stops and fails.
+		r.stop(common.NewMessage(quickSiteRefusedKey, map[string]any{"status": resp.Status, "code": cmp.Or(resp.Error.Code, resp.Error.Type)}))
 	}
 	r.checkpoint(false)
 	r.guardBudget()
@@ -1906,7 +1947,7 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	r.mu.Unlock()
 	if stopErr != nil {
 		status = model.FpQuickCheckStatusCancelled
-		if panicked {
+		if panicked || isMessage(stopErr, quickSiteRefusedKey) {
 			status = model.FpQuickCheckStatusFailed
 		}
 		if isMessage(stopErr, errQuickCheckRelayPadding.Key) && !slices.Contains(result.Abstain, "budget") {

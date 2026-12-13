@@ -8201,6 +8201,7 @@
     "The site address is not set yet": "The site address is not set yet",
     "The site exchange rate is invalid. Prices are shown in USD.": "The site exchange rate is invalid. Prices are shown in USD.",
     "The site is not available at the moment.": "The site is not available at the moment.",
+    "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing": "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing",
     "The slug is appended to the URL:": "The slug is appended to the URL:",
     "The source gives an invalid address for this plugin.": "The source gives an invalid address for this plugin.",
     "The source of the login signing key is read-only": "The source of the login signing key is read-only",

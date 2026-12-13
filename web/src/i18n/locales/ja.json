@@ -8201,6 +8201,7 @@
     "The site address is not set yet": "サイトのアドレスがまだ設定されていません",
     "The site exchange rate is invalid. Prices are shown in USD.": "サイトの為替レートが無効なため、価格は米ドルで表示されます。",
     "The site is not available at the moment.": "現在、このサイトは利用できません。",
+    "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing": "サイト自身がクイックチェックを拒否しました（HTTP {{status}}、{{code}}）。読み取り結果には数えず、費用もかかっていません",
     "The slug is appended to the URL:": "スラッグがURLに追加されます:",
     "The source gives an invalid address for this plugin.": "ソースが示すこのプラグインのアドレスが無効です。",
     "The source of the login signing key is read-only": "ログイン署名鍵の取得元はサーバーが決めるため変更できません",

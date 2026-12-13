@@ -8201,6 +8201,7 @@
     "The site address is not set yet": "還沒設定本站地址",
     "The site exchange rate is invalid. Prices are shown in USD.": "站點匯率無效，價格以美元顯示。",
     "The site is not available at the moment.": "該站點目前不可用。",
+    "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing": "本站自己拒絕了這次快速檢測（HTTP {{status}}，{{code}}），不算讀數，也沒有花錢",
     "The slug is appended to the URL:": "別名將附加到 URL:",
     "The source gives an invalid address for this plugin.": "該來源提供的外掛位址無效。",
     "The source of the login signing key is read-only": "登入簽章金鑰的來源由伺服器決定，不能修改",

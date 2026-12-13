@@ -8201,6 +8201,7 @@
     "The site address is not set yet": "Chưa đặt địa chỉ trang",
     "The site exchange rate is invalid. Prices are shown in USD.": "Tỷ giá trang web không hợp lệ. Giá được hiển thị bằng USD.",
     "The site is not available at the moment.": "Trang web hiện không khả dụng.",
+    "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing": "Chính trang web đã từ chối lần kiểm tra nhanh (HTTP {{status}}, {{code}}); đây không phải là kết quả đọc và không tốn phí",
     "The slug is appended to the URL:": "Slug được gắn vào URL:",
     "The source gives an invalid address for this plugin.": "Nguồn cung cấp địa chỉ không hợp lệ cho plugin này.",
     "The source of the login signing key is read-only": "Nguồn của khóa ký đăng nhập là chỉ đọc",

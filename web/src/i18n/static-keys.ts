@@ -1414,6 +1414,7 @@ export const STATIC_I18N_KEYS = [
   '{{count}} names have no price estimate; confirm them explicitly',
   'The relay adds a long hidden prompt; the check would cost more than confirmed and was stopped',
   'The quick check stopped because of an internal error',
+  'The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing',
   'Registration started; {{count}} more queued',
   'Removed from the queue',
   'Queue item {{id}} has already started',

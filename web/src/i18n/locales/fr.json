@@ -8201,6 +8201,7 @@
     "The site address is not set yet": "L’adresse du site n’est pas encore définie",
     "The site exchange rate is invalid. Prices are shown in USD.": "Le taux de change du site est invalide. Les prix sont affichés en USD.",
     "The site is not available at the moment.": "Le site n'est pas disponible pour le moment.",
+    "The site refused the quick check itself (HTTP {{status}}, {{code}}); this is not a reading and cost nothing": "Le site a lui-même refusé la vérification rapide (HTTP {{status}}, {{code}}) : ce n’est pas une lecture et cela n’a rien coûté",
     "The slug is appended to the URL:": "Le slug est ajouté à l'URL :",
     "The source gives an invalid address for this plugin.": "La source indique une adresse invalide pour ce plugin.",
     "The source of the login signing key is read-only": "La source de la clé de signature des connexions est en lecture seule",
