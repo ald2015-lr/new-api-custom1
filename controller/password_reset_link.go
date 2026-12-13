@@ -118,9 +118,10 @@ func passwordResetMail(lang string, link string, minutes int) (string, string) {
 
 // passwordResetHostMismatch compares the host of ServerAddress, which the
 // links use, with the host this request came to. It returns both when they
-// differ: the links then open another site (a ServerAddress copied from
-// another site, or two sites sharing one database), which never issued the
-// token. Skipped while ServerAddress is unset or the default, and for
+// differ: the links then open another site. A site with its own database (a
+// ServerAddress copied along with another site's database) does not have the
+// token; a site sharing this database does, and the reset happens on its
+// domain. Skipped while ServerAddress is unset or the default, and for
 // requests to an IP address or localhost (a reverse proxy that does not pass
 // the Host header). Only the parsed hostname of the Host header is kept.
 func passwordResetHostMismatch(c *gin.Context) (linkHost string, requestHost string) {
