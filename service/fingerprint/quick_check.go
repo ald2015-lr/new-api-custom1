@@ -41,11 +41,13 @@ import (
 )
 
 // Key-less quick checks (the quickcheck package's identity signals) of the
-// site names: on the site path through the public API with the audit
-// account, or per channel through one channel's relay adaptor. They are
-// heuristic readings: never in fp_runs, never in the transparency log,
-// never part of a model's state. They spend from their own budget pool
-// (quick), capped in USD and tokens whatever budget_unit says.
+// site names, the default audit: on the site path through the public API
+// with the audit account, or per channel through one channel's relay
+// adaptor (a root diagnostic). They are heuristic readings, never in
+// fp_runs or the transparency log: the succeeded site-path readings feed
+// the public state as the quick basis (quick_state.go). They spend from
+// their own budget pool (quick), capped in USD and tokens whatever
+// budget_unit says.
 
 const (
 	quickCheckRequestTimeout = 60 * time.Second
@@ -980,24 +982,35 @@ func StartQuickChecks(req QuickCheckStartRequest, userID int, now int64) (QuickC
 // The task
 // ---------------------------------------------------------------------------
 
-// quickTaskCacheKeys are the cached answers of QuickCheckTaskEnabled.
+// quickTaskCacheKey prefixes the cached answers of QuickCheckTaskEnabled;
+// the key carries the two switches, so a saved setting is seen at once.
 const quickTaskCacheKey = "enabled:quick_check"
 
 func resetQuickTaskCache() {
 	auditTaskCache.Lock()
-	delete(auditTaskCache.entries, quickTaskCacheKey)
+	for key := range auditTaskCache.entries {
+		if strings.HasPrefix(key, quickTaskCacheKey) {
+			delete(auditTaskCache.entries, key)
+		}
+	}
 	auditTaskCache.Unlock()
 }
 
 // QuickCheckTaskEnabled is Enabled() of the fingerprint_quick_check task:
-// the daily checks are on, or work is left (pending or running checks,
-// queued registrations), answered from a 60-second cache.
+// scheduled checks are on (the master switch and quick_check_enabled, with
+// at least one site name), or work is left (pending or running checks,
+// queued registrations), answered from a 60-second cache that console
+// writes reset.
 func QuickCheckTaskEnabled() bool {
-	if operation_setting.GetFingerprintSetting().QuickCheckEnabled {
-		return true
-	}
+	s := operation_setting.GetFingerprintSetting()
+	scheduled := s.Enabled && s.QuickCheckEnabled
 	now := CurrentDeps().Now().Unix()
-	return cachedTaskAnswer(quickTaskCacheKey, auditTaskEnabledTTL, now, func() (bool, error) {
+	return cachedTaskAnswer(fmt.Sprintf("%s:%t", quickTaskCacheKey, scheduled), auditTaskEnabledTTL, now, func() (bool, error) {
+		if scheduled {
+			if has, err := model.HasFpAuditTargets(); err != nil || has {
+				return has, err
+			}
+		}
 		active, err := model.HasActiveFpQuickChecks()
 		if err != nil || active {
 			return active, err
@@ -1027,7 +1040,7 @@ func RunQuickCheckTask(ctx context.Context, now int64) (QuickCheckTaskSummary, e
 		return summary, err
 	}
 	summary.Swept = swept
-	if s.QuickCheckEnabled {
+	if s.Enabled && s.QuickCheckEnabled {
 		if summary.Planned, err = planDailyQuickChecks(now); err != nil {
 			common.SysError(common.LogText("fingerprint quick checks: the daily plan failed: %v", err))
 		}
@@ -1221,8 +1234,10 @@ type quickRun struct {
 	executor ProbeExecutor
 	price    SitePrice
 	claim    quickcheck.Claim
-	path     quickcheck.Path
-	set      quickcheck.Set
+	// quick is what the claim may say publicly (accusable, mapping).
+	quick quickClaim
+	path  quickcheck.Path
+	set   quickcheck.Set
 
 	// budgetMu serializes guardBudget and project, so requests finishing
 	// together extend the reservation once, from its current amount.
@@ -1535,14 +1550,16 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 		return settleQuickCheck(q.Id, end)
 	}
 
-	// A daily check planned before root turned daily checks off, or took
-	// the name off them, is cancelled instead of run.
-	if q.TriggerKind == model.FpQuickCheckTriggerDaily {
+	// A scheduled check planned before root turned scheduled checks (or the
+	// master switch) off, or deleted the name, is cancelled instead of run;
+	// a daily check also when the name left the regular checks. A re-check
+	// is not cancelled for that: a live accusation keeps being re-checked.
+	if q.TriggerKind == model.FpQuickCheckTriggerDaily || q.TriggerKind == model.FpQuickCheckTriggerConfirm {
 		target, err := model.GetFpAuditTarget(q.TargetId)
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return fail(err)
 		}
-		if !s.QuickCheckEnabled || target == nil || !target.QuickCheck {
+		if !s.Enabled || !s.QuickCheckEnabled || target == nil || q.TriggerKind == model.FpQuickCheckTriggerDaily && !target.QuickCheck {
 			if _, err := model.FinishFpQuickCheck(q.Id, map[string]any{"status": model.FpQuickCheckStatusCancelled, "finished_at": now,
 				"strength": quickcheck.StrengthNone, "error": messageText(common.NewMessage("Cancelled"))}); err != nil {
 				return err
@@ -1552,8 +1569,9 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 		}
 	}
 
-	// The claim: the site path judges the majority mapping of the name's
-	// channels, the channel path that channel's own mapping.
+	// The claim (quickClaimOf): the name's own, weighed against the mapping
+	// of the name's channels on the site path, of that channel on the
+	// channel path.
 	channels, err := quickCheckChannelsOf(q.AuditGroup, []string{q.PublicName})
 	if err != nil {
 		return fail(err)
@@ -1566,8 +1584,8 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 		}
 		upstreams = upstreams[i : i+1]
 	}
-	real, _ := RealModelOf(q.PublicName, upstreams)
-	run := &quickRun{q: q, claim: quickcheck.NewClaim(real), path: quickcheck.Path(q.Path), set: quickcheck.Set(q.CheckSet)}
+	qc := quickClaimOf(q.PublicName, upstreams)
+	run := &quickRun{q: q, claim: qc.claim, quick: qc, path: quickcheck.Path(q.Path), set: quickcheck.Set(q.CheckSet)}
 	// The price is the site's for the group's audit account, on both paths
 	// (on the channel path a stand-in for what the upstream charges), as
 	// the estimate priced it.
@@ -1610,7 +1628,7 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 		return err
 	}
 	run.reserved = Amount{q.ReservedTokens, q.ReservedUsd}
-	if err := model.UpdateFpQuickCheck(q.Id, map[string]any{"claimed_family": run.claim.Family, "claimed_model": real,
+	if err := model.UpdateFpQuickCheck(q.Id, map[string]any{"claimed_family": run.claim.Family, "claimed_model": run.claim.Model,
 		"requests_planned": requests}); err != nil {
 		return fail(err)
 	}
@@ -1713,7 +1731,10 @@ func (r *quickRun) project(remaining []quickcheck.ProbeID, refTokens int) {
 	}
 }
 
-// finish stores the reading, the strength and the spend, and settles.
+// finish stores the verdict, the reading (quickReadingFor, only for a
+// succeeded check), the strength and the spend, and settles. A finding is
+// strong only when it repeats an earlier accusable finding (the repeat
+// rule). A succeeded site-path check moves the user page's list on.
 func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	deps := CurrentDeps()
 	now := deps.Now().Unix()
@@ -1730,18 +1751,25 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 			result.Abstain = append(result.Abstain, "budget")
 		}
 	}
+	reading, accuseKey := "", ""
 	strength := quickcheck.BaseStrength(result)
 	if status != model.FpQuickCheckStatusSucceeded {
 		strength = quickcheck.StrengthNone
-	} else if key, ok := quickcheck.StrongCandidate(result, r.path); ok {
-		// A failed lookup leaves the reading weak: the spend is still
-		// written and settled below.
-		repeated, err := quickCheckRepeated(r.q, result.Verdict, key, now)
-		if err != nil {
-			common.SysError(common.LogText("fingerprint quick check %d: cannot read the earlier checks: %v", r.q.Id, err))
+	} else {
+		reading, accuseKey = quickReadingFor(result, r.path, r.quick)
+		if reading == model.FpQuickReadingMappingDiffers && !slices.Contains(result.Abstain, model.FpQuickReadingMappingDiffers) {
+			result.Abstain = append(result.Abstain, model.FpQuickReadingMappingDiffers)
 		}
-		if repeated {
-			strength = quickcheck.StrengthStrong
+		if reading == model.FpQuickReadingFinding {
+			// A failed lookup leaves the finding weak: the spend is still
+			// written and settled below.
+			repeated, err := quickCheckRepeated(r.q, result.Verdict, accuseKey, now)
+			if err != nil {
+				common.SysError(common.LogText("fingerprint quick check %d: cannot read the earlier checks: %v", r.q.Id, err))
+			}
+			if repeated {
+				strength = quickcheck.StrengthStrong
+			}
 		}
 	}
 	signals, err := common.Marshal(storedSignals{Signals: result.Signals, Decisive: result.Decisive, Abstain: result.Abstain})
@@ -1750,8 +1778,8 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	}
 	r.mu.Lock()
 	fields := map[string]any{"status": status, "finished_at": now, "verdict": result.Verdict, "detected_family": result.DetectedFamily,
-		"detected_model": result.DetectedModel, "strength": strength, "signals": string(signals), "requests_sent": r.sent,
-		"tokens_used": r.tokens, "cost_usd": r.costUSD, "error": ""}
+		"detected_model": result.DetectedModel, "strength": strength, "reading": reading, "accuse_key": accuseKey, "signals": string(signals),
+		"requests_sent": r.sent, "tokens_used": r.tokens, "cost_usd": r.costUSD, "error": ""}
 	r.mu.Unlock()
 	if stopErr != nil {
 		fields["error"] = messageText(stopErr)
@@ -1762,10 +1790,11 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	}
 	if !finished {
 		// Root cancelled the check meanwhile: it stays cancelled, with what
-		// it read and spent.
+		// it read and spent, and says nothing publicly.
 		delete(fields, "status")
 		delete(fields, "finished_at")
 		fields["strength"], fields["error"] = quickcheck.StrengthNone, messageText(common.NewMessage("Cancelled"))
+		fields["reading"], fields["accuse_key"] = "", ""
 		if err := model.UpdateFpQuickCheck(r.q.Id, fields); err != nil {
 			return err
 		}
@@ -1773,7 +1802,7 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	if err := settleQuickCheck(r.q.Id, now); err != nil {
 		return err
 	}
-	if strength == quickcheck.StrengthStrong {
+	if finished && status == model.FpQuickCheckStatusSucceeded && r.path == quickcheck.PathSite {
 		InvalidatePublicModelSummaries()
 	}
 	InvalidateConsoleCaches()

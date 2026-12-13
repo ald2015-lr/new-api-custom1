@@ -545,6 +545,7 @@ func InvalidateConsoleCaches() {
 		return true
 	})
 	latestQuickChecksCache.drop()
+	resetQuickTaskCache()
 }
 
 // ---------------------------------------------------------------------------

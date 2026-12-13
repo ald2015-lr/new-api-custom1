@@ -189,22 +189,24 @@ type FingerprintSetting struct {
 	PassiveRetentionDays       int  `json:"passive_retention_days"`
 	PassiveConfirmsPerDay      int  `json:"passive_confirms_per_day"`
 	PassiveChannelDiagnosis    bool `json:"passive_channel_diagnosis"`
-	// Key-less quick checks (heuristic identity readings, never part of an
-	// audit): QuickCheckEnabled plans a daily check of every site name
-	// marked quick_check with probe set QuickCheckSet (lite or standard).
-	// Pool quick is capped at QuickCheckDailyUSDBudget whatever BudgetUnit
-	// says (per-call prices cannot be expressed in tokens); the checks whose
-	// price is unknown or 0 (booked at 0 USD) are also capped at
-	// QuickCheckDailyTokenBudget tokens (0: 300000). A name is checked on at most
-	// QuickCheckMaxChannels channels on the channel path. QuickCheckPublic
-	// lets the user page show a strong finding. Rows are kept
-	// QuickCheckRetentionDays days.
+	// Key-less quick checks, the default audit of every site name (the
+	// comparison audit, "deep comparison", is optional per name): while
+	// Enabled is on too, QuickCheckEnabled plans the scheduled checks of the
+	// site names marked quick_check with probe set QuickCheckSet (lite or
+	// standard), as many a day as pool quick allows. Pool quick is capped at
+	// QuickCheckDailyUSDBudget whatever BudgetUnit says (per-call prices
+	// cannot be expressed in tokens); the checks whose price is unknown or 0
+	// (booked at 0 USD) are also capped at QuickCheckDailyTokenBudget tokens
+	// (0: 300000). A name is checked on at most QuickCheckMaxChannels channels
+	// on the channel path. A quick result counts on the user page for
+	// QuickCheckFreshDays days. Rows are kept QuickCheckRetentionDays days,
+	// and at least QuickCheckFreshDays + 1 (a result stays valid that long).
 	QuickCheckEnabled          bool    `json:"quick_check_enabled"`
 	QuickCheckSet              string  `json:"quick_check_set"`
 	QuickCheckDailyUSDBudget   float64 `json:"quick_check_daily_usd_budget"`
 	QuickCheckDailyTokenBudget int     `json:"quick_check_daily_token_budget"`
 	QuickCheckMaxChannels      int     `json:"quick_check_max_channels"`
-	QuickCheckPublic           bool    `json:"quick_check_public"`
+	QuickCheckFreshDays        int     `json:"quick_check_fresh_days"`
 	QuickCheckRetentionDays    int     `json:"quick_check_retention_days"`
 }
 
@@ -285,12 +287,12 @@ var defaultFingerprintSetting = FingerprintSetting{
 	PassiveRetentionDays:         180,
 	PassiveConfirmsPerDay:        4,
 	PassiveChannelDiagnosis:      false,
-	QuickCheckEnabled:            false,
+	QuickCheckEnabled:            true,
 	QuickCheckSet:                FingerprintQuickCheckSetLite,
 	QuickCheckDailyUSDBudget:     1,
 	QuickCheckDailyTokenBudget:   0,
 	QuickCheckMaxChannels:        10,
-	QuickCheckPublic:             false,
+	QuickCheckFreshDays:          14,
 	QuickCheckRetentionDays:      90,
 }
 
@@ -340,7 +342,7 @@ type fingerprintStringOption struct {
 var fingerprintBoolOptions = []string{
 	"enabled", "strict_mode", "self_test_enabled",
 	"public_log_enabled", "public_status_enabled", "batch_activate_after_anchor", "e2e_allow_private_resolution", "passive_channel_diagnosis",
-	"quick_check_enabled", "quick_check_public",
+	"quick_check_enabled",
 }
 
 // The batch sizes start at the method's minimums: a KBF batch must reach
@@ -396,6 +398,7 @@ var fingerprintIntOptions = map[string]fingerprintIntOption{
 	"passive_confirms_per_day":       {0, 48, func(s *FingerprintSetting) *int { return &s.PassiveConfirmsPerDay }},
 	"quick_check_daily_token_budget": {0, 100_000_000, func(s *FingerprintSetting) *int { return &s.QuickCheckDailyTokenBudget }},
 	"quick_check_max_channels":       {1, 50, func(s *FingerprintSetting) *int { return &s.QuickCheckMaxChannels }},
+	"quick_check_fresh_days":         {3, 60, func(s *FingerprintSetting) *int { return &s.QuickCheckFreshDays }},
 	"quick_check_retention_days":     {7, 365, func(s *FingerprintSetting) *int { return &s.QuickCheckRetentionDays }},
 }
 

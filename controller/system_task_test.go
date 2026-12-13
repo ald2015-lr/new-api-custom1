@@ -203,6 +203,13 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				for taskType, on := range enabled {
 					assert.False(t, on, "%s runs with audits disabled and no log", taskType)
 				}
+				// Quick checks are on by default, but scheduled ones also need the
+				// master switch: a site name alone starts nothing.
+				quickTarget := &model.FpAuditTarget{ModelKey: "synthetic-quick-model", QuickCheck: true}
+				require.NoError(t, model.CreateFpAuditTarget(quickTarget))
+				enabled, _ = schedule()
+				assert.False(t, enabled[model.SystemTaskTypeFingerprintQuickCheck], "the master switch is off")
+				require.NoError(t, model.DeleteFpAuditTarget(quickTarget.Id))
 
 				setFeature(true)
 				idle := map[string]bool{
@@ -220,12 +227,14 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				assert.Equal(t, time.Hour, intervals[model.SystemTaskTypeFingerprintLogAnchor])
 
 				// A manual audit of a disabled target is due within a minute:
-				// the e2e task runs, every 15 s.
+				// the e2e task runs, every 15 s. With both switches on, a site
+				// name also starts the scheduled quick checks.
 				target := &model.FpAuditTarget{ModelKey: "synthetic-model", AuditGroup: "default"}
 				require.NoError(t, model.CreateFpAuditTarget(target))
 				_, err := fingerprint.EnqueueManualAudit(target.Id, 0)
 				require.NoError(t, err)
 				idle[model.SystemTaskTypeFingerprintE2E] = true
+				idle[model.SystemTaskTypeFingerprintQuickCheck] = true
 				enabled, intervals = schedule()
 				assert.Equal(t, idle, enabled)
 				assert.Equal(t, 15*time.Second, intervals[model.SystemTaskTypeFingerprintE2E])
@@ -1003,11 +1012,11 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				// and kept by a PUT that leaves it out.
 				summaryOf := func() fingerprint.PublicModelSummary {
 					t.Helper()
-					items, _, err := fingerprint.PublicModelSummaries(now)
+					list, err := fingerprint.PublicModelSummaries(now)
 					require.NoError(t, err)
-					i := slices.IndexFunc(items, func(item fingerprint.PublicModelSummary) bool { return item.Name == siteName })
+					i := slices.IndexFunc(list.Items, func(item fingerprint.PublicModelSummary) bool { return item.Name == siteName })
 					require.GreaterOrEqual(t, i, 0)
-					return items[i]
+					return list.Items[i]
 				}
 				t.Cleanup(fingerprint.InvalidatePublicModelSummaries)
 				assert.Equal(t, [2]any{false, fingerprint.PublicStateNotAudited}, [2]any{summaryOf().Relay, summaryOf().State})

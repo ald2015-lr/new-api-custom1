@@ -1079,6 +1079,8 @@
   "fingerprint quick check %d: a request panicked: %T\n%s": "指纹快速检测 %d：发出的请求发生 panic：%T\n%s",
   "fingerprint quick check %d: cannot record its end: %v": "指纹快速检测 %d：无法记录结束状态：%v",
   "fingerprint quick check %d: cannot settle: %v": "指纹快速检测 %d：无法结算：%v",
+  "fingerprint public model list: the build panicked: %T": "指纹用户页模型列表：生成时发生 panic：%T",
+  "fingerprint public model list: the build failed, serving the last list: %v": "指纹用户页模型列表：生成失败，继续使用上一份列表：%v",
   "fingerprint quick checks: claim failed: %v": "指纹快速检测：领取待运行的检测失败：%v",
   "fingerprint quick checks: the daily plan failed: %v": "指纹快速检测：生成每日计划失败：%v",
   "fingerprint quick checks: the task could not be queued: %v": "指纹快速检测：任务排队失败：%v",

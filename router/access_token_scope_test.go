@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -487,7 +488,7 @@ func useFingerprintRouterTest(t *testing.T, db *gorm.DB) {
 		&model.FpLogHash{}, &model.FpCheckpoint{}, &model.FpAnchor{}, &model.FpRunner{},
 		&model.FpLogState{}, &model.FpAuditAccount{}, &model.FpPassiveAlarm{}, &model.FpTokenFraming{},
 		&model.FpAuditTarget{}, &model.FpRunRequest{}, &model.FpBudgetDay{}, &model.FpAdminNotice{},
-		&model.FpFillerCorpus{}, &model.FpFillerItem{},
+		&model.FpFillerCorpus{}, &model.FpFillerItem{}, &model.FpQuickCheck{},
 		&model.Token{}, &model.Channel{}, &model.Ability{}))
 	previousLimit := common.GlobalApiRateLimitEnable
 	common.GlobalApiRateLimitEnable = false
@@ -651,6 +652,10 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		{ModelKey: "[H]model-a", PublicName: "[H]model-a", BaselineModelKey: "model-a", Enabled: true, Relay: true},
 		{ModelKey: "[S]model-a", PublicName: "[S]model-a", BaselineModelKey: "model-a", AuditGroup: "hidden", Enabled: true},
 		{ModelKey: "[V]model-a", PublicName: "[V]model-a", BaselineModelKey: "model-a", AuditGroup: "vip", Enabled: true},
+		// Quick check only (the default audit): listed like the others.
+		{ModelKey: "gpt-5.5", PublicName: "gpt-5.5", QuickCheck: true},
+		// No check on: never listed.
+		{ModelKey: "[O]model-a", PublicName: "[O]model-a"},
 	} {
 		require.NoError(t, model.CreateFpAuditTarget(target))
 	}
@@ -667,6 +672,8 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		{Group: "default", Model: "[S]model-a", ChannelId: 1, Enabled: true},
 		{Group: "hidden", Model: "[S]model-a", ChannelId: 2, Enabled: true},
 		{Group: "vip", Model: "[V]model-a", ChannelId: 3, Enabled: true},
+		{Group: "default", Model: "gpt-5.5", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "[O]model-a", ChannelId: 1, Enabled: true},
 	}).Error)
 	_, userToken := createRouterTokenUser(t, db, "fp-models-user", common.RoleCommonUser, "profile:read")
 	_, rootToken := createRouterTokenUser(t, db, "fp-models-root", common.RoleRootUser, "profile:read")
@@ -701,7 +708,8 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		code, a, _ := get("/api/fingerprints/models", userToken)
 		assert.Equal(t, [2]any{http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE"}, [2]any{code, a.Code}, name)
 		code, a, _ = get("/api/fingerprints/models", rootToken)
-		assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a"}}, [2]any{code, names(a)}, name)
+		assert.ElementsMatch(t, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a", "gpt-5.5"}, names(a), name)
+		assert.Equal(t, http.StatusOK, code, name)
 		code, a, _ = get("/api/fingerprints/models", opsToken)
 		assert.Equal(t, [2]any{http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED"}, [2]any{code, a.Code}, "%s: a root token needs profile:read", name)
 	}
@@ -712,17 +720,21 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	code, a, cache := get("/api/fingerprints/models", userToken)
 	require.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "no-store, no-cache, must-revalidate, private, max-age=0", cache)
-	require.Equal(t, []string{"[A]model-a", "[V]model-a"}, names(a), "only the names the user can call through their audit group")
+	require.ElementsMatch(t, []string{"[A]model-a", "[V]model-a", "gpt-5.5"}, names(a), "only the names the user can call through their audit group")
+	i := slices.IndexFunc(a.Data.Items, func(item map[string]any) bool { return item["name"] == "[A]model-a" })
+	require.GreaterOrEqual(t, i, 0)
 	var keys []string
-	for key := range a.Data.Items[0] {
+	for key := range a.Data.Items[i] {
 		keys = append(keys, key)
 	}
-	assert.ElementsMatch(t, []string{"name", "relay", "state", "reason", "reference_source", "audits_in_window", "passes_in_window",
-		"indistinguishable_from", "last_checked_day", "live_alerts_7d", "channel_checks_7d", "quick_check"}, keys,
-		"no model_key, notes, channel, cost, batch, baseline_id or audit_group")
-	assert.Equal(t, []any{"model-a-lite"}, a.Data.Items[0]["indistinguishable_from"])
+	assert.ElementsMatch(t, []string{"name", "vendor", "relay", "deep", "paused", "state", "reason", "basis", "last_checked_day", "event_day",
+		"clear_passes", "audits_in_window", "passes_in_window", "window_days", "record_index", "reference_source", "indistinguishable_from",
+		"live_alerts_7d", "channel_checks_7d"}, keys,
+		"no model_key, notes, channel, cost, batch, baseline_id, audit_group, target id or quick_check")
+	assert.Equal(t, []any{"model-a-lite"}, a.Data.Items[i]["indistinguishable_from"])
 	code, a, _ = get("/api/fingerprints/models", rootToken)
-	assert.Equal(t, [2]any{http.StatusOK, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a"}}, [2]any{code, names(a)})
+	assert.Equal(t, http.StatusOK, code)
+	assert.ElementsMatch(t, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a", "gpt-5.5"}, names(a))
 
 	// /api/status: the page is open only with both switches on.
 	for _, state := range []struct{ enabled, open, want bool }{{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true}} {
