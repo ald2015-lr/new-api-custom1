@@ -25221,7 +25221,7 @@ func TestQuickCheckRunner(t *testing.T) {
 	t.Run("a cancel right after the claim", func(t *testing.T) {
 		f := newEasyQuickFixture(t, "")
 		ids := f.start(t, "channels", "lite")
-		claimed, err := model.ClaimDueFpQuickCheck(time.Now().Unix())
+		claimed, err := model.ClaimDueFpQuickCheck(time.Now().Unix(), nil)
 		require.NoError(t, err)
 		require.NotNil(t, claimed)
 		cancelled, err := CancelQuickCheck(claimed.Id)

@@ -417,6 +417,11 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	// Quick check is the default audit of every site name: targets older than
+	// the quick_check column join it once (idempotent).
+	if err := BackfillFpAuditTargetQuickCheckTx(DB); err != nil {
+		return err
+	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}

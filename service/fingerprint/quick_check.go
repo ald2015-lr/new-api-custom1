@@ -1151,7 +1151,7 @@ func runDueQuickChecks(ctx context.Context, now int64) int {
 	for range quickCheckConcurrency {
 		wg.Go(func() {
 			for time.Now().Before(deadline) && ctx.Err() == nil {
-				q, err := model.ClaimDueFpQuickCheck(max(now, CurrentDeps().Now().Unix()))
+				q, err := model.ClaimDueFpQuickCheck(max(now, CurrentDeps().Now().Unix()), nil)
 				if err != nil {
 					common.SysError(common.LogText("fingerprint quick checks: claim failed: %v", err))
 					return

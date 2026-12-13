@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 package model
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -166,6 +167,22 @@ const (
 
 	FpQuickCheckTriggerManual = "manual"
 	FpQuickCheckTriggerDaily  = "daily"
+	// FpQuickCheckTriggerConfirm is a planner re-check: of a name whose
+	// latest quick finding waits for its second, independent check, or of a
+	// confirmed mismatch that may clear.
+	FpQuickCheckTriggerConfirm = "confirm"
+)
+
+// Readings of a finished site-path or channel-path check (FpQuickCheck.Reading),
+// written only for a succeeded check; empty otherwise and for rows written
+// before the column.
+const (
+	FpQuickReadingConsistent     = "consistent"
+	FpQuickReadingFinding        = "finding"
+	FpQuickReadingInconclusive   = "inconclusive"
+	FpQuickReadingMappingDiffers = "mapping_differs"
+	FpQuickReadingNoReading      = "no_reading"
+	FpQuickReadingUnsupported    = "unsupported"
 )
 
 var (
@@ -174,26 +191,33 @@ var (
 )
 
 // FpQuickCheck is one key-less quick check of a site name (on the site path,
-// or one channel on the channel path). It is a heuristic reading: never in
-// the transparency log, never part of a model's audit state. Signals holds
-// codes, counts and model ids only, never upstream text.
+// or one channel on the channel path). It is a heuristic reading, never in
+// the transparency log: the succeeded site-path rows feed the user page as
+// the quick basis of a name's public state (derived on read from Reading,
+// AccuseKey and Strength), never fp_model_status. Signals holds codes,
+// counts and model ids only, never upstream text.
 type FpQuickCheck struct {
-	Id              int64   `json:"id" gorm:"primaryKey;autoIncrement"`
-	TargetId        int64   `json:"target_id" gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_target,priority:1"`
-	PublicName      string  `json:"public_name" gorm:"type:varchar(128);not null;default:''"`
-	Path            string  `json:"path" gorm:"type:varchar(16);not null;default:''"`
-	ChannelId       int     `json:"channel_id" gorm:"not null;default:0"`
-	AuditGroup      string  `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
-	CheckSet        string  `json:"check_set" gorm:"type:varchar(16);not null;default:''"`
-	TriggerKind     string  `json:"trigger_kind" gorm:"type:varchar(16);not null;default:''"`
-	Status          string  `json:"status" gorm:"type:varchar(16);not null;default:'';index:idx_fp_quick_checks_status,priority:1"`
-	ScheduledAt     int64   `json:"scheduled_at" gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_status,priority:2"`
-	ClaimedFamily   string  `json:"claimed_family" gorm:"type:varchar(16);not null;default:''"`
-	ClaimedModel    string  `json:"claimed_model" gorm:"type:varchar(128);not null;default:''"`
-	Verdict         string  `json:"verdict" gorm:"type:varchar(24);not null;default:''"`
-	DetectedFamily  string  `json:"detected_family" gorm:"type:varchar(32);not null;default:''"`
-	DetectedModel   string  `json:"detected_model" gorm:"type:varchar(128);not null;default:''"`
-	Strength        string  `json:"strength" gorm:"type:varchar(16);not null;default:''"`
+	Id             int64  `json:"id" gorm:"primaryKey;autoIncrement"`
+	TargetId       int64  `json:"target_id" gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_target,priority:1"`
+	PublicName     string `json:"public_name" gorm:"type:varchar(128);not null;default:''"`
+	Path           string `json:"path" gorm:"type:varchar(16);not null;default:''"`
+	ChannelId      int    `json:"channel_id" gorm:"not null;default:0"`
+	AuditGroup     string `json:"audit_group" gorm:"type:varchar(64);not null;default:''"`
+	CheckSet       string `json:"check_set" gorm:"type:varchar(16);not null;default:''"`
+	TriggerKind    string `json:"trigger_kind" gorm:"type:varchar(16);not null;default:''"`
+	Status         string `json:"status" gorm:"type:varchar(16);not null;default:'';index:idx_fp_quick_checks_status,priority:1"`
+	ScheduledAt    int64  `json:"scheduled_at" gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_status,priority:2"`
+	ClaimedFamily  string `json:"claimed_family" gorm:"type:varchar(16);not null;default:''"`
+	ClaimedModel   string `json:"claimed_model" gorm:"type:varchar(128);not null;default:''"`
+	Verdict        string `json:"verdict" gorm:"type:varchar(24);not null;default:''"`
+	DetectedFamily string `json:"detected_family" gorm:"type:varchar(32);not null;default:''"`
+	DetectedModel  string `json:"detected_model" gorm:"type:varchar(128);not null;default:''"`
+	Strength       string `json:"strength" gorm:"type:varchar(16);not null;default:''"`
+	// Reading is what the check says publicly (FpQuickReading*), AccuseKey
+	// the model or family a finding names (the key a second finding must
+	// repeat); both '' unless the check succeeded.
+	Reading         string  `json:"reading" gorm:"type:varchar(16);not null;default:''"`
+	AccuseKey       string  `json:"accuse_key" gorm:"type:varchar(128);not null;default:''"`
 	Signals         string  `json:"signals" gorm:"type:text"`
 	RequestsPlanned int     `json:"requests_planned" gorm:"not null;default:0"`
 	RequestsSent    int     `json:"requests_sent" gorm:"not null;default:0"`
@@ -230,8 +254,8 @@ func (q *FpQuickCheck) BeforeSave(*gorm.DB) error {
 // signals.
 var fpQuickCheckBriefColumns = []string{"id", "target_id", "public_name", "path", "channel_id", "audit_group", "check_set",
 	"trigger_kind", "status", "scheduled_at", "claimed_family", "claimed_model", "verdict", "detected_family", "detected_model",
-	"strength", "requests_planned", "requests_sent", "tokens_used", "cost_usd", "estimate_usd", "price_basis", "error",
-	"engine_version", "created_at", "started_at", "finished_at"}
+	"strength", "reading", "accuse_key", "requests_planned", "requests_sent", "tokens_used", "cost_usd", "estimate_usd",
+	"price_basis", "error", "engine_version", "created_at", "started_at", "finished_at"}
 
 // CreateFpQuickChecks inserts rows in statements of at most 500 rows,
 // setting CreatedAt where it is 0. Ids are written back.
@@ -254,13 +278,20 @@ func CreateFpQuickChecksTx(tx *gorm.DB, rows []FpQuickCheck) error {
 }
 
 // ClaimDueFpQuickCheck claims the oldest pending check scheduled at or
-// before now (scheduled_at, then id): a conditional update moves it to
-// running, so two nodes never claim one row. (nil, nil) when none is due.
-func ClaimDueFpQuickCheck(now int64) (*FpQuickCheck, error) {
+// before now (scheduled_at, then id), leaving out the site-path checks of
+// busySiteGroups (audit groups whose site-path check is running on this
+// node: one at a time per group, so a claimed row never waits for its group
+// and its start time measures the real run): a conditional update moves it
+// to running, so two nodes never claim one row. (nil, nil) when none is
+// due.
+func ClaimDueFpQuickCheck(now int64, busySiteGroups []string) (*FpQuickCheck, error) {
 	for range 5 {
 		var rows []FpQuickCheck
-		if err := DB.Where("status = ? AND scheduled_at <= ?", FpQuickCheckStatusPending, now).
-			Order("scheduled_at").Order("id").Limit(1).Find(&rows).Error; err != nil {
+		query := DB.Where("status = ? AND scheduled_at <= ?", FpQuickCheckStatusPending, now)
+		if len(busySiteGroups) > 0 {
+			query = query.Where("NOT (path = ? AND audit_group IN ?)", FpQuickCheckPathSite, busySiteGroups)
+		}
+		if err := query.Order("scheduled_at").Order("id").Limit(1).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		if len(rows) == 0 {
@@ -515,6 +546,134 @@ func HasFpQuickChecksOfDayTx(tx *gorm.DB, dayStart int64, trigger string) (bool,
 	var ids []int64
 	err := tx.Model(&FpQuickCheck{}).
 		Where("trigger_kind = ? AND scheduled_at >= ? AND scheduled_at < ?", trigger, dayStart, dayStart+86400).
+		Limit(1).Pluck("id", &ids).Error
+	return len(ids) > 0, err
+}
+
+// fpQuickReadingColumns are the columns of the public readings: never
+// signals.
+var fpQuickReadingColumns = []string{"id", "target_id", "public_name", "finished_at", "verdict", "reading", "accuse_key",
+	"strength", "claimed_model", "cost_usd", "trigger_kind"}
+
+// fpQuickScheduleSlack is how long before its finish a check may have been
+// scheduled (a check finishes within its day's plan, a manual one at once),
+// so a read bounded on finished_at can use the (status, scheduled_at) index.
+const fpQuickScheduleSlack = 2 * 86400
+
+// ListFpQuickReadingsSince returns the succeeded site-path checks finished
+// at or after since (the public readings), oldest first (finished_at, id),
+// without signals: one statement whatever the number of names.
+func ListFpQuickReadingsSince(since int64) ([]FpQuickCheck, error) {
+	rows := []FpQuickCheck{}
+	err := DB.Select(fpQuickReadingColumns).
+		Where("status = ? AND path = ? AND scheduled_at >= ? AND finished_at >= ?", FpQuickCheckStatusSucceeded, FpQuickCheckPathSite,
+			since-fpQuickScheduleSlack, since).
+		Order("finished_at").Order("id").Find(&rows).Error
+	return rows, err
+}
+
+// ListFpQuickReadingsOfNamesSince returns the succeeded site-path checks of
+// names (compared by the database; the caller compares exactly) finished in
+// [from, to), oldest first, without signals: one statement per 500 names.
+func ListFpQuickReadingsOfNamesSince(names []string, from, to int64) ([]FpQuickCheck, error) {
+	rows := []FpQuickCheck{}
+	for start := 0; start < len(names); start += fpEasyChunk {
+		var chunk []FpQuickCheck
+		if err := DB.Select(fpQuickReadingColumns).
+			Where("status = ? AND path = ? AND public_name IN ? AND scheduled_at >= ? AND finished_at >= ? AND finished_at < ?",
+				FpQuickCheckStatusSucceeded, FpQuickCheckPathSite, names[start:min(start+fpEasyChunk, len(names))], from-fpQuickScheduleSlack, from, to).
+			Find(&chunk).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, chunk...)
+	}
+	slices.SortFunc(rows, func(a, b FpQuickCheck) int {
+		return cmp.Or(cmp.Compare(a.FinishedAt, b.FinishedAt), cmp.Compare(a.Id, b.Id))
+	})
+	return rows, nil
+}
+
+// FpQuickLastByName is the newest succeeded site-path check of a target and
+// name, and its newest strong one (0 when none).
+type FpQuickLastByName struct {
+	TargetId    int64  `json:"target_id"`
+	PublicName  string `json:"public_name"`
+	LastSuccess int64  `json:"last_success"`
+	LastStrong  int64  `json:"last_strong"`
+}
+
+// ListFpQuickLastByName returns per (target, name) the newest succeeded and
+// the newest strong site-path check among the checks scheduled at or after
+// since: one GROUP BY. The caller merges by exact name (a delete and re-add
+// keeps a name's history under a new target id).
+func ListFpQuickLastByName(since int64) ([]FpQuickLastByName, error) {
+	return listFpQuickLastByNameTx(DB, since)
+}
+
+func listFpQuickLastByNameTx(tx *gorm.DB, since int64) ([]FpQuickLastByName, error) {
+	rows := []FpQuickLastByName{}
+	err := tx.Model(&FpQuickCheck{}).
+		Select("target_id, public_name, MAX(finished_at) AS last_success, "+
+			"MAX(CASE WHEN strength = ? THEN finished_at ELSE 0 END) AS last_strong", "strong").
+		Where("status = ? AND path = ? AND scheduled_at >= ?", FpQuickCheckStatusSucceeded, FpQuickCheckPathSite, since).
+		Group("target_id").Group("public_name").Scan(&rows).Error
+	return rows, err
+}
+
+// FpQuickCheckDuration is how long a succeeded site-path check of an audit
+// group ran.
+type FpQuickCheckDuration struct {
+	AuditGroup string
+	StartedAt  int64
+	FinishedAt int64
+}
+
+// ListFpQuickCheckDurations returns the audit group, start and end of the
+// newest limit succeeded site-path checks (one statement for every group).
+func ListFpQuickCheckDurations(limit int) ([]FpQuickCheckDuration, error) {
+	rows := []FpQuickCheckDuration{}
+	err := DB.Model(&FpQuickCheck{}).Select("audit_group, started_at, finished_at").
+		Where("status = ? AND path = ? AND started_at > ? AND finished_at >= started_at", FpQuickCheckStatusSucceeded, FpQuickCheckPathSite, 0).
+		Order("id DESC").Limit(limit).Scan(&rows).Error
+	return rows, err
+}
+
+// CountFpQuickCheckBacklog counts per audit group the pending site-path
+// checks scheduled before dayStart (one GROUP BY): checks of earlier days
+// that still wait for their turn.
+func CountFpQuickCheckBacklog(dayStart int64) (map[string]int, error) {
+	var rows []struct {
+		AuditGroup string
+		N          int
+	}
+	err := DB.Model(&FpQuickCheck{}).Select("audit_group, COUNT(*) AS n").
+		Where("status = ? AND path = ? AND scheduled_at < ?", FpQuickCheckStatusPending, FpQuickCheckPathSite, dayStart).
+		Group("audit_group").Scan(&rows).Error
+	out := map[string]int{}
+	for _, row := range rows {
+		out[row.AuditGroup] = row.N
+	}
+	return out, err
+}
+
+// CountFpQuickChecksPlannedOfDay counts the scheduled checks (daily and
+// confirm, of a target) of the UTC day starting at dayStart.
+func CountFpQuickChecksPlannedOfDay(dayStart int64) (int64, error) {
+	var n int64
+	err := DB.Model(&FpQuickCheck{}).
+		Where("trigger_kind IN ? AND target_id > ? AND scheduled_at >= ? AND scheduled_at < ?",
+			[]string{FpQuickCheckTriggerDaily, FpQuickCheckTriggerConfirm}, 0, dayStart, dayStart+86400).
+		Count(&n).Error
+	return n, err
+}
+
+// HasScheduledFpQuickCheckTx reports, read with tx, whether any scheduled
+// check (daily or confirm, of a target) was ever planned: false only before
+// an install's first plan.
+func HasScheduledFpQuickCheckTx(tx *gorm.DB) (bool, error) {
+	var ids []int64
+	err := tx.Model(&FpQuickCheck{}).
+		Where("trigger_kind IN ? AND target_id > ?", []string{FpQuickCheckTriggerDaily, FpQuickCheckTriggerConfirm}, 0).
 		Limit(1).Pluck("id", &ids).Error
 	return len(ids) > 0, err
 }
@@ -887,6 +1046,14 @@ func EnableFpAuditTargetsTx(tx *gorm.DB, ids []int64) (int64, error) {
 		changed += result.RowsAffected
 	}
 	return changed, nil
+}
+
+// BackfillFpAuditTargetQuickCheckTx switches quick checks on, with tx, for
+// the targets older than the quick_check column (NULL): quick check is the
+// default audit. A stored false (root unchecked it) is kept, and every save
+// writes the column, so a second run changes nothing.
+func BackfillFpAuditTargetQuickCheckTx(tx *gorm.DB) error {
+	return tx.Model(&FpAuditTarget{}).Where("quick_check IS NULL").UpdateColumn("quick_check", true).Error
 }
 
 // CountFpBaselinesByStatus counts the baselines per status (one GROUP BY).

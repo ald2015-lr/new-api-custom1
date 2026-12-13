@@ -3,6 +3,7 @@ package model
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -100,6 +101,47 @@ type fpAuditTargetBeforeEasy struct {
 }
 
 func (fpAuditTargetBeforeEasy) TableName() string { return "fp_audit_targets" }
+
+// fpQuickCheckBeforeReading is fp_quick_checks as released before the
+// reading and accuse_key columns.
+type fpQuickCheckBeforeReading struct {
+	Id              int64   `gorm:"primaryKey;autoIncrement"`
+	TargetId        int64   `gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_target,priority:1"`
+	PublicName      string  `gorm:"type:varchar(128);not null;default:''"`
+	Path            string  `gorm:"type:varchar(16);not null;default:''"`
+	ChannelId       int     `gorm:"not null;default:0"`
+	AuditGroup      string  `gorm:"type:varchar(64);not null;default:''"`
+	CheckSet        string  `gorm:"type:varchar(16);not null;default:''"`
+	TriggerKind     string  `gorm:"type:varchar(16);not null;default:''"`
+	Status          string  `gorm:"type:varchar(16);not null;default:'';index:idx_fp_quick_checks_status,priority:1"`
+	ScheduledAt     int64   `gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_status,priority:2"`
+	ClaimedFamily   string  `gorm:"type:varchar(16);not null;default:''"`
+	ClaimedModel    string  `gorm:"type:varchar(128);not null;default:''"`
+	Verdict         string  `gorm:"type:varchar(24);not null;default:''"`
+	DetectedFamily  string  `gorm:"type:varchar(32);not null;default:''"`
+	DetectedModel   string  `gorm:"type:varchar(128);not null;default:''"`
+	Strength        string  `gorm:"type:varchar(16);not null;default:''"`
+	Signals         string  `gorm:"type:text"`
+	RequestsPlanned int     `gorm:"not null;default:0"`
+	RequestsSent    int     `gorm:"not null;default:0"`
+	TokensUsed      int64   `gorm:"type:bigint;not null;default:0"`
+	CostUsd         float64 `gorm:"column:cost_usd;not null;default:0"`
+	EstimateUsd     float64 `gorm:"column:estimate_usd;not null;default:0"`
+	PriceBasis      string  `gorm:"type:varchar(16);not null;default:''"`
+	BudgetDay       int64   `gorm:"type:bigint;not null;default:0"`
+	ReservedUsd     float64 `gorm:"column:reserved_usd;not null;default:0"`
+	ReservedTokens  int64   `gorm:"type:bigint;not null;default:0"`
+	SettledAt       int64   `gorm:"type:bigint;not null;default:0"`
+	Error           string  `gorm:"type:text"`
+	EngineVersion   string  `gorm:"type:varchar(64);not null;default:''"`
+	CreatedBy       int     `gorm:"not null;default:0"`
+	CreatedAt       int64   `gorm:"type:bigint;not null;default:0;index:idx_fp_quick_checks_target,priority:2;index:idx_fp_quick_checks_created"`
+	StartedAt       int64   `gorm:"type:bigint;not null;default:0"`
+	FinishedAt      int64   `gorm:"type:bigint;not null;default:0"`
+	HeartbeatAt     int64   `gorm:"type:bigint;not null;default:0"`
+}
+
+func (fpQuickCheckBeforeReading) TableName() string { return "fp_quick_checks" }
 
 func TestMigrationSchemaStability(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
@@ -284,6 +326,32 @@ func TestMigrationSchemaStability(t *testing.T) {
 				assert.True(t, saved.PendingEnable)
 				assert.True(t, saved.QuickCheck)
 				assert.Error(t, db.Create(&FpAuditTarget{ModelKey: "m-site", PublicName: "[Other]m-site", Enabled: true}).Error)
+
+				// Quick check is the default audit: a row older than the
+				// quick_check column (NULL) is switched on once; a stored
+				// false (an explicit uncheck) is kept; a second run changes
+				// nothing.
+				legacy := fpAuditTargetBeforeEasy{ModelKey: "m-old", PublicName: "m-old", ModelKeyFold: fpFoldedKeyHash("m-old"),
+					PublicNameFold: fpFoldedKeyHash("m-old"), Enabled: true}
+				require.NoError(t, db.Create(&legacy).Error)
+				unchecked := FpAuditTarget{ModelKey: "m-off", PublicName: "m-off"}
+				require.NoError(t, db.Create(&unchecked).Error)
+				require.NoError(t, BackfillFpAuditTargetQuickCheckTx(db))
+				byKey := func() map[string]bool {
+					var rows []FpAuditTarget
+					require.NoError(t, db.Order("id").Find(&rows).Error)
+					out := map[string]bool{}
+					for _, row := range rows {
+						out[row.ModelKey] = row.QuickCheck
+					}
+					return out
+				}
+				assert.Equal(t, map[string]bool{"m-site": true, "m-old": true, "m-off": false}, byKey())
+				var nulls int64
+				require.NoError(t, db.Model(&FpAuditTarget{}).Where("quick_check IS NULL").Count(&nulls).Error)
+				assert.Zero(t, nulls)
+				require.NoError(t, BackfillFpAuditTargetQuickCheckTx(db))
+				assert.Equal(t, map[string]bool{"m-site": true, "m-old": true, "m-off": false}, byKey())
 			})
 
 			t.Run("fp_easy_tables", func(t *testing.T) {
@@ -291,7 +359,21 @@ func TestMigrationSchemaStability(t *testing.T) {
 				tables := []any{&FpVendorKey{}, &FpQuickCheck{}, &FpRegistrationQueue{}}
 				require.NoError(t, db.Migrator().DropTable(tables...))
 				t.Cleanup(func() { _ = db.Migrator().DropTable(tables...) })
+				// Upgrade from the released quick-check table with rows: the
+				// reading columns are added as '' and a second AutoMigrate
+				// changes nothing.
+				require.NoError(t, db.AutoMigrate(&fpQuickCheckBeforeReading{}))
+				releasedCheck := fpQuickCheckBeforeReading{TargetId: 9, PublicName: "gpt-5.5", Path: FpQuickCheckPathSite,
+					Status: FpQuickCheckStatusSucceeded, Verdict: "consistent", Strength: "weak", ScheduledAt: 1000, FinishedAt: 1100, CreatedAt: 1000}
+				require.NoError(t, db.Create(&releasedCheck).Error)
 				require.NoError(t, db.AutoMigrate(tables...))
+				for _, column := range []string{"reading", "accuse_key"} {
+					assert.True(t, db.Migrator().HasColumn(&FpQuickCheck{}, column), column)
+				}
+				var upgradedCheck FpQuickCheck
+				require.NoError(t, db.First(&upgradedCheck, "id = ?", releasedCheck.Id).Error)
+				assert.Equal(t, [3]string{"", "", "consistent"}, [3]string{upgradedCheck.Reading, upgradedCheck.AccuseKey, upgradedCheck.Verdict})
+				require.NoError(t, db.Where("id = ?", releasedCheck.Id).Delete(&FpQuickCheck{}).Error)
 				recorder.reset()
 				require.NoError(t, db.AutoMigrate(tables...))
 				assert.Empty(t, recorder.schemaMutations())
@@ -321,6 +403,25 @@ func TestMigrationSchemaStability(t *testing.T) {
 				require.NoError(t, db.Model(&FpQuickCheck{}).Where("created_at >= ? AND status IN ?", 0, fpQuickCheckFinishedStatuses).
 					Group("target_id").Group("path").Group("channel_id").Pluck("MAX(id)", &latest).Error)
 				assert.ElementsMatch(t, []int64{rows[1].Id, rows[2].Id}, latest, "the newest finished row per target, path and channel")
+
+				// The newest succeeded and strong site readings per target and
+				// name (the CASE WHEN statement of the public build).
+				readings := []FpQuickCheck{
+					{TargetId: 5, PublicName: "gpt-5.5", Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusSucceeded, Strength: "strong", Reading: "finding", ScheduledAt: 500, FinishedAt: 510},
+					{TargetId: 5, PublicName: "gpt-5.5", Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusSucceeded, Strength: "weak", Reading: "consistent", ScheduledAt: 600, FinishedAt: 620},
+					{TargetId: 5, PublicName: "gpt-5.5", Path: FpQuickCheckPathChannel, Status: FpQuickCheckStatusSucceeded, Strength: "strong", ScheduledAt: 700, FinishedAt: 710},
+					{TargetId: 6, PublicName: "claude-opus-4-7", Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusSucceeded, Strength: "weak", ScheduledAt: 650, FinishedAt: 660},
+					{TargetId: 6, PublicName: "claude-opus-4-7", Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusCancelled, ScheduledAt: 800, FinishedAt: 800},
+					{TargetId: 7, PublicName: "old", Path: FpQuickCheckPathSite, Status: FpQuickCheckStatusSucceeded, ScheduledAt: 10, FinishedAt: 20},
+				}
+				require.NoError(t, db.Create(&readings).Error)
+				last, err := listFpQuickLastByNameTx(db, 400)
+				require.NoError(t, err)
+				slices.SortFunc(last, func(a, b FpQuickLastByName) int { return int(a.TargetId - b.TargetId) })
+				assert.Equal(t, []FpQuickLastByName{
+					{TargetId: 5, PublicName: "gpt-5.5", LastSuccess: 620, LastStrong: 510},
+					{TargetId: 6, PublicName: "claude-opus-4-7", LastSuccess: 660, LastStrong: 0},
+				}, last)
 			})
 
 			if dialect == "postgres" {
