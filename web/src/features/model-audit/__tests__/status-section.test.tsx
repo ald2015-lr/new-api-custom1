@@ -21,6 +21,7 @@ import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { BULK_BAR_ABOVE_FOOTER } from '../components/bulk-target-actions'
 import { StatusSection } from '../components/status-section'
 import type { AdminOverview, AuditTarget, BudgetResponse } from '../types'
 import {
@@ -645,6 +646,10 @@ describe('counters and bulk actions', () => {
     await screen.findByText('deep-b')
 
     await userEvent.click(screen.getByRole('checkbox', { name: 'Select all' }))
+    // The floating bar sits above the page footer, where the pagination is.
+    expect(
+      screen.getByRole('toolbar', { name: /Bulk actions for 2 selected/ })
+    ).toHaveClass(BULK_BAR_ABOVE_FOOTER)
     await userEvent.click(
       screen.getByRole('button', { name: 'Turn off deep comparison' })
     )

@@ -35,6 +35,12 @@ import { hasPublicAccusation } from '../lib/public-state'
 import { type SetupRequest, setupRequestsOf } from '../lib/registration'
 import type { AuditTarget, BulkUpdateRequest } from '../types'
 
+/**
+ * Lifts the floating bar above the page footer: the console's selection bar
+ * holds many actions and would otherwise cover the pagination there.
+ */
+export const BULK_BAR_ABOVE_FOOTER = 'bottom-20'
+
 type BulkTargetActionsProps = {
   table: Table<AuditTarget>
   onQuickCheck: (ids: number[]) => void
@@ -122,7 +128,11 @@ export function BulkTargetActions(props: BulkTargetActionsProps) {
 
   return (
     <>
-      <DataTableBulkActions table={table} entityName={t('Site name')}>
+      <DataTableBulkActions
+        table={table}
+        entityName={t('Site name')}
+        className={BULK_BAR_ABOVE_FOOTER}
+      >
         {selected.length < matching.length && (
           <Button
             type='button'
