@@ -20,6 +20,7 @@ package fingerprint
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/fingerprint/quickcheck"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
@@ -553,12 +555,12 @@ func InvalidateConsoleCaches() {
 // ---------------------------------------------------------------------------
 
 // AuditTargetView is an audit target as the console lists it: the planner's
-// view of an enabled one (its baseline, whether that is stale, why audits
+// view of a deep-on one (its baseline, whether that is stale, why audits
 // skip it), whether a pending target is ready to enable and why not,
-// whether its low bank only waits for log anchoring, its newest site-path
-// quick check of the last 30 days, and whether its model key has a state in
-// the transparency log (deleting or disabling it then appends a permanent
-// annotation).
+// whether its low bank only waits for log anchoring, whether its model key
+// has a state in the transparency log (deleting or disabling it then
+// appends a permanent annotation), its vendor, its quick checks, its public
+// state exactly as users see it, and its deep status.
 type AuditTargetView struct {
 	model.FpAuditTarget
 	BaselineId        int64            `json:"baseline_id"`
@@ -567,8 +569,46 @@ type AuditTargetView struct {
 	Ready             bool             `json:"ready"`
 	ReadyError        *common.Message  `json:"ready_error"`
 	BankWaitingAnchor bool             `json:"bank_waiting_anchor"`
-	LatestQuickCheck  *QuickCheckBrief `json:"latest_quick_check"`
 	LoggedState       bool             `json:"logged_state"`
+	Vendor            string           `json:"vendor"`
+	Quick             TargetQuickView  `json:"quick"`
+	Public            TargetPublicView `json:"public"`
+	DeepStatus        TargetDeepView   `json:"deep_status"`
+}
+
+// TargetQuickView is a target's quick checks on the site path: its newest
+// reading (succeeded), a newer attempt that ended otherwise (a budget
+// refusal, a failure), its next scheduled check, whether one runs, and what
+// its name lets a quick check do.
+type TargetQuickView struct {
+	Reading   *QuickCheckBrief `json:"reading"`
+	Attempt   *QuickCheckBrief `json:"attempt"`
+	NextAt    int64            `json:"next_at"`
+	Running   bool             `json:"running"`
+	Supported bool             `json:"supported"`
+	Alias     bool             `json:"alias"`
+}
+
+// TargetPublicView is a target's item on the user page (all empty when it
+// is not listed).
+type TargetPublicView struct {
+	Listed         bool   `json:"listed"`
+	Paused         bool   `json:"paused"`
+	State          string `json:"state"`
+	Reason         string `json:"reason"`
+	Basis          string `json:"basis"`
+	LastCheckedDay string `json:"last_checked_day"`
+	EventDay       string `json:"event_day"`
+	ClearPasses    int    `json:"clear_passes"`
+}
+
+// TargetDeepView is a target's e2e status (empty when it has none).
+type TargetDeepView struct {
+	State     string `json:"state"`
+	Reason    string `json:"reason"`
+	LastRunAt int64  `json:"last_run_at"`
+	Runs7d    int    `json:"runs_7d"`
+	Pass7d    int    `json:"pass_7d"`
 }
 
 // AuditTargetViews lists every audit target with its view at now (cached
@@ -584,21 +624,84 @@ func AuditTargetViews(now int64, fresh bool) ([]AuditTargetView, error) {
 		return nil, err
 	}
 	logged := map[string]bool{}
-	for _, st := range s.statuses {
+	deep := map[string]*model.FpModelStatus{}
+	for i, st := range s.statuses {
 		if st.StateLogIndex >= 0 {
 			logged[st.ModelKey] = true
 		}
+		if st.Path == model.FpPathE2E {
+			deep[st.ModelKey] = &s.statuses[i]
+		}
 	}
+	// The newest finished site-path check of each target (any status), and
+	// the newest succeeded one: one GROUP BY and one read.
 	latestSite := map[int64]model.FpQuickCheck{}
 	for _, q := range s.quick {
 		if q.Path == model.FpQuickCheckPathSite && q.Id > latestSite[q.TargetId].Id {
 			latestSite[q.TargetId] = q
 		}
 	}
+	readingIDs, err := model.ListLatestFpQuickReadingIDs(now - quickCheckLatestDays*budgetDaySeconds)
+	if err != nil {
+		return nil, err
+	}
+	readings, err := model.ListFpQuickChecksBrief(readingIDs)
+	if err != nil {
+		return nil, err
+	}
+	latestReading := make(map[int64]model.FpQuickCheck, len(readings))
+	for _, q := range readings {
+		latestReading[q.TargetId] = q
+	}
+	active, err := model.ListActiveFpQuickChecks()
+	if err != nil {
+		return nil, err
+	}
+	nextAt, running := map[int64]int64{}, map[int64]bool{}
+	for _, q := range active {
+		if q.Path != model.FpQuickCheckPathSite {
+			continue
+		}
+		switch q.Status {
+		case model.FpQuickCheckStatusRunning:
+			running[q.TargetId] = true
+		case model.FpQuickCheckStatusPending:
+			if at, ok := nextAt[q.TargetId]; !ok || q.ScheduledAt < at {
+				nextAt[q.TargetId] = q.ScheduledAt
+			}
+		}
+	}
+	list, err := PublicModelSummaries(now)
+	if err != nil {
+		return nil, err
+	}
+	public := make(map[int64]*PublicModelSummary, len(list.Items))
+	for i := range list.Items {
+		public[list.Items[i].TargetId] = &list.Items[i]
+	}
 	views := make([]AuditTargetView, len(s.targets))
 	for i := range s.targets {
 		t := &s.targets[i]
 		view := AuditTargetView{FpAuditTarget: *t, LoggedState: logged[t.ModelKey]}
+		nameReal, _ := RealModelOf(t.PublicName, nil)
+		claim := quickcheck.NewClaim(nameReal)
+		view.Vendor = publicVendorOf(claim)
+		view.Quick = TargetQuickView{NextAt: nextAt[t.Id], Running: running[t.Id], Supported: claim.Supported(), Alias: claim.Family == ""}
+		if q, ok := latestReading[t.Id]; ok {
+			brief := quickCheckBrief(&q)
+			view.Quick.Reading = &brief
+		}
+		if q, ok := latestSite[t.Id]; ok && (view.Quick.Reading == nil || q.Id > view.Quick.Reading.Id) {
+			brief := quickCheckBrief(&q)
+			view.Quick.Attempt = &brief
+		}
+		if item := public[t.Id]; item != nil {
+			view.Public = TargetPublicView{Listed: true, Paused: item.Paused, State: item.State, Reason: item.Reason, Basis: item.Basis,
+				LastCheckedDay: item.LastCheckedDay, EventDay: item.EventDay, ClearPasses: item.ClearPasses}
+		}
+		if st := deep[t.ModelKey]; st != nil {
+			view.DeepStatus = TargetDeepView{State: st.State, Reason: st.Reason, LastRunAt: st.LastRunAt, Runs7d: st.Runs7d, Pass7d: st.Pass7d}
+		}
 		if t.Enabled {
 			m := s.auditedModel(t)
 			view.BaselineId, view.BaselineStale, view.Skip = m.BaselineID, m.BaselineStale, m.Skip
@@ -608,10 +711,6 @@ func AuditTargetViews(now int64, fresh bool) ([]AuditTargetView, error) {
 			err := s.readiness(t)
 			view.Ready = err == nil
 			view.ReadyError = consoleMessage(err)
-		}
-		if q, ok := latestSite[t.Id]; ok {
-			brief := quickCheckBrief(&q)
-			view.LatestQuickCheck = &brief
 		}
 		views[i] = view
 	}
@@ -780,15 +879,20 @@ const (
 	BulkSkipNameInvalid = "name_invalid"
 )
 
-// BulkAddRequest is the body of POST /audit-targets/bulk.
+// BulkAddRequest is the body of POST /audit-targets/bulk. QuickCheck puts
+// the names in the regular quick checks (the handler reads an absent member
+// as true); Deep turns deep comparison on for them (enabled when the audit
+// checks pass, else waiting for the baseline), and only then does Relay
+// change the audit frequency.
 type BulkAddRequest struct {
 	Names      []string `json:"names"`
 	AuditGroup string   `json:"audit_group"`
 	Relay      bool     `json:"relay"`
 	QuickCheck bool     `json:"quick_check"`
-	// BaselineModelKey, when set (one-click setup), is the baseline key of
-	// every name, and an existing disabled target of a name is pointed at
-	// it and marked pending instead of being skipped.
+	Deep       bool     `json:"deep"`
+	// BaselineModelKey, when set (one-click setup, which also sets Deep), is
+	// the baseline key of every name, and an existing disabled target of a
+	// name is pointed at it and marked pending instead of being skipped.
 	BaselineModelKey string `json:"-"`
 }
 
@@ -810,13 +914,15 @@ type BulkSkipped struct {
 	Reason string `json:"reason"`
 }
 
-// BulkAddResult is the answer of a bulk add.
+// BulkAddResult is the answer of a bulk add; QuickCount is how many names
+// it put in the regular quick checks.
 type BulkAddResult struct {
 	Created      []BulkCreated `json:"created"`
 	Skipped      []BulkSkipped `json:"skipped"`
 	EnabledCount int           `json:"enabled_count"`
 	PendingCount int           `json:"pending_count"`
 	AuditsStart  int           `json:"audits_start"`
+	QuickCount   int           `json:"quick_count"`
 }
 
 // errBulkSize refuses an empty or oversized bulk list.
@@ -825,12 +931,15 @@ var errBulkSize = common.NewMessage("Field {{field}} must be between {{min}} and
 
 // BulkAddTargets adds the site names as audit targets: each gets the
 // detected real model as its baseline key (the model key of an existing
-// reference of it, else the real model when its vendor is known), is
-// enabled when the audit checks pass, else saved disabled and pending with
-// the failure. A remote database pays a fixed number of statements plus
-// one insert per 100 names: one snapshot for every check, one read of the
-// existing targets by name, one of the recorded keys, chunked inserts (a
-// chunk that hits a concurrent duplicate is retried row by row).
+// reference of it, else the real model when its vendor is known) and the
+// quick-check flag. With Deep, a name is enabled when the audit checks pass,
+// else saved disabled and pending with the failure; without it deep
+// comparison stays off (no readiness check, the relay flag stored as sent
+// with the global frequency). A remote database pays a fixed number of
+// statements plus one insert per 100 names: one snapshot for every check,
+// one read of the existing targets by name, one of the recorded keys,
+// chunked inserts (a chunk that hits a concurrent duplicate is retried row
+// by row).
 func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 	result := BulkAddResult{Created: []BulkCreated{}, Skipped: []BulkSkipped{}}
 	names := model.TrimFpNames(req.Names)
@@ -909,7 +1018,7 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 		usedFolds[fold] = &model.FpAuditTarget{PublicName: name}
 		target := model.FpAuditTarget{ModelKey: name, PublicName: name, BaselineModelKey: key, Relay: req.Relay,
 			QuickCheck: req.QuickCheck, AuditGroup: group}
-		if req.Relay {
+		if req.Relay && req.Deep {
 			// A relay name starts at one audit a day (spec 9.1 item 1): its
 			// REJECTs queue confirm audits, which are always admitted.
 			target.AuditsPerDay = 1
@@ -927,32 +1036,36 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 		}
 		checks = append(checks, copied)
 	}
-	var errs []error
-	if len(checks) > 0 {
+	errs := make([]error, len(checks))
+	if len(checks) > 0 && (req.Deep || len(repoint) > 0) {
 		snapshot, err := loadConsoleSnapshot(model.DB, now, consoleSnapshotOptions{targets: checks})
 		if err != nil {
 			return result, err
 		}
 		for i := range checks {
-			errs = append(errs, snapshot.readiness(&checks[i]))
+			errs[i] = snapshot.readiness(&checks[i])
 		}
 	}
 	for i := range fresh {
-		fresh[i].Enabled = errs[i] == nil
-		fresh[i].PendingEnable = errs[i] != nil
+		fresh[i].Enabled = req.Deep && errs[i] == nil
+		fresh[i].PendingEnable = req.Deep && errs[i] != nil
 	}
 	enabled := operation_setting.GetFingerprintSetting().Enabled
 	report := func(t *model.FpAuditTarget, readyErr error, created bool) {
 		item := BulkCreated{Id: t.Id, PublicName: t.PublicName, Enabled: t.Enabled, PendingEnable: t.PendingEnable,
 			BaselineModelKey: t.BaselineKey(), NotReady: consoleMessage(readyErr), Created: created}
 		result.Created = append(result.Created, item)
-		if t.Enabled {
+		switch {
+		case t.Enabled:
 			result.EnabledCount++
 			if enabled {
 				result.AuditsStart++
 			}
-		} else {
+		case t.PendingEnable:
 			result.PendingCount++
+		}
+		if t.QuickCheck {
+			result.QuickCount++
 		}
 	}
 
@@ -984,7 +1097,7 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 			return result, err
 		}
 		updated := checks[len(fresh)+i]
-		updated.Enabled, updated.PendingEnable = false, true
+		updated.Enabled, updated.PendingEnable, updated.QuickCheck = false, true, t.QuickCheck || req.QuickCheck
 		report(&updated, readyErr, false)
 	}
 	InvalidateConsoleCaches()
@@ -1008,6 +1121,204 @@ func listRecordedKeys(refs []model.FpReference) ([]string, error) {
 	}
 	slices.Sort(keys)
 	return slices.Compact(keys), nil
+}
+
+// Limits of a bulk update: ids per request, and per request that changes
+// deep comparison (each readiness check, each annotation of a logged state).
+const (
+	bulkUpdateMaxIDs     = 1000
+	bulkUpdateMaxDeepIDs = 200
+)
+
+// AuditStopNote is the annotation logged on a model's latest state when its
+// deep comparison is stopped.
+const AuditStopNote = "Audits of this model were stopped by the operator"
+
+// BulkUpdateRequest is the body of POST /audit-targets/bulk-update: the
+// targets ids and what to set on all of them.
+type BulkUpdateRequest struct {
+	IDs        []int64 `json:"ids"`
+	QuickCheck *bool   `json:"quick_check"`
+	Deep       *bool   `json:"deep"`
+	Relay      *bool   `json:"relay"`
+}
+
+// BulkUpdateFailure is a target a bulk update could not switch deep
+// comparison on for.
+type BulkUpdateFailure struct {
+	Id         int64           `json:"id"`
+	PublicName string          `json:"public_name"`
+	Error      *common.Message `json:"error"`
+}
+
+// BulkUpdateResult is the answer of a bulk update. Updated counts the
+// targets whose row changed; AnnotationFailed lists model keys (root-only
+// console data).
+type BulkUpdateResult struct {
+	Updated          int                 `json:"updated"`
+	DeepEnabled      []int64             `json:"deep_enabled"`
+	DeepWaiting      []int64             `json:"deep_waiting"`
+	DeepStopped      []int64             `json:"deep_stopped"`
+	Annotated        int                 `json:"annotated"`
+	AnnotationFailed []string            `json:"annotation_failed"`
+	Failed           []BulkUpdateFailure `json:"failed"`
+}
+
+var (
+	errBulkUpdateNothing = common.NewMessage("Nothing to update: send quick_check or deep")
+	errBulkUpdateRelay   = common.NewMessage("relay can only be sent together with deep set to true")
+)
+
+// BulkUpdateTargets sets the regular quick checks and deep comparison of
+// many targets at once. quick_check is written to every target (one
+// statement per 500 ids). deep true leaves the deep-on targets alone and
+// checks the others on one snapshot: a ready target is switched on, one
+// without an auditable baseline waits for it, any other failure is listed;
+// relay is written for the switched-on targets (one audit a day when their
+// frequency follows the setting). deep false switches deep comparison off
+// and appends one permanent "audits stopped" annotation per formerly
+// deep-on target whose model has a logged state. Switching checks off never
+// hides a live accusation (the user page's listing rule).
+func BulkUpdateTargets(ctx context.Context, req BulkUpdateRequest, now int64) (BulkUpdateResult, error) {
+	result := BulkUpdateResult{DeepEnabled: []int64{}, DeepWaiting: []int64{}, DeepStopped: []int64{}, AnnotationFailed: []string{},
+		Failed: []BulkUpdateFailure{}}
+	limit := bulkUpdateMaxIDs
+	if req.Deep != nil {
+		limit = bulkUpdateMaxDeepIDs
+	}
+	if len(req.IDs) == 0 || len(req.IDs) > limit {
+		return result, common.NewMessage("Field {{field}} must be between {{min}} and {{max}}", map[string]any{"field": "ids", "min": 1, "max": limit})
+	}
+	if req.QuickCheck == nil && req.Deep == nil {
+		return result, errBulkUpdateNothing
+	}
+	if req.Relay != nil && (req.Deep == nil || !*req.Deep) {
+		return result, errBulkUpdateRelay
+	}
+	seen := make(map[int64]bool, len(req.IDs))
+	for _, id := range req.IDs {
+		if seen[id] {
+			return result, common.NewMessage("Duplicate audit target {{id}}", map[string]any{"id": id})
+		}
+		seen[id] = true
+	}
+	all, err := model.ListFpAuditTargets(false)
+	if err != nil {
+		return result, err
+	}
+	byID := make(map[int64]*model.FpAuditTarget, len(all))
+	for i := range all {
+		byID[all[i].Id] = &all[i]
+	}
+	targets := make([]*model.FpAuditTarget, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		t := byID[id]
+		if t == nil {
+			return result, common.NewMessage("Audit target {{id}} was not found", map[string]any{"id": id})
+		}
+		targets = append(targets, t)
+	}
+	changed := map[int64]bool{}
+
+	if req.QuickCheck != nil {
+		var ids []int64
+		for _, t := range targets {
+			ids = append(ids, t.Id)
+			if t.QuickCheck != *req.QuickCheck {
+				changed[t.Id] = true
+			}
+		}
+		if err := model.SetFpAuditTargetsQuickCheck(ids, *req.QuickCheck); err != nil {
+			return result, err
+		}
+	}
+
+	var stopped []*model.FpAuditTarget
+	switch {
+	case req.Deep != nil && *req.Deep:
+		var candidates []model.FpAuditTarget
+		for _, t := range targets {
+			if !t.Enabled {
+				candidates = append(candidates, *t)
+			}
+		}
+		if len(candidates) > 0 {
+			snapshot, err := loadConsoleSnapshot(model.DB, now, consoleSnapshotOptions{targets: candidates})
+			if err != nil {
+				return result, err
+			}
+			for i := range candidates {
+				t := &candidates[i]
+				err := snapshot.readiness(t)
+				var message *common.Message
+				waiting := errors.As(err, &message) && message.Key == errNoAuditableBaseline.Key
+				switch {
+				case err == nil:
+					result.DeepEnabled = append(result.DeepEnabled, t.Id)
+				case waiting:
+					result.DeepWaiting = append(result.DeepWaiting, t.Id)
+				default:
+					result.Failed = append(result.Failed, BulkUpdateFailure{Id: t.Id, PublicName: t.PublicName, Error: consoleMessage(err)})
+					continue
+				}
+				fields := map[string]any{"enabled": !waiting, "pending_enable": waiting}
+				if req.Relay != nil {
+					fields["relay"] = *req.Relay
+					if *req.Relay && t.AuditsPerDay == 0 {
+						fields["audits_per_day"] = 1
+					}
+				}
+				if err := model.UpdateFpAuditTarget(t.Id, fields); err != nil {
+					return result, err
+				}
+				changed[t.Id] = true
+			}
+		}
+	case req.Deep != nil:
+		var ids []int64
+		for _, t := range targets {
+			if t.Enabled || t.PendingEnable {
+				ids = append(ids, t.Id)
+				changed[t.Id] = true
+			}
+			if t.Enabled {
+				stopped = append(stopped, t)
+				result.DeepStopped = append(result.DeepStopped, t.Id)
+			}
+		}
+		if err := model.DisableFpAuditTargets(ids); err != nil {
+			return result, err
+		}
+	}
+	result.Updated = len(changed)
+	InvalidateConsoleCaches()
+	InvalidatePublicModelSummaries()
+
+	if len(stopped) > 0 {
+		statuses, err := model.ListFpModelStatuses()
+		if err != nil {
+			return result, err
+		}
+		latest := map[string]int64{}
+		for _, st := range statuses {
+			if st.StateLogIndex >= 0 {
+				latest[st.ModelKey] = max(latest[st.ModelKey], st.StateLogIndex)
+			}
+		}
+		for _, t := range stopped {
+			index, ok := latest[t.ModelKey]
+			if !ok {
+				continue
+			}
+			if _, err := AppendAnnotation(ctx, index, AuditStopNote); err != nil {
+				common.SysError(common.LogText("fingerprint: the stop annotation of model %s on log entry %d failed: %v", t.ModelKey, index, err))
+				result.AnnotationFailed = append(result.AnnotationFailed, t.ModelKey)
+				continue
+			}
+			result.Annotated++
+		}
+	}
+	return result, nil
 }
 
 // EnableReadyFailure is a pending target whose checks still fail.

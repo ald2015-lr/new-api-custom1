@@ -25004,35 +25004,46 @@ func TestDiscriminatorRules(t *testing.T) {
 	assert.Equal(t, [2]string{"gpt-5.4-mini", "gpt_to_mini"}, [2]string{p.Discriminator.ModelKey, p.Discriminator.Rule})
 }
 
-// TestProposeSetup checks one-click proposals: OpenRouter without a Google
-// key, the official source with an Anthropic key, bracketed names that the
-// Gemini path cannot carry, reuse of an existing reference, and a dead
-// catalog host that costs one deadline, not minutes.
-// The setup's next step follows what the server accepts: InitLog refuses
-// while audits are off, so the master switch comes before the log.
+// The setup's next step: the quick track first (data key, site address,
+// audit account and funds, the master switch, scheduled quick checks), then
+// the deep track only while some name has deep comparison on or waiting
+// (vendor keys, method, log keys, log init: InitLog refuses while audits are
+// off, so the master switch, in the quick track, comes before the log).
 func TestSetupNextStepOrder(t *testing.T) {
-	ready := setupFacts{dataKeyOK: true, e2eReady: true, account: true, funded: true, haveSource: true, methodReady: true, logKeysOK: true}
+	ready := setupFacts{dataKeyOK: true, e2eReady: true, account: true, funded: true, haveSource: true, methodReady: true, logKeysOK: true,
+		enabled: true, quickDaily: true, logInitialized: true, deepNeeded: true}
 	cases := []struct {
-		name          string
-		enabled, init bool
-		want          string
+		name       string
+		edit       func(f *setupFacts)
+		next, deep string
 	}{
-		{"keys ready, audits off", false, false, SetupStepEnable},
-		{"audits on, log not initialized", true, false, SetupStepLogInit},
-		{"audits on, log initialized", true, true, SetupStepDone},
+		{"everything ready", func(*setupFacts) {}, "", ""},
+		{"audits off", func(f *setupFacts) { f.enabled, f.logInitialized = false, false }, SetupStepEnable, SetupStepLogInit},
+		{"scheduled quick checks off", func(f *setupFacts) { f.quickDaily = false }, SetupStepQuickDaily, ""},
+		{"no audit account", func(f *setupFacts) { f.account, f.funded = false, false }, SetupStepAuditAccount, ""},
+		{"log not initialized", func(f *setupFacts) { f.logInitialized = false }, SetupStepLogInit, SetupStepLogInit},
+		{"the key files come before the log", func(f *setupFacts) { f.logInitialized, f.logKeysOK = false, false }, SetupStepLogKeys, SetupStepLogKeys},
+		{"no deep comparison: the deep track waits", func(f *setupFacts) { f.deepNeeded, f.haveSource, f.methodReady = false, false, false }, "", SetupStepVendorKeys},
+		{"deep comparison without a source", func(f *setupFacts) { f.haveSource = false }, SetupStepVendorKeys, SetupStepVendorKeys},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := ready
-			f.enabled, f.logInitialized = c.enabled, c.init
-			assert.Equal(t, c.want, summarizeSetup(f).NextStep)
+			c.edit(&f)
+			summary := summarizeSetup(f)
+			assert.Equal(t, [2]string{c.next, c.deep}, [2]string{summary.NextStep, summary.DeepNextStep})
 		})
 	}
-	f := ready
-	f.logKeysOK = false
-	assert.Equal(t, SetupStepLogKeys, summarizeSetup(f).NextStep, "the key files come before the switch")
+	quick := ready
+	quick.enabled = false
+	assert.False(t, summarizeSetup(quick).QuickDailyReady)
+	assert.True(t, summarizeSetup(ready).QuickDailyReady)
 }
 
+// TestProposeSetup checks one-click proposals: OpenRouter without a Google
+// key, the official source with an Anthropic key, bracketed names that the
+// Gemini path cannot carry, reuse of an existing reference, and a dead
+// catalog host that costs one deadline, not minutes.
 func TestProposeSetup(t *testing.T) {
 	useTestDatabase(t)
 	n := useEasyCatalogNet(t)
@@ -25261,8 +25272,10 @@ func TestConsoleReadsUseFixedQueryCounts(t *testing.T) {
 		})
 	}
 	// quick_latest reads the target names too (rows of deleted targets are
-	// left out): three quick-check reads and one of the targets.
-	ceilings := map[string]int{"status": 24, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
+	// left out): three quick-check reads and one of the targets. status also
+	// builds the user page's shared list here (cold; a minute's cache
+	// otherwise) and reads the quick coverage.
+	ceilings := map[string]int{"status": 30, "audited_models": 14, "audit_targets": 14, "budget": 10, "quick_latest": 4, "setup": 10,
 		"enable_ready": 13, "bulk_150": 12 + 2, "quick_estimate": 8, "quick_start": 12}
 	t.Logf("statements per read, 2 and 12 site names: %v / %v", counts[2], counts[12])
 	for read, ceiling := range ceilings {

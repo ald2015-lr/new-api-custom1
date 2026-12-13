@@ -2039,7 +2039,7 @@ var errFingerprintAuditsDisabled = common.NewMessage("Model fingerprint audits a
 
 // fingerprintAuditStopNote is the annotation logged on a model's latest
 // state when its audits are stopped (ds §4.4), also the admin's message.
-const fingerprintAuditStopNote = "Audits of this model were stopped by the operator"
+const fingerprintAuditStopNote = fingerprint.AuditStopNote
 
 // fingerprintAuditsEnabled answers the request itself and returns false
 // while audits are disabled.
@@ -2142,7 +2142,9 @@ func saveFingerprintAuditTarget(c *gin.Context, existing *model.FpAuditTarget) {
 		common.ApiErrorT(c, "Invalid request parameters: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
-	target := &model.FpAuditTarget{Enabled: true}
+	// A new site name gets the regular quick checks and no deep comparison
+	// unless the request says otherwise.
+	target := &model.FpAuditTarget{QuickCheck: true}
 	if existing != nil {
 		copied := *existing
 		target = &copied

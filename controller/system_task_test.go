@@ -638,17 +638,29 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				// Target validation, and the baseline check of an enabled
 				// target; a disabled target is saved without it.
 				for body, key := range map[string]string{
-					`{"model_key":"bad model","enabled":false}`:                         "Model name {{model}} is invalid",
-					`{"model_key":"synthetic-stop-model","family":"other"}`:             "Vendor must be openai, anthropic or google",
-					`{"model_key":"synthetic-stop-model","audit_protocol":"smtp"}`:      "Invalid parameters",
-					`{"model_key":"synthetic-stop-model","audits_per_day":49}`:          "Field {{field}} must be between {{min}} and {{max}}",
-					`{"model_key":"synthetic-stop-model","audit_interval_days":31}`:     "Field {{field}} must be between {{min}} and {{max}}",
-					`{"model_key":"synthetic-stop-model","audit_group":"default"}`:      "Model {{model}} has no baseline that can be audited",
-					`{"model_key":"synthetic-stop-model","unknown_field":true}`:         "Invalid request parameters: {{error}}",
-					`{"model_key":"synthetic-stop-model","audit_group":"bad\u0001grp"}`: "Invalid parameters",
+					`{"model_key":"bad model","enabled":false}`:                                   "Model name {{model}} is invalid",
+					`{"model_key":"synthetic-stop-model","family":"other"}`:                       "Vendor must be openai, anthropic or google",
+					`{"model_key":"synthetic-stop-model","audit_protocol":"smtp"}`:                "Invalid parameters",
+					`{"model_key":"synthetic-stop-model","audits_per_day":49}`:                    "Field {{field}} must be between {{min}} and {{max}}",
+					`{"model_key":"synthetic-stop-model","audit_interval_days":31}`:               "Field {{field}} must be between {{min}} and {{max}}",
+					`{"model_key":"synthetic-stop-model","audit_group":"default","enabled":true}`: "Model {{model}} has no baseline that can be audited",
+					`{"model_key":"synthetic-stop-model","unknown_field":true}`:                   "Invalid request parameters: {{error}}",
+					`{"model_key":"synthetic-stop-model","audit_group":"bad\u0001grp"}`:           "Invalid parameters",
 				} {
 					r := call(CreateFingerprintAuditTarget, http.MethodPost, body, 0)
 					assert.Equal(t, [2]any{false, key}, [2]any{r.Success, r.MessageKey}, body)
+				}
+				// A new site name gets the regular quick checks and no deep
+				// comparison unless the request says otherwise.
+				for body, want := range map[string][2]any{
+					`{"model_key":"synthetic-quick-default"}`:                 {false, true},
+					`{"model_key":"synthetic-quick-off","quick_check":false}`: {false, false},
+					`{"model_key":"synthetic-deep-off","enabled":false}`:      {false, true},
+				} {
+					r := call(CreateFingerprintAuditTarget, http.MethodPost, body, 0)
+					require.True(t, r.Success, r.MessageKey)
+					assert.Equal(t, want, [2]any{r.Data["enabled"], r.Data["quick_check"]}, body)
+					require.True(t, call(DeleteFingerprintAuditTarget, http.MethodDelete, ``, int64(r.Data["id"].(float64))).Success)
 				}
 				created := call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"synthetic-stop-model","audit_group":"default","enabled":false}`, 0)
 				require.True(t, created.Success, created.MessageKey)
@@ -878,10 +890,40 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					assert.Equal(t, true, r.Data["log"].(map[string]any)["initialized"])
 					return r.Data["warnings"].([]any)
 				}
+				// Names with no check on: only that warning about them, and no
+				// warning about deep comparison while no name has it.
 				warnings := overview()
+				assert.Subset(t, warnings, []any{fingerprint.OverviewWarningNamesNotAudited, fingerprint.OverviewWarningRootNoticeUnreachable})
+				for _, code := range []string{fingerprint.OverviewWarningMethodWithoutAudit, fingerprint.OverviewWarningFillersNotConfigured,
+					fingerprint.OverviewWarningE2EBaseURLMissing} {
+					assert.NotContains(t, warnings, code)
+				}
+				// A name in the quick checks and one waiting for deep comparison.
+				quickName := &model.FpAuditTarget{ModelKey: "synthetic-overview-quick", QuickCheck: true}
+				deepName := &model.FpAuditTarget{ModelKey: "synthetic-overview-deep", PendingEnable: true}
+				for _, target := range []*model.FpAuditTarget{quickName, deepName} {
+					require.NoError(t, model.CreateFpAuditTarget(target))
+				}
+				warnings = overview()
 				assert.Subset(t, warnings, []any{fingerprint.OverviewWarningMethodWithoutAudit, fingerprint.OverviewWarningE2EBaseURLMissing,
-					fingerprint.OverviewWarningFillersNotConfigured, fingerprint.OverviewWarningRootNoticeUnreachable})
+					fingerprint.OverviewWarningFillersNotConfigured, fingerprint.OverviewWarningRootNoticeUnreachable,
+					fingerprint.OverviewWarningQuickDailyOffMaster, fingerprint.OverviewWarningQuickAccountLow})
 				assert.NotContains(t, warnings, fingerprint.OverviewWarningLogNotInitialized)
+				fingerprint.InvalidateConsoleCaches()
+				fingerprint.InvalidatePublicModelSummaries()
+				overviewReply := call(GetFingerprintAdminStatus, http.MethodGet, ``, 0)
+				require.True(t, overviewReply.Success, overviewReply.MessageKey)
+				targetCounts, coverage := overviewReply.Data["targets"].(map[string]any), overviewReply.Data["quick_coverage"].(map[string]any)
+				assert.Equal(t, [4]any{float64(1), float64(1), float64(2), float64(1)},
+					[4]any{targetCounts["quick_on"], targetCounts["deep_waiting"], targetCounts["unaudited"], coverage["alias"]})
+				assert.Equal(t, map[string]any{"consistent": float64(0), "inconsistent": float64(0), "pending_review": float64(0),
+					"insufficient": float64(1), "not_audited": float64(0), "relay": float64(0)}, overviewReply.Data["public_counts"],
+					"the quick name cannot be verified; a name only waiting for deep comparison is not listed")
+				t.Cleanup(func() {
+					for _, target := range []*model.FpAuditTarget{quickName, deepName} {
+						_ = model.DeleteFpAuditTarget(target.Id)
+					}
+				})
 				// The base URL flag is the setting's; a lab origin is not a
 				// base URL, but audits need none while it overrides it.
 				e2e := func() map[string]any {
@@ -985,11 +1027,11 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				}
 				const siteName = "[S]" + sharedKey
 				for body, want := range map[string][2]any{
-					`{"model_key":"` + siteName + `","baseline_model_key":"bad key","enabled":false}`:                     {"Model name {{model}} is invalid", map[string]any{"model": "bad key"}},
-					`{"model_key":"` + siteName + `","baseline_model_key":"synthetic-missing-model"}`:                     {"Model {{model}} has no baseline that can be audited", map[string]any{"model": "synthetic-missing-model"}},
-					`{"model_key":"` + siteName + `","baseline_model_key":"synthetic-gemini-model"}`:                      {"Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": siteName}},
-					`{"model_key":"` + siteName + `","baseline_model_key":"` + sharedKey + `","audit_protocol":"gemini"}`: {"Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": siteName}},
-					`{"model_key":"` + siteName + `","relay":"yes"}`:                                                      {"Invalid request parameters: {{error}}", nil},
+					`{"model_key":"` + siteName + `","baseline_model_key":"bad key","enabled":false}`:                                    {"Model name {{model}} is invalid", map[string]any{"model": "bad key"}},
+					`{"model_key":"` + siteName + `","baseline_model_key":"synthetic-missing-model","enabled":true}`:                     {"Model {{model}} has no baseline that can be audited", map[string]any{"model": "synthetic-missing-model"}},
+					`{"model_key":"` + siteName + `","baseline_model_key":"synthetic-gemini-model","enabled":true}`:                      {"Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": siteName}},
+					`{"model_key":"` + siteName + `","baseline_model_key":"` + sharedKey + `","audit_protocol":"gemini","enabled":true}`: {"Model name {{model}} cannot be audited on the Gemini protocol", map[string]any{"model": siteName}},
+					`{"model_key":"` + siteName + `","relay":"yes"}`:                                                                     {"Invalid request parameters: {{error}}", nil},
 				} {
 					r := call(CreateFingerprintAuditTarget, http.MethodPost, body, 0)
 					if want[1] == nil {
@@ -998,12 +1040,12 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 					}
 					assert.Equal(t, [3]any{false, want[0], want[1]}, [3]any{r.Success, r.MessageKey, r.MessageParams}, body)
 				}
-				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"synthetic-plain-name","baseline_model_key":"synthetic-gemini-model"}`, 0)
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"synthetic-plain-name","baseline_model_key":"synthetic-gemini-model","enabled":true}`, 0)
 				require.True(t, r.Success, "a name of URL path characters goes on the Gemini path: %s", r.MessageKey)
 				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"synthetic-own-model","baseline_model_key":" synthetic-own-model ","enabled":false}`, 0)
 				require.True(t, r.Success, r.MessageKey)
 				assert.Equal(t, [2]any{"", false}, [2]any{r.Data["baseline_model_key"], r.Data["relay"]}, "its own key is stored empty")
-				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"`+siteName+`","baseline_model_key":"`+sharedKey+`","audit_group":"default"}`, 0)
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"`+siteName+`","baseline_model_key":"`+sharedKey+`","audit_group":"default","enabled":true,"quick_check":false}`, 0)
 				require.True(t, r.Success, r.MessageKey)
 				sharedID := int64(r.Data["id"].(float64))
 				assert.Equal(t, [3]any{siteName, sharedKey, false}, [3]any{r.Data["public_name"], r.Data["baseline_model_key"], r.Data["relay"]})
@@ -1035,7 +1077,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.NoError(t, db.Create(&model.Channel{Id: 90, Name: "synthetic-mapped-channel", Type: 1, Key: "synthetic-key", Group: "default",
 					Models: legacyName, Status: common.ChannelStatusEnabled, ModelMapping: &mapping}).Error)
 				require.NoError(t, db.Create(&model.Ability{Group: "default", Model: legacyName, ChannelId: 90, Enabled: true}).Error)
-				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"`+sharedKey+`","public_name":"`+legacyName+`","audit_group":"default"}`, 0)
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"`+sharedKey+`","public_name":"`+legacyName+`","audit_group":"default","enabled":true}`, 0)
 				require.True(t, r.Success, r.MessageKey)
 				legacyID := int64(r.Data["id"].(float64))
 				_, r = serve(GetFingerprintTargetSuggestion, http.MethodGet, "/api/fingerprints/admin/target-suggestions?name="+url.QueryEscape(legacyName), ``, nil)
@@ -1252,8 +1294,31 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				for _, name := range []string{flashName, "[B]" + sharedKey, "[C]" + sharedKey, "synthetic-token-model"} {
 					require.NoError(t, db.Create(&model.Ability{Group: "default", Model: name, ChannelId: 91, Enabled: true}).Error)
 				}
+				// Without deep comparison (the default): quick checks only, on
+				// when the member is absent, no readiness check, and a relay
+				// name keeps the global audit frequency.
 				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
-					`{"names":["[B]`+sharedKey+`"," `+flashName+` ","bad\u0001name","`+siteName+`"],"audit_group":"default","quick_check":true,"relay":true}`, nil)
+					`{"names":["[Q1]`+sharedKey+`","[Q2]`+sharedKey+`"],"audit_group":"default","relay":true}`, nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [2]any{"Added {{created}} site names", map[string]any{"created": float64(2)}}, [2]any{r.MessageKey, r.MessageParams})
+				assert.Equal(t, [4]any{float64(0), float64(0), float64(0), float64(2)},
+					[4]any{r.Data["enabled_count"], r.Data["pending_count"], r.Data["audits_start"], r.Data["quick_count"]})
+				var quickIDs []int64
+				for _, item := range r.Data["created"].([]any) {
+					created, err := model.GetFpAuditTarget(int64(item.(map[string]any)["id"].(float64)))
+					require.NoError(t, err)
+					assert.Equal(t, [6]any{false, false, true, true, 0, sharedKey},
+						[6]any{created.Enabled, created.PendingEnable, created.QuickCheck, created.Relay, created.AuditsPerDay, created.BaselineKey()}, created.PublicName)
+					quickIDs = append(quickIDs, created.Id)
+				}
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
+					`{"names":["[Q3]`+sharedKey+`"],"audit_group":"default","quick_check":false}`, nil)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, float64(0), r.Data["quick_count"], "an explicit false is kept")
+				q3ID := int64(r.Data["created"].([]any)[0].(map[string]any)["id"].(float64))
+
+				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
+					`{"names":["[B]`+sharedKey+`"," `+flashName+` ","bad\u0001name","`+siteName+`"],"audit_group":"default","quick_check":true,"relay":true,"deep":true}`, nil)
 				require.True(t, r.Success, r.MessageKey)
 				assert.Equal(t, [2]any{"Added {{created}} site names, {{pending}} wait for their baseline", map[string]any{"created": float64(2), "pending": float64(1)}},
 					[2]any{r.MessageKey, r.MessageParams})
@@ -1277,7 +1342,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				}, r.Data["skipped"])
 				setFeature(true)
 				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk",
-					`{"names":["[C]`+sharedKey+`"],"audit_group":"default"}`, nil)
+					`{"names":["[C]`+sharedKey+`"],"audit_group":"default","deep":true}`, nil)
 				require.True(t, r.Success, r.MessageKey)
 				assert.Equal(t, [2]any{float64(1), float64(1)}, [2]any{r.Data["enabled_count"], r.Data["audits_start"]})
 				plain, err := model.GetFpAuditTarget(int64(r.Data["created"].([]any)[0].(map[string]any)["id"].(float64)))
@@ -1305,18 +1370,95 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				_, r = serve(BulkAddFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk", `{"names":[],"audit_group":"default"}`, nil)
 				assert.Equal(t, [2]any{false, "Field {{field}} must be between {{min}} and {{max}}"}, [2]any{r.Success, r.MessageKey})
 
+				// Bulk update: the regular quick checks and deep comparison of
+				// many names at once.
+				bulkUpdate := func(body string) reply {
+					t.Helper()
+					_, r := serve(BulkUpdateFingerprintAuditTargets, http.MethodPost, "/api/fingerprints/admin/audit-targets/bulk-update", body, nil)
+					return r
+				}
+				ids := func(list ...int64) string {
+					parts := make([]string, len(list))
+					for i, id := range list {
+						parts[i] = strconv.FormatInt(id, 10)
+					}
+					return "[" + strings.Join(parts, ",") + "]"
+				}
+				many := make([]int64, 1001)
+				for i := range many {
+					many[i] = int64(i + 1)
+				}
+				for body, want := range map[string][2]any{
+					`{"ids":[],"quick_check":true}`:                                    {"Field {{field}} must be between {{min}} and {{max}}", map[string]any{"field": "ids", "min": float64(1), "max": float64(1000)}},
+					`{"ids":` + ids(many...) + `,"quick_check":true}`:                  {"Field {{field}} must be between {{min}} and {{max}}", map[string]any{"field": "ids", "min": float64(1), "max": float64(1000)}},
+					`{"ids":` + ids(many[:201]...) + `,"deep":false}`:                  {"Field {{field}} must be between {{min}} and {{max}}", map[string]any{"field": "ids", "min": float64(1), "max": float64(200)}},
+					`{"ids":` + ids(quickIDs[0]) + `}`:                                 {"Nothing to update: send quick_check or deep", nil},
+					`{"ids":` + ids(quickIDs[0]) + `,"quick_check":true,"relay":true}`: {"relay can only be sent together with deep set to true", nil},
+					`{"ids":` + ids(quickIDs[0], quickIDs[0]) + `,"quick_check":true}`: {"Duplicate audit target {{id}}", map[string]any{"id": float64(quickIDs[0])}},
+					`{"ids":[987654],"quick_check":true}`:                              {"Audit target {{id}} was not found", map[string]any{"id": float64(987654)}},
+				} {
+					r := bulkUpdate(body)
+					if want[1] == nil {
+						assert.Equal(t, [2]any{false, want[0]}, [2]any{r.Success, r.MessageKey}, body)
+						continue
+					}
+					assert.Equal(t, [3]any{false, want[0], want[1]}, [3]any{r.Success, r.MessageKey, r.MessageParams}, body)
+				}
+				r = bulkUpdate(`{"ids":` + ids(quickIDs[0], quickIDs[1], q3ID) + `,"quick_check":true,"unknown":1}`)
+				assert.Equal(t, [2]any{false, "Invalid request parameters: {{error}}"}, [2]any{r.Success, r.MessageKey})
+				r = bulkUpdate(`{"ids":` + ids(quickIDs[0], quickIDs[1], q3ID) + `,"quick_check":true}`)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [3]any{"Updated {{n}} site names", map[string]any{"n": float64(1)}, float64(1)}, [3]any{r.MessageKey, r.MessageParams, r.Data["updated"]},
+					"only [Q3] changed")
+				// Deep comparison on: a ready name is switched on (relay with
+				// one audit a day), one without a baseline waits, any other
+				// failure is listed.
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"[G]`+sharedKey+`","baseline_model_key":"synthetic-gemini-model"}`, 0)
+				require.True(t, r.Success, r.MessageKey)
+				geminiID := idOf(r)
+				r = bulkUpdate(`{"ids":` + ids(quickIDs[0], flashID, geminiID) + `,"deep":true,"relay":true}`)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [4]any{[]any{float64(quickIDs[0])}, []any{float64(flashID)}, float64(2), float64(geminiID)},
+					[4]any{r.Data["deep_enabled"], r.Data["deep_waiting"], r.Data["updated"], r.Data["failed"].([]any)[0].(map[string]any)["id"]})
+				assert.Equal(t, "Model name {{model}} cannot be audited on the Gemini protocol",
+					r.Data["failed"].([]any)[0].(map[string]any)["error"].(map[string]any)["key"])
+				switched, err := model.GetFpAuditTarget(quickIDs[0])
+				require.NoError(t, err)
+				assert.Equal(t, [4]any{true, false, true, 1}, [4]any{switched.Enabled, switched.PendingEnable, switched.Relay, switched.AuditsPerDay})
+				// Deep comparison off: the logged state of a formerly deep-on
+				// name gets its permanent "audits stopped" note.
+				logBefore := logSize()
+				require.NoError(t, db.Create(&model.FpModelStatus{ModelKey: "[Q1]" + sharedKey, Path: model.FpPathE2E, State: "ok", StateLogIndex: logBefore - 1}).Error)
+				r = bulkUpdate(`{"ids":` + ids(quickIDs[0], quickIDs[1]) + `,"deep":false}`)
+				require.True(t, r.Success, r.MessageKey)
+				assert.Equal(t, [4]any{[]any{float64(quickIDs[0])}, float64(1), []any{}, float64(1)},
+					[4]any{r.Data["deep_stopped"], r.Data["annotated"], r.Data["annotation_failed"], r.Data["updated"]})
+				assert.Equal(t, logBefore+1, logSize())
+				stopped, err := model.GetFpAuditTarget(quickIDs[0])
+				require.NoError(t, err)
+				assert.Equal(t, [3]any{false, false, true}, [3]any{stopped.Enabled, stopped.PendingEnable, stopped.QuickCheck})
+				// The console row: vendor, quick checks, the public state as users
+				// see it, the deep status.
+				targetViews := list(ListFingerprintAuditTargets, "/api/fingerprints/admin/audit-targets?fresh=1")
+				row := findItem(targetViews.Data, "id", float64(quickIDs[0]))
+				quickView, publicView := row["quick"].(map[string]any), row["public"].(map[string]any)
+				assert.Equal(t, [6]any{"other", true, false, true, fingerprint.QuickReasonAlias, "ok"},
+					[6]any{row["vendor"], quickView["alias"], quickView["supported"], publicView["listed"], publicView["reason"],
+						row["deep_status"].(map[string]any)["state"]})
+				assert.NotContains(t, row, "latest_quick_check")
+
 				// Saved before its baseline: enable_when_ready saves the target
 				// disabled and pending; enable-ready enables those whose checks
 				// pass and lists the others; an enable or an explicit disable
 				// ends the wait.
 				waitIDs := make([]int64, 2)
 				for i := range waitIDs {
-					body := fmt.Sprintf(`{"model_key":"[W%d]synthetic-wait-model","baseline_model_key":"synthetic-wait-model","audit_group":"default","enable_when_ready":true}`, i)
+					body := fmt.Sprintf(`{"model_key":"[W%d]synthetic-wait-model","baseline_model_key":"synthetic-wait-model","audit_group":"default","enabled":true,"enable_when_ready":true}`, i)
 					r = call(CreateFingerprintAuditTarget, http.MethodPost, body, 0)
 					waitIDs[i] = idOf(r)
 					assert.Equal(t, [3]any{"Saved. Audits start after the baseline is ready", false, true}, [3]any{r.MessageKey, r.Data["enabled"], r.Data["pending_enable"]})
 				}
-				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"[W9]synthetic-wait-model","baseline_model_key":"bad key","enable_when_ready":true}`, 0)
+				r = call(CreateFingerprintAuditTarget, http.MethodPost, `{"model_key":"[W9]synthetic-wait-model","baseline_model_key":"bad key","enabled":true,"enable_when_ready":true}`, 0)
 				assert.Equal(t, [2]any{false, "Model name {{model}} is invalid"}, [2]any{r.Success, r.MessageKey}, "only a missing baseline waits")
 				waitBaseline := &model.FpBaseline{ModelKey: "synthetic-wait-model", SourceType: fingerprint.SourceTypeOpenRouter, ReferenceId: waitRefID,
 					Status: model.FpBaselineStatusActive, CapturedAt: now, Data: model.LongText(`{"protocol":"openai_chat"}`), LogIndex: model.FpLogIndexNone}

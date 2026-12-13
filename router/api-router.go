@@ -439,6 +439,7 @@ func SetApiRouter(router *gin.Engine) {
 			fingerprintAdminRoute.POST("/vendor-keys/:source/check", controller.CheckFingerprintVendorKey)
 			fingerprintAdminRoute.GET("/site-models", controller.ListFingerprintSiteModels)
 			fingerprintAdminRoute.POST("/audit-targets/bulk", controller.BulkAddFingerprintAuditTargets)
+			fingerprintAdminRoute.POST("/audit-targets/bulk-update", controller.BulkUpdateFingerprintAuditTargets)
 			fingerprintAdminRoute.POST("/audit-targets/enable-ready", controller.EnableReadyFingerprintAuditTargets)
 			fingerprintAdminRoute.GET("/catalog/models", controller.SearchFingerprintCatalog)
 			fingerprintAdminRoute.POST("/quick-setup/propose", controller.ProposeFingerprintQuickSetup)

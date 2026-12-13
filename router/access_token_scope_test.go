@@ -613,7 +613,7 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 			t.Errorf("%s has rule kind %s", key, rule.Kind())
 		}
 	}
-	assert.Equal(t, 87, routes, "15 phase-1, 52 phase-2 and 20 setup and quick-check admin routes")
+	assert.Equal(t, 88, routes, "15 phase-1, 52 phase-2, 20 setup and quick-check admin routes and the bulk update")
 	assert.ElementsMatch(t, []string{
 		"POST /api/fingerprints/admin/log/init",
 		"POST /api/fingerprints/admin/log/keys",

@@ -26,6 +26,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/fingerprint/quickcheck"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
@@ -84,6 +85,11 @@ type SiteModelName struct {
 	Channels           []SiteModelChannel `json:"channels"`
 	Restricted         bool               `json:"restricted"`
 	Target             *SiteModelTarget   `json:"target"`
+	// QuickSupported: a quick check can read the name's own claim;
+	// QuickAlias: the name says no model, so a quick check cannot vouch
+	// for it.
+	QuickSupported bool `json:"quick_supported"`
+	QuickAlias     bool `json:"quick_alias"`
 }
 
 // SiteModelChannel is a channel behind a name and the upstream model its
@@ -290,6 +296,9 @@ func buildSiteModels(group string, now int64) (SiteModelList, error) {
 	var order []string
 	for _, name := range names {
 		entry := SiteModelName{Name: name, Auditable: true, Channels: []SiteModelChannel{}, Restricted: restricted[name]}
+		nameReal, _ := RealModelOf(name, nil)
+		nameClaim := quickcheck.NewClaim(nameReal)
+		entry.QuickSupported, entry.QuickAlias = nameClaim.Supported(), nameClaim.Family == ""
 		if !TargetNameValid(name) {
 			entry.Auditable, entry.NotAuditableReason = false, SuggestionNameInvalid
 		}

@@ -466,6 +466,16 @@ func ListLatestFpQuickCheckIDs(since int64, targetIDs ...int64) ([]int64, error)
 	return ids, nil
 }
 
+// ListLatestFpQuickReadingIDs returns the id of the newest succeeded
+// site-path check per target created since since: one GROUP BY.
+func ListLatestFpQuickReadingIDs(since int64) ([]int64, error) {
+	var ids []int64
+	err := DB.Model(&FpQuickCheck{}).Where("created_at >= ? AND status = ? AND path = ?", since, FpQuickCheckStatusSucceeded, FpQuickCheckPathSite).
+		Group("target_id").Pluck("MAX(id)", &ids).Error
+	slices.Sort(ids)
+	return ids, err
+}
+
 // ListFpQuickChecksBrief returns the checks among ids without signals,
 // ordered by id.
 func ListFpQuickChecksBrief(ids []int64) ([]FpQuickCheck, error) {
@@ -618,6 +628,25 @@ func listFpQuickLastByNameTx(tx *gorm.DB, since int64) ([]FpQuickLastByName, err
 		Where("status = ? AND path = ? AND scheduled_at >= ?", FpQuickCheckStatusSucceeded, FpQuickCheckPathSite, since).
 		Group("target_id").Group("public_name").Scan(&rows).Error
 	return rows, err
+}
+
+// CountFpQuickReadingsByNameSince counts the succeeded site-path checks per
+// public name finished at or after since (one GROUP BY; the database groups
+// the names, whose fold is unique among targets).
+func CountFpQuickReadingsByNameSince(since int64) (map[string]int, error) {
+	var rows []struct {
+		PublicName string
+		N          int
+	}
+	err := DB.Model(&FpQuickCheck{}).Select("public_name, COUNT(*) AS n").
+		Where("status = ? AND path = ? AND scheduled_at >= ? AND finished_at >= ?", FpQuickCheckStatusSucceeded, FpQuickCheckPathSite,
+			since-fpQuickScheduleSlack, since).
+		Group("public_name").Scan(&rows).Error
+	out := make(map[string]int, len(rows))
+	for _, row := range rows {
+		out[row.PublicName] += row.N
+	}
+	return out, err
 }
 
 // FpQuickCheckDuration is how long a succeeded site-path check of an audit
@@ -1046,6 +1075,30 @@ func EnableFpAuditTargetsTx(tx *gorm.DB, ids []int64) (int64, error) {
 		changed += result.RowsAffected
 	}
 	return changed, nil
+}
+
+// SetFpAuditTargetsQuickCheck writes quick_check of the targets among ids
+// (one statement per 500 ids).
+func SetFpAuditTargetsQuickCheck(ids []int64, quickCheck bool) error {
+	for start := 0; start < len(ids); start += fpEasyChunk {
+		if err := DB.Model(&FpAuditTarget{}).Where("id IN ?", ids[start:min(start+fpEasyChunk, len(ids))]).
+			Updates(map[string]any{"quick_check": quickCheck, "updated_at": common.GetTimestamp()}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DisableFpAuditTargets switches deep comparison off for the targets among
+// ids and ends their wait for a baseline (one statement per 500 ids).
+func DisableFpAuditTargets(ids []int64) error {
+	for start := 0; start < len(ids); start += fpEasyChunk {
+		if err := DB.Model(&FpAuditTarget{}).Where("id IN ?", ids[start:min(start+fpEasyChunk, len(ids))]).
+			Updates(map[string]any{"enabled": false, "pending_enable": false, "updated_at": common.GetTimestamp()}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // BackfillFpAuditTargetQuickCheckTx switches quick checks on, with tx, for

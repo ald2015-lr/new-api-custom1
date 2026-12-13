@@ -2268,6 +2268,14 @@ func ListFpAuditTargetsTx(tx *gorm.DB, enabledOnly bool) ([]FpAuditTarget, error
 	return targets, err
 }
 
+// HasFpDeepAuditTargets reports whether any target has deep comparison on
+// or waiting for its baseline.
+func HasFpDeepAuditTargets() (bool, error) {
+	var ids []int64
+	err := DB.Model(&FpAuditTarget{}).Where("enabled = ? OR pending_enable = ?", true, true).Limit(1).Pluck("id", &ids).Error
+	return len(ids) > 0, err
+}
+
 // HasFpAuditTargets reports whether any audit target exists.
 func HasFpAuditTargets() (bool, error) {
 	var ids []int64

@@ -20,13 +20,18 @@ package fingerprint
 
 import (
 	"context"
+	"errors"
+	"math"
 	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+
+	"gorm.io/gorm"
 )
 
 // The admin read views of the HTTP surface (ds §4.1, dp §11.2): the system
@@ -67,6 +72,28 @@ const (
 	// anyone can read that name and its verdicts, though the user summary
 	// hides it from users who cannot call it through the target's group.
 	OverviewWarningRestrictedNamesPublicLog = "restricted_names_in_public_log"
+	// Quick checks (the default audit). quick_daily_off_master: names wait
+	// for scheduled quick checks but the master switch is off;
+	// quick_daily_off_quick: the master switch is on but
+	// quick_check_enabled is off; quick_cycle_too_long: a round of the
+	// names takes longer than results stay valid; quick_account_low: the
+	// default group's audit account holds less than three days of the quick
+	// cap; quick_price_unknown: a name in the regular checks has no known
+	// price (never scheduled); quick_mapping_differs: a name's newest site
+	// reading of the last 7 days found its channels mapping it to another
+	// model; names_not_audited: a name has no check on;
+	// deep_off_inconsistent: a mismatch confirmed by deep comparison is
+	// still shown while deep comparison is off.
+	OverviewWarningQuickDailyOffMaster = "quick_daily_off_master"
+	OverviewWarningQuickDailyOffQuick  = "quick_daily_off_quick"
+	OverviewWarningQuickCycleTooLong   = "quick_cycle_too_long"
+	OverviewWarningQuickAccountLow     = "quick_account_low"
+	OverviewWarningQuickPriceUnknown   = "quick_price_unknown"
+	OverviewWarningQuickMappingDiffers = "quick_mapping_differs"
+	OverviewWarningNamesNotAudited     = "names_not_audited"
+	OverviewWarningDeepOffInconsistent = "deep_off_inconsistent"
+	quickAccountLowDays                = 3
+	quickCoverageCheckedDays           = 7
 )
 
 // Values of AdminOverview.Fillers.
@@ -102,15 +129,43 @@ type AdminOverview struct {
 	QuickCheck        OverviewQuickCheck        `json:"quick_check"`
 	RegistrationQueue OverviewRegistrationQueue `json:"registration_queue"`
 	Setup             OverviewSetup             `json:"setup"`
+	// PublicCounts and PublicBasis count the listed names of the user page
+	// per public state and per basis; QuickCoverage is how far the quick
+	// checks reach.
+	PublicCounts  map[string]int        `json:"public_counts"`
+	PublicBasis   map[string]int        `json:"public_basis"`
+	QuickCoverage OverviewQuickCoverage `json:"quick_coverage"`
 }
 
-// OverviewQuickCheck is the daily quick-check switch and set, and the
-// checks waiting or running.
+// OverviewQuickCoverage is the reach of the quick checks: the names in the
+// regular checks a quick check can vouch for (Eligible) and those it cannot
+// (Unsupported, Alias), the eligible names never checked and out of date,
+// the names checked and the checks of the last 7 days, today's planned
+// checks, and how many days a round of the eligible names takes at the
+// last 7 days' pace.
+type OverviewQuickCoverage struct {
+	Eligible     int   `json:"eligible"`
+	Unsupported  int   `json:"unsupported"`
+	Alias        int   `json:"alias"`
+	NeverChecked int   `json:"never_checked"`
+	Stale        int   `json:"stale"`
+	Checked7d    int   `json:"checked_7d"`
+	Checks7d     int   `json:"checks_7d"`
+	PlannedToday int64 `json:"planned_today"`
+	CycleDays    int   `json:"cycle_days"`
+	FreshDays    int   `json:"fresh_days"`
+}
+
+// OverviewQuickCheck is the scheduled quick-check switch and set, the
+// checks waiting or running, how long a result stays valid and the daily
+// USD cap.
 type OverviewQuickCheck struct {
-	Enabled  bool   `json:"enabled"`
-	CheckSet string `json:"check_set"`
-	Pending  int64  `json:"pending"`
-	Running  int64  `json:"running"`
+	Enabled        bool    `json:"enabled"`
+	CheckSet       string  `json:"check_set"`
+	Pending        int64   `json:"pending"`
+	Running        int64   `json:"running"`
+	FreshDays      int     `json:"fresh_days"`
+	DailyUSDBudget float64 `json:"daily_usd_budget"`
 }
 
 // OverviewRegistrationQueue counts the queued (or starting) registrations
@@ -122,9 +177,11 @@ type OverviewRegistrationQueue struct {
 
 // OverviewSetup is the setup summary (see SetupStatus).
 type OverviewSetup struct {
-	NextStep   string `json:"next_step"`
-	QuickReady bool   `json:"quick_ready"`
-	AuditReady bool   `json:"audit_ready"`
+	NextStep     string `json:"next_step"`
+	QuickReady   bool   `json:"quick_ready"`
+	AuditReady   bool   `json:"audit_ready"`
+	DeepNextStep string `json:"deep_next_step"`
+	DeepNeeded   bool   `json:"deep_needed"`
 }
 
 // OverviewMethod is the active method version ("" for none).
@@ -152,8 +209,8 @@ type OverviewE2E struct {
 	LabOverrideActive bool   `json:"lab_override_active"`
 }
 
-// OverviewTargets counts the enabled audit targets and those whose audit
-// group has no active audit account.
+// OverviewTargets counts the targets with deep comparison on (Enabled) and
+// those of them whose audit group has no active audit account.
 type OverviewTargets struct {
 	Enabled              int `json:"enabled"`
 	WithoutActiveAccount int `json:"without_active_account"`
@@ -161,6 +218,13 @@ type OverviewTargets struct {
 	// ready; ReadyToEnable those of them whose checks pass now.
 	PendingEnable int `json:"pending_enable"`
 	ReadyToEnable int `json:"ready_to_enable"`
+	// Total counts every target; QuickOn those in the regular quick checks;
+	// DeepWaiting those whose deep comparison waits for a baseline;
+	// Unaudited those with no check on.
+	Total       int `json:"total"`
+	QuickOn     int `json:"quick_on"`
+	DeepWaiting int `json:"deep_waiting"`
+	Unaudited   int `json:"unaudited"`
 }
 
 // OverviewBudget is today's ledger of one budget pool with its caps in
@@ -226,7 +290,10 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	s := operation_setting.GetFingerprintSetting()
 	deps := CurrentDeps()
 	o := AdminOverview{Enabled: s.Enabled, PublicLogEnabled: s.PublicLogEnabled, BudgetToday: []OverviewBudget{},
-		Fillers: OverviewFillersNotConfigured, Warnings: []string{}}
+		Fillers: OverviewFillersNotConfigured, Warnings: []string{},
+		PublicCounts: map[string]int{judge.StateConsistent: 0, judge.StateInconsistent: 0, judge.StatePendingReview: 0,
+			judge.StateInsufficient: 0, PublicStateNotAudited: 0, PublicStateRelay: 0},
+		PublicBasis: map[string]int{PublicBasisDeep: 0, PublicBasisQuick: 0}}
 
 	version, err := model.GetActiveFpMethodVersion()
 	if err != nil {
@@ -290,8 +357,17 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		return o, err
 	}
 	var targets []model.FpAuditTarget
+	quickNoAccount := false
 	for i := range snapshot.targets {
 		t := &snapshot.targets[i]
+		o.Targets.Total++
+		if t.QuickCheck {
+			o.Targets.QuickOn++
+			quickNoAccount = quickNoAccount || snapshot.accounts[auditGroup(t)] == nil
+		}
+		if !t.QuickCheck && !t.Enabled && !t.PendingEnable {
+			o.Targets.Unaudited++
+		}
 		if t.Enabled {
 			targets = append(targets, *t)
 			continue
@@ -304,6 +380,8 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 	}
 	o.Targets.Enabled = len(targets)
+	o.Targets.DeepWaiting = o.Targets.PendingEnable
+	deepNames := o.Targets.Enabled + o.Targets.PendingEnable
 	unpriced, everyNDays := false, s.AuditIntervalDays >= 2
 	relayTargets, nameInvalid := false, false
 	for i := range targets {
@@ -400,6 +478,7 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 
 	// The quick checks waiting or running, and the registration queue.
 	o.QuickCheck.Enabled, o.QuickCheck.CheckSet = s.QuickCheckEnabled, s.QuickCheckSet
+	o.QuickCheck.FreshDays, o.QuickCheck.DailyUSDBudget = s.QuickCheckFreshDays, s.QuickCheckDailyUSDBudget
 	quickCounts, err := model.CountFpQuickChecksByStatus([]string{model.FpQuickCheckStatusPending, model.FpQuickCheckStatusRunning})
 	if err != nil {
 		return o, err
@@ -436,31 +515,128 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	if err != nil {
 		return o, err
 	}
-	setup, err := setupSummaryOf(s, deps, snapshot.accounts[auditDefaultGroup], o.Method, o.Log.Initialized)
+	setup, err := setupSummaryOf(s, deps, snapshot.accounts[auditDefaultGroup], o.Method, o.Log.Initialized, deepNames > 0)
 	if err != nil {
 		return o, err
 	}
-	o.Setup = OverviewSetup{NextStep: setup.NextStep, QuickReady: setup.QuickReady, AuditReady: setup.AuditReady}
+	o.Setup = OverviewSetup{NextStep: setup.NextStep, QuickReady: setup.QuickReady, AuditReady: setup.AuditReady,
+		DeepNextStep: setup.DeepNextStep, DeepNeeded: setup.DeepNeeded}
 
-	// A missing base URL is no problem while a lab origin overrides it.
+	// The user page as users see it.
+	list, err := PublicModelSummaries(now)
+	if err != nil {
+		return o, err
+	}
+	deepOffInconsistent := false
+	for _, item := range list.Items {
+		o.PublicCounts[item.State]++
+		if item.Basis != "" {
+			o.PublicBasis[item.Basis]++
+		}
+		deepOffInconsistent = deepOffInconsistent || item.Basis == PublicBasisDeep && !item.Deep && item.State == judge.StateInconsistent
+	}
+
+	// The reach of the quick checks.
+	histories, err := quickHistories(now, snapshot.targets, s)
+	if err != nil {
+		return o, err
+	}
+	checked, err := model.CountFpQuickReadingsByNameSince(now - quickCoverageCheckedDays*budgetDaySeconds)
+	if err != nil {
+		return o, err
+	}
+	if o.QuickCoverage.PlannedToday, err = model.CountFpQuickChecksPlannedOfDay(day); err != nil {
+		return o, err
+	}
+	o.QuickCoverage.FreshDays = s.QuickCheckFreshDays
+	priceUnknown, mappingDiffers := false, false
+	seen := map[string]bool{}
+	for i := range snapshot.targets {
+		t := &snapshot.targets[i]
+		h := histories[t.PublicName]
+		if !seen[t.PublicName] && checked[t.PublicName] > 0 {
+			o.QuickCoverage.Checked7d++
+			o.QuickCoverage.Checks7d += checked[t.PublicName]
+		}
+		seen[t.PublicName] = true
+		if n := len(h.rows); n > 0 && h.rows[n-1].reading == model.FpQuickReadingMappingDiffers && now-h.rows[n-1].at < quickCoverageCheckedDays*budgetDaySeconds {
+			mappingDiffers = true
+		}
+		if !t.QuickCheck {
+			continue
+		}
+		switch h.kind {
+		case quickNameAlias:
+			o.QuickCoverage.Alias++
+			continue
+		case quickNameUnsupported:
+			o.QuickCoverage.Unsupported++
+			continue
+		}
+		o.QuickCoverage.Eligible++
+		if h.lastSuccess == 0 {
+			o.QuickCoverage.NeverChecked++
+		}
+		if h.state.Reason == QuickReasonStale {
+			o.QuickCoverage.Stale++
+		}
+		if !priceUnknown {
+			price, err := deps.sitePrice(t.PublicName, auditGroup(t), snapshot.accounts[auditGroup(t)])
+			if err != nil {
+				return o, err
+			}
+			priceUnknown = price.Basis == SitePriceUnknown
+		}
+	}
+	if o.QuickCoverage.Eligible > 0 {
+		perDay := max(1, float64(o.QuickCoverage.Checks7d)/quickCoverageCheckedDays)
+		o.QuickCoverage.CycleDays = int(math.Ceil(float64(o.QuickCoverage.Eligible) / perDay))
+	}
+	accountLow := false
+	if account := snapshot.accounts[auditDefaultGroup]; account != nil && o.Targets.QuickOn > 0 {
+		user, err := model.GetUserById(account.UserId, false)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return o, err
+		}
+		balance := 0.0
+		if user != nil {
+			balance = float64(user.Quota) / common.QuotaPerUnit
+		}
+		accountLow = balance < quickAccountLowDays*caps.Quick.USD
+	}
+	listedNames := o.Targets.QuickOn > 0 || deepNames > 0
+	quickNames := o.Targets.QuickOn > 0
+	deep := deepNames > 0
+
+	// A missing base URL is no problem while a lab origin overrides it. The
+	// warnings about deep comparison only show while a name has it on or
+	// waiting.
 	for _, w := range []struct {
 		on   bool
 		code string
 	}{
-		{!o.Method.HasAuditSuite, OverviewWarningMethodWithoutAudit},
-		{!o.Log.Initialized, OverviewWarningLogNotInitialized},
-		{!o.E2E.BaseURLConfigured && !o.E2E.LabOverrideActive, OverviewWarningE2EBaseURLMissing},
-		{o.Targets.WithoutActiveAccount > 0, OverviewWarningNoAuditAccount},
-		{o.Baselines.Stale > 0, OverviewWarningBaselineStale},
-		{o.Fillers == OverviewFillersNotConfigured, OverviewWarningFillersNotConfigured},
-		{anchorOverdue, OverviewWarningAnchorOverdue},
-		{o.LineupReviewsPending > 0, OverviewWarningLineupReviewPending},
+		{deep && !o.Method.HasAuditSuite, OverviewWarningMethodWithoutAudit},
+		{deep && !o.Log.Initialized, OverviewWarningLogNotInitialized},
+		{listedNames && !o.E2E.BaseURLConfigured && !o.E2E.LabOverrideActive, OverviewWarningE2EBaseURLMissing},
+		{o.Targets.WithoutActiveAccount > 0 || quickNoAccount, OverviewWarningNoAuditAccount},
+		{deep && o.Baselines.Stale > 0, OverviewWarningBaselineStale},
+		{deep && o.Fillers == OverviewFillersNotConfigured, OverviewWarningFillersNotConfigured},
+		{deep && anchorOverdue, OverviewWarningAnchorOverdue},
+		{deep && o.LineupReviewsPending > 0, OverviewWarningLineupReviewPending},
 		{!reachable, OverviewWarningRootNoticeUnreachable},
-		{unpriced, OverviewWarningReferenceUnpriced},
-		{everyNDays && !hasInterval, OverviewWarningIntervalNeedsMethod},
+		{deep && unpriced, OverviewWarningReferenceUnpriced},
+		{deep && everyNDays && !hasInterval, OverviewWarningIntervalNeedsMethod},
 		{s.PublicLogEnabled && relayTargets, OverviewWarningRelayPublicLog},
 		{nameInvalid, OverviewWarningTargetNameInvalid},
 		{restrictedInLog, OverviewWarningRestrictedNamesPublicLog},
+		{quickNames && !s.Enabled, OverviewWarningQuickDailyOffMaster},
+		{quickNames && s.Enabled && !s.QuickCheckEnabled, OverviewWarningQuickDailyOffQuick},
+		{o.QuickCoverage.Eligible > 0 && o.QuickCoverage.CycleDays > s.QuickCheckFreshDays, OverviewWarningQuickCycleTooLong},
+		{accountLow, OverviewWarningQuickAccountLow},
+		{priceUnknown, OverviewWarningQuickPriceUnknown},
+		{mappingDiffers, OverviewWarningQuickMappingDiffers},
+		{o.Targets.Unaudited > 0, OverviewWarningNamesNotAudited},
+		{deepOffInconsistent, OverviewWarningDeepOffInconsistent},
 	} {
 		if w.on {
 			o.Warnings = append(o.Warnings, w.code)
