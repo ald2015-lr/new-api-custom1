@@ -35,11 +35,15 @@ let captchaCount = 0
 let resetReplies: (() => Promise<ApiReply>)[] = []
 
 const cooldownMessage =
-  'A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.'
+  'A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. Every link in these emails works once, for {{minutes}} minutes after it was sent.'
 const dailyLimitMessage =
-  'Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.'
-const sentNote =
-  'If an account uses this address, the email can take a few minutes to arrive. Check your spam folder too. If you get several, use the newest one: earlier links stop working.'
+  'Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. Every link in them works once, for {{minutes}} minutes after it was sent.'
+const dailyLimitText =
+  'Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. Every link in them works once, for 30 minutes after it was sent.'
+
+function sentNote(minutes: number) {
+  return `If an account uses this address, the email can take a few minutes to arrive. Check your spam folder too. Every link works once, for ${minutes} minutes after it was sent; earlier emails keep working until then.`
+}
 
 function captchaImage(index: number) {
   return `data:image/png;base64,captcha-${index}`
@@ -54,7 +58,7 @@ function cooldownReply(seconds: number): ApiReply {
       message:
         'A password reset email was requested for this address recently.',
       message_key: cooldownMessage,
-      message_params: { seconds },
+      message_params: { seconds, minutes: 30 },
     },
   }
 }
@@ -67,6 +71,7 @@ function dailyLimitReply(seconds: number): ApiReply {
       wait_seconds: seconds,
       message: 'Too many password reset emails were requested.',
       message_key: dailyLimitMessage,
+      message_params: { minutes: 30 },
     },
   }
 }
@@ -235,7 +240,7 @@ it.each([
   }
 )
 
-it('shows a cooldown with the spam folder and newest link hints and counts down on the button without a toast', async () => {
+it('shows a cooldown with the spam folder and link validity hints and counts down on the button without a toast', async () => {
   const user = userEvent.setup()
   const error = vi.spyOn(toast, 'error')
   mockGet()
@@ -247,7 +252,7 @@ it('shows a cooldown with the spam folder and newest link hints and counts down 
 
   const alert = await screen.findByRole('alert')
   expect(alert).toHaveTextContent(
-    'Please wait 95 seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.'
+    'Please wait 95 seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. Every link in these emails works once, for 30 minutes after it was sent.'
   )
   expect(
     screen.getByRole('button', { name: /Resend \(9[45]s\)/ })
@@ -270,7 +275,7 @@ it('holds the button for the address the daily limit refused, whatever its case 
   await requestReset(user, 'user@example.com')
 
   const alert = await screen.findByRole('alert')
-  expect(alert).toHaveTextContent(dailyLimitMessage)
+  expect(alert).toHaveTextContent(dailyLimitText)
   expect(alert).toHaveTextContent(
     'You can request another reset email for this address after 2026-11-20 12:00.'
   )
@@ -284,7 +289,7 @@ it('holds the button for the address the daily limit refused, whatever its case 
   await user.clear(email)
   await user.type(email, '  USER@Example.com ')
   expect(submit).toBeDisabled()
-  expect(screen.getByRole('alert')).toHaveTextContent(dailyLimitMessage)
+  expect(screen.getByRole('alert')).toHaveTextContent(dailyLimitText)
 
   await user.clear(email)
   await user.type(email, 'other@example.com')
@@ -300,12 +305,14 @@ it('keeps the spam folder note after a sent email clears the form, and waits for
   await renderForm({
     password_reset_captcha: true,
     password_reset_email_cooldown: 120,
+    password_reset_link_valid_minutes: 45,
   })
   await findCaptchaImage(1)
 
   await requestReset(user, 'user@example.com')
 
-  expect(await screen.findByRole('alert')).toHaveTextContent(sentNote)
+  // The note states the link validity the site uses.
+  expect(await screen.findByRole('alert')).toHaveTextContent(sentNote(45))
   expect(screen.getByLabelText('Email')).toHaveValue('')
   expect(
     screen.getByRole('button', { name: /Resend \((29|30)s\)/ })
@@ -353,7 +360,8 @@ it('drops the cooldown notice once its wait has passed and keeps the delivery hi
   await waitFor(() =>
     expect(screen.getByRole('alert')).not.toHaveTextContent('95 seconds')
   )
-  expect(screen.getByRole('alert')).toHaveTextContent(sentNote)
+  // Without the status field (an older server), the default validity.
+  expect(screen.getByRole('alert')).toHaveTextContent(sentNote(30))
   await user.type(screen.getByRole('textbox', { name: 'Captcha' }), '7')
   expect(screen.getByRole('button', { name: /Send reset email/ })).toBeEnabled()
 })

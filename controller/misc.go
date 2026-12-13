@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -102,6 +100,9 @@ func GetStatus(c *gin.Context) {
 		"default_use_auto_group":        setting.DefaultUseAutoGroup,
 
 		"password_login_encryption_enabled": common.PasswordLoginEncryptionEnabled,
+
+		// Minutes a reset link works after it is sent (fork).
+		"password_reset_link_valid_minutes": passwordResetLinkValidMinutes(),
 
 		"usd_exchange_rate": operation_setting.USDExchangeRate,
 		"price":             operation_setting.Price,
@@ -331,35 +332,8 @@ func SendPasswordResetEmail(c *gin.Context) {
 		logger.LogWarn(c.Request.Context(), common.LogText("skip password reset email for %s: the stored address differs", email))
 		request.outcome, request.detail = "send_failed", "lookup_error"
 	case err == nil:
-		// The token is keyed and the link built with the stored address (the
-		// same as email here), and the mail goes to the address on file.
-		storedEmail := model.NormalizeEmail(user.Email)
-		request.user, request.outcome = user, "sent"
-		code := common.GenerateVerificationCode(0)
-		common.RegisterVerificationCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
-		link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", system_setting.ServerAddress, url.QueryEscape(storedEmail), url.QueryEscape(code))
-		lang := user.GetSetting().Language
-		if lang == "" {
-			lang = i18n.StatedLang(c)
-		}
-		systemName := map[string]any{"SystemName": common.SystemName}
-		linkParams := map[string]any{"Link": link}
-		subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
-		content := fmt.Sprintf("<p>%s</p>"+
-			"<p>%s</p>"+
-			"<p>%s </p>"+
-			"<p>%s</p>",
-			i18n.Translate(lang, i18n.MsgEmailPasswordResetGreeting, systemName),
-			i18n.Translate(lang, i18n.MsgEmailPasswordResetLink, linkParams),
-			i18n.Translate(lang, i18n.MsgEmailPasswordResetLinkFallback, linkParams),
-			i18n.Translate(lang, i18n.MsgEmailPasswordResetValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
-		// Keep the mailbox spelling on file for delivery, including legacy mixed-case local parts.
-		if err := common.SendEmail(subject, strings.TrimSpace(user.Email), content); err != nil {
-			// Revoke the undelivered code; a newer delivery may already have replaced it.
-			common.ConsumeCodeWithKey(storedEmail, code, common.PasswordResetPurpose)
-			logger.LogError(c.Request.Context(), common.LogText("failed to send password reset email to %s: %s", storedEmail, err.Error()))
-			request.outcome, request.detail = "send_failed", "smtp_error"
-		}
+		// The link is stored for the account and mailed to the address on file.
+		sendPasswordResetLink(c, user, &request)
 	case errors.Is(err, model.ErrEmailNotFound):
 		request.outcome = "not_registered"
 	default:
@@ -380,44 +354,8 @@ type PasswordResetRequest struct {
 	Token string `json:"token"`
 }
 
-// ResetPassword completes a reset through the email link. Each request
-// writes one audit row; success also ends the login lock of the account.
+// ResetPassword completes a reset through the email link
+// (redeemPasswordResetLink in password_reset_link.go).
 func ResetPassword(c *gin.Context) {
-	var req PasswordResetRequest
-	err := common.DecodeJson(c.Request.Body, &req)
-	if err != nil {
-		common.ApiError(c, err)
-		recordPasswordResetAudit(c, model.NormalizeEmail(req.Email), nil, "invalid_request")
-		return
-	}
-	req.Email = model.NormalizeEmail(req.Email)
-	if req.Email == "" || req.Token == "" {
-		common.ApiErrorT(c, "Invalid parameters")
-		recordPasswordResetAudit(c, req.Email, nil, "invalid_request")
-		return
-	}
-	if !common.ConsumeCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose) {
-		common.ApiErrorT(c, "Password reset link is invalid or has expired")
-		recordPasswordResetAudit(c, req.Email, nil, "invalid_link")
-		return
-	}
-	password := common.GenerateVerificationCode(12)
-	user, err := model.ResetUserPasswordByEmailUser(req.Email, password)
-	if err != nil {
-		if errors.Is(err, model.ErrEmailNotFound) || errors.Is(err, model.ErrEmailAmbiguous) {
-			common.ApiErrorT(c, "Password reset link is invalid or has expired")
-			recordPasswordResetAudit(c, req.Email, nil, "invalid_link")
-			return
-		}
-		common.ApiError(c, err)
-		recordPasswordResetAudit(c, req.Email, nil, "server_error")
-		return
-	}
-	middleware.ClearLoginLockout(c.Request.Context(), user.Id, user.Username, user.Email)
-	recordPasswordResetAudit(c, req.Email, user, "")
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    password,
-	})
+	redeemPasswordResetLink(c)
 }

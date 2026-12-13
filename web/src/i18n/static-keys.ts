@@ -1079,13 +1079,23 @@ export const STATIC_I18N_KEYS = [
   'Disabled automatically for invite abuse: {{invite_count}} invited users and none of them has recharged',
   'Disabled automatically for invite abuse: the {{invite_count}} users invited by user ID {{inviter_id}} have not recharged',
   // Password reset and login protection: server messages (message_key).
-  'A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.',
-  'Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. If you get several, use the newest one: earlier links stop working.',
+  'A password reset email was requested for this address recently. Please wait {{seconds}} seconds and try again. The email can take a few minutes to arrive and may be in your spam folder. Every link in these emails works once, for {{minutes}} minutes after it was sent.',
+  'Too many password reset emails were requested for this address in the last 24 hours. Please try again later or contact the administrator. Emails already sent can take a few minutes to arrive and may be in your spam folder. Every link in them works once, for {{minutes}} minutes after it was sent.',
+  // Answers to a reset link that cannot be used (POST /api/user/reset).
+  'This password reset link has expired. Please request a new reset email.',
+  'This password reset link has already been used, so the password was already reset. If you did not save the new password, request a new reset email.',
+  'The password was already reset with another reset link, so this link no longer works. If you did not save the new password, request a new reset email.',
+  'This password reset link no longer works because the account password was changed after it was sent. Request a new reset email if you still need one.',
+  'This password reset link was replaced by newer reset emails. Use the link in one of the newest emails.',
+  'The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.',
+  "This password reset link is invalid. Open the link from the reset email again, or copy the whole link into the browser's address bar. If it still fails, request a new reset email.",
+  'The password could not be reset because of a server error. The link still works: try again in a moment.',
   'Too many failed sign-in attempts. Please try again in {{minutes}} minutes or reset your password.',
   // Option range messages shared with the settings form, user management
   // texts and audit templates and event names used through variables.
   'Password reset email cooldown must be an integer between 30 and 3600 seconds',
   'Password reset email limit must be an integer between 1 and 100 per day',
+  'Password reset link validity must be an integer between 5 and 120 minutes',
   'Login lockout failure count must be an integer between 3 and 100',
   'Login lockout duration must be an integer between 1 and 1440 minutes',
   'Verify to unlock login',

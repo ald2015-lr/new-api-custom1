@@ -69,6 +69,32 @@ type SystemInfoSectionProps = {
   defaultValues: SystemInfoFormValues
 }
 
+/**
+ * Says so when the server address names another site than the one the
+ * administrator uses now: reset links, OAuth callbacks and passkeys follow
+ * the server address, so a value copied from another site sends every
+ * emailed reset link there, where its token does not exist.
+ */
+function ServerAddressOriginWarning(props: { address?: string }) {
+  const { t } = useTranslation()
+  const address = props.address?.trim().replace(/\/+$/, '') ?? ''
+  let origin: string
+  try {
+    origin = new URL(address).origin
+  } catch {
+    return null
+  }
+  if (origin === window.location.origin) return null
+  return (
+    <p className='text-warning text-sm' role='status'>
+      {t(
+        'This differs from the address you are using now ({{origin}}). Password reset emails, OAuth callbacks and passkeys use the server address, so links in emails will open {{address}}.',
+        { origin: window.location.origin, address }
+      )}
+    </p>
+  )
+}
+
 function normalizeValue(value: unknown): string {
   if (value === undefined || value === null) return ''
   return typeof value === 'string' ? value : String(value)
@@ -187,6 +213,7 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
                         'The public URL of your server, used for OAuth callbacks, webhooks, and other external integrations'
                       )}
                     </FormDescription>
+                    <ServerAddressOriginWarning address={field.value} />
                     <FormMessage />
                   </FormItem>
                 )}

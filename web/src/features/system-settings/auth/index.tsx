@@ -74,6 +74,7 @@ const defaultAuthSettings: AuthSettings = {
   PasswordResetEmailLimitEnabled: true,
   PasswordResetEmailCooldownSeconds: 120,
   PasswordResetEmailDailyMax: 5,
+  PasswordResetLinkValidMinutes: 30,
   LoginCaptchaEnabled: true,
   LoginLockoutEnabled: true,
   LoginLockoutMaxFailures: 10,

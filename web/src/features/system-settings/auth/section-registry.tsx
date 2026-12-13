@@ -125,6 +125,7 @@ const AUTH_SECTIONS = [
           PasswordResetEmailCooldownSeconds:
             settings.PasswordResetEmailCooldownSeconds,
           PasswordResetEmailDailyMax: settings.PasswordResetEmailDailyMax,
+          PasswordResetLinkValidMinutes: settings.PasswordResetLinkValidMinutes,
           LoginCaptchaEnabled: settings.LoginCaptchaEnabled,
           LoginLockoutEnabled: settings.LoginLockoutEnabled,
           LoginLockoutMaxFailures: settings.LoginLockoutMaxFailures,
