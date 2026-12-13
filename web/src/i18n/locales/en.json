@@ -3394,7 +3394,6 @@
     "Fetching upstream prices...": "Fetching upstream prices...",
     "Fetching upstream ratios...": "Fetching upstream ratios...",
     "Fetching...": "Fetching...",
-    "Fewer Anlas than one paid V5 image ({{anlas}} Anlas)": "Fewer Anlas than one paid V5 image ({{anlas}} Anlas)",
     "field": "field",
     "Field": "Field",
     "Field {{field}} must be between {{min}} and {{max}}": "Field {{field}} must be between {{min}} and {{max}}",
@@ -9535,6 +9534,8 @@
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Account read failed: {{keys}} key(s) on {{channels}} channel(s)",
     "Account read failed": "Account read failed",
     "V5 used up or low, subscription inactive, or read failed": "V5 used up or low, subscription inactive, or read failed",
-    "V5 urgency": "V5 urgency"
+    "V5 urgency": "V5 urgency",
+    "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas",
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas"
   }
 }

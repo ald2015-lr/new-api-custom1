@@ -146,12 +146,18 @@ export function novelAIReadError(
  * details: the V5 allowance (V5 images only; V4.5 and older at the basic
  * size never use it), whether V5 images are free now and when they are
  * expected back, the Anlas, the subscription and when it was read. masked
- * hides the figures; locale must already be an Intl locale.
+ * hides the figures; locale must already be an Intl locale; anlasLowBelow,
+ * when known, is what one V5 image at the basic size costs in Anlas.
  */
 export function describeNovelAIKey(
   key: NovelAIKeyView,
   t: Translate,
-  options: { locale?: string; masked?: boolean; now: number }
+  options: {
+    locale?: string
+    masked?: boolean
+    now: number
+    anlasLowBelow?: number
+  }
 ): string[] {
   const figure = (value: number) =>
     options.masked ? '••••' : formatNumber(value, options.locale)
@@ -236,11 +242,26 @@ export function describeNovelAIKey(
       })
     )
   }
-  if (key.anlas_low && key.anlas != null) {
+  // The key's own Anlas are what is left; the price, when known, is named
+  // as the price.
+  if (key.anlas_low && key.anlas != null && options.anlasLowBelow != null) {
     lines.push(
-      t('Fewer Anlas than one paid V5 image ({{anlas}} Anlas)', {
-        anlas: figure(key.anlas),
-      })
+      t(
+        'Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas',
+        {
+          anlas: figure(key.anlas),
+          price: formatNumber(options.anlasLowBelow, options.locale),
+        }
+      )
+    )
+  } else if (key.anlas_low && key.anlas != null) {
+    lines.push(
+      t(
+        'Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas',
+        {
+          anlas: figure(key.anlas),
+        }
+      )
     )
   }
   if (key.expires_at) {

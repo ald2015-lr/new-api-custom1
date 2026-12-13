@@ -263,6 +263,28 @@ describe('the channel list cell', () => {
     expect(screen.getByText('Read failed')).toBeInTheDocument()
   })
 
+  test('a low-Anlas key names its own Anlas as what is left, not as the price', async () => {
+    const user = userEvent.setup()
+    renderCell(
+      novelAIChannel(
+        summaryOf({
+          ...ownerKey,
+          state: 'used_up',
+          anlas: 12,
+          anlas_low: true,
+          usage: { percent: 0, purchased_percent: 0, negative: true },
+        })
+      )
+    )
+
+    await user.hover(screen.getByText('V5 used up'))
+    expect(
+      await screen.findByText(
+        'Only 12 Anlas left, not enough for one V5 image paid with Anlas'
+      )
+    ).toBeInTheDocument()
+  })
+
   test('a used-up key shows when it is expected back and that its Anlas are low', () => {
     renderCell(
       novelAIChannel(
@@ -979,6 +1001,24 @@ describe('the NovelAI account dialog', () => {
     const failure = await screen.findByText(/^Last read failed:/)
     expect(failure).toHaveClass('wrap-anywhere')
     expect(failure.closest('td')).toHaveClass('whitespace-normal')
+  })
+
+  test('a low-Anlas key in the details names the price of one V5 image apart from its Anlas', async () => {
+    const poor: NovelAIKeyView = {
+      ...ownerKey,
+      state: 'used_up',
+      anlas: 12,
+      anlas_low: true,
+      usage: { percent: 0, purchased_percent: 0, negative: true },
+    }
+    mockDetail(detailOf([poor]))
+    renderDialog(novelAIChannel(summaryOf(poor)))
+
+    expect(
+      await screen.findByText(
+        'Only 12 Anlas left; a V5 image at the basic size paid with Anlas costs 30 Anlas'
+      )
+    ).toBeInTheDocument()
   })
 
   test('an answer of another shape reads as not read yet, not as an error', async () => {

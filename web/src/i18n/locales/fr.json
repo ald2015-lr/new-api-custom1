@@ -3394,7 +3394,6 @@
     "Fetching upstream prices...": "Récupération des prix amont...",
     "Fetching upstream ratios...": "Récupération des ratios amont...",
     "Fetching...": "Récupération…",
-    "Fewer Anlas than one paid V5 image ({{anlas}} Anlas)": "Moins d'Anlas qu'une image V5 payante ({{anlas}} Anlas)",
     "field": "champ",
     "Field": "Champ",
     "Field {{field}} must be between {{min}} and {{max}}": "Le champ {{field}} doit être compris entre {{min}} et {{max}}",
@@ -9535,6 +9534,8 @@
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Échec de lecture du compte : {{keys}} clé(s) sur {{channels}} canal(aux)",
     "Account read failed": "Échec de lecture du compte",
     "V5 used up or low, subscription inactive, or read failed": "V5 épuisé ou faible, abonnement inactif ou échec de lecture",
-    "V5 urgency": "Urgence V5"
+    "V5 urgency": "Urgence V5",
+    "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Plus que {{anlas}} Anlas, pas assez pour une image V5 payée en Anlas",
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Plus que {{anlas}} Anlas ; une image V5 de taille de base payée en Anlas coûte {{price}} Anlas"
   }
 }

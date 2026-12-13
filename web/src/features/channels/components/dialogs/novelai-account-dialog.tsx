@@ -276,6 +276,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
         locale,
         masked: !sensitiveVisible,
         now,
+        anlasLowBelow: detail?.thresholds.anlas_low_below,
       }).map((line) => (
         <li key={line} className='wrap-anywhere'>
           {line}

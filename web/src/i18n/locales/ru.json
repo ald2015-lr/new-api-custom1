@@ -3394,7 +3394,6 @@
     "Fetching upstream prices...": "Получение цен провайдера...",
     "Fetching upstream ratios...": "Загрузка коэффициентов upstream...",
     "Fetching...": "Загрузка…",
-    "Fewer Anlas than one paid V5 image ({{anlas}} Anlas)": "Anlas меньше, чем стоит одно платное изображение V5 ({{anlas}} Anlas)",
     "field": "поле",
     "Field": "Поле",
     "Field {{field}} must be between {{min}} and {{max}}": "Поле {{field}} должно быть от {{min}} до {{max}}",
@@ -9535,6 +9534,8 @@
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "Не удалось прочитать аккаунт — каналов: {{channels}}, ключей: {{keys}}",
     "Account read failed": "Не удалось прочитать аккаунт",
     "V5 used up or low, subscription inactive, or read failed": "V5 исчерпан или на исходе, подписка неактивна или ошибка чтения",
-    "V5 urgency": "Срочность V5"
+    "V5 urgency": "Срочность V5",
+    "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Осталось всего {{anlas}} Anlas — не хватит на одно изображение V5 за Anlas",
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Осталось всего {{anlas}} Anlas; изображение V5 базового размера за Anlas стоит {{price}} Anlas"
   }
 }

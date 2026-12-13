@@ -3394,7 +3394,6 @@
     "Fetching upstream prices...": "上流価格を取得中...",
     "Fetching upstream ratios...": "アップストリーム比率をフェッチ中...",
     "Fetching...": "取得中…",
-    "Fewer Anlas than one paid V5 image ({{anlas}} Anlas)": "有料の V5 画像 1 枚分（{{anlas}} Anlas）に足りません",
     "field": "フィールド",
     "Field": "項目",
     "Field {{field}} must be between {{min}} and {{max}}": "フィールド {{field}} は {{min}} から {{max}} の範囲で指定してください",
@@ -9535,6 +9534,8 @@
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} 個のチャネル（キー {{keys}} 個）でアカウントの取得に失敗",
     "Account read failed": "アカウントの取得に失敗",
     "V5 used up or low, subscription inactive, or read failed": "V5 枠切れ・残りわずか・サブスク無効・取得失敗",
-    "V5 urgency": "V5 の緊急度"
+    "V5 urgency": "V5 の緊急度",
+    "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "残り {{anlas}} Anlas で、Anlas 払いの V5 画像 1 枚分に足りません",
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "残り {{anlas}} Anlas。基本サイズの V5 画像を Anlas で払うと 1 枚 {{price}} Anlas です"
   }
 }

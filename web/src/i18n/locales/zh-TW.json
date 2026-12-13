@@ -3394,7 +3394,6 @@
     "Fetching upstream prices...": "正在獲取上游價格...",
     "Fetching upstream ratios...": "正在獲取上游比例...",
     "Fetching...": "正在取得…",
-    "Fewer Anlas than one paid V5 image ({{anlas}} Anlas)": "Anlas 不夠付一張按 Anlas 計價的 V5 圖片（{{anlas}} Anlas）",
     "field": "欄位",
     "Field": "欄位",
     "Field {{field}} must be between {{min}} and {{max}}": "欄位 {{field}} 必須介於 {{min}} 和 {{max}} 之間",
@@ -9535,6 +9534,8 @@
     "Account read failed: {{keys}} key(s) on {{channels}} channel(s)": "{{channels}} 個渠道（{{keys}} 個 KEY）帳號讀取失敗",
     "Account read failed": "帳號讀取失敗",
     "V5 used up or low, subscription inactive, or read failed": "V5 額度用完或不足、訂閱失效、讀取失敗",
-    "V5 urgency": "V5 緊急程度"
+    "V5 urgency": "V5 緊急程度",
+    "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "僅剩 {{anlas}} Anlas，不夠付一張按 Anlas 計價的 V5 圖片",
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "僅剩 {{anlas}} Anlas，不夠付一張按 Anlas 計價的 V5 圖片（基礎規格每張 {{price}} Anlas）"
   }
 }
