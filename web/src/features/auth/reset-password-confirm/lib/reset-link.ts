@@ -25,16 +25,11 @@ import {
 
 // Answers to a reset link that can no longer be used. Any other failure
 // (network, server error, rate limit) leaves the link usable for a retry.
-export const PASSWORD_RESET_LINK_EXPIRED = 'PASSWORD_RESET_LINK_EXPIRED'
-export const PASSWORD_RESET_LINK_USED = 'PASSWORD_RESET_LINK_USED'
-export const PASSWORD_RESET_LINK_REVOKED = 'PASSWORD_RESET_LINK_REVOKED'
-export const PASSWORD_RESET_LINK_INVALID = 'PASSWORD_RESET_LINK_INVALID'
-
 const FINAL_CODES = new Set([
-  PASSWORD_RESET_LINK_EXPIRED,
-  PASSWORD_RESET_LINK_USED,
-  PASSWORD_RESET_LINK_REVOKED,
-  PASSWORD_RESET_LINK_INVALID,
+  'PASSWORD_RESET_LINK_EXPIRED',
+  'PASSWORD_RESET_LINK_USED',
+  'PASSWORD_RESET_LINK_REVOKED',
+  'PASSWORD_RESET_LINK_INVALID',
 ])
 
 /**
@@ -53,8 +48,6 @@ export const resetPasswordSearchSchema = z.object({
         : String(value).trim() || undefined
     ),
 })
-
-export type ResetPasswordSearch = z.infer<typeof resetPasswordSearchSchema>
 
 /** Why a reset link cannot be used any more. */
 export type ResetLinkFailure = {
