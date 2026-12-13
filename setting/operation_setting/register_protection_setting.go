@@ -20,6 +20,7 @@ const (
 	PasswordResetEmailLimitEnabledKey    = "PasswordResetEmailLimitEnabled"
 	PasswordResetEmailCooldownSecondsKey = "PasswordResetEmailCooldownSeconds"
 	PasswordResetEmailDailyMaxKey        = "PasswordResetEmailDailyMax"
+	PasswordResetLinkValidMinutesKey     = "PasswordResetLinkValidMinutes"
 	LoginCaptchaEnabledKey               = "LoginCaptchaEnabled"
 	LoginLockoutEnabledKey               = "LoginLockoutEnabled"
 	LoginLockoutMaxFailuresKey           = "LoginLockoutMaxFailures"
@@ -34,12 +35,15 @@ const (
 )
 
 // Accepted ranges of the password reset email limit (the daily maximum counts
-// over a rolling 24 hours) and of the login lockout (the lock lasts as long
-// as the window in which failures are counted).
+// over a rolling 24 hours), of the reset link validity, and of the login
+// lockout (the lock lasts as long as the window in which failures are
+// counted).
 const (
 	PasswordResetEmailCooldownMinSeconds = 30
 	PasswordResetEmailCooldownMaxSeconds = 3600
 	PasswordResetEmailDailyMaxLimit      = 100
+	PasswordResetLinkValidMinMinutes     = 5
+	PasswordResetLinkValidMaxMinutes     = 120
 	LoginLockoutMinFailures              = 3
 	LoginLockoutMaxFailuresLimit         = 100
 	LoginLockoutMaxMinutes               = 1440
@@ -74,6 +78,11 @@ func ValidateRegisterProtectionOption(key string, value string) error {
 		count, err := strconv.Atoi(value)
 		if err != nil || count < 1 || count > PasswordResetEmailDailyMaxLimit {
 			return common.NewMessage("Password reset email limit must be an integer between 1 and 100 per day")
+		}
+	case PasswordResetLinkValidMinutesKey:
+		minutes, err := strconv.Atoi(value)
+		if err != nil || minutes < PasswordResetLinkValidMinMinutes || minutes > PasswordResetLinkValidMaxMinutes {
+			return common.NewMessage("Password reset link validity must be an integer between 5 and 120 minutes")
 		}
 	case LoginLockoutMaxFailuresKey:
 		count, err := strconv.Atoi(value)

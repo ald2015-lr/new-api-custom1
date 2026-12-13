@@ -100,10 +100,13 @@ var RegisterIPRateLimitMinutes = 15
 // refuse password login for an account (or a typed name) for
 // LoginLockoutMinutes after LoginLockoutMaxFailures wrong passwords within
 // that many minutes. All are on by default and none depends on Turnstile.
+// PasswordResetLinkValidMinutes is how long an emailed reset link works
+// after it is sent (each link works once; the expiry is fixed at sending).
 var PasswordResetCaptchaEnabled = true
 var PasswordResetEmailLimitEnabled = true
 var PasswordResetEmailCooldownSeconds = 120
 var PasswordResetEmailDailyMax = 5
+var PasswordResetLinkValidMinutes = 30
 var LoginCaptchaEnabled = true
 var LoginLockoutEnabled = true
 var LoginLockoutMaxFailures = 10

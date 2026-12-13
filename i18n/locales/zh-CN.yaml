@@ -146,6 +146,8 @@ email.password_reset.greeting: "您好，你正在进行{{.SystemName}}密码重
 email.password_reset.link: "点击 <a href='{{.Link}}'>此处</a> 进行密码重置。"
 email.password_reset.link_fallback: "如果链接无法点击，请尝试点击下面的链接或将其复制到浏览器中打开：<br> {{.Link}}"
 email.password_reset.validity: "重置链接 {{.Minutes}} 分钟内有效，如果不是本人操作，请忽略。"
+email.password_reset.single_use: "链接只能使用一次。之前收到的重置邮件在过期前仍然可以使用；用其中任何一封重置密码后，其余链接随即失效。"
+email.password_reset.next_step: "在页面上确认后会显示一次新密码，请在离开页面前保存好。"
 email.binding.subject: "{{.SystemName}}邮箱绑定确认"
 email.binding.new_intro: "请确认将此邮箱地址绑定到您的账户。"
 email.binding.old_intro: "您的账户正在申请更换邮箱地址，请确认替换当前邮箱。"

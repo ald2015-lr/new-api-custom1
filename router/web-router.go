@@ -18,6 +18,9 @@ const defaultWebDistPath = "web/dist"
 type WebAssets struct {
 	BuildFS   embed.FS
 	IndexPage []byte
+	// PrivateIndexPage is IndexPage without the analytics scripts, for the
+	// pages whose address carries a secret. Empty means IndexPage has none.
+	PrivateIndexPage []byte
 	// DistPath is the directory inside BuildFS that holds the built
 	// frontend; it defaults to web/dist and only tests override it.
 	DistPath string
@@ -67,8 +70,20 @@ func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.Han
 				controller.RelayNotFound(c)
 				return
 			}
+			indexPage := assets.IndexPage
+			// The SPA router matches paths without regard to case.
+			if page := strings.TrimSuffix(requestPath, "/"); strings.EqualFold(page, "/user/reset") || strings.EqualFold(page, "/reset") {
+				// The address of the reset page carries the reset token: no
+				// browser may send it to another host (the site logo, say)
+				// in a Referer header, and no analytics script may report
+				// it (GA4 and Umami send the query string by default).
+				c.Header("Referrer-Policy", "no-referrer")
+				if len(assets.PrivateIndexPage) > 0 {
+					indexPage = assets.PrivateIndexPage
+				}
+			}
 			c.Header("Cache-Control", "no-cache")
-			c.Data(http.StatusOK, "text/html; charset=utf-8", assets.IndexPage)
+			c.Data(http.StatusOK, "text/html; charset=utf-8", indexPage)
 		},
 	)
 }

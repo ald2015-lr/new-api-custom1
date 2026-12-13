@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Check, Copy } from 'lucide-react'
-import { type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -39,6 +39,8 @@ interface CopyButtonProps {
   tooltip?: string
   successTooltip?: string
   'aria-label'?: string
+  /** Called after each copy attempt with whether the text reached the clipboard */
+  onCopyResult?: (copied: boolean) => void
 }
 
 export function CopyButton({
@@ -51,6 +53,7 @@ export function CopyButton({
   tooltip,
   successTooltip,
   'aria-label': ariaLabel,
+  onCopyResult,
 }: CopyButtonProps) {
   const { t } = useTranslation()
   const { copiedText, copyToClipboard } = useCopyToClipboard({ notify: false })
@@ -65,7 +68,10 @@ export function CopyButton({
       variant={variant}
       size={size}
       className={cn('shrink-0', className)}
-      onClick={() => copyToClipboard(value)}
+      onClick={async () => {
+        const copied = await copyToClipboard(value)
+        onCopyResult?.(copied)
+      }}
       aria-label={isCopied ? copiedAriaLabel : resolvedAriaLabel}
     >
       {isCopied ? (

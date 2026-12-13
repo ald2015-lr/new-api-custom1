@@ -176,6 +176,8 @@ const (
 	MsgEmailPasswordResetLink         = "email.password_reset.link"
 	MsgEmailPasswordResetLinkFallback = "email.password_reset.link_fallback"
 	MsgEmailPasswordResetValidity     = "email.password_reset.validity"
+	MsgEmailPasswordResetSingleUse    = "email.password_reset.single_use"
+	MsgEmailPasswordResetNextStep     = "email.password_reset.next_step"
 
 	MsgEmailBindingSubject     = "email.binding.subject"
 	MsgEmailBindingNewIntro    = "email.binding.new_intro"

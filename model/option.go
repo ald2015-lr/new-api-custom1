@@ -59,6 +59,7 @@ func InitOptionMap() {
 	common.OptionMap["PasswordResetEmailLimitEnabled"] = strconv.FormatBool(common.PasswordResetEmailLimitEnabled)
 	common.OptionMap["PasswordResetEmailCooldownSeconds"] = strconv.Itoa(common.PasswordResetEmailCooldownSeconds)
 	common.OptionMap["PasswordResetEmailDailyMax"] = strconv.Itoa(common.PasswordResetEmailDailyMax)
+	common.OptionMap["PasswordResetLinkValidMinutes"] = strconv.Itoa(common.PasswordResetLinkValidMinutes)
 	common.OptionMap["LoginCaptchaEnabled"] = strconv.FormatBool(common.LoginCaptchaEnabled)
 	common.OptionMap["LoginLockoutEnabled"] = strconv.FormatBool(common.LoginLockoutEnabled)
 	common.OptionMap["LoginLockoutMaxFailures"] = strconv.Itoa(common.LoginLockoutMaxFailures)
@@ -734,6 +735,8 @@ func updateOptionMap(key string, value string) (err error) {
 		common.PasswordResetEmailCooldownSeconds, _ = strconv.Atoi(value)
 	case "PasswordResetEmailDailyMax":
 		common.PasswordResetEmailDailyMax, _ = strconv.Atoi(value)
+	case "PasswordResetLinkValidMinutes":
+		common.PasswordResetLinkValidMinutes, _ = strconv.Atoi(value)
 	case "LoginLockoutMaxFailures":
 		common.LoginLockoutMaxFailures, _ = strconv.Atoi(value)
 	case "LoginLockoutMinutes":

@@ -240,6 +240,26 @@ export function auditFieldLabel(
       return t('Was locked')
     case 'code':
       return t('Error code')
+    case 'link_id':
+      return t('Reset link ID')
+    case 'age_seconds':
+      return t('Link age (seconds)')
+    case 'valid_minutes':
+      return t('Link validity (minutes)')
+    case 'used_seconds_ago':
+      return t('Used (seconds ago)')
+    case 'revoke_reason':
+      return t('Why the link stopped working')
+    case 'link_host':
+      return t('Link host')
+    case 'request_host':
+      return t('Request host')
+    case 'token_length':
+      return t('Token length')
+    case 'cleaned':
+      return t('Extra characters removed from the link')
+    case 'post_commit_error':
+      return t('Error after the password was changed')
     default:
       return key
   }
@@ -585,7 +605,7 @@ export function buildAuditDetails(
     params.kind = params.kind === 'inviter' ? t('Inviter') : t('Invitee')
   }
   const lockStarted = params.lock_started === true
-  for (const key of ['outcome', 'reason', 'detail']) {
+  for (const key of ['outcome', 'reason', 'detail', 'revoke_reason']) {
     if (key in params) {
       params[key] = authAuditValueLabel(
         action,

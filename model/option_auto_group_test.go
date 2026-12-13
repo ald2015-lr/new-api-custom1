@@ -424,6 +424,7 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 	assert.True(t, common.PasswordResetEmailLimitEnabled)
 	assert.Equal(t, 120, common.PasswordResetEmailCooldownSeconds)
 	assert.Equal(t, 5, common.PasswordResetEmailDailyMax)
+	assert.Equal(t, 30, common.PasswordResetLinkValidMinutes)
 	assert.True(t, common.LoginCaptchaEnabled)
 	assert.True(t, common.LoginLockoutEnabled)
 	assert.Equal(t, 10, common.LoginLockoutMaxFailures)
@@ -433,6 +434,7 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 		boolMessage     = "Value must be true or false"
 		cooldownMessage = "Password reset email cooldown must be an integer between 30 and 3600 seconds"
 		dailyMessage    = "Password reset email limit must be an integer between 1 and 100 per day"
+		validityMessage = "Password reset link validity must be an integer between 5 and 120 minutes"
 		failureMessage  = "Login lockout failure count must be an integer between 3 and 100"
 		minutesMessage  = "Login lockout duration must be an integer between 1 and 1440 minutes"
 	)
@@ -447,6 +449,9 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 		{"PasswordResetEmailDailyMax", "0", dailyMessage},
 		{"PasswordResetEmailDailyMax", "101", dailyMessage},
 		{"PasswordResetEmailDailyMax", "", dailyMessage},
+		{"PasswordResetLinkValidMinutes", "4", validityMessage},
+		{"PasswordResetLinkValidMinutes", "121", validityMessage},
+		{"PasswordResetLinkValidMinutes", "1.5", validityMessage},
 		{"LoginLockoutMaxFailures", "2", failureMessage},
 		{"LoginLockoutMaxFailures", "101", failureMessage},
 		{"LoginLockoutMaxFailures", "ten", failureMessage},
@@ -464,6 +469,7 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 		"LoginLockoutEnabled":               {"true", "false"},
 		"PasswordResetEmailCooldownSeconds": {"30", "120", "3600"},
 		"PasswordResetEmailDailyMax":        {"1", "5", "100"},
+		"PasswordResetLinkValidMinutes":     {"5", "30", "120"},
 		"LoginLockoutMaxFailures":           {"3", "10", "100"},
 		"LoginLockoutMinutes":               {"1", "15", "1440"},
 	} {
@@ -473,7 +479,8 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 	}
 
 	previous := []any{common.PasswordResetCaptchaEnabled, common.PasswordResetEmailLimitEnabled, common.PasswordResetEmailCooldownSeconds,
-		common.PasswordResetEmailDailyMax, common.LoginCaptchaEnabled, common.LoginLockoutEnabled, common.LoginLockoutMaxFailures, common.LoginLockoutMinutes}
+		common.PasswordResetEmailDailyMax, common.LoginCaptchaEnabled, common.LoginLockoutEnabled, common.LoginLockoutMaxFailures, common.LoginLockoutMinutes,
+		common.PasswordResetLinkValidMinutes}
 	originalMap := common.OptionMap
 	common.OptionMap = map[string]string{}
 	t.Cleanup(func() {
@@ -482,12 +489,14 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 		common.PasswordResetEmailCooldownSeconds, common.PasswordResetEmailDailyMax = previous[2].(int), previous[3].(int)
 		common.LoginCaptchaEnabled, common.LoginLockoutEnabled = previous[4].(bool), previous[5].(bool)
 		common.LoginLockoutMaxFailures, common.LoginLockoutMinutes = previous[6].(int), previous[7].(int)
+		common.PasswordResetLinkValidMinutes = previous[8].(int)
 	})
 	saved := map[string]string{
 		"PasswordResetCaptchaEnabled":       "false",
 		"PasswordResetEmailLimitEnabled":    "false",
 		"PasswordResetEmailCooldownSeconds": "300",
 		"PasswordResetEmailDailyMax":        "3",
+		"PasswordResetLinkValidMinutes":     "60",
 		"LoginCaptchaEnabled":               "false",
 		"LoginLockoutEnabled":               "false",
 		"LoginLockoutMaxFailures":           "20",
@@ -500,6 +509,7 @@ func TestPasswordResetAndLoginProtectionOptionsValidateAndApply(t *testing.T) {
 	assert.False(t, common.PasswordResetEmailLimitEnabled)
 	assert.Equal(t, 300, common.PasswordResetEmailCooldownSeconds)
 	assert.Equal(t, 3, common.PasswordResetEmailDailyMax)
+	assert.Equal(t, 60, common.PasswordResetLinkValidMinutes)
 	assert.False(t, common.LoginCaptchaEnabled)
 	assert.False(t, common.LoginLockoutEnabled)
 	assert.Equal(t, 20, common.LoginLockoutMaxFailures)

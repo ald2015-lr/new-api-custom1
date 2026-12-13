@@ -104,6 +104,20 @@ export interface ApiResponse<T = unknown> {
   data?: T
 }
 
+/**
+ * Reply of POST /api/user/reset: the new password (shown once) and the
+ * address to sign in with, or the code of a link that cannot be used.
+ */
+export interface PasswordResetReply extends ApiResponse<string> {
+  email?: string
+  code?: string
+  message_key?: string
+  message_params?: Record<string, unknown>
+  /** Unix seconds the link was used at (PASSWORD_RESET_LINK_USED) */
+  used_at?: number
+  revoke_reason?: string
+}
+
 // ============================================================================
 // System Status
 // ============================================================================
@@ -159,6 +173,7 @@ export interface SystemStatus {
     password_reset_captcha?: boolean
     login_captcha?: boolean
     password_reset_email_cooldown?: number
+    password_reset_link_valid_minutes?: number
     email_qq_numeric_only?: boolean
     custom_oauth_providers?: CustomOAuthProviderInfo[]
     [key: string]: unknown
@@ -215,6 +230,8 @@ export interface SystemStatus {
   login_captcha?: boolean
   /** Seconds between two reset emails to one address; 0 while unlimited */
   password_reset_email_cooldown?: number
+  /** Minutes a reset link works after it is sent */
+  password_reset_link_valid_minutes?: number
   /** qq.com sign-up addresses must use the numeric QQ number */
   email_qq_numeric_only?: boolean
   custom_oauth_providers?: CustomOAuthProviderInfo[]

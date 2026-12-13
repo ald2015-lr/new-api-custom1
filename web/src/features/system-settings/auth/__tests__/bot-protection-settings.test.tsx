@@ -49,6 +49,7 @@ const defaults = {
   PasswordResetEmailLimitEnabled: true,
   PasswordResetEmailCooldownSeconds: 120,
   PasswordResetEmailDailyMax: 5,
+  PasswordResetLinkValidMinutes: 30,
   LoginCaptchaEnabled: true,
   LoginLockoutEnabled: true,
   LoginLockoutMaxFailures: 10,
@@ -343,6 +344,16 @@ describe('Password reset and login protection settings', () => {
       'Password reset email limit must be an integer between 1 and 100 per day',
     ],
     [
+      'Reset link validity (minutes)',
+      '4',
+      'Password reset link validity must be an integer between 5 and 120 minutes',
+    ],
+    [
+      'Reset link validity (minutes)',
+      '121',
+      'Password reset link validity must be an integer between 5 and 120 minutes',
+    ],
+    [
       'Failed attempts before locking',
       '2',
       'Login lockout failure count must be an integer between 3 and 100',
@@ -410,6 +421,35 @@ describe('Password reset and login protection settings', () => {
       { key: 'PasswordResetEmailLimitEnabled', value: true },
       { key: 'LoginLockoutEnabled', value: true },
     ])
+  })
+
+  it('when the reset link validity is changed, saves it and drops the cached status that states it', async () => {
+    const put = vi.spyOn(api, 'put')
+    const user = userEvent.setup()
+    localStorage.setItem(
+      'status',
+      JSON.stringify({ password_reset_link_valid_minutes: 30 })
+    )
+    await renderSettings()
+    const input = screen.getByRole('spinbutton', {
+      name: 'Reset link validity (minutes)',
+    })
+    expect(input).toHaveValue(30)
+    expect(input).toHaveAccessibleDescription(
+      expect.stringContaining(
+        'Links already sent keep the validity they were sent with.'
+      )
+    )
+
+    await user.clear(input)
+    await user.type(input, '60')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    expect(savedKeys(put)).toEqual([
+      { key: 'PasswordResetLinkValidMinutes', value: 60 },
+    ])
+    await waitFor(() => expect(localStorage.getItem('status')).toBeNull())
   })
 
   it.each([
