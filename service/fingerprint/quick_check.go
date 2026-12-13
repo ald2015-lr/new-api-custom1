@@ -115,8 +115,9 @@ const (
 	// QuickSkipAliasName: a scheduled check of a name that says no model
 	// could not vouch for it (the user page shows "cannot be verified").
 	QuickSkipAliasName = "alias_name"
-	// QuickSkipNotSupported: the claim is outside the engine's tables; a
-	// scheduled check could only read no_reading.
+	// QuickSkipNotSupported: the claim is outside the engine's tables (also
+	// a model id of a vendor it has no tables for, quickNameOtherVendor); a
+	// scheduled check could only read no_reading or judge the mapping.
 	QuickSkipNotSupported = "not_supported"
 	// QuickSkipOverDailyCap: the worst case a scheduled check reserves is
 	// above the daily USD cap, so admission would refuse it every day.
