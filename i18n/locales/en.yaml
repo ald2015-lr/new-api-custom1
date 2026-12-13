@@ -100,6 +100,11 @@ novelai.free_only_reason_edit: "an image-to-image or inpainting over 1 MP whose 
 novelai.free_only_reason_edits_paid: "image-to-image and inpainting (this site bills them by Anlas)"
 novelai.wait_minutes: "{{.Count}} min"
 novelai.wait_hours: "{{.Count}} h"
+novelai.v5_used_up_subject: "NovelAI channel \"{{.Name}}\" (#{{.Id}}): V5 allowance used up"
+novelai.v5_used_up_content: "The V5 allowance of key {{.Keys}} on NovelAI channel \"{{.Name}}\" (#{{.Id}}) is used up ({{.UsedUp}} of {{.Total}} enabled keys now). V5 images on these keys spend Anlas until the allowance refills or more is bought; V4.5 and older models at the basic size are not affected.{{.Refill}} To buy more, sign in to that NovelAI account on NovelAI's website and open its subscription settings, then update the channel's balance in the channel list."
+novelai.v5_used_up_refill: " Expected back in about {{.Wait}}."
+novelai.subscription_inactive_subject: "NovelAI channel \"{{.Name}}\" (#{{.Id}}): subscription not active"
+novelai.subscription_inactive_content: "The NovelAI subscription of key {{.Keys}} on channel \"{{.Name}}\" (#{{.Id}}) is not active. Every image on these keys now spends Anlas, including V4.5 images at the basic size, and they cannot generate once their Anlas run out. To renew, sign in to that NovelAI account on NovelAI's website and open its subscription settings, then update the channel's balance in the channel list."
 
 # Gemini free key mode (administrators only; users get a plain rate limit)
 gemini_free_key.not_free: "Free key mode: model {{.Model}} is not on the free tier (limits of {{.Bucket}}), the request was not sent to Google"

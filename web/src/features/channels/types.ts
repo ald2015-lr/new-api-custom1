@@ -61,6 +61,120 @@ export const channelBalanceDetailSchema = channelBalanceResultSchema.extend({
   keys: z.record(z.string(), channelBalanceResultSchema).nullish(),
 })
 
+// ============================================================================
+// NovelAI account readings (the console's view of each key's account)
+// ============================================================================
+
+/** The V5 state of a NovelAI key, derived on the server from its reading. */
+export type NovelAIV5State =
+  | 'available'
+  | 'low'
+  | 'used_up'
+  | 'inactive'
+  | 'unknown'
+  | 'none'
+  | 'read_failed'
+  | 'unread'
+
+/** The V5 allowance NovelAI reported: usage.percent and the bought share. */
+export interface NovelAIUsageReading {
+  percent: number
+  purchased_percent: number
+  negative: boolean
+  seconds_per_percent?: number
+}
+
+/** The last reading of one key, by its 0-based index; never the key. */
+export interface NovelAIKeyView {
+  index: number
+  enabled: boolean
+  state: NovelAIV5State
+  estimated?: boolean
+  stale?: boolean
+  contradiction?: boolean
+  read_at?: number
+  source?: string
+  tier?: number
+  active?: boolean
+  grace_period?: boolean
+  expires_at?: number
+  anlas?: number
+  anlas_fixed?: number
+  anlas_purchased?: number
+  anlas_low?: boolean
+  usage?: NovelAIUsageReading
+  recover_at?: number
+  /** The last failed read in English, without the key. */
+  error?: string
+  error_at?: number
+  /** The same failure as a locale key and its params, when it has one. */
+  error_key?: string
+  error_params?: Record<string, unknown>
+}
+
+/** A NovelAI channel's keys summed up; the counts are of enabled keys. */
+export interface NovelAIAccountSummary {
+  state: NovelAIV5State
+  keys_total: number
+  keys_enabled: number
+  keys_available: number
+  keys_used_up: number
+  keys_low: number
+  keys_inactive: number
+  keys_unknown: number
+  /** Keys whose last read failed, never read or keeping an older reading. */
+  keys_read_failed: number
+  keys_unread: number
+  /** Keys on an active subscription below Opus: no V5 allowance. */
+  keys_none: number
+  keys_anlas_low: number
+  keys_stale_attention: number
+  anlas?: number
+  anlas_keys: number
+  recover_at?: number
+  oldest_read_at?: number
+  latest_read_at?: number
+  /** The oldest reading of the keys keys_stale_attention counts. */
+  stale_read_at?: number
+  /** The one key of a single-key channel. */
+  key?: NovelAIKeyView
+}
+
+/** The limits the console names, as the server applies them. */
+export interface NovelAIThresholds {
+  free_margin_percent: number
+  low_percent: number
+  stale_hours: number
+  anlas_low_below: number
+}
+
+/** GET /api/channel/:id/novelai_account */
+export interface NovelAIAccountDetail extends NovelAIAccountSummary {
+  keys: NovelAIKeyView[]
+  thresholds: NovelAIThresholds
+}
+
+/** GET /api/channel/novelai_usage: enabled keys of enabled NovelAI channels. */
+export interface NovelAIUsage {
+  channels: number
+  keys: number
+  used_up_channels: number
+  used_up_keys: number
+  low_channels: number
+  low_keys: number
+  inactive_channels: number
+  inactive_keys: number
+  unknown_keys: number
+  read_failed_channels: number
+  read_failed_keys: number
+  unread_keys: number
+  anlas_low_keys: number
+  stale_attention_keys: number
+  recover_at?: number
+  latest_read_at?: number
+  thresholds: NovelAIThresholds
+}
+
 export type ChannelBalanceWindow = z.infer<typeof channelBalanceWindowSchema>
 export type ChannelBalanceResult = z.infer<typeof channelBalanceResultSchema>
 export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
@@ -82,6 +196,12 @@ export const channelSchema = z.object({
   balance: z.number().default(0), // in USD; a NovelAI channel's is its account's Anlas
   balance_updated_time: z.number(),
   balance_detail: channelBalanceDetailSchema.nullish(),
+  /** A NovelAI channel's keys summed up (GET /api/channel/ lists). */
+  novelai_account: z
+    .custom<NovelAIAccountSummary>(
+      (value) => value == null || typeof value === 'object'
+    )
+    .nullish(),
   models: z.string().default(''),
   group: z.string().default('default'),
   used_quota: z.number().default(0),
@@ -323,6 +443,12 @@ export interface ChannelBalanceResponse {
   balance_detail?: ChannelBalanceDetail | null
   currency?: string
   raw_response?: string
+  /** A NovelAI channel: its keys after the update, and what was read. */
+  novelai_account?: NovelAIAccountSummary
+  keys_total?: number
+  keys_read?: number
+  keys_failed?: number
+  keys_skipped?: number
 }
 
 export interface FetchModelsResponse {
@@ -503,6 +629,8 @@ export interface GetChannelsParams {
   tag_mode?: boolean
   sort_by?: ChannelSortBy
   sort_order?: ChannelSortOrder
+  /** NovelAI channels whose V5 allowance needs attention. */
+  novelai_v5?: string
 }
 
 export interface SearchChannelsParams {
@@ -517,6 +645,7 @@ export interface SearchChannelsParams {
   sort_order?: ChannelSortOrder
   p?: number
   page_size?: number
+  novelai_v5?: string
 }
 
 export interface ChannelTestParams {

@@ -199,7 +199,12 @@ func balanceErrorText(err error, key string) string {
 // updateBalanceInRun queries one enabled channel in an update of all
 // balances and disables what has none left, when the channel's automatic
 // disabling is on: the channel, or a multi-key plugin channel's empty keys.
-func updateBalanceInRun(channel *model.Channel) {
+// A NovelAI channel's enabled keys are read one after another until ctx ends.
+func updateBalanceInRun(ctx context.Context, channel *model.Channel) {
+	if channel.Type == constant.ChannelTypeNovelAI {
+		updateNovelAIBalanceInRun(ctx, channel)
+		return
+	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := service.PluginOfChannel(channel)
 		if !ok || !pluginReportsBalance(plugin) {

@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -368,7 +370,7 @@ func TestClearBalanceDatabaseMatrix(t *testing.T) {
 			t.Logf("database version: %s", version)
 			channel := &Channel{Name: "novelai", Key: "pst-kept", Type: constant.ChannelTypeNovelAI, Status: common.ChannelStatusEnabled,
 				Balance: 10250, BalanceUpdatedTime: 1700000000, UsedQuota: 42,
-				OtherInfo: `{"status_reason":"kept","balance_detail":{"amount":10250,"currency":"Anlas","unlimited":false,"windows":[]}}`}
+				OtherInfo: `{"status_reason":"kept","balance_detail":{"amount":10250,"currency":"Anlas","unlimited":false,"windows":[]},"novelai_account":{"keys":{"0":{"read_at":1700000000,"tier":3,"active":true}}}}`}
 			require.NoError(t, db.Create(channel).Error)
 
 			channel.ClearBalance()
@@ -468,4 +470,434 @@ func TestAutoDisableOfAScheduledPluginKeyBumpsChannelsOnFollowers(t *testing.T) 
 			assert.Equal(t, tc.bump, before != revision())
 		})
 	}
+}
+
+// The last reading of each key's NovelAI account lives in the channel's
+// other_info, written through UpdateChannelOtherInfo on every database: a
+// newer reading replaces an older one, a failure only notes the error,
+// readings and failures keep the order they were taken in, a 402 marks the
+// stored reading used up, readings follow their keys when keys
+// change, the balance is the Anlas of the enabled keys, and a key crossing
+// into used up (or out of an active subscription) is due one notice an
+// episode.
+func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "novelai-account.db"))
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "novelai_account_test_"}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(2)
+			previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			common.MemoryCacheEnabled = false
+			initCol()
+			t.Cleanup(func() {
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				common.MemoryCacheEnabled = previousCache
+				initCol()
+				assert.NoError(t, db.Migrator().DropTable(&Channel{}, &SystemTask{}))
+				assert.NoError(t, sqlDB.Close())
+			})
+			require.NoError(t, db.AutoMigrate(&Channel{}, &SystemTask{}))
+			var version string
+			versionQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+
+			now := time.Unix(1797900000, 0)
+			anlas := func(value int64) *int64 { return &value }
+			reading := func(readAt int64, percent, purchased float64, negative bool, balance int64) NovelAIKeyReading {
+				return NovelAIKeyReading{ReadAt: readAt, Source: "balance", Tier: NovelAIOpusTier, Active: true, Anlas: anlas(balance),
+					Usage: &NovelAIUsageReading{Percent: percent, PurchasedPercent: purchased, Negative: negative, SecondsPerPercent: 7888}}
+			}
+			stored := func(t *testing.T, id int) (Channel, ChannelNovelAIAccount) {
+				t.Helper()
+				var channel Channel
+				require.NoError(t, db.First(&channel, id).Error)
+				return channel, channel.GetNovelAIAccount()
+			}
+			newChannel := func(t *testing.T, keys string, multi bool, statuses map[int]int) *Channel {
+				t.Helper()
+				channel := &Channel{Name: t.Name(), Type: constant.ChannelTypeNovelAI, Key: keys, Status: common.ChannelStatusEnabled,
+					OtherInfo: `{"status_reason":"kept"}`}
+				if multi {
+					channel.ChannelInfo = ChannelInfo{IsMultiKey: true, MultiKeySize: len(strings.Split(keys, "\n")), MultiKeyStatusList: statuses}
+				}
+				require.NoError(t, db.Create(channel).Error)
+				return channel
+			}
+
+			t.Run("readings, failures, refusals and the balance", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-a\npst-test-b\npst-test-c", true, map[int]int{2: common.ChannelStatusManuallyDisabled})
+				write, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-60, 0, 101, false, 19641)},
+					{Index: 1, Key: "pst-test-b", Reading: reading(now.Unix()-60, 40, 0, false, 100)},
+					{Index: 2, Key: "pst-test-c", Reading: reading(now.Unix()-60, 50, 0, false, 5000)},
+					// A key changed while it was read: dropped.
+					{Index: 1, Key: "pst-test-replaced", Reading: reading(now.Unix(), 0, 0, true, 1)},
+				}, now)
+				require.NoError(t, err)
+				assert.True(t, write.Written)
+				got, account := stored(t, channel.Id)
+				assert.Equal(t, "kept", got.GetOtherInfo()["status_reason"])
+				require.Len(t, account.Keys, 3)
+				assert.Equal(t, 40.0, account.Keys["1"].Usage.Percent)
+				// The balance is the Anlas of the enabled keys; key #3 is disabled.
+				assert.Equal(t, 19741.0, got.Balance)
+				assert.Equal(t, now.Unix(), got.BalanceUpdatedTime)
+				detail := got.GetBalanceDetail()
+				require.NotNil(t, detail)
+				require.NotNil(t, detail.Amount)
+				assert.Equal(t, 19741.0, *detail.Amount)
+				assert.Equal(t, "Anlas", detail.Currency)
+				assert.Empty(t, detail.Keys)
+				assert.Equal(t, NovelAIV5Available, write.Summary.State)
+
+				// An older reading loses; a failure keeps the reading and notes why.
+				_, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-120, 0, 0, true, 0)},
+					{Index: 1, Key: "pst-test-b", Reading: NovelAIKeyReading{Error: "NovelAI account answered HTTP 429", ErrorAt: now.Unix(),
+						ErrorKey: "NovelAI account answered HTTP {{status}}", ErrorParams: map[string]any{"status": 429}}},
+				}, now)
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.Equal(t, 101.0, account.Keys["0"].Usage.PurchasedPercent)
+				assert.Equal(t, 40.0, account.Keys["1"].Usage.Percent)
+				assert.Equal(t, "NovelAI account answered HTTP 429", account.Keys["1"].Error)
+				assert.Equal(t, "NovelAI account answered HTTP {{status}}", account.Keys["1"].ErrorKey, "the console translates the failure")
+				assert.Equal(t, map[string]any{"status": 429.0}, account.Keys["1"].ErrorParams)
+
+				// A 402 for a V5 image the reading shows free marks it used up.
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{{Index: 1, Key: "pst-test-b", Refused: true}}, now)
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				marked := account.Keys["1"]
+				assert.True(t, marked.Usage.Negative)
+				assert.Equal(t, 40.0, marked.Usage.Percent)
+				assert.Equal(t, now.Unix(), marked.RefusedAt)
+				assert.Equal(t, "refusal", marked.Source)
+				assert.Zero(t, marked.RecoverAt)
+				assert.Equal(t, NovelAIV5UsedUp, NovelAIV5State(&marked))
+				assert.Equal(t, []int{1}, write.CrossedUsedUp)
+				// A copy of the same fetch does not lift the mark; a newer reading does.
+				_, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{{Index: 1, Key: "pst-test-b", Reading: reading(now.Unix()-60, 40, 0, false, 100)}}, now)
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.True(t, account.Keys["1"].Usage.Negative)
+				_, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{{Index: 1, Key: "pst-test-b", Reading: reading(now.Unix(), 39, 0, false, 90)}}, now)
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.False(t, account.Keys["1"].Usage.Negative)
+				assert.Zero(t, account.Keys["1"].RefusedAt)
+				assert.Empty(t, account.Keys["1"].Error)
+				assert.Empty(t, account.Keys["1"].ErrorKey)
+				assert.Nil(t, account.Keys["1"].ErrorParams)
+
+				// A refusal without a stored reading has nothing to mark.
+				other := newChannel(t, "pst-test-solo", false, nil)
+				write, err = UpdateChannelNovelAIAccount(other.Id, []NovelAIReadingUpdate{{Index: 0, Key: "pst-test-solo", Refused: true}}, now)
+				require.NoError(t, err)
+				assert.False(t, write.Written)
+				_, account = stored(t, other.Id)
+				assert.Empty(t, account.Keys)
+
+				// Another channel type keeps no reading.
+				openai := &Channel{Name: "openai", Type: constant.ChannelTypeOpenAI, Key: "sk-test", Status: common.ChannelStatusEnabled}
+				require.NoError(t, db.Create(openai).Error)
+				write, err = UpdateChannelNovelAIAccount(openai.Id, []NovelAIReadingUpdate{{Index: 0, Key: "sk-test", Reading: reading(now.Unix(), 50, 0, false, 1)}}, now)
+				require.NoError(t, err)
+				assert.False(t, write.Written)
+			})
+
+			t.Run("readings and failures keep the order they were taken in", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-a\npst-test-b", true, nil)
+				revoked := NovelAIKeyReading{Error: "NovelAI account answered HTTP 401: Invalid accessToken.", ErrorAt: now.Unix(),
+					ErrorKey: "NovelAI account answered HTTP {{status}}: {{message}}", ErrorParams: map[string]any{"status": 401, "message": "Invalid accessToken."}}
+				timeout := func(at int64) NovelAIKeyReading {
+					return NovelAIKeyReading{Error: "NovelAI account request failed: timeout", ErrorAt: at}
+				}
+				_, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-600, 80, 0, false, 100)},
+					// Written at once, by a relay state change or a channel test.
+					{Index: 1, Key: "pst-test-b", Reading: reading(now.Unix()+30, 80, 0, false, 200)},
+				}, now.Add(30*time.Second))
+				require.NoError(t, err)
+
+				// Key #1 is revoked: a balance update fails with 401. A reading
+				// the relay fetched before that waited in its buffer and comes
+				// later: it is newer than the stored reading, so it shows, but
+				// the failure after it still stands.
+				_, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{{Index: 0, Key: "pst-test-a", Reading: revoked}}, now)
+				require.NoError(t, err)
+				write, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix()-60, 70, 0, false, 90)},
+				}, now.Add(time.Minute))
+				require.NoError(t, err)
+				got, account := stored(t, channel.Id)
+				key := account.Keys["0"]
+				assert.Equal(t, now.Unix()-60, key.ReadAt)
+				assert.Equal(t, 70.0, key.Usage.Percent)
+				assert.Equal(t, revoked.Error, key.Error, "an older reading does not clear a newer failure")
+				assert.Equal(t, now.Unix(), key.ErrorAt)
+				assert.Equal(t, revoked.ErrorKey, key.ErrorKey)
+				assert.Equal(t, map[string]any{"status": 401.0, "message": "Invalid accessToken."}, key.ErrorParams)
+				assert.Equal(t, 1, write.Summary.KeysReadFailed)
+				assert.Equal(t, NovelAIV5Available, NovelAIV5State(&key), "the reading still shows")
+				assert.Equal(t, 290.0, got.Balance, "the reading's Anlas count")
+				require.NotNil(t, got.GetBalanceDetail())
+				assert.Equal(t, revoked.Error, got.GetBalanceDetail().Error, "the balance keeps the failure the reading came before")
+
+				// A balance update that timed out on key #2 before its stored
+				// reading writes after it: the failure is older and is dropped.
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 1, Key: "pst-test-b", Reading: timeout(now.Unix() + 10)},
+				}, now.Add(20*time.Second))
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.Empty(t, account.Keys["1"].Error, "an older failure does not mark a newer reading failed")
+				assert.Zero(t, account.Keys["1"].ErrorAt)
+				assert.Equal(t, 80.0, account.Keys["1"].Usage.Percent)
+				assert.Equal(t, 1, write.Summary.KeysReadFailed, "only key #1")
+
+				// Within the same second the one written last wins.
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 1, Key: "pst-test-b", Reading: timeout(now.Unix() + 30)},
+				}, now.Add(30*time.Second))
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.Equal(t, "NovelAI account request failed: timeout", account.Keys["1"].Error)
+				assert.Equal(t, 2, write.Summary.KeysReadFailed)
+				write, err = UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix(), 60, 0, false, 80)},
+				}, now.Add(time.Minute))
+				require.NoError(t, err)
+				got, account = stored(t, channel.Id)
+				assert.Empty(t, account.Keys["0"].Error, "a reading as new as the failure clears it")
+				assert.Zero(t, account.Keys["0"].ErrorAt)
+				assert.Empty(t, account.Keys["0"].ErrorKey)
+				assert.Nil(t, account.Keys["0"].ErrorParams)
+				assert.Equal(t, 1, write.Summary.KeysReadFailed, "only key #2")
+				assert.Empty(t, got.GetBalanceDetail().Error)
+			})
+
+			t.Run("readings follow their keys", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-a\npst-test-b\npst-test-c", true, nil)
+				_, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-a", Reading: reading(now.Unix(), 50, 0, false, 100)},
+					{Index: 1, Key: "pst-test-b", Reading: reading(now.Unix()-600, 1, 0, false, 20)},
+					{Index: 2, Key: "pst-test-c", Reading: reading(now.Unix()-300, 6, 0, false, 30)},
+				}, now)
+				require.NoError(t, err)
+				// Deleting the first key moves the readings of the others down;
+				// the deleted key's reading, the newest, does not stay behind.
+				_, err = UpdateChannelLocked(channel.Id, func(stored *Channel) error {
+					before := stored.Key
+					stored.Key = "pst-test-b\npst-test-c"
+					stored.ChannelInfo.MultiKeySize = 2
+					RemapNovelAIAccountKeys(stored, before)
+					return nil
+				})
+				require.NoError(t, err)
+				_, err = UpdateChannelNovelAIAccount(channel.Id, nil, now)
+				require.NoError(t, err)
+				got, account := stored(t, channel.Id)
+				require.Len(t, account.Keys, 2)
+				assert.Equal(t, 1.0, account.Keys["0"].Usage.Percent)
+				assert.Equal(t, 6.0, account.Keys["1"].Usage.Percent)
+				assert.Equal(t, 50.0, got.Balance, "the balance follows the keys left")
+				assert.Equal(t, "kept", got.GetOtherInfo()["status_reason"])
+
+				// Readings past the keys are pruned on the next write.
+				require.NoError(t, db.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
+					"key": "pst-test-b", "channel_info": ChannelInfo{IsMultiKey: true, MultiKeySize: 1}}).Error)
+				_, err = UpdateChannelNovelAIAccount(channel.Id, nil, now)
+				require.NoError(t, err)
+				_, account = stored(t, channel.Id)
+				assert.Equal(t, []string{"0"}, sortedKeys(account.Keys))
+
+				// A single-key channel whose key is replaced forgets the reading.
+				single := newChannel(t, "pst-test-old", false, nil)
+				_, err = UpdateChannelNovelAIAccount(single.Id, []NovelAIReadingUpdate{{Index: 0, Key: "pst-test-old", Reading: reading(now.Unix(), 50, 0, false, 100)}}, now)
+				require.NoError(t, err)
+				_, err = UpdateChannelLocked(single.Id, func(stored *Channel) error {
+					before := stored.Key
+					stored.Key = "pst-test-new"
+					RemapNovelAIAccountKeys(stored, before)
+					return nil
+				})
+				require.NoError(t, err)
+				_, account = stored(t, single.Id)
+				assert.Empty(t, account.Keys)
+			})
+
+			t.Run("one notice an episode", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-a\npst-test-off", true, map[int]int{1: common.ChannelStatusManuallyDisabled})
+				record := func(at time.Time, update NovelAIReadingUpdate) NovelAIAccountWrite {
+					t.Helper()
+					write, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{update}, at)
+					require.NoError(t, err)
+					return write
+				}
+				keyA := func(at time.Time, percent float64, negative bool) NovelAIReadingUpdate {
+					return NovelAIReadingUpdate{Index: 0, Key: "pst-test-a", Reading: reading(at.Unix(), percent, 0, negative, 10)}
+				}
+				t0 := now
+				assert.Equal(t, []int{0}, record(t0, keyA(t0, 0, true)).CrossedUsedUp)
+				assert.Empty(t, record(t0.Add(time.Minute), keyA(t0.Add(time.Minute), 5, false)).CrossedUsedUp, "low keeps the episode")
+				assert.Empty(t, record(t0.Add(2*time.Minute), keyA(t0.Add(2*time.Minute), 1, false)).CrossedUsedUp, "used up again in the same episode")
+				// Back to available ends the episode, but a notice waits 6 hours.
+				record(t0.Add(time.Hour), keyA(t0.Add(time.Hour), 50, false))
+				assert.Empty(t, record(t0.Add(2*time.Hour), keyA(t0.Add(2*time.Hour), 0, false)).CrossedUsedUp)
+				record(t0.Add(3*time.Hour), keyA(t0.Add(3*time.Hour), 80, false))
+				assert.Equal(t, []int{0}, record(t0.Add(7*time.Hour), keyA(t0.Add(7*time.Hour), 1, false)).CrossedUsedUp)
+				// A disabled key is due no notice.
+				assert.Empty(t, record(t0, NovelAIReadingUpdate{Index: 1, Key: "pst-test-off", Reading: reading(t0.Unix(), 0, 0, true, 0)}).CrossedUsedUp)
+
+				// A subscription that stops being active, whatever its tier.
+				lapsed := reading(t0.Add(8*time.Hour).Unix(), 0, 0, false, 10)
+				lapsed.Active, lapsed.Tier = false, 0
+				write := record(t0.Add(8*time.Hour), NovelAIReadingUpdate{Index: 0, Key: "pst-test-a", Reading: lapsed})
+				assert.Equal(t, []int{0}, write.CrossedInactive)
+				assert.Empty(t, write.CrossedUsedUp)
+				lapsed.ReadAt = t0.Add(9 * time.Hour).Unix()
+				assert.Empty(t, record(t0.Add(9*time.Hour), NovelAIReadingUpdate{Index: 0, Key: "pst-test-a", Reading: lapsed}).CrossedInactive)
+				record(t0.Add(10*time.Hour), keyA(t0.Add(10*time.Hour), 80, false))
+				lapsed.ReadAt = t0.Add(17 * time.Hour).Unix()
+				assert.Equal(t, []int{0}, record(t0.Add(17*time.Hour), NovelAIReadingUpdate{Index: 0, Key: "pst-test-a", Reading: lapsed}).CrossedInactive)
+			})
+
+			t.Run("an edit keeps the stored readings", func(t *testing.T) {
+				submitted := `{"status_reason":"edited","novelai_account":{"keys":{"0":{"read_at":1,"tier":3,"active":true}}}}`
+				storedInfo := `{"novelai_account":{"keys":{"0":{"read_at":5,"tier":3,"active":true}}},"status_reason":"old"}`
+				var kept map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(KeepNovelAIAccount(submitted, storedInfo), &kept))
+				assert.Equal(t, "edited", kept["status_reason"])
+				assert.Equal(t, float64(5), kept["novelai_account"].(map[string]any)["keys"].(map[string]any)["0"].(map[string]any)["read_at"])
+				kept = map[string]any{}
+				require.NoError(t, common.UnmarshalJsonStr(KeepNovelAIAccount(submitted, `{"status_reason":"old"}`), &kept))
+				assert.NotContains(t, kept, "novelai_account")
+
+				// An other_info of null is an empty one: the readings stay, and
+				// none is "null" again.
+				kept = map[string]any{}
+				require.NoError(t, common.UnmarshalJsonStr(KeepNovelAIAccount("null", storedInfo), &kept))
+				assert.Contains(t, kept, "novelai_account")
+				assert.Equal(t, "{}", KeepNovelAIAccount("null", `{"status_reason":"old"}`))
+			})
+
+			t.Run("a stored other_info of null takes readings", func(t *testing.T) {
+				channel := newChannel(t, "pst-test-null", false, nil)
+				require.NoError(t, db.Model(&Channel{}).Where("id = ?", channel.Id).Update("other_info", "null").Error)
+				write, err := UpdateChannelNovelAIAccount(channel.Id, []NovelAIReadingUpdate{
+					{Index: 0, Key: "pst-test-null", Reading: reading(now.Unix(), 40, 0, false, 100)},
+				}, now)
+				require.NoError(t, err)
+				assert.True(t, write.Written)
+				got, account := stored(t, channel.Id)
+				assert.Equal(t, 40.0, account.Keys["0"].Usage.Percent)
+				assert.Equal(t, 100.0, got.Balance)
+			})
+		})
+	}
+}
+
+// A NovelAI channel's summary counts its enabled keys by state, so the list
+// can tell the Opus keys with V5 allowance from keys below Opus and keys
+// read without usage.
+func TestNovelAIAccountSummaryCountsKeysByState(t *testing.T) {
+	now := time.Unix(1797900000, 0)
+	opus := func(percent float64) NovelAIKeyReading {
+		return NovelAIKeyReading{ReadAt: now.Unix() - 60, Tier: NovelAIOpusTier, Active: true,
+			Usage: &NovelAIUsageReading{Percent: percent}}
+	}
+	scroll := NovelAIKeyReading{ReadAt: now.Unix() - 60, Tier: 2, Active: true}
+	unknown := opus(0)
+	unknown.Usage = nil
+	// Key 5 was never read: NovelAI refused its read. Key 6 keeps its last
+	// reading although its latest read failed. Key 7 was never tried.
+	refused := NovelAIKeyReading{Error: "NovelAI account answered HTTP 401: Invalid accessToken.", ErrorAt: now.Unix() - 30}
+	failedAgain := opus(80)
+	failedAgain.Error, failedAgain.ErrorAt = "NovelAI account request failed: timeout", now.Unix()-30
+	account := ChannelNovelAIAccount{Keys: map[string]NovelAIKeyReading{
+		"0": opus(50), "1": scroll, "2": unknown, "3": opus(80), "4": scroll, "5": refused, "6": failedAgain,
+	}}
+	encoded, err := common.Marshal(map[string]any{channelNovelAIAccountKey: account})
+	require.NoError(t, err)
+	channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherInfo: string(encoded), ChannelInfo: ChannelInfo{
+		IsMultiKey: true, MultiKeySize: 8, MultiKeyStatusList: map[int]int{4: common.ChannelStatusManuallyDisabled}}}
+
+	detail := NovelAIAccountDetailOf(channel, now)
+	summary := detail.NovelAIAccountSummary
+
+	assert.Equal(t, 7, summary.KeysEnabled)
+	assert.Equal(t, 3, summary.KeysAvailable)
+	assert.Equal(t, 1, summary.KeysNone, "the disabled Scroll key does not count")
+	assert.Equal(t, 1, summary.KeysUnknown)
+	assert.Equal(t, 2, summary.KeysReadFailed, "a key never read and a key whose latest read failed")
+	assert.Equal(t, 1, summary.KeysUnread, "a refused key is not unread")
+	assert.Equal(t, NovelAIV5ReadFailed, summary.State, "a key that cannot be read outranks an unknown allowance")
+	assert.Equal(t, NovelAIV5ReadFailed, detail.Keys[5].State)
+	assert.Equal(t, NovelAIV5Available, detail.Keys[6].State, "the last reading still shows")
+	assert.Equal(t, NovelAIV5Unread, detail.Keys[7].State)
+}
+
+// A stale reading counts as one needing attention only for a key the banner
+// counts (used up, low or inactive), and the channel's stale read time is
+// the oldest of those keys, not of every key.
+func TestNovelAIAccountSummaryStaleAttention(t *testing.T) {
+	now := time.Unix(1797900000, 0)
+	read := func(ago time.Duration, percent float64, usage bool) NovelAIKeyReading {
+		reading := NovelAIKeyReading{ReadAt: now.Add(-ago).Unix(), Tier: NovelAIOpusTier, Active: true}
+		if usage {
+			reading.Usage = &NovelAIUsageReading{Percent: percent}
+		}
+		return reading
+	}
+	account := ChannelNovelAIAccount{Keys: map[string]NovelAIKeyReading{
+		"0": read(96*time.Hour, 80, true), // available and idle: never stale
+		"1": read(7*time.Hour, 0, true),   // used up
+		"2": read(9*time.Hour, 0, false),  // unknown
+	}}
+	encoded, err := common.Marshal(map[string]any{channelNovelAIAccountKey: account})
+	require.NoError(t, err)
+	channel := &Channel{Type: constant.ChannelTypeNovelAI, OtherInfo: string(encoded), ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 3}}
+
+	detail := NovelAIAccountDetailOf(channel, now)
+
+	assert.Equal(t, 1, detail.KeysStaleAttention)
+	assert.Equal(t, now.Add(-7*time.Hour).Unix(), detail.StaleReadAt)
+	assert.Equal(t, now.Add(-96*time.Hour).Unix(), detail.OldestReadAt)
+	assert.True(t, detail.Keys[2].Stale, "the details still flag the unknown key's old reading")
+}
+
+func sortedKeys[V any](values map[string]V) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }

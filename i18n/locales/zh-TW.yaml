@@ -101,6 +101,11 @@ novelai.free_only_reason_edit: "超過 1 MP 且原圖或遮罩無法縮放的圖
 novelai.free_only_reason_edits_paid: "圖生圖和局部重繪（本站按 Anlas 計費）"
 novelai.wait_minutes: "{{.Count}} 分鐘"
 novelai.wait_hours: "{{.Count}} 小時"
+novelai.v5_used_up_subject: "NovelAI 渠道「{{.Name}}」（#{{.Id}}）的 V5 非 Anlas 額度已用完"
+novelai.v5_used_up_content: "NovelAI 渠道「{{.Name}}」（#{{.Id}}）KEY {{.Keys}} 的 V5 非 Anlas 額度已用完（目前 {{.Total}} 個啟用的 KEY 中有 {{.UsedUp}} 個用完）。在額度恢復或購買之前，這些 KEY 上的 V5 圖片要花 Anlas；V4.5 及更早的模型在基礎規格內不受影響。{{.Refill}}需要購買時，用對應的 NovelAI 帳號登入 NovelAI 官網，在帳號的訂閱設定裡購買，然後在渠道列表裡更新這個渠道的餘額。"
+novelai.v5_used_up_refill: "預計約 {{.Wait}}後恢復。"
+novelai.subscription_inactive_subject: "NovelAI 渠道「{{.Name}}」（#{{.Id}}）的訂閱已失效"
+novelai.subscription_inactive_content: "NovelAI 渠道「{{.Name}}」（#{{.Id}}）KEY {{.Keys}} 的 NovelAI 訂閱已失效。這些 KEY 上的所有圖片現在都要花 Anlas（包括基礎規格內的 V4.5 圖片），Anlas 用完後無法生成。需要續訂時，用對應的 NovelAI 帳號登入 NovelAI 官網，在帳號的訂閱設定裡續訂，然後在渠道列表裡更新這個渠道的餘額。"
 
 # Gemini 免費KEY模式（僅管理員可見；使用者看到的是一般的限流錯誤）
 gemini_free_key.not_free: "免費KEY模式：模型 {{.Model}} 不在免費層（{{.Bucket}} 的限制），請求未傳送到 Google"

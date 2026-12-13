@@ -123,6 +123,13 @@ const (
 	MsgNovelAIWaitMinutes             = "novelai.wait_minutes"
 	MsgNovelAIWaitHours               = "novelai.wait_hours"
 
+	// Root notices of a NovelAI channel's keys (service/novelai_account.go).
+	MsgNovelAIV5UsedUpSubject             = "novelai.v5_used_up_subject"
+	MsgNovelAIV5UsedUpContent             = "novelai.v5_used_up_content"
+	MsgNovelAIV5UsedUpRefill              = "novelai.v5_used_up_refill"
+	MsgNovelAISubscriptionInactiveSubject = "novelai.subscription_inactive_subject"
+	MsgNovelAISubscriptionInactiveContent = "novelai.subscription_inactive_content"
+
 	// Gemini channels in free key mode. Users never see these: a channel in
 	// that mode answers them as Google's plain rate limit and keeps them for
 	// administrators.

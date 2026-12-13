@@ -172,7 +172,18 @@ func TestFetchSubscriptionReadsTheAccount(t *testing.T) {
 		wantStatus  int
 		wantMessage string
 	}{
-		{name: "subscription", status: http.StatusOK, body: valid, want: &Subscription{Tier: 3, Active: true, Anlas: anlas(10250)}},
+		{name: "subscription", status: http.StatusOK, body: valid, want: &Subscription{Tier: 3, Active: true, ExpiresAt: 1790000000, Anlas: anlas(10250), AnlasFixed: anlas(10000), AnlasPurchased: anlas(250)}},
+		// The owner's account as NovelAI answered it.
+		{name: "Opus with purchased usage", status: http.StatusOK, body: ownerSubscription, want: &Subscription{Tier: 3, Active: true, ExpiresAt: 1797945013,
+			Anlas: anlas(19641), AnlasFixed: anlas(0), AnlasPurchased: anlas(19641), Usage: &SubscriptionUsage{Percent: 0, PurchasedPercent: 101, RefillPeriod: 7888 * time.Second}}},
+		{name: "grace period", status: http.StatusOK, body: `{"tier":3,"active":true,"isGracePeriod":true}`, want: &Subscription{Tier: 3, Active: true, GracePeriod: true}},
+		{name: "grace period of another type", status: http.StatusOK, body: `{"tier":3,"active":true,"isGracePeriod":"true"}`, want: &Subscription{Tier: 3, Active: true}},
+		// expiresAt counts only as whole seconds: milliseconds, a string or
+		// a negative number leave it unknown.
+		{name: "expiry in milliseconds", status: http.StatusOK, body: `{"tier":3,"active":true,"expiresAt":1797945013000}`, want: &Subscription{Tier: 3, Active: true}},
+		{name: "expiry as a string", status: http.StatusOK, body: `{"tier":3,"active":true,"expiresAt":"1797945013"}`, want: &Subscription{Tier: 3, Active: true}},
+		{name: "negative expiry", status: http.StatusOK, body: `{"tier":3,"active":true,"expiresAt":-1}`, want: &Subscription{Tier: 3, Active: true}},
+		{name: "fractional expiry", status: http.StatusOK, body: `{"tier":3,"active":true,"expiresAt":1797945013.5}`, want: &Subscription{Tier: 3, Active: true}},
 		{name: "inactive account without Anlas fields", status: http.StatusOK, body: `{"tier":0,"active":false}`, want: &Subscription{Tier: 0, Active: false}},
 		{name: "purchased steps missing", status: http.StatusOK, body: `{"tier":1,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":5}}`, want: &Subscription{Tier: 1, Active: true}},
 		{name: "negative steps", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":-1,"purchasedTrainingSteps":0}}`, want: &Subscription{Tier: 3, Active: true}},
@@ -185,7 +196,7 @@ func TestFetchSubscriptionReadsTheAccount(t *testing.T) {
 		{name: "null steps", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":null,"purchasedTrainingSteps":0}}`, want: &Subscription{Tier: 3, Active: true}},
 		{name: "training steps as an array", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":[]}`, want: &Subscription{Tier: 3, Active: true}},
 		{name: "training steps as a string", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":"x"}`, want: &Subscription{Tier: 3, Active: true}},
-		{name: "largest exact balance", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":9007199254740990,"purchasedTrainingSteps":1}}`, want: &Subscription{Tier: 3, Active: true, Anlas: anlas(1<<53 - 1)}},
+		{name: "largest exact balance", status: http.StatusOK, body: `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":9007199254740990,"purchasedTrainingSteps":1}}`, want: &Subscription{Tier: 3, Active: true, Anlas: anlas(1<<53 - 1), AnlasFixed: anlas(1<<53 - 2), AnlasPurchased: anlas(1)}},
 		// timeUntilNextPercent is the seconds the bar takes to refill one
 		// percent; 0 (no refill), a value past 30 days or of another type
 		// leaves it unknown, and the usage readable.
@@ -284,6 +295,87 @@ func TestFetchSubscriptionReadsTheAccount(t *testing.T) {
 		require.NotNil(t, apiErr)
 		assert.Equal(t, []string{"CONNECT image.novelai.net:443"}, tunnels)
 	})
+}
+
+// ownerSubscription is the owner's NovelAI account as /user/subscription
+// answered it: Opus, the subscription's V5 share used up and 101% bought.
+const ownerSubscription = `{"tier":3,"active":true,"paymentProcessor":"chargebee","expiresAt":1797945013,"perks":{"maxPriorityActions":1000,"startPriority":10,"contextTokens":8192,"unlimitedMaxPriority":true,"moduleTrainingSteps":10000},"paymentProcessorData":null,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":19641},"accountType":0,"isGracePeriod":false,"isPaypal":false,"usage":{"percent":0,"purchasedPercent":101,"isNegative":false,"timeUntilNextPercent":7888},"isNewCustomer":false}`
+
+// TestMain keeps the readings the relay hands to the console away from a
+// database these tests do not have; TestRelayHandsTheKeysReadingToTheConsole
+// catches them.
+func TestMain(m *testing.M) {
+	recordReadings = func(int, []model.NovelAIReadingUpdate) {}
+	os.Exit(m.Run())
+}
+
+// The console classifies a key by the reading the relay takes: the same rule
+// as the relay's V5Available for a used-up allowance, any account that is
+// not active as inactive whatever its tier, an active one below Opus as
+// none, an Opus read without usage as unknown, and low below 10% left. The
+// reading keeps the figures NovelAI answered, the expected refill time, and
+// the Anlas split only while it adds up to the Anlas.
+func TestAccountReadingForTheConsole(t *testing.T) {
+	at := time.Unix(1797900000, 0)
+	anlas := func(value int64) *int64 { return &value }
+	opus := func(percent, purchased float64, negative bool) *Subscription {
+		return &Subscription{Tier: opusTier, Active: true, Usage: &SubscriptionUsage{Percent: percent, PurchasedPercent: purchased, Negative: negative, RefillPeriod: 7888 * time.Second}}
+	}
+	owner := opus(0, 101, false)
+	owner.Anlas, owner.AnlasFixed, owner.AnlasPurchased, owner.ExpiresAt = anlas(19641), anlas(0), anlas(19641), 1797945013
+	for _, tc := range []struct {
+		name    string
+		account *Subscription
+		want    string
+	}{
+		{"not read", nil, model.NovelAIV5Unread},
+		{"Scroll", &Subscription{Tier: 2, Active: true}, model.NovelAIV5None},
+		{"Opus not active", &Subscription{Tier: opusTier, Active: false}, model.NovelAIV5Inactive},
+		{"Paper not active", &Subscription{Tier: 0, Active: false}, model.NovelAIV5Inactive},
+		{"Opus without usage", &Subscription{Tier: opusTier, Active: true}, model.NovelAIV5Unknown},
+		{"counted as used up", opus(40, 0, true), model.NovelAIV5UsedUp},
+		{"1.99% left", opus(1.99, 0, false), model.NovelAIV5UsedUp},
+		{"2% left", opus(1, 1, false), model.NovelAIV5Low},
+		{"9.99% left", opus(9.99, 0, false), model.NovelAIV5Low},
+		{"10% left", opus(10, 0, false), model.NovelAIV5Available},
+		{"the owner's account", owner, model.NovelAIV5Available},
+		{"a negative bar and 3% bought", opus(-1, 3, false), model.NovelAIV5Low},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reading *model.NovelAIKeyReading
+			if tc.account != nil {
+				read := AccountReading(tc.account, at, model.NovelAIReadingByBalance)
+				reading = &read
+			}
+			state := model.NovelAIV5State(reading)
+			assert.Equal(t, tc.want, state)
+			if tc.account != nil && tc.account.Opus() {
+				assert.Equal(t, !tc.account.V5Available(), state == model.NovelAIV5UsedUp || state == model.NovelAIV5Unknown, "the relay's rule")
+			}
+		})
+	}
+
+	reading := AccountReading(owner, at, model.NovelAIReadingByRelay)
+	assert.Equal(t, model.NovelAIKeyReading{ReadAt: at.Unix(), Source: model.NovelAIReadingByRelay, Tier: 3, Active: true, ExpiresAt: 1797945013,
+		Anlas: anlas(19641), AnlasFixed: anlas(0), AnlasPurchased: anlas(19641),
+		Usage: &model.NovelAIUsageReading{Percent: 0, PurchasedPercent: 101, SecondsPerPercent: 7888}}, reading)
+
+	usedUp := opus(0, 0, true)
+	wait, ok := usedUp.V5Recovery()
+	require.True(t, ok)
+	assert.Equal(t, at.Add(wait).Unix(), AccountReading(usedUp, at, model.NovelAIReadingByRelay).RecoverAt)
+	assert.Zero(t, AccountReading(opus(40, 0, true), at, model.NovelAIReadingByRelay).RecoverAt, "a contradicting read names no time")
+
+	// A 402 replaced the Anlas: the split no longer adds up and is dropped.
+	refused := *owner
+	refused.Anlas = anlas(12)
+	split := AccountReading(&refused, at, model.NovelAIReadingByRefusal)
+	assert.Equal(t, anlas(12), split.Anlas)
+	assert.Nil(t, split.AnlasFixed)
+	assert.Nil(t, split.AnlasPurchased)
+
+	assert.Equal(t, model.NovelAIAnlasLowBelow, imageAnlas(freePixels, freeSteps, true, false, 1), "one Anlas-priced V5 image at the basic size")
+	assert.EqualValues(t, model.NovelAIV5FreeMarginPercent, v5AllowanceMargin)
 }
 
 // About how long until an Opus account's V5 images are free again (2% of the
@@ -9112,4 +9204,130 @@ func TestNovelAIAttemptBilling(t *testing.T) {
 		assert.Nil(t, run.info.ProviderBill)
 		assert.Equal(t, reads, upstream.reads(), "no account read for a request the table does not price")
 	})
+}
+
+// The relay hands the reading of each key it reads anyway to the console, by
+// the key's index in the channel: the account as the relay prices it, at the
+// time it was fetched. A node writes a channel's readings at once when a
+// key's state changes, otherwise at most every readingPersistInterval. A 402
+// showing the V5 allowance used up is handed at once, with the reading when
+// one stands and as a mark otherwise. A forwarder is never read, so nothing
+// is handed for it.
+func TestRelayHandsTheKeysReadingToTheConsole(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	resetGenerationQueue(t)
+	resetFree(t)
+	upstream, server := newHDUpstream(t)
+	upstream.answerBase(t, hdAnswered)
+	type handed struct {
+		channel int
+		updates []model.NovelAIReadingUpdate
+	}
+	var mu sync.Mutex
+	var got []handed
+	savedRecord, savedInterval := recordReadings, readingPersistInterval
+	recordReadings = func(channelID int, updates []model.NovelAIReadingUpdate) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, handed{channel: channelID, updates: updates})
+	}
+	t.Cleanup(func() {
+		recordReadings, readingPersistInterval = savedRecord, savedInterval
+		clear(readingsByChannel)
+	})
+	clear(readingsByChannel)
+	take := func() []handed {
+		mu.Lock()
+		defer mu.Unlock()
+		taken := got
+		got = nil
+		return taken
+	}
+	settings := dto.ChannelOtherSettings{NovelAIFreeFallback: true, NovelAIHDDisabled: true}
+	const v45 = `{"model":"nai-diffusion-4-5-full","prompt":"1girl","size":"1024x1024","hd":false}`
+	const usedUp = `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":12},"usage":{"percent":0,"purchasedPercent":0,"isNegative":true,"timeUntilNextPercent":7888}}`
+	keys := []string{"pst-test-hand-0", "pst-test-hand-1"}
+	upstream.answerKeySubscriptions(t, map[string]string{keys[0]: ownerSubscription, keys[1]: usedUp})
+	meta := multiKeyMeta(t, server, 964_501, 1, settings, keys...)
+
+	before := time.Now().Unix()
+	run := runHD(t, context.Background(), meta, "/v1/images/generations", v45)
+	require.NoError(t, run.err)
+	first := take()
+	require.Len(t, first, 1, "a key's first reading is written at once")
+	assert.Equal(t, 964_501, first[0].channel)
+	require.Len(t, first[0].updates, 1)
+	update := first[0].updates[0]
+	assert.Equal(t, 1, update.Index)
+	assert.Equal(t, keys[1], update.Key)
+	assert.False(t, update.Refused)
+	assert.Equal(t, model.NovelAIV5UsedUp, model.NovelAIV5State(&update.Reading))
+	assert.Equal(t, model.NovelAIReadingByRelay, update.Reading.Source)
+	assert.GreaterOrEqual(t, update.Reading.ReadAt, before)
+	assert.LessOrEqual(t, update.Reading.ReadAt, time.Now().Unix())
+	assert.Equal(t, update.Reading.ReadAt+2*7888, update.Reading.RecoverAt)
+
+	// The read stands: nothing new. A new read in the same state waits for
+	// the interval, and the background flush writes it.
+	run = runHD(t, context.Background(), meta, "/v1/images/generations", v45)
+	require.NoError(t, run.err)
+	assert.Empty(t, take())
+	accounts.Clear()
+	run = runHD(t, context.Background(), meta, "/v1/images/generations", v45)
+	require.NoError(t, run.err)
+	assert.Empty(t, take(), "same state within the interval")
+	flushStaleReadings(time.Now())
+	assert.Empty(t, take())
+	flushStaleReadings(time.Now().Add(readingPersistInterval))
+	flushed := take()
+	require.Len(t, flushed, 1)
+	require.Len(t, flushed[0].updates, 1)
+	assert.Equal(t, 1, flushed[0].updates[0].Index)
+	assert.Equal(t, model.NovelAIV5UsedUp, model.NovelAIV5State(&flushed[0].updates[0].Reading))
+
+	// A 402 for a V5 image the standing read prices free: the read marked
+	// used up is handed at once.
+	const charged = "pst-test-hand-charged"
+	upstream.answerSubscription(t, `{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":0,"purchasedTrainingSteps":20},"usage":{"percent":40,"purchasedPercent":0,"isNegative":false}}`)
+	upstream.answerBase(t, notEnoughAnlas(30, 20))
+	single := officialMeta(server, charged, settings)
+	single.ChannelId = 964_502
+	run = runHD(t, context.Background(), single, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024","hd":false}`)
+	require.Error(t, run.err)
+	refusal, marked := baseRefused(charged)
+	require.True(t, marked)
+	require.True(t, refusal.v5NotFree)
+	refused := take()
+	require.Len(t, refused, 2, "the reading, then the 402")
+	last := refused[1].updates[0]
+	assert.Equal(t, 0, last.Index)
+	assert.Equal(t, charged, last.Key)
+	assert.Equal(t, model.NovelAIReadingByRefusal, last.Reading.Source)
+	assert.NotZero(t, last.Reading.RefusedAt)
+	require.NotNil(t, last.Reading.Usage)
+	assert.True(t, last.Reading.Usage.Negative)
+	assert.Equal(t, 40.0, last.Reading.Usage.Percent)
+	assert.Equal(t, int64(20), *last.Reading.Anlas)
+	assert.Equal(t, model.NovelAIV5UsedUp, model.NovelAIV5State(&last.Reading))
+
+	// The read no longer stands when the 402 comes: only the mark.
+	savedTTL := accountTTL
+	accountTTL = 0
+	t.Cleanup(func() { accountTTL = savedTTL })
+	baseCannotPay.Clear()
+	const expired = "pst-test-hand-expired"
+	single.ApiKey, single.ChannelId = expired, 964_503
+	run = runHD(t, context.Background(), single, "/v1/images/generations", `{"model":"nai-diffusion-5-full","prompt":"1girl","size":"1024x1024","hd":false}`)
+	require.Error(t, run.err)
+	marks := take()
+	require.Len(t, marks, 2)
+	assert.Equal(t, []model.NovelAIReadingUpdate{{Index: 0, Key: expired, Refused: true}}, marks[1].updates)
+	accountTTL = savedTTL
+
+	// A forwarder is never read.
+	forwarder := relaycommon.ChannelMeta{ChannelBaseUrl: server.URL, ApiKey: "pst-test-hand-forwarder", ChannelId: 964_504, ChannelOtherSettings: settings}
+	upstream.answerBase(t, hdAnswered)
+	run = runHD(t, context.Background(), forwarder, "/v1/images/generations", v45)
+	require.NoError(t, run.err)
+	assert.Empty(t, take())
 }

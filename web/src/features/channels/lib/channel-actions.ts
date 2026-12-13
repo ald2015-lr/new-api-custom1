@@ -60,6 +60,11 @@ export const channelsQueryKeys = {
   detail: (id: number) => [...channelsQueryKeys.details(), id] as const,
   pluginCredentials: (id: number) =>
     [...channelsQueryKeys.detail(id), 'plugin_credentials'] as const,
+  novelaiAccount: (id: number) =>
+    [...channelsQueryKeys.detail(id), 'novelai_account'] as const,
+  // Not under lists(): updates written for every list cache (the channel
+  // test dialog's) expect a page of channels there.
+  novelaiUsage: () => [...channelsQueryKeys.all, 'novelai_usage'] as const,
 }
 
 function getChannelTestResponseTime(

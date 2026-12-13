@@ -64,6 +64,12 @@ type ChannelsContextType = {
   setEnableTagMode: (enabled: boolean) => void
   sorting: SortingState
   setSorting: OnChangeFn<SortingState>
+  /**
+   * Whether a sort was picked while the V5 filter is on; until then that
+   * list is in urgency order (channelListSorting).
+   */
+  v5SortChosen: boolean
+  setV5SortChosen: (chosen: boolean) => void
   batchMode: boolean
   setBatchMode: (enabled: boolean) => void
   sensitiveVisible: boolean
@@ -104,6 +110,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
     // Retain the existing ID-sort preference for returning users.
     localStorage.setItem('channels-id-sort', String(idSort))
   }, [idSort])
+  const [v5SortChosen, setV5SortChosen] = useState(false)
   const [batchMode, setBatchMode] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
   const [priorityActionContainer, setPriorityActionContainer] =
@@ -130,6 +137,8 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       setEnableTagMode,
       sorting,
       setSorting,
+      v5SortChosen,
+      setV5SortChosen,
       batchMode,
       setBatchMode,
       sensitiveVisible,
@@ -144,6 +153,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       currentTag,
       enableTagMode,
       sorting,
+      v5SortChosen,
       batchMode,
       sensitiveVisible,
       priorityActionContainer,

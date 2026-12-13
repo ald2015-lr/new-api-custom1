@@ -24,6 +24,8 @@ import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { CHANNEL_TYPE_NOVELAI } from '../../constants'
@@ -80,6 +82,7 @@ afterEach(() => {
   client.clear()
   localStorage.clear()
   vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset()
 })
 
 test('a NovelAI balance shows as Anlas rather than as an amount of money', () => {
@@ -132,7 +135,12 @@ function QueryBalance(props: { channel: Channel }) {
   return <BalanceQueryDialog open onOpenChange={vi.fn()} />
 }
 
+// The dialog is the channel's NovelAI account: its Anlas and, for an
+// administrator who may operate channels, the balance update.
 test('the balance dialog of a NovelAI channel queries and shows Anlas', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/channel/update_balance/64') {
       return { data: { success: true, message: '', balance: 250 } }
