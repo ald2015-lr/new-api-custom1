@@ -362,6 +362,7 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	}
 	var targets []model.FpAuditTarget
 	quickNoAccount := false
+	unaudited := map[int64]bool{}
 	for i := range snapshot.targets {
 		t := &snapshot.targets[i]
 		o.Targets.Total++
@@ -375,6 +376,7 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		// live accusation) is taken off again below: users see it.
 		if !t.QuickCheck && !t.Enabled {
 			o.Targets.Unaudited++
+			unaudited[t.Id] = true
 		}
 		if t.Enabled {
 			targets = append(targets, *t)
@@ -537,9 +539,10 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	}
 	deepOffInconsistent := false
 	for _, item := range list.Items {
-		if item.Paused {
+		if item.Paused && unaudited[item.TargetId] {
 			// Every check is off, but a live accusation keeps it on the
-			// user page: users do see it.
+			// user page: users do see it. (Only a name the fresh read
+			// counted: the list may be up to two minutes old.)
 			o.Targets.Unaudited--
 		}
 		o.PublicCounts[item.State]++

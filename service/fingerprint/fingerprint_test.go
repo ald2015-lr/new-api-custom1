@@ -26213,6 +26213,15 @@ func TestQuickCheckRunner(t *testing.T) {
 			"only the eligible names count as checked: not the alias, the unsupported or the quick-off name")
 		assert.Equal(t, 1, got.CycleDays, "a budget of 100 USD plans every name today")
 		assert.Equal(t, 2, unaudited, "the paused accused name is on the user page; the target and glm-5 are not")
+		// The user page's list may be up to two minutes old on another node:
+		// a name it still shows paused but that has a check on again now is
+		// not taken off twice.
+		require.NoError(t, model.UpdateFpAuditTarget(accused.Id, map[string]any{"quick_check": true}))
+		InvalidateConsoleCaches()
+		stale, err := BuildAdminOverview(ctx, now)
+		require.NoError(t, err)
+		assert.Equal(t, 2, stale.Targets.Unaudited)
+		require.NoError(t, model.UpdateFpAuditTarget(accused.Id, map[string]any{"quick_check": false}))
 
 		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1"})
 		got, _ = coverage()
