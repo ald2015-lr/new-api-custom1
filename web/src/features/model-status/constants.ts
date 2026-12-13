@@ -140,10 +140,14 @@ export const STATUS_BADGES = {
 
 /**
  * The picked look of a status counter and a vendor chip: a primary border,
- * ring and tint, clearly apart from the shared toggle's faint grey.
+ * ring and tint, clearly apart from the shared toggle's faint grey. The
+ * aria-pressed rules come after the toggle's focus-visible ring and border
+ * in the stylesheet, with the same specificity, so a picked tile gets the
+ * focus ring back with the more specific aria-pressed:focus-visible: rules;
+ * without them a focused picked tile would look just like a picked one.
  */
 export const PRESSED_TONE =
-  'aria-pressed:border-primary aria-pressed:bg-primary/10 aria-pressed:text-foreground aria-pressed:ring-1 aria-pressed:ring-primary'
+  'aria-pressed:border-primary aria-pressed:bg-primary/10 aria-pressed:text-foreground aria-pressed:ring-1 aria-pressed:ring-primary aria-pressed:focus-visible:border-ring aria-pressed:focus-visible:ring-[3px] aria-pressed:focus-visible:ring-ring/50'
 
 /** The look of a state this page does not know (its raw code is shown). */
 export const UNKNOWN_STATE_TONE = TONE_NEUTRAL

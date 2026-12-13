@@ -612,6 +612,34 @@ describe('filters', () => {
     expect(other).toHaveAttribute('aria-pressed', 'false')
   })
 
+  it('keeps the keyboard focus ring on a picked counter and vendor chip', async () => {
+    serve([modelStatus(MIXED)])
+    renderPage({ search: { status: 'consistent', vendor: 'claude' } })
+    const counters = await screen.findByRole('group', {
+      name: 'Filter by status',
+    })
+    const counter = within(counters).getByRole('button', {
+      name: /^No mismatch found, /,
+    })
+    const chip = within(
+      screen.getByRole('group', { name: 'Filter by vendor' })
+    ).getByRole('button', { name: 'Claude' })
+
+    // The picked look's ring and border (aria-pressed:*) come after the
+    // toggle's focus-visible:* rules in the stylesheet with the same
+    // specificity, so a picked tile needs its own, more specific focus
+    // style or focus on it would look exactly like being picked.
+    for (const pressed of [counter, chip]) {
+      expect(pressed).toHaveAttribute('aria-pressed', 'true')
+      expect(pressed).toHaveClass(
+        'focus-visible:ring-[3px]',
+        'aria-pressed:focus-visible:border-ring',
+        'aria-pressed:focus-visible:ring-[3px]',
+        'aria-pressed:focus-visible:ring-ring/50'
+      )
+    }
+  })
+
   it('a vendor chip filters the cards and writes the vendor to the URL', async () => {
     serve([modelStatus(MIXED)])
     const { onWrite } = renderPage()
