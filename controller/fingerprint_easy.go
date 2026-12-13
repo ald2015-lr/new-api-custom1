@@ -30,6 +30,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -1034,7 +1035,11 @@ func fingerprintUsableGroups(group string) []string {
 // (service.GetUserGroupRatio: a special user-group ratio first, else the
 // group's ratio; with "auto", the highest ratio the token may be routed
 // to, so the estimate is an upper bound). Memory only. An estimate for
-// quick checks: it books nothing.
+// quick checks: it books nothing. A billing expression is read, never
+// changed (pkg/billingexpr): a single fixed request price is a per-call
+// price; otherwise its token prices are its cost at 1M prompt and at 1M
+// completion tokens of a 4000-token context, less its cost at none (a fixed
+// surcharge inside a token expression and request rules are left out).
 func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SitePrice, error) {
 	unknown := fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}
 	var price *model.Pricing
@@ -1045,7 +1050,7 @@ func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SiteP
 			break
 		}
 	}
-	if price == nil || price.BillingExpr != "" || len(price.BillingPluginVariants) > 0 {
+	if price == nil || len(price.BillingPluginVariants) > 0 {
 		return unknown, nil
 	}
 	ratio := 0.0
@@ -1058,6 +1063,23 @@ func fingerprintSitePrice(name, userGroup, tokenGroup string) (fingerprint.SiteP
 		ratio = service.GetUserGroupRatio(userGroup, userGroup)
 	default:
 		ratio = service.GetUserGroupRatio(userGroup, tokenGroup)
+	}
+	if expr := price.BillingExpr; expr != "" {
+		if fixed, single, perRequest := billingexpr.FixedRequestPricing(expr); perRequest {
+			if !single {
+				return unknown, nil
+			}
+			return fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: fixed * ratio}, nil
+		}
+		const contextLen = 4000
+		base, _, baseErr := billingexpr.RunExpr(expr, billingexpr.TokenParams{Len: contextLen})
+		prompt, _, promptErr := billingexpr.RunExpr(expr, billingexpr.TokenParams{P: 1e6, Len: contextLen})
+		completion, _, completionErr := billingexpr.RunExpr(expr, billingexpr.TokenParams{C: 1e6, Len: contextLen})
+		in, out := (prompt-base)/1e6, (completion-base)/1e6
+		if baseErr != nil || promptErr != nil || completionErr != nil || !(in >= 0) || !(out >= 0) || math.IsInf(in, 0) || math.IsInf(out, 0) {
+			return unknown, nil
+		}
+		return fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: in * ratio, OutputPerM: out * ratio}, nil
 	}
 	switch price.QuotaType {
 	case 1:

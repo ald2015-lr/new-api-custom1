@@ -310,4 +310,10 @@ const (
 	MsgFingerprintAccountMissingContent            = "fingerprint.account_missing_content"
 	MsgFingerprintReferenceGroupLeakSubject        = "fingerprint.reference_group_leak_subject"
 	MsgFingerprintReferenceGroupLeakContent        = "fingerprint.reference_group_leak_content"
+	MsgFingerprintQuickFindingSubject              = "fingerprint.quick_finding_subject"
+	MsgFingerprintQuickFindingContent              = "fingerprint.quick_finding_content"
+	MsgFingerprintQuickConfirmedSubject            = "fingerprint.quick_confirmed_subject"
+	MsgFingerprintQuickConfirmedContent            = "fingerprint.quick_confirmed_content"
+	MsgFingerprintQuickDailyStartedSubject         = "fingerprint.quick_daily_started_subject"
+	MsgFingerprintQuickDailyStartedContent         = "fingerprint.quick_daily_started_content"
 )

@@ -33,6 +33,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/fingerprint/judge"
 	"github.com/QuantumNous/new-api/service/fingerprint/quickcheck"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
@@ -68,9 +69,36 @@ const (
 	quickCheckMaxTargets    = 50
 	quickCheckMaxNames      = 500
 	quickCheckEstimateSlack = 0.005
-	quickCheckDailyWindow   = 20 * 3600
 	quickCheckQueueDropDays = 30
 	quickCheckLatestTTL     = 5
+	// A scheduled check reserves for the relay padding it last observed
+	// (quickScheduledPaddingFactor of it, at least quickScheduledPaddingFloor)
+	// once one was observed; before that, like a manual check.
+	quickScheduledPaddingFloor  = 1000
+	quickScheduledPaddingFactor = 1.5
+	// Scheduled checks of a UTC day: re-checks within its first
+	// quickRecheckWindow (but at least quickRepeatMinGap after the finding),
+	// the rotation from quickRotationStart for quickRotationWindow.
+	quickRecheckWindow  = 2 * 3600
+	quickRotationStart  = 2 * 3600
+	quickRotationWindow = 18 * 3600
+	// The daily plan's capacity per audit group: quickPlanDutyCycle of the
+	// day's remaining seconds over the mean duration of the group's newest
+	// quickPlanDurationRows site-path checks (quickPlanDefaultDuration
+	// without any, at least quickPlanMinDuration), less its backlog. A task
+	// run claims for four minutes and the next run starts five minutes after
+	// it ends, and one site-path check runs at a time per group.
+	quickPlanDutyCycle       = 0.4
+	quickPlanDurationRows    = 200
+	quickPlanDefaultDuration = 90
+	quickPlanMinDuration     = 20
+	// Budget shares of the plan: re-checks take at most half of the daily
+	// cap while other names wait; the rotation stops at 90 % of it.
+	quickPlanRecheckShare  = 0.5
+	quickPlanRotationShare = 0.9
+	// quickPlanExpectedFactor turns the cost of a name's newest check into
+	// its expected cost.
+	quickPlanExpectedFactor = 1.2
 )
 
 // Skip reasons of an estimate item.
@@ -82,6 +110,12 @@ const (
 	QuickSkipNameInvalid       = "name_invalid"
 	QuickSkipAlreadyQueued     = "already_queued"
 	QuickSkipPriceUnknown      = "price_unknown"
+	// QuickSkipAliasName: a scheduled check of a name that says no model
+	// could not vouch for it (the user page shows "cannot be verified").
+	QuickSkipAliasName = "alias_name"
+	// QuickSkipNotSupported: the claim is outside the engine's tables; a
+	// scheduled check could only read no_reading.
+	QuickSkipNotSupported = "not_supported"
 )
 
 var (
@@ -107,11 +141,16 @@ type QuickCheckBrief struct {
 	DetectedModel  string `json:"detected_model"`
 	Strength       string `json:"strength"`
 	FinishedAt     int64  `json:"finished_at"`
+	// Reading is what the check says publicly (model.FpQuickReading*, ""
+	// unless it succeeded); TriggerKind manual | daily | confirm.
+	Reading     string `json:"reading"`
+	TriggerKind string `json:"trigger_kind"`
 }
 
 func quickCheckBrief(q *model.FpQuickCheck) QuickCheckBrief {
 	return QuickCheckBrief{Id: q.Id, Path: q.Path, ChannelId: q.ChannelId, Status: q.Status, Verdict: q.Verdict,
-		DetectedFamily: q.DetectedFamily, DetectedModel: q.DetectedModel, Strength: q.Strength, FinishedAt: q.FinishedAt}
+		DetectedFamily: q.DetectedFamily, DetectedModel: q.DetectedModel, Strength: q.Strength, FinishedAt: q.FinishedAt,
+		Reading: q.Reading, TriggerKind: q.TriggerKind}
 }
 
 // QuickCheckView is a quick check as root sees it; Signals only on the
@@ -123,7 +162,6 @@ type QuickCheckView struct {
 	ChannelName     string            `json:"channel_name"`
 	AuditGroup      string            `json:"audit_group"`
 	CheckSet        string            `json:"check_set"`
-	TriggerKind     string            `json:"trigger_kind"`
 	ClaimedFamily   string            `json:"claimed_family"`
 	ClaimedModel    string            `json:"claimed_model"`
 	Decisive        []string          `json:"decisive"`
@@ -189,7 +227,7 @@ func channelNames(ids []int) map[int]string {
 // QuickCheckViewOf is the view of row; withSignals adds the readings.
 func quickCheckViewOf(q *model.FpQuickCheck, channelName string, withSignals bool) QuickCheckView {
 	v := QuickCheckView{QuickCheckBrief: quickCheckBrief(q), TargetId: q.TargetId, PublicName: q.PublicName, ChannelName: channelName,
-		AuditGroup: q.AuditGroup, CheckSet: q.CheckSet, TriggerKind: q.TriggerKind, ClaimedFamily: q.ClaimedFamily, ClaimedModel: q.ClaimedModel,
+		AuditGroup: q.AuditGroup, CheckSet: q.CheckSet, ClaimedFamily: q.ClaimedFamily, ClaimedModel: q.ClaimedModel,
 		Decisive: []string{}, Abstain: []string{}, RequestsPlanned: q.RequestsPlanned, RequestsSent: q.RequestsSent, TokensUsed: q.TokensUsed,
 		CostUsd: q.CostUsd, EstimateUsd: q.EstimateUsd, PriceBasis: q.PriceBasis, Error: storedMessage(q.Error),
 		CreatedAt: q.CreatedAt, StartedAt: q.StartedAt}
@@ -249,10 +287,12 @@ type QuickCheckChannelBrief struct {
 
 // QuickCheckActive is a pending or running check.
 type QuickCheckActive struct {
-	Id        int64  `json:"id"`
-	Path      string `json:"path"`
-	ChannelId int    `json:"channel_id"`
-	Status    string `json:"status"`
+	Id          int64  `json:"id"`
+	Path        string `json:"path"`
+	ChannelId   int    `json:"channel_id"`
+	Status      string `json:"status"`
+	TriggerKind string `json:"trigger_kind"`
+	ScheduledAt int64  `json:"scheduled_at"`
 }
 
 // QuickChecksOfTarget is the latest quick checks of one target.
@@ -304,9 +344,11 @@ func LatestQuickChecks(now int64, fresh bool) ([]QuickChecksOfTarget, error) {
 		}
 	}
 	names := channelNames(channelIDs)
+	seen := map[int64]bool{}
 	touch := func(id int64) *QuickChecksOfTarget {
 		entry := byTarget[id]
-		if entry != nil && !slices.Contains(order, id) {
+		if entry != nil && !seen[id] {
+			seen[id] = true
 			order = append(order, id)
 		}
 		return entry
@@ -326,7 +368,8 @@ func LatestQuickChecks(now int64, fresh bool) ([]QuickChecksOfTarget, error) {
 	}
 	for _, q := range active {
 		if entry := touch(q.TargetId); entry != nil {
-			entry.Active = append(entry.Active, QuickCheckActive{Id: q.Id, Path: q.Path, ChannelId: q.ChannelId, Status: q.Status})
+			entry.Active = append(entry.Active, QuickCheckActive{Id: q.Id, Path: q.Path, ChannelId: q.ChannelId, Status: q.Status,
+				TriggerKind: q.TriggerKind, ScheduledAt: q.ScheduledAt})
 		}
 	}
 	slices.Sort(order)
@@ -367,7 +410,10 @@ type QuickCheckEstimateItem struct {
 	OutputPerM    float64 `json:"output_per_m"`
 	EstimateUSD   float64 `json:"estimate_usd"`
 	EstimateKnown bool    `json:"estimate_known"`
-	Skip          string  `json:"skip"`
+	// TypicalUSD is what a check usually costs: the relay padding last
+	// observed and half the output caps (EstimateUSD is the worst case).
+	TypicalUSD float64 `json:"typical_usd"`
+	Skip       string  `json:"skip"`
 
 	group      string
 	channelIDs []int
@@ -375,6 +421,8 @@ type QuickCheckEstimateItem struct {
 	claim      quickcheck.Claim
 	price      SitePrice
 	padding    int
+	// quickOn: the target is in the regular quick checks.
+	quickOn bool
 }
 
 // QuickCheckBudgetView is today's quick pool against its caps.
@@ -406,6 +454,11 @@ type QuickCheckEstimate struct {
 	RaiseCapToUSD     float64                  `json:"raise_cap_to_usd"`
 	AuditAccount      *QuickCheckAccountView   `json:"audit_account"`
 	OverCapNames      int                      `json:"over_cap_names"`
+	// The daily plan (daily estimates only): the names planned today, the
+	// re-checks among them, and how many days a round of the others takes.
+	PlannedNames int `json:"planned_names"`
+	RecheckNames int `json:"recheck_names"`
+	CycleDays    int `json:"cycle_days"`
 
 	// fitsUSD and fitsTokens say which cap of pool quick FitsToday failed;
 	// spent and reserved are today's pool, unknownTokens the worst-case
@@ -417,6 +470,7 @@ type QuickCheckEstimate struct {
 	unknownTokens   int64
 	path            quickcheck.Path
 	set             quickcheck.Set
+	plan            quickPlan
 }
 
 // quickCheckPath maps the request's path ("site" or "channels").
@@ -448,18 +502,28 @@ func quickTokenPrice(tokens int64, perM float64) float64 {
 	return float64(tokens) * perM / 1e6
 }
 
-// estimateCheck is the worst case of one check (one channel) of claim:
-// requests, tokens and USD. Per call: requests × the call price; tokens:
-// per planned probe its estimated prompt plus the relay padding allowance
-// and its output cap; unknown: tokens only.
-func estimateCheck(name string, claim quickcheck.Claim, set quickcheck.Set, path quickcheck.Path, price SitePrice, padding int) (requests int, tokens int64, usd float64) {
+// quickPaddingAllowance is the relay padding a reservation allows for per
+// request: a manual check max(8000, 1.2 × the padding last observed); a
+// scheduled one 1.5 × it (at least 1000) once one was observed, else 8000.
+func quickPaddingAllowance(last int, scheduled bool) int {
+	if scheduled && last > 0 {
+		return max(quickScheduledPaddingFloor, int(math.Ceil(quickScheduledPaddingFactor*float64(last))))
+	}
+	return max(quickCheckPaddingFloor, int(math.Ceil(quickCheckPaddingFactor*float64(last))))
+}
+
+// quickCheckCost is the cost of one check (one channel) of claim when every
+// planned probe carries padding tokens of relay padding and answers
+// outShare of its output cap: requests, tokens and USD. Per call: requests
+// × the call price; unknown: tokens only. With the padding allowance and an
+// outShare of 1 it is the worst case a check reserves.
+func quickCheckCost(name string, claim quickcheck.Claim, set quickcheck.Set, path quickcheck.Path, price SitePrice, padding int, outShare float64) (requests int, tokens int64, usd float64) {
 	plan := quickcheck.Plan(claim, set, path)
-	allowance := max(quickCheckPaddingFloor, int(math.Ceil(quickCheckPaddingFactor*float64(padding))))
 	var in, out int64
 	for _, id := range plan {
 		p := quickcheck.ProbeOf(id)
-		in += int64(tokenkit.Estimate(name, p.Prompt) + allowance)
-		out += int64(p.WorstOutput)
+		in += int64(tokenkit.Estimate(name, p.Prompt) + padding)
+		out += int64(math.Ceil(float64(p.WorstOutput) * outShare))
 	}
 	tokens = in + out
 	switch price.Basis {
@@ -548,7 +612,26 @@ func quickCheckChannelsOf(group string, names []string) (map[string]quickChannel
 	return out, nil
 }
 
-// EstimateQuickChecks estimates the checks of the request at now.
+// quickSubject is a name an estimate covers.
+type quickSubject struct {
+	targetID int64
+	name     string
+	group    string
+	quickOn  bool
+}
+
+// quickActiveKey is a target and path with a pending or running check.
+type quickActiveKey struct {
+	targetID int64
+	path     string
+}
+
+// EstimateQuickChecks estimates the checks of the request at now. A daily
+// estimate covers the names in the regular quick checks and the names a
+// re-check is owed (a pending review, a mismatch, a strong reading written
+// before the reading column), judges each by its own claim, skips what a
+// scheduled check could not vouch for, and runs the day's selection
+// (quickPlan) under the daily budget.
 func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEstimate, error) {
 	s := operation_setting.GetFingerprintSetting()
 	deps := CurrentDeps()
@@ -571,21 +654,26 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 	}
 	est := QuickCheckEstimate{Items: []QuickCheckEstimateItem{}, path: path, set: set}
 
-	type subject struct {
-		targetID int64
-		name     string
-		group    string
-	}
-	var subjects []subject
+	var subjects []quickSubject
+	var histories map[string]*quickHistory
 	switch {
 	case req.Daily:
 		targets, err := model.ListFpAuditTargets(false)
 		if err != nil {
 			return est, err
 		}
+		if histories, err = quickHistories(now, targets, s); err != nil {
+			return est, err
+		}
+		windowStart := now - int64(s.QuickCheckFreshDays)*secondsPerDay
 		for _, t := range targets {
-			if t.QuickCheck {
-				subjects = append(subjects, subject{t.Id, t.PublicName, auditGroup(&t)})
+			h := histories[t.PublicName]
+			owed := h.state.State == judge.StatePendingReview || h.state.State == judge.StateInconsistent
+			if n := len(h.rows); n > 0 && h.rows[n-1].legacyStrong && h.rows[n-1].at >= windowStart {
+				owed = true
+			}
+			if t.QuickCheck || owed {
+				subjects = append(subjects, quickSubject{t.Id, t.PublicName, auditGroup(&t), t.QuickCheck})
 			}
 		}
 	case len(req.TargetIDs) > 0:
@@ -593,28 +681,39 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		if err != nil {
 			return est, err
 		}
+		byID := make(map[int64]*model.FpAuditTarget, len(targets))
+		for i := range targets {
+			byID[targets[i].Id] = &targets[i]
+		}
+		seen := map[int64]bool{}
 		for _, id := range req.TargetIDs {
-			i := slices.IndexFunc(targets, func(t model.FpAuditTarget) bool { return t.Id == id })
-			if i < 0 {
+			t := byID[id]
+			if t == nil {
 				return est, common.NewMessage("Audit target {{id}} was not found", map[string]any{"id": id})
 			}
-			if !slices.ContainsFunc(subjects, func(s subject) bool { return s.targetID == id }) {
-				subjects = append(subjects, subject{id, targets[i].PublicName, auditGroup(&targets[i])})
+			if !seen[id] {
+				seen[id] = true
+				subjects = append(subjects, quickSubject{id, t.PublicName, auditGroup(t), t.QuickCheck})
 			}
 		}
 	default:
 		for _, name := range model.TrimFpNames(req.Names) {
-			subjects = append(subjects, subject{0, name, cmp.Or(strings.TrimSpace(req.AuditGroup), auditDefaultGroup)})
+			subjects = append(subjects, quickSubject{0, name, cmp.Or(strings.TrimSpace(req.AuditGroup), auditDefaultGroup), false})
 		}
 	}
 
 	var targetIDs []int64
 	byGroup := map[string][]string{}
+	inGroup := map[string]map[string]bool{}
 	for _, sub := range subjects {
 		if sub.targetID > 0 {
 			targetIDs = append(targetIDs, sub.targetID)
 		}
-		if TargetNameValid(sub.name) && !slices.Contains(byGroup[sub.group], sub.name) {
+		if TargetNameValid(sub.name) && !inGroup[sub.group][sub.name] {
+			if inGroup[sub.group] == nil {
+				inGroup[sub.group] = map[string]bool{}
+			}
+			inGroup[sub.group][sub.name] = true
 			byGroup[sub.group] = append(byGroup[sub.group], sub.name)
 		}
 	}
@@ -625,6 +724,11 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 	activeChecks, err := model.ListActiveFpQuickChecks()
 	if err != nil {
 		return est, err
+	}
+	activeOf := map[quickActiveKey][]int{}
+	for _, q := range activeChecks {
+		key := quickActiveKey{q.TargetId, q.Path}
+		activeOf[key] = append(activeOf[key], q.ChannelId)
 	}
 	accounts, err := model.ListActiveFpAuditAccountsTx(model.DB)
 	if err != nil {
@@ -644,7 +748,7 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 	_, e2eErr := ResolveE2ETarget(s, deps)
 
 	for _, sub := range subjects {
-		item := QuickCheckEstimateItem{TargetId: sub.targetID, PublicName: sub.name, group: sub.group, padding: paddings[sub.targetID]}
+		item := QuickCheckEstimateItem{TargetId: sub.targetID, PublicName: sub.name, group: sub.group, padding: paddings[sub.targetID], quickOn: sub.quickOn}
 		if !TargetNameValid(sub.name) {
 			item.Skip = QuickSkipNameInvalid
 			est.Items = append(est.Items, item)
@@ -652,9 +756,11 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		}
 		channels := channelsOf[sub.group][sub.name]
 		ids := channels.ids
-		real, _ := RealModelOf(sub.name, channels.upstreams)
-		item.claim = quickcheck.NewClaim(real)
-		item.ClaimedFamily, item.ClaimedModel = item.claim.Family, real
+		qc := quickClaimOf(sub.name, channels.upstreams)
+		item.claim = qc.claim
+		item.ClaimedFamily, item.ClaimedModel = qc.claim.Family, qc.claim.Model
+		nameReal, _ := RealModelOf(sub.name, nil)
+		kind := quickNameKindOf(quickcheck.NewClaim(nameReal))
 		if item.price, err = deps.sitePrice(sub.name, sub.group, accountOf[sub.group]); err != nil {
 			return est, err
 		}
@@ -666,12 +772,18 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 			item.channelIDs = []int{0}
 		}
 		item.Channels = len(item.channelIDs)
-		requests, tokens, usd := estimateCheck(sub.name, item.claim, set, path, item.price, item.padding)
+		requests, tokens, usd := quickCheckCost(sub.name, item.claim, set, path, item.price, quickPaddingAllowance(item.padding, req.Daily), 1)
+		_, _, typical := quickCheckCost(sub.name, item.claim, set, path, item.price, item.padding, 0.5)
 		item.RequestsMax = requests * item.Channels
 		item.tokens = tokens * int64(item.Channels)
 		item.EstimateUSD = usd * float64(item.Channels)
+		item.TypicalUSD = typical * float64(item.Channels)
 		item.EstimateKnown = item.price.Basis != SitePriceUnknown
 		switch {
+		case req.Daily && kind == quickNameAlias:
+			item.Skip = QuickSkipAliasName
+		case req.Daily && !item.claim.Supported():
+			item.Skip = QuickSkipNotSupported
 		case len(ids) == 0:
 			item.Skip = QuickSkipNoChannel
 		case path == quickcheck.PathSite && accountOf[sub.group] == nil:
@@ -681,13 +793,11 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		case req.Daily && !item.EstimateKnown:
 			item.Skip = QuickSkipPriceUnknown
 		}
-		if item.Skip == "" && sub.targetID > 0 && slices.ContainsFunc(activeChecks, func(q model.FpQuickCheck) bool {
-			if q.TargetId != sub.targetID || q.Path != string(path) {
-				return false
+		if item.Skip == "" && sub.targetID > 0 {
+			active := activeOf[quickActiveKey{sub.targetID, string(path)}]
+			if path == quickcheck.PathSite && len(active) > 0 || slices.ContainsFunc(item.channelIDs, func(id int) bool { return slices.Contains(active, id) }) {
+				item.Skip = QuickSkipAlreadyQueued
 			}
-			return path == quickcheck.PathSite || slices.Contains(item.channelIDs, q.ChannelId)
-		}) {
-			item.Skip = QuickSkipAlreadyQueued
 		}
 		est.Items = append(est.Items, item)
 	}
@@ -771,25 +881,16 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 	est.fitsTokens = unknownTokens == 0 ||
 		fits(Amount{Tokens: spent.Tokens}, Amount{Tokens: reserved.Tokens}, Amount{Tokens: unknownTokens}, Amount{Tokens: caps.Quick.Tokens}, 1)
 	est.FitsToday = est.fitsUSD && est.fitsTokens
-	if req.Daily && !est.FitsToday {
-		// The names a full day leaves unchecked, in target order.
-		left := caps.Quick
-		for _, item := range est.Items {
-			if item.Skip != "" {
-				continue
-			}
-			left.USD -= item.EstimateUSD
-			if !item.EstimateKnown {
-				left.Tokens -= item.tokens
-			}
-			if left.Tokens < 0 || left.USD < -1e-9 {
-				est.OverCapNames++
-			}
-		}
-	}
 	if !est.fitsUSD {
 		// Raising the USD cap helps only when the USD cap is what binds.
 		est.RaiseCapToUSD = math.Ceil((spent.USD + reserved.USD + est.TotalUSD) * 1.3)
+	}
+	if req.Daily {
+		if est.plan, err = dailyQuickPlan(&est, histories, caps.Quick.USD, now); err != nil {
+			return est, err
+		}
+		est.PlannedNames, est.RecheckNames, est.CycleDays = len(est.plan.picked), est.plan.rechecks, est.plan.cycleDays
+		est.OverCapNames = est.plan.overCap
 	}
 	return est, nil
 }
@@ -845,6 +946,8 @@ var quickSkipMessages = map[string]string{
 	QuickSkipNameInvalid:       "The name is too long or has spaces, so it cannot be audited",
 	QuickSkipAlreadyQueued:     "Already being checked",
 	QuickSkipPriceUnknown:      "Cost cannot be estimated, so it is not checked automatically",
+	QuickSkipAliasName:         "The name does not say which model it is",
+	QuickSkipNotSupported:      "Quick checks do not support this model yet",
 }
 
 // errNothingToCheck is the refusal of a start whose items were all
@@ -1030,8 +1133,9 @@ type QuickCheckTaskSummary struct {
 
 // RunQuickCheckTask is one run of the quick-check work (after the
 // controller started a queued registration): the stale sweep, the daily
-// plan, the due checks (three at a time, no new claim after four minutes),
-// then retention.
+// plan (only while the master switch and scheduled quick checks are on),
+// the due checks (three at a time, no new claim after four minutes), then
+// retention.
 func RunQuickCheckTask(ctx context.Context, now int64) (QuickCheckTaskSummary, error) {
 	summary := QuickCheckTaskSummary{}
 	s := operation_setting.GetFingerprintSetting()
@@ -1046,7 +1150,8 @@ func RunQuickCheckTask(ctx context.Context, now int64) (QuickCheckTaskSummary, e
 		}
 	}
 	summary.Ran = runDueQuickChecks(ctx, now)
-	if summary.Deleted, err = model.DeleteFpQuickChecksBefore(now-int64(s.QuickCheckRetentionDays)*budgetDaySeconds, 1000); err != nil {
+	// Rows are kept at least as long as a result stays valid.
+	if summary.Deleted, err = model.DeleteFpQuickChecksBefore(now-int64(quickKeepDays(s))*budgetDaySeconds, 1000); err != nil {
 		return summary, err
 	}
 	if _, err := model.DeleteEndedFpRegistrationQueueBefore(now - quickCheckQueueDropDays*budgetDaySeconds); err != nil {
@@ -1083,10 +1188,14 @@ func sweepQuickChecks(now int64) (int, error) {
 	return len(stale), nil
 }
 
-// planDailyQuickChecks plans today's daily checks once per UTC day: one
-// pending site-path row per target marked quick_check, at a seeded offset
-// within the first 20 hours, unless the target is not runnable or its
-// price is unknown. The day's budget row lock serializes two planners.
+// planDailyQuickChecks plans today's scheduled checks once per UTC day
+// (dailyQuickPlan): the re-checks owed as confirm rows within the day's
+// first two hours, at least quickRepeatMinGap after the finding they
+// confirm, and the rotation as daily rows from the second to the twentieth
+// hour, at seeded offsets. A day with no daily row gets a cancelled daily
+// marker row, so it is planned once whatever it holds. The day's budget row
+// lock serializes two planners. The first plan of an install sends root one
+// notice with the daily cap.
 func planDailyQuickChecks(now int64) (int, error) {
 	day := BudgetDayStart(now)
 	planned := false
@@ -1107,64 +1216,100 @@ func planDailyQuickChecks(now int64) (int, error) {
 	}
 	deps := CurrentDeps()
 	var rows []model.FpQuickCheck
-	for _, item := range est.Items {
-		if item.Skip != "" || item.TargetId == 0 {
-			continue
+	daily := false
+	for _, c := range est.plan.picked {
+		item := est.Items[c.item]
+		offsets := deps.NewRand("quick-check", strconv.FormatInt(day, 10), strconv.FormatInt(item.TargetId, 10))
+		trigger, scheduledAt := model.FpQuickCheckTriggerConfirm, day+offsets.Int64N(quickRecheckWindow)
+		switch c.tier {
+		case quickTierPending:
+			scheduledAt = max(scheduledAt, c.newestFinding+quickRepeatMinGap)
+		case quickTierNever, quickTierRotation:
+			trigger, scheduledAt, daily = model.FpQuickCheckTriggerDaily, day+quickRotationStart+offsets.Int64N(quickRotationWindow), true
 		}
-		offset := deps.NewRand("quick-check", strconv.FormatInt(day, 10), strconv.FormatInt(item.TargetId, 10)).Int64N(quickCheckDailyWindow)
 		rows = append(rows, model.FpQuickCheck{TargetId: item.TargetId, PublicName: item.PublicName, Path: model.FpQuickCheckPathSite,
-			AuditGroup: item.group, CheckSet: string(est.set), TriggerKind: model.FpQuickCheckTriggerDaily, Status: model.FpQuickCheckStatusPending,
-			ScheduledAt: day + offset, ClaimedFamily: item.ClaimedFamily, ClaimedModel: item.ClaimedModel, RequestsPlanned: item.RequestsMax,
+			AuditGroup: item.group, CheckSet: string(est.set), TriggerKind: trigger, Status: model.FpQuickCheckStatusPending,
+			ScheduledAt: scheduledAt, ClaimedFamily: item.ClaimedFamily, ClaimedModel: item.ClaimedModel, RequestsPlanned: item.RequestsMax,
 			EstimateUsd: item.EstimateUSD, PriceBasis: item.PriceBasis, EngineVersion: quickcheck.EngineVersion, CreatedAt: now})
 	}
-	inserted := 0
+	inserted := len(rows)
+	if !daily {
+		// A marker row keeps the day planned whatever it holds.
+		rows = append(rows, model.FpQuickCheck{Path: model.FpQuickCheckPathSite, TriggerKind: model.FpQuickCheckTriggerDaily,
+			Status: model.FpQuickCheckStatusCancelled, ScheduledAt: day, FinishedAt: now, Strength: quickcheck.StrengthNone,
+			EngineVersion: quickcheck.EngineVersion, CreatedAt: now})
+	}
+	first := false
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		if _, err := model.LockFpBudgetDay(tx, day, model.FpBudgetPoolQuick); err != nil {
 			return err
 		}
 		again, err := model.HasFpQuickChecksOfDayTx(tx, day, model.FpQuickCheckTriggerDaily)
 		if err != nil || again {
+			inserted = 0
 			return err
 		}
-		if len(rows) == 0 {
-			// A marker row keeps the day planned even with nothing to check.
-			rows = append(rows, model.FpQuickCheck{Path: model.FpQuickCheckPathSite, TriggerKind: model.FpQuickCheckTriggerDaily,
-				Status: model.FpQuickCheckStatusCancelled, ScheduledAt: day, FinishedAt: now, Strength: quickcheck.StrengthNone,
-				EngineVersion: quickcheck.EngineVersion, CreatedAt: now})
-		} else {
-			inserted = len(rows)
+		if inserted > 0 {
+			scheduledBefore, err := model.HasScheduledFpQuickCheckTx(tx)
+			if err != nil {
+				return err
+			}
+			first = !scheduledBefore
 		}
 		return model.CreateFpQuickChecksTx(tx, rows)
 	})
-	if err == nil && inserted > 0 {
-		resetQuickTaskCache()
+	if err != nil {
+		return 0, err
 	}
-	return inserted, err
+	if inserted > 0 {
+		resetQuickTaskCache()
+		InvalidateConsoleCaches()
+		subjects := 0
+		for _, item := range est.Items {
+			if item.TargetId > 0 {
+				subjects++
+			}
+		}
+		common.SysLog(common.LogText("fingerprint quick checks: planned %d of %d names for today (%d re-checks); a full round takes about %d days",
+			inserted, subjects, est.plan.rechecks, est.plan.cycleDays))
+	}
+	if first {
+		capUSD := CurrentBudgetCaps(operation_setting.GetFingerprintSetting()).Quick.USD
+		if _, err := NotifyRoot(NoticeQuickDailyStarted, "quick_checks", map[string]any{"Names": inserted,
+			"USD": strconv.FormatFloat(capUSD, 'f', -1, 64)}); err != nil {
+			common.SysError(common.LogText("fingerprint quick checks: cannot send the first-plan notice: %v", err))
+		}
+	}
+	return inserted, nil
 }
 
-// runDueQuickChecks claims and runs due checks, three at a time and at
-// most one site-path check per audit group, claiming no new row after
-// four minutes; it waits for the checks in flight.
+// runDueQuickChecks claims and runs due checks, three at a time and at most
+// one site-path check per audit group, claiming no new row after four
+// minutes; it waits for the checks in flight. Claims take turns, and a
+// claim leaves out the site-path checks of the groups whose site-path check
+// is running here, so a claimed row never waits for its group.
 func runDueQuickChecks(ctx context.Context, now int64) int {
 	deadline := time.Now().Add(quickCheckClaimWindow)
 	var (
-		mu     sync.Mutex
-		groups = map[string]*sync.Mutex{}
-		ran    int
-		wg     sync.WaitGroup
+		mu   sync.Mutex
+		busy = map[string]bool{}
+		ran  int
+		wg   sync.WaitGroup
 	)
-	groupLock := func(group string) *sync.Mutex {
-		mu.Lock()
-		defer mu.Unlock()
-		if groups[group] == nil {
-			groups[group] = &sync.Mutex{}
-		}
-		return groups[group]
-	}
 	for range quickCheckConcurrency {
 		wg.Go(func() {
 			for time.Now().Before(deadline) && ctx.Err() == nil {
-				q, err := model.ClaimDueFpQuickCheck(max(now, CurrentDeps().Now().Unix()), nil)
+				mu.Lock()
+				busyGroups := make([]string, 0, len(busy))
+				for group := range busy {
+					busyGroups = append(busyGroups, group)
+				}
+				q, err := model.ClaimDueFpQuickCheck(max(now, CurrentDeps().Now().Unix()), busyGroups)
+				site := err == nil && q != nil && q.Path == model.FpQuickCheckPathSite
+				if site {
+					busy[q.AuditGroup] = true
+				}
+				mu.Unlock()
 				if err != nil {
 					common.SysError(common.LogText("fingerprint quick checks: claim failed: %v", err))
 					return
@@ -1172,15 +1317,11 @@ func runDueQuickChecks(ctx context.Context, now int64) int {
 				if q == nil {
 					return
 				}
-				if q.Path == model.FpQuickCheckPathSite {
-					lock := groupLock(q.AuditGroup)
-					lock.Lock()
-					runQuickCheckRecovered(ctx, q)
-					lock.Unlock()
-				} else {
-					runQuickCheckRecovered(ctx, q)
-				}
+				runQuickCheckRecovered(ctx, q)
 				mu.Lock()
+				if site {
+					delete(busy, q.AuditGroup)
+				}
 				ran++
 				mu.Unlock()
 			}
@@ -1616,12 +1757,15 @@ func runQuickCheck(ctx context.Context, q *model.FpQuickCheck) error {
 		run.executor = executor
 	}
 
-	// Admission: the worst case of the plan, with the padding allowance.
+	// Admission: the worst case of the plan, with the padding allowance (a
+	// scheduled check: the padding it last observed).
 	paddings, err := lastPaddings(now, []int64{q.TargetId})
 	if err != nil {
 		return fail(err)
 	}
-	requests, tokens, usd := estimateCheck(q.PublicName, run.claim, run.set, run.path, run.price, paddings[q.TargetId])
+	scheduled := q.TriggerKind == model.FpQuickCheckTriggerDaily || q.TriggerKind == model.FpQuickCheckTriggerConfirm
+	requests, tokens, usd := quickCheckCost(q.PublicName, run.claim, run.set, run.path, run.price,
+		quickPaddingAllowance(paddings[q.TargetId], scheduled), 1)
 	admitted, err := admitQuickCheck(q, Amount{Tokens: tokens, USD: usd}, run.price.Basis, now)
 	if err != nil || !admitted {
 		InvalidateConsoleCaches()
@@ -1804,6 +1948,18 @@ func (r *quickRun) finish(result quickcheck.Result, stopErr error) error {
 	}
 	if finished && status == model.FpQuickCheckStatusSucceeded && r.path == quickcheck.PathSite {
 		InvalidatePublicModelSummaries()
+		if reading == model.FpQuickReadingFinding {
+			// Best effort: the public state comes from the rows, not from
+			// the notice.
+			kind := NoticeQuickFinding
+			if strength == quickcheck.StrengthStrong {
+				kind = NoticeQuickConfirmed
+			}
+			if _, err := NotifyRoot(kind, "quick:"+r.q.PublicName, map[string]any{"Model": r.q.PublicName,
+				"Detected": cmp.Or(result.DetectedModel, result.DetectedFamily)}); err != nil {
+				common.SysError(common.LogText("fingerprint quick check %d: cannot send the finding notice: %v", r.q.Id, err))
+			}
+		}
 	}
 	InvalidateConsoleCaches()
 	return nil
@@ -1814,27 +1970,26 @@ func isMessage(err error, key string) bool {
 	return errors.As(err, &message) && message.Key == key
 }
 
-// quickCheckRepeated reports whether a finished check of the same target
-// (and, on the channel path, the same channel) on an earlier UTC day within
-// seven days read the same verdict and the same named model or family.
+// quickCheckRepeated reports whether an earlier finding of the same target
+// on the same path (and, on the channel path, the same channel) repeats this
+// one: succeeded, read as a finding with the same verdict and accuse key,
+// finished on an earlier UTC day within quickCheckStrongDays and at least
+// quickRepeatMinGap before now. Rows written before the reading column
+// never qualify. Keys compare exactly.
 func quickCheckRepeated(q *model.FpQuickCheck, verdict, key string, now int64) (bool, error) {
 	today := BudgetDayStart(now)
 	rows := []model.FpQuickCheck{}
-	err := model.DB.Select("id", "path", "channel_id", "verdict", "detected_family", "detected_model", "finished_at").
-		Where("target_id = ? AND status = ? AND finished_at >= ? AND finished_at < ?", q.TargetId, model.FpQuickCheckStatusSucceeded,
-			today-quickCheckStrongDays*budgetDaySeconds, today).Find(&rows).Error
-	if err != nil {
+	query := model.DB.Select("id", "accuse_key").
+		Where("target_id = ? AND path = ? AND status = ? AND reading = ? AND verdict = ? AND finished_at >= ? AND finished_at < ? AND finished_at <= ?",
+			q.TargetId, q.Path, model.FpQuickCheckStatusSucceeded, model.FpQuickReadingFinding, verdict,
+			today-quickCheckStrongDays*budgetDaySeconds, today, now-quickRepeatMinGap)
+	if q.Path == model.FpQuickCheckPathChannel {
+		query = query.Where("channel_id = ?", q.ChannelId)
+	}
+	if err := query.Find(&rows).Error; err != nil {
 		return false, err
 	}
-	for _, row := range rows {
-		if row.Verdict != verdict || q.Path == model.FpQuickCheckPathChannel && (row.Path != q.Path || row.ChannelId != q.ChannelId) {
-			continue
-		}
-		if row.DetectedModel == key || verdict == quickcheck.VerdictOtherFamily && row.DetectedFamily == key {
-			return true, nil
-		}
-	}
-	return false, nil
+	return slices.ContainsFunc(rows, func(row model.FpQuickCheck) bool { return row.AccuseKey == key }), nil
 }
 
 // CancelQuickCheck cancels a pending or running check; false when it had

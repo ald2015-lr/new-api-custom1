@@ -1410,6 +1410,48 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousGroupGroup))
 				setTokenGroup("default")
 
+				// Expression-billed names get a price too (read-only use of the
+				// billing expression: a token expression at 1M prompt or
+				// completion tokens, one fixed request price), so quick checks
+				// can plan them; anything else stays unknown.
+				previousBilling := config.GlobalConfig.ExportAllConfigs()
+				t.Cleanup(func() {
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+						"billing_setting.billing_mode": previousBilling["billing_setting.billing_mode"],
+						"billing_setting.billing_expr": previousBilling["billing_setting.billing_expr"]}))
+					model.InvalidatePricingCache()
+				})
+				for _, tc := range []struct {
+					expr string
+					want fingerprint.SitePrice
+				}{
+					{`p * 2 + c * 8`, fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: 2, OutputPerM: 8}},
+					{`tier("base", p * 2.5 + c * 15 + cr * 0.25)`, fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: 2.5, OutputPerM: 15}},
+					{`len <= 200000 ? tier("short", p * 3 + c * 15) : tier("long", p * 6 + c * 22.5)`,
+						fingerprint.SitePrice{Basis: fingerprint.SitePriceTokens, InputPerM: 3, OutputPerM: 15}},
+					{`tier("request", fixed(0.02))`, fingerprint.SitePrice{Basis: fingerprint.SitePricePerCall, PerCallUSD: 0.02}},
+					{`len <= 1000 ? tier("a", fixed(0.01)) : tier("b", fixed(0.02))`, fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}},
+					{`p * `, fingerprint.SitePrice{Basis: fingerprint.SitePriceUnknown}},
+				} {
+					mode, _ := common.Marshal(map[string]string{"synthetic-token-model": "tiered_expr"})
+					exprs, _ := common.Marshal(map[string]string{"synthetic-token-model": tc.expr})
+					require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+						"billing_setting.billing_mode": string(mode), "billing_setting.billing_expr": string(exprs)}))
+					model.InvalidatePricingCache()
+					for tokenGroup, ratio := range map[string]float64{"default": 1, "vip": 2.5} {
+						price, err := fingerprintSitePrice("synthetic-token-model", "default", tokenGroup)
+						require.NoError(t, err)
+						assert.Equal(t, tc.want.Basis, price.Basis, tc.expr)
+						assert.InDelta(t, tc.want.PerCallUSD*ratio, price.PerCallUSD, 1e-9, tc.expr)
+						assert.InDelta(t, tc.want.InputPerM*ratio, price.InputPerM, 1e-9, tc.expr)
+						assert.InDelta(t, tc.want.OutputPerM*ratio, price.OutputPerM, 1e-9, tc.expr)
+					}
+				}
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+					"billing_setting.billing_mode": previousBilling["billing_setting.billing_mode"],
+					"billing_setting.billing_expr": previousBilling["billing_setting.billing_expr"]}))
+				model.InvalidatePricingCache()
+
 				// Quick checks: the start re-estimates and refuses a changed
 				// total, unknown prices without their confirmation, a total
 				// over today's quick budget, and a check already queued; a

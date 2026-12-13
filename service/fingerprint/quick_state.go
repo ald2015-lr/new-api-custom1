@@ -20,7 +20,10 @@ For commercial licensing, please contact support@quantumnous.com
 package fingerprint
 
 import (
+	"cmp"
+	"math"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
@@ -426,4 +429,205 @@ func quickHistories(now int64, targets []model.FpAuditTarget, s *operation_setti
 		h.state = quickStateOf(h.rows, h.lastSuccess, now, s.QuickCheckFreshDays, h.kind)
 	}
 	return out, nil
+}
+
+// Tiers of the daily plan, in the order it picks them.
+const (
+	// quickTierPending: a pending review whose finding is from an earlier
+	// day (its second, independent check).
+	quickTierPending = iota
+	// quickTierLegacy: the newest reading is a strong one written before
+	// the reading column (it never accuses; checked again first).
+	quickTierLegacy
+	// quickTierConfirmed: a mismatch whose newest reading is at least
+	// quickConfirmedRecheckAge old (it may clear).
+	quickTierConfirmed
+	// quickTierNever: never checked.
+	quickTierNever
+	// quickTierRotation: the rest, the oldest reading first.
+	quickTierRotation
+)
+
+// quickPlanCandidate is a name the daily plan may check today.
+type quickPlanCandidate struct {
+	item          int // index into the estimate's items
+	targetID      int64
+	group         string
+	tier          int
+	expectedUSD   float64
+	lastSuccess   int64
+	newestAt      int64
+	newestFinding int64
+	order         uint64 // the seeded tie-break
+}
+
+// quickPlan is the day's selection.
+type quickPlan struct {
+	picked []quickPlanCandidate
+	// rechecks are the picked re-checks (tiers pending, legacy, confirmed).
+	rechecks int
+	// overCap are the candidates not picked (budget or capacity).
+	overCap int
+	// cycleDays is how many days a round of the rotation takes at today's
+	// pace: ceil(rotation candidates / rotation names picked).
+	cycleDays int
+}
+
+// selectDailyQuickChecks picks the day's checks in tier order (re-checks
+// owed, never checked, then the oldest reading first; ties by the seeded
+// order) under the daily USD cap: the re-checks take at most
+// quickPlanRecheckShare of it while other names wait (all of it when none
+// does), the rotation stops at quickPlanRotationShare of it, and no audit
+// group gets more checks than its capacity. A candidate that does not fit
+// is skipped and the next one tried.
+func selectDailyQuickChecks(candidates []quickPlanCandidate, groupCaps map[string]int, capUSD float64) quickPlan {
+	sorted := slices.Clone(candidates)
+	slices.SortStableFunc(sorted, func(a, b quickPlanCandidate) int {
+		if a.tier != b.tier {
+			return a.tier - b.tier
+		}
+		switch a.tier {
+		case quickTierConfirmed:
+			if a.newestAt != b.newestAt {
+				return cmp.Compare(a.newestAt, b.newestAt)
+			}
+		case quickTierRotation:
+			if a.lastSuccess != b.lastSuccess {
+				return cmp.Compare(a.lastSuccess, b.lastSuccess)
+			}
+		}
+		return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(a.targetID, b.targetID))
+	})
+	recheckCap := quickPlanRecheckShare * capUSD
+	if !slices.ContainsFunc(sorted, func(c quickPlanCandidate) bool { return c.tier >= quickTierNever }) {
+		recheckCap = capUSD
+	}
+	const slack = 1e-9
+	plan := quickPlan{}
+	perGroup := map[string]int{}
+	var recheckUSD, totalUSD float64
+	rotation, rotationPicked := 0, 0
+	for _, c := range sorted {
+		recheck := c.tier < quickTierNever
+		if !recheck {
+			rotation++
+		}
+		if perGroup[c.group] >= groupCaps[c.group] {
+			continue
+		}
+		if recheck {
+			if recheckUSD+c.expectedUSD > recheckCap+slack || totalUSD+c.expectedUSD > capUSD+slack {
+				continue
+			}
+			recheckUSD += c.expectedUSD
+			plan.rechecks++
+		} else {
+			if totalUSD+c.expectedUSD > quickPlanRotationShare*capUSD+slack {
+				continue
+			}
+			rotationPicked++
+		}
+		totalUSD += c.expectedUSD
+		perGroup[c.group]++
+		plan.picked = append(plan.picked, c)
+	}
+	plan.overCap = len(candidates) - len(plan.picked)
+	if rotation > 0 {
+		plan.cycleDays = (rotation + max(rotationPicked, 1) - 1) / max(rotationPicked, 1)
+	}
+	return plan
+}
+
+// quickGroupCapacities is how many site-path checks each audit group of
+// groups can still run in the UTC day starting at day: quickPlanDutyCycle of
+// the remaining seconds over its mean check duration, less its backlog of
+// checks scheduled on earlier days. Two statements for every group.
+func quickGroupCapacities(groups []string, now, day int64) (map[string]int, error) {
+	durations, err := model.ListFpQuickCheckDurations(len(groups)*quickPlanDurationRows + quickPlanDurationRows)
+	if err != nil {
+		return nil, err
+	}
+	backlog, err := model.CountFpQuickCheckBacklog(day)
+	if err != nil {
+		return nil, err
+	}
+	sums, counts := map[string]int64{}, map[string]int64{}
+	for _, d := range durations {
+		if counts[d.AuditGroup] < quickPlanDurationRows {
+			sums[d.AuditGroup] += d.FinishedAt - d.StartedAt
+			counts[d.AuditGroup]++
+		}
+	}
+	left := float64(day + secondsPerDay - max(now, day))
+	caps := make(map[string]int, len(groups))
+	for _, group := range groups {
+		duration := float64(quickPlanDefaultDuration)
+		if counts[group] > 0 {
+			duration = max(float64(quickPlanMinDuration), float64(sums[group])/float64(counts[group]))
+		}
+		caps[group] = max(0, int(math.Floor(quickPlanDutyCycle*left/duration))-backlog[group])
+	}
+	return caps, nil
+}
+
+// dailyQuickPlan selects today's checks among the runnable items of a daily
+// estimate. A pending review whose finding is from today, or a mismatch read
+// less than quickConfirmedRecheckAge ago, waits for a later day; a name out of
+// the regular checks is planned only for a re-check it is owed.
+func dailyQuickPlan(est *QuickCheckEstimate, histories map[string]*quickHistory, capUSD float64, now int64) (quickPlan, error) {
+	deps := CurrentDeps()
+	day := BudgetDayStart(now)
+	windowStart := now - int64(operation_setting.GetFingerprintSetting().QuickCheckFreshDays)*secondsPerDay
+	var candidates []quickPlanCandidate
+	var groups []string
+	for i := range est.Items {
+		item := &est.Items[i]
+		h := histories[item.PublicName]
+		if item.Skip != "" || item.TargetId == 0 || h == nil {
+			continue
+		}
+		c := quickPlanCandidate{item: i, targetID: item.TargetId, group: item.group, expectedUSD: item.TypicalUSD,
+			lastSuccess: h.lastSuccess, newestAt: h.newestAt(), newestFinding: h.newestFindingAt()}
+		var newest *quickReading
+		if n := len(h.rows); n > 0 && h.rows[n-1].at >= windowStart {
+			newest = &h.rows[n-1]
+			if newest.costUSD > 0 {
+				c.expectedUSD = quickPlanExpectedFactor * newest.costUSD
+			}
+		}
+		switch {
+		case h.state.State == judge.StatePendingReview:
+			if c.newestFinding >= day {
+				continue
+			}
+			c.tier = quickTierPending
+		case h.state.State == judge.StateInconsistent:
+			if now-c.newestAt < quickConfirmedRecheckAge {
+				continue
+			}
+			c.tier = quickTierConfirmed
+		case newest != nil && newest.legacyStrong && newest.at < day:
+			c.tier = quickTierLegacy
+		case h.lastSuccess == 0:
+			c.tier = quickTierNever
+		default:
+			c.tier = quickTierRotation
+		}
+		if c.tier >= quickTierNever && !item.quickOn {
+			continue
+		}
+		c.order = deps.NewRand("quick-check-order", strconv.FormatInt(day, 10), strconv.FormatInt(item.TargetId, 10)).Uint64()
+		if !slices.Contains(groups, item.group) {
+			groups = append(groups, item.group)
+		}
+		candidates = append(candidates, c)
+	}
+	if len(candidates) == 0 {
+		return quickPlan{}, nil
+	}
+	caps, err := quickGroupCapacities(groups, now, day)
+	if err != nil {
+		return quickPlan{}, err
+	}
+	return selectDailyQuickChecks(candidates, caps, capUSD), nil
 }
