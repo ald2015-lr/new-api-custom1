@@ -26182,6 +26182,51 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.Equal(t, 2, est.CycleDays)
 	})
 
+	t.Run("the overview's coverage: eligible names, the cycle from the budget, unchecked names users do not see", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		var eligible []*model.FpAuditTarget
+		for i := range 6 {
+			eligible = append(eligible, addTarget(t, fmt.Sprintf("[N%d]gemini-3.8-flash", i), true))
+		}
+		alias, unsupported := addTarget(t, "best-coder", true), addTarget(t, "gpt-4o", true)
+		// A confirmed quick mismatch with every check off stays on the user
+		// page (paused); a name with no check and no reading does not.
+		accused := addTarget(t, "gpt-5.5", false)
+		addTarget(t, "glm-5", false)
+		recent := now - 5*3600
+		var rows []model.FpQuickCheck
+		for _, target := range []*model.FpAuditTarget{eligible[0], eligible[1], alias, unsupported, f.target} {
+			rows = append(rows, siteReading(target, recent, model.FpQuickReadingConsistent, quickcheck.StrengthWeak))
+		}
+		rows = append(rows, siteReading(accused, recent, model.FpQuickReadingFinding, quickcheck.StrengthStrong))
+		require.NoError(t, model.CreateFpQuickChecks(rows))
+		coverage := func() (OverviewQuickCoverage, int) {
+			t.Helper()
+			InvalidateConsoleCaches()
+			InvalidatePublicModelSummaries()
+			o, err := BuildAdminOverview(ctx, now)
+			require.NoError(t, err)
+			return o.QuickCoverage, o.Targets.Unaudited
+		}
+		got, _ := coverage()
+		assert.Equal(t, [3]int{6, 2, 2}, [3]int{got.Eligible, got.Checked7d, got.Checks7d},
+			"only the eligible names count as checked: not the alias, the unsupported or the quick-off name")
+		assert.Equal(t, 1, got.CycleDays, "a budget of 100 USD plans every name today")
+
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1"})
+		got, _ = coverage()
+		assert.Equal(t, 6, got.CycleDays, "one 0.6 USD check fits 90 % of 1 USD a day")
+		// Nothing runs without the audit account or with scheduled checks off:
+		// no cycle is promised.
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "false"})
+		got, _ = coverage()
+		assert.Zero(t, got.CycleDays)
+		setFingerprintOptions(t, map[string]string{"quick_check_enabled": "true"})
+		require.NoError(t, model.DB.Where("1 = 1").Delete(&model.FpAuditAccount{}).Error)
+		got, _ = coverage()
+		assert.Zero(t, got.CycleDays)
+	})
+
 	t.Run("claims skip a busy group; scheduled rows need both switches", func(t *testing.T) {
 		f, now := dailyFixture(t, "100")
 		owed := addTarget(t, "gpt-5.5", false)

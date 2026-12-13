@@ -21,7 +21,6 @@ package fingerprint
 import (
 	"context"
 	"errors"
-	"math"
 	"slices"
 
 	"github.com/QuantumNous/new-api/common"
@@ -143,9 +142,10 @@ type AdminOverview struct {
 // OverviewQuickCoverage is the reach of the quick checks: the names in the
 // regular checks a quick check can vouch for (Eligible) and those it cannot
 // (Unsupported, Alias), the eligible names never checked and out of date,
-// the names checked and the checks of the last 7 days, today's planned
-// checks, and how many days a round of the eligible names takes at the
-// last 7 days' pace.
+// the eligible names checked and their checks of the last 7 days, today's
+// planned checks, and how many days a round of the eligible names takes
+// under the daily budget (the daily plan's own cycle; 0 while scheduled
+// checks cannot run or today's budget picks none of them).
 type OverviewQuickCoverage struct {
 	Eligible     int   `json:"eligible"`
 	Unsupported  int   `json:"unsupported"`
@@ -586,15 +586,9 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 	}
 	priceUnknown, mappingDiffers := false, false
-	seen := map[string]bool{}
 	for i := range snapshot.targets {
 		t := &snapshot.targets[i]
 		h := histories[t.PublicName]
-		if !seen[t.PublicName] && checked[t.PublicName] > 0 {
-			o.QuickCoverage.Checked7d++
-			o.QuickCoverage.Checks7d += checked[t.PublicName]
-		}
-		seen[t.PublicName] = true
 		if n := len(h.rows); n > 0 && h.rows[n-1].reading == model.FpQuickReadingMappingDiffers && now-h.rows[n-1].at < quickCoverageCheckedDays*budgetDaySeconds {
 			mappingDiffers = true
 		}
@@ -614,6 +608,10 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			continue
 		}
 		o.QuickCoverage.Eligible++
+		if checked[t.PublicName] > 0 {
+			o.QuickCoverage.Checked7d++
+			o.QuickCoverage.Checks7d += checked[t.PublicName]
+		}
 		if h.lastSuccess == 0 {
 			o.QuickCoverage.NeverChecked++
 		}
@@ -628,9 +626,21 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 			priceUnknown = price.Basis == SitePriceUnknown
 		}
 	}
-	if o.QuickCoverage.Eligible > 0 {
-		perDay := max(1, float64(o.QuickCoverage.Checks7d)/quickCoverageCheckedDays)
-		o.QuickCoverage.CycleDays = int(math.Ceil(float64(o.QuickCoverage.Eligible) / perDay))
+	// The cycle is the daily plan's own (the same selection under the USD
+	// cap, the group capacities and the skips): none while scheduled checks
+	// cannot run (a switch off, no audit account), so none is promised; a
+	// rotation of which today's budget picks no name is too long.
+	cycleTooLong := false
+	if o.QuickCoverage.Eligible > 0 && s.Enabled && s.QuickCheckEnabled {
+		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
+		if err != nil {
+			return o, err
+		}
+		rotationPicked := est.PlannedNames - est.RecheckNames
+		if rotationPicked > 0 {
+			o.QuickCoverage.CycleDays = est.CycleDays
+		}
+		cycleTooLong = est.CycleDays > 0 && (rotationPicked == 0 || est.CycleDays > s.QuickCheckFreshDays)
 	}
 	accountLow := false
 	if account := snapshot.accounts[auditDefaultGroup]; account != nil && o.Targets.QuickOn > 0 {
@@ -671,7 +681,7 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		{restrictedInLog, OverviewWarningRestrictedNamesPublicLog},
 		{quickNames && !s.Enabled, OverviewWarningQuickDailyOffMaster},
 		{quickNames && s.Enabled && !s.QuickCheckEnabled, OverviewWarningQuickDailyOffQuick},
-		{o.QuickCoverage.Eligible > 0 && o.QuickCoverage.CycleDays > s.QuickCheckFreshDays, OverviewWarningQuickCycleTooLong},
+		{cycleTooLong, OverviewWarningQuickCycleTooLong},
 		{accountLow, OverviewWarningQuickAccountLow},
 		{priceUnknown, OverviewWarningQuickPriceUnknown},
 		{mappingDiffers, OverviewWarningQuickMappingDiffers},
