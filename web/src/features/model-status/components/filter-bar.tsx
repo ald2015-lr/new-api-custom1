@@ -33,7 +33,7 @@ import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
-import { STATUS_FILTERS, VENDOR_LABEL_KEYS } from '../constants'
+import { PRESSED_TONE, STATUS_FILTERS, VENDOR_LABEL_KEYS } from '../constants'
 import type { FacetCounts } from '../lib/view-model'
 import type { StatusFilter, Vendor } from '../types'
 
@@ -211,7 +211,11 @@ export function FilterBar(props: FilterBarProps) {
                 className='flex-wrap'
               >
                 {props.vendors.map((vendor) => (
-                  <ToggleGroupItem key={vendor} value={vendor}>
+                  <ToggleGroupItem
+                    key={vendor}
+                    value={vendor}
+                    className={PRESSED_TONE}
+                  >
                     {t(VENDOR_LABEL_KEYS[vendor])}
                   </ToggleGroupItem>
                 ))}

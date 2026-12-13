@@ -39,6 +39,7 @@ import { Route as ModelStatusRoute } from '@/routes/_authenticated/model-status/
 import { useAuthStore } from '@/stores/auth-store'
 
 import { ModelStatusPage } from '../components/model-status-page'
+import { PRESSED_TONE } from '../constants'
 import type {
   ModelStatusSearch,
   PublicModelStatus,
@@ -588,6 +589,27 @@ describe('filters', () => {
 
     expect(onWrite).toHaveBeenLastCalledWith({ status: 'inconsistent' })
     expect(cardNames()).toEqual(['gemini-3.1-pro-preview'])
+  })
+
+  it('marks the picked counter and vendor chip as pressed with the strong selected look', async () => {
+    serve([modelStatus(MIXED)])
+    renderPage({ search: { status: 'consistent', vendor: 'claude' } })
+    const counters = await screen.findByRole('group', {
+      name: 'Filter by status',
+    })
+    const counter = within(counters).getByRole('button', {
+      name: /^No mismatch found, /,
+    })
+    const chip = within(
+      screen.getByRole('group', { name: 'Filter by vendor' })
+    ).getByRole('button', { name: 'Claude' })
+    const other = within(counters).getByRole('button', { name: /^All, / })
+
+    for (const pressed of [counter, chip]) {
+      expect(pressed).toHaveAttribute('aria-pressed', 'true')
+      expect(pressed).toHaveClass(...PRESSED_TONE.split(' '))
+    }
+    expect(other).toHaveAttribute('aria-pressed', 'false')
   })
 
   it('a vendor chip filters the cards and writes the vendor to the URL', async () => {

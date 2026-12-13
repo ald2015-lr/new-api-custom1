@@ -21,8 +21,9 @@ import { useTranslation } from 'react-i18next'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
-import { STATUS_FILTERS } from '../constants'
+import { PRESSED_TONE, STATUS_FILTERS } from '../constants'
 import type { FacetCounts } from '../lib/view-model'
 import type { StatusFilter } from '../types'
 
@@ -79,7 +80,10 @@ export function StatusCounters(props: StatusCountersProps) {
             value={tile.value}
             disabled={count === 0 && !pressed}
             aria-label={`${label}, ${shown}`}
-            className='h-auto w-full flex-col items-start gap-0.5 px-3 py-2 text-start whitespace-normal'
+            className={cn(
+              'h-auto w-full flex-col items-start gap-0.5 px-3 py-2 text-start whitespace-normal',
+              PRESSED_TONE
+            )}
           >
             <span className='text-lg leading-tight font-semibold tabular-nums'>
               {shown}

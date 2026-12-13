@@ -138,6 +138,13 @@ export const STATUS_BADGES = {
   },
 } as const satisfies Record<string, StatusBadgeLook>
 
+/**
+ * The picked look of a status counter and a vendor chip: a primary border,
+ * ring and tint, clearly apart from the shared toggle's faint grey.
+ */
+export const PRESSED_TONE =
+  'aria-pressed:border-primary aria-pressed:bg-primary/10 aria-pressed:text-foreground aria-pressed:ring-1 aria-pressed:ring-primary'
+
 /** The look of a state this page does not know (its raw code is shown). */
 export const UNKNOWN_STATE_TONE = TONE_NEUTRAL
 
