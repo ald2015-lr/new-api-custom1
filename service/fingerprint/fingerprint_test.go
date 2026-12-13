@@ -16291,6 +16291,22 @@ func TestPublicModelSummaries(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, now+400, list.GeneratedAt, "the background panic left the last list in place")
 		publicListCache.builds.Wait()
+
+		// An idle node: a change no invalidation reaches here (a judge
+		// update, another node's write, time passing) shows on the first
+		// request after the gap, because a list older than twice the TTL is
+		// never served; that request waits for a fresh build.
+		publicListBuild = buildPublicModelList
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": false}))
+		idle := now + 400 + 3*secondsPerDay
+		list, err = PublicModelSummaries(idle)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{idle, false}, [2]any{list.GeneratedAt, relayOf(list)}, "a list days old is never served")
+		require.NoError(t, model.UpdateFpAuditTarget(target.Id, map[string]any{"relay": true}))
+		list, err = PublicModelSummaries(idle + 2*publicSummariesTTL - 1)
+		require.NoError(t, err)
+		assert.Equal(t, [2]any{idle, false}, [2]any{list.GeneratedAt, relayOf(list)}, "under twice the TTL: served while it is rebuilt")
+		publicListCache.builds.Wait()
 	})
 }
 

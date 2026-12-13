@@ -69,8 +69,11 @@ const (
 
 const (
 	// publicSummariesTTL is how long, in seconds, a node serves its built
-	// list before it rebuilds it (in the background, serving the old one).
-	publicSummariesTTL = 60
+	// list before it rebuilds it (in the background, serving the old one
+	// while it is younger than publicSummariesMaxStale; an older one is
+	// never served unless the rebuild fails).
+	publicSummariesTTL      = 60
+	publicSummariesMaxStale = 2 * publicSummariesTTL
 	// publicSummaryWindowDays is the window of the deep audit counts, the
 	// alarm and channel check counts.
 	publicSummaryWindowDays = 7
@@ -444,11 +447,14 @@ func buildPublicListRecovered(now int64) (list PublicModelList, err error) {
 
 // PublicModelSummaries returns the shared list of listed site names in
 // problem-first order. A list built for the current generation within a
-// minute is served as it is; an older one is served at once while one
-// background build replaces it; with no list, or after an invalidation, the
-// caller waits for the build of the current generation (and of a newer one
-// when the generation moves while it waits). A failed build serves the last
-// list when there is one. Callers never change the returned items.
+// minute is served as it is; one built within two minutes is served at once
+// while one background build replaces it; with no list, an older one (an
+// idle node: changes that move no generation here, such as judge updates,
+// other nodes' writes and time passing, must show on its first request), or
+// after an invalidation, the caller waits for the build of the current
+// generation (and of a newer one when the generation moves while it waits).
+// A failed build serves the last list when there is one. Callers never
+// change the returned items.
 func PublicModelSummaries(now int64) (PublicModelList, error) {
 	c := &publicListCache
 	settings := publicListSettings()
@@ -459,7 +465,7 @@ func PublicModelSummaries(now int64) (PublicModelList, error) {
 			c.settings = settings
 			c.gen++
 		}
-		if c.value != nil && c.builtGen == c.gen {
+		if c.value != nil && c.builtGen == c.gen && now-c.builtAt < publicSummariesMaxStale {
 			value := *c.value
 			if now < c.builtAt || now-c.builtAt >= publicSummariesTTL {
 				startPublicListBuildLocked(now)
