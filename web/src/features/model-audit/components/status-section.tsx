@@ -32,6 +32,7 @@ import { formatNumber } from '@/lib/format'
 import { bulkUpdateTargets, updateTarget } from '../api'
 import {
   OPTION_KEYS,
+  OVERVIEW_WARNING_PRIORITY,
   OVERVIEW_WARNINGS,
   QUICK_FRESH_DAYS_DEFAULT,
 } from '../constants'
@@ -120,6 +121,18 @@ function warningText(t: TFunction, code: string, overview: AdminOverview) {
 
 /** Warnings shown before "Show N more warnings". */
 const WARNINGS_SHOWN = 3
+
+/**
+ * The warning codes with those of OVERVIEW_WARNING_PRIORITY first, in its
+ * order; the others keep the server's order.
+ */
+function byWarningPriority(codes: string[]) {
+  const rank = (code: string) => {
+    const i = (OVERVIEW_WARNING_PRIORITY as readonly string[]).indexOf(code)
+    return i < 0 ? OVERVIEW_WARNING_PRIORITY.length : i
+  }
+  return [...codes].sort((a, b) => rank(a) - rank(b))
+}
 
 /**
  * The overview's warnings in one block, the first few shown: nine separate
@@ -403,7 +416,7 @@ export function StatusSection(props: ModelAuditSectionProps) {
       )}
       {overview && (
         <OverviewWarnings
-          texts={(overview.warnings ?? [])
+          texts={byWarningPriority(overview.warnings ?? [])
             .filter((code) => code !== 'names_not_audited')
             .map((code) => warningText(t, code, overview))}
         />

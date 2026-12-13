@@ -536,6 +536,25 @@ export const OVERVIEW_WARNINGS: CodeTable = {
   },
 }
 
+/**
+ * The overview warnings shown first, most severe first: a mismatch shown to
+ * users that root cannot clear, then what stops or soon stops the default
+ * daily quick checks. The others follow in the order the server sends them,
+ * so the "Show N more warnings" cut never hides these behind setup notes.
+ */
+export const OVERVIEW_WARNING_PRIORITY = [
+  'deep_off_inconsistent',
+  'quick_daily_off_master',
+  'quick_daily_off_quick',
+  'no_audit_account',
+  'e2e_base_url_missing',
+  'quick_account_low',
+  'quick_cycle_too_long',
+  'quick_cycle_capacity',
+  'quick_price_unknown',
+  'quick_mapping_differs',
+] as const
+
 export const REFERENCE_SOURCES: CodeTable = {
   official: { labelKey: 'Official API' },
   openrouter: { labelKey: 'OpenRouter' },

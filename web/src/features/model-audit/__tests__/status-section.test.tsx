@@ -862,6 +862,35 @@ describe('warnings', () => {
     ).toBeTruthy()
   })
 
+  it('shows the warnings about a public accusation and the stopped daily quick checks first, whatever order the server sends', async () => {
+    serve({
+      overview: overview({
+        warnings: [
+          'baseline_stale',
+          'anchor_overdue',
+          'root_notice_unreachable',
+          'quick_daily_off_master',
+          'deep_off_inconsistent',
+        ],
+      }),
+    })
+    renderWithClient(<StatusSection />)
+
+    const list = await screen.findByRole('list', { name: 'Warnings' })
+    expect(
+      within(list)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
+    ).toEqual([
+      'Some names still show a mismatch confirmed by deep comparison, which is now off: turn deep comparison back on to clear it',
+      'Site names wait for quick checks, but the master switch is off: turn on the master switch',
+      'A baseline is stale',
+    ])
+    expect(
+      screen.getByRole('button', { name: 'Show 2 more warnings' })
+    ).toBeVisible()
+  })
+
   it('shows up to three warnings without a toggle', async () => {
     serve({ overview: overview({ warnings: FIVE.slice(0, 3) }) })
     renderWithClient(<StatusSection />)
