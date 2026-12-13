@@ -470,7 +470,8 @@ type QuickCheckEstimate struct {
 	AuditAccount      *QuickCheckAccountView   `json:"audit_account"`
 	OverCapNames      int                      `json:"over_cap_names"`
 	// The daily plan (daily estimates only): the names planned today, the
-	// re-checks among them, and how many days a round of the others takes.
+	// re-checks among them, and how many days a round of the others takes
+	// as a full day plans it (dailyQuickPlan).
 	PlannedNames int `json:"planned_names"`
 	RecheckNames int `json:"recheck_names"`
 	CycleDays    int `json:"cycle_days"`

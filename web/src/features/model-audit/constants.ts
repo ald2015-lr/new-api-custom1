@@ -510,6 +510,10 @@ export const OVERVIEW_WARNINGS: CodeTable = {
     labelKey:
       "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer",
   },
+  quick_cycle_capacity: {
+    labelKey:
+      'A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer',
+  },
   quick_account_low: {
     labelKey:
       'The audit account balance covers less than 3 days of the quick-check budget: top up the audit account',

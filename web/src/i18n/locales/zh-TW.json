@@ -244,6 +244,7 @@
     "A few setup steps are left: open the \"Setup\" tab": "還差幾步設定：去「首次設定」",
     "A fingerprint registration is already running": "已有一次指紋登記正在進行。",
     "A focused home for keys, balance, routing, and service health.": "集中展示金鑰、餘額、路由和服務健康狀態。",
+    "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer": "一輪快速檢測約需 {{cycle}} 天，比結果有效期（{{fresh}} 天）長：預算夠用，但審計分組一天跑不了更多檢測。請把結果有效期調長",
     "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.": "設有准入門檻的分組僅對累計儲值達到門檻（單位與儲值金額相同）的用戶或白名單用戶開放。",
     "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions": "一個 KBF 批次至少需要 {{kbf}} 道題，一個 FC 批次至少需要 {{fc}} 道題",
     "A model can have at most 20 aliases": "每個模型最多 20 個別名",

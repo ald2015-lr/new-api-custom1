@@ -244,6 +244,7 @@
     "A few setup steps are left: open the \"Setup\" tab": "設定がまだ少し残っています：「初期設定」タブを開いてください",
     "A fingerprint registration is already running": "フィンガープリントの登録はすでに実行中です。",
     "A focused home for keys, balance, routing, and service health.": "キー、残高、ルーティング、サービス状態を集約したホームです。",
+    "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer": "クイックチェックが一巡するのに約 {{cycle}} 日かかり、結果の有効期間（{{fresh}} 日）より長くなります：予算は足りていますが、監査グループが 1 日に実行できるチェック数が足りません。有効期間を延ばしてください",
     "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.": "制限付きグループは、累計チャージ額がしきい値（チャージ額と同じ単位）に達したユーザー、またはホワイトリストのユーザーのみ利用できます。",
     "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions": "KBF バッチには少なくとも {{kbf}} 件、FC バッチには少なくとも {{fc}} 件の問題が必要です",
     "A model can have at most 20 aliases": "1 つのモデルに設定できるエイリアスは 20 個までです",

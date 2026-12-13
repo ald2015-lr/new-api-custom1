@@ -26309,6 +26309,66 @@ func TestQuickCheckRunner(t *testing.T) {
 		assert.Zero(t, got.CycleDays)
 	})
 
+	t.Run("the overview's cycle is a full day's plan and blames the budget only when the budget is the limit", func(t *testing.T) {
+		f, now := dailyFixture(t, "100")
+		day := BudgetDayStart(now)
+		var names []*model.FpAuditTarget
+		for i := range 6 {
+			names = append(names, addTarget(t, fmt.Sprintf("[N%d]gemini-3.8-flash", i), true))
+		}
+		overview := func(at int64) AdminOverview {
+			t.Helper()
+			InvalidateConsoleCaches()
+			InvalidatePublicModelSummaries()
+			o, err := BuildAdminOverview(ctx, at)
+			require.NoError(t, err)
+			return o
+		}
+		clock := func(at int64) string { return time.Unix(at, 0).UTC().Format("15:04") }
+		// 100 USD plans every name in a day, whenever the overview is read:
+		// late in the UTC day the rest of the day fits few checks, but a
+		// round is planned a full day at a time.
+		for _, at := range []int64{day + 1800, day + 20*3600, day + 23*3600 + 50*60, day + 23*3600 + 59*60} {
+			o := overview(at)
+			assert.Equal(t, 1, o.QuickCoverage.CycleDays, "at %s", clock(at))
+			assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleTooLong, "at %s", clock(at))
+			assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleCapacity, "at %s", clock(at))
+		}
+
+		// 1 USD a day fits one 0.6 USD check: a round of the six takes six
+		// days, longer than results stay valid (3 days), and the budget is
+		// what limits it. The names today's plan already queued still belong
+		// to the round.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1", "quick_check_fresh_days": "3"})
+		var queued []model.FpQuickCheck
+		for _, target := range names[:3] {
+			queued = append(queued, model.FpQuickCheck{TargetId: target.Id, PublicName: target.PublicName, Path: model.FpQuickCheckPathSite,
+				AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusPending, TriggerKind: model.FpQuickCheckTriggerDaily,
+				ScheduledAt: day + 23*3600, CreatedAt: day + 60})
+		}
+		require.NoError(t, model.CreateFpQuickChecks(queued))
+		for _, at := range []int64{day + 1800, day + 23*3600 + 59*60} {
+			o := overview(at)
+			assert.Equal(t, 6, o.QuickCoverage.CycleDays, "at %s", clock(at))
+			assert.Contains(t, o.Warnings, OverviewWarningQuickCycleTooLong, "at %s", clock(at))
+			assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleCapacity, "at %s", clock(at))
+		}
+		require.NoError(t, model.DB.Where("id IN ?", []int64{queued[0].Id, queued[1].Id, queued[2].Id}).Delete(&model.FpQuickCheck{}).Error)
+
+		// Checks of 30000 seconds: the audit group runs one a day
+		// (0.4 × 86400 / 30000), so a round takes six days with 100 USD:
+		// the group's capacity is the limit, and raising the budget would
+		// not help.
+		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "100"})
+		require.NoError(t, model.CreateFpQuickChecks([]model.FpQuickCheck{{TargetId: f.target.Id, PublicName: f.target.PublicName,
+			Path: model.FpQuickCheckPathSite, AuditGroup: auditDefaultGroup, Status: model.FpQuickCheckStatusSucceeded,
+			TriggerKind: model.FpQuickCheckTriggerManual, StartedAt: day - 40000, FinishedAt: day - 10000, ScheduledAt: day - 40000, CreatedAt: day - 40000}}))
+		o := overview(day + 1800)
+		assert.Equal(t, 6, o.QuickCoverage.CycleDays)
+		assert.NotContains(t, o.Warnings, OverviewWarningQuickCycleTooLong, "the budget is not what limits the round")
+		assert.Contains(t, o.Warnings, OverviewWarningQuickCycleCapacity)
+	})
+
 	t.Run("claims skip a busy group; scheduled rows need both switches", func(t *testing.T) {
 		f, now := dailyFixture(t, "100")
 		owed := addTarget(t, "gpt-5.5", false)

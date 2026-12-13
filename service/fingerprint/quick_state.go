@@ -482,9 +482,14 @@ type quickPlan struct {
 	rechecks int
 	// overCap are the candidates not picked (budget or capacity).
 	overCap int
-	// cycleDays is how many days a round of the rotation takes at today's
-	// pace: ceil(rotation candidates / rotation names picked).
-	cycleDays int
+	// cycleDays is how many days a round of the rotation takes at the pace
+	// of the selection: ceil(rotation candidates / rotation names picked);
+	// rotationPicked are those rotation names, and budgetLimited says that
+	// the USD cap (not a group's capacity) turned a rotation name away.
+	// dailyQuickPlan gives the three of a full day's selection (the round).
+	cycleDays      int
+	rotationPicked int
+	budgetLimited  bool
 }
 
 // selectDailyQuickChecks picks the day's checks in tier order (re-checks
@@ -541,6 +546,7 @@ func selectDailyQuickChecks(candidates []quickPlanCandidate, groupCaps map[strin
 			plan.rechecks++
 		} else {
 			if totalUSD+c.expectedUSD > quickPlanRotationShare*capUSD+slack {
+				plan.budgetLimited = true
 				continue
 			}
 			rotationPicked++
@@ -550,24 +556,30 @@ func selectDailyQuickChecks(candidates []quickPlanCandidate, groupCaps map[strin
 		plan.picked = append(plan.picked, c)
 	}
 	plan.overCap = len(candidates) - len(plan.picked)
+	plan.rotationPicked = rotationPicked
 	if rotation > 0 {
 		plan.cycleDays = (rotation + max(rotationPicked, 1) - 1) / max(rotationPicked, 1)
 	}
 	return plan
 }
 
-// quickGroupCapacities is how many site-path checks each audit group of
-// groups can still run in the UTC day starting at day: quickPlanDutyCycle of
-// the remaining seconds over its mean check duration, less its backlog of
-// checks scheduled on earlier days. Two statements for every group.
-func quickGroupCapacities(groups []string, now, day int64) (map[string]int, error) {
+// quickGroupLoad is what bounds the site-path checks of each audit group
+// in a day: its mean check duration and its backlog of checks scheduled on
+// days before day.
+type quickGroupLoad struct {
+	duration map[string]float64
+	backlog  map[string]int
+}
+
+// loadQuickGroups reads the load of groups. Two statements for every group.
+func loadQuickGroups(groups []string, day int64) (quickGroupLoad, error) {
 	durations, err := model.ListFpQuickCheckDurations(len(groups)*quickPlanDurationRows + quickPlanDurationRows)
 	if err != nil {
-		return nil, err
+		return quickGroupLoad{}, err
 	}
 	backlog, err := model.CountFpQuickCheckBacklog(day)
 	if err != nil {
-		return nil, err
+		return quickGroupLoad{}, err
 	}
 	sums, counts := map[string]int64{}, map[string]int64{}
 	for _, d := range durations {
@@ -576,32 +588,45 @@ func quickGroupCapacities(groups []string, now, day int64) (map[string]int, erro
 			counts[d.AuditGroup]++
 		}
 	}
-	left := float64(day + secondsPerDay - max(now, day))
+	load := quickGroupLoad{duration: make(map[string]float64, len(groups)), backlog: backlog}
+	for _, group := range groups {
+		load.duration[group] = float64(quickPlanDefaultDuration)
+		if counts[group] > 0 {
+			load.duration[group] = max(float64(quickPlanMinDuration), float64(sums[group])/float64(counts[group]))
+		}
+	}
+	return load, nil
+}
+
+// capacities is how many site-path checks each audit group of groups can
+// run in left seconds: quickPlanDutyCycle of them over its mean check
+// duration, less its backlog.
+func (l quickGroupLoad) capacities(groups []string, left int64) map[string]int {
 	caps := make(map[string]int, len(groups))
 	for _, group := range groups {
-		duration := float64(quickPlanDefaultDuration)
-		if counts[group] > 0 {
-			duration = max(float64(quickPlanMinDuration), float64(sums[group])/float64(counts[group]))
-		}
-		caps[group] = max(0, int(math.Floor(quickPlanDutyCycle*left/duration))-backlog[group])
+		caps[group] = max(0, int(math.Floor(quickPlanDutyCycle*float64(left)/l.duration[group]))-l.backlog[group])
 	}
-	return caps, nil
+	return caps
 }
 
 // dailyQuickPlan selects today's checks among the runnable items of a daily
-// estimate. A pending review whose finding is from today, or a mismatch read
-// less than quickConfirmedRecheckAge ago, waits for a later day; a name out of
-// the regular checks is planned only for a re-check it is owed.
+// estimate, under the capacity left in the day at now. A pending review
+// whose finding is from today, or a mismatch read less than
+// quickConfirmedRecheckAge ago, waits for a later day; a name out of the
+// regular checks is planned only for a re-check it is owed. Its cycle
+// (cycleDays, rotationPicked, budgetLimited) is that of a full day's
+// selection, the names already queued today included: how the planner
+// rotates through the names, whatever the hour the estimate is made at.
 func dailyQuickPlan(est *QuickCheckEstimate, histories map[string]*quickHistory, capUSD float64, now int64) (quickPlan, error) {
 	deps := CurrentDeps()
 	day := BudgetDayStart(now)
 	windowStart := now - int64(operation_setting.GetFingerprintSetting().QuickCheckFreshDays)*secondsPerDay
-	var candidates []quickPlanCandidate
+	var candidates, round []quickPlanCandidate
 	var groups []string
 	for i := range est.Items {
 		item := &est.Items[i]
 		h := histories[item.PublicName]
-		if item.Skip != "" || item.TargetId == 0 || h == nil {
+		if (item.Skip != "" && item.Skip != QuickSkipAlreadyQueued) || item.TargetId == 0 || h == nil {
 			continue
 		}
 		c := quickPlanCandidate{item: i, targetID: item.TargetId, group: item.group, expectedUSD: item.TypicalUSD,
@@ -638,14 +663,20 @@ func dailyQuickPlan(est *QuickCheckEstimate, histories map[string]*quickHistory,
 		if !slices.Contains(groups, item.group) {
 			groups = append(groups, item.group)
 		}
-		candidates = append(candidates, c)
+		round = append(round, c)
+		if item.Skip == "" {
+			candidates = append(candidates, c)
+		}
 	}
-	if len(candidates) == 0 {
+	if len(round) == 0 {
 		return quickPlan{}, nil
 	}
-	caps, err := quickGroupCapacities(groups, now, day)
+	load, err := loadQuickGroups(groups, day)
 	if err != nil {
 		return quickPlan{}, err
 	}
-	return selectDailyQuickChecks(candidates, caps, capUSD), nil
+	plan := selectDailyQuickChecks(candidates, load.capacities(groups, day+secondsPerDay-max(now, day)), capUSD)
+	full := selectDailyQuickChecks(round, load.capacities(groups, secondsPerDay), capUSD)
+	plan.cycleDays, plan.rotationPicked, plan.budgetLimited = full.cycleDays, full.rotationPicked, full.budgetLimited
+	return plan, nil
 }

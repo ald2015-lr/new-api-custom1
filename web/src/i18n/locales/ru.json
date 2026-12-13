@@ -244,6 +244,7 @@
     "A few setup steps are left: open the \"Setup\" tab": "Осталось несколько шагов настройки: откройте вкладку «Первоначальная настройка»",
     "A fingerprint registration is already running": "Регистрация отпечатка уже выполняется.",
     "A focused home for keys, balance, routing, and service health.": "Единый экран для ключей, баланса, маршрутов и состояния сервиса.",
+    "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer": "Полный круг быстрых проверок займёт около {{cycle}} дн., дольше срока действия результатов ({{fresh}} дн.): бюджета хватает, но группа аудита не успевает выполнить больше проверок за день. Увеличьте срок действия",
     "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.": "Ограниченной группой могут пользоваться только пользователи, чья суммарная сумма пополнений достигла порога (в тех же единицах, что и суммы пополнения), или пользователи из белого списка.",
     "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions": "В пакете KBF должно быть не меньше {{kbf}} вопросов, а в пакете FC — не меньше {{fc}}",
     "A model can have at most 20 aliases": "У модели может быть не более 20 псевдонимов",

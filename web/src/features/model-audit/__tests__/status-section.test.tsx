@@ -817,6 +817,34 @@ describe('warnings', () => {
     expect(screen.queryByText(/about 0 days/)).not.toBeInTheDocument()
   })
 
+  it('says a round limited by the audit groups, not the budget, needs results valid longer', async () => {
+    serve({
+      overview: overview({
+        warnings: ['quick_cycle_capacity'],
+        quick_coverage: {
+          eligible: 3000,
+          unsupported: 0,
+          alias: 0,
+          never_checked: 0,
+          stale: 0,
+          checked_7d: 0,
+          checks_7d: 0,
+          planned_today: 0,
+          cycle_days: 8,
+          fresh_days: 7,
+        },
+      }),
+    })
+    renderWithClient(<StatusSection />)
+
+    expect(
+      await screen.findByText(
+        'A full round of quick checks takes about 8 days, longer than results stay valid (7 days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText(/raise the daily budget/)).not.toBeInTheDocument()
+  })
+
   it('puts the site-name table before the settings, so warnings and settings do not push it down', async () => {
     serve({ overview: overview({ warnings: FIVE }) })
     renderWithClient(<StatusSection />)

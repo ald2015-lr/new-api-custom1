@@ -244,6 +244,7 @@
     "A few setup steps are left: open the \"Setup\" tab": "Il reste quelques étapes de configuration : ouvrez l’onglet « Configuration initiale »",
     "A fingerprint registration is already running": "Un enregistrement d’empreinte est déjà en cours.",
     "A focused home for keys, balance, routing, and service health.": "Un accueil dédié aux clés, au solde, au routage et à l'état du service.",
+    "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer": "Un tour complet de vérifications rapides prend environ {{cycle}} jours, plus que la validité des résultats ({{fresh}} jours) : le budget suffit, mais un groupe d’audit ne peut pas exécuter plus de vérifications par jour. Allongez la validité",
     "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.": "Un groupe restreint n'est utilisable que par les utilisateurs dont la recharge cumulée atteint le seuil (dans la même unité que les montants de recharge) ou par les utilisateurs de la liste blanche.",
     "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions": "Un lot KBF doit contenir au moins {{kbf}} éléments et un lot FC au moins {{fc}} questions",
     "A model can have at most 20 aliases": "Un modèle peut avoir au maximum 20 alias",

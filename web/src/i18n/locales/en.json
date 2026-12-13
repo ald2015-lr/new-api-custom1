@@ -244,6 +244,7 @@
     "A few setup steps are left: open the \"Setup\" tab": "A few setup steps are left: open the \"Setup\" tab",
     "A fingerprint registration is already running": "A fingerprint registration is already running",
     "A focused home for keys, balance, routing, and service health.": "A focused home for keys, balance, routing, and service health.",
+    "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer": "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer",
     "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.": "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.",
     "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions": "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions",
     "A model can have at most 20 aliases": "A model can have at most 20 aliases",

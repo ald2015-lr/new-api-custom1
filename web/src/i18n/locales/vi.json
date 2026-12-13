@@ -244,6 +244,7 @@
     "A few setup steps are left: open the \"Setup\" tab": "Còn vài bước thiết lập: mở thẻ \"Thiết lập ban đầu\"",
     "A fingerprint registration is already running": "Đang có một lượt đăng ký dấu vân tay chạy.",
     "A focused home for keys, balance, routing, and service health.": "Trang tổng quan tập trung cho khóa, số dư, định tuyến và trạng thái dịch vụ.",
+    "A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer": "Một vòng kiểm tra nhanh mất khoảng {{cycle}} ngày, lâu hơn thời hạn hiệu lực của kết quả ({{fresh}} ngày): ngân sách đủ, nhưng nhóm kiểm định không thể chạy thêm lượt kiểm tra mỗi ngày. Hãy kéo dài thời hạn hiệu lực",
     "A gated group can be used only by users whose cumulative top-up reaches its threshold, in the same unit as top-up amounts, or by whitelisted users.": "Nhóm bị giới hạn chỉ dành cho người dùng có tổng nạp tiền đạt ngưỡng (cùng đơn vị với số tiền nạp) hoặc người dùng trong danh sách trắng.",
     "A KBF batch needs at least {{kbf}} items and an FC batch at least {{fc}} questions": "Một lô KBF cần ít nhất {{kbf}} câu và một lô FC cần ít nhất {{fc}} câu",
     "A model can have at most 20 aliases": "Mỗi mô hình có tối đa 20 bí danh",

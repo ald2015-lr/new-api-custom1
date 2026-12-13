@@ -1858,6 +1858,7 @@ export const STATIC_I18N_KEYS = [
   'Site names wait for quick checks, but the master switch is off: turn on the master switch',
   'Site names wait for quick checks, but scheduled quick checks are off: turn on "Schedule daily quick checks automatically"',
   "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer",
+  'A full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): the budget is enough, but an audit group cannot run more checks a day. Make results valid longer',
   'The audit account balance covers less than 3 days of the quick-check budget: top up the audit account',
   'Some site names have no known price and are not checked daily: set a price for them in model pricing',
   'Some site names are mapped by their channels to a model with a different name, so quick checks cannot vouch for them: check the channel model mapping, or turn on deep comparison for these names',

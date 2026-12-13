@@ -76,7 +76,11 @@ const (
 	// for scheduled quick checks but the master switch is off;
 	// quick_daily_off_quick: the master switch is on but
 	// quick_check_enabled is off; quick_cycle_too_long: a round of the
-	// names takes longer than results stay valid; quick_account_low: the
+	// names takes longer than results stay valid (or none fits a day) and
+	// the daily budget is what limits it; quick_cycle_capacity: a round
+	// takes longer than results stay valid because the audit groups cannot
+	// run more checks a day (their mean check duration and backlog), not
+	// because of the budget; quick_account_low: the
 	// default group's audit account holds less than three days of the quick
 	// cap; quick_price_unknown: a name in the regular checks has no known
 	// price (never scheduled); quick_mapping_differs: a name's newest site
@@ -89,6 +93,7 @@ const (
 	OverviewWarningQuickDailyOffMaster = "quick_daily_off_master"
 	OverviewWarningQuickDailyOffQuick  = "quick_daily_off_quick"
 	OverviewWarningQuickCycleTooLong   = "quick_cycle_too_long"
+	OverviewWarningQuickCycleCapacity  = "quick_cycle_capacity"
 	OverviewWarningQuickAccountLow     = "quick_account_low"
 	OverviewWarningQuickPriceUnknown   = "quick_price_unknown"
 	OverviewWarningQuickMappingDiffers = "quick_mapping_differs"
@@ -144,8 +149,9 @@ type AdminOverview struct {
 // (Unsupported, Alias), the eligible names never checked and out of date,
 // the eligible names checked and their checks of the last 7 days, today's
 // planned checks, and how many days a round of the eligible names takes
-// under the daily budget (the daily plan's own cycle; 0 while scheduled
-// checks cannot run or today's budget picks none of them).
+// under the daily budget and the audit groups' capacity (the daily plan's
+// own cycle, as a full day plans it; 0 while scheduled checks cannot run or
+// a day's plan picks none of them).
 type OverviewQuickCoverage struct {
 	Eligible     int   `json:"eligible"`
 	Unsupported  int   `json:"unsupported"`
@@ -636,20 +642,25 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 	}
 	// The cycle is the daily plan's own (the same selection under the USD
-	// cap, the group capacities and the skips): none while scheduled checks
-	// cannot run (a switch off, no audit account), so none is promised; a
-	// rotation of which today's budget picks no name is too long.
-	cycleTooLong := false
+	// cap, the group capacities and the skips, as a full day plans it, the
+	// names already queued today included): none while scheduled checks
+	// cannot run (a switch off, no audit account), so none is promised. A
+	// round longer than results stay valid, or of which no name fits a day,
+	// blames the budget only when the USD cap turned a name away; when the
+	// groups' capacity alone limits it, raising the budget would not help.
+	cycleTooLong, cycleCapacity := false, false
 	if o.QuickCoverage.Eligible > 0 && s.Enabled && s.QuickCheckEnabled {
 		est, err := EstimateQuickChecks(QuickCheckEstimateRequest{Daily: true}, now)
 		if err != nil {
 			return o, err
 		}
-		rotationPicked := est.PlannedNames - est.RecheckNames
-		if rotationPicked > 0 {
-			o.QuickCoverage.CycleDays = est.CycleDays
+		round := est.plan
+		if round.rotationPicked > 0 {
+			o.QuickCoverage.CycleDays = round.cycleDays
 		}
-		cycleTooLong = est.CycleDays > 0 && (rotationPicked == 0 || est.CycleDays > s.QuickCheckFreshDays)
+		long := round.cycleDays > 0 && (round.rotationPicked == 0 || round.cycleDays > s.QuickCheckFreshDays)
+		cycleTooLong = long && round.budgetLimited
+		cycleCapacity = long && !round.budgetLimited && round.rotationPicked > 0
 	}
 	accountLow := false
 	if account := snapshot.accounts[auditDefaultGroup]; account != nil && o.Targets.QuickOn > 0 {
@@ -691,6 +702,7 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		{quickNames && !s.Enabled, OverviewWarningQuickDailyOffMaster},
 		{quickNames && s.Enabled && !s.QuickCheckEnabled, OverviewWarningQuickDailyOffQuick},
 		{cycleTooLong, OverviewWarningQuickCycleTooLong},
+		{cycleCapacity, OverviewWarningQuickCycleCapacity},
 		{accountLow, OverviewWarningQuickAccountLow},
 		{priceUnknown, OverviewWarningQuickPriceUnknown},
 		{mappingDiffers, OverviewWarningQuickMappingDiffers},
