@@ -689,6 +689,7 @@ export const SETUP_STEPS: CodeTable = {
   log_init: { labelKey: 'Initialize the transparency log' },
   enable: { labelKey: 'Master switch' },
   quick_daily: { labelKey: 'Turn on daily quick checks' },
+  /** Shown when the server names no next step (next_step ''). */
   done: { labelKey: 'All set' },
 }
 

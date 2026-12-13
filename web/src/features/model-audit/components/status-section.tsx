@@ -293,8 +293,7 @@ export function StatusSection(props: ModelAuditSectionProps) {
     overview?.quick_coverage?.fresh_days ??
     overview?.quick_check?.fresh_days ??
     QUICK_FRESH_DAYS_DEFAULT
-  const setupLeft =
-    overview?.setup != null && overview.setup.next_step !== 'done'
+  const setupLeft = overview?.setup != null && overview.setup.next_step !== ''
   const filterPublic = (bucket: string) =>
     setColumnFilters((previous) => [
       ...previous.filter((filter) => filter.id !== 'public'),

@@ -92,7 +92,8 @@ export type AdminOverview = {
   quick_coverage?: QuickCoverage
   registration_queue?: { queued: number; dropped_recently: number }
   setup?: {
-    next_step: SetupStep
+    /** First undone step; '' when every needed step is done. */
+    next_step: SetupStep | ''
     quick_ready: boolean
     audit_ready: boolean
     deep_next_step?: SetupStep | ''
@@ -939,7 +940,6 @@ export type SetupStep =
   | 'log_init'
   | 'enable'
   | 'quick_daily'
-  | 'done'
 
 export type SetupStatus = {
   node: string
@@ -996,7 +996,11 @@ export type SetupStatus = {
   quick_check_enabled: boolean
   quick_ready: boolean
   audit_ready: boolean
-  next_step: SetupStep
+  /**
+   * First undone quick step, then (while deep comparison is needed) the
+   * first undone deep step; '' when every needed step is done.
+   */
+  next_step: SetupStep | ''
   /** Some name has deep comparison on or waiting. */
   deep_needed?: boolean
   /** First undone step of the deep track; '' when none. */

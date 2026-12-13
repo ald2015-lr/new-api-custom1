@@ -632,9 +632,7 @@ export function SetupSection(props: ModelAuditSectionProps) {
             { node: status.node }
           )}
         </p>
-        {status.next_step === 'done' && (
-          <p>{codeLabel(t, SETUP_STEPS, 'done')}</p>
-        )}
+        {status.next_step === '' && <p>{codeLabel(t, SETUP_STEPS, 'done')}</p>}
       </section>
       {status.data_key.ok && !status.data_key.vendor_keys_readable && (
         <Alert variant='destructive'>

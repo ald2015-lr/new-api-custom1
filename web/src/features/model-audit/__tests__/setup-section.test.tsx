@@ -156,6 +156,13 @@ describe('setup tab', () => {
     expect(current[0]).toHaveAttribute('data-step', 'audit_account')
   })
 
+  it('says all set when the server names no next step', async () => {
+    serve(setupStatus({ next_step: '' }))
+    renderWithClient(<SetupSection />)
+
+    expect(await screen.findByText('All set')).toBeVisible()
+  })
+
   it('counts the steps left of each track', async () => {
     serve(setupStatus())
     renderWithClient(<SetupSection />)

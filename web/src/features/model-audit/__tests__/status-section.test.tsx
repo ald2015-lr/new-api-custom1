@@ -647,6 +647,35 @@ describe('counters and bulk actions', () => {
   })
 })
 
+describe('setup banner', () => {
+  const SETUP_LEFT = 'A few setup steps are left: open the "Setup" tab'
+
+  it('points to the Setup tab while the server names a next step', async () => {
+    serve({
+      overview: overview({
+        setup: { next_step: 'enable', quick_ready: true, audit_ready: false },
+      }),
+    })
+    renderWithClient(<StatusSection />)
+
+    expect(await screen.findByText(SETUP_LEFT)).toBeVisible()
+  })
+
+  it('shows no setup banner when the server names no next step', async () => {
+    serve({
+      overview: overview({
+        setup: { next_step: '', quick_ready: true, audit_ready: true },
+      }),
+    })
+    renderWithClient(<StatusSection />)
+
+    await screen.findByRole('spinbutton', {
+      name: 'Daily end-to-end budget (USD)',
+    })
+    expect(screen.queryByText(SETUP_LEFT)).not.toBeInTheDocument()
+  })
+})
+
 describe('first load', () => {
   it('sends exactly the four overview requests whatever the rows need', async () => {
     const api = serve({

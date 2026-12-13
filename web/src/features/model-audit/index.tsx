@@ -91,8 +91,8 @@ const SECTION_CONTENT: Record<
 function SetupBadge() {
   const { t } = useTranslation()
   const overview = useCachedOverview().data
-  const step = overview?.setup?.next_step
-  if (!step || step === 'done') return null
+  // The server names no step ('') when every needed step is done.
+  if (!overview?.setup?.next_step) return null
   return (
     <>
       <span className='bg-warning size-2 rounded-full' aria-hidden='true' />
