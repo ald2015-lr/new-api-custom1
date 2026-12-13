@@ -191,15 +191,26 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
         key.state === 'used_up')
     let stateLabel: string | undefined
     if (key.state === 'used_up') stateLabel = t('V5 used up')
-    if (key.state === 'low') stateLabel = t('V5 low')
+    if (key.state === 'low') {
+      stateLabel = key.estimated ? t('V5 low (estimated)') : t('V5 low')
+    }
+    const share = key.usage && {
+      percent: figure(key.usage.percent),
+      purchased: figure(key.usage.purchased_percent),
+    }
     return (
       <span className='flex flex-col items-start gap-1'>
-        {shareShown && key.usage && (
+        {shareShown && share && !key.estimated && (
           <span>
-            {t('Subscription {{percent}}% + purchased {{purchased}}%', {
-              percent: figure(key.usage.percent),
-              purchased: figure(key.usage.purchased_percent),
-            })}
+            {t('Subscription {{percent}}% + purchased {{purchased}}%', share)}
+          </span>
+        )}
+        {shareShown && share && key.estimated && (
+          <span className='text-muted-foreground'>
+            {t(
+              'As last read: subscription {{percent}}% + purchased {{purchased}}%',
+              share
+            )}
           </span>
         )}
         {stateLabel && (

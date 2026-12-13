@@ -364,7 +364,7 @@ describe('the channel list cell', () => {
     expect(screen.queryByText(/^Read /)).not.toBeInTheDocument()
   })
 
-  test('an estimated refill says it is an estimate', async () => {
+  test('an estimated refill shows a low badge marked as an estimate, not the share last read', async () => {
     const user = userEvent.setup()
     renderCell(
       novelAIChannel(
@@ -373,14 +373,29 @@ describe('the channel list cell', () => {
           state: 'low',
           estimated: true,
           usage: { percent: 0, purchased_percent: 0, negative: true },
+          recover_at: NOW - 60,
         })
       )
     )
 
-    await user.hover(screen.getByText('V5 low'))
+    expect(screen.getByText('V5 low (estimated)')).toBeInTheDocument()
+    expect(screen.queryByText('V5 low')).not.toBeInTheDocument()
+    expect(screen.queryByText(/V5: subscription/)).not.toBeInTheDocument()
+    await user.hover(screen.getByText('V5 low (estimated)'))
     expect(
       await screen.findByText('Estimated from the refill rate')
     ).toBeInTheDocument()
+    expect(
+      screen.getByText('As last read: subscription 0% + purchased 0%')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'V5 images should no longer spend Anlas; update the balance to confirm'
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('V5 images do not spend Anlas now')
+    ).not.toBeInTheDocument()
   })
 
   test('a channel of another type shows nothing about V5', () => {
@@ -664,6 +679,27 @@ describe('the NovelAI account dialog', () => {
     expect(
       get.mock.calls.some(([url]) => url === '/api/channel/update_balance/64')
     ).toBe(true)
+  })
+
+  test('an estimated key is marked as an estimate and shows its share as last read', async () => {
+    const estimated: NovelAIKeyView = {
+      ...ownerKey,
+      state: 'low',
+      estimated: true,
+      usage: { percent: 0, purchased_percent: 0, negative: true },
+      recover_at: NOW - 60,
+    }
+    mockDetail(detailOf([estimated]))
+    renderDialog(novelAIChannel(summaryOf(estimated)))
+
+    expect(await screen.findByText('Key #1')).toBeInTheDocument()
+    expect(screen.getByText('V5 low (estimated)')).toBeInTheDocument()
+    expect(
+      screen.getAllByText('As last read: subscription 0% + purchased 0%')
+    ).not.toHaveLength(0)
+    expect(
+      screen.queryByText('Subscription 0% + purchased 0%')
+    ).not.toBeInTheDocument()
   })
 
   test('an answer of another shape reads as not read yet, not as an error', async () => {

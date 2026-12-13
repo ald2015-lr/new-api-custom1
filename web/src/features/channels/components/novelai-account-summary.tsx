@@ -198,15 +198,24 @@ function singleKeyBadges(
   } else if (key.state === 'used_up') {
     badges.push(<Badge key='state' label={t('V5 used up')} variant='danger' />)
   } else if (key.state === 'low') {
-    badges.push(<Badge key='state' label={t('V5 low')} variant='warning' />)
+    badges.push(
+      <Badge
+        key='state'
+        label={key.estimated ? t('V5 low (estimated)') : t('V5 low')}
+        variant='warning'
+      />
+    )
   } else if (key.state === 'unread') {
     badges.push(
       <Badge key='state' label={t('Not read yet')} variant='neutral' />
     )
   }
+  // An estimated key's share is from before its refill: the tooltip and the
+  // details show it as last read.
   const shareShown =
     key.usage != null &&
     !key.contradiction &&
+    !key.estimated &&
     (key.state === 'available' ||
       key.state === 'low' ||
       key.state === 'used_up')

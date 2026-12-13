@@ -134,15 +134,27 @@ export function describeNovelAIKey(
     (key.state === 'available' ||
       key.state === 'low' ||
       key.state === 'used_up')
-  if (shareShown) {
-    lines.push(
-      t('Subscription {{percent}}% + purchased {{purchased}}%', {
-        percent: figure(usage.percent),
-        purchased: figure(usage.purchased_percent),
-      })
-    )
+  const share = shareShown && {
+    percent: figure(usage.percent),
+    purchased: figure(usage.purchased_percent),
   }
-  if (key.state === 'available' || key.state === 'low') {
+  // An estimated key is low because its refill time passed; its figures
+  // are from before the refill and nothing has read it since.
+  if (share && key.estimated) {
+    lines.push(
+      t(
+        'As last read: subscription {{percent}}% + purchased {{purchased}}%',
+        share
+      )
+    )
+  } else if (share) {
+    lines.push(t('Subscription {{percent}}% + purchased {{purchased}}%', share))
+  }
+  if (key.estimated) {
+    lines.push(
+      t('V5 images should no longer spend Anlas; update the balance to confirm')
+    )
+  } else if (key.state === 'available' || key.state === 'low') {
     lines.push(t('V5 images do not spend Anlas now'))
     if (usage && usage.percent <= 0 && usage.purchased_percent > 0) {
       lines.push(
