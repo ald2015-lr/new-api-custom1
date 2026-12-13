@@ -762,8 +762,9 @@ var anlasFigures = regexp.MustCompile(`(?i)required:\s*(\d+)\D+?available:\s*(-?
 // free (or naming no figures for a call priced 0) tells that the account's
 // V5 allowance is used up whatever its read shows: the read records it for
 // the rest of its time, and the mark prices the key's V5 calls without it,
-// also once the read is renewed. It returns the refusal for the logs, with
-// NovelAI's message.
+// also once the read is renewed, and the console learns it at once
+// (noteKeyRefusal). It returns the refusal for the logs, with NovelAI's
+// message.
 func (a *Adaptor) noteRefusal(c *gin.Context, info *relaycommon.RelayInfo, kept *keptAnswer) string {
 	message := upstreamMessage(kept.body)
 	official := isNovelAIImageHost(info.ChannelBaseUrl)
@@ -789,6 +790,9 @@ func (a *Adaptor) noteRefusal(c *gin.Context, info *relaycommon.RelayInfo, kept 
 	needed := cmp.Or(required, price)
 	v5NotFree := a.call != nil && a.call.profile != nil && a.call.v5() && a.call.freeFor(priced) && (required > price || required == 0 && price == 0)
 	noteAccountRefusal(info.ApiKey, available, v5NotFree)
+	if v5NotFree {
+		noteKeyRefusal(info)
+	}
 	if needed <= 0 && v5NotFree {
 		needed = a.call.chargedAnlas(priced.withV5UsedUp())
 	}

@@ -309,8 +309,9 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 // allowance only (nil otherwise, accountNote says why), read at most once
 // in the attempt (keyReads), with its V5 allowance used up while a 402
 // marked the key for charging V5 images the read prices free (the mark's
-// v5NotFree), as the mark prices them and the bill classifies them; and HD
-// blocked on a key that cannot pay for it.
+// v5NotFree), as the mark prices them and the bill classifies them, and
+// handed so to the console (noteKeyReading); and HD blocked on a key that
+// cannot pay for it.
 func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 	a.account, a.accountNote, a.hdBlocked = nil, "", ""
 	switch {
@@ -319,17 +320,19 @@ func (a *Adaptor) useKey(c *gin.Context, info *relaycommon.RelayInfo) {
 	case info.ProviderBill == nil && !info.ChannelOtherSettings.NovelAIFreeFallback && !a.freeOnly:
 		a.accountNote = "not needed"
 	default:
-		if read, made := a.keyReads[info.ApiKey]; made {
-			if standing, ok := standingRead(info.ApiKey); ok {
-				read = standing
-			}
-			a.account, a.accountNote = read.subscription, read.failure
-		} else {
-			a.account, a.accountNote = readAccount(c, info)
-			a.keyReads[info.ApiKey] = accountRead{subscription: a.account, failure: a.accountNote}
+		read, made := a.keyReads[info.ApiKey]
+		if !made {
+			read = readAccount(c, info)
+			a.keyReads[info.ApiKey] = read
+		} else if standing, ok := standingRead(info.ApiKey); ok {
+			read = standing
 		}
+		a.account, a.accountNote = read.subscription, read.failure
 		if refusal, marked := baseRefused(info.ApiKey); marked && refusal.v5NotFree {
 			a.account = a.account.withV5UsedUp()
+		}
+		if a.account != nil {
+			noteKeyReading(info, a.account, read.at)
 		}
 	}
 	if a.hd == nil {

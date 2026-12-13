@@ -754,10 +754,11 @@ var (
 )
 
 // accountRead is a read of a key's NovelAI account: the subscription, or
-// why it failed; it stands until until.
+// why it failed, fetched at at; it stands until until.
 type accountRead struct {
 	subscription *Subscription
 	failure      string
+	at           time.Time
 	until        time.Time
 }
 
@@ -768,33 +769,35 @@ type accountRead struct {
 // the read failed. A fresh read with Anlas lifts what a 402 set on the key
 // once they cover the refused call (NoteAnlas). The key's generation slot
 // is held, so its requests read it one at a time.
-func readAccount(c *gin.Context, info *relaycommon.RelayInfo) (*Subscription, string) {
+func readAccount(c *gin.Context, info *relaycommon.RelayInfo) accountRead {
 	id := sha256.Sum256([]byte(info.ApiKey))
 	if value, ok := accounts.Load(id); ok {
 		if read := value.(accountRead); time.Now().Before(read.until) {
-			return read.subscription, read.failure
+			return read
 		}
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), accountReadTimeout)
 	defer cancel()
 	subscription, apiErr := FetchSubscription(ctx, info.ChannelBaseUrl, info.ApiKey, info.ChannelSetting, info.HeadersOverride)
+	now := time.Now()
 	if apiErr != nil {
-		failure := apiErr.Error()
+		read := accountRead{failure: apiErr.Error(), at: now, until: now.Add(accountFailureTTL)}
 		if c.Request.Context().Err() == nil {
-			logger.LogWarn(c, common.LogText("NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s", info.ChannelId, info.ChannelMultiKeyIndex, failure))
-			accounts.Store(id, accountRead{failure: failure, until: time.Now().Add(accountFailureTTL)})
+			logger.LogWarn(c, common.LogText("NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s", info.ChannelId, info.ChannelMultiKeyIndex, read.failure))
+			accounts.Store(id, read)
 		}
-		return nil, failure
+		return read
 	}
 	ttl := accountTTL
 	if usage := subscription.Usage; subscription.V5Available() && usage.Percent+usage.PurchasedPercent < v5AllowanceNearPercent {
 		ttl = accountNearTTL
 	}
-	accounts.Store(id, accountRead{subscription: subscription, until: time.Now().Add(ttl)})
+	read := accountRead{subscription: subscription, at: now, until: now.Add(ttl)}
+	accounts.Store(id, read)
 	if subscription.Anlas != nil {
 		NoteAnlas(info.ApiKey, *subscription.Anlas)
 	}
-	return subscription, ""
+	return read
 }
 
 // standingRead is the read of key's account that stands now, failed or
@@ -845,5 +848,5 @@ func noteAccountRefusal(key string, available *int64, v5UsedUp bool) {
 		withAnlas.Anlas = available
 		updated = &withAnlas
 	}
-	accounts.CompareAndSwap(id, value, accountRead{subscription: updated, until: read.until})
+	accounts.CompareAndSwap(id, value, accountRead{subscription: updated, at: read.at, until: read.until})
 }

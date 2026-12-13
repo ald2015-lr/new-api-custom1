@@ -156,6 +156,8 @@
   "NovelAI channel #%d cannot generate the request within the free allowance (the token uses the free allowance only): %s": "NovelAI 渠道 #%d 不花 Anlas 无法生成这次请求（令牌只用非 Anlas 额度）：%s",
   "NovelAI account read of channel #%d key #%d failed, its images are priced by their Anlas: %s": "读取 NovelAI 渠道 #%d 的 KEY #%d 的账户信息失败，图片按 Anlas 计价：%s",
   "NovelAI channel #%d key #%d: no turn after waiting %s": "NovelAI 渠道 #%d 的 KEY #%d 排队 %s 仍未轮到",
+  "failed to store the NovelAI account reading of channel #%d: %v": "保存 NovelAI 渠道 #%d 的账号读取结果失败：%v",
+  "NovelAI channel #%d: no root user accepted the notice %s": "NovelAI 渠道 #%d：通知 %s 没有发给任何 root 用户",
   "NovelAI channel #%d key #%d: waited %s at position %d in its queue": "NovelAI 渠道 #%d 的 KEY #%d：排队 %s 后开始生成（排在第 %d 位）",
   "NovelAI channel #%d: every key the request may take is generating with %d requests waiting (the channel's limit)": "NovelAI 渠道 #%d 中这次请求可用的 KEY 都在生成且各有 %d 个请求排队（渠道上限）",
   "NovelAI client left before the response reached it, billing %d images: %s": "NovelAI 客户端在收到响应前断开，按 %d 张图片计费: %s",
