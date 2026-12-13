@@ -26099,6 +26099,7 @@ func TestQuickCheckRunner(t *testing.T) {
 		// spending.
 		addTarget(t, "gpt-4o", true)
 		addTarget(t, "best-coder", true)
+		addTarget(t, "grok-4", true)
 		addTarget(t, "[U]gemini-3.8-flash", true)
 		easyDeps(t, func(d *Deps) {
 			d.SitePrice = func(name, _, _ string) (SitePrice, error) {
@@ -26114,8 +26115,8 @@ func TestQuickCheckRunner(t *testing.T) {
 		for _, item := range est.Items {
 			skips[item.PublicName] = item.Skip
 		}
-		assert.Equal(t, [3]string{QuickSkipNotSupported, QuickSkipAliasName, QuickSkipPriceUnknown},
-			[3]string{skips["gpt-4o"], skips["best-coder"], skips["[U]gemini-3.8-flash"]})
+		assert.Equal(t, [4]string{QuickSkipNotSupported, QuickSkipAliasName, QuickSkipNotSupported, QuickSkipPriceUnknown},
+			[4]string{skips["gpt-4o"], skips["best-coder"], skips["grok-4"], skips["[U]gemini-3.8-flash"]})
 		assert.Equal(t, 3, est.PlannedNames, "the group's capacity less its backlog")
 		assert.Equal(t, 2, est.CycleDays)
 	})
@@ -26506,11 +26507,22 @@ func TestPublicStateOf(t *testing.T) {
 		quickState{State: judge.StateInconsistent, Reason: QuickReasonConfirmed, EventDay: "2026-12-10", ClearPasses: 2, WindowDays: fresh}, 3, false)
 	assert.Equal(t, [3]any{"2026-12-10", 2, fresh}, [3]any{quickBad.EventDay, quickBad.ClearPasses, quickBad.WindowDays})
 	unsupported, _ := publicStateOf(&model.FpAuditTarget{PublicName: "gpt-4o", QuickCheck: true}, nil,
-		quickStateOf(nil, 0, now, fresh, quickNameKindOf(quickcheck.NewClaim("gpt-4o"))), 3, false)
+		quickStateOf(nil, 0, now, fresh, quickNameKindOf("gpt-4o")), 3, false)
 	assert.Equal(t, [2]string{judge.StateInsufficient, QuickReasonUnsupported}, [2]string{unsupported.State, unsupported.Reason})
 	alias, _ := publicStateOf(&model.FpAuditTarget{PublicName: "best-coder", QuickCheck: true}, nil,
-		quickStateOf([]quickReading{r(at(12, 3), ok)}, at(12, 3), now, fresh, quickNameKindOf(quickcheck.NewClaim("best-coder"))), 3, false)
+		quickStateOf([]quickReading{r(at(12, 3), ok)}, at(12, 3), now, fresh, quickNameKindOf("best-coder")), 3, false)
 	assert.Equal(t, [2]string{judge.StateInsufficient, QuickReasonAlias}, [2]string{alias.State, alias.Reason})
+	// A model id of a vendor the engine has no tables for names a model: it
+	// is not an alias, and a reading judged against its channel mapping
+	// never shows it as consistent.
+	for _, name := range []string{"grok-4", "llama-4-maverick", "kimi-k2", "mistral-large", "[Pro]grok-4"} {
+		for _, rows := range [][]quickReading{nil, {r(at(12, 3), ok)}} {
+			other, _ := publicStateOf(&model.FpAuditTarget{PublicName: name, QuickCheck: true}, nil,
+				quickStateOf(rows, 0, now, fresh, quickNameKindOf(name)), 3, false)
+			assert.Equal(t, [3]string{judge.StateInsufficient, QuickReasonUnsupported, PublicBasisQuick},
+				[3]string{other.State, other.Reason, other.Basis}, "%s with %d readings", name, len(rows))
+		}
+	}
 
 	// Problem first: mismatches, reviews, insufficient with evidence, passes,
 	// out of date, not tested, unverifiable, relay lines, unknown codes.

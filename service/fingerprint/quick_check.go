@@ -772,7 +772,7 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		item.claim = qc.claim
 		item.ClaimedFamily, item.ClaimedModel = qc.claim.Family, qc.claim.Model
 		nameReal, _ := RealModelOf(sub.name, nil)
-		kind := quickNameKindOf(quickcheck.NewClaim(nameReal))
+		kind := quickNameKindOf(nameReal)
 		if item.price, err = deps.sitePrice(sub.name, sub.group, accountOf[sub.group]); err != nil {
 			return est, err
 		}
@@ -794,7 +794,7 @@ func EstimateQuickChecks(req QuickCheckEstimateRequest, now int64) (QuickCheckEs
 		switch {
 		case req.Daily && kind == quickNameAlias:
 			item.Skip = QuickSkipAliasName
-		case req.Daily && !item.claim.Supported():
+		case req.Daily && (kind == quickNameOtherVendor || !item.claim.Supported()):
 			item.Skip = QuickSkipNotSupported
 		case req.Daily && qc.mappingDiffers && !qc.accusable:
 			item.Skip = QuickSkipMappingDiffers

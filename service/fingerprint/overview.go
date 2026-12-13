@@ -605,7 +605,7 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		case quickNameAlias:
 			o.QuickCoverage.Alias++
 			continue
-		case quickNameUnsupported:
+		case quickNameUnsupported, quickNameOtherVendor:
 			o.QuickCoverage.Unsupported++
 			continue
 		}

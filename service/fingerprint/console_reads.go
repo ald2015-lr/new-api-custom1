@@ -686,7 +686,7 @@ func AuditTargetViews(now int64, fresh bool) ([]AuditTargetView, error) {
 		nameReal, _ := RealModelOf(t.PublicName, nil)
 		claim := quickcheck.NewClaim(nameReal)
 		view.Vendor = publicVendorOf(claim)
-		view.Quick = TargetQuickView{NextAt: nextAt[t.Id], Running: running[t.Id], Supported: claim.Supported(), Alias: claim.Family == ""}
+		view.Quick = TargetQuickView{NextAt: nextAt[t.Id], Running: running[t.Id], Supported: claim.Supported(), Alias: quickNameKindOf(nameReal) == quickNameAlias}
 		if q, ok := latestReading[t.Id]; ok {
 			brief := quickCheckBrief(&q)
 			view.Quick.Reading = &brief

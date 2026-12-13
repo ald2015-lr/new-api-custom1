@@ -62,10 +62,15 @@ const (
 const (
 	// quickNameSupported: the name's own claim is one the engine reads.
 	quickNameSupported = "supported"
-	// quickNameUnsupported: a known family the engine has no tables for
-	// (gpt-4o, llama-4 ...): a check only ever reads no_reading.
+	// quickNameUnsupported: a family the engine knows without tables for
+	// this model (gpt-4o): a check only ever reads no_reading.
 	quickNameUnsupported = "unsupported"
-	// quickNameAlias: the name says no family at all (best-coder): what it
+	// quickNameOtherVendor: a model id of a vendor the engine has no tables
+	// for at all (grok-4, llama-4-maverick, kimi-k2, mistral-large). The name
+	// says which model it is, but a check can only judge the channel
+	// mapping, for diagnosis: publicly it is unsupported, never consistent.
+	quickNameOtherVendor = "other_vendor"
+	// quickNameAlias: the name says no model at all (best-coder): what it
 	// serves cannot be checked against its name.
 	quickNameAlias = "alias"
 )
@@ -82,9 +87,14 @@ const (
 	QuickReasonStale        = "quick_stale"
 )
 
-// quickNameKindOf is the kind of a name from its own claim.
-func quickNameKindOf(claim quickcheck.Claim) string {
+// quickNameKindOf is the kind of a site name from its real model name (the
+// name without its [line] tag): its own claim, and for a name of no family
+// the engine reads, whether the built-in vendor rules name a vendor.
+func quickNameKindOf(nameReal string) string {
+	claim := quickcheck.NewClaim(nameReal)
 	switch {
+	case claim.Family == "" && model.FpNameVendor(nameReal) != "":
+		return quickNameOtherVendor
 	case claim.Family == "":
 		return quickNameAlias
 	case claim.Supported():
@@ -244,8 +254,12 @@ func quickStateOf(rows []quickReading, lastSuccessAt, now int64, freshDays int, 
 			st.Passes++
 		}
 	}
-	if kind == quickNameAlias {
+	switch kind {
+	case quickNameAlias:
 		st.State, st.Reason = judge.StateInsufficient, QuickReasonAlias
+		return st
+	case quickNameOtherVendor:
+		st.State, st.Reason = judge.StateInsufficient, QuickReasonUnsupported
 		return st
 	}
 
@@ -370,7 +384,7 @@ func quickHistories(now int64, targets []model.FpAuditTarget, s *operation_setti
 			continue
 		}
 		nameReal, _ := RealModelOf(t.PublicName, nil)
-		out[t.PublicName] = &quickHistory{nameReal: nameReal, kind: quickNameKindOf(quickcheck.NewClaim(nameReal))}
+		out[t.PublicName] = &quickHistory{nameReal: nameReal, kind: quickNameKindOf(nameReal)}
 	}
 	if len(out) == 0 {
 		return out, nil

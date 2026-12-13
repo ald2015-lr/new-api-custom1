@@ -45,6 +45,13 @@ const (
 	FpVendorSourceGoogle     = "google"
 )
 
+// FpNameVendor is the built-in vendor a model name names by the ordered
+// vendor rules of the model square (inferDefaultVendor: the name lower-cased,
+// without a leading [line] tag), or "" when no rule names one. The quick
+// checks use it to tell a model id of a vendor they cannot read (grok-4)
+// from a name that says no model at all (best-coder).
+func FpNameVendor(name string) string { return inferDefaultVendor(name) }
+
 // FpVendorSources are the vendor key sources in the order the console lists
 // them.
 var FpVendorSources = []string{FpVendorSourceOpenRouter, FpVendorSourceOpenAI, FpVendorSourceAnthropic, FpVendorSourceGoogle}

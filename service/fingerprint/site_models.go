@@ -86,8 +86,8 @@ type SiteModelName struct {
 	Restricted         bool               `json:"restricted"`
 	Target             *SiteModelTarget   `json:"target"`
 	// QuickSupported: a quick check can read the name's own claim;
-	// QuickAlias: the name says no model, so a quick check cannot vouch
-	// for it.
+	// QuickAlias: the name says no model (no family the engine reads and no
+	// vendor the vendor rules name), so a quick check cannot vouch for it.
 	QuickSupported bool `json:"quick_supported"`
 	QuickAlias     bool `json:"quick_alias"`
 }
@@ -298,7 +298,7 @@ func buildSiteModels(group string, now int64) (SiteModelList, error) {
 		entry := SiteModelName{Name: name, Auditable: true, Channels: []SiteModelChannel{}, Restricted: restricted[name]}
 		nameReal, _ := RealModelOf(name, nil)
 		nameClaim := quickcheck.NewClaim(nameReal)
-		entry.QuickSupported, entry.QuickAlias = nameClaim.Supported(), nameClaim.Family == ""
+		entry.QuickSupported, entry.QuickAlias = nameClaim.Supported(), quickNameKindOf(nameReal) == quickNameAlias
 		if !TargetNameValid(name) {
 			entry.Auditable, entry.NotAuditableReason = false, SuggestionNameInvalid
 		}
