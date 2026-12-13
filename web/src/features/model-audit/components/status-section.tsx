@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { ColumnFiltersState } from '@tanstack/react-table'
 import type { TFunction } from 'i18next'
 import { Plus } from 'lucide-react'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
@@ -106,6 +106,48 @@ function warningText(t: TFunction, code: string, overview: AdminOverview) {
     cycle: overview.quick_coverage?.cycle_days ?? 0,
     fresh: overview.quick_coverage?.fresh_days ?? 0,
   })
+}
+
+/** Warnings shown before "Show N more warnings". */
+const WARNINGS_SHOWN = 3
+
+/**
+ * The overview's warnings in one block, the first few shown: nine separate
+ * banners would push the site-name table off the screen.
+ */
+function OverviewWarnings(props: { texts: string[] }) {
+  const { t } = useTranslation()
+  const [expanded, setExpanded] = useState(false)
+  const listId = useId()
+  if (props.texts.length === 0) return null
+  const hidden = props.texts.length - WARNINGS_SHOWN
+  const shown = expanded ? props.texts : props.texts.slice(0, WARNINGS_SHOWN)
+  return (
+    <Alert variant='destructive'>
+      <AlertDescription className='space-y-1'>
+        <ul id={listId} aria-label={t('Warnings')} className='list-disc ps-5'>
+          {shown.map((text) => (
+            <li key={text}>{text}</li>
+          ))}
+        </ul>
+        {hidden > 0 && (
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='text-destructive h-auto p-0'
+            aria-expanded={expanded}
+            aria-controls={listId}
+            onClick={() => setExpanded((open) => !open)}
+          >
+            {expanded
+              ? t('Show fewer warnings')
+              : t('Show {{n}} more warnings', { n: hidden })}
+          </Button>
+        )}
+      </AlertDescription>
+    </Alert>
+  )
 }
 
 /**
@@ -349,16 +391,13 @@ export function StatusSection(props: ModelAuditSectionProps) {
           </AlertDescription>
         </Alert>
       )}
-      {overview &&
-        (overview.warnings ?? [])
-          .filter((code) => code !== 'names_not_audited')
-          .map((code) => (
-            <Alert key={code} variant='destructive'>
-              <AlertDescription>
-                {warningText(t, code, overview)}
-              </AlertDescription>
-            </Alert>
-          ))}
+      {overview && (
+        <OverviewWarnings
+          texts={(overview.warnings ?? [])
+            .filter((code) => code !== 'names_not_audited')
+            .map((code) => warningText(t, code, overview))}
+        />
+      )}
       {overviewQuery.isError && (
         <ErrorState onRetry={() => void overviewQuery.refetch()} />
       )}

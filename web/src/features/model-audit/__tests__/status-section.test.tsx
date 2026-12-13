@@ -759,6 +759,48 @@ describe('counters and bulk actions', () => {
   })
 })
 
+describe('warnings', () => {
+  const FIVE = [
+    'log_not_initialized',
+    'method_without_audit_suite',
+    'e2e_base_url_missing',
+    'no_audit_account',
+    'root_notice_unreachable',
+  ]
+
+  it('lists many warnings in one block, the first three until more are asked for', async () => {
+    serve({ overview: overview({ warnings: FIVE }) })
+    renderWithClient(<StatusSection />)
+
+    const list = await screen.findByRole('list', { name: 'Warnings' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(3)
+    expect(
+      within(list).queryByText('Root cannot receive notices')
+    ).not.toBeInTheDocument()
+    const more = screen.getByRole('button', { name: 'Show 2 more warnings' })
+    expect(more).toHaveAttribute('aria-expanded', 'false')
+
+    await userEvent.click(more)
+
+    expect(within(list).getAllByRole('listitem')).toHaveLength(5)
+    expect(within(list).getByText('Root cannot receive notices')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Show fewer warnings' })
+    ).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('shows up to three warnings without a toggle', async () => {
+    serve({ overview: overview({ warnings: FIVE.slice(0, 3) }) })
+    renderWithClient(<StatusSection />)
+
+    const list = await screen.findByRole('list', { name: 'Warnings' })
+    expect(within(list).getAllByRole('listitem')).toHaveLength(3)
+    expect(
+      screen.queryByRole('button', { name: /more warnings/ })
+    ).not.toBeInTheDocument()
+  })
+})
+
 describe('setup banner', () => {
   const SETUP_LEFT = 'A few setup steps are left: open the "Setup" tab'
 
