@@ -9501,6 +9501,7 @@
     "With these settings, automatic disabling is off for all channels.": "При этих настройках автоотключение не действует ни для одного канала.",
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "При текущем бюджете полный круг быстрых проверок займёт около {{cycle}} дн., дольше срока действия результатов ({{fresh}} дн.): увеличьте дневной бюджет или срок действия",
     "With today's budget each name is checked about every {{days}} days.": "При текущем бюджете каждое имя проверяется примерно раз в {{days}} дн.",
+    "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "При текущем бюджете ни одно имя из регулярных быстрых проверок не помещается в день: увеличьте дневной бюджет",
     "Without additional conditions, only the type above is used for pruning.": "Без дополнительных условий для очистки используется только тип выше.",
     "Without linked models": "Без связанных моделей",
     "Worked example": "Разобранный пример",

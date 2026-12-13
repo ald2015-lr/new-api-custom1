@@ -96,14 +96,24 @@ const COUNTER_TILES = [
   { value: 'relay', labelKey: 'Relay line', states: ['relay'] },
 ] as const
 
-/** A warning's text; the cycle warning names its numbers. */
+/**
+ * A warning's text; the cycle warning names its numbers, or says that no
+ * name fits in a day (the server sends no cycle when today's budget picks
+ * none of the rotation).
+ */
 function warningText(t: TFunction, code: string, overview: AdminOverview) {
   const entry = Object.hasOwn(OVERVIEW_WARNINGS, code)
     ? OVERVIEW_WARNINGS[code]
     : undefined
   if (!entry) return code
+  const cycle = overview.quick_coverage?.cycle_days ?? 0
+  if (code === 'quick_cycle_too_long' && cycle <= 0) {
+    return t(
+      "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget"
+    )
+  }
   return t(entry.labelKey, {
-    cycle: overview.quick_coverage?.cycle_days ?? 0,
+    cycle,
     fresh: overview.quick_coverage?.fresh_days ?? 0,
   })
 }

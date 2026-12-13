@@ -1823,7 +1823,7 @@ MySQL 默认的排序规则比较字符串时不区分大小写、重音和末�
   - `interval_needs_method`（深度对比）：设置了 N≥2（`audit_interval_days` 或审计目标自己的），但当前方法版本没有间隔规则，仍按每天审计，见「上线顺序」第 1 步；
   - `quick_daily_off_master`：有名字等着快速检测，但总开关没开；
   - `quick_daily_off_quick`：总开关开着，但「自动安排每天的快速检测」（`quick_check_enabled`）关着；
-  - `quick_cycle_too_long`：按每日计划的选法（每日上限、分组容量、跳过原因），一轮快速检测比结果有效期长，或者今天的预算一个轮换名字都排不上，用户页会出现「结果已过期」；
+  - `quick_cycle_too_long`：按每日计划的选法（每日上限、分组容量、跳过原因），一轮快速检测比结果有效期长，或者今天的预算一个轮换名字都排不上（这时控制台写「一个也排不进一天」，不写天数），用户页会出现「结果已过期」；
   - `quick_account_low`：默认分组审计账号的余额不够 3 天的 `quick_check_daily_usd_budget`；
   - `quick_price_unknown`：有参与快速检测的名字价格未知，不会安排定期检测（在模型价格里给它设价格）；
   - `quick_mapping_differs`：有名字最近 7 天的站点读数是 `mapping_differs`，或参与定期检测的带后缀名字被渠道映射到身份不同的型号（每日计划不排它，不计入「最近 7 天检测过 X / Y」的 Y）（检查渠道的模型映射，或给它开深度对比）；

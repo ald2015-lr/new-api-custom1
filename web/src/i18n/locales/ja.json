@@ -9501,6 +9501,7 @@
     "With these settings, automatic disabling is off for all channels.": "現在の設定では、すべてのチャネルで自動無効化が無効です。",
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "現在の予算ではクイックチェックが一巡するのに約 {{cycle}} 日かかり、結果の有効期間（{{fresh}} 日）より長くなります：1 日の予算を上げるか、有効期間を延ばしてください",
     "With today's budget each name is checked about every {{days}} days.": "現在の予算では、各名前は約 {{days}} 日に 1 回チェックされます。",
+    "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "現在の予算では、定期クイックチェックの名前を 1 日に 1 つも入れられません：1 日の予算を上げてください",
     "Without additional conditions, only the type above is used for pruning.": "追加条件がない場合、上記のtypeのみが削除に使用されます。",
     "Without linked models": "関連モデルなし",
     "Worked example": "具体例",

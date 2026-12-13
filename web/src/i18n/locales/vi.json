@@ -9501,6 +9501,7 @@
     "With these settings, automatic disabling is off for all channels.": "Với cài đặt này, tự động vô hiệu hóa không có hiệu lực với bất kỳ kênh nào.",
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "Với ngân sách hiện tại, một vòng kiểm tra nhanh mất khoảng {{cycle}} ngày, lâu hơn thời hạn hiệu lực của kết quả ({{fresh}} ngày): hãy tăng ngân sách hằng ngày hoặc kéo dài thời hạn hiệu lực",
     "With today's budget each name is checked about every {{days}} days.": "Với ngân sách hiện tại, mỗi tên được kiểm tra khoảng {{days}} ngày một lần.",
+    "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "Với ngân sách hiện tại, không tên nào trong kiểm tra nhanh định kỳ vừa trong một ngày: hãy tăng ngân sách hằng ngày",
     "Without additional conditions, only the type above is used for pruning.": "Không có điều kiện bổ sung, chỉ type ở trên được sử dụng để dọn dẹp.",
     "Without linked models": "Không có mô hình liên kết",
     "Worked example": "Ví dụ minh họa",

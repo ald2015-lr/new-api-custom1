@@ -9501,6 +9501,7 @@
     "With these settings, automatic disabling is off for all channels.": "With these settings, automatic disabling is off for all channels.",
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer",
     "With today's budget each name is checked about every {{days}} days.": "With today's budget each name is checked about every {{days}} days.",
+    "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget",
     "Without additional conditions, only the type above is used for pruning.": "Without additional conditions, only the type above is used for pruning.",
     "Without linked models": "Without linked models",
     "Worked example": "Worked example",

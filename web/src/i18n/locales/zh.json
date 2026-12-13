@@ -9501,6 +9501,7 @@
     "With these settings, automatic disabling is off for all channels.": "按当前设置，所有渠道的自动停用均不生效。",
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "按现在的预算一轮快速检测约需 {{cycle}} 天，比结果有效期（{{fresh}} 天）长：请调高每日预算或把结果有效期调长",
     "With today's budget each name is checked about every {{days}} days.": "按现在的预算，每个名字大约每 {{days}} 天检测一次。",
+    "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "按现在的预算，参与定期快速检测的名字一个也排不进一天：请调高每日预算",
     "Without additional conditions, only the type above is used for pruning.": "未添加附加条件时，仅使用上方 type 进行清理。",
     "Without linked models": "无关联模型",
     "Worked example": "完整示例",

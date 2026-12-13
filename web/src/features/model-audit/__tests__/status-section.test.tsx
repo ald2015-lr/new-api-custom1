@@ -789,6 +789,34 @@ describe('warnings', () => {
     ).toHaveAttribute('aria-expanded', 'true')
   })
 
+  it("says a round is too long with its days, or that no name fits in a day when today's budget picks none", async () => {
+    const coverage = {
+      eligible: 40,
+      unsupported: 0,
+      alias: 0,
+      never_checked: 40,
+      stale: 0,
+      checked_7d: 0,
+      checks_7d: 0,
+      planned_today: 0,
+      fresh_days: 14,
+    }
+    serve({
+      overview: overview({
+        warnings: ['quick_cycle_too_long'],
+        quick_coverage: { ...coverage, cycle_days: 0 },
+      }),
+    })
+    renderWithClient(<StatusSection />)
+
+    expect(
+      await screen.findByText(
+        "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget"
+      )
+    ).toBeVisible()
+    expect(screen.queryByText(/about 0 days/)).not.toBeInTheDocument()
+  })
+
   it('shows up to three warnings without a toggle', async () => {
     serve({ overview: overview({ warnings: FIVE.slice(0, 3) }) })
     renderWithClient(<StatusSection />)

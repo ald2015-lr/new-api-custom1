@@ -9501,6 +9501,7 @@
     "With these settings, automatic disabling is off for all channels.": "Avec ces paramètres, la désactivation automatique est inactive pour tous les canaux.",
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "Avec le budget actuel, un tour complet de vérifications rapides prend environ {{cycle}} jours, plus que la validité des résultats ({{fresh}} jours) : augmentez le budget quotidien ou allongez la validité",
     "With today's budget each name is checked about every {{days}} days.": "Avec le budget actuel, chaque nom est vérifié environ tous les {{days}} jours.",
+    "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "Avec le budget actuel, aucun nom des vérifications rapides régulières ne tient dans une journée : augmentez le budget quotidien",
     "Without additional conditions, only the type above is used for pruning.": "Sans conditions supplémentaires, seul le type ci-dessus est utilisé pour le nettoyage.",
     "Without linked models": "Sans modèle associé",
     "Worked example": "Exemple détaillé",
