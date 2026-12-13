@@ -371,7 +371,8 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 		}
 		// No check runs: a name only waiting for its baseline with quick
 		// checks off is not checked (nor listed) until the baseline is
-		// ready, so it counts too.
+		// ready, so it counts too. A paused name (listed only through a
+		// live accusation) is taken off again below: users see it.
 		if !t.QuickCheck && !t.Enabled {
 			o.Targets.Unaudited++
 		}
@@ -536,6 +537,11 @@ func buildAdminOverview(ctx context.Context, now int64) (AdminOverview, error) {
 	}
 	deepOffInconsistent := false
 	for _, item := range list.Items {
+		if item.Paused {
+			// Every check is off, but a live accusation keeps it on the
+			// user page: users do see it.
+			o.Targets.Unaudited--
+		}
 		o.PublicCounts[item.State]++
 		if item.Basis != "" {
 			o.PublicBasis[item.Basis]++

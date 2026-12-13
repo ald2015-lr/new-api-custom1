@@ -507,6 +507,16 @@ describe('counters and bulk actions', () => {
   })
 
   it('turns on quick checks for every name with no check in one bulk update', async () => {
+    const unlisted: AuditTarget['public'] = {
+      listed: false,
+      paused: false,
+      state: '',
+      reason: '',
+      basis: '',
+      last_checked_day: '',
+      event_day: '',
+      clear_passes: 0,
+    }
     const api = serve({
       targets: [
         listedTarget({ id: 1, public_name: 'on', model_key: 'on' }),
@@ -515,12 +525,14 @@ describe('counters and bulk actions', () => {
           public_name: 'off-a',
           model_key: 'off-a',
           quick_check: false,
+          public: unlisted,
         }),
         listedTarget({
           id: 3,
           public_name: 'off-b',
           model_key: 'off-b',
           quick_check: false,
+          public: unlisted,
         }),
         // Saved by the previous version's one-click setup: waiting for its
         // baseline with quick checks off, so no check runs yet.
@@ -530,6 +542,23 @@ describe('counters and bulk actions', () => {
           model_key: 'waiting-a',
           quick_check: false,
           pending_enable: true,
+          public: unlisted,
+        }),
+        // Every check off, but a live accusation keeps it on the user page:
+        // users do see it, so it is not among the names users do not see.
+        listedTarget({
+          id: 5,
+          public_name: 'accused',
+          model_key: 'accused',
+          quick_check: false,
+          public: {
+            ...unlisted,
+            listed: true,
+            paused: true,
+            state: 'inconsistent',
+            reason: 'quick_confirmed',
+            basis: 'quick',
+          },
         }),
       ],
     })
@@ -550,8 +579,13 @@ describe('counters and bulk actions', () => {
     })
     renderWithClient(<StatusSection />)
 
+    expect(
+      await screen.findByText(
+        '3 site names have no check turned on; users do not see them.'
+      )
+    ).toBeVisible()
     await userEvent.click(
-      await screen.findByRole('button', {
+      screen.getByRole('button', {
         name: 'Turn on quick check for all of them',
       })
     )

@@ -107,8 +107,11 @@ export function hasPublicAccusation(target: AuditTarget): boolean {
 
 /**
  * No check runs: quick checks are off and deep comparison is off or only
- * waiting for its baseline, so users do not see the name.
+ * waiting for its baseline, so users do not see the name. A paused name
+ * (listed only through a live accusation) is left out: users see it.
  */
 export function hasNoCheck(target: AuditTarget): boolean {
-  return target.quick_check !== true && !target.enabled
+  return (
+    target.quick_check !== true && !target.enabled && !target.public?.listed
+  )
 }

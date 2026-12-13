@@ -26208,10 +26208,11 @@ func TestQuickCheckRunner(t *testing.T) {
 			require.NoError(t, err)
 			return o.QuickCoverage, o.Targets.Unaudited
 		}
-		got, _ := coverage()
+		got, unaudited := coverage()
 		assert.Equal(t, [3]int{6, 2, 2}, [3]int{got.Eligible, got.Checked7d, got.Checks7d},
 			"only the eligible names count as checked: not the alias, the unsupported or the quick-off name")
 		assert.Equal(t, 1, got.CycleDays, "a budget of 100 USD plans every name today")
+		assert.Equal(t, 2, unaudited, "the paused accused name is on the user page; the target and glm-5 are not")
 
 		setFingerprintOptions(t, map[string]string{"quick_check_daily_usd_budget": "1"})
 		got, _ = coverage()
