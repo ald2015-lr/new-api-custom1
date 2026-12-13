@@ -9536,6 +9536,11 @@
     "V5 used up or low, subscription inactive, or read failed": "V5 épuisé ou faible, abonnement inactif ou échec de lecture",
     "V5 urgency": "Urgence V5",
     "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Plus que {{anlas}} Anlas, pas assez pour une image V5 payée en Anlas",
-    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Plus que {{anlas}} Anlas ; une image V5 de taille de base payée en Anlas coûte {{price}} Anlas"
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Plus que {{anlas}} Anlas ; une image V5 de taille de base payée en Anlas coûte {{price}} Anlas",
+    "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas": "Abonnement inactif pour {{count}} clé(s) sur {{total}} : chaque image passant par elles consomme des Anlas",
+    "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 épuisé pour {{count}} clé(s) sur {{total}} : les images V5 passant par elles consomment des Anlas pour l'instant",
+    "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 faible pour {{count}} clé(s) sur {{total}} ; les images V5 passant par elles ne consomment pas encore d'Anlas",
+    "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Les images V5 passant par {{count}} clé(s) sur {{total}} ne consomment pas d'Anlas pour l'instant",
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas faibles pour {{count}} clé(s) sur {{total}} : pas assez pour une image V5 payée en Anlas"
   }
 }

@@ -9536,6 +9536,11 @@
     "V5 used up or low, subscription inactive, or read failed": "V5 исчерпан или на исходе, подписка неактивна или ошибка чтения",
     "V5 urgency": "Срочность V5",
     "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Осталось всего {{anlas}} Anlas — не хватит на одно изображение V5 за Anlas",
-    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Осталось всего {{anlas}} Anlas; изображение V5 базового размера за Anlas стоит {{price}} Anlas"
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Осталось всего {{anlas}} Anlas; изображение V5 базового размера за Anlas стоит {{price}} Anlas",
+    "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas": "Подписка неактивна у {{count}} из {{total}} ключей: каждое изображение через них расходует Anlas",
+    "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 исчерпан у {{count}} из {{total}} ключей: сейчас изображения V5 через них расходуют Anlas",
+    "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 на исходе у {{count}} из {{total}} ключей; изображения V5 через них пока не расходуют Anlas",
+    "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Сейчас изображения V5 через {{count}} из {{total}} ключей не расходуют Anlas",
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Мало Anlas у {{count}} из {{total}} ключей: не хватит на одно изображение V5 за Anlas"
   }
 }

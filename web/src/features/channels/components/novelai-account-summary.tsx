@@ -33,6 +33,7 @@ import { formatNumber, formatTimestampRelative } from '@/lib/format'
 import { lazyWithRetry } from '@/lib/lazy-with-retry'
 
 import {
+  describeNovelAIChannelKeys,
   describeNovelAIKey,
   novelAIStateVariant,
   novelAITierName,
@@ -101,32 +102,7 @@ export function NovelAIAccountSummaryRow(props: NovelAIAccountSummaryProps) {
     })
   } else {
     badges.push(...multiKeyBadges(summary, t))
-    if (summary.keys_none > 0) {
-      explanation.push(
-        t('Not an Opus subscription: V5 images always spend Anlas')
-      )
-    }
-    if (summary.keys_unknown > 0) {
-      explanation.push(
-        t('V5 allowance unknown; V5 images are priced by their Anlas')
-      )
-    }
-    if (summary.keys_read_failed > 0) {
-      explanation.push(
-        t(
-          'Last read failed on {{count}} of {{total}} keys; the details show why',
-          {
-            count: summary.keys_read_failed,
-            total: summary.keys_enabled,
-          }
-        )
-      )
-    }
-    if (summary.keys_unread > 0) {
-      explanation.push(
-        t('Not read yet: {{count}} keys', { count: summary.keys_unread })
-      )
-    }
+    explanation = describeNovelAIChannelKeys(summary, t)
   }
   // A multi-key channel's soonest refill is of its used-up keys, whatever
   // its worst state.

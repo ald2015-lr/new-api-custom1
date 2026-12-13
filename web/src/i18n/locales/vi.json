@@ -9536,6 +9536,11 @@
     "V5 used up or low, subscription inactive, or read failed": "V5 hết hoặc sắp hết, gói không hoạt động hoặc đọc thất bại",
     "V5 urgency": "Mức khẩn cấp V5",
     "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Chỉ còn {{anlas}} Anlas, không đủ cho một ảnh V5 trả bằng Anlas",
-    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Chỉ còn {{anlas}} Anlas; một ảnh V5 kích thước cơ bản trả bằng Anlas tốn {{price}} Anlas"
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Chỉ còn {{anlas}} Anlas; một ảnh V5 kích thước cơ bản trả bằng Anlas tốn {{price}} Anlas",
+    "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas": "{{count}}/{{total}} khóa có gói không hoạt động: mọi ảnh qua các khóa này đều tốn Anlas",
+    "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{count}}/{{total}} khóa đã hết V5: hiện ảnh V5 qua các khóa này tốn Anlas",
+    "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{count}}/{{total}} khóa sắp hết V5; ảnh V5 qua các khóa này chưa tốn Anlas",
+    "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Hiện ảnh V5 qua {{count}}/{{total}} khóa không tốn Anlas",
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{count}}/{{total}} khóa sắp hết Anlas: không đủ cho một ảnh V5 trả bằng Anlas"
   }
 }

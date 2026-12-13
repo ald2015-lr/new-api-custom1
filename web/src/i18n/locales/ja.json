@@ -9536,6 +9536,11 @@
     "V5 used up or low, subscription inactive, or read failed": "V5 枠切れ・残りわずか・サブスク無効・取得失敗",
     "V5 urgency": "V5 の緊急度",
     "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "残り {{anlas}} Anlas で、Anlas 払いの V5 画像 1 枚分に足りません",
-    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "残り {{anlas}} Anlas。基本サイズの V5 画像を Anlas で払うと 1 枚 {{price}} Anlas です"
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "残り {{anlas}} Anlas。基本サイズの V5 画像を Anlas で払うと 1 枚 {{price}} Anlas です",
+    "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas": "{{total}} キー中 {{count}} キーでサブスクリプションが無効：これらのキーの画像はすべて Anlas を消費します",
+    "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{total}} キー中 {{count}} キーで V5 枠切れ：現在これらのキーの V5 画像は Anlas を消費します",
+    "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{total}} キー中 {{count}} キーで V5 枠が残りわずか。これらのキーの V5 画像はまだ Anlas を消費しません",
+    "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "{{total}} キー中 {{count}} キーでは現在 V5 画像が Anlas を消費しません",
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} キー中 {{count}} キーで Anlas が残りわずか：Anlas 払いの V5 画像 1 枚分に足りません"
   }
 }

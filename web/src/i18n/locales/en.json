@@ -9536,6 +9536,11 @@
     "V5 used up or low, subscription inactive, or read failed": "V5 used up or low, subscription inactive, or read failed",
     "V5 urgency": "V5 urgency",
     "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas",
-    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas"
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas",
+    "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas": "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas",
+    "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now",
+    "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet",
+    "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "V5 images through {{count}} of {{total}} keys do not spend Anlas now",
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas"
   }
 }

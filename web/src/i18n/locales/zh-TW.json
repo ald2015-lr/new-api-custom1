@@ -9536,6 +9536,11 @@
     "V5 used up or low, subscription inactive, or read failed": "V5 額度用完或不足、訂閱失效、讀取失敗",
     "V5 urgency": "V5 緊急程度",
     "Only {{anlas}} Anlas left, not enough for one V5 image paid with Anlas": "僅剩 {{anlas}} Anlas，不夠付一張按 Anlas 計價的 V5 圖片",
-    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "僅剩 {{anlas}} Anlas，不夠付一張按 Anlas 計價的 V5 圖片（基礎規格每張 {{price}} Anlas）"
+    "Only {{anlas}} Anlas left; a V5 image at the basic size paid with Anlas costs {{price}} Anlas": "僅剩 {{anlas}} Anlas，不夠付一張按 Anlas 計價的 V5 圖片（基礎規格每張 {{price}} Anlas）",
+    "Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas": "{{total}} 個 KEY 中有 {{count}} 個訂閱已失效：用它們生成的每張圖都要花 Anlas",
+    "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{total}} 個 KEY 中有 {{count}} 個 V5 額度已用完：現在用它們生成 V5 圖片要花 Anlas",
+    "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{total}} 個 KEY 中有 {{count}} 個 V5 額度不足；用它們生成 V5 圖片暫時還不花 Anlas",
+    "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "{{total}} 個 KEY 中有 {{count}} 個現在生成 V5 圖片不花 Anlas",
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 個 KEY 中有 {{count}} 個 Anlas 不足，不夠付一張按 Anlas 計價的 V5 圖片"
   }
 }

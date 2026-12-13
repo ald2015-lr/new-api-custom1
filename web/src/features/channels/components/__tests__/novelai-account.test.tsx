@@ -398,6 +398,44 @@ describe('the channel list cell', () => {
     )
   })
 
+  test('hovering a multi-key channel explains its used-up keys, not only the keys it could not read', async () => {
+    const user = userEvent.setup()
+    renderCell(
+      novelAIChannel(
+        summaryOf(ownerKey, {
+          state: 'used_up',
+          key: undefined,
+          keys_total: 3,
+          keys_enabled: 3,
+          keys_available: 1,
+          keys_used_up: 1,
+          keys_read_failed: 1,
+          keys_unread: 0,
+          recover_at: NOW + 1200,
+          anlas: 10012,
+          anlas_keys: 2,
+        }),
+        { channel_info: { is_multi_key: true, multi_key_size: 3 } }
+      )
+    )
+
+    expect(screen.getByText('Read failed: 1/3 keys')).toBeInTheDocument()
+    expect(screen.queryByText(/Not read yet/)).not.toBeInTheDocument()
+    await user.hover(screen.getByText('V5 used up: 1/3 keys'))
+    expect(
+      await screen.findByText(
+        'V5 used up on 1 of 3 keys: V5 images through them spend Anlas now'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByText(/^Expected back at /)).toBeInTheDocument()
+    expect(
+      screen.getByText('V5 images through 1 of 3 keys do not spend Anlas now')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Last read failed on 1 of 3 keys; the details show why')
+    ).toBeInTheDocument()
+  })
+
   test.each([
     [
       'Opus keys with allowance and keys below Opus',

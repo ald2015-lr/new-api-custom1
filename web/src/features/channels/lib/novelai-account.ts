@@ -29,6 +29,7 @@ import { translateServerText } from '@/lib/server-error-message'
 
 import type {
   ChannelBalanceResponse,
+  NovelAIAccountSummary,
   NovelAIKeyView,
   NovelAIV5State,
 } from '../types'
@@ -282,6 +283,93 @@ export function describeNovelAIKey(
   }
   const error = novelAIReadError(key, t)
   if (error) lines.push(t('Last read failed: {{error}}', { error }))
+  return lines
+}
+
+/**
+ * What a multi-key channel's enabled keys tell, one line each, for the
+ * tooltip of its badges: how many are inactive, used up (and when the
+ * soonest is expected back), low or free now, could not be read, have no
+ * known V5 allowance, are below Opus, are low on Anlas or were never read.
+ */
+export function describeNovelAIChannelKeys(
+  summary: NovelAIAccountSummary,
+  t: Translate
+): string[] {
+  const total = summary.keys_enabled
+  const lines: string[] = []
+  if (summary.keys_inactive > 0) {
+    lines.push(
+      t(
+        'Subscription inactive on {{count}} of {{total}} keys: every image through them spends Anlas',
+        { count: summary.keys_inactive, total }
+      )
+    )
+  }
+  if (summary.keys_used_up > 0) {
+    lines.push(
+      t(
+        'V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now',
+        { count: summary.keys_used_up, total }
+      )
+    )
+    lines.push(
+      summary.recover_at
+        ? t('Expected back at {{time}}', {
+            time: formatTimestampToDate(summary.recover_at),
+          })
+        : t('Refill time unknown')
+    )
+  }
+  if (summary.keys_low > 0) {
+    lines.push(
+      t(
+        'V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet',
+        { count: summary.keys_low, total }
+      )
+    )
+  }
+  if (summary.keys_available > 0) {
+    lines.push(
+      t(
+        'V5 images through {{count}} of {{total}} keys do not spend Anlas now',
+        {
+          count: summary.keys_available,
+          total,
+        }
+      )
+    )
+  }
+  if (summary.keys_read_failed > 0) {
+    lines.push(
+      t(
+        'Last read failed on {{count}} of {{total}} keys; the details show why',
+        {
+          count: summary.keys_read_failed,
+          total,
+        }
+      )
+    )
+  }
+  if (summary.keys_unknown > 0) {
+    lines.push(t('V5 allowance unknown; V5 images are priced by their Anlas'))
+  }
+  if (summary.keys_none > 0) {
+    lines.push(t('Not an Opus subscription: V5 images always spend Anlas'))
+  }
+  if (summary.keys_anlas_low > 0) {
+    lines.push(
+      t(
+        'Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas',
+        { count: summary.keys_anlas_low, total }
+      )
+    )
+  }
+  if (summary.keys_unread > 0) {
+    lines.push(
+      t('Not read yet: {{count}} keys', { count: summary.keys_unread })
+    )
+  }
   return lines
 }
 
