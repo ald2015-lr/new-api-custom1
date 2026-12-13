@@ -25653,6 +25653,78 @@ func TestQuickCheckRunner(t *testing.T) {
 			"new-api's own error answer is never billed")
 		assert.InDelta(t, 0.05, quickPool(t).SpentUsd, 1e-9)
 		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
+
+		// new-api's own 5xx after the upstream was called (the request was
+		// written and the connection dropped, a 2xx body it could not read
+		// or convert, a retry that found no channel left) or with no code
+		// (its Anthropic error shape carries none) may follow a paid
+		// generation: booked at the call price like a relayed 5xx, an
+		// ordinary failed probe, never "the site refused the check".
+		spent := quickPool(t).SpentUsd
+		for _, code := range []string{"do_request_failed", "bad_response_body", "get_channel_failed", ""} {
+			afterUpstream := newEasyChannelExecutor(geminiTestVector(), 0)
+			afterUpstream.failStatus = http.StatusInternalServerError
+			afterUpstream.failError = &UpstreamError{Status: http.StatusInternalServerError, Type: "new_api_error", Code: code}
+			row = runSite(afterUpstream)
+			assert.Equal(t, [4]any{model.FpQuickCheckStatusSucceeded, model.FpQuickReadingNoReading, 1, 0.05},
+				[4]any{row.Status, row.Reading, row.RequestsSent, row.CostUsd}, "code %q", code)
+			assert.Positive(t, row.TokensUsed, "code %q: at the worst case of the request", code)
+			assert.NotContains(t, row.Error, "cost nothing", "code %q", code)
+			spent += 0.05
+			assert.InDelta(t, spent, quickPool(t).SpentUsd, 1e-9, "code %q", code)
+		}
+		// The refusals new-api gives before any upstream call stay free
+		// failures: the overload guard, no channel for the model.
+		for _, refusal := range []UpstreamError{{Status: http.StatusServiceUnavailable, Code: "system_memory_overloaded"},
+			{Status: http.StatusServiceUnavailable, Code: "model_not_found"}} {
+			refused := newEasyChannelExecutor(geminiTestVector(), 0)
+			refused.failStatus = refusal.Status
+			refused.failError = &UpstreamError{Status: refusal.Status, Type: "new_api_error", Code: refusal.Code}
+			row = runSite(refused)
+			assert.Equal(t, [3]any{model.FpQuickCheckStatusFailed, "", 0.0}, [3]any{row.Status, row.Reading, row.CostUsd}, refusal.Code)
+			assert.Contains(t, row.Error, quickSiteRefusedKey)
+			assert.InDelta(t, spent, quickPool(t).SpentUsd, 1e-9, refusal.Code)
+		}
+		assert.InDelta(t, 0, quickPool(t).ReservedUsd, 1e-9, "every reservation released")
+	})
+
+	t.Run("only new-api's refusals before any upstream call are free site refusals", func(t *testing.T) {
+		answer := func(status int, typ, code string) ProbeResponse {
+			return ProbeResponse{Status: status, Error: &UpstreamError{Status: status, Type: typ, Code: code}}
+		}
+		cases := []struct {
+			resp          ProbeResponse
+			refusal, free bool
+		}{
+			{answer(http.StatusUnauthorized, "new_api_error", ""), true, true},
+			{answer(http.StatusForbidden, "new_api_error", "insufficient_user_quota"), true, true},
+			{answer(http.StatusTooManyRequests, "new_api_error", ""), true, true},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "system_cpu_overloaded"), true, true},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "system_disk_overloaded"), true, true},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "model_not_found"), true, true},
+			{answer(http.StatusInternalServerError, "new_api_error", "gen_relay_info_failed"), true, true},
+			{answer(http.StatusBadRequest, "new_api_error", "invalid_request"), false, true},
+			{answer(http.StatusRequestEntityTooLarge, "new_api_error", "read_request_body_failed"), false, true},
+			{answer(http.StatusInternalServerError, "new_api_error", "do_request_failed"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "bad_response_body"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "bad_response"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "read_response_body_failed"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "empty_response"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", "get_channel_failed"), false, false},
+			{answer(http.StatusInternalServerError, "new_api_error", ""), false, false},
+			{answer(http.StatusServiceUnavailable, "new_api_error", "something_new"), false, false},
+			{answer(http.StatusBadGateway, "upstream_error", ""), false, false},
+			{answer(http.StatusTooManyRequests, "rate_limit_error", ""), false, false},
+			{ProbeResponse{Status: http.StatusOK}, false, false},
+		}
+		for _, c := range cases {
+			name := fmt.Sprint(c.resp.Status)
+			if c.resp.Error != nil {
+				name = fmt.Sprintf("%d %s %s", c.resp.Status, c.resp.Error.Type, c.resp.Error.Code)
+			}
+			assert.Equal(t, c.refusal, quickSiteRefusal(c.resp), "refusal: %s", name)
+			assert.Equal(t, c.free, quickSiteFree(c.resp), "free: %s", name)
+		}
 	})
 
 	t.Run("stops: no usage, padding, cancel, panic, sweep", func(t *testing.T) {

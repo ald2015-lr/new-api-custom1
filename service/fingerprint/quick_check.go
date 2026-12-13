@@ -1425,11 +1425,11 @@ type quickRun struct {
 // generated (a 2xx without usage, a 5xx, a request written but unanswered
 // or cancelled), its output the probe's WorstOutput (a cap probe asks for
 // far more than it can get). Per call, a request that may have generated
-// costs the call price. On the site path an error answer new-api produced
-// itself (quickGatewayError) costs nothing: the site bills no request it
-// answered with an error of its own.
+// costs the call price. On the site path an error new-api gave before any
+// upstream call (quickSiteFree) costs nothing; its own 5xx after the
+// upstream was called is booked like any other 5xx.
 func (r *quickRun) charge(req ProbeRequest, p quickcheck.Probe, resp ProbeResponse, err error) {
-	if r.path == quickcheck.PathSite && quickGatewayError(resp) {
+	if r.path == quickcheck.PathSite && quickSiteFree(resp) {
 		r.mu.Lock()
 		r.sent++
 		r.mu.Unlock()
@@ -1466,12 +1466,18 @@ func quickGatewayError(resp ProbeResponse) bool {
 }
 
 // quickSiteRefusal reports whether an answer on the site path is the site
-// turning the request away itself before any model answered: new-api's
-// own error with an authorization, quota, rate-limit or server status (its
-// CPU guard's 503 system_cpu_overloaded, no channel for the model, an
-// unfunded audit account). Such a check is a failure of the site, never a
-// reading of the model. new-api's own error about the request itself (400,
-// 413, 422) stays an observation of the probe.
+// turning the request away itself before any upstream was called: new-api's
+// own error with an authorization, quota or rate-limit status (an unfunded
+// audit account, a limit), or a server status with one of
+// quickPreUpstreamCodes (its overload guard's 503, no channel for the
+// model). Such a check is a failure of the site, never a reading of the
+// model, and costs nothing. new-api's other 5xx errors may come after an
+// upstream call (do_request_failed once the request was written,
+// bad_response_body and the other response codes after a 2xx,
+// get_channel_failed when a retry finds no channel left; its Anthropic
+// error shape carries no code at all): they are ordinary failed probes,
+// booked at the worst case. new-api's own error about the request itself
+// (400, 413, 422) stays an observation of the probe.
 func quickSiteRefusal(resp ProbeResponse) bool {
 	if !quickGatewayError(resp) {
 		return false
@@ -1480,7 +1486,22 @@ func quickSiteRefusal(resp ProbeResponse) bool {
 	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
 		return true
 	}
-	return resp.Status >= 500
+	return resp.Status >= 500 && slices.Contains(quickPreUpstreamCodes, resp.Error.Code)
+}
+
+// quickPreUpstreamCodes are the codes of new-api's own 5xx errors that it
+// only gives before the relay calls any upstream: the overload guard
+// (middleware/performance.go), no channel for the model at the first
+// channel selection (service/channel_select.go) and the relay info built
+// ahead of the channel loop (controller/relay.go).
+var quickPreUpstreamCodes = []string{"system_cpu_overloaded", "system_memory_overloaded", "system_disk_overloaded",
+	"model_not_found", "gen_relay_info_failed"}
+
+// quickSiteFree reports whether an answer on the site path cost nothing:
+// new-api's own error about the request itself (a non-2xx status below
+// 500) or a refusal before any upstream call (quickSiteRefusal).
+func quickSiteFree(resp ProbeResponse) bool {
+	return quickGatewayError(resp) && (resp.Status < 500 || quickSiteRefusal(resp))
 }
 
 // stop marks the run stopped with err (the first stop wins).
