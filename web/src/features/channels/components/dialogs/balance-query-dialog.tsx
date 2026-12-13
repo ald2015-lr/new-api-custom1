@@ -170,6 +170,8 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
   if (isAnlasBalance) {
     return (
       <NovelAIAccountDialog
+        // One dialog serves every row: a new channel starts afresh.
+        key={currentRow.id}
         channel={currentRow}
         open={props.open}
         onOpenChange={(v) => {

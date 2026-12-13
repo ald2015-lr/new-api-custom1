@@ -78,7 +78,6 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
   const filterId = useId()
   const [attentionOnly, setAttentionOnly] = useState(false)
   const [updating, setUpdating] = useState(false)
-  const [balance, setBalance] = useState(props.channel.balance)
   const channelId = props.channel.id
   const query = useQuery({
     queryKey: channelsQueryKeys.novelaiAccount(channelId),
@@ -96,9 +95,15 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
     ? query.data
     : undefined
   const keys = useMemo(() => sortNovelAIKeys(detail?.keys ?? []), [detail])
-  const shownKeys = attentionOnly
+  // The filter applies only while its switch shows.
+  const attentionFilter =
+    attentionOnly && keys.length > NOVELAI_KEYS_FILTER_FROM
+  const shownKeys = attentionFilter
     ? keys.filter((key) => key.enabled && novelAINeedsAttention(key.state))
     : keys
+  // The Anlas of the enabled keys as last read, which the channel's balance
+  // sums too; the row's balance until the details load.
+  const anlas = detail?.anlas ?? props.channel.balance
   const multiKey = props.channel.channel_info?.is_multi_key === true
   const canOperate = hasPermission(user, 'channel', 'operate')
   const canSeeBilling = hasPermission(user, 'billing', 'read')
@@ -114,7 +119,6 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
         handleServerError(response, t('Failed to update balance'))
         return
       }
-      setBalance(response.balance)
       toast.success(
         t('Balance updated: {{balance}}', {
           balance: t('{{anlas}} Anlas', {
@@ -282,7 +286,7 @@ export function NovelAIAccountDialog(props: NovelAIAccountDialogProps) {
       <div className='flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between'>
         <div className='space-y-1'>
           <p className='text-2xl font-bold'>
-            {t('{{anlas}} Anlas', { anlas: figure(balance) })}
+            {t('{{anlas}} Anlas', { anlas: figure(anlas) })}
           </p>
           {multiKey && detail && (
             <p className='text-muted-foreground text-sm'>

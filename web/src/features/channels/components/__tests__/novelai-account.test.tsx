@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -37,6 +37,7 @@ import {
 } from '../../types'
 import { BalanceCell } from '../channels-columns'
 import { ChannelsProvider, useChannels } from '../channels-provider'
+import { BalanceQueryDialog } from '../dialogs/balance-query-dialog'
 import { NovelAIAccountDialog } from '../dialogs/novelai-account-dialog'
 
 const NOW = 1797900000
@@ -439,7 +440,133 @@ describe('the channel list cell', () => {
   })
 })
 
+// The row action "Query Balance": one page-level dialog for every row.
+function QueryBalanceHarness(props: { channels: Channel[] }) {
+  const { setCurrentRow } = useChannels()
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      {props.channels.map((channel) => (
+        <button
+          key={channel.id}
+          type='button'
+          onClick={() => {
+            setCurrentRow(channel)
+            setOpen(true)
+          }}
+        >
+          {`Query ${channel.name}`}
+        </button>
+      ))}
+      <BalanceQueryDialog open={open} onOpenChange={setOpen} />
+    </>
+  )
+}
+
+function mockDetails(details: Record<number, NovelAIAccountDetail>) {
+  return vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    const id = /^\/api\/channel\/(\d+)\/novelai_account$/.exec(String(url))?.[1]
+    if (id && details[Number(id)]) {
+      return { data: { success: true, message: '', data: details[Number(id)] } }
+    }
+    return { data: { success: true, data: [] } }
+  })
+}
+
 describe('the NovelAI account dialog', () => {
+  test("Query Balance on another channel shows that channel's Anlas, not the first one's", async () => {
+    const poorKey = { ...ownerKey, anlas: 50, anlas_purchased: 50 }
+    mockDetails({ 64: detailOf([ownerKey]), 65: detailOf([poorKey]) })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={client}>
+        <ChannelsProvider>
+          <QueryBalanceHarness
+            channels={[
+              novelAIChannel(summaryOf(ownerKey)),
+              novelAIChannel(summaryOf(poorKey), { id: 65, name: 'nai-poor' }),
+            ]}
+          />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Query nai-pool' }))
+    expect(await screen.findAllByText('19,641 Anlas')).not.toHaveLength(0)
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Query nai-poor' }))
+
+    expect(await screen.findAllByText('50 Anlas')).toHaveLength(2)
+    expect(screen.queryByText('19,641 Anlas')).not.toBeInTheDocument()
+  })
+
+  test("Query Balance on another channel does not keep the first one's attention-only filter", async () => {
+    const many = Array.from({ length: 12 }, (_, index) => ({
+      ...ownerKey,
+      index,
+    }))
+    const few = [0, 1, 2].map((index) => ({ ...ownerKey, index }))
+    mockDetails({ 64: detailOf(many), 65: detailOf(few) })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={client}>
+        <ChannelsProvider>
+          <QueryBalanceHarness
+            channels={[
+              novelAIChannel(summaryOf(ownerKey), {
+                channel_info: { is_multi_key: true, multi_key_size: 12 },
+              }),
+              novelAIChannel(summaryOf(ownerKey), {
+                id: 65,
+                name: 'nai-few',
+                channel_info: { is_multi_key: true, multi_key_size: 3 },
+              }),
+            ]}
+          />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Query nai-pool' }))
+    await user.click(
+      await screen.findByRole('switch', {
+        name: 'Only keys that need attention',
+      })
+    )
+    expect(screen.queryByText('Key #1')).not.toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByRole('button', { name: 'Query nai-few' }))
+
+    expect(await screen.findByText('Key #3')).toBeInTheDocument()
+    expect(screen.getByText('Key #1')).toBeInTheDocument()
+  })
+
+  test('the Anlas shown follow the channel once the dialog opens again after the list refetched', async () => {
+    const get = mockDetail(detailOf([ownerKey]))
+    const { rerender } = renderDialog(novelAIChannel(summaryOf(ownerKey)))
+    expect(await screen.findAllByText('19,641 Anlas')).not.toHaveLength(0)
+    const view = (channel: Channel, open: boolean) => (
+      <QueryClientProvider client={client}>
+        <ChannelsProvider>
+          <NovelAIAccountDialog
+            channel={channel}
+            open={open}
+            onOpenChange={vi.fn()}
+          />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+    const refilled = { ...ownerKey, anlas: 50, anlas_purchased: 50 }
+    rerender(view(novelAIChannel(summaryOf(ownerKey)), false))
+    get.mockRestore()
+    mockDetail(detailOf([refilled]))
+
+    rerender(view(novelAIChannel(summaryOf(refilled)), true))
+
+    expect(await screen.findAllByText('50 Anlas')).toHaveLength(2)
+    expect(screen.queryByText('19,641 Anlas')).not.toBeInTheDocument()
+  })
+
   test.each([
     ['root', { id: 1, username: 'root', role: ROLE.SUPER_ADMIN }, true],
     [
