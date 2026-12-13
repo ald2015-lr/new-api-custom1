@@ -201,6 +201,40 @@ test('the banner lists the first page of the channels needing attention, then al
   expect(page.search().v5).toBeUndefined()
 })
 
+test('the banner drops a saved Disabled status filter, under which it would list nothing', async () => {
+  localStorage.setItem('channel-status-filter', 'disabled')
+  const user = userEvent.setup()
+  const page = await renderChannelsPage('/channels/')
+  expect(page.listCalls()[0]).toMatchObject({ status: 'disabled' })
+
+  await user.click(
+    await screen.findByRole('button', { name: 'Show these channels' })
+  )
+
+  await waitFor(() =>
+    expect(page.listCalls().at(-1)).toMatchObject({ novelai_v5: 'attention' })
+  )
+  expect(page.listCalls().at(-1)?.status).toBeUndefined()
+  expect(localStorage.getItem('channel-status-filter')).toBe('all')
+})
+
+test('the banner keeps an Enabled status filter', async () => {
+  localStorage.setItem('channel-status-filter', 'enabled')
+  const user = userEvent.setup()
+  const page = await renderChannelsPage('/channels/')
+
+  await user.click(
+    await screen.findByRole('button', { name: 'Show these channels' })
+  )
+
+  await waitFor(() =>
+    expect(page.listCalls().at(-1)).toMatchObject({
+      novelai_v5: 'attention',
+      status: 'enabled',
+    })
+  )
+})
+
 test('the V5 filter in the URL filters the list request', async () => {
   const page = await renderChannelsPage('/channels/?v5=%5B%22used_up%22%5D')
 

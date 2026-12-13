@@ -173,7 +173,19 @@ export function ChannelsTable() {
     updater
   ) => {
     onColumnFiltersChange((previous) => {
-      const next = typeof updater === 'function' ? updater(previous) : updater
+      let next = typeof updater === 'function' ? updater(previous) : updater
+      // The V5 filter lists enabled channels only: turning it on drops a
+      // Disabled status filter, under which it would list nothing.
+      if (
+        next.some((f) => f.id === NOVELAI_V5_FILTER_COLUMN) &&
+        !previous.some((f) => f.id === NOVELAI_V5_FILTER_COLUMN)
+      ) {
+        next = next.filter(
+          (f) =>
+            f.id !== 'status' ||
+            !(f.value as string[] | undefined)?.includes('disabled')
+        )
+      }
       const status = next.find((f) => f.id === 'status')?.value as
         | string[]
         | undefined
@@ -597,12 +609,12 @@ export function ChannelsTable() {
             <NovelAIUsageBanner
               active={novelaiV5Filter.length > 0}
               onShow={() =>
-                onColumnFiltersChange((previous) =>
+                handleColumnFiltersChange((previous) =>
                   withNovelAIV5Filter(previous, ['attention'])
                 )
               }
               onShowAll={() =>
-                onColumnFiltersChange((previous) =>
+                handleColumnFiltersChange((previous) =>
                   withNovelAIV5Filter(previous, [])
                 )
               }
