@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Search, X } from 'lucide-react'
-import { useLayoutEffect, useState, type Ref } from 'react'
+import { useId, useLayoutEffect, useState, type Ref } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -68,12 +68,16 @@ type FilterBarProps = {
 
 /**
  * The sticky bar above the cards: search, status and vendor filters and the
- * count of shown names. Solid and light so it never hides much of a card.
+ * count of shown names. Solid and light so it never hides much of a card:
+ * the find-in-page hint sits below it and scrolls away (it is also the
+ * search box's description).
  */
 export function FilterBar(props: FilterBarProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [bar, setBar] = useState<HTMLDivElement | null>(null)
+  const hintId = useId()
+  const showHint = props.windowed && props.showSearch
   // The status select stays while it has the focus: picking a status can
   // shorten the page and scroll the counters back into view.
   const [statusFocused, setStatusFocused] = useState(false)
@@ -99,141 +103,147 @@ export function FilterBar(props: FilterBarProps) {
   )
 
   return (
-    <div
-      ref={setBar}
-      className='bg-background sticky top-0 z-10 -mx-3 space-y-2 border-b px-3 py-2 sm:-mx-4 sm:px-4'
-    >
-      <div className='flex flex-wrap items-center gap-2'>
-        {props.showSearch && (
-          <InputGroup className='h-9 max-w-md min-w-48 flex-1'>
-            <InputGroupAddon>
-              <Search aria-hidden='true' />
-            </InputGroupAddon>
-            <InputGroupInput
-              ref={props.searchRef}
-              type='text'
-              inputMode='search'
-              enterKeyHint='search'
-              autoComplete='off'
-              spellCheck={false}
-              placeholder={t('Search models...')}
-              aria-label={t('Search models')}
-              value={props.draft}
-              onChange={(event) => props.onDraftChange(event.target.value)}
-              onCompositionStart={() => props.onCompositionChange(true)}
-              onCompositionEnd={(event) => {
-                props.onCompositionChange(false)
-                props.onDraftChange(event.currentTarget.value)
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                  props.onCommitSearch()
-                }
-              }}
-              onBlur={props.onCommitSearch}
-            />
-            {props.draft !== '' && (
-              <InputGroupAddon align='inline-end'>
-                <InputGroupButton
-                  size='icon-xs'
-                  aria-label={t('Clear search')}
-                  onClick={props.onClearSearch}
-                >
-                  <X aria-hidden='true' />
-                </InputGroupButton>
+    <>
+      <div
+        ref={setBar}
+        role='search'
+        className='bg-background sticky top-0 z-10 -mx-3 border-b px-3 py-2 sm:-mx-4 sm:px-4'
+      >
+        <div className='flex flex-wrap items-center gap-2'>
+          {props.showSearch && (
+            <InputGroup className='h-9 max-w-md min-w-48 flex-1'>
+              <InputGroupAddon>
+                <Search aria-hidden='true' />
               </InputGroupAddon>
-            )}
-          </InputGroup>
-        )}
-        {(props.showStatusSelect || statusFocused) && (
-          <NativeSelect
-            aria-label={t('Filter by status')}
-            onFocus={() => setStatusFocused(true)}
-            onBlur={() => setStatusFocused(false)}
-            value={props.status ?? ''}
-            onChange={(event) =>
-              props.onStatusChange(
-                event.target.value === ''
-                  ? undefined
-                  : (event.target.value as StatusFilter)
-              )
-            }
-          >
-            <NativeSelectOption value=''>
-              {`${t('All')} (${formatNumber(props.counts.all, locale)})`}
-            </NativeSelectOption>
-            {statusOptions.map((filter) => (
-              <NativeSelectOption key={filter.value} value={filter.value}>
-                {`${t(filter.labelKey)} (${formatNumber(props.counts[filter.value], locale)})`}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-        )}
-        {props.vendors.length > 1 &&
-          (props.compact ? (
+              <InputGroupInput
+                ref={props.searchRef}
+                type='text'
+                inputMode='search'
+                enterKeyHint='search'
+                autoComplete='off'
+                spellCheck={false}
+                placeholder={t('Search models...')}
+                aria-label={t('Search models')}
+                aria-describedby={showHint ? hintId : undefined}
+                value={props.draft}
+                onChange={(event) => props.onDraftChange(event.target.value)}
+                onCompositionStart={() => props.onCompositionChange(true)}
+                onCompositionEnd={(event) => {
+                  props.onCompositionChange(false)
+                  props.onDraftChange(event.currentTarget.value)
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                    props.onCommitSearch()
+                  }
+                }}
+                onBlur={props.onCommitSearch}
+              />
+              {props.draft !== '' && (
+                <InputGroupAddon align='inline-end'>
+                  <InputGroupButton
+                    size='icon-xs'
+                    aria-label={t('Clear search')}
+                    onClick={props.onClearSearch}
+                  >
+                    <X aria-hidden='true' />
+                  </InputGroupButton>
+                </InputGroupAddon>
+              )}
+            </InputGroup>
+          )}
+          {(props.showStatusSelect || statusFocused) && (
             <NativeSelect
-              aria-label={t('Filter by vendor')}
-              value={props.vendor ?? ''}
+              aria-label={t('Filter by status')}
+              onFocus={() => setStatusFocused(true)}
+              onBlur={() => setStatusFocused(false)}
+              value={props.status ?? ''}
               onChange={(event) =>
-                props.onVendorChange(
+                props.onStatusChange(
                   event.target.value === ''
                     ? undefined
-                    : (event.target.value as Vendor)
+                    : (event.target.value as StatusFilter)
                 )
               }
             >
-              <NativeSelectOption value=''>{t('All')}</NativeSelectOption>
-              {props.vendors.map((vendor) => (
-                <NativeSelectOption key={vendor} value={vendor}>
-                  {t(VENDOR_LABEL_KEYS[vendor])}
+              <NativeSelectOption value=''>
+                {`${t('All statuses')} (${formatNumber(props.counts.all, locale)})`}
+              </NativeSelectOption>
+              {statusOptions.map((filter) => (
+                <NativeSelectOption key={filter.value} value={filter.value}>
+                  {`${t(filter.labelKey)} (${formatNumber(props.counts[filter.value], locale)})`}
                 </NativeSelectOption>
               ))}
             </NativeSelect>
-          ) : (
-            <ToggleGroup
-              value={props.vendor ? [props.vendor] : []}
-              onValueChange={(values) =>
-                props.onVendorChange(values[0] as Vendor | undefined)
-              }
-              aria-label={t('Filter by vendor')}
-              variant='outline'
-              size='sm'
-              spacing={1}
-              className='flex-wrap'
-            >
-              {props.vendors.map((vendor) => (
-                <ToggleGroupItem key={vendor} value={vendor}>
-                  {t(VENDOR_LABEL_KEYS[vendor])}
-                </ToggleGroupItem>
-              ))}
-            </ToggleGroup>
-          ))}
-        <div className='text-muted-foreground ms-auto flex items-center gap-2 text-xs sm:text-sm'>
-          <span aria-hidden='true' className='tabular-nums'>
-            {countText}
-          </span>
-          <span className='sr-only' aria-live='polite'>
-            {announced}
-          </span>
-          {props.filtersActive && (
-            <Button
-              type='button'
-              variant='ghost'
-              size='sm'
-              onClick={props.onClearFilters}
-            >
-              {t('Clear filters')}
-            </Button>
           )}
+          {props.vendors.length > 1 &&
+            (props.compact ? (
+              <NativeSelect
+                aria-label={t('Filter by vendor')}
+                value={props.vendor ?? ''}
+                onChange={(event) =>
+                  props.onVendorChange(
+                    event.target.value === ''
+                      ? undefined
+                      : (event.target.value as Vendor)
+                  )
+                }
+              >
+                <NativeSelectOption value=''>
+                  {t('All vendors')}
+                </NativeSelectOption>
+                {props.vendors.map((vendor) => (
+                  <NativeSelectOption key={vendor} value={vendor}>
+                    {t(VENDOR_LABEL_KEYS[vendor])}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            ) : (
+              <ToggleGroup
+                value={props.vendor ? [props.vendor] : []}
+                onValueChange={(values) =>
+                  props.onVendorChange(values[0] as Vendor | undefined)
+                }
+                aria-label={t('Filter by vendor')}
+                variant='outline'
+                size='sm'
+                spacing={1}
+                className='flex-wrap'
+              >
+                {props.vendors.map((vendor) => (
+                  <ToggleGroupItem key={vendor} value={vendor}>
+                    {t(VENDOR_LABEL_KEYS[vendor])}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            ))}
+          <div className='text-muted-foreground ms-auto flex items-center gap-2 text-xs sm:text-sm'>
+            <span aria-hidden='true' className='tabular-nums'>
+              {countText}
+            </span>
+            <span className='sr-only' aria-live='polite'>
+              {announced}
+            </span>
+            {props.filtersActive && (
+              <Button
+                type='button'
+                variant='ghost'
+                size='sm'
+                onClick={props.onClearFilters}
+              >
+                {t('Clear filters')}
+              </Button>
+            )}
+          </div>
         </div>
       </div>
-      {props.windowed && props.showSearch && (
-        <p className='text-muted-foreground text-xs'>
+      {showHint && (
+        <p id={hintId} className='text-muted-foreground -mt-2 text-xs'>
           {t(
             "With many models, use this search: the browser's find only finds cards near the screen."
           )}
         </p>
       )}
-    </div>
+    </>
   )
 }

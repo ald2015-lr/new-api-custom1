@@ -832,6 +832,31 @@ describe('phone layout', () => {
     expect(onWrite).toHaveBeenLastCalledWith({ status: 'pending_review' })
   })
 
+  it('says what the "all" choice of each select covers', async () => {
+    serve([modelStatus(MIXED)])
+    renderPage()
+    const status = await screen.findByRole('combobox', {
+      name: 'Filter by status',
+    })
+    const vendor = screen.getByRole('combobox', { name: 'Filter by vendor' })
+
+    expect(status).toHaveDisplayValue('All statuses (8)')
+    expect(vendor).toHaveDisplayValue('All vendors')
+  })
+
+  it('keeps the find-in-page hint out of the sticky bar, as the search box description', async () => {
+    serve([modelStatus(manySummaries(201))])
+    renderPage()
+    const search = await screen.findByRole('textbox', { name: 'Search models' })
+    const hint =
+      "With many models, use this search: the browser's find only finds cards near the screen."
+
+    expect(search).toHaveAccessibleDescription(hint)
+    expect(
+      within(screen.getByRole('search')).queryByText(hint)
+    ).not.toBeInTheDocument()
+  })
+
   it('folds the method text under "How the checks work"', async () => {
     serve([modelStatus([summary()])])
     renderPage()
