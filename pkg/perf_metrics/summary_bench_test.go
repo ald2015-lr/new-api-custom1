@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,55 +47,102 @@ func percentile(sorted []time.Duration, p float64) time.Duration {
 	return sorted[min(len(sorted)-1, int(float64(len(sorted))*p))]
 }
 
-// TestQuerySummaryAllBenchmark times the pricing-page and dashboard summaries
-// against the reference on a table of about 200k rows. It only runs with
-// PERF_SUMMARY_BENCH=1, on SQLite and on the databases named by
-// TEST_PERF_MYSQL_DSN / TEST_PERF_POSTGRES_DSN.
+// statementTimer records how long each statement gorm runs on model.DB takes,
+// in the order they run, and the rows they return.
+type statementTimer struct {
+	logger.Interface
+	mu        sync.Mutex
+	durations []time.Duration
+	rows      int64
+}
+
+func (r *statementTimer) LogMode(logger.LogLevel) logger.Interface { return r }
+
+func (r *statementTimer) Trace(_ context.Context, begin time.Time, fc func() (string, int64), _ error) {
+	elapsed := time.Since(begin)
+	_, rows := fc()
+	r.mu.Lock()
+	r.durations = append(r.durations, elapsed)
+	r.rows += max(rows, 0)
+	r.mu.Unlock()
+}
+
+// TestQuerySummaryAllBenchmark times the pricing-page summary against the
+// reference, and both against the summary without status series (the
+// dashboard's call, and the public one without recent_model), on a table
+// shaped like the live sites': 215 models with traffic in the last day, a
+// quarter of them in every hour and the rest in 1 to 23 hours of it, three
+// groups, 30 days of hourly buckets (PERF_SUMMARY_BENCH_BUCKET=300 for
+// 5-minute ones). Only the time measured here is reported: the ratio to the
+// call without series carries over to a server where only that call can be
+// timed, since the pricing call runs it in full and adds the status history.
+// It only runs with PERF_SUMMARY_BENCH=1, on SQLite and on the databases named
+// by TEST_PERF_MYSQL_DSN / TEST_PERF_POSTGRES_DSN.
 func TestQuerySummaryAllBenchmark(t *testing.T) {
 	if os.Getenv("PERF_SUMMARY_BENCH") != "1" {
 		t.Skip("set PERF_SUMMARY_BENCH=1 to run the summary benchmark")
 	}
 	const (
-		modelCount = 200
+		modelCount = 215
 		days       = 30
 		runs       = 40
 	)
+	bucketSeconds := int64(3600)
+	if raw := os.Getenv("PERF_SUMMARY_BENCH_BUCKET"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		require.NoError(t, err)
+		require.True(t, parsed > 0 && 3600%parsed == 0, "the bucket must divide an hour")
+		bucketSeconds = parsed
+	}
 	groupNames := []string{"default", "vip", "svip"}
 	for _, dialect := range perfTestDialects {
 		t.Run(dialect.name, func(t *testing.T) {
 			usePerfTestDatabase(t, dialect.name, dialect.env)
 			now := time.Now()
-			currentHour := now.Unix() - now.Unix()%3600
+			currentBucket := now.Unix() - now.Unix()%bucketSeconds
 			rng := rand.New(rand.NewSource(42))
 			names := make([]string, 0, modelCount)
-			rows := make([]model.PerfMetric, 0, 250_000)
+			rows := make([]model.PerfMetric, 0, 400_000)
 			for i := range modelCount {
 				name := fmt.Sprintf("model-%03d", i)
 				if i%7 == 0 {
 					name = "[按次]" + name
 				}
 				names = append(names, name)
-				share := 0.2 + 0.6*rng.Float64()
+				// The share of hours a model has traffic in.
+				share := 1.0
+				if i%4 != 0 {
+					share = float64(1+rng.Intn(23)) / 24
+				}
 				for hour := range int64(days * 24) {
+					if rng.Float64() >= share {
+						continue
+					}
+					hourTs := currentBucket - currentBucket%3600 - (hour+1)*3600
 					for _, group := range groupNames {
-						if rng.Float64() >= share {
+						if rng.Intn(5) < 2 {
 							continue
 						}
-						requests := 1 + rng.Int63n(60)
-						rows = append(rows, model.PerfMetric{
-							ModelName: name, Group: group, BucketTs: currentHour - (hour+1)*3600,
-							RequestCount: requests, SuccessCount: requests - rng.Int63n(requests/10+1),
-							TotalLatencyMs: requests * (300 + rng.Int63n(9000)),
-							OutputTokens:   requests * rng.Int63n(800), GenerationMs: requests * (200 + rng.Int63n(20000)),
-						})
+						for bucketTs := hourTs; bucketTs < hourTs+3600; bucketTs += bucketSeconds {
+							if bucketSeconds < 3600 && rng.Intn(3) == 0 {
+								continue
+							}
+							requests := 1 + rng.Int63n(60)
+							rows = append(rows, model.PerfMetric{
+								ModelName: name, Group: group, BucketTs: bucketTs,
+								RequestCount: requests, SuccessCount: requests - rng.Int63n(requests/10+1),
+								TotalLatencyMs: requests * (300 + rng.Int63n(9000)),
+								OutputTokens:   requests * rng.Int63n(800), GenerationMs: requests * (200 + rng.Int63n(20000)),
+							})
+						}
 					}
 				}
-				// The current hour is still in memory.
+				// The current bucket is still in memory.
 				for _, group := range groupNames {
 					if rng.Float64() < share {
 						bucket := &atomicBucket{}
 						bucket.addCounters(counters{requestCount: 3, successCount: 3, totalLatencyMs: 4000})
-						hotBuckets.Store(bucketKey{model: name, group: group, bucketTs: currentHour}, bucket)
+						hotBuckets.Store(bucketKey{model: name, group: group, bucketTs: currentBucket}, bucket)
 					}
 				}
 			}
@@ -107,44 +155,53 @@ func TestQuerySummaryAllBenchmark(t *testing.T) {
 			} else {
 				require.NoError(t, model.DB.Exec("ANALYZE").Error)
 			}
-			t.Logf("seeded %d rows for %d models in %s", len(rows), modelCount, time.Since(seedStart).Round(time.Millisecond))
+			t.Logf("seeded %d rows for %d models, %d-second buckets, in %s", len(rows), modelCount, bucketSeconds, time.Since(seedStart).Round(time.Millisecond))
 
-			// The pricing page asks in batches of 50, as model-card-grid.tsx does.
-			var batches [][]string
-			for start := 0; start < len(names); start += MaxRecentModels {
-				batches = append(batches, names[start:min(start+MaxRecentModels, len(names))])
+			// The pricing page asks for the models it shows, busy and rarely
+			// used ones mixed, in batches of at most 50 (model-card-grid.tsx):
+			// 20 on a page of the flat list, more in the family view.
+			shown := append([]string{}, names...)
+			rng.Shuffle(len(shown), func(i, j int) { shown[i], shown[j] = shown[j], shown[i] })
+			batchesOf := func(size int) [][]string {
+				var batches [][]string
+				for start := 0; start+size <= len(shown); start += size {
+					batches = append(batches, shown[start:start+size])
+				}
+				return batches
 			}
+			pricingGroups := []string{"default", "vip", "auto"}
 			type call struct {
-				name   string
-				groups []string
-				recent func(run int) []string
+				name    string
+				batches [][]string
 			}
 			calls := []call{
-				{"pricing (hours=24, 50 models, 3 groups)", []string{"default", "vip", "auto"}, func(run int) []string { return batches[run%len(batches)] }},
-				{"pricing (hours=24, 50 models, 2 groups)", []string{"default", "auto"}, func(run int) []string { return batches[run%len(batches)] }},
-				{"dashboard (hours=24, no models)", []string{"default", "vip", "svip", "auto"}, func(int) []string { return nil }},
+				{"no series (hours=24, 3 groups)", [][]string{nil}},
+				{"pricing (hours=24, 20 models, 3 groups)", batchesOf(20)},
+				{"pricing (hours=24, 50 models, 3 groups)", batchesOf(MaxRecentModels)},
 			}
 			type impl struct {
 				name string
-				run  func(now time.Time, groups []string, recent []string) (SummaryAllResult, error)
+				run  func(now time.Time, recent []string) (SummaryAllResult, error)
 			}
 			impls := []impl{
-				{"old", func(now time.Time, groups []string, recent []string) (SummaryAllResult, error) {
-					return querySummaryAllReference(now, 24, groups, recent...)
+				{"old", func(now time.Time, recent []string) (SummaryAllResult, error) {
+					return querySummaryAllReference(now, 24, pricingGroups, recent...)
 				}},
-				{"new", func(now time.Time, groups []string, recent []string) (SummaryAllResult, error) {
-					return querySummaryAll(now, 24, groups, recent)
+				{"new", func(now time.Time, recent []string) (SummaryAllResult, error) {
+					return querySummaryAll(now, 24, pricingGroups, recent)
 				}},
 			}
 
 			var report strings.Builder
-			fmt.Fprintf(&report, "\n%-42s %-4s %9s %9s %9s %6s %7s %13s %13s\n", "call", "impl", "p50", "p95", "mean", "stmts", "rows", "p50+20ms RTT", "p50+40ms RTT")
+			fmt.Fprintf(&report, "\n%-42s %-4s %9s %9s %6s %7s %10s  %s\n", "call", "impl", "p50", "p95", "stmts", "rows", "x no-series", "p50 of each statement")
+			var noSeriesP50 time.Duration
 			for _, c := range calls {
 				durations := map[string][]time.Duration{}
+				perStatement := map[string][][]time.Duration{}
 				statements := map[string]int64{}
 				rowCounts := map[string]int64{}
 				for run := -3; run < runs; run++ {
-					recent := c.recent(max(run, 0))
+					recent := c.batches[max(run, 0)%len(c.batches)]
 					queryNow := time.Now()
 					results := map[string]SummaryAllResult{}
 					// Alternate the order so neither side always runs on a warm cache.
@@ -155,37 +212,54 @@ func TestQuerySummaryAllBenchmark(t *testing.T) {
 					for _, im := range order {
 						var result SummaryAllResult
 						var err error
+						timer := &statementTimer{Interface: logger.Discard}
+						db := model.DB
+						model.DB = db.Session(&gorm.Session{Logger: timer})
 						started := time.Now()
-						stmts, rowsRead := countStatements(func() {
-							result, err = im.run(queryNow, c.groups, recent)
-						})
+						result, err = im.run(queryNow, recent)
 						elapsed := time.Since(started)
+						model.DB = db
 						require.NoError(t, err)
 						results[im.name] = result
 						if run >= 0 {
 							durations[im.name] = append(durations[im.name], elapsed)
-							statements[im.name] = stmts
-							rowCounts[im.name] = rowsRead
+							statements[im.name] = int64(len(timer.durations))
+							rowCounts[im.name] = timer.rows
+							for i, d := range timer.durations {
+								if i >= len(perStatement[im.name]) {
+									perStatement[im.name] = append(perStatement[im.name], nil)
+								}
+								perStatement[im.name][i] = append(perStatement[im.name][i], d)
+							}
 						}
 					}
 					want := results["old"]
 					sortModelTies(want.Models)
 					require.Equal(t, want, results["new"])
 				}
+				p50s := map[string]time.Duration{}
 				for _, im := range impls {
 					d := durations[im.name]
 					sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
-					var total time.Duration
-					for _, v := range d {
-						total += v
+					p50s[im.name] = percentile(d, 0.5)
+				}
+				if c.batches[0] == nil {
+					noSeriesP50 = p50s["new"]
+				}
+				for _, im := range impls {
+					d := durations[im.name]
+					each := "-"
+					if len(perStatement[im.name]) <= 3 {
+						var parts []string
+						for _, sd := range perStatement[im.name] {
+							sort.Slice(sd, func(i, j int) bool { return sd[i] < sd[j] })
+							parts = append(parts, percentile(sd, 0.5).Round(10*time.Microsecond).String())
+						}
+						each = strings.Join(parts, " + ")
 					}
-					p50 := percentile(d, 0.5)
-					stmts := statements[im.name]
-					fmt.Fprintf(&report, "%-42s %-4s %9s %9s %9s %6d %7d %13s %13s\n", c.name, im.name,
-						p50.Round(10*time.Microsecond), percentile(d, 0.95).Round(10*time.Microsecond),
-						(total / time.Duration(len(d))).Round(10*time.Microsecond), stmts, rowCounts[im.name],
-						(p50 + time.Duration(stmts)*20*time.Millisecond).Round(time.Millisecond),
-						(p50 + time.Duration(stmts)*40*time.Millisecond).Round(time.Millisecond))
+					fmt.Fprintf(&report, "%-42s %-4s %9s %9s %6d %7d %10.2f  %s\n", c.name, im.name,
+						p50s[im.name].Round(10*time.Microsecond), percentile(d, 0.95).Round(10*time.Microsecond),
+						statements[im.name], rowCounts[im.name], float64(p50s[im.name])/float64(noSeriesP50), each)
 				}
 			}
 			t.Log(report.String())
@@ -194,7 +268,7 @@ func TestQuerySummaryAllBenchmark(t *testing.T) {
 			recorder := &sqlRecorder{Interface: logger.Discard}
 			db := model.DB
 			model.DB = db.Session(&gorm.Session{Logger: recorder})
-			_, err := querySummaryAll(time.Now(), 24, []string{"default", "vip", "auto"}, batches[0])
+			_, err := querySummaryAll(time.Now(), 24, pricingGroups, batchesOf(MaxRecentModels)[0])
 			model.DB = db
 			require.NoError(t, err)
 			for _, statement := range recorder.sql {
