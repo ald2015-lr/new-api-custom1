@@ -248,9 +248,9 @@ var (
 		"[按次]chat-x", "模型 带空格", "a b", "it's", "50%_off", "[按次]image-1", "what?", "chat-pro",
 	}
 	// Equal to "chat-pro" under MySQL's case-insensitive or PAD SPACE
-	// collations. MySQL then groups the spellings together and may return
-	// either one for the group, so they are only used on SQLite and
-	// PostgreSQL, which compare names byte for byte.
+	// collations. Stored next to "chat-pro", MySQL groups the spellings
+	// together and may return either one for the group, so on MySQL they are
+	// only requested and used in hot buckets, never stored.
 	summaryTestCaseVariants = []string{"Chat-Pro", "chat-pro "}
 	summaryTestGroups       = []string{"default", "vip", "auto", "svip", "组A", "inactive"}
 )
@@ -261,7 +261,8 @@ type summaryFixture struct {
 	// bucketSize gives the bucket length used at a timestamp: one setting for
 	// the whole dataset, or hourly before a switch to 5-minute buckets.
 	bucketSize func(ts int64) int64
-	names      []string
+	names      []string // stored in the table
+	extraNames []string // requested and in hot buckets only
 	rows       map[bucketKey]counters
 	hot        map[bucketKey]counters
 }
@@ -293,7 +294,9 @@ func newSummaryFixture(rng *rand.Rand, dialect string) *summaryFixture {
 	}
 
 	pool := append([]string{}, summaryTestSpecialNames...)
-	if dialect != "mysql" {
+	if dialect == "mysql" {
+		f.extraNames = summaryTestCaseVariants
+	} else {
 		pool = append(pool, summaryTestCaseVariants...)
 	}
 	for i := range 50 {
@@ -432,9 +435,10 @@ func (f *summaryFixture) addHotBuckets() {
 		return a.bucketTs < b.bucketTs
 	})
 	boundaries := f.boundaryTimes()
+	hotNames := append(append([]string{}, f.names...), f.extraNames...)
 	for range rng.Intn(30) {
 		key := bucketKey{
-			model: f.names[rng.Intn(len(f.names))],
+			model: hotNames[rng.Intn(len(hotNames))],
 			group: summaryTestGroups[rng.Intn(len(summaryTestGroups))],
 		}
 		switch rng.Intn(5) {
@@ -508,7 +512,7 @@ func (f *summaryFixture) randomRequest() (int, []string, []string) {
 
 	var recent []string
 	count := []int{0, 0, 1, 2, 5, 20, 50, 50, 51}[rng.Intn(9)]
-	pool := append(append([]string{}, f.names...), "", "unknown-model", "hot-only")
+	pool := append(append(append([]string{}, f.names...), f.extraNames...), "", "unknown-model", "hot-only")
 	for range count {
 		recent = append(recent, pool[rng.Intn(len(pool))])
 	}
@@ -529,6 +533,7 @@ func sortModelTies(models []ModelSummary) {
 type summaryCoverage struct {
 	calls, rejected, deniedGroups, withModels, withSeries           int
 	seriesBeforeWindow, seriesAfterWindowStart, fullSeries, hotOnly int
+	caseVariantSeries                                               int
 }
 
 func (c *summaryCoverage) observe(result SummaryAllResult, err error, groups []string) {
@@ -558,6 +563,9 @@ func (c *summaryCoverage) observe(result SummaryAllResult, err error, groups []s
 		}
 		if name == "hot-only" {
 			c.hotOnly++
+		}
+		if name == summaryTestCaseVariants[0] {
+			c.caseVariantSeries++
 		}
 	}
 }
@@ -605,6 +613,7 @@ func TestQuerySummaryAllMatchesReference(t *testing.T) {
 			require.Positive(t, coverage.seriesAfterWindowStart)
 			require.Positive(t, coverage.fullSeries)
 			require.Positive(t, coverage.hotOnly)
+			require.Positive(t, coverage.caseVariantSeries)
 		})
 	}
 }
