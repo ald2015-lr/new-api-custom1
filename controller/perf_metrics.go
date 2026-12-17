@@ -27,15 +27,17 @@ func usablePerfMetricGroups(c *gin.Context) []string {
 	return groups
 }
 
+// GetPerfMetricsSummary is the pricing page's summary, answered from memory
+// for a short while (perfmetrics.QuerySummaryAllCached).
 func GetPerfMetricsSummary(c *gin.Context) {
-	getPerfMetricsSummary(c, usablePerfMetricGroups(c))
+	getPerfMetricsSummary(c, usablePerfMetricGroups(c), perfmetrics.QuerySummaryAllCached)
 }
 
 func GetDashboardPerfMetricsSummary(c *gin.Context) {
-	getPerfMetricsSummary(c, append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto"))
+	getPerfMetricsSummary(c, append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto"), perfmetrics.QuerySummaryAll)
 }
 
-func getPerfMetricsSummary(c *gin.Context, groups []string) {
+func getPerfMetricsSummary(c *gin.Context, groups []string, querySummary func(hours int, groups []string, recentModels ...string) (perfmetrics.SummaryAllResult, error)) {
 	hours := 24
 	if rawHours := c.Query("hours"); rawHours != "" {
 		if parsed, err := strconv.Atoi(rawHours); err == nil {
@@ -48,7 +50,7 @@ func getPerfMetricsSummary(c *gin.Context, groups []string) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	result, err := perfmetrics.QuerySummaryAll(hours, groups, recentModels...)
+	result, err := querySummary(hours, groups, recentModels...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
