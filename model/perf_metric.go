@@ -1,6 +1,8 @@
 package model
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -96,42 +98,91 @@ func GetPerfMetricsSummaryAll(startTs int64, endTs int64, groups []string) ([]Pe
 	return summaries, err
 }
 
-func GetPerfMetricsSummaryBucketsAll(startTs int64, endTs int64, groups []string) ([]PerfMetricSummaryBucket, error) {
-	var summaries []PerfMetricSummaryBucket
-	query := DB.Model(&PerfMetric{}).
-		Select("model_name, bucket_ts, SUM(request_count) as request_count, SUM(success_count) as success_count, SUM(total_latency_ms) as total_latency_ms, SUM(output_tokens) as output_tokens, SUM(generation_ms) as generation_ms").
-		Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
-	if groups != nil {
-		if len(groups) == 0 {
-			return summaries, nil
-		}
-		query = query.Where(commonGroupCol+" IN ?", groups)
+// PerfMetricSince asks for one model's buckets from StartTs up to the start
+// of the summary window.
+type PerfMetricSince struct {
+	ModelName string
+	StartTs   int64
+}
+
+// GetPerfMetricsSummaryBuckets returns the (model, bucket) sums of every model
+// within [startTs, endTs], plus those of each model in earlier from its
+// StartTs up to startTs, in one statement. The two parts cover different
+// buckets, so no (model, bucket) is returned twice.
+func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, earlier []PerfMetricSince) ([]PerfMetricSummaryBucket, error) {
+	if groups != nil && len(groups) == 0 {
+		return nil, nil
 	}
-	err := query.
-		Group("model_name, bucket_ts").
-		Having("SUM(request_count) > 0").
-		Order("bucket_ts ASC").
-		Find(&summaries).Error
+	const sums = "SELECT model_name, bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count, SUM(total_latency_ms) AS total_latency_ms, SUM(output_tokens) AS output_tokens, SUM(generation_ms) AS generation_ms FROM perf_metrics WHERE "
+	const grouped = " GROUP BY model_name, bucket_ts HAVING SUM(request_count) > 0"
+	groupFilter := ""
+	if groups != nil {
+		groupFilter = " AND " + commonGroupCol + " IN ?"
+	}
+	var query strings.Builder
+	query.WriteString(sums + "bucket_ts >= ? AND bucket_ts <= ?" + groupFilter + grouped)
+	args := []any{startTs, endTs}
+	if groups != nil {
+		args = append(args, groups)
+	}
+	if len(earlier) > 0 {
+		// One OR list, not one part per model: names equal under the column's
+		// collation still form one group.
+		query.WriteString(" UNION ALL " + sums + "(")
+		for i, since := range earlier {
+			if i > 0 {
+				query.WriteString(" OR ")
+			}
+			query.WriteString("(model_name = ? AND bucket_ts >= ? AND bucket_ts < ?)")
+			args = append(args, since.ModelName, since.StartTs, startTs)
+		}
+		query.WriteString(")" + groupFilter + grouped)
+		if groups != nil {
+			args = append(args, groups)
+		}
+	}
+	var summaries []PerfMetricSummaryBucket
+	err := DB.Raw(query.String(), args...).Scan(&summaries).Error
 	return summaries, err
 }
 
-// GetRecentPerfMetricSuccessBuckets reads the latest nonempty hours within
-// the supplied history window, independently of the summary's reporting window.
-func GetRecentPerfMetricSuccessBuckets(modelName string, startTs int64, endTs int64, groups []string, limit int) ([]PerfMetricSummaryBucket, error) {
-	if modelName == "" || limit <= 0 || (groups != nil && len(groups) == 0) {
+// PerfMetricRecentHour is one nonempty hour of a requested model's history;
+// ModelIndex is the model's position in the names passed in.
+type PerfMetricRecentHour struct {
+	ModelIndex   int
+	BucketTs     int64
+	RequestCount int64
+	SuccessCount int64
+}
+
+// GetRecentPerfMetricSuccessHours reads the latest `limit` nonempty hours of
+// each name within [startTs, endTs] in one statement. Each name has its own
+// sub-select, so it matches rows exactly as `model_name = ?` does.
+func GetRecentPerfMetricSuccessHours(names []string, startTs int64, endTs int64, groups []string, limit int) ([]PerfMetricRecentHour, error) {
+	if len(names) == 0 || limit <= 0 || (groups != nil && len(groups) == 0) {
 		return nil, nil
 	}
 	const hourBucket = "bucket_ts - (bucket_ts % 3600)"
-	query := DB.Model(&PerfMetric{}).
-		Select("model_name, "+hourBucket+" AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count").
-		Where("model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0", modelName, startTs, endTs)
+	groupFilter := ""
 	if groups != nil {
-		query = query.Where(commonGroupCol+" IN ?", groups)
+		groupFilter = " AND " + commonGroupCol + " IN ?"
 	}
-	var buckets []PerfMetricSummaryBucket
-	err := query.Group("model_name, " + hourBucket).
-		Order("bucket_ts DESC").Limit(limit).Find(&buckets).Error
-	return buckets, err
+	var query strings.Builder
+	args := make([]any, 0, len(names)*4)
+	for i, name := range names {
+		if i > 0 {
+			query.WriteString(" UNION ALL ")
+		}
+		fmt.Fprintf(&query, "SELECT * FROM (SELECT %d AS model_index, %s AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count FROM perf_metrics WHERE model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0%s GROUP BY model_name, %s ORDER BY bucket_ts DESC LIMIT %d) AS recent_%d",
+			i, hourBucket, groupFilter, hourBucket, limit, i)
+		args = append(args, name, startTs, endTs)
+		if groups != nil {
+			args = append(args, groups)
+		}
+	}
+	var hours []PerfMetricRecentHour
+	err := DB.Raw(query.String(), args...).Scan(&hours).Error
+	return hours, err
 }
 
 func DeletePerfMetricsBefore(cutoffTs int64) error {

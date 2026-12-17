@@ -1,18 +1,22 @@
 package perfmetrics
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // querySummaryAllReference is QuerySummaryAll as it was before the summary
@@ -581,8 +585,9 @@ func TestQuerySummaryAllMatchesReference(t *testing.T) {
 						continue
 					}
 					require.NoError(t, gotErr, label)
+					// The summary orders tied models by name, one of the orders
+					// the reference can return.
 					sortModelTies(want.Models)
-					sortModelTies(got.Models)
 					require.Equal(t, want, got, label)
 					wantJSON, err := common.Marshal(want)
 					require.NoError(t, err)
@@ -600,6 +605,104 @@ func TestQuerySummaryAllMatchesReference(t *testing.T) {
 			require.Positive(t, coverage.seriesAfterWindowStart)
 			require.Positive(t, coverage.fullSeries)
 			require.Positive(t, coverage.hotOnly)
+		})
+	}
+}
+
+// statementCounter counts the statements gorm runs on model.DB and the rows
+// they return; gorm traces every statement once, Raw(...).Scan included.
+type statementCounter struct {
+	logger.Interface
+	statements atomic.Int64
+	rows       atomic.Int64
+}
+
+func (c *statementCounter) LogMode(logger.LogLevel) logger.Interface { return c }
+
+func (c *statementCounter) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	_, rows := fc()
+	c.statements.Add(1)
+	c.rows.Add(max(rows, 0))
+}
+
+func countStatements(fn func()) (statements int64, rows int64) {
+	counter := &statementCounter{Interface: logger.Discard}
+	db := model.DB
+	model.DB = db.Session(&gorm.Session{Logger: counter})
+	defer func() { model.DB = db }()
+	fn()
+	return counter.statements.Load(), counter.rows.Load()
+}
+
+// TestQuerySummaryAllStatementCount pins the summary to at most two
+// statements however many models ask for their status history.
+func TestQuerySummaryAllStatementCount(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			rng := rand.New(rand.NewSource(7))
+			names := make([]string, 0, MaxRecentModels)
+			var rows []model.PerfMetric
+			for i := range MaxRecentModels + 10 {
+				name := fmt.Sprintf("[按次]model-%02d", i)
+				if i < MaxRecentModels {
+					names = append(names, name)
+				}
+				// From one active hour in twenty to nine in ten, over ten days.
+				share := 0.05 + 0.85*float64(i)/float64(MaxRecentModels+10)
+				for hour := range int64(240) {
+					if rng.Float64() >= share {
+						continue
+					}
+					for _, group := range []string{"default", "vip", "inactive"} {
+						requests := 1 + rng.Int63n(20)
+						rows = append(rows, model.PerfMetric{
+							ModelName: name, Group: group, BucketTs: currentHour - hour*3600,
+							RequestCount: requests, SuccessCount: rng.Int63n(requests + 1), TotalLatencyMs: requests * 900,
+						})
+					}
+				}
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+			groups := []string{"default", "vip"}
+
+			for _, tc := range []struct {
+				name       string
+				groups     []string
+				recent     []string
+				statements int64
+				history    bool
+			}{
+				{"pricing page", groups, names, 2, true},
+				{"every group", nil, names, 2, true},
+				{"dashboard", groups, nil, 1, false},
+				{"only empty names", groups, []string{"", ""}, 1, false},
+				{"no allowed group", []string{}, names, 0, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var want, got SummaryAllResult
+					var wantErr, gotErr error
+					wantStatements, wantRows := countStatements(func() {
+						want, wantErr = querySummaryAllReference(now, 24, tc.groups, tc.recent...)
+					})
+					gotStatements, gotRows := countStatements(func() {
+						got, gotErr = querySummaryAll(now, 24, tc.groups, tc.recent)
+					})
+					require.NoError(t, wantErr)
+					require.NoError(t, gotErr)
+					sortModelTies(want.Models)
+					require.Equal(t, want, got)
+					t.Logf("statements %d -> %d, rows %d -> %d", wantStatements, gotStatements, wantRows, gotRows)
+					require.Equal(t, tc.statements, gotStatements)
+					require.LessOrEqual(t, gotRows, wantRows)
+					if tc.history {
+						require.NotEmpty(t, got.RecentSuccessSeries)
+						require.Less(t, gotRows, wantRows)
+					}
+				})
+			}
 		})
 	}
 }

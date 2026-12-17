@@ -233,6 +233,7 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 	queryStartTs := startTs
 
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
+	names := make([]string, 0, len(recentModels))
 	for _, name := range recentModels {
 		if name == "" {
 			continue
@@ -241,20 +242,39 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 			continue
 		}
 		recentBuckets[name] = map[int64]counters{}
-		buckets, err := model.GetRecentPerfMetricSuccessBuckets(name, recentStartTs, endTs, groups, recentSuccessSampleLimit)
-		if err != nil {
-			return SummaryAllResult{}, err
+		names = append(names, name)
+	}
+	recentHours, err := model.GetRecentPerfMetricSuccessHours(names, recentStartTs, endTs, groups, recentSuccessSampleLimit)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	earliestHours := make(map[int]int64, len(names))
+	for _, hour := range recentHours {
+		if hour.ModelIndex < 0 || hour.ModelIndex >= len(names) {
+			return SummaryAllResult{}, fmt.Errorf("perf metrics: unexpected model index %d", hour.ModelIndex)
 		}
-		for _, bucket := range buckets {
-			queryStartTs = min(queryStartTs, bucket.BucketTs)
-			mergeModelBucket(recentBuckets, name, bucket.BucketTs, counters{
-				requestCount: bucket.RequestCount,
-				successCount: bucket.SuccessCount,
-			})
+		queryStartTs = min(queryStartTs, hour.BucketTs)
+		if earliest, ok := earliestHours[hour.ModelIndex]; !ok || hour.BucketTs < earliest {
+			earliestHours[hour.ModelIndex] = hour.BucketTs
 		}
+		mergeModelBucket(recentBuckets, names[hour.ModelIndex], hour.BucketTs, counters{
+			requestCount: hour.RequestCount,
+			successCount: hour.SuccessCount,
+		})
 	}
 
-	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, groups)
+	// Before startTs only a requested model's own buckets are kept, from the
+	// first hour of its status series on, so only those are read. None of them
+	// is before the earliest hour read for the model: with 24 hours read the
+	// series cannot start earlier, and with fewer every nonempty hour of the
+	// seven days was read.
+	var earlier []model.PerfMetricSince
+	for i, name := range names {
+		if earliest, ok := earliestHours[i]; ok && earliest < startTs {
+			earlier = append(earlier, model.PerfMetricSince{ModelName: name, StartTs: earliest})
+		}
+	}
+	rows, err := model.GetPerfMetricsSummaryBuckets(startTs, endTs, groups, earlier)
 	if err != nil {
 		return SummaryAllResult{}, err
 	}
@@ -346,8 +366,12 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 			RequestCount:        total.requestCount,
 		})
 	}
+	// Ties are ordered by name so repeated requests list models alike.
 	sort.Slice(models, func(i, j int) bool {
-		return models[i].RequestCount > models[j].RequestCount
+		if models[i].RequestCount != models[j].RequestCount {
+			return models[i].RequestCount > models[j].RequestCount
+		}
+		return models[i].ModelName < models[j].ModelName
 	})
 
 	return SummaryAllResult{
