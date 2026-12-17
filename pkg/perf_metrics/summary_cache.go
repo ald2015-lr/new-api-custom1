@@ -27,6 +27,12 @@ const summaryCacheTTL = 30 * time.Second
 // with fifty status series takes about 150 KB, so at most about 10 MB.
 const summaryCacheMaxEntries = 64
 
+// summaryCacheMaxNameBytes is the longest requested model name a summary is
+// kept for: the model_name column holds 128 characters of at most 4 bytes.
+// Requests naming a longer model are read every time, so the names a visitor
+// sends can make the cache keys hold at most 64 × 50 × 512 bytes.
+const summaryCacheMaxNameBytes = 512
+
 // summaryCacheKey holds everything a summary depends on besides the data:
 // the database handle it was read from (so tests on another database never
 // share one; the key keeps the handle alive, so its address is not reused),
@@ -65,6 +71,11 @@ func QuerySummaryAllCached(hours int, groups []string, recentModels ...string) (
 	if len(recentModels) > MaxRecentModels || (groups != nil && len(groups) == 0) {
 		// Rejected, or nothing allowed: answered without the database.
 		return QuerySummaryAll(hours, groups, recentModels...)
+	}
+	for _, name := range recentModels {
+		if len(name) > summaryCacheMaxNameBytes {
+			return QuerySummaryAll(hours, groups, recentModels...)
+		}
 	}
 	key := newSummaryCacheKey(model.DB, hours, groups, recentModels)
 	if result, ok := cachedSummary(key); ok {

@@ -1138,3 +1138,41 @@ func TestQuerySummaryAllCachedHoldsBoundedEntries(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, counter.statements.Load(), before)
 }
+
+// TestQuerySummaryAllCachedSkipsLongNames: a request naming a model longer
+// than summaryCacheMaxNameBytes gets the same summary, read every time and
+// never kept; a name of exactly that length is still kept.
+func TestQuerySummaryAllCachedSkipsLongNames(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, _ := useSummaryCache(t)
+	held := func() int {
+		summaryCacheMu.Lock()
+		defer summaryCacheMu.Unlock()
+		return len(summaryCache)
+	}
+
+	long := strings.Repeat("x", summaryCacheMaxNameBytes+1)
+	want, err := QuerySummaryAll(24, nil, "chat", long)
+	require.NoError(t, err)
+	for range 2 {
+		before := counter.statements.Load()
+		result, err := QuerySummaryAllCached(24, nil, "chat", long)
+		require.NoError(t, err)
+		// window_end is the second it was read in; the rest must match.
+		require.Equal(t, want.Summary, result.Summary)
+		require.Equal(t, want.Models, result.Models)
+		require.Equal(t, want.RecentSuccessSeries, result.RecentSuccessSeries)
+		require.Equal(t, int64(2), counter.statements.Load()-before)
+	}
+	require.Zero(t, held())
+
+	edge := strings.Repeat("x", summaryCacheMaxNameBytes)
+	_, err = QuerySummaryAllCached(24, nil, "chat", edge)
+	require.NoError(t, err)
+	require.Equal(t, 1, held())
+	before := counter.statements.Load()
+	_, err = QuerySummaryAllCached(24, nil, "chat", edge)
+	require.NoError(t, err)
+	require.Equal(t, before, counter.statements.Load())
+}
