@@ -1,12 +1,17 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/QuantumNous/new-api/common"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // PerfMetric stores aggregated relay performance metrics for the model square.
@@ -168,7 +173,7 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 		}
 	}
 	var summaries []PerfMetricSummaryBucket
-	err := DB.Raw(query.String(), args...).Scan(&summaries).Error
+	err := perfMetricSummaryDB().Raw(query.String(), args...).Find(&summaries).Error
 	return summaries, err
 }
 
@@ -213,8 +218,58 @@ func GetRecentPerfMetricSuccessHours(names []string, startTs int64, endTs int64,
 		}
 	}
 	var hours []PerfMetricRecentHour
-	err := DB.Raw(query.String(), args...).Scan(&hours).Error
+	err := perfMetricSummaryDB().Raw(query.String(), args...).Find(&hours).Error
 	return hours, err
+}
+
+// maxLoggedPerfMetricSQL bounds how much of a summary statement the SQL log
+// prints. The status history has one sub-select per model, over 20 KB of SQL
+// for fifty, and a slow statement would be printed whole.
+const maxLoggedPerfMetricSQL = 1024
+
+// perfMetricSummaryDB runs the summary statements with their SQL cut to
+// maxLoggedPerfMetricSQL bytes in log lines (slow statements and errors).
+// They run with Find, not Scan: Scan logs through a recorder that fills the
+// values in, whatever the logger's ParameterizedQueries says. With DEBUG on,
+// statements are logged whole.
+func perfMetricSummaryDB() *gorm.DB {
+	if common.DebugEnabled {
+		return DB
+	}
+	return DB.Session(&gorm.Session{Logger: shortSQLLogger{DB.Logger}})
+}
+
+// shortSQLLogger hands the wrapped logger each statement cut short. gorm then
+// reports the line as coming from this file rather than from the call site.
+// It passes ParamsFilter on, so the wrapped logger still decides whether
+// values are shown.
+type shortSQLLogger struct {
+	logger.Interface
+}
+
+func (l shortSQLLogger) LogMode(level logger.LogLevel) logger.Interface {
+	return shortSQLLogger{l.Interface.LogMode(level)}
+}
+
+func (l shortSQLLogger) ParamsFilter(ctx context.Context, sql string, params ...any) (string, []any) {
+	if filter, ok := l.Interface.(gorm.ParamsFilter); ok {
+		return filter.ParamsFilter(ctx, sql, params...)
+	}
+	return sql, params
+}
+
+func (l shortSQLLogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	l.Interface.Trace(ctx, begin, func() (string, int64) {
+		sql, rows := fc()
+		if len(sql) > maxLoggedPerfMetricSQL {
+			cut := maxLoggedPerfMetricSQL
+			for cut > 0 && !utf8.RuneStart(sql[cut]) {
+				cut--
+			}
+			sql = fmt.Sprintf("%s … (%d bytes in all)", sql[:cut], len(sql))
+		}
+		return sql, rows
+	}, err)
 }
 
 func DeletePerfMetricsBefore(cutoffTs int64) error {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -889,6 +890,65 @@ func TestQuerySummaryAllStatementTexts(t *testing.T) {
 			require.LessOrEqual(t, len(texts), 7)
 			if preparedBefore >= 0 {
 				require.LessOrEqual(t, preparedAfter-preparedBefore, 7)
+			}
+		})
+	}
+}
+
+// logEntries keeps every line a gorm logger prints.
+type logEntries struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+func (l *logEntries) Printf(format string, args ...any) {
+	l.mu.Lock()
+	l.entries = append(l.entries, fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+}
+
+// TestQuerySummaryAllSlowLogLines checks what the SQL log prints for the
+// summary's statements when they are slow: each one cut to about a kilobyte
+// (the status history of fifty models is over 20 KB of SQL), and without the
+// values, as for every other statement while DEBUG is off.
+func TestQuerySummaryAllSlowLogLines(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			names := make([]string, 0, MaxRecentModels)
+			var rows []model.PerfMetric
+			for i := range MaxRecentModels {
+				name := fmt.Sprintf("logged-model-%02d", i)
+				names = append(names, name)
+				for hour := int64(0); hour < 72; hour += 1 + int64(i%5) {
+					rows = append(rows, model.PerfMetric{
+						ModelName: name, Group: "default", BucketTs: currentHour - hour*3600,
+						RequestCount: 3, SuccessCount: 2, TotalLatencyMs: 900,
+					})
+				}
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+
+			// The SQL log as model.InitDB sets it up while DEBUG is off, with
+			// every statement counted as slow.
+			lines := &logEntries{}
+			db := model.DB
+			model.DB = db.Session(&gorm.Session{Logger: logger.New(lines, logger.Config{
+				SlowThreshold:        time.Nanosecond,
+				LogLevel:             logger.Warn,
+				ParameterizedQueries: true,
+			})})
+			defer func() { model.DB = db }()
+			_, err := querySummaryAll(now, 24, []string{"default", "vip", "auto"}, names)
+			require.NoError(t, err)
+
+			require.Len(t, lines.entries, 2)
+			for _, entry := range lines.entries {
+				t.Logf("logged %d bytes, values shown: %v: %.120s", len(entry), strings.Contains(entry, "logged-model-"), entry)
+				require.LessOrEqual(t, len(entry), 1400)
+				require.NotContains(t, entry, "logged-model-")
 			}
 		})
 	}

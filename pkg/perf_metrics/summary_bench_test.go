@@ -17,8 +17,9 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// sqlRecorder keeps the statements gorm runs on model.DB, with their
-// arguments filled in.
+// sqlRecorder keeps the statements gorm runs on model.DB with their
+// arguments filled in. It takes them from ParamsFilter, which gorm calls with
+// the whole statement: the summary's statements reach Trace cut short.
 type sqlRecorder struct {
 	logger.Interface
 	mu  sync.Mutex
@@ -27,11 +28,15 @@ type sqlRecorder struct {
 
 func (r *sqlRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
 
-func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
-	statement, _ := fc()
+func (r *sqlRecorder) ParamsFilter(_ context.Context, sql string, params ...any) (string, []any) {
 	r.mu.Lock()
-	r.sql = append(r.sql, statement)
+	r.sql = append(r.sql, model.DB.Dialector.Explain(sql, params...))
 	r.mu.Unlock()
+	return sql, params
+}
+
+func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	fc()
 }
 
 func percentile(sorted []time.Duration, p float64) time.Duration {
