@@ -248,27 +248,25 @@ var (
 		"[按次]chat-x", "模型 带空格", "a b", "it's", "50%_off", "[按次]image-1", "what?", "chat-pro",
 	}
 	// Equal to "chat-pro" under MySQL's case-insensitive or PAD SPACE
-	// collations. Stored next to "chat-pro", MySQL groups the spellings
-	// together and may return either one for the group, so on MySQL they are
-	// only requested and used in hot buckets, never stored.
+	// collations; see storedGroups.
 	summaryTestCaseVariants = []string{"Chat-Pro", "chat-pro "}
 	summaryTestGroups       = []string{"default", "vip", "auto", "svip", "组A", "inactive"}
 )
 
 type summaryFixture struct {
-	rng *rand.Rand
-	now int64
+	rng     *rand.Rand
+	dialect string
+	now     int64
 	// bucketSize gives the bucket length used at a timestamp: one setting for
 	// the whole dataset, or hourly before a switch to 5-minute buckets.
 	bucketSize func(ts int64) int64
-	names      []string // stored in the table
-	extraNames []string // requested and in hot buckets only
+	names      []string
 	rows       map[bucketKey]counters
 	hot        map[bucketKey]counters
 }
 
 func newSummaryFixture(rng *rand.Rand, dialect string) *summaryFixture {
-	f := &summaryFixture{rng: rng, rows: map[bucketKey]counters{}, hot: map[bucketKey]counters{}}
+	f := &summaryFixture{rng: rng, dialect: dialect, rows: map[bucketKey]counters{}, hot: map[bucketKey]counters{}}
 	base := time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC).Unix()
 	f.now = base + rng.Int63n(86400)
 	switch rng.Intn(4) {
@@ -293,24 +291,34 @@ func newSummaryFixture(rng *rand.Rand, dialect string) *summaryFixture {
 		f.now -= f.now % f.bucketSize(f.now)
 	}
 
-	pool := append([]string{}, summaryTestSpecialNames...)
-	if dialect == "mysql" {
-		f.extraNames = summaryTestCaseVariants
-	} else {
-		pool = append(pool, summaryTestCaseVariants...)
-	}
+	pool := append(append([]string{}, summaryTestSpecialNames...), summaryTestCaseVariants...)
 	for i := range 50 {
 		pool = append(pool, fmt.Sprintf("model-%02d", i))
 	}
 	f.names = pool
 	active := rng.Perm(len(pool))[:3+rng.Intn(18)]
 	for _, i := range active {
-		for _, group := range summaryTestGroups {
+		for _, group := range f.storedGroups(pool[i]) {
 			f.addActivity(pool[i], group)
 		}
 	}
 	f.addHotBuckets()
 	return f
+}
+
+// storedGroups are the groups a model has rows in. MySQL's unique index on
+// (model_name, group, bucket_ts) takes the spellings of "chat-pro" for one
+// name, so there each spelling has two groups of its own. MySQL still sums
+// the spellings into one bucket, named after one of them.
+func (f *summaryFixture) storedGroups(name string) []string {
+	if f.dialect == "mysql" {
+		for i, spelling := range append([]string{"chat-pro"}, summaryTestCaseVariants...) {
+			if name == spelling {
+				return summaryTestGroups[2*i : 2*i+2]
+			}
+		}
+	}
+	return summaryTestGroups
 }
 
 func (f *summaryFixture) align(ts int64) int64 {
@@ -435,7 +443,7 @@ func (f *summaryFixture) addHotBuckets() {
 		return a.bucketTs < b.bucketTs
 	})
 	boundaries := f.boundaryTimes()
-	hotNames := append(append([]string{}, f.names...), f.extraNames...)
+	hotNames := f.names
 	for range rng.Intn(30) {
 		key := bucketKey{
 			model: hotNames[rng.Intn(len(hotNames))],
@@ -512,7 +520,7 @@ func (f *summaryFixture) randomRequest() (int, []string, []string) {
 
 	var recent []string
 	count := []int{0, 0, 1, 2, 5, 20, 50, 50, 51}[rng.Intn(9)]
-	pool := append(append(append([]string{}, f.names...), f.extraNames...), "", "unknown-model", "hot-only")
+	pool := append(append([]string{}, f.names...), "", "unknown-model", "hot-only")
 	for range count {
 		recent = append(recent, pool[rng.Intn(len(pool))])
 	}
@@ -614,6 +622,84 @@ func TestQuerySummaryAllMatchesReference(t *testing.T) {
 			require.Positive(t, coverage.fullSeries)
 			require.Positive(t, coverage.hotOnly)
 			require.Positive(t, coverage.caseVariantSeries)
+		})
+	}
+}
+
+// TestQuerySummaryAllCollationEqualSpellings stores, in the hours before the
+// window, spellings of one model that MySQL's case-insensitive collations
+// (and the PAD SPACE ones of MySQL 5.7) treat as equal, each in its own group.
+// MySQL then sums them into one bucket and names it after one spelling; the
+// reference names it after the row stored first, and so must the summary,
+// since only a bucket named exactly like a requested model is kept before the
+// window. The filler models make MySQL read the requested models through
+// idx_perf_model_group_bucket, as on a real table, which visits the rows in
+// group order rather than in the order they were stored. On SQLite and
+// PostgreSQL the spellings are different models.
+func TestQuerySummaryAllCollationEqualSpellings(t *testing.T) {
+	spellings := []struct {
+		name, group         string
+		requests, successes int64
+	}{
+		{"chat-pro", "vip", 5, 5}, {"Chat-Pro", "default", 3, 0}, {"chat-pro ", "auto", 2, 1},
+	}
+	requests := [][]string{
+		{"chat-pro"}, {"Chat-Pro"}, {"chat-pro "}, {"chat-pro", "Chat-Pro"}, {"Chat-Pro", "chat-pro "},
+		{"chat-pro ", "chat-pro", "Chat-Pro"},
+	}
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			// The order the spellings are stored in, so each one is stored first.
+			for _, order := range [][]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}} {
+				require.NoError(t, model.DB.Exec("DELETE FROM perf_metrics").Error)
+				var rows []model.PerfMetric
+				for i := range 40 {
+					for hour := range int64(48) {
+						for _, group := range []string{"default", "vip"} {
+							rows = append(rows, model.PerfMetric{
+								ModelName: fmt.Sprintf("filler-%02d", i), Group: group, BucketTs: currentHour - hour*3600,
+								RequestCount: 1, SuccessCount: 1, TotalLatencyMs: 100,
+							})
+						}
+					}
+				}
+				for _, i := range order {
+					s := spellings[i]
+					for hour := int64(1); hour <= 5; hour++ {
+						rows = append(rows, model.PerfMetric{
+							ModelName: s.name, Group: s.group, BucketTs: currentHour - hour*3600,
+							RequestCount: s.requests, SuccessCount: s.successes, TotalLatencyMs: 100 * s.requests,
+						})
+					}
+				}
+				rows = append(rows, model.PerfMetric{
+					ModelName: "chat-pro", Group: "vip", BucketTs: currentHour,
+					RequestCount: 2, SuccessCount: 2, TotalLatencyMs: 200,
+				})
+				require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+				switch dialect.name {
+				case "mysql":
+					require.NoError(t, model.DB.Exec("ANALYZE TABLE perf_metrics").Error)
+				case "postgres":
+					require.NoError(t, model.DB.Exec("ANALYZE perf_metrics").Error)
+				}
+				for _, hours := range []int{1, 3} {
+					for _, groups := range [][]string{nil, {"default", "vip", "auto"}, {"vip", "auto"}} {
+						for _, recent := range requests {
+							label := fmt.Sprintf("order=%v hours=%d groups=%q recent=%q", order, hours, groups, recent)
+							want, err := querySummaryAllReference(now, hours, groups, recent...)
+							require.NoError(t, err, label)
+							got, err := querySummaryAll(now, hours, groups, recent)
+							require.NoError(t, err, label)
+							sortModelTies(want.Models)
+							require.Equal(t, want, got, label)
+						}
+					}
+				}
+			}
 		})
 	}
 }

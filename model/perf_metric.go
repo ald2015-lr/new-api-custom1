@@ -113,22 +113,27 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 	if groups != nil && len(groups) == 0 {
 		return nil, nil
 	}
-	const sums = "SELECT model_name, bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count, SUM(total_latency_ms) AS total_latency_ms, SUM(output_tokens) AS output_tokens, SUM(generation_ms) AS generation_ms FROM perf_metrics WHERE "
+	const sums = "SUM(request_count) AS request_count, SUM(success_count) AS success_count, SUM(total_latency_ms) AS total_latency_ms, SUM(output_tokens) AS output_tokens, SUM(generation_ms) AS generation_ms FROM perf_metrics WHERE "
 	const grouped = " GROUP BY model_name, bucket_ts HAVING SUM(request_count) > 0"
 	groupFilter := ""
 	if groups != nil {
 		groupFilter = " AND " + commonGroupCol + " IN ?"
 	}
 	var query strings.Builder
-	query.WriteString(sums + "bucket_ts >= ? AND bucket_ts <= ?" + groupFilter + grouped)
+	query.WriteString("SELECT model_name, bucket_ts, " + sums + "bucket_ts >= ? AND bucket_ts <= ?" + groupFilter + grouped)
 	args := []any{startTs, endTs}
 	if groups != nil {
 		args = append(args, groups)
 	}
 	if len(earlier) > 0 {
 		// One OR list, not one part per model: names equal under the column's
-		// collation still form one group.
-		query.WriteString(" UNION ALL " + sums + "(")
+		// collation still form one group. MySQL names such a group after
+		// whichever row it reads first. The upstream query read these buckets
+		// in bucket_ts order (idx_perf_bucket_ts, then id) or in id order, so
+		// the name was that of the row stored first; this part reads them
+		// through idx_perf_model_group_bucket, in group order, so it takes the
+		// name from the row with the smallest id itself.
+		query.WriteString(" UNION ALL SELECT first_row.model_name, earlier_sums.bucket_ts, earlier_sums.request_count, earlier_sums.success_count, earlier_sums.total_latency_ms, earlier_sums.output_tokens, earlier_sums.generation_ms FROM (SELECT MIN(id) AS first_id, bucket_ts, " + sums + "(")
 		for i, since := range earlier {
 			if i > 0 {
 				query.WriteString(" OR ")
@@ -136,7 +141,7 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 			query.WriteString("(model_name = ? AND bucket_ts >= ? AND bucket_ts < ?)")
 			args = append(args, since.ModelName, since.StartTs, startTs)
 		}
-		query.WriteString(")" + groupFilter + grouped)
+		query.WriteString(")" + groupFilter + grouped + ") AS earlier_sums JOIN perf_metrics AS first_row ON first_row.id = earlier_sums.first_id")
 		if groups != nil {
 			args = append(args, groups)
 		}
