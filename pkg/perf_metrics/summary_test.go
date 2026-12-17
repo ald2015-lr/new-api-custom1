@@ -1,0 +1,1178 @@
+package perfmetrics
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// querySummaryAllReference is QuerySummaryAll as it was before the summary
+// was read with a fixed number of statements: one history query per
+// requested model, then every model's buckets from the earliest hour any of
+// them returned. It is the oracle of TestQuerySummaryAllMatchesReference;
+// leave it as it is when the live query changes.
+func querySummaryAllReference(now time.Time, hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
+	if len(recentModels) > MaxRecentModels {
+		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
+	}
+	startTs, endTs := queryWindow(now, hours)
+	recentStartTs, _ := queryWindow(now, recentSuccessHistoryHours)
+	allowedGroups := allowedGroupSet(groups)
+	queryStartTs := startTs
+
+	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
+	for _, name := range recentModels {
+		if name == "" {
+			continue
+		}
+		if _, exists := recentBuckets[name]; exists {
+			continue
+		}
+		recentBuckets[name] = map[int64]counters{}
+		buckets, err := referenceRecentSuccessBuckets(name, recentStartTs, endTs, groups, recentSuccessSampleLimit)
+		if err != nil {
+			return SummaryAllResult{}, err
+		}
+		for _, bucket := range buckets {
+			queryStartTs = min(queryStartTs, bucket.BucketTs)
+			mergeModelBucket(recentBuckets, name, bucket.BucketTs, counters{
+				requestCount: bucket.RequestCount,
+				successCount: bucket.SuccessCount,
+			})
+		}
+	}
+
+	rows, err := referenceSummaryBucketsAll(queryStartTs, endTs, groups)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+
+	modelBuckets := map[string]map[int64]counters{}
+	for _, row := range rows {
+		value := counters{
+			requestCount:   row.RequestCount,
+			successCount:   row.SuccessCount,
+			totalLatencyMs: row.TotalLatencyMs,
+			outputTokens:   row.OutputTokens,
+			generationMs:   row.GenerationMs,
+		}
+		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
+	}
+
+	hotBuckets.Range(func(key, value any) bool {
+		k := key.(bucketKey)
+		if k.bucketTs > endTs {
+			return true
+		}
+		if allowedGroups != nil {
+			if _, ok := allowedGroups[k.group]; !ok {
+				return true
+			}
+		}
+		snap := value.(*atomicBucket).snapshot()
+		if snap.requestCount == 0 {
+			return true
+		}
+		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= recentStartTs {
+			mergeModelBucket(recentBuckets, k.model, k.bucketTs, snap)
+		}
+		if k.bucketTs < queryStartTs {
+			return true
+		}
+		mergeModelBucket(modelBuckets, k.model, k.bucketTs, snap)
+		return true
+	})
+
+	recentSeries := make(map[string][]SuccessRatePoint, len(recentBuckets))
+	for name, buckets := range recentBuckets {
+		points := recentSuccessSeries(buckets)
+		if len(points) == 0 {
+			continue
+		}
+		recentSeries[name] = points[max(0, len(points)-recentSuccessSampleLimit):]
+	}
+
+	totals := map[string]counters{}
+	for name, buckets := range modelBuckets {
+		fromTs := startTs
+		if points, ok := recentSeries[name]; ok {
+			fromTs = points[0].Ts
+		}
+		for bucketTs, value := range buckets {
+			if bucketTs < fromTs {
+				delete(buckets, bucketTs)
+				continue
+			}
+			mergeModelTotals(totals, name, value)
+		}
+	}
+
+	all := counters{}
+	models := make([]ModelSummary, 0, len(totals))
+	for name, total := range totals {
+		if total.requestCount == 0 {
+			continue
+		}
+		all.requestCount += total.requestCount
+		all.successCount += total.successCount
+		all.totalLatencyMs += total.totalLatencyMs
+		all.outputTokens += total.outputTokens
+		all.generationMs += total.generationMs
+		avgLatency := total.totalLatencyMs / total.requestCount
+		successRate := float64(total.successCount) / float64(total.requestCount) * 100
+		avgTps := 0.0
+		if total.generationMs > 0 {
+			avgTps = float64(total.outputTokens) / (float64(total.generationMs) / 1000.0)
+		}
+		models = append(models, ModelSummary{
+			ModelName:           name,
+			AvgLatencyMs:        avgLatency,
+			SuccessRate:         math.Round(successRate*100) / 100,
+			AvgTps:              math.Round(avgTps*100) / 100,
+			RecentSuccessSeries: recentSuccessSeries(modelBuckets[name]),
+			RequestCount:        total.requestCount,
+		})
+	}
+	sort.Slice(models, func(i, j int) bool {
+		return models[i].RequestCount > models[j].RequestCount
+	})
+
+	return SummaryAllResult{
+		Summary: summarize(all), WindowStart: startTs, WindowEnd: endTs,
+		Models: models, RecentSuccessSeries: recentSeries,
+	}, nil
+}
+
+func referenceGroupColumn() string {
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		return `"group"`
+	}
+	return "`group`"
+}
+
+// referenceRecentSuccessBuckets is the former model.GetRecentPerfMetricSuccessBuckets.
+func referenceRecentSuccessBuckets(modelName string, startTs int64, endTs int64, groups []string, limit int) ([]model.PerfMetricSummaryBucket, error) {
+	if modelName == "" || limit <= 0 || (groups != nil && len(groups) == 0) {
+		return nil, nil
+	}
+	const hourBucket = "bucket_ts - (bucket_ts % 3600)"
+	query := model.DB.Model(&model.PerfMetric{}).
+		Select("model_name, "+hourBucket+" AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count").
+		Where("model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0", modelName, startTs, endTs)
+	if groups != nil {
+		query = query.Where(referenceGroupColumn()+" IN ?", groups)
+	}
+	var buckets []model.PerfMetricSummaryBucket
+	err := query.Group("model_name, " + hourBucket).
+		Order("bucket_ts DESC").Limit(limit).Find(&buckets).Error
+	return buckets, err
+}
+
+// referenceSummaryBucketsAll is the former model.GetPerfMetricsSummaryBucketsAll.
+func referenceSummaryBucketsAll(startTs int64, endTs int64, groups []string) ([]model.PerfMetricSummaryBucket, error) {
+	var summaries []model.PerfMetricSummaryBucket
+	query := model.DB.Model(&model.PerfMetric{}).
+		Select("model_name, bucket_ts, SUM(request_count) as request_count, SUM(success_count) as success_count, SUM(total_latency_ms) as total_latency_ms, SUM(output_tokens) as output_tokens, SUM(generation_ms) as generation_ms").
+		Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
+	if groups != nil {
+		if len(groups) == 0 {
+			return summaries, nil
+		}
+		query = query.Where(referenceGroupColumn()+" IN ?", groups)
+	}
+	err := query.
+		Group("model_name, bucket_ts").
+		Having("SUM(request_count) > 0").
+		Order("bucket_ts ASC").
+		Find(&summaries).Error
+	return summaries, err
+}
+
+var perfTestDialects = []struct{ name, env string }{
+	{"sqlite", ""}, {"mysql", "TEST_PERF_MYSQL_DSN"}, {"postgres", "TEST_PERF_POSTGRES_DSN"},
+}
+
+// usePerfTestDatabase points model.DB at an empty perf_metrics table: a
+// temporary SQLite file, or the isolated MySQL/PostgreSQL database named by
+// env (the test is skipped when it is unset).
+func usePerfTestDatabase(t *testing.T, dialect, env string) {
+	t.Helper()
+	dsn := ""
+	if env != "" {
+		dsn = os.Getenv(env)
+		if dsn == "" {
+			t.Skip("isolated test database DSN is not configured")
+		}
+	}
+	t.Setenv("SQL_DSN", dsn)
+	oldDB, oldPath, oldMaster, oldRedis := model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SQLitePath, common.IsMasterNode, common.RedisEnabled = filepath.Join(t.TempDir(), "perf.db"), false, false
+	hotBuckets.Clear()
+	t.Cleanup(func() {
+		model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled = oldDB, oldPath, oldMaster, oldRedis
+		common.SetDatabaseTypes(oldType, oldLogType)
+		hotBuckets.Clear()
+	})
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.Migrator().DropTable(&model.PerfMetric{}))
+	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}))
+	versionQuery := "SELECT version()"
+	if dialect == "sqlite" {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	var version string
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database version: %s", version)
+}
+
+var (
+	summaryTestSpecialNames = []string{
+		"[按次]chat-x", "模型 带空格", "a b", "it's", "50%_off", "[按次]image-1", "what?", "chat-pro",
+	}
+	// Equal to "chat-pro" under MySQL's case-insensitive or PAD SPACE
+	// collations; see storedGroups.
+	summaryTestCaseVariants = []string{"Chat-Pro", "chat-pro "}
+	summaryTestGroups       = []string{"default", "vip", "auto", "svip", "组A", "inactive"}
+)
+
+type summaryFixture struct {
+	rng     *rand.Rand
+	dialect string
+	now     int64
+	// bucketSize gives the bucket length used at a timestamp: one setting for
+	// the whole dataset, or hourly before a switch to 5-minute buckets.
+	bucketSize func(ts int64) int64
+	names      []string
+	rows       map[bucketKey]counters
+	hot        map[bucketKey]counters
+}
+
+func newSummaryFixture(rng *rand.Rand, dialect string) *summaryFixture {
+	f := &summaryFixture{rng: rng, dialect: dialect, rows: map[bucketKey]counters{}, hot: map[bucketKey]counters{}}
+	base := time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC).Unix()
+	f.now = base + rng.Int63n(86400)
+	switch rng.Intn(4) {
+	case 0:
+		f.bucketSize = func(int64) int64 { return 60 }
+	case 1:
+		f.bucketSize = func(int64) int64 { return 300 }
+	case 2:
+		f.bucketSize = func(int64) int64 { return 3600 }
+	default:
+		switchTs := f.now - rng.Int63n(10*86400)
+		switchTs -= switchTs % 3600
+		f.bucketSize = func(ts int64) int64 {
+			if ts < switchTs {
+				return 3600
+			}
+			return 300
+		}
+	}
+	if rng.Intn(5) == 0 {
+		// The window then ends exactly on a bucket start.
+		f.now -= f.now % f.bucketSize(f.now)
+	}
+
+	pool := append(append([]string{}, summaryTestSpecialNames...), summaryTestCaseVariants...)
+	for i := range 50 {
+		pool = append(pool, fmt.Sprintf("model-%02d", i))
+	}
+	f.names = pool
+	active := rng.Perm(len(pool))[:3+rng.Intn(18)]
+	for _, i := range active {
+		for _, group := range f.storedGroups(pool[i]) {
+			f.addActivity(pool[i], group)
+		}
+	}
+	f.addHotBuckets()
+	return f
+}
+
+// storedGroups are the groups a model has rows in. MySQL's unique index on
+// (model_name, group, bucket_ts) takes the spellings of "chat-pro" for one
+// name, so there each spelling has two groups of its own. MySQL still sums
+// the spellings into one bucket, named after one of them.
+func (f *summaryFixture) storedGroups(name string) []string {
+	if f.dialect == "mysql" {
+		for i, spelling := range append([]string{"chat-pro"}, summaryTestCaseVariants...) {
+			if name == spelling {
+				return summaryTestGroups[2*i : 2*i+2]
+			}
+		}
+	}
+	return summaryTestGroups
+}
+
+func (f *summaryFixture) align(ts int64) int64 {
+	return ts - ts%f.bucketSize(ts)
+}
+
+func (f *summaryFixture) randomCounters() counters {
+	rng := f.rng
+	if rng.Intn(15) == 0 {
+		// A row with no requests. Flushes never write one, but the table
+		// allows it and the summary must ignore it the same way.
+		c := counters{}
+		if rng.Intn(2) == 0 {
+			c.successCount = rng.Int63n(3)
+			c.totalLatencyMs = rng.Int63n(5000)
+			c.outputTokens = rng.Int63n(100)
+			c.generationMs = rng.Int63n(1000)
+		}
+		return c
+	}
+	requests := 1 + rng.Int63n(40)
+	c := counters{
+		requestCount:   requests,
+		successCount:   rng.Int63n(requests + 1),
+		totalLatencyMs: requests * (50 + rng.Int63n(8000)),
+	}
+	if rng.Intn(3) > 0 {
+		c.outputTokens = rng.Int63n(requests*2000 + 1)
+		c.generationMs = rng.Int63n(requests*20000 + 1)
+	}
+	if rng.Intn(2) == 0 {
+		c.ttftCount = rng.Int63n(requests + 1)
+		c.ttftSumMs = c.ttftCount * rng.Int63n(3000)
+	}
+	return c
+}
+
+func (f *summaryFixture) addEvent(name, group string, ts int64) {
+	key := bucketKey{model: name, group: group, bucketTs: f.align(ts)}
+	current := f.rows[key]
+	value := f.randomCounters()
+	current.requestCount += value.requestCount
+	current.successCount += value.successCount
+	current.totalLatencyMs += value.totalLatencyMs
+	current.ttftSumMs += value.ttftSumMs
+	current.ttftCount += value.ttftCount
+	current.outputTokens += value.outputTokens
+	current.generationMs += value.generationMs
+	f.rows[key] = current
+}
+
+// boundaryTimes are the timestamps around every window start the summary
+// can use, the end of the window and the bucket after it.
+func (f *summaryFixture) boundaryTimes() []int64 {
+	now := time.Unix(f.now, 0)
+	var times []int64
+	for _, hours := range []int{1, 6, 24, recentSuccessHistoryHours, 24 * 30} {
+		start, _ := queryWindow(now, hours)
+		times = append(times, start-1, start, start+3599)
+	}
+	current := f.align(f.now)
+	return append(times, f.now, current, current+f.bucketSize(current))
+}
+
+func (f *summaryFixture) addActivity(name, group string) {
+	rng := f.rng
+	recentStart, _ := queryWindow(time.Unix(f.now, 0), recentSuccessHistoryHours)
+	switch rng.Intn(6) {
+	case 0:
+		// No traffic in this group.
+	case 1:
+		// Scattered over the last ten days and the next two hours.
+		for range rng.Intn(20) {
+			f.addEvent(name, group, f.now+7200-rng.Int63n(10*86400+7200))
+		}
+	case 2:
+		// Most of the recent hours, one or more buckets in each.
+		hours := 1 + rng.Intn(60)
+		share := 0.3 + 0.7*rng.Float64()
+		currentHour := f.now - f.now%3600
+		for h := range hours {
+			if rng.Float64() >= share {
+				continue
+			}
+			for range 1 + rng.Intn(2) {
+				f.addEvent(name, group, currentHour-int64(h)*3600+rng.Int63n(3600))
+			}
+		}
+	case 3:
+		for _, ts := range f.boundaryTimes() {
+			if rng.Intn(3) == 0 {
+				f.addEvent(name, group, ts)
+			}
+		}
+	case 4:
+		// Only before the seven-day status history.
+		for range 1 + rng.Intn(5) {
+			f.addEvent(name, group, recentStart-1-rng.Int63n(3*86400))
+		}
+	default:
+		// Sparse: a few hours spread over the whole history.
+		for range 1 + rng.Intn(4) {
+			f.addEvent(name, group, f.now-rng.Int63n(9*86400))
+		}
+	}
+}
+
+func (f *summaryFixture) addHotBuckets() {
+	rng := f.rng
+	keys := make([]bucketKey, 0, len(f.rows))
+	for key := range f.rows {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.model != b.model {
+			return a.model < b.model
+		}
+		if a.group != b.group {
+			return a.group < b.group
+		}
+		return a.bucketTs < b.bucketTs
+	})
+	boundaries := f.boundaryTimes()
+	hotNames := f.names
+	for range rng.Intn(30) {
+		key := bucketKey{
+			model: hotNames[rng.Intn(len(hotNames))],
+			group: summaryTestGroups[rng.Intn(len(summaryTestGroups))],
+		}
+		switch rng.Intn(5) {
+		case 0:
+			if len(keys) > 0 {
+				// Overlaps a bucket that is also in the database.
+				key = keys[rng.Intn(len(keys))]
+			}
+		case 1:
+			key.bucketTs = f.align(f.now - rng.Int63n(9*86400))
+		case 2:
+			key.bucketTs = f.align(boundaries[rng.Intn(len(boundaries))])
+		case 3:
+			key.model = "hot-only"
+			key.bucketTs = f.align(f.now - rng.Int63n(2*86400))
+		default:
+			current := f.align(f.now)
+			key.bucketTs = current + f.bucketSize(current)*rng.Int63n(3)
+		}
+		if key.bucketTs == 0 {
+			key.bucketTs = f.align(f.now)
+		}
+		f.hot[key] = f.randomCounters()
+	}
+}
+
+func (f *summaryFixture) load(t *testing.T) {
+	t.Helper()
+	require.NoError(t, model.DB.Exec("DELETE FROM perf_metrics").Error)
+	rows := make([]model.PerfMetric, 0, len(f.rows))
+	for key, value := range f.rows {
+		rows = append(rows, model.PerfMetric{
+			ModelName: key.model, Group: key.group, BucketTs: key.bucketTs,
+			RequestCount: value.requestCount, SuccessCount: value.successCount,
+			TotalLatencyMs: value.totalLatencyMs, TtftSumMs: value.ttftSumMs, TtftCount: value.ttftCount,
+			OutputTokens: value.outputTokens, GenerationMs: value.generationMs,
+		})
+	}
+	if len(rows) > 0 {
+		require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+	}
+	hotBuckets.Clear()
+	for key, value := range f.hot {
+		bucket := &atomicBucket{}
+		bucket.addCounters(value)
+		hotBuckets.Store(key, bucket)
+	}
+}
+
+func (f *summaryFixture) randomRequest() (int, []string, []string) {
+	rng := f.rng
+	hours := []int{1, 6, 24, 24, 24, 168, 720, 0, -1, 1000}[rng.Intn(10)]
+
+	var groups []string
+	switch r := rng.Intn(10); {
+	case r < 2:
+		groups = nil
+	case r == 2:
+		groups = []string{}
+	default:
+		groups = []string{}
+		for _, group := range append(summaryTestGroups, "unknown-group") {
+			if rng.Intn(2) == 0 {
+				groups = append(groups, group)
+			}
+		}
+		if len(groups) > 0 && rng.Intn(4) == 0 {
+			groups = append(groups, groups[0])
+		}
+	}
+
+	var recent []string
+	count := []int{0, 0, 1, 2, 5, 20, 50, 50, 51}[rng.Intn(9)]
+	pool := append(append([]string{}, f.names...), "", "unknown-model", "hot-only")
+	for range count {
+		recent = append(recent, pool[rng.Intn(len(pool))])
+	}
+	return hours, groups, recent
+}
+
+// sortModelTies orders models with equal request counts by name. The
+// reference sorts with sort.Slice, which leaves such ties in map order.
+func sortModelTies(models []ModelSummary) {
+	sort.SliceStable(models, func(i, j int) bool {
+		if models[i].RequestCount != models[j].RequestCount {
+			return models[i].RequestCount > models[j].RequestCount
+		}
+		return models[i].ModelName < models[j].ModelName
+	})
+}
+
+type summaryCoverage struct {
+	calls, rejected, deniedGroups, withModels, withSeries           int
+	seriesBeforeWindow, seriesAfterWindowStart, fullSeries, hotOnly int
+	caseVariantSeries                                               int
+}
+
+func (c *summaryCoverage) observe(result SummaryAllResult, err error, groups []string) {
+	c.calls++
+	if err != nil {
+		c.rejected++
+		return
+	}
+	if groups != nil && len(groups) == 0 {
+		c.deniedGroups++
+	}
+	if len(result.Models) > 0 {
+		c.withModels++
+	}
+	if len(result.RecentSuccessSeries) > 0 {
+		c.withSeries++
+	}
+	for name, points := range result.RecentSuccessSeries {
+		if points[0].Ts < result.WindowStart {
+			c.seriesBeforeWindow++
+		}
+		if points[0].Ts > result.WindowStart {
+			c.seriesAfterWindowStart++
+		}
+		if len(points) == recentSuccessSampleLimit {
+			c.fullSeries++
+		}
+		if name == "hot-only" {
+			c.hotOnly++
+		}
+		if name == summaryTestCaseVariants[0] {
+			c.caseVariantSeries++
+		}
+	}
+}
+
+// TestQuerySummaryAllMatchesReference compares the summary with the frozen
+// reference on random tables, hot buckets and requests.
+func TestQuerySummaryAllMatchesReference(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			coverage := summaryCoverage{}
+			for seed := int64(1); seed <= 40; seed++ {
+				rng := rand.New(rand.NewSource(seed))
+				fixture := newSummaryFixture(rng, dialect.name)
+				fixture.load(t)
+				now := time.Unix(fixture.now, 0)
+				for call := range 10 {
+					hours, groups, recent := fixture.randomRequest()
+					label := fmt.Sprintf("seed=%d call=%d hours=%d groups=%q recent=%q", seed, call, hours, groups, recent)
+					want, wantErr := querySummaryAllReference(now, hours, groups, recent...)
+					got, gotErr := querySummaryAll(now, hours, groups, recent)
+					coverage.observe(want, wantErr, groups)
+					if wantErr != nil {
+						require.EqualError(t, gotErr, wantErr.Error(), label)
+						continue
+					}
+					require.NoError(t, gotErr, label)
+					// The summary orders tied models by name, one of the orders
+					// the reference can return.
+					sortModelTies(want.Models)
+					require.Equal(t, want, got, label)
+					wantJSON, err := common.Marshal(want)
+					require.NoError(t, err)
+					gotJSON, err := common.Marshal(got)
+					require.NoError(t, err)
+					require.Equal(t, string(wantJSON), string(gotJSON), label)
+				}
+			}
+			t.Logf("coverage: %+v", coverage)
+			require.Positive(t, coverage.rejected)
+			require.Positive(t, coverage.deniedGroups)
+			require.Greater(t, coverage.withModels, coverage.calls/3)
+			require.Greater(t, coverage.withSeries, coverage.calls/4)
+			require.Positive(t, coverage.seriesBeforeWindow)
+			require.Positive(t, coverage.seriesAfterWindowStart)
+			require.Positive(t, coverage.fullSeries)
+			require.Positive(t, coverage.hotOnly)
+			require.Positive(t, coverage.caseVariantSeries)
+		})
+	}
+}
+
+// TestQuerySummaryAllCollationEqualSpellings stores, in the hours before the
+// window, spellings of one model that MySQL's case-insensitive collations
+// (and the PAD SPACE ones of MySQL 5.7) treat as equal, each in its own group.
+// MySQL then sums them into one bucket and names it after one spelling; the
+// reference names it after the row stored first, and so must the summary,
+// since only a bucket named exactly like a requested model is kept before the
+// window. The filler models make MySQL read the requested models through
+// idx_perf_model_group_bucket, as on a real table, which visits the rows in
+// group order rather than in the order they were stored. On SQLite and
+// PostgreSQL the spellings are different models.
+func TestQuerySummaryAllCollationEqualSpellings(t *testing.T) {
+	spellings := []struct {
+		name, group         string
+		requests, successes int64
+	}{
+		{"chat-pro", "vip", 5, 5}, {"Chat-Pro", "default", 3, 0}, {"chat-pro ", "auto", 2, 1},
+	}
+	requests := [][]string{
+		{"chat-pro"}, {"Chat-Pro"}, {"chat-pro "}, {"chat-pro", "Chat-Pro"}, {"Chat-Pro", "chat-pro "},
+		{"chat-pro ", "chat-pro", "Chat-Pro"},
+	}
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			// The order the spellings are stored in, so each one is stored first.
+			for _, order := range [][]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}} {
+				require.NoError(t, model.DB.Exec("DELETE FROM perf_metrics").Error)
+				var rows []model.PerfMetric
+				for i := range 40 {
+					for hour := range int64(48) {
+						for _, group := range []string{"default", "vip"} {
+							rows = append(rows, model.PerfMetric{
+								ModelName: fmt.Sprintf("filler-%02d", i), Group: group, BucketTs: currentHour - hour*3600,
+								RequestCount: 1, SuccessCount: 1, TotalLatencyMs: 100,
+							})
+						}
+					}
+				}
+				for _, i := range order {
+					s := spellings[i]
+					for hour := int64(1); hour <= 5; hour++ {
+						rows = append(rows, model.PerfMetric{
+							ModelName: s.name, Group: s.group, BucketTs: currentHour - hour*3600,
+							RequestCount: s.requests, SuccessCount: s.successes, TotalLatencyMs: 100 * s.requests,
+						})
+					}
+				}
+				rows = append(rows, model.PerfMetric{
+					ModelName: "chat-pro", Group: "vip", BucketTs: currentHour,
+					RequestCount: 2, SuccessCount: 2, TotalLatencyMs: 200,
+				})
+				require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+				switch dialect.name {
+				case "mysql":
+					require.NoError(t, model.DB.Exec("ANALYZE TABLE perf_metrics").Error)
+				case "postgres":
+					require.NoError(t, model.DB.Exec("ANALYZE perf_metrics").Error)
+				}
+				for _, hours := range []int{1, 3} {
+					for _, groups := range [][]string{nil, {"default", "vip", "auto"}, {"vip", "auto"}} {
+						for _, recent := range requests {
+							label := fmt.Sprintf("order=%v hours=%d groups=%q recent=%q", order, hours, groups, recent)
+							want, err := querySummaryAllReference(now, hours, groups, recent...)
+							require.NoError(t, err, label)
+							got, err := querySummaryAll(now, hours, groups, recent)
+							require.NoError(t, err, label)
+							sortModelTies(want.Models)
+							require.Equal(t, want, got, label)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// statementCounter counts the statements gorm runs on model.DB and the rows
+// they return; gorm traces every statement once, Raw(...).Scan included.
+type statementCounter struct {
+	logger.Interface
+	statements atomic.Int64
+	rows       atomic.Int64
+}
+
+func (c *statementCounter) LogMode(logger.LogLevel) logger.Interface { return c }
+
+func (c *statementCounter) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	_, rows := fc()
+	c.statements.Add(1)
+	c.rows.Add(max(rows, 0))
+}
+
+func countStatements(fn func()) (statements int64, rows int64) {
+	counter := &statementCounter{Interface: logger.Discard}
+	db := model.DB
+	model.DB = db.Session(&gorm.Session{Logger: counter})
+	defer func() { model.DB = db }()
+	fn()
+	return counter.statements.Load(), counter.rows.Load()
+}
+
+// TestQuerySummaryAllStatementCount pins the summary to at most two
+// statements however many models ask for their status history.
+func TestQuerySummaryAllStatementCount(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			rng := rand.New(rand.NewSource(7))
+			names := make([]string, 0, MaxRecentModels)
+			var rows []model.PerfMetric
+			for i := range MaxRecentModels + 10 {
+				name := fmt.Sprintf("[按次]model-%02d", i)
+				if i < MaxRecentModels {
+					names = append(names, name)
+				}
+				// From one active hour in twenty to nine in ten, over ten days.
+				share := 0.05 + 0.85*float64(i)/float64(MaxRecentModels+10)
+				for hour := range int64(240) {
+					if rng.Float64() >= share {
+						continue
+					}
+					for _, group := range []string{"default", "vip", "inactive"} {
+						requests := 1 + rng.Int63n(20)
+						rows = append(rows, model.PerfMetric{
+							ModelName: name, Group: group, BucketTs: currentHour - hour*3600,
+							RequestCount: requests, SuccessCount: rng.Int63n(requests + 1), TotalLatencyMs: requests * 900,
+						})
+					}
+				}
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+			groups := []string{"default", "vip"}
+
+			for _, tc := range []struct {
+				name       string
+				groups     []string
+				recent     []string
+				statements int64
+				history    bool
+			}{
+				{"pricing page", groups, names, 2, true},
+				{"every group", nil, names, 2, true},
+				{"dashboard", groups, nil, 1, false},
+				{"only empty names", groups, []string{"", ""}, 1, false},
+				{"no allowed group", []string{}, names, 0, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var want, got SummaryAllResult
+					var wantErr, gotErr error
+					wantStatements, wantRows := countStatements(func() {
+						want, wantErr = querySummaryAllReference(now, 24, tc.groups, tc.recent...)
+					})
+					gotStatements, gotRows := countStatements(func() {
+						got, gotErr = querySummaryAll(now, 24, tc.groups, tc.recent)
+					})
+					require.NoError(t, wantErr)
+					require.NoError(t, gotErr)
+					sortModelTies(want.Models)
+					require.Equal(t, want, got)
+					t.Logf("statements %d -> %d, rows %d -> %d", wantStatements, gotStatements, wantRows, gotRows)
+					require.Equal(t, tc.statements, gotStatements)
+					require.LessOrEqual(t, gotRows, wantRows)
+					if tc.history {
+						require.NotEmpty(t, got.RecentSuccessSeries)
+						require.Less(t, gotRows, wantRows)
+					}
+				})
+			}
+		})
+	}
+}
+
+// recordStatementTexts collects the distinct SQL texts, with placeholders,
+// of the queries model.DB runs from now until the test ends: the texts gorm
+// prepares a statement for.
+func recordStatementTexts(t *testing.T) map[string]struct{} {
+	t.Helper()
+	var mu sync.Mutex
+	texts := map[string]struct{}{}
+	record := func(tx *gorm.DB) {
+		mu.Lock()
+		texts[tx.Statement.SQL.String()] = struct{}{}
+		mu.Unlock()
+	}
+	callbacks := model.DB.Callback()
+	require.NoError(t, callbacks.Query().After("gorm:query").Register("test:record_text", record))
+	require.NoError(t, callbacks.Row().After("gorm:row").Register("test:record_text", record))
+	t.Cleanup(func() {
+		require.NoError(t, callbacks.Query().Remove("test:record_text"))
+		require.NoError(t, callbacks.Row().Remove("test:record_text"))
+	})
+	return texts
+}
+
+// preparedStatementCount is the number of SQL texts gorm keeps a prepared
+// statement for, or -1 when model.DB does not prepare statements
+// (PostgreSQL, which runs with the simple protocol).
+func preparedStatementCount() int {
+	prepared, ok := model.DB.ConnPool.(*gorm.PreparedStmtDB)
+	if !ok {
+		return -1
+	}
+	prepared.Mux.RLock()
+	defer prepared.Mux.RUnlock()
+	return len(prepared.Stmts)
+}
+
+// TestQuerySummaryAllStatementTexts bounds the number of distinct statements
+// the summary sends for any number of requested models. MySQL and SQLite run
+// with prepared statements: gorm keeps one for every SQL text it has seen and
+// never drops it, and MySQL holds it on every connection that ran it, so a
+// text for every list length would pile up (MySQL refuses new ones past
+// max_prepared_stmt_count).
+func TestQuerySummaryAllStatementTexts(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			rng := rand.New(rand.NewSource(11))
+			names := make([]string, 0, MaxRecentModels)
+			var rows []model.PerfMetric
+			for i := range MaxRecentModels {
+				name := fmt.Sprintf("model-%02d", i)
+				names = append(names, name)
+				// The last ten models are busy every hour, so their status series
+				// starts inside the window and they read nothing before it.
+				share := float64(i+1) / float64(MaxRecentModels-10)
+				for hour := range int64(240) {
+					if rng.Float64() >= share {
+						continue
+					}
+					requests := 1 + rng.Int63n(20)
+					rows = append(rows, model.PerfMetric{
+						ModelName: name, Group: "default", BucketTs: currentHour - hour*3600,
+						RequestCount: requests, SuccessCount: rng.Int63n(requests + 1), TotalLatencyMs: requests * 900,
+					})
+				}
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+
+			preparedBefore := preparedStatementCount()
+			texts := recordStatementTexts(t)
+			// Every batch size, with all, some and none of the models reading
+			// buckets before the window.
+			for count := 1; count <= MaxRecentModels; count++ {
+				for _, batch := range [][]string{names[:count], names[MaxRecentModels-count:]} {
+					_, err := querySummaryAll(now, 24, []string{"default", "vip"}, batch)
+					require.NoError(t, err)
+				}
+			}
+			preparedAfter := preparedStatementCount()
+			t.Logf("distinct statements: %d, prepared statements: %d -> %d", len(texts), preparedBefore, preparedAfter)
+			// The status history padded to three lengths, and the buckets
+			// without models before the window or padded to the same three.
+			require.LessOrEqual(t, len(texts), 7)
+			if preparedBefore >= 0 {
+				require.LessOrEqual(t, preparedAfter-preparedBefore, 7)
+			}
+		})
+	}
+}
+
+// logEntries keeps every line a gorm logger prints.
+type logEntries struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+func (l *logEntries) Printf(format string, args ...any) {
+	l.mu.Lock()
+	l.entries = append(l.entries, fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+}
+
+// TestQuerySummaryAllSlowLogLines checks what the SQL log prints for the
+// summary's statements when they are slow: each one cut to about a kilobyte
+// (the status history of fifty models is over 20 KB of SQL), and without the
+// values, as for every other statement while DEBUG is off.
+func TestQuerySummaryAllSlowLogLines(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			names := make([]string, 0, MaxRecentModels)
+			var rows []model.PerfMetric
+			for i := range MaxRecentModels {
+				name := fmt.Sprintf("logged-model-%02d", i)
+				names = append(names, name)
+				for hour := int64(0); hour < 72; hour += 1 + int64(i%5) {
+					rows = append(rows, model.PerfMetric{
+						ModelName: name, Group: "default", BucketTs: currentHour - hour*3600,
+						RequestCount: 3, SuccessCount: 2, TotalLatencyMs: 900,
+					})
+				}
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+
+			// The SQL log as model.InitDB sets it up while DEBUG is off, with
+			// every statement counted as slow.
+			lines := &logEntries{}
+			db := model.DB
+			model.DB = db.Session(&gorm.Session{Logger: logger.New(lines, logger.Config{
+				SlowThreshold:        time.Nanosecond,
+				LogLevel:             logger.Warn,
+				ParameterizedQueries: true,
+			})})
+			defer func() { model.DB = db }()
+			_, err := querySummaryAll(now, 24, []string{"default", "vip", "auto"}, names)
+			require.NoError(t, err)
+
+			require.Len(t, lines.entries, 2)
+			for _, entry := range lines.entries {
+				t.Logf("logged %d bytes, values shown: %v: %.120s", len(entry), strings.Contains(entry, "logged-model-"), entry)
+				require.LessOrEqual(t, len(entry), 1400)
+				require.NotContains(t, entry, "logged-model-")
+			}
+		})
+	}
+}
+
+// useSummaryCache empties the summary cache, gives it a clock the test moves,
+// and points model.DB, for the rest of the test, at one handle that counts
+// statements. The handle stays the same, so the cache can answer from it.
+func useSummaryCache(t *testing.T) (counter *statementCounter, clock *time.Time) {
+	t.Helper()
+	clearSummaryCache := func() {
+		summaryCacheMu.Lock()
+		clear(summaryCache)
+		summaryCacheMu.Unlock()
+	}
+	clearSummaryCache()
+	start := time.Now()
+	clock = &start
+	previousNow, previousDB := summaryCacheNow, model.DB
+	summaryCacheNow = func() time.Time { return *clock }
+	counter = &statementCounter{Interface: logger.Discard}
+	model.DB = model.DB.Session(&gorm.Session{Logger: counter})
+	t.Cleanup(func() {
+		summaryCacheNow, model.DB = previousNow, previousDB
+		clearSummaryCache()
+	})
+	return counter, clock
+}
+
+func seedSummaryCacheRows(t *testing.T) {
+	t.Helper()
+	ts := time.Now().Add(-2 * time.Hour).Unix()
+	require.NoError(t, model.DB.Create(&[]model.PerfMetric{
+		{ModelName: "chat", Group: "default", BucketTs: ts, RequestCount: 4, SuccessCount: 4, TotalLatencyMs: 400},
+		{ModelName: "chat", Group: "vip", BucketTs: ts, RequestCount: 4, SuccessCount: 0, TotalLatencyMs: 800},
+		{ModelName: "vip-only", Group: "vip", BucketTs: ts, RequestCount: 2, SuccessCount: 1, TotalLatencyMs: 200},
+	}).Error)
+}
+
+// TestQuerySummaryAllCachedSharesOnlyEqualRequests: requests share a summary
+// exactly when they ask for the same hours, groups and models.
+func TestQuerySummaryAllCachedSharesOnlyEqualRequests(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, _ := useSummaryCache(t)
+	statementsOf := func(fn func()) int64 {
+		before := counter.statements.Load()
+		fn()
+		return counter.statements.Load() - before
+	}
+	query := func(hours int, groups []string, recent ...string) SummaryAllResult {
+		t.Helper()
+		result, err := QuerySummaryAllCached(hours, groups, recent...)
+		require.NoError(t, err)
+		return result
+	}
+
+	var first SummaryAllResult
+	require.Equal(t, int64(2), statementsOf(func() { first = query(24, []string{"default", "vip"}, "chat", "vip-only") }))
+	require.Len(t, first.Models, 2)
+	for _, same := range []func() SummaryAllResult{
+		func() SummaryAllResult { return query(24, []string{"default", "vip"}, "chat", "vip-only") },
+		// The same set of groups, in another order and repeated.
+		func() SummaryAllResult { return query(24, []string{"vip", "default", "vip"}, "chat", "vip-only") },
+		// Empty and repeated names, which the summary leaves out.
+		func() SummaryAllResult { return query(24, []string{"default", "vip"}, "", "chat", "vip-only", "chat") },
+	} {
+		var again SummaryAllResult
+		require.Equal(t, int64(0), statementsOf(func() { again = same() }))
+		require.Equal(t, first, again)
+	}
+
+	// Other groups are never answered from a summary of these.
+	var defaultOnly, every SummaryAllResult
+	require.Equal(t, int64(2), statementsOf(func() { defaultOnly = query(24, []string{"default"}, "chat", "vip-only") }))
+	require.Len(t, defaultOnly.Models, 1)
+	require.Equal(t, 100.0, defaultOnly.Models[0].SuccessRate)
+	require.NotContains(t, defaultOnly.RecentSuccessSeries, "vip-only")
+	require.Equal(t, int64(2), statementsOf(func() { every = query(24, nil, "chat", "vip-only") }))
+	require.Equal(t, first.Models, every.Models)
+	// No group allowed: nothing to read, nothing kept.
+	var none SummaryAllResult
+	require.Equal(t, int64(0), statementsOf(func() { none = query(24, []string{}, "chat", "vip-only") }))
+	require.Empty(t, none.Models)
+	require.Equal(t, int64(2), statementsOf(func() { query(24, []string{"default"}, "vip-only", "chat") }), "another order of models")
+	require.Equal(t, int64(2), statementsOf(func() { query(6, []string{"default", "vip"}, "chat", "vip-only") }), "other hours")
+	require.Equal(t, int64(1), statementsOf(func() { query(24, []string{"default", "vip"}) }), "no models")
+
+	// A summary read from another database handle is not used.
+	model.DB = model.DB.Session(&gorm.Session{Logger: counter})
+	require.Equal(t, int64(2), statementsOf(func() { query(24, []string{"default", "vip"}, "chat", "vip-only") }))
+}
+
+// TestQuerySummaryAllCachedExpires: a summary is read again once it is
+// summaryCacheTTL old, and sees what was recorded since.
+func TestQuerySummaryAllCachedExpires(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, clock := useSummaryCache(t)
+	groups := []string{"default", "vip"}
+
+	first, err := QuerySummaryAllCached(24, groups, "chat")
+	require.NoError(t, err)
+	require.Equal(t, int64(8), first.Models[0].RequestCount)
+	Record(Sample{Model: "chat", Group: "default", LatencyMs: 100, Success: true})
+
+	*clock = clock.Add(summaryCacheTTL - time.Second)
+	cached, err := QuerySummaryAllCached(24, groups, "chat")
+	require.NoError(t, err)
+	require.Equal(t, first, cached)
+	require.Equal(t, int64(2), counter.statements.Load())
+
+	*clock = clock.Add(time.Second)
+	fresh, err := QuerySummaryAllCached(24, groups, "chat")
+	require.NoError(t, err)
+	require.Equal(t, int64(4), counter.statements.Load())
+	require.Equal(t, int64(9), fresh.Models[0].RequestCount)
+}
+
+// TestQuerySummaryAllCachedKeepsNoFailure: rejected and failed requests are
+// answered as QuerySummaryAll answers them, and not kept.
+func TestQuerySummaryAllCachedKeepsNoFailure(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	useSummaryCache(t)
+
+	_, err := QuerySummaryAllCached(24, nil, make([]string, MaxRecentModels+1)...)
+	require.EqualError(t, err, "Invalid parameters")
+
+	require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics", "perf_metrics_away"))
+	_, err = QuerySummaryAllCached(24, nil, "chat")
+	require.Error(t, err)
+	require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics_away", "perf_metrics"))
+	result, err := QuerySummaryAllCached(24, nil, "chat")
+	require.NoError(t, err)
+	require.Len(t, result.Models, 2)
+}
+
+// TestQuerySummaryAllCachedReadsOnceForConcurrentRequests: requests arriving
+// together for a summary not yet kept wait for one reading.
+func TestQuerySummaryAllCachedReadsOnceForConcurrentRequests(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, _ := useSummaryCache(t)
+
+	results := make([]SummaryAllResult, 16)
+	errs := make([]error, len(results))
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = QuerySummaryAllCached(24, []string{"vip", "default"}, "chat", "vip-only")
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(2), counter.statements.Load())
+	for _, result := range results[1:] {
+		require.Equal(t, results[0], result)
+	}
+}
+
+// TestQuerySummaryAllCachedHoldsBoundedEntries: the cache holds at most
+// summaryCacheMaxEntries summaries.
+func TestQuerySummaryAllCachedHoldsBoundedEntries(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, _ := useSummaryCache(t)
+
+	for i := range summaryCacheMaxEntries + 10 {
+		_, err := QuerySummaryAllCached(24, nil, fmt.Sprintf("model-%d", i))
+		require.NoError(t, err)
+		summaryCacheMu.Lock()
+		held := len(summaryCache)
+		summaryCacheMu.Unlock()
+		require.LessOrEqual(t, held, summaryCacheMaxEntries)
+	}
+	// The latest is still held, the first one gave way.
+	before := counter.statements.Load()
+	_, err := QuerySummaryAllCached(24, nil, fmt.Sprintf("model-%d", summaryCacheMaxEntries+9))
+	require.NoError(t, err)
+	require.Equal(t, before, counter.statements.Load())
+	_, err = QuerySummaryAllCached(24, nil, "model-0")
+	require.NoError(t, err)
+	require.Greater(t, counter.statements.Load(), before)
+}
+
+// TestQuerySummaryAllCachedSkipsLongNames: a request naming a model longer
+// than summaryCacheMaxNameBytes gets the same summary, read every time and
+// never kept; a name of exactly that length is still kept.
+func TestQuerySummaryAllCachedSkipsLongNames(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, _ := useSummaryCache(t)
+	held := func() int {
+		summaryCacheMu.Lock()
+		defer summaryCacheMu.Unlock()
+		return len(summaryCache)
+	}
+
+	long := strings.Repeat("x", summaryCacheMaxNameBytes+1)
+	want, err := QuerySummaryAll(24, nil, "chat", long)
+	require.NoError(t, err)
+	for range 2 {
+		before := counter.statements.Load()
+		result, err := QuerySummaryAllCached(24, nil, "chat", long)
+		require.NoError(t, err)
+		// window_end is the second it was read in; the rest must match.
+		require.Equal(t, want.Summary, result.Summary)
+		require.Equal(t, want.Models, result.Models)
+		require.Equal(t, want.RecentSuccessSeries, result.RecentSuccessSeries)
+		require.Equal(t, int64(2), counter.statements.Load()-before)
+	}
+	require.Zero(t, held())
+
+	edge := strings.Repeat("x", summaryCacheMaxNameBytes)
+	_, err = QuerySummaryAllCached(24, nil, "chat", edge)
+	require.NoError(t, err)
+	require.Equal(t, 1, held())
+	before := counter.statements.Load()
+	_, err = QuerySummaryAllCached(24, nil, "chat", edge)
+	require.NoError(t, err)
+	require.Equal(t, before, counter.statements.Load())
+}
