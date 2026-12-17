@@ -105,6 +105,22 @@ type PerfMetricSince struct {
 	StartTs   int64
 }
 
+// perfMetricListSizes are the lengths the per-model lists of the summary
+// statements are padded to, with entries that match nothing. MySQL and SQLite
+// run with prepared statements: gorm keeps one for every SQL text it has seen
+// and MySQL holds it on every connection that ran it, so the summary sticks to
+// a few texts rather than one for every number of models.
+var perfMetricListSizes = [...]int{10, 25, 50}
+
+func perfMetricListSize(n int) int {
+	for _, size := range perfMetricListSizes {
+		if n <= size {
+			return size
+		}
+	}
+	return n
+}
+
 // GetPerfMetricsSummaryBuckets returns the (model, bucket) sums of every model
 // within [startTs, endTs], plus those of each model in earlier from its
 // StartTs up to startTs, in one statement. The two parts cover different
@@ -134,11 +150,16 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 		// through idx_perf_model_group_bucket, in group order, so it takes the
 		// name from the row with the smallest id itself.
 		query.WriteString(" UNION ALL SELECT first_row.model_name, earlier_sums.bucket_ts, earlier_sums.request_count, earlier_sums.success_count, earlier_sums.total_latency_ms, earlier_sums.output_tokens, earlier_sums.generation_ms FROM (SELECT MIN(id) AS first_id, bucket_ts, " + sums + "(")
-		for i, since := range earlier {
+		for i := range perfMetricListSize(len(earlier)) {
 			if i > 0 {
 				query.WriteString(" OR ")
 			}
 			query.WriteString("(model_name = ? AND bucket_ts >= ? AND bucket_ts < ?)")
+			// Padding asks for the empty range [startTs, startTs).
+			since := PerfMetricSince{ModelName: earlier[0].ModelName, StartTs: startTs}
+			if i < len(earlier) {
+				since = earlier[i]
+			}
 			args = append(args, since.ModelName, since.StartTs, startTs)
 		}
 		query.WriteString(")" + groupFilter + grouped + ") AS earlier_sums JOIN perf_metrics AS first_row ON first_row.id = earlier_sums.first_id")
@@ -173,14 +194,20 @@ func GetRecentPerfMetricSuccessHours(names []string, startTs int64, endTs int64,
 		groupFilter = " AND " + commonGroupCol + " IN ?"
 	}
 	var query strings.Builder
-	args := make([]any, 0, len(names)*4)
-	for i, name := range names {
+	size := perfMetricListSize(len(names))
+	args := make([]any, 0, size*4)
+	for i := range size {
 		if i > 0 {
 			query.WriteString(" UNION ALL ")
 		}
 		fmt.Fprintf(&query, "SELECT * FROM (SELECT %d AS model_index, %s AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count FROM perf_metrics WHERE model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0%s GROUP BY model_name, %s ORDER BY bucket_ts DESC LIMIT %d) AS recent_%d",
 			i, hourBucket, groupFilter, hourBucket, limit, i)
-		args = append(args, name, startTs, endTs)
+		if i < len(names) {
+			args = append(args, names[i], startTs, endTs)
+		} else {
+			// Padding asks for the empty range [endTs+1, endTs].
+			args = append(args, names[0], endTs+1, endTs)
+		}
 		if groups != nil {
 			args = append(args, groups)
 		}

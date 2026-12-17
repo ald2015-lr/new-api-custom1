@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -797,6 +798,97 @@ func TestQuerySummaryAllStatementCount(t *testing.T) {
 						require.Less(t, gotRows, wantRows)
 					}
 				})
+			}
+		})
+	}
+}
+
+// recordStatementTexts collects the distinct SQL texts, with placeholders,
+// of the queries model.DB runs from now until the test ends: the texts gorm
+// prepares a statement for.
+func recordStatementTexts(t *testing.T) map[string]struct{} {
+	t.Helper()
+	var mu sync.Mutex
+	texts := map[string]struct{}{}
+	record := func(tx *gorm.DB) {
+		mu.Lock()
+		texts[tx.Statement.SQL.String()] = struct{}{}
+		mu.Unlock()
+	}
+	callbacks := model.DB.Callback()
+	require.NoError(t, callbacks.Query().After("gorm:query").Register("test:record_text", record))
+	require.NoError(t, callbacks.Row().After("gorm:row").Register("test:record_text", record))
+	t.Cleanup(func() {
+		require.NoError(t, callbacks.Query().Remove("test:record_text"))
+		require.NoError(t, callbacks.Row().Remove("test:record_text"))
+	})
+	return texts
+}
+
+// preparedStatementCount is the number of SQL texts gorm keeps a prepared
+// statement for, or -1 when model.DB does not prepare statements
+// (PostgreSQL, which runs with the simple protocol).
+func preparedStatementCount() int {
+	prepared, ok := model.DB.ConnPool.(*gorm.PreparedStmtDB)
+	if !ok {
+		return -1
+	}
+	prepared.Mux.RLock()
+	defer prepared.Mux.RUnlock()
+	return len(prepared.Stmts)
+}
+
+// TestQuerySummaryAllStatementTexts bounds the number of distinct statements
+// the summary sends for any number of requested models. MySQL and SQLite run
+// with prepared statements: gorm keeps one for every SQL text it has seen and
+// never drops it, and MySQL holds it on every connection that ran it, so a
+// text for every list length would pile up (MySQL refuses new ones past
+// max_prepared_stmt_count).
+func TestQuerySummaryAllStatementTexts(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			currentHour := now.Unix() - now.Unix()%3600
+			rng := rand.New(rand.NewSource(11))
+			names := make([]string, 0, MaxRecentModels)
+			var rows []model.PerfMetric
+			for i := range MaxRecentModels {
+				name := fmt.Sprintf("model-%02d", i)
+				names = append(names, name)
+				// The last ten models are busy every hour, so their status series
+				// starts inside the window and they read nothing before it.
+				share := float64(i+1) / float64(MaxRecentModels-10)
+				for hour := range int64(240) {
+					if rng.Float64() >= share {
+						continue
+					}
+					requests := 1 + rng.Int63n(20)
+					rows = append(rows, model.PerfMetric{
+						ModelName: name, Group: "default", BucketTs: currentHour - hour*3600,
+						RequestCount: requests, SuccessCount: rng.Int63n(requests + 1), TotalLatencyMs: requests * 900,
+					})
+				}
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+
+			preparedBefore := preparedStatementCount()
+			texts := recordStatementTexts(t)
+			// Every batch size, with all, some and none of the models reading
+			// buckets before the window.
+			for count := 1; count <= MaxRecentModels; count++ {
+				for _, batch := range [][]string{names[:count], names[MaxRecentModels-count:]} {
+					_, err := querySummaryAll(now, 24, []string{"default", "vip"}, batch)
+					require.NoError(t, err)
+				}
+			}
+			preparedAfter := preparedStatementCount()
+			t.Logf("distinct statements: %d, prepared statements: %d -> %d", len(texts), preparedBefore, preparedAfter)
+			// The status history padded to three lengths, and the buckets
+			// without models before the window or padded to the same three.
+			require.LessOrEqual(t, len(texts), 7)
+			if preparedBefore >= 0 {
+				require.LessOrEqual(t, preparedAfter-preparedBefore, 7)
 			}
 		})
 	}
