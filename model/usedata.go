@@ -55,6 +55,11 @@ func UpdateQuotaData() {
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
 
+// quotaDataSaveLock 让同一时间只有一次保存在写库（定时保存和停机前的保存）。
+// 两次保存同时写同一个键时，可能都没找到行、各插入一行，之后每次保存都会把
+// 增量加到这两行上，看板上就多算了。
+var quotaDataSaveLock sync.Mutex
+
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
@@ -105,35 +110,40 @@ func LogQuotaData(params QuotaDataLogParams) {
 	logQuotaDataCache(quotaData)
 }
 
+// SaveQuotaDataCache 把缓存的看板数据写入 quota_data。先在 CacheQuotaDataLock 下
+// 取走整个缓存、换上空的，再不持有这把锁写库：每个计费请求结束时都要调用
+// LogQuotaData，数据库往返慢时一次保存要几十秒，不能让请求等它。取走的条目
+// 只在这里用：LogQuotaData 每次新建一个 *QuotaData，只会合并到当前缓存里的条目。
+//
+// 每个键先执行一次 UPDATE（和原来相同的条件和增量），没有匹配到行才 INSERT，
+// 不再先 SELECT；两条语句都是单条语句，不包 gorm 的默认事务。UPDATE 出错时
+// 记日志并丢弃这个键的增量（和原来一样），不再接着 INSERT，免得行已存在时
+// 插入重复的行；INSERT 出错和原来一样不记日志、丢弃增量。
 func SaveQuotaDataCache() {
+	quotaDataSaveLock.Lock()
+	defer quotaDataSaveLock.Unlock()
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
-		}
-	}
+	cache := CacheQuotaData
 	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+	size := len(cache)
+	db := DB.Session(&gorm.Session{SkipDefaultTransaction: true})
+	for _, quotaData := range cache {
+		found, err := increaseQuotaData(db, quotaData)
+		if err != nil || found {
+			continue
+		}
+		db.Table("quota_data").Create(quotaData)
+	}
 	common.SysLog(common.LogText("saved dashboard data, %d records", size))
 }
 
-func increaseQuotaData(quotaData *QuotaData) {
-	err := DB.Table("quota_data").
+// increaseQuotaData 把 quotaData 加到同一个键的每一行上（一个键有多行时每行都加，
+// 和原来一样），返回是否有这样的行。MySQL 驱动默认（没有 clientFoundRows）返回
+// 实际改变的行数，PostgreSQL 和 SQLite 返回匹配的行数；缓存条目的 Count 至少是 1，
+// count 列每次都会改变，所以三种数据库上都等于匹配的行数。
+func increaseQuotaData(db *gorm.DB, quotaData *QuotaData) (bool, error) {
+	result := db.Table("quota_data").
 		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
 			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
 		Updates(map[string]any{
@@ -142,10 +152,12 @@ func increaseQuotaData(quotaData *QuotaData) {
 			"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
 			"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
 			"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-		}).Error
-	if err != nil {
-		common.SysLog(common.LogText("increaseQuotaData error: %s", err))
+		})
+	if result.Error != nil {
+		common.SysLog(common.LogText("increaseQuotaData error: %s", result.Error))
+		return false, result.Error
 	}
+	return result.RowsAffected > 0, nil
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
