@@ -1,10 +1,20 @@
 package model
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func seedFlowQuotaData(t *testing.T, quotaData QuotaData) {
@@ -190,4 +200,444 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 	require.Equal(t, 60, rows[0].TokenUsed)
 	require.Equal(t, "default", rows[1].UseGroup)
 	require.Equal(t, 25, rows[1].Quota)
+}
+
+// quotaDataTestDB is a database with an empty quota_data table that DB points
+// at during a test. It records the statements run on it and can stop one
+// before it runs until the test lets it go on.
+type quotaDataTestDB struct {
+	mu         sync.Mutex
+	statements []quotaDataStatement
+	hold       *quotaDataHold
+}
+
+type quotaDataStatement struct {
+	SQL           string // with its values filled in
+	InTransaction bool
+}
+
+// quotaDataHold stops the next statement of its kind: "query", "update",
+// "create", or "" for any.
+type quotaDataHold struct {
+	kind    string
+	reached chan struct{}
+	release chan struct{}
+}
+
+// useQuotaDataTestDB opens dialect's database the way the server opens it:
+// SQLite in a temporary file, or the database TEST_MYSQL_DSN or
+// TEST_POSTGRES_DSN names, which must not have a quota_data table because the
+// test drops the one it creates.
+func useQuotaDataTestDB(t *testing.T, dialect string) *quotaDataTestDB {
+	t.Helper()
+	envName := "TEST_" + strings.ToUpper(dialect) + "_DSN"
+	if dialect == "sqlite" {
+		previousPath := common.SQLitePath
+		common.SQLitePath = filepath.Join(t.TempDir(), "quota-data.db")
+		t.Cleanup(func() { common.SQLitePath = previousPath })
+		envName = "TEST_QUOTA_DATA_SQLITE_DSN"
+		t.Setenv(envName, "local")
+	}
+	if os.Getenv(envName) == "" {
+		t.Skipf("%s is not configured", envName)
+	}
+	db, _, err := chooseDB(envName, false)
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	var version string
+	versionQuery := "SELECT version()"
+	if dialect == "sqlite" {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database version: %s", version)
+	require.False(t, db.Migrator().HasTable(&QuotaData{}), "%s must name a database without a quota_data table", envName)
+	require.NoError(t, db.AutoMigrate(&QuotaData{}))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&QuotaData{})) })
+
+	testDB := &quotaDataTestDB{}
+	callbacks := db.Callback()
+	require.NoError(t, callbacks.Query().Before("gorm:query").Register("test:hold_quota_data", testDB.holdBefore("query")))
+	require.NoError(t, callbacks.Update().Before("gorm:update").Register("test:hold_quota_data", testDB.holdBefore("update")))
+	require.NoError(t, callbacks.Create().Before("gorm:create").Register("test:hold_quota_data", testDB.holdBefore("create")))
+	// Recorded before gorm's default transaction, if any, commits.
+	require.NoError(t, callbacks.Query().After("gorm:query").Register("test:record_quota_data", testDB.record))
+	require.NoError(t, callbacks.Update().After("gorm:update").Before("gorm:commit_or_rollback_transaction").Register("test:record_quota_data", testDB.record))
+	require.NoError(t, callbacks.Create().After("gorm:create").Before("gorm:commit_or_rollback_transaction").Register("test:record_quota_data", testDB.record))
+	require.NoError(t, callbacks.Delete().After("gorm:delete").Before("gorm:commit_or_rollback_transaction").Register("test:record_quota_data", testDB.record))
+	require.NoError(t, callbacks.Row().After("gorm:row").Register("test:record_quota_data", testDB.record))
+	require.NoError(t, callbacks.Raw().After("gorm:raw").Register("test:record_quota_data", testDB.record))
+
+	previousDB := DB
+	DB = db
+	t.Cleanup(func() {
+		DB = previousDB
+		CacheQuotaDataLock.Lock()
+		CacheQuotaData = make(map[string]*QuotaData)
+		CacheQuotaDataLock.Unlock()
+	})
+	return testDB
+}
+
+// reset empties quota_data, the dashboard cache and the statement record.
+func (d *quotaDataTestDB) reset(t *testing.T) {
+	t.Helper()
+	require.NoError(t, DB.Exec("DELETE FROM quota_data").Error)
+	CacheQuotaDataLock.Lock()
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+	d.takeStatements()
+}
+
+func (d *quotaDataTestDB) record(tx *gorm.DB) {
+	_, inTransaction := tx.Statement.ConnPool.(gorm.TxCommitter)
+	statement := quotaDataStatement{
+		SQL:           tx.Dialector.Explain(tx.Statement.SQL.String(), tx.Statement.Vars...),
+		InTransaction: inTransaction,
+	}
+	d.mu.Lock()
+	d.statements = append(d.statements, statement)
+	d.mu.Unlock()
+}
+
+func (d *quotaDataTestDB) takeStatements() []quotaDataStatement {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	statements := d.statements
+	d.statements = nil
+	return statements
+}
+
+func (d *quotaDataTestDB) holdBefore(kind string) func(*gorm.DB) {
+	return func(*gorm.DB) {
+		d.mu.Lock()
+		hold := d.hold
+		if hold != nil && hold.kind != "" && hold.kind != kind {
+			hold = nil
+		}
+		if hold != nil {
+			d.hold = nil
+		}
+		d.mu.Unlock()
+		if hold != nil {
+			close(hold.reached)
+			<-hold.release
+		}
+	}
+}
+
+// holdNext stops the next statement of kind before it runs: reached is closed
+// when one is stopped, and release lets it run.
+func (d *quotaDataTestDB) holdNext(t *testing.T, kind string) (reached <-chan struct{}, release func()) {
+	hold := &quotaDataHold{kind: kind, reached: make(chan struct{}), release: make(chan struct{})}
+	d.mu.Lock()
+	d.hold = hold
+	d.mu.Unlock()
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			d.mu.Lock()
+			if d.hold == hold {
+				d.hold = nil
+			}
+			d.mu.Unlock()
+			close(hold.release)
+		})
+	}
+	t.Cleanup(release)
+	return hold.reached, release
+}
+
+// quotaDataStepDone reports whether done is closed within a time only a
+// deadlock exceeds.
+func quotaDataStepDone(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	case <-time.After(10 * time.Second):
+		return false
+	}
+}
+
+// saveQuotaDataCacheUpstream is upstream's SaveQuotaDataCache, kept unchanged
+// as the reference for the rows SaveQuotaDataCache writes: under
+// CacheQuotaDataLock, for each cached key a SELECT, then an UPDATE adding the
+// cached values to every row with that key, or an INSERT, each in gorm's
+// default transaction. It does not log.
+func saveQuotaDataCacheUpstream() {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	for _, quotaData := range CacheQuotaData {
+		quotaDataDB := &QuotaData{}
+		DB.Table("quota_data").
+			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
+				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+			First(quotaDataDB)
+		if quotaDataDB.Id > 0 {
+			DB.Table("quota_data").
+				Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
+					quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+				Updates(map[string]any{
+					"count":                 gorm.Expr("count + ?", quotaData.Count),
+					"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
+					"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
+					"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
+					"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
+				})
+		} else {
+			DB.Table("quota_data").Create(quotaData)
+		}
+	}
+	CacheQuotaData = make(map[string]*QuotaData)
+}
+
+// quotaDataDashboard is what the dashboard reads from quota_data and the rows
+// themselves, without their ids, each list in a fixed order.
+type quotaDataDashboard struct {
+	Rows       []QuotaData
+	ByModel    []QuotaData
+	ByUsername []QuotaData
+	ByUserID   []QuotaData
+	ByUser     []QuotaData
+}
+
+func sortedQuotaData(rows []*QuotaData) []QuotaData {
+	sorted := make([]QuotaData, 0, len(rows))
+	for _, row := range rows {
+		value := *row
+		value.Id = 0
+		sorted = append(sorted, value)
+	}
+	slices.SortFunc(sorted, func(a, b QuotaData) int {
+		return strings.Compare(fmt.Sprintf("%+v", a), fmt.Sprintf("%+v", b))
+	})
+	return sorted
+}
+
+const quotaDataTestHour int64 = 1_800_000_000
+
+// runQuotaDataSaveRounds starts from the same quota_data rows each time, logs
+// billed requests in rounds, saves with save after each round and returns
+// what the dashboard then reads.
+func runQuotaDataSaveRounds(t *testing.T, testDB *quotaDataTestDB, save func()) quotaDataDashboard {
+	t.Helper()
+	testDB.reset(t)
+	const hour = quotaDataTestHour
+	require.NoError(t, DB.Create(&[]QuotaData{
+		// A key that has a row.
+		{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: hour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Count: 5, Quota: 500, TokenUsed: 50, CacheReadTokens: 5, CacheCreationTokens: 1},
+		// A key with two rows: each save adds to both.
+		{UserID: 2, Username: "bob", ModelName: "model-b", CreatedAt: hour, UseGroup: "default", TokenID: 22, ChannelID: 2, NodeName: "node-b", Count: 1, Quota: 10, TokenUsed: 1},
+		{UserID: 2, Username: "bob", ModelName: "model-b", CreatedAt: hour, UseGroup: "default", TokenID: 22, ChannelID: 2, NodeName: "node-b", Count: 2, Quota: 20, TokenUsed: 2},
+		// A row from before group, token, channel and node were recorded.
+		{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: hour, Count: 9, Quota: 90, TokenUsed: 9},
+	}).Error)
+
+	alice := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: hour + 10, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 100, TokenUsed: 10, CacheReadTokens: 3, CacheCreationTokens: 2}
+	bob := QuotaDataLogParams{UserID: 2, Username: "bob", ModelName: "model-b", CreatedAt: hour + 60, UseGroup: "default", TokenID: 22, ChannelID: 2, NodeName: "node-b", Quota: 30, TokenUsed: 3}
+	legacy := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: hour + 5, Quota: 7, TokenUsed: 1}
+	carol := QuotaDataLogParams{UserID: 3, Username: "carol", ModelName: "model-c", CreatedAt: hour + 3700, UseGroup: "vip", TokenID: 33, ChannelID: 3, NodeName: "node-a", Quota: 15, TokenUsed: 5, CacheCreationTokens: 6}
+	otherChannel := alice
+	otherChannel.ChannelID, otherChannel.Quota = 2, 40
+	nextHour := alice
+	nextHour.CreatedAt, nextHour.Quota, nextHour.CacheReadTokens = hour+3601, 60, -4
+	otherNode := alice
+	otherNode.NodeName, otherNode.Quota = "node-b", 70
+	otherToken := alice
+	otherToken.TokenID, otherToken.Quota = 12, 80
+	otherGroup := alice
+	otherGroup.UseGroup, otherGroup.Quota = "default", 90
+	for _, round := range [][]QuotaDataLogParams{
+		{alice, alice, bob, legacy, otherChannel, nextHour, otherNode, otherToken, otherGroup},
+		{otherChannel, bob, carol},
+		{},
+		{alice, nextHour, carol, carol},
+	} {
+		for _, params := range round {
+			LogQuotaData(params)
+		}
+		save()
+	}
+
+	var rows []*QuotaData
+	require.NoError(t, DB.Table("quota_data").Find(&rows).Error)
+	end := hour + 2*3600
+	byModel, err := GetAllQuotaDates(hour, end, "")
+	require.NoError(t, err)
+	byUsername, err := GetAllQuotaDates(hour, end, "alice")
+	require.NoError(t, err)
+	byUserID, err := GetQuotaDataByUserId(1, hour, end)
+	require.NoError(t, err)
+	byUser, err := GetQuotaDataGroupByUser(hour, end)
+	require.NoError(t, err)
+	return quotaDataDashboard{
+		Rows:       sortedQuotaData(rows),
+		ByModel:    sortedQuotaData(byModel),
+		ByUsername: sortedQuotaData(byUsername),
+		ByUserID:   sortedQuotaData(byUserID),
+		ByUser:     sortedQuotaData(byUser),
+	}
+}
+
+// SaveQuotaDataCache writes the same quota_data rows as upstream's version,
+// with one UPDATE for a key that has rows and an UPDATE and an INSERT for a
+// new key, none of them in a transaction; and LogQuotaData, which every billed
+// request calls when it finishes, does not wait while a save waits for the
+// database. TEST_MYSQL_DSN and TEST_POSTGRES_DSN run it on MySQL and
+// PostgreSQL too.
+func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			testDB := useQuotaDataTestDB(t, dialect)
+
+			t.Run("rows match upstream", func(t *testing.T) {
+				upstream := runQuotaDataSaveRounds(t, testDB, saveQuotaDataCacheUpstream)
+				require.Len(t, upstream.Rows, 10)
+				var bobCounts []int
+				for _, row := range upstream.Rows {
+					if row.Username == "bob" {
+						bobCounts = append(bobCounts, row.Count)
+					}
+				}
+				assert.ElementsMatch(t, []int{3, 4}, bobCounts)
+				assert.Equal(t, upstream, runQuotaDataSaveRounds(t, testDB, SaveQuotaDataCache))
+			})
+
+			t.Run("statements per key", func(t *testing.T) {
+				testDB.reset(t)
+				existing := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-existing", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 10, TokenUsed: 1}
+				created := existing
+				created.ModelName = "model-new"
+				require.NoError(t, DB.Create(&QuotaData{UserID: 1, Username: "alice", ModelName: "model-existing", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Count: 1, Quota: 5}).Error)
+				LogQuotaData(existing)
+				LogQuotaData(created)
+				testDB.takeStatements()
+
+				SaveQuotaDataCache()
+
+				statements := testDB.takeStatements()
+				verbs := map[string][]string{}
+				for _, statement := range statements {
+					assert.False(t, statement.InTransaction, "ran in a transaction: %s", statement.SQL)
+					verb, _, _ := strings.Cut(strings.TrimSpace(statement.SQL), " ")
+					for _, modelName := range []string{"model-existing", "model-new"} {
+						if strings.Contains(statement.SQL, modelName) {
+							verbs[modelName] = append(verbs[modelName], strings.ToUpper(verb))
+						}
+					}
+				}
+				assert.Len(t, statements, 3)
+				assert.Equal(t, map[string][]string{"model-existing": {"UPDATE"}, "model-new": {"UPDATE", "INSERT"}}, verbs)
+				var rows []*QuotaData
+				require.NoError(t, DB.Table("quota_data").Order("model_name").Find(&rows).Error)
+				require.Len(t, rows, 2)
+				assert.Equal(t, [2]int{2, 15}, [2]int{rows[0].Count, rows[0].Quota})
+				assert.Equal(t, [2]int{1, 10}, [2]int{rows[1].Count, rows[1].Quota})
+			})
+
+			t.Run("billed requests do not wait for a save", func(t *testing.T) {
+				testDB.reset(t)
+				params := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 10, TokenUsed: 1}
+				LogQuotaData(params)
+				reached, release := testDB.holdNext(t, "")
+				saved := make(chan struct{})
+				go func() {
+					SaveQuotaDataCache()
+					close(saved)
+				}()
+				t.Cleanup(func() {
+					release()
+					quotaDataStepDone(saved)
+				})
+				require.True(t, quotaDataStepDone(reached), "the save did not reach the database")
+
+				logged := make(chan struct{})
+				go func() {
+					LogQuotaData(params)
+					close(logged)
+				}()
+				require.True(t, quotaDataStepDone(logged), "LogQuotaData waited for a save that waits for the database")
+				release()
+				require.True(t, quotaDataStepDone(saved), "the save did not finish")
+
+				// The request logged during the save is in the next one.
+				SaveQuotaDataCache()
+				var rows []*QuotaData
+				require.NoError(t, DB.Table("quota_data").Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.Equal(t, [2]int{2, 20}, [2]int{rows[0].Count, rows[0].Quota})
+			})
+
+			// A failed UPDATE, a lost connection for example, may have missed a
+			// row that exists, so the key is not inserted then: its values are
+			// dropped, as upstream drops them when its UPDATE fails.
+			t.Run("failed update does not insert", func(t *testing.T) {
+				testDB.reset(t)
+				require.NoError(t, DB.Create(&QuotaData{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Count: 1, Quota: 5}).Error)
+				LogQuotaData(QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 10, TokenUsed: 1})
+				const failUpdate = "test:fail_quota_data_update"
+				require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(failUpdate, func(tx *gorm.DB) {
+					_ = tx.AddError(errors.New("connection lost"))
+				}))
+				SaveQuotaDataCache()
+				require.NoError(t, DB.Callback().Update().Remove(failUpdate))
+
+				var rows []*QuotaData
+				require.NoError(t, DB.Table("quota_data").Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.Equal(t, [2]int{1, 5}, [2]int{rows[0].Count, rows[0].Quota})
+				SaveQuotaDataCache()
+				require.NoError(t, DB.Table("quota_data").Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.Equal(t, [2]int{1, 5}, [2]int{rows[0].Count, rows[0].Quota})
+			})
+
+			// A second save, the one at shutdown for example, starting while the
+			// first is about to insert a new key would also find no row for it
+			// and insert a second one, which every later save adds to as well.
+			t.Run("saves write one at a time", func(t *testing.T) {
+				testDB.reset(t)
+				params := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 10, TokenUsed: 1}
+				LogQuotaData(params)
+				reached, release := testDB.holdNext(t, "create")
+				firstSaved, secondSaved := make(chan struct{}), make(chan struct{})
+				go func() {
+					SaveQuotaDataCache()
+					close(firstSaved)
+				}()
+				t.Cleanup(func() {
+					release()
+					quotaDataStepDone(firstSaved)
+				})
+				require.True(t, quotaDataStepDone(reached), "the first save did not reach its INSERT")
+
+				params.Quota = 20
+				logged := make(chan struct{})
+				go func() {
+					LogQuotaData(params)
+					close(logged)
+				}()
+				require.True(t, quotaDataStepDone(logged), "LogQuotaData waited for the first save")
+				if quotaDataSaveLock.TryLock() {
+					quotaDataSaveLock.Unlock()
+					t.Fatal("a second save could start writing while the first one writes")
+				}
+				go func() {
+					SaveQuotaDataCache()
+					close(secondSaved)
+				}()
+				t.Cleanup(func() { quotaDataStepDone(secondSaved) })
+				release()
+				require.True(t, quotaDataStepDone(firstSaved), "the first save did not finish")
+				require.True(t, quotaDataStepDone(secondSaved), "the second save did not finish")
+
+				var rows []*QuotaData
+				require.NoError(t, DB.Table("quota_data").Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.Equal(t, [2]int{2, 30}, [2]int{rows[0].Count, rows[0].Quota})
+			})
+		})
+	}
 }
