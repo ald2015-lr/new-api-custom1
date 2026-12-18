@@ -594,24 +594,39 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, [2]int{1, 5}, [2]int{rows[0].Count, rows[0].Quota})
 			})
 
-			// A second save, the one at shutdown for example, starting while the
-			// first is about to insert a new key would also find no row for it
-			// and insert a second one, which every later save adds to as well.
+			// A second save, the one at shutdown for example, starting after the
+			// first one's UPDATE found no row for a new key but before its INSERT
+			// would also find no row and insert a second one, which every later
+			// save adds to as well. So the first save keeps other saves out from
+			// its UPDATE through its INSERT: it is stopped at each of them in turn.
 			t.Run("saves write one at a time", func(t *testing.T) {
 				testDB.reset(t)
 				params := QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 10, TokenUsed: 1}
 				LogQuotaData(params)
-				reached, release := testDB.holdNext(t, "create")
+				saveCanStart := func() bool {
+					if quotaDataSaveLock.TryLock() {
+						quotaDataSaveLock.Unlock()
+						return true
+					}
+					return false
+				}
+				updateReached, releaseUpdate := testDB.holdNext(t, "update")
 				firstSaved, secondSaved := make(chan struct{}), make(chan struct{})
 				go func() {
 					SaveQuotaDataCache()
 					close(firstSaved)
 				}()
 				t.Cleanup(func() {
-					release()
+					releaseUpdate()
 					quotaDataStepDone(firstSaved)
 				})
-				require.True(t, quotaDataStepDone(reached), "the first save did not reach its INSERT")
+				require.True(t, quotaDataStepDone(updateReached), "the first save did not reach its UPDATE")
+				require.False(t, saveCanStart(), "a second save could start while the first one runs its UPDATE")
+
+				createReached, releaseCreate := testDB.holdNext(t, "create")
+				releaseUpdate()
+				require.True(t, quotaDataStepDone(createReached), "the first save did not reach its INSERT")
+				require.False(t, saveCanStart(), "a second save could start between the first one's UPDATE that found no row and its INSERT")
 
 				params.Quota = 20
 				logged := make(chan struct{})
@@ -620,16 +635,12 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 					close(logged)
 				}()
 				require.True(t, quotaDataStepDone(logged), "LogQuotaData waited for the first save")
-				if quotaDataSaveLock.TryLock() {
-					quotaDataSaveLock.Unlock()
-					t.Fatal("a second save could start writing while the first one writes")
-				}
 				go func() {
 					SaveQuotaDataCache()
 					close(secondSaved)
 				}()
 				t.Cleanup(func() { quotaDataStepDone(secondSaved) })
-				release()
+				releaseCreate()
 				require.True(t, quotaDataStepDone(firstSaved), "the first save did not finish")
 				require.True(t, quotaDataStepDone(secondSaved), "the second save did not finish")
 
