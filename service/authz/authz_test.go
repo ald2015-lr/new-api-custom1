@@ -395,6 +395,21 @@ func TestUpgradeReseedKeepsPerAdminOverrides(t *testing.T) {
 		assert.False(t, Can(25, common.RoleAdminUser, BillingRead))
 		assert.True(t, Can(25, common.RoleAdminUser, OptionWrite))
 	}
+
+	// Root's matrix saved on a node that runs this build before the master
+	// wrote the new role rows (rolling upgrade, slave first) is stored
+	// against the build's baseline: a default cell root turns off gets a deny
+	// row, so it stays off once the master has reseeded.
+	require.NoError(t, db.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", RoleSubject(BuiltInRoleAdmin), ResourceOption).Delete(&model.CasbinRule{}).Error)
+	require.NoError(t, ReloadPolicy())
+	const savedBeforeReseed = 31
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetUserPermissionsInTx(tx, savedBeforeReseed, PermissionsMap{ResourceOption: {ActionRead: true, ActionWrite: false}})
+	}))
+	assert.Equal(t, []string{"p option write deny"}, userRules(t, db, savedBeforeReseed))
+	require.NoError(t, Init(db))
+	assert.True(t, Can(savedBeforeReseed, common.RoleAdminUser, OptionRead))
+	assert.False(t, Can(savedBeforeReseed, common.RoleAdminUser, OptionWrite))
 }
 
 // A role row the running build no longer lists (here written by an older
