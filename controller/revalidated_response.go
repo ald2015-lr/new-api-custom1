@@ -17,6 +17,12 @@ type publicContentResponse struct {
 	Data    string `json:"data"`
 }
 
+type publicDataResponse struct {
+	Success bool              `json:"success"`
+	Message string            `json:"message"`
+	Data    common.RawMessage `json:"data"`
+}
+
 // serveRevalidatedJSON writes public content as JSON with a weak
 // content-derived ETag and answers conditional requests with 304 Not
 // Modified. The ETag is a weak validator derived from the content, so it is
@@ -32,15 +38,35 @@ func serveRevalidatedJSON(c *gin.Context, content string) {
 		Data:    content,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		writeRevalidatedMarshalError(c, err)
 		return
 	}
+	writeRevalidatedBody(c, common.ETagFor(etagVersionPublicContent, content), body)
+}
 
-	etag := common.ETagFor(etagVersionPublicContent, content)
+// serveRevalidatedData is serveRevalidatedJSON for a structured payload: the
+// weak ETag is derived from the marshalled data under namespace.
+func serveRevalidatedData(c *gin.Context, namespace string, data any) {
+	payload, err := common.Marshal(data)
+	if err != nil {
+		writeRevalidatedMarshalError(c, err)
+		return
+	}
+	body, err := common.Marshal(publicDataResponse{
+		Success: true,
+		Message: "",
+		Data:    payload,
+	})
+	if err != nil {
+		writeRevalidatedMarshalError(c, err)
+		return
+	}
+	writeRevalidatedBody(c, common.ETagFor(namespace, string(payload)), body)
+}
 
+// writeRevalidatedBody is the one place the revalidated cache policy is
+// written, for every public content route.
+func writeRevalidatedBody(c *gin.Context, etag string, body []byte) {
 	c.Header("ETag", etag)
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Vary", "Accept-Encoding")
@@ -51,4 +77,11 @@ func serveRevalidatedJSON(c *gin.Context, content string) {
 	}
 
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+}
+
+func writeRevalidatedMarshalError(c *gin.Context, err error) {
+	c.JSON(http.StatusInternalServerError, gin.H{
+		"success": false,
+		"message": err.Error(),
+	})
 }

@@ -1,0 +1,387 @@
+package controller
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/console_setting"
+
+	"github.com/gin-gonic/gin"
+	_ "golang.org/x/image/webp"
+	"golang.org/x/sync/singleflight"
+	"gorm.io/gorm"
+)
+
+const (
+	noticePopupMaxNoticeBytes  = 128 << 10
+	noticeImageMaxBytes        = 2 << 20
+	noticeImageMaxSide         = 8192
+	noticeImageMaxPixels       = 25_000_000
+	noticeImageRetention       = 30 * 24 * time.Hour
+	noticeImageCacheMaxEntries = 16
+	noticeImageCacheMaxBytes   = 32 << 20
+	etagVersionNoticePopup     = "notice-popup:v1"
+)
+
+// The popup state lives in the console_setting module. Only publishing sets
+// the revision and the publish time; the switch is an ordinary option.
+const (
+	noticePopupEnabledOptionKey     = "console_setting.notice_popup_enabled"
+	noticePopupRevisionOptionKey    = "console_setting.notice_popup_revision"
+	noticePopupPublishedAtOptionKey = "console_setting.notice_popup_published_at"
+)
+
+// noticeImageExtensions is the URL extension of each image type an upload may
+// have.
+var noticeImageExtensions = map[string]string{
+	"image/png":  "png",
+	"image/jpeg": "jpg",
+	"image/gif":  "gif",
+	"image/webp": "webp",
+}
+
+// noticeImageFormats is the image.DecodeConfig format name of each image type
+// an upload may have.
+var noticeImageFormats = map[string]string{
+	"image/png":  "png",
+	"image/jpeg": "jpeg",
+	"image/gif":  "gif",
+	"image/webp": "webp",
+}
+
+var noticeImageNamePattern = regexp.MustCompile(`^([0-9a-f]{64})\.(png|jpg|gif|webp)$`)
+
+// noticePopupPublishMu serializes publishes on this node, so two publishes
+// never compute the same revision here.
+var noticePopupPublishMu sync.Mutex
+
+// noticePopupContent is the popup visitors get: the System Notice of the
+// current revision.
+type noticePopupContent struct {
+	Revision    int64  `json:"revision"`
+	PublishedAt int64  `json:"published_at"`
+	Version     string `json:"version"`
+	Content     string `json:"content"`
+}
+
+// liveNoticePopup is the popup of the current settings and Notice text, or
+// nil while none is live: the switch is off, the notice was never published,
+// or the Notice is blank. The caller holds common.OptionMapRWMutex.
+func liveNoticePopup(cs *console_setting.ConsoleSetting, notice string) *noticePopupContent {
+	if !cs.NoticePopupEnabled || cs.NoticePopupRevision <= 0 || strings.TrimSpace(notice) == "" {
+		return nil
+	}
+	return &noticePopupContent{
+		Revision:    cs.NoticePopupRevision,
+		PublishedAt: cs.NoticePopupPublishedAt,
+		Version:     noticePopupVersion(notice),
+		Content:     notice,
+	}
+}
+
+// noticePopupVersion identifies the Notice text: the first 8 bytes of its
+// SHA-256 as 16 lowercase hex characters. A silent edit ("Save notice")
+// changes the version but not the revision, so a client can tell that the
+// text it fetched is not the text the status it read described.
+func noticePopupVersion(notice string) string {
+	sum := sha256.Sum256([]byte(notice))
+	return hex.EncodeToString(sum[:8])
+}
+
+// GetNoticePopup serves the live popup with its revision and version, or
+// data null while none is live. It is the same for every visitor; the r and v
+// query parameters only make the URL unique per revision and version.
+func GetNoticePopup(c *gin.Context) {
+	cs := console_setting.GetConsoleSetting()
+	common.OptionMapRWMutex.RLock()
+	popup := liveNoticePopup(cs, common.OptionMap["Notice"])
+	common.OptionMapRWMutex.RUnlock()
+	serveRevalidatedData(c, etagVersionNoticePopup, popup)
+}
+
+// PublishNoticePopup saves the System Notice and shows it as a popup once more
+// to everyone: it stores the text, turns the popup on and gives it a new
+// revision, all in one transaction. The revision is the publish time in
+// milliseconds, or one more than the highest revision this node or the
+// database knows when that is larger; clients compare revisions only for
+// equality, so clock skew between nodes cannot hide a publish.
+func PublishNoticePopup(c *gin.Context) {
+	var request struct {
+		Notice string `json:"notice"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if strings.TrimSpace(request.Notice) == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Notice content is required to publish a popup"))
+		return
+	}
+	// Only publishing is capped: Save notice keeps working for a longer
+	// Notice saved before this limit existed.
+	if len(request.Notice) > noticePopupMaxNoticeBytes {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Notice content cannot exceed {{max}} KB", map[string]any{"max": noticePopupMaxNoticeBytes >> 10}))
+		return
+	}
+
+	noticePopupPublishMu.Lock()
+	defer noticePopupPublishMu.Unlock()
+
+	common.OptionMapRWMutex.RLock()
+	memoryRevision := console_setting.GetConsoleSetting().NoticePopupRevision
+	common.OptionMapRWMutex.RUnlock()
+	stored, err := model.GetStoredOptionValue(noticePopupRevisionOptionKey)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// A missing or unreadable row counts as never published.
+	storedRevision, _ := strconv.ParseInt(stored, 10, 64)
+	now := time.Now()
+	revision := max(now.UnixMilli(), max(memoryRevision, storedRevision)+1)
+	err = model.UpdateOptionsBulk(map[string]string{
+		"Notice":                        request.Notice,
+		noticePopupEnabledOptionKey:     "true",
+		noticePopupRevisionOptionKey:    strconv.FormatInt(revision, 10),
+		noticePopupPublishedAtOptionKey: strconv.FormatInt(now.Unix(), 10),
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "notice_popup.publish", map[string]any{"revision": revision})
+
+	// Best effort: images older than the retention period that no option
+	// value mentions any more are deleted. The request does not fail on it.
+	var referenced strings.Builder
+	common.OptionMapRWMutex.RLock()
+	for _, value := range common.OptionMap {
+		referenced.WriteString(value)
+		referenced.WriteByte('\n')
+	}
+	common.OptionMapRWMutex.RUnlock()
+	if _, err := model.DeleteUnreferencedNoticeImages(referenced.String(), now.Add(-noticeImageRetention).Unix()); err != nil {
+		common.SysError(common.LogText("failed to clean up notice images: %s", err.Error()))
+	}
+
+	common.ApiSuccess(c, gin.H{
+		"revision":     revision,
+		"published_at": now.Unix(),
+		"version":      noticePopupVersion(request.Notice),
+	})
+}
+
+// UploadNoticeImage stores an image for the System Notice. The body is the
+// raw image; its Content-Type and file name are ignored. Only PNG, JPEG, GIF
+// and WebP pass (by their bytes, so SVG and HTML never do), up to
+// noticeImageMaxBytes and noticeImageMaxSide / noticeImageMaxPixels, read from
+// the header without decoding the pixels.
+func UploadNoticeImage(c *gin.Context) {
+	data, err := io.ReadAll(io.LimitReader(c.Request.Body, noticeImageMaxBytes+1))
+	if err != nil || len(data) == 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("The image could not be read"))
+		return
+	}
+	if len(data) > noticeImageMaxBytes {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Image cannot exceed {{max}} MB", map[string]any{"max": noticeImageMaxBytes >> 20}))
+		return
+	}
+	mimeType := http.DetectContentType(data)
+	extension, ok := noticeImageExtensions[mimeType]
+	if !ok {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Only PNG, JPEG, GIF and WebP images can be uploaded"))
+		return
+	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || format != noticeImageFormats[mimeType] {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("The image could not be read"))
+		return
+	}
+	if config.Width > noticeImageMaxSide || config.Height > noticeImageMaxSide || config.Width*config.Height > noticeImageMaxPixels {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Image dimensions cannot exceed {{side}} pixels per side or {{megapixels}} megapixels",
+			map[string]any{"side": noticeImageMaxSide, "megapixels": noticeImageMaxPixels / 1_000_000}))
+		return
+	}
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
+	err = model.SaveNoticeImage(&model.NoticeImage{
+		Hash:      hash,
+		MimeType:  mimeType,
+		Size:      len(data),
+		Data:      model.LongText(base64.StdEncoding.EncodeToString(data)),
+		CreatedAt: time.Now().Unix(),
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "notice_popup.image_upload", map[string]any{"sha256": hash})
+	common.ApiSuccess(c, gin.H{
+		"url":       "/api/notice/image/" + hash + "." + extension,
+		"hash":      hash,
+		"mime_type": mimeType,
+		"size":      len(data),
+		"width":     config.Width,
+		"height":    config.Height,
+	})
+}
+
+// GetNoticeImage serves an uploaded image at /api/notice/image/<sha256>.<ext>.
+// The URL is the hash of public bytes, so any cache may keep it for good; a
+// miss is never cached, so an image uploaded later under that name is found.
+func GetNoticeImage(c *gin.Context) {
+	match := noticeImageNamePattern.FindStringSubmatch(c.Param("name"))
+	var blob noticeImageBlob
+	err := gorm.ErrRecordNotFound
+	if match != nil {
+		blob, err = noticeImages.get(match[1])
+	}
+	if err == nil && noticeImageExtensions[blob.mimeType] != match[2] {
+		err = gorm.ErrRecordNotFound
+	}
+	if err != nil {
+		status := http.StatusNotFound
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			status = http.StatusInternalServerError
+		}
+		c.Header("Cache-Control", "no-store")
+		c.AbortWithStatus(status)
+		return
+	}
+
+	etag := `"` + match[1] + `"`
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.Header("ETag", etag)
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox")
+	c.Header("Content-Disposition", "inline")
+	if common.ETagMatches(c.GetHeader("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	c.Data(http.StatusOK, blob.mimeType, blob.data)
+}
+
+type noticeImageBlob struct {
+	mimeType string
+	data     []byte
+}
+
+// noticeImageCache keeps the images of the live Notice in memory on this
+// node, so first-time visitors do not each read every screenshot from the
+// database. Only images the Notice mentions are kept, within
+// noticeImageCacheMaxEntries and noticeImageCacheMaxBytes; drafts and
+// previews are read from the database each time. The entries are dropped on
+// the first request after the Notice changes, so a deleted image needs no
+// eviction.
+type noticeImageCache struct {
+	mu      sync.Mutex
+	notice  string                     // the Notice text the entries were filled for
+	entries map[string]noticeImageBlob // hash -> image
+	bytes   int
+}
+
+var noticeImages noticeImageCache
+
+// noticeImageFlights merges concurrent database reads of one image.
+var noticeImageFlights singleflight.Group
+
+func (cache *noticeImageCache) get(hash string) (noticeImageBlob, error) {
+	common.OptionMapRWMutex.RLock()
+	notice := common.OptionMap["Notice"]
+	common.OptionMapRWMutex.RUnlock()
+
+	cache.mu.Lock()
+	if cache.notice != notice {
+		cache.notice = notice
+		cache.entries = nil
+		cache.bytes = 0
+	}
+	blob, ok := cache.entries[hash]
+	cache.mu.Unlock()
+	if ok {
+		return blob, nil
+	}
+
+	loaded, err, _ := noticeImageFlights.Do(hash, func() (any, error) {
+		stored, err := model.FindNoticeImage(hash)
+		if err != nil {
+			return nil, err
+		}
+		data, err := base64.StdEncoding.DecodeString(string(stored.Data))
+		if err != nil {
+			return nil, err
+		}
+		return noticeImageBlob{mimeType: stored.MimeType, data: data}, nil
+	})
+	if err != nil {
+		return noticeImageBlob{}, err
+	}
+	blob = loaded.(noticeImageBlob)
+	if !strings.Contains(notice, hash) {
+		return blob, nil
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	_, cached := cache.entries[hash]
+	if cache.notice == notice && !cached && len(cache.entries) < noticeImageCacheMaxEntries && cache.bytes+len(blob.data) <= noticeImageCacheMaxBytes {
+		if cache.entries == nil {
+			cache.entries = make(map[string]noticeImageBlob, noticeImageCacheMaxEntries)
+		}
+		cache.entries[hash] = blob
+		cache.bytes += len(blob.data)
+	}
+	return blob, nil
+}
+
+// AcknowledgeNoticePopup records that the signed-in user closed the popup of
+// the given revision, so their other devices do not show it again. A revision
+// that is not the current one is not recorded (recorded: false): the tab that
+// sent it is stale, and the newer popup must still show.
+func AcknowledgeNoticePopup(c *gin.Context) {
+	var request struct {
+		Revision int64 `json:"revision"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil || request.Revision <= 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	common.OptionMapRWMutex.RLock()
+	liveRevision := console_setting.GetConsoleSetting().NoticePopupRevision
+	common.OptionMapRWMutex.RUnlock()
+	if liveRevision != request.Revision {
+		// Another node may have published a moment ago and this one has not
+		// synced its options yet.
+		stored, err := model.GetStoredOptionValue(noticePopupRevisionOptionKey)
+		if err != nil {
+			common.ApiErrorT(c, "Update failed")
+			return
+		}
+		if storedRevision, _ := strconv.ParseInt(stored, 10, 64); storedRevision != request.Revision {
+			common.ApiSuccess(c, gin.H{"recorded": false})
+			return
+		}
+	}
+	if err := model.RecordNoticePopupAck(c.GetInt("id"), request.Revision, time.Now().Unix()); err != nil {
+		common.ApiErrorT(c, "Update failed")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"recorded": true})
+}
