@@ -39,7 +39,7 @@ import (
 
 // The transparency log endpoints (dt §9): the read-only /api/fingerprints/log
 // routes fpverify reads, anonymous only while the log is public, and the
-// root-only log administration under /api/fingerprints/admin. The handlers
+// log administration under /api/fingerprints/admin (model_audit permission). The handlers
 // parse parameters and wrap the service functions of log_api.go; nothing
 // they return holds key material or a secret.
 

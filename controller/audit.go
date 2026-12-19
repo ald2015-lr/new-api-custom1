@@ -181,7 +181,7 @@ func recordManageAuditRow(c *gin.Context, targetUserId int, action string, param
 }
 
 // recordUserSecurityAudit 记录普通用户自己的安全敏感操作（如 passkey 绑定/解绑）。
-// 这类日志没有管理员操作者，不写 admin_info；同时不依赖 AdminAuth/RootAuth 的兜底。
+// 这类日志没有管理员操作者，不写 admin_info；同时不依赖 AdminAuth 的兜底。
 func recordUserSecurityAudit(c *gin.Context, userId int, action string, params map[string]any) {
 	if code := c.GetString("security_error_code"); code != "" {
 		if params == nil {
