@@ -36,6 +36,10 @@ type oauthFlowPayload struct {
 	Telegram        *oauth.TelegramOAuthFlow       `json:"telegram,omitempty"`
 	SessionIdentity *service.AuthIdentity          `json:"session_identity,omitempty"`
 	Authorization   *model.AuthFlowAuthorization   `json:"authorization,omitempty"`
+	// BrowserBinding is the SHA-256 (hex) of the nonce in the starting
+	// browser's binding cookie (oauth_browser_binding.go). Flows written by
+	// nodes without the check have none.
+	BrowserBinding string `json:"browser_binding,omitempty"`
 }
 
 // providerParams returns the params of messages that name the OAuth provider.
@@ -112,6 +116,12 @@ func GenerateOAuthCode(c *gin.Context) {
 			flowPayload.Verification = verification
 		}
 	}
+	bindingCookie, bindingHash, err := newOAuthBrowserBinding(c)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return
+	}
+	flowPayload.BrowserBinding = bindingHash
 	payload, err := common.Marshal(flowPayload)
 	if err != nil {
 		writeSecurityOperationError(c, err)
@@ -131,6 +141,7 @@ func GenerateOAuthCode(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	http.SetCookie(c.Writer, bindingCookie)
 	bindingStarted = request.Intent == model.AuthFlowIntentBind
 	data := gin.H{"flow_token": state, "expires_at": expiresAt.Unix()}
 	if flowPayload.Telegram != nil {
@@ -174,6 +185,26 @@ func HandleOAuth(c *gin.Context) {
 			recordUserSecurityAudit(c, pendingFlow.UserId, "user.binding_bind", map[string]any{"provider": providerName, "success": bindSucceeded, "notification_failed": notificationFailed})
 		}()
 	}
+	// 2. The callback must come from the browser that started the flow, before
+	// the provider error branch and the token exchange, so another browser can
+	// neither complete the flow nor burn it. A refusal leaves the flow to the
+	// starting browser.
+	var flowPayload oauthFlowPayload
+	if err := common.UnmarshalJsonStr(pendingFlow.Payload, &flowPayload); err != nil {
+		writeSecurityOperationError(c, model.ErrAuthFlowInvalid)
+		return
+	}
+	switch {
+	case flowPayload.BrowserBinding == "":
+		// Written by a node without this check (rolling upgrade). New nodes
+		// always bind, so these flows disappear 10 minutes after the last old node stops.
+		common.SysLog(common.LogText("OAuth flow without a browser binding accepted (started on a node without this check): provider=%s intent=%s", providerName, pendingFlow.Intent))
+	case !oauthBrowserBindingMatches(c, flowPayload.BrowserBinding):
+		c.Set("security_error_code", oauthBrowserMismatchCode)
+		common.SysLog(common.LogText("OAuth callback refused: the flow was started in another browser (provider=%s, intent=%s, ip=%s)", providerName, pendingFlow.Intent, c.ClientIP()))
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage(oauthBrowserMismatchMessage), gin.H{"code": oauthBrowserMismatchCode})
+		return
+	}
 	// Bind and verification callbacks must use the dashboard session that started them.
 	if pendingFlow.Intent == model.AuthFlowIntentBind || pendingFlow.Intent == model.AuthFlowIntentVerify {
 		identity, ok := middleware.GetSessionAuthIdentity(c)
@@ -184,17 +215,12 @@ func HandleOAuth(c *gin.Context) {
 		consumeMatch.UserId = identity.UserID
 		consumeMatch.SessionId = identity.SessionID
 		if pendingFlow.Intent == model.AuthFlowIntentBind {
-			var payload oauthFlowPayload
-			if err := common.UnmarshalJsonStr(pendingFlow.Payload, &payload); err != nil {
-				writeSecurityOperationError(c, model.ErrAuthFlowInvalid)
-				return
-			}
 			context, err := common.Marshal(service.AccountBindingContext{Provider: providerName})
 			if err != nil {
 				writeSecurityOperationError(c, err)
 				return
 			}
-			if err := service.ValidateFlowAuthorization(identity, service.VerificationOperation{Scope: service.VerificationScopeAccountBind, Context: context}, payload.Authorization); err != nil {
+			if err := service.ValidateFlowAuthorization(identity, service.VerificationOperation{Scope: service.VerificationScopeAccountBind, Context: context}, flowPayload.Authorization); err != nil {
 				writeSecurityOperationError(c, err)
 				return
 			}
@@ -205,19 +231,18 @@ func HandleOAuth(c *gin.Context) {
 	}
 
 	// 3. Check if provider is enabled
-	var telegramPayload oauthFlowPayload
 	if providerName == "telegram" {
 		if err := oauth.TelegramConfigurationError(); err != nil {
 			writeSecurityOperationError(c, err)
 			return
 		}
-		if err := common.UnmarshalJsonStr(pendingFlow.Payload, &telegramPayload); err != nil || telegramPayload.Telegram == nil {
+		if flowPayload.Telegram == nil {
 			writeSecurityOperationError(c, model.ErrAuthFlowInvalid)
 			return
 		}
 		if pendingFlow.Intent != model.AuthFlowIntentLogin {
 			identity, _ := middleware.GetSessionAuthIdentity(c)
-			if telegramPayload.SessionIdentity == nil || *telegramPayload.SessionIdentity != identity {
+			if flowPayload.SessionIdentity == nil || *flowPayload.SessionIdentity != identity {
 				writeSecurityOperationError(c, model.ErrAuthFlowInvalid)
 				return
 			}
@@ -226,7 +251,7 @@ func HandleOAuth(c *gin.Context) {
 				return
 			}
 		}
-		c.Set(oauth.TelegramOAuthFlowContextKey, telegramPayload.Telegram)
+		c.Set(oauth.TelegramOAuthFlowContextKey, flowPayload.Telegram)
 	}
 	if !provider.IsEnabled() {
 		common.ApiErrorT(c, "{{provider}} login and registration has not been enabled by administrator", providerParams(provider.GetName()))

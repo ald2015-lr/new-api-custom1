@@ -1,0 +1,199 @@
+package router
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// publicRevalidatedPaths serve public content that shared caches may keep
+// and revalidate (controller.serveRevalidatedJSON); every other /api
+// response is private to its requester.
+var publicRevalidatedPaths = []string{"/api/notice", "/api/about", "/api/user-agreement", "/api/privacy-policy", "/api/home_page_content"}
+
+// disableGlobalAPIRateLimit keeps the hundreds of requests of a route walk
+// under the global API limit; set it before the engine is built.
+func disableGlobalAPIRateLimit(t *testing.T) {
+	t.Helper()
+	previous := common.GlobalApiRateLimitEnable
+	common.GlobalApiRateLimitEnable = false
+	t.Cleanup(func() { common.GlobalApiRateLimitEnable = previous })
+}
+
+// cacheHeaderRequest sends method path with the given request headers.
+func cacheHeaderRequest(engine http.Handler, method, path string, header map[string]string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, nil)
+	for name, value := range header {
+		request.Header.Set(name, value)
+	}
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+	return response
+}
+
+// assertNoSharedCache checks the headers that keep a response out of every
+// shared cache, including caches that ignore Cache-Control (BaoTa).
+func assertNoSharedCache(t *testing.T, response *httptest.ResponseRecorder, name string) {
+	t.Helper()
+	header := response.Header()
+	assert.Contains(t, header.Get("Cache-Control"), "no-store", name)
+	assert.Equal(t, []string{"*"}, header.Values("Vary"), name)
+	assert.Equal(t, "0", header.Get("X-Accel-Expires"), name)
+	assert.Equal(t, "no-store", header.Get("CDN-Cache-Control"), name)
+	assert.Equal(t, "no-store", header.Get("Surrogate-Control"), name)
+}
+
+// Every per-user or authenticated GET answers with headers that stop shared
+// caches whatever its status (here anonymous: mostly 401), and an anonymous
+// answer never names a user.
+func TestPerUserResponsesForbidSharedCaches(t *testing.T) {
+	setupRouterAuthzTest(t)
+	disableGlobalAPIRateLimit(t)
+	engine := newAccessTokenScopeTestEngine(t, gin.RecoveryWithWriter(io.Discard))
+
+	type probe struct{ method, path string }
+	var probes []probe
+	for _, route := range engine.Routes() {
+		dashboard := strings.HasPrefix(route.Path, "/api/") || strings.HasPrefix(route.Path, "/dashboard/") || strings.HasPrefix(route.Path, "/v1/dashboard/")
+		if route.Method != http.MethodGet || !dashboard || slices.Contains(publicRevalidatedPaths, route.Path) ||
+			strings.HasPrefix(route.Path, "/api/fingerprints/log/") {
+			continue
+		}
+		probes = append(probes, probe{route.Method, route.Path})
+	}
+	// Relay reads answered per API key. The WebSocket upgrades GET
+	// /v1/responses and GET /v1/realtime are not cacheable and stay out.
+	for _, path := range []string{
+		"/v1/models", "/v1/models/:model", "/v1beta/models", "/v1beta/openai/models",
+		relayconstant.NovelAIUserSubscriptionPath, relayconstant.NovelAIUserDataPath,
+		"/v1" + relayconstant.NovelAIUserSubscriptionPath, "/v1" + relayconstant.NovelAIUserDataPath,
+		"/mj/task/:id/fetch", "/mj/task/:id/image-seed", "/:mode/mj/task/:id/fetch", "/:mode/mj/task/:id/image-seed",
+		"/v1/video/generations/:task_id",
+		"/v1/tasks/:key", "/v1/tasks/:key/artifacts", "/v1/tasks/:key/artifacts/:artifact_key/content",
+	} {
+		probes = append(probes, probe{http.MethodGet, path})
+	}
+	probes = append(probes, probe{http.MethodHead, "/v1/tasks/:key/artifacts/:artifact_key/content"})
+	for _, protocol := range pluginruntime.HostProtocols() {
+		for _, operation := range protocol.Operations {
+			for _, method := range operation.Methods {
+				if method == http.MethodGet || method == http.MethodHead {
+					probes = append(probes, probe{method, operation.Path})
+				}
+			}
+		}
+	}
+	require.Greater(t, len(probes), 100)
+
+	for _, probe := range probes {
+		segments := strings.Split(probe.path, "/")
+		for i, segment := range segments {
+			switch {
+			case strings.HasPrefix(segment, ":"):
+				segments[i] = "1"
+			case strings.HasPrefix(segment, "*"):
+				segments[i] = "x"
+			}
+		}
+		name := probe.method + " " + probe.path
+		response := cacheHeaderRequest(engine, probe.method, strings.Join(segments, "/"), map[string]string{"Accept-Encoding": "gzip"})
+		assertNoSharedCache(t, response, name)
+		assert.Empty(t, response.Header().Values(middleware.AuthUserIDHeader), name)
+	}
+
+	// gzip writes "Vary: Accept-Encoding" before the handlers run;
+	// NoSharedCache comes after it and replaces the value.
+	status := cacheHeaderRequest(engine, http.MethodGet, "/api/status", map[string]string{"Accept-Encoding": "gzip"})
+	assert.Equal(t, "gzip", status.Header().Get("Content-Encoding"))
+	assert.Equal(t, []string{"*"}, status.Header().Values("Vary"))
+}
+
+// The public content pages keep their revalidated cache policy: an ETag,
+// no-cache and one representation per encoding, never the private headers.
+func TestPublicRevalidatedContentKeepsItsCachePolicy(t *testing.T) {
+	setupRouterAuthzTest(t)
+	disableGlobalAPIRateLimit(t)
+	engine := newAccessTokenScopeTestEngine(t)
+
+	for _, path := range publicRevalidatedPaths {
+		first := cacheHeaderRequest(engine, http.MethodGet, path, map[string]string{"Accept-Encoding": "gzip"})
+		require.Equal(t, http.StatusOK, first.Code, path)
+		etag := first.Header().Get("ETag")
+		assert.True(t, strings.HasPrefix(etag, `W/"`), "%s ETag %q", path, etag)
+		revalidated := cacheHeaderRequest(engine, http.MethodGet, path, map[string]string{"Accept-Encoding": "gzip", "If-None-Match": etag})
+		assert.Equal(t, http.StatusNotModified, revalidated.Code, path)
+		assert.Equal(t, etag, revalidated.Header().Get("ETag"), path)
+		for _, response := range []*httptest.ResponseRecorder{first, revalidated} {
+			assert.Equal(t, "no-cache", response.Header().Get("Cache-Control"), path)
+			assert.Equal(t, []string{"Accept-Encoding"}, response.Header().Values("Vary"), path)
+			for _, name := range []string{"Pragma", "Expires", "X-Accel-Expires", "CDN-Cache-Control", "Surrogate-Control"} {
+				assert.Empty(t, response.Header().Values(name), "%s %s", path, name)
+			}
+		}
+	}
+}
+
+// An authenticated dashboard response names the user it was computed for,
+// so the console can refuse a foreign response replayed by a cache. Anonymous,
+// refused and API-key responses name nobody.
+func TestDashboardResponsesEchoTheAuthenticatedUser(t *testing.T) {
+	// The relay database setup initializes the dialect's column quoting that
+	// the API key lookup needs; the dashboard tables are added to it.
+	setupRelayRouterTestDB(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
+	require.NoError(t, authz.Init(db))
+	disableGlobalAPIRateLimit(t)
+	userID, pat := createRouterTokenUser(t, db, "echo-user", common.RoleCommonUser, "profile:read", "api_key:read")
+	require.NoError(t, db.Create(&model.Token{UserId: userID, Name: "relay", Key: "echorelaykey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	engine := newAccessTokenScopeTestEngine(t)
+	bearer := map[string]string{"Authorization": "Bearer " + pat}
+
+	self := cacheHeaderRequest(engine, http.MethodGet, "/api/user/self", bearer)
+	require.Equal(t, http.StatusOK, self.Code, self.Body.String())
+	var body struct {
+		Success bool `json:"success"`
+		Data    struct {
+			ID int `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(self.Body.Bytes(), &body))
+	require.True(t, body.Success, self.Body.String())
+	assert.Equal(t, []string{strconv.Itoa(userID)}, self.Header().Values(middleware.AuthUserIDHeader))
+	assert.Equal(t, strconv.Itoa(body.Data.ID), self.Header().Get(middleware.AuthUserIDHeader))
+	assertNoSharedCache(t, self, "GET /api/user/self")
+
+	tokens := cacheHeaderRequest(engine, http.MethodGet, "/api/token/", bearer)
+	require.Equal(t, http.StatusOK, tokens.Code, tokens.Body.String())
+	assert.Equal(t, []string{strconv.Itoa(userID)}, tokens.Header().Values(middleware.AuthUserIDHeader))
+	assertNoSharedCache(t, tokens, "GET /api/token/")
+
+	refused := cacheHeaderRequest(engine, http.MethodGet, "/api/user/self", map[string]string{"Authorization": "Bearer invalid"})
+	assert.Equal(t, http.StatusUnauthorized, refused.Code)
+	relay := cacheHeaderRequest(engine, http.MethodGet, "/dashboard/billing/usage", map[string]string{"Authorization": "Bearer sk-echorelaykey"})
+	assert.Equal(t, http.StatusOK, relay.Code, relay.Body.String())
+	for name, response := range map[string]*httptest.ResponseRecorder{
+		"refused credential": refused,
+		"anonymous status":   cacheHeaderRequest(engine, http.MethodGet, "/api/status", nil),
+		"relay key":          relay,
+	} {
+		assert.Empty(t, response.Header().Values(middleware.AuthUserIDHeader), name)
+		assertNoSharedCache(t, response, name)
+	}
+}

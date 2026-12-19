@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,7 +25,8 @@ type publicContentResponse struct {
 // the content changes. Cache-Control: no-cache forces revalidation before
 // reuse, so an admin edit takes effect on the next request; Vary:
 // Accept-Encoding keeps the gzip and identity encodings apart in shared
-// caches.
+// caches. AllowSharedCache replaces the private-response headers that
+// middleware.NoSharedCache sets on every /api response.
 func serveRevalidatedJSON(c *gin.Context, content string) {
 	body, err := common.Marshal(publicContentResponse{
 		Success: true,
@@ -42,8 +44,7 @@ func serveRevalidatedJSON(c *gin.Context, content string) {
 	etag := common.ETagFor(etagVersionPublicContent, content)
 
 	c.Header("ETag", etag)
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Vary", "Accept-Encoding")
+	middleware.AllowSharedCache(c, "no-cache")
 
 	if common.ETagMatches(c.GetHeader("If-None-Match"), etag) {
 		c.Status(http.StatusNotModified)

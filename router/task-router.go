@@ -19,7 +19,7 @@ func SetTaskRouter(router *gin.Engine) {
 	}
 
 	taskReadRouter := router.Group("/v1/tasks")
-	taskReadRouter.Use(middleware.RouteTag("relay"), middleware.TokenAuth())
+	taskReadRouter.Use(middleware.RouteTag("relay"), middleware.NoSharedCache(), middleware.TokenAuth())
 	{
 		taskReadRouter.GET("/:key", controller.GetTask)
 		taskReadRouter.GET("/:key/artifacts", controller.GetTaskArtifacts)
@@ -28,6 +28,7 @@ func SetTaskRouter(router *gin.Engine) {
 	taskContentRouter := router.Group("/v1/tasks")
 	taskContentRouter.Use(
 		middleware.RouteTag("relay"),
+		middleware.NoSharedCache(),
 		middleware.TokenOrTaskArtifactAccessAuth("key", "artifact_key"),
 	)
 	{
