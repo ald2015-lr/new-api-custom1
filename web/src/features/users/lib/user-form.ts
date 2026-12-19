@@ -50,6 +50,13 @@ export const userFormSchema = z.object({
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
+  // Update only, and only when GET /api/user/:id returned it.
+  access_restrictions: z
+    .object({
+      denied_groups: z.array(z.string()),
+      denied_models: z.array(z.string()),
+    })
+    .optional(),
 })
 
 export type UserFormValues = z.infer<typeof userFormSchema>
@@ -147,6 +154,14 @@ export function transformFormDataToPayload(
     payload.group = data.group
     payload.remark = data.remark || undefined
     payload.id = userId
+    // Without the field the server keeps the stored restrictions, so a user
+    // loaded without them never has them cleared.
+    if (data.access_restrictions) {
+      payload.access_restrictions = {
+        denied_groups: [...data.access_restrictions.denied_groups],
+        denied_models: [...data.access_restrictions.denied_models],
+      }
+    }
   }
 
   return payload
@@ -171,5 +186,11 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     group: user.group || DEFAULT_GROUP,
     remark: user.remark || '',
     admin_permissions: user.admin_permissions ?? {},
+    access_restrictions: user.access_restrictions
+      ? {
+          denied_groups: [...user.access_restrictions.denied_groups],
+          denied_models: [...user.access_restrictions.denied_models],
+        }
+      : undefined,
   }
 }

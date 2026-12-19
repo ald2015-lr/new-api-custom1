@@ -1181,6 +1181,9 @@ it('labels account operation parameters', async () => {
             verification_method: 'passkey',
             password_reset: true,
             admin_permissions_updated: false,
+            access_restrictions_updated: true,
+            denied_group_count: 1,
+            denied_model_count: 3,
             provider_id: 5,
           },
         },
@@ -1194,6 +1197,9 @@ it('labels account operation parameters', async () => {
     { label: 'Verification method', value: 'Passkey' },
     { label: 'Reset password', value: true },
     { label: 'Admin permissions updated', value: false },
+    { label: 'Usage restrictions updated', value: true },
+    { label: 'Denied groups', value: 1 },
+    { label: 'Denied model rules', value: 3 },
     { label: 'Provider ID', value: 5 },
   ])
 })

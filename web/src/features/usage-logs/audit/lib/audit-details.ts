@@ -210,6 +210,12 @@ export function auditFieldLabel(
       return t('Reset password')
     case 'admin_permissions_updated':
       return t('Admin permissions updated')
+    case 'access_restrictions_updated':
+      return t('Usage restrictions updated')
+    case 'denied_group_count':
+      return t('Denied groups')
+    case 'denied_model_count':
+      return t('Denied model rules')
     case 'provider_id':
       return t('Provider ID')
     case 'inviter_id':
