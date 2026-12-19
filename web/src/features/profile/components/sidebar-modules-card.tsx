@@ -21,6 +21,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -65,6 +67,11 @@ export function SidebarModulesCard() {
   const [config, setConfig] = useState<SidebarModulesConfig>({})
   // The user whose settings the card shows; saving is allowed only for them.
   const [ownerId, setOwnerId] = useState<number | null>(null)
+  // Until the settings are loaded there is nothing to save: a failed load
+  // offers a retry instead of defaults that would overwrite the saved ones.
+  const [loadState, setLoadState] = useState<'loading' | 'loaded' | 'failed'>(
+    'loading'
+  )
 
   const sectionDefs: SectionDef[] = [
     {
@@ -161,12 +168,13 @@ export function SidebarModulesCard() {
     : []
 
   const loadConfig = useCallback(async () => {
+    setLoadState('loading')
     try {
       // getUserProfile rejects a profile that is not the signed-in user's.
       const res = await getUserProfile()
       if (!res.success || !res.data) {
-        setConfig({})
         setOwnerId(null)
+        setLoadState('failed')
         return
       }
       let parsed: SidebarModulesConfig = {}
@@ -179,9 +187,10 @@ export function SidebarModulesCard() {
       }
       setConfig(parsed)
       setOwnerId(res.data.id)
+      setLoadState('loaded')
     } catch {
-      setConfig({})
       setOwnerId(null)
+      setLoadState('failed')
     }
   }, [])
 
@@ -272,63 +281,75 @@ export function SidebarModulesCard() {
         </div>
       </CardHeader>
       <CardContent className='space-y-4 p-3 sm:space-y-5 sm:p-5'>
-        {visibleSectionDefs.map((section) => {
-          const sectionEnabled = config[section.key]?.enabled !== false
-          return (
-            <div
-              key={section.key}
-              className='bg-background/60 rounded-xl border p-3'
-            >
-              <div className='flex items-start justify-between gap-3'>
-                <div className='min-w-0'>
-                  <p className='text-sm font-medium'>{section.title}</p>
-                  <p className='text-muted-foreground text-xs'>
-                    {section.description}
-                  </p>
-                </div>
-                <Switch
-                  checked={sectionEnabled}
-                  onCheckedChange={(v) => toggleSection(section.key, v)}
-                />
-              </div>
-              <div className='mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1'>
-                {section.modules.map((mod) => (
-                  <div
-                    key={mod.key}
-                    className={`flex min-h-16 items-center justify-between rounded-lg border p-3 ${
-                      sectionEnabled ? '' : 'opacity-50'
-                    }`}
-                  >
-                    <div className='mr-2 min-w-0'>
-                      <p className='truncate text-sm font-medium'>
-                        {mod.title}
-                      </p>
-                      <p className='text-muted-foreground truncate text-xs'>
-                        {mod.description}
+        {loadState === 'loading' && <LoadingState />}
+        {loadState === 'failed' && (
+          <ErrorState
+            title={t('Failed to load settings')}
+            onRetry={() => void loadConfig()}
+            className='min-h-[200px]'
+          />
+        )}
+        {loadState === 'loaded' && (
+          <>
+            {visibleSectionDefs.map((section) => {
+              const sectionEnabled = config[section.key]?.enabled !== false
+              return (
+                <div
+                  key={section.key}
+                  className='bg-background/60 rounded-xl border p-3'
+                >
+                  <div className='flex items-start justify-between gap-3'>
+                    <div className='min-w-0'>
+                      <p className='text-sm font-medium'>{section.title}</p>
+                      <p className='text-muted-foreground text-xs'>
+                        {section.description}
                       </p>
                     </div>
                     <Switch
-                      checked={config[section.key]?.[mod.key] !== false}
-                      onCheckedChange={(v) =>
-                        toggleModule(section.key, mod.key, v)
-                      }
-                      disabled={!sectionEnabled}
+                      checked={sectionEnabled}
+                      onCheckedChange={(v) => toggleSection(section.key, v)}
                     />
                   </div>
-                ))}
-              </div>
-            </div>
-          )
-        })}
+                  <div className='mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1'>
+                    {section.modules.map((mod) => (
+                      <div
+                        key={mod.key}
+                        className={`flex min-h-16 items-center justify-between rounded-lg border p-3 ${
+                          sectionEnabled ? '' : 'opacity-50'
+                        }`}
+                      >
+                        <div className='mr-2 min-w-0'>
+                          <p className='truncate text-sm font-medium'>
+                            {mod.title}
+                          </p>
+                          <p className='text-muted-foreground truncate text-xs'>
+                            {mod.description}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={config[section.key]?.[mod.key] !== false}
+                          onCheckedChange={(v) =>
+                            toggleModule(section.key, mod.key, v)
+                          }
+                          disabled={!sectionEnabled}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )
+            })}
 
-        <div className='flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end'>
-          <Button variant='outline' onClick={handleReset}>
-            {t('Reset to Default')}
-          </Button>
-          <Button onClick={handleSave} disabled={loading}>
-            {loading ? t('Saving...') : t('Save Changes')}
-          </Button>
-        </div>
+            <div className='flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end'>
+              <Button variant='outline' onClick={handleReset}>
+                {t('Reset to Default')}
+              </Button>
+              <Button onClick={handleSave} disabled={loading}>
+                {loading ? t('Saving...') : t('Save Changes')}
+              </Button>
+            </div>
+          </>
+        )}
       </CardContent>
     </Card>
   )

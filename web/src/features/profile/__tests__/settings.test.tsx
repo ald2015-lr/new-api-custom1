@@ -441,19 +441,90 @@ describe('sidebar module settings', () => {
       renderSidebarModulesCard()
       await waitFor(() => expect(mismatch).toHaveBeenCalledTimes(1))
 
-      for (const control of screen.getAllByRole('switch')) {
-        expect(control).toBeChecked()
-      }
-      fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
-
-      await waitFor(() =>
-        expect(toastError).toHaveBeenCalledWith(PROFILE_OWNER_MISMATCH_MESSAGE)
-      )
+      // The refused profile counts as not loaded: the root has already said
+      // why, and the card has nothing to show or save.
+      expect(
+        await screen.findByRole('button', { name: 'Retry' })
+      ).toBeInTheDocument()
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Save Changes' })
+      ).not.toBeInTheDocument()
       expect(put).not.toHaveBeenCalled()
+      expect(toastError).not.toHaveBeenCalledWith(
+        PROFILE_OWNER_MISMATCH_MESSAGE
+      )
     } finally {
       unsubscribe()
     }
   })
+
+  it('saving modules loaded for a user who is no longer signed in refuses with the ownership message', async () => {
+    mockProfileRead(profile.id, { console: { enabled: false } })
+    const put = vi.spyOn(api, 'put')
+    const toastError = vi.spyOn(toast, 'error')
+    renderSidebarModulesCard()
+    const save = await screen.findByRole('button', { name: 'Save Changes' })
+
+    useAuthStore.getState().auth.setBundle(bundleFor(2))
+    fireEvent.click(save)
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(PROFILE_OWNER_MISMATCH_MESSAGE)
+    )
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'a failed request',
+      () => Promise.reject(new Error('Request failed with status code 502')),
+    ],
+    [
+      'an unsuccessful answer',
+      () => Promise.resolve({ data: { success: false, message: 'busy' } }),
+    ],
+  ])(
+    "after %s the sidebar card offers a retry instead of saving, and never claims the data is another account's",
+    async (_, firstAnswer) => {
+      const get = vi
+        .spyOn(api, 'get')
+        .mockImplementationOnce(firstAnswer)
+        .mockResolvedValue({
+          data: {
+            success: true,
+            data: {
+              ...profile,
+              sidebar_modules: JSON.stringify({ console: { enabled: false } }),
+            },
+          },
+        })
+      const put = vi.spyOn(api, 'put')
+      const toastError = vi.spyOn(toast, 'error')
+      renderSidebarModulesCard()
+
+      const retry = await screen.findByRole('button', { name: 'Retry' })
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Save Changes' })
+      ).not.toBeInTheDocument()
+
+      fireEvent.click(retry)
+
+      await waitFor(() =>
+        expect(
+          screen
+            .getAllByRole('switch')
+            .some((control) => control.getAttribute('aria-checked') === 'false')
+        ).toBe(true)
+      )
+      expect(get).toHaveBeenCalledTimes(2)
+      expect(put).not.toHaveBeenCalled()
+      expect(toastError).not.toHaveBeenCalledWith(
+        PROFILE_OWNER_MISMATCH_MESSAGE
+      )
+    }
+  )
 
   it('saving sidebar modules after the account changed does not write the old user back', async () => {
     const get = mockProfileRead(profile.id, { console: { enabled: false } })
