@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { NOTICE_POPUP_ACK_STORAGE_KEY } from '@/features/notice-popup/constants'
 import { THEME_STORAGE_KEYS } from '@/lib/theme-storage'
 
 const FRONTEND_CACHE_VERSION = 'default-v1'
@@ -27,6 +28,9 @@ const PRESERVED_LOCAL_STORAGE_KEYS = new Set([
   'uid',
   'aff',
   'oauth:binding:result',
+  // Which notice popups this browser closed: a cache version bump must not
+  // show the popup again to everyone.
+  NOTICE_POPUP_ACK_STORAGE_KEY,
 ])
 
 export function initializeFrontendCache(): void {
