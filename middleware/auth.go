@@ -443,6 +443,22 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	}
 }
 
+// RequireAnyPermission is RequirePermission for a route that serves several
+// areas: one of permissions is enough, and the handler limits what it reads
+// or writes to the areas the caller holds.
+func RequireAnyPermission(permissions ...authz.Permission) func(c *gin.Context) {
+	return func(c *gin.Context) {
+		userID, role := c.GetInt("id"), c.GetInt("role")
+		for _, permission := range permissions {
+			if authz.Can(userID, role, permission) && AccessTokenGrants(c, permission) {
+				c.Next()
+				return
+			}
+		}
+		abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
+	}
+}
+
 // AccessTokenGrants reports whether the request's credential may exercise
 // permission. A browser session and a legacy token carry the user's whole
 // grant; a scoped personal access token acts only within its scopes, so a

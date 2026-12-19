@@ -212,6 +212,15 @@ func SetApiRouter(router *gin.Engine) {
 		for _, route := range optionPermissionRoutes {
 			handlePermissionRoute(optionRoute, route.method, route.path, route.permission, route.handler)
 		}
+		// GET and PUT /api/option/ also serve the Plugins and Model audit
+		// pages, whose settings are option keys of their own area: they take
+		// option, plugin or model_audit, and controller/option.go limits the
+		// keys to the caller's areas. An access token still needs the option
+		// scope for the route.
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/option/", authz.OptionRead)
+		optionRoute.GET("/", middleware.RequireAnyPermission(authz.OptionRead, authz.PluginRead, authz.ModelAuditRead), controller.GetOptions)
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodPut, "/api/option/", authz.OptionWrite)
+		optionRoute.PUT("/", middleware.RequireAnyPermission(authz.OptionWrite, authz.PluginWrite, authz.ModelAuditWrite), controller.UpdateOption)
 		handlePermissionRoute(optionRoute, http.MethodGet, "/client_ip", authz.OptionRead, middleware.DisableCache(), controller.GetClientIP)
 		handlePermissionRoute(optionRoute, http.MethodPatch, "/model_pricing", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.UpdateModelPricingConfig)
 		handlePermissionRoute(optionRoute, http.MethodPost, "/model_pricing/convert_all", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.ConvertAllModelPricing)
@@ -467,10 +476,8 @@ var redemptionPermissionRoutes = []permissionRoute{
 // extra middleware (client IP, pricing writes, the compliance confirmation)
 // are registered next to the group.
 var optionPermissionRoutes = []permissionRoute{
-	{method: http.MethodGet, path: "/", permission: authz.OptionRead, handler: controller.GetOptions},
 	{method: http.MethodGet, path: "/request_policy", permission: authz.OptionRead, handler: controller.GetRequestPolicy},
 	{method: http.MethodPatch, path: "/request_policy", permission: authz.OptionWrite, handler: controller.UpdateRequestPolicy},
-	{method: http.MethodPut, path: "/", permission: authz.OptionWrite, handler: controller.UpdateOption},
 	{method: http.MethodPut, path: "/passkey/domains", permission: authz.OptionWrite, handler: controller.UpdatePasskeyDomains},
 	{method: http.MethodPut, path: "/invite_abuse", permission: authz.OptionWrite, handler: controller.UpdateInviteAbuseOptions},
 	{method: http.MethodPut, path: "/model_square", permission: authz.OptionWrite, handler: controller.UpdateModelSquareOptions},

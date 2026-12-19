@@ -171,30 +171,39 @@ func (access optionAccess) can(permission authz.Permission) bool {
 	return access.allowed[permission.Resource][permission.Action]
 }
 
-// canRead reports whether GET /api/option/ may show the key.
+// canRead reports whether GET /api/option/ may show the key. The route also
+// serves the Plugins and Model audit pages, so their keys need only plugin or
+// model_audit; every other key needs option:read.
 func (access optionAccess) canRead(key string) bool {
 	switch optionKeyArea(key) {
 	case optionAreaPaymentGateway:
-		return access.can(authz.PaymentGatewayRead)
+		return access.can(authz.OptionRead) && access.can(authz.PaymentGatewayRead)
 	case optionAreaModelAudit:
 		return access.can(authz.ModelAuditRead)
 	case optionAreaPlugin:
 		return access.can(authz.PluginRead)
 	}
-	return true
+	return access.can(authz.OptionRead)
 }
 
-// canWrite reports whether PUT /api/option/ may change the key.
+// canWrite reports whether PUT /api/option/ may change the key: plugin and
+// model audit keys need plugin or model_audit write, every other key
+// option:write and the area's own permission.
 func (access optionAccess) canWrite(key string) bool {
+	switch optionKeyArea(key) {
+	case optionAreaModelAudit:
+		return access.can(authz.ModelAuditWrite)
+	case optionAreaPlugin:
+		return access.can(authz.PluginWrite)
+	}
+	if !access.can(authz.OptionWrite) {
+		return false
+	}
 	switch optionKeyArea(key) {
 	case optionAreaPaymentGateway, optionAreaPaymentStatus:
 		return access.can(authz.PaymentGatewayWrite)
 	case optionAreaBilling:
 		return access.can(authz.BillingWrite)
-	case optionAreaModelAudit:
-		return access.can(authz.ModelAuditWrite)
-	case optionAreaPlugin:
-		return access.can(authz.PluginWrite)
 	case optionAreaRootOnly:
 		return access.root
 	}
@@ -245,8 +254,8 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 
 // GetOptions lists the settings the caller may read: secret keys never, and
 // the keys of an area the caller may not read (optionAccess.canRead) neither.
-// The computed entries appended below belong to areas every option reader
-// may read.
+// The computed entries appended below are general or billing settings, listed
+// only with option:read.
 func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	optionValues := make(map[string]string)
@@ -278,15 +287,23 @@ func GetOptions(c *gin.Context) {
 			optionValues[k] = value
 		}
 	}
-	options = append(options, &model.Option{
-		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
-	})
-	// Where this node's running login signing key came from (env, database or
-	// random); the key itself is never in OptionMap or in this response.
-	options = append(options, &model.Option{
-		Key: model.KeepLoginAcrossRestartSourceOptionKey, Value: string(common.SessionSecretSource),
-	})
+	readsSettings := access.can(authz.OptionRead)
+	if readsSettings {
+		options = append(options, &model.Option{
+			Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
+		})
+		// Where this node's running login signing key came from (env,
+		// database or random); the key itself is never in OptionMap or in
+		// this response.
+		options = append(options, &model.Option{
+			Key: model.KeepLoginAcrossRestartSourceOptionKey, Value: string(common.SessionSecretSource),
+		})
+	}
 	common.OptionMapRWMutex.Unlock()
+	if !readsSettings {
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": options})
+		return
+	}
 	// Display the same effective expressions used by pricing and settlement,
 	// including built-in defaults absent from persisted administrator options.
 	for key, values := range map[string]map[string]string{

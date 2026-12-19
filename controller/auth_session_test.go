@@ -211,6 +211,7 @@ func TestOptionsNeverReturnTheLoginSigningKey(t *testing.T) {
 	response := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(response)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	c.Set("role", common.RoleRootUser)
 	GetOptions(c)
 	require.Equal(t, http.StatusOK, response.Code)
 	body := response.Body.String()
@@ -225,6 +226,7 @@ func TestOptionsNeverReturnTheLoginSigningKey(t *testing.T) {
 		response := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(response)
 		c.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(request))
+		c.Set("role", common.RoleRootUser)
 		UpdateOption(c)
 		return response.Body.String()
 	}

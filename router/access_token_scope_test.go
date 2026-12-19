@@ -105,6 +105,8 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 	"POST /api/user/topup/complete":              authz.BillingWrite,
 	"GET /api/user/invite_abuse/preview":         authz.BillingRead,
 	"GET /api/request_plugin/instances":          authz.TaskPluginBind,
+	"GET /api/option/":                           authz.OptionRead,
+	"PUT /api/option/":                           authz.OptionWrite,
 	"GET /api/option/client_ip":                  authz.OptionRead,
 	"PATCH /api/option/model_pricing":            authz.OptionWrite,
 	"POST /api/option/model_pricing/convert_all": authz.OptionWrite,
@@ -1236,6 +1238,87 @@ func TestOptionKeyAreasFollowAccessTokenScopes(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, response.Code)
 	assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
 	assert.Contains(t, response.Body.String(), "billing:write")
+}
+
+// The Plugins and Model audit pages keep their own settings as option keys:
+// GET and PUT /api/option/ take option, plugin or model_audit, and an admin
+// root left on Plugins and Model audit but took off System settings reads
+// and writes only those keys (the matrix says these areas include their
+// settings). Without any of the three the routes are refused.
+func TestOptionRoutesServePluginAndModelAuditSettings(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	previousOptions := common.OptionMap
+	model.InitOptionMap()
+	common.OptionMapRWMutex.RLock()
+	defaults := maps.Clone(common.OptionMap)
+	common.OptionMapRWMutex.RUnlock()
+	t.Cleanup(func() {
+		for key, value := range defaults {
+			if common.OptionMap[key] != value {
+				assert.NoError(t, model.UpdateOption(key, value), key)
+			}
+		}
+		common.OptionMap = previousOptions
+	})
+	engine := newAccessTokenScopeTestEngine(t)
+	settingsOff := authz.PermissionsMap{authz.ResourceOption: {authz.ActionRead: false, authz.ActionWrite: false}}
+	adminSession := routerSessionToken(t, db, "plugins-and-audit-admin", common.RoleAdminUser)
+	var adminID int
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "plugins-and-audit-admin").Select("id").Scan(&adminID).Error)
+	require.NoError(t, authz.SetUserPermissions(adminID, settingsOff))
+	noneSession := routerSessionToken(t, db, "no-settings-admin", common.RoleAdminUser)
+	var noneID int
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "no-settings-admin").Select("id").Scan(&noneID).Error)
+	require.NoError(t, authz.SetUserPermissions(noneID, settingsOff))
+	require.NoError(t, authz.SetUserPermissions(noneID, authz.PermissionsMap{
+		authz.ResourcePlugin:     {authz.ActionRead: false, authz.ActionWrite: false},
+		authz.ResourceModelAudit: {authz.ActionRead: false, authz.ActionWrite: false},
+	}))
+	send := func(method, body, token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/api/option/", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+
+	response := send(http.MethodGet, "", adminSession)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var listed struct {
+		Data []model.Option `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &listed))
+	keys := make([]string, 0, len(listed.Data))
+	for _, option := range listed.Data {
+		keys = append(keys, option.Key)
+	}
+	assert.Contains(t, keys, "TaskPluginEnabled")
+	assert.Contains(t, keys, "fingerprint_setting.enabled")
+	for _, key := range []string{"SystemName", "SMTPServer", "QuotaForNewUser", "PayAddress", "ResendKeyConfigured", "CompletionRatioMeta"} {
+		assert.NotContains(t, keys, key, "%s needs System settings", key)
+	}
+	for _, key := range keys {
+		assert.True(t, key == "TaskPluginEnabled" || strings.HasPrefix(key, "TaskPlugin") || strings.HasPrefix(key, "fingerprint_setting.") ||
+			strings.HasPrefix(key, "request_plugin_setting."), "an admin without System settings sees %s", key)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"TaskPluginEnabled", defaults["TaskPluginEnabled"]},
+		{"fingerprint_setting.public_status_enabled", "true"},
+	} {
+		response = send(http.MethodPut, fmt.Sprintf(`{"key":%q,"value":%q}`, tc.key, tc.value), adminSession)
+		assert.Equal(t, http.StatusOK, response.Code, "%s: %s", tc.key, response.Body.String())
+		assert.Contains(t, response.Body.String(), `"success":true`, tc.key)
+	}
+	response = send(http.MethodPut, `{"key":"SystemName","value":"Not Allowed"}`, adminSession)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Equal(t, defaults["SystemName"], common.OptionMap["SystemName"])
+
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		response = send(method, `{"key":"TaskPluginEnabled","value":"true"}`, noneSession)
+		assert.Equal(t, http.StatusForbidden, response.Code, method)
+		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", method)
+	}
 }
 
 // The payment gateway routes are root only by default: an admin is refused
