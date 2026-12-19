@@ -353,7 +353,7 @@ describe('model pricing badge', () => {
     await waitFor(() => expect(badgedEntries()).toHaveLength(0))
   })
 
-  it('never asks for the count below the super administrator role', async () => {
+  it('never asks for the count without option read', async () => {
     const { get } = await renderSidebar(
       '/dashboard/overview',
       ROLE.ADMIN,
@@ -536,7 +536,7 @@ describe('model audit sidebar entry', () => {
     expect(titles).toContain('Model audit')
   })
 
-  it('an admin does not see Model audit', async () => {
+  it('an admin without model audit read does not see Model audit', async () => {
     const titles = await renderAdminEntries({
       id: 2,
       username: 'admin',
@@ -545,5 +545,201 @@ describe('model audit sidebar entry', () => {
     })
     expect(titles).toContain('Users')
     expect(titles).not.toContain('Model audit')
+  })
+})
+
+const READ_WRITE = { read: true, write: true }
+const NONE = { read: false, write: false }
+
+/** An admin as the server reports the default admin baseline, with overrides. */
+function delegatedAdmin(
+  overrides: Record<string, Record<string, boolean>> = {},
+  adminRole: 'admin' | 'deputy' = 'admin'
+): AuthUser {
+  return {
+    id: 2,
+    username: adminRole,
+    role: ROLE.ADMIN,
+    admin_role: adminRole,
+    permissions: {
+      sidebar_settings: true,
+      admin_permissions: {
+        option: READ_WRITE,
+        plugin: READ_WRITE,
+        ops: READ_WRITE,
+        model_audit: READ_WRITE,
+        billing: READ_WRITE,
+        redemption: NONE,
+        payment_gateway: NONE,
+        ...overrides,
+      },
+    },
+  }
+}
+
+describe('delegated admin entries', () => {
+  it('an admin with option, plugin, ops and model audit read sees System Settings, System Info, Plugins, Request processing and Model audit', async () => {
+    const titles = await renderAdminEntries(delegatedAdmin())
+    for (const title of [
+      'System Settings',
+      'System Info',
+      'Plugins',
+      'Request processing',
+      'Model audit',
+    ]) {
+      expect(titles).toContain(title)
+    }
+  })
+
+  it('an admin whose option read root removed does not see System Settings', async () => {
+    const titles = await renderAdminEntries(delegatedAdmin({ option: NONE }))
+    expect(titles).toContain('Plugins')
+    expect(titles).not.toContain('System Settings')
+  })
+
+  it.each([
+    ['ops', 'System Info'],
+    ['model_audit', 'Model audit'],
+  ])(
+    'an admin whose %s read root removed does not see %s',
+    async (resource, title) => {
+      const titles = await renderAdminEntries(
+        delegatedAdmin({ [resource]: NONE })
+      )
+      expect(titles).toContain('System Settings')
+      expect(titles).not.toContain(title)
+    }
+  )
+
+  it('an admin whose plugin read root removed sees neither Plugins nor Request processing', async () => {
+    const titles = await renderAdminEntries(delegatedAdmin({ plugin: NONE }))
+    expect(titles).not.toContain('Plugins')
+    expect(titles).not.toContain('Request processing')
+  })
+
+  it('an admin without redemption read does not see Redemption Codes', async () => {
+    const titles = await renderAdminEntries(delegatedAdmin())
+    expect(titles).toContain('Subscriptions')
+    expect(titles).not.toContain('Redemption Codes')
+  })
+
+  // Accounts made before the delegation stored the admin role default
+  // `admin.setting: false` in their sidebar_modules; no screen can change it.
+  it('a stored admin.setting=false in sidebar_modules does not hide System Settings from an admin with option read', async () => {
+    const titles = await renderAdminEntries({
+      ...delegatedAdmin(),
+      sidebar_modules: JSON.stringify({
+        admin: {
+          enabled: true,
+          channel: true,
+          models: true,
+          redemption: true,
+          user: true,
+          setting: false,
+        },
+      }),
+    })
+    expect(titles).toContain('System Settings')
+  })
+
+  it('the site-wide sidebar setting still hides System Settings from everyone', async () => {
+    const { result } = sidebarFor(
+      { admin: { enabled: true, setting: false, channel: true } },
+      undefined,
+      true,
+      undefined,
+      { role: ROLE.SUPER_ADMIN }
+    )
+    const titles = result.current
+      .flatMap((group) => group.items)
+      .map((item) => item.title)
+    expect(titles).toContain('Channels')
+    expect(titles).not.toContain('System Settings')
+  })
+
+  it('a personal sidebar setting still hides a console entry', async () => {
+    const { result } = sidebarFor(undefined, {
+      console: { enabled: true, token: false },
+    })
+    const titles = result.current
+      .flatMap((group) => group.items)
+      .map((item) => item.title)
+    expect(titles).not.toContain('API Keys')
+  })
+})
+
+/** Lists the entries and sub-entries of the System Settings sidebar. */
+function SettingsEntries() {
+  const { navGroups } = useSidebarView()
+  const titles = navGroups
+    .flatMap((group) => group.items)
+    .flatMap((item) => [
+      item.title,
+      ...(item.items ?? []).map((sub) => `${item.title} › ${sub.title}`),
+    ])
+  return (
+    <ul aria-label='Settings entries'>
+      {titles.map((title) => (
+        <li key={title}>{title}</li>
+      ))}
+    </ul>
+  )
+}
+
+async function renderSettingsEntries(user: AuthUser) {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: [] },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+  useAuthStore.getState().auth.setUser(user)
+  const router = createRouter({
+    routeTree: createRootRoute({ component: SettingsEntries }),
+    history: createMemoryHistory({ initialEntries: ['/system-settings/site'] }),
+  })
+  await router.load()
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
+  const list = await screen.findByRole('list', { name: 'Settings entries' })
+  return Array.from(list.querySelectorAll('li'), (item) => item.textContent)
+}
+
+describe('System Settings sidebar entries', () => {
+  it('inside System Settings an admin without payment_gateway read sees no Payment Gateway item', async () => {
+    const titles = await renderSettingsEntries(delegatedAdmin())
+    expect(titles).toContain('Billing & Payment › Quota Settings')
+    expect(titles).not.toContain('Billing & Payment › Payment Gateway')
+  })
+
+  it('inside System Settings root sees the Payment Gateway item', async () => {
+    const titles = await renderSettingsEntries({
+      id: 1,
+      username: 'root',
+      role: ROLE.SUPER_ADMIN,
+    })
+    expect(titles).toContain('Billing & Payment › Payment Gateway')
+  })
+
+  it('a deputy (no billing read) sees no Billing & Payment items inside System Settings', async () => {
+    const titles = await renderSettingsEntries(
+      delegatedAdmin({ billing: NONE }, 'deputy')
+    )
+    expect(titles).toContain('Site & Branding')
+    expect(titles).toContain('Authentication')
+    expect(titles.some((title) => title?.startsWith('Billing & Payment'))).toBe(
+      false
+    )
+  })
+
+  it('an admin without ops read sees no Log Maintenance and Performance items', async () => {
+    const titles = await renderSettingsEntries(delegatedAdmin({ ops: NONE }))
+    expect(titles).toContain('Operations › Email & Notifications')
+    expect(titles).not.toContain('Operations › Log Maintenance')
+    expect(titles).not.toContain('Operations › Performance')
   })
 })

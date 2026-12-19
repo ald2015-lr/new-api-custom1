@@ -29,7 +29,11 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { ROLE } from '@/lib/roles'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -42,8 +46,13 @@ import { prefetchChannelMutateDrawerWhenIdle } from './lib/channel-dialog-chunks
 
 export function Channels() {
   const { t } = useTranslation()
-  const isRoot = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  // The retry settings live in System Settings (option:read).
+  const canOpenRetrySettings = useAuthStore((state) =>
+    holdsAdminPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.OPTION,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
   )
   // The channel editor is a chunk of its own; fetch it once the list settled.
   useEffect(() => prefetchChannelMutateDrawerWhenIdle(), [])
@@ -58,7 +67,7 @@ export function Channels() {
     typeof retryTimes === 'number' ? `${t('Max Retries')}: ${retryTimes}` : null
   let retryBadge = null
   if (retryLabel) {
-    retryBadge = isRoot ? (
+    retryBadge = canOpenRetrySettings ? (
       <Tooltip>
         <TooltipTrigger
           render={

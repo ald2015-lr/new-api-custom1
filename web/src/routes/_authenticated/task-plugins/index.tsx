@@ -16,18 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
 
 import { TaskPlugins } from '@/features/task-plugins'
 import { taskPluginsSearchSchema } from '@/features/task-plugins/lib/plugin-kinds'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  requireAdminPermission,
+} from '@/lib/admin-permissions'
 
 export const Route = createFileRoute('/_authenticated/task-plugins/')({
-  beforeLoad: () => {
-    const { auth } = useAuthStore.getState()
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
-  },
+  beforeLoad: () =>
+    requireAdminPermission(
+      ADMIN_PERMISSION_RESOURCES.PLUGIN,
+      ADMIN_PERMISSION_ACTIONS.READ
+    ),
   validateSearch: taskPluginsSearchSchema,
   component: TaskPlugins,
 })

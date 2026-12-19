@@ -81,6 +81,10 @@ export function authAuditValueLabel(
         return t('captcha missing or incorrect')
       case 'invalid_email':
         return t('invalid email address')
+      case 'privileged_review_required':
+        return t(
+          'paused for administrator accounts until root reviews the sign-in settings'
+        )
       default:
         return value
     }

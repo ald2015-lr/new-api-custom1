@@ -16,21 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute, redirect } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
 
 import { SystemSettings } from '@/features/system-settings'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  requireAdminPermission,
+} from '@/lib/admin-permissions'
 
+// Every page of System Settings needs option:read; the section guards of the
+// pages add the permissions of single sections (billing, payment gateway, ops).
 export const Route = createFileRoute('/_authenticated/system-settings')({
-  beforeLoad: () => {
-    const { auth } = useAuthStore.getState()
-
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
-      throw redirect({
-        to: '/403',
-      })
-    }
-  },
+  beforeLoad: () =>
+    requireAdminPermission(
+      ADMIN_PERMISSION_RESOURCES.OPTION,
+      ADMIN_PERMISSION_ACTIONS.READ
+    ),
   component: SystemSettings,
 })

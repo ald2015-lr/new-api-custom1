@@ -9706,6 +9706,26 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 исчерпан у {{count}} из {{total}} ключей: сейчас изображения V5 через них расходуют Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 на исходе у {{count}} из {{total}} ключей; изображения V5 через них пока не расходуют Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Сейчас изображения V5 через {{count}} из {{total}} ключей не расходуют Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Мало Anlas у {{count}} из {{total}} ключей: не хватит на одно изображение V5 за Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Мало Anlas у {{count}} из {{total}} ключей: не хватит на одно изображение V5 за Anlas",
+    "View every system settings section except the payment gateway, including custom OAuth providers and price sync sources.": "Просмотр всех разделов системных настроек, кроме платёжного шлюза, включая пользовательских провайдеров OAuth и источники синхронизации цен.",
+    "Change every system settings section except the payment gateway, including sign-in methods, email delivery and security limits. Billing sections also need Recharge users and manage plans.": "Изменение всех разделов системных настроек, кроме платёжного шлюза, включая способы входа, отправку почты и ограничения безопасности. Для разделов оплаты также нужно право «Пополнение пользователей и управление планами».",
+    "View installed task plugins, request processing instances and their settings.": "Просмотр установленных плагинов задач, экземпляров обработки запросов и их настроек.",
+    "Install, configure, test and remove task plugins, and change request processing.": "Установка, настройка, проверка и удаление плагинов задач, изменение обработки запросов.",
+    "View performance, system tasks, system information and upstream diagnostics in logs.": "Просмотр производительности, системных задач, сведений о системе и диагностики вышестоящих сервисов в журналах.",
+    "Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.": "Запуск задач обслуживания и действий с производительностью. Для очистки журналов также нужно право «Пополнение пользователей и управление планами».",
+    "View model audit status, runs, references, settings and the private transparency log.": "Просмотр состояния аудита моделей, запусков, эталонов, настроек и закрытого журнала прозрачности.",
+    "Run model audits and change their references, vendor keys, targets and settings.": "Запуск аудита моделей и изменение эталонов, ключей поставщиков, целей и настроек.",
+    "View payment gateway settings. Secret keys are never shown.": "Просмотр настроек платёжного шлюза. Секретные ключи никогда не показываются.",
+    "Change payment gateway settings and keys, and confirm the payment compliance terms.": "Изменение настроек и ключей платёжного шлюза и подтверждение условий соответствия для платежей.",
+    "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings": "Вход этим способом для учётных записей администраторов приостановлен, пока root не проверит настройки входа",
+    "Only root can change this setting": "Только root может изменить эту настройку",
+    "Sign-in settings need root review": "Настройки входа требуют проверки root",
+    "An administrator changed sign-in or email delivery settings. Until root reviews them and confirms, administrator and root accounts cannot sign in with OIDC, custom OAuth or WeChat, and password reset emails are not sent to them.": "Администратор изменил настройки входа или отправки почты. Пока root не проверит и не подтвердит их, учётные записи администраторов и root не могут входить через OIDC, пользовательский OAuth или WeChat, а письма для сброса пароля им не отправляются.",
+    "Mark as reviewed": "Отметить как проверенное",
+    "Mark sign-in settings as reviewed?": "Отметить настройки входа как проверенные?",
+    "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "Подтвердите, что настройки OIDC, пользовательского OAuth, WeChat, отправки почты и адреса сервера верны.",
+    "Sign-in settings marked as reviewed": "Настройки входа отмечены как проверенные",
+    "paused for administrator accounts until root reviews the sign-in settings": "приостановлено для учётных записей администраторов, пока root не проверит настройки входа",
+    "Only root and administrators with model audit access can see this page now.": "Сейчас эту страницу видят только root и администраторы с доступом к аудиту моделей."
   }
 }

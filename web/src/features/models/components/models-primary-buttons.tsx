@@ -29,7 +29,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { useCanEditModelPricing } from '@/features/model-pricing/api'
-import { ROLE } from '@/lib/roles'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { useModels } from './models-provider'
@@ -38,9 +42,13 @@ export function ModelsPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useModels()
   const canPrice = useCanEditModelPricing()
-  // The order is a site setting, which only the root user can save.
-  const isRoot = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  // The order is a site setting (option:write).
+  const canOrderModelSquare = useAuthStore((state) =>
+    holdsAdminPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.OPTION,
+      ADMIN_PERMISSION_ACTIONS.WRITE
+    )
   )
 
   const handleCreateModel = () => {
@@ -74,7 +82,7 @@ export function ModelsPrimaryButtons() {
           {t('Sync pricing')}
         </Button>
       )}
-      {isRoot && (
+      {canOrderModelSquare && (
         <Button
           onClick={() => setOpen('model-square-order')}
           variant='outline'

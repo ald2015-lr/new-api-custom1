@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance, type i18n as I18n } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
@@ -274,12 +280,16 @@ const rootViewer: AuthUser = { id: 1, username: 'root', role: 100 }
 function renderRechargeDrawer(
   currentRow?: User,
   served: Partial<User> = {},
-  { viewer = rootViewer, i18n }: { viewer?: AuthUser; i18n?: I18n } = {}
+  {
+    viewer = rootViewer,
+    i18n,
+    catalog = rechargeCatalog,
+  }: { viewer?: AuthUser; i18n?: I18n; catalog?: object } = {}
 ) {
   useAuthStore.getState().auth.setUser(viewer)
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/authz/catalog') {
-      return { data: { success: true, data: rechargeCatalog } }
+      return { data: { success: true, data: catalog } }
     }
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default'] } }
@@ -624,3 +634,117 @@ it.each([
     ).toBeInTheDocument()
   }
 )
+
+function viewEditResource(
+  resource: string,
+  labelKey: string,
+  recharge = false
+) {
+  return {
+    resource,
+    label_key: labelKey,
+    recharge,
+    actions: [
+      { action: 'read', label_key: 'View', description_key: '' },
+      { action: 'write', label_key: 'Edit', description_key: '' },
+    ],
+  }
+}
+
+// Catalog as the backend serves it after the delegation: admins hold every
+// console area by default except redemption codes and the payment gateway,
+// which are recharge resources (never held by a deputy).
+const delegatedCatalog = {
+  resources: [
+    viewEditResource('option', 'System settings'),
+    viewEditResource('plugin', 'Plugins'),
+    viewEditResource('ops', 'Operations'),
+    viewEditResource('model_audit', 'Model audit'),
+    viewEditResource('billing', 'Billing management', true),
+    viewEditResource('redemption', 'Redemption codes', true),
+    viewEditResource('payment_gateway', 'Payment Gateway', true),
+  ],
+  roles: [
+    {
+      key: 'admin',
+      grants: {
+        option: { read: true, write: true },
+        plugin: { read: true, write: true },
+        ops: { read: true, write: true },
+        model_audit: { read: true, write: true },
+        billing: { read: true, write: true },
+      },
+    },
+    {
+      key: 'deputy',
+      grants: {
+        option: { read: true, write: true },
+        plugin: { read: true, write: true },
+        ops: { read: true, write: true },
+        model_audit: { read: true, write: true },
+      },
+    },
+  ],
+}
+
+/** The pressed state of each action toggle in the matrix row of `resource`. */
+function matrixRow(resource: string) {
+  const row = screen.getByRole('group', { name: resource })
+  return within(row)
+    .getAllByRole('button')
+    .filter((button) => button.hasAttribute('aria-pressed'))
+    .map((button) => button.getAttribute('aria-pressed'))
+}
+
+it('root creating a new admin sees System settings, Plugins, Operations and Model audit ticked and Payment Gateway and Redemption codes unticked', async () => {
+  renderRechargeDrawer(undefined, {}, { catalog: delegatedCatalog })
+  await screen.findByPlaceholderText('Enter username')
+  await userEvent.click(screen.getByRole('combobox', { name: 'Role' }))
+  await userEvent.click(await screen.findByRole('option', { name: 'Admin' }))
+  await screen.findByRole('group', { name: 'System settings' })
+
+  for (const resource of [
+    'System settings',
+    'Plugins',
+    'Operations',
+    'Model audit',
+  ]) {
+    expect(matrixRow(resource), resource).toEqual(['true', 'true'])
+  }
+  for (const resource of ['Payment Gateway', 'Redemption codes']) {
+    expect(matrixRow(resource), resource).toEqual(['false', 'false'])
+  }
+})
+
+it('root editing a deputy admin sees no Payment Gateway row', async () => {
+  renderRechargeDrawer(deputyTarget, {}, { catalog: delegatedCatalog })
+  await screen.findByDisplayValue('Managed admin')
+  await screen.findByRole('group', { name: 'System settings' })
+
+  expect(
+    screen.queryByRole('group', { name: 'Payment Gateway' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('group', { name: 'Redemption codes' })
+  ).not.toBeInTheDocument()
+  expect(matrixRow('Operations')).toEqual(['true', 'true'])
+})
+
+it('an admin viewer has no permission editor for delegated areas', async () => {
+  renderRechargeDrawer(
+    target,
+    {},
+    {
+      catalog: delegatedCatalog,
+      viewer: { id: 5, username: 'admin', role: 10, admin_role: 'admin' },
+    }
+  )
+  await screen.findByDisplayValue('Managed admin')
+
+  expect(
+    screen.queryByRole('group', { name: 'System settings' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('group', { name: 'Payment Gateway' })
+  ).not.toBeInTheDocument()
+})

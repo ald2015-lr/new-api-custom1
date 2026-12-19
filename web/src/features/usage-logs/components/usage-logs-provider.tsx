@@ -23,21 +23,35 @@ import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
+  holdsAdminPermission,
 } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import { type AuthUser, useAuthStore } from '@/stores/auth-store'
 
 import type { ChannelAffinityInfo } from '../types'
 
 export type LogsViewScope = 'all' | 'self'
 export type LogsViewAccess = 'self' | 'admin' | 'root'
 
+/**
+ * The tier of the logs `user` reads in `viewScope`. The 'root' tier adds the
+ * upstream diagnostics (root_info) the server sends to root and to admins
+ * holding ops:read.
+ */
 export function resolveLogsViewAccess(
-  role: number,
+  user: AuthUser | null | undefined,
   viewScope: LogsViewScope
 ): LogsViewAccess {
-  if (viewScope !== 'all' || role < ROLE.ADMIN) return 'self'
-  return role === ROLE.SUPER_ADMIN ? 'root' : 'admin'
+  if (viewScope !== 'all' || (user?.role ?? ROLE.GUEST) < ROLE.ADMIN) {
+    return 'self'
+  }
+  return holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.OPS,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
+    ? 'root'
+    : 'admin'
 }
 
 interface UsageLogsContextValue {
@@ -111,7 +125,7 @@ export function useLogsViewScope() {
   const role = user?.role ?? ROLE.GUEST
   const { viewScope, setViewScope } = useUsageLogsContext()
   const canManageScope = role >= ROLE.ADMIN
-  const viewAccess = resolveLogsViewAccess(role, viewScope)
+  const viewAccess = resolveLogsViewAccess(user, viewScope)
   const isAdminView = viewAccess !== 'self'
   const isRootView = viewAccess === 'root'
   // Every user's recharge logs (Top-up, Manage) need billing:read, which a

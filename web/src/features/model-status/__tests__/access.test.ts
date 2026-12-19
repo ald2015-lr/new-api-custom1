@@ -24,9 +24,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useUpdateOption } from '@/features/system-settings/hooks/use-update-option'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import { type AuthUser, useAuthStore } from '@/stores/auth-store'
 
-import { canViewModelStatus, resolveModelStatusAccess } from '../lib/access'
+import {
+  canReadModelAudit,
+  canViewModelStatus,
+  resolveModelStatusAccess,
+} from '../lib/access'
 
 afterEach(() => {
   useAuthStore.getState().auth.reset()
@@ -35,6 +39,20 @@ afterEach(() => {
 
 function signInAs(role: number) {
   useAuthStore.getState().auth.setUser({ id: 2, username: 'someone', role })
+}
+
+const ROOT: AuthUser = { id: 1, username: 'root', role: ROLE.SUPER_ADMIN }
+
+function viewer(role: number, modelAuditRead?: boolean): AuthUser {
+  return {
+    id: 2,
+    username: 'someone',
+    role,
+    permissions:
+      modelAuditRead === undefined
+        ? undefined
+        : { admin_permissions: { model_audit: { read: modelAuditRead } } },
+  }
 }
 
 /** Answers GET /api/status with `status`; other requests are unexpected. */
@@ -52,31 +70,44 @@ function newQueryClient() {
 describe('canViewModelStatus', () => {
   it('allows root while the user page is off', () => {
     expect(
-      canViewModelStatus(ROLE.SUPER_ADMIN, {
-        fingerprint_public_status_enabled: false,
-      })
+      canViewModelStatus(ROOT, { fingerprint_public_status_enabled: false })
     ).toBe(true)
   })
 
-  it.each([ROLE.USER, ROLE.ADMIN])(
-    'denies role %i while the user page is off',
-    (role) => {
-      expect(
-        canViewModelStatus(role, { fingerprint_public_status_enabled: false })
-      ).toBe(false)
-    }
-  )
+  // The server returns every site name, unfiltered, to model audit readers.
+  it('allows an admin with model audit read while the user page is off, like root', () => {
+    const admin = viewer(ROLE.ADMIN, true)
+    expect(
+      canViewModelStatus(admin, { fingerprint_public_status_enabled: false })
+    ).toBe(true)
+    expect(canReadModelAudit(admin)).toBe(true)
+    expect(canReadModelAudit(ROOT)).toBe(true)
+  })
+
+  it.each([
+    ['a user', viewer(ROLE.USER)],
+    ['an admin without capabilities', viewer(ROLE.ADMIN)],
+    ['an admin whose model audit read root removed', viewer(ROLE.ADMIN, false)],
+    ['a user holding a stale model audit cell', viewer(ROLE.USER, true)],
+  ])('denies %s while the user page is off', (_kind, user) => {
+    expect(
+      canViewModelStatus(user, { fingerprint_public_status_enabled: false })
+    ).toBe(false)
+    expect(canReadModelAudit(user)).toBe(false)
+  })
 
   it('allows a user while the user page is on', () => {
     expect(
-      canViewModelStatus(ROLE.USER, { fingerprint_public_status_enabled: true })
+      canViewModelStatus(viewer(ROLE.USER), {
+        fingerprint_public_status_enabled: true,
+      })
     ).toBe(true)
   })
 
   it.each([{}, null, undefined, { fingerprint_public_status_enabled: 'true' }])(
     'denies a user when the status carries no true flag (%j)',
     (status) => {
-      expect(canViewModelStatus(ROLE.USER, status)).toBe(false)
+      expect(canViewModelStatus(viewer(ROLE.USER), status)).toBe(false)
     }
   )
 })
@@ -84,6 +115,14 @@ describe('canViewModelStatus', () => {
 describe('resolveModelStatusAccess', () => {
   it('lets root in without reading the status', async () => {
     signInAs(ROLE.SUPER_ADMIN)
+    const get = answerStatus({ fingerprint_public_status_enabled: false })
+
+    expect(await resolveModelStatusAccess(newQueryClient())).toBe(true)
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('lets an admin with model audit read in without reading the status', async () => {
+    useAuthStore.getState().auth.setUser(viewer(ROLE.ADMIN, true))
     const get = answerStatus({ fingerprint_public_status_enabled: false })
 
     expect(await resolveModelStatusAccess(newQueryClient())).toBe(true)

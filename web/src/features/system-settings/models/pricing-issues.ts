@@ -20,7 +20,7 @@ import { useQuery } from '@tanstack/react-query'
 import { t } from 'i18next'
 import { useTranslation } from 'react-i18next'
 
-import { useCanEditModelPricing } from '@/features/model-pricing/api'
+import { useCanViewModelPricing } from '@/features/model-pricing/api'
 import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
 import { formatNumber } from '@/lib/format'
@@ -62,11 +62,11 @@ export async function getModelPricingIssues(): Promise<ModelPricingIssue[]> {
 }
 
 export function useModelPricingIssues() {
-  const canEdit = useCanEditModelPricing()
+  const canView = useCanViewModelPricing()
   return useQuery({
     queryKey: MODEL_PRICING_ISSUES_QUERY_KEY,
     queryFn: getModelPricingIssues,
-    enabled: canEdit,
+    enabled: canView,
     meta: { errorToast: false, errorPage: false },
   })
 }

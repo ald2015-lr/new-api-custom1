@@ -38,7 +38,6 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useStatus } from '@/hooks/use-status'
 import { toIntlLocale } from '@/i18n/languages'
 import { lazyWithRetry } from '@/lib/lazy-with-retry'
-import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -49,6 +48,7 @@ import {
 } from '../constants'
 import { isCompactWidth, useElementWidth } from '../hooks/use-container-columns'
 import { useModelStatusQuery } from '../hooks/use-model-status-query'
+import { canReadModelAudit } from '../lib/access'
 import {
   compareByRank,
   facetCounts,
@@ -80,7 +80,7 @@ function compactSearch(search: ModelStatusSearch): ModelStatusSearch {
 }
 
 /** Tells root whether users can open the page now. */
-function RootVisibilityBanner() {
+function VisibilityBanner() {
   const { t } = useTranslation()
   const { status } = useStatus()
   return (
@@ -91,7 +91,9 @@ function RootVisibilityBanner() {
       <AlertDescription>
         {status?.fingerprint_public_status_enabled === true
           ? t('Users can see this page.')
-          : t('Only root can see this page now.')}
+          : t(
+              'Only root and administrators with model audit access can see this page now.'
+            )}
       </AlertDescription>
     </Alert>
   )
@@ -126,8 +128,10 @@ type ModelStatusPageProps = {
  */
 export function ModelStatusPage(props: ModelStatusPageProps) {
   const { t, i18n } = useTranslation()
-  const isRoot = useAuthStore(
-    (state) => (state.auth.user?.role ?? ROLE.GUEST) >= ROLE.SUPER_ADMIN
+  // Model audit readers see every site name, also while the page is off for
+  // users, and may open the audit console.
+  const readsModelAudit = useAuthStore((state) =>
+    canReadModelAudit(state.auth.user)
   )
   const { query, forbidden } = useModelStatusQuery()
   const data = query.data
@@ -352,7 +356,7 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
           <EmptyState
             title={t('No model you can use is being checked yet')}
             action={
-              isRoot ? (
+              readsModelAudit ? (
                 <Link
                   to='/model-audit/$section'
                   params={{ section: 'status' }}
@@ -474,7 +478,7 @@ export function ModelStatusPage(props: ModelStatusPageProps) {
       className='relative -mx-3 h-full overflow-y-auto overscroll-contain px-3 sm:-mx-4 sm:px-4'
     >
       <div ref={contentRef} className='space-y-4 pb-4'>
-        {isRoot && <RootVisibilityBanner />}
+        {readsModelAudit && <VisibilityBanner />}
         {body}
       </div>
       <LazyDialog open={recordOpen} onLoadError={() => setRecordOpen(false)}>

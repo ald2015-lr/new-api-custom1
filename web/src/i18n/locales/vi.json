@@ -9706,6 +9706,26 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{count}}/{{total}} khóa đã hết V5: hiện ảnh V5 qua các khóa này tốn Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{count}}/{{total}} khóa sắp hết V5; ảnh V5 qua các khóa này chưa tốn Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Hiện ảnh V5 qua {{count}}/{{total}} khóa không tốn Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{count}}/{{total}} khóa sắp hết Anlas: không đủ cho một ảnh V5 trả bằng Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{count}}/{{total}} khóa sắp hết Anlas: không đủ cho một ảnh V5 trả bằng Anlas",
+    "View every system settings section except the payment gateway, including custom OAuth providers and price sync sources.": "Xem mọi mục cài đặt hệ thống trừ cổng thanh toán, bao gồm nhà cung cấp OAuth tùy chỉnh và nguồn đồng bộ giá.",
+    "Change every system settings section except the payment gateway, including sign-in methods, email delivery and security limits. Billing sections also need Recharge users and manage plans.": "Thay đổi mọi mục cài đặt hệ thống trừ cổng thanh toán, bao gồm phương thức đăng nhập, gửi email và giới hạn bảo mật. Các mục tính phí còn cần quyền “Nạp tiền cho người dùng và quản lý gói”.",
+    "View installed task plugins, request processing instances and their settings.": "Xem plugin tác vụ đã cài, các phiên bản xử lý yêu cầu và cài đặt của chúng.",
+    "Install, configure, test and remove task plugins, and change request processing.": "Cài đặt, cấu hình, kiểm thử và gỡ plugin tác vụ, và thay đổi xử lý yêu cầu.",
+    "View performance, system tasks, system information and upstream diagnostics in logs.": "Xem hiệu suất, tác vụ hệ thống, thông tin hệ thống và chẩn đoán thượng nguồn trong nhật ký.",
+    "Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.": "Chạy tác vụ bảo trì và thao tác hiệu suất. Dọn dẹp nhật ký còn cần quyền “Nạp tiền cho người dùng và quản lý gói”.",
+    "View model audit status, runs, references, settings and the private transparency log.": "Xem trạng thái kiểm định mô hình, các lần chạy, nguồn tham chiếu, cài đặt và nhật ký minh bạch riêng tư.",
+    "Run model audits and change their references, vendor keys, targets and settings.": "Chạy kiểm định mô hình và thay đổi nguồn tham chiếu, khóa nhà cung cấp, mục tiêu và cài đặt.",
+    "View payment gateway settings. Secret keys are never shown.": "Xem cài đặt cổng thanh toán. Khóa bí mật không bao giờ được hiển thị.",
+    "Change payment gateway settings and keys, and confirm the payment compliance terms.": "Thay đổi cài đặt và khóa của cổng thanh toán, và xác nhận điều khoản tuân thủ thanh toán.",
+    "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings": "Đăng nhập bằng cách này tạm dừng cho tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập",
+    "Only root can change this setting": "Chỉ root mới có thể thay đổi cài đặt này",
+    "Sign-in settings need root review": "Cài đặt đăng nhập cần root kiểm tra",
+    "An administrator changed sign-in or email delivery settings. Until root reviews them and confirms, administrator and root accounts cannot sign in with OIDC, custom OAuth or WeChat, and password reset emails are not sent to them.": "Một quản trị viên đã thay đổi cài đặt đăng nhập hoặc gửi email. Cho đến khi root kiểm tra và xác nhận, tài khoản quản trị viên và root không thể đăng nhập bằng OIDC, OAuth tùy chỉnh hoặc WeChat, và sẽ không nhận được email đặt lại mật khẩu.",
+    "Mark as reviewed": "Đánh dấu đã kiểm tra",
+    "Mark sign-in settings as reviewed?": "Đánh dấu cài đặt đăng nhập là đã kiểm tra?",
+    "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "Hãy xác nhận cài đặt OIDC, OAuth tùy chỉnh, WeChat, gửi email và địa chỉ máy chủ đều chính xác.",
+    "Sign-in settings marked as reviewed": "Đã đánh dấu cài đặt đăng nhập là đã kiểm tra",
+    "paused for administrator accounts until root reviews the sign-in settings": "tạm dừng gửi tới tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập",
+    "Only root and administrators with model audit access can see this page now.": "Hiện chỉ root và quản trị viên có quyền kiểm định mô hình xem được trang này."
   }
 }

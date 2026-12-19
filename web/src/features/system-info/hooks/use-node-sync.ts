@@ -18,7 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 
-import { ROLE } from '@/lib/roles'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getNodeSync } from '../api'
@@ -31,16 +35,20 @@ const IDLE_INTERVAL_MS = 30_000
  * Which nodes have loaded the latest change of each topic. Refetches every
  * 3 s while an online node has not loaded a watched topic (every topic
  * without a list), otherwise every 30 s and when the window gets focus.
- * Only the root user can read it.
+ * Only ops readers (root by default) can read it.
  */
 export function useNodeSync(topics?: string[]) {
-  const isRoot = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  const canReadOps = useAuthStore((state) =>
+    holdsAdminPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.OPS,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
   )
   return useQuery({
     queryKey: NODE_SYNC_QUERY_KEY,
     queryFn: getNodeSync,
-    enabled: isRoot,
+    enabled: canReadOps,
     retry: false,
     meta: { errorToast: false },
     refetchOnWindowFocus: true,

@@ -33,6 +33,10 @@ type SectionGuard = (context: { params: { section: string } }) => void
 
 const ROOT: AuthUser = { id: 1, username: 'root', role: ROLE.SUPER_ADMIN }
 const ADMIN: AuthUser = { id: 2, username: 'admin', role: ROLE.ADMIN }
+const AUDIT_ADMIN: AuthUser = {
+  ...ADMIN,
+  permissions: { admin_permissions: { model_audit: { read: true } } },
+}
 
 afterEach(() => {
   useAuthStore.getState().auth.reset()
@@ -68,11 +72,38 @@ async function landingPath(path: string) {
 }
 
 describe('model audit routes', () => {
-  it('sends an admin to 403 from a section and from the index', async () => {
+  it('sends an admin without model audit read to 403 from a section and from the index', async () => {
     useAuthStore.getState().auth.setUser(ADMIN)
 
     expect(await landingPath('/model-audit/status')).toBe('/403')
     expect(await landingPath('/model-audit')).toBe('/403')
+  })
+
+  it('lets an admin with model audit read open a section and sends the index to the status section', async () => {
+    useAuthStore.getState().auth.setUser(AUDIT_ADMIN)
+
+    expect(await landingPath('/model-audit/runs')).toBe('/model-audit/runs')
+    expect(await landingPath('/model-audit')).toBe('/model-audit/status')
+  })
+
+  it('sends an admin whose model audit read root removed to 403', async () => {
+    useAuthStore.getState().auth.setUser({
+      ...ADMIN,
+      permissions: {
+        admin_permissions: { model_audit: { read: false, write: true } },
+      },
+    })
+
+    expect(await landingPath('/model-audit/status')).toBe('/403')
+  })
+
+  it('sends a common user holding a stale model audit cell to 403', async () => {
+    useAuthStore.getState().auth.setUser({
+      ...AUDIT_ADMIN,
+      role: ROLE.USER,
+    })
+
+    expect(await landingPath('/model-audit/status')).toBe('/403')
   })
 
   it('sends a signed-out visitor to 403', async () => {

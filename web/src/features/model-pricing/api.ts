@@ -29,8 +29,12 @@ import type {
   BillingUsageSchema,
   BillingUsageExample,
 } from '@/features/pricing/types'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
-import { ROLE } from '@/lib/roles'
 import { createServerError } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -172,8 +176,35 @@ export async function previewModelPricing(request: {
   }
 }
 
+/** Model pricing is a system setting: reading it needs option:read. */
+export function useCanViewModelPricing() {
+  return useAuthStore((state) =>
+    holdsAdminPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.OPTION,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
+  )
+}
+
+/**
+ * Changing prices needs option:write and billing:write (repricing is a
+ * recharge action, so a deputy admin never edits prices).
+ */
 export function useCanEditModelPricing() {
-  return useAuthStore((state) => state.auth.user?.role === ROLE.SUPER_ADMIN)
+  return useAuthStore(
+    (state) =>
+      holdsAdminPermission(
+        state.auth.user,
+        ADMIN_PERMISSION_RESOURCES.OPTION,
+        ADMIN_PERMISSION_ACTIONS.WRITE
+      ) &&
+      holdsAdminPermission(
+        state.auth.user,
+        ADMIN_PERMISSION_RESOURCES.BILLING,
+        ADMIN_PERMISSION_ACTIONS.WRITE
+      )
+  )
 }
 
 export async function getModelPricing(
@@ -189,11 +220,11 @@ export async function getModelPricing(
 }
 
 export function useModelPricing(names: string[] = [], enabled = true) {
-  const canEdit = useCanEditModelPricing()
+  const canView = useCanViewModelPricing()
   return useQuery({
     queryKey: ['model-pricing-config', ...names],
     queryFn: () => getModelPricing(names),
-    enabled: enabled && canEdit,
+    enabled: enabled && canView,
     refetchOnWindowFocus: false,
   })
 }
