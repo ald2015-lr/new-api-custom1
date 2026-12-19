@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, render, screen, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {
   AxiosError,
@@ -26,6 +26,7 @@ import {
   type InternalAxiosRequestConfig,
 } from 'axios'
 import { createElement, type ComponentType } from 'react'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '../stores/auth-store'
@@ -818,11 +819,13 @@ describe('root session wiring', () => {
   async function loadRoot() {
     vi.stubGlobal('BroadcastChannel', undefined)
     vi.resetModules()
-    const [{ Route }, session, { useAuthStore: store }] = await Promise.all([
-      import('@/routes/__root'),
-      import('./auth-session'),
-      import('../stores/auth-store'),
-    ])
+    const [{ Route }, session, { useAuthStore: store }, identity] =
+      await Promise.all([
+        import('@/routes/__root'),
+        import('./auth-session'),
+        import('../stores/auth-store'),
+        import('./response-identity'),
+      ])
     const queryClient = new QueryClient()
     render(
       createElement(
@@ -831,7 +834,7 @@ describe('root session wiring', () => {
         createElement(Route.options.component as ComponentType)
       )
     )
-    return { session, store, queryClient }
+    return { session, store, queryClient, identity }
   }
 
   function receiveCrossTabSignIn(sid: string): void {
@@ -853,6 +856,61 @@ describe('root session wiring', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.useRealTimers()
+    refreshTransport.reply = undefined
+    window.localStorage.removeItem('new-api:auth-session:user')
+  })
+
+  test('blocked responses for another user clear the query cache at most once a minute, under one toast', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-03-02T08:00:00Z'))
+    const toastError = vi.spyOn(toast, 'error')
+    const { identity, queryClient } = await loadRoot()
+    const clear = vi.spyOn(queryClient, 'clear')
+
+    act(() => {
+      identity.reportResponseUserMismatch()
+      identity.reportResponseUserMismatch()
+    })
+    expect(clear).toHaveBeenCalledTimes(1)
+
+    vi.setSystemTime(Date.now() + 59_999)
+    act(() => {
+      identity.reportResponseUserMismatch()
+    })
+    expect(clear).toHaveBeenCalledTimes(1)
+
+    vi.setSystemTime(Date.now() + 1)
+    act(() => {
+      identity.reportResponseUserMismatch()
+    })
+    expect(clear).toHaveBeenCalledTimes(2)
+    expect(toastError).toHaveBeenCalledTimes(4)
+    for (const [, options] of toastError.mock.calls) {
+      expect(options).toEqual({ id: identity.AUTH_RESPONSE_USER_MISMATCH })
+    }
+  })
+
+  test('returning to a tab whose browser signed out meanwhile goes to the sign-in page', async () => {
+    refreshTransport.reply = failRefresh(401)
+    const { store } = await loadRoot()
+    act(() => store.getState().auth.setBundle(bundle))
+    // Another tab signed the browser out while this one was hidden.
+    writeAuthUserMarker(null)
+
+    act(() => {
+      window.dispatchEvent(
+        Object.assign(new Event('pageshow'), { persisted: true })
+      )
+    })
+
+    await waitFor(() =>
+      expect(rootRouter.navigate).toHaveBeenCalledWith({
+        to: '/sign-in',
+        replace: true,
+      })
+    )
+    expect(store.getState().auth.user).toBe(null)
   })
 
   test('another tab signing in signs this tab out and asks to reload; a cancelled reload leaves a dialog that reloads again', async () => {
