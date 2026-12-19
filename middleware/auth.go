@@ -30,6 +30,12 @@ const (
 	accessTokenSessionRequiredMsg = "a dashboard login session is required"
 )
 
+// AuthUserIDHeader names the dashboard user a response was computed for. A
+// cache that stores a response stores this header with it, so the web console
+// can recognise and refuse another user's response replayed by an
+// intermediary. Anonymous and API-key responses never carry it.
+const AuthUserIDHeader = "X-Auth-User-Id"
+
 type dashboardCredentialKind int
 
 const (
@@ -358,6 +364,7 @@ func authorizationToken(header string) (string, bool) {
 
 func setDashboardAuthContext(c *gin.Context, user *model.UserBase, identity service.AuthIdentity, useAccessToken bool) {
 	c.Header("Auth-Version", "864b7076dbcd0a3c01b5520316720ebf")
+	c.Header(AuthUserIDHeader, strconv.Itoa(user.Id))
 	c.Set("username", user.Username)
 	c.Set("role", user.Role)
 	c.Set("id", user.Id)

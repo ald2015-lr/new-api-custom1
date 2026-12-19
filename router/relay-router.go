@@ -21,6 +21,9 @@ func SetRelayRouter(router *gin.Engine) {
 	// https://platform.openai.com/docs/api-reference/introduction
 	modelsRouter := router.Group("/v1/models")
 	modelsRouter.Use(middleware.RouteTag("relay"))
+	// Reads answered per API key carry the private-response headers, the
+	// refusals of TokenAuth included.
+	modelsRouter.Use(middleware.NoSharedCache())
 	modelsRouter.Use(middleware.TokenAuth())
 	{
 		modelsRouter.GET("", func(c *gin.Context) {
@@ -50,6 +53,7 @@ func SetRelayRouter(router *gin.Engine) {
 	for _, prefix := range []string{"", "/v1"} {
 		novelAIUserRouter := router.Group(prefix)
 		novelAIUserRouter.Use(middleware.RouteTag("relay"))
+		novelAIUserRouter.Use(middleware.NoSharedCache())
 		novelAIUserRouter.Use(middleware.TokenAuth())
 		novelAIUserRouter.GET(relayconstant.NovelAIUserSubscriptionPath, controller.GetNovelAISubscription)
 		novelAIUserRouter.GET(relayconstant.NovelAIUserDataPath, controller.GetNovelAIUserData)
@@ -57,6 +61,7 @@ func SetRelayRouter(router *gin.Engine) {
 
 	geminiRouter := router.Group("/v1beta/models")
 	geminiRouter.Use(middleware.RouteTag("relay"))
+	geminiRouter.Use(middleware.NoSharedCache())
 	geminiRouter.Use(middleware.TokenAuth())
 	{
 		geminiRouter.GET("", func(c *gin.Context) {
@@ -66,6 +71,7 @@ func SetRelayRouter(router *gin.Engine) {
 
 	geminiCompatibleRouter := router.Group("/v1beta/openai/models")
 	geminiCompatibleRouter.Use(middleware.RouteTag("relay"))
+	geminiCompatibleRouter.Use(middleware.NoSharedCache())
 	geminiCompatibleRouter.Use(middleware.TokenAuth())
 	{
 		geminiCompatibleRouter.GET("", func(c *gin.Context) {
@@ -258,7 +264,7 @@ func registerNovelAIImageRoutes(group *gin.RouterGroup) {
 
 func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {
 	relayMjRouter.GET("/image/:id", relay.RelayMidjourneyImage)
-	relayMjRouter.Use(middleware.TokenAuth(), middleware.Distribute())
+	relayMjRouter.Use(middleware.NoSharedCache(), middleware.TokenAuth(), middleware.Distribute())
 	{
 		relayMjRouter.POST("/submit/action", controller.RelayMidjourney)
 		relayMjRouter.POST("/submit/shorten", controller.RelayMidjourney)

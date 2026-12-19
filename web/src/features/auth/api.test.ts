@@ -175,6 +175,23 @@ describe('logout coordination', () => {
     expect(result).toEqual({ success: true, message: '' })
   })
 
+  test('a logout mismatch that refresh reports out of sync signs this tab out locally', async () => {
+    const request = vi.fn(async () => {
+      throw mismatchError()
+    })
+    const result = await executeLogout({
+      getExpectedSID: () => 'session-a',
+      request,
+      refresh: async () => ({
+        kind: 'out_of_sync',
+        code: 'AUTH_SESSION_MISMATCH',
+      }),
+    })
+
+    expect(result).toEqual({ success: true, message: '' })
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   test('preserves the active session when mismatch recovery is temporary', async () => {
     const originalError = mismatchError()
     const transient: RefreshOutcome = {

@@ -16,13 +16,25 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { toast } from 'sonner'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import {
+  AUTH_RESPONSE_USER_MISMATCH,
+  PROFILE_OWNER_MISMATCH,
+  PROFILE_OWNER_MISMATCH_MESSAGE,
+  subscribeResponseUserMismatch,
+} from '@/lib/response-identity'
 import { ROLE } from '@/lib/roles'
+import { STATUS_QUERY_KEY } from '@/lib/status-query'
+import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
 import { updateUserSettings } from '../api'
+import { ProfileSettingsCard } from '../components/profile-settings-card'
+import { SidebarModulesCard } from '../components/sidebar-modules-card'
 import { NotificationTab } from '../components/tabs/notification-tab'
 import type { UserProfile } from '../types'
 
@@ -56,7 +68,33 @@ const settings = {
   upstream_model_update_notify_enabled: true,
 }
 
-afterEach(() => vi.restoreAllMocks())
+function bundleFor(id: number): AuthBundle {
+  return {
+    access_token: `token-${id}`,
+    token_type: 'Bearer',
+    access_expires_at: Math.floor(Date.now() / 1000) + 600,
+    user: { id, username: `user-${id}`, role: 1 },
+    session: {
+      sid: `session-${id}`,
+      current: true,
+      login_method: 'password',
+      ip: '127.0.0.1',
+      user_agent: 'test',
+      created_at: 1,
+      last_active_at: 1,
+      expires_at: 1_900_000_000,
+    },
+  }
+}
+
+beforeEach(() => {
+  useAuthStore.getState().auth.setBundle(bundleFor(profile.id))
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset('idle')
+})
 
 /** The body a PUT sends over the wire: undefined fields are left out. */
 function sentBody(put: { mock: { calls: unknown[][] } }): unknown {
@@ -163,6 +201,30 @@ describe('user settings saves across profile and security', () => {
     })
   })
 
+  it('a profile read that belongs to another user prevents the settings write', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: { ...profile, id: 2, setting: JSON.stringify(settings) },
+      },
+    })
+    const put = vi.spyOn(api, 'put')
+    await expect(
+      updateUserSettings({ record_ip_log: false })
+    ).rejects.toMatchObject({ code: AUTH_RESPONSE_USER_MISMATCH })
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it('a settings save from a form loaded for another account is refused', async () => {
+    const get = vi.spyOn(api, 'get')
+    const put = vi.spyOn(api, 'put')
+    await expect(
+      updateUserSettings({ record_ip_log: false }, { expectedUserId: 2 })
+    ).rejects.toMatchObject({ code: PROFILE_OWNER_MISMATCH })
+    expect(get).not.toHaveBeenCalled()
+    expect(put).not.toHaveBeenCalled()
+  })
+
   it('saving a stale notification form keeps the current IP setting and the notification edits', async () => {
     const onUpdate = vi.fn()
     vi.spyOn(api, 'get').mockResolvedValue({
@@ -199,6 +261,28 @@ describe('user settings saves across profile and security', () => {
       quota_warning_threshold: 2700,
       record_ip_log: false,
     })
+  })
+
+  it('a failed profile load shows a retry instead of a default notification form whose save would overwrite the stored settings', () => {
+    const put = vi.spyOn(api, 'put')
+    const onProfileUpdate = vi.fn()
+    render(
+      <ProfileSettingsCard
+        profile={null}
+        loading={false}
+        onProfileUpdate={onProfileUpdate}
+        quotaRemindEnabled
+        quotaRemindThreshold={1000}
+      />
+    )
+    expect(screen.getByText('Failed to load settings')).toBeInTheDocument()
+    expect(screen.queryByText('Notification Method')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Save Settings' })
+    ).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(onProfileUpdate).toHaveBeenCalledTimes(1)
+    expect(put).not.toHaveBeenCalled()
   })
 })
 
@@ -341,5 +425,152 @@ describe('notifications a user receives', () => {
     )
     await save(onUpdate)
     expect(sentBody(put)).toMatchObject({ channel_notify_enabled: true })
+  })
+})
+
+describe('sidebar module settings', () => {
+  function renderSidebarModulesCard() {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    queryClient.setQueryData(STATUS_QUERY_KEY, { SidebarModulesAdmin: '' })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SidebarModulesCard />
+      </QueryClientProvider>
+    )
+  }
+
+  function mockProfileRead(id: number, sidebarModules: unknown) {
+    return vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          ...profile,
+          id,
+          sidebar_modules: JSON.stringify(sidebarModules),
+        },
+      },
+    })
+  }
+
+  it("the sidebar card neither shows nor saves another account's modules", async () => {
+    mockProfileRead(2, { console: { enabled: false } })
+    const put = vi.spyOn(api, 'put')
+    const toastError = vi.spyOn(toast, 'error')
+    const mismatch = vi.fn()
+    const unsubscribe = subscribeResponseUserMismatch(mismatch)
+    try {
+      renderSidebarModulesCard()
+      await waitFor(() => expect(mismatch).toHaveBeenCalledTimes(1))
+
+      // The refused profile counts as not loaded: the root has already said
+      // why, and the card has nothing to show or save.
+      expect(
+        await screen.findByRole('button', { name: 'Retry' })
+      ).toBeInTheDocument()
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Save Changes' })
+      ).not.toBeInTheDocument()
+      expect(put).not.toHaveBeenCalled()
+      expect(toastError).not.toHaveBeenCalledWith(
+        PROFILE_OWNER_MISMATCH_MESSAGE
+      )
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('saving modules loaded for a user who is no longer signed in refuses with the ownership message', async () => {
+    mockProfileRead(profile.id, { console: { enabled: false } })
+    const put = vi.spyOn(api, 'put')
+    const toastError = vi.spyOn(toast, 'error')
+    renderSidebarModulesCard()
+    const save = await screen.findByRole('button', { name: 'Save Changes' })
+
+    useAuthStore.getState().auth.setBundle(bundleFor(2))
+    fireEvent.click(save)
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(PROFILE_OWNER_MISMATCH_MESSAGE)
+    )
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'a failed request',
+      () => Promise.reject(new Error('Request failed with status code 502')),
+    ],
+    [
+      'an unsuccessful answer',
+      () => Promise.resolve({ data: { success: false, message: 'busy' } }),
+    ],
+  ])(
+    "after %s the sidebar card offers a retry instead of saving, and never claims the data is another account's",
+    async (_, firstAnswer) => {
+      const get = vi
+        .spyOn(api, 'get')
+        .mockImplementationOnce(firstAnswer)
+        .mockResolvedValue({
+          data: {
+            success: true,
+            data: {
+              ...profile,
+              sidebar_modules: JSON.stringify({ console: { enabled: false } }),
+            },
+          },
+        })
+      const put = vi.spyOn(api, 'put')
+      const toastError = vi.spyOn(toast, 'error')
+      renderSidebarModulesCard()
+
+      const retry = await screen.findByRole('button', { name: 'Retry' })
+      expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Save Changes' })
+      ).not.toBeInTheDocument()
+
+      fireEvent.click(retry)
+
+      await waitFor(() =>
+        expect(
+          screen
+            .getAllByRole('switch')
+            .some((control) => control.getAttribute('aria-checked') === 'false')
+        ).toBe(true)
+      )
+      expect(get).toHaveBeenCalledTimes(2)
+      expect(put).not.toHaveBeenCalled()
+      expect(toastError).not.toHaveBeenCalledWith(
+        PROFILE_OWNER_MISMATCH_MESSAGE
+      )
+    }
+  )
+
+  it('saving sidebar modules after the account changed does not write the old user back', async () => {
+    const get = mockProfileRead(profile.id, { console: { enabled: false } })
+    const nextUser = bundleFor(2).user
+    const put = vi.spyOn(api, 'put').mockImplementation(async () => {
+      useAuthStore.getState().auth.setBundle(bundleFor(2))
+      return { data: { success: true } }
+    })
+    const toastSuccess = vi.spyOn(toast, 'success')
+    renderSidebarModulesCard()
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole('switch')
+          .some((control) => control.getAttribute('aria-checked') === 'false')
+      ).toBe(true)
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalled())
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(useAuthStore.getState().auth.user).toEqual(nextUser)
   })
 })

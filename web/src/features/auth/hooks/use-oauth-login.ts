@@ -32,7 +32,10 @@ import {
   buildOIDCOAuthUrl,
   buildLinuxDOOAuthUrl,
 } from '../lib/oauth'
-import { rememberOAuthLoginRedirect } from '../lib/oauth-callback-mode'
+import {
+  getOAuthSessionStorage,
+  rememberOAuthLoginFlow,
+} from '../lib/oauth-callback-mode'
 import type { SystemStatus, CustomOAuthProviderInfo } from '../types'
 
 /**
@@ -89,7 +92,7 @@ export function useOAuthLogin(
     try {
       await resetSession()
       const state = await createOAuthFlow('github', 'login')
-      rememberOAuthLoginRedirect(state, redirectTo)
+      rememberOAuthLoginFlow(getOAuthSessionStorage(window), state, redirectTo)
 
       const url = buildGitHubOAuthUrl(status.github_client_id, state)
       window.open(url, '_self')
@@ -113,7 +116,7 @@ export function useOAuthLogin(
     try {
       await resetSession()
       const state = await createOAuthFlow('discord', 'login')
-      rememberOAuthLoginRedirect(state, redirectTo)
+      rememberOAuthLoginFlow(getOAuthSessionStorage(window), state, redirectTo)
 
       const url = buildDiscordOAuthUrl(status.discord_client_id, state)
       window.open(url, '_self')
@@ -133,7 +136,7 @@ export function useOAuthLogin(
     try {
       await resetSession()
       const state = await createOAuthFlow('oidc', 'login')
-      rememberOAuthLoginRedirect(state, redirectTo)
+      rememberOAuthLoginFlow(getOAuthSessionStorage(window), state, redirectTo)
 
       const url = buildOIDCOAuthUrl(
         status.oidc_authorization_endpoint,
@@ -157,7 +160,7 @@ export function useOAuthLogin(
     try {
       await resetSession()
       const state = await createOAuthFlow('linuxdo', 'login')
-      rememberOAuthLoginRedirect(state, redirectTo)
+      rememberOAuthLoginFlow(getOAuthSessionStorage(window), state, redirectTo)
 
       const url = buildLinuxDOOAuthUrl(status.linuxdo_client_id, state)
       window.open(url, '_self')
@@ -186,7 +189,11 @@ export function useOAuthLogin(
         throw new AuthOperationError('Failed to initialize OAuth')
       }
       await resetSession()
-      rememberOAuthLoginRedirect(authorization.state, redirectTo)
+      rememberOAuthLoginFlow(
+        getOAuthSessionStorage(window),
+        authorization.state,
+        redirectTo
+      )
       window.open(authorization.authorizationUrl, '_self')
     } catch (error) {
       handleServerError(AuthOperationError.from(error))
@@ -202,7 +209,7 @@ export function useOAuthLogin(
     try {
       await resetSession()
       const state = await createOAuthFlow(provider.slug, 'login')
-      rememberOAuthLoginRedirect(state, redirectTo)
+      rememberOAuthLoginFlow(getOAuthSessionStorage(window), state, redirectTo)
 
       const redirectUri = `${window.location.origin}/oauth/${provider.slug}`
       const url = new URL(provider.authorization_endpoint)

@@ -57,6 +57,11 @@ const providerDictionary: Record<string, ProviderMeta> = {
   },
 }
 
+/** The display name of an OAuth provider slug; unknown slugs are shown as is. */
+export function oauthProviderLabel(provider: string): string {
+  return providerDictionary[provider.toLowerCase()]?.label ?? provider
+}
+
 export function OAuthCallbackScreen({
   provider,
   mode,

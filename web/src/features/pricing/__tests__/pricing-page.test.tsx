@@ -358,7 +358,8 @@ describe('model square errors', () => {
     // Once the session can be refreshed again, Retry shows the list.
     vi.mocked(refreshAuthentication).mockResolvedValue({
       kind: 'authenticated',
-      bundle: {} as never,
+      // The same user as signInWithExpiredToken: only then is it replayed.
+      bundle: { user: { id: 7, username: 'alice', role: 1 } } as never,
     })
     pricingAnswers.push((config) =>
       fail(config, 401, { success: false, message: 'access token expired' })

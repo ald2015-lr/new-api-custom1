@@ -834,7 +834,7 @@ func TestSecurityAccountOAuthBindingRejectsInvalidFlow(t *testing.T) {
 			case "mfa enabled":
 				require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
 			}
-			handler := func(c *gin.Context) { c.Params = gin.Params{{Key: "provider", Value: provider}}; HandleOAuth(c) }
+			handler := fromStartingBrowser(oauthBrowserBindingFrom(t, response), func(c *gin.Context) { c.Params = gin.Params{{Key: "provider", Value: provider}}; HandleOAuth(c) })
 			path := "/api/oauth/" + provider + "?state=" + started.FlowToken + "&code=provider-code"
 			response = securityEnrollmentRequest("GET", path, "", "", identity, handler)
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))

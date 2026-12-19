@@ -24,10 +24,15 @@ import {
 } from '@tanstack/react-router'
 import type { AxiosRequestConfig } from 'axios'
 import i18next from 'i18next'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { OAuthCallbackScreen } from '@/features/auth/components/oauth-callback-screen'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import {
+  OAuthCallbackScreen,
+  oauthProviderLabel,
+} from '@/features/auth/components/oauth-callback-screen'
 import {
   OAUTH_POPUP_CALLBACK_MESSAGE,
   OAUTH_POPUP_RESULT_MESSAGE,
@@ -42,13 +47,18 @@ import {
 import {
   getOAuthSessionStorage,
   consumeOAuthLoginRedirect,
+  forgetOAuthLoginFlow,
+  isOAuthLoginFlowStartedHere,
   resolveOAuthCallbackMode,
+  resolveOAuthLoginCallback,
+  type OAuthLoginCallbackDecision,
 } from '@/features/auth/lib/oauth-callback-mode'
 import type { LoginResponse } from '@/features/auth/types'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
 import { getServerErrorMessageKey } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 type OAuthRequestConfig = AxiosRequestConfig & {
   skipBusinessError?: boolean
@@ -65,6 +75,7 @@ interface OAuthPopupResult {
 }
 
 function OAuthCallback() {
+  const { t } = useTranslation()
   const navigate = useNavigate()
   const { handleLoginResult } = useAuthRedirect()
   const loginExchange = useRef<{
@@ -98,6 +109,28 @@ function OAuthCallback() {
       storage: getOAuthSessionStorage(window),
     })
   }
+  // Decided once, before any request: a login callback is completed only in
+  // the tab that started it, and only after asking when someone is signed in.
+  const [loginCallback] = useState<{
+    decision: OAuthLoginCallbackDecision
+    signedInAs: string
+  }>(() => {
+    const user = useAuthStore.getState().auth.user
+    const signedInAs = user ? user.display_name || user.username : ''
+    if (mode !== 'login' || typeof window === 'undefined') {
+      return { decision: 'proceed', signedInAs }
+    }
+    const decision = resolveOAuthLoginCallback({
+      startedHere: isOAuthLoginFlowStartedHere(
+        getOAuthSessionStorage(window),
+        callbackState
+      ),
+      signedIn: Boolean(user),
+    })
+    return { decision, signedInAs }
+  })
+  const [switchConfirmed, setSwitchConfirmed] = useState(false)
+  const loginDecision = loginCallback.decision
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -197,6 +230,19 @@ function OAuthCallback() {
       void navigate({ href, replace: true })
     }
 
+    if (loginDecision === 'refuse') {
+      // Not started in this tab: possibly a link someone else started, which
+      // would sign this browser into their account. Nothing is sent.
+      toast.error(
+        i18next.t(
+          'This sign-in link was not started in this browser tab. Start the sign-in again from this page.'
+        )
+      )
+      safeNavigate('/sign-in', '/sign-in')
+      return
+    }
+    if (loginDecision === 'confirm_switch' && !switchConfirmed) return
+
     if (!code && !search.error) {
       toast.error(i18next.t('Missing code'))
       safeNavigate('/sign-in', '/sign-in')
@@ -219,10 +265,17 @@ function OAuthCallback() {
           skipAuthRefresh: true,
         }
         if (loginExchange.current?.key !== loginKey) {
-          loginExchange.current = {
-            key: loginKey,
-            request: api.get<LoginResponse>(`/api/oauth/${provider}`, config),
-          }
+          const request = api.get<LoginResponse>(
+            `/api/oauth/${provider}`,
+            config
+          )
+          loginExchange.current = { key: loginKey, request }
+          // The server answered this flow (it is single use): forget it once.
+          request
+            .finally(() =>
+              forgetOAuthLoginFlow(getOAuthSessionStorage(window), state)
+            )
+            .catch(() => undefined)
         }
         const response = await loginExchange.current.request
         if (!active) return
@@ -258,6 +311,7 @@ function OAuthCallback() {
     }
   }, [
     callbackState,
+    loginDecision,
     mode,
     navigate,
     handleLoginResult,
@@ -269,9 +323,35 @@ function OAuthCallback() {
     search.flow_token,
     search.redirect,
     search.telegram_bind,
+    switchConfirmed,
   ])
 
-  return <OAuthCallbackScreen provider={provider} mode={mode} />
+  const cancelSwitch = () => {
+    forgetOAuthLoginFlow(getOAuthSessionStorage(window), callbackState)
+    void navigate({ to: '/dashboard', replace: true })
+  }
+
+  return (
+    <>
+      <OAuthCallbackScreen provider={provider} mode={mode} />
+      <ConfirmDialog
+        open={loginDecision === 'confirm_switch' && !switchConfirmed}
+        onOpenChange={(open) => {
+          if (!open) cancelSwitch()
+        }}
+        title={t('Switch account?')}
+        desc={t(
+          'You are signed in as {{name}}. Sign in with this {{provider}} account instead?',
+          {
+            name: loginCallback.signedInAs,
+            provider: oauthProviderLabel(provider),
+          }
+        )}
+        confirmText={t('Switch account')}
+        handleConfirm={() => setSwitchConfirmed(true)}
+      />
+    </>
+  )
 }
 
 export const Route = createFileRoute('/oauth/$provider')({
