@@ -46,6 +46,7 @@ import {
   isUserDeleted,
   userRoleFilterValue,
 } from '../constants'
+import { isUserRestricted } from '../lib'
 import type { User } from '../types'
 import { DataTableRowActions } from './data-table-row-actions'
 import { UserQuotaCell } from './user-quota-cell'
@@ -178,35 +179,63 @@ export function useUsersColumns(): ColumnDef<User>[] {
               </TooltipContent>
             </Tooltip>
           )
-          if (!user.invite_abuse_ban) return statusBadge
+          const restrictions = isUserRestricted(user.access_restrictions)
+            ? user.access_restrictions
+            : undefined
+          if (!user.invite_abuse_ban && !restrictions) return statusBadge
 
           return (
             <div className='flex flex-wrap items-center gap-1.5'>
               {statusBadge}
-              <Tooltip>
-                <TooltipTrigger render={<div className='cursor-help' />}>
-                  <StatusBadge
-                    label={t('Invite abuse')}
-                    variant='danger'
-                    copyable={false}
-                    className='font-normal'
-                  />
-                </TooltipTrigger>
-                <TooltipContent>
-                  <p className='max-w-64 text-xs'>
-                    {user.invite_abuse_ban === 'inviter'
-                      ? t(
-                          'Disabled automatically: none of the users this account invited has recharged.'
-                        )
-                      : t(
-                          'Disabled automatically: the users invited by the same inviter have not recharged.'
-                        )}{' '}
-                    {t(
-                      'Enabling the account again exempts it from automatic invite bans.'
-                    )}
-                  </p>
-                </TooltipContent>
-              </Tooltip>
+              {user.invite_abuse_ban && (
+                <Tooltip>
+                  <TooltipTrigger render={<div className='cursor-help' />}>
+                    <StatusBadge
+                      label={t('Invite abuse')}
+                      variant='danger'
+                      copyable={false}
+                      className='font-normal'
+                    />
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p className='max-w-64 text-xs'>
+                      {user.invite_abuse_ban === 'inviter'
+                        ? t(
+                            'Disabled automatically: none of the users this account invited has recharged.'
+                          )
+                        : t(
+                            'Disabled automatically: the users invited by the same inviter have not recharged.'
+                          )}{' '}
+                      {t(
+                        'Enabling the account again exempts it from automatic invite bans.'
+                      )}
+                    </p>
+                  </TooltipContent>
+                </Tooltip>
+              )}
+              {restrictions && (
+                <Tooltip>
+                  <TooltipTrigger render={<div className='cursor-help' />}>
+                    <StatusBadge
+                      label={t('Restricted')}
+                      variant='warning'
+                      copyable={false}
+                      className='font-normal'
+                    />
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p className='max-w-64 text-xs'>
+                      {t(
+                        'Denied groups: {{groups}}, denied model rules: {{models}}',
+                        {
+                          groups: restrictions.denied_groups.length,
+                          models: restrictions.denied_models.length,
+                        }
+                      )}
+                    </p>
+                  </TooltipContent>
+                </Tooltip>
+              )}
             </div>
           )
         },

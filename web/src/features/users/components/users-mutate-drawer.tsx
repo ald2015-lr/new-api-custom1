@@ -102,8 +102,10 @@ import {
   normalizeTargetPermissions,
   transformFormDataToPayload,
   transformUserToFormDefaults,
+  sameAccessRestrictions,
 } from '../lib'
-import type { User } from '../types'
+import type { User, UserAccessRestrictions } from '../types'
+import { UserAccessRestrictionsSection } from './user-access-restrictions-section'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
 
@@ -127,6 +129,11 @@ export function UsersMutateDrawer({
   // Matrix as loaded from the server; an unchanged matrix is not resubmitted so
   // routine edits of an administrator do not require step-up verification.
   const loadedPermissions = useRef<AdminPermissionMatrix | undefined>(undefined)
+  // Restrictions as loaded; unchanged ones are not resubmitted, so saving other
+  // fields never writes back a value another administrator changed meanwhile.
+  const loadedRestrictions = useRef<UserAccessRestrictions | undefined>(
+    undefined
+  )
 
   // Fetch groups
   const { data: groupsData } = useQuery({
@@ -157,6 +164,7 @@ export function UsersMutateDrawer({
         .then((result) => {
           if (result.success && result.data) {
             loadedPermissions.current = result.data.admin_permissions
+            loadedRestrictions.current = result.data.access_restrictions
             form.reset(transformUserToFormDefaults(result.data))
           } else {
             handleServerError(result, t('Failed to load'))
@@ -249,6 +257,16 @@ export function UsersMutateDrawer({
       ) {
         delete payload.admin_permissions
       }
+      if (
+        payload.access_restrictions &&
+        loadedRestrictions.current &&
+        sameAccessRestrictions(
+          payload.access_restrictions,
+          loadedRestrictions.current
+        )
+      ) {
+        delete payload.access_restrictions
+      }
       // Resetting a password, rewriting admin permissions, or creating an
       // administrator changes who can sign in or what they may do.
       let proofToken: string | undefined
@@ -315,6 +333,7 @@ export function UsersMutateDrawer({
       const result = requireServerSuccess(await getUser(currentRow.id))
       if (result.success && result.data) {
         loadedPermissions.current = result.data.admin_permissions
+        loadedRestrictions.current = result.data.access_restrictions
         form.reset(transformUserToFormDefaults(result.data))
       }
       triggerRefresh()
@@ -578,6 +597,8 @@ export function UsersMutateDrawer({
                   />
                 </SideDrawerSection>
               )}
+
+              {isUpdate && <UserAccessRestrictionsSection groups={groups} />}
 
               {canEditAdminPermissions &&
                 targetIsAdmin &&
