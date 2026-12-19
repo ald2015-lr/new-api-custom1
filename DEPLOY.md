@@ -1961,7 +1961,7 @@ MySQL 默认的排序规则比较字符串时不区分大小写、重音和末�
 - 版本号（`console_setting.notice_popup_revision`，发布时刻的毫秒数）和发布时间（`console_setting.notice_popup_published_at`）只能通过发布修改，`PUT /api/option/` 改这两个键会被拒绝。
 - 弹窗内容就是系统公告：发布弹窗会替换铃铛里的公告文字，不能同时保留一条常驻公告和另一条一次性弹窗。
 
-**图片：** 编辑器可以插入、粘贴或拖入图片：PNG、JPEG、GIF、WebP，单张最大 2 MB，每边最多 8192 像素、总共最多 2500 万像素（前端先把过大的截图压缩，GIF 不压缩）。服务端只认文件内容，不认文件名和 Content-Type，SVG、HTML 一律拒绝。图片按内容的 SHA-256 存在数据库 `notice_images` 表（base64，MySQL 上是 `longtext`），地址是 `/api/notice/image/<sha256>.<扩展名>`，任何人都能访问，响应带 `Cache-Control: public, max-age=31536000, immutable`（地址就是内容的哈希，CDN 和浏览器可以一直缓存，换图会得到新地址）、`X-Content-Type-Options: nosniff` 和带 `sandbox` 的 CSP；不存在的地址返回 404 且不缓存。每个节点在内存里缓存当前公告引用的图片（最多 16 张、32 MB），公告一改就清空。每次发布时删除上传超过 30 天、且所有设置项（公告、关于、首页内容等）都不再引用的图片；30 天内上传的不删，浏览器和 CDN 已缓存的副本不受影响。公告里也可以引用外站 `https:` 图片，但访客的 IP 会被那个站点看到，对方也能换图，建议用上传的图片。
+**图片：** 编辑器可以插入、粘贴或拖入图片：PNG、JPEG、GIF、WebP，单张最大 2 MB，每边最多 8192 像素、总共最多 2500 万像素（前端先把过大的截图压缩，GIF 不压缩）。服务端只认文件内容，不认文件名和 Content-Type，SVG、HTML 一律拒绝。图片按内容的 SHA-256 存在数据库 `notice_images` 表（base64，MySQL 上是 `longtext`），地址是 `/api/notice/image/<sha256>.<扩展名>`，任何人都能访问，响应带 `Cache-Control: public, max-age=31536000, immutable`（地址就是内容的哈希，CDN 和浏览器可以一直缓存，换图会得到新地址）、`X-Content-Type-Options: nosniff` 和带 `sandbox` 的 CSP；不存在的地址返回 404 且不缓存。每个节点在内存里缓存当前公告引用的图片（最多 16 张、32 MB），公告一改就清空。每次发布时删除上传超过 30 天、且所有设置项（公告、关于、首页内容等）都不再引用的图片；30 天内上传的不删（同一张图再上传一次会重新计时；正赶上发布时的清理也不会被删），浏览器和 CDN 已缓存的副本不受影响。公告里也可以引用外站 `https:` 图片，但访客的 IP 会被那个站点看到，对方也能换图，建议用上传的图片。
 
 **MySQL 的 `max_allowed_packet`：** 2 MB 的图片存成约 2.7 MB 的 base64，一次写入要在 `max_allowed_packet` 以内（MySQL 5.7 默认 4 MB，8.0 默认 64 MB）。改小过这个值时上传会失败，需要改回至少 4 MB。
 

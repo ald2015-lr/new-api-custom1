@@ -57,7 +57,9 @@ func FindNoticeImage(hash string) (*NoticeImage, error) {
 
 // DeleteUnreferencedNoticeImages deletes the images created before
 // createdBefore whose hash does not appear in referenced, and returns how
-// many it deleted.
+// many it deleted. The delete repeats the age condition: uploads are not
+// serialized with this cleanup, and an image uploaded again after the hashes
+// were read has a fresh created_at and must survive.
 func DeleteUnreferencedNoticeImages(referenced string, createdBefore int64) (int64, error) {
 	var hashes []string
 	if err := DB.Model(&NoticeImage{}).Where("created_at < ?", createdBefore).Pluck("hash", &hashes).Error; err != nil {
@@ -68,7 +70,7 @@ func DeleteUnreferencedNoticeImages(referenced string, createdBefore int64) (int
 	})
 	var deleted int64
 	for batch := range slices.Chunk(unreferenced, noticeImageDeleteBatch) {
-		result := DB.Where("hash IN ?", batch).Delete(&NoticeImage{})
+		result := DB.Where("hash IN ? AND created_at < ?", batch, createdBefore).Delete(&NoticeImage{})
 		if result.Error != nil {
 			return deleted, result.Error
 		}

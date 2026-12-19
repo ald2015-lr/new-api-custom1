@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -553,22 +554,53 @@ func TestGetNoticeImage(t *testing.T) {
 }
 
 func TestPublishNoticePopupCleansUnreferencedImages(t *testing.T) {
-	db := setupNoticePopupTest(t)
-	now := time.Now()
-	old := now.Add(-31 * 24 * time.Hour).Unix()
-	images := map[string]int64{
-		strings.Repeat("a", 64): old,                                  // old and unreferenced: deleted
-		strings.Repeat("b", 64): old,                                  // old, referenced from About: kept
-		strings.Repeat("c", 64): now.Add(-29 * 24 * time.Hour).Unix(), // young and unreferenced: kept
-	}
-	for hash, createdAt := range images {
-		require.NoError(t, model.SaveNoticeImage(&model.NoticeImage{Hash: hash, MimeType: "image/png", Size: 1, Data: "AA==", CreatedAt: createdAt}))
-	}
-	common.OptionMap["About"] = "<img src=\"/api/notice/image/" + strings.Repeat("b", 64) + ".png\">"
+	t.Run("deletes only old unreferenced images", func(t *testing.T) {
+		db := setupNoticePopupTest(t)
+		now := time.Now()
+		old := now.Add(-31 * 24 * time.Hour).Unix()
+		images := map[string]int64{
+			strings.Repeat("a", 64): old,                                  // old and unreferenced: deleted
+			strings.Repeat("b", 64): old,                                  // old, referenced from About: kept
+			strings.Repeat("c", 64): now.Add(-29 * 24 * time.Hour).Unix(), // young and unreferenced: kept
+		}
+		for hash, createdAt := range images {
+			require.NoError(t, model.SaveNoticeImage(&model.NoticeImage{Hash: hash, MimeType: "image/png", Size: 1, Data: "AA==", CreatedAt: createdAt}))
+		}
+		common.OptionMap["About"] = "<img src=\"/api/notice/image/" + strings.Repeat("b", 64) + ".png\">"
 
-	publishNoticePopup(t, "notice without images")
+		publishNoticePopup(t, "notice without images")
 
-	var remaining []string
-	require.NoError(t, db.Model(&model.NoticeImage{}).Order("hash").Pluck("hash", &remaining).Error)
-	assert.Equal(t, []string{strings.Repeat("b", 64), strings.Repeat("c", 64)}, remaining)
+		var remaining []string
+		require.NoError(t, db.Model(&model.NoticeImage{}).Order("hash").Pluck("hash", &remaining).Error)
+		assert.Equal(t, []string{strings.Repeat("b", 64), strings.Repeat("c", 64)}, remaining)
+	})
+
+	t.Run("keeps an image uploaded again while the cleanup runs", func(t *testing.T) {
+		db := setupNoticePopupTest(t)
+		body := noticeImageFixture(t, "png", 3, 2)
+		hash := sha256Hex(body)
+		recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/image", body)
+		require.True(t, decodeNoticePopup[noticeImageUploaded](t, recorder).Success, recorder.Body.String())
+		require.NoError(t, db.Model(&model.NoticeImage{}).Where("hash = ?", hash).Update("created_at", time.Now().Add(-40*24*time.Hour).Unix()).Error)
+
+		// Another tab or node uploads the same bytes right after the cleanup
+		// has read the old hashes and before it deletes them.
+		var reuploaded noticePopupEnvelope[noticeImageUploaded]
+		var intercepted atomic.Bool
+		require.NoError(t, db.Callback().Query().After("gorm:query").Register("notice_image_reupload_race", func(tx *gorm.DB) {
+			if tx.Statement.Table == "notice_images" && intercepted.CompareAndSwap(false, true) {
+				recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/image", body)
+				reuploaded = decodeNoticePopup[noticeImageUploaded](t, recorder)
+			}
+		}))
+		t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove("notice_image_reupload_race")) })
+
+		publishNoticePopup(t, "notice without images")
+
+		require.True(t, intercepted.Load(), "the cleanup read the old hashes")
+		require.True(t, reuploaded.Success)
+		served := noticePopupRequest(t, 0, http.MethodGet, reuploaded.Data.URL, nil)
+		assert.Equal(t, http.StatusOK, served.Code, "the URL the upload returned still serves the image")
+		assert.Equal(t, body, served.Body.Bytes())
+	})
 }
