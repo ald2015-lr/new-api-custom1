@@ -17,8 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
+  focusManager,
+  hashKey,
   isCancelledError,
-  useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import { useRouterState } from '@tanstack/react-router'
@@ -28,13 +29,18 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentType,
 } from 'react'
 
 import { loadMarkdown } from '@/components/markdown-loader'
-import { statusQueryOptions } from '@/lib/status-query'
+import {
+  STATUS_QUERY_KEY,
+  statusQueryOptions,
+  type StatusData,
+} from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
-import { useNotificationStore } from '@/stores/notification-store'
+import type { useNotificationStore } from '@/stores/notification-store'
 
 import {
   acknowledgeNoticePopup,
@@ -65,6 +71,8 @@ import type {
 // the status (a node that has not picked up the publish yet).
 const CONTENT_MISMATCH_RETRY_MS = 3000
 
+const STATUS_QUERY_HASH = hashKey(STATUS_QUERY_KEY)
+
 type NoticePopupState = {
   revision: number
   content: string
@@ -94,9 +102,20 @@ function syncKey(userId: number, revision: number): string {
  */
 export function useNoticePopupGate(): NoticePopupGate {
   const queryClient = useQueryClient()
-  // Only a network-fetched status counts (no localStorage placeholder); a
-  // long-open tab picks up a new publish when refocused after staleTime.
-  const status = useQuery({ ...statusQueryOptions, refetchOnWindowFocus: true })
+  // The status is read from the query cache, which main.tsx fills from the
+  // network (never from the localStorage snapshot). Not useQuery: the gate
+  // would be the first query observer in the entry chunks, and every first
+  // load would download it.
+  const subscribeStatus = useCallback(
+    (onChange: () => void) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (event.query.queryHash === STATUS_QUERY_HASH) onChange()
+      }),
+    [queryClient]
+  )
+  const statusData = useSyncExternalStore(subscribeStatus, () =>
+    queryClient.getQueryData<StatusData | null>(STATUS_QUERY_KEY)
+  )
   const userId = useAuthStore((s) => s.auth.user?.id ?? null)
   const seenRevision = useAuthStore(
     (s) => s.auth.user?.notice_popup_seen_revision ?? 0
@@ -110,8 +129,8 @@ export function useNoticePopupGate(): NoticePopupGate {
     useState<ComponentType<NoticePopupDialogProps> | null>(null)
 
   const descriptor = useMemo(
-    () => readNoticePopupDescriptor(status.data),
-    [status.data]
+    () => readNoticePopupDescriptor(statusData),
+    [statusData]
   )
   // While a sign-in is being checked the visitor is not known yet: decide
   // nothing rather than treat a signed-in user as anonymous.
@@ -139,6 +158,8 @@ export function useNoticePopupGate(): NoticePopupGate {
   const skippedRef = useRef(new Set<number>())
   const loadingRef = useRef(new Set<number>())
   const syncedRef = useRef(new Set<string>())
+  // Loaded with the popup, so the bell's store stays out of the entry chunk.
+  const notificationStoreRef = useRef<typeof useNotificationStore | null>(null)
 
   useEffect(() => {
     recordRef.current = record
@@ -152,6 +173,41 @@ export function useNoticePopupGate(): NoticePopupGate {
       mountedRef.current = false
     }
   }, [])
+
+  // What a query observer with refetchOnWindowFocus would do: fetch the
+  // status when it is missing or stale on mount (joining the request main.tsx
+  // started), whenever the tab is shown again (a long-open tab picks up a new
+  // publish once the status is five minutes old), and after the cache was
+  // cleared for a new session.
+  useEffect(() => {
+    const refreshStatus = () => {
+      // Never garbage-collected, like a query with an observer: a page with
+      // no other status consumer would otherwise lose it, and fetch it
+      // again, every half hour.
+      queryClient
+        .fetchQuery({ ...statusQueryOptions, gcTime: Infinity })
+        .catch(() => {
+          /* No status, no popup; the query reports its own failure. */
+        })
+    }
+    refreshStatus()
+    const unsubscribeCache = queryClient.getQueryCache().subscribe((event) => {
+      if (
+        event.type === 'removed' &&
+        event.query.queryHash === STATUS_QUERY_HASH
+      ) {
+        // After the clear that removed it has finished.
+        queueMicrotask(refreshStatus)
+      }
+    })
+    const unsubscribeFocus = focusManager.subscribe((focused) => {
+      if (focused) refreshStatus()
+    })
+    return () => {
+      unsubscribeCache()
+      unsubscribeFocus()
+    }
+  }, [queryClient])
 
   const saveRecord = useCallback(
     (next: NoticePopupDecision & { kind: 'record' | 'sync' }) => {
@@ -210,12 +266,14 @@ export function useNoticePopupGate(): NoticePopupGate {
       // ask the server once, only when a popup is about to open.
       const signedIn = useAuthStore.getState().auth.user !== null
       try {
-        const [first, dialogModule, , account] = await Promise.all([
-          fetchContent(Infinity),
-          import('../components/notice-popup-dialog'),
-          loadMarkdown(),
-          signedIn ? getAccountSeenRevision() : null,
-        ])
+        const [first, dialogModule, , account, notifications] =
+          await Promise.all([
+            fetchContent(Infinity),
+            import('../components/notice-popup-dialog'),
+            loadMarkdown(),
+            signedIn ? getAccountSeenRevision() : null,
+            import('@/stores/notification-store'),
+          ])
         const auth = useAuthStore.getState().auth
         if (
           account?.seenRevision === revision &&
@@ -253,6 +311,7 @@ export function useNoticePopupGate(): NoticePopupGate {
           opening: (popupRef.current?.opening ?? 0) + 1,
         }
         popupRef.current = next
+        notificationStoreRef.current = notifications.useNotificationStore
         setDialog(() => dialogModule.default)
         setPopup(next)
       } catch (error) {
@@ -316,7 +375,7 @@ export function useNoticePopupGate(): NoticePopupGate {
       // The notification store does not reload from storage events: without
       // this, the bell here keeps the notice unread, and this tab's next
       // write of that store puts the older value back.
-      useNotificationStore.getState().markNoticeRead(current.content)
+      notificationStoreRef.current?.getState().markNoticeRead(current.content)
       const closed = { ...current, open: false }
       popupRef.current = closed
       setPopup(closed)
@@ -346,7 +405,7 @@ export function useNoticePopupGate(): NoticePopupGate {
     writeAckRecord(next)
     recordRef.current = next
     setRecord(next)
-    useNotificationStore.getState().markNoticeRead(current.content)
+    notificationStoreRef.current?.getState().markNoticeRead(current.content)
     const closed = { ...current, open: false }
     popupRef.current = closed
     setPopup(closed)

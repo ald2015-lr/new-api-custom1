@@ -481,6 +481,35 @@ test('a close in another tab closes the open popup without another server call a
   )
 })
 
+test('a tab shown again picks up a new publish once its status is older than five minutes', async () => {
+  const statusRequests = () =>
+    vi.mocked(api.get).mock.calls.filter(([url]) => url === '/api/status')
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+  status = LIVE_STATUS
+
+  act(() => {
+    window.dispatchEvent(new Event('visibilitychange'))
+  })
+  await act(async () => {})
+  expect(statusRequests()).toHaveLength(1)
+
+  act(() => {
+    client.setQueryData(
+      STATUS_QUERY_KEY,
+      client.getQueryData(STATUS_QUERY_KEY),
+      { updatedAt: Date.now() - 6 * 60 * 1000 }
+    )
+  })
+  act(() => {
+    window.dispatchEvent(new Event('visibilitychange'))
+  })
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(statusRequests()).toHaveLength(2)
+})
+
 test('the open popup stays open when a refetched status no longer has it', async () => {
   await renderGate()
   await findPopup()
