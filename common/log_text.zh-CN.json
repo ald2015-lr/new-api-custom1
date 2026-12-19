@@ -174,7 +174,7 @@
   "NovelAI bill estimate is not a valid amount, using the model price: %v": "NovelAI 账单预估不是有效金额，改用模型价格: %v",
   "failed to load the NovelAI price table, keeping the one in effect: %s": "加载 NovelAI 价格表失败，继续使用当前生效的价格表: %s",
   "provider bill exceeds its reservation and is charged in full: provider=%s actual_usd=%s reserved_usd=%s user=%d model=%s": "渠道账单超出了预扣金额，按实际金额全额扣费：provider=%s 实际=%s 美元 预扣=%s 美元 用户=%d 模型=%s",
-  "OAuth callback refused: the flow was started in another browser (provider=%s, intent=%s, ip=%s)": "已拒绝 OAuth 回调：该流程是在其他浏览器中发起的（provider=%s，intent=%s，ip=%s）",
+  "OAuth callback refused: the flow was started in another browser or on another hostname of this site (provider=%s, intent=%s, host=%s, binding_cookie=%t, ip=%s)": "已拒绝 OAuth 回调：该流程是在其他浏览器或本站的其他域名上发起的（provider=%s，intent=%s，host=%s，binding_cookie=%t，ip=%s）",
   "OAuth flow without a browser binding accepted (started on a node without this check): provider=%s intent=%s": "已接受没有浏览器绑定的 OAuth 流程（由未启用此检查的节点发起）：provider=%s intent=%s",
   "OpenRouter parse failed from %s: %s": "解析 %s 返回的 OpenRouter 数据失败: %s",
   "PasskeyLogin: userHandle parse error for credential, length: %d": "PasskeyLogin: 凭证的 userHandle 无法解析为用户 ID，长度: %d",

@@ -201,7 +201,10 @@ func HandleOAuth(c *gin.Context) {
 		common.SysLog(common.LogText("OAuth flow without a browser binding accepted (started on a node without this check): provider=%s intent=%s", providerName, pendingFlow.Intent))
 	case !oauthBrowserBindingMatches(c, flowPayload.BrowserBinding):
 		c.Set("security_error_code", oauthBrowserMismatchCode)
-		common.SysLog(common.LogText("OAuth callback refused: the flow was started in another browser (provider=%s, intent=%s, ip=%s)", providerName, pendingFlow.Intent, c.ClientIP()))
+		// The cookie is host-only: binding_cookie=false on the host a provider
+		// redirects to usually means the flow started on another hostname of
+		// the site (GitHub and LinuxDO always return to their registered callback).
+		common.SysLog(common.LogText("OAuth callback refused: the flow was started in another browser or on another hostname of this site (provider=%s, intent=%s, host=%s, binding_cookie=%t, ip=%s)", providerName, pendingFlow.Intent, c.Request.Host, len(oauthBrowserBindingNonces(c)) > 0, c.ClientIP()))
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage(oauthBrowserMismatchMessage), gin.H{"code": oauthBrowserMismatchCode})
 		return
 	}
