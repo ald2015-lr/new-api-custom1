@@ -1953,7 +1953,7 @@ MySQL 默认的排序规则比较字符串时不区分大小写、重音和末�
 
 - 范围：`/api` 下所有接口；`/dashboard/billing/*`、`/v1/dashboard/billing/*`；JS 任务插件的所有路由（含查询任务的 GET，例如 `/suno/fetch/:task_id`、`/v1/videos/text2video/:task_id`、`/v1/query/video_generation`、`/v1/files/retrieve`、`/ent/v2/tasks/:task_id/creations`、`/v1beta/models/:model/operations/:task_id`、`/xai/v1/videos/:id`，以及不在 `/api` 路由组里的 `/api/v1/tasks/:task_id`、`/api/v3/contents/generations/tasks/:task_id`，和它们的 `/{插件 key}` 副本；插件自己不能设置缓存头）；按 API Key 回答的 GET：`/v1/models`（含 `/:model`）、`/v1beta/models`、`/v1beta/openai/models`、NovelAI 的 `/user/subscription` 与 `/user/data`（含 `/v1` 前缀）、`/mj/task/:id/fetch` 与 `image-seed`（含 `/:mode/mj`）、`/v1/video/generations/:task_id`、`/v1/tasks/:key` 及其 artifacts、`/v1/responses/:response_id`、`/v1/videos/:task_id` 及 `content`。
 - 这些响应都带：`Cache-Control: no-store, no-cache, must-revalidate, private, max-age=0`、`Pragma: no-cache`、`Expires: 0`、`Vary: *`、`X-Accel-Expires: 0`、`CDN-Cache-Control: no-store`、`Surrogate-Control: no-store`。nginx 遇到 `Vary: *` 一律不存，宝塔两种缓存模板都没有忽略 `Vary`；`X-Accel-Expires: 0` 只对老模板有效（nginx 默认不把它转给浏览器）；后两个给 CDN 看。
-- 例外（公开内容，缓存方式不变）：`/api/notice`、`/api/about`、`/api/user-agreement`、`/api/privacy-policy`、`/api/home_page_content` 仍是 `ETag` + `Cache-Control: no-cache` + `Vary: Accept-Encoding`；透明日志公开时 `/api/fingerprints/log/*` 仍是 `public, max-age=…`。`/api/status` 等其它公开接口现在也不让代理缓存，负载影响可以忽略。root 才能看的任务插件图标不再被浏览器复用。
+- 例外（公开内容，缓存方式不变）：`/api/notice`、`/api/about`、`/api/user-agreement`、`/api/privacy-policy`、`/api/home_page_content` 仍是 `ETag` + `Cache-Control: no-cache` + `Vary: Accept-Encoding`；透明日志公开时 `/api/fingerprints/log/*` 仍是 `public, max-age=…`。`/api/status` 等其它公开接口现在也不让代理缓存，负载影响可以忽略。任务插件图标（要插件查看权限，见第二十七节）不再被浏览器复用。
 
 验证（任意机器，只读）：
 
@@ -2007,7 +2007,7 @@ curl -s -D - -o /dev/null https://<域名>/api/notice | grep -iE '^(etag|cache-c
 **登录设置复核（保护 root 和管理员账号）：** 管理员现在可以改 OIDC、自定义 OAuth、微信登录、邮件发送（SMTP / Resend）和服务器地址（`ServerAddress`）。OIDC 和自定义 OAuth 登录的身份就是所配置的用户信息接口返回的内容（不校验 ID Token 签名），微信登录信任 `WeChatServerAddress` 的回答，找回密码的链接靠邮件发送和 `ServerAddress`，改了这些就可能冒充 root 或被 root 单独授权过兑换码、支付网关的管理员登录，或者收到他们的重置链接。所以：
 
 - 权限低于 root 的人（管理员、副管理员）改了下面任何一项的值（存的值和原来不同），或者新建、修改了自定义 OAuth 提供商，系统在同一次保存里把新设置项 `PrivilegedSignInReviewRequired` 设为 `true`，并写一条审计记录：`oidc.client_id`、`oidc.client_secret`、`oidc.well_known`、`oidc.authorization_endpoint`、`oidc.token_endpoint`、`oidc.user_info_endpoint`、`WeChatServerAddress`、`WeChatServerToken`、`EmailProvider`、`SMTPServer`、`SMTPPort`、`SMTPAccount`、`SMTPFrom`、`SMTPToken`、`SMTPSSLEnabled`、`SMTPStartTLSEnabled`、`SMTPInsecureSkipVerify`、`SMTPForceAuthLogin`、`ResendApiKey`、`ResendFrom`、`ServerAddress`。root 自己改不会触发，删除自定义 OAuth 提供商也不会；
-- 它为 `true` 时，**角色是管理员或 root 的账号**：OIDC、自定义 OAuth、微信登录被拒绝（提示「在 root 检查登录设置之前，管理员账号暂时不能用这种方式登录」，审计里是 `user.login_failed`，原因 `privileged_review_required`），收不到找回密码邮件（页面照常显示已发送，不暴露账号是否存在，审计里的结果是 `privileged_review_required`；之前已经发出的链接照常可用）。GitHub、Discord、LinuxDO、Telegram 登录和普通用户不受影响；
+- 它为 `true` 时，**角色是管理员或 root 的账号**：OIDC、自定义 OAuth、微信登录被拒绝（提示「在 root 检查登录设置之前，管理员账号暂时不能用这种方式登录」，审计里是 `user.login_failed`，原因 `privileged_review_required`），收不到找回密码邮件（页面照常显示已发送，不暴露账号是否存在，审计里的结果是 `privileged_review_required`；之前已经发出的链接照常可用）。OIDC 和自定义 OAuth 的回调先核对发起登录的浏览器（第二十六节），别的浏览器打开回调直接得到 `OAUTH_BROWSER_MISMATCH`，不会走到这里的暂停，也不记这条审计。GitHub、Discord、LinuxDO、Telegram 登录和普通用户不受影响；
 - 只有 root 能把它改回 `false`：在「身份验证」或「运营 → 邮件与通知」页顶部的提示里点「标记为已检查」（前端分支），或调用 `PUT /api/option/`，请求体 `{"key":"PrivilegedSignInReviewRequired","value":false}`。管理员调用这个键返回 403「只有 root 可以修改此设置」；
 - 万一所有能用的 root 登录方式都被暂停（例如 root 只能用 OIDC 登录），在数据库里直接清掉再等一个 `SYNC_FREQUENCY` 或重启：
 
