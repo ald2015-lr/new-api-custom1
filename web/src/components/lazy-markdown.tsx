@@ -29,6 +29,8 @@ type LazyMarkdownProps = {
   breaks?: boolean
   children: string
   className?: string
+  /** The renderer's strict sanitize profile (see Markdown). */
+  strict?: boolean
 }
 
 const Markdown = lazy(() =>
@@ -98,6 +100,7 @@ export function LazyMarkdown(props: LazyMarkdownProps) {
           baseUrl={props.baseUrl}
           breaks={props.breaks}
           className={props.className}
+          strict={props.strict}
         >
           {props.children}
         </Markdown>

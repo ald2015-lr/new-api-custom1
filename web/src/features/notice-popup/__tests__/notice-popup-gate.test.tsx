@@ -1,0 +1,428 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { toast } from 'sonner'
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
+
+import { loadMarkdown } from '@/components/markdown-loader'
+import { api } from '@/lib/api'
+import { createAppQueryClient } from '@/lib/query-client'
+import { STATUS_QUERY_KEY } from '@/lib/status-query'
+import { useAuthStore, type AuthUser } from '@/stores/auth-store'
+import { useNotificationStore } from '@/stores/notification-store'
+
+import { NoticePopupGate } from '../components/notice-popup-gate'
+import { NOTICE_POPUP_ACK_STORAGE_KEY } from '../constants'
+import { readAckRecord, writeAckRecord } from '../lib/ack-storage'
+
+// The real renderer loader, wrapped so one test can make the chunk fail.
+vi.mock('@/components/markdown-loader', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/markdown-loader')>()
+  return { ...actual, loadMarkdown: vi.fn(actual.loadMarkdown) }
+})
+
+const R = 1797616147000
+const VERSION = '9f2c4e1a7b3d5c60'
+const PUBLISHED_AT = 1797616147
+const LIVE_STATUS = {
+  system_name: 'Test',
+  notice_popup: { revision: R, published_at: PUBLISHED_AT, version: VERSION },
+}
+const CONTENT = {
+  revision: R,
+  published_at: PUBLISHED_AT,
+  version: VERSION,
+  content: '## Gemini Helium\n\nNow available.',
+}
+
+type Reply = { data: unknown }
+
+let status: Record<string, unknown>
+let statusReply: () => Promise<Reply>
+let contentReply: () => Promise<Reply>
+let client: QueryClient
+
+function account(id: number, seenRevision = 0): AuthUser {
+  return {
+    id,
+    username: `user${id}`,
+    role: 1,
+    notice_popup_seen_revision: seenRevision,
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+async function renderGate(path = '/') {
+  client = createAppQueryClient()
+  const root = createRootRoute({
+    component: () => (
+      <>
+        <Outlet />
+        <NoticePopupGate />
+      </>
+    ),
+  })
+  const home = createRoute({
+    getParentRoute: () => root,
+    path: '/',
+    component: () => <main>home</main>,
+  })
+  // Pathless layout with the id of the app's (auth) group.
+  const authLayout = createRoute({ getParentRoute: () => root, id: '(auth)' })
+  const signIn = createRoute({
+    getParentRoute: () => authLayout,
+    path: '/sign-in',
+    component: () => <main>sign in</main>,
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([home, authLayout.addChildren([signIn])]),
+    history: createMemoryHistory({ initialEntries: [path] }),
+  })
+  await router.load()
+  render(
+    <QueryClientProvider client={client}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
+  return router
+}
+
+function popupRequests() {
+  return vi
+    .mocked(api.get)
+    .mock.calls.filter(([url]) => url === '/api/notice/popup')
+}
+
+function findPopup() {
+  return screen.findByRole('dialog', { name: 'System Notice' })
+}
+
+async function waitForStatus() {
+  await waitFor(() =>
+    expect(client.getQueryState(STATUS_QUERY_KEY)?.status).toBe('success')
+  )
+  await act(async () => {})
+}
+
+async function unlockAndAcknowledge() {
+  act(() => {
+    vi.advanceTimersByTime(5000)
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'I understand' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+}
+
+beforeAll(async () => {
+  await import('../components/notice-popup-dialog')
+  await import('@/components/ui/markdown')
+})
+
+beforeEach(() => {
+  // Intervals (the five-second countdown, and testing-library's polling)
+  // follow real time but can be skipped ahead.
+  vi.useFakeTimers({
+    toFake: ['setInterval', 'clearInterval'],
+    shouldAdvanceTime: true,
+  })
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  status = LIVE_STATUS
+  statusReply = async () => ({ data: { success: true, data: status } })
+  contentReply = async () => ({ data: { success: true, data: CONTENT } })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/status') return statusReply()
+    if (url === '/api/notice/popup') return contentReply()
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: { recorded: true } },
+  })
+})
+
+afterEach(() => {
+  client.clear()
+  useAuthStore.getState().auth.reset()
+  localStorage.clear()
+  vi.useRealTimers()
+})
+
+test('an anonymous visitor gets the popup only once its text has loaded', async () => {
+  const content = deferred<Reply>()
+  contentReply = () => content.promise
+
+  await renderGate()
+  await waitFor(() => expect(popupRequests()).toHaveLength(1))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  content.resolve({ data: { success: true, data: CONTENT } })
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: /^I understand \(\ds\)$/ })
+  ).toBeDisabled()
+  expect(popupRequests()[0][1]).toMatchObject({
+    params: { r: R, v: VERSION },
+  })
+})
+
+test('an anonymous close records the revision in the browser without a server call', async () => {
+  await renderGate()
+  await findPopup()
+
+  await unlockAndAcknowledge()
+
+  expect(readAckRecord()).toMatchObject({ browser: R, pending: R })
+  expect(api.post).not.toHaveBeenCalled()
+  expect(useNotificationStore.getState().lastReadNotice).toBe(
+    CONTENT.content.trim()
+  )
+})
+
+test('a signed-in close is recorded on the account', async () => {
+  useAuthStore.getState().auth.setUser(account(7))
+  await renderGate()
+  await findPopup()
+
+  await unlockAndAcknowledge()
+
+  await waitFor(() =>
+    expect(useAuthStore.getState().auth.user?.notice_popup_seen_revision).toBe(
+      R
+    )
+  )
+  expect(api.post).toHaveBeenCalledTimes(1)
+  expect(api.post).toHaveBeenCalledWith(
+    '/api/user/notice_popup/ack',
+    { revision: R },
+    { skipErrorHandler: true }
+  )
+  expect(readAckRecord()).toMatchObject({
+    browser: R,
+    pending: 0,
+    users: [[7, R]],
+  })
+})
+
+test('an account that closed it on another device gets no popup and no text request', async () => {
+  useAuthStore.getState().auth.setUser(account(7, R))
+
+  await renderGate()
+
+  await waitFor(() => expect(readAckRecord().browser).toBe(R))
+  expect(readAckRecord().users).toEqual([[7, R]])
+  expect(popupRequests()).toHaveLength(0)
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('account B gets the popup on a browser where account A closed it', async () => {
+  writeAckRecord({ v: 1, browser: R, pending: 0, users: [[7, R]] })
+  useAuthStore.getState().auth.setUser(account(8))
+
+  await renderGate()
+
+  expect(await findPopup()).toBeInTheDocument()
+})
+
+test('an anonymous close goes to the first account that signs in, and the next account still gets the popup', async () => {
+  await renderGate()
+  await findPopup()
+  await unlockAndAcknowledge()
+
+  act(() => useAuthStore.getState().auth.setUser(account(7)))
+
+  await waitFor(() =>
+    expect(useAuthStore.getState().auth.user?.notice_popup_seen_revision).toBe(
+      R
+    )
+  )
+  expect(api.post).toHaveBeenCalledTimes(1)
+  expect(api.post).toHaveBeenCalledWith(
+    '/api/user/notice_popup/ack',
+    { revision: R },
+    { skipErrorHandler: true }
+  )
+  expect(readAckRecord()).toMatchObject({ pending: 0, users: [[7, R]] })
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  act(() => useAuthStore.getState().auth.setUser(null))
+  act(() => useAuthStore.getState().auth.setUser(account(8)))
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: /^I understand \(\ds\)$/ })
+  ).toBeDisabled()
+  expect(api.post).toHaveBeenCalledTimes(1)
+})
+
+test('a text that does not match the status is asked for once more after 3 seconds, then the popup is skipped', async () => {
+  const statusResponse = deferred<Reply>()
+  statusReply = () => statusResponse.promise
+  contentReply = async () => ({
+    data: { success: true, data: { ...CONTENT, version: 'older' } },
+  })
+  await renderGate()
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+  })
+
+  statusResponse.resolve({ data: { success: true, data: status } })
+  // vi.waitFor moves fake time 50 ms per check, so the 3 s wait has at
+  // least 2950 ms left once the first request is seen.
+  await vi.waitFor(() => expect(popupRequests()).toHaveLength(1))
+  await act(() => vi.dynamicImportSettled())
+  await act(() => vi.advanceTimersByTimeAsync(2900))
+  expect(popupRequests()).toHaveLength(1)
+  await act(() => vi.advanceTimersByTimeAsync(100))
+  expect(popupRequests()).toHaveLength(2)
+  await act(() => vi.advanceTimersByTimeAsync(10_000))
+
+  expect(popupRequests()).toHaveLength(2)
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('a text request cancelled by a new session is asked for again instead of skipped', async () => {
+  const replies = [
+    new Promise<Reply>(() => {}),
+    Promise.resolve({ data: { success: true, data: CONTENT } }),
+  ]
+  contentReply = () => replies.shift() ?? replies[0]
+  await renderGate()
+  await waitFor(() => expect(popupRequests()).toHaveLength(1))
+
+  // What the root layout does when the session changes.
+  act(() => {
+    client.clear()
+    useAuthStore.getState().auth.setUser(account(7))
+  })
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(popupRequests()).toHaveLength(2)
+})
+
+test('a failed text request leaves the popup closed without a toast', async () => {
+  const toastError = vi.spyOn(toast, 'error')
+  contentReply = async () => {
+    throw Object.assign(new Error('Request failed with status code 502'), {
+      isAxiosError: true,
+      response: { status: 502, data: {} },
+    })
+  }
+
+  await renderGate()
+
+  await waitFor(() =>
+    expect(client.getQueryState(['notice-popup', R, VERSION])?.status).toBe(
+      'error'
+    )
+  )
+  await act(async () => {})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(toastError).not.toHaveBeenCalled()
+})
+
+test('a markdown chunk that fails to load leaves the popup closed without a toast or reload', async () => {
+  const toastError = vi.spyOn(toast, 'error')
+  const reload = vi.fn()
+  vi.stubGlobal('location', { ...window.location, reload })
+  vi.mocked(loadMarkdown).mockRejectedValueOnce(
+    Object.assign(new Error('Loading chunk 35875 failed.'), {
+      name: 'ChunkLoadError',
+    })
+  )
+
+  try {
+    await renderGate()
+
+    await waitFor(() => expect(loadMarkdown).toHaveBeenCalledTimes(1))
+    await act(async () => {})
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(toastError).not.toHaveBeenCalled()
+    expect(reload).not.toHaveBeenCalled()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+test('a status snapshot in localStorage does not open the popup when the fetched status has none', async () => {
+  localStorage.setItem('status', JSON.stringify(LIVE_STATUS))
+  status = { system_name: 'Test' }
+
+  await renderGate()
+  await waitForStatus()
+
+  expect(popupRequests()).toHaveLength(0)
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('the popup waits on the sign-in page and opens after navigating to the home page', async () => {
+  const router = await renderGate('/sign-in')
+  await waitForStatus()
+  expect(popupRequests()).toHaveLength(0)
+
+  await act(() => router.navigate({ to: '/' }))
+
+  expect(await findPopup()).toBeInTheDocument()
+})
+
+test('a close in another tab closes the open popup without another server call', async () => {
+  useAuthStore.getState().auth.setUser(account(7))
+  await renderGate()
+  await findPopup()
+
+  writeAckRecord({ v: 1, browser: R, pending: 0, users: [[7, R]] })
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent('storage', { key: NOTICE_POPUP_ACK_STORAGE_KEY })
+    )
+  })
+
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  await act(async () => {})
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+test('the open popup stays open when a refetched status no longer has it', async () => {
+  await renderGate()
+  await findPopup()
+
+  status = { system_name: 'Test' }
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+
+  expect(client.getQueryData(STATUS_QUERY_KEY)).not.toHaveProperty(
+    'notice_popup'
+  )
+  expect(
+    screen.getByRole('dialog', { name: 'System Notice' })
+  ).toBeInTheDocument()
+})

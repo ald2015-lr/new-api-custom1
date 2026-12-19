@@ -58,7 +58,14 @@ const SITE_SECTIONS = [
     id: 'notice',
     titleKey: 'System Notice',
     build: (settings: SiteSettings) => (
-      <NoticeSection defaultValue={settings.Notice ?? ''} />
+      <NoticeSection
+        defaultValue={settings.Notice ?? ''}
+        popup={{
+          enabled: settings['console_setting.notice_popup_enabled'],
+          revision: settings['console_setting.notice_popup_revision'],
+          publishedAt: settings['console_setting.notice_popup_published_at'],
+        }}
+      />
     ),
   },
   {

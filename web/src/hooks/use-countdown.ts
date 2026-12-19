@@ -21,6 +21,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 export interface UseCountdownOptions {
   initialSeconds?: number
   autoStart?: boolean
+  /** Seconds that pass while the page is hidden do not count. */
+  pauseWhenHidden?: boolean
+  /** Called once each time the countdown reaches zero. */
+  onComplete?: () => void
 }
 
 export function useCountdown(options: UseCountdownOptions = {}) {
@@ -28,6 +32,16 @@ export function useCountdown(options: UseCountdownOptions = {}) {
   const [secondsLeft, setSecondsLeft] = useState<number>(initialSeconds)
   const [isActive, setIsActive] = useState<boolean>(autoStart)
   const timerRef = useRef<number | null>(null)
+  const remainingRef = useRef<number>(initialSeconds)
+  // The latest callbacks, read by the running timer, so that passing a new
+  // inline onComplete on each render keeps `start` stable.
+  const onCompleteRef = useRef(options.onComplete)
+  const pauseWhenHiddenRef = useRef(options.pauseWhenHidden)
+
+  useEffect(() => {
+    onCompleteRef.current = options.onComplete
+    pauseWhenHiddenRef.current = options.pauseWhenHidden
+  })
 
   const clearTimer = useCallback(() => {
     if (timerRef.current) {
@@ -44,18 +58,26 @@ export function useCountdown(options: UseCountdownOptions = {}) {
   const start = useCallback(
     (seconds?: number) => {
       const total = seconds ?? initialSeconds
+      remainingRef.current = total
       setSecondsLeft(total)
       setIsActive(true)
       clearTimer()
       timerRef.current = window.setInterval(() => {
-        setSecondsLeft((s) => {
-          if (s <= 1) {
-            clearTimer()
-            setIsActive(false)
-            return initialSeconds
-          }
-          return s - 1
-        })
+        if (
+          pauseWhenHiddenRef.current &&
+          document.visibilityState === 'hidden'
+        ) {
+          return
+        }
+        remainingRef.current -= 1
+        if (remainingRef.current > 0) {
+          setSecondsLeft(remainingRef.current)
+          return
+        }
+        clearTimer()
+        setIsActive(false)
+        setSecondsLeft(initialSeconds)
+        onCompleteRef.current?.()
       }, 1000)
     },
     [clearTimer, initialSeconds]

@@ -57,6 +57,8 @@ export interface AuthUser {
   stripe_customer?: string
   sidebar_modules?: string
   permissions?: UserPermissions
+  /** Last notice popup revision this account closed; missing means none. */
+  notice_popup_seen_revision?: number
 }
 
 export interface LoginSession {

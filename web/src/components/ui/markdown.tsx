@@ -31,6 +31,12 @@ interface MarkdownProps {
   breaks?: boolean
   children: string
   className?: string
+  /**
+   * Sanitize for content the reader did not ask to open (the notice popup):
+   * HTML only (no svg or MathML), no form controls, embeds, inline styles,
+   * ids or layout classes, and only https, same-origin or data images.
+   */
+  strict?: boolean
 }
 
 const markdownOptions = {
@@ -132,6 +138,52 @@ const sanitizeOptions = {
   ADD_ATTR: allowedAttributes,
   ADD_TAGS: allowedTags,
 } as const
+
+// Class names that only style markdown output; any other class (a Tailwind
+// `fixed inset-0 z-50`) could lay content over the page around it.
+const STRICT_CLASS_PREFIXES = ['markdown-', 'katex', 'language-']
+
+const strictSanitizeOptions = {
+  USE_PROFILES: { html: true },
+  FORBID_TAGS: [
+    'form',
+    'input',
+    'button',
+    'textarea',
+    'select',
+    'option',
+    'style',
+    'iframe',
+    'object',
+    'embed',
+    'video',
+    'audio',
+    'source',
+    'link',
+    'meta',
+    'base',
+  ],
+  FORBID_ATTR: ['style', 'id', 'srcset', 'background'],
+}
+
+// A DOMPurify instance of its own, so that its class hook never applies to
+// the default profile.
+const strictPurify = typeof window === 'undefined' ? null : DOMPurify(window)
+
+strictPurify?.addHook('uponSanitizeAttribute', (_node, data) => {
+  if (data.attrName !== 'class') return
+  const kept = data.attrValue
+    .split(/\s+/)
+    .filter(
+      (name) =>
+        name && STRICT_CLASS_PREFIXES.some((prefix) => name.startsWith(prefix))
+    )
+  if (kept.length === 0) {
+    data.keepAttr = false
+    return
+  }
+  data.attrValue = kept.join(' ')
+})
 
 type FlowNode = {
   id: string
@@ -720,13 +772,37 @@ const markdownParser = new Marked({
 
 markdownParser.use(...markdownExtensions)
 
-function addExternalLinkAttributes(html: string, baseUrl?: string): string {
+function addExternalLinkAttributes(
+  html: string,
+  baseUrl?: string,
+  strictImages = false
+): string {
   if (typeof window === 'undefined') {
     return html
   }
 
   const template = document.createElement('template')
   template.innerHTML = html
+
+  if (strictImages) {
+    template.content.querySelectorAll('img').forEach((image) => {
+      const src = image.getAttribute('src') ?? ''
+      let allowed = src.startsWith('data:image/')
+      try {
+        const url = new URL(src, window.location.origin)
+        allowed ||=
+          url.protocol === 'https:' || url.origin === window.location.origin
+      } catch {
+        /* An unparsable source stays disallowed. */
+      }
+      if (!allowed) {
+        image.remove()
+        return
+      }
+      image.setAttribute('loading', 'lazy')
+      image.setAttribute('decoding', 'async')
+    })
+  }
 
   template.content.querySelectorAll('a[href]').forEach((link) => {
     if (baseUrl) {
@@ -751,12 +827,26 @@ function addExternalLinkAttributes(html: string, baseUrl?: string): string {
 function renderMarkdown(
   markdown: string,
   breaks = false,
-  baseUrl?: string
+  baseUrl?: string,
+  strict = false
 ): string {
   const parsedHtml = markdownParser.parse(markdown, {
     ...markdownOptions,
     breaks,
   })
+
+  if (strict) {
+    // Links always go through the protocol check: only http, https and
+    // mailto keep their href.
+    const strictHtml =
+      strictPurify?.sanitize(parsedHtml, strictSanitizeOptions) ?? ''
+    return addExternalLinkAttributes(
+      strictHtml,
+      baseUrl ?? window.location.origin,
+      true
+    )
+  }
+
   const html = DOMPurify.sanitize(parsedHtml, sanitizeOptions)
 
   return addExternalLinkAttributes(html, baseUrl)
@@ -764,8 +854,9 @@ function renderMarkdown(
 
 export function Markdown(props: MarkdownProps) {
   const html = useMemo(
-    () => renderMarkdown(props.children, props.breaks, props.baseUrl),
-    [props.breaks, props.children, props.baseUrl]
+    () =>
+      renderMarkdown(props.children, props.breaks, props.baseUrl, props.strict),
+    [props.breaks, props.children, props.baseUrl, props.strict]
   )
 
   return (

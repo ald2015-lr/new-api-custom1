@@ -1879,4 +1879,15 @@ export const STATIC_I18N_KEYS = [
   'Read by a channel test',
   'V5 used up or low, subscription inactive, or read failed',
   'Account read failed',
+  // Notice popup: image errors shown through NoticeImageError.messageKey
+  // (the same English text as the server's upload errors), and the server's
+  // publish refusals.
+  'Only PNG, JPEG, GIF and WebP images can be uploaded',
+  'Image cannot exceed {{max}} MB',
+  'The image could not be read',
+  'The image is still larger than {{max}} MB after compression',
+  'Image dimensions cannot exceed {{side}} pixels per side or {{megapixels}} megapixels',
+  'Notice content is required to publish a popup',
+  'Notice content cannot exceed {{max}} KB',
+  'The popup revision is set by publishing the notice',
 ] as const
