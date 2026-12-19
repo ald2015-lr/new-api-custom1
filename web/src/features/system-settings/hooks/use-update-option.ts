@@ -24,10 +24,12 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
+  publishNoticePopup,
   updateInviteAbuseOptions,
   updateModelSquareOptions,
   updatePasskeyDomains,
   updateSystemOption,
+  uploadNoticeImage,
 } from '../api'
 import type { UpdateOptionRequest, UpdatePasskeyDomainsRequest } from '../types'
 
@@ -36,6 +38,7 @@ const STATUS_RELATED_KEYS = new Set([
   'HeaderNavModules',
   'SidebarModulesAdmin',
   'Notice',
+  'console_setting.notice_popup_enabled',
   'LogConsumeEnabled',
   'log_setting.user_export_enabled',
   'log_setting.max_range_days',
@@ -152,5 +155,38 @@ export function useUpdatePasskeyDomains() {
     },
     onError: (error: Error) =>
       handleServerError(error, i18next.t('Failed to update setting')),
+  })
+}
+
+/**
+ * Publish the System Notice as a popup. The caller shows the success toast
+ * and closes its confirmation; a failure is reported here.
+ */
+export function usePublishNoticePopup() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (notice: string) =>
+      requireServerSuccess(await publishNoticePopup(notice)),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['system-options'] })
+      queryClient.invalidateQueries({ queryKey: ['status'] })
+      queryClient.invalidateQueries({ queryKey: ['notice'] })
+      try {
+        window.localStorage.removeItem('status')
+      } catch {
+        /* Storage may be disabled. */
+      }
+    },
+    onError: (error: Error) =>
+      handleServerError(error, i18next.t('Failed to publish popup')),
+  })
+}
+
+/** Upload one notice image; the caller reports failures. */
+export function useUploadNoticeImage() {
+  return useMutation({
+    mutationFn: async (blob: Blob) =>
+      requireServerSuccess(await uploadNoticeImage(blob)).data,
+    meta: { errorToast: false },
   })
 }

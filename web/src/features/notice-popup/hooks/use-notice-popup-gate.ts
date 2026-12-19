@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRouterState } from '@tanstack/react-router'
 import {
   useCallback,
@@ -100,10 +100,6 @@ export function useNoticePopupGate(): NoticePopupGate {
   const [popup, setPopup] = useState<NoticePopupState | null>(null)
   const [Dialog, setDialog] =
     useState<ComponentType<NoticePopupDialogProps> | null>(null)
-  const sendAck = useMutation({
-    mutationFn: acknowledgeNoticePopup,
-    meta: { errorToast: false },
-  }).mutateAsync
 
   const descriptor = useMemo(
     () => readNoticePopupDescriptor(status.data),
@@ -159,10 +155,12 @@ export function useNoticePopupGate(): NoticePopupGate {
     []
   )
 
+  // A direct request rather than useMutation: it keeps the mutation observer
+  // out of the entry chunk, and there is no pending or error UI to drive.
   const recordAckOnAccount = useCallback(
     (ackUserId: number, revision: number) => {
       syncedRef.current.add(syncKey(ackUserId, revision))
-      sendAck(revision)
+      acknowledgeNoticePopup(revision)
         .then((result) => {
           const auth = useAuthStore.getState().auth
           if (!result.recorded || auth.user?.id !== ackUserId) return
@@ -172,7 +170,7 @@ export function useNoticePopupGate(): NoticePopupGate {
           /* Silent: the next page load sends it again. */
         })
     },
-    [sendAck]
+    []
   )
 
   const openPopup = useCallback(

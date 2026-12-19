@@ -26,6 +26,7 @@ import type {
   InviteAbusePreviewParams,
   InviteAbusePreviewResponse,
   LogCleanupTask,
+  PublishNoticePopupResponse,
   SystemOptionsResponse,
   SystemTaskListResponse,
   SystemTaskFilters,
@@ -34,6 +35,7 @@ import type {
   UpdateOptionResponse,
   UpdatePasskeyDomainsRequest,
   UpdatePasskeyDomainsResponse,
+  UploadNoticeImageResponse,
   UpstreamChannelsResponse,
   UpstreamRatiosResponse,
 } from './types'
@@ -71,6 +73,28 @@ export async function updateModelSquareOptions(
   const res = await api.put<UpdateOptionResponse>('/api/option/model_square', {
     options,
   })
+  return res.data
+}
+
+/**
+ * Save the notice text and show it as a popup once more to everyone, even
+ * people who closed an earlier one.
+ */
+export async function publishNoticePopup(notice: string) {
+  const res = await api.post<PublishNoticePopupResponse>(
+    '/api/option/notice/popup',
+    { notice }
+  )
+  return res.data
+}
+
+/** Upload an image for the notice; the body is the raw image bytes. */
+export async function uploadNoticeImage(blob: Blob) {
+  const res = await api.post<UploadNoticeImageResponse>(
+    '/api/option/notice/image',
+    blob,
+    { headers: { 'Content-Type': blob.type || 'application/octet-stream' } }
+  )
   return res.data
 }
 
