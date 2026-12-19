@@ -222,9 +222,11 @@ test('a signed-in close is recorded on the account', async () => {
     )
   )
   expect(api.post).toHaveBeenCalledTimes(1)
-  expect(api.post).toHaveBeenCalledWith('/api/user/notice_popup/ack', {
-    revision: R,
-  })
+  expect(api.post).toHaveBeenCalledWith(
+    '/api/user/notice_popup/ack',
+    { revision: R },
+    { skipErrorHandler: true }
+  )
   expect(readAckRecord()).toMatchObject({
     browser: R,
     pending: 0,
@@ -265,9 +267,11 @@ test('an anonymous close goes to the first account that signs in, and the next a
     )
   )
   expect(api.post).toHaveBeenCalledTimes(1)
-  expect(api.post).toHaveBeenCalledWith('/api/user/notice_popup/ack', {
-    revision: R,
-  })
+  expect(api.post).toHaveBeenCalledWith(
+    '/api/user/notice_popup/ack',
+    { revision: R },
+    { skipErrorHandler: true }
+  )
   expect(readAckRecord()).toMatchObject({ pending: 0, users: [[7, R]] })
   expect(screen.queryByRole('dialog')).toBeNull()
 

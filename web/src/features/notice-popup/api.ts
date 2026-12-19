@@ -44,13 +44,17 @@ export async function getNoticePopupContent(
   return requireServerSuccess(res.data).data ?? null
 }
 
-/** Record on the signed-in account that it closed `revision`. */
+/**
+ * Record on the signed-in account that it closed `revision`. A background
+ * request: an expired session shows no "Session expired" toast for it.
+ */
 export async function acknowledgeNoticePopup(
   revision: number
 ): Promise<{ recorded: boolean }> {
   const res = await api.post<ApiEnvelope<{ recorded: boolean }>>(
     '/api/user/notice_popup/ack',
-    { revision }
+    { revision },
+    { skipErrorHandler: true }
   )
   return requireServerSuccess(res.data).data
 }
