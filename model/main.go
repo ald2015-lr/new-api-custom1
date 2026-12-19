@@ -414,6 +414,8 @@ func migrateDB() error {
 		&FpVendorKey{},
 		&FpQuickCheck{},
 		&FpRegistrationQueue{},
+		&NoticeImage{},
+		&NoticePopupAck{},
 	)
 	if err != nil {
 		return err

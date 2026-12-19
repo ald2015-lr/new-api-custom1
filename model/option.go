@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"maps"
 	"strconv"
 	"strings"
@@ -22,6 +23,20 @@ import (
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
+}
+
+// GetStoredOptionValue reads one option row from the database, bypassing the
+// in-memory OptionMap; "" when the row does not exist.
+func GetStoredOptionValue(key string) (string, error) {
+	var option Option
+	err := DB.Where(&Option{Key: key}).Take(&option).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return option.Value, nil
 }
 
 func AllOption() ([]*Option, error) {

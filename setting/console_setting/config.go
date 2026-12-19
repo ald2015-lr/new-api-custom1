@@ -11,6 +11,10 @@ type ConsoleSetting struct {
 	UptimeKumaEnabled    bool   `json:"uptime_kuma_enabled"`   // 是否启用 Uptime Kuma 面板
 	AnnouncementsEnabled bool   `json:"announcements_enabled"` // 是否启用系统公告面板
 	FAQEnabled           bool   `json:"faq_enabled"`           // 是否启用常见问答面板
+
+	NoticePopupEnabled     bool  `json:"notice_popup_enabled"`      // show the System Notice as a forced popup
+	NoticePopupRevision    int64 `json:"notice_popup_revision"`     // set only by publishing; 0 = never published
+	NoticePopupPublishedAt int64 `json:"notice_popup_published_at"` // unix seconds of the last publish
 }
 
 // 默认配置
@@ -23,6 +27,10 @@ var defaultConsoleSetting = ConsoleSetting{
 	UptimeKumaEnabled:    true,
 	AnnouncementsEnabled: true,
 	FAQEnabled:           true,
+
+	NoticePopupEnabled:     false,
+	NoticePopupRevision:    0,
+	NoticePopupPublishedAt: 0,
 }
 
 // 全局实例
