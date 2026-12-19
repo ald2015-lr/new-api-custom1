@@ -132,14 +132,15 @@ api.interceptors.response.use(
     checkServerVersionHeader(response.headers)
 
     // A response answered for another user (a shared cache replaying it) never
-    // reaches the page. Reads get one cache-busting retry; writes are never
-    // sent again.
+    // reaches the page. The server names a user only for a request that
+    // carried that user's token, so a named answer to a request sent without
+    // one is always someone else's. Reads get one cache-busting retry; writes
+    // are never sent again.
     const echoed = readAuthUserId(response.headers)
     const sentAs = response.config.authUserId
     if (
-      sentAs !== undefined &&
       echoed !== undefined &&
-      !isSameAuthUserId(echoed, sentAs)
+      (sentAs === undefined || !isSameAuthUserId(echoed, sentAs))
     ) {
       if (!response.config.identityRetry && isReadMethod(response.config)) {
         return api.request({
@@ -168,14 +169,14 @@ api.interceptors.response.use(
     checkServerVersionHeader(error?.response?.headers)
 
     const config = error?.config as ApiRequestConfig | undefined
-    if (config?.authUserId !== undefined) {
-      const echoed = readAuthUserId(error?.response?.headers)
-      if (
-        echoed !== undefined &&
-        !isSameAuthUserId(echoed, config.authUserId)
-      ) {
-        throw reportResponseUserMismatch()
-      }
+    const echoed = readAuthUserId(error?.response?.headers)
+    if (
+      config &&
+      echoed !== undefined &&
+      (config.authUserId === undefined ||
+        !isSameAuthUserId(echoed, config.authUserId))
+    ) {
+      throw reportResponseUserMismatch()
     }
     const skipErrorHandler = config?.skipErrorHandler
     const status = error?.response?.status

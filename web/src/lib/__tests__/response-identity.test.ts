@@ -233,6 +233,80 @@ describe('responses that name the user they were answered for', () => {
     }
   )
 
+  test('an anonymous read whose response names a user is retried once, still anonymous, and the clean retry is returned', async () => {
+    // Only a cache can answer a request without credentials with a user id.
+    useAuthStore.getState().auth.reset('complete')
+    const adapter = vi
+      .fn<AxiosAdapter>()
+      .mockImplementationOnce(async (config) =>
+        reply(
+          config,
+          { success: true, data: { usable_group: { vip: 'VIP' } } },
+          { 'x-auth-user-id': '42' }
+        )
+      )
+      .mockImplementationOnce(async (config) =>
+        reply(config, { success: true, data: { usable_group: {} } })
+      )
+    api.defaults.adapter = adapter
+
+    const response = await api.get('/api/pricing')
+
+    expect(response.data).toEqual({ success: true, data: { usable_group: {} } })
+    expect(adapter).toHaveBeenCalledTimes(2)
+    const [retry] = adapter.mock.calls[1]
+    expect(retry.params).toEqual({ _nc: expect.any(String) })
+    expect(retry.headers.get('Authorization')).toBeFalsy()
+  })
+
+  test('an anonymous read that still names a user after the retry is rejected without its data', async () => {
+    useAuthStore.getState().auth.reset('complete')
+    const adapter = vi.fn<AxiosAdapter>(async (config) =>
+      reply(
+        config,
+        { success: true, data: { usable_group: { vip: 'VIP' } } },
+        { 'x-auth-user-id': '42' }
+      )
+    )
+    api.defaults.adapter = adapter
+    const listener = vi.fn()
+    const unsubscribe = subscribeResponseUserMismatch(listener)
+
+    try {
+      const error: unknown = await api.get('/api/pricing').catch((e) => e)
+
+      expect(error).toMatchObject({ code: AUTH_RESPONSE_USER_MISMATCH })
+      expect(JSON.stringify(error)).not.toContain('VIP')
+      expect(adapter).toHaveBeenCalledTimes(2)
+      expect(listener).toHaveBeenCalledTimes(1)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  test('an anonymous request whose error response names a user is rejected as a mismatch', async () => {
+    useAuthStore.getState().auth.reset('complete')
+    api.defaults.adapter = vi.fn<AxiosAdapter>(async (config) => {
+      throw new AxiosError(
+        'Request failed with status code 403',
+        'ERR_BAD_REQUEST',
+        config,
+        undefined,
+        {
+          data: { success: false, message: 'group 42 only' },
+          status: 403,
+          statusText: 'Forbidden',
+          headers: { 'x-auth-user-id': '42' },
+          config,
+        }
+      )
+    })
+
+    await expect(api.get('/api/pricing')).rejects.toMatchObject({
+      code: AUTH_RESPONSE_USER_MISMATCH,
+    })
+  })
+
   test('getSelf and getUserProfile reject a body whose id is not the signed-in user', async () => {
     api.defaults.adapter = vi.fn<AxiosAdapter>(async (config) =>
       reply(config, { success: true, data: { id: 2, username: 'user-2' } })
