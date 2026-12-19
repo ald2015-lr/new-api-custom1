@@ -26,6 +26,9 @@ export type AuthSessionSyncEvent = {
 
 const AUTH_SYNC_CHANNEL = 'new-api:auth-session'
 const AUTH_SYNC_STORAGE_KEY = 'new-api:auth-session:event'
+// The id of the user this browser last signed in as, or '' after a sign-out.
+// Only a user id: never a session id or a token.
+const AUTH_USER_MARKER_KEY = 'new-api:auth-session:user'
 
 function randomIdentifier(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -82,12 +85,10 @@ export function subscribeAuthSessionEvents(
 ): () => void {
   if (typeof window === 'undefined') return () => undefined
 
+  // No age limit: a tab that was frozen or throttled must still learn that the
+  // browser changed account. The handlers are idempotent per session id.
   const deliver = (value: unknown) => {
-    if (
-      isAuthSessionSyncEvent(value) &&
-      value.source !== authSyncSource &&
-      Math.abs(Date.now() - value.timestamp) < 60_000
-    ) {
+    if (isAuthSessionSyncEvent(value) && value.source !== authSyncSource) {
       listener(value)
     }
   }
@@ -115,5 +116,50 @@ export function subscribeAuthSessionEvents(
   window.addEventListener('storage', handleStorage)
   return () => {
     window.removeEventListener('storage', handleStorage)
+  }
+}
+
+/** Record which user this browser is signed in as (null: signed out). */
+export function writeAuthUserMarker(userId: number | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(
+      AUTH_USER_MARKER_KEY,
+      userId === null ? '' : String(userId)
+    )
+  } catch {
+    // Best effort: the resume check is skipped when storage is unavailable.
+  }
+}
+
+/** The recorded user id, '' after a sign-out, or null when unknown. */
+export function readAuthUserMarker(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage.getItem(AUTH_USER_MARKER_KEY)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Call `listener` when the tab becomes visible again or is restored from the
+ * back/forward cache, the moments a missed cross-tab event matters.
+ */
+export function subscribeAuthResume(listener: () => void): () => void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return () => undefined
+  }
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === 'visible') listener()
+  }
+  const handlePageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) listener()
+  }
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  window.addEventListener('pageshow', handlePageShow)
+  return () => {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+    window.removeEventListener('pageshow', handlePageShow)
   }
 }

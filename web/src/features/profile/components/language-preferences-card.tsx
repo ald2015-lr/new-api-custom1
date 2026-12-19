@@ -43,7 +43,6 @@ type LanguagePreferencesCardProps = {
 
 export function LanguagePreferencesCard(props: LanguagePreferencesCardProps) {
   const { t, i18n } = useTranslation()
-  const { auth } = useAuthStore()
   const [saving, setSaving] = useState(false)
 
   const savedLanguage = useMemo(() => {
@@ -63,6 +62,8 @@ export function LanguagePreferencesCard(props: LanguagePreferencesCardProps) {
     if (nextLanguage === currentLanguage) return
 
     const previousLanguage = currentLanguage
+    // The account this change is saved for; captured before any await.
+    const userId = useAuthStore.getState().auth.user?.id
     setCurrentLanguage(nextLanguage)
     setSaving(true)
     await ensureLocale(nextLanguage)
@@ -74,17 +75,19 @@ export function LanguagePreferencesCard(props: LanguagePreferencesCardProps) {
         throw createServerError(response, t('Failed to update settings'))
       }
 
-      if (auth.user) {
-        const existingSetting =
-          typeof auth.user.setting === 'string'
-            ? parseUserSettings(auth.user.setting)
-            : (auth.user.setting ?? {})
-        auth.setUser({
-          ...auth.user,
-          setting: JSON.stringify({
-            ...existingSetting,
-            language: nextLanguage,
-          }),
+      if (userId !== undefined) {
+        // Patch the latest stored user, and only while it is still this one.
+        useAuthStore.getState().auth.updateUser(userId, (user) => {
+          const existingSetting =
+            typeof user.setting === 'string'
+              ? parseUserSettings(user.setting)
+              : (user.setting ?? {})
+          return {
+            setting: JSON.stringify({
+              ...existingSetting,
+              language: nextLanguage,
+            }),
+          }
         })
       }
 

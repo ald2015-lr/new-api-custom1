@@ -135,6 +135,7 @@
           "getSiteSectionMeta",
           "getUsageLogsSectionNavItems",
           "isUsageLogsSectionId",
+          "oauthProviderLabel",
           "useSuppressSettingsSectionHeader"
         ]
       }

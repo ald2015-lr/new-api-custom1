@@ -52,10 +52,8 @@ export function AuditLogs() {
   const handleAccessDenied = useCallback(async () => {
     setAccessRevoked(true)
     setScope('self')
-    const current = useAuthStore.getState().auth.user
-    if (current && current.id === userId) {
-      useAuthStore.getState().auth.setUser({
-        ...current,
+    if (userId !== undefined) {
+      useAuthStore.getState().auth.updateUser(userId, (current) => ({
         permissions: {
           ...current.permissions,
           admin_permissions: {
@@ -63,22 +61,19 @@ export function AuditLogs() {
             audit: { read: false },
           },
         },
-      })
+      }))
     }
     await queryClient.cancelQueries({ queryKey: ['audit', userId, 'all'] })
     queryClient.removeQueries({ queryKey: ['audit', userId, 'all'] })
     try {
       const profile = await getUserProfile()
-      const latest = useAuthStore.getState().auth.user
       if (
+        userId !== undefined &&
         profile.success &&
         profile.data &&
-        latest &&
-        profile.data.id === userId &&
-        latest.id === userId
+        profile.data.id === userId
       ) {
-        useAuthStore.getState().auth.setUser({
-          ...latest,
+        useAuthStore.getState().auth.updateUser(userId, {
           role: profile.data.role,
           permissions: profile.data.permissions,
         })

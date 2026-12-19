@@ -18,16 +18,20 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, useNavigate, useSearch } from '@tanstack/react-router'
 import i18next from 'i18next'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { wechatLoginByCode } from '@/features/auth/api'
 import { sanitizeAuthRedirect } from '@/features/auth/lib/auth-redirect'
 import { applyAuthBundle, isAuthBundle } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
 import { createServerError } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 function OAuthComponent() {
+  const { t } = useTranslation()
   const navigate = useNavigate()
   const search = useSearch({ from: '/(auth)/oauth' }) as {
     redirect?: string
@@ -35,8 +39,21 @@ function OAuthComponent() {
     code?: string
     state?: string
   }
+  // A WeChat code link is not bound to this browser: when someone is signed
+  // in, ask before it replaces their account.
+  const [signedInAs] = useState(() => {
+    const user = useAuthStore.getState().auth.user
+    return user ? user.display_name || user.username : null
+  })
+  const [switchConfirmed, setSwitchConfirmed] = useState(false)
+  const awaitingConfirmation =
+    search?.provider === 'wechat' &&
+    Boolean(search.code) &&
+    signedInAs !== null &&
+    !switchConfirmed
 
   useEffect(() => {
+    if (awaitingConfirmation) return
     ;(async () => {
       try {
         if (search?.provider === 'wechat' && search.code) {
@@ -59,9 +76,23 @@ function OAuthComponent() {
       }
       navigate({ to: '/sign-in', replace: true })
     })()
-  }, [navigate, search])
+  }, [awaitingConfirmation, navigate, search])
 
-  return null
+  return (
+    <ConfirmDialog
+      open={awaitingConfirmation}
+      onOpenChange={(open) => {
+        if (!open) void navigate({ to: '/dashboard', replace: true })
+      }}
+      title={t('Switch account?')}
+      desc={t(
+        'You are signed in as {{name}}. Sign in with this {{provider}} account instead?',
+        { name: signedInAs ?? '', provider: 'WeChat' }
+      )}
+      confirmText={t('Switch account')}
+      handleConfirm={() => setSwitchConfirmed(true)}
+    />
+  )
 }
 
 export const Route = createFileRoute('/(auth)/oauth')({

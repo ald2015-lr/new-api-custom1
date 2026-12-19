@@ -19,9 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import {
+  OAUTH_LOGIN_FLOW_TTL_MS,
+  consumeOAuthLoginRedirect,
+  forgetOAuthLoginFlow,
   getOAuthSessionStorage,
+  isOAuthLoginFlowStartedHere,
   markOAuthPopup,
+  rememberOAuthLoginFlow,
   resolveOAuthCallbackMode,
+  resolveOAuthLoginCallback,
   type OAuthModeStorage,
 } from '../oauth-callback-mode'
 
@@ -30,6 +36,7 @@ function fakeStorage(initial: Record<string, string> = {}): OAuthModeStorage {
   return {
     getItem: (key: string) => data.get(key) ?? null,
     setItem: (key: string, value: string) => void data.set(key, value),
+    removeItem: (key: string) => void data.delete(key),
   }
 }
 
@@ -189,5 +196,102 @@ describe('OAuth bind popup storage', () => {
         'bind'
       )
     ).toBe(false)
+  })
+})
+
+describe('OAuth login callbacks started in this tab', () => {
+  const loginState = 'login-state'
+  const startedAt = Date.UTC(2026, 11, 19, 8, 0, 0)
+
+  test('a login flow this tab started is recognised, and forgetting it removes it', () => {
+    const storage = fakeStorage()
+
+    expect(
+      rememberOAuthLoginFlow(
+        storage,
+        loginState,
+        '/console/personal',
+        startedAt
+      )
+    ).toBe(true)
+    expect(
+      isOAuthLoginFlowStartedHere(storage, loginState, startedAt + 60_000)
+    ).toBe(true)
+    expect(
+      isOAuthLoginFlowStartedHere(storage, 'other-state', startedAt + 60_000)
+    ).toBe(false)
+
+    forgetOAuthLoginFlow(storage, loginState)
+
+    expect(
+      isOAuthLoginFlowStartedHere(storage, loginState, startedAt + 60_000)
+    ).toBe(false)
+  })
+
+  test('a login flow older than ten minutes is not treated as started here', () => {
+    const storage = fakeStorage()
+    rememberOAuthLoginFlow(storage, loginState, undefined, startedAt)
+
+    expect(
+      isOAuthLoginFlowStartedHere(
+        storage,
+        loginState,
+        startedAt + OAUTH_LOGIN_FLOW_TTL_MS - 1
+      )
+    ).toBe(true)
+    expect(
+      isOAuthLoginFlowStartedHere(
+        storage,
+        loginState,
+        startedAt + OAUTH_LOGIN_FLOW_TTL_MS
+      )
+    ).toBe(false)
+  })
+
+  test('resolveOAuthLoginCallback refuses unknown callbacks and asks before switching accounts', () => {
+    expect(
+      resolveOAuthLoginCallback({ startedHere: false, signedIn: false })
+    ).toBe('refuse')
+    expect(
+      resolveOAuthLoginCallback({ startedHere: false, signedIn: true })
+    ).toBe('refuse')
+    expect(
+      resolveOAuthLoginCallback({ startedHere: true, signedIn: true })
+    ).toBe('confirm_switch')
+    expect(
+      resolveOAuthLoginCallback({ startedHere: true, signedIn: false })
+    ).toBe('proceed')
+  })
+
+  test('blocked storage means not started here, without throwing', () => {
+    const blocked: OAuthModeStorage = {
+      getItem: () => {
+        throw new Error('blocked')
+      },
+      setItem: () => {
+        throw new Error('blocked')
+      },
+      removeItem: () => {
+        throw new Error('blocked')
+      },
+    }
+
+    expect(rememberOAuthLoginFlow(blocked, loginState)).toBe(false)
+    expect(rememberOAuthLoginFlow(null, loginState)).toBe(false)
+    expect(isOAuthLoginFlowStartedHere(blocked, loginState)).toBe(false)
+    expect(isOAuthLoginFlowStartedHere(null, loginState)).toBe(false)
+    expect(() => forgetOAuthLoginFlow(blocked, loginState)).not.toThrow()
+  })
+
+  test('the remembered redirect is still read after the flow marker is forgotten', () => {
+    rememberOAuthLoginFlow(
+      getOAuthSessionStorage(window),
+      loginState,
+      '/console/personal'
+    )
+    forgetOAuthLoginFlow(getOAuthSessionStorage(window), loginState)
+
+    expect(consumeOAuthLoginRedirect(loginState)).toBe('/console/personal')
+    expect(consumeOAuthLoginRedirect(loginState)).toBe(null)
   })
 })

@@ -26,16 +26,25 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '../stores/auth-store'
 import {
+  announceAccountChange,
+  applyAuthBundle,
   applyAuthRotation,
   bootstrapAuthentication,
+  checkSessionAfterResume,
   clearAuthenticatedClientState,
   clearAuthentication,
+  consumeAccountChangeNotice,
   createRefreshRunner,
   isAuthBundle,
   resolveAuthentication,
   retryAuthentication,
+  subscribeUserScopedCacheReset,
   type AuthRefreshRuntime,
 } from './auth-session'
+import {
+  subscribeAuthSessionEvents,
+  writeAuthUserMarker,
+} from './auth-session-sync'
 
 type RefreshReply = (
   config: InternalAxiosRequestConfig
@@ -95,11 +104,11 @@ describe('authentication session coordination', () => {
     })
   })
 
-  test('a session mismatch clears only local state and retries without the stale SID', async () => {
-    let expectedSID: string | undefined = bundle.session.sid
+  test('a session mismatch signs this tab out without adopting the cookie session', async () => {
     const requestedSIDs: Array<string | undefined> = []
     const clears: Array<[boolean, string | undefined]> = []
-    const accepted: AuthBundle[] = []
+    const acceptBundle = vi.fn()
+    const onSessionMismatch = vi.fn()
     const runtime: AuthRefreshRuntime = {
       request: async (sid) => {
         requestedSIDs.push(sid)
@@ -111,23 +120,167 @@ describe('authentication session coordination', () => {
         }
         return { status: 200, data: { success: true, data: bundle } }
       },
-      getExpectedSID: () => expectedSID,
+      getExpectedSID: () => bundle.session.sid,
       parseBundle: (value) => (isAuthBundle(value) ? value : null),
-      acceptBundle: (acceptedBundle) => accepted.push(acceptedBundle),
+      acceptBundle,
       clear: (synchronizeTabs, bootstrapState) => {
         clears.push([synchronizeTabs, bootstrapState])
-        expectedSID = undefined
       },
+      onSessionMismatch,
       markTransient: () => undefined,
       wait: async () => undefined,
     }
 
     const outcome = await createRefreshRunner(runtime)()
 
-    expect(outcome.kind).toBe('authenticated')
-    expect(requestedSIDs).toEqual([bundle.session.sid, undefined])
-    expect(clears).toEqual([[false, 'idle']])
-    expect(accepted).toEqual([bundle])
+    expect(outcome).toEqual({
+      kind: 'out_of_sync',
+      code: 'AUTH_SESSION_MISMATCH',
+    })
+    expect(requestedSIDs).toEqual([bundle.session.sid])
+    expect(clears).toEqual([[false, undefined]])
+    expect(acceptBundle).not.toHaveBeenCalled()
+    expect(onSessionMismatch).toHaveBeenCalledTimes(1)
+  })
+
+  test('a refresh bundle for another user on the same session is rejected', async () => {
+    useAuthStore.getState().auth.setBundle(bundle)
+    const otherUser: AuthBundle = {
+      ...bundle,
+      access_token: 'other-user-token',
+      user: { id: 43, username: 'other-user', role: 1 },
+    }
+
+    expect(applyAuthBundle(otherUser, false)).toBe(false)
+    expect(useAuthStore.getState().auth.user).toBe(null)
+    expect(useAuthStore.getState().auth.accessToken).toBe(null)
+
+    const onSessionMismatch = vi.fn()
+    const runtime: AuthRefreshRuntime = {
+      request: async () => ({
+        status: 200,
+        data: { success: true, data: otherUser },
+      }),
+      getExpectedSID: () => bundle.session.sid,
+      parseBundle: (value) => (isAuthBundle(value) ? value : null),
+      acceptBundle: () => false,
+      clear: () => undefined,
+      onSessionMismatch,
+      markTransient: () => undefined,
+      wait: async () => undefined,
+    }
+    expect(await createRefreshRunner(runtime)()).toEqual({
+      kind: 'out_of_sync',
+      code: 'AUTH_BUNDLE_USER_MISMATCH',
+    })
+    expect(onSessionMismatch).toHaveBeenCalledTimes(1)
+  })
+
+  test('a different user id clears the user-scoped query cache', () => {
+    const queryClient = new QueryClient()
+    const clear = vi.spyOn(queryClient, 'clear')
+    useAuthStore.getState().auth.setBundle(bundle)
+    const unsubscribe = subscribeUserScopedCacheReset(queryClient)
+    try {
+      useAuthStore
+        .getState()
+        .auth.setBundle({ ...bundle, access_token: 'rotated-token' })
+      expect(clear).not.toHaveBeenCalled()
+
+      useAuthStore.getState().auth.setBundle({
+        ...bundle,
+        user: { id: 43, username: 'other-user', role: 1 },
+      })
+      expect(clear).toHaveBeenCalledTimes(1)
+
+      useAuthStore.getState().auth.setBundle({
+        ...bundle,
+        user: { id: 43, username: 'other-user', role: 1 },
+        session: { ...bundle.session, sid: 'session-b' },
+      })
+      expect(clear).toHaveBeenCalledTimes(2)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  test('cross-tab auth events are delivered whatever their age', () => {
+    vi.stubGlobal('BroadcastChannel', undefined)
+    const listener = vi.fn()
+    const unsubscribe = subscribeAuthSessionEvents(listener)
+    try {
+      const event = {
+        kind: 'authenticated',
+        sid: 'session-b',
+        source: 'another-tab',
+        nonce: 'nonce',
+        timestamp: Date.now() - 10 * 60_000,
+      }
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'new-api:auth-session:event',
+          newValue: JSON.stringify(event),
+        })
+      )
+
+      expect(listener).toHaveBeenCalledTimes(1)
+      expect(listener).toHaveBeenCalledWith(event)
+    } finally {
+      unsubscribe()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  test('the account-change notice names the new account only when it changed', async () => {
+    const reload = vi.fn()
+    vi.stubGlobal('location', { ...window.location, reload })
+    const nextUser = {
+      id: 43,
+      username: 'next-user',
+      display_name: 'Next User',
+      role: 1,
+    }
+    try {
+      announceAccountChange(42)
+      expect(reload).toHaveBeenCalledTimes(1)
+      // Until the reload happens, the local sign-out re-renders this page;
+      // it must leave the notice to the reloaded page.
+      expect(consumeAccountChangeNotice(null)).toBe(null)
+      expect(consumeAccountChangeNotice(nextUser)).toBe(null)
+
+      vi.resetModules()
+      const reloaded = await import('./auth-session')
+      expect(reloaded.consumeAccountChangeNotice(nextUser)).toBe('Next User')
+      // The notice is shown once.
+      expect(reloaded.consumeAccountChangeNotice(nextUser)).toBe(null)
+
+      announceAccountChange(42)
+      expect(reloaded.consumeAccountChangeNotice(bundle.user)).toBe(null)
+      expect(reloaded.consumeAccountChangeNotice(nextUser)).toBe(null)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  test('updateUser ignores a patch for a user who is no longer signed in', () => {
+    const nextBundle: AuthBundle = {
+      ...bundle,
+      user: { id: 43, username: 'next-user', role: 1, sidebar_modules: '{}' },
+      session: { ...bundle.session, sid: 'session-b' },
+    }
+    useAuthStore.getState().auth.setBundle(nextBundle)
+    const before = useAuthStore.getState().auth.user
+
+    useAuthStore.getState().auth.updateUser(42, { sidebar_modules: 'stale' })
+    expect(useAuthStore.getState().auth.user).toBe(before)
+
+    const patch = vi.fn(() => ({ display_name: 'Next User' }))
+    useAuthStore.getState().auth.updateUser(43, patch)
+    expect(patch).toHaveBeenCalledWith(before)
+    expect(useAuthStore.getState().auth.user).toEqual({
+      ...nextBundle.user,
+      display_name: 'Next User',
+    })
   })
 
   test('a rejected refresh confirms anonymous state and synchronizes sign-out', async () => {
@@ -510,6 +663,26 @@ describe('refresh requests', () => {
     advance(1)
     await resolveAuthentication()
     expect(requests).toHaveLength(2)
+  })
+
+  test('returning to a tab whose browser now holds another account checks the session', async () => {
+    const sentSIDs: Array<string | undefined> = []
+    answerRefresh(async (config) => {
+      sentSIDs.push(config.headers.get('X-Auth-Session')?.toString())
+      return acceptRefresh(config)
+    })
+    useAuthStore.getState().auth.setBundle(bundle)
+
+    writeAuthUserMarker(43)
+    expect((await checkSessionAfterResume())?.kind).toBe('authenticated')
+    expect(requests).toEqual(['/api/user/auth/refresh'])
+    expect(sentSIDs).toEqual([bundle.session.sid])
+
+    writeAuthUserMarker(42)
+    expect(await checkSessionAfterResume()).toBe(null)
+    window.localStorage.removeItem('new-api:auth-session:user')
+    expect(await checkSessionAfterResume()).toBe(null)
+    expect(requests).toHaveLength(1)
   })
 
   test('a confirmed sign-out ends the pause', async () => {

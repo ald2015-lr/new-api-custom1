@@ -107,7 +107,10 @@ export function NotificationTab({
     try {
       setLoading(true)
       const { record_ip_log: _recordIpLog, ...notificationSettings } = settings
-      const response = await updateUserSettings(notificationSettings)
+      // The form was filled from `profile`; never save it into another account.
+      const response = await updateUserSettings(notificationSettings, {
+        expectedUserId: profile?.id,
+      })
 
       if (response.success) {
         toast.success(t('Settings updated successfully'))

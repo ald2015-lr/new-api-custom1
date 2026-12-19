@@ -35,7 +35,14 @@ import { parseSidebarModulesAdmin } from '@/features/system-settings/maintenance
 import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  PROFILE_OWNER_MISMATCH,
+  PROFILE_OWNER_MISMATCH_MESSAGE,
+} from '@/lib/response-identity'
+import { AuthOperationError } from '@/lib/secure-verification'
 import { useAuthStore } from '@/stores/auth-store'
+
+import { getUserProfile } from '../api'
 
 type SidebarModuleConfig = {
   enabled: boolean
@@ -56,8 +63,8 @@ export function SidebarModulesCard() {
   const { status } = useStatus()
   const [loading, setLoading] = useState(false)
   const [config, setConfig] = useState<SidebarModulesConfig>({})
-  const currentUser = useAuthStore((s) => s.auth.user)
-  const setUser = useAuthStore((s) => s.auth.setUser)
+  // The user whose settings the card shows; saving is allowed only for them.
+  const [ownerId, setOwnerId] = useState<number | null>(null)
 
   const sectionDefs: SectionDef[] = [
     {
@@ -155,18 +162,27 @@ export function SidebarModulesCard() {
 
   const loadConfig = useCallback(async () => {
     try {
-      const res = await api.get('/api/user/self')
-      if (res.data.success && res.data.data?.sidebar_modules) {
-        const raw = res.data.data.sidebar_modules
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
-        setConfig(parsed)
-      } else {
+      // getUserProfile rejects a profile that is not the signed-in user's.
+      const res = await getUserProfile()
+      if (!res.success || !res.data) {
         setConfig({})
+        setOwnerId(null)
+        return
       }
+      let parsed: SidebarModulesConfig = {}
+      try {
+        if (res.data.sidebar_modules) {
+          parsed = JSON.parse(res.data.sidebar_modules)
+        }
+      } catch {
+        parsed = {}
+      }
+      setConfig(parsed)
+      setOwnerId(res.data.id)
     } catch {
-      /* ignore */
+      setConfig({})
+      setOwnerId(null)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -192,6 +208,16 @@ export function SidebarModulesCard() {
   }
 
   const handleSave = async () => {
+    const userId = useAuthStore.getState().auth.user?.id
+    if (ownerId === null || userId !== ownerId) {
+      handleServerError(
+        new AuthOperationError(
+          PROFILE_OWNER_MISMATCH_MESSAGE,
+          PROFILE_OWNER_MISMATCH
+        )
+      )
+      return
+    }
     setLoading(true)
     try {
       const serialized = JSON.stringify(config)
@@ -200,10 +226,11 @@ export function SidebarModulesCard() {
       })
       if (res.data.success) {
         // Sync to auth-store so useSidebarConfig re-runs and the sidebar
-        // updates immediately without needing a page refresh.
-        if (currentUser) {
-          setUser({ ...currentUser, sidebar_modules: serialized })
-        }
+        // updates immediately without needing a page refresh. Ignored when
+        // the tab signed in as someone else meanwhile.
+        useAuthStore
+          .getState()
+          .auth.updateUser(ownerId, { sidebar_modules: serialized })
         toast.success(t('Saved successfully'))
       } else {
         handleServerError(res.data, t('Save failed'))

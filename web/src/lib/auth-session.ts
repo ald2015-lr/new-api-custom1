@@ -20,7 +20,11 @@ import type { QueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { t } from 'i18next'
 
-import { publishAuthSessionEvent } from '@/lib/auth-session-sync'
+import {
+  publishAuthSessionEvent,
+  readAuthUserMarker,
+  writeAuthUserMarker,
+} from '@/lib/auth-session-sync'
 import { retryAfterMs } from '@/lib/server-error-message'
 import { hasSessionHint } from '@/lib/session-hint'
 import {
@@ -54,8 +58,11 @@ export interface AuthRefreshRuntime {
   request: (expectedSID?: string) => Promise<AuthRefreshHTTPResponse>
   getExpectedSID: () => string | undefined
   parseBundle: (value: unknown) => AuthBundle | null
-  acceptBundle: (bundle: AuthBundle) => void
+  /** Returns false when the bundle was rejected (another user on this session). */
+  acceptBundle: (bundle: AuthBundle) => boolean | void
   clear: (synchronizeTabs: boolean, bootstrapState?: AuthBootstrapState) => void
+  /** The browser now holds another account than this tab: announce it. */
+  onSessionMismatch?: () => void
   markTransient: () => void
   wait: (delay: number) => Promise<void>
   isCurrent?: () => boolean
@@ -107,6 +114,12 @@ const authClient = axios.create({
 })
 
 const refreshRaceDelays = [80, 200, 500] as const
+// sessionStorage: the user id this tab showed before an account change.
+const ACCOUNT_CHANGE_NOTICE_KEY = 'new-api:auth-account-changed'
+// Set once this page has written that marker and asked for a reload. The
+// local sign-out just before re-renders the page; until the reload happens it
+// must not consume the marker meant for the reloaded page.
+let accountChangeReloadPending = false
 let refreshPromise: Promise<RefreshOutcome> | null = null
 let authEpoch = 0
 
@@ -207,17 +220,33 @@ function isAuthTokenRotation(value: unknown): value is AuthTokenRotation {
   )
 }
 
+/**
+ * Store a session bundle. Returns false, and signs this tab out locally, when
+ * the bundle names another user for the session this tab already holds: one
+ * session never changes owner, so that answer cannot be trusted.
+ */
 export function applyAuthBundle(
   bundle: AuthBundle,
   synchronizeTabs = true
-): void {
-  const previousSID = useAuthStore.getState().auth.session?.sid
+): boolean {
+  const current = useAuthStore.getState().auth
+  if (
+    current.session?.sid === bundle.session.sid &&
+    current.user &&
+    current.user.id !== bundle.user.id
+  ) {
+    clearAuthentication(false)
+    return false
+  }
+  const previousSID = current.session?.sid
   authEpoch += 1
   clearTransientRefresh()
   useAuthStore.getState().auth.setBundle(bundle)
+  writeAuthUserMarker(bundle.user.id)
   if (synchronizeTabs && previousSID !== bundle.session.sid) {
     publishAuthSessionEvent('authenticated', bundle.session.sid)
   }
+  return true
 }
 
 export function applyAuthRotation(value: unknown): void {
@@ -254,8 +283,70 @@ export function clearAuthentication(
   clearTransientRefresh()
   useAuthStore.getState().auth.reset(bootstrapState)
   if (synchronizeTabs && sid) {
+    // A genuine sign-out of this browser's session; a local-only clear (an
+    // account change seen by this tab) leaves the other account's marker.
+    writeAuthUserMarker(null)
     publishAuthSessionEvent('signed_out', sid)
   }
+}
+
+/**
+ * Remember, for this tab only, which user it showed before the browser's
+ * session turned out to belong to another account, then reload. After the
+ * reload the root names the account the browser is signed in as.
+ */
+export function announceAccountChange(
+  previousUserId: number | undefined
+): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.setItem(
+      ACCOUNT_CHANGE_NOTICE_KEY,
+      previousUserId === undefined ? '' : String(previousUserId)
+    )
+  } catch {
+    // The reload still shows the right account, only without the notice.
+  }
+  accountChangeReloadPending = true
+  window.location.reload()
+}
+
+/**
+ * Read and remove the account-change marker. Returns the name to show when the
+ * tab now holds another user than before the reload, else null. The page that
+ * wrote the marker and is about to reload leaves it for the reloaded page.
+ */
+export function consumeAccountChangeNotice(
+  user: AuthUser | null
+): string | null {
+  if (typeof window === 'undefined' || accountChangeReloadPending) return null
+  let previousUserId: string | null
+  try {
+    previousUserId = window.sessionStorage.getItem(ACCOUNT_CHANGE_NOTICE_KEY)
+    if (previousUserId !== null) {
+      window.sessionStorage.removeItem(ACCOUNT_CHANGE_NOTICE_KEY)
+    }
+  } catch {
+    return null
+  }
+  if (previousUserId === null || !user || String(user.id) === previousUserId) {
+    return null
+  }
+  return user.display_name || user.username
+}
+
+/** Clear cached queries whenever the session or the signed-in user changes. */
+export function subscribeUserScopedCacheReset(
+  queryClient: QueryClient
+): () => void {
+  return useAuthStore.subscribe((state, previousState) => {
+    if (
+      state.auth.session?.sid !== previousState.auth.session?.sid ||
+      state.auth.user?.id !== previousState.auth.user?.id
+    ) {
+      queryClient.clear()
+    }
+  })
 }
 
 export function clearAuthenticatedClientState(
@@ -277,10 +368,7 @@ export function createRefreshRunner(
     kind: 'transient_error',
     error: new AuthRefreshSupersededError(),
   })
-  const run = async (
-    raceAttempt: number,
-    allowMismatchRetry: boolean
-  ): Promise<RefreshOutcome> => {
+  const run = async (raceAttempt: number): Promise<RefreshOutcome> => {
     if (runtime.isCurrent && !runtime.isCurrent()) return superseded()
     const response = await runtime.request(runtime.getExpectedSID())
     if (runtime.isCurrent && !runtime.isCurrent()) return superseded()
@@ -289,7 +377,10 @@ export function createRefreshRunner(
       typeof responseData?.code === 'string' ? responseData.code : undefined
     const bundle = runtime.parseBundle(responseData?.data)
     if (responseData?.success === true && bundle) {
-      runtime.acceptBundle(bundle)
+      if (runtime.acceptBundle(bundle) === false) {
+        runtime.onSessionMismatch?.()
+        return { kind: 'out_of_sync', code: 'AUTH_BUNDLE_USER_MISMATCH' }
+      }
       return { kind: 'authenticated', bundle }
     }
 
@@ -297,18 +388,19 @@ export function createRefreshRunner(
       const delay = refreshRaceDelays[raceAttempt]
       if (delay !== undefined) {
         await runtime.wait(delay)
-        return run(raceAttempt + 1, allowMismatchRetry)
+        return run(raceAttempt + 1)
       }
       runtime.clear(false)
       return { kind: 'out_of_sync', code }
     }
 
     if (response.status === 409 && code === 'AUTH_SESSION_MISMATCH') {
-      if (allowMismatchRetry) {
-        runtime.clear(false, 'idle')
-        return run(0, false)
-      }
+      // The browser's Refresh Cookie now belongs to another session (another
+      // tab signed in). Sign this tab out locally, without signing out that
+      // session in other tabs, and never adopt it silently: no second refresh
+      // without the session id, no replayed request.
       runtime.clear(false)
+      runtime.onSessionMismatch?.()
       return { kind: 'out_of_sync', code }
     }
 
@@ -333,7 +425,7 @@ export function createRefreshRunner(
     }
   }
 
-  return () => run(0, true)
+  return () => run(0)
 }
 
 async function requestRefresh(
@@ -360,18 +452,15 @@ async function requestRefresh(
 }
 
 function runRefresh(refreshEpoch: number): Promise<RefreshOutcome> {
+  const previousUserId = useAuthStore.getState().auth.user?.id
   return createRefreshRunner({
     request: requestRefresh,
     getExpectedSID: () => useAuthStore.getState().auth.session?.sid,
     parseBundle: (value) => (isAuthBundle(value) ? value : null),
     acceptBundle: (bundle) => applyAuthBundle(bundle, false),
-    clear: (synchronizeTabs, bootstrapState) => {
-      if (!synchronizeTabs && bootstrapState === 'idle') {
-        useAuthStore.getState().auth.reset('idle')
-        return
-      }
-      clearAuthentication(synchronizeTabs, bootstrapState)
-    },
+    clear: (synchronizeTabs, bootstrapState) =>
+      clearAuthentication(synchronizeTabs, bootstrapState),
+    onSessionMismatch: () => announceAccountChange(previousUserId),
     markTransient: () => useAuthStore.getState().auth.setBootstrapState('idle'),
     wait: waitForRefreshRace,
     isCurrent: () => authEpoch === refreshEpoch,
@@ -540,5 +629,27 @@ export async function getFreshAuthHeaders(): Promise<Record<string, string>> {
   if (outcome.kind === 'transient_error') {
     throw new Error(t('Request failed'), { cause: outcome.error })
   }
+  if (
+    outcome.kind === 'out_of_sync' &&
+    (outcome.code === 'AUTH_SESSION_MISMATCH' ||
+      outcome.code === 'AUTH_BUNDLE_USER_MISMATCH')
+  ) {
+    // The tab is reloading to name the new account; no toast before that.
+    throw new axios.CanceledError('The signed-in account changed')
+  }
   throw new Error(t('Session expired!'))
+}
+
+/**
+ * Check the session when a tab comes back (visible again, or restored from
+ * the back/forward cache) and the browser has signed in as another user, or
+ * signed out, since this tab last looked. No request when nothing changed.
+ */
+export async function checkSessionAfterResume(): Promise<RefreshOutcome | null> {
+  const auth = useAuthStore.getState().auth
+  if (!auth.user || !auth.session) return null
+  const marker = readAuthUserMarker()
+  if (marker === null || marker === String(auth.user.id)) return null
+  // A mismatch reloads with the account-change notice; a 401 is 'anonymous'.
+  return refreshAuthentication()
 }
