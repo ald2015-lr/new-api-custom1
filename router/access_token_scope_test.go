@@ -32,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -539,6 +540,128 @@ func TestModelSquareOptionsRouteNeedsOptionWrite(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"success":true`)
 	assert.True(t, operation_setting.GetModelSquareDisplay().FilterSections.Tags)
 	assert.Equal(t, "true", stored()[operation_setting.ModelSquareShowTagFilterOptionKey])
+}
+
+// Publishing the System Notice as a popup and uploading its images need what
+// saving an ordinary setting through PUT /api/option/ needs: option:write.
+// Root, an admin and a deputy admin hold it (it is no recharge permission);
+// an admin whose option:write root removed and a common user are refused,
+// and an access token also needs the option:write scope. A browser session's
+// answer, the refusal included, names the caller and is closed to shared
+// caches, and each audit row names the operator who acted.
+func TestNoticePopupPublishAndUploadNeedOptionWrite(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	disableGlobalAPIRateLimit(t)
+	require.NoError(t, db.AutoMigrate(&model.NoticeImage{}, &model.NoticePopupAck{}, &model.SystemTask{}))
+	previousOptions := common.OptionMap
+	consoleSetting := console_setting.GetConsoleSetting()
+	previousConsole := *consoleSetting
+	t.Cleanup(func() {
+		common.OptionMap = previousOptions
+		*consoleSetting = previousConsole
+	})
+	common.OptionMap = map[string]string{}
+	consoleSetting.NoticePopupEnabled, consoleSetting.NoticePopupRevision, consoleSetting.NoticePopupPublishedAt = false, 0, 0
+	// A 1x1 lossless WebP.
+	webp, err := base64.StdEncoding.DecodeString("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")
+	require.NoError(t, err)
+	sum := sha256.Sum256(webp)
+	imageHash := hex.EncodeToString(sum[:])
+
+	rootID, rootReadToken := createRouterTokenUser(t, db, "notice-root", common.RoleRootUser, "option:read")
+	adminID, adminToken := createRouterTokenUser(t, db, "notice-admin", common.RoleAdminUser, "option:write")
+	_, adminReadToken := createRouterTokenUser(t, db, "notice-admin-read", common.RoleAdminUser, "option:read")
+	deputyID, _ := createRouterTokenUser(t, db, "notice-deputy", common.RoleAdminUser, "option:write")
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
+	deniedID, deniedToken := createRouterTokenUser(t, db, "notice-denied", common.RoleAdminUser, "option:write")
+	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceOption: {authz.ActionWrite: false}}))
+	memberID, _ := createRouterTokenUser(t, db, "notice-member", common.RoleCommonUser, "profile:read")
+	engine := newAccessTokenScopeTestEngine(t)
+
+	routes := []struct {
+		path, action string
+		body         func(caller string) []byte
+	}{
+		{"/api/option/notice/popup", "notice_popup.publish", func(caller string) []byte {
+			return []byte(`{"notice":"Notice published by ` + caller + `"}`)
+		}},
+		{"/api/option/notice/image", "notice_popup.image_upload", func(string) []byte { return webp }},
+	}
+	send := func(path string, body []byte, credential string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+credential)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+	auditOperators := func(action string) []int {
+		var operators []int
+		require.NoError(t, db.Model(&model.AuditLog{}).Where("action = ?", action).Order("id").Pluck("user_id", &operators).Error)
+		return operators
+	}
+	var storedImages int64
+
+	refusals := []struct {
+		name, credential, body string
+		echoed                 int
+	}{
+		{"admin session whose option:write root removed", routerSessionTokenFor(t, deniedID), `"message_key":"Unauthorized, insufficient privileges"`, deniedID},
+		{"admin token whose option:write root removed", deniedToken, `"message_key":"Unauthorized, insufficient privileges"`, 0},
+		{"common user session", routerSessionTokenFor(t, memberID), `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`, 0},
+		{"root token without option:write", rootReadToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`, 0},
+		{"admin token without option:write", adminReadToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`, 0},
+	}
+	for _, route := range routes {
+		for _, caller := range refusals {
+			name := route.path + " " + caller.name
+			response := send(route.path, route.body(caller.name), caller.credential)
+			assert.Equal(t, http.StatusForbidden, response.Code, name)
+			assert.Contains(t, response.Body.String(), caller.body, name)
+			assertNoSharedCache(t, response, name)
+			if caller.echoed != 0 {
+				assert.Equal(t, []string{strconv.Itoa(caller.echoed)}, response.Header().Values(middleware.AuthUserIDHeader), name)
+			}
+		}
+		assert.Empty(t, auditOperators(route.action), "a refused %s writes no %s row", route.path, route.action)
+	}
+	assert.NotContains(t, common.OptionMap, "Notice", "a refused caller publishes nothing")
+	require.NoError(t, db.Model(&model.NoticeImage{}).Count(&storedImages).Error)
+	assert.Zero(t, storedImages, "a refused caller stores no image")
+
+	allowed := []struct {
+		name, credential string
+		operator         int
+		session          bool
+	}{
+		{"root session", routerSessionTokenFor(t, rootID), rootID, true},
+		{"admin session", routerSessionTokenFor(t, adminID), adminID, true},
+		{"deputy admin session", routerSessionTokenFor(t, deputyID), deputyID, true},
+		{"admin token with option:write", adminToken, adminID, false},
+	}
+	for _, route := range routes {
+		var operators []int
+		for _, caller := range allowed {
+			name := route.path + " " + caller.name
+			response := send(route.path, route.body(caller.name), caller.credential)
+			require.Equal(t, http.StatusOK, response.Code, "%s: %s", name, response.Body.String())
+			assert.Contains(t, response.Body.String(), `"success":true`, name)
+			assertNoSharedCache(t, response, name)
+			if caller.session {
+				assert.Equal(t, []string{strconv.Itoa(caller.operator)}, response.Header().Values(middleware.AuthUserIDHeader), name)
+			}
+			if route.action == "notice_popup.publish" {
+				assert.Equal(t, "Notice published by "+caller.name, common.OptionMap["Notice"], name)
+				assert.True(t, consoleSetting.NoticePopupEnabled, name)
+			} else {
+				assert.Contains(t, response.Body.String(), `"url":"/api/notice/image/`+imageHash+`.webp"`, name)
+			}
+			operators = append(operators, caller.operator)
+		}
+		assert.Equal(t, operators, auditOperators(route.action), "each %s row names its operator", route.action)
+	}
+	require.NoError(t, db.Model(&model.NoticeImage{}).Count(&storedImages).Error)
+	assert.Equal(t, int64(1), storedImages, "the same bytes are one stored image")
 }
 
 // useFingerprintRouterTest adds the fingerprint and system task tables to
