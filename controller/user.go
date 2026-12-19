@@ -691,6 +691,14 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
 		"permissions":       permissions,
 	}
+	// The popup revision this account last closed; left out when it cannot
+	// be read, and the client then counts it as none.
+	seenRevision, err := model.GetNoticePopupSeenRevision(user.Id)
+	if err != nil {
+		common.SysError(common.LogText("failed to read the notice popup acknowledgement of user %d: %s", user.Id, err.Error()))
+	} else {
+		data["notice_popup_seen_revision"] = seenRevision
+	}
 	// admin_role only labels the account; what it may do comes from the
 	// capabilities, which fail closed on their own.
 	if user.Role == common.RoleAdminUser {

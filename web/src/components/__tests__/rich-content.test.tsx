@@ -63,6 +63,31 @@ describe('RichContent', () => {
     expect(container.querySelector('[aria-busy="true"]')).toBeNull()
   })
 
+  test('markdown renders formatted in the first render, without the loading placeholder, once the renderer was loaded', async () => {
+    const RichContent = await importRichContent()
+    const { loadMarkdown } = await import('../markdown-loader')
+    await loadMarkdown()
+
+    const { container } = render(<RichContent breaks content={MARKDOWN} />)
+
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull()
+    expect(screen.getByText('10:00').tagName).toBe('STRONG')
+  })
+
+  test('strict markdown reaches the renderer and removes layout classes', async () => {
+    const RichContent = await importRichContent()
+
+    render(
+      <RichContent
+        strict
+        content='<div class="fixed inset-0 z-50">overlay</div>'
+      />
+    )
+
+    const overlay = await screen.findByText('overlay')
+    expect(overlay).not.toHaveAttribute('class')
+  })
+
   test('HTML content renders in the first render without the markdown renderer', async () => {
     const RichContent = await importRichContent()
 

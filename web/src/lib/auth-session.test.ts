@@ -71,8 +71,9 @@ vi.mock('axios', async (importOriginal) => {
 })
 
 // The root component renders outside a router here: navigation is recorded,
-// the routed page and the progress bar are left out, and the site
-// configuration is not loaded.
+// the routed page, the progress bar and the notice popup gate (it reads the
+// route and loads the status) are left out, and the site configuration is
+// not loaded.
 const rootRouter = vi.hoisted(() => ({ navigate: vi.fn() }))
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
@@ -87,6 +88,10 @@ vi.mock('@/components/navigation-progress', () => ({
 
 vi.mock('@/hooks/use-system-config', () => ({
   useSystemConfig: () => undefined,
+}))
+
+vi.mock('@/features/notice-popup/components/notice-popup-gate', () => ({
+  NoticePopupGate: () => null,
 }))
 
 const bundle: AuthBundle = {

@@ -17,7 +17,8 @@ import (
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
-	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
+	// Images are compressed already; v0.0.6's default list lacks .webp.
+	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedExtensions([]string{".png", ".gif", ".jpeg", ".jpg", ".webp"})))
 	// After gzip, which writes "Vary: Accept-Encoding" before the handlers run.
 	apiRouter.Use(middleware.NoSharedCache())
 	apiRouter.Use(middleware.AccessTokenAudit())
@@ -32,6 +33,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/models", middleware.UserAuth(), controller.DashboardListModels)
 		apiRouter.GET("/status/test", middleware.AdminAuth(), controller.TestStatus)
 		apiRouter.GET("/notice", controller.GetNotice)
+		apiRouter.GET("/notice/popup", controller.GetNoticePopup)
+		apiRouter.GET("/notice/image/:name", controller.GetNoticeImage)
 		apiRouter.GET("/user-agreement", controller.GetUserAgreement)
 		apiRouter.GET("/privacy-policy", controller.GetPrivacyPolicy)
 		apiRouter.GET("/about", controller.GetAbout)
@@ -136,6 +139,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/waffo-pancake/pay", middleware.CriticalRateLimit(), controller.RequestWaffoPancakePay)
 				selfRoute.POST("/aff_transfer", middleware.UserCriticalRateLimit("aff-transfer"), controller.TransferAffQuota)
 				selfRoute.PUT("/setting", controller.UpdateUserSetting)
+				selfRoute.POST("/notice_popup/ack", controller.AcknowledgeNoticePopup)
 
 				// 2FA routes
 				selfRoute.GET("/2fa/status", controller.Get2FAStatus)
@@ -215,6 +219,8 @@ func SetApiRouter(router *gin.Engine) {
 			optionRoute.PUT("/passkey/domains", controller.UpdatePasskeyDomains)
 			optionRoute.PUT("/invite_abuse", controller.UpdateInviteAbuseOptions)
 			optionRoute.PUT("/model_square", controller.UpdateModelSquareOptions)
+			optionRoute.POST("/notice/popup", controller.PublishNoticePopup)
+			optionRoute.POST("/notice/image", controller.UploadNoticeImage)
 			optionRoute.GET("/model_pricing", controller.GetModelPricingConfig)
 			optionRoute.GET("/model_pricing/issues", controller.GetModelPricingIssues)
 			optionRoute.PATCH("/model_pricing", controller.UpdateModelPricingConfig)

@@ -39,6 +39,21 @@ export type UpdateOptionResponse = {
   message: string
 }
 
+export type PublishNoticePopupResponse = UpdateOptionResponse & {
+  data: { revision: number; published_at: number; version: string }
+}
+
+export type UploadNoticeImageResponse = UpdateOptionResponse & {
+  data: {
+    url: string
+    hash: string
+    mime_type: string
+    size: number
+    width: number
+    height: number
+  }
+}
+
 export interface PasskeyDomainChange {
   rp_id: string
   legacy_rp_ids: string
@@ -142,6 +157,12 @@ export type SystemTaskFilters = {
 
 export type SiteSettings = {
   Notice: string
+  /** Show the System Notice as a forced popup (switch only; publishing turns it on) */
+  'console_setting.notice_popup_enabled': boolean
+  /** Set only by publishing the popup; 0 means never published */
+  'console_setting.notice_popup_revision': number
+  /** Unix seconds of the last popup publish */
+  'console_setting.notice_popup_published_at': number
   SystemName: string
   Logo: string
   Footer: string

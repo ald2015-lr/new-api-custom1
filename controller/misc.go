@@ -151,6 +151,15 @@ func GetStatus(c *gin.Context) {
 	if cs.FAQEnabled {
 		data["faq"] = console_setting.GetFAQ()
 	}
+	// The popup descriptor is the same for every visitor; the client fetches
+	// the text from /api/notice/popup.
+	if popup := liveNoticePopup(cs, common.OptionMap["Notice"]); popup != nil {
+		data["notice_popup"] = gin.H{
+			"revision":     popup.Revision,
+			"published_at": popup.PublishedAt,
+			"version":      popup.Version,
+		}
+	}
 
 	// Add enabled custom OAuth providers
 	customProviders := oauth.GetEnabledCustomProviders()

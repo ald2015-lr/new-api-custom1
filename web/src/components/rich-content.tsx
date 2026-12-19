@@ -27,6 +27,8 @@ interface RichContentProps {
   breaks?: boolean
   className?: string
   htmlVariant?: HtmlContentVariant
+  /** Markdown mode only: the renderer's strict sanitize profile. */
+  strict?: boolean
 }
 
 export function RichContent(props: RichContentProps) {
@@ -41,7 +43,11 @@ export function RichContent(props: RichContentProps) {
   }
 
   return (
-    <LazyMarkdown breaks={props.breaks} className={props.className}>
+    <LazyMarkdown
+      breaks={props.breaks}
+      className={props.className}
+      strict={props.strict}
+    >
       {props.content}
     </LazyMarkdown>
   )
