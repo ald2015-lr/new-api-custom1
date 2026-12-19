@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "Администратор еще не настроил содержимое раздела «О программе». Вы можете установить его на странице настроек, поддерживается HTML или URL.",
     "The anchor signing key is not configured": "Ключ подписи якорей не настроен",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "Ключ подписи якорей должен быть закрытым ключом ECDSA P-256 в формате PKCS#8 PEM",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "Объявление изменилось после загрузки этой страницы. Обновите страницу и опубликуйте его снова.",
     "The announcement was not found. Save the announcement list first.": "Объявление не найдено. Сначала сохраните список объявлений.",
     "The answer had no token counts": "В ответе не было подсчёта токенов",
     "The API key must be 8 to 1024 characters without spaces": "API-ключ должен содержать от 8 до 1024 символов без пробелов",

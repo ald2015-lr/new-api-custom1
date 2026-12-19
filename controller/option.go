@@ -660,8 +660,17 @@ func UpdateOption(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-	case "console_setting.announcements":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "Announcements")
+	case announcementsOptionKey:
+		// Checked against the saved limit, not this node's copy: another
+		// node may have lowered it a moment ago.
+		announcementLimitMu.Lock()
+		defer announcementLimitMu.Unlock()
+		savedLimit, readErr := model.GetStoredOptionValue(announcementMaxLengthOptionKey)
+		if readErr != nil {
+			common.ApiError(c, readErr)
+			return
+		}
+		err = console_setting.ValidateAnnouncements(option.Value.(string), console_setting.EffectiveAnnouncementMaxLength(savedLimit))
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -675,6 +684,8 @@ func UpdateOption(c *gin.Context) {
 		// Not below the longest saved announcement, read from the database
 		// as another node may have saved the list a moment ago, so the list
 		// stays saveable.
+		announcementLimitMu.Lock()
+		defer announcementLimitMu.Unlock()
 		announcements, readErr := model.GetStoredOptionValue(announcementsOptionKey)
 		if readErr != nil {
 			common.ApiError(c, readErr)

@@ -340,7 +340,7 @@ func TestPublishAnnouncementPopup(t *testing.T) {
 			"revision": float64(published.Revision), "published_at": float64(published.PublishedAt), "version": published.Version,
 		}, status.Data["notice_popup"])
 		served := decodeNoticePopup[noticePopupContent](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup", nil))
-		assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: published.Version, Content: snapshot}, served.Data)
+		assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: published.Version, Content: snapshot, Source: "announcement"}, served.Data)
 
 		// Editing the announcement afterwards leaves the popup as published.
 		saveAnnouncements(t, map[string]any{"id": 3, "content": "edited"})
@@ -381,6 +381,7 @@ func TestPublishAnnouncementPopup(t *testing.T) {
 		{"blank announcement", `{"announcement_id":4}`, "Notice content is required to publish a popup", nil},
 		{"content not a string", `{"announcement_id":5}`, "Notice content is required to publish a popup", nil},
 		{"both fields", `{"notice":"x","announcement_id":1}`, "Invalid parameters", nil},
+		{"expected content with a notice", `{"notice":"x","expected_content":"x"}`, "Invalid parameters", nil},
 		{"neither field", `{}`, "Invalid parameters", nil},
 		{"null notice only", `{"notice":null}`, "Invalid parameters", nil},
 		{"zero id", `{"announcement_id":0}`, "Invalid parameters", nil},
@@ -399,6 +400,25 @@ func TestPublishAnnouncementPopup(t *testing.T) {
 		})
 	}
 
+	t.Run("an announcement saved under the id since the page loaded is not published", func(t *testing.T) {
+		// The page still shows B under id 2; another admin deleted B and
+		// added C, which the console numbered 2 as well.
+		saveAnnouncements(t, map[string]any{"id": 1, "content": "A"}, map[string]any{"id": 2, "content": "C"})
+		before := storedNoticeOptions(t, db)
+		recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/popup", []byte(`{"announcement_id":2,"expected_content":"B"}`))
+		assert.Equal(t, http.StatusConflict, recorder.Code)
+		response := decodeNoticePopup[any](t, recorder)
+		assert.False(t, response.Success)
+		assert.Equal(t, "The announcement has changed since this page was loaded. Refresh the page and publish again.", response.MessageKey)
+		assert.Equal(t, before, storedNoticeOptions(t, db), "nothing changes")
+
+		recorder = noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/popup", []byte(`{"announcement_id":2,"expected_content":"C"}`))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		published := decodeNoticePopup[noticePopupPublished](t, recorder).Data
+		assert.Equal(t, noticePopupVersion("C"), published.Version)
+		assert.Equal(t, "C", storedNoticeOptions(t, db)[noticePopupContentOptionKey])
+	})
+
 	t.Run("publishing the notice afterwards shows the notice again", func(t *testing.T) {
 		published := publishNoticePopup(t, "## Next notice")
 		stored := storedNoticeOptions(t, db)
@@ -406,7 +426,7 @@ func TestPublishAnnouncementPopup(t *testing.T) {
 		assert.Empty(t, stored[noticePopupContentOptionKey])
 		assert.Equal(t, "0", stored[noticePopupAnnouncementIdOptionKey])
 		served := decodeNoticePopup[noticePopupContent](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup", nil))
-		assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: noticePopupVersion("## Next notice"), Content: "## Next notice"}, served.Data)
+		assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: noticePopupVersion("## Next notice"), Content: "## Next notice", Source: "notice"}, served.Data)
 	})
 }
 
@@ -459,7 +479,20 @@ func TestAnnouncementMaxLength(t *testing.T) {
 		require.True(t, putNoticeOption(t, announcementMaxLengthOptionKey, 3000).Success, "equal to the longest")
 	})
 
-	t.Run("an out-of-range limit in memory falls back to 2000", func(t *testing.T) {
+	t.Run("the saved limit applies while this node's copy is out of date", func(t *testing.T) {
+		// Another node lowered the limit to the saved 3000 a moment ago;
+		// this node has not synced it yet.
+		console_setting.GetConsoleSetting().AnnouncementMaxLength = 20000
+		response := putNoticeOption(t, announcementsOptionKey, announcementsOf(strings.Repeat("a", 3001)))
+		assert.False(t, response.Success)
+		assert.Equal(t, "Announcement #{{index}} content cannot exceed {{max}} characters", response.MessageKey)
+		assert.Equal(t, map[string]any{"index": float64(1), "max": float64(3000)}, response.MessageParams)
+		assert.Equal(t, announcementsOf("short", longest), storedNoticeOptions(t, db)[announcementsOptionKey])
+	})
+
+	t.Run("an out-of-range saved limit falls back to 2000", func(t *testing.T) {
+		// A hand-edited row.
+		require.NoError(t, db.Save(&model.Option{Key: announcementMaxLengthOptionKey, Value: "0"}).Error)
 		console_setting.GetConsoleSetting().AnnouncementMaxLength = 0
 		require.True(t, putNoticeOption(t, announcementsOptionKey, announcementsOf(strings.Repeat("a", 2000))).Success)
 		response := putNoticeOption(t, announcementsOptionKey, announcementsOf(strings.Repeat("a", 2001)))
@@ -514,7 +547,7 @@ func TestGetNoticePopupContent(t *testing.T) {
 	require.Equal(t, http.StatusOK, recorder.Code)
 	response := decodeNoticePopup[noticePopupContent](t, recorder)
 	require.True(t, response.Success)
-	assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: published.Version, Content: notice}, response.Data)
+	assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: published.Version, Content: notice, Source: "notice"}, response.Data)
 	assert.Equal(t, "no-cache", recorder.Header().Get("Cache-Control"))
 	assert.Equal(t, "Accept-Encoding", recorder.Header().Get("Vary"))
 	etag := recorder.Header().Get("ETag")

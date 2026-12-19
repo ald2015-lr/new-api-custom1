@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "管理员尚未配置任何关于内容。您可以在设置页面中进行设置，支持 HTML 或 URL。",
     "The anchor signing key is not configured": "未配置锚定签名密钥",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "锚定签名密钥必须是 PKCS#8 PEM 格式的 ECDSA P-256 私钥",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "这条公告在页面加载后已被修改，请刷新页面后重新发布。",
     "The announcement was not found. Save the announcement list first.": "找不到这条公告，请先保存公告列表。",
     "The answer had no token counts": "返回里没有 token 计数",
     "The API key must be 8 to 1024 characters without spaces": "密钥应为 8 到 1024 个字符，不能有空格",

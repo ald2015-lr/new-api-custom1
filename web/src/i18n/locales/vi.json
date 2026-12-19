@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "Quản trị viên chưa cấu hình bất kỳ nội dung giới thiệu nào. Bạn có thể thiết lập nó trong trang cài đặt, hỗ trợ HTML hoặc URL.",
     "The anchor signing key is not configured": "Chưa cấu hình khóa ký neo",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "Khóa ký neo phải là khóa riêng ECDSA P-256 ở dạng PKCS#8 PEM",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "Thông báo đã thay đổi kể từ khi tải trang này. Hãy tải lại trang rồi xuất bản lại.",
     "The announcement was not found. Save the announcement list first.": "Không tìm thấy thông báo. Hãy lưu danh sách thông báo trước.",
     "The answer had no token counts": "Phản hồi không có số token",
     "The API key must be 8 to 1024 characters without spaces": "Khóa API phải dài từ 8 đến 1024 ký tự và không có khoảng trắng",

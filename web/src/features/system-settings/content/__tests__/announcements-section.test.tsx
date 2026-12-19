@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { toast } from 'sonner'
@@ -96,6 +102,32 @@ async function openAddDialog(user: ReturnType<typeof userEvent.setup>) {
     dialog,
     content: within(dialog).getByRole('textbox', { name: 'Content' }),
   }
+}
+
+function pngFile(name = 'chart.png') {
+  return new File([new Uint8Array([137, 80, 78, 71])], name, {
+    type: 'image/png',
+  })
+}
+
+function imageUploads() {
+  return vi
+    .mocked(api.post)
+    .mock.calls.filter(([url]) => url === '/api/option/notice/image')
+}
+
+/** Holds the next image upload until `release` is called. */
+function holdImageUpload() {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const reply = vi.mocked(api.post).getMockImplementation()
+  vi.mocked(api.post).mockImplementation(async (url, ...rest) => {
+    if (url === '/api/option/notice/image') await held
+    return reply?.(url, ...rest)
+  })
+  return release
 }
 
 async function openRowMenu(
@@ -211,6 +243,83 @@ test('a chosen PNG is inserted into the announcement as a linked image', async (
   )
 })
 
+test('the Add button stays disabled while an image uploads and is enabled once it is inserted', async () => {
+  const user = userEvent.setup()
+  const release = holdImageUpload()
+  renderSection()
+  const { dialog, content } = await openAddDialog(user)
+
+  await user.upload(
+    within(dialog).getByLabelText('Insert image', { selector: 'input' }),
+    pngFile()
+  )
+
+  await waitFor(() =>
+    expect(within(dialog).getByRole('button', { name: 'Add' })).toBeDisabled()
+  )
+  expect(
+    within(dialog).getByRole('button', { name: 'Uploading...' })
+  ).toBeDisabled()
+  release()
+  await waitFor(() =>
+    expect(content).toHaveValue(`\n[![chart](${IMAGE_URL})](${IMAGE_URL})\n`)
+  )
+  expect(within(dialog).getByRole('button', { name: 'Add' })).toBeEnabled()
+})
+
+test('an image still uploading when the dialog is cancelled is not inserted into the next announcement', async () => {
+  const user = userEvent.setup()
+  const release = holdImageUpload()
+  renderSection()
+  const added = await openAddDialog(user)
+  await user.upload(
+    within(added.dialog).getByLabelText('Insert image', { selector: 'input' }),
+    pngFile()
+  )
+  await waitFor(() => expect(imageUploads()).toHaveLength(1))
+  await user.click(within(added.dialog).getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+  const row = screen.getByText('Maintenance tonight').closest('tr')
+  if (!row) throw new Error('No table row shows Maintenance tonight')
+  await user.click(within(row).getByRole('button', { name: 'Edit' }))
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Edit Announcement',
+  })
+  const content = within(dialog).getByRole('textbox', { name: 'Content' })
+  expect(within(dialog).getByRole('button', { name: 'Update' })).toBeEnabled()
+  await user.click(content)
+  release()
+  // Uploads run one after another: once this one is in, the cancelled one
+  // has finished.
+  await user.upload(
+    within(dialog).getByLabelText('Insert image', { selector: 'input' }),
+    pngFile('second.png')
+  )
+
+  await waitFor(() => expect(imageUploads()).toHaveLength(2))
+  await waitFor(() =>
+    expect(content).toHaveValue(
+      `Maintenance tonight\n[![second](${IMAGE_URL})](${IMAGE_URL})\n`
+    )
+  )
+})
+
+test('read-only mode uploads nothing when an image is pasted into the dialog', async () => {
+  const user = userEvent.setup()
+  renderSection({ readOnly: true })
+  const { content } = await openAddDialog(user)
+  await user.type(content, 'Hi')
+
+  const notPrevented = fireEvent.paste(content, {
+    clipboardData: { files: [pngFile('shot.png')] },
+  })
+
+  expect(notPrevented).toBe(false)
+  await waitFor(() => expect(content).toHaveValue('Hi'))
+  expect(imageUploads()).toHaveLength(0)
+})
+
 test('read-only mode disables inserting images in the dialog', async () => {
   const user = userEvent.setup()
   renderSection({ readOnly: true })
@@ -237,6 +346,7 @@ test('publishing a saved announcement sends its id and reports success', async (
   await waitFor(() =>
     expect(api.post).toHaveBeenCalledWith('/api/option/notice/popup', {
       announcement_id: 7,
+      expected_content: 'Maintenance tonight',
     })
   )
   await waitFor(() => expect(success).toHaveBeenCalledWith('Popup published'))
@@ -262,6 +372,7 @@ test('a legacy announcement without an id is published by its stored position', 
   await waitFor(() =>
     expect(api.post).toHaveBeenCalledWith('/api/option/notice/popup', {
       announcement_id: 1,
+      expected_content: 'Older',
     })
   )
 })
@@ -396,6 +507,35 @@ test('an announcement edited since it was published says the popup shows the old
       'The popup shows this announcement as it was when published. Publish it again to update the popup.'
     )
   ).toBeVisible()
+})
+
+test('a new announcement does not take the id of the deleted published announcement', async () => {
+  const user = userEvent.setup()
+  renderSection({
+    // Announcement 8 was published, then deleted from the list.
+    popup: {
+      enabled: true,
+      revision: 1797616147000,
+      source: 'announcement',
+      content: 'Deleted announcement',
+      announcementId: 8,
+    },
+  })
+  const { dialog, content } = await openAddDialog(user)
+  await user.type(content, 'New announcement')
+  await user.click(within(dialog).getByRole('button', { name: 'Add' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+  expect(screen.queryByText('In popup')).toBeNull()
+  await user.click(screen.getByRole('button', { name: 'Save Settings' }))
+  await waitFor(() => expect(api.put).toHaveBeenCalled())
+  const saved = JSON.parse(
+    (vi.mocked(api.put).mock.calls[0][1] as { value: string }).value
+  ) as Array<{ id: number; content: string }>
+  expect(saved.map((item) => [item.content, item.id])).toEqual([
+    ['Maintenance tonight', 7],
+    ['New announcement', 9],
+  ])
 })
 
 test('no badge is shown while the popup is turned off', () => {

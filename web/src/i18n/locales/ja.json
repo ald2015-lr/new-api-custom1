@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "管理者はまだ「概要」コンテンツを設定していません。設定ページでHTMLまたはURLをサポートして設定できます。",
     "The anchor signing key is not configured": "アンカー署名鍵が設定されていません",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "アンカー署名鍵は PKCS#8 PEM 形式の ECDSA P-256 秘密鍵である必要があります",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "このページを読み込んだ後にお知らせが変更されました。ページを再読み込みしてから、もう一度公開してください。",
     "The announcement was not found. Save the announcement list first.": "お知らせが見つかりません。先にお知らせ一覧を保存してください。",
     "The answer had no token counts": "応答にトークン数がありませんでした",
     "The API key must be 8 to 1024 characters without spaces": "API キーは空白を含まない 8〜1024 文字にしてください",

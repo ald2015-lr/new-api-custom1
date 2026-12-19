@@ -16,8 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { ImagePlus } from 'lucide-react'
-import { useRef } from 'react'
 import { useWatch, type UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -43,19 +41,14 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
-import {
-  NOTICE_IMAGE_ACCEPT,
-  NOTICE_IMAGE_MAX_BYTES,
-} from '@/features/notice-popup/constants'
+import { NOTICE_IMAGE_MAX_BYTES } from '@/features/notice-popup/constants'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
+import { InsertImageButton } from '../components/insert-image-button'
 import { useSettingsPageReadOnly } from '../components/settings-page-context'
-import {
-  imageFilesOf,
-  useNoticeImageUploads,
-} from '../hooks/use-notice-image-uploads'
+import { useNoticeImageUploads } from '../hooks/use-notice-image-uploads'
 import { ANNOUNCEMENT_TYPE_OPTIONS, type AnnouncementFormValues } from './utils'
 
 const ANNOUNCEMENT_FORM_ID = 'announcement-form'
@@ -77,28 +70,21 @@ export function AnnouncementFormDialog(props: AnnouncementFormDialogProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // Without option:write nothing can be saved, so images are not uploaded.
   const readOnly = useSettingsPageReadOnly()
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const images = useNoticeImageUploads(props.form, 'content', textareaRef)
+  const images = useNoticeImageUploads(props.form, 'content', readOnly)
   const content = useWatch({ control: props.form.control, name: 'content' })
   const length = content?.length ?? 0
 
-  const uploadImageFiles = (
-    files: FileList | null | undefined,
-    event: { preventDefault: () => void }
-  ) => {
-    const imageFiles = imageFilesOf(files)
-    if (imageFiles.length === 0) return
-    // Pasted or dropped files never open in the tab, even read-only.
-    event.preventDefault()
-    if (readOnly) return
-    images.uploadImages(imageFiles)
+  // The form is reset for the next announcement after a close, so images
+  // still uploading are dropped rather than inserted into that one.
+  const handleOpenChange = (open: boolean) => {
+    if (!open) images.discardPending()
+    props.onOpenChange(open)
   }
 
   return (
     <Dialog
       open={props.open}
-      onOpenChange={props.onOpenChange}
+      onOpenChange={handleOpenChange}
       title={props.editing ? t('Edit Announcement') : t('Add Announcement')}
       description={t('Create or update system announcements for the dashboard')}
       contentClassName='max-w-2xl'
@@ -109,7 +95,7 @@ export function AnnouncementFormDialog(props: AnnouncementFormDialogProps) {
           <Button
             type='button'
             variant='outline'
-            onClick={() => props.onOpenChange(false)}
+            onClick={() => handleOpenChange(false)}
           >
             {t('Cancel')}
           </Button>
@@ -140,29 +126,7 @@ export function AnnouncementFormDialog(props: AnnouncementFormDialogProps) {
               <FormItem>
                 <FormLabel>{t('Content')}</FormLabel>
                 <div className='flex flex-wrap gap-2'>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    disabled={readOnly || images.uploading}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <ImagePlus data-icon='inline-start' aria-hidden='true' />
-                    {images.uploading ? t('Uploading...') : t('Insert image')}
-                  </Button>
-                  <input
-                    ref={fileInputRef}
-                    type='file'
-                    accept={NOTICE_IMAGE_ACCEPT}
-                    multiple
-                    hidden
-                    aria-label={t('Insert image')}
-                    onChange={(event) => {
-                      const files = [...(event.target.files ?? [])]
-                      event.target.value = ''
-                      images.uploadImages(files)
-                    }}
-                  />
+                  <InsertImageButton uploads={images} />
                 </div>
                 <FormControl>
                   <Textarea
@@ -171,16 +135,7 @@ export function AnnouncementFormDialog(props: AnnouncementFormDialogProps) {
                     )}
                     rows={6}
                     {...field}
-                    ref={(node) => {
-                      field.ref(node)
-                      textareaRef.current = node
-                    }}
-                    onPaste={(event) =>
-                      uploadImageFiles(event.clipboardData?.files, event)
-                    }
-                    onDrop={(event) =>
-                      uploadImageFiles(event.dataTransfer?.files, event)
-                    }
+                    {...images.textareaProps(field.ref)}
                   />
                 </FormControl>
                 <div className='flex items-start justify-between gap-3'>

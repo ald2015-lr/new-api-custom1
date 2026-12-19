@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "管理員尚未設定任何關於內容。您可以在設定頁面中進行設定，支援 HTML 或 URL。",
     "The anchor signing key is not configured": "未設定錨定簽章金鑰",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "錨定簽章金鑰必須是 PKCS#8 PEM 格式的 ECDSA P-256 私鑰",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "這則公告在頁面載入後已被修改，請重新整理頁面後再發佈。",
     "The announcement was not found. Save the announcement list first.": "找不到這則公告，請先儲存公告列表。",
     "The answer had no token counts": "返回裡沒有 token 計數",
     "The API key must be 8 to 1024 characters without spaces": "金鑰應為 8 到 1024 個字元，不能有空格",

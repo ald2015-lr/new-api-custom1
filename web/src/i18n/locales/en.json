@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.",
     "The anchor signing key is not configured": "The anchor signing key is not configured",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "The announcement has changed since this page was loaded. Refresh the page and publish again.",
     "The announcement was not found. Save the announcement list first.": "The announcement was not found. Save the announcement list first.",
     "The answer had no token counts": "The answer had no token counts",
     "The API key must be 8 to 1024 characters without spaces": "The API key must be 8 to 1024 characters without spaces",

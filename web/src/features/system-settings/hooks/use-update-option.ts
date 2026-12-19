@@ -184,15 +184,17 @@ export function usePublishNoticePopup() {
 }
 
 /**
- * Publish a saved announcement as the popup, by its effective id. The caller
- * shows the success toast and closes its confirmation; a failure is reported
- * here.
+ * Publish a saved announcement as the popup, by its effective id and with the
+ * content the page shows. The caller shows the success toast and closes its
+ * confirmation; a failure is reported here.
  */
 export function usePublishAnnouncementPopup() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: async (announcementId: number) =>
-      requireServerSuccess(await publishAnnouncementPopup(announcementId)),
+    mutationFn: async (announcement: { id: number; content: string }) =>
+      requireServerSuccess(
+        await publishAnnouncementPopup(announcement.id, announcement.content)
+      ),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
       queryClient.invalidateQueries({ queryKey: ['status'] })

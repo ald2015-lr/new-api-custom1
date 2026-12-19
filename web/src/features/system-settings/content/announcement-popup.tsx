@@ -75,7 +75,10 @@ export function PublishAnnouncementDialog(
   const handlePublish = async () => {
     if (!props.announcement) return
     try {
-      await publish.mutateAsync(props.announcement.id)
+      await publish.mutateAsync({
+        id: props.announcement.id,
+        content: props.announcement.content,
+      })
     } catch {
       // usePublishAnnouncementPopup reports the failure; the confirmation
       // stays open so the publish can be retried.

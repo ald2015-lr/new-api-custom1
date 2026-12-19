@@ -77,21 +77,16 @@ type AnnouncementsSectionProps = {
   popup: AnnouncementPopupState
 }
 
-export function AnnouncementsSection({
-  enabled,
-  data,
-  maxLength: savedMaxLength,
-  popup,
-}: AnnouncementsSectionProps) {
+export function AnnouncementsSection(props: AnnouncementsSectionProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // Without option:write the list's new popup and image actions and the
   // length limit are not offered; the server refuses the writes on its own.
   const readOnly = useSettingsPageReadOnly()
   const updateOption = useUpdateOption()
-  const maxLength = effectiveAnnouncementMaxLength(savedMaxLength)
+  const maxLength = effectiveAnnouncementMaxLength(props.maxLength)
   const [announcements, setAnnouncements] = useState<Announcement[]>([])
-  const [isEnabled, setIsEnabled] = useState(enabled)
+  const [isEnabled, setIsEnabled] = useState(props.enabled)
   const [hasChanges, setHasChanges] = useState(false)
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [showDialog, setShowDialog] = useState(false)
@@ -136,7 +131,7 @@ export function AnnouncementsSection({
 
   useEffect(() => {
     try {
-      const parsed = JSON.parse(data || '[]')
+      const parsed = JSON.parse(props.data || '[]')
       if (Array.isArray(parsed)) {
         // Same ids the server publishes by; repeated ids are renumbered and
         // left for the next save.
@@ -147,11 +142,11 @@ export function AnnouncementsSection({
     } catch {
       setAnnouncements([])
     }
-  }, [data])
+  }, [props.data])
 
   useEffect(() => {
-    setIsEnabled(enabled)
-  }, [enabled])
+    setIsEnabled(props.enabled)
+  }, [props.enabled])
 
   const handleToggleEnabled = async (checked: boolean) => {
     try {
@@ -235,7 +230,14 @@ export function AnnouncementsSection({
       )
       toast.success(t('Announcement updated. Click "Save Settings" to apply.'))
     } else {
-      const newId = Math.max(...announcements.map((item) => item.id), 0) + 1
+      // Above the published announcement's id too: a new announcement under
+      // that id would be marked as the one in the popup.
+      const newId =
+        Math.max(
+          ...announcements.map((item) => item.id),
+          props.popup.announcementId,
+          0
+        ) + 1
       setAnnouncements((prev) => [...prev, { id: newId, ...values }])
       toast.success(t('Announcement added. Click "Save Settings" to apply.'))
     }
@@ -275,8 +277,10 @@ export function AnnouncementsSection({
   }, [announcements])
 
   const livePopupId =
-    popup.source === 'announcement' && popup.enabled && popup.revision > 0
-      ? popup.announcementId
+    props.popup.source === 'announcement' &&
+    props.popup.enabled &&
+    props.popup.revision > 0
+      ? props.popup.announcementId
       : null
 
   return (
@@ -359,7 +363,7 @@ export function AnnouncementsSection({
                 <div className='flex min-w-0 flex-col gap-1'>
                   {announcement.id === livePopupId ? (
                     <AnnouncementPopupBadge
-                      outdated={announcement.content !== popup.content}
+                      outdated={announcement.content !== props.popup.content}
                     />
                   ) : null}
                   <span className='truncate'>{announcement.content}</span>
@@ -449,8 +453,8 @@ export function AnnouncementsSection({
         <AnnouncementMaxLengthForm maxLength={maxLength} />
         <NoticePopupSwitch
           controlId='announcement-popup-enabled'
-          enabled={popup.enabled}
-          published={popup.revision > 0}
+          enabled={props.popup.enabled}
+          published={props.popup.revision > 0}
         />
       </div>
 

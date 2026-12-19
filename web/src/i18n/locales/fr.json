@@ -8158,6 +8158,7 @@
     "The administrator has not configured any about content yet. You can set it in the settings page, supporting HTML or URL.": "L'administrateur n'a pas encore configuré de contenu 'À propos'. Vous pouvez le définir dans la page des paramètres, en supportant le HTML ou l'URL.",
     "The anchor signing key is not configured": "La clé de signature d’ancrage n’est pas configurée",
     "The anchor signing key must be an ECDSA P-256 private key in PKCS#8 PEM": "La clé de signature d’ancrage doit être une clé privée ECDSA P-256 au format PKCS#8 PEM",
+    "The announcement has changed since this page was loaded. Refresh the page and publish again.": "L'annonce a été modifiée depuis le chargement de cette page. Actualisez la page et publiez-la à nouveau.",
     "The announcement was not found. Save the announcement list first.": "L'annonce est introuvable. Enregistrez d'abord la liste des annonces.",
     "The answer had no token counts": "La réponse ne contenait aucun décompte de jetons",
     "The API key must be 8 to 1024 characters without spaces": "La clé API doit comporter de 8 à 1024 caractères sans espaces",

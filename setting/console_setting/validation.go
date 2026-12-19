@@ -96,7 +96,7 @@ func ValidateConsoleSettings(settingsStr string, settingType string) error {
 	case "ApiInfo":
 		return validateApiInfo(settingsStr)
 	case "Announcements":
-		return validateAnnouncements(settingsStr)
+		return ValidateAnnouncements(settingsStr, announcementMaxLength())
 	case "FAQ":
 		return validateFAQ(settingsStr)
 	case "UptimeKumaGroups":
@@ -166,7 +166,12 @@ func GetApiInfo() []map[string]any {
 	return getJSONList(GetConsoleSetting().ApiInfo)
 }
 
-func validateAnnouncements(announcementsStr string) error {
+// ValidateAnnouncements checks a console_setting.announcements value, with
+// contents of at most maxLength characters.
+func ValidateAnnouncements(announcementsStr string, maxLength int) error {
+	if announcementsStr == "" {
+		return nil
+	}
 	list, err := parseJSONArray(announcementsStr, "Invalid announcements format: {{error}}")
 	if err != nil {
 		return err
@@ -177,7 +182,6 @@ func validateAnnouncements(announcementsStr string) error {
 	validTypes := map[string]bool{
 		"default": true, "ongoing": true, "success": true, "warning": true, "error": true,
 	}
-	maxLength := announcementMaxLength()
 	for i, ann := range list {
 		content, ok := ann["content"].(string)
 		if !ok || content == "" {
@@ -221,6 +225,18 @@ func ParseAnnouncementMaxLength(value string) (int, error) {
 		return 0, common.NewMessage("Maximum characters per announcement must be an integer between 1 and 20000")
 	}
 	return limit, nil
+}
+
+// EffectiveAnnouncementMaxLength is the most characters an announcement may
+// have under a stored console_setting.announcement_max_length value: that
+// value when it is an integer within bounds, else the default (no row yet,
+// or a hand-edited one).
+func EffectiveAnnouncementMaxLength(saved string) int {
+	limit, err := ParseAnnouncementMaxLength(saved)
+	if err != nil {
+		return defaultAnnouncementMaxLength
+	}
+	return limit
 }
 
 // parseStoredAnnouncements reads a stored console_setting.announcements value

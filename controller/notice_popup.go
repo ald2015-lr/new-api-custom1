@@ -78,13 +78,27 @@ var noticeImageNamePattern = regexp.MustCompile(`^([0-9a-f]{64})\.(png|jpg|gif|w
 // never compute the same revision here.
 var noticePopupPublishMu sync.Mutex
 
+// announcementLimitMu makes the check and the write of the announcement list
+// and of the announcement length limit one step at a time on this node, so a
+// list longer than a limit saved at the same moment is never stored. Each
+// check reads the other value from the database, which narrows the window
+// between nodes to the time between that read and the write.
+var announcementLimitMu sync.Mutex
+
+// noticePopupSourceNotice names a popup that shows the System Notice, in the
+// popup content and the publish audit; an announcement snapshot is
+// console_setting.NoticePopupSourceAnnouncement.
+const noticePopupSourceNotice = "notice"
+
 // noticePopupContent is the popup visitors get: the System Notice, or the
-// announcement snapshot, of the current revision.
+// announcement snapshot, of the current revision. Source says which, so
+// closing an announcement popup does not mark the Notice read in the bell.
 type noticePopupContent struct {
 	Revision    int64  `json:"revision"`
 	PublishedAt int64  `json:"published_at"`
 	Version     string `json:"version"`
 	Content     string `json:"content"`
+	Source      string `json:"source"`
 }
 
 // noticePopupText is the text the popup shows: the snapshot of the
@@ -106,11 +120,16 @@ func liveNoticePopup(cs *console_setting.ConsoleSetting, notice string) *noticeP
 	if !cs.NoticePopupEnabled || cs.NoticePopupRevision <= 0 || strings.TrimSpace(content) == "" {
 		return nil
 	}
+	source := noticePopupSourceNotice
+	if cs.NoticePopupSource == console_setting.NoticePopupSourceAnnouncement {
+		source = console_setting.NoticePopupSourceAnnouncement
+	}
 	return &noticePopupContent{
 		Revision:    cs.NoticePopupRevision,
 		PublishedAt: cs.NoticePopupPublishedAt,
 		Version:     noticePopupVersion(content),
 		Content:     content,
+		Source:      source,
 	}
 }
 
@@ -139,6 +158,9 @@ func GetNoticePopup(c *gin.Context) {
 //   - notice: the System Notice, which is saved with this text;
 //   - announcement_id: a snapshot of the content of that saved announcement
 //     (console_setting.StoredAnnouncementContent); the Notice is left as is.
+//     expected_content, optional, is the content the admin confirmed: the
+//     console reuses the id of a deleted announcement, so a page that is
+//     behind the database would otherwise publish another announcement.
 //
 // It stores the popup text or source, turns the popup on and gives it a new
 // revision, all in one transaction. The revision is the publish time in
@@ -147,11 +169,12 @@ func GetNoticePopup(c *gin.Context) {
 // equality, so clock skew between nodes cannot hide a publish.
 func PublishNoticePopup(c *gin.Context) {
 	var request struct {
-		Notice         *string `json:"notice"`
-		AnnouncementId *int64  `json:"announcement_id"`
+		Notice          *string `json:"notice"`
+		AnnouncementId  *int64  `json:"announcement_id"`
+		ExpectedContent *string `json:"expected_content"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil || (request.Notice == nil) == (request.AnnouncementId == nil) ||
-		(request.AnnouncementId != nil && *request.AnnouncementId < 1) {
+		(request.AnnouncementId != nil && *request.AnnouncementId < 1) || (request.ExpectedContent != nil && request.AnnouncementId == nil) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
@@ -168,7 +191,7 @@ func PublishNoticePopup(c *gin.Context) {
 		values[noticePopupSourceOptionKey] = ""
 		values[noticePopupContentOptionKey] = ""
 		values[noticePopupAnnouncementIdOptionKey] = "0"
-		audit["source"] = "notice"
+		audit["source"] = noticePopupSourceNotice
 	} else {
 		// The saved list, from the database: another node may have saved it
 		// a moment ago, and its stored order is what the ids refer to.
@@ -180,6 +203,10 @@ func PublishNoticePopup(c *gin.Context) {
 		content, err = console_setting.StoredAnnouncementContent(announcements, *request.AnnouncementId)
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		if request.ExpectedContent != nil && *request.ExpectedContent != content {
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("The announcement has changed since this page was loaded. Refresh the page and publish again."))
 			return
 		}
 		values[noticePopupSourceOptionKey] = console_setting.NoticePopupSourceAnnouncement
