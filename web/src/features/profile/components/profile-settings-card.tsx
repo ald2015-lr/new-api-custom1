@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { Settings } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TitledCard } from '@/components/ui/titled-card'
@@ -71,12 +72,23 @@ export function ProfileSettingsCard({
       iconTone='info'
       disableHoverEffect
     >
-      <NotificationTab
-        profile={profile}
-        onUpdate={onProfileUpdate}
-        quotaRemindEnabled={quotaRemindEnabled}
-        quotaRemindThreshold={quotaRemindThreshold}
-      />
+      {profile ? (
+        <NotificationTab
+          profile={profile}
+          onUpdate={onProfileUpdate}
+          quotaRemindEnabled={quotaRemindEnabled}
+          quotaRemindThreshold={quotaRemindThreshold}
+        />
+      ) : (
+        // A failed load (including a profile refused as another account's)
+        // leaves nothing to save: a form of defaults would overwrite the
+        // stored settings.
+        <ErrorState
+          title={t('Failed to load settings')}
+          onRetry={onProfileUpdate}
+          className='min-h-[200px]'
+        />
+      )}
     </TitledCard>
   )
 }

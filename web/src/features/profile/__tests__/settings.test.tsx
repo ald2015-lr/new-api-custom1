@@ -33,6 +33,7 @@ import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
 import { updateUserSettings } from '../api'
+import { ProfileSettingsCard } from '../components/profile-settings-card'
 import { SidebarModulesCard } from '../components/sidebar-modules-card'
 import { NotificationTab } from '../components/tabs/notification-tab'
 import type { UserProfile } from '../types'
@@ -260,6 +261,28 @@ describe('user settings saves across profile and security', () => {
       quota_warning_threshold: 2700,
       record_ip_log: false,
     })
+  })
+
+  it('a failed profile load shows a retry instead of a default notification form whose save would overwrite the stored settings', () => {
+    const put = vi.spyOn(api, 'put')
+    const onProfileUpdate = vi.fn()
+    render(
+      <ProfileSettingsCard
+        profile={null}
+        loading={false}
+        onProfileUpdate={onProfileUpdate}
+        quotaRemindEnabled
+        quotaRemindThreshold={1000}
+      />
+    )
+    expect(screen.getByText('Failed to load settings')).toBeInTheDocument()
+    expect(screen.queryByText('Notification Method')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Save Settings' })
+    ).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(onProfileUpdate).toHaveBeenCalledTimes(1)
+    expect(put).not.toHaveBeenCalled()
   })
 })
 
