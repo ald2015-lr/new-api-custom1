@@ -166,6 +166,41 @@ func TestCheckResponsesWSModelAccessMatchesHTTPTokenLimits(t *testing.T) {
 	}
 }
 
+// Models an administrator denied the user are refused for every
+// response.create, whether or not the token has its own model limit.
+func TestCheckResponsesWSModelAccessRefusesModelsDeniedToTheUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	restricted := model.UserBase{Id: 7, Group: "default", AccessRestrictions: `{"denied_groups":[],"denied_models":["claude"]}`}
+	for _, tc := range []struct {
+		model      string
+		tokenLimit map[string]bool
+		denied     bool
+	}{
+		{model: "claude-sonnet-4", denied: true},
+		{model: "claude-sonnet-4", tokenLimit: map[string]bool{"claude-sonnet-4": true}, denied: true},
+		{model: "gpt-5.1"},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+		c.Request.Header.Set("Accept-Language", "en")
+		restricted.WriteContext(c)
+		if tc.tokenLimit != nil {
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimit, tc.tokenLimit)
+		}
+		apiErr := checkResponsesWSModelAccess(c, tc.model)
+		if !tc.denied {
+			assert.Nil(t, apiErr, tc.model)
+			continue
+		}
+		require.NotNil(t, apiErr, tc.model)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeAccessDenied, apiErr.GetErrorCode())
+		assert.Equal(t, "Your account is not allowed to use model claude-sonnet-4. Contact the administrator if you need it.", apiErr.Error())
+		assert.False(t, service.ShouldRetryRelayError(c, apiErr, 2))
+	}
+}
+
 func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)

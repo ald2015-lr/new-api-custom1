@@ -1143,3 +1143,78 @@ func TestNovelAIPricingOptionAndPricingPage(t *testing.T) {
 		})
 	}
 }
+
+// Groups and models an administrator denied a user are left out of every list
+// the user reads; anonymous visitors of the pricing page are unaffected.
+func TestModelListsLeaveOutWhatTheUserIsDenied(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	originalAutoGroups := setting.AutoGroups2JsonString()
+	originalUsableGroups := setting.UserUsableGroups2JSONString()
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalUsableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
+		model.InvalidatePricingCache()
+	})
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["vip","default"]`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","auto":"Auto"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2}`))
+	user := model.User{Id: 1003, Username: "restricted-lists", Password: "password", Group: "default", Status: common.UserStatusEnabled,
+		AccessRestrictions: `{"denied_groups":["vip"],"denied_models":["claude"]}`}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "claude-3-5-sonnet-20241022", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "vip-only-model", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "claude-3-opus", ChannelId: 1, Enabled: true},
+	}).Error)
+	model.InvalidatePricingCache()
+	serve := func(path string, signedIn bool, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, path, nil)
+		if signedIn {
+			ctx.Set("id", user.Id)
+			user.ToBaseUser().WriteContext(ctx)
+		}
+		handler(ctx)
+		return recorder
+	}
+
+	listed := serve("/v1/models", true, func(c *gin.Context) { ListModels(c, constant.ChannelTypeOpenAI) })
+	assert.Equal(t, map[string]struct{}{"gpt-4o": {}}, decodeListModelsResponse(t, listed))
+	for path, want := range map[string][]string{
+		"/api/user/models":            {"gpt-4o"},
+		"/api/user/models?group=auto": {"gpt-4o"},
+		"/api/user/models?group=vip":  nil,
+	} {
+		assert.ElementsMatch(t, want, decodeUserModelsResponse(t, serve(path, true, GetUserModels)), path)
+	}
+
+	type pricingPage struct {
+		Data        []model.Pricing    `json:"data"`
+		UsableGroup map[string]string  `json:"usable_group"`
+		GroupRatio  map[string]float64 `json:"group_ratio"`
+		AutoGroups  []string           `json:"auto_groups"`
+		ModelOrder  any                `json:"model_order"`
+	}
+	pricing := func(signedIn bool) pricingPage {
+		var page pricingPage
+		require.NoError(t, common.Unmarshal(serve("/api/pricing", signedIn, GetPricing).Body.Bytes(), &page))
+		return page
+	}
+	restricted := pricing(true)
+	assert.Equal(t, []string{"gpt-4o"}, slices.Collect(maps.Keys(pricingByModelName(restricted.Data))))
+	assert.NotContains(t, restricted.UsableGroup, "vip")
+	assert.NotContains(t, restricted.GroupRatio, "vip")
+	assert.Equal(t, []string{"default"}, restricted.AutoGroups)
+	order, err := common.Marshal(restricted.ModelOrder)
+	require.NoError(t, err)
+	assert.NotContains(t, string(order), "claude")
+	anonymous := pricing(false)
+	assert.ElementsMatch(t, []string{"gpt-4o", "claude-3-5-sonnet-20241022", "vip-only-model", "claude-3-opus"}, slices.Collect(maps.Keys(pricingByModelName(anonymous.Data))))
+	assert.Contains(t, anonymous.UsableGroup, "vip")
+	assert.Equal(t, []string{"vip", "default"}, anonymous.AutoGroups)
+}

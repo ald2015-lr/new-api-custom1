@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -13,33 +14,48 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// GroupAccessSubject is the requester checked against recharge-gated groups.
+// GroupAccessSubject is the requester checked against recharge-gated groups
+// and against the groups an administrator denied this user. DeniedGroups are
+// the effective per-user denied groups (the own group is never among them).
 type GroupAccessSubject struct {
-	UserId int
-	Role   int
-	Group  string
+	UserId       int
+	Role         int
+	Group        string
+	DeniedGroups []string
 }
 
 // GroupAccessSubjectFromContext returns the subject stored by TokenAuth, or
 // falls back to the dashboard identity ("id" and "role" set by UserAuth) with
-// userGroup as the user's own group.
+// userGroup as the user's own group and the restrictions UserBase.WriteContext
+// stored.
 func GroupAccessSubjectFromContext(c *gin.Context, userGroup string) GroupAccessSubject {
 	if subject, ok := common.GetContextKeyType[GroupAccessSubject](c, constant.ContextKeyGroupAccessSubject); ok {
 		return subject
 	}
-	return GroupAccessSubject{UserId: c.GetInt("id"), Role: c.GetInt("role"), Group: userGroup}
+	return GroupAccessSubject{
+		UserId:       c.GetInt("id"),
+		Role:         c.GetInt("role"),
+		Group:        userGroup,
+		DeniedGroups: UserAccessRestrictionsFromContext(c).DeniedGroups,
+	}
 }
 
-// GroupAccessDenial explains why a gated group is unavailable to a requester.
+// GroupAccessDenial explains why a group is unavailable to a requester:
+// UserDenied when an administrator denied the group to this user, otherwise
+// the group's recharge gate.
 type GroupAccessDenial struct {
 	Group         string
 	MinTopup      float64
 	CurrentTopup  decimal.Decimal
 	WhitelistOnly bool
+	UserDenied    bool
 }
 
 // Message returns the localized denial shown to the requester.
 func (denial *GroupAccessDenial) Message(c *gin.Context) string {
+	if denial.UserDenied {
+		return i18n.T(c, i18n.MsgUserGroupDenied, map[string]any{"Group": denial.Group})
+	}
 	if denial.WhitelistOnly {
 		return i18n.T(c, i18n.MsgGroupAccessWhitelistOnly, map[string]any{"Group": denial.Group})
 	}
@@ -74,13 +90,17 @@ func requestUserTopupTotal(c *gin.Context, userId int) (decimal.Decimal, error) 
 	return total, nil
 }
 
-// CheckGroupAccess returns nil when subject may use group. Ungated groups,
-// administrators and the user's own group are always allowed; otherwise the
-// whitelist or the cumulative top-up threshold decides. The gate only narrows
-// access and never replaces the usable-group checks. When the cumulative
-// top-up cannot be loaded the check fails closed: the denial is returned
-// together with the error.
+// CheckGroupAccess returns nil when subject may use group. A group an
+// administrator denied this user is refused first, for every role. Then
+// ungated groups, administrators and the user's own group are always allowed;
+// otherwise the whitelist or the cumulative top-up threshold decides. Both
+// rules only narrow access and never replace the usable-group checks. When the
+// cumulative top-up cannot be loaded the check fails closed: the denial is
+// returned together with the error.
 func CheckGroupAccess(c *gin.Context, subject GroupAccessSubject, group string) (*GroupAccessDenial, error) {
+	if group != subject.Group && slices.Contains(subject.DeniedGroups, group) {
+		return &GroupAccessDenial{Group: group, UserDenied: true}, nil
+	}
 	requirement, whitelisted, gated := operation_setting.GetGroupAccessGate(group, subject.UserId)
 	if !gated || subject.Role >= common.RoleAdminUser || group == subject.Group || whitelisted {
 		return nil, nil
@@ -126,8 +146,9 @@ type LockedGroup struct {
 }
 
 // GetLockedUsableGroups returns the selectable groups among usableGroups
-// (group -> description) that subject cannot use. The cumulative top-up is
-// only loaded when at least one group is locked.
+// (group -> description) that subject cannot use yet because of their gate.
+// Groups denied to this user are never listed: no top-up unlocks them. The
+// cumulative top-up is only loaded when at least one group is locked.
 func GetLockedUsableGroups(c *gin.Context, subject GroupAccessSubject, usableGroups map[string]string) map[string]LockedGroup {
 	locked := make(map[string]LockedGroup)
 	for group, desc := range usableGroups {
@@ -138,7 +159,7 @@ func GetLockedUsableGroups(c *gin.Context, subject GroupAccessSubject, usableGro
 		if err != nil {
 			common.SysError(fmt.Sprintf("failed to check access to group %s for user %d: %v", group, subject.UserId, err))
 		}
-		if denial == nil {
+		if denial == nil || denial.UserDenied {
 			continue
 		}
 		locked[group] = LockedGroup{

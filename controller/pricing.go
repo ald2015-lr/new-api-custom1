@@ -44,8 +44,21 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 func GetPricing(c *gin.Context) {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	restrictions := service.UserAccessRestrictionsFromContext(c)
 	usableGroup := service.GetUserUsableGroups(userGroup)
+	// Groups and models an administrator denied a signed-in caller are left
+	// out everywhere below, as if they did not exist.
+	for _, group := range restrictions.DeniedGroups {
+		delete(usableGroup, group)
+	}
 	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	if len(restrictions.DeniedModels) > 0 {
+		// pricing is already a copy of the shared cache here.
+		pricing = slices.DeleteFunc(pricing, func(item model.Pricing) bool {
+			_, denied := service.UserDeniedModelRule(restrictions, item.ModelName)
+			return denied
+		})
+	}
 	groupRatio := ratio_setting.GetGroupRatioCopy()
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
@@ -78,7 +91,7 @@ func GetPricing(c *gin.Context) {
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
 		"supported_endpoint": model.GetSupportedEndpointMap(),
-		"auto_groups":        service.GetUserAutoGroup(userGroup),
+		"auto_groups":        slices.DeleteFunc(service.GetUserAutoGroup(userGroup), restrictions.DeniesGroup),
 		"group_access":       groupAccess,
 		"free_groups":        freeGroups,
 		"model_square":       operation_setting.GetModelSquareDisplay(),

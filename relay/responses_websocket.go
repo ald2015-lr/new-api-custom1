@@ -1137,11 +1137,15 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 	})
 }
 
-// checkResponsesWSModelAccess applies the token model limit with the same name
-// matching as the HTTP distributor. Unlike HTTP, it also runs for requests
-// pinned to a channel: the check is stricter there on purpose, because a
-// persistent connection keeps serving the model after the pin was resolved.
+// checkResponsesWSModelAccess refuses models an administrator denied the user,
+// then applies the token model limit with the same name matching as the HTTP
+// distributor. Unlike HTTP, the token limit also runs for requests pinned to a
+// channel: the check is stricter there on purpose, because a persistent
+// connection keeps serving the model after the pin was resolved.
 func checkResponsesWSModelAccess(c *gin.Context, modelName string) *types.NewAPIError {
+	if message := service.UserModelDenialMessage(c, modelName); message != "" {
+		return types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
 	if !common.GetContextKeyBool(c, appconstant.ContextKeyTokenModelLimitEnabled) {
 		return nil
 	}

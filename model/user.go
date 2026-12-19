@@ -149,6 +149,13 @@ type User struct {
 	InviteCount          int64                      `json:"invite_count,omitempty" gorm:"-:all"`     // admin list only: invited users, deleted ones included
 	InviteAbuseBan       string                     `json:"invite_abuse_ban,omitempty" gorm:"-:all"` // admin list only: kind of the active invite abuse ban
 	AdminRole            string                     `json:"admin_role,omitempty" gorm:"-:all"`       // role-10 users in admin views: admin or deputy; on create, the requested kind
+
+	// AccessRestrictions is the stored UserAccessRestrictions JSON ("" or NULL
+	// for none); only UpdateUserAccessRestrictionsWithTx writes it.
+	// AccessRestrictionsView carries the parsed value in admin views, and
+	// PUT /api/user/ replaces the stored value when the request has it.
+	AccessRestrictions     string                  `json:"-" gorm:"type:text;column:access_restrictions"`
+	AccessRestrictionsView *UserAccessRestrictions `json:"access_restrictions,omitempty" gorm:"-:all"`
 }
 
 func (user *User) ToBaseUser() *UserBase {
@@ -163,6 +170,8 @@ func (user *User) ToBaseUser() *UserBase {
 		Email:       user.Email,
 		AuthVersion: user.AuthVersion,
 		CacheSchema: userCacheSchemaVersion,
+
+		AccessRestrictions: user.AccessRestrictions,
 	}
 	return cache
 }
@@ -995,6 +1004,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		"bonus_settled_at",
 		"bonus_settled_from",
 		"bonus_settled_paid",
+		"access_restrictions",
 	).Updates(newUser).Error; err != nil {
 		return err
 	}

@@ -143,9 +143,11 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 }
 
 // rejectInaccessibleTokenGroup writes an error and returns true when the
-// token's explicit group is recharge-gated and unavailable to the caller.
+// token's explicit group was denied to the caller by an administrator, or is
+// recharge-gated and unavailable to the caller.
 func rejectInaccessibleTokenGroup(c *gin.Context, group string) bool {
-	if _, _, gated := operation_setting.GetGroupAccessGate(group, 0); !gated {
+	_, _, gated := operation_setting.GetGroupAccessGate(group, 0)
+	if !gated && !service.UserAccessRestrictionsFromContext(c).DeniesGroup(group) {
 		return false
 	}
 	userGroup, err := getTokenRequestUserGroup(c)
@@ -159,6 +161,10 @@ func rejectInaccessibleTokenGroup(c *gin.Context, group string) bool {
 	}
 	if err != nil {
 		common.ApiError(c, err)
+		return true
+	}
+	if denial.UserDenied {
+		common.ApiErrorT(c, "Your account is not allowed to use group {{group}}. Contact the administrator if you need it.", map[string]any{"group": group})
 		return true
 	}
 	common.ApiErrorMsg(c, denial.Message(c))

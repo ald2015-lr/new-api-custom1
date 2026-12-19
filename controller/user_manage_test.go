@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 
@@ -1929,4 +1930,125 @@ func TestAdminsCannotChangeRolesOrThePermissionMatrix(t *testing.T) {
 	var created int64
 	require.NoError(t, db.Model(&model.User{}).Where("username LIKE ?", "exception-new-%").Count(&created).Error)
 	assert.Zero(t, created)
+}
+
+// Usage restrictions: only PUT /api/user/ changes them, a request without the
+// field keeps them, the cached user carries a save at once, the audit records
+// counts only, and the admin views always carry the parsed object.
+func TestUpdateUserSavesUsageRestrictions(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.InviteAbuseBan{}))
+	initManageUserAuthz(t, db)
+	previousRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousRatios)) })
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2,"svip":3}`))
+	operator := createQuotaTestOperator(t, db, common.RoleRootUser)
+	server := miniredis.RunT(t)
+	oldRDB := common.RDB
+	common.RDB = redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+	common.RedisEnabled = true
+	t.Cleanup(func() { _ = common.RDB.Close(); common.RDB = oldRDB })
+	target := model.User{Username: "restricted-target", DisplayName: "Target", Password: "password", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "restricted-target"}
+	require.NoError(t, db.Create(&target).Error)
+	_, err := model.GetUserCache(target.Id)
+	require.NoError(t, err)
+	update := func(fields string) string {
+		body := fmt.Sprintf(`{"id":%d,"username":"restricted-target","display_name":"Target","group":"default"%s}`, target.Id, fields)
+		return adminUserRequest(http.MethodPut, "/api/user/", body, "", service.AuthIdentity{UserID: operator.Id}, common.RoleRootUser, nil, UpdateUser).Body.String()
+	}
+	stored := func() string {
+		var user model.User
+		require.NoError(t, db.First(&user, target.Id).Error)
+		return user.AccessRestrictions
+	}
+	auditCount := func() int64 {
+		var count int64
+		require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "user.update").Count(&count).Error)
+		return count
+	}
+
+	body := update(`,"access_restrictions":{"denied_groups":[" vip ","vip"],"denied_models":["claude","Claude"," gpt-4* "]}`)
+	require.Contains(t, body, `"success":true`, body)
+	const saved = `{"denied_groups":["vip"],"denied_models":["claude","gpt-4*"]}`
+	assert.Equal(t, saved, stored())
+	cached, err := model.GetUserCache(target.Id)
+	require.NoError(t, err)
+	assert.Equal(t, saved, cached.AccessRestrictions)
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.update").Order("id desc").First(&audit).Error)
+	params, err := common.Marshal(audit.Other.Op.Params)
+	require.NoError(t, err)
+	assert.JSONEq(t, fmt.Sprintf(`{"username":"restricted-target","id":%d,"target_user_id":%d,"access_restrictions_updated":true,"denied_group_count":1,"denied_model_count":2}`, target.Id, target.Id), string(params))
+
+	for _, fields := range []string{``, `,"access_restrictions":null`, `,"access_restrictions":{"denied_groups":["vip"],"denied_models":["claude","gpt-4*"]}`} {
+		before := auditCount()
+		body = update(fields)
+		require.Contains(t, body, `"success":true`, body)
+		assert.Equal(t, saved, stored(), fields)
+		var unchanged model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "user.update").Order("id desc").First(&unchanged).Error)
+		assert.Equal(t, before+1, auditCount())
+		assert.NotContains(t, unchanged.Other.Op.Params, "access_restrictions_updated", fields)
+	}
+
+	for _, tc := range []struct{ name, body, message string }{
+		{"own group", fmt.Sprintf(`{"id":%d,"username":"restricted-target","group":"default","access_restrictions":{"denied_groups":["default"]}}`, target.Id),
+			`"message_key":"A user's own group cannot be denied; change the user's group instead"`},
+		{"group changed in the same request", fmt.Sprintf(`{"id":%d,"username":"restricted-target","group":"vip","access_restrictions":{"denied_groups":["vip"]}}`, target.Id),
+			`"message_key":"A user's own group cannot be denied; change the user's group instead"`},
+		{"unknown group", fmt.Sprintf(`{"id":%d,"username":"restricted-target","group":"default","access_restrictions":{"denied_groups":["nope"]}}`, target.Id),
+			`"message_params":{"group":"nope"}`},
+	} {
+		body = adminUserRequest(http.MethodPut, "/api/user/", tc.body, "", service.AuthIdentity{UserID: operator.Id}, common.RoleRootUser, nil, UpdateUser).Body.String()
+		assert.Contains(t, body, `"success":false`, tc.name)
+		assert.Contains(t, body, tc.message, tc.name)
+		assert.Equal(t, saved, stored(), tc.name)
+		var user model.User
+		require.NoError(t, db.First(&user, target.Id).Error)
+		assert.Equal(t, "default", user.Group, tc.name)
+	}
+
+	// Saving a group the stored value denies keeps the entry; it is just not
+	// in effect while it is the user's own group.
+	body = update(`,"access_restrictions":{"denied_groups":["svip"]}`)
+	require.Contains(t, body, `"success":true`, body)
+	assert.Equal(t, `{"denied_groups":["svip"],"denied_models":[]}`, stored())
+
+	// The user's own settings save writes another column.
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/user/setting", strings.NewReader(`{"notify_type":"email","access_restrictions":{"denied_groups":[],"denied_models":[]}}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", target.Id)
+	UpdateUserSetting(c)
+	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
+	assert.Equal(t, `{"denied_groups":["svip"],"denied_models":[]}`, stored())
+
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", target.Id).Update("access_restrictions", `{"denied_models":`).Error)
+	viewer := model.User{Id: operator.Id, Role: common.RoleRootUser}
+	type view struct {
+		Id                 int                           `json:"id"`
+		AccessRestrictions *model.UserAccessRestrictions `json:"access_restrictions"`
+	}
+	var detail struct {
+		Data view `json:"data"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(performAdminUserGet(t, fmt.Sprintf("/api/user/%d", target.Id), viewer), &detail))
+	assert.Equal(t, &model.UserAccessRestrictions{DeniedGroups: []string{}, DeniedModels: []string{"*"}}, detail.Data.AccessRestrictions, "a corrupt value denies every model")
+	for _, path := range []string{"/api/user/", "/api/user/search?keyword=restricted"} {
+		var list struct {
+			Data struct {
+				Items []view `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(performAdminUserGet(t, path, viewer), &list))
+		require.NotEmpty(t, list.Data.Items, path)
+		for _, item := range list.Data.Items {
+			require.NotNil(t, item.AccessRestrictions, path)
+			assert.NotNil(t, item.AccessRestrictions.DeniedGroups, path)
+			assert.NotNil(t, item.AccessRestrictions.DeniedModels, path)
+		}
+	}
+	assert.NotContains(t, performAdminUserGet(t, "/api/user/self", target), "access_restrictions")
 }

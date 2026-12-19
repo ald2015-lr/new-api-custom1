@@ -749,4 +749,18 @@ func TestTokenAuthEnforcesGroupAccessGate(t *testing.T) {
 	require.NoError(t, db.Create(&model.TopUp{UserId: user.Id, Amount: 50, TradeNo: "group-access-paid", PaymentMethod: "alipay", Status: common.TopUpStatusSuccess}).Error)
 	model.InvalidateUserTopupTotalCache(user.Id)
 	assert.Equal(t, http.StatusNoContent, middlewareBearerRequest(router, "/v1/group-access", "sk-"+token.Key).Code)
+
+	// A group an administrator denied the user refuses its existing keys even
+	// when the gate lets the user in; the own group, listed or not, stays usable.
+	require.NoError(t, model.UpdateUserAccessRestrictionsWithTx(db, user.Id, `{"denied_groups":["svip","default"],"denied_models":[]}`))
+	denied = middlewareBearerRequest(router, "/v1/group-access", "sk-"+token.Key)
+	assert.Equal(t, http.StatusForbidden, denied.Code)
+	require.NoError(t, common.Unmarshal(denied.Body.Bytes(), &payload))
+	assert.Equal(t, "access_denied", payload.Error.Code)
+	assert.Contains(t, payload.Error.Message, "Your account is not allowed to use group svip. Contact the administrator if you need it.")
+	for _, group := range []string{"", "default"} {
+		ownGroupToken := &model.Token{UserId: user.Id, Key: "groupaccessowngroup" + group, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, Group: group}
+		require.NoError(t, db.Create(ownGroupToken).Error)
+		assert.Equal(t, http.StatusNoContent, middlewareBearerRequest(router, "/v1/group-access", "sk-"+ownGroupToken.Key).Code, group)
+	}
 }

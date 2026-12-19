@@ -12,10 +12,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -629,4 +631,71 @@ func TestSetupContextForSelectedChannelClearsAPreviousOrganization(t *testing.T)
 	assert.Equal(t, "org-a", common.GetContextKeyString(c, constant.ContextKeyChannelOrganization))
 	require.Nil(t, SetupContextForSelectedChannel(c, &model.Channel{Id: 2, Type: constant.ChannelTypeOpenAI, Key: "sk-b"}, "gpt-x"))
 	assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyChannelOrganization))
+}
+
+// Models an administrator denied the user are refused before channel
+// selection on every path that selects a channel: a token with its own model
+// limit, a pinned request and the playground included. Fetching an earlier
+// task selects no channel and stays allowed.
+func TestDistributeRefusesModelsDeniedToTheUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db := setupChannelRoutingTestDB(t, "sqlite")
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "restriction-test", Group: "default", Models: "gpt-4o,claude-3-5-sonnet-20241022", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(db))
+	require.NoError(t, db.Create(&model.Task{TaskID: "task-of-denied-model", UserId: 7, Properties: model.Properties{OriginModelName: "claude-video"}}).Error)
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	restricted := model.UserBase{Id: 7, Group: "default", AccessRestrictions: `{"denied_groups":[],"denied_models":["claude"]}`}
+	deniedBody := `{"error":{"message":"Your account is not allowed to use model %s. Contact the administrator if you need it. (request id: %s)","type":"new_api_error","code":"access_denied"}}`
+
+	for _, tc := range []struct {
+		name, method, path, route, model string
+		tokenLimit                       map[string]bool
+		pinned                           bool
+		status                           int
+	}{
+		{name: "denied family", model: "claude-3-5-sonnet-20241022", status: http.StatusForbidden},
+		{name: "allowed model", model: "gpt-4o", status: http.StatusNoContent},
+		{name: "token limit allows it", model: "claude-3-5-sonnet-20241022", tokenLimit: map[string]bool{"claude-3-5-sonnet-20241022": true}, status: http.StatusForbidden},
+		{name: "pinned", model: "claude-3-5-sonnet-20241022", pinned: true, status: http.StatusForbidden},
+		{name: "playground", path: "/pg/chat/completions", model: "claude-3-5-sonnet-20241022", status: http.StatusForbidden},
+		{name: "fetch of an earlier task", method: http.MethodGet, path: "/v1/video/generations/task-of-denied-model", route: "/v1/video/generations/:task_id",
+			model: "claude-video", tokenLimit: map[string]bool{"claude-video": true}, status: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			method := common.GetStringIfEmpty(tc.method, http.MethodPost)
+			path := common.GetStringIfEmpty(tc.path, "/v1/chat/completions")
+			router := gin.New()
+			router.Handle(method, common.GetStringIfEmpty(tc.route, path), RequestId(), func(c *gin.Context) {
+				c.Set("id", restricted.Id)
+				restricted.WriteContext(c)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				if tc.tokenLimit != nil {
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(c, constant.ContextKeyTokenModelLimit, tc.tokenLimit)
+				}
+				if tc.pinned {
+					service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{ChannelId: channel.Id, Source: taskdto.PinSourceToken, Rank: taskdto.PinRankToken})
+				}
+			}, Distribute(), func(c *gin.Context) {
+				assert.Equal(t, tc.model, c.GetString("original_model"))
+				c.Status(http.StatusNoContent)
+			})
+			var body io.Reader
+			if method == http.MethodPost {
+				body = strings.NewReader(fmt.Sprintf(`{"model":%q}`, tc.model))
+			}
+			req := httptest.NewRequest(method, path, body)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Language", "en")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.status == http.StatusForbidden {
+				assert.JSONEq(t, fmt.Sprintf(deniedBody, tc.model, w.Header().Get(common.RequestIdKey)), w.Body.String())
+			}
+		})
+	}
 }

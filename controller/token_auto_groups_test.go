@@ -291,3 +291,51 @@ func TestGroupAccessGateInTokenAndGroupEndpoints(t *testing.T) {
 	response = decodeAPIResponse(t, recorder)
 	require.True(t, response.Success, response.Message)
 }
+
+// A group an administrator denied the user cannot be picked for a new API
+// key, gated or not, and is neither selectable nor shown as locked.
+func TestTokenAndGroupEndpointsLeaveOutGroupsDeniedToTheUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	configureTokenAutoGroupsTest(t, "5", `["default","vip"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	originalRules := operation_setting.GroupAccessRulesJSON()
+	t.Cleanup(func() {
+		operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessRulesOptionKey, originalRules)
+	})
+	operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessRulesOptionKey, `[]`)
+	restricted := &model.UserBase{Id: user.Id, Group: "default", AccessRestrictions: `{"denied_groups":["vip"],"denied_models":[]}`}
+	request := func(method, target string, body any, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+		ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, method, target, body, user.Id)
+		restricted.WriteContext(ctx)
+		handler(ctx)
+		return recorder
+	}
+
+	recorder := request(http.MethodPost, "/api/token/", map[string]any{"name": "denied-vip", "expired_time": -1, "unlimited_quota": true, "group": "vip"}, AddToken)
+	assert.JSONEq(t, `{"success":false,"message":"Your account is not allowed to use group vip. Contact the administrator if you need it.",
+		"message_key":"Your account is not allowed to use group {{group}}. Contact the administrator if you need it.","message_params":{"group":"vip"}}`, recorder.Body.String())
+	var count int64
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("name = ?", "denied-vip").Count(&count).Error)
+	assert.Zero(t, count)
+	response := decodeAPIResponse(t, request(http.MethodPost, "/api/token/", map[string]any{"name": "own-group", "expired_time": -1, "unlimited_quota": true, "group": "default"}, AddToken))
+	assert.True(t, response.Success, response.Message)
+
+	var groups struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+		Locked  map[string]any `json:"locked"`
+	}
+	require.NoError(t, common.Unmarshal(request(http.MethodGet, "/api/user/self/groups", nil, GetUserGroups).Body.Bytes(), &groups))
+	require.True(t, groups.Success)
+	assert.Contains(t, groups.Data, "default")
+	assert.NotContains(t, groups.Data, "vip")
+	assert.Empty(t, groups.Locked)
+
+	response = decodeAPIResponse(t, request(http.MethodGet, "/api/token/auto-groups", nil, GetTokenAutoGroups))
+	require.True(t, response.Success, response.Message)
+	var autoGroups struct {
+		Groups []string `json:"groups"`
+	}
+	require.NoError(t, common.Unmarshal(response.Data, &autoGroups))
+	assert.Equal(t, []string{"default"}, autoGroups.Groups)
+}

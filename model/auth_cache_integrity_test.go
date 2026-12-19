@@ -62,7 +62,8 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 			useUserCacheMiniRedis(t)
 
 			user := User{Username: "cache-integrity-user", AffCode: "cache-int", Role: common.RoleCommonUser,
-				Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default", Quota: 100}
+				Status: common.UserStatusEnabled, AuthVersion: 1, Group: "default", Quota: 100,
+				AccessRestrictions: `{"denied_groups":["vip"],"denied_models":["claude"]}`}
 			require.NoError(t, DB.Create(&user).Error)
 			t.Cleanup(func() { assert.NoError(t, db.Unscoped().Delete(&user).Error) })
 			require.NoError(t, populateUserCache(user))
@@ -75,6 +76,7 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 					{"Role": common.RoleRootUser},
 					{"AuthVersion": 99, "Status": common.UserStatusDisabled},
 					{"Group": "admin", "Setting": `{"language":"evil"}`},
+					{"AccessRestrictions": ""},
 				} {
 					require.NoError(t, common.RDB.HSet(t.Context(), getUserCacheKey(user.Id), fields).Err())
 					_, err := cacheGetUserBase(user.Id)
@@ -88,9 +90,11 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 					assert.Equal(t, user.Role, loaded.Role)
 					assert.Equal(t, user.Group, loaded.Group)
 					assert.Equal(t, user.Status, loaded.Status)
+					assert.Equal(t, user.AccessRestrictions, loaded.AccessRestrictions)
 					cached, err := cacheGetUserBase(user.Id)
 					require.NoError(t, err)
 					assert.Equal(t, 30, cached.Quota)
+					assert.Equal(t, user.AccessRestrictions, cached.AccessRestrictions)
 				}
 				require.NoError(t, common.RDB.HSet(t.Context(), getUserCacheKey(user.Id), "Role", common.RoleRootUser).Err())
 				require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Update("group", "paid").Error)

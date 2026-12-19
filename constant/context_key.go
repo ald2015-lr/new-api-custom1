@@ -75,6 +75,10 @@ const (
 	// ContextKeyGroupAccessTopupTotal memoizes the requester's cumulative
 	// top-up within one request.
 	ContextKeyGroupAccessTopupTotal ContextKey = "group_access_topup_total"
+	// ContextKeyUserAccessRestrictions stores the requester's effective
+	// model.UserAccessRestrictions (own group removed); set by
+	// UserBase.WriteContext on every authenticated path.
+	ContextKeyUserAccessRestrictions ContextKey = "user_access_restrictions"
 
 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
 
