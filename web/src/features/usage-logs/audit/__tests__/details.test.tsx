@@ -1434,6 +1434,15 @@ describe('password reset and sign-in protection events', () => {
       'Failed login: invalid request',
     ],
     [
+      'user.login_failed',
+      {
+        method: 'oauth:oidc',
+        identifier: 'root',
+        reason: 'privileged_review_required',
+      },
+      'Failed login as root: sign-in paused for administrator accounts until root reviews the sign-in settings',
+    ],
+    [
       'user.login_2fa_failed',
       { method: 'password', reason: 'invalid_code' },
       'Failed two-factor verification at login: wrong code',

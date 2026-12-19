@@ -9726,6 +9726,7 @@
     "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "Confirmez que les paramètres OIDC, OAuth personnalisé, WeChat, envoi d’e-mails et adresse du serveur sont corrects.",
     "Sign-in settings marked as reviewed": "Paramètres de connexion marqués comme vérifiés",
     "paused for administrator accounts until root reviews the sign-in settings": "suspendu pour les comptes administrateurs jusqu’à ce que root vérifie les paramètres de connexion",
-    "Only root and administrators with model audit access can see this page now.": "Seuls root et les administrateurs ayant accès à l’audit des modèles peuvent voir cette page pour l’instant."
+    "Only root and administrators with model audit access can see this page now.": "Seuls root et les administrateurs ayant accès à l’audit des modèles peuvent voir cette page pour l’instant.",
+    "sign-in paused for administrator accounts until root reviews the sign-in settings": "connexion suspendue pour les comptes administrateurs jusqu’à ce que root vérifie les paramètres de connexion"
   }
 }

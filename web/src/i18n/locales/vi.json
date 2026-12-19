@@ -9726,6 +9726,7 @@
     "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "Hãy xác nhận cài đặt OIDC, OAuth tùy chỉnh, WeChat, gửi email và địa chỉ máy chủ đều chính xác.",
     "Sign-in settings marked as reviewed": "Đã đánh dấu cài đặt đăng nhập là đã kiểm tra",
     "paused for administrator accounts until root reviews the sign-in settings": "tạm dừng gửi tới tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập",
-    "Only root and administrators with model audit access can see this page now.": "Hiện chỉ root và quản trị viên có quyền kiểm định mô hình xem được trang này."
+    "Only root and administrators with model audit access can see this page now.": "Hiện chỉ root và quản trị viên có quyền kiểm định mô hình xem được trang này.",
+    "sign-in paused for administrator accounts until root reviews the sign-in settings": "tạm dừng đăng nhập cho tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập"
   }
 }

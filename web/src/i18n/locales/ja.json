@@ -9726,6 +9726,7 @@
     "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "OIDC、カスタム OAuth、WeChat、メール送信、サーバーアドレスの設定が正しいことを確認してください。",
     "Sign-in settings marked as reviewed": "ログイン設定を確認済みにしました",
     "paused for administrator accounts until root reviews the sign-in settings": "root がログイン設定を確認するまで管理者アカウントへの送信を停止中",
-    "Only root and administrators with model audit access can see this page now.": "現在このページを表示できるのは root と、モデル監査の権限を持つ管理者だけです。"
+    "Only root and administrators with model audit access can see this page now.": "現在このページを表示できるのは root と、モデル監査の権限を持つ管理者だけです。",
+    "sign-in paused for administrator accounts until root reviews the sign-in settings": "root がログイン設定を確認するまで、管理者アカウントのこの方法でのログインを停止中"
   }
 }

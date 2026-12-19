@@ -40,8 +40,9 @@ export const Route = createFileRoute('/_authenticated/redemption-codes/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    // Redemption codes are spendable recharge credentials: a deputy admin
-    // (no redemption:read) is sent away like a common user.
+    // Redemption codes are spendable recharge credentials and stay root's:
+    // an admin root has not granted redemption:read, and every deputy
+    // admin, is sent away like a common user.
     if (
       !auth.user ||
       auth.user.role < ROLE.ADMIN ||

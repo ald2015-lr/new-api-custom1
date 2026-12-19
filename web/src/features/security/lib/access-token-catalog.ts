@@ -23,7 +23,6 @@ import type { AccessTokenCatalog, AccessTokenGroup } from '../api'
 const GROUP_LABELS: Record<AccessTokenGroup, string> = {
   personal: 'Personal',
   admin: 'Administration',
-  system: 'System',
 }
 
 // accessTokenPermissionGroups lists the catalog groups that offer at least one
