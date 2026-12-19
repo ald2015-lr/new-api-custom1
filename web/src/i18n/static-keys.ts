@@ -1879,4 +1879,9 @@ export const STATIC_I18N_KEYS = [
   'Read by a channel test',
   'V5 used up or low, subscription inactive, or read failed',
   'Account read failed',
+  // Responses and settings that belong to another account (response-identity),
+  // and the server's OAuth browser binding (server error code map).
+  "A network intermediary returned another account's data. It was blocked. Please contact the site administrator.",
+  'This page shows data that does not belong to your account, so nothing was saved. Reload the page and try again.',
+  'This authorization was not started in this browser. Please start again from this browser.',
 ] as const

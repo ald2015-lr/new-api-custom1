@@ -94,7 +94,17 @@ interface AuthState {
     pendingLoginVerification: PendingLoginVerification | null
     bootstrapState: AuthBootstrapState
     setBundle: (bundle: AuthBundle) => void
+    /** Test and fixture use only; application code must use updateUser. */
     setUser: (user: AuthUser | null) => void
+    /**
+     * Patch the signed-in user only while it is still user `id`. A patch for
+     * a user who is no longer signed in in this tab is ignored, so a request
+     * that finishes after an account change cannot write the old user back.
+     */
+    updateUser: (
+      id: number,
+      patch: Partial<AuthUser> | ((user: AuthUser) => Partial<AuthUser>)
+    ) => void
     setPendingLoginVerification: (
       pending: PendingLoginVerification | null
     ) => void
@@ -136,6 +146,16 @@ export const useAuthStore = create<AuthState>()((set) => ({
               : null,
         },
       })),
+    updateUser: (id, patch) =>
+      set((state) => {
+        const user = state.auth.user
+        if (!user || user.id !== id) return state
+        const changes = typeof patch === 'function' ? patch(user) : patch
+        return {
+          ...state,
+          auth: { ...state.auth, user: { ...user, ...changes, id } },
+        }
+      }),
     setPendingLoginVerification: (pendingLoginVerification) =>
       set((state) => ({
         ...state,

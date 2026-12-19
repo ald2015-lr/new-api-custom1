@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import axios, { type AxiosRequestConfig } from 'axios'
+import axios, {
+  CanceledError,
+  type AxiosRequestConfig,
+  type InternalAxiosRequestConfig,
+} from 'axios'
 import { t } from 'i18next'
 
 import {
@@ -26,6 +30,11 @@ import {
   refreshAuthentication,
 } from '@/lib/auth-session'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  isSameAuthUserId,
+  readAuthUserId,
+  reportResponseUserMismatch,
+} from '@/lib/response-identity'
 import {
   getServerErrorMessage,
   safeServerErrorMessage,
@@ -42,6 +51,10 @@ declare module 'axios' {
     authRetry?: boolean
     acceptAuthRotation?: boolean
     singleUseAuthorization?: boolean
+    /** The signed-in user whose access token the request carried. */
+    authUserId?: number
+    /** Set on the one cache-busting retry after a response for another user. */
+    identityRetry?: boolean
   }
 }
 
@@ -84,9 +97,66 @@ function redirectToSignIn(): void {
   }
 }
 
+/** The request's params plus a random `_nc`, so no cache can answer them. */
+function cacheBustingParams(
+  params: unknown
+): URLSearchParams | Record<string, unknown> {
+  const token =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  if (params instanceof URLSearchParams) {
+    const next = new URLSearchParams(params)
+    next.set('_nc', token)
+    return next
+  }
+  return { ...(params as Record<string, unknown> | undefined), _nc: token }
+}
+
+function isReadMethod(config: ApiRequestConfig): boolean {
+  const method = (config.method ?? 'get').toLowerCase()
+  return method === 'get' || method === 'head'
+}
+
+/** Cancels a response or replay that belongs to a user this tab no longer is. */
+function accountChanged(config: ApiRequestConfig): CanceledError<unknown> {
+  return new CanceledError(
+    'The signed-in account changed',
+    undefined,
+    config as InternalAxiosRequestConfig
+  )
+}
+
 api.interceptors.response.use(
   (response) => {
     checkServerVersionHeader(response.headers)
+
+    // A response answered for another user (a shared cache replaying it) never
+    // reaches the page. Reads get one cache-busting retry; writes are never
+    // sent again.
+    const echoed = readAuthUserId(response.headers)
+    const sentAs = response.config.authUserId
+    if (
+      sentAs !== undefined &&
+      echoed !== undefined &&
+      !isSameAuthUserId(echoed, sentAs)
+    ) {
+      if (!response.config.identityRetry && isReadMethod(response.config)) {
+        return api.request({
+          ...response.config,
+          identityRetry: true,
+          params: cacheBustingParams(response.config.params),
+        })
+      }
+      throw reportResponseUserMismatch()
+    }
+    if (
+      sentAs !== undefined &&
+      useAuthStore.getState().auth.user?.id !== sentAs
+    ) {
+      // The tab changed account while this was in flight: drop it silently.
+      throw accountChanged(response.config)
+    }
 
     if (response.config.acceptAuthRotation && response.data?.success === true) {
       applyAuthRotation(response.data.data)
@@ -98,6 +168,15 @@ api.interceptors.response.use(
     checkServerVersionHeader(error?.response?.headers)
 
     const config = error?.config as ApiRequestConfig | undefined
+    if (config?.authUserId !== undefined) {
+      const echoed = readAuthUserId(error?.response?.headers)
+      if (
+        echoed !== undefined &&
+        !isSameAuthUserId(echoed, config.authUserId)
+      ) {
+        throw reportResponseUserMismatch()
+      }
+    }
     const skipErrorHandler = config?.skipErrorHandler
     const status = error?.response?.status
 
@@ -106,6 +185,13 @@ api.interceptors.response.use(
         config.authRetry = true
         const outcome = await refreshAuthentication()
         if (outcome.kind === 'authenticated') {
+          // Never replay a request as another user than it was sent as; a
+          // request sent without a token is replayed only when it is a read.
+          const sameUser =
+            config.authUserId === undefined
+              ? isReadMethod(config)
+              : config.authUserId === outcome.bundle.user.id
+          if (!sameUser) throw accountChanged(config)
           const token = useAuthStore.getState().auth.accessToken
           if (token) {
             config.headers = {
@@ -114,6 +200,15 @@ api.interceptors.response.use(
             }
           }
           return api.request(config)
+        }
+
+        if (
+          outcome.kind === 'out_of_sync' &&
+          (outcome.code === 'AUTH_SESSION_MISMATCH' ||
+            outcome.code === 'AUTH_BUNDLE_USER_MISMATCH')
+        ) {
+          // The tab is reloading to show which account the browser holds now.
+          throw accountChanged(config)
         }
 
         if (outcome.kind === 'anonymous' || outcome.kind === 'out_of_sync') {
@@ -153,19 +248,26 @@ api.interceptors.request.use(async (config) => {
   if (config.singleUseAuthorization || config.headers.has('X-Security-Proof')) {
     // Refresh before spending a proof/flow, never by replaying its request.
     config.skipAuthRefresh = true
+    let headers: Record<string, string>
     try {
-      const headers = await getFreshAuthHeaders()
-      for (const [name, value] of Object.entries(headers)) {
-        config.headers.set(name, value)
-      }
+      headers = await getFreshAuthHeaders()
     } catch (error) {
       throw axios.AxiosError.from(error, undefined, config)
     }
+    for (const [name, value] of Object.entries(headers)) {
+      config.headers.set(name, value)
+    }
+    config.authUserId = headers.Authorization
+      ? useAuthStore.getState().auth.user?.id
+      : undefined
     return config
   }
-  const accessToken = useAuthStore.getState().auth.accessToken
-  if (accessToken) {
-    config.headers.Authorization = `Bearer ${accessToken}`
+  const auth = useAuthStore.getState().auth
+  if (auth.accessToken) {
+    config.headers.Authorization = `Bearer ${auth.accessToken}`
+    config.authUserId = auth.user?.id
+  } else {
+    config.authUserId = undefined
   }
   return config
 })
