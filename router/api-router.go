@@ -248,10 +248,17 @@ func SetApiRouter(router *gin.Engine) {
 		for _, route := range taskPluginPermissionRoutes {
 			handlePermissionRoute(taskPluginRoute, route.method, route.path, route.permission, route.handler)
 		}
-		handlePermissionRoute(apiRouter.Group("", middleware.AdminAuth()), http.MethodGet, "/task_plugin_options", authz.TaskPluginBind, controller.GetTaskPluginOptions)
-		// Channel editors read the instances to bind them; changing them is
-		// plugin management, as installing a plugin is.
-		handlePermissionRoute(apiRouter.Group("", middleware.AdminAuth()), http.MethodGet, "/request_plugin/instances", authz.TaskPluginBind, controller.GetRequestPluginInstances)
+		// Channel editors read the plugin options and request processing
+		// instances to bind them (task_plugin:bind), and the Request
+		// processing page reads them to manage the instances (plugin:read):
+		// either permission opens them; instance configs need plugin:read.
+		// Changing the instances is plugin management, as installing a
+		// plugin is. An access token needs the task_plugin:bind scope.
+		pluginReadRoute := apiRouter.Group("", middleware.AdminAuth())
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/task_plugin_options", authz.TaskPluginBind)
+		pluginReadRoute.GET("/task_plugin_options", middleware.RequireAnyPermission(authz.TaskPluginBind, authz.PluginRead), controller.GetTaskPluginOptions)
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/request_plugin/instances", authz.TaskPluginBind)
+		pluginReadRoute.GET("/request_plugin/instances", middleware.RequireAnyPermission(authz.TaskPluginBind, authz.PluginRead), controller.GetRequestPluginInstances)
 		requestPluginRoute := apiRouter.Group("/request_plugin")
 		requestPluginRoute.Use(middleware.AdminAuth())
 		handlePermissionRoute(requestPluginRoute, http.MethodPut, "/instances", authz.PluginWrite, controller.UpdateRequestPluginInstances)
