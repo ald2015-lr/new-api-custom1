@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
 
 import { dryRunTaskPlugin } from '../api'
+import { useCanManagePlugins } from '../hooks/use-can-manage-plugins'
 
 const hooks = [
   'resolveRequest',
@@ -34,6 +35,7 @@ const hooks = [
 
 export function PluginSandbox(props: { pluginKey: string }) {
   const { t } = useTranslation()
+  const canManage = useCanManagePlugins()
   const [hook, setHook] = useState('buildSubmitRequest')
   const [args, setArgs] = useState('[{}]')
   const [output, setOutput] = useState('')
@@ -73,10 +75,12 @@ export function PluginSandbox(props: { pluginKey: string }) {
         title={t('Arguments JSON')}
         value={args}
       />
-      <Button disabled={mutation.isPending} onClick={() => mutation.mutate()}>
-        <Play aria-hidden='true' />
-        {mutation.isPending ? t('Running dry run') : t('Run dry run')}
-      </Button>
+      {canManage && (
+        <Button disabled={mutation.isPending} onClick={() => mutation.mutate()}>
+          <Play aria-hidden='true' />
+          {mutation.isPending ? t('Running dry run') : t('Run dry run')}
+        </Button>
+      )}
       {output && (
         <CodeBlock code={output} language='json' title={t('Dry run result')} />
       )}

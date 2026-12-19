@@ -19,8 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 import { usePluginSiteStore } from '@/stores/plugin-site-store'
 
 import type { MarketplaceInstallTarget } from '../components/marketplace-install-dialog'
@@ -31,6 +33,18 @@ import {
   GITHUB_MARKETPLACE_INDEX_URL,
 } from '../lib/marketplace'
 import type { MarketplaceIndex, MarketplaceSource } from '../types'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 vi.mock('../components/marketplace-install-dialog', () => ({
   MarketplaceInstallDialog: (props: {

@@ -165,6 +165,33 @@ test('an admin without Recharge users and manage plans gets no history log clean
   ).toBeVisible()
 })
 
+test('an admin without Operations: Edit sees the server log files without the cleanup', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: {
+        option: { read: true, write: true },
+        ops: { read: true, write: false },
+        billing: { read: true, write: true },
+      },
+    },
+  })
+  await renderSettings()
+  const server = screen.getByRole('group', { name: 'Server Log Management' })
+
+  expect(
+    await within(server).findByText('Total Log Size', { exact: false })
+  ).toBeVisible()
+  expect(
+    within(server).queryByRole('button', { name: 'Clean Up Log Files' })
+  ).toBeNull()
+  expect(
+    screen.queryByRole('group', { name: 'Clean history logs' })
+  ).not.toBeInTheDocument()
+})
+
 test('confirming a history cleanup starts the task and shows its progress in that module', async () => {
   const user = userEvent.setup()
   vi.spyOn(api, 'post').mockResolvedValue({

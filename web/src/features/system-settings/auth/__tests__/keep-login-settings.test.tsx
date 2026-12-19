@@ -38,11 +38,25 @@ import vietnamese from '@/i18n/locales/vi.json'
 import zhTW from '@/i18n/locales/zh-TW.json'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import type { UpdateOptionRequest } from '../../types'
 import { BasicAuthSection } from '../basic-auth-section'
 import { AuthSettings } from '../index'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 const SWITCH_NAME = 'Keep users signed in after restarts'
 const SAVED_OFF_NOTE =
@@ -334,6 +348,31 @@ describe('Keep users signed in after restarts', () => {
       expect(notes()).toEqual(expected)
     }
   )
+
+  it('shows the settings read-only, without Save Changes, to an admin root left on View but not Edit', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 5,
+      username: 'viewer',
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: { option: { read: true, write: false } },
+      },
+    })
+    await renderAuthPage({
+      KeepLoginAcrossRestartEnabled: 'true',
+      KeepLoginAcrossRestartSource: 'database',
+    })
+
+    expect(
+      await screen.findByRole('switch', { name: SWITCH_NAME })
+    ).toBeChecked()
+    expect(
+      screen.getByText('You can view these settings but not change them.')
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Save Changes' })
+    ).not.toBeInTheDocument()
+  })
 
   it('shows the next-restart note only once turning it off is saved, through the settings page', async () => {
     const user = userEvent.setup()

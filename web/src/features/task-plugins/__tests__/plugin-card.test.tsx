@@ -23,12 +23,27 @@ import {
 } from '@tanstack/react-table'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { MarketplacePluginCard } from '../components/marketplace-plugin-card'
 import { PluginCard } from '../components/plugin-card'
 import type { PluginKind } from '../lib/plugin-kinds'
 import type { TaskPluginListItem } from '../types'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 // @lobehub/icons transitively imports @emoji-mart JSON assets that vitest's
 // externalized ESM loader rejects. Icon rendering is irrelevant to the card

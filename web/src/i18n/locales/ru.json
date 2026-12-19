@@ -9732,6 +9732,8 @@
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Не удалось сохранить настройку {{key}}: в таблице options уже есть строка {{stored}}, которую база данных считает тем же ключом",
     "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Для подсчёта отключаемых аккаунтов нужно право «Просмотр пополнений», поэтому число не показано. Сохранение всё равно может сразу отключить много аккаунтов.",
     "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "Пользователи видят страницу, только пока включены аудиты моделей. Root и администраторы с доступом к аудиту моделей видят её всегда.",
-    "Upstream diagnostics": "Диагностика вышестоящего сервиса"
+    "Upstream diagnostics": "Диагностика вышестоящего сервиса",
+    "You can view these settings but not change them.": "Вы можете просматривать эти настройки, но не изменять их.",
+    "You can view model audits but not change them. Changes need Model audit: Edit.": "Вы можете просматривать аудиты моделей, но не изменять их. Для изменений нужно право «Аудит моделей: Редактировать»."
   }
 }

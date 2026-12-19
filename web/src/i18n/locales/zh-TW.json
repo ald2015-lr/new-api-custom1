@@ -9732,6 +9732,8 @@
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "無法儲存設定 {{key}}：options 表中已有記錄 {{stored}}，資料庫會把它當作同一個鍵",
     "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "統計會被停用的帳號數量需要「檢視儲值記錄」權限，因此不顯示數量。儲存後仍可能一次停用大量帳號。",
     "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "僅在模型審計開啟時使用者才能看到該頁面。Root 和有模型審計權限的管理員始終可以看到。",
-    "Upstream diagnostics": "上游診斷"
+    "Upstream diagnostics": "上游診斷",
+    "You can view these settings but not change them.": "你可以檢視這些設定，但不能修改。",
+    "You can view model audits but not change them. Changes need Model audit: Edit.": "你可以檢視模型審計，但不能修改。修改需要「模型審計：編輯」權限。"
   }
 }

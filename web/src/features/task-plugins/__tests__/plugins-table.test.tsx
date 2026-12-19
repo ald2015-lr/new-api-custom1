@@ -20,17 +20,31 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Toaster } from 'sonner'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import {
   MODEL_PRICING_ISSUES_QUERY_KEY,
   type ModelPricingIssue,
 } from '@/features/system-settings/models/pricing-issues'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { PluginsTable } from '../components/plugins-table'
 import { COMMUNITY_MARKETPLACE_INDEX_URL } from '../lib/marketplace'
 import type { TaskPluginListItem } from '../types'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 vi.mock('@/lib/lobe-icon', () => ({ getLobeIcon: () => null }))
 
@@ -143,6 +157,29 @@ test.each([
     ).toHaveAttribute('aria-checked', String(!enabled))
   }
 )
+
+test('an admin without Plugins: Edit gets the switch disabled and no change actions in the row menu', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: { plugin: { read: true, write: false } },
+    },
+  })
+  const user = userEvent.setup()
+  const toggle = renderPlugins(true, 'table')
+
+  expect(toggle).toHaveAttribute('aria-disabled', 'true')
+  await user.click(screen.getAllByRole('button', { name: 'Open menu' })[0])
+  expect(await screen.findByRole('menuitem', { name: 'Details' })).toBeVisible()
+  expect(
+    screen.queryByRole('menuitem', { name: 'Upload new version' })
+  ).toBeNull()
+  expect(
+    screen.queryByRole('menuitem', { name: 'Delete active custom version' })
+  ).toBeNull()
+})
 
 test('keyboard toggle opens confirmation and Escape cancels without a request', async () => {
   const user = userEvent.setup()

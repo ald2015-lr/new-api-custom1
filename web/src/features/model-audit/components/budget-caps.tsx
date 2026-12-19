@@ -41,6 +41,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
 import { MAX_DAILY_BUDGET_USD, OPTION_KEYS } from '../constants'
+import { useCanWriteModelAudit } from '../hooks/use-can-write-model-audit'
 import { modelAuditKeys, useBudget } from '../hooks/use-model-audit'
 import { formatUsd } from '../lib/format'
 import type { BudgetResponse } from '../types'
@@ -94,6 +95,7 @@ function todaySpend(budget: BudgetResponse, pool: string) {
  */
 export function BudgetCaps() {
   const { t, i18n } = useTranslation()
+  const canWrite = useCanWriteModelAudit()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const budgetQuery = useBudget()
@@ -241,7 +243,9 @@ export function BudgetCaps() {
             <Button
               type='submit'
               size='sm'
-              disabled={!form.formState.isDirty || updateOption.isPending}
+              disabled={
+                !canWrite || !form.formState.isDirty || updateOption.isPending
+              }
             >
               {t('Save')}
             </Button>

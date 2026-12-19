@@ -9732,6 +9732,8 @@
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Không thể lưu cài đặt {{key}}: bảng options đã có dòng {{stored}}, mà cơ sở dữ liệu coi là cùng một khóa",
     "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Việc đếm số tài khoản bị vô hiệu hóa cần quyền «Xem lịch sử nạp tiền», nên số lượng không được hiển thị. Lưu vẫn có thể vô hiệu hóa nhiều tài khoản cùng lúc.",
     "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "Người dùng chỉ thấy trang khi kiểm định mô hình đang bật. Root và quản trị viên có quyền kiểm định mô hình luôn thấy trang.",
-    "Upstream diagnostics": "Chẩn đoán thượng nguồn"
+    "Upstream diagnostics": "Chẩn đoán thượng nguồn",
+    "You can view these settings but not change them.": "Bạn có thể xem các cài đặt này nhưng không thể thay đổi.",
+    "You can view model audits but not change them. Changes need Model audit: Edit.": "Bạn có thể xem kiểm định mô hình nhưng không thể thay đổi. Thay đổi cần quyền «Kiểm định mô hình: Chỉnh sửa»."
   }
 }

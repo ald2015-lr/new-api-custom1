@@ -48,6 +48,7 @@ import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import { PluginScopeSummary } from '@/features/task-plugins/components/plugin-scope-summary'
 import { RequestPluginDryRunDialog } from '@/features/task-plugins/components/request-plugin-dry-run-dialog'
 import { RequestPluginInstanceEditor } from '@/features/task-plugins/components/request-plugin-instance-editor'
+import { useCanManagePlugins } from '@/features/task-plugins/hooks/use-can-manage-plugins'
 import { localizedPluginName } from '@/features/task-plugins/lib/plugin-name'
 import { pluginScopeNeedsReview } from '@/features/task-plugins/lib/plugin-scope'
 import {
@@ -115,7 +116,10 @@ export function RequestProcessing() {
   }
   const groups = groupsQuery.data?.data ?? []
   const models = modelsQuery.data?.data ?? []
-  const busy = listMutation.isPending || editorMutation.isPending
+  // Changing the instances needs plugin:write; without it the list is shown
+  // with every change control disabled.
+  const canManage = useCanManagePlugins()
+  const busy = !canManage || listMutation.isPending || editorMutation.isPending
 
   const move = (index: number, offset: -1 | 1) => {
     const next = [...instances]
@@ -315,21 +319,25 @@ export function RequestProcessing() {
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           <NodeSyncIndicator topics={['options']} />
-          <Button
-            variant='outline'
-            disabled={!instancesQuery.isSuccess}
-            onClick={() => setDryRunOpen(true)}
-          >
-            <Play aria-hidden='true' />
-            {t('Dry run')}
-          </Button>
-          <Button
-            disabled={!instancesQuery.isSuccess || busy}
-            onClick={() => openEditor('new')}
-          >
-            <Plus aria-hidden='true' />
-            {t('Add')}
-          </Button>
+          {canManage && (
+            <>
+              <Button
+                variant='outline'
+                disabled={!instancesQuery.isSuccess}
+                onClick={() => setDryRunOpen(true)}
+              >
+                <Play aria-hidden='true' />
+                {t('Dry run')}
+              </Button>
+              <Button
+                disabled={!instancesQuery.isSuccess || busy}
+                onClick={() => openEditor('new')}
+              >
+                <Plus aria-hidden='true' />
+                {t('Add')}
+              </Button>
+            </>
+          )}
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
           <div className='space-y-4'>

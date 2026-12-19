@@ -9732,6 +9732,8 @@
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "設定 {{key}} を保存できません。options テーブルには、データベースが同じキーとみなす行 {{stored}} が既にあります",
     "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "無効化されるアカウント数の集計には「チャージ記録の表示」が必要なため、件数は表示されません。保存すると多数のアカウントが一度に無効化される可能性があります。",
     "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "ユーザーがこのページを表示できるのはモデル監査が有効な間だけです。Root とモデル監査の権限を持つ管理者は常に表示できます。",
-    "Upstream diagnostics": "上流診断"
+    "Upstream diagnostics": "上流診断",
+    "You can view these settings but not change them.": "これらの設定は表示できますが、変更はできません。",
+    "You can view model audits but not change them. Changes need Model audit: Edit.": "モデル監査は表示できますが、変更はできません。変更には「モデル監査：編集」が必要です。"
   }
 }

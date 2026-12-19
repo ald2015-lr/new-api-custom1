@@ -36,17 +36,31 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
 import { Route as ModelsRoute } from '@/routes/_authenticated/system-settings/models/$section'
 import { Route as OperationsRoute } from '@/routes/_authenticated/system-settings/operations/$section'
 import { Route as PoliciesRoute } from '@/routes/_authenticated/system-settings/request-policies/$section'
 import { Route as PolicyIndexRoute } from '@/routes/_authenticated/system-settings/request-policies/index'
 import { Route as SecurityRoute } from '@/routes/_authenticated/system-settings/security/$section'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { RequestPolicies } from '..'
 import {
   defaultRequestPolicySettings,
   type RequestPolicySettings,
 } from '../defaults'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 type PolicyBeforeLoad = (context: { params: { section: string } }) => void
 

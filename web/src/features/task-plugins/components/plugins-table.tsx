@@ -45,6 +45,7 @@ import {
   setTaskPluginStatus,
   TaskPluginUsageError,
 } from '../api'
+import { useCanManagePlugins } from '../hooks/use-can-manage-plugins'
 import {
   COMMUNITY_MARKETPLACE_INDEX_URL,
   fetchMarketplaceIndex,
@@ -80,6 +81,7 @@ type PluginsTableProps = {
 
 export function PluginsTable(props: PluginsTableProps) {
   const { t, i18n } = useTranslation()
+  const canManage = useCanManagePlugins()
   const queryClient = useQueryClient()
   const [deleteTarget, setDeleteTarget] = useState<TaskPluginListItem | null>(
     null
@@ -311,7 +313,7 @@ export function PluginsTable(props: PluginsTableProps) {
               key: row.original.meta.key,
             })}
             checked={row.original.enabled}
-            disabled={statusMutation.isPending}
+            disabled={!canManage || statusMutation.isPending}
             onCheckedChange={(checked) => {
               setStatusConfirmation({
                 plugin: row.original,
@@ -371,26 +373,30 @@ export function PluginsTable(props: PluginsTableProps) {
                 <Eye />
                 {t('Details')}
               </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => props.onUpload(row.original.meta.key)}
-              >
-                <Upload />
-                {t('Upload new version')}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={row.original.source === 'factory'}
-                variant='destructive'
-                onClick={() => setDeleteTarget(row.original)}
-              >
-                <Trash2 />
-                {t('Delete active custom version')}
-              </DropdownMenuItem>
+              {canManage && (
+                <>
+                  <DropdownMenuItem
+                    onClick={() => props.onUpload(row.original.meta.key)}
+                  >
+                    <Upload />
+                    {t('Upload new version')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={row.original.source === 'factory'}
+                    variant='destructive'
+                    onClick={() => setDeleteTarget(row.original)}
+                  >
+                    <Trash2 />
+                    {t('Delete active custom version')}
+                  </DropdownMenuItem>
+                </>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         ),
       },
     ],
-    [communityIndex, i18n.language, props, statusMutation, t]
+    [canManage, communityIndex, i18n.language, props, statusMutation, t]
   )
   const plugins = pluginsQuery.data
   const kindCounts = useMemo(

@@ -25,9 +25,11 @@ import {
 } from '@tanstack/react-router'
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { ROLE } from '@/lib/roles'
 import { Route as SectionRoute } from '@/routes/_authenticated/model-audit/$section'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { QuickCheckCostDialog } from '../components/quick-check-cost-dialog'
 import { QuickCheckDetailDialog } from '../components/quick-check-detail-dialog'
@@ -50,6 +52,18 @@ import {
   refused,
   renderWithClient,
 } from './fixtures'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 const ESTIMATE_CHANGED = 'The estimate changed to {{amount}} USD; confirm again'
 

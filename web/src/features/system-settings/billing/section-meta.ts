@@ -103,3 +103,18 @@ export const BILLING_SECTION_IDS = billingMeta.sectionIds
 export const BILLING_DEFAULT_SECTION = billingMeta.defaultSection
 export const getBillingSectionNavItems = billingMeta.getSectionNavItems
 export const resolveBillingSection = billingMeta.resolveAllowedSection
+
+/**
+ * What saving a billing section needs besides option:write: the payment
+ * gateway needs payment_gateway:write, the other sections billing:write, as
+ * the server checks per option key.
+ */
+export function billingSectionWritePermission(sectionId: string) {
+  return {
+    resource:
+      sectionId === 'payment'
+        ? ADMIN_PERMISSION_RESOURCES.PAYMENT_GATEWAY
+        : ADMIN_PERMISSION_RESOURCES.BILLING,
+    action: ADMIN_PERMISSION_ACTIONS.WRITE,
+  }
+}

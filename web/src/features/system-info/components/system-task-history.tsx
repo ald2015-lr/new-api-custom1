@@ -37,8 +37,14 @@ import type {
   SystemTask,
   SystemTaskFilters,
 } from '@/features/system-settings/types'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { deleteSystemTaskHistory } from '../api'
 import { SYSTEM_TASK_TYPE_LABEL } from '../constants'
@@ -49,6 +55,13 @@ const HISTORY_QUERY_KEY = ['system-info', 'system-tasks', 'history']
 
 export function SystemTaskHistory(props: { activeRefreshAt: number }) {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
+  // Cleaning the history needs ops:write; viewing it needs ops:read.
+  const canClean = holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.OPS,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const queryClient = useQueryClient()
   const [filters, setFilters] = useState<
     Pick<SystemTaskFilters, 'type' | 'status'>
@@ -180,19 +193,21 @@ export function SystemTaskHistory(props: { activeRefreshAt: number }) {
           </>
         }
         preActions={
-          <Button
-            variant='destructive'
-            size='sm'
-            disabled={
-              historyQuery.isFetching ||
-              historyQuery.isError ||
-              !historyQuery.data?.total ||
-              cleanupMutation.isPending
-            }
-            onClick={() => setCleanupOpen(true)}
-          >
-            {t('Clean task history')}
-          </Button>
+          canClean && (
+            <Button
+              variant='destructive'
+              size='sm'
+              disabled={
+                historyQuery.isFetching ||
+                historyQuery.isError ||
+                !historyQuery.data?.total ||
+                cleanupMutation.isPending
+              }
+              onClick={() => setCleanupOpen(true)}
+            >
+              {t('Clean task history')}
+            </Button>
+          )
         }
       />
       <div aria-busy={historyQuery.isFetching}>

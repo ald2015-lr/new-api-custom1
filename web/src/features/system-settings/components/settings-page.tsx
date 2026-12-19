@@ -22,6 +22,14 @@ import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
 import { SectionPageLayout } from '@/components/layout'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  type AdminPermissionRequirement,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { useSystemOptions, getOptionValue } from '../hooks/use-system-options'
 import type { SystemOption } from '../types'
@@ -49,11 +57,19 @@ type SettingsPageProps<
     settings: TSettings,
     raw: SystemOption[] | undefined
   ) => TSettings
+  /**
+   * The permission a section needs to be saved besides option:write (billing
+   * sections need billing:write, the payment gateway payment_gateway:write).
+   */
+  getSectionWritePermission?: (
+    sectionId: TSectionId
+  ) => AdminPermissionRequirement | undefined
 }
 
 type SettingsPageFrameProps = {
   title: ReactNode
   children: ReactNode
+  readOnly?: boolean
 }
 
 function SettingsPageFrame(props: SettingsPageFrameProps) {
@@ -66,6 +82,7 @@ function SettingsPageFrame(props: SettingsPageFrameProps) {
     <SettingsPageProvider
       actionsContainer={actionsContainer}
       titleStatusContainer={titleStatusContainer}
+      readOnly={props.readOnly}
     >
       <SectionPageLayout>
         <SectionPageLayout.Title>
@@ -110,13 +127,28 @@ export function SettingsPage<
   extraArgs,
   loadingMessage = 'Loading settings...',
   resolveSettings,
+  getSectionWritePermission,
 }: SettingsPageProps<TSettings, TSectionId, TExtraArgs>) {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
   const { data, isLoading, isError, refetch } = useSystemOptions()
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const params = useParams({ from: routePath as any })
   const activeSection = (params?.section ?? defaultSection) as TSectionId
   const sectionMeta = getSectionMeta(activeSection)
+  const writePermission = getSectionWritePermission?.(activeSection)
+  const readOnly =
+    !holdsAdminPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.OPTION,
+      ADMIN_PERMISSION_ACTIONS.WRITE
+    ) ||
+    (writePermission !== undefined &&
+      !holdsAdminPermission(
+        user,
+        writePermission.resource,
+        writePermission.action
+      ))
 
   const settings = useMemo(() => {
     const baseSettings = getOptionValue(
@@ -156,7 +188,14 @@ export function SettingsPage<
   )
 
   return (
-    <SettingsPageFrame title={t(sectionMeta.titleKey)}>
+    <SettingsPageFrame title={t(sectionMeta.titleKey)} readOnly={readOnly}>
+      {readOnly && (
+        <Alert>
+          <AlertDescription>
+            {t('You can view these settings but not change them.')}
+          </AlertDescription>
+        </Alert>
+      )}
       {sectionContent}
     </SettingsPageFrame>
   )

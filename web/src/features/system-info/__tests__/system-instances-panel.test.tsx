@@ -215,3 +215,19 @@ test('the System Info page title does not mark the page as root only', async () 
   ).toBeVisible()
   expect(screen.queryByText('Root')).toBeNull()
 })
+
+test('an admin without Operations: Edit sees stale instances without delete actions', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: { admin_permissions: { ops: { read: true, write: false } } },
+  })
+  renderPanel()
+
+  expect(await screen.findByText('node-d')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Delete all stale' })).toBeNull()
+  expect(
+    screen.queryByRole('button', { name: 'Delete stale instance' })
+  ).toBeNull()
+})
