@@ -262,6 +262,14 @@ func CreateCustomOAuthProvider(c *gin.Context) {
 		AccessDeniedMessage:   req.AccessDeniedMessage,
 	}
 
+	// A provider an admin configures decides who its sign-ins are, so it
+	// waits for root's review before it signs anyone in as an administrator.
+	if c.GetInt("role") < common.RoleRootUser {
+		if err := holdPrivilegedSignIns(c); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	if err := model.CreateCustomOAuthProvider(provider); err != nil {
 		common.ApiError(c, err)
 		return
@@ -388,6 +396,12 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 		provider.AccessDeniedMessage = *req.AccessDeniedMessage
 	}
 
+	if c.GetInt("role") < common.RoleRootUser {
+		if err := holdPrivilegedSignIns(c); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	if err := model.UpdateCustomOAuthProvider(provider); err != nil {
 		common.ApiError(c, err)
 		return

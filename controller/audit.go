@@ -163,6 +163,13 @@ func recordManageAudit(c *gin.Context, action string, params map[string]any) {
 // recordManageAuditFor 记录一条管理审计日志，日志归属于操作者；targetUserId
 // 只表示被操作用户，用于在结构化参数中保留目标上下文。
 func recordManageAuditFor(c *gin.Context, targetUserId int, action string, params map[string]any) {
+	recordManageAuditRow(c, targetUserId, action, params)
+	markAuditLogged(c)
+}
+
+// recordManageAuditRow 写一条管理审计日志但不标记请求已留痕：用于 handler 顺带
+// 引起的另一项变更，请求本身仍由鉴权链路的兜底审计记录。
+func recordManageAuditRow(c *gin.Context, targetUserId int, action string, params map[string]any) {
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -171,7 +178,6 @@ func recordManageAuditFor(c *gin.Context, targetUserId int, action string, param
 		params["target_user_id"] = targetUserId
 	}
 	model.RecordOperationAuditLog(operatorUserId, c.GetInt("role"), auditContentEN(action, params), c.ClientIP(), action, params, auditOperatorInfo(c), nil, c)
-	markAuditLogged(c)
 }
 
 // recordUserSecurityAudit 记录普通用户自己的安全敏感操作（如 passkey 绑定/解绑）。

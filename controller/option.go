@@ -63,6 +63,9 @@ const (
 	optionAreaModelAudit
 	// optionAreaPlugin: task plugin and request processing settings, plugin.
 	optionAreaPlugin
+	// optionAreaRootOnly: the privileged sign-in review hold, which only
+	// root clears (any option reader may see it).
+	optionAreaRootOnly
 )
 
 // billingOptionKeys and billingOptionKeyPrefixes are the keys the Billing &
@@ -82,11 +85,24 @@ var (
 		"group_ratio_setting.", "billing_setting.", "tool_price_setting.",
 	}
 	pluginOptionKeys = []string{"TaskPluginEnabled", setting.TaskPluginMarketplaceSourcesKey, setting.TaskPluginDisabledFactoryKeysKey}
+	// privilegedSignInTrustOptionKeys are what OIDC and WeChat sign-ins and
+	// the password reset link trust: the identity endpoints and their
+	// secrets, mail delivery and ServerAddress. A change by an actor below
+	// root turns the privileged sign-in review hold on (holdPrivilegedSignIns).
+	privilegedSignInTrustOptionKeys = []string{
+		"oidc.client_id", "oidc.client_secret", "oidc.well_known", "oidc.authorization_endpoint", "oidc.token_endpoint", "oidc.user_info_endpoint",
+		"WeChatServerAddress", "WeChatServerToken",
+		"EmailProvider", "SMTPServer", "SMTPPort", "SMTPAccount", "SMTPFrom", "SMTPToken", "SMTPSSLEnabled", "SMTPStartTLSEnabled",
+		"SMTPInsecureSkipVerify", "SMTPForceAuthLogin", "ResendApiKey", "ResendFrom",
+		"ServerAddress",
+	}
 )
 
 // optionKeyArea returns the area of an option key.
 func optionKeyArea(key string) optionArea {
 	switch {
+	case key == model.PrivilegedSignInReviewOptionKey:
+		return optionAreaRootOnly
 	case key == "payment_setting.compliance_confirmed" || key == "payment_setting.compliance_terms_version":
 		return optionAreaPaymentStatus
 	case model.IsPaymentGatewayOptionKey(key):
@@ -106,11 +122,13 @@ func optionKeyArea(key string) optionArea {
 // once per request from one capability matrix (a single deputy lookup),
 // before OptionMapRWMutex is taken.
 type optionAccess struct {
+	root    bool
 	allowed authz.PermissionsMap
 }
 
 func newOptionAccess(c *gin.Context) optionAccess {
-	return optionAccess{allowed: authz.Capabilities(c.GetInt("id"), c.GetInt("role"))}
+	role := c.GetInt("role")
+	return optionAccess{root: role >= common.RoleRootUser, allowed: authz.Capabilities(c.GetInt("id"), role)}
 }
 
 func (access optionAccess) can(permission authz.Permission) bool {
@@ -141,6 +159,8 @@ func (access optionAccess) canWrite(key string) bool {
 		return access.can(authz.ModelAuditWrite)
 	case optionAreaPlugin:
 		return access.can(authz.PluginWrite)
+	case optionAreaRootOnly:
+		return access.root
 	}
 	return true
 }
@@ -341,7 +361,11 @@ func UpdateOption(c *gin.Context) {
 	// The area check comes before any validation with side effects; a
 	// refused key stores nothing.
 	if !newOptionAccess(c).canWrite(option.Key) {
-		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		message := common.NewMessage("Unauthorized, insufficient privileges")
+		if optionKeyArea(option.Key) == optionAreaRootOnly {
+			message = common.NewMessage("Only root can change this setting")
+		}
+		common.ApiErrorStatus(c, http.StatusForbidden, message)
 		return
 	}
 	switch option.Value.(type) {
@@ -588,18 +612,38 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	}
+	// A change below root to what privileged sign-ins trust is saved
+	// together with the review hold, in one transaction, so it never takes
+	// effect without the hold.
+	value := option.Value.(string)
+	values := map[string]string{option.Key: value}
+	common.OptionMapRWMutex.RLock()
+	trustChanged := slices.Contains(privilegedSignInTrustOptionKeys, option.Key) && common.OptionMap[option.Key] != value
+	alreadyHeld := common.OptionMap[model.PrivilegedSignInReviewOptionKey] == "true"
+	common.OptionMapRWMutex.RUnlock()
+	holdSignIns := trustChanged && c.GetInt("role") < common.RoleRootUser
+	if holdSignIns {
+		values[model.PrivilegedSignInReviewOptionKey] = "true"
+	}
 	if model.IsPasskeyDomainOption(option.Key) {
-		change, updateErr := model.UpdatePasskeyDomainOptions(map[string]string{option.Key: option.Value.(string)}, false, "")
+		change, updateErr := model.UpdatePasskeyDomainOptions(values, false, "")
 		if updateErr != nil {
 			writePasskeyDomainSettingsError(c, updateErr)
 			recordPasskeyDomainAudit(c, change, false, updateErr)
 			return
 		}
 		recordPasskeyDomainAudit(c, change, false, nil)
+		if holdSignIns && !alreadyHeld {
+			recordManageAuditRow(c, 0, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
+		}
 		common.ApiSuccess(c, change)
 		return
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if holdSignIns {
+		err = model.UpdateOptionsBulk(values)
+	} else {
+		err = model.UpdateOption(option.Key, value)
+	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
 			writeSecurityOperationError(c, err)
@@ -612,6 +656,9 @@ func UpdateOption(c *gin.Context) {
 	recordManageAudit(c, "option.update", map[string]any{
 		"key": option.Key,
 	})
+	if holdSignIns && !alreadyHeld {
+		recordManageAudit(c, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

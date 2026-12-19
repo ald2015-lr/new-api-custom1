@@ -331,6 +331,10 @@ func SendPasswordResetEmail(c *gin.Context) {
 		// is this one; anything else gets no mail.
 		logger.LogWarn(c.Request.Context(), common.LogText("skip password reset email for %s: the stored address differs", email))
 		request.outcome, request.detail = "send_failed", "lookup_error"
+	case err == nil && privilegedSignInPaused(user):
+		// No mail to an administrator or root while root has not reviewed
+		// the mail and sign-in settings; the answer is the usual success.
+		request.user, request.outcome = user, "privileged_review_required"
 	case err == nil:
 		// The link is stored for the account and mailed to the address on file.
 		sendPasswordResetLink(c, user, &request)

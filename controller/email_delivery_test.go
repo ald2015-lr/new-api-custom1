@@ -167,6 +167,9 @@ func TestEmailProviderOptionRejectsInvalidValues(t *testing.T) {
 			response := httptest.NewRecorder()
 			context, _ := gin.CreateTestContext(response)
 			context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+			// Root's save: an admin's change to mail delivery would also turn
+			// the privileged sign-in review hold on.
+			context.Set("role", common.RoleRootUser)
 			UpdateOption(context)
 			assert.Contains(t, response.Body.String(), `"success":false`)
 			assert.Contains(t, response.Body.String(), `"message_key":"Email sending method must be SMTP or Resend"`)
@@ -188,6 +191,7 @@ func TestEmailProviderCannotActivateIncompleteResend(t *testing.T) {
 			response := httptest.NewRecorder()
 			context, _ := gin.CreateTestContext(response)
 			context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(`{"key":"EmailProvider","value":"resend"}`))
+			context.Set("role", common.RoleRootUser)
 			require.NotPanics(t, func() { UpdateOption(context) }, "invalid activation must fail before accessing storage")
 			assert.Contains(t, response.Body.String(), `"success":false`)
 			assert.Contains(t, response.Body.String(), `"message_key":"Resend `)
@@ -227,6 +231,9 @@ func TestResendSettingsChangesKeepActiveDeliveryWorking(t *testing.T) {
 			response := httptest.NewRecorder()
 			context, _ := gin.CreateTestContext(response)
 			context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+			// Root's save: an admin's change to mail delivery would also turn
+			// the privileged sign-in review hold on.
+			context.Set("role", common.RoleRootUser)
 			UpdateOption(context)
 			if test.saved {
 				assert.Contains(t, response.Body.String(), `"success":true`)

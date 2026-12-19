@@ -136,6 +136,43 @@ func recordPasswordResetAudit(c *gin.Context, user *model.User, reason string, p
 	recordAuthGuardAudit(c, user, action, params, other, reason == "")
 }
 
+// privilegedSignInPaused reports whether the privileged sign-in review hold
+// applies to user: while it is on (common.PrivilegedSignInReviewRequired),
+// accounts with the admin role or higher get no OIDC, custom OAuth or WeChat
+// sign-in and no password reset email. Those sign-ins trust an identity
+// endpoint and the reset link trusts mail delivery and ServerAddress, which
+// admins may change, so a change by an admin waits for root's review before
+// it can reach root or another administrator.
+func privilegedSignInPaused(user *model.User) bool {
+	return common.PrivilegedSignInReviewRequired && user != nil && user.Role >= common.RoleAdminUser
+}
+
+// refusePausedPrivilegedSignIn answers a sign-in the hold refused, without a
+// session, and writes its user.login_failed row (reason
+// privileged_review_required) to the account.
+func refusePausedPrivilegedSignIn(c *gin.Context, user *model.User) {
+	method := loginMethodFromContext(c)
+	params := map[string]any{"method": method, "reason": "privileged_review_required"}
+	newAuditTypedValue(user.Username, auditIdentifierMaxRunes, true).apply("identifier", params)
+	recordAuthGuardAudit(c, user, "user.login_failed", params, model.AuditOther{LoginMethod: method, UserAgent: c.Request.UserAgent()}, false)
+	common.ApiErrorT(c, "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings")
+}
+
+// holdPrivilegedSignIns turns the privileged sign-in review hold on, for a
+// change by an actor below root that the hold covers (a custom OAuth
+// provider). Its audit row leaves the request's own fallback audit row in
+// place.
+func holdPrivilegedSignIns(c *gin.Context) error {
+	if common.PrivilegedSignInReviewRequired {
+		return nil
+	}
+	if err := model.UpdateOption(model.PrivilegedSignInReviewOptionKey, "true"); err != nil {
+		return err
+	}
+	recordManageAuditRow(c, 0, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
+	return nil
+}
+
 // recordAuthGuardAudit writes a login-category row of this feature. The row
 // belongs to the account when it names one, else to no user with the common
 // user role (a valid role, so administrators see the row).

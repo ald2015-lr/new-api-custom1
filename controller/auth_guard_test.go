@@ -1553,3 +1553,135 @@ func TestAuthGuardAuditVisibilityMaskingAndFilters(t *testing.T) {
 		assert.Equal(t, "Invalid audit filters", response.Message, filter)
 	}
 }
+
+// While the privileged sign-in review hold is on, a reset request for an
+// administrator or root address gets the usual success but no mail (outcome
+// privileged_review_required); a common user's address still gets its mail,
+// and so does root once the hold is off.
+func TestPasswordResetIsHeldForPrivilegedAccounts(t *testing.T) {
+	env := setupAuthGuardTest(t)
+	mailbox := newSecurityMailbox(t)
+	common.PasswordResetEmailLimitEnabled = false
+	previousHold := common.PrivilegedSignInReviewRequired
+	t.Cleanup(func() { common.PrivilegedSignInReviewRequired = previousHold })
+	root := createAuthGuardUser(t, env.db, "held-root", "root@example.com", common.RoleRootUser)
+	admin := createAuthGuardUser(t, env.db, "held-admin", "admin@example.com", common.RoleAdminUser)
+	createAuthGuardUser(t, env.db, "held-member", "member@example.com", common.RoleCommonUser)
+
+	common.PrivilegedSignInReviewRequired = true
+	for _, account := range []*model.User{root, admin} {
+		response := env.requestReset(account.Email, solvedCaptcha())
+		assert.JSONEq(t, `{"success":true,"message":""}`, response.Body.String(), account.Username)
+		assert.Zero(t, mailCount(mailbox, account.Email), account.Username)
+		row := lastAuthGuardAudit(t, "user.password_reset_request")
+		assert.Equal(t, map[string]any{"email": account.Email, "outcome": "privileged_review_required"}, row.Params, account.Username)
+		assert.Equal(t, account.Id, row.UserId)
+		assert.False(t, row.Success)
+		var links int64
+		require.NoError(t, env.db.Model(&model.PasswordResetToken{}).Where("user_id = ?", account.Id).Count(&links).Error)
+		assert.Zero(t, links, "no link is issued for %s", account.Username)
+	}
+	response := env.requestReset("member@example.com", solvedCaptcha())
+	assert.JSONEq(t, `{"success":true,"message":""}`, response.Body.String())
+	assert.Equal(t, 1, mailCount(mailbox, "member@example.com"))
+
+	common.PrivilegedSignInReviewRequired = false
+	env.requestReset(root.Email, solvedCaptcha())
+	assert.Equal(t, 1, mailCount(mailbox, root.Email))
+	assert.Equal(t, "sent", lastAuthGuardAudit(t, "user.password_reset_request").Params["outcome"])
+}
+
+// While the hold is on, OIDC, custom OAuth and WeChat sign-ins that resolve
+// to root or an administrator are refused without a session; a provider an
+// admin cannot repoint (a fixed-endpoint provider such as GitHub) and a
+// common user's sign-in are unaffected, and everything works once root
+// clears the hold.
+func TestOAuthSignInIntoPrivilegedAccountsIsHeld(t *testing.T) {
+	env := setupAuthGuardTest(t)
+	previousHold := common.PrivilegedSignInReviewRequired
+	t.Cleanup(func() { common.PrivilegedSignInReviewRequired = previousHold })
+	root := createAuthGuardUser(t, env.db, "oauth-root", "oauth-root@example.com", common.RoleRootUser)
+	admin := createAuthGuardUser(t, env.db, "oauth-admin", "oauth-admin@example.com", common.RoleAdminUser)
+	member := createAuthGuardUser(t, env.db, "oauth-member", "oauth-member@example.com", common.RoleCommonUser)
+	for _, user := range []*model.User{root, admin, member} {
+		require.NoError(t, env.db.Model(user).Updates(map[string]any{"oidc_id": "oidc-" + user.Username, "wechat_id": "wechat-" + user.Username}).Error)
+		require.NoError(t, env.db.Create(&model.UserOAuthBinding{UserId: user.Id, ProviderId: 77, ProviderUserId: "custom-" + user.Username}).Error)
+	}
+
+	// One identity provider for every flow: the code names the account.
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/token":
+			require.NoError(t, r.ParseForm())
+			_, _ = w.Write([]byte(`{"access_token":"` + r.PostForm.Get("code") + `","token_type":"Bearer"}`))
+		case "/userinfo":
+			name := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			_, _ = w.Write([]byte(`{"sub":"` + name + `","email":"` + name + `@idp.example","name":"` + name + `"}`))
+		case "/api/wechat/user":
+			_, _ = w.Write([]byte(`{"success":true,"data":"wechat-` + r.URL.Query().Get("code") + `"}`))
+		}
+	}))
+	t.Cleanup(idp.Close)
+	previousOIDC := *system_setting.GetOIDCSettings()
+	t.Cleanup(func() { *system_setting.GetOIDCSettings() = previousOIDC })
+	*system_setting.GetOIDCSettings() = system_setting.OIDCSettings{Enabled: true, ClientId: "client", ClientSecret: "secret", TokenEndpoint: idp.URL + "/token", UserInfoEndpoint: idp.URL + "/userinfo"}
+	const customSlug = "held-custom"
+	oauth.RegisterCustom(customSlug, oauth.NewGenericOAuthProvider(&model.CustomOAuthProvider{
+		Id: 77, Slug: customSlug, Name: "Held custom", Enabled: true, ClientId: "client", ClientSecret: "secret", UserIdField: "sub",
+		TokenEndpoint: idp.URL + "/token", UserInfoEndpoint: idp.URL + "/userinfo",
+	}))
+	t.Cleanup(func() { oauth.Unregister(customSlug) })
+	const fixedSlug = "held-fixed-endpoint"
+	oauth.Register(fixedSlug, &boundLoginOAuthProvider{userID: root.Id})
+	t.Cleanup(func() { oauth.Unregister(fixedSlug) })
+	previousWeChat, previousWeChatAddress := common.WeChatAuthEnabled, common.WeChatServerAddress
+	common.WeChatAuthEnabled, common.WeChatServerAddress = true, idp.URL
+	t.Cleanup(func() { common.WeChatAuthEnabled, common.WeChatServerAddress = previousWeChat, previousWeChatAddress })
+	router := gin.New()
+	router.GET("/api/oauth/wechat", WeChatAuth)
+	router.GET("/api/oauth/:provider", HandleOAuth)
+	signIn := func(provider string, user *model.User) *httptest.ResponseRecorder {
+		t.Helper()
+		target := "/api/oauth/wechat?code=" + user.Username
+		if provider != "wechat" {
+			code := map[string]string{"oidc": "oidc-", customSlug: "custom-", fixedSlug: ""}[provider] + user.Username
+			token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: provider, Intent: model.AuthFlowIntentLogin, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
+			require.NoError(t, err)
+			target = "/api/oauth/" + provider + "?state=" + token + "&code=" + code
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+		return response
+	}
+	const paused = "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings"
+	sessions := func(user *model.User) int64 {
+		count, err := model.CountActiveUserSessions(user.Id, time.Now().Unix())
+		require.NoError(t, err)
+		return count
+	}
+
+	common.PrivilegedSignInReviewRequired = true
+	for _, provider := range []string{"oidc", customSlug, "wechat"} {
+		for _, user := range []*model.User{root, admin} {
+			response := signIn(provider, user)
+			assert.Contains(t, response.Body.String(), `"message_key":"`+paused+`"`, "%s %s: %s", provider, user.Username, response.Body.String())
+			assert.Zero(t, sessions(user), "%s %s", provider, user.Username)
+			row := lastAuthGuardAudit(t, "user.login_failed")
+			assert.Equal(t, user.Id, row.UserId)
+			assert.Equal(t, "privileged_review_required", row.Params["reason"])
+		}
+		response := signIn(provider, member)
+		assert.Contains(t, response.Body.String(), `"access_token"`, "%s member: %s", provider, response.Body.String())
+	}
+	response := signIn(fixedSlug, root)
+	assert.Contains(t, response.Body.String(), `"access_token"`, "a fixed-endpoint provider is not held: %s", response.Body.String())
+
+	common.PrivilegedSignInReviewRequired = false
+	for _, provider := range []string{"oidc", customSlug, "wechat"} {
+		for _, user := range []*model.User{root, admin} {
+			response := signIn(provider, user)
+			assert.Contains(t, response.Body.String(), `"access_token"`, "%s %s after the review: %s", provider, user.Username, response.Body.String())
+		}
+	}
+}

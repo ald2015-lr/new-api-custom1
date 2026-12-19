@@ -4,12 +4,14 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
@@ -34,7 +36,8 @@ func setupOptionAccessTest(t *testing.T) *gorm.DB {
 	require.NoError(t, db.AutoMigrate(&model.Option{}))
 	initManageUserAuthz(t, db)
 	assignTestDeputy(t, db, optionTestDeputy)
-	previous := common.OptionMap
+	previous, previousHold := common.OptionMap, common.PrivilegedSignInReviewRequired
+	common.PrivilegedSignInReviewRequired = false
 	model.InitOptionMap()
 	common.OptionMapRWMutex.RLock()
 	defaults := maps.Clone(common.OptionMap)
@@ -51,7 +54,7 @@ func setupOptionAccessTest(t *testing.T) *gorm.DB {
 		for key, value := range changed {
 			assert.NoError(t, model.UpdateOption(key, value), key)
 		}
-		common.OptionMap = previous
+		common.OptionMap, common.PrivilegedSignInReviewRequired = previous, previousHold
 	})
 	return db
 }
@@ -175,6 +178,8 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 		{"deputy model ratio", "ModelRatio", `{"area-test-model":1}`, optionTestDeputy, common.RoleAdminUser, false},
 		{"admin without model audit write", "fingerprint_setting.enabled", "true", auditWriteDenied, common.RoleAdminUser, false},
 		{"admin without plugin write", "TaskPluginMarketplaceSources", `["https://plugins.example"]`, pluginWriteDenied, common.RoleAdminUser, false},
+		{"admin sign-in review hold", model.PrivilegedSignInReviewOptionKey, "false", optionTestAdmin, common.RoleAdminUser, false},
+		{"root sign-in review hold", model.PrivilegedSignInReviewOptionKey, "false", optionTestRoot, common.RoleRootUser, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before, wasStored := stored(tc.key)
@@ -193,7 +198,11 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 				return
 			}
 			assert.Equal(t, http.StatusForbidden, recorder.Code)
-			assert.Contains(t, recorder.Body.String(), `"message_key":"Unauthorized, insufficient privileges"`)
+			message := "Unauthorized, insufficient privileges"
+			if tc.key == model.PrivilegedSignInReviewOptionKey {
+				message = "Only root can change this setting"
+			}
+			assert.Contains(t, recorder.Body.String(), `"message_key":"`+message+`"`)
 			after, isStored := stored(tc.key)
 			assert.Equal(t, [2]any{before, wasStored}, [2]any{after, isStored}, "a refused key stores nothing")
 			common.OptionMapRWMutex.RLock()
@@ -212,6 +221,94 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 	assert.True(t, payAddressStored, "root's value is still the stored one")
 	value, _ := stored("PayAddress")
 	assert.Equal(t, "https://pay.example/notify", value)
+}
+
+// An admin's change to what privileged sign-ins trust (identity endpoints
+// and secrets, mail delivery, ServerAddress, custom OAuth providers) turns the
+// review hold on in the same save, with its own audit row; saving the same
+// value, root's own changes and deleting a provider do not; only root clears
+// the hold.
+func TestPrivilegedSignInReviewHoldIsSetByAdminChanges(t *testing.T) {
+	db := setupOptionAccessTest(t)
+	require.NoError(t, db.AutoMigrate(&model.CustomOAuthProvider{}, &model.UserOAuthBinding{}, &model.SystemTask{}))
+	held := func() bool {
+		common.OptionMapRWMutex.RLock()
+		defer common.OptionMapRWMutex.RUnlock()
+		return common.OptionMap[model.PrivilegedSignInReviewOptionKey] == "true" && common.PrivilegedSignInReviewRequired
+	}
+	holdAudits := func() int64 {
+		var count int64
+		require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ? AND content = ?", "option.update", "Updated system setting "+model.PrivilegedSignInReviewOptionKey).Count(&count).Error)
+		return count
+	}
+	put := func(key, value string, userID, role int) {
+		t.Helper()
+		body, err := common.Marshal(OptionUpdateRequest{Key: key, Value: value})
+		require.NoError(t, err)
+		recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), userID, role)
+		require.Contains(t, recorder.Body.String(), `"success":true`, key)
+	}
+	clear := func() {
+		t.Helper()
+		put(model.PrivilegedSignInReviewOptionKey, "false", optionTestRoot, common.RoleRootUser)
+		require.False(t, held())
+	}
+
+	require.False(t, held())
+	put("SMTPServer", "smtp.admin.example", optionTestAdmin, common.RoleAdminUser)
+	assert.True(t, held(), "an admin's mail change holds privileged sign-ins")
+	assert.EqualValues(t, 1, holdAudits())
+	clear()
+	put("SMTPServer", "smtp.admin.example", optionTestAdmin, common.RoleAdminUser)
+	assert.False(t, held(), "saving the same value changes nothing")
+	put("SMTPServer", "smtp.root.example", optionTestRoot, common.RoleRootUser)
+	assert.False(t, held(), "root's own change does not hold")
+	for _, change := range []struct{ key, value string }{
+		{"oidc.user_info_endpoint", "https://idp.admin.example/userinfo"},
+		{"ServerAddress", "https://console.admin.example"},
+		{"WeChatServerAddress", "https://wechat.admin.example"},
+	} {
+		put(change.key, change.value, optionTestAdmin, common.RoleAdminUser)
+		assert.True(t, held(), change.key)
+		clear()
+	}
+	put("SystemName", "Not a trust setting", optionTestAdmin, common.RoleAdminUser)
+	assert.False(t, held())
+
+	createBody := `{"name":"Admin IdP","slug":"admin-idp","enabled":true,"client_id":"client","client_secret":"secret","authorization_endpoint":"https://idp.admin.example/auth","token_endpoint":"https://idp.admin.example/token","user_info_endpoint":"https://idp.admin.example/userinfo","user_id_field":"sub"}`
+	recorder := optionRequest(CreateCustomOAuthProvider, http.MethodPost, "/api/custom-oauth-provider/", createBody, optionTestAdmin, common.RoleAdminUser)
+	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
+	assert.True(t, held(), "an admin's new custom OAuth provider holds privileged sign-ins")
+	var provider model.CustomOAuthProvider
+	require.NoError(t, db.Where("slug = ?", "admin-idp").Take(&provider).Error)
+	t.Cleanup(func() { oauth.UnregisterCustomProvider("admin-idp") })
+	clear()
+	update := func(userID, role int) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/custom-oauth-provider/"+strconv.Itoa(provider.Id), strings.NewReader(`{"user_info_endpoint":"https://idp.other.example/userinfo"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(provider.Id)}}
+		c.Set("id", userID)
+		c.Set("role", role)
+		UpdateCustomOAuthProvider(c)
+		require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
+	}
+	update(optionTestRoot, common.RoleRootUser)
+	assert.False(t, held(), "root's provider change does not hold")
+	update(optionTestAdmin, common.RoleAdminUser)
+	assert.True(t, held(), "an admin's provider change holds privileged sign-ins")
+	clear()
+	recorder = httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodDelete, "/api/custom-oauth-provider/"+strconv.Itoa(provider.Id), nil)
+	c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(provider.Id)}}
+	c.Set("id", optionTestAdmin)
+	c.Set("role", common.RoleAdminUser)
+	DeleteCustomOAuthProvider(c)
+	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
+	assert.False(t, held(), "deleting a provider cannot forge a sign-in")
 }
 
 // Deleting a model's pricing is a pricing write: a deputy admin (no

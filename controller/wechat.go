@@ -107,6 +107,12 @@ func WeChatAuth(c *gin.Context) {
 		common.ApiErrorT(c, "User has been banned")
 		return
 	}
+	// The WeChat id is what WeChatServerAddress answers, a setting admins may
+	// change.
+	if privilegedSignInPaused(&user) {
+		refusePausedPrivilegedSignIn(c, &user)
+		return
+	}
 	setupLogin(&user, nil, c)
 }
 

@@ -25,6 +25,9 @@ type Option struct {
 	Value string `json:"value"`
 }
 
+// PrivilegedSignInReviewOptionKey stores common.PrivilegedSignInReviewRequired.
+const PrivilegedSignInReviewOptionKey = "PrivilegedSignInReviewRequired"
+
 // Payment gateway option keys: the merchant identities, keys, certificates,
 // callback and return addresses, prices and amounts of the gateways that the
 // Payment Gateway settings section edits. Only root (or an admin root granted
@@ -85,6 +88,7 @@ func InitOptionMap() {
 	common.OptionMap["LoginLockoutEnabled"] = strconv.FormatBool(common.LoginLockoutEnabled)
 	common.OptionMap["LoginLockoutMaxFailures"] = strconv.Itoa(common.LoginLockoutMaxFailures)
 	common.OptionMap["LoginLockoutMinutes"] = strconv.Itoa(common.LoginLockoutMinutes)
+	common.OptionMap[PrivilegedSignInReviewOptionKey] = strconv.FormatBool(common.PrivilegedSignInReviewRequired)
 	// Read at start by InitSessionSecret; the map only shows the saved value.
 	common.OptionMap[KeepLoginAcrossRestartOptionKey] = "true"
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
@@ -327,7 +331,7 @@ func validateOptionValue(key string, value string) error {
 	if key == "ResendKeyConfigured" {
 		return common.NewMessage("Resend key configuration status is read-only")
 	}
-	if key == KeepLoginAcrossRestartOptionKey && value != "true" && value != "false" {
+	if (key == KeepLoginAcrossRestartOptionKey || key == PrivilegedSignInReviewOptionKey) && value != "true" && value != "false" {
 		return common.NewMessage("Value must be true or false")
 	}
 	if key == KeepLoginAcrossRestartSourceOptionKey {
@@ -762,6 +766,8 @@ func updateOptionMap(key string, value string) (err error) {
 		common.LoginLockoutMaxFailures, _ = strconv.Atoi(value)
 	case "LoginLockoutMinutes":
 		common.LoginLockoutMinutes, _ = strconv.Atoi(value)
+	case PrivilegedSignInReviewOptionKey:
+		common.PrivilegedSignInReviewRequired = value == "true"
 	case "QuotaForNewUser":
 		common.QuotaForNewUser, _ = strconv.Atoi(value)
 	case "QuotaForInviter":
