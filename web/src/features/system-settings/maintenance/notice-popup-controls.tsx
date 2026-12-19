@@ -26,6 +26,7 @@ import { NOTICE_POPUP_LOCK_SECONDS } from '@/features/notice-popup/constants'
 import { formatDateTimeObject } from '@/lib/time'
 
 import { SettingsSwitchField } from '../components/settings-form-layout'
+import { useSettingsPageReadOnly } from '../components/settings-page-context'
 import {
   usePublishNoticePopup,
   useUpdateOption,
@@ -53,6 +54,7 @@ type NoticePopupControlsProps = {
 export function NoticePopupControls(props: NoticePopupControlsProps) {
   const { t } = useTranslation()
   const titleId = useId()
+  const readOnly = useSettingsPageReadOnly()
   const updateOption = useUpdateOption()
   const publish = usePublishNoticePopup()
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -101,7 +103,7 @@ export function NoticePopupControls(props: NoticePopupControlsProps) {
       <SettingsSwitchField
         controlId='notice-popup-enabled'
         checked={enabled}
-        disabled={!published || updateOption.isPending}
+        disabled={readOnly || !published || updateOption.isPending}
         onCheckedChange={(checked) => void handleToggle(checked)}
         label={t('Show as popup')}
         description={t(
@@ -132,7 +134,7 @@ export function NoticePopupControls(props: NoticePopupControlsProps) {
       <div>
         <Button
           type='button'
-          disabled={props.noticeBlank || publish.isPending}
+          disabled={readOnly || props.noticeBlank || publish.isPending}
           onClick={() => setConfirmOpen(true)}
         >
           {t('Publish as popup')}

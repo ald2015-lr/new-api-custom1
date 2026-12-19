@@ -42,7 +42,10 @@ import {
 } from '@/features/notice-popup/constants'
 
 import { SettingsForm } from '../components/settings-form-layout'
-import { SettingsPageFormActions } from '../components/settings-page-context'
+import {
+  SettingsPageFormActions,
+  useSettingsPageReadOnly,
+} from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useNoticeImageUploads } from '../hooks/use-notice-image-uploads'
 import { useUpdateOption } from '../hooks/use-update-option'
@@ -70,6 +73,9 @@ function imageFiles(files: FileList | null | undefined): File[] {
 
 export function NoticeSection(props: NoticeSectionProps) {
   const { t } = useTranslation()
+  // Without option:write the notice can be read and previewed, not saved,
+  // published or given images.
+  const readOnly = useSettingsPageReadOnly()
   const updateOption = useUpdateOption()
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -98,6 +104,7 @@ export function NoticeSection(props: NoticeSectionProps) {
     const files = imageFiles(event.clipboardData?.files)
     if (files.length === 0) return
     event.preventDefault()
+    if (readOnly) return
     images.uploadImages(files)
   }
 
@@ -121,7 +128,7 @@ export function NoticeSection(props: NoticeSectionProps) {
                     type='button'
                     variant='outline'
                     size='sm'
-                    disabled={images.uploading}
+                    disabled={readOnly || images.uploading}
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <ImagePlus data-icon='inline-start' aria-hidden='true' />
@@ -172,7 +179,9 @@ export function NoticeSection(props: NoticeSectionProps) {
                     onDrop={(event) => {
                       const files = imageFiles(event.dataTransfer?.files)
                       if (files.length === 0) return
+                      // Dropped files never open in the tab, even read-only.
                       event.preventDefault()
+                      if (readOnly) return
                       images.uploadImages(files)
                     }}
                   />
