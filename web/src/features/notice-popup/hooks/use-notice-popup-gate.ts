@@ -36,7 +36,11 @@ import { statusQueryOptions } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 import { useNotificationStore } from '@/stores/notification-store'
 
-import { acknowledgeNoticePopup, getNoticePopupContent } from '../api'
+import {
+  acknowledgeNoticePopup,
+  getAccountSeenRevision,
+  getNoticePopupContent,
+} from '../api'
 import type { NoticePopupDialogProps } from '../components/notice-popup-dialog'
 import { NOTICE_POPUP_ACK_STORAGE_KEY } from '../constants'
 import {
@@ -202,12 +206,25 @@ export function useNoticePopupGate(): NoticePopupGate {
         content.version === live.version &&
         typeof content.content === 'string' &&
         Number.isFinite(content.published_at)
+      // A signed-in tab may hold an older seen revision than the account:
+      // ask the server once, only when a popup is about to open.
+      const signedIn = useAuthStore.getState().auth.user !== null
       try {
-        const [first, dialogModule] = await Promise.all([
+        const [first, dialogModule, , account] = await Promise.all([
           fetchContent(Infinity),
           import('../components/notice-popup-dialog'),
           loadMarkdown(),
+          signedIn ? getAccountSeenRevision() : null,
         ])
+        const auth = useAuthStore.getState().auth
+        if (
+          account?.seenRevision === revision &&
+          auth.user?.id === account.userId
+        ) {
+          // Closed on another device: the decision now records it instead.
+          auth.setUser({ ...auth.user, notice_popup_seen_revision: revision })
+          return
+        }
         let content = first
         if (!matchesLive(content)) {
           await new Promise((resolve) =>

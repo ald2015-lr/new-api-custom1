@@ -66,6 +66,7 @@ type Reply = { data: unknown }
 let status: Record<string, unknown>
 let statusReply: () => Promise<Reply>
 let contentReply: () => Promise<Reply>
+let selfReply: () => Promise<Reply>
 let client: QueryClient
 
 function account(id: number, seenRevision = 0): AuthUser {
@@ -161,9 +162,14 @@ beforeEach(() => {
   status = LIVE_STATUS
   statusReply = async () => ({ data: { success: true, data: status } })
   contentReply = async () => ({ data: { success: true, data: CONTENT } })
+  // The server's copy of the signed-in account, unchanged by default.
+  selfReply = async () => ({
+    data: { success: true, data: useAuthStore.getState().auth.user },
+  })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/status') return statusReply()
     if (url === '/api/notice/popup') return contentReply()
+    if (url === '/api/user/self') return selfReply()
     throw new Error(`Unexpected GET ${url}`)
   })
   vi.spyOn(api, 'post').mockResolvedValue({
@@ -248,6 +254,37 @@ test('an account that closed it on another device gets no popup and no text requ
   expect(readAckRecord().users).toEqual([[7, R]])
   expect(popupRequests()).toHaveLength(0)
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('a long-open tab does not show a new publish again to an account that closed it on another device', async () => {
+  useAuthStore.getState().auth.setUser(account(7, R))
+  await renderGate()
+  await waitFor(() => expect(readAckRecord().browser).toBe(R))
+
+  // A new publish that this account then closed on its phone, while this
+  // tab still holds the revision it signed in with.
+  const nextRevision = R + 1
+  status = {
+    ...LIVE_STATUS,
+    notice_popup: { ...LIVE_STATUS.notice_popup, revision: nextRevision },
+  }
+  contentReply = async () => ({
+    data: { success: true, data: { ...CONTENT, revision: nextRevision } },
+  })
+  selfReply = async () => ({
+    data: { success: true, data: account(7, nextRevision) },
+  })
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+
+  await waitFor(() =>
+    expect(readAckRecord().users).toEqual([[7, nextRevision]])
+  )
+  expect(useAuthStore.getState().auth.user?.notice_popup_seen_revision).toBe(
+    nextRevision
+  )
+  await act(async () => {})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(api.post).not.toHaveBeenCalled()
 })
 
 test('account B gets the popup on a browser where account A closed it', async () => {
@@ -350,6 +387,28 @@ test('a failed text request leaves the popup closed without a toast', async () =
     expect(client.getQueryState(['notice-popup', R, VERSION])?.status).toBe(
       'error'
     )
+  )
+  await act(async () => {})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(toastError).not.toHaveBeenCalled()
+})
+
+test('a failed account re-read leaves the popup closed without a toast', async () => {
+  const toastError = vi.spyOn(toast, 'error')
+  useAuthStore.getState().auth.setUser(account(7))
+  selfReply = async () => {
+    throw Object.assign(new Error('Request failed with status code 502'), {
+      isAxiosError: true,
+      response: { status: 502, data: {} },
+    })
+  }
+
+  await renderGate()
+
+  await waitFor(() =>
+    expect(
+      vi.mocked(api.get).mock.calls.some(([url]) => url === '/api/user/self')
+    ).toBe(true)
   )
   await act(async () => {})
   expect(screen.queryByRole('dialog')).toBeNull()

@@ -16,8 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { api } from '@/lib/api'
+import { api, getSelf } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import type { AuthUser } from '@/stores/auth-store'
 
 import type { NoticePopupContent } from './types'
 
@@ -57,4 +58,18 @@ export async function acknowledgeNoticePopup(
     { skipErrorHandler: true }
   )
   return requireServerSuccess(res.data).data
+}
+
+/**
+ * The signed-in account as the server has it now. A tab keeps the seen
+ * revision it signed in with, while another device may have closed the
+ * popup since.
+ */
+export async function getAccountSeenRevision(): Promise<{
+  userId: number
+  seenRevision: number | undefined
+}> {
+  const response = (await getSelf()) as ApiEnvelope<AuthUser>
+  const user = requireServerSuccess(response).data
+  return { userId: user.id, seenRevision: user.notice_popup_seen_revision }
 }
