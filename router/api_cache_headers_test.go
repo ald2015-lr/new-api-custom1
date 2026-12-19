@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/plugins"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -98,6 +100,27 @@ func TestPerUserResponsesForbidSharedCaches(t *testing.T) {
 			}
 		}
 	}
+	// The built-in plugins' query routes (GET /suno/fetch/:task_id,
+	// /api/v1/tasks/:task_id and the rest, with their /{key} copies) reach the
+	// production plugin pipeline through NoRoute, outside every host group.
+	registry := pluginruntime.NewRegistry()
+	for _, plugin := range pluginruntime.DefaultRegistry.Generation().Plugins() {
+		source, err := plugins.Source(plugin.Meta.Key)
+		require.NoError(t, err)
+		_, err = registry.RegisterFactory(source, pluginruntime.Options{Key: plugin.Meta.Key})
+		require.NoError(t, err)
+	}
+	require.NoError(t, registry.SetGenerationPreparer(newPluginGenerationBuilder(engine.Routes(), nil, productionPluginRouteHandlers).prepare))
+	require.Empty(t, registry.RoutingErrors())
+	engine.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch, controller.RelayNotFound)
+	pluginReads := 0
+	for _, group := range registry.Generation().RouteGroups() {
+		if group.Method == http.MethodGet || group.Method == http.MethodHead {
+			probes = append(probes, probe{group.Method, group.GinPath})
+			pluginReads++
+		}
+	}
+	require.Greater(t, pluginReads, 10)
 	require.Greater(t, len(probes), 100)
 
 	for _, probe := range probes {
