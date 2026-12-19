@@ -456,6 +456,11 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "The popup revision is set by publishing the notice")
 			return
 		}
+		// ... and what the popup shows.
+		if option.Key == noticePopupSourceOptionKey || option.Key == noticePopupContentOptionKey || option.Key == noticePopupAnnouncementIdOptionKey {
+			common.ApiErrorT(c, "The popup source and content are set by publishing a popup")
+			return
+		}
 	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
 		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
@@ -655,12 +660,42 @@ func UpdateOption(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-	case "console_setting.announcements":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "Announcements")
+	case announcementsOptionKey:
+		// Checked against the saved limit, not this node's copy: another
+		// node may have lowered it a moment ago.
+		announcementLimitMu.Lock()
+		defer announcementLimitMu.Unlock()
+		savedLimit, readErr := model.GetStoredOptionValue(announcementMaxLengthOptionKey)
+		if readErr != nil {
+			common.ApiError(c, readErr)
+			return
+		}
+		err = console_setting.ValidateAnnouncements(option.Value.(string), console_setting.EffectiveAnnouncementMaxLength(savedLimit))
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
+	case announcementMaxLengthOptionKey:
+		maxLength, parseErr := console_setting.ParseAnnouncementMaxLength(option.Value.(string))
+		if parseErr != nil {
+			common.ApiError(c, parseErr)
+			return
+		}
+		// Not below the longest saved announcement, read from the database
+		// as another node may have saved the list a moment ago, so the list
+		// stays saveable.
+		announcementLimitMu.Lock()
+		defer announcementLimitMu.Unlock()
+		announcements, readErr := model.GetStoredOptionValue(announcementsOptionKey)
+		if readErr != nil {
+			common.ApiError(c, readErr)
+			return
+		}
+		if longest := console_setting.LongestAnnouncementLength(announcements); maxLength < longest {
+			common.ApiErrorT(c, "The longest saved announcement has {{length}} characters. The limit cannot be lower than that.", map[string]any{"length": longest})
+			return
+		}
+		option.Value = strconv.Itoa(maxLength)
 	case "console_setting.faq":
 		err = console_setting.ValidateConsoleSettings(option.Value.(string), "FAQ")
 		if err != nil {

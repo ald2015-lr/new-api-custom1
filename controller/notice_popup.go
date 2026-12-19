@@ -41,11 +41,17 @@ const (
 )
 
 // The popup state lives in the console_setting module. Only publishing sets
-// the revision and the publish time; the switch is an ordinary option.
+// the revision, the publish time and the source; the switch is an ordinary
+// option.
 const (
-	noticePopupEnabledOptionKey     = "console_setting.notice_popup_enabled"
-	noticePopupRevisionOptionKey    = "console_setting.notice_popup_revision"
-	noticePopupPublishedAtOptionKey = "console_setting.notice_popup_published_at"
+	noticePopupEnabledOptionKey        = "console_setting.notice_popup_enabled"
+	noticePopupRevisionOptionKey       = "console_setting.notice_popup_revision"
+	noticePopupPublishedAtOptionKey    = "console_setting.notice_popup_published_at"
+	noticePopupSourceOptionKey         = "console_setting.notice_popup_source"
+	noticePopupContentOptionKey        = "console_setting.notice_popup_content"
+	noticePopupAnnouncementIdOptionKey = "console_setting.notice_popup_announcement_id"
+	announcementsOptionKey             = "console_setting.announcements"
+	announcementMaxLengthOptionKey     = "console_setting.announcement_max_length"
 )
 
 // noticeImageExtensions is the URL extension of each image type an upload may
@@ -72,31 +78,62 @@ var noticeImageNamePattern = regexp.MustCompile(`^([0-9a-f]{64})\.(png|jpg|gif|w
 // never compute the same revision here.
 var noticePopupPublishMu sync.Mutex
 
-// noticePopupContent is the popup visitors get: the System Notice of the
-// current revision.
+// announcementLimitMu makes the check and the write of the announcement list
+// and of the announcement length limit one step at a time on this node, so a
+// list longer than a limit saved at the same moment is never stored. Each
+// check reads the other value from the database, which narrows the window
+// between nodes to the time between that read and the write.
+var announcementLimitMu sync.Mutex
+
+// noticePopupSourceNotice names a popup that shows the System Notice, in the
+// popup content and the publish audit; an announcement snapshot is
+// console_setting.NoticePopupSourceAnnouncement.
+const noticePopupSourceNotice = "notice"
+
+// noticePopupContent is the popup visitors get: the System Notice, or the
+// announcement snapshot, of the current revision. Source says which, so
+// closing an announcement popup does not mark the Notice read in the bell.
 type noticePopupContent struct {
 	Revision    int64  `json:"revision"`
 	PublishedAt int64  `json:"published_at"`
 	Version     string `json:"version"`
 	Content     string `json:"content"`
+	Source      string `json:"source"`
+}
+
+// noticePopupText is the text the popup shows: the snapshot of the
+// announcement it was published from, else the System Notice. The caller
+// holds common.OptionMapRWMutex.
+func noticePopupText(cs *console_setting.ConsoleSetting, notice string) string {
+	if cs.NoticePopupSource == console_setting.NoticePopupSourceAnnouncement {
+		return cs.NoticePopupContent
+	}
+	return notice
 }
 
 // liveNoticePopup is the popup of the current settings and Notice text, or
-// nil while none is live: the switch is off, the notice was never published,
-// or the Notice is blank. The caller holds common.OptionMapRWMutex.
+// nil while none is live: the switch is off, nothing was ever published, or
+// the text the popup shows is blank. The caller holds
+// common.OptionMapRWMutex.
 func liveNoticePopup(cs *console_setting.ConsoleSetting, notice string) *noticePopupContent {
-	if !cs.NoticePopupEnabled || cs.NoticePopupRevision <= 0 || strings.TrimSpace(notice) == "" {
+	content := noticePopupText(cs, notice)
+	if !cs.NoticePopupEnabled || cs.NoticePopupRevision <= 0 || strings.TrimSpace(content) == "" {
 		return nil
+	}
+	source := noticePopupSourceNotice
+	if cs.NoticePopupSource == console_setting.NoticePopupSourceAnnouncement {
+		source = console_setting.NoticePopupSourceAnnouncement
 	}
 	return &noticePopupContent{
 		Revision:    cs.NoticePopupRevision,
 		PublishedAt: cs.NoticePopupPublishedAt,
-		Version:     noticePopupVersion(notice),
-		Content:     notice,
+		Version:     noticePopupVersion(content),
+		Content:     content,
+		Source:      source,
 	}
 }
 
-// noticePopupVersion identifies the Notice text: the first 8 bytes of its
+// noticePopupVersion identifies the popup text: the first 8 bytes of its
 // SHA-256 as 16 lowercase hex characters. A silent edit ("Save notice")
 // changes the version but not the revision, so a client can tell that the
 // text it fetched is not the text the status it read described.
@@ -116,33 +153,78 @@ func GetNoticePopup(c *gin.Context) {
 	serveRevalidatedData(c, etagVersionNoticePopup, popup)
 }
 
-// PublishNoticePopup saves the System Notice and shows it as a popup once more
-// to everyone: it stores the text, turns the popup on and gives it a new
+// PublishNoticePopup shows a popup once more to everyone. The body names what
+// it shows, exactly one of:
+//   - notice: the System Notice, which is saved with this text;
+//   - announcement_id: a snapshot of the content of that saved announcement
+//     (console_setting.StoredAnnouncementContent); the Notice is left as is.
+//     expected_content, optional, is the content the admin confirmed: the
+//     console reuses the id of a deleted announcement, so a page that is
+//     behind the database would otherwise publish another announcement.
+//
+// It stores the popup text or source, turns the popup on and gives it a new
 // revision, all in one transaction. The revision is the publish time in
 // milliseconds, or one more than the highest revision this node or the
 // database knows when that is larger; clients compare revisions only for
 // equality, so clock skew between nodes cannot hide a publish.
 func PublishNoticePopup(c *gin.Context) {
 	var request struct {
-		Notice string `json:"notice"`
+		Notice          *string `json:"notice"`
+		AnnouncementId  *int64  `json:"announcement_id"`
+		ExpectedContent *string `json:"expected_content"`
 	}
-	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil || (request.Notice == nil) == (request.AnnouncementId == nil) ||
+		(request.AnnouncementId != nil && *request.AnnouncementId < 1) || (request.ExpectedContent != nil && request.AnnouncementId == nil) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
-		return
-	}
-	if strings.TrimSpace(request.Notice) == "" {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Notice content is required to publish a popup"))
-		return
-	}
-	// Only publishing is capped: Save notice keeps working for a longer
-	// Notice saved before this limit existed.
-	if len(request.Notice) > noticePopupMaxNoticeBytes {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Notice content cannot exceed {{max}} KB", map[string]any{"max": noticePopupMaxNoticeBytes >> 10}))
 		return
 	}
 
 	noticePopupPublishMu.Lock()
 	defer noticePopupPublishMu.Unlock()
+
+	var content string
+	values := map[string]string{}
+	audit := map[string]any{}
+	if request.Notice != nil {
+		content = *request.Notice
+		values["Notice"] = content
+		values[noticePopupSourceOptionKey] = ""
+		values[noticePopupContentOptionKey] = ""
+		values[noticePopupAnnouncementIdOptionKey] = "0"
+		audit["source"] = noticePopupSourceNotice
+	} else {
+		// The saved list, from the database: another node may have saved it
+		// a moment ago, and its stored order is what the ids refer to.
+		announcements, err := model.GetStoredOptionValue(announcementsOptionKey)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		content, err = console_setting.StoredAnnouncementContent(announcements, *request.AnnouncementId)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		if request.ExpectedContent != nil && *request.ExpectedContent != content {
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("The announcement has changed since this page was loaded. Refresh the page and publish again."))
+			return
+		}
+		values[noticePopupSourceOptionKey] = console_setting.NoticePopupSourceAnnouncement
+		values[noticePopupContentOptionKey] = content
+		values[noticePopupAnnouncementIdOptionKey] = strconv.FormatInt(*request.AnnouncementId, 10)
+		audit["source"] = console_setting.NoticePopupSourceAnnouncement
+		audit["announcement_id"] = *request.AnnouncementId
+	}
+	if strings.TrimSpace(content) == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Notice content is required to publish a popup"))
+		return
+	}
+	// Only publishing is capped: Save notice keeps working for a longer
+	// Notice saved before this limit existed.
+	if len(content) > noticePopupMaxNoticeBytes {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Notice content cannot exceed {{max}} KB", map[string]any{"max": noticePopupMaxNoticeBytes >> 10}))
+		return
+	}
 
 	common.OptionMapRWMutex.RLock()
 	memoryRevision := console_setting.GetConsoleSetting().NoticePopupRevision
@@ -156,17 +238,15 @@ func PublishNoticePopup(c *gin.Context) {
 	storedRevision, _ := strconv.ParseInt(stored, 10, 64)
 	now := time.Now()
 	revision := max(now.UnixMilli(), max(memoryRevision, storedRevision)+1)
-	err = model.UpdateOptionsBulk(map[string]string{
-		"Notice":                        request.Notice,
-		noticePopupEnabledOptionKey:     "true",
-		noticePopupRevisionOptionKey:    strconv.FormatInt(revision, 10),
-		noticePopupPublishedAtOptionKey: strconv.FormatInt(now.Unix(), 10),
-	})
-	if err != nil {
+	values[noticePopupEnabledOptionKey] = "true"
+	values[noticePopupRevisionOptionKey] = strconv.FormatInt(revision, 10)
+	values[noticePopupPublishedAtOptionKey] = strconv.FormatInt(now.Unix(), 10)
+	if err := model.UpdateOptionsBulk(values); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	recordManageAudit(c, "notice_popup.publish", map[string]any{"revision": revision})
+	audit["revision"] = revision
+	recordManageAudit(c, "notice_popup.publish", audit)
 
 	// Best effort: images older than the retention period that no option
 	// value mentions any more are deleted. The request does not fail on it.
@@ -184,13 +264,13 @@ func PublishNoticePopup(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"revision":     revision,
 		"published_at": now.Unix(),
-		"version":      noticePopupVersion(request.Notice),
+		"version":      noticePopupVersion(content),
 	})
 }
 
-// UploadNoticeImage stores an image for the System Notice. The body is the
-// raw image; its Content-Type and file name are ignored. Only PNG, JPEG, GIF
-// and WebP pass (by their bytes, so SVG and HTML never do), up to
+// UploadNoticeImage stores an image for the System Notice or an announcement.
+// The body is the raw image; its Content-Type and file name are ignored. Only
+// PNG, JPEG, GIF and WebP pass (by their bytes, so SVG and HTML never do), up to
 // noticeImageMaxBytes and noticeImageMaxSide / noticeImageMaxPixels, read from
 // the header without decoding the pixels.
 func UploadNoticeImage(c *gin.Context) {
@@ -286,16 +366,16 @@ type noticeImageBlob struct {
 	data     []byte
 }
 
-// noticeImageCache keeps the images of the live Notice in memory on this
-// node, so first-time visitors do not each read every screenshot from the
-// database. Only images the Notice mentions are kept, within
-// noticeImageCacheMaxEntries and noticeImageCacheMaxBytes; drafts and
+// noticeImageCache keeps the images of the popup text (noticePopupText) in
+// memory on this node, so first-time visitors do not each read every
+// screenshot from the database. Only images that text mentions are kept,
+// within noticeImageCacheMaxEntries and noticeImageCacheMaxBytes; drafts and
 // previews are read from the database each time. The entries are dropped on
-// the first request after the Notice changes, so a deleted image needs no
+// the first request after that text changes, so a deleted image needs no
 // eviction.
 type noticeImageCache struct {
 	mu      sync.Mutex
-	notice  string                     // the Notice text the entries were filled for
+	text    string                     // the popup text the entries were filled for
 	entries map[string]noticeImageBlob // hash -> image
 	bytes   int
 }
@@ -307,12 +387,12 @@ var noticeImageFlights singleflight.Group
 
 func (cache *noticeImageCache) get(hash string) (noticeImageBlob, error) {
 	common.OptionMapRWMutex.RLock()
-	notice := common.OptionMap["Notice"]
+	text := noticePopupText(console_setting.GetConsoleSetting(), common.OptionMap["Notice"])
 	common.OptionMapRWMutex.RUnlock()
 
 	cache.mu.Lock()
-	if cache.notice != notice {
-		cache.notice = notice
+	if cache.text != text {
+		cache.text = text
 		cache.entries = nil
 		cache.bytes = 0
 	}
@@ -337,14 +417,14 @@ func (cache *noticeImageCache) get(hash string) (noticeImageBlob, error) {
 		return noticeImageBlob{}, err
 	}
 	blob = loaded.(noticeImageBlob)
-	if !strings.Contains(notice, hash) {
+	if !strings.Contains(text, hash) {
 		return blob, nil
 	}
 
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	_, cached := cache.entries[hash]
-	if cache.notice == notice && !cached && len(cache.entries) < noticeImageCacheMaxEntries && cache.bytes+len(blob.data) <= noticeImageCacheMaxBytes {
+	if cache.text == text && !cached && len(cache.entries) < noticeImageCacheMaxEntries && cache.bytes+len(blob.data) <= noticeImageCacheMaxBytes {
 		if cache.entries == nil {
 			cache.entries = make(map[string]noticeImageBlob, noticeImageCacheMaxEntries)
 		}

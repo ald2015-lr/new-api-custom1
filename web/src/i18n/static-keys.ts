@@ -1909,6 +1909,15 @@ export const STATIC_I18N_KEYS = [
   'Notice content is required to publish a popup',
   'Notice content cannot exceed {{max}} KB',
   'The popup revision is set by publishing the notice',
+  // Announcements: the server's length limit, popup publish and option
+  // refusals.
+  'Announcement #{{index}} content cannot exceed {{max}} characters',
+  'Maximum characters per announcement must be an integer between 1 and 20000',
+  'The longest saved announcement has {{length}} characters. The limit cannot be lower than that.',
+  'The popup source and content are set by publishing a popup',
+  'The announcement was not found. Save the announcement list first.',
+  'Several saved announcements have ID {{id}}. Save the announcement list again, then publish.',
+  'The announcement has changed since this page was loaded. Refresh the page and publish again.',
   // Responses and settings that belong to another account (response-identity),
   // and the server's OAuth browser binding (server error code map).
   "A network intermediary returned another account's data. It was blocked. Please contact the site administrator.",

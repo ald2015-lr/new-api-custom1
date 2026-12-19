@@ -64,6 +64,7 @@ const SITE_SECTIONS = [
           enabled: settings['console_setting.notice_popup_enabled'],
           revision: settings['console_setting.notice_popup_revision'],
           publishedAt: settings['console_setting.notice_popup_published_at'],
+          source: settings['console_setting.notice_popup_source'],
         }}
       />
     ),

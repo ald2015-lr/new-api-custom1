@@ -306,3 +306,19 @@ test('read-only mode uploads nothing when an image is pasted', async () => {
   await waitFor(() => expect(textarea).toHaveValue('Saved notice'))
   expect(imageUploads()).toHaveLength(0)
 })
+
+test('a popup published from an announcement is named on the notice page', () => {
+  renderSection({ popup: { ...PUBLISHED, source: 'announcement' } })
+
+  expect(
+    screen.getByText(
+      `The current popup is an announcement published on ${formatDateTimeObject(new Date(PUBLISHED.publishedAt * 1000))} from Console Content → Announcements. Publishing the notice here replaces it.`
+    )
+  ).toBeVisible()
+})
+
+test('a popup published from the notice names no announcement', () => {
+  renderSection({ popup: { ...PUBLISHED, source: '' } })
+
+  expect(screen.queryByText(/The current popup is an announcement/)).toBeNull()
+})

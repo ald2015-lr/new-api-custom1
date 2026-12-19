@@ -223,6 +223,22 @@ test('an anonymous close records the revision in the browser without a server ca
   )
 })
 
+test('closing a popup published from an announcement leaves the notice read state of the bell alone', async () => {
+  useNotificationStore.setState({ lastReadNotice: 'Maintenance notice' })
+  contentReply = async () => ({
+    data: { success: true, data: { ...CONTENT, source: 'announcement' } },
+  })
+  await renderGate()
+  await findPopup()
+
+  await unlockAndAcknowledge()
+
+  expect(readAckRecord()).toMatchObject({ browser: R, pending: R })
+  expect(useNotificationStore.getState().lastReadNotice).toBe(
+    'Maintenance notice'
+  )
+})
+
 test('a signed-in close is recorded on the account', async () => {
   useAuthStore.getState().auth.setUser(account(7))
   await renderGate()
@@ -508,6 +524,27 @@ test('a close in another tab closes the open popup without another server call a
   // older value back over the one the other tab saved.
   expect(useNotificationStore.getState().lastReadNotice).toBe(
     CONTENT.content.trim()
+  )
+})
+
+test('a close in another tab of a popup published from an announcement leaves the notice read state of the bell alone', async () => {
+  useNotificationStore.setState({ lastReadNotice: 'Maintenance notice' })
+  contentReply = async () => ({
+    data: { success: true, data: { ...CONTENT, source: 'announcement' } },
+  })
+  await renderGate()
+  await findPopup()
+
+  writeAckRecord({ v: 1, browser: R, pending: R, users: [] })
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent('storage', { key: NOTICE_POPUP_ACK_STORAGE_KEY })
+    )
+  })
+
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(useNotificationStore.getState().lastReadNotice).toBe(
+    'Maintenance notice'
   )
 })
 
