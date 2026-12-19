@@ -26,6 +26,7 @@ import {
   RouterProvider,
 } from '@tanstack/react-router'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { CanceledError } from 'axios'
 import { toast } from 'sonner'
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 
@@ -80,10 +81,12 @@ function account(id: number, seenRevision = 0): AuthUser {
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((done, fail) => {
     resolve = done
+    reject = fail
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 async function renderGate(path = '/') {
@@ -370,6 +373,33 @@ test('a text request cancelled by a new session is asked for again instead of sk
 
   expect(await findPopup()).toBeInTheDocument()
   expect(popupRequests()).toHaveLength(2)
+})
+
+test('an account re-read cancelled by an account change leaves the popup to the next account', async () => {
+  useAuthStore.getState().auth.setUser(account(7))
+  const firstSelf = deferred<Reply>()
+  const serverCopy = selfReply
+  selfReply = () => {
+    selfReply = serverCopy
+    return firstSelf.promise
+  }
+  const selfRequests = () =>
+    vi.mocked(api.get).mock.calls.filter(([url]) => url === '/api/user/self')
+  await renderGate()
+  await waitFor(() => expect(selfRequests()).toHaveLength(1))
+
+  // Account 8 signs in on this tab while account 7's re-read is in flight;
+  // the root layout clears the cache and the status is fetched again.
+  act(() => {
+    client.clear()
+    useAuthStore.getState().auth.setUser(account(8))
+  })
+  await waitForStatus()
+  // The API client cancels the answer that came for account 7.
+  firstSelf.reject(new CanceledError('The signed-in account changed'))
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(selfRequests()).toHaveLength(2)
 })
 
 test('a failed text request leaves the popup closed without a toast', async () => {

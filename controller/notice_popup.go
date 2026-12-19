@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/console_setting"
 
@@ -266,7 +267,9 @@ func GetNoticeImage(c *gin.Context) {
 	}
 
 	etag := `"` + match[1] + `"`
-	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	// Replaces the private-response headers middleware.NoSharedCache set on
+	// this /api response; the 404 and 500 above keep them.
+	middleware.AllowSharedCache(c, "public, max-age=31536000, immutable")
 	c.Header("ETag", etag)
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox")

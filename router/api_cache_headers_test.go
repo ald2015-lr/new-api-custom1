@@ -1,6 +1,9 @@
 package router
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,16 +20,18 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // publicRevalidatedPaths serve public content that shared caches may keep
-// and revalidate (controller.serveRevalidatedJSON); every other /api
-// response is private to its requester.
-var publicRevalidatedPaths = []string{"/api/notice", "/api/about", "/api/user-agreement", "/api/privacy-policy", "/api/home_page_content"}
+// and revalidate (controller.serveRevalidatedJSON and serveRevalidatedData);
+// every other /api response is private to its requester.
+var publicRevalidatedPaths = []string{"/api/notice", "/api/about", "/api/user-agreement", "/api/privacy-policy", "/api/home_page_content", "/api/notice/popup"}
 
 // disableGlobalAPIRateLimit keeps the hundreds of requests of a route walk
 // under the global API limit; set it before the engine is built.
@@ -151,6 +156,11 @@ func TestPerUserResponsesForbidSharedCaches(t *testing.T) {
 func TestPublicRevalidatedContentKeepsItsCachePolicy(t *testing.T) {
 	setupRouterAuthzTest(t)
 	disableGlobalAPIRateLimit(t)
+	// No popup is live: /api/notice/popup still answers 200 (data null) with an ETag.
+	consoleSetting := console_setting.GetConsoleSetting()
+	previousConsole := *consoleSetting
+	t.Cleanup(func() { *consoleSetting = previousConsole })
+	consoleSetting.NoticePopupEnabled, consoleSetting.NoticePopupRevision = false, 0
 	engine := newAccessTokenScopeTestEngine(t)
 
 	for _, path := range publicRevalidatedPaths {
@@ -171,6 +181,54 @@ func TestPublicRevalidatedContentKeepsItsCachePolicy(t *testing.T) {
 	}
 }
 
+// A stored notice image is public and its URL is the hash of its bytes, so
+// shared caches may keep it for a year; a missing image or a failed read is
+// private like any other /api response.
+func TestNoticeImageKeepsItsImmutableCachePolicy(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	disableGlobalAPIRateLimit(t)
+	engine := newAccessTokenScopeTestEngine(t)
+	gzipped := map[string]string{"Accept-Encoding": "gzip"}
+	// A 1x1 lossless WebP.
+	data, err := base64.StdEncoding.DecodeString("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")
+	require.NoError(t, err)
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
+	path := "/api/notice/image/" + hash + ".webp"
+
+	// The notice_images table does not exist yet, so the read fails.
+	failed := cacheHeaderRequest(engine, http.MethodGet, path, gzipped)
+	require.Equal(t, http.StatusInternalServerError, failed.Code)
+	assertNoSharedCache(t, failed, "failed image read")
+
+	require.NoError(t, db.AutoMigrate(&model.NoticeImage{}))
+	require.NoError(t, model.SaveNoticeImage(&model.NoticeImage{Hash: hash, MimeType: "image/webp", Size: len(data),
+		Data: model.LongText(base64.StdEncoding.EncodeToString(data)), CreatedAt: time.Now().Unix()}))
+
+	first := cacheHeaderRequest(engine, http.MethodGet, path, gzipped)
+	require.Equal(t, http.StatusOK, first.Code)
+	assert.Equal(t, data, first.Body.Bytes())
+	assert.Equal(t, "image/webp", first.Header().Get("Content-Type"))
+	assert.Empty(t, first.Header().Get("Content-Encoding"), "images are not gzipped")
+	revalidated := cacheHeaderRequest(engine, http.MethodGet, path, map[string]string{"Accept-Encoding": "gzip", "If-None-Match": `"` + hash + `"`})
+	assert.Equal(t, http.StatusNotModified, revalidated.Code)
+	for name, response := range map[string]*httptest.ResponseRecorder{"image": first, "revalidated image": revalidated} {
+		assert.Equal(t, "public, max-age=31536000, immutable", response.Header().Get("Cache-Control"), name)
+		assert.Equal(t, `"`+hash+`"`, response.Header().Get("ETag"), name)
+		assert.Equal(t, "nosniff", response.Header().Get("X-Content-Type-Options"), name)
+		assert.Equal(t, "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox", response.Header().Get("Content-Security-Policy"), name)
+		assert.Equal(t, []string{"Accept-Encoding"}, response.Header().Values("Vary"), name)
+		for _, header := range []string{"Pragma", "Expires", "X-Accel-Expires", "CDN-Cache-Control", "Surrogate-Control", middleware.AuthUserIDHeader} {
+			assert.Empty(t, response.Header().Values(header), "%s %s", name, header)
+		}
+	}
+
+	missing := cacheHeaderRequest(engine, http.MethodGet, "/api/notice/image/"+strings.Repeat("0", 64)+".webp", gzipped)
+	assert.Equal(t, http.StatusNotFound, missing.Code)
+	assertNoSharedCache(t, missing, "missing image")
+	assert.Empty(t, missing.Header().Get("ETag"))
+}
+
 // An authenticated dashboard response names the user it was computed for,
 // so the console can refuse a foreign response replayed by a cache. Anonymous,
 // refused and API-key responses name nobody.
@@ -179,7 +237,7 @@ func TestDashboardResponsesEchoTheAuthenticatedUser(t *testing.T) {
 	// the API key lookup needs; the dashboard tables are added to it.
 	setupRelayRouterTestDB(t)
 	db := model.DB
-	require.NoError(t, db.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, db.AutoMigrate(&model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.NoticePopupAck{}))
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 	require.NoError(t, authz.Init(db))
 	disableGlobalAPIRateLimit(t)
@@ -206,6 +264,31 @@ func TestDashboardResponsesEchoTheAuthenticatedUser(t *testing.T) {
 	require.Equal(t, http.StatusOK, tokens.Code, tokens.Body.String())
 	assert.Equal(t, []string{strconv.Itoa(userID)}, tokens.Header().Values(middleware.AuthUserIDHeader))
 	assertNoSharedCache(t, tokens, "GET /api/token/")
+
+	// Public content that shared caches may keep never names the user who
+	// asked for it, or every other visitor's console would refuse it.
+	for _, path := range []string{"/api/status", "/api/notice/popup"} {
+		public := cacheHeaderRequest(engine, http.MethodGet, path, bearer)
+		require.Equal(t, http.StatusOK, public.Code, path)
+		assert.Empty(t, public.Header().Values(middleware.AuthUserIDHeader), path)
+	}
+
+	// The notice popup acknowledgement is a write that only a browser session
+	// may make: it names its user and is never stored either.
+	now := time.Now().Unix()
+	require.NoError(t, model.CreateUserSession(&model.UserSession{SID: "echo-session", UserID: userID, Version: 1, UserAuthVersion: 1, Status: model.UserSessionStatusActive,
+		RefreshHash: "refresh-echo-session", LoginMethod: "password", LastActiveAt: now, ExpiresAt: now + 3600}))
+	sessionJWT, _, err := service.IssueAccessToken(service.AuthIdentity{UserID: userID, SessionID: "echo-session", UserAuthVersion: 1, SessionVersion: 1})
+	require.NoError(t, err)
+	ackRequest := httptest.NewRequest(http.MethodPost, "/api/user/notice_popup/ack", strings.NewReader(`{"revision":1}`))
+	ackRequest.Header.Set("Authorization", "Bearer "+sessionJWT)
+	ackRequest.Header.Set("Content-Type", "application/json")
+	ack := httptest.NewRecorder()
+	engine.ServeHTTP(ack, ackRequest)
+	require.Equal(t, http.StatusOK, ack.Code, ack.Body.String())
+	assert.Contains(t, ack.Body.String(), `"success":true`)
+	assert.Equal(t, []string{strconv.Itoa(userID)}, ack.Header().Values(middleware.AuthUserIDHeader))
+	assertNoSharedCache(t, ack, "POST /api/user/notice_popup/ack")
 
 	refused := cacheHeaderRequest(engine, http.MethodGet, "/api/user/self", map[string]string{"Authorization": "Bearer invalid"})
 	assert.Equal(t, http.StatusUnauthorized, refused.Code)

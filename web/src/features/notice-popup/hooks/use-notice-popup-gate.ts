@@ -16,12 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  focusManager,
-  hashKey,
-  isCancelledError,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { focusManager, hashKey, useQueryClient } from '@tanstack/react-query'
 import { useRouterState } from '@tanstack/react-router'
 import {
   useCallback,
@@ -34,6 +29,7 @@ import {
 } from 'react'
 
 import { loadMarkdown } from '@/components/markdown-loader'
+import { isServerErrorCancelled } from '@/lib/server-error-message'
 import {
   STATUS_QUERY_KEY,
   statusQueryOptions,
@@ -127,6 +123,9 @@ export function useNoticePopupGate(): NoticePopupGate {
   const [popup, setPopup] = useState<NoticePopupState | null>(null)
   const [Dialog, setDialog] =
     useState<ComponentType<NoticePopupDialogProps> | null>(null)
+  // Counts loads cancelled by a session or account change; the decision is
+  // made again afterwards for whoever is here now.
+  const [cancelledLoads, setCancelledLoads] = useState(0)
 
   const descriptor = useMemo(
     () => readNoticePopupDescriptor(statusData),
@@ -227,8 +226,8 @@ export function useNoticePopupGate(): NoticePopupGate {
       acknowledgeNoticePopup(revision)
         .then((result) => {
           const auth = useAuthStore.getState().auth
-          if (!result.recorded || auth.user?.id !== ackUserId) return
-          auth.setUser({ ...auth.user, notice_popup_seen_revision: revision })
+          if (!result.recorded) return
+          auth.updateUser(ackUserId, { notice_popup_seen_revision: revision })
         })
         .catch(() => {
           /* Silent: the next page load sends it again. */
@@ -265,6 +264,7 @@ export function useNoticePopupGate(): NoticePopupGate {
       // A signed-in tab may hold an older seen revision than the account:
       // ask the server once, only when a popup is about to open.
       const signedIn = useAuthStore.getState().auth.user !== null
+      let cancelled = false
       try {
         const [first, dialogModule, , account, notifications] =
           await Promise.all([
@@ -280,7 +280,9 @@ export function useNoticePopupGate(): NoticePopupGate {
           auth.user?.id === account.userId
         ) {
           // Closed on another device: the decision now records it instead.
-          auth.setUser({ ...auth.user, notice_popup_seen_revision: revision })
+          auth.updateUser(account.userId, {
+            notice_popup_seen_revision: revision,
+          })
           return
         }
         let content = first
@@ -316,12 +318,18 @@ export function useNoticePopupGate(): NoticePopupGate {
         setPopup(next)
       } catch (error) {
         // No toast, no reload: the next page load tries again. A request
-        // cancelled by clearing the query cache (a new session) is not a
-        // failure; the status refetch that follows decides again.
-        if (!isCancelledError(error)) skippedRef.current.add(revision)
+        // cancelled because the session or the account changed (the query
+        // cache was cleared, or the answer came for the previous account) is
+        // not a failure: decide again once this load is over.
+        if (isServerErrorCancelled(error)) {
+          cancelled = true
+        } else {
+          skippedRef.current.add(revision)
+        }
       } finally {
         loadingRef.current.delete(revision)
       }
+      if (cancelled && mountedRef.current) setCancelledLoads((n) => n + 1)
     },
     [queryClient]
   )
@@ -345,7 +353,15 @@ export function useNoticePopupGate(): NoticePopupGate {
     if (decision.kind === 'show' && descriptor) {
       void openPopup(descriptor)
     }
-  }, [decision, descriptor, userId, saveRecord, recordAckOnAccount, openPopup])
+  }, [
+    decision,
+    descriptor,
+    userId,
+    saveRecord,
+    recordAckOnAccount,
+    openPopup,
+    cancelledLoads,
+  ])
 
   // Another tab closed the popup or changed the record.
   useEffect(() => {

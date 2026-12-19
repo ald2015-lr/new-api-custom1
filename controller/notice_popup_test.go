@@ -2,9 +2,7 @@ package controller
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"image"
 	"image/gif"
@@ -168,11 +166,6 @@ func noticeImageFixture(t *testing.T, format string, width, height int) []byte {
 		require.FailNow(t, "unknown fixture format "+format)
 	}
 	return buffer.Bytes()
-}
-
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 func TestPublishNoticePopup(t *testing.T) {
@@ -438,7 +431,7 @@ func TestUploadNoticeImage(t *testing.T) {
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			response := decodeNoticePopup[noticeImageUploaded](t, recorder)
 			require.True(t, response.Success, recorder.Body.String())
-			hash := sha256Hex(tc.body)
+			hash := sha256Hex(string(tc.body))
 			assert.Equal(t, noticeImageUploaded{
 				URL: "/api/notice/image/" + hash + "." + tc.extension, Hash: hash, MimeType: tc.mimeType,
 				Size: len(tc.body), Width: tc.width, Height: tc.height,
@@ -455,7 +448,7 @@ func TestUploadNoticeImage(t *testing.T) {
 	require.NotNil(t, audit.Other.Op)
 	params, err := common.Marshal(audit.Other.Op.Params)
 	require.NoError(t, err)
-	assert.JSONEq(t, fmt.Sprintf(`{"sha256":%q}`, sha256Hex(noticeImageFixture(t, "png", 3, 2))), string(params))
+	assert.JSONEq(t, fmt.Sprintf(`{"sha256":%q}`, sha256Hex(string(noticeImageFixture(t, "png", 3, 2)))), string(params))
 
 	dimensions := map[string]any{"side": float64(8192), "megapixels": float64(25)}
 	for _, tc := range []struct {
@@ -488,7 +481,7 @@ func TestUploadNoticeImage(t *testing.T) {
 
 	t.Run("same bytes twice", func(t *testing.T) {
 		body := noticeImageFixture(t, "png", 3, 2)
-		hash := sha256Hex(body)
+		hash := sha256Hex(string(body))
 		require.NoError(t, db.Model(&model.NoticeImage{}).Where("hash = ?", hash).Update("created_at", 1000).Error)
 		recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/image", body)
 		require.True(t, decodeNoticePopup[noticeImageUploaded](t, recorder).Success, recorder.Body.String())
@@ -578,7 +571,7 @@ func TestPublishNoticePopupCleansUnreferencedImages(t *testing.T) {
 	t.Run("keeps an image uploaded again while the cleanup runs", func(t *testing.T) {
 		db := setupNoticePopupTest(t)
 		body := noticeImageFixture(t, "png", 3, 2)
-		hash := sha256Hex(body)
+		hash := sha256Hex(string(body))
 		recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/image", body)
 		require.True(t, decodeNoticePopup[noticeImageUploaded](t, recorder).Success, recorder.Body.String())
 		require.NoError(t, db.Model(&model.NoticeImage{}).Where("hash = ?", hash).Update("created_at", time.Now().Add(-40*24*time.Hour).Unix()).Error)
