@@ -32,6 +32,7 @@ import {
 } from '@/components/ui/tooltip'
 import {
   useCanEditModelPricing,
+  useCanViewModelPricing,
   type ModelPricingConfig,
 } from '@/features/model-pricing/api'
 import { modelPricingDisplay } from '@/features/model-pricing/pricing'
@@ -57,6 +58,7 @@ export function useModelsColumns(
 ): ColumnDef<Model>[] {
   const { t } = useTranslation()
   const canPrice = useCanEditModelPricing()
+  const canViewPrice = useCanViewModelPricing()
   const { setCurrentRow, setOpen } = useModels()
   const vendorMap = useMemo(
     () => new Map(vendors.map((vendor) => [vendor.id, vendor])),
@@ -169,10 +171,10 @@ export function useModelsColumns(
         size: 225,
         enableSorting: false,
         cell: ({ row }) => {
-          if (!canPrice) {
+          if (!canViewPrice) {
             return (
               <span className='text-muted-foreground text-xs'>
-                {t('Super admin')}
+                {t('Restricted')}
               </span>
             )
           }
@@ -193,6 +195,20 @@ export function useModelsColumns(
             )
           }
           const entry = priceMap.get(row.original.model_name)
+          const priceCell = (
+            <ModelPriceCell
+              model={modelPricingDisplay(
+                entry ?? {
+                  model_name: row.original.model_name,
+                  effective: {},
+                }
+              )}
+              options={{ tokenUnit: 'M' }}
+              showExpression={false}
+            />
+          )
+          // The price dialog edits prices; other readers see the price only.
+          if (!canPrice) return <div className='py-1'>{priceCell}</div>
           return (
             <Button
               variant='ghost'
@@ -205,16 +221,7 @@ export function useModelsColumns(
                 setOpen('price-model')
               }}
             >
-              <ModelPriceCell
-                model={modelPricingDisplay(
-                  entry ?? {
-                    model_name: row.original.model_name,
-                    effective: {},
-                  }
-                )}
-                options={{ tokenUnit: 'M' }}
-                showExpression={false}
-              />
+              {priceCell}
             </Button>
           )
         },
@@ -396,5 +403,14 @@ export function useModelsColumns(
         meta: { mobileHidden: true },
       },
     ]
-  }, [t, canPrice, vendorMap, priceMap, pricingState, setCurrentRow, setOpen])
+  }, [
+    t,
+    canPrice,
+    canViewPrice,
+    vendorMap,
+    priceMap,
+    pricingState,
+    setCurrentRow,
+    setOpen,
+  ])
 }

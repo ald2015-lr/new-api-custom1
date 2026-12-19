@@ -16,7 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { AuthUser } from '@/stores/auth-store'
+import { redirect } from '@tanstack/react-router'
+
+import { type AuthUser, useAuthStore } from '@/stores/auth-store'
 
 import { ROLE } from './roles'
 
@@ -29,6 +31,15 @@ export const ADMIN_PERMISSION_RESOURCES = {
   BILLING: 'billing',
   REDEMPTION: 'redemption',
   TASK_PLUGIN: 'task_plugin',
+  // System settings other than the payment gateway.
+  OPTION: 'option',
+  // Task plugins and request processing.
+  PLUGIN: 'plugin',
+  // System info, system tasks, performance and log maintenance.
+  OPS: 'ops',
+  MODEL_AUDIT: 'model_audit',
+  // A recharge resource: root only unless root grants it to one admin.
+  PAYMENT_GATEWAY: 'payment_gateway',
 } as const
 
 export const ADMIN_PERMISSION_ACTIONS = {
@@ -91,6 +102,37 @@ export function hasPermission(
   if (!user) return false
   if (user.role === ROLE.SUPER_ADMIN) return true
   return user.permissions?.admin_permissions?.[resource]?.[action] === true
+}
+
+/** One cell of the permission matrix that a page, section or entry needs. */
+export type AdminPermissionRequirement = { resource: string; action: string }
+
+/**
+ * Whether `user` is an administrator holding `resource:action` (root holds
+ * every cell). Unlike hasPermission it also refuses a common user whose
+ * stored matrix still holds a cell, as the server does.
+ */
+export function holdsAdminPermission(
+  user: AuthUser | null | undefined,
+  resource: string,
+  action: string
+): boolean {
+  return (
+    (user?.role ?? ROLE.GUEST) >= ROLE.ADMIN &&
+    hasPermission(user, resource, action)
+  )
+}
+
+/**
+ * Route guard of a console page gated by one admin permission: anyone who is
+ * not an administrator holding `resource:action` is sent to 403 (root always
+ * passes). It only spares a page that would fail; the server checks the same
+ * permission on every request the page makes.
+ */
+export function requireAdminPermission(resource: string, action: string) {
+  const user = useAuthStore.getState().auth.user
+  if (holdsAdminPermission(user, resource, action)) return
+  throw redirect({ to: '/403' })
 }
 
 // roleGrants returns the baseline grant matrix for the given role key.

@@ -36,6 +36,9 @@ function useInvalidateOnSuccess() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['custom-oauth-providers'] })
       queryClient.invalidateQueries({ queryKey: ['status'] })
+      // A provider change by an administrator pauses privileged sign-ins
+      // until root reviews it (PrivilegedSignInReviewRequired).
+      queryClient.invalidateQueries({ queryKey: ['system-options'] })
     },
   }
 }

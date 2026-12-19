@@ -22,6 +22,8 @@ import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 
+import { useSettingsPageReadOnly } from './settings-page-context'
+
 type FormNavigationGuardProps = {
   when: boolean
   title?: string
@@ -52,7 +54,9 @@ export function FormNavigationGuard({
   const resolvedTitle = title ?? t('Unsaved changes')
   const resolvedMessage =
     message ?? t('You have unsaved changes. Are you sure you want to leave?')
-  const blocker = useBlocker({ condition: when })
+  // A read-only settings page cannot save, so it has nothing to lose.
+  const readOnly = useSettingsPageReadOnly()
+  const blocker = useBlocker({ condition: when && !readOnly })
   const [showDialog, setShowDialog] = useState(false)
 
   // Listen to blocker status changes

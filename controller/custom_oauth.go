@@ -141,7 +141,11 @@ type FetchCustomOAuthDiscoveryRequest struct {
 	IssuerURL    string `json:"issuer_url"`
 }
 
-// FetchCustomOAuthDiscovery fetches OIDC discovery document via backend (root-only route)
+// FetchCustomOAuthDiscovery fetches an OIDC discovery document for the
+// settings page (option:write). Root may fetch any http(s) URL, internal
+// identity providers included; an admin's fetch goes through the strict
+// protected client (https on port 443 to a public address, redirects checked
+// the same way), so the route cannot read internal services (ASVS 1.3.6).
 func FetchCustomOAuthDiscovery(c *gin.Context) {
 	var req FetchCustomOAuthDiscoveryRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -180,6 +184,10 @@ func FetchCustomOAuthDiscovery(c *gin.Context) {
 	httpReq.Header.Set("Accept", "application/json")
 
 	client := &http.Client{Timeout: 20 * time.Second}
+	if c.GetInt("role") < common.RoleRootUser {
+		// No fixed timeout: the 20 s context above bounds the request.
+		client = service.NewStrictProtectedFetchHTTPClient()
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch the Discovery configuration: {{error}}", map[string]any{"error": err.Error()})
@@ -254,6 +262,14 @@ func CreateCustomOAuthProvider(c *gin.Context) {
 		AccessDeniedMessage:   req.AccessDeniedMessage,
 	}
 
+	// A provider an admin configures decides who its sign-ins are, so it
+	// waits for root's review before it signs anyone in as an administrator.
+	if c.GetInt("role") < common.RoleRootUser {
+		if err := holdPrivilegedSignIns(c); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	if err := model.CreateCustomOAuthProvider(provider); err != nil {
 		common.ApiError(c, err)
 		return
@@ -380,6 +396,12 @@ func UpdateCustomOAuthProvider(c *gin.Context) {
 		provider.AccessDeniedMessage = *req.AccessDeniedMessage
 	}
 
+	if c.GetInt("role") < common.RoleRootUser {
+		if err := holdPrivilegedSignIns(c); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	if err := model.UpdateCustomOAuthProvider(provider); err != nil {
 		common.ApiError(c, err)
 		return

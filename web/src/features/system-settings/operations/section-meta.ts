@@ -16,6 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+} from '@/lib/admin-permissions'
+
 import { createSectionMeta } from '../utils/section-meta'
 
 /**
@@ -25,13 +30,23 @@ import { createSectionMeta } from '../utils/section-meta'
  * Keep it in step with section-registry.tsx (same ids, order and default;
  * checked by ../__tests__/section-meta.test.tsx).
  */
+// Log maintenance and performance run system tasks and read server state.
+const OPS_READ = {
+  resource: ADMIN_PERMISSION_RESOURCES.OPS,
+  action: ADMIN_PERMISSION_ACTIONS.READ,
+}
+
 const OPERATIONS_SECTIONS = [
   { id: 'behavior', titleKey: 'System Behavior' },
   { id: 'alerts', titleKey: 'Model performance metrics' },
   { id: 'email', titleKey: 'Email & Notifications' },
   { id: 'worker', titleKey: 'Worker Proxy' },
-  { id: 'logs', titleKey: 'Log Maintenance' },
-  { id: 'performance', titleKey: 'Performance' },
+  { id: 'logs', titleKey: 'Log Maintenance', requiredPermission: OPS_READ },
+  {
+    id: 'performance',
+    titleKey: 'Performance',
+    requiredPermission: OPS_READ,
+  },
   { id: 'update-checker', titleKey: 'System maintenance' },
 ] as const
 
@@ -47,3 +62,4 @@ const operationsMeta = createSectionMeta<OperationsSectionId>({
 export const OPERATIONS_SECTION_IDS = operationsMeta.sectionIds
 export const OPERATIONS_DEFAULT_SECTION = operationsMeta.defaultSection
 export const getOperationsSectionNavItems = operationsMeta.getSectionNavItems
+export const resolveOperationsSection = operationsMeta.resolveAllowedSection

@@ -19,20 +19,24 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { BillingSettings } from '@/features/system-settings/billing'
-import {
-  BILLING_DEFAULT_SECTION,
-  BILLING_SECTION_IDS,
-} from '@/features/system-settings/billing/section-meta'
+import { resolveBillingSection } from '@/features/system-settings/billing/section-meta'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute(
   '/_authenticated/system-settings/billing/$section'
 )({
   beforeLoad: ({ params }) => {
-    const validSections = BILLING_SECTION_IDS as unknown as string[]
-    if (!validSections.includes(params.section)) {
+    // Billing sections need billing:read and the payment gateway needs
+    // payment_gateway:read; a deputy admin holds neither and lands on Site.
+    const section = resolveBillingSection(
+      params.section,
+      useAuthStore.getState().auth.user
+    )
+    if (section === null) throw redirect({ to: '/system-settings/site' })
+    if (section !== params.section) {
       throw redirect({
         to: '/system-settings/billing/$section',
-        params: { section: BILLING_DEFAULT_SECTION },
+        params: { section },
       })
     }
   },

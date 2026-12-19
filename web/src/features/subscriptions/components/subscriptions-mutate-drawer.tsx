@@ -63,8 +63,14 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { getPaymentErrorTranslation } from '@/features/wallet/lib/payment'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createPlan,
@@ -98,6 +104,19 @@ export function SubscriptionsMutateDrawer({
   const { t } = useTranslation()
   const isEdit = !!currentRow?.plan?.id
   const { triggerRefresh } = useSubscriptions()
+  // The Waffo Pancake catalog and product creation belong to the payment
+  // gateway; without it the product ID is typed like the Stripe and Creem IDs.
+  const currentUser = useAuthStore((state) => state.auth.user)
+  const canListPancakeProducts = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.PAYMENT_GATEWAY,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
+  const canCreatePancakeProduct = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.PAYMENT_GATEWAY,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const { meta: currencyMeta } = getCurrencyDisplay()
   const tokensOnly = currencyMeta.kind === 'tokens'
   const currencyLabel = getCurrencyLabel()
@@ -131,6 +150,7 @@ export function SubscriptionsMutateDrawer({
         })
         .catch(() => {})
       // Best-effort — empty list still lets the operator use "+ Create".
+      if (!canListPancakeProducts) return
       listWaffoPancakeSubscriptionProductOptions()
         .then((res) => {
           if (
@@ -148,7 +168,7 @@ export function SubscriptionsMutateDrawer({
         })
         .catch(() => setPancakeProducts([]))
     }
-  }, [open, currentRow, form])
+  }, [open, currentRow, form, canListPancakeProducts])
 
   const durationUnit = form.watch('duration_unit')
   const resetPeriod = form.watch('quota_reset_period')
@@ -791,33 +811,43 @@ export function SubscriptionsMutateDrawer({
                     <FormItem>
                       <FormLabel>Waffo Pancake Product ID</FormLabel>
                       <div className='flex gap-2'>
-                        <Combobox
-                          options={items}
-                          value={field.value || ''}
-                          onValueChange={(v) => field.onChange(v)}
-                          disabled={items.length === 0}
-                          className='w-full flex-1'
-                          placeholder={t('Select a product')}
-                        />
-                        <Button
-                          type='button'
-                          variant='outline'
-                          onClick={handleCreatePancakeProduct}
-                          disabled={
-                            creatingPancakeProduct || !pancakeCreateReady
-                          }
-                          className='shrink-0'
-                        >
-                          {creatingPancakeProduct
-                            ? t('Creating...')
-                            : `+ ${t('Create')}`}
-                        </Button>
-                      </div>
-                      <FormDescription>
-                        {t(
-                          'Creates a Pancake product in the saved store using this plan’s title and price. Requires Waffo Pancake to be fully configured in Payment settings first.'
+                        {canListPancakeProducts ? (
+                          <Combobox
+                            options={items}
+                            value={field.value || ''}
+                            onValueChange={(v) => field.onChange(v)}
+                            disabled={items.length === 0}
+                            className='w-full flex-1'
+                            placeholder={t('Select a product')}
+                          />
+                        ) : (
+                          <FormControl>
+                            <Input {...field} placeholder='PROD_...' />
+                          </FormControl>
                         )}
-                      </FormDescription>
+                        {canCreatePancakeProduct && (
+                          <Button
+                            type='button'
+                            variant='outline'
+                            onClick={handleCreatePancakeProduct}
+                            disabled={
+                              creatingPancakeProduct || !pancakeCreateReady
+                            }
+                            className='shrink-0'
+                          >
+                            {creatingPancakeProduct
+                              ? t('Creating...')
+                              : `+ ${t('Create')}`}
+                          </Button>
+                        )}
+                      </div>
+                      {canCreatePancakeProduct && (
+                        <FormDescription>
+                          {t(
+                            'Creates a Pancake product in the saved store using this plan’s title and price. Requires Waffo Pancake to be fully configured in Payment settings first.'
+                          )}
+                        </FormDescription>
+                      )}
                       <FormMessage />
                     </FormItem>
                   )

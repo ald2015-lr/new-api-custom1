@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -20,7 +21,11 @@ type flowQuotaResponse struct {
 func setupFlowControllerTestDB(t *testing.T) {
 	t.Helper()
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.QuotaData{}))
+	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.QuotaData{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	// The node and token dimensions follow ops:read: root, and admins unless
+	// root turned it off (admin 7 here).
+	initManageUserAuthz(t, db)
+	require.NoError(t, authz.SetUserPermissions(7, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}}))
 	require.NoError(t, model.DB.Create(&model.Channel{Id: 1, Name: "east"}).Error)
 	require.NoError(t, model.DB.Create(&model.Token{Id: 11, UserId: 1, Key: "sk-primary", Name: "primary"}).Error)
 	require.NoError(t, model.DB.Create(&model.Token{Id: 22, UserId: 2, Key: "sk-backup", Name: "backup"}).Error)
@@ -66,6 +71,7 @@ func TestGetAllFlowQuotaDatesUsesAdminDimensions(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", 7)
 	ctx.Set("role", common.RoleAdminUser)
 	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/flow?start_timestamp=1000&end_timestamp=2000&username=bob", nil)
 
@@ -83,20 +89,23 @@ func TestGetAllFlowQuotaDatesUsesAdminDimensions(t *testing.T) {
 func TestGetAllFlowQuotaDatesUsesRootDimensions(t *testing.T) {
 	setupFlowControllerTestDB(t)
 
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Set("role", common.RoleRootUser)
-	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/flow?start_timestamp=1000&end_timestamp=2000&username=alice", nil)
+	for _, viewer := range []struct{ id, role int }{{1, common.RoleRootUser}, {8, common.RoleAdminUser}} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", viewer.id)
+		ctx.Set("role", viewer.role)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/flow?start_timestamp=1000&end_timestamp=2000&username=alice", nil)
 
-	GetAllFlowQuotaDates(ctx)
+		GetAllFlowQuotaDates(ctx)
 
-	payload := decodeFlowQuotaResponse(t, recorder)
-	require.Len(t, payload.Data, 1)
-	require.Equal(t, "alice", payload.Data[0].Username)
-	require.Equal(t, "node-a", payload.Data[0].NodeName)
-	require.Equal(t, "primary", payload.Data[0].TokenName)
-	require.Equal(t, "default", payload.Data[0].UseGroup)
-	require.Equal(t, "east", payload.Data[0].ChannelName)
+		payload := decodeFlowQuotaResponse(t, recorder)
+		require.Len(t, payload.Data, 1)
+		require.Equal(t, "alice", payload.Data[0].Username)
+		require.Equal(t, "node-a", payload.Data[0].NodeName, "role %d", viewer.role)
+		require.Equal(t, "primary", payload.Data[0].TokenName)
+		require.Equal(t, "default", payload.Data[0].UseGroup)
+		require.Equal(t, "east", payload.Data[0].ChannelName)
+	}
 }
 
 func TestGetUserFlowQuotaDatesRestrictsToAuthenticatedUser(t *testing.T) {

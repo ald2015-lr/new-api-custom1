@@ -19,7 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { BULK_BAR_ABOVE_FOOTER } from '../components/bulk-target-actions'
 import { StatusSection } from '../components/status-section'
@@ -32,6 +35,18 @@ import {
   refused,
   renderWithClient,
 } from './fixtures'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 const SWITCH_LABEL = 'Show the model status page to users'
 
@@ -131,6 +146,41 @@ describe('user-page switch', () => {
     expect(toggle).not.toBeChecked()
     expect(api.put).not.toHaveBeenCalled()
     await waitFor(() => expect(toggle).toHaveFocus())
+  })
+
+  it('says that root and administrators with model audit access always see the page', async () => {
+    serve()
+    renderWithClient(<StatusSection />)
+
+    expect(
+      await screen.findByText(
+        'Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.queryByText(
+        'Users see the page only while model audits are enabled. Root always sees it.'
+      )
+    ).toBeNull()
+  })
+
+  it('keeps the switch disabled for an admin without Model audit: Edit', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 5,
+      username: 'viewer',
+      role: ROLE.ADMIN,
+      permissions: {
+        admin_permissions: { model_audit: { read: true, write: false } },
+      },
+    })
+    serve()
+    renderWithClient(<StatusSection />)
+
+    const toggle = await screen.findByRole('switch', { name: SWITCH_LABEL })
+    await waitFor(() =>
+      expect(screen.getAllByRole('switch').length).toBeGreaterThan(0)
+    )
+    expect(toggle).toHaveAttribute('aria-disabled', 'true')
   })
 
   it('saves the option as true after confirmation', async () => {

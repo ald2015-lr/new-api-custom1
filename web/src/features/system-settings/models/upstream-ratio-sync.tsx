@@ -46,6 +46,7 @@ import {
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { fetchUpstreamRatios, getUpstreamChannels } from '../api'
+import { useSettingsPageReadOnly } from '../components/settings-page-context'
 import type {
   DifferencesMap,
   PricingSyncModels,
@@ -96,6 +97,8 @@ type SyncPreview = {
 
 export function UpstreamRatioSync() {
   const { t } = useTranslation()
+  // Fetching sources sends option:write requests and applying saves prices.
+  const readOnly = useSettingsPageReadOnly()
   const queryClient = useQueryClient()
   const currencyConfig = useSystemConfigStore((state) => state.config.currency)
   const currency = useMemo(
@@ -422,14 +425,16 @@ export function UpstreamRatioSync() {
         ) : (
           <UpstreamRatioSyncTable
             toolbar={
-              <Button
-                variant='outline'
-                onClick={() => setChannelDialogOpen(true)}
-                disabled={isLoading}
-              >
-                <RefreshCcw className='size-4' aria-hidden />
-                {t('Select price sources')}
-              </Button>
+              !readOnly && (
+                <Button
+                  variant='outline'
+                  onClick={() => setChannelDialogOpen(true)}
+                  disabled={isLoading}
+                >
+                  <RefreshCcw className='size-4' aria-hidden />
+                  {t('Select price sources')}
+                </Button>
+              )
             }
             prices={prices}
             differences={differences}
@@ -504,18 +509,20 @@ export function UpstreamRatioSync() {
             </Button>
           )}
         </div>
-        <Button
-          onClick={handleApplySync}
-          disabled={
-            !pricingBaseline ||
-            !Object.keys(selectedSources).length ||
-            hasAdjustmentErrors ||
-            isLoading
-          }
-        >
-          <CheckSquare className='size-4' aria-hidden />
-          {t('Apply Sync')}
-        </Button>
+        {!readOnly && (
+          <Button
+            onClick={handleApplySync}
+            disabled={
+              !pricingBaseline ||
+              !Object.keys(selectedSources).length ||
+              hasAdjustmentErrors ||
+              isLoading
+            }
+          >
+            <CheckSquare className='size-4' aria-hidden />
+            {t('Apply Sync')}
+          </Button>
+        )}
       </div>
       <ChannelSelectorDialog
         open={channelDialogOpen}

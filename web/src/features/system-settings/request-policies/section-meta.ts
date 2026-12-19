@@ -42,3 +42,4 @@ const policyMeta = createSectionMeta<PolicySectionId>({
 export const POLICY_SECTION_IDS = policyMeta.sectionIds
 export const POLICY_DEFAULT_SECTION = policyMeta.defaultSection
 export const getPolicySectionNavItems = policyMeta.getSectionNavItems
+export const resolvePolicySection = policyMeta.resolveAllowedSection

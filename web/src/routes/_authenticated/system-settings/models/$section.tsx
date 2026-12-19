@@ -19,10 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { ModelSettings } from '@/features/system-settings/models'
-import {
-  MODELS_DEFAULT_SECTION,
-  MODELS_SECTION_IDS,
-} from '@/features/system-settings/models/section-meta'
+import { resolveModelsSection } from '@/features/system-settings/models/section-meta'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute(
   '/_authenticated/system-settings/models/$section'
@@ -42,11 +40,15 @@ export const Route = createFileRoute(
         replace: true,
       })
     }
-    const validSections = MODELS_SECTION_IDS as unknown as string[]
-    if (!validSections.includes(params.section)) {
+    const section = resolveModelsSection(
+      params.section,
+      useAuthStore.getState().auth.user
+    )
+    if (section === null) throw redirect({ to: '/system-settings/site' })
+    if (section !== params.section) {
       throw redirect({
         to: '/system-settings/models/$section',
-        params: { section: MODELS_DEFAULT_SECTION },
+        params: { section },
       })
     }
   },

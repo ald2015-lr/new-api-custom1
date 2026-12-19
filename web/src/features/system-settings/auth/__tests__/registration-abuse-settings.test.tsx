@@ -30,6 +30,8 @@ import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import type { InviteAbusePreview, UpdateOptionRequest } from '../../types'
@@ -176,7 +178,26 @@ function playExitAnimations() {
   }
 }
 
+/** A deputy admin: no billing permission, so no invite abuse preview. */
+function signInDeputy() {
+  useAuthStore.getState().auth.setUser({
+    id: 7,
+    username: 'deputy',
+    role: ROLE.ADMIN,
+    admin_role: 'deputy',
+    permissions: {
+      admin_permissions: {
+        option: { read: true, write: true },
+        billing: { read: false, write: false },
+      },
+    },
+  })
+}
+
 beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   vi.spyOn(api, 'put').mockResolvedValue({
     data: { success: true, message: '' },
@@ -184,6 +205,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
   clients.splice(0).forEach((client) => client.clear())
   localStorage.clear()
 })
@@ -590,6 +612,51 @@ describe('Invite abuse protection settings', () => {
 
     await waitFor(() =>
       expect(savedRules()).toEqual([{ InviteAbuseBanThreshold: 3 }])
+    )
+  })
+
+  it('offers no preview to an admin without View recharge records', async () => {
+    signInDeputy()
+    await renderSection(
+      <InviteAbuseSection defaultValues={inviteAbuseDefaults} />
+    )
+
+    expect(
+      await screen.findByRole('switch', {
+        name: 'Ban invite abuse automatically',
+      })
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Preview' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('asks an admin without View recharge records to confirm without loading a preview', async () => {
+    const user = userEvent.setup()
+    signInDeputy()
+    const get = vi.spyOn(api, 'get')
+    await renderSection(
+      <InviteAbuseSection defaultValues={inviteAbuseDefaults} />
+    )
+
+    await user.click(
+      screen.getByRole('switch', { name: 'Ban invite abuse automatically' })
+    )
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    const confirm = await screen.findByRole('alertdialog', {
+      name: 'Turn on automatic invite abuse bans?',
+    })
+    expect(
+      within(confirm).getByText(
+        'Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.'
+      )
+    ).toBeInTheDocument()
+    expect(get).not.toHaveBeenCalled()
+    await user.click(within(confirm).getByRole('button', { name: 'Turn on' }))
+
+    await waitFor(() =>
+      expect(savedRules()).toEqual([{ InviteAbuseBanEnabled: true }])
     )
   })
 

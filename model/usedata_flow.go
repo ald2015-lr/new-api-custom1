@@ -22,9 +22,12 @@ type FlowQuotaData struct {
 	Quota       int    `json:"quota" gorm:"column:quota"`
 }
 
-func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int) ([]*FlowQuotaData, error) {
+// GetFlowQuotaData returns the flow data of every user for an administrator
+// (role >= admin), else the user's own (userID). upstreamDiagnostics adds the
+// node and token dimensions (root, or an admin holding ops:read).
+func GetFlowQuotaData(startTime int64, endTime int64, username string, userID int, role int, upstreamDiagnostics bool) ([]*FlowQuotaData, error) {
 	switch {
-	case role >= common.RoleRootUser:
+	case role >= common.RoleAdminUser && upstreamDiagnostics:
 		return getRootFlowQuotaData(startTime, endTime, username)
 	case role >= common.RoleAdminUser:
 		return getAdminFlowQuotaData(startTime, endTime, username)

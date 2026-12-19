@@ -18,12 +18,25 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 
+import {
+  type AdminPermissionRequirement,
+  hasPermission,
+} from '@/lib/admin-permissions'
+import type { AuthUser } from '@/stores/auth-store'
+
 /**
  * Id and title of a settings section, without its component.
  */
 export type SectionMetaDefinition = {
   id: string
   titleKey: string
+  /**
+   * Admin permission the section needs beyond option:read, which every
+   * System Settings page needs. The section is hidden from the settings
+   * sidebar and its URL sends the viewer to another section without it; the
+   * server refuses its keys and actions on its own.
+   */
+  requiredPermission?: AdminPermissionRequirement
 }
 
 /**
@@ -69,12 +82,41 @@ export function createSectionMeta<TSectionId extends string>(
           ? `${config.basePath}/${section.id}`
           : `${config.basePath}?section=${section.id}`,
       badge: badges?.[section.id as TSectionId],
+      requiredPermission: section.requiredPermission,
     }))
+  }
+
+  /**
+   * The section `user` is shown for `sectionId`: that section when the user
+   * holds its permission, otherwise the default section or else the first
+   * section the user may open, or null when the page has none for the user.
+   */
+  function resolveAllowedSection(
+    sectionId: string,
+    user: AuthUser | null | undefined
+  ): TSectionId | null {
+    const allowed = config.sections
+      .filter(
+        (section) =>
+          section.requiredPermission === undefined ||
+          hasPermission(
+            user,
+            section.requiredPermission.resource,
+            section.requiredPermission.action
+          )
+      )
+      .map((section) => section.id as TSectionId)
+    if (allowed.includes(sectionId as TSectionId)) {
+      return sectionId as TSectionId
+    }
+    if (allowed.includes(config.defaultSection)) return config.defaultSection
+    return allowed[0] ?? null
   }
 
   return {
     sectionIds,
     defaultSection: config.defaultSection,
     getSectionNavItems,
+    resolveAllowedSection,
   }
 }

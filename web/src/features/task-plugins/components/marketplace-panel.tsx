@@ -36,6 +36,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
 import { listMarketplaceSources, listTaskPlugins } from '../api'
+import { useCanManagePlugins } from '../hooks/use-can-manage-plugins'
 import {
   COMMUNITY_MARKETPLACE_INDEX_URL,
   deriveInstallState,
@@ -87,6 +88,7 @@ type MarketplaceGroup = 'official' | 'community'
 
 export function MarketplacePanel(props: MarketplacePanelProps) {
   const { t, i18n } = useTranslation()
+  const canManage = useCanManagePlugins()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [group, setGroup] = useState<MarketplaceGroup | null>(null)
@@ -236,9 +238,11 @@ export function MarketplacePanel(props: MarketplacePanelProps) {
                 </code>
               )}
             </EmptyHeader>
-            <Button onClick={() => setSourcesOpen(true)}>
-              {t('Manage sources')}
-            </Button>
+            {canManage && (
+              <Button onClick={() => setSourcesOpen(true)}>
+                {t('Manage sources')}
+              </Button>
+            )}
           </Empty>
         )}
 
@@ -267,7 +271,7 @@ export function MarketplacePanel(props: MarketplacePanelProps) {
                   sources={groupSources}
                   selected={selectedSource}
                   onSelect={(source) => setSelectedSourceUrl(source.index_url)}
-                  onManage={() => setSourcesOpen(true)}
+                  onManage={canManage ? () => setSourcesOpen(true) : undefined}
                 />
                 <Button
                   variant='outline'
@@ -278,7 +282,7 @@ export function MarketplacePanel(props: MarketplacePanelProps) {
                   <RefreshCw />
                   {t('Refresh')}
                 </Button>
-                {updates.length > 0 && (
+                {canManage && updates.length > 0 && (
                   <Button
                     size='sm'
                     variant={updateCount ? 'default' : 'outline'}

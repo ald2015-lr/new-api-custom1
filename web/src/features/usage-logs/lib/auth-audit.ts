@@ -81,6 +81,10 @@ export function authAuditValueLabel(
         return t('captcha missing or incorrect')
       case 'invalid_email':
         return t('invalid email address')
+      case 'privileged_review_required':
+        return t(
+          'paused for administrator accounts until root reviews the sign-in settings'
+        )
       default:
         return value
     }
@@ -156,6 +160,12 @@ export function authAuditValueLabel(
       return t('link does not match the account')
     case 'server_error':
       return t('server error')
+    case 'privileged_review_required':
+      // An OIDC, custom OAuth or WeChat sign-in into an administrator or
+      // root account while the privileged sign-in review hold is on.
+      return t(
+        'sign-in paused for administrator accounts until root reviews the sign-in settings'
+      )
     default:
       return value
   }

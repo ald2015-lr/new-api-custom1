@@ -369,6 +369,15 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 		common.ApiErrorT(c, "User has been banned")
 		return
 	}
+	// The identity of an OIDC or custom OAuth sign-in is what the configured
+	// userinfo endpoint answers, a setting admins may change.
+	switch provider.(type) {
+	case *oauth.OIDCProvider, *oauth.GenericOAuthProvider:
+		if privilegedSignInPaused(user) {
+			refusePausedPrivilegedSignIn(c, user)
+			return
+		}
+	}
 
 	// 9. Setup login
 	setupLogin(user, migration, c)

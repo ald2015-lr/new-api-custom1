@@ -26,9 +26,11 @@ import {
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
-import { beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import { LogSettingsSection } from '../log-settings-section'
@@ -68,6 +70,9 @@ async function renderSettings() {
 }
 
 beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
   vi.spyOn(api, 'get').mockImplementation(async (url) => ({
     data: {
       success: true,
@@ -125,6 +130,66 @@ test('the page shows the log modules in order, each with its own controls', asyn
   expect(
     await within(server).findByRole('button', { name: 'Clean Up Log Files' })
   ).toBeVisible()
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
+
+test('an admin without Recharge users and manage plans gets no history log cleanup', async () => {
+  // A deputy admin: operations, but never billing:write, which the cleanup
+  // needs because it also deletes top-up records.
+  useAuthStore.getState().auth.setUser({
+    id: 7,
+    username: 'deputy',
+    role: ROLE.ADMIN,
+    admin_role: 'deputy',
+    permissions: {
+      admin_permissions: {
+        option: { read: true, write: true },
+        ops: { read: true, write: true },
+        billing: { read: false, write: false },
+      },
+    },
+  })
+  await renderSettings()
+
+  expect(
+    screen.queryByRole('group', { name: 'Clean history logs' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Clean logs' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.getByRole('group', { name: 'Server Log Management' })
+  ).toBeVisible()
+})
+
+test('an admin without Operations: Edit sees the server log files without the cleanup', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: {
+        option: { read: true, write: true },
+        ops: { read: true, write: false },
+        billing: { read: true, write: true },
+      },
+    },
+  })
+  await renderSettings()
+  const server = screen.getByRole('group', { name: 'Server Log Management' })
+
+  expect(
+    await within(server).findByText('Total Log Size', { exact: false })
+  ).toBeVisible()
+  expect(
+    within(server).queryByRole('button', { name: 'Clean Up Log Files' })
+  ).toBeNull()
+  expect(
+    screen.queryByRole('group', { name: 'Clean history logs' })
+  ).not.toBeInTheDocument()
 })
 
 test('confirming a history cleanup starts the task and shows its progress in that module', async () => {

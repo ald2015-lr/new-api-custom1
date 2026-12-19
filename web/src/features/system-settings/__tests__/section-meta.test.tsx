@@ -28,12 +28,20 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { cleanup, render, screen } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { TFunction } from 'i18next'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { SYSTEM_SETTINGS_VIEW } from '@/components/layout/config/system-settings.config'
 import { useSidebarView } from '@/hooks/use-sidebar-view'
+import type { AdminPermissionMatrix } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { Route as AuthSectionRoute } from '@/routes/_authenticated/system-settings/auth/$section'
@@ -76,10 +84,16 @@ import * as siteRegistry from '../site/section-registry'
 // The route guards and the settings sidebar read each page's section-meta.ts,
 // which carries no components, so System Settings stays out of the entry and
 // the layout chunk. The registries keep the components. These tests hold the
-// two in step and check that every section is reached exactly as before, for
-// root and for the admin kinds who must not reach System Settings at all.
+// two in step and check where root and each kind of admin lands: System
+// Settings needs option:read, billing sections billing:read, the payment
+// gateway payment_gateway:read and log maintenance and performance ops:read.
 
-type NavItem = { title: string; url: string; badge?: string }
+type NavItem = {
+  title: string
+  url: string
+  badge?: string
+  requiredPermission?: { resource: string; action: string }
+}
 type NavItems = (
   t: TFunction,
   badges?: Partial<Record<string, string>>
@@ -254,30 +268,52 @@ const PAGES: SettingsPage[] = [
 
 const t = ((key: string) => key) as unknown as TFunction
 
-function rechargeCapabilities(granted: boolean) {
+/** The sidebar fields the registry and the metadata must agree on. */
+function titlesUrlsAndBadges(items: NavItem[]) {
+  return items.map((item) => ({
+    title: item.title,
+    url: item.url,
+    badge: item.badge,
+  }))
+}
+
+const READ_WRITE = { read: true, write: true }
+const NONE = { read: false, write: false }
+
+/** Capabilities the server reports for an admin with the default baseline. */
+const ADMIN_BASELINE: AdminPermissionMatrix = {
+  option: READ_WRITE,
+  plugin: READ_WRITE,
+  ops: READ_WRITE,
+  model_audit: READ_WRITE,
+  billing: READ_WRITE,
+  redemption: NONE,
+  payment_gateway: NONE,
+}
+
+function adminWith(
+  overrides: AdminPermissionMatrix,
+  adminRole: 'admin' | 'deputy' = 'admin'
+): AuthUser {
   return {
-    billing: { read: granted, write: granted },
-    redemption: { read: granted, write: granted },
+    id: adminRole === 'admin' ? 2 : 3,
+    username: adminRole,
+    role: ROLE.ADMIN,
+    admin_role: adminRole,
+    permissions: { admin_permissions: { ...ADMIN_BASELINE, ...overrides } },
   }
 }
 
-const VIEWERS: Record<'root' | 'admin' | 'deputy', AuthUser> = {
+const VIEWERS = {
   root: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
-  admin: {
-    id: 2,
-    username: 'admin',
-    role: ROLE.ADMIN,
-    admin_role: 'admin',
-    permissions: { admin_permissions: rechargeCapabilities(true) },
-  },
-  deputy: {
-    id: 3,
-    username: 'deputy',
-    role: ROLE.ADMIN,
-    admin_role: 'deputy',
-    permissions: { admin_permissions: rechargeCapabilities(false) },
-  },
-}
+  admin: adminWith({}),
+  // A deputy holds the admin baseline without any recharge resource.
+  deputy: adminWith({ billing: NONE }, 'deputy'),
+  adminWithoutOption: adminWith({ option: NONE }),
+  deputyWithoutOption: adminWith({ billing: NONE, option: NONE }, 'deputy'),
+  adminWithoutOps: adminWith({ ops: NONE }),
+  paymentAdmin: adminWith({ payment_gateway: { read: true, write: false } }),
+} satisfies Record<string, AuthUser>
 
 /** Every page and section URL, plus an unknown section per page. */
 const SECTION_PATHS = PAGES.flatMap((page) =>
@@ -286,6 +322,7 @@ const SECTION_PATHS = PAGES.flatMap((page) =>
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   useAuthStore.getState().auth.reset()
 })
 
@@ -349,8 +386,8 @@ describe('section metadata matches the section registry', () => {
   it.each(PAGES.map((page) => [page.name, page]))(
     '%s: same sidebar titles, URLs and badges',
     (_name, page) => {
-      expect(page.meta.navItems(t, page.badges)).toEqual(
-        page.registry.navItems(t, page.badges)
+      expect(titlesUrlsAndBadges(page.meta.navItems(t, page.badges))).toEqual(
+        titlesUrlsAndBadges(page.registry.navItems(t, page.badges))
       )
     }
   )
@@ -392,9 +429,7 @@ describe('System Settings routes', () => {
     )
   })
 
-  // Recharge and top-up settings live in billing (payment gateway, quota and
-  // top-up link, check-in rewards); neither kind of admin opens any section.
-  it.each(['admin', 'deputy'] as const)(
+  it.each(['adminWithoutOption', 'deputyWithoutOption'] as const)(
     'an %s is sent to 403 from every System Settings URL',
     async (kind) => {
       useAuthStore.getState().auth.setUser(VIEWERS[kind])
@@ -409,17 +444,101 @@ describe('System Settings routes', () => {
       }
     }
   )
+
+  it('an admin without option read is redirected to 403', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.adminWithoutOption)
+    expect(await landingPath('/system-settings/site/system-info')).toBe('/403')
+  })
+
+  it('a common user is redirected to 403', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 4,
+      username: 'user',
+      role: ROLE.USER,
+      permissions: { admin_permissions: ADMIN_BASELINE },
+    })
+    expect(await landingPath('/system-settings/site/system-info')).toBe('/403')
+  })
+
+  it('an admin with option read reaches /system-settings/site', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.admin)
+    expect(await landingPath('/system-settings/site')).toBe(
+      '/system-settings/site/system-info'
+    )
+  })
+
+  it('an admin reaches every section except the payment gateway', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.admin)
+    for (const path of SECTION_PATHS) {
+      if (path === '/system-settings/billing/payment') continue
+      expect(await landingPath(path)).toBe(path)
+    }
+  })
+
+  it('an admin opening /system-settings/billing/payment lands on /system-settings/billing/quota', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.admin)
+    expect(await landingPath('/system-settings/billing/payment')).toBe(
+      '/system-settings/billing/quota'
+    )
+  })
+
+  it('root opens /system-settings/billing/payment', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.root)
+    expect(await landingPath('/system-settings/billing/payment')).toBe(
+      '/system-settings/billing/payment'
+    )
+  })
+
+  it('an admin root granted payment gateway read opens /system-settings/billing/payment', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.paymentAdmin)
+    expect(await landingPath('/system-settings/billing/payment')).toBe(
+      '/system-settings/billing/payment'
+    )
+  })
+
+  it.each(['/system-settings/billing/quota', '/system-settings/billing'])(
+    'a deputy opening %s lands on /system-settings/site/system-info',
+    async (path) => {
+      useAuthStore.getState().auth.setUser(VIEWERS.deputy)
+      expect(await landingPath(path)).toBe('/system-settings/site/system-info')
+    }
+  )
+
+  it('a deputy reaches the sections outside Billing & Payment', async () => {
+    useAuthStore.getState().auth.setUser(VIEWERS.deputy)
+    for (const path of SECTION_PATHS) {
+      if (path.startsWith('/system-settings/billing/')) continue
+      expect(await landingPath(path)).toBe(path)
+    }
+  })
+
+  it.each([
+    '/system-settings/operations/performance',
+    '/system-settings/operations/logs',
+  ])(
+    'an admin without ops read opening %s lands on /system-settings/operations/behavior',
+    async (path) => {
+      useAuthStore.getState().auth.setUser(VIEWERS.adminWithoutOps)
+      expect(await landingPath(path)).toBe(
+        '/system-settings/operations/behavior'
+      )
+    }
+  )
 })
 
 describe('System Settings sidebar', () => {
   it('lists every section of every page with the registry titles and URLs', () => {
     const groups = SYSTEM_SETTINGS_VIEW.getNavGroups(t, { modelPricing: '3' })
     const pages = groups.flatMap((group) => group.items)
-    expect(pages.map((page) => page.items)).toEqual(
+    expect(
+      pages.map((page) => titlesUrlsAndBadges((page.items ?? []) as NavItem[]))
+    ).toEqual(
       PAGES.map((page) =>
-        page.registry.navItems(
-          t,
-          page.name === 'billing' ? { 'model-pricing': '3' } : undefined
+        titlesUrlsAndBadges(
+          page.registry.navItems(
+            t,
+            page.name === 'billing' ? { 'model-pricing': '3' } : undefined
+          )
         )
       )
     )
@@ -465,13 +584,16 @@ describe('System Settings sidebar', () => {
     return Array.from(list.querySelectorAll('li'), (item) => item.textContent)
   }
 
-  it('shows the System Settings entry to root', async () => {
-    expect(await mainSidebarUrls(VIEWERS.root)).toContain(
-      '/system-settings/site'
-    )
-  })
+  it.each(['root', 'admin', 'deputy'] as const)(
+    'shows the System Settings entry to a %s with option read',
+    async (kind) => {
+      expect(await mainSidebarUrls(VIEWERS[kind])).toContain(
+        '/system-settings/site'
+      )
+    }
+  )
 
-  it.each(['admin', 'deputy'] as const)(
+  it.each(['adminWithoutOption', 'deputyWithoutOption'] as const)(
     'shows no System Settings entry to an %s',
     async (kind) => {
       const urls = await mainSidebarUrls(VIEWERS[kind])
@@ -486,6 +608,151 @@ describe('System Settings sidebar', () => {
 // Importing a registry (it imports every section component) from a route file
 // or from the sidebar config would pull all of System Settings back into the
 // entry chunk or the layout chunk that every page loads.
+// While an administrator's change to sign-in or email delivery settings is
+// unreviewed, the server pauses OIDC, custom OAuth and WeChat sign-ins into
+// administrator and root accounts and password reset emails to them.
+describe('privileged sign-in review notice', () => {
+  const NOTICE_TITLE = 'Sign-in settings need root review'
+  const pages = [
+    { name: 'Authentication', path: '/system-settings/auth/basic-auth' },
+    {
+      name: 'Email & Notifications',
+      path: '/system-settings/operations/email',
+    },
+  ]
+
+  /** Renders the real settings page at `path` with the given options. */
+  async function renderSettingsPage(
+    path: string,
+    viewer: AuthUser,
+    reviewRequired: boolean
+  ) {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/option/') {
+        return {
+          data: {
+            success: true,
+            data: [
+              {
+                key: 'PrivilegedSignInReviewRequired',
+                value: String(reviewRequired),
+              },
+            ],
+          },
+        }
+      }
+      return { data: { success: true, data: {} } }
+    })
+    useAuthStore.getState().auth.setUser(viewer)
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    client.setQueryData(['status'], {})
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const settings = createRoute({
+      getParentRoute: () => authenticated,
+      path: 'system-settings',
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([
+        authenticated.addChildren([
+          settings.addChildren([
+            createRoute({
+              getParentRoute: () => settings,
+              path: 'auth/$section',
+              component: AuthSectionRoute.options.component,
+            }),
+            createRoute({
+              getParentRoute: () => settings,
+              path: 'operations/$section',
+              component: OperationsSectionRoute.options.component,
+            }),
+          ]),
+        ]),
+      ]),
+      history: createMemoryHistory({ initialEntries: [path] }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+    return client
+  }
+
+  it.each(pages)(
+    'root sees the sign-in review notice with Mark as reviewed on $name when PrivilegedSignInReviewRequired is true',
+    async ({ path }) => {
+      await renderSettingsPage(path, VIEWERS.root, true)
+
+      expect(await screen.findByText(NOTICE_TITLE)).toBeInTheDocument()
+      expect(
+        screen.getByRole('button', { name: 'Mark as reviewed' })
+      ).toBeEnabled()
+    }
+  )
+
+  it.each(pages)(
+    'an admin sees the notice on $name without the button',
+    async ({ path }) => {
+      await renderSettingsPage(path, VIEWERS.admin, true)
+
+      expect(await screen.findByText(NOTICE_TITLE)).toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Mark as reviewed' })
+      ).not.toBeInTheDocument()
+    }
+  )
+
+  it.each(pages)(
+    'nobody sees it on $name when PrivilegedSignInReviewRequired is false',
+    async ({ path }) => {
+      const client = await renderSettingsPage(path, VIEWERS.root, false)
+
+      await waitFor(() =>
+        expect(client.getQueryData(['system-options'])).toBeDefined()
+      )
+      expect(screen.queryByText(NOTICE_TITLE)).not.toBeInTheDocument()
+    }
+  )
+
+  it('Mark as reviewed asks for confirmation and saves PrivilegedSignInReviewRequired=false', async () => {
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    await renderSettingsPage(pages[0].path, VIEWERS.root, true)
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Mark as reviewed' })
+    )
+    // Opening the confirmation saves nothing yet.
+    const dialog = await screen.findByRole('alertdialog', {
+      name: 'Mark sign-in settings as reviewed?',
+    })
+    expect(put).not.toHaveBeenCalled()
+
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Mark as reviewed' })
+    )
+
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith('/api/option/', {
+        key: 'PrivilegedSignInReviewRequired',
+        value: false,
+      })
+    )
+    expect(put).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('imports that keep System Settings out of the first load', () => {
   const SRC = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),

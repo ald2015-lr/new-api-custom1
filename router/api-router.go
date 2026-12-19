@@ -208,90 +208,67 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/subscription/epay/notify", controller.SubscriptionEpayNotify)
 		apiRouter.GET("/subscription/epay/return", controller.SubscriptionEpayReturn)
 		apiRouter.POST("/subscription/epay/return", anonymousRequestBodyLimit, controller.SubscriptionEpayReturn)
+		// System settings. Every route needs its permission (and declares it
+		// as the access token scope); option keys are further checked by area
+		// in controller/option.go. Pricing writes also need billing:write, so a
+		// deputy admin cannot reprice through settings (Casbin only, the token
+		// scope stays option:write).
 		optionRoute := apiRouter.Group("/option")
-		optionRoute.Use(middleware.RootAuth())
-		{
-			optionRoute.GET("/", controller.GetOptions)
-			optionRoute.GET("/client_ip", middleware.DisableCache(), controller.GetClientIP)
-			optionRoute.GET("/request_policy", controller.GetRequestPolicy)
-			optionRoute.PATCH("/request_policy", controller.UpdateRequestPolicy)
-			optionRoute.PUT("/", controller.UpdateOption)
-			optionRoute.PUT("/passkey/domains", controller.UpdatePasskeyDomains)
-			optionRoute.PUT("/invite_abuse", controller.UpdateInviteAbuseOptions)
-			optionRoute.PUT("/model_square", controller.UpdateModelSquareOptions)
-			optionRoute.POST("/notice/popup", controller.PublishNoticePopup)
-			optionRoute.POST("/notice/image", controller.UploadNoticeImage)
-			optionRoute.GET("/model_pricing", controller.GetModelPricingConfig)
-			optionRoute.GET("/model_pricing/issues", controller.GetModelPricingIssues)
-			optionRoute.PATCH("/model_pricing", controller.UpdateModelPricingConfig)
-			optionRoute.POST("/model_pricing/convert", controller.PreviewModelPricingConversion)
-			optionRoute.POST("/model_pricing/convert_all", controller.ConvertAllModelPricing)
-			optionRoute.POST("/model_pricing/preview", controller.PreviewModelPricing)
-			optionRoute.POST("/payment_compliance", controller.ConfirmPaymentCompliance)
-			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
-			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
-			optionRoute.POST("/rest_model_ratio", controller.ResetModelRatio)
-			optionRoute.GET("/waffo-pancake/catalog", controller.ListWaffoPancakeCatalog)
-			optionRoute.POST("/waffo-pancake/pair", controller.CreateWaffoPancakePair)
-			optionRoute.POST("/waffo-pancake/save", controller.SaveWaffoPancake)
-			optionRoute.POST("/waffo-pancake/subscription-product", controller.CreateWaffoPancakeSubscriptionProduct)
-			optionRoute.GET("/waffo-pancake/subscription-product-options", controller.ListWaffoPancakeSubscriptionProductOptions)
+		optionRoute.Use(middleware.AdminAuth())
+		for _, route := range optionPermissionRoutes {
+			handlePermissionRoute(optionRoute, route.method, route.path, route.permission, route.handler)
 		}
+		// GET and PUT /api/option/ also serve the Plugins and Model audit
+		// pages, whose settings are option keys of their own area: they take
+		// option, plugin or model_audit, and controller/option.go limits the
+		// keys to the caller's areas. An access token still needs the option
+		// scope for the route.
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/option/", authz.OptionRead)
+		optionRoute.GET("/", middleware.RequireAnyPermission(authz.OptionRead, authz.PluginRead, authz.ModelAuditRead), controller.GetOptions)
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodPut, "/api/option/", authz.OptionWrite)
+		optionRoute.PUT("/", middleware.RequireAnyPermission(authz.OptionWrite, authz.PluginWrite, authz.ModelAuditWrite), controller.UpdateOption)
+		handlePermissionRoute(optionRoute, http.MethodGet, "/client_ip", authz.OptionRead, middleware.DisableCache(), controller.GetClientIP)
+		handlePermissionRoute(optionRoute, http.MethodPatch, "/model_pricing", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.UpdateModelPricingConfig)
+		handlePermissionRoute(optionRoute, http.MethodPost, "/model_pricing/convert_all", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.ConvertAllModelPricing)
+		handlePermissionRoute(optionRoute, http.MethodPost, "/rest_model_ratio", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.ResetModelRatio)
+		// Session only (static access token rule); the handler refuses tokens too.
+		optionRoute.POST("/payment_compliance", middleware.RequirePermission(authz.PaymentGatewayWrite), controller.ConfirmPaymentCompliance)
 
-		// Custom OAuth provider management (root only)
+		// Custom OAuth provider management (system settings).
 		customOAuthRoute := apiRouter.Group("/custom-oauth-provider")
-		customOAuthRoute.Use(middleware.RootAuth())
-		{
-			customOAuthRoute.POST("/discovery", controller.FetchCustomOAuthDiscovery)
-			customOAuthRoute.GET("/", controller.GetCustomOAuthProviders)
-			customOAuthRoute.GET("/:id", controller.GetCustomOAuthProvider)
-			customOAuthRoute.POST("/", controller.CreateCustomOAuthProvider)
-			customOAuthRoute.PUT("/:id", controller.UpdateCustomOAuthProvider)
-			customOAuthRoute.DELETE("/:id", controller.DeleteCustomOAuthProvider)
+		customOAuthRoute.Use(middleware.AdminAuth())
+		for _, route := range customOAuthPermissionRoutes {
+			handlePermissionRoute(customOAuthRoute, route.method, route.path, route.permission, route.handler)
 		}
 		performanceRoute := apiRouter.Group("/performance")
-		performanceRoute.Use(middleware.RootAuth())
-		{
-			performanceRoute.GET("/stats", controller.GetPerformanceStats)
-			performanceRoute.DELETE("/disk_cache", controller.ClearDiskCache)
-			performanceRoute.POST("/reset_stats", controller.ResetPerformanceStats)
-			performanceRoute.POST("/gc", controller.ForceGC)
-			performanceRoute.GET("/logs", controller.GetLogFiles)
-			performanceRoute.DELETE("/logs", controller.CleanupLogFiles)
+		performanceRoute.Use(middleware.AdminAuth())
+		for _, route := range performancePermissionRoutes {
+			handlePermissionRoute(performanceRoute, route.method, route.path, route.permission, route.handler)
 		}
 		ratioSyncRoute := apiRouter.Group("/ratio_sync")
-		ratioSyncRoute.Use(middleware.RootAuth())
-		{
-			ratioSyncRoute.GET("/channels", controller.GetSyncableChannels)
-			ratioSyncRoute.POST("/fetch", controller.FetchUpstreamRatios)
-		}
+		ratioSyncRoute.Use(middleware.AdminAuth())
+		handlePermissionRoute(ratioSyncRoute, http.MethodGet, "/channels", authz.OptionRead, controller.GetSyncableChannels)
+		handlePermissionRoute(ratioSyncRoute, http.MethodPost, "/fetch", authz.OptionWrite, controller.FetchUpstreamRatios)
 		taskPluginRoute := apiRouter.Group("/plugin/task")
-		taskPluginRoute.Use(middleware.RootAuth())
-		{
-			taskPluginRoute.GET("", controller.ListTaskPlugins)
-			taskPluginRoute.POST("", controller.UploadTaskPlugin)
-			taskPluginRoute.PUT("", controller.UploadTaskPlugin)
-			taskPluginRoute.GET("/runtime/status", controller.GetTaskPluginRuntime)
-			taskPluginRoute.GET("/marketplace/sources", controller.GetTaskPluginMarketplaceSources)
-			taskPluginRoute.PUT("/marketplace/sources", controller.UpdateTaskPluginMarketplaceSources)
-			taskPluginRoute.GET("/:key", controller.GetTaskPlugin)
-			taskPluginRoute.GET("/:key/icon", controller.GetTaskPluginIcon)
-			taskPluginRoute.GET("/:key/versions", controller.GetTaskPluginVersions)
-			taskPluginRoute.POST("/:key/activate", controller.ActivateTaskPlugin)
-			taskPluginRoute.POST("/:key/status", controller.SetTaskPluginStatus)
-			taskPluginRoute.POST("/:key/dryrun", controller.DryRunTaskPlugin)
-			taskPluginRoute.DELETE("/:key/versions/:version", controller.DeleteTaskPluginVersion)
+		taskPluginRoute.Use(middleware.AdminAuth())
+		for _, route := range taskPluginPermissionRoutes {
+			handlePermissionRoute(taskPluginRoute, route.method, route.path, route.permission, route.handler)
 		}
-		handlePermissionRoute(apiRouter.Group("", middleware.AdminAuth()), http.MethodGet, "/task_plugin_options", authz.TaskPluginBind, controller.GetTaskPluginOptions)
-		// Channel editors read the instances to bind them; changing them is
-		// plugin management, as installing a plugin is.
-		handlePermissionRoute(apiRouter.Group("", middleware.AdminAuth()), http.MethodGet, "/request_plugin/instances", authz.TaskPluginBind, controller.GetRequestPluginInstances)
+		// Channel editors read the plugin options and request processing
+		// instances to bind them (task_plugin:bind), and the Request
+		// processing page reads them to manage the instances (plugin:read):
+		// either permission opens them; instance configs need plugin:read.
+		// Changing the instances is plugin management, as installing a
+		// plugin is. An access token needs the task_plugin:bind scope.
+		pluginReadRoute := apiRouter.Group("", middleware.AdminAuth())
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/task_plugin_options", authz.TaskPluginBind)
+		pluginReadRoute.GET("/task_plugin_options", middleware.RequireAnyPermission(authz.TaskPluginBind, authz.PluginRead), controller.GetTaskPluginOptions)
+		middleware.DeclareAccessTokenPermissionRoute(http.MethodGet, "/api/request_plugin/instances", authz.TaskPluginBind)
+		pluginReadRoute.GET("/request_plugin/instances", middleware.RequireAnyPermission(authz.TaskPluginBind, authz.PluginRead), controller.GetRequestPluginInstances)
 		requestPluginRoute := apiRouter.Group("/request_plugin")
-		requestPluginRoute.Use(middleware.RootAuth())
-		{
-			requestPluginRoute.PUT("/instances", controller.UpdateRequestPluginInstances)
-			requestPluginRoute.POST("/dry_run", controller.DryRunRequestPlugins)
-		}
+		requestPluginRoute.Use(middleware.AdminAuth())
+		handlePermissionRoute(requestPluginRoute, http.MethodPut, "/instances", authz.PluginWrite, controller.UpdateRequestPluginInstances)
+		handlePermissionRoute(requestPluginRoute, http.MethodPost, "/dry_run", authz.PluginWrite, controller.DryRunRequestPlugins)
 		registerChannelRoutes(apiRouter)
 		registerAuthzRoutes(apiRouter)
 		tokenRoute := apiRouter.Group("/token")
@@ -338,133 +315,33 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute.GET("/self/export", middleware.UserAuth(), controller.ExportUserLogs)
 		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
 
+		// Log cleanup deletes usage logs, top-up rows included, so it also
+		// needs billing:write (Casbin only, the token scope stays ops:write).
 		systemTaskRoute := apiRouter.Group("/system-task")
-		systemTaskRoute.Use(middleware.RootAuth())
-		{
-			systemTaskRoute.POST("/log-cleanup", controller.CreateLogCleanupSystemTask)
-			systemTaskRoute.GET("/list", controller.ListSystemTasks)
-			systemTaskRoute.DELETE("/history", controller.DeleteSystemTaskHistory)
-			systemTaskRoute.GET("/current", controller.GetCurrentSystemTask)
-			systemTaskRoute.GET("/:task_id", controller.GetSystemTask)
+		systemTaskRoute.Use(middleware.AdminAuth())
+		handlePermissionRoute(systemTaskRoute, http.MethodPost, "/log-cleanup", authz.OpsWrite, middleware.RequirePermission(authz.BillingWrite), controller.CreateLogCleanupSystemTask)
+		for _, route := range systemTaskPermissionRoutes {
+			handlePermissionRoute(systemTaskRoute, route.method, route.path, route.permission, route.handler)
 		}
 		systemInfoRoute := apiRouter.Group("/system-info")
-		systemInfoRoute.Use(middleware.RootAuth())
-		{
-			systemInfoRoute.GET("/instances", controller.ListSystemInstances)
-			systemInfoRoute.GET("/sync", controller.GetNodeSync)
-			systemInfoRoute.DELETE("/stale-instances", controller.DeleteStaleSystemInstances)
-			systemInfoRoute.DELETE("/instances/:node_name", controller.DeleteStaleSystemInstance)
+		systemInfoRoute.Use(middleware.AdminAuth())
+		for _, route := range systemInfoPermissionRoutes {
+			handlePermissionRoute(systemInfoRoute, route.method, route.path, route.permission, route.handler)
 		}
 		// Model fingerprint audit administration (reference sources, baseline
-		// registration and its results).
+		// registration and its results): GET routes need model_audit:read,
+		// writes model_audit:write. The session-only routes keep their static
+		// access token rule and require the permission explicitly.
 		fingerprintAdminRoute := apiRouter.Group("/fingerprints/admin")
-		fingerprintAdminRoute.Use(middleware.RootAuth(), controller.FingerprintConsoleWrites)
-		{
-			fingerprintAdminRoute.GET("/references", controller.ListFingerprintReferences)
-			fingerprintAdminRoute.POST("/references", controller.CreateFingerprintReference)
-			fingerprintAdminRoute.PUT("/references/:id", controller.UpdateFingerprintReference)
-			fingerprintAdminRoute.DELETE("/references/:id", controller.DeleteFingerprintReference)
-			fingerprintAdminRoute.POST("/references/:id/plan", controller.PlanFingerprintRegistration)
-			fingerprintAdminRoute.POST("/references/:id/register", controller.StartFingerprintRegistration)
-			fingerprintAdminRoute.GET("/runs", controller.ListFingerprintRuns)
-			fingerprintAdminRoute.GET("/runs/:id", controller.GetFingerprintRun)
-			fingerprintAdminRoute.POST("/runs/:id/resume", controller.ResumeFingerprintRegistration)
-			fingerprintAdminRoute.GET("/baselines", controller.ListFingerprintBaselines)
-			fingerprintAdminRoute.GET("/baselines/:id", controller.GetFingerprintBaseline)
-			fingerprintAdminRoute.GET("/batches", controller.ListFingerprintBatches)
-			fingerprintAdminRoute.GET("/methods", controller.ListFingerprintMethods)
-			fingerprintAdminRoute.POST("/methods/activate", controller.ActivateFingerprintMethod)
-			fingerprintAdminRoute.GET("/evals", controller.ListFingerprintEvals)
-
-			// Transparency log administration (controller/fingerprint_log.go).
-			fingerprintAdminRoute.GET("/log/status", controller.GetFingerprintLogStatus)
-			fingerprintAdminRoute.POST("/log/init", controller.InitFingerprintLog)
-			fingerprintAdminRoute.POST("/log/checkpoint", controller.QueueFingerprintLogCheckpoint)
-			fingerprintAdminRoute.POST("/log/anchor", controller.QueueFingerprintLogAnchor)
-			fingerprintAdminRoute.POST("/log/keys", controller.ChangeFingerprintLogKeys)
-			fingerprintAdminRoute.POST("/log/annotations", controller.AddFingerprintLogAnnotation)
-			fingerprintAdminRoute.POST("/batches/lifecycle", controller.QueueFingerprintBatchLifecycle)
-			fingerprintAdminRoute.POST("/batches/:batch_id/discard", controller.DiscardFingerprintBatch)
-			fingerprintAdminRoute.GET("/evals/bundle", controller.GetFingerprintEvalBundle)
-			fingerprintAdminRoute.POST("/evals/import", controller.ImportFingerprintEvalBundle)
-
-			// Passive statistics and token framing.
-			fingerprintAdminRoute.GET("/passive/summary", controller.GetFingerprintPassiveSummary)
-			fingerprintAdminRoute.GET("/passive/alarms", controller.ListFingerprintPassiveAlarms)
-			fingerprintAdminRoute.GET("/passive/runtime", controller.GetFingerprintPassiveRuntime)
-			fingerprintAdminRoute.GET("/references/:id/framing", controller.GetFingerprintFraming)
-			fingerprintAdminRoute.POST("/references/:id/framing/plan", controller.PlanFingerprintFraming)
-			fingerprintAdminRoute.POST("/references/:id/framing", controller.StartFingerprintFraming)
-
-			// End-to-end audits and audit accounts.
-			fingerprintAdminRoute.GET("/e2e", controller.GetFingerprintE2EStatus)
-			fingerprintAdminRoute.GET("/audit-accounts", controller.ListFingerprintAuditAccounts)
-			fingerprintAdminRoute.POST("/audit-accounts", controller.CreateFingerprintAuditAccount)
-			fingerprintAdminRoute.POST("/audit-accounts/:id/rotate", controller.RotateFingerprintAuditAccount)
-			fingerprintAdminRoute.POST("/audit-accounts/:id/retire", controller.RetireFingerprintAuditAccount)
-			fingerprintAdminRoute.POST("/audit-accounts/:id/check", controller.CheckFingerprintAuditAccount)
-
-			// Audit runner.
-			fingerprintAdminRoute.GET("/audit-targets", controller.ListFingerprintAuditTargets)
-			fingerprintAdminRoute.POST("/audit-targets", controller.CreateFingerprintAuditTarget)
-			fingerprintAdminRoute.PUT("/audit-targets/:id", controller.UpdateFingerprintAuditTarget)
-			fingerprintAdminRoute.DELETE("/audit-targets/:id", controller.DeleteFingerprintAuditTarget)
-			fingerprintAdminRoute.POST("/audit-targets/:id/audit", controller.StartFingerprintAudit)
-			fingerprintAdminRoute.POST("/audit-targets/:id/confirm", controller.StartFingerprintConfirm)
-			fingerprintAdminRoute.POST("/audit-targets/:id/channel-diagnosis", controller.StartFingerprintChannelDiagnosis)
-			fingerprintAdminRoute.GET("/audit-targets/:id/channels", controller.ListFingerprintChannelDiagnosis)
-			fingerprintAdminRoute.GET("/target-suggestions", controller.GetFingerprintTargetSuggestion)
-			fingerprintAdminRoute.POST("/runs/:id/cancel", controller.CancelFingerprintRun)
-			fingerprintAdminRoute.GET("/runs/:id/requests", controller.ListFingerprintRunRequests)
-			fingerprintAdminRoute.GET("/model-status", controller.ListFingerprintModelStatus)
-			fingerprintAdminRoute.GET("/incidents", controller.ListFingerprintIncidents)
-			fingerprintAdminRoute.GET("/incidents/:id", controller.GetFingerprintIncident)
-			fingerprintAdminRoute.POST("/incidents/:id/actions", controller.AddFingerprintIncidentAction)
-			fingerprintAdminRoute.POST("/incidents/:id/resolve", controller.ResolveFingerprintIncident)
-			fingerprintAdminRoute.GET("/budget", controller.GetFingerprintBudget)
-			fingerprintAdminRoute.POST("/baselines/:id/drift", controller.StartFingerprintDriftCheck)
-			fingerprintAdminRoute.POST("/baselines/:id/derive-fc-empty-invalid", controller.DeriveFingerprintBaselineFC)
-			fingerprintAdminRoute.POST("/references/:id/lineup-pool/plan", controller.PlanFingerprintLineupPool)
-			fingerprintAdminRoute.POST("/references/:id/lineup-pool", controller.StartFingerprintLineupPool)
-			fingerprintAdminRoute.GET("/batches/:batch_id/review", controller.GetFingerprintBatchReview)
-			fingerprintAdminRoute.POST("/batches/:batch_id/review", controller.ReviewFingerprintBatch)
-			// Filler corpora (controller/fingerprint_filler.go).
-			fingerprintAdminRoute.POST("/references/:id/filler-pool/plan", controller.PlanFingerprintFillerPool)
-			fingerprintAdminRoute.POST("/references/:id/filler-pool", controller.StartFingerprintFillerPool)
-			fingerprintAdminRoute.GET("/fillers", controller.ListFingerprintFillers)
-			fingerprintAdminRoute.GET("/fillers/:corpus_id/review", controller.GetFingerprintFillerReview)
-			fingerprintAdminRoute.POST("/fillers/:corpus_id/review", controller.ReviewFingerprintFiller)
-			fingerprintAdminRoute.POST("/fillers/:corpus_id/retire", controller.RetireFingerprintFiller)
-
-			// System overview.
-			fingerprintAdminRoute.GET("/status", controller.GetFingerprintAdminStatus)
-			// Simpler setup (controller/fingerprint_easy.go): vendor keys,
-			// the site's model names, bulk add, one-click setup and its
-			// registration queue, the setup status and the quick checks.
-			fingerprintAdminRoute.GET("/vendor-keys", controller.ListFingerprintVendorKeys)
-			fingerprintAdminRoute.PUT("/vendor-keys/:source", controller.SetFingerprintVendorKey)
-			fingerprintAdminRoute.DELETE("/vendor-keys/:source", controller.DeleteFingerprintVendorKey)
-			fingerprintAdminRoute.POST("/vendor-keys/:source/check", controller.CheckFingerprintVendorKey)
-			fingerprintAdminRoute.GET("/site-models", controller.ListFingerprintSiteModels)
-			fingerprintAdminRoute.POST("/audit-targets/bulk", controller.BulkAddFingerprintAuditTargets)
-			fingerprintAdminRoute.POST("/audit-targets/bulk-update", controller.BulkUpdateFingerprintAuditTargets)
-			fingerprintAdminRoute.POST("/audit-targets/enable-ready", controller.EnableReadyFingerprintAuditTargets)
-			fingerprintAdminRoute.GET("/catalog/models", controller.SearchFingerprintCatalog)
-			fingerprintAdminRoute.POST("/quick-setup/propose", controller.ProposeFingerprintQuickSetup)
-			fingerprintAdminRoute.POST("/quick-setup/apply", controller.ApplyFingerprintQuickSetup)
-			fingerprintAdminRoute.POST("/quick-setup/register", controller.RegisterFingerprintQuickSetup)
-			fingerprintAdminRoute.GET("/registration-queue", controller.ListFingerprintRegistrationQueue)
-			fingerprintAdminRoute.DELETE("/registration-queue/:id", controller.DeleteFingerprintRegistrationQueueItem)
-			fingerprintAdminRoute.GET("/setup", controller.GetFingerprintSetup)
-			fingerprintAdminRoute.GET("/quick-checks", controller.ListFingerprintQuickChecks)
-			fingerprintAdminRoute.GET("/quick-checks/latest", controller.ListLatestFingerprintQuickChecks)
-			fingerprintAdminRoute.GET("/quick-checks/:id", controller.GetFingerprintQuickCheck)
-			fingerprintAdminRoute.POST("/quick-checks/estimate", controller.EstimateFingerprintQuickChecks)
-			fingerprintAdminRoute.POST("/quick-checks", controller.StartFingerprintQuickChecks)
-			fingerprintAdminRoute.POST("/quick-checks/:id/cancel", controller.CancelFingerprintQuickCheck)
+		fingerprintAdminRoute.Use(middleware.AdminAuth(), controller.FingerprintConsoleWrites)
+		for _, route := range fingerprintAdminPermissionRoutes {
+			handlePermissionRoute(fingerprintAdminRoute, route.method, route.path, route.permission, route.handler)
+		}
+		for _, route := range fingerprintAdminSessionRoutes {
+			fingerprintAdminRoute.Handle(route.method, route.path, middleware.RequirePermission(route.permission), route.handler)
 		}
 		// Read-only transparency log (dt §9.1): anonymous while the log is
-		// public, root only (RootAuth, ops:read) otherwise.
+		// public, admins with model_audit:read otherwise.
 		fingerprintLogRoute := apiRouter.Group("/fingerprints/log")
 		fingerprintLogRoute.Use(middleware.FingerprintPublicLog())
 		{
@@ -480,7 +357,7 @@ func SetApiRouter(router *gin.Engine) {
 			fingerprintLogRoute.GET("/pubkeys", controller.GetFingerprintLogPubKeys)
 		}
 		// Model status summary: signed-in users while the page is open to
-		// them, root always (FingerprintPublicStatus).
+		// them, admins with model_audit:read always (FingerprintPublicStatus).
 		apiRouter.GET("/fingerprints/models", middleware.DisableCache(), middleware.FingerprintPublicStatus(), controller.ListFingerprintPublicModels)
 
 		dataRoute := apiRouter.Group("/data")
@@ -605,4 +482,179 @@ var redemptionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPut, path: "/", permission: authz.RedemptionWrite, handler: controller.UpdateRedemption},
 	{method: http.MethodDelete, path: "/invalid", permission: authz.RedemptionWrite, handler: controller.DeleteInvalidRedemption},
 	{method: http.MethodDelete, path: "/:id", permission: authz.RedemptionWrite, handler: controller.DeleteRedemption},
+}
+
+// optionPermissionRoutes manage system settings. The payment gateway routes
+// need payment_gateway, which admins do not hold by default; the routes with
+// extra middleware (client IP, pricing writes, the compliance confirmation)
+// are registered next to the group.
+var optionPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/request_policy", permission: authz.OptionRead, handler: controller.GetRequestPolicy},
+	{method: http.MethodPatch, path: "/request_policy", permission: authz.OptionWrite, handler: controller.UpdateRequestPolicy},
+	{method: http.MethodPut, path: "/passkey/domains", permission: authz.OptionWrite, handler: controller.UpdatePasskeyDomains},
+	{method: http.MethodPut, path: "/invite_abuse", permission: authz.OptionWrite, handler: controller.UpdateInviteAbuseOptions},
+	{method: http.MethodPut, path: "/model_square", permission: authz.OptionWrite, handler: controller.UpdateModelSquareOptions},
+	{method: http.MethodPost, path: "/notice/popup", permission: authz.OptionWrite, handler: controller.PublishNoticePopup},
+	{method: http.MethodPost, path: "/notice/image", permission: authz.OptionWrite, handler: controller.UploadNoticeImage},
+	{method: http.MethodGet, path: "/model_pricing", permission: authz.OptionRead, handler: controller.GetModelPricingConfig},
+	{method: http.MethodGet, path: "/model_pricing/issues", permission: authz.OptionRead, handler: controller.GetModelPricingIssues},
+	{method: http.MethodPost, path: "/model_pricing/convert", permission: authz.OptionRead, handler: controller.PreviewModelPricingConversion},
+	{method: http.MethodPost, path: "/model_pricing/preview", permission: authz.OptionRead, handler: controller.PreviewModelPricing},
+	{method: http.MethodGet, path: "/channel_affinity_cache", permission: authz.OptionRead, handler: controller.GetChannelAffinityCacheStats},
+	{method: http.MethodDelete, path: "/channel_affinity_cache", permission: authz.OptionWrite, handler: controller.ClearChannelAffinityCache},
+	{method: http.MethodGet, path: "/waffo-pancake/catalog", permission: authz.PaymentGatewayRead, handler: controller.ListWaffoPancakeCatalog},
+	{method: http.MethodPost, path: "/waffo-pancake/pair", permission: authz.PaymentGatewayWrite, handler: controller.CreateWaffoPancakePair},
+	{method: http.MethodPost, path: "/waffo-pancake/save", permission: authz.PaymentGatewayWrite, handler: controller.SaveWaffoPancake},
+	{method: http.MethodPost, path: "/waffo-pancake/subscription-product", permission: authz.PaymentGatewayWrite, handler: controller.CreateWaffoPancakeSubscriptionProduct},
+	{method: http.MethodGet, path: "/waffo-pancake/subscription-product-options", permission: authz.PaymentGatewayRead, handler: controller.ListWaffoPancakeSubscriptionProductOptions},
+}
+
+// customOAuthPermissionRoutes manage custom OAuth providers, a part of the
+// sign-in settings.
+var customOAuthPermissionRoutes = []permissionRoute{
+	{method: http.MethodPost, path: "/discovery", permission: authz.OptionWrite, handler: controller.FetchCustomOAuthDiscovery},
+	{method: http.MethodGet, path: "/", permission: authz.OptionRead, handler: controller.GetCustomOAuthProviders},
+	{method: http.MethodGet, path: "/:id", permission: authz.OptionRead, handler: controller.GetCustomOAuthProvider},
+	{method: http.MethodPost, path: "/", permission: authz.OptionWrite, handler: controller.CreateCustomOAuthProvider},
+	{method: http.MethodPut, path: "/:id", permission: authz.OptionWrite, handler: controller.UpdateCustomOAuthProvider},
+	{method: http.MethodDelete, path: "/:id", permission: authz.OptionWrite, handler: controller.DeleteCustomOAuthProvider},
+}
+
+var performancePermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/stats", permission: authz.OpsRead, handler: controller.GetPerformanceStats},
+	{method: http.MethodDelete, path: "/disk_cache", permission: authz.OpsWrite, handler: controller.ClearDiskCache},
+	{method: http.MethodPost, path: "/reset_stats", permission: authz.OpsWrite, handler: controller.ResetPerformanceStats},
+	{method: http.MethodPost, path: "/gc", permission: authz.OpsWrite, handler: controller.ForceGC},
+	{method: http.MethodGet, path: "/logs", permission: authz.OpsRead, handler: controller.GetLogFiles},
+	{method: http.MethodDelete, path: "/logs", permission: authz.OpsWrite, handler: controller.CleanupLogFiles},
+}
+
+var taskPluginPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "", permission: authz.PluginRead, handler: controller.ListTaskPlugins},
+	{method: http.MethodPost, path: "", permission: authz.PluginWrite, handler: controller.UploadTaskPlugin},
+	{method: http.MethodPut, path: "", permission: authz.PluginWrite, handler: controller.UploadTaskPlugin},
+	{method: http.MethodGet, path: "/runtime/status", permission: authz.PluginRead, handler: controller.GetTaskPluginRuntime},
+	{method: http.MethodGet, path: "/marketplace/sources", permission: authz.PluginRead, handler: controller.GetTaskPluginMarketplaceSources},
+	{method: http.MethodPut, path: "/marketplace/sources", permission: authz.PluginWrite, handler: controller.UpdateTaskPluginMarketplaceSources},
+	{method: http.MethodGet, path: "/:key", permission: authz.PluginRead, handler: controller.GetTaskPlugin},
+	{method: http.MethodGet, path: "/:key/icon", permission: authz.PluginRead, handler: controller.GetTaskPluginIcon},
+	{method: http.MethodGet, path: "/:key/versions", permission: authz.PluginRead, handler: controller.GetTaskPluginVersions},
+	{method: http.MethodPost, path: "/:key/activate", permission: authz.PluginWrite, handler: controller.ActivateTaskPlugin},
+	{method: http.MethodPost, path: "/:key/status", permission: authz.PluginWrite, handler: controller.SetTaskPluginStatus},
+	{method: http.MethodPost, path: "/:key/dryrun", permission: authz.PluginWrite, handler: controller.DryRunTaskPlugin},
+	{method: http.MethodDelete, path: "/:key/versions/:version", permission: authz.PluginWrite, handler: controller.DeleteTaskPluginVersion},
+}
+
+var systemTaskPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/list", permission: authz.OpsRead, handler: controller.ListSystemTasks},
+	{method: http.MethodDelete, path: "/history", permission: authz.OpsWrite, handler: controller.DeleteSystemTaskHistory},
+	{method: http.MethodGet, path: "/current", permission: authz.OpsRead, handler: controller.GetCurrentSystemTask},
+	{method: http.MethodGet, path: "/:task_id", permission: authz.OpsRead, handler: controller.GetSystemTask},
+}
+
+var systemInfoPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/instances", permission: authz.OpsRead, handler: controller.ListSystemInstances},
+	{method: http.MethodGet, path: "/sync", permission: authz.OpsRead, handler: controller.GetNodeSync},
+	{method: http.MethodDelete, path: "/stale-instances", permission: authz.OpsWrite, handler: controller.DeleteStaleSystemInstances},
+	{method: http.MethodDelete, path: "/instances/:node_name", permission: authz.OpsWrite, handler: controller.DeleteStaleSystemInstance},
+}
+
+// fingerprintAdminPermissionRoutes are the model audit console routes an
+// access token with model_audit:read (GET) or model_audit:write (the rest)
+// may call.
+var fingerprintAdminPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/references", permission: authz.ModelAuditRead, handler: controller.ListFingerprintReferences},
+	{method: http.MethodPost, path: "/references", permission: authz.ModelAuditWrite, handler: controller.CreateFingerprintReference},
+	{method: http.MethodPut, path: "/references/:id", permission: authz.ModelAuditWrite, handler: controller.UpdateFingerprintReference},
+	{method: http.MethodDelete, path: "/references/:id", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintReference},
+	{method: http.MethodPost, path: "/references/:id/plan", permission: authz.ModelAuditWrite, handler: controller.PlanFingerprintRegistration},
+	{method: http.MethodPost, path: "/references/:id/register", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintRegistration},
+	{method: http.MethodGet, path: "/runs", permission: authz.ModelAuditRead, handler: controller.ListFingerprintRuns},
+	{method: http.MethodGet, path: "/runs/:id", permission: authz.ModelAuditRead, handler: controller.GetFingerprintRun},
+	{method: http.MethodPost, path: "/runs/:id/resume", permission: authz.ModelAuditWrite, handler: controller.ResumeFingerprintRegistration},
+	{method: http.MethodGet, path: "/baselines", permission: authz.ModelAuditRead, handler: controller.ListFingerprintBaselines},
+	{method: http.MethodGet, path: "/baselines/:id", permission: authz.ModelAuditRead, handler: controller.GetFingerprintBaseline},
+	{method: http.MethodGet, path: "/batches", permission: authz.ModelAuditRead, handler: controller.ListFingerprintBatches},
+	{method: http.MethodGet, path: "/methods", permission: authz.ModelAuditRead, handler: controller.ListFingerprintMethods},
+	{method: http.MethodPost, path: "/methods/activate", permission: authz.ModelAuditWrite, handler: controller.ActivateFingerprintMethod},
+	{method: http.MethodGet, path: "/evals", permission: authz.ModelAuditRead, handler: controller.ListFingerprintEvals},
+	{method: http.MethodGet, path: "/log/status", permission: authz.ModelAuditRead, handler: controller.GetFingerprintLogStatus},
+	{method: http.MethodPost, path: "/log/checkpoint", permission: authz.ModelAuditWrite, handler: controller.QueueFingerprintLogCheckpoint},
+	{method: http.MethodPost, path: "/log/anchor", permission: authz.ModelAuditWrite, handler: controller.QueueFingerprintLogAnchor},
+	{method: http.MethodPost, path: "/log/annotations", permission: authz.ModelAuditWrite, handler: controller.AddFingerprintLogAnnotation},
+	{method: http.MethodPost, path: "/batches/lifecycle", permission: authz.ModelAuditWrite, handler: controller.QueueFingerprintBatchLifecycle},
+	{method: http.MethodPost, path: "/batches/:batch_id/discard", permission: authz.ModelAuditWrite, handler: controller.DiscardFingerprintBatch},
+	{method: http.MethodGet, path: "/evals/bundle", permission: authz.ModelAuditRead, handler: controller.GetFingerprintEvalBundle},
+	{method: http.MethodGet, path: "/passive/summary", permission: authz.ModelAuditRead, handler: controller.GetFingerprintPassiveSummary},
+	{method: http.MethodGet, path: "/passive/alarms", permission: authz.ModelAuditRead, handler: controller.ListFingerprintPassiveAlarms},
+	{method: http.MethodGet, path: "/passive/runtime", permission: authz.ModelAuditRead, handler: controller.GetFingerprintPassiveRuntime},
+	{method: http.MethodGet, path: "/references/:id/framing", permission: authz.ModelAuditRead, handler: controller.GetFingerprintFraming},
+	{method: http.MethodPost, path: "/references/:id/framing/plan", permission: authz.ModelAuditWrite, handler: controller.PlanFingerprintFraming},
+	{method: http.MethodPost, path: "/references/:id/framing", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintFraming},
+	{method: http.MethodGet, path: "/e2e", permission: authz.ModelAuditRead, handler: controller.GetFingerprintE2EStatus},
+	{method: http.MethodGet, path: "/audit-accounts", permission: authz.ModelAuditRead, handler: controller.ListFingerprintAuditAccounts},
+	{method: http.MethodPost, path: "/audit-accounts", permission: authz.ModelAuditWrite, handler: controller.CreateFingerprintAuditAccount},
+	{method: http.MethodPost, path: "/audit-accounts/:id/rotate", permission: authz.ModelAuditWrite, handler: controller.RotateFingerprintAuditAccount},
+	{method: http.MethodPost, path: "/audit-accounts/:id/retire", permission: authz.ModelAuditWrite, handler: controller.RetireFingerprintAuditAccount},
+	{method: http.MethodPost, path: "/audit-accounts/:id/check", permission: authz.ModelAuditWrite, handler: controller.CheckFingerprintAuditAccount},
+	{method: http.MethodGet, path: "/audit-targets", permission: authz.ModelAuditRead, handler: controller.ListFingerprintAuditTargets},
+	{method: http.MethodPost, path: "/audit-targets", permission: authz.ModelAuditWrite, handler: controller.CreateFingerprintAuditTarget},
+	{method: http.MethodPut, path: "/audit-targets/:id", permission: authz.ModelAuditWrite, handler: controller.UpdateFingerprintAuditTarget},
+	{method: http.MethodDelete, path: "/audit-targets/:id", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintAuditTarget},
+	{method: http.MethodPost, path: "/audit-targets/:id/audit", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintAudit},
+	{method: http.MethodPost, path: "/audit-targets/:id/confirm", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintConfirm},
+	{method: http.MethodPost, path: "/audit-targets/:id/channel-diagnosis", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintChannelDiagnosis},
+	{method: http.MethodGet, path: "/audit-targets/:id/channels", permission: authz.ModelAuditRead, handler: controller.ListFingerprintChannelDiagnosis},
+	{method: http.MethodGet, path: "/target-suggestions", permission: authz.ModelAuditRead, handler: controller.GetFingerprintTargetSuggestion},
+	{method: http.MethodPost, path: "/runs/:id/cancel", permission: authz.ModelAuditWrite, handler: controller.CancelFingerprintRun},
+	{method: http.MethodGet, path: "/runs/:id/requests", permission: authz.ModelAuditRead, handler: controller.ListFingerprintRunRequests},
+	{method: http.MethodGet, path: "/model-status", permission: authz.ModelAuditRead, handler: controller.ListFingerprintModelStatus},
+	{method: http.MethodGet, path: "/incidents", permission: authz.ModelAuditRead, handler: controller.ListFingerprintIncidents},
+	{method: http.MethodGet, path: "/incidents/:id", permission: authz.ModelAuditRead, handler: controller.GetFingerprintIncident},
+	{method: http.MethodPost, path: "/incidents/:id/actions", permission: authz.ModelAuditWrite, handler: controller.AddFingerprintIncidentAction},
+	{method: http.MethodPost, path: "/incidents/:id/resolve", permission: authz.ModelAuditWrite, handler: controller.ResolveFingerprintIncident},
+	{method: http.MethodGet, path: "/budget", permission: authz.ModelAuditRead, handler: controller.GetFingerprintBudget},
+	{method: http.MethodPost, path: "/baselines/:id/drift", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintDriftCheck},
+	{method: http.MethodPost, path: "/baselines/:id/derive-fc-empty-invalid", permission: authz.ModelAuditWrite, handler: controller.DeriveFingerprintBaselineFC},
+	{method: http.MethodPost, path: "/references/:id/lineup-pool/plan", permission: authz.ModelAuditWrite, handler: controller.PlanFingerprintLineupPool},
+	{method: http.MethodPost, path: "/references/:id/lineup-pool", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintLineupPool},
+	{method: http.MethodPost, path: "/references/:id/filler-pool/plan", permission: authz.ModelAuditWrite, handler: controller.PlanFingerprintFillerPool},
+	{method: http.MethodPost, path: "/references/:id/filler-pool", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintFillerPool},
+	{method: http.MethodGet, path: "/fillers", permission: authz.ModelAuditRead, handler: controller.ListFingerprintFillers},
+	{method: http.MethodPost, path: "/fillers/:corpus_id/retire", permission: authz.ModelAuditWrite, handler: controller.RetireFingerprintFiller},
+	{method: http.MethodGet, path: "/status", permission: authz.ModelAuditRead, handler: controller.GetFingerprintAdminStatus},
+	{method: http.MethodGet, path: "/vendor-keys", permission: authz.ModelAuditRead, handler: controller.ListFingerprintVendorKeys},
+	{method: http.MethodPut, path: "/vendor-keys/:source", permission: authz.ModelAuditWrite, handler: controller.SetFingerprintVendorKey},
+	{method: http.MethodDelete, path: "/vendor-keys/:source", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintVendorKey},
+	{method: http.MethodPost, path: "/vendor-keys/:source/check", permission: authz.ModelAuditWrite, handler: controller.CheckFingerprintVendorKey},
+	{method: http.MethodGet, path: "/site-models", permission: authz.ModelAuditRead, handler: controller.ListFingerprintSiteModels},
+	{method: http.MethodPost, path: "/audit-targets/bulk", permission: authz.ModelAuditWrite, handler: controller.BulkAddFingerprintAuditTargets},
+	{method: http.MethodPost, path: "/audit-targets/bulk-update", permission: authz.ModelAuditWrite, handler: controller.BulkUpdateFingerprintAuditTargets},
+	{method: http.MethodPost, path: "/audit-targets/enable-ready", permission: authz.ModelAuditWrite, handler: controller.EnableReadyFingerprintAuditTargets},
+	{method: http.MethodGet, path: "/catalog/models", permission: authz.ModelAuditRead, handler: controller.SearchFingerprintCatalog},
+	{method: http.MethodPost, path: "/quick-setup/propose", permission: authz.ModelAuditWrite, handler: controller.ProposeFingerprintQuickSetup},
+	{method: http.MethodPost, path: "/quick-setup/apply", permission: authz.ModelAuditWrite, handler: controller.ApplyFingerprintQuickSetup},
+	{method: http.MethodPost, path: "/quick-setup/register", permission: authz.ModelAuditWrite, handler: controller.RegisterFingerprintQuickSetup},
+	{method: http.MethodGet, path: "/registration-queue", permission: authz.ModelAuditRead, handler: controller.ListFingerprintRegistrationQueue},
+	{method: http.MethodDelete, path: "/registration-queue/:id", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintRegistrationQueueItem},
+	{method: http.MethodGet, path: "/setup", permission: authz.ModelAuditRead, handler: controller.GetFingerprintSetup},
+	{method: http.MethodGet, path: "/quick-checks", permission: authz.ModelAuditRead, handler: controller.ListFingerprintQuickChecks},
+	{method: http.MethodGet, path: "/quick-checks/latest", permission: authz.ModelAuditRead, handler: controller.ListLatestFingerprintQuickChecks},
+	{method: http.MethodGet, path: "/quick-checks/:id", permission: authz.ModelAuditRead, handler: controller.GetFingerprintQuickCheck},
+	{method: http.MethodPost, path: "/quick-checks/estimate", permission: authz.ModelAuditWrite, handler: controller.EstimateFingerprintQuickChecks},
+	{method: http.MethodPost, path: "/quick-checks", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintQuickChecks},
+	{method: http.MethodPost, path: "/quick-checks/:id/cancel", permission: authz.ModelAuditWrite, handler: controller.CancelFingerprintQuickCheck},
+}
+
+// fingerprintAdminSessionRoutes refuse every access token (static session
+// rules in middleware/access_token_routes.go) and need the same permission
+// from the browser session.
+var fingerprintAdminSessionRoutes = []permissionRoute{
+	{method: http.MethodPost, path: "/log/init", permission: authz.ModelAuditWrite, handler: controller.InitFingerprintLog},
+	{method: http.MethodPost, path: "/log/keys", permission: authz.ModelAuditWrite, handler: controller.ChangeFingerprintLogKeys},
+	{method: http.MethodPost, path: "/evals/import", permission: authz.ModelAuditWrite, handler: controller.ImportFingerprintEvalBundle},
+	{method: http.MethodGet, path: "/batches/:batch_id/review", permission: authz.ModelAuditRead, handler: controller.GetFingerprintBatchReview},
+	{method: http.MethodPost, path: "/batches/:batch_id/review", permission: authz.ModelAuditWrite, handler: controller.ReviewFingerprintBatch},
+	{method: http.MethodGet, path: "/fillers/:corpus_id/review", permission: authz.ModelAuditRead, handler: controller.GetFingerprintFillerReview},
+	{method: http.MethodPost, path: "/fillers/:corpus_id/review", permission: authz.ModelAuditWrite, handler: controller.ReviewFingerprintFiller},
 }

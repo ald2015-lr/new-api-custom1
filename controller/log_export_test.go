@@ -373,3 +373,35 @@ func TestAcquireLogExportLock(t *testing.T) {
 		})
 	}
 }
+
+// root_info (upstream diagnostics) in the log list and the export follows
+// ops:read: root and admins see it, an admin whose ops:read root turned off
+// does not.
+func TestAllLogsShowRootInfoToOpsReaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	initManageUserAuthz(t, db)
+	const admin, blind, root = 3, 4, 5
+	require.NoError(t, authz.SetUserPermissions(blind, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.Log{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeConsume, RequestId: "diag-1",
+		Other: `{"admin_info":{"use_channel":["9"]},"root_info":{"node_name":"node-private"}}`}).Error)
+	query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-3600, now+3600)
+	for _, viewer := range []struct {
+		name      string
+		id, role  int
+		diagnosed bool
+	}{{"admin", admin, common.RoleAdminUser, true}, {"admin without ops:read", blind, common.RoleAdminUser, false}, {"root", root, common.RoleRootUser, true}} {
+		listed := callLogHandler(t, GetAllLogs, viewer.id, viewer.role, query)[0]
+		items := listed["data"].(map[string]any)["items"].([]any)
+		require.Len(t, items, 1, viewer.name)
+		exported := callLogHandler(t, ExportAllLogs, viewer.id, viewer.role, query)
+		require.Len(t, exported, 2, viewer.name)
+		for _, other := range []any{items[0].(map[string]any)["other"], exported[0]["other"]} {
+			assert.Contains(t, other, "admin_info", viewer.name)
+			assert.Equal(t, viewer.diagnosed, strings.Contains(other.(string), "node-private"), viewer.name)
+		}
+	}
+}

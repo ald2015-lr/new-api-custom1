@@ -50,8 +50,14 @@ import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   SettingsForm,
@@ -187,6 +193,14 @@ type PerformanceStats = {
 
 export function PerformanceSection(props: Props) {
   const { t } = useTranslation()
+  // Maintenance actions need ops:write; the settings above need only
+  // option:write.
+  const user = useAuthStore((s) => s.auth.user)
+  const canRunActions = holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.OPS,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const updateOption = useUpdateOption()
   const [stats, setStats] = useState<PerformanceStats | null>(null)
 
@@ -549,38 +563,46 @@ export function PerformanceSection(props: Props) {
           <Button variant='outline' size='sm' onClick={fetchStats}>
             {t('Refresh Stats')}
           </Button>
-          <AlertDialog>
-            <AlertDialogTrigger render={<Button variant='outline' size='sm' />}>
-              {t('Clean up inactive cache')}
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>
-                  {t('Confirm cleanup of inactive disk cache?')}
-                </AlertDialogTitle>
-                <AlertDialogDescription>
-                  {t(
-                    'This will delete temporary cache files that have not been used for more than 10 minutes'
-                  )}
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-                <AlertDialogAction
-                  variant='destructive'
-                  onClick={clearDiskCache}
-                >
-                  {t('Confirm')}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-          <Button variant='outline' size='sm' onClick={resetStats}>
-            {t('Reset Stats')}
-          </Button>
-          <Button variant='outline' size='sm' onClick={forceGC}>
-            {t('Run GC')}
-          </Button>
+          {canRunActions && (
+            <AlertDialog>
+              <AlertDialogTrigger
+                render={<Button variant='outline' size='sm' />}
+              >
+                {t('Clean up inactive cache')}
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>
+                    {t('Confirm cleanup of inactive disk cache?')}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription>
+                    {t(
+                      'This will delete temporary cache files that have not been used for more than 10 minutes'
+                    )}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
+                  <AlertDialogAction
+                    variant='destructive'
+                    onClick={clearDiskCache}
+                  >
+                    {t('Confirm')}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )}
+          {canRunActions && (
+            <>
+              <Button variant='outline' size='sm' onClick={resetStats}>
+                {t('Reset Stats')}
+              </Button>
+              <Button variant='outline' size='sm' onClick={forceGC}>
+                {t('Run GC')}
+              </Button>
+            </>
+          )}
         </div>
 
         {stats && (

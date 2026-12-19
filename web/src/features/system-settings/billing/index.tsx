@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { SettingsPage } from '../components/settings-page'
 import type { BillingSettings } from '../types'
+import { billingSectionWritePermission } from './section-meta'
 import {
   BILLING_DEFAULT_SECTION,
   getBillingSectionContent,
@@ -137,6 +138,7 @@ export function BillingSettings() {
       defaultSection={BILLING_DEFAULT_SECTION}
       getSectionContent={getBillingSectionContent}
       getSectionMeta={getBillingSectionMeta}
+      getSectionWritePermission={billingSectionWritePermission}
     />
   )
 }

@@ -14,6 +14,8 @@ var (
 
 // The recharge resources keep the names and actions of the access token scopes
 // they replace, so stored scopes such as billing:read keep their meaning.
+// Redemption codes have no admin default: they stay root only unless root
+// grants one admin with a per-user allow row.
 func init() {
 	RegisterResource(ResourceDefinition{
 		Resource: ResourceBilling,
@@ -43,13 +45,11 @@ func init() {
 				Action:         ActionRead,
 				LabelKey:       "View redemption codes",
 				DescriptionKey: "View redemption codes, their quota, and who redeemed them.",
-				DefaultRoles:   []string{BuiltInRoleAdmin},
 			},
 			{
 				Action:         ActionWrite,
 				LabelKey:       "Manage redemption codes",
 				DescriptionKey: "Create, edit, and delete redemption codes.",
-				DefaultRoles:   []string{BuiltInRoleAdmin},
 			},
 		},
 	})

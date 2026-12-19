@@ -24,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 
 	"github.com/gin-gonic/gin"
@@ -35,7 +36,7 @@ var errFingerprintModelsInternal = common.NewMessage("Internal Server Error!")
 
 // ListFingerprintPublicModels answers GET /api/fingerprints/models (behind
 // FingerprintPublicStatus): the shared list of the listed site names for
-// root, and for any other user (the deputy admin included) of the names
+// root and admins holding model_audit:read, and for any other user of the names
 // audited through a group the user can use and that serves the name there.
 // A verdict covers only the channels of the target's audit group, so a name
 // the user can call only through other groups is left out. The per-request
@@ -46,7 +47,7 @@ var errFingerprintModelsInternal = common.NewMessage("Internal Server Error!")
 // errFingerprintModelsInternal.
 func ListFingerprintPublicModels(c *gin.Context) {
 	list, err := fingerprint.PublicModelSummaries(fingerprintNow())
-	if err == nil && c.GetInt("role") < common.RoleRootUser {
+	if err == nil && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ModelAuditRead) {
 		var user *model.UserBase
 		if user, err = model.GetUserCache(c.GetInt("id")); err == nil {
 			usable := service.GetUserUsableGroups(user.Group)

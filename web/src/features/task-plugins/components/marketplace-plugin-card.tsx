@@ -34,6 +34,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { resolveLocalizedText } from '@/lib/localized-text'
 
+import { useCanManagePlugins } from '../hooks/use-can-manage-plugins'
 import {
   findMarketplaceVersion,
   marketplaceBuiltInVersion,
@@ -61,6 +62,7 @@ type MarketplacePluginCardProps = {
 
 export function MarketplacePluginCard(props: MarketplacePluginCardProps) {
   const { t, i18n } = useTranslation()
+  const canManage = useCanManagePlugins()
   const plugin = props.plugin
   const description = resolveLocalizedText(plugin.description, i18n.language)
   const channelTypes = plugin.channelTypes ?? []
@@ -163,19 +165,21 @@ export function MarketplacePluginCard(props: MarketplacePluginCardProps) {
         </div>
       )}
 
-      <div className='mt-auto border-t pt-2'>
-        <Button
-          size='sm'
-          variant={
-            props.installState.status === 'up_to_date' ? 'outline' : 'default'
-          }
-          className='w-full'
-          onClick={props.onInstall}
-        >
-          <Download />
-          {t('Install')}
-        </Button>
-      </div>
+      {canManage && (
+        <div className='mt-auto border-t pt-2'>
+          <Button
+            size='sm'
+            variant={
+              props.installState.status === 'up_to_date' ? 'outline' : 'default'
+            }
+            className='w-full'
+            onClick={props.onInstall}
+          >
+            <Download />
+            {t('Install')}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

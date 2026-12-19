@@ -19,18 +19,18 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { MODEL_AUDIT_DEFAULT_SECTION } from '@/features/model-audit/section-meta'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  requireAdminPermission,
+} from '@/lib/admin-permissions'
 
 export const Route = createFileRoute('/_authenticated/model-audit/')({
   beforeLoad: () => {
-    const { auth } = useAuthStore.getState()
-
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
-      throw redirect({
-        to: '/403',
-      })
-    }
+    requireAdminPermission(
+      ADMIN_PERMISSION_RESOURCES.MODEL_AUDIT,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
 
     throw redirect({
       to: '/model-audit/$section',

@@ -31,13 +31,17 @@ import {
   hasPermission,
   normalizeAdminPermissions,
   type PermissionCatalog,
+  requireAdminPermission,
 } from '@/lib/admin-permissions'
 import { getRoleLabelKey, ROLE } from '@/lib/roles'
 import { Route as RedemptionCodesRoute } from '@/routes/_authenticated/redemption-codes/index'
+import { Route as RequestProcessingRoute } from '@/routes/_authenticated/request-processing/index'
 import { Route as SubscriptionsRoute } from '@/routes/_authenticated/subscriptions/index'
+import { Route as SystemInfoRoute } from '@/routes/_authenticated/system-info/index'
+import { Route as TaskPluginsRoute } from '@/routes/_authenticated/task-plugins/index'
 import { type AuthUser, useAuthStore } from '@/stores/auth-store'
 
-const { BILLING, REDEMPTION } = ADMIN_PERMISSION_RESOURCES
+const { BILLING, OPS, PLUGIN, REDEMPTION } = ADMIN_PERMISSION_RESOURCES
 const { READ, WRITE } = ADMIN_PERMISSION_ACTIONS
 
 function rechargeCapabilities(granted: boolean) {
@@ -242,5 +246,116 @@ describe('recharge route guards', () => {
     })
     expect(await landingPath('/redemption-codes/')).toBe('/403')
     expect(await landingPath('/subscriptions/')).toBe('/subscriptions/')
+  })
+})
+
+describe('requireAdminPermission', () => {
+  /** Where a hard load of a page guarded by ops:read ends up. */
+  async function landingPath() {
+    const root = createRootRoute()
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({
+          getParentRoute: () => root,
+          path: '/guarded',
+          beforeLoad: () => requireAdminPermission(OPS, READ),
+        }),
+        createRoute({ getParentRoute: () => root, path: '/403' }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ['/guarded'] }),
+    })
+    await router.load()
+    return router.state.location.pathname
+  }
+
+  it('lets root in without any capability', async () => {
+    useAuthStore.getState().auth.setUser(viewers.root)
+    expect(await landingPath()).toBe('/guarded')
+  })
+
+  it('lets an admin holding the cell in', async () => {
+    useAuthStore.getState().auth.setUser({
+      ...viewers.admin,
+      permissions: { admin_permissions: { ops: { read: true } } },
+    })
+    expect(await landingPath()).toBe('/guarded')
+  })
+
+  it('sends an admin without the cell to 403', async () => {
+    useAuthStore.getState().auth.setUser({
+      ...viewers.admin,
+      permissions: { admin_permissions: { ops: { read: false, write: true } } },
+    })
+    expect(await landingPath()).toBe('/403')
+  })
+
+  it('sends a common user to 403 even when a stale matrix holds the cell', async () => {
+    useAuthStore.getState().auth.setUser({
+      ...viewers.common,
+      permissions: { admin_permissions: { ops: { read: true } } },
+    })
+    expect(await landingPath()).toBe('/403')
+  })
+
+  it('sends a signed-out visitor to 403', async () => {
+    expect(await landingPath()).toBe('/403')
+  })
+})
+
+describe('delegated admin page guards', () => {
+  const pages = [
+    { path: '/system-info/', route: SystemInfoRoute, resource: OPS },
+    { path: '/task-plugins/', route: TaskPluginsRoute, resource: PLUGIN },
+    {
+      path: '/request-processing/',
+      route: RequestProcessingRoute,
+      resource: PLUGIN,
+    },
+  ]
+
+  async function landingPath(path: string) {
+    const root = createRootRoute()
+    const router = createRouter({
+      routeTree: root.addChildren([
+        ...pages.map((page) =>
+          createRoute({
+            getParentRoute: () => root,
+            path: page.path,
+            beforeLoad: page.route.options.beforeLoad as () => void,
+          })
+        ),
+        createRoute({ getParentRoute: () => root, path: '/403' }),
+      ]),
+      history: createMemoryHistory({ initialEntries: [path] }),
+    })
+    await router.load()
+    return router.state.location.pathname
+  }
+
+  it.each(pages.map((page) => [page.path, page.resource]))(
+    'an admin holding %s read (%s) opens the page',
+    async (path, resource) => {
+      useAuthStore.getState().auth.setUser({
+        ...viewers.admin,
+        permissions: { admin_permissions: { [resource]: { read: true } } },
+      })
+      expect(await landingPath(path)).toBe(path)
+    }
+  )
+
+  it.each(pages.map((page) => [page.path, page.resource]))(
+    'an admin whose %s read (%s) root removed is sent to 403',
+    async (path, resource) => {
+      useAuthStore.getState().auth.setUser({
+        ...viewers.admin,
+        permissions: { admin_permissions: { [resource]: { read: false } } },
+      })
+      expect(await landingPath(path)).toBe('/403')
+    }
+  )
+
+  it.each(pages.map((page) => [page.path]))('root opens %s', async (path) => {
+    useAuthStore.getState().auth.setUser(viewers.root)
+    expect(await landingPath(path)).toBe(path)
   })
 })

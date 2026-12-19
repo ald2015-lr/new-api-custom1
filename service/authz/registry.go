@@ -76,6 +76,25 @@ func actionHasRole(action ActionDefinition, roleKey string) bool {
 	return slices.Contains(action.DefaultRoles, roleKey)
 }
 
+// roleHasDefault reports whether the running build lists roleKey in the
+// DefaultRoles of permission. A stored role row only counts while the code
+// still lists the role, so a node never grants a baseline its build removed
+// (a stale row written by an older master) and opens a new baseline only
+// after the master has written its row.
+func roleHasDefault(roleKey string, permission Permission) bool {
+	for _, resource := range registry {
+		if resource.Resource != permission.Resource {
+			continue
+		}
+		for _, action := range resource.Actions {
+			if action.Action == permission.Action {
+				return actionHasRole(action, roleKey)
+			}
+		}
+	}
+	return false
+}
+
 func isKnownResource(resource string) bool {
 	for _, known := range registry {
 		if known.Resource == resource {

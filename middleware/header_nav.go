@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 )
 
@@ -105,9 +106,10 @@ func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		access := getHeaderNavAccess(module)
 		if !access.Enabled {
-			// Keep root pricing management available without reopening the public model square.
+			// Keep pricing management available to admins who may read the
+			// system settings, without reopening the public model square.
 			if module == "pricing" && c.GetHeader("Authorization") != "" {
-				RootAuth()(c)
+				AdminPermissionAuth(authz.OptionRead)(c)
 				return
 			}
 			c.JSON(http.StatusForbidden, gin.H{

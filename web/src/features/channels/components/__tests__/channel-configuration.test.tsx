@@ -7168,3 +7168,45 @@ test.each([true, false])(
     }
   }
 )
+
+// Revealing a saved key needs channel secret_view (admins hold it by
+// default, root can untick it); the server still asks for 2FA or a passkey.
+test.each([
+  [true, 'shows'],
+  [false, 'hides'],
+])(
+  'editing as an admin with channel secret_view %s %s the reveal key action',
+  async (secretView) => {
+    useAuthStore.setState({
+      auth: {
+        ...originalAuth,
+        user: {
+          id: 2,
+          username: 'admin',
+          role: ROLE.ADMIN,
+          admin_role: 'admin',
+          permissions: {
+            admin_permissions: {
+              channel: {
+                read: true,
+                operate: true,
+                write: true,
+                sensitive_write: true,
+                secret_view: secretView,
+              },
+            },
+          },
+        },
+      },
+    })
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+
+    const reveal = screen.queryByRole('button', { name: 'Reveal key' })
+    if (secretView) {
+      expect(reveal).toBeVisible()
+    } else {
+      expect(reveal).not.toBeInTheDocument()
+    }
+  }
+)

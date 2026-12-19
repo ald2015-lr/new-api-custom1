@@ -24,8 +24,11 @@ import {
   MODEL_AUDIT_DEFAULT_SECTION,
   MODEL_AUDIT_SECTION_IDS,
 } from '@/features/model-audit/section-meta'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  requireAdminPermission,
+} from '@/lib/admin-permissions'
 
 const modelAuditSearchSchema = z.object({
   rKind: z.string().optional().catch(''),
@@ -45,13 +48,10 @@ const modelAuditSearchSchema = z.object({
 
 export const Route = createFileRoute('/_authenticated/model-audit/$section')({
   beforeLoad: ({ params }) => {
-    const { auth } = useAuthStore.getState()
-
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
-      throw redirect({
-        to: '/403',
-      })
-    }
+    requireAdminPermission(
+      ADMIN_PERMISSION_RESOURCES.MODEL_AUDIT,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
 
     const validSections = MODEL_AUDIT_SECTION_IDS as readonly string[]
     if (!validSections.includes(params.section)) {

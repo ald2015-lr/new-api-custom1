@@ -23,13 +23,14 @@ import { useTranslation } from 'react-i18next'
 import { resolveSidebarView } from '@/components/layout/lib/sidebar-view-registry'
 import type {
   NavGroup,
+  NavItem,
   ResolvedSidebarView,
   SidebarBadges,
 } from '@/components/layout/types'
 import { useModelPricingIssueBadge } from '@/features/system-settings/models/pricing-issues'
 import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import { type AuthUser, useAuthStore } from '@/stores/auth-store'
 
 import { useSidebarConfig } from './use-sidebar-config'
 import { useSidebarData } from './use-sidebar-data'
@@ -37,19 +38,66 @@ import { useSidebarData } from './use-sidebar-data'
 /** Sentinel key used for the root navigation in animation `key=` props */
 const ROOT_VIEW_KEY = '__root'
 
+/** Whether `user` meets an entry's `requiredRole` and `requiredPermission`. */
+function canSeeNavEntry(
+  entry: Pick<NavItem, 'requiredRole' | 'requiredPermission'>,
+  user: AuthUser | null
+): boolean {
+  const role = user?.role ?? ROLE.GUEST
+  if (entry.requiredRole !== undefined && role < entry.requiredRole) {
+    return false
+  }
+  return (
+    entry.requiredPermission === undefined ||
+    hasPermission(
+      user,
+      entry.requiredPermission.resource,
+      entry.requiredPermission.action
+    )
+  )
+}
+
+/**
+ * The entries of `groups` that `user` may see: sub-items are filtered too,
+ * and a collapsible left without a sub-item is dropped with them.
+ */
+function visibleNavGroups(
+  groups: NavGroup[],
+  user: AuthUser | null
+): NavGroup[] {
+  return groups.map((group) => {
+    const items = group.items.flatMap((item): NavItem[] => {
+      if (!canSeeNavEntry(item, user)) return []
+      if (!item.items) return [item]
+      const subItems = item.items.filter((sub) => canSeeNavEntry(sub, user))
+      if (subItems.length === 0) return []
+      return subItems.length === item.items.length
+        ? [item]
+        : [{ ...item, items: subItems }]
+    })
+    const unchanged =
+      items.length === group.items.length &&
+      items.every((item, index) => item === group.items[index])
+    return unchanged ? group : { ...group, items }
+  })
+}
+
 /**
  * Resolve the active sidebar view for the current location.
  *
  * - Returns the matching nested {@link SidebarView} (with its nav
- *   groups) when the URL belongs to a registered drill-in workspace.
+ *   groups) when the URL belongs to a registered drill-in workspace,
+ *   narrowed by the per-item and per-sub-item `requiredRole` and
+ *   `requiredPermission` (System Settings sections such as the payment
+ *   gateway need a permission beyond the page's).
  * - Otherwise returns the root navigation, narrowed by:
  *     · admin-only group visibility (role-based);
  *     · per-item `requiredRole` and `requiredPermission`;
  *     · `useSidebarConfig` (admin × user `sidebar_modules` overlay).
  *
  * Nested views are intentionally NOT passed through `useSidebarConfig`
- * — those filters target known dashboard URLs only, and gating is
- * already enforced at the route level (`beforeLoad` redirects).
+ * — those filters target known dashboard URLs only. The route guards
+ * enforce the same permissions (`beforeLoad` redirects).
  */
 export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
@@ -61,23 +109,13 @@ export function useSidebarView(): ResolvedSidebarView {
   const configFilteredRoot = useSidebarConfig(rootSidebarData.navGroups)
 
   const rootNavGroups = useMemo<NavGroup[]>(() => {
-    const role = user?.role ?? ROLE.GUEST
-    const isAdmin = role >= ROLE.ADMIN
-    return configFilteredRoot
-      .filter((group) => (group.id === 'admin' ? isAdmin : true))
-      .map((group) => {
-        const items = group.items.filter(
-          (item) =>
-            (item.requiredRole === undefined || role >= item.requiredRole) &&
-            (item.requiredPermission === undefined ||
-              hasPermission(
-                user,
-                item.requiredPermission.resource,
-                item.requiredPermission.action
-              ))
-        )
-        return items.length === group.items.length ? group : { ...group, items }
-      })
+    const isAdmin = (user?.role ?? ROLE.GUEST) >= ROLE.ADMIN
+    return visibleNavGroups(
+      configFilteredRoot.filter((group) =>
+        group.id === 'admin' ? isAdmin : true
+      ),
+      user
+    )
   }, [configFilteredRoot, user])
 
   const view = resolveSidebarView(pathname)
@@ -86,7 +124,7 @@ export function useSidebarView(): ResolvedSidebarView {
     return {
       key: view.id,
       view,
-      navGroups: view.getNavGroups(t, badges),
+      navGroups: visibleNavGroups(view.getNavGroups(t, badges), user),
     }
   }
 

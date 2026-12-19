@@ -73,6 +73,8 @@ export function parseTaskResult() { return {}; }
 			context, _ := gin.CreateTestContext(recorder)
 			context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
 
+			// Billing settings need billing:write (root here).
+			context.Set("role", common.RoleRootUser)
 			UpdateOption(context)
 
 			assert.Equal(t, http.StatusOK, recorder.Code)
@@ -102,6 +104,8 @@ func TestUpdateOptionRejectsUsageExpressionWithoutTaskPlugin(t *testing.T) {
 		strings.NewReader(string(body)),
 	)
 
+	// Billing settings need billing:write (root here).
+	context.Set("role", common.RoleRootUser)
 	UpdateOption(context)
 
 	assert.Equal(t, http.StatusOK, recorder.Code)
@@ -165,6 +169,8 @@ export function parseTaskResult() { return {}; }
 		recorder := httptest.NewRecorder()
 		context, _ := gin.CreateTestContext(recorder)
 		context.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+		// Billing settings need billing:write (root here).
+		context.Set("role", common.RoleRootUser)
 		UpdateOption(context)
 		return recorder
 	}

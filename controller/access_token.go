@@ -357,8 +357,12 @@ func GetAuditLogs(c *gin.Context) {
 		filter.Username = ""
 		filter.SelfView = true
 	}
-	if c.FullPath() == "/api/audit" && !authz.Can(c.GetInt("id"), viewerRole, authz.BillingRead) {
-		filter.ExcludeRecharge = true
+	if c.FullPath() == "/api/audit" {
+		allowed := authz.Capabilities(c.GetInt("id"), viewerRole)
+		filter.ExcludeRecharge = !allowed[authz.ResourceBilling][authz.ActionRead]
+		filter.ExcludeRedemption = !allowed[authz.ResourceRedemption][authz.ActionRead]
+		filter.ExcludePaymentGateway = !allowed[authz.ResourcePaymentGateway][authz.ActionRead]
+		filter.UpstreamDiagnostics = allowed[authz.ResourceOps][authz.ActionRead]
 	}
 	if !model.ValidAuditCategory(filter.Category) || !model.ValidTokenFingerprint(filter.TokenRef) || !model.ValidTokenFingerprint(filter.ExcludeTokenRef) ||
 		(filter.Action != "" && !model.ValidAuditAction(filter.Action)) || (filter.Ip != "" && !model.ValidAuditIP(filter.Ip)) ||

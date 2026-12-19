@@ -35,6 +35,9 @@ func setupTaskPluginBindChannelTest(t *testing.T) {
 	model.DB = database
 	model.LOG_DB = database
 	require.NoError(t, authz.Init(database))
+	// task_plugin.bind is an admin default; admin 2 is one whose bind
+	// permission root turned off.
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceTaskPlugin: {authz.ActionBind: false}}))
 	t.Cleanup(func() {
 		common.IsMasterNode = wasMaster
 		common.RedisEnabled = previousRedisEnabled
@@ -84,6 +87,9 @@ export function parseTaskResult() { return {}; }
 	adminOtherType := postAddChannel(t, 2, common.RoleAdminUser, openaiBody)
 	assert.Contains(t, adminOtherType.Body.String(), `"success":true`)
 	assert.NotContains(t, adminOtherType.Body.String(), "task_plugin.bind")
+
+	adminWithDefault := postAddChannel(t, 3, common.RoleAdminUser, strings.Replace(taskPluginBody, "plugin-channel", "admin-plugin-channel", 1))
+	assert.Contains(t, adminWithDefault.Body.String(), `"success":true`, "an admin holds the bind permission by default")
 }
 
 func TestUpdateChannelTaskPluginRequiresBindPermission(t *testing.T) {

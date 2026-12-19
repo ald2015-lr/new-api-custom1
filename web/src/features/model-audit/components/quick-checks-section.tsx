@@ -48,6 +48,7 @@ import {
   QUICK_CHECK_VERDICTS,
   codeLabel,
 } from '../constants'
+import { useCanWriteModelAudit } from '../hooks/use-can-write-model-audit'
 import {
   TARGET_CHANGE_KEYS,
   markAuditWrite,
@@ -172,6 +173,7 @@ function useQuickCheckSet(): QuickCheckSet {
 /** Daily switch, check set and budget of quick checks. */
 function QuickCheckSettings() {
   const { t, i18n } = useTranslation()
+  const canWrite = useCanWriteModelAudit()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const optionsQuery = useSystemOptions()
@@ -205,7 +207,7 @@ function QuickCheckSettings() {
       <SettingsSwitchField
         controlId={DAILY_SWITCH_ID}
         checked={dailyOn}
-        disabled={updateOption.isPending || !optionsQuery.data}
+        disabled={!canWrite || updateOption.isPending || !optionsQuery.data}
         onCheckedChange={(checked) => {
           if (checked) setDailyOpen(true)
           else save(OPTION_KEYS.quickEnabled, 'false')
@@ -228,7 +230,7 @@ function QuickCheckSettings() {
         <NativeSelect
           id='fp-quick-daily-set'
           value={checkSet}
-          disabled={updateOption.isPending || !optionsQuery.data}
+          disabled={!canWrite || updateOption.isPending || !optionsQuery.data}
           onChange={(event) => save(OPTION_KEYS.quickSet, event.target.value)}
         >
           {Object.keys(QUICK_CHECK_SET_LABELS).map((set) => (
@@ -260,6 +262,7 @@ function QuickCheckSettings() {
  */
 export function QuickChecksSection() {
   const { t, i18n } = useTranslation()
+  const canWrite = useCanWriteModelAudit()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const search = route.useSearch()
   const navigate = route.useNavigate()
@@ -354,7 +357,7 @@ export function QuickChecksSection() {
       cell: (row) => (
         <Checkbox
           checked={row.target.quick_check === true}
-          disabled={daily.isPending}
+          disabled={!canWrite || daily.isPending}
           onCheckedChange={() => daily.mutate(row.target)}
           aria-label={t('Check {{name}} every day', {
             name: row.target.public_name,
@@ -446,7 +449,7 @@ export function QuickChecksSection() {
           <h2 className='text-base font-semibold'>{t('Quick checks')}</h2>
           <Button
             size='sm'
-            disabled={selected.size === 0}
+            disabled={!canWrite || selected.size === 0}
             onClick={() => check([...selected], 'site')}
           >
             {t('Check selected names')}

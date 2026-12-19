@@ -53,7 +53,8 @@ export interface AccessTokenList {
   legacy: LegacyAccessToken | null
 }
 
-export type AccessTokenGroup = 'personal' | 'admin' | 'system'
+// The groups GET /api/user/access_tokens/catalog serves (service/access_token_scope.go).
+export type AccessTokenGroup = 'personal' | 'admin'
 
 export interface AccessTokenCatalog {
   groups: { group: AccessTokenGroup; resources: PermissionResourceDef[] }[]

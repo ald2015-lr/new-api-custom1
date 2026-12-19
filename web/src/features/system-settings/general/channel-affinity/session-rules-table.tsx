@@ -60,7 +60,8 @@ interface SessionRulesTableProps {
   globalSessionMode?: SessionMode | ''
   onEdit: (rule: AffinityRule) => void
   onDelete: (rule: AffinityRule) => void
-  onClearCache: (name: string) => void
+  /** Left out on a read-only page: no rule offers to clear its cache. */
+  onClearCache?: (name: string) => void
   onFillTemplates: () => void
 }
 
@@ -257,32 +258,34 @@ export function SessionRulesTable(props: SessionRulesTableProps) {
             return (
               <div className='flex flex-wrap items-center justify-end gap-2'>
                 <span>{countLabel}</span>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <span
-                        className='inline-flex'
-                        tabIndex={unavailableReason ? 0 : undefined}
-                      />
-                    }
-                  >
-                    <Button
-                      variant='destructive'
-                      size='sm'
-                      aria-label={t('Clear cache for {{name}}', {
-                        name: rule.name,
-                      })}
-                      disabled={Boolean(unavailableReason) || props.cacheBusy}
-                      onClick={() => props.onClearCache(ruleName)}
+                {props.onClearCache && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span
+                          className='inline-flex'
+                          tabIndex={unavailableReason ? 0 : undefined}
+                        />
+                      }
                     >
-                      <Eraser aria-hidden='true' />
-                      {t('Clear cache')}
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {unavailableReason || t('Clear cache for this rule')}
-                  </TooltipContent>
-                </Tooltip>
+                      <Button
+                        variant='destructive'
+                        size='sm'
+                        aria-label={t('Clear cache for {{name}}', {
+                          name: rule.name,
+                        })}
+                        disabled={Boolean(unavailableReason) || props.cacheBusy}
+                        onClick={() => props.onClearCache?.(ruleName)}
+                      >
+                        <Eraser aria-hidden='true' />
+                        {t('Clear cache')}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {unavailableReason || t('Clear cache for this rule')}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
               </div>
             )
           },

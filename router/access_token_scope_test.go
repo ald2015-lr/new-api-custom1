@@ -14,6 +14,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -31,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -100,11 +102,35 @@ var accessTokenExemptRoutes = []string{
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
 // channelPermissionRoutes.
 var accessTokenHelperRoutes = map[string]authz.Permission{
-	"GET /api/task_plugin_options":       authz.TaskPluginBind,
-	"GET /api/audit":                     authz.AuditRead,
-	"GET /api/user/topup":                authz.BillingRead,
-	"POST /api/user/topup/complete":      authz.BillingWrite,
-	"GET /api/user/invite_abuse/preview": authz.BillingRead,
+	"GET /api/task_plugin_options":               authz.TaskPluginBind,
+	"GET /api/audit":                             authz.AuditRead,
+	"GET /api/user/topup":                        authz.BillingRead,
+	"POST /api/user/topup/complete":              authz.BillingWrite,
+	"GET /api/user/invite_abuse/preview":         authz.BillingRead,
+	"GET /api/request_plugin/instances":          authz.TaskPluginBind,
+	"GET /api/option/":                           authz.OptionRead,
+	"PUT /api/option/":                           authz.OptionWrite,
+	"GET /api/option/client_ip":                  authz.OptionRead,
+	"PATCH /api/option/model_pricing":            authz.OptionWrite,
+	"POST /api/option/model_pricing/convert_all": authz.OptionWrite,
+	"POST /api/option/rest_model_ratio":          authz.OptionWrite,
+	"GET /api/ratio_sync/channels":               authz.OptionRead,
+	"POST /api/ratio_sync/fetch":                 authz.OptionWrite,
+	"PUT /api/request_plugin/instances":          authz.PluginWrite,
+	"POST /api/request_plugin/dry_run":           authz.PluginWrite,
+	"POST /api/system-task/log-cleanup":          authz.OpsWrite,
+}
+
+// delegatedPermissionTables are the route tables of the delegated areas and
+// the group each one is registered under.
+var delegatedPermissionTables = map[string][]permissionRoute{
+	"/api/option":                optionPermissionRoutes,
+	"/api/custom-oauth-provider": customOAuthPermissionRoutes,
+	"/api/performance":           performancePermissionRoutes,
+	"/api/plugin/task":           taskPluginPermissionRoutes,
+	"/api/system-task":           systemTaskPermissionRoutes,
+	"/api/system-info":           systemInfoPermissionRoutes,
+	"/api/fingerprints/admin":    fingerprintAdminPermissionRoutes,
 }
 
 // newAccessTokenScopeTestEngine registers the production routes after the
@@ -169,6 +195,11 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	for _, route := range redemptionPermissionRoutes {
 		permissionRoutes[route.method+" "+joinPaths("/api/redemption", route.path)] = route.permission
 	}
+	for group, routes := range delegatedPermissionTables {
+		for _, route := range routes {
+			permissionRoutes[route.method+" "+joinPaths(group, route.path)] = route.permission
+		}
+	}
 	for key, permission := range accessTokenHelperRoutes {
 		permissionRoutes[key] = permission
 	}
@@ -177,6 +208,15 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 		require.True(t, ok, key)
 		assert.Equal(t, "scope", rule.Kind(), key)
 		assert.Equal(t, service.AccessTokenScopeOf(permission), rule.Scope(), key)
+	}
+	sessionRoutes := []string{"POST /api/option/payment_compliance"}
+	for _, route := range fingerprintAdminSessionRoutes {
+		sessionRoutes = append(sessionRoutes, route.method+" "+joinPaths("/api/fingerprints/admin", route.path))
+	}
+	for _, key := range sessionRoutes {
+		rule, ok := middleware.AccessTokenRouteRule(key)
+		require.True(t, ok, key)
+		assert.Equal(t, "session", rule.Kind(), key)
 	}
 }
 
@@ -334,14 +374,28 @@ func TestAccessTokenCatalogOmitsRechargeScopesForDeputyAdmins(t *testing.T) {
 	}
 	adminResources := catalogResources(admin)
 	assert.Equal(t, []string{"read", "write"}, adminResources["billing"])
-	assert.Equal(t, []string{"read", "write"}, adminResources["redemption"])
+	for _, resource := range []string{"option", "plugin", "ops", "model_audit"} {
+		assert.Equal(t, []string{"read", "write"}, adminResources[resource], resource)
+	}
+	assert.Contains(t, adminResources["channel"], "secret_view")
+	assert.NotContains(t, adminResources, "redemption")
+	assert.NotContains(t, adminResources, "payment_gateway")
 	deputyResources := catalogResources(deputy)
 	assert.NotContains(t, deputyResources, "billing")
 	assert.NotContains(t, deputyResources, "redemption")
+	assert.NotContains(t, deputyResources, "payment_gateway")
 	assert.Equal(t, adminResources["channel"], deputyResources["channel"])
 	assert.Equal(t, adminResources["user"], deputyResources["user"])
+	assert.Equal(t, adminResources["option"], deputyResources["option"])
+	for _, group := range service.AccessTokenCatalog(1, common.RoleRootUser) {
+		assert.NotEqual(t, "system", group.Group, "every delegated scope is a Casbin resource in the admin group")
+	}
 
 	_, err := service.NormalizeAccessTokenScopes(deputy, common.RoleAdminUser, []string{"user:read", "billing:read"})
+	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+	_, err = service.NormalizeAccessTokenScopes(admin, common.RoleAdminUser, []string{"payment_gateway:read"})
+	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+	_, err = service.NormalizeAccessTokenScopes(admin, common.RoleAdminUser, []string{"redemption:read"})
 	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
 	scopes, err := service.NormalizeAccessTokenScopes(admin, common.RoleAdminUser, []string{"user:read", "billing:read"})
 	require.NoError(t, err)
@@ -349,21 +403,26 @@ func TestAccessTokenCatalogOmitsRechargeScopesForDeputyAdmins(t *testing.T) {
 }
 
 // A deputy admin is refused every recharge route through the real router, also
-// with a token that still carries the recharge scopes; admin and root pass.
+// with a token that still carries the recharge scopes; root passes, an admin
+// passes the billing routes and, unless root granted redemption codes, is
+// refused the redemption routes.
 func TestRechargeRoutesRefuseDeputyAdmins(t *testing.T) {
 	db := setupRouterAuthzTest(t)
 	scopes := []string{"billing:read", "billing:write", "redemption:read", "redemption:write"}
 	_, rootToken := createRouterTokenUser(t, db, "recharge-root", common.RoleRootUser, scopes...)
 	_, adminToken := createRouterTokenUser(t, db, "recharge-admin", common.RoleAdminUser, scopes...)
+	grantedID, grantedToken := createRouterTokenUser(t, db, "recharge-granted", common.RoleAdminUser, scopes...)
+	require.NoError(t, authz.SetUserPermissions(grantedID, authz.PermissionsMap{authz.ResourceRedemption: {authz.ActionRead: true, authz.ActionWrite: true}}))
 	deputyID, deputyToken := createRouterTokenUser(t, db, "recharge-deputy", common.RoleAdminUser, scopes...)
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
 	engine := newAccessTokenScopeTestEngine(t)
 
 	for _, route := range rechargeRoutes {
+		redemption := route.permission.Resource == authz.ResourceRedemption
 		for _, caller := range []struct {
 			name, token string
 			refused     bool
-		}{{"deputy", deputyToken, true}, {"admin", adminToken, false}, {"root", rootToken, false}} {
+		}{{"deputy", deputyToken, true}, {"admin", adminToken, redemption}, {"admin granted redemption", grantedToken, false}, {"root", rootToken, false}} {
 			request := httptest.NewRequest(route.method, strings.ReplaceAll(route.path, ":id", "1"), strings.NewReader("{}"))
 			request.Header.Set("Authorization", "Bearer "+caller.token)
 			request.Header.Set("Content-Type", "application/json")
@@ -425,9 +484,9 @@ func TestAuthRefreshRouteHasItsOwnRateLimit(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, post("/api/user/auth/refresh"), "refresh has a budget of its own")
 }
 
-// PUT /api/option/model_square is root only like every /api/option route, and
-// a personal access token needs option:write for it.
-func TestModelSquareOptionsRouteIsRootOnly(t *testing.T) {
+// PUT /api/option/model_square needs option:write: admins hold it unless root
+// turned it off, and a personal access token needs the option:write scope.
+func TestModelSquareOptionsRouteNeedsOptionWrite(t *testing.T) {
 	db := setupRouterAuthzTest(t)
 	previousOptions := common.OptionMap
 	previousConfig := config.GlobalConfig.ExportAllConfigs()
@@ -440,9 +499,11 @@ func TestModelSquareOptionsRouteIsRootOnly(t *testing.T) {
 		}
 	})
 	common.OptionMap = map[string]string{}
-	_, rootToken := createRouterTokenUser(t, db, "square-root", common.RoleRootUser, "option:write")
 	_, readOnlyRootToken := createRouterTokenUser(t, db, "square-root-read", common.RoleRootUser, "option:read")
 	_, adminToken := createRouterTokenUser(t, db, "square-admin", common.RoleAdminUser, "option:write")
+	deniedID, deniedToken := createRouterTokenUser(t, db, "square-admin-denied", common.RoleAdminUser, "option:write")
+	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceOption: {authz.ActionWrite: false}}))
+	_, memberToken := createRouterTokenUser(t, db, "square-member", common.RoleCommonUser, "profile:read")
 	engine := newAccessTokenScopeTestEngine(t)
 	put := func(token string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPut, "/api/option/model_square", strings.NewReader(`{"options":{"model_square_setting.show_tag_filter":true}}`))
@@ -451,16 +512,6 @@ func TestModelSquareOptionsRouteIsRootOnly(t *testing.T) {
 		response := httptest.NewRecorder()
 		engine.ServeHTTP(response, request)
 		return response
-	}
-
-	for _, caller := range []struct{ name, token, code string }{
-		{"admin", adminToken, "AUTH_INSUFFICIENT_PRIVILEGE"},
-		{"root without option:write", readOnlyRootToken, "ACCESS_TOKEN_SCOPE_DENIED"},
-	} {
-		response := put(caller.token)
-		assert.Equal(t, http.StatusForbidden, response.Code, caller.name)
-		assert.Contains(t, response.Body.String(), `"code":"`+caller.code+`"`, caller.name)
-		assert.False(t, operation_setting.GetModelSquareDisplay().FilterSections.Tags, caller.name)
 	}
 	stored := func() map[string]string {
 		var options []model.Option
@@ -471,13 +522,146 @@ func TestModelSquareOptionsRouteIsRootOnly(t *testing.T) {
 		}
 		return values
 	}
+
+	for _, caller := range []struct{ name, token, code string }{
+		{"root without option:write", readOnlyRootToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`},
+		{"admin whose option:write root removed", deniedToken, `"message_key":"Unauthorized, insufficient privileges"`},
+		{"common user", memberToken, `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`},
+	} {
+		response := put(caller.token)
+		assert.Equal(t, http.StatusForbidden, response.Code, caller.name)
+		assert.Contains(t, response.Body.String(), caller.code, caller.name)
+		assert.False(t, operation_setting.GetModelSquareDisplay().FilterSections.Tags, caller.name)
+	}
 	assert.NotContains(t, stored(), operation_setting.ModelSquareShowTagFilterOptionKey, "a refused caller saves nothing")
 
-	response := put(rootToken)
+	response := put(adminToken)
 	assert.Equal(t, http.StatusOK, response.Code)
 	assert.Contains(t, response.Body.String(), `"success":true`)
 	assert.True(t, operation_setting.GetModelSquareDisplay().FilterSections.Tags)
 	assert.Equal(t, "true", stored()[operation_setting.ModelSquareShowTagFilterOptionKey])
+}
+
+// Publishing the System Notice as a popup and uploading its images need what
+// saving an ordinary setting through PUT /api/option/ needs: option:write.
+// Root, an admin and a deputy admin hold it (it is no recharge permission);
+// an admin whose option:write root removed and a common user are refused,
+// and an access token also needs the option:write scope. A browser session's
+// answer, the refusal included, names the caller and is closed to shared
+// caches, and each audit row names the operator who acted.
+func TestNoticePopupPublishAndUploadNeedOptionWrite(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	disableGlobalAPIRateLimit(t)
+	require.NoError(t, db.AutoMigrate(&model.NoticeImage{}, &model.NoticePopupAck{}, &model.SystemTask{}))
+	previousOptions := common.OptionMap
+	consoleSetting := console_setting.GetConsoleSetting()
+	previousConsole := *consoleSetting
+	t.Cleanup(func() {
+		common.OptionMap = previousOptions
+		*consoleSetting = previousConsole
+	})
+	common.OptionMap = map[string]string{}
+	consoleSetting.NoticePopupEnabled, consoleSetting.NoticePopupRevision, consoleSetting.NoticePopupPublishedAt = false, 0, 0
+	// A 1x1 lossless WebP.
+	webp, err := base64.StdEncoding.DecodeString("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")
+	require.NoError(t, err)
+	sum := sha256.Sum256(webp)
+	imageHash := hex.EncodeToString(sum[:])
+
+	rootID, rootReadToken := createRouterTokenUser(t, db, "notice-root", common.RoleRootUser, "option:read")
+	adminID, adminToken := createRouterTokenUser(t, db, "notice-admin", common.RoleAdminUser, "option:write")
+	_, adminReadToken := createRouterTokenUser(t, db, "notice-admin-read", common.RoleAdminUser, "option:read")
+	deputyID, _ := createRouterTokenUser(t, db, "notice-deputy", common.RoleAdminUser, "option:write")
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
+	deniedID, deniedToken := createRouterTokenUser(t, db, "notice-denied", common.RoleAdminUser, "option:write")
+	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceOption: {authz.ActionWrite: false}}))
+	memberID, _ := createRouterTokenUser(t, db, "notice-member", common.RoleCommonUser, "profile:read")
+	engine := newAccessTokenScopeTestEngine(t)
+
+	routes := []struct {
+		path, action string
+		body         func(caller string) []byte
+	}{
+		{"/api/option/notice/popup", "notice_popup.publish", func(caller string) []byte {
+			return []byte(`{"notice":"Notice published by ` + caller + `"}`)
+		}},
+		{"/api/option/notice/image", "notice_popup.image_upload", func(string) []byte { return webp }},
+	}
+	send := func(path string, body []byte, credential string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+credential)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+	auditOperators := func(action string) []int {
+		var operators []int
+		require.NoError(t, db.Model(&model.AuditLog{}).Where("action = ?", action).Order("id").Pluck("user_id", &operators).Error)
+		return operators
+	}
+	var storedImages int64
+
+	refusals := []struct {
+		name, credential, body string
+		echoed                 int
+	}{
+		{"admin session whose option:write root removed", routerSessionTokenFor(t, deniedID), `"message_key":"Unauthorized, insufficient privileges"`, deniedID},
+		{"admin token whose option:write root removed", deniedToken, `"message_key":"Unauthorized, insufficient privileges"`, 0},
+		{"common user session", routerSessionTokenFor(t, memberID), `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`, 0},
+		{"root token without option:write", rootReadToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`, 0},
+		{"admin token without option:write", adminReadToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`, 0},
+	}
+	for _, route := range routes {
+		for _, caller := range refusals {
+			name := route.path + " " + caller.name
+			response := send(route.path, route.body(caller.name), caller.credential)
+			assert.Equal(t, http.StatusForbidden, response.Code, name)
+			assert.Contains(t, response.Body.String(), caller.body, name)
+			assertNoSharedCache(t, response, name)
+			if caller.echoed != 0 {
+				assert.Equal(t, []string{strconv.Itoa(caller.echoed)}, response.Header().Values(middleware.AuthUserIDHeader), name)
+			}
+		}
+		assert.Empty(t, auditOperators(route.action), "a refused %s writes no %s row", route.path, route.action)
+	}
+	assert.NotContains(t, common.OptionMap, "Notice", "a refused caller publishes nothing")
+	require.NoError(t, db.Model(&model.NoticeImage{}).Count(&storedImages).Error)
+	assert.Zero(t, storedImages, "a refused caller stores no image")
+
+	allowed := []struct {
+		name, credential string
+		operator         int
+		session          bool
+	}{
+		{"root session", routerSessionTokenFor(t, rootID), rootID, true},
+		{"admin session", routerSessionTokenFor(t, adminID), adminID, true},
+		{"deputy admin session", routerSessionTokenFor(t, deputyID), deputyID, true},
+		{"admin token with option:write", adminToken, adminID, false},
+	}
+	for _, route := range routes {
+		var operators []int
+		for _, caller := range allowed {
+			name := route.path + " " + caller.name
+			response := send(route.path, route.body(caller.name), caller.credential)
+			require.Equal(t, http.StatusOK, response.Code, "%s: %s", name, response.Body.String())
+			assert.Contains(t, response.Body.String(), `"success":true`, name)
+			assertNoSharedCache(t, response, name)
+			if caller.session {
+				assert.Equal(t, []string{strconv.Itoa(caller.operator)}, response.Header().Values(middleware.AuthUserIDHeader), name)
+			}
+			if route.action == "notice_popup.publish" {
+				assert.Equal(t, "Notice published by "+caller.name, common.OptionMap["Notice"], name)
+				assert.True(t, consoleSetting.NoticePopupEnabled, name)
+			} else {
+				assert.Contains(t, response.Body.String(), `"url":"/api/notice/image/`+imageHash+`.webp"`, name)
+			}
+			operators = append(operators, caller.operator)
+		}
+		assert.Equal(t, operators, auditOperators(route.action), "each %s row names its operator", route.action)
+	}
+	require.NoError(t, db.Model(&model.NoticeImage{}).Count(&storedImages).Error)
+	assert.Equal(t, int64(1), storedImages, "the same bytes are one stored image")
 }
 
 // useFingerprintRouterTest adds the fingerprint and system task tables to
@@ -546,28 +730,37 @@ func routerRequest(engine *gin.Engine, method, path, token string) *httptest.Res
 }
 
 // Every /api/fingerprints/admin route behaves as its declared rule (ds §4,
-// §8): the role check runs first, so an admin gets 403 whatever its scopes;
-// a scope route needs exactly its scope, ops:read or ops:write (no
-// write-implies-read); and exactly the seven session routes refuse every
-// access token, legacy ones included. The feature stays off, so no handler
-// starts work.
-func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
+// §8): an admin holding model_audit passes like root, an admin whose
+// model_audit root removed and a common user are refused; a scope route
+// needs exactly its scope, model_audit:read or model_audit:write (no
+// write-implies-read, and the old ops scopes no longer open it); and exactly
+// the seven session routes refuse every access token, legacy ones included,
+// while an admin browser session passes them. The feature stays off, so no
+// handler starts work.
+func TestFingerprintAdminRoutesRequireModelAuditScope(t *testing.T) {
 	db := setupRouterAuthzTest(t)
 	useFingerprintRouterTest(t, db)
 	setFingerprintRouterOptions(t, false, false)
-	_, adminToken := createRouterTokenUser(t, db, "fp-admin", common.RoleAdminUser, "ops:read", "ops:write")
+	modelAudit := []string{"model_audit:read", "model_audit:write"}
+	_, adminToken := createRouterTokenUser(t, db, "fp-admin", common.RoleAdminUser, modelAudit...)
+	deniedID, deniedToken := createRouterTokenUser(t, db, "fp-admin-denied", common.RoleAdminUser, modelAudit...)
+	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceModelAudit: {authz.ActionRead: false, authz.ActionWrite: false}}))
+	_, memberToken := createRouterTokenUser(t, db, "fp-member", common.RoleCommonUser, "profile:read")
 	_, profileToken := createRouterTokenUser(t, db, "fp-root-profile", common.RoleRootUser, "profile:read")
+	_, opsToken := createRouterTokenUser(t, db, "fp-root-ops", common.RoleRootUser, "ops:read", "ops:write")
 	scopeTokens := map[string]string{}
-	_, scopeTokens["ops:read"] = createRouterTokenUser(t, db, "fp-root-read", common.RoleRootUser, "ops:read")
-	_, scopeTokens["ops:write"] = createRouterTokenUser(t, db, "fp-root-write", common.RoleRootUser, "ops:write")
-	_, everyScopeToken := createRouterTokenUser(t, db, "fp-root-every", common.RoleRootUser, "ops:read", "ops:write", "profile:read")
+	_, scopeTokens["model_audit:read"] = createRouterTokenUser(t, db, "fp-root-read", common.RoleRootUser, "model_audit:read")
+	_, scopeTokens["model_audit:write"] = createRouterTokenUser(t, db, "fp-root-write", common.RoleRootUser, "model_audit:write")
+	_, everyScopeToken := createRouterTokenUser(t, db, "fp-root-every", common.RoleRootUser, "model_audit:read", "model_audit:write", "profile:read")
 	const legacyToken = "fp-legacy-root-token-0123456789"
 	createRouterLegacyRootUser(t, db, "fp-root-legacy", legacyToken)
+	adminSession := routerSessionToken(t, db, "fp-admin-session", common.RoleAdminUser)
 	engine := newAccessTokenScopeTestEngine(t)
 
-	refused := func(response *httptest.ResponseRecorder, code string) bool {
-		return response.Code == http.StatusForbidden && strings.Contains(response.Body.String(), `"code":"`+code+`"`)
+	refused := func(response *httptest.ResponseRecorder, marker string) bool {
+		return response.Code == http.StatusForbidden && strings.Contains(response.Body.String(), marker)
 	}
+	const casbinRefusal = `"message_key":"Unauthorized, insufficient privileges"`
 	sessionRoutes := []string{}
 	routes := 0
 	for _, route := range engine.Routes() {
@@ -589,28 +782,32 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 			return routerRequest(engine, route.Method, path, token)
 		}
 
-		response := send(adminToken)
-		assert.True(t, refused(response, "AUTH_INSUFFICIENT_PRIVILEGE"), "%s admin: %d %s", key, response.Code, response.Body.String())
+		response := send(memberToken)
+		assert.True(t, refused(response, `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`), "%s member: %d %s", key, response.Code, response.Body.String())
 
 		switch rule.Kind() {
 		case "session":
 			sessionRoutes = append(sessionRoutes, key)
-			for name, token := range map[string]string{"every scope": everyScopeToken, "legacy": legacyToken} {
+			for name, token := range map[string]string{"every scope": everyScopeToken, "legacy": legacyToken, "admin": adminToken} {
 				response = send(token)
-				assert.True(t, refused(response, "AUTH_SESSION_REQUIRED"), "%s %s: %d %s", key, name, response.Code, response.Body.String())
+				assert.True(t, refused(response, `"code":"AUTH_SESSION_REQUIRED"`), "%s %s: %d %s", key, name, response.Code, response.Body.String())
 			}
+			response = send(adminSession)
+			assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, response.Code, "%s admin session: %s", key, response.Body.String())
 		case "scope":
-			want := "ops:write"
+			want := "model_audit:write"
 			if route.Method == http.MethodGet {
-				want = "ops:read"
+				want = "model_audit:read"
 			}
 			require.Equal(t, want, rule.Scope(), key)
-			other := map[string]string{"ops:read": "ops:write", "ops:write": "ops:read"}[want]
-			for name, token := range map[string]string{"profile:read": profileToken, other: scopeTokens[other]} {
+			other := map[string]string{"model_audit:read": "model_audit:write", "model_audit:write": "model_audit:read"}[want]
+			for name, token := range map[string]string{"profile:read": profileToken, other: scopeTokens[other], "ops:*": opsToken} {
 				response = send(token)
-				assert.True(t, refused(response, "ACCESS_TOKEN_SCOPE_DENIED"), "%s %s: %d %s", key, name, response.Code, response.Body.String())
+				assert.True(t, refused(response, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`), "%s %s: %d %s", key, name, response.Code, response.Body.String())
 			}
-			for name, token := range map[string]string{want: scopeTokens[want], "legacy": legacyToken} {
+			response = send(deniedToken)
+			assert.True(t, refused(response, casbinRefusal), "%s admin without model_audit: %d %s", key, response.Code, response.Body.String())
+			for name, token := range map[string]string{want: scopeTokens[want], "legacy": legacyToken, "admin": adminToken} {
 				response = send(token)
 				assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, response.Code, "%s %s: %s", key, name, response.Body.String())
 			}
@@ -628,13 +825,34 @@ func TestFingerprintAdminRoutesRequireRootAndOpsScope(t *testing.T) {
 		"GET /api/fingerprints/admin/fillers/:corpus_id/review",
 		"POST /api/fingerprints/admin/fillers/:corpus_id/review",
 	}, sessionRoutes)
+	deniedSession := routerSessionTokenFor(t, deniedID)
+	response := routerRequest(engine, http.MethodPost, "/api/fingerprints/admin/log/init", deniedSession)
+	assert.True(t, refused(response, casbinRefusal), "a session route still needs model_audit: %d %s", response.Code, response.Body.String())
 }
 
-// GET /api/fingerprints/models is root-only until audits are enabled and
-// fingerprint_setting.public_status_enabled opens it to signed-in users
-// (personal access tokens need profile:read); a user then sees only the
-// names their groups can call, in the public shape. /api/status says
-// whether the page is open.
+// routerSessionToken creates an enabled user of role and returns a dashboard
+// login access token for it.
+func routerSessionToken(t *testing.T, db *gorm.DB, name string, role int) string {
+	t.Helper()
+	user := &model.User{Username: name, Password: "password-placeholder", Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "router-" + name}
+	require.NoError(t, db.Create(user).Error)
+	return routerSessionTokenFor(t, user.Id)
+}
+
+// routerSessionTokenFor returns a dashboard login access token for userID.
+func routerSessionTokenFor(t *testing.T, userID int) string {
+	t.Helper()
+	bundle, err := service.CreateLoginSession(userID, "password", "127.0.0.1", "router-test")
+	require.NoError(t, err)
+	return bundle.AccessToken
+}
+
+// GET /api/fingerprints/models is for admins holding model_audit:read until
+// audits are enabled and fingerprint_setting.public_status_enabled opens it to
+// signed-in users (personal access tokens need profile:read); a user then
+// sees only the names their groups can call, in the public shape, while a
+// model audit reader sees every name. /api/status says whether the page is
+// open.
 func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	db := setupRouterAuthzTest(t)
 	useFingerprintRouterTest(t, db)
@@ -683,6 +901,9 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	_, userToken := createRouterTokenUser(t, db, "fp-models-user", common.RoleCommonUser, "profile:read")
 	_, rootToken := createRouterTokenUser(t, db, "fp-models-root", common.RoleRootUser, "profile:read")
 	_, opsToken := createRouterTokenUser(t, db, "fp-models-root-ops", common.RoleRootUser, "ops:read")
+	_, adminToken := createRouterTokenUser(t, db, "fp-models-admin", common.RoleAdminUser, "profile:read")
+	deniedID, deniedToken := createRouterTokenUser(t, db, "fp-models-admin-denied", common.RoleAdminUser, "profile:read")
+	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceModelAudit: {authz.ActionRead: false}}))
 	engine := newAccessTokenScopeTestEngine(t)
 	type answer struct {
 		Code string `json:"code"`
@@ -717,6 +938,11 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 		assert.Equal(t, http.StatusOK, code, name)
 		code, a, _ = get("/api/fingerprints/models", opsToken)
 		assert.Equal(t, [2]any{http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED"}, [2]any{code, a.Code}, "%s: a root token needs profile:read", name)
+		code, a, _ = get("/api/fingerprints/models", adminToken)
+		assert.Equal(t, http.StatusOK, code, name)
+		assert.ElementsMatch(t, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a", "gpt-5.5"}, names(a), name)
+		code, _, _ = get("/api/fingerprints/models", deniedToken)
+		assert.Equal(t, http.StatusForbidden, code, "%s: an admin without model_audit:read", name)
 	}
 
 	setOptions(true, true)
@@ -740,6 +966,12 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	code, a, _ = get("/api/fingerprints/models", rootToken)
 	assert.Equal(t, http.StatusOK, code)
 	assert.ElementsMatch(t, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a", "gpt-5.5"}, names(a))
+	code, a, _ = get("/api/fingerprints/models", adminToken)
+	assert.Equal(t, http.StatusOK, code)
+	assert.ElementsMatch(t, []string{"[A]model-a", "[H]model-a", "[S]model-a", "[V]model-a", "gpt-5.5"}, names(a), "a model audit reader sees every name")
+	code, a, _ = get("/api/fingerprints/models", deniedToken)
+	assert.Equal(t, http.StatusOK, code)
+	assert.ElementsMatch(t, []string{"[A]model-a", "[V]model-a", "gpt-5.5"}, names(a), "without model_audit:read an admin sees what a user sees")
 
 	// /api/status: the page is open only with both switches on.
 	for _, state := range []struct{ enabled, open, want bool }{{false, false, false}, {false, true, false}, {true, false, false}, {true, true, true}} {
@@ -767,7 +999,8 @@ func assertPublicFingerprintLogCache(t *testing.T, response *httptest.ResponseRe
 
 // The read-only log (dt §9.1, §13.2) is anonymous only while audits are
 // enabled and the log is public, with cache headers by route and errors
-// never cached; otherwise it is RootAuth with ops:read and never cached.
+// never cached; otherwise it needs an admin holding model_audit:read (a token
+// needs that scope) and is never cached.
 // fingerprintLogRateLimitRuns gives every run of the public-log rate limit
 // check its own client IPs: the in-memory limiter is process-wide, so a
 // repeated run (-count=2) would otherwise start already limited.
@@ -811,9 +1044,13 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		Status: model.FpAnchorStatusPending, Receipt: model.LongText(receipt), LastError: "synthetic error", RequestBody: "synthetic body"}
 	require.NoError(t, db.Create(anchor).Error)
 
-	_, readToken := createRouterTokenUser(t, db, "fp-log-root-read", common.RoleRootUser, "ops:read")
+	_, readToken := createRouterTokenUser(t, db, "fp-log-root-read", common.RoleRootUser, "model_audit:read")
 	_, profileToken := createRouterTokenUser(t, db, "fp-log-root-profile", common.RoleRootUser, "profile:read")
-	_, adminToken := createRouterTokenUser(t, db, "fp-log-admin", common.RoleAdminUser, "ops:read", "ops:write")
+	_, opsToken := createRouterTokenUser(t, db, "fp-log-root-ops", common.RoleRootUser, "ops:read")
+	_, adminToken := createRouterTokenUser(t, db, "fp-log-admin", common.RoleAdminUser, "model_audit:read", "model_audit:write")
+	deniedID, deniedToken := createRouterTokenUser(t, db, "fp-log-admin-denied", common.RoleAdminUser, "model_audit:read")
+	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceModelAudit: {authz.ActionRead: false}}))
+	_, memberToken := createRouterTokenUser(t, db, "fp-log-member", common.RoleCommonUser, "profile:read")
 	engine := newAccessTokenScopeTestEngine(t)
 	const jsonType = "application/json; charset=utf-8"
 
@@ -840,13 +1077,18 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		assert.Equal(t, http.StatusOK, response.Code, name)
 		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
 
-		for caller, want := range map[string]struct{ token, code string }{
-			"root without ops:read": {profileToken, "ACCESS_TOKEN_SCOPE_DENIED"},
-			"admin":                 {adminToken, "AUTH_INSUFFICIENT_PRIVILEGE"},
+		response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", adminToken)
+		assert.Equal(t, http.StatusOK, response.Code, "%s admin", name)
+		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+		for caller, want := range map[string]struct{ token, marker string }{
+			"root without model_audit:read": {profileToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`},
+			"root with ops:read only":       {opsToken, `"code":"ACCESS_TOKEN_SCOPE_DENIED"`},
+			"admin without model_audit":     {deniedToken, `"message_key":"Unauthorized, insufficient privileges"`},
+			"common user":                   {memberToken, `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`},
 		} {
 			response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", want.token)
 			assert.Equal(t, http.StatusForbidden, response.Code, "%s %s", name, caller)
-			assert.Contains(t, response.Body.String(), `"code":"`+want.code+`"`, "%s %s", name, caller)
+			assert.Contains(t, response.Body.String(), want.marker, "%s %s", name, caller)
 		}
 	}
 
@@ -918,11 +1160,12 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 	assert.NotContains(t, response.Body.String(), "no such table")
 	assert.Equal(t, "no-store", response.Header().Get("Cache-Control"))
 
-	// Genesis stays a root browser-session action while the log is public.
-	_, rootToken := createRouterTokenUser(t, db, "fp-log-root-every", common.RoleRootUser, "ops:read", "ops:write")
+	// Genesis stays a browser-session action while the log is public.
+	_, rootToken := createRouterTokenUser(t, db, "fp-log-root-every", common.RoleRootUser, "model_audit:read", "model_audit:write")
 	for caller, want := range map[string]struct{ token, code string }{
-		"admin":    {adminToken, "AUTH_INSUFFICIENT_PRIVILEGE"},
-		"root PAT": {rootToken, "AUTH_SESSION_REQUIRED"},
+		"common user": {memberToken, "AUTH_INSUFFICIENT_PRIVILEGE"},
+		"admin PAT":   {adminToken, "AUTH_SESSION_REQUIRED"},
+		"root PAT":    {rootToken, "AUTH_SESSION_REQUIRED"},
 	} {
 		response := routerRequest(engine, http.MethodPost, "/api/fingerprints/admin/log/init", want.token)
 		assert.Equal(t, http.StatusForbidden, response.Code, caller)
@@ -960,4 +1203,399 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 	assert.Equal(t, [3]any{http.StatusTooManyRequests, "60", "no-store"},
 		[3]any{refused.Code, refused.Header().Get("Retry-After"), refused.Header().Get("Cache-Control")})
 	assert.Equal(t, http.StatusOK, read(otherIP).Code, "another client IP has its own count")
+}
+
+// The routes that were root only now follow their permission: an admin holds
+// it by default, root can turn it off per admin, a deputy keeps it (none of
+// them is a recharge permission) and a common user never reaches them.
+func TestDelegatedAdminRoutesFollowTheirPermission(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	useFingerprintRouterTest(t, db)
+	setFingerprintRouterOptions(t, false, false)
+	require.NoError(t, db.AutoMigrate(&model.CustomOAuthProvider{}, &model.SystemInstance{}))
+	previousOptions := common.OptionMap
+	t.Cleanup(func() { common.OptionMap = previousOptions })
+	common.OptionMap = map[string]string{"SystemName": common.SystemName}
+	previousName := common.SystemName
+	t.Cleanup(func() { common.SystemName = previousName })
+	engine := newAccessTokenScopeTestEngine(t)
+
+	for _, tc := range []struct {
+		method, path, body string
+		permission         authz.Permission
+	}{
+		{http.MethodGet, "/api/option/", "", authz.OptionRead},
+		{http.MethodPut, "/api/option/", `{"key":"SystemName","value":"Delegated"}`, authz.OptionWrite},
+		{http.MethodGet, "/api/custom-oauth-provider/", "", authz.OptionRead},
+		{http.MethodGet, "/api/performance/stats", "", authz.OpsRead},
+		{http.MethodGet, "/api/ratio_sync/channels", "", authz.OptionRead},
+		{http.MethodGet, "/api/plugin/task", "", authz.PluginRead},
+		{http.MethodGet, "/api/system-task/list", "", authz.OpsRead},
+		{http.MethodGet, "/api/system-info/instances", "", authz.OpsRead},
+		{http.MethodGet, "/api/fingerprints/admin/status", "", authz.ModelAuditRead},
+	} {
+		name := tc.method + " " + tc.path
+		scope := service.AccessTokenScopeOf(tc.permission)
+		suffix := strings.NewReplacer("/", "-", ":", "-").Replace(name)
+		adminID, adminToken := createRouterTokenUser(t, db, "admin"+suffix, common.RoleAdminUser, scope)
+		deniedID, deniedToken := createRouterTokenUser(t, db, "denied"+suffix, common.RoleAdminUser, scope)
+		require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{tc.permission.Resource: {tc.permission.Action: false}}))
+		deputyID, deputyToken := createRouterTokenUser(t, db, "deputy"+suffix, common.RoleAdminUser, scope)
+		require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
+		_, memberToken := createRouterTokenUser(t, db, "member"+suffix, common.RoleCommonUser, "profile:read")
+		send := func(token string) *httptest.ResponseRecorder {
+			request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer "+token)
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, request)
+			return response
+		}
+		for caller, token := range map[string]string{"admin": adminToken, "deputy": deputyToken} {
+			response := send(token)
+			assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, response.Code, "%s %s: %s", name, caller, response.Body.String())
+		}
+		response := send(deniedToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, name)
+		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", name)
+		response = send(memberToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, name)
+		assert.Contains(t, response.Body.String(), `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`, name)
+
+		// A browser session: every answer, the permission refusal included,
+		// names the signed-in caller and is closed to shared caches, so the
+		// console can refuse a response an intermediary replays. The refused
+		// admin also lacks plugins and model audit, which the settings routes
+		// accept as well.
+		refusedID, _ := createRouterTokenUser(t, db, "refused"+suffix, common.RoleAdminUser, scope)
+		require.NoError(t, authz.SetUserPermissions(refusedID, authz.PermissionsMap{
+			tc.permission.Resource:   {tc.permission.Action: false},
+			authz.ResourcePlugin:     {tc.permission.Action: false},
+			authz.ResourceModelAudit: {tc.permission.Action: false},
+		}))
+		for caller, session := range map[string]struct {
+			userID  int
+			allowed bool
+		}{"admin session": {adminID, true}, "refused admin session": {refusedID, false}} {
+			response = send(routerSessionTokenFor(t, session.userID))
+			if session.allowed {
+				assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, response.Code, "%s %s: %s", name, caller, response.Body.String())
+			} else {
+				assert.Equal(t, http.StatusForbidden, response.Code, "%s %s", name, caller)
+			}
+			assert.Equal(t, []string{strconv.Itoa(session.userID)}, response.Header().Values(middleware.AuthUserIDHeader), "%s %s", name, caller)
+			assertNoSharedCache(t, response, name+" "+caller)
+		}
+	}
+}
+
+// Pricing writes and log cleanup also need billing:write: a deputy admin
+// holds option:write and ops:write but is refused them, an admin is not; a
+// token of that admin needs the billing:write scope as well.
+func TestPricingWritesAndLogCleanupNeedBillingWrite(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	useFingerprintRouterTest(t, db)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	engine := newAccessTokenScopeTestEngine(t)
+	scopes := []string{"option:write", "ops:write", "billing:write"}
+	_, adminToken := createRouterTokenUser(t, db, "billing-admin", common.RoleAdminUser, scopes...)
+	_, unscopedToken := createRouterTokenUser(t, db, "billing-admin-unscoped", common.RoleAdminUser, "option:write", "ops:write")
+	deputyID, deputyToken := createRouterTokenUser(t, db, "billing-deputy", common.RoleAdminUser, scopes...)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPatch, "/api/option/model_pricing"},
+		{http.MethodPost, "/api/option/model_pricing/convert_all"},
+		{http.MethodPost, "/api/option/rest_model_ratio"},
+		{http.MethodPost, "/api/system-task/log-cleanup"},
+	} {
+		name := route.method + " " + route.path
+		response := routerRequest(engine, route.method, route.path, deputyToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, name)
+		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", name)
+		response = routerRequest(engine, route.method, route.path, unscopedToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, name)
+		assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`, name)
+		if route.path == "/api/option/rest_model_ratio" {
+			continue // the handler would reset the process-wide ratios
+		}
+		response = routerRequest(engine, route.method, route.path, adminToken)
+		assert.NotEqual(t, http.StatusForbidden, response.Code, "%s admin: %s", name, response.Body.String())
+	}
+}
+
+// A personal access token acts only within its scopes on the settings API
+// too: a key whose area has its own permission (payment gateway, model
+// audit, plugins, billing) needs that scope besides option:read/write, as
+// the area's dedicated routes do, so a settings token cannot reach the
+// payment gateway keys. Browser sessions and legacy tokens carry the owner's
+// whole grant.
+func TestOptionKeyAreasFollowAccessTokenScopes(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	previousOptions := common.OptionMap
+	model.InitOptionMap()
+	common.OptionMapRWMutex.RLock()
+	defaults := maps.Clone(common.OptionMap)
+	common.OptionMapRWMutex.RUnlock()
+	t.Cleanup(func() {
+		for key, value := range defaults {
+			if common.OptionMap[key] != value {
+				assert.NoError(t, model.UpdateOption(key, value), key)
+			}
+		}
+		common.OptionMap = previousOptions
+	})
+	engine := newAccessTokenScopeTestEngine(t)
+	settingsScopes := []string{"option:read", "option:write"}
+	_, settingsToken := createRouterTokenUser(t, db, "settings-root", common.RoleRootUser, settingsScopes...)
+	_, gatewayToken := createRouterTokenUser(t, db, "gateway-settings-root", common.RoleRootUser,
+		append(slices.Clone(settingsScopes), "payment_gateway:read", "payment_gateway:write", "model_audit:read", "model_audit:write", "plugin:read", "plugin:write", "billing:write")...)
+	const legacyRaw = "router-legacy-settings-token-0123456789"
+	createRouterLegacyRootUser(t, db, "legacy-settings-root", legacyRaw)
+	send := func(method, body, token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/api/option/", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+	listed := func(token string) map[string]string {
+		response := send(http.MethodGet, "", token)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var body struct {
+			Data []model.Option `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		keys := make(map[string]string, len(body.Data))
+		for _, option := range body.Data {
+			keys[option.Key] = option.Value
+		}
+		return keys
+	}
+
+	settings := listed(settingsToken)
+	assert.Contains(t, settings, "SystemName")
+	for _, key := range []string{"PayAddress", "EpayId", "WaffoMerchantId", "fingerprint_setting.enabled", "TaskPluginEnabled"} {
+		assert.NotContains(t, settings, key)
+		assert.Contains(t, listed(gatewayToken), key)
+		assert.Contains(t, listed(legacyRaw), key)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"PayAddress", "https://attacker.example/pay"},
+		{"StripeApiSecret", "sk_attacker"},
+		{"EpayKey", "attacker-key"},
+		{"fingerprint_setting.enabled", "true"},
+		{"TaskPluginEnabled", "false"},
+		{"QuotaForNewUser", "500"},
+	} {
+		body := fmt.Sprintf(`{"key":%q,"value":%q}`, tc.key, tc.value)
+		response := send(http.MethodPut, body, settingsToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, tc.key)
+		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", tc.key)
+		assert.Equal(t, defaults[tc.key], common.OptionMap[tc.key], "%s is unchanged", tc.key)
+		response = send(http.MethodPut, body, gatewayToken)
+		assert.Equal(t, http.StatusOK, response.Code, "%s: %s", tc.key, response.Body.String())
+		assert.Contains(t, response.Body.String(), `"success":true`, tc.key)
+	}
+	response := send(http.MethodPut, `{"key":"SystemName","value":"Scripted Site"}`, settingsToken)
+	assert.Contains(t, response.Body.String(), `"success":true`)
+	response = send(http.MethodPut, `{"key":"PayAddress","value":"https://pay.example/legacy"}`, legacyRaw)
+	assert.Contains(t, response.Body.String(), `"success":true`, "a legacy token keeps its owner's grant")
+
+	// A second permission on a route needs its scope as well.
+	response = routerRequest(engine, http.MethodPatch, "/api/option/model_pricing", settingsToken)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
+	assert.Contains(t, response.Body.String(), "billing:write")
+}
+
+// The Plugins and Model audit pages keep their own settings as option keys:
+// GET and PUT /api/option/ take option, plugin or model_audit, and an admin
+// root left on Plugins and Model audit but took off System settings reads
+// and writes only those keys (the matrix says these areas include their
+// settings). Without any of the three the routes are refused.
+func TestOptionRoutesServePluginAndModelAuditSettings(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	previousOptions := common.OptionMap
+	model.InitOptionMap()
+	common.OptionMapRWMutex.RLock()
+	defaults := maps.Clone(common.OptionMap)
+	common.OptionMapRWMutex.RUnlock()
+	t.Cleanup(func() {
+		for key, value := range defaults {
+			if common.OptionMap[key] != value {
+				assert.NoError(t, model.UpdateOption(key, value), key)
+			}
+		}
+		common.OptionMap = previousOptions
+	})
+	engine := newAccessTokenScopeTestEngine(t)
+	settingsOff := authz.PermissionsMap{authz.ResourceOption: {authz.ActionRead: false, authz.ActionWrite: false}}
+	adminSession := routerSessionToken(t, db, "plugins-and-audit-admin", common.RoleAdminUser)
+	var adminID int
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "plugins-and-audit-admin").Select("id").Scan(&adminID).Error)
+	require.NoError(t, authz.SetUserPermissions(adminID, settingsOff))
+	noneSession := routerSessionToken(t, db, "no-settings-admin", common.RoleAdminUser)
+	var noneID int
+	require.NoError(t, db.Model(&model.User{}).Where("username = ?", "no-settings-admin").Select("id").Scan(&noneID).Error)
+	require.NoError(t, authz.SetUserPermissions(noneID, settingsOff))
+	require.NoError(t, authz.SetUserPermissions(noneID, authz.PermissionsMap{
+		authz.ResourcePlugin:     {authz.ActionRead: false, authz.ActionWrite: false},
+		authz.ResourceModelAudit: {authz.ActionRead: false, authz.ActionWrite: false},
+	}))
+	send := func(method, body, token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/api/option/", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+
+	response := send(http.MethodGet, "", adminSession)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var listed struct {
+		Data []model.Option `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &listed))
+	keys := make([]string, 0, len(listed.Data))
+	for _, option := range listed.Data {
+		keys = append(keys, option.Key)
+	}
+	assert.Contains(t, keys, "TaskPluginEnabled")
+	assert.Contains(t, keys, "fingerprint_setting.enabled")
+	for _, key := range []string{"SystemName", "SMTPServer", "QuotaForNewUser", "PayAddress", "ResendKeyConfigured", "CompletionRatioMeta"} {
+		assert.NotContains(t, keys, key, "%s needs System settings", key)
+	}
+	for _, key := range keys {
+		assert.True(t, key == "TaskPluginEnabled" || strings.HasPrefix(key, "TaskPlugin") || strings.HasPrefix(key, "fingerprint_setting.") ||
+			strings.HasPrefix(key, "request_plugin_setting."), "an admin without System settings sees %s", key)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"TaskPluginEnabled", defaults["TaskPluginEnabled"]},
+		{"fingerprint_setting.public_status_enabled", "true"},
+	} {
+		response = send(http.MethodPut, fmt.Sprintf(`{"key":%q,"value":%q}`, tc.key, tc.value), adminSession)
+		assert.Equal(t, http.StatusOK, response.Code, "%s: %s", tc.key, response.Body.String())
+		assert.Contains(t, response.Body.String(), `"success":true`, tc.key)
+	}
+	response = send(http.MethodPut, `{"key":"SystemName","value":"Not Allowed"}`, adminSession)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Equal(t, defaults["SystemName"], common.OptionMap["SystemName"])
+
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		response = send(method, `{"key":"TaskPluginEnabled","value":"true"}`, noneSession)
+		assert.Equal(t, http.StatusForbidden, response.Code, method)
+		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", method)
+	}
+}
+
+// The payment gateway routes are root only by default: an admin is refused
+// unless root granted payment_gateway, a deputy always.
+func TestPaymentGatewayRoutesRefuseAdmins(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	engine := newAccessTokenScopeTestEngine(t)
+	scopes := []string{"payment_gateway:read", "payment_gateway:write"}
+	_, rootToken := createRouterTokenUser(t, db, "gateway-root", common.RoleRootUser, scopes...)
+	_, adminToken := createRouterTokenUser(t, db, "gateway-admin", common.RoleAdminUser, scopes...)
+	grantedID, grantedToken := createRouterTokenUser(t, db, "gateway-granted", common.RoleAdminUser, scopes...)
+	require.NoError(t, authz.SetUserPermissions(grantedID, authz.PermissionsMap{authz.ResourcePaymentGateway: {authz.ActionRead: true, authz.ActionWrite: true}}))
+	deputyID, deputyToken := createRouterTokenUser(t, db, "gateway-deputy", common.RoleAdminUser, scopes...)
+	require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: authz.UserSubject(deputyID), V1: authz.ResourcePaymentGateway, V2: authz.ActionRead, V3: authz.EffectAllow}).Error)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
+	require.NoError(t, authz.ReloadPolicy())
+	adminSession := routerSessionTokenFor(t, grantedID)
+	plainAdminSession := routerSessionToken(t, db, "gateway-admin-session", common.RoleAdminUser)
+
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/option/waffo-pancake/catalog"},
+		{http.MethodGet, "/api/option/waffo-pancake/subscription-product-options"},
+		{http.MethodPost, "/api/option/waffo-pancake/save"},
+	} {
+		name := route.method + " " + route.path
+		for caller, token := range map[string]string{"admin": adminToken, "deputy": deputyToken} {
+			response := routerRequest(engine, route.method, route.path, token)
+			assert.Equal(t, http.StatusForbidden, response.Code, "%s %s", name, caller)
+			assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", "%s %s", name, caller)
+		}
+		for caller, token := range map[string]string{"root": rootToken, "admin granted payment_gateway": grantedToken} {
+			response := routerRequest(engine, route.method, route.path, token)
+			assert.NotEqual(t, http.StatusForbidden, response.Code, "%s %s: %s", name, caller, response.Body.String())
+		}
+	}
+	// The compliance confirmation is session only and needs
+	// payment_gateway:write.
+	response := routerRequest(engine, http.MethodPost, "/api/option/payment_compliance", plainAdminSession)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges")
+	response = routerRequest(engine, http.MethodPost, "/api/option/payment_compliance", grantedToken)
+	assert.Contains(t, response.Body.String(), `"code":"AUTH_SESSION_REQUIRED"`)
+	response = routerRequest(engine, http.MethodPost, "/api/option/payment_compliance", adminSession)
+	assert.NotEqual(t, http.StatusForbidden, response.Code, response.Body.String())
+}
+
+// The redemption code routes keep their guard; the admin default is gone, so
+// an admin is refused unless root granted one action.
+func TestRedemptionRoutesRefuseAdminsByDefault(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	require.NoError(t, db.AutoMigrate(&model.Redemption{}))
+	engine := newAccessTokenScopeTestEngine(t)
+	scopes := []string{"redemption:read", "redemption:write"}
+	_, rootToken := createRouterTokenUser(t, db, "codes-root", common.RoleRootUser, scopes...)
+	_, adminToken := createRouterTokenUser(t, db, "codes-admin", common.RoleAdminUser, scopes...)
+	readerID, readerToken := createRouterTokenUser(t, db, "codes-reader", common.RoleAdminUser, scopes...)
+	require.NoError(t, authz.SetUserPermissions(readerID, authz.PermissionsMap{authz.ResourceRedemption: {authz.ActionRead: true}}))
+	deputyID, deputyToken := createRouterTokenUser(t, db, "codes-deputy", common.RoleAdminUser, scopes...)
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
+
+	for _, tc := range []struct {
+		caller, token, method string
+		want                  int
+	}{
+		{"admin list", adminToken, http.MethodGet, http.StatusForbidden},
+		{"admin create", adminToken, http.MethodPost, http.StatusForbidden},
+		{"root list", rootToken, http.MethodGet, http.StatusOK},
+		{"granted admin list", readerToken, http.MethodGet, http.StatusOK},
+		{"granted admin create", readerToken, http.MethodPost, http.StatusForbidden},
+		{"deputy list", deputyToken, http.MethodGet, http.StatusForbidden},
+	} {
+		response := routerRequest(engine, tc.method, "/api/redemption/", tc.token)
+		assert.Equal(t, tc.want, response.Code, "%s: %s", tc.caller, response.Body.String())
+	}
+}
+
+// Revealing a channel key needs channel:secret_view (an admin default that
+// root can turn off) and keeps the step-up verification, which accepts only
+// two-factor or passkey.
+func TestChannelKeyRouteFollowsSecretView(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	require.NoError(t, db.AutoMigrate(&model.TwoFA{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.Channel{}))
+	engine := newAccessTokenScopeTestEngine(t)
+	adminSession := routerSessionToken(t, db, "key-admin", common.RoleAdminUser)
+	denied := &model.User{Username: "key-admin-denied", Password: "password-placeholder", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "router-key-admin-denied"}
+	require.NoError(t, db.Create(denied).Error)
+	require.NoError(t, authz.SetUserPermissions(denied.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSecretView: false}}))
+	deniedSession := routerSessionTokenFor(t, denied.Id)
+
+	response := routerRequest(engine, http.MethodPost, "/api/channel/1/key", adminSession)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`, "an admin reaches the step-up")
+	response = routerRequest(engine, http.MethodPost, "/api/channel/1/key", deniedSession)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.NotContains(t, response.Body.String(), "SECURITY_PROOF_REQUIRED")
+	assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges")
+
+	admin := &model.User{Username: "key-admin-2fa", Password: "password-placeholder", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "router-key-admin-2fa"}
+	require.NoError(t, db.Create(admin).Error)
+	require.NoError(t, db.Create(&model.TwoFA{UserId: admin.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	requirements, err := service.GetVerificationRequirements(service.AuthIdentity{UserID: admin.Id, UserAuthVersion: 1}, service.VerificationScopeChannelKeyRead)
+	require.NoError(t, err)
+	methods := []string{}
+	for _, method := range requirements.Methods {
+		methods = append(methods, method.Method)
+	}
+	assert.Equal(t, []string{service.VerificationMethodTwoFA}, methods)
+	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSecretView: false}}))
+	_, err = service.GetVerificationRequirements(service.AuthIdentity{UserID: admin.Id, UserAuthVersion: 1}, service.VerificationScopeChannelKeyRead)
+	assert.ErrorIs(t, err, service.ErrVerificationForbidden)
 }

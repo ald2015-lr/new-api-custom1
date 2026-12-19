@@ -976,6 +976,25 @@ export const STATIC_I18N_KEYS = [
   'Operations',
   'View performance, system tasks, and system information.',
   'Run and manage maintenance tasks and performance settings.',
+  // Admin permission catalog: the console areas admins hold by default
+  // (root can untick each one) and the payment gateway, which stays root's
+  // unless root grants it to one admin.
+  'View every system settings section except the payment gateway, including custom OAuth providers and price sync sources.',
+  'Change every system settings section except the payment gateway, including sign-in methods, email delivery and security limits. Billing sections also need Recharge users and manage plans.',
+  'Plugins',
+  'View installed task plugins, request processing instances and their settings.',
+  'Install, configure, test and remove task plugins, and change request processing.',
+  'View performance, system tasks, system information and upstream diagnostics in logs.',
+  'Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.',
+  'Model audit',
+  'View model audit status, runs, references, settings and the private transparency log.',
+  'Run model audits and change their references, vendor keys, targets and settings.',
+  'Payment Gateway',
+  'View payment gateway settings. Secret keys are never shown.',
+  'Change payment gateway settings and keys, and confirm the payment compliance terms.',
+  // Server messages of the privileged sign-in review hold.
+  'Only root can change this setting',
+  'Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings',
   // Access token groups, expiry presets, form messages and audit templates.
   'Personal',
   'Administration',

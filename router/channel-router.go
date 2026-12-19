@@ -41,8 +41,11 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	channelRoute := apiRouter.Group("/channel")
 	channelRoute.Use(middleware.AdminAuth())
 
+	// The key route keeps its static access token rule (channel:secret_view)
+	// and the step-up verification; admins hold the permission by default and
+	// root can turn it off per admin.
 	channelRoute.POST("/:id/key",
-		middleware.RootAuth(),
+		middleware.RequirePermission(authz.ChannelSecretView),
 		middleware.CriticalRateLimit(),
 		middleware.DisableCache(),
 		middleware.SecureVerificationRequired(),

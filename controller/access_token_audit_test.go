@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -344,7 +345,7 @@ func TestAccessTokenCreationChecksGrantBeforeConsumingProof(t *testing.T) {
 		proofExpiry      int64
 	}{
 		{"common user cannot grant user management", `{"name":"ci","scopes":["user:write"],"expires_at":0}`, "ACCESS_TOKEN_SCOPE_FORBIDDEN", common.RoleCommonUser, http.StatusBadRequest, []string{"user:write"}, 0},
-		{"administrator cannot grant a permission they lack", `{"name":"ci","scopes":["channel:sensitive_write"],"expires_at":0}`, "ACCESS_TOKEN_SCOPE_FORBIDDEN", common.RoleAdminUser, http.StatusBadRequest, []string{"channel:sensitive_write"}, 0},
+		{"administrator cannot grant a permission they lack", `{"name":"ci","scopes":["payment_gateway:read"],"expires_at":0}`, "ACCESS_TOKEN_SCOPE_FORBIDDEN", common.RoleAdminUser, http.StatusBadRequest, []string{"payment_gateway:read"}, 0},
 		{"unknown scope", `{"name":"ci","scopes":["profile:admin"],"expires_at":0}`, "ACCESS_TOKEN_SCOPE_INVALID", common.RoleAdminUser, http.StatusBadRequest, []string{"profile:admin"}, 0},
 		{"empty grant", `{"name":"ci","scopes":[],"expires_at":0}`, "ACCESS_TOKEN_SCOPE_INVALID", common.RoleAdminUser, http.StatusBadRequest, []string{"profile:read"}, 0},
 		{"expiry under one hour", fmt.Sprintf(`{"name":"ci","scopes":["profile:read"],"expires_at":%d}`, time.Now().Unix()+60), "ACCESS_TOKEN_EXPIRY_INVALID", common.RoleAdminUser, http.StatusBadRequest, []string{"profile:read"}, time.Now().Unix() + 60},
@@ -448,7 +449,7 @@ func TestAccessTokenUpdateRenamesFreelyAndChangesGrantOnlyWithProof(t *testing.T
 		name, path, body, proof, code string
 		status                        int
 	}{
-		{"permission the owner lacks", tokenPath, `{"name":"ci","scopes":["channel:sensitive_write"]}`, issueAccessTokenUpdateProof(t, identity, token.Id, "channel:sensitive_write"), "ACCESS_TOKEN_SCOPE_FORBIDDEN", http.StatusBadRequest},
+		{"permission the owner lacks", tokenPath, `{"name":"ci","scopes":["payment_gateway:read"]}`, issueAccessTokenUpdateProof(t, identity, token.Id, "payment_gateway:read"), "ACCESS_TOKEN_SCOPE_FORBIDDEN", http.StatusBadRequest},
 		{"empty grant", tokenPath, `{"name":"ci","scopes":[]}`, issueAccessTokenUpdateProof(t, identity, token.Id, "profile:read"), "ACCESS_TOKEN_SCOPE_INVALID", http.StatusBadRequest},
 		{"another user's token", fmt.Sprintf("/api/user/access_tokens/%d", otherToken.Id), `{"name":"ci","scopes":["usage:read"]}`, issueAccessTokenUpdateProof(t, identity, otherToken.Id, "usage:read"), "ACCESS_TOKEN_NOT_FOUND", http.StatusNotFound},
 		{"proof for another token", tokenPath, `{"name":"ci","scopes":["usage:read"]}`, issueAccessTokenUpdateProof(t, identity, otherToken.Id, "usage:read"), "SECURITY_PROOF_CONTEXT_MISMATCH", http.StatusForbidden},
@@ -528,7 +529,7 @@ func TestAccessTokenAuditsResultsAndExcludesBrowserSessions(t *testing.T) {
 		c.JSON(200, gin.H{"success": true})
 	})
 	router.POST("/business-failure", middleware.AdminAuth(), func(c *gin.Context) { c.JSON(200, gin.H{"success": false, "message": "secret-response"}) })
-	router.GET("/forbidden", middleware.RootAuth(), func(c *gin.Context) { c.Status(204) })
+	router.GET("/forbidden", middleware.AdminPermissionAuth(authz.PaymentGatewayRead), func(c *gin.Context) { c.Status(204) })
 	cases := []struct {
 		method, path string
 		status       int
@@ -605,7 +606,12 @@ func TestAuditIsolationVisibilityAndFailureContracts(t *testing.T) {
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &payload), "audit metadata must be a JSON object, not an encoded string")
 	require.Len(t, payload.Data.Items, 1)
 	assert.Contains(t, payload.Data.Items[0].Other, "op")
-	require.NoError(t, authz.SetUserPermissions(user.Id, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: true}}))
+	// root_info follows ops:read: an admin holding it sees it, one whose
+	// ops:read root removed does not.
+	response = auditRequest(router, "GET", "/api/audit?category=security", pat)
+	assert.Contains(t, response.Body.String(), "admin_info")
+	assert.Contains(t, response.Body.String(), "root-only")
+	require.NoError(t, authz.SetUserPermissions(user.Id, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}}))
 	response = auditRequest(router, "GET", "/api/audit?category=security", pat)
 	assert.Contains(t, response.Body.String(), "admin_info")
 	assert.NotContains(t, response.Body.String(), "root-only")
@@ -651,11 +657,16 @@ func TestAuditRoleVisibilityAndPermissions(t *testing.T) {
 	require.NoError(t, model.CreateUserSession(session))
 	jwt, _, err := service.IssueAccessToken(service.AuthIdentity{UserID: admin.Id, SessionID: session.SID, UserAuthVersion: 1, SessionVersion: 1})
 	require.NoError(t, err)
+	// audit:read is an admin default that root can turn off per admin.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetUserPermissionsInTx(tx, admin.Id, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: false}})
+	}))
+	require.NoError(t, authz.ReloadPolicy())
 	for _, credential := range []string{pat, jwt} {
 		assert.Equal(t, http.StatusForbidden, auditRequest(router, "GET", "/api/audit", credential).Code)
 	}
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-		return authz.SetUserPermissionsInTx(tx, admin.Id, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: true}})
+		return authz.SetUserPermissionsInTx(tx, admin.Id, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: true}, authz.ResourceOps: {authz.ActionRead: false}})
 	}))
 	require.NoError(t, authz.ReloadPolicy())
 	for _, credential := range []string{pat, jwt} {
@@ -712,12 +723,15 @@ func TestAuditRoleVisibilityAndPermissions(t *testing.T) {
 	require.NoError(t, authz.ReloadPolicy())
 	recharge, kept := seedRechargeAuditRows(t, admin.Id, "recharge-audit-owner")
 	model.RecordAuditLog(nil, model.AuditLog{ActorRole: common.RoleAdminUser, UserId: deputy.Id, Username: deputy.Username, Category: model.AuditCategoryOperation, Action: "user.quota_add", RequestId: "deputy-own-quota"})
+	// Redemption code rows also need redemption:read, which admins do not
+	// hold by default.
+	withoutRedemption := slices.DeleteFunc(slices.Clone(recharge), func(id string) bool { return strings.HasPrefix(id, "recharge-redemption-") })
 	for _, viewer := range []struct {
 		name, credential string
 		want             []string
 	}{
 		{"deputy", deputyToken, kept},
-		{"admin", pat, append(append([]string{}, kept...), recharge...)},
+		{"admin", pat, append(append([]string{}, kept...), withoutRedemption...)},
 		{"root", rootToken, append(append([]string{}, kept...), recharge...)},
 	} {
 		response := auditRequest(router, "GET", "/api/audit?username=recharge-audit-owner&page_size=50", viewer.credential)
@@ -1015,6 +1029,84 @@ func verifyAuditRechargeFilter(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, len(kept)+len(recharge), total)
 	assert.ElementsMatch(t, append(kept, recharge...), auditRequestIds(all))
+
+	excluded, visible := seedRedemptionAndPaymentGatewayAuditRows(t, 1, "gateway-filter-owner")
+	filtered, total, err = model.GetAuditLogs(model.AuditLogFilter{Username: "gateway-filter-owner", ExcludeRedemption: true, ExcludePaymentGateway: true}, 0, 50, common.RoleAdminUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, len(visible), total)
+	assert.ElementsMatch(t, visible, auditRequestIds(filtered))
+	all, total, err = model.GetAuditLogs(model.AuditLogFilter{Username: "gateway-filter-owner"}, 0, 50, common.RoleAdminUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, len(visible)+len(excluded), total)
+}
+
+// seedRedemptionAndPaymentGatewayAuditRows records, under username, admin
+// audit rows about redemption codes and the payment gateway (each matched by
+// one clause of their filters) and rows those filters keep, and returns the
+// request ids of both groups.
+func seedRedemptionAndPaymentGatewayAuditRows(t *testing.T, owner int, username string) (excluded []string, kept []string) {
+	t.Helper()
+	rows := []struct {
+		requestID, action, route, content string
+		excluded                          bool
+	}{
+		{"redemption-action", "redemption.create", "", "", true},
+		{"redemption-route", "generic", "/api/redemption/batch", "", true},
+		{"gateway-pancake-route", "generic", "/api/option/waffo-pancake/save", "", true},
+		{"gateway-compliance-route", "generic", "/api/option/payment_compliance", "", true},
+		{"gateway-exact-key", "option.update", "/api/option/", "Updated system setting PayAddress", true},
+		{"gateway-prefixed-key", "option.update", "/api/option/", "Updated system setting StripeApiSecret", true},
+		{"gateway-setting-key", "option.update", "/api/option/", "Updated system setting payment_setting.amount_options", true},
+		{"kept-system-name", "option.update", "/api/option/", "Updated system setting SystemName", false},
+		{"kept-price-lookalike", "option.update", "/api/option/", "Updated system setting PriceSync", false},
+		{"kept-channel", "channel.update", "/api/channel/", "", false},
+	}
+	for i, row := range rows {
+		model.RecordAuditLog(nil, model.AuditLog{ActorRole: common.RoleAdminUser, UserId: owner, Username: username, CreatedAt: int64(400 + i), Category: model.AuditCategoryOperation,
+			Action: row.action, Route: row.route, Content: row.content, RequestId: row.requestID, Success: true})
+		if row.excluded {
+			excluded = append(excluded, row.requestID)
+		} else {
+			kept = append(kept, row.requestID)
+		}
+	}
+	return excluded, kept
+}
+
+// Admins see neither redemption code rows nor payment gateway rows unless
+// root granted them that area; root sees everything, and rows written by root
+// stay hidden from every admin.
+func TestAuditHidesRedemptionAndPaymentGatewayRowsFromAdmins(t *testing.T) {
+	admin, pat := setupAccessTokenAudit(t)
+	rootToken := "root-gateway-audit-token"
+	root := &model.User{Username: "root-gateway-audit", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AccessToken: &rootToken, AffCode: "root-gateway-audit"}
+	require.NoError(t, model.DB.Create(root).Error)
+	excluded, kept := seedRedemptionAndPaymentGatewayAuditRows(t, admin.Id, "gateway-audit-owner")
+	model.RecordAuditLog(nil, model.AuditLog{ActorRole: common.RoleRootUser, UserId: admin.Id, Username: "gateway-audit-owner", Category: model.AuditCategoryOperation,
+		Action: "option.update", Content: "Updated system setting SystemName", RequestId: "root-actor"})
+	router := gin.New()
+	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
+	router.GET("/api/audit", middleware.AdminAuth(), middleware.RequirePermission(authz.AuditRead), GetAuditLogs)
+	list := func(token string) []string {
+		t.Helper()
+		response := auditRequest(router, "GET", "/api/audit?username=gateway-audit-owner&page_size=50", token)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var result struct {
+			Data struct {
+				Items []*model.AuditLog
+			}
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		return auditRequestIds(result.Data.Items)
+	}
+
+	require.True(t, authz.Can(admin.Id, common.RoleAdminUser, authz.BillingRead))
+	assert.ElementsMatch(t, kept, list(pat))
+	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{authz.ResourceRedemption: {authz.ActionRead: true}}))
+	assert.ElementsMatch(t, append([]string{"redemption-action", "redemption-route"}, kept...), list(pat))
+	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{authz.ResourcePaymentGateway: {authz.ActionRead: true}}))
+	assert.ElementsMatch(t, append(slices.Clone(excluded), kept...), list(pat))
+	assert.ElementsMatch(t, append(append([]string{"root-actor"}, excluded...), kept...), list(rootToken))
 }
 
 func verifyAuditJSONStorage(t *testing.T) {
@@ -1246,20 +1338,21 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 					verifyAuditJSONStorage(t)
 					verifyAuditRechargeFilter(t)
 					require.NoError(t, authz.Init(model.DB))
-					assert.False(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead))
-					require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
-						return authz.SetUserPermissionsInTx(tx, 1, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: true}})
-					}))
-					require.NoError(t, authz.ReloadPolicy())
-					assert.True(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead))
-					require.NoError(t, authz.Init(model.DB))
-					require.NoError(t, authz.Init(model.DB))
-					assert.True(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead))
+					assert.True(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead), "audit:read is an admin default")
 					require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
 						return authz.SetUserPermissionsInTx(tx, 1, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: false}})
 					}))
 					require.NoError(t, authz.ReloadPolicy())
 					assert.False(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead))
+					require.NoError(t, authz.Init(model.DB))
+					require.NoError(t, authz.Init(model.DB))
+					assert.False(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead), "the per-admin deny survives restarts")
+					assert.True(t, authz.Can(2, common.RoleAdminUser, authz.AuditRead))
+					require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+						return authz.SetUserPermissionsInTx(tx, 1, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: true}})
+					}))
+					require.NoError(t, authz.ReloadPolicy())
+					assert.True(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead))
 					assert.True(t, authz.Can(1, common.RoleRootUser, authz.AuditRead))
 				})
 			}

@@ -8,7 +8,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/casbin/casbin/v2"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -32,7 +31,7 @@ func SetUserPermissions(userID int, permissions PermissionsMap) error {
 		if _, err := e.RemoveFilteredPolicy(0, UserSubject(userID), resource); err != nil {
 			return err
 		}
-		for _, policy := range userOverridePolicies(e, resource, actions) {
+		for _, policy := range userOverridePolicies(resource, actions) {
 			if _, err := e.AddPolicy(UserSubject(userID), policy.Resource, policy.Action, policy.Effect); err != nil {
 				return err
 			}
@@ -46,8 +45,7 @@ func SetUserPermissions(userID int, permissions PermissionsMap) error {
 // granted recharge action is refused with a Message error, so the caller's
 // transaction rolls back.
 func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap) error {
-	e := currentEnforcer()
-	if e == nil {
+	if currentEnforcer() == nil {
 		return fmt.Errorf("authz enforcer is not initialized")
 	}
 	deputy, err := deputyAssigned(tx, userID)
@@ -69,7 +67,7 @@ func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap)
 		if deputyRecharge {
 			continue
 		}
-		policies := userOverridePolicies(e, resource, actions)
+		policies := userOverridePolicies(resource, actions)
 		if len(policies) == 0 {
 			continue
 		}
@@ -156,16 +154,19 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 }
 
 // userOverridePolicies returns the override entries that differ from the managed
-// role baseline; entries matching the baseline are omitted.
-func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map[string]bool) []overridePolicy {
+// role baseline of the running build (DefaultRoles); entries matching it are
+// omitted. The stored role rows are not consulted: on a node whose master
+// has not yet written a new baseline row (rolling upgrade), a default cell
+// root turns off must still get a deny row, or the admin would hold it once
+// the master reseeds.
+func userOverridePolicies(resource string, actions map[string]bool) []overridePolicy {
 	overrides := make([]overridePolicy, 0, len(actions))
 	for _, action := range catalogActions(resource) {
 		desired, ok := actions[action.Action]
 		if !ok {
 			continue
 		}
-		permission := Permission{Resource: resource, Action: action.Action}
-		if desired == roleBaselineAllows(e, managedRoleKey, permission) {
+		if desired == actionHasRole(action, managedRoleKey) {
 			continue
 		}
 		effect := EffectDeny

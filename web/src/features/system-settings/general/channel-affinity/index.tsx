@@ -49,6 +49,7 @@ import { formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
+import { useSettingsPageReadOnly } from '../../components/settings-page-context'
 import { getCacheStats, clearAllCache, clearRuleCache } from './api'
 import { RULE_TEMPLATES, cloneTemplate, makeUniqueName } from './constants'
 import { RuleEditorDialog } from './rule-editor-dialog'
@@ -83,6 +84,7 @@ interface Props {
 
 export function ChannelAffinitySection(props: Props) {
   const { t, i18n } = useTranslation()
+  const readOnly = useSettingsPageReadOnly()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const rules = useMemo(() => parseRules(props.rulesJson), [props.rulesJson])
   const [editMode, setEditMode] = useState<'visual' | 'json'>('visual')
@@ -276,7 +278,7 @@ export function ChannelAffinitySection(props: Props) {
                 setRuleEditorOpen(true)
               }}
               onDelete={setDeletingRule}
-              onClearCache={setClearRuleName}
+              onClearCache={readOnly ? undefined : setClearRuleName}
               onFillTemplates={handleFillTemplates}
             />
           </TabsContent>
@@ -340,15 +342,17 @@ export function ChannelAffinitySection(props: Props) {
                 />
                 {t('Refresh cache statistics')}
               </Button>
-              <Button
-                variant='destructive'
-                size='sm'
-                onClick={() => setClearAllDialogOpen(true)}
-                disabled={clearCacheMutation.isPending}
-              >
-                <Eraser aria-hidden='true' />
-                {t('Clear All Cache')}
-              </Button>
+              {!readOnly && (
+                <Button
+                  variant='destructive'
+                  size='sm'
+                  onClick={() => setClearAllDialogOpen(true)}
+                  disabled={clearCacheMutation.isPending}
+                >
+                  <Eraser aria-hidden='true' />
+                  {t('Clear All Cache')}
+                </Button>
+              )}
             </div>
           </div>
           <p className='text-muted-foreground text-xs'>

@@ -36,11 +36,11 @@ func TestTaskLogDTOSeparatesUserAdminAndRootDetails(t *testing.T) {
 		},
 	}
 
-	userView := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)[0]
+	userView := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser, false)[0]
 	assert.Nil(t, userView.AdminInfo)
 	assert.Nil(t, userView.RootInfo)
 
-	adminView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser)[0]
+	adminView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser, false)[0]
 	require.NotNil(t, adminView.AdminInfo)
 	require.NotNil(t, adminView.AdminInfo.TaskPlugin)
 	assert.Equal(t, "document-parser", adminView.AdminInfo.TaskPlugin.Key)
@@ -53,7 +53,14 @@ func TestTaskLogDTOSeparatesUserAdminAndRootDetails(t *testing.T) {
 	assert.Equal(t, "/v1/documents", adminView.AdminInfo.RequestPath)
 	assert.Nil(t, adminView.RootInfo)
 
-	rootView := tasksToDto([]*model.Task{task}, false, common.RoleRootUser)[0]
+	// An admin holding ops:read sees root_info like root; a common user never
+	// does.
+	diagnosticView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser, true)[0]
+	require.NotNil(t, diagnosticView.RootInfo)
+	assert.Equal(t, "upstream-private", diagnosticView.RootInfo.UpstreamTaskID)
+	assert.Nil(t, tasksToDto([]*model.Task{task}, false, common.RoleCommonUser, true)[0].RootInfo)
+
+	rootView := tasksToDto([]*model.Task{task}, false, common.RoleRootUser, true)[0]
 	require.NotNil(t, rootView.AdminInfo)
 	require.NotNil(t, rootView.RootInfo)
 	require.NotNil(t, rootView.RootInfo.TaskPlugin)
@@ -79,7 +86,7 @@ func TestTaskLogDTODoesNotInventHistoricalPluginProvenance(t *testing.T) {
 		Platform: "document-parser",
 	}
 
-	adminView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser)[0]
+	adminView := tasksToDto([]*model.Task{task}, false, common.RoleAdminUser, false)[0]
 
 	assert.Nil(t, adminView.AdminInfo)
 	assert.Nil(t, adminView.RootInfo)
@@ -94,7 +101,7 @@ func TestTaskLogDTOReplacesLegacyVideoURLWithAvailabilityFlag(t *testing.T) {
 		FailReason: "https://private-upstream.invalid/video.mp4?signature=secret",
 	}
 
-	view := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)[0]
+	view := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser, false)[0]
 	assert.True(t, view.LegacyVideoAvailable)
 	assert.Empty(t, view.ResultURL)
 	assert.Empty(t, view.FailReason)
@@ -113,7 +120,7 @@ func TestTaskLogDTOKeepsFailureReasonAndDoesNotMarkPluginTaskLegacy(t *testing.T
 		Status:     model.TaskStatusFailure,
 		FailReason: "provider rejected the request",
 	}
-	failedView := tasksToDto([]*model.Task{failed}, false, common.RoleCommonUser)[0]
+	failedView := tasksToDto([]*model.Task{failed}, false, common.RoleCommonUser, false)[0]
 	assert.Equal(t, "provider rejected the request", failedView.FailReason)
 	assert.False(t, failedView.LegacyVideoAvailable)
 
@@ -130,7 +137,7 @@ func TestTaskLogDTOKeepsFailureReasonAndDoesNotMarkPluginTaskLegacy(t *testing.T
 			},
 		},
 	}
-	pluginView := tasksToDto([]*model.Task{pluginTask}, false, common.RoleCommonUser)[0]
+	pluginView := tasksToDto([]*model.Task{pluginTask}, false, common.RoleCommonUser, false)[0]
 	assert.False(t, pluginView.LegacyVideoAvailable)
 	assert.Empty(t, pluginView.ResultURL)
 	assert.Empty(t, pluginView.FailReason)

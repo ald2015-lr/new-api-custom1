@@ -1318,6 +1318,11 @@ describe('password reset and sign-in protection events', () => {
     ],
     [
       reset,
+      { ...address, outcome: 'privileged_review_required' },
+      'Password reset request for user@example.com: paused for administrator accounts until root reviews the sign-in settings',
+    ],
+    [
+      reset,
       { ...address, outcome: 'send_failed', detail: 'smtp_error' },
       'Password reset request for user@example.com: email could not be sent',
     ],
@@ -1427,6 +1432,15 @@ describe('password reset and sign-in protection events', () => {
       'user.login_failed',
       { method: 'password', identifier: '', reason: 'invalid_request' },
       'Failed login: invalid request',
+    ],
+    [
+      'user.login_failed',
+      {
+        method: 'oauth:oidc',
+        identifier: 'root',
+        reason: 'privileged_review_required',
+      },
+      'Failed login as root: sign-in paused for administrator accounts until root reviews the sign-in settings',
     ],
     [
       'user.login_2fa_failed',

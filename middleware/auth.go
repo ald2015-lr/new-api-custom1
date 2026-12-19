@@ -55,7 +55,12 @@ func validUserInfo(username string, role int) bool {
 	return true
 }
 
-func authHelper(c *gin.Context, minRole int) {
+// authHelper authenticates a dashboard request of at least minRole and runs
+// the rest of the chain inside itself. With a permission it also requires
+// that Casbin permission, after the admin write audit has started, so a
+// refused write is audited like any other (the PAT scope of the route is
+// checked by enforceAccessTokenRoute as for every route).
+func authHelper(c *gin.Context, minRole int, permission *authz.Permission) {
 	if _, started := c.Get(accessTokenAuditContextKey); !started {
 		defer finishAccessTokenAudit(c)
 	}
@@ -88,7 +93,7 @@ func authHelper(c *gin.Context, minRole int) {
 		setAccessTokenContext(c, lookup)
 	}
 
-	// 管理/root 写操作审计兜底：内聚在鉴权链路里，保证任何经过 AdminAuth/RootAuth
+	// 管理写操作审计兜底：内聚在鉴权链路里，保证任何经过 AdminAuth/AdminPermissionAuth
 	// 的写接口都会自动留痕（无需在路由上单独挂审计中间件，避免漏挂）。
 	// handler 内手动埋点者会设置 ContextKeyAuditLogged，finishAdminAudit 据此跳过。
 	var auditWriter *auditResponseWriter
@@ -96,7 +101,11 @@ func authHelper(c *gin.Context, minRole int) {
 		auditWriter = beginAdminAudit(c)
 	}
 
-	c.Next()
+	if permission != nil && !authz.Can(user.Id, user.Role, *permission) {
+		abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
+	} else {
+		c.Next()
+	}
 
 	finishAdminAudit(c, auditWriter)
 }
@@ -137,19 +146,23 @@ func TryUserAuth() func(c *gin.Context) {
 
 func UserAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		authHelper(c, common.RoleCommonUser)
+		authHelper(c, common.RoleCommonUser, nil)
 	}
 }
 
 func AdminAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		authHelper(c, common.RoleAdminUser)
+		authHelper(c, common.RoleAdminUser, nil)
 	}
 }
 
-func RootAuth() func(c *gin.Context) {
+// AdminPermissionAuth is AdminAuth followed by RequirePermission in one
+// handler, for middlewares that choose the authentication per request (they
+// cannot append RequirePermission behind AdminAuth, which runs the rest of
+// the chain itself).
+func AdminPermissionAuth(permission authz.Permission) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authHelper(c, common.RoleRootUser)
+		authHelper(c, common.RoleAdminUser, &permission)
 	}
 }
 
@@ -414,16 +427,56 @@ func writeDashboardAuthError(c *gin.Context, err error) {
 	abortWithWebMessage(c, http.StatusInternalServerError, "AUTH_INTERNAL_ERROR", common.NewMessage("Database error, please contact the administrator"))
 }
 
+// RequirePermission requires the Casbin permission, and of a scoped personal
+// access token also the permission's scope (AccessTokenGrants): a route that
+// stacks a second permission, such as billing:write on the pricing writes,
+// does not open it to a token that only holds the route's own scope.
 func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		role := c.GetInt("role")
 		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
-			c.Next()
+		if !authz.Can(userID, role, permission) {
+			abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
 			return
+		}
+		if !AccessTokenGrants(c, permission) {
+			scope := service.AccessTokenScopeOf(permission)
+			setAccessTokenAuditParam(c, "required_scope", scope)
+			setAccessTokenAuditParam(c, "failure_reason", "scope_denied")
+			abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED", common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": scope}))
+			return
+		}
+		c.Next()
+	}
+}
+
+// RequireAnyPermission is RequirePermission for a route that serves several
+// areas: one of permissions is enough, and the handler limits what it reads
+// or writes to the areas the caller holds.
+func RequireAnyPermission(permissions ...authz.Permission) func(c *gin.Context) {
+	return func(c *gin.Context) {
+		userID, role := c.GetInt("id"), c.GetInt("role")
+		for _, permission := range permissions {
+			if authz.Can(userID, role, permission) && AccessTokenGrants(c, permission) {
+				c.Next()
+				return
+			}
 		}
 		abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
 	}
+}
+
+// AccessTokenGrants reports whether the request's credential may exercise
+// permission. A browser session and a legacy token carry the user's whole
+// grant; a scoped personal access token acts only within its scopes, so a
+// Casbin check made after the route's own scope check (a second permission
+// on the route, or a field-level check in a handler) needs the token to hold
+// that permission's scope too.
+func AccessTokenGrants(c *gin.Context, permission authz.Permission) bool {
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	return service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(permission))
 }
 
 func WssAuth(c *gin.Context) {

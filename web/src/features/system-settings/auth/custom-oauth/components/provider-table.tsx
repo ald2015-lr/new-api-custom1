@@ -27,6 +27,7 @@ import { StaticRowActions } from '@/components/data-table/static/static-row-acti
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 
+import { useSettingsPageReadOnly } from '../../../components/settings-page-context'
 import { useDeleteProvider } from '../hooks/use-custom-oauth-mutations'
 import type { CustomOAuthProvider } from '../types'
 
@@ -39,6 +40,7 @@ type ProviderTableProps = {
 export function ProviderTable(props: ProviderTableProps) {
   const { t } = useTranslation()
   const deleteProvider = useDeleteProvider()
+  const readOnly = useSettingsPageReadOnly()
   const [deleteTarget, setDeleteTarget] = useState<CustomOAuthProvider | null>(
     null
   )
@@ -55,10 +57,12 @@ export function ProviderTable(props: ProviderTableProps) {
         <p className='text-muted-foreground text-sm'>
           {t('Manage custom OAuth providers for user authentication')}
         </p>
-        <Button size='sm' onClick={props.onCreate}>
-          <Plus className='mr-1.5 h-4 w-4' />
-          {t('Add Provider')}
-        </Button>
+        {!readOnly && (
+          <Button size='sm' onClick={props.onCreate}>
+            <Plus className='mr-1.5 h-4 w-4' />
+            {t('Add Provider')}
+          </Button>
+        )}
       </div>
 
       <StaticDataTable
@@ -116,21 +120,25 @@ export function ProviderTable(props: ProviderTableProps) {
               'text-muted-foreground max-w-[120px] truncate font-mono',
             cell: (provider) => provider.client_id,
           },
-          {
-            id: 'actions',
-            header: t('Actions'),
-            className: 'text-right',
-            cellClassName: 'text-right',
-            cell: (provider) => (
-              <StaticRowActions
-                editLabel={t('Edit')}
-                deleteLabel={t('Delete')}
-                menuLabel={t('Open menu')}
-                onEdit={() => props.onEdit(provider)}
-                onDelete={() => setDeleteTarget(provider)}
-              />
-            ),
-          },
+          ...(readOnly
+            ? []
+            : [
+                {
+                  id: 'actions',
+                  header: t('Actions'),
+                  className: 'text-right',
+                  cellClassName: 'text-right',
+                  cell: (provider: CustomOAuthProvider) => (
+                    <StaticRowActions
+                      editLabel={t('Edit')}
+                      deleteLabel={t('Delete')}
+                      menuLabel={t('Open menu')}
+                      onEdit={() => props.onEdit(provider)}
+                      onDelete={() => setDeleteTarget(provider)}
+                    />
+                  ),
+                },
+              ]),
         ]}
       />
 

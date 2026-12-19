@@ -44,12 +44,19 @@ const PUBLISHED = {
 }
 const NEVER_PUBLISHED = { enabled: false, revision: 0, publishedAt: 0 }
 
-function Fixture(props: { notice: string; popup: NoticePopupSettings }) {
+function Fixture(props: {
+  notice: string
+  popup: NoticePopupSettings
+  readOnly: boolean
+}) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
   return (
     <>
       <div ref={setContainer} />
-      <SettingsPageProvider actionsContainer={container}>
+      <SettingsPageProvider
+        actionsContainer={container}
+        readOnly={props.readOnly}
+      >
         <NoticeSection defaultValue={props.notice} popup={props.popup} />
       </SettingsPageProvider>
     </>
@@ -57,7 +64,11 @@ function Fixture(props: { notice: string; popup: NoticePopupSettings }) {
 }
 
 function renderSection(
-  props: { notice?: string; popup?: NoticePopupSettings } = {}
+  props: {
+    notice?: string
+    popup?: NoticePopupSettings
+    readOnly?: boolean
+  } = {}
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -67,6 +78,7 @@ function renderSection(
       <Fixture
         notice={props.notice ?? 'Saved notice'}
         popup={props.popup ?? PUBLISHED}
+        readOnly={props.readOnly ?? false}
       />
     </QueryClientProvider>
   )
@@ -259,4 +271,38 @@ test('preview opens the popup with the draft text', async () => {
   expect(
     within(dialog).getByRole('button', { name: 'I understand (5s)' })
   ).toBeDisabled()
+})
+
+test('with option:write the editor offers Save notice', async () => {
+  renderSection()
+
+  expect(
+    await screen.findByRole('button', { name: 'Save notice' })
+  ).toBeEnabled()
+})
+
+test('read-only mode disables publishing, inserting images and the popup switch and offers no Save notice', async () => {
+  renderSection({ readOnly: true })
+
+  expect(
+    screen.getByRole('button', { name: 'Publish as popup' })
+  ).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Insert image' })).toBeDisabled()
+  expect(screen.getByRole('switch', { name: 'Show as popup' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  expect(screen.getByRole('button', { name: 'Preview popup' })).toBeEnabled()
+  await waitFor(() =>
+    expect(screen.queryByRole('button', { name: 'Save notice' })).toBeNull()
+  )
+})
+
+test('read-only mode uploads nothing when an image is pasted', async () => {
+  const textarea = renderSection({ notice: 'Saved notice', readOnly: true })
+
+  fireEvent.paste(textarea, { clipboardData: { files: [pngFile('shot.png')] } })
+
+  await waitFor(() => expect(textarea).toHaveValue('Saved notice'))
+  expect(imageUploads()).toHaveLength(0)
 })

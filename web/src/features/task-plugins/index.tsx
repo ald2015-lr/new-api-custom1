@@ -46,6 +46,7 @@ import { MarketplacePanel } from './components/marketplace-panel'
 import { PluginDetailSheet } from './components/plugin-detail-sheet'
 import { PluginsTable } from './components/plugins-table'
 import { UploadDialog } from './components/upload-dialog'
+import { useCanManagePlugins } from './hooks/use-can-manage-plugins'
 import type { PluginKind } from './lib/plugin-kinds'
 import { localizedPluginName } from './lib/plugin-name'
 import type { TaskPluginListItem } from './types'
@@ -54,6 +55,7 @@ const route = getRouteApi('/_authenticated/task-plugins/')
 
 export function TaskPlugins() {
   const { t, i18n } = useTranslation()
+  const canManage = useCanManagePlugins()
   const queryClient = useQueryClient()
   const search = route.useSearch()
   const navigate = route.useNavigate()
@@ -102,7 +104,11 @@ export function TaskPlugins() {
             <Switch
               id='task-plugin-enabled-switch'
               checked={enabledQuery.data ?? false}
-              disabled={enabledQuery.isLoading || enabledMutation.isPending}
+              disabled={
+                !canManage ||
+                enabledQuery.isLoading ||
+                enabledMutation.isPending
+              }
               onCheckedChange={(checked) => {
                 if (checked) enabledMutation.mutate(true)
                 else setConfirmDisable(true)
@@ -146,7 +152,7 @@ export function TaskPlugins() {
               </PopoverContent>
             </Popover>
           </div>
-          {tab === 'installed' && (
+          {tab === 'installed' && canManage && (
             <Button onClick={() => openUpload()}>
               <Upload />
               {t('Upload plugin')}

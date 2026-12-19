@@ -491,6 +491,9 @@ func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	// Payment gateway settings are shown to root (or an admin granted
+	// payment_gateway) only.
+	context.Set("role", common.RoleRootUser)
 	GetOptions(context)
 	var response struct {
 		Success bool           `json:"success"`

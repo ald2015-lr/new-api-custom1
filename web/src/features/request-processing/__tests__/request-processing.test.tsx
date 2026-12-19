@@ -33,8 +33,22 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { TaskPluginOption } from '@/features/channels/api'
 import type { RequestPluginInstance } from '@/features/task-plugins/types'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { RequestProcessing } from '..'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 vi.mock('@/lib/lobe-icon', () => ({ getLobeIcon: () => null }))
 
@@ -237,6 +251,34 @@ test('the page shows its title and each instance in order with its scope and plu
   expect(
     within(rows[1]).getByRole('switch', { name: 'Enable VIP filter' })
   ).not.toBeChecked()
+})
+
+test('an admin without Plugins: Edit sees the instances with every change control off', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: {
+        plugin: { read: true, write: false },
+        task_plugin: { bind: true },
+      },
+    },
+  })
+  renderInstances()
+  await screen.findByText('Block secrets')
+
+  expect(screen.queryByRole('button', { name: 'Add' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Dry run' })).toBeNull()
+  expect(
+    screen.getByRole('switch', { name: 'Enable VIP filter' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(
+    screen.getByRole('button', { name: 'Delete Block secrets' })
+  ).toBeDisabled()
+  expect(
+    screen.getByRole('button', { name: 'Move Block secrets down' })
+  ).toBeDisabled()
 })
 
 test('moving an instance down saves the whole list in the new order', async () => {

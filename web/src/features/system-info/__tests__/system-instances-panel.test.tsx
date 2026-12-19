@@ -26,6 +26,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { SystemInstancesPanel } from '../components/system-instances-panel'
+import { SystemInfo } from '../index'
 import type {
   NodeSync,
   NodeSyncTopicState,
@@ -190,4 +191,43 @@ test('hovering a node lists each topic with its state and failures', async () =>
     'PluginsUpdate failedincho: missing export',
     'search_indexUpdate failedindex busy',
   ])
+})
+
+test('the System Info page title does not mark the page as root only', async () => {
+  vi.mocked(api.get).mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      message: '',
+      data: url === '/api/system-info/sync' ? sync : [],
+    },
+  }))
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <SystemInfo />
+    </QueryClientProvider>
+  )
+
+  expect(
+    await screen.findByRole('heading', { name: 'System Info' })
+  ).toBeVisible()
+  expect(screen.queryByText('Root')).toBeNull()
+})
+
+test('an admin without Operations: Edit sees stale instances without delete actions', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 5,
+    username: 'viewer',
+    role: ROLE.ADMIN,
+    permissions: { admin_permissions: { ops: { read: true, write: false } } },
+  })
+  renderPanel()
+
+  expect(await screen.findByText('node-d')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Delete all stale' })).toBeNull()
+  expect(
+    screen.queryByRole('button', { name: 'Delete stale instance' })
+  ).toBeNull()
 })

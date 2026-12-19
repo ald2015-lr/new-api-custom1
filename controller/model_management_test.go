@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -1583,8 +1584,18 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					before, err := model.GetModelPricingSnapshot([]string{name, keep})
 					require.NoError(t, err)
 					body := map[string]any{"model_ids": []int{metadata.Id}, "remove_from_channels": removeChannels, "remove_pricing": true}
+					// Removing pricing is a pricing write: a deputy admin, who
+					// holds no billing:write, is refused.
+					previousMaster := common.IsMasterNode
+					common.IsMasterNode = true
+					require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+					require.NoError(t, authz.Init(db))
+					common.IsMasterNode = previousMaster
+					const deputy = 77
+					require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputy) }))
 					for _, single := range []bool{false, true} {
 						recorder := modelManagementRequest(t, func(c *gin.Context) {
+							c.Set("id", deputy)
 							c.Set("role", common.RoleAdminUser)
 							if single {
 								c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(metadata.Id)}}
@@ -1618,7 +1629,12 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 					assert.Equal(t, channel.Models, channelAfter.Models)
 					_, err = model.DeleteModelMetadata([]int{metadata.Id, 999999}, removeChannels, true)
 					assert.Error(t, err, "a missing model aborts the whole batch")
-					recorder := modelManagementRequest(t, BatchDeleteModelMeta, http.MethodPost, "/api/models/delete", body, &response)
+					// An admin holds option:write and billing:write by default.
+					recorder := modelManagementRequest(t, func(c *gin.Context) {
+						c.Set("id", 78)
+						c.Set("role", common.RoleAdminUser)
+						BatchDeleteModelMeta(c)
+					}, http.MethodPost, "/api/models/delete", body, &response)
 					require.True(t, response.Success, recorder.Body.String())
 					after, err = model.GetModelPricingSnapshot([]string{name, keep})
 					require.NoError(t, err)

@@ -39,8 +39,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// Admin endpoints of the simpler model audit setup (root only, under
-// /api/fingerprints/admin): vendor keys, the site's model names, bulk add
+// Admin endpoints of the simpler model audit setup (model_audit permission,
+// under /api/fingerprints/admin): vendor keys, the site's model names, bulk add
 // and enable-ready, the OpenRouter catalog and one-click setup with its
 // registration queue, the setup status, and the key-less quick checks.
 

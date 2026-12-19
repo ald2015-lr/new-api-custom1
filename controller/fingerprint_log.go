@@ -39,7 +39,7 @@ import (
 
 // The transparency log endpoints (dt §9): the read-only /api/fingerprints/log
 // routes fpverify reads, anonymous only while the log is public, and the
-// root-only log administration under /api/fingerprints/admin. The handlers
+// log administration under /api/fingerprints/admin (model_audit permission). The handlers
 // parse parameters and wrap the service functions of log_api.go; nothing
 // they return holds key material or a secret.
 
@@ -48,9 +48,10 @@ import (
 const fingerprintMaxLogFilterBytes = 160
 
 // Cache policies of the public log responses (dt §9.1), applied only while
-// the log is public with middleware.AllowSharedCache; a root-gated response
-// is "private, no-store" (set by middleware.FingerprintPublicLog) and, like
-// an error, keeps the private-response headers of middleware.NoSharedCache.
+// the log is public with middleware.AllowSharedCache; a response gated by
+// model_audit:read is "private, no-store" (set by
+// middleware.FingerprintPublicLog) and, like an error, keeps the
+// private-response headers of middleware.NoSharedCache.
 const (
 	fingerprintLogCacheImmutable = "public, max-age=86400, immutable"
 	fingerprintLogCacheShort     = "public, max-age=60"

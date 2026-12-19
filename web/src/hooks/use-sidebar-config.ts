@@ -168,6 +168,12 @@ function parseUserSidebarConfig(
  * layer: if admin disables a section/module it is always hidden. User config
  * is a second narrower layer: it can only further hide what admin allowed.
  * A null user config means "do not narrow" (legacy/empty users).
+ *
+ * The user layer never narrows the `admin` section: no screen lets a user
+ * set it (the profile card offers chat, console and personal only), so the
+ * values stored there are role defaults captured when the account was made,
+ * such as `admin.setting: false`, which would hide System Settings from
+ * every existing admin. Admin entries follow the viewer's permissions.
  */
 function isModuleEnabled(
   url: string,
@@ -187,7 +193,7 @@ function isModuleEnabled(
   )
   if (!adminAllowed) return false
 
-  if (!userConfig) return true
+  if (!userConfig || section === 'admin') return true
 
   const userSection = userConfig[section]
   if (!userSection) return true

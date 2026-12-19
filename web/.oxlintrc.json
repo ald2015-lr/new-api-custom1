@@ -136,7 +136,8 @@
           "getUsageLogsSectionNavItems",
           "isUsageLogsSectionId",
           "oauthProviderLabel",
-          "useSuppressSettingsSectionHeader"
+          "useSuppressSettingsSectionHeader",
+          "useSettingsPageReadOnly"
         ]
       }
     ],

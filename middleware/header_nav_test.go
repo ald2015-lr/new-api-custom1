@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -99,12 +100,15 @@ func TestHeaderNavModuleAuthRejectsDisabledPricing(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, recorder.Code)
 }
 
-func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
+// While the public model square is off, pricing management stays open to
+// root and to admins holding option:read (root can turn it off per admin).
+func TestDisabledPricingRequiresOptionRead(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		module     string
 		options    string
 		role       int
+		optionDeny bool
 		credential string
 		wantStatus int
 	}{
@@ -112,7 +116,8 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 		{name: "root with login required", options: `{"pricing":{"enabled":false,"requireAuth":true}}`, role: common.RoleRootUser, wantStatus: http.StatusOK},
 		{name: "root with legacy disabled setting", options: `{"pricing":false}`, role: common.RoleRootUser, wantStatus: http.StatusOK},
 		{name: "ordinary user", role: common.RoleCommonUser, wantStatus: http.StatusForbidden},
-		{name: "non-root administrator", role: common.RoleAdminUser, wantStatus: http.StatusForbidden},
+		{name: "administrator", role: common.RoleAdminUser, wantStatus: http.StatusOK},
+		{name: "administrator without option read", role: common.RoleAdminUser, optionDeny: true, wantStatus: http.StatusForbidden},
 		{name: "expired root token", role: common.RoleRootUser, credential: "expired", wantStatus: http.StatusUnauthorized},
 		{name: "tampered root token", role: common.RoleRootUser, credential: "tampered", wantStatus: http.StatusUnauthorized},
 		{name: "revoked root session", role: common.RoleRootUser, credential: "revoked", wantStatus: http.StatusUnauthorized},
@@ -121,6 +126,11 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupDashboardAuthMiddlewareTest(t)
+			previousMaster := common.IsMasterNode
+			common.IsMasterNode = true
+			t.Cleanup(func() { common.IsMasterNode = previousMaster })
+			require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+			require.NoError(t, authz.Init(model.DB))
 			gin.SetMode(gin.TestMode)
 			options := tc.options
 			if options == "" {
@@ -132,6 +142,9 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 				Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
 			}
 			require.NoError(t, model.DB.Create(&user).Error)
+			if tc.optionDeny {
+				require.NoError(t, authz.SetUserPermissions(user.Id, authz.PermissionsMap{authz.ResourceOption: {authz.ActionRead: false}}))
+			}
 			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "header-nav-test")
 			require.NoError(t, err)
 			token := bundle.AccessToken
@@ -160,7 +173,7 @@ func TestDisabledPricingRequiresRootAuthentication(t *testing.T) {
 			router.GET("/api/"+module, HeaderNavModuleAuth(module), func(c *gin.Context) {
 				handled = true
 				assert.Equal(t, user.Id, c.GetInt("id"))
-				assert.Equal(t, common.RoleRootUser, c.GetInt("role"))
+				assert.Equal(t, tc.role, c.GetInt("role"))
 				c.JSON(http.StatusOK, gin.H{"success": true})
 			})
 

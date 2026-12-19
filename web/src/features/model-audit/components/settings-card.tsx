@@ -38,6 +38,7 @@ import {
   QUICK_FRESH_DAYS_MIN,
   codeLabel,
 } from '../constants'
+import { useCanWriteModelAudit } from '../hooks/use-can-write-model-audit'
 import { markAuditWrite, modelAuditKeys } from '../hooks/use-model-audit'
 import type { AdminOverview, AuditTarget } from '../types'
 import { BudgetCaps } from './budget-caps'
@@ -56,6 +57,7 @@ const FRESH_DAYS_ID = 'fp-quick-fresh-days'
  */
 function QuickFreshDaysField() {
   const { t, i18n } = useTranslation()
+  const canWrite = useCanWriteModelAudit()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const optionsQuery = useSystemOptions()
@@ -112,13 +114,18 @@ function QuickFreshDaysField() {
           max={QUICK_FRESH_DAYS_MAX}
           step={1}
           aria-invalid={!valid}
-          disabled={!optionsQuery.data}
+          disabled={!canWrite || !optionsQuery.data}
         />
         <Button
           type='button'
           size='sm'
           variant='outline'
-          disabled={!valid || value === storedFresh || updateOption.isPending}
+          disabled={
+            !canWrite ||
+            !valid ||
+            value === storedFresh ||
+            updateOption.isPending
+          }
           onClick={save}
         >
           {t('Save')}
@@ -156,6 +163,7 @@ type SettingsCardProps = {
 /** Audit and public-log state, the user-page switch and the budget caps. */
 export function SettingsCard(props: SettingsCardProps) {
   const { t } = useTranslation()
+  const canWrite = useCanWriteModelAudit()
   const queryClient = useQueryClient()
   const optionsQuery = useSystemOptions()
   const updateOption = useUpdateOption()
@@ -220,7 +228,7 @@ export function SettingsCard(props: SettingsCardProps) {
         checked={publicStatus}
         // Until the stored value is read the switch could show "off" for a
         // page that is on, so it stays disabled (also when the read failed).
-        disabled={updateOption.isPending || !optionsQuery.data}
+        disabled={!canWrite || updateOption.isPending || !optionsQuery.data}
         onCheckedChange={(checked) => {
           if (checked) {
             setConfirmOpen(true)
@@ -230,7 +238,7 @@ export function SettingsCard(props: SettingsCardProps) {
         }}
         label={t('Show the model status page to users')}
         description={t(
-          'Users see the page only while model audits are enabled. Root always sees it.'
+          'Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.'
         )}
       />
       {!auditsOn && props.overview && (

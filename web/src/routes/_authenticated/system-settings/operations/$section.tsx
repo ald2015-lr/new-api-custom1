@@ -19,10 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { OperationsSettings } from '@/features/system-settings/operations'
-import {
-  OPERATIONS_DEFAULT_SECTION,
-  OPERATIONS_SECTION_IDS,
-} from '@/features/system-settings/operations/section-meta'
+import { resolveOperationsSection } from '@/features/system-settings/operations/section-meta'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute(
   '/_authenticated/system-settings/operations/$section'
@@ -36,11 +34,16 @@ export const Route = createFileRoute(
       })
     }
 
-    const validSections = OPERATIONS_SECTION_IDS as unknown as string[]
-    if (!validSections.includes(params.section)) {
+    // Log maintenance and performance need ops:read.
+    const section = resolveOperationsSection(
+      params.section,
+      useAuthStore.getState().auth.user
+    )
+    if (section === null) throw redirect({ to: '/system-settings/site' })
+    if (section !== params.section) {
       throw redirect({
         to: '/system-settings/operations/$section',
-        params: { section: OPERATIONS_DEFAULT_SECTION },
+        params: { section },
       })
     }
   },

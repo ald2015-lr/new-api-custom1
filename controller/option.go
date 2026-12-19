@@ -11,8 +11,10 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
@@ -38,6 +40,174 @@ var completionRatioMetaOptionKeys = []string{
 
 func isPaymentComplianceOptionKey(key string) bool {
 	return strings.HasPrefix(key, "payment_setting.compliance_")
+}
+
+// optionArea is the part of the console an option key belongs to. It decides
+// who may read and write the key through the settings API, on top of the
+// option permission of the route (field-level authorization, ASVS 8.2.3).
+type optionArea int
+
+const (
+	// optionAreaGeneral needs only the route's option permission.
+	optionAreaGeneral optionArea = iota
+	// optionAreaPaymentGateway: the Payment Gateway section, payment_gateway.
+	optionAreaPaymentGateway
+	// optionAreaPaymentStatus: whether the compliance terms are confirmed,
+	// read like a general setting (every signed-in user gets it from
+	// /api/user/topup/info); only the compliance route sets it.
+	optionAreaPaymentStatus
+	// optionAreaBilling: quota, currency, pricing, group pricing and check-in
+	// rewards. Writes also need billing:write, so a deputy admin cannot mint
+	// quota or reprice through settings.
+	optionAreaBilling
+	// optionAreaModelAudit: the model audit settings, model_audit.
+	optionAreaModelAudit
+	// optionAreaPlugin: task plugin and request processing settings, plugin.
+	optionAreaPlugin
+	// optionAreaRootOnly: the privileged sign-in review hold, which only
+	// root clears (any option reader may see it).
+	optionAreaRootOnly
+)
+
+// billingOptionKeys and billingOptionKeyPrefixes are the keys the Billing &
+// Payment sections other than Payment Gateway edit, besides the model pricing
+// keys (model.IsModelPricingOption).
+var (
+	billingOptionKeys = []string{
+		"QuotaForNewUser", "QuotaForInviter", "QuotaForInvitee", "InviteRechargeThresholdQuota",
+		"InviteRewardExpireDays", "InviteRewardExpireOnlyWhenUnused", "TopUpLink", "PreConsumedQuota",
+		"QuotaPerUnit", "USDExchangeRate", "DisplayInCurrencyEnabled", "DisplayTokenStatEnabled",
+		"general_setting.quota_display_type", "general_setting.custom_currency_symbol", "general_setting.custom_currency_exchange_rate",
+		"ExposeRatioEnabled", "TopupGroupRatio", "GroupRatio", "UserUsableGroups", "GroupGroupRatio",
+		"AutoGroups", "MaxTokenAutoGroups", "DefaultUseAutoGroup", billing_setting.NovelAIPricingOptionKey,
+	}
+	billingOptionKeyPrefixes = []string{
+		"quota_setting.", "checkin_setting.", "group_access_setting.", "group_billing_setting.",
+		"group_ratio_setting.", "billing_setting.", "tool_price_setting.",
+	}
+	pluginOptionKeys = []string{"TaskPluginEnabled", setting.TaskPluginMarketplaceSourcesKey, setting.TaskPluginDisabledFactoryKeysKey}
+	// privilegedSignInTrustOptionKeys are what OIDC and WeChat sign-ins and
+	// the password reset link trust: the identity endpoints and their
+	// secrets, mail delivery and ServerAddress. A change by an actor below
+	// root turns the privileged sign-in review hold on (holdPrivilegedSignIns).
+	privilegedSignInTrustOptionKeys = []string{
+		"oidc.client_id", "oidc.client_secret", "oidc.well_known", "oidc.authorization_endpoint", "oidc.token_endpoint", "oidc.user_info_endpoint",
+		"WeChatServerAddress", "WeChatServerToken",
+		"EmailProvider", "SMTPServer", "SMTPPort", "SMTPAccount", "SMTPFrom", "SMTPToken", "SMTPSSLEnabled", "SMTPStartTLSEnabled",
+		"SMTPInsecureSkipVerify", "SMTPForceAuthLogin", "ResendApiKey", "ResendFrom",
+		"ServerAddress",
+	}
+)
+
+// optionKeyArea returns the area of an option key.
+func optionKeyArea(key string) optionArea {
+	switch {
+	case key == model.PrivilegedSignInReviewOptionKey:
+		return optionAreaRootOnly
+	case key == "payment_setting.compliance_confirmed" || key == "payment_setting.compliance_terms_version":
+		return optionAreaPaymentStatus
+	case model.IsPaymentGatewayOptionKey(key):
+		return optionAreaPaymentGateway
+	case operation_setting.IsFingerprintOptionKey(key):
+		return optionAreaModelAudit
+	case slices.Contains(pluginOptionKeys, key) || strings.HasPrefix(key, "request_plugin_setting."):
+		return optionAreaPlugin
+	case model.IsModelPricingOption(key) || slices.Contains(billingOptionKeys, key) ||
+		slices.ContainsFunc(billingOptionKeyPrefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) }):
+		return optionAreaBilling
+	}
+	return optionAreaGeneral
+}
+
+// isExactOptionKey reports whether key can name only its own setting. The area
+// checks compare keys exactly, but MySQL matches the options key column case-
+// and accent-insensitively, skips ignorable characters and, in older
+// collations, trailing spaces: 'payaddress' would reach the PayAddress row as
+// a general setting. Setting names are plain ASCII, so a key with any other
+// character, or another letter case of a key the server knows, is refused.
+func isExactOptionKey(key string) bool {
+	plain := key != "" && !strings.ContainsFunc(key, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '_' && r != '-'
+	})
+	if !plain {
+		return false
+	}
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	if _, known := common.OptionMap[key]; known {
+		return true
+	}
+	for known := range common.OptionMap {
+		if strings.EqualFold(known, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// optionAccess is what the caller may do with each option area. It is built
+// once per request from one capability matrix (a single deputy lookup),
+// before OptionMapRWMutex is taken. A scoped personal access token keeps
+// only the permissions its scopes also grant, so an area with its own
+// permission (payment gateway, model audit, plugins, billing writes) needs
+// that scope besides option:read/write, as the area's own routes do.
+type optionAccess struct {
+	root    bool
+	allowed authz.PermissionsMap
+}
+
+func newOptionAccess(c *gin.Context) optionAccess {
+	role := c.GetInt("role")
+	allowed := authz.Capabilities(c.GetInt("id"), role)
+	for resource, actions := range allowed {
+		for action, granted := range actions {
+			actions[action] = granted && middleware.AccessTokenGrants(c, authz.Permission{Resource: resource, Action: action})
+		}
+	}
+	return optionAccess{root: role >= common.RoleRootUser, allowed: allowed}
+}
+
+func (access optionAccess) can(permission authz.Permission) bool {
+	return access.allowed[permission.Resource][permission.Action]
+}
+
+// canRead reports whether GET /api/option/ may show the key. The route also
+// serves the Plugins and Model audit pages, so their keys need only plugin or
+// model_audit; every other key needs option:read.
+func (access optionAccess) canRead(key string) bool {
+	switch optionKeyArea(key) {
+	case optionAreaPaymentGateway:
+		return access.can(authz.OptionRead) && access.can(authz.PaymentGatewayRead)
+	case optionAreaModelAudit:
+		return access.can(authz.ModelAuditRead)
+	case optionAreaPlugin:
+		return access.can(authz.PluginRead)
+	}
+	return access.can(authz.OptionRead)
+}
+
+// canWrite reports whether PUT /api/option/ may change the key: plugin and
+// model audit keys need plugin or model_audit write, every other key
+// option:write and the area's own permission.
+func (access optionAccess) canWrite(key string) bool {
+	switch optionKeyArea(key) {
+	case optionAreaModelAudit:
+		return access.can(authz.ModelAuditWrite)
+	case optionAreaPlugin:
+		return access.can(authz.PluginWrite)
+	}
+	if !access.can(authz.OptionWrite) {
+		return false
+	}
+	switch optionKeyArea(key) {
+	case optionAreaPaymentGateway, optionAreaPaymentStatus:
+		return access.can(authz.PaymentGatewayWrite)
+	case optionAreaBilling:
+		return access.can(authz.BillingWrite)
+	case optionAreaRootOnly:
+		return access.root
+	}
+	return true
 }
 
 func isPositiveOptionValue(value string) bool {
@@ -82,13 +252,21 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 	return string(jsonBytes)
 }
 
+// GetOptions lists the settings the caller may read: secret keys never, and
+// the keys of an area the caller may not read (optionAccess.canRead) neither.
+// The computed entries appended below are general or billing settings, listed
+// only with option:read.
 func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	optionValues := make(map[string]string)
+	access := newOptionAccess(c)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
 			k == model.KeepLoginAcrossRestartSourceOptionKey || k == billing_setting.NovelAIPricingOptionKey {
+			continue
+		}
+		if !access.canRead(k) {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -109,15 +287,23 @@ func GetOptions(c *gin.Context) {
 			optionValues[k] = value
 		}
 	}
-	options = append(options, &model.Option{
-		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
-	})
-	// Where this node's running login signing key came from (env, database or
-	// random); the key itself is never in OptionMap or in this response.
-	options = append(options, &model.Option{
-		Key: model.KeepLoginAcrossRestartSourceOptionKey, Value: string(common.SessionSecretSource),
-	})
+	readsSettings := access.can(authz.OptionRead)
+	if readsSettings {
+		options = append(options, &model.Option{
+			Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
+		})
+		// Where this node's running login signing key came from (env,
+		// database or random); the key itself is never in OptionMap or in
+		// this response.
+		options = append(options, &model.Option{
+			Key: model.KeepLoginAcrossRestartSourceOptionKey, Value: string(common.SessionSecretSource),
+		})
+	}
 	common.OptionMapRWMutex.Unlock()
+	if !readsSettings {
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": options})
+		return
+	}
 	// Display the same effective expressions used by pricing and settlement,
 	// including built-in defaults absent from persisted administrator options.
 	for key, values := range map[string]map[string]string{
@@ -223,6 +409,20 @@ func UpdateOption(c *gin.Context) {
 	err := common.DecodeJson(c.Request.Body, &option)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if !isExactOptionKey(option.Key) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Setting keys must match the setting name exactly"))
+		return
+	}
+	// The area check comes before any validation with side effects; a
+	// refused key stores nothing.
+	if !newOptionAccess(c).canWrite(option.Key) {
+		message := common.NewMessage("Unauthorized, insufficient privileges")
+		if optionKeyArea(option.Key) == optionAreaRootOnly {
+			message = common.NewMessage("Only root can change this setting")
+		}
+		common.ApiErrorStatus(c, http.StatusForbidden, message)
 		return
 	}
 	switch option.Value.(type) {
@@ -474,18 +674,38 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	}
+	// A change below root to what privileged sign-ins trust is saved
+	// together with the review hold, in one transaction, so it never takes
+	// effect without the hold.
+	value := option.Value.(string)
+	values := map[string]string{option.Key: value}
+	common.OptionMapRWMutex.RLock()
+	trustChanged := slices.Contains(privilegedSignInTrustOptionKeys, option.Key) && common.OptionMap[option.Key] != value
+	alreadyHeld := common.OptionMap[model.PrivilegedSignInReviewOptionKey] == "true"
+	common.OptionMapRWMutex.RUnlock()
+	holdSignIns := trustChanged && c.GetInt("role") < common.RoleRootUser
+	if holdSignIns {
+		values[model.PrivilegedSignInReviewOptionKey] = "true"
+	}
 	if model.IsPasskeyDomainOption(option.Key) {
-		change, updateErr := model.UpdatePasskeyDomainOptions(map[string]string{option.Key: option.Value.(string)}, false, "")
+		change, updateErr := model.UpdatePasskeyDomainOptions(values, false, "")
 		if updateErr != nil {
 			writePasskeyDomainSettingsError(c, updateErr)
 			recordPasskeyDomainAudit(c, change, false, updateErr)
 			return
 		}
 		recordPasskeyDomainAudit(c, change, false, nil)
+		if holdSignIns && !alreadyHeld {
+			recordManageAuditRow(c, 0, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
+		}
 		common.ApiSuccess(c, change)
 		return
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if holdSignIns {
+		err = model.UpdateOptionsBulk(values)
+	} else {
+		err = model.UpdateOption(option.Key, value)
+	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
 			writeSecurityOperationError(c, err)
@@ -498,6 +718,9 @@ func UpdateOption(c *gin.Context) {
 	recordManageAudit(c, "option.update", map[string]any{
 		"key": option.Key,
 	})
+	if holdSignIns && !alreadyHeld {
+		recordManageAudit(c, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

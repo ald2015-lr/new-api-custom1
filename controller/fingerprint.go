@@ -49,8 +49,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// Admin endpoints of the model fingerprint audit (root only, under
-// /api/fingerprints/admin): reference sources, baseline registration and
+// Admin endpoints of the model fingerprint audit (model_audit permission,
+// under /api/fingerprints/admin): reference sources, baseline registration and
 // what it produced. No response carries an API key (stored or of a
 // channel), the content of a probe batch, or the sealed working state of a
 // registration run.
@@ -175,7 +175,7 @@ type fingerprintRegisterSummary struct {
 // drift run has trigger_kind review_recheck) and DecisionReason why it
 // ended as it did, for example the reason a run was cancelled at its start
 // (audit_account_unfunded, baseline_stale, log_not_ready). The detail view
-// (root only) adds the audit record of an e2e, confirm, channel or drift
+// (model audit console) adds the audit record of an e2e, confirm, channel or drift
 // run, the channel runs an e2e or confirm run queued, and the channel id
 // and name of a channel run; FpRun.ChannelId itself is never encoded.
 type fingerprintRunResponse struct {

@@ -21,7 +21,10 @@ import { createHash, webcrypto } from 'node:crypto'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { MarketplacePanel } from '../components/marketplace-panel'
 import { DEFAULT_MARKETPLACE_INDEX_URL } from '../lib/marketplace'
@@ -30,6 +33,18 @@ import type {
   MarketplacePlugin,
   TaskPluginListItem,
 } from '../types'
+
+// These tests drive the change actions, which follow the viewer's write
+// permission; root holds every permission.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
+})
 
 const api = vi.hoisted(() => ({
   listMarketplaceSources: vi.fn(),

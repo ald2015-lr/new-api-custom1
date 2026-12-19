@@ -92,6 +92,7 @@ import { cn } from '@/lib/utils'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
+import { useSettingsPageReadOnly } from '../components/settings-page-context'
 import {
   EMPTY_LANE_ENABLED,
   EMPTY_LANE_PRICES,
@@ -902,7 +903,8 @@ export const ModelPricingEditorPanel = forwardRef<
       />
     )
 
-  const showActions = Boolean(onSave)
+  const readOnly = useSettingsPageReadOnly()
+  const showActions = Boolean(onSave) && !readOnly
 
   return (
     <div

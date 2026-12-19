@@ -366,7 +366,7 @@ func TestManageUserConvertsBetweenFullAndDeputyAdmin(t *testing.T) {
 	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"set_deputy"}`, member.Id))})
 	// Allow overrides left for the id (an earlier account with a reused id)
 	// grant root-only permissions that the admin baseline does not hold.
-	staleGrants := []authz.Permission{authz.ChannelSecretView, authz.AuditRead, authz.TaskPluginBind}
+	staleGrants := []authz.Permission{authz.RedemptionRead, authz.PaymentGatewayRead, authz.PaymentGatewayWrite}
 	for _, stale := range staleGrants {
 		require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: authz.UserSubject(member.Id), V1: stale.Resource, V2: stale.Action, V3: authz.EffectAllow}).Error)
 	}
@@ -395,22 +395,22 @@ func TestManageUserConvertsBetweenFullAndDeputyAdmin(t *testing.T) {
 	admin := createTarget("admin-to-deputy", common.RoleAdminUser)
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
 		return authz.SetUserPermissionsInTx(tx, admin.Id, authz.PermissionsMap{
-			authz.ResourceChannel: {authz.ActionSensitiveWrite: true},
+			authz.ResourceChannel: {authz.ActionSecretView: false},
 			authz.ResourceBilling: {authz.ActionWrite: false},
 		})
 	}))
 	recorder = performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"set_deputy"}`, admin.Id), identity, manageActionProof(t, identity, admin.Id, "set_deputy"))
 	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
 	assertConverted(admin, common.RoleAdminUser, true, 2)
-	assert.Equal(t, []string{"g role:deputy", "p channel sensitive_write allow"}, userCasbinRules(t, db, admin.Id))
-	assert.True(t, authz.Can(admin.Id, common.RoleAdminUser, authz.ChannelSensitiveWrite))
+	assert.Equal(t, []string{"g role:deputy", "p channel secret_view deny"}, userCasbinRules(t, db, admin.Id))
+	assert.False(t, authz.Can(admin.Id, common.RoleAdminUser, authz.ChannelSecretView))
 
 	// Back to a full admin: the admin baseline applies again, recharge included.
 	reactivateSession(admin)
 	recorder = performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"set_admin"}`, admin.Id), identity, manageActionProof(t, identity, admin.Id, "set_admin"))
 	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
 	assertConverted(admin, common.RoleAdminUser, false, 3)
-	assert.Equal(t, []string{"p channel sensitive_write allow"}, userCasbinRules(t, db, admin.Id))
+	assert.Equal(t, []string{"p channel secret_view deny"}, userCasbinRules(t, db, admin.Id))
 	assert.True(t, authz.Can(admin.Id, common.RoleAdminUser, authz.BillingWrite))
 
 	// Refusals change nothing.
@@ -447,13 +447,13 @@ func TestManageUserConvertsBetweenFullAndDeputyAdmin(t *testing.T) {
 
 	// Promote makes a full admin even when the id still carries a stale deputy
 	// assignment and an allow override: both go with the role change.
-	require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: authz.UserSubject(staleMarker.Id), V1: authz.ResourceChannel, V2: authz.ActionSecretView, V3: "allow"}).Error)
+	require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: authz.UserSubject(staleMarker.Id), V1: authz.ResourceRedemption, V2: authz.ActionRead, V3: "allow"}).Error)
 	recorder = performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"promote"}`, staleMarker.Id), identity, manageActionProof(t, identity, staleMarker.Id, "promote"))
 	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
 	assertConverted(staleMarker, common.RoleAdminUser, false, 2)
 	assert.Empty(t, userCasbinRules(t, db, staleMarker.Id))
 	assert.True(t, authz.Can(staleMarker.Id, common.RoleAdminUser, authz.BillingRead))
-	assert.False(t, authz.Can(staleMarker.Id, common.RoleAdminUser, authz.ChannelSecretView))
+	assert.False(t, authz.Can(staleMarker.Id, common.RoleAdminUser, authz.RedemptionRead))
 	var promoted struct {
 		Data model.User `json:"data"`
 	}
@@ -504,7 +504,7 @@ func TestDeleteUserClearsAuthorizationOfTheDeletedId(t *testing.T) {
 	require.NoError(t, db.Create(&deputy).Error)
 	assignTestDeputy(t, db, deputy.Id)
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		return authz.SetUserPermissionsInTx(tx, deputy.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSensitiveWrite: true}})
+		return authz.SetUserPermissionsInTx(tx, deputy.Id, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSecretView: false}})
 	}))
 	rulesBefore := userCasbinRules(t, db, deputy.Id)
 	deleteOperation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, deputy.Id))}
@@ -538,7 +538,7 @@ func TestDeleteUserClearsAuthorizationOfTheDeletedId(t *testing.T) {
 	require.NoError(t, db.Unscoped().Model(&model.User{}).Where("id = ?", deputy.Id).Count(&remaining).Error)
 	assert.Zero(t, remaining)
 	assert.Empty(t, userCasbinRules(t, db, deputy.Id), "a reused id must not inherit the deleted user's rows")
-	assert.False(t, authz.Can(deputy.Id, common.RoleAdminUser, authz.ChannelSensitiveWrite))
+	assert.True(t, authz.Can(deputy.Id, common.RoleAdminUser, authz.ChannelSecretView), "the deny row went with the user")
 }
 
 func TestCreateUserDeputyAdmin(t *testing.T) {
@@ -557,13 +557,13 @@ func TestCreateUserDeputyAdmin(t *testing.T) {
 		return adminUserRequest(http.MethodPost, "/api/user/", body, proof, identity, common.RoleRootUser, nil, CreateUser)
 	}
 
-	recorder := create(`{"username":"new-deputy","password":"deputy-password-1","role":10,"admin_role":"deputy","admin_permissions":{"channel":{"sensitive_write":true},"billing":{"read":false,"write":false}}}`, proof)
+	recorder := create(`{"username":"new-deputy","password":"deputy-password-1","role":10,"admin_role":"deputy","admin_permissions":{"channel":{"secret_view":false},"billing":{"read":false,"write":false}}}`, proof)
 	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
 	var created model.User
 	require.NoError(t, db.Where("username = ?", "new-deputy").First(&created).Error)
 	assert.Equal(t, common.RoleAdminUser, created.Role)
-	assert.Equal(t, []string{"g role:deputy", "p channel sensitive_write allow"}, userCasbinRules(t, db, created.Id))
-	assert.True(t, authz.Can(created.Id, common.RoleAdminUser, authz.ChannelSensitiveWrite))
+	assert.Equal(t, []string{"g role:deputy", "p channel secret_view deny"}, userCasbinRules(t, db, created.Id))
+	assert.False(t, authz.Can(created.Id, common.RoleAdminUser, authz.ChannelSecretView))
 	assert.False(t, authz.Can(created.Id, common.RoleAdminUser, authz.BillingRead))
 	var audit model.AuditLog
 	require.NoError(t, model.LOG_DB.Where("action = ?", "user.create").First(&audit).Error)
@@ -604,7 +604,7 @@ func TestUpdateUserRefusesRechargePermissionsForDeputyAdmins(t *testing.T) {
 		return adminUserRequest(http.MethodPut, "/api/user/", body, proof, identity, common.RoleRootUser, nil, UpdateUser)
 	}
 
-	recorder := update(fmt.Sprintf(`{"id":%d,"username":"edited-deputy","display_name":"Changed","admin_permissions":{"channel":{"sensitive_write":true},"billing":{"read":true,"write":false}}}`, deputy.Id), proof)
+	recorder := update(fmt.Sprintf(`{"id":%d,"username":"edited-deputy","display_name":"Changed","admin_permissions":{"channel":{"secret_view":false},"billing":{"read":true,"write":false}}}`, deputy.Id), proof)
 	assert.Contains(t, recorder.Body.String(), `"message_key":"Deputy admins cannot hold recharge permissions"`)
 	var stored model.User
 	require.NoError(t, db.First(&stored, deputy.Id).Error)
@@ -616,11 +616,11 @@ func TestUpdateUserRefusesRechargePermissionsForDeputyAdmins(t *testing.T) {
 	require.NoError(t, err)
 	proof, _, err = service.IssueSecurityProof(identity, service.VerificationMethodPassword, binding)
 	require.NoError(t, err)
-	recorder = update(fmt.Sprintf(`{"id":%d,"username":"edited-deputy","display_name":"Changed","admin_role":"admin","admin_permissions":{"channel":{"sensitive_write":true},"billing":{"read":false,"write":false}}}`, deputy.Id), proof)
+	recorder = update(fmt.Sprintf(`{"id":%d,"username":"edited-deputy","display_name":"Changed","admin_role":"admin","admin_permissions":{"channel":{"secret_view":false},"billing":{"read":false,"write":false}}}`, deputy.Id), proof)
 	require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
 	require.NoError(t, db.First(&stored, deputy.Id).Error)
 	assert.Equal(t, "Changed", stored.DisplayName)
-	assert.Equal(t, []string{"g role:deputy", "p channel sensitive_write allow"}, userCasbinRules(t, db, deputy.Id))
+	assert.Equal(t, []string{"g role:deputy", "p channel secret_view deny"}, userCasbinRules(t, db, deputy.Id))
 }
 
 // Resetting a user's password, 2FA or passkey lets the operator sign in as that
@@ -1737,7 +1737,9 @@ func TestAdminUserListInviteFields(t *testing.T) {
 		require.NoError(t, common.UnmarshalJsonStr(performAdminUserGet(t, "/api/user/self", tc.viewer), &response))
 		assert.Equal(t, tc.adminRole, response.Data.AdminRole)
 		assert.Equal(t, tc.billingRead, response.Data.Permissions.AdminPermissions[authz.ResourceBilling][authz.ActionRead])
-		assert.Equal(t, tc.billingRead, response.Data.Permissions.AdminPermissions[authz.ResourceRedemption][authz.ActionRead])
+		assert.False(t, response.Data.Permissions.AdminPermissions[authz.ResourceRedemption][authz.ActionRead], "redemption codes stay root only")
+		assert.False(t, response.Data.Permissions.AdminPermissions[authz.ResourcePaymentGateway][authz.ActionRead], "the payment gateway stays root only")
+		assert.True(t, response.Data.Permissions.AdminPermissions[authz.ResourceOption][authz.ActionWrite])
 		assert.True(t, response.Data.Permissions.AdminPermissions[authz.ResourceChannel][authz.ActionRead])
 	}
 	self := performAdminUserGet(t, "/api/user/self", quiet)
@@ -1853,4 +1855,78 @@ func TestManageUserUnlockLogin(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(params), `"was_locked":true`)
 	assert.NotContains(t, string(params), "target_user_id", "the operator is the target")
+}
+
+// The exceptions that keep the two excluded areas excluded stay root's: an
+// admin cannot change any role, edit the permission matrix, create an admin,
+// read or reset root or a peer admin, even with a valid step-up proof.
+func TestAdminsCannotChangeRolesOrThePermissionMatrix(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	initManageUserAuthz(t, db)
+	operator := createQuotaTestOperator(t, db, common.RoleAdminUser)
+	require.NoError(t, model.PublishUserAuthCache(operator.Id))
+	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "admin-exceptions-test")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	proof := func(scope string, context string) string {
+		binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: scope, Context: []byte(context)})
+		require.NoError(t, err)
+		issued, _, err := service.IssueSecurityProof(identity, service.VerificationMethodPassword, binding)
+		require.NoError(t, err)
+		return issued
+	}
+	create := func(name string, role int) model.User {
+		user := model.User{Username: name, Password: "password", Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: name, Email: name + "@example.com"}
+		require.NoError(t, db.Create(&user).Error)
+		return user
+	}
+	member := create("exception-member", common.RoleCommonUser)
+	peer := create("exception-peer", common.RoleAdminUser)
+	root := create("exception-root", common.RoleRootUser)
+	request := func(method, path, body, proof string, params gin.Params, handler gin.HandlerFunc) string {
+		return adminUserRequest(method, path, body, proof, identity, common.RoleAdminUser, params, handler).Body.String()
+	}
+	manage := func(target model.User, action string) string {
+		return request(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":%q}`, target.Id, action),
+			proof(service.VerificationScopeAdminUserManage, fmt.Sprintf(`{"user_id":%d,"action":%q}`, target.Id, action)), nil, ManageUser)
+	}
+
+	for _, tc := range []struct {
+		name, body, message string
+	}{
+		{"promote a member", manage(member, "promote"), "Regular administrators cannot promote other users to administrator"},
+		{"make a member a deputy", manage(member, "set_deputy"), "Regular administrators cannot promote other users to administrator"},
+		{"make a peer a deputy", manage(peer, "set_deputy"), "No permission to update users of same or higher permission level"},
+		{"make a peer a full admin", manage(peer, "set_admin"), "No permission to update users of same or higher permission level"},
+		{"demote a peer", manage(peer, "demote"), "No permission to update users of same or higher permission level"},
+		{"demote root", manage(root, "demote"), "No permission to update users of same or higher permission level"},
+		{"edit the permission matrix of a member", request(http.MethodPut, "/api/user/",
+			fmt.Sprintf(`{"id":%d,"username":%q,"admin_permissions":{"redemption":{"read":true}}}`, member.Id, member.Username),
+			proof(service.VerificationScopeAdminUserUpdate, fmt.Sprintf(`{"user_id":%d}`, member.Id)), nil, UpdateUser), "only root can update admin permissions"},
+		{"grant a peer the payment gateway", request(http.MethodPut, "/api/user/",
+			fmt.Sprintf(`{"id":%d,"username":%q,"admin_permissions":{"payment_gateway":{"read":true}}}`, peer.Id, peer.Username),
+			proof(service.VerificationScopeAdminUserUpdate, fmt.Sprintf(`{"user_id":%d}`, peer.Id)), nil, UpdateUser), "No permission to update users of same or higher permission level"},
+		{"reset root's password", request(http.MethodPut, "/api/user/",
+			fmt.Sprintf(`{"id":%d,"username":%q,"password":"taken-over-123"}`, root.Id, root.Username),
+			proof(service.VerificationScopeAdminUserUpdate, fmt.Sprintf(`{"user_id":%d}`, root.Id)), nil, UpdateUser), "No permission to update users of same or higher permission level"},
+		{"create an admin", request(http.MethodPost, "/api/user/", `{"username":"exception-new-admin","password":"new-admin-123","role":10}`,
+			proof(service.VerificationScopeAdminUserCreate, `{"role":10}`), nil, CreateUser), "Cannot create users with permission level equal to or higher than yourself"},
+		{"create a deputy", request(http.MethodPost, "/api/user/", `{"username":"exception-new-deputy","password":"new-deputy-123","role":10,"admin_role":"deputy"}`,
+			proof(service.VerificationScopeAdminUserCreate, `{"role":10,"admin_role":"deputy"}`), nil, CreateUser), "Cannot create users with permission level equal to or higher than yourself"},
+		{"read root", request(http.MethodGet, "/api/user/:id", "", "", gin.Params{{Key: "id", Value: fmt.Sprint(root.Id)}}, GetUser), "No permission to access users of same or higher level"},
+	} {
+		assert.Contains(t, tc.body, `"success":false`, tc.name)
+		assert.Contains(t, tc.body, tc.message, tc.name)
+	}
+	for _, user := range []model.User{member, peer, root} {
+		var stored model.User
+		require.NoError(t, db.First(&stored, user.Id).Error)
+		assert.Equal(t, user.Role, stored.Role, user.Username)
+		assert.Equal(t, user.Password, stored.Password, user.Username)
+		assert.Empty(t, userCasbinRules(t, db, user.Id), user.Username)
+	}
+	var created int64
+	require.NoError(t, db.Model(&model.User{}).Where("username LIKE ?", "exception-new-%").Count(&created).Error)
+	assert.Zero(t, created)
 }

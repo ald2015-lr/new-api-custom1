@@ -44,3 +44,4 @@ const siteMeta = createSectionMeta<SiteSectionId>({
 export const SITE_SECTION_IDS = siteMeta.sectionIds
 export const SITE_DEFAULT_SECTION = siteMeta.defaultSection
 export const getSiteSectionNavItems = siteMeta.getSectionNavItems
+export const resolveSiteSection = siteMeta.resolveAllowedSection

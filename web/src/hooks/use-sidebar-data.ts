@@ -56,7 +56,6 @@ import {
   ADMIN_PERMISSION_RESOURCES,
 } from '@/lib/admin-permissions'
 import { getModuleAccessFromStatus } from '@/lib/nav-modules'
-import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 /**
@@ -68,7 +67,7 @@ import { useAuthStore } from '@/stores/auth-store'
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
   const { status } = useStatus()
-  const role = useAuthStore((s) => s.auth.user?.role)
+  const user = useAuthStore((s) => s.auth.user)
 
   // The model square lives at /pricing, outside the console. Its header link
   // is hidden below the lg breakpoint, so phones reach it from here. The entry
@@ -81,9 +80,10 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
     ? [{ title: t('Model Square'), url: '/pricing', icon: Store }]
     : []
 
-  // Root always sees the model status page; other users while /api/status
-  // says it is on. `requiredRole` cannot express "root or a switch".
-  const modelStatus: NavItem[] = canViewModelStatus(role, status)
+  // Model audit readers always see the model status page; other users while
+  // /api/status says it is on. `requiredPermission` cannot express "a
+  // permission or a switch".
+  const modelStatus: NavItem[] = canViewModelStatus(user, status)
     ? [{ title: t('Model status'), url: '/model-status', icon: BadgeCheck }]
     : []
 
@@ -209,19 +209,28 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('System Info'),
             url: '/system-info',
             icon: ServerCog,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.OPS,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
           },
           {
             title: t('Plugins'),
             url: '/task-plugins',
             icon: PlugZap,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.PLUGIN,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
           },
           {
             title: t('Request processing'),
             url: '/request-processing',
             icon: Workflow,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.PLUGIN,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
           },
           {
             title: t('Model audit'),
@@ -234,14 +243,20 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
               '/model-audit/alarms',
             ],
             icon: Fingerprint,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.MODEL_AUDIT,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
           },
           {
             title: t('System Settings'),
             url: '/system-settings/site',
             activeUrls: ['/system-settings'],
             icon: Settings,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredPermission: {
+              resource: ADMIN_PERMISSION_RESOURCES.OPTION,
+              action: ADMIN_PERMISSION_ACTIONS.READ,
+            },
             // Model pricing lives in System Settings.
             badge: badges.modelPricing,
           },

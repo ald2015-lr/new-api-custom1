@@ -68,6 +68,9 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 	t.Run("admin options expose defaults without persisting them", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(recorder)
+		// GetOptions lists the billing keys only to a caller allowed to read
+		// system settings; root is allowed everything.
+		ctx.Set("role", common.RoleRootUser)
 		controller.GetOptions(ctx)
 		var response struct {
 			Success bool

@@ -32,6 +32,7 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { AdminPermissionMatrix } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import { createAppQueryClient } from '@/lib/query-client'
 import { ROLE } from '@/lib/roles'
@@ -79,8 +80,13 @@ function serve(answers: ModelsAnswer[], status: Record<string, unknown> = {}) {
   return modelRequests
 }
 
-function signIn(role: number) {
-  useAuthStore.getState().auth.setUser({ id: 2, username: 'someone', role })
+function signIn(role: number, adminPermissions?: AdminPermissionMatrix) {
+  useAuthStore.getState().auth.setUser({
+    id: 2,
+    username: 'someone',
+    role,
+    permissions: { admin_permissions: adminPermissions },
+  })
 }
 
 function newClient() {
@@ -107,12 +113,13 @@ function SearchHarness(props: {
 function renderPage(
   options: {
     role?: number
+    adminPermissions?: AdminPermissionMatrix
     status?: Record<string, unknown>
     client?: QueryClient
     search?: ModelStatusSearch
   } = {}
 ) {
-  signIn(options.role ?? ROLE.USER)
+  signIn(options.role ?? ROLE.USER, options.adminPermissions)
   const client = options.client ?? newClient()
   client.setQueryData(['status'], options.status ?? {})
   const onWrite = vi.fn<(next: ModelStatusSearch) => void>()
@@ -346,7 +353,10 @@ describe('empty list', () => {
 describe('root visibility banner', () => {
   it.each([
     [true, 'Users can see this page.'],
-    [false, 'Only root can see this page now.'],
+    [
+      false,
+      'Only root and administrators with model audit access can see this page now.',
+    ],
   ])('with the user page switch %s root reads "%s"', async (enabled, text) => {
     const status = { fingerprint_public_status_enabled: enabled }
     serve([modelStatus([summary()])], status)
@@ -354,6 +364,31 @@ describe('root visibility banner', () => {
 
     expect(await screen.findByRole('note')).toHaveTextContent(text)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('an admin with model audit read reads the banner like root', async () => {
+    const status = { fingerprint_public_status_enabled: false }
+    serve([modelStatus([summary()])], status)
+    renderPage({
+      role: ROLE.ADMIN,
+      adminPermissions: { model_audit: { read: true } },
+      status,
+    })
+
+    expect(await screen.findByRole('note')).toHaveTextContent(
+      'Only root and administrators with model audit access can see this page now.'
+    )
+  })
+
+  it('an admin without model audit read sees no visibility banner', async () => {
+    serve([modelStatus([summary()])])
+    renderPage({
+      role: ROLE.ADMIN,
+      adminPermissions: { model_audit: { read: false } },
+    })
+    await screen.findByRole('article', { name: 'gpt-5.5' })
+
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
   })
 
   it('a user sees no visibility banner', async () => {

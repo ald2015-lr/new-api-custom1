@@ -26,10 +26,11 @@ import {
   LazyChunkBoundary,
 } from '@/components/lazy-chunk-boundary'
 import { LoadingState } from '@/components/loading-state'
-import { Badge } from '@/components/ui/badge'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { lazyWithRetry } from '@/lib/lazy-with-retry'
 
+import { useCanWriteModelAudit } from './hooks/use-can-write-model-audit'
 import { useCachedOverview } from './hooks/use-model-audit'
 import {
   type ModelAuditSectionId,
@@ -103,6 +104,7 @@ function SetupBadge() {
 
 export function ModelAudit() {
   const { t } = useTranslation()
+  const canWrite = useCanWriteModelAudit()
   const navigate = useNavigate({ from: '/model-audit/$section' })
   const params = route.useParams()
   const section = MODEL_AUDIT_SECTION_IDS.find((id) => id === params.section)
@@ -119,15 +121,19 @@ export function ModelAudit() {
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>
-        <span className='inline-flex min-w-0 items-center gap-2'>
-          <span className='truncate'>{t('Model audit')}</span>
-          <Badge variant='outline' className='shrink-0'>
-            {t('Root')}
-          </Badge>
-        </span>
+        <span className='truncate'>{t('Model audit')}</span>
       </SectionPageLayout.Title>
       <SectionPageLayout.Content>
         <div className='flex flex-col gap-4'>
+          {!canWrite && (
+            <Alert>
+              <AlertDescription>
+                {t(
+                  'You can view model audits but not change them. Changes need Model audit: Edit.'
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
           <Tabs
             value={activeSection}
             onValueChange={(value: string) => {

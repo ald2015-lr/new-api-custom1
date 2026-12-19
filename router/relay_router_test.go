@@ -6418,7 +6418,7 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 	profile := fingerprint.ClientProfiles(nil)[0]
 
 	// The admin routes, called by root with an ops:write access token.
-	rootID, rootToken := createRouterTokenUser(t, model.DB, "fp-diff-root", common.RoleRootUser, "ops:write")
+	rootID, rootToken := createRouterTokenUser(t, model.DB, "fp-diff-root", common.RoleRootUser, "model_audit:write")
 	admin := func(t *testing.T, path, body string) (int64, string) {
 		t.Helper()
 		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))

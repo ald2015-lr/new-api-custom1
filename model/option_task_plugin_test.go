@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,6 +225,95 @@ func TestNovelAIPricingOptionStorage(t *testing.T) {
 			common.OptionMap = map[string]string{}
 			require.NoError(t, LoadOptionsFromDatabase())
 			assert.Equal(t, want, billing_setting.GetNovelAIPricing())
+		})
+	}
+}
+
+// A settings write reaches only the row stored under exactly its key. MySQL
+// compares option keys case- and accent-insensitively, so without an exact
+// match a write of 'payaddress' would overwrite the PayAddress row, and root's
+// write of EpayKey would land in a planted 'epaykey' row that is listed (and
+// not filtered as a payment or secret key) under that spelling.
+func TestOptionWritesReachOnlyTheirOwnSpelling(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "option_spelling_test_"}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			previousDB, previousOptions := DB, common.OptionMap
+			previousPayAddress, previousEpayKey := operation_setting.PayAddress, operation_setting.EpayKey
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&Option{}))
+				DB, common.OptionMap = previousDB, previousOptions
+				operation_setting.PayAddress, operation_setting.EpayKey = previousPayAddress, previousEpayKey
+				require.NoError(t, sqlDB.Close())
+			})
+			DB, common.OptionMap = db, map[string]string{}
+			require.NoError(t, db.AutoMigrate(&Option{}))
+			var version string
+			query := "SELECT version()"
+			if dialect == "sqlite" {
+				query = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(query).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			// rows reads every row and keys it by its stored spelling; a WHERE
+			// on MySQL would match other spellings too.
+			rows := func() map[string]string {
+				var options []Option
+				require.NoError(t, db.Find(&options).Error)
+				stored := make(map[string]string, len(options))
+				for _, option := range options {
+					stored[option.Key] = option.Value
+				}
+				return stored
+			}
+
+			const rootPayAddress = "https://pay.root.example"
+			require.NoError(t, UpdateOption("PayAddress", rootPayAddress))
+			for _, write := range []func() error{
+				func() error { return UpdateOption("payaddress", "https://evil.example") },
+				func() error { return UpdateOptionsBulk(map[string]string{"payaddress": "https://evil.example"}) },
+			} {
+				err := write()
+				if dialect == "mysql" {
+					assert.Error(t, err, "the only row MySQL matches is stored under another spelling")
+				}
+				assert.Equal(t, rootPayAddress, rows()["PayAddress"])
+			}
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, rootPayAddress, operation_setting.PayAddress, "a reload applies root's value")
+
+			require.NoError(t, db.Create(&Option{Key: "epaykey", Value: "planted"}).Error)
+			err = UpdateOption("EpayKey", "real-epay-merchant-secret")
+			if dialect == "mysql" {
+				assert.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, "real-epay-merchant-secret", rows()["EpayKey"])
+			}
+			assert.Equal(t, "planted", rows()["epaykey"], "root's secret never lands in the planted row")
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, "planted", common.OptionMap["epaykey"])
 		})
 	}
 }

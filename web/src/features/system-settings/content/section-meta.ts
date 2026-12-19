@@ -47,3 +47,4 @@ const contentMeta = createSectionMeta<ContentSectionId>({
 export const CONTENT_SECTION_IDS = contentMeta.sectionIds
 export const CONTENT_DEFAULT_SECTION = contentMeta.defaultSection
 export const getContentSectionNavItems = contentMeta.getSectionNavItems
+export const resolveContentSection = contentMeta.resolveAllowedSection

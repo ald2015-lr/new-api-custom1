@@ -112,6 +112,14 @@ var LoginLockoutEnabled = true
 var LoginLockoutMaxFailures = 10
 var LoginLockoutMinutes = 15
 
+// PrivilegedSignInReviewRequired pauses, for accounts with the admin role or
+// higher, OIDC, custom OAuth and WeChat sign-ins and password reset emails.
+// It turns on when an actor below root changes a setting those sign-ins or
+// the reset link trust (identity provider endpoints and secrets, mail
+// delivery, ServerAddress, a custom OAuth provider); only root turns it off,
+// after reviewing those settings.
+var PrivilegedSignInReviewRequired = false
+
 var EmailDomainRestrictionEnabled = false // 是否启用邮箱域名限制
 var EmailAliasRestrictionEnabled = false  // 是否启用邮箱别名限制
 var EmailDomainWhitelist = []string{

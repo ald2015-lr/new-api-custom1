@@ -174,7 +174,9 @@ func TestDashboardAuthRejectsRedisRoleTampering(t *testing.T) {
 			pat, _ := createMiddlewareScopedToken(t, user.Id, 0, "profile:read", "user:read")
 
 			router := gin.New()
-			router.GET("/api/perf-metrics", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+			// The payment gateway is a root-only permission by default: a cached
+			// role must never open it.
+			router.GET("/api/perf-metrics", AdminPermissionAuth(authz.PaymentGatewayRead), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 			router.GET("/api/user/", AdminAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 			showIdentity := func(c *gin.Context) {
 				c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id"), "role": c.GetInt("role")})

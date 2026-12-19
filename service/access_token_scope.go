@@ -13,7 +13,6 @@ import (
 const (
 	AccessTokenGroupPersonal = "personal"
 	AccessTokenGroupAdmin    = "admin"
-	AccessTokenGroupSystem   = "system"
 
 	AccessTokenMaxPerUser        = 20
 	AccessTokenDefaultExpiryDays = 30
@@ -51,7 +50,9 @@ func accessTokenEdit(description string) authz.ActionDefinition {
 
 // accessTokenStaticResources covers dashboard routes that are not guarded by a
 // Casbin permission. Casbin resources come from authz.Catalog() at runtime and
-// must never be duplicated here.
+// must never be duplicated here: the system settings, plugin, operations,
+// model audit and payment gateway scopes are Casbin resources, granted by
+// whoever authz.Can allows.
 var accessTokenStaticResources = []AccessTokenResource{
 	{Resource: "profile", LabelKey: "Profile", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View your profile, groups, and available models."),
@@ -92,18 +93,6 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View groups and prefill groups."),
 		accessTokenEdit("Create, edit, and delete prefill groups."),
 	}},
-	{Resource: "option", LabelKey: "System settings", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
-		accessTokenView("View system settings, custom OAuth providers, and price sync sources."),
-		accessTokenEdit("Change system settings and custom OAuth providers, and sync prices."),
-	}},
-	{Resource: "plugin", LabelKey: "Task plugins", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
-		accessTokenView("View installed task plugins and their settings."),
-		accessTokenEdit("Install, configure, test, and remove task plugins."),
-	}},
-	{Resource: "ops", LabelKey: "Operations", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
-		accessTokenView("View performance, system tasks, and system information."),
-		accessTokenEdit("Run and manage maintenance tasks and performance settings."),
-	}},
 }
 
 // AccessTokenScopeOf is the token scope key for a Casbin permission.
@@ -124,10 +113,11 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 		resources[resource.group] = append(resources[resource.group], resource)
 	}
 	if role >= common.RoleAdminUser {
+		allowed := authz.Capabilities(userID, role)
 		for _, definition := range authz.Catalog() {
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
-				if authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action}) {
+				if allowed[definition.Resource][action.Action] {
 					resource.Actions = append(resource.Actions, action)
 				}
 			}
@@ -136,8 +126,8 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 			}
 		}
 	}
-	groups := make([]AccessTokenCatalogGroup, 0, 3)
-	for _, group := range []string{AccessTokenGroupPersonal, AccessTokenGroupAdmin, AccessTokenGroupSystem} {
+	groups := make([]AccessTokenCatalogGroup, 0, 2)
+	for _, group := range []string{AccessTokenGroupPersonal, AccessTokenGroupAdmin} {
 		if len(resources[group]) > 0 {
 			groups = append(groups, AccessTokenCatalogGroup{Group: group, Resources: resources[group]})
 		}

@@ -46,3 +46,4 @@ const authMeta = createSectionMeta<AuthSectionId>({
 export const AUTH_SECTION_IDS = authMeta.sectionIds
 export const AUTH_DEFAULT_SECTION = authMeta.defaultSection
 export const getAuthSectionNavItems = authMeta.getSectionNavItems
+export const resolveAuthSection = authMeta.resolveAllowedSection

@@ -1050,6 +1050,7 @@ func TestNovelAIPricingOptionAndPricingPage(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)
 				c.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+				c.Set("role", common.RoleRootUser)
 				GetOptions(c)
 				var response struct {
 					Data []model.Option `json:"data"`

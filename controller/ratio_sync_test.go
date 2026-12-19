@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -120,8 +122,8 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 		}
 	}
 	body := map[string]any{"upstreams": []map[string]any{
-		{"id": 1, "name": "Expressions", "base_url": server.URL, "endpoint": "/ratio_config"},
-		{"id": 2, "name": "Legacy", "base_url": server.URL, "endpoint": "/pricing"},
+		{"id": -1, "name": "Expressions", "base_url": server.URL, "endpoint": "/ratio_config"},
+		{"id": -2, "name": "Legacy", "base_url": server.URL, "endpoint": "/pricing"},
 	}}
 	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/channel/fetch_upstream_ratios", body, &response)
 	require.True(t, response.Success, recorder.Body.String())
@@ -132,20 +134,63 @@ func TestPricingSyncCompleteSourcesAndArrayFormats(t *testing.T) {
 	assert.NotContains(t, response.Data.Differences, "sync-already")
 	assert.NotContains(t, response.Data.Differences, "sync-unpriced")
 	assert.NotContains(t, response.Data.Differences, "sync-invalid-expression")
-	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-expression"].Upstreams["Expressions(1)"])
-	assert.NotContains(t, response.Data.Prices["sync-expression"].Upstreams, "Legacy(2)")
-	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-array-expression"].Upstreams["Legacy(2)"])
-	assert.Equal(t, float64(1), response.Data.Prices["sync-token"].Upstreams["Expressions(1)"]["model_ratio"], "unchanged base prices are included for a complete price preview")
-	assert.Equal(t, float64(4), response.Data.Prices["sync-token"].Upstreams["Expressions(1)"]["completion_ratio"])
-	assert.Equal(t, float64(0), response.Data.Prices["sync-token"].Upstreams["Expressions(1)"]["cache_ratio"])
-	assert.Equal(t, float64(0), response.Data.Prices["sync-free"].Upstreams["Legacy(2)"]["model_ratio"])
+	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-expression"].Upstreams["Expressions(-1)"])
+	assert.NotContains(t, response.Data.Prices["sync-expression"].Upstreams, "Legacy(-2)")
+	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-array-expression"].Upstreams["Legacy(-2)"])
+	assert.Equal(t, float64(1), response.Data.Prices["sync-token"].Upstreams["Expressions(-1)"]["model_ratio"], "unchanged base prices are included for a complete price preview")
+	assert.Equal(t, float64(4), response.Data.Prices["sync-token"].Upstreams["Expressions(-1)"]["completion_ratio"])
+	assert.Equal(t, float64(0), response.Data.Prices["sync-token"].Upstreams["Expressions(-1)"]["cache_ratio"])
+	assert.Equal(t, float64(0), response.Data.Prices["sync-free"].Upstreams["Legacy(-2)"]["model_ratio"])
 	assert.NotContains(t, response.Data.Prices, "sync-already")
 	body["include_unchanged"] = true
 	recorder = modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, &response)
 	require.True(t, response.Success, recorder.Body.String())
-	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-already"].Upstreams["Expressions(1)"])
-	assert.NotContains(t, response.Data.Prices["sync-already"].Upstreams, "Legacy(2)")
+	assert.Equal(t, map[string]any{"billing_mode": "tiered_expr", "billing_expr": expression}, response.Data.Prices["sync-already"].Upstreams["Expressions(-1)"])
+	assert.NotContains(t, response.Data.Prices["sync-already"].Upstreams, "Legacy(-2)")
 	assert.NotContains(t, response.Data.Prices, "sync-unpriced")
 	assert.NotContains(t, response.Data.Prices, "sync-invalid-expression")
 	assert.NotContains(t, response.Data.Differences, "sync-already")
+}
+
+// An upstream naming a channel is fetched from the channel's own base URL:
+// the channel key never goes to a base URL the caller chose (option:write
+// must not reveal what channel:secret_view protects).
+func TestFetchUpstreamRatiosSendsChannelKeyOnlyToTheChannelBaseURL(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	// A caller may still name a full endpoint URL of its own; such a fetch
+	// carries no channel key.
+	var attackerKeys atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			attackerKeys.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+	var channelAuthorization atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		channelAuthorization.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer upstream.Close()
+	baseURL := upstream.URL
+	channel := model.Channel{Type: 1, Name: "keyed", Key: "sk-channel-secret", BaseURL: &baseURL, Status: common.ChannelStatusEnabled, Group: "default", Models: "m"}
+	require.NoError(t, db.Create(&channel).Error)
+
+	for _, body := range []map[string]any{
+		{"upstreams": []map[string]any{{"id": channel.Id, "name": "keyed", "base_url": attacker.URL, "endpoint": "openrouter"}}},
+		{"upstreams": []map[string]any{{"id": channel.Id, "name": "keyed", "base_url": attacker.URL, "endpoint": attacker.URL + "/v1/models"}}},
+	} {
+		recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch", body, nil)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	}
+	assert.Equal(t, "Bearer sk-channel-secret", channelAuthorization.Load())
+	assert.Zero(t, attackerKeys.Load(), "the channel key never reaches a caller URL")
+
+	recorder := modelManagementRequest(t, FetchUpstreamRatios, http.MethodPost, "/api/ratio_sync/fetch",
+		map[string]any{"upstreams": []map[string]any{{"id": channel.Id + 1000, "name": "missing", "base_url": attacker.URL, "endpoint": "openrouter"}}}, nil)
+	assert.Contains(t, recorder.Body.String(), "No valid upstream channel")
+	assert.Zero(t, attackerKeys.Load())
 }

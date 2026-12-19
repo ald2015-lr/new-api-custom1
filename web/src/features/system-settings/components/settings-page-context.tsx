@@ -33,12 +33,14 @@ type SettingsPageContextValue = {
   actionsContainer: HTMLDivElement | null
   titleStatusContainer: HTMLSpanElement | null
   suppressSectionHeader: boolean
+  readOnly: boolean
 }
 
 const SettingsPageContext = createContext<SettingsPageContextValue>({
   actionsContainer: null,
   titleStatusContainer: null,
   suppressSectionHeader: false,
+  readOnly: false,
 })
 
 type SettingsPageProviderProps = {
@@ -46,6 +48,12 @@ type SettingsPageProviderProps = {
   titleStatusContainer?: HTMLSpanElement | null
   children: ReactNode
   suppressSectionHeader?: boolean
+  /**
+   * The viewer may read the section but not save it (root unticked the edit
+   * cell): save and reset actions and the section's own change actions are
+   * not offered. The server refuses the writes on its own.
+   */
+  readOnly?: boolean
 }
 
 export function SettingsPageProvider(props: SettingsPageProviderProps) {
@@ -55,6 +63,7 @@ export function SettingsPageProvider(props: SettingsPageProviderProps) {
         actionsContainer: props.actionsContainer,
         titleStatusContainer: props.titleStatusContainer ?? null,
         suppressSectionHeader: props.suppressSectionHeader ?? true,
+        readOnly: props.readOnly ?? false,
       }}
     >
       {props.children}
@@ -64,6 +73,11 @@ export function SettingsPageProvider(props: SettingsPageProviderProps) {
 
 export function useSuppressSettingsSectionHeader() {
   return useContext(SettingsPageContext).suppressSectionHeader
+}
+
+/** Whether the settings page is shown read-only (see SettingsPageProvider). */
+export function useSettingsPageReadOnly() {
+  return useContext(SettingsPageContext).readOnly
 }
 
 type SettingsPageTitleStatusPortalProps = {
@@ -114,9 +128,12 @@ type SettingsPageFormActionsProps = {
 
 export function SettingsPageFormActions(props: SettingsPageFormActionsProps) {
   const { t } = useTranslation()
+  const readOnly = useSettingsPageReadOnly()
   const saveLabel = props.isSaving
     ? (props.savingLabel ?? 'Saving...')
     : (props.saveLabel ?? 'Save Changes')
+
+  if (readOnly) return null
 
   return (
     <SettingsPageActionsPortal>

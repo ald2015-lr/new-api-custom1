@@ -132,198 +132,47 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/subscription/creem/pay":         accessTokenScopeRule("wallet:write"),
 	"POST /api/subscription/waffo-pancake/pay": accessTokenScopeRule("wallet:write"),
 
-	// router/api-router.go: /api/option
-	"GET /api/option/":                                           accessTokenScopeRule("option:read"),
-	"GET /api/option/client_ip":                                  accessTokenScopeRule("option:read"),
-	"GET /api/option/request_policy":                             accessTokenScopeRule("option:read"),
-	"PATCH /api/option/request_policy":                           accessTokenScopeRule("option:write"),
-	"PUT /api/option/":                                           accessTokenScopeRule("option:write"),
-	"PUT /api/option/passkey/domains":                            accessTokenScopeRule("option:write"),
-	"PUT /api/option/invite_abuse":                               accessTokenScopeRule("option:write"),
-	"PUT /api/option/model_square":                               accessTokenScopeRule("option:write"),
-	"POST /api/option/notice/popup":                              accessTokenScopeRule("option:write"),
-	"POST /api/option/notice/image":                              accessTokenScopeRule("option:write"),
-	"GET /api/option/model_pricing":                              accessTokenScopeRule("option:read"),
-	"GET /api/option/model_pricing/issues":                       accessTokenScopeRule("option:read"),
-	"PATCH /api/option/model_pricing":                            accessTokenScopeRule("option:write"),
-	"POST /api/option/model_pricing/convert":                     accessTokenScopeRule("option:read"),
-	"POST /api/option/model_pricing/convert_all":                 accessTokenScopeRule("option:write"),
-	"POST /api/option/model_pricing/preview":                     accessTokenScopeRule("option:read"),
-	"POST /api/option/payment_compliance":                        accessTokenSessionRule,
-	"GET /api/option/channel_affinity_cache":                     accessTokenScopeRule("option:read"),
-	"DELETE /api/option/channel_affinity_cache":                  accessTokenScopeRule("option:write"),
-	"POST /api/option/rest_model_ratio":                          accessTokenScopeRule("option:write"),
-	"GET /api/option/waffo-pancake/catalog":                      accessTokenScopeRule("option:read"),
-	"POST /api/option/waffo-pancake/pair":                        accessTokenScopeRule("option:write"),
-	"POST /api/option/waffo-pancake/save":                        accessTokenScopeRule("option:write"),
-	"POST /api/option/waffo-pancake/subscription-product":        accessTokenScopeRule("option:write"),
-	"GET /api/option/waffo-pancake/subscription-product-options": accessTokenScopeRule("option:read"),
+	// router/api-router.go: /api/option. The other option, custom OAuth,
+	// price sync, performance, system task, system information, plugin and
+	// model audit routes are Casbin-guarded and declare themselves; the
+	// payment compliance confirmation keeps refusing every access token and
+	// also requires payment_gateway:write (router/api-router.go).
+	"POST /api/option/payment_compliance": accessTokenSessionRule,
 
-	// router/api-router.go: /api/custom-oauth-provider, /api/ratio_sync
-	"POST /api/custom-oauth-provider/discovery": accessTokenScopeRule("option:write"),
-	"GET /api/custom-oauth-provider/":           accessTokenScopeRule("option:read"),
-	"GET /api/custom-oauth-provider/:id":        accessTokenScopeRule("option:read"),
-	"POST /api/custom-oauth-provider/":          accessTokenScopeRule("option:write"),
-	"PUT /api/custom-oauth-provider/:id":        accessTokenScopeRule("option:write"),
-	"DELETE /api/custom-oauth-provider/:id":     accessTokenScopeRule("option:write"),
-	"GET /api/ratio_sync/channels":              accessTokenScopeRule("option:read"),
-	"POST /api/ratio_sync/fetch":                accessTokenScopeRule("option:write"),
-
-	// router/api-router.go: /api/performance, /api/system-task, /api/system-info
-	"GET /api/performance/stats":                   accessTokenScopeRule("ops:read"),
-	"DELETE /api/performance/disk_cache":           accessTokenScopeRule("ops:write"),
-	"POST /api/performance/reset_stats":            accessTokenScopeRule("ops:write"),
-	"POST /api/performance/gc":                     accessTokenScopeRule("ops:write"),
-	"GET /api/performance/logs":                    accessTokenScopeRule("ops:read"),
-	"DELETE /api/performance/logs":                 accessTokenScopeRule("ops:write"),
-	"POST /api/system-task/log-cleanup":            accessTokenScopeRule("ops:write"),
-	"GET /api/system-task/list":                    accessTokenScopeRule("ops:read"),
-	"DELETE /api/system-task/history":              accessTokenScopeRule("ops:write"),
-	"GET /api/system-task/current":                 accessTokenScopeRule("ops:read"),
-	"GET /api/system-task/:task_id":                accessTokenScopeRule("ops:read"),
-	"GET /api/system-info/instances":               accessTokenScopeRule("ops:read"),
-	"GET /api/system-info/sync":                    accessTokenScopeRule("ops:read"),
-	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
-	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
-
-	// router/api-router.go: /api/fingerprints/admin (model fingerprint audit)
-	"GET /api/fingerprints/admin/references":               accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/references":              accessTokenScopeRule("ops:write"),
-	"PUT /api/fingerprints/admin/references/:id":           accessTokenScopeRule("ops:write"),
-	"DELETE /api/fingerprints/admin/references/:id":        accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/references/:id/plan":     accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/references/:id/register": accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/runs":                     accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/runs/:id":                 accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/runs/:id/resume":         accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/baselines":                accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/baselines/:id":            accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/batches":                  accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/methods":                  accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/methods/activate":        accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/evals":                    accessTokenScopeRule("ops:read"),
-	// Transparency log administration (dt §9.3). Genesis, key changes and
-	// the evaluation import refuse every access token: a leaked root token
-	// must not be enough for an irreversible or trust-changing step.
-	"GET /api/fingerprints/admin/log/status":                 accessTokenScopeRule("ops:read"),
+	// router/api-router.go: /api/fingerprints/admin. Genesis, key changes and
+	// the evaluation import refuse every access token: a leaked token must
+	// not be enough for an irreversible or trust-changing step. The LINEUP
+	// batch review returns and alters decrypted secret sessions and the
+	// filler spot check returns item text, so only a browser session may
+	// read or decide them. They also require their model_audit permission.
 	"POST /api/fingerprints/admin/log/init":                  accessTokenSessionRule,
-	"POST /api/fingerprints/admin/log/checkpoint":            accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/log/anchor":                accessTokenScopeRule("ops:write"),
 	"POST /api/fingerprints/admin/log/keys":                  accessTokenSessionRule,
-	"POST /api/fingerprints/admin/log/annotations":           accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/batches/lifecycle":         accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/batches/:batch_id/discard": accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/evals/bundle":               accessTokenScopeRule("ops:read"),
 	"POST /api/fingerprints/admin/evals/import":              accessTokenSessionRule,
-	// Passive statistics and token framing (dp §11.2).
-	"GET /api/fingerprints/admin/passive/summary":              accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/passive/alarms":               accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/passive/runtime":              accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/references/:id/framing":       accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/references/:id/framing/plan": accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/references/:id/framing":      accessTokenScopeRule("ops:write"),
-	// End-to-end audits and audit accounts (dx §4.2).
-	"GET /api/fingerprints/admin/e2e":                        accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/audit-accounts":             accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/audit-accounts":            accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-accounts/:id/rotate": accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-accounts/:id/retire": accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-accounts/:id/check":  accessTokenScopeRule("ops:write"),
-	// Audit runner (dr §18). The LINEUP batch review returns and alters
-	// decrypted secret sessions, so it refuses every access token.
-	"GET /api/fingerprints/admin/audit-targets":                          accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/audit-targets":                         accessTokenScopeRule("ops:write"),
-	"PUT /api/fingerprints/admin/audit-targets/:id":                      accessTokenScopeRule("ops:write"),
-	"DELETE /api/fingerprints/admin/audit-targets/:id":                   accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-targets/:id/audit":               accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-targets/:id/confirm":             accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-targets/:id/channel-diagnosis":   accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/audit-targets/:id/channels":             accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/target-suggestions":                     accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/runs/:id/cancel":                       accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/runs/:id/requests":                      accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/model-status":                           accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/incidents":                              accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/incidents/:id":                          accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/incidents/:id/actions":                 accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/incidents/:id/resolve":                 accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/budget":                                 accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/baselines/:id/drift":                   accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/baselines/:id/derive-fc-empty-invalid": accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/references/:id/lineup-pool/plan":       accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/references/:id/lineup-pool":            accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/batches/:batch_id/review":               accessTokenSessionRule,
-	"POST /api/fingerprints/admin/batches/:batch_id/review":              accessTokenSessionRule,
-	// Filler corpora: the spot check returns item text, so only a root
-	// browser session may read or decide it.
-	"POST /api/fingerprints/admin/references/:id/filler-pool/plan": accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/references/:id/filler-pool":      accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/fillers":                          accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/fillers/:corpus_id/review":        accessTokenSessionRule,
-	"POST /api/fingerprints/admin/fillers/:corpus_id/review":       accessTokenSessionRule,
-	"POST /api/fingerprints/admin/fillers/:corpus_id/retire":       accessTokenScopeRule("ops:write"),
-	// System overview (ds §4.1).
-	"GET /api/fingerprints/admin/status": accessTokenScopeRule("ops:read"),
-	// Simpler setup and quick checks (controller/fingerprint_easy.go).
-	"GET /api/fingerprints/admin/vendor-keys":                 accessTokenScopeRule("ops:read"),
-	"PUT /api/fingerprints/admin/vendor-keys/:source":         accessTokenScopeRule("ops:write"),
-	"DELETE /api/fingerprints/admin/vendor-keys/:source":      accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/vendor-keys/:source/check":  accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/site-models":                 accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/audit-targets/bulk":         accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-targets/bulk-update":  accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/audit-targets/enable-ready": accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/catalog/models":              accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/quick-setup/propose":        accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/quick-setup/apply":          accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/quick-setup/register":       accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/registration-queue":          accessTokenScopeRule("ops:read"),
-	"DELETE /api/fingerprints/admin/registration-queue/:id":   accessTokenScopeRule("ops:write"),
-	"GET /api/fingerprints/admin/setup":                       accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/quick-checks":                accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/quick-checks/latest":         accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/admin/quick-checks/:id":            accessTokenScopeRule("ops:read"),
-	"POST /api/fingerprints/admin/quick-checks/estimate":      accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/quick-checks":               accessTokenScopeRule("ops:write"),
-	"POST /api/fingerprints/admin/quick-checks/:id/cancel":    accessTokenScopeRule("ops:write"),
+	"GET /api/fingerprints/admin/batches/:batch_id/review":   accessTokenSessionRule,
+	"POST /api/fingerprints/admin/batches/:batch_id/review":  accessTokenSessionRule,
+	"GET /api/fingerprints/admin/fillers/:corpus_id/review":  accessTokenSessionRule,
+	"POST /api/fingerprints/admin/fillers/:corpus_id/review": accessTokenSessionRule,
 
 	// router/api-router.go: /api/fingerprints/log (dt §9.1). These rules
 	// apply only while the log is not public: FingerprintPublicLog then
-	// falls back to RootAuth.
-	"GET /api/fingerprints/log/checkpoint":        accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/checkpoints":       accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/checkpoints/:size": accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/entries":           accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/entries/:index":    accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/proof/inclusion":   accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/proof/consistency": accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/anchors":           accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/anchors/:id/ots":   accessTokenScopeRule("ops:read"),
-	"GET /api/fingerprints/log/pubkeys":           accessTokenScopeRule("ops:read"),
+	// requires model_audit:read.
+	"GET /api/fingerprints/log/checkpoint":        accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/checkpoints":       accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/checkpoints/:size": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/entries":           accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/entries/:index":    accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/proof/inclusion":   accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/proof/consistency": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/anchors":           accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/anchors/:id/ots":   accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
+	"GET /api/fingerprints/log/pubkeys":           accessTokenScopeRule(service.AccessTokenScopeOf(authz.ModelAuditRead)),
 	// The model status summary (FingerprintPublicStatus): signed-in users
-	// while the page is open to them, root otherwise; read like the
-	// caller's own model list.
+	// while the page is open to them, admins with model_audit:read otherwise;
+	// read like the caller's own model list.
 	"GET /api/fingerprints/models": accessTokenScopeRule("profile:read"),
 
-	// router/api-router.go: /api/plugin/task
-	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),
-	"POST /api/plugin/task":                          accessTokenScopeRule("plugin:write"),
-	"PUT /api/plugin/task":                           accessTokenScopeRule("plugin:write"),
-	"GET /api/plugin/task/runtime/status":            accessTokenScopeRule("plugin:read"),
-	"GET /api/plugin/task/marketplace/sources":       accessTokenScopeRule("plugin:read"),
-	"PUT /api/plugin/task/marketplace/sources":       accessTokenScopeRule("plugin:write"),
-	"GET /api/plugin/task/:key":                      accessTokenScopeRule("plugin:read"),
-	"GET /api/plugin/task/:key/icon":                 accessTokenScopeRule("plugin:read"),
-	"GET /api/plugin/task/:key/versions":             accessTokenScopeRule("plugin:read"),
-	"POST /api/plugin/task/:key/activate":            accessTokenScopeRule("plugin:write"),
-	"POST /api/plugin/task/:key/status":              accessTokenScopeRule("plugin:write"),
-	"POST /api/plugin/task/:key/dryrun":              accessTokenScopeRule("plugin:write"),
-	"DELETE /api/plugin/task/:key/versions/:version": accessTokenScopeRule("plugin:write"),
-	// router/api-router.go: /api/request_plugin
-	"PUT /api/request_plugin/instances": accessTokenScopeRule("plugin:write"),
-	"POST /api/request_plugin/dry_run":  accessTokenScopeRule("plugin:write"),
-
-	// router/channel-router.go: the key route is RootAuth, not Casbin-guarded.
+	// router/channel-router.go: the key route keeps its own scope rule; it is
+	// guarded by RequirePermission(channel:secret_view) and the step-up.
 	"POST /api/channel/:id/key": accessTokenScopeRule(service.AccessTokenScopeOf(authz.ChannelSecretView)),
 
 	// router/authz-router.go

@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { PrivilegedSignInReviewNotice } from '../components/privileged-sign-in-review-notice'
 import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
@@ -62,25 +63,28 @@ const OPERATIONS_SECTIONS = [
     id: 'email',
     titleKey: 'Email & Notifications',
     build: (settings: OperationsSettings) => (
-      <EmailSettingsSection
-        defaultValues={{
-          QuotaRemindEnabled: settings.QuotaRemindEnabled,
-          QuotaRemindThreshold: settings.QuotaRemindThreshold,
-          EmailProvider: settings.EmailProvider,
-          ResendApiKey: settings.ResendApiKey,
-          ResendKeyConfigured: settings.ResendKeyConfigured,
-          ResendFrom: settings.ResendFrom,
-          SMTPServer: settings.SMTPServer,
-          SMTPPort: settings.SMTPPort,
-          SMTPAccount: settings.SMTPAccount,
-          SMTPFrom: settings.SMTPFrom,
-          SMTPToken: settings.SMTPToken,
-          SMTPSSLEnabled: settings.SMTPSSLEnabled,
-          SMTPStartTLSEnabled: settings.SMTPStartTLSEnabled,
-          SMTPInsecureSkipVerify: settings.SMTPInsecureSkipVerify,
-          SMTPForceAuthLogin: settings.SMTPForceAuthLogin,
-        }}
-      />
+      <>
+        <PrivilegedSignInReviewNotice />
+        <EmailSettingsSection
+          defaultValues={{
+            QuotaRemindEnabled: settings.QuotaRemindEnabled,
+            QuotaRemindThreshold: settings.QuotaRemindThreshold,
+            EmailProvider: settings.EmailProvider,
+            ResendApiKey: settings.ResendApiKey,
+            ResendKeyConfigured: settings.ResendKeyConfigured,
+            ResendFrom: settings.ResendFrom,
+            SMTPServer: settings.SMTPServer,
+            SMTPPort: settings.SMTPPort,
+            SMTPAccount: settings.SMTPAccount,
+            SMTPFrom: settings.SMTPFrom,
+            SMTPToken: settings.SMTPToken,
+            SMTPSSLEnabled: settings.SMTPSSLEnabled,
+            SMTPStartTLSEnabled: settings.SMTPStartTLSEnabled,
+            SMTPInsecureSkipVerify: settings.SMTPInsecureSkipVerify,
+            SMTPForceAuthLogin: settings.SMTPForceAuthLogin,
+          }}
+        />
+      </>
     ),
   },
   {

@@ -57,10 +57,16 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { formatTimestampRelative, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   deleteStaleSystemInstance,
@@ -327,7 +333,8 @@ type SystemInstancesTableProps = {
   sync?: NodeSync
   deletingNodeName: string | null
   isDeletingInstance: boolean
-  onDeleteStaleInstance: (instance: SystemInstance) => void
+  /** Left out without ops:write: stale rows offer no delete button. */
+  onDeleteStaleInstance?: (instance: SystemInstance) => void
 }
 
 function SystemInstancesList(props: SystemInstancesTableProps) {
@@ -546,7 +553,8 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                   )}
                 </TableCell>
                 <TableCell className='py-2.5 pr-4 text-right align-middle'>
-                  {instance.status === 'stale' ? (
+                  {instance.status === 'stale' &&
+                  props.onDeleteStaleInstance ? (
                     <TooltipProvider delay={100}>
                       <Tooltip>
                         <TooltipTrigger
@@ -556,7 +564,7 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                               variant='destructive'
                               size='icon-xs'
                               onClick={() =>
-                                props.onDeleteStaleInstance(instance)
+                                props.onDeleteStaleInstance?.(instance)
                               }
                               disabled={
                                 props.isDeletingInstance ||
@@ -595,6 +603,13 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
 
 export function SystemInstancesPanel() {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
+  // Deleting stale instance rows needs ops:write; viewing needs ops:read.
+  const canDelete = holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.OPS,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const queryClient = useQueryClient()
   const [deleteTarget, setDeleteTarget] = useState<SystemInstance | null>(null)
   const [deleteAllConfirmOpen, setDeleteAllConfirmOpen] = useState(false)
@@ -726,7 +741,7 @@ export function SystemInstancesPanel() {
           isDeletingInstance={
             isMutatingInstance || deleteStaleInstancesMutation.isPending
           }
-          onDeleteStaleInstance={setDeleteTarget}
+          onDeleteStaleInstance={canDelete ? setDeleteTarget : undefined}
         />
       </div>
     )
@@ -757,7 +772,7 @@ export function SystemInstancesPanel() {
                 seconds: INSTANCE_POLL_INTERVAL_MS / 1000,
               })}
             </span>
-            {hasStaleInstances ? (
+            {hasStaleInstances && canDelete ? (
               <Button
                 type='button'
                 variant='destructive'

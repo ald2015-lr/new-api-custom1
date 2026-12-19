@@ -43,3 +43,4 @@ const securityMeta = createSectionMeta<SecuritySectionId>({
 export const SECURITY_SECTION_IDS = securityMeta.sectionIds
 export const SECURITY_DEFAULT_SECTION = securityMeta.defaultSection
 export const getSecuritySectionNavItems = securityMeta.getSectionNavItems
+export const resolveSecuritySection = securityMeta.resolveAllowedSection

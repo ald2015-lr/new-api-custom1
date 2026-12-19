@@ -54,6 +54,7 @@ import {
   getTaskPlugin,
   getTaskPluginVersions,
 } from '../api'
+import { useCanManagePlugins } from '../hooks/use-can-manage-plugins'
 import { toastPluginChange } from '../lib/plugin-change-toast'
 import { localizedPluginName } from '../lib/plugin-name'
 import { resolvePluginParts } from '../lib/plugin-parts'
@@ -87,6 +88,7 @@ export function PluginDetailSheet(props: PluginDetailSheetProps) {
 
 function PluginDetailContent(props: { plugin: TaskPluginListItem }) {
   const { t, i18n } = useTranslation()
+  const canManage = useCanManagePlugins()
   const queryClient = useQueryClient()
   const key = props.plugin?.meta.key ?? ''
   const [activeTab, setActiveTab] = useState('overview')
@@ -336,15 +338,21 @@ function PluginDetailContent(props: { plugin: TaskPluginListItem }) {
                       {version.active ? <Badge>{t('Active')}</Badge> : '—'}
                     </TableCell>
                     <TableCell className='text-right'>
-                      <Button
-                        size='sm'
-                        variant='outline'
-                        disabled={version.active || activateMutation.isPending}
-                        onClick={() => activateMutation.mutate(version.version)}
-                      >
-                        <RotateCcw />
-                        {t('Activate / Roll back')}
-                      </Button>
+                      {canManage ? (
+                        <Button
+                          size='sm'
+                          variant='outline'
+                          disabled={
+                            version.active || activateMutation.isPending
+                          }
+                          onClick={() =>
+                            activateMutation.mutate(version.version)
+                          }
+                        >
+                          <RotateCcw />
+                          {t('Activate / Roll back')}
+                        </Button>
+                      ) : null}
                     </TableCell>
                   </TableRow>
                 ))}

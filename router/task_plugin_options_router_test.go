@@ -2,54 +2,51 @@ package router
 
 import (
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/controller"
-	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
-	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-func TestGetTaskPluginOptionsAdminForbiddenRootAllowed(t *testing.T) {
-	wasMaster := common.IsMasterNode
-	common.IsMasterNode = true
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
-	require.NoError(t, authz.Init(db))
-	t.Cleanup(func() { common.IsMasterNode = wasMaster })
-
-	gin.SetMode(gin.TestMode)
-	for _, testCase := range []struct {
-		name       string
-		id         int
-		role       int
-		wantStatus int
+// The plugin options and request processing instances are read by channel
+// editors (task_plugin.bind, an admin default root can turn off) and by the
+// Request processing page (plugin:read): either permission opens them, so
+// an admin root left on Plugins but took Bind task plugins from still sees
+// the page whose instances they may change.
+func TestPluginOptionReadsFollowBindOrPluginRead(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	engine := newAccessTokenScopeTestEngine(t)
+	session := func(name string, permissions authz.PermissionsMap) string {
+		token := routerSessionToken(t, db, name, common.RoleAdminUser)
+		if permissions != nil {
+			var id int
+			require.NoError(t, db.Model(&model.User{}).Where("username = ?", name).Select("id").Scan(&id).Error)
+			require.NoError(t, authz.SetUserPermissions(id, permissions))
+		}
+		return token
+	}
+	noBind := authz.PermissionsMap{authz.ResourceTaskPlugin: {authz.ActionBind: false}}
+	noPluginRead := authz.PermissionsMap{authz.ResourcePlugin: {authz.ActionRead: false}}
+	neither := authz.PermissionsMap{authz.ResourceTaskPlugin: {authz.ActionBind: false}, authz.ResourcePlugin: {authz.ActionRead: false}}
+	callers := []struct {
+		name  string
+		token string
+		want  int
 	}{
-		{name: "admin", id: 2, role: common.RoleAdminUser, wantStatus: http.StatusForbidden},
-		{name: "root", id: 1, role: common.RoleRootUser, wantStatus: http.StatusOK},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			context, _ := gin.CreateTestContext(recorder)
-			context.Request = httptest.NewRequest(http.MethodGet, "/api/task_plugin_options", nil)
-			context.Set("id", testCase.id)
-			context.Set("role", testCase.role)
-			middleware.RequirePermission(authz.TaskPluginBind)(context)
-			if !context.IsAborted() {
-				controller.GetTaskPluginOptions(context)
-			}
-			assert.Equal(t, testCase.wantStatus, recorder.Code)
-		})
+		{"admin", session("plugin-reads-admin", nil), http.StatusOK},
+		{"admin without bind", session("plugin-reads-no-bind", noBind), http.StatusOK},
+		{"admin without plugin read", session("plugin-reads-no-plugin", noPluginRead), http.StatusOK},
+		{"admin without bind and plugin read", session("plugin-reads-neither", neither), http.StatusForbidden},
+		{"root", routerSessionToken(t, db, "plugin-reads-root", common.RoleRootUser), http.StatusOK},
+	}
+
+	for _, path := range []string{"/api/task_plugin_options", "/api/request_plugin/instances"} {
+		for _, caller := range callers {
+			response := routerRequest(engine, http.MethodGet, path, caller.token)
+			assert.Equal(t, caller.want, response.Code, "%s %s: %s", path, caller.name, response.Body.String())
+		}
 	}
 }

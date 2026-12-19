@@ -43,10 +43,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 type ServerLogInfo = {
   enabled: boolean
@@ -76,6 +82,13 @@ function formatBytes(bytes: number, decimals = 2): string {
  */
 export function ServerLogFiles() {
   const { t } = useTranslation()
+  // Maintenance actions need ops:write; listing the files needs ops:read.
+  const user = useAuthStore((s) => s.auth.user)
+  const canRunActions = holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.OPS,
+    ADMIN_PERMISSION_ACTIONS.WRITE
+  )
   const titleId = useId()
   const [serverLogInfo, setServerLogInfo] = useState<ServerLogInfo | null>(null)
   const [serverLogCleanupMode, setServerLogCleanupMode] = useState('by_count')
@@ -184,99 +197,101 @@ export function ServerLogFiles() {
               </div>
             </div>
 
-            <div className='flex flex-wrap items-end gap-3'>
-              <div className='grid gap-1.5'>
-                <Label className='text-xs'>{t('Cleanup Mode')}</Label>
-                <Select
-                  items={[
-                    { value: 'by_count', label: t('Retain last N files') },
-                    { value: 'by_days', label: t('Retain last N days') },
-                  ]}
-                  value={serverLogCleanupMode}
-                  onValueChange={(value) =>
-                    value !== null && setServerLogCleanupMode(value)
-                  }
-                >
-                  <SelectTrigger className='w-[160px]'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectGroup>
-                      <SelectItem value='by_count'>
-                        {t('Retain last N files')}
-                      </SelectItem>
-                      <SelectItem value='by_days'>
-                        {t('Retain last N days')}
-                      </SelectItem>
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+            {canRunActions && (
+              <div className='flex flex-wrap items-end gap-3'>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>{t('Cleanup Mode')}</Label>
+                  <Select
+                    items={[
+                      { value: 'by_count', label: t('Retain last N files') },
+                      { value: 'by_days', label: t('Retain last N days') },
+                    ]}
+                    value={serverLogCleanupMode}
+                    onValueChange={(value) =>
+                      value !== null && setServerLogCleanupMode(value)
+                    }
+                  >
+                    <SelectTrigger className='w-[160px]'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        <SelectItem value='by_count'>
+                          {t('Retain last N files')}
+                        </SelectItem>
+                        <SelectItem value='by_days'>
+                          {t('Retain last N days')}
+                        </SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className='grid gap-1.5'>
+                  <Label className='text-xs'>
+                    {serverLogCleanupMode === 'by_count'
+                      ? t('Files to Retain')
+                      : t('Days to Retain')}
+                  </Label>
+                  <Input
+                    type='number'
+                    min={1}
+                    max={serverLogCleanupMode === 'by_count' ? 1000 : 3650}
+                    value={serverLogCleanupValue}
+                    onChange={(event) =>
+                      setServerLogCleanupValue(Number(event.target.value))
+                    }
+                    className='w-[120px]'
+                  />
+                </div>
+                <AlertDialog>
+                  <AlertDialogTrigger
+                    render={
+                      <Button
+                        type='button'
+                        variant='destructive'
+                        size='sm'
+                        disabled={serverLogCleanupLoading}
+                      />
+                    }
+                  >
+                    {serverLogCleanupLoading
+                      ? t('Cleaning...')
+                      : t('Clean Up Log Files')}
+                  </AlertDialogTrigger>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>
+                        {t('Confirm log file cleanup?')}
+                      </AlertDialogTitle>
+                      <AlertDialogDescription>
+                        {serverLogCleanupMode === 'by_count'
+                          ? t(
+                              'Only the last {{value}} log files will be retained; the rest will be deleted.',
+                              {
+                                value: serverLogCleanupValue,
+                              }
+                            )
+                          : t(
+                              'Log files older than {{value}} days will be deleted.',
+                              {
+                                value: serverLogCleanupValue,
+                              }
+                            )}
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
+                      <AlertDialogAction
+                        variant='destructive'
+                        onClick={cleanupServerLogFiles}
+                      >
+                        {t('Confirm Cleanup')}
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
               </div>
-              <div className='grid gap-1.5'>
-                <Label className='text-xs'>
-                  {serverLogCleanupMode === 'by_count'
-                    ? t('Files to Retain')
-                    : t('Days to Retain')}
-                </Label>
-                <Input
-                  type='number'
-                  min={1}
-                  max={serverLogCleanupMode === 'by_count' ? 1000 : 3650}
-                  value={serverLogCleanupValue}
-                  onChange={(event) =>
-                    setServerLogCleanupValue(Number(event.target.value))
-                  }
-                  className='w-[120px]'
-                />
-              </div>
-              <AlertDialog>
-                <AlertDialogTrigger
-                  render={
-                    <Button
-                      type='button'
-                      variant='destructive'
-                      size='sm'
-                      disabled={serverLogCleanupLoading}
-                    />
-                  }
-                >
-                  {serverLogCleanupLoading
-                    ? t('Cleaning...')
-                    : t('Clean Up Log Files')}
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>
-                      {t('Confirm log file cleanup?')}
-                    </AlertDialogTitle>
-                    <AlertDialogDescription>
-                      {serverLogCleanupMode === 'by_count'
-                        ? t(
-                            'Only the last {{value}} log files will be retained; the rest will be deleted.',
-                            {
-                              value: serverLogCleanupValue,
-                            }
-                          )
-                        : t(
-                            'Log files older than {{value}} days will be deleted.',
-                            {
-                              value: serverLogCleanupValue,
-                            }
-                          )}
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-                    <AlertDialogAction
-                      variant='destructive'
-                      onClick={cleanupServerLogFiles}
-                    >
-                      {t('Confirm Cleanup')}
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
-            </div>
+            )}
           </div>
         ) : (
           <Alert>
