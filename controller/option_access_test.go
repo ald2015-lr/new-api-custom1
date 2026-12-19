@@ -104,8 +104,11 @@ func TestGetOptionsHidesPaymentGatewayKeysFromAdmins(t *testing.T) {
 	admin := listedOptions(t, optionTestAdmin, common.RoleAdminUser)
 	for _, key := range []string{"SystemName", "ServerAddress", "oidc.well_known", "fingerprint_setting.enabled", "TaskPluginEnabled",
 		"payment_setting.compliance_confirmed", "payment_setting.compliance_terms_version", "QuotaForNewUser", "ModelRatio", "CompletionRatioMeta",
-		// The System Notice editor and its popup block.
-		"Notice", "console_setting.notice_popup_enabled", "console_setting.notice_popup_revision", "console_setting.notice_popup_published_at"} {
+		// The System Notice editor and its popup block, and the announcements
+		// page with its length limit and popup state.
+		"Notice", "console_setting.notice_popup_enabled", "console_setting.notice_popup_revision", "console_setting.notice_popup_published_at",
+		"console_setting.announcement_max_length", "console_setting.notice_popup_source", "console_setting.notice_popup_content",
+		"console_setting.notice_popup_announcement_id"} {
 		assert.Contains(t, admin, key)
 	}
 	root := listedOptions(t, optionTestRoot, common.RoleRootUser)

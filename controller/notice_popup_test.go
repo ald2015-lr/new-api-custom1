@@ -73,6 +73,8 @@ func setupNoticePopupTest(t *testing.T) *gorm.DB {
 	common.OptionMap = map[string]string{}
 	cs := console_setting.GetConsoleSetting()
 	cs.NoticePopupEnabled, cs.NoticePopupRevision, cs.NoticePopupPublishedAt = false, 0, 0
+	cs.NoticePopupSource, cs.NoticePopupContent, cs.NoticePopupAnnouncementId = "", "", 0
+	cs.Announcements, cs.AnnouncementMaxLength = "", 2000
 	return db
 }
 
@@ -129,6 +131,43 @@ func publishNoticePopup(t *testing.T, notice string) noticePopupPublished {
 	return response.Data
 }
 
+func publishAnnouncementPopup(t *testing.T, id int64) noticePopupPublished {
+	t.Helper()
+	recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/popup", fmt.Appendf(nil, `{"announcement_id":%d}`, id))
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	response := decodeNoticePopup[noticePopupPublished](t, recorder)
+	require.True(t, response.Success, recorder.Body.String())
+	return response.Data
+}
+
+// saveAnnouncements stores the announcement list without the checks of
+// PUT /api/option/.
+func saveAnnouncements(t *testing.T, items ...map[string]any) {
+	t.Helper()
+	encoded, err := common.Marshal(items)
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateOption(announcementsOptionKey, string(encoded)))
+}
+
+func putNoticeOption(t *testing.T, key string, value any) noticePopupEnvelope[any] {
+	t.Helper()
+	body, err := common.Marshal(map[string]any{"key": key, "value": value})
+	require.NoError(t, err)
+	recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPut, "/api/option/", body)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	return decodeNoticePopup[any](t, recorder)
+}
+
+func lastNoticePopupPublishAudit(t *testing.T) string {
+	t.Helper()
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "notice_popup.publish").Order("id desc").First(&audit).Error)
+	require.NotNil(t, audit.Other.Op)
+	params, err := common.Marshal(audit.Other.Op.Params)
+	require.NoError(t, err)
+	return string(params)
+}
+
 func acknowledgeNoticePopup(t *testing.T, userID int, revision int64) (recorded bool) {
 	t.Helper()
 	recorder := noticePopupRequest(t, userID, http.MethodPost, "/api/user/notice_popup/ack", fmt.Appendf(nil, `{"revision":%d}`, revision))
@@ -183,10 +222,13 @@ func TestPublishNoticePopup(t *testing.T) {
 		assert.Equal(t, published.Revision, cs.NoticePopupRevision)
 		assert.Equal(t, published.PublishedAt, cs.NoticePopupPublishedAt)
 		assert.Equal(t, map[string]string{
-			"Notice":                        notice,
-			noticePopupEnabledOptionKey:     "true",
-			noticePopupRevisionOptionKey:    strconv.FormatInt(published.Revision, 10),
-			noticePopupPublishedAtOptionKey: strconv.FormatInt(published.PublishedAt, 10),
+			"Notice":                           notice,
+			noticePopupEnabledOptionKey:        "true",
+			noticePopupRevisionOptionKey:       strconv.FormatInt(published.Revision, 10),
+			noticePopupPublishedAtOptionKey:    strconv.FormatInt(published.PublishedAt, 10),
+			noticePopupSourceOptionKey:         "",
+			noticePopupContentOptionKey:        "",
+			noticePopupAnnouncementIdOptionKey: "0",
 		}, storedNoticeOptions(t, db))
 
 		// One specific row replaces the generic option.update rows.
@@ -198,7 +240,7 @@ func TestPublishNoticePopup(t *testing.T) {
 		require.NotNil(t, audits[0].Other.Op)
 		params, err := common.Marshal(audits[0].Other.Op.Params)
 		require.NoError(t, err)
-		assert.JSONEq(t, fmt.Sprintf(`{"revision":%d}`, published.Revision), string(params))
+		assert.JSONEq(t, fmt.Sprintf(`{"revision":%d,"source":"notice"}`, published.Revision), string(params))
 	})
 
 	t.Run("revision stays distinct after a skewed stored revision", func(t *testing.T) {
@@ -230,18 +272,32 @@ func TestPublishNoticePopup(t *testing.T) {
 
 func TestUpdateOptionRefusesNoticePopupRevisionKeys(t *testing.T) {
 	db := setupNoticePopupTest(t)
+	// Publishing puts the keys in the option map, as they always are on a
+	// running server, so another spelling of one is recognized.
 	published := publishNoticePopup(t, "notice")
 
-	for _, key := range []string{noticePopupRevisionOptionKey, noticePopupPublishedAtOptionKey} {
-		t.Run(key, func(t *testing.T) {
-			before := storedNoticeOptions(t, db)[key]
-			recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPut, "/api/option/", fmt.Appendf(nil, `{"key":%q,"value":"1"}`, key))
+	for _, tc := range []struct {
+		key, messageKey string
+		status          int
+	}{
+		{noticePopupRevisionOptionKey, "The popup revision is set by publishing the notice", http.StatusOK},
+		{noticePopupPublishedAtOptionKey, "The popup revision is set by publishing the notice", http.StatusOK},
+		{noticePopupSourceOptionKey, "The popup source and content are set by publishing a popup", http.StatusOK},
+		{noticePopupContentOptionKey, "The popup source and content are set by publishing a popup", http.StatusOK},
+		{noticePopupAnnouncementIdOptionKey, "The popup source and content are set by publishing a popup", http.StatusOK},
+		{"console_setting.Notice_Popup_Source", "Setting keys must match the setting name exactly", http.StatusBadRequest},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			before := storedNoticeOptions(t, db)
+			recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPut, "/api/option/", fmt.Appendf(nil, `{"key":%q,"value":"1"}`, tc.key))
+			assert.Equal(t, tc.status, recorder.Code)
 			response := decodeNoticePopup[any](t, recorder)
 			assert.False(t, response.Success)
-			assert.Equal(t, "The popup revision is set by publishing the notice", response.MessageKey)
-			assert.Equal(t, before, storedNoticeOptions(t, db)[key])
+			assert.Equal(t, tc.messageKey, response.MessageKey)
+			assert.Equal(t, before, storedNoticeOptions(t, db), "nothing is stored")
 		})
 	}
+	assert.Empty(t, console_setting.GetConsoleSetting().NoticePopupSource)
 	assert.Equal(t, published.Revision, console_setting.GetConsoleSetting().NoticePopupRevision)
 	assert.Equal(t, published.PublishedAt, console_setting.GetConsoleSetting().NoticePopupPublishedAt)
 
@@ -250,6 +306,165 @@ func TestUpdateOptionRefusesNoticePopupRevisionKeys(t *testing.T) {
 		assert.True(t, decodeNoticePopup[any](t, recorder).Success, recorder.Body.String())
 		assert.False(t, console_setting.GetConsoleSetting().NoticePopupEnabled)
 		assert.Equal(t, "false", storedNoticeOptions(t, db)[noticePopupEnabledOptionKey])
+	})
+}
+
+func TestPublishAnnouncementPopup(t *testing.T) {
+	db := setupNoticePopupTest(t)
+	const notice = "## System Notice"
+	publishNoticePopup(t, notice)
+	snapshot := "## 新模型上线\n\n[![bench](/api/notice/image/x.png)](/api/notice/image/x.png)"
+	saveAnnouncements(t,
+		map[string]any{"id": 5, "content": "an older announcement"},
+		map[string]any{"id": 3, "content": snapshot},
+		map[string]any{"id": 4, "content": " \n\t"},
+	)
+
+	t.Run("publishes a snapshot of the saved announcement", func(t *testing.T) {
+		before := console_setting.GetConsoleSetting().NoticePopupRevision
+		published := publishAnnouncementPopup(t, 3)
+		assert.Greater(t, published.Revision, before)
+		assert.Equal(t, noticePopupVersion(snapshot), published.Version)
+		stored := storedNoticeOptions(t, db)
+		assert.Equal(t, notice, stored["Notice"], "the System Notice is left as is")
+		assert.Equal(t, "announcement", stored[noticePopupSourceOptionKey])
+		assert.Equal(t, snapshot, stored[noticePopupContentOptionKey])
+		assert.Equal(t, "3", stored[noticePopupAnnouncementIdOptionKey])
+		assert.Equal(t, "true", stored[noticePopupEnabledOptionKey])
+		assert.Equal(t, strconv.FormatInt(published.Revision, 10), stored[noticePopupRevisionOptionKey])
+		assert.JSONEq(t, fmt.Sprintf(`{"revision":%d,"source":"announcement","announcement_id":3}`, published.Revision), lastNoticePopupPublishAudit(t))
+
+		status := decodeNoticePopup[map[string]any](t, noticePopupRequest(t, 0, http.MethodGet, "/api/status", nil))
+		require.True(t, status.Success)
+		assert.Equal(t, map[string]any{
+			"revision": float64(published.Revision), "published_at": float64(published.PublishedAt), "version": published.Version,
+		}, status.Data["notice_popup"])
+		served := decodeNoticePopup[noticePopupContent](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup", nil))
+		assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: published.Version, Content: snapshot}, served.Data)
+
+		// Editing the announcement afterwards leaves the popup as published.
+		saveAnnouncements(t, map[string]any{"id": 3, "content": "edited"})
+		served = decodeNoticePopup[noticePopupContent](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup", nil))
+		assert.Equal(t, snapshot, served.Data.Content)
+	})
+
+	t.Run("an announcement without a usable id is found by its stored position", func(t *testing.T) {
+		// Another node saved the list a moment ago: only the database has
+		// it. The newest announcement comes second in stored order.
+		encoded, err := common.Marshal([]map[string]any{
+			{"id": "1", "content": "first, string id", "publishDate": "2026-01-01T00:00:00Z"},
+			{"content": "second, no id", "publishDate": "2026-03-01T00:00:00Z"},
+			{"id": 2.5, "content": "third, fractional id", "publishDate": "2026-02-01T00:00:00Z"},
+			{"id": 9007199254740992, "content": "fourth, id beyond 2^53-1", "publishDate": "2026-02-01T00:00:00Z"},
+		})
+		require.NoError(t, err)
+		require.NoError(t, db.Save(&model.Option{Key: announcementsOptionKey, Value: string(encoded)}).Error)
+		for id, content := range map[int64]string{1: "first, string id", 2: "second, no id", 3: "third, fractional id", 4: "fourth, id beyond 2^53-1"} {
+			publishAnnouncementPopup(t, id)
+			assert.Equal(t, content, storedNoticeOptions(t, db)[noticePopupContentOptionKey], "id %d", id)
+		}
+	})
+
+	saveAnnouncements(t,
+		map[string]any{"id": 2, "content": "has id 2"},
+		map[string]any{"content": "second, so also id 2"},
+		map[string]any{"id": 4, "content": " \n\t"},
+		map[string]any{"id": 5, "content": 42},
+	)
+	before := storedNoticeOptions(t, db)
+	for _, tc := range []struct {
+		name, body, messageKey string
+		params                 map[string]any
+	}{
+		{"several announcements have the id", `{"announcement_id":2}`, "Several saved announcements have ID {{id}}. Save the announcement list again, then publish.", map[string]any{"id": float64(2)}},
+		{"no announcement has the id", `{"announcement_id":9}`, "The announcement was not found. Save the announcement list first.", nil},
+		{"blank announcement", `{"announcement_id":4}`, "Notice content is required to publish a popup", nil},
+		{"content not a string", `{"announcement_id":5}`, "Notice content is required to publish a popup", nil},
+		{"both fields", `{"notice":"x","announcement_id":1}`, "Invalid parameters", nil},
+		{"neither field", `{}`, "Invalid parameters", nil},
+		{"null notice only", `{"notice":null}`, "Invalid parameters", nil},
+		{"zero id", `{"announcement_id":0}`, "Invalid parameters", nil},
+		{"negative id", `{"announcement_id":-1}`, "Invalid parameters", nil},
+		{"fractional id", `{"announcement_id":1.5}`, "Invalid parameters", nil},
+		{"string id", `{"announcement_id":"1"}`, "Invalid parameters", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := noticePopupRequest(t, noticePopupRootID, http.MethodPost, "/api/option/notice/popup", []byte(tc.body))
+			assert.Equal(t, http.StatusBadRequest, recorder.Code)
+			response := decodeNoticePopup[any](t, recorder)
+			assert.False(t, response.Success)
+			assert.Equal(t, tc.messageKey, response.MessageKey)
+			assert.Equal(t, tc.params, response.MessageParams)
+			assert.Equal(t, before, storedNoticeOptions(t, db), "nothing changes")
+		})
+	}
+
+	t.Run("publishing the notice afterwards shows the notice again", func(t *testing.T) {
+		published := publishNoticePopup(t, "## Next notice")
+		stored := storedNoticeOptions(t, db)
+		assert.Empty(t, stored[noticePopupSourceOptionKey])
+		assert.Empty(t, stored[noticePopupContentOptionKey])
+		assert.Equal(t, "0", stored[noticePopupAnnouncementIdOptionKey])
+		served := decodeNoticePopup[noticePopupContent](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup", nil))
+		assert.Equal(t, noticePopupContent{Revision: published.Revision, PublishedAt: published.PublishedAt, Version: noticePopupVersion("## Next notice"), Content: "## Next notice"}, served.Data)
+	})
+}
+
+func TestAnnouncementMaxLength(t *testing.T) {
+	db := setupNoticePopupTest(t)
+	announcementsOf := func(contents ...string) string {
+		items := make([]map[string]any, 0, len(contents))
+		for _, content := range contents {
+			items = append(items, map[string]any{"content": content, "publishDate": "2026-12-01T00:00:00Z", "type": "default"})
+		}
+		encoded, err := common.Marshal(items)
+		require.NoError(t, err)
+		return string(encoded)
+	}
+	// An emoji is two UTF-16 code units, as JavaScript counts it.
+	longest := strings.Repeat("😀", 1500)
+
+	for _, value := range []any{"abc", "2000.5", 2000.5, 0, 20001, ""} {
+		t.Run(fmt.Sprintf("refuses %#v", value), func(t *testing.T) {
+			response := putNoticeOption(t, announcementMaxLengthOptionKey, value)
+			assert.False(t, response.Success)
+			assert.Equal(t, "Maximum characters per announcement must be an integer between 1 and 20000", response.MessageKey)
+			assert.NotContains(t, storedNoticeOptions(t, db), announcementMaxLengthOptionKey)
+		})
+	}
+
+	t.Run("stores the limit as an integer", func(t *testing.T) {
+		response := putNoticeOption(t, announcementMaxLengthOptionKey, " 3000 ")
+		require.True(t, response.Success, response.Message)
+		assert.Equal(t, "3000", storedNoticeOptions(t, db)[announcementMaxLengthOptionKey])
+		assert.Equal(t, 3000, console_setting.GetConsoleSetting().AnnouncementMaxLength)
+	})
+
+	t.Run("announcements are checked against the limit", func(t *testing.T) {
+		require.True(t, putNoticeOption(t, announcementsOptionKey, announcementsOf("short", longest)).Success)
+		response := putNoticeOption(t, announcementsOptionKey, announcementsOf("short", longest+"a"))
+		assert.False(t, response.Success)
+		assert.Equal(t, "Announcement #{{index}} content cannot exceed {{max}} characters", response.MessageKey)
+		assert.Equal(t, map[string]any{"index": float64(2), "max": float64(3000)}, response.MessageParams)
+		assert.Equal(t, announcementsOf("short", longest), storedNoticeOptions(t, db)[announcementsOptionKey])
+	})
+
+	t.Run("the limit cannot go below the longest saved announcement", func(t *testing.T) {
+		response := putNoticeOption(t, announcementMaxLengthOptionKey, 2999)
+		assert.False(t, response.Success)
+		assert.Equal(t, "The longest saved announcement has {{length}} characters. The limit cannot be lower than that.", response.MessageKey)
+		assert.Equal(t, map[string]any{"length": float64(3000)}, response.MessageParams)
+		assert.Equal(t, "3000", storedNoticeOptions(t, db)[announcementMaxLengthOptionKey])
+
+		require.True(t, putNoticeOption(t, announcementMaxLengthOptionKey, 3000).Success, "equal to the longest")
+	})
+
+	t.Run("an out-of-range limit in memory falls back to 2000", func(t *testing.T) {
+		console_setting.GetConsoleSetting().AnnouncementMaxLength = 0
+		require.True(t, putNoticeOption(t, announcementsOptionKey, announcementsOf(strings.Repeat("a", 2000))).Success)
+		response := putNoticeOption(t, announcementsOptionKey, announcementsOf(strings.Repeat("a", 2001)))
+		assert.False(t, response.Success)
+		assert.Equal(t, map[string]any{"index": float64(1), "max": float64(2000)}, response.MessageParams)
 	})
 }
 
@@ -525,6 +740,22 @@ func TestGetNoticeImage(t *testing.T) {
 			Data: model.LongText(base64.StdEncoding.EncodeToString(body)), CreatedAt: time.Now().Unix()}))
 	})
 
+	t.Run("served from the node cache while the popup shows an announcement", func(t *testing.T) {
+		saveAnnouncements(t, map[string]any{"id": 1, "content": "[![x](" + upload.Data.URL + ")](" + upload.Data.URL + ")"})
+		publishAnnouncementPopup(t, 1)
+		require.Equal(t, http.StatusOK, noticePopupRequest(t, 0, http.MethodGet, upload.Data.URL, nil).Code)
+		require.NoError(t, model.DB.Where("hash = ?", upload.Data.Hash).Delete(&model.NoticeImage{}).Error)
+		recorder := noticePopupRequest(t, 0, http.MethodGet, upload.Data.URL, nil)
+		assert.Equal(t, http.StatusOK, recorder.Code)
+		assert.Equal(t, body, recorder.Body.Bytes())
+
+		// Publishing the Notice, which has no images, drops the entries.
+		publishNoticePopup(t, "no images")
+		assert.Equal(t, http.StatusNotFound, noticePopupRequest(t, 0, http.MethodGet, upload.Data.URL, nil).Code)
+		require.NoError(t, model.SaveNoticeImage(&model.NoticeImage{Hash: upload.Data.Hash, MimeType: "image/png", Size: len(body),
+			Data: model.LongText(base64.StdEncoding.EncodeToString(body)), CreatedAt: time.Now().Unix()}))
+	})
+
 	t.Run("If-None-Match", func(t *testing.T) {
 		recorder := noticePopupRequest(t, 0, http.MethodGet, upload.Data.URL, nil, "If-None-Match", `"`+upload.Data.Hash+`"`)
 		assert.Equal(t, http.StatusNotModified, recorder.Code)
@@ -555,17 +786,19 @@ func TestPublishNoticePopupCleansUnreferencedImages(t *testing.T) {
 			strings.Repeat("a", 64): old,                                  // old and unreferenced: deleted
 			strings.Repeat("b", 64): old,                                  // old, referenced from About: kept
 			strings.Repeat("c", 64): now.Add(-29 * 24 * time.Hour).Unix(), // young and unreferenced: kept
+			strings.Repeat("d", 64): old,                                  // old, referenced from an announcement: kept
 		}
 		for hash, createdAt := range images {
 			require.NoError(t, model.SaveNoticeImage(&model.NoticeImage{Hash: hash, MimeType: "image/png", Size: 1, Data: "AA==", CreatedAt: createdAt}))
 		}
 		common.OptionMap["About"] = "<img src=\"/api/notice/image/" + strings.Repeat("b", 64) + ".png\">"
+		common.OptionMap[announcementsOptionKey] = `[{"content":"[![x](/api/notice/image/` + strings.Repeat("d", 64) + `.png)](/api/notice/image/` + strings.Repeat("d", 64) + `.png)"}]`
 
 		publishNoticePopup(t, "notice without images")
 
 		var remaining []string
 		require.NoError(t, db.Model(&model.NoticeImage{}).Order("hash").Pluck("hash", &remaining).Error)
-		assert.Equal(t, []string{strings.Repeat("b", 64), strings.Repeat("c", 64)}, remaining)
+		assert.Equal(t, []string{strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)}, remaining)
 	})
 
 	t.Run("keeps an image uploaded again while the cleanup runs", func(t *testing.T) {

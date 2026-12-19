@@ -1,8 +1,10 @@
 package console_setting
 
 import (
+	"math"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -175,6 +177,7 @@ func validateAnnouncements(announcementsStr string) error {
 	validTypes := map[string]bool{
 		"default": true, "ongoing": true, "success": true, "warning": true, "error": true,
 	}
+	maxLength := announcementMaxLength()
 	for i, ann := range list {
 		content, ok := ann["content"].(string)
 		if !ok || content == "" {
@@ -198,8 +201,8 @@ func validateAnnouncements(announcementsStr string) error {
 				}
 			}
 		}
-		if exceedsMaxCharacters(content, 500) {
-			return common.NewMessage("Announcement #{{index}} content cannot exceed 500 characters", map[string]any{"index": i + 1})
+		if exceedsMaxCharacters(content, maxLength) {
+			return common.NewMessage("Announcement #{{index}} content cannot exceed {{max}} characters", map[string]any{"index": i + 1, "max": maxLength})
 		}
 		if extra, exists := ann["extra"]; exists {
 			if extraStr, ok := extra.(string); ok && exceedsMaxCharacters(extraStr, 100) {
@@ -208,6 +211,72 @@ func validateAnnouncements(announcementsStr string) error {
 		}
 	}
 	return nil
+}
+
+// ParseAnnouncementMaxLength reads a new value of the announcement_max_length
+// setting: an integer within bounds, surrounding spaces ignored.
+func ParseAnnouncementMaxLength(value string) (int, error) {
+	limit, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || limit < minAnnouncementMaxLength || limit > maxAnnouncementMaxLength {
+		return 0, common.NewMessage("Maximum characters per announcement must be an integer between 1 and 20000")
+	}
+	return limit, nil
+}
+
+// parseStoredAnnouncements reads a stored console_setting.announcements value
+// in stored order; a value that does not parse holds no announcements.
+func parseStoredAnnouncements(announcementsJSON string) []map[string]any {
+	var list []map[string]any
+	if err := common.UnmarshalJsonStr(announcementsJSON, &list); err != nil {
+		return nil
+	}
+	return list
+}
+
+// LongestAnnouncementLength is the length in characters (UTF-16 code units)
+// of the longest content in announcementsJSON, a stored
+// console_setting.announcements value; contents that are not strings count
+// as none.
+func LongestAnnouncementLength(announcementsJSON string) int {
+	longest := 0
+	for _, item := range parseStoredAnnouncements(announcementsJSON) {
+		if content, ok := item["content"].(string); ok {
+			longest = max(longest, len(utf16.Encode([]rune(content))))
+		}
+	}
+	return longest
+}
+
+// maxAnnouncementID is the largest integer a JavaScript number holds exactly
+// (2^53 - 1).
+const maxAnnouncementID = 1<<53 - 1
+
+// StoredAnnouncementContent returns the content of the announcement with the
+// given id in announcementsJSON, a stored console_setting.announcements value.
+// An announcement's id is its id field when that is an integer from 1 to
+// 2^53 - 1, else its 1-based position in stored order; the web console
+// numbers announcements the same way. A content that is not a string is
+// returned as "". An id no announcement has, or one several have, is an error.
+func StoredAnnouncementContent(announcementsJSON string, id int64) (string, error) {
+	content := ""
+	matches := 0
+	for i, item := range parseStoredAnnouncements(announcementsJSON) {
+		itemID := int64(i) + 1
+		if value, ok := item["id"].(float64); ok && value >= 1 && value <= maxAnnouncementID && value == math.Trunc(value) {
+			itemID = int64(value)
+		}
+		if itemID == id {
+			matches++
+			content, _ = item["content"].(string)
+		}
+	}
+	switch matches {
+	case 0:
+		return "", common.NewMessage("The announcement was not found. Save the announcement list first.")
+	case 1:
+		return content, nil
+	}
+	return "", common.NewMessage("Several saved announcements have ID {{id}}. Save the announcement list again, then publish.", map[string]any{"id": id})
 }
 
 func validateFAQ(faqStr string) error {
