@@ -60,6 +60,15 @@ const CONTENT_SECTIONS = [
       <AnnouncementsSection
         enabled={settings['console_setting.announcements_enabled']}
         data={settings['console_setting.announcements']}
+        maxLength={settings['console_setting.announcement_max_length']}
+        popup={{
+          enabled: settings['console_setting.notice_popup_enabled'],
+          revision: settings['console_setting.notice_popup_revision'],
+          source: settings['console_setting.notice_popup_source'],
+          content: settings['console_setting.notice_popup_content'],
+          announcementId:
+            settings['console_setting.notice_popup_announcement_id'],
+        }}
       />
     ),
   },

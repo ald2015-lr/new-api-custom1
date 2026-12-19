@@ -17,7 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useRef, useState, type RefObject } from 'react'
-import type { UseFormReturn } from 'react-hook-form'
+import type {
+  FieldPathByValue,
+  FieldValues,
+  PathValue,
+  UseFormReturn,
+} from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -29,13 +34,20 @@ import { handleServerError } from '@/lib/handle-server-error'
 
 import { useUploadNoticeImage } from './use-update-option'
 
+/** The image files among pasted, dropped or chosen files. */
+export function imageFilesOf(files: FileList | null | undefined): File[] {
+  return [...(files ?? [])].filter((file) => file.type.startsWith('image/'))
+}
+
 /**
- * Uploads images for the System Notice editor one after another, in the
- * order they were added, and inserts each at the cursor as an image that
- * links to itself (tapping it on a phone opens it full size).
+ * Uploads images for a notice or announcement editor one after another, in
+ * the order they were added, and inserts each into the text field at the
+ * cursor as an image that links to itself (tapping it on a phone opens it
+ * full size).
  */
-export function useNoticeImageUploads(
-  form: UseFormReturn<{ Notice?: string }>,
+export function useNoticeImageUploads<TFieldValues extends FieldValues>(
+  form: UseFormReturn<TFieldValues>,
+  fieldName: FieldPathByValue<TFieldValues, string | undefined>,
   textareaRef: RefObject<HTMLTextAreaElement | null>
 ) {
   const { t } = useTranslation()
@@ -50,13 +62,16 @@ export function useNoticeImageUploads(
         .replaceAll(/[[\]()\r\n]/g, ' ')
         .trim() || 'image'
     const snippet = `\n[![${alt}](${url})](${url})\n`
-    const value = form.getValues('Notice') ?? ''
+    const value = (form.getValues(fieldName) as string | undefined) ?? ''
     const textarea = textareaRef.current
     const start = textarea?.selectionStart ?? value.length
     const end = textarea?.selectionEnd ?? value.length
     form.setValue(
-      'Notice',
-      value.slice(0, start) + snippet + value.slice(end),
+      fieldName,
+      (value.slice(0, start) + snippet + value.slice(end)) as PathValue<
+        TFieldValues,
+        typeof fieldName
+      >,
       { shouldDirty: true }
     )
     const caret = start + snippet.length

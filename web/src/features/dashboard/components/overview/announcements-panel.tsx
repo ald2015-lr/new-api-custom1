@@ -92,7 +92,7 @@ export function AnnouncementsPanel() {
                   <AnnouncementStatusDot type={item.type} />
                   <div className='flex min-w-0 flex-1 flex-col gap-1'>
                     <p className='line-clamp-1 text-sm font-medium'>
-                      {getPreviewText(item.content)}
+                      {getPreviewText(item.content, 60, t('[Image]'))}
                     </p>
                     <div className='flex items-center justify-between'>
                       {item.publishDate && (

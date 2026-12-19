@@ -88,6 +88,18 @@ export async function publishNoticePopup(notice: string) {
   return res.data
 }
 
+/**
+ * Show a saved announcement, as it is saved now, as the popup once more to
+ * everyone. The System Notice text is left as it is.
+ */
+export async function publishAnnouncementPopup(announcementId: number) {
+  const res = await api.post<PublishNoticePopupResponse>(
+    '/api/option/notice/popup',
+    { announcement_id: announcementId }
+  )
+  return res.data
+}
+
 /** Upload an image for the notice; the body is the raw image bytes. */
 export async function uploadNoticeImage(blob: Blob) {
   const res = await api.post<UploadNoticeImageResponse>(
