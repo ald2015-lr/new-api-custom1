@@ -296,6 +296,10 @@ export function useNoticePopupGate(): NoticePopupGate {
           ? next.browser === current.revision
           : userRevision === current.revision
       if (!closedThere) return
+      // The notification store does not reload from storage events: without
+      // this, the bell here keeps the notice unread, and this tab's next
+      // write of that store puts the older value back.
+      useNotificationStore.getState().markNoticeRead(current.content)
       const closed = { ...current, open: false }
       popupRef.current = closed
       setPopup(closed)

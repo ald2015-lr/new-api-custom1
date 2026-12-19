@@ -174,6 +174,11 @@ beforeEach(() => {
 afterEach(() => {
   client.clear()
   useAuthStore.getState().auth.reset()
+  useNotificationStore.setState({
+    lastReadNotice: '',
+    readAnnouncementKeys: [],
+    closedUntilDate: null,
+  })
   localStorage.clear()
   vi.useRealTimers()
 })
@@ -395,7 +400,7 @@ test('the popup waits on the sign-in page and opens after navigating to the home
   expect(await findPopup()).toBeInTheDocument()
 })
 
-test('a close in another tab closes the open popup without another server call', async () => {
+test('a close in another tab closes the open popup without another server call and marks the notice read', async () => {
   useAuthStore.getState().auth.setUser(account(7))
   await renderGate()
   await findPopup()
@@ -410,6 +415,11 @@ test('a close in another tab closes the open popup without another server call',
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   await act(async () => {})
   expect(api.post).not.toHaveBeenCalled()
+  // This tab's bell must not keep the notice unread, nor later write the
+  // older value back over the one the other tab saved.
+  expect(useNotificationStore.getState().lastReadNotice).toBe(
+    CONTENT.content.trim()
+  )
 })
 
 test('the open popup stays open when a refetched status no longer has it', async () => {
