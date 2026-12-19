@@ -9729,6 +9729,7 @@
     "Only root and administrators with model audit access can see this page now.": "Hiện chỉ root và quản trị viên có quyền kiểm định mô hình xem được trang này.",
     "sign-in paused for administrator accounts until root reviews the sign-in settings": "tạm dừng đăng nhập cho tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập",
     "Setting keys must match the setting name exactly": "Khóa cài đặt phải khớp chính xác với tên cài đặt",
-    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Không thể lưu cài đặt {{key}}: bảng options đã có dòng {{stored}}, mà cơ sở dữ liệu coi là cùng một khóa"
+    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Không thể lưu cài đặt {{key}}: bảng options đã có dòng {{stored}}, mà cơ sở dữ liệu coi là cùng một khóa",
+    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Việc đếm số tài khoản bị vô hiệu hóa cần quyền «Xem lịch sử nạp tiền», nên số lượng không được hiển thị. Lưu vẫn có thể vô hiệu hóa nhiều tài khoản cùng lúc."
   }
 }

@@ -34,6 +34,12 @@ import {
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   SettingsForm,
@@ -75,6 +81,20 @@ type LogSettingsSectionProps = {
 
 export function LogSettingsSection(props: LogSettingsSectionProps) {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
+  // History log cleanup also deletes top-up records, so the server needs
+  // billing:write besides ops:write; a deputy admin never holds it.
+  const canCleanHistoryLogs =
+    holdsAdminPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.OPS,
+      ADMIN_PERMISSION_ACTIONS.WRITE
+    ) &&
+    holdsAdminPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.BILLING,
+      ADMIN_PERMISSION_ACTIONS.WRITE
+    )
   const updateOption = useUpdateOption()
   const recordingTitleId = useId()
   const searchTitleId = useId()
@@ -289,9 +309,12 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
         </SettingsForm>
       </Form>
 
-      <Separator />
-
-      <HistoryLogCleanup />
+      {canCleanHistoryLogs && (
+        <>
+          <Separator />
+          <HistoryLogCleanup />
+        </>
+      )}
 
       <Separator />
 

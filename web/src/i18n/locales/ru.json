@@ -9729,6 +9729,7 @@
     "Only root and administrators with model audit access can see this page now.": "Сейчас эту страницу видят только root и администраторы с доступом к аудиту моделей.",
     "sign-in paused for administrator accounts until root reviews the sign-in settings": "вход приостановлен для учётных записей администраторов, пока root не проверит настройки входа",
     "Setting keys must match the setting name exactly": "Ключ настройки должен точно совпадать с именем настройки",
-    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Не удалось сохранить настройку {{key}}: в таблице options уже есть строка {{stored}}, которую база данных считает тем же ключом"
+    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Не удалось сохранить настройку {{key}}: в таблице options уже есть строка {{stored}}, которую база данных считает тем же ключом",
+    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Для подсчёта отключаемых аккаунтов нужно право «Просмотр пополнений», поэтому число не показано. Сохранение всё равно может сразу отключить много аккаунтов."
   }
 }

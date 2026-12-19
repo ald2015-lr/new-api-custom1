@@ -9729,6 +9729,7 @@
     "Only root and administrators with model audit access can see this page now.": "現在このページを表示できるのは root と、モデル監査の権限を持つ管理者だけです。",
     "sign-in paused for administrator accounts until root reviews the sign-in settings": "root がログイン設定を確認するまで、管理者アカウントのこの方法でのログインを停止中",
     "Setting keys must match the setting name exactly": "設定キーは設定名と完全に一致している必要があります",
-    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "設定 {{key}} を保存できません。options テーブルには、データベースが同じキーとみなす行 {{stored}} が既にあります"
+    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "設定 {{key}} を保存できません。options テーブルには、データベースが同じキーとみなす行 {{stored}} が既にあります",
+    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "無効化されるアカウント数の集計には「チャージ記録の表示」が必要なため、件数は表示されません。保存すると多数のアカウントが一度に無効化される可能性があります。"
   }
 }

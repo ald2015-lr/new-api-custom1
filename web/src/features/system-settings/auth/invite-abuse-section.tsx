@@ -45,12 +45,18 @@ import {
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { toIntlLocale } from '@/i18n/languages'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { formatNumber, formatQuota } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   createServerError,
   requireServerSuccess,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { previewInviteAbuseBan } from '../api'
 import { FormDirtyIndicator } from '../components/form-dirty-indicator'
@@ -103,6 +109,14 @@ export function InviteAbuseSection(props: InviteAbuseSectionProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const updateOptions = useUpdateInviteAbuseOptions()
+  // The preview lists inviters by their recharges, so the server needs
+  // billing:read for it; a deputy admin saves the rule without one.
+  const user = useAuthStore((s) => s.auth.user)
+  const canPreview = holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.BILLING,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
   const [confirmOpen, setConfirmOpen] = useState(false)
   // Whether the save waiting for confirmation turns the rule on.
   const [confirmTurnsOn, setConfirmTurnsOn] = useState(false)
@@ -196,7 +210,7 @@ export function InviteAbuseSection(props: InviteAbuseSectionProps) {
       form.getValues('InviteAbuseBanEnabled') &&
       Object.values(dirtyFields).some(Boolean)
     if (sweeps && (await form.trigger())) {
-      savePreview.mutate(unsavedPreviewParams())
+      if (canPreview) savePreview.mutate(unsavedPreviewParams())
       setConfirmTurnsOn(Boolean(dirtyFields.InviteAbuseBanEnabled))
       setConfirmOpen(true)
       return
@@ -223,7 +237,17 @@ export function InviteAbuseSection(props: InviteAbuseSectionProps) {
       {t('Loading...')}
     </p>
   )
-  if (savePreview.data) {
+  if (!canPreview) {
+    saveImpact = (
+      <Alert>
+        <AlertDescription>
+          {t(
+            'Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.'
+          )}
+        </AlertDescription>
+      </Alert>
+    )
+  } else if (savePreview.data) {
     saveImpact = <InviteAbusePreviewTotals preview={savePreview.data} />
   } else if (savePreview.isError) {
     saveImpact = (
@@ -388,24 +412,26 @@ export function InviteAbuseSection(props: InviteAbuseSectionProps) {
             )}
           />
 
-          <div className='flex flex-wrap items-center gap-3'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => void handlePreview()}
-              disabled={preview.isPending}
-            >
-              {preview.isPending ? (
-                <Loader2 className='animate-spin' aria-hidden='true' />
-              ) : null}
-              {t('Preview')}
-            </Button>
-            <p className='text-muted-foreground text-sm'>
-              {t(
-                'Counts the users the rule would disable with the settings above, before they are saved. Nobody is disabled by a preview.'
-              )}
-            </p>
-          </div>
+          {canPreview && (
+            <div className='flex flex-wrap items-center gap-3'>
+              <Button
+                type='button'
+                variant='outline'
+                onClick={() => void handlePreview()}
+                disabled={preview.isPending}
+              >
+                {preview.isPending ? (
+                  <Loader2 className='animate-spin' aria-hidden='true' />
+                ) : null}
+                {t('Preview')}
+              </Button>
+              <p className='text-muted-foreground text-sm'>
+                {t(
+                  'Counts the users the rule would disable with the settings above, before they are saved. Nobody is disabled by a preview.'
+                )}
+              </p>
+            </div>
+          )}
         </SettingsForm>
       </Form>
 
