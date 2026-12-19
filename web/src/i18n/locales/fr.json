@@ -9730,6 +9730,8 @@
     "sign-in paused for administrator accounts until root reviews the sign-in settings": "connexion suspendue pour les comptes administrateurs jusqu’à ce que root vérifie les paramètres de connexion",
     "Setting keys must match the setting name exactly": "La clé du paramètre doit correspondre exactement au nom du paramètre",
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Impossible d’enregistrer le paramètre {{key}} : la table options contient déjà la ligne {{stored}}, que la base de données considère comme la même clé",
-    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Le décompte des comptes désactivés nécessite « Afficher les recharges », il n’est donc pas affiché. L’enregistrement peut tout de même désactiver de nombreux comptes d’un coup."
+    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Le décompte des comptes désactivés nécessite « Afficher les recharges », il n’est donc pas affiché. L’enregistrement peut tout de même désactiver de nombreux comptes d’un coup.",
+    "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "Les utilisateurs ne voient la page que lorsque les audits des modèles sont activés. Root et les administrateurs ayant accès à l’audit des modèles la voient toujours.",
+    "Upstream diagnostics": "Diagnostics amont"
   }
 }

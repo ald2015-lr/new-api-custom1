@@ -9730,6 +9730,8 @@
     "sign-in paused for administrator accounts until root reviews the sign-in settings": "在 root 检查登录设置前，管理员账号暂停使用这种方式登录",
     "Setting keys must match the setting name exactly": "设置项的键名必须与设置名称完全一致",
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "无法保存设置 {{key}}：options 表中已有记录 {{stored}}，数据库会把它当作同一个键",
-    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "统计会被禁用的账号数量需要「查看充值记录」权限，因此不显示数量。保存后仍可能一次禁用大量账号。"
+    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "统计会被禁用的账号数量需要「查看充值记录」权限，因此不显示数量。保存后仍可能一次禁用大量账号。",
+    "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "仅在模型审计开启时用户才能看到该页面。Root 和有模型审计权限的管理员始终可以看到。",
+    "Upstream diagnostics": "上游诊断"
   }
 }

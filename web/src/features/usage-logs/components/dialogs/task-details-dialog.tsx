@@ -229,7 +229,7 @@ export function TaskDetailsDialog(props: TaskDetailsDialogProps) {
 
         {props.isRoot && props.log.root_info ? (
           <DetailSection
-            label={t('Root Diagnostics')}
+            label={t('Upstream diagnostics')}
             icon={
               <HugeiconsIcon
                 icon={Wrench01Icon}

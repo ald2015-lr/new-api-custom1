@@ -230,7 +230,7 @@ export function SettingsCard(props: SettingsCardProps) {
         }}
         label={t('Show the model status page to users')}
         description={t(
-          'Users see the page only while model audits are enabled. Root always sees it.'
+          'Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.'
         )}
       />
       {!auditsOn && props.overview && (

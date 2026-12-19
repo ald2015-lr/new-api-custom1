@@ -26,7 +26,6 @@ import {
   LazyChunkBoundary,
 } from '@/components/lazy-chunk-boundary'
 import { LoadingState } from '@/components/loading-state'
-import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { lazyWithRetry } from '@/lib/lazy-with-retry'
 
@@ -119,12 +118,7 @@ export function ModelAudit() {
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>
-        <span className='inline-flex min-w-0 items-center gap-2'>
-          <span className='truncate'>{t('Model audit')}</span>
-          <Badge variant='outline' className='shrink-0'>
-            {t('Root')}
-          </Badge>
-        </span>
+        <span className='truncate'>{t('Model audit')}</span>
       </SectionPageLayout.Title>
       <SectionPageLayout.Content>
         <div className='flex flex-col gap-4'>

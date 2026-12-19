@@ -1042,7 +1042,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
         ) : null}
 
         {props.isRoot && other?.root_info ? (
-          <DetailSection label={t('Root Diagnostics')}>
+          <DetailSection label={t('Upstream diagnostics')}>
             {other.root_info.task_plugin ? (
               <>
                 <DetailRow

@@ -67,7 +67,11 @@ function makeLog(other: LogOtherData): UsageLog {
   }
 }
 
-function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
+function renderDetails(
+  other: LogOtherData,
+  promptTokens = 0,
+  isRoot = false
+): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -84,7 +88,7 @@ function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
       <DetailsDialog
         log={{ ...makeLog(other), prompt_tokens: promptTokens }}
         isAdmin={false}
-        isRoot={false}
+        isRoot={isRoot}
         open
         onOpenChange={() => undefined}
       />
@@ -109,6 +113,19 @@ test('shows the recorded request and response models in log details', () => {
   expect(rowValue('Request Model')).toBe('requested-model')
   expect(rowValue('Upstream Model')).toBe('mapped-model')
   expect(screen.getByText('unexpected-model')).toBeVisible()
+  queryClient.clear()
+})
+
+test('labels the upstream diagnostics that operations viewers see without calling them root only', () => {
+  const queryClient = renderDetails(
+    { root_info: { node_name: 'node-a', upstream_task_id: 'upstream-1' } },
+    0,
+    true
+  )
+  expect(screen.getByText('Upstream diagnostics')).toBeVisible()
+  expect(screen.queryByText('Root Diagnostics')).toBeNull()
+  expect(rowValue('Node Name')).toBe('node-a')
+  expect(rowValue('Upstream Task ID')).toBe('upstream-1')
   queryClient.clear()
 })
 

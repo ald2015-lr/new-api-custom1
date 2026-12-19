@@ -133,6 +133,22 @@ describe('user-page switch', () => {
     await waitFor(() => expect(toggle).toHaveFocus())
   })
 
+  it('says that root and administrators with model audit access always see the page', async () => {
+    serve()
+    renderWithClient(<StatusSection />)
+
+    expect(
+      await screen.findByText(
+        'Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.queryByText(
+        'Users see the page only while model audits are enabled. Root always sees it.'
+      )
+    ).toBeNull()
+  })
+
   it('saves the option as true after confirmation', async () => {
     const api = serve()
     renderWithClient(<StatusSection />)

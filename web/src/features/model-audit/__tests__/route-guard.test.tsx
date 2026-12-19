@@ -16,18 +16,24 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   createMemoryHistory,
   createRootRoute,
   createRoute,
   createRouter,
+  RouterProvider,
 } from '@tanstack/react-router'
-import { afterEach, describe, expect, it } from 'vitest'
+import { render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { Route as SectionRoute } from '@/routes/_authenticated/model-audit/$section'
 import { Route as IndexRoute } from '@/routes/_authenticated/model-audit/index'
 import { type AuthUser, useAuthStore } from '@/stores/auth-store'
+
+import { ModelAudit } from '../index'
 
 type SectionGuard = (context: { params: { section: string } }) => void
 
@@ -40,6 +46,7 @@ const AUDIT_ADMIN: AuthUser = {
 
 afterEach(() => {
   useAuthStore.getState().auth.reset()
+  vi.restoreAllMocks()
 })
 
 /** Where a hard load of path ends up, through the real model audit guards. */
@@ -135,5 +142,46 @@ describe('model audit routes', () => {
     expect(await landingPath('/model-audit/no-such-section')).toBe(
       '/model-audit/status'
     )
+  })
+})
+
+describe('model audit page', () => {
+  it('titles the page without marking it as root only for an admin with model audit read', async () => {
+    useAuthStore.getState().auth.setUser(AUDIT_ADMIN)
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, message: '', data: [] },
+    })
+    const root = createRootRoute()
+    const authenticated = createRoute({
+      getParentRoute: () => root,
+      id: '_authenticated',
+    })
+    const router = createRouter({
+      routeTree: root.addChildren([
+        authenticated.addChildren([
+          createRoute({
+            getParentRoute: () => authenticated,
+            path: '/model-audit/$section',
+            component: ModelAudit,
+          }),
+        ]),
+      ]),
+      history: createMemoryHistory({ initialEntries: ['/model-audit/keys'] }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByRole('heading', { name: 'Model audit' })
+    ).toBeVisible()
+    expect(screen.queryByText('Root')).toBeNull()
   })
 })

@@ -9730,6 +9730,8 @@
     "sign-in paused for administrator accounts until root reviews the sign-in settings": "sign-in paused for administrator accounts until root reviews the sign-in settings",
     "Setting keys must match the setting name exactly": "Setting keys must match the setting name exactly",
     "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key",
-    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once."
+    "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.": "Counting the accounts this disables needs View recharge records, so the number is not shown. Saving can still disable many accounts at once.",
+    "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.": "Users see the page only while model audits are enabled. Root and administrators with model audit access always see it.",
+    "Upstream diagnostics": "Upstream diagnostics"
   }
 }
