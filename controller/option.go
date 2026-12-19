@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
@@ -146,7 +147,10 @@ func isExactOptionKey(key string) bool {
 
 // optionAccess is what the caller may do with each option area. It is built
 // once per request from one capability matrix (a single deputy lookup),
-// before OptionMapRWMutex is taken.
+// before OptionMapRWMutex is taken. A scoped personal access token keeps
+// only the permissions its scopes also grant, so an area with its own
+// permission (payment gateway, model audit, plugins, billing writes) needs
+// that scope besides option:read/write, as the area's own routes do.
 type optionAccess struct {
 	root    bool
 	allowed authz.PermissionsMap
@@ -154,7 +158,13 @@ type optionAccess struct {
 
 func newOptionAccess(c *gin.Context) optionAccess {
 	role := c.GetInt("role")
-	return optionAccess{root: role >= common.RoleRootUser, allowed: authz.Capabilities(c.GetInt("id"), role)}
+	allowed := authz.Capabilities(c.GetInt("id"), role)
+	for resource, actions := range allowed {
+		for action, granted := range actions {
+			actions[action] = granted && middleware.AccessTokenGrants(c, authz.Permission{Resource: resource, Action: action})
+		}
+	}
+	return optionAccess{root: role >= common.RoleRootUser, allowed: allowed}
 }
 
 func (access optionAccess) can(permission authz.Permission) bool {

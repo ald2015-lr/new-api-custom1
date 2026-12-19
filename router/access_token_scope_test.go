@@ -14,6 +14,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1118,14 +1119,16 @@ func TestDelegatedAdminRoutesFollowTheirPermission(t *testing.T) {
 }
 
 // Pricing writes and log cleanup also need billing:write: a deputy admin
-// holds option:write and ops:write but is refused them, an admin is not.
+// holds option:write and ops:write but is refused them, an admin is not; a
+// token of that admin needs the billing:write scope as well.
 func TestPricingWritesAndLogCleanupNeedBillingWrite(t *testing.T) {
 	db := setupRouterAuthzTest(t)
 	useFingerprintRouterTest(t, db)
 	require.NoError(t, db.AutoMigrate(&model.Log{}))
 	engine := newAccessTokenScopeTestEngine(t)
-	scopes := []string{"option:write", "ops:write"}
+	scopes := []string{"option:write", "ops:write", "billing:write"}
 	_, adminToken := createRouterTokenUser(t, db, "billing-admin", common.RoleAdminUser, scopes...)
+	_, unscopedToken := createRouterTokenUser(t, db, "billing-admin-unscoped", common.RoleAdminUser, "option:write", "ops:write")
 	deputyID, deputyToken := createRouterTokenUser(t, db, "billing-deputy", common.RoleAdminUser, scopes...)
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputyID) }))
 	for _, route := range []struct{ method, path string }{
@@ -1138,12 +1141,101 @@ func TestPricingWritesAndLogCleanupNeedBillingWrite(t *testing.T) {
 		response := routerRequest(engine, route.method, route.path, deputyToken)
 		assert.Equal(t, http.StatusForbidden, response.Code, name)
 		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", name)
+		response = routerRequest(engine, route.method, route.path, unscopedToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, name)
+		assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`, name)
 		if route.path == "/api/option/rest_model_ratio" {
 			continue // the handler would reset the process-wide ratios
 		}
 		response = routerRequest(engine, route.method, route.path, adminToken)
 		assert.NotEqual(t, http.StatusForbidden, response.Code, "%s admin: %s", name, response.Body.String())
 	}
+}
+
+// A personal access token acts only within its scopes on the settings API
+// too: a key whose area has its own permission (payment gateway, model
+// audit, plugins, billing) needs that scope besides option:read/write, as
+// the area's dedicated routes do, so a settings token cannot reach the
+// payment gateway keys. Browser sessions and legacy tokens carry the owner's
+// whole grant.
+func TestOptionKeyAreasFollowAccessTokenScopes(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	previousOptions := common.OptionMap
+	model.InitOptionMap()
+	common.OptionMapRWMutex.RLock()
+	defaults := maps.Clone(common.OptionMap)
+	common.OptionMapRWMutex.RUnlock()
+	t.Cleanup(func() {
+		for key, value := range defaults {
+			if common.OptionMap[key] != value {
+				assert.NoError(t, model.UpdateOption(key, value), key)
+			}
+		}
+		common.OptionMap = previousOptions
+	})
+	engine := newAccessTokenScopeTestEngine(t)
+	settingsScopes := []string{"option:read", "option:write"}
+	_, settingsToken := createRouterTokenUser(t, db, "settings-root", common.RoleRootUser, settingsScopes...)
+	_, gatewayToken := createRouterTokenUser(t, db, "gateway-settings-root", common.RoleRootUser,
+		append(slices.Clone(settingsScopes), "payment_gateway:read", "payment_gateway:write", "model_audit:read", "model_audit:write", "plugin:read", "plugin:write", "billing:write")...)
+	const legacyRaw = "router-legacy-settings-token-0123456789"
+	createRouterLegacyRootUser(t, db, "legacy-settings-root", legacyRaw)
+	send := func(method, body, token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/api/option/", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+	listed := func(token string) map[string]string {
+		response := send(http.MethodGet, "", token)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var body struct {
+			Data []model.Option `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		keys := make(map[string]string, len(body.Data))
+		for _, option := range body.Data {
+			keys[option.Key] = option.Value
+		}
+		return keys
+	}
+
+	settings := listed(settingsToken)
+	assert.Contains(t, settings, "SystemName")
+	for _, key := range []string{"PayAddress", "EpayId", "WaffoMerchantId", "fingerprint_setting.enabled", "TaskPluginEnabled"} {
+		assert.NotContains(t, settings, key)
+		assert.Contains(t, listed(gatewayToken), key)
+		assert.Contains(t, listed(legacyRaw), key)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"PayAddress", "https://attacker.example/pay"},
+		{"StripeApiSecret", "sk_attacker"},
+		{"EpayKey", "attacker-key"},
+		{"fingerprint_setting.enabled", "true"},
+		{"TaskPluginEnabled", "false"},
+		{"QuotaForNewUser", "500"},
+	} {
+		body := fmt.Sprintf(`{"key":%q,"value":%q}`, tc.key, tc.value)
+		response := send(http.MethodPut, body, settingsToken)
+		assert.Equal(t, http.StatusForbidden, response.Code, tc.key)
+		assert.Contains(t, response.Body.String(), "Unauthorized, insufficient privileges", tc.key)
+		assert.Equal(t, defaults[tc.key], common.OptionMap[tc.key], "%s is unchanged", tc.key)
+		response = send(http.MethodPut, body, gatewayToken)
+		assert.Equal(t, http.StatusOK, response.Code, "%s: %s", tc.key, response.Body.String())
+		assert.Contains(t, response.Body.String(), `"success":true`, tc.key)
+	}
+	response := send(http.MethodPut, `{"key":"SystemName","value":"Scripted Site"}`, settingsToken)
+	assert.Contains(t, response.Body.String(), `"success":true`)
+	response = send(http.MethodPut, `{"key":"PayAddress","value":"https://pay.example/legacy"}`, legacyRaw)
+	assert.Contains(t, response.Body.String(), `"success":true`, "a legacy token keeps its owner's grant")
+
+	// A second permission on a route needs its scope as well.
+	response = routerRequest(engine, http.MethodPatch, "/api/option/model_pricing", settingsToken)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
+	assert.Contains(t, response.Body.String(), "billing:write")
 }
 
 // The payment gateway routes are root only by default: an admin is refused

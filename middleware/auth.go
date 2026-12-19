@@ -420,16 +420,40 @@ func writeDashboardAuthError(c *gin.Context, err error) {
 	abortWithWebMessage(c, http.StatusInternalServerError, "AUTH_INTERNAL_ERROR", common.NewMessage("Database error, please contact the administrator"))
 }
 
+// RequirePermission requires the Casbin permission, and of a scoped personal
+// access token also the permission's scope (AccessTokenGrants): a route that
+// stacks a second permission, such as billing:write on the pricing writes,
+// does not open it to a token that only holds the route's own scope.
 func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		role := c.GetInt("role")
 		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
-			c.Next()
+		if !authz.Can(userID, role, permission) {
+			abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
 			return
 		}
-		abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
+		if !AccessTokenGrants(c, permission) {
+			scope := service.AccessTokenScopeOf(permission)
+			setAccessTokenAuditParam(c, "required_scope", scope)
+			setAccessTokenAuditParam(c, "failure_reason", "scope_denied")
+			abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED", common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": scope}))
+			return
+		}
+		c.Next()
 	}
+}
+
+// AccessTokenGrants reports whether the request's credential may exercise
+// permission. A browser session and a legacy token carry the user's whole
+// grant; a scoped personal access token acts only within its scopes, so a
+// Casbin check made after the route's own scope check (a second permission
+// on the route, or a field-level check in a handler) needs the token to hold
+// that permission's scope too.
+func AccessTokenGrants(c *gin.Context, permission authz.Permission) bool {
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	return service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(permission))
 }
 
 func WssAuth(c *gin.Context) {
