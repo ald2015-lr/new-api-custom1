@@ -107,10 +107,13 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 	"GET /api/user/invite_abuse/preview": authz.BillingRead,
 }
 
-func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
+// newAccessTokenScopeTestEngine registers the production routes after the
+// given engine middlewares.
+func newAccessTokenScopeTestEngine(t *testing.T, middlewares ...gin.HandlerFunc) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
+	engine.Use(middlewares...)
 	// A permission route that is also in the static table panics here.
 	require.NotPanics(t, func() {
 		SetApiRouter(engine)
@@ -751,6 +754,17 @@ func TestFingerprintPublicModelsRequireUserWhenEnabled(t *testing.T) {
 	}
 }
 
+// assertPublicFingerprintLogCache checks that a public log response keeps
+// the shared-cache policy of its Cache-Control: one representation per
+// encoding, without the private-response headers.
+func assertPublicFingerprintLogCache(t *testing.T, response *httptest.ResponseRecorder, name string) {
+	t.Helper()
+	assert.Equal(t, []string{"Accept-Encoding"}, response.Header().Values("Vary"), name)
+	for _, header := range []string{"X-Accel-Expires", "CDN-Cache-Control", "Surrogate-Control"} {
+		assert.Empty(t, response.Header().Values(header), "%s %s", name, header)
+	}
+}
+
 // The read-only log (dt §9.1, §13.2) is anonymous only while audits are
 // enabled and the log is public, with cache headers by route and errors
 // never cached; otherwise it is RootAuth with ops:read and never cached.
@@ -809,12 +823,14 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		response := routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", "")
 		assert.Equal(t, http.StatusUnauthorized, response.Code, name)
 		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+		assert.Equal(t, []string{"*"}, response.Header().Values("Vary"), name)
 
 		response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoint", readToken)
 		assert.Equal(t, http.StatusOK, response.Code, name)
 		assert.Contains(t, response.Body.String(), `"success":true`, name)
 		assert.Equal(t, jsonType, response.Header().Get("Content-Type"), name)
 		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
+		assert.Equal(t, []string{"*"}, response.Header().Values("Vary"), name)
 
 		response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/entries/999", readToken)
 		assert.Equal(t, "private, no-store", response.Header().Get("Cache-Control"), name)
@@ -858,6 +874,7 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		assert.Contains(t, response.Body.String(), `"success":true`, tc.path)
 		assert.Equal(t, jsonType, response.Header().Get("Content-Type"), tc.path)
 		assert.Equal(t, tc.cache, response.Header().Get("Cache-Control"), tc.path)
+		assertPublicFingerprintLogCache(t, response, tc.path)
 	}
 	response := routerRequest(engine, http.MethodGet, "/api/fingerprints/log/anchors?from_size=0", "")
 	assert.NotContains(t, response.Body.String(), "synthetic error", "the anchors view hides last_error")
@@ -867,6 +884,7 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code)
 	assert.Equal(t, "application/octet-stream", response.Header().Get("Content-Type"))
 	assert.Equal(t, short, response.Header().Get("Cache-Control"))
+	assertPublicFingerprintLogCache(t, response, "anchor OTS file")
 	assert.Equal(t, fmt.Sprintf(`attachment; filename="fp-anchor-%d.ots"`, anchor.Id), response.Header().Get("Content-Disposition"))
 	assert.True(t, bytes.HasPrefix(response.Body.Bytes(), []byte("\x00OpenTimestamps\x00\x00Proof\x00")))
 	assert.True(t, bytes.Contains(response.Body.Bytes(), digest[:]), "the file commits to the anchored digest")
@@ -884,6 +902,7 @@ func TestFingerprintLogRoutesArePublicOnlyWhenEnabled(t *testing.T) {
 		assert.Equal(t, http.StatusOK, response.Code, path)
 		assert.Contains(t, response.Body.String(), `"success":false`, path)
 		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), path)
+		assert.Equal(t, []string{"*"}, response.Header().Values("Vary"), path)
 	}
 	response = routerRequest(engine, http.MethodGet, "/api/fingerprints/log/checkpoints/999", "")
 	assert.Contains(t, response.Body.String(), `"message_key":"Checkpoint {{size}} was not found"`, "a console message reaches the public as it is")

@@ -3383,7 +3383,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	// The plugin route authenticates as in production, then names itself.
 	handlers := func(generation *jsplugin.RoutingGeneration, group jsplugin.RouteGroup) []gin.HandlerFunc {
 		production := productionPluginRouteHandlers(generation, group)
-		return []gin.HandlerFunc{production[0], production[1], production[2], func(c *gin.Context) {
+		return []gin.HandlerFunc{production[0], production[1], production[2], production[3], func(c *gin.Context) {
 			c.String(http.StatusOK, "plugin %s for user %d", group.Bindings[0].Plugin.Meta.Key, c.GetInt("id"))
 		}}
 	}

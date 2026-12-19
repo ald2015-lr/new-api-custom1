@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -350,7 +351,7 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 			case "telegram":
 				require.NoError(t, model.DB.Model(user).Update("telegram_id", "42").Error)
 				state, code := telegram.authorization(t, "login", service.AuthIdentity{}, "", telegramIdentityClaims(42))
-				response = telegramOAuthCallback(state, code, service.AuthIdentity{})
+				response = telegram.callback(state, code, service.AuthIdentity{})
 			case "wechat":
 				require.NoError(t, model.DB.Model(user).Update("wechat_id", "bound-wechat").Error)
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -762,12 +763,17 @@ func TestOAuthLoginConsumesFlowOnlyAfterProviderIdentity(t *testing.T) {
 
 func TestOAuthLoginConsumesFlowAfterProviderIdentityAndOnProviderError(t *testing.T) {
 	provider := setupAuthFlowControllerTest(t)
+	// The login fails after the flow is consumed: the provider identity is new
+	// and registration is closed.
+	previousRegister := common.RegisterEnabled
+	common.RegisterEnabled = false
+	t.Cleanup(func() { common.RegisterEnabled = previousRegister })
 
 	provider.exchangeErr = nil
 	provider.userInfoErr = nil
 	successToken, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
 		Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin,
-		Payload: `{invalid`, ExpiresAt: time.Now().Add(time.Minute),
+		Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute),
 	})
 	require.NoError(t, err)
 	router := gin.New()
@@ -808,15 +814,322 @@ func TestOAuthBindProviderErrorConsumesSessionBoundFlow(t *testing.T) {
 	}
 	require.NoError(t, common.Unmarshal(started.Body.Bytes(), &result))
 	require.NotEmpty(t, result.Data.FlowToken)
-	response := securityEnrollmentRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+result.Data.FlowToken+"&error=access_denied&error_description=cancelled", "", "", identity, func(c *gin.Context) {
+	response := securityEnrollmentRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+result.Data.FlowToken+"&error=access_denied&error_description=cancelled", "", "", identity, fromStartingBrowser(oauthBrowserBindingFrom(t, started), func(c *gin.Context) {
 		c.Params = gin.Params{{Key: "provider", Value: "auth-flow-test"}}
 		HandleOAuth(c)
-	})
+	}))
 	assert.Equal(t, http.StatusOK, response.Code)
 	_, err := model.GetAuthFlow(result.Data.FlowToken, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
 	assert.ErrorIs(t, err, model.ErrAuthFlowConsumed)
 	assert.Zero(t, provider.exchangeCalls)
 	assert.Zero(t, provider.userInfoCalls)
+}
+
+// oauthBrowserBindingFrom returns the browser binding cookie that a
+// POST /api/oauth/state response set.
+func oauthBrowserBindingFrom(t *testing.T, started *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	var bindings []*http.Cookie
+	for _, cookie := range started.Result().Cookies() {
+		if cookie.Name == "new_api_oauth_binding" {
+			bindings = append(bindings, cookie)
+		}
+	}
+	require.Len(t, bindings, 1, "a flow start sets exactly one browser binding cookie")
+	return bindings[0]
+}
+
+// fromStartingBrowser sends the binding cookie with the callback, as the
+// browser that started the flow does.
+func fromStartingBrowser(binding *http.Cookie, handler gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.AddCookie(&http.Cookie{Name: binding.Name, Value: binding.Value})
+		handler(c)
+	}
+}
+
+// newTestBindingNonce returns a well-formed binding nonce that no flow
+// stores, such as another browser holds.
+func newTestBindingNonce(t *testing.T) string {
+	t.Helper()
+	raw := make([]byte, 32)
+	_, err := rand.Read(raw)
+	require.NoError(t, err)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// startOAuthLogin starts a login flow of the auth-flow-test provider from a
+// browser that sends the binding cookie value (none when empty), and returns
+// the response and the flow token.
+func startOAuthLogin(t *testing.T, binding string) (*httptest.ResponseRecorder, string) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/oauth/state", strings.NewReader(`{"provider":"auth-flow-test","intent":"login"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	if binding != "" {
+		c.Request.AddCookie(&http.Cookie{Name: "new_api_oauth_binding", Value: binding})
+	}
+	GenerateOAuthCode(c)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Success bool `json:"success"`
+		Data    struct {
+			FlowToken string `json:"flow_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success, recorder.Body.String())
+	return recorder, response.Data.FlowToken
+}
+
+// storedBrowserBinding returns the browser binding the flow's payload holds.
+func storedBrowserBinding(t *testing.T, flowToken string) (string, string) {
+	t.Helper()
+	flow, err := model.GetAuthFlow(flowToken, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
+	require.NoError(t, err)
+	var payload map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(flow.Payload, &payload))
+	binding, _ := payload["browser_binding"].(string)
+	return binding, flow.Payload
+}
+
+func sha256Hex(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestGenerateOAuthCodeSetsBrowserBindingCookie(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SESSION_COOKIE_SECURE=%t", secure), func(t *testing.T) {
+			setupAuthFlowControllerTest(t)
+			previous := common.SessionCookieSecure
+			common.SessionCookieSecure = secure
+			t.Cleanup(func() { common.SessionCookieSecure = previous })
+
+			started, flowToken := startOAuthLogin(t, "")
+			binding := oauthBrowserBindingFrom(t, started)
+			assert.Equal(t, "/api/oauth", binding.Path)
+			assert.Empty(t, binding.Domain)
+			assert.True(t, binding.HttpOnly)
+			assert.Equal(t, http.SameSiteLaxMode, binding.SameSite)
+			assert.Equal(t, secure, binding.Secure)
+			assert.Equal(t, 600, binding.MaxAge)
+			assert.WithinDuration(t, time.Now().Add(10*time.Minute), binding.Expires, time.Minute)
+			require.Len(t, binding.Value, 43, "one nonce")
+			raw, err := base64.RawURLEncoding.DecodeString(binding.Value)
+			require.NoError(t, err)
+			assert.Len(t, raw, 32)
+
+			stored, payload := storedBrowserBinding(t, flowToken)
+			assert.Equal(t, sha256Hex(binding.Value), stored)
+			assert.NotContains(t, payload, binding.Value, "the flow stores only the hash")
+		})
+	}
+}
+
+func TestGenerateOAuthCodeKeepsRecentBrowserBindings(t *testing.T) {
+	setupAuthFlowControllerTest(t)
+	earlier := []string{newTestBindingNonce(t), newTestBindingNonce(t), newTestBindingNonce(t), newTestBindingNonce(t)}
+	started, flowToken := startOAuthLogin(t, strings.Join(earlier, ".")+".not-a-nonce")
+
+	values := strings.Split(oauthBrowserBindingFrom(t, started).Value, ".")
+	require.Len(t, values, 4, "the fresh nonce and the three newest earlier ones")
+	assert.Equal(t, earlier[:3], values[1:])
+	assert.NotContains(t, earlier, values[0])
+	stored, _ := storedBrowserBinding(t, flowToken)
+	assert.Equal(t, sha256Hex(values[0]), stored, "the flow binds the fresh server nonce, never a supplied one")
+}
+
+// oauthTestNode is one node of a site: an engine that serves the flow start
+// and the callback, signed in as identity when it names a user. Nodes share
+// only the database.
+func oauthTestNode(identity service.AuthIdentity) *gin.Engine {
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		if identity.UserID == 0 {
+			return
+		}
+		c.Set("id", identity.UserID)
+		c.Set("role", common.RoleCommonUser)
+		c.Set("session_id", identity.SessionID)
+		c.Set("auth_version", identity.UserAuthVersion)
+		c.Set("session_version", identity.SessionVersion)
+	})
+	engine.POST("/api/oauth/state", GenerateOAuthCode)
+	engine.GET("/api/oauth/:provider", HandleOAuth)
+	return engine
+}
+
+// A callback proceeds only from the browser that started the flow; the flow
+// starts on one node and completes on another, which verifies it from the
+// shared database alone. A refusal reaches no provider and keeps the flow.
+func TestOAuthCallbackRequiresTheStartingBrowser(t *testing.T) {
+	type testCase struct{ intent, browser string }
+	var cases []testCase
+	for _, intent := range []string{model.AuthFlowIntentLogin, model.AuthFlowIntentBind} {
+		for _, browser := range []string{"starting browser", "no cookie", "another browser", "among recent bindings"} {
+			cases = append(cases, testCase{intent, browser})
+		}
+	}
+	cases = append(cases, testCase{model.AuthFlowIntentVerify, "no cookie"})
+	for _, test := range cases {
+		t.Run(test.intent+"/"+test.browser, func(t *testing.T) {
+			user, identity := setupSecurityEnrollmentTest(t)
+			const slug = "browser-binding-test"
+			var provider *authFlowTestOAuthProvider
+			request := map[string]string{"provider": slug, "intent": test.intent}
+			proof := ""
+			switch test.intent {
+			case model.AuthFlowIntentLogin:
+				login := &boundLoginOAuthProvider{userID: user.Id}
+				provider = &login.authFlowTestOAuthProvider
+				oauth.Register(slug, login)
+				identity = service.AuthIdentity{}
+			case model.AuthFlowIntentBind:
+				github := &legacyGitHubOAuthProvider{providerUserID: "900001", legacyID: "octocat-legacy"}
+				provider = &github.authFlowTestOAuthProvider
+				oauth.Register(slug, github)
+				proof = issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccountBind, Context: []byte(`{"provider":"` + slug + `"}`)}, service.VerificationMethodPassword)
+			case model.AuthFlowIntentVerify:
+				require.NoError(t, model.DB.Model(user).Updates(map[string]any{"password": "", "github_id": "linked-user", "email": "same@example.com"}).Error)
+				verify := &enrollmentOAuthProvider{externalID: "linked-user"}
+				provider = &verify.authFlowTestOAuthProvider
+				oauth.Register(slug, verify)
+				request["scope"] = "2fa.setup"
+			}
+			t.Cleanup(func() { oauth.Unregister(slug) })
+
+			body, err := common.Marshal(request)
+			require.NoError(t, err)
+			startRequest := httptest.NewRequest(http.MethodPost, "/api/oauth/state", strings.NewReader(string(body)))
+			startRequest.Header.Set("Content-Type", "application/json")
+			startRequest.Header.Set("X-Security-Proof", proof)
+			started := httptest.NewRecorder()
+			oauthTestNode(identity).ServeHTTP(started, startRequest)
+			var start struct {
+				Success bool `json:"success"`
+				Data    struct {
+					FlowToken string `json:"flow_token"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(started.Body.Bytes(), &start))
+			require.True(t, start.Success, started.Body.String())
+			binding := oauthBrowserBindingFrom(t, started)
+
+			callback := httptest.NewRequest(http.MethodGet, "/api/oauth/"+slug+"?state="+start.Data.FlowToken+"&code=provider-code", nil)
+			switch test.browser {
+			case "starting browser":
+				callback.AddCookie(&http.Cookie{Name: binding.Name, Value: binding.Value})
+			case "another browser":
+				callback.AddCookie(&http.Cookie{Name: binding.Name, Value: newTestBindingNonce(t)})
+			case "among recent bindings":
+				recent := []string{newTestBindingNonce(t), newTestBindingNonce(t), newTestBindingNonce(t), binding.Value}
+				callback.AddCookie(&http.Cookie{Name: binding.Name, Value: strings.Join(recent, ".")})
+			}
+			response := httptest.NewRecorder()
+			oauthTestNode(identity).ServeHTTP(response, callback)
+			var result struct {
+				Success    bool   `json:"success"`
+				Code       string `json:"code"`
+				MessageKey string `json:"message_key"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+
+			if test.browser == "no cookie" || test.browser == "another browser" {
+				assert.Equal(t, http.StatusForbidden, response.Code)
+				assert.False(t, result.Success)
+				assert.Equal(t, "OAUTH_BROWSER_MISMATCH", result.Code)
+				assert.Equal(t, "This authorization was not started in this browser. Please start again from this browser.", result.MessageKey)
+				assert.Zero(t, provider.exchangeCalls)
+				assert.Empty(t, response.Header().Values("Set-Cookie"))
+				_, err := model.GetAuthFlow(start.Data.FlowToken, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
+				assert.NoError(t, err, "a refused callback leaves the flow to the starting browser")
+				if test.intent == model.AuthFlowIntentBind {
+					audits, params := legacyGitHubBindingAudits(t)
+					require.Len(t, audits, 1)
+					assert.False(t, audits[0].Success)
+					var recorded map[string]any
+					require.NoError(t, common.UnmarshalJsonStr(params[0], &recorded))
+					assert.Equal(t, "OAUTH_BROWSER_MISMATCH", recorded["code"])
+					assert.Equal(t, false, recorded["success"])
+				}
+				return
+			}
+			assert.Equal(t, 1, provider.exchangeCalls)
+			assert.True(t, result.Success, response.Body.String())
+			if test.intent == model.AuthFlowIntentBind {
+				var bound model.User
+				require.NoError(t, model.DB.First(&bound, user.Id).Error)
+				assert.Equal(t, "900001", bound.GitHubId)
+				return
+			}
+			assert.Contains(t, response.Body.String(), `"access_token"`, "the login returns a session bundle")
+		})
+	}
+}
+
+func TestOAuthProviderErrorFromAnotherBrowserLeavesFlowUnconsumed(t *testing.T) {
+	provider := setupAuthFlowControllerTest(t)
+	started, flowToken := startOAuthLogin(t, "")
+	router := gin.New()
+	router.GET("/api/oauth/:provider", HandleOAuth)
+	path := "/api/oauth/auth-flow-test?state=" + flowToken + "&error=access_denied"
+	match := model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth}
+
+	foreign := httptest.NewRecorder()
+	router.ServeHTTP(foreign, httptest.NewRequest(http.MethodGet, path, nil))
+	assert.Equal(t, http.StatusForbidden, foreign.Code)
+	assert.Contains(t, foreign.Body.String(), `"code":"OAUTH_BROWSER_MISMATCH"`)
+	_, err := model.GetAuthFlow(flowToken, match)
+	require.NoError(t, err, "another browser cannot burn the flow with a provider error")
+
+	own := httptest.NewRequest(http.MethodGet, path, nil)
+	own.AddCookie(oauthBrowserBindingFrom(t, started))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, own)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Contains(t, response.Body.String(), `"success":false`)
+	_, err = model.GetAuthFlow(flowToken, match)
+	assert.ErrorIs(t, err, model.ErrAuthFlowConsumed)
+	assert.Zero(t, provider.exchangeCalls)
+}
+
+// A flow written by a node without the browser check (rolling upgrade) has
+// no binding, and its login completes without the cookie.
+func TestOAuthCallbackAcceptsFlowsStartedByOlderNodes(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	const slug = "older-node-login-test"
+	provider := &boundLoginOAuthProvider{userID: user.Id}
+	oauth.Register(slug, provider)
+	t.Cleanup(func() { oauth.Unregister(slug) })
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: slug, Intent: model.AuthFlowIntentLogin, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
+	require.NoError(t, err)
+	router := gin.New()
+	router.GET("/api/oauth/:provider", HandleOAuth)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/oauth/"+slug+"?state="+token+"&code=provider-code", nil))
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Contains(t, response.Body.String(), `"success":true`, response.Body.String())
+	assert.Contains(t, response.Body.String(), `"access_token"`)
+	assert.Equal(t, 1, provider.exchangeCalls)
+}
+
+func TestOAuthCallbackRejectsUnreadableFlowPayloadBeforeProvider(t *testing.T) {
+	provider := setupAuthFlowControllerTest(t)
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
+		Purpose: model.AuthFlowPurposeOAuth, Provider: "auth-flow-test", Intent: model.AuthFlowIntentLogin,
+		Payload: `{invalid`, ExpiresAt: time.Now().Add(time.Minute),
+	})
+	require.NoError(t, err)
+	router := gin.New()
+	router.GET("/api/oauth/:provider", HandleOAuth)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/oauth/auth-flow-test?state="+token+"&code=test", nil))
+	assert.Contains(t, response.Body.String(), `"code":"AUTH_FLOW_INVALID"`)
+	assert.Zero(t, provider.exchangeCalls)
+	_, err = model.GetAuthFlow(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeOAuth})
+	assert.NoError(t, err)
 }
 
 // legacyGitHubOAuthProvider follows the GitHub provider contract: the numeric
@@ -1101,10 +1414,10 @@ func TestOAuthBindIgnoresLegacyGitHubUsernames(t *testing.T) {
 			}
 			require.NoError(t, common.Unmarshal(started.Body.Bytes(), &flow))
 			require.NotEmpty(t, flow.Data.FlowToken, started.Body.String())
-			response := securityEnrollmentRequest(http.MethodGet, "/api/oauth/"+slug+"?state="+flow.Data.FlowToken+"&code=provider-code", "", "", identity, func(c *gin.Context) {
+			response := securityEnrollmentRequest(http.MethodGet, "/api/oauth/"+slug+"?state="+flow.Data.FlowToken+"&code=provider-code", "", "", identity, fromStartingBrowser(oauthBrowserBindingFrom(t, started), func(c *gin.Context) {
 				c.Params = gin.Params{{Key: "provider", Value: slug}}
 				HandleOAuth(c)
-			})
+			}))
 			var result struct {
 				Success bool   `json:"success"`
 				Message string `json:"message"`

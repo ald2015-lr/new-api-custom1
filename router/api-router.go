@@ -19,6 +19,8 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter.Use(middleware.RouteTag("api"))
 	// Images are compressed already; v0.0.6's default list lacks .webp.
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedExtensions([]string{".png", ".gif", ".jpeg", ".jpg", ".webp"})))
+	// After gzip, which writes "Vary: Accept-Encoding" before the handlers run.
+	apiRouter.Use(middleware.NoSharedCache())
 	apiRouter.Use(middleware.AccessTokenAudit())
 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
 	apiRouter.Use(middleware.GlobalAPIRateLimit())

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/http-client'
+import { assertOwnUserProfile } from '@/lib/response-identity'
 import { authRequestOptions, authResult } from '@/lib/secure-verification'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -45,7 +46,7 @@ export async function getSelf() {
   const res = await api.get('/api/user/self', {
     skipErrorHandler: true,
   })
-  return res.data
+  return assertOwnUserProfile(res.data)
 }
 
 export async function getUserModels(): Promise<{

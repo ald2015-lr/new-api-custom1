@@ -26,10 +26,13 @@ import {
 } from '@tanstack/react-router'
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
 import { useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { NavigationProgress } from '@/components/navigation-progress'
 import { Toaster } from '@/components/ui/sonner'
 import { ThemeCustomizationProvider } from '@/context/theme-customization-provider'
+import { AccountChangeDialog } from '@/features/auth/components/account-change-dialog'
 import { saveAffiliateCode } from '@/features/auth/lib/storage'
 import { GeneralError } from '@/features/errors/general-error'
 import { NotFoundError } from '@/features/errors/not-found-error'
@@ -37,19 +40,36 @@ import { NoticePopupGate } from '@/features/notice-popup/components/notice-popup
 import { getSetupStatus } from '@/features/setup/api'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import {
+  announceAccountChange,
   bootstrapAuthentication,
+  checkSessionAfterResume,
   clearAuthenticatedClientState,
   clearAuthentication,
+  consumeAccountChangeNotice,
+  subscribeUserScopedCacheReset,
 } from '@/lib/auth-session'
-import { subscribeAuthSessionEvents } from '@/lib/auth-session-sync'
+import {
+  subscribeAuthResume,
+  subscribeAuthSessionEvents,
+} from '@/lib/auth-session-sync'
 import { resolveLegacyRoute } from '@/lib/legacy-route'
+import {
+  AUTH_RESPONSE_USER_MISMATCH,
+  RESPONSE_USER_MISMATCH_MESSAGE,
+  subscribeResponseUserMismatch,
+} from '@/lib/response-identity'
 import { flushPendingStaleBundleNotice } from '@/lib/stale-bundle'
 import { readStatusForGuard } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 
+const RESPONSE_MISMATCH_CLEAR_INTERVAL_MS = 60_000
+
 function RootComponent() {
+  const { t } = useTranslation()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const user = useAuthStore((s) => s.auth.user)
+  const bootstrapState = useAuthStore((s) => s.auth.bootstrapState)
 
   // Load system configuration (logo, system name, etc.) from backend
   useSystemConfig({ autoLoad: true })
@@ -67,17 +87,8 @@ function RootComponent() {
     }
   }, [])
 
-  useEffect(
-    () =>
-      useAuthStore.subscribe((state, previousState) => {
-        const sid = state.auth.session?.sid
-        const previousSID = previousState.auth.session?.sid
-        if (sid !== previousSID) {
-          queryClient.clear()
-        }
-      }),
-    [queryClient]
-  )
+  // Cached queries belong to one session and one user.
+  useEffect(() => subscribeUserScopedCacheReset(queryClient), [queryClient])
 
   useEffect(
     () =>
@@ -87,7 +98,12 @@ function RootComponent() {
         if (event.kind === 'authenticated') {
           if (event.sid === currentSID) return
           if (currentSID) {
+            // Another tab signed this browser in: this tab never carries on
+            // as its old account, and after the reload it names the new one.
+            const previousUserId = useAuthStore.getState().auth.user?.id
             clearAuthentication(false)
+            announceAccountChange(previousUserId)
+            return
           }
           window.location.reload()
           return
@@ -101,10 +117,56 @@ function RootComponent() {
     [navigate, queryClient]
   )
 
+  // A tab that was hidden or restored from the back/forward cache may have
+  // missed a cross-tab event: check the session when the browser changed user.
+  useEffect(
+    () =>
+      subscribeAuthResume(() => {
+        void (async () => {
+          const outcome = await checkSessionAfterResume()
+          if (outcome?.kind === 'anonymous') {
+            await navigate({ to: '/sign-in', replace: true })
+          }
+        })()
+      }),
+    [navigate]
+  )
+
+  // A response answered for another user was blocked: drop everything cached
+  // and say so once, however many requests were affected. Clearing makes the
+  // mounted queries fetch again, so it happens at most once a minute; a query
+  // blocked again just fails (it is never retried) instead of looping.
+  useEffect(() => {
+    let clearedAt = Number.NEGATIVE_INFINITY
+    return subscribeResponseUserMismatch(() => {
+      if (Date.now() - clearedAt >= RESPONSE_MISMATCH_CLEAR_INTERVAL_MS) {
+        clearedAt = Date.now()
+        queryClient.clear()
+      }
+      toast.error(t(RESPONSE_USER_MISMATCH_MESSAGE), {
+        id: AUTH_RESPONSE_USER_MISMATCH,
+      })
+    })
+  }, [queryClient, t])
+
+  useEffect(() => {
+    if (bootstrapState !== 'complete') return
+    const name = consumeAccountChangeNotice(user)
+    if (name) {
+      toast.warning(
+        t(
+          'This browser is now signed in as {{name}}. The previous account was signed out in this tab.',
+          { name }
+        )
+      )
+    }
+  }, [bootstrapState, user, t])
+
   return (
     <ThemeCustomizationProvider>
       <NavigationProgress />
       <Outlet />
+      <AccountChangeDialog />
       <Toaster closeButton duration={5000} position='top-center' richColors />
       <NoticePopupGate />
       {import.meta.env.MODE === 'development' && (
