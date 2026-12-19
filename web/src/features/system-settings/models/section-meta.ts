@@ -46,3 +46,4 @@ const modelsMeta = createSectionMeta<ModelsSectionId>({
 export const MODELS_SECTION_IDS = modelsMeta.sectionIds
 export const MODELS_DEFAULT_SECTION = modelsMeta.defaultSection
 export const getModelsSectionNavItems = modelsMeta.getSectionNavItems
+export const resolveModelsSection = modelsMeta.resolveAllowedSection

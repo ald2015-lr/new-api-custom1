@@ -9706,6 +9706,26 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{total}} 个 KEY 中有 {{count}} 个 V5 额度已用完：现在用它们生成 V5 图片要花 Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{total}} 个 KEY 中有 {{count}} 个 V5 额度不足；用它们生成 V5 图片暂时还不花 Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "{{total}} 个 KEY 中有 {{count}} 个现在生成 V5 图片不花 Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 个 KEY 中有 {{count}} 个 Anlas 不足，不够付一张按 Anlas 计价的 V5 图片"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 个 KEY 中有 {{count}} 个 Anlas 不足，不够付一张按 Anlas 计价的 V5 图片",
+    "View every system settings section except the payment gateway, including custom OAuth providers and price sync sources.": "查看除支付网关以外的所有系统设置，包括自定义 OAuth 提供商和价格同步来源。",
+    "Change every system settings section except the payment gateway, including sign-in methods, email delivery and security limits. Billing sections also need Recharge users and manage plans.": "修改除支付网关以外的所有系统设置，包括登录方式、邮件发送和安全限制。计费相关部分还需要「为用户充值和管理套餐」权限。",
+    "View installed task plugins, request processing instances and their settings.": "查看已安装的任务插件、请求处理实例及其设置。",
+    "Install, configure, test and remove task plugins, and change request processing.": "安装、配置、测试和移除任务插件，并修改请求处理。",
+    "View performance, system tasks, system information and upstream diagnostics in logs.": "查看性能、系统任务、系统信息以及日志中的上游诊断信息。",
+    "Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.": "运行维护任务和性能操作。清理日志还需要「为用户充值和管理套餐」权限。",
+    "View model audit status, runs, references, settings and the private transparency log.": "查看模型审计状态、运行记录、参考来源、设置以及未公开的透明日志。",
+    "Run model audits and change their references, vendor keys, targets and settings.": "运行模型审计，并修改参考来源、厂商密钥、审计目标和设置。",
+    "View payment gateway settings. Secret keys are never shown.": "查看支付网关设置。密钥始终不会显示。",
+    "Change payment gateway settings and keys, and confirm the payment compliance terms.": "修改支付网关设置和密钥，并确认支付合规条款。",
+    "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings": "在 root 检查登录设置之前，管理员账号暂时不能用这种方式登录",
+    "Only root can change this setting": "只有 root 可以修改此设置",
+    "Sign-in settings need root review": "需要 root 检查登录设置",
+    "An administrator changed sign-in or email delivery settings. Until root reviews them and confirms, administrator and root accounts cannot sign in with OIDC, custom OAuth or WeChat, and password reset emails are not sent to them.": "有管理员修改了登录或邮件发送设置。在 root 检查并确认之前，管理员和 root 账号无法通过 OIDC、自定义 OAuth 或微信登录，也不会收到密码重置邮件。",
+    "Mark as reviewed": "标记为已检查",
+    "Mark sign-in settings as reviewed?": "将登录设置标记为已检查？",
+    "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "请确认 OIDC、自定义 OAuth、微信、邮件发送和服务器地址设置无误。",
+    "Sign-in settings marked as reviewed": "已将登录设置标记为已检查",
+    "paused for administrator accounts until root reviews the sign-in settings": "在 root 检查登录设置前暂停向管理员账号发送",
+    "Only root and administrators with model audit access can see this page now.": "当前仅 root 和拥有模型审计权限的管理员可以看到此页面。"
   }
 }

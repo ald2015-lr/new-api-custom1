@@ -1318,6 +1318,11 @@ describe('password reset and sign-in protection events', () => {
     ],
     [
       reset,
+      { ...address, outcome: 'privileged_review_required' },
+      'Password reset request for user@example.com: paused for administrator accounts until root reviews the sign-in settings',
+    ],
+    [
+      reset,
       { ...address, outcome: 'send_failed', detail: 'smtp_error' },
       'Password reset request for user@example.com: email could not be sent',
     ],

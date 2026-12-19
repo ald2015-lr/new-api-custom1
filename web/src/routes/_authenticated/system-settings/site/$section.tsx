@@ -19,20 +19,22 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { SiteSettings } from '@/features/system-settings/site'
-import {
-  SITE_DEFAULT_SECTION,
-  SITE_SECTION_IDS,
-} from '@/features/system-settings/site/section-meta'
+import { resolveSiteSection } from '@/features/system-settings/site/section-meta'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute(
   '/_authenticated/system-settings/site/$section'
 )({
   beforeLoad: ({ params }) => {
-    const validSections = SITE_SECTION_IDS as unknown as string[]
-    if (!validSections.includes(params.section)) {
+    const section = resolveSiteSection(
+      params.section,
+      useAuthStore.getState().auth.user
+    )
+    if (section === null) throw redirect({ to: '/system-settings/site' })
+    if (section !== params.section) {
       throw redirect({
         to: '/system-settings/site/$section',
-        params: { section: SITE_DEFAULT_SECTION },
+        params: { section },
       })
     }
   },

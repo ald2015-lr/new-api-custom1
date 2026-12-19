@@ -68,10 +68,16 @@ import {
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
 import { LOG_TYPE_ENUM } from '../../constants'
@@ -539,6 +545,14 @@ interface DetailsDialogProps {
 export function DetailsDialog(props: DetailsDialogProps) {
   const { t } = useTranslation()
   const { copiedText, copyToClipboard } = useCopyToClipboard({ notify: false })
+  // Plugin icons are served to plugin readers only.
+  const canLoadPluginIcons = useAuthStore((state) =>
+    holdsAdminPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.PLUGIN,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
+  )
   const other = getLogOther(props.log)
   const typeConfig = getLogTypeConfig(props.log.type)
 
@@ -1436,7 +1450,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
           >
             <RequestPluginRecord
               items={other.request_plugins}
-              loadIcons={props.isRoot}
+              loadIcons={canLoadPluginIcons}
             />
           </DetailSection>
         ) : null}

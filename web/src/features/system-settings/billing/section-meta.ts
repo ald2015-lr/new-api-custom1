@@ -16,6 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+} from '@/lib/admin-permissions'
+
 import { createSectionMeta } from '../utils/section-meta'
 
 /**
@@ -25,16 +30,64 @@ import { createSectionMeta } from '../utils/section-meta'
  * Keep it in step with section-registry.tsx (same ids, order and default;
  * checked by ../__tests__/section-meta.test.tsx).
  */
+// Quota, prices and rewards are recharge information: a deputy admin (no
+// billing:read) sees none of them. The payment gateway is root's unless root
+// grants payment_gateway to one admin.
+const BILLING_READ = {
+  resource: ADMIN_PERMISSION_RESOURCES.BILLING,
+  action: ADMIN_PERMISSION_ACTIONS.READ,
+}
+const PAYMENT_GATEWAY_READ = {
+  resource: ADMIN_PERMISSION_RESOURCES.PAYMENT_GATEWAY,
+  action: ADMIN_PERMISSION_ACTIONS.READ,
+}
+
 const BILLING_SECTIONS = [
-  { id: 'quota', titleKey: 'Quota Settings' },
-  { id: 'currency', titleKey: 'Currency & Display' },
-  { id: 'model-pricing', titleKey: 'Model Pricing' },
-  { id: 'novelai-pricing', titleKey: 'NovelAI Pricing' },
-  { id: 'group-pricing', titleKey: 'Group Pricing' },
-  { id: 'group-access', titleKey: 'Group Access' },
-  { id: 'group-billing', titleKey: 'Group Billing' },
-  { id: 'payment', titleKey: 'Payment Gateway' },
-  { id: 'checkin', titleKey: 'Check-in Rewards' },
+  {
+    id: 'quota',
+    titleKey: 'Quota Settings',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'currency',
+    titleKey: 'Currency & Display',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'model-pricing',
+    titleKey: 'Model Pricing',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'novelai-pricing',
+    titleKey: 'NovelAI Pricing',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'group-pricing',
+    titleKey: 'Group Pricing',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'group-access',
+    titleKey: 'Group Access',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'group-billing',
+    titleKey: 'Group Billing',
+    requiredPermission: BILLING_READ,
+  },
+  {
+    id: 'payment',
+    titleKey: 'Payment Gateway',
+    requiredPermission: PAYMENT_GATEWAY_READ,
+  },
+  {
+    id: 'checkin',
+    titleKey: 'Check-in Rewards',
+    requiredPermission: BILLING_READ,
+  },
 ] as const
 
 type BillingSectionId = (typeof BILLING_SECTIONS)[number]['id']
@@ -49,3 +102,4 @@ const billingMeta = createSectionMeta<BillingSectionId>({
 export const BILLING_SECTION_IDS = billingMeta.sectionIds
 export const BILLING_DEFAULT_SECTION = billingMeta.defaultSection
 export const getBillingSectionNavItems = billingMeta.getSectionNavItems
+export const resolveBillingSection = billingMeta.resolveAllowedSection

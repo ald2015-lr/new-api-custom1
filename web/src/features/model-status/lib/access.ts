@@ -18,20 +18,37 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { QueryClient } from '@tanstack/react-query'
 
-import { ROLE } from '@/lib/roles'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { statusQueryOptions } from '@/lib/status-query'
-import { useAuthStore } from '@/stores/auth-store'
+import { type AuthUser, useAuthStore } from '@/stores/auth-store'
 
 /**
- * Whether a user of `role` may open the model status page: root always,
+ * Whether `user` reads model audits (root, or an admin holding model_audit
+ * read): such a viewer sees every site name on the model status page, while
+ * the page is off for users too, and may open the model audit console.
+ */
+export function canReadModelAudit(user: AuthUser | null | undefined): boolean {
+  return holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.MODEL_AUDIT,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
+}
+
+/**
+ * Whether `user` may open the model status page: model audit readers always,
  * other users while /api/status says audits and the user page are on. The
  * server enforces the same rule on GET /api/fingerprints/models.
  */
 export function canViewModelStatus(
-  role: number | undefined,
+  user: AuthUser | null | undefined,
   status: Record<string, unknown> | null | undefined
 ): boolean {
-  if ((role ?? ROLE.GUEST) >= ROLE.SUPER_ADMIN) return true
+  if (canReadModelAudit(user)) return true
   return status?.fingerprint_public_status_enabled === true
 }
 
@@ -42,11 +59,11 @@ export function canViewModelStatus(
 export async function resolveModelStatusAccess(
   queryClient: QueryClient
 ): Promise<boolean> {
-  const role = useAuthStore.getState().auth.user?.role
-  if (canViewModelStatus(role, null)) return true
+  const user = useAuthStore.getState().auth.user
+  if (canViewModelStatus(user, null)) return true
   try {
     const status = await queryClient.fetchQuery(statusQueryOptions)
-    return canViewModelStatus(role, status)
+    return canViewModelStatus(user, status)
   } catch {
     return false
   }

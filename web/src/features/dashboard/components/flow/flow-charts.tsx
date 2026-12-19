@@ -84,6 +84,11 @@ import type {
   FlowOverflowMode,
   FlowRole,
 } from '@/features/dashboard/types'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { formatQuota } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -260,10 +265,15 @@ export function FlowCharts(props: FlowChartsProps) {
   const textColor = useThemeColor('--foreground')
   const chartInstanceRef = useRef<IVChart | null>(null)
   const user = useAuthStore((state) => state.auth.user)
-  const isRoot = Boolean(user?.role && user.role >= ROLE.SUPER_ADMIN)
+  // The node and token breakdown is served to ops readers (root by default).
+  const seesNodeBreakdown = holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.OPS,
+    ADMIN_PERMISSION_ACTIONS.READ
+  )
   const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
   let flowRole: FlowRole = 'user'
-  if (isRoot) {
+  if (seesNodeBreakdown) {
     flowRole = 'root'
   } else if (isAdmin) {
     flowRole = 'admin'

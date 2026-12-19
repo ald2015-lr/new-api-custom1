@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { PrivilegedSignInReviewNotice } from '../components/privileged-sign-in-review-notice'
 import { SettingsPage } from '../components/settings-page'
 import type { AuthSettings } from '../types'
 import {
@@ -99,7 +100,12 @@ export function AuthSettings() {
       routePath='/_authenticated/system-settings/auth/$section'
       defaultSettings={defaultAuthSettings}
       defaultSection={AUTH_DEFAULT_SECTION}
-      getSectionContent={getAuthSectionContent}
+      getSectionContent={(sectionId, settings) => (
+        <>
+          <PrivilegedSignInReviewNotice />
+          {getAuthSectionContent(sectionId, settings)}
+        </>
+      )}
       getSectionMeta={getAuthSectionMeta}
     />
   )

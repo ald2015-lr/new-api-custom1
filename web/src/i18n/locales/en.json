@@ -9706,6 +9706,26 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "V5 images through {{count}} of {{total}} keys do not spend Anlas now",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas",
+    "View every system settings section except the payment gateway, including custom OAuth providers and price sync sources.": "View every system settings section except the payment gateway, including custom OAuth providers and price sync sources.",
+    "Change every system settings section except the payment gateway, including sign-in methods, email delivery and security limits. Billing sections also need Recharge users and manage plans.": "Change every system settings section except the payment gateway, including sign-in methods, email delivery and security limits. Billing sections also need Recharge users and manage plans.",
+    "View installed task plugins, request processing instances and their settings.": "View installed task plugins, request processing instances and their settings.",
+    "Install, configure, test and remove task plugins, and change request processing.": "Install, configure, test and remove task plugins, and change request processing.",
+    "View performance, system tasks, system information and upstream diagnostics in logs.": "View performance, system tasks, system information and upstream diagnostics in logs.",
+    "Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.": "Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.",
+    "View model audit status, runs, references, settings and the private transparency log.": "View model audit status, runs, references, settings and the private transparency log.",
+    "Run model audits and change their references, vendor keys, targets and settings.": "Run model audits and change their references, vendor keys, targets and settings.",
+    "View payment gateway settings. Secret keys are never shown.": "View payment gateway settings. Secret keys are never shown.",
+    "Change payment gateway settings and keys, and confirm the payment compliance terms.": "Change payment gateway settings and keys, and confirm the payment compliance terms.",
+    "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings": "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings",
+    "Only root can change this setting": "Only root can change this setting",
+    "Sign-in settings need root review": "Sign-in settings need root review",
+    "An administrator changed sign-in or email delivery settings. Until root reviews them and confirms, administrator and root accounts cannot sign in with OIDC, custom OAuth or WeChat, and password reset emails are not sent to them.": "An administrator changed sign-in or email delivery settings. Until root reviews them and confirms, administrator and root accounts cannot sign in with OIDC, custom OAuth or WeChat, and password reset emails are not sent to them.",
+    "Mark as reviewed": "Mark as reviewed",
+    "Mark sign-in settings as reviewed?": "Mark sign-in settings as reviewed?",
+    "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.": "Confirm that the OIDC, custom OAuth, WeChat, email delivery and server address settings are correct.",
+    "Sign-in settings marked as reviewed": "Sign-in settings marked as reviewed",
+    "paused for administrator accounts until root reviews the sign-in settings": "paused for administrator accounts until root reviews the sign-in settings",
+    "Only root and administrators with model audit access can see this page now.": "Only root and administrators with model audit access can see this page now."
   }
 }
