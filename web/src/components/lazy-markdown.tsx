@@ -16,9 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Component, lazy, Suspense, type ReactNode } from 'react'
+import {
+  Component,
+  lazy,
+  Suspense,
+  type ComponentProps,
+  type ReactNode,
+} from 'react'
 
-import { loadMarkdown } from '@/components/markdown-loader'
+import { getLoadedMarkdown, loadMarkdown } from '@/components/markdown-loader'
 import { Skeleton } from '@/components/ui/skeleton'
 import { reloadOnceForChunkError } from '@/lib/chunk-load-error'
 import { cn } from '@/lib/utils'
@@ -36,6 +42,18 @@ type LazyMarkdownProps = {
 const Markdown = lazy(() =>
   loadMarkdown().then((module) => ({ default: module.Markdown }))
 )
+
+/**
+ * The renderer itself once it has loaded, else the lazy one. React.lazy
+ * suspends on its first render even when the chunk is already there, and
+ * React then keeps the placeholder up for a few hundred milliseconds.
+ * Rendered inside MarkdownBoundary, so a broken renderer still falls back.
+ */
+function MarkdownRenderer(props: ComponentProps<typeof Markdown>) {
+  const loaded = getLoadedMarkdown()
+  if (loaded) return <loaded.Markdown {...props} />
+  return <Markdown {...props} />
+}
 
 function PlainText(props: { children: string; className?: string }) {
   return (
@@ -96,14 +114,14 @@ export function LazyMarkdown(props: LazyMarkdownProps) {
           </div>
         }
       >
-        <Markdown
+        <MarkdownRenderer
           baseUrl={props.baseUrl}
           breaks={props.breaks}
           className={props.className}
           strict={props.strict}
         >
           {props.children}
-        </Markdown>
+        </MarkdownRenderer>
       </Suspense>
     </MarkdownBoundary>
   )
