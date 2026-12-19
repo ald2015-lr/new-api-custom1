@@ -163,6 +163,8 @@ export type SiteSettings = {
   'console_setting.notice_popup_revision': number
   /** Unix seconds of the last popup publish */
   'console_setting.notice_popup_published_at': number
+  /** What the live popup shows: '' the System Notice, 'announcement' a published announcement */
+  'console_setting.notice_popup_source': string
   SystemName: string
   Logo: string
   Footer: string
@@ -307,6 +309,16 @@ export type ContentSettings = {
   'console_setting.announcements_enabled': boolean
   'console_setting.faq_enabled': boolean
   'console_setting.uptime_kuma_enabled': boolean
+  /** Maximum characters per announcement (1–20000; anything else means 2000) */
+  'console_setting.announcement_max_length': number
+  'console_setting.notice_popup_enabled': boolean
+  'console_setting.notice_popup_revision': number
+  'console_setting.notice_popup_published_at': number
+  'console_setting.notice_popup_source': string
+  /** The announcement text as it was when published as the popup */
+  'console_setting.notice_popup_content': string
+  /** The id of the announcement the popup was published from, 0 otherwise */
+  'console_setting.notice_popup_announcement_id': number
   DataExportEnabled: boolean
   DataExportDefaultTime: string
   DataExportInterval: number

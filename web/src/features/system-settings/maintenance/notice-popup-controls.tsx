@@ -38,6 +38,56 @@ export type NoticePopupSettings = {
   revision: number
   /** Unix seconds of the last publish. */
   publishedAt: number
+  /** 'announcement' when the live popup was published from an announcement. */
+  source?: string
+}
+
+type NoticePopupSwitchProps = {
+  controlId: string
+  enabled: boolean
+  /** A popup was published at least once (revision above 0). */
+  published: boolean
+}
+
+/**
+ * The "Show as popup" switch, shared by the System Notice and announcements
+ * pages. It saves the setting at once and is disabled until a popup was
+ * published once.
+ */
+export function NoticePopupSwitch(props: NoticePopupSwitchProps) {
+  const { t } = useTranslation()
+  const readOnly = useSettingsPageReadOnly()
+  const updateOption = useUpdateOption()
+  const [enabled, setEnabled] = useState(props.enabled)
+
+  useEffect(() => {
+    setEnabled(props.enabled)
+  }, [props.enabled])
+
+  const handleToggle = async (checked: boolean) => {
+    try {
+      await updateOption.mutateAsync({
+        key: 'console_setting.notice_popup_enabled',
+        value: checked,
+      })
+      setEnabled(checked)
+    } catch {
+      /* useUpdateOption reports the failure. */
+    }
+  }
+
+  return (
+    <SettingsSwitchField
+      controlId={props.controlId}
+      checked={enabled}
+      disabled={readOnly || !props.published || updateOption.isPending}
+      onCheckedChange={(checked) => void handleToggle(checked)}
+      label={t('Show as popup')}
+      description={t(
+        'When off, nobody gets the popup. Turning it back on does not show it again to people who already closed it.'
+      )}
+    />
+  )
 }
 
 type NoticePopupControlsProps = {
@@ -55,27 +105,12 @@ export function NoticePopupControls(props: NoticePopupControlsProps) {
   const { t } = useTranslation()
   const titleId = useId()
   const readOnly = useSettingsPageReadOnly()
-  const updateOption = useUpdateOption()
   const publish = usePublishNoticePopup()
   const [confirmOpen, setConfirmOpen] = useState(false)
-  const [enabled, setEnabled] = useState(props.popup.enabled)
   const published = props.popup.revision > 0
-
-  useEffect(() => {
-    setEnabled(props.popup.enabled)
-  }, [props.popup.enabled])
-
-  const handleToggle = async (checked: boolean) => {
-    try {
-      await updateOption.mutateAsync({
-        key: 'console_setting.notice_popup_enabled',
-        value: checked,
-      })
-      setEnabled(checked)
-    } catch {
-      /* useUpdateOption reports the failure. */
-    }
-  }
+  const publishedTime = formatDateTimeObject(
+    new Date(props.popup.publishedAt * 1000)
+  )
 
   const handlePublish = async () => {
     const notice = props.getNotice()
@@ -100,25 +135,24 @@ export function NoticePopupControls(props: NoticePopupControlsProps) {
       <h4 id={titleId} className='font-medium'>
         {t('Popup announcement')}
       </h4>
-      <SettingsSwitchField
+      <NoticePopupSwitch
         controlId='notice-popup-enabled'
-        checked={enabled}
-        disabled={readOnly || !published || updateOption.isPending}
-        onCheckedChange={(checked) => void handleToggle(checked)}
-        label={t('Show as popup')}
-        description={t(
-          'When off, nobody gets the popup. Turning it back on does not show it again to people who already closed it.'
-        )}
+        enabled={props.popup.enabled}
+        published={published}
       />
       <p className='text-sm tabular-nums'>
         {published
-          ? t('Last published: {{time}}', {
-              time: formatDateTimeObject(
-                new Date(props.popup.publishedAt * 1000)
-              ),
-            })
+          ? t('Last published: {{time}}', { time: publishedTime })
           : t('Not published as a popup yet')}
       </p>
+      {published && props.popup.source === 'announcement' ? (
+        <p className='text-sm'>
+          {t(
+            'The current popup is an announcement published on {{time}} from Console Content → Announcements. Publishing the notice here replaces it.',
+            { time: publishedTime }
+          )}
+        </p>
+      ) : null}
       <div className='text-muted-foreground flex flex-col gap-1 text-xs'>
         <p>
           {t(

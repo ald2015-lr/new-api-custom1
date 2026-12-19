@@ -47,7 +47,10 @@ import {
   useSettingsPageReadOnly,
 } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
-import { useNoticeImageUploads } from '../hooks/use-notice-image-uploads'
+import {
+  imageFilesOf,
+  useNoticeImageUploads,
+} from '../hooks/use-notice-image-uploads'
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
   NoticePopupControls,
@@ -67,10 +70,6 @@ type NoticeSectionProps = {
 
 type NoticePreview = { key: number; content: string; publishedAt: number }
 
-function imageFiles(files: FileList | null | undefined): File[] {
-  return [...(files ?? [])].filter((file) => file.type.startsWith('image/'))
-}
-
 export function NoticeSection(props: NoticeSectionProps) {
   const { t } = useTranslation()
   // Without option:write the notice can be read and previewed, not saved,
@@ -84,7 +83,7 @@ export function NoticeSection(props: NoticeSectionProps) {
     resolver: zodResolver(noticeSchema),
     defaultValues: { Notice: props.defaultValue ?? '' },
   })
-  const images = useNoticeImageUploads(form, textareaRef)
+  const images = useNoticeImageUploads(form, 'Notice', textareaRef)
   const notice = useWatch({ control: form.control, name: 'Notice' }) ?? ''
   const noticeBlank = notice.trim() === ''
 
@@ -101,7 +100,7 @@ export function NoticeSection(props: NoticeSectionProps) {
   }
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = imageFiles(event.clipboardData?.files)
+    const files = imageFilesOf(event.clipboardData?.files)
     if (files.length === 0) return
     event.preventDefault()
     if (readOnly) return
@@ -177,7 +176,7 @@ export function NoticeSection(props: NoticeSectionProps) {
                     }}
                     onPaste={handlePaste}
                     onDrop={(event) => {
-                      const files = imageFiles(event.dataTransfer?.files)
+                      const files = imageFilesOf(event.dataTransfer?.files)
                       if (files.length === 0) return
                       // Dropped files never open in the tab, even read-only.
                       event.preventDefault()

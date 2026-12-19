@@ -16,19 +16,30 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+// Stands in for each image until the formatting symbols are stripped, so the
+// placeholder text itself is never stripped.
+const IMAGE_MARK = '\uE000'
+
 /**
- * Get plain text preview (strip HTML tags and Markdown formatting)
+ * Get plain text preview (strip HTML tags and Markdown formatting). Each
+ * image (a linked or bare Markdown image, or an `<img>` tag) becomes
+ * `imagePlaceholder`.
  */
 export function getPreviewText(
   content: string,
-  maxLength: number = 60
+  maxLength: number = 60,
+  imagePlaceholder: string = ''
 ): string {
   if (!content) return ''
   const plainText = content
-    .replace(/<[^>]*>/g, '') // Remove HTML tags
-    .replace(/[#*_]/g, '') // Remove Markdown formatting symbols
+    .replaceAll(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, IMAGE_MARK) // Linked images
+    .replaceAll(/!\[[^\]]*\]\([^)]*\)/g, IMAGE_MARK) // Markdown images
+    .replaceAll(/<img\b[^>]*>/gi, IMAGE_MARK) // HTML images
+    .replaceAll(/<[^>]*>/g, '') // Remove HTML tags
+    .replaceAll(/[#*_]/g, '') // Remove Markdown formatting symbols
+    .replaceAll(IMAGE_MARK, imagePlaceholder)
     .trim()
   return plainText.length > maxLength
-    ? plainText.substring(0, maxLength) + '...'
+    ? `${plainText.slice(0, maxLength)}...`
     : plainText
 }
