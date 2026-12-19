@@ -118,6 +118,32 @@ func optionKeyArea(key string) optionArea {
 	return optionAreaGeneral
 }
 
+// isExactOptionKey reports whether key can name only its own setting. The area
+// checks compare keys exactly, but MySQL matches the options key column case-
+// and accent-insensitively, skips ignorable characters and, in older
+// collations, trailing spaces: 'payaddress' would reach the PayAddress row as
+// a general setting. Setting names are plain ASCII, so a key with any other
+// character, or another letter case of a key the server knows, is refused.
+func isExactOptionKey(key string) bool {
+	plain := key != "" && !strings.ContainsFunc(key, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '_' && r != '-'
+	})
+	if !plain {
+		return false
+	}
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	if _, known := common.OptionMap[key]; known {
+		return true
+	}
+	for known := range common.OptionMap {
+		if strings.EqualFold(known, key) {
+			return false
+		}
+	}
+	return true
+}
+
 // optionAccess is what the caller may do with each option area. It is built
 // once per request from one capability matrix (a single deputy lookup),
 // before OptionMapRWMutex is taken.
@@ -356,6 +382,10 @@ func UpdateOption(c *gin.Context) {
 	err := common.DecodeJson(c.Request.Body, &option)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if !isExactOptionKey(option.Key) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Setting keys must match the setting name exactly"))
 		return
 	}
 	// The area check comes before any validation with side effects; a

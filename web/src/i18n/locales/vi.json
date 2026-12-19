@@ -9727,6 +9727,8 @@
     "Sign-in settings marked as reviewed": "Đã đánh dấu cài đặt đăng nhập là đã kiểm tra",
     "paused for administrator accounts until root reviews the sign-in settings": "tạm dừng gửi tới tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập",
     "Only root and administrators with model audit access can see this page now.": "Hiện chỉ root và quản trị viên có quyền kiểm định mô hình xem được trang này.",
-    "sign-in paused for administrator accounts until root reviews the sign-in settings": "tạm dừng đăng nhập cho tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập"
+    "sign-in paused for administrator accounts until root reviews the sign-in settings": "tạm dừng đăng nhập cho tài khoản quản trị viên cho đến khi root kiểm tra cài đặt đăng nhập",
+    "Setting keys must match the setting name exactly": "Khóa cài đặt phải khớp chính xác với tên cài đặt",
+    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "Không thể lưu cài đặt {{key}}: bảng options đã có dòng {{stored}}, mà cơ sở dữ liệu coi là cùng một khóa"
   }
 }

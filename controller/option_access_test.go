@@ -211,6 +211,41 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 		})
 	}
 
+	// Only the exact setting name is accepted. MySQL matches another spelling
+	// (letter case, accents, ignorable characters, trailing spaces) to the
+	// same row, so a variant would get past every area check above.
+	for _, tc := range []struct {
+		name, key    string
+		userID, role int
+	}{
+		{"admin payment address in lower case", "payaddress", optionTestAdmin, common.RoleAdminUser},
+		{"admin payment address with an accent", "PàyAddress", optionTestAdmin, common.RoleAdminUser},
+		{"admin payment address with a zero-width space", "Pay\u200bAddress", optionTestAdmin, common.RoleAdminUser},
+		{"admin payment address with a trailing space", "PayAddress ", optionTestAdmin, common.RoleAdminUser},
+		{"admin epay key planted before root sets it", "epaykey", optionTestAdmin, common.RoleAdminUser},
+		{"admin sign-in review hold in lower case", strings.ToLower(model.PrivilegedSignInReviewOptionKey), optionTestAdmin, common.RoleAdminUser},
+		{"admin smtp server without the hold", "smtpserver", optionTestAdmin, common.RoleAdminUser},
+		{"admin compliance flag", "Payment_setting.compliance_confirmed", optionTestAdmin, common.RoleAdminUser},
+		{"admin without plugin write", "Request_plugin_setting.instances", pluginWriteDenied, common.RoleAdminUser},
+		{"deputy quota for new users", "quotafornewuser", optionTestDeputy, common.RoleAdminUser},
+		{"root payment address in lower case", "payaddress", optionTestRoot, common.RoleRootUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := common.Marshal(OptionUpdateRequest{Key: tc.key, Value: "false"})
+			require.NoError(t, err)
+			recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), tc.userID, tc.role)
+			assert.Equal(t, http.StatusBadRequest, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), `"message_key":"Setting keys must match the setting name exactly"`)
+			_, isStored := stored(tc.key)
+			assert.False(t, isStored)
+			common.OptionMapRWMutex.RLock()
+			_, inMemory := common.OptionMap[tc.key]
+			common.OptionMapRWMutex.RUnlock()
+			assert.False(t, inMemory)
+		})
+	}
+	assert.False(t, common.PrivilegedSignInReviewRequired)
+
 	// The bulk writers keep their own key allowlists: a payment key is
 	// refused there too.
 	recorder := optionRequest(UpdateModelSquareOptions, http.MethodPut, "/api/option/model_square", `{"options":{"PayAddress":"https://attacker.example/pay"}}`, optionTestAdmin, common.RoleAdminUser)

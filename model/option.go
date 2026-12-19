@@ -388,19 +388,31 @@ func UpdateOption(key string, value string) error {
 		return err
 	}
 	// Save to database first
-	option := Option{
-		Key: key,
+	if err := saveOptionRow(DB, key, value); err != nil {
+		return err
 	}
-	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
 	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)
+}
+
+// saveOptionRow stores value in the row of exactly key. MySQL compares the
+// options key column case- and accent-insensitively, so FirstOrCreate can
+// return a row stored under another spelling ('payaddress' finds PayAddress).
+// Writing there would change a different setting past the key checks of the
+// settings API, or file a secret under a name with other access rules, so
+// such a row is refused instead.
+func saveOptionRow(tx *gorm.DB, key string, value string) error {
+	option := Option{Key: key}
+	// https://gorm.io/docs/update.html#Save-All-Fields
+	if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+		return err
+	}
+	if option.Key != key {
+		return common.NewMessage("Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key", map[string]any{"key": key, "stored": option.Key})
+	}
+	option.Value = value
+	return tx.Save(&option).Error
 }
 
 // UpdateOptionsBulk persists multiple key/value pairs in a single database
@@ -445,12 +457,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		for k, v := range values {
-			option := Option{Key: k}
-			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
-				return err
-			}
-			option.Value = v
-			if err := tx.Save(&option).Error; err != nil {
+			if err := saveOptionRow(tx, k, v); err != nil {
 				return err
 			}
 		}

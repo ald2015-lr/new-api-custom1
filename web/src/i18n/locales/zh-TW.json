@@ -9727,6 +9727,8 @@
     "Sign-in settings marked as reviewed": "已將登入設定標記為已檢查",
     "paused for administrator accounts until root reviews the sign-in settings": "在 root 檢查登入設定前暫停向管理員帳號寄送",
     "Only root and administrators with model audit access can see this page now.": "目前僅 root 和擁有模型審計權限的管理員可以看到此頁面。",
-    "sign-in paused for administrator accounts until root reviews the sign-in settings": "在 root 檢查登入設定前，管理員帳號暫停使用這種方式登入"
+    "sign-in paused for administrator accounts until root reviews the sign-in settings": "在 root 檢查登入設定前，管理員帳號暫停使用這種方式登入",
+    "Setting keys must match the setting name exactly": "設定項的鍵名必須與設定名稱完全一致",
+    "Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key": "無法儲存設定 {{key}}：options 表中已有記錄 {{stored}}，資料庫會把它當作同一個鍵"
   }
 }
