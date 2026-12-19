@@ -1994,9 +1994,9 @@ func TestUpdateUserSavesUsageRestrictions(t *testing.T) {
 
 	for _, tc := range []struct{ name, body, message string }{
 		{"own group", fmt.Sprintf(`{"id":%d,"username":"restricted-target","group":"default","access_restrictions":{"denied_groups":["default"]}}`, target.Id),
-			`"message_key":"A user's own group cannot be denied; change the user's group instead"`},
+			`"message_key":"Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group","message_params":{"group":"default"}`},
 		{"group changed in the same request", fmt.Sprintf(`{"id":%d,"username":"restricted-target","group":"vip","access_restrictions":{"denied_groups":["vip"]}}`, target.Id),
-			`"message_key":"A user's own group cannot be denied; change the user's group instead"`},
+			`"message_key":"Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group","message_params":{"group":"vip"}`},
 		{"unknown group", fmt.Sprintf(`{"id":%d,"username":"restricted-target","group":"default","access_restrictions":{"denied_groups":["nope"]}}`, target.Id),
 			`"message_params":{"group":"nope"}`},
 	} {

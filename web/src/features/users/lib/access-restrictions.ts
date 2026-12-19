@@ -92,6 +92,15 @@ export function isUserRestricted(
   )
 }
 
+/**
+ * What the server returns for a stored value it cannot read: every model is
+ * denied until an administrator saves the restrictions again.
+ */
+export const UNREADABLE_ACCESS_RESTRICTIONS: UserAccessRestrictions = {
+  denied_groups: [],
+  denied_models: ['*'],
+}
+
 /** Whether two sets of restrictions hold the same entries in the same order. */
 export function sameAccessRestrictions(
   a: UserAccessRestrictions,

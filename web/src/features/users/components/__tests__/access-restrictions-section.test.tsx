@@ -54,10 +54,18 @@ function managedUser(
 
 const ROOT: AuthUser = { id: 1, username: 'root', role: 100 }
 
-function renderDrawer(target: User, operator: AuthUser = ROOT) {
+function renderDrawer(
+  target: User,
+  operator: AuthUser = ROOT,
+  options: {
+    groupsUnavailable?: boolean
+    onOpenChange?: (open: boolean) => void
+  } = {}
+) {
   useAuthStore.getState().auth.setUser(operator)
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/group/') {
+      if (options.groupsUnavailable) throw new Error('groups unavailable')
       return {
         data: { success: true, data: ['default', 'vip', 'svip', 'auto'] },
       }
@@ -84,7 +92,7 @@ function renderDrawer(target: User, operator: AuthUser = ROOT) {
       <UsersProvider>
         <UsersMutateDrawer
           open
-          onOpenChange={() => undefined}
+          onOpenChange={options.onOpenChange ?? (() => undefined)}
           currentRow={target}
         />
       </UsersProvider>
@@ -148,7 +156,7 @@ it('sends the edited restrictions with the update', async () => {
   await userEvent.click(await screen.findByRole('option', { name: 'svip' }))
   await userEvent.keyboard('{Escape}')
   await userEvent.type(
-    screen.getByRole('combobox', { name: 'Denied models' }),
+    screen.getByRole('textbox', { name: 'Denied models' }),
     'gemini{Enter}'
   )
 
@@ -159,6 +167,83 @@ it('sends the edited restrictions with the update', async () => {
       denied_groups: ['svip'],
       denied_models: ['claude', 'gemini'],
     },
+  })
+})
+
+it('saves a model rule that was typed but not confirmed with Enter', async () => {
+  const { put } = renderDrawer(
+    managedUser('default', { denied_groups: [], denied_models: ['gpt-4*'] })
+  )
+
+  await userEvent.type(
+    await screen.findByRole('textbox', { name: 'Denied models' }),
+    'claude'
+  )
+
+  const payload = await saveAndReadPayload(put)
+  expect(payload).toMatchObject({
+    access_restrictions: {
+      denied_groups: [],
+      denied_models: ['gpt-4*', 'claude'],
+    },
+  })
+})
+
+it('keeps the denied groups when Escape is pressed in their field and lets it close the drawer', async () => {
+  const onOpenChange = vi.fn()
+  const { put } = renderDrawer(
+    managedUser('default', { denied_groups: ['vip'], denied_models: [] }),
+    ROOT,
+    { onOpenChange }
+  )
+
+  const groupsInput = await screen.findByRole('combobox', {
+    name: 'Denied groups',
+  })
+  groupsInput.focus()
+  await userEvent.keyboard('{Escape}')
+
+  expect(onOpenChange).toHaveBeenCalledWith(false)
+  const section = screen
+    .getByRole('heading', { name: 'Usage restrictions' })
+    .closest('section') as HTMLElement
+  expect(within(section).getByText('vip')).toBeInTheDocument()
+  const payload = await saveAndReadPayload(put)
+  expect(payload).not.toHaveProperty('access_restrictions')
+})
+
+it('does not call stored groups missing while the group list is unavailable', async () => {
+  renderDrawer(
+    managedUser('vip', { denied_groups: ['vip', 'svip'], denied_models: [] }),
+    ROOT,
+    { groupsUnavailable: true }
+  )
+
+  const section = (
+    await screen.findByRole('heading', { name: 'Usage restrictions' })
+  ).closest('section') as HTMLElement
+  expect(within(section).getByText('svip')).toBeInTheDocument()
+  expect(
+    within(section).getByText('vip: Current group of the user, not in effect')
+  ).toBeInTheDocument()
+  expect(
+    within(section).queryByText(/Group no longer exists/)
+  ).not.toBeInTheDocument()
+})
+
+it('rewrites restrictions that block every model even when they are unchanged', async () => {
+  const { put } = renderDrawer(
+    managedUser('default', { denied_groups: [], denied_models: ['*'] })
+  )
+
+  const displayName = await screen.findByDisplayValue('Restricted user')
+  await screen.findByRole('heading', { name: 'Usage restrictions' })
+  await userEvent.type(displayName, ' 2')
+
+  const payload = await saveAndReadPayload(put)
+  expect(payload).toMatchObject({
+    display_name: 'Restricted user 2',
+    access_restrictions: { denied_groups: [], denied_models: ['*'] },
   })
 })
 

@@ -334,7 +334,7 @@ func TestNormalizeUserAccessRestrictions(t *testing.T) {
 		{name: "only blanks", input: model.UserAccessRestrictions{DeniedGroups: []string{" "}, DeniedModels: []string{"", "\t"}}, wantStored: ""},
 		{name: "nothing", input: model.UserAccessRestrictions{}, wantStored: ""},
 		{name: "auto", input: model.UserAccessRestrictions{DeniedGroups: []string{"auto"}}, wantMessage: "The auto group cannot be denied"},
-		{name: "own group", input: model.UserAccessRestrictions{DeniedGroups: []string{"default"}}, wantMessage: "A user's own group cannot be denied; change the user's group instead"},
+		{name: "own group", input: model.UserAccessRestrictions{DeniedGroups: []string{"default"}}, wantMessage: "Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group", wantParams: map[string]any{"group": "default"}},
 		{name: "unknown group", input: model.UserAccessRestrictions{DeniedGroups: []string{"nope"}}, wantMessage: "Group {{group}} does not exist", wantParams: map[string]any{"group": "nope"}},
 		{name: "long group name", input: model.UserAccessRestrictions{DeniedGroups: []string{strings.Repeat("g", 65)}},
 			wantMessage: "A denied group name can be at most {{max}} characters", wantParams: map[string]any{"max": 64}},

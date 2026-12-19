@@ -699,3 +699,53 @@ func TestDistributeRefusesModelsDeniedToTheUser(t *testing.T) {
 		})
 	}
 }
+
+// An administrator's key pinned to a channel (sk-KEY-<channelId>) cannot reach
+// a group an administrator denied that administrator: the pin is refused when
+// every group of the channel is denied, and allowed when one group is usable.
+func TestDistributeRefusesAnAdminPinToADeniedGroup(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	db := setupChannelRoutingTestDB(t, "sqlite")
+	vipOnly := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "vip-only", Group: "vip", Models: "gpt-4o", Status: common.ChannelStatusEnabled}
+	shared := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "shared", Group: "default,vip", Models: "gpt-4o", Status: common.ChannelStatusEnabled}
+	for _, channel := range []*model.Channel{vipOnly, shared} {
+		require.NoError(t, db.Create(channel).Error)
+		require.NoError(t, channel.AddAbilities(db))
+	}
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	admin := model.UserBase{Id: 9, Role: common.RoleAdminUser, Group: "default", AccessRestrictions: `{"denied_groups":["vip"],"denied_models":[]}`}
+
+	for _, tc := range []struct {
+		name      string
+		channelId int
+		status    int
+	}{
+		{name: "every group denied", channelId: vipOnly.Id, status: http.StatusForbidden},
+		{name: "one group usable", channelId: shared.Id, status: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			router.POST("/v1/chat/completions", RequestId(), func(c *gin.Context) {
+				c.Set("id", admin.Id)
+				c.Set("role", admin.Role)
+				admin.WriteContext(c)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{ChannelId: tc.channelId, Source: taskdto.PinSourceToken, Rank: taskdto.PinRankToken, RetryMode: taskdto.PinRetrySingleAttempt})
+			}, Distribute(), func(c *gin.Context) {
+				assert.Equal(t, tc.channelId, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+				c.Status(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Language", "en")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.status == http.StatusForbidden {
+				assert.JSONEq(t, fmt.Sprintf(`{"error":{"message":"Your account is not allowed to use group vip. Contact the administrator if you need it. (request id: %s)","type":"new_api_error","code":"access_denied"}}`, w.Header().Get(common.RequestIdKey)), w.Body.String())
+			}
+		})
+	}
+}

@@ -103,6 +103,7 @@ import {
   transformFormDataToPayload,
   transformUserToFormDefaults,
   sameAccessRestrictions,
+  UNREADABLE_ACCESS_RESTRICTIONS,
 } from '../lib'
 import type { User, UserAccessRestrictions } from '../types'
 import { UserAccessRestrictionsSection } from './user-access-restrictions-section'
@@ -136,7 +137,7 @@ export function UsersMutateDrawer({
   )
 
   // Fetch groups
-  const { data: groupsData } = useQuery({
+  const { data: groupsData, isSuccess: groupsLoaded } = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
     staleTime: 5 * 60 * 1000,
@@ -257,12 +258,19 @@ export function UsersMutateDrawer({
       ) {
         delete payload.admin_permissions
       }
+      // Restrictions that block every model are resent even when unchanged:
+      // that is how the server shows a stored value it could not read, and
+      // saving them writes a valid value back.
       if (
         payload.access_restrictions &&
         loadedRestrictions.current &&
         sameAccessRestrictions(
           payload.access_restrictions,
           loadedRestrictions.current
+        ) &&
+        !sameAccessRestrictions(
+          payload.access_restrictions,
+          UNREADABLE_ACCESS_RESTRICTIONS
         )
       ) {
         delete payload.access_restrictions
@@ -598,7 +606,11 @@ export function UsersMutateDrawer({
                 </SideDrawerSection>
               )}
 
-              {isUpdate && <UserAccessRestrictionsSection groups={groups} />}
+              {isUpdate && (
+                <UserAccessRestrictionsSection
+                  groups={groupsLoaded ? groups : undefined}
+                />
+              )}
 
               {canEditAdminPermissions &&
                 targetIsAdmin &&

@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 
 import { SideDrawerSection } from '@/components/drawer-layout'
 import { MultiSelect } from '@/components/multi-select'
+import { TagInput } from '@/components/tag-input'
 import { Alert, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -51,8 +52,8 @@ import { useAuthStore } from '@/stores/auth-store'
 import { blocksEveryModel, matchDeniedModel, type UserFormValues } from '../lib'
 
 type UserAccessRestrictionsSectionProps = {
-  /** Groups returned by /api/group/ */
-  groups: string[]
+  /** Groups returned by /api/group/; undefined until they have loaded */
+  groups?: string[]
 }
 
 /**
@@ -66,7 +67,6 @@ export function UserAccessRestrictionsSection(
   const form = useFormContext<UserFormValues>()
   const currentUser = useAuthStore((s) => s.auth.user)
   const groupsLabelId = useId()
-  const modelsLabelId = useId()
   const previewLabelId = useId()
   const [previewOpen, setPreviewOpen] = useState(false)
 
@@ -96,9 +96,10 @@ export function UserAccessRestrictionsSection(
 
   // Every group except `auto` and the user's own group, plus every stored
   // value, so an entry that no longer applies can still be seen and removed.
+  // A group is only called missing once the group list has loaded.
   const groupOptions = useMemo(() => {
-    const known = new Set(props.groups)
-    const values = props.groups.filter(
+    const loadedGroups = props.groups
+    const values = (loadedGroups ?? []).filter(
       (group) => group !== 'auto' && group !== ownGroup
     )
     for (const group of deniedGroups) {
@@ -108,7 +109,7 @@ export function UserAccessRestrictionsSection(
       let hint: string | undefined
       if (group === ownGroup) {
         hint = t('Current group of the user, not in effect')
-      } else if (!known.has(group)) {
+      } else if (loadedGroups && !loadedGroups.includes(group)) {
         hint = t('Group no longer exists')
       }
       return { value: group, label: group, hint }
@@ -156,7 +157,7 @@ export function UserAccessRestrictionsSection(
               )}
             </FormDescription>
             {flaggedGroups.length > 0 && (
-              <ul className='text-warning flex flex-col gap-0.5 text-xs'>
+              <ul className='flex flex-col gap-0.5 text-xs text-amber-700 dark:text-amber-400'>
                 {flaggedGroups.map((option) => (
                   <li key={option.value}>
                     {t('{{name}}: {{reason}}', {
@@ -177,16 +178,12 @@ export function UserAccessRestrictionsSection(
         name='access_restrictions.denied_models'
         render={({ field }) => (
           <FormItem>
-            <FormLabel id={modelsLabelId}>{t('Denied models')}</FormLabel>
+            <FormLabel>{t('Denied models')}</FormLabel>
             <FormControl>
-              <MultiSelect
-                options={[]}
-                selected={field.value ?? []}
+              <TagInput
+                value={field.value ?? []}
                 onChange={field.onChange}
                 placeholder={t('Enter a model keyword and press Enter')}
-                emptyText={t('Enter a model keyword and press Enter')}
-                allowCreate
-                aria-labelledby={modelsLabelId}
               />
             </FormControl>
             <FormDescription className='text-xs'>

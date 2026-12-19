@@ -29,6 +29,7 @@ export {
   blocksEveryModel,
   isUserRestricted,
   sameAccessRestrictions,
+  UNREADABLE_ACCESS_RESTRICTIONS,
 } from './access-restrictions'
 
 // ============================================================================

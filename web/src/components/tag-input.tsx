@@ -30,6 +30,11 @@ interface TagInputProps {
   placeholder?: string
   className?: string
   disabled?: boolean
+  /** Ids for the text input; `FormControl` passes `id` and the aria props. */
+  id?: string
+  'aria-labelledby'?: string
+  'aria-describedby'?: string
+  'aria-invalid'?: boolean
 }
 
 export function TagInput({
@@ -38,6 +43,7 @@ export function TagInput({
   placeholder,
   className,
   disabled = false,
+  ...inputProps
 }: TagInputProps) {
   const { t } = useTranslation()
   const placeholderText = placeholder ?? t('Add tags...')
@@ -60,8 +66,9 @@ export function TagInput({
     if (e.key === 'Enter' || e.key === ',') {
       e.preventDefault()
       addTag(inputValue)
-    } else if (e.key === 'Backspace' && !inputValue && value.length > 0) {
-      removeTag(value[value.length - 1])
+    } else if (e.key === 'Backspace' && !inputValue) {
+      const lastTag = value.at(-1)
+      if (lastTag !== undefined) removeTag(lastTag)
     }
   }
 
@@ -101,6 +108,10 @@ export function TagInput({
       ))}
       <input
         ref={inputRef}
+        id={inputProps.id}
+        aria-labelledby={inputProps['aria-labelledby']}
+        aria-describedby={inputProps['aria-describedby']}
+        aria-invalid={inputProps['aria-invalid']}
         type='text'
         value={inputValue}
         onChange={(e) => setInputValue(e.target.value)}

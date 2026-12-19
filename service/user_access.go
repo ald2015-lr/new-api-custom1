@@ -96,7 +96,7 @@ func NormalizeUserAccessRestrictions(input model.UserAccessRestrictions, groupAf
 		case !ratio_setting.ContainsGroupRatio(group):
 			return normalized, "", common.NewMessage("Group {{group}} does not exist", map[string]any{"group": group})
 		case group == groupAfterUpdate:
-			return normalized, "", common.NewMessage("A user's own group cannot be denied; change the user's group instead")
+			return normalized, "", common.NewMessage("Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group", map[string]any{"group": group})
 		}
 		normalized.DeniedGroups = append(normalized.DeniedGroups, group)
 	}

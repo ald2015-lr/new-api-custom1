@@ -1922,7 +1922,7 @@ export const STATIC_I18N_KEYS = [
   // when an API key is created on a group the user may not use.
   'Your account is not allowed to use group {{group}}. Contact the administrator if you need it.',
   'The auto group cannot be denied',
-  "A user's own group cannot be denied; change the user's group instead",
+  "Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group",
   'At most {{max}} denied groups are allowed',
   'At most {{max}} denied model rules are allowed',
   'A denied group name can be at most {{max}} characters',

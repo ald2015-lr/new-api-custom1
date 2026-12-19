@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { Combobox as ComboboxPrimitive } from '@base-ui/react'
 import { Add01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { ArrowRightLeft } from 'lucide-react'
@@ -252,7 +253,17 @@ export function MultiSelect(props: MultiSelectProps) {
     setInputValue('')
   }
 
-  const handleValueChange = (next: string[]) => {
+  const handleValueChange = (
+    next: string[],
+    eventDetails: ComboboxPrimitive.Root.ChangeEventDetails
+  ) => {
+    // Base UI clears every selected value when Escape is pressed while the
+    // list is closed, and stops the key there. Keep the values and let Escape
+    // reach the surrounding dialog, as it does from any other field.
+    if (eventDetails.reason === 'escape-key') {
+      eventDetails.allowPropagation()
+      return
+    }
     props.onChange(next)
     // When an item is picked (multiple mode), Base UI keeps the input but most
     // UX patterns clear it. Clearing once a value is added makes batch picking

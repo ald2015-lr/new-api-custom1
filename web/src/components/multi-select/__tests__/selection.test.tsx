@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { MultiSelect } from '@/components/multi-select'
 
@@ -155,5 +155,28 @@ describe('multi-select batch paste', () => {
     expect(input).toBeDisabled()
     expect(screen.getByLabelText('Selected values')).toBeEmptyDOMElement()
     expect(input).toHaveValue('')
+  })
+})
+
+describe('multi-select escape key', () => {
+  it('keeps the selected values and lets Escape reach the surrounding dialog when the list is closed', async () => {
+    const user = userEvent.setup()
+    const onEscape = vi.fn()
+    render(
+      <div
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') onEscape()
+        }}
+      >
+        <Fixture initialSelected={['a', 'c']} allowCreate={false} />
+      </div>
+    )
+    const input = screen.getByRole('combobox')
+    input.focus()
+
+    await user.keyboard('{Escape}')
+
+    expect(screen.getByLabelText('Selected values')).toHaveTextContent(/^a,c$/)
+    expect(onEscape).toHaveBeenCalledTimes(1)
   })
 })

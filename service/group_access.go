@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -204,6 +205,22 @@ func CheckPinnedChannelAccess(c *gin.Context, channel *model.Channel) (*GroupAcc
 		}
 	}
 	return firstDenial, nil
+}
+
+// TokenPinDenialMessage returns the refusal for an administrator's key pinned
+// to channel (sk-KEY-<channelId>) when every group the channel serves is
+// denied to that administrator, or "" when the pin may proceed. The recharge
+// gate exempts administrators, so only the per-user denied groups can refuse
+// such a pin; origin-task pins pass PinnedChannelAccessMessage when added.
+func TokenPinDenialMessage(c *gin.Context, pin dto.ChannelPin, channel *model.Channel) string {
+	if pin.Source != dto.PinSourceToken {
+		return ""
+	}
+	denial, _ := CheckPinnedChannelAccess(c, channel)
+	if denial == nil || !denial.UserDenied {
+		return ""
+	}
+	return denial.Message(c)
 }
 
 // PinnedChannelAccessMessage returns the localized reason a pinned follow-up is
