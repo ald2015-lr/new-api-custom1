@@ -17,7 +17,8 @@ import (
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
-	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
+	// Images are compressed already; v0.0.6's default list lacks .webp.
+	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedExtensions([]string{".png", ".gif", ".jpeg", ".jpg", ".webp"})))
 	// After gzip, which writes "Vary: Accept-Encoding" before the handlers run.
 	apiRouter.Use(middleware.NoSharedCache())
 	apiRouter.Use(middleware.AccessTokenAudit())
@@ -32,6 +33,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/models", middleware.UserAuth(), controller.DashboardListModels)
 		apiRouter.GET("/status/test", middleware.AdminAuth(), controller.TestStatus)
 		apiRouter.GET("/notice", controller.GetNotice)
+		apiRouter.GET("/notice/popup", controller.GetNoticePopup)
+		apiRouter.GET("/notice/image/:name", controller.GetNoticeImage)
 		apiRouter.GET("/user-agreement", controller.GetUserAgreement)
 		apiRouter.GET("/privacy-policy", controller.GetPrivacyPolicy)
 		apiRouter.GET("/about", controller.GetAbout)
@@ -136,6 +139,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/waffo-pancake/pay", middleware.CriticalRateLimit(), controller.RequestWaffoPancakePay)
 				selfRoute.POST("/aff_transfer", middleware.UserCriticalRateLimit("aff-transfer"), controller.TransferAffQuota)
 				selfRoute.PUT("/setting", controller.UpdateUserSetting)
+				selfRoute.POST("/notice_popup/ack", controller.AcknowledgeNoticePopup)
 
 				// 2FA routes
 				selfRoute.GET("/2fa/status", controller.Get2FAStatus)
@@ -490,6 +494,8 @@ var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPut, path: "/passkey/domains", permission: authz.OptionWrite, handler: controller.UpdatePasskeyDomains},
 	{method: http.MethodPut, path: "/invite_abuse", permission: authz.OptionWrite, handler: controller.UpdateInviteAbuseOptions},
 	{method: http.MethodPut, path: "/model_square", permission: authz.OptionWrite, handler: controller.UpdateModelSquareOptions},
+	{method: http.MethodPost, path: "/notice/popup", permission: authz.OptionWrite, handler: controller.PublishNoticePopup},
+	{method: http.MethodPost, path: "/notice/image", permission: authz.OptionWrite, handler: controller.UploadNoticeImage},
 	{method: http.MethodGet, path: "/model_pricing", permission: authz.OptionRead, handler: controller.GetModelPricingConfig},
 	{method: http.MethodGet, path: "/model_pricing/issues", permission: authz.OptionRead, handler: controller.GetModelPricingIssues},
 	{method: http.MethodPost, path: "/model_pricing/convert", permission: authz.OptionRead, handler: controller.PreviewModelPricingConversion},

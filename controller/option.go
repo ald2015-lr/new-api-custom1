@@ -451,6 +451,11 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
 			return
 		}
+		// Only publishing the notice sets the popup revision and its time.
+		if option.Key == noticePopupRevisionOptionKey || option.Key == noticePopupPublishedAtOptionKey {
+			common.ApiErrorT(c, "The popup revision is set by publishing the notice")
+			return
+		}
 	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
 		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {

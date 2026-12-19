@@ -16,11 +16,29 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+type MarkdownModule = typeof import('@/components/ui/markdown')
+
+let loadedModule: MarkdownModule | null = null
+
 // The markdown renderer (marked, KaTeX and its stylesheet, DOMPurify) is its
 // own chunk. It downloads the first time LazyMarkdown renders, or earlier
 // through preloadMarkdown(), instead of with every page whose header could
 // show a notice.
-export const loadMarkdown = () => import('@/components/ui/markdown')
+export const loadMarkdown = () =>
+  import('@/components/ui/markdown').then((module) => {
+    loadedModule = module
+    return module
+  })
+
+/**
+ * The renderer module once a load has finished, else null. LazyMarkdown
+ * renders it directly then: markdown whose renderer was loaded ahead of time
+ * (a preload, or the notice popup, which waits for it before opening) shows
+ * formatted in its first render instead of behind a loading placeholder.
+ */
+export function getLoadedMarkdown(): MarkdownModule | null {
+  return loadedModule
+}
 
 /**
  * Start downloading the markdown renderer ahead of showing markdown (for

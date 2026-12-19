@@ -26,6 +26,9 @@ import {
 
 const defaultSiteSettings: SiteSettings = {
   Notice: '',
+  'console_setting.notice_popup_enabled': false,
+  'console_setting.notice_popup_revision': 0,
+  'console_setting.notice_popup_published_at': 0,
   SystemName: 'New API',
   Logo: '',
   Footer: '',

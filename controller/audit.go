@@ -88,6 +88,9 @@ var auditContentTemplates = map[string]string{
 	"fingerprint.log_keys":             "Changed transparency log keys: ${action}",
 	"fingerprint.vendor_key.set":       "Set the fingerprint vendor key of ${source}",
 	"fingerprint.vendor_key.delete":    "Deleted the fingerprint vendor key of ${source}",
+
+	"notice_popup.publish":      "Published the notice popup (revision ${revision})",
+	"notice_popup.image_upload": "Uploaded notice image ${sha256}",
 }
 
 func recordPasskeyDomainAudit(c *gin.Context, change *model.PasskeyDomainChange, confirmed bool, err error) {
