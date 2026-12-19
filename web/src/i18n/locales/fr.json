@@ -9713,6 +9713,8 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 épuisé pour {{count}} clé(s) sur {{total}} : les images V5 passant par elles consomment des Anlas pour l'instant",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 faible pour {{count}} clé(s) sur {{total}} ; les images V5 passant par elles ne consomment pas encore d'Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Les images V5 passant par {{count}} clé(s) sur {{total}} ne consomment pas d'Anlas pour l'instant",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas faibles pour {{count}} clé(s) sur {{total}} : pas assez pour une image V5 payée en Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas faibles pour {{count}} clé(s) sur {{total}} : pas assez pour une image V5 payée en Anlas",
+    "Signed-in account changed": "Le compte connecté a changé",
+    "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account.": "Un autre onglet a connecté ce navigateur à un autre compte, cet onglet a donc été déconnecté. Rechargez la page pour continuer avec ce compte."
   }
 }

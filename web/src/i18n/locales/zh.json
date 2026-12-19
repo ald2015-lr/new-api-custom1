@@ -9713,6 +9713,8 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{total}} 个 KEY 中有 {{count}} 个 V5 额度已用完：现在用它们生成 V5 图片要花 Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{total}} 个 KEY 中有 {{count}} 个 V5 额度不足；用它们生成 V5 图片暂时还不花 Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "{{total}} 个 KEY 中有 {{count}} 个现在生成 V5 图片不花 Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 个 KEY 中有 {{count}} 个 Anlas 不足，不够付一张按 Anlas 计价的 V5 图片"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 个 KEY 中有 {{count}} 个 Anlas 不足，不够付一张按 Anlas 计价的 V5 图片",
+    "Signed-in account changed": "登录的账号已变更",
+    "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account.": "另一个标签页已让此浏览器登录了其他账号，此标签页中的原账号已退出。请刷新页面，以该账号继续。"
   }
 }

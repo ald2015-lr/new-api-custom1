@@ -9713,6 +9713,8 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{count}}/{{total}} khóa đã hết V5: hiện ảnh V5 qua các khóa này tốn Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{count}}/{{total}} khóa sắp hết V5; ảnh V5 qua các khóa này chưa tốn Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Hiện ảnh V5 qua {{count}}/{{total}} khóa không tốn Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{count}}/{{total}} khóa sắp hết Anlas: không đủ cho một ảnh V5 trả bằng Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{count}}/{{total}} khóa sắp hết Anlas: không đủ cho một ảnh V5 trả bằng Anlas",
+    "Signed-in account changed": "Tài khoản đăng nhập đã thay đổi",
+    "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account.": "Một thẻ khác đã đăng nhập trình duyệt này vào tài khoản khác, nên thẻ này đã được đăng xuất. Hãy tải lại trang để tiếp tục với tài khoản đó."
   }
 }

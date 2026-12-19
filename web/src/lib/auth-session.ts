@@ -118,8 +118,12 @@ const refreshRaceDelays = [80, 200, 500] as const
 const ACCOUNT_CHANGE_NOTICE_KEY = 'new-api:auth-account-changed'
 // Set once this page has written that marker and asked for a reload. The
 // local sign-out just before re-renders the page; until the reload happens it
-// must not consume the marker meant for the reloaded page.
+// must not consume the marker meant for the reloaded page. The reload can be
+// cancelled (a beforeunload prompt): until the page reloads or the user signs
+// in here, no refresh may adopt the browser's session, which is the other
+// account's.
 let accountChangeReloadPending = false
+const accountChangeListeners = new Set<() => void>()
 let refreshPromise: Promise<RefreshOutcome> | null = null
 let authEpoch = 0
 
@@ -241,6 +245,16 @@ export function applyAuthBundle(
   const previousSID = current.session?.sid
   authEpoch += 1
   clearTransientRefresh()
+  if (accountChangeReloadPending) {
+    // Refreshes are refused until the reload, so this is a sign-in the user
+    // made in this tab: the account change is settled.
+    accountChangeReloadPending = false
+    try {
+      window.sessionStorage.removeItem(ACCOUNT_CHANGE_NOTICE_KEY)
+    } catch {
+      // Without storage there is no marker to remove.
+    }
+  }
   useAuthStore.getState().auth.setBundle(bundle)
   writeAuthUserMarker(bundle.user.id)
   if (synchronizeTabs && previousSID !== bundle.session.sid) {
@@ -293,7 +307,9 @@ export function clearAuthentication(
 /**
  * Remember, for this tab only, which user it showed before the browser's
  * session turned out to belong to another account, then reload. After the
- * reload the root names the account the browser is signed in as.
+ * reload the root names the account the browser is signed in as. The listeners
+ * (the root's account-change dialog) hear of it at once, so a cancelled reload
+ * leaves the tab signed out and told why, never switched silently.
  */
 export function announceAccountChange(
   previousUserId: number | undefined
@@ -308,7 +324,26 @@ export function announceAccountChange(
     // The reload still shows the right account, only without the notice.
   }
   accountChangeReloadPending = true
+  for (const listener of accountChangeListeners) {
+    try {
+      listener()
+    } catch {
+      // One failing listener must not keep the others or the reload away.
+    }
+  }
   window.location.reload()
+}
+
+/** True from an account change until the page reloads or the user signs in. */
+export function isAccountChangePending(): boolean {
+  return accountChangeReloadPending
+}
+
+export function subscribeAccountChange(listener: () => void): () => void {
+  accountChangeListeners.add(listener)
+  return () => {
+    accountChangeListeners.delete(listener)
+  }
 }
 
 /**
@@ -488,6 +523,15 @@ async function performRefreshWithBrowserLock(
 }
 
 export function refreshAuthentication(): Promise<RefreshOutcome> {
+  if (accountChangeReloadPending) {
+    // This tab is signed out and the browser's session is the other
+    // account's: a refresh (necessarily without this tab's session id) would
+    // adopt it. Callers treat this like the mismatch itself: no replay.
+    return Promise.resolve({
+      kind: 'out_of_sync',
+      code: 'AUTH_SESSION_MISMATCH',
+    })
+  }
   if (!refreshPromise) {
     const refreshEpoch = authEpoch
     refreshPromise = performRefreshWithBrowserLock(refreshEpoch)

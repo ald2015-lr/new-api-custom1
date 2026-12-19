@@ -16,24 +16,26 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClient } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import {
   AxiosError,
+  isCancel,
   type AxiosResponse,
   type InternalAxiosRequestConfig,
 } from 'axios'
+import { createElement, type ComponentType } from 'react'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '../stores/auth-store'
 import {
-  announceAccountChange,
   applyAuthBundle,
   applyAuthRotation,
   bootstrapAuthentication,
   checkSessionAfterResume,
   clearAuthenticatedClientState,
   clearAuthentication,
-  consumeAccountChangeNotice,
   createRefreshRunner,
   isAuthBundle,
   resolveAuthentication,
@@ -67,6 +69,25 @@ vi.mock('axios', async (importOriginal) => {
   return actual
 })
 
+// The root component renders outside a router here: navigation is recorded,
+// the routed page and the progress bar are left out, and the site
+// configuration is not loaded.
+const rootRouter = vi.hoisted(() => ({ navigate: vi.fn() }))
+
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useNavigate: () => rootRouter.navigate,
+  Outlet: () => null,
+}))
+
+vi.mock('@/components/navigation-progress', () => ({
+  NavigationProgress: () => null,
+}))
+
+vi.mock('@/hooks/use-system-config', () => ({
+  useSystemConfig: () => undefined,
+}))
+
 const bundle: AuthBundle = {
   access_token: 'access-token',
   token_type: 'Bearer',
@@ -86,6 +107,15 @@ const bundle: AuthBundle = {
     last_active_at: 100,
     expires_at: 1000,
   },
+}
+
+// The account the browser's Refresh Cookie belongs to after another tab
+// signed in.
+const otherAccountBundle: AuthBundle = {
+  ...bundle,
+  access_token: 'other-access-token',
+  user: { id: 43, username: 'other-user', role: 1 },
+  session: { ...bundle.session, sid: 'session-b' },
 }
 
 afterEach(() => {
@@ -240,21 +270,27 @@ describe('authentication session coordination', () => {
       display_name: 'Next User',
       role: 1,
     }
+    // Each page load is a fresh module: an announcing page stays marked as
+    // pending, which no other test of this file may inherit.
+    const loadPage = async () => {
+      vi.resetModules()
+      return import('./auth-session')
+    }
     try {
-      announceAccountChange(42)
+      const changing = await loadPage()
+      changing.announceAccountChange(42)
       expect(reload).toHaveBeenCalledTimes(1)
       // Until the reload happens, the local sign-out re-renders this page;
       // it must leave the notice to the reloaded page.
-      expect(consumeAccountChangeNotice(null)).toBe(null)
-      expect(consumeAccountChangeNotice(nextUser)).toBe(null)
+      expect(changing.consumeAccountChangeNotice(null)).toBe(null)
+      expect(changing.consumeAccountChangeNotice(nextUser)).toBe(null)
 
-      vi.resetModules()
-      const reloaded = await import('./auth-session')
+      const reloaded = await loadPage()
       expect(reloaded.consumeAccountChangeNotice(nextUser)).toBe('Next User')
       // The notice is shown once.
       expect(reloaded.consumeAccountChangeNotice(nextUser)).toBe(null)
 
-      announceAccountChange(42)
+      ;(await loadPage()).announceAccountChange(42)
       expect(reloaded.consumeAccountChangeNotice(bundle.user)).toBe(null)
       expect(reloaded.consumeAccountChangeNotice(nextUser)).toBe(null)
     } finally {
@@ -685,6 +721,82 @@ describe('refresh requests', () => {
     expect(requests).toHaveLength(1)
   })
 
+  test('after a cancelled account-change reload, a 401 neither adopts the browser session nor replays the request', async () => {
+    // A beforeunload prompt (unsaved form) was answered with Cancel: the
+    // reload does nothing and this page stays open, signed out.
+    const reload = vi.fn()
+    vi.stubGlobal('location', {
+      ...window.location,
+      pathname: '/system-settings',
+      reload,
+      replace: vi.fn(),
+    })
+    vi.resetModules()
+    const session = await import('./auth-session')
+    const { api } = await import('./http-client')
+    const { useAuthStore: store } = await import('../stores/auth-store')
+    const sentSIDs: Array<string | undefined> = []
+    answerRefresh(async (config) => {
+      if (config.url !== '/api/user/auth/refresh') {
+        return failRefresh(401)(config)
+      }
+      // The browser's Refresh Cookie now belongs to the other account.
+      sentSIDs.push(config.headers.get('X-Auth-Session')?.toString())
+      return {
+        ...(await acceptRefresh(config)),
+        data: { success: true, data: otherAccountBundle },
+      }
+    })
+    try {
+      store.getState().auth.setBundle(bundle)
+      // The root's answer to another tab signing this browser in.
+      session.clearAuthentication(false)
+      session.announceAccountChange(bundle.user.id)
+      expect(reload).toHaveBeenCalledTimes(1)
+
+      const error: unknown = await api.get('/api/token/').catch((e) => e)
+
+      expect(isCancel(error)).toBe(true)
+      expect(requests).toEqual(['/api/token/'])
+      expect(sentSIDs).toEqual([])
+      expect(store.getState().auth.user).toBe(null)
+      expect((await session.refreshAuthentication()).kind).toBe('out_of_sync')
+      expect(requests).toEqual(['/api/token/'])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  test('signing in again in a tab whose account-change reload was cancelled lets refreshes through', async () => {
+    vi.stubGlobal('location', { ...window.location, reload: vi.fn() })
+    vi.resetModules()
+    const session = await import('./auth-session')
+    const sentSIDs: Array<string | undefined> = []
+    answerRefresh(async (config) => {
+      sentSIDs.push(config.headers.get('X-Auth-Session')?.toString())
+      return acceptRefresh(config)
+    })
+    try {
+      session.announceAccountChange(bundle.user.id)
+      expect(session.isAccountChangePending()).toBe(true)
+
+      // The sign-in page's answer, after the user signed in here.
+      expect(session.applyAuthBundle(bundle, false)).toBe(true)
+
+      expect(session.isAccountChangePending()).toBe(false)
+      expect((await session.refreshAuthentication()).kind).toBe('authenticated')
+      expect(sentSIDs).toEqual([bundle.session.sid])
+      // The dialog already told the user; no notice after the next load.
+      expect(
+        (await import('./auth-session')).consumeAccountChangeNotice(
+          otherAccountBundle.user
+        )
+      ).toBe(null)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   test('a confirmed sign-out ends the pause', async () => {
     answerRefresh(failRefresh(503))
     await resolveAuthentication()
@@ -694,5 +806,89 @@ describe('refresh requests', () => {
     expect(requests).toHaveLength(2)
     expect(await resolveAuthentication()).toEqual({ kind: 'anonymous' })
     expect(requests).toHaveLength(2)
+  })
+})
+
+describe('root session wiring', () => {
+  /**
+   * A page load: fresh modules (so an account change announced here stays in
+   * this test) and the root component mounted with its own query cache.
+   * Cross-tab events arrive through storage events.
+   */
+  async function loadRoot() {
+    vi.stubGlobal('BroadcastChannel', undefined)
+    vi.resetModules()
+    const [{ Route }, session, { useAuthStore: store }] = await Promise.all([
+      import('@/routes/__root'),
+      import('./auth-session'),
+      import('../stores/auth-store'),
+    ])
+    const queryClient = new QueryClient()
+    render(
+      createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(Route.options.component as ComponentType)
+      )
+    )
+    return { session, store, queryClient }
+  }
+
+  function receiveCrossTabSignIn(sid: string): void {
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'new-api:auth-session:event',
+          newValue: JSON.stringify({
+            kind: 'authenticated',
+            sid,
+            source: 'another-tab',
+            nonce: `nonce-${sid}`,
+            timestamp: Date.now(),
+          }),
+        })
+      )
+    })
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  test('another tab signing in signs this tab out and asks to reload; a cancelled reload leaves a dialog that reloads again', async () => {
+    const reload = vi.fn()
+    vi.stubGlobal('location', { ...window.location, reload })
+    const { store } = await loadRoot()
+    act(() => store.getState().auth.setBundle(bundle))
+
+    receiveCrossTabSignIn('session-b')
+
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(store.getState().auth.user).toBe(null)
+    const dialog = await screen.findByRole('alertdialog')
+    expect(dialog).toHaveTextContent('Signed-in account changed')
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Reload page' })
+    )
+    expect(reload).toHaveBeenCalledTimes(2)
+  })
+
+  test('closing the account-change dialog goes to the sign-in page without a refresh', async () => {
+    vi.stubGlobal('location', { ...window.location, reload: vi.fn() })
+    const { store } = await loadRoot()
+    act(() => store.getState().auth.setBundle(bundle))
+    receiveCrossTabSignIn('session-b')
+    const dialog = await screen.findByRole('alertdialog')
+
+    await userEvent.click(
+      within(dialog).getByRole('button', { name: 'Go to sign in' })
+    )
+
+    expect(rootRouter.navigate).toHaveBeenCalledWith({
+      to: '/sign-in',
+      replace: true,
+    })
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(store.getState().auth.user).toBe(null)
   })
 })

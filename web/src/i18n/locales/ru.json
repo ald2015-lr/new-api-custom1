@@ -9713,6 +9713,8 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 исчерпан у {{count}} из {{total}} ключей: сейчас изображения V5 через них расходуют Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 на исходе у {{count}} из {{total}} ключей; изображения V5 через них пока не расходуют Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "Сейчас изображения V5 через {{count}} из {{total}} ключей не расходуют Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Мало Anlas у {{count}} из {{total}} ключей: не хватит на одно изображение V5 за Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Мало Anlas у {{count}} из {{total}} ключей: не хватит на одно изображение V5 за Anlas",
+    "Signed-in account changed": "Аккаунт, в который выполнен вход, изменился",
+    "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account.": "В другой вкладке в этом браузере выполнен вход в другой аккаунт, поэтому в этой вкладке выполнен выход. Перезагрузите страницу, чтобы продолжить с этим аккаунтом."
   }
 }

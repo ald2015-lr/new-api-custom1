@@ -9713,6 +9713,8 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "{{total}} 個 KEY 中有 {{count}} 個 V5 額度已用完：現在用它們生成 V5 圖片要花 Anlas",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "{{total}} 個 KEY 中有 {{count}} 個 V5 額度不足；用它們生成 V5 圖片暫時還不花 Anlas",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "{{total}} 個 KEY 中有 {{count}} 個現在生成 V5 圖片不花 Anlas",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 個 KEY 中有 {{count}} 個 Anlas 不足，不夠付一張按 Anlas 計價的 V5 圖片"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "{{total}} 個 KEY 中有 {{count}} 個 Anlas 不足，不夠付一張按 Anlas 計價的 V5 圖片",
+    "Signed-in account changed": "登入的帳號已變更",
+    "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account.": "另一個分頁已讓此瀏覽器登入其他帳號，此分頁中的原帳號已登出。請重新整理頁面，以該帳號繼續。"
   }
 }

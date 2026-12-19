@@ -9713,6 +9713,8 @@
     "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now": "V5 used up on {{count}} of {{total}} keys: V5 images through them spend Anlas now",
     "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet": "V5 low on {{count}} of {{total}} keys; V5 images through them do not spend Anlas yet",
     "V5 images through {{count}} of {{total}} keys do not spend Anlas now": "V5 images through {{count}} of {{total}} keys do not spend Anlas now",
-    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas"
+    "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas": "Anlas low on {{count}} of {{total}} keys: not enough for one V5 image paid with Anlas",
+    "Signed-in account changed": "Signed-in account changed",
+    "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account.": "Another tab signed this browser in to a different account, so this tab was signed out. Reload the page to continue with that account."
   }
 }
