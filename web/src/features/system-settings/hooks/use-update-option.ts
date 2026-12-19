@@ -24,6 +24,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
+  publishAnnouncementPopup,
   publishNoticePopup,
   updateInviteAbuseOptions,
   updateModelSquareOptions,
@@ -171,6 +172,32 @@ export function usePublishNoticePopup() {
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
       queryClient.invalidateQueries({ queryKey: ['status'] })
       queryClient.invalidateQueries({ queryKey: ['notice'] })
+      try {
+        window.localStorage.removeItem('status')
+      } catch {
+        /* Storage may be disabled. */
+      }
+    },
+    onError: (error: Error) =>
+      handleServerError(error, i18next.t('Failed to publish popup')),
+  })
+}
+
+/**
+ * Publish a saved announcement as the popup, by its effective id and with the
+ * content the page shows. The caller shows the success toast and closes its
+ * confirmation; a failure is reported here.
+ */
+export function usePublishAnnouncementPopup() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (announcement: { id: number; content: string }) =>
+      requireServerSuccess(
+        await publishAnnouncementPopup(announcement.id, announcement.content)
+      ),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['system-options'] })
+      queryClient.invalidateQueries({ queryKey: ['status'] })
       try {
         window.localStorage.removeItem('status')
       } catch {

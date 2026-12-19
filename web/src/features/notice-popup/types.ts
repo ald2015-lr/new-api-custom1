@@ -31,6 +31,12 @@ export type NoticePopupContent = {
   published_at: number
   version: string
   content: string
+  /**
+   * 'notice' for the System Notice, 'announcement' for a snapshot of a
+   * console announcement; absent from servers older than announcement
+   * popups, which only show the Notice.
+   */
+  source?: string
 }
 
 /**

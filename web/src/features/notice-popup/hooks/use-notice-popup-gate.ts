@@ -72,6 +72,12 @@ const STATUS_QUERY_HASH = hashKey(STATUS_QUERY_KEY)
 type NoticePopupState = {
   revision: number
   content: string
+  /**
+   * Whether the popup shows the System Notice: only then does closing it
+   * mark the bell's notice read (an announcement popup leaves the Notice
+   * as it was).
+   */
+  isNotice: boolean
   publishedAt: number
   open: boolean
   /**
@@ -308,6 +314,7 @@ export function useNoticePopupGate(): NoticePopupGate {
         const next: NoticePopupState = {
           revision,
           content: content.content,
+          isNotice: content.source !== 'announcement',
           publishedAt: content.published_at,
           open: true,
           opening: (popupRef.current?.opening ?? 0) + 1,
@@ -391,7 +398,9 @@ export function useNoticePopupGate(): NoticePopupGate {
       // The notification store does not reload from storage events: without
       // this, the bell here keeps the notice unread, and this tab's next
       // write of that store puts the older value back.
-      notificationStoreRef.current?.getState().markNoticeRead(current.content)
+      if (current.isNotice) {
+        notificationStoreRef.current?.getState().markNoticeRead(current.content)
+      }
       const closed = { ...current, open: false }
       popupRef.current = closed
       setPopup(closed)
@@ -421,7 +430,9 @@ export function useNoticePopupGate(): NoticePopupGate {
     writeAckRecord(next)
     recordRef.current = next
     setRecord(next)
-    notificationStoreRef.current?.getState().markNoticeRead(current.content)
+    if (current.isNotice) {
+      notificationStoreRef.current?.getState().markNoticeRead(current.content)
+    }
     const closed = { ...current, open: false }
     popupRef.current = closed
     setPopup(closed)

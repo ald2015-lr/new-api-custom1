@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Pencil, Trash2 } from 'lucide-react'
+import type { ReactNode } from 'react'
 
 import { Button } from '@/components/ui/button'
 import {
@@ -35,6 +36,8 @@ type StaticRowActionsProps = {
   onDelete?: () => void
   editDisabled?: boolean
   deleteDisabled?: boolean
+  /** More menu items for the row, shown above Delete. */
+  menuItems?: ReactNode
 }
 
 export function StaticRowActions(props: StaticRowActionsProps) {
@@ -49,18 +52,21 @@ export function StaticRowActions(props: StaticRowActionsProps) {
       >
         <Pencil />
       </Button>
-      {props.onDelete && (
+      {(props.onDelete || props.menuItems) && (
         <DataTableRowActionMenu ariaLabel={props.menuLabel}>
-          <DropdownMenuItem
-            onClick={props.onDelete}
-            disabled={props.deleteDisabled}
-            className='text-destructive focus:text-destructive'
-          >
-            {props.deleteLabel}
-            <DropdownMenuShortcut>
-              <Trash2 size={16} />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
+          {props.menuItems}
+          {props.onDelete && (
+            <DropdownMenuItem
+              onClick={props.onDelete}
+              disabled={props.deleteDisabled}
+              className='text-destructive focus:text-destructive'
+            >
+              {props.deleteLabel}
+              <DropdownMenuShortcut>
+                <Trash2 size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          )}
         </DataTableRowActionMenu>
       )}
     </div>

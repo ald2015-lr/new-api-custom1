@@ -88,6 +88,24 @@ export async function publishNoticePopup(notice: string) {
   return res.data
 }
 
+/**
+ * Show a saved announcement, as it is saved now, as the popup once more to
+ * everyone. The System Notice text is left as it is. `expectedContent` is
+ * the content the admin confirmed: the server refuses the publish when the
+ * announcement saved under that id has other content (a page behind the
+ * database).
+ */
+export async function publishAnnouncementPopup(
+  announcementId: number,
+  expectedContent: string
+) {
+  const res = await api.post<PublishNoticePopupResponse>(
+    '/api/option/notice/popup',
+    { announcement_id: announcementId, expected_content: expectedContent }
+  )
+  return res.data
+}
+
 /** Upload an image for the notice; the body is the raw image bytes. */
 export async function uploadNoticeImage(blob: Blob) {
   const res = await api.post<UploadNoticeImageResponse>(

@@ -17,8 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { Eye, ImagePlus } from 'lucide-react'
-import { useEffect, useRef, useState, type ClipboardEvent } from 'react'
+import { Eye } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -36,11 +36,9 @@ import {
 import { Separator } from '@/components/ui/separator'
 import { Textarea } from '@/components/ui/textarea'
 import { NoticePopupDialog } from '@/features/notice-popup/components/notice-popup-dialog'
-import {
-  NOTICE_IMAGE_ACCEPT,
-  NOTICE_IMAGE_MAX_BYTES,
-} from '@/features/notice-popup/constants'
+import { NOTICE_IMAGE_MAX_BYTES } from '@/features/notice-popup/constants'
 
+import { InsertImageButton } from '../components/insert-image-button'
 import { SettingsForm } from '../components/settings-form-layout'
 import {
   SettingsPageFormActions,
@@ -67,24 +65,18 @@ type NoticeSectionProps = {
 
 type NoticePreview = { key: number; content: string; publishedAt: number }
 
-function imageFiles(files: FileList | null | undefined): File[] {
-  return [...(files ?? [])].filter((file) => file.type.startsWith('image/'))
-}
-
 export function NoticeSection(props: NoticeSectionProps) {
   const { t } = useTranslation()
   // Without option:write the notice can be read and previewed, not saved,
   // published or given images.
   const readOnly = useSettingsPageReadOnly()
   const updateOption = useUpdateOption()
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
   const [preview, setPreview] = useState<NoticePreview | null>(null)
   const form = useForm<NoticeFormValues>({
     resolver: zodResolver(noticeSchema),
     defaultValues: { Notice: props.defaultValue ?? '' },
   })
-  const images = useNoticeImageUploads(form, textareaRef)
+  const images = useNoticeImageUploads(form, 'Notice', readOnly)
   const notice = useWatch({ control: form.control, name: 'Notice' }) ?? ''
   const noticeBlank = notice.trim() === ''
 
@@ -98,14 +90,6 @@ export function NoticeSection(props: NoticeSectionProps) {
       return
     }
     await updateOption.mutateAsync({ key: 'Notice', value: normalized })
-  }
-
-  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = imageFiles(event.clipboardData?.files)
-    if (files.length === 0) return
-    event.preventDefault()
-    if (readOnly) return
-    images.uploadImages(files)
   }
 
   return (
@@ -124,16 +108,7 @@ export function NoticeSection(props: NoticeSectionProps) {
               <FormItem>
                 <FormLabel>{t('Announcement content')}</FormLabel>
                 <div className='flex flex-wrap gap-2'>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    disabled={readOnly || images.uploading}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <ImagePlus data-icon='inline-start' aria-hidden='true' />
-                    {images.uploading ? t('Uploading...') : t('Insert image')}
-                  </Button>
+                  <InsertImageButton uploads={images} />
                   <Button
                     type='button'
                     variant='outline'
@@ -150,19 +125,6 @@ export function NoticeSection(props: NoticeSectionProps) {
                     <Eye data-icon='inline-start' aria-hidden='true' />
                     {t('Preview popup')}
                   </Button>
-                  <input
-                    ref={fileInputRef}
-                    type='file'
-                    accept={NOTICE_IMAGE_ACCEPT}
-                    multiple
-                    hidden
-                    aria-label={t('Insert image')}
-                    onChange={(event) => {
-                      const files = [...(event.target.files ?? [])]
-                      event.target.value = ''
-                      images.uploadImages(files)
-                    }}
-                  />
                 </div>
                 <FormControl>
                   <Textarea
@@ -171,19 +133,7 @@ export function NoticeSection(props: NoticeSectionProps) {
                       'Planned maintenance on Friday at 22:00 UTC...'
                     )}
                     {...field}
-                    ref={(node) => {
-                      field.ref(node)
-                      textareaRef.current = node
-                    }}
-                    onPaste={handlePaste}
-                    onDrop={(event) => {
-                      const files = imageFiles(event.dataTransfer?.files)
-                      if (files.length === 0) return
-                      // Dropped files never open in the tab, even read-only.
-                      event.preventDefault()
-                      if (readOnly) return
-                      images.uploadImages(files)
-                    }}
+                    {...images.textareaProps(field.ref)}
                   />
                 </FormControl>
                 <FormDescription>
