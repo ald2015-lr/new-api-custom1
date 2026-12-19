@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1609,10 +1610,12 @@ func TestOAuthSignInIntoPrivilegedAccountsIsHeld(t *testing.T) {
 	}
 
 	// One identity provider for every flow: the code names the account.
+	var tokenExchanges atomic.Int64
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/token":
+			tokenExchanges.Add(1)
 			require.NoError(t, r.ParseForm())
 			_, _ = w.Write([]byte(`{"access_token":"` + r.PostForm.Get("code") + `","token_type":"Bearer"}`))
 		case "/userinfo":
@@ -1639,19 +1642,40 @@ func TestOAuthSignInIntoPrivilegedAccountsIsHeld(t *testing.T) {
 	common.WeChatAuthEnabled, common.WeChatServerAddress = true, idp.URL
 	t.Cleanup(func() { common.WeChatAuthEnabled, common.WeChatServerAddress = previousWeChat, previousWeChatAddress })
 	router := gin.New()
+	router.POST("/api/oauth/state", GenerateOAuthCode)
 	router.GET("/api/oauth/wechat", WeChatAuth)
 	router.GET("/api/oauth/:provider", HandleOAuth)
+	// startLogin starts a login flow in a browser as the console does and
+	// returns the flow and the browser binding cookie the start set.
+	startLogin := func(provider string) (string, *http.Cookie) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/api/oauth/state", strings.NewReader(`{"provider":"`+provider+`","intent":"login"}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		var started struct {
+			Success bool `json:"success"`
+			Data    struct {
+				FlowToken string `json:"flow_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &started))
+		require.True(t, started.Success, response.Body.String())
+		return started.Data.FlowToken, oauthBrowserBindingFrom(t, response)
+	}
+	providerCode := func(provider string, user *model.User) string {
+		return map[string]string{"oidc": "oidc-", customSlug: "custom-", fixedSlug: ""}[provider] + user.Username
+	}
 	signIn := func(provider string, user *model.User) *httptest.ResponseRecorder {
 		t.Helper()
-		target := "/api/oauth/wechat?code=" + user.Username
+		request := httptest.NewRequest(http.MethodGet, "/api/oauth/wechat?code="+user.Username, nil)
 		if provider != "wechat" {
-			code := map[string]string{"oidc": "oidc-", customSlug: "custom-", fixedSlug: ""}[provider] + user.Username
-			token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{Purpose: model.AuthFlowPurposeOAuth, Provider: provider, Intent: model.AuthFlowIntentLogin, Payload: `{}`, ExpiresAt: time.Now().Add(time.Minute)})
-			require.NoError(t, err)
-			target = "/api/oauth/" + provider + "?state=" + token + "&code=" + code
+			token, binding := startLogin(provider)
+			request = httptest.NewRequest(http.MethodGet, "/api/oauth/"+provider+"?state="+token+"&code="+providerCode(provider, user), nil)
+			request.AddCookie(&http.Cookie{Name: binding.Name, Value: binding.Value})
 		}
 		response := httptest.NewRecorder()
-		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+		router.ServeHTTP(response, request)
 		return response
 	}
 	const paused = "Sign-in with this method is paused for administrator accounts until root reviews the sign-in settings"
@@ -1676,6 +1700,34 @@ func TestOAuthSignInIntoPrivilegedAccountsIsHeld(t *testing.T) {
 	}
 	response := signIn(fixedSlug, root)
 	assert.Contains(t, response.Body.String(), `"access_token"`, "a fixed-endpoint provider is not held: %s", response.Body.String())
+
+	// A callback from another browser is refused by the browser binding
+	// before the identity provider and the hold: no token exchange, no hold
+	// refusal in the audit, and the flow stays for the starting browser,
+	// where the hold still applies.
+	for _, provider := range []string{"oidc", customSlug} {
+		token, binding := startLogin(provider)
+		target := "/api/oauth/" + provider + "?state=" + token + "&code=" + providerCode(provider, root)
+		exchanges, refusals, rootSessions := tokenExchanges.Load(), len(authGuardAudits(t, "user.login_failed")), sessions(root)
+		foreign := httptest.NewRequest(http.MethodGet, target, nil)
+		foreign.AddCookie(&http.Cookie{Name: binding.Name, Value: newTestBindingNonce(t)})
+		response = httptest.NewRecorder()
+		router.ServeHTTP(response, foreign)
+		assert.Equal(t, http.StatusForbidden, response.Code, provider)
+		assert.Contains(t, response.Body.String(), `"code":"OAUTH_BROWSER_MISMATCH"`, provider)
+		assert.NotContains(t, response.Body.String(), paused, provider)
+		assert.Equal(t, exchanges, tokenExchanges.Load(), "%s: no token exchange", provider)
+		assert.Len(t, authGuardAudits(t, "user.login_failed"), refusals, "%s: the hold never ran", provider)
+		assert.Equal(t, rootSessions, sessions(root), provider)
+
+		own := httptest.NewRequest(http.MethodGet, target, nil)
+		own.AddCookie(&http.Cookie{Name: binding.Name, Value: binding.Value})
+		response = httptest.NewRecorder()
+		router.ServeHTTP(response, own)
+		assert.Contains(t, response.Body.String(), `"message_key":"`+paused+`"`, "%s starting browser: %s", provider, response.Body.String())
+		assert.Equal(t, exchanges+1, tokenExchanges.Load(), provider)
+		assert.Equal(t, rootSessions, sessions(root), provider)
+	}
 
 	common.PrivilegedSignInReviewRequired = false
 	for _, provider := range []string{"oidc", customSlug, "wechat"} {

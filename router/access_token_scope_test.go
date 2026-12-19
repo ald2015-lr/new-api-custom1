@@ -1112,7 +1112,7 @@ func TestDelegatedAdminRoutesFollowTheirPermission(t *testing.T) {
 		name := tc.method + " " + tc.path
 		scope := service.AccessTokenScopeOf(tc.permission)
 		suffix := strings.NewReplacer("/", "-", ":", "-").Replace(name)
-		_, adminToken := createRouterTokenUser(t, db, "admin"+suffix, common.RoleAdminUser, scope)
+		adminID, adminToken := createRouterTokenUser(t, db, "admin"+suffix, common.RoleAdminUser, scope)
 		deniedID, deniedToken := createRouterTokenUser(t, db, "denied"+suffix, common.RoleAdminUser, scope)
 		require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{tc.permission.Resource: {tc.permission.Action: false}}))
 		deputyID, deputyToken := createRouterTokenUser(t, db, "deputy"+suffix, common.RoleAdminUser, scope)
@@ -1136,6 +1136,31 @@ func TestDelegatedAdminRoutesFollowTheirPermission(t *testing.T) {
 		response = send(memberToken)
 		assert.Equal(t, http.StatusForbidden, response.Code, name)
 		assert.Contains(t, response.Body.String(), `"code":"AUTH_INSUFFICIENT_PRIVILEGE"`, name)
+
+		// A browser session: every answer, the permission refusal included,
+		// names the signed-in caller and is closed to shared caches, so the
+		// console can refuse a response an intermediary replays. The refused
+		// admin also lacks plugins and model audit, which the settings routes
+		// accept as well.
+		refusedID, _ := createRouterTokenUser(t, db, "refused"+suffix, common.RoleAdminUser, scope)
+		require.NoError(t, authz.SetUserPermissions(refusedID, authz.PermissionsMap{
+			tc.permission.Resource:   {tc.permission.Action: false},
+			authz.ResourcePlugin:     {tc.permission.Action: false},
+			authz.ResourceModelAudit: {tc.permission.Action: false},
+		}))
+		for caller, session := range map[string]struct {
+			userID  int
+			allowed bool
+		}{"admin session": {adminID, true}, "refused admin session": {refusedID, false}} {
+			response = send(routerSessionTokenFor(t, session.userID))
+			if session.allowed {
+				assert.NotContains(t, []int{http.StatusUnauthorized, http.StatusForbidden}, response.Code, "%s %s: %s", name, caller, response.Body.String())
+			} else {
+				assert.Equal(t, http.StatusForbidden, response.Code, "%s %s", name, caller)
+			}
+			assert.Equal(t, []string{strconv.Itoa(session.userID)}, response.Header().Values(middleware.AuthUserIDHeader), "%s %s", name, caller)
+			assertNoSharedCache(t, response, name+" "+caller)
+		}
 	}
 }
 
