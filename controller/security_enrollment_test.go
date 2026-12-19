@@ -1337,10 +1337,10 @@ func TestSecurityEnrollmentOAuthVerificationNeverChangesLoginOrBindings(t *testi
 			case "provider disabled":
 				provider.disabled = true
 			}
-			handler := func(c *gin.Context) {
+			handler := fromStartingBrowser(oauthBrowserBindingFrom(t, response), func(c *gin.Context) {
 				c.Params = gin.Params{{Key: "provider", Value: "enrollment-oauth"}}
 				HandleOAuth(c)
-			}
+			})
 			path := "/api/oauth/enrollment-oauth?state=" + started.FlowToken + query
 			response = securityEnrollmentRequest("GET", path, "", "", callbackIdentity, handler)
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
@@ -1611,10 +1611,10 @@ func TestSecurityEnrollmentCustomOAuthUsesExistingBinding(t *testing.T) {
 		FlowToken string `json:"flow_token"`
 	}
 	require.NoError(t, common.Unmarshal(body.Data, &started))
-	response = securityEnrollmentRequest("GET", "/api/oauth/enrollment-custom?state="+started.FlowToken+"&code=custom-code", "", "", identity, func(c *gin.Context) {
+	response = securityEnrollmentRequest("GET", "/api/oauth/enrollment-custom?state="+started.FlowToken+"&code=custom-code", "", "", identity, fromStartingBrowser(oauthBrowserBindingFrom(t, response), func(c *gin.Context) {
 		c.Params = gin.Params{{Key: "provider", Value: "enrollment-custom"}}
 		HandleOAuth(c)
-	})
+	}))
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
 	require.True(t, body.Success, body.Message)
 	var proof service.SecurityProof
@@ -1693,11 +1693,11 @@ func TestSecurityEnrollmentTelegramAndWeChatFirstFactor(t *testing.T) {
 					user, identity = fixture.user, fixture.identity
 					require.NoError(t, model.DB.Model(user).Updates(map[string]any{"password": "", "telegram_id": "42"}).Error)
 					state, code := fixture.authorization(t, "verify", identity, scope, telegramIdentityClaims(99))
-					mismatch := telegramOAuthCallback(state, code, identity)
+					mismatch := fixture.callback(state, code, identity)
 					assert.Contains(t, mismatch.Body.String(), "OAUTH_ACCOUNT_MISMATCH")
 					assert.NotContains(t, mismatch.Body.String(), "proof_token")
 					state, code = fixture.authorization(t, "verify", identity, scope, telegramIdentityClaims(42))
-					response = telegramOAuthCallback(state, code, identity)
+					response = fixture.callback(state, code, identity)
 					method = service.VerificationMethodOAuth
 				} else {
 					user, identity = setupSecurityEnrollmentTest(t)
@@ -1838,7 +1838,7 @@ func TestSecurityEnrollmentRejectsChangedFirstFactorPolicy(t *testing.T) {
 				if provider == "telegram" {
 					require.NoError(t, model.DB.Model(user).Update("telegram_id", "42").Error)
 					state, code := fixture.authorization(t, "verify", identity, "2fa.setup", telegramIdentityClaims(42))
-					response := telegramOAuthCallback(state, code, identity)
+					response := fixture.callback(state, code, identity)
 					var body securityEnrollmentResponse
 					require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
 					require.True(t, body.Success, response.Body.String())

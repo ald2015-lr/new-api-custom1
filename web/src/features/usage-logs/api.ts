@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api, getFreshAuthHeaders, type ApiRequestConfig } from '@/lib/api'
+import {
+  isSameAuthUserId,
+  readAuthUserId,
+  reportResponseUserMismatch,
+} from '@/lib/response-identity'
 import { createServerError } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { UsageLog } from './data/schema'
 import { buildQueryParams } from './lib/query-params'
@@ -133,6 +139,17 @@ export async function exportLogs(
       signal: options.signal,
     }
   )
+  // fetch bypasses the axios interceptor: check the echoed user before
+  // reading a body that a shared cache may have stored for someone else.
+  const echoed = readAuthUserId(response.headers)
+  const me = useAuthStore.getState().auth.user?.id
+  if (
+    echoed !== undefined &&
+    me !== undefined &&
+    !isSameAuthUserId(echoed, me)
+  ) {
+    throw reportResponseUserMismatch()
+  }
   if (!response.ok || !response.body) {
     const body: unknown = await response.json().catch(() => null)
     throw createServerError(body ?? { status: response.status })

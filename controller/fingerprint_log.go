@@ -48,8 +48,9 @@ import (
 const fingerprintMaxLogFilterBytes = 160
 
 // Cache policies of the public log responses (dt §9.1), applied only while
-// the log is public; a root-gated response is "private, no-store" (set by
-// middleware.FingerprintPublicLog).
+// the log is public with middleware.AllowSharedCache; a root-gated response
+// is "private, no-store" (set by middleware.FingerprintPublicLog) and, like
+// an error, keeps the private-response headers of middleware.NoSharedCache.
 const (
 	fingerprintLogCacheImmutable = "public, max-age=86400, immutable"
 	fingerprintLogCacheShort     = "public, max-age=60"
@@ -81,7 +82,7 @@ func fingerprintLogReply(c *gin.Context, cache string, data any, err error) {
 		return
 	}
 	if public {
-		c.Header("Cache-Control", cache)
+		middleware.AllowSharedCache(c, cache)
 	}
 	common.ApiSuccess(c, data)
 }
@@ -244,7 +245,7 @@ func GetFingerprintLogAnchorOTS(c *gin.Context) {
 		return
 	}
 	if c.GetBool(middleware.FingerprintPublicLogContextKey) {
-		c.Header("Cache-Control", fingerprintLogCacheShort)
+		middleware.AllowSharedCache(c, fingerprintLogCacheShort)
 	}
 	c.Header("Content-Disposition", `attachment; filename="fp-anchor-`+strconv.FormatInt(id, 10)+`.ots"`)
 	c.Data(http.StatusOK, "application/octet-stream", file)

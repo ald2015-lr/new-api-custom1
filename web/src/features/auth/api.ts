@@ -131,7 +131,10 @@ export async function executeLogout(
       if (outcome.kind === 'authenticated') {
         return executeLogout(runtime, false)
       }
-      if (outcome.kind === 'anonymous') {
+      // out_of_sync: the browser's cookie session is another account's. This
+      // tab is already signed out locally (and reloads to say so); signing
+      // out must not revoke the other account's session.
+      if (outcome.kind === 'anonymous' || outcome.kind === 'out_of_sync') {
         return { success: true, message: '' }
       }
     }

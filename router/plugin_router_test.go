@@ -906,17 +906,18 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 		production := productionPluginRouteHandlers(generation, group)
 		return []gin.HandlerFunc{
 			production[0],
+			production[1],
 			func(c *gin.Context) {
 				common.SetContextKey(c, constant.ContextKeyUserId, 91)
 				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
 				common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
 				c.Next()
 			},
-			production[3],
 			production[4],
 			production[5],
 			production[6],
 			production[7],
+			production[8],
 		}
 	}
 	outer, registry := newPluginRouterTest(t, []*jsplugin.LoadedPlugin{kling}, authenticatedProductionHandlers)
@@ -931,6 +932,8 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), `"task_status":"succeed"`)
 	assert.NotContains(t, recorder.Body.String(), "private_upstream_id")
 	assert.NotContains(t, recorder.Body.String(), "secret.example")
+	// A task status answered for one API key never lands in a shared cache.
+	assertNoSharedCache(t, recorder, "GET /kling/v1/videos/text2video/:task_id")
 }
 
 // On the built-in plugin whose vendor uses it, a native route takes the
@@ -956,7 +959,7 @@ func TestNativeRouteCredentialFormsAuthenticateThroughTokenAuth(t *testing.T) {
 	}
 	handlers := func(generation *jsplugin.RoutingGeneration, group jsplugin.RouteGroup) []gin.HandlerFunc {
 		production := productionPluginRouteHandlers(generation, group)
-		return []gin.HandlerFunc{production[0], production[1], production[2], func(c *gin.Context) {
+		return []gin.HandlerFunc{production[0], production[1], production[2], production[3], func(c *gin.Context) {
 			c.String(http.StatusOK, "user %d %s", c.GetInt("id"), c.Request.RequestURI)
 		}}
 	}

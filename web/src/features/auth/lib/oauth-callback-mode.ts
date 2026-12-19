@@ -18,22 +18,100 @@ For commercial licensing, please contact support@quantumnous.com
 */
 
 const OAUTH_POPUP_FLOW_KEY_PREFIX = 'oauth_popup_flow:'
+const OAUTH_LOGIN_FLOW_KEY_PREFIX = 'oauth_login_flow:'
+const OAUTH_LOGIN_REDIRECT_KEY_PREFIX = 'oauth_login_redirect:'
 
-export function rememberOAuthLoginRedirect(
+/** The server keeps an OAuth flow for ten minutes; so does this tab's marker. */
+export const OAUTH_LOGIN_FLOW_TTL_MS = 10 * 60 * 1000
+
+/**
+ * Record, in this tab's `sessionStorage`, that this tab started the login flow
+ * `state`, plus where to go afterwards. Call it before leaving for the
+ * provider. Returns false when the marker could not be stored; the callback
+ * will then refuse the login, which the user can start again.
+ */
+export function rememberOAuthLoginFlow(
+  storage: OAuthModeStorage | null | undefined,
   state: string,
-  redirect?: string
-): void {
-  if (!redirect) return
+  redirect?: string,
+  now = Date.now()
+): boolean {
+  if (!storage || !state) return false
   try {
-    window.sessionStorage.setItem(`oauth_login_redirect:${state}`, redirect)
+    const key = `${OAUTH_LOGIN_FLOW_KEY_PREFIX}${state}`
+    const marker = JSON.stringify({ startedAt: now })
+    storage.setItem(key, marker)
+    if (redirect) {
+      storage.setItem(`${OAUTH_LOGIN_REDIRECT_KEY_PREFIX}${state}`, redirect)
+    }
+    return storage.getItem(key) === marker
   } catch {
-    // Login can still complete using the default destination.
+    return false
   }
+}
+
+/**
+ * Whether this tab started the login flow `state` within the flow lifetime.
+ * A callback link opened anywhere else (another tab, another browser, a link
+ * someone sent) is not completed.
+ */
+export function isOAuthLoginFlowStartedHere(
+  storage: OAuthModeStorage | null | undefined,
+  state: string,
+  now = Date.now()
+): boolean {
+  if (!storage || !state) return false
+  try {
+    const value = storage.getItem(`${OAUTH_LOGIN_FLOW_KEY_PREFIX}${state}`)
+    if (!value) return false
+    const marker: unknown = JSON.parse(value)
+    if (
+      !marker ||
+      typeof marker !== 'object' ||
+      !('startedAt' in marker) ||
+      typeof marker.startedAt !== 'number' ||
+      !Number.isFinite(marker.startedAt)
+    ) {
+      return false
+    }
+    // Absolute age: a clock set back since the start does not refuse it.
+    return Math.abs(now - marker.startedAt) < OAUTH_LOGIN_FLOW_TTL_MS
+  } catch {
+    return false
+  }
+}
+
+/** Remove the marker of login flow `state`; the redirect is consumed apart. */
+export function forgetOAuthLoginFlow(
+  storage: OAuthModeStorage | null | undefined,
+  state: string
+): void {
+  if (!storage?.removeItem || !state) return
+  try {
+    storage.removeItem(`${OAUTH_LOGIN_FLOW_KEY_PREFIX}${state}`)
+  } catch {
+    // The marker expires on its own.
+  }
+}
+
+export type OAuthLoginCallbackDecision = 'refuse' | 'confirm_switch' | 'proceed'
+
+/**
+ * How to handle a login callback: refuse one this tab did not start, ask
+ * before replacing the account that is signed in, otherwise complete it.
+ */
+export function resolveOAuthLoginCallback(input: {
+  startedHere: boolean
+  signedIn: boolean
+}): OAuthLoginCallbackDecision {
+  if (!input.startedHere) return 'refuse'
+  if (input.signedIn) return 'confirm_switch'
+  return 'proceed'
 }
 
 export function consumeOAuthLoginRedirect(state: string): string | null {
   try {
-    const key = `oauth_login_redirect:${state}`
+    const key = `${OAUTH_LOGIN_REDIRECT_KEY_PREFIX}${state}`
     const redirect = window.sessionStorage.getItem(key)
     window.sessionStorage.removeItem(key)
     return redirect
@@ -46,6 +124,7 @@ export function consumeOAuthLoginRedirect(state: string): string | null {
 export interface OAuthModeStorage {
   getItem: (key: string) => string | null
   setItem: (key: string, value: string) => void
+  removeItem?: (key: string) => void
 }
 
 /** Minimal owner shape for safely accessing `sessionStorage`. */

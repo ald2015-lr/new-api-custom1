@@ -44,6 +44,10 @@ const serverErrorMessageKeys = {
     'Two-factor authentication is temporarily locked.',
   OAUTH_ACCOUNT_MISMATCH:
     'The OAuth account does not match the account linked to your profile.',
+  OAUTH_BROWSER_MISMATCH:
+    'This authorization was not started in this browser. Please start again from this browser.',
+  AUTH_RESPONSE_USER_MISMATCH:
+    "A network intermediary returned another account's data. It was blocked. Please contact the site administrator.",
   TWOFA_CODE_INVALID: 'The authenticator code is incorrect.',
   TWOFA_ALREADY_ENABLED: 'Two-factor authentication is already enabled.',
   TWOFA_NOT_ENABLED: 'Two-factor authentication is not enabled.',
@@ -209,13 +213,22 @@ const MAX_RETRY_BACKOFF_MS = 8_000
  * far): network errors and 5xx answers up to three times; a 429 up to twice
  * when its Retry-After is at most 10 s; a `success: false` payload once, since
  * a transient database error (pool exhaustion) arrives as HTTP 200 like that;
- * cancellations and other 4xx answers never.
+ * cancellations, responses answered for another user and other 4xx answers
+ * never.
  */
 export function isRetryableQueryError(
   error: unknown,
   failureCount: number
 ): boolean {
   if (isServerErrorCancelled(error)) return false
+  // Another user's data from a shared cache: asking again only repeats it.
+  if (
+    getServerErrorSources(error).some(
+      (source) => source.code === 'AUTH_RESPONSE_USER_MISMATCH'
+    )
+  ) {
+    return false
+  }
   const status = getServerErrorStatus(error)
   if (status === undefined) {
     const businessFailure = getServerErrorSources(error).some(

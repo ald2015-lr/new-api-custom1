@@ -18,8 +18,17 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
-import { authRequestOptions, authResult } from '@/lib/secure-verification'
-import type { LoginSession } from '@/stores/auth-store'
+import {
+  assertOwnUserProfile,
+  PROFILE_OWNER_MISMATCH,
+  PROFILE_OWNER_MISMATCH_MESSAGE,
+} from '@/lib/response-identity'
+import {
+  AuthOperationError,
+  authRequestOptions,
+  authResult,
+} from '@/lib/secure-verification'
+import { useAuthStore, type LoginSession } from '@/stores/auth-store'
 
 import { normalizeUserSettings } from './lib/user-settings'
 import type {
@@ -41,8 +50,8 @@ import type {
  * Get current user profile
  */
 export async function getUserProfile(): Promise<ApiResponse<UserProfile>> {
-  const res = await api.get('/api/user/self')
-  return res.data
+  const res = await api.get<ApiResponse<UserProfile>>('/api/user/self')
+  return assertOwnUserProfile(res.data)
 }
 
 /**
@@ -77,11 +86,33 @@ export function changeAccountPassword(
  * Update user settings
  */
 export async function updateUserSettings(
-  data: UpdateUserSettingsRequest
+  data: UpdateUserSettingsRequest,
+  options?: { expectedUserId?: number }
 ): Promise<ApiResponse> {
+  // The PUT merges the form into the stored settings, so it must never merge
+  // a form or a profile read that belongs to another account.
+  const userId = useAuthStore.getState().auth.user?.id
+  if (
+    userId === undefined ||
+    (options?.expectedUserId !== undefined && options.expectedUserId !== userId)
+  ) {
+    throw new AuthOperationError(
+      PROFILE_OWNER_MISMATCH_MESSAGE,
+      PROFILE_OWNER_MISMATCH
+    )
+  }
   const profile = await getUserProfile()
   if (!profile.success || !profile.data) {
     return { success: false, message: profile.message }
+  }
+  if (
+    profile.data.id !== userId ||
+    useAuthStore.getState().auth.user?.id !== userId
+  ) {
+    throw new AuthOperationError(
+      PROFILE_OWNER_MISMATCH_MESSAGE,
+      PROFILE_OWNER_MISMATCH
+    )
   }
   const settings = normalizeUserSettings(profile.data.setting)
   const res = await api.put('/api/user/setting', { ...settings, ...data })

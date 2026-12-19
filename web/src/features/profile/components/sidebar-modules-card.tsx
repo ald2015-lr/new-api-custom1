@@ -21,6 +21,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -35,7 +37,14 @@ import { parseSidebarModulesAdmin } from '@/features/system-settings/maintenance
 import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  PROFILE_OWNER_MISMATCH,
+  PROFILE_OWNER_MISMATCH_MESSAGE,
+} from '@/lib/response-identity'
+import { AuthOperationError } from '@/lib/secure-verification'
 import { useAuthStore } from '@/stores/auth-store'
+
+import { getUserProfile } from '../api'
 
 type SidebarModuleConfig = {
   enabled: boolean
@@ -56,8 +65,13 @@ export function SidebarModulesCard() {
   const { status } = useStatus()
   const [loading, setLoading] = useState(false)
   const [config, setConfig] = useState<SidebarModulesConfig>({})
-  const currentUser = useAuthStore((s) => s.auth.user)
-  const setUser = useAuthStore((s) => s.auth.setUser)
+  // The user whose settings the card shows; saving is allowed only for them.
+  const [ownerId, setOwnerId] = useState<number | null>(null)
+  // Until the settings are loaded there is nothing to save: a failed load
+  // offers a retry instead of defaults that would overwrite the saved ones.
+  const [loadState, setLoadState] = useState<'loading' | 'loaded' | 'failed'>(
+    'loading'
+  )
 
   const sectionDefs: SectionDef[] = [
     {
@@ -154,19 +168,30 @@ export function SidebarModulesCard() {
     : []
 
   const loadConfig = useCallback(async () => {
+    setLoadState('loading')
     try {
-      const res = await api.get('/api/user/self')
-      if (res.data.success && res.data.data?.sidebar_modules) {
-        const raw = res.data.data.sidebar_modules
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
-        setConfig(parsed)
-      } else {
-        setConfig({})
+      // getUserProfile rejects a profile that is not the signed-in user's.
+      const res = await getUserProfile()
+      if (!res.success || !res.data) {
+        setOwnerId(null)
+        setLoadState('failed')
+        return
       }
+      let parsed: SidebarModulesConfig = {}
+      try {
+        if (res.data.sidebar_modules) {
+          parsed = JSON.parse(res.data.sidebar_modules)
+        }
+      } catch {
+        parsed = {}
+      }
+      setConfig(parsed)
+      setOwnerId(res.data.id)
+      setLoadState('loaded')
     } catch {
-      /* ignore */
+      setOwnerId(null)
+      setLoadState('failed')
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
@@ -192,6 +217,16 @@ export function SidebarModulesCard() {
   }
 
   const handleSave = async () => {
+    const userId = useAuthStore.getState().auth.user?.id
+    if (ownerId === null || userId !== ownerId) {
+      handleServerError(
+        new AuthOperationError(
+          PROFILE_OWNER_MISMATCH_MESSAGE,
+          PROFILE_OWNER_MISMATCH
+        )
+      )
+      return
+    }
     setLoading(true)
     try {
       const serialized = JSON.stringify(config)
@@ -200,10 +235,11 @@ export function SidebarModulesCard() {
       })
       if (res.data.success) {
         // Sync to auth-store so useSidebarConfig re-runs and the sidebar
-        // updates immediately without needing a page refresh.
-        if (currentUser) {
-          setUser({ ...currentUser, sidebar_modules: serialized })
-        }
+        // updates immediately without needing a page refresh. Ignored when
+        // the tab signed in as someone else meanwhile.
+        useAuthStore
+          .getState()
+          .auth.updateUser(ownerId, { sidebar_modules: serialized })
         toast.success(t('Saved successfully'))
       } else {
         handleServerError(res.data, t('Save failed'))
@@ -245,63 +281,75 @@ export function SidebarModulesCard() {
         </div>
       </CardHeader>
       <CardContent className='space-y-4 p-3 sm:space-y-5 sm:p-5'>
-        {visibleSectionDefs.map((section) => {
-          const sectionEnabled = config[section.key]?.enabled !== false
-          return (
-            <div
-              key={section.key}
-              className='bg-background/60 rounded-xl border p-3'
-            >
-              <div className='flex items-start justify-between gap-3'>
-                <div className='min-w-0'>
-                  <p className='text-sm font-medium'>{section.title}</p>
-                  <p className='text-muted-foreground text-xs'>
-                    {section.description}
-                  </p>
-                </div>
-                <Switch
-                  checked={sectionEnabled}
-                  onCheckedChange={(v) => toggleSection(section.key, v)}
-                />
-              </div>
-              <div className='mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1'>
-                {section.modules.map((mod) => (
-                  <div
-                    key={mod.key}
-                    className={`flex min-h-16 items-center justify-between rounded-lg border p-3 ${
-                      sectionEnabled ? '' : 'opacity-50'
-                    }`}
-                  >
-                    <div className='mr-2 min-w-0'>
-                      <p className='truncate text-sm font-medium'>
-                        {mod.title}
-                      </p>
-                      <p className='text-muted-foreground truncate text-xs'>
-                        {mod.description}
+        {loadState === 'loading' && <LoadingState />}
+        {loadState === 'failed' && (
+          <ErrorState
+            title={t('Failed to load settings')}
+            onRetry={() => void loadConfig()}
+            className='min-h-[200px]'
+          />
+        )}
+        {loadState === 'loaded' && (
+          <>
+            {visibleSectionDefs.map((section) => {
+              const sectionEnabled = config[section.key]?.enabled !== false
+              return (
+                <div
+                  key={section.key}
+                  className='bg-background/60 rounded-xl border p-3'
+                >
+                  <div className='flex items-start justify-between gap-3'>
+                    <div className='min-w-0'>
+                      <p className='text-sm font-medium'>{section.title}</p>
+                      <p className='text-muted-foreground text-xs'>
+                        {section.description}
                       </p>
                     </div>
                     <Switch
-                      checked={config[section.key]?.[mod.key] !== false}
-                      onCheckedChange={(v) =>
-                        toggleModule(section.key, mod.key, v)
-                      }
-                      disabled={!sectionEnabled}
+                      checked={sectionEnabled}
+                      onCheckedChange={(v) => toggleSection(section.key, v)}
                     />
                   </div>
-                ))}
-              </div>
-            </div>
-          )
-        })}
+                  <div className='mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-1'>
+                    {section.modules.map((mod) => (
+                      <div
+                        key={mod.key}
+                        className={`flex min-h-16 items-center justify-between rounded-lg border p-3 ${
+                          sectionEnabled ? '' : 'opacity-50'
+                        }`}
+                      >
+                        <div className='mr-2 min-w-0'>
+                          <p className='truncate text-sm font-medium'>
+                            {mod.title}
+                          </p>
+                          <p className='text-muted-foreground truncate text-xs'>
+                            {mod.description}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={config[section.key]?.[mod.key] !== false}
+                          onCheckedChange={(v) =>
+                            toggleModule(section.key, mod.key, v)
+                          }
+                          disabled={!sectionEnabled}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )
+            })}
 
-        <div className='flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end'>
-          <Button variant='outline' onClick={handleReset}>
-            {t('Reset to Default')}
-          </Button>
-          <Button onClick={handleSave} disabled={loading}>
-            {loading ? t('Saving...') : t('Save Changes')}
-          </Button>
-        </div>
+            <div className='flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end'>
+              <Button variant='outline' onClick={handleReset}>
+                {t('Reset to Default')}
+              </Button>
+              <Button onClick={handleSave} disabled={loading}>
+                {loading ? t('Saving...') : t('Save Changes')}
+              </Button>
+            </div>
+          </>
+        )}
       </CardContent>
     </Card>
   )

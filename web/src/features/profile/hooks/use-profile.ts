@@ -97,7 +97,9 @@ export function useProfile() {
     async (data: UpdateUserSettingsRequest): Promise<boolean> => {
       try {
         setUpdating(true)
-        const response = await updateUserSettings(data)
+        const response = await updateUserSettings(data, {
+          expectedUserId: profile?.id,
+        })
 
         if (response.success) {
           toast.success(i18next.t('Settings updated successfully'))
@@ -114,7 +116,7 @@ export function useProfile() {
         setUpdating(false)
       }
     },
-    [refreshProfile]
+    [profile?.id, refreshProfile]
   )
 
   // Initial fetch

@@ -20,10 +20,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Toaster, toast } from 'sonner'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { UserProfile } from '@/features/profile/types'
 import { api } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { PrivacyCard } from '../privacy-card'
 
@@ -44,9 +45,17 @@ const profile: UserProfile = {
   setting: JSON.stringify({ record_ip_log: true }),
 }
 
+// Settings are saved only for the signed-in user the profile belongs to.
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: profile.id, username: profile.username, role: 1 })
+})
+
 afterEach(() => {
   toast.dismiss()
   vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset('idle')
 })
 
 function renderPrivacy() {

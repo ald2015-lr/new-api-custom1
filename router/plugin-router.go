@@ -145,8 +145,13 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 			c.Writer.Status(),
 		)
 	}
+	// Plugin routes answer per API key, and a presenter can set no cache
+	// header (pluginkit/v1.md: __headers carries only Location and
+	// Retry-After), so every response, the credential refusals included,
+	// carries the private-response headers.
 	return []gin.HandlerFunc{
 		pinRoute,
+		middleware.NoSharedCache(),
 		middleware.NativeRouteCredential(keys...),
 		middleware.TokenAuth(),
 		middleware.SystemPerformanceCheck(),
