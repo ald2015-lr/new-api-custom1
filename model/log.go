@@ -699,15 +699,16 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 }
 
 // StreamAllLogs calls fn with each log matching filter, newest first, as an
-// administrator with role sees it. Rows are read one at a time, so an export
-// never holds the whole result in memory.
-func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log) error) error {
+// administrator sees it; upstreamDiagnostics adds root_info (root, or an
+// admin holding ops:read). Rows are read one at a time, so an export never
+// holds the whole result in memory.
+func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bool, fn func(*Log) error) error {
 	tx, err := filter.apply(LOG_DB.WithContext(ctx))
 	if err != nil {
 		return err
 	}
 	visibility := logOtherVisibilityAdmin
-	if role >= common.RoleRootUser {
+	if upstreamDiagnostics {
 		visibility = logOtherVisibilityRoot
 	}
 	channelNames := make(map[int]string)

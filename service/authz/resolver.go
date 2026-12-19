@@ -12,11 +12,47 @@ import (
 // resource, whatever overrides exist. Otherwise a per-user override wins, then
 // the union of the subject's role baselines applies.
 func Can(userID int, systemRole int, permission Permission) bool {
-	roles := resolveSubjectRoles(userID, systemRole)
-	if len(roles) == 0 {
+	return newSubjectDecision(userID, systemRole).allows(permission)
+}
+
+// Capabilities returns the full resource/action matrix the subject is allowed.
+// The deputy assignment is read at most once for the whole matrix.
+func Capabilities(userID int, systemRole int) PermissionsMap {
+	decision := newSubjectDecision(userID, systemRole)
+	result := make(PermissionsMap, len(registry))
+	for _, resource := range registry {
+		actions := make(map[string]bool, len(resource.Actions))
+		for _, action := range resource.Actions {
+			actions[action.Action] = decision.allows(Permission{
+				Resource: resource.Resource,
+				Action:   action.Action,
+			})
+		}
+		result[resource.Resource] = actions
+	}
+	return result
+}
+
+// subjectDecision decides permissions for one subject. It reads the deputy
+// assignment from the database on its first recharge decision only, so one
+// decision must not outlive the request that made it.
+type subjectDecision struct {
+	userID       int
+	roles        []string
+	deputyRead   bool
+	deputy       bool
+	deputyFailed bool
+}
+
+func newSubjectDecision(userID int, systemRole int) *subjectDecision {
+	return &subjectDecision{userID: userID, roles: resolveSubjectRoles(userID, systemRole)}
+}
+
+func (d *subjectDecision) allows(permission Permission) bool {
+	if len(d.roles) == 0 {
 		return false
 	}
-	if slices.ContainsFunc(roles, isSuperuserRole) {
+	if slices.ContainsFunc(d.roles, isSuperuserRole) {
 		return true
 	}
 	if !isKnownPermission(permission) {
@@ -27,22 +63,15 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	if e == nil {
 		return false
 	}
-	// The deputy assignment is read from the database on every recharge
-	// decision, so it applies on every node without waiting for a reload.
-	if isRechargeResource(permission.Resource) {
-		deputy, err := IsDeputy(userID)
-		if err != nil {
-			common.SysError(common.LogText("failed to read the deputy admin assignment of user %d: %s", userID, err.Error()))
-			return false // fail closed
-		}
-		if deputy {
-			return false
-		}
+	// The deputy assignment is read from the database, not from the policy
+	// snapshot, so it applies on every node without waiting for a reload.
+	if isRechargeResource(permission.Resource) && d.isDeputyOrUnknown() {
+		return false
 	}
-	if effect, ok := explicitSubjectEffect(e, UserSubject(userID), permission); ok {
+	if effect, ok := explicitSubjectEffect(e, UserSubject(d.userID), permission); ok {
 		return effect == EffectAllow
 	}
-	for _, role := range roles {
+	for _, role := range d.roles {
 		if roleBaselineAllows(e, role, permission) {
 			return true
 		}
@@ -50,23 +79,27 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	return false
 }
 
-// Capabilities returns the full resource/action matrix the subject is allowed.
-func Capabilities(userID int, systemRole int) PermissionsMap {
-	result := make(PermissionsMap, len(registry))
-	for _, resource := range registry {
-		actions := make(map[string]bool, len(resource.Actions))
-		for _, action := range resource.Actions {
-			actions[action.Action] = Can(userID, systemRole, Permission{
-				Resource: resource.Resource,
-				Action:   action.Action,
-			})
+// isDeputyOrUnknown reports a deputy admin, and fails closed when the
+// assignment cannot be read.
+func (d *subjectDecision) isDeputyOrUnknown() bool {
+	if !d.deputyRead {
+		d.deputyRead = true
+		deputy, err := IsDeputy(d.userID)
+		if err != nil {
+			common.SysError(common.LogText("failed to read the deputy admin assignment of user %d: %s", d.userID, err.Error()))
+			d.deputyFailed = true
 		}
-		result[resource.Resource] = actions
+		d.deputy = deputy
 	}
-	return result
+	return d.deputy || d.deputyFailed
 }
 
+// roleBaselineAllows needs both the stored role row and the running build's
+// DefaultRoles (roleHasDefault).
 func roleBaselineAllows(e *casbin.SyncedEnforcer, roleKey string, permission Permission) bool {
+	if !roleHasDefault(roleKey, permission) {
+		return false
+	}
 	effect, ok := explicitSubjectEffect(e, RoleSubject(roleKey), permission)
 	return ok && effect == EffectAllow
 }

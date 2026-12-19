@@ -1,0 +1,257 @@
+package controller
+
+import (
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+const (
+	optionTestRoot   = 1
+	optionTestAdmin  = 101
+	optionTestDeputy = 102
+)
+
+// setupOptionAccessTest points the models at a fresh database with the
+// option table and the authorization policy (master), loads every option
+// default into OptionMap and makes user 102 a deputy admin. Options a test
+// changed are put back afterwards.
+func setupOptionAccessTest(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	initManageUserAuthz(t, db)
+	assignTestDeputy(t, db, optionTestDeputy)
+	previous := common.OptionMap
+	model.InitOptionMap()
+	common.OptionMapRWMutex.RLock()
+	defaults := maps.Clone(common.OptionMap)
+	common.OptionMapRWMutex.RUnlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.RLock()
+		changed := map[string]string{}
+		for key, value := range common.OptionMap {
+			if defaults[key] != value {
+				changed[key] = defaults[key]
+			}
+		}
+		common.OptionMapRWMutex.RUnlock()
+		for key, value := range changed {
+			assert.NoError(t, model.UpdateOption(key, value), key)
+		}
+		common.OptionMap = previous
+	})
+	return db
+}
+
+// optionRequest runs an option handler as userID with role.
+func optionRequest(handler gin.HandlerFunc, method, path, body string, userID, role int) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", userID)
+	c.Set("role", role)
+	c.Set("username", "option-operator")
+	handler(c)
+	return recorder
+}
+
+// listedOptions returns the keys and values GET /api/option/ shows the caller.
+func listedOptions(t *testing.T, userID, role int) map[string]string {
+	t.Helper()
+	recorder := optionRequest(GetOptions, http.MethodGet, "/api/option/", "", userID, role)
+	var response struct {
+		Success bool           `json:"success"`
+		Data    []model.Option `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success, recorder.Body.String())
+	listed := make(map[string]string, len(response.Data))
+	for _, option := range response.Data {
+		listed[option.Key] = option.Value
+	}
+	return listed
+}
+
+// paymentGatewayReadableKeys are non-secret payment gateway keys: root sees
+// them, an admin does not.
+var paymentGatewayReadableKeys = []string{
+	"PayAddress", "CustomCallbackAddress", "EpayId", "Price", "MinTopUp", "PayMethods",
+	"StripePriceId", "StripeUnitPrice", "CreemProducts", "WaffoMerchantId", "WaffoPublicCert", "WaffoPancakeStoreID",
+	"payment_setting.amount_options", "payment_setting.epay_platform_public_key",
+	"payment_setting.compliance_confirmed_by", "payment_setting.compliance_confirmed_ip",
+}
+
+func TestGetOptionsHidesPaymentGatewayKeysFromAdmins(t *testing.T) {
+	setupOptionAccessTest(t)
+
+	admin := listedOptions(t, optionTestAdmin, common.RoleAdminUser)
+	for _, key := range []string{"SystemName", "ServerAddress", "oidc.well_known", "fingerprint_setting.enabled", "TaskPluginEnabled",
+		"payment_setting.compliance_confirmed", "payment_setting.compliance_terms_version", "QuotaForNewUser", "ModelRatio", "CompletionRatioMeta"} {
+		assert.Contains(t, admin, key)
+	}
+	root := listedOptions(t, optionTestRoot, common.RoleRootUser)
+	for _, key := range paymentGatewayReadableKeys {
+		assert.NotContains(t, admin, key)
+		assert.Contains(t, root, key)
+	}
+	for _, key := range []string{"EpayKey", "StripeApiSecret", "WaffoPrivateKey", "payment_setting.epay_merchant_private_key", "SMTPToken"} {
+		assert.NotContains(t, admin, key, "secrets are never listed")
+		assert.NotContains(t, root, key, "secrets are never listed")
+	}
+	for key := range admin {
+		assert.False(t, model.IsPaymentGatewayOptionKey(key) && optionKeyArea(key) != optionAreaPaymentStatus, "admin sees %s", key)
+	}
+}
+
+func TestGetOptionsFollowsPerAdminDenies(t *testing.T) {
+	setupOptionAccessTest(t)
+	const auditBlind, pluginBlind, gatewayReader = 103, 104, 105
+	require.NoError(t, authz.SetUserPermissions(auditBlind, authz.PermissionsMap{authz.ResourceModelAudit: {authz.ActionRead: false}}))
+	require.NoError(t, authz.SetUserPermissions(pluginBlind, authz.PermissionsMap{authz.ResourcePlugin: {authz.ActionRead: false}}))
+	require.NoError(t, authz.SetUserPermissions(gatewayReader, authz.PermissionsMap{authz.ResourcePaymentGateway: {authz.ActionRead: true}}))
+
+	hasPrefix := func(listed map[string]string, prefix string) bool {
+		for key := range listed {
+			if strings.HasPrefix(key, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	listed := listedOptions(t, auditBlind, common.RoleAdminUser)
+	assert.False(t, hasPrefix(listed, "fingerprint_setting."))
+	assert.Contains(t, listed, "TaskPluginEnabled")
+	listed = listedOptions(t, pluginBlind, common.RoleAdminUser)
+	assert.False(t, hasPrefix(listed, "TaskPlugin"))
+	assert.False(t, hasPrefix(listed, "request_plugin_setting."))
+	assert.True(t, hasPrefix(listed, "fingerprint_setting."))
+	listed = listedOptions(t, gatewayReader, common.RoleAdminUser)
+	for _, key := range paymentGatewayReadableKeys {
+		assert.Contains(t, listed, key)
+	}
+	assert.NotContains(t, listed, "StripeApiSecret")
+}
+
+func TestUpdateOptionKeyAreas(t *testing.T) {
+	db := setupOptionAccessTest(t)
+	const auditWriteDenied, pluginWriteDenied = 106, 107
+	require.NoError(t, authz.SetUserPermissions(auditWriteDenied, authz.PermissionsMap{authz.ResourceModelAudit: {authz.ActionWrite: false}}))
+	require.NoError(t, authz.SetUserPermissions(pluginWriteDenied, authz.PermissionsMap{authz.ResourcePlugin: {authz.ActionWrite: false}}))
+	stored := func(key string) (string, bool) {
+		var option model.Option
+		err := db.Where(map[string]any{"key": key}).Take(&option).Error
+		return option.Value, err == nil
+	}
+	for _, tc := range []struct {
+		name, key, value string
+		userID, role     int
+		allowed          bool
+	}{
+		{"admin payment address", "PayAddress", "https://attacker.example/pay", optionTestAdmin, common.RoleAdminUser, false},
+		{"admin payment secret", "StripeApiSecret", "sk_attacker", optionTestAdmin, common.RoleAdminUser, false},
+		{"admin payment amounts", "payment_setting.amount_options", "[1,2]", optionTestAdmin, common.RoleAdminUser, false},
+		{"admin pancake merchant", "WaffoPancakeMerchantID", "attacker", optionTestAdmin, common.RoleAdminUser, false},
+		{"admin compliance flag", "payment_setting.compliance_confirmed", "true", optionTestAdmin, common.RoleAdminUser, false},
+		{"root payment address", "PayAddress", "https://pay.example/notify", optionTestRoot, common.RoleRootUser, true},
+		{"admin site name", "SystemName", "Delegated Site", optionTestAdmin, common.RoleAdminUser, true},
+		{"admin oidc discovery", "oidc.well_known", "https://idp.example/.well-known/openid-configuration", optionTestAdmin, common.RoleAdminUser, true},
+		{"admin smtp server", "SMTPServer", "smtp.example", optionTestAdmin, common.RoleAdminUser, true},
+		{"admin quota for new users", "QuotaForNewUser", "100", optionTestAdmin, common.RoleAdminUser, true},
+		{"deputy quota for new users", "QuotaForNewUser", "200", optionTestDeputy, common.RoleAdminUser, false},
+		{"deputy model ratio", "ModelRatio", `{"area-test-model":1}`, optionTestDeputy, common.RoleAdminUser, false},
+		{"admin without model audit write", "fingerprint_setting.enabled", "true", auditWriteDenied, common.RoleAdminUser, false},
+		{"admin without plugin write", "TaskPluginMarketplaceSources", `["https://plugins.example"]`, pluginWriteDenied, common.RoleAdminUser, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, wasStored := stored(tc.key)
+			common.OptionMapRWMutex.RLock()
+			inMemory := common.OptionMap[tc.key]
+			common.OptionMapRWMutex.RUnlock()
+			body, err := common.Marshal(OptionUpdateRequest{Key: tc.key, Value: tc.value})
+			require.NoError(t, err)
+			recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), tc.userID, tc.role)
+			if tc.allowed {
+				assert.Equal(t, http.StatusOK, recorder.Code)
+				assert.Contains(t, recorder.Body.String(), `"success":true`)
+				value, ok := stored(tc.key)
+				assert.True(t, ok)
+				assert.Equal(t, tc.value, value)
+				return
+			}
+			assert.Equal(t, http.StatusForbidden, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), `"message_key":"Unauthorized, insufficient privileges"`)
+			after, isStored := stored(tc.key)
+			assert.Equal(t, [2]any{before, wasStored}, [2]any{after, isStored}, "a refused key stores nothing")
+			common.OptionMapRWMutex.RLock()
+			assert.Equal(t, inMemory, common.OptionMap[tc.key])
+			common.OptionMapRWMutex.RUnlock()
+		})
+	}
+
+	// The bulk writers keep their own key allowlists: a payment key is
+	// refused there too.
+	recorder := optionRequest(UpdateModelSquareOptions, http.MethodPut, "/api/option/model_square", `{"options":{"PayAddress":"https://attacker.example/pay"}}`, optionTestAdmin, common.RoleAdminUser)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	recorder = optionRequest(UpdateInviteAbuseOptions, http.MethodPut, "/api/option/invite_abuse", `{"options":{"PayAddress":"https://attacker.example/pay"}}`, optionTestAdmin, common.RoleAdminUser)
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	_, payAddressStored := stored("PayAddress")
+	assert.True(t, payAddressStored, "root's value is still the stored one")
+	value, _ := stored("PayAddress")
+	assert.Equal(t, "https://pay.example/notify", value)
+}
+
+// Deleting a model's pricing is a pricing write: a deputy admin (no
+// billing:write) is refused, an admin is not.
+func TestPricingRemovalNeedsBillingWrite(t *testing.T) {
+	setupOptionAccessTest(t)
+	for _, tc := range []struct {
+		userID  int
+		refused bool
+	}{{optionTestDeputy, true}, {optionTestAdmin, false}} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodDelete, "/api/models/999?remove_pricing=true", nil)
+		c.Params = gin.Params{{Key: "id", Value: "999"}}
+		c.Set("id", tc.userID)
+		c.Set("role", common.RoleAdminUser)
+		DeleteModelMeta(c)
+		assert.Equal(t, tc.refused, recorder.Code == http.StatusForbidden, "user %d: %s", tc.userID, recorder.Body.String())
+	}
+}
+
+// An admin's discovery fetch goes through the strict protected client: a
+// loopback identity provider is refused without being contacted. Root keeps
+// the plain client for internal identity providers.
+func TestCustomOAuthDiscoveryRefusesPrivateAddressesForAdmins(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"issuer":"https://idp.internal","authorization_endpoint":"https://idp.internal/auth"}`))
+	}))
+	defer server.Close()
+	body := `{"well_known_url":"` + server.URL + `/.well-known/openid-configuration"}`
+
+	recorder := optionRequest(FetchCustomOAuthDiscovery, http.MethodPost, "/api/custom-oauth-provider/discovery", body, optionTestAdmin, common.RoleAdminUser)
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Zero(t, hits.Load(), "the private address is never contacted")
+
+	recorder = optionRequest(FetchCustomOAuthDiscovery, http.MethodPost, "/api/custom-oauth-provider/discovery", body, optionTestRoot, common.RoleRootUser)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.Contains(t, recorder.Body.String(), "https://idp.internal/auth")
+	assert.EqualValues(t, 1, hits.Load())
+}

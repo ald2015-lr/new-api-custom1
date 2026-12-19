@@ -226,7 +226,33 @@ func FetchUpstreamRatios(c *gin.Context) {
 	var upstreams []dto.UpstreamDTO
 
 	if len(req.Upstreams) > 0 {
+		// An upstream that names a channel (a positive id; the presets have
+		// negative ids) is fetched from that channel's own base URL, whatever
+		// base URL the caller sent: the channel key goes only to the channel's
+		// upstream, so option:write never reveals a key that
+		// channel:secret_view protects.
+		channelIDs := make([]int, 0, len(req.Upstreams))
 		for _, u := range req.Upstreams {
+			if u.ID > 0 {
+				channelIDs = append(channelIDs, u.ID)
+			}
+		}
+		channelBaseURLs := make(map[int]string, len(channelIDs))
+		if len(channelIDs) > 0 {
+			channels, err := model.GetChannelsByIds(channelIDs)
+			if err != nil {
+				logger.LogError(c.Request.Context(), common.LogText("failed to query channels: %s", err.Error()))
+				common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to query channels"))
+				return
+			}
+			for _, channel := range channels {
+				channelBaseURLs[channel.Id] = channel.GetBaseURL()
+			}
+		}
+		for _, u := range req.Upstreams {
+			if u.ID > 0 {
+				u.BaseURL = channelBaseURLs[u.ID]
+			}
 			if strings.HasPrefix(u.BaseURL, "http") {
 				if u.Endpoint == "" {
 					u.Endpoint = defaultEndpoint

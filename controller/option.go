@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
@@ -38,6 +39,110 @@ var completionRatioMetaOptionKeys = []string{
 
 func isPaymentComplianceOptionKey(key string) bool {
 	return strings.HasPrefix(key, "payment_setting.compliance_")
+}
+
+// optionArea is the part of the console an option key belongs to. It decides
+// who may read and write the key through the settings API, on top of the
+// option permission of the route (field-level authorization, ASVS 8.2.3).
+type optionArea int
+
+const (
+	// optionAreaGeneral needs only the route's option permission.
+	optionAreaGeneral optionArea = iota
+	// optionAreaPaymentGateway: the Payment Gateway section, payment_gateway.
+	optionAreaPaymentGateway
+	// optionAreaPaymentStatus: whether the compliance terms are confirmed,
+	// read like a general setting (every signed-in user gets it from
+	// /api/user/topup/info); only the compliance route sets it.
+	optionAreaPaymentStatus
+	// optionAreaBilling: quota, currency, pricing, group pricing and check-in
+	// rewards. Writes also need billing:write, so a deputy admin cannot mint
+	// quota or reprice through settings.
+	optionAreaBilling
+	// optionAreaModelAudit: the model audit settings, model_audit.
+	optionAreaModelAudit
+	// optionAreaPlugin: task plugin and request processing settings, plugin.
+	optionAreaPlugin
+)
+
+// billingOptionKeys and billingOptionKeyPrefixes are the keys the Billing &
+// Payment sections other than Payment Gateway edit, besides the model pricing
+// keys (model.IsModelPricingOption).
+var (
+	billingOptionKeys = []string{
+		"QuotaForNewUser", "QuotaForInviter", "QuotaForInvitee", "InviteRechargeThresholdQuota",
+		"InviteRewardExpireDays", "InviteRewardExpireOnlyWhenUnused", "TopUpLink", "PreConsumedQuota",
+		"QuotaPerUnit", "USDExchangeRate", "DisplayInCurrencyEnabled", "DisplayTokenStatEnabled",
+		"general_setting.quota_display_type", "general_setting.custom_currency_symbol", "general_setting.custom_currency_exchange_rate",
+		"ExposeRatioEnabled", "TopupGroupRatio", "GroupRatio", "UserUsableGroups", "GroupGroupRatio",
+		"AutoGroups", "MaxTokenAutoGroups", "DefaultUseAutoGroup", billing_setting.NovelAIPricingOptionKey,
+	}
+	billingOptionKeyPrefixes = []string{
+		"quota_setting.", "checkin_setting.", "group_access_setting.", "group_billing_setting.",
+		"group_ratio_setting.", "billing_setting.", "tool_price_setting.",
+	}
+	pluginOptionKeys = []string{"TaskPluginEnabled", setting.TaskPluginMarketplaceSourcesKey, setting.TaskPluginDisabledFactoryKeysKey}
+)
+
+// optionKeyArea returns the area of an option key.
+func optionKeyArea(key string) optionArea {
+	switch {
+	case key == "payment_setting.compliance_confirmed" || key == "payment_setting.compliance_terms_version":
+		return optionAreaPaymentStatus
+	case model.IsPaymentGatewayOptionKey(key):
+		return optionAreaPaymentGateway
+	case operation_setting.IsFingerprintOptionKey(key):
+		return optionAreaModelAudit
+	case slices.Contains(pluginOptionKeys, key) || strings.HasPrefix(key, "request_plugin_setting."):
+		return optionAreaPlugin
+	case model.IsModelPricingOption(key) || slices.Contains(billingOptionKeys, key) ||
+		slices.ContainsFunc(billingOptionKeyPrefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) }):
+		return optionAreaBilling
+	}
+	return optionAreaGeneral
+}
+
+// optionAccess is what the caller may do with each option area. It is built
+// once per request from one capability matrix (a single deputy lookup),
+// before OptionMapRWMutex is taken.
+type optionAccess struct {
+	allowed authz.PermissionsMap
+}
+
+func newOptionAccess(c *gin.Context) optionAccess {
+	return optionAccess{allowed: authz.Capabilities(c.GetInt("id"), c.GetInt("role"))}
+}
+
+func (access optionAccess) can(permission authz.Permission) bool {
+	return access.allowed[permission.Resource][permission.Action]
+}
+
+// canRead reports whether GET /api/option/ may show the key.
+func (access optionAccess) canRead(key string) bool {
+	switch optionKeyArea(key) {
+	case optionAreaPaymentGateway:
+		return access.can(authz.PaymentGatewayRead)
+	case optionAreaModelAudit:
+		return access.can(authz.ModelAuditRead)
+	case optionAreaPlugin:
+		return access.can(authz.PluginRead)
+	}
+	return true
+}
+
+// canWrite reports whether PUT /api/option/ may change the key.
+func (access optionAccess) canWrite(key string) bool {
+	switch optionKeyArea(key) {
+	case optionAreaPaymentGateway, optionAreaPaymentStatus:
+		return access.can(authz.PaymentGatewayWrite)
+	case optionAreaBilling:
+		return access.can(authz.BillingWrite)
+	case optionAreaModelAudit:
+		return access.can(authz.ModelAuditWrite)
+	case optionAreaPlugin:
+		return access.can(authz.PluginWrite)
+	}
+	return true
 }
 
 func isPositiveOptionValue(value string) bool {
@@ -82,13 +187,21 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 	return string(jsonBytes)
 }
 
+// GetOptions lists the settings the caller may read: secret keys never, and
+// the keys of an area the caller may not read (optionAccess.canRead) neither.
+// The computed entries appended below belong to areas every option reader
+// may read.
 func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	optionValues := make(map[string]string)
+	access := newOptionAccess(c)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
 			k == model.KeepLoginAcrossRestartSourceOptionKey || k == billing_setting.NovelAIPricingOptionKey {
+			continue
+		}
+		if !access.canRead(k) {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -223,6 +336,12 @@ func UpdateOption(c *gin.Context) {
 	err := common.DecodeJson(c.Request.Body, &option)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	// The area check comes before any validation with side effects; a
+	// refused key stores nothing.
+	if !newOptionAccess(c).canWrite(option.Key) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
 	switch option.Value.(type) {

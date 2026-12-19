@@ -17,7 +17,8 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestGetTaskPluginOptionsAdminForbiddenRootAllowed(t *testing.T) {
+// task_plugin.bind is an admin default that root can turn off per admin.
+func TestGetTaskPluginOptionsFollowsBindPermission(t *testing.T) {
 	wasMaster := common.IsMasterNode
 	common.IsMasterNode = true
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -28,6 +29,7 @@ func TestGetTaskPluginOptionsAdminForbiddenRootAllowed(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
 	require.NoError(t, authz.Init(db))
 	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, authz.SetUserPermissions(3, authz.PermissionsMap{authz.ResourceTaskPlugin: {authz.ActionBind: false}}))
 
 	gin.SetMode(gin.TestMode)
 	for _, testCase := range []struct {
@@ -36,7 +38,8 @@ func TestGetTaskPluginOptionsAdminForbiddenRootAllowed(t *testing.T) {
 		role       int
 		wantStatus int
 	}{
-		{name: "admin", id: 2, role: common.RoleAdminUser, wantStatus: http.StatusForbidden},
+		{name: "admin", id: 2, role: common.RoleAdminUser, wantStatus: http.StatusOK},
+		{name: "admin without bind", id: 3, role: common.RoleAdminUser, wantStatus: http.StatusForbidden},
 		{name: "root", id: 1, role: common.RoleRootUser, wantStatus: http.StatusOK},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

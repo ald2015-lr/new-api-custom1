@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
 	"github.com/gin-gonic/gin"
@@ -44,8 +45,8 @@ func GetRequestPluginInstances(c *gin.Context) {
 		instances = []request_plugin_setting.Instance{}
 	}
 	// Binding an instance to a channel needs no config, and a config may
-	// hold the key of a service the root user set up.
-	if c.GetInt("role") < common.RoleRootUser {
+	// hold the key of a service set up by a plugin manager (plugin:read).
+	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.PluginRead) {
 		bindable := make([]request_plugin_setting.Instance, len(instances))
 		for i, instance := range instances {
 			instance.Config = nil

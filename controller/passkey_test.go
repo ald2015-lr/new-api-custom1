@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	passkeysvc "github.com/QuantumNous/new-api/service/passkey"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -521,13 +522,13 @@ func TestPasskeyRegistrationAndDomainRemovalSerialize(t *testing.T) {
 	assert.Equal(t, rpID, *stored.RPID)
 }
 
-func TestPasskeyDomainEndpointRequiresRoot(t *testing.T) {
+func TestPasskeyDomainEndpointRequiresSettingsPermission(t *testing.T) {
 	user, _ := setupSecurityEnrollmentTest(t)
 	setupPasskeyDomainOptions(t)
 	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "domain-settings-test")
 	require.NoError(t, err)
 	router := gin.New()
-	router.PUT("/api/option/passkey/domains", middleware.RootAuth(), UpdatePasskeyDomains)
+	router.PUT("/api/option/passkey/domains", middleware.AdminAuth(), middleware.RequirePermission(authz.OptionWrite), UpdatePasskeyDomains)
 	for _, bearer := range []string{"", bundle.AccessToken} {
 		request := httptest.NewRequest(http.MethodPut, "/api/option/passkey/domains", strings.NewReader(`{"rp_id":"example.com","legacy_rp_ids":"","origins":"https://example.com","preview":true}`))
 		if bearer != "" {

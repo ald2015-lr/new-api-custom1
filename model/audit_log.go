@@ -64,21 +64,36 @@ var (
 	}
 )
 
+// Audit rows about redemption codes are hidden from viewers without
+// redemption:read; rows about the payment gateway (its routes, and the
+// option.update rows naming one of its keys, whose content holds the key name
+// only) from viewers without payment_gateway:read.
+const (
+	redemptionAuditActionPrefix    = "redemption.%"
+	redemptionAuditRoutePrefix     = "/api/redemption%"
+	paymentGatewayAuditRoutePrefix = "/api/option/waffo-pancake%"
+	paymentGatewayAuditRoute       = "/api/option/payment_compliance"
+	optionUpdateAuditContent       = "Updated system setting "
+)
+
 type AuditLogFilter struct {
-	SelfView        bool // Server-selected metadata projection, independent of the viewer's actual role.
-	ExcludeRecharge bool // Server-selected: the viewer may not see recharge rows.
-	UserId          int
-	Username        string
-	Category        string
-	TokenRef        string
-	ExcludeTokenRef string
-	RequestId       string
-	StartTimestamp  int64
-	EndTimestamp    int64
-	Success         *bool
-	Action          string // exact action
-	Ip              string // exact client IP
-	Email           string // normalised address: the password reset events about it
+	SelfView              bool // Server-selected metadata projection, independent of the viewer's actual role.
+	ExcludeRecharge       bool // Server-selected: the viewer may not see recharge rows.
+	ExcludeRedemption     bool // Server-selected: the viewer may not see redemption code rows.
+	ExcludePaymentGateway bool // Server-selected: the viewer may not see payment gateway rows.
+	UpstreamDiagnostics   bool // Server-selected: an admin viewer holding ops:read also sees root_info.
+	UserId                int
+	Username              string
+	Category              string
+	TokenRef              string
+	ExcludeTokenRef       string
+	RequestId             string
+	StartTimestamp        int64
+	EndTimestamp          int64
+	Success               *bool
+	Action                string // exact action
+	Ip                    string // exact client IP
+	Email                 string // normalised address: the password reset events about it
 }
 
 // The contents of the password reset rows (the actions the email filter
@@ -190,6 +205,23 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 			rechargeAuditRoutePrefixes[0], rechargeAuditRoutePrefixes[1], rechargeAuditRoutePrefixes[2],
 			rechargeAuditRoutes, FailedUserQuotaAdjustmentContent)
 	}
+	if filter.ExcludeRedemption {
+		query = query.Where("NOT (action LIKE ? OR route LIKE ?)", redemptionAuditActionPrefix, redemptionAuditRoutePrefix)
+	}
+	if filter.ExcludePaymentGateway {
+		condition := "route LIKE ? OR route = ? OR (action = ? AND (content IN ?"
+		args := []any{paymentGatewayAuditRoutePrefix, paymentGatewayAuditRoute, "option.update"}
+		contents := make([]string, 0, len(paymentGatewayOptionKeys))
+		for _, key := range paymentGatewayOptionKeys {
+			contents = append(contents, optionUpdateAuditContent+key)
+		}
+		args = append(args, contents)
+		for _, prefix := range paymentGatewayOptionKeyPrefixes {
+			condition += " OR content LIKE ?"
+			args = append(args, optionUpdateAuditContent+prefix+"%")
+		}
+		query = query.Where("NOT ("+condition+")))", args...)
+	}
 	if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
 	}
@@ -242,7 +274,7 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 		return nil, 0, err
 	}
 	visibility := logOtherVisibilityUser
-	if !filter.SelfView && viewerRole >= common.RoleRootUser {
+	if !filter.SelfView && (viewerRole >= common.RoleRootUser || (viewerRole >= common.RoleAdminUser && filter.UpstreamDiagnostics)) {
 		visibility = logOtherVisibilityRoot
 	} else if !filter.SelfView && viewerRole >= common.RoleAdminUser {
 		visibility = logOtherVisibilityAdmin

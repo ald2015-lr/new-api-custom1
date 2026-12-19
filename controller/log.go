@@ -41,6 +41,14 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	return filter
 }
 
+// canViewUpstreamDiagnostics reports whether the caller sees the operational
+// detail that was root only (root_info of logs, tasks and audit rows, and the
+// node and token dimensions of the flow data): root, and admins holding
+// ops:read.
+func canViewUpstreamDiagnostics(c *gin.Context) bool {
+	return authz.Can(c.GetInt("id"), c.GetInt("role"), authz.OpsRead)
+}
+
 // limitLogTimeRange returns the start of a log or dashboard search kept within
 // the longest log time range. A missing start reaches back the whole range, and
 // time after now does not count toward it.
@@ -89,10 +97,10 @@ func GetAllLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if c.GetInt("role") < common.RoleRootUser {
-		model.FormatAdminLogs(logs)
-	} else {
+	if canViewUpstreamDiagnostics(c) {
 		model.FormatRootLogs(logs)
+	} else {
+		model.FormatAdminLogs(logs)
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
@@ -181,7 +189,7 @@ func exportLogs(c *gin.Context, all bool) {
 	}
 	ctx := c.Request.Context()
 	if all {
-		err = model.StreamAllLogs(ctx, filter, c.GetInt("role"), writeLog)
+		err = model.StreamAllLogs(ctx, filter, canViewUpstreamDiagnostics(c), writeLog)
 	} else {
 		err = model.StreamUserLogs(ctx, userId, filter, writeLog)
 	}

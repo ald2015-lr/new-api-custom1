@@ -2,6 +2,7 @@ package model
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,26 @@ import (
 type Option struct {
 	Key   string `json:"key" gorm:"primaryKey"`
 	Value string `json:"value"`
+}
+
+// Payment gateway option keys: the merchant identities, keys, certificates,
+// callback and return addresses, prices and amounts of the gateways that the
+// Payment Gateway settings section edits. Only root (or an admin root granted
+// payment_gateway) reads or writes them through the settings API.
+var (
+	paymentGatewayOptionKeys        = []string{"PayAddress", "CustomCallbackAddress", "EpayId", "EpayKey", "Price", "MinTopUp", "PayMethods"}
+	paymentGatewayOptionKeyPrefixes = []string{"Stripe", "Creem", "Waffo", "payment_setting."}
+)
+
+// IsPaymentGatewayOptionKey reports whether key belongs to the payment gateway
+// settings.
+func IsPaymentGatewayOptionKey(key string) bool {
+	if slices.Contains(paymentGatewayOptionKeys, key) {
+		return true
+	}
+	return slices.ContainsFunc(paymentGatewayOptionKeyPrefixes, func(prefix string) bool {
+		return strings.HasPrefix(key, prefix)
+	})
 }
 
 func AllOption() ([]*Option, error) {

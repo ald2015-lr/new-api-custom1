@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
 )
@@ -211,7 +212,7 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if removePricing && c.GetInt("role") != common.RoleRootUser {
+	if removePricing && !canRemoveModelPricing(c) {
 		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
 		return
 	}
@@ -224,6 +225,14 @@ func DeleteModelMeta(c *gin.Context) {
 	common.ApiSuccess(c, result)
 }
 
+// canRemoveModelPricing reports whether the caller may delete the pricing of
+// a deleted model: a pricing write, which needs option:write and
+// billing:write like PATCH /api/option/model_pricing.
+func canRemoveModelPricing(c *gin.Context) bool {
+	userID, role := c.GetInt("id"), c.GetInt("role")
+	return authz.Can(userID, role, authz.OptionWrite) && authz.Can(userID, role, authz.BillingWrite)
+}
+
 func BatchDeleteModelMeta(c *gin.Context) {
 	var request struct {
 		ModelIDs           []int `json:"model_ids"`
@@ -234,7 +243,7 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if request.RemovePricing && c.GetInt("role") != common.RoleRootUser {
+	if request.RemovePricing && !canRemoveModelPricing(c) {
 		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
 		return
 	}

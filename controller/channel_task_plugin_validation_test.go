@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-gonic/gin"
@@ -148,12 +149,23 @@ export function ingress() { return {action: "continue"}; }`, jsplugin.Options{})
 		assert.ErrorContains(t, validateChannel(channel, false), message, setting)
 	}
 
-	// The list channel editors bind from carries no instance config; only
-	// the root user, who sets the instances up, reads it.
-	for role, config := range map[int]any{common.RoleAdminUser: nil, common.RoleRootUser: map[string]any{"apiKey": "sk-moderation"}} {
+	// The list channel editors bind from carries the instance configs only
+	// for plugin readers (plugin:read): root, and admins unless root turned
+	// it off for them (admin 3 here keeps task_plugin.bind, so it still
+	// lists the instances).
+	db := setupManageUserTestDB(t)
+	initManageUserAuthz(t, db)
+	require.NoError(t, authz.SetUserPermissions(3, authz.PermissionsMap{authz.ResourcePlugin: {authz.ActionRead: false}}))
+	withConfig := map[string]any{"apiKey": "sk-moderation"}
+	for _, viewer := range []struct {
+		id, role int
+		config   any
+	}{{2, common.RoleAdminUser, withConfig}, {3, common.RoleAdminUser, nil}, {1, common.RoleRootUser, withConfig}} {
+		role, config := viewer.role, viewer.config
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest("GET", "/api/request_plugin/instances", nil)
+		c.Set("id", viewer.id)
 		c.Set("role", role)
 		GetRequestPluginInstances(c)
 		var response struct {
@@ -164,7 +176,7 @@ export function ingress() { return {action: "continue"}; }`, jsplugin.Options{})
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 		require.Len(t, response.Data.Instances, 1)
 		assert.Equal(t, "rp_known", response.Data.Instances[0]["id"])
-		assert.Equal(t, config, response.Data.Instances[0]["config"], "role %d", role)
+		assert.Equal(t, config, response.Data.Instances[0]["config"], "user %d role %d", viewer.id, role)
 	}
 	assert.JSONEq(t, `{"apiKey":"sk-moderation"}`, string(request_plugin_setting.GetInstances()[0].Config))
 }

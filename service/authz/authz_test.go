@@ -2,6 +2,7 @@ package authz
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,11 +56,11 @@ func TestInitSeedsBuiltInRolesAndPoliciesOnce(t *testing.T) {
 	assert.True(t, Can(2, common.RoleAdminUser, ChannelRead))
 	assert.True(t, Can(2, common.RoleAdminUser, ChannelOperate))
 	assert.True(t, Can(2, common.RoleAdminUser, ChannelWrite))
-	assert.False(t, Can(2, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(2, common.RoleAdminUser, ChannelSensitiveWrite))
 	assert.False(t, Can(3, common.RoleCommonUser, ChannelRead))
 	for _, permission := range []Permission{BillingRead, BillingWrite, RedemptionRead, RedemptionWrite} {
 		assert.True(t, Can(1, common.RoleRootUser, permission), permission)
-		assert.True(t, Can(2, common.RoleAdminUser, permission), permission)
+		assert.Equal(t, permission.Resource == ResourceBilling, Can(2, common.RoleAdminUser, permission), permission)
 		assert.False(t, Can(3, common.RoleCommonUser, permission), permission)
 	}
 }
@@ -137,6 +138,23 @@ func TestLegacyScopedPoliciesDoNotExpandPermissions(t *testing.T) {
 	}
 }
 
+// adminBaseline is the admin matrix after Init: everything but redemption
+// codes and the payment gateway.
+func adminBaseline() PermissionsMap {
+	return PermissionsMap{
+		ResourceAudit:          {ActionRead: true},
+		ResourceChannel:        {ActionRead: true, ActionOperate: true, ActionWrite: true, ActionSensitiveWrite: true, ActionSecretView: true},
+		ResourceBilling:        {ActionRead: true, ActionWrite: true},
+		ResourceRedemption:     {ActionRead: false, ActionWrite: false},
+		ResourceOption:         {ActionRead: true, ActionWrite: true},
+		ResourcePlugin:         {ActionRead: true, ActionWrite: true},
+		ResourceOps:            {ActionRead: true, ActionWrite: true},
+		ResourceModelAudit:     {ActionRead: true, ActionWrite: true},
+		ResourcePaymentGateway: {ActionRead: false, ActionWrite: false},
+		ResourceTaskPlugin:     {ActionBind: true},
+	}
+}
+
 func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))
@@ -150,62 +168,40 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionSecretView:     false,
 			"unknown":            true,
 		},
+		ResourceRedemption: {ActionRead: true, ActionWrite: false},
 		"unknown": {
 			ActionRead: true,
 		},
 	}))
 
-	assert.True(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(42, common.RoleAdminUser, RedemptionRead))
 	assert.False(t, Can(42, common.RoleAdminUser, ChannelWrite))
+	expected := adminBaseline()
+	expected[ResourceChannel][ActionWrite] = false
+	expected[ResourceChannel][ActionSecretView] = false
+	expected[ResourceRedemption][ActionRead] = true
+	assert.Equal(t, expected, ExplicitUserPermissions(42))
 	assert.Equal(t, PermissionsMap{
-		ResourceChannel: {
-			ActionRead:           true,
-			ActionOperate:        true,
-			ActionWrite:          false,
-			ActionSensitiveWrite: true,
-			ActionSecretView:     false,
-		},
-		ResourceTaskPlugin: {
-			ActionBind: false,
-		},
-		ResourceAudit:      {ActionRead: false},
-		ResourceBilling:    {ActionRead: true, ActionWrite: true},
-		ResourceRedemption: {ActionRead: true, ActionWrite: true},
-	}, ExplicitUserPermissions(42))
-	assert.Equal(t, PermissionsMap{
-		ResourceChannel: {
-			ActionSensitiveWrite: true,
-			ActionWrite:          false,
-		},
+		ResourceChannel:    {ActionSecretView: false, ActionWrite: false},
+		ResourceRedemption: {ActionRead: true},
 	}, ExplicitUserOverrides(42))
 
 	var userPolicyCount int64
 	require.NoError(t, db.Model(&model.CasbinRule{}).Where("v0 = ?", UserSubject(42)).Count(&userPolicyCount).Error)
-	assert.Equal(t, int64(2), userPolicyCount)
+	assert.Equal(t, int64(3), userPolicyCount)
 
-	require.NoError(t, SetUserPermissions(42, PermissionsMap{ResourceChannel: {
-		ActionRead:           true,
-		ActionOperate:        true,
-		ActionWrite:          true,
-		ActionSensitiveWrite: false,
-		ActionSecretView:     false,
-	}}))
-	assert.False(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
-	assert.Equal(t, PermissionsMap{
+	require.NoError(t, SetUserPermissions(42, PermissionsMap{
 		ResourceChannel: {
 			ActionRead:           true,
 			ActionOperate:        true,
 			ActionWrite:          true,
-			ActionSensitiveWrite: false,
-			ActionSecretView:     false,
+			ActionSensitiveWrite: true,
+			ActionSecretView:     true,
 		},
-		ResourceTaskPlugin: {
-			ActionBind: false,
-		},
-		ResourceAudit:      {ActionRead: false},
-		ResourceBilling:    {ActionRead: true, ActionWrite: true},
-		ResourceRedemption: {ActionRead: true, ActionWrite: true},
-	}, ExplicitUserPermissions(42))
+		ResourceRedemption: {ActionRead: false, ActionWrite: false},
+	}))
+	assert.False(t, Can(42, common.RoleAdminUser, RedemptionRead))
+	assert.Equal(t, adminBaseline(), ExplicitUserPermissions(42))
 	assert.Empty(t, ExplicitUserOverrides(42))
 }
 
@@ -213,12 +209,12 @@ func TestClearUserAuthorizationRemovesOverrides(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))
 
-	require.NoError(t, SetUserPermissions(90, PermissionsMap{ResourceChannel: {
-		ActionWrite:          false,
-		ActionSensitiveWrite: true,
-	}}))
+	require.NoError(t, SetUserPermissions(90, PermissionsMap{
+		ResourceChannel:    {ActionWrite: false},
+		ResourceRedemption: {ActionRead: true},
+	}))
 
-	assert.True(t, Can(90, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(90, common.RoleAdminUser, RedemptionRead))
 	assert.False(t, Can(90, common.RoleAdminUser, ChannelWrite))
 
 	require.NoError(t, ClearUserAuthorization(90))
@@ -226,7 +222,7 @@ func TestClearUserAuthorizationRemovesOverrides(t *testing.T) {
 	assert.Empty(t, ExplicitUserOverrides(90))
 	assert.True(t, Can(90, common.RoleAdminUser, ChannelRead))
 	assert.True(t, Can(90, common.RoleAdminUser, ChannelWrite))
-	assert.False(t, Can(90, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(90, common.RoleAdminUser, RedemptionRead))
 	assert.False(t, Can(90, common.RoleCommonUser, ChannelRead))
 }
 
@@ -235,18 +231,15 @@ func TestSetUserPermissionsInTxDoesNotMutateEnforcerBeforeReload(t *testing.T) {
 	require.NoError(t, Init(db))
 
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		return SetUserPermissionsInTx(tx, 42, PermissionsMap{ResourceChannel: {
-			ActionRead:           true,
-			ActionOperate:        true,
-			ActionWrite:          true,
-			ActionSensitiveWrite: true,
-			ActionSecretView:     false,
+		return SetUserPermissionsInTx(tx, 42, PermissionsMap{ResourceRedemption: {
+			ActionRead:  true,
+			ActionWrite: false,
 		}})
 	}))
 
-	assert.False(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(42, common.RoleAdminUser, RedemptionRead))
 	require.NoError(t, ReloadPolicy())
-	assert.True(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(42, common.RoleAdminUser, RedemptionRead))
 }
 
 func TestSetUserPermissionsInTxRollbackLeavesNoPolicy(t *testing.T) {
@@ -255,13 +248,13 @@ func TestSetUserPermissionsInTxRollbackLeavesNoPolicy(t *testing.T) {
 
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
-	require.NoError(t, SetUserPermissionsInTx(tx, 43, PermissionsMap{ResourceChannel: {
-		ActionSensitiveWrite: true,
+	require.NoError(t, SetUserPermissionsInTx(tx, 43, PermissionsMap{ResourceRedemption: {
+		ActionRead: true,
 	}}))
 	require.NoError(t, tx.Rollback().Error)
 	require.NoError(t, ReloadPolicy())
 
-	assert.False(t, Can(43, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(43, common.RoleAdminUser, RedemptionRead))
 	var count int64
 	require.NoError(t, db.Model(&model.CasbinRule{}).Where("v0 = ?", UserSubject(43)).Count(&count).Error)
 	assert.Equal(t, int64(0), count)
@@ -291,49 +284,171 @@ func TestCapabilitiesUseCatalogShape(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))
 
-	capabilities := Capabilities(7, common.RoleAdminUser)
-
-	assert.True(t, capabilities[ResourceChannel][ActionRead])
-	assert.True(t, capabilities[ResourceChannel][ActionOperate])
-	assert.True(t, capabilities[ResourceChannel][ActionWrite])
-	assert.False(t, capabilities[ResourceChannel][ActionSensitiveWrite])
-	assert.False(t, capabilities[ResourceChannel][ActionSecretView])
-	assert.False(t, capabilities[ResourceTaskPlugin][ActionBind])
+	assert.Equal(t, adminBaseline(), Capabilities(7, common.RoleAdminUser))
+	root := Capabilities(1, common.RoleRootUser)
+	for _, permission := range AllPermissions() {
+		assert.True(t, root[permission.Resource][permission.Action], permission)
+	}
 }
 
-func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {
+// Admins hold everything in the console except redemption codes and the
+// payment gateway; root holds everything; a deputy holds the admin set minus
+// every recharge resource (billing too).
+func TestAdminBaselineDelegatesAllButRedemptionAndPaymentGateway(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))
+	const admin, deputy = 2, 3
+	assignDeputy(t, db, deputy)
 
-	var bindAction *ActionDefinition
+	withheld := []Permission{RedemptionRead, RedemptionWrite, PaymentGatewayRead, PaymentGatewayWrite}
+	delegated := []Permission{
+		OptionRead, OptionWrite, PluginRead, PluginWrite, OpsRead, OpsWrite, ModelAuditRead, ModelAuditWrite,
+		ChannelRead, ChannelOperate, ChannelWrite, ChannelSensitiveWrite, ChannelSecretView,
+		TaskPluginBind, AuditRead, BillingRead, BillingWrite,
+	}
+	assert.Len(t, append(slices.Clone(withheld), delegated...), len(AllPermissions()), "every permission is classified")
+	for _, permission := range delegated {
+		assert.True(t, Can(admin, common.RoleAdminUser, permission), permission)
+		assert.Equal(t, permission.Resource != ResourceBilling, Can(deputy, common.RoleAdminUser, permission), permission)
+		assert.True(t, Can(1, common.RoleRootUser, permission), permission)
+	}
+	for _, permission := range withheld {
+		assert.False(t, Can(admin, common.RoleAdminUser, permission), permission)
+		assert.False(t, Can(deputy, common.RoleAdminUser, permission), permission)
+		assert.True(t, Can(1, common.RoleRootUser, permission), permission)
+	}
+
+	stored := adminRoleRows(t, db)
+	expected := make([]string, 0, len(delegated))
+	for _, permission := range delegated {
+		expected = append(expected, permission.Resource+":"+permission.Action)
+	}
+	assert.ElementsMatch(t, expected, stored)
+	assert.Len(t, stored, 17)
+
 	for _, resource := range Catalog() {
-		if resource.Resource != ResourceTaskPlugin {
-			continue
-		}
-		assert.Equal(t, "Task Plugin", resource.LabelKey)
-		for i := range resource.Actions {
-			if resource.Actions[i].Action == ActionBind {
-				bindAction = &resource.Actions[i]
-			}
+		if resource.Resource == ResourcePaymentGateway {
+			assert.True(t, resource.Recharge)
+			assert.Equal(t, "Payment Gateway", resource.LabelKey)
 		}
 	}
-	require.NotNil(t, bindAction)
-	assert.Equal(t, "Bind task plugins", bindAction.LabelKey)
-	assert.Equal(t, "List registered task plugins and bind them when creating or editing task plugin channels.", bindAction.DescriptionKey)
-	assert.Empty(t, bindAction.DefaultRoles)
+}
 
-	assert.False(t, Can(2, common.RoleAdminUser, TaskPluginBind))
-	assert.True(t, Can(1, common.RoleRootUser, TaskPluginBind))
+// adminRoleRows lists the role:admin allow rows as "resource:action".
+func adminRoleRows(t *testing.T, db *gorm.DB) []string {
+	t.Helper()
+	var rules []model.CasbinRule
+	require.NoError(t, db.Where("ptype = ? AND v0 = ?", "p", RoleSubject(BuiltInRoleAdmin)).Find(&rules).Error)
+	rows := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		assert.Equal(t, EffectAllow, rule.V3)
+		rows = append(rows, rule.V1+":"+rule.V2)
+	}
+	return rows
+}
 
-	enforcer := currentEnforcer()
-	require.NotNil(t, enforcer)
-	_, err := enforcer.AddPolicy(RoleSubject(BuiltInRoleAdmin), ResourceTaskPlugin, ActionBind, EffectAllow)
-	require.NoError(t, err)
-	assert.True(t, Can(2, common.RoleAdminUser, TaskPluginBind))
+// A database written by origin/main holds role:admin rows on redemption and
+// no rows for the new areas; the master reseeds the role baseline and every
+// per-user row (allow or deny) stays as it was.
+func TestUpgradeReseedKeepsPerAdminOverrides(t *testing.T) {
+	db := newAuthzTestDB(t)
+	legacy := []model.CasbinRule{
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceChannel, V2: ActionRead, V3: EffectAllow},
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceChannel, V2: ActionOperate, V3: EffectAllow},
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceChannel, V2: ActionWrite, V3: EffectAllow},
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceBilling, V2: ActionRead, V3: EffectAllow},
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceBilling, V2: ActionWrite, V3: EffectAllow},
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceRedemption, V2: ActionRead, V3: EffectAllow},
+		{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceRedemption, V2: ActionWrite, V3: EffectAllow},
+		{Ptype: "p", V0: UserSubject(21), V1: ResourceChannel, V2: ActionWrite, V3: EffectDeny},
+		{Ptype: "p", V0: UserSubject(22), V1: ResourceChannel, V2: ActionSecretView, V3: EffectAllow},
+		{Ptype: "p", V0: UserSubject(23), V1: ResourceBilling, V2: ActionRead, V3: EffectDeny},
+		{Ptype: "g", V0: UserSubject(25), V1: RoleSubject(BuiltInRoleDeputy)},
+	}
+	require.NoError(t, db.Create(&legacy).Error)
+	userRows := func() []model.CasbinRule {
+		var rows []model.CasbinRule
+		require.NoError(t, db.Where("v0 LIKE ?", "user:%").Order("id").Find(&rows).Error)
+		return rows
+	}
+	before := userRows()
+	var total int64
+	for start := range 2 {
+		require.NoError(t, Init(db), "start %d", start+1)
+		adminRows := adminRoleRows(t, db)
+		assert.Len(t, adminRows, 17)
+		assert.NotContains(t, adminRows, "redemption:read")
+		assert.NotContains(t, adminRows, "redemption:write")
+		assert.Equal(t, before, userRows(), "per-user rows and deputy assignments are kept")
+		var count int64
+		require.NoError(t, db.Model(&model.CasbinRule{}).Count(&count).Error)
+		if start == 0 {
+			total = count
+		}
+		assert.Equal(t, total, count, "a second start writes nothing more")
 
-	_, err = enforcer.RemovePolicy(RoleSubject(BuiltInRoleAdmin), ResourceTaskPlugin, ActionBind, EffectAllow)
-	require.NoError(t, err)
-	assert.False(t, Can(2, common.RoleAdminUser, TaskPluginBind))
+		assert.False(t, Can(21, common.RoleAdminUser, ChannelWrite))
+		assert.True(t, Can(22, common.RoleAdminUser, ChannelSecretView))
+		assert.False(t, Can(23, common.RoleAdminUser, BillingRead))
+		assert.False(t, Can(24, common.RoleAdminUser, RedemptionRead))
+		assert.True(t, Can(24, common.RoleAdminUser, OptionWrite))
+		assert.False(t, Can(25, common.RoleAdminUser, BillingRead))
+		assert.True(t, Can(25, common.RoleAdminUser, OptionWrite))
+	}
+}
+
+// A role row the running build no longer lists (here written by an older
+// master after Init) grants nothing; root still grants one admin explicitly.
+func TestStaleRoleRowWithoutCodeDefaultIsIgnored(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceRedemption, V2: ActionRead, V3: EffectAllow}).Error)
+	require.NoError(t, ReloadPolicy())
+	assert.False(t, Can(2, common.RoleAdminUser, RedemptionRead))
+
+	const granted = 26
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetUserPermissionsInTx(tx, granted, PermissionsMap{ResourceRedemption: {ActionRead: true}})
+	}))
+	assert.Equal(t, []string{"p redemption read allow"}, userRules(t, db, granted))
+	require.NoError(t, ReloadPolicy())
+	assert.True(t, Can(granted, common.RoleAdminUser, RedemptionRead))
+	assert.False(t, Can(granted, common.RoleAdminUser, RedemptionWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, RedemptionRead))
+
+	// A role row of a new area that the master has not written yet opens
+	// nothing either: the baseline needs the stored row too.
+	require.NoError(t, db.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", RoleSubject(BuiltInRoleAdmin), ResourceOption).Delete(&model.CasbinRule{}).Error)
+	require.NoError(t, ReloadPolicy())
+	assert.False(t, Can(2, common.RoleAdminUser, OptionRead))
+}
+
+// The payment gateway is a recharge resource: a deputy never holds it, also
+// with an allow row, and root cannot grant it to one.
+func TestPaymentGatewayIsRefusedForDeputies(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	const deputy, admin = 27, 28
+	assignDeputy(t, db, deputy)
+	require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: UserSubject(deputy), V1: ResourcePaymentGateway, V2: ActionRead, V3: EffectAllow}).Error)
+	require.NoError(t, ReloadPolicy())
+	assert.False(t, Can(deputy, common.RoleAdminUser, PaymentGatewayRead))
+
+	err := db.Transaction(func(tx *gorm.DB) error {
+		return SetUserPermissionsInTx(tx, deputy, PermissionsMap{ResourcePaymentGateway: {ActionRead: true}})
+	})
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "Deputy admins cannot hold recharge permissions", message.Key)
+
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetUserPermissionsInTx(tx, admin, PermissionsMap{ResourcePaymentGateway: {ActionRead: true, ActionWrite: true}})
+	}))
+	require.NoError(t, ReloadPolicy())
+	assert.True(t, Can(admin, common.RoleAdminUser, PaymentGatewayWrite))
+	assignDeputy(t, db, admin)
+	assert.Equal(t, []string{"g role:deputy  "}, userRules(t, db, admin), "assigning deputy deletes the payment gateway rows")
+	assert.False(t, Can(admin, common.RoleAdminUser, PaymentGatewayWrite))
 }
 
 func assignDeputy(t *testing.T, db *gorm.DB, userID int) {
@@ -363,8 +478,8 @@ func TestDeputyAdminBaseline(t *testing.T) {
 	// The same override rows for both: a deputy decides like an admin outside
 	// recharge resources, overrides included.
 	overrides := PermissionsMap{
-		ResourceChannel: {ActionSensitiveWrite: true, ActionWrite: false},
-		ResourceAudit:   {ActionRead: true},
+		ResourceChannel: {ActionSecretView: false, ActionWrite: false},
+		ResourceAudit:   {ActionRead: false},
 	}
 	require.NoError(t, SetUserPermissions(admin, overrides))
 	require.NoError(t, SetUserPermissions(deputy, overrides))
@@ -391,17 +506,17 @@ func TestDeputyAdminBaseline(t *testing.T) {
 	}
 	assert.Equal(t, map[string]bool{
 		ResourceAudit: false, ResourceChannel: false, ResourceBilling: true, ResourceRedemption: true, ResourceTaskPlugin: false,
+		ResourceOption: false, ResourcePlugin: false, ResourceOps: false, ResourceModelAudit: false, ResourcePaymentGateway: true,
 	}, recharge)
 	assert.True(t, Can(deputy, common.RoleAdminUser, ChannelSensitiveWrite))
-	assert.True(t, Can(deputy, common.RoleAdminUser, AuditRead))
+	assert.False(t, Can(deputy, common.RoleAdminUser, AuditRead))
 	assert.False(t, Can(deputy, common.RoleAdminUser, ChannelWrite))
-	assert.Equal(t, PermissionsMap{
-		ResourceAudit:      {ActionRead: true},
-		ResourceChannel:    {ActionRead: true, ActionOperate: true, ActionWrite: false, ActionSensitiveWrite: true, ActionSecretView: false},
-		ResourceBilling:    {ActionRead: false, ActionWrite: false},
-		ResourceRedemption: {ActionRead: false, ActionWrite: false},
-		ResourceTaskPlugin: {ActionBind: false},
-	}, Capabilities(deputy, common.RoleAdminUser))
+	expected := adminBaseline()
+	expected[ResourceAudit][ActionRead] = false
+	expected[ResourceChannel][ActionWrite] = false
+	expected[ResourceChannel][ActionSecretView] = false
+	expected[ResourceBilling] = map[string]bool{ActionRead: false, ActionWrite: false}
+	assert.Equal(t, expected, Capabilities(deputy, common.RoleAdminUser))
 }
 
 func TestDeputyRestrictionReadsTheDatabase(t *testing.T) {
@@ -457,7 +572,7 @@ func TestDeputyOverridesAndClear(t *testing.T) {
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		return SetUserPermissionsInTx(tx, deputy, PermissionsMap{
-			ResourceChannel: {ActionSensitiveWrite: true},
+			ResourceChannel: {ActionSecretView: false},
 			ResourceBilling: {ActionRead: true, ActionWrite: false},
 		})
 	})
@@ -476,10 +591,10 @@ func TestDeputyOverridesAndClear(t *testing.T) {
 			return SetUserPermissionsInTx(tx, userID, matrix)
 		}))
 	}
-	channelRules := []string{"p channel sensitive_write allow", "p channel write deny"}
+	channelRules := []string{"p channel secret_view deny", "p channel write deny"}
 	assert.Equal(t, append([]string{
 		"p billing read deny", "p billing write deny",
-	}, append(channelRules, "p redemption read deny", "p redemption write deny")...), userRules(t, db, admin))
+	}, channelRules...), userRules(t, db, admin))
 	assert.Equal(t, append([]string{"g role:deputy  "}, channelRules...), userRules(t, db, deputy))
 
 	// Converting an admin with recharge rows: the rows go, the marker is
@@ -488,7 +603,7 @@ func TestDeputyOverridesAndClear(t *testing.T) {
 	assignDeputy(t, db, admin)
 	assert.Equal(t, append([]string{"g role:deputy  "}, channelRules...), userRules(t, db, admin))
 	require.NoError(t, ReloadPolicy())
-	assert.True(t, Can(admin, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(admin, common.RoleAdminUser, ChannelSecretView))
 	assert.False(t, Can(admin, common.RoleAdminUser, BillingRead))
 
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
@@ -555,6 +670,13 @@ func TestDeputyAssignmentDatabaseMatrix(t *testing.T) {
 			require.NoError(t, Init(db))
 			require.NoError(t, Init(db))
 			const deputy, other, admin = 60, 61, 62
+			var adminRows []model.CasbinRule
+			require.NoError(t, db.Where("ptype = ? AND v0 = ?", "p", RoleSubject(BuiltInRoleAdmin)).Find(&adminRows).Error)
+			assert.Len(t, adminRows, 17, "the admin baseline after two starts")
+			for _, row := range adminRows {
+				assert.NotEqual(t, ResourceRedemption, row.V1)
+				assert.NotEqual(t, ResourcePaymentGateway, row.V1)
+			}
 
 			assignDeputy(t, db, deputy)
 			assignDeputy(t, db, deputy)
@@ -602,11 +724,11 @@ func TestDeputyAssignmentDatabaseMatrix(t *testing.T) {
 					return err
 				}
 				return SetUserPermissionsInTx(tx, other, PermissionsMap{
-					ResourceChannel:    {ActionSensitiveWrite: true},
+					ResourceOption:     {ActionWrite: false},
 					ResourceRedemption: {ActionRead: false, ActionWrite: false},
 				})
 			}))
-			assert.Equal(t, []string{"g role:deputy  ", "p channel sensitive_write allow"}, userRules(t, db, other))
+			assert.Equal(t, []string{"g role:deputy  ", "p option write deny"}, userRules(t, db, other))
 
 			ids, err := AllDeputyUserIDs()
 			require.NoError(t, err)
