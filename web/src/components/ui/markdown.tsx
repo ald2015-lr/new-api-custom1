@@ -853,9 +853,19 @@ function renderMarkdown(
 }
 
 export function Markdown(props: MarkdownProps) {
-  const html = useMemo(
-    () =>
-      renderMarkdown(props.children, props.breaks, props.baseUrl, props.strict),
+  // The same object while the inputs are the same: React 19 compares
+  // dangerouslySetInnerHTML by object, so a new one on every parent render
+  // (a countdown, say) would rebuild the DOM and drop focus, selection and
+  // images.
+  const innerHtml = useMemo(
+    () => ({
+      __html: renderMarkdown(
+        props.children,
+        props.breaks,
+        props.baseUrl,
+        props.strict
+      ),
+    }),
     [props.breaks, props.children, props.baseUrl, props.strict]
   )
 
@@ -892,7 +902,7 @@ export function Markdown(props: MarkdownProps) {
         '[overflow-wrap:anywhere]',
         props.className
       )}
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={innerHtml}
     />
   )
 }

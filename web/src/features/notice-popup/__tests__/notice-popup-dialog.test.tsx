@@ -151,6 +151,20 @@ test('Escape after the lock acknowledges the popup', async () => {
   expect(onAcknowledge).toHaveBeenCalledTimes(1)
 })
 
+test('countdown ticks keep keyboard focus on a link in the content', async () => {
+  await renderDialog()
+  const link = screen.getByRole('link', { name: 'docs' })
+  link.focus()
+
+  await advance(2000)
+
+  expect(
+    screen.getByRole('button', { name: 'I understand (3s)' })
+  ).toBeDisabled()
+  expect(document.activeElement).toBe(link)
+  expect(link).toBeInTheDocument()
+})
+
 test('initial focus goes to the content, not to the first link in it', async () => {
   await renderDialog()
   await advance(50)

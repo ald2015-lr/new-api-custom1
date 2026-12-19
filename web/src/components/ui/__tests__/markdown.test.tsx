@@ -167,3 +167,25 @@ describe('default profile', () => {
     expect(paragraph).toHaveAttribute('id', 'kept')
   })
 })
+
+describe('re-rendering', () => {
+  test('a re-render with the same content keeps the rendered nodes, so focus and selection inside stay', () => {
+    const source =
+      'Use [the docs](https://docs.example.com) and **gemini-helium**'
+    const view = render(<Markdown strict>{source}</Markdown>)
+    const link = view.getByRole('link', { name: 'the docs' })
+
+    view.rerender(<Markdown strict>{source}</Markdown>)
+
+    expect(view.getByRole('link', { name: 'the docs' })).toBe(link)
+  })
+
+  test('new content replaces the rendered nodes', () => {
+    const view = render(<Markdown>{'first **text**'}</Markdown>)
+
+    view.rerender(<Markdown>{'second **text**'}</Markdown>)
+
+    expect(view.container).toHaveTextContent('second text')
+    expect(view.container).not.toHaveTextContent('first')
+  })
+})
