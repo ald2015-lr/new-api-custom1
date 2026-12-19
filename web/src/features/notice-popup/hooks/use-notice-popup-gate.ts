@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  isCancelledError,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { useRouterState } from '@tanstack/react-router'
 import {
   useCallback,
@@ -195,7 +199,9 @@ export function useNoticePopupGate(): NoticePopupGate {
       const matchesLive = (content: NoticePopupContent | null) =>
         content !== null &&
         content.revision === revision &&
-        content.version === live.version
+        content.version === live.version &&
+        typeof content.content === 'string' &&
+        Number.isFinite(content.published_at)
       try {
         const [first, dialogModule] = await Promise.all([
           fetchContent(Infinity),
@@ -232,9 +238,11 @@ export function useNoticePopupGate(): NoticePopupGate {
         popupRef.current = next
         setDialog(() => dialogModule.default)
         setPopup(next)
-      } catch {
-        // No toast, no reload: the next page load tries again.
-        skippedRef.current.add(revision)
+      } catch (error) {
+        // No toast, no reload: the next page load tries again. A request
+        // cancelled by clearing the query cache (a new session) is not a
+        // failure; the status refetch that follows decides again.
+        if (!isCancelledError(error)) skippedRef.current.add(revision)
       } finally {
         loadingRef.current.delete(revision)
       }

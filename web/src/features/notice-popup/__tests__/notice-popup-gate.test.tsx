@@ -307,6 +307,25 @@ test('a text that does not match the status is asked for once more after 3 secon
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
+test('a text request cancelled by a new session is asked for again instead of skipped', async () => {
+  const replies = [
+    new Promise<Reply>(() => {}),
+    Promise.resolve({ data: { success: true, data: CONTENT } }),
+  ]
+  contentReply = () => replies.shift() ?? replies[0]
+  await renderGate()
+  await waitFor(() => expect(popupRequests()).toHaveLength(1))
+
+  // What the root layout does when the session changes.
+  act(() => {
+    client.clear()
+    useAuthStore.getState().auth.setUser(account(7))
+  })
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(popupRequests()).toHaveLength(2)
+})
+
 test('a failed text request leaves the popup closed without a toast', async () => {
   const toastError = vi.spyOn(toast, 'error')
   contentReply = async () => {
