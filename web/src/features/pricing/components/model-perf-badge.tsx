@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { memo, useMemo } from 'react'
+import { memo, useContext, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { useElementWidth } from '@/features/model-status/hooks/use-container-columns'
@@ -34,6 +34,7 @@ import {
   createStatusBarTitle,
   normalizeBucketSeconds,
   statusBarCount,
+  StatusWindowContext,
 } from '../lib/status-bars'
 
 export type ModelPerfBadgeData = {
@@ -72,6 +73,7 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
   props: ModelPerfBadgeProps
 ) {
   const { t, i18n } = useTranslation()
+  const statusWindow = useContext(StatusWindowContext)
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [stripRef, stripWidth] = useElementWidth<HTMLElement>()
   const latencyText = formatLatency(props.perf?.avg_latency_ms ?? 0)
@@ -102,16 +104,21 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
   const barCount = statusBarCount(stripWidth, barWidth, STATUS_BAR_GAP)
   const shownSamples = statusSamples.slice(-barCount)
   const placeholderCount = barCount - shownSamples.length
-  const bucketSeconds = normalizeBucketSeconds(props.perf?.bucket_seconds)
+  const bucketSeconds = normalizeBucketSeconds(
+    props.perf?.bucket_seconds ?? statusWindow.bucketSeconds
+  )
   const barTitle = useMemo(() => createStatusBarTitle(t, locale), [t, locale])
   const statusLabel =
     shownSamples.length > 0
       ? t('Success rate')
       : t('No performance data available')
   const statusHelp = t(
-    'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.',
+    'Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.',
     {
-      hours: props.perf?.status_window_hours ?? DEFAULT_STATUS_WINDOW_HOURS,
+      hours:
+        props.perf?.status_window_hours ??
+        statusWindow.hours ??
+        DEFAULT_STATUS_WINDOW_HOURS,
       duration: bucketDurationLabel(t, bucketSeconds),
     }
   )

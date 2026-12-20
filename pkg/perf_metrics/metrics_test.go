@@ -47,6 +47,9 @@ func TestClassifyRelayOutcome(t *testing.T) {
 	failed := func(code, errorType string, status int) func(*relaycommon.StreamStatus) {
 		return terminal(func(s *relaycommon.StreamStatus) { s.MarkFailed(code, errorType, status) }, relaycommon.StreamEndReasonEOF)
 	}
+	gatewayFailed := func(code, errorType string, status int) func(*relaycommon.StreamStatus) {
+		return terminal(func(s *relaycommon.StreamStatus) { s.MarkGatewayFailed(code, errorType, status) }, relaycommon.StreamEndReasonEOF)
+	}
 	cutShort := func(reason relaycommon.StreamEndReason) func(*relaycommon.StreamStatus) {
 		return func(s *relaycommon.StreamStatus) {
 			s.RequireTerminal()
@@ -58,6 +61,21 @@ func TestClassifyRelayOutcome(t *testing.T) {
 	}
 	badStatus := func(status int) *types.NewAPIError {
 		return types.NewOpenAIError(fmt.Errorf("bad response status code %d, body: <html>error</html>", status), types.ErrorCodeBadResponseStatusCode, status)
+	}
+	// OpenAI sends a missing or restricted key with code null.
+	withoutCode := func(message, errorType string, status int) *types.NewAPIError {
+		return types.WithOpenAIError(types.OpenAIError{Message: message, Type: errorType}, status)
+	}
+	emptyResponse := func(wellFormed bool) *types.NewAPIError {
+		err := types.NewOpenAIError(errors.New("empty response from Gemini API"), types.ErrorCodeEmptyResponse, 500)
+		if wellFormed {
+			relaycommon.MarkEmptyAnswer(err)
+		}
+		return err
+	}
+	keptMessage := func(err *types.NewAPIError, message string) *types.NewAPIError {
+		relaycommon.KeepUpstreamMessage(err, message)
+		return err
 	}
 	for _, tc := range []struct {
 		name string
@@ -98,9 +116,11 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		// R5a: a stream cut short, or stopped by the gateway's own error.
 		{name: "data then EOF, reported as interrupted", stream: failed(relaycommon.StreamInterruptedErrorCode, "upstream_error", 502), answered: true, want: OutcomeSuccess},
 		{name: "no data then EOF, reported as interrupted", stream: failed(relaycommon.StreamInterruptedErrorCode, "upstream_error", 502), want: OutcomeFailure},
-		{name: "data then the gateway's own stream error", stream: failed("bad_response_body", "new_api_error", 500), answered: true, want: OutcomeSuccess},
-		{name: "no data then the gateway's own stream error", stream: failed("bad_response_body", "new_api_error", 500), want: OutcomeFailure},
-		// R5b: an error event the upstream sent.
+		{name: "data then the gateway's own stream error", stream: gatewayFailed("bad_response_body", "new_api_error", 500), answered: true, want: OutcomeSuccess},
+		{name: "no data then the gateway's own stream error", stream: gatewayFailed("bad_response_body", "new_api_error", 500), want: OutcomeFailure},
+		// R5b: an error event the upstream sent, also one of type
+		// new_api_error from an upstream that is another new-api.
+		{name: "data then an upstream new-api's own error event", stream: failed("new_api_error", "new_api_error", 500), answered: true, want: OutcomeFailure},
 		{name: "explicit stream error 503", stream: failed("503", "upstream_error", 503), answered: true, want: OutcomeFailure},
 		{name: "explicit stream server error after completion", stream: terminal(func(s *relaycommon.StreamStatus) { s.MarkCompleted(); s.MarkFailed("", "server_error", 0) }, relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeFailure},
 		{name: "explicit stream invalid request", stream: failed("golden_invalid", "invalid_request_error", 400), answered: true, want: OutcomeSuccess},
@@ -109,7 +129,6 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{name: "error after stream data", err: types.NewOpenAIError(errors.New("reset"), types.ErrorCodeBadResponseBody, 500), stream: end(relaycommon.StreamEndReasonScannerErr, errors.New("reset")), answered: true, want: OutcomeSuccess},
 		{name: "error before stream data", err: types.NewOpenAIError(errors.New("reset"), types.ErrorCodeBadResponseBody, 500), stream: end(relaycommon.StreamEndReasonScannerErr, errors.New("reset")), want: OutcomeFailure},
 		// R6b: the gateway's other failures.
-		{name: "empty upstream answer", err: types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), want: OutcomeSuccess},
 		{name: "local failure", err: types.NewError(errors.New("bad"), types.ErrorCodeGenRelayInfoFailed), want: OutcomeFailure},
 		{name: "local key exchange failure with an upstream status", err: types.NewErrorWithStatusCode(errors.New("bad key"), types.ErrorCodeBadResponseStatusCode, 400), want: OutcomeFailure},
 		// R6c: upstream answers.
@@ -126,7 +145,8 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{name: "upstream 415", err: badStatus(415), want: OutcomeSuccess},
 		{name: "upstream 422", err: upstream("bad", "invalid_request_error", "", 422), want: OutcomeSuccess},
 		{name: "upstream 404 invalid request", err: upstream("unknown url", "invalid_request_error", "", 404), want: OutcomeSuccess},
-		{name: "upstream empty answer", err: types.InitOpenAIError(types.ErrorCodeEmptyResponse, 500), want: OutcomeSuccess},
+		{name: "Gemini answer without candidates", err: emptyResponse(true), want: OutcomeSuccess},
+		{name: "200 without candidates that is no answer", err: emptyResponse(false), want: OutcomeFailure},
 		{name: "upstream credentials returned as 400", err: types.InitOpenAIError("invalid_api_key", 400), want: OutcomeFailure},
 		{name: "credentials code wins over invalid_request_error", err: upstream("bad key", "invalid_request_error", "invalid_api_key", 400), want: OutcomeFailure},
 		{name: "wrapped credentials keep their cause", err: types.NewErrorWithStatusCode(types.InitOpenAIError("invalid_api_key", 400), types.ErrorCodeInvalidRequest, 400), want: OutcomeFailure},
@@ -134,7 +154,19 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{name: "Gemini API key not valid 400", err: upstream("API key not valid. Please pass a valid API key.", "upstream_error", "400", 400), want: OutcomeFailure},
 		{name: "Gemini API key expired 400", err: upstream("API key expired. Please renew the API key.", "upstream_error", "400", 400), want: OutcomeFailure},
 		{name: "operator keyword in a 400", err: upstream("golden account suspended", "invalid_request_error", "", 400), want: OutcomeFailure},
+		{name: "xAI incorrect API key 400", err: types.NewOpenAIError(errors.New("Incorrect API key provided: xa***yz."), types.ErrorCodeBadResponseStatusCode, 400), want: OutcomeFailure},
+		{name: "invalid API key 400", err: upstream("Invalid API key", "upstream_error", "400", 400), want: OutcomeFailure},
+		{name: "key message kept beside the error text", err: keptMessage(types.NewOpenAIError(errors.New("bad response status code 400"), types.ErrorCodeBadResponseStatusCode, 400), "API key not valid. Please pass a valid API key."), want: OutcomeFailure},
+		{name: "argument message kept beside the error text", err: keptMessage(types.NewOpenAIError(errors.New("bad response status code 400"), types.ErrorCodeBadResponseStatusCode, 400), "Request contains an invalid argument."), want: OutcomeSuccess},
 		{name: "upstream 401", err: types.InitOpenAIError("unknown", 401), want: OutcomeFailure},
+		{name: "OpenAI missing key 401", err: withoutCode("You didn't provide an API key.", "invalid_request_error", 401), want: OutcomeFailure},
+		{name: "OpenAI deactivated account 401", err: upstream("This account is deactivated.", "invalid_request_error", "account_deactivated", 401), want: OutcomeFailure},
+		{name: "upstream 402 with invalid_request_error", err: withoutCode("Insufficient credits", "invalid_request_error", 402), want: OutcomeFailure},
+		{name: "upstream 403 with invalid_request_error", err: withoutCode("Missing scopes: model.request", "invalid_request_error", 403), want: OutcomeFailure},
+		{name: "upstream 429 with invalid_request_error", err: withoutCode("Too many requests", "invalid_request_error", 429), want: OutcomeFailure},
+		{name: "upstream 503 with invalid_request_error", err: withoutCode("Service unavailable", "invalid_request_error", 503), want: OutcomeFailure},
+		{name: "upstream 401 with invalid_request_error as its code", err: types.InitOpenAIError("invalid_request_error", 401), want: OutcomeFailure},
+		{name: "upstream content filter returned as 403", err: upstream("blocked", "invalid_request_error", "content_filter", 403), want: OutcomeSuccess},
 		{name: "upstream 403", err: badStatus(403), want: OutcomeFailure},
 		{name: "upstream bare 404", err: badStatus(404), want: OutcomeFailure},
 		{name: "upstream 404 model not found", err: upstream("no such model", "invalid_request_error", "model_not_found", 404), want: OutcomeFailure},
@@ -264,7 +296,13 @@ func TestClassifyChannelTestOutcome(t *testing.T) {
 		{"upstream 500", types.InitOpenAIError("unknown", 500), nil, OutcomeFailure},
 		{"connection failure", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), nil, OutcomeFailure},
 		{"200 with an error member", types.NewOpenAIError(errors.New("upstream error: golden failure"), types.ErrorCodeBadResponseBody, 500), nil, OutcomeFailure},
-		{"empty answer", types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), nil, OutcomeSuccess},
+		{"Gemini answer without candidates", func() *types.NewAPIError {
+			err := types.NewOpenAIError(errors.New("empty response from Gemini API"), types.ErrorCodeEmptyResponse, 500)
+			relaycommon.MarkEmptyAnswer(err)
+			return err
+		}(), nil, OutcomeSuccess},
+		{"200 without candidates that is no answer", types.NewOpenAIError(errors.New("empty response from Gemini API"), types.ErrorCodeEmptyResponse, 500), nil, OutcomeFailure},
+		{"upstream 403 with invalid_request_error", types.WithOpenAIError(types.OpenAIError{Message: "Missing scopes", Type: "invalid_request_error"}, 403), nil, OutcomeFailure},
 		{"other local failure", types.NewError(errors.New("bad"), types.ErrorCodeBadResponse), nil, OutcomeFailure},
 		// The relay classifies an upstream answer after the channel's mapping.
 		{"upstream 400 mapped to 503", types.InitOpenAIError("golden_invalid", 400), mapping, OutcomeFailure},

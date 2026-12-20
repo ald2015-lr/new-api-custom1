@@ -758,6 +758,34 @@ func TestStreamScannerHandler_StreamStatus_ErrorThenStop(t *testing.T) {
 	assert.Equal(t, 2, info.StreamStatus.TotalErrorCount())
 }
 
+// A stream error the gateway raised itself is told from an error event the
+// upstream sent, even one of type new_api_error from an upstream that is
+// another new-api: the model status judges only the latter by what it says.
+func TestStreamResultTellsGatewayErrorsFromUpstreamEvents(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantType    string
+		wantGateway bool
+	}{
+		{"gateway's own error", types.NewError(fmt.Errorf("invalid character"), types.ErrorCodeBadResponseBody), "new_api_error", true},
+		{"upstream new-api's error event", types.WithClaudeError(types.ClaudeError{Type: "new_api_error", Message: "no channel"}, http.StatusInternalServerError), "new_api_error", false},
+		{"upstream error event", types.WithOpenAIError(types.OpenAIError{Message: "overloaded", Code: "503"}, http.StatusServiceUnavailable), "upstream_error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := relaycommon.NewStreamStatus()
+
+			newStreamResult(status).Stop(tc.err)
+
+			outcome := status.OutcomeSnapshot()
+			assert.Equal(t, relaycommon.ResponseOutcomeFailed, outcome.Response)
+			assert.Equal(t, tc.wantType, outcome.ErrorType)
+			assert.Equal(t, tc.wantGateway, outcome.GatewayFailure)
+		})
+	}
+}
+
 func TestStreamScannerHandler_StreamStatus_InitializedIfNil(t *testing.T) {
 	t.Parallel()
 

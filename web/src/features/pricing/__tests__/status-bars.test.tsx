@@ -238,7 +238,7 @@ describe('card status bars', () => {
 
       expect(screen.getByText('Status').closest('dt')).toHaveAttribute(
         'title',
-        `Success rate over the last 6 h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers ${testCase.duration} with traffic; the newest includes the current period.`
+        `Success rate over the last 6 h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers ${testCase.duration} with traffic; the newest includes the current period.`
       )
     }
   )
@@ -264,7 +264,7 @@ describe('card status bars', () => {
       expect(screen.getByText('Status').closest('dt')).toHaveAttribute(
         'title',
         expect.stringMatching(
-          new RegExp(`^Success rate over the last ${testCase.hours} h\\. `)
+          new RegExp(`^Success rate over the last ${testCase.hours} h, `)
         )
       )
     }

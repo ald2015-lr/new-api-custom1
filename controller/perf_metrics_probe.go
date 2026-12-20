@@ -392,10 +392,11 @@ func recordChannelTestPerf(channel *model.Channel, result testResult, latencyMs 
 // ability for it is enabled on the channel, none if it adds nothing. A test
 // counts as a relay request does: only latency (a test's short answer would
 // distort the throughput), classified on the upstream's status after the
-// channel's status code mapping, and nothing for a test that never sent its
-// request, an upstream's business rejection, or a NovelAI test, which reads
-// the account instead of using the model. Callers leave out tests their own
-// context stopped: the canceled request reads as a connection failure.
+// channel's status code mapping (an upstream's rejection of the request, such
+// as a 400, is a success), and nothing for a test that never sent its request
+// or a NovelAI test, which reads the account instead of using the model.
+// Callers leave out tests their own context stopped: the canceled request
+// reads as a connection failure.
 func channelTestPerfSamples(channel *model.Channel, result testResult, latencyMs int64) []perfmetrics.Sample {
 	if !perf_metrics_setting.GetSetting().Enabled || result.context == nil || channel.Type == constant.ChannelTypeNovelAI {
 		return nil

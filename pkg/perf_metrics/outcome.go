@@ -69,8 +69,10 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 	answered := info.HasSendResponse()
 	if stream.Response == relaycommon.ResponseOutcomeFailed {
 		// Cut by the upstream before its terminal event, or stopped by the
-		// gateway's own error: an answer if data had arrived.
-		if stream.ErrorCode == relaycommon.StreamInterruptedErrorCode || stream.ErrorType == string(types.ErrorTypeNewAPIError) {
+		// gateway's own error: an answer if data had arrived. The error type
+		// cannot tell the gateway's own errors: an upstream that is another
+		// new-api sends its errors as new_api_error too.
+		if stream.ErrorCode == relaycommon.StreamInterruptedErrorCode || stream.GatewayFailure {
 			if answered {
 				return OutcomeSuccess
 			}
@@ -157,7 +159,7 @@ func ClassifyChannelTestOutcome(apiErr *types.NewAPIError, resetStatusCode func(
 		resetStatusCode(&mapped)
 		status = mapped.StatusCode
 	}
-	return classifyAnswer(string(root.GetErrorCode()), root.ToOpenAIError().Type, status, root.Error())
+	return classifyUpstreamError(root, status)
 }
 
 // rootAPIError follows host wrappers back to the error that describes what
@@ -207,18 +209,36 @@ func isChannelSelectionFailure(apiErr *types.NewAPIError) bool {
 // judged by what it says.
 func classifyAPIError(apiErr *types.NewAPIError) Outcome {
 	root := rootAPIError(apiErr)
-	if root.GetErrorType() != types.ErrorTypeNewAPIError {
-		return classifyAnswer(string(root.GetErrorCode()), root.ToOpenAIError().Type, root.StatusCode, root.Error())
+	if root.GetErrorType() != types.ErrorTypeNewAPIError || root.GetErrorCode() == types.ErrorCodeEmptyResponse {
+		return classifyUpstreamError(root, root.StatusCode)
 	}
 	if isLocalRejection(root) {
 		return OutcomeIgnored
 	}
-	if root.GetErrorCode() == types.ErrorCodeEmptyResponse {
-		return OutcomeSuccess
-	}
 	// Also the local bad_response_status_code of a provider plugin's key
 	// exchange or a Volcengine TTS dial: credential and connection failures.
 	return OutcomeFailure
+}
+
+// classifyUpstreamError judges an upstream's answer that reached the relay as
+// an error, with what the relay kept of its body beside the error's text
+// (relaycommon.UpstreamAnswer). status is the answer's HTTP status after the
+// channel's status code mapping.
+func classifyUpstreamError(root *types.NewAPIError, status int) Outcome {
+	message := root.Error()
+	var kept *relaycommon.UpstreamAnswer
+	if errors.As(root.Err, &kept) {
+		message += "\n" + kept.Message
+	}
+	// A 200 without content: an answer when its body was a well-formed one,
+	// no answer when it was an error object or empty, as proxies send.
+	if root.GetErrorCode() == types.ErrorCodeEmptyResponse {
+		if kept != nil && kept.Empty {
+			return OutcomeSuccess
+		}
+		return OutcomeFailure
+	}
+	return classifyAnswer(string(root.GetErrorCode()), root.ToOpenAIError().Type, status, message)
 }
 
 // upstreamFailureCodes name an upstream that cannot serve: credentials,
@@ -240,11 +260,23 @@ var upstreamRejectionCodes = []string{
 	"sensitive_words_detected", "prompt_blocked", "content_filter", "content_policy_violation", "safety", "recitation",
 }
 
+// genericRejectionCodes are the protocol's broad request error types among
+// upstreamRejectionCodes. Providers put them on credential, permission, rate
+// limit and server errors too (OpenAI answers a missing or restricted key with
+// 401 or 403 invalid_request_error and no code), so they do not outweigh the
+// status; the other rejection codes name the refusal itself.
+var genericRejectionCodes = []string{"invalid_request", "invalid_request_error", "invalid_argument"}
+
+func isRejectionCode(value string) bool {
+	return slices.Contains(upstreamRejectionCodes, value) || strings.HasPrefix(value, "violation_fee.")
+}
+
 // credentialMessageMarkers are texts of a dead key or account that some
 // providers send with a 400 and a generic type: Gemini's "API key not
-// valid" (INVALID_ARGUMENT), Anthropic's "Your credit balance is too low"
-// (invalid_request_error, among the automatic disable keywords).
-var credentialMessageMarkers = []string{"api key not valid", "api key expired", "api_key_invalid"}
+// valid" (INVALID_ARGUMENT), xAI's "Incorrect API key provided", Anthropic's
+// "Your credit balance is too low" (invalid_request_error, among the
+// automatic disable keywords).
+var credentialMessageMarkers = []string{"api key not valid", "api key expired", "api_key_invalid", "incorrect api key", "invalid api key"}
 
 // blamesCredentials reports a message that names a dead key or account: one
 // of credentialMessageMarkers or the operator's automatic disable keywords.
@@ -268,10 +300,11 @@ func blamesCredentials(message string) bool {
 }
 
 // classifyAnswer judges an upstream's answer by its code, type, HTTP status
-// and message: a failure when it blames the upstream, a success when the
-// upstream refused the request itself or sent an empty answer, a failure for
-// any other status (401, 403, a bare 404, 408, 429, 5xx including 504 and
-// 524, connection and body failures).
+// and message: a failure when it blames the upstream (by its code, its
+// message, or a status of credentials, payment, permission, timeout, rate
+// limit or server error), a success when the upstream refused the request
+// itself, a failure for any other status (a bare 404, connection and body
+// failures).
 func classifyAnswer(code, errorType string, status int, message string) Outcome {
 	code, errorType = strings.ToLower(code), strings.ToLower(errorType)
 	if slices.Contains(upstreamFailureCodes, code) || slices.Contains(upstreamFailureCodes, errorType) {
@@ -280,12 +313,17 @@ func classifyAnswer(code, errorType string, status int, message string) Outcome 
 	if blamesCredentials(message) {
 		return OutcomeFailure
 	}
-	for _, value := range []string{code, errorType} {
-		if slices.Contains(upstreamRejectionCodes, value) || strings.HasPrefix(value, "violation_fee.") {
-			return OutcomeSuccess
-		}
+	// A refusal the code names itself (a too-long context, a content filter,
+	// a violation fee) is an answer whatever status carries it, e.g. a
+	// context limit some upstreams return as 500.
+	if isRejectionCode(code) && !slices.Contains(genericRejectionCodes, code) {
+		return OutcomeSuccess
 	}
-	if code == string(types.ErrorCodeEmptyResponse) {
+	switch {
+	case status == 401, status == 402, status == 403, status == 408, status == 429, status >= 500:
+		return OutcomeFailure
+	}
+	if isRejectionCode(code) || isRejectionCode(errorType) {
 		return OutcomeSuccess
 	}
 	switch status {

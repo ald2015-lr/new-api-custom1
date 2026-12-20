@@ -785,6 +785,31 @@ describe('model cards', () => {
     expect(within(cardOf('family-18')).getByText('88.00%')).toBeVisible()
   })
 
+  it('names the server status window on a card whose model has no data in it', async () => {
+    queryClient.setQueryData(['perf-metrics-summary', 6, ['example-model']], {
+      success: true,
+      data: { models: [], bucket_seconds: 300, status_window_hours: 24 },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelCardGrid models={[pricingModel()]} onModelClick={vi.fn()} />
+      </QueryClientProvider>
+    )
+
+    const card = screen
+      .getByRole('heading', { name: 'example-model' })
+      .closest<HTMLElement>('[data-slot="card"]') as HTMLElement
+    expect(within(card).getByRole('img')).toHaveAccessibleName(
+      'No performance data available'
+    )
+    expect(within(card).getByText('Status').closest('dt')).toHaveAttribute(
+      'title',
+      expect.stringMatching(
+        /^Success rate over the last 24 h,.* Each bar covers 5 minutes with traffic;/
+      )
+    )
+  })
+
   it('switches the card grid to three columns at the xl breakpoint instead of 2xl', () => {
     queryClient.setQueryData(['perf-metrics-summary', 6, ['example-model']], {
       success: true,

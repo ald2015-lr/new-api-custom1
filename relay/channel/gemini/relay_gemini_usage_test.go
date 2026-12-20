@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -1375,6 +1377,52 @@ func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) 
 				assert.Empty(t, recorder.Body.String())
 				assert.Equal(t, tc.wantReason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
 				assert.Equal(t, tc.wantRejected, info.PerformanceBusinessRejection)
+			})
+		}
+	}
+}
+
+// A 200 without candidates counts for the model status as a call Gemini
+// answered only when its body is a Gemini answer (usageMetadata, no error
+// member); an error object or an empty object that a proxy answered with 200
+// is a failure. The client gets the same empty_response either way.
+func TestGeminiAnswersWithoutCandidatesInTheModelStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name string
+		body string
+		want perfmetrics.Outcome
+	}{
+		{"usage without candidates", `{"candidates":[],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`, perfmetrics.OutcomeSuccess},
+		{"error object", `{"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}`, perfmetrics.OutcomeFailure},
+		{"error object with usage", `{"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10},"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, perfmetrics.OutcomeFailure},
+		{"empty object", `{}`, perfmetrics.OutcomeFailure},
+	} {
+		for _, handler := range []struct {
+			name   string
+			format types.RelayFormat
+			handle func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		}{
+			{"chat", types.RelayFormatOpenAI, GeminiChatHandler},
+			{"responses", types.RelayFormatOpenAIResponses, GeminiResponsesHandler},
+		} {
+			t.Run(tc.name+"/"+handler.name, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{
+					RelayFormat:     handler.format,
+					OriginModelName: "gemini-2.5-flash",
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+				}
+				info.SetEstimatePromptTokens(10)
+
+				_, apiErr := handler.handle(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))})
+
+				require.NotNil(t, apiErr)
+				assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+				assert.Equal(t, "empty response from Gemini API", apiErr.Error())
+				assert.Equal(t, tc.want, perfmetrics.ClassifyRelayOutcome(context.Background(), info, apiErr))
+				assert.Equal(t, tc.want, perfmetrics.ClassifyChannelTestOutcome(apiErr, nil))
 			})
 		}
 	}

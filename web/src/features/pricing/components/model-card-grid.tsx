@@ -37,6 +37,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { DEFAULT_PRICING_PAGE_SIZE, DEFAULT_TOKEN_UNIT } from '../constants'
 import type { ModelFamily } from '../lib/model-variants'
+import { StatusWindowContext } from '../lib/status-bars'
 import type { PricingModel, TokenUnit } from '../types'
 import { ModelCard } from './model-card'
 import { ModelFamilyCard } from './model-family-card'
@@ -222,6 +223,14 @@ export const ModelCardGrid = memo(function ModelCardGrid(
     return map
   }, [perfQuery.data])
 
+  const statusWindow = useMemo(
+    () => ({
+      hours: perfQuery.data?.data?.status_window_hours,
+      bucketSeconds: perfQuery.data?.data?.bucket_seconds,
+    }),
+    [perfQuery.data]
+  )
+
   const expandedToggleRef = useRef<HTMLButtonElement>(null)
 
   const handleExpandedChange = useCallback(
@@ -314,7 +323,9 @@ export const ModelCardGrid = memo(function ModelCardGrid(
   return (
     <div className='flex flex-col gap-4 sm:gap-5'>
       <div className='grid grid-cols-1 gap-(--pricing-grid-gap) [--pricing-grid-gap:0.75rem] sm:[--pricing-grid-gap:1rem] md:grid-cols-2 xl:grid-cols-3'>
-        {cards}
+        <StatusWindowContext.Provider value={statusWindow}>
+          {cards}
+        </StatusWindowContext.Provider>
       </div>
 
       {totalPages > 1 && (

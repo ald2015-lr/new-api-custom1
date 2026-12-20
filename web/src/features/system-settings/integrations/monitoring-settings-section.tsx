@@ -320,7 +320,7 @@ export function MonitoringSettingsSection({
                   </FormControl>
                   <FormDescription>
                     {t(
-                      'Model square status bars and their success rate cover only this many recent hours (1–168).'
+                      'Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).'
                     )}
                   </FormDescription>
                   <FormMessage />
