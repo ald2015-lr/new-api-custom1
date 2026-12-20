@@ -42,6 +42,7 @@ import {
   acknowledgeNoticePopup,
   getAccountSeenRevision,
   getNoticePopupContent,
+  getNoticePopupState,
 } from '../api'
 import type { NoticePopupDialogProps } from '../components/notice-popup-dialog'
 import { NOTICE_POPUP_ACK_STORAGE_KEY } from '../constants'
@@ -66,6 +67,12 @@ import type {
 // How long to wait before asking once more for a text that did not match
 // the status (a node that has not picked up the publish yet).
 const CONTENT_MISMATCH_RETRY_MS = 3000
+// A visible page asks the server which popup is live this often, so an open
+// tab sees a new publish without a reload.
+const NOTICE_POPUP_CHECK_INTERVAL_MS = 60_000
+// At most one check this often, counted from the start of the last one (the
+// page load counts as one: main.tsx has just fetched the status).
+const NOTICE_POPUP_CHECK_MIN_GAP_MS = 15_000
 
 const STATUS_QUERY_HASH = hashKey(STATUS_QUERY_KEY)
 
@@ -98,7 +105,8 @@ function syncKey(userId: number, revision: number): string {
 }
 
 /**
- * Decides whether the System Notice popup opens on this page load, loads it
+ * Decides whether the System Notice popup opens on this page, checks once a
+ * minute while the page is visible for a newer publish, loads the popup
  * without any loading or error UI (nobody asked for it), and records the
  * close for the browser and the signed-in account.
  */
@@ -132,10 +140,27 @@ export function useNoticePopupGate(): NoticePopupGate {
   // Counts loads cancelled by a session or account change; the decision is
   // made again afterwards for whoever is here now.
   const [cancelledLoads, setCancelledLoads] = useState(0)
+  // Counts the checks the server answered; a popup that failed to load is
+  // tried again after each.
+  const [completedChecks, setCompletedChecks] = useState(0)
+  // The newest revision this page has gone by: adopted from the status, or
+  // closed in another tab. Each publish takes a larger revision, so an older
+  // one comes from a node or a tab that has not caught up yet: it never
+  // opens here, a check that answers it changes nothing, and closing it does
+  // not write over the newer close. Turning the popup off keeps the
+  // revision, so turning it on again still opens it.
+  const [newest, setNewest] = useState(0)
 
-  const descriptor = useMemo(
+  const statusDescriptor = useMemo(
     () => readNoticePopupDescriptor(statusData),
     [statusData]
+  )
+  const descriptor = useMemo(
+    () =>
+      statusDescriptor && statusDescriptor.revision >= newest
+        ? statusDescriptor
+        : null,
+    [statusDescriptor, newest]
   )
   // While a sign-in is being checked the visitor is not known yet: decide
   // nothing rather than treat a signed-in user as anonymous.
@@ -158,9 +183,10 @@ export function useNoticePopupGate(): NoticePopupGate {
     decision: NoticePopupDecision
     revision: number | undefined
   }>({ decision, revision: descriptor?.revision })
-  // Per page load: revisions that failed to load, the one being loaded, and
-  // the (user, revision) pairs already sent to the server.
-  const skippedRef = useRef(new Set<number>())
+  // The same revision, for the callbacks.
+  const newestRef = useRef(newest)
+  // Per page load: the revisions being loaded, and the (user, revision)
+  // pairs already sent to the server.
   const loadingRef = useRef(new Set<number>())
   const syncedRef = useRef(new Set<string>())
   // Loaded with the popup, so the bell's store stays out of the entry chunk.
@@ -179,11 +205,16 @@ export function useNoticePopupGate(): NoticePopupGate {
     }
   }, [])
 
+  useEffect(() => {
+    if (!descriptor || descriptor.revision <= newestRef.current) return
+    newestRef.current = descriptor.revision
+    setNewest(descriptor.revision)
+  }, [descriptor])
+
   // What a query observer with refetchOnWindowFocus would do: fetch the
   // status when it is missing or stale on mount (joining the request main.tsx
-  // started), whenever the tab is shown again (a long-open tab picks up a new
-  // publish once the status is five minutes old), and after the cache was
-  // cleared for a new session.
+  // started), whenever the tab is shown again once it is five minutes old,
+  // and after the cache was cleared for a new session.
   useEffect(() => {
     const refreshStatus = () => {
       // Never garbage-collected, like a query with an observer: a page with
@@ -210,6 +241,92 @@ export function useNoticePopupGate(): NoticePopupGate {
     })
     return () => {
       unsubscribeCache()
+      unsubscribeFocus()
+    }
+  }, [queryClient])
+
+  // Ask the server which popup is live, every minute while the page is
+  // visible and as soon as it is shown again. A different answer refetches
+  // the status, which stays the one source of the descriptor; an answer
+  // that confirms it retries a popup that failed to load. No answer (an
+  // older server, 429, offline) is silent: the next check asks again.
+  useEffect(() => {
+    let active = true
+    let lastCheckAt = Date.now()
+    const check = () => {
+      if (document.visibilityState === 'hidden') return
+      const now = Date.now()
+      // A clock set back counts as time passed, or no check would run until
+      // it caught up again.
+      if (
+        now >= lastCheckAt &&
+        now - lastCheckAt < NOTICE_POPUP_CHECK_MIN_GAP_MS
+      ) {
+        return
+      }
+      lastCheckAt = now
+      getNoticePopupState()
+        .then((live) => {
+          if (!active) return
+          const current = readNoticePopupDescriptor(
+            queryClient.getQueryData<StatusData | null>(STATUS_QUERY_KEY)
+          )
+          const changed =
+            live === null || current === null
+              ? live !== current
+              : live.revision !== current.revision ||
+                live.version !== current.version ||
+                live.publishedAt !== current.publishedAt
+          // An older revision comes from a node that has not caught up yet:
+          // not a change.
+          const behind = live !== null && live.revision < newestRef.current
+          if (!changed || behind) {
+            setCompletedChecks((n) => n + 1)
+            return
+          }
+          // Not the status refresh on focus: that one waits five minutes.
+          // Silent, like the check: nobody asked for it.
+          queryClient
+            .fetchQuery({
+              ...statusQueryOptions,
+              staleTime: 0,
+              gcTime: Infinity,
+              meta: { ...statusQueryOptions.meta, errorToast: false },
+            })
+            .finally(() => {
+              // A fetch leaves the options it was given on the query, and a
+              // later invalidation refetches with them: put the usual ones
+              // back so that one's failure still shows its toast.
+              queryClient
+                .getQueryCache()
+                .get<
+                  StatusData | null,
+                  Error,
+                  StatusData | null,
+                  typeof STATUS_QUERY_KEY
+                >(STATUS_QUERY_HASH)
+                ?.setOptions(
+                  queryClient.defaultQueryOptions({
+                    ...statusQueryOptions,
+                    gcTime: Infinity,
+                  })
+                )
+            })
+            .catch(() => {
+              /* No status, no change; the next check asks again. */
+            })
+        })
+        .catch(() => {
+          /* No answer: the next check asks again. */
+        })
+    }
+    const timer = window.setInterval(check, NOTICE_POPUP_CHECK_INTERVAL_MS)
+    const unsubscribeFocus = focusManager.subscribe((focused) => {
+      if (focused) check()
+    })
+    return () => {
+      active = false
+      window.clearInterval(timer)
       unsubscribeFocus()
     }
   }, [queryClient])
@@ -245,13 +362,7 @@ export function useNoticePopupGate(): NoticePopupGate {
   const openPopup = useCallback(
     async (live: NoticePopupDescriptor) => {
       const revision = live.revision
-      if (
-        popupRef.current?.open ||
-        skippedRef.current.has(revision) ||
-        loadingRef.current.has(revision)
-      ) {
-        return
-      }
+      if (popupRef.current?.open || loadingRef.current.has(revision)) return
       loadingRef.current.add(revision)
       const fetchContent = (staleTime: number) =>
         queryClient.fetchQuery({
@@ -298,10 +409,8 @@ export function useNoticePopupGate(): NoticePopupGate {
           )
           content = await fetchContent(0)
         }
-        if (!content || !matchesLive(content)) {
-          skippedRef.current.add(revision)
-          return
-        }
+        // Still not this revision's text: the next check tries again.
+        if (!content || !matchesLive(content)) return
         const latest = latestRef.current
         if (
           !mountedRef.current ||
@@ -324,15 +433,11 @@ export function useNoticePopupGate(): NoticePopupGate {
         setDialog(() => dialogModule.default)
         setPopup(next)
       } catch (error) {
-        // No toast, no reload: the next page load tries again. A request
+        // No toast, no reload: the next check tries again. A request
         // cancelled because the session or the account changed (the query
         // cache was cleared, or the answer came for the previous account) is
         // not a failure: decide again once this load is over.
-        if (isServerErrorCancelled(error)) {
-          cancelled = true
-        } else {
-          skippedRef.current.add(revision)
-        }
+        cancelled = isServerErrorCancelled(error)
       } finally {
         loadingRef.current.delete(revision)
       }
@@ -368,6 +473,7 @@ export function useNoticePopupGate(): NoticePopupGate {
     recordAckOnAccount,
     openPopup,
     cancelledLoads,
+    completedChecks,
   ])
 
   // Another tab closed the popup or changed the record.
@@ -377,6 +483,12 @@ export function useNoticePopupGate(): NoticePopupGate {
         return
       }
       const next = readAckRecord()
+      // A newer revision closed there: this tab is behind, and must neither
+      // open the older one nor write it back.
+      if (next.browser > newestRef.current) {
+        newestRef.current = next.browser
+        setNewest(next.browser)
+      }
       recordRef.current = next
       setRecord(next)
       const currentUserId = useAuthStore.getState().auth.user?.id
@@ -415,21 +527,27 @@ export function useNoticePopupGate(): NoticePopupGate {
     const revision = current.revision
     const ackUserId = useAuthStore.getState().auth.user?.id
     const previous = recordRef.current
-    const next =
-      ackUserId === undefined
-        ? { ...previous, browser: revision, pending: revision }
-        : withUserRevision(
-            {
-              ...previous,
-              browser: revision,
-              pending: previous.pending === revision ? 0 : previous.pending,
-            },
-            ackUserId,
-            revision
-          )
-    writeAckRecord(next)
-    recordRef.current = next
-    setRecord(next)
+    // Replaced while it was open by a revision this browser has already
+    // closed (in another tab): recording this one would bring that back.
+    const newerClosed =
+      revision < newestRef.current && previous.browser > revision
+    if (!newerClosed) {
+      const next =
+        ackUserId === undefined
+          ? { ...previous, browser: revision, pending: revision }
+          : withUserRevision(
+              {
+                ...previous,
+                browser: revision,
+                pending: previous.pending === revision ? 0 : previous.pending,
+              },
+              ackUserId,
+              revision
+            )
+      writeAckRecord(next)
+      recordRef.current = next
+      setRecord(next)
+    }
     if (current.isNotice) {
       notificationStoreRef.current?.getState().markNoticeRead(current.content)
     }

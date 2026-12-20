@@ -261,24 +261,38 @@ describe('decideNoticePopup', () => {
 
 describe('isNoticePopupSuppressed', () => {
   test.each([
-    '/(auth)',
     '/setup/',
     '/oauth/$provider',
+    '/(auth)/oauth',
     '/_authenticated/oauth/plugin/$key/callback',
-    '/_authenticated/system-settings',
     '/_authenticated/chat2link',
-    '/_authenticated/errors/$error',
-    '/(errors)/404',
+    '/_authenticated/system-settings',
   ])('a match with route id %s is suppressed', (routeId) => {
     expect(isNoticePopupSuppressed(['__root__', routeId])).toBe(true)
   })
 
-  test.each(['/_authenticated/dashboard/', '/', '/pricing/'])(
-    'a match with route id %s is not suppressed',
-    (routeId) => {
-      expect(
-        isNoticePopupSuppressed(['__root__', '/_authenticated', routeId])
-      ).toBe(false)
+  test.each([
+    ['/(auth)/sign-in', ['/(auth)']],
+    ['/(auth)/sign-up', ['/(auth)']],
+    ['/(auth)/forgot-password', ['/(auth)']],
+    ['/(auth)/reset', ['/(auth)']],
+    ['/(auth)/user/reset', ['/(auth)']],
+    ['/(auth)/otp', ['/(auth)']],
+    ['/(errors)/404', []],
+    ['/_authenticated/errors/$error', ['/_authenticated']],
+    ['/_authenticated/dashboard/', ['/_authenticated']],
+    ['/', []],
+    ['/pricing/', []],
+  ])(
+    'a match ending with route id %s is not suppressed',
+    (routeId, parents) => {
+      expect(isNoticePopupSuppressed(['__root__', ...parents, routeId])).toBe(
+        false
+      )
     }
   )
+
+  test('the not-found page, matched as the root route alone, is not suppressed', () => {
+    expect(isNoticePopupSuppressed(['__root__'])).toBe(false)
+  })
 })

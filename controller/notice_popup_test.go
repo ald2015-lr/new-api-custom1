@@ -98,6 +98,7 @@ func noticePopupRequest(t *testing.T, userID int, method, target string, body []
 	})
 	router.GET("/api/status", GetStatus)
 	router.GET("/api/notice/popup", GetNoticePopup)
+	router.GET("/api/notice/popup/state", GetNoticePopupState)
 	router.GET("/api/notice/image/:name", GetNoticeImage)
 	router.GET("/api/user/self", GetSelf)
 	router.POST("/api/user/notice_popup/ack", AcknowledgeNoticePopup)
@@ -522,9 +523,12 @@ func TestGetStatusNoticePopupDescriptor(t *testing.T) {
 			status := decodeNoticePopup[map[string]any](t, noticePopupRequest(t, 0, http.MethodGet, "/api/status", nil))
 			require.True(t, status.Success)
 			content := decodeNoticePopup[*noticePopupContent](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup", nil))
+			stateRecorder := noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup/state", nil)
+			require.Equal(t, http.StatusOK, stateRecorder.Code)
 			if !tc.live {
 				assert.NotContains(t, status.Data, "notice_popup")
 				assert.Nil(t, content.Data)
+				assert.JSONEq(t, `{"success":true,"message":"","data":null}`, stateRecorder.Body.String())
 				return
 			}
 			require.NotNil(t, content.Data)
@@ -534,8 +538,20 @@ func TestGetStatusNoticePopupDescriptor(t *testing.T) {
 				"version":      content.Data.Version,
 			}, status.Data["notice_popup"])
 			assert.Len(t, content.Data.Version, 16)
+			state := decodeNoticePopup[map[string]any](t, stateRecorder)
+			assert.True(t, state.Success)
+			assert.Equal(t, status.Data["notice_popup"], state.Data)
 		})
 	}
+
+	// The publishing node describes the new popup as soon as the publish
+	// answers, so its own open pages see it at their next check.
+	t.Run("after a publish", func(t *testing.T) {
+		published := publishNoticePopup(t, "## second notice")
+		state := decodeNoticePopup[*noticePopupPublished](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup/state", nil))
+		require.NotNil(t, state.Data)
+		assert.Equal(t, published, *state.Data)
+	})
 }
 
 func TestGetNoticePopupContent(t *testing.T) {

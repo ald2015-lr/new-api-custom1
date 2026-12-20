@@ -34,6 +34,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/status/test", middleware.AdminAuth(), controller.TestStatus)
 		apiRouter.GET("/notice", controller.GetNotice)
 		apiRouter.GET("/notice/popup", controller.GetNoticePopup)
+		apiRouter.GET("/notice/popup/state", controller.GetNoticePopupState)
 		apiRouter.GET("/notice/image/:name", controller.GetNoticeImage)
 		apiRouter.GET("/user-agreement", controller.GetUserAgreement)
 		apiRouter.GET("/privacy-policy", controller.GetPrivacyPolicy)
