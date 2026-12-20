@@ -94,7 +94,7 @@ async function perfQueryFailed(queryKey: unknown[]) {
 it('keeps the model square on screen when the card status summary answers 500', async () => {
   renderWithClient(<ModelCardGrid models={[model]} onModelClick={vi.fn()} />)
 
-  await perfQueryFailed(['perf-metrics-summary', 24, ['example-model']])
+  await perfQueryFailed(['perf-metrics-summary', 6, ['example-model']])
 
   expect(openErrorPage).not.toHaveBeenCalled()
   expect(screen.getByText('example-model')).toBeVisible()

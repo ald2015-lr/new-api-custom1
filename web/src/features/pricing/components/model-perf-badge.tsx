@@ -19,13 +19,22 @@ For commercial licensing, please contact support@quantumnous.com
 import { memo, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { useElementWidth } from '@/features/model-status/hooks/use-container-columns'
 import {
   formatLatency,
   formatThroughput,
   getSuccessRateDotClass,
 } from '@/features/performance-metrics/lib/format'
 import type { SuccessRatePoint } from '@/features/performance-metrics/types'
+import { toIntlLocale } from '@/i18n/languages'
 import { cn } from '@/lib/utils'
+
+import {
+  bucketDurationLabel,
+  createStatusBarTitle,
+  normalizeBucketSeconds,
+  statusBarCount,
+} from '../lib/status-bars'
 
 export type ModelPerfBadgeData = {
   window_start?: number
@@ -36,6 +45,8 @@ export type ModelPerfBadgeData = {
   recent_success_series?: SuccessRatePoint[]
   /** Requests in the window, when the summary reports it. */
   request_count?: number
+  /** Seconds one status bar covers, as the summary reports it. */
+  bucket_seconds?: number
 }
 
 export interface ModelPerfBadgeProps extends React.HTMLAttributes<HTMLDivElement> {
@@ -47,12 +58,17 @@ export interface ModelPerfBadgeProps extends React.HTMLAttributes<HTMLDivElement
   compact?: boolean
 }
 
-const STATUS_SAMPLE_LIMIT = 24
+/** Bar widths in px; bars are 1 px apart (`gap-px`). */
+const STATUS_BAR_WIDTH = 3
+const COMPACT_STATUS_BAR_WIDTH = 2
+const STATUS_BAR_GAP = 1
 
 export const ModelPerfBadge = memo(function ModelPerfBadge(
   props: ModelPerfBadgeProps
 ) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const [stripRef, stripWidth] = useElementWidth<HTMLElement>()
   const latencyText = formatLatency(props.perf?.avg_latency_ms ?? 0)
   const throughputText = formatThroughput(props.perf?.avg_tps ?? 0).replace(
     ' t/s',
@@ -74,40 +90,67 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
             point.success_rate >= 0 &&
             point.success_rate <= 100
         )
-        .sort((a, b) => a.ts - b.ts)
-        .slice(-STATUS_SAMPLE_LIMIT),
+        .sort((a, b) => a.ts - b.ts),
     [props.perf?.recent_success_series]
   )
+  const barWidth = props.compact ? COMPACT_STATUS_BAR_WIDTH : STATUS_BAR_WIDTH
+  const barCount = statusBarCount(stripWidth, barWidth, STATUS_BAR_GAP)
+  const shownSamples = statusSamples.slice(-barCount)
+  const placeholderCount = barCount - shownSamples.length
+  const bucketSeconds = normalizeBucketSeconds(props.perf?.bucket_seconds)
+  const barTitle = useMemo(() => createStatusBarTitle(t, locale), [t, locale])
   const statusLabel =
-    statusSamples.length > 0
+    shownSamples.length > 0
       ? t('Success rate')
       : t('No performance data available')
+  const statusHelp = t(
+    'Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.',
+    { duration: bucketDurationLabel(t, bucketSeconds) }
+  )
 
   const successRateText = hasSuccessRate ? `${successRate.toFixed(2)}%` : '—'
   const latencyValue = latencyText === '—' ? '—s' : latencyText
   const throughputValue = throughputText === '—' ? '—t/s' : throughputText
+  const barClass = cn(
+    'h-full shrink-0 rounded-xs',
+    props.compact ? 'w-[2px]' : 'w-[3px]'
+  )
+  // The strip takes the width of its column and shows the newest bars that
+  // fit; inline-size containment keeps the bars from widening the column.
+  // Should rounding leave a bar too many, the oldest one is clipped.
   const statusStrip = (
     <dd
+      ref={stripRef}
       role='img'
       aria-label={statusLabel}
       title={statusLabel}
       className={cn(
-        'flex h-3 items-center gap-px',
-        props.compact ? 'w-[71px] shrink-0' : 'mt-1 w-24'
+        'flex h-3 items-center gap-px overflow-hidden [contain:inline-size]',
+        shownSamples.length > 0 && 'justify-end',
+        props.compact ? 'w-[71px] shrink-0' : 'mt-1 w-full'
       )}
     >
-      {statusSamples.length > 0 ? (
-        statusSamples.map((sample) => (
-          <span
-            key={sample.ts}
-            aria-hidden
-            className={cn(
-              'h-full shrink-0 rounded-xs',
-              props.compact ? 'w-[2px]' : 'w-[3px]',
-              getSuccessRateDotClass(sample.success_rate)
-            )}
-          />
-        ))
+      {shownSamples.length > 0 ? (
+        <>
+          {Array.from({ length: placeholderCount }, (_, index) => (
+            <span
+              key={`placeholder-${index}`}
+              aria-hidden
+              className={cn(barClass, 'bg-muted')}
+            />
+          ))}
+          {shownSamples.map((sample) => (
+            <span
+              key={sample.ts}
+              aria-hidden
+              title={barTitle(sample.ts, bucketSeconds, sample.success_rate)}
+              className={cn(
+                barClass,
+                getSuccessRateDotClass(sample.success_rate)
+              )}
+            />
+          ))}
+        </>
       ) : (
         <span className='text-muted-foreground'>—</span>
       )}
@@ -117,15 +160,13 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
   if (props.compact) {
     return (
       <div
-        aria-label={t('Performance metrics for the last 24 hours')}
+        aria-label={t('Recent performance metrics')}
         className={cn('flex min-w-0 items-center gap-2', props.className)}
       >
         <dl className='flex min-w-0 items-center gap-2 text-xs tabular-nums'>
           <div
             className='flex shrink-0 items-center gap-1.5'
-            title={t(
-              'Success rate excludes business rejections and includes the current partial hour.'
-            )}
+            title={statusHelp}
           >
             <dt className='sr-only'>{t('Status')}</dt>
             {statusStrip}
@@ -151,19 +192,18 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
 
   return (
     <div
-      aria-label={t('Performance metrics for the last 24 hours')}
+      aria-label={t('Recent performance metrics')}
       className={cn(
         // A narrow card moves the trailing action below instead of over the values.
         'flex w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1',
         props.className
       )}
     >
-      <dl className='flex min-w-0 items-start gap-5 text-xs tabular-nums'>
-        <div className='w-24 shrink-0'>
+      {/* The status column grows into the free width of the row. */}
+      <dl className='flex min-w-0 grow items-start gap-5 text-xs tabular-nums'>
+        <div className='min-w-24 flex-1'>
           <dt
-            title={t(
-              'Success rate excludes business rejections and includes the current partial hour.'
-            )}
+            title={statusHelp}
             className='text-muted-foreground flex items-center justify-between gap-1 text-[11px] leading-4'
           >
             <span>{t('Status')}</span>

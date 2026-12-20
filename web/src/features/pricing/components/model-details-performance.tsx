@@ -41,12 +41,14 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import type { UptimeDayPoint } from '../lib/mock-stats'
+import { bucketDurationLabel, normalizeBucketSeconds } from '../lib/status-bars'
 import type { PricingModel } from '../types'
 import {
   LazyLatencyTrendChart,
   LazyUptimeTrendChart,
 } from './model-details-lazy'
 import { UptimeSparkline } from './model-details-uptime-sparkline'
+import { ModelPerfProbe } from './model-perf-probe'
 
 function StatCard(props: {
   icon: React.ComponentType<{ className?: string }>
@@ -131,8 +133,13 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
     queryFn: async () =>
       requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
     staleTime: 60 * 1000,
+    // New traffic, channel tests and probes show up while the drawer is open.
+    refetchInterval: 60 * 1000,
     meta: { errorPage: false },
   })
+  const bucketSeconds = normalizeBucketSeconds(
+    metricsQuery.data?.data.bucket_seconds
+  )
   const groups = useMemo(
     () => metricsQuery.data?.data.groups ?? [],
     [metricsQuery.data]
@@ -163,10 +170,22 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
     return map
   }, [groups])
 
+  // The probe keeps its place (first child) in both layouts, so its results
+  // stay on screen when a model's first data arrives after a probe.
+  const probe = (
+    <ModelPerfProbe
+      key={props.model.model_name}
+      modelName={props.model.model_name}
+    />
+  )
+
   if (metricsQuery.isLoading || performances.length === 0) {
     return (
-      <div className='text-muted-foreground rounded-lg border p-6 text-center text-sm'>
-        {t('Performance data is not yet available for this model.')}
+      <div className='flex flex-col gap-4'>
+        {probe}
+        <div className='text-muted-foreground rounded-lg border p-6 text-center text-sm'>
+          {t('Performance data is not yet available for this model.')}
+        </div>
       </div>
     )
   }
@@ -178,6 +197,7 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
 
   return (
     <div className='flex flex-col gap-4'>
+      {probe}
       <div className='grid grid-cols-1 gap-2 sm:grid-cols-3'>
         <StatCard
           icon={Timer}
@@ -256,6 +276,7 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
                   size='sm'
                   series={uptimeByGroup[perf.group] ?? []}
                   overallSuccessRate={perf.success_rate}
+                  bucketSeconds={bucketSeconds}
                 />
               ),
             },
@@ -277,7 +298,8 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
           icon={HeartPulse}
           title={t('Availability (last 24h)')}
           description={t(
-            'Success rate excludes business rejections and includes the current partial hour.'
+            'Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.',
+            { duration: bucketDurationLabel(t, bucketSeconds) }
           )}
           accent={
             incidentCount > 0 ? (

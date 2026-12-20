@@ -9810,6 +9810,14 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Tỷ lệ thành công của các yêu cầu gần đây, không tính các yêu cầu bị từ chối do quy tắc nghiệp vụ. Mỗi cột ứng với {{duration}} có yêu cầu; cột mới nhất bao gồm khoảng thời gian hiện tại.",
+    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "Tỷ lệ thành công không tính các yêu cầu bị từ chối do quy tắc nghiệp vụ. Mỗi điểm ứng với {{duration}} có yêu cầu; điểm mới nhất bao gồm khoảng thời gian hiện tại.",
+    "Recent performance metrics": "Chỉ số hiệu năng gần đây",
+    "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · tỷ lệ thành công {{rate}}",
+    "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Gửi một yêu cầu thực đến mỗi kênh đang bật của mô hình này (tối đa 10). Trạng thái kênh không thay đổi.",
+    "{{ok}} of {{total}} channels succeeded": "{{ok}}/{{total}} kênh thành công",
+    "Channels not checked: {{count}}": "Kênh chưa kiểm tra: {{count}}",
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Khoảng tổng hợp càng nhỏ thì càng lưu nhiều dòng. Hãy đặt thời gian lưu giữ, ví dụ 30 ngày."
   }
 }
