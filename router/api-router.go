@@ -47,6 +47,10 @@ func SetApiRouter(router *gin.Engine) {
 			perfMetricsRoute.GET("/summary", controller.GetPerfMetricsSummary)
 			perfMetricsRoute.GET("", controller.GetPerfMetrics)
 		}
+		// The pricing page's one-click check tests a model's channels, so it
+		// takes the channel test's permission.
+		handlePermissionRoute(apiRouter.Group("/perf-metrics", middleware.DisableCache(), middleware.AdminAuth()),
+			http.MethodPost, "/probe", authz.ChannelOperate, controller.ProbePerfMetricsModel)
 		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
 		apiRouter.GET("/captcha", middleware.CaptchaRateLimit(), middleware.DisableCache(), controller.GetRegisterCaptcha)
 		apiRouter.GET("/verification", middleware.RegisterCodeRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.RegisterCaptchaCheck(false), controller.SendEmailVerification)

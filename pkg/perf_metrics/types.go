@@ -1,6 +1,6 @@
 package perfmetrics
 
-import "sync/atomic"
+import "sync"
 
 type Store interface {
 	Record(sample Sample)
@@ -58,7 +58,10 @@ type QueryResult struct {
 	Series       []BucketPoint `json:"series"`
 	WindowStart  int64         `json:"window_start"`
 	WindowEnd    int64         `json:"window_end"`
-	Groups       []GroupResult `json:"groups"`
+	// BucketSeconds is the configured bucket size (60, 300 or 3600), so
+	// clients can label the points; the series keep their raw buckets.
+	BucketSeconds int64         `json:"bucket_seconds"`
+	Groups        []GroupResult `json:"groups"`
 }
 
 type SuccessRatePoint struct {
@@ -76,12 +79,17 @@ type ModelSummary struct {
 }
 
 type SummaryAllResult struct {
-	Summary     *Summary       `json:"summary"`
-	WindowStart int64          `json:"window_start"`
-	WindowEnd   int64          `json:"window_end"`
-	Models      []ModelSummary `json:"models"`
-	// RecentSuccessSeries contains up to 24 nonempty hours from the last 7 days,
-	// including requested models with no traffic in the summary window.
+	Summary     *Summary `json:"summary"`
+	WindowStart int64    `json:"window_start"`
+	WindowEnd   int64    `json:"window_end"`
+	// BucketSeconds is the size of the status points (60, 300 or 3600): every
+	// point starts at a multiple of it, except rows stored with a coarser
+	// size before a switch, which keep their own start.
+	BucketSeconds int64          `json:"bucket_seconds"`
+	Models        []ModelSummary `json:"models"`
+	// RecentSuccessSeries contains the newest statusPointLimit nonempty buckets
+	// from the last 7 days, including requested models with no traffic in the
+	// summary window.
 	RecentSuccessSeries map[string][]SuccessRatePoint `json:"recent_success_series,omitempty"`
 }
 
@@ -101,78 +109,73 @@ type counters struct {
 	generationMs   int64
 }
 
-type atomicBucket struct {
-	requestCount   atomic.Int64
-	successCount   atomic.Int64
-	totalLatencyMs atomic.Int64
-	ttftSumMs      atomic.Int64
-	ttftCount      atomic.Int64
-	outputTokens   atomic.Int64
-	generationMs   atomic.Int64
+// hotBucket holds one (model, group, bucket) of this node's samples until a
+// flush writes them. One mutex guards all its counters, so every reading and
+// every drained batch is a consistent cut: success never exceeds requests in
+// a snapshot, a database row or the sum of the two, and a drained batch never
+// has other counters without requests. deleted is set, under the same lock,
+// when the flush removes the bucket from hotBuckets; a bucket so marked takes
+// no more samples, and the writer retries on the bucket now in the map.
+type hotBucket struct {
+	mu      sync.Mutex
+	counts  counters
+	deleted bool
 }
 
-func (b *atomicBucket) add(sample Sample) {
-	b.requestCount.Add(1)
+// sampleCounters is what one sample adds to a bucket.
+func sampleCounters(sample Sample) counters {
+	c := counters{requestCount: 1}
 	if sample.Success {
-		b.successCount.Add(1)
+		c.successCount = 1
 	}
 	if sample.LatencyMs > 0 {
-		b.totalLatencyMs.Add(sample.LatencyMs)
+		c.totalLatencyMs = sample.LatencyMs
 	}
 	if sample.HasTtft && sample.TtftMs >= 0 {
-		b.ttftSumMs.Add(sample.TtftMs)
-		b.ttftCount.Add(1)
+		c.ttftSumMs = sample.TtftMs
+		c.ttftCount = 1
 	}
 	if sample.OutputTokens > 0 && sample.GenerationMs > 0 {
-		b.outputTokens.Add(sample.OutputTokens)
-		b.generationMs.Add(sample.GenerationMs)
+		c.outputTokens = sample.OutputTokens
+		c.generationMs = sample.GenerationMs
 	}
+	return c
 }
 
-func (b *atomicBucket) snapshot() counters {
-	return counters{
-		requestCount:   b.requestCount.Load(),
-		successCount:   b.successCount.Load(),
-		totalLatencyMs: b.totalLatencyMs.Load(),
-		ttftSumMs:      b.ttftSumMs.Load(),
-		ttftCount:      b.ttftCount.Load(),
-		outputTokens:   b.outputTokens.Load(),
-		generationMs:   b.generationMs.Load(),
+// addCounters adds c; false means the bucket left hotBuckets and took nothing.
+func (b *hotBucket) addCounters(c counters) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.deleted {
+		return false
 	}
+	b.counts.requestCount += c.requestCount
+	b.counts.successCount += c.successCount
+	b.counts.totalLatencyMs += c.totalLatencyMs
+	b.counts.ttftSumMs += c.ttftSumMs
+	b.counts.ttftCount += c.ttftCount
+	b.counts.outputTokens += c.outputTokens
+	b.counts.generationMs += c.generationMs
+	return true
 }
 
-func (b *atomicBucket) drain() counters {
-	return counters{
-		requestCount:   b.requestCount.Swap(0),
-		successCount:   b.successCount.Swap(0),
-		totalLatencyMs: b.totalLatencyMs.Swap(0),
-		ttftSumMs:      b.ttftSumMs.Swap(0),
-		ttftCount:      b.ttftCount.Swap(0),
-		outputTokens:   b.outputTokens.Swap(0),
-		generationMs:   b.generationMs.Swap(0),
-	}
+func (b *hotBucket) snapshot() counters {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.counts
 }
 
-func (b *atomicBucket) addCounters(c counters) {
-	if c.requestCount != 0 {
-		b.requestCount.Add(c.requestCount)
+// drain takes the counters out of the bucket stored under key. When it held
+// no requests and its period has ended, the bucket also leaves hotBuckets,
+// under its lock, so no sample can reach it afterwards.
+func (b *hotBucket) drain(key bucketKey, ended bool) counters {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	drained := b.counts
+	b.counts = counters{}
+	if drained.requestCount == 0 && ended {
+		b.deleted = true
+		hotBuckets.CompareAndDelete(key, b)
 	}
-	if c.successCount != 0 {
-		b.successCount.Add(c.successCount)
-	}
-	if c.totalLatencyMs != 0 {
-		b.totalLatencyMs.Add(c.totalLatencyMs)
-	}
-	if c.ttftSumMs != 0 {
-		b.ttftSumMs.Add(c.ttftSumMs)
-	}
-	if c.ttftCount != 0 {
-		b.ttftCount.Add(c.ttftCount)
-	}
-	if c.outputTokens != 0 {
-		b.outputTokens.Add(c.outputTokens)
-	}
-	if c.generationMs != 0 {
-		b.generationMs.Add(c.generationMs)
-	}
+	return drained
 }

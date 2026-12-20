@@ -9,10 +9,13 @@ type PerfMetricsSetting struct {
 	RetentionDays int    `json:"retention_days"`
 }
 
+// The defaults give the model square five-minute status bars that other
+// nodes sharing the database see within a minute. Sites that saved other
+// values keep them.
 var perfMetricsSetting = PerfMetricsSetting{
 	Enabled:       true,
-	FlushInterval: 5,
-	BucketTime:    "hour",
+	FlushInterval: 1,
+	BucketTime:    "5min",
 	RetentionDays: 0,
 }
 

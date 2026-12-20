@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/novelai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -1054,6 +1055,12 @@ func TestChannel(c *gin.Context) {
 		requestCtx = c.Request.Context()
 	}
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
+	milliseconds := time.Since(tik).Milliseconds()
+	// The test of an enabled channel is a sample of the model square's status,
+	// shown at once on this node.
+	if channel.Status == common.ChannelStatusEnabled && requestCtx.Err() == nil && recordChannelTestPerf(channel, result, milliseconds) {
+		perfmetrics.ClearSummaryCache()
+	}
 	// A failure that is a web console message (a NovelAI account error) also
 	// carries message_key and message_params, which the console translates.
 	if result.localErr != nil {
@@ -1064,8 +1071,6 @@ func TestChannel(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusOK, result.localErr, fields)
 		return
 	}
-	tok := time.Now()
-	milliseconds := tok.Sub(tik).Milliseconds()
 	go channel.UpdateResponseTime(milliseconds)
 	consumedTime := float64(milliseconds) / 1000.0
 	if result.newAPIError != nil {
@@ -1105,6 +1110,11 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 	// would also dereference the missing context and crash the process).
 	if result.context == nil {
 		return summary
+	}
+	// Only channels enabled when tested feed the model square's status: an
+	// automatically disabled channel serves no user.
+	if isChannelEnabled {
+		recordChannelTestPerf(channel, result, milliseconds)
 	}
 
 	summary.Tested++

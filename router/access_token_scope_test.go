@@ -119,6 +119,7 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 	"PUT /api/request_plugin/instances":          authz.PluginWrite,
 	"POST /api/request_plugin/dry_run":           authz.PluginWrite,
 	"POST /api/system-task/log-cleanup":          authz.OpsWrite,
+	"POST /api/perf-metrics/probe":               authz.ChannelOperate,
 }
 
 // delegatedPermissionTables are the route tables of the delegated areas and
@@ -251,6 +252,47 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 			engine.ServeHTTP(recorder, req)
 			assert.Equal(t, tc.want, recorder.Code)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+		})
+	}
+}
+
+// The pricing page's one-click check takes the channel test's permission:
+// guests, members, admins whose token lacks channel:operate and admins root
+// took it from are refused.
+func TestPerfMetricsProbeRequiresChannelOperate(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	_, memberToken := createRouterTokenUser(t, db, "probe-member", common.RoleCommonUser, "channel:operate")
+	_, readerToken := createRouterTokenUser(t, db, "probe-reader", common.RoleAdminUser, "channel:read")
+	revokedID, revokedToken := createRouterTokenUser(t, db, "probe-revoked", common.RoleAdminUser, "channel:operate")
+	require.NoError(t, authz.SetUserPermissions(revokedID, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionOperate: false}}))
+	_, operatorToken := createRouterTokenUser(t, db, "probe-operator", common.RoleAdminUser, "channel:operate")
+	engine := newAccessTokenScopeTestEngine(t)
+
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"guest", "", http.StatusUnauthorized},
+		{"member", memberToken, http.StatusForbidden},
+		{"admin token without channel:operate", readerToken, http.StatusForbidden},
+		{"admin without channel:operate", revokedToken, http.StatusForbidden},
+		{"admin with channel:operate", operatorToken, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/perf-metrics/probe", strings.NewReader(`{"model":"router-probe-model"}`))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			assert.Equal(t, tc.want, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+			if tc.want == http.StatusOK {
+				// Past the permission check: the model has no channel.
+				assert.Contains(t, recorder.Body.String(), `"message_key":"No enabled channel serves this model"`)
+			}
 		})
 	}
 }

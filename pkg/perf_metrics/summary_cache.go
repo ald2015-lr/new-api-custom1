@@ -9,22 +9,25 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
 // summaryCacheTTL is how long the pricing page's summary is answered from
-// memory. Its figures and status bars are per hour, and what other nodes
-// record reaches the database only once per flush interval (five minutes by
-// default), so a summary up to thirty seconds old shows the same picture; the
-// page itself keeps a summary for a minute before asking again. Within that
-// time, visitors of the same page with the same groups share one reading,
-// which costs some 2 to 3 times the dashboard's summary.
+// memory. Its status bars are buckets of the configured size (five minutes by
+// default), what other nodes record reaches the database once per flush
+// interval (a minute by default), and the page asks again every minute, so a
+// summary up to thirty seconds old adds little delay. Within that time,
+// visitors of the same page with the same groups share one reading, which
+// costs some 2 to 3 times the dashboard's summary. ClearSummaryCache empties
+// it after an administrator's check recorded new samples on this node.
 const summaryCacheTTL = 30 * time.Second
 
 // summaryCacheMaxEntries bounds the memory held: a summary of some 200 models
-// with fifty status series takes about 150 KB, so at most about 10 MB.
+// with fifty status series of up to 72 points takes about 300 to 350 KB, so
+// at most about 20 to 25 MB.
 const summaryCacheMaxEntries = 64
 
 // summaryCacheMaxNameBytes is the longest requested model name a summary is
@@ -36,12 +39,14 @@ const summaryCacheMaxNameBytes = 512
 // summaryCacheKey holds everything a summary depends on besides the data:
 // the database handle it was read from (so tests on another database never
 // share one; the key keeps the handle alive, so its address is not reused),
-// the hours asked for, the set of allowed groups and the requested models.
+// the status bucket size, the hours asked for, the set of allowed groups and
+// the requested models.
 type summaryCacheKey struct {
-	db     *gorm.DB
-	hours  int
-	groups string
-	models string
+	db            *gorm.DB
+	bucketSeconds int64
+	hours         int
+	groups        string
+	models        string
 }
 
 type summaryCacheEntry struct {
@@ -54,7 +59,10 @@ var (
 	summaryCacheMu     sync.Mutex
 	summaryCache       = map[summaryCacheKey]summaryCacheEntry{}
 	summaryCacheStores uint64
-	summaryCacheReads  singleflight.Group
+	// summaryCacheGeneration counts the times ClearSummaryCache ran. A reading
+	// keeps its result only if no clear ran since it began.
+	summaryCacheGeneration uint64
+	summaryCacheReads      singleflight.Group
 	// summaryCacheNow is the cache's clock; tests move it.
 	summaryCacheNow = time.Now
 )
@@ -63,10 +71,11 @@ var (
 // answered from memory for summaryCacheTTL after it was read. Requests share
 // a summary when they ask for the same hours, the same set of allowed groups
 // (in any order) and the same models (empty and repeated names left out, as
-// QuerySummaryAll leaves them out); requests with other allowed groups never
-// share one. Requests that arrive while it is being read wait for that
-// reading. A failed reading is not kept. The result is shared: callers must
-// not change it.
+// QuerySummaryAll leaves them out) while the same bucket size is configured;
+// requests with other allowed groups never share one. Requests that arrive
+// while it is being read wait for that reading, unless ClearSummaryCache ran
+// since it began. A failed reading is not kept. The result is shared:
+// callers must not change it.
 func QuerySummaryAllCached(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
 	if len(recentModels) > MaxRecentModels || (groups != nil && len(groups) == 0) {
 		// Rejected, or nothing allowed: answered without the database.
@@ -77,22 +86,27 @@ func QuerySummaryAllCached(hours int, groups []string, recentModels ...string) (
 			return QuerySummaryAll(hours, groups, recentModels...)
 		}
 	}
-	key := newSummaryCacheKey(model.DB, hours, groups, recentModels)
+	key := newSummaryCacheKey(model.DB, perf_metrics_setting.GetBucketSeconds(), hours, groups, recentModels)
 	if result, ok := cachedSummary(key); ok {
 		return result, nil
 	}
-	flight := fmt.Sprintf("%p|%d|%s|%s", key.db, key.hours, key.groups, key.models)
+	summaryCacheMu.Lock()
+	generation := summaryCacheGeneration
+	summaryCacheMu.Unlock()
+	// The generation is part of the flight, so a request made after a clear
+	// never waits for a reading that began before it.
+	flight := fmt.Sprintf("%p|%d|%d|%d|%s|%s", key.db, generation, key.bucketSeconds, key.hours, key.groups, key.models)
 	value, err, _ := summaryCacheReads.Do(flight, func() (any, error) {
 		// A reading that ended after the check above has kept its result.
 		if result, ok := cachedSummary(key); ok {
 			return result, nil
 		}
 		readAt := summaryCacheNow()
-		result, err := QuerySummaryAll(hours, groups, recentModels...)
+		result, err := querySummaryAll(time.Now(), hours, groups, recentModels, key.bucketSeconds)
 		if err != nil {
 			return nil, err
 		}
-		storeSummary(key, summaryCacheEntry{result: result, expiresAt: readAt.Add(summaryCacheTTL)})
+		storeSummary(key, generation, summaryCacheEntry{result: result, expiresAt: readAt.Add(summaryCacheTTL)})
 		return result, nil
 	})
 	if err != nil {
@@ -111,8 +125,18 @@ func cachedSummary(key summaryCacheKey) (SummaryAllResult, bool) {
 	return entry.result, true
 }
 
-func newSummaryCacheKey(db *gorm.DB, hours int, groups []string, recentModels []string) summaryCacheKey {
-	key := summaryCacheKey{db: db, hours: hours, groups: "all"}
+// ClearSummaryCache drops every summary this node keeps, and the result of
+// every reading under way, so the next request reads what was just recorded.
+// Other nodes keep theirs until they expire.
+func ClearSummaryCache() {
+	summaryCacheMu.Lock()
+	defer summaryCacheMu.Unlock()
+	summaryCacheGeneration++
+	clear(summaryCache)
+}
+
+func newSummaryCacheKey(db *gorm.DB, bucketSeconds int64, hours int, groups []string, recentModels []string) summaryCacheKey {
+	key := summaryCacheKey{db: db, bucketSeconds: bucketSeconds, hours: hours, groups: "all"}
 	if groups != nil {
 		set := slices.Clone(groups)
 		slices.Sort(set)
@@ -145,10 +169,15 @@ func encodeSummaryCacheNames(names []string) string {
 	return encoded.String()
 }
 
-func storeSummary(key summaryCacheKey, entry summaryCacheEntry) {
+// storeSummary keeps entry, read in generation, unless the cache was
+// cleared since.
+func storeSummary(key summaryCacheKey, generation uint64, entry summaryCacheEntry) {
 	now := summaryCacheNow()
 	summaryCacheMu.Lock()
 	defer summaryCacheMu.Unlock()
+	if generation != summaryCacheGeneration {
+		return
+	}
 	for cached, value := range summaryCache {
 		if !now.Before(value.expiresAt) {
 			delete(summaryCache, cached)

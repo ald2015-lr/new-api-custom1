@@ -12,14 +12,17 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay/channel/novelai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -1703,4 +1706,352 @@ type relayProbeAnswer struct {
 	Flagged      bool   `json:"flagged"`
 	ErrorClass   string `json:"error_class"`
 	ErrorMessage string `json:"error_message"`
+}
+
+// newProbeUpstream starts a fake upstream that answers every request with
+// status and reply, and counts the requests.
+func newProbeUpstream(t *testing.T, status int, reply string) (string, *atomic.Int64) {
+	t.Helper()
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(reply))
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, &hits
+}
+
+// setupPerfProbeTest prepares what a probe reads besides channels: the
+// channel test fixture, the perf_metrics table, prices for the given models,
+// automatic channel disabling on, and an empty cooldown with a clock the test
+// moves.
+//
+// The groups the tests record in are their own: perf samples stay in this
+// process's memory, which the model square tests read later.
+func setupPerfProbeTest(t *testing.T, models ...string) (db *gorm.DB, user model.User, clock *time.Time) {
+	t.Helper()
+	db, user, _, _ = setupChannelTestGolden(t)
+	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}))
+	ratios := map[string]float64{"golden-chat": 2.5, "golden-responses": 2.5, "golden-messages": 2.5, "golden-gemini": 2.5}
+	for _, name := range models {
+		ratios[name] = 1
+	}
+	encoded, err := common.Marshal(ratios)
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(encoded)))
+	originalAutoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	// A probe tests channels in parallel, and the fixture's log buffers take
+	// one writer at a time.
+	common.LogWriterMu.Lock()
+	serverLog, errorLog := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = io.Discard, io.Discard
+	common.LogWriterMu.Unlock()
+	start := time.Now()
+	clock = &start
+	previousNow := perfProbeNow
+	perfProbeNow = func() time.Time { return *clock }
+	perfProbeMu.Lock()
+	clear(perfProbeFinished)
+	perfProbeMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter, gin.DefaultErrorWriter = serverLog, errorLog
+		common.LogWriterMu.Unlock()
+		common.AutomaticDisableChannelEnabled = originalAutoDisable
+		perfProbeNow = previousNow
+		perfProbeMu.Lock()
+		clear(perfProbeFinished)
+		perfProbeMu.Unlock()
+	})
+	return db, user, clock
+}
+
+// addProbeChannel stores an enabled OpenAI channel on baseURL with the given
+// priority (nil leaves it unset) and an ability for modelName in each group;
+// disabledGroups get a disabled ability.
+func addProbeChannel(t *testing.T, db *gorm.DB, name, baseURL, modelName string, priority *int64, groups []string, disabledGroups ...string) *model.Channel {
+	t.Helper()
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "sk-probe", Name: name, Status: common.ChannelStatusEnabled,
+		Group: "default", Models: modelName, BaseURL: common.GetPointer(baseURL), Priority: priority}
+	require.NoError(t, db.Create(channel).Error)
+	for _, group := range groups {
+		require.NoError(t, db.Create(&model.Ability{Group: group, Model: modelName, ChannelId: channel.Id, Enabled: true, Priority: priority}).Error)
+	}
+	for _, group := range disabledGroups {
+		require.NoError(t, db.Create(&model.Ability{Group: group, Model: modelName, ChannelId: channel.Id, Enabled: false, Priority: priority}).Error)
+	}
+	return channel
+}
+
+type perfProbeAnswer struct {
+	Success    bool          `json:"success"`
+	Message    string        `json:"message"`
+	MessageKey string        `json:"message_key"`
+	Data       perfProbeData `json:"data"`
+	status     int
+	retryAfter string
+}
+
+// probePerfModel calls the probe handler as userID with body.
+func probePerfModel(t *testing.T, userID int, body string) perfProbeAnswer {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", userID)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/perf-metrics/probe", strings.NewReader(body))
+	ProbePerfMetricsModel(ctx)
+	var answer perfProbeAnswer
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &answer), recorder.Body.String())
+	answer.status, answer.retryAfter = recorder.Code, recorder.Header().Get("Retry-After")
+	return answer
+}
+
+// perfGroupRates is the success rate of each group with samples of
+// modelName, as the model square's detail reads it.
+func perfGroupRates(t *testing.T, modelName string) map[string]float64 {
+	t.Helper()
+	result, err := perfmetrics.Query(perfmetrics.QueryParams{Model: modelName, Hours: 1})
+	require.NoError(t, err)
+	rates := map[string]float64{}
+	for _, group := range result.Groups {
+		rates[group.Group] = group.SuccessRate
+	}
+	return rates
+}
+
+// TestProbePerfMetricsModel: the one-click check tests the enabled channels
+// with an enabled ability for the model, by priority and then id, at most
+// perfProbeMaxChannels; it records upstream successes and failures once per
+// enabled group, and neither business rejections nor tests that failed before
+// sending; it leaves channel status and response time alone, bills and logs
+// like a channel test, clears the summary cache, and refuses another check of
+// the model for perfProbeCooldown.
+func TestProbePerfMetricsModel(t *testing.T) {
+	db, user, clock := setupPerfProbeTest(t, "probe-mix", "probe-many", "probe-none")
+	const chatReply = `{"id":"chatcmpl-probe","object":"chat.completion","created":1,"model":"probe-mix","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
+	okURL, okHits := newProbeUpstream(t, http.StatusOK, chatReply)
+	deniedURL, deniedHits := newProbeUpstream(t, http.StatusUnauthorized, `{"error":{"message":"invalid api key","type":"invalid_request_error","code":"invalid_api_key"}}`)
+	rejectURL, _ := newProbeUpstream(t, http.StatusBadRequest, `{"error":{"message":"golden bad request","type":"invalid_request_error","code":"golden_invalid"}}`)
+
+	t.Run("invalid requests", func(t *testing.T) {
+		for _, body := range []string{"", "not json", `{"model":""}`, `{"model":"` + strings.Repeat("模", perfProbeModelRunes+1) + `"}`} {
+			answer := probePerfModel(t, user.Id, body)
+			assert.Equal(t, http.StatusBadRequest, answer.status, body)
+			assert.Equal(t, "Invalid parameters", answer.MessageKey, body)
+		}
+		answer := probePerfModel(t, user.Id, `{"model":"`+strings.Repeat("模", perfProbeModelRunes)+`"}`)
+		assert.Equal(t, http.StatusOK, answer.status)
+		assert.Equal(t, "No enabled channel serves this model", answer.MessageKey)
+	})
+
+	t.Run("no enabled channel", func(t *testing.T) {
+		disabled := addProbeChannel(t, db, "disabled", okURL, "probe-none", nil, []string{"probe-default"})
+		require.NoError(t, db.Model(disabled).Update("status", common.ChannelStatusAutoDisabled).Error)
+		addProbeChannel(t, db, "ability-off", okURL, "probe-none", nil, nil, "probe-default")
+		answer := probePerfModel(t, user.Id, `{"model":"probe-none"}`)
+		assert.Equal(t, http.StatusOK, answer.status)
+		assert.False(t, answer.Success)
+		assert.Equal(t, "No enabled channel serves this model", answer.MessageKey)
+		assert.Zero(t, okHits.Load())
+	})
+
+	t.Run("tests, records and refuses a repeat", func(t *testing.T) {
+		high, mid := int64(10), int64(5)
+		unsupported := addProbeChannel(t, db, "suno", okURL, "probe-mix", &high, []string{"probe-default"})
+		require.NoError(t, db.Model(unsupported).Update("type", constant.ChannelTypeSunoAPI).Error)
+		healthy := addProbeChannel(t, db, "healthy", okURL, "probe-mix", &mid, []string{"probe-default", "probe-vip"}, "probe-svip")
+		denied := addProbeChannel(t, db, "denied", deniedURL, "probe-mix", &mid, []string{"probe-default"})
+		rejecting := addProbeChannel(t, db, "rejecting", rejectURL, "probe-mix", nil, []string{"probe-default"})
+		disabled := addProbeChannel(t, db, "disabled", okURL, "probe-mix", &high, []string{"probe-default"})
+		require.NoError(t, db.Model(disabled).Update("status", common.ChannelStatusAutoDisabled).Error)
+		addProbeChannel(t, db, "ability-off", okURL, "probe-mix", &high, nil, "probe-default")
+
+		// A summary kept from before the check.
+		before, err := perfmetrics.QuerySummaryAllCached(6, nil, "probe-mix")
+		require.NoError(t, err)
+		require.NotContains(t, before.RecentSuccessSeries, "probe-mix")
+		var logsBefore int64
+		require.NoError(t, db.Model(&model.Log{}).Count(&logsBefore).Error)
+
+		answer := probePerfModel(t, user.Id, `{"model":"probe-mix"}`)
+
+		require.Equal(t, http.StatusOK, answer.status)
+		require.True(t, answer.Success, answer.Message)
+		assert.Equal(t, "probe-mix", answer.Data.Model)
+		assert.Zero(t, answer.Data.SkippedChannels)
+		require.Len(t, answer.Data.Results, 4)
+		results := answer.Data.Results
+		assert.Equal(t, []int{unsupported.Id, healthy.Id, denied.Id, rejecting.Id},
+			[]int{results[0].ChannelID, results[1].ChannelID, results[2].ChannelID, results[3].ChannelID})
+		assert.Equal(t, perfProbeResult{ChannelID: unsupported.Id, ChannelName: "suno", LatencyMs: results[0].LatencyMs,
+			Message: "SunoAPI channel test is not supported"}, results[0])
+		assert.Equal(t, perfProbeResult{ChannelID: healthy.Id, ChannelName: "healthy", Success: true, LatencyMs: results[1].LatencyMs, Recorded: true}, results[1])
+		assert.False(t, results[2].Success)
+		assert.True(t, results[2].Recorded, "an upstream credential failure is a sample")
+		assert.Contains(t, results[2].Message, "invalid api key")
+		assert.False(t, results[3].Success)
+		assert.False(t, results[3].Recorded, "an upstream business rejection is not a sample")
+		assert.Contains(t, results[3].Message, "golden bad request")
+		assert.Equal(t, int64(1), deniedHits.Load())
+
+		// One sample per enabled group of each recorded channel.
+		assert.Equal(t, map[string]float64{"probe-default": 50, "probe-vip": 100}, perfGroupRates(t, "probe-mix"))
+		after, err := perfmetrics.QuerySummaryAllCached(6, nil, "probe-mix")
+		require.NoError(t, err)
+		require.Contains(t, after.RecentSuccessSeries, "probe-mix", "the summary kept before the check was dropped")
+		assert.Equal(t, 66.67, after.RecentSuccessSeries["probe-mix"][0].SuccessRate)
+
+		// Channels keep their status and response time; the success is
+		// billed and logged as a channel test.
+		for _, channel := range []*model.Channel{unsupported, healthy, denied, rejecting} {
+			stored, err := model.GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, stored.Status, channel.Name)
+			assert.Zero(t, stored.ResponseTime, channel.Name)
+		}
+		var logsAfter int64
+		require.NoError(t, db.Model(&model.Log{}).Count(&logsAfter).Error)
+		assert.Equal(t, logsBefore+1, logsAfter)
+		var row model.Log
+		require.NoError(t, db.Order("id desc").First(&row).Error)
+		assert.Equal(t, "Model test", row.TokenName)
+		assert.Equal(t, healthy.Id, row.ChannelId)
+
+		// A repeat within the cooldown is refused, then allowed.
+		hits := okHits.Load()
+		refused := probePerfModel(t, user.Id, `{"model":"probe-mix"}`)
+		assert.Equal(t, http.StatusTooManyRequests, refused.status)
+		assert.Equal(t, "10", refused.retryAfter)
+		assert.Equal(t, "This model was just checked. Try again in a few seconds", refused.MessageKey)
+		*clock = clock.Add(perfProbeCooldown - 500*time.Millisecond)
+		refused = probePerfModel(t, user.Id, `{"model":"probe-mix"}`)
+		assert.Equal(t, http.StatusTooManyRequests, refused.status)
+		assert.Equal(t, "1", refused.retryAfter)
+		assert.Equal(t, hits, okHits.Load())
+		*clock = clock.Add(500 * time.Millisecond)
+		again := probePerfModel(t, user.Id, `{"model":"probe-mix"}`)
+		assert.Equal(t, http.StatusOK, again.status)
+		assert.Equal(t, hits+1, okHits.Load())
+	})
+
+	t.Run("tests at most ten channels and shares a probe under way", func(t *testing.T) {
+		var channels []*model.Channel
+		for i := range perfProbeMaxChannels + 2 {
+			priority := int64(i)
+			channels = append(channels, addProbeChannel(t, db, fmt.Sprintf("many-%02d", i), okURL, "probe-many", &priority, []string{"probe-default"}))
+		}
+		hits := okHits.Load()
+		answers := make([]perfProbeAnswer, 2)
+		var calls sync.WaitGroup
+		for i := range answers {
+			calls.Go(func() { answers[i] = probePerfModel(t, user.Id, `{"model":"probe-many"}`) })
+		}
+		calls.Wait()
+
+		assert.Equal(t, hits+perfProbeMaxChannels, okHits.Load(), "one probe ran")
+		for _, answer := range answers {
+			if answer.status == http.StatusTooManyRequests {
+				// It came after the probe had ended.
+				assert.Equal(t, "This model was just checked. Try again in a few seconds", answer.MessageKey)
+				continue
+			}
+			require.Equal(t, http.StatusOK, answer.status)
+			assert.Equal(t, 2, answer.Data.SkippedChannels)
+			require.Len(t, answer.Data.Results, perfProbeMaxChannels)
+			for i, result := range answer.Data.Results {
+				assert.Equal(t, channels[len(channels)-1-i].Id, result.ChannelID)
+				assert.True(t, result.Success)
+				assert.True(t, result.Recorded)
+			}
+		}
+		assert.Equal(t, map[string]float64{"probe-default": 100}, perfGroupRates(t, "probe-many"))
+	})
+}
+
+// TestProbePerfMetricsModelLocalFailuresAndDeadline: a test that fails before
+// sending its request (here an unpriced model) is reported and not
+// recorded, and a test still running at the deadline is reported as timed out
+// and not recorded.
+func TestProbePerfMetricsModelLocalFailuresAndDeadline(t *testing.T) {
+	db, user, _ := setupPerfProbeTest(t, "probe-slow")
+	okURL, okHits := newProbeUpstream(t, http.StatusOK, `{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	addProbeChannel(t, db, "unpriced", okURL, "probe-unpriced", nil, []string{"probe-default"})
+
+	answer := probePerfModel(t, user.Id, `{"model":"probe-unpriced"}`)
+	require.Equal(t, http.StatusOK, answer.status)
+	require.Len(t, answer.Data.Results, 1)
+	assert.False(t, answer.Data.Results[0].Success)
+	assert.False(t, answer.Data.Results[0].Recorded)
+	assert.Contains(t, answer.Data.Results[0].Message, "probe-unpriced")
+	assert.Zero(t, okHits.Load())
+	assert.Empty(t, perfGroupRates(t, "probe-unpriced"))
+
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(slow.Close)
+	t.Cleanup(func() { close(release) })
+	previousTimeout := perfProbeTimeout
+	perfProbeTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { perfProbeTimeout = previousTimeout })
+	stuck := addProbeChannel(t, db, "stuck", slow.URL, "probe-slow", nil, []string{"probe-default"})
+
+	answer = probePerfModel(t, user.Id, `{"model":"probe-slow"}`)
+	require.Equal(t, http.StatusOK, answer.status)
+	assert.Equal(t, []perfProbeResult{{ChannelID: stuck.Id, ChannelName: "stuck", Message: "Timed out", MessageKey: "Timed out"}}, answer.Data.Results)
+	assert.Empty(t, perfGroupRates(t, "probe-slow"))
+}
+
+// TestChannelTestsFeedTheModelStatus: the channel page's test and the
+// scheduled test record their result in the model square's status when the
+// channel is enabled, and only then; the page's test clears this node's
+// summary cache.
+func TestChannelTestsFeedTheModelStatus(t *testing.T) {
+	db, user, _ := setupPerfProbeTest(t, "feed-manual", "feed-manual-off", "feed-health", "feed-health-off")
+	const chatReply = `{"id":"chatcmpl-feed","object":"chat.completion","created":1,"model":"feed","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
+	okURL, _ := newProbeUpstream(t, http.StatusOK, chatReply)
+	testOnPage := func(channel *model.Channel, modelName string) {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", user.Id)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}}
+		ctx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/test/%d?model=%s", channel.Id, modelName), nil)
+		TestChannel(ctx)
+		assert.Contains(t, recorder.Body.String(), `"success":true`)
+	}
+
+	manual := addProbeChannel(t, db, "manual", okURL, "feed-manual", nil, []string{"feed-default", "feed-vip"})
+	before, err := perfmetrics.QuerySummaryAllCached(6, nil, "feed-manual")
+	require.NoError(t, err)
+	require.NotContains(t, before.RecentSuccessSeries, "feed-manual")
+	testOnPage(manual, "feed-manual")
+	assert.Equal(t, map[string]float64{"feed-default": 100, "feed-vip": 100}, perfGroupRates(t, "feed-manual"))
+	after, err := perfmetrics.QuerySummaryAllCached(6, nil, "feed-manual")
+	require.NoError(t, err)
+	assert.Contains(t, after.RecentSuccessSeries, "feed-manual", "the summary kept before the test was dropped")
+
+	manualOff := addProbeChannel(t, db, "manual-off", okURL, "feed-manual-off", nil, []string{"feed-default"})
+	require.NoError(t, db.Model(manualOff).Update("status", common.ChannelStatusAutoDisabled).Error)
+	manualOff.Status = common.ChannelStatusAutoDisabled
+	testOnPage(manualOff, "feed-manual-off")
+	assert.Empty(t, perfGroupRates(t, "feed-manual-off"))
+
+	health := addProbeChannel(t, db, "health", okURL, "feed-health", nil, []string{"feed-default"})
+	summary := testChannelForHealthCheck(context.Background(), health, user.Id, true, 1_000_000)
+	assert.Equal(t, channelTestSummary{Tested: 1, Succeeded: 1}, summary)
+	assert.Equal(t, map[string]float64{"feed-default": 100}, perfGroupRates(t, "feed-health"))
+
+	healthOff := addProbeChannel(t, db, "health-off", okURL, "feed-health-off", nil, []string{"feed-default"})
+	healthOff.Status = common.ChannelStatusAutoDisabled
+	require.NoError(t, db.Model(healthOff).Update("status", common.ChannelStatusAutoDisabled).Error)
+	testChannelForHealthCheck(context.Background(), healthOff, user.Id, true, 1_000_000)
+	assert.Empty(t, perfGroupRates(t, "feed-health-off"))
 }
