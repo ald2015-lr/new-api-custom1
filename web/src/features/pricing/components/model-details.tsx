@@ -383,7 +383,7 @@ function OverviewSummaryGrid(props: { model: PricingModel }) {
       requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
     staleTime: 60 * 1000,
     refetchInterval: 60 * 1000,
-    meta: { errorPage: false },
+    meta: { errorPage: false, errorToast: false },
   })
 
   const summary = metricsQuery.data?.data.summary

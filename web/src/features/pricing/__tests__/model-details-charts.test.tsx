@@ -24,10 +24,15 @@ import {
   UptimeTrendChart,
 } from '../components/model-details-charts'
 
+type TooltipPattern = {
+  title: { value: (datum: unknown) => string }
+  content: { key: string; value: (datum: unknown) => string }[]
+}
+
 type CapturedSpec = {
   data: { values: Record<string, unknown>[] }[]
   axes: { orient: string; label: { formatMethod?: (val: string) => string } }[]
-  tooltip: { mark: { title: { value: (datum: unknown) => string } } }
+  tooltip: { mark: TooltipPattern; dimension: TooltipPattern }
 }
 
 const specs = vi.hoisted(() => [] as unknown[])
@@ -75,6 +80,29 @@ it('gives each five-minute latency point its own category, labelled with its min
     categories.map((value) => bottom?.label.formatMethod?.(value))
   ).toEqual(['14:00', '14:05', '14:00', '14:05'])
   expect(spec.tooltip.mark.title.value(spec.data[0].values[1])).toBe('14:05')
+})
+
+it('titles the latency tooltip with the point time whether the pointer is on the point or anywhere over its time', () => {
+  render(
+    <LatencyTrendChart
+      series={[
+        { timestamp: at(20, 14, 0), group: 'latency', ttft_ms: 812.4 },
+        { timestamp: at(20, 14, 5), group: 'latency', ttft_ms: 1200.6 },
+      ]}
+    />
+  )
+
+  const spec = lastSpec()
+  const datum = spec.data[0].values[1]
+  for (const pattern of [spec.tooltip.mark, spec.tooltip.dimension]) {
+    expect(pattern.title.value(datum)).toBe('14:05')
+    expect(pattern.content.map((line) => line.value(datum))).toEqual([
+      '1201 ms',
+    ])
+  }
+  expect(spec.tooltip.dimension.content[0].key).toBe(
+    spec.tooltip.mark.content[0].key
+  )
 })
 
 it('labels every five-minute uptime point of one hour differently', () => {

@@ -33,6 +33,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -1757,6 +1758,17 @@ func setupPerfProbeTest(t *testing.T, models ...string) (db *gorm.DB, user model
 	perfProbeMu.Lock()
 	clear(perfProbeFinished)
 	perfProbeMu.Unlock()
+	previousClearLater := channelTestClearLater
+	resetChannelTestClears := func() {
+		channelTestClearMu.Lock()
+		channelTestClearedAt, channelTestClearPending = time.Time{}, false
+		scheduledChannelTestClears = nil
+		channelTestClearMu.Unlock()
+	}
+	resetChannelTestClears()
+	channelTestClearLater = func(wait time.Duration, run func()) {
+		scheduledChannelTestClears = append(scheduledChannelTestClears, scheduledClear{wait: wait, run: run})
+	}
 	t.Cleanup(func() {
 		common.LogWriterMu.Lock()
 		gin.DefaultWriter, gin.DefaultErrorWriter = serverLog, errorLog
@@ -1766,9 +1778,21 @@ func setupPerfProbeTest(t *testing.T, models ...string) (db *gorm.DB, user model
 		perfProbeMu.Lock()
 		clear(perfProbeFinished)
 		perfProbeMu.Unlock()
+		channelTestClearLater = previousClearLater
+		resetChannelTestClears()
 	})
 	return db, user, clock
 }
+
+// scheduledClear is a summary cache clear a channel-page test put off.
+type scheduledClear struct {
+	wait time.Duration
+	run  func()
+}
+
+// scheduledChannelTestClears are the clears put off since setupPerfProbeTest,
+// in order; they run when the test runs them.
+var scheduledChannelTestClears []scheduledClear
 
 // addProbeChannel stores an enabled OpenAI channel on baseURL with the given
 // priority (nil leaves it unset) and an ability for modelName in each group;
@@ -1814,7 +1838,8 @@ func probePerfModel(t *testing.T, userID int, body string) perfProbeAnswer {
 // modelName, as the model square's detail reads it.
 func perfGroupRates(t *testing.T, modelName string) map[string]float64 {
 	t.Helper()
-	result, err := perfmetrics.Query(perfmetrics.QueryParams{Model: modelName, Hours: 1})
+	// Two hours, so samples of the hour that just ended still count.
+	result, err := perfmetrics.Query(perfmetrics.QueryParams{Model: modelName, Hours: 2})
 	require.NoError(t, err)
 	rates := map[string]float64{}
 	for _, group := range result.Groups {
@@ -1831,7 +1856,7 @@ func perfGroupRates(t *testing.T, modelName string) map[string]float64 {
 // like a channel test, clears the summary cache, and refuses another check of
 // the model for perfProbeCooldown.
 func TestProbePerfMetricsModel(t *testing.T) {
-	db, user, clock := setupPerfProbeTest(t, "probe-mix", "probe-many", "probe-none")
+	db, user, clock := setupPerfProbeTest(t, "probe-mix", "probe-many", "probe-none", "probe-mapped")
 	const chatReply = `{"id":"chatcmpl-probe","object":"chat.completion","created":1,"model":"probe-mix","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
 	okURL, okHits := newProbeUpstream(t, http.StatusOK, chatReply)
 	deniedURL, deniedHits := newProbeUpstream(t, http.StatusUnauthorized, `{"error":{"message":"invalid api key","type":"invalid_request_error","code":"invalid_api_key"}}`)
@@ -1903,7 +1928,9 @@ func TestProbePerfMetricsModel(t *testing.T) {
 		after, err := perfmetrics.QuerySummaryAllCached(6, nil, "probe-mix")
 		require.NoError(t, err)
 		require.Contains(t, after.RecentSuccessSeries, "probe-mix", "the summary kept before the check was dropped")
-		assert.Equal(t, 66.67, after.RecentSuccessSeries["probe-mix"][0].SuccessRate)
+		// Taken over all its bars: the samples may fall in two buckets.
+		summaries := lo.KeyBy(after.Models, func(m perfmetrics.ModelSummary) string { return m.ModelName })
+		assert.Equal(t, 66.67, summaries["probe-mix"].SuccessRate)
 
 		// Channels keep their status and response time; the success is
 		// billed and logged as a channel test.
@@ -1936,6 +1963,26 @@ func TestProbePerfMetricsModel(t *testing.T) {
 		again := probePerfModel(t, user.Id, `{"model":"probe-mix"}`)
 		assert.Equal(t, http.StatusOK, again.status)
 		assert.Equal(t, hits+1, okHits.Load())
+	})
+
+	t.Run("classifies an upstream answer after the channel's status code mapping, as the relay does", func(t *testing.T) {
+		badRequestURL, _ := newProbeUpstream(t, http.StatusBadRequest, `{"error":{"message":"golden bad request","type":"golden_error","code":"golden_invalid"}}`)
+		outageURL, _ := newProbeUpstream(t, http.StatusInternalServerError, `{"error":{"message":"golden outage","type":"golden_error","code":"golden_outage"}}`)
+		high, low := int64(2), int64(1)
+		retried := addProbeChannel(t, db, "400-as-503", badRequestURL, "probe-mapped", &high, []string{"probe-default"})
+		require.NoError(t, db.Model(retried).Update("status_code_mapping", `{"400":"503"}`).Error)
+		hidden := addProbeChannel(t, db, "500-as-400", outageURL, "probe-mapped", &low, []string{"probe-default"})
+		require.NoError(t, db.Model(hidden).Update("status_code_mapping", `{"500":"400"}`).Error)
+
+		answer := probePerfModel(t, user.Id, `{"model":"probe-mapped"}`)
+
+		require.Equal(t, http.StatusOK, answer.status)
+		require.Len(t, answer.Data.Results, 2)
+		assert.Equal(t, retried.Id, answer.Data.Results[0].ChannelID)
+		assert.True(t, answer.Data.Results[0].Recorded, "a 400 the channel maps to 503 is a failure")
+		assert.Equal(t, hidden.Id, answer.Data.Results[1].ChannelID)
+		assert.False(t, answer.Data.Results[1].Recorded, "a 500 the channel maps to 400 is a business rejection")
+		assert.Equal(t, map[string]float64{"probe-default": 0}, perfGroupRates(t, "probe-mapped"))
 	})
 
 	t.Run("tests at most ten channels and shares a probe under way", func(t *testing.T) {
@@ -2010,12 +2057,127 @@ func TestProbePerfMetricsModelLocalFailuresAndDeadline(t *testing.T) {
 	assert.Empty(t, perfGroupRates(t, "probe-slow"))
 }
 
+// TestProbePerfMetricsModelTestsByPriority: the probe starts its tests in
+// channel order, perfProbeParallel at a time, so the channels with the
+// highest priority are tested first and the ones a deadline leaves untested
+// are the last.
+func TestProbePerfMetricsModelTestsByPriority(t *testing.T) {
+	db, user, _ := setupPerfProbeTest(t, "probe-order")
+	const chatReply = `{"id":"chatcmpl-order","object":"chat.completion","created":1,"model":"probe-order","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
+	arrived := make(chan string, perfProbeMaxChannels)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		arrived <- r.Header.Get("Authorization")
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatReply))
+	}))
+	t.Cleanup(upstream.Close)
+	const channelCount = 2 * perfProbeParallel
+	for i := range channelCount {
+		priority := int64(i)
+		channel := addProbeChannel(t, db, fmt.Sprintf("order-%d", i), upstream.URL, "probe-order", &priority, []string{"probe-default"})
+		require.NoError(t, db.Model(channel).Update("key", fmt.Sprintf("sk-order-%d", i)).Error)
+	}
+	// The keys of the channels with these priorities, as sent upstream.
+	keysOf := func(priorities ...int) []string {
+		keys := make([]string, 0, len(priorities))
+		for _, priority := range priorities {
+			keys = append(keys, fmt.Sprintf("Bearer sk-order-%d", priority))
+		}
+		return keys
+	}
+	nextArrivals := func(count int) []string {
+		t.Helper()
+		keys := make([]string, 0, count)
+		for range count {
+			select {
+			case key := <-arrived:
+				keys = append(keys, key)
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "the probe sent fewer tests than expected", "got %v", keys)
+			}
+		}
+		return keys
+	}
+
+	answered := make(chan perfProbeAnswer, 1)
+	go func() { answered <- probePerfModel(t, user.Id, `{"model":"probe-order"}`) }()
+
+	assert.ElementsMatch(t, keysOf(5, 4, 3), nextArrivals(perfProbeParallel), "the highest priorities go first")
+	close(release)
+	assert.ElementsMatch(t, keysOf(2, 1, 0), nextArrivals(perfProbeParallel))
+	answer := <-answered
+	require.Equal(t, http.StatusOK, answer.status)
+	require.Len(t, answer.Data.Results, channelCount)
+	for _, result := range answer.Data.Results {
+		assert.True(t, result.Success, result.ChannelName)
+	}
+}
+
+// TestProbePerfMetricsModelAnswersWhileRecordingWaitsForTheDatabase: a test
+// whose recording waits for a busy database delays neither the probe's
+// answer at the deadline nor the report of its result; it reads as not
+// recorded, and nothing is recorded once the probe has answered.
+func TestProbePerfMetricsModelAnswersWhileRecordingWaitsForTheDatabase(t *testing.T) {
+	db, user, _ := setupPerfProbeTest(t, "probe-busy-db")
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	// The only database connection is taken by the upstream before it
+	// answers, so the test's recording waits for it.
+	sqlDB.SetMaxOpenConns(1)
+	held := make(chan *gorm.DB, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		held <- db.Begin()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid api key","type":"invalid_request_error","code":"invalid_api_key"}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	channel := addProbeChannel(t, db, "busy-db", upstream.URL, "probe-busy-db", nil, []string{"probe-default"})
+	previousTimeout := perfProbeTimeout
+	perfProbeTimeout = time.Second
+	t.Cleanup(func() { perfProbeTimeout = previousTimeout })
+
+	answered := make(chan perfProbeAnswer, 1)
+	go func() { answered <- probePerfModel(t, user.Id, `{"model":"probe-busy-db"}`) }()
+	var tx *gorm.DB
+	select {
+	case tx = <-held:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the probe sent no test")
+	}
+	var answer perfProbeAnswer
+	select {
+	case answer = <-answered:
+	case <-time.After(10 * time.Second):
+		tx.Rollback()
+		require.FailNow(t, "the probe did not answer while a recording waited for the database")
+	}
+	require.NoError(t, tx.Rollback().Error)
+
+	require.Equal(t, http.StatusOK, answer.status)
+	require.Len(t, answer.Data.Results, 1)
+	result := answer.Data.Results[0]
+	assert.Equal(t, channel.Id, result.ChannelID)
+	assert.False(t, result.Success)
+	assert.Contains(t, result.Message, "invalid api key")
+	assert.False(t, result.Recorded)
+	assert.Empty(t, perfGroupRates(t, "probe-busy-db"))
+}
+
 // TestChannelTestsFeedTheModelStatus: the channel page's test and the
 // scheduled test record their result in the model square's status when the
 // channel is enabled, and only then; the page's test clears this node's
 // summary cache.
 func TestChannelTestsFeedTheModelStatus(t *testing.T) {
-	db, user, _ := setupPerfProbeTest(t, "feed-manual", "feed-manual-off", "feed-health", "feed-health-off")
+	db, user, clock := setupPerfProbeTest(t, "feed-manual", "feed-manual-off", "feed-health", "feed-health-off", "feed-burst", "feed-burst-other", "feed-later")
 	const chatReply = `{"id":"chatcmpl-feed","object":"chat.completion","created":1,"model":"feed","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
 	okURL, _ := newProbeUpstream(t, http.StatusOK, chatReply)
 	testOnPage := func(channel *model.Channel, modelName string) {
@@ -2037,6 +2199,36 @@ func TestChannelTestsFeedTheModelStatus(t *testing.T) {
 	after, err := perfmetrics.QuerySummaryAllCached(6, nil, "feed-manual")
 	require.NoError(t, err)
 	assert.Contains(t, after.RecentSuccessSeries, "feed-manual", "the summary kept before the test was dropped")
+
+	// Tests within channelTestClearInterval of that clear (the page's batch
+	// test) leave the cache to one clear when the interval ends.
+	summaryOf := func(names ...string) perfmetrics.SummaryAllResult {
+		t.Helper()
+		summary, err := perfmetrics.QuerySummaryAllCached(6, nil, names...)
+		require.NoError(t, err)
+		return summary
+	}
+	burst := addProbeChannel(t, db, "burst", okURL, "feed-burst", nil, []string{"feed-default"})
+	burstOther := addProbeChannel(t, db, "burst-other", okURL, "feed-burst-other", nil, []string{"feed-default"})
+	cached := summaryOf("feed-burst", "feed-burst-other")
+	require.Empty(t, cached.RecentSuccessSeries)
+	*clock = clock.Add(time.Second)
+	testOnPage(burst, "feed-burst")
+	testOnPage(burstOther, "feed-burst-other")
+	assert.Equal(t, cached, summaryOf("feed-burst", "feed-burst-other"), "still answered from the cache")
+	require.Len(t, scheduledChannelTestClears, 1, "one clear for both tests")
+	assert.Equal(t, channelTestClearInterval-time.Second, scheduledChannelTestClears[0].wait)
+	scheduledChannelTestClears[0].run()
+	shown := summaryOf("feed-burst", "feed-burst-other")
+	assert.Contains(t, shown.RecentSuccessSeries, "feed-burst")
+	assert.Contains(t, shown.RecentSuccessSeries, "feed-burst-other")
+	// Once the interval has passed, a test clears at once again.
+	later := addProbeChannel(t, db, "later", okURL, "feed-later", nil, []string{"feed-default"})
+	require.Empty(t, summaryOf("feed-later").RecentSuccessSeries)
+	*clock = clock.Add(channelTestClearInterval)
+	testOnPage(later, "feed-later")
+	assert.Contains(t, summaryOf("feed-later").RecentSuccessSeries, "feed-later")
+	assert.Len(t, scheduledChannelTestClears, 1)
 
 	manualOff := addProbeChannel(t, db, "manual-off", okURL, "feed-manual-off", nil, []string{"feed-default"})
 	require.NoError(t, db.Model(manualOff).Update("status", common.ChannelStatusAutoDisabled).Error)

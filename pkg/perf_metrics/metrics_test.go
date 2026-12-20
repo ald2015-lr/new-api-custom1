@@ -127,35 +127,58 @@ func TestStatusSeriesWeightsMergedBuckets(t *testing.T) {
 }
 
 func TestClassifyChannelTestOutcome(t *testing.T) {
+	// A channel's status code mapping, applied as service.ResetStatusCode
+	// applies {"400":"503","500":"400"}.
+	mapping := func(upstream *types.NewAPIError) {
+		switch upstream.StatusCode {
+		case 400:
+			upstream.StatusCode = 503
+		case 500:
+			upstream.StatusCode = 400
+		}
+	}
 	for _, tc := range []struct {
-		name string
-		err  *types.NewAPIError
-		want Outcome
+		name    string
+		err     *types.NewAPIError
+		mapping func(*types.NewAPIError)
+		want    Outcome
 	}{
-		{"success", nil, OutcomeSuccess},
-		{"channel not selectable", types.NewError(errors.New("disabled"), types.ErrorCodeGetChannelFailed), OutcomeIgnored},
-		{"every key disabled", types.NewErrorWithStatusCode(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey, 500), OutcomeIgnored},
-		{"relay info", types.NewError(errors.New("bad"), types.ErrorCodeGenRelayInfoFailed), OutcomeIgnored},
-		{"marshal", types.NewError(errors.New("bad"), types.ErrorCodeJsonMarshalFailed), OutcomeIgnored},
-		{"model mapping", types.NewError(errors.New("bad"), types.ErrorCodeChannelModelMappedError), OutcomeIgnored},
-		{"conversion", types.NewErrorWithStatusCode(errors.New("bad"), types.ErrorCodeConvertRequestFailed, 400), OutcomeIgnored},
-		{"api type", types.NewError(errors.New("bad"), types.ErrorCodeInvalidApiType), OutcomeIgnored},
-		{"token count", types.NewError(errors.New("bad"), types.ErrorCodeCountTokenFailed), OutcomeIgnored},
-		{"unpriced model", types.NewError(errors.New("golden-unpriced"), types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(400)), OutcomeIgnored},
-		{"parameter override", types.NewError(errors.New("bad"), types.ErrorCodeChannelParamOverrideInvalid), OutcomeIgnored},
-		{"NovelAI key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeNovelAIKeyBusy, 429), OutcomeIgnored},
-		{"Gemini free key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeGeminiFreeKeyBusy, 429), OutcomeIgnored},
-		{"upstream 400", types.InitOpenAIError("golden_invalid", 400), OutcomeIgnored},
-		{"upstream invalid request", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: "bad"}, 422), OutcomeIgnored},
-		{"upstream 401", types.InitOpenAIError("invalid_api_key", 401), OutcomeFailure},
-		{"upstream 429", types.InitOpenAIError("rate_limit_exceeded", 429), OutcomeFailure},
-		{"upstream 500", types.InitOpenAIError("unknown", 500), OutcomeFailure},
-		{"connection failure", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), OutcomeFailure},
-		{"200 with an error member", types.NewOpenAIError(errors.New("upstream error: golden failure"), types.ErrorCodeBadResponseBody, 500), OutcomeFailure},
-		{"empty answer", types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), OutcomeFailure},
+		{"success", nil, nil, OutcomeSuccess},
+		{"channel not selectable", types.NewError(errors.New("disabled"), types.ErrorCodeGetChannelFailed), nil, OutcomeIgnored},
+		{"every key disabled", types.NewErrorWithStatusCode(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey, 500), nil, OutcomeIgnored},
+		{"relay info", types.NewError(errors.New("bad"), types.ErrorCodeGenRelayInfoFailed), nil, OutcomeIgnored},
+		{"marshal", types.NewError(errors.New("bad"), types.ErrorCodeJsonMarshalFailed), nil, OutcomeIgnored},
+		{"model mapping", types.NewError(errors.New("bad"), types.ErrorCodeChannelModelMappedError), nil, OutcomeIgnored},
+		{"conversion", types.NewErrorWithStatusCode(errors.New("bad"), types.ErrorCodeConvertRequestFailed, 400), nil, OutcomeIgnored},
+		{"api type", types.NewError(errors.New("bad"), types.ErrorCodeInvalidApiType), nil, OutcomeIgnored},
+		{"token count", types.NewError(errors.New("bad"), types.ErrorCodeCountTokenFailed), nil, OutcomeIgnored},
+		{"unpriced model", types.NewError(errors.New("golden-unpriced"), types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(400)), nil, OutcomeIgnored},
+		{"parameter override", types.NewError(errors.New("bad"), types.ErrorCodeChannelParamOverrideInvalid), nil, OutcomeIgnored},
+		{"NovelAI key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeNovelAIKeyBusy, 429), nil, OutcomeIgnored},
+		{"Gemini free key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeGeminiFreeKeyBusy, 429), nil, OutcomeIgnored},
+		{"upstream 400", types.InitOpenAIError("golden_invalid", 400), nil, OutcomeIgnored},
+		{"upstream invalid request", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: "bad"}, 422), nil, OutcomeIgnored},
+		{"upstream 401", types.InitOpenAIError("invalid_api_key", 401), nil, OutcomeFailure},
+		{"upstream 429", types.InitOpenAIError("rate_limit_exceeded", 429), nil, OutcomeFailure},
+		{"upstream 500", types.InitOpenAIError("unknown", 500), nil, OutcomeFailure},
+		{"connection failure", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), nil, OutcomeFailure},
+		{"200 with an error member", types.NewOpenAIError(errors.New("upstream error: golden failure"), types.ErrorCodeBadResponseBody, 500), nil, OutcomeFailure},
+		{"empty answer", types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), nil, OutcomeFailure},
+		// The relay classifies an upstream answer after the channel's mapping.
+		{"upstream 400 mapped to 503", types.InitOpenAIError("golden_invalid", 400), mapping, OutcomeFailure},
+		{"upstream 500 mapped to 400", types.InitOpenAIError("unknown", 500), mapping, OutcomeIgnored},
+		{"wrapped upstream 400 mapped to 503", types.NewOpenAIError(types.InitOpenAIError("golden_invalid", 400), types.ErrorCodeBadResponse, 500), mapping, OutcomeFailure},
+		{"connection failure is not mapped", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), mapping, OutcomeFailure},
+		{"unmapped status", types.InitOpenAIError("rate_limit_exceeded", 429), mapping, OutcomeFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, ClassifyChannelTestOutcome(tc.err))
+			if tc.err == nil {
+				assert.Equal(t, tc.want, ClassifyChannelTestOutcome(nil, tc.mapping))
+				return
+			}
+			status := rootAPIError(tc.err).StatusCode
+			assert.Equal(t, tc.want, ClassifyChannelTestOutcome(tc.err, tc.mapping))
+			assert.Equal(t, status, rootAPIError(tc.err).StatusCode, "the test's error keeps its status")
 		})
 	}
 }
@@ -338,8 +361,8 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.NotContains(t, string(encoded), "request_count")
 			assert.NotContains(t, string(encoded), "success_count")
 
-			flushHotBuckets()
-			flushHotBuckets()
+			flushHotBuckets(time.Now())
+			flushHotBuckets(time.Now())
 			after, err := Query(QueryParams{Model: "test-model", Hours: 24, AllowedGroups: groups})
 			require.NoError(t, err)
 			assert.Equal(t, before.Summary, after.Summary)
@@ -414,7 +437,7 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				denied, err := QuerySummaryAll(24, []string{}, "history-model", "history-hidden")
 				require.NoError(t, err)
 				assert.Empty(t, denied.RecentSuccessSeries)
-				flushHotBuckets()
+				flushHotBuckets(time.Now())
 				persisted, err := QuerySummaryAll(24, groups, "history-model", "history-hot")
 				require.NoError(t, err)
 				assert.Equal(t, points, persisted.RecentSuccessSeries["history-model"])
@@ -488,11 +511,15 @@ func TestFlushWritesEveryHotBucket(t *testing.T) {
 		t.Run(dialect.name, func(t *testing.T) {
 			usePerfTestDatabase(t, dialect.name, dialect.env)
 			groups := []string{"default"}
+			// Every flush judges which buckets have ended by the time the test
+			// began, so a period that ends while it runs cannot remove the
+			// bucket it records in.
+			now := time.Now()
 
 			Record(Sample{Model: "active", Group: "default", LatencyMs: 100, Success: true})
 			Record(Sample{Model: "active", Group: "default", LatencyMs: 100, Success: true})
 			Record(Sample{Model: "active", Group: "default", LatencyMs: 100})
-			flushHotBuckets()
+			flushHotBuckets(now)
 			assert.Equal(t, counters{requestCount: 3, successCount: 2, totalLatencyMs: 300}, storedTotals(t, "active", "default"))
 			remainder, held := hotTotals("active", "default")
 			assert.True(t, held, "the current bucket stays in memory")
@@ -505,36 +532,36 @@ func TestFlushWritesEveryHotBucket(t *testing.T) {
 				require.Len(t, summary.Models, 1)
 				assert.Equal(t, int64(4), summary.Models[0].RequestCount)
 				assert.Equal(t, 50.0, summary.Models[0].SuccessRate)
-				detail, err := Query(QueryParams{Model: "active", Hours: 1, AllowedGroups: groups})
+				detail, err := Query(QueryParams{Model: "active", Hours: 2, AllowedGroups: groups})
 				require.NoError(t, err)
 				require.NotNil(t, detail.Summary)
 				assert.Equal(t, 50.0, detail.Summary.SuccessRate)
 				assert.Equal(t, int64(300), detail.BucketSeconds)
-				flushHotBuckets()
+				flushHotBuckets(now)
 			}
 			assert.Equal(t, counters{requestCount: 4, successCount: 2, totalLatencyMs: 400}, storedTotals(t, "active", "default"))
 
 			// A failed write puts the counters back; the next flush writes them once.
 			Record(Sample{Model: "active", Group: "default", LatencyMs: 50, Success: true})
 			require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics", "perf_metrics_away"))
-			flushHotBuckets()
+			flushHotBuckets(now)
 			require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics_away", "perf_metrics"))
 			remainder, _ = hotTotals("active", "default")
 			assert.Equal(t, counters{requestCount: 1, successCount: 1, totalLatencyMs: 50}, remainder)
-			flushHotBuckets()
-			flushHotBuckets()
+			flushHotBuckets(now)
+			flushHotBuckets(now)
 			assert.Equal(t, counters{requestCount: 5, successCount: 3, totalLatencyMs: 450}, storedTotals(t, "active", "default"))
 
 			// An ended bucket: written, then removed once a flush finds it empty.
-			ended := bucketKey{model: "ended", group: "default", bucketTs: bucketStart(time.Now().Unix()) - 600}
+			ended := bucketKey{model: "ended", group: "default", bucketTs: bucketStart(now.Unix()) - 600}
 			addHotCounters(ended, counters{requestCount: 1, successCount: 1})
 			value, ok := hotBuckets.Load(ended)
 			require.True(t, ok)
 			stale := value.(*hotBucket)
-			flushHotBuckets()
+			flushHotBuckets(now)
 			_, ok = hotBuckets.Load(ended)
 			assert.True(t, ok, "kept until a flush finds it empty")
-			flushHotBuckets()
+			flushHotBuckets(now)
 			_, ok = hotBuckets.Load(ended)
 			assert.False(t, ok, "an ended, empty bucket leaves memory")
 			_, held = hotTotals("active", "default")
@@ -546,7 +573,7 @@ func TestFlushWritesEveryHotBucket(t *testing.T) {
 			value, ok = hotBuckets.Load(ended)
 			require.True(t, ok)
 			assert.NotSame(t, stale, value.(*hotBucket))
-			flushHotBuckets()
+			flushHotBuckets(now)
 			assert.Equal(t, counters{requestCount: 2, successCount: 1}, storedTotals(t, "ended", "default"))
 		})
 	}
@@ -585,7 +612,7 @@ func TestHotBucketReadingsStayConsistentDuringFlushes(t *testing.T) {
 					finished = true
 				default:
 				}
-				flushHotBuckets()
+				flushHotBuckets(time.Now())
 				stored := storedTotals(t, "busy", "default")
 				hot, _ := hotTotals("busy", "default")
 				require.LessOrEqual(t, hot.successCount, hot.requestCount)
@@ -593,7 +620,7 @@ func TestHotBucketReadingsStayConsistentDuringFlushes(t *testing.T) {
 				require.LessOrEqual(t, stored.requestCount+hot.requestCount, recorded.Load())
 				readings++
 			}
-			flushHotBuckets()
+			flushHotBuckets(time.Now())
 			t.Logf("readings during the writes: %d", readings)
 			assert.Equal(t, counters{requestCount: writers * samplesPerWriter, successCount: writers * samplesPerWriter / 2, totalLatencyMs: 10 * writers * samplesPerWriter},
 				storedTotals(t, "busy", "default"))

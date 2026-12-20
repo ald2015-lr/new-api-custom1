@@ -17,6 +17,8 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 
 	"github.com/gin-gonic/gin"
@@ -76,9 +78,51 @@ var (
 	// perfProbeFinished is when the last probe of each model ended, kept for
 	// perfProbeCooldown.
 	perfProbeFinished = map[string]time.Time{}
-	// perfProbeNow is the cooldown's clock; tests move it.
+	// perfProbeNow is the clock of the cooldown and of the summary cache
+	// clears after channel-page tests; tests move it.
 	perfProbeNow = time.Now
 )
+
+// channelTestClearInterval is the least time between two clears of this
+// node's summary cache after channel-page tests. The page's batch test sends
+// a test per model, several a second, and every clear makes each visitor of
+// the model square read the summary anew instead of sharing one reading.
+const channelTestClearInterval = 5 * time.Second
+
+var (
+	channelTestClearMu      sync.Mutex
+	channelTestClearedAt    time.Time
+	channelTestClearPending bool
+	// channelTestClearLater calls run after wait; tests call it when they
+	// choose.
+	channelTestClearLater = func(wait time.Duration, run func()) { time.AfterFunc(wait, run) }
+)
+
+// clearSummaryCacheAfterChannelTest shows a channel-page test's sample on
+// this node's model square: the summary cache is cleared at once, or, within
+// channelTestClearInterval of the last such clear, once when that interval
+// ends, for every test recorded meanwhile.
+func clearSummaryCacheAfterChannelTest() {
+	channelTestClearMu.Lock()
+	defer channelTestClearMu.Unlock()
+	if channelTestClearPending {
+		return
+	}
+	wait := channelTestClearInterval - perfProbeNow().Sub(channelTestClearedAt)
+	if wait <= 0 {
+		channelTestClearedAt = perfProbeNow()
+		perfmetrics.ClearSummaryCache()
+		return
+	}
+	channelTestClearPending = true
+	channelTestClearLater(wait, func() {
+		channelTestClearMu.Lock()
+		defer channelTestClearMu.Unlock()
+		channelTestClearPending = false
+		channelTestClearedAt = perfProbeNow()
+		perfmetrics.ClearSummaryCache()
+	})
+}
 
 // ProbePerfMetricsModel tests every enabled channel of a model once (at most
 // perfProbeMaxChannels), as the channel page's test with that model and the
@@ -228,19 +272,22 @@ func runPerfProbe(modelName string, channels []*model.Channel, testUserID int) (
 	for i, channel := range channels {
 		run.results[i] = perfProbeResult{ChannelID: channel.Id, ChannelName: channel.Name, Message: "Timed out", MessageKey: "Timed out"}
 	}
+	// A test starts only once it holds a slot, taken here in channel order,
+	// so the channels users are served by first are tested first and those
+	// left untested at the deadline are the last ones.
 	slots := make(chan struct{}, perfProbeParallel)
 	var tests sync.WaitGroup
 	for i, channel := range channels {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
 		tests.Go(func() {
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
 			defer func() { <-slots }()
-			if ctx.Err() == nil {
-				run.test(i, channel)
-			}
+			run.test(i, channel)
 		})
 	}
 	done := make(chan struct{})
@@ -260,7 +307,11 @@ func runPerfProbe(modelName string, channels []*model.Channel, testUserID int) (
 
 // test runs the channel test of channels[i] and keeps its result, unless the
 // probe answered already. A failure once the deadline passed stays timed
-// out, and nothing is recorded after it. A panic in the relay pipeline is
+// out, and nothing is recorded after it. The result is kept before the
+// database is asked where to record it, and that lookup holds no lock, so
+// a slow database delays neither the answer nor the other tests; a result
+// whose recording was not done when the probe answered reads as not
+// recorded, and is not recorded later. A panic in the relay pipeline is
 // logged and reported, outside gin's recovery.
 func (p *perfProbeRun) test(i int, channel *model.Channel) {
 	defer func() {
@@ -277,11 +328,6 @@ func (p *perfProbeRun) test(i int, channel *model.Channel) {
 	started := time.Now()
 	tested := testChannel(p.ctx, channel, p.userID, p.model, "", shouldUseStreamForAutomaticChannelTest(channel))
 	latencyMs := time.Since(started).Milliseconds()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return
-	}
 	result := perfProbeResult{ChannelID: channel.Id, ChannelName: channel.Name, LatencyMs: latencyMs,
 		Success: tested.localErr == nil && tested.newAPIError == nil}
 	if !result.Success {
@@ -305,42 +351,76 @@ func (p *perfProbeRun) test(i int, channel *model.Channel) {
 			result.MessageKey, result.MessageParams = message.Key, message.Params
 		}
 	}
-	if p.ctx.Err() == nil && recordChannelTestPerf(channel, tested, latencyMs) {
-		result.Recorded = true
-		p.recorded++
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
 	}
 	p.results[i] = result
+	p.mu.Unlock()
+	if p.ctx.Err() != nil {
+		return
+	}
+	samples := channelTestPerfSamples(channel, tested, latencyMs)
+	if len(samples) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.ctx.Err() != nil {
+		return
+	}
+	for _, sample := range samples {
+		perfmetrics.Record(sample)
+	}
+	p.results[i].Recorded = true
+	p.recorded++
 }
 
 // recordChannelTestPerf records a channel test in the model square's status
-// of the tested model, once for each group whose ability for it is enabled
-// on the channel, and reports whether it did. A test is recorded as a relay
-// request is: only latency (a test's short answer would distort the
-// throughput), and nothing for a test that never sent its request, an
-// upstream's business rejection, or a NovelAI test, which reads the account
-// instead of using the model. Callers leave out tests their own context
-// stopped: the canceled request reads as a connection failure.
+// (see channelTestPerfSamples) and reports whether it did.
 func recordChannelTestPerf(channel *model.Channel, result testResult, latencyMs int64) bool {
+	samples := channelTestPerfSamples(channel, result, latencyMs)
+	for _, sample := range samples {
+		perfmetrics.Record(sample)
+	}
+	return len(samples) > 0
+}
+
+// channelTestPerfSamples returns what a channel test adds to the model
+// square's status of the tested model: one sample for each group whose
+// ability for it is enabled on the channel, none if it adds nothing. A test
+// counts as a relay request does: only latency (a test's short answer would
+// distort the throughput), classified on the upstream's status after the
+// channel's status code mapping, and nothing for a test that never sent its
+// request, an upstream's business rejection, or a NovelAI test, which reads
+// the account instead of using the model. Callers leave out tests their own
+// context stopped: the canceled request reads as a connection failure.
+func channelTestPerfSamples(channel *model.Channel, result testResult, latencyMs int64) []perfmetrics.Sample {
 	if !perf_metrics_setting.GetSetting().Enabled || result.context == nil || channel.Type == constant.ChannelTypeNovelAI {
-		return false
+		return nil
 	}
 	if result.newAPIError == nil && result.localErr != nil {
-		return false
+		return nil
 	}
-	outcome := perfmetrics.ClassifyChannelTestOutcome(result.newAPIError)
+	statusCodeMapping := channel.GetStatusCodeMapping()
+	outcome := perfmetrics.ClassifyChannelTestOutcome(result.newAPIError, func(upstream *types.NewAPIError) {
+		service.ResetStatusCode(upstream, statusCodeMapping)
+	})
 	if outcome == perfmetrics.OutcomeIgnored {
-		return false
+		return nil
 	}
 	modelName := common.GetContextKeyString(result.context, constant.ContextKeyOriginalModel)
 	if modelName == "" {
-		return false
+		return nil
 	}
 	groups, err := model.GetEnabledAbilityGroups(channel.Id, modelName)
-	if err != nil || len(groups) == 0 {
-		return false
+	if err != nil {
+		return nil
 	}
+	samples := make([]perfmetrics.Sample, 0, len(groups))
 	for _, group := range groups {
-		perfmetrics.Record(perfmetrics.Sample{Model: modelName, Group: group, LatencyMs: latencyMs, Success: outcome == perfmetrics.OutcomeSuccess})
+		samples = append(samples, perfmetrics.Sample{Model: modelName, Group: group, LatencyMs: latencyMs, Success: outcome == perfmetrics.OutcomeSuccess})
 	}
-	return true
+	return samples
 }

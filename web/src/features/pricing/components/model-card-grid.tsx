@@ -88,8 +88,9 @@ const PERF_SUMMARY_REFRESH_MS = 60 * 1000
 
 /**
  * The recent summary with the status series of every given model, asked in
- * batches the server accepts. Each batch returns the same model summaries, so
- * only the series are merged.
+ * batches the server accepts. A batch summarizes the models it names over
+ * their own status bars and every other model over the window, so each
+ * model's summary and series come from the batch that named it.
  */
 async function fetchRecentPerfSummary(
   names: readonly string[]
@@ -106,10 +107,20 @@ async function fetchRecentPerfSummary(
     )
   )
   if (rest.length === 0) return first
+  const models = new Map(
+    (first.data?.models ?? []).map((summary) => [summary.model_name, summary])
+  )
+  rest.forEach((result, index) => {
+    const named = new Set(batches[index + 1])
+    for (const summary of result.data?.models ?? []) {
+      if (named.has(summary.model_name)) models.set(summary.model_name, summary)
+    }
+  })
   return {
     ...first,
     data: {
       ...first.data,
+      models: [...models.values()],
       recent_success_series: Object.assign(
         {},
         first.data?.recent_success_series,
@@ -162,7 +173,9 @@ export const ModelCardGrid = memo(function ModelCardGrid(
     staleTime: PERF_SUMMARY_REFRESH_MS,
     refetchInterval: PERF_SUMMARY_REFRESH_MS,
     retry: false,
-    meta: { errorPage: false },
+    // A background refresh that fails keeps the bars it had, and badges
+    // without data show "—"; a toast every minute would only be noise.
+    meta: { errorPage: false, errorToast: false },
   })
 
   const priceOptions = useMemo(

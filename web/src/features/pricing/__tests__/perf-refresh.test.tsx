@@ -19,9 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { createAppQueryClient } from '@/lib/query-client'
 
 import { ModelCardGrid } from '../components/model-card-grid'
 import { ModelDetailsPerformance } from '../components/model-details-performance'
@@ -72,6 +74,7 @@ it('asks the card summary of the last 6 hours again every minute while the page 
   expect(callsTo('/api/perf-metrics/summary')[0][1]).toEqual({
     params: { hours: 6, recent_model: ['example-model'] },
     paramsSerializer: { indexes: null },
+    disableDuplicate: true,
   })
 
   await act(() => vi.advanceTimersByTimeAsync(60_000))
@@ -94,4 +97,52 @@ it('reads the drawer metrics again every minute while the drawer is open', async
   await act(() => vi.advanceTimersByTimeAsync(60_000))
 
   await waitFor(() => expect(callsTo('/api/perf-metrics')).toHaveLength(2))
+})
+
+it('shows no toast when a minute refresh of the card summary fails', async () => {
+  const toastError = vi.spyOn(toast, 'error').mockReturnValue('toast')
+  client = createAppQueryClient()
+  vi.spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: { success: true, data: { models: [], bucket_seconds: 300 } },
+    })
+    .mockRejectedValue(new Error('Network Error'))
+  renderWithClient(<ModelCardGrid models={[model]} onModelClick={vi.fn()} />)
+  await waitFor(() =>
+    expect(callsTo('/api/perf-metrics/summary')).toHaveLength(1)
+  )
+
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+
+  await waitFor(() =>
+    expect(
+      client.getQueryState(['perf-metrics-summary', 6, ['example-model']])
+        ?.status
+    ).toBe('error')
+  )
+  expect(toastError).not.toHaveBeenCalled()
+})
+
+it('shows no toast when a minute refresh of the drawer metrics fails', async () => {
+  const toastError = vi.spyOn(toast, 'error').mockReturnValue('toast')
+  client = createAppQueryClient()
+  vi.spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: { model_name: 'example-model', groups: [], summary: null },
+      },
+    })
+    .mockRejectedValue(new Error('Network Error'))
+  renderWithClient(<ModelDetailsPerformance model={model} />)
+  await waitFor(() => expect(callsTo('/api/perf-metrics')).toHaveLength(1))
+
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+
+  await waitFor(() =>
+    expect(
+      client.getQueryState(['perf-metrics', 'example-model'])?.status
+    ).toBe('error')
+  )
+  expect(toastError).not.toHaveBeenCalled()
 })

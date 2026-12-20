@@ -17,7 +17,7 @@ func flushLoop() {
 		if !setting.Enabled {
 			continue
 		}
-		flushHotBuckets()
+		flushHotBuckets(time.Now())
 		cleanupExpiredMetrics(setting.RetentionDays)
 	}
 }
@@ -27,10 +27,10 @@ func flushLoop() {
 // flush interval and a restart loses at most one interval. Each bucket's
 // counters leave memory before they are written, and readers read the
 // database before memory, so a reading never counts a batch twice. A bucket
-// whose period has ended and that had nothing to write leaves memory. A
-// failed write puts its counters back for the next flush.
-func flushHotBuckets() {
-	currentBucket := bucketStart(time.Now().Unix())
+// whose period had ended at now and that had nothing to write leaves memory.
+// A failed write puts its counters back for the next flush.
+func flushHotBuckets(now time.Time) {
+	currentBucket := bucketStart(now.Unix())
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)
 		drained := value.(*hotBucket).drain(k, k.bucketTs < currentBucket)

@@ -105,9 +105,12 @@ var channelTestLocalCodes = []types.ErrorCode{
 // is, so an upstream's business rejection (a 400 answer, an
 // invalid_request_error) is not a sample either, while credential, rate
 // limit, server and connection failures and unusable answers are failures.
-// The caller leaves out tests that never reached the channel and tests
-// stopped by their own context.
-func ClassifyChannelTestOutcome(apiErr *types.NewAPIError) Outcome {
+// The relay classifies an upstream's answer after the channel's status code
+// mapping, so resetStatusCode, when set, applies that mapping (to a copy) as
+// the relay does; a connection failure, which the relay does not map, keeps
+// its status. The caller leaves out tests that never reached the channel and
+// tests stopped by their own context.
+func ClassifyChannelTestOutcome(apiErr *types.NewAPIError, resetStatusCode func(*types.NewAPIError)) Outcome {
 	if apiErr == nil {
 		return OutcomeSuccess
 	}
@@ -116,7 +119,13 @@ func ClassifyChannelTestOutcome(apiErr *types.NewAPIError) Outcome {
 	if local && slices.Contains(channelTestLocalCodes, root.GetErrorCode()) {
 		return OutcomeIgnored
 	}
-	return classifyFailure(local, string(root.GetErrorCode()), root.ToOpenAIError().Type, root.StatusCode)
+	status := root.StatusCode
+	if resetStatusCode != nil && root.GetErrorCode() != types.ErrorCodeDoRequestFailed {
+		mapped := *root
+		resetStatusCode(&mapped)
+		status = mapped.StatusCode
+	}
+	return classifyFailure(local, string(root.GetErrorCode()), root.ToOpenAIError().Type, status)
 }
 
 // rootAPIError follows host wrappers back to the error that describes what

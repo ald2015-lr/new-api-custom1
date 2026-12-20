@@ -304,6 +304,50 @@ describe('one-click model probe', () => {
     await waitFor(() => expect(metricsReads()).toBe(2))
   })
 
+  it('reads the drawer metrics anew after a probe while a minute read sent before it is under way', async () => {
+    // The real request layer, which merges identical requests under way.
+    vi.mocked(api.get).mockRestore()
+    const originalAdapter = api.defaults.adapter
+    const answers: ((data: PerformanceMetricsData) => void)[] = []
+    let reads = 0
+    api.defaults.adapter = async (config) => {
+      if (config.url !== '/api/perf-metrics') {
+        throw new Error(`unexpected ${config.url}`)
+      }
+      reads += 1
+      const data =
+        reads === 1
+          ? NO_METRICS
+          : await new Promise<PerformanceMetricsData>((resolve) => {
+              answers.push(resolve)
+            })
+      return { data, status: 200, statusText: 'OK', headers: {}, config }
+    }
+    try {
+      vi.spyOn(api, 'post').mockResolvedValue({ data: PROBE_ANSWER })
+      const user = renderPerformance(ROOT)
+      const button = await screen.findByRole('button', { name: 'Check now' })
+      await waitFor(() =>
+        expect(client.getQueryState(['perf-metrics', MODEL])?.status).toBe(
+          'success'
+        )
+      )
+      // The minute read starts and has not answered when the probe does.
+      void client.refetchQueries({ queryKey: ['perf-metrics', MODEL] })
+      await waitFor(() => expect(answers).toHaveLength(1))
+
+      await user.click(button)
+      await screen.findByText('1 of 4 channels succeeded')
+
+      await waitFor(() => expect(answers).toHaveLength(2))
+      answers[0](NO_METRICS)
+      answers[1](RECORDED_METRICS)
+      expect(await screen.findByText('Per-group performance')).toBeVisible()
+    } finally {
+      api.defaults.adapter = originalAdapter
+    }
+  })
+
   it('keeps the results on screen when the first data of the model arrives after the probe', async () => {
     metricsAnswers = [NO_METRICS, RECORDED_METRICS]
     vi.spyOn(api, 'post').mockResolvedValue({ data: PROBE_ANSWER })

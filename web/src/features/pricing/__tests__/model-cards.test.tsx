@@ -247,6 +247,7 @@ describe('model cards', () => {
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
       params: { hours: 6, recent_model: ['active-model', 'idle-model'] },
       paramsSerializer: { indexes: null },
+      disableDuplicate: true,
     })
     const [active, idle] = screen.getAllByLabelText(
       'Recent performance metrics'
@@ -629,6 +630,7 @@ describe('model cards', () => {
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
       params: { hours: 6, recent_model: ['example-model'] },
       paramsSerializer: { indexes: null },
+      disableDuplicate: true,
     })
     expect(
       within(screen.getByLabelText('Recent performance metrics')).getAllByText(
@@ -661,6 +663,7 @@ describe('model cards', () => {
         recent_model: models.slice(0, 20).map((model) => model.model_name),
       },
       paramsSerializer: { indexes: null },
+      disableDuplicate: true,
     })
     await user.click(screen.getByRole('button', { name: 'Next page' }))
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(1)
@@ -668,6 +671,7 @@ describe('model cards', () => {
     expect(request).toHaveBeenLastCalledWith('/api/perf-metrics/summary', {
       params: { hours: 6, recent_model: ['model-21'] },
       paramsSerializer: { indexes: null },
+      disableDuplicate: true,
     })
     expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Previous page' }))
@@ -705,11 +709,80 @@ describe('model cards', () => {
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
       params: { hours: 6, recent_model: names.slice(0, 50) },
       paramsSerializer: { indexes: null },
+      disableDuplicate: true,
     })
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
       params: { hours: 6, recent_model: names.slice(50) },
       paramsSerializer: { indexes: null },
+      disableDuplicate: true,
     })
+  })
+
+  it('takes each variant summary from the batch that named it when a family page needs two batches', async () => {
+    // 20 families of 3 variants: names 51 to 60 go in the second batch.
+    const models = Array.from({ length: 20 }, (_, family) =>
+      ['', '-thinking', '-nothinking'].map((suffix, variant) =>
+        pricingModel({
+          id: family * 3 + variant + 1,
+          model_name: `family-${family}${suffix}`,
+        })
+      )
+    ).flat()
+    const families = familiesOf(models, LEGACY)
+    const summary = (model_name: string, success_rate: number) => ({
+      model_name,
+      success_rate,
+      avg_latency_ms: 1200,
+      avg_tps: 40,
+    })
+    const series = [{ ts: 1789387200, success_rate: 100 }]
+    vi.spyOn(api, 'get').mockImplementation(async (_url, config) => {
+      const params = config?.params as { recent_model?: string[] } | undefined
+      const named = params?.recent_model ?? []
+      if (named.includes('family-0')) {
+        // The window's figure of a model the first batch did not name.
+        return {
+          data: {
+            success: true,
+            data: { models: [summary('family-19', 40)], bucket_seconds: 300 },
+          },
+        }
+      }
+      return {
+        data: {
+          success: true,
+          data: {
+            // Over their own bars; family-18-thinking had no traffic in the
+            // window, so only the batch naming it summarizes it.
+            models: [
+              summary('family-19', 97.5),
+              summary('family-18-thinking', 88),
+            ],
+            recent_success_series: {
+              'family-19': series,
+              'family-18-thinking': series,
+            },
+            bucket_seconds: 300,
+          },
+        },
+      }
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelCardGrid
+          models={models}
+          families={families}
+          onModelClick={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+
+    const cardOf = (title: string) =>
+      screen
+        .getByRole('heading', { name: title })
+        .closest<HTMLElement>('[data-slot="card"]') as HTMLElement
+    expect(await within(cardOf('family-19')).findByText('97.50%')).toBeVisible()
+    expect(within(cardOf('family-18')).getByText('88.00%')).toBeVisible()
   })
 
   it('switches the card grid to three columns at the xl breakpoint instead of 2xl', () => {

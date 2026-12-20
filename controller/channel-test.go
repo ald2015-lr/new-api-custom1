@@ -22,7 +22,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/novelai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -1057,9 +1056,9 @@ func TestChannel(c *gin.Context) {
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	milliseconds := time.Since(tik).Milliseconds()
 	// The test of an enabled channel is a sample of the model square's status,
-	// shown at once on this node.
+	// shown on this node within seconds.
 	if channel.Status == common.ChannelStatusEnabled && requestCtx.Err() == nil && recordChannelTestPerf(channel, result, milliseconds) {
-		perfmetrics.ClearSummaryCache()
+		clearSummaryCacheAfterChannelTest()
 	}
 	// A failure that is a web console message (a NovelAI account error) also
 	// carries message_key and message_params, which the console translates.

@@ -135,7 +135,9 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
     staleTime: 60 * 1000,
     // New traffic, channel tests and probes show up while the drawer is open.
     refetchInterval: 60 * 1000,
-    meta: { errorPage: false },
+    // Optional and read every minute: a failure leaves the metrics shown (or
+    // the "not yet available" note) instead of a toast each minute.
+    meta: { errorPage: false, errorToast: false },
   })
   const bucketSeconds = normalizeBucketSeconds(
     metricsQuery.data?.data.bucket_seconds

@@ -114,6 +114,18 @@ export function LatencyTrendChart(props: {
       group: point.group,
       ttft: point.ttft_ms,
     }))
+    // The same title and line whether the pointer is on a point (mark) or
+    // anywhere over its time (dimension, VChart's default title being the raw
+    // timestamp).
+    const tooltipPattern = {
+      title: { value: (d: { time: string }) => formatTimeLabel(d.time) },
+      content: [
+        {
+          key: t('Average TTFT'),
+          value: (d: { ttft: number }) => `${Math.round(d.ttft)} ms`,
+        },
+      ],
+    }
     return {
       type: 'line' as const,
       data: [{ id: 'latency', values: data }],
@@ -129,17 +141,7 @@ export function LatencyTrendChart(props: {
         style: { lineWidth: 2 },
       },
       legends: { visible: false },
-      tooltip: {
-        mark: {
-          title: { value: (d: { time: string }) => formatTimeLabel(d.time) },
-          content: [
-            {
-              key: t('Average TTFT'),
-              value: (d: { ttft: number }) => `${Math.round(d.ttft)} ms`,
-            },
-          ],
-        },
-      },
+      tooltip: { mark: tooltipPattern, dimension: tooltipPattern },
       axes: [
         {
           orient: 'bottom',
