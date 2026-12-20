@@ -41,7 +41,8 @@ For commercial licensing, please contact support@quantumnous.com
  * localePreloadScript), so it is ES5 and uses no imports or outer names.
  *
  * Mirrors i18next 26 with i18next-browser-languagedetector 8 as configured
- * in src/i18n/config.ts: the candidates are the saved language, then every
+ * in src/i18n/config.ts: the candidates are the saved language (read only
+ * when storage can be written to, as the detector does), then every
  * navigator language; each goes through the app's convertDetectedLanguage
  * (any `zh*` becomes `zhCN`, or `zhTW` for Traditional Chinese). The first
  * candidate that is exactly a supported code wins; failing that, the first
@@ -57,10 +58,15 @@ For commercial licensing, please contact support@quantumnous.com
 function preloadDetectedLocale(files, supported, storageKey) {
   var candidates = []
   try {
-    var saved = window.localStorage.getItem(storageKey)
+    // The detector reads the saved language only from storage it can write
+    // to (it tries a test key first), so a full or blocked storage is skipped.
+    var storage = window.localStorage
+    storage.setItem('i18next.translate.boo', 'foo')
+    storage.removeItem('i18next.translate.boo')
+    var saved = storage.getItem(storageKey)
     if (saved) candidates.push(saved)
   } catch (_error) {
-    // Storage can be blocked; i18next then skips it too.
+    // Skipped, as above.
   }
   var nav = window.navigator || {}
   var languages = nav.languages || []

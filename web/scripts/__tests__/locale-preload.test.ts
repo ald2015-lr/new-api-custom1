@@ -16,8 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { createRequire } from 'node:module'
+
 import i18next from 'i18next'
-import LanguageDetector from 'i18next-browser-languagedetector'
+import type LanguageDetector from 'i18next-browser-languagedetector'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import {
@@ -78,10 +80,23 @@ function runPreloadScript() {
   }))
 }
 
+const require = createRequire(import.meta.url)
+
+/**
+ * The detector as a new page load gets it: it tests once whether storage can
+ * be written and keeps the answer in the module, so each call loads a fresh
+ * copy of the module.
+ */
+function freshLanguageDetector(): typeof LanguageDetector {
+  const path = require.resolve('i18next-browser-languagedetector')
+  delete require.cache[path]
+  return require(path) as typeof LanguageDetector
+}
+
 /** The language the app's i18next setup picks in the same browser state. */
 async function appLanguage(): Promise<string> {
   const instance = i18next.createInstance()
-  await instance.use(LanguageDetector).init({
+  await instance.use(freshLanguageDetector()).init({
     resources: { en: { translation: { Hello: 'Hello' } } },
     partialBundledLanguages: true,
     fallbackLng: 'en',
@@ -145,6 +160,21 @@ describe('locale preload script', () => {
     const links = runPreloadScript()
 
     expect(expected).toBe('fr')
+    expect(links.map((link) => link.href)).toEqual([FILES.fr])
+  })
+
+  test('storage that can be read but not written (full) preloads the browser language, as i18next then skips the saved one', async () => {
+    browser.localStorage.setItem('i18nextLng', 'zhCN')
+    setBrowserLanguages(['fr-FR'])
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw Object.assign(new Error('The quota has been exceeded.'), {
+        name: 'QuotaExceededError',
+      })
+    })
+
+    const links = runPreloadScript()
+
+    expect(await appLanguage()).toBe('fr')
     expect(links.map((link) => link.href)).toEqual([FILES.fr])
   })
 
