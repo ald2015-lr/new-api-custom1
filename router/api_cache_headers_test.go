@@ -265,9 +265,9 @@ func TestDashboardResponsesEchoTheAuthenticatedUser(t *testing.T) {
 	assert.Equal(t, []string{strconv.Itoa(userID)}, tokens.Header().Values(middleware.AuthUserIDHeader))
 	assertNoSharedCache(t, tokens, "GET /api/token/")
 
-	// Public content that shared caches may keep never names the user who
-	// asked for it, or every other visitor's console would refuse it.
-	for _, path := range []string{"/api/status", "/api/notice/popup"} {
+	// Public answers never name the user who asked for them, or every other
+	// visitor's console would refuse a copy a cache kept anyway.
+	for _, path := range []string{"/api/status", "/api/notice/popup", "/api/notice/popup/state"} {
 		public := cacheHeaderRequest(engine, http.MethodGet, path, bearer)
 		require.Equal(t, http.StatusOK, public.Code, path)
 		assert.Empty(t, public.Header().Values(middleware.AuthUserIDHeader), path)
@@ -294,12 +294,18 @@ func TestDashboardResponsesEchoTheAuthenticatedUser(t *testing.T) {
 	assert.Equal(t, http.StatusUnauthorized, refused.Code)
 	relay := cacheHeaderRequest(engine, http.MethodGet, "/dashboard/billing/usage", map[string]string{"Authorization": "Bearer sk-echorelaykey"})
 	assert.Equal(t, http.StatusOK, relay.Code, relay.Body.String())
+	// Open pages poll the popup state at one URL, so unlike the popup content
+	// it is never stored or revalidated by a shared cache, with or without a
+	// credential (TestPerUserResponsesForbidSharedCaches covers visitors).
+	popupState := cacheHeaderRequest(engine, http.MethodGet, "/api/notice/popup/state", bearer)
 	for name, response := range map[string]*httptest.ResponseRecorder{
-		"refused credential": refused,
-		"anonymous status":   cacheHeaderRequest(engine, http.MethodGet, "/api/status", nil),
-		"relay key":          relay,
+		"refused credential":       refused,
+		"anonymous status":         cacheHeaderRequest(engine, http.MethodGet, "/api/status", nil),
+		"popup state with a token": popupState,
+		"relay key":                relay,
 	} {
 		assert.Empty(t, response.Header().Values(middleware.AuthUserIDHeader), name)
 		assertNoSharedCache(t, response, name)
 	}
+	assert.Empty(t, popupState.Header().Values("ETag"))
 }
