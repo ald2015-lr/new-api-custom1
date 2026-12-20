@@ -293,6 +293,25 @@ export function useNoticePopupGate(): NoticePopupGate {
               gcTime: Infinity,
               meta: { ...statusQueryOptions.meta, errorToast: false },
             })
+            .finally(() => {
+              // A fetch leaves the options it was given on the query, and a
+              // later invalidation refetches with them: put the usual ones
+              // back so that one's failure still shows its toast.
+              queryClient
+                .getQueryCache()
+                .get<
+                  StatusData | null,
+                  Error,
+                  StatusData | null,
+                  typeof STATUS_QUERY_KEY
+                >(STATUS_QUERY_HASH)
+                ?.setOptions(
+                  queryClient.defaultQueryOptions({
+                    ...statusQueryOptions,
+                    gcTime: Infinity,
+                  })
+                )
+            })
             .catch(() => {
               /* No status, no change; the next check asks again. */
             })

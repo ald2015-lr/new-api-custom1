@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
+import {
+  QueryClientProvider,
+  QueryObserver,
+  type QueryClient,
+} from '@tanstack/react-query'
 import {
   createMemoryHistory,
   createRootRoute,
@@ -33,7 +37,7 @@ import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 import { loadMarkdown } from '@/components/markdown-loader'
 import { api } from '@/lib/api'
 import { createAppQueryClient } from '@/lib/query-client'
-import { STATUS_QUERY_KEY } from '@/lib/status-query'
+import { STATUS_QUERY_KEY, statusQueryOptions } from '@/lib/status-query'
 import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 import { useNotificationStore } from '@/stores/notification-store'
 
@@ -887,6 +891,36 @@ test('a status refetch after a changed check that fails shows no toast', async (
   await act(async () => {})
   expect(requestsTo('/api/status')).toHaveLength(2)
   expect(toastError).not.toHaveBeenCalled()
+})
+
+test('a later invalidation of the status that fails still shows its toast after a check refetched it', async () => {
+  const toastError = vi.spyOn(toast, 'error')
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+  // A page using the status, as a settings page does.
+  const observer = new QueryObserver(client, statusQueryOptions)
+  const unsubscribe = observer.subscribe(() => {})
+
+  // A check sees a publish and refetches the status silently.
+  stateReply = async () => ({
+    data: { success: true, data: LIVE_STATUS.notice_popup },
+  })
+  status = LIVE_STATUS
+  await nextCheck()
+  await waitFor(() => expect(requestsTo('/api/status')).toHaveLength(2))
+  await act(async () => {})
+
+  // Then something else (a settings save) invalidates it, and that fails.
+  statusReply = async () => {
+    throw badGateway()
+  }
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
+  })
+
+  await waitFor(() => expect(toastError).toHaveBeenCalled())
+  unsubscribe()
 })
 
 test('a page whose clock is set back an hour keeps checking once a minute', async () => {
