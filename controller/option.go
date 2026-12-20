@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -536,6 +537,13 @@ func UpdateOption(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+	case "perf_metrics_setting.status_window_hours":
+		hours, parseErr := perf_metrics_setting.ParseStatusWindowHours(option.Value.(string))
+		if parseErr != nil {
+			common.ApiError(c, parseErr)
+			return
+		}
+		option.Value = strconv.Itoa(hours)
 	case operation_setting.ToolPriceOptionKey:
 		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
 		if err != nil {

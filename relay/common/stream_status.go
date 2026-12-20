@@ -35,6 +35,11 @@ const (
 
 const maxStreamErrorEntries = 20
 
+// StreamInterruptedErrorCode marks a stream the upstream cut before its
+// terminal event (see helper.ReportStreamInterruption); perf_metrics tells it
+// from an error event the upstream sent itself.
+const StreamInterruptedErrorCode = "upstream_stream_interrupted"
+
 type StreamErrorEntry struct {
 	Message   string
 	Timestamp time.Time
@@ -55,6 +60,7 @@ type StreamStatus struct {
 	errorStatus      int
 	incompleteReason string
 	expectsTerminal  bool
+	gatewayFailure   bool
 }
 
 // StreamOutcome holds classification facts only; upstream messages never
@@ -68,6 +74,11 @@ type StreamOutcome struct {
 	ErrorType        string
 	ErrorStatus      int
 	IncompleteReason string
+	// GatewayFailure: the failure was raised by the gateway itself while
+	// relaying the stream (MarkGatewayFailed), not sent by the upstream as an
+	// error event. An upstream that is another new-api also sends errors of
+	// type new_api_error, so the type cannot tell the two apart.
+	GatewayFailure bool
 }
 
 func NewStreamStatus() *StreamStatus {
@@ -137,15 +148,27 @@ func (s *StreamStatus) markTerminal(outcome ResponseOutcome, incompleteReason st
 	s.incompleteReason = incompleteReason
 }
 
-// MarkFailed records a protocol failure. Empty details never erase details
-// recorded earlier, so a bare error envelope keeps the structured error.
+// MarkFailed records a protocol failure the upstream reported. Empty details
+// never erase details recorded earlier, so a bare error envelope keeps the
+// structured error.
 func (s *StreamStatus) MarkFailed(code, errorType string, status int) {
+	s.markFailed(code, errorType, status, false)
+}
+
+// MarkGatewayFailed is MarkFailed for an error the gateway raised itself while
+// relaying the stream, such as an event it could not parse.
+func (s *StreamStatus) MarkGatewayFailed(code, errorType string, status int) {
+	s.markFailed(code, errorType, status, true)
+}
+
+func (s *StreamStatus) markFailed(code, errorType string, status int, gateway bool) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.response = ResponseOutcomeFailed
+	s.gatewayFailure = gateway
 	if code != "" {
 		s.errorCode = code
 	}
@@ -185,6 +208,7 @@ func (s *StreamStatus) OutcomeSnapshot() StreamOutcome {
 		ErrorType:        s.errorType,
 		ErrorStatus:      s.errorStatus,
 		IncompleteReason: s.incompleteReason,
+		GatewayFailure:   s.gatewayFailure,
 	}
 }
 
@@ -211,7 +235,8 @@ func (s *StreamStatus) TotalErrorCount() int {
 // terminal event ended without one. A response that reached any terminal
 // outcome is not interrupted (a failure already carries its own error and
 // incomplete is a legitimate end such as max_tokens), and neither is a stream
-// whose client went away. perf_metrics counts the same streams as failures.
+// whose client went away. perf_metrics counts such a stream as a success when
+// the upstream had sent data before it was cut, and as a failure otherwise.
 func (s *StreamStatus) Interrupted() bool {
 	if s == nil {
 		return false

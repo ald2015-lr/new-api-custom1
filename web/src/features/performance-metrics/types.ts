@@ -77,6 +77,8 @@ export type PerfSummaryAllData = {
     recent_success_series?: Record<string, SuccessRatePoint[]>
     /** Size of one status point in seconds (60, 300 or 3600); older servers omit it. */
     bucket_seconds?: number
+    /** Hours the status series cover (1–168); older servers omit it. */
+    status_window_hours?: number
   }
 }
 
@@ -94,6 +96,11 @@ export type PerfProbeResult = {
   message_params?: Record<string, unknown>
   /** Whether the test counted in the model's status. */
   recorded: boolean
+  /**
+   * How the status counts it: true also for a failed test whose upstream
+   * answered with a rejection such as a 400. Missing from older servers.
+   */
+  counts_as_success?: boolean
 }
 
 export type PerfProbeResponse = {

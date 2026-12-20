@@ -7935,7 +7935,6 @@
     "Succeeded": "成功",
     "Success": "成功",
     "Success rate": "成功率",
-    "Success rate excludes business rejections and includes the current partial hour.": "成功率は業務上の拒否を除外し、現在進行中の時間帯を含みます。",
     "Successful logins": "ログイン成功",
     "Successful requests allowed per period. 0 = unlimited.": "期間あたりに許可される成功リクエスト数。0 = 無制限。",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "定期または一括テストの成功後、自動無効化されたチャネルを復旧できます。手動で無効にしたチャネルは復旧しません。",
@@ -9811,8 +9810,11 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
     "Zoom": "ズーム",
-    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "最近のリクエストの成功率（業務上の拒否を除く）。各バーはリクエストのあった {{duration}} を表し、最新のバーには現在の期間が含まれます。",
-    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "成功率は業務上の拒否を除外します。各ポイントはリクエストのあった {{duration}} を表し、最新のポイントには現在の期間が含まれます。",
+    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "直近 {{hours}} 時間の成功率（リクエストのあった最新の期間を最大 72 個まで集計）。アップストリームによる拒否（400 エラーなど）は成功した呼び出しとして数え、遅いだけでは失敗になりません。各バーはリクエストのあった {{duration}} を表し、最新のバーには現在の期間が含まれます。",
+    "Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each point covers {{duration}} with traffic; the newest includes the current period.": "アップストリームによる拒否（400 エラーなど）は成功した呼び出しとして数え、遅いだけでは失敗になりません。各ポイントはリクエストのあった {{duration}} を表し、最新のポイントには現在の期間が含まれます。",
+    "Status bar time range (hours)": "ステータスバーの期間（時間）",
+    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "モデル広場のステータスバーと成功率は、直近のこの時間数（1–168）のうち、リクエストのあった最新の期間を最大 72 個まで集計します（5 分単位なら 6 時間分）。",
+    "Status bar time range must be an integer between 1 and 168 hours": "ステータスバーの期間は 1〜168 の整数（時間）で指定してください",
     "Recent performance metrics": "最近のパフォーマンス指標",
     "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · 成功率 {{rate}}",
     "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "このモデルの有効な各チャネルに実際のリクエストを 1 回ずつ送信します（最大 10 チャネル）。チャネルのステータスは変更されません。",
@@ -9821,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "バケットが細かいほど保存される行が増えます。保持期間（例：30 日）を設定してください。",
     "No enabled channel serves this model": "このモデルを提供する有効なチャネルがありません",
     "This model was just checked. Try again in a few seconds": "このモデルはチェックしたばかりです。数秒後にもう一度お試しください",
-    "The channel test stopped unexpectedly": "チャネルテストが予期せず停止しました"
+    "The channel test stopped unexpectedly": "チャネルテストが予期せず停止しました",
+    "Answered (rejected upstream)": "応答あり（上流で拒否）"
   }
 }

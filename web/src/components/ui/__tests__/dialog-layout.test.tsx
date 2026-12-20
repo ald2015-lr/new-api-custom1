@@ -82,6 +82,30 @@ describe('dialog viewport layout', () => {
     )
   })
 
+  test('overlayClassName passed to the dialog wrapper reaches its backdrop', () => {
+    render(
+      <Dialog open title='Raised dialog' overlayClassName='z-70'>
+        <p>Content</p>
+      </Dialog>
+    )
+    const backdrop = document.querySelector('[data-slot=dialog-overlay]')
+    expect(backdrop).toHaveClass('z-70', 'fixed', 'inset-0')
+    expect(backdrop).not.toHaveClass('z-50')
+  })
+
+  test('a dialog without overlayClassName keeps the default backdrop layer', () => {
+    render(
+      <DialogRoot open>
+        <DialogContent>
+          <DialogTitle>Plain dialog</DialogTitle>
+        </DialogContent>
+      </DialogRoot>
+    )
+    const backdrop = document.querySelector('[data-slot=dialog-overlay]')
+    expect(backdrop).toHaveClass('z-50', 'fixed', 'inset-0', 'bg-black/10')
+    expect(backdrop).not.toHaveClass('z-70')
+  })
+
   test('confirmation dialogs scroll overflowing content and keep confirmation usable', async () => {
     const onConfirm = vi.fn()
     render(

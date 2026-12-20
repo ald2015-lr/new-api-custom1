@@ -95,7 +95,10 @@ export function NoticePopupDialog(props: NoticePopupDialogProps) {
         </span>
       }
       headerClassName='border-b pb-3'
-      contentClassName='sm:max-w-lg'
+      // Above every other layer, the mobile sidebar (z-60) included, so the
+      // first tap on the button reaches it.
+      overlayClassName='z-70'
+      contentClassName='z-70 sm:max-w-lg'
       footer={
         <Button
           className='h-11 w-full text-base sm:h-10'

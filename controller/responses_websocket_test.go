@@ -689,9 +689,10 @@ func TestResponsesInterruptedStreamHealth(t *testing.T) {
 				assert.Empty(t, keys, "client cancellation must not affect model health")
 				return
 			}
+			// The upstream answered before it was cut: a successful call.
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
-			assert.Zero(t, successes)
+			assert.Equal(t, int64(1), successes)
 		})
 	}
 }
@@ -1269,14 +1270,16 @@ func testResponsesStreamOutcomesPreserveAccounting(t *testing.T, observed bool) 
 			sseTerminal string
 			delta       bool
 			failed      bool
-			ignored     bool
+			// rejection: the upstream refused the request itself, a
+			// successful call.
+			rejection bool
 		}{
 			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
 			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
 			{name: "failed-actual-usage", expression: `tier("input", p * 2)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, failed: true},
 			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true},
 			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
-			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
+			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, rejection: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 		} {
@@ -1371,13 +1374,13 @@ func testResponsesStreamOutcomesPreserveAccounting(t *testing.T, observed bool) 
 					}
 				}
 				assert.NotContains(t, logs[0].Other, "sensitive upstream detail")
-				expectedRequests := int64(len(quotas))
-				if tc.ignored {
-					expectedRequests--
+				expectedRequests, expectedSuccesses := int64(len(quotas)), int64(1)
+				if tc.rejection {
+					expectedSuccesses++
 				}
 				requests, successes := waitPerfCounters(t, expectedRequests)
 				assert.Equal(t, expectedRequests, requests)
-				assert.Equal(t, int64(1), successes)
+				assert.Equal(t, expectedSuccesses, successes)
 				if !observed {
 					return
 				}
@@ -1415,12 +1418,14 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 	for _, tc := range []struct {
 		name, code            string
 		firstStatus, attempts int
-		success               bool
-		ignored               bool
+		// status is what the client receives; healthy, whether the one
+		// sample of the request is a success.
+		status  int
+		healthy bool
 	}{
-		{"business rejection", "context_length_exceeded", 400, 1, false, true},
-		{"credentials rejected as 400", "invalid_api_key", 400, 1, false, false},
-		{"retry succeeds", "server_error", 500, 2, true, false},
+		{"upstream rejection is a successful call", "context_length_exceeded", 400, 1, http.StatusBadRequest, true},
+		{"credentials rejected as 400", "invalid_api_key", 400, 1, http.StatusBadRequest, false},
+		{"retry succeeds", "server_error", 500, 2, http.StatusOK, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
@@ -1455,20 +1460,10 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}
 			fixture.closeAndWait(t)
 			assert.Equal(t, int64(tc.attempts), attempts.Load())
-			if !tc.success {
-				assert.Equal(t, tc.firstStatus, response.StatusCode)
-			} else {
-				assert.Equal(t, http.StatusOK, response.StatusCode)
-			}
-			if tc.ignored {
-				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
-				require.NoError(t, err)
-				assert.Empty(t, keys)
-				return
-			}
+			assert.Equal(t, tc.status, response.StatusCode)
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
-			if tc.success {
+			if tc.healthy {
 				assert.Equal(t, int64(1), successes)
 			} else {
 				assert.Zero(t, successes)

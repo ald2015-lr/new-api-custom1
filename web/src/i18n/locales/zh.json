@@ -7935,7 +7935,6 @@
     "Succeeded": "成功",
     "Success": "成功",
     "Success rate": "成功率",
-    "Success rate excludes business rejections and includes the current partial hour.": "成功率排除业务拒绝，统计包含当前尚未结束的小时。",
     "Successful logins": "登录成功",
     "Successful requests allowed per period. 0 = unlimited.": "每周期允许的成功请求数。0 = 无限制。",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "定时或批量检查成功后，可恢复被自动停用的渠道；人工停用的渠道保持停用。",
@@ -9811,8 +9810,11 @@
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
     "Zoom": "缩放",
-    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "最近请求的成功率，不含业务拒绝。每根柱代表有请求的 {{duration}}，最新一根包含当前时段。",
-    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "成功率不含业务拒绝。每个点代表有请求的 {{duration}}，最新一个包含当前时段。",
+    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "最近 {{hours}} 小时的成功率，最多统计最新的 72 个有请求的时段。上游拒绝（如 400 错误）算成功调用，仅仅慢不算失败。每根柱代表有请求的 {{duration}}，最新一根包含当前时段。",
+    "Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each point covers {{duration}} with traffic; the newest includes the current period.": "上游拒绝（如 400 错误）算成功调用，仅仅慢不算失败。每个点代表有请求的 {{duration}}，最新一个包含当前时段。",
+    "Status bar time range (hours)": "状态条时间范围（小时）",
+    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "模型广场的状态条和成功率最多统计最近这么多小时（1–168），且最多统计最新的 72 个有请求的时段（5 分钟一段时为 6 小时）。",
+    "Status bar time range must be an integer between 1 and 168 hours": "状态条时间范围必须是 1 到 168 之间的整数（小时）",
     "Recent performance metrics": "近期性能指标",
     "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · 成功率 {{rate}}",
     "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "向该模型的每个已启用渠道各发送一次真实请求（最多 10 个），不会改变渠道状态。",
@@ -9821,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "分桶越细，存储的行越多。建议设置保留天数，例如 30 天。",
     "No enabled channel serves this model": "没有已启用的渠道提供这个模型",
     "This model was just checked. Try again in a few seconds": "这个模型刚检测过，请几秒后再试",
-    "The channel test stopped unexpectedly": "渠道测试意外中止"
+    "The channel test stopped unexpectedly": "渠道测试意外中止",
+    "Answered (rejected upstream)": "已回答（上游拒绝）"
   }
 }

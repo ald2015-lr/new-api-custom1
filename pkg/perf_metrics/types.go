@@ -85,11 +85,14 @@ type SummaryAllResult struct {
 	// BucketSeconds is the size of the status points (60, 300 or 3600): every
 	// point starts at a multiple of it, except rows stored with a coarser
 	// size before a switch, which keep their own start.
-	BucketSeconds int64          `json:"bucket_seconds"`
-	Models        []ModelSummary `json:"models"`
-	// RecentSuccessSeries contains the newest statusPointLimit nonempty buckets
-	// from the last 7 days, including requested models with no traffic in the
-	// summary window.
+	BucketSeconds int64 `json:"bucket_seconds"`
+	// StatusWindowHours is the status window the series cover: the last that
+	// many hours (perf_metrics_setting.status_window_hours).
+	StatusWindowHours int            `json:"status_window_hours"`
+	Models            []ModelSummary `json:"models"`
+	// RecentSuccessSeries contains, for each requested model with traffic in
+	// the status window, the newest statusPointLimit nonempty buckets of the
+	// window, also when the model has no traffic in the summary window.
 	RecentSuccessSeries map[string][]SuccessRatePoint `json:"recent_success_series,omitempty"`
 }
 

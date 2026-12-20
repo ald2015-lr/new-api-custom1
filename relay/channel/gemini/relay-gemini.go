@@ -582,11 +582,18 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			)
 		}
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
-		return nil, types.NewOpenAIError(
+		emptyErr := types.NewOpenAIError(
 			errors.New("empty response from Gemini API"),
 			types.ErrorCodeEmptyResponse,
 			http.StatusInternalServerError,
 		)
+		// Gemini's answer without content counts as answered for the model
+		// status; an error object or an empty object a proxy sent with 200
+		// does not.
+		if geminiResponse.HasUsageMetadata && !ojson.GetBytes(responseBody, "error").Exists() {
+			relaycommon.MarkEmptyAnswer(emptyErr)
+		}
+		return nil, emptyErr
 	}
 	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
 	fullTextResponse.Model = info.UpstreamModelName

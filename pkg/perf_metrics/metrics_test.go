@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,90 +17,219 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+// TestClassifyRelayOutcome covers the lenient rule row by row: whatever the
+// upstream answered is a success, no answer and answers that blame the
+// upstream are failures, the site's own rejections and client cancellations
+// are not samples.
 func TestClassifyRelayOutcome(t *testing.T) {
+	previousKeywords := operation_setting.AutomaticDisableKeywords
+	operation_setting.AutomaticDisableKeywords = append(slices.Clone(previousKeywords), "Golden Account Suspended")
+	t.Cleanup(func() { operation_setting.AutomaticDisableKeywords = previousKeywords })
+
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
+	end := func(reason relaycommon.StreamEndReason, err error) func(*relaycommon.StreamStatus) {
+		return func(s *relaycommon.StreamStatus) { s.SetEndReason(reason, err) }
+	}
+	terminal := func(mark func(*relaycommon.StreamStatus), reason relaycommon.StreamEndReason) func(*relaycommon.StreamStatus) {
+		return func(s *relaycommon.StreamStatus) {
+			s.RequireTerminal()
+			mark(s)
+			s.SetEndReason(reason, nil)
+		}
+	}
+	failed := func(code, errorType string, status int) func(*relaycommon.StreamStatus) {
+		return terminal(func(s *relaycommon.StreamStatus) { s.MarkFailed(code, errorType, status) }, relaycommon.StreamEndReasonEOF)
+	}
+	gatewayFailed := func(code, errorType string, status int) func(*relaycommon.StreamStatus) {
+		return terminal(func(s *relaycommon.StreamStatus) { s.MarkGatewayFailed(code, errorType, status) }, relaycommon.StreamEndReasonEOF)
+	}
+	cutShort := func(reason relaycommon.StreamEndReason) func(*relaycommon.StreamStatus) {
+		return func(s *relaycommon.StreamStatus) {
+			s.RequireTerminal()
+			s.SetEndReason(reason, nil)
+		}
+	}
+	upstream := func(message, errorType, code string, status int) *types.NewAPIError {
+		return types.WithOpenAIError(types.OpenAIError{Message: message, Type: errorType, Code: code}, status)
+	}
+	badStatus := func(status int) *types.NewAPIError {
+		return types.NewOpenAIError(fmt.Errorf("bad response status code %d, body: <html>error</html>", status), types.ErrorCodeBadResponseStatusCode, status)
+	}
+	// OpenAI sends a missing or restricted key with code null.
+	withoutCode := func(message, errorType string, status int) *types.NewAPIError {
+		return types.WithOpenAIError(types.OpenAIError{Message: message, Type: errorType}, status)
+	}
+	emptyResponse := func(wellFormed bool) *types.NewAPIError {
+		err := types.NewOpenAIError(errors.New("empty response from Gemini API"), types.ErrorCodeEmptyResponse, 500)
+		if wellFormed {
+			relaycommon.MarkEmptyAnswer(err)
+		}
+		return err
+	}
+	keptMessage := func(err *types.NewAPIError, message string) *types.NewAPIError {
+		relaycommon.KeepUpstreamMessage(err, message)
+		return err
+	}
 	for _, tc := range []struct {
 		name string
 		ctx  context.Context
 		err  *types.NewAPIError
-		want Outcome
+		// stream, when set, makes the request a stream and sets its status.
+		stream func(*relaycommon.StreamStatus)
+		// answered: the upstream sent a first data event.
+		answered  bool
+		rejection bool
+		lastErr   *types.NewAPIError
+		want      Outcome
 	}{
-		{"success", context.Background(), nil, OutcomeSuccess},
-		{"upstream bad request", context.Background(), types.InitOpenAIError("unknown", 400), OutcomeIgnored},
-		{"upstream credentials returned as 400", context.Background(), types.InitOpenAIError("invalid_api_key", 400), OutcomeFailure},
-		{"wrapped credentials keep their cause", context.Background(), types.NewErrorWithStatusCode(types.InitOpenAIError("invalid_api_key", 400), types.ErrorCodeInvalidRequest, 400), OutcomeFailure},
-		{"upstream context limit returned as 500", context.Background(), types.InitOpenAIError("context_length_exceeded", 500), OutcomeIgnored},
-		{"local rate limit", context.Background(), types.NewErrorWithStatusCode(errors.New("limited"), types.ErrorCodeInvalidRequest, 429), OutcomeIgnored},
-		{"upstream rate limit", context.Background(), types.InitOpenAIError("rate_limit_exceeded", 429), OutcomeFailure},
-		{"local quota", context.Background(), types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota), OutcomeIgnored},
-		{"local violation fee", context.Background(), types.NewError(errors.New("csam"), types.ErrorCodeViolationFeeGrokCSAM), OutcomeIgnored},
-		{"upstream quota", context.Background(), types.InitOpenAIError("insufficient_quota", 429), OutcomeFailure},
-		{"upstream gateway quota", context.Background(), types.InitOpenAIError(types.ErrorCodeInsufficientUserQuota, 403), OutcomeFailure},
-		{"unavailable channel", context.Background(), types.NewErrorWithStatusCode(errors.New("disabled"), types.ErrorCodeGetChannelFailed, 403), OutcomeFailure},
-		{"empty upstream response", context.Background(), types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), OutcomeFailure},
-		{"network failure", context.Background(), types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), OutcomeFailure},
-		{"connection closed after non-stream response", canceled, nil, OutcomeSuccess},
-		{"client cancellation", canceled, types.NewOpenAIError(errors.New("context canceled"), types.ErrorCodeDoRequestFailed, 500), OutcomeIgnored},
-		{"upstream deadline", context.Background(), types.NewOpenAIError(context.DeadlineExceeded, types.ErrorCodeDoRequestFailed, 504), OutcomeFailure},
-		{"moderation flag", context.Background(), types.NewErrorWithStatusCode(errors.New("flagged"), types.ErrorCodeContentModerationFlagged, 400), OutcomeIgnored},
-		{"moderation unavailable", context.Background(), types.NewErrorWithStatusCode(errors.New("unavailable"), types.ErrorCodeContentModerationUnavailable, 503), OutcomeIgnored},
-		{"moderation unsupported", context.Background(), types.NewErrorWithStatusCode(errors.New("unsupported"), types.ErrorCodeContentModerationUnsupported, 400), OutcomeIgnored},
+		// R1: the site's own rejections.
+		{name: "local rate limit", err: types.NewErrorWithStatusCode(errors.New("limited"), types.ErrorCodeInvalidRequest, 429), want: OutcomeIgnored},
+		{name: "local quota", err: types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota), want: OutcomeIgnored},
+		{name: "local violation fee", err: types.NewError(errors.New("csam"), types.ErrorCodeViolationFeeGrokCSAM), want: OutcomeIgnored},
+		{name: "local sensitive words", err: types.NewErrorWithStatusCode(errors.New("words"), types.ErrorCodeSensitiveWordsDetected, 400), want: OutcomeIgnored},
+		{name: "moderation flag", err: types.NewErrorWithStatusCode(errors.New("flagged"), types.ErrorCodeContentModerationFlagged, 400), rejection: true, want: OutcomeIgnored},
+		{name: "moderation unavailable", err: types.NewErrorWithStatusCode(errors.New("unavailable"), types.ErrorCodeContentModerationUnavailable, 503), want: OutcomeIgnored},
+		{name: "moderation unsupported", err: types.NewErrorWithStatusCode(errors.New("unsupported"), types.ErrorCodeContentModerationUnsupported, 400), want: OutcomeIgnored},
+		// R2: client cancellations.
+		{name: "client cancellation", ctx: canceled, err: types.NewOpenAIError(errors.New("context canceled"), types.ErrorCodeDoRequestFailed, 500), want: OutcomeIgnored},
+		{name: "client cancellation while reading a stream", ctx: canceled, stream: cutShort(relaycommon.StreamEndReasonScannerErr), answered: true, want: OutcomeIgnored},
+		{name: "connection closed after non-stream response", ctx: canceled, want: OutcomeSuccess},
+		{name: "connection closed after a completed stream", ctx: canceled, stream: terminal((*relaycommon.StreamStatus).MarkCompleted, relaycommon.StreamEndReasonDone), answered: true, want: OutcomeSuccess},
+		{name: "upstream call canceled", err: types.NewError(fmt.Errorf("do request: %w", context.Canceled), types.ErrorCodeDoRequestFailed), want: OutcomeIgnored},
+		// R3: a retry that found no channel is judged by the answer before it.
+		{name: "no channel left after an upstream 500", err: types.NewError(errors.New("none"), types.ErrorCodeGetChannelFailed), lastErr: types.InitOpenAIError("unknown", 500), want: OutcomeFailure},
+		{name: "no channel left after an upstream 400", err: types.NewError(errors.New("none"), types.ErrorCodeGetChannelFailed), lastErr: upstream("bad", "invalid_request_error", "bad", 400), want: OutcomeSuccess},
+		{name: "no channel and no attempt before", err: types.NewErrorWithStatusCode(errors.New("disabled"), types.ErrorCodeGetChannelFailed, 403), want: OutcomeIgnored},
+		{name: "no key left after a timeout", err: types.NewErrorWithStatusCode(errors.New("no keys"), types.ErrorCodeChannelNoAvailableKey, 500), lastErr: types.NewOpenAIError(context.DeadlineExceeded, types.ErrorCodeDoRequestFailed, 500), want: OutcomeFailure},
+		{name: "channel quota reached without an attempt", err: types.NewErrorWithStatusCode(errors.New("quota"), "channel_quota_exhausted", 429), want: OutcomeIgnored},
+		// R4: content refusals flagged by the adaptors.
+		{name: "content refusal", rejection: true, want: OutcomeSuccess},
+		{name: "streamed content refusal", stream: terminal(func(s *relaycommon.StreamStatus) { s.MarkIncomplete("content_filter") }, relaycommon.StreamEndReasonDone), rejection: true, want: OutcomeSuccess},
+		{name: "upstream refusal answered as 400", err: upstream("blocked", "upstream_error", "400", 400), rejection: true, want: OutcomeSuccess},
+		// R5a: a stream cut short, or stopped by the gateway's own error.
+		{name: "data then EOF, reported as interrupted", stream: failed(relaycommon.StreamInterruptedErrorCode, "upstream_error", 502), answered: true, want: OutcomeSuccess},
+		{name: "no data then EOF, reported as interrupted", stream: failed(relaycommon.StreamInterruptedErrorCode, "upstream_error", 502), want: OutcomeFailure},
+		{name: "data then the gateway's own stream error", stream: gatewayFailed("bad_response_body", "new_api_error", 500), answered: true, want: OutcomeSuccess},
+		{name: "no data then the gateway's own stream error", stream: gatewayFailed("bad_response_body", "new_api_error", 500), want: OutcomeFailure},
+		// R5b: an error event the upstream sent, also one of type
+		// new_api_error from an upstream that is another new-api.
+		{name: "data then an upstream new-api's own error event", stream: failed("new_api_error", "new_api_error", 500), answered: true, want: OutcomeFailure},
+		{name: "explicit stream error 503", stream: failed("503", "upstream_error", 503), answered: true, want: OutcomeFailure},
+		{name: "explicit stream server error after completion", stream: terminal(func(s *relaycommon.StreamStatus) { s.MarkCompleted(); s.MarkFailed("", "server_error", 0) }, relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeFailure},
+		{name: "explicit stream invalid request", stream: failed("golden_invalid", "invalid_request_error", 400), answered: true, want: OutcomeSuccess},
+		{name: "explicit stream context limit", stream: failed("context_length_exceeded", "", 0), answered: true, want: OutcomeSuccess},
+		// R6a: an error after the stream had data.
+		{name: "error after stream data", err: types.NewOpenAIError(errors.New("reset"), types.ErrorCodeBadResponseBody, 500), stream: end(relaycommon.StreamEndReasonScannerErr, errors.New("reset")), answered: true, want: OutcomeSuccess},
+		{name: "error before stream data", err: types.NewOpenAIError(errors.New("reset"), types.ErrorCodeBadResponseBody, 500), stream: end(relaycommon.StreamEndReasonScannerErr, errors.New("reset")), want: OutcomeFailure},
+		// R6b: the gateway's other failures.
+		{name: "local failure", err: types.NewError(errors.New("bad"), types.ErrorCodeGenRelayInfoFailed), want: OutcomeFailure},
+		{name: "local key exchange failure with an upstream status", err: types.NewErrorWithStatusCode(errors.New("bad key"), types.ErrorCodeBadResponseStatusCode, 400), want: OutcomeFailure},
+		// R6c: upstream answers.
+		{name: "upstream 400", err: types.InitOpenAIError("unknown", 400), want: OutcomeSuccess},
+		{name: "upstream 400 with an HTML body", err: badStatus(400), want: OutcomeSuccess},
+		{name: "upstream invalid request", err: upstream("bad", "invalid_request_error", "golden_invalid", 400), want: OutcomeSuccess},
+		{name: "upstream context limit returned as 500", err: types.InitOpenAIError("context_length_exceeded", 500), want: OutcomeSuccess},
+		{name: "Gemini invalid argument", err: upstream("Request contains an invalid argument.", "upstream_error", "400", 400), want: OutcomeSuccess},
+		{name: "Gemini failed precondition", err: upstream("User location is not supported for the API use.", "upstream_error", "400", 400), want: OutcomeSuccess},
+		{name: "upstream violation fee", err: types.InitOpenAIError("violation_fee.grok.csam", 403), want: OutcomeSuccess},
+		{name: "upstream 405", err: badStatus(405), want: OutcomeSuccess},
+		{name: "upstream 409", err: badStatus(409), want: OutcomeSuccess},
+		{name: "upstream 413", err: badStatus(413), want: OutcomeSuccess},
+		{name: "upstream 415", err: badStatus(415), want: OutcomeSuccess},
+		{name: "upstream 422", err: upstream("bad", "invalid_request_error", "", 422), want: OutcomeSuccess},
+		{name: "upstream 404 invalid request", err: upstream("unknown url", "invalid_request_error", "", 404), want: OutcomeSuccess},
+		{name: "Gemini answer without candidates", err: emptyResponse(true), want: OutcomeSuccess},
+		{name: "200 without candidates that is no answer", err: emptyResponse(false), want: OutcomeFailure},
+		{name: "upstream credentials returned as 400", err: types.InitOpenAIError("invalid_api_key", 400), want: OutcomeFailure},
+		{name: "credentials code wins over invalid_request_error", err: upstream("bad key", "invalid_request_error", "invalid_api_key", 400), want: OutcomeFailure},
+		{name: "wrapped credentials keep their cause", err: types.NewErrorWithStatusCode(types.InitOpenAIError("invalid_api_key", 400), types.ErrorCodeInvalidRequest, 400), want: OutcomeFailure},
+		{name: "Anthropic credit balance 400", err: upstream("Your credit balance is too low to access the Anthropic API.", "invalid_request_error", "", 400), want: OutcomeFailure},
+		{name: "Gemini API key not valid 400", err: upstream("API key not valid. Please pass a valid API key.", "upstream_error", "400", 400), want: OutcomeFailure},
+		{name: "Gemini API key expired 400", err: upstream("API key expired. Please renew the API key.", "upstream_error", "400", 400), want: OutcomeFailure},
+		{name: "operator keyword in a 400", err: upstream("golden account suspended", "invalid_request_error", "", 400), want: OutcomeFailure},
+		{name: "xAI incorrect API key 400", err: types.NewOpenAIError(errors.New("Incorrect API key provided: xa***yz."), types.ErrorCodeBadResponseStatusCode, 400), want: OutcomeFailure},
+		{name: "invalid API key 400", err: upstream("Invalid API key", "upstream_error", "400", 400), want: OutcomeFailure},
+		{name: "key message kept beside the error text", err: keptMessage(types.NewOpenAIError(errors.New("bad response status code 400"), types.ErrorCodeBadResponseStatusCode, 400), "API key not valid. Please pass a valid API key."), want: OutcomeFailure},
+		{name: "argument message kept beside the error text", err: keptMessage(types.NewOpenAIError(errors.New("bad response status code 400"), types.ErrorCodeBadResponseStatusCode, 400), "Request contains an invalid argument."), want: OutcomeSuccess},
+		{name: "upstream 401", err: types.InitOpenAIError("unknown", 401), want: OutcomeFailure},
+		{name: "OpenAI missing key 401", err: withoutCode("You didn't provide an API key.", "invalid_request_error", 401), want: OutcomeFailure},
+		{name: "OpenAI deactivated account 401", err: upstream("This account is deactivated.", "invalid_request_error", "account_deactivated", 401), want: OutcomeFailure},
+		{name: "upstream 402 with invalid_request_error", err: withoutCode("Insufficient credits", "invalid_request_error", 402), want: OutcomeFailure},
+		{name: "upstream 403 with invalid_request_error", err: withoutCode("Missing scopes: model.request", "invalid_request_error", 403), want: OutcomeFailure},
+		{name: "upstream 429 with invalid_request_error", err: withoutCode("Too many requests", "invalid_request_error", 429), want: OutcomeFailure},
+		{name: "upstream 503 with invalid_request_error", err: withoutCode("Service unavailable", "invalid_request_error", 503), want: OutcomeFailure},
+		{name: "upstream 401 with invalid_request_error as its code", err: types.InitOpenAIError("invalid_request_error", 401), want: OutcomeFailure},
+		{name: "upstream content filter returned as 403", err: upstream("blocked", "invalid_request_error", "content_filter", 403), want: OutcomeSuccess},
+		{name: "upstream 403", err: badStatus(403), want: OutcomeFailure},
+		{name: "upstream bare 404", err: badStatus(404), want: OutcomeFailure},
+		{name: "upstream 404 model not found", err: upstream("no such model", "invalid_request_error", "model_not_found", 404), want: OutcomeFailure},
+		{name: "upstream 408", err: badStatus(408), want: OutcomeFailure},
+		{name: "upstream rate limit", err: types.InitOpenAIError("rate_limit_exceeded", 429), want: OutcomeFailure},
+		{name: "upstream quota", err: types.InitOpenAIError("insufficient_quota", 429), want: OutcomeFailure},
+		{name: "upstream gateway quota", err: types.InitOpenAIError(types.ErrorCodeInsufficientUserQuota, 403), want: OutcomeFailure},
+		{name: "upstream 500", err: types.InitOpenAIError("unknown", 500), want: OutcomeFailure},
+		{name: "upstream 504", err: badStatus(504), want: OutcomeFailure},
+		{name: "upstream 524", err: badStatus(524), want: OutcomeFailure},
+		{name: "200 with a server error", err: upstream("boom", "server_error", "", 500), want: OutcomeFailure},
+		{name: "200 with a body that is not JSON", err: types.NewOpenAIError(errors.New("invalid character"), types.ErrorCodeBadResponseBody, 500), want: OutcomeFailure},
+		{name: "body read failure", err: types.NewOpenAIError(errors.New("unexpected EOF"), types.ErrorCodeReadResponseBodyFailed, 500), want: OutcomeFailure},
+		{name: "network failure", err: types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), want: OutcomeFailure},
+		{name: "relay timeout", err: types.NewOpenAIError(context.DeadlineExceeded, types.ErrorCodeDoRequestFailed, 504), want: OutcomeFailure},
+		// R7: streams that ended without an error.
+		{name: "completed", stream: terminal((*relaycommon.StreamStatus).MarkCompleted, relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeSuccess},
+		{name: "output limit", stream: terminal(func(s *relaycommon.StreamStatus) { s.MarkIncomplete("max_output_tokens") }, relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeSuccess},
+		{name: "content filter", stream: terminal(func(s *relaycommon.StreamStatus) { s.MarkIncomplete("content_filter") }, relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeSuccess},
+		{name: "incomplete for another reason", stream: terminal(func(s *relaycommon.StreamStatus) { s.MarkIncomplete("golden_reason") }, relaycommon.StreamEndReasonEOF), want: OutcomeSuccess},
+		{name: "client cancel", stream: terminal((*relaycommon.StreamStatus).MarkCancelled, relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeIgnored},
+		{name: "client gone", stream: end(relaycommon.StreamEndReasonClientGone, context.Canceled), answered: true, want: OutcomeIgnored},
+		{name: "ping failure", stream: end(relaycommon.StreamEndReasonPingFail, errors.New("broken pipe")), want: OutcomeIgnored},
+		{name: "deadline before data", stream: end(relaycommon.StreamEndReasonClientGone, context.DeadlineExceeded), want: OutcomeFailure},
+		{name: "deadline after data", stream: end(relaycommon.StreamEndReasonClientGone, context.DeadlineExceeded), answered: true, want: OutcomeSuccess},
+		{name: "data then EOF without terminal", stream: cutShort(relaycommon.StreamEndReasonEOF), answered: true, want: OutcomeSuccess},
+		{name: "no data then EOF without terminal", stream: cutShort(relaycommon.StreamEndReasonEOF), want: OutcomeFailure},
+		{name: "data then streaming timeout", stream: cutShort(relaycommon.StreamEndReasonTimeout), answered: true, want: OutcomeSuccess},
+		{name: "no data then streaming timeout", stream: cutShort(relaycommon.StreamEndReasonTimeout), want: OutcomeFailure},
+		{name: "no data then scanner error", stream: cutShort(relaycommon.StreamEndReasonScannerErr), want: OutcomeFailure},
+		{name: "no data then panic", stream: cutShort(relaycommon.StreamEndReasonPanic), want: OutcomeFailure},
+		{name: "done marker only", stream: cutShort(relaycommon.StreamEndReasonDone), want: OutcomeSuccess},
+		{name: "soft errors with data", stream: func(s *relaycommon.StreamStatus) {
+			s.RecordError("invalid character")
+			s.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		}, answered: true, want: OutcomeSuccess},
+		{name: "soft errors without data", stream: func(s *relaycommon.StreamStatus) {
+			s.RecordError("invalid character")
+			s.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		}, want: OutcomeFailure},
+		{name: "clean end of a protocol without terminal", stream: end(relaycommon.StreamEndReasonHandlerStop, nil), want: OutcomeSuccess},
+		// R8.
+		{name: "non-stream success", want: OutcomeSuccess},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, ClassifyRelayOutcome(tc.ctx, &relaycommon.RelayInfo{}, tc.err))
-		})
-	}
-	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{PerformanceBusinessRejection: true}, nil))
-}
-
-func TestStreamOutcomeClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		mark func(*relaycommon.StreamStatus)
-		end  relaycommon.StreamEndReason
-		want Outcome
-	}{
-		{"completed", (*relaycommon.StreamStatus).MarkCompleted, relaycommon.StreamEndReasonEOF, OutcomeSuccess},
-		{"business rejection", func(s *relaycommon.StreamStatus) { s.MarkFailed("context_length_exceeded", "", 0) }, relaycommon.StreamEndReasonEOF, OutcomeIgnored},
-		{"service error", func(s *relaycommon.StreamStatus) { s.MarkFailed("server_error", "", 0) }, relaycommon.StreamEndReasonEOF, OutcomeFailure},
-		{"error after completion", func(s *relaycommon.StreamStatus) { s.MarkCompleted(); s.MarkFailed("", "server_error", 0) }, relaycommon.StreamEndReasonEOF, OutcomeFailure},
-		{"output limit", func(s *relaycommon.StreamStatus) { s.MarkIncomplete("max_output_tokens") }, relaycommon.StreamEndReasonEOF, OutcomeSuccess},
-		{"content filter", func(s *relaycommon.StreamStatus) { s.MarkIncomplete("content_filter") }, relaycommon.StreamEndReasonEOF, OutcomeIgnored},
-		{"client cancel", (*relaycommon.StreamStatus).MarkCancelled, relaycommon.StreamEndReasonEOF, OutcomeIgnored},
-		{"client gone", nil, relaycommon.StreamEndReasonClientGone, OutcomeIgnored},
-		{"timeout", nil, relaycommon.StreamEndReasonTimeout, OutcomeFailure},
-		{"missing terminal", nil, relaycommon.StreamEndReasonEOF, OutcomeFailure},
-		{"done marker without terminal", nil, relaycommon.StreamEndReasonDone, OutcomeSuccess},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stream := relaycommon.NewStreamStatus()
-			stream.RequireTerminal()
-			if tc.mark != nil {
-				tc.mark(stream)
+			start := time.Now().Add(-time.Second)
+			info := &relaycommon.RelayInfo{StartTime: start, PerformanceBusinessRejection: tc.rejection, LastError: tc.lastErr}
+			if tc.answered {
+				info.FirstResponseTime = start.Add(100 * time.Millisecond)
 			}
-			stream.SetEndReason(tc.end, nil)
-			assert.Equal(t, tc.want, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{StreamStatus: stream}, nil))
+			if tc.stream != nil {
+				info.IsStream = true
+				info.StreamStatus = relaycommon.NewStreamStatus()
+				tc.stream(info.StreamStatus)
+			}
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			assert.Equal(t, tc.want, ClassifyRelayOutcome(ctx, info, tc.err))
 		})
 	}
-}
-
-func TestClientCancellationDuringUpstreamRead(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	stream := relaycommon.NewStreamStatus()
-	stream.RequireTerminal()
-	stream.SetEndReason(relaycommon.StreamEndReasonScannerErr, errors.New("reader closed"))
-	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(ctx, &relaycommon.RelayInfo{StreamStatus: stream}, nil))
-
-	deadline := relaycommon.NewStreamStatus()
-	deadline.SetEndReason(relaycommon.StreamEndReasonClientGone, context.DeadlineExceeded)
-	assert.Equal(t, OutcomeFailure, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{StreamStatus: deadline}, nil))
+	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(context.Background(), nil, nil))
 }
 
 func TestPerformanceWindowIncludesCurrentHour(t *testing.T) {
@@ -156,17 +286,27 @@ func TestClassifyChannelTestOutcome(t *testing.T) {
 		{"parameter override", types.NewError(errors.New("bad"), types.ErrorCodeChannelParamOverrideInvalid), nil, OutcomeIgnored},
 		{"NovelAI key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeNovelAIKeyBusy, 429), nil, OutcomeIgnored},
 		{"Gemini free key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeGeminiFreeKeyBusy, 429), nil, OutcomeIgnored},
-		{"upstream 400", types.InitOpenAIError("golden_invalid", 400), nil, OutcomeIgnored},
-		{"upstream invalid request", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: "bad"}, 422), nil, OutcomeIgnored},
+		{"local rejection", types.NewErrorWithStatusCode(errors.New("words"), types.ErrorCodeSensitiveWordsDetected, 400), nil, OutcomeIgnored},
+		{"upstream 400", types.InitOpenAIError("golden_invalid", 400), nil, OutcomeSuccess},
+		{"upstream invalid request", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: "bad"}, 422), nil, OutcomeSuccess},
+		{"Gemini API key not valid as 400", types.WithOpenAIError(types.OpenAIError{Message: "API key not valid. Please pass a valid API key.", Code: "400"}, 400), nil, OutcomeFailure},
 		{"upstream 401", types.InitOpenAIError("invalid_api_key", 401), nil, OutcomeFailure},
+		{"upstream bare 404", types.NewOpenAIError(errors.New("bad response status code 404"), types.ErrorCodeBadResponseStatusCode, 404), nil, OutcomeFailure},
 		{"upstream 429", types.InitOpenAIError("rate_limit_exceeded", 429), nil, OutcomeFailure},
 		{"upstream 500", types.InitOpenAIError("unknown", 500), nil, OutcomeFailure},
 		{"connection failure", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), nil, OutcomeFailure},
 		{"200 with an error member", types.NewOpenAIError(errors.New("upstream error: golden failure"), types.ErrorCodeBadResponseBody, 500), nil, OutcomeFailure},
-		{"empty answer", types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), nil, OutcomeFailure},
+		{"Gemini answer without candidates", func() *types.NewAPIError {
+			err := types.NewOpenAIError(errors.New("empty response from Gemini API"), types.ErrorCodeEmptyResponse, 500)
+			relaycommon.MarkEmptyAnswer(err)
+			return err
+		}(), nil, OutcomeSuccess},
+		{"200 without candidates that is no answer", types.NewOpenAIError(errors.New("empty response from Gemini API"), types.ErrorCodeEmptyResponse, 500), nil, OutcomeFailure},
+		{"upstream 403 with invalid_request_error", types.WithOpenAIError(types.OpenAIError{Message: "Missing scopes", Type: "invalid_request_error"}, 403), nil, OutcomeFailure},
+		{"other local failure", types.NewError(errors.New("bad"), types.ErrorCodeBadResponse), nil, OutcomeFailure},
 		// The relay classifies an upstream answer after the channel's mapping.
 		{"upstream 400 mapped to 503", types.InitOpenAIError("golden_invalid", 400), mapping, OutcomeFailure},
-		{"upstream 500 mapped to 400", types.InitOpenAIError("unknown", 500), mapping, OutcomeIgnored},
+		{"upstream 500 mapped to 400", types.InitOpenAIError("unknown", 500), mapping, OutcomeSuccess},
 		{"wrapped upstream 400 mapped to 503", types.NewOpenAIError(types.InitOpenAIError("golden_invalid", 400), types.ErrorCodeBadResponse, 500), mapping, OutcomeFailure},
 		{"connection failure is not mapped", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), mapping, OutcomeFailure},
 		{"unmapped status", types.InitOpenAIError("rate_limit_exceeded", 429), mapping, OutcomeFailure},
@@ -280,9 +420,11 @@ func mergedHotBuckets() map[bucketKey]counters {
 }
 
 // TEST_PERF_MYSQL_DSN / TEST_PERF_POSTGRES_DSN optionally run the aggregation
-// against isolated real MySQL/PostgreSQL databases.
+// against isolated real MySQL/PostgreSQL databases. Hourly buckets over a
+// status window of 168 hours.
 func TestPerformanceAggregationAndFlush(t *testing.T) {
 	usePerfBucketTime(t, "hour")
+	usePerfStatusWindow(t, 7*24)
 	for _, dialect := range []struct{ name, env string }{
 		{"sqlite", ""}, {"mysql", "TEST_PERF_MYSQL_DSN"}, {"postgres", "TEST_PERF_POSTGRES_DSN"},
 	} {
@@ -332,11 +474,12 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			}
 			groups := []string{"a", "b"}
 
-			RecordRelayResult(context.Background(), &relaycommon.RelayInfo{OriginModelName: "test-model", UsingGroup: "b", StartTime: now}, types.InitOpenAIError("unknown", 400))
-			businessRejected, err := QuerySummaryAll(24, groups)
+			// The site's own rejection is no sample.
+			RecordRelayResult(context.Background(), &relaycommon.RelayInfo{OriginModelName: "test-model", UsingGroup: "b", StartTime: now}, types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota))
+			locallyRejected, err := QuerySummaryAll(24, groups)
 			require.NoError(t, err)
-			require.NotNil(t, businessRejected.Summary)
-			assert.Equal(t, 100.0, businessRejected.Summary.SuccessRate)
+			require.NotNil(t, locallyRejected.Summary)
+			assert.Equal(t, 100.0, locallyRejected.Summary.SuccessRate)
 
 			failure := &hotBucket{counts: sampleCounters(Sample{LatencyMs: 2000})}
 			hotBuckets.Store(bucketKey{model: "test-model", group: "b", bucketTs: hour}, failure)
@@ -368,7 +511,7 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.Equal(t, before.Summary, after.Summary)
 			assert.Equal(t, before.Series, after.Series)
 
-			RecordRelayResult(context.Background(), &relaycommon.RelayInfo{OriginModelName: "test-model", UsingGroup: "a", StartTime: now}, types.InitOpenAIError("context_length_exceeded", 400))
+			RecordRelayResult(context.Background(), &relaycommon.RelayInfo{OriginModelName: "test-model", UsingGroup: "a", StartTime: now}, types.NewErrorWithStatusCode(errors.New("words"), types.ErrorCodeSensitiveWordsDetected, 400))
 			after, err = Query(QueryParams{Model: "test-model", Hours: 24, AllowedGroups: groups})
 			require.NoError(t, err)
 			assert.Equal(t, before.Summary, after.Summary)
@@ -444,8 +587,8 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				assert.Equal(t, history.RecentSuccessSeries["history-hot"], persisted.RecentSuccessSeries["history-hot"])
 			})
 
-			t.Run("recent history stops at the 7 day boundary even with fewer points than the limit", func(t *testing.T) {
-				historyStart, _ := queryWindow(now, 7*24)
+			t.Run("recent history stops at the start of the status window even with fewer points than the limit", func(t *testing.T) {
+				historyStart := statusWindowStart(now, 7*24, 3600)
 				for _, row := range []model.PerfMetric{
 					{ModelName: "history-boundary", Group: "a", BucketTs: historyStart, RequestCount: 1, SuccessCount: 1},
 					{ModelName: "history-boundary", Group: "a", BucketTs: historyStart - 3600, RequestCount: 1},

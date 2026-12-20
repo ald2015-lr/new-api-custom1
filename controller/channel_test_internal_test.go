@@ -1851,8 +1851,8 @@ func perfGroupRates(t *testing.T, modelName string) map[string]float64 {
 // TestProbePerfMetricsModel: the one-click check tests the enabled channels
 // with an enabled ability for the model, by priority and then id, at most
 // perfProbeMaxChannels; it records upstream successes and failures once per
-// enabled group, and neither business rejections nor tests that failed before
-// sending; it leaves channel status and response time alone, bills and logs
+// enabled group (an upstream's rejection of the request as a success), and no
+// test that failed before sending; it leaves channel status and response time alone, bills and logs
 // like a channel test, clears the summary cache, and refuses another check of
 // the model for perfProbeCooldown.
 func TestProbePerfMetricsModel(t *testing.T) {
@@ -1914,23 +1914,29 @@ func TestProbePerfMetricsModel(t *testing.T) {
 			[]int{results[0].ChannelID, results[1].ChannelID, results[2].ChannelID, results[3].ChannelID})
 		assert.Equal(t, perfProbeResult{ChannelID: unsupported.Id, ChannelName: "suno", LatencyMs: results[0].LatencyMs,
 			Message: "SunoAPI channel test is not supported"}, results[0])
-		assert.Equal(t, perfProbeResult{ChannelID: healthy.Id, ChannelName: "healthy", Success: true, LatencyMs: results[1].LatencyMs, Recorded: true}, results[1])
+		assert.Equal(t, perfProbeResult{ChannelID: healthy.Id, ChannelName: "healthy", Success: true, LatencyMs: results[1].LatencyMs, Recorded: true, CountsAsSuccess: true}, results[1])
 		assert.False(t, results[2].Success)
 		assert.True(t, results[2].Recorded, "an upstream credential failure is a sample")
+		assert.False(t, results[2].CountsAsSuccess)
 		assert.Contains(t, results[2].Message, "invalid api key")
+		// The test itself still reports the upstream's 400 as failed.
 		assert.False(t, results[3].Success)
-		assert.False(t, results[3].Recorded, "an upstream business rejection is not a sample")
+		assert.True(t, results[3].Recorded, "an upstream's rejection of the request is a successful call")
+		assert.True(t, results[3].CountsAsSuccess, "the result says how the status counts it")
 		assert.Contains(t, results[3].Message, "golden bad request")
 		assert.Equal(t, int64(1), deniedHits.Load())
 
 		// One sample per enabled group of each recorded channel.
-		assert.Equal(t, map[string]float64{"probe-default": 50, "probe-vip": 100}, perfGroupRates(t, "probe-mix"))
+		rates := perfGroupRates(t, "probe-mix")
+		assert.Len(t, rates, 2)
+		assert.InDelta(t, 66.67, rates["probe-default"], 0.01, "the credential failure among three")
+		assert.Equal(t, 100.0, rates["probe-vip"])
 		after, err := perfmetrics.QuerySummaryAllCached(6, nil, "probe-mix")
 		require.NoError(t, err)
 		require.Contains(t, after.RecentSuccessSeries, "probe-mix", "the summary kept before the check was dropped")
 		// Taken over all its bars: the samples may fall in two buckets.
 		summaries := lo.KeyBy(after.Models, func(m perfmetrics.ModelSummary) string { return m.ModelName })
-		assert.Equal(t, 66.67, summaries["probe-mix"].SuccessRate)
+		assert.Equal(t, 75.0, summaries["probe-mix"].SuccessRate)
 
 		// Channels keep their status and response time; the success is
 		// billed and logged as a channel test.
@@ -1980,9 +1986,11 @@ func TestProbePerfMetricsModel(t *testing.T) {
 		require.Len(t, answer.Data.Results, 2)
 		assert.Equal(t, retried.Id, answer.Data.Results[0].ChannelID)
 		assert.True(t, answer.Data.Results[0].Recorded, "a 400 the channel maps to 503 is a failure")
+		assert.False(t, answer.Data.Results[0].CountsAsSuccess)
 		assert.Equal(t, hidden.Id, answer.Data.Results[1].ChannelID)
-		assert.False(t, answer.Data.Results[1].Recorded, "a 500 the channel maps to 400 is a business rejection")
-		assert.Equal(t, map[string]float64{"probe-default": 0}, perfGroupRates(t, "probe-mapped"))
+		assert.True(t, answer.Data.Results[1].Recorded, "a 500 the channel maps to 400 is a rejection, a successful call")
+		assert.True(t, answer.Data.Results[1].CountsAsSuccess)
+		assert.Equal(t, map[string]float64{"probe-default": 50}, perfGroupRates(t, "probe-mapped"))
 	})
 
 	t.Run("tests at most ten channels and shares a probe under way", func(t *testing.T) {

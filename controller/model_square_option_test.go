@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -225,4 +226,57 @@ func TestUpdateOptionReadsModelSquareSwitchesBackAsTrueOrFalse(t *testing.T) {
 		assert.Equal(t, want, listed(tc.key), "%s=%q", tc.key, tc.value)
 		assert.Equal(t, tc.on, applied[tc.key](operation_setting.GetModelSquareDisplay()), "%s=%q", tc.key, tc.value)
 	}
+}
+
+// The model square's status bar time range is saved through PUT /api/option/
+// as a whole number of hours from 1 to 168, stored as that number; other
+// values are refused and leave the stored one. A stored value outside the
+// range (edited by hand) reads as the default of 6 hours.
+func TestUpdateOptionStatusWindowHours(t *testing.T) {
+	_, stored := modelSquareOptionsFixture(t)
+	const key = "perf_metrics_setting.status_window_hours"
+	previous := perf_metrics_setting.GetSetting().StatusWindowHours
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: strconv.Itoa(previous)}))
+	})
+	update := func(value any) (bool, string) {
+		t.Helper()
+		body, err := common.Marshal(OptionUpdateRequest{Key: key, Value: value})
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(string(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", 9999)
+		c.Set("role", common.RoleRootUser)
+		c.Set("username", "root-operator")
+		UpdateOption(c)
+		var response struct {
+			Success    bool   `json:"success"`
+			MessageKey string `json:"message_key"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response.Success, response.MessageKey
+	}
+
+	assert.Equal(t, 6, perf_metrics_setting.GetStatusWindowHours(), "the default")
+	for _, tc := range []struct {
+		value any
+		want  int
+	}{{1, 1}, {168, 168}, {"24", 24}, {6.0, 6}} {
+		saved, _ := update(tc.value)
+		require.True(t, saved, "%v", tc.value)
+		assert.Equal(t, strconv.Itoa(tc.want), stored()[key])
+		assert.Equal(t, tc.want, perf_metrics_setting.GetStatusWindowHours())
+	}
+	for _, value := range []any{0, 169, -6, "abc", "2.5", 2.5, ""} {
+		saved, messageKey := update(value)
+		assert.False(t, saved, "%v", value)
+		assert.Equal(t, "Status bar time range must be an integer between 1 and 168 hours", messageKey, "%v", value)
+		assert.Equal(t, "6", stored()[key], "%v leaves the stored value", value)
+		assert.Equal(t, 6, perf_metrics_setting.GetStatusWindowHours())
+	}
+
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{key: "500"}))
+	assert.Equal(t, 6, perf_metrics_setting.GetStatusWindowHours(), "a stored value out of range reads as the default")
 }
