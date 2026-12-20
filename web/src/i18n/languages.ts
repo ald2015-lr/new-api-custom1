@@ -75,6 +75,27 @@ export function convertDetectedLanguage(value: string): string {
   return 'zhCN'
 }
 
+/** The interface language codes, as i18next's `supportedLngs`. */
+export const SUPPORTED_LANGUAGES: string[] = INTERFACE_LANGUAGE_OPTIONS.map(
+  (lang) => lang.code
+)
+
+/**
+ * How i18next detects the interface language at startup (`detection` in
+ * src/i18n/config.ts): the language saved in localStorage, else the
+ * browser's. The locale preload the build writes into index.html
+ * (scripts/locale-preload.mjs) picks the language the same way, which
+ * scripts/__tests__/locale-preload.test.ts checks with these options.
+ */
+export const LANGUAGE_DETECTION = {
+  order: ['localStorage', 'navigator'],
+  lookupLocalStorage: 'i18nextLng',
+  caches: ['localStorage'],
+  // Browsers report `zh-CN`/`zh-TW`/`zh`; map them onto our `zhCN`/`zhTW`
+  // codes (non-Chinese codes pass through for normal supportedLngs matching).
+  convertDetectedLanguage,
+}
+
 /**
  * Convert an interface language code (the values i18next uses, such as `zhCN` /
  * `zhTW`) into a valid BCP-47 locale tag that the `Intl.*` APIs accept.

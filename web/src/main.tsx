@@ -29,6 +29,7 @@ import { applyFaviconToDom } from '@/lib/dom-utils'
 import '@/lib/dayjs'
 import { initializeFrontendCache } from '@/lib/frontend-cache'
 import { createAppQueryClient } from '@/lib/query-client'
+import { prefetchBootRouteChunks } from '@/lib/route-chunk-prefetch'
 import { readCachedStatus, statusQueryOptions } from '@/lib/status-query'
 
 import { DirectionProvider } from './context/direction-provider'
@@ -128,4 +129,11 @@ if (!rootElement.innerHTML) {
       </StrictMode>
     )
   })
+  // Download the page's route chunks while the locale bundle loads, not after
+  // the first render (see prefetchBootRouteChunks). Queued after this task, so
+  // the locale bundle and the API requests started above go out first: over
+  // HTTP/1.1 the browser opens only six connections per host.
+  setTimeout(() => {
+    void prefetchBootRouteChunks(router)
+  }, 0)
 }
