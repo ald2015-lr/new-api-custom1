@@ -66,9 +66,11 @@ type Reply = { data: unknown }
 
 let status: Record<string, unknown>
 let statusReply: () => Promise<Reply>
+let stateReply: () => Promise<Reply>
 let contentReply: () => Promise<Reply>
 let selfReply: () => Promise<Reply>
 let client: QueryClient
+let visibility: DocumentVisibilityState
 
 function account(id: number, seenRevision = 0): AuthUser {
   return {
@@ -77,6 +79,13 @@ function account(id: number, seenRevision = 0): AuthUser {
     role: 1,
     notice_popup_seen_revision: seenRevision,
   }
+}
+
+function badGateway() {
+  return Object.assign(new Error('Request failed with status code 502'), {
+    isAxiosError: true,
+    response: { status: 502, data: {} },
+  })
 }
 
 function deferred<T>() {
@@ -124,10 +133,33 @@ async function renderGate(path = '/') {
   return router
 }
 
+function requestsTo(path: string) {
+  return vi.mocked(api.get).mock.calls.filter(([url]) => url === path)
+}
+
 function popupRequests() {
-  return vi
-    .mocked(api.get)
-    .mock.calls.filter(([url]) => url === '/api/notice/popup')
+  return requestsTo('/api/notice/popup')
+}
+
+function setVisibility(state: DocumentVisibilityState) {
+  visibility = state
+  window.dispatchEvent(new Event('visibilitychange'))
+}
+
+/** Move to the next once-a-minute check of a visible page. */
+async function nextCheck() {
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+}
+
+/** The server publishes `revision` (the same text, a new revision). */
+function publish(revision: number) {
+  status = {
+    ...LIVE_STATUS,
+    notice_popup: { ...LIVE_STATUS.notice_popup, revision },
+  }
+  contentReply = async () => ({
+    data: { success: true, data: { ...CONTENT, revision } },
+  })
 }
 
 function findPopup() {
@@ -155,15 +187,25 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
-  // Intervals (the five-second countdown, and testing-library's polling)
-  // follow real time but can be skipped ahead.
+  // Intervals (the five-second countdown, the once-a-minute check and
+  // testing-library's polling) and the clock follow real time but can be
+  // skipped ahead.
   vi.useFakeTimers({
-    toFake: ['setInterval', 'clearInterval'],
+    toFake: ['setInterval', 'clearInterval', 'Date'],
     shouldAdvanceTime: true,
   })
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  visibility = 'visible'
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibility,
+  })
   status = LIVE_STATUS
   statusReply = async () => ({ data: { success: true, data: status } })
+  // The check answers what the status would say now.
+  stateReply = async () => ({
+    data: { success: true, data: status.notice_popup ?? null },
+  })
   contentReply = async () => ({ data: { success: true, data: CONTENT } })
   // The server's copy of the signed-in account, unchanged by default.
   selfReply = async () => ({
@@ -171,6 +213,7 @@ beforeEach(() => {
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/status') return statusReply()
+    if (url === '/api/notice/popup/state') return stateReply()
     if (url === '/api/notice/popup') return contentReply()
     if (url === '/api/user/self') return selfReply()
     throw new Error(`Unexpected GET ${url}`)
@@ -189,6 +232,7 @@ afterEach(() => {
     closedUntilDate: null,
   })
   localStorage.clear()
+  Reflect.deleteProperty(document, 'visibilityState')
   vi.useRealTimers()
 })
 
@@ -346,7 +390,7 @@ test('an anonymous close goes to the first account that signs in, and the next a
   expect(api.post).toHaveBeenCalledTimes(1)
 })
 
-test('a text that does not match the status is asked for once more after 3 seconds, then the popup is skipped', async () => {
+test('a text that does not match the status is asked for once more after 3 seconds, then again at the next check', async () => {
   const statusResponse = deferred<Reply>()
   statusReply = () => statusResponse.promise
   contentReply = async () => ({
@@ -354,7 +398,13 @@ test('a text that does not match the status is asked for once more after 3 secon
   })
   await renderGate()
   vi.useFakeTimers({
-    toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    toFake: [
+      'setTimeout',
+      'clearTimeout',
+      'setInterval',
+      'clearInterval',
+      'Date',
+    ],
   })
 
   statusResponse.resolve({ data: { success: true, data: status } })
@@ -367,9 +417,30 @@ test('a text that does not match the status is asked for once more after 3 secon
   await act(() => vi.advanceTimersByTimeAsync(100))
   expect(popupRequests()).toHaveLength(2)
   await act(() => vi.advanceTimersByTimeAsync(10_000))
-
   expect(popupRequests()).toHaveLength(2)
   expect(screen.queryByRole('dialog')).toBeNull()
+
+  // The node has caught up. Faking setTimeout dropped the minute timer, so
+  // the next check here is the tab being shown again, 15 s after the load.
+  contentReply = async () => ({ data: { success: true, data: CONTENT } })
+  await act(() => vi.advanceTimersByTimeAsync(5000))
+  act(() => setVisibility('visible'))
+  await vi.waitFor(() =>
+    expect(requestsTo('/api/notice/popup/state')).toHaveLength(1)
+  )
+  // The answer confirms the status; the load starts again.
+  await act(async () => {})
+  await act(() => vi.dynamicImportSettled())
+  expect(popupRequests()).toHaveLength(2)
+  await act(() => vi.advanceTimersByTimeAsync(3000))
+
+  expect(popupRequests()).toHaveLength(3)
+  // vi.waitFor moves the fake clock that the dialog's opening waits on.
+  await vi.waitFor(() =>
+    expect(
+      screen.getByRole('dialog', { name: 'System Notice' })
+    ).toBeInTheDocument()
+  )
 })
 
 test('a text request cancelled by a new session is asked for again instead of skipped', async () => {
@@ -495,14 +566,23 @@ test('a status snapshot in localStorage does not open the popup when the fetched
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 
-test('the popup waits on the sign-in page and opens after navigating to the home page', async () => {
-  const router = await renderGate('/sign-in')
-  await waitForStatus()
-  expect(popupRequests()).toHaveLength(0)
-
-  await act(() => router.navigate({ to: '/' }))
-
+test('the popup opens on the sign-in page, and an anonymous close there is consumed by the first sign-in', async () => {
+  await renderGate('/sign-in')
   expect(await findPopup()).toBeInTheDocument()
+  await unlockAndAcknowledge()
+  expect(readAckRecord()).toMatchObject({ browser: R, pending: R })
+
+  act(() => useAuthStore.getState().auth.setUser(account(7)))
+
+  await waitFor(() =>
+    expect(api.post).toHaveBeenCalledWith(
+      '/api/user/notice_popup/ack',
+      { revision: R },
+      { skipErrorHandler: true }
+    )
+  )
+  expect(readAckRecord()).toMatchObject({ pending: 0, users: [[7, R]] })
+  expect(screen.queryByRole('dialog')).toBeNull()
 })
 
 test('a close in another tab closes the open popup without another server call and marks the notice read', async () => {
@@ -590,4 +670,199 @@ test('the open popup stays open when a refetched status no longer has it', async
   expect(
     screen.getByRole('dialog', { name: 'System Notice' })
   ).toBeInTheDocument()
+})
+
+test('loading a page asks for no popup state; a visible page asks once a minute', async () => {
+  await renderGate()
+  await findPopup()
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(0)
+
+  await nextCheck()
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(1)
+  await nextCheck()
+
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(2)
+  expect(requestsTo('/api/notice/popup/state')[0][1]).toEqual({
+    skipErrorHandler: true,
+  })
+})
+
+test('a new publish opens in a tab left open, at the next check and without a reload', async () => {
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  status = LIVE_STATUS
+  await nextCheck()
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(requestsTo('/api/status')).toHaveLength(2)
+})
+
+test('a hidden tab asks nothing, and asks at once when it is shown again', async () => {
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+
+  act(() => setVisibility('hidden'))
+  await nextCheck()
+  await nextCheck()
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(0)
+  act(() => setVisibility('visible'))
+
+  await waitFor(() =>
+    expect(requestsTo('/api/notice/popup/state')).toHaveLength(1)
+  )
+})
+
+test('a tab shown again within 15 seconds of the page load or the last check asks nothing', async () => {
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+  act(() => setVisibility('visible'))
+  await act(async () => {})
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(0)
+  await nextCheck()
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(1)
+
+  await act(() => vi.advanceTimersByTimeAsync(10_000))
+  act(() => setVisibility('visible'))
+  await act(async () => {})
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(1)
+  await act(() => vi.advanceTimersByTimeAsync(5000))
+  act(() => setVisibility('visible'))
+
+  await waitFor(() =>
+    expect(requestsTo('/api/notice/popup/state')).toHaveLength(2)
+  )
+})
+
+test.each([
+  {
+    failure: 'text request',
+    arrange: () => {
+      const serve = contentReply
+      contentReply = async () => {
+        contentReply = serve
+        throw badGateway()
+      }
+    },
+    attempts: () => popupRequests().length,
+  },
+  {
+    failure: 'account re-read',
+    arrange: () => {
+      useAuthStore.getState().auth.setUser(account(7))
+      const serve = selfReply
+      selfReply = async () => {
+        selfReply = serve
+        throw badGateway()
+      }
+    },
+    attempts: () => requestsTo('/api/user/self').length,
+  },
+  {
+    failure: 'markdown chunk',
+    arrange: () => {
+      vi.mocked(loadMarkdown).mockRejectedValueOnce(
+        Object.assign(new Error('Loading chunk 35875 failed.'), {
+          name: 'ChunkLoadError',
+        })
+      )
+    },
+    attempts: () => vi.mocked(loadMarkdown).mock.calls.length,
+  },
+])(
+  'a popup whose $failure failed opens at the next check',
+  async ({ arrange, attempts }) => {
+    arrange()
+    await renderGate()
+    await waitFor(() => expect(attempts()).toBe(1))
+    await act(() => vi.dynamicImportSettled())
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await nextCheck()
+
+    expect(await findPopup()).toBeInTheDocument()
+    expect(attempts()).toBe(2)
+  }
+)
+
+test('a check that finds the popup turned off refetches the status and keeps the open popup open', async () => {
+  await renderGate()
+  const dialog = await findPopup()
+
+  status = { system_name: 'Test' }
+  await nextCheck()
+
+  await waitFor(() =>
+    expect(client.getQueryData(STATUS_QUERY_KEY)).not.toHaveProperty(
+      'notice_popup'
+    )
+  )
+  expect(requestsTo('/api/status')).toHaveLength(2)
+  expect(dialog).toBeInTheDocument()
+})
+
+test('a revision replaced by a newer publish does not open again when a status still describes it', async () => {
+  await renderGate()
+  await findPopup()
+  await unlockAndAcknowledge()
+  publish(R + 1)
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+  await findPopup()
+  await unlockAndAcknowledge()
+  expect(readAckRecord()).toMatchObject({ browser: R + 1 })
+
+  // A node that has not picked up the newer publish answers the refetch.
+  publish(R)
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+  await act(() => vi.dynamicImportSettled())
+
+  expect(client.getQueryData(STATUS_QUERY_KEY)).toMatchObject({
+    notice_popup: { revision: R },
+  })
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('a check answered with a replaced revision does not refetch the status', async () => {
+  await renderGate()
+  await findPopup()
+  publish(R + 1)
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+  await act(async () => {})
+  const statusRequests = requestsTo('/api/status').length
+
+  stateReply = async () => ({
+    data: { success: true, data: LIVE_STATUS.notice_popup },
+  })
+  await nextCheck()
+  await waitFor(() =>
+    expect(requestsTo('/api/notice/popup/state')).toHaveLength(1)
+  )
+  await act(async () => {})
+
+  expect(requestsTo('/api/status')).toHaveLength(statusRequests)
+})
+
+test('a popup turned off and on again still opens for a visitor who has not closed it', async () => {
+  const serve = contentReply
+  contentReply = async () => {
+    contentReply = serve
+    throw badGateway()
+  }
+  await renderGate()
+  await waitFor(() =>
+    expect(client.getQueryState(['notice-popup', R, VERSION])?.status).toBe(
+      'error'
+    )
+  )
+
+  status = { system_name: 'Test' }
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+  status = LIVE_STATUS
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+
+  expect(await findPopup()).toBeInTheDocument()
 })
