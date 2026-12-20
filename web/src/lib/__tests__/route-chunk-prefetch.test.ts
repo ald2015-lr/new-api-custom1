@@ -31,10 +31,14 @@ import { toast } from 'sonner'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { DEFAULT_AUTH_REDIRECT } from '@/features/auth/lib/auth-redirect'
+import { SESSION_HINT_COOKIE_NAME } from '@/lib/session-hint'
 import { Route as appDashboardIndexRoute } from '@/routes/_authenticated/dashboard/index'
 import type { FileRoutesById } from '@/routeTree.gen'
 
-import { prefetchRouteChunks } from '../route-chunk-prefetch'
+import {
+  prefetchBootRouteChunks,
+  prefetchRouteChunks,
+} from '../route-chunk-prefetch'
 
 /**
  * The routes of the page a sign-in lands on by default (DEFAULT_AUTH_REDIRECT)
@@ -73,13 +77,15 @@ function chunkLoadError(chunk: string) {
 /**
  * A router shaped like the app's: the sign-in page, and console pages behind
  * a layout route with a session guard. Every page is a lazy chunk, as in a
- * production build; the spies record each guard, loader and download.
+ * production build; the spies record each guard, loader and download. The
+ * router starts at `initialEntry`, the URL the visit opened.
  */
 function createTestRouter(
   load: {
     section?: () => Promise<Page>
     keys?: () => Promise<{ options: object }>
-  } = {}
+  } = {},
+  initialEntry = '/sign-in'
 ) {
   const spies = {
     guard: vi.fn(),
@@ -137,14 +143,20 @@ function createTestRouter(
       auth.addChildren([signIn]),
       layout.addChildren([dashboardIndex, dashboardSection, keys]),
     ]),
-    history: createMemoryHistory({ initialEntries: ['/sign-in'] }),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
   })
   return { router, spies }
 }
 
 afterEach(() => {
   sessionStorage.clear()
+  document.cookie = `${SESSION_HINT_COOKIE_NAME}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`
 })
+
+/** The cookie the server sets next to a login session (see session-hint.ts). */
+function setSessionHint() {
+  document.cookie = `${SESSION_HINT_COOKIE_NAME}=1; path=/`
+}
 
 describe('prefetchRouteChunks', () => {
   test('downloads the chunks of every route of the page, without running a guard or loader', async () => {
@@ -236,6 +248,53 @@ describe('prefetchRouteChunks', () => {
       routeId: '/_authenticated/dashboard/$section',
       status: 'success',
     })
+  })
+})
+
+describe('prefetchBootRouteChunks', () => {
+  test('at a console page with the session hint, downloads the layout and the page before the first load, which reuses them', async () => {
+    setSessionHint()
+    const { router, spies } = createTestRouter({}, '/dashboard/overview')
+
+    await prefetchBootRouteChunks(router)
+
+    expect(spies.layout).toHaveBeenCalledTimes(1)
+    expect(spies.section).toHaveBeenCalledTimes(1)
+    expect(spies.keys).not.toHaveBeenCalled()
+    expect(spies.guard).not.toHaveBeenCalled()
+    expect(spies.loader).not.toHaveBeenCalled()
+    expect(router.state.matches).toEqual([])
+
+    await router.load()
+
+    expect(router.state.matches.at(-1)).toMatchObject({
+      routeId: '/_authenticated/dashboard/$section',
+      status: 'success',
+    })
+    expect(spies.layout).toHaveBeenCalledTimes(1)
+    expect(spies.section).toHaveBeenCalledTimes(1)
+  })
+
+  test('at a console page without the session hint, downloads nothing', async () => {
+    const { router, spies } = createTestRouter({}, '/dashboard/overview')
+
+    await prefetchBootRouteChunks(router)
+
+    expect(spies.layout).not.toHaveBeenCalled()
+    expect(spies.section).not.toHaveBeenCalled()
+    expect(spies.guard).not.toHaveBeenCalled()
+  })
+
+  test('at an old console URL, downloads the page it now opens', async () => {
+    setSessionHint()
+    const { router, spies } = createTestRouter({}, '/console?from=bookmark')
+
+    await prefetchBootRouteChunks(router)
+
+    expect(spies.indexGuard).not.toHaveBeenCalled()
+    expect(spies.layout).toHaveBeenCalledTimes(1)
+    expect(spies.section).toHaveBeenCalledTimes(1)
+    expect(spies.keys).not.toHaveBeenCalled()
   })
 })
 

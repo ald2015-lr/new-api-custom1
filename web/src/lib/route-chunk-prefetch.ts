@@ -18,6 +18,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { AnyRoute, AnyRouter } from '@tanstack/react-router'
 
+import type { FileRoutesById } from '@/routeTree.gen'
+
+import { resolveLegacyRoute } from './legacy-route'
+import { hasSessionHint } from './session-hint'
+
+/** The layout route of the console pages, behind the session guard. */
+const CONSOLE_LAYOUT_ROUTE_ID = '/_authenticated' satisfies keyof FileRoutesById
+
 /**
  * The routes whose code the page at `href` needs: every route its path
  * matches, layouts included. A section index route without a page of its own
@@ -54,5 +62,32 @@ export async function prefetchRouteChunks(
     )
   } catch {
     // Left to the navigation, see above.
+  }
+}
+
+/**
+ * Download the code of the page the visit opened while the locale bundle
+ * loads, instead of after the first render: the router itself asks for a
+ * page's chunks only once the app has rendered and every guard of the page
+ * has run. Same rules as prefetchRouteChunks (no guard, loader or request;
+ * the router's own load reuses the downloads; never rejects). An old URL is
+ * mapped to the page it now opens (`/console` -> `/dashboard`). A console
+ * page is skipped when the server's session hint is missing: that visitor is
+ * almost always sent to sign-in, and the console's code would only slow down
+ * the sign-in page.
+ */
+export async function prefetchBootRouteChunks(
+  router: AnyRouter
+): Promise<void> {
+  try {
+    const href = router.latestLocation.href
+    const target = resolveLegacyRoute(href) ?? href
+    const isConsolePage = routesForHref(router, target).some(
+      (route) => route.id === CONSOLE_LAYOUT_ROUTE_ID
+    )
+    if (isConsolePage && !hasSessionHint()) return
+    await prefetchRouteChunks(router, target)
+  } catch {
+    // Left to the navigation, see prefetchRouteChunks.
   }
 }
