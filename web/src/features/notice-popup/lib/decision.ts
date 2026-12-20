@@ -29,17 +29,17 @@ import {
   withUserRevision,
 } from './ack-storage'
 
-// Routes where the popup never opens: sign-in and setup flows, OAuth
-// callbacks, error pages, the full-screen chat link page, and System
-// Settings, so the notice editor is never interrupted.
+// The only routes where the popup never opens: site setup, the OAuth and
+// WeChat-code callbacks (they finish a sign-in and navigate away), the
+// full-screen chat link page, and System Settings, so the notice editor is
+// never interrupted. Sign-in, sign-up, password reset and error pages show it.
 const SUPPRESSED_ROUTE_IDS = new Set([
-  '/(auth)',
   '/setup/',
   '/oauth/$provider',
+  '/(auth)/oauth',
   '/_authenticated/oauth/plugin/$key/callback',
-  '/_authenticated/system-settings',
   '/_authenticated/chat2link',
-  '/_authenticated/errors/$error',
+  '/_authenticated/system-settings',
 ])
 
 /** The live popup from a network-fetched `/api/status`, or null. */
@@ -68,10 +68,7 @@ export function readNoticePopupDescriptor(
 
 /** Whether any of the matched route ids is one where the popup never opens. */
 export function isNoticePopupSuppressed(routeIds: readonly string[]): boolean {
-  return routeIds.some(
-    (routeId) =>
-      SUPPRESSED_ROUTE_IDS.has(routeId) || routeId.startsWith('/(errors)/')
-  )
+  return routeIds.some((routeId) => SUPPRESSED_ROUTE_IDS.has(routeId))
 }
 
 type NoticePopupDecisionInput = {

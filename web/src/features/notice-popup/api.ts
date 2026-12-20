@@ -20,7 +20,8 @@ import { api, getSelf } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import type { AuthUser } from '@/stores/auth-store'
 
-import type { NoticePopupContent } from './types'
+import { readNoticePopupDescriptor } from './lib/decision'
+import type { NoticePopupContent, NoticePopupDescriptor } from './types'
 
 type ApiEnvelope<T> = { success: boolean; message?: string; data: T }
 
@@ -43,6 +44,21 @@ export async function getNoticePopupContent(
     }
   )
   return requireServerSuccess(res.data).data ?? null
+}
+
+/**
+ * The live popup as this node describes it now (the same descriptor as
+ * `/api/status` → `notice_popup`), or null when none is live. A tiny
+ * background check of open pages: no error toast, and it keeps the global
+ * no-store request header (the URL never changes, so nothing may keep it).
+ */
+export async function getNoticePopupState(): Promise<NoticePopupDescriptor | null> {
+  const res = await api.get<ApiEnvelope<unknown>>('/api/notice/popup/state', {
+    skipErrorHandler: true,
+  })
+  return readNoticePopupDescriptor({
+    notice_popup: requireServerSuccess(res.data).data,
+  })
 }
 
 /**

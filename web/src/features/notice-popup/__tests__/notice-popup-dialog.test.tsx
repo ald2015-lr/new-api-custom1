@@ -17,8 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { act, fireEvent, render, screen } from '@testing-library/react'
+import type { ReactNode } from 'react'
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 
+import { Dialog } from '@/components/dialog'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from '@/components/ui/sheet'
 import { formatDateTimeObject } from '@/lib/time'
 
 import { NoticePopupDialog } from '../components/notice-popup-dialog'
@@ -185,3 +193,70 @@ test('in the editor preview, Escape closes the popup during the lock', async () 
     screen.getByRole('button', { name: 'I understand (5s)' })
   ).toBeDisabled()
 })
+
+test('the popup and its backdrop sit on the z-70 layer, above the z-60 mobile sidebar', async () => {
+  const { dialog } = await renderDialog()
+
+  const backdrop = document.querySelector('[data-slot=dialog-overlay]')
+  expect(backdrop).toHaveClass('z-70')
+  expect(backdrop).not.toHaveClass('z-50')
+  expect(dialog).toHaveClass('z-70')
+  expect(dialog).not.toHaveClass('z-50')
+})
+
+test.each([
+  {
+    layer: 'console dialog',
+    name: 'Billing history',
+    render: (onOpenChange: () => void): ReactNode => (
+      <Dialog open onOpenChange={onOpenChange} title='Billing history'>
+        <input aria-label='Search' />
+      </Dialog>
+    ),
+  },
+  {
+    layer: 'mobile sidebar sheet',
+    name: 'Sidebar',
+    render: (onOpenChange: () => void): ReactNode => (
+      <Sheet open onOpenChange={onOpenChange}>
+        <SheetContent side='left' className='z-60'>
+          <SheetTitle>Sidebar</SheetTitle>
+          <SheetDescription>Navigation</SheetDescription>
+          <input aria-label='Search' />
+        </SheetContent>
+      </Sheet>
+    ),
+  },
+])(
+  'opened over an open $layer, the popup takes focus and the layer below stays open',
+  async (row) => {
+    const onLowerOpenChange = vi.fn()
+    const page = (popup: boolean) => (
+      <>
+        {row.render(onLowerOpenChange)}
+        {popup ? (
+          <NoticePopupDialog
+            open
+            content={CONTENT}
+            publishedAt={PUBLISHED_AT}
+            onAcknowledge={vi.fn()}
+          />
+        ) : null}
+      </>
+    )
+    const view = render(page(false))
+    await advance(50)
+    const lower = screen.getByRole('dialog', { name: row.name })
+    expect(lower).toContainElement(document.activeElement as HTMLElement)
+
+    view.rerender(page(true))
+    await act(() => vi.dynamicImportSettled())
+    await advance(50)
+
+    const popup = screen.getByRole('dialog', { name: 'System Notice' })
+    expect(popup).toContainElement(document.activeElement as HTMLElement)
+    expect(popup).toHaveClass('z-70')
+    expect(lower).toBeInTheDocument()
+    expect(onLowerOpenChange).not.toHaveBeenCalled()
+  }
+)
