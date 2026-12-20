@@ -35,6 +35,7 @@ async function productionConfig() {
     command: 'build',
   })
   return config as {
+    plugins: Array<{ name: string; setup(api: unknown): void }>
     html: { meta: Record<string, string> }
     source: { define?: Record<string, string> }
     splitChunks: {
@@ -174,5 +175,56 @@ describe('rsbuild.config.ts', () => {
     expect(table?.test(`${bun}/@tanstack/react-router/dist/esm/index.js`)).toBe(
       false
     )
+  })
+
+  // index.html preloads the visitor's locale chunk (scripts/locale-preload.mjs)
+  // by the chunk names of this build; a missing chunk must fail the build.
+  test('appends the locale preload script after the entry tags, with every lazy locale chunk of the build', async () => {
+    type Tags = {
+      headTags: Array<{ tag: string; attrs?: object; children?: string }>
+      bodyTags: unknown[]
+    }
+    type ModifyTags = (
+      tags: Tags,
+      context: { compilation: unknown; assetPrefix: string }
+    ) => Tags
+    const config = await productionConfig()
+    const plugin = config.plugins.find(
+      (item) => item.name === 'newapi:locale-preload'
+    )
+    let modifyTags: ModifyTags | undefined
+    plugin?.setup({ modifyHTMLTags: (fn: ModifyTags) => (modifyTags = fn) })
+    const entry = { tag: 'script', attrs: { defer: true, src: '/i.js' } }
+    const chunks = (codes: string[]) => ({
+      namedChunks: new Map(
+        codes.map((code) => [
+          `locale-${code}`,
+          { files: new Set([`static/js/async/locale-${code}.0a.js`]) },
+        ])
+      ),
+    })
+
+    const tags = modifyTags?.(
+      { headTags: [entry], bodyTags: [] },
+      {
+        compilation: chunks(['zhCN', 'zhTW', 'fr', 'ru', 'ja', 'vi']),
+        assetPrefix: '/',
+      }
+    )
+
+    expect(tags?.headTags[0]).toBe(entry)
+    expect(tags?.headTags).toHaveLength(2)
+    expect(tags?.headTags[1]?.tag).toBe('script')
+    for (const code of ['zhCN', 'zhTW', 'fr', 'ru', 'ja', 'vi']) {
+      expect(tags?.headTags[1]?.children).toContain(
+        `"/static/js/async/locale-${code}.0a.js"`
+      )
+    }
+    expect(() =>
+      modifyTags?.(
+        { headTags: [entry], bodyTags: [] },
+        { compilation: chunks(['zhCN', 'fr']), assetPrefix: '/' }
+      )
+    ).toThrow(/the build has no "locale-[a-zA-Z]+" chunk/)
   })
 })
