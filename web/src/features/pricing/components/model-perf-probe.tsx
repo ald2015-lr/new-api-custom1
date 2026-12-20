@@ -25,6 +25,7 @@ import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { probePerfModel } from '@/features/performance-metrics/api'
 import { formatLatency } from '@/features/performance-metrics/lib/format'
+import type { PerfProbeResult } from '@/features/performance-metrics/types'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -35,6 +36,29 @@ import {
   requireServerSuccess,
 } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
+
+/**
+ * A channel's result as the status counts it: an upstream's rejection, such
+ * as a 400, failed the test but is a successful call.
+ */
+function ProbeResultBadge(props: { result: PerfProbeResult }) {
+  const { t } = useTranslation()
+  if (props.result.success) {
+    return (
+      <StatusBadge label={t('Success')} variant='success' copyable={false} />
+    )
+  }
+  if (props.result.counts_as_success) {
+    return (
+      <StatusBadge
+        label={t('Answered (rejected upstream)')}
+        variant='success'
+        copyable={false}
+      />
+    )
+  }
+  return <StatusBadge label={t('Failed')} variant='danger' copyable={false} />
+}
 
 /**
  * 「立即检测」 for administrators holding channel:operate: one real test
@@ -74,7 +98,11 @@ export function ModelPerfProbe(props: { modelName: string }) {
   }
 
   const results = probe.data?.data?.results ?? []
-  const succeeded = results.filter((result) => result.success).length
+  // Counted as the status counts them: an upstream's rejection is a
+  // successful call.
+  const succeeded = results.filter(
+    (result) => result.success || result.counts_as_success
+  ).length
   const skipped = probe.data?.data?.skipped_channels ?? 0
 
   return (
@@ -142,19 +170,7 @@ export function ModelPerfProbe(props: { modelName: string }) {
                     <span className='text-muted-foreground font-mono text-xs'>
                       #{result.channel_id}
                     </span>
-                    {result.success ? (
-                      <StatusBadge
-                        label={t('Success')}
-                        variant='success'
-                        copyable={false}
-                      />
-                    ) : (
-                      <StatusBadge
-                        label={t('Failed')}
-                        variant='danger'
-                        copyable={false}
-                      />
-                    )}
+                    <ProbeResultBadge result={result} />
                     {result.latency_ms > 0 && (
                       <span className='text-muted-foreground ml-auto font-mono text-xs tabular-nums'>
                         {formatLatency(result.latency_ms)}

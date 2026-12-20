@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -109,6 +110,13 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		} else {
 			logger.LogError(ctx, common.LogText("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
 			newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
+		}
+		// Gemini's OpenAI-compatible endpoint answers errors as a JSON
+		// array. Its message stays out of the error's text as before, but
+		// the model status reads it: a dead key there is a 400.
+		var errorList []dto.GeneralErrorResponse
+		if common.Unmarshal(responseBody, &errorList) == nil && len(errorList) > 0 {
+			relaycommon.KeepUpstreamMessage(newApiErr, errorList[0].ToMessage())
 		}
 		return
 	}

@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	streamInterruptedCode    = "upstream_stream_interrupted"
+	streamInterruptedCode    = relaycommon.StreamInterruptedErrorCode
 	streamInterruptedMessage = "upstream stream ended before the response was complete"
 )
 

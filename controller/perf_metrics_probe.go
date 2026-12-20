@@ -55,6 +55,10 @@ type perfProbeResult struct {
 	MessageKey    string         `json:"message_key,omitempty"`
 	MessageParams map[string]any `json:"message_params,omitempty"`
 	Recorded      bool           `json:"recorded"`
+	// CountsAsSuccess is how the recorded test counts in the model's status:
+	// true also for a failed test whose upstream answered with a rejection
+	// such as a 400. False when the test was not recorded.
+	CountsAsSuccess bool `json:"counts_as_success"`
 }
 
 type perfProbeData struct {
@@ -374,6 +378,7 @@ func (p *perfProbeRun) test(i int, channel *model.Channel) {
 		perfmetrics.Record(sample)
 	}
 	p.results[i].Recorded = true
+	p.results[i].CountsAsSuccess = samples[0].Success
 	p.recorded++
 }
 
@@ -392,10 +397,11 @@ func recordChannelTestPerf(channel *model.Channel, result testResult, latencyMs 
 // ability for it is enabled on the channel, none if it adds nothing. A test
 // counts as a relay request does: only latency (a test's short answer would
 // distort the throughput), classified on the upstream's status after the
-// channel's status code mapping, and nothing for a test that never sent its
-// request, an upstream's business rejection, or a NovelAI test, which reads
-// the account instead of using the model. Callers leave out tests their own
-// context stopped: the canceled request reads as a connection failure.
+// channel's status code mapping (an upstream's rejection of the request, such
+// as a 400, is a success), and nothing for a test that never sent its request
+// or a NovelAI test, which reads the account instead of using the model.
+// Callers leave out tests their own context stopped: the canceled request
+// reads as a connection failure.
 func channelTestPerfSamples(channel *model.Channel, result testResult, latencyMs int64) []perfmetrics.Sample {
 	if !perf_metrics_setting.GetSetting().Enabled || result.context == nil || channel.Type == constant.ChannelTypeNovelAI {
 		return nil

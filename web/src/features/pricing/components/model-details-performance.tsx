@@ -300,7 +300,7 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
           icon={HeartPulse}
           title={t('Availability (last 24h)')}
           description={t(
-            'Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.',
+            'Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each point covers {{duration}} with traffic; the newest includes the current period.',
             { duration: bucketDurationLabel(t, bucketSeconds) }
           )}
           accent={

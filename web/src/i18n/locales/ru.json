@@ -7935,7 +7935,6 @@
     "Succeeded": "Успешно",
     "Success": "Успешно",
     "Success rate": "Доля успешных запросов",
-    "Success rate excludes business rejections and includes the current partial hour.": "Доля успешных запросов не учитывает отказы по бизнес-правилам и включает текущий неполный час.",
     "Successful logins": "Успешные входы",
     "Successful requests allowed per period. 0 = unlimited.": "Успешных запросов за период. 0 = без ограничений.",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "Успешные периодические или массовые проверки могут восстановить автоматически отключённые каналы. Отключённые вручную остаются отключёнными.",
@@ -9811,8 +9810,11 @@
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
     "Zoom": "Zoom",
-    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Доля успешных недавних запросов без учёта отказов по бизнес-правилам. Каждый столбец охватывает {{duration}} с запросами; последний включает текущий период.",
-    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "Доля успешных запросов не учитывает отказы по бизнес-правилам. Каждая точка охватывает {{duration}} с запросами; последняя включает текущий период.",
+    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Доля успешных запросов за последние {{hours}} ч, не более чем за 72 последних периода с запросами. Отказы вышестоящего сервера (например, ошибки 400) считаются успешными вызовами; одна лишь медлительность не считается сбоем. Каждый столбец охватывает {{duration}} с запросами; последний включает текущий период.",
+    "Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each point covers {{duration}} with traffic; the newest includes the current period.": "Отказы вышестоящего сервера (например, ошибки 400) считаются успешными вызовами; одна лишь медлительность не считается сбоем. Каждая точка охватывает {{duration}} с запросами; последняя включает текущий период.",
+    "Status bar time range (hours)": "Период полос состояния (часы)",
+    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "Полосы состояния на витрине моделей и их доля успешных запросов охватывают не больше этого числа последних часов (1–168) и не больше 72 последних периодов с запросами (6 часов при периодах по 5 минут).",
+    "Status bar time range must be an integer between 1 and 168 hours": "Период полос состояния должен быть целым числом часов от 1 до 168",
     "Recent performance metrics": "Недавние метрики производительности",
     "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · доля успешных {{rate}}",
     "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Отправляет по одному реальному запросу в каждый включённый канал этой модели (не более 10). Статус каналов не меняется.",
@@ -9821,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "Чем мельче интервал агрегации, тем больше строк хранится. Задайте срок хранения, например 30 дней.",
     "No enabled channel serves this model": "Нет включённого канала, обслуживающего эту модель",
     "This model was just checked. Try again in a few seconds": "Эта модель только что проверялась. Повторите попытку через несколько секунд",
-    "The channel test stopped unexpectedly": "Тест канала неожиданно прервался"
+    "The channel test stopped unexpectedly": "Тест канала неожиданно прервался",
+    "Answered (rejected upstream)": "Ответ получен (отклонено поставщиком)"
   }
 }

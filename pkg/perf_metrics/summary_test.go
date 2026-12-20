@@ -31,13 +31,14 @@ import (
 // them returned. It is the oracle of TestQuerySummaryAllMatchesReference:
 // keep its shape when the live query changes, and give it every new rule of
 // what a summary holds (here status points of bucketSeconds, at most
-// statusPointLimit of them) before the live query.
-func querySummaryAllReference(now time.Time, hours int, groups []string, bucketSeconds int64, recentModels ...string) (SummaryAllResult, error) {
+// statusPointLimit of them, only within the status window of windowHours)
+// before the live query.
+func querySummaryAllReference(now time.Time, hours int, groups []string, bucketSeconds int64, windowHours int, recentModels ...string) (SummaryAllResult, error) {
 	if len(recentModels) > MaxRecentModels {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
 	startTs, endTs := queryWindow(now, hours)
-	recentStartTs, _ := queryWindow(now, recentSuccessHistoryHours)
+	statusStartTs := statusWindowStart(now, windowHours, bucketSeconds)
 	allowedGroups := allowedGroupSet(groups)
 	queryStartTs := startTs
 
@@ -50,7 +51,7 @@ func querySummaryAllReference(now time.Time, hours int, groups []string, bucketS
 			continue
 		}
 		recentBuckets[name] = map[int64]counters{}
-		buckets, err := referenceRecentSuccessBuckets(name, recentStartTs, endTs, groups, bucketSeconds, statusPointLimit)
+		buckets, err := referenceRecentSuccessBuckets(name, statusStartTs, endTs, groups, bucketSeconds, statusPointLimit)
 		if err != nil {
 			return SummaryAllResult{}, err
 		}
@@ -94,7 +95,7 @@ func querySummaryAllReference(now time.Time, hours int, groups []string, bucketS
 		if snap.requestCount == 0 {
 			return true
 		}
-		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= recentStartTs {
+		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= statusStartTs {
 			mergeModelBucket(recentBuckets, k.model, k.bucketTs, snap)
 		}
 		if k.bucketTs < queryStartTs {
@@ -116,6 +117,9 @@ func querySummaryAllReference(now time.Time, hours int, groups []string, bucketS
 	totals := map[string]counters{}
 	for name, buckets := range modelBuckets {
 		fromTs := startTs
+		if _, requested := recentBuckets[name]; requested {
+			fromTs = statusStartTs
+		}
 		if points, ok := recentSeries[name]; ok {
 			fromTs = points[0].Ts
 		}
@@ -145,12 +149,18 @@ func querySummaryAllReference(now time.Time, hours int, groups []string, bucketS
 		if total.generationMs > 0 {
 			avgTps = float64(total.outputTokens) / (float64(total.generationMs) / 1000.0)
 		}
+		inWindow := map[int64]counters{}
+		for bucketTs, value := range modelBuckets[name] {
+			if bucketTs >= statusStartTs {
+				inWindow[bucketTs] = value
+			}
+		}
 		models = append(models, ModelSummary{
 			ModelName:           name,
 			AvgLatencyMs:        avgLatency,
 			SuccessRate:         math.Round(successRate*100) / 100,
 			AvgTps:              math.Round(avgTps*100) / 100,
-			RecentSuccessSeries: statusSeries(modelBuckets[name], bucketSeconds),
+			RecentSuccessSeries: statusSeries(inWindow, bucketSeconds),
 			RequestCount:        total.requestCount,
 		})
 	}
@@ -160,7 +170,7 @@ func querySummaryAllReference(now time.Time, hours int, groups []string, bucketS
 
 	return SummaryAllResult{
 		Summary: summarize(all), WindowStart: startTs, WindowEnd: endTs, BucketSeconds: bucketSeconds,
-		Models: models, RecentSuccessSeries: recentSeries,
+		StatusWindowHours: windowHours, Models: models, RecentSuccessSeries: recentSeries,
 	}, nil
 }
 
@@ -262,12 +272,23 @@ func usePerfBucketTime(t *testing.T, bucketTime string) {
 	})
 }
 
+// usePerfStatusWindow sets perf_metrics_setting.status_window_hours for one
+// test.
+func usePerfStatusWindow(t *testing.T, hours int) {
+	t.Helper()
+	previous := perf_metrics_setting.GetSetting().StatusWindowHours
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.status_window_hours": fmt.Sprint(hours)}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.status_window_hours": fmt.Sprint(previous)}))
+	})
+}
+
 // TestQuerySummaryAllStatusPointsFollowTheBucketSize reads a day of
 // five-minute rows, and hourly rows stored before a switch to five minutes,
 // with each bucket size: one point per bucket of the size, coarser rows one
 // point each, at most statusPointLimit points in the requested series, in
 // models[] and on the dashboard (no requested model, whose totals still
-// cover the whole window).
+// cover the whole window). The status window of three days holds every row.
 func TestQuerySummaryAllStatusPointsFollowTheBucketSize(t *testing.T) {
 	for _, dialect := range perfTestDialects {
 		t.Run(dialect.name, func(t *testing.T) {
@@ -307,7 +328,7 @@ func TestQuerySummaryAllStatusPointsFollowTheBucketSize(t *testing.T) {
 			switchedTimes := fineTimes[len(fineTimes)-8:]
 			require.Equal(t, currentHour, switchedTimes[0])
 
-			pricing, err := querySummaryAll(now, 6, groups, []string{"fine", "switched"}, 300)
+			pricing, err := querySummaryAll(now, 6, groups, []string{"fine", "switched"}, 300, 72)
 			require.NoError(t, err)
 			assert.Equal(t, int64(300), pricing.BucketSeconds)
 			newest := fiveMinutes(fineTimes[len(fineTimes)-statusPointLimit:], 50)
@@ -319,20 +340,92 @@ func TestQuerySummaryAllStatusPointsFollowTheBucketSize(t *testing.T) {
 			assert.Equal(t, newest, models["fine"].RecentSuccessSeries)
 			assert.Equal(t, int64(3+8), models["switched"].RequestCount)
 
-			coarse, err := querySummaryAll(now, 6, groups, []string{"fine", "switched"}, 3600)
+			coarse, err := querySummaryAll(now, 6, groups, []string{"fine", "switched"}, 3600, 72)
 			require.NoError(t, err)
 			assert.Equal(t, int64(3600), coarse.BucketSeconds)
 			assert.Equal(t, hourly(dayStart, currentHour, 50), coarse.RecentSuccessSeries["fine"])
 			assert.Equal(t, append(oldHours, SuccessRatePoint{Ts: currentHour, SuccessRate: 0}), coarse.RecentSuccessSeries["switched"])
 			assert.Equal(t, 2*fineRows, lo.KeyBy(coarse.Models, func(m ModelSummary) string { return m.ModelName })["fine"].RequestCount)
 
-			dashboard, err := querySummaryAll(now, 24, groups, nil, 300)
+			dashboard, err := querySummaryAll(now, 24, groups, nil, 300, 72)
 			require.NoError(t, err)
 			assert.Empty(t, dashboard.RecentSuccessSeries)
 			models = lo.KeyBy(dashboard.Models, func(m ModelSummary) string { return m.ModelName })
 			assert.Equal(t, 2*fineRows, models["fine"].RequestCount, "totals over the whole window")
 			assert.Equal(t, newest, models["fine"].RecentSuccessSeries)
 			assert.Equal(t, fiveMinutes(switchedTimes, 0), models["switched"].RecentSuccessSeries)
+		})
+	}
+}
+
+// TestQuerySummaryAllStatusWindow: the status series and the numbers of the
+// requested models cover only the buckets that start within the status
+// window, the current partial one included. A sparse model's rows a day and
+// three days old, which the reproduction showed with hours=6, are left out
+// with the default six hours and shown with 96; a requested model without
+// traffic in the window has neither a series nor a models[] entry; models
+// not requested keep totals over the hours asked for, with their series
+// windowed; one-minute buckets still show at most statusPointLimit points.
+func TestQuerySummaryAllStatusWindow(t *testing.T) {
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			now := time.Date(2026, 9, 14, 12, 37, 0, 0, time.UTC)
+			current := now.Unix() - now.Unix()%300
+			windowStart := statusWindowStart(now, 6, 300)
+			require.Equal(t, time.Date(2026, 9, 14, 6, 40, 0, 0, time.UTC).Unix(), windowStart)
+			row := func(name string, ts, requests, successes int64) model.PerfMetric {
+				return model.PerfMetric{ModelName: name, Group: "default", BucketTs: ts, RequestCount: requests, SuccessCount: successes, TotalLatencyMs: 100 * requests}
+			}
+			rows := []model.PerfMetric{
+				row("edge", windowStart-300, 4, 0), row("edge", windowStart, 2, 2), row("edge", current, 1, 1),
+				row("sparse", current-72*3600, 4, 1), row("sparse", current-24*3600, 4, 0), row("sparse", current-3600, 2, 2),
+				row("stale", current-24*3600, 3, 0),
+				row("other", current-12*3600, 5, 0), row("other", current-600, 5, 5),
+			}
+			minuteStart := statusWindowStart(now, 6, 60)
+			for ts := minuteStart - 600; ts <= now.Unix(); ts += 60 {
+				rows = append(rows, row("busy", ts, 1, 1))
+			}
+			require.NoError(t, model.DB.CreateInBatches(rows, 500).Error)
+			groups := []string{"default"}
+			requested := []string{"edge", "sparse", "stale"}
+
+			result, err := querySummaryAll(now, 24, groups, requested, 300, 6)
+			require.NoError(t, err)
+			assert.Equal(t, 6, result.StatusWindowHours)
+			assert.Equal(t, []SuccessRatePoint{{Ts: windowStart, SuccessRate: 100}, {Ts: current, SuccessRate: 100}}, result.RecentSuccessSeries["edge"],
+				"the first bucket of the window and the current one, not the bucket before")
+			assert.Equal(t, []SuccessRatePoint{{Ts: current - 3600, SuccessRate: 100}}, result.RecentSuccessSeries["sparse"], "no rows from days ago")
+			assert.NotContains(t, result.RecentSuccessSeries, "stale")
+			models := lo.KeyBy(result.Models, func(m ModelSummary) string { return m.ModelName })
+			assert.Equal(t, int64(3), models["edge"].RequestCount)
+			assert.Equal(t, 100.0, models["edge"].SuccessRate)
+			assert.Equal(t, int64(2), models["sparse"].RequestCount)
+			assert.Equal(t, 100.0, models["sparse"].SuccessRate)
+			assert.NotContains(t, models, "stale", "nothing before the window counts")
+			assert.Equal(t, int64(10), models["other"].RequestCount, "a model not requested is summarized over the hours")
+			assert.Equal(t, 50.0, models["other"].SuccessRate)
+			assert.Equal(t, []SuccessRatePoint{{Ts: current - 600, SuccessRate: 100}}, models["other"].RecentSuccessSeries)
+
+			wide, err := querySummaryAll(now, 6, groups, requested, 300, 96)
+			require.NoError(t, err)
+			assert.Equal(t, 96, wide.StatusWindowHours)
+			assert.Equal(t, []SuccessRatePoint{{Ts: current - 72*3600, SuccessRate: 25}, {Ts: current - 24*3600, SuccessRate: 0}, {Ts: current - 3600, SuccessRate: 100}},
+				wide.RecentSuccessSeries["sparse"])
+			assert.Equal(t, []SuccessRatePoint{{Ts: current - 24*3600, SuccessRate: 0}}, wide.RecentSuccessSeries["stale"])
+			assert.Len(t, wide.RecentSuccessSeries["edge"], 3)
+			wideModels := lo.KeyBy(wide.Models, func(m ModelSummary) string { return m.ModelName })
+			assert.Equal(t, int64(10), wideModels["sparse"].RequestCount)
+			assert.Equal(t, 30.0, wideModels["sparse"].SuccessRate)
+
+			minutes, err := querySummaryAll(now, 6, groups, []string{"busy"}, 60, 6)
+			require.NoError(t, err)
+			series := minutes.RecentSuccessSeries["busy"]
+			require.Len(t, series, statusPointLimit, "361 one-minute buckets in the window, the newest 72 shown")
+			assert.Equal(t, now.Unix()-int64(statusPointLimit-1)*60, series[0].Ts)
+			assert.Equal(t, now.Unix(), series[len(series)-1].Ts)
+			assert.Equal(t, int64(statusPointLimit), lo.KeyBy(minutes.Models, func(m ModelSummary) string { return m.ModelName })["busy"].RequestCount)
 		})
 	}
 }
@@ -345,6 +438,9 @@ var (
 	// collations; see storedGroups.
 	summaryTestCaseVariants = []string{"Chat-Pro", "chat-pro "}
 	summaryTestGroups       = []string{"default", "vip", "auto", "svip", "组A", "inactive"}
+	// summaryTestStatusWindows are status windows a site can set: the
+	// shortest, the default, a day and the longest.
+	summaryTestStatusWindows = []int{1, 6, 24, 7 * 24}
 )
 
 type summaryFixture struct {
@@ -465,13 +561,20 @@ func (f *summaryFixture) addEvent(name, group string, ts int64) {
 }
 
 // boundaryTimes are the timestamps around every window start the summary
-// can use, the end of the window and the bucket after it.
+// can use (the hourly windows and the status windows of every bucket size),
+// the end of the window and the bucket after it.
 func (f *summaryFixture) boundaryTimes() []int64 {
 	now := time.Unix(f.now, 0)
 	var times []int64
-	for _, hours := range []int{1, 6, 24, recentSuccessHistoryHours, 24 * 30} {
+	for _, hours := range []int{1, 6, 24, 7 * 24, 24 * 30} {
 		start, _ := queryWindow(now, hours)
 		times = append(times, start-1, start, start+3599)
+	}
+	for _, windowHours := range summaryTestStatusWindows {
+		for _, bucketSeconds := range []int64{60, 300, 3600} {
+			start := statusWindowStart(now, windowHours, bucketSeconds)
+			times = append(times, start-1, start)
+		}
 	}
 	current := f.align(f.now)
 	return append(times, f.now, current, current+f.bucketSize(current))
@@ -479,7 +582,7 @@ func (f *summaryFixture) boundaryTimes() []int64 {
 
 func (f *summaryFixture) addActivity(name, group string) {
 	rng := f.rng
-	recentStart, _ := queryWindow(time.Unix(f.now, 0), recentSuccessHistoryHours)
+	recentStart, _ := queryWindow(time.Unix(f.now, 0), 7*24)
 	switch rng.Intn(6) {
 	case 0:
 		// No traffic in this group.
@@ -508,7 +611,7 @@ func (f *summaryFixture) addActivity(name, group string) {
 			}
 		}
 	case 4:
-		// Only before the seven-day status history.
+		// Only before the widest status window.
 		for range 1 + rng.Intn(5) {
 			f.addEvent(name, group, recentStart-1-rng.Int63n(3*86400))
 		}
@@ -687,9 +790,10 @@ func TestQuerySummaryAllMatchesReference(t *testing.T) {
 					// The configured size, which may differ from the size the
 					// rows were stored with.
 					bucketSeconds := []int64{60, 300, 3600}[rng.Intn(3)]
-					label := fmt.Sprintf("seed=%d call=%d bucket=%d hours=%d groups=%q recent=%q", seed, call, bucketSeconds, hours, groups, recent)
-					want, wantErr := querySummaryAllReference(now, hours, groups, bucketSeconds, recent...)
-					got, gotErr := querySummaryAll(now, hours, groups, recent, bucketSeconds)
+					windowHours := summaryTestStatusWindows[rng.Intn(len(summaryTestStatusWindows))]
+					label := fmt.Sprintf("seed=%d call=%d bucket=%d window=%d hours=%d groups=%q recent=%q", seed, call, bucketSeconds, windowHours, hours, groups, recent)
+					want, wantErr := querySummaryAllReference(now, hours, groups, bucketSeconds, windowHours, recent...)
+					got, gotErr := querySummaryAll(now, hours, groups, recent, bucketSeconds, windowHours)
 					coverage.observe(want, wantErr, groups)
 					if wantErr != nil {
 						require.EqualError(t, gotErr, wantErr.Error(), label)
@@ -785,9 +889,9 @@ func TestQuerySummaryAllCollationEqualSpellings(t *testing.T) {
 					for _, groups := range [][]string{nil, {"default", "vip", "auto"}, {"vip", "auto"}} {
 						for _, recent := range requests {
 							label := fmt.Sprintf("order=%v hours=%d groups=%q recent=%q", order, hours, groups, recent)
-							want, err := querySummaryAllReference(now, hours, groups, 300, recent...)
+							want, err := querySummaryAllReference(now, hours, groups, 300, 24, recent...)
 							require.NoError(t, err, label)
-							got, err := querySummaryAll(now, hours, groups, recent, 300)
+							got, err := querySummaryAll(now, hours, groups, recent, 300, 24)
 							require.NoError(t, err, label)
 							sortModelTies(want.Models)
 							require.Equal(t, want, got, label)
@@ -875,10 +979,10 @@ func TestQuerySummaryAllStatementCount(t *testing.T) {
 					var want, got SummaryAllResult
 					var wantErr, gotErr error
 					wantStatements, wantRows := countStatements(func() {
-						want, wantErr = querySummaryAllReference(now, 24, tc.groups, 300, tc.recent...)
+						want, wantErr = querySummaryAllReference(now, 24, tc.groups, 300, 7*24, tc.recent...)
 					})
 					gotStatements, gotRows := countStatements(func() {
-						got, gotErr = querySummaryAll(now, 24, tc.groups, tc.recent, 300)
+						got, gotErr = querySummaryAll(now, 24, tc.groups, tc.recent, 300, 7*24)
 					})
 					require.NoError(t, wantErr)
 					require.NoError(t, gotErr)
@@ -972,7 +1076,7 @@ func TestQuerySummaryAllStatementTexts(t *testing.T) {
 			// buckets before the window.
 			for count := 1; count <= MaxRecentModels; count++ {
 				for _, batch := range [][]string{names[:count], names[MaxRecentModels-count:]} {
-					_, err := querySummaryAll(now, 24, []string{"default", "vip"}, batch, 300)
+					_, err := querySummaryAll(now, 24, []string{"default", "vip"}, batch, 300, 7*24)
 					require.NoError(t, err)
 				}
 			}
@@ -1034,7 +1138,7 @@ func TestQuerySummaryAllSlowLogLines(t *testing.T) {
 				ParameterizedQueries: true,
 			})})
 			defer func() { model.DB = db }()
-			_, err := querySummaryAll(now, 24, []string{"default", "vip", "auto"}, names, 300)
+			_, err := querySummaryAll(now, 24, []string{"default", "vip", "auto"}, names, 300, 72)
 			require.NoError(t, err)
 
 			require.Len(t, lines.entries, 2)
@@ -1138,6 +1242,16 @@ func TestQuerySummaryAllCachedSharesOnlyEqualRequests(t *testing.T) {
 	var hourly SummaryAllResult
 	require.Equal(t, int64(2), statementsOf(func() { hourly = query(24, []string{"default", "vip"}, "chat", "vip-only") }))
 	require.Equal(t, int64(3600), hourly.BucketSeconds)
+	require.Equal(t, 6, hourly.StatusWindowHours)
+	// Nor one read with another status window: the rows, two hours old, are
+	// outside the last hour.
+	usePerfStatusWindow(t, 1)
+	var lastHour SummaryAllResult
+	require.Equal(t, int64(2), statementsOf(func() { lastHour = query(24, []string{"default", "vip"}, "chat", "vip-only") }))
+	require.Equal(t, 1, lastHour.StatusWindowHours)
+	require.Empty(t, lastHour.Models)
+	require.Empty(t, lastHour.RecentSuccessSeries)
+	require.Equal(t, int64(0), statementsOf(func() { query(24, []string{"default", "vip"}, "chat", "vip-only") }))
 }
 
 // pausingLogger holds the statement numbered pauseAt, once it has run,

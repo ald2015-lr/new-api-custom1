@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
+import { createContext } from 'react'
 
 import { formatUptimePct } from '@/features/performance-metrics/lib/format'
 
@@ -33,6 +34,20 @@ const STATUS_BAR_MAX = 72
 const STATUS_BAR_MIN = 12
 /** Bars of a strip that has not been measured (no layout, first render). */
 const STATUS_BAR_UNMEASURED = 24
+
+export type StatusWindow = {
+  /** Hours the status bars cover, as the summary reports it. */
+  hours?: number
+  /** Seconds one status bar covers, as the summary reports it. */
+  bucketSeconds?: number
+}
+
+/**
+ * The status window of the summary the card badges come from. A model
+ * without data in the window has no perf object, yet its help text still
+ * names the window the server judged it over.
+ */
+export const StatusWindowContext = createContext<StatusWindow>({})
 
 /**
  * The bucket size of a status series. An older server sends none and always

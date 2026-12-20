@@ -28,9 +28,16 @@ func (r *StreamResult) Error(err error) {
 	}
 	r.status.RecordError(err.Error())
 	var apiErr *types.NewAPIError
-	if errors.As(err, &apiErr) {
-		r.status.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+	if !errors.As(err, &apiErr) {
+		return
 	}
+	code, errorType := string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type
+	if apiErr.GetErrorType() == types.ErrorTypeNewAPIError {
+		// The gateway's own error, not an error event of the upstream.
+		r.status.MarkGatewayFailed(code, errorType, apiErr.StatusCode)
+		return
+	}
+	r.status.MarkFailed(code, errorType, apiErr.StatusCode)
 }
 
 // Stop records a fatal error and marks the stream to stop after this chunk.

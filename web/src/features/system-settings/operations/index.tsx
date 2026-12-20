@@ -65,6 +65,7 @@ const defaultOperationsSettings: OperationsSettings = {
   'perf_metrics_setting.flush_interval': 1,
   'perf_metrics_setting.bucket_time': '5min',
   'perf_metrics_setting.retention_days': 0,
+  'perf_metrics_setting.status_window_hours': 6,
 }
 
 export function OperationsSettings() {
