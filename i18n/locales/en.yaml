@@ -134,6 +134,10 @@ group_access.topup_required: "Group {{.Group}} requires a cumulative top-up of a
 group_access.whitelist_only: "Group {{.Group}} is restricted to specific users"
 channel_quota.exhausted: "This group has reached its usage limit, please switch to another group"
 
+# Per-user usage restrictions
+user_access.model_denied: "Your account is not allowed to use model {{.Model}}. Contact the administrator if you need it."
+user_access.group_denied: "Your account is not allowed to use group {{.Group}}. Contact the administrator if you need it."
+
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}'s initial token"
 email.verification.subject: "{{.SystemName}} email verification"

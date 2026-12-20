@@ -32,6 +32,15 @@ export type UserStatus = z.infer<typeof userStatusSchema>
 export const userRoleSchema = z.number()
 export type UserRole = z.infer<typeof userRoleSchema>
 
+/**
+ * Per-user usage restrictions set by an administrator. A model rule is a
+ * keyword (substring, A-Z case-insensitive) or a whole-name `*` wildcard.
+ */
+export type UserAccessRestrictions = {
+  denied_groups: string[]
+  denied_models: string[]
+}
+
 export const userSchema = z.object({
   id: z.number(),
   username: z.string(),
@@ -67,6 +76,13 @@ export const userSchema = z.object({
   remark: z.string().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
+    .optional(),
+  /** Admin views only; the stored lists (the user's own group may appear) */
+  access_restrictions: z
+    .object({
+      denied_groups: z.array(z.string()),
+      denied_models: z.array(z.string()),
+    })
     .optional(),
 })
 export type User = z.infer<typeof userSchema>
@@ -137,6 +153,7 @@ export interface UserFormData {
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
+  access_restrictions?: UserAccessRestrictions // Only used when updating user
 }
 
 export type ManageUserAction =

@@ -1918,6 +1918,17 @@ export const STATIC_I18N_KEYS = [
   'The announcement was not found. Save the announcement list first.',
   'Several saved announcements have ID {{id}}. Save the announcement list again, then publish.',
   'The announcement has changed since this page was loaded. Refresh the page and publish again.',
+  // Per-user usage restrictions: the server's refusals when saving them, and
+  // when an API key is created on a group the user may not use.
+  'Your account is not allowed to use group {{group}}. Contact the administrator if you need it.',
+  'The auto group cannot be denied',
+  "Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group",
+  'At most {{max}} denied groups are allowed',
+  'At most {{max}} denied model rules are allowed',
+  'A denied group name can be at most {{max}} characters',
+  'A denied model rule can be at most {{max}} characters',
+  'Denied model rules cannot contain control or invisible characters',
+  'The usage restrictions are too long',
   // Responses and settings that belong to another account (response-identity),
   // and the server's OAuth browser binding (server error code map).
   "A network intermediary returned another account's data. It was blocked. Please contact the site administrator.",

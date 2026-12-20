@@ -166,6 +166,41 @@ func TestCheckResponsesWSModelAccessMatchesHTTPTokenLimits(t *testing.T) {
 	}
 }
 
+// Models an administrator denied the user are refused for every
+// response.create, whether or not the token has its own model limit.
+func TestCheckResponsesWSModelAccessRefusesModelsDeniedToTheUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	restricted := model.UserBase{Id: 7, Group: "default", AccessRestrictions: `{"denied_groups":[],"denied_models":["claude"]}`}
+	for _, tc := range []struct {
+		model      string
+		tokenLimit map[string]bool
+		denied     bool
+	}{
+		{model: "claude-sonnet-4", denied: true},
+		{model: "claude-sonnet-4", tokenLimit: map[string]bool{"claude-sonnet-4": true}, denied: true},
+		{model: "gpt-5.1"},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+		c.Request.Header.Set("Accept-Language", "en")
+		restricted.WriteContext(c)
+		if tc.tokenLimit != nil {
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+			common.SetContextKey(c, constant.ContextKeyTokenModelLimit, tc.tokenLimit)
+		}
+		apiErr := checkResponsesWSModelAccess(c, tc.model)
+		if !tc.denied {
+			assert.Nil(t, apiErr, tc.model)
+			continue
+		}
+		require.NotNil(t, apiErr, tc.model)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeAccessDenied, apiErr.GetErrorCode())
+		assert.Equal(t, "Your account is not allowed to use model claude-sonnet-4. Contact the administrator if you need it.", apiErr.Error())
+		assert.False(t, service.ShouldRetryRelayError(c, apiErr, 2))
+	}
+}
+
 func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
@@ -302,6 +337,48 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
 	assert.ErrorContains(t, apiErr, "upstream route changed")
+}
+
+// A connection that an administrator's key pinned to a channel stops at the
+// next response.create once every group of that channel is denied to them.
+func TestRestoreConnectionContextRefusesAnAdminPinToADeniedGroup(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	database := setupRelayChannelDB(t)
+	channel := &model.Channel{Name: "vip-only", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "vip"}
+	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	require.NoError(t, database.Create(channel).Error)
+	session := &responsesWSSession{lockedChannelID: channel.Id, lockedModel: "ws-model", lockedKey: "sk-test",
+		lockedContext: map[constant.ContextKey]any{constant.ContextKeyChannelBaseUrl: channel.GetBaseURL(), constant.ContextKeyChannelHeaderOverride: channel.GetHeaderOverride()}}
+
+	for _, tc := range []struct {
+		name         string
+		restrictions string
+		denied       bool
+	}{
+		{name: "no restrictions"},
+		{name: "channel group denied", restrictions: `{"denied_groups":["vip"],"denied_models":[]}`, denied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			c.Request.Header.Set("Accept-Language", "en")
+			admin := model.UserBase{Id: 9, Role: common.RoleAdminUser, Group: "default", AccessRestrictions: tc.restrictions}
+			c.Set("id", admin.Id)
+			c.Set("role", admin.Role)
+			admin.WriteContext(c)
+			service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: channel.Id, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken, RetryMode: appdto.PinRetrySingleAttempt})
+
+			apiErr := session.restoreConnectionContext(c, "ws-model")
+			if !tc.denied {
+				require.Nil(t, apiErr)
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+			assert.Equal(t, types.ErrorCodeAccessDenied, apiErr.GetErrorCode())
+			assert.Equal(t, "Your account is not allowed to use group vip. Contact the administrator if you need it.", apiErr.Error())
+		})
+	}
 }
 
 func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {

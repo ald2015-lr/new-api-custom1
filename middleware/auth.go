@@ -689,7 +689,12 @@ func TokenAuth() func(c *gin.Context) {
 		}
 
 		userCache.WriteContext(c)
-		groupAccessSubject := service.GroupAccessSubject{UserId: userCache.Id, Role: userCache.Role, Group: userCache.Group}
+		groupAccessSubject := service.GroupAccessSubject{
+			UserId:       userCache.Id,
+			Role:         userCache.Role,
+			Group:        userCache.Group,
+			DeniedGroups: service.UserAccessRestrictionsFromContext(c).DeniedGroups,
+		}
 		common.SetContextKey(c, constant.ContextKeyGroupAccessSubject, groupAccessSubject)
 
 		userGroup := userCache.Group

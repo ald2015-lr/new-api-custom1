@@ -22,6 +22,17 @@ For commercial licensing, please contact support@quantumnous.com
 export { getUserActionMessage } from './user-actions'
 
 // ============================================================================
+// Usage Restrictions
+// ============================================================================
+export {
+  matchDeniedModel,
+  blocksEveryModel,
+  isUserRestricted,
+  sameAccessRestrictions,
+  UNREADABLE_ACCESS_RESTRICTIONS,
+} from './access-restrictions'
+
+// ============================================================================
 // Form Utilities
 // ============================================================================
 export {

@@ -51,6 +51,15 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		// Models an administrator denied this user, pinned or not and whatever
+		// the token's own model limit. Requests that select no channel are
+		// task fetches, which stay allowed for earlier tasks.
+		if shouldSelectChannel && modelRequest.Model != "" {
+			if message := service.UserModelDenialMessage(c, modelRequest.Model); message != "" {
+				abortWithOpenAiMessage(c, http.StatusForbidden, message, types.ErrorCodeAccessDenied)
+				return
+			}
+		}
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
 			// Select a channel for the user

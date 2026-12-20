@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -415,9 +416,10 @@ func Register(c *gin.Context) {
 }
 
 // applyAdminUserView prepares users for an administrator's list or detail
-// view: role-10 users get admin_role (admin or deputy), and the Stripe
-// customer id is blanked for a viewer without billing:read. Call it after the
-// users were read, never inside a transaction.
+// view: role-10 users get admin_role (admin or deputy), every user gets the
+// stored access_restrictions, and the Stripe customer id is blanked for a
+// viewer without billing:read. Call it after the users were read, never inside
+// a transaction.
 func applyAdminUserView(c *gin.Context, users ...*model.User) error {
 	adminIDs := make([]int, 0, len(users))
 	for _, user := range users {
@@ -440,6 +442,8 @@ func applyAdminUserView(c *gin.Context, users ...*model.User) error {
 		if hideStripeCustomer {
 			user.StripeCustomer = ""
 		}
+		restrictions := model.ParseUserAccessRestrictions(user.Id, user.AccessRestrictions)
+		user.AccessRestrictionsView = &restrictions
 	}
 	return nil
 }
@@ -790,37 +794,39 @@ func generateDefaultSidebarConfig(userRole int) string {
 	return string(configBytes)
 }
 
+// GetUserModels lists the models the signed-in user can use in group (all
+// usable groups when empty). Groups and models an administrator denied the
+// user are left out; a denied group lists nothing.
 func GetUserModels(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		id = c.GetInt("id")
-	}
-	user, err := model.GetUserCache(id)
+	user, err := model.GetUserCache(c.GetInt("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	restrictions := user.GetAccessRestrictions()
 	groups := service.GetUserUsableGroups(user.Group)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
 	case group == "":
 		for g := range groups {
-			groupsToQuery = append(groupsToQuery, g)
+			if !restrictions.DeniesGroup(g) {
+				groupsToQuery = append(groupsToQuery, g)
+			}
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = slices.DeleteFunc(service.GetUserAutoGroup(user.Group), restrictions.DeniesGroup)
 		}
 	default:
-		if _, ok := groups[group]; ok {
+		if _, ok := groups[group]; ok && !restrictions.DeniesGroup(group) {
 			groupsToQuery = []string{group}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModelsCached(groupsToQuery),
+		"data":    service.FilterUserDeniedModels(restrictions, service.GetGroupsEnabledModelsCached(groupsToQuery)),
 	})
 }
 
@@ -855,6 +861,17 @@ func UpdateUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
 	}
+	// Absent or null access_restrictions keep the stored value; an object
+	// replaces it. The user's group after this update cannot be denied.
+	var restrictions model.UserAccessRestrictions
+	encodedRestrictions := originUser.AccessRestrictions
+	if updatedUser.AccessRestrictionsView != nil {
+		restrictions, encodedRestrictions, err = service.NormalizeUserAccessRestrictions(*updatedUser.AccessRestrictionsView, updatedUser.Group)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	updatePassword := updatedUser.Password != ""
 	if updatePassword && !requireCredentialResetPermission(c) {
 		return
@@ -874,10 +891,20 @@ func UpdateUser(c *gin.Context) {
 		auditParams["password_reset"] = updatePassword
 		auditParams["admin_permissions_updated"] = updatedUser.AdminPermissions != nil
 	}
+	if encodedRestrictions != originUser.AccessRestrictions {
+		auditParams["access_restrictions_updated"] = true
+		auditParams["denied_group_count"] = len(restrictions.DeniedGroups)
+		auditParams["denied_model_count"] = len(restrictions.DeniedModels)
+	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if updatedUser.AccessRestrictionsView != nil {
+			if err := model.UpdateUserAccessRestrictionsWithTx(tx, updatedUser.Id, encodedRestrictions); err != nil {
+				return err
+			}
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched

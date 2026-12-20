@@ -228,3 +228,147 @@ func TestCheckPinnedChannelAccess(t *testing.T) {
 		})
 	}
 }
+
+// Groups an administrator denied a user are refused before the recharge gate,
+// for every role, and never shown as locked; the own group stays allowed.
+func TestCheckGroupAccessRefusesGroupsDeniedToTheUser(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupGroupAccessTest(t, `[{"group":"svip","min_topup":50,"users":[]}]`)
+	model.InvalidateUserTopupTotalCache(41)
+	stored := model.UserBase{Id: 41, Group: "vvip", AccessRestrictions: `{"denied_groups":["svip","vvip","default"],"denied_models":[]}`}
+	deniedGroups := stored.GetAccessRestrictions().DeniedGroups
+	member := GroupAccessSubject{UserId: 41, Role: common.RoleCommonUser, Group: "vvip", DeniedGroups: deniedGroups}
+	admin := GroupAccessSubject{UserId: 41, Role: common.RoleAdminUser, Group: "vvip", DeniedGroups: deniedGroups}
+
+	for _, tc := range []struct {
+		name    string
+		subject GroupAccessSubject
+		group   string
+		denied  bool
+	}{
+		{"denied ungated group", member, "default", true},
+		{"denied gated group", member, "svip", true},
+		{"administrators included", admin, "default", true},
+		{"own group listed in the stored value", member, "vvip", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newGroupAccessContext()
+			denial, err := CheckGroupAccess(ctx, tc.subject, tc.group)
+			require.NoError(t, err)
+			if !tc.denied {
+				assert.Nil(t, denial)
+				return
+			}
+			require.NotNil(t, denial)
+			assert.True(t, denial.UserDenied)
+			assert.Equal(t, "Your account is not allowed to use group "+tc.group+". Contact the administrator if you need it.", denial.Message(ctx))
+		})
+	}
+
+	ctx := newGroupAccessContext()
+	assert.Equal(t, []string{"vvip"}, FilterGroupsByAccess(ctx, member, []string{"default", "svip", "vvip"}))
+	assert.Empty(t, GetLockedUsableGroups(ctx, member, map[string]string{"default": "Default", "svip": "SVIP", "vvip": "VVIP"}))
+
+	// Without per-user restrictions the gate behaves as before.
+	unrestricted := GroupAccessSubject{UserId: 41, Role: common.RoleCommonUser, Group: "default"}
+	assert.Equal(t, []string{"default", "vvip"}, FilterGroupsByAccess(ctx, unrestricted, []string{"default", "svip", "vvip"}))
+	denial, err := CheckGroupAccess(ctx, unrestricted, "svip")
+	require.NoError(t, err)
+	require.NotNil(t, denial)
+	assert.False(t, denial.UserDenied)
+	assert.Equal(t, map[string]LockedGroup{"svip": {Desc: "SVIP", Ratio: 2, MinTopup: 50}},
+		GetLockedUsableGroups(ctx, unrestricted, map[string]string{"default": "Default", "svip": "SVIP"}))
+
+	// The dashboard subject (playground, token pages) reads the restrictions
+	// UserBase.WriteContext stored.
+	stored.WriteContext(ctx)
+	ctx.Set("id", 41)
+	assert.Equal(t, deniedGroups, GroupAccessSubjectFromContext(ctx, "").DeniedGroups)
+}
+
+// Channel selection also accepts a name without its reasoning suffix, so a
+// rule that matches only that routing name still denies the request.
+func TestUserDeniedModelRuleChecksRoutingNames(t *testing.T) {
+	require.Equal(t, "o3-mini", ratio_setting.RoutingMatchModelName("o3-mini-high"))
+	restrictions := model.UserAccessRestrictions{DeniedModels: []string{"*-mini"}}
+
+	_, direct := model.MatchDeniedModel(restrictions.DeniedModels, "o3-mini-high")
+	assert.False(t, direct)
+	rule, denied := UserDeniedModelRule(restrictions, "o3-mini-high")
+	assert.True(t, denied)
+	assert.Equal(t, "*-mini", rule)
+	_, denied = UserDeniedModelRule(restrictions, "o3")
+	assert.False(t, denied)
+	assert.Equal(t, []string{"o3", "gpt-4o"}, FilterUserDeniedModels(restrictions, []string{"o3", "o3-mini", "gpt-4o", "o3-mini-high"}))
+}
+
+func TestNormalizeUserAccessRestrictions(t *testing.T) {
+	previousGroupRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousGroupRatios)) })
+	groupRatios := map[string]float64{"default": 1, "vip": 1, "VIP": 1}
+	manyGroups := make([]string, 0, 51)
+	for i := range 51 {
+		name := fmt.Sprintf("g%02d", i)
+		groupRatios[name] = 1
+		manyGroups = append(manyGroups, name)
+	}
+	encodedRatios, err := common.Marshal(groupRatios)
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(string(encodedRatios)))
+	manyRules := make([]string, 0, 101)
+	for i := range 101 {
+		manyRules = append(manyRules, fmt.Sprintf("model-%d", i))
+	}
+
+	for _, tc := range []struct {
+		name        string
+		input       model.UserAccessRestrictions
+		wantStored  string
+		wantMessage string
+		wantParams  map[string]any
+	}{
+		{name: "rules trimmed and deduplicated", input: model.UserAccessRestrictions{DeniedModels: []string{"  claude  ", "Claude", "", "gpt-4*"}},
+			wantStored: `{"denied_groups":[],"denied_models":["claude","gpt-4*"]}`},
+		{name: "group names are case-sensitive", input: model.UserAccessRestrictions{DeniedGroups: []string{" vip ", "vip", "VIP"}},
+			wantStored: `{"denied_groups":["vip","VIP"],"denied_models":[]}`},
+		{name: "only blanks", input: model.UserAccessRestrictions{DeniedGroups: []string{" "}, DeniedModels: []string{"", "\t"}}, wantStored: ""},
+		{name: "nothing", input: model.UserAccessRestrictions{}, wantStored: ""},
+		{name: "auto", input: model.UserAccessRestrictions{DeniedGroups: []string{"auto"}}, wantMessage: "The auto group cannot be denied"},
+		{name: "own group", input: model.UserAccessRestrictions{DeniedGroups: []string{"default"}}, wantMessage: "Group {{group}} is the user's own group and cannot be denied. Remove it from the denied groups, or give the user another group", wantParams: map[string]any{"group": "default"}},
+		{name: "unknown group", input: model.UserAccessRestrictions{DeniedGroups: []string{"nope"}}, wantMessage: "Group {{group}} does not exist", wantParams: map[string]any{"group": "nope"}},
+		{name: "long group name", input: model.UserAccessRestrictions{DeniedGroups: []string{strings.Repeat("g", 65)}},
+			wantMessage: "A denied group name can be at most {{max}} characters", wantParams: map[string]any{"max": 64}},
+		{name: "invisible character", input: model.UserAccessRestrictions{DeniedModels: []string{"clau\u200bde"}}, wantMessage: "Denied model rules cannot contain control or invisible characters"},
+		{name: "control character", input: model.UserAccessRestrictions{DeniedModels: []string{"clau\nde"}}, wantMessage: "Denied model rules cannot contain control or invisible characters"},
+		{name: "too many groups", input: model.UserAccessRestrictions{DeniedGroups: manyGroups}, wantMessage: "At most {{max}} denied groups are allowed", wantParams: map[string]any{"max": 50}},
+		{name: "too many rules", input: model.UserAccessRestrictions{DeniedModels: manyRules}, wantMessage: "At most {{max}} denied model rules are allowed", wantParams: map[string]any{"max": 100}},
+		{name: "long rule", input: model.UserAccessRestrictions{DeniedModels: []string{strings.Repeat("模", 129)}},
+			wantMessage: "A denied model rule can be at most {{max}} characters", wantParams: map[string]any{"max": 128}},
+		{name: "rule of 128 characters", input: model.UserAccessRestrictions{DeniedModels: []string{strings.Repeat("模", 128)}},
+			wantStored: `{"denied_groups":[],"denied_models":["` + strings.Repeat("模", 128) + `"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, stored, err := NormalizeUserAccessRestrictions(tc.input, "default")
+			if tc.wantMessage == "" {
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantStored, stored)
+				return
+			}
+			var message *common.Message
+			require.ErrorAs(t, err, &message)
+			assert.Equal(t, tc.wantMessage, message.Key)
+			assert.Equal(t, tc.wantParams, message.Params)
+		})
+	}
+
+	// The stored JSON must fit a MySQL TEXT column even though the encoder
+	// escapes <, > and &.
+	escaped := make([]string, 0, 100)
+	for i := range 100 {
+		escaped = append(escaped, fmt.Sprintf("%03d", i)+strings.Repeat("<", 125))
+	}
+	_, _, err = NormalizeUserAccessRestrictions(model.UserAccessRestrictions{DeniedModels: escaped}, "default")
+	var message *common.Message
+	require.ErrorAs(t, err, &message)
+	assert.Equal(t, "The usage restrictions are too long", message.Key)
+}

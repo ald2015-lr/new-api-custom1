@@ -364,6 +364,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if exhausted, message := model.ChannelQuotaExhaustion(channel.Id); exhausted {
 			return nil, "", channelQuotaExhaustedSelectError(&model.ChannelQuotaExhaustedError{Message: message})
 		}
+		if message := TokenPinDenialMessage(c, pin, channel); message != "" {
+			return nil, "", &ChannelSelectError{StatusCode: http.StatusForbidden, Code: types.ErrorCodeAccessDenied, Message: message}
+		}
 		if ok, kind := model.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
 			return nil, "", &ChannelSelectError{
 				StatusCode: http.StatusBadRequest, Code: types.ErrorCode(kind), MessageID: i18n.MsgDistributorNoAvailableChannel,

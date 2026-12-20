@@ -697,6 +697,13 @@ func RelayTask(c *gin.Context) {
 		respondTaskSubmissionError(c, taskErr)
 		return
 	}
+	// A remix names no model, so Distribute could not check it: the model
+	// comes from the earlier task.
+	if message := service.UserModelDenialMessage(c, relayInfo.OriginModelName); message != "" {
+		taskErr = service.TaskErrorWrapperLocal(errors.New(message), "access_denied", http.StatusForbidden)
+		respondTaskSubmissionError(c, taskErr)
+		return
+	}
 	if taskErr = relay.ApplyOriginTaskAffinity(c, relayInfo); taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
 		return

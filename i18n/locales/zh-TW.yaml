@@ -135,6 +135,10 @@ group_access.topup_required: "分組 {{.Group}} 需要累計充值滿 {{.Require
 group_access.whitelist_only: "分組 {{.Group}} 僅限指定使用者使用"
 channel_quota.exhausted: "該分組已達限額，請切換為其它分組"
 
+# 使用者使用限制
+user_access.model_denied: "您的帳號不能使用模型 {{.Model}}，如有需要請聯絡管理員。"
+user_access.group_denied: "您的帳號不能使用分組 {{.Group}}，如有需要請聯絡管理員。"
+
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}的初始令牌"
 email.verification.subject: "{{.SystemName}}電子郵件驗證"

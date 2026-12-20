@@ -239,6 +239,12 @@ const (
 	MsgChannelQuotaExhausted = "channel_quota.exhausted"
 )
 
+// Per-user usage restrictions
+const (
+	MsgUserModelDenied = "user_access.model_denied"
+	MsgUserGroupDenied = "user_access.group_denied"
+)
+
 // Model fingerprint audit notices (root only). Each pair belongs to the
 // notice kind of the same name that service/fingerprint's NotifyRoot sends;
 // the params of each kind are listed in its notice table.

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -31,10 +32,15 @@ func GetUserGroups(c *gin.Context) {
 		userGroup, _ = model.GetUserGroup(userId, false)
 	}
 	userUsableGroups := service.GetUserUsableGroups(userGroup)
-	// Recharge-gated groups the caller cannot use yet are listed separately.
-	locked := service.GetLockedUsableGroups(c, service.GroupAccessSubjectFromContext(c, userGroup), userUsableGroups)
+	// Recharge-gated groups the caller cannot use yet are listed separately;
+	// groups an administrator denied the caller are not listed at all.
+	subject := service.GroupAccessSubjectFromContext(c, userGroup)
+	locked := service.GetLockedUsableGroups(c, subject, userUsableGroups)
 	for groupName, _ := range ratio_setting.GetGroupRatioCopy() {
 		if _, ok := locked[groupName]; ok {
+			continue
+		}
+		if slices.Contains(subject.DeniedGroups, groupName) {
 			continue
 		}
 		// UserUsableGroups contains the groups that the user can use
