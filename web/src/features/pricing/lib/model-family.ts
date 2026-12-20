@@ -96,10 +96,10 @@ function compareHealth(a: ModelPerfSample, b: ModelPerfSample): number {
  * describes a real model rather than a blend; the expanded list still shows
  * every variant on its own.
  */
-export function pickBestModelPerf(
-  samples: readonly (ModelPerfSample | undefined)[]
-): ModelPerfSample | undefined {
-  let best: ModelPerfSample | undefined
+export function pickBestModelPerf<T extends ModelPerfSample>(
+  samples: readonly (T | undefined)[]
+): T | undefined {
+  let best: T | undefined
   for (const sample of samples) {
     if (sample == null) continue
     if (best == null || compareHealth(sample, best) < 0) best = sample

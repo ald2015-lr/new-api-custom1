@@ -9810,6 +9810,17 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム"
+    "Zoom": "ズーム",
+    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "最近のリクエストの成功率（業務上の拒否を除く）。各バーはリクエストのあった {{duration}} を表し、最新のバーには現在の期間が含まれます。",
+    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "成功率は業務上の拒否を除外します。各ポイントはリクエストのあった {{duration}} を表し、最新のポイントには現在の期間が含まれます。",
+    "Recent performance metrics": "最近のパフォーマンス指標",
+    "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · 成功率 {{rate}}",
+    "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "このモデルの有効な各チャネルに実際のリクエストを 1 回ずつ送信します（最大 10 チャネル）。チャネルのステータスは変更されません。",
+    "{{ok}} of {{total}} channels succeeded": "{{total}} チャネル中 {{ok}} チャネルが成功",
+    "Channels not checked: {{count}}": "未チェックのチャネル：{{count}} 件",
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "バケットが細かいほど保存される行が増えます。保持期間（例：30 日）を設定してください。",
+    "No enabled channel serves this model": "このモデルを提供する有効なチャネルがありません",
+    "This model was just checked. Try again in a few seconds": "このモデルはチェックしたばかりです。数秒後にもう一度お試しください",
+    "The channel test stopped unexpectedly": "チャネルテストが予期せず停止しました"
   }
 }

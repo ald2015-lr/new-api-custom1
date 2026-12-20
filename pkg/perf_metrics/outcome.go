@@ -3,6 +3,7 @@ package perfmetrics
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -77,6 +78,54 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 		return OutcomeFailure
 	}
 	return OutcomeSuccess
+}
+
+// channelTestLocalCodes are the codes a channel test fails with before it
+// sends anything upstream: the channel or its key could not be selected, or
+// the request could not be built, priced or converted. Such a failure says
+// nothing about the upstream.
+var channelTestLocalCodes = []types.ErrorCode{
+	types.ErrorCodeGetChannelFailed,
+	types.ErrorCodeChannelNoAvailableKey,
+	types.ErrorCodeGenRelayInfoFailed,
+	types.ErrorCodeJsonMarshalFailed,
+	types.ErrorCodeChannelModelMappedError,
+	types.ErrorCodeConvertRequestFailed,
+	types.ErrorCodeInvalidApiType,
+	types.ErrorCodeCountTokenFailed,
+	types.ErrorCodeModelPriceError,
+	types.ErrorCodeChannelParamOverrideInvalid,
+	types.ErrorCodeNovelAIKeyBusy,
+	types.ErrorCodeGeminiFreeKeyBusy,
+}
+
+// ClassifyChannelTestOutcome decides whether one finished channel test
+// counts as a health sample of its model: a test that failed before sending
+// its request is not one; any other failure is classified as a relay failure
+// is, so an upstream's business rejection (a 400 answer, an
+// invalid_request_error) is not a sample either, while credential, rate
+// limit, server and connection failures and unusable answers are failures.
+// The relay classifies an upstream's answer after the channel's status code
+// mapping, so resetStatusCode, when set, applies that mapping (to a copy) as
+// the relay does; a connection failure, which the relay does not map, keeps
+// its status. The caller leaves out tests that never reached the channel and
+// tests stopped by their own context.
+func ClassifyChannelTestOutcome(apiErr *types.NewAPIError, resetStatusCode func(*types.NewAPIError)) Outcome {
+	if apiErr == nil {
+		return OutcomeSuccess
+	}
+	root := rootAPIError(apiErr)
+	local := root.GetErrorType() == types.ErrorTypeNewAPIError
+	if local && slices.Contains(channelTestLocalCodes, root.GetErrorCode()) {
+		return OutcomeIgnored
+	}
+	status := root.StatusCode
+	if resetStatusCode != nil && root.GetErrorCode() != types.ErrorCodeDoRequestFailed {
+		mapped := *root
+		resetStatusCode(&mapped)
+		status = mapped.StatusCode
+	}
+	return classifyFailure(local, string(root.GetErrorCode()), root.ToOpenAIError().Type, status)
 }
 
 // rootAPIError follows host wrappers back to the error that describes what

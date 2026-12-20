@@ -94,7 +94,7 @@ async function perfQueryFailed(queryKey: unknown[]) {
 it('keeps the model square on screen when the card status summary answers 500', async () => {
   renderWithClient(<ModelCardGrid models={[model]} onModelClick={vi.fn()} />)
 
-  await perfQueryFailed(['perf-metrics-summary', 24, ['example-model']])
+  await perfQueryFailed(['perf-metrics-summary', 6, ['example-model']])
 
   expect(openErrorPage).not.toHaveBeenCalled()
   expect(screen.getByText('example-model')).toBeVisible()
@@ -128,5 +128,6 @@ it('keeps the performance tab on screen when its metrics answer 500', async () =
   expect(openErrorPage).not.toHaveBeenCalled()
   expect(api.get).toHaveBeenCalledWith('/api/perf-metrics', {
     params: { model: 'example-model', hours: 24 },
+    disableDuplicate: true,
   })
 })

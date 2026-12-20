@@ -18,7 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
 
-import type { PerformanceMetricsData, PerfSummaryAllData } from './types'
+import type {
+  PerformanceMetricsData,
+  PerfProbeResponse,
+  PerfSummaryAllData,
+} from './types'
 
 export async function getDashboardPerfMetricsSummary(
   hours = 24
@@ -32,6 +36,11 @@ export async function getDashboardPerfMetricsSummary(
   return res.data
 }
 
+/**
+ * The model square's summary. Its queries already share one request per key;
+ * a read after a probe must not join a request sent before the probe
+ * recorded, so identical requests are not merged here.
+ */
 export async function getPerfMetricsSummary(
   hours = 24,
   recentModels?: string[]
@@ -39,10 +48,12 @@ export async function getPerfMetricsSummary(
   const res = await api.get<PerfSummaryAllData>('/api/perf-metrics/summary', {
     params: { hours, recent_model: recentModels },
     paramsSerializer: { indexes: null },
+    disableDuplicate: true,
   })
   return res.data
 }
 
+/** A model's drawer metrics; not merged with an identical request, as above. */
 export async function getPerfMetrics(
   modelName: string,
   hours = 24
@@ -52,6 +63,21 @@ export async function getPerfMetrics(
       model: modelName,
       hours,
     },
+    disableDuplicate: true,
+  })
+  return res.data
+}
+
+/**
+ * Sends one real test request to each enabled channel of the model (at most
+ * 10) and records the outcomes in its status. Administrators holding
+ * channel:operate only.
+ */
+export async function probePerfModel(
+  model: string
+): Promise<PerfProbeResponse> {
+  const res = await api.post<PerfProbeResponse>('/api/perf-metrics/probe', {
+    model,
   })
   return res.data
 }

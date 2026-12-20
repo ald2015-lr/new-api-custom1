@@ -144,6 +144,12 @@ export function MonitoringSettingsSection({
   }, [defaultValues])
 
   const perfMetricsEnabled = form.watch('perf_metrics_setting.enabled')
+  const bucketTime = form.watch('perf_metrics_setting.bucket_time')
+  const retentionDays = form.watch('perf_metrics_setting.retention_days')
+  // Kept forever, 1-minute and 5-minute buckets pile up many rows.
+  const suggestRetention =
+    (bucketTime === 'minute' || bucketTime === '5min') &&
+    Number(retentionDays) === 0
 
   const onSubmit = async (values: MonitoringFormValues) => {
     const normalized = normalizeFormValues(values)
@@ -271,6 +277,13 @@ export function MonitoringSettingsSection({
                   <FormDescription>
                     {t('0 means data is kept permanently')}
                   </FormDescription>
+                  {suggestRetention && (
+                    <p className='text-warning text-xs'>
+                      {t(
+                        'Finer buckets store more rows. Set a retention period, for example 30 days.'
+                      )}
+                    </p>
+                  )}
                   <FormMessage />
                 </FormItem>
               )}

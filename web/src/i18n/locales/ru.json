@@ -9810,6 +9810,17 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Доля успешных недавних запросов без учёта отказов по бизнес-правилам. Каждый столбец охватывает {{duration}} с запросами; последний включает текущий период.",
+    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "Доля успешных запросов не учитывает отказы по бизнес-правилам. Каждая точка охватывает {{duration}} с запросами; последняя включает текущий период.",
+    "Recent performance metrics": "Недавние метрики производительности",
+    "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · доля успешных {{rate}}",
+    "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Отправляет по одному реальному запросу в каждый включённый канал этой модели (не более 10). Статус каналов не меняется.",
+    "{{ok}} of {{total}} channels succeeded": "Успешно: {{ok}} из {{total}} каналов",
+    "Channels not checked: {{count}}": "Не проверено каналов: {{count}}",
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Чем мельче интервал агрегации, тем больше строк хранится. Задайте срок хранения, например 30 дней.",
+    "No enabled channel serves this model": "Нет включённого канала, обслуживающего эту модель",
+    "This model was just checked. Try again in a few seconds": "Эта модель только что проверялась. Повторите попытку через несколько секунд",
+    "The channel test stopped unexpectedly": "Тест канала неожиданно прервался"
   }
 }

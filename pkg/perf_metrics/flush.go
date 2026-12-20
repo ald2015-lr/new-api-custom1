@@ -17,26 +17,26 @@ func flushLoop() {
 		if !setting.Enabled {
 			continue
 		}
-		flushCompletedBuckets()
+		flushHotBuckets(time.Now())
 		cleanupExpiredMetrics(setting.RetentionDays)
 	}
 }
 
-func flushCompletedBuckets() {
-	currentBucket := bucketStart(time.Now().Unix())
+// flushHotBuckets adds every bucket's counters to the database, the current
+// bucket's included, so other nodes sharing the database see them within one
+// flush interval and a restart loses at most one interval. Each bucket's
+// counters leave memory before they are written, and readers read the
+// database before memory, so a reading never counts a batch twice. A bucket
+// whose period had ended at now and that had nothing to write leaves memory.
+// A failed write puts its counters back for the next flush.
+func flushHotBuckets(now time.Time) {
+	currentBucket := bucketStart(now.Unix())
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)
-		if k.bucketTs >= currentBucket {
-			return true
-		}
-
-		bucket := value.(*atomicBucket)
-		drained := bucket.drain()
+		drained := value.(*hotBucket).drain(k, k.bucketTs < currentBucket)
 		if drained.requestCount == 0 {
-			deleteOldEmptyBucket(k, key)
 			return true
 		}
-
 		err := model.UpsertPerfMetric(&model.PerfMetric{
 			ModelName:      k.model,
 			Group:          k.group,
@@ -50,20 +50,11 @@ func flushCompletedBuckets() {
 			GenerationMs:   drained.generationMs,
 		})
 		if err != nil {
-			bucket.addCounters(drained)
+			addHotCounters(k, drained)
 			common.SysError(common.LogText("failed to flush perf metric bucket model=%s group=%s bucket=%d: %s", k.model, k.group, k.bucketTs, err.Error()))
-			return true
 		}
-
-		deleteOldEmptyBucket(k, key)
 		return true
 	})
-}
-
-func deleteOldEmptyBucket(k bucketKey, rawKey any) {
-	if k.bucketTs < bucketStart(time.Now().Add(-24*time.Hour).Unix()) {
-		hotBuckets.Delete(rawKey)
-	}
 }
 
 func cleanupExpiredMetrics(retentionDays int) {

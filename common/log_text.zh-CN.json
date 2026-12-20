@@ -786,6 +786,7 @@
   "password reset: link %d was not redeemed because of a server error; it still works": "找回密码：服务器出错，重置链接 %d 没有被使用，仍然有效",
   "password reset: links point to %s but this request came to %s; check ServerAddress": "找回密码：重置链接指向 %s，但这次请求来自 %s，请检查服务器地址（ServerAddress）",
   "payment compliance confirmed user_id=%d ip=%s terms_version=%s confirmed_at=%d": "用户已确认支付合规条款 user_id=%d ip=%s terms_version=%s confirmed_at=%d",
+  "perf probe by user %d of model %q: %d channels tested, %d succeeded, %d recorded, %d skipped": "用户 %d 检测模型 %q：测试 %d 个渠道，成功 %d 个，计入状态 %d 个，跳过 %d 个",
   "persist task background flag failed: %s": "保存任务的后台运行标记失败: %s",
   "ping data error: %s": "发送 ping 数据出错: %s",
   "ping data sent": "ping 数据已发送",

@@ -1929,6 +1929,11 @@ export const STATIC_I18N_KEYS = [
   'A denied model rule can be at most {{max}} characters',
   'Denied model rules cannot contain control or invisible characters',
   'The usage restrictions are too long',
+  // Model square one-click check (POST /api/perf-metrics/probe): the server's
+  // refusals and a channel test that panicked.
+  'No enabled channel serves this model',
+  'This model was just checked. Try again in a few seconds',
+  'The channel test stopped unexpectedly',
   // Responses and settings that belong to another account (response-identity),
   // and the server's OAuth browser binding (server error code map).
   "A network intermediary returned another account's data. It was blocked. Please contact the site administrator.",

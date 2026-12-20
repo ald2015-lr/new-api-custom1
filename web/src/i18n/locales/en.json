@@ -9810,6 +9810,17 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.",
+    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.",
+    "Recent performance metrics": "Recent performance metrics",
+    "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · success rate {{rate}}",
+    "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.",
+    "{{ok}} of {{total}} channels succeeded": "{{ok}} of {{total}} channels succeeded",
+    "Channels not checked: {{count}}": "Channels not checked: {{count}}",
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Finer buckets store more rows. Set a retention period, for example 30 days.",
+    "No enabled channel serves this model": "No enabled channel serves this model",
+    "This model was just checked. Try again in a few seconds": "This model was just checked. Try again in a few seconds",
+    "The channel test stopped unexpectedly": "The channel test stopped unexpectedly"
   }
 }

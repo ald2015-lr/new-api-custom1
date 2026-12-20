@@ -9810,6 +9810,17 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Taux de réussite des requêtes récentes, hors rejets métier. Chaque barre couvre {{duration}} avec du trafic ; la plus récente inclut la période en cours.",
+    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "Le taux de réussite exclut les rejets métier. Chaque point couvre {{duration}} avec du trafic ; le plus récent inclut la période en cours.",
+    "Recent performance metrics": "Indicateurs de performance récents",
+    "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · taux de réussite {{rate}}",
+    "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Envoie une requête réelle à chaque canal activé de ce modèle (10 au maximum). Le statut des canaux n’est pas modifié.",
+    "{{ok}} of {{total}} channels succeeded": "{{ok}} canaux sur {{total}} ont réussi",
+    "Channels not checked: {{count}}": "Canaux non vérifiés : {{count}}",
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Une fenêtre d’agrégation plus fine stocke plus de lignes. Définissez une durée de rétention, par exemple 30 jours.",
+    "No enabled channel serves this model": "Aucun canal activé ne sert ce modèle",
+    "This model was just checked. Try again in a few seconds": "Ce modèle vient d’être vérifié. Réessayez dans quelques secondes",
+    "The channel test stopped unexpectedly": "Le test du canal s’est arrêté de manière inattendue"
   }
 }

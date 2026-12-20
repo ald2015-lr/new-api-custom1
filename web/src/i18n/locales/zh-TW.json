@@ -9810,6 +9810,17 @@
     "Zhipu": "智譜",
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放"
+    "Zoom": "縮放",
+    "Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.": "最近請求的成功率，不含業務拒絕。每根柱代表有請求的 {{duration}}，最新一根包含目前時段。",
+    "Success rate excludes business rejections. Each point covers {{duration}} with traffic; the newest includes the current period.": "成功率不含業務拒絕。每個點代表有請求的 {{duration}}，最新一個包含目前時段。",
+    "Recent performance metrics": "近期效能指標",
+    "{{start}} – {{end}} · success rate {{rate}}": "{{start}} – {{end}} · 成功率 {{rate}}",
+    "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "向該模型的每個已啟用渠道各傳送一次真實請求（最多 10 個），不會改變渠道狀態。",
+    "{{ok}} of {{total}} channels succeeded": "{{total}} 個渠道中 {{ok}} 個成功",
+    "Channels not checked: {{count}}": "未檢測的渠道：{{count}} 個",
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "分桶越細，儲存的資料列越多。建議設定保留天數，例如 30 天。",
+    "No enabled channel serves this model": "沒有已啟用的渠道提供這個模型",
+    "This model was just checked. Try again in a few seconds": "這個模型剛檢測過，請幾秒後再試",
+    "The channel test stopped unexpectedly": "渠道測試意外中止"
   }
 }

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,13 +109,78 @@ func TestPerformanceWindowIncludesCurrentHour(t *testing.T) {
 	assert.Equal(t, now.Unix(), end)
 }
 
-func TestHourlySuccessSeriesWeightsSmallerBuckets(t *testing.T) {
-	points := recentSuccessSeries(map[int64]counters{
-		3600: {requestCount: 100, successCount: 100},
-		3900: {requestCount: 1},
-		7200: {requestCount: 1, successCount: 1},
-	})
-	assert.Equal(t, []SuccessRatePoint{{Ts: 3600, SuccessRate: 99.01}, {Ts: 7200, SuccessRate: 100}}, points)
+// A status point weighs the buckets merged into it by their requests, an
+// empty bucket is no point, and an unknown size counts as an hour. (The
+// sizes, the coarser rows of a switch and the cap are checked on the
+// databases in TestQuerySummaryAllStatusPointsFollowTheBucketSize.)
+func TestStatusSeriesWeightsMergedBuckets(t *testing.T) {
+	buckets := map[int64]counters{
+		3600:  {requestCount: 100, successCount: 100},
+		3900:  {requestCount: 1},
+		7200:  {requestCount: 1, successCount: 1},
+		10800: {},
+	}
+	assert.Equal(t, []SuccessRatePoint{{Ts: 3600, SuccessRate: 99.01}, {Ts: 7200, SuccessRate: 100}}, statusSeries(buckets, 3600))
+	assert.Equal(t, []SuccessRatePoint{{Ts: 3600, SuccessRate: 100}, {Ts: 3900, SuccessRate: 0}, {Ts: 7200, SuccessRate: 100}}, statusSeries(buckets, 300))
+	assert.Equal(t, statusSeries(buckets, 3600), statusSeries(buckets, 0))
+	assert.Nil(t, statusSeries(map[int64]counters{300: {}}, 300))
+}
+
+func TestClassifyChannelTestOutcome(t *testing.T) {
+	// A channel's status code mapping, applied as service.ResetStatusCode
+	// applies {"400":"503","500":"400"}.
+	mapping := func(upstream *types.NewAPIError) {
+		switch upstream.StatusCode {
+		case 400:
+			upstream.StatusCode = 503
+		case 500:
+			upstream.StatusCode = 400
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		err     *types.NewAPIError
+		mapping func(*types.NewAPIError)
+		want    Outcome
+	}{
+		{"success", nil, nil, OutcomeSuccess},
+		{"channel not selectable", types.NewError(errors.New("disabled"), types.ErrorCodeGetChannelFailed), nil, OutcomeIgnored},
+		{"every key disabled", types.NewErrorWithStatusCode(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey, 500), nil, OutcomeIgnored},
+		{"relay info", types.NewError(errors.New("bad"), types.ErrorCodeGenRelayInfoFailed), nil, OutcomeIgnored},
+		{"marshal", types.NewError(errors.New("bad"), types.ErrorCodeJsonMarshalFailed), nil, OutcomeIgnored},
+		{"model mapping", types.NewError(errors.New("bad"), types.ErrorCodeChannelModelMappedError), nil, OutcomeIgnored},
+		{"conversion", types.NewErrorWithStatusCode(errors.New("bad"), types.ErrorCodeConvertRequestFailed, 400), nil, OutcomeIgnored},
+		{"api type", types.NewError(errors.New("bad"), types.ErrorCodeInvalidApiType), nil, OutcomeIgnored},
+		{"token count", types.NewError(errors.New("bad"), types.ErrorCodeCountTokenFailed), nil, OutcomeIgnored},
+		{"unpriced model", types.NewError(errors.New("golden-unpriced"), types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(400)), nil, OutcomeIgnored},
+		{"parameter override", types.NewError(errors.New("bad"), types.ErrorCodeChannelParamOverrideInvalid), nil, OutcomeIgnored},
+		{"NovelAI key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeNovelAIKeyBusy, 429), nil, OutcomeIgnored},
+		{"Gemini free key busy", types.NewErrorWithStatusCode(errors.New("busy"), types.ErrorCodeGeminiFreeKeyBusy, 429), nil, OutcomeIgnored},
+		{"upstream 400", types.InitOpenAIError("golden_invalid", 400), nil, OutcomeIgnored},
+		{"upstream invalid request", types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: "bad"}, 422), nil, OutcomeIgnored},
+		{"upstream 401", types.InitOpenAIError("invalid_api_key", 401), nil, OutcomeFailure},
+		{"upstream 429", types.InitOpenAIError("rate_limit_exceeded", 429), nil, OutcomeFailure},
+		{"upstream 500", types.InitOpenAIError("unknown", 500), nil, OutcomeFailure},
+		{"connection failure", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), nil, OutcomeFailure},
+		{"200 with an error member", types.NewOpenAIError(errors.New("upstream error: golden failure"), types.ErrorCodeBadResponseBody, 500), nil, OutcomeFailure},
+		{"empty answer", types.NewError(errors.New("empty"), types.ErrorCodeEmptyResponse), nil, OutcomeFailure},
+		// The relay classifies an upstream answer after the channel's mapping.
+		{"upstream 400 mapped to 503", types.InitOpenAIError("golden_invalid", 400), mapping, OutcomeFailure},
+		{"upstream 500 mapped to 400", types.InitOpenAIError("unknown", 500), mapping, OutcomeIgnored},
+		{"wrapped upstream 400 mapped to 503", types.NewOpenAIError(types.InitOpenAIError("golden_invalid", 400), types.ErrorCodeBadResponse, 500), mapping, OutcomeFailure},
+		{"connection failure is not mapped", types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), mapping, OutcomeFailure},
+		{"unmapped status", types.InitOpenAIError("rate_limit_exceeded", 429), mapping, OutcomeFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.err == nil {
+				assert.Equal(t, tc.want, ClassifyChannelTestOutcome(nil, tc.mapping))
+				return
+			}
+			status := rootAPIError(tc.err).StatusCode
+			assert.Equal(t, tc.want, ClassifyChannelTestOutcome(tc.err, tc.mapping))
+			assert.Equal(t, status, rootAPIError(tc.err).StatusCode, "the test's error keeps its status")
+		})
+	}
 }
 
 func TestRecentHistoryRejectsOversizedModelLists(t *testing.T) {
@@ -205,7 +273,7 @@ func mergedHotBuckets() map[bucketKey]counters {
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)
 		k.bucketTs = 0
-		mergeCounters(merged, k, value.(*atomicBucket).snapshot())
+		mergeCounters(merged, k, value.(*hotBucket).snapshot())
 		return true
 	})
 	return merged
@@ -214,6 +282,7 @@ func mergedHotBuckets() map[bucketKey]counters {
 // TEST_PERF_MYSQL_DSN / TEST_PERF_POSTGRES_DSN optionally run the aggregation
 // against isolated real MySQL/PostgreSQL databases.
 func TestPerformanceAggregationAndFlush(t *testing.T) {
+	usePerfBucketTime(t, "hour")
 	for _, dialect := range []struct{ name, env string }{
 		{"sqlite", ""}, {"mysql", "TEST_PERF_MYSQL_DSN"}, {"postgres", "TEST_PERF_POSTGRES_DSN"},
 	} {
@@ -269,8 +338,7 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			require.NotNil(t, businessRejected.Summary)
 			assert.Equal(t, 100.0, businessRejected.Summary.SuccessRate)
 
-			failure := &atomicBucket{}
-			failure.add(Sample{LatencyMs: 2000})
+			failure := &hotBucket{counts: sampleCounters(Sample{LatencyMs: 2000})}
 			hotBuckets.Store(bucketKey{model: "test-model", group: "b", bucketTs: hour}, failure)
 			before, err := Query(QueryParams{Model: "test-model", Hours: 24, AllowedGroups: groups})
 			require.NoError(t, err)
@@ -293,8 +361,8 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.NotContains(t, string(encoded), "request_count")
 			assert.NotContains(t, string(encoded), "success_count")
 
-			flushCompletedBuckets()
-			flushCompletedBuckets()
+			flushHotBuckets(time.Now())
+			flushHotBuckets(time.Now())
 			after, err := Query(QueryParams{Model: "test-model", Hours: 24, AllowedGroups: groups})
 			require.NoError(t, err)
 			assert.Equal(t, before.Summary, after.Summary)
@@ -318,10 +386,10 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.Equal(t, 98.04, combined.Summary.SuccessRate)
 			assert.Equal(t, 99.01, combined.Models[0].SuccessRate)
 
-			t.Run("recent models are summarized over their status sample hours", func(t *testing.T) {
-				for i := range 26 {
+			t.Run("recent models are summarized over their status points", func(t *testing.T) {
+				for i := range statusPointLimit + 2 {
 					require.NoError(t, model.UpsertPerfMetric(&model.PerfMetric{
-						ModelName: "history-model", Group: "a", BucketTs: hour - int64(i+1)*6*3600,
+						ModelName: "history-model", Group: "a", BucketTs: hour - int64(i+1)*2*3600,
 						RequestCount: 1, SuccessCount: 1,
 					}))
 				}
@@ -335,32 +403,29 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 					require.NoError(t, model.UpsertPerfMetric(&row))
 				}
 				require.NoError(t, db.Create(&model.PerfMetric{ModelName: "history-model", Group: "a", BucketTs: hour - 3600}).Error)
-				hotFailure := &atomicBucket{}
-				hotFailure.add(Sample{})
-				hotBuckets.Store(bucketKey{model: "history-model", group: "b", bucketTs: hour + 120}, hotFailure)
-				hotSuccess := &atomicBucket{}
-				hotSuccess.add(Sample{Success: true})
-				hotBuckets.Store(bucketKey{model: "history-hot", group: "a", bucketTs: hour}, hotSuccess)
-				hiddenFailure := &atomicBucket{}
-				hiddenFailure.add(Sample{})
-				hotBuckets.Store(bucketKey{model: "history-hidden", group: "inactive", bucketTs: hour}, hiddenFailure)
+				hotBuckets.Store(bucketKey{model: "history-model", group: "b", bucketTs: hour + 120}, &hotBucket{counts: sampleCounters(Sample{})})
+				hotBuckets.Store(bucketKey{model: "history-hot", group: "a", bucketTs: hour}, &hotBucket{counts: sampleCounters(Sample{Success: true})})
+				hotBuckets.Store(bucketKey{model: "history-hidden", group: "inactive", bucketTs: hour}, &hotBucket{counts: sampleCounters(Sample{})})
 
 				window, err := QuerySummaryAll(24, groups)
 				require.NoError(t, err)
 				history, err := QuerySummaryAll(24, groups, "history-model", "history-idle", "history-hidden", "history-hot", "missing")
 				require.NoError(t, err)
 				assert.Equal(t, window.WindowStart, history.WindowStart)
+				assert.Equal(t, int64(3600), history.BucketSeconds)
 				summaries := lo.KeyBy(history.Models, func(m ModelSummary) string { return m.ModelName })
-				assert.Equal(t, int64(124), summaries["history-model"].RequestCount)
-				assert.Equal(t, 99.19, summaries["history-model"].SuccessRate)
+				// The 71 two-hourly points kept, and the hour with 100 successes
+				// and the hot failure.
+				assert.Equal(t, int64(172), summaries["history-model"].RequestCount)
+				assert.Equal(t, 99.42, summaries["history-model"].SuccessRate)
 				assert.Equal(t, int64(1), summaries["history-idle"].RequestCount)
 				assert.Equal(t, 0.0, summaries["history-idle"].SuccessRate)
 				assert.NotContains(t, summaries, "history-hidden")
 				points := history.RecentSuccessSeries["history-model"]
-				require.Len(t, points, 24)
-				expected := make([]SuccessRatePoint, 0, 24)
-				for i := 23; i > 0; i-- {
-					expected = append(expected, SuccessRatePoint{Ts: hour - int64(i)*6*3600, SuccessRate: 100})
+				require.Len(t, points, statusPointLimit)
+				expected := make([]SuccessRatePoint, 0, statusPointLimit)
+				for i := statusPointLimit - 1; i > 0; i-- {
+					expected = append(expected, SuccessRatePoint{Ts: hour - int64(i)*2*3600, SuccessRate: 100})
 				}
 				expected = append(expected, SuccessRatePoint{Ts: hour, SuccessRate: 99.01})
 				assert.Equal(t, expected, points)
@@ -372,14 +437,14 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				denied, err := QuerySummaryAll(24, []string{}, "history-model", "history-hidden")
 				require.NoError(t, err)
 				assert.Empty(t, denied.RecentSuccessSeries)
-				flushCompletedBuckets()
+				flushHotBuckets(time.Now())
 				persisted, err := QuerySummaryAll(24, groups, "history-model", "history-hot")
 				require.NoError(t, err)
 				assert.Equal(t, points, persisted.RecentSuccessSeries["history-model"])
 				assert.Equal(t, history.RecentSuccessSeries["history-hot"], persisted.RecentSuccessSeries["history-hot"])
 			})
 
-			t.Run("recent history stops at the 7 day boundary even with fewer than 24 samples", func(t *testing.T) {
+			t.Run("recent history stops at the 7 day boundary even with fewer points than the limit", func(t *testing.T) {
 				historyStart, _ := queryWindow(now, 7*24)
 				for _, row := range []model.PerfMetric{
 					{ModelName: "history-boundary", Group: "a", BucketTs: historyStart, RequestCount: 1, SuccessCount: 1},
@@ -388,12 +453,8 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				} {
 					require.NoError(t, model.UpsertPerfMetric(&row))
 				}
-				hotExpired := &atomicBucket{}
-				hotExpired.add(Sample{Success: true})
-				hotBuckets.Store(bucketKey{model: "history-hot-expired", group: "a", bucketTs: historyStart - 3600}, hotExpired)
-				hotBoundary := &atomicBucket{}
-				hotBoundary.add(Sample{Success: true})
-				hotBuckets.Store(bucketKey{model: "history-hot-boundary", group: "a", bucketTs: historyStart}, hotBoundary)
+				hotBuckets.Store(bucketKey{model: "history-hot-expired", group: "a", bucketTs: historyStart - 3600}, &hotBucket{counts: sampleCounters(Sample{Success: true})})
+				hotBuckets.Store(bucketKey{model: "history-hot-boundary", group: "a", bucketTs: historyStart}, &hotBucket{counts: sampleCounters(Sample{Success: true})})
 
 				history, err := QuerySummaryAll(24, groups, "history-boundary", "history-expired", "history-hot-expired", "history-hot-boundary")
 				require.NoError(t, err)
@@ -402,6 +463,169 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				assert.Empty(t, history.RecentSuccessSeries["history-expired"])
 				assert.Empty(t, history.RecentSuccessSeries["history-hot-expired"])
 			})
+		})
+	}
+}
+
+// storedTotals sums the perf_metrics rows of one model and group.
+func storedTotals(t *testing.T, modelName, group string) counters {
+	t.Helper()
+	rows, err := model.GetPerfMetrics(modelName, group, 0, math.MaxInt64)
+	require.NoError(t, err)
+	total := counters{}
+	for _, row := range rows {
+		require.LessOrEqual(t, row.SuccessCount, row.RequestCount)
+		total.requestCount += row.RequestCount
+		total.successCount += row.SuccessCount
+		total.totalLatencyMs += row.TotalLatencyMs
+	}
+	return total
+}
+
+// hotTotals sums this node's buckets of one model and group, and whether
+// any of them is held in memory.
+func hotTotals(modelName, group string) (counters, bool) {
+	total, held := counters{}, false
+	hotBuckets.Range(func(key, value any) bool {
+		k := key.(bucketKey)
+		if k.model == modelName && k.group == group {
+			held = true
+			snap := value.(*hotBucket).snapshot()
+			total.requestCount += snap.requestCount
+			total.successCount += snap.successCount
+			total.totalLatencyMs += snap.totalLatencyMs
+		}
+		return true
+	})
+	return total, held
+}
+
+// TestFlushWritesEveryHotBucket: a flush writes the current bucket too, adding
+// to what is stored, and a reading after it counts the stored part and the
+// part recorded since exactly once; a failed write keeps the counters for a
+// later flush, which writes them once; an ended bucket with nothing left
+// leaves memory, and a writer that still held it lands in a new bucket.
+func TestFlushWritesEveryHotBucket(t *testing.T) {
+	usePerfBucketTime(t, "5min")
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			groups := []string{"default"}
+			// Every flush judges which buckets have ended by the time the test
+			// began, so a period that ends while it runs cannot remove the
+			// bucket it records in.
+			now := time.Now()
+
+			Record(Sample{Model: "active", Group: "default", LatencyMs: 100, Success: true})
+			Record(Sample{Model: "active", Group: "default", LatencyMs: 100, Success: true})
+			Record(Sample{Model: "active", Group: "default", LatencyMs: 100})
+			flushHotBuckets(now)
+			assert.Equal(t, counters{requestCount: 3, successCount: 2, totalLatencyMs: 300}, storedTotals(t, "active", "default"))
+			remainder, held := hotTotals("active", "default")
+			assert.True(t, held, "the current bucket stays in memory")
+			assert.Equal(t, counters{}, remainder)
+
+			Record(Sample{Model: "active", Group: "default", LatencyMs: 100})
+			for range 2 {
+				summary, err := QuerySummaryAll(1, groups, "active")
+				require.NoError(t, err)
+				require.Len(t, summary.Models, 1)
+				assert.Equal(t, int64(4), summary.Models[0].RequestCount)
+				assert.Equal(t, 50.0, summary.Models[0].SuccessRate)
+				detail, err := Query(QueryParams{Model: "active", Hours: 2, AllowedGroups: groups})
+				require.NoError(t, err)
+				require.NotNil(t, detail.Summary)
+				assert.Equal(t, 50.0, detail.Summary.SuccessRate)
+				assert.Equal(t, int64(300), detail.BucketSeconds)
+				flushHotBuckets(now)
+			}
+			assert.Equal(t, counters{requestCount: 4, successCount: 2, totalLatencyMs: 400}, storedTotals(t, "active", "default"))
+
+			// A failed write puts the counters back; the next flush writes them once.
+			Record(Sample{Model: "active", Group: "default", LatencyMs: 50, Success: true})
+			require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics", "perf_metrics_away"))
+			flushHotBuckets(now)
+			require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics_away", "perf_metrics"))
+			remainder, _ = hotTotals("active", "default")
+			assert.Equal(t, counters{requestCount: 1, successCount: 1, totalLatencyMs: 50}, remainder)
+			flushHotBuckets(now)
+			flushHotBuckets(now)
+			assert.Equal(t, counters{requestCount: 5, successCount: 3, totalLatencyMs: 450}, storedTotals(t, "active", "default"))
+
+			// An ended bucket: written, then removed once a flush finds it empty.
+			ended := bucketKey{model: "ended", group: "default", bucketTs: bucketStart(now.Unix()) - 600}
+			addHotCounters(ended, counters{requestCount: 1, successCount: 1})
+			value, ok := hotBuckets.Load(ended)
+			require.True(t, ok)
+			stale := value.(*hotBucket)
+			flushHotBuckets(now)
+			_, ok = hotBuckets.Load(ended)
+			assert.True(t, ok, "kept until a flush finds it empty")
+			flushHotBuckets(now)
+			_, ok = hotBuckets.Load(ended)
+			assert.False(t, ok, "an ended, empty bucket leaves memory")
+			_, held = hotTotals("active", "default")
+			assert.True(t, held, "the current bucket stays")
+			// A writer that loaded the bucket before it left is refused and
+			// lands in a new bucket.
+			assert.False(t, stale.addCounters(counters{requestCount: 1}))
+			addHotCounters(ended, counters{requestCount: 1})
+			value, ok = hotBuckets.Load(ended)
+			require.True(t, ok)
+			assert.NotSame(t, stale, value.(*hotBucket))
+			flushHotBuckets(now)
+			assert.Equal(t, counters{requestCount: 2, successCount: 1}, storedTotals(t, "ended", "default"))
+		})
+	}
+}
+
+// TestHotBucketReadingsStayConsistentDuringFlushes records samples from
+// several goroutines while flushes drain the buckets and readings add the
+// stored rows to what memory holds. No reading shows more successes than
+// requests, none counts more requests than were recorded, and in the end the
+// database holds every sample exactly once.
+func TestHotBucketReadingsStayConsistentDuringFlushes(t *testing.T) {
+	usePerfBucketTime(t, "5min")
+	for _, dialect := range perfTestDialects {
+		t.Run(dialect.name, func(t *testing.T) {
+			usePerfTestDatabase(t, dialect.name, dialect.env)
+			const writers, samplesPerWriter = 4, 5000
+			var recorded atomic.Int64
+			var writing sync.WaitGroup
+			for w := range writers {
+				writing.Go(func() {
+					for i := range samplesPerWriter {
+						recorded.Add(1)
+						Record(Sample{Model: "busy", Group: "default", LatencyMs: 10, Success: (w+i)%2 == 0})
+					}
+				})
+			}
+			done := make(chan struct{})
+			go func() {
+				writing.Wait()
+				close(done)
+			}()
+			readings := 0
+			for finished := false; !finished; {
+				select {
+				case <-done:
+					finished = true
+				default:
+				}
+				flushHotBuckets(time.Now())
+				stored := storedTotals(t, "busy", "default")
+				hot, _ := hotTotals("busy", "default")
+				require.LessOrEqual(t, hot.successCount, hot.requestCount)
+				require.LessOrEqual(t, stored.successCount+hot.successCount, stored.requestCount+hot.requestCount)
+				require.LessOrEqual(t, stored.requestCount+hot.requestCount, recorded.Load())
+				readings++
+			}
+			flushHotBuckets(time.Now())
+			t.Logf("readings during the writes: %d", readings)
+			assert.Equal(t, counters{requestCount: writers * samplesPerWriter, successCount: writers * samplesPerWriter / 2, totalLatencyMs: 10 * writers * samplesPerWriter},
+				storedTotals(t, "busy", "default"))
+			remainder, _ := hotTotals("busy", "default")
+			assert.Equal(t, counters{}, remainder)
 		})
 	}
 }

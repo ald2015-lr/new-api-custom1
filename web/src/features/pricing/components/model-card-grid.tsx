@@ -77,9 +77,20 @@ type Expansion = { families: ModelFamily[]; page: number; key: string }
 const MAX_RECENT_MODELS = 50
 
 /**
- * The 24-hour summary with the status series of every given model, asked in
- * batches the server accepts. Each batch returns the same model summaries, so
- * only the series are merged.
+ * Window of the card summary. Every card's model is requested by name, so a
+ * card's success rate spans its own status bars; the window only bounds the
+ * summaries of models not requested and the work of the database.
+ */
+const PERF_SUMMARY_HOURS = 6
+
+/** The status bars follow new traffic and probes while the page is open. */
+const PERF_SUMMARY_REFRESH_MS = 60 * 1000
+
+/**
+ * The recent summary with the status series of every given model, asked in
+ * batches the server accepts. A batch summarizes the models it names over
+ * their own status bars and every other model over the window, so each
+ * model's summary and series come from the batch that named it.
  */
 async function fetchRecentPerfSummary(
   names: readonly string[]
@@ -90,14 +101,26 @@ async function fetchRecentPerfSummary(
   }
   const [first, ...rest] = await Promise.all(
     batches.map(async (batch) =>
-      requireServerSuccess(await getPerfMetricsSummary(24, batch))
+      requireServerSuccess(
+        await getPerfMetricsSummary(PERF_SUMMARY_HOURS, batch)
+      )
     )
   )
   if (rest.length === 0) return first
+  const models = new Map(
+    (first.data?.models ?? []).map((summary) => [summary.model_name, summary])
+  )
+  rest.forEach((result, index) => {
+    const named = new Set(batches[index + 1])
+    for (const summary of result.data?.models ?? []) {
+      if (named.has(summary.model_name)) models.set(summary.model_name, summary)
+    }
+  })
   return {
     ...first,
     data: {
       ...first.data,
+      models: [...models.values()],
       recent_success_series: Object.assign(
         {},
         first.data?.recent_success_series,
@@ -144,12 +167,15 @@ export const ModelCardGrid = memo(function ModelCardGrid(
     return [...new Set(names)]
   }, [pagedFamilies, pagedModels])
   const perfQuery = useQuery({
-    queryKey: ['perf-metrics-summary', 24, recentModels],
+    queryKey: ['perf-metrics-summary', PERF_SUMMARY_HOURS, recentModels],
     queryFn: () => fetchRecentPerfSummary(recentModels),
     enabled: recentModels.length > 0,
-    staleTime: 60 * 1000,
+    staleTime: PERF_SUMMARY_REFRESH_MS,
+    refetchInterval: PERF_SUMMARY_REFRESH_MS,
     retry: false,
-    meta: { errorPage: false },
+    // A background refresh that fails keeps the bars it had, and badges
+    // without data show "—"; a toast every minute would only be noise.
+    meta: { errorPage: false, errorToast: false },
   })
 
   const priceOptions = useMemo(
@@ -171,20 +197,23 @@ export const ModelCardGrid = memo(function ModelCardGrid(
 
   const perfMap = useMemo(() => {
     const map = new Map<string, ModelPerfBadgeData>()
-    for (const model of perfQuery.data?.data?.models ?? []) {
-      map.set(model.model_name, {
-        ...model,
-        window_start: perfQuery.data?.data.window_start,
-        window_end: perfQuery.data?.data.window_end,
-      })
+    const summary = perfQuery.data?.data
+    const shared = {
+      window_start: summary?.window_start,
+      window_end: summary?.window_end,
+      bucket_seconds: summary?.bucket_seconds,
+    }
+    for (const model of summary?.models ?? []) {
+      map.set(model.model_name, { ...model, ...shared })
     }
     for (const [name, series] of Object.entries(
-      perfQuery.data?.data?.recent_success_series ?? {}
+      summary?.recent_success_series ?? {}
     )) {
       map.set(name, {
         avg_latency_ms: Number.NaN,
         avg_tps: Number.NaN,
         success_rate: Number.NaN,
+        ...shared,
         ...map.get(name),
         recent_success_series: series,
       })

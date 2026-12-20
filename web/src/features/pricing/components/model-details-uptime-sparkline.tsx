@@ -20,28 +20,33 @@ import { Activity, AlertCircle, CheckCircle2 } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
+import { useElementWidth } from '@/features/model-status/hooks/use-container-columns'
 import {
   formatUptimePct,
   getSuccessRateDotClass,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
 import { cn } from '@/lib/utils'
 
 import { aggregateUptime, type UptimeDayPoint } from '../lib/mock-stats'
+import {
+  createStatusBarTitle,
+  normalizeBucketSeconds,
+  statusBarCount,
+} from '../lib/status-bars'
 
 // ---------------------------------------------------------------------------
 // Uptime sparkline
 // ---------------------------------------------------------------------------
 //
-// Compact 30-day uptime visualisation: a row of small coloured bars where:
-//   - Bar colour reflects per-day uptime (green / amber / red)
-//   - Bar height reflects severity (the worse the day, the shorter the bar)
-//   - Hovering a bar reveals the exact date and uptime
+// Compact uptime visualisation: a row of small coloured bars, one per point,
+// where:
+//   - Bar colour reflects the point's uptime (green / amber / red)
+//   - Bar height reflects severity (the worse the point, the shorter the bar)
+//   - Hovering a bar reveals its time range and uptime
+//   - Only the newest bars that fit the available width are shown, newest on
+//     the right; muted placeholders fill the rest
 //
 // Useful as a header strip ("at-a-glance" status) and as a per-row visual
 // inside the per-group performance table.
@@ -55,6 +60,8 @@ type UptimeSparklineProps = {
   showOverall?: boolean
   emptyLabel?: string
   className?: string
+  /** Seconds one point covers, for the bar titles (default 1 hour). */
+  bucketSeconds?: number
 }
 
 function heightFor(uptime: number): string {
@@ -66,6 +73,10 @@ function heightFor(uptime: number): string {
 }
 
 export function UptimeSparkline(props: UptimeSparklineProps) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const barTitle = useMemo(() => createStatusBarTitle(t, locale), [t, locale])
+  const [barsRef, barsWidth] = useElementWidth<HTMLDivElement>()
   const size = props.size ?? 'md'
   const showOverall = props.showOverall ?? true
 
@@ -84,53 +95,67 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
   const containerHeight = size === 'sm' ? 'h-3.5' : 'h-5'
   const barWidth = size === 'sm' ? 'w-[3px]' : 'w-1'
   const gap = size === 'sm' ? 'gap-px' : 'gap-[2px]'
+  const barCount = statusBarCount(
+    barsWidth,
+    size === 'sm' ? 3 : 4,
+    size === 'sm' ? 1 : 2
+  )
+  const shown = props.series.slice(-barCount)
+  const bucketSeconds = normalizeBucketSeconds(props.bucketSeconds)
 
   return (
     <div className={cn('flex items-center gap-2', props.className)}>
+      {/* Inline-size containment keeps the bars from widening the cell. */}
       <div
-        className={cn('flex items-end', containerHeight, gap)}
+        ref={barsRef}
+        className={cn(
+          'flex min-w-0 flex-1 items-end justify-end overflow-hidden [contain:inline-size]',
+          containerHeight,
+          gap
+        )}
         role='img'
         aria-label={`30 day uptime ${overall.toFixed(2)}%`}
       >
-        {props.series.map((day) => (
-          <Tooltip key={day.date}>
-            <TooltipTrigger
-              render={
-                <div
-                  className={cn(
-                    'rounded-sm transition-opacity hover:opacity-80',
-                    barWidth,
-                    containerHeight,
-                    'flex items-end'
-                  )}
-                />
-              }
-            >
-              <div
-                className={cn(
-                  'w-full rounded-sm',
-                  getSuccessRateDotClass(day.uptime_pct),
-                  heightFor(day.uptime_pct)
-                )}
-                aria-hidden
-              />
-            </TooltipTrigger>
-            <TooltipContent side='top' className='font-mono text-xs'>
-              <div className='font-medium'>{day.date}</div>
-              <div>{formatUptimePct(day.uptime_pct)}</div>
-              {day.outage_minutes > 0 && (
-                <div className='text-muted-foreground'>
-                  {day.outage_minutes} min outage
-                </div>
+        {Array.from({ length: barCount - shown.length }, (_, index) => (
+          <div
+            key={`placeholder-${index}`}
+            aria-hidden
+            className={cn(
+              'bg-muted shrink-0 rounded-sm',
+              barWidth,
+              containerHeight
+            )}
+          />
+        ))}
+        {shown.map((day) => (
+          <div
+            key={day.date}
+            title={barTitle(
+              Date.parse(day.date) / 1000,
+              bucketSeconds,
+              day.uptime_pct
+            )}
+            className={cn(
+              'flex shrink-0 items-end rounded-sm transition-opacity hover:opacity-80',
+              barWidth,
+              containerHeight
+            )}
+          >
+            <div
+              className={cn(
+                'w-full rounded-sm',
+                getSuccessRateDotClass(day.uptime_pct),
+                heightFor(day.uptime_pct)
               )}
-            </TooltipContent>
-          </Tooltip>
+              aria-hidden
+            />
+          </div>
         ))}
       </div>
       {showOverall && (
         <span
           className={cn(
-            'font-mono text-sm font-semibold tabular-nums',
+            'shrink-0 font-mono text-sm font-semibold tabular-nums',
             getSuccessRateTextClass(overall)
           )}
         >
@@ -186,7 +211,10 @@ export function UptimeStatusRow(props: {
         <span className='text-sm font-medium'>{t('Last 30 days uptime')}</span>
       </div>
 
-      <UptimeSparkline series={props.series} className='ml-auto' />
+      <UptimeSparkline
+        series={props.series}
+        className='ml-auto min-w-40 flex-1'
+      />
 
       <div className='flex items-center gap-3 text-xs'>
         <span className={cn('font-medium', statusColour)}>{statusLabel}</span>

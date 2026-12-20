@@ -177,23 +177,33 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 	return summaries, err
 }
 
-// PerfMetricRecentHour is one nonempty hour of a requested model's history;
-// ModelIndex is the model's position in the names passed in.
-type PerfMetricRecentHour struct {
+// PerfMetricRecentBucket is one nonempty status bucket of a requested
+// model's history; ModelIndex is the model's position in the names passed in.
+type PerfMetricRecentBucket struct {
 	ModelIndex   int
 	BucketTs     int64
 	RequestCount int64
 	SuccessCount int64
 }
 
-// GetRecentPerfMetricSuccessHours reads the latest `limit` nonempty hours of
-// each name within [startTs, endTs] in one statement. Each name has its own
-// sub-select, so it matches rows exactly as `model_name = ?` does.
-func GetRecentPerfMetricSuccessHours(names []string, startTs int64, endTs int64, groups []string, limit int) ([]PerfMetricRecentHour, error) {
+// GetRecentPerfMetricStatusBuckets reads the latest `limit` nonempty buckets
+// of bucketSeconds of each name within [startTs, endTs] in one statement:
+// rows are merged into buckets that start at a multiple of bucketSeconds, so
+// a row stored with a coarser size stays one bucket at its own start. Each
+// name has its own sub-select, so it matches rows exactly as `model_name = ?`
+// does.
+func GetRecentPerfMetricStatusBuckets(names []string, startTs int64, endTs int64, groups []string, bucketSeconds int64, limit int) ([]PerfMetricRecentBucket, error) {
 	if len(names) == 0 || limit <= 0 || (groups != nil && len(groups) == 0) {
 		return nil, nil
 	}
-	const hourBucket = "bucket_ts - (bucket_ts % 3600)"
+	if bucketSeconds <= 0 {
+		bucketSeconds = 3600
+	}
+	// The size is written into the SQL, not bound: MySQL (ONLY_FULL_GROUP_BY)
+	// and PostgreSQL take the select expression for the grouped one only when
+	// both are the same text, and two placeholders are not. It is one of
+	// three sizes, so the statement texts stay few.
+	bucket := fmt.Sprintf("bucket_ts - (bucket_ts %% %d)", bucketSeconds)
 	groupFilter := ""
 	if groups != nil {
 		groupFilter = " AND " + commonGroupCol + " IN ?"
@@ -206,7 +216,7 @@ func GetRecentPerfMetricSuccessHours(names []string, startTs int64, endTs int64,
 			query.WriteString(" UNION ALL ")
 		}
 		fmt.Fprintf(&query, "SELECT * FROM (SELECT %d AS model_index, %s AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count FROM perf_metrics WHERE model_name = ? AND bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0%s GROUP BY model_name, %s ORDER BY bucket_ts DESC LIMIT %d) AS recent_%d",
-			i, hourBucket, groupFilter, hourBucket, limit, i)
+			i, bucket, groupFilter, bucket, limit, i)
 		if i < len(names) {
 			args = append(args, names[i], startTs, endTs)
 		} else {
@@ -217,9 +227,33 @@ func GetRecentPerfMetricSuccessHours(names []string, startTs int64, endTs int64,
 			args = append(args, groups)
 		}
 	}
-	var hours []PerfMetricRecentHour
-	err := perfMetricSummaryDB().Raw(query.String(), args...).Find(&hours).Error
-	return hours, err
+	var buckets []PerfMetricRecentBucket
+	err := perfMetricSummaryDB().Raw(query.String(), args...).Find(&buckets).Error
+	return buckets, err
+}
+
+// GetEnabledChannelIdsForModel returns the ids of the channels with an
+// enabled ability for modelName (matched as `model = ?`), in any group.
+func GetEnabledChannelIdsForModel(modelName string) ([]int, error) {
+	var ids []int
+	err := DB.Model(&Ability{}).Where("model = ? AND enabled = ?", modelName, true).Distinct("channel_id").Pluck("channel_id", &ids).Error
+	return ids, err
+}
+
+// GetEnabledAbilityGroups returns the groups in which channelId's ability for
+// modelName is enabled.
+func GetEnabledAbilityGroups(channelId int, modelName string) ([]string, error) {
+	var abilities []Ability
+	err := DB.Select(commonGroupCol).Where("channel_id = ? AND model = ? AND enabled = ?", channelId, modelName, true).
+		Order(commonGroupCol).Find(&abilities).Error
+	if err != nil {
+		return nil, err
+	}
+	groups := make([]string, 0, len(abilities))
+	for _, ability := range abilities {
+		groups = append(groups, ability.Group)
+	}
+	return groups, nil
 }
 
 // maxLoggedPerfMetricSQL bounds how much of a summary statement the SQL log
