@@ -28,8 +28,9 @@ For commercial licensing, please contact support@quantumnous.com
  * `<link rel="preload" as="script" fetchpriority="low">` for its chunk, so it
  * downloads next to the entry scripts. The app's own request for the chunk
  * then reuses that download. `en` (and anything that resolves to it) adds
- * nothing. A failed preload changes nothing: the boot watchdog in index.html
- * ignores preload links, and the app loads the chunk itself as before.
+ * nothing. A failed preload ends as a failed locale download always did:
+ * the app's request for the chunk reuses the failure, so the page starts in
+ * English, and the boot watchdog in index.html ignores preload links.
  *
  * `scripts/__tests__/locale-preload.test.ts` checks the generated script
  * against a real i18next instance built with the app's detection options
