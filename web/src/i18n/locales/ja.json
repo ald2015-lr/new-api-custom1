@@ -9823,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "バケットが細かいほど保存される行が増えます。保持期間（例：30 日）を設定してください。",
     "No enabled channel serves this model": "このモデルを提供する有効なチャネルがありません",
     "This model was just checked. Try again in a few seconds": "このモデルはチェックしたばかりです。数秒後にもう一度お試しください",
-    "The channel test stopped unexpectedly": "チャネルテストが予期せず停止しました"
+    "The channel test stopped unexpectedly": "チャネルテストが予期せず停止しました",
+    "Answered (rejected upstream)": "応答あり（上流で拒否）"
   }
 }

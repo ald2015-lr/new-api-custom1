@@ -9823,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "Khoảng tổng hợp càng nhỏ thì càng lưu nhiều dòng. Hãy đặt thời gian lưu giữ, ví dụ 30 ngày.",
     "No enabled channel serves this model": "Không có kênh đang bật nào phục vụ mô hình này",
     "This model was just checked. Try again in a few seconds": "Mô hình này vừa được kiểm tra. Vui lòng thử lại sau vài giây",
-    "The channel test stopped unexpectedly": "Bài kiểm tra kênh bị dừng bất ngờ"
+    "The channel test stopped unexpectedly": "Bài kiểm tra kênh bị dừng bất ngờ",
+    "Answered (rejected upstream)": "Đã phản hồi (bị phía nguồn từ chối)"
   }
 }

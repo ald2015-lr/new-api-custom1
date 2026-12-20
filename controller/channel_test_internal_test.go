@@ -1914,13 +1914,15 @@ func TestProbePerfMetricsModel(t *testing.T) {
 			[]int{results[0].ChannelID, results[1].ChannelID, results[2].ChannelID, results[3].ChannelID})
 		assert.Equal(t, perfProbeResult{ChannelID: unsupported.Id, ChannelName: "suno", LatencyMs: results[0].LatencyMs,
 			Message: "SunoAPI channel test is not supported"}, results[0])
-		assert.Equal(t, perfProbeResult{ChannelID: healthy.Id, ChannelName: "healthy", Success: true, LatencyMs: results[1].LatencyMs, Recorded: true}, results[1])
+		assert.Equal(t, perfProbeResult{ChannelID: healthy.Id, ChannelName: "healthy", Success: true, LatencyMs: results[1].LatencyMs, Recorded: true, CountsAsSuccess: true}, results[1])
 		assert.False(t, results[2].Success)
 		assert.True(t, results[2].Recorded, "an upstream credential failure is a sample")
+		assert.False(t, results[2].CountsAsSuccess)
 		assert.Contains(t, results[2].Message, "invalid api key")
 		// The test itself still reports the upstream's 400 as failed.
 		assert.False(t, results[3].Success)
 		assert.True(t, results[3].Recorded, "an upstream's rejection of the request is a successful call")
+		assert.True(t, results[3].CountsAsSuccess, "the result says how the status counts it")
 		assert.Contains(t, results[3].Message, "golden bad request")
 		assert.Equal(t, int64(1), deniedHits.Load())
 
@@ -1984,8 +1986,10 @@ func TestProbePerfMetricsModel(t *testing.T) {
 		require.Len(t, answer.Data.Results, 2)
 		assert.Equal(t, retried.Id, answer.Data.Results[0].ChannelID)
 		assert.True(t, answer.Data.Results[0].Recorded, "a 400 the channel maps to 503 is a failure")
+		assert.False(t, answer.Data.Results[0].CountsAsSuccess)
 		assert.Equal(t, hidden.Id, answer.Data.Results[1].ChannelID)
 		assert.True(t, answer.Data.Results[1].Recorded, "a 500 the channel maps to 400 is a rejection, a successful call")
+		assert.True(t, answer.Data.Results[1].CountsAsSuccess)
 		assert.Equal(t, map[string]float64{"probe-default": 50}, perfGroupRates(t, "probe-mapped"))
 	})
 

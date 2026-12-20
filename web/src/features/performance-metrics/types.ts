@@ -96,6 +96,11 @@ export type PerfProbeResult = {
   message_params?: Record<string, unknown>
   /** Whether the test counted in the model's status. */
   recorded: boolean
+  /**
+   * How the status counts it: true also for a failed test whose upstream
+   * answered with a rejection such as a 400. Missing from older servers.
+   */
+  counts_as_success?: boolean
 }
 
 export type PerfProbeResponse = {

@@ -55,6 +55,10 @@ type perfProbeResult struct {
 	MessageKey    string         `json:"message_key,omitempty"`
 	MessageParams map[string]any `json:"message_params,omitempty"`
 	Recorded      bool           `json:"recorded"`
+	// CountsAsSuccess is how the recorded test counts in the model's status:
+	// true also for a failed test whose upstream answered with a rejection
+	// such as a 400. False when the test was not recorded.
+	CountsAsSuccess bool `json:"counts_as_success"`
 }
 
 type perfProbeData struct {
@@ -374,6 +378,7 @@ func (p *perfProbeRun) test(i int, channel *model.Channel) {
 		perfmetrics.Record(sample)
 	}
 	p.results[i].Recorded = true
+	p.results[i].CountsAsSuccess = samples[0].Success
 	p.recorded++
 }
 

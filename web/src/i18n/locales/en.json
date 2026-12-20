@@ -9823,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "Finer buckets store more rows. Set a retention period, for example 30 days.",
     "No enabled channel serves this model": "No enabled channel serves this model",
     "This model was just checked. Try again in a few seconds": "This model was just checked. Try again in a few seconds",
-    "The channel test stopped unexpectedly": "The channel test stopped unexpectedly"
+    "The channel test stopped unexpectedly": "The channel test stopped unexpectedly",
+    "Answered (rejected upstream)": "Answered (rejected upstream)"
   }
 }

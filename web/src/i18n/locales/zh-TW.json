@@ -9823,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "分桶越細，儲存的資料列越多。建議設定保留天數，例如 30 天。",
     "No enabled channel serves this model": "沒有已啟用的渠道提供這個模型",
     "This model was just checked. Try again in a few seconds": "這個模型剛檢測過，請幾秒後再試",
-    "The channel test stopped unexpectedly": "渠道測試意外中止"
+    "The channel test stopped unexpectedly": "渠道測試意外中止",
+    "Answered (rejected upstream)": "已回答（上游拒絕）"
   }
 }

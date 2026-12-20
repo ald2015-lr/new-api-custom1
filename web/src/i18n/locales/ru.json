@@ -9823,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "Чем мельче интервал агрегации, тем больше строк хранится. Задайте срок хранения, например 30 дней.",
     "No enabled channel serves this model": "Нет включённого канала, обслуживающего эту модель",
     "This model was just checked. Try again in a few seconds": "Эта модель только что проверялась. Повторите попытку через несколько секунд",
-    "The channel test stopped unexpectedly": "Тест канала неожиданно прервался"
+    "The channel test stopped unexpectedly": "Тест канала неожиданно прервался",
+    "Answered (rejected upstream)": "Ответ получен (отклонено поставщиком)"
   }
 }

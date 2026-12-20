@@ -285,6 +285,56 @@ describe('one-click model probe', () => {
     expect(ok.children).toHaveLength(1)
   })
 
+  it('shows an upstream rejection as answered and counts it as the status does', async () => {
+    const rejected: PerfProbeResponse = {
+      success: true,
+      message: '',
+      data: {
+        model: MODEL,
+        results: [
+          {
+            channel_id: 3,
+            channel_name: 'gemini',
+            success: false,
+            latency_ms: 2100,
+            message:
+              "bad response status code 400, message: Invalid value for 'temperature'",
+            recorded: true,
+            counts_as_success: true,
+          },
+          {
+            channel_id: 5,
+            channel_name: 'dead',
+            success: false,
+            latency_ms: 90,
+            message: 'bad response status code 503, message: overloaded',
+            recorded: true,
+            counts_as_success: false,
+          },
+        ],
+        skipped_channels: 0,
+      },
+    }
+    vi.spyOn(api, 'post').mockResolvedValue({ data: rejected })
+    const user = renderPerformance(ROOT)
+
+    await user.click(await screen.findByRole('button', { name: 'Check now' }))
+
+    const items = within(
+      await screen.findByRole('list', { name: '1 of 2 channels succeeded' })
+    ).getAllByRole('listitem')
+    expect(items.map((item) => item.firstElementChild?.textContent)).toEqual([
+      'gemini#3Answered (rejected upstream)2.10s',
+      'dead#5Failed90ms',
+    ])
+    // The upstream's reason is still shown.
+    expect(
+      within(items[0]).getByText(
+        "bad response status code 400, message: Invalid value for 'temperature'"
+      )
+    ).toBeVisible()
+  })
+
   it('reads the card summaries and the drawer metrics again after a probe', async () => {
     vi.spyOn(api, 'post').mockResolvedValue({ data: PROBE_ANSWER })
     const summaryKey = ['perf-metrics-summary', 6, [MODEL]]

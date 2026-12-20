@@ -9823,6 +9823,7 @@
     "Finer buckets store more rows. Set a retention period, for example 30 days.": "Une fenêtre d’agrégation plus fine stocke plus de lignes. Définissez une durée de rétention, par exemple 30 jours.",
     "No enabled channel serves this model": "Aucun canal activé ne sert ce modèle",
     "This model was just checked. Try again in a few seconds": "Ce modèle vient d’être vérifié. Réessayez dans quelques secondes",
-    "The channel test stopped unexpectedly": "Le test du canal s’est arrêté de manière inattendue"
+    "The channel test stopped unexpectedly": "Le test du canal s’est arrêté de manière inattendue",
+    "Answered (rejected upstream)": "Réponse reçue (refusée en amont)"
   }
 }
