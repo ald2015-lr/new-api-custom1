@@ -101,6 +101,20 @@ type noticePopupContent struct {
 	Source      string `json:"source"`
 }
 
+// noticePopupState describes the live popup without its text: what
+// /api/status sends as notice_popup and GET /api/notice/popup/state answers.
+// A client compares it with the descriptor it holds to learn of a publish or
+// a silent edit, then fetches the text from /api/notice/popup.
+type noticePopupState struct {
+	Revision    int64  `json:"revision"`
+	PublishedAt int64  `json:"published_at"`
+	Version     string `json:"version"`
+}
+
+func (p *noticePopupContent) state() noticePopupState {
+	return noticePopupState{Revision: p.Revision, PublishedAt: p.PublishedAt, Version: p.Version}
+}
+
 // noticePopupText is the text the popup shows: the snapshot of the
 // announcement it was published from, else the System Notice. The caller
 // holds common.OptionMapRWMutex.
@@ -151,6 +165,23 @@ func GetNoticePopup(c *gin.Context) {
 	popup := liveNoticePopup(cs, common.OptionMap["Notice"])
 	common.OptionMapRWMutex.RUnlock()
 	serveRevalidatedData(c, etagVersionNoticePopup, popup)
+}
+
+// GetNoticePopupState answers the descriptor of the live popup, the same
+// value /api/status sends as notice_popup on this node, or data null while
+// none is live. Open pages poll it, so it keeps the private no-store headers
+// of every /api response: the URL never changes, and a shared cache that
+// kept one answer would hide every later publish.
+func GetNoticePopupState(c *gin.Context) {
+	cs := console_setting.GetConsoleSetting()
+	common.OptionMapRWMutex.RLock()
+	popup := liveNoticePopup(cs, common.OptionMap["Notice"])
+	common.OptionMapRWMutex.RUnlock()
+	if popup == nil {
+		common.ApiSuccess(c, nil)
+		return
+	}
+	common.ApiSuccess(c, popup.state())
 }
 
 // PublishNoticePopup shows a popup once more to everyone. The body names what
