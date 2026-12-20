@@ -19,7 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute } from '@tanstack/react-router'
 
 import { Home } from '@/features/home'
+import { prefetchHomePageContent } from '@/features/home/lib/content-prefetch'
 
 export const Route = createFileRoute('/')({
+  // Start the content request while the page's code downloads; the page takes
+  // it. Only when the page is opened: not for a preload on hover.
+  loader: ({ cause }) => {
+    if (cause === 'enter') prefetchHomePageContent()
+  },
   component: Home,
 })

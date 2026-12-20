@@ -24,6 +24,7 @@ import { isHttpUrl, isLikelyHtml } from '@/lib/content-format'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { getHomePageContent } from '../api'
+import { takePrefetchedHomePageContent } from '../lib/content-prefetch'
 import type { HomePageContentResult } from '../types'
 
 const STORAGE_KEY = 'home_page_content'
@@ -96,7 +97,9 @@ export function useHomePageContent(): HomePageContentResult {
 
     const loadContent = async () => {
       try {
-        const response = await getHomePageContent()
+        // The request the `/` route started, if any (see content-prefetch).
+        const response = await (takePrefetchedHomePageContent() ??
+          getHomePageContent())
         const { success, data } = response
 
         if (!mounted) return
