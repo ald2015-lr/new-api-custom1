@@ -52,7 +52,10 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
-import { safeNumberFieldProps } from '../utils/numeric-field'
+import {
+  integerRangeSchema,
+  safeNumberFieldProps,
+} from '../utils/numeric-field'
 
 const monitoringSchema = z.object({
   perf_metrics_setting: z.object({
@@ -60,6 +63,11 @@ const monitoringSchema = z.object({
     flush_interval: z.coerce.number().min(1),
     bucket_time: z.enum(['minute', '5min', 'hour']),
     retention_days: z.coerce.number().min(0),
+    status_window_hours: integerRangeSchema(
+      1,
+      168,
+      'Status bar time range must be an integer between 1 and 168 hours'
+    ),
   }),
 })
 
@@ -71,6 +79,7 @@ type FlatMonitoringDefaults = {
   'perf_metrics_setting.flush_interval': number
   'perf_metrics_setting.bucket_time': 'minute' | '5min' | 'hour'
   'perf_metrics_setting.retention_days': number
+  'perf_metrics_setting.status_window_hours': number
 }
 
 type MonitoringSettingsSectionProps = {
@@ -85,6 +94,7 @@ const buildFormDefaults = (
     flush_interval: defaults['perf_metrics_setting.flush_interval'],
     bucket_time: defaults['perf_metrics_setting.bucket_time'],
     retention_days: defaults['perf_metrics_setting.retention_days'],
+    status_window_hours: defaults['perf_metrics_setting.status_window_hours'],
   },
 })
 
@@ -98,6 +108,8 @@ const normalizeDefaults = (
     defaults['perf_metrics_setting.bucket_time'],
   'perf_metrics_setting.retention_days':
     defaults['perf_metrics_setting.retention_days'],
+  'perf_metrics_setting.status_window_hours':
+    defaults['perf_metrics_setting.status_window_hours'],
 })
 
 const normalizeFormValues = (
@@ -109,6 +121,8 @@ const normalizeFormValues = (
   'perf_metrics_setting.bucket_time': values.perf_metrics_setting.bucket_time,
   'perf_metrics_setting.retention_days':
     values.perf_metrics_setting.retention_days,
+  'perf_metrics_setting.status_window_hours':
+    values.perf_metrics_setting.status_window_hours,
 })
 
 export function MonitoringSettingsSection({
@@ -187,7 +201,7 @@ export function MonitoringSettingsSection({
             )}
           </p>
 
-          <div className='grid grid-cols-1 gap-4 md:grid-cols-4'>
+          <div className='grid grid-cols-1 gap-4 md:grid-cols-3 xl:grid-cols-5'>
             <FormField
               control={form.control}
               name='perf_metrics_setting.enabled'
@@ -284,6 +298,31 @@ export function MonitoringSettingsSection({
                       )}
                     </p>
                   )}
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='perf_metrics_setting.status_window_hours'
+              render={({ field }) => (
+                <FormItem>
+                  <FormLabel>{t('Status bar time range (hours)')}</FormLabel>
+                  <FormControl>
+                    <Input
+                      type='number'
+                      min={1}
+                      max={168}
+                      step={1}
+                      {...safeNumberFieldProps(field)}
+                      disabled={!perfMetricsEnabled}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    {t(
+                      'Model square status bars and their success rate cover only this many recent hours (1–168).'
+                    )}
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}

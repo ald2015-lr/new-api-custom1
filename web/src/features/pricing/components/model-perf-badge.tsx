@@ -47,7 +47,12 @@ export type ModelPerfBadgeData = {
   request_count?: number
   /** Seconds one status bar covers, as the summary reports it. */
   bucket_seconds?: number
+  /** Hours the status bars cover, as the summary reports it. */
+  status_window_hours?: number
 }
+
+/** The status window older servers use, which do not report it. */
+const DEFAULT_STATUS_WINDOW_HOURS = 6
 
 export interface ModelPerfBadgeProps extends React.HTMLAttributes<HTMLDivElement> {
   perf: ModelPerfBadgeData | undefined
@@ -104,8 +109,11 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
       ? t('Success rate')
       : t('No performance data available')
   const statusHelp = t(
-    'Success rate of recent requests, excluding business rejections. Each bar covers {{duration}} with traffic; the newest includes the current period.',
-    { duration: bucketDurationLabel(t, bucketSeconds) }
+    'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.',
+    {
+      hours: props.perf?.status_window_hours ?? DEFAULT_STATUS_WINDOW_HOURS,
+      duration: bucketDurationLabel(t, bucketSeconds),
+    }
   )
 
   const successRateText = hasSuccessRate ? `${successRate.toFixed(2)}%` : '—'

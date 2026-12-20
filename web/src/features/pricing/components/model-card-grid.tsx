@@ -202,6 +202,7 @@ export const ModelCardGrid = memo(function ModelCardGrid(
       window_start: summary?.window_start,
       window_end: summary?.window_end,
       bucket_seconds: summary?.bucket_seconds,
+      status_window_hours: summary?.status_window_hours,
     }
     for (const model of summary?.models ?? []) {
       map.set(model.model_name, { ...model, ...shared })

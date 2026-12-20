@@ -35,6 +35,11 @@ const (
 
 const maxStreamErrorEntries = 20
 
+// StreamInterruptedErrorCode marks a stream the upstream cut before its
+// terminal event (see helper.ReportStreamInterruption); perf_metrics tells it
+// from an error event the upstream sent itself.
+const StreamInterruptedErrorCode = "upstream_stream_interrupted"
+
 type StreamErrorEntry struct {
 	Message   string
 	Timestamp time.Time
@@ -211,7 +216,8 @@ func (s *StreamStatus) TotalErrorCount() int {
 // terminal event ended without one. A response that reached any terminal
 // outcome is not interrupted (a failure already carries its own error and
 // incomplete is a legitimate end such as max_tokens), and neither is a stream
-// whose client went away. perf_metrics counts the same streams as failures.
+// whose client went away. perf_metrics counts such a stream as a success when
+// the upstream had sent data before it was cut, and as a failure otherwise.
 func (s *StreamStatus) Interrupted() bool {
 	if s == nil {
 		return false

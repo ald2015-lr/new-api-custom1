@@ -238,7 +238,34 @@ describe('card status bars', () => {
 
       expect(screen.getByText('Status').closest('dt')).toHaveAttribute(
         'title',
-        `Success rate of recent requests, excluding business rejections. Each bar covers ${testCase.duration} with traffic; the newest includes the current period.`
+        `Success rate over the last 6 h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers ${testCase.duration} with traffic; the newest includes the current period.`
+      )
+    }
+  )
+
+  it.each([
+    { window: undefined, hours: 6 },
+    { window: 6, hours: 6 },
+    { window: 24, hours: 24 },
+    { window: 168, hours: 168 },
+  ])(
+    'names the $hours-hour status window when the server reports $window',
+    (testCase) => {
+      render(
+        <ModelPerfBadge
+          perf={perf({
+            bucket_seconds: 300,
+            status_window_hours: testCase.window,
+            recent_success_series: series(2, 300),
+          })}
+        />
+      )
+
+      expect(screen.getByText('Status').closest('dt')).toHaveAttribute(
+        'title',
+        expect.stringMatching(
+          new RegExp(`^Success rate over the last ${testCase.hours} h\\. `)
+        )
       )
     }
   )

@@ -17,9 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState, type ComponentProps, type ReactNode } from 'react'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { api } from '@/lib/api'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import { getOperationsSectionContent } from '../../operations/section-registry'
@@ -32,6 +34,19 @@ type MonitoringValues = ComponentProps<
 
 const RETENTION_HINT =
   'Finer buckets store more rows. Set a retention period, for example 30 days.'
+const STATUS_WINDOW = 'Status bar time range (hours)'
+const STATUS_WINDOW_ERROR =
+  'Status bar time range must be an integer between 1 and 168 hours'
+
+beforeEach(() => {
+  vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, message: '' },
+  })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 function Fixture(props: { children: ReactNode }) {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
@@ -63,6 +78,7 @@ function values(
     'perf_metrics_setting.flush_interval': 1,
     'perf_metrics_setting.bucket_time': bucket,
     'perf_metrics_setting.retention_days': retentionDays,
+    'perf_metrics_setting.status_window_hours': 6,
   }
 }
 
@@ -119,5 +135,59 @@ describe('model performance metrics settings', () => {
       screen.getByRole('combobox', { name: 'Aggregation bucket' })
     ).toHaveTextContent('5 minutes')
     expect(screen.getByText(RETENTION_HINT)).toBeVisible()
+    expect(screen.getByRole('spinbutton', { name: STATUS_WINDOW })).toHaveValue(
+      6
+    )
+  })
+
+  it('saves a new status bar time range under its option key', async () => {
+    renderSection(
+      <MonitoringSettingsSection defaultValues={values('5min', 30)} />
+    )
+
+    fireEvent.change(screen.getByRole('spinbutton', { name: STATUS_WINDOW }), {
+      target: { value: '24' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith('/api/option/', {
+        key: 'perf_metrics_setting.status_window_hours',
+        value: 24,
+      })
+    )
+    expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([0, 169])(
+    'refuses a status bar time range of %i hours and saves nothing',
+    async (hours) => {
+      renderSection(
+        <MonitoringSettingsSection defaultValues={values('5min', 30)} />
+      )
+      const input = screen.getByRole('spinbutton', { name: STATUS_WINDOW })
+
+      fireEvent.change(input, { target: { value: String(hours) } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+      expect(await screen.findByText(STATUS_WINDOW_ERROR)).toBeVisible()
+      expect(input).toHaveAttribute('aria-invalid', 'true')
+      expect(api.put).not.toHaveBeenCalled()
+    }
+  )
+
+  it('disables the status bar time range while metrics are off', () => {
+    renderSection(
+      <MonitoringSettingsSection
+        defaultValues={{
+          ...values('5min', 30),
+          'perf_metrics_setting.enabled': false,
+        }}
+      />
+    )
+
+    expect(
+      screen.getByRole('spinbutton', { name: STATUS_WINDOW })
+    ).toBeDisabled()
   })
 })
