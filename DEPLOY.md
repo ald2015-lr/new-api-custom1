@@ -204,6 +204,9 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `controller/perf_metrics_probe.go`（`ProbePerfMetricsModel`、`perfProbeChannels`、冷却与 singleflight、`recordChannelTestPerf` / `channelTestPerfSamples`、渠道页测试后的限频清缓存 `clearSummaryCacheAfterChannelTest`），以及 `router/api-router.go`（`POST /api/perf-metrics/probe`：单独的路由组，`DisableCache` + `AdminAuth` + `handlePermissionRoute(..., authz.ChannelOperate)`）、`model/perf_metric.go`（`GetEnabledChannelIdsForModel`、`GetEnabledAbilityGroups`）、`common/log_text.zh-CN.json`（检测一行日志）；测试扩展 `controller/channel_test_internal_test.go`（`TestProbePerfMetricsModel`、`TestProbePerfMetricsModelLocalFailuresAndDeadline`、`TestProbePerfMetricsModelTestsByPriority`、`TestProbePerfMetricsModelAnswersWhileRecordingWaitsForTheDatabase`）、`router/access_token_scope_test.go`（`accessTokenHelperRoutes` 加这条路由，`TestPerfMetricsProbeRequiresChannelOperate`）、`model/channel_priority_test.go`（`TestPerfProbeAbilityLookupsDatabaseMatrix`） | 模型详情里管理员的「立即检测」（见第三十节）：对模型的每个已启用渠道（最多 10 个，按优先级从高到低、再按 ID）调用渠道测试原有的 `testChannel`，同时最多 3 个，名额在启动循环里按渠道顺序领取（所以先测优先级高的，时限截断的总是最后几个）；结果先写进返回列表，再在锁外查渠道已启用的分组（数据库慢不会拖住到时返回），回来后检测还没返回才按分组各记一个样本；记下了样本就清空本节点的汇总缓存。不改渠道状态、不调 `UpdateResponseTime`，计费和「模型测试」消费日志与渠道页的「测试」完全相同（`testChannel` 及其计费函数没有改动）。合并上游时：上游改 `testChannel` 的签名或 `testResult` 的字段时相应改 `runPerfProbe` 和 `channelTestPerfSamples`；上游改 `service.ResetStatusCode` 或中继套用状态码映射的位置时，相应改 `channelTestPerfSamples` 传给 `ClassifyChannelTestOutcome` 的换算；上游改 `abilities` 表的列名时改这两个查找函数；上游若给 `perfMetricsRoute` 组加了别的中间件，不要把检测路由并进那个组（那个组的 `HeaderNavModulePublicOrUserAuth` 是给公开页面用的），`TestAccessTokenRouteRulesCoverEveryDashboardRoute` 要求这条路由的权限声明恰好一次 |
 | `controller/channel-test.go`：只有两处——`TestChannel` 在 `testChannel` 返回后立即计算耗时，渠道已启用且请求没有被取消时调用 `recordChannelTestPerf`，记下了样本就调用 `clearSummaryCacheAfterChannelTest()`（每个节点 5 秒内最多清空一次，期间的其余测试在 5 秒结束时合并清空一次，批量测试不会让缓存失效）；`testChannelForHealthCheck` 在原有的 `ctx.Err()` 和 `result.context == nil` 检查之后，测试前渠道是启用的才调用 `recordChannelTestPerf`（用原始结果，不用合成的「响应时间超限」错误），不清缓存。测试 `controller/channel_test_internal_test.go` 的 `TestChannelTestsFeedTheModelStatus` | 渠道页的「测试」和定期渠道测试计入模型广场状态，只算测试时已启用的渠道（见第三十节）。原有的金样测试（消费日志逐字节相同）照旧通过。合并上游时：上游改 `TestChannel` 或 `testChannelForHealthCheck` 时保留这两处调用；上游若把耗时的计算挪到别处，仍要在 `localErr` 提前返回之前算出耗时并记录 |
 | `web/src/features/performance-metrics/{types,api}.ts`（`bucket_seconds`、`PerfProbeResult`、`PerfProbeResponse`、`probePerfModel`）、新文件 `web/src/features/pricing/lib/status-bars.ts`（`normalizeBucketSeconds`、`statusBarCount`、`bucketDurationLabel`、`createStatusBarTitle`）和 `web/src/features/pricing/components/model-perf-probe.tsx`，以及 `pricing/components/{model-perf-badge,model-card-grid,model-details-performance,model-details,model-details-uptime-sparkline,model-details-charts}.tsx`、`pricing/lib/model-family.ts`（`pickBestModelPerf` 改为泛型）、`system-settings/integrations/monitoring-settings-section.tsx`（细分桶且保留天数为 0 时的提示）、`system-settings/operations/{section-registry,index}.tsx`（默认 `5min` 和 1）、`web/src/i18n/static-keys.ts`（检测接口的三条服务器提示）和 7 个语言包（11 条）；新测试 `web/src/features/pricing/__tests__/{status-bars,model-perf-probe,perf-refresh,model-details-charts}.test.tsx`、`web/src/features/system-settings/integrations/__tests__/monitoring-settings-section.test.tsx`，并更新 `pricing/__tests__/{model-cards,perf-metrics-error-page,model-variants,model-family-layout}.test.tsx`（汇总的查询键改为 6 小时） | 模型广场前端：状态条按条宽能放下的根数显示最新的点（12–72 根，测不到宽度时 24 根），不足时左边补灰色占位；每根带原生 `title`（起止时间按界面语言经 `toIntlLocale` 格式化，加成功率）；卡片汇总改为 `hours=6`、每分钟刷新，详情抽屉的性能数据也每分钟刷新，这三个查询失败时不弹提示（`errorToast: false`，保留原来的数据或「—」，免得每分钟弹一次）；汇总和抽屉的读取不和已在途的相同请求合并（`disableDuplicate`），检测后的重新读取不会拿到检测前发出的那次请求的结果；一页的型号超过 50 个分批请求时，每个型号的汇总取自点名它的那一批（各批对点名的型号按它自己的柱子计算，对其余型号按时间窗口计算）；抽屉两张图的横轴标签带分钟（延迟图以时间戳为类目，避免同一小时或两天的同一时刻挤在一个类目里），延迟图鼠标在点上和在点之间时的提示标题都是「时:分」；「立即检测」只对有「渠道管理：运维渠道」权限的管理员显示。合并上游时：上游改这些组件时保留按宽度取根数、`bucket_seconds` 的使用、60 秒刷新和不弹提示；上游改抽屉的图表时保留带分钟的标签和两种提示的格式 |
+| `web/src/main.tsx`（启动时 `setTimeout(0)` 里调用 `prefetchBootRouteChunks`）、`web/src/lib/route-chunk-prefetch.ts`（`prefetchBootRouteChunks`） | 首次打开时当前页面的代码和语言包同时下载（见第二十节第 10 条）：只用 `loadRouteChunk` 下载 chunk，不运行守卫和 loader；旧地址先经 `resolveLegacyRoute` 换成新地址；没有 `new_api_has_session` Cookie 时不预取 `/_authenticated` 下的页面。上游改 `main.tsx` 时保留这次调用，并保持它在 `ensureLocale(...)` 之后、放在 `setTimeout(0)` 里（否则 HTTP/1.1 下语言包和 `/api/status` 会排在路由 chunk 后面）；不要换成 `router.preloadRoute` 或在渲染前调用 `router.load()`，它们会多跑一次守卫。`src/lib/__tests__/route-chunk-prefetch.test.ts` 覆盖 |
+| 新文件 `web/scripts/locale-preload.mjs`（及 `.d.mts`）、`web/rsbuild.config.ts`（只在生产构建时加的 `newapi:locale-preload` 插件）、`web/src/i18n/languages.ts`（`SUPPORTED_LANGUAGES`、`LANGUAGE_DETECTION`）、`web/src/i18n/config.ts`（改为引用这两个常量） | 生产构建在 `index.html` 里写一段 ES5 内联脚本，按 i18next 启动时同样的规则选出语言，给它的语言包加 `<link rel="preload" as="script" fetchpriority="low">`。上游改 i18next 的语言检测（检测顺序、存储键、`convertDetectedLanguage`、支持的语言）时同步改 `locale-preload.mjs`，`scripts/__tests__/locale-preload.test.ts` 用真实 i18next 逐项核对；语言包的 `webpackChunkName` 必须保持 `locale-<code>`，缺了或改名时构建直接失败。不要改成 `rel="prefetch"`（HTTP/2 下会下载两次） |
+| `web/src/routes/index.tsx`（`loader`）、新文件 `web/src/features/home/lib/content-prefetch.ts`、`web/src/features/home/hooks/use-home-page-content.ts`；`web/src/routes/pricing/index.tsx`（`loader`）、`web/src/features/pricing/api.ts`（`pricingQueryOptions`）、`web/src/features/pricing/hooks/use-pricing-data.ts` | 首页自定义内容和模型广场价格在路由加载时提前请求，页面复用这次请求。loader 只在 `cause === 'enter'` 时发请求（悬停预加载、模型广场筛选条件变化都不发），不等待请求结束；模型广场的提前请求失败时不弹提示，由页面重新请求并照旧提示一次。路由文件不会被拆分，只能从 `features/*/api.ts` 和 `features/home/lib/content-prefetch.ts` 这类小文件导入，不要导入 hooks 或组件（会进入口 chunk）。`features/home/__tests__/use-home-page-content.test.tsx`、`features/pricing/__tests__/pricing-prefetch.test.tsx` 覆盖 |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -1283,6 +1286,39 @@ services:
 - 升级后删掉的 `CRITICAL_RATE_LIMIT=60` 加回去：旧版本里刷新登录状态又和登录共用每 IP 20 次 / 20 分钟，同一 IP 约 20 次整页打开就会被退出登录。
 - `REDIS_CONN_STRING` 去掉短超时：旧版本 Redis 一出错就返回 500，超时调短只会让 500 来得更快。
 - 调低过的 `SQL_MAX_OPEN_CONNS` 改回原来的值：旧版本调低后，连接被占满时所有渠道选择都会排队等同一个查询。
+
+### 10. 首次打开提速（本版本起，只改前端）
+
+以前第一次打开网站时，浏览器要一批一批地等：先下载入口脚本，入口脚本跑完才请求语言包，语言包到了、应用开始渲染、页面守卫跑完，才请求当前页面的代码，页面代码到了才请求页面数据。每多一批就多一个往返，国内访问海外服务器时一个往返就是 0.2–0.3 秒。这次把能提前的都提前了，页面内容、路由、守卫和登录流程都不变：
+
+1. **页面代码和语言包同时下载。** 入口脚本一开始运行，就同时请求语言包和当前页面的代码（只下载代码，不运行页面守卫，不发接口请求；应用自己加载页面时直接用下载好的）。旧地址（如 `/console`）先换成新地址再下载。浏览器里没有登录记录（`new_api_has_session` Cookie）的访客打开控制台页面时不提前下载控制台代码，因为他们会被送到登录页。
+2. **`index.html` 里就开始下载语言包。** 页面里加了一段很小的脚本，按和应用相同的规则（先看用户选过的语言，再看浏览器语言）选出语言，和入口脚本同时下载这个语言包；英文用户不下载。语言包下载失败时和以前一样，由应用自己再加载。
+3. **首页和模型广场的数据提前请求。** 打开首页时首页自定义内容、打开模型广场时价格，在页面代码下载的同时就请求，页面直接用这次的结果，不会多请求一次。只在打开页面时请求，鼠标悬停在链接上、改模型广场的筛选条件时都不请求；模型广场提前请求失败时不弹提示，页面会自己再请求一次，失败照旧提示一次。
+
+实测（本地 Chromium，模拟每个请求 250 毫秒往返，带宽 2 Mbit/s 或 10 Mbit/s，HTTP/1.1；没有缓存的首次打开，两轮共 10 次取中位数，单位毫秒；「显示」是页面框架出现，「数据就绪」是首页标题、模型广场列表、登录框或数据看板卡片出现）：
+
+| 页面 | 2 Mbit/s 显示 | 2 Mbit/s 数据就绪 | 10 Mbit/s 显示 | 10 Mbit/s 数据就绪 |
+|---|---|---|---|---|
+| 首页（首次访问） | 3841 → 3222 | 4150 → 3247 | 1796 → 1470 | 2092 → 1518 |
+| 模型广场 | 4132 → 3589 | 4454 → 3589 | 2092 → 1676 | 2458 → 1676 |
+| 登录页 | 3506 → 2836 | 3500 → 2832 | 1847 → 1417 | 1843 → 1410 |
+| 数据看板（已登录） | 4164 → 3578 | 4448 → 3862 | 1880 → 1588 | 2153 → 1868 |
+
+通过 HTTP/2（如 Cloudflare）访问时：
+
+| 页面 | 2 Mbit/s 显示 | 2 Mbit/s 数据就绪 | 10 Mbit/s 显示 | 10 Mbit/s 数据就绪 |
+|---|---|---|---|---|
+| 首页（首次访问） | 3789 → 3250 | 4076 → 3284 | 1701 → 1342 | 1982 → 1390 |
+| 模型广场 | 4144 → 3634 | 4480 → 3634 | 1870 → 1454 | 2222 → 1574 |
+| 登录页 | 3497 → 2846 | 3493 → 2842 | 1912 → 1410 | 1906 → 1406 |
+| 数据看板（已登录） | 4151 → 3563 | 4445 → 3847 | 1915 → 1442 | 2201 → 1710 |
+
+- 本地测量不含 CDN 和服务器处理 HTML 的时间，线上的绝对值会更大，但每个页面少等的时间（2 Mbit/s 下约 0.5–0.9 秒）基本相同。
+- 再次打开（文件已在浏览器缓存里）本来就快，前后都在 0.6–1.0 秒，没有变慢；模型广场再次打开时数据就绪从约 909 毫秒变为约 863 毫秒。
+- 首页和模型广场的「显示」现在常常就是「数据就绪」：数据在页面代码到达前就回来了，第一次渲染直接是完整页面，不再先显示「加载中」。
+- 每个页面多一个约 2 KB（压缩后约 0.8 KB）的内联脚本；非英文用户首次打开时语言包的下载时间提前了，下载量不变。
+
+**升级与回滚：** 只改前端，没有数据库结构变化，没有新增设置或环境变量。回滚时把 `deploy/.env` 里的 `NEW_API_TAG` 改回上一个镜像，再 `docker compose up -d`（见第四节）。
 
 ---
 
