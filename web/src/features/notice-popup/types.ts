@@ -40,8 +40,9 @@ export type NoticePopupContent = {
 }
 
 /**
- * What this browser remembers about closed popups. Revisions are compared
- * for equality only.
+ * What this browser remembers about closed popups. The decision compares
+ * revisions for equality only; an open page also reads a larger `browser`
+ * as a newer revision closed in another tab.
  */
 export type NoticePopupAckRecord = {
   v: 1

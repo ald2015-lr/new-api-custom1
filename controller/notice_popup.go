@@ -196,8 +196,10 @@ func GetNoticePopupState(c *gin.Context) {
 // It stores the popup text or source, turns the popup on and gives it a new
 // revision, all in one transaction. The revision is the publish time in
 // milliseconds, or one more than the highest revision this node or the
-// database knows when that is larger; clients compare revisions only for
-// equality, so clock skew between nodes cannot hide a publish.
+// database knows when that is larger, so revisions only grow and clock skew
+// between nodes cannot hide a publish. Clients decide by equality; an open
+// page ignores a revision older than the newest it has seen (from a node
+// that has not synced yet).
 func PublishNoticePopup(c *gin.Context) {
 	var request struct {
 		Notice          *string `json:"notice"`

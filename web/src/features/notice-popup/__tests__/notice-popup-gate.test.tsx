@@ -866,3 +866,163 @@ test('a popup turned off and on again still opens for a visitor who has not clos
 
   expect(await findPopup()).toBeInTheDocument()
 })
+
+test('a status refetch after a changed check that fails shows no toast', async () => {
+  const toastError = vi.spyOn(toast, 'error')
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+
+  stateReply = async () => ({
+    data: { success: true, data: LIVE_STATUS.notice_popup },
+  })
+  statusReply = async () => {
+    throw badGateway()
+  }
+  await nextCheck()
+
+  await waitFor(() =>
+    expect(client.getQueryState(STATUS_QUERY_KEY)?.status).toBe('error')
+  )
+  await act(async () => {})
+  expect(requestsTo('/api/status')).toHaveLength(2)
+  expect(toastError).not.toHaveBeenCalled()
+})
+
+test('a page whose clock is set back an hour keeps checking once a minute', async () => {
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+
+  act(() => {
+    vi.setSystemTime(Date.now() - 60 * 60 * 1000)
+  })
+  await nextCheck()
+  await nextCheck()
+
+  expect(requestsTo('/api/notice/popup/state')).toHaveLength(2)
+})
+
+test('a check answered by a node still on an older revision neither refetches the status nor keeps the newer popup from opening', async () => {
+  publish(R + 1)
+  const serve = contentReply
+  contentReply = async () => {
+    contentReply = serve
+    throw badGateway()
+  }
+  await renderGate()
+  await waitFor(() => expect(popupRequests()).toHaveLength(1))
+  await act(() => vi.dynamicImportSettled())
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  // The check, and any status request, reach a node still on R.
+  status = LIVE_STATUS
+  await nextCheck()
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(requestsTo('/api/status')).toHaveLength(1)
+  expect(popupRequests()[1][1]).toMatchObject({ params: { r: R + 1 } })
+})
+
+test('a status from a node still on an older revision does not open it, and the newer popup opens at the next check', async () => {
+  publish(R + 1)
+  const serve = contentReply
+  contentReply = async () => {
+    contentReply = serve
+    throw badGateway()
+  }
+  await renderGate()
+  await waitFor(() => expect(popupRequests()).toHaveLength(1))
+  await act(() => vi.dynamicImportSettled())
+
+  // A status refetch (after a sign-in, say) reaches a node still on R.
+  status = LIVE_STATUS
+  await act(() => client.refetchQueries({ queryKey: STATUS_QUERY_KEY }))
+  await act(() => vi.dynamicImportSettled())
+  expect(popupRequests()).toHaveLength(1)
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  // Every node has caught up.
+  publish(R + 1)
+  await nextCheck()
+
+  expect(await findPopup()).toBeInTheDocument()
+})
+
+test('a tab still on an older revision does not open it when another tab closes a newer one', async () => {
+  writeAckRecord({ v: 1, browser: R, pending: R, users: [] })
+  await renderGate()
+  await waitForStatus()
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  // A tab that saw the next publish closes it while this one is hidden.
+  act(() => setVisibility('hidden'))
+  writeAckRecord({ v: 1, browser: R + 1, pending: R + 1, users: [] })
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent('storage', { key: NOTICE_POPUP_ACK_STORAGE_KEY })
+    )
+  })
+  await act(() => vi.dynamicImportSettled())
+
+  expect(popupRequests()).toHaveLength(0)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(readAckRecord()).toMatchObject({ browser: R + 1, pending: R + 1 })
+})
+
+test('a signed-in tab still on an older revision does not write it back over a newer close from another tab', async () => {
+  writeAckRecord({ v: 1, browser: R, pending: 0, users: [[7, R]] })
+  useAuthStore.getState().auth.setUser(account(7, R))
+  await renderGate()
+  await waitForStatus()
+
+  writeAckRecord({ v: 1, browser: R + 1, pending: 0, users: [[7, R + 1]] })
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent('storage', { key: NOTICE_POPUP_ACK_STORAGE_KEY })
+    )
+  })
+  await act(async () => {})
+
+  expect(readAckRecord()).toMatchObject({
+    browser: R + 1,
+    users: [[7, R + 1]],
+  })
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+test('closing a popup after another tab closed a newer one keeps the newer close in the record', async () => {
+  await renderGate()
+  await findPopup()
+  writeAckRecord({ v: 1, browser: R + 1, pending: R + 1, users: [] })
+  act(() => {
+    window.dispatchEvent(
+      new StorageEvent('storage', { key: NOTICE_POPUP_ACK_STORAGE_KEY })
+    )
+  })
+  expect(
+    screen.getByRole('dialog', { name: 'System Notice' })
+  ).toBeInTheDocument()
+
+  await unlockAndAcknowledge()
+
+  expect(readAckRecord()).toMatchObject({ browser: R + 1, pending: R + 1 })
+})
+
+test('a popup still open when a newer one is published stays open, and closing it opens the newer one', async () => {
+  await renderGate()
+  const dialog = await findPopup()
+
+  publish(R + 1)
+  await nextCheck()
+  await waitFor(() =>
+    expect(client.getQueryData(STATUS_QUERY_KEY)).toMatchObject({
+      notice_popup: { revision: R + 1 },
+    })
+  )
+  expect(dialog).toBeInTheDocument()
+  await unlockAndAcknowledge()
+
+  expect(await findPopup()).toBeInTheDocument()
+  expect(popupRequests().at(-1)?.[1]).toMatchObject({ params: { r: R + 1 } })
+})

@@ -143,10 +143,13 @@ export function useNoticePopupGate(): NoticePopupGate {
   // Counts the checks the server answered; a popup that failed to load is
   // tried again after each.
   const [completedChecks, setCompletedChecks] = useState(0)
-  // Revisions this page saw replaced by another one. A node that has not
-  // picked up the newer publish yet may still describe them; they never
-  // open again here. Turning the popup off replaces nothing.
-  const [replaced, setReplaced] = useState<ReadonlySet<number>>(() => new Set())
+  // The newest revision this page has gone by: adopted from the status, or
+  // closed in another tab. Each publish takes a larger revision, so an older
+  // one comes from a node or a tab that has not caught up yet: it never
+  // opens here, a check that answers it changes nothing, and closing it does
+  // not write over the newer close. Turning the popup off keeps the
+  // revision, so turning it on again still opens it.
+  const [newest, setNewest] = useState(0)
 
   const statusDescriptor = useMemo(
     () => readNoticePopupDescriptor(statusData),
@@ -154,10 +157,10 @@ export function useNoticePopupGate(): NoticePopupGate {
   )
   const descriptor = useMemo(
     () =>
-      statusDescriptor && !replaced.has(statusDescriptor.revision)
+      statusDescriptor && statusDescriptor.revision >= newest
         ? statusDescriptor
         : null,
-    [statusDescriptor, replaced]
+    [statusDescriptor, newest]
   )
   // While a sign-in is being checked the visitor is not known yet: decide
   // nothing rather than treat a signed-in user as anonymous.
@@ -180,10 +183,8 @@ export function useNoticePopupGate(): NoticePopupGate {
     decision: NoticePopupDecision
     revision: number | undefined
   }>({ decision, revision: descriptor?.revision })
-  // The same set, for the check's callback.
-  const replacedRef = useRef(replaced)
-  // The last live popup this page went by.
-  const adoptedRef = useRef<NoticePopupDescriptor | null>(null)
+  // The same revision, for the callbacks.
+  const newestRef = useRef(newest)
   // Per page load: the revisions being loaded, and the (user, revision)
   // pairs already sent to the server.
   const loadingRef = useRef(new Set<number>())
@@ -205,13 +206,9 @@ export function useNoticePopupGate(): NoticePopupGate {
   }, [])
 
   useEffect(() => {
-    if (!descriptor) return
-    const previous = adoptedRef.current
-    adoptedRef.current = descriptor
-    if (!previous || previous.revision === descriptor.revision) return
-    const next = new Set(replacedRef.current).add(previous.revision)
-    replacedRef.current = next
-    setReplaced(next)
+    if (!descriptor || descriptor.revision <= newestRef.current) return
+    newestRef.current = descriptor.revision
+    setNewest(descriptor.revision)
   }, [descriptor])
 
   // What a query observer with refetchOnWindowFocus would do: fetch the
@@ -259,7 +256,14 @@ export function useNoticePopupGate(): NoticePopupGate {
     const check = () => {
       if (document.visibilityState === 'hidden') return
       const now = Date.now()
-      if (now - lastCheckAt < NOTICE_POPUP_CHECK_MIN_GAP_MS) return
+      // A clock set back counts as time passed, or no check would run until
+      // it caught up again.
+      if (
+        now >= lastCheckAt &&
+        now - lastCheckAt < NOTICE_POPUP_CHECK_MIN_GAP_MS
+      ) {
+        return
+      }
       lastCheckAt = now
       getNoticePopupState()
         .then((live) => {
@@ -273,19 +277,21 @@ export function useNoticePopupGate(): NoticePopupGate {
               : live.revision !== current.revision ||
                 live.version !== current.version ||
                 live.publishedAt !== current.publishedAt
-          // A revision this page saw replaced comes from a node that has not
-          // caught up yet: not a change.
-          const behind = live !== null && replacedRef.current.has(live.revision)
+          // An older revision comes from a node that has not caught up yet:
+          // not a change.
+          const behind = live !== null && live.revision < newestRef.current
           if (!changed || behind) {
             setCompletedChecks((n) => n + 1)
             return
           }
           // Not the status refresh on focus: that one waits five minutes.
+          // Silent, like the check: nobody asked for it.
           queryClient
             .fetchQuery({
               ...statusQueryOptions,
               staleTime: 0,
               gcTime: Infinity,
+              meta: { ...statusQueryOptions.meta, errorToast: false },
             })
             .catch(() => {
               /* No status, no change; the next check asks again. */
@@ -458,6 +464,12 @@ export function useNoticePopupGate(): NoticePopupGate {
         return
       }
       const next = readAckRecord()
+      // A newer revision closed there: this tab is behind, and must neither
+      // open the older one nor write it back.
+      if (next.browser > newestRef.current) {
+        newestRef.current = next.browser
+        setNewest(next.browser)
+      }
       recordRef.current = next
       setRecord(next)
       const currentUserId = useAuthStore.getState().auth.user?.id
@@ -496,21 +508,27 @@ export function useNoticePopupGate(): NoticePopupGate {
     const revision = current.revision
     const ackUserId = useAuthStore.getState().auth.user?.id
     const previous = recordRef.current
-    const next =
-      ackUserId === undefined
-        ? { ...previous, browser: revision, pending: revision }
-        : withUserRevision(
-            {
-              ...previous,
-              browser: revision,
-              pending: previous.pending === revision ? 0 : previous.pending,
-            },
-            ackUserId,
-            revision
-          )
-    writeAckRecord(next)
-    recordRef.current = next
-    setRecord(next)
+    // Replaced while it was open by a revision this browser has already
+    // closed (in another tab): recording this one would bring that back.
+    const newerClosed =
+      revision < newestRef.current && previous.browser > revision
+    if (!newerClosed) {
+      const next =
+        ackUserId === undefined
+          ? { ...previous, browser: revision, pending: revision }
+          : withUserRevision(
+              {
+                ...previous,
+                browser: revision,
+                pending: previous.pending === revision ? 0 : previous.pending,
+              },
+              ackUserId,
+              revision
+            )
+      writeAckRecord(next)
+      recordRef.current = next
+      setRecord(next)
+    }
     if (current.isNotice) {
       notificationStoreRef.current?.getState().markNoticeRead(current.content)
     }
