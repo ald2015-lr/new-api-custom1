@@ -9818,6 +9818,9 @@
     "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "向该模型的每个已启用渠道各发送一次真实请求（最多 10 个），不会改变渠道状态。",
     "{{ok}} of {{total}} channels succeeded": "{{total}} 个渠道中 {{ok}} 个成功",
     "Channels not checked: {{count}}": "未检测的渠道：{{count}} 个",
-    "Finer buckets store more rows. Set a retention period, for example 30 days.": "分桶越细，存储的行越多。建议设置保留天数，例如 30 天。"
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "分桶越细，存储的行越多。建议设置保留天数，例如 30 天。",
+    "No enabled channel serves this model": "没有已启用的渠道提供这个模型",
+    "This model was just checked. Try again in a few seconds": "这个模型刚检测过，请几秒后再试",
+    "The channel test stopped unexpectedly": "渠道测试意外中止"
   }
 }

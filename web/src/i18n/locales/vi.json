@@ -9818,6 +9818,9 @@
     "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Gửi một yêu cầu thực đến mỗi kênh đang bật của mô hình này (tối đa 10). Trạng thái kênh không thay đổi.",
     "{{ok}} of {{total}} channels succeeded": "{{ok}}/{{total}} kênh thành công",
     "Channels not checked: {{count}}": "Kênh chưa kiểm tra: {{count}}",
-    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Khoảng tổng hợp càng nhỏ thì càng lưu nhiều dòng. Hãy đặt thời gian lưu giữ, ví dụ 30 ngày."
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Khoảng tổng hợp càng nhỏ thì càng lưu nhiều dòng. Hãy đặt thời gian lưu giữ, ví dụ 30 ngày.",
+    "No enabled channel serves this model": "Không có kênh đang bật nào phục vụ mô hình này",
+    "This model was just checked. Try again in a few seconds": "Mô hình này vừa được kiểm tra. Vui lòng thử lại sau vài giây",
+    "The channel test stopped unexpectedly": "Bài kiểm tra kênh bị dừng bất ngờ"
   }
 }

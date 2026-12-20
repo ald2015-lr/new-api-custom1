@@ -9818,6 +9818,9 @@
     "Sends one real request to each enabled channel of this model (at most 10). Channel status is not changed.": "Envoie une requête réelle à chaque canal activé de ce modèle (10 au maximum). Le statut des canaux n’est pas modifié.",
     "{{ok}} of {{total}} channels succeeded": "{{ok}} canaux sur {{total}} ont réussi",
     "Channels not checked: {{count}}": "Canaux non vérifiés : {{count}}",
-    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Une fenêtre d’agrégation plus fine stocke plus de lignes. Définissez une durée de rétention, par exemple 30 jours."
+    "Finer buckets store more rows. Set a retention period, for example 30 days.": "Une fenêtre d’agrégation plus fine stocke plus de lignes. Définissez une durée de rétention, par exemple 30 jours.",
+    "No enabled channel serves this model": "Aucun canal activé ne sert ce modèle",
+    "This model was just checked. Try again in a few seconds": "Ce modèle vient d’être vérifié. Réessayez dans quelques secondes",
+    "The channel test stopped unexpectedly": "Le test du canal s’est arrêté de manière inattendue"
   }
 }

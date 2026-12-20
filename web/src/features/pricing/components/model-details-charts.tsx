@@ -29,10 +29,15 @@ import { VCHART_OPTION } from '@/lib/vchart'
 
 import type { LatencyTimePoint, UptimeDayPoint } from '../lib/mock-stats'
 
-function formatHourLabel(iso: string): string {
+// Points are buckets of the configured size (five minutes by default), so
+// labels carry the minute, and the latency chart keeps the timestamp as its
+// category: an hour-only label gave a whole hour of points one category, and
+// a time-only one gives the same time on two days one category.
+function formatTimeLabel(iso: string): string {
   const date = new Date(iso)
-  const hours = date.getHours()
-  return `${String(hours).padStart(2, '0')}:00`
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  return `${hours}:${minutes}`
 }
 
 function formatDayLabel(date: string): string {
@@ -42,6 +47,7 @@ function formatDayLabel(date: string): string {
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
+      minute: '2-digit',
     })
   }
   return parsed.toLocaleDateString(undefined, {
@@ -104,7 +110,7 @@ export function LatencyTrendChart(props: {
   const spec = useMemo(() => {
     if (props.series.length === 0) return null
     const data = props.series.map((point) => ({
-      time: formatHourLabel(point.timestamp),
+      time: point.timestamp,
       group: point.group,
       ttft: point.ttft_ms,
     }))
@@ -125,7 +131,7 @@ export function LatencyTrendChart(props: {
       legends: { visible: false },
       tooltip: {
         mark: {
-          title: { value: (d: { time: string }) => d.time },
+          title: { value: (d: { time: string }) => formatTimeLabel(d.time) },
           content: [
             {
               key: t('Average TTFT'),
@@ -138,6 +144,8 @@ export function LatencyTrendChart(props: {
         {
           orient: 'bottom',
           label: {
+            formatMethod: (val: number | string) =>
+              formatTimeLabel(String(val)),
             style: { fill: textColor, fontSize: 10 },
           },
           tick: { visible: false },
