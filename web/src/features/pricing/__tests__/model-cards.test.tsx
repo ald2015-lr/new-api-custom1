@@ -54,6 +54,18 @@ function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
   }
 }
 
+/**
+ * The bars of a status strip: data bars carry a title with their time range,
+ * the muted placeholders before them do not.
+ */
+function statusBars(strip: HTMLElement) {
+  const children = [...strip.children]
+  return {
+    bars: children.filter((child) => child.hasAttribute('title')),
+    placeholders: children.filter((child) => !child.hasAttribute('title')),
+  }
+}
+
 let queryClient: QueryClient
 const originalStorage = useSystemConfigStore.persist.getOptions().storage
 beforeEach(() => {
@@ -159,9 +171,7 @@ describe('model cards', () => {
 
   it('shows missing values without placeholder bars when metrics are unavailable', () => {
     render(<ModelCard model={pricingModel()} onClick={vi.fn()} />)
-    const metrics = screen.getByLabelText(
-      'Performance metrics for the last 24 hours'
-    )
+    const metrics = screen.getByLabelText('Recent performance metrics')
     expect(within(metrics).getAllByText('—')).toHaveLength(2)
     expect(within(metrics).getByText('—s')).toBeVisible()
     expect(within(metrics).getByText('—t/s')).toBeVisible()
@@ -235,19 +245,21 @@ describe('model cards', () => {
     )
     await screen.findByText('99.80%')
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 24, recent_model: ['active-model', 'idle-model'] },
+      params: { hours: 6, recent_model: ['active-model', 'idle-model'] },
       paramsSerializer: { indexes: null },
     })
     const [active, idle] = screen.getAllByLabelText(
-      'Performance metrics for the last 24 hours'
+      'Recent performance metrics'
     )
     expect(within(active).getByText('1.20s')).toBeVisible()
-    expect(
-      within(active).getByRole('img', { name: 'Success rate' }).children[0]
-    ).toHaveClass('bg-emerald-500')
-    const samples = within(idle).getByRole('img', {
-      name: 'Success rate',
-    }).children
+    const activeBars = statusBars(
+      within(active).getByRole('img', { name: 'Success rate' })
+    ).bars
+    expect(activeBars).toHaveLength(1)
+    expect(activeBars[0]).toHaveClass('bg-emerald-500')
+    const samples = statusBars(
+      within(idle).getByRole('img', { name: 'Success rate' })
+    ).bars
     expect(samples).toHaveLength(2)
     expect(samples[0]).toHaveClass('bg-red-500')
     expect(samples[1]).toHaveClass('bg-emerald-500')
@@ -332,9 +344,7 @@ describe('model cards', () => {
           perf={{ avg_latency_ms: 1200, avg_tps: 42, success_rate }}
         />
       )
-      const metrics = screen.getByLabelText(
-        'Performance metrics for the last 24 hours'
-      )
+      const metrics = screen.getByLabelText('Recent performance metrics')
       expect(within(metrics).getAllByText(expected)[0]).toBeVisible()
       expect(within(metrics).getByText('Status')).toBeVisible()
       expect(within(metrics).getByText('1.20s')).toBeVisible()
@@ -611,19 +621,19 @@ describe('model cards', () => {
       expect(
         queryClient.getQueryState([
           'perf-metrics-summary',
-          24,
+          6,
           ['example-model'],
         ])?.status
       ).toBe('error')
     )
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 24, recent_model: ['example-model'] },
+      params: { hours: 6, recent_model: ['example-model'] },
       paramsSerializer: { indexes: null },
     })
     expect(
-      within(
-        screen.getByLabelText('Performance metrics for the last 24 hours')
-      ).getAllByText(/^—/)
+      within(screen.getByLabelText('Recent performance metrics')).getAllByText(
+        /^—/
+      )
     ).toHaveLength(4)
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Details' }))
@@ -647,7 +657,7 @@ describe('model cards', () => {
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(20)
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
       params: {
-        hours: 24,
+        hours: 6,
         recent_model: models.slice(0, 20).map((model) => model.model_name),
       },
       paramsSerializer: { indexes: null },
@@ -656,7 +666,7 @@ describe('model cards', () => {
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(1)
     expect(screen.getByRole('heading', { name: 'model-21' })).toBeVisible()
     expect(request).toHaveBeenLastCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 24, recent_model: ['model-21'] },
+      params: { hours: 6, recent_model: ['model-21'] },
       paramsSerializer: { indexes: null },
     })
     expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled()
@@ -693,17 +703,17 @@ describe('model cards', () => {
 
     await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 24, recent_model: names.slice(0, 50) },
+      params: { hours: 6, recent_model: names.slice(0, 50) },
       paramsSerializer: { indexes: null },
     })
     expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 24, recent_model: names.slice(50) },
+      params: { hours: 6, recent_model: names.slice(50) },
       paramsSerializer: { indexes: null },
     })
   })
 
   it('switches the card grid to three columns at the xl breakpoint instead of 2xl', () => {
-    queryClient.setQueryData(['perf-metrics-summary', 24, ['example-model']], {
+    queryClient.setQueryData(['perf-metrics-summary', 6, ['example-model']], {
       success: true,
       data: { models: [] },
     })
@@ -720,7 +730,7 @@ describe('model cards', () => {
     expect(grid).not.toHaveClass('min-[1440px]:grid-cols-3')
   })
 
-  it('shows only sparse valid samples in chronological order without placeholder bars', () => {
+  it('shows sparse valid samples in chronological order as the newest bars, after placeholders', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-07T12:00:00.000Z'))
     const currentHourStart = Math.floor(Date.now() / 1000 / 3600) * 3600
@@ -743,15 +753,19 @@ describe('model cards', () => {
       />
     )
 
-    const spans = [
-      ...screen.getByRole('img', {
-        name: 'Success rate',
-      }).children,
-    ]
-    expect(spans).toHaveLength(3)
-    expect(spans[0]).toHaveClass('bg-amber-500')
-    expect(spans[1]).toHaveClass('bg-red-500')
-    expect(spans[2]).toHaveClass('bg-emerald-500')
+    const strip = screen.getByRole('img', { name: 'Success rate' })
+    const { bars, placeholders } = statusBars(strip)
+    expect(bars).toHaveLength(3)
+    expect(bars[0]).toHaveClass('bg-amber-500')
+    expect(bars[1]).toHaveClass('bg-red-500')
+    expect(bars[2]).toHaveClass('bg-emerald-500')
+    // An unmeasured strip holds 24 bars: the data on the right, no time gaps.
+    expect(placeholders).toHaveLength(21)
+    expect(strip.lastElementChild).toBe(bars[2])
+    placeholders.forEach((placeholder) => {
+      expect(placeholder).toHaveClass('bg-muted')
+      expect(placeholder).toHaveAttribute('aria-hidden')
+    })
     vi.useRealTimers()
   })
 
@@ -782,14 +796,12 @@ describe('model cards', () => {
       />
     )
 
-    const spans = [
-      ...screen.getByRole('img', {
-        name: 'Success rate',
-      }).children,
-    ]
-    expect(spans).toHaveLength(2)
-    expect(spans[0]).toHaveClass('bg-emerald-500')
-    expect(spans[1]).toHaveClass('bg-red-500')
+    const { bars } = statusBars(
+      screen.getByRole('img', { name: 'Success rate' })
+    )
+    expect(bars).toHaveLength(2)
+    expect(bars[0]).toHaveClass('bg-emerald-500')
+    expect(bars[1]).toHaveClass('bg-red-500')
   })
 
   it('shows the latest 24 valid samples without requiring hourly window metadata or mutating the series', () => {
@@ -815,13 +827,12 @@ describe('model cards', () => {
       />
     )
 
-    const spans = [
-      ...screen.getByRole('img', {
-        name: 'Success rate',
-      }).children,
-    ]
-    expect(spans).toHaveLength(24)
-    spans.forEach((sample) => {
+    const { bars, placeholders } = statusBars(
+      screen.getByRole('img', { name: 'Success rate' })
+    )
+    expect(bars).toHaveLength(24)
+    expect(placeholders).toHaveLength(0)
+    bars.forEach((sample) => {
       expect(sample).toHaveClass('bg-emerald-500')
     })
     expect(recentSeries).toEqual(originalSeries)
@@ -851,7 +862,7 @@ describe('model cards', () => {
     }
   )
 
-  it('shows a single server sample without padding when the browser clock is a day ahead', () => {
+  it('shows a single server sample as the newest bar when the browser clock is a day ahead', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-07T12:37:00.000Z'))
     const currentHourStart = Math.floor(Date.now() / 1000 / 3600) * 3600
@@ -872,13 +883,12 @@ describe('model cards', () => {
       />
     )
 
-    const spans = [
-      ...screen.getByRole('img', {
-        name: 'Success rate',
-      }).children,
-    ]
-    expect(spans).toHaveLength(1)
-    expect(spans[0]).toHaveClass('bg-amber-500')
+    const strip = screen.getByRole('img', { name: 'Success rate' })
+    const { bars, placeholders } = statusBars(strip)
+    expect(bars).toHaveLength(1)
+    expect(bars[0]).toHaveClass('bg-amber-500')
+    expect(strip.lastElementChild).toBe(bars[0])
+    expect(placeholders).toHaveLength(23)
     vi.useRealTimers()
   })
 
@@ -973,9 +983,7 @@ describe('model cards', () => {
   it('lets the details action wrap below the metrics instead of covering them', () => {
     render(<ModelCard model={pricingModel()} onClick={vi.fn()} />)
 
-    const metrics = screen.getByLabelText(
-      'Performance metrics for the last 24 hours'
-    )
+    const metrics = screen.getByLabelText('Recent performance metrics')
     const details = within(metrics).getByRole('button', { name: /Details/ })
     expect(metrics).toHaveClass('flex-wrap')
     expect(details).toHaveClass('ml-auto')

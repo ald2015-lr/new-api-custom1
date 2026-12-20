@@ -50,6 +50,8 @@ export type PerformanceMetricsData = {
     model_name: string
     series_schema?: string
     groups: PerformanceGroup[]
+    /** Size of one series point in seconds (60, 300 or 3600); older servers omit it. */
+    bucket_seconds?: number
   }
 }
 
@@ -73,5 +75,36 @@ export type PerfSummaryAllData = {
     window_end?: number
     models: PerfModelSummary[]
     recent_success_series?: Record<string, SuccessRatePoint[]>
+    /** Size of one status point in seconds (60, 300 or 3600); older servers omit it. */
+    bucket_seconds?: number
+  }
+}
+
+/** The outcome of one channel in a one-click probe, in test order. */
+export type PerfProbeResult = {
+  channel_id: number
+  channel_name: string
+  success: boolean
+  /** 0 when the test did not run or timed out. */
+  latency_ms: number
+  /** English or raw upstream text; empty on success. */
+  message: string
+  /** Locale key of `message` when the server wrote one itself. */
+  message_key?: string
+  message_params?: Record<string, unknown>
+  /** Whether the test counted in the model's status. */
+  recorded: boolean
+}
+
+export type PerfProbeResponse = {
+  success: boolean
+  message?: string
+  message_key?: string
+  message_params?: Record<string, unknown>
+  data?: {
+    model: string
+    results: PerfProbeResult[]
+    /** Enabled channels over the limit of one probe, not tested. */
+    skipped_channels: number
   }
 }
