@@ -211,10 +211,11 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `web/src/routes/index.tsx`（`loader`）、新文件 `web/src/features/home/lib/content-prefetch.ts`、`web/src/features/home/hooks/use-home-page-content.ts`；`web/src/routes/pricing/index.tsx`（`loader`）、`web/src/features/pricing/api.ts`（`pricingQueryOptions`）、`web/src/features/pricing/hooks/use-pricing-data.ts` | 首页自定义内容和模型广场价格在路由加载时提前请求，页面复用这次请求。loader 只在 `cause === 'enter'` 时发请求（悬停预加载、模型广场筛选条件变化都不发），不等待请求结束；模型广场的提前请求在页面打开前就失败时不弹提示，由页面重新请求并照旧提示一次；页面打开时请求还没结束的，页面直接等这次请求，失败时提示一次，不再请求。路由文件不会被拆分，只能从 `features/*/api.ts` 和 `features/home/lib/content-prefetch.ts` 这类小文件导入，不要导入 hooks 或组件（会进入口 chunk）。`features/home/__tests__/use-home-page-content.test.tsx`、`features/pricing/__tests__/pricing-prefetch.test.tsx` 覆盖 |
 | 新文件 `setting/operation_setting/topup_promotion_setting.go`（`payment_setting.topup_promotions` 的结构，`NormalizeTopUpPromotionsInput`：保存时补 id 并规范化，`ValidateTopUpPromotionsOption`，原子快照 `LoadTopUpPromotions` / `LiveTopUpPromotions`，选优惠的纯函数 `SelectTopUpPromotion`）和测试 `topup_promotion_setting_test.go`（共用向量 V1–V24、校验与规范化），以及 `model/option.go`（默认值 `[]`、保存前校验、`handleConfigUpdate` 里加载）、`controller/option.go`（`UpdateOption` 保存前规范化） | 「充值活动」设置（第三十一节）：整份活动列表存为一个选项键，`payment_setting.` 前缀使它和支付网关同权限；保存时服务器分配 id 并校验，库里的值坏了时不生效、继续用之前的列表 |
 | `model/topup.go`（`TopUp` 的 9 个 `promotion_*` 列、`SetPromotion`、`GetTopUpPromotionHistory`、`settleTopUpPromotion`、`topUpSuccessLogContent`；`RechargeEpay`、`Recharge`、`RechargeWaffo`、`RechargeWaffoPancake`、`ManualCompleteTopUp` 改为经 `settleTopUpPromotion` 算到账额度，`RechargeCreem` 只改了写日志的调用）、`model/main.go`（`addTopUpPromotionColumns`）、`model/log.go`（`RecordLog`、`RecordTopupLog` 的内容可以有多段）、`common/log_text.zh-CN.json`（5 行），测试 `model/topup_test.go` | 下单时把选中的活动优惠快照到订单上，到账只看快照：先锁订单行再锁用户行，再查这个优惠是否已用过、用户是否已有别的成功充值；赠送额度单独一列，不计入任何累计充值；充值日志多一段说明优惠是否生效。MySQL / PostgreSQL 在 AutoMigrate 之前用一条 `ALTER TABLE` 加齐新列（整型列用 `bigint`，和 AutoMigrate 新建表时一致），SQLite 交给 AutoMigrate |
-| `controller/topup.go`（`resolveTopUpPromotion`、`writeTopUpQuote`、`GetTopUpInfo` 的 `promotions`；`getPayMoney` 改为传入支付比例；`rejectInvalidTopUpQuota` 的钱包上限检查加上赠送）、`controller/topup_stripe.go`、`controller/topup_waffo.go`、`controller/topup_waffo_pancake.go`（各自的 `get*PayMoney` 改为传入支付比例，公式不变；报价加 `promotion`，下单写快照；Stripe 只用赠送），测试 `controller/topup_quota_limit_test.go`、`controller/option_access_test.go`、`controller/topup_waffo_pancake_test.go` | 报价和下单用同一个函数选优惠，下单时重新选、不信任页面；没有进行中的活动时不查数据库，价格和响应与原来逐字节一致 |
+| `controller/topup.go`（`resolveTopUpPromotion`、`writeTopUpQuote`、`GetTopUpInfo` 的 `promotions`；`getPayMoney` 改为传入支付比例；`rejectInvalidTopUpQuota` 的钱包上限检查加上赠送）、`controller/topup_stripe.go`、`controller/topup_waffo.go`、`controller/topup_waffo_pancake.go`（各自的 `get*PayMoney` 改为传入支付比例，公式不变；报价加 `promotion`，下单写快照；Stripe 只用赠送），测试 `controller/topup_quota_limit_test.go`、`controller/option_access_test.go`、`controller/topup_waffo_pancake_test.go` | 报价和下单用同一个函数选优惠，下单时重新选、不信任页面；没有进行中的活动时不查数据库，价格和响应与原来逐字节一致；`GetTopUpInfo` 读用户的活动记录失败时只是不带 `promotions`（服务器日志记一行），其余充值信息照常返回，报价和下单照旧拒绝 |
 | 新文件 `web/src/features/system-settings/billing/{topup-promotions.ts,topup-promotions-section.tsx,topup-promotion-dialog.tsx,topup-promotion-offer-fields.tsx}` 和测试 `web/src/features/system-settings/__tests__/topup-promotions.test.tsx`，以及 `billing/{section-meta.ts,section-registry.tsx,index.tsx}`、`system-settings/types.ts`、`__tests__/section-meta.test.tsx` | 系统设置 → 计费与支付 →「充值活动」（在「支付网关」之后，查看和保存都要支付网关权限）：活动列表、新增 / 编辑对话框、删除确认；保存整份列表后重新读取服务器分配的 id |
-| 新文件 `web/src/features/wallet/lib/promotion.ts`（和后端同一选择规则，精确小数比较）、`web/src/features/wallet/components/{preset-amount-button,topup-promotions-banner,promotion-quote-details,promotion-offer-tags}.tsx`，以及 `wallet/{types.ts,index.tsx,lib/index.ts,lib/billing.ts}`、`wallet/hooks/{use-payment.ts,use-topup-info.ts}`、`wallet/components/recharge-form-card.tsx`、`wallet/components/dialogs/{payment-confirm-dialog,billing-history-dialog}.tsx`，测试 `wallet/lib/__tests__/promotion-selection.test.ts`、`wallet/__tests__/{promotions,billing-history}.test.tsx`、`wallet/hooks/use-payment.test.ts` | 钱包页的活动横幅、档位上的优惠标签，报价和确认框里的实付 / 到账 / 其中赠送，账单记录里订单的活动和是否生效；连续改金额时只采用最新一次报价 |
-| `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 94 条文案（界面 74 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
+| 新文件 `web/src/features/wallet/lib/promotion.ts`（和后端同一选择规则，精确小数比较；`promotionBonusQuota` 按后端算法把赠送换算成额度，设置对话框用它校验）、`web/src/features/wallet/components/{preset-amount-button,topup-promotions-banner,promotion-quote-details,promotion-offer-tags}.tsx`、`web/src/features/wallet/hooks/use-promotion-refresh.ts`，以及 `wallet/{types.ts,index.tsx,lib/index.ts,lib/billing.ts}`、`wallet/hooks/{index.ts,use-payment.ts,use-topup-info.ts}`、`wallet/components/recharge-form-card.tsx`、`wallet/components/dialogs/{payment-confirm-dialog,billing-history-dialog}.tsx`，测试 `wallet/lib/__tests__/promotion-selection.test.ts`、`wallet/__tests__/{promotions,billing-history,promotion-refresh}.test.tsx`、`wallet/hooks/use-payment.test.ts` | 钱包页的活动横幅、档位上的优惠标签，报价和确认框里的实付 / 到账 / 其中赠送，账单记录里订单的活动和是否生效；连续改金额时只采用最新一次报价，等报价时活动说明占着位置不跳动；切回页面或活动到点时静默重新读取（`useTopupInfo().refresh`）并重新报价 |
+| `web/src/components/datetime-picker.tsx`（可选的 `label`；把 `FormControl` 给的 `id`、`aria-describedby`、`aria-invalid` 交给日期按钮）、`web/src/lib/time.ts`（`formatTimestampWithUtcOffset`、`getLocalTimeZoneLabel`） | 充值活动对话框的开始 / 结束时间能被读屏区分、报错能读出来，时间都带时区。不传 `label` 的地方日期按钮的名称和以前一样（就是按钮上的日期或占位文字）；上游改这个组件时保留这几个属性 |
+| `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -2282,25 +2283,25 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 |---|---|
 | 活动名称 | 1–64 个字符，用户会在钱包页、确认框、账单记录和充值日志里看到 |
 | 启用 | 关闭后活动保留，但不提供任何优惠 |
-| 开始时间 / 结束时间 | 都可以不填（不限）。从开始时刻起生效，到结束时刻失效（结束那一刻已经不算）；是否进行中按服务器时钟判断，列表里的「未开始 / 进行中 / 已结束 / 已关闭」按浏览器时钟显示 |
+| 开始时间 / 结束时间 | 都可以不填（不限）。从开始时刻起生效，到结束时刻失效（结束那一刻已经不算）；是否进行中按服务器时钟判断，列表里的「未开始 / 进行中 / 已结束 / 已关闭」按浏览器时钟显示。**按浏览器所在的时区填写**：对话框里两个时间下方写着这个时区（例如 `Asia/Shanghai (UTC+08:00)`），活动列表和用户钱包页的时间后面也带 UTC 偏移。电脑时区是 UTC 时给中国用户设「12 月 12 日 0 点」，实际是北京时间 8 点，请先看清时区 |
 | 优惠（1–20 个） | 见下表 |
 
 | 优惠的设置项 | 含义 |
 |---|---|
 | 类型 | 「赠送」：按原价付款，到账 = 充值数量 + 赠送；「折扣」：付「原价 × 折扣率」，到账和原价一样 |
-| 最低金额 | 整数，≥ 1。充值数量 ≥ 最低金额就能用（是门槛，不是只限这一档） |
+| 最低金额（折扣）/ 充值（赠送） | 同一个门槛：折扣优惠的这一栏叫「最低金额」，赠送优惠的叫「充值」（「充 A 得 B」里的 A）。整数，≥ 1。充值数量 ≥ 它就能用（是门槛，不是只限这一档） |
 | 最高金额 | `0` = 不限；和最低金额相同 = 只限这一档 |
-| 到账（赠送） | 「充 A 得 B」里的 B，必须大于最低金额，最多 2 位小数。保存的是赠送 B − A：固定数量，不随充值数量变大，也不乘充值分组倍率 |
+| 到账（赠送） | 「充 A 得 B」里的 B，必须大于「充值」A，最多 2 位小数。保存的是赠送 B − A：固定数量，不随充值数量变大，也不乘充值分组倍率。赠送换算成额度（货币显示时 × `QuotaPerUnit`，Tokens 显示时按 token 四舍五入）后必须在 1 到 9,007,199,254,740,991 之间，对话框里就会提示，例如 Tokens 显示时「充 1000 得 1000.4」的赠送只有 0.4 个 token，会被拒绝 |
 | 折扣率（折扣） | 用户实际支付的比例，大于 0、小于 1，最多 4 位小数：`0.8` = 8 折 |
 | 每人限一次 | 每个用户只能用到一次；以前充值过的用户也能用这一次 |
 | 新用户专享 | 只给从没有成功充值过的用户。易支付、Stripe、Creem、Waffo、Waffo Pancake 的订单和管理员补单都算充值过；订阅套餐、兑换码、后台加额度、签到和邀请奖励不算 |
 
-**金额的单位：** 最低金额、最高金额和「得 B」的 B，与「支付网关」里的「充值金额选项」「充值金额折扣」是同一个单位，也就是用户在钱包里填的「充值数量」：额度显示方式为美元、人民币或自定义货币时，1 = 1 个单位的额度（`QuotaPerUnit`，默认 500000，也就是 $1 的额度）；显示方式为 Tokens 时，1 = 1 token。**人民币显示时它不是元**：钱包把档位显示为「充值数量 × 汇率」，实际收款是「充值数量 × 充值价格」。按「充值金额选项」里的数字来设门槛即可，例如选项是 10、50、100、500，门槛就填 10、50、100、500。
+**金额的单位：** 最低金额（赠送优惠里叫「充值」）、最高金额和「得 B」的 B，与「支付网关」里的「充值金额选项」「充值金额折扣」是同一个单位，也就是用户在钱包里填的「充值数量」：额度显示方式为美元、人民币或自定义货币时，1 = 1 个单位的额度（`QuotaPerUnit`，默认 500000，也就是 $1 的额度）；显示方式为 Tokens 时，1 = 1 token。**人民币显示时它不是元**：钱包把档位显示为「充值数量 × 汇率」，实际收款是「充值数量 × 充值价格」。按「充值金额选项」里的数字来设门槛即可，例如选项是 10、50、100、500，门槛就填 10、50、100、500。
 
 **示例：**
 
-1. **充 10 得 11**（充值数量 ≥ 10 都送 1）：新建活动，填名称和起止时间，添加优惠：类型「赠送」、最低金额 `10`、最高金额 `0`、到账 `11`，保存活动。
-2. **充 50 得 55、充 100 得 110、充 500 得 575**：在同一个活动里加三个赠送优惠（最低金额 `50` / `100` / `500`，到账 `55` / `110` / `575`）。按门槛匹配，只取最划算的一个：充 60 送 5，充 150 送 10，充 500 送 75。
+1. **充 10 得 11**（充值数量 ≥ 10 都送 1）：新建活动，填名称和起止时间，添加优惠：类型「赠送」、充值 `10`、最高金额 `0`、到账 `11`，保存活动。
+2. **充 50 得 55、充 100 得 110、充 500 得 575**：在同一个活动里加三个赠送优惠（充值 `50` / `100` / `500`，到账 `55` / `110` / `575`）。按门槛匹配，只取最划算的一个：充 60 送 5，充 150 送 10，充 500 送 75。
 3. **首充 8 折**：添加折扣优惠，最低金额 `1`、最高金额 `0`、折扣率 `0.8`，再按想要的「首充」选开关：
    - 打开「新用户专享」：只有从没充值成功过的用户的第一笔打 8 折；
    - 打开「每人限一次」：活动期间每个用户的第一笔打 8 折，以前充值过的用户也有一次。
@@ -2315,7 +2316,8 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 
 **用户看到什么：**
 
-- 钱包页：每个进行中的活动一条横幅（名称、结束时间、优惠）；每个预设档位标出会用到的优惠（「送 X」或「X 折」，没有活动优惠时照旧显示永久折扣）；横幅里用过的「每人限一次」优惠标「已使用」并变灰，「新用户专享」的优惠对老用户变灰。
+- 钱包页：每个进行中的活动一条横幅（名称、结束时间及其 UTC 偏移、优惠）；每个预设档位标出会用到的优惠（「送 X」或「X 折」，没有活动优惠时照旧显示永久折扣）；横幅里用过的「每人限一次」优惠标「已使用」并变灰，「新用户专享」的优惠对老用户变灰。只有 Stripe 一种按金额充值的方式时，横幅不列折扣优惠（Stripe 上用不了），只有折扣优惠的活动不显示。
+- 有进行中的活动时，用户切回钱包页（例如在新标签页付完款回来）或页面上最早结束的活动到点时，钱包页重新读取活动和用户的使用情况并重新报价，不用手动刷新。
 - 选好金额后：报价和支付确认框显示实付、到账、其中赠送和活动名称；用了活动折扣时显示原价并划掉，不再显示永久折扣。
 - 账单记录（用户自己的和管理员看的同一个对话框）：订单带活动名、优惠和状态（已生效 / 未生效：已使用过 / 未生效：非新用户；还没付款的订单显示「支付后确认」）。
 - 充值日志：原来那一句后面多一段，例如「活动「双十二」：含赠送 …」「活动「首充」：8 折」，没生效时写明原因。

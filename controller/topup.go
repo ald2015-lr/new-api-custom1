@@ -125,21 +125,21 @@ func GetTopUpInfo(c *gin.Context) {
 	}
 	if complianceConfirmed {
 		if live := operation_setting.LiveTopUpPromotions(common.GetTimestamp()); len(live) > 0 {
-			history, err := model.GetTopUpPromotionHistory(c.GetInt("id"))
-			if err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			promotions := make([]topUpPromotionView, 0, len(live))
-			for _, activity := range live {
-				view := topUpPromotionView{Id: activity.Id, Name: activity.Name, Enabled: activity.Enabled, StartsAt: activity.StartsAt, EndsAt: activity.EndsAt,
-					Offers: make([]topUpPromotionOfferView, 0, len(activity.Offers))}
-				for _, offer := range activity.Offers {
-					view.Offers = append(view.Offers, topUpPromotionOfferView{TopUpPromotionOffer: offer, UserStatus: history.OfferStatus(offer)})
+			// Promotions are optional here: when the user's history cannot be
+			// read (the model logs why), the info answers without them. Quotes
+			// and orders still refuse, because they decide what is charged.
+			if history, err := model.GetTopUpPromotionHistory(c.GetInt("id")); err == nil {
+				promotions := make([]topUpPromotionView, 0, len(live))
+				for _, activity := range live {
+					view := topUpPromotionView{Id: activity.Id, Name: activity.Name, Enabled: activity.Enabled, StartsAt: activity.StartsAt, EndsAt: activity.EndsAt,
+						Offers: make([]topUpPromotionOfferView, 0, len(activity.Offers))}
+					for _, offer := range activity.Offers {
+						view.Offers = append(view.Offers, topUpPromotionOfferView{TopUpPromotionOffer: offer, UserStatus: history.OfferStatus(offer)})
+					}
+					promotions = append(promotions, view)
 				}
-				promotions = append(promotions, view)
+				data["promotions"] = promotions
 			}
-			data["promotions"] = promotions
 		}
 	}
 	common.ApiSuccess(c, data)

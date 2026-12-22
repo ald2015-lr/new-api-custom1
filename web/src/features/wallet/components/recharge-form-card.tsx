@@ -232,6 +232,7 @@ export function RechargeFormCard({
               {promotions.length > 0 && (
                 <TopupPromotionsBanner
                   activities={promotions}
+                  provider={presetPromotionProvider}
                   usdExchangeRate={usdExchangeRate}
                 />
               )}
@@ -301,11 +302,12 @@ export function RechargeFormCard({
                     )}
                   </div>
                 </div>
-                {paymentPromotion && !calculating && (
+                {paymentPromotion && (
                   <PromotionQuoteDetails
                     promotion={paymentPromotion}
                     topupAmount={topupAmount}
                     usdExchangeRate={usdExchangeRate}
+                    pending={calculating}
                     className='bg-muted/30 rounded-md border px-3 py-2'
                   />
                 )}

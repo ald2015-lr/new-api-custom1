@@ -117,6 +117,41 @@ function savingOf(amount: bigint, rate: Decimal): Decimal {
   return { n: amount * (one - rate.n), scale: rate.scale }
 }
 
+/** The wallet ceiling, common.MaxWalletQuota: 2^53 − 1. */
+const MAX_WALLET_QUOTA = BigInt(Number.MAX_SAFE_INTEGER)
+
+/** How a top-up amount converts to wallet quota on this site. */
+export type PromotionQuotaUnit = {
+  /** TOKENS display: 1 top-up amount unit = 1 quota */
+  tokens: boolean
+  /** Quota per unit in the currency display types */
+  quotaPerUnit: number
+}
+
+/**
+ * The wallet quota a bonus (in the top-up amount unit) is credited as, the
+ * way the server converts it on save and at order time: × QuotaPerUnit in the
+ * currency display types, as is in TOKENS, rounded half away from zero, with
+ * exact decimals. Null when the server refuses it: below 1 or above the
+ * wallet ceiling.
+ */
+export function promotionBonusQuota(
+  bonus: number,
+  unit: PromotionQuotaUnit
+): bigint | null {
+  let quota = decimalOf(bonus)
+  if (!quota) return null
+  if (!unit.tokens) {
+    const perUnit = decimalOf(unit.quotaPerUnit)
+    if (!perUnit) return null
+    quota = { n: quota.n * perUnit.n, scale: quota.scale + perUnit.scale }
+  }
+  if (quota.n <= 0n) return null
+  const divisor = 10n ** BigInt(quota.scale)
+  const rounded = (quota.n * 2n + divisor) / (divisor * 2n)
+  return rounded >= 1n && rounded <= MAX_WALLET_QUOTA ? rounded : null
+}
+
 /** Whether a promotion is running at `now` (start inclusive, end exclusive). */
 export function isPromotionLive(
   activity: Pick<TopupPromotionActivity, 'enabled' | 'starts_at' | 'ends_at'>,

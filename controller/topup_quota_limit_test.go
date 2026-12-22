@@ -440,6 +440,26 @@ func TestTopUpInfoListsLivePromotions(t *testing.T) {
 	assert.NotContains(t, recorder.Body.String(), "promotions")
 }
 
+// Promotions are optional in the top-up info: when the user's promotion
+// history cannot be read, the info still answers with everything else and
+// leaves promotions out.
+func TestTopUpInfoWithoutPromotionsWhenHistoryReadFails(t *testing.T) {
+	db := setupTopUpPromotionTest(t, topUpPromotionTestActivities)
+	require.NoError(t, db.Migrator().DropTable(&model.TopUp{}))
+
+	recorder := topUpPromotionRequest(GetTopUpInfo, http.MethodGet, "")
+	var info struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &info), recorder.Body.String())
+	require.True(t, info.Success, recorder.Body.String())
+	assert.NotContains(t, info.Data, "promotions")
+	assert.Contains(t, info.Data, "pay_methods")
+	assert.Contains(t, info.Data, "amount_options")
+	assert.Equal(t, true, info.Data["enable_online_topup"])
+}
+
 // The pre-payment wallet check counts the bonus: an order whose base fits but
 // whose base + bonus does not is refused before payment.
 func TestTopUpPromotionCapacityIncludesBonus(t *testing.T) {

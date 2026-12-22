@@ -18,6 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import * as z from 'zod'
 
+import {
+  promotionBonusQuota,
+  type PromotionQuotaUnit,
+} from '@/features/wallet/lib/promotion'
+
 import { safeJsonParseWithValidation } from '../utils/json-parser'
 import { isArray, isObjectRecord } from '../utils/json-validators'
 
@@ -284,6 +289,7 @@ function typedNumber(text: string): number {
 function validateOffer(
   offer: TopupPromotionOfferFormValues,
   index: number,
+  unit: PromotionQuotaUnit,
   ctx: z.RefinementCtx
 ) {
   const path = (field: keyof TopupPromotionOfferFormValues) => [
@@ -344,69 +350,88 @@ function validateOffer(
       message:
         'Enter an amount greater than the top-up amount, with at most 2 decimal places',
     })
+    return
+  }
+  // The bonus as stored, converted the way the server checks it on save.
+  if (
+    minValid &&
+    promotionBonusQuota(roundTo(total - minAmount, 2), unit) === null
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: path('total'),
+      message: 'The bonus must convert to 1 to 9,007,199,254,740,991 quota',
+    })
   }
 }
 
-export const topupPromotionFormSchema = z
-  .object({
-    name: z.string(),
-    enabled: z.boolean(),
-    startsAt: z.date().nullable(),
-    endsAt: z.date().nullable(),
-    offers: z.array(
-      z.object({
-        id: z.string(),
-        kind: z.enum(['discount', 'bonus']),
-        minAmount: z.string(),
-        maxAmount: z.string(),
-        rate: z.string(),
-        total: z.string(),
-        oncePerUser: z.boolean(),
-        newUsersOnly: z.boolean(),
-      })
-    ),
-  })
-  .superRefine((values, ctx) => {
-    const nameLength = [...values.name.trim()].length
-    if (nameLength < 1 || nameLength > TOPUP_PROMOTION_LIMITS.nameLength) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['name'],
-        message: 'Enter a name of 1 to 64 characters',
-      })
-    }
-
-    const startsAt = unixSeconds(values.startsAt)
-    const endsAt = unixSeconds(values.endsAt)
-    for (const [field, time] of [
-      ['startsAt', startsAt],
-      ['endsAt', endsAt],
-    ] as const) {
-      if (time < 0 || time > TOPUP_PROMOTION_LIMITS.time) {
+/**
+ * The dialog schema. `unit` is the site's current amount-to-quota
+ * conversion, which the server applies to the bonus on save.
+ */
+export const createTopupPromotionFormSchema = (unit: PromotionQuotaUnit) =>
+  z
+    .object({
+      name: z.string(),
+      enabled: z.boolean(),
+      startsAt: z.date().nullable(),
+      endsAt: z.date().nullable(),
+      offers: z.array(
+        z.object({
+          id: z.string(),
+          kind: z.enum(['discount', 'bonus']),
+          minAmount: z.string(),
+          maxAmount: z.string(),
+          rate: z.string(),
+          total: z.string(),
+          oncePerUser: z.boolean(),
+          newUsersOnly: z.boolean(),
+        })
+      ),
+    })
+    .superRefine((values, ctx) => {
+      const nameLength = [...values.name.trim()].length
+      if (nameLength < 1 || nameLength > TOPUP_PROMOTION_LIMITS.nameLength) {
         ctx.addIssue({
           code: 'custom',
-          path: [field],
-          message: 'Choose a time before the year 2100',
+          path: ['name'],
+          message: 'Enter a name of 1 to 64 characters',
         })
       }
-    }
-    if (startsAt > 0 && endsAt > 0 && endsAt <= startsAt) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['endsAt'],
-        message: 'The end must be later than the start',
-      })
-    }
 
-    if (
-      values.offers.length < 1 ||
-      values.offers.length > TOPUP_PROMOTION_LIMITS.offersPerActivity
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['offers'],
-        message: 'Add 1 to 20 offers',
-      })
-    }
-    values.offers.forEach((offer, index) => validateOffer(offer, index, ctx))
-  })
+      const startsAt = unixSeconds(values.startsAt)
+      const endsAt = unixSeconds(values.endsAt)
+      for (const [field, time] of [
+        ['startsAt', startsAt],
+        ['endsAt', endsAt],
+      ] as const) {
+        if (time < 0 || time > TOPUP_PROMOTION_LIMITS.time) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [field],
+            message: 'Choose a time before the year 2100',
+          })
+        }
+      }
+      if (startsAt > 0 && endsAt > 0 && endsAt <= startsAt) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['endsAt'],
+          message: 'The end must be later than the start',
+        })
+      }
+
+      if (
+        values.offers.length < 1 ||
+        values.offers.length > TOPUP_PROMOTION_LIMITS.offersPerActivity
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['offers'],
+          message: 'Add 1 to 20 offers',
+        })
+      }
+      values.offers.forEach((offer, index) =>
+        validateOffer(offer, index, unit, ctx)
+      )
+    })

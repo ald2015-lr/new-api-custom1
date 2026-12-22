@@ -29,14 +29,18 @@ import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { api } from '@/lib/api'
+import {
+  DEFAULT_CURRENCY_CONFIG,
+  useSystemConfigStore,
+} from '@/stores/system-config-store'
 
 import {
   getTopupPromotionPhase,
   parseTopupPromotionSettings,
   serializeTopupPromotionSettings,
   toTopupPromotionFormValues,
+  createTopupPromotionFormSchema,
   toTopupPromotionSetting,
-  topupPromotionFormSchema,
   type TopupPromotionFormValues,
 } from '../billing/topup-promotions'
 import { TopupPromotionsSection } from '../billing/topup-promotions-section'
@@ -165,6 +169,9 @@ beforeEach(() => {
 afterEach(() => {
   apiClient.get = originalGet
   apiClient.put = originalPut
+  useSystemConfigStore.getState().setConfig({
+    currency: { ...DEFAULT_CURRENCY_CONFIG },
+  })
 })
 
 function SectionFixture(props: { promotions: string; readOnly?: boolean }) {
@@ -211,8 +218,12 @@ function validFormValues(
   }
 }
 
-function issuePaths(values: TopupPromotionFormValues) {
-  const result = topupPromotionFormSchema.safeParse(values)
+/** A USD site with the default 500000 quota per unit. */
+const USD_UNIT = { tokens: false, quotaPerUnit: 500000 }
+const TOKENS_UNIT = { tokens: true, quotaPerUnit: 500000 }
+
+function issuePaths(values: TopupPromotionFormValues, unit = USD_UNIT) {
+  const result = createTopupPromotionFormSchema(unit).safeParse(values)
   return result.success
     ? []
     : result.error.issues.map((issue) => issue.path.join('.'))
@@ -356,6 +367,40 @@ describe('top-up promotion dialog validation', () => {
     expect(issuePaths(values)).toEqual([path])
   })
 
+  it('refuses a bonus that rounds to no token on a TOKENS site', () => {
+    const values = validFormValues({
+      offers: [
+        { ...validFormValues().offers[0], minAmount: '1000', total: '1000.4' },
+      ],
+    })
+    expect(issuePaths(values, USD_UNIT)).toEqual([])
+    expect(issuePaths(values, TOKENS_UNIT)).toEqual(['offers.0.total'])
+  })
+
+  it('accepts a half-token bonus on a TOKENS site, as the server rounds it up', () => {
+    const values = validFormValues({
+      offers: [
+        { ...validFormValues().offers[0], minAmount: '1000', total: '1000.5' },
+      ],
+    })
+    expect(issuePaths(values, TOKENS_UNIT)).toEqual([])
+  })
+
+  it('refuses a bonus whose quota exceeds the wallet ceiling', () => {
+    // 18014398509.48 × 500000 fits under 2^53 − 1; .49 does not.
+    const offer = { ...validFormValues().offers[0], minAmount: '1' }
+    expect(
+      issuePaths(
+        validFormValues({ offers: [{ ...offer, total: '18014398510.48' }] })
+      )
+    ).toEqual([])
+    expect(
+      issuePaths(
+        validFormValues({ offers: [{ ...offer, total: '18014398510.49' }] })
+      )
+    ).toEqual(['offers.0.total'])
+  })
+
   it('accepts a 4-decimal discount rate limited to one amount', () => {
     const values = validFormValues({
       offers: [
@@ -388,6 +433,16 @@ describe('top-up promotions settings section', () => {
     expect(within(rows[1]).getByText('New users only')).toBeVisible()
     expect(within(rows[2]).getByText('Ended')).toBeVisible()
     expect(within(rows[3]).getByText('Disabled')).toBeVisible()
+  })
+
+  it('shows each start and end time with the UTC offset it was entered in', () => {
+    render(<SectionFixture promotions={STORED} />)
+
+    const rows = screen.getAllByRole('row').slice(1)
+    expect(rows[0]).toHaveTextContent(
+      /\d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2} to .+ UTC[+-]\d{2}:\d{2}/
+    )
+    expect(rows[1]).toHaveTextContent(/From .+ UTC[+-]\d{2}:\d{2}/)
   })
 
   it('an empty submit shows the errors and adds nothing', async () => {
@@ -474,6 +529,41 @@ describe('top-up promotions settings section', () => {
     )
   })
 
+  it('on a TOKENS site says on the Get field that a bonus below one token is refused', async () => {
+    useSystemConfigStore.getState().setConfig({
+      currency: { ...DEFAULT_CURRENCY_CONFIG, quotaDisplayType: 'TOKENS' },
+    })
+    const user = userEvent.setup()
+    render(<SectionFixture promotions='[]' />)
+
+    await user.click(screen.getByRole('button', { name: 'Add promotion' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.type(
+      within(dialog).getByLabelText('Promotion name'),
+      'Double 12'
+    )
+    fireEvent.change(within(dialog).getByLabelText('Top up'), {
+      target: { value: '1000' },
+    })
+    fireEvent.change(within(dialog).getByLabelText('Get'), {
+      target: { value: '1000.4' },
+    })
+    await user.click(within(dialog).getByRole('button', { name: 'Add' }))
+
+    const message = await within(dialog).findByText(
+      'The bonus must convert to 1 to 9,007,199,254,740,991 quota'
+    )
+    expect(within(dialog).getByLabelText('Get')).toHaveAttribute(
+      'aria-describedby',
+      expect.stringContaining(message.id)
+    )
+    expect(within(dialog).getByLabelText('Get')).toHaveAttribute(
+      'aria-invalid',
+      'true'
+    )
+    expect(screen.getByRole('dialog')).toBeVisible()
+  })
+
   it('switching an offer to a discount asks for a pay rate below 1', async () => {
     const user = userEvent.setup()
     render(<SectionFixture promotions='[]' />)
@@ -515,6 +605,47 @@ describe('top-up promotions settings section', () => {
     expect(row).toHaveTextContent('First top-up')
     expect(row).toHaveTextContent('Promo 20% off')
     expect(within(row).getByText('New users only')).toBeVisible()
+  })
+
+  it('names the start and end controls and ties the time zone and the end error to them', async () => {
+    const user = userEvent.setup()
+    const start = NOW + DAY
+    render(
+      <SectionFixture
+        promotions={JSON.stringify([
+          {
+            ...JSON.parse(STORED)[0],
+            starts_at: start,
+            ends_at: start,
+          },
+        ])}
+      />
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    const startButton = within(dialog).getByRole('button', {
+      name: /^Starts at \d{4}-\d{2}-\d{2}$/,
+    })
+    const endButton = within(dialog).getByRole('button', {
+      name: /^Ends at \d{4}-\d{2}-\d{2}$/,
+    })
+    expect(within(dialog).getByLabelText('Starts at Time')).toBeEnabled()
+    expect(within(dialog).getByLabelText('Ends at Time')).toBeEnabled()
+    expect(within(dialog).getByLabelText('Starts at')).toBe(startButton)
+    expect(startButton).toHaveAccessibleDescription(
+      /^Time zone: .*UTC[+-]\d{2}:\d{2}/
+    )
+
+    await user.click(within(dialog).getByRole('button', { name: 'Update' }))
+
+    await waitFor(() =>
+      expect(endButton).toHaveAttribute('aria-invalid', 'true')
+    )
+    expect(endButton).toHaveAccessibleDescription(
+      /The end must be later than the start/
+    )
+    expect(startButton).not.toHaveAttribute('aria-invalid')
   })
 
   it('deleting a promotion asks first and saves the list without it', async () => {

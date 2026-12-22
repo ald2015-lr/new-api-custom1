@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
 
+import { Skeleton } from '@/components/ui/skeleton'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatLocalCurrencyAmount } from '@/lib/currency'
 import { cn } from '@/lib/utils'
@@ -33,6 +34,11 @@ type PromotionQuoteDetailsProps = {
   topupAmount: number
   /** Display transform of top-up amounts, as for the top-up amount row */
   usdExchangeRate: number
+  /**
+   * A new quote is being asked for: the rows keep their place with
+   * placeholders, so the controls below do not move.
+   */
+  pending?: boolean
   className?: string
 }
 
@@ -53,37 +59,56 @@ export function PromotionQuoteDetails(props: PromotionQuoteDetailsProps) {
     })
 
   return (
-    <dl className={cn('space-y-1.5 text-sm', props.className)}>
+    <dl
+      aria-busy={props.pending || undefined}
+      className={cn('space-y-1.5 text-sm', props.className)}
+    >
       <div className='flex flex-wrap items-center justify-between gap-x-3 gap-y-1'>
         <dt className='text-muted-foreground'>{t('Promotion')}</dt>
         <dd className='flex min-w-0 flex-wrap items-center justify-end gap-1.5'>
-          <span className='font-medium break-words'>
-            {props.promotion.activity_name}
-          </span>
-          <span className='text-success font-medium'>
-            {getPromotionOfferLabel(
-              t,
-              props.promotion,
-              props.usdExchangeRate,
-              locale
-            )}
-          </span>
-          <PromotionOfferTags
-            oncePerUser={props.promotion.once_per_user}
-            newUsersOnly={props.promotion.new_users_only}
-          />
+          {props.pending ? (
+            <Skeleton className='h-5 w-40' />
+          ) : (
+            <>
+              <span className='font-medium break-words'>
+                {props.promotion.activity_name}
+              </span>
+              <span className='text-success font-medium'>
+                {getPromotionOfferLabel(
+                  t,
+                  props.promotion,
+                  props.usdExchangeRate,
+                  locale
+                )}
+              </span>
+              <PromotionOfferTags
+                oncePerUser={props.promotion.once_per_user}
+                newUsersOnly={props.promotion.new_users_only}
+              />
+            </>
+          )}
         </dd>
       </div>
       <div className='flex items-center justify-between gap-3'>
         <dt className='text-muted-foreground'>{t('Credited')}</dt>
         <dd className='font-semibold'>
-          {formatAmount(props.topupAmount + bonus)}
+          {props.pending ? (
+            <Skeleton className='h-5 w-16' />
+          ) : (
+            formatAmount(props.topupAmount + bonus)
+          )}
         </dd>
       </div>
       {bonus > 0 && (
         <div className='flex items-center justify-between gap-3'>
           <dt className='text-muted-foreground'>{t('Includes bonus')}</dt>
-          <dd className='text-success font-semibold'>{formatAmount(bonus)}</dd>
+          <dd className='text-success font-semibold'>
+            {props.pending ? (
+              <Skeleton className='h-5 w-12' />
+            ) : (
+              formatAmount(bonus)
+            )}
+          </dd>
         </div>
       )}
     </dl>

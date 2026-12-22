@@ -172,6 +172,7 @@ function renderCard(props: {
   topupAmount?: number
   paymentAmount?: number
   paymentPromotion?: TopupPromotionQuote | null
+  calculating?: boolean
 }) {
   render(
     <RechargeFormCard
@@ -183,7 +184,7 @@ function renderCard(props: {
       onTopupAmountChange={vi.fn()}
       paymentAmount={props.paymentAmount ?? 10}
       paymentPromotion={props.paymentPromotion}
-      calculating={false}
+      calculating={props.calculating ?? false}
       onPaymentMethodSelect={vi.fn()}
       paymentLoading={null}
       redemptionCode=''
@@ -259,6 +260,9 @@ describe('promotion banner', () => {
 
     const banner = screen.getByRole('note', { name: 'Double 12' })
     expect(within(banner).getByText(/^Ends /)).toBeVisible()
+    expect(within(banner).getByText(/^Ends /)).toHaveTextContent(
+      /\d{2}:\d{2}:\d{2} UTC[+-]\d{2}:\d{2}$/
+    )
     expect(within(banner).getByText('Top up 50 or more')).toBeVisible()
     expect(within(banner).getByText('Promo +5')).toBeVisible()
 
@@ -269,6 +273,33 @@ describe('promotion banner', () => {
     const firstTopUp = screen.getByRole('note', { name: 'First top-up' })
     expect(within(firstTopUp).getByText('New users only')).toBeVisible()
     expect(within(firstTopUp).queryByText(/^Ends /)).not.toBeInTheDocument()
+  })
+
+  it('on a site where Stripe is the only top-up lists bonus offers only', () => {
+    const mixed: TopupPromotionActivity = {
+      ...DOUBLE_12,
+      id: '5c6d7e8f9a0b1c2d',
+      name: 'Mixed',
+      offers: [
+        DOUBLE_12.offers[0],
+        { ...FIRST_TOP_UP.offers[0], id: 'o5b', user_status: 'available' },
+      ],
+    }
+    renderCard({
+      info: {
+        ...topupInfo([mixed, FIRST_TOP_UP]),
+        enable_online_topup: false,
+        enable_stripe_topup: true,
+        pay_methods: [{ name: 'Stripe', type: 'stripe', min_topup: 0 }],
+      },
+    })
+
+    const banner = screen.getByRole('note', { name: 'Mixed' })
+    expect(within(banner).getByText('Promo +1')).toBeVisible()
+    expect(within(banner).queryByText(/% off/)).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('note', { name: 'First top-up' })
+    ).not.toBeInTheDocument()
   })
 
   it('does not list a promotion that has been switched off', () => {
@@ -298,6 +329,24 @@ describe('order summary with a promotion quote', () => {
     expect(within(details).getByText('Promo +5')).toBeVisible()
     expect(within(details).getByText('$65')).toBeVisible()
     expect(within(details).getByText('$5')).toBeVisible()
+  })
+
+  it('keeps the summary in place, marked busy, while the next quote is asked for', () => {
+    renderCard({
+      info: topupInfo([DOUBLE_12]),
+      topupAmount: 100,
+      paymentAmount: 60,
+      paymentPromotion: BONUS_QUOTE,
+      calculating: true,
+    })
+
+    const details = screen.getByText('Credited').closest('dl')
+    if (!details) throw new Error('No promotion details')
+    expect(details).toHaveAttribute('aria-busy', 'true')
+    expect(within(details).getByText('Includes bonus')).toBeInTheDocument()
+    // No figures of the previous quote next to the new amount.
+    expect(within(details).queryByText('$65')).not.toBeInTheDocument()
+    expect(within(details).queryByText('$105')).not.toBeInTheDocument()
   })
 
   it('shows no summary when the quote applies no activity offer', () => {

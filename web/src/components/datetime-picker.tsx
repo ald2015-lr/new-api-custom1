@@ -47,6 +47,20 @@ interface DateTimePickerProps {
   onChange?: (date: Date | undefined) => void
   placeholder?: string
   className?: string
+  /**
+   * The field's name, e.g. "Starts at". The date button is then announced
+   * as this name and its date, the time input as this name and "Time", so
+   * two pickers in one form can be told apart.
+   */
+  label?: string
+  /*
+   * Set by FormControl on the date button: the id its label points at, the
+   * description and message ids, and the invalid state.
+   */
+  id?: string
+  'aria-describedby'?: string
+  'aria-invalid'?: boolean
+  'data-form-root'?: string
 }
 
 export function DateTimePicker({
@@ -54,8 +68,14 @@ export function DateTimePicker({
   onChange,
   placeholder,
   className,
+  label,
+  id,
+  'aria-describedby': ariaDescribedBy,
+  'aria-invalid': ariaInvalid,
+  'data-form-root': dataFormRoot,
 }: DateTimePickerProps) {
   const { t, i18n } = useTranslation()
+  const valueId = React.useId()
   const placeholderText = placeholder ?? t('Select date')
   const calendarLocale =
     calendarLocales[i18n.language as keyof typeof calendarLocales] ?? enUS
@@ -113,6 +133,8 @@ export function DateTimePicker({
     onChange?.(undefined)
   }
 
+  const dateText = date ? dayjs(date).format('YYYY-MM-DD') : placeholderText
+
   return (
     <div className={cn('flex gap-2', className)}>
       <Popover open={open} onOpenChange={setOpen}>
@@ -120,6 +142,14 @@ export function DateTimePicker({
           render={
             <Button
               variant='outline'
+              id={id}
+              // A label pointing at the button would replace its date as
+              // its name: keep the date, after the field name when given.
+              aria-label={label ? `${label} ${dateText}` : undefined}
+              aria-labelledby={label ? undefined : valueId}
+              aria-describedby={ariaDescribedBy || undefined}
+              aria-invalid={ariaInvalid || undefined}
+              data-form-root={dataFormRoot}
               className={cn(
                 'flex-1 justify-between font-normal',
                 !date && 'text-muted-foreground'
@@ -127,7 +157,7 @@ export function DateTimePicker({
             />
           }
         >
-          {date ? dayjs(date).format('YYYY-MM-DD') : placeholderText}
+          <span id={valueId}>{dateText}</span>
           <ChevronDownIcon className='h-4 w-4 opacity-50' />
         </PopoverTrigger>
         <PopoverContent className='w-auto overflow-hidden p-0' align='start'>
@@ -148,7 +178,7 @@ export function DateTimePicker({
         type='time'
         step={1}
         value={time}
-        aria-label={t('Time')}
+        aria-label={label ? `${label} ${t('Time')}` : t('Time')}
         onChange={handleTimeChange}
         className='w-32 appearance-none [&::-webkit-calendar-picker-indicator]:hidden [&::-webkit-calendar-picker-indicator]:appearance-none'
         disabled={!date}

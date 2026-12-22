@@ -147,6 +147,33 @@ export function formatDate(tsSec: number): string {
 }
 
 /**
+ * The browser's offset from UTC at a moment, e.g. UTC+08:00. Daylight saving
+ * time can give two moments of one zone different offsets.
+ */
+function formatUtcOffset(date: Date = new Date()): string {
+  return `UTC${dayjs(date).format('Z')}`
+}
+
+/**
+ * Format Unix timestamp (seconds) to local YYYY-MM-DD HH:mm:ss with its UTC
+ * offset, e.g. 2026-12-12 00:00:00 UTC+08:00
+ */
+export function formatTimestampWithUtcOffset(tsSec: number): string {
+  const date = new Date(tsSec * 1000)
+  return `${formatDateTimeObject(date)} ${formatUtcOffset(date)}`
+}
+
+/**
+ * The browser's time zone, e.g. Asia/Shanghai (UTC+08:00), with the offset
+ * at `date`.
+ */
+export function getLocalTimeZoneLabel(date: Date = new Date()): string {
+  const name = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const offset = formatUtcOffset(date)
+  return name ? `${name} (${offset})` : offset
+}
+
+/**
  * Format Date object to YYYY-MM-DD HH:mm:ss
  */
 export function formatDateTimeObject(date: Date): string {

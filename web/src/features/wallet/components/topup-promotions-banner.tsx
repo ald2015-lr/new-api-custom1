@@ -21,19 +21,25 @@ import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatTimestampWithUtcOffset } from '@/lib/time'
 import { cn } from '@/lib/utils'
 
 import {
   getPromotionOfferLabel,
   getPromotionRangeLabel,
   isPromotionLive,
+  type PromotionProvider,
 } from '../lib/promotion'
 import type { TopupPromotionActivity } from '../types'
 import { PromotionOfferTags } from './promotion-offer-tags'
 
 type TopupPromotionsBannerProps = {
   activities: TopupPromotionActivity[]
+  /**
+   * The provider the preset labels assume: on Stripe discount offers never
+   * apply, so they are not advertised.
+   */
+  provider: PromotionProvider
   /** Display transform of top-up amounts, as for the preset amounts */
   usdExchangeRate: number
 }
@@ -43,9 +49,14 @@ export function TopupPromotionsBanner(props: TopupPromotionsBannerProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const now = Date.now() / 1000
-  const liveActivities = props.activities.filter((activity) =>
-    isPromotionLive(activity, now)
-  )
+  const liveActivities = props.activities.flatMap((activity) => {
+    if (!isPromotionLive(activity, now)) return []
+    const offers =
+      props.provider === 'stripe'
+        ? activity.offers.filter((offer) => offer.kind !== 'discount')
+        : activity.offers
+    return offers.length > 0 ? [{ ...activity, offers }] : []
+  })
 
   if (liveActivities.length === 0) return null
 
@@ -64,7 +75,7 @@ export function TopupPromotionsBanner(props: TopupPromotionsBannerProps) {
             {activity.ends_at > 0 && (
               <span className='text-muted-foreground text-xs font-normal'>
                 {t('Ends {{time}}', {
-                  time: formatTimestampToDate(activity.ends_at),
+                  time: formatTimestampWithUtcOffset(activity.ends_at),
                 })}
               </span>
             )}

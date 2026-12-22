@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Plus } from 'lucide-react'
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useFieldArray, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -36,14 +36,16 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { getLocalTimeZoneLabel } from '@/lib/time'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { TopupPromotionOfferFields } from './topup-promotion-offer-fields'
 import {
   TOPUP_PROMOTION_LIMITS,
+  createTopupPromotionFormSchema,
   newTopupPromotionOffer,
   toTopupPromotionFormValues,
   toTopupPromotionSetting,
-  topupPromotionFormSchema,
   type TopupPromotionFormValues,
   type TopupPromotionSetting,
 } from './topup-promotions'
@@ -61,9 +63,19 @@ type TopupPromotionDialogProps = {
 export function TopupPromotionDialog(props: TopupPromotionDialogProps) {
   const { t } = useTranslation()
   const isEditMode = props.promotion !== null
+  const tokens = useSystemConfigStore(
+    (state) => state.config.currency.quotaDisplayType === 'TOKENS'
+  )
+  const quotaPerUnit = useSystemConfigStore(
+    (state) => state.config.currency.quotaPerUnit
+  )
+  const schema = useMemo(
+    () => createTopupPromotionFormSchema({ tokens, quotaPerUnit }),
+    [tokens, quotaPerUnit]
+  )
 
   const form = useForm<TopupPromotionFormValues>({
-    resolver: zodResolver(topupPromotionFormSchema),
+    resolver: zodResolver(schema),
     defaultValues: toTopupPromotionFormValues(null),
   })
   const offers = useFieldArray({ control: form.control, name: 'offers' })
@@ -163,11 +175,17 @@ export function TopupPromotionDialog(props: TopupPromotionDialogProps) {
                   <FormLabel>{t('Starts at')}</FormLabel>
                   <FormControl>
                     <DateTimePicker
+                      label={t('Starts at')}
                       value={field.value ?? undefined}
                       onChange={(date) => field.onChange(date ?? null)}
                       placeholder={t('No start time')}
                     />
                   </FormControl>
+                  <FormDescription>
+                    {t('Time zone: {{zone}}', {
+                      zone: getLocalTimeZoneLabel(field.value ?? undefined),
+                    })}
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}
@@ -180,11 +198,17 @@ export function TopupPromotionDialog(props: TopupPromotionDialogProps) {
                   <FormLabel>{t('Ends at')}</FormLabel>
                   <FormControl>
                     <DateTimePicker
+                      label={t('Ends at')}
                       value={field.value ?? undefined}
                       onChange={(date) => field.onChange(date ?? null)}
                       placeholder={t('No end time')}
                     />
                   </FormControl>
+                  <FormDescription>
+                    {t('Time zone: {{zone}}', {
+                      zone: getLocalTimeZoneLabel(field.value ?? undefined),
+                    })}
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}

@@ -35,8 +35,8 @@ import {
   getPromotionRangeLabel,
 } from '@/features/wallet/lib/promotion'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatTimestampToDate } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { formatTimestampWithUtcOffset } from '@/lib/time'
 
 import { getSystemOptions } from '../api'
 import { SettingsForm } from '../components/settings-form-layout'
@@ -175,8 +175,9 @@ export function TopupPromotionsSection(props: TopupPromotionsSectionProps) {
   }
 
   const formatTimeRange = (promotion: TopupPromotionSetting) => {
-    const start = formatTimestampToDate(promotion.starts_at)
-    const end = formatTimestampToDate(promotion.ends_at)
+    // With the browser's UTC offset: the times were entered in its zone.
+    const start = formatTimestampWithUtcOffset(promotion.starts_at)
+    const end = formatTimestampWithUtcOffset(promotion.ends_at)
     if (promotion.starts_at && promotion.ends_at) {
       return t('{{start}} to {{end}}', { start, end })
     }
