@@ -388,6 +388,16 @@ func TestTopUpPromotionColumnsMigration(t *testing.T) {
 			assert.Empty(t, stored.PromotionKind)
 			assert.Zero(t, stored.PromotionBonusQuota)
 			assert.Empty(t, stored.PromotionStatus)
+			// A server database refuses a status longer than its column, which
+			// would leave a paid order uncredited.
+			for _, status := range []string{
+				TopUpPromotionStatusPending, TopUpPromotionStatusApplied,
+				TopUpPromotionStatusForfeitedUsed, TopUpPromotionStatusForfeitedNotNew,
+			} {
+				require.NoError(t, db.Model(&stored).Update("promotion_status", status).Error, status)
+				require.NoError(t, db.Where("trade_no = ?", "legacy-1").Take(&stored).Error)
+				assert.Equal(t, status, stored.PromotionStatus)
+			}
 
 			statements = nil
 			startup()

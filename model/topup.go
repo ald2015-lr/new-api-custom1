@@ -37,7 +37,7 @@ type TopUp struct {
 	PromotionBonusQuota   int64  `json:"promotion_bonus_quota,omitempty" gorm:"type:bigint;not null;default:0"`
 	PromotionOncePerUser  int    `json:"-" gorm:"type:int;not null;default:0"`
 	PromotionNewUsersOnly int    `json:"-" gorm:"type:int;not null;default:0"`
-	PromotionStatus       string `json:"promotion_status,omitempty" gorm:"type:varchar(16);not null;default:''"`
+	PromotionStatus       string `json:"promotion_status,omitempty" gorm:"type:varchar(32);not null;default:''"`
 }
 
 // Promotion statuses of a top-up order. Failed and expired orders keep

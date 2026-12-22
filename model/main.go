@@ -494,7 +494,7 @@ var topUpPromotionColumns = []struct{ name, definition string }{
 	{"promotion_bonus_quota", "bigint NOT NULL DEFAULT 0"},
 	{"promotion_once_per_user", "bigint NOT NULL DEFAULT 0"},
 	{"promotion_new_users_only", "bigint NOT NULL DEFAULT 0"},
-	{"promotion_status", "varchar(16) NOT NULL DEFAULT ''"},
+	{"promotion_status", "varchar(32) NOT NULL DEFAULT ''"},
 }
 
 // addTopUpPromotionColumns adds the missing promotion columns of an existing
