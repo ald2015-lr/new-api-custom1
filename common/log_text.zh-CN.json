@@ -511,7 +511,6 @@
   "failed to batch update user quota, used quota and request count: %s": "批量更新用户额度、已用额度和请求次数失败: %s",
   "failed to bind upstream request: %s": "解析上游倍率同步的请求参数失败: %s",
   "failed to bump sync topic %s: %v": "通知其他节点重新加载 %s 失败: %v",
-  "failed to cache refresh-reuse session revoke: %s": "刷新令牌被重复使用，会话已吊销，写入缓存失败: %s",
   "failed to charge violation fee: %s": "违规扣费失败: %s",
   "failed to check channel status before closing active websockets: channel_id=%d, error=%v": "关闭 WebSocket 连接前查询渠道状态失败: channel_id=%d, error=%v",
   "failed to check notification limit: %s": "检查通知频率限制失败: %s",
@@ -752,6 +751,8 @@
   "loadFromURL: decoding image config": "loadFromURL: 解析图片头信息",
   "loadFromURL: initiating download": "loadFromURL: 开始下载",
   "loadFromURL: reading response body": "loadFromURL: 读取响应体",
+  "login session %s of user %d revoked (refresh_reuse): a refresh token from %d rotations ago was presented from %s, %d s after the current one was issued": "登录会话 %s（用户 %d）已吊销（refresh_reuse）：收到 %d 次轮换之前的旧刷新令牌，来源 %s，当前令牌已发出 %d 秒",
+  "login session %s of user %d: the client at %s did not keep the refresh token issued %d s ago and got it again": "登录会话 %s（用户 %d）：来自 %s 的客户端没有存下 %d 秒前发出的刷新令牌，已再发一次",
   "manual topup": "管理员补单",
   "memory cache enabled": "已启用内存缓存",
   "midjourney response body: %s": "Midjourney 响应体: %s",
@@ -1108,5 +1109,10 @@
   "fingerprint quick checks: the daily plan failed: %v": "指纹快速检测：生成每日计划失败：%v",
   "fingerprint quick checks: the task could not be queued: %v": "指纹快速检测：任务排队失败：%v",
   "fingerprint registration queue: %v": "指纹基准登记队列：%v",
-  "fingerprint registration queue: the quick-check task could not be queued: %v": "指纹基准登记队列：快速检测任务排队失败：%v"
+  "fingerprint registration queue: the quick-check task could not be queued: %v": "指纹基准登记队列：快速检测任务排队失败：%v",
+  "stored top-up promotions failed to load, the previous ones stay in effect: %s": "已保存的充值活动加载失败，继续使用之前的活动：%s",
+  "top-up promotion offer %s skipped: its bonus does not convert to wallet quota: %s": "充值活动优惠 %s 已跳过：赠送额度无法换算为钱包额度：%s",
+  "top-up promotion applied trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d": "充值活动已生效 trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d",
+  "top-up promotion not applied trade_no=%s user_id=%d offer_id=%s reason=%s": "充值活动未生效 trade_no=%s user_id=%d offer_id=%s reason=%s",
+  "failed to read the top-up promotion history of user %d: %s": "读取用户 %d 的充值活动记录失败：%s"
 }

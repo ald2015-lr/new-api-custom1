@@ -28,6 +28,7 @@ import { createSectionRegistry } from '../utils/section-registry'
 import { GroupAccessSection } from './group-access-section'
 import { GroupBillingSection } from './group-billing-section'
 import { NovelAIPricingSection } from './novelai-pricing-section'
+import { TopupPromotionsSection } from './topup-promotions-section'
 
 const getModelDefaults = (settings: BillingSettings) => ({
   ModelPrice: settings.ModelPrice,
@@ -236,6 +237,17 @@ const BILLING_SECTIONS = [
             settings['payment_setting.compliance_terms_version'] ?? '',
           confirmedAt: settings['payment_setting.compliance_confirmed_at'] ?? 0,
           confirmedBy: settings['payment_setting.compliance_confirmed_by'] ?? 0,
+        }}
+      />
+    ),
+  },
+  {
+    id: 'topup-promotions',
+    titleKey: 'Top-up promotions',
+    build: (settings: BillingSettings) => (
+      <TopupPromotionsSection
+        defaultValues={{
+          promotions: settings['payment_setting.topup_promotions'],
         }}
       />
     ),

@@ -25,6 +25,7 @@ import {
   generatePresetAmounts,
   mergePresetAmounts,
   getMinTopupAmount,
+  parseTopupPromotions,
 } from '../lib'
 import type {
   TopupInfo,
@@ -170,14 +171,17 @@ export function useTopupInfo() {
   const [presetAmounts, setPresetAmounts] = useState<PresetAmount[]>([])
   const [loading, setLoading] = useState(true)
 
-  const fetchTopupInfo = useCallback(async () => {
+  // A quiet read (`silent`) keeps the page as it is: no loading skeleton, and
+  // on failure no message and the info already shown stays.
+  const fetchTopupInfo = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true
     try {
-      setLoading(true)
+      if (!silent) setLoading(true)
 
       const response = await getTopupInfo()
 
       if (!response.success || !response.data) {
-        handleServerError(response)
+        if (!silent) handleServerError(response)
         return
       }
 
@@ -193,6 +197,7 @@ export function useTopupInfo() {
         waffo_pay_methods: parseWaffoPayMethods(
           response.data.waffo_pay_methods
         ),
+        promotions: parseTopupPromotions(response.data.promotions),
       }
 
       setTopupInfo(processedData)
@@ -209,11 +214,16 @@ export function useTopupInfo() {
         setPresetAmounts(defaultPresets)
       }
     } catch (err) {
-      handleServerError(err)
+      if (!silent) handleServerError(err)
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [])
+
+  const refresh = useCallback(
+    () => fetchTopupInfo({ silent: true }),
+    [fetchTopupInfo]
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -232,5 +242,6 @@ export function useTopupInfo() {
     presetAmounts,
     loading,
     refetch: fetchTopupInfo,
+    refresh,
   }
 }

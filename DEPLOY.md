@@ -183,6 +183,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `web/scripts/precompress.mjs`（及 `.d.mts`）、`web/package.json`（`build` 改为 `rsbuild build && bun scripts/precompress.mjs`）、`web/vitest.config.ts`、`web/tsconfig.node.json`（测试和类型检查包含 `scripts/__tests__`） | 前端构建结束时给 `dist/static` 下大于 1 KB 的 JS、CSS、SVG、JSON 生成 brotli（质量 11）的 `<文件>.br`，后端对接受 brotli 的浏览器优先返回它（见第六节）。只用 `node:zlib`，Dockerfile 不变；构建多约 30 秒，`dist` 和二进制、镜像各大约 16 MB。上游改了 `build` 脚本时保留后半段 |
 | 新文件 `common/session_secret.go`、`model/session_secret.go`（`server_secrets` 表、`InitSessionSecret`），以及 `common/init.go`（`InitEnv` 记下密钥是否来自 `SESSION_SECRET` / `CRYPTO_SECRET`）、`main.go`（`model.InitOptionMap()` 之后调用 `model.InitSessionSecret()`）、`model/main.go`（`AutoMigrate` 加 `ServerSecret`）、`model/option.go`（`KeepLoginAcrossRestartEnabled` 默认值与校验，`KeepLoginAcrossRestartSource` 只读）、`controller/option.go`（`GET /api/option` 返回 `KeepLoginAcrossRestartSource`）、`relay/common/safety_identifier.go`（「标识重启后会变」的提示改看 `common.CryptoSecretSurvivesRestart()`）、`controller/auth_guard.go`（审计「输入内容指纹」的密钥改用 `common.AuditFingerprintSecret()`）、`common/log_text.zh-CN.json`、`i18n/i18n_test.go`，测试 `model/session_secret_test.go`、`service/auth_session_test.go`、`controller/auth_session_test.go`、`controller/auth_guard_test.go`（`TestAuditFingerprintIsNotKeyedWithTheKeptLoginKey`） | 重启或更新后保持用户登录（见第二十二节），新增 `server_secrets` 表。上游调整 `InitResources` 的启动顺序时，`InitSessionSecret` 要留在第一个读 `common.SessionSecret` / `common.CryptoSecret` 的地方之前（现在是 `InitRedisClient` 和路由）；上游新增读这两个变量、或在 `init()` / 包变量里用它们算值的代码时，确认它不会在这之前运行。`server_secrets` 不能并进 `options` 表。`CryptoSecret` 可能就是数据库里保存的那把密钥：对用户输入的内容（可能是密码）算指纹再存进数据库或日志的代码要用 `common.AuditFingerprintSecret()` |
 | 新文件 `web/src/features/system-settings/auth/keep-login-field.tsx`，以及 `auth/basic-auth-section.tsx`（把它放在第一项）、`auth/section-registry.tsx`、`auth/index.tsx`、`features/system-settings/types.ts`、`features/channels/components/channel-moderation-settings.tsx`（安全标识说明），测试 `auth/__tests__/keep-login-settings.test.tsx`、`auth/__tests__/registration-abuse-settings.test.tsx` | 「重启或更新后保持用户登录」开关、`SESSION_SECRET` 覆盖提示和「下次重启生效」提示（见第二十二节）。上游改基本身份验证设置页时保留这一项 |
+| `model/user_session.go`（`RotateUserSessionRefresh`、`userSessionChangedAfterRotation`、`RevokeUserSessionByRefreshHash`、`AdvanceUserSessionAuthVersion`、`ShortSessionID`）、`service/auth_session.go`（`RefreshLoginSession`、`refuseUnmatchedRefreshToken`、`revokeForRefreshReuse`、`rotationsSinceRefreshToken`、`RevokeByRefreshToken`、`splitRefreshToken`、`WriteRefreshCookie`）、`service/auth_token.go`（`RefreshRotationInterval`、`maxRefreshTokenAncestry`）、`controller/auth_session.go`、`controller/user.go`（`WriteRefreshCookie`、`RevokeByRefreshToken` 的参数）、`common/log_text.zh-CN.json`（两行日志）、`docs/authentication.md`，测试 `model/user_session_test.go`、`service/auth_session_test.go`、`controller/auth_session_test.go`、`i18n/i18n_test.go` | 刷新登录时响应或 Cookie 丢失不再让用户退出，落后两次或更多的旧令牌才吊销会话，数据库出错不再清除登录 Cookie（见第二十二节末尾）。上游改刷新令牌的轮换、重用判断或 `user_sessions` 的 `previous_*` 列时，要保留五点：上一个令牌在后继被轮换之前一直有效，但会话里改了密码、2FA 或通行密钥就立即失效；90 秒内不重复轮换；只有「查不到会话」才算令牌无效，其他数据库错误返回 500；令牌里的会话编号只接受服务端签发时的写法（MySQL 比较时不分大小写，换个写法就能绕过重用判断）；轮换写库之后会话被安全变更推到新版本时，返回新版本的会话，不能当作已吊销 |
 | `controller/task_plugin.go`（`GetTaskPluginOptions` 和 `relayRouteOptions` 里的 `models`），测试 `controller/task_plugin_test.go`（`TestGetTaskPluginOptionsReportChannelCapabilities`）；前端 `web/src/features/channels/api.ts`（`TaskPluginOption.models` 可缺失或为 null）、`features/channels/components/channel-plugin-extensions.tsx`、`components/dialogs/configure-models-dialog.tsx`、`components/drawers/{channel-provider-picker,channel-mutate-drawer}.tsx`，测试 `components/__tests__/{provider-selection,channel-configuration,plugin-channel-routes}.test.tsx` | provider 插件可以不写 `meta.models`：`/api/task_plugin_options` 对插件和不限模型的路由都返回 `"models": []`（上游返回 null），前端读插件选项的地方都按空列表处理。上游 rc.52 及以前，只要装了一个这样的插件，点「创建渠道」或任何渠道（包括普通的 OpenAI 渠道）的「更换提供商」，提供商列表都会读它的 `models.length` 报 TypeError，整个控制台变成「糟糕！出错了」，所有管理员都建不了渠道（编辑抽屉本身能打开，创建渠道的抽屉一打开就是提供商列表）。上游改这几处时保留接口里的空数组和前端的 `?? []`；上游自己修好后以上游为准 |
 | `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时（`relay/relay_task.go` 的 `ResolveOriginTask` 给 remix 锁定原任务的渠道时只换 KEY 和地址），`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
 | `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`、`NovelAINoAnlasMessage` / `novelai_no_anlas_message` 及其校验，`NovelAIHDDisabled` 的说明）、`model/channel.go`（保存渠道时校验提示长度）、`i18n/keys.go` 和 `i18n/locales/{en,zh-CN,zh-TW}.yaml`（Anlas 用完的两条内置提示）、`common/log_text.zh-CN.json`（基础规格重发、直接按基础规格发送、Anlas 用完无法生成、账号读取失败的日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文），测试 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`i18n/i18n_test.go`、`router/relay_router_test.go`；`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除基础规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,constants.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 用完时改用不花 Anlas 的出图」、「Anlas 用完时返回给用户的错误」和按需 HD（见第二十三节；其余在定制版自己的 `relay/channel/novelai/{free,adaptor,account,billing,generation,enhance,slots}.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉、i18n 键或使用日志内容渲染时保留这一项 |
@@ -206,6 +207,13 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `web/src/features/performance-metrics/{types,api}.ts`（`bucket_seconds`、`PerfProbeResult`、`PerfProbeResponse`、`probePerfModel`）、新文件 `web/src/features/pricing/lib/status-bars.ts`（`normalizeBucketSeconds`、`statusBarCount`、`bucketDurationLabel`、`createStatusBarTitle`）和 `web/src/features/pricing/components/model-perf-probe.tsx`，以及 `pricing/components/{model-perf-badge,model-card-grid,model-details-performance,model-details,model-details-uptime-sparkline,model-details-charts}.tsx`、`pricing/lib/model-family.ts`（`pickBestModelPerf` 改为泛型）、`system-settings/integrations/monitoring-settings-section.tsx`（细分桶且保留天数为 0 时的提示）、`system-settings/operations/{section-registry,index}.tsx`（默认 `5min` 和 1）、`web/src/i18n/static-keys.ts`（检测接口的三条服务器提示）和 7 个语言包（11 条）；新测试 `web/src/features/pricing/__tests__/{status-bars,model-perf-probe,perf-refresh,model-details-charts}.test.tsx`、`web/src/features/system-settings/integrations/__tests__/monitoring-settings-section.test.tsx`，并更新 `pricing/__tests__/{model-cards,perf-metrics-error-page,model-variants,model-family-layout}.test.tsx`（汇总的查询键改为 6 小时） | 模型广场前端：状态条按条宽能放下的根数显示最新的点（12–72 根，测不到宽度时 24 根），不足时左边补灰色占位；每根带原生 `title`（起止时间按界面语言经 `toIntlLocale` 格式化，加成功率）；卡片汇总改为 `hours=6`、每分钟刷新，详情抽屉的性能数据也每分钟刷新，这三个查询失败时不弹提示（`errorToast: false`，保留原来的数据或「—」，免得每分钟弹一次）；汇总和抽屉的读取不和已在途的相同请求合并（`disableDuplicate`），检测后的重新读取不会拿到检测前发出的那次请求的结果；一页的型号超过 50 个分批请求时，每个型号的汇总取自点名它的那一批（各批对点名的型号按它自己的柱子计算，对其余型号按时间窗口计算）；抽屉两张图的横轴标签带分钟（延迟图以时间戳为类目，避免同一小时或两天的同一时刻挤在一个类目里），延迟图鼠标在点上和在点之间时的提示标题都是「时:分」；「立即检测」只对有「渠道管理：运维渠道」权限的管理员显示。合并上游时：上游改这些组件时保留按宽度取根数、`bucket_seconds` 的使用、60 秒刷新和不弹提示；上游改抽屉的图表时保留带分钟的标签和两种提示的格式。2026-12「状态条拉满」（见第三十节）：新文件 `web/src/features/pricing/hooks/use-perf-summary.ts`（`useModelSquarePerfSummary`：键 `['perf-metrics-summary', 6]`、不带模型名、`staleTime` 和刷新 60 秒、`gcTime` 30 分钟、不重试、不弹提示）和 `pricing/components/status-strip.tsx`（`StatusBars`：卡片和抽屉共用的一排柱子）；`pricing/index.tsx` 在页面挂载时就发汇总请求（和价格同时），`ModelCardGrid` 不再自己请求（删掉分批的 `fetchRecentPerfSummary`），改收 `perfSummary` / `perfPending`，只用 `models[]`；`lib/status-bars.ts` 删掉 `statusBarCount`，新增 `statusPointGrid`（Go 的镜像）、`resolveStatusGrid`、`maxStatusSlots`、`statusSlotLayout`（`SLOT_MERGE_LADDER`）、`buildStatusSlots`（按整段对齐、取平均、没有点为空）、`formatStatusDuration`，`createStatusBarTitle` 多「无请求」，`StatusWindowContext` 加点长、点数、`windowEnd` 和 `pending`；`model-perf-badge.tsx` 柱子 18 px、间隔 2 px、按宽度取根数、加载中显示 `Skeleton`，成功率、延迟、吞吐固定留 7、6、8 个字符宽，数字到了状态条不变窄、「详情」不换行；没有请求的柱子用 `bg-muted-foreground/30`（`bg-muted` 和卡片底色几乎一样，看上去像没画）；`perfPending` 只在第一次有结果之前为真（`!isFetched`），一直失败时保持「—」，不会每分钟闪一次占位；`ModelCardGrid` 在 `model_names_ignore_case` 为真时按不分大小写给没有存过的写法找数据；新文件 `web/src/lib/visitor-request.ts`（`getForVisitors`：没登录时 401 / 403 不刷新会话、不弹「会话已过期」、不强制跳登录页，`getPricing` 和 `getPerfMetricsSummary` 共用）；`model-details-uptime-sparkline.tsx` 改为 24 根 1 小时（窄时 12 根 2 小时），去掉 `size`、`bucketSeconds` 和按成功率变矮，读屏名称改为翻译过的「最近 24 小时成功率：…」（原来是写死的英文「30 day uptime」），`windowEnd` 由 `model-details-performance.tsx` 传 `window_end`；`performance-metrics/{types,api}.ts`（`status_point_seconds`、`status_point_count`、`model_names_ignore_case`，`getPerfMetricsSummary` 去掉 `recentModels`）；7 个语言包（说明文字换新、加「无请求」「{{count}} 小时」「{{count}} 分钟」「最近 {{hours}} 小时成功率：{{rate}}」）。测试：`pricing/__tests__/{status-bars,perf-refresh}.test.tsx` 重写（共用向量、按宽度的根数、灰色和标题、加载占位、数字的固定宽度；页面级的请求时机、翻页不再请求、每分钟刷新不清空、一直失败时保持「—」、6 分钟后回来立即显示），更新 `pricing/__tests__/{model-cards,perf-metrics-error-page,model-perf-probe,model-variants,model-family-layout,pricing-session-redirect}.test.tsx`。合并上游时保留：页面级、不带名字的查询和它的 `gcTime`，按宽度取根数和平均规则，共用的 `StatusBars` 和它的灰色，`getForVisitors` |
 | `pkg/perf_metrics/outcome.go`（`ClassifyRelayOutcome`、`ClassifyChannelTestOutcome` 改为宽松判定：上游的回答由 `classifyAnswer` 判断——密钥/权限/额度/限流/过载/服务器错误/`model_not_found` 一类的错误码优先算失败，其次消息里的 `api key not valid`、`api key expired`、`api_key_invalid`、`incorrect api key`、`invalid api key` 和「自动禁用关键词」算失败，再其次错误码本身指明的拒绝（`context_length_exceeded`、内容过滤、`violation_fee.*` 等，不含 `invalid_request_error` 这类泛泛的类型）算成功，然后 401/402/403/408/429/5xx 算失败，再然后拒绝类错误码或类型和 400/405/409/413/415/422 算成功，其余算失败；`classifyUpstreamError` 读中继留在错误上的 `relaycommon.UpstreamAnswer`（错误文字之外的上游消息，`empty_response` 是否是 Gemini 的正常回答：是才算成功）；`classifyAPIError`、`isLocalRejection`、`isChannelSelectionFailure`（重试找不到渠道或密钥时按 `info.LastError` 判断，没有上一次尝试就不计）；流按 `info.HasSendResponse()`（收到过上游的数据事件）判断：截断、超时、读错误、软错误和 `upstream_stream_interrupted` / 本站自己的流内错误（`StreamOutcome.GatewayFailure`，不按错误类型 `new_api_error` 猜，因为上游是另一个 new-api 时它的错误也是这个类型）在有数据时算成功，没有数据时算失败，上游明确发来的错误事件按 `classifyAnswer` 判断；`PerformanceBusinessRejection`（内容拒绝）由不计改为成功）、`relay/common/stream_status.go`（导出 `StreamInterruptedErrorCode`，`relay/helper/stream_error.go` 的 `streamInterruptedCode` 改用它，值不变；`Interrupted` 的注释；`MarkGatewayFailed` 和 `StreamOutcome.GatewayFailure`，由 `relay/helper/stream_result.go` 的 `StreamResult.Error` 对本站自己的错误（`new_api_error` 类型的 `NewAPIError`）调用）、新文件 `relay/common/upstream_answer.go`（`UpstreamAnswer`、`KeepUpstreamMessage`、`MarkEmptyAnswer`：包在错误外面，文字不变，客户端和日志看到的都不变）、`service/error.go`（`RelayErrorHandler` 解析不了的 JSON 数组错误体，把第一个元素的消息用 `KeepUpstreamMessage` 留给状态判断）、`relay/channel/gemini/relay-gemini.go` 和 `relay_responses.go`（没有候选时，带 `usageMetadata` 且没有 `error` 的回答 `MarkEmptyAnswer`）、`controller/perf_metrics_probe.go`（检测结果新增 `counts_as_success`：计入状态时按判定是否算成功）（注释）、`pkg/perf_metrics/metrics.go`（`statusWindowStart`；`QuerySummaryAll` 读 `GetStatusWindowHours()`，`querySummaryAll` 多一个 `windowHours` 参数，去掉 `recentSuccessHistoryHours`（7 天回看）：请求的模型的状态历史只查窗口内，窗口内没有点的请求模型从窗口开始算（因此不出现在 `models[]`），每个 `models[].recent_success_series` 截到窗口内；结果带 `StatusWindowHours`）、`pkg/perf_metrics/summary_cache.go`（缓存键和 singleflight 键带窗口小时数，每个请求只读一次设置）、`pkg/perf_metrics/types.go`（`SummaryAllResult.status_window_hours`）、`setting/perf_metrics_setting/config.go`（`status_window_hours` 默认 6、`GetStatusWindowHours`（1–168 以外按 6）、`ParseStatusWindowHours`）、`controller/option.go`（`perf_metrics_setting.status_window_hours` 保存前校验 1–168 的整数并存成规范的整数文本）；测试：`pkg/perf_metrics/metrics_test.go`（`TestClassifyRelayOutcome` 一张表覆盖全部规则，含 401/402/403/429/503 带 `invalid_request_error`、xAI 和 Gemini 数组的密钥错误、上游 new-api 的流内错误、没有回答的 200，`TestClassifyChannelTestOutcome` 改期望；`TestPerformanceAggregationAndFlush` 用 168 小时窗口，本站自己的拒绝代替上游 400）、`pkg/perf_metrics/summary_test.go`（参照实现 `querySummaryAllReference` 带窗口，随机比对时窗口取 1/6/24/168；新增 `TestQuerySummaryAllStatusWindow`；缓存按窗口分开）、`controller/channel_test_internal_test.go`（立即检测：上游 400、映射成 400 的 500 计为成功）、`controller/responses_websocket_test.go`（Responses：输出后被截断的流、流里的 `context_length_exceeded` 错误事件、上游 400 都计为成功）、`controller/model_square_option_test.go`（`TestUpdateOptionStatusWindowHours`）、`service/error_test.go`（`TestRelayErrorHandlerAnswersReachTheModelStatus`）、`relay/channel/gemini/relay_gemini_usage_test.go`（`TestGeminiAnswersWithoutCandidatesInTheModelStatus`）、`relay/helper/stream_scanner_test.go`（`TestStreamResultTellsGatewayErrorsFromUpstreamEvents`） | 模型广场成功率放宽、状态条只看最近 N 小时（默认 6，见第三十节）。只改性能指标的分类和汇总：计费、重试、渠道禁用、日志和返回给客户端的内容不变，没有数据库结构变化。合并上游时：上游改 `ClassifyRelayOutcome`、流的结束状态（`StreamStatus`、`ReportStreamInterruption`）或错误码时，保留「收到过上游数据就算成功」「上游 400 一类拒绝算成功、但带密钥/余额标记的算失败」「401/403/429/5xx 即使带 `invalid_request_error` 也算失败」「重试找不到渠道时按上一次回答」，`TestClassifyRelayOutcome` 必须通过；上游改 `RelayErrorHandler`、Gemini 的两个处理函数或 `StreamResult.Error` 时保留 `KeepUpstreamMessage` / `MarkEmptyAnswer` / `MarkGatewayFailed` 这三处，对应的三个测试必须通过；上游改汇总时先把新规则改进带窗口的 `querySummaryAllReference`；上游给汇总加参数时缓存键要带上。2026-12 起窗口开始由 `statusWindowStart` 按状态点网格算（见上面 `statusPointGrid` 那一行），5 分钟桶、6 小时的结果不变 |
 | `web/src/features/system-settings/integrations/monitoring-settings-section.tsx`（「状态条时间范围（小时）」输入框，复用 `integerRangeSchema`，指标关闭时禁用）、`system-settings/{types.ts,operations/index.tsx,operations/section-registry.tsx}`（默认 6）、`web/src/features/performance-metrics/types.ts`（`status_window_hours`；检测结果的 `counts_as_success`）、`pricing/components/model-perf-probe.tsx`（`counts_as_success` 为真而测试失败的渠道标「已回答（上游拒绝）」并算进成功数）、`pricing/components/model-card-grid.tsx`（随 `bucket_seconds` 一起传给卡片）、`pricing/components/model-perf-badge.tsx`（说明文字写明最近 N 小时和新的判定，服务器没返回时按 6）、`pricing/components/model-details-performance.tsx`（可用率说明换成新的判定）、7 个语言文件；测试 `system-settings/integrations/__tests__/monitoring-settings-section.test.tsx`、`pricing/__tests__/status-bars.test.tsx` | 设置页可改时间范围，卡片和抽屉的说明与新规则一致。合并上游时保留 `status_window_hours` 的传递和这两段说明文字。2026-12 起设置页的说明改为「分成最多 72 个时段」（不再说只统计最新的 72 个有请求的时段） |
+| 新文件 `setting/operation_setting/topup_promotion_setting.go`（`payment_setting.topup_promotions` 的结构，`NormalizeTopUpPromotionsInput`：保存时补 id 并规范化，`ValidateTopUpPromotionsOption`，原子快照 `LoadTopUpPromotions` / `LiveTopUpPromotions`，选优惠的纯函数 `SelectTopUpPromotion`）和测试 `topup_promotion_setting_test.go`（共用向量 V1–V24、校验与规范化），以及 `model/option.go`（默认值 `[]`、保存前校验、`handleConfigUpdate` 里加载）、`controller/option.go`（`UpdateOption` 保存前规范化） | 「充值活动」设置（第三十一节）：整份活动列表存为一个选项键，`payment_setting.` 前缀使它和支付网关同权限；保存时服务器分配 id 并校验，库里的值坏了时不生效、继续用之前的列表 |
+| `model/topup.go`（`TopUp` 的 9 个 `promotion_*` 列、`SetPromotion`、`GetTopUpPromotionHistory`、`settleTopUpPromotion`、`topUpSuccessLogContent`；`RechargeEpay`、`Recharge`、`RechargeWaffo`、`RechargeWaffoPancake`、`ManualCompleteTopUp` 改为经 `settleTopUpPromotion` 算到账额度，`RechargeCreem` 只改了写日志的调用）、`model/main.go`（`addTopUpPromotionColumns`）、`model/log.go`（`RecordLog`、`RecordTopupLog` 的内容可以有多段）、`common/log_text.zh-CN.json`（5 行），测试 `model/topup_test.go` | 下单时把选中的活动优惠快照到订单上，到账只看快照：先锁订单行再锁用户行，再查这个优惠是否已用过、用户是否已有别的成功充值；赠送额度单独一列，不计入任何累计充值；充值日志多一段说明优惠是否生效。MySQL / PostgreSQL 在 AutoMigrate 之前用一条 `ALTER TABLE` 加齐新列（整型列用 `bigint`，和 AutoMigrate 新建表时一致），SQLite 交给 AutoMigrate |
+| `controller/topup.go`（`resolveTopUpPromotion`、`writeTopUpQuote`、`GetTopUpInfo` 的 `promotions`；`getPayMoney` 改为传入支付比例；`rejectInvalidTopUpQuota` 的钱包上限检查加上赠送）、`controller/topup_stripe.go`、`controller/topup_waffo.go`、`controller/topup_waffo_pancake.go`（各自的 `get*PayMoney` 改为传入支付比例，公式不变；报价加 `promotion`，下单写快照；Stripe 只用赠送），测试 `controller/topup_quota_limit_test.go`、`controller/option_access_test.go`、`controller/topup_waffo_pancake_test.go` | 报价和下单用同一个函数选优惠，下单时重新选、不信任页面；没有进行中的活动时不查数据库，价格和响应与原来逐字节一致；`GetTopUpInfo` 读用户的活动记录失败时只是不带 `promotions`（服务器日志记一行），其余充值信息照常返回，报价和下单照旧拒绝 |
+| 新文件 `web/src/features/system-settings/billing/{topup-promotions.ts,topup-promotions-section.tsx,topup-promotion-dialog.tsx,topup-promotion-offer-fields.tsx}` 和测试 `web/src/features/system-settings/__tests__/topup-promotions.test.tsx`，以及 `billing/{section-meta.ts,section-registry.tsx,index.tsx}`、`system-settings/types.ts`、`__tests__/section-meta.test.tsx` | 系统设置 → 计费与支付 →「充值活动」（在「支付网关」之后，查看和保存都要支付网关权限）：活动列表、新增 / 编辑对话框、删除确认；保存整份列表后重新读取服务器分配的 id |
+| 新文件 `web/src/features/wallet/lib/promotion.ts`（和后端同一选择规则，精确小数比较；`promotionBonusQuota` 按后端算法把赠送换算成额度，设置对话框用它校验）、`web/src/features/wallet/components/{preset-amount-button,topup-promotions-banner,promotion-quote-details,promotion-offer-tags}.tsx`、`web/src/features/wallet/hooks/use-promotion-refresh.ts`，以及 `wallet/{types.ts,index.tsx,lib/index.ts,lib/billing.ts}`、`wallet/hooks/{index.ts,use-payment.ts,use-topup-info.ts}`、`wallet/components/recharge-form-card.tsx`、`wallet/components/dialogs/{payment-confirm-dialog,billing-history-dialog}.tsx`，测试 `wallet/lib/__tests__/promotion-selection.test.ts`、`wallet/__tests__/{promotions,billing-history,promotion-refresh}.test.tsx`、`wallet/hooks/use-payment.test.ts` | 钱包页的活动横幅、档位上的优惠标签，报价和确认框里的实付 / 到账 / 其中赠送，账单记录里订单的活动和是否生效；连续改金额时只采用最新一次报价，等报价时活动说明占着位置不跳动；切回页面或活动到点时静默重新读取（`useTopupInfo().refresh`）并重新报价 |
+| `web/src/components/datetime-picker.tsx`（可选的 `label`；把 `FormControl` 给的 `id`、`aria-describedby`、`aria-invalid` 交给日期按钮）、`web/src/lib/time.ts`（`formatTimestampWithUtcOffset`、`getLocalTimeZoneLabel`） | 充值活动对话框的开始 / 结束时间能被读屏区分、报错能读出来，时间都带时区。不传 `label` 的地方日期按钮的名称和以前一样（就是按钮上的日期或占位文字）；上游改这个组件时保留这几个属性 |
+| `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -427,7 +435,7 @@ docker compose logs new-api 2>&1 | grep -E 'relay error:|stream ended: reason=|s
 3. 在这条规则的白名单里；
 4. 累计充值 ≥ 门槛。
 
-**累计充值怎么算：** `top_ups` 表里所有**成功**订单的充值数量之和（Creem 订单按额度折算；订阅套餐的购买记录不算），加上（开关开启时）用过的兑换码额度。`top_ups` 表不受「清理历史日志」影响，清日志不会让用户的累计充值清零。**后台手动给用户加的额度不算**：线下收款、手动加额度的用户请加白名单。
+**累计充值怎么算：** `top_ups` 表里所有**成功**订单的充值数量之和（Creem 订单按额度折算；订阅套餐的购买记录不算），加上（开关开启时）用过的兑换码额度。`top_ups` 表不受「清理历史日志」影响，清日志不会让用户的累计充值清零。**后台手动给用户加的额度不算**：线下收款、手动加额度的用户请加白名单。充值活动（第三十一节）赠送的额度也不算：订单只按充值数量计入，用了活动折扣的订单同样按充值数量计入。
 
 **用户那边看到什么：**
 - 创建/编辑令牌时，不满足条件的分组显示为灰色锁定，并写明原因（例如「需累计充值 50（当前 30）」）；
@@ -779,7 +787,7 @@ curl -N https://<你的域名>/v1/chat/completions \
 
 **付费用户怎么算：** 累计充值 = 所有**成功**的在线充值订单（易支付、Stripe、Creem、Waffo、Waffo Pancake，以及管理员在充值记录里手动「补单」的订单）按到账额度计算，再加上用过的兑换码额度（兑换码被删除了也算）。**不算**：订阅套餐的购买（包括用余额买套餐）、后台手动加减额度、签到和邀请奖励、邀请额度转移、请求退款。每次签到时按当时的累计充值判断，充值后下一次签到就生效。
 
-和「分组准入」（第八节）的累计充值有两点不同：这里按**到账额度**算（Stripe 订单按支付金额 × 每单位额度，Creem 订单按订单额度，其它按充值数量 × 每单位额度，和充值到账时的算法一样），历史订单按**当前**的「每单位额度」折算；兑换码总是计入，不受分组准入里「兑换码计入充值」开关影响。
+和「分组准入」（第八节）的累计充值有两点不同：这里按**到账额度**算（Stripe 订单按支付金额 × 每单位额度，Creem 订单按订单额度，其它按充值数量 × 每单位额度，和充值到账时的算法一样），历史订单按**当前**的「每单位额度」折算；兑换码总是计入，不受分组准入里「兑换码计入充值」开关影响。充值活动（第三十一节）赠送的额度不计入；用了活动折扣的订单按充值数量 × 每单位额度计入（折扣因已用过等原因没有生效、按实付折算到账的订单也一样）。
 
 **签到奖励：** 免费用户拿到「最小～最大签到额度」之间的随机额度；付费用户拿到随机额度 × 倍率（向下取整，不会少于随机额度）。签到日历里记录的是实际到账的额度。
 
@@ -1357,6 +1365,38 @@ services:
 3. 启动日志：`docker compose logs new-api | grep -iE 'signing key|SESSION_SECRET'`（中文日志搜「登录签名密钥」或 `SESSION_SECRET`）。正常时是 `using the login signing key kept in the database`（「使用数据库里保存的登录签名密钥」），第一次是 `saved a new login signing key in the database`。
 4. 查数据库里有没有这一行（只查这两列，不要查 `value`，也不要把它贴到任何地方）：`SELECT name, created_at FROM server_secrets;`。日志说密钥无效（`the kept login signing key is invalid`）时，执行上面的 `DELETE` 再重启。
 5. 多节点：所有节点都已升级并重启；`SESSION_SECRET` 要么都设成同一个值，要么都不设。
+
+### 手机放一会儿再打开又要重新登录（refresh_reuse）
+
+**现象：** 没有重启也没有更新，用户把页面放一会儿再打开（多见于手机），又回到登录页。
+
+**原因：** 网页每次打开都会用登录 Cookie 换一个新的（刷新令牌轮换）。响应在路上丢了，或者浏览器在新 Cookie 写到磁盘之前就被系统结束（手机上常见），下次打开时带的还是上一个 Cookie。旧版本把「上一个 Cookie 隔了 30 秒以上又出现」当成被盗用，直接吊销会话。另外，刷新时数据库连接出错，旧版本也会清掉还有效的登录 Cookie。
+
+**现在的规则：**
+
+| 浏览器带来的 Cookie | 处理 |
+|---|---|
+| 当前的 | 照常登录；90 秒内重复打开不再换新的 |
+| 上一个 | 照常登录，把丢掉的那个再发一次，隔多久都行（会话从登录起最长 30 天不变）。用户在这个会话里改过密码、2FA 或通行密钥之后，之前的上一个 Cookie 立即失效 |
+| 更早的（落后两次或更多） | 说明有两处在用同一个会话（可能是被盗用）：吊销会话，两边都要重新登录 |
+| 认不出的 | 拒绝，不影响原来的会话 |
+| 刷新时数据库出错 | 返回 500，Cookie 保留，页面可以重试 |
+
+页面只靠 Cookie 退出登录、带的又是上一个或更早的 Cookie 时，现在也能真正结束会话（以前上一个超过 30 秒的和更早的，页面显示已退出，会话其实还在）；更早的按 `refresh_reuse` 记录。完整规则见 `docs/authentication.md` 的「浏览器接口」。
+
+**安全上的取舍：** 偷到上一个 Cookie 的人，在用户的浏览器下一次换新 Cookie 之前都能用它（以前是 30 秒）；他如果有意每分钟左右用一次，浏览器就一直不会换新的，两个 Cookie 都能用到会话到期。两处轮流刷新、谁也不落后两次时发现不了。反过来，更早的旧 Cookie 现在会吊销会话，以前只是拒绝。把网页添加到主屏幕、克隆手机或从备份恢复，也会让两处共用一个会话：其中一处落后两次或更多时，两处都要重新登录一次，之后互不影响。怀疑被盗用时，让用户在「登录会话」里退出那个会话，或按上面「想让所有人立即退出登录」处理。
+
+**升级：** 没有数据库结构变化，也没有新设置，多节点先升级哪个都行。最后一个旧节点换掉之前，请求落到旧节点上的用户仍可能被退出。已经被吊销的会话不会恢复，这些用户要再登录一次。
+
+**怎么看效果：**
+- 按原因统计被吊销的会话（把 `<Unix 秒>` 换成升级完成的时间）：`SELECT revoked_reason, COUNT(*) FROM user_sessions WHERE revoked_at > <Unix 秒> GROUP BY revoked_reason;`。`refresh_reuse` 应该明显减少。被吊销的会话默认只保留 7 天（`USER_SESSION_REVOKED_RETENTION_DAYS`），要和升级前比较的话，升级前先查一次。
+- `docker compose logs new-api | grep -E 'did not keep the refresh token|客户端没有存下'`：一般每一行是一次以前会被退出、现在保持登录的打开，写着来源 IP。同一个会话编号隔一两分钟就出现一行、一直不停，或者来源 IP 不是这个用户平时用的，就很可疑：可能有人拿着偷来的 Cookie 在用，让用户在「登录会话」里退出那个会话。
+- `docker compose logs new-api | grep -E 'revoked \(refresh_reuse\)|已吊销（refresh_reuse）'`：还在被吊销的会话，包括用更早的 Cookie 退出登录的，写着旧 Cookie 落后几次和来源 IP。日志只写会话编号的前 8 位，不写任何令牌。
+- `docker compose logs new-api | grep -E 'auth session internal error|登录会话接口内部错误'`：刷新时数据库出错的次数和原因。以前这类退出没有任何记录，也不计入 `refresh_reuse`。
+
+**回滚：** 换回上一个镜像即可，没有要清理的东西；旧规则随之恢复。
+
+**这次没有解决的：** 刷新本身很慢（几秒到几十秒）是数据库连接的问题。这里只减少了每次刷新的数据库往返：不用 Redis 时从 9 次到 6 次，用 Redis 时从 6 次到 4 次。
 
 ---
 
@@ -2067,7 +2107,7 @@ curl -s -D - -o /dev/null https://<域名>/api/notice | grep -iE '^(etag|cache-c
 **是什么：** 管理员（`users.role = 10`）现在可以用控制台里除下面两处以外的全部功能：
 
 1. **兑换码**：页面、列表、新建、编辑、删除、导出和所有 `/api/redemption/*` 接口；
-2. **系统设置 →「计费与支付」→「支付网关」**：这一节和它编辑的所有设置项（Epay、Stripe、Creem、Waffo、Waffo Pancake 的商户号、密钥、证书、回调地址、价格和金额档位，以及支付合规确认的记录），任何接口（`GET`/`PUT /api/option/`、批量保存、Waffo Pancake 的 5 个接口、`POST /api/option/payment_compliance`）都不会对管理员返回或接受它们。`/api/status` 和钱包页 `/api/user/topup/info` 给所有用户的价格、最低充值和支付方式不变，它们是用户充值界面要用的。
+2. **系统设置 →「计费与支付」→「支付网关」**：这一节和它编辑的所有设置项（Epay、Stripe、Creem、Waffo、Waffo Pancake 的商户号、密钥、证书、回调地址、价格和金额档位、支付合规确认的记录，以及紧跟在它后面、同权限的「充值活动」一节，见第三十一节），任何接口（`GET`/`PUT /api/option/`、批量保存、Waffo Pancake 的 5 个接口、`POST /api/option/payment_compliance`）都不会对管理员返回或接受它们。`/api/status` 和钱包页 `/api/user/topup/info` 给所有用户的价格、最低充值和支付方式不变，它们是用户充值界面要用的。
 
 以前只有 root 能用、现在管理员也能用的：其余全部系统设置（登录方式、OAuth/OIDC、自定义 OAuth、Passkey、邮件/SMTP、Worker 代理、SSRF 防护、控制台内容（含控制台公告发布为弹窗和字数上限）、系统公告（含发布为弹窗和上传公告图片，见第二十七节）、日志维护、性能、模型审计设置等）、任务插件和请求处理、系统信息、性能、系统任务、模型审计、查看渠道完整密钥（照旧要两步验证或 Passkey 二次验证，没绑定的管理员看不了）和创建渠道、改密钥/Base URL 等敏感修改，以及使用日志、任务、审计日志里的上游诊断（`root_info`）和数据看板的节点、令牌维度。
 
@@ -2242,3 +2282,88 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 **升级（时间范围和宽松判定那一版）：** 没有数据库结构变化。时间范围默认 6 小时：请求稀疏的模型会少显示柱子，不再显示几天前的数据，最近 6 小时没有请求的模型不画柱子、只显示「—」；新的成功判定只影响升级后记下的样本，升级前已记成失败的（例如被截断的流）不会改写，会在 6 小时内移出窗口。以前的整点小时行在状态条上各占一根，开始时间在时间范围内才显示；鼠标提示按当前的时间桶大小写起止时间，旧的小时柱子也写成 5 分钟，属已知现象。汇总接口的返回大约变成原来的 3 倍（每个序列最多 72 个点，原来 24 个；有 gzip）。
 
 **回滚：** 回滚「状态条拉满」这一版是安全的：旧页面带模型名请求、读 `models[]`，新服务器照样回答；新服务器多返回的两个字段旧页面不读；浏览器里还开着的新页面连到旧服务器时，按 `bucket_seconds` 和 `status_window_hours` 自己算时段，旧服务器的 `models[]` 也带每个模型的序列，状态条照常显示（旧服务器只返回最近 5–6 小时、1 分钟桶时最新的 72 个时间桶，更早的部分显示为灰色，刷新页面后换成旧页面就恢复）。只回滚时间范围和宽松判定（回到「5 分钟一根 + 立即检测」的那一版）是安全的：那一版回到「最远看 7 天」和严格的判定，数据库里多出的 `perf_metrics_setting.status_window_hours` 一行被忽略；按新判定记下的样本（例如上游 400 记成功）留在库里，直到移出它的窗口。再往前回滚到按小时一根的版本也是安全的：旧版本的卡片状态条照样把 5 分钟的行按小时合并显示，「立即检测」的接口随之消失，渠道测试也不再计入状态。但旧版本的详情抽屉不合并：最近 24 小时里已存下的 5 分钟行会一行一个点（每个分组最多 288 个），分组的小状态条会超出表格单元格，可用率和延迟图的标签只有整点，直到这些行移出 24 小时窗口；介意的话先在设置页改回「1 小时」，等一天再回滚。没保存过聚合时间桶的站点回滚后自动恢复按小时存；保存过「5 分钟」的站点想按小时存，要把它改回「1 小时」。
+
+---
+
+## 三十一、充值活动（充 A 得 B、限时首充折扣、某档首充折扣）
+
+**是什么：** 在一段时间内给在线充值加优惠：「充 A 得 B」（例如充 10 得 11、充 50 得 55），或者打折（例如 8 折）。每个优惠可以设成「每人限一次」「新用户专享」。可以同时开多个活动；最多 20 个活动，每个活动最多 20 个优惠。
+
+**在哪设置：** 系统设置 →「计费与支付」→「充值活动」（在「支付网关」下面）。权限和支付网关相同：默认只有 root 能看、能改；root 在某个管理员的权限表里勾上「支付网关」后，那个管理员也能用；副管理员不能。新增、编辑、删除活动后要点「保存活动」才会生效（保存的是整份列表，服务器给新的活动和优惠分配 id），多节点部署时其它节点最多晚 `SYNC_FREQUENCY` 秒（默认 60 秒）。
+
+**活动的设置项：**
+
+| 项 | 含义 |
+|---|---|
+| 活动名称 | 1–64 个字符，用户会在钱包页、确认框、账单记录和充值日志里看到 |
+| 启用 | 关闭后活动保留，但不提供任何优惠 |
+| 开始时间 / 结束时间 | 都可以不填（不限）。从开始时刻起生效，到结束时刻失效（结束那一刻已经不算）；是否进行中按服务器时钟判断，列表里的「未开始 / 进行中 / 已结束 / 已关闭」按浏览器时钟显示。**按浏览器所在的时区填写**：对话框里两个时间下方写着这个时区（例如 `Asia/Shanghai (UTC+08:00)`），活动列表和用户钱包页的时间后面也带 UTC 偏移。电脑时区是 UTC 时给中国用户设「12 月 12 日 0 点」，实际是北京时间 8 点，请先看清时区 |
+| 优惠（1–20 个） | 见下表 |
+
+| 优惠的设置项 | 含义 |
+|---|---|
+| 类型 | 「赠送」：按原价付款，到账 = 充值数量 + 赠送；「折扣」：付「原价 × 折扣率」，到账和原价一样 |
+| 最低金额（折扣）/ 充值（赠送） | 同一个门槛：折扣优惠的这一栏叫「最低金额」，赠送优惠的叫「充值」（「充 A 得 B」里的 A）。整数，≥ 1。充值数量 ≥ 它就能用（是门槛，不是只限这一档） |
+| 最高金额 | `0` = 不限；和最低金额相同 = 只限这一档 |
+| 到账（赠送） | 「充 A 得 B」里的 B，必须大于「充值」A，最多 2 位小数。保存的是赠送 B − A：固定数量，不随充值数量变大，也不乘充值分组倍率。赠送换算成额度（货币显示时 × `QuotaPerUnit`，Tokens 显示时按 token 四舍五入）后必须在 1 到 9,007,199,254,740,991 之间，对话框里就会提示，例如 Tokens 显示时「充 1000 得 1000.4」的赠送只有 0.4 个 token，会被拒绝 |
+| 折扣率（折扣） | 用户实际支付的比例，大于 0、小于 1，最多 4 位小数：`0.8` = 8 折 |
+| 每人限一次 | 每个用户只能用到一次；以前充值过的用户也能用这一次 |
+| 新用户专享 | 只给从没有成功充值过的用户。易支付、Stripe、Creem、Waffo、Waffo Pancake 的订单和管理员补单都算充值过；订阅套餐、兑换码、后台加额度、签到和邀请奖励不算 |
+
+**金额的单位：** 最低金额（赠送优惠里叫「充值」）、最高金额和「得 B」的 B，与「支付网关」里的「充值金额选项」「充值金额折扣」是同一个单位，也就是用户在钱包里填的「充值数量」：额度显示方式为美元、人民币或自定义货币时，1 = 1 个单位的额度（`QuotaPerUnit`，默认 500000，也就是 $1 的额度）；显示方式为 Tokens 时，1 = 1 token。**人民币显示时它不是元**：钱包把档位显示为「充值数量 × 汇率」，实际收款是「充值数量 × 充值价格」。按「充值金额选项」里的数字来设门槛即可，例如选项是 10、50、100、500，门槛就填 10、50、100、500。
+
+**示例：**
+
+1. **充 10 得 11**（充值数量 ≥ 10 都送 1）：新建活动，填名称和起止时间，添加优惠：类型「赠送」、充值 `10`、最高金额 `0`、到账 `11`，保存活动。
+2. **充 50 得 55、充 100 得 110、充 500 得 575**：在同一个活动里加三个赠送优惠（充值 `50` / `100` / `500`，到账 `55` / `110` / `575`）。按门槛匹配，只取最划算的一个：充 60 送 5，充 150 送 10，充 500 送 75。
+3. **首充 8 折**：添加折扣优惠，最低金额 `1`、最高金额 `0`、折扣率 `0.8`，再按想要的「首充」选开关：
+   - 打开「新用户专享」：只有从没充值成功过的用户的第一笔打 8 折；
+   - 打开「每人限一次」：活动期间每个用户的第一笔打 8 折，以前充值过的用户也有一次。
+4. **某档首充折扣**（例如 100 这一档每人第一次 8 折，用过就没有了）：添加折扣优惠，最低金额 `100`、最高金额 `100`、折扣率 `0.8`，打开「每人限一次」。用过之后再充 100 按原价（或其它适用的优惠）。
+
+**一笔充值只用一个优惠，选对用户最划算的：** 所有进行中、符合条件的活动优惠，加上「充值金额折扣」里这个金额的永久折扣（只在 0 < 折扣 < 1 时参与），比较「对用户值多少」，只用最大的一个，不叠加：
+
+- 值多少（按充值数量的单位，精确小数比较）：赠送 = 赠送的数量；折扣 = 充值数量 × (1 − 折扣率)；永久折扣 = 充值数量 × (1 − 折扣)。
+- 一样多时：不带限制的优先（不把「每人限一次」「新用户专享」浪费在打平上），然后活动优惠优先于永久折扣，然后按活动在列表里的顺序、优惠在活动里的顺序。
+- 例：「充值金额折扣」里 100 是 `0.88`（省 12），活动里有「充 100 得 112」（送 12）：打平，用活动的赠送。300 是 `0.9`（省 30），活动里有「充 300 得 330、每人限一次」：打平，用永久折扣，限一次的优惠留着。
+- 永久折扣胜出、或者没有可用的活动优惠时，价格和以前完全一样。
+
+**用户看到什么：**
+
+- 钱包页：每个进行中的活动一条横幅（名称、结束时间及其 UTC 偏移、优惠）；每个预设档位标出会用到的优惠（「送 X」或「X 折」，没有活动优惠时照旧显示永久折扣）；横幅里用过的「每人限一次」优惠标「已使用」并变灰，「新用户专享」的优惠对老用户变灰。只有 Stripe 一种按金额充值的方式时，横幅不列折扣优惠（Stripe 上用不了），只有折扣优惠的活动不显示。
+- 有进行中的活动时，用户切回钱包页（例如在新标签页付完款回来）或页面上最早结束的活动到点时，钱包页重新读取活动和用户的使用情况并重新报价，不用手动刷新。
+- 选好金额后：报价和支付确认框显示实付、到账、其中赠送和活动名称；用了活动折扣时显示原价并划掉，不再显示永久折扣。
+- 账单记录（用户自己的和管理员看的同一个对话框）：订单带活动名、优惠和状态（已生效 / 未生效：已使用过 / 未生效：非新用户；还没付款的订单显示「支付后确认」）。
+- 充值日志：原来那一句后面多一段，例如「活动「双十二」：含赠送 …」「活动「首充」：8 折」，没生效时写明原因。
+
+**哪些支付方式：**
+
+- 易支付、Waffo、Waffo Pancake：折扣和赠送都用，报价就是实际收款金额。
+- Stripe：只用赠送。Stripe 按后台配置的 Stripe 价格 × 数量收款，服务器没法让它少收，所以折扣优惠和永久折扣在 Stripe 上不参与选择（Stripe 报价里的永久折扣和以前一样只是显示）；赠送的额度和报价里显示的一致。
+- 不参与：Creem（固定商品）、订阅套餐（任何支付方式）、兑换码、后台加减额度、用余额购买、签到和邀请奖励。
+- 低于某个支付方式最低充值的金额照旧被拒绝，不因活动放宽。
+
+**下单、未付款的订单和并发：**
+
+- 下单时服务器重新选一次优惠（不信任页面上显示的），把选中的优惠记在订单上（活动名、优惠、折扣率或赠送额度、限制）。之后改活动、关活动、删活动都不影响这张订单：**活动期间下的单，活动结束后才付款也照样有优惠**（易支付的订单没有过期时间）。
+- 到账时再查一次：「每人限一次」的优惠已经在这个用户的另一笔成功订单上用过，或者「新用户专享」的用户已经有了另一笔成功充值，这笔订单的优惠**不生效**：赠送不发，只到账充值数量；折扣订单按实付的钱在原价下能买到的额度到账（充值数量对应的额度 × 折扣率，向下取整，至少 1），折扣不会给第二次。充值日志写明未生效和原因，账单记录显示「未生效」。
+- 并发：付款前对同一个「每人限一次」优惠下了两笔单，两笔都显示有优惠；先到账的那笔生效，后到账的那笔按上一条处理。到账时先锁订单再锁用户，多个节点同时收到回调也只会生效一次。
+- 管理员在充值记录里「补单」时，和支付回调一样处理优惠。
+- 赠送额度和充值数量一起受钱包上限约束：报价和下单前的检查已经算上赠送，超出上限的会被拒绝。
+
+**累计充值不含赠送：** 分组准入（第八节）、签到的付费用户和邀请奖励门槛（第十六节）、邀请防刷里「充值过」的判断，都只按订单的充值数量或支付金额算，赠送的额度不计入；折扣订单按充值数量计入。
+
+**修改与重跑：** 编辑活动会保留活动和优惠的 id，已经用过「每人限一次」优惠的用户仍然算用过。想让所有人再用一次，请新建一个活动，不要改旧活动。删除活动不会删掉订单上的记录。
+
+**多节点：** 设置最多 `SYNC_FREQUENCY` 秒后同步到其它节点，这期间一个节点上的报价可能和另一个节点下的单不同；收款和到账以下单的节点选中、记在订单上的优惠为准。
+
+**检查：**
+
+- 充值信息 `GET /api/user/topup/info`：已确认支付合规且有进行中的活动时多返回 `promotions`，每个优惠带 `user_status`（`available` / `used` / `not_new`）；否则响应和以前一样。
+- 四个报价接口 `POST /api/user/amount`、`/api/user/stripe/amount`、`/api/user/waffo/amount`、`/api/user/waffo-pancake/amount`：用了活动优惠时多返回 `promotion`（活动、优惠、`bonus_quota`、原价 `regular_money`），`data` 仍是实付金额；没用活动优惠时和以前一样。
+- 服务器日志（`DEFAULT_LANGUAGE=zh-CN`）：`充值活动已生效 trade_no=… user_id=… offer_id=… kind=… bonus_quota=…`、`充值活动未生效 trade_no=… reason=forfeited_used`（或 `forfeited_not_new`）。
+- 数据库 `top_ups.promotion_status`：`pending`（还没到账）、`applied`、`forfeited_used`、`forfeited_not_new`；没有活动的订单为空。
+
+**升级：** `top_ups` 表加 9 列（`promotion_activity_id`、`promotion_offer_id`、`promotion_name`、`promotion_kind`、`promotion_rate_bp`、`promotion_bonus_quota`、`promotion_once_per_user`、`promotion_new_users_only`、`promotion_status`），都是 NOT NULL 带默认值，启动时自动加：MySQL / PostgreSQL 用一条 `ALTER TABLE` 加齐（MySQL 5.7、PostgreSQL 10 及以下会因此重写一次 `top_ups` 表，表很大时这次启动慢一些），SQLite 由 AutoMigrate 加；第二次启动不再改表。照常先备份数据库。新设置项 `payment_setting.topup_promotions` 默认 `[]`：没有配置活动时，价格、报价、充值信息和到账都和以前一样，也不多查数据库。
+
+**回滚：** 旧版本不认识新列和 `payment_setting.topup_promotions`（选项表里多一行，不影响）。回滚前最好先关掉所有活动，并等用了活动的未付款订单付完或作废：回滚后旧版本把它们当普通订单——赠送订单只到账充值数量（不发赠送），折扣订单按充值数量到账（折扣照给，不再检查「每人限一次」「新用户专享」）。这些订单的 `promotion_status` 停在 `pending`，以后再升级回来也不算「用过」。

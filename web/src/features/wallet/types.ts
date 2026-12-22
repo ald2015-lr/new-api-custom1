@@ -34,7 +34,13 @@ export interface ApiResponse<T = unknown> {
  */
 export type TopupInfoResponse = ApiResponse<TopupInfo>
 export type RedemptionResponse = ApiResponse<number>
-export type AmountResponse = ApiResponse<string>
+/**
+ * A quote endpoint's answer: `data` is the money to pay, formatted by the
+ * server. `promotion` is present only when an activity offer applies.
+ */
+export type AmountResponse = ApiResponse<string> & {
+  promotion?: TopupPromotionQuote
+}
 export type PaymentResponse = ApiResponse<Record<string, unknown>> & {
   url?: string
 }
@@ -156,7 +162,84 @@ export interface TopupInfo {
   payment_compliance_confirmed?: boolean
   /** Current compliance terms version */
   payment_compliance_terms_version?: string
+  /**
+   * Live top-up promotions with the user's status per offer. Present only
+   * when at least one activity is live.
+   */
+  promotions?: TopupPromotionActivity[]
 }
+
+// ============================================================================
+// Top-up promotions (充值活动)
+// ============================================================================
+
+/**
+ * `discount`: pay `rate` × the regular price for the regular credit.
+ * `bonus`: pay the regular price and get `bonus` more on top.
+ */
+export type TopupPromotionKind = 'discount' | 'bonus'
+
+/**
+ * Whether the signed-in user can still get an offer: `used` for a once-only
+ * offer already applied to one of their top-ups, `not_new` for a new-users
+ * offer when they have topped up before.
+ */
+export type TopupPromotionUserStatus = 'available' | 'used' | 'not_new'
+
+/**
+ * An offer of a promotion. Amounts are in the top-up amount unit, the same
+ * unit as the preset amounts.
+ */
+export interface TopupPromotionOffer {
+  id: string
+  kind: TopupPromotionKind
+  /** Applies to amounts >= min_amount */
+  min_amount: number
+  /** 0 = no upper bound */
+  max_amount: number
+  /** Pay rate of a discount, 0 < rate < 1 (0.8 = 20% off); 0 for a bonus */
+  rate: number
+  /** Extra amount of a bonus; 0 for a discount */
+  bonus: number
+  once_per_user: boolean
+  new_users_only: boolean
+  user_status?: TopupPromotionUserStatus
+}
+
+/** A promotion (活动) with its offers. Times are unix seconds, 0 = open. */
+export interface TopupPromotionActivity {
+  id: string
+  name: string
+  enabled: boolean
+  starts_at: number
+  ends_at: number
+  offers: TopupPromotionOffer[]
+}
+
+/** The activity offer a quote applies (quote endpoints' `promotion`). */
+export interface TopupPromotionQuote {
+  activity_id: string
+  activity_name: string
+  offer_id: string
+  kind: TopupPromotionKind
+  rate: number
+  bonus: number
+  /** The bonus in quota units */
+  bonus_quota: number
+  once_per_user: boolean
+  new_users_only: boolean
+  /** Unix seconds; 0 = no end */
+  ends_at: number
+  /** The price without the offer, formatted like the quote's `data` */
+  regular_money: string
+}
+
+/** What happened to the promotion of an order */
+export type TopupPromotionStatus =
+  | 'pending'
+  | 'applied'
+  | 'forfeited_used'
+  | 'forfeited_not_new'
 
 /**
  * Preset amount option with optional discount
@@ -271,6 +354,16 @@ export interface TopupRecord {
   complete_time?: number
   /** Payment status */
   status: TopupStatus
+  /** The promotion snapshot of the order; absent when it had none */
+  promotion_activity_id?: string
+  promotion_offer_id?: string
+  promotion_name?: string
+  promotion_kind?: TopupPromotionKind
+  /** Pay rate of a discount in basis points (8000 = 0.8) */
+  promotion_rate_bp?: number
+  /** Bonus in quota units */
+  promotion_bonus_quota?: number
+  promotion_status?: TopupPromotionStatus
 }
 
 /**
