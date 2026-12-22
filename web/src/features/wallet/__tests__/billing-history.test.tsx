@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
@@ -45,30 +45,36 @@ const deputy = viewer('deputy', { read: false, write: false })
 const customAdmin = viewer('admin', { read: false, write: false })
 const admin = viewer('admin', { read: true, write: true })
 
-function renderHistory(user: AuthUser) {
+const PENDING_ORDER = {
+  id: 1,
+  user_id: 9,
+  status: 'pending',
+  amount: 10,
+  money: 10,
+  trade_no: 'order-pending',
+  payment_method: 'stripe',
+  create_time: 1,
+}
+
+function renderHistory(
+  user: AuthUser,
+  items: Array<Record<string, unknown>> = [PENDING_ORDER]
+) {
   useAuthStore.getState().auth.setUser(user)
   const get = vi.spyOn(api, 'get').mockResolvedValue({
     data: {
       success: true,
-      data: {
-        total: 1,
-        items: [
-          {
-            id: 1,
-            user_id: 9,
-            status: 'pending',
-            amount: 10,
-            money: 10,
-            trade_no: 'order-pending',
-            payment_method: 'stripe',
-            create_time: 1,
-          },
-        ],
-      },
+      data: { total: items.length, items },
     },
   })
   render(<BillingHistoryDialog open onOpenChange={vi.fn()} />)
   return get
+}
+
+/** The billing history dialog once the order `tradeNo` is listed. */
+async function historyWith(tradeNo: string) {
+  await screen.findByText(tradeNo)
+  return screen.getByRole('dialog')
 }
 
 function requestedUrls(get: ReturnType<typeof renderHistory>) {
@@ -132,4 +138,73 @@ it('an admin who may view but not complete orders sees every order without Compl
   expect(
     screen.queryByRole('button', { name: 'Complete Order' })
   ).not.toBeInTheDocument()
+})
+
+describe('orders with a top-up promotion', () => {
+  it('a paid bonus order shows the promotion name, its bonus and Applied', async () => {
+    renderHistory(deputy, [
+      {
+        ...PENDING_ORDER,
+        status: 'success',
+        amount: 50,
+        money: 50,
+        trade_no: 'order-bonus',
+        promotion_name: 'Double 12',
+        promotion_kind: 'bonus',
+        promotion_bonus_quota: 2500000,
+        promotion_status: 'applied',
+      },
+    ])
+
+    const dialog = await historyWith('order-bonus')
+    expect(within(dialog).getByText('Promotion')).toBeVisible()
+    expect(within(dialog).getByText('Double 12')).toBeVisible()
+    expect(within(dialog).getByText('Promo +$5')).toBeVisible()
+    expect(within(dialog).getByText('Applied')).toBeVisible()
+  })
+
+  it('a discount order whose offer was already used shows the percent off and why it was not applied', async () => {
+    renderHistory(deputy, [
+      {
+        ...PENDING_ORDER,
+        status: 'success',
+        trade_no: 'order-discount',
+        promotion_name: 'Tier 200 once',
+        promotion_kind: 'discount',
+        promotion_rate_bp: 8500,
+        promotion_status: 'forfeited_used',
+      },
+    ])
+
+    const dialog = await historyWith('order-discount')
+    expect(within(dialog).getByText('Promo 15% off')).toBeVisible()
+    expect(within(dialog).getByText('Not applied: already used')).toBeVisible()
+  })
+
+  it('an expired order with an unchecked promotion shows no promotion status', async () => {
+    renderHistory(deputy, [
+      {
+        ...PENDING_ORDER,
+        status: 'expired',
+        trade_no: 'order-expired',
+        promotion_name: 'Double 12',
+        promotion_kind: 'bonus',
+        promotion_bonus_quota: 500000,
+        promotion_status: 'pending',
+      },
+    ])
+
+    const dialog = await historyWith('order-expired')
+    expect(within(dialog).getByText('Double 12')).toBeVisible()
+    expect(
+      within(dialog).queryByText('Checked when paid')
+    ).not.toBeInTheDocument()
+  })
+
+  it('an order without a promotion shows no promotion row', async () => {
+    renderHistory(deputy)
+
+    const dialog = await historyWith('order-pending')
+    expect(within(dialog).queryByText('Promotion')).not.toBeInTheDocument()
+  })
 })

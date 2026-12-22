@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { Gift, ExternalLink, Loader2, Receipt, WalletCards } from 'lucide-react'
 import { useState, useEffect } from 'react'
-import { Trans, useTranslation } from 'react-i18next'
+import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -34,24 +34,26 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { formatNumber } from '@/lib/format'
-import { cn } from '@/lib/utils'
 
 import {
   formatCurrency,
-  getDiscountLabel,
   getPaymentIcon,
   getMinTopupAmount,
-  calculatePresetPricing,
+  getPresetPromotionProvider,
+  selectTopupPromotion,
 } from '../lib'
 import type {
   PaymentMethod,
   PresetAmount,
   TopupInfo,
   CreemProduct,
+  TopupPromotionQuote,
   WaffoPayMethod,
 } from '../types'
 import { CreemProductsSection } from './creem-products-section'
+import { PresetAmountButton } from './preset-amount-button'
+import { PromotionQuoteDetails } from './promotion-quote-details'
+import { TopupPromotionsBanner } from './topup-promotions-banner'
 
 interface RechargeFormCardProps {
   topupInfo: TopupInfo | null
@@ -61,6 +63,8 @@ interface RechargeFormCardProps {
   topupAmount: number
   onTopupAmountChange: (amount: number) => void
   paymentAmount: number
+  /** The activity offer the current quote applies, if any */
+  paymentPromotion?: TopupPromotionQuote | null
   calculating: boolean
   onPaymentMethodSelect: (method: PaymentMethod) => void
   paymentLoading: string | null
@@ -91,6 +95,7 @@ export function RechargeFormCard({
   topupAmount,
   onTopupAmountChange,
   paymentAmount,
+  paymentPromotion,
   calculating,
   onPaymentMethodSelect,
   paymentLoading,
@@ -142,6 +147,9 @@ export function RechargeFormCard({
     Array.isArray(waffoPayMethods) && waffoPayMethods.length > 0
   const minTopup = getMinTopupAmount(topupInfo)
   const redemptionEnabled = topupInfo?.enable_redemption !== false
+  const promotions = topupInfo?.promotions ?? []
+  const presetPromotionProvider = getPresetPromotionProvider(topupInfo)
+  const now = Date.now() / 1000
 
   if (loading) {
     return (
@@ -221,72 +229,44 @@ export function RechargeFormCard({
         <div className='space-y-4 sm:space-y-6'>
           {hasConfigurableTopup && (
             <>
+              {promotions.length > 0 && (
+                <TopupPromotionsBanner
+                  activities={promotions}
+                  usdExchangeRate={usdExchangeRate}
+                />
+              )}
               {presetAmounts.length > 0 && (
                 <div className='space-y-2.5 sm:space-y-3'>
                   <Label className='text-muted-foreground text-xs font-medium tracking-wider uppercase'>
                     {t('Amount')}
                   </Label>
                   <div className='grid grid-cols-2 gap-1.5 sm:gap-3 md:grid-cols-4'>
-                    {presetAmounts.map((preset) => {
-                      const discount =
-                        preset.discount ||
-                        topupInfo?.discount?.[preset.value] ||
-                        1.0
-                      const {
-                        displayValue,
-                        actualPrice,
-                        savedAmount,
-                        hasDiscount,
-                      } = calculatePresetPricing(
-                        preset.value,
-                        priceRatio,
-                        discount,
-                        usdExchangeRate
-                      )
-                      return (
-                        <Button
-                          key={preset.value}
-                          variant='outline'
-                          className={cn(
-                            'flex min-h-16 flex-col items-start rounded-lg px-3 py-2.5 text-left whitespace-normal sm:min-h-[72px] sm:p-4',
-                            selectedPreset === preset.value
-                              ? 'border-foreground bg-foreground/5 dark:border-foreground dark:bg-foreground/10'
-                              : 'border-muted'
-                          )}
-                          onClick={() => onSelectPreset(preset)}
-                        >
-                          <div className='flex w-full items-center justify-between'>
-                            <div className='text-base font-semibold sm:text-lg'>
-                              {formatNumber(displayValue)}
-                            </div>
-                            {hasDiscount && (
-                              <div className='text-xs font-medium text-green-600'>
-                                {getDiscountLabel(discount, t)}
-                              </div>
-                            )}
-                          </div>
-                          <div className='text-muted-foreground mt-1.5 w-full text-xs sm:mt-2'>
-                            {hasDiscount && savedAmount > 0 ? (
-                              <Trans
-                                t={t}
-                                i18nKey='Pay {{amount}} <savings>• Save {{saved}}</savings>'
-                                values={{
-                                  amount: formatCurrency(actualPrice),
-                                  saved: formatCurrency(savedAmount),
-                                }}
-                                components={{
-                                  savings: <span className='text-green-600' />,
-                                }}
-                              />
-                            ) : (
-                              t('Pay {{amount}}', {
-                                amount: formatCurrency(actualPrice),
+                    {presetAmounts.map((preset) => (
+                      <PresetAmountButton
+                        key={preset.value}
+                        preset={preset}
+                        selected={selectedPreset === preset.value}
+                        onSelect={onSelectPreset}
+                        discount={
+                          preset.discount ||
+                          topupInfo?.discount?.[preset.value] ||
+                          1.0
+                        }
+                        promotion={
+                          promotions.length > 0
+                            ? selectTopupPromotion({
+                                activities: promotions,
+                                amount: preset.value,
+                                provider: presetPromotionProvider,
+                                now,
+                                amountDiscount: topupInfo?.discount ?? {},
                               })
-                            )}
-                          </div>
-                        </Button>
-                      )
-                    })}
+                            : null
+                        }
+                        priceRatio={priceRatio}
+                        usdExchangeRate={usdExchangeRate}
+                      />
+                    ))}
                   </div>
                 </div>
               )}
@@ -321,6 +301,14 @@ export function RechargeFormCard({
                     )}
                   </div>
                 </div>
+                {paymentPromotion && !calculating && (
+                  <PromotionQuoteDetails
+                    promotion={paymentPromotion}
+                    topupAmount={topupAmount}
+                    usdExchangeRate={usdExchangeRate}
+                    className='bg-muted/30 rounded-md border px-3 py-2'
+                  />
+                )}
               </div>
 
               <div className='space-y-2.5 sm:space-y-3'>

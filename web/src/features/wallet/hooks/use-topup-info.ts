@@ -25,6 +25,7 @@ import {
   generatePresetAmounts,
   mergePresetAmounts,
   getMinTopupAmount,
+  parseTopupPromotions,
 } from '../lib'
 import type {
   TopupInfo,
@@ -193,6 +194,7 @@ export function useTopupInfo() {
         waffo_pay_methods: parseWaffoPayMethods(
           response.data.waffo_pay_methods
         ),
+        promotions: parseTopupPromotions(response.data.promotions),
       }
 
       setTopupInfo(processedData)

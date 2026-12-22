@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import i18next from 'i18next'
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
@@ -35,9 +35,14 @@ import {
   isStripePayment,
   isWaffoPayment,
   isWaffoPancakePayment,
+  parsePromotionQuote,
   submitPaymentForm,
 } from '../lib'
-import type { AmountRequest, AmountResponse } from '../types'
+import type {
+  AmountRequest,
+  AmountResponse,
+  TopupPromotionQuote,
+} from '../types'
 
 // ============================================================================
 // Payment Hook
@@ -59,11 +64,22 @@ const defaultPaymentAmountCalculators: PaymentAmountCalculators = {
   waffoPancake: calculateWaffoPancakeAmount,
 }
 
-export async function requestPaymentAmount(
+/**
+ * What the server quotes for a top-up: the money to pay and, when an activity
+ * offer applies, that offer.
+ */
+export type PaymentQuote = {
+  amount: number
+  promotion: TopupPromotionQuote | null
+}
+
+const EMPTY_QUOTE: PaymentQuote = { amount: 0, promotion: null }
+
+export async function requestPaymentQuote(
   topupAmount: number,
   paymentType: string,
   calculators: PaymentAmountCalculators = defaultPaymentAmountCalculators
-): Promise<number> {
+): Promise<PaymentQuote> {
   let calculator = calculators.regular
   if (isStripePayment(paymentType)) {
     calculator = calculators.stripe
@@ -75,34 +91,39 @@ export async function requestPaymentAmount(
 
   const response = await calculator({ amount: topupAmount })
   if (!isApiSuccess(response) || !response.data) {
-    return 0
+    return EMPTY_QUOTE
   }
 
-  return Number.parseFloat(response.data)
+  return {
+    amount: Number.parseFloat(response.data),
+    promotion: parsePromotionQuote(response.promotion),
+  }
 }
 
 export function usePayment() {
-  const [amount, setAmount] = useState<number>(0)
+  const [quote, setQuote] = useState<PaymentQuote>(EMPTY_QUOTE)
   const [calculating, setCalculating] = useState(false)
   const [processing, setProcessing] = useState(false)
+  // Typing an amount asks for a quote per keystroke; only the newest answer
+  // may set the price and offer shown for the amount in the field.
+  const latestQuoteRequest = useRef(0)
 
   // Calculate payment amount
   const calculatePaymentAmount = useCallback(
     async (topupAmount: number, paymentType: string) => {
+      const request = ++latestQuoteRequest.current
+      let next = EMPTY_QUOTE
       try {
         setCalculating(true)
-        const calculatedAmount = await requestPaymentAmount(
-          topupAmount,
-          paymentType
-        )
-        setAmount(calculatedAmount)
-        return calculatedAmount
+        next = await requestPaymentQuote(topupAmount, paymentType)
       } catch {
-        setAmount(0)
-        return 0
-      } finally {
+        next = EMPTY_QUOTE
+      }
+      if (request === latestQuoteRequest.current) {
+        setQuote(next)
         setCalculating(false)
       }
+      return next.amount
     },
     []
   )
@@ -160,11 +181,11 @@ export function usePayment() {
   )
 
   return {
-    amount,
+    amount: quote.amount,
+    promotion: quote.promotion,
     calculating,
     processing,
     calculatePaymentAmount,
     processPayment,
-    setAmount,
   }
 }
