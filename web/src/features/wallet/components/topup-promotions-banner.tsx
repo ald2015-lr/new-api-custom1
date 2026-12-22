@@ -91,10 +91,12 @@ export function TopupPromotionsBanner(props: TopupPromotionsBannerProps) {
                     key={offer.id}
                     className={cn(
                       'flex flex-wrap items-center gap-x-2 gap-y-1',
-                      (used || notNew) && 'opacity-60'
+                      notNew && 'opacity-60'
                     )}
                   >
-                    <span className='text-foreground'>
+                    <span
+                      className={cn('text-foreground', used && 'opacity-60')}
+                    >
                       {getPromotionRangeLabel(
                         t,
                         offer,
@@ -102,7 +104,12 @@ export function TopupPromotionsBanner(props: TopupPromotionsBannerProps) {
                         locale
                       )}
                     </span>
-                    <span className='text-success font-medium'>
+                    <span
+                      className={cn(
+                        'text-success font-medium',
+                        used && 'opacity-60'
+                      )}
+                    >
                       {getPromotionOfferLabel(
                         t,
                         offer,
