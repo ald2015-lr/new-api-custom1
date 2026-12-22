@@ -20,7 +20,6 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import z from 'zod'
 
 import { Pricing } from '@/features/pricing'
-import { pricingQueryOptions } from '@/features/pricing/api'
 import { getModuleAccessForPageGuard } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -56,19 +55,6 @@ export const Route = createFileRoute('/pricing/')({
         })
       }
     }
-  },
-  // Start the pricing request while the page's code downloads; the page's
-  // query joins it. Only when the page is opened: not for a preload on hover,
-  // nor again when the filters in the URL change. A failure before the page
-  // mounts is not shown: the page then fetches again and reports its own
-  // failure. A page that mounts while the request is in flight waits for it
-  // and reports its failure once.
-  loader: ({ context, cause }) => {
-    if (cause !== 'enter') return
-    void context.queryClient.prefetchQuery({
-      ...pricingQueryOptions,
-      meta: { ...pricingQueryOptions.meta, errorToast: false },
-    })
   },
   component: Pricing,
 })

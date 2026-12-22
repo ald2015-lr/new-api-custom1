@@ -20,7 +20,7 @@ import i18n, { type ResourceLanguage } from 'i18next'
 import LanguageDetector from 'i18next-browser-languagedetector'
 import { initReactI18next } from 'react-i18next'
 
-import { LANGUAGE_DETECTION, SUPPORTED_LANGUAGES } from './languages'
+import { convertDetectedLanguage } from './languages'
 import en from './locales/en.json'
 
 type LocaleModule = { default: ResourceLanguage }
@@ -51,15 +51,20 @@ i18n
     resources: { en },
     partialBundledLanguages: true,
     fallbackLng: 'en',
-    supportedLngs: SUPPORTED_LANGUAGES,
+    supportedLngs: ['en', 'zhCN', 'fr', 'ru', 'ja', 'vi', 'zhTW'],
     load: 'currentOnly',
     nsSeparator: false, // Allow literal colons in keys (e.g., URLs, labels)
     debug: import.meta.env.DEV,
     interpolation: {
       escapeValue: false, // not needed for react as it escapes by default
     },
-    // Mirrored by the locale preload in index.html, see LANGUAGE_DETECTION.
-    detection: LANGUAGE_DETECTION,
+    detection: {
+      order: ['localStorage', 'navigator'],
+      caches: ['localStorage'],
+      // Browsers report `zh-CN`/`zh-TW`/`zh`; map them onto our `zhCN`/`zhTW`
+      // codes (non-Chinese codes pass through for normal supportedLngs matching).
+      convertDetectedLanguage,
+    },
   })
 
 /**
