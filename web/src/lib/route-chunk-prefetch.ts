@@ -18,26 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { AnyRoute, AnyRouter } from '@tanstack/react-router'
 
-import type { FileRoutesById } from '@/routeTree.gen'
-
-import { resolveLegacyRoute } from './legacy-route'
-import { getModuleAccess, type HeaderNavModule } from './nav-modules'
-import { hasSessionHint } from './session-hint'
-
-/** The layout route of the console pages, behind the session guard. */
-const CONSOLE_LAYOUT_ROUTE_ID = '/_authenticated' satisfies keyof FileRoutesById
-
-/**
- * The public pages behind a header-nav module switch (HeaderNavModules), by
- * route id. Their guards send the visitor home when the module is off, and to
- * sign-in when it requires an account and nobody is signed in.
- */
-const NAV_MODULE_PAGES: Partial<Record<string, HeaderNavModule>> = {
-  '/pricing/': 'pricing',
-  '/pricing/$modelId/': 'pricing',
-  '/rankings/': 'rankings',
-} satisfies Partial<Record<keyof FileRoutesById, HeaderNavModule>>
-
 /**
  * The routes whose code the page at `href` needs: every route its path
  * matches, layouts included. A section index route without a page of its own
@@ -74,49 +54,5 @@ export async function prefetchRouteChunks(
     )
   } catch {
     // Left to the navigation, see above.
-  }
-}
-
-/**
- * Download the code of the page the visit opened while the locale bundle
- * loads, instead of after the first render: the router itself asks for a
- * page's chunks only once the app has rendered and every guard of the page
- * has run. Same rules as prefetchRouteChunks (no guard, loader or request;
- * the router's own load reuses the downloads; never rejects). An old URL is
- * mapped to the page it now opens (`/console` -> `/dashboard`).
- *
- * A page the visitor will not see is skipped, as its code would only slow
- * down the page they end on: a console page when the server's session hint
- * is missing (that visitor is almost always sent to sign-in), and a page
- * behind a module switch (model square, rankings) when the last known status
- * says the module is off, or requires sign-in and the session hint is
- * missing. Without a known status (a first visit) the module's default
- * applies, open to everyone: waiting for /api/status would hold back the
- * page's code by a round trip on every site that keeps the default.
- */
-export async function prefetchBootRouteChunks(
-  router: AnyRouter
-): Promise<void> {
-  try {
-    const href = router.latestLocation.href
-    const target = resolveLegacyRoute(href) ?? href
-    const routes = routesForHref(router, target)
-    const signedIn = hasSessionHint()
-    if (
-      !signedIn &&
-      routes.some((route) => route.id === CONSOLE_LAYOUT_ROUTE_ID)
-    ) {
-      return
-    }
-    const navModule = routes
-      .map((route) => NAV_MODULE_PAGES[route.id])
-      .find((name) => name !== undefined)
-    if (navModule) {
-      const access = getModuleAccess(navModule)
-      if (!access.enabled || (access.requireAuth && !signedIn)) return
-    }
-    await prefetchRouteChunks(router, target)
-  } catch {
-    // Left to the navigation, see prefetchRouteChunks.
   }
 }

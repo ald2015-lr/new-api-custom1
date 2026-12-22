@@ -7,12 +7,7 @@ import { pluginTailwindcss } from '@rsbuild/plugin-tailwindcss'
 import { tanstackRouter } from '@tanstack/router-plugin/rspack'
 
 import { isConsoleChunk } from './scripts/console-chunks.mjs'
-import {
-  localeChunkUrls,
-  localePreloadScript,
-} from './scripts/locale-preload.mjs'
 import { slimTranslationSource } from './scripts/slim-locale.mjs'
-import { LANGUAGE_DETECTION, SUPPORTED_LANGUAGES } from './src/i18n/languages'
 import { BUILD_VERSION_META_NAME } from './src/lib/build-version-meta'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -35,32 +30,6 @@ const pluginSlimEnglishLocale: RsbuildPlugin = {
       { test: /[\\/]src[\\/]i18n[\\/]locales[\\/]en\.json$/ },
       ({ code }) => slimTranslationSource(code)
     )
-  },
-}
-
-// Production index.html starts downloading the visitor's locale chunk next to
-// the entry scripts instead of after them; see scripts/locale-preload.mjs.
-// The build fails when a locale chunk is missing or renamed.
-const pluginLocalePreload: RsbuildPlugin = {
-  name: 'newapi:locale-preload',
-  setup(api) {
-    api.modifyHTMLTags((tags, { compilation, assetPrefix }) => {
-      const files = localeChunkUrls(
-        compilation,
-        SUPPORTED_LANGUAGES.filter((code) => code !== 'en'),
-        assetPrefix
-      )
-      const script = localePreloadScript(
-        files,
-        SUPPORTED_LANGUAGES,
-        LANGUAGE_DETECTION.lookupLocalStorage
-      )
-      // After the entry scripts, which the browser then requests first.
-      return {
-        ...tags,
-        headTags: [...tags.headTags, { tag: 'script', children: script }],
-      }
-    })
   },
 }
 
@@ -88,7 +57,7 @@ export default defineConfig(({ envMode }) => {
     plugins: [
       pluginReact(),
       pluginTailwindcss({ optimize: false }),
-      ...(isProd ? [pluginSlimEnglishLocale, pluginLocalePreload] : []),
+      ...(isProd ? [pluginSlimEnglishLocale] : []),
     ],
     // Rsbuild 2: replaces deprecated `performance.chunkSplit` (RSPack 2 aligned)
     // React itself is in the preset's `lib-react` chunk.

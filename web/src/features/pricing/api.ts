@@ -16,14 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { queryOptions } from '@tanstack/react-query'
-
 import { api } from '@/lib/api'
 import { markServerErrorHandled } from '@/lib/handle-server-error'
-import {
-  getServerErrorStatus,
-  requireServerSuccess,
-} from '@/lib/server-error-message'
+import { getServerErrorStatus } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import type { PricingData } from './types'
@@ -56,17 +51,3 @@ export async function getPricing(): Promise<PricingData> {
     throw error
   }
 }
-
-/**
- * The model square's pricing query (`['pricing']`), shared by the page's
- * usePricingData and the `/pricing` route's loader, which starts it while the
- * page's code downloads.
- */
-export const pricingQueryOptions = queryOptions({
-  queryKey: ['pricing'],
-  queryFn: async () => requireServerSuccess(await getPricing()),
-  staleTime: 5 * 60 * 1000,
-  // The model square shows its own error with a retry instead of an empty
-  // list; other users of the prices show what they can without them.
-  meta: { errorPage: false },
-})
