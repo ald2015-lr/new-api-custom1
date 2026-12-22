@@ -264,7 +264,7 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBundle) {
 	c.Set("login_method", bundle.Session.LoginMethod)
 	model.UpdateUserLastLoginAt(user.Id)
-	service.WriteRefreshCookie(c, bundle.RefreshToken)
+	service.WriteRefreshCookie(c, bundle)
 	setAuthNoStore(c)
 	recordLoginAudit(user, c)
 	// Any completed login (password after two-factor verification, if any;

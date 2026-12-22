@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,16 +18,17 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestAuthLogoutRejectsRefreshCookieSessionMismatch(t *testing.T) {
+func setupAuthSessionUser(t *testing.T) *model.User {
+	t.Helper()
 	previousDB := model.DB
 	previousRedis := common.RedisEnabled
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.NoticePopupAck{}))
 	model.DB = db
 	common.RedisEnabled = false
-	common.SessionSecret = "auth-logout-mismatch-test-secret"
+	common.SessionSecret = "auth-session-test-secret"
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.RedisEnabled = previousRedis
@@ -34,10 +36,38 @@ func TestAuthLogoutRejectsRefreshCookieSessionMismatch(t *testing.T) {
 	})
 
 	user := &model.User{
-		Username: "logout-mismatch-user", Password: "unused", Role: common.RoleCommonUser,
+		Username: "auth-session-user", Password: "unused", Role: common.RoleCommonUser,
 		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
 	}
 	require.NoError(t, db.Create(user).Error)
+	return user
+}
+
+// postWithRefreshCookie sends handler a request that carries only the Refresh
+// Cookie, as a browser does when a page is opened.
+func postWithRefreshCookie(handler gin.HandlerFunc, refreshToken string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/user/auth", nil)
+	c.Request.AddCookie(&http.Cookie{Name: service.RefreshCookieName, Value: refreshToken})
+	handler(c)
+	return recorder
+}
+
+func responseCookie(t *testing.T, recorder *httptest.ResponseRecorder, name string) *http.Cookie {
+	t.Helper()
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == name {
+			return cookie
+		}
+	}
+	require.FailNow(t, "the response sets no cookie "+name)
+	return nil
+}
+
+func TestAuthLogoutRejectsRefreshCookieSessionMismatch(t *testing.T) {
+	user := setupAuthSessionUser(t)
 	sessionA, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "agent-a")
 	require.NoError(t, err)
 	sessionB, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "agent-b")
@@ -66,6 +96,65 @@ func TestAuthLogoutRejectsRefreshCookieSessionMismatch(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, model.UserSessionStatusActive, stored.Status)
 	}
+}
+
+func TestRefreshAuthKeepsTheCookieThroughLostResponsesAndDatabaseFailures(t *testing.T) {
+	user := setupAuthSessionUser(t)
+	login, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "agent")
+	require.NoError(t, err)
+	lost := postWithRefreshCookie(RefreshAuth, login.RefreshToken)
+	require.Equal(t, http.StatusOK, lost.Code, lost.Body.String())
+	successor := responseCookie(t, lost, service.RefreshCookieName).Value
+	require.NotEqual(t, login.RefreshToken, successor)
+
+	// The session has ten days left and the response above, issued an hour ago,
+	// never reached the browser.
+	const remaining = 10 * 24 * 3600
+	now := time.Now().Unix()
+	require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", login.Session.SID).
+		Updates(map[string]any{"previous_valid_until": now - 3600, "expires_at": now + remaining}).Error)
+
+	forcedErr := errors.New("forced database failure")
+	callbackName := "test:fail_refresh_session_lookup"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		_ = tx.AddError(forcedErr)
+	}))
+	failed := postWithRefreshCookie(RefreshAuth, login.RefreshToken)
+	require.NoError(t, model.DB.Callback().Query().Remove(callbackName))
+	assert.Equal(t, http.StatusInternalServerError, failed.Code)
+	assert.Contains(t, failed.Body.String(), "AUTH_INTERNAL_ERROR")
+	assert.NotContains(t, failed.Body.String(), forcedErr.Error())
+	assert.Empty(t, failed.Header().Values("Set-Cookie"), "a database failure must not clear a valid cookie")
+
+	recovered := postWithRefreshCookie(RefreshAuth, login.RefreshToken)
+	require.Equal(t, http.StatusOK, recovered.Code, recovered.Body.String())
+	cookie := responseCookie(t, recovered, service.RefreshCookieName)
+	assert.Equal(t, successor, cookie.Value)
+	assert.InDelta(t, remaining, cookie.MaxAge, 5, "the cookie ends with the session")
+	assert.True(t, cookie.HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
+	assert.Equal(t, cookie.MaxAge, responseCookie(t, recovered, service.SessionHintCookieName).MaxAge)
+}
+
+func TestAuthLogoutWithThePreviousRefreshTokenEndsTheSession(t *testing.T) {
+	user := setupAuthSessionUser(t)
+	login, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "agent")
+	require.NoError(t, err)
+	refreshed, _, err := service.RefreshLoginSession(login.RefreshToken, "", "127.0.0.1", "agent")
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", login.Session.SID).
+		Update("previous_valid_until", time.Now().Unix()-3600).Error)
+
+	loggedOut := postWithRefreshCookie(AuthLogout, login.RefreshToken)
+	assert.Equal(t, http.StatusOK, loggedOut.Code)
+	assert.Negative(t, responseCookie(t, loggedOut, service.RefreshCookieName).MaxAge)
+	stored, err := model.GetUserSessionBySID(login.Session.SID)
+	require.NoError(t, err)
+	assert.Equal(t, model.UserSessionStatusRevoked, stored.Status)
+	assert.Equal(t, "logout", stored.RevokedReason)
+	refused := postWithRefreshCookie(RefreshAuth, refreshed.RefreshToken)
+	assert.Equal(t, http.StatusUnauthorized, refused.Code)
+	assert.Contains(t, refused.Body.String(), "AUTH_SESSION_REVOKED")
 }
 
 func TestWriteAuthSessionErrorMapsSessionGrowthLimits(t *testing.T) {
