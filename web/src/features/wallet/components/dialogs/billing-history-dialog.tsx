@@ -45,15 +45,18 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { toIntlLocale } from '@/i18n/languages'
 import { formatCurrencyFromUSD } from '@/lib/currency'
-import { formatNumber } from '@/lib/format'
+import { formatNumber, formatQuota } from '@/lib/format'
 
 import { useBillingHistory } from '../../hooks/use-billing-history'
 import {
   getStatusConfig,
   getPaymentMethodName,
+  getPromotionStatusBadge,
   formatTimestamp,
 } from '../../lib/billing'
+import { promotionDiscountParams } from '../../lib/promotion'
 
 interface BillingHistoryDialogProps {
   open: boolean
@@ -64,7 +67,8 @@ export function BillingHistoryDialog({
   open,
   onOpenChange,
 }: BillingHistoryDialogProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const {
     records,
     total,
@@ -189,6 +193,21 @@ export function BillingHistoryDialog({
               <div className='space-y-3'>
                 {records.map((record) => {
                   const statusConfig = getStatusConfig(record.status)
+                  const promotionStatus = getPromotionStatusBadge(record, t)
+                  let promotionLabel = ''
+                  if (record.promotion_kind === 'discount') {
+                    promotionLabel = t(
+                      'Promo {{percent}}% off',
+                      promotionDiscountParams(
+                        record.promotion_rate_bp ?? 0,
+                        locale
+                      )
+                    )
+                  } else if (record.promotion_kind === 'bonus') {
+                    promotionLabel = t('Promo +{{amount}}', {
+                      amount: formatQuota(record.promotion_bonus_quota ?? 0),
+                    })
+                  }
                   return (
                     <div
                       key={record.id}
@@ -265,6 +284,27 @@ export function BillingHistoryDialog({
                           </div>
                         </div>
                       </div>
+
+                      {record.promotion_kind && (
+                        <div className='mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 border-t pt-3 text-sm'>
+                          <span className='text-muted-foreground text-xs'>
+                            {t('Promotion')}
+                          </span>
+                          <span className='font-medium break-words'>
+                            {record.promotion_name}
+                          </span>
+                          <span className='text-success font-medium'>
+                            {promotionLabel}
+                          </span>
+                          {promotionStatus && (
+                            <StatusBadge
+                              label={promotionStatus.label}
+                              variant={promotionStatus.variant}
+                              copyable={false}
+                            />
+                          )}
+                        </div>
+                      )}
 
                       {/* Admin Actions */}
                       {canCompleteOrders && record.status === 'pending' && (

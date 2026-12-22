@@ -58,15 +58,20 @@ func (*StripeAdaptor) RequestAmount(c *gin.Context, req *StripePayRequest) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	if rejectInvalidCreditedQuota(c, id, getStripeCreditedQuota(req.Amount, group)) {
+	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderStripe, common.GetTimestamp())
+	if err != nil {
+		paymentError(c, err)
 		return
 	}
-	payMoney := getStripePayMoney(float64(req.Amount), group)
+	if rejectInvalidCreditedQuota(c, id, getStripeCreditedQuota(req.Amount, group).Add(decimal.NewFromInt(int64(promotion.BonusQuota())))) {
+		return
+	}
+	payMoney := getStripePayMoney(float64(req.Amount), group, promotion.PayRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(payMoney, 'f', 2, 64)})
+	writeTopUpQuote(c, strconv.FormatFloat(payMoney, 'f', 2, 64), promotion, strconv.FormatFloat(getStripePayMoney(float64(req.Amount), group, 1), 'f', 2, 64))
 }
 
 func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
@@ -100,8 +105,15 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		return
 	}
 	chargedMoney := GetChargedAmount(float64(req.Amount), *user)
+	// Stripe takes bonus offers only: its charge is the configured Price ×
+	// quantity, which the server cannot lower.
+	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderStripe, common.GetTimestamp())
+	if err != nil {
+		paymentError(c, err)
+		return
+	}
 	if rejectInvalidCreditedQuota(c, id,
-		decimal.NewFromFloat(chargedMoney).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
+		decimal.NewFromFloat(chargedMoney).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Add(decimal.NewFromInt(int64(promotion.BonusQuota()))),
 	) {
 		return
 	}
@@ -126,6 +138,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
+	topUp.SetPromotion(promotion.Applied)
 	err = topUp.Insert()
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create top-up order user_id=%d trade_no=%s amount=%d error=%q", id, referenceId, req.Amount, err.Error()))
@@ -421,8 +434,10 @@ func getStripeCreditedQuota(amount int64, group string) decimal.Decimal {
 		Mul(decimal.NewFromFloat(common.QuotaPerUnit))
 }
 
-func getStripePayMoney(amount float64, group string) float64 {
-	originalAmount := amount
+// getStripePayMoney is the price a Stripe quote shows; payRate is the
+// resolved promotion pay rate (today's amount_discount factor without an
+// offer). Stripe itself charges the configured Price × quantity.
+func getStripePayMoney(amount float64, group string, payRate float64) float64 {
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		amount = amount / common.QuotaPerUnit
 	}
@@ -431,14 +446,7 @@ func getStripePayMoney(amount float64, group string) float64 {
 	if topupGroupRatio == 0 {
 		topupGroupRatio = 1
 	}
-	// apply optional preset discount by the original request amount (if configured), default 1.0
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
-		}
-	}
-	payMoney := amount * setting.StripeUnitPrice * topupGroupRatio * discount
+	payMoney := amount * setting.StripeUnitPrice * topupGroupRatio * payRate
 	return payMoney
 }
 

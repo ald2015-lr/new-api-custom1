@@ -258,6 +258,8 @@ func InitOptionMap() {
 	// 自动添加所有注册的模型配置
 	modelConfigs := config.GlobalConfig.ExportAllConfigs()
 	maps.Copy(common.OptionMap, modelConfigs)
+	// Loaded into its own snapshot (handleConfigUpdate), not a PaymentSetting field.
+	common.OptionMap[operation_setting.TopUpPromotionsOptionKey] = "[]"
 
 	common.OptionMapRWMutex.Unlock()
 	if err := LoadOptionsFromDatabase(); err != nil {
@@ -354,6 +356,9 @@ func validateOptionValue(key string, value string) error {
 	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
+	}
+	if key == operation_setting.TopUpPromotionsOptionKey {
+		return operation_setting.ValidateTopUpPromotionsOption(value)
 	}
 	if key == billing_setting.NovelAIPricingOptionKey {
 		return billing_setting.ValidateNovelAIPricingJSON(value)
@@ -877,6 +882,10 @@ func updateOptionMap(key string, value string) (err error) {
 func handleConfigUpdate(key, value string) bool {
 	if key == operation_setting.ToolPriceOptionKey {
 		operation_setting.LoadToolPricesFromJSONString(value)
+		return true
+	}
+	if key == operation_setting.TopUpPromotionsOptionKey {
+		operation_setting.LoadTopUpPromotions(value)
 		return true
 	}
 	if key == billing_setting.NovelAIPricingOptionKey {

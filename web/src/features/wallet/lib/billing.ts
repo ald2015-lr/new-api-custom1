@@ -16,10 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
+
 import type { StatusBadgeProps } from '@/components/status-badge'
 import { formatTimestampToDate } from '@/lib/format'
 
-import type { TopupStatus } from '../types'
+import type { TopupRecord, TopupStatus } from '../types'
 
 // ============================================================================
 // Billing Utility Functions
@@ -81,4 +83,31 @@ export function getPaymentMethodName(
  */
 export function formatTimestamp(timestamp: number): string {
   return formatTimestampToDate(timestamp)
+}
+
+/**
+ * Status badge of an order's promotion, or null when there is nothing to
+ * tell: an unpaid order that expired never had its promotion checked.
+ */
+export function getPromotionStatusBadge(
+  record: Pick<TopupRecord, 'status' | 'promotion_status'>,
+  t: TFunction
+): StatusConfig | null {
+  switch (record.promotion_status) {
+    case 'applied':
+      return { variant: 'success', label: t('Applied') }
+    case 'forfeited_used':
+      return { variant: 'warning', label: t('Not applied: already used') }
+    case 'forfeited_not_new':
+      return {
+        variant: 'warning',
+        label: t('Not applied: not a new user'),
+      }
+    case 'pending':
+      return record.status === 'pending'
+        ? { variant: 'neutral', label: t('Checked when paid') }
+        : null
+    default:
+      return null
+  }
 }

@@ -162,7 +162,8 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	return logs, err
 }
 
-func RecordLog(userId int, logType int, content *common.Message) {
+// RecordLog writes a log whose content is the given parts in order.
+func RecordLog(userId int, logType int, content ...*common.Message) {
 	if logType == LogTypeConsume && !common.LogConsumeEnabled {
 		return
 	}
@@ -173,7 +174,7 @@ func RecordLog(userId int, logType int, content *common.Message) {
 		Username:  username,
 		CreatedAt: common.GetTimestamp(),
 		Type:      logType,
-		Content:   other.setContent([]*common.Message{content}),
+		Content:   other.setContent(content),
 		Other:     other.JSONString(),
 	}
 	err := createLog(log)
@@ -286,7 +287,8 @@ func RecordOperationAuditLog(logUserId, actorRole int, content string, ip string
 	RecordAuditLog(c, AuditLog{UserId: logUserId, Username: username, ActorRole: actorRole, Category: category, Action: action, Content: content, Ip: ip, Status: status, Success: success, Other: other})
 }
 
-func RecordTopupLog(userId int, content *common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
+// RecordTopupLog writes a top-up log whose content is the given parts in order.
+func RecordTopupLog(userId int, content []*common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
 	username, _ := GetUsernameById(userId, false)
 	other := NewLogOther()
 	other.MergeAdmin(map[string]any{
@@ -302,7 +304,7 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 		Username:  username,
 		CreatedAt: common.GetTimestamp(),
 		Type:      LogTypeTopup,
-		Content:   other.setContent([]*common.Message{content}),
+		Content:   other.setContent(content),
 		Ip:        callerIp,
 		Other:     other.JSONString(),
 	}

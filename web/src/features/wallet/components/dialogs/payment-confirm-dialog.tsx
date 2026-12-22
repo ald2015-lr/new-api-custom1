@@ -34,7 +34,8 @@ import { formatLocalCurrencyAmount } from '@/lib/currency'
 
 import { DEFAULT_DISCOUNT_RATE } from '../../constants'
 import { formatCurrency, getPaymentIcon } from '../../lib'
-import type { PaymentMethod } from '../../types'
+import type { PaymentMethod, TopupPromotionQuote } from '../../types'
+import { PromotionQuoteDetails } from '../promotion-quote-details'
 
 interface PaymentConfirmDialogProps {
   open: boolean
@@ -46,6 +47,11 @@ interface PaymentConfirmDialogProps {
   calculating: boolean
   processing: boolean
   discountRate?: number
+  /**
+   * The activity offer the quote applies. It replaces the per-amount
+   * discount, which is then not shown.
+   */
+  promotion?: TopupPromotionQuote | null
   usdExchangeRate?: number
 }
 
@@ -59,11 +65,21 @@ export function PaymentConfirmDialog({
   calculating,
   processing,
   discountRate = DEFAULT_DISCOUNT_RATE,
+  promotion = null,
   usdExchangeRate = 1,
 }: PaymentConfirmDialogProps) {
   const { t } = useTranslation()
-  const hasDiscount = discountRate > 0 && discountRate < 1 && paymentAmount > 0
-  const originalAmount = hasDiscount ? paymentAmount / discountRate : 0
+  let originalAmount = 0
+  if (promotion) {
+    // The quote prices the regular amount itself; a bonus keeps the price.
+    const regularMoney = Number.parseFloat(promotion.regular_money)
+    if (promotion.kind === 'discount' && regularMoney > paymentAmount) {
+      originalAmount = regularMoney
+    }
+  } else if (discountRate > 0 && discountRate < 1 && paymentAmount > 0) {
+    originalAmount = paymentAmount / discountRate
+  }
+  const hasDiscount = originalAmount > 0
   const discountAmount = hasDiscount ? originalAmount - paymentAmount : 0
 
   return (
@@ -121,6 +137,15 @@ export function PaymentConfirmDialog({
                 </span>
               </div>
             </div>
+          )}
+
+          {promotion && !calculating && (
+            <PromotionQuoteDetails
+              promotion={promotion}
+              topupAmount={topupAmount}
+              usdExchangeRate={usdExchangeRate}
+              className='bg-muted/50 rounded-lg p-3'
+            />
           )}
 
           <div className='border-t pt-4'>
