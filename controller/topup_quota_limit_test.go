@@ -4,17 +4,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v81"
 	"gorm.io/gorm"
 )
 
@@ -200,4 +203,255 @@ func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
 
 	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"free":0}`))
 	assert.True(t, decimal.NewFromInt(500000).Equal(getStripeCreditedQuota(1, "free")))
+}
+
+const (
+	topUpPromotionTestUser = 42
+	// One live activity: 8 折 for new users from 10, and "top up 50, get 55".
+	topUpPromotionTestActivities = `[{"id":"aaaaaaaaaaaaaaa1","name":"Double 12","enabled":true,"starts_at":0,"ends_at":4102444800,"offers":[` +
+		`{"id":"bbbbbbbbbbbbbbb1","kind":"discount","min_amount":10,"max_amount":0,"rate":0.8,"bonus":0,"once_per_user":false,"new_users_only":true},` +
+		`{"id":"bbbbbbbbbbbbbbb2","kind":"bonus","min_amount":50,"max_amount":0,"rate":0,"bonus":5,"once_per_user":false,"new_users_only":false}]}]`
+)
+
+// setupTopUpPromotionTest gives user 42 (group default, no top-ups) a fresh
+// database, configures every amount-based gateway with fixed prices (Epay 7,
+// Stripe 8, Waffo and Waffo Pancake 1 per unit, no fee pass-through), and
+// loads the given promotions. Everything is restored afterwards.
+func setupTopUpPromotionTest(t *testing.T, promotions string) *gorm.DB {
+	t.Helper()
+	paymentSetting := operation_setting.GetPaymentSetting()
+	previous := struct {
+		quotaPerUnit                                              float64
+		displayType                                               string
+		price                                                     float64
+		payAddress, epayId, epayKey                               string
+		stripeSecret, stripePrice                                 string
+		stripeUnitPrice, waffoUnitPrice, pancakeUnitPrice         float64
+		waffoEnabled, pancakeFeePassThrough                       bool
+		waffoMinTopUp, pancakeMinTopUp                            int
+		pancakeMerchant, pancakeKey, pancakeProduct, pancakeStore string
+		complianceConfirmed                                       bool
+		complianceTermsVersion                                    string
+		amountDiscount                                            map[int]float64
+		topupGroupRatio                                           string
+		db                                                        *gorm.DB
+	}{
+		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType, operation_setting.Price,
+		operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey,
+		setting.StripeApiSecret, setting.StripePriceId,
+		setting.StripeUnitPrice, setting.WaffoUnitPrice, setting.WaffoPancakeUnitPrice,
+		setting.WaffoEnabled, setting.WaffoPancakeFeePassThrough,
+		setting.WaffoMinTopUp, setting.WaffoPancakeMinTopUp,
+		setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey, setting.WaffoPancakeProductID, setting.WaffoPancakeStoreID,
+		paymentSetting.ComplianceConfirmed, paymentSetting.ComplianceTermsVersion,
+		paymentSetting.AmountDiscount, common.TopupGroupRatio2JSONString(), model.DB,
+	}
+	t.Cleanup(func() {
+		common.QuotaPerUnit = previous.quotaPerUnit
+		operation_setting.GetGeneralSetting().QuotaDisplayType = previous.displayType
+		operation_setting.Price = previous.price
+		operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey = previous.payAddress, previous.epayId, previous.epayKey
+		setting.StripeApiSecret, setting.StripePriceId = previous.stripeSecret, previous.stripePrice
+		setting.StripeUnitPrice, setting.WaffoUnitPrice, setting.WaffoPancakeUnitPrice = previous.stripeUnitPrice, previous.waffoUnitPrice, previous.pancakeUnitPrice
+		setting.WaffoEnabled, setting.WaffoPancakeFeePassThrough = previous.waffoEnabled, previous.pancakeFeePassThrough
+		setting.WaffoMinTopUp, setting.WaffoPancakeMinTopUp = previous.waffoMinTopUp, previous.pancakeMinTopUp
+		setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey = previous.pancakeMerchant, previous.pancakeKey
+		setting.WaffoPancakeProductID, setting.WaffoPancakeStoreID = previous.pancakeProduct, previous.pancakeStore
+		paymentSetting.ComplianceConfirmed, paymentSetting.ComplianceTermsVersion = previous.complianceConfirmed, previous.complianceTermsVersion
+		paymentSetting.AmountDiscount = previous.amountDiscount
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(previous.topupGroupRatio))
+		operation_setting.LoadTopUpPromotions("[]")
+		model.DB = previous.db
+	})
+
+	common.QuotaPerUnit = 500000
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+	operation_setting.Price = 7
+	operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey = "https://pay.example.invalid", "1000", "synthetic-epay-key"
+	setting.StripeApiSecret, setting.StripePriceId = "sk_test_synthetic", "price_synthetic"
+	setting.StripeUnitPrice, setting.WaffoUnitPrice, setting.WaffoPancakeUnitPrice = 8, 1, 1
+	// Waffo has no API key, so its SDK refuses before any request; Pancake has
+	// no store, so the checkout session fails before any request. Both store
+	// the order first.
+	setting.WaffoEnabled, setting.WaffoPancakeFeePassThrough = true, false
+	setting.WaffoMinTopUp, setting.WaffoPancakeMinTopUp = 1, 1
+	setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey = "synthetic-merchant", "synthetic-key"
+	setting.WaffoPancakeProductID, setting.WaffoPancakeStoreID = "synthetic-product", ""
+	paymentSetting.ComplianceConfirmed, paymentSetting.ComplianceTermsVersion = true, operation_setting.CurrentComplianceTermsVersion
+	paymentSetting.AmountDiscount = map[int]float64{100: 0.9}
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
+	operation_setting.LoadTopUpPromotions(promotions)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}))
+	previousLogDB, previousMainType, previousLogType := model.LOG_DB, common.MainDatabaseType(), common.LogDatabaseType()
+	previousRedisEnabled := common.RedisEnabled
+	t.Cleanup(func() {
+		model.LOG_DB = previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		common.RedisEnabled = previousRedisEnabled
+		assert.NoError(t, sqlDB.Close())
+	})
+	common.RedisEnabled = false
+	model.DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	t.Setenv("LOG_SQL_DSN", "")
+	// Sets the dialect's column names (the users group column) as startup does.
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, db.Create(&model.User{Id: topUpPromotionTestUser, Username: "promo_user", Group: "default", Status: common.UserStatusEnabled}).Error)
+	return db
+}
+
+// topUpPromotionRequest runs a top-up handler for user 42.
+func topUpPromotionRequest(handler gin.HandlerFunc, method string, body string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", topUpPromotionTestUser)
+	ctx.Request = httptest.NewRequest(method, "/api/user/topup", strings.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	handler(ctx)
+	return recorder
+}
+
+// A quote and the order created from the same request agree: on Epay, Waffo
+// and Waffo Pancake the order stores the quoted pay money and the applied
+// offer; Stripe takes bonus offers only and stores money = amount × ratio.
+func TestTopUpPromotionQuoteMatchesOrder(t *testing.T) {
+	stripeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cs_test_synthetic","object":"checkout.session","url":"https://checkout.example.invalid/cs_test_synthetic"}`))
+	}))
+	t.Cleanup(stripeServer.Close)
+	stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{URL: stripe.String(stripeServer.URL), MaxNetworkRetries: stripe.Int64(0)}))
+	t.Cleanup(func() { stripe.SetBackend(stripe.APIBackend, nil) })
+
+	cases := []struct {
+		name           string
+		quote, pay     gin.HandlerFunc
+		payBody        string
+		wantData       string
+		wantRegular    string
+		wantOffer      string
+		wantRate       float64
+		wantRateBp     int
+		wantBonusQuota int
+		wantMoney      float64
+	}{
+		{name: "epay", quote: RequestAmount, pay: RequestEpay, payBody: `{"amount":100,"payment_method":"alipay"}`,
+			wantData: "560.00", wantRegular: "700.00", wantOffer: "bbbbbbbbbbbbbbb1", wantRate: 0.8, wantRateBp: 8000, wantMoney: 560},
+		{name: "waffo", quote: RequestWaffoAmount, pay: RequestWaffoPay, payBody: `{"amount":100}`,
+			wantData: "80.00", wantRegular: "100.00", wantOffer: "bbbbbbbbbbbbbbb1", wantRate: 0.8, wantRateBp: 8000, wantMoney: 80},
+		{name: "waffo pancake", quote: RequestWaffoPancakeAmount, pay: RequestWaffoPancakePay, payBody: `{"amount":100}`,
+			wantData: "80.00", wantRegular: "100.00", wantOffer: "bbbbbbbbbbbbbbb1", wantRate: 0.8, wantRateBp: 8000, wantMoney: 80},
+		{name: "stripe takes the bonus, not the bigger discount", quote: RequestStripeAmount, pay: RequestStripePay, payBody: `{"amount":100,"payment_method":"stripe"}`,
+			wantData: "800.00", wantRegular: "800.00", wantOffer: "bbbbbbbbbbbbbbb2", wantBonusQuota: 2_500_000, wantMoney: 100},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTopUpPromotionTest(t, topUpPromotionTestActivities)
+
+			recorder := topUpPromotionRequest(tc.quote, http.MethodPost, `{"amount":100}`)
+			var quote struct {
+				Message   string              `json:"message"`
+				Data      string              `json:"data"`
+				Promotion topUpPromotionQuote `json:"promotion"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &quote), recorder.Body.String())
+			require.Equal(t, "success", quote.Message, recorder.Body.String())
+			assert.Equal(t, tc.wantData, quote.Data)
+			wantKind, wantBonus := operation_setting.TopUpPromotionKindDiscount, 0.0
+			if tc.wantBonusQuota > 0 {
+				wantKind, wantBonus = operation_setting.TopUpPromotionKindBonus, 5
+			}
+			assert.Equal(t, topUpPromotionQuote{
+				ActivityId: "aaaaaaaaaaaaaaa1", ActivityName: "Double 12", OfferId: tc.wantOffer, Kind: wantKind,
+				Rate: tc.wantRate, Bonus: wantBonus, BonusQuota: tc.wantBonusQuota, NewUsersOnly: wantKind == operation_setting.TopUpPromotionKindDiscount,
+				EndsAt: 4102444800, RegularMoney: tc.wantRegular,
+			}, quote.Promotion)
+
+			recorder = topUpPromotionRequest(tc.pay, http.MethodPost, tc.payBody)
+			// Waffo and Waffo Pancake fail after storing the order (no API key, no store).
+			if tc.name == "epay" || tc.wantBonusQuota > 0 {
+				assert.Contains(t, recorder.Body.String(), `"message":"success"`)
+			}
+			var order model.TopUp
+			require.NoError(t, db.Where("user_id = ?", topUpPromotionTestUser).Take(&order).Error)
+			assert.Equal(t, tc.wantMoney, order.Money)
+			if tc.wantBonusQuota == 0 {
+				assert.Equal(t, quote.Data, strconv.FormatFloat(order.Money, 'f', 2, 64), "the order charges what the quote showed")
+			}
+			assert.Equal(t, "aaaaaaaaaaaaaaa1", order.PromotionActivityId)
+			assert.Equal(t, tc.wantOffer, order.PromotionOfferId)
+			assert.Equal(t, "Double 12", order.PromotionName)
+			assert.Equal(t, wantKind, order.PromotionKind)
+			assert.Equal(t, tc.wantRateBp, order.PromotionRateBp)
+			assert.Equal(t, int64(tc.wantBonusQuota), order.PromotionBonusQuota)
+			assert.Equal(t, model.TopUpPromotionStatusPending, order.PromotionStatus)
+		})
+	}
+}
+
+// Without an applied activity offer the quote and the top-up info are what
+// they were before promotions existed.
+func TestTopUpPromotionAbsentKeepsResponses(t *testing.T) {
+	setupTopUpPromotionTest(t, "[]")
+	recorder := topUpPromotionRequest(RequestAmount, http.MethodPost, `{"amount":100}`)
+	assert.Equal(t, `{"data":"630.00","message":"success"}`, recorder.Body.String(), "the permanent 0.9 discount as today")
+	recorder = topUpPromotionRequest(GetTopUpInfo, http.MethodGet, "")
+	assert.NotContains(t, recorder.Body.String(), "promotion")
+
+	// Live, but below every threshold, so nothing applies to the quote.
+	operation_setting.LoadTopUpPromotions(topUpPromotionTestActivities)
+	recorder = topUpPromotionRequest(RequestAmount, http.MethodPost, `{"amount":9}`)
+	assert.Equal(t, `{"data":"63.00","message":"success"}`, recorder.Body.String())
+}
+
+// The top-up info lists the live activities with the user's standing, and
+// only while payments are confirmed.
+func TestTopUpInfoListsLivePromotions(t *testing.T) {
+	db := setupTopUpPromotionTest(t, topUpPromotionTestActivities)
+	require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 10, Money: 70, TradeNo: "earlier", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess}).Error)
+
+	recorder := topUpPromotionRequest(GetTopUpInfo, http.MethodGet, "")
+	var info struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Promotions []topUpPromotionView `json:"promotions"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &info), recorder.Body.String())
+	require.True(t, info.Success)
+	require.Len(t, info.Data.Promotions, 1)
+	activity := info.Data.Promotions[0]
+	assert.Equal(t, "Double 12", activity.Name)
+	assert.Equal(t, int64(4102444800), activity.EndsAt)
+	require.Len(t, activity.Offers, 2)
+	assert.Equal(t, operation_setting.TopUpPromotionUserStatusNotNew, activity.Offers[0].UserStatus)
+	assert.Equal(t, operation_setting.TopUpPromotionUserStatusAvailable, activity.Offers[1].UserStatus)
+	assert.Equal(t, 5.0, activity.Offers[1].Bonus)
+
+	operation_setting.GetPaymentSetting().ComplianceConfirmed = false
+	recorder = topUpPromotionRequest(GetTopUpInfo, http.MethodGet, "")
+	assert.NotContains(t, recorder.Body.String(), "promotions")
+}
+
+// The pre-payment wallet check counts the bonus: an order whose base fits but
+// whose base + bonus does not is refused before payment.
+func TestTopUpPromotionCapacityIncludesBonus(t *testing.T) {
+	db := setupTopUpPromotionTest(t, topUpPromotionTestActivities)
+	require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 10, Money: 70, TradeNo: "earlier", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess}).Error)
+	const base, bonus = 60 * 500000, 5 * 500000
+
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", topUpPromotionTestUser).Update("quota", common.MaxWalletQuota-base-bonus).Error)
+	recorder := topUpPromotionRequest(RequestAmount, http.MethodPost, `{"amount":60}`)
+	assert.Contains(t, recorder.Body.String(), `"offer_id":"bbbbbbbbbbbbbbb2"`)
+
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", topUpPromotionTestUser).Update("quota", common.MaxWalletQuota-base-bonus+1).Error)
+	recorder = topUpPromotionRequest(RequestAmount, http.MethodPost, `{"amount":60}`)
+	assert.JSONEq(t, `{"message":"error","data":"Top-up quota limit exceeded","message_key":"Top-up quota limit exceeded"}`, recorder.Body.String())
 }

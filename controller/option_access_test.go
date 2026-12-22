@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -94,7 +95,7 @@ func listedOptions(t *testing.T, userID, role int) map[string]string {
 var paymentGatewayReadableKeys = []string{
 	"PayAddress", "CustomCallbackAddress", "EpayId", "Price", "MinTopUp", "PayMethods",
 	"StripePriceId", "StripeUnitPrice", "CreemProducts", "WaffoMerchantId", "WaffoPublicCert", "WaffoPancakeStoreID",
-	"payment_setting.amount_options", "payment_setting.epay_platform_public_key",
+	"payment_setting.amount_options", "payment_setting.epay_platform_public_key", "payment_setting.topup_promotions",
 	"payment_setting.compliance_confirmed_by", "payment_setting.compliance_confirmed_ip",
 }
 
@@ -174,6 +175,8 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 		{"admin payment amounts", "payment_setting.amount_options", "[1,2]", optionTestAdmin, common.RoleAdminUser, false},
 		{"admin pancake merchant", "WaffoPancakeMerchantID", "attacker", optionTestAdmin, common.RoleAdminUser, false},
 		{"admin compliance flag", "payment_setting.compliance_confirmed", "true", optionTestAdmin, common.RoleAdminUser, false},
+		{"admin top-up promotions", operation_setting.TopUpPromotionsOptionKey, "[]", optionTestAdmin, common.RoleAdminUser, false},
+		{"root top-up promotions", operation_setting.TopUpPromotionsOptionKey, topUpPromotionTestActivities, optionTestRoot, common.RoleRootUser, true},
 		{"root payment address", "PayAddress", "https://pay.example/notify", optionTestRoot, common.RoleRootUser, true},
 		{"admin site name", "SystemName", "Delegated Site", optionTestAdmin, common.RoleAdminUser, true},
 		{"admin oidc discovery", "oidc.well_known", "https://idp.example/.well-known/openid-configuration", optionTestAdmin, common.RoleAdminUser, true},
@@ -261,6 +264,28 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 	assert.True(t, payAddressStored, "root's value is still the stored one")
 	value, _ := stored("PayAddress")
 	assert.Equal(t, "https://pay.example/notify", value)
+}
+
+// Saving top-up promotions assigns the ids of new activities and offers and
+// stores the normalized list; an invalid list is refused with its message.
+func TestUpdateTopUpPromotionsOption(t *testing.T) {
+	setupOptionAccessTest(t)
+	t.Cleanup(func() { operation_setting.LoadTopUpPromotions("[]") })
+	body, err := common.Marshal(OptionUpdateRequest{Key: operation_setting.TopUpPromotionsOptionKey,
+		Value: `[{"name":"New year","enabled":true,"offers":[{"kind":"bonus","min_amount":10,"bonus":1}]}]`})
+	require.NoError(t, err)
+	recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), optionTestRoot, common.RoleRootUser)
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+	stored := listedOptions(t, optionTestRoot, common.RoleRootUser)[operation_setting.TopUpPromotionsOptionKey]
+	assert.Regexp(t, `^\[\{"id":"[0-9a-f]{16}","name":"New year","enabled":true,"starts_at":0,"ends_at":0,"offers":\[\{"id":"[0-9a-f]{16}","kind":"bonus","min_amount":10,"max_amount":0,"rate":0,"bonus":1,"once_per_user":false,"new_users_only":false\}\]\}\]$`, stored)
+	require.Len(t, operation_setting.LiveTopUpPromotions(common.GetTimestamp()), 1)
+
+	body, err = common.Marshal(OptionUpdateRequest{Key: operation_setting.TopUpPromotionsOptionKey,
+		Value: `[{"name":"New year","offers":[{"kind":"discount","min_amount":10,"rate":1}]}]`})
+	require.NoError(t, err)
+	recorder = optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), optionTestRoot, common.RoleRootUser)
+	assert.JSONEq(t, `{"success":false,"message":"Promotion 1, offer 1: the discount rate must be greater than 0 and less than 1, with at most 4 decimal places","message_key":"Promotion {{index}}, offer {{offer}}: the discount rate must be greater than 0 and less than 1, with at most 4 decimal places","message_params":{"index":1,"offer":1}}`, recorder.Body.String())
+	assert.Equal(t, stored, listedOptions(t, optionTestRoot, common.RoleRootUser)[operation_setting.TopUpPromotionsOptionKey])
 }
 
 // An admin's change to what privileged sign-ins trust (identity endpoints

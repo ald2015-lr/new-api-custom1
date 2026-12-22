@@ -341,6 +341,9 @@ func migrateDB() error {
 	if err := addUserBonusColumns(); err != nil {
 		return err
 	}
+	if err := addTopUpPromotionColumns(); err != nil {
+		return err
+	}
 
 	err := DB.AutoMigrate(
 		&Channel{},
@@ -476,6 +479,41 @@ func addUserBonusColumns() error {
 		return nil
 	}
 	return DB.Exec("ALTER TABLE users " + strings.Join(additions, ", ")).Error
+}
+
+// topUpPromotionColumns are the top_ups columns of the promotion snapshot,
+// with the DDL AutoMigrate itself uses on MySQL and PostgreSQL (a Go int
+// tagged type:int is created as bigint there), so upgraded and new databases
+// get the same columns.
+var topUpPromotionColumns = []struct{ name, definition string }{
+	{"promotion_activity_id", "varchar(32) NOT NULL DEFAULT ''"},
+	{"promotion_offer_id", "varchar(32) NOT NULL DEFAULT ''"},
+	{"promotion_name", "varchar(64) NOT NULL DEFAULT ''"},
+	{"promotion_kind", "varchar(16) NOT NULL DEFAULT ''"},
+	{"promotion_rate_bp", "bigint NOT NULL DEFAULT 0"},
+	{"promotion_bonus_quota", "bigint NOT NULL DEFAULT 0"},
+	{"promotion_once_per_user", "bigint NOT NULL DEFAULT 0"},
+	{"promotion_new_users_only", "bigint NOT NULL DEFAULT 0"},
+	{"promotion_status", "varchar(16) NOT NULL DEFAULT ''"},
+}
+
+// addTopUpPromotionColumns adds the missing promotion columns of an existing
+// top_ups table in one ALTER TABLE on MySQL and PostgreSQL, for the reason
+// given at addUserBonusColumns. SQLite is left to AutoMigrate.
+func addTopUpPromotionColumns() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || !DB.Migrator().HasTable(&TopUp{}) {
+		return nil
+	}
+	var additions []string
+	for _, column := range topUpPromotionColumns {
+		if !DB.Migrator().HasColumn(&TopUp{}, column.name) {
+			additions = append(additions, "ADD COLUMN "+column.name+" "+column.definition)
+		}
+	}
+	if len(additions) == 0 {
+		return nil
+	}
+	return DB.Exec("ALTER TABLE top_ups " + strings.Join(additions, ", ")).Error
 }
 
 func migrateLOGDB() error {

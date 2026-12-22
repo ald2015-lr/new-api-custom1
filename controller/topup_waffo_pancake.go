@@ -34,7 +34,12 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 		return
 	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderWaffoPancake, common.GetTimestamp())
+	if err != nil {
+		paymentError(c, err)
+		return
+	}
+	if rejectInvalidTopUpQuota(c, id, req.Amount, promotion.BonusQuota()) {
 		return
 	}
 
@@ -44,16 +49,19 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPancakePayMoney(req.Amount, group)
+	payMoney := getWaffoPancakePayMoney(req.Amount, group, promotion.PayRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": fmt.Sprintf("%.2f", payMoney)})
+	writeTopUpQuote(c, fmt.Sprintf("%.2f", payMoney), promotion, fmt.Sprintf("%.2f", getWaffoPancakePayMoney(req.Amount, group, 1)))
 }
 
-func getWaffoPancakePayMoney(amount int64, group string) float64 {
+// getWaffoPancakePayMoney is the Waffo Pancake price of amount; payRate is the
+// resolved promotion pay rate (today's amount_discount factor without an
+// offer), applied before the fee gross-up.
+func getWaffoPancakePayMoney(amount int64, group string, payRate float64) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		dAmount = dAmount.Div(decimal.NewFromFloat(common.QuotaPerUnit))
@@ -64,15 +72,10 @@ func getWaffoPancakePayMoney(amount int64, group string) float64 {
 		topupGroupRatio = 1
 	}
 
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok && ds > 0 {
-		discount = ds
-	}
-
 	payMoney := dAmount.
 		Mul(decimal.NewFromFloat(setting.WaffoPancakeUnitPrice)).
 		Mul(decimal.NewFromFloat(topupGroupRatio)).
-		Mul(decimal.NewFromFloat(discount))
+		Mul(decimal.NewFromFloat(payRate))
 
 	// 反推应收金额 C，使 C - C*rate - fixed = payMoney
 	if setting.WaffoPancakeFeePassThrough {
@@ -365,7 +368,12 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderWaffoPancake, common.GetTimestamp())
+	if err != nil {
+		paymentError(c, err)
+		return
+	}
+	if rejectInvalidTopUpQuota(c, id, req.Amount, promotion.BonusQuota()) {
 		return
 	}
 
@@ -381,7 +389,7 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPancakePayMoney(req.Amount, group)
+	payMoney := getWaffoPancakePayMoney(req.Amount, group, promotion.PayRate)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -398,6 +406,7 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
+	topUp.SetPromotion(promotion.Applied)
 	if err := topUp.Insert(); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create top-up order user_id=%d trade_no=%s amount=%d error=%q", id, tradeNo, req.Amount, err.Error()))
 		paymentError(c, common.NewMessage("Failed to create order"))

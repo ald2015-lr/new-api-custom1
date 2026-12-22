@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -23,7 +24,31 @@ type TopUp struct {
 	CreateTime      int64   `json:"create_time"`
 	CompleteTime    int64   `json:"complete_time"`
 	Status          string  `json:"status"`
+
+	// Promotion snapshot taken when the order was created (empty when no
+	// activity offer applied). Settlement reads only these columns, so later
+	// edits of the activity never change a pending order. The bonus lives in
+	// its own column and never counts as recharge.
+	PromotionActivityId   string `json:"promotion_activity_id,omitempty" gorm:"type:varchar(32);not null;default:''"`
+	PromotionOfferId      string `json:"promotion_offer_id,omitempty" gorm:"type:varchar(32);not null;default:''"`
+	PromotionName         string `json:"promotion_name,omitempty" gorm:"type:varchar(64);not null;default:''"`
+	PromotionKind         string `json:"promotion_kind,omitempty" gorm:"type:varchar(16);not null;default:''"`
+	PromotionRateBp       int    `json:"promotion_rate_bp,omitempty" gorm:"type:int;not null;default:0"`
+	PromotionBonusQuota   int64  `json:"promotion_bonus_quota,omitempty" gorm:"type:bigint;not null;default:0"`
+	PromotionOncePerUser  int    `json:"-" gorm:"type:int;not null;default:0"`
+	PromotionNewUsersOnly int    `json:"-" gorm:"type:int;not null;default:0"`
+	PromotionStatus       string `json:"promotion_status,omitempty" gorm:"type:varchar(16);not null;default:''"`
 }
+
+// Promotion statuses of a top-up order. Failed and expired orders keep
+// pending; only a successful order with applied counts as having used its
+// offer.
+const (
+	TopUpPromotionStatusPending         = "pending"
+	TopUpPromotionStatusApplied         = "applied"
+	TopUpPromotionStatusForfeitedUsed   = "forfeited_used"
+	TopUpPromotionStatusForfeitedNotNew = "forfeited_not_new"
+)
 
 const (
 	PaymentMethodStripe       = "stripe"
@@ -140,6 +165,164 @@ func topUpCreditedQuota(topUp *TopUp) (int, error) {
 	}
 }
 
+// SetPromotion snapshots the applied activity offer onto a new order, with
+// promotion_status pending until the order settles. A nil offer leaves the
+// order without a promotion.
+func (topUp *TopUp) SetPromotion(applied *operation_setting.AppliedTopUpPromotion) {
+	if applied == nil {
+		return
+	}
+	topUp.PromotionActivityId = applied.ActivityId
+	topUp.PromotionOfferId = applied.Offer.Id
+	topUp.PromotionName = applied.ActivityName
+	topUp.PromotionKind = applied.Offer.Kind
+	topUp.PromotionRateBp = applied.RateBp
+	topUp.PromotionBonusQuota = int64(applied.BonusQuota)
+	topUp.PromotionOncePerUser = 0
+	if applied.Offer.OncePerUser {
+		topUp.PromotionOncePerUser = 1
+	}
+	topUp.PromotionNewUsersOnly = 0
+	if applied.Offer.NewUsersOnly {
+		topUp.PromotionNewUsersOnly = 1
+	}
+	topUp.PromotionStatus = TopUpPromotionStatusPending
+}
+
+// GetTopUpPromotionHistory reads what the user's successful top-ups say about
+// the offers: the offers applied on them, and whether any top-up with an
+// amount succeeded (subscription mirrors carry amount 0 and do not count).
+// A database error is logged and returned as a console message.
+func GetTopUpPromotionHistory(userId int) (operation_setting.TopUpPromotionHistory, error) {
+	history := operation_setting.TopUpPromotionHistory{UsedOfferIds: map[string]bool{}}
+	var offerIds []string
+	err := DB.Model(&TopUp{}).
+		Where("user_id = ? AND status = ? AND promotion_status = ?", userId, common.TopUpStatusSuccess, TopUpPromotionStatusApplied).
+		Pluck("promotion_offer_id", &offerIds).Error
+	var topUpIds []int
+	if err == nil {
+		err = DB.Model(&TopUp{}).
+			Where("user_id = ? AND status = ? AND amount > 0", userId, common.TopUpStatusSuccess).
+			Limit(1).Pluck("id", &topUpIds).Error
+	}
+	if err != nil {
+		common.SysError(common.LogText("failed to read the top-up promotion history of user %d: %s", userId, err.Error()))
+		return history, common.NewMessage("Failed to check top-up promotions")
+	}
+	for _, offerId := range offerIds {
+		history.UsedOfferIds[offerId] = true
+	}
+	history.HasSuccessfulTopUp = len(topUpIds) > 0
+	return history, nil
+}
+
+// settleTopUpPromotion decides, in the settlement transaction that already
+// holds the order row lock, whether the order's promotion snapshot applies,
+// records the outcome on topUp and returns the quota to credit. baseQuota is
+// the path's regular credit. An order without a promotion credits baseQuota
+// and takes no further lock.
+//
+// Otherwise the user's row is locked before any plain read, so the usage
+// check sees every promotion settlement of the user that held the lock
+// before: a once-per-user offer already applied on another order, or (for a
+// new-users-only offer) another successful top-up, forfeits the offer. A
+// forfeited bonus credits the base; a forfeited discount credits what the
+// money paid buys at the regular price.
+func settleTopUpPromotion(tx *gorm.DB, topUp *TopUp, baseQuota int) (int, error) {
+	if topUp.PromotionKind == "" {
+		return baseQuota, nil
+	}
+	isDiscount := topUp.PromotionKind == operation_setting.TopUpPromotionKindDiscount
+	switch {
+	case isDiscount && topUp.PromotionRateBp >= 1 && topUp.PromotionRateBp <= 9999:
+	case topUp.PromotionKind == operation_setting.TopUpPromotionKindBonus && topUp.PromotionBonusQuota >= 1 && topUp.PromotionBonusQuota <= common.MaxWalletQuota:
+	default:
+		return 0, ErrInvalidTopUpQuota
+	}
+	if err := lockForUpdate(tx).Select("id").Where("id = ?", topUp.UserId).Take(&User{}).Error; err != nil {
+		return 0, err
+	}
+	status := TopUpPromotionStatusApplied
+	if topUp.PromotionOncePerUser == 1 {
+		var used int64
+		if err := tx.Model(&TopUp{}).
+			Where("user_id = ? AND id <> ? AND status = ? AND promotion_offer_id = ? AND promotion_status = ?",
+				topUp.UserId, topUp.Id, common.TopUpStatusSuccess, topUp.PromotionOfferId, TopUpPromotionStatusApplied).
+			Count(&used).Error; err != nil {
+			return 0, err
+		}
+		if used > 0 {
+			status = TopUpPromotionStatusForfeitedUsed
+		}
+	}
+	if status == TopUpPromotionStatusApplied && topUp.PromotionNewUsersOnly == 1 {
+		var earlier int64
+		if err := tx.Model(&TopUp{}).
+			Where("user_id = ? AND id <> ? AND status = ? AND amount > 0", topUp.UserId, topUp.Id, common.TopUpStatusSuccess).
+			Count(&earlier).Error; err != nil {
+			return 0, err
+		}
+		if earlier > 0 {
+			status = TopUpPromotionStatusForfeitedNotNew
+		}
+	}
+	topUp.PromotionStatus = status
+	switch {
+	case !isDiscount && status == TopUpPromotionStatusApplied:
+		// Both parts are at most MaxWalletQuota; creditTopUpQuota rejects a
+		// total above it.
+		return baseQuota + int(topUp.PromotionBonusQuota), nil
+	case isDiscount && status != TopUpPromotionStatusApplied:
+		paidFor, err := common.WalletQuotaFromDecimalStrict(
+			decimal.NewFromInt(int64(baseQuota)).Mul(decimal.NewFromInt(int64(topUp.PromotionRateBp))).Div(decimal.NewFromInt(10000)).Floor(),
+		)
+		if err != nil {
+			return 0, ErrInvalidTopUpQuota
+		}
+		return max(paidFor, 1), nil
+	}
+	return baseQuota, nil
+}
+
+// topUpSuccessLogContent returns the content parts of a settled order's
+// success log: the path's own message, then the promotion outcome when the
+// order carried one. It also writes the promotion outcome to the server log.
+func topUpSuccessLogContent(topUp *TopUp, message *common.Message) []*common.Message {
+	if topUp.PromotionKind == "" {
+		return []*common.Message{message}
+	}
+	isDiscount := topUp.PromotionKind == operation_setting.TopUpPromotionKindDiscount
+	params := map[string]any{"name": topUp.PromotionName}
+	var outcome *common.Message
+	switch topUp.PromotionStatus {
+	case TopUpPromotionStatusApplied:
+		common.SysLog(common.LogText("top-up promotion applied trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d", topUp.TradeNo, topUp.UserId, topUp.PromotionOfferId, topUp.PromotionKind, topUp.PromotionBonusQuota))
+		if isDiscount {
+			params["percent"] = decimal.New(int64(10000-topUp.PromotionRateBp), -2).String()
+			params["tenths"] = decimal.New(int64(topUp.PromotionRateBp), -3).String()
+			outcome = common.NewMessage("Promotion {{name}}: {{percent}}% off", params)
+		} else {
+			params["bonus"] = logger.FormatQuota(int(topUp.PromotionBonusQuota))
+			outcome = common.NewMessage("Promotion {{name}}: includes a bonus of {{bonus}}", params)
+		}
+	case TopUpPromotionStatusForfeitedUsed, TopUpPromotionStatusForfeitedNotNew:
+		common.SysLog(common.LogText("top-up promotion not applied trade_no=%s user_id=%d offer_id=%s reason=%s", topUp.TradeNo, topUp.UserId, topUp.PromotionOfferId, topUp.PromotionStatus))
+		switch {
+		case topUp.PromotionStatus == TopUpPromotionStatusForfeitedUsed && isDiscount:
+			outcome = common.NewMessage("Promotion {{name}} not applied: this offer was already used, so the payment was credited at the regular price", params)
+		case topUp.PromotionStatus == TopUpPromotionStatusForfeitedUsed:
+			outcome = common.NewMessage("Promotion {{name}} not applied: this offer was already used, so no bonus was added", params)
+		case isDiscount:
+			outcome = common.NewMessage("Promotion {{name}} not applied: the account already had a successful top-up, so the payment was credited at the regular price", params)
+		default:
+			outcome = common.NewMessage("Promotion {{name}} not applied: the account already had a successful top-up, so no bonus was added", params)
+		}
+	default:
+		return []*common.Message{message}
+	}
+	return []*common.Message{message, outcome}
+}
+
 func (topUp *TopUp) Update() error {
 	var err error
 	err = DB.Save(topUp).Error
@@ -226,12 +409,16 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
 			topUp.PaymentMethod = actualPaymentMethod
 		}
-		var quotaErr error
-		quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
+		baseQuota, quotaErr := common.WalletQuotaFromDecimalStrict(
 			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 		)
-		if quotaErr != nil || quotaToAdd <= 0 {
+		if quotaErr != nil || baseQuota <= 0 {
 			return ErrInvalidTopUpQuota
+		}
+		var promotionErr error
+		quotaToAdd, promotionErr = settleTopUpPromotion(tx, topUp, baseQuota)
+		if promotionErr != nil {
+			return promotionErr
 		}
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
@@ -252,7 +439,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
 
 	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
+	RecordTopupLog(topUp.UserId, topUpSuccessLogContent(topUp, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)})), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
 	return false, nil
 }
 
@@ -283,6 +470,17 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return errors.New("invalid top-up order status")
 		}
 
+		baseQuota, err := common.WalletQuotaFromDecimalStrict(
+			decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
+		)
+		if err != nil || baseQuota <= 0 {
+			return ErrInvalidTopUpQuota
+		}
+		quota, err = settleTopUpPromotion(tx, topUp, baseQuota)
+		if err != nil {
+			return err
+		}
+
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		err = tx.Save(topUp).Error
@@ -290,12 +488,6 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return err
 		}
 
-		quota, err = common.WalletQuotaFromDecimalStrict(
-			decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-		)
-		if err != nil || quota <= 0 {
-			return ErrInvalidTopUpQuota
-		}
 		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]any{
 			"stripe_customer": customerId,
 		})
@@ -307,7 +499,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("stripe topup"))
 
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount}), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
+	RecordTopupLog(topUp.UserId, topUpSuccessLogContent(topUp, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount})), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
 
 	return nil
 }
@@ -484,9 +676,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var quotaToAdd int
 	var payMoney float64
 	var paymentMethod string
+	topUp := &TopUp{}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		topUp := &TopUp{}
 		// 行级锁，避免并发补单
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
 			return common.NewMessage("Top-up order does not exist")
@@ -502,10 +694,14 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 计算应充值额度（与各支付回调的入账口径一致）
-		var quotaErr error
-		quotaToAdd, quotaErr = topUpCreditedQuota(topUp)
-		if quotaErr != nil || quotaToAdd <= 0 {
+		baseQuota, quotaErr := topUpCreditedQuota(topUp)
+		if quotaErr != nil || baseQuota <= 0 {
 			return ErrInvalidTopUpQuota
+		}
+		var promotionErr error
+		quotaToAdd, promotionErr = settleTopUpPromotion(tx, topUp, baseQuota)
+		if promotionErr != nil {
+			return promotionErr
 		}
 
 		// 标记完成
@@ -536,7 +732,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	}
 	// 事务外记录日志，避免阻塞
 	syncCreditUserQuotaCache(userId, quotaToAdd, common.LogText("manual topup"))
-	RecordTopupLog(userId, common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)}), callerIp, paymentMethod, "admin")
+	RecordTopupLog(userId, topUpSuccessLogContent(topUp, common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)})), callerIp, paymentMethod, "admin")
 	return nil
 }
 func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {
@@ -606,7 +802,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("creem topup"))
 
-	RecordTopupLog(topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
+	RecordTopupLog(topUp.UserId, []*common.Message{common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)})}, callerIp, topUp.PaymentMethod, PaymentMethodCreem)
 
 	return nil
 }
@@ -642,11 +838,15 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 			return errors.New("invalid top-up order status")
 		}
 
-		quotaToAdd, err = common.WalletQuotaFromDecimalStrict(
+		baseQuota, err := common.WalletQuotaFromDecimalStrict(
 			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 		)
-		if err != nil || quotaToAdd <= 0 {
+		if err != nil || baseQuota <= 0 {
 			return ErrInvalidTopUpQuota
+		}
+		quotaToAdd, err = settleTopUpPromotion(tx, topUp, baseQuota)
+		if err != nil {
+			return err
 		}
 
 		topUp.CompleteTime = common.GetTimestamp()
@@ -665,7 +865,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo topup"))
 
 	if quotaToAdd > 0 {
-		RecordTopupLog(topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
+		RecordTopupLog(topUp.UserId, topUpSuccessLogContent(topUp, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)})), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
 	}
 
 	return nil
@@ -702,11 +902,15 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 			return errors.New("invalid top-up order status")
 		}
 
-		quotaToAdd, err = common.WalletQuotaFromDecimalStrict(
+		baseQuota, err := common.WalletQuotaFromDecimalStrict(
 			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 		)
-		if err != nil || quotaToAdd <= 0 {
+		if err != nil || baseQuota <= 0 {
 			return ErrInvalidTopUpQuota
+		}
+		quotaToAdd, err = settleTopUpPromotion(tx, topUp, baseQuota)
+		if err != nil {
+			return err
 		}
 
 		topUp.CompleteTime = common.GetTimestamp()
@@ -725,7 +929,7 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo pancake topup"))
 
 	if quotaToAdd > 0 {
-		RecordLog(topUp.UserId, LogTypeTopup, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}))
+		RecordLog(topUp.UserId, LogTypeTopup, topUpSuccessLogContent(topUp, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}))...)
 	}
 
 	return nil

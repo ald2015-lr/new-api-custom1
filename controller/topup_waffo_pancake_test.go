@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
@@ -87,7 +88,10 @@ func TestGetWaffoPancakePayMoney(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.quotaDisplayType
-			actual := getWaffoPancakePayMoney(tc.amount, tc.group)
+			// Without a live promotion the pay rate is the amount_discount factor.
+			promotion, err := resolveTopUpPromotion(0, tc.amount, model.PaymentProviderWaffoPancake, 0)
+			require.NoError(t, err)
+			actual := getWaffoPancakePayMoney(tc.amount, tc.group, promotion.PayRate)
 			require.InDelta(t, tc.expected, actual, 0.000001)
 		})
 	}
@@ -131,7 +135,7 @@ func TestGetWaffoPancakePayMoney_FeePassThrough(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			payMoney := getWaffoPancakePayMoney(tc.amount, "default")
+			payMoney := getWaffoPancakePayMoney(tc.amount, "default", 1)
 			require.InDelta(t, tc.expectedPay, payMoney, 0.005)
 
 			net := payMoney - payMoney*setting.WaffoPancakeFeeRate - setting.WaffoPancakeFeeFixed
@@ -158,5 +162,5 @@ func TestGetWaffoPancakePayMoney_FeePassThroughDisabled(t *testing.T) {
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
 	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
 
-	assert.InDelta(t, 50.0, getWaffoPancakePayMoney(50, "default"), 0.000001)
+	assert.InDelta(t, 50.0, getWaffoPancakePayMoney(50, "default", 1), 0.000001)
 }
