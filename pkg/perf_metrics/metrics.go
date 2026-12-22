@@ -243,7 +243,7 @@ func Query(params QueryParams) (QueryResult, error) {
 // hours, with status points (statusPointGrid) within the configured status
 // window. The models in recentModels are summarized over that window.
 func QuerySummaryAll(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
-	return querySummaryAll(time.Now(), hours, groups, recentModels, perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours(), false)
+	return querySummaryAll(time.Now(), hours, groups, recentModels, perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours())
 }
 
 // statusPointGrid is the length of one status point and the number of
@@ -271,24 +271,77 @@ func statusWindowStart(now time.Time, windowHours int, bucketSeconds int64) int6
 	return nowTs - nowTs%pointSeconds - int64(points-1)*pointSeconds
 }
 
-// querySummaryAll is the summary at now, with buckets of bucketSeconds
+// queryStatusSummary is the pricing page's summary at now: every model over
+// the status window of windowHours, numbers and series from the same status
+// points (statusPointGrid), which the database merges, so it returns at most
+// statusPointLimit rows a model. bucketSeconds and windowHours are read once
+// by the caller, so the SQL, the merge and the response use one size and one
+// window.
+//
+// Where the database takes names that differ only in case for one name
+// (ModelNamesIgnoreCase), it keeps their samples in one row a bucket, under
+// the spelling that was written first. Such spellings are one model here:
+// each one read gets the numbers and the series of all of them.
+func queryStatusSummary(now time.Time, groups []string, bucketSeconds int64, windowHours int) (SummaryAllResult, error) {
+	pointSeconds, pointCount := statusPointGrid(bucketSeconds, windowHours)
+	startTs, endTs := statusWindowStart(now, windowHours, bucketSeconds), now.Unix()
+	rows, err := model.GetPerfMetricStatusPoints(startTs, endTs, groups, pointSeconds)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	result := SummaryAllResult{
+		WindowStart: startTs, WindowEnd: endTs, BucketSeconds: bucketSeconds,
+		StatusWindowHours: windowHours, StatusPointSeconds: pointSeconds, StatusPointCount: pointCount,
+		ModelNamesIgnoreCase: len(rows) > 0 && rows[0].NamesIgnoreCase,
+	}
+
+	// The samples by model, and the model each spelling belongs to.
+	buckets := map[string]map[int64]counters{}
+	modelKeys := map[string]string{}
+	for _, row := range rows {
+		modelKeys[row.ModelName] = result.modelKey(row.ModelName)
+		mergeModelBucket(buckets, modelKeys[row.ModelName], row.BucketTs, counters{
+			requestCount:   row.RequestCount,
+			successCount:   row.SuccessCount,
+			totalLatencyMs: row.TotalLatencyMs,
+			outputTokens:   row.OutputTokens,
+			generationMs:   row.GenerationMs,
+		})
+	}
+	rangeHotBuckets(startTs, endTs, groups, func(key bucketKey, value counters) {
+		modelKeys[key.model] = result.modelKey(key.model)
+		mergeModelBucket(buckets, modelKeys[key.model], key.bucketTs, value)
+	})
+
+	all := counters{}
+	totals := make(map[string]counters, len(buckets))
+	for key, values := range buckets {
+		for _, value := range values {
+			mergeModelTotals(totals, key, value)
+		}
+		all.add(totals[key])
+	}
+	result.Summary = summarize(all)
+	result.Models = make([]ModelSummary, 0, len(modelKeys))
+	for name, key := range modelKeys {
+		result.Models = append(result.Models, modelSummary(name, totals[key], statusSeries(buckets[key], pointSeconds)))
+	}
+	sortModelSummaries(result.Models)
+	return result, nil
+}
+
+// querySummaryAll is QuerySummaryAll at now, with buckets of bucketSeconds
 // merged into the status points of windowHours (statusPointGrid), both read
 // once by the caller so the SQL, the merge and the response use one size and
 // one window. The status series and the numbers of the requested models cover
-// that window. With statusWindowOnly (the pricing page) so do those of every
-// model, and hours changes nothing; otherwise hours bounds the totals of the
-// models not requested.
-func querySummaryAll(now time.Time, hours int, groups []string, recentModels []string, bucketSeconds int64, windowHours int, statusWindowOnly bool) (SummaryAllResult, error) {
+// that window; hours bounds the totals of the models not requested.
+func querySummaryAll(now time.Time, hours int, groups []string, recentModels []string, bucketSeconds int64, windowHours int) (SummaryAllResult, error) {
 	if len(recentModels) > MaxRecentModels {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
 	startTs, endTs := queryWindow(now, hours)
 	pointSeconds, pointCount := statusPointGrid(bucketSeconds, windowHours)
 	statusStartTs := statusWindowStart(now, windowHours, bucketSeconds)
-	if statusWindowOnly {
-		startTs = statusStartTs
-	}
-	allowedGroups := allowedGroupSet(groups)
 	queryStartTs := startTs
 
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
@@ -326,7 +379,6 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 	// first point of its status series on, so only those are read. The window
 	// holds at most statusPointLimit points, so every nonempty point of it was
 	// read and none of them is before the earliest point read for the model.
-	// With statusWindowOnly the window starts at startTs: nothing is earlier.
 	var earlier []model.PerfMetricSince
 	for i, name := range names {
 		if earliest, ok := earliestBuckets[i]; ok && earliest < startTs {
@@ -350,28 +402,13 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
 	}
 
-	hotBuckets.Range(func(key, value any) bool {
-		k := key.(bucketKey)
-		if k.bucketTs > endTs {
-			return true
+	rangeHotBuckets(min(statusStartTs, queryStartTs), endTs, groups, func(key bucketKey, value counters) {
+		if _, requested := recentBuckets[key.model]; requested && key.bucketTs >= statusStartTs {
+			mergeModelBucket(recentBuckets, key.model, key.bucketTs, value)
 		}
-		if allowedGroups != nil {
-			if _, ok := allowedGroups[k.group]; !ok {
-				return true
-			}
+		if key.bucketTs >= queryStartTs {
+			mergeModelBucket(modelBuckets, key.model, key.bucketTs, value)
 		}
-		snap := value.(*hotBucket).snapshot()
-		if snap.requestCount == 0 {
-			return true
-		}
-		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= statusStartTs {
-			mergeModelBucket(recentBuckets, k.model, k.bucketTs, snap)
-		}
-		if k.bucketTs < queryStartTs {
-			return true
-		}
-		mergeModelBucket(modelBuckets, k.model, k.bucketTs, snap)
-		return true
 	})
 
 	recentSeries := make(map[string][]SuccessRatePoint, len(recentBuckets))
@@ -381,14 +418,14 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		}
 	}
 
-	// Requested models, and with statusWindowOnly every model, are summarized
-	// over the span of their status points, or over the status window when it
-	// has none (nothing then: no older bucket counts). The points cover every
-	// nonempty bucket of the window, so that span holds all of its samples.
+	// Requested models are summarized over the span of their status points,
+	// or over the status window when it has none (nothing then: no older
+	// bucket counts). The points cover every nonempty bucket of the window, so
+	// that span holds all of its samples.
 	totals := map[string]counters{}
 	for name, buckets := range modelBuckets {
 		fromTs := startTs
-		if _, requested := recentBuckets[name]; requested || statusWindowOnly {
+		if _, requested := recentBuckets[name]; requested {
 			fromTs = statusStartTs
 		}
 		if points, ok := recentSeries[name]; ok {
@@ -409,17 +446,7 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		if total.requestCount == 0 {
 			continue
 		}
-		all.requestCount += total.requestCount
-		all.successCount += total.successCount
-		all.totalLatencyMs += total.totalLatencyMs
-		all.outputTokens += total.outputTokens
-		all.generationMs += total.generationMs
-		avgLatency := total.totalLatencyMs / total.requestCount
-		successRate := float64(total.successCount) / float64(total.requestCount) * 100
-		avgTps := 0.0
-		if total.generationMs > 0 {
-			avgTps = float64(total.outputTokens) / (float64(total.generationMs) / 1000.0)
-		}
+		all.add(total)
 		// Every model's status points stay within the status window. A point
 		// starts at or after statusStartTs, a multiple of pointSeconds, only
 		// when its buckets do, and the window holds at most the
@@ -431,28 +458,59 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		if len(series) == 0 {
 			series = nil
 		}
-		models = append(models, ModelSummary{
-			ModelName:           name,
-			AvgLatencyMs:        avgLatency,
-			SuccessRate:         math.Round(successRate*100) / 100,
-			AvgTps:              math.Round(avgTps*100) / 100,
-			RecentSuccessSeries: series,
-			RequestCount:        total.requestCount,
-		})
+		models = append(models, modelSummary(name, total, series))
 	}
-	// Ties are ordered by name so repeated requests list models alike.
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].RequestCount != models[j].RequestCount {
-			return models[i].RequestCount > models[j].RequestCount
-		}
-		return models[i].ModelName < models[j].ModelName
-	})
+	sortModelSummaries(models)
 
 	return SummaryAllResult{
 		Summary: summarize(all), WindowStart: startTs, WindowEnd: endTs, BucketSeconds: bucketSeconds,
 		StatusWindowHours: windowHours, StatusPointSeconds: pointSeconds, StatusPointCount: pointCount,
 		Models: models, RecentSuccessSeries: recentSeries,
 	}, nil
+}
+
+// modelSummary is the models[] entry of name with the numbers of total, which
+// holds at least one request.
+func modelSummary(name string, total counters, series []SuccessRatePoint) ModelSummary {
+	summary := summarize(total)
+	return ModelSummary{
+		ModelName:           name,
+		AvgLatencyMs:        summary.AvgLatencyMs,
+		SuccessRate:         summary.SuccessRate,
+		AvgTps:              summary.AvgTps,
+		RecentSuccessSeries: series,
+		RequestCount:        total.requestCount,
+	}
+}
+
+// sortModelSummaries puts the busiest models first. Ties are ordered by name
+// so repeated requests list models alike.
+func sortModelSummaries(models []ModelSummary) {
+	slices.SortFunc(models, func(a, b ModelSummary) int {
+		return cmp.Or(cmp.Compare(b.RequestCount, a.RequestCount), cmp.Compare(a.ModelName, b.ModelName))
+	})
+}
+
+// rangeHotBuckets calls fn for every bucket not yet flushed that holds
+// requests of the allowed groups (nil allows every group) and starts within
+// [startTs, endTs].
+func rangeHotBuckets(startTs int64, endTs int64, groups []string, fn func(key bucketKey, value counters)) {
+	allowedGroups := allowedGroupSet(groups)
+	hotBuckets.Range(func(key, value any) bool {
+		k := key.(bucketKey)
+		if k.bucketTs < startTs || k.bucketTs > endTs {
+			return true
+		}
+		if allowedGroups != nil {
+			if _, ok := allowedGroups[k.group]; !ok {
+				return true
+			}
+		}
+		if snap := value.(*hotBucket).snapshot(); snap.requestCount > 0 {
+			fn(k, snap)
+		}
+		return true
+	})
 }
 
 func mergeModelTotals(totals map[string]counters, modelName string, value counters) {
