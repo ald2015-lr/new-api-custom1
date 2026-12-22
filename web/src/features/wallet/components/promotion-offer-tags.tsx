@@ -27,6 +27,10 @@ type PromotionOfferTagsProps = {
   used?: boolean
 }
 
+// Plain text that lines up with the text around it and wraps where a preset
+// button is too narrow for it.
+const TAG_CLASS_NAME = 'text-xs leading-normal whitespace-normal'
+
 /** Restriction and usage tags of a top-up promotion offer. */
 export function PromotionOfferTags(props: PromotionOfferTagsProps) {
   const { t } = useTranslation()
@@ -35,24 +39,33 @@ export function PromotionOfferTags(props: PromotionOfferTagsProps) {
     <>
       {props.used && (
         <StatusBadge
-          label={t('Already used')}
+          type='text'
           variant='warning'
           copyable={false}
-        />
+          className={TAG_CLASS_NAME}
+        >
+          {t('Already used')}
+        </StatusBadge>
       )}
       {props.oncePerUser && (
         <StatusBadge
-          label={t('Once per user')}
+          type='text'
           variant='neutral'
           copyable={false}
-        />
+          className={TAG_CLASS_NAME}
+        >
+          {t('Once per user')}
+        </StatusBadge>
       )}
       {props.newUsersOnly && (
         <StatusBadge
-          label={t('New users only')}
+          type='text'
           variant='info'
           copyable={false}
-        />
+          className={TAG_CLASS_NAME}
+        >
+          {t('New users only')}
+        </StatusBadge>
       )}
     </>
   )

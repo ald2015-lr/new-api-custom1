@@ -81,7 +81,7 @@ export function PresetAmountButton(props: PresetAmountButtonProps) {
     <Button
       variant='outline'
       className={cn(
-        'flex h-auto min-h-16 flex-col items-start rounded-lg px-3 py-2.5 text-left whitespace-normal sm:min-h-[72px] sm:p-4',
+        'flex h-auto min-h-16 flex-col items-start justify-start rounded-lg px-3 py-[5px] text-left whitespace-normal sm:min-h-[72px] sm:px-4 sm:py-1.5',
         props.selected
           ? 'border-foreground bg-foreground/5 dark:border-foreground dark:bg-foreground/10'
           : 'border-muted'
@@ -119,7 +119,7 @@ export function PresetAmountButton(props: PresetAmountButtonProps) {
       </div>
       {applied &&
         (applied.offer.once_per_user || applied.offer.new_users_only) && (
-          <div className='mt-1.5 flex w-full flex-wrap gap-1'>
+          <div className='mt-1.5 flex w-full flex-wrap gap-x-2'>
             <PromotionOfferTags
               oncePerUser={applied.offer.once_per_user}
               newUsersOnly={applied.offer.new_users_only}
