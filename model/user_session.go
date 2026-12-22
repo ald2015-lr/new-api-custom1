@@ -473,7 +473,8 @@ func ListActiveUserSessions(userID int, currentSID string, now int64) ([]UserSes
 //   - The previous digest stays valid until its successor is rotated, because
 //     presenting it means the client never kept the successor (a response or a
 //     cookie write that was lost). Later than grace after the successor was
-//     handed out, that is recorded and counts as handing it out again.
+//     handed out, that is recorded, logged with ip, and counts as handing it
+//     out again.
 //   - Any other digest is ErrUserSessionRefreshInvalid. The session comes with
 //     it so that the caller, who knows the secret, can tell an older token of
 //     this session from an unknown one.
@@ -481,7 +482,7 @@ func ListActiveUserSessions(userID int, currentSID string, now int64) ([]UserSes
 // The UPDATE is a compare-and-swap on refresh_hash and previous_valid_until, so
 // SQLite, where lockForUpdate is intentionally a no-op, has the same single
 // winner as MySQL and PostgreSQL.
-func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, now int64, grace, minInterval time.Duration) (*UserSession, error) {
+func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash, ip string, now int64, grace, minInterval time.Duration) (*UserSession, error) {
 	if userID <= 0 || sid == "" || presentedHash == "" || nextHash == "" || hmac.Equal([]byte(presentedHash), []byte(nextHash)) {
 		return nil, ErrUserSessionInvalid
 	}
@@ -539,22 +540,43 @@ func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, n
 			continue
 		}
 		if next.RefreshHash == session.RefreshHash {
-			common.SysLog(common.LogText("login session %s of user %d: the client did not keep the refresh token issued %d s ago and got it again", ShortSessionID(sid), userID, currentAge))
+			common.SysLog(common.LogText("login session %s of user %d: the client at %s did not keep the refresh token issued %d s ago and got it again", ShortSessionID(sid), userID, ip, currentAge))
 		}
-		if err := writeUserSessionCache(next.cacheEntry(), cacheDeadline); err != nil {
-			if errors.Is(err, errUserSessionCacheObservationStale) {
-				if confirmErr := confirmUserSessionActiveSnapshot(&next); confirmErr != nil {
-					return nil, confirmErr
-				}
-			} else if errors.Is(err, ErrUserSessionInactive) {
+		err := writeUserSessionCache(next.cacheEntry(), cacheDeadline)
+		if errors.Is(err, errUserSessionCacheObservationStale) {
+			err = confirmUserSessionActiveSnapshot(&next)
+			if err != nil && !errors.Is(err, ErrUserSessionInactive) {
 				return nil, err
-			} else {
-				common.SysLog(common.LogText("failed to update rotated user session cache: %s", err.Error()))
 			}
+		}
+		if errors.Is(err, ErrUserSessionInactive) {
+			return userSessionChangedAfterRotation(&next)
+		}
+		if err != nil {
+			common.SysLog(common.LogText("failed to update rotated user session cache: %s", err.Error()))
 		}
 		return &next, nil
 	}
 	return nil, ErrUserSessionRefreshRace
+}
+
+// userSessionChangedAfterRotation answers a refresh whose session another
+// request changed right after the UPDATE. An ended session is refused. One that
+// a security change of the user kept lives on at a newer version, and the digest
+// just stored is still its current one: the client has to get that token now,
+// because the change dropped the digest of the token it presented.
+func userSessionChangedAfterRotation(rotated *UserSession) (*UserSession, error) {
+	session, err := GetUserSessionBySID(rotated.SID)
+	if err != nil {
+		return nil, err
+	}
+	if session.Status != UserSessionStatusActive || session.RevokedAt != 0 || session.ExpiresAt <= time.Now().Unix() {
+		return nil, ErrUserSessionInactive
+	}
+	if session.Version == rotated.Version || !hmac.Equal([]byte(session.RefreshHash), []byte(rotated.RefreshHash)) {
+		return nil, ErrUserSessionRefreshRace
+	}
+	return session, nil
 }
 
 // ShortSessionID is the part of a session id that log lines carry.
@@ -673,7 +695,9 @@ func RevokeUserSessionByRefreshHash(sid, presentedHash, reason string) (bool, er
 
 // AdvanceUserSessionAuthVersion preserves one browser session across a
 // user-level security-version change. Both old access JWTs and concurrent
-// updates are invalidated by advancing the per-session version as well.
+// updates are invalidated by advancing the per-session version as well. The
+// previous refresh digest is dropped, so that a copy of that token does not
+// outlive the change; the current one stays valid.
 func AdvanceUserSessionAuthVersion(userID int, sid string, expectedSessionVersion, expectedUserAuthVersion, nextUserAuthVersion int64) (*UserSession, error) {
 	if userID <= 0 || sid == "" || expectedSessionVersion <= 0 || expectedUserAuthVersion <= 0 || nextUserAuthVersion <= expectedUserAuthVersion {
 		return nil, ErrUserSessionInvalid
@@ -691,13 +715,17 @@ func AdvanceUserSessionAuthVersion(userID int, sid string, expectedSessionVersio
 		}
 		session.Version++
 		session.UserAuthVersion = nextUserAuthVersion
+		session.PreviousRefreshHash = ""
+		session.PreviousValidUntil = 0
 		session.LastActiveAt = now
 		result := tx.Model(&UserSession{}).
 			Where("sid = ? AND status = ? AND version = ? AND user_auth_version = ?", sid, UserSessionStatusActive, expectedSessionVersion, expectedUserAuthVersion).
 			Updates(map[string]any{
-				"version":           session.Version,
-				"user_auth_version": session.UserAuthVersion,
-				"last_active_at":    session.LastActiveAt,
+				"version":               session.Version,
+				"user_auth_version":     session.UserAuthVersion,
+				"previous_refresh_hash": session.PreviousRefreshHash,
+				"previous_valid_until":  session.PreviousValidUntil,
+				"last_active_at":        session.LastActiveAt,
 			})
 		if result.Error != nil {
 			return result.Error

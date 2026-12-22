@@ -355,7 +355,7 @@ func TestLoginSessionCreateRefreshAndRevoke(t *testing.T) {
 	_, cachedUser, err := ValidateLoginSession(identity)
 	require.NoError(t, err)
 	assert.Equal(t, user.Id, cachedUser.Id)
-	require.NoError(t, RevokeByRefreshToken(bundle.Session.SID+".wrong-refresh-secret", "", "logout"))
+	require.NoError(t, RevokeByRefreshToken(bundle.Session.SID+".wrong-refresh-secret", "", "127.0.0.1", "logout"))
 	_, _, err = ValidateLoginSession(identity)
 	require.NoError(t, err, "a caller that only knows sid must not be able to revoke the session")
 
@@ -369,7 +369,7 @@ func TestLoginSessionCreateRefreshAndRevoke(t *testing.T) {
 	_, _, err = RefreshLoginSession(refreshed.RefreshToken, "different-session", "127.0.0.2", "test-agent-2")
 	assert.ErrorIs(t, err, ErrLoginSessionMismatch)
 
-	require.NoError(t, RevokeByRefreshToken(refreshed.RefreshToken, refreshed.Session.SID, "logout"))
+	require.NoError(t, RevokeByRefreshToken(refreshed.RefreshToken, refreshed.Session.SID, "127.0.0.1", "logout"))
 	_, _, err = ValidateLoginSession(identity)
 	assert.True(t, errors.Is(err, ErrLoginSessionRevoked))
 }
@@ -459,7 +459,7 @@ func TestRefreshAfterALostResponseKeepsTheUserSignedIn(t *testing.T) {
 				assert.Equal(t, lost.Session.ExpiresAt, again.Session.ExpiresAt, "the session must not live longer because of it")
 				requireSignedIn(t, again)
 			}
-			assert.Equal(t, 1, strings.Count(logged.String(), "did not keep the refresh token"))
+			assert.Equal(t, 1, strings.Count(logged.String(), "the client at 127.0.0.1 did not keep the refresh token"))
 			assertLogHoldsNoSessionSecrets(t, logged.String(), lost, tokens...)
 			stored, err := model.GetUserSessionBySID(sid)
 			require.NoError(t, err)
@@ -480,6 +480,23 @@ func TestRefreshAfterALostResponseKeepsTheUserSignedIn(t *testing.T) {
 			requireSignedIn(t, next)
 		})
 	}
+}
+
+// A token that is handed out again inside the replay window leaves no trace in
+// the row, so the rotation interval has to cover that time as well.
+func TestRefreshKeepsATokenForAMinuteAfterHandingItOutAgain(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+	tokens, lost := loginAndRotate(t, user.Id, 1)
+	ageLoginSession(t, lost.Session.SID, RefreshReplayWindow-5*time.Second)
+	again, _, err := RefreshLoginSession(tokens[0], "", "127.0.0.1", "test-agent")
+	require.NoError(t, err)
+	require.Equal(t, tokens[1], again.RefreshToken)
+
+	ageLoginSession(t, lost.Session.SID, time.Minute)
+	reloaded, _, err := RefreshLoginSession(tokens[1], "", "127.0.0.1", "test-agent")
+	require.NoError(t, err)
+	assert.Equal(t, tokens[1], reloaded.RefreshToken, "a browser killed now may still have only the token before this one on disk")
 }
 
 func TestRefreshWithAnOlderTokenRevokesTheSession(t *testing.T) {
@@ -572,6 +589,7 @@ func TestRefreshWithAnUnknownTokenNeverRevokes(t *testing.T) {
 
 			_, _, err := RefreshLoginSession(token, "", "127.0.0.1", "test-agent")
 			assert.ErrorIs(t, err, ErrRefreshTokenInvalid)
+			require.NoError(t, RevokeByRefreshToken(token, "", "127.0.0.1", "logout"))
 			stored, err := model.GetUserSessionBySID(live.Session.SID)
 			require.NoError(t, err)
 			assert.Equal(t, model.UserSessionStatusActive, stored.Status)
@@ -611,6 +629,70 @@ func TestEndedSessionRefusesEveryRefreshToken(t *testing.T) {
 				assert.ErrorIs(t, err, ErrLoginSessionRevoked)
 			})
 		}
+	}
+}
+
+// Another request changes the session while a refresh of it is in progress.
+func TestRefreshWhileTheSessionChanges(t *testing.T) {
+	revoke := func(t *testing.T, session *model.UserSession) {
+		revoked, err := model.RevokeUserSession(session.UserID, session.SID, "user_revoked")
+		assert.NoError(t, err)
+		assert.True(t, revoked)
+	}
+	keepThroughASecurityChange := func(t *testing.T, session *model.UserSession) {
+		authVersion, err := model.BumpUserAuthVersion(session.UserID)
+		assert.NoError(t, err)
+		_, err = model.AdvanceUserSessionAuthVersion(session.UserID, session.SID, session.Version, session.UserAuthVersion, authVersion)
+		assert.NoError(t, err)
+	}
+	tests := []struct {
+		name          string
+		afterRotation bool // otherwise between the checks of the session and its rotation
+		change        func(t *testing.T, session *model.UserSession)
+		wantErr       error
+	}{
+		{name: "revoked before the rotation", change: revoke, wantErr: ErrLoginSessionRevoked},
+		{name: "revoked after the rotation", afterRotation: true, change: revoke, wantErr: ErrLoginSessionRevoked},
+		{name: "kept through a security change after the rotation", afterRotation: true, change: keepThroughASecurityChange},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			useTestSessionSecret(t)
+			user := setupAuthSessionTestDB(t)
+			useRestartRedis(t)
+			login, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "test-agent")
+			require.NoError(t, err)
+			before, err := model.GetUserSessionBySID(login.Session.SID)
+			require.NoError(t, err)
+
+			changed := false
+			changeOnce := func(table string) func(tx *gorm.DB) {
+				return func(tx *gorm.DB) {
+					if tx.Statement.Table == table && !changed {
+						changed = true
+						tc.change(t, before)
+					}
+				}
+			}
+			const callbackName = "test:change_the_session"
+			if tc.afterRotation {
+				require.NoError(t, model.DB.Callback().Update().After("gorm:update").Register(callbackName, changeOnce("user_sessions")))
+			} else {
+				require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register(callbackName, changeOnce("users")))
+			}
+
+			refreshed, _, err := RefreshLoginSession(login.RefreshToken, "", "127.0.0.1", "test-agent")
+			require.True(t, changed)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err, "the session is still active: refusing would sign the user out")
+			requireSignedIn(t, refreshed)
+			next, _, err := RefreshLoginSession(refreshed.RefreshToken, "", "127.0.0.1", "test-agent")
+			require.NoError(t, err, "the token handed out must be the current one")
+			requireSignedIn(t, next)
+		})
 	}
 }
 
@@ -767,11 +849,51 @@ func TestRefreshTokenRotationDatabaseMatrix(t *testing.T) {
 			t.Run("logout with the previous token", func(t *testing.T) {
 				tokens, live := loginAndRotate(t, user.Id, 2)
 				ageLoginSession(t, live.Session.SID, time.Hour)
-				require.NoError(t, RevokeByRefreshToken(tokens[0], "", "logout"))
-				assert.Empty(t, revokedReason(live.Session.SID), "an older token cannot end the session by signing out")
-				require.NoError(t, RevokeByRefreshToken(tokens[1], "", "logout"))
+				require.NoError(t, RevokeByRefreshToken(tokens[1], "", "127.0.0.1", "logout"))
 				assert.Equal(t, "logout", revokedReason(live.Session.SID))
 			})
+			t.Run("logout with an older token", func(t *testing.T) {
+				tokens, live := loginAndRotate(t, user.Id, 2)
+				ageLoginSession(t, live.Session.SID, time.Hour)
+				logged := captureSysLog(t)
+				require.NoError(t, RevokeByRefreshToken(tokens[0], "", "192.0.2.7", "logout"))
+				assert.Equal(t, "refresh_reuse", revokedReason(live.Session.SID))
+				assert.Equal(t, 1, strings.Count(logged.String(), "a refresh token from 2 rotations ago was presented from 192.0.2.7"))
+				_, _, err := RefreshLoginSession(live.RefreshToken, "", "127.0.0.1", "test-agent")
+				assert.ErrorIs(t, err, ErrLoginSessionRevoked, "signing out must end the session for whoever holds the newer token")
+			})
+			t.Run("security change", func(t *testing.T) {
+				tokens, live := loginAndRotate(t, user.Id, 1)
+				identity, err := ParseAccessToken(live.AccessToken)
+				require.NoError(t, err)
+				_, err = AdvanceCurrentSessionSecurity(identity, "password_changed")
+				require.NoError(t, err)
+				_, _, err = RefreshLoginSession(tokens[0], "", "192.0.2.7", "other-agent")
+				assert.ErrorIs(t, err, ErrRefreshTokenInvalid, "a copy of the previous token must not outlive the change")
+				kept, _, err := RefreshLoginSession(live.RefreshToken, "", "127.0.0.1", "test-agent")
+				require.NoError(t, err, "the browser that made the change stays signed in")
+				requireSignedIn(t, kept)
+			})
+			// MySQL finds the row under these spellings too, so a rotation with one
+			// of them would leave the browser's own cookie outside the chain.
+			for name, respell := range map[string]func(sid string) string{
+				"upper case": strings.ToUpper,
+				"padded":     func(sid string) string { return "\x01" + sid + "\x02" },
+			} {
+				t.Run("session id in another spelling, "+name, func(t *testing.T) {
+					_, live := loginAndRotate(t, user.Id, 1)
+					sid, secret, _ := splitRefreshToken(live.RefreshToken)
+					ageLoginSession(t, sid, time.Hour)
+					respelled := respell(sid) + "." + secret
+					_, _, err := RefreshLoginSession(respelled, "", "192.0.2.7", "other-agent")
+					assert.ErrorIs(t, err, ErrRefreshTokenInvalid)
+					require.NoError(t, RevokeByRefreshToken(respelled, "", "127.0.0.1", "logout"))
+					stored, err := model.GetUserSessionBySID(sid)
+					require.NoError(t, err)
+					assert.Equal(t, model.UserSessionStatusActive, stored.Status)
+					assert.Equal(t, hashRefreshSecret(secret), stored.RefreshHash, "nothing was rotated")
+				})
+			}
 		})
 	}
 }
@@ -793,7 +915,7 @@ func TestIndependentRedisSessionRevokeConvergesAfterCacheTTL(t *testing.T) {
 	assert.NotEmpty(t, cachedLoginSessionKey(t, serverB), "node B must hold its own session cache entry")
 
 	common.RDB = clientA
-	require.NoError(t, RevokeByRefreshToken(bundle.RefreshToken, bundle.Session.SID, "logout"))
+	require.NoError(t, RevokeByRefreshToken(bundle.RefreshToken, bundle.Session.SID, "127.0.0.1", "logout"))
 
 	serverB.FastForward(3 * time.Second)
 	common.RDB = clientB

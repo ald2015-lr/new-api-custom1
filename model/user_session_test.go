@@ -252,7 +252,7 @@ func TestRotateUserSessionRefreshKeepsThePreviousDigestUntilItsSuccessorIsRotate
 	first := session.RefreshHash
 	require.NoError(t, CreateUserSession(session))
 	rotate := func(presented, next string, at int64) (*UserSession, error) {
-		return RotateUserSessionRefresh(1002, session.SID, presented, next, at, grace, minInterval)
+		return RotateUserSessionRefresh(1002, session.SID, presented, next, "192.0.2.7", at, grace, minInterval)
 	}
 
 	rotated, err := rotate(first, "second", now+10)
@@ -312,18 +312,26 @@ func TestLateRefreshDoesNotOverwriteARequestThatFinishedFirst(t *testing.T) {
 	const grace, minInterval = 30 * time.Second, time.Minute
 	now := time.Now().Unix()
 	late := now + 3600
+	rotate := func(sid, presented, next string, at int64) error {
+		_, err := RotateUserSessionRefresh(1002, sid, presented, next, "192.0.2.7", at, grace, minInterval)
+		return err
+	}
 	tests := []struct {
-		name                         string
-		otherPresents, otherNext     string
-		otherAt                      int64
-		wantErr                      error
-		wantCurrent, wantPrevious    string
-		wantValidUntil, wantActiveAt int64
+		name                      string
+		other                     func(sid string) error
+		wantErr                   error
+		wantCurrent, wantPrevious string
+		wantValidUntil            int64
+		wantActiveAt              int64
 	}{
-		{name: "the successor is rotated", otherPresents: "second", otherNext: "third", otherAt: late,
+		{name: "the successor is rotated", other: func(sid string) error { return rotate(sid, "second", "third", late) },
 			wantErr: ErrUserSessionRefreshInvalid, wantCurrent: "third", wantPrevious: "second", wantValidUntil: late + 30, wantActiveAt: late},
-		{name: "the same late request", otherPresents: "first", otherNext: "second", otherAt: late + 5,
+		{name: "the same late request", other: func(sid string) error { return rotate(sid, "first", "second", late+5) },
 			wantCurrent: "second", wantPrevious: "first", wantValidUntil: late + 35, wantActiveAt: late + 5},
+		{name: "a security change that keeps the session", other: func(sid string) error {
+			_, err := AdvanceUserSessionAuthVersion(1002, sid, 1, 1, 2)
+			return err
+		}, wantErr: ErrUserSessionRefreshInvalid, wantCurrent: "second", wantActiveAt: now},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -332,8 +340,7 @@ func TestLateRefreshDoesNotOverwriteARequestThatFinishedFirst(t *testing.T) {
 			session := newTestUserSession("overtaken-session", 1002, now)
 			session.RefreshHash = "first"
 			require.NoError(t, CreateUserSession(session))
-			_, err := RotateUserSessionRefresh(1002, session.SID, "first", "second", now, grace, minInterval)
-			require.NoError(t, err)
+			require.NoError(t, rotate(session.SID, "first", "second", now))
 
 			otherDone := false
 			callbackName := "test:finish_another_refresh_first"
@@ -342,10 +349,9 @@ func TestLateRefreshDoesNotOverwriteARequestThatFinishedFirst(t *testing.T) {
 					return
 				}
 				otherDone = true
-				_, err := RotateUserSessionRefresh(1002, session.SID, tc.otherPresents, tc.otherNext, tc.otherAt, grace, minInterval)
-				assert.NoError(t, err)
+				assert.NoError(t, tc.other(session.SID))
 			}))
-			_, err = RotateUserSessionRefresh(1002, session.SID, "first", "second", late, grace, minInterval)
+			err := rotate(session.SID, "first", "second", late)
 			require.NoError(t, DB.Callback().Update().Remove(callbackName))
 			assert.True(t, otherDone)
 			assert.ErrorIs(t, err, tc.wantErr)
@@ -356,7 +362,7 @@ func TestLateRefreshDoesNotOverwriteARequestThatFinishedFirst(t *testing.T) {
 			assert.Equal(t, tc.wantCurrent, stored.RefreshHash)
 			assert.Equal(t, tc.wantPrevious, stored.PreviousRefreshHash)
 			assert.Equal(t, tc.wantValidUntil, stored.PreviousValidUntil)
-			assert.Equal(t, tc.wantActiveAt, stored.LastActiveAt)
+			assert.InDelta(t, tc.wantActiveAt, stored.LastActiveAt, 3)
 		})
 	}
 }
@@ -389,7 +395,7 @@ func TestUserSessionPreviousRefreshHashNormalizesLegacyPadding(t *testing.T) {
 			"previous_refresh_hash": digest + "   ",
 			"previous_valid_until":  now + 60,
 		}).Error)
-	recovered, err := RotateUserSessionRefresh(valid.UserID, valid.SID, digest, strings.Repeat("c", 64), now+1, 30*time.Second, time.Minute)
+	recovered, err := RotateUserSessionRefresh(valid.UserID, valid.SID, digest, strings.Repeat("c", 64), "192.0.2.7", now+1, 30*time.Second, time.Minute)
 	require.NoError(t, err)
 	assert.Equal(t, valid.RefreshHash, recovered.RefreshHash)
 

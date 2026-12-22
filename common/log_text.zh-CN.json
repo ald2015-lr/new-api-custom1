@@ -752,7 +752,7 @@
   "loadFromURL: initiating download": "loadFromURL: 开始下载",
   "loadFromURL: reading response body": "loadFromURL: 读取响应体",
   "login session %s of user %d revoked (refresh_reuse): a refresh token from %d rotations ago was presented from %s, %d s after the current one was issued": "登录会话 %s（用户 %d）已吊销（refresh_reuse）：收到 %d 次轮换之前的旧刷新令牌，来源 %s，当前令牌已发出 %d 秒",
-  "login session %s of user %d: the client did not keep the refresh token issued %d s ago and got it again": "登录会话 %s（用户 %d）：客户端没有存下 %d 秒前发出的刷新令牌，已再发一次",
+  "login session %s of user %d: the client at %s did not keep the refresh token issued %d s ago and got it again": "登录会话 %s（用户 %d）：来自 %s 的客户端没有存下 %d 秒前发出的刷新令牌，已再发一次",
   "manual topup": "管理员补单",
   "memory cache enabled": "已启用内存缓存",
   "midjourney response body: %s": "Midjourney 响应体: %s",

@@ -66,7 +66,7 @@ func AuthLogout(c *gin.Context) {
 			}
 			cookieCleared := false
 			if cookieErr == nil && hasCookieSID && cookieSID == identity.SessionID {
-				if err := service.RevokeByRefreshToken(rawRefreshToken, identity.SessionID, "logout"); err != nil {
+				if err := service.RevokeByRefreshToken(rawRefreshToken, identity.SessionID, c.ClientIP(), "logout"); err != nil {
 					writeAuthSessionError(c, err)
 					return
 				}
@@ -86,7 +86,7 @@ func AuthLogout(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 		return
 	}
-	if err := service.RevokeByRefreshToken(rawRefreshToken, expectedSID, "logout"); err != nil {
+	if err := service.RevokeByRefreshToken(rawRefreshToken, expectedSID, c.ClientIP(), "logout"); err != nil {
 		writeAuthSessionError(c, err)
 		return
 	}

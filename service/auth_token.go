@@ -23,8 +23,10 @@ const (
 	RefreshReplayWindow = 30 * time.Second
 	// RefreshRotationInterval is how long a rotated refresh token is handed out
 	// again before it is rotated in turn. Chromium writes cookies to disk about
-	// every 30 s, so a browser that is killed loses at most one rotation.
-	RefreshRotationInterval = time.Minute
+	// every 30 s, so a minute lets a slow response arrive and be saved: a browser
+	// that is killed then loses at most one rotation. The replay window comes on
+	// top because a token handed out again inside it is not recorded.
+	RefreshRotationInterval = RefreshReplayWindow + time.Minute
 	// maxRefreshTokenAncestry bounds the search for an older token of the same
 	// session: 30 days of refreshing every 15 minutes are 2880 rotations.
 	maxRefreshTokenAncestry = 4096
