@@ -31,8 +31,8 @@ import { createSectionMeta } from '../utils/section-meta'
  * checked by ../__tests__/section-meta.test.tsx).
  */
 // Quota, prices and rewards are recharge information: a deputy admin (no
-// billing:read) sees none of them. The payment gateway is root's unless root
-// grants payment_gateway to one admin.
+// billing:read) sees none of them. The payment gateway and the top-up
+// promotions are root's unless root grants payment_gateway to one admin.
 const BILLING_READ = {
   resource: ADMIN_PERMISSION_RESOURCES.BILLING,
   action: ADMIN_PERMISSION_ACTIONS.READ,
@@ -84,6 +84,11 @@ const BILLING_SECTIONS = [
     requiredPermission: PAYMENT_GATEWAY_READ,
   },
   {
+    id: 'topup-promotions',
+    titleKey: 'Top-up promotions',
+    requiredPermission: PAYMENT_GATEWAY_READ,
+  },
+  {
     id: 'checkin',
     titleKey: 'Check-in Rewards',
     requiredPermission: BILLING_READ,
@@ -104,17 +109,19 @@ export const BILLING_DEFAULT_SECTION = billingMeta.defaultSection
 export const getBillingSectionNavItems = billingMeta.getSectionNavItems
 export const resolveBillingSection = billingMeta.resolveAllowedSection
 
+/** Sections whose options are `payment_setting.*` keys. */
+const PAYMENT_GATEWAY_SECTIONS = new Set(['payment', 'topup-promotions'])
+
 /**
  * What saving a billing section needs besides option:write: the payment
- * gateway needs payment_gateway:write, the other sections billing:write, as
- * the server checks per option key.
+ * gateway and the top-up promotions need payment_gateway:write, the other
+ * sections billing:write, as the server checks per option key.
  */
 export function billingSectionWritePermission(sectionId: string) {
   return {
-    resource:
-      sectionId === 'payment'
-        ? ADMIN_PERMISSION_RESOURCES.PAYMENT_GATEWAY
-        : ADMIN_PERMISSION_RESOURCES.BILLING,
+    resource: PAYMENT_GATEWAY_SECTIONS.has(sectionId)
+      ? ADMIN_PERMISSION_RESOURCES.PAYMENT_GATEWAY
+      : ADMIN_PERMISSION_RESOURCES.BILLING,
     action: ADMIN_PERMISSION_ACTIONS.WRITE,
   }
 }
