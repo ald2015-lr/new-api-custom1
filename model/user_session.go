@@ -30,7 +30,6 @@ var (
 	ErrUserSessionInactive              = errors.New("user session is inactive")
 	ErrUserSessionRefreshInvalid        = errors.New("user session refresh token is invalid")
 	ErrUserSessionRefreshRace           = errors.New("user session refresh is already in progress")
-	ErrUserSessionRefreshReuse          = errors.New("user session refresh token was reused")
 	ErrUserSessionLimit                 = errors.New("active user session limit reached")
 	ErrUserSessionIssuanceLimit         = errors.New("user session issuance limit reached")
 	errUserSessionCacheObservationStale = errors.New("user session cache observation is stale")
@@ -465,12 +464,24 @@ func ListActiveUserSessions(userID int, currentSID string, now int64) ([]UserSes
 	return sessions, nil
 }
 
-// RotateUserSessionRefresh atomically rotates HMAC digests. The UPDATE itself
-// is a compare-and-swap so SQLite, where lockForUpdate is intentionally a
-// no-op, has the same single-winner behavior as MySQL and PostgreSQL. Only a
-// recognized previous digest outside its grace window is treated as reuse;
-// an unknown secret never revokes the victim session.
-func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, now int64, grace time.Duration) (*UserSession, error) {
+// RotateUserSessionRefresh decides what a presented refresh digest gets and
+// returns the session as stored afterwards: its RefreshHash is the digest of
+// the token to hand out, which is the presented one when nothing was rotated.
+//
+//   - The current digest is rotated to nextHash, unless it was handed out less
+//     than minInterval ago; then nothing is written.
+//   - The previous digest stays valid until its successor is rotated, because
+//     presenting it means the client never kept the successor (a response or a
+//     cookie write that was lost). Later than grace after the successor was
+//     handed out, that is recorded and counts as handing it out again.
+//   - Any other digest is ErrUserSessionRefreshInvalid. The session comes with
+//     it so that the caller, who knows the secret, can tell an older token of
+//     this session from an unknown one.
+//
+// The UPDATE is a compare-and-swap on refresh_hash and previous_valid_until, so
+// SQLite, where lockForUpdate is intentionally a no-op, has the same single
+// winner as MySQL and PostgreSQL.
+func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, now int64, grace, minInterval time.Duration) (*UserSession, error) {
 	if userID <= 0 || sid == "" || presentedHash == "" || nextHash == "" || hmac.Equal([]byte(presentedHash), []byte(nextHash)) {
 		return nil, ErrUserSessionInvalid
 	}
@@ -491,76 +502,64 @@ func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, n
 			return nil, ErrUserSessionInactive
 		}
 
-		if hmac.Equal([]byte(session.RefreshHash), []byte(presentedHash)) {
-			result := DB.Model(&UserSession{}).
-				Where("sid = ? AND user_id = ? AND status = ? AND revoked_at = ? AND expires_at > ? AND refresh_hash = ?",
-					sid, userID, UserSessionStatusActive, 0, now, presentedHash).
-				Updates(map[string]any{
-					"previous_refresh_hash": session.RefreshHash,
-					"previous_valid_until":  now + graceSeconds,
-					"refresh_hash":          nextHash,
-					"last_active_at":        now,
-				})
-			if result.Error != nil {
-				return nil, result.Error
+		currentAge := now - (session.PreviousValidUntil - graceSeconds)
+		next := session
+		next.PreviousValidUntil = now + graceSeconds
+		next.LastActiveAt = now
+		switch {
+		case hmac.Equal([]byte(session.RefreshHash), []byte(presentedHash)):
+			if session.PreviousRefreshHash != "" && currentAge < int64(minInterval/time.Second) {
+				return &session, nil
 			}
-			if result.RowsAffected == 0 {
-				continue
+			next.PreviousRefreshHash = session.RefreshHash
+			next.RefreshHash = nextHash
+		case session.PreviousRefreshHash != "" && hmac.Equal([]byte(session.PreviousRefreshHash), []byte(presentedHash)):
+			if now <= session.PreviousValidUntil {
+				return &session, nil
 			}
-			session.PreviousRefreshHash = session.RefreshHash
-			session.PreviousValidUntil = now + graceSeconds
-			session.RefreshHash = nextHash
-			session.LastActiveAt = now
-			if err := writeUserSessionCache(session.cacheEntry(), cacheDeadline); err != nil {
-				if errors.Is(err, errUserSessionCacheObservationStale) {
-					if confirmErr := confirmUserSessionActiveSnapshot(&session); confirmErr != nil {
-						return nil, confirmErr
-					}
-				} else if errors.Is(err, ErrUserSessionInactive) {
-					return nil, err
-				} else {
-					common.SysLog(common.LogText("failed to update rotated user session cache: %s", err.Error()))
-				}
-			}
-			return &session, nil
+		default:
+			return &session, ErrUserSessionRefreshInvalid
 		}
 
-		if session.PreviousRefreshHash == "" || !hmac.Equal([]byte(session.PreviousRefreshHash), []byte(presentedHash)) {
-			return nil, ErrUserSessionRefreshInvalid
-		}
-		if now <= session.PreviousValidUntil {
-			return &session, ErrUserSessionRefreshRace
-		}
-
-		// Once a known previous token is replayed outside the grace window the
-		// whole token family is compromised. Publish the deny fence first, then
-		// revoke the active row regardless of a concurrent refresh rotation.
-		if err := writeUserSessionDenyFence(&session, UserSessionStatusRevoking, now, "refresh_reuse"); err != nil {
-			return nil, err
-		}
-		result := DB.Model(&UserSession{}).
-			Where("sid = ? AND user_id = ? AND status = ? AND revoked_at = ? AND expires_at > ?",
-				sid, userID, UserSessionStatusActive, 0, now).
+		// One statement is atomic by itself; the transaction GORM would open
+		// around it costs two more round trips to the database.
+		result := DB.Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&UserSession{}).
+			Where("sid = ? AND user_id = ? AND status = ? AND revoked_at = ? AND expires_at > ? AND refresh_hash = ? AND previous_valid_until = ?",
+				sid, userID, UserSessionStatusActive, 0, now, session.RefreshHash, session.PreviousValidUntil).
 			Updates(map[string]any{
-				"status":         UserSessionStatusRevoked,
-				"revoked_at":     now,
-				"revoked_reason": "refresh_reuse",
+				"previous_refresh_hash": next.PreviousRefreshHash,
+				"previous_valid_until":  next.PreviousValidUntil,
+				"refresh_hash":          next.RefreshHash,
+				"last_active_at":        next.LastActiveAt,
 			})
 		if result.Error != nil {
 			return nil, result.Error
 		}
 		if result.RowsAffected == 0 {
-			return nil, ErrUserSessionInactive
+			continue
 		}
-		session.Status = UserSessionStatusRevoked
-		session.RevokedAt = now
-		session.RevokedReason = "refresh_reuse"
-		if err := writeUserSessionCache(session.cacheEntry(), time.Time{}); err != nil {
-			common.SysLog(common.LogText("failed to cache refresh-reuse session revoke: %s", err.Error()))
+		if next.RefreshHash == session.RefreshHash {
+			common.SysLog(common.LogText("login session %s of user %d: the client did not keep the refresh token issued %d s ago and got it again", ShortSessionID(sid), userID, currentAge))
 		}
-		return nil, ErrUserSessionRefreshReuse
+		if err := writeUserSessionCache(next.cacheEntry(), cacheDeadline); err != nil {
+			if errors.Is(err, errUserSessionCacheObservationStale) {
+				if confirmErr := confirmUserSessionActiveSnapshot(&next); confirmErr != nil {
+					return nil, confirmErr
+				}
+			} else if errors.Is(err, ErrUserSessionInactive) {
+				return nil, err
+			} else {
+				common.SysLog(common.LogText("failed to update rotated user session cache: %s", err.Error()))
+			}
+		}
+		return &next, nil
 	}
-	return nil, ErrUserSessionRefreshInvalid
+	return nil, ErrUserSessionRefreshRace
+}
+
+// ShortSessionID is the part of a session id that log lines carry.
+func ShortSessionID(sid string) string {
+	return sid[:min(len(sid), 8)]
 }
 
 func RevokeUserSession(userID int, sid, reason string) (bool, error) {
@@ -618,7 +617,7 @@ func RevokeUserSession(userID int, sid, reason string) (bool, error) {
 
 // RevokeUserSessionByRefreshHash is used when logout is authenticated only by
 // the HttpOnly refresh cookie. Possession of a SID alone is insufficient. The
-// immediately previous digest is accepted only inside the refresh race window.
+// previous digest is accepted for as long as RotateUserSessionRefresh takes it.
 func RevokeUserSessionByRefreshHash(sid, presentedHash, reason string) (bool, error) {
 	if sid == "" || presentedHash == "" {
 		return false, ErrUserSessionInvalid
@@ -637,7 +636,7 @@ func RevokeUserSessionByRefreshHash(sid, presentedHash, reason string) (bool, er
 			return nil
 		}
 		validCurrent := hmac.Equal([]byte(session.RefreshHash), []byte(presentedHash))
-		validPrevious := session.PreviousRefreshHash != "" && now <= session.PreviousValidUntil &&
+		validPrevious := session.PreviousRefreshHash != "" &&
 			hmac.Equal([]byte(session.PreviousRefreshHash), []byte(presentedHash))
 		if !validCurrent && !validPrevious {
 			return nil

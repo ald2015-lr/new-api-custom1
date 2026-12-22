@@ -17,14 +17,21 @@ import (
 )
 
 const (
-	AccessTokenTTL        = 15 * time.Minute
-	SecurityProofTTL      = time.Minute
-	LoginSessionTTL       = 30 * 24 * time.Hour
-	RefreshReplayWindow   = 30 * time.Second
-	accessTokenUse        = "access"
-	securityProofTokenUse = "security_proof"
-	authTokenIssuer       = "new-api"
-	authTokenAudience     = "new-api-dashboard"
+	AccessTokenTTL      = 15 * time.Minute
+	SecurityProofTTL    = time.Minute
+	LoginSessionTTL     = 30 * 24 * time.Hour
+	RefreshReplayWindow = 30 * time.Second
+	// RefreshRotationInterval is how long a rotated refresh token is handed out
+	// again before it is rotated in turn. Chromium writes cookies to disk about
+	// every 30 s, so a browser that is killed loses at most one rotation.
+	RefreshRotationInterval = time.Minute
+	// maxRefreshTokenAncestry bounds the search for an older token of the same
+	// session: 30 days of refreshing every 15 minutes are 2880 rotations.
+	maxRefreshTokenAncestry = 4096
+	accessTokenUse          = "access"
+	securityProofTokenUse   = "security_proof"
+	authTokenIssuer         = "new-api"
+	authTokenAudience       = "new-api-dashboard"
 )
 
 var (

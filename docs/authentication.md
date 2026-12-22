@@ -5,7 +5,7 @@
 ## 鉴权模型
 
 - Access Token 是有效期 15 分钟的 JWT，只保存在浏览器内存中，通过 `Authorization: Bearer <token>` 发送。
-- Refresh Token 是随机不透明值，有效期最长 30 天。浏览器只通过 `HttpOnly`、`SameSite=Strict` Cookie 持有它；服务端仅保存 HMAC 摘要，并在每次刷新时轮换。
+- Refresh Token 是随机不透明值，有效期最长 30 天。浏览器只通过 `HttpOnly`、`SameSite=Strict` Cookie 持有它；服务端仅保存 HMAC 摘要，并在刷新时轮换（同一个令牌 60 秒内不重复轮换）。会话从登录起最长 30 天，刷新不会延长它；没有单独的空闲超时。
 - `new_api_has_session` 是 Refresh Cookie 的会话提示，值恒为 `1`，`Path=/`、非 `HttpOnly`，与 Refresh Cookie 同时写入、同时清除、同一过期时间。它只声明"曾签发过 Refresh Cookie"，不含任何凭据，也不参与任何鉴权判定；伪造它唯一的效果是自费一次注定失败的 refresh。它存在的原因是 Refresh Cookie 被 `HttpOnly` 和 `Path=/api/user/auth` 双重限制，`/` 上的页面无法判断自己是否匿名，否则每次冷启动都要发一次注定 401 的 refresh，而该请求还会占用按 IP 计数的 `CriticalRateLimit` 配额。
 - `user_sessions` 是登录会话控制面，记录设备、IP、登录方式、最后活跃时间、到期时间和撤销状态。数据库中的 Session 状态是最终权威；撤销传播速度取决于下文所述的 Redis 拓扑。
 - 用户的密码、状态、角色或安全因子发生安全相关变化时，`auth_version` 会递增并使旧登录会话失效。订阅带来的分组升降级只刷新授权缓存，不会退出任何登录设备。
@@ -57,15 +57,30 @@
 
 | 接口 | 鉴权 | 用途 |
 | --- | --- | --- |
-| `POST /api/user/auth/refresh` | Refresh Cookie；Secure 模式附加 Origin 校验 | 轮换 Refresh Token 并签发新的 Access Token |
-| `POST /api/user/auth/logout` | Refresh Cookie；Secure 模式附加 Origin 校验，可同时携带 Bearer | 撤销当前登录会话并清除 Cookie |
+| `POST /api/user/auth/refresh` | Refresh Cookie；Secure 模式附加 Origin 校验 | 签发新的 Access Token，并按下文规则轮换 Refresh Token |
+| `POST /api/user/auth/logout` | Refresh Cookie；Secure 模式附加 Origin 校验，可同时携带 Bearer | 撤销当前登录会话并清除 Cookie。只带 Cookie 时，当前和上一个 Refresh Token 都有效 |
 | `GET /api/user/sessions` | Bearer | 查看当前鉴权版本的有效登录会话，当前会话优先，最多 100 条 |
 | `DELETE /api/user/sessions/:sid` | Bearer | 撤销指定登录会话，包括当前会话 |
 | `POST /api/user/sessions/revoke-others` | Bearer | 保留当前会话并撤销其他会话 |
 
 客户端内存中已有会话时，应在 refresh/logout 请求中发送 `X-Auth-Session: <sid>`。Refresh Cookie 与该 SID 不一致时，两个端点都返回 `409 AUTH_SESSION_MISMATCH`，且不会轮换、撤销或清除任何会话；客户端先通过 refresh 清除本标签页的旧 SID、恢复 Cookie 当前对应的会话，再重试 logout。冷启动尚无内存会话时可以省略该请求头。
 
-并发使用同一个 Refresh Token 时，服务端通过确定性轮换恢复同一个后继 Token，多个浏览器标签页不会因丢失“胜者”响应而被迫退出。最近一代 Refresh Token 在短暂容错窗口结束后再次出现会撤销对应会话；无法识别的更早代或随机 Token 只会被拒绝，不会允许攻击者凭猜测踢掉会话。
+后继 Refresh Token 由当前令牌确定性派生，所以同一个令牌不管并发提交多少次，得到的都是同一个后继。服务端收到 Refresh Token 时按下面的规则处理（会话已到期、已撤销，或用户被禁用、鉴权版本已变时，一律先拒绝）：
+
+| 收到的令牌 | 处理 |
+| --- | --- |
+| 当前令牌 | 轮换并返回后继；距它上次发出不到 60 秒时不轮换，原样返回。登录后的第一次刷新总是轮换 |
+| 上一个令牌 | 返回同一个后继，直到后继自己被轮换为止，没有别的时间限制。超过 30 秒才来的，重新计算上面的 60 秒并记一行日志 |
+| 同一会话更早的令牌（最多往回找 4096 次轮换） | 撤销会话，原因 `refresh_reuse`，返回 `401 AUTH_SESSION_REVOKED`，并记一行日志。请求在当前令牌发出之前（或同一秒）就已到达服务端的，返回 `409 AUTH_REFRESH_RACE`，不撤销 |
+| 认不出的令牌 | 返回 `401 AUTH_UNAUTHORIZED`，不撤销，不允许凭猜测踢掉会话 |
+
+上一个令牌再次出现，只说明客户端没有存下后继：响应在路上丢了，或者手机浏览器在 Cookie 写到磁盘之前就被系统结束，都会这样，这不是盗用的证据。更早的令牌再次出现，说明有人用过它的后继，会话有两个持有者。基于 Chromium 的浏览器默认大约每 30 秒把 Cookie 写到磁盘一次，60 秒的间隔让被突然结束的浏览器最多只落后一步。
+
+这样做的代价：偷到上一个令牌的人，在后继被轮换之前都能用它；两个持有者交替刷新、谁也不落后两步时，服务端发现不了，了解这条规则的人可以有意做到这一点。只要有一方落后两步，它下一次刷新就会让会话失效；此外，会话的 30 天上限、15 分钟的 Access Token、设备列表里的远程退出和 `auth_version` 都照常起作用。
+
+复制了浏览器 Cookie 的第二个持有者（从浏览器添加到主屏幕的网页应用、克隆或从备份恢复的手机）和盗用无法区分：其中一方落后两步或更多时，两边都要重新登录一次，之后各有各的会话。
+
+查询会话时数据库出错，返回 `500 AUTH_INTERNAL_ERROR`，不清除 Cookie，数据库恢复后同一个 Cookie 照常可用。
 
 前端使用 Web Locks 串行化同一浏览器配置文件中的刷新，并通过 BroadcastChannel（不支持时回退到 `storage` 事件）仅同步会话标识和登录/退出事件；Access Token 与 Refresh Token 都不会通过跨标签页消息传递或持久化到 Web Storage。
 
@@ -189,6 +204,7 @@ Proof 同时绑定用户、登录会话、用户鉴权版本、会话版本和 s
 - 数据库迁移会新增 `user_sessions`、`auth_flows`、`external_identity_claims` 和 `users.auth_version`，并为已有用户初始化鉴权版本、回填 Telegram 账号唯一归属；若历史数据中同一 Telegram ID 已绑定多个用户，迁移会拒绝继续启动，需先消除歧义。
 - 数据库迁移会为 Session 签发计数和分批清理新增索引；已有 `user_sessions` 很大时应为首次启动预留维护窗口。
 - `user_sessions.previous_refresh_hash` 会从定长 `char(64)` 迁移为 `varchar(64)`。应用会兼容读取历史定长字段留下的空格填充；迁移后的目标结构必须保持幂等，连续启动不应反复执行列类型变更。
+- Refresh Token 的重用规则（“浏览器接口”一节的表格）只由处理请求的节点执行，没有结构变化。滚动升级期间，旧节点仍按旧规则在上一个令牌超过 30 秒后撤销会话，直到最后一个旧节点升级完。
 - 仅 master 节点定时清理过期登录会话、超过配置保留期的 revoked 会话和已过保留期的 AuthFlow。
 - 未配置 `TRUSTED_PROXIES` 时会兼容信任回环和常见私网代理；使用公网负载均衡器、`100.64.0.0/10`、链路本地地址或自定义 CNI 网段的部署仍需显式配置。需要严格忽略所有转发头时设置为 `none`。
 - Redis 限流从近似滑动窗口改为原子固定窗口，存在明确的边界双倍突发语义。

@@ -266,6 +266,10 @@ func TestServerLogLanguage(t *testing.T) {
 		common.LogText("failed to store the NovelAI account reading of channel #%d: %v", 3, "database is locked"))
 	assert.Equal(t, "NovelAI 渠道 #3：通知 novelai_v5_used_up_3 没有发给任何 root 用户",
 		common.LogText("NovelAI channel #%d: no root user accepted the notice %s", 3, "novelai_v5_used_up_3"))
+	assert.Equal(t, "登录会话 750adb1c（用户 7）：客户端没有存下 3600 秒前发出的刷新令牌，已再发一次",
+		common.LogText("login session %s of user %d: the client did not keep the refresh token issued %d s ago and got it again", "750adb1c", 7, 3600))
+	assert.Equal(t, "登录会话 750adb1c（用户 7）已吊销（refresh_reuse）：收到 2 次轮换之前的旧刷新令牌，来源 192.0.2.7，当前令牌已发出 90 秒",
+		common.LogText("login session %s of user %d revoked (refresh_reuse): a refresh token from %d rotations ago was presented from %s, %d s after the current one was issued", "750adb1c", 7, 2, "192.0.2.7", 90))
 	common.SetLogLanguage("en")
 	assert.Equal(t, "channel #7 has 2 unfinished tasks", common.LogText(line, 7, 2))
 }

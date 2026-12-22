@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +20,8 @@ import (
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -366,6 +372,408 @@ func TestLoginSessionCreateRefreshAndRevoke(t *testing.T) {
 	require.NoError(t, RevokeByRefreshToken(refreshed.RefreshToken, refreshed.Session.SID, "logout"))
 	_, _, err = ValidateLoginSession(identity)
 	assert.True(t, errors.Is(err, ErrLoginSessionRevoked))
+}
+
+// ageLoginSession moves the last hand-out of the current refresh token and the
+// last activity of a session back by age, as if that much time had passed.
+func ageLoginSession(t *testing.T, sid string, age time.Duration) {
+	t.Helper()
+	seconds := int64(age / time.Second)
+	require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", sid).Updates(map[string]any{
+		"previous_valid_until": gorm.Expr("previous_valid_until - ?", seconds),
+		"last_active_at":       gorm.Expr("last_active_at - ?", seconds),
+	}).Error)
+}
+
+// loginAndRotate signs the user in, refreshes rotations times, each time after
+// the rotation interval, and returns the refresh tokens from the first to the
+// current one, with the last bundle.
+func loginAndRotate(t *testing.T, userID, rotations int) ([]string, *AuthBundle) {
+	t.Helper()
+	bundle, err := CreateLoginSession(userID, "password", "127.0.0.1", "test-agent")
+	require.NoError(t, err)
+	tokens := []string{bundle.RefreshToken}
+	for range rotations {
+		ageLoginSession(t, bundle.Session.SID, 2*RefreshRotationInterval)
+		bundle, _, err = RefreshLoginSession(bundle.RefreshToken, "", "127.0.0.1", "test-agent")
+		require.NoError(t, err)
+		require.NotContains(t, tokens, bundle.RefreshToken)
+		tokens = append(tokens, bundle.RefreshToken)
+	}
+	return tokens, bundle
+}
+
+func requireSignedIn(t *testing.T, bundle *AuthBundle) {
+	t.Helper()
+	identity, err := ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	_, _, err = ValidateLoginSession(identity)
+	require.NoError(t, err)
+}
+
+func captureSysLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logBuffer bytes.Buffer
+	common.LogWriterMu.Lock()
+	previousWriter := gin.DefaultWriter
+	gin.DefaultWriter = &logBuffer
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter = previousWriter
+		common.LogWriterMu.Unlock()
+	})
+	return &logBuffer
+}
+
+// assertLogHoldsNoSessionSecrets checks that a log text names the session only by its
+// short id and holds no refresh token, no digest and no access token.
+func assertLogHoldsNoSessionSecrets(t *testing.T, logged string, bundle *AuthBundle, refreshTokens ...string) {
+	t.Helper()
+	assert.Contains(t, logged, model.ShortSessionID(bundle.Session.SID))
+	assert.NotContains(t, logged, bundle.Session.SID)
+	assert.NotContains(t, logged, bundle.AccessToken)
+	for _, token := range refreshTokens {
+		_, secret, ok := splitRefreshToken(token)
+		require.True(t, ok)
+		assert.NotContains(t, logged, secret)
+		assert.NotContains(t, logged, hashRefreshSecret(secret))
+	}
+}
+
+func TestRefreshAfterALostResponseKeepsTheUserSignedIn(t *testing.T) {
+	for _, away := range []time.Duration{35 * time.Second, time.Hour, 24 * time.Hour, 29 * 24 * time.Hour} {
+		t.Run(away.String(), func(t *testing.T) {
+			useTestSessionSecret(t)
+			user := setupAuthSessionTestDB(t)
+			tokens, lost := loginAndRotate(t, user.Id, 1)
+			sid := lost.Session.SID
+			logged := captureSysLog(t)
+
+			// The browser never stored tokens[1] and comes back with tokens[0].
+			ageLoginSession(t, sid, away)
+			for range 3 {
+				again, _, err := RefreshLoginSession(tokens[0], "", "127.0.0.1", "test-agent")
+				require.NoError(t, err)
+				assert.Equal(t, tokens[1], again.RefreshToken)
+				assert.Equal(t, lost.Session.ExpiresAt, again.Session.ExpiresAt, "the session must not live longer because of it")
+				requireSignedIn(t, again)
+			}
+			assert.Equal(t, 1, strings.Count(logged.String(), "did not keep the refresh token"))
+			assertLogHoldsNoSessionSecrets(t, logged.String(), lost, tokens...)
+			stored, err := model.GetUserSessionBySID(sid)
+			require.NoError(t, err)
+			assert.InDelta(t, time.Now().Unix(), stored.LastActiveAt, 5, "the device list must show the visit")
+
+			// The successor was handed out again just now, so using it does not
+			// rotate it: losing this cookie write as well must not end the session.
+			quick, _, err := RefreshLoginSession(tokens[1], "", "127.0.0.1", "test-agent")
+			require.NoError(t, err)
+			assert.Equal(t, tokens[1], quick.RefreshToken)
+			_, _, err = RefreshLoginSession(tokens[0], "", "127.0.0.1", "test-agent")
+			require.NoError(t, err)
+
+			ageLoginSession(t, sid, RefreshRotationInterval)
+			next, _, err := RefreshLoginSession(tokens[1], "", "127.0.0.1", "test-agent")
+			require.NoError(t, err)
+			assert.NotContains(t, tokens, next.RefreshToken)
+			requireSignedIn(t, next)
+		})
+	}
+}
+
+func TestRefreshWithAnOlderTokenRevokesTheSession(t *testing.T) {
+	tests := []struct {
+		rotations int
+		redis     bool
+	}{
+		{rotations: 2},
+		{rotations: 5},
+		{rotations: 70},
+		{rotations: 2, redis: true},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("%d rotations, redis %t", tc.rotations, tc.redis), func(t *testing.T) {
+			useTestSessionSecret(t)
+			user := setupAuthSessionTestDB(t)
+			if tc.redis {
+				useRestartRedis(t)
+			}
+			tokens, live := loginAndRotate(t, user.Id, tc.rotations)
+			requireSignedIn(t, live)
+			ageLoginSession(t, live.Session.SID, time.Hour)
+			logged := captureSysLog(t)
+
+			_, _, err := RefreshLoginSession(tokens[0], "", "192.0.2.7", "other-agent")
+			assert.ErrorIs(t, err, ErrLoginSessionRevoked)
+
+			stored, err := model.GetUserSessionBySID(live.Session.SID)
+			require.NoError(t, err)
+			assert.Equal(t, model.UserSessionStatusRevoked, stored.Status)
+			assert.Equal(t, "refresh_reuse", stored.RevokedReason)
+			identity, err := ParseAccessToken(live.AccessToken)
+			require.NoError(t, err)
+			_, _, err = ValidateLoginSession(identity)
+			assert.ErrorIs(t, err, ErrLoginSessionRevoked, "the access token must stop working at once")
+			for _, token := range tokens[len(tokens)-2:] {
+				_, _, err = RefreshLoginSession(token, "", "127.0.0.1", "test-agent")
+				assert.ErrorIs(t, err, ErrLoginSessionRevoked)
+			}
+			assert.Equal(t, 1, strings.Count(logged.String(), "revoked (refresh_reuse)"))
+			assert.Contains(t, logged.String(), fmt.Sprintf("a refresh token from %d rotations ago was presented from 192.0.2.7", tc.rotations))
+			assertLogHoldsNoSessionSecrets(t, logged.String(), live, tokens...)
+		})
+	}
+}
+
+func TestRefreshWithAnUnknownTokenNeverRevokes(t *testing.T) {
+	randomSecret := func(_ *testing.T, tokens []string) string {
+		sid, _, _ := splitRefreshToken(tokens[0])
+		return sid + "." + strings.Repeat("x", 64)
+	}
+	tests := []struct {
+		name      string
+		rotations int
+		present   func(t *testing.T, tokens []string) string
+	}{
+		{name: "random secret", rotations: 2, present: randomSecret},
+		{name: "random secret, session never rotated", present: randomSecret},
+		{name: "token of another session", rotations: 2, present: func(t *testing.T, tokens []string) string {
+			sid, _, _ := splitRefreshToken(tokens[0])
+			stored, err := model.GetUserSessionBySID(sid)
+			require.NoError(t, err)
+			others, _ := loginAndRotate(t, stored.UserID, 2)
+			_, secret, _ := splitRefreshToken(others[0])
+			return sid + "." + secret
+		}},
+		{name: "older than the search goes back", rotations: 1, present: func(t *testing.T, tokens []string) string {
+			sid, secret, _ := splitRefreshToken(tokens[0])
+			for range maxRefreshTokenAncestry + 1 {
+				secret = deriveNextRefreshSecret(sid, secret)
+			}
+			require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", sid).Updates(map[string]any{
+				"previous_refresh_hash": strings.Repeat("a", 64),
+				"refresh_hash":          hashRefreshSecret(secret),
+			}).Error)
+			return tokens[0]
+		}},
+		{name: "signing key changed", rotations: 2, present: func(_ *testing.T, tokens []string) string {
+			common.SessionSecret = "another-session-secret-with-sufficient-entropy"
+			return tokens[0]
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			useTestSessionSecret(t)
+			user := setupAuthSessionTestDB(t)
+			tokens, live := loginAndRotate(t, user.Id, tc.rotations)
+			token := tc.present(t, tokens)
+			ageLoginSession(t, live.Session.SID, time.Hour)
+
+			_, _, err := RefreshLoginSession(token, "", "127.0.0.1", "test-agent")
+			assert.ErrorIs(t, err, ErrRefreshTokenInvalid)
+			stored, err := model.GetUserSessionBySID(live.Session.SID)
+			require.NoError(t, err)
+			assert.Equal(t, model.UserSessionStatusActive, stored.Status)
+			assert.Zero(t, stored.RevokedAt)
+		})
+	}
+}
+
+func TestEndedSessionRefusesEveryRefreshToken(t *testing.T) {
+	endings := map[string]func(t *testing.T, user *model.User, sid string){
+		"expired": func(t *testing.T, _ *model.User, sid string) {
+			require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", sid).Update("expires_at", time.Now().Unix()).Error)
+		},
+		"revoked": func(t *testing.T, user *model.User, sid string) {
+			revoked, err := model.RevokeUserSession(user.Id, sid, "user_revoked")
+			require.NoError(t, err)
+			require.True(t, revoked)
+		},
+		"user disabled": func(t *testing.T, user *model.User, _ string) {
+			require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusDisabled).Error)
+		},
+		"security change": func(t *testing.T, user *model.User, _ string) {
+			_, err := model.BumpUserAuthVersion(user.Id)
+			require.NoError(t, err)
+		},
+	}
+	for name, end := range endings {
+		for back, token := range []string{"current", "previous", "older"} {
+			t.Run(name+"/"+token, func(t *testing.T) {
+				useTestSessionSecret(t)
+				user := setupAuthSessionTestDB(t)
+				tokens, live := loginAndRotate(t, user.Id, 2)
+				ageLoginSession(t, live.Session.SID, time.Hour)
+				end(t, user, live.Session.SID)
+
+				_, _, err := RefreshLoginSession(tokens[len(tokens)-1-back], "", "127.0.0.1", "test-agent")
+				assert.ErrorIs(t, err, ErrLoginSessionRevoked)
+			})
+		}
+	}
+}
+
+func TestRefreshOvertakenByRotationsIsARaceNotReuse(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+	tokens, live := loginAndRotate(t, user.Id, 2)
+	// The current token was issued after this request arrived.
+	ageLoginSession(t, live.Session.SID, -10*time.Second)
+
+	_, _, err := RefreshLoginSession(tokens[0], "", "127.0.0.1", "test-agent")
+	assert.ErrorIs(t, err, ErrRefreshRace)
+	status, code := AuthSessionErrorCode(err)
+	assert.Equal(t, http.StatusConflict, status)
+	assert.Equal(t, "AUTH_REFRESH_RACE", code)
+
+	stored, err := model.GetUserSessionBySID(live.Session.SID)
+	require.NoError(t, err)
+	_, secret, _ := splitRefreshToken(tokens[0])
+	issuedAt := stored.PreviousValidUntil - int64(RefreshReplayWindow/time.Second)
+	assert.ErrorIs(t, refuseUnmatchedRefreshToken(stored, secret, "127.0.0.1", issuedAt), ErrRefreshRace, "arriving in the same second is not reuse")
+	requireSignedIn(t, live)
+	assert.ErrorIs(t, refuseUnmatchedRefreshToken(stored, secret, "127.0.0.1", issuedAt+1), ErrLoginSessionRevoked)
+}
+
+func TestRefreshReportsADatabaseFailureInsteadOfAnInvalidToken(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+	bundle, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "test-agent")
+	require.NoError(t, err)
+	forcedErr := errors.New("forced session lookup failure")
+	callbackName := "test:fail_user_session_lookup"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "user_sessions" {
+			tx.AddError(forcedErr)
+		}
+	}))
+
+	_, _, err = RefreshLoginSession(bundle.RefreshToken, "", "127.0.0.1", "test-agent")
+	assert.ErrorIs(t, err, forcedErr)
+	assert.NotErrorIs(t, err, ErrRefreshTokenInvalid)
+	status, code := AuthSessionErrorCode(err)
+	assert.Equal(t, http.StatusInternalServerError, status)
+	assert.Equal(t, "AUTH_INTERNAL_ERROR", code)
+
+	require.NoError(t, model.DB.Callback().Query().Remove(callbackName))
+	_, _, err = RefreshLoginSession(bundle.RefreshToken, "", "127.0.0.1", "test-agent")
+	require.NoError(t, err, "the token must work again once the database is back")
+}
+
+// refreshInParallel presents one refresh token in 20 requests at once, requires
+// every one to succeed with the same token and returns it.
+func refreshInParallel(t *testing.T, token string) string {
+	t.Helper()
+	const requests = 20
+	bundles, errs := make([]*AuthBundle, requests), make([]error, requests)
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Go(func() {
+			bundles[i], _, errs[i] = RefreshLoginSession(token, "", "127.0.0.1", "test-agent")
+		})
+	}
+	wg.Wait()
+	for i := range requests {
+		require.NoError(t, errs[i])
+		require.Equal(t, bundles[0].RefreshToken, bundles[i].RefreshToken)
+	}
+	return bundles[0].RefreshToken
+}
+
+// TestRefreshTokenRotationDatabaseMatrix runs on a SQLite file, and on the MySQL
+// and PostgreSQL databases that TEST_MYSQL_DSN and TEST_POSTGRES_DSN name.
+func TestRefreshTokenRotationDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "refresh.db") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			useTestSessionSecret(t)
+			setupAuthSessionTestDB(t)
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			previousType := common.MainDatabaseType()
+			model.DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			t.Cleanup(func() {
+				common.SetMainDatabaseType(previousType)
+				assert.NoError(t, sqlDB.Close())
+			})
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+			var version string
+			versionQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			user := &model.User{
+				Username: "refresh-matrix-user", AffCode: "refresh-matrix", Password: "unused-password-hash",
+				Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+			}
+			require.NoError(t, db.Create(user).Error)
+			t.Cleanup(func() {
+				assert.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.UserSession{}).Error)
+				assert.NoError(t, db.Unscoped().Delete(user).Error)
+			})
+			revokedReason := func(sid string) string {
+				stored, err := model.GetUserSessionBySID(sid)
+				require.NoError(t, err)
+				return stored.RevokedReason
+			}
+
+			t.Run("parallel requests and a lost response", func(t *testing.T) {
+				login, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "test-agent")
+				require.NoError(t, err)
+				sid, secret, _ := splitRefreshToken(login.RefreshToken)
+				successor := sid + "." + deriveNextRefreshSecret(sid, secret)
+				assert.Equal(t, successor, refreshInParallel(t, login.RefreshToken), "20 requests are one rotation")
+				ageLoginSession(t, sid, time.Hour)
+				logged := captureSysLog(t)
+				assert.Equal(t, successor, refreshInParallel(t, login.RefreshToken), "an hour later the lost successor is handed out again")
+				assert.Equal(t, 1, strings.Count(logged.String(), "did not keep the refresh token"), "20 requests are one late hand-out")
+				_, successorSecret, _ := splitRefreshToken(successor)
+				stored, err := model.GetUserSessionBySID(sid)
+				require.NoError(t, err)
+				assert.Equal(t, model.UserSessionStatusActive, stored.Status)
+				assert.Equal(t, hashRefreshSecret(secret), stored.PreviousRefreshHash)
+				assert.Equal(t, hashRefreshSecret(successorSecret), stored.RefreshHash)
+				assert.InDelta(t, time.Now().Unix(), stored.LastActiveAt, 30)
+			})
+			t.Run("older token", func(t *testing.T) {
+				tokens, live := loginAndRotate(t, user.Id, 2)
+				ageLoginSession(t, live.Session.SID, time.Hour)
+				_, _, err := RefreshLoginSession(tokens[0], "", "127.0.0.1", "test-agent")
+				assert.ErrorIs(t, err, ErrLoginSessionRevoked)
+				assert.Equal(t, "refresh_reuse", revokedReason(live.Session.SID))
+			})
+			t.Run("logout with the previous token", func(t *testing.T) {
+				tokens, live := loginAndRotate(t, user.Id, 2)
+				ageLoginSession(t, live.Session.SID, time.Hour)
+				require.NoError(t, RevokeByRefreshToken(tokens[0], "", "logout"))
+				assert.Empty(t, revokedReason(live.Session.SID), "an older token cannot end the session by signing out")
+				require.NoError(t, RevokeByRefreshToken(tokens[1], "", "logout"))
+				assert.Equal(t, "logout", revokedReason(live.Session.SID))
+			})
+		})
+	}
 }
 
 func TestIndependentRedisSessionRevokeConvergesAfterCacheTTL(t *testing.T) {

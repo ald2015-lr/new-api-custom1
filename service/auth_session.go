@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 const RefreshCookieName = "new_api_refresh"
@@ -232,6 +234,7 @@ func advanceCurrentSessionToVersion(identity AuthIdentity, nextUserAuthVersion i
 }
 
 func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*AuthBundle, *model.User, error) {
+	receivedAt := time.Now().Unix()
 	sid, secret, ok := splitRefreshToken(rawRefreshToken)
 	if !ok {
 		return nil, nil, ErrRefreshTokenInvalid
@@ -244,7 +247,10 @@ func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*A
 		if errors.Is(err, model.ErrUserSessionInactive) {
 			return nil, nil, ErrLoginSessionRevoked
 		}
-		return nil, nil, ErrRefreshTokenInvalid
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, ErrRefreshTokenInvalid
+		}
+		return nil, nil, err
 	}
 	if session.Status != model.UserSessionStatusActive || session.RevokedAt != 0 || session.ExpiresAt <= time.Now().Unix() {
 		return nil, nil, ErrLoginSessionRevoked
@@ -263,34 +269,75 @@ func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*A
 		return nil, nil, ErrLoginSessionRevoked
 	}
 	nextSecret := deriveNextRefreshSecret(sid, secret)
-	rotated, err := model.RotateUserSessionRefresh(session.UserID, sid, hashRefreshSecret(secret), hashRefreshSecret(nextSecret), time.Now().Unix(), RefreshReplayWindow)
-	if err != nil {
-		if errors.Is(err, model.ErrUserSessionRefreshRace) && rotated != nil &&
-			hashRefreshSecret(nextSecret) == rotated.RefreshHash {
-			bundle, issueErr := issueAuthBundle(rotated, sid+"."+nextSecret, true)
-			if issueErr != nil {
-				return nil, nil, issueErr
-			}
-			return bundle, currentUser, nil
-		}
-		if errors.Is(err, model.ErrUserSessionRefreshReuse) {
-			return nil, nil, ErrLoginSessionRevoked
-		}
-		if errors.Is(err, model.ErrUserSessionRefreshInvalid) {
-			return nil, nil, ErrRefreshTokenInvalid
-		}
-		if errors.Is(err, model.ErrUserSessionRefreshRace) {
-			return nil, nil, ErrRefreshRace
-		}
+	presentedHash, nextHash := hashRefreshSecret(secret), hashRefreshSecret(nextSecret)
+	stored, err := model.RotateUserSessionRefresh(session.UserID, sid, presentedHash, nextHash, time.Now().Unix(), RefreshReplayWindow, RefreshRotationInterval)
+	switch {
+	case errors.Is(err, model.ErrUserSessionRefreshInvalid):
+		return nil, nil, refuseUnmatchedRefreshToken(stored, secret, ip, receivedAt)
+	case errors.Is(err, model.ErrUserSessionRefreshRace):
+		return nil, nil, ErrRefreshRace
+	case errors.Is(err, model.ErrUserSessionInactive):
+		return nil, nil, ErrLoginSessionRevoked
+	case err != nil:
 		return nil, nil, err
 	}
-	rotated.IP = truncateAuthMetadata(ip, 64)
-	rotated.UserAgent = truncateAuthMetadata(userAgent, 512)
-	bundle, err := issueAuthBundle(rotated, sid+"."+nextSecret, true)
+	refreshSecret := nextSecret
+	if hmac.Equal([]byte(stored.RefreshHash), []byte(presentedHash)) {
+		refreshSecret = secret // not rotated: the client keeps the token it has
+	} else if !hmac.Equal([]byte(stored.RefreshHash), []byte(nextHash)) {
+		return nil, nil, ErrRefreshRace
+	}
+	stored.IP = truncateAuthMetadata(ip, 64)
+	stored.UserAgent = truncateAuthMetadata(userAgent, 512)
+	bundle, err := issueAuthBundle(stored, sid+"."+refreshSecret, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	return bundle, currentUser, nil
+}
+
+// refuseUnmatchedRefreshToken answers a token that is neither the current nor
+// the previous one of the session. A token from further back revokes the
+// session: somebody received its successor and used it, so whoever still
+// presents the older one is a second holder. A token that is not of this
+// session proves nothing and must not sign the owner out.
+func refuseUnmatchedRefreshToken(session *model.UserSession, secret, ip string, receivedAt int64) error {
+	rotations := rotationsSinceRefreshToken(session, secret)
+	if rotations == 0 {
+		return ErrRefreshTokenInvalid
+	}
+	currentIssuedAt := session.PreviousValidUntil - int64(RefreshReplayWindow/time.Second)
+	if receivedAt <= currentIssuedAt {
+		// The session moved on while this request waited in the server: its
+		// token was still good when it arrived.
+		return ErrRefreshRace
+	}
+	revoked, err := model.RevokeUserSession(session.UserID, session.SID, "refresh_reuse")
+	if err != nil {
+		return err
+	}
+	if revoked {
+		common.SysLog(common.LogText("login session %s of user %d revoked (refresh_reuse): a refresh token from %d rotations ago was presented from %s, %d s after the current one was issued",
+			model.ShortSessionID(session.SID), session.UserID, rotations, ip, receivedAt-currentIssuedAt))
+	}
+	return ErrLoginSessionRevoked
+}
+
+// rotationsSinceRefreshToken follows the rotation chain from secret and returns
+// how many rotations lead to the current token of the session, or 0 when it is
+// not reached within maxRefreshTokenAncestry.
+func rotationsSinceRefreshToken(session *model.UserSession, secret string) int {
+	if session.PreviousRefreshHash == "" {
+		return 0
+	}
+	rotateKey, hashKey := authSigningKey("refresh-rotate"), authSigningKey("refresh")
+	for rotations := 1; rotations <= maxRefreshTokenAncestry; rotations++ {
+		secret = common.GenerateHMACWithKey(rotateKey, session.SID+"."+secret)
+		if hmac.Equal([]byte(common.GenerateHMACWithKey(hashKey, secret)), []byte(session.RefreshHash)) {
+			return rotations
+		}
+	}
+	return 0
 }
 
 func RevokeByRefreshToken(rawRefreshToken, expectedSID, reason string) error {
@@ -322,17 +369,12 @@ func ListLoginSessions(userID int, currentSID string) ([]LoginSessionView, error
 	return views, nil
 }
 
-func WriteRefreshCookie(c *gin.Context, rawToken string) {
-	expiresAt := time.Now().Add(LoginSessionTTL)
-	if sid, _, ok := splitRefreshToken(rawToken); ok {
-		if session, err := model.GetUserSessionCached(sid); err == nil && session.ExpiresAt > time.Now().Unix() {
-			expiresAt = time.Unix(session.ExpiresAt, 0)
-		}
-	}
+func WriteRefreshCookie(c *gin.Context, bundle *AuthBundle) {
+	expiresAt := time.Unix(bundle.Session.ExpiresAt, 0)
 	maxAge := max(int(time.Until(expiresAt)/time.Second), 1)
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     RefreshCookieName,
-		Value:    rawToken,
+		Value:    bundle.RefreshToken,
 		Path:     "/api/user/auth",
 		MaxAge:   maxAge,
 		Expires:  expiresAt,

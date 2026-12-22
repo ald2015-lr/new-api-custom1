@@ -243,33 +243,122 @@ func TestUserSessionCreateListAndRevokeOne(t *testing.T) {
 	assert.Equal(t, second.SID, active.SID)
 }
 
-func TestRotateUserSessionRefreshRaceAndReuse(t *testing.T) {
+func TestRotateUserSessionRefreshKeepsThePreviousDigestUntilItsSuccessorIsRotated(t *testing.T) {
 	setupUserSessionTest(t)
+	const grace, minInterval = 30 * time.Second, time.Minute
 	now := time.Now().Unix()
 	createUserSessionTestUser(t, 1002, 1)
 	session := newTestUserSession("rotate-session", 1002, now)
+	first := session.RefreshHash
 	require.NoError(t, CreateUserSession(session))
+	rotate := func(presented, next string, at int64) (*UserSession, error) {
+		return RotateUserSessionRefresh(1002, session.SID, presented, next, at, grace, minInterval)
+	}
 
-	rotated, err := RotateUserSessionRefresh(1002, session.SID, session.RefreshHash, "next-hash", now+10, 30*time.Second)
+	rotated, err := rotate(first, "second", now+10)
 	require.NoError(t, err)
-	assert.Equal(t, "next-hash", rotated.RefreshHash)
-	assert.Equal(t, session.RefreshHash, rotated.PreviousRefreshHash)
+	assert.Equal(t, "second", rotated.RefreshHash)
+	assert.Equal(t, first, rotated.PreviousRefreshHash)
 	assert.Equal(t, now+40, rotated.PreviousValidUntil)
 
-	_, err = RotateUserSessionRefresh(1002, session.SID, session.RefreshHash, "unused-hash", now+20, 30*time.Second)
-	assert.ErrorIs(t, err, ErrUserSessionRefreshRace)
-	_, err = RotateUserSessionRefresh(1002, session.SID, "unknown-hash", "unused-hash", now+20, 30*time.Second)
-	assert.ErrorIs(t, err, ErrUserSessionRefreshInvalid)
-	stored, getErr := GetUserSessionBySID(session.SID)
-	require.NoError(t, getErr)
-	assert.Equal(t, UserSessionStatusActive, stored.Status)
+	inGrace, err := rotate(first, "second", now+20)
+	require.NoError(t, err)
+	assert.Equal(t, "second", inGrace.RefreshHash)
+	stored, err := GetUserSessionBySID(session.SID)
+	require.NoError(t, err)
+	assert.Equal(t, now+40, stored.PreviousValidUntil, "a lost response inside the grace window writes nothing")
+	assert.Equal(t, now+10, stored.LastActiveAt)
 
-	_, err = RotateUserSessionRefresh(1002, session.SID, session.RefreshHash, "unused-hash", now+41, 30*time.Second)
-	assert.ErrorIs(t, err, ErrUserSessionRefreshReuse)
-	stored, getErr = GetUserSessionBySID(session.SID)
-	require.NoError(t, getErr)
-	assert.Equal(t, UserSessionStatusRevoked, stored.Status)
-	assert.Equal(t, "refresh_reuse", stored.RevokedReason)
+	// The successor never reached the client: an hour later the previous digest
+	// still gets it, as often as it is presented.
+	late := now + 3610
+	for _, at := range []int64{late, late + 31} {
+		again, err := rotate(first, "second", at)
+		require.NoError(t, err)
+		assert.Equal(t, "second", again.RefreshHash)
+		stored, err = GetUserSessionBySID(session.SID)
+		require.NoError(t, err)
+		assert.Equal(t, UserSessionStatusActive, stored.Status)
+		assert.Equal(t, "second", stored.RefreshHash)
+		assert.Equal(t, first, stored.PreviousRefreshHash)
+		assert.Equal(t, at+30, stored.PreviousValidUntil, "the successor counts as handed out again")
+		assert.Equal(t, at, stored.LastActiveAt)
+	}
+
+	issued := late + 31
+	kept, err := rotate("second", "third", issued+59)
+	require.NoError(t, err)
+	assert.Equal(t, "second", kept.RefreshHash, "a digest handed out less than the interval ago is not rotated")
+	third, err := rotate("second", "third", issued+60)
+	require.NoError(t, err)
+	assert.Equal(t, "third", third.RefreshHash)
+	assert.Equal(t, "second", third.PreviousRefreshHash)
+
+	for _, digest := range []string{first, "unknown"} {
+		refused, err := rotate(digest, "unused", issued+61)
+		assert.ErrorIs(t, err, ErrUserSessionRefreshInvalid)
+		require.NotNil(t, refused, "the caller needs the session to look for an older token")
+		assert.Equal(t, "third", refused.RefreshHash)
+	}
+	stored, err = GetUserSessionBySID(session.SID)
+	require.NoError(t, err)
+	assert.Equal(t, UserSessionStatusActive, stored.Status)
+	assert.Equal(t, "third", stored.RefreshHash)
+}
+
+// A request with the previous digest arrives an hour late, and another request
+// of the same session finishes between its read and its write.
+func TestLateRefreshDoesNotOverwriteARequestThatFinishedFirst(t *testing.T) {
+	const grace, minInterval = 30 * time.Second, time.Minute
+	now := time.Now().Unix()
+	late := now + 3600
+	tests := []struct {
+		name                         string
+		otherPresents, otherNext     string
+		otherAt                      int64
+		wantErr                      error
+		wantCurrent, wantPrevious    string
+		wantValidUntil, wantActiveAt int64
+	}{
+		{name: "the successor is rotated", otherPresents: "second", otherNext: "third", otherAt: late,
+			wantErr: ErrUserSessionRefreshInvalid, wantCurrent: "third", wantPrevious: "second", wantValidUntil: late + 30, wantActiveAt: late},
+		{name: "the same late request", otherPresents: "first", otherNext: "second", otherAt: late + 5,
+			wantCurrent: "second", wantPrevious: "first", wantValidUntil: late + 35, wantActiveAt: late + 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setupUserSessionTest(t)
+			createUserSessionTestUser(t, 1002, 1)
+			session := newTestUserSession("overtaken-session", 1002, now)
+			session.RefreshHash = "first"
+			require.NoError(t, CreateUserSession(session))
+			_, err := RotateUserSessionRefresh(1002, session.SID, "first", "second", now, grace, minInterval)
+			require.NoError(t, err)
+
+			otherDone := false
+			callbackName := "test:finish_another_refresh_first"
+			require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+				if tx.Statement.Table != "user_sessions" || otherDone {
+					return
+				}
+				otherDone = true
+				_, err := RotateUserSessionRefresh(1002, session.SID, tc.otherPresents, tc.otherNext, tc.otherAt, grace, minInterval)
+				assert.NoError(t, err)
+			}))
+			_, err = RotateUserSessionRefresh(1002, session.SID, "first", "second", late, grace, minInterval)
+			require.NoError(t, DB.Callback().Update().Remove(callbackName))
+			assert.True(t, otherDone)
+			assert.ErrorIs(t, err, tc.wantErr)
+
+			stored, err := GetUserSessionBySID(session.SID)
+			require.NoError(t, err)
+			assert.Equal(t, UserSessionStatusActive, stored.Status)
+			assert.Equal(t, tc.wantCurrent, stored.RefreshHash)
+			assert.Equal(t, tc.wantPrevious, stored.PreviousRefreshHash)
+			assert.Equal(t, tc.wantValidUntil, stored.PreviousValidUntil)
+			assert.Equal(t, tc.wantActiveAt, stored.LastActiveAt)
+		})
+	}
 }
 
 func TestUserSessionPreviousRefreshHashNormalizesLegacyPadding(t *testing.T) {
@@ -300,12 +389,13 @@ func TestUserSessionPreviousRefreshHashNormalizesLegacyPadding(t *testing.T) {
 			"previous_refresh_hash": digest + "   ",
 			"previous_valid_until":  now + 60,
 		}).Error)
-	_, err = RotateUserSessionRefresh(valid.UserID, valid.SID, digest, strings.Repeat("c", 64), now+1, 30*time.Second)
-	assert.ErrorIs(t, err, ErrUserSessionRefreshRace)
+	recovered, err := RotateUserSessionRefresh(valid.UserID, valid.SID, digest, strings.Repeat("c", 64), now+1, 30*time.Second, time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, valid.RefreshHash, recovered.RefreshHash)
 
 	revoked, err := RevokeUserSessionByRefreshHash(valid.SID, digest, "legacy-padded-refresh-logout")
 	require.NoError(t, err)
-	assert.True(t, revoked, "refresh-cookie logout must accept a legacy CHAR-padded previous digest inside its grace window")
+	assert.True(t, revoked, "refresh-cookie logout must accept a legacy CHAR-padded previous digest")
 }
 
 func TestUserSessionCacheExcludesRefreshDigests(t *testing.T) {
@@ -386,6 +476,21 @@ func TestRevokeUserSessionByRefreshHashRequiresSecret(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, revoked)
 	_, err = GetUserSessionCached(session.SID)
+	assert.ErrorIs(t, err, ErrUserSessionInactive)
+
+	// The client lost the last rotation an hour ago and only has the previous
+	// token: signing out must still end the session, an older token must not.
+	lost := newTestUserSession("refresh-logout-previous", 1005, now)
+	lost.PreviousRefreshHash = "previous-hash"
+	lost.PreviousValidUntil = now - 3600
+	require.NoError(t, CreateUserSession(lost))
+	revoked, err = RevokeUserSessionByRefreshHash(lost.SID, "older-hash", "logout")
+	require.NoError(t, err)
+	assert.False(t, revoked)
+	revoked, err = RevokeUserSessionByRefreshHash(lost.SID, "previous-hash", "logout")
+	require.NoError(t, err)
+	assert.True(t, revoked)
+	_, err = GetUserSessionCached(lost.SID)
 	assert.ErrorIs(t, err, ErrUserSessionInactive)
 }
 
