@@ -181,7 +181,9 @@ export function Pricing() {
           showRechargePrice={showRechargePrice}
           selectedGroup={groupFilter}
           perfSummary={perfSummary.data}
-          perfPending={perfSummary.isPending}
+          // Only until the first answer: a summary that failed is pending
+          // again at every retry, while its cards keep the no-data dash.
+          perfPending={!perfSummary.isFetched}
         />
       )
     }

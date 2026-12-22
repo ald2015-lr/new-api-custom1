@@ -47,8 +47,8 @@ import { StatusBars } from './status-strip'
 // range and rate. The overall rate follows the bars.
 
 /** The drawer reads 24 hours: points merge into hours, 24 of them. */
+const DRAWER_HOURS = 24
 const DRAWER_POINT_SECONDS = 3600
-const DRAWER_POINT_COUNT = 24
 /** Bars at least 3.5 px wide, 2 px apart, as on the cards. */
 const DRAWER_BAR_GAP = 2
 const DRAWER_BAR_MIN_PITCH = 5.5
@@ -87,7 +87,7 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
   )
   const slots = useMemo(() => {
     const layout = statusSlotLayout(
-      DRAWER_POINT_COUNT,
+      DRAWER_HOURS,
       DRAWER_POINT_SECONDS,
       maxSlots
     )
@@ -116,7 +116,10 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
         ref={barsRef}
         className='flex h-[18px] min-w-0 flex-1 gap-0.5 overflow-hidden [contain:inline-size]'
         role='img'
-        aria-label={`30 day uptime ${overall.toFixed(2)}%`}
+        aria-label={t('Success rate over the last {{hours}} h: {{rate}}', {
+          hours: DRAWER_HOURS,
+          rate: formatUptimePct(overall),
+        })}
       >
         <StatusBars slots={slots} title={barTitle} />
       </div>

@@ -59,8 +59,12 @@ function statusBars(strip: HTMLElement) {
   const bars = [...strip.querySelectorAll('span[aria-hidden]')]
   return {
     bars,
-    rated: bars.filter((bar) => !bar.classList.contains('bg-muted')),
-    grey: bars.filter((bar) => bar.classList.contains('bg-muted')),
+    rated: bars.filter(
+      (bar) => !bar.classList.contains('bg-muted-foreground/30')
+    ),
+    grey: bars.filter((bar) =>
+      bar.classList.contains('bg-muted-foreground/30')
+    ),
   }
 }
 
@@ -285,6 +289,49 @@ describe('model cards', () => {
     ])
     expect(within(quiet).getByText('50.00%')).toBeVisible()
   })
+
+  it.each([
+    { ignoreCase: true, unreported: 'Success rate' },
+    { ignoreCase: undefined, unreported: 'No performance data available' },
+  ])(
+    'gives a listed spelling the server did not report the strip named "$unreported" when model_names_ignore_case is $ignoreCase',
+    ({ ignoreCase, unreported }) => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelCardGrid
+            models={[
+              pricingModel({ model_name: 'Chat-Pro' }),
+              pricingModel({ id: 2, model_name: 'chat-pro' }),
+              pricingModel({ id: 3, model_name: 'chat-mini' }),
+            ]}
+            onModelClick={vi.fn()}
+            perfSummary={perfSummary(
+              [
+                {
+                  model_name: 'chat-pro',
+                  avg_latency_ms: 1200,
+                  avg_tps: 42,
+                  success_rate: 98.5,
+                  recent_success_series: [
+                    {
+                      ts: Date.parse('2026-09-07T12:35:00Z') / 1000,
+                      success_rate: 98.5,
+                    },
+                  ],
+                },
+              ],
+              { model_names_ignore_case: ignoreCase }
+            )}
+          />
+        </QueryClientProvider>
+      )
+
+      const strips = screen.getAllByRole('img')
+      expect(strips[0]).toHaveAccessibleName(unreported)
+      expect(strips[1]).toHaveAccessibleName('Success rate')
+      expect(strips[2]).toHaveAccessibleName('No performance data available')
+    }
+  )
 
   it('keeps group, endpoint and tag overflow counts with their own metadata', () => {
     const groups = ['default-with-a-long-group-name', 'premium', 'internal']
@@ -811,10 +858,10 @@ describe('model cards', () => {
     const { bars } = statusBars(strip)
     expect(bars.map((bar) => bar.className)).toEqual([
       expect.stringContaining('bg-amber-500'),
-      expect.stringContaining('bg-muted'),
+      expect.stringContaining('bg-muted-foreground/30'),
       expect.stringContaining('bg-red-500'),
-      expect.stringContaining('bg-muted'),
-      expect.stringContaining('bg-muted'),
+      expect.stringContaining('bg-muted-foreground/30'),
+      expect.stringContaining('bg-muted-foreground/30'),
       expect.stringContaining('bg-emerald-500'),
     ])
     vi.useRealTimers()

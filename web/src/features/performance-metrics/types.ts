@@ -86,6 +86,12 @@ export type PerfSummaryAllData = {
     status_point_seconds?: number
     /** Status points the window holds (at most 72); older servers omit it. */
     status_point_count?: number
+    /**
+     * The database takes model names that differ only in case or trailing
+     * spaces for one name: `models` lists the spellings it stored, and any
+     * other spelling has the numbers of the one it equals that way.
+     */
+    model_names_ignore_case?: boolean
   }
 }
 

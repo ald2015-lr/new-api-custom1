@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { getForVisitors } from '@/lib/visitor-request'
 
 import type {
   PerformanceMetricsData,
@@ -45,11 +46,10 @@ export async function getDashboardPerfMetricsSummary(
 export async function getPerfMetricsSummary(
   hours = 24
 ): Promise<PerfSummaryAllData> {
-  const res = await api.get<PerfSummaryAllData>('/api/perf-metrics/summary', {
+  return getForVisitors<PerfSummaryAllData>('/api/perf-metrics/summary', {
     params: { hours },
     disableDuplicate: true,
   })
-  return res.data
 }
 
 /** A model's drawer metrics; not merged with an identical request, as above. */

@@ -100,7 +100,7 @@ function SquareCards() {
       models={[model]}
       onModelClick={vi.fn()}
       perfSummary={summary.data}
-      perfPending={summary.isPending}
+      perfPending={!summary.isFetched}
     />
   )
 }

@@ -99,8 +99,7 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
     successRate >= 0 &&
     successRate <= 100
   const statusSamples = useMemo(
-    () =>
-      (props.perf?.recent_success_series ?? []).filter(isValidStatusPoint),
+    () => (props.perf?.recent_success_series ?? []).filter(isValidStatusPoint),
     [props.perf?.recent_success_series]
   )
   const grid = useMemo(
@@ -166,7 +165,9 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
   const throughputValue = throughputText === '—' ? '—t/s' : throughputText
   let statusContent = <span className='text-muted-foreground'>—</span>
   if (pending) {
-    statusContent = <Skeleton className='size-full rounded-xs' />
+    statusContent = (
+      <Skeleton className='bg-muted-foreground/20 size-full rounded-xs' />
+    )
   } else if (hasStatus) {
     statusContent = <StatusBars slots={slots} title={barTitle} />
   }
@@ -231,7 +232,9 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
         props.className
       )}
     >
-      {/* The status column grows into the free width of the row. */}
+      {/* The status column grows into the free width of the row. Every number
+          keeps the width of its usual values (100.00%, 21.32s, 123.4t/s), so
+          the strip does not shrink nor the action wrap when they arrive. */}
       <dl className='flex min-w-0 grow items-start gap-5 text-xs tabular-nums'>
         <div className='min-w-24 flex-1'>
           <dt
@@ -239,7 +242,9 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
             className='text-muted-foreground flex items-center justify-between gap-1 text-[11px] leading-4'
           >
             <span>{t('Status')}</span>
-            <span className='font-mono'>{successRateText}</span>
+            <span className='min-w-[7ch] text-right font-mono'>
+              {successRateText}
+            </span>
           </dt>
           {statusStrip}
         </div>
@@ -247,7 +252,7 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
           <dt className='text-muted-foreground text-[11px] leading-4'>
             {t('Latency short')}
           </dt>
-          <dd className='mt-1 font-mono leading-[18px] whitespace-nowrap'>
+          <dd className='mt-1 min-w-[6ch] font-mono leading-[18px] whitespace-nowrap'>
             {latencyValue}
           </dd>
         </div>
@@ -255,7 +260,7 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
           <dt className='text-muted-foreground text-[11px] leading-4'>
             {t('Throughput short')}
           </dt>
-          <dd className='mt-1 font-mono leading-[18px] whitespace-nowrap'>
+          <dd className='mt-1 min-w-[8ch] font-mono leading-[18px] whitespace-nowrap'>
             {throughputValue}
           </dd>
         </div>

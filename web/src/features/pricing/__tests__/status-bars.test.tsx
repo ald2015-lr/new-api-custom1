@@ -109,8 +109,12 @@ function stripBars(strip: HTMLElement) {
   const bars = [...strip.querySelectorAll('span[aria-hidden]')]
   return {
     bars,
-    grey: bars.filter((bar) => bar.classList.contains('bg-muted')),
-    rated: bars.filter((bar) => !bar.classList.contains('bg-muted')),
+    grey: bars.filter((bar) =>
+      bar.classList.contains('bg-muted-foreground/30')
+    ),
+    rated: bars.filter(
+      (bar) => !bar.classList.contains('bg-muted-foreground/30')
+    ),
   }
 }
 
@@ -394,7 +398,7 @@ describe('card status strip', () => {
     )
     expect(grey).toHaveLength(32)
     // The second bar, 2026-12-22 22:50–23:00 UTC, had no requests.
-    expect(bars[1]).toHaveClass('bg-muted')
+    expect(bars[1]).toHaveClass('bg-muted-foreground/30')
     expect(bars[1].getAttribute('title')).toBe('12/22 22:50 – 23:00 · 无请求')
   })
 
@@ -488,6 +492,33 @@ describe('card status strip', () => {
     expect(
       screen.getByRole('img', { name: 'No performance data available' })
     ).toHaveTextContent('—')
+  })
+
+  it('reserves the width of usual numbers while they load, so nothing moves when they arrive', () => {
+    const view = render(
+      withStatusWindow({ pending: true }, <ModelPerfBadge perf={undefined} />)
+    )
+    expect(screen.getByText('—')).toHaveClass('min-w-[7ch]')
+    expect(screen.getByText('—s')).toHaveClass('min-w-[6ch]')
+    expect(screen.getByText('—t/s')).toHaveClass('min-w-[8ch]')
+
+    view.rerender(
+      withStatusWindow(
+        { pending: false },
+        <ModelPerfBadge
+          perf={pipePerf({
+            success_rate: 100,
+            avg_latency_ms: 21320,
+            avg_tps: 123.2,
+          })}
+        />
+      )
+    )
+
+    // Numbers as long as what is reserved: 7, 6 and 8 characters.
+    expect(screen.getByText('100.00%')).toHaveClass('min-w-[7ch]')
+    expect(screen.getByText('21.32s')).toHaveClass('min-w-[6ch]')
+    expect(screen.getByText('123.2t/s')).toHaveClass('min-w-[8ch]')
   })
 
   it('draws 18 bars in the compact strip of a variant row', () => {
@@ -611,7 +642,9 @@ describe('drawer group sparkline', () => {
       />
     )
 
-    const strip = screen.getByRole('img')
+    const strip = screen.getByRole('img', {
+      name: 'Success rate over the last 24 h: 99.80%',
+    })
     const { bars, grey, rated } = stripBars(strip)
     expect(bars).toHaveLength(24)
     expect(grey).toHaveLength(21)
@@ -624,6 +657,21 @@ describe('drawer group sparkline', () => {
       /^12\/22, 05:00\sAM – 06:00\sAM · no requests$/
     )
     expect(within(view.container).getByText('99.80%')).toBeVisible()
+  })
+
+  it('names the strip in the interface language, with the 24 hours it covers', async () => {
+    await setInterfaceLanguage('zhCN', zh.translation)
+    render(
+      <UptimeSparkline
+        series={uptimePoints()}
+        overallSuccessRate={99.8}
+        windowEnd={WINDOW_END}
+      />
+    )
+
+    expect(
+      screen.getByRole('img', { name: '最近 24 小时成功率：99.80%' })
+    ).toBeVisible()
   })
 
   it('draws 12 bars of two hours in a narrow cell', () => {

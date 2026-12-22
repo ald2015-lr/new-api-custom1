@@ -31,7 +31,9 @@ export type StatusBarsProps = {
  * The bars of a status strip, oldest first, filling the strip the caller
  * lays out (a flex row with a fixed height and gap): each bar takes an equal
  * share of the width and the full height. A bar with requests takes the
- * colour of its success rate; one without is grey.
+ * colour of its success rate; one without is a grey that shows against the
+ * card in every theme (`bg-muted` nearly equals the card, so periods without
+ * requests looked like missing bars).
  */
 export function StatusBars(props: StatusBarsProps) {
   return props.slots.map((slot) => (
@@ -41,7 +43,9 @@ export function StatusBars(props: StatusBarsProps) {
       title={props.title(slot.start, slot.seconds, slot.rate)}
       className={cn(
         'h-full min-w-0 flex-1 rounded-xs',
-        slot.rate == null ? 'bg-muted' : getSuccessRateDotClass(slot.rate)
+        slot.rate == null
+          ? 'bg-muted-foreground/30'
+          : getSuccessRateDotClass(slot.rate)
       )}
     />
   ))

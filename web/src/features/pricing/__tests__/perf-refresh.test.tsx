@@ -281,6 +281,38 @@ it('shows the kept strips with the cards when the square is opened again 6 minut
   )
 })
 
+it('keeps the no-data dash while a summary that never arrived is asked again every minute', async () => {
+  const fails = () => {
+    throw new Error('Network Error')
+  }
+  summaryAnswers.push(fails)
+  renderWithClient(<Pricing />)
+  await screen.findByRole('heading', { name: 'model-01' })
+  await waitFor(() =>
+    expect(stripOf('model-01')).toHaveAccessibleName(
+      'No performance data available'
+    )
+  )
+  const retry = heldAnswer(summaryPayload())
+  summaryAnswers.push(retry.answer)
+
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+
+  await waitFor(() =>
+    expect(requestsTo('/api/perf-metrics/summary')).toHaveLength(2)
+  )
+  // The retry is under way: no loading placeholder in between.
+  expect(stripOf('model-01')).toHaveAccessibleName(
+    'No performance data available'
+  )
+
+  retry.release()
+
+  await waitFor(() =>
+    expect(stripOf('model-01')).toHaveAccessibleName('Success rate')
+  )
+})
+
 it('shows no toast and keeps the bars when a minute refresh of the summary fails', async () => {
   const toastError = vi.spyOn(toast, 'error').mockReturnValue('toast')
   renderWithClient(<Pricing />)

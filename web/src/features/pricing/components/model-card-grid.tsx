@@ -59,8 +59,13 @@ export interface ModelCardGridProps {
    * the page together with the prices; every page of cards reads it.
    */
   perfSummary?: PerfSummaryAllData
-  /** No summary yet: the status strips show a loading placeholder. */
+  /** No answer yet: the status strips show a loading placeholder. */
   perfPending?: boolean
+}
+
+/** What two names share when they differ only in case or trailing spaces. */
+function storedNameKey(name: string): string {
+  return name.replace(/ +$/, '').toLowerCase()
 }
 
 /** Columns of the card grid; mirrors `md:grid-cols-2 xl:grid-cols-3`. */
@@ -124,7 +129,7 @@ export const ModelCardGrid = memo(function ModelCardGrid(
   // Every model of the square, with its series over the whole status window
   // (older servers, asked without names, also list every model there).
   const summary = props.perfSummary?.data
-  const perfMap = useMemo(() => {
+  const reportedPerf = useMemo(() => {
     const map = new Map<string, ModelPerfBadgeData>()
     const shared = {
       window_start: summary?.window_start,
@@ -139,6 +144,21 @@ export const ModelCardGrid = memo(function ModelCardGrid(
     }
     return map
   }, [summary])
+  // A database that ignores the case of names keeps the samples of such
+  // spellings together and reports the ones it stored; every other spelling
+  // the square lists has the same numbers.
+  const perfMap = useMemo(() => {
+    if (!summary?.model_names_ignore_case) return reportedPerf
+    const byStoredName = new Map(
+      [...reportedPerf].map(([name, perf]) => [storedNameKey(name), perf])
+    )
+    const map = new Map(reportedPerf)
+    for (const model of props.models) {
+      const perf = byStoredName.get(storedNameKey(model.model_name))
+      if (perf && !map.has(model.model_name)) map.set(model.model_name, perf)
+    }
+    return map
+  }, [reportedPerf, summary?.model_names_ignore_case, props.models])
 
   const statusWindow = useMemo(
     () => ({
