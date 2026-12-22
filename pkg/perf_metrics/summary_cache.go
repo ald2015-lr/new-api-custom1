@@ -16,13 +16,14 @@ import (
 )
 
 // summaryCacheTTL is how long the pricing page's summary is answered from
-// memory. Its status bars are buckets of the configured size (five minutes by
-// default), what other nodes record reaches the database once per flush
-// interval (a minute by default), and the page asks again every minute, so a
-// summary up to thirty seconds old adds little delay. Within that time,
-// visitors of the same page with the same groups share one reading, which
-// costs some 2 to 3 times the dashboard's summary. ClearSummaryCache empties
-// it after an administrator's check recorded new samples on this node.
+// memory. Its status points are one or more buckets of the configured size
+// (five minutes by default), what other nodes record reaches the database
+// once per flush interval (a minute by default), and the page asks again
+// every minute, so a summary up to thirty seconds old adds little delay.
+// Within that time, visitors with the same groups share one reading (one
+// statement; older pages that name their models share it per page, with a
+// second statement). ClearSummaryCache empties it after an administrator's
+// check recorded new samples on this node.
 const summaryCacheTTL = 30 * time.Second
 
 // summaryCacheMaxEntries bounds the memory held: a summary of some 200 models
@@ -68,27 +69,31 @@ var (
 	summaryCacheNow = time.Now
 )
 
-// QuerySummaryAllCached is QuerySummaryAll for the public pricing page,
-// answered from memory for summaryCacheTTL after it was read. Requests share
-// a summary when they ask for the same hours, the same set of allowed groups
-// (in any order) and the same models (empty and repeated names left out, as
-// QuerySummaryAll leaves them out) while the same bucket size and status
-// window are configured;
+// QuerySummaryAllCached is the public pricing page's summary: every model
+// over the status window (querySummaryAll with statusWindowOnly), answered
+// from memory for summaryCacheTTL after it was read. The page asks without
+// models, so all its visitors with the same groups share one summary; older
+// pages name the models they show, which then also get recent_success_series.
+// Requests share a summary when they ask for the same hours, the same set of
+// allowed groups (in any order) and the same models (empty and repeated names
+// left out, as querySummaryAll leaves them out) while the same bucket size
+// and status window are configured;
 // requests with other allowed groups never share one. Requests that arrive
 // while it is being read wait for that reading, unless ClearSummaryCache ran
 // since it began. A failed reading is not kept. The result is shared:
 // callers must not change it.
 func QuerySummaryAllCached(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
+	bucketSeconds, windowHours := perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours()
 	if len(recentModels) > MaxRecentModels || (groups != nil && len(groups) == 0) {
 		// Rejected, or nothing allowed: answered without the database.
-		return QuerySummaryAll(hours, groups, recentModels...)
+		return querySummaryAll(time.Now(), hours, groups, recentModels, bucketSeconds, windowHours, true)
 	}
 	for _, name := range recentModels {
 		if len(name) > summaryCacheMaxNameBytes {
-			return QuerySummaryAll(hours, groups, recentModels...)
+			return querySummaryAll(time.Now(), hours, groups, recentModels, bucketSeconds, windowHours, true)
 		}
 	}
-	key := newSummaryCacheKey(model.DB, perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours(), hours, groups, recentModels)
+	key := newSummaryCacheKey(model.DB, bucketSeconds, windowHours, hours, groups, recentModels)
 	if result, ok := cachedSummary(key); ok {
 		return result, nil
 	}
@@ -104,7 +109,7 @@ func QuerySummaryAllCached(hours int, groups []string, recentModels ...string) (
 			return result, nil
 		}
 		readAt := summaryCacheNow()
-		result, err := querySummaryAll(time.Now(), hours, groups, recentModels, key.bucketSeconds, key.windowHours)
+		result, err := querySummaryAll(time.Now(), hours, groups, recentModels, key.bucketSeconds, key.windowHours, true)
 		if err != nil {
 			return nil, err
 		}

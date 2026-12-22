@@ -23,7 +23,6 @@ import { useTranslation } from 'react-i18next'
 import { useElementWidth } from '@/features/model-status/hooks/use-container-columns'
 import {
   formatUptimePct,
-  getSuccessRateDotClass,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
 import { toIntlLocale } from '@/i18n/languages'
@@ -31,45 +30,40 @@ import { cn } from '@/lib/utils'
 
 import { aggregateUptime, type UptimeDayPoint } from '../lib/mock-stats'
 import {
+  buildStatusSlots,
   createStatusBarTitle,
-  normalizeBucketSeconds,
-  statusBarCount,
+  maxStatusSlots,
+  statusSlotLayout,
 } from '../lib/status-bars'
+import { StatusBars } from './status-strip'
 
 // ---------------------------------------------------------------------------
 // Uptime sparkline
 // ---------------------------------------------------------------------------
 //
-// Compact uptime visualisation: a row of small coloured bars, one per point,
-// where:
-//   - Bar colour reflects the point's uptime (green / amber / red)
-//   - Bar height reflects severity (the worse the point, the shorter the bar)
-//   - Hovering a bar reveals its time range and uptime
-//   - Only the newest bars that fit the available width are shown, newest on
-//     the right; muted placeholders fill the rest
-//
-// Useful as a header strip ("at-a-glance" status) and as a per-row visual
-// inside the per-group performance table.
+// The drawer's 24 hours as a row of bars like the card status strip: 24 bars
+// of an hour, or 12 of two hours in a narrow cell, each the average success
+// rate of the points in it, grey without any; hovering a bar shows its time
+// range and rate. The overall rate follows the bars.
 
-type SparklineSize = 'sm' | 'md'
+/** The drawer reads 24 hours: points merge into hours, 24 of them. */
+const DRAWER_POINT_SECONDS = 3600
+const DRAWER_POINT_COUNT = 24
+/** Bars at least 3.5 px wide, 2 px apart, as on the cards. */
+const DRAWER_BAR_GAP = 2
+const DRAWER_BAR_MIN_PITCH = 5.5
 
 type UptimeSparklineProps = {
   series: UptimeDayPoint[]
   overallSuccessRate?: number
-  size?: SparklineSize
   showOverall?: boolean
   emptyLabel?: string
   className?: string
-  /** Seconds one point covers, for the bar titles (default 1 hour). */
-  bucketSeconds?: number
-}
-
-function heightFor(uptime: number): string {
-  if (uptime >= 99.9) return 'h-full'
-  if (uptime >= 99.0) return 'h-[88%]'
-  if (uptime >= 95.0) return 'h-[72%]'
-  if (uptime >= 90.0) return 'h-[55%]'
-  return 'h-[40%]'
+  /**
+   * When the metrics were read (Unix seconds): the newest bar holds it.
+   * Defaults to the newest point.
+   */
+  windowEnd?: number
 }
 
 export function UptimeSparkline(props: UptimeSparklineProps) {
@@ -77,8 +71,31 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const barTitle = useMemo(() => createStatusBarTitle(t, locale), [t, locale])
   const [barsRef, barsWidth] = useElementWidth<HTMLDivElement>()
-  const size = props.size ?? 'md'
   const showOverall = props.showOverall ?? true
+  const points = useMemo(
+    () =>
+      props.series.map((point) => ({
+        ts: Date.parse(point.date) / 1000,
+        success_rate: point.uptime_pct,
+      })),
+    [props.series]
+  )
+  const maxSlots = maxStatusSlots(
+    barsWidth,
+    DRAWER_BAR_GAP,
+    DRAWER_BAR_MIN_PITCH
+  )
+  const slots = useMemo(() => {
+    const layout = statusSlotLayout(
+      DRAWER_POINT_COUNT,
+      DRAWER_POINT_SECONDS,
+      maxSlots
+    )
+    const windowEnd =
+      props.windowEnd ??
+      points.reduce((newest, point) => Math.max(newest, point.ts), 0)
+    return buildStatusSlots(points, layout, windowEnd)
+  }, [points, maxSlots, props.windowEnd])
 
   if (props.series.length === 0) {
     return (
@@ -92,65 +109,16 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
     props.overallSuccessRate ??
     props.series.reduce((s, p) => s + p.uptime_pct, 0) / props.series.length
 
-  const containerHeight = size === 'sm' ? 'h-3.5' : 'h-5'
-  const barWidth = size === 'sm' ? 'w-[3px]' : 'w-1'
-  const gap = size === 'sm' ? 'gap-px' : 'gap-[2px]'
-  const barCount = statusBarCount(
-    barsWidth,
-    size === 'sm' ? 3 : 4,
-    size === 'sm' ? 1 : 2
-  )
-  const shown = props.series.slice(-barCount)
-  const bucketSeconds = normalizeBucketSeconds(props.bucketSeconds)
-
   return (
     <div className={cn('flex items-center gap-2', props.className)}>
       {/* Inline-size containment keeps the bars from widening the cell. */}
       <div
         ref={barsRef}
-        className={cn(
-          'flex min-w-0 flex-1 items-end justify-end overflow-hidden [contain:inline-size]',
-          containerHeight,
-          gap
-        )}
+        className='flex h-[18px] min-w-0 flex-1 gap-0.5 overflow-hidden [contain:inline-size]'
         role='img'
         aria-label={`30 day uptime ${overall.toFixed(2)}%`}
       >
-        {Array.from({ length: barCount - shown.length }, (_, index) => (
-          <div
-            key={`placeholder-${index}`}
-            aria-hidden
-            className={cn(
-              'bg-muted shrink-0 rounded-sm',
-              barWidth,
-              containerHeight
-            )}
-          />
-        ))}
-        {shown.map((day) => (
-          <div
-            key={day.date}
-            title={barTitle(
-              Date.parse(day.date) / 1000,
-              bucketSeconds,
-              day.uptime_pct
-            )}
-            className={cn(
-              'flex shrink-0 items-end rounded-sm transition-opacity hover:opacity-80',
-              barWidth,
-              containerHeight
-            )}
-          >
-            <div
-              className={cn(
-                'w-full rounded-sm',
-                getSuccessRateDotClass(day.uptime_pct),
-                heightFor(day.uptime_pct)
-              )}
-              aria-hidden
-            />
-          </div>
-        ))}
+        <StatusBars slots={slots} title={barTitle} />
       </div>
       {showOverall && (
         <span

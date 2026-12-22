@@ -20,26 +20,45 @@ import type { TFunction } from 'i18next'
 import { createContext } from 'react'
 
 import { formatUptimePct } from '@/features/performance-metrics/lib/format'
+import type { SuccessRatePoint } from '@/features/performance-metrics/types'
 
 // ----------------------------------------------------------------------------
-// Status bars: one bar per non-empty bucket of the configured size, as many
-// as fit the strip, newest on the right
+// Status bars: the status window drawn edge to edge as bars of whole status
+// points, as many as fit the strip, newest on the right, grey where a bar's
+// periods had no requests
 // ----------------------------------------------------------------------------
 
 /** Bucket sizes the server aggregates by: 1 minute, 5 minutes or 1 hour. */
 export type StatusBucketSeconds = 60 | 300 | 3600
 
-/** The server never returns more status points than this. */
-const STATUS_BAR_MAX = 72
-const STATUS_BAR_MIN = 12
-/** Bars of a strip that has not been measured (no layout, first render). */
-const STATUS_BAR_UNMEASURED = 24
+/** The server never returns more status points than this (statusPointLimit). */
+const STATUS_POINT_LIMIT = 72
+
+/** The status window older servers use, which do not report it. */
+const DEFAULT_STATUS_WINDOW_HOURS = 6
+
+/**
+ * How many status points one bar may merge. Each divides 72, so the bars of
+ * a 72-point window are 72, 36, 24, 18, 12, … long.
+ */
+export const SLOT_MERGE_LADDER = [1, 2, 3, 4, 6, 8, 12, 18, 24, 36, 72] as const
+
+/** Bars allowed in a strip that has not been measured (no layout yet). */
+const UNMEASURED_SLOTS = 36
 
 export type StatusWindow = {
-  /** Hours the status bars cover, as the summary reports it. */
+  /** Hours the status window covers, as the summary reports it. */
   hours?: number
-  /** Seconds one status bar covers, as the summary reports it. */
+  /** The configured bucket size, as the summary reports it. */
   bucketSeconds?: number
+  /** Seconds one status point covers, as the summary reports it. */
+  pointSeconds?: number
+  /** Status points the window holds, as the summary reports it. */
+  pointCount?: number
+  /** When the summary was read (Unix seconds): the window ends there. */
+  windowEnd?: number
+  /** No summary yet: the strips show a loading placeholder. */
+  pending?: boolean
 }
 
 /**
@@ -48,6 +67,15 @@ export type StatusWindow = {
  * names the window the server judged it over.
  */
 export const StatusWindowContext = createContext<StatusWindow>({})
+
+/** A status window with every value known. */
+export type StatusGrid = {
+  hours: number
+  bucketSeconds: StatusBucketSeconds
+  pointSeconds: number
+  pointCount: number
+  windowEnd: number
+}
 
 /**
  * The bucket size of a status series. An older server sends none and always
@@ -58,20 +86,145 @@ export function normalizeBucketSeconds(value: unknown): StatusBucketSeconds {
 }
 
 /**
- * How many bars of `barWidth` px with `gap` px between them fit a strip
- * `width` px wide, between 12 and 72. An unmeasured strip (width 0) gets 24.
+ * The status point grid of a window (mirror of the server's statusPointGrid):
+ * a point is the smallest whole number of buckets that fits the window into
+ * at most 72 points.
  */
-export function statusBarCount(
-  width: number,
-  barWidth: number,
-  gap: number
-): number {
-  if (!(width > 0)) return STATUS_BAR_UNMEASURED
-  const fitted = Math.floor((width + gap) / (barWidth + gap))
-  return Math.min(STATUS_BAR_MAX, Math.max(STATUS_BAR_MIN, fitted))
+export function statusPointGrid(
+  bucketSeconds: number,
+  windowHours: number
+): { pointSeconds: number; pointCount: number } {
+  const window = Math.max(1, windowHours) * 3600
+  const buckets = Math.max(
+    1,
+    Math.ceil(window / (STATUS_POINT_LIMIT * bucketSeconds))
+  )
+  const pointSeconds = buckets * bucketSeconds
+  return { pointSeconds, pointCount: Math.ceil(window / pointSeconds) }
 }
 
-/** The time one bar covers, as the settings page names the bucket sizes. */
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
+/**
+ * Every value of a status window: what the summary reports, else what an
+ * older server implies (its point grid computed here, the window ending now).
+ */
+export function resolveStatusGrid(
+  window: Omit<StatusWindow, 'pending'>,
+  nowSeconds: number
+): StatusGrid {
+  const bucketSeconds = normalizeBucketSeconds(window.bucketSeconds)
+  const hours = isPositiveInteger(window.hours)
+    ? window.hours
+    : DEFAULT_STATUS_WINDOW_HOURS
+  const { pointSeconds, pointCount } = window
+  const grid =
+    isPositiveInteger(pointSeconds) &&
+    isPositiveInteger(pointCount) &&
+    pointCount <= STATUS_POINT_LIMIT
+      ? { pointSeconds, pointCount }
+      : statusPointGrid(bucketSeconds, hours)
+  const windowEnd =
+    typeof window.windowEnd === 'number' && Number.isFinite(window.windowEnd)
+      ? window.windowEnd
+      : Math.floor(nowSeconds)
+  return { hours, bucketSeconds, ...grid, windowEnd }
+}
+
+/**
+ * The most bars a strip `width` px wide holds with `gap` px between them and
+ * at least `minPitch` px per bar and gap. An unmeasured strip (width 0) gets
+ * 36.
+ */
+export function maxStatusSlots(
+  width: number,
+  gap: number,
+  minPitch: number
+): number {
+  if (!(width > 0)) return UNMEASURED_SLOTS
+  return Math.max(1, Math.floor((width + gap) / minPitch))
+}
+
+export type StatusSlotLayout = {
+  /** Status points per bar. */
+  merge: number
+  /** Bars drawn. */
+  slots: number
+  /** Seconds one bar covers. */
+  slotSeconds: number
+}
+
+/**
+ * The bars for a window of `pointCount` points of `pointSeconds`: the fewest
+ * points per bar (from SLOT_MERGE_LADDER) that leave at most `maxSlots`
+ * bars. Bars hold whole points only, so the oldest points of a window that
+ * does not divide evenly are not drawn (less than one bar's worth).
+ */
+export function statusSlotLayout(
+  pointCount: number,
+  pointSeconds: number,
+  maxSlots: number
+): StatusSlotLayout {
+  const merge =
+    SLOT_MERGE_LADDER.find((m) => Math.floor(pointCount / m) <= maxSlots) ??
+    STATUS_POINT_LIMIT
+  return {
+    merge,
+    slots: Math.max(1, Math.floor(pointCount / merge)),
+    slotSeconds: merge * pointSeconds,
+  }
+}
+
+/** One bar: the period it covers and its success rate, null without requests. */
+export type StatusSlot = {
+  start: number
+  seconds: number
+  rate: number | null
+}
+
+/** Whether a point has a time and a success rate from 0 to 100. */
+export function isValidStatusPoint(point: SuccessRatePoint): boolean {
+  return (
+    Number.isFinite(point.ts) &&
+    Number.isFinite(point.success_rate) &&
+    point.success_rate >= 0 &&
+    point.success_rate <= 100
+  )
+}
+
+/**
+ * The bars of a strip, oldest first. Bars start at multiples of their length
+ * (so a refresh moves the strip by whole bars) and the newest holds
+ * `windowEnd`. A bar's rate is the plain mean of the success rates of its
+ * points; a bar without points has none.
+ */
+export function buildStatusSlots(
+  points: readonly SuccessRatePoint[],
+  layout: StatusSlotLayout,
+  windowEnd: number
+): StatusSlot[] {
+  const seconds = layout.slotSeconds
+  const newest = windowEnd - (windowEnd % seconds)
+  const first = newest - (layout.slots - 1) * seconds
+  const sums = Array.from({ length: layout.slots }, () => 0)
+  const counts = Array.from({ length: layout.slots }, () => 0)
+  for (const point of points) {
+    if (!isValidStatusPoint(point)) continue
+    const index = Math.floor((point.ts - first) / seconds)
+    if (index < 0 || index >= layout.slots) continue
+    sums[index] += point.success_rate
+    counts[index] += 1
+  }
+  return sums.map((sum, index) => ({
+    start: first + index * seconds,
+    seconds,
+    rate: counts[index] > 0 ? sum / counts[index] : null,
+  }))
+}
+
+/** The time one bucket covers, as the settings page names the bucket sizes. */
 export function bucketDurationLabel(
   t: TFunction,
   bucketSeconds: StatusBucketSeconds
@@ -81,19 +234,28 @@ export function bucketDurationLabel(
   return t('1 hour')
 }
 
+/** A duration in whole hours, else in minutes, as the help text names it. */
+export function formatStatusDuration(t: TFunction, seconds: number): string {
+  if (seconds % 3600 === 0) return t('{{count}} h', { count: seconds / 3600 })
+  return t('{{count}} min', { count: Math.round(seconds / 60) })
+}
+
+export type StatusBarTitle = (
+  start: number,
+  seconds: number,
+  rate: number | null
+) => string
+
 /**
  * The native title of each bar: its time range (start with month, day and
- * time, end with the time only) and its success rate. `locale` must be an Intl
- * locale (see toIntlLocale); build it once per render, not once per bar.
+ * time, end with the time only) and its success rate, or that it had no
+ * requests. `locale` must be an Intl locale (see toIntlLocale); build it once
+ * per render, not once per bar.
  */
 export function createStatusBarTitle(
   t: TFunction,
   locale: string | undefined
-): (
-  ts: number,
-  bucketSeconds: StatusBucketSeconds,
-  successRate: number
-) => string {
+): StatusBarTitle {
   const startFormat = new Intl.DateTimeFormat(locale, {
     month: 'numeric',
     day: 'numeric',
@@ -104,12 +266,17 @@ export function createStatusBarTitle(
     hour: '2-digit',
     minute: '2-digit',
   })
-  return (ts, bucketSeconds, successRate) =>
-    t('{{start}} – {{end}} · success rate {{rate}}', {
-      start: startFormat.format(ts * 1000),
-      end: endFormat.format((ts + bucketSeconds) * 1000),
-      rate: formatUptimePct(successRate),
+  return (start, seconds, rate) => {
+    const range = {
+      start: startFormat.format(start * 1000),
+      end: endFormat.format((start + seconds) * 1000),
       // Dates hold slashes; React escapes the attribute itself.
       interpolation: { escapeValue: false },
+    }
+    if (rate == null) return t('{{start}} – {{end}} · no requests', range)
+    return t('{{start}} – {{end}} · success rate {{rate}}', {
+      ...range,
+      rate: formatUptimePct(rate),
     })
+  }
 }

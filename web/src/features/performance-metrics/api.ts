@@ -37,17 +37,16 @@ export async function getDashboardPerfMetricsSummary(
 }
 
 /**
- * The model square's summary. Its queries already share one request per key;
+ * The model square's summary: every model over the status window, one
+ * request for every page of the square. Its query already shares one request;
  * a read after a probe must not join a request sent before the probe
  * recorded, so identical requests are not merged here.
  */
 export async function getPerfMetricsSummary(
-  hours = 24,
-  recentModels?: string[]
+  hours = 24
 ): Promise<PerfSummaryAllData> {
   const res = await api.get<PerfSummaryAllData>('/api/perf-metrics/summary', {
-    params: { hours, recent_model: recentModels },
-    paramsSerializer: { indexes: null },
+    params: { hours },
     disableDuplicate: true,
   })
   return res.data

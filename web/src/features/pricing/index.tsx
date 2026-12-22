@@ -36,6 +36,7 @@ import { ModelDetailsDrawer } from './components/model-details-drawer'
 import { PricingLoadError } from './components/pricing-load-error'
 import { EXCLUDED_GROUPS, VIEW_MODES } from './constants'
 import { useFilters } from './hooks/use-filters'
+import { useModelSquarePerfSummary } from './hooks/use-perf-summary'
 import { usePricingAccessRedirect } from './hooks/use-pricing-access-redirect'
 import { usePricingData } from './hooks/use-pricing-data'
 import {
@@ -103,6 +104,9 @@ export function Pricing() {
     index,
     sections,
   } = useFilters(models || [], modelSquare, modelOrder)
+  // Asked at mount, together with the prices, rather than once the cards
+  // show: the status strips then come with the cards.
+  const perfSummary = useModelSquarePerfSummary(viewMode === VIEW_MODES.CARD)
 
   // Display-only grouping of name variants; undefined keeps one card per model.
   const families = useMemo(
@@ -176,6 +180,8 @@ export function Pricing() {
           tokenUnit={tokenUnit}
           showRechargePrice={showRechargePrice}
           selectedGroup={groupFilter}
+          perfSummary={perfSummary.data}
+          perfPending={perfSummary.isPending}
         />
       )
     }

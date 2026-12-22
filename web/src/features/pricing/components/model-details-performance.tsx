@@ -275,10 +275,9 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
               cellClassName: tableStyles.compactCell,
               cell: (perf) => (
                 <UptimeSparkline
-                  size='sm'
                   series={uptimeByGroup[perf.group] ?? []}
                   overallSuccessRate={perf.success_rate}
-                  bucketSeconds={bucketSeconds}
+                  windowEnd={metricsQuery.data?.data.window_end}
                 />
               ),
             },

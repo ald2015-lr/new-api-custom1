@@ -177,7 +177,7 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 	return summaries, err
 }
 
-// PerfMetricRecentBucket is one nonempty status bucket of a requested
+// PerfMetricRecentBucket is one nonempty status point of a requested
 // model's history; ModelIndex is the model's position in the names passed in.
 type PerfMetricRecentBucket struct {
 	ModelIndex   int
@@ -186,24 +186,25 @@ type PerfMetricRecentBucket struct {
 	SuccessCount int64
 }
 
-// GetRecentPerfMetricStatusBuckets reads the latest `limit` nonempty buckets
-// of bucketSeconds of each name within [startTs, endTs] in one statement:
-// rows are merged into buckets that start at a multiple of bucketSeconds, so
-// a row stored with a coarser size stays one bucket at its own start. Each
-// name has its own sub-select, so it matches rows exactly as `model_name = ?`
-// does.
-func GetRecentPerfMetricStatusBuckets(names []string, startTs int64, endTs int64, groups []string, bucketSeconds int64, limit int) ([]PerfMetricRecentBucket, error) {
+// GetRecentPerfMetricStatusBuckets reads the latest `limit` nonempty status
+// points of pointSeconds of each name within [startTs, endTs] in one
+// statement: rows are merged into points that start at a multiple of
+// pointSeconds, each row into the point its start falls in (a row stored
+// with a coarser size too). Each name has its own sub-select, so it matches
+// rows exactly as `model_name = ?` does.
+func GetRecentPerfMetricStatusBuckets(names []string, startTs int64, endTs int64, groups []string, pointSeconds int64, limit int) ([]PerfMetricRecentBucket, error) {
 	if len(names) == 0 || limit <= 0 || (groups != nil && len(groups) == 0) {
 		return nil, nil
 	}
-	if bucketSeconds <= 0 {
-		bucketSeconds = 3600
+	if pointSeconds <= 0 {
+		pointSeconds = 3600
 	}
-	// The size is written into the SQL, not bound: MySQL (ONLY_FULL_GROUP_BY)
-	// and PostgreSQL take the select expression for the grouped one only when
-	// both are the same text, and two placeholders are not. It is one of
-	// three sizes, so the statement texts stay few.
-	bucket := fmt.Sprintf("bucket_ts - (bucket_ts %% %d)", bucketSeconds)
+	// The length is written into the SQL, not bound: MySQL
+	// (ONLY_FULL_GROUP_BY) and PostgreSQL take the select expression for the
+	// grouped one only when both are the same text, and two placeholders are
+	// not. It follows from the configured bucket size and status window, so
+	// the statement texts stay few.
+	bucket := fmt.Sprintf("bucket_ts - (bucket_ts %% %d)", pointSeconds)
 	groupFilter := ""
 	if groups != nil {
 		groupFilter = " AND " + commonGroupCol + " IN ?"

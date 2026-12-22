@@ -17,18 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import {
-  act,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createJSONStorage } from 'zustand/middleware'
 
+import type {
+  PerfModelSummary,
+  PerfSummaryAllData,
+} from '@/features/performance-metrics/types'
 import { api } from '@/lib/api'
 import {
   DEFAULT_CURRENCY_CONFIG,
@@ -55,14 +52,34 @@ function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
 }
 
 /**
- * The bars of a status strip: data bars carry a title with their time range,
- * the muted placeholders before them do not.
+ * The bars of a status strip, oldest first: those with requests take the
+ * colour of their success rate, the others are grey.
  */
 function statusBars(strip: HTMLElement) {
-  const children = [...strip.children]
+  const bars = [...strip.querySelectorAll('span[aria-hidden]')]
   return {
-    bars: children.filter((child) => child.hasAttribute('title')),
-    placeholders: children.filter((child) => !child.hasAttribute('title')),
+    bars,
+    rated: bars.filter((bar) => !bar.classList.contains('bg-muted')),
+    grey: bars.filter((bar) => bar.classList.contains('bg-muted')),
+  }
+}
+
+/** A page summary of the status window, as /api/perf-metrics/summary sends it. */
+function perfSummary(
+  models: PerfModelSummary[],
+  overrides: Partial<PerfSummaryAllData['data']> = {}
+): PerfSummaryAllData {
+  return {
+    success: true,
+    data: {
+      window_end: Date.parse('2026-09-07T12:37:00Z') / 1000,
+      bucket_seconds: 300,
+      status_window_hours: 6,
+      status_point_seconds: 300,
+      status_point_count: 72,
+      models,
+      ...overrides,
+    },
   }
 }
 
@@ -185,7 +202,7 @@ describe('model cards', () => {
     expect(screen.getByRole('button', { name: 'Details' })).toBeEnabled()
   })
 
-  it('uses fixed spacing between available status samples', () => {
+  it('draws the status bars 18 px tall, 2 px apart, stretched over the whole strip', () => {
     render(
       <ModelCard
         model={pricingModel()}
@@ -204,69 +221,69 @@ describe('model cards', () => {
     const statusStrip = screen.getByRole('img', {
       name: 'Success rate',
     })
-    expect(statusStrip).toHaveClass('gap-px')
-    expect(statusStrip).not.toHaveClass('justify-between')
+    expect(statusStrip).toHaveClass('h-[18px]', 'w-full', 'gap-0.5')
+    expect(statusStrip).not.toHaveClass('justify-end')
+    statusBars(statusStrip).bars.forEach((bar) =>
+      expect(bar).toHaveClass('h-full', 'flex-1')
+    )
   })
 
-  it('shows server history for idle models while preserving the current window metrics', async () => {
-    const request = vi.spyOn(api, 'get').mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          models: [
-            {
-              model_name: 'active-model',
-              avg_latency_ms: 1200,
-              avg_tps: 42,
-              success_rate: 99.8,
-              recent_success_series: [{ ts: 7200, success_rate: 0 }],
-            },
-          ],
-          recent_success_series: {
-            'active-model': [{ ts: 3600, success_rate: 100 }],
-            'idle-model': [
-              { ts: 3600, success_rate: 0 },
-              { ts: 7200, success_rate: 100 },
-            ],
-          },
-        },
-      },
-    })
+  it('shows the numbers and bars of every card from the page summary without a request of its own', () => {
+    const request = vi.spyOn(api, 'get')
+    const now = Date.parse('2026-09-07T12:37:00Z') / 1000
+    const current = now - (now % 300)
     render(
       <QueryClientProvider client={queryClient}>
         <ModelCardGrid
           models={[
             pricingModel({ model_name: 'active-model' }),
-            pricingModel({ id: 2, model_name: 'idle-model' }),
+            pricingModel({ id: 2, model_name: 'quiet-model' }),
           ]}
           onModelClick={vi.fn()}
+          perfSummary={perfSummary([
+            {
+              model_name: 'active-model',
+              avg_latency_ms: 1200,
+              avg_tps: 42,
+              success_rate: 99.8,
+              recent_success_series: [{ ts: current, success_rate: 99.8 }],
+            },
+            {
+              model_name: 'quiet-model',
+              avg_latency_ms: 800,
+              avg_tps: 20,
+              success_rate: 50,
+              recent_success_series: [
+                { ts: current - 3600, success_rate: 0 },
+                { ts: current, success_rate: 100 },
+              ],
+            },
+          ])}
         />
       </QueryClientProvider>
     )
-    await screen.findByText('99.80%')
-    expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 6, recent_model: ['active-model', 'idle-model'] },
-      paramsSerializer: { indexes: null },
-      disableDuplicate: true,
-    })
-    const [active, idle] = screen.getAllByLabelText(
+
+    expect(request).not.toHaveBeenCalled()
+    const [active, quiet] = screen.getAllByLabelText(
       'Recent performance metrics'
     )
+    expect(within(active).getByText('99.80%')).toBeVisible()
     expect(within(active).getByText('1.20s')).toBeVisible()
     const activeBars = statusBars(
       within(active).getByRole('img', { name: 'Success rate' })
-    ).bars
-    expect(activeBars).toHaveLength(1)
-    expect(activeBars[0]).toHaveClass('bg-emerald-500')
-    const samples = statusBars(
-      within(idle).getByRole('img', { name: 'Success rate' })
-    ).bars
-    expect(samples).toHaveLength(2)
-    expect(samples[0]).toHaveClass('bg-red-500')
-    expect(samples[1]).toHaveClass('bg-emerald-500')
-    expect(within(idle).getByText('—')).toBeVisible()
-    expect(within(idle).getByText('—s')).toBeVisible()
-    expect(within(idle).getByText('—t/s')).toBeVisible()
+    )
+    // An unmeasured strip: 36 bars of 10 minutes over the six hours.
+    expect(activeBars.bars).toHaveLength(36)
+    expect(activeBars.rated).toHaveLength(1)
+    expect(activeBars.rated[0]).toHaveClass('bg-emerald-400')
+    const quietBars = statusBars(
+      within(quiet).getByRole('img', { name: 'Success rate' })
+    )
+    expect(quietBars.rated.map((bar) => bar.className)).toEqual([
+      expect.stringContaining('bg-red-500'),
+      expect.stringContaining('bg-emerald-500'),
+    ])
+    expect(within(quiet).getByText('50.00%')).toBeVisible()
   })
 
   it('keeps group, endpoint and tag overflow counts with their own metadata', () => {
@@ -608,118 +625,84 @@ describe('model cards', () => {
     expect(screen.getByText(expression)).toBeVisible()
   })
 
-  it('keeps browsing and missing metric values available after the metrics request fails', async () => {
-    const request = vi
-      .spyOn(api, 'get')
-      .mockRejectedValue(new Error('metrics unavailable'))
+  it('keeps browsing and shows missing metric values when no summary came', async () => {
     const onModelClick = vi.fn()
     render(
       <QueryClientProvider client={queryClient}>
         <ModelCardGrid models={[pricingModel()]} onModelClick={onModelClick} />
       </QueryClientProvider>
     )
-    await waitFor(() =>
-      expect(
-        queryClient.getQueryState([
-          'perf-metrics-summary',
-          6,
-          ['example-model'],
-        ])?.status
-      ).toBe('error')
-    )
-    expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 6, recent_model: ['example-model'] },
-      paramsSerializer: { indexes: null },
-      disableDuplicate: true,
-    })
+
+    const metrics = screen.getByLabelText('Recent performance metrics')
+    expect(within(metrics).getAllByText(/^—/)).toHaveLength(4)
     expect(
-      within(screen.getByLabelText('Recent performance metrics')).getAllByText(
-        /^—/
-      )
-    ).toHaveLength(4)
+      within(metrics).getByRole('img', {
+        name: 'No performance data available',
+      })
+    ).toBeVisible()
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Details' }))
     expect(onModelClick).toHaveBeenCalledWith('example-model')
   })
 
+  it('shows a loading strip on every card while the summary is pending', () => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelCardGrid
+          models={[
+            pricingModel(),
+            pricingModel({ id: 2, model_name: 'other-model' }),
+          ]}
+          onModelClick={vi.fn()}
+          perfPending
+        />
+      </QueryClientProvider>
+    )
+
+    expect(screen.getAllByRole('img', { name: 'Loading' })).toHaveLength(2)
+    expect(
+      screen.queryByRole('img', { name: 'No performance data available' })
+    ).not.toBeInTheDocument()
+  })
+
   it('paginates the model cards and disables navigation at both boundaries', async () => {
-    const request = vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { models: [] } },
-    })
     const models = Array.from({ length: 21 }, (_, index) =>
       pricingModel({ id: index + 1, model_name: `model-${index + 1}` })
+    )
+    const now = Date.parse('2026-09-07T12:37:00Z') / 1000
+    const summary = perfSummary(
+      models.map((model) => ({
+        model_name: model.model_name,
+        avg_latency_ms: 1200,
+        avg_tps: 40,
+        success_rate: 100,
+        recent_success_series: [{ ts: now - (now % 300), success_rate: 100 }],
+      }))
     )
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={queryClient}>
-        <ModelCardGrid models={models} onModelClick={vi.fn()} />
+        <ModelCardGrid
+          models={models}
+          onModelClick={vi.fn()}
+          perfSummary={summary}
+        />
       </QueryClientProvider>
     )
     expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled()
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(20)
-    expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: {
-        hours: 6,
-        recent_model: models.slice(0, 20).map((model) => model.model_name),
-      },
-      paramsSerializer: { indexes: null },
-      disableDuplicate: true,
-    })
     await user.click(screen.getByRole('button', { name: 'Next page' }))
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(1)
     expect(screen.getByRole('heading', { name: 'model-21' })).toBeVisible()
-    expect(request).toHaveBeenLastCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 6, recent_model: ['model-21'] },
-      paramsSerializer: { indexes: null },
-      disableDuplicate: true,
-    })
+    // The second page reads the same summary.
+    expect(screen.getByRole('img', { name: 'Success rate' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Previous page' }))
     expect(screen.getByRole('heading', { name: 'model-1' })).toBeVisible()
   })
 
-  it('requests the status series of every variant on a family page in batches of 50', async () => {
-    const request = vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { models: [] } },
-    })
-    // 20 families of 3 variants fill one page: 60 names, over the limit of 50.
-    const models = Array.from({ length: 20 }, (_, family) =>
-      ['', '-thinking', '-nothinking'].map((suffix, variant) =>
-        pricingModel({
-          id: family * 3 + variant + 1,
-          model_name: `family-${family}${suffix}`,
-        })
-      )
-    ).flat()
-    const families = familiesOf(models, LEGACY)
-    const names = families.flatMap((family) =>
-      family.models.map((model) => model.model_name)
-    )
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ModelCardGrid
-          models={models}
-          families={families}
-          onModelClick={vi.fn()}
-        />
-      </QueryClientProvider>
-    )
-
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
-    expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 6, recent_model: names.slice(0, 50) },
-      paramsSerializer: { indexes: null },
-      disableDuplicate: true,
-    })
-    expect(request).toHaveBeenCalledWith('/api/perf-metrics/summary', {
-      params: { hours: 6, recent_model: names.slice(50) },
-      paramsSerializer: { indexes: null },
-      disableDuplicate: true,
-    })
-  })
-
-  it('takes each variant summary from the batch that named it when a family page needs two batches', async () => {
-    // 20 families of 3 variants: names 51 to 60 go in the second batch.
+  it('shows every variant of a family page from the one summary, past 50 names', () => {
+    // 20 families of 3 variants fill one page: 60 names.
     const models = Array.from({ length: 20 }, (_, family) =>
       ['', '-thinking', '-nothinking'].map((suffix, variant) =>
         pricingModel({
@@ -734,38 +717,7 @@ describe('model cards', () => {
       success_rate,
       avg_latency_ms: 1200,
       avg_tps: 40,
-    })
-    const series = [{ ts: 1789387200, success_rate: 100 }]
-    vi.spyOn(api, 'get').mockImplementation(async (_url, config) => {
-      const params = config?.params as { recent_model?: string[] } | undefined
-      const named = params?.recent_model ?? []
-      if (named.includes('family-0')) {
-        // The window's figure of a model the first batch did not name.
-        return {
-          data: {
-            success: true,
-            data: { models: [summary('family-19', 40)], bucket_seconds: 300 },
-          },
-        }
-      }
-      return {
-        data: {
-          success: true,
-          data: {
-            // Over their own bars; family-18-thinking had no traffic in the
-            // window, so only the batch naming it summarizes it.
-            models: [
-              summary('family-19', 97.5),
-              summary('family-18-thinking', 88),
-            ],
-            recent_success_series: {
-              'family-19': series,
-              'family-18-thinking': series,
-            },
-            bucket_seconds: 300,
-          },
-        },
-      }
+      recent_success_series: [{ ts: 1789387200, success_rate: 100 }],
     })
     render(
       <QueryClientProvider client={queryClient}>
@@ -773,6 +725,10 @@ describe('model cards', () => {
           models={models}
           families={families}
           onModelClick={vi.fn()}
+          perfSummary={perfSummary([
+            summary('family-19', 97.5),
+            summary('family-18-thinking', 88),
+          ])}
         />
       </QueryClientProvider>
     )
@@ -781,18 +737,22 @@ describe('model cards', () => {
       screen
         .getByRole('heading', { name: title })
         .closest<HTMLElement>('[data-slot="card"]') as HTMLElement
-    expect(await within(cardOf('family-19')).findByText('97.50%')).toBeVisible()
+    expect(within(cardOf('family-19')).getByText('97.50%')).toBeVisible()
     expect(within(cardOf('family-18')).getByText('88.00%')).toBeVisible()
   })
 
-  it('names the server status window on a card whose model has no data in it', async () => {
-    queryClient.setQueryData(['perf-metrics-summary', 6, ['example-model']], {
-      success: true,
-      data: { models: [], bucket_seconds: 300, status_window_hours: 24 },
-    })
+  it('names the server status window on a card whose model has no data in it', () => {
     render(
       <QueryClientProvider client={queryClient}>
-        <ModelCardGrid models={[pricingModel()]} onModelClick={vi.fn()} />
+        <ModelCardGrid
+          models={[pricingModel()]}
+          onModelClick={vi.fn()}
+          perfSummary={perfSummary([], {
+            status_window_hours: 24,
+            status_point_seconds: 1200,
+            status_point_count: 72,
+          })}
+        />
       </QueryClientProvider>
     )
 
@@ -805,16 +765,12 @@ describe('model cards', () => {
     expect(within(card).getByText('Status').closest('dt')).toHaveAttribute(
       'title',
       expect.stringMatching(
-        /^Success rate over the last 24 h,.* Each bar covers 5 minutes with traffic;/
+        /^Success rate over the last 24 h\..* Each bar covers 40 min and shows the average success rate of its 20 min periods with requests;/
       )
     )
   })
 
   it('switches the card grid to three columns at the xl breakpoint instead of 2xl', () => {
-    queryClient.setQueryData(['perf-metrics-summary', 6, ['example-model']], {
-      success: true,
-      data: { models: [] },
-    })
     render(
       <QueryClientProvider client={queryClient}>
         <ModelCardGrid models={[pricingModel()]} onModelClick={vi.fn()} />
@@ -828,11 +784,12 @@ describe('model cards', () => {
     expect(grid).not.toHaveClass('min-[1440px]:grid-cols-3')
   })
 
-  it('shows sparse valid samples in chronological order as the newest bars, after placeholders', () => {
+  it('places sparse samples at their own hours with grey hours between them', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-07T12:00:00.000Z'))
     const currentHourStart = Math.floor(Date.now() / 1000 / 3600) * 3600
 
+    // An older server: hourly points over six hours, read now.
     render(
       <ModelCard
         model={pricingModel()}
@@ -841,7 +798,6 @@ describe('model cards', () => {
           avg_latency_ms: 1200,
           avg_tps: 42,
           success_rate: 100,
-          window_start: currentHourStart - 23 * 3600,
           recent_success_series: [
             { ts: currentHourStart, success_rate: 100 },
             { ts: currentHourStart - 5 * 3600, success_rate: 80 },
@@ -852,22 +808,19 @@ describe('model cards', () => {
     )
 
     const strip = screen.getByRole('img', { name: 'Success rate' })
-    const { bars, placeholders } = statusBars(strip)
-    expect(bars).toHaveLength(3)
-    expect(bars[0]).toHaveClass('bg-amber-500')
-    expect(bars[1]).toHaveClass('bg-red-500')
-    expect(bars[2]).toHaveClass('bg-emerald-500')
-    // An unmeasured strip holds 24 bars: the data on the right, no time gaps.
-    expect(placeholders).toHaveLength(21)
-    expect(strip.lastElementChild).toBe(bars[2])
-    placeholders.forEach((placeholder) => {
-      expect(placeholder).toHaveClass('bg-muted')
-      expect(placeholder).toHaveAttribute('aria-hidden')
-    })
+    const { bars } = statusBars(strip)
+    expect(bars.map((bar) => bar.className)).toEqual([
+      expect.stringContaining('bg-amber-500'),
+      expect.stringContaining('bg-muted'),
+      expect.stringContaining('bg-red-500'),
+      expect.stringContaining('bg-muted'),
+      expect.stringContaining('bg-muted'),
+      expect.stringContaining('bg-emerald-500'),
+    ])
     vi.useRealTimers()
   })
 
-  it('skips invalid samples without inserting gaps or dropping a zero success rate', () => {
+  it('skips invalid samples and keeps a zero success rate', () => {
     const windowStart = Date.parse('2026-09-07T00:00:00.000Z') / 1000
     render(
       <ModelCard
@@ -877,7 +830,7 @@ describe('model cards', () => {
           avg_latency_ms: 1200,
           avg_tps: 42,
           success_rate: 50,
-          window_start: windowStart,
+          window_end: windowStart + 5 * 3600 + 60,
           recent_success_series: [
             { ts: windowStart, success_rate: 100 },
             { ts: windowStart + 3600, success_rate: Number.NaN },
@@ -894,23 +847,22 @@ describe('model cards', () => {
       />
     )
 
-    const { bars } = statusBars(
+    const { bars, rated } = statusBars(
       screen.getByRole('img', { name: 'Success rate' })
     )
-    expect(bars).toHaveLength(2)
+    expect(bars).toHaveLength(6)
+    expect(rated).toHaveLength(2)
     expect(bars[0]).toHaveClass('bg-emerald-500')
-    expect(bars[1]).toHaveClass('bg-red-500')
+    expect(bars[5]).toHaveClass('bg-red-500')
   })
 
-  it('shows the latest 24 valid samples without requiring hourly window metadata or mutating the series', () => {
-    const recentSeries = [
-      { ts: 0, success_rate: 0 },
-      ...Array.from({ length: 24 }, (_, index) => ({
-        ts: (index + 1) * 7200,
-        success_rate: 100,
-      })),
-      { ts: 25 * 7200, success_rate: Number.NaN },
-    ].reverse()
+  it('draws samples given newest first at their times without changing the series', () => {
+    const windowEnd = Date.parse('2026-09-07T12:37:00.000Z') / 1000
+    const current = windowEnd - (windowEnd % 300)
+    const recentSeries = Array.from({ length: 72 }, (_, index) => ({
+      ts: current - index * 300,
+      success_rate: 100,
+    }))
     const originalSeries = [...recentSeries]
     render(
       <ModelCard
@@ -920,19 +872,22 @@ describe('model cards', () => {
           avg_latency_ms: 1200,
           avg_tps: 42,
           success_rate: 100,
+          window_end: windowEnd,
+          bucket_seconds: 300,
+          status_window_hours: 6,
+          status_point_seconds: 300,
+          status_point_count: 72,
           recent_success_series: recentSeries,
         }}
       />
     )
 
-    const { bars, placeholders } = statusBars(
+    const { bars, rated } = statusBars(
       screen.getByRole('img', { name: 'Success rate' })
     )
-    expect(bars).toHaveLength(24)
-    expect(placeholders).toHaveLength(0)
-    bars.forEach((sample) => {
-      expect(sample).toHaveClass('bg-emerald-500')
-    })
+    expect(bars).toHaveLength(36)
+    expect(rated).toHaveLength(36)
+    rated.forEach((bar) => expect(bar).toHaveClass('bg-emerald-500'))
     expect(recentSeries).toEqual(originalSeries)
   })
 
@@ -960,10 +915,12 @@ describe('model cards', () => {
     }
   )
 
-  it('shows a single server sample as the newest bar when the browser clock is a day ahead', () => {
+  it('places the bars by when the summary was read, not by the browser clock', () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-09-07T12:37:00.000Z'))
-    const currentHourStart = Math.floor(Date.now() / 1000 / 3600) * 3600
+    // The browser clock is a day ahead of the server.
+    vi.setSystemTime(new Date('2026-09-08T12:37:00.000Z'))
+    const readAt = Date.parse('2026-09-07T12:37:00.000Z') / 1000
+    const currentHourStart = readAt - (readAt % 3600)
 
     render(
       <ModelCard
@@ -973,20 +930,19 @@ describe('model cards', () => {
           avg_latency_ms: 1200,
           avg_tps: 42,
           success_rate: 80,
-          window_start: currentHourStart - 47 * 3600,
-          recent_success_series: [
-            { ts: currentHourStart - 29 * 3600, success_rate: 80 },
-          ],
+          window_end: readAt,
+          bucket_seconds: 3600,
+          status_window_hours: 6,
+          recent_success_series: [{ ts: currentHourStart, success_rate: 80 }],
         }}
       />
     )
 
     const strip = screen.getByRole('img', { name: 'Success rate' })
-    const { bars, placeholders } = statusBars(strip)
-    expect(bars).toHaveLength(1)
-    expect(bars[0]).toHaveClass('bg-amber-500')
-    expect(strip.lastElementChild).toBe(bars[0])
-    expect(placeholders).toHaveLength(23)
+    const { bars, rated } = statusBars(strip)
+    expect(bars).toHaveLength(6)
+    expect(rated).toEqual([bars[5]])
+    expect(bars[5]).toHaveClass('bg-amber-500')
     vi.useRealTimers()
   })
 

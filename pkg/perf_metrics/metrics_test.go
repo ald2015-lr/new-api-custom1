@@ -240,9 +240,9 @@ func TestPerformanceWindowIncludesCurrentHour(t *testing.T) {
 }
 
 // A status point weighs the buckets merged into it by their requests, an
-// empty bucket is no point, and an unknown size counts as an hour. (The
-// sizes, the coarser rows of a switch and the cap are checked on the
-// databases in TestQuerySummaryAllStatusPointsFollowTheBucketSize.)
+// empty bucket is no point, and an unknown length counts as an hour. (The
+// point grid and the coarser rows of a switch are checked on the databases
+// in TestQuerySummaryAllStatusPointsFollowTheBucketSize.)
 func TestStatusSeriesWeightsMergedBuckets(t *testing.T) {
 	buckets := map[int64]counters{
 		3600:  {requestCount: 100, successCount: 100},
@@ -530,25 +530,30 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.Equal(t, 99.01, combined.Models[0].SuccessRate)
 
 			t.Run("recent models are summarized over their status points", func(t *testing.T) {
-				for i := range statusPointLimit + 2 {
+				// Hourly buckets over a week are 56 points of three hours; rows
+				// on those points, the oldest four before the window.
+				const pointSeconds = 3 * 3600
+				point := now.Unix() - now.Unix()%pointSeconds
+				for i := range 56 + 4 {
 					require.NoError(t, model.UpsertPerfMetric(&model.PerfMetric{
-						ModelName: "history-model", Group: "a", BucketTs: hour - int64(i+1)*2*3600,
+						ModelName: "history-model", Group: "a", BucketTs: point - int64(i+1)*pointSeconds,
 						RequestCount: 1, SuccessCount: 1,
 					}))
 				}
 				for _, row := range []model.PerfMetric{
-					{ModelName: "history-model", Group: "a", BucketTs: hour + 60, RequestCount: 100, SuccessCount: 100},
-					{ModelName: "history-model", Group: "inactive", BucketTs: hour + 120, RequestCount: 100},
+					{ModelName: "history-model", Group: "a", BucketTs: point, RequestCount: 100, SuccessCount: 100},
+					{ModelName: "history-model", Group: "inactive", BucketTs: point, RequestCount: 100},
 					{ModelName: "history-model", Group: "a", BucketTs: hour + 2*3600, RequestCount: 1},
-					{ModelName: "history-idle", Group: "a", BucketTs: hour - 3*24*3600, RequestCount: 1},
-					{ModelName: "history-hidden", Group: "inactive", BucketTs: hour - 3*24*3600, RequestCount: 1},
+					{ModelName: "history-idle", Group: "a", BucketTs: point - 3*24*3600, RequestCount: 1},
+					{ModelName: "history-hidden", Group: "inactive", BucketTs: point - 3*24*3600, RequestCount: 1},
 				} {
 					require.NoError(t, model.UpsertPerfMetric(&row))
 				}
-				require.NoError(t, db.Create(&model.PerfMetric{ModelName: "history-model", Group: "a", BucketTs: hour - 3600}).Error)
-				hotBuckets.Store(bucketKey{model: "history-model", group: "b", bucketTs: hour + 120}, &hotBucket{counts: sampleCounters(Sample{})})
-				hotBuckets.Store(bucketKey{model: "history-hot", group: "a", bucketTs: hour}, &hotBucket{counts: sampleCounters(Sample{Success: true})})
-				hotBuckets.Store(bucketKey{model: "history-hidden", group: "inactive", bucketTs: hour}, &hotBucket{counts: sampleCounters(Sample{})})
+				// A point whose only row has no requests is no point.
+				require.NoError(t, db.Create(&model.PerfMetric{ModelName: "history-idle", Group: "a", BucketTs: point - 2*24*3600}).Error)
+				hotBuckets.Store(bucketKey{model: "history-model", group: "b", bucketTs: point}, &hotBucket{counts: sampleCounters(Sample{})})
+				hotBuckets.Store(bucketKey{model: "history-hot", group: "a", bucketTs: point}, &hotBucket{counts: sampleCounters(Sample{Success: true})})
+				hotBuckets.Store(bucketKey{model: "history-hidden", group: "inactive", bucketTs: point}, &hotBucket{counts: sampleCounters(Sample{})})
 
 				window, err := QuerySummaryAll(24, groups)
 				require.NoError(t, err)
@@ -556,24 +561,25 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, window.WindowStart, history.WindowStart)
 				assert.Equal(t, int64(3600), history.BucketSeconds)
+				assert.Equal(t, int64(pointSeconds), history.StatusPointSeconds)
+				assert.Equal(t, 56, history.StatusPointCount)
 				summaries := lo.KeyBy(history.Models, func(m ModelSummary) string { return m.ModelName })
-				// The 71 two-hourly points kept, and the hour with 100 successes
-				// and the hot failure.
-				assert.Equal(t, int64(172), summaries["history-model"].RequestCount)
-				assert.Equal(t, 99.42, summaries["history-model"].SuccessRate)
+				// The 55 older points of the window, and the current one with
+				// 100 successes and the hot failure.
+				assert.Equal(t, int64(156), summaries["history-model"].RequestCount)
+				assert.Equal(t, 99.36, summaries["history-model"].SuccessRate)
 				assert.Equal(t, int64(1), summaries["history-idle"].RequestCount)
 				assert.Equal(t, 0.0, summaries["history-idle"].SuccessRate)
 				assert.NotContains(t, summaries, "history-hidden")
 				points := history.RecentSuccessSeries["history-model"]
-				require.Len(t, points, statusPointLimit)
-				expected := make([]SuccessRatePoint, 0, statusPointLimit)
-				for i := statusPointLimit - 1; i > 0; i-- {
-					expected = append(expected, SuccessRatePoint{Ts: hour - int64(i)*2*3600, SuccessRate: 100})
+				expected := make([]SuccessRatePoint, 0, 56)
+				for i := 55; i > 0; i-- {
+					expected = append(expected, SuccessRatePoint{Ts: point - int64(i)*pointSeconds, SuccessRate: 100})
 				}
-				expected = append(expected, SuccessRatePoint{Ts: hour, SuccessRate: 99.01})
+				expected = append(expected, SuccessRatePoint{Ts: point, SuccessRate: 99.01})
 				assert.Equal(t, expected, points)
-				assert.Equal(t, []SuccessRatePoint{{Ts: hour - 3*24*3600, SuccessRate: 0}}, history.RecentSuccessSeries["history-idle"])
-				assert.Equal(t, []SuccessRatePoint{{Ts: hour, SuccessRate: 100}}, history.RecentSuccessSeries["history-hot"])
+				assert.Equal(t, []SuccessRatePoint{{Ts: point - 3*24*3600, SuccessRate: 0}}, history.RecentSuccessSeries["history-idle"])
+				assert.Equal(t, []SuccessRatePoint{{Ts: point, SuccessRate: 100}}, history.RecentSuccessSeries["history-hot"])
 				assert.Empty(t, history.RecentSuccessSeries["history-hidden"])
 				assert.Empty(t, history.RecentSuccessSeries["missing"])
 

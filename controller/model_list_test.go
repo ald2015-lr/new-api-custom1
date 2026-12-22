@@ -283,6 +283,8 @@ func (l *countingLogger) Trace(context.Context, time.Time, func() (string, int64
 // page's summary answers a request it answered a moment ago for the same
 // groups without reading the database again, that visitors with other groups
 // get their own summary, and that the dashboard's summary is read every time.
+// The page asks without model names: one statement, every model's series in
+// models[]; older pages that name their models keep working.
 func TestPerfMetricsSummaryServesRepeatsFromMemory(t *testing.T) {
 	originalGroups := setting.UserUsableGroups2JSONString()
 	originalRatios := ratio_setting.GroupRatio2JSONString()
@@ -309,15 +311,33 @@ func TestPerfMetricsSummaryServesRepeatsFromMemory(t *testing.T) {
 		fn()
 		return counter.statements.Load() - before
 	}
+	const pagePath = "/api/perf-metrics/summary?hours=6"
+	var page, pageAgain perfmetrics.SummaryAllResult
+	assert.Equal(t, int64(1), statementsOf(func() {
+		page = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, pagePath, "default")
+	}))
+	require.Len(t, page.Models, 1)
+	assert.Equal(t, "shared", page.Models[0].ModelName)
+	assert.Equal(t, 100.0, page.Models[0].SuccessRate)
+	require.Len(t, page.Models[0].RecentSuccessSeries, 1)
+	assert.Empty(t, page.RecentSuccessSeries)
+	assert.Equal(t, int64(300), page.StatusPointSeconds)
+	assert.Equal(t, 72, page.StatusPointCount)
+	assert.Equal(t, int64(0), statementsOf(func() {
+		pageAgain = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, pagePath, "default")
+	}))
+	assert.Equal(t, page, pageAgain)
+
 	const summaryPath = "/api/perf-metrics/summary?hours=24&recent_model=shared&recent_model=private-only"
 
 	var first, again perfmetrics.SummaryAllResult
 	read := statementsOf(func() {
 		first = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "default")
 	})
-	require.Positive(t, read)
+	assert.Equal(t, int64(2), read)
 	require.Len(t, first.Models, 1)
 	assert.Equal(t, 100.0, first.Models[0].SuccessRate)
+	assert.Equal(t, page.Models[0].RecentSuccessSeries, first.RecentSuccessSeries["shared"])
 	assert.Equal(t, int64(0), statementsOf(func() {
 		again = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "default")
 	}))
