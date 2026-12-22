@@ -26,7 +26,6 @@ import {
   FIRST_VISIT_CONTENT_WAIT_MS,
   useHomePageContent,
 } from '../hooks/use-home-page-content'
-import { prefetchHomePageContent } from '../lib/content-prefetch'
 import type { HomePageContentResponse } from '../types'
 
 vi.mock('../api', () => ({ getHomePageContent: vi.fn() }))
@@ -158,45 +157,5 @@ describe('home page content', () => {
     })
     expect(handleServerError).toHaveBeenCalledTimes(1)
     expect(localStorage.getItem('home_page_content')).toBe('# Cached')
-  })
-})
-
-describe('home page content started by the route', () => {
-  test('the page takes the request the route started instead of sending a second one', async () => {
-    const request = holdContentRequest()
-    prefetchHomePageContent()
-
-    const { result } = renderHook(() => useHomePageContent())
-    await act(async () => request.reply({ success: true, data: '# Docs' }))
-
-    expect(getHomePageContent).toHaveBeenCalledTimes(1)
-    expect(result.current).toMatchObject({ content: '# Docs', isLoaded: true })
-  })
-
-  test('a failed started request is reported once and a first visit shows the default home', async () => {
-    const request = holdContentRequest()
-    prefetchHomePageContent()
-    const { result } = renderHook(() => useHomePageContent())
-
-    await act(async () => request.fail(new Error('Network Error')))
-
-    expect(handleServerError).toHaveBeenCalledTimes(1)
-    expect(getHomePageContent).toHaveBeenCalledTimes(1)
-    expect(result.current).toMatchObject({ content: '', isLoaded: true })
-  })
-
-  test('a started request is taken once: the next visit to the page sends its own', async () => {
-    const started = holdContentRequest()
-    prefetchHomePageContent()
-    const first = renderHook(() => useHomePageContent())
-    await act(async () => started.reply({ success: true, data: '# One' }))
-    first.unmount()
-
-    const next = holdContentRequest()
-    const { result } = renderHook(() => useHomePageContent())
-    await act(async () => next.reply({ success: true, data: '# Two' }))
-
-    expect(getHomePageContent).toHaveBeenCalledTimes(2)
-    expect(result.current.content).toBe('# Two')
   })
 })

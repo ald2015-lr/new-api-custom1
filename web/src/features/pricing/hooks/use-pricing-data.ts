@@ -20,8 +20,9 @@ import { useQuery } from '@tanstack/react-query'
 import { useMemo } from 'react'
 
 import { useStatus } from '@/hooks/use-status'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { pricingQueryOptions } from '../api'
+import { getPricing } from '../api'
 import { isNovelAIModel, withNovelAIGroupFloor } from '../lib/model-helpers'
 import { resolveModelSquareSettings } from '../lib/model-variants'
 import type { GroupAccessRequirement } from '../types'
@@ -33,8 +34,13 @@ export function usePricingData(enabled = true) {
   const { status } = useStatus()
 
   const { data, isLoading, error, refetch } = useQuery({
-    ...pricingQueryOptions,
+    queryKey: ['pricing'],
+    queryFn: async () => requireServerSuccess(await getPricing()),
+    staleTime: 5 * 60 * 1000,
     enabled,
+    // The model square shows its own error with a retry instead of an empty
+    // list; other users of the prices show what they can without them.
+    meta: { errorPage: false },
   })
 
   // Ensure rates never reach zero to prevent division errors
