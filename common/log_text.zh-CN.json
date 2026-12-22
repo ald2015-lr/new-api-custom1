@@ -1108,5 +1108,10 @@
   "fingerprint quick checks: the daily plan failed: %v": "指纹快速检测：生成每日计划失败：%v",
   "fingerprint quick checks: the task could not be queued: %v": "指纹快速检测：任务排队失败：%v",
   "fingerprint registration queue: %v": "指纹基准登记队列：%v",
-  "fingerprint registration queue: the quick-check task could not be queued: %v": "指纹基准登记队列：快速检测任务排队失败：%v"
+  "fingerprint registration queue: the quick-check task could not be queued: %v": "指纹基准登记队列：快速检测任务排队失败：%v",
+  "stored top-up promotions failed to load, the previous ones stay in effect: %s": "已保存的充值活动加载失败，继续使用之前的活动：%s",
+  "top-up promotion offer %s skipped: its bonus does not convert to wallet quota: %s": "充值活动优惠 %s 已跳过：赠送额度无法换算为钱包额度：%s",
+  "top-up promotion applied trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d": "充值活动已生效 trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d",
+  "top-up promotion not applied trade_no=%s user_id=%d offer_id=%s reason=%s": "充值活动未生效 trade_no=%s user_id=%d offer_id=%s reason=%s",
+  "failed to read the top-up promotion history of user %d: %s": "读取用户 %d 的充值活动记录失败：%s"
 }

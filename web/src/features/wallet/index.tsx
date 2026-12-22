@@ -44,6 +44,7 @@ import {
   useWaffoPayment,
   useWaffoPancakePayment,
   useSelfBonus,
+  usePromotionRefresh,
   SELF_BONUS_QUERY_KEY,
 } from './hooks'
 import {
@@ -89,7 +90,12 @@ export function Wallet(props: WalletProps) {
   const { currency } = useSystemConfig()
   const queryClient = useQueryClient()
   const bonusQuery = useSelfBonus()
-  const { topupInfo, presetAmounts, loading: topupLoading } = useTopupInfo()
+  const {
+    topupInfo,
+    presetAmounts,
+    loading: topupLoading,
+    refresh: refreshTopupInfo,
+  } = useTopupInfo()
 
   // Calculate effective exchange rate - when display type is USD, use rate of 1
   const effectiveUsdExchangeRate = useMemo(() => {
@@ -99,6 +105,7 @@ export function Wallet(props: WalletProps) {
   }, [currency?.quotaDisplayType, currency?.usdExchangeRate])
   const {
     amount: paymentAmount,
+    promotion: paymentPromotion,
     calculating,
     processing,
     calculatePaymentAmount,
@@ -170,6 +177,15 @@ export function Wallet(props: WalletProps) {
   const getCurrentPaymentType = useCallback(() => {
     return selectedPaymentMethod?.type || getDefaultPaymentType(topupInfo)
   }, [selectedPaymentMethod, topupInfo])
+
+  // A payment finished in its own tab or an activity that ended changes the
+  // offers: read them again and quote the amount in the field again.
+  usePromotionRefresh(topupInfo?.promotions, {
+    refresh: refreshTopupInfo,
+    onRefreshed: () => {
+      void calculatePaymentAmount(topupAmount, getCurrentPaymentType())
+    },
+  })
 
   // Handle preset selection
   const handleSelectPreset = (preset: PresetAmount) => {
@@ -322,6 +338,7 @@ export function Wallet(props: WalletProps) {
                   topupAmount={topupAmount}
                   onTopupAmountChange={handleTopupAmountChange}
                   paymentAmount={paymentAmount}
+                  paymentPromotion={paymentPromotion}
                   calculating={calculating}
                   onPaymentMethodSelect={handlePaymentMethodSelect}
                   paymentLoading={paymentLoading}
@@ -379,6 +396,7 @@ export function Wallet(props: WalletProps) {
         calculating={calculating}
         processing={processing || waffoProcessing || pancakeProcessing}
         discountRate={getDiscountRate()}
+        promotion={paymentPromotion}
         usdExchangeRate={effectiveUsdExchangeRate}
       />
 

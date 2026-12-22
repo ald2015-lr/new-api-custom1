@@ -123,7 +123,98 @@ func GetTopUpInfo(c *gin.Context) {
 		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
 		"topup_link":              common.TopUpLink,
 	}
+	if complianceConfirmed {
+		if live := operation_setting.LiveTopUpPromotions(common.GetTimestamp()); len(live) > 0 {
+			// Promotions are optional here: when the user's history cannot be
+			// read (the model logs why), the info answers without them. Quotes
+			// and orders still refuse, because they decide what is charged.
+			if history, err := model.GetTopUpPromotionHistory(c.GetInt("id")); err == nil {
+				promotions := make([]topUpPromotionView, 0, len(live))
+				for _, activity := range live {
+					view := topUpPromotionView{Id: activity.Id, Name: activity.Name, Enabled: activity.Enabled, StartsAt: activity.StartsAt, EndsAt: activity.EndsAt,
+						Offers: make([]topUpPromotionOfferView, 0, len(activity.Offers))}
+					for _, offer := range activity.Offers {
+						view.Offers = append(view.Offers, topUpPromotionOfferView{TopUpPromotionOffer: offer, UserStatus: history.OfferStatus(offer)})
+					}
+					promotions = append(promotions, view)
+				}
+				data["promotions"] = promotions
+			}
+		}
+	}
 	common.ApiSuccess(c, data)
+}
+
+// topUpPromotionView is a live activity in the top-up info, each offer with
+// the user's standing (available, used or not_new).
+type topUpPromotionView struct {
+	Id       string                    `json:"id"`
+	Name     string                    `json:"name"`
+	Enabled  bool                      `json:"enabled"`
+	StartsAt int64                     `json:"starts_at"`
+	EndsAt   int64                     `json:"ends_at"`
+	Offers   []topUpPromotionOfferView `json:"offers"`
+}
+
+type topUpPromotionOfferView struct {
+	operation_setting.TopUpPromotionOffer
+	UserStatus string `json:"user_status"`
+}
+
+// topUpPromotionQuote is the promotion part of a quote: the applied activity
+// offer and the price without it, formatted like the quote's data.
+type topUpPromotionQuote struct {
+	ActivityId   string  `json:"activity_id"`
+	ActivityName string  `json:"activity_name"`
+	OfferId      string  `json:"offer_id"`
+	Kind         string  `json:"kind"`
+	Rate         float64 `json:"rate"`
+	Bonus        float64 `json:"bonus"`
+	BonusQuota   int     `json:"bonus_quota"`
+	OncePerUser  bool    `json:"once_per_user"`
+	NewUsersOnly bool    `json:"new_users_only"`
+	EndsAt       int64   `json:"ends_at"`
+	RegularMoney string  `json:"regular_money"`
+}
+
+// resolveTopUpPromotion selects the promotion of a top-up the user quotes or
+// orders: the applied activity offer, if any, and the pay rate the provider's
+// price formula uses in place of its amount_discount lookup. With no live
+// activity it is today's amount_discount factor and reads no database. An
+// order resolves again itself and never trusts what a quote showed.
+func resolveTopUpPromotion(userId int, amount int64, provider string, now int64) (operation_setting.TopUpPromotionSelection, error) {
+	live := operation_setting.LiveTopUpPromotions(now)
+	var history operation_setting.TopUpPromotionHistory
+	if len(live) > 0 {
+		var err error
+		history, err = model.GetTopUpPromotionHistory(userId)
+		if err != nil {
+			return operation_setting.TopUpPromotionSelection{}, err
+		}
+	}
+	return operation_setting.SelectTopUpPromotion(live, amount, provider, now, history, operation_setting.GetPaymentSetting().AmountDiscount), nil
+}
+
+// writeTopUpQuote answers a quote endpoint: data is the pay money, and the
+// applied activity offer is added as promotion only when there is one.
+func writeTopUpQuote(c *gin.Context, payMoney string, selection operation_setting.TopUpPromotionSelection, regularMoney string) {
+	body := gin.H{"message": "success", "data": payMoney}
+	if applied := selection.Applied; applied != nil {
+		body["promotion"] = topUpPromotionQuote{
+			ActivityId:   applied.ActivityId,
+			ActivityName: applied.ActivityName,
+			OfferId:      applied.Offer.Id,
+			Kind:         applied.Offer.Kind,
+			Rate:         applied.Offer.Rate,
+			Bonus:        applied.Offer.Bonus,
+			BonusQuota:   applied.BonusQuota,
+			OncePerUser:  applied.Offer.OncePerUser,
+			NewUsersOnly: applied.Offer.NewUsersOnly,
+			EndsAt:       applied.EndsAt,
+			RegularMoney: regularMoney,
+		}
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 type EpayRequest struct {
@@ -171,7 +262,9 @@ func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) b
 	return params["pid"] == expectedPID
 }
 
-func getPayMoney(amount int64, group string) float64 {
+// getPayMoney is the Epay price of amount; payRate is the resolved
+// promotion pay rate (today's amount_discount factor without an offer).
+func getPayMoney(amount int64, group string, payRate float64) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	// 充值金额以“展示类型”为准：
 	// - USD/CNY: 前端传 amount 为金额单位；TOKENS: 前端传 tokens，需要换成 USD 金额
@@ -187,14 +280,7 @@ func getPayMoney(amount int64, group string) float64 {
 
 	dTopupGroupRatio := decimal.NewFromFloat(topupGroupRatio)
 	dPrice := decimal.NewFromFloat(operation_setting.Price)
-	// apply optional preset discount by the original request amount (if configured), default 1.0
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
-		if ds > 0 {
-			discount = ds
-		}
-	}
-	dDiscount := decimal.NewFromFloat(discount)
+	dDiscount := decimal.NewFromFloat(payRate)
 
 	payMoney := dAmount.Mul(dPrice).Mul(dTopupGroupRatio).Mul(dDiscount)
 
@@ -291,10 +377,12 @@ func rejectInvalidCreditedQuota(c *gin.Context, userId int, quota decimal.Decima
 	return false
 }
 
-func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
+// rejectInvalidTopUpQuota refuses an amount that cannot be credited, or whose
+// credit plus the promotion bonus would not fit the user's wallet.
+func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64, bonusQuota int) bool {
 	creditedQuota, err := validateTopUpQuota(amount)
 	if err == nil {
-		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota)
+		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota+bonusQuota)
 	}
 	if err != nil {
 		paymentError(c, err)
@@ -315,7 +403,12 @@ func RequestEpay(c *gin.Context) {
 		return
 	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderEpay, common.GetTimestamp())
+	if err != nil {
+		paymentError(c, err)
+		return
+	}
+	if rejectInvalidTopUpQuota(c, id, req.Amount, promotion.BonusQuota()) {
 		return
 	}
 
@@ -324,7 +417,7 @@ func RequestEpay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	payMoney := getPayMoney(req.Amount, group, promotion.PayRate)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -375,6 +468,7 @@ func RequestEpay(c *gin.Context) {
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
+	topUp.SetPromotion(promotion.Applied)
 	err = topUp.Insert()
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Epay failed to create top-up order user_id=%d trade_no=%s payment_method=%s amount=%d error=%q", id, tradeNo, req.PaymentMethod, req.Amount, err.Error()))
@@ -539,7 +633,12 @@ func RequestAmount(c *gin.Context) {
 		return
 	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderEpay, common.GetTimestamp())
+	if err != nil {
+		paymentError(c, err)
+		return
+	}
+	if rejectInvalidTopUpQuota(c, id, req.Amount, promotion.BonusQuota()) {
 		return
 	}
 	group, err := model.GetUserGroup(id, true)
@@ -547,12 +646,12 @@ func RequestAmount(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	payMoney := getPayMoney(req.Amount, group, promotion.PayRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(payMoney, 'f', 2, 64)})
+	writeTopUpQuote(c, strconv.FormatFloat(payMoney, 'f', 2, 64), promotion, strconv.FormatFloat(getPayMoney(req.Amount, group, 1), 'f', 2, 64))
 }
 
 func GetUserTopUps(c *gin.Context) {

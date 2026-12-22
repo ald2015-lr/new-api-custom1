@@ -1028,6 +1028,18 @@ export const STATIC_I18N_KEYS = [
   'User IDs must be positive integers',
   // Group billing settings: save label.
   'Save group billing',
+  // Top-up promotions settings: save label and promotion form validation
+  // messages.
+  'Save promotions',
+  'Enter a name of 1 to 64 characters',
+  'Choose a time before the year 2100',
+  'The end must be later than the start',
+  'Add 1 to 20 offers',
+  'Enter a whole number from 1 to 1,000,000,000,000',
+  'Enter 0 or a whole number from the minimum amount to 1,000,000,000,000',
+  'Enter a rate greater than 0 and less than 1, with at most 4 decimal places',
+  'Enter an amount greater than the top-up amount, with at most 2 decimal places',
+  'The bonus must convert to 1 to 9,007,199,254,740,991 quota',
   // Model Square variant rules: validation messages.
   'Suffix is required',
   'Suffix must not contain spaces',

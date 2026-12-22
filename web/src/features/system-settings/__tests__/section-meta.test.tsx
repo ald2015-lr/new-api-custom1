@@ -467,33 +467,49 @@ describe('System Settings routes', () => {
     )
   })
 
-  it('an admin reaches every section except the payment gateway', async () => {
+  // The top-up promotions are payment_setting.* options: the same gate as
+  // the payment gateway.
+  const PAYMENT_GATEWAY_PATHS = [
+    '/system-settings/billing/payment',
+    '/system-settings/billing/topup-promotions',
+  ]
+
+  it('an admin reaches every section except the payment gateway and the top-up promotions', async () => {
     useAuthStore.getState().auth.setUser(VIEWERS.admin)
     for (const path of SECTION_PATHS) {
-      if (path === '/system-settings/billing/payment') continue
+      if (PAYMENT_GATEWAY_PATHS.includes(path)) continue
       expect(await landingPath(path)).toBe(path)
     }
   })
 
-  it('an admin opening /system-settings/billing/payment lands on /system-settings/billing/quota', async () => {
-    useAuthStore.getState().auth.setUser(VIEWERS.admin)
-    expect(await landingPath('/system-settings/billing/payment')).toBe(
-      '/system-settings/billing/quota'
-    )
-  })
+  it.each(PAYMENT_GATEWAY_PATHS)(
+    'an admin opening %s lands on /system-settings/billing/quota',
+    async (path) => {
+      useAuthStore.getState().auth.setUser(VIEWERS.admin)
+      expect(await landingPath(path)).toBe('/system-settings/billing/quota')
+    }
+  )
 
-  it('root opens /system-settings/billing/payment', async () => {
+  it.each(PAYMENT_GATEWAY_PATHS)('root opens %s', async (path) => {
     useAuthStore.getState().auth.setUser(VIEWERS.root)
-    expect(await landingPath('/system-settings/billing/payment')).toBe(
-      '/system-settings/billing/payment'
-    )
+    expect(await landingPath(path)).toBe(path)
   })
 
-  it('an admin root granted payment gateway read opens /system-settings/billing/payment', async () => {
-    useAuthStore.getState().auth.setUser(VIEWERS.paymentAdmin)
-    expect(await landingPath('/system-settings/billing/payment')).toBe(
-      '/system-settings/billing/payment'
-    )
+  it.each(PAYMENT_GATEWAY_PATHS)(
+    'an admin root granted payment gateway read opens %s',
+    async (path) => {
+      useAuthStore.getState().auth.setUser(VIEWERS.paymentAdmin)
+      expect(await landingPath(path)).toBe(path)
+    }
+  )
+
+  it('the top-up promotions are saved with payment_gateway:write, like the payment gateway', () => {
+    expect(
+      billingMeta.billingSectionWritePermission('topup-promotions')
+    ).toEqual(billingMeta.billingSectionWritePermission('payment'))
+    expect(
+      billingMeta.billingSectionWritePermission('topup-promotions').resource
+    ).toBe('payment_gateway')
   })
 
   it.each(['/system-settings/billing/quota', '/system-settings/billing'])(
