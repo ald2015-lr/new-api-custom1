@@ -30,6 +30,7 @@ import {
   type AxiosResponse,
   type InternalAxiosRequestConfig,
 } from 'axios'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { clearAuthentication } from '@/lib/auth-session'
@@ -299,28 +300,67 @@ describe('model square and the session', () => {
     }
   )
 
-  test('an anonymous visitor the server asks to sign in lands on the sign-in page, with the way back', async () => {
-    server.reply = (config) => {
-      if (config.url === '/api/user/auth/refresh') {
-        return {
-          status: 401,
-          data: { success: false, code: 'AUTH_REFRESH_MISSING' },
+  test.each([
+    {
+      answer: 'asks to sign in lands on the sign-in page, with the way back',
+      status: 401,
+      path: '/sign-in',
+      search: { redirect: '/pricing' },
+    },
+    {
+      answer: 'refuses, the square being off, lands on the home page',
+      status: 403,
+      path: '/',
+      search: {},
+    },
+  ])(
+    'an anonymous visitor the server $answer, without a toast or a reload',
+    async (testCase) => {
+      const toastError = vi.spyOn(toast, 'error').mockReturnValue('toast')
+      const consoleError = vi.spyOn(console, 'error').mockReturnValue()
+      const refused: string[] = []
+      server.reply = (config) => {
+        if (config.url === '/api/user/auth/refresh') {
+          return {
+            status: 401,
+            data: { success: false, code: 'AUTH_REFRESH_MISSING' },
+          }
         }
-      }
-      if (config.url === '/api/pricing') {
-        return {
-          status: 401,
-          data: { success: false, message: 'sign-in required' },
+        if (config.url === '/api/pricing') {
+          refused.push(config.url)
+          return {
+            status: testCase.status,
+            data: { success: false, message: 'refused' },
+          }
         }
+        // The summary asks for a session in both cases.
+        if (config.url === '/api/perf-metrics/summary') {
+          refused.push(config.url)
+          return {
+            status: 401,
+            data: { success: false, message: 'sign-in required' },
+          }
+        }
+        return statusReply(config)
       }
-      return statusReply(config)
+
+      const { router, visited } = mountApp()
+      await screen.findByText('home page')
+      await act(() => router.navigate({ to: '/pricing' }))
+
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe(testCase.path)
+      )
+      await waitFor(() =>
+        expect(refused).toEqual(
+          expect.arrayContaining(['/api/pricing', '/api/perf-metrics/summary'])
+        )
+      )
+      expect(visited).toEqual(['/', '/pricing', testCase.path])
+      expect(router.state.location.search).toEqual(testCase.search)
+      expect(toastError).not.toHaveBeenCalled()
+      // jsdom reports an attempt to leave the document as an error.
+      expect(consoleError).not.toHaveBeenCalled()
     }
-
-    const { router } = mountApp()
-    await screen.findByText('home page')
-    await act(() => router.navigate({ to: '/pricing' }))
-
-    await waitFor(() => expect(router.state.location.pathname).toBe('/sign-in'))
-    expect(router.state.location.search).toEqual({ redirect: '/pricing' })
-  })
+  )
 })

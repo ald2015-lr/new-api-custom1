@@ -4969,7 +4969,6 @@
     "Model Square": "Model Square",
     "Model Square Display": "Model Square Display",
     "Model square order": "Model square order",
-    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).",
     "Model square visibility": "Model square visibility",
     "Model status": "Model status",
     "Model status could not be loaded": "Model status could not be loaded",
@@ -8030,7 +8029,6 @@
     "Succeeded": "Succeeded",
     "Success": "Success",
     "Success rate": "Success rate",
-    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.",
     "Successful logins": "Successful logins",
     "Successful requests allowed per period. 0 = unlimited.": "Successful requests allowed per period. 0 = unlimited.",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.",
@@ -9920,6 +9918,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.": "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.",
+    "Success rate over the last {{hours}} h: {{rate}}": "Success rate over the last {{hours}} h: {{rate}}",
+    "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.": "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.",
+    "{{count}} h": "{{count}} h",
+    "{{count}} min": "{{count}} min",
+    "{{start}} – {{end}} · no requests": "{{start}} – {{end}} · no requests"
   }
 }

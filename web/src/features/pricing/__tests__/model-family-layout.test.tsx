@@ -99,10 +99,6 @@ beforeEach(() => {
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
-  queryClient.setQueryData(['perf-metrics-summary', 6], {
-    success: true,
-    data: { models: [] },
-  })
 })
 
 afterEach(() => {

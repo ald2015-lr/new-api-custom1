@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import {
   memo,
@@ -30,10 +29,8 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import { getPerfMetricsSummary } from '@/features/performance-metrics/api'
 import type { PerfSummaryAllData } from '@/features/performance-metrics/types'
 import { useMediaQuery } from '@/hooks/use-media-query'
-import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { DEFAULT_PRICING_PAGE_SIZE, DEFAULT_TOKEN_UNIT } from '../constants'
 import type { ModelFamily } from '../lib/model-variants'
@@ -57,6 +54,18 @@ export interface ModelCardGridProps {
   tokenUnit?: TokenUnit
   showRechargePrice?: boolean
   selectedGroup?: string
+  /**
+   * The square's performance summary (useModelSquarePerfSummary), asked by
+   * the page together with the prices; every page of cards reads it.
+   */
+  perfSummary?: PerfSummaryAllData
+  /** No answer yet: the status strips show a loading placeholder. */
+  perfPending?: boolean
+}
+
+/** What two names share when they differ only in case or trailing spaces. */
+function storedNameKey(name: string): string {
+  return name.replace(/ +$/, '').toLowerCase()
 }
 
 /** Columns of the card grid; mirrors `md:grid-cols-2 xl:grid-cols-3`. */
@@ -73,63 +82,6 @@ function useCardGridColumns(): number {
  * page closes it.
  */
 type Expansion = { families: ModelFamily[]; page: number; key: string }
-
-/** The summary endpoint accepts at most this many recent_model names. */
-const MAX_RECENT_MODELS = 50
-
-/**
- * Window of the card summary. Every card's model is requested by name, so a
- * card's success rate spans its own status bars; the window only bounds the
- * summaries of models not requested and the work of the database.
- */
-const PERF_SUMMARY_HOURS = 6
-
-/** The status bars follow new traffic and probes while the page is open. */
-const PERF_SUMMARY_REFRESH_MS = 60 * 1000
-
-/**
- * The recent summary with the status series of every given model, asked in
- * batches the server accepts. A batch summarizes the models it names over
- * their own status bars and every other model over the window, so each
- * model's summary and series come from the batch that named it.
- */
-async function fetchRecentPerfSummary(
-  names: readonly string[]
-): Promise<PerfSummaryAllData> {
-  const batches: string[][] = []
-  for (let start = 0; start < names.length; start += MAX_RECENT_MODELS) {
-    batches.push(names.slice(start, start + MAX_RECENT_MODELS))
-  }
-  const [first, ...rest] = await Promise.all(
-    batches.map(async (batch) =>
-      requireServerSuccess(
-        await getPerfMetricsSummary(PERF_SUMMARY_HOURS, batch)
-      )
-    )
-  )
-  if (rest.length === 0) return first
-  const models = new Map(
-    (first.data?.models ?? []).map((summary) => [summary.model_name, summary])
-  )
-  rest.forEach((result, index) => {
-    const named = new Set(batches[index + 1])
-    for (const summary of result.data?.models ?? []) {
-      if (named.has(summary.model_name)) models.set(summary.model_name, summary)
-    }
-  })
-  return {
-    ...first,
-    data: {
-      ...first.data,
-      models: [...models.values()],
-      recent_success_series: Object.assign(
-        {},
-        first.data?.recent_success_series,
-        ...rest.map((result) => result.data?.recent_success_series)
-      ),
-    },
-  }
-}
 
 export const ModelCardGrid = memo(function ModelCardGrid(
   props: ModelCardGridProps
@@ -157,28 +109,6 @@ export const ModelCardGrid = memo(function ModelCardGrid(
     const start = (currentPage - 1) * pageSize
     return props.families?.slice(start, start + pageSize)
   }, [currentPage, pageSize, props.families])
-  // Status bars need the series of every model shown: in family view that is
-  // each variant of the families on this page, not the flat list's page.
-  const recentModels = useMemo(() => {
-    const names = pagedFamilies
-      ? pagedFamilies.flatMap((family) =>
-          family.models.map((model) => model.model_name || '')
-        )
-      : pagedModels.map((model) => model.model_name || '')
-    return [...new Set(names)]
-  }, [pagedFamilies, pagedModels])
-  const perfQuery = useQuery({
-    queryKey: ['perf-metrics-summary', PERF_SUMMARY_HOURS, recentModels],
-    queryFn: () => fetchRecentPerfSummary(recentModels),
-    enabled: recentModels.length > 0,
-    staleTime: PERF_SUMMARY_REFRESH_MS,
-    refetchInterval: PERF_SUMMARY_REFRESH_MS,
-    retry: false,
-    // A background refresh that fails keeps the bars it had, and badges
-    // without data show "—"; a toast every minute would only be noise.
-    meta: { errorPage: false, errorToast: false },
-  })
-
   const priceOptions = useMemo(
     () => ({
       tokenUnit,
@@ -196,39 +126,50 @@ export const ModelCardGrid = memo(function ModelCardGrid(
     ]
   )
 
-  const perfMap = useMemo(() => {
+  // Every model of the square, with its series over the whole status window
+  // (older servers, asked without names, also list every model there).
+  const summary = props.perfSummary?.data
+  const reportedPerf = useMemo(() => {
     const map = new Map<string, ModelPerfBadgeData>()
-    const summary = perfQuery.data?.data
     const shared = {
       window_start: summary?.window_start,
       window_end: summary?.window_end,
       bucket_seconds: summary?.bucket_seconds,
       status_window_hours: summary?.status_window_hours,
+      status_point_seconds: summary?.status_point_seconds,
+      status_point_count: summary?.status_point_count,
     }
     for (const model of summary?.models ?? []) {
       map.set(model.model_name, { ...model, ...shared })
     }
-    for (const [name, series] of Object.entries(
-      summary?.recent_success_series ?? {}
-    )) {
-      map.set(name, {
-        avg_latency_ms: Number.NaN,
-        avg_tps: Number.NaN,
-        success_rate: Number.NaN,
-        ...shared,
-        ...map.get(name),
-        recent_success_series: series,
-      })
+    return map
+  }, [summary])
+  // A database that ignores the case of names keeps the samples of such
+  // spellings together and reports the ones it stored; every other spelling
+  // the square lists has the same numbers.
+  const perfMap = useMemo(() => {
+    if (!summary?.model_names_ignore_case) return reportedPerf
+    const byStoredName = new Map(
+      [...reportedPerf].map(([name, perf]) => [storedNameKey(name), perf])
+    )
+    const map = new Map(reportedPerf)
+    for (const model of props.models) {
+      const perf = byStoredName.get(storedNameKey(model.model_name))
+      if (perf && !map.has(model.model_name)) map.set(model.model_name, perf)
     }
     return map
-  }, [perfQuery.data])
+  }, [reportedPerf, summary?.model_names_ignore_case, props.models])
 
   const statusWindow = useMemo(
     () => ({
-      hours: perfQuery.data?.data?.status_window_hours,
-      bucketSeconds: perfQuery.data?.data?.bucket_seconds,
+      hours: summary?.status_window_hours,
+      bucketSeconds: summary?.bucket_seconds,
+      pointSeconds: summary?.status_point_seconds,
+      pointCount: summary?.status_point_count,
+      windowEnd: summary?.window_end,
+      pending: props.perfPending === true,
     }),
-    [perfQuery.data]
+    [summary, props.perfPending]
   )
 
   const expandedToggleRef = useRef<HTMLButtonElement>(null)

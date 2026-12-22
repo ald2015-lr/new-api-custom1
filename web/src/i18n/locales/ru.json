@@ -4969,7 +4969,6 @@
     "Model Square": "Витрина моделей",
     "Model Square Display": "Отображение витрины моделей",
     "Model square order": "Порядок на витрине моделей",
-    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "Полосы состояния на витрине моделей и их доля успешных запросов охватывают не больше этого числа последних часов (1–168) и не больше 72 последних периодов с запросами (6 часов при периодах по 5 минут).",
     "Model square visibility": "В каталоге",
     "Model status": "Статус моделей",
     "Model status could not be loaded": "Не удалось загрузить статус моделей",
@@ -8030,7 +8029,6 @@
     "Succeeded": "Успешно",
     "Success": "Успешно",
     "Success rate": "Доля успешных запросов",
-    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Доля успешных запросов за последние {{hours}} ч, не более чем за 72 последних периода с запросами. Отказы вышестоящего сервера (например, ошибки 400) считаются успешными вызовами; одна лишь медлительность не считается сбоем. Каждый столбец охватывает {{duration}} с запросами; последний включает текущий период.",
     "Successful logins": "Успешные входы",
     "Successful requests allowed per period. 0 = unlimited.": "Успешных запросов за период. 0 = без ограничений.",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "Успешные периодические или массовые проверки могут восстановить автоматически отключённые каналы. Отключённые вручную остаются отключёнными.",
@@ -9920,6 +9918,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.": "Доля успешных запросов за последние {{hours}} ч. Отказы вышестоящего сервера (например, ошибки 400) считаются успешными вызовами; одна лишь медлительность не считается сбоем. Каждый столбец охватывает {{duration}} и показывает среднюю долю успешных запросов по его периодам длиной {{period}}, в которых были запросы; серые столбцы — без запросов. Последний столбец включает текущий период.",
+    "Success rate over the last {{hours}} h: {{rate}}": "Доля успешных запросов за последние {{hours}} ч: {{rate}}",
+    "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.": "Полосы состояния на витрине моделей и их доля успешных запросов охватывают это число последних часов (1–168), разбитое не более чем на 72 периода: по 5 минут для 6 часов, длиннее — для более длинных окон или минутных интервалов.",
+    "{{count}} h": "{{count}} ч",
+    "{{count}} min": "{{count}} мин",
+    "{{start}} – {{end}} · no requests": "{{start}} – {{end}} · нет запросов"
   }
 }

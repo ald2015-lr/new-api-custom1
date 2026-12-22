@@ -283,6 +283,9 @@ func (l *countingLogger) Trace(context.Context, time.Time, func() (string, int64
 // page's summary answers a request it answered a moment ago for the same
 // groups without reading the database again, that visitors with other groups
 // get their own summary, and that the dashboard's summary is read every time.
+// The page asks without model names: one statement, every model's series in
+// models[]; an older page that names its models, with other hours, is answered
+// from the same summary.
 func TestPerfMetricsSummaryServesRepeatsFromMemory(t *testing.T) {
 	originalGroups := setting.UserUsableGroups2JSONString()
 	originalRatios := ratio_setting.GroupRatio2JSONString()
@@ -309,28 +312,40 @@ func TestPerfMetricsSummaryServesRepeatsFromMemory(t *testing.T) {
 		fn()
 		return counter.statements.Load() - before
 	}
+	const pagePath = "/api/perf-metrics/summary?hours=6"
+	var page, pageAgain perfmetrics.SummaryAllResult
+	assert.Equal(t, int64(1), statementsOf(func() {
+		page = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, pagePath, "default")
+	}))
+	require.Len(t, page.Models, 1)
+	assert.Equal(t, "shared", page.Models[0].ModelName)
+	assert.Equal(t, 100.0, page.Models[0].SuccessRate)
+	require.Len(t, page.Models[0].RecentSuccessSeries, 1)
+	assert.Empty(t, page.RecentSuccessSeries)
+	assert.Equal(t, int64(300), page.StatusPointSeconds)
+	assert.Equal(t, 72, page.StatusPointCount)
+	assert.Equal(t, int64(0), statementsOf(func() {
+		pageAgain = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, pagePath, "default")
+	}))
+	assert.Equal(t, page, pageAgain)
+
 	const summaryPath = "/api/perf-metrics/summary?hours=24&recent_model=shared&recent_model=private-only"
 
-	var first, again perfmetrics.SummaryAllResult
-	read := statementsOf(func() {
-		first = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "default")
-	})
-	require.Positive(t, read)
-	require.Len(t, first.Models, 1)
-	assert.Equal(t, 100.0, first.Models[0].SuccessRate)
+	var named perfmetrics.SummaryAllResult
 	assert.Equal(t, int64(0), statementsOf(func() {
-		again = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "default")
+		named = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "default")
 	}))
-	assert.Equal(t, first, again)
+	assert.Equal(t, page.Models, named.Models)
+	assert.Equal(t, page.Models[0].RecentSuccessSeries, named.RecentSuccessSeries["shared"])
+	assert.NotContains(t, named.RecentSuccessSeries, "private-only")
 
 	// A visitor who may use the internal group too sees its traffic.
 	var internal perfmetrics.SummaryAllResult
-	assert.Equal(t, read, statementsOf(func() {
+	assert.Equal(t, int64(1), statementsOf(func() {
 		internal = modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "internal")
 	}))
 	require.Len(t, internal.Models, 2)
 	assert.Contains(t, internal.RecentSuccessSeries, "private-only")
-	assert.NotContains(t, first.RecentSuccessSeries, "private-only")
 
 	for range 2 {
 		assert.Equal(t, int64(1), statementsOf(func() {

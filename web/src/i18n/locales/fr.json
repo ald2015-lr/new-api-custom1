@@ -4969,7 +4969,6 @@
     "Model Square": "Place des modèles",
     "Model Square Display": "Affichage de la place des modèles",
     "Model square order": "Ordre de la place des modèles",
-    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "Les barres d’état de la Place des modèles et leur taux de réussite couvrent au plus ce nombre d’heures récentes (1–168) et au plus les 72 périodes avec du trafic les plus récentes (6 heures avec des périodes de 5 minutes).",
     "Model square visibility": "Visibilité",
     "Model status": "État des modèles",
     "Model status could not be loaded": "Impossible de charger l’état des modèles",
@@ -8030,7 +8029,6 @@
     "Succeeded": "Réussie",
     "Success": "Succès",
     "Success rate": "Taux de réussite",
-    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "Taux de réussite sur les dernières {{hours}} h, limité aux 72 périodes avec du trafic les plus récentes. Les refus de l’amont (comme les erreurs 400) comptent comme des appels réussis ; la lenteur seule n’est pas un échec. Chaque barre couvre {{duration}} avec du trafic ; la plus récente inclut la période en cours.",
     "Successful logins": "Connexions réussies",
     "Successful requests allowed per period. 0 = unlimited.": "Requêtes réussies autorisées par période. 0 = illimité.",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "Les contrôles périodiques ou groupés réussis peuvent rétablir les canaux désactivés automatiquement. Ceux désactivés manuellement le restent.",
@@ -9920,6 +9918,12 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.": "Taux de réussite sur les dernières {{hours}} h. Les refus de l’amont (comme les erreurs 400) comptent comme des appels réussis ; la lenteur seule n’est pas un échec. Chaque barre couvre {{duration}} et montre le taux de réussite moyen de ses périodes de {{period}} avec des requêtes ; les barres grises n’ont eu aucune requête. La barre la plus récente inclut la période en cours.",
+    "Success rate over the last {{hours}} h: {{rate}}": "Taux de réussite sur les dernières {{hours}} h : {{rate}}",
+    "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.": "Les barres d’état de la Place des modèles et leur taux de réussite couvrent ce nombre d’heures récentes (1–168), découpées en au plus 72 périodes : des périodes de 5 minutes pour 6 heures, des périodes plus longues pour des fenêtres plus longues ou des compartiments de 1 minute.",
+    "{{count}} h": "{{count}} h",
+    "{{count}} min": "{{count}} min",
+    "{{start}} – {{end}} · no requests": "{{start}} – {{end}} · aucune requête"
   }
 }

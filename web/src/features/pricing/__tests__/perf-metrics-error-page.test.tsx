@@ -29,6 +29,7 @@ import { createAppQueryClient } from '@/lib/query-client'
 import { ModelCardGrid } from '../components/model-card-grid'
 import { ModelDetailsContent } from '../components/model-details'
 import { ModelDetailsPerformance } from '../components/model-details-performance'
+import { useModelSquarePerfSummary } from '../hooks/use-perf-summary'
 import type { PricingModel } from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
@@ -91,13 +92,30 @@ async function perfQueryFailed(queryKey: unknown[]) {
   )
 }
 
-it('keeps the model square on screen when the card status summary answers 500', async () => {
-  renderWithClient(<ModelCardGrid models={[model]} onModelClick={vi.fn()} />)
+/** The cards with the summary the model square asks for, as the page wires them. */
+function SquareCards() {
+  const summary = useModelSquarePerfSummary(true)
+  return (
+    <ModelCardGrid
+      models={[model]}
+      onModelClick={vi.fn()}
+      perfSummary={summary.data}
+      perfPending={!summary.isFetched}
+    />
+  )
+}
 
-  await perfQueryFailed(['perf-metrics-summary', 6, ['example-model']])
+it('keeps the model square on screen when the card status summary answers 500', async () => {
+  renderWithClient(<SquareCards />)
+
+  await perfQueryFailed(['perf-metrics-summary', 6])
 
   expect(openErrorPage).not.toHaveBeenCalled()
   expect(screen.getByText('example-model')).toBeVisible()
+  // A failed summary is no data, not a strip still loading.
+  expect(
+    screen.getByRole('img', { name: 'No performance data available' })
+  ).toBeVisible()
 })
 
 it('keeps the model details on screen when their metrics summary answers 500', async () => {

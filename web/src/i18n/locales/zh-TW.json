@@ -4969,7 +4969,6 @@
     "Model Square": "模型廣場",
     "Model Square Display": "模型廣場顯示",
     "Model square order": "模型廣場排序",
-    "Model square status bars and their success rate cover at most this many recent hours (1–168) and at most the newest 72 periods with traffic (6 hours of 5-minute periods).": "模型廣場的狀態條和成功率最多統計最近這麼多小時（1–168），且最多統計最新的 72 個有請求的時段（5 分鐘一段時為 6 小時）。",
     "Model square visibility": "廣場顯示",
     "Model status": "模型狀態",
     "Model status could not be loaded": "模型狀態載入失敗",
@@ -8030,7 +8029,6 @@
     "Succeeded": "成功",
     "Success": "成功",
     "Success rate": "成功率",
-    "Success rate over the last {{hours}} h, counting at most the newest 72 periods with traffic. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} with traffic; the newest includes the current period.": "最近 {{hours}} 小時的成功率，最多統計最新的 72 個有請求的時段。上游拒絕（如 400 錯誤）算成功呼叫，只是慢不算失敗。每根柱代表有請求的 {{duration}}，最新一根包含目前時段。",
     "Successful logins": "登入成功",
     "Successful requests allowed per period. 0 = unlimited.": "每周期允許的成功請求數。0 = 無限制。",
     "Successful scheduled or bulk checks can restore automatically disabled channels. Manually disabled channels stay disabled.": "定時或批次檢查成功後，可恢復被自動停用的渠道；人工停用的渠道保持停用。",
@@ -9920,6 +9918,12 @@
     "Zhipu": "智譜",
     "Zhipu GLM": "智譜GLM",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放"
+    "Zoom": "縮放",
+    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.": "最近 {{hours}} 小時的成功率。上游拒絕（如 400 錯誤）算成功呼叫，僅僅慢不算失敗。每根柱代表 {{duration}}，顯示其中有請求的各個 {{period}}時段的平均成功率；灰色表示沒有請求。最新一根包含目前時段。",
+    "Success rate over the last {{hours}} h: {{rate}}": "最近 {{hours}} 小時成功率：{{rate}}",
+    "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.": "模型廣場的狀態條和成功率統計最近這麼多小時（1–168），分成最多 72 個時段：6 小時為每 5 分鐘一段，視窗更長或按 1 分鐘統計時每段更長。",
+    "{{count}} h": "{{count}} 小時",
+    "{{count}} min": "{{count}} 分鐘",
+    "{{start}} – {{end}} · no requests": "{{start}} – {{end}} · 無請求"
   }
 }

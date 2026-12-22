@@ -30,7 +30,8 @@ const seriesSchema = "dbcd0a3c01b55203"
 const MaxRecentModels = 50
 
 // statusPointLimit is the most points a status series holds: six hours of
-// five-minute bars, the widest strip the pricing page draws.
+// five-minute points, the most bars the pricing page draws. Longer windows
+// and shorter buckets merge buckets into longer points (statusPointGrid).
 const statusPointLimit = 72
 
 func Init() {
@@ -238,39 +239,109 @@ func Query(params QueryParams) (QueryResult, error) {
 	return result, nil
 }
 
-// QuerySummaryAll summarizes every model over the last hours, with status
-// points of the configured bucket size within the configured status window.
+// QuerySummaryAll is the dashboard's summary: every model over the last
+// hours, with status points (statusPointGrid) within the configured status
+// window. The models in recentModels are summarized over that window.
 func QuerySummaryAll(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
 	return querySummaryAll(time.Now(), hours, groups, recentModels, perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours())
 }
 
-// statusWindowStart is where the status window of windowHours begins at now:
-// the first bucket of bucketSeconds that starts within those hours, so the
-// window ends with the current partial bucket. Five-minute buckets over six
-// hours make exactly statusPointLimit points.
-func statusWindowStart(now time.Time, windowHours int, bucketSeconds int64) int64 {
+// statusPointGrid is the length of one status point and the number of
+// points the status window of windowHours holds: a point is the smallest
+// whole number of buckets of bucketSeconds that fits the window into at most
+// statusPointLimit points. Points start at multiples of their length, so the
+// window is that many whole points ending with the current partial one; for
+// lengths that do not divide the window it is at most one point longer.
+func statusPointGrid(bucketSeconds int64, windowHours int) (pointSeconds int64, points int) {
 	if bucketSeconds <= 0 {
 		bucketSeconds = 3600
 	}
-	start := now.Unix() - int64(windowHours)*3600
-	if rest := start % bucketSeconds; rest != 0 {
-		start += bucketSeconds - rest
-	}
-	return start
+	window := int64(max(windowHours, 1)) * 3600
+	buckets := max(1, (window+statusPointLimit*bucketSeconds-1)/(statusPointLimit*bucketSeconds))
+	pointSeconds = buckets * bucketSeconds
+	return pointSeconds, int((window + pointSeconds - 1) / pointSeconds)
 }
 
-// querySummaryAll is QuerySummaryAll at now, with status points of
-// bucketSeconds within the last windowHours, both read once by the caller so
-// the SQL, the merge and the response use one size and one window. The
-// status series and the numbers of the requested models cover only that
-// window; hours bounds the totals of the models not requested.
+// statusWindowStart is where the status window of windowHours begins at now:
+// the start of the oldest of its statusPointGrid points, the newest being the
+// one now falls in.
+func statusWindowStart(now time.Time, windowHours int, bucketSeconds int64) int64 {
+	pointSeconds, points := statusPointGrid(bucketSeconds, windowHours)
+	nowTs := now.Unix()
+	return nowTs - nowTs%pointSeconds - int64(points-1)*pointSeconds
+}
+
+// queryStatusSummary is the pricing page's summary at now: every model over
+// the status window of windowHours, numbers and series from the same status
+// points (statusPointGrid), which the database merges, so it returns at most
+// statusPointLimit rows a model. bucketSeconds and windowHours are read once
+// by the caller, so the SQL, the merge and the response use one size and one
+// window.
+//
+// Where the database takes names that differ only in case for one name
+// (ModelNamesIgnoreCase), it keeps their samples in one row a bucket, under
+// the spelling that was written first. Such spellings are one model here:
+// each one read gets the numbers and the series of all of them.
+func queryStatusSummary(now time.Time, groups []string, bucketSeconds int64, windowHours int) (SummaryAllResult, error) {
+	pointSeconds, pointCount := statusPointGrid(bucketSeconds, windowHours)
+	startTs, endTs := statusWindowStart(now, windowHours, bucketSeconds), now.Unix()
+	rows, err := model.GetPerfMetricStatusPoints(startTs, endTs, groups, pointSeconds)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	result := SummaryAllResult{
+		WindowStart: startTs, WindowEnd: endTs, BucketSeconds: bucketSeconds,
+		StatusWindowHours: windowHours, StatusPointSeconds: pointSeconds, StatusPointCount: pointCount,
+		ModelNamesIgnoreCase: len(rows) > 0 && rows[0].NamesIgnoreCase,
+	}
+
+	// The samples by model, and the model each spelling belongs to.
+	buckets := map[string]map[int64]counters{}
+	modelKeys := map[string]string{}
+	for _, row := range rows {
+		modelKeys[row.ModelName] = result.modelKey(row.ModelName)
+		mergeModelBucket(buckets, modelKeys[row.ModelName], row.BucketTs, counters{
+			requestCount:   row.RequestCount,
+			successCount:   row.SuccessCount,
+			totalLatencyMs: row.TotalLatencyMs,
+			outputTokens:   row.OutputTokens,
+			generationMs:   row.GenerationMs,
+		})
+	}
+	rangeHotBuckets(startTs, endTs, groups, func(key bucketKey, value counters) {
+		modelKeys[key.model] = result.modelKey(key.model)
+		mergeModelBucket(buckets, modelKeys[key.model], key.bucketTs, value)
+	})
+
+	all := counters{}
+	totals := make(map[string]counters, len(buckets))
+	for key, values := range buckets {
+		for _, value := range values {
+			mergeModelTotals(totals, key, value)
+		}
+		all.add(totals[key])
+	}
+	result.Summary = summarize(all)
+	result.Models = make([]ModelSummary, 0, len(modelKeys))
+	for name, key := range modelKeys {
+		result.Models = append(result.Models, modelSummary(name, totals[key], statusSeries(buckets[key], pointSeconds)))
+	}
+	sortModelSummaries(result.Models)
+	return result, nil
+}
+
+// querySummaryAll is QuerySummaryAll at now, with buckets of bucketSeconds
+// merged into the status points of windowHours (statusPointGrid), both read
+// once by the caller so the SQL, the merge and the response use one size and
+// one window. The status series and the numbers of the requested models cover
+// that window; hours bounds the totals of the models not requested.
 func querySummaryAll(now time.Time, hours int, groups []string, recentModels []string, bucketSeconds int64, windowHours int) (SummaryAllResult, error) {
 	if len(recentModels) > MaxRecentModels {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
 	startTs, endTs := queryWindow(now, hours)
+	pointSeconds, pointCount := statusPointGrid(bucketSeconds, windowHours)
 	statusStartTs := statusWindowStart(now, windowHours, bucketSeconds)
-	allowedGroups := allowedGroupSet(groups)
 	queryStartTs := startTs
 
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
@@ -285,7 +356,7 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		recentBuckets[name] = map[int64]counters{}
 		names = append(names, name)
 	}
-	statusRows, err := model.GetRecentPerfMetricStatusBuckets(names, statusStartTs, endTs, groups, bucketSeconds, statusPointLimit)
+	statusRows, err := model.GetRecentPerfMetricStatusBuckets(names, statusStartTs, endTs, groups, pointSeconds, statusPointLimit)
 	if err != nil {
 		return SummaryAllResult{}, err
 	}
@@ -305,10 +376,9 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 	}
 
 	// Before startTs only a requested model's own buckets are kept, from the
-	// first point of its status series on, so only those are read. None of
-	// them is before the earliest point read for the model: with
-	// statusPointLimit points read the series cannot start earlier, and with
-	// fewer every nonempty bucket of the status window was read.
+	// first point of its status series on, so only those are read. The window
+	// holds at most statusPointLimit points, so every nonempty point of it was
+	// read and none of them is before the earliest point read for the model.
 	var earlier []model.PerfMetricSince
 	for i, name := range names {
 		if earliest, ok := earliestBuckets[i]; ok && earliest < startTs {
@@ -332,42 +402,26 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
 	}
 
-	hotBuckets.Range(func(key, value any) bool {
-		k := key.(bucketKey)
-		if k.bucketTs > endTs {
-			return true
+	rangeHotBuckets(min(statusStartTs, queryStartTs), endTs, groups, func(key bucketKey, value counters) {
+		if _, requested := recentBuckets[key.model]; requested && key.bucketTs >= statusStartTs {
+			mergeModelBucket(recentBuckets, key.model, key.bucketTs, value)
 		}
-		if allowedGroups != nil {
-			if _, ok := allowedGroups[k.group]; !ok {
-				return true
-			}
+		if key.bucketTs >= queryStartTs {
+			mergeModelBucket(modelBuckets, key.model, key.bucketTs, value)
 		}
-		snap := value.(*hotBucket).snapshot()
-		if snap.requestCount == 0 {
-			return true
-		}
-		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= statusStartTs {
-			mergeModelBucket(recentBuckets, k.model, k.bucketTs, snap)
-		}
-		if k.bucketTs < queryStartTs {
-			return true
-		}
-		mergeModelBucket(modelBuckets, k.model, k.bucketTs, snap)
-		return true
 	})
 
 	recentSeries := make(map[string][]SuccessRatePoint, len(recentBuckets))
 	for name, buckets := range recentBuckets {
-		if points := statusSeries(buckets, bucketSeconds); len(points) > 0 {
+		if points := statusSeries(buckets, pointSeconds); len(points) > 0 {
 			recentSeries[name] = points
 		}
 	}
 
 	// Requested models are summarized over the span of their status points,
 	// or over the status window when it has none (nothing then: no older
-	// bucket counts). Points start at multiples of bucketSeconds (or at a
-	// coarser row's own start, itself such a multiple), so the buckets of the
-	// points left out all start before the first point kept.
+	// bucket counts). The points cover every nonempty bucket of the window, so
+	// that span holds all of its samples.
 	totals := map[string]counters{}
 	for name, buckets := range modelBuckets {
 		fromTs := startTs
@@ -392,48 +446,71 @@ func querySummaryAll(now time.Time, hours int, groups []string, recentModels []s
 		if total.requestCount == 0 {
 			continue
 		}
-		all.requestCount += total.requestCount
-		all.successCount += total.successCount
-		all.totalLatencyMs += total.totalLatencyMs
-		all.outputTokens += total.outputTokens
-		all.generationMs += total.generationMs
-		avgLatency := total.totalLatencyMs / total.requestCount
-		successRate := float64(total.successCount) / float64(total.requestCount) * 100
-		avgTps := 0.0
-		if total.generationMs > 0 {
-			avgTps = float64(total.outputTokens) / (float64(total.generationMs) / 1000.0)
-		}
+		all.add(total)
 		// Every model's status points stay within the status window. A point
-		// starts at or after statusStartTs, a multiple of bucketSeconds, only
-		// when its buckets do, and the cap keeps the newest points.
-		series := statusSeries(modelBuckets[name], bucketSeconds)
+		// starts at or after statusStartTs, a multiple of pointSeconds, only
+		// when its buckets do, and the window holds at most the
+		// statusPointLimit newest points.
+		series := statusSeries(modelBuckets[name], pointSeconds)
 		for len(series) > 0 && series[0].Ts < statusStartTs {
 			series = series[1:]
 		}
 		if len(series) == 0 {
 			series = nil
 		}
-		models = append(models, ModelSummary{
-			ModelName:           name,
-			AvgLatencyMs:        avgLatency,
-			SuccessRate:         math.Round(successRate*100) / 100,
-			AvgTps:              math.Round(avgTps*100) / 100,
-			RecentSuccessSeries: series,
-			RequestCount:        total.requestCount,
-		})
+		models = append(models, modelSummary(name, total, series))
 	}
-	// Ties are ordered by name so repeated requests list models alike.
-	sort.Slice(models, func(i, j int) bool {
-		if models[i].RequestCount != models[j].RequestCount {
-			return models[i].RequestCount > models[j].RequestCount
-		}
-		return models[i].ModelName < models[j].ModelName
-	})
+	sortModelSummaries(models)
 
 	return SummaryAllResult{
 		Summary: summarize(all), WindowStart: startTs, WindowEnd: endTs, BucketSeconds: bucketSeconds,
-		StatusWindowHours: windowHours, Models: models, RecentSuccessSeries: recentSeries,
+		StatusWindowHours: windowHours, StatusPointSeconds: pointSeconds, StatusPointCount: pointCount,
+		Models: models, RecentSuccessSeries: recentSeries,
 	}, nil
+}
+
+// modelSummary is the models[] entry of name with the numbers of total, which
+// holds at least one request.
+func modelSummary(name string, total counters, series []SuccessRatePoint) ModelSummary {
+	summary := summarize(total)
+	return ModelSummary{
+		ModelName:           name,
+		AvgLatencyMs:        summary.AvgLatencyMs,
+		SuccessRate:         summary.SuccessRate,
+		AvgTps:              summary.AvgTps,
+		RecentSuccessSeries: series,
+		RequestCount:        total.requestCount,
+	}
+}
+
+// sortModelSummaries puts the busiest models first. Ties are ordered by name
+// so repeated requests list models alike.
+func sortModelSummaries(models []ModelSummary) {
+	slices.SortFunc(models, func(a, b ModelSummary) int {
+		return cmp.Or(cmp.Compare(b.RequestCount, a.RequestCount), cmp.Compare(a.ModelName, b.ModelName))
+	})
+}
+
+// rangeHotBuckets calls fn for every bucket not yet flushed that holds
+// requests of the allowed groups (nil allows every group) and starts within
+// [startTs, endTs].
+func rangeHotBuckets(startTs int64, endTs int64, groups []string, fn func(key bucketKey, value counters)) {
+	allowedGroups := allowedGroupSet(groups)
+	hotBuckets.Range(func(key, value any) bool {
+		k := key.(bucketKey)
+		if k.bucketTs < startTs || k.bucketTs > endTs {
+			return true
+		}
+		if allowedGroups != nil {
+			if _, ok := allowedGroups[k.group]; !ok {
+				return true
+			}
+		}
+		if snap := value.(*hotBucket).snapshot(); snap.requestCount > 0 {
+			fn(k, snap)
+		}
+		return true
+	})
 }
 
 func mergeModelTotals(totals map[string]counters, modelName string, value counters) {
@@ -469,17 +546,18 @@ func mergeModelBucket(modelBuckets map[string]map[int64]counters, modelName stri
 	modelBuckets[modelName][bucketTs] = current
 }
 
-// statusSeries merges buckets into status points of bucketSeconds (a bucket
-// coarser than that, stored before a switch of size, stays one point at its
-// own start), drops the empty ones, and returns the newest statusPointLimit
-// in time order.
-func statusSeries(buckets map[int64]counters, bucketSeconds int64) []SuccessRatePoint {
-	if bucketSeconds <= 0 {
-		bucketSeconds = 3600
+// statusSeries merges buckets into status points of pointSeconds, each
+// bucket into the point its start falls in (a row stored with a coarser size
+// before a switch too), with the success rate of the point's requests. It
+// drops the empty points and returns the newest statusPointLimit in time
+// order.
+func statusSeries(buckets map[int64]counters, pointSeconds int64) []SuccessRatePoint {
+	if pointSeconds <= 0 {
+		pointSeconds = 3600
 	}
 	merged := map[int64]counters{}
 	for ts, value := range buckets {
-		pointTs := ts - ts%bucketSeconds
+		pointTs := ts - ts%pointSeconds
 		point := merged[pointTs]
 		point.requestCount += value.requestCount
 		point.successCount += value.successCount

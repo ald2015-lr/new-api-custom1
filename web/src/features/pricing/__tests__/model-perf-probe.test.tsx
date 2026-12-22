@@ -337,7 +337,7 @@ describe('one-click model probe', () => {
 
   it('reads the card summaries and the drawer metrics again after a probe', async () => {
     vi.spyOn(api, 'post').mockResolvedValue({ data: PROBE_ANSWER })
-    const summaryKey = ['perf-metrics-summary', 6, [MODEL]]
+    const summaryKey = ['perf-metrics-summary', 6]
     client.setQueryData(summaryKey, {
       success: true,
       data: { models: [], bucket_seconds: 300 },

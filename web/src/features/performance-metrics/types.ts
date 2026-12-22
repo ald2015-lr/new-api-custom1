@@ -75,10 +75,23 @@ export type PerfSummaryAllData = {
     window_end?: number
     models: PerfModelSummary[]
     recent_success_series?: Record<string, SuccessRatePoint[]>
-    /** Size of one status point in seconds (60, 300 or 3600); older servers omit it. */
+    /** The configured bucket size in seconds (60, 300 or 3600); older servers omit it. */
     bucket_seconds?: number
     /** Hours the status series cover (1–168); older servers omit it. */
     status_window_hours?: number
+    /**
+     * Seconds one status point covers, a whole number of buckets; every point
+     * starts at a multiple of it. Older servers omit it.
+     */
+    status_point_seconds?: number
+    /** Status points the window holds (at most 72); older servers omit it. */
+    status_point_count?: number
+    /**
+     * The database takes model names that differ only in case or trailing
+     * spaces for one name: `models` lists the spellings it stored, and any
+     * other spelling has the numbers of the one it equals that way.
+     */
+    model_names_ignore_case?: boolean
   }
 }
 

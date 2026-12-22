@@ -645,10 +645,6 @@ describe('family cards', () => {
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
     })
-    queryClient.setQueryData(['perf-metrics-summary', 6], {
-      success: true,
-      data: { models: [] },
-    })
   })
   afterEach(() => {
     queryClient.clear()
@@ -1620,10 +1616,6 @@ describe('screenshot catalogue cards and rows', () => {
     })
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    queryClient.setQueryData(['perf-metrics-summary', 6], {
-      success: true,
-      data: { models: [] },
     })
   })
   afterEach(() => {

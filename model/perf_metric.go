@@ -177,7 +177,63 @@ func GetPerfMetricsSummaryBuckets(startTs int64, endTs int64, groups []string, e
 	return summaries, err
 }
 
-// PerfMetricRecentBucket is one nonempty status bucket of a requested
+// PerfMetricStatusPoint is one model's sums over one status point, which
+// starts at BucketTs.
+type PerfMetricStatusPoint struct {
+	PerfMetricSummaryBucket
+	// NamesIgnoreCase: the database takes names that differ only in case for
+	// one name. It is the same in every row.
+	NamesIgnoreCase bool
+}
+
+// perfMetricStatusPointSQL is the start of the status point a row falls in:
+// the multiple of pointSeconds at or before its own start (a row stored with
+// a coarser size too). The length is written into the SQL, not bound: MySQL
+// (ONLY_FULL_GROUP_BY) and PostgreSQL take a select expression for the
+// grouped one only when both are the same text, and two placeholders are
+// not. It follows from the configured bucket size and status window, so the
+// statement texts stay few.
+func perfMetricStatusPointSQL(pointSeconds int64) string {
+	if pointSeconds <= 0 {
+		pointSeconds = 3600
+	}
+	return fmt.Sprintf("bucket_ts - (bucket_ts %% %d)", pointSeconds)
+}
+
+// GetPerfMetricStatusPoints returns the sums of every model's rows with
+// requests within [startTs, endTs], merged into status points of
+// pointSeconds by the database, in one statement.
+//
+// Names are told apart as they are stored. MySQL's default collations would
+// put spellings that differ only in case into one group and name it after
+// whichever row they read first; comparing the bytes instead also takes half
+// the time. Those collations still make the spellings share the rows of the
+// unique index, which NamesIgnoreCase reports.
+func GetPerfMetricStatusPoints(startTs int64, endTs int64, groups []string, pointSeconds int64) ([]PerfMetricStatusPoint, error) {
+	if groups != nil && len(groups) == 0 {
+		return nil, nil
+	}
+	name, namesIgnoreCase := "model_name", ""
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		name = "CAST(model_name AS BINARY)"
+		namesIgnoreCase = ", (SELECT RIGHT(COLLATION(model_name), 3) = '_ci' FROM perf_metrics LIMIT 1) AS names_ignore_case"
+	}
+	point := perfMetricStatusPointSQL(pointSeconds)
+	groupFilter := ""
+	args := []any{startTs, endTs}
+	if groups != nil {
+		groupFilter = " AND " + commonGroupCol + " IN ?"
+		args = append(args, groups)
+	}
+	query := "SELECT " + name + " AS model_name, " + point + " AS bucket_ts, SUM(request_count) AS request_count, SUM(success_count) AS success_count, SUM(total_latency_ms) AS total_latency_ms, SUM(output_tokens) AS output_tokens, SUM(generation_ms) AS generation_ms" + namesIgnoreCase +
+		" FROM perf_metrics WHERE bucket_ts >= ? AND bucket_ts <= ? AND request_count > 0" + groupFilter +
+		" GROUP BY " + name + ", " + point
+	var points []PerfMetricStatusPoint
+	err := perfMetricSummaryDB().Raw(query, args...).Find(&points).Error
+	return points, err
+}
+
+// PerfMetricRecentBucket is one nonempty status point of a requested
 // model's history; ModelIndex is the model's position in the names passed in.
 type PerfMetricRecentBucket struct {
 	ModelIndex   int
@@ -186,24 +242,15 @@ type PerfMetricRecentBucket struct {
 	SuccessCount int64
 }
 
-// GetRecentPerfMetricStatusBuckets reads the latest `limit` nonempty buckets
-// of bucketSeconds of each name within [startTs, endTs] in one statement:
-// rows are merged into buckets that start at a multiple of bucketSeconds, so
-// a row stored with a coarser size stays one bucket at its own start. Each
-// name has its own sub-select, so it matches rows exactly as `model_name = ?`
-// does.
-func GetRecentPerfMetricStatusBuckets(names []string, startTs int64, endTs int64, groups []string, bucketSeconds int64, limit int) ([]PerfMetricRecentBucket, error) {
+// GetRecentPerfMetricStatusBuckets reads the latest `limit` nonempty status
+// points of pointSeconds of each name within [startTs, endTs] in one
+// statement. Each name has its own sub-select, so it matches rows exactly as
+// `model_name = ?` does.
+func GetRecentPerfMetricStatusBuckets(names []string, startTs int64, endTs int64, groups []string, pointSeconds int64, limit int) ([]PerfMetricRecentBucket, error) {
 	if len(names) == 0 || limit <= 0 || (groups != nil && len(groups) == 0) {
 		return nil, nil
 	}
-	if bucketSeconds <= 0 {
-		bucketSeconds = 3600
-	}
-	// The size is written into the SQL, not bound: MySQL (ONLY_FULL_GROUP_BY)
-	// and PostgreSQL take the select expression for the grouped one only when
-	// both are the same text, and two placeholders are not. It is one of
-	// three sizes, so the statement texts stay few.
-	bucket := fmt.Sprintf("bucket_ts - (bucket_ts %% %d)", bucketSeconds)
+	bucket := perfMetricStatusPointSQL(pointSeconds)
 	groupFilter := ""
 	if groups != nil {
 		groupFilter = " AND " + commonGroupCol + " IN ?"

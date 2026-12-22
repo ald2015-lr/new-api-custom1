@@ -1,6 +1,9 @@
 package perfmetrics
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 type Store interface {
 	Record(sample Sample)
@@ -64,6 +67,8 @@ type QueryResult struct {
 	Groups        []GroupResult `json:"groups"`
 }
 
+// SuccessRatePoint is one status point: the success rate of the requests in
+// the point of SummaryAllResult.StatusPointSeconds starting at Ts.
 type SuccessRatePoint struct {
 	Ts          int64   `json:"ts"`
 	SuccessRate float64 `json:"success_rate"`
@@ -79,21 +84,59 @@ type ModelSummary struct {
 }
 
 type SummaryAllResult struct {
-	Summary     *Summary `json:"summary"`
-	WindowStart int64    `json:"window_start"`
-	WindowEnd   int64    `json:"window_end"`
-	// BucketSeconds is the size of the status points (60, 300 or 3600): every
-	// point starts at a multiple of it, except rows stored with a coarser
-	// size before a switch, which keep their own start.
+	Summary *Summary `json:"summary"`
+	// WindowStart and WindowEnd bound the numbers: on the pricing page the
+	// status window, on the dashboard the hours asked for.
+	WindowStart int64 `json:"window_start"`
+	WindowEnd   int64 `json:"window_end"`
+	// BucketSeconds is the configured bucket size (60, 300 or 3600).
 	BucketSeconds int64 `json:"bucket_seconds"`
 	// StatusWindowHours is the status window the series cover: the last that
 	// many hours (perf_metrics_setting.status_window_hours).
-	StatusWindowHours int            `json:"status_window_hours"`
-	Models            []ModelSummary `json:"models"`
+	StatusWindowHours int `json:"status_window_hours"`
+	// StatusPointSeconds is the length of a status point, a whole number of
+	// buckets: every point starts at a multiple of it. StatusPointCount is
+	// how many points the status window holds (at most 72); it starts at the
+	// point StatusPointCount-1 points before the one WindowEnd falls in.
+	StatusPointSeconds int64 `json:"status_point_seconds"`
+	StatusPointCount   int   `json:"status_point_count"`
+	// ModelNamesIgnoreCase is set on the pricing page's summary when the
+	// database takes names that differ only in case (or trailing spaces) for
+	// one name. Models then lists the spellings that have rows of their own;
+	// any other spelling has the numbers of the entry it equals that way.
+	ModelNamesIgnoreCase bool           `json:"model_names_ignore_case,omitempty"`
+	Models               []ModelSummary `json:"models"`
 	// RecentSuccessSeries contains, for each requested model with traffic in
-	// the status window, the newest statusPointLimit nonempty buckets of the
-	// window, also when the model has no traffic in the summary window.
+	// the status window, the points of StatusPointSeconds covering the window,
+	// without empty points, also when the model has no traffic in the summary
+	// window. Every models[] entry carries the same series for its model.
 	RecentSuccessSeries map[string][]SuccessRatePoint `json:"recent_success_series,omitempty"`
+}
+
+// modelKey is the same for two names exactly when the summary counts them as
+// one model.
+func (r SummaryAllResult) modelKey(name string) string {
+	if !r.ModelNamesIgnoreCase {
+		return name
+	}
+	return strings.ToLower(strings.TrimRight(name, " "))
+}
+
+// withSeriesOf is the pricing page's summary for an older page, which names
+// the models it shows and reads their series from RecentSuccessSeries. It
+// leaves r, which requests share, as it is.
+func (r SummaryAllResult) withSeriesOf(names []string) SummaryAllResult {
+	series := make(map[string][]SuccessRatePoint, len(r.Models))
+	for _, summary := range r.Models {
+		series[r.modelKey(summary.ModelName)] = summary.RecentSuccessSeries
+	}
+	r.RecentSuccessSeries = make(map[string][]SuccessRatePoint, len(names))
+	for _, name := range names {
+		if points, ok := series[r.modelKey(name)]; ok {
+			r.RecentSuccessSeries[name] = points
+		}
+	}
+	return r
 }
 
 type bucketKey struct {
@@ -110,6 +153,16 @@ type counters struct {
 	ttftCount      int64
 	outputTokens   int64
 	generationMs   int64
+}
+
+func (c *counters) add(value counters) {
+	c.requestCount += value.requestCount
+	c.successCount += value.successCount
+	c.totalLatencyMs += value.totalLatencyMs
+	c.ttftSumMs += value.ttftSumMs
+	c.ttftCount += value.ttftCount
+	c.outputTokens += value.outputTokens
+	c.generationMs += value.generationMs
 }
 
 // hotBucket holds one (model, group, bucket) of this node's samples until a
@@ -152,13 +205,7 @@ func (b *hotBucket) addCounters(c counters) bool {
 	if b.deleted {
 		return false
 	}
-	b.counts.requestCount += c.requestCount
-	b.counts.successCount += c.successCount
-	b.counts.totalLatencyMs += c.totalLatencyMs
-	b.counts.ttftSumMs += c.ttftSumMs
-	b.counts.ttftCount += c.ttftCount
-	b.counts.outputTokens += c.outputTokens
-	b.counts.generationMs += c.generationMs
+	b.counts.add(c)
 	return true
 }
 
