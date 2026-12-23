@@ -29,6 +29,7 @@ import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { exportLogs } from '../../api'
+import type { UsageLog } from '../../data/schema'
 import {
   downloadCsv,
   getLogCsvHeader,
@@ -99,9 +100,12 @@ export function ExportLogsDialog() {
     const controller = new AbortController()
     abortRef.current = controller
     const lines = [toCsvLine(getLogCsvHeader(isAdminView, t))]
+    // The administrator's texts for reject codes come after the last log, so
+    // the lines that may need one are written again then.
+    const rejectedLogs = new Map<number, UsageLog>()
     setExportedCount(0)
     try {
-      const count = await exportLogs(
+      const { count, rejectTexts } = await exportLogs(
         {
           ...buildApiParams({
             page: 1,
@@ -119,11 +123,21 @@ export function ExportLogsDialog() {
         {
           signal: controller.signal,
           onLog: (log) => {
+            if (log.other?.includes('"reject_code"')) {
+              rejectedLogs.set(lines.length, log)
+            }
             lines.push(toCsvLine(getLogCsvRow(log, isAdminView, t)))
             if (lines.length % 500 === 0) setExportedCount(lines.length - 1)
           },
         }
       )
+      if (rejectTexts) {
+        for (const [index, log] of rejectedLogs) {
+          lines[index] = toCsvLine(
+            getLogCsvRow(log, isAdminView, t, rejectTexts)
+          )
+        }
+      }
       downloadCsv(
         `usage-logs-${dayjs(range.start).format('YYYYMMDD')}-${dayjs(range.end).format('YYYYMMDD')}.csv`,
         lines

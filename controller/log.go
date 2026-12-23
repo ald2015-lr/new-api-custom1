@@ -69,10 +69,17 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 
 // logPage is a page of the usage-log list. The list counts at most
 // model.LogCountCap matching logs: TotalCapped reports that more match than
-// Total, which is then the cap, and that pages go on past it.
+// Total, which is then the cap, and that pages go on past it. RejectTexts are
+// the administrator's texts for the reject codes of the logs; the key is left
+// out while none is set.
 type logPage struct {
 	*common.PageInfo
-	TotalCapped bool `json:"total_capped"`
+	TotalCapped bool                                       `json:"total_capped"`
+	RejectTexts map[string]operation_setting.LogRejectText `json:"reject_texts,omitempty"`
+}
+
+func newLogPage(pageInfo *common.PageInfo, totalCapped bool) logPage {
+	return logPage{PageInfo: pageInfo, TotalCapped: totalCapped, RejectTexts: operation_setting.GetLogSetting().RejectTexts}
 }
 
 // logPageQuery is common.GetPageQuery for the usage-log lists, with a page or
@@ -104,7 +111,7 @@ func GetAllLogs(c *gin.Context) {
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
-	common.ApiSuccess(c, logPage{PageInfo: pageInfo, TotalCapped: totalCapped})
+	common.ApiSuccess(c, newLogPage(pageInfo, totalCapped))
 	return
 }
 
@@ -126,7 +133,7 @@ func GetUserLogs(c *gin.Context) {
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
-	common.ApiSuccess(c, logPage{PageInfo: pageInfo, TotalCapped: totalCapped})
+	common.ApiSuccess(c, newLogPage(pageInfo, totalCapped))
 	return
 }
 
@@ -145,7 +152,8 @@ func ExportUserLogs(c *gin.Context) {
 }
 
 // exportLogs writes one JSON log per line, newest first, and ends with an API
-// response object: success with the log count, or the failure. Each user runs
+// response object: success with the log count and the administrator's texts for
+// reject codes (as in logPage), or the failure. Each user runs
 // one export at a time, and every export stays within the longest log time
 // range.
 func exportLogs(c *gin.Context, all bool) {
@@ -202,7 +210,11 @@ func exportLogs(c *gin.Context, all bool) {
 		common.ApiErrorT(c, "Failed to export logs")
 		return
 	}
-	common.ApiSuccess(c, gin.H{"count": count})
+	result := gin.H{"count": count}
+	if texts := operation_setting.GetLogSetting().RejectTexts; len(texts) > 0 {
+		result["reject_texts"] = texts
+	}
+	common.ApiSuccess(c, result)
 }
 
 // Deprecated: SearchAllLogs 已废弃，前端未使用该接口。

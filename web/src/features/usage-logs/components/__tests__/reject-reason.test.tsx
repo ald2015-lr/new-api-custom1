@@ -18,13 +18,23 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
+import { createInstance } from 'i18next'
+import { I18nextProvider } from 'react-i18next'
 import { afterEach, describe, expect, test } from 'vitest'
 
+import zh from '@/i18n/locales/zh.json'
+
 import type { UsageLog } from '../../data/schema'
-import type { LogOtherData } from '../../types'
+import type { LogOtherData, RejectTexts } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 
 const queryClients: QueryClient[] = []
+const i18n = createInstance()
+await i18n.init({
+  lng: 'en',
+  resources: { zh },
+  interpolation: { escapeValue: false },
+})
 
 function makeLog(other: LogOtherData): UsageLog {
   return {
@@ -58,7 +68,8 @@ function renderDetails(
     admin_info: {
       reject_reason: 'blocked by channel policy',
     },
-  }
+  },
+  rejectTexts?: RejectTexts
 ): void {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -68,19 +79,23 @@ function renderDetails(
   queryClients.push(queryClient)
 
   render(
-    <QueryClientProvider client={queryClient}>
-      <DetailsDialog
-        log={makeLog(other)}
-        isAdmin={isAdmin}
-        isRoot={false}
-        open
-        onOpenChange={() => undefined}
-      />
-    </QueryClientProvider>
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={queryClient}>
+        <DetailsDialog
+          log={makeLog(other)}
+          isAdmin={isAdmin}
+          isRoot={false}
+          rejectTexts={rejectTexts}
+          open
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>
+    </I18nextProvider>
   )
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await i18n.changeLanguage('en')
   for (const queryClient of queryClients) {
     queryClient.clear()
   }
@@ -99,15 +114,30 @@ const REFUSED: LogOtherData = {
 }
 
 describe('usage log reject reason', () => {
+  // Only the likely cause: there are several remedies, and the reason itself
+  // may be wrong.
   test.each([
-    ['refusal', 'Reject Reason', /the model refused to answer/],
-    ['content_filter', 'Reject Reason', /content filter blocked this answer/],
-    ['prompt_blocked', 'Reject Reason', /the model did not start to answer/],
+    [
+      'refusal',
+      '拒绝原因',
+      '可能触发了模型官方的安全限制，模型没有正常回答，所以没有输出或中途停止。',
+    ],
+    [
+      'content_filter',
+      '拒绝原因',
+      '回答可能被模型官方的内容过滤拦截了，所以没有输出或中途停止。',
+    ],
+    [
+      'prompt_blocked',
+      '拒绝原因',
+      '提示词可能触发了模型官方的安全限制，模型没有开始回答。',
+    ],
     // Nothing was refused, so the heading does not say so.
-    ['empty_answer', 'Reason', /^The model returned no content\./],
+    ['empty_answer', '原因', '模型没有返回任何内容。'],
   ])(
     'explains %s to the log owner under "%s"',
-    (code, heading, explanation) => {
+    async (code, heading, explanation) => {
+      await i18n.changeLanguage('zh')
       renderDetails(false, { reject_code: code })
 
       // red-500 on the dialog's background is below the 4.5:1 contrast minimum
@@ -128,12 +158,52 @@ describe('usage log reject reason', () => {
     )
   })
 
-  test('shows administrators the raw reason under the explanation', () => {
-    renderDetails(true, REFUSED)
+  test.each([
+    {
+      name: 'default',
+      rejectTexts: undefined,
+      shown: /may have been triggered/,
+    },
+    {
+      name: 'custom',
+      rejectTexts: { refusal: { explanation: 'Set by the administrator' } },
+      shown: 'Set by the administrator',
+    },
+  ])(
+    'shows administrators the raw reason under the $name explanation',
+    ({ rejectTexts, shown }) => {
+      renderDetails(true, REFUSED, rejectTexts)
 
-    expect(screen.getByText(/the model refused to answer/)).toBeInTheDocument()
-    expect(screen.getByText('Original value')).toBeInTheDocument()
-    expect(screen.getByText('claude_stop_reason=refusal')).toBeInTheDocument()
+      expect(screen.getByText(shown)).toBeInTheDocument()
+      expect(screen.getByText('Original value')).toBeInTheDocument()
+      expect(screen.getByText('claude_stop_reason=refusal')).toBeInTheDocument()
+    }
+  )
+
+  test('shows a custom explanation as written, with its line breaks and markup as text', () => {
+    const explanation =
+      'First line {{reason}}\n<b>second</b> & [link](https://example.com)'
+    renderDetails(false, REFUSED, { refusal: { explanation } })
+
+    const text = screen.getByText(/First line/)
+    expect(text.textContent).toBe(explanation)
+    expect(text).toHaveClass('whitespace-pre-wrap')
+    expect(text.children).toHaveLength(0)
+    expect(screen.queryByText(/may have been triggered/)).toBeNull()
+    expect(screen.getByRole('dialog')).not.toHaveTextContent(/claude|9041/)
+  })
+
+  test.each([
+    {
+      name: 'another reason',
+      texts: { empty_answer: { explanation: 'Other' } },
+    },
+    { name: 'the short title only', texts: { refusal: { label: 'Other' } } },
+  ])('keeps the default explanation with a text for $name', ({ texts }) => {
+    renderDetails(false, REFUSED, texts)
+
+    expect(screen.getByText(/may have been triggered/)).toBeInTheDocument()
+    expect(screen.queryByText('Other')).toBeNull()
   })
 
   test('shows no reason to the log owner for a code it does not know', () => {

@@ -35,7 +35,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import { LogSettingsSection } from '../log-settings-section'
 
-function Fixture() {
+function Fixture(props: { rejectTexts?: string }) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
   return (
     <>
@@ -47,6 +47,7 @@ function Fixture() {
             LogResponseModelEnabled: false,
             'log_setting.user_export_enabled': true,
             'log_setting.max_range_days': 30,
+            'log_setting.reject_texts': props.rejectTexts ?? '{}',
             'system_task_setting.retention_days': 30,
           }}
         />
@@ -55,13 +56,13 @@ function Fixture() {
   )
 }
 
-async function renderSettings() {
+async function renderSettings(rejectTexts?: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <Fixture />
+      <Fixture rejectTexts={rejectTexts} />
     </QueryClientProvider>
   )
   return screen.findByRole('spinbutton', {
@@ -93,6 +94,7 @@ test('the page shows the log modules in order, each with its own controls', asyn
   ).toEqual([
     'Log recording',
     'Log search and export',
+    'Messages users see when there is no output',
     'System task records',
     'Clean history logs',
     'Server Log Management',
@@ -298,4 +300,99 @@ test('the task retention saves whole days and rejects less than one day', async 
     key: 'system_task_setting.retention_days',
     value: 7,
   })
+})
+
+/** The two text fields of a reason, named by its default short title. */
+function rejectTextFields(reason: string) {
+  const group = within(screen.getByRole('group', { name: reason }))
+  return {
+    label: group.getByRole('textbox', { name: 'Short title' }),
+    explanation: group.getByRole('textbox', { name: 'Explanation' }),
+  }
+}
+
+test('each reason for an answer without output shows its default texts as placeholders', async () => {
+  await renderSettings()
+
+  for (const [reason, explanation] of [
+    ['The model refused', /^The model provider's safety restrictions may have/],
+    ['Blocked by the content filter', /content filter may have blocked/],
+    ['Prompt blocked', /^The prompt may have triggered/],
+    ['Empty answer from the model', /^The model returned no content\.$/],
+  ] as const) {
+    const fields = rejectTextFields(reason)
+    expect(fields.label).toHaveValue('')
+    expect(fields.label).toHaveAttribute('placeholder', reason)
+    expect(fields.explanation).toHaveValue('')
+    expect(fields.explanation).toHaveAttribute(
+      'placeholder',
+      expect.stringMatching(explanation)
+    )
+  }
+})
+
+test('saving texts for one reason sends them trimmed in one option and keeps those of the others', async () => {
+  const user = userEvent.setup()
+  await renderSettings('{"empty_answer":{"label":"Nothing"}}')
+  expect(rejectTextFields('Empty answer from the model').label).toHaveValue(
+    'Nothing'
+  )
+
+  const refusal = rejectTextFields('The model refused')
+  fireEvent.change(refusal.label, { target: { value: ' Official limit ' } })
+  fireEvent.change(refusal.explanation, {
+    target: { value: 'First line\n<b>Second</b> line\n' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'log_setting.reject_texts',
+    value: JSON.stringify({
+      refusal: {
+        label: 'Official limit',
+        explanation: 'First line\n<b>Second</b> line',
+      },
+      empty_answer: { label: 'Nothing' },
+    }),
+  })
+})
+
+test('clearing a text removes it, so the default is back', async () => {
+  const user = userEvent.setup()
+  await renderSettings('{"refusal":{"label":"Limit","explanation":"Why"}}')
+  const fields = rejectTextFields('The model refused')
+
+  await user.clear(fields.label)
+  fireEvent.change(fields.explanation, { target: { value: ' \n ' } })
+  await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'log_setting.reject_texts',
+    value: '{}',
+  })
+})
+
+test('texts over 20 and 500 characters show a field error, an emoji counting as one', async () => {
+  const user = userEvent.setup()
+  await renderSettings()
+  const { label, explanation } = rejectTextFields('Prompt blocked')
+  const save = screen.getByRole('button', { name: 'Save log settings' })
+
+  fireEvent.change(label, { target: { value: '字'.repeat(21) } })
+  fireEvent.change(explanation, { target: { value: '字'.repeat(501) } })
+  await user.click(save)
+
+  expect(await screen.findByText('Enter at most 20 characters')).toBeVisible()
+  expect(screen.getByText('Enter at most 500 characters')).toBeVisible()
+  expect(label).toHaveAttribute('aria-invalid', 'true')
+  expect(explanation).toHaveAttribute('aria-invalid', 'true')
+  expect(api.put).not.toHaveBeenCalled()
+
+  fireEvent.change(label, { target: { value: '👩‍💻'.repeat(20) } })
+  fireEvent.change(explanation, { target: { value: '字'.repeat(500) } })
+  await user.click(save)
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
 })

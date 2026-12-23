@@ -59,6 +59,7 @@ Transitive dependencies should be audited before a final external release.
 | backend  | production  | Go        | `github.com/pkg/errors`                                 | `v0.9.1`                             | BSD-2-Clause            |
 | backend  | production  | Go        | `github.com/pquerna/otp`                                | `v1.5.0`                             | Apache-2.0              |
 | backend  | production  | Go        | `github.com/prometheus/common`                          | `v0.62.0`                            | Apache-2.0              |
+| backend  | production  | Go        | `github.com/rivo/uniseg`                                | `v0.4.7`                             | MIT                     |
 | backend  | production  | Go        | `github.com/samber/hot`                                 | `v0.11.0`                            | MIT                     |
 | backend  | production  | Go        | `github.com/samber/lo`                                  | `v1.53.0`                            | MIT                     |
 | backend  | production  | Go        | `github.com/shirou/gopsutil`                            | `v3.21.11+incompatible`              | BSD-3-Clause            |

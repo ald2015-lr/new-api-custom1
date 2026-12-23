@@ -107,7 +107,11 @@ import {
   isPerCallBilling,
   isTimingLogType,
 } from '../../lib/utils'
-import { USAGE_BILLING_PATH, type LogOtherData } from '../../types'
+import {
+  USAGE_BILLING_PATH,
+  type LogOtherData,
+  type RejectTexts,
+} from '../../types'
 import { ResponseModelDetails } from '../model-badge'
 import { PluginAuthorLink } from '../plugin-author-link'
 import {
@@ -542,6 +546,7 @@ interface DetailsDialogProps {
   log: UsageLog
   isAdmin: boolean
   isRoot: boolean
+  rejectTexts?: RejectTexts
   open: boolean
   onOpenChange: (open: boolean) => void
 }
@@ -587,7 +592,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const showAdminIp =
     !!props.log.ip && (showTiming || (props.isAdmin && isTopup))
   const adminInfo = other?.admin_info
-  const rejectReason = getRejectReasonText(other, t)
+  const rejectReason = getRejectReasonText(other, t, props.rejectTexts)
   const rawRejectReason = props.isAdmin ? adminInfo?.reject_reason : undefined
   const clientTask = getClientTaskText(props.log, other, t)
   const toolUse = getToolUseText(props.log, other, t)
@@ -945,7 +950,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
             }
             variant='danger'
           >
-            <p className='text-xs wrap-break-word'>
+            <p className='text-xs wrap-break-word whitespace-pre-wrap'>
               {rejectReason?.explanation ?? rawRejectReason}
             </p>
             {rejectReason && rawRejectReason && (

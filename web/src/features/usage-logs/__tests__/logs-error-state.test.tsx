@@ -24,7 +24,13 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders } from 'axios'
 import { toast } from 'sonner'
@@ -247,5 +253,48 @@ describe('usage logs load failure', () => {
     expect(
       screen.queryByRole('button', { name: 'Retry' })
     ).not.toBeInTheDocument()
+  })
+})
+
+describe('usage log texts the administrator set', () => {
+  test('the texts that come with the list replace the default ones in the list and the details', async () => {
+    renderLogs([
+      async () => ({
+        data: {
+          success: true,
+          data: {
+            items: ['refusal', 'empty_answer'].map((code, index) =>
+              usageLogSchema.parse({
+                id: index + 1,
+                user_id: 1,
+                created_at: 1788840000,
+                type: 2,
+                content: '',
+                other: JSON.stringify({ reject_code: code }),
+              })
+            ),
+            total: 2,
+            reject_texts: {
+              refusal: {
+                label: 'Official limit',
+                explanation: 'Try a preset.',
+              },
+            },
+          },
+        },
+      }),
+    ])
+
+    // The column cuts a long title, so the button shows it in full on hover.
+    const preview = await screen.findByRole('button', {
+      name: /Official limit/,
+    })
+    expect(preview).toHaveAttribute('title', 'Official limit')
+    await userEvent.click(preview)
+    expect(
+      within(await screen.findByRole('dialog')).getByText('Try a preset.')
+    ).toBeVisible()
+    expect(screen.getByText('Empty answer from the model')).toBeInTheDocument()
+    expect(screen.queryByText('The model refused')).toBeNull()
   })
 })

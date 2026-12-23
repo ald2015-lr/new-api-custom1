@@ -553,6 +553,14 @@ export interface GetLogsParams {
   upstream_request_id?: string
 }
 
+/**
+ * The texts an administrator set for reject codes. A missing field keeps the
+ * default text of getRejectReasonText.
+ */
+export type RejectTexts = Partial<
+  Record<string, { label?: string; explanation?: string }>
+>
+
 export interface GetLogsResponse {
   success: boolean
   message?: string
@@ -561,6 +569,8 @@ export interface GetLogsResponse {
     total: number
     /** Usage logs only: counting stopped at total and more logs match. */
     total_capped?: boolean
+    /** Usage logs only: left out while the administrator set none. */
+    reject_texts?: RejectTexts
     page: number
     page_size: number
   }

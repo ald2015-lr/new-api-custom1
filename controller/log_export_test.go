@@ -3,9 +3,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -403,5 +405,61 @@ func TestAllLogsShowRootInfoToOpsReaders(t *testing.T) {
 			assert.Contains(t, other, "admin_info", viewer.name)
 			assert.Equal(t, viewer.diagnosed, strings.Contains(other.(string), "node-private"), viewer.name)
 		}
+	}
+}
+
+// The administrator's texts for reject codes come once with each page and at
+// the end of each export, for every signed-in reader. Without texts the
+// answers keep their keys, and the public status never has them.
+func TestLogAnswersCarryRejectTextsOnlyWhenSet(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.Log{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeConsume, RequestId: "refused-1",
+		Other: `{"admin_info":{"reject_reason":"claude_stop_reason=refusal"}}`}).Error)
+	logSetting := operation_setting.GetLogSetting()
+	previousSetting, previousOptions := *logSetting, common.OptionMap
+	t.Cleanup(func() { *logSetting, common.OptionMap = previousSetting, previousOptions })
+	common.OptionMap = map[string]string{}
+	query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-3600, now+3600)
+	keys := func(value any) []string { return slices.Sorted(maps.Keys(value.(map[string]any))) }
+
+	for _, texts := range []map[string]operation_setting.LogRejectText{
+		{},
+		{"refusal": {Label: "custom label", Explanation: "first line\nsecond line"}},
+	} {
+		logSetting.RejectTexts = texts
+		pageKeys, resultKeys := []string{"items", "page", "page_size", "total", "total_capped"}, []string{"count"}
+		var want any
+		if len(texts) > 0 {
+			pageKeys, resultKeys = []string{"items", "page", "page_size", "reject_texts", "total", "total_capped"}, []string{"count", "reject_texts"}
+			want = map[string]any{"refusal": map[string]any{"label": "custom label", "explanation": "first line\nsecond line"}}
+		}
+		for _, reader := range []struct {
+			name         string
+			list, export gin.HandlerFunc
+			id, role     int
+		}{{"user", GetUserLogs, ExportUserLogs, 1, common.RoleCommonUser}, {"admin", GetAllLogs, ExportAllLogs, 3, common.RoleAdminUser}} {
+			page := callLogHandler(t, reader.list, reader.id, reader.role, query)[0]["data"].(map[string]any)
+			assert.Equal(t, pageKeys, keys(page), reader.name)
+			assert.Equal(t, want, page["reject_texts"], reader.name)
+			items := page["items"].([]any)
+			require.Len(t, items, 1, reader.name)
+			exported := callLogHandler(t, reader.export, reader.id, reader.role, query)
+			require.Len(t, exported, 2, reader.name)
+			result := exported[1]["data"].(map[string]any)
+			assert.Equal(t, resultKeys, keys(result), reader.name)
+			assert.Equal(t, want, result["reject_texts"], reader.name)
+			for _, row := range []any{items[0], exported[0]} {
+				assert.Contains(t, row.(map[string]any)["other"], `"reject_code":"refusal"`, reader.name)
+				assert.NotContains(t, fmt.Sprint(row), "custom label", reader.name)
+			}
+		}
+		status := callLogHandler(t, GetStatus, 0, 0, "")[0]
+		require.Equal(t, true, status["success"])
+		assert.NotContains(t, fmt.Sprint(status), "reject_texts")
+		assert.NotContains(t, fmt.Sprint(status), "custom label")
 	}
 }

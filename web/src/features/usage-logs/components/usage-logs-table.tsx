@@ -253,7 +253,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     logCategory,
     isAdmin,
     isRoot,
-    showBillingSource
+    showBillingSource,
+    data?.reject_texts
   )
   const isLoadingData = isLoading || (isFetching && !data)
 
