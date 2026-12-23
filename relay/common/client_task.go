@@ -100,8 +100,9 @@ type clientPrompt struct {
 	system []clippedText
 	// last is the last text of the last message, nil when that is not text.
 	last *clippedText
-	// messages counts the messages after the system text. Of a long Responses
-	// input only the first ones are counted.
+	// messages counts the messages after the system text, with those that a
+	// Responses request leaves to the upstream. Of a long Responses input only the
+	// first ones are counted.
 	messages int
 	tools    int
 }
@@ -140,8 +141,11 @@ func (prompt *clientPrompt) matches(rule *clientTaskRule) bool {
 		return false
 	case rule.in == wholeLastMessage:
 		return slices.Contains(rule.texts, prompt.last.whole)
+	case rule.in == systemText && prompt.messages > 1:
+		return false
 	default:
-		// Some libraries put the system text into the user message.
+		// Some libraries put the system text into the user message. That is then
+		// the only one, so a prompt pasted later in a conversation is not a match.
 		return rule.fits(*prompt.last)
 	}
 }
@@ -194,12 +198,16 @@ func readClientPrompt(request dto.Request) clientPrompt {
 		input := ojson.GetBytesNoCopy(request.Input, "@this")
 		if input.Type == ojson.String {
 			prompt.readMessages(1, func(int) (string, any) { return "user", input })
-			break
+		} else {
+			items := responsesMessages(input)
+			prompt.readMessages(len(items), func(i int) (string, any) {
+				return responsesRole(items[i]), items[i].Get("content")
+			})
 		}
-		items := responsesMessages(input)
-		prompt.readMessages(len(items), func(i int) (string, any) {
-			return responsesRole(items[i]), items[i].Get("content")
-		})
+		if request.PreviousResponseID != "" {
+			// The upstream keeps a question and its answer at least.
+			prompt.messages += 2
+		}
 	}
 	return prompt
 }

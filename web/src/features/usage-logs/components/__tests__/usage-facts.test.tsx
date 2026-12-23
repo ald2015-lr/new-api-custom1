@@ -467,7 +467,7 @@ describe('details of a request the client sent by itself', () => {
     ['title', 'Generate title', /^Many chat apps name conversations/],
     ['tags', 'Generate tags', /^Some chat apps add tags/],
     ['follow_up', 'Suggest follow-ups', /^After an answer, some chat apps/],
-    ['summary', 'Compress history', /^When a conversation gets long/],
+    ['summary', 'Compress history', /^Many clients ask the model to condense/],
   ])('explain the request and its charge (%s)', (clientTask, label, text) => {
     const queryClient = renderDetails({ client_task: clientTask })
 
@@ -476,6 +476,7 @@ describe('details of a request the client sent by itself', () => {
       /This is not a duplicate charge\..+cheaper model/
     )
     expect(rowValue('This request')).toBe('Sent by your client')
+    expect(screen.getByText('Sent by your client')).toHaveClass('break-normal')
     queryClient.clear()
   })
 

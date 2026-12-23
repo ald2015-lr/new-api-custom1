@@ -752,10 +752,10 @@ export function getClientTaskText(
       return {
         label: t('Compress history'),
         reason: t(
-          'When a conversation gets long, many clients ask the model to condense the earlier part into a summary, and this is such a request from your client.'
+          'Many clients ask the model to condense the earlier conversation into a summary, for example when it gets long, and this is such a request from your client.'
         ),
         explanation: t(
-          "When a conversation gets long, many clients ask the model to condense the earlier part into a summary, and this is such a request from your client. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you want to change this, check whether your client's settings let you adjust how history is compressed or pick a cheaper model for it."
+          'Many clients ask the model to condense the earlier conversation into a summary, for example when it gets long, and this is such a request from your client. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you want to change this, check whether your client has a setting for it or lets you pick a cheaper model for it.'
         ),
       }
     default:

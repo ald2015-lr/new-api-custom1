@@ -424,7 +424,7 @@ test.each([
   ['title', '生成标题', /^很多聊天软件会自动给对话起标题.+。$/],
   ['tags', '生成标签', /^有些聊天软件会自动给对话打标签.+。$/],
   ['follow_up', '推荐追问', /^有些聊天软件在回答之后.+。$/],
-  ['summary', '压缩历史', /^对话变长后.+。$/],
+  ['summary', '压缩历史', /^很多客户端会请模型.+。$/],
 ])(
   'a consume log of a request the client sent by itself says what for (%s)',
   async (clientTask, label, reason) => {

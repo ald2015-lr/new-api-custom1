@@ -2446,18 +2446,19 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 - 标题：Cherry Studio（桌面版和手机版，1.4.4 起自己改了提示词也能认出）、NextChat、LobeHub / LobeChat、Open WebUI、Chatbox、RikkaHub、Kelivo、LibreChat、Dify、FastGPT、big-AGI、Page Assist、Jan、DeepChat、AIaW、Operit、TypingMind、Claude Code、Codex CLI、opencode、Kilo Code、Gemini CLI、Qwen Code、Continue、Zed、Goose、Crush、VS Code Copilot Chat（自己指定了小模型时）。
 - 标签：Open WebUI。
 - 推荐追问：Open WebUI、RikkaHub、Kelivo、Dify、FastGPT、Claude Code、Qwen Code、Cherry Studio 2 的智能体、LobeHub。
-- 压缩历史：NextChat、Open WebUI、LobeHub / LobeChat、Chatbox、Cherry Studio 2、RikkaHub、LibreChat、AnythingLLM、FastGPT、Claude Code、Codex CLI、opencode、Gemini CLI、Qwen Code、Operit。
+- 压缩历史：NextChat、Open WebUI、LobeHub / LobeChat、Chatbox、Cherry Studio 2、RikkaHub、Kelivo（1.2 起，1.3.5 起自己改了提示词也能认出）、LibreChat、AnythingLLM、FastGPT、Claude Code（离开一会儿再回来时的简短回顾也算）、Codex CLI、opencode 2、Gemini CLI、Qwen Code、Operit。
 
 **认不出来的情况（没有标记，照常计费）：**
 
 - 用户或管理员改过提示词，或客户端新版本换了提示词。Open WebUI、LibreChat、RikkaHub、Kelivo、TypingMind、Page Assist、opencode、Crush、Dify、FastGPT 都可以改。
 - 闭源、提示词不公开的客户端（Msty、ChatWise、OpenCat、BotGem，Codex 的桌面版和 VS Code 扩展）；Cherry Studio 1.4.3 及更早版本的希腊语、西班牙语、法语、葡萄牙语、俄语界面。
+- 还没有收录的压缩请求：opencode 1.x、Cherry Studio 手机版、DeepChat、Jan、Zed、Crush、TypingMind 等。
 - 其他后台请求：改写搜索词、输入补全、整理记忆、选表情，以及 `/v1/responses/compact`。
 - 升级前的记录。AnythingLLM、Cline、Roo Code、GPT Mobile 的标题在本地生成，本来就没有请求。
 
-反过来，把某个客户端的整段提示词原样发给模型的人，或系统提示词就以它开头的助手，也会带上标记。
+反过来，把客户端的提示词贴在消息最前面发给模型的人，也可能看到标记：有些提示词没有固定的结尾，后面再加一句自己的问题，照样会被认成客户端发的。自己的助手的系统提示词以某个客户端的提示词开头时也一样。压缩历史的规则大多要求前面已经有对话，所以新对话的第一条消息就贴这类提示词不会被标上。
 
-**用户不想要这些请求时，让他在客户端里关：**（下表的开关和默认值来自客户端源码，菜单位置以用户手里的版本为准）
+**用户不想要这些请求时，让他在客户端里关：**（下表的开关和默认值来自客户端源码，菜单位置以用户手里的版本为准。没有特别写明的都只说标题；这些客户端的推荐追问和压缩历史怎么关，没有查到）
 
 | 客户端 | 什么时候发 | 怎么关 | 换便宜的模型 |
 |---|---|---|---|
@@ -2485,6 +2486,6 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 - 识别用的是客户端发来的原始请求，在渠道转换和加上渠道系统提示词之前。请求插件的 `ingress` 阶段如果把文字加进了同一段系统提示词的前面，就认不出来。
 - 每次请求只比较很短的几段文字，耗时不随对话变长而增加。
 
-**怎么加一条规则：** 客户端的提示词变了，或要支持新的客户端时，改 `relay/common/client_task_rules.go`。从客户端源码里找到提示词，在对应种类下加一项：客户端和版本（`client`）、种类（`kind`）、位置（`in`）、开头的固定文字（`texts`，几个版本或语言写几条），再加上能加的限制（`end` 结尾、`contains`、`nearEnd`、`firstExchange` 只认新对话）。旧文字不要删，还有人用旧版本。人平时会说的短句（例如「给对话起个标题」）不要加。`go test ./relay/common -run ClientTask` 会自动用新规则在四种请求格式里各跑一遍，并确认前面多了字就不认；写了 `end` 的，后面多了字也不认。只收公开客户端的提示词。
+**怎么加一条规则：** 客户端的提示词变了，或要支持新的客户端时，改 `relay/common/client_task_rules.go`。从客户端源码里找到提示词，在对应种类下加一项：客户端和版本（`client`）、种类（`kind`）、位置（`in`）、开头的固定文字（`texts`，几个版本或语言写几条），再加上能加的限制（`end` 结尾、`contains`、`nearEnd`、`firstExchange` 只认新对话、`afterMessages` 只认接在对话后面的）。旧文字不要删，还有人用旧版本。人平时会说的短句（例如「给对话起个标题」）不要加。`go test ./relay/common -run ClientTask` 会自动用新规则在四种请求格式里各跑一遍，并确认前面多了字就不认；写了 `end` 的，后面多了字也不认。只收公开客户端的提示词。
 
 **升级与回滚：** 直接升级即可。回滚后旧版本不认识 `tool_use` 和 `client_task`，忽略它们。

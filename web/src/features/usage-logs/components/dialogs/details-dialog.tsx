@@ -966,7 +966,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
             </p>
             <DetailRow
               label={t('This request')}
-              value={t('Sent by your client')}
+              value={
+                <span className='break-normal'>{t('Sent by your client')}</span>
+              }
             />
           </DetailSection>
         )}

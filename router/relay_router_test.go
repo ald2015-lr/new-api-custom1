@@ -6273,9 +6273,9 @@ func TestConsumeLogShowsToolUse(t *testing.T) {
 	responsesHistory := `"input":[{"role":"user","content":"q"},{"type":"function_call","call_id":"call_0","name":"` + toolName + `","arguments":"` + args + `"},{"type":"function_call_output","call_id":"call_0","output":"private_result"}]`
 
 	const (
-		title    = `You are a professional conversation summarizer. Generate a concise title that captures the essence of the conversation. private_rule`
+		title    = `You are a professional conversation summarizer. Generate a concise title that captures the essence of the conversation. private_rule\n- Use the language specified by the locale code: en-US`
 		followUp = `Human: private_question\nAssistant: a\nPlease help me predict the three most likely questions that human would ask, and keep each question short.\nquestions:`
-		summary  = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task. private_rule`
+		summary  = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task. private_rule helping the next LLM seamlessly continue the work.`
 	)
 	forcedTool := `"tools":[{"type":"function","function":{"name":"` + toolName + `","parameters":{}}}],"tool_choice":"required",`
 	chatTitle := forcedTool + `"messages":[{"role":"system","content":"` + title + `"},{"role":"user","content":"private_question"}]`

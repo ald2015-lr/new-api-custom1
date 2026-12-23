@@ -11,8 +11,9 @@ package common
 //   - the whole last message.
 //
 // Set firstExchange whenever the client sends the prompt in a request of its
-// own, so that a longer conversation can never match. The first rule that
-// matches wins.
+// own, so that a longer conversation can never match, and afterMessages when it
+// puts the prompt behind the conversation, so that a pasted prompt that starts
+// one does not. The first rule that matches wins.
 var clientTaskRules = []clientTaskRule{
 	// Kind title.
 	{
@@ -45,6 +46,7 @@ var clientTaskRules = []clientTaskRule{
 		kind:          ClientTaskTitle,
 		in:            systemText,
 		texts:         []string{"You are a professional conversation summarizer. Generate a concise title that captures the essence of the conversation."},
+		contains:      "- Use the language specified by the locale code: ",
 		firstExchange: true,
 	},
 	{
@@ -279,7 +281,7 @@ var clientTaskRules = []clientTaskRule{
 		texts: []string{
 			"You are naming a coding session so the user can pick it out of a long list of sessions.",
 			"Generate a concise, sentence-case title (3-7 words) that captures the main topic or goal of this coding session.",
-			"Analyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title that captures the new topic.",
+			"Analyze if this message indicates a new conversation topic. If it does, extract a 2-3 word title that captures the new topic. Format your response as a JSON object with two fields: 'isNewTopic'",
 			"Summarize this coding conversation in under 50 characters.\nCapture the main task, key files, problems addressed, and current status.",
 			"Generate a short kebab-case name (2-4 words) that captures the main topic of this conversation.",
 		},
@@ -450,15 +452,31 @@ var clientTaskRules = []clientTaskRule{
 		firstExchange: true,
 	},
 	{
-		client: "FastGPT",
-		kind:   ClientTaskFollowUp,
-		in:     lastMessage,
-		texts: []string{
-			"You are an AI assistant tasked with predicting the user's next question based on the conversation history. Your goal is to generate 3 potential questions",
-			"你是一个AI智能助手，可以回答和解决我的问题。请结合前面的对话记录，帮我生成 3 个问题，引导我继续提问",
-		},
+		client:        "FastGPT 4.8.16+",
+		kind:          ClientTaskFollowUp,
+		in:            lastMessage,
+		texts:         []string{"You are an AI assistant tasked with predicting the user's next question based on the conversation history. Your goal is to generate 3 potential questions"},
+		end:           "Your output:",
 		afterMessages: true,
 	},
+	{
+		client:        "FastGPT 4.8.12-4.8.15",
+		kind:          ClientTaskFollowUp,
+		in:            lastMessage,
+		texts:         []string{"You are an AI assistant tasked with predicting the user's next question based on the conversation history. Your goal is to generate 3 potential questions"},
+		end:           "delve deeper into the subject matter or explore related topics.",
+		afterMessages: true,
+	},
+	{
+		client:        "FastGPT up to 4.8.10",
+		kind:          ClientTaskFollowUp,
+		in:            lastMessage,
+		texts:         []string{"你是一个AI智能助手，可以回答和解决我的问题。请结合前面的对话记录，帮我生成 3 个问题，引导我继续提问"},
+		end:           `["问题1", "问题2", "问题3"]`,
+		afterMessages: true,
+	},
+	// No afterMessages: Qwen Code can put the conversation and the prompt into one
+	// message.
 	{
 		client: "Claude Code, Qwen Code, Cherry Studio agent",
 		kind:   ClientTaskFollowUp,
@@ -472,7 +490,7 @@ var clientTaskRules = []clientTaskRule{
 		client:        "Cherry Studio 2 agent",
 		kind:          ClientTaskFollowUp,
 		in:            systemText,
-		texts:         []string{"Predict the single most likely next message the user would type after this conversation."},
+		texts:         []string{"Predict the single most likely next message the user would type after this conversation.\nWrite from the user's perspective, in the user's language."},
 		firstExchange: true,
 	},
 	{
@@ -534,6 +552,7 @@ var clientTaskRules = []clientTaskRule{
 		},
 		afterMessages: true,
 	},
+	// No afterMessages: the conversation can stand in the same message.
 	{
 		client: "Open WebUI",
 		kind:   ClientTaskSummary,
@@ -547,40 +566,79 @@ var clientTaskRules = []clientTaskRule{
 		texts: []string{
 			"You write the context snapshot of a conversation between a user and an AI assistant.",
 			"You are a conversation context compressor. Your task is to create a structured summary that preserves essential information",
-			"You're an assistant who's good at extracting key takeaways from conversations and summarizing them.",
+			"You're an assistant who's good at extracting key takeaways from conversations and summarizing them. Please summarize according to the user's needs. The content you need to summarize is located in the <chat_history> </chat_history> group",
 		},
 		firstExchange: true,
 	},
 	{
-		client: "LobeHub (warm cache form)",
-		kind:   ClientTaskSummary,
-		in:     lastMessage,
-		texts:  []string{"[Context compression] Stop working on the task for this turn."},
+		client:        "LobeHub (warm cache form)",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"[Context compression] Stop working on the task for this turn."},
+		afterMessages: true,
 	},
 	{
-		client: "Chatbox",
+		client: "Chatbox 1.19+",
 		kind:   ClientTaskSummary,
 		in:     lastMessage,
 		texts: []string{
 			"Summarize this conversation as a handoff briefing for an assistant that will continue it WITHOUT access to the full history.",
 			"Provide a detailed summary for continuing this conversation.\nFocus on information that would be helpful for continuing, including:",
-			"Create a continuation-ready instruction for a NEW chat thread based on the conversation below.",
 		},
+		afterMessages: true,
 	},
 	{
-		client: "Cherry Studio 2",
-		kind:   ClientTaskSummary,
-		in:     lastMessage,
-		texts:  []string{"You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you"},
+		client:        "Chatbox up to 1.18",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"Create a continuation-ready instruction for a NEW chat thread based on the conversation below."},
+		end:           "Return only the continuation-ready instruction with the sections above.",
+		firstExchange: true,
 	},
 	{
-		client: "RikkaHub",
+		client:        "Cherry Studio 2",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you"},
+		afterMessages: true,
+	},
+	{
+		client:        "RikkaHub 3+",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"Stop the current task and write a structured summary of the conversation so far. The summary will replace the conversation history"},
+		afterMessages: true,
+	},
+	{
+		client:        "RikkaHub up to 2.5",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"You are a conversation compression assistant. Compress the following conversation into a concise summary."},
+		end:           "</conversation>",
+		firstExchange: true,
+	},
+	// Its fixed start and end stand around every template, also one the user wrote.
+	{
+		client: "Kelivo 1.3.5+",
 		kind:   ClientTaskSummary,
 		in:     lastMessage,
 		texts: []string{
-			"Stop the current task and write a structured summary of the conversation so far. The summary will replace the conversation history",
-			"You are a conversation compression assistant. Compress the following conversation into a concise summary.",
+			"你负责整理用于继续当前对话的历史摘要。只处理应用提供的材料，不继续回答用户，不续写故事，不调用工具。",
+			"Prepare a history summary for continuing the current conversation. Process only the material supplied by the application.",
 		},
+		end:           "Return one complete summary of the covered history. Do not continue the conversation.",
+		firstExchange: true,
+	},
+	{
+		client: "Kelivo 1.2-1.3.4",
+		kind:   ClientTaskSummary,
+		in:     lastMessage,
+		texts: []string{
+			"Provide a detailed summary of the following conversation for continuing in a new session.",
+			"Summarize the following conversation history so the conversation can continue using the summary.",
+		},
+		end:           "</conversation>",
+		firstExchange: true,
 	},
 	{
 		client: "LibreChat",
@@ -590,6 +648,7 @@ var clientTaskRules = []clientTaskRule{
 			"Hold on, before you continue I need you to write me a checkpoint of everything so far.",
 			"Hold on again, update your checkpoint. Merge the new messages into your existing checkpoint",
 		},
+		afterMessages: true,
 	},
 	{
 		client:        "AnythingLLM",
@@ -614,18 +673,22 @@ var clientTaskRules = []clientTaskRule{
 			"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.",
 			"The user stepped away and is coming back. Recap in under 40 words",
 		},
+		afterMessages: true,
 	},
 	{
-		client: "Codex CLI",
-		kind:   ClientTaskSummary,
-		in:     lastMessage,
-		texts:  []string{"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task."},
+		client:        "Codex CLI",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task."},
+		end:           "helping the next LLM seamlessly continue the work.",
+		afterMessages: true,
 	},
 	{
-		client: "opencode",
-		kind:   ClientTaskSummary,
-		in:     lastMessage,
-		texts:  []string{"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work."},
+		client:        "opencode 2",
+		kind:          ClientTaskSummary,
+		in:            lastMessage,
+		texts:         []string{"You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work."},
+		afterMessages: true,
 	},
 	{
 		client: "Gemini CLI, Qwen Code",
