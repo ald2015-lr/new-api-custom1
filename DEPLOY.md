@@ -425,9 +425,9 @@ docker compose logs new-api 2>&1 | grep -E 'relay error:|stream ended: reason=|s
 
 - `reject_code` 在读日志时由原始值推出，不写进数据库，也没有新设置。升级前的记录只要当时记了原始值（例如 Claude 的 refusal）就会显示原因；当时没记的，升级后也不会补上。
 - 其他原始值（例如站点自己的拦截说明）只有管理员能看到，用户那里不显示任何原因；渠道、重试链路等信息照旧不给用户。
-- 从这个版本起才记录原因的回答：OpenAI 类型渠道流式回答的 `content_filter`，OpenAI 格式回答的 `refusal` 和 `sensitive`（流式和非流式），Responses 的 `response.incomplete`（`content_filter`，含 WebSocket 和与 Chat 的互转），Gemini 以 SAFETY、RECITATION、BLOCKLIST、PROHIBITED_CONTENT、SPII、IMAGE_SAFETY、IMAGE_PROHIBITED_CONTENT、IMAGE_RECITATION 结束的回答（流式和非流式），以及 Gemini 原生格式非流式请求没有 candidates 的回答。
+- 从这个版本起才记录原因的回答：OpenAI 类型渠道流式回答的 `content_filter`，OpenAI 格式回答的 `refusal` 和 `sensitive`（流式和非流式），Responses 的 `response.incomplete`（`content_filter`，含 WebSocket 和与 Chat 的互转），Gemini 以 SAFETY、RECITATION、BLOCKLIST、PROHIBITED_CONTENT、SPII、IMAGE_SAFETY、IMAGE_PROHIBITED_CONTENT、IMAGE_RECITATION 结束的回答（流式和非流式），以及 Gemini 没有 candidates 的回答（流式请求，和原生格式的非流式请求）。
 - 客户端用 OpenAI、Claude 或 Responses 格式非流式请求 Gemini 渠道时，提示词被拦截或没有 candidates 会直接报错，不计费；开启错误日志时记为一条错误日志，内容是报错信息，不走上表。
-- 以下情况仍然没有原因：xAI 的对话补全，Cohere、AWS Nova 渠道，其他自己转换结束原因的渠道（腾讯、智谱 v3、百度、Dify、Coze、Ollama 等），实时语音和音频请求，Gemini 的 `OTHER` 等其他结束原因，OpenAI 回答里只写在 `refusal` 文本里的拒绝。
+- 以下情况仍然没有原因：xAI 的对话补全，Cohere、AWS Nova 渠道，其他自己转换结束原因的渠道（腾讯、智谱 v3、百度、Dify、Coze、Ollama 等），实时语音和音频请求，Gemini 的 `OTHER` 等其他结束原因，OpenAI 回答里只写在 `refusal` 文本里的拒绝，以及上游按正常结束返回、只是没有内容的回答（例如 `finish_reason` 是 `stop`、输出为 0）。
 - 计费、退款、重试、模型状态和客户端收到的内容都不变。被动统计（第二十五节）把上面这些回答的结束方式记为 `rejected:content_filter`（`refusal` 记为 `rejected:refusal`，没有 candidates 的记为 `rejected:other`），不再计入首字和耗时分布，和 Claude 的拒绝一样。
 
 **仍然属于上游/模型行为、网关不负责的：** Claude 4 的交错思考（thinking → text → thinking 是模型真实输出）；模型自身的复读/死循环；上游返回 `finish_reason: length`（`max_tokens` 不够）。这类情况修复后仍会原样透传。

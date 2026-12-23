@@ -1456,7 +1456,6 @@ func TestGeminiFilteredAnswersRecordTheReason(t *testing.T) {
 		usage, apiErr := handle(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))})
 		require.Nil(t, apiErr)
 		require.NotNil(t, usage)
-		assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
 		return common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason), info
 	}
 	answer := func(finishReason string) string {
@@ -1483,14 +1482,44 @@ func TestGeminiFilteredAnswersRecordTheReason(t *testing.T) {
 				reason, info := run(t, tc.handle, tc.format, tc.stream, answer(finishReason))
 				assert.Equal(t, "gemini_finish_reason="+finishReason, reason)
 				assert.Equal(t, tc.stream, info.PerformanceBusinessRejection)
+				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
 			}
 			for _, finishReason := range []string{"STOP", "MAX_TOKENS"} {
 				reason, info := run(t, tc.handle, tc.format, tc.stream, answer(finishReason))
 				assert.Empty(t, reason, finishReason)
 				assert.False(t, info.PerformanceBusinessRejection, finishReason)
+				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
 			}
+			if !tc.stream {
+				return
+			}
+			// A stream that ends without a candidate is billed too. The next
+			// chunk of a real answer keeps it from counting as empty.
+			const usageOnly = `{"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`
+			reason, info := run(t, tc.handle, tc.format, true, usageOnly)
+			assert.Equal(t, "gemini_empty_candidates", reason)
+			assert.False(t, info.PerformanceBusinessRejection)
+			reason, _ = run(t, tc.handle, tc.format, true, usageOnly+"\n\ndata: "+answer("STOP"))
+			assert.Empty(t, reason)
+			reason, _ = run(t, tc.handle, tc.format, true, `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}`)
+			assert.Equal(t, "gemini_block_reason=SAFETY", reason)
 		})
 	}
+
+	t.Run("client gone before the first candidate", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+		info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}}
+		body := "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"totalTokenCount\":10}}\n\n"
+		_, apiErr := geminiStreamHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, func(string, *dto.GeminiChatResponse) bool {
+			cancel()
+			return false
+		})
+		require.Nil(t, apiErr)
+		assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+	})
 
 	// A native client gets Gemini's answer as it is, also one without
 	// candidates. countTokens and predict answers have none by nature.

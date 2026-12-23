@@ -337,6 +337,8 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var usage = &dto.Usage{}
 	var inlineOutput geminiInlineOutput
 	var hasBillableUsageMetadata bool
+	// hasAnswer is set by a candidate or by a blocked prompt.
+	var hasAnswer bool
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
 	var grounding geminiGroundingCounter
@@ -370,7 +372,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			// The block is Gemini's whole answer, as final as a SAFETY
 			// finishReason, not a stream cut before its end.
 			info.StreamStatus.MarkCompleted()
+			hasAnswer = true
 		}
+		hasAnswer = hasAnswer || len(geminiResponse.Candidates) > 0
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
 		if noteGeminiFilteredAnswer(c, &geminiResponse) {
 			info.PerformanceBusinessRejection = true
@@ -430,6 +434,12 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() && info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
 		logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+	}
+	// Billed like the same answer to a native non-stream request, so the usage
+	// log says why there is no output. A client that left or a stream that
+	// broke off says nothing about the answer.
+	if hasBillableUsageMetadata && !hasAnswer && info.StreamStatus.IsNormalEnd() && !isGeminiDownstreamStop(c, info) {
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
 	}
 
 	return usage, nil
