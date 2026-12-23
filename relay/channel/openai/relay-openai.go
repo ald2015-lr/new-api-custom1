@@ -216,17 +216,21 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	return usage, nil
 }
 
-// noteContentFilter records for the usage log that the upstream's content
-// filter withheld or cut the answer.
-func noteContentFilter(c *gin.Context) {
-	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason=content_filter")
+// noteRejectedFinish records for the usage log a finish reason that says a
+// safety check withheld or cut the answer: OpenAI's content_filter, Claude's
+// refusal, which some relays pass on in this format, and Zhipu's sensitive.
+func noteRejectedFinish(c *gin.Context, finishReason string) {
+	switch finishReason {
+	case constant.FinishReasonContentFilter, "refusal", "sensitive":
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason="+finishReason)
+	}
 }
 
-// NoteResponsesContentFilter is noteContentFilter for a Responses answer,
+// NoteResponsesContentFilter is noteRejectedFinish for a Responses answer,
 // which names the filter as the reason it is incomplete.
 func NoteResponsesContentFilter(c *gin.Context, response *dto.OpenAIResponsesResponse) {
 	if response != nil && response.IncompleteDetails != nil && response.IncompleteDetails.Reason == constant.FinishReasonContentFilter {
-		noteContentFilter(c)
+		noteRejectedFinish(c, constant.FinishReasonContentFilter)
 	}
 }
 
@@ -242,8 +246,8 @@ func observeStreamChoices(c *gin.Context, info *relaycommon.RelayInfo, data stri
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			if *choice.FinishReason == constant.FinishReasonContentFilter {
 				info.PerformanceBusinessRejection = true
-				noteContentFilter(c)
 			}
+			noteRejectedFinish(c, *choice.FinishReason)
 			info.StreamStatus.MarkCompleted()
 		}
 		for i, tc := range choice.Delta.ToolCalls {
@@ -322,9 +326,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	for _, choice := range simpleResponse.Choices {
 		if choice.FinishReason == constant.FinishReasonContentFilter {
 			info.PerformanceBusinessRejection = true
-			noteContentFilter(c)
-			break
 		}
+		noteRejectedFinish(c, choice.FinishReason)
 	}
 
 	for _, choice := range simpleResponse.Choices {

@@ -228,6 +228,9 @@ func TestRejectCodeIsDerivedFromTheRawRejectReason(t *testing.T) {
 	}{
 		{"claude refusal", scoped("claude_stop_reason=refusal"), "refusal"},
 		{"openai content filter", scoped("openai_finish_reason=content_filter"), "content_filter"},
+		{"claude refusal from an openai upstream", scoped("openai_finish_reason=refusal"), "refusal"},
+		{"zhipu safety check", scoped("openai_finish_reason=sensitive"), "content_filter"},
+		{"another openai finish reason", scoped("openai_finish_reason=secret"), ""},
 		{"gemini finish reason", scoped("gemini_finish_reason=PROHIBITED_CONTENT"), "content_filter"},
 		{"gemini blocked prompt", scoped("gemini_block_reason=OTHER"), "prompt_blocked"},
 		{"gemini without candidates", scoped("gemini_empty_candidates"), "empty_answer"},

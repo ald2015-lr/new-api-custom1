@@ -248,9 +248,10 @@ func publicRejectCode(values map[string]json.RawMessage) string {
 		return ""
 	}
 	switch {
-	case reason == "claude_stop_reason=refusal":
+	case reason == "claude_stop_reason=refusal", reason == "openai_finish_reason=refusal":
 		return "refusal"
-	case reason == "openai_finish_reason=content_filter", strings.HasPrefix(reason, "gemini_finish_reason="):
+	case reason == "openai_finish_reason=content_filter", reason == "openai_finish_reason=sensitive",
+		strings.HasPrefix(reason, "gemini_finish_reason="):
 		return "content_filter"
 	case strings.HasPrefix(reason, "gemini_block_reason="):
 		return "prompt_blocked"

@@ -324,10 +324,12 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 	)
 }
 
-// An answer the upstream's content filter withheld or cut is billed like any
-// other, so the usage log has to say why it ended: every handler of an OpenAI
-// chat or Responses answer records the reason, and none for another ending.
-func TestContentFilterReasonIsRecordedForTheUsageLog(t *testing.T) {
+// An answer that a safety check withheld or cut is billed like any other, so
+// the usage log has to say why it ended: every handler of an OpenAI chat or
+// Responses answer records the reason, and none for another ending. Chat
+// upstreams also name it with their own finish reasons: a relay passes Claude's
+// refusal on as it is, Zhipu says sensitive.
+func TestRejectedAnswerReasonIsRecordedForTheUsageLog(t *testing.T) {
 	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
 	gin.SetMode(gin.TestMode)
 	constant.StreamingTimeout = 30
@@ -343,27 +345,37 @@ func TestContentFilterReasonIsRecordedForTheUsageLog(t *testing.T) {
 	responsesStream := `data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","status":"in_progress"}}` + "\n\n" +
 		`data: {"type":"response.incomplete","response":` + responses + "}\n\n"
 
+	// The reason recorded for each ending; the last one is an answer that ran
+	// into its token limit.
+	chatEndings := map[string]string{
+		"content_filter": "openai_finish_reason=content_filter",
+		"refusal":        "openai_finish_reason=refusal",
+		"sensitive":      "openai_finish_reason=sensitive",
+		"length":         "",
+	}
+	responsesEndings := map[string]string{
+		"content_filter":    "openai_finish_reason=content_filter",
+		"max_output_tokens": "",
+	}
+
 	for _, tc := range []struct {
-		name   string
-		body   string
-		other  string // the ending of an answer that ran into its token limit
-		stream bool
-		handle func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		name    string
+		body    string
+		endings map[string]string
+		stream  bool
+		handle  func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
 	}{
-		{"chat", chat, "length", false, OpenaiHandler},
-		{"chat stream", chatStream, "length", true, OaiStreamHandler},
-		{"chat to responses", chat, "length", false, OaiChatToResponsesHandler},
-		{"chat to responses stream", chatStream, "length", true, OaiChatToResponsesStreamHandler},
-		{"responses", responses, "max_output_tokens", false, OaiResponsesHandler},
-		{"responses stream", responsesStream, "max_output_tokens", true, OaiResponsesStreamHandler},
-		{"responses to chat", responses, "max_output_tokens", false, OaiResponsesToChatHandler},
-		{"responses to chat buffered", responsesStream, "max_output_tokens", false, OaiResponsesToChatBufferedStreamHandler},
-		{"responses to chat stream", responsesStream, "max_output_tokens", true, OaiResponsesToChatStreamHandler},
+		{"chat", chat, chatEndings, false, OpenaiHandler},
+		{"chat stream", chatStream, chatEndings, true, OaiStreamHandler},
+		{"chat to responses", chat, chatEndings, false, OaiChatToResponsesHandler},
+		{"chat to responses stream", chatStream, chatEndings, true, OaiChatToResponsesStreamHandler},
+		{"responses", responses, responsesEndings, false, OaiResponsesHandler},
+		{"responses stream", responsesStream, responsesEndings, true, OaiResponsesStreamHandler},
+		{"responses to chat", responses, responsesEndings, false, OaiResponsesToChatHandler},
+		{"responses to chat buffered", responsesStream, responsesEndings, false, OaiResponsesToChatBufferedStreamHandler},
+		{"responses to chat stream", responsesStream, responsesEndings, true, OaiResponsesToChatStreamHandler},
 	} {
-		for ending, wantReason := range map[string]string{
-			"content_filter": "openai_finish_reason=content_filter",
-			tc.other:         "",
-		} {
+		for ending, wantReason := range tc.endings {
 			t.Run(tc.name+"/"+ending, func(t *testing.T) {
 				c, _, resp, info := newResponsesChatTestContext(t, fmt.Sprintf(tc.body, ending), tc.stream)
 
@@ -372,6 +384,9 @@ func TestContentFilterReasonIsRecordedForTheUsageLog(t *testing.T) {
 				require.Nil(t, err)
 				require.NotNil(t, usage)
 				assert.Equal(t, wantReason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+				if ending != "content_filter" {
+					assert.False(t, info.PerformanceBusinessRejection, "the model status counts the answer as before")
+				}
 			})
 		}
 	}
