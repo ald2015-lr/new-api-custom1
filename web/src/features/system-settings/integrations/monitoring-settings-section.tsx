@@ -345,7 +345,7 @@ export function MonitoringSettingsSection({
                     </FormLabel>
                     <FormDescription>
                       {t(
-                        'When off, status bar periods without requests are green, also for models without any requests. Failed requests keep their own colors either way.'
+                        'When off, status bar periods without requests are green and read “No issues”, also for models without any requests. When on, they are gray and read “No requests”. Failed requests keep their own colors either way.'
                       )}
                     </FormDescription>
                   </SettingsSwitchContent>

@@ -26,6 +26,7 @@ import {
   staticDataTableClassNames as tableStyles,
 } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
+import { LoadingState } from '@/components/loading-state'
 import { getPerfMetrics } from '@/features/performance-metrics/api'
 import {
   formatLatency,
@@ -181,13 +182,36 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
     />
   )
 
-  if (metricsQuery.isLoading || performances.length === 0) {
+  if (performances.length === 0) {
+    let note = (
+      <div className='text-muted-foreground rounded-lg border p-6 text-center text-sm'>
+        {t('Performance data is not yet available for this model.')}
+      </div>
+    )
+    // Only the first read: after a failure the note stays while it is retried.
+    if (metricsQuery.isLoading && !metricsQuery.isFetched) {
+      note = <LoadingState className='min-h-0 rounded-lg border p-6' />
+    } else if (metricsQuery.data?.data.idle_status_color === 'green') {
+      // As on the cards: no requests, so no numbers, and no issue recorded.
+      note = (
+        <section>
+          <SectionHeader
+            icon={HeartPulse}
+            title={t('Availability (last 24h)')}
+            description={t('No incidents in the last 24 hours')}
+          />
+          <UptimeSparkline
+            series={[]}
+            windowEnd={metricsQuery.data.data.window_end}
+            idleColor='green'
+          />
+        </section>
+      )
+    }
     return (
       <div className='flex flex-col gap-4'>
         {probe}
-        <div className='text-muted-foreground rounded-lg border p-6 text-center text-sm'>
-          {t('Performance data is not yet available for this model.')}
-        </div>
+        {note}
       </div>
     )
   }

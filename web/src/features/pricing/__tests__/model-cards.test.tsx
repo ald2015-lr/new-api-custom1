@@ -693,8 +693,12 @@ describe('model cards', () => {
   })
 
   it.each([
-    { idleColor: 'green', className: 'bg-emerald-500' },
-    { idleColor: 'gray', className: 'bg-muted-foreground/30' },
+    { idleColor: 'green', name: 'No issues', className: 'bg-emerald-500' },
+    {
+      idleColor: 'gray',
+      name: 'No performance data available',
+      className: 'bg-muted-foreground/30',
+    },
   ] as const)(
     'draws a $idleColor strip for a model the summary has no requests of',
     (testCase) => {
@@ -711,7 +715,7 @@ describe('model cards', () => {
       )
 
       const { bars } = statusBars(
-        screen.getByRole('img', { name: 'No performance data available' })
+        screen.getByRole('img', { name: testCase.name })
       )
       expect(bars).toHaveLength(36)
       bars.forEach((bar) => expect(bar).toHaveClass(testCase.className))

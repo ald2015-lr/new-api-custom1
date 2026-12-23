@@ -9958,13 +9958,15 @@
     "Zhipu V4": "智譜 V4",
     "Zoom": "縮放",
     "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.": "最近 {{hours}} 小時的成功率。上游拒絕（如 400 錯誤）算成功呼叫，僅僅慢不算失敗。每根柱代表 {{duration}}，顯示其中有請求的各個 {{period}}時段的平均成功率；灰色表示沒有請求。最新一根包含目前時段。",
-    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without requests are green too. The newest bar includes the current period.": "最近 {{hours}} 小時的成功率。上游拒絕（如 400 錯誤）算成功呼叫，僅僅慢不算失敗。每根柱代表 {{duration}}，顯示其中有請求的各個 {{period}}時段的平均成功率；沒有請求的也顯示綠色。最新一根包含目前時段。",
+    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without failures are green. The newest bar includes the current period.": "最近 {{hours}} 小時的成功率。上游拒絕（如 400 錯誤）算成功呼叫，僅僅慢不算失敗。每根柱代表 {{duration}}，顯示其中有請求的各個 {{period}}時段的平均成功率；沒有失敗的顯示綠色。最新一根包含目前時段。",
     "Show periods without requests in gray": "沒有請求的時段顯示灰色",
-    "When off, status bar periods without requests are green, also for models without any requests. Failed requests keep their own colors either way.": "關閉時，狀態條裡沒有請求的時段顯示綠色，完全沒有請求的模型也一樣。有失敗請求的時段不受影響，仍按成功率顯示顏色。",
+    "When off, status bar periods without requests are green and read “No issues”, also for models without any requests. When on, they are gray and read “No requests”. Failed requests keep their own colors either way.": "關閉時，狀態條裡沒有請求的時段顯示綠色，提示寫「暫無異常」，完全沒有請求的模型也一樣。開啟時顯示灰色，提示寫「無請求」。有失敗請求的時段不受影響，仍按成功率顯示顏色。",
     "Success rate over the last {{hours}} h: {{rate}}": "最近 {{hours}} 小時成功率：{{rate}}",
     "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.": "模型廣場的狀態條和成功率統計最近這麼多小時（1–168），分成最多 72 個時段：6 小時為每 5 分鐘一段，視窗更長或按 1 分鐘統計時每段更長。",
     "{{count}} h": "{{count}} 小時",
     "{{count}} min": "{{count}} 分鐘",
+    "{{start}} – {{end}} · no issues": "{{start}} – {{end}} · 暫無異常",
+    "No issues": "暫無異常",
     "{{start}} – {{end}} · no requests": "{{start}} – {{end}} · 無請求"
   }
 }

@@ -386,10 +386,28 @@ function OverviewSummaryGrid(props: { model: PricingModel }) {
     meta: { errorPage: false, errorToast: false },
   })
 
-  const summary = metricsQuery.data?.data.summary
+  const metrics = metricsQuery.data?.data
+  const summary = metrics?.summary
   const successRate = summary?.success_rate ?? Number.NaN
   const avgTps = summary?.avg_tps ?? 0
   const avgLatency = summary?.avg_latency_ms ?? 0
+
+  if (
+    metrics?.idle_status_color === 'green' &&
+    (metrics.groups ?? []).length === 0
+  ) {
+    // As on the cards: no requests, so no numbers, and no issue recorded.
+    return (
+      <div className='bg-muted/20 overflow-hidden rounded-lg border'>
+        <OverviewMetric
+          icon={HeartPulse}
+          label={t('Status')}
+          value={t('No incidents in the last 24 hours')}
+          valueClassName={cn('font-sans', getSuccessRateTextClass(100))}
+        />
+      </div>
+    )
+  }
 
   return (
     <div className='bg-muted/20 grid overflow-hidden rounded-lg border sm:grid-cols-3 sm:divide-x'>

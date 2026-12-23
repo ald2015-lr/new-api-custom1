@@ -144,13 +144,25 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
     () => buildStatusSlots(statusSamples, layout, grid.windowEnd),
     [statusSamples, layout, grid.windowEnd]
   )
-  const barTitle = useMemo(() => createStatusBarTitle(t, locale), [t, locale])
+  const barTitle = useMemo(
+    () => createStatusBarTitle(t, locale, statusWindow.idleColor),
+    [t, locale, statusWindow.idleColor]
+  )
   // No summary yet: a placeholder, not the "no data" dash.
   const pending = statusWindow.pending === true && props.perf == null
   const hasStatus = statusSamples.length > 0
+  // Where the site draws idle periods green, a model without requests reads
+  // "No issues" (none was recorded). It has no rate, latency or throughput to
+  // show, and a made-up 100% would pass for a measurement.
+  const noIssues =
+    !pending &&
+    statusWindow.idleColor === 'green' &&
+    !hasStatus &&
+    !hasSuccessRate
   let statusLabel = t('No performance data available')
   if (pending) statusLabel = t('Loading')
   else if (hasStatus) statusLabel = t('Success rate')
+  else if (noIssues) statusLabel = t('No issues')
   const helpValues = {
     hours: grid.hours,
     duration: formatStatusDuration(t, layout.slotSeconds),
@@ -159,7 +171,7 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
   const statusHelp =
     statusWindow.idleColor === 'green'
       ? t(
-          'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without requests are green too. The newest bar includes the current period.',
+          'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without failures are green. The newest bar includes the current period.',
           helpValues
         )
       : t(
@@ -167,7 +179,9 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
           helpValues
         )
 
-  const successRateText = hasSuccessRate ? `${successRate.toFixed(2)}%` : '—'
+  let successRateText = '—'
+  if (hasSuccessRate) successRateText = `${successRate.toFixed(2)}%`
+  else if (noIssues) successRateText = t('No issues')
   const latencyValue = latencyText === '—' ? '—s' : latencyText
   const throughputValue = throughputText === '—' ? '—t/s' : throughputText
   let statusContent = <span className='text-muted-foreground'>—</span>
@@ -218,20 +232,32 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
           >
             <dt className='sr-only'>{t('Status')}</dt>
             {statusStrip}
-            <dd className='min-w-[2.75rem] font-mono'>{successRateText}</dd>
-          </div>
-          <div title={t('Average latency')} className='shrink-0'>
-            <dt className='sr-only'>{t('Latency short')}</dt>
-            <dd className='min-w-10 font-mono whitespace-nowrap'>
-              {latencyValue}
+            {/* "No issues" takes the room of all three numbers, so the
+                columns of the variant rows stay aligned. */}
+            <dd
+              className={
+                noIssues ? 'min-w-[9.5rem]' : 'min-w-[2.75rem] font-mono'
+              }
+            >
+              {successRateText}
             </dd>
           </div>
-          <div title={t('Throughput')} className='shrink-0'>
-            <dt className='sr-only'>{t('Throughput short')}</dt>
-            <dd className='min-w-[3.25rem] font-mono whitespace-nowrap'>
-              {throughputValue}
-            </dd>
-          </div>
+          {!noIssues && (
+            <>
+              <div title={t('Average latency')} className='shrink-0'>
+                <dt className='sr-only'>{t('Latency short')}</dt>
+                <dd className='min-w-10 font-mono whitespace-nowrap'>
+                  {latencyValue}
+                </dd>
+              </div>
+              <div title={t('Throughput')} className='shrink-0'>
+                <dt className='sr-only'>{t('Throughput short')}</dt>
+                <dd className='min-w-[3.25rem] font-mono whitespace-nowrap'>
+                  {throughputValue}
+                </dd>
+              </div>
+            </>
+          )}
         </dl>
         {props.children}
       </div>
@@ -257,28 +283,34 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
             className='text-muted-foreground flex items-center justify-between gap-1 text-[11px] leading-4'
           >
             <span>{t('Status')}</span>
-            <span className='min-w-[7ch] text-right font-mono'>
+            <span
+              className={cn('min-w-[7ch] text-right', !noIssues && 'font-mono')}
+            >
               {successRateText}
             </span>
           </dt>
           {statusStrip}
         </div>
-        <div title={t('Average latency')} className='shrink-0'>
-          <dt className='text-muted-foreground text-[11px] leading-4'>
-            {t('Latency short')}
-          </dt>
-          <dd className='mt-1 min-w-[6ch] font-mono leading-[18px] whitespace-nowrap'>
-            {latencyValue}
-          </dd>
-        </div>
-        <div title={t('Throughput')} className='shrink-0'>
-          <dt className='text-muted-foreground text-[11px] leading-4'>
-            {t('Throughput short')}
-          </dt>
-          <dd className='mt-1 min-w-[8ch] font-mono leading-[18px] whitespace-nowrap'>
-            {throughputValue}
-          </dd>
-        </div>
+        {!noIssues && (
+          <>
+            <div title={t('Average latency')} className='shrink-0'>
+              <dt className='text-muted-foreground text-[11px] leading-4'>
+                {t('Latency short')}
+              </dt>
+              <dd className='mt-1 min-w-[6ch] font-mono leading-[18px] whitespace-nowrap'>
+                {latencyValue}
+              </dd>
+            </div>
+            <div title={t('Throughput')} className='shrink-0'>
+              <dt className='text-muted-foreground text-[11px] leading-4'>
+                {t('Throughput short')}
+              </dt>
+              <dd className='mt-1 min-w-[8ch] font-mono leading-[18px] whitespace-nowrap'>
+                {throughputValue}
+              </dd>
+            </div>
+          </>
+        )}
       </dl>
       {props.children}
     </div>

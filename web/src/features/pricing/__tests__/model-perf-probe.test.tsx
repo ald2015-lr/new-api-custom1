@@ -251,6 +251,81 @@ describe('one-click model probe', () => {
     }
   })
 
+  it('shows a green day without incidents for a model without data where idle periods are green', async () => {
+    metricsAnswers = [
+      {
+        success: true,
+        data: {
+          ...NO_METRICS.data,
+          window_end: 1789387200,
+          idle_status_color: 'green',
+        },
+      },
+    ]
+    renderPerformance(ROOT)
+
+    expect(
+      await screen.findByText('No incidents in the last 24 hours')
+    ).toBeVisible()
+    const bars = screen.getByRole('img', { name: 'No issues' }).children
+    expect(bars).toHaveLength(24)
+    for (const bar of bars) expect(bar).toHaveClass('bg-emerald-500')
+    expect(
+      screen.queryByText(
+        'Performance data is not yet available for this model.'
+      )
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText(/%|—/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Check now' })).toBeEnabled()
+  })
+
+  it('keeps the no-data note for a model without data where idle periods are gray', async () => {
+    metricsAnswers = [
+      {
+        success: true,
+        data: { ...NO_METRICS.data, idle_status_color: 'gray' },
+      },
+    ]
+    renderPerformance(ROOT)
+
+    expect(
+      await screen.findByText(
+        'Performance data is not yet available for this model.'
+      )
+    ).toBeVisible()
+    expect(
+      screen.queryByText('No incidents in the last 24 hours')
+    ).not.toBeInTheDocument()
+  })
+
+  it('shows loading for the first read only: after a failure the no-data note stays while it is read again', async () => {
+    const note = 'Performance data is not yet available for this model.'
+    let settle: (() => void) | undefined
+    vi.mocked(api.get).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          settle = () => reject(new Error('metrics unavailable'))
+        })
+    )
+    client.setDefaultOptions({ queries: { retry: false } })
+    renderPerformance(ROOT)
+
+    expect(screen.getByText('Loading...')).toBeVisible()
+    expect(screen.queryByText(note)).not.toBeInTheDocument()
+
+    settle?.()
+    expect(await screen.findByText(note)).toBeVisible()
+
+    const reads = metricsReads()
+    void client.refetchQueries({ queryKey: ['perf-metrics', MODEL] })
+    await waitFor(() => expect(metricsReads()).toBe(reads + 1))
+    await waitFor(() => expect(client.isFetching()).toBe(1))
+    expect(screen.getByText(note)).toBeVisible()
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument()
+    settle?.()
+    await waitFor(() => expect(client.isFetching()).toBe(0))
+  })
+
   it('lists every channel result in test order with the totals', async () => {
     const post = vi.spyOn(api, 'post').mockResolvedValue({ data: PROBE_ANSWER })
     const user = renderPerformance(ROOT)
