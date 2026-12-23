@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -321,6 +322,74 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 		`event: response.completed`,
 		`"type":"custom_tool_call"`,
 	)
+}
+
+// An answer that a safety check withheld or cut is billed like any other, so
+// the usage log has to say why it ended: every handler of an OpenAI chat or
+// Responses answer records the reason, and none for another ending. Chat
+// upstreams also name it with their own finish reasons: a relay passes Claude's
+// refusal on as it is, Zhipu says sensitive.
+func TestRejectedAnswerReasonIsRecordedForTheUsageLog(t *testing.T) {
+	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
+	gin.SetMode(gin.TestMode)
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	chat := `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"hel"},"finish_reason":"%s"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`
+	chatStream := `data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"%s"}]}` + "\n\ndata: [DONE]\n\n"
+	responses := `{"id":"resp_1","object":"response","model":"gpt-test","status":"incomplete","incomplete_details":{"reason":"%s"},"output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`
+	responsesStream := `data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","status":"in_progress"}}` + "\n\n" +
+		`data: {"type":"response.incomplete","response":` + responses + "}\n\n"
+
+	// The reason recorded for each ending; the last one is an answer that ran
+	// into its token limit.
+	chatEndings := map[string]string{
+		"content_filter": "openai_finish_reason=content_filter",
+		"refusal":        "openai_finish_reason=refusal",
+		"sensitive":      "openai_finish_reason=sensitive",
+		"length":         "",
+	}
+	responsesEndings := map[string]string{
+		"content_filter":    "openai_finish_reason=content_filter",
+		"max_output_tokens": "",
+	}
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		endings map[string]string
+		stream  bool
+		handle  func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	}{
+		{"chat", chat, chatEndings, false, OpenaiHandler},
+		{"chat stream", chatStream, chatEndings, true, OaiStreamHandler},
+		{"chat to responses", chat, chatEndings, false, OaiChatToResponsesHandler},
+		{"chat to responses stream", chatStream, chatEndings, true, OaiChatToResponsesStreamHandler},
+		{"responses", responses, responsesEndings, false, OaiResponsesHandler},
+		{"responses stream", responsesStream, responsesEndings, true, OaiResponsesStreamHandler},
+		{"responses to chat", responses, responsesEndings, false, OaiResponsesToChatHandler},
+		{"responses to chat buffered", responsesStream, responsesEndings, false, OaiResponsesToChatBufferedStreamHandler},
+		{"responses to chat stream", responsesStream, responsesEndings, true, OaiResponsesToChatStreamHandler},
+	} {
+		for ending, wantReason := range tc.endings {
+			t.Run(tc.name+"/"+ending, func(t *testing.T) {
+				c, _, resp, info := newResponsesChatTestContext(t, fmt.Sprintf(tc.body, ending), tc.stream)
+
+				usage, err := tc.handle(c, info, resp)
+
+				require.Nil(t, err)
+				require.NotNil(t, usage)
+				assert.Equal(t, wantReason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+				if ending != "content_filter" {
+					assert.False(t, info.PerformanceBusinessRejection, "the model status counts the answer as before")
+				}
+			})
+		}
+	}
 }
 
 func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {

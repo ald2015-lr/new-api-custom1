@@ -126,6 +126,22 @@ it('shows model mismatch evidence when tapping the mobile model badge', async ()
   expect(within(dialog).getByText('unexpected-model')).toBeVisible()
 })
 
+it('shows why an answer has no output on the card itself', () => {
+  renderLogs({
+    admin: false,
+    logs: [
+      {
+        ...log,
+        completion_tokens: 0,
+        other: JSON.stringify({ model_price: 0.3, reject_code: 'refusal' }),
+      },
+    ],
+  })
+  expect(
+    screen.getByRole('button', { name: /^The model refused/ })
+  ).toBeVisible()
+})
+
 it('opens long channel text on tap and copies the complete value', async () => {
   const user = userEvent.setup()
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()

@@ -1281,6 +1281,7 @@ func testResponsesStreamOutcomesPreserveAccounting(t *testing.T, observed bool) 
 			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
 			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, rejection: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
+			{name: "cut-by-content-filter", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
@@ -1367,13 +1368,19 @@ func testResponsesStreamOutcomesPreserveAccounting(t *testing.T, observed bool) 
 					assert.Equal(t, "failed", stream["response_status"])
 				} else {
 					assert.Equal(t, "ok", stream["status"])
-					if tc.name == "completed-at-output-limit" {
+					if tc.name == "completed-at-output-limit" || tc.name == "cut-by-content-filter" {
 						assert.Equal(t, "incomplete", stream["response_status"])
 					} else {
 						assert.Equal(t, "completed", stream["response_status"])
 					}
 				}
 				assert.NotContains(t, logs[0].Other, "sensitive upstream detail")
+				// The reason of a filtered answer is logged for administrators.
+				if tc.name == "cut-by-content-filter" {
+					assert.Contains(t, logs[0].Other, `"reject_reason":"openai_finish_reason=content_filter"`)
+				} else {
+					assert.NotContains(t, logs[0].Other, "reject_reason")
+				}
 				expectedRequests, expectedSuccesses := int64(len(quotas)), int64(1)
 				if tc.rejection {
 					expectedSuccesses++
@@ -1401,6 +1408,9 @@ func testResponsesStreamOutcomesPreserveAccounting(t *testing.T, observed bool) 
 					assert.Equal(t, relaycommon.UsageOutcomeIncompletePrefix+"max_output_tokens", first.Outcome)
 					assert.Equal(t, 1000, first.PromptTokens)
 					assert.Equal(t, 1, first.CompletionTokens)
+				case tc.name == "cut-by-content-filter":
+					assert.Equal(t, relaycommon.UsageStateReported, first.UsageState)
+					assert.Equal(t, relaycommon.UsageOutcomeRejectedContentFilter, first.Outcome)
 				default:
 					assert.Equal(t, relaycommon.UsageStateMissingOther, first.UsageState)
 					assert.Equal(t, relaycommon.UsageOutcomeCompleted, first.Outcome)

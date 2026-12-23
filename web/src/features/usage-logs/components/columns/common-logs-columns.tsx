@@ -61,6 +61,7 @@ import {
   getTieredBillingSummary,
   hasAnyCacheTokens,
   getLogOther,
+  getRejectReasonText,
   isViolationFeeLog,
   logTokenName,
   renderAuditContent,
@@ -120,6 +121,12 @@ function buildDetailSegments(
   usageSchema?: BillingUsageSchema
 ): DetailSegment[] {
   const segments = buildTypeDetailSegments(log, other, t, language, usageSchema)
+  // Why a billed answer has no output or stopped early comes before its price,
+  // so the owner sees it without opening the details.
+  const rejectReason = log.type === 2 ? getRejectReasonText(other, t) : null
+  const rejectSegments: DetailSegment[] = rejectReason
+    ? [{ text: rejectReason.label, danger: true }]
+    : []
   const adminSegments: DetailSegment[] = []
   // Quota saturation is a rare, admin-only anomaly marker; surface it first
   // and in danger styling so it stands out on the related billing log. The
@@ -128,7 +135,7 @@ function buildDetailSegments(
   if (isAdmin && other?.admin_info?.quota_saturation) {
     adminSegments.push({ text: t('Quota clamped'), danger: true })
   }
-  return [...adminSegments, ...segments]
+  return [...rejectSegments, ...adminSegments, ...segments]
 }
 
 function buildTypeDetailSegments(
@@ -361,6 +368,9 @@ export function useCommonLogsColumns(
   const { t } = useTranslation()
   const currency = useSystemConfigStore((state) => state.config.currency)
   return useMemo(() => {
+    // A column is as wide as its content at least, so the sizes stay small: the
+    // user's table fits a 1280px window next to the open sidebar, and Details,
+    // which says why an answer has no output, is in view without scrolling.
     const columns: ColumnDef<UsageLog>[] = [
       {
         accessorKey: 'created_at',
@@ -391,7 +401,7 @@ export function useCommonLogsColumns(
           return value.includes(String(row.original.type))
         },
         enableHiding: false,
-        size: 180,
+        size: 150,
       },
     ]
 
@@ -556,6 +566,7 @@ export function useCommonLogsColumns(
               </TooltipProvider>
             )
           },
+          size: 120,
         },
         {
           id: 'user',
@@ -615,6 +626,7 @@ export function useCommonLogsColumns(
               </button>
             )
           },
+          size: 120,
         }
       )
     }
@@ -679,7 +691,7 @@ export function useCommonLogsColumns(
           </div>
         )
       },
-      size: 160,
+      size: 150,
     })
     columns.push(
       {
@@ -732,6 +744,7 @@ export function useCommonLogsColumns(
           )
         },
         meta: { label: t('Stream') },
+        size: 80,
       },
       {
         accessorKey: 'prompt_tokens',
@@ -779,6 +792,7 @@ export function useCommonLogsColumns(
             </div>
           )
         },
+        size: 110,
       },
       {
         accessorKey: 'quota',
@@ -797,6 +811,7 @@ export function useCommonLogsColumns(
             />
           )
         },
+        size: 90,
       },
 
       {
@@ -818,6 +833,7 @@ export function useCommonLogsColumns(
             />
           )
         },
+        size: 120,
       },
 
       {

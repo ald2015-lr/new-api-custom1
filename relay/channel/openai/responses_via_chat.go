@@ -36,6 +36,9 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	info.ObserveResponseModel(chatResp.Model)
+	for _, choice := range chatResp.Choices {
+		noteRejectedFinish(c, choice.FinishReason)
+	}
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
 	}
@@ -160,6 +163,7 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			// A finish_reason ends the answer, with or without [DONE], as on
 			// the chat completions path.
 			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				noteRejectedFinish(c, *choice.FinishReason)
 				info.StreamStatus.MarkCompleted()
 			}
 		}

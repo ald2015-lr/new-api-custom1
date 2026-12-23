@@ -16,6 +16,9 @@ const (
 	logOtherContentPartsKey = "content_parts"
 
 	logOtherResponseModelKey = "response_model"
+
+	logOtherRejectReasonKey = "reject_reason"
+	logOtherRejectCodeKey   = "reject_code"
 )
 
 // legacySensitiveLogOtherKeys are historical top-level fields that must never
@@ -24,7 +27,7 @@ var legacySensitiveLogOtherKeys = []string{
 	"channel_id",
 	"channel_name",
 	"channel_type",
-	"reject_reason",
+	logOtherRejectReasonKey,
 }
 
 type logOtherVisibility int
@@ -51,7 +54,7 @@ func NewLogOther() *LogOther {
 
 func isReservedLogOtherKey(key string) bool {
 	switch key {
-	case logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey:
+	case logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey, logOtherRejectCodeKey:
 		return true
 	default:
 		return slices.Contains(legacySensitiveLogOtherKeys, key)
@@ -60,7 +63,8 @@ func isReservedLogOtherKey(key string) bool {
 
 // SetPublic records metadata that log owners may receive from self/token log APIs.
 // It rejects role-scoped and legacy-sensitive keys so new writers cannot recreate
-// the historical channel/reject-reason leak.
+// the historical channel/reject-reason leak, and reject_code, which only the
+// read-time projection sets.
 func (o *LogOther) SetPublic(key string, value any) bool {
 	if o == nil || key == "" || isReservedLogOtherKey(key) {
 		return false
@@ -204,7 +208,7 @@ func (o *LogOther) MarshalJSON() ([]byte, error) {
 }
 
 func normalizeLegacyRejectReason(values map[string]json.RawMessage) bool {
-	rejectReason, ok := values["reject_reason"]
+	rejectReason, ok := values[logOtherRejectReasonKey]
 	if !ok {
 		return false
 	}
@@ -216,16 +220,46 @@ func normalizeLegacyRejectReason(values map[string]json.RawMessage) bool {
 	if adminInfo == nil {
 		adminInfo = make(map[string]json.RawMessage)
 	}
-	if _, exists := adminInfo["reject_reason"]; !exists {
-		adminInfo["reject_reason"] = rejectReason
+	if _, exists := adminInfo[logOtherRejectReasonKey]; !exists {
+		adminInfo[logOtherRejectReasonKey] = rejectReason
 	}
 	encodedAdminInfo, err := common.Marshal(adminInfo)
 	if err != nil {
 		return false
 	}
 	values[logOtherAdminInfoKey] = encodedAdminInfo
-	delete(values, "reject_reason")
+	delete(values, logOtherRejectReasonKey)
 	return true
+}
+
+// publicRejectCode returns the reason code every reader of a stored log row
+// may see: why its answer has no output or stopped early. It is derived from
+// the raw reject reason, which stays admin-only: rows may hold any text there,
+// so a reason other than the ones the relay writes has no code.
+func publicRejectCode(values map[string]json.RawMessage) string {
+	var adminInfo map[string]json.RawMessage
+	_ = common.Unmarshal(values[logOtherAdminInfoKey], &adminInfo)
+	rawReason, scoped := adminInfo[logOtherRejectReasonKey]
+	if !scoped {
+		rawReason = values[logOtherRejectReasonKey]
+	}
+	var reason string
+	if err := common.Unmarshal(rawReason, &reason); err != nil {
+		return ""
+	}
+	switch {
+	case reason == "claude_stop_reason=refusal", reason == "openai_finish_reason=refusal":
+		return "refusal"
+	case reason == "openai_finish_reason=content_filter", reason == "openai_finish_reason=sensitive",
+		strings.HasPrefix(reason, "gemini_finish_reason="):
+		return "content_filter"
+	case strings.HasPrefix(reason, "gemini_block_reason="):
+		return "prompt_blocked"
+	case reason == "gemini_empty_candidates":
+		return "empty_answer"
+	default:
+		return ""
+	}
 }
 
 // formatLogOtherJSON applies the role projection while keeping untouched JSON
@@ -244,6 +278,7 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 		return "{}"
 	}
 
+	rejectCode := publicRejectCode(values)
 	changed := false
 	if visibility == logOtherVisibilityUser {
 		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
@@ -272,6 +307,16 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 			delete(values, logOtherResponseModelKey)
 			changed = true
 		}
+	}
+
+	// Only the derived code counts, never one the row stores.
+	if _, exists := values[logOtherRejectCodeKey]; exists {
+		delete(values, logOtherRejectCodeKey)
+		changed = true
+	}
+	if rejectCode != "" {
+		values[logOtherRejectCodeKey] = json.RawMessage(`"` + rejectCode + `"`)
+		changed = true
 	}
 
 	if !changed {

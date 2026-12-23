@@ -226,9 +226,10 @@ func relayUsageState(c *gin.Context, info *relaycommon.RelayInfo, originUsage, e
 func relayUsageOutcome(c *gin.Context, info *relaycommon.RelayInfo) string {
 	if reject := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason); reject != "" {
 		switch {
-		case strings.HasPrefix(reject, "openai_finish_reason=content_filter"):
+		case strings.HasPrefix(reject, "openai_finish_reason=content_filter"), strings.HasPrefix(reject, "openai_finish_reason=sensitive"),
+			strings.HasPrefix(reject, "gemini_finish_reason="):
 			return relaycommon.UsageOutcomeRejectedContentFilter
-		case strings.HasPrefix(reject, "claude_stop_reason=refusal"):
+		case strings.HasPrefix(reject, "claude_stop_reason=refusal"), strings.HasPrefix(reject, "openai_finish_reason=refusal"):
 			return relaycommon.UsageOutcomeRejectedRefusal
 		case strings.HasPrefix(reject, "gemini_block_reason="):
 			return relaycommon.UsageOutcomeRejectedBlocked

@@ -118,7 +118,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 
 			lastStreamData = data
-			observeStreamChoices(info, data, seenStreamToolCalls, &streamFunctionCallNames)
+			observeStreamChoices(c, info, data, seenStreamToolCalls, &streamFunctionCallNames)
 			tokenErr := processTokenData(info, data, &responseTextBuilder, &toolCount)
 			if tokenErr != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", tokenErr.Error()))
@@ -216,9 +216,28 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	return usage, nil
 }
 
+// noteRejectedFinish records for the usage log a finish reason that says a
+// safety check withheld or cut the answer: OpenAI's content_filter, Claude's
+// refusal, which some relays pass on in this format, and Zhipu's sensitive.
+func noteRejectedFinish(c *gin.Context, finishReason string) {
+	switch finishReason {
+	case constant.FinishReasonContentFilter, "refusal", "sensitive":
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason="+finishReason)
+	}
+}
+
+// NoteResponsesContentFilter is noteRejectedFinish for a Responses answer,
+// which names the filter as the reason it is incomplete.
+func NoteResponsesContentFilter(c *gin.Context, response *dto.OpenAIResponsesResponse) {
+	if response != nil && response.IncompleteDetails != nil && response.IncompleteDetails.Reason == constant.FinishReasonContentFilter {
+		noteRejectedFinish(c, constant.FinishReasonContentFilter)
+	}
+}
+
 // observeStreamChoices collects billable function call names and records the
-// finish reason facts used by health sampling from one parsed chunk.
-func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) {
+// finish reason facts used by health sampling and the usage log from one
+// parsed chunk.
+func observeStreamChoices(c *gin.Context, info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) {
 	var streamResponse dto.ChatCompletionsStreamResponse
 	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 		return
@@ -228,6 +247,7 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			if *choice.FinishReason == constant.FinishReasonContentFilter {
 				info.PerformanceBusinessRejection = true
 			}
+			noteRejectedFinish(c, *choice.FinishReason)
 			info.StreamStatus.MarkCompleted()
 		}
 		for i, tc := range choice.Delta.ToolCalls {
@@ -306,9 +326,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	for _, choice := range simpleResponse.Choices {
 		if choice.FinishReason == constant.FinishReasonContentFilter {
 			info.PerformanceBusinessRejection = true
-			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "openai_finish_reason=content_filter")
-			break
 		}
+		noteRejectedFinish(c, choice.FinishReason)
 	}
 
 	for _, choice := range simpleResponse.Choices {

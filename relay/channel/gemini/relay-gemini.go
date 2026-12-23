@@ -314,10 +314,31 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 	return nil
 }
 
+// geminiFilterFinishReasons are the finish reasons of an answer that Gemini's
+// filters withheld or cut.
+var geminiFilterFinishReasons = []string{
+	"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+	"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION",
+}
+
+// noteGeminiFilteredAnswer records for the usage log which filter withheld or
+// cut the answer, and reports whether one did.
+func noteGeminiFilteredAnswer(c *gin.Context, response *dto.GeminiChatResponse) bool {
+	for _, candidate := range response.Candidates {
+		if candidate.FinishReason != nil && slices.Contains(geminiFilterFinishReasons, *candidate.FinishReason) {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_finish_reason="+*candidate.FinishReason)
+			return true
+		}
+	}
+	return false
+}
+
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
 	var usage = &dto.Usage{}
 	var inlineOutput geminiInlineOutput
 	var hasBillableUsageMetadata bool
+	// hasAnswer is set by a candidate or by a blocked prompt.
+	var hasAnswer bool
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
 	var grounding geminiGroundingCounter
@@ -351,15 +372,16 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			// The block is Gemini's whole answer, as final as a SAFETY
 			// finishReason, not a stream cut before its end.
 			info.StreamStatus.MarkCompleted()
+			hasAnswer = true
 		}
+		hasAnswer = hasAnswer || len(geminiResponse.Candidates) > 0
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
+		if noteGeminiFilteredAnswer(c, &geminiResponse) {
+			info.PerformanceBusinessRejection = true
+		}
 		for _, candidate := range geminiResponse.Candidates {
 			if candidate.FinishReason == nil || *candidate.FinishReason == "" || *candidate.FinishReason == "FINISH_REASON_UNSPECIFIED" {
 				continue
-			}
-			switch *candidate.FinishReason {
-			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
-				info.PerformanceBusinessRejection = true
 			}
 			info.StreamStatus.MarkCompleted()
 		}
@@ -412,6 +434,12 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() && info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
 		logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+	}
+	// Billed like the same answer to a native non-stream request, so the usage
+	// log says why there is no output. A client that left or a stream that
+	// broke off says nothing about the answer.
+	if hasBillableUsageMetadata && !hasAnswer && info.StreamStatus.IsNormalEnd() && !isGeminiDownstreamStop(c, info) {
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
 	}
 
 	return usage, nil
@@ -595,6 +623,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		return nil, emptyErr
 	}
+	noteGeminiFilteredAnswer(c, &geminiResponse)
 	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
 	fullTextResponse.Model = info.UpstreamModelName
 	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)

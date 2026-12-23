@@ -22,7 +22,14 @@ import {
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from '@testing-library/react'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import { afterAll, afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -325,6 +332,57 @@ test('quota saturation remains first and only billing adds to the counter', () =
     },
   })
   expect(preview.textContent).toBe('Quota clamped+1')
+})
+
+test.each([true, false])(
+  'the reason of a refused answer comes before its price, admin=%s',
+  async (isAdmin) => {
+    const preview = renderPreview(
+      {
+        model_price: 0.3,
+        reject_code: 'refusal',
+        admin_info: { reject_reason: 'claude_stop_reason=refusal' },
+      },
+      isAdmin
+    )
+
+    expect(preview.textContent).toBe('The model refused+1')
+    expect(within(preview).getByText(/The model refused/)).toHaveClass(
+      'text-red-600'
+    )
+    fireEvent.click(preview)
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText('Reject Reason')).toBeVisible()
+    expect(dialog.getAllByText(/\$0\.3/).length).toBeGreaterThan(0)
+  }
+)
+
+// Details is the last column, so the table has to fit the window for the reason
+// to be in view: next to the open sidebar a 1280px window leaves 1030px, and a
+// 1536px window, for the columns administrators see in addition, 1286px.
+test.each([
+  { isAdmin: false, room: 1030 },
+  { isAdmin: true, room: 1286 },
+])(
+  'the reason needs no sideways scrolling in $room px, admin=$isAdmin',
+  ({ isAdmin, room }) => {
+    const { result } = renderHook(() =>
+      useReactTable({
+        data: [],
+        columns: useCommonLogsColumns(isAdmin, false),
+        getCoreRowModel: getCoreRowModel(),
+      })
+    )
+    expect(result.current.getTotalSize()).toBeLessThanOrEqual(room)
+  }
+)
+
+test('a reason without a public code stays out of the preview', () => {
+  const preview = renderPreview({
+    model_price: 0.3,
+    admin_info: { reject_reason: 'secret policy text' },
+  })
+  expect(preview.textContent).toBe('Per-call · $0.3')
 })
 
 test.each([true, false])(

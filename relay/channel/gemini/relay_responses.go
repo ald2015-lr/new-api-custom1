@@ -62,6 +62,7 @@ func GeminiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 		}
 		return &usage, emptyErr
 	}
+	noteGeminiFilteredAnswer(c, &geminiResponse)
 
 	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 

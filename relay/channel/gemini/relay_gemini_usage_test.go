@@ -1428,6 +1428,114 @@ func TestGeminiAnswersWithoutCandidatesInTheModelStatus(t *testing.T) {
 	}
 }
 
+// An answer Gemini's filters withheld or cut is billed like any other, so the
+// usage log has to say why it ended. Every handler records the filter's finish
+// reason, streamed or not, and the model status counts the answer as before.
+func TestGeminiFilteredAnswersRecordTheReason(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	type handler func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	run := func(t *testing.T, handle handler, format types.RelayFormat, stream bool, body string) (string, *relaycommon.RelayInfo) {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{
+			RelayFormat:       format,
+			IsStream:          stream,
+			DisablePing:       true,
+			OriginModelName:   "gemini-2.5-flash",
+			ChannelMeta:       &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"},
+			ClaudeConvertInfo: &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone},
+		}
+		info.SetEstimatePromptTokens(4)
+		if stream {
+			body = "data: " + body + "\n\n"
+		}
+		usage, apiErr := handle(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))})
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		return common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason), info
+	}
+	answer := func(finishReason string) string {
+		return `{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]},"finishReason":"` + finishReason + `","index":0}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5}}`
+	}
+
+	for _, tc := range []struct {
+		name   string
+		format types.RelayFormat
+		stream bool
+		handle handler
+	}{
+		{"chat", types.RelayFormatOpenAI, false, GeminiChatHandler},
+		{"claude", types.RelayFormatClaude, false, GeminiChatHandler},
+		{"native", types.RelayFormatGemini, false, GeminiTextGenerationHandler},
+		{"responses", types.RelayFormatOpenAIResponses, false, GeminiResponsesHandler},
+		{"chat stream", types.RelayFormatOpenAI, true, GeminiChatStreamHandler},
+		{"claude stream", types.RelayFormatClaude, true, GeminiChatStreamHandler},
+		{"native stream", types.RelayFormatGemini, true, GeminiTextGenerationStreamHandler},
+		{"responses stream", types.RelayFormatOpenAIResponses, true, GeminiResponsesStreamHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, finishReason := range []string{"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION"} {
+				reason, info := run(t, tc.handle, tc.format, tc.stream, answer(finishReason))
+				assert.Equal(t, "gemini_finish_reason="+finishReason, reason)
+				assert.Equal(t, tc.stream, info.PerformanceBusinessRejection)
+				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
+			}
+			for _, finishReason := range []string{"STOP", "MAX_TOKENS"} {
+				reason, info := run(t, tc.handle, tc.format, tc.stream, answer(finishReason))
+				assert.Empty(t, reason, finishReason)
+				assert.False(t, info.PerformanceBusinessRejection, finishReason)
+				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
+			}
+			if !tc.stream {
+				return
+			}
+			// A stream that ends without a candidate is billed too. The next
+			// chunk of a real answer keeps it from counting as empty.
+			const usageOnly = `{"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`
+			reason, info := run(t, tc.handle, tc.format, true, usageOnly)
+			assert.Equal(t, "gemini_empty_candidates", reason)
+			assert.False(t, info.PerformanceBusinessRejection)
+			reason, _ = run(t, tc.handle, tc.format, true, usageOnly+"\n\ndata: "+answer("STOP"))
+			assert.Empty(t, reason)
+			reason, _ = run(t, tc.handle, tc.format, true, `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}`)
+			assert.Equal(t, "gemini_block_reason=SAFETY", reason)
+		})
+	}
+
+	t.Run("client gone before the first candidate", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+		info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}}
+		body := "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"totalTokenCount\":10}}\n\n"
+		_, apiErr := geminiStreamHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, func(string, *dto.GeminiChatResponse) bool {
+			cancel()
+			return false
+		})
+		require.Nil(t, apiErr)
+		assert.Empty(t, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+	})
+
+	// A native client gets Gemini's answer as it is, also one without
+	// candidates. countTokens and predict answers have none by nature.
+	for _, tc := range []struct{ name, body, want string }{
+		{"native without candidates", `{"candidates":[],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":40,"totalTokenCount":50}}`, "gemini_empty_candidates"},
+		{"native blocked prompt", `{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":10,"totalTokenCount":10}}`, "gemini_block_reason=SAFETY"},
+		{"native countTokens", `{"totalTokens":31,"promptTokensDetails":[{"modality":"TEXT","tokenCount":31}]}`, ""},
+		{"native predict", `{"predictions":[{"mimeType":"image/png","bytesBase64Encoded":"aGk="}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, _ := run(t, GeminiTextGenerationHandler, types.RelayFormatGemini, false, tc.body)
+			assert.Equal(t, tc.want, reason)
+		})
+	}
+}
+
 // An answer new-api converts from Gemini's is sent as JSON, whatever
 // Content-Type the upstream gave its own body; a Gemini answer passed through
 // keeps the upstream's.

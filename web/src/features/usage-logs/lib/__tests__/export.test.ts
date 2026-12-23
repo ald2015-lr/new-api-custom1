@@ -64,6 +64,7 @@ async function chineseTranslator() {
           'Top-up': '充值',
           Yes: '是',
           'Recharged {{amount}}': '充值 {{amount}}',
+          'The model refused': '模型拒绝回答',
         },
       },
     },
@@ -156,6 +157,31 @@ describe('usage log CSV export', () => {
     expect(row.slice(5, 12)).toEqual(['', '', '', '', '', '', ''])
     expect(row.at(-1)).toBe('充值 $5')
   })
+
+  test.each([
+    { content: '', expected: '模型拒绝回答' },
+    {
+      content: 'Upstream returned no usage',
+      expected: '模型拒绝回答, Upstream returned no usage',
+    },
+  ])(
+    'details of a refused answer start with the reason ($expected)',
+    async ({ content, expected }) => {
+      const t = await chineseTranslator()
+
+      const row = getLogCsvRow(
+        {
+          ...consumeLog,
+          content,
+          other: JSON.stringify({ reject_code: 'refusal' }),
+        },
+        false,
+        t
+      )
+
+      expect(row.at(-1)).toBe(expected)
+    }
+  )
 
   test('cells are quoted and text that starts a formula stays text', () => {
     expect(
