@@ -43,6 +43,7 @@ export const DEFAULT_LOGS_DATA = {
   items: [],
   total: 0,
   total_capped: false,
+  reject_texts: undefined,
 }
 
 /**
@@ -77,6 +78,14 @@ export const LOG_TYPE_ENUM = {
  * Row rendering still displays records with type=0 as "Unknown".
  */
 export const LOG_TYPE_ALL_VALUE = '0' as const
+
+/** Every reject_code of a usage log, in the order the settings list them. */
+export const REJECT_CODES = [
+  'refusal',
+  'content_filter',
+  'prompt_blocked',
+  'empty_answer',
+] as const
 
 // ============================================================================
 // Time Range Presets

@@ -74,7 +74,7 @@ import {
   getLogTypeConfig,
   isPerCallBilling,
 } from '../../lib/utils'
-import type { LogOtherData } from '../../types'
+import type { LogOtherData, RejectTexts } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay } from '../log-cost-display'
 import { ModelBadge } from '../model-badge'
@@ -119,12 +119,14 @@ function buildDetailSegments(
   t: (key: string, opts?: Record<string, unknown>) => string,
   isAdmin: boolean,
   language: string,
-  usageSchema?: BillingUsageSchema
+  usageSchema?: BillingUsageSchema,
+  rejectTexts?: RejectTexts
 ): DetailSegment[] {
   const segments = buildTypeDetailSegments(log, other, t, language, usageSchema)
   // Why a billed answer has no output or stopped early comes before its price,
   // so the owner sees it without opening the details.
-  const rejectReason = log.type === 2 ? getRejectReasonText(other, t) : null
+  const rejectReason =
+    log.type === 2 ? getRejectReasonText(other, t, rejectTexts) : null
   const rejectSegments: DetailSegment[] = rejectReason
     ? [{ text: rejectReason.label, danger: true }]
     : []
@@ -364,7 +366,8 @@ function buildTypeDetailSegments(
 export function useCommonLogsColumns(
   isAdmin: boolean,
   isRoot: boolean,
-  showBillingSource = false
+  showBillingSource = false,
+  rejectTexts?: RejectTexts
 ): ColumnDef<UsageLog>[] {
   const { t } = useTranslation()
   const currency = useSystemConfigStore((state) => state.config.currency)
@@ -878,7 +881,8 @@ export function useCommonLogsColumns(
             t,
             isAdmin,
             i18n.language,
-            usageSchema
+            usageSchema,
+            rejectTexts
           )
           const primary = segments[0]
           const hasMore = segments.length > 1
@@ -929,6 +933,7 @@ export function useCommonLogsColumns(
                 log={log}
                 isAdmin={isAdmin}
                 isRoot={isRoot}
+                rejectTexts={rejectTexts}
                 open={dialogOpen}
                 onOpenChange={setDialogOpen}
               />
@@ -943,5 +948,5 @@ export function useCommonLogsColumns(
     return columns
     // Log formatters read currency settings from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t, isAdmin, isRoot, showBillingSource, currency])
+  }, [t, isAdmin, isRoot, showBillingSource, rejectTexts, currency])
 }

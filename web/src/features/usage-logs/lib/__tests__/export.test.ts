@@ -184,6 +184,24 @@ describe('usage log CSV export', () => {
     }
   )
 
+  test('details of a refused answer start with the short title the administrator set for that reason', async () => {
+    const t = await chineseTranslator()
+    const refused = {
+      ...consumeLog,
+      other: JSON.stringify({ reject_code: 'refusal' }),
+    }
+
+    expect(
+      getLogCsvRow(refused, false, t, { refusal: { label: '官方限制' } }).at(-1)
+    ).toBe('官方限制')
+    expect(
+      getLogCsvRow(refused, false, t, {
+        refusal: { explanation: '说明' },
+        empty_answer: { label: '空' },
+      }).at(-1)
+    ).toBe('模型拒绝回答')
+  })
+
   test('details of a tool call name it after the reason and before the rest', async () => {
     const t = await chineseTranslator()
     const log: UsageLog = {

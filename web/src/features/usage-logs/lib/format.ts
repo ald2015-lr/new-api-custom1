@@ -31,7 +31,7 @@ import {
 import { translateServerText } from '@/lib/server-error-message'
 
 import type { UsageLog } from '../data/schema'
-import type { LogOtherData } from '../types'
+import type { LogOtherData, RejectTexts } from '../types'
 import { authAuditTypedValue, authAuditValueLabel } from './auth-audit'
 import { buildQuotaAuditOperation } from './quota-audit-operation'
 
@@ -642,42 +642,50 @@ export function renderLogContent(
 }
 
 /**
- * Why a log's answer has no output or stopped early, in the viewer's language:
- * a short label for the log list and the export, and an explanation with what
- * to do next for the details. Null when the log has no known reason.
+ * Why a log's answer has no output or stopped early: a short label for the log
+ * list and the export, and an explanation for the details. A text the
+ * administrator set is shown as written; the others are in the viewer's
+ * language and name only the likely cause, since the reason is a guess from
+ * what the upstream reported. Null when the log has no known reason.
  */
 export function getRejectReasonText(
   other: LogOtherData | null | undefined,
-  t: (key: string, opts?: Record<string, unknown>) => string
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  customTexts?: RejectTexts
 ): { label: string; explanation: string } | null {
+  const custom = customTexts?.[other?.reject_code ?? '']
   switch (other?.reject_code) {
     case 'refusal':
       return {
-        label: t('The model refused'),
-        explanation: t(
-          "This request triggered the model provider's safety restrictions and the model refused to answer, so there is no output or the answer stopped partway. This is not a network or connection problem. The same request will usually be refused again, so change the prompt or the conversation before you try again."
-        ),
+        label: custom?.label || t('The model refused'),
+        explanation:
+          custom?.explanation ||
+          t(
+            "The model provider's safety restrictions may have been triggered and the model did not answer normally, so there is no output or the answer stopped partway."
+          ),
       }
     case 'content_filter':
       return {
-        label: t('Blocked by the content filter'),
-        explanation: t(
-          "The model provider's content filter blocked this answer, so there is no output or the answer stopped partway. This is not a network or connection problem. The same request will usually be blocked again, so change the prompt or the conversation before you try again."
-        ),
+        label: custom?.label || t('Blocked by the content filter'),
+        explanation:
+          custom?.explanation ||
+          t(
+            "The model provider's content filter may have blocked the answer, so there is no output or the answer stopped partway."
+          ),
       }
     case 'prompt_blocked':
       return {
-        label: t('Prompt blocked'),
-        explanation: t(
-          "The prompt triggered the model provider's safety restrictions, so the model did not start to answer. This is not a network or connection problem. The same request will usually be blocked again, so change the prompt or the conversation before you try again."
-        ),
+        label: custom?.label || t('Prompt blocked'),
+        explanation:
+          custom?.explanation ||
+          t(
+            "The prompt may have triggered the model provider's safety restrictions, so the model did not start to answer."
+          ),
       }
     case 'empty_answer':
       return {
-        label: t('Empty answer from the model'),
-        explanation: t(
-          'The model returned no content. You can try again. If it keeps happening, use another model.'
-        ),
+        label: custom?.label || t('Empty answer from the model'),
+        explanation: custom?.explanation || t('The model returned no content.'),
       }
     default:
       return null

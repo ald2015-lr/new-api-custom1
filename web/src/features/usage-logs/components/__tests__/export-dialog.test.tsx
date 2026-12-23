@@ -221,6 +221,45 @@ it('downloads the streamed logs of the current filters as CSV', async () => {
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
 })
 
+it('writes the short titles the administrator set, which arrive after the logs', async () => {
+  const log = {
+    created_at: 1760000000,
+    type: 2,
+    content: '',
+    token_name: 'prod',
+    model_name: 'gpt-4o',
+    quota: 0,
+  }
+  mockExportResponse([
+    { ...log, id: 1, other: '{"reject_code":"refusal"}' },
+    { ...log, id: 2, other: '{}' },
+    { ...log, id: 3, other: '{"reject_code":"empty_answer"}' },
+    {
+      success: true,
+      message: '',
+      data: {
+        count: 3,
+        reject_texts: { refusal: { label: '=official "limit"' } },
+      },
+    },
+  ])
+  const user = userEvent.setup()
+  renderExport({ role: ROLE.USER, search: recentRange() })
+
+  await user.click(await screen.findByRole('button', { name: 'Export' }))
+  await user.click(
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Export' })
+  )
+
+  await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1))
+  const file = createObjectURL.mock.calls[0][0]
+  const rows = (await file.text()).trimEnd().split('\r\n')
+  expect(rows).toHaveLength(4)
+  expect(rows[1]).toMatch(/,"'=official ""limit"""$/)
+  expect(rows[2]).toMatch(/,""$/)
+  expect(rows[3]).toMatch(/,"Empty answer from the model"$/)
+})
+
 it('reports a server refusal and keeps the dialog open without a download', async () => {
   mockExportResponse([
     {
