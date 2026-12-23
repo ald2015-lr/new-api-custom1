@@ -494,7 +494,7 @@ describe('card status strip', () => {
     ).toHaveTextContent('—')
   })
 
-  it('draws periods without requests green when the site chose so, still titled as without requests', () => {
+  it('draws periods without requests green when the site chose so, titled as without issues', () => {
     stubMeasuredWidth(313)
     render(
       withStatusWindow(
@@ -509,43 +509,21 @@ describe('card status strip', () => {
     expect(bars).toHaveLength(36)
     expect(grey).toHaveLength(0)
     expect(bars[1]).toHaveClass('bg-emerald-500')
-    expect(bars[1].getAttribute('title')).toMatch(/ · no requests$/)
+    expect(bars[1].getAttribute('title')).toMatch(/ · no issues$/)
     // Failures keep their colours.
     expect(
       bars.filter((bar) => !bar.classList.contains('bg-emerald-500'))
     ).toHaveLength(2)
     expect(
       screen.getByText('Status').closest('dt')?.getAttribute('title')
-    ).toContain('bars without requests are green too.')
+    ).toContain('bars without failures are green.')
   })
 
   it.each([
-    {
-      idleColor: 'green',
-      compact: false,
-      bars: 36,
-      className: 'bg-emerald-500',
-    },
-    {
-      idleColor: 'green',
-      compact: true,
-      bars: 18,
-      className: 'bg-emerald-500',
-    },
-    {
-      idleColor: 'gray',
-      compact: false,
-      bars: 36,
-      className: 'bg-muted-foreground/30',
-    },
-    {
-      idleColor: 'gray',
-      compact: true,
-      bars: 18,
-      className: 'bg-muted-foreground/30',
-    },
-  ] as const)(
-    'fills the strip of a model without any requests with $idleColor bars, compact: $compact, and claims no rate',
+    { compact: false, bars: 36 },
+    { compact: true, bars: 18 },
+  ])(
+    'reads "No issues" on a green strip for a model without any requests, with no made-up numbers, compact: $compact',
     (testCase) => {
       stubMeasuredWidth(313)
       render(
@@ -554,7 +532,39 @@ describe('card status strip', () => {
             hours: 6,
             bucketSeconds: 300,
             windowEnd: WINDOW_END,
-            idleColor: testCase.idleColor,
+            idleColor: 'green',
+          },
+          <ModelPerfBadge perf={undefined} compact={testCase.compact} />
+        )
+      )
+
+      const { bars } = stripBars(screen.getByRole('img', { name: 'No issues' }))
+      expect(bars).toHaveLength(testCase.bars)
+      bars.forEach((bar) => {
+        expect(bar).toHaveClass('bg-emerald-500')
+        expect(bar.getAttribute('title')).toMatch(/ · no issues$/)
+      })
+      expect(screen.getByText('No issues')).toBeVisible()
+      expect(screen.queryByText(/%|—/)).not.toBeInTheDocument()
+      expect(screen.queryByText('Latency short')).not.toBeInTheDocument()
+      expect(screen.queryByText('Throughput short')).not.toBeInTheDocument()
+    }
+  )
+
+  it.each([
+    { compact: false, bars: 36 },
+    { compact: true, bars: 18 },
+  ])(
+    'keeps the dashes on a grey strip for a model without any requests, compact: $compact',
+    (testCase) => {
+      stubMeasuredWidth(313)
+      render(
+        withStatusWindow(
+          {
+            hours: 6,
+            bucketSeconds: 300,
+            windowEnd: WINDOW_END,
+            idleColor: 'gray',
           },
           <ModelPerfBadge perf={undefined} compact={testCase.compact} />
         )
@@ -564,11 +574,33 @@ describe('card status strip', () => {
         screen.getByRole('img', { name: 'No performance data available' })
       )
       expect(bars).toHaveLength(testCase.bars)
-      bars.forEach((bar) => expect(bar).toHaveClass(testCase.className))
+      bars.forEach((bar) => {
+        expect(bar).toHaveClass('bg-muted-foreground/30')
+        expect(bar.getAttribute('title')).toMatch(/ · no requests$/)
+      })
       expect(screen.getByText('—')).toBeVisible()
-      expect(screen.queryByText(/%/)).not.toBeInTheDocument()
+      expect(screen.getByText('—s')).toBeVisible()
+      expect(screen.getByText('—t/s')).toBeVisible()
+      expect(screen.getByText('Latency short')).toBeInTheDocument()
+      expect(screen.getByText('Throughput short')).toBeInTheDocument()
     }
   )
+
+  it('keeps the numbers of a model with requests when idle periods are green', () => {
+    stubMeasuredWidth(313)
+    render(
+      withStatusWindow(
+        { idleColor: 'green' },
+        <ModelPerfBadge
+          perf={pipePerf({ avg_latency_ms: 1200, avg_tps: 42 })}
+        />
+      )
+    )
+
+    expect(screen.getByText('85.71%')).toBeVisible()
+    expect(screen.getByText('1.20s')).toBeVisible()
+    expect(screen.queryByText('No issues')).not.toBeInTheDocument()
+  })
 
   it('keeps the loading placeholder while a summary is pending, whatever the colour', () => {
     render(
@@ -761,7 +793,7 @@ describe('drawer group sparkline', () => {
     const { bars, grey } = stripBars(screen.getByRole('img'))
     expect(grey).toHaveLength(0)
     expect(bars[0]).toHaveClass('bg-emerald-500')
-    expect(bars[0].getAttribute('title')).toMatch(/ · no requests$/)
+    expect(bars[0].getAttribute('title')).toMatch(/ · no issues$/)
   })
 
   it('names the strip in the interface language, with the 24 hours it covers', async () => {

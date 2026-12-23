@@ -73,7 +73,10 @@ type UptimeSparklineProps = {
 export function UptimeSparkline(props: UptimeSparklineProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const barTitle = useMemo(() => createStatusBarTitle(t, locale), [t, locale])
+  const barTitle = useMemo(
+    () => createStatusBarTitle(t, locale, props.idleColor),
+    [t, locale, props.idleColor]
+  )
   const [barsRef, barsWidth] = useElementWidth<HTMLDivElement>()
   const showOverall = props.showOverall ?? true
   const points = useMemo(
@@ -101,7 +104,13 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
     return buildStatusSlots(points, layout, windowEnd)
   }, [points, maxSlots, props.windowEnd])
 
-  if (props.series.length === 0) {
+  // Hours without requests are green where the site chose so; a series without
+  // any is then a full green strip, which has no rate to show.
+  const noIssues =
+    props.series.length === 0 &&
+    props.idleColor === 'green' &&
+    props.windowEnd != null
+  if (props.series.length === 0 && !noIssues) {
     return (
       <span className={cn('text-muted-foreground text-xs', props.className)}>
         {props.emptyLabel ?? '—'}
@@ -120,10 +129,14 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
         ref={barsRef}
         className='flex h-[18px] min-w-0 flex-1 gap-0.5 overflow-hidden [contain:inline-size]'
         role='img'
-        aria-label={t('Success rate over the last {{hours}} h: {{rate}}', {
-          hours: DRAWER_HOURS,
-          rate: formatUptimePct(overall),
-        })}
+        aria-label={
+          noIssues
+            ? t('No issues')
+            : t('Success rate over the last {{hours}} h: {{rate}}', {
+                hours: DRAWER_HOURS,
+                rate: formatUptimePct(overall),
+              })
+        }
       >
         <StatusBars
           slots={slots}
@@ -131,7 +144,7 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
           idleColor={props.idleColor}
         />
       </div>
-      {showOverall && (
+      {showOverall && !noIssues && (
         <span
           className={cn(
             'shrink-0 font-mono text-sm font-semibold tabular-nums',

@@ -253,13 +253,15 @@ export type StatusBarTitle = (
 
 /**
  * The native title of each bar: its time range (start with month, day and
- * time, end with the time only) and its success rate, or that it had no
- * requests. `locale` must be an Intl locale (see toIntlLocale); build it once
- * per render, not once per bar.
+ * time, end with the time only) and its success rate. A bar without requests
+ * has no rate to give: a green one says that no issue was recorded, a grey one
+ * that it had no requests. `locale` must be an Intl locale (see toIntlLocale);
+ * build it once per render, not once per bar.
  */
 export function createStatusBarTitle(
   t: TFunction,
-  locale: string | undefined
+  locale: string | undefined,
+  idleColor: IdleStatusColor | undefined
 ): StatusBarTitle {
   const startFormat = new Intl.DateTimeFormat(locale, {
     month: 'numeric',
@@ -278,7 +280,11 @@ export function createStatusBarTitle(
       // Dates hold slashes; React escapes the attribute itself.
       interpolation: { escapeValue: false },
     }
-    if (rate == null) return t('{{start}} – {{end}} · no requests', range)
+    if (rate == null) {
+      return idleColor === 'green'
+        ? t('{{start}} – {{end}} · no issues', range)
+        : t('{{start}} – {{end}} · no requests', range)
+    }
     return t('{{start}} – {{end}} · success rate {{rate}}', {
       ...range,
       rate: formatUptimePct(rate),

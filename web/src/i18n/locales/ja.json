@@ -9958,13 +9958,15 @@
     "Zhipu V4": "Zhipu V 4",
     "Zoom": "ズーム",
     "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.": "直近 {{hours}} 時間の成功率。アップストリームによる拒否（400 エラーなど）は成功した呼び出しとして数え、遅いだけでは失敗になりません。各バーは {{duration}} を表し、その中でリクエストのあった {{period}} ごとの期間の成功率の平均を示します。灰色のバーはリクエストがなかったことを示します。最新のバーには現在の期間が含まれます。",
-    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without requests are green too. The newest bar includes the current period.": "直近 {{hours}} 時間の成功率。アップストリームによる拒否（400 エラーなど）は成功した呼び出しとして数え、遅いだけでは失敗になりません。各バーは {{duration}} を表し、その中でリクエストのあった {{period}} ごとの期間の成功率の平均を示します。リクエストがなかったバーも緑色で表示します。最新のバーには現在の期間が含まれます。",
+    "Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without failures are green. The newest bar includes the current period.": "直近 {{hours}} 時間の成功率。アップストリームによる拒否（400 エラーなど）は成功した呼び出しとして数え、遅いだけでは失敗になりません。各バーは {{duration}} を表し、その中でリクエストのあった {{period}} ごとの期間の成功率の平均を示します。失敗のないバーは緑色で表示します。最新のバーには現在の期間が含まれます。",
     "Show periods without requests in gray": "リクエストのない期間を灰色で表示",
-    "When off, status bar periods without requests are green, also for models without any requests. Failed requests keep their own colors either way.": "オフの場合、ステータスバーのリクエストがない期間は緑色になります。リクエストがまったくないモデルも同じです。失敗したリクエストがある期間の色はどちらでも変わりません。",
+    "When off, status bar periods without requests are green and read “No issues”, also for models without any requests. When on, they are gray and read “No requests”. Failed requests keep their own colors either way.": "オフの場合、ステータスバーのリクエストがない期間は緑色で「異常なし」と表示されます。リクエストがまったくないモデルも同じです。オンの場合は灰色で「リクエストなし」と表示されます。失敗したリクエストがある期間の色はどちらでも変わりません。",
     "Success rate over the last {{hours}} h: {{rate}}": "直近 {{hours}} 時間の成功率: {{rate}}",
     "Model square status bars and their success rate cover this many recent hours (1–168), split into at most 72 periods: 5-minute periods for 6 hours, longer periods for longer windows or 1-minute buckets.": "モデル広場のステータスバーと成功率は、直近のこの時間数（1–168）を最大 72 個の期間に分けて集計します。6 時間なら 5 分ごと、より長い期間や 1 分単位の集計ではより長い期間になります。",
     "{{count}} h": "{{count}} 時間",
     "{{count}} min": "{{count}} 分",
+    "{{start}} – {{end}} · no issues": "{{start}} – {{end}} · 異常なし",
+    "No issues": "異常なし",
     "{{start}} – {{end}} · no requests": "{{start}} – {{end}} · リクエストなし"
   }
 }

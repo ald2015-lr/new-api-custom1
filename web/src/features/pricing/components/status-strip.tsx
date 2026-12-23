@@ -36,8 +36,7 @@ export type StatusBarsProps = {
  * share of the width and the full height. A bar with requests takes the
  * colour of its success rate. One without is the green of a full success rate
  * or a grey that shows against the card in every theme (`bg-muted` nearly
- * equals the card, so periods without requests looked like missing bars); its
- * title says in both cases that it had no requests.
+ * equals the card, so periods without requests looked like missing bars).
  */
 export function StatusBars(props: StatusBarsProps) {
   const idleClass =
