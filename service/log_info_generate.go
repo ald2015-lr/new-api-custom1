@@ -147,7 +147,11 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendParamOverrideInfo(relayInfo, other)
 	appendRequestPluginRecord(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
-	if toolUse := relayInfo.ToolUse(); toolUse != nil {
+	// A request the client sent by itself is not another round of the user's
+	// question, even when it forces a tool or follows a chain of tool calls.
+	if task := relayInfo.ClientTask(); task != "" {
+		other.SetPublic("client_task", task)
+	} else if toolUse := relayInfo.ToolUse(); toolUse != nil {
 		other.SetPublic("tool_use", toolUse)
 	}
 	return other

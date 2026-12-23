@@ -287,6 +287,9 @@ export interface LogOtherData {
     results?: number
     step?: number
   }
+  // What the client sent this request for by itself, beside the user's
+  // questions: title, tags, follow_up or summary. Never beside tool_use.
+  client_task?: string
   ws?: boolean
   audio?: boolean
   audio_input?: number

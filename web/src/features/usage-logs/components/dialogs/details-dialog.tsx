@@ -50,7 +50,6 @@ import {
   Info,
   LogIn,
   Workflow,
-  Wrench,
 } from 'lucide-react'
 import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -85,6 +84,7 @@ import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
 import { LOG_TYPE_ENUM } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
+  getClientTaskText,
   getLogOther,
   getParamOverrideActionLabel,
   parseAuditLine,
@@ -589,6 +589,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const adminInfo = other?.admin_info
   const rejectReason = getRejectReasonText(other, t)
   const rawRejectReason = props.isAdmin ? adminInfo?.reject_reason : undefined
+  const clientTask = getClientTaskText(props.log, other, t)
   const toolUse = getToolUseText(props.log, other, t)
   const topupAuditFields =
     isTopup && props.isAdmin && adminInfo
@@ -957,13 +958,23 @@ export function DetailsDialog(props: DetailsDialogProps) {
           </DetailSection>
         )}
 
+        {/* What the client sent this request for, beside the user's questions */}
+        {clientTask && (
+          <DetailSection label={clientTask.label}>
+            <p className='text-xs leading-relaxed wrap-break-word'>
+              {clientTask.explanation}
+            </p>
+            <DetailRow
+              label={t('This request')}
+              value={t('Sent by your client')}
+            />
+          </DetailSection>
+        )}
+
         {/* Why one question can have several log entries */}
         {toolUse && (
-          <DetailSection
-            icon={<Wrench className='size-3.5' aria-hidden='true' />}
-            label={t('Tool call')}
-          >
-            <p className='text-xs wrap-break-word'>
+          <DetailSection label={t('Tool call')}>
+            <p className='text-xs leading-relaxed wrap-break-word'>
               {t(
                 'When the model needs a tool to answer, such as reading a file, searching or running a command, your client runs the tool and sends the result back to the model automatically. Each time it does, that is a new request with its own charge, so one question can have several log entries. This is not a duplicate charge.'
               )}

@@ -158,6 +158,17 @@ it('shows beside the log type which request of a tool chain a log is', () => {
   expect(tag.parentElement).toHaveClass('flex-wrap')
 })
 
+it('shows beside the log type what the client sent a request for', () => {
+  renderLogs({
+    admin: false,
+    logs: [{ ...log, other: JSON.stringify({ client_task: 'follow_up' }) }],
+  })
+  const tag = screen.getByText('Suggest follow-ups')
+  expect(tag).toHaveAttribute('title', expect.stringMatching(/ask next/))
+  expect(tag.parentElement).toHaveTextContent('Consume')
+  expect(tag.parentElement).toHaveClass('flex-wrap')
+})
+
 it('opens long channel text on tap and copies the complete value', async () => {
   const user = userEvent.setup()
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()

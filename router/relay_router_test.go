@@ -6180,7 +6180,9 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 
 // The consume log says which request of a tool chain a row is, for every
 // channel type whose answers can ask the client to run a tool, streamed or
-// not, and holds nothing of the tool, its arguments or its result.
+// not, and holds nothing of the tool, its arguments or its result. A request
+// the client sent by itself is named by its kind instead, and nothing of its
+// prompt is stored either.
 func TestConsumeLogShowsToolUse(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
@@ -6270,12 +6272,27 @@ func TestConsumeLogShowsToolUse(t *testing.T) {
 	geminiHistory := `"contents":[{"role":"user","parts":[{"text":"q"}]},{"role":"model","parts":[` + functionCall + `]},{"role":"user","parts":[{"functionResponse":{"name":"` + toolName + `","response":{"r":"private_result"}}}]}]`
 	responsesHistory := `"input":[{"role":"user","content":"q"},{"type":"function_call","call_id":"call_0","name":"` + toolName + `","arguments":"` + args + `"},{"type":"function_call_output","call_id":"call_0","output":"private_result"}]`
 
+	const (
+		title    = `You are a professional conversation summarizer. Generate a concise title that captures the essence of the conversation. private_rule`
+		followUp = `Human: private_question\nAssistant: a\nPlease help me predict the three most likely questions that human would ask, and keep each question short.\nquestions:`
+		summary  = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task. private_rule`
+	)
+	forcedTool := `"tools":[{"type":"function","function":{"name":"` + toolName + `","parameters":{}}}],"tool_choice":"required",`
+	chatTitle := forcedTool + `"messages":[{"role":"system","content":"` + title + `"},{"role":"user","content":"private_question"}]`
+	claudeSummary := strings.TrimSuffix(claudeHistory, `}]}]`) + `},{"type":"text","text":"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions. private_rule"}]}]`
+	geminiFollowUp := `"contents":[{"role":"user","parts":[{"text":"` + followUp + `"}]}]`
+	responsesSummary := strings.TrimSuffix(responsesHistory, `]`) + `,{"role":"user","content":[{"type":"input_text","text":"` + summary + `"}]}]`
+
 	engine := gin.New()
 	engine.Use(middleware.RequestId())
 	SetRelayRouter(engine)
 	// /v1/responses is a host protocol route.
 	SetTaskPluginProtocolRouter(engine)
 	for _, tc := range []struct{ name, model, path, history, want string }{
+		{"title that forces a tool", "tool-openai", "/v1/chat/completions", chatTitle, `"title"`},
+		{"summary after a tool chain, claude", "tool-claude", "/v1/messages", claudeSummary, `"summary"`},
+		{"follow-up question, gemini", "tool-gemini", "/v1beta/models/tool-gemini:generateContent", geminiFollowUp, `"follow_up"`},
+		{"summary after a tool chain, responses client", "tool-claude", "/v1/responses", responsesSummary, `"summary"`},
 		{"openai chat", "tool-openai", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
 		{"openai channel, claude client", "tool-openai", "/v1/messages", claudeHistory, `{"calls":2,"results":1,"step":2}`},
 		{"claude", "tool-claude", "/v1/messages", claudeHistory, `{"calls":2,"results":1,"step":2}`},
@@ -6307,14 +6324,19 @@ func TestConsumeLogShowsToolUse(t *testing.T) {
 
 				var row model.Log
 				require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).First(&row).Error)
-				var other struct {
-					ToolUse common.RawMessage `json:"tool_use"`
+				other, err := common.StrToMap(row.Other)
+				require.NoError(t, err)
+				field, absent := "tool_use", "client_task"
+				if strings.HasPrefix(tc.want, `"`) {
+					field, absent = absent, field
 				}
-				require.NoError(t, common.UnmarshalJsonStr(row.Other, &other))
-				assert.JSONEq(t, tc.want, string(other.ToolUse))
+				got, err := common.Marshal(other[field])
+				require.NoError(t, err)
+				assert.JSONEq(t, tc.want, string(got))
+				assert.NotContains(t, other, absent)
 				stored, err := common.Marshal(row)
 				require.NoError(t, err)
-				assert.NotContains(t, string(stored), "private_", "no tool name, argument or result is stored")
+				assert.NotContains(t, string(stored), "private_", "no tool name, argument, result or prompt is stored")
 			})
 		}
 	}

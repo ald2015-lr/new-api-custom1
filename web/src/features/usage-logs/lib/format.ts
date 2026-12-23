@@ -706,6 +706,64 @@ export function getToolUseText(
 }
 
 /**
+ * What the client sent a consume log's request for by itself, in the viewer's
+ * language: a short label for the log list and the export, the reason in one
+ * sentence, and the whole explanation, which starts with that sentence. Null
+ * for a request that is not known to be the client's own.
+ */
+export function getClientTaskText(
+  log: UsageLog,
+  other: LogOtherData | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): { label: string; reason: string; explanation: string } | null {
+  if (log.type !== 2) return null
+  switch (other?.client_task) {
+    case 'title':
+      return {
+        label: t('Generate title'),
+        reason: t(
+          'Many chat apps name conversations automatically, and your client sent this request for that.'
+        ),
+        explanation: t(
+          "Many chat apps name conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic titles or pick a cheaper model for them."
+        ),
+      }
+    case 'tags':
+      return {
+        label: t('Generate tags'),
+        reason: t(
+          'Some chat apps add tags to conversations automatically, and your client sent this request for that.'
+        ),
+        explanation: t(
+          "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them."
+        ),
+      }
+    case 'follow_up':
+      return {
+        label: t('Suggest follow-ups'),
+        reason: t(
+          'After an answer, some chat apps ask the model to suggest what you might want to ask next, and your client sent this request for that.'
+        ),
+        explanation: t(
+          "After an answer, some chat apps ask the model to suggest what you might want to ask next, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. Some clients send one after every answer. If you do not need it, check whether your client's settings let you turn off these suggestions or pick a cheaper model for them."
+        ),
+      }
+    case 'summary':
+      return {
+        label: t('Compress history'),
+        reason: t(
+          'When a conversation gets long, many clients ask the model to condense the earlier part into a summary, and this is such a request from your client.'
+        ),
+        explanation: t(
+          "When a conversation gets long, many clients ask the model to condense the earlier part into a summary, and this is such a request from your client. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you want to change this, check whether your client's settings let you adjust how history is compressed or pick a cheaper model for it."
+        ),
+      }
+    default:
+      return null
+  }
+}
+
+/**
  * The token name to show for a log. A log written without a token, such as a
  * channel test, carries a name the gateway stored as an English source key.
  */

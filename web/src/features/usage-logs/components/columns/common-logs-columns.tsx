@@ -62,7 +62,6 @@ import {
   hasAnyCacheTokens,
   getLogOther,
   getRejectReasonText,
-  getToolUseText,
   isViolationFeeLog,
   logTokenName,
   renderAuditContent,
@@ -79,6 +78,7 @@ import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay } from '../log-cost-display'
 import { ModelBadge } from '../model-badge'
 import { RequestPluginLogMarker } from '../request-plugin-record'
+import { RequestTag } from '../request-tag'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
 import { useUsageLogsContext } from '../usage-logs-provider'
 
@@ -380,32 +380,22 @@ export function useCommonLogsColumns(
           const log = row.original
           const timestamp = row.getValue('created_at') as number
           const config = getLogTypeConfig(log.type)
-          const toolUse = getToolUseText(log, getLogOther(log), t)
 
           return (
             <div className='flex min-w-0 flex-col gap-0.5'>
               <span className='truncate font-mono text-xs tabular-nums'>
                 {formatTimestampToDate(timestamp)}
               </span>
-              {/* Small enough for a three-digit number beside the type in a
-                  1280px window; a longer tag takes its own line. */}
-              <div className='flex min-w-0 flex-wrap items-center'>
+              {/* A tag that does not fit beside the type takes its own line. */}
+              <div className='flex min-w-0 flex-wrap items-center gap-x-2'>
                 <StatusBadge
                   label={t(config.label)}
                   variant={config.color as StatusBadgeProps['variant']}
                   size='sm'
                   copyable={false}
-                  className='-ml-1.5 pr-1 !text-xs [&_span]:!text-xs'
+                  className='-ml-1.5 !text-xs [&_span]:!text-xs'
                 />
-                {toolUse && (
-                  <StatusBadge
-                    label={toolUse.label}
-                    size='sm'
-                    copyable={false}
-                    title={toolUse.request ?? toolUse.label}
-                    className='px-0 !text-[11px] [&_span]:!text-[11px]'
-                  />
-                )}
+                <RequestTag log={log} other={getLogOther(log)} />
               </div>
             </div>
           )

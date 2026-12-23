@@ -402,7 +402,6 @@ test('a consume log in a chain of tool calls says which request it is', async ()
   // title says what the number counts.
   const tag = screen.getByTitle('同一次提问的第 2 次请求')
   expect(tag.parentElement).toHaveClass('flex-wrap')
-  expect(tag.className).not.toMatch(/red|destructive/)
 })
 
 test('a tool call whose place in the chain is unknown has no number', () => {
@@ -421,11 +420,61 @@ test.each([
   expect(cell).not.toHaveTextContent('Tool call')
 })
 
-test('the price of a tool call stays first in the details preview', () => {
-  const preview = renderPreview({
-    model_price: 0.3,
-    tool_use: { calls: 1, step: 1 },
+test.each([
+  ['title', '生成标题', /^很多聊天软件会自动给对话起标题.+。$/],
+  ['tags', '生成标签', /^有些聊天软件会自动给对话打标签.+。$/],
+  ['follow_up', '推荐追问', /^有些聊天软件在回答之后.+。$/],
+  ['summary', '压缩历史', /^对话变长后.+。$/],
+])(
+  'a consume log of a request the client sent by itself says what for (%s)',
+  async (clientTask, label, reason) => {
+    i18n.addResourceBundle('zh', 'translation', zh.translation)
+    await i18n.changeLanguage('zh')
+
+    const cell = renderTimeCell({ client_task: clientTask })
+
+    expect(screen.getByText('消耗')).toBeVisible()
+    expect(cell).not.toHaveTextContent('工具调用')
+    const tag = screen.getByTitle(reason)
+    expect(tag).toHaveTextContent(label)
+    expect(tag.parentElement).toHaveClass('flex-wrap')
+    // Only the first sentence, the dialog has the rest.
+    expect(tag.title.match(/。/g)).toHaveLength(1)
+  }
+)
+
+test.each([
+  ['an error log', { client_task: 'title' }, 5],
+  ['a refund log', { client_task: 'title' }, 6],
+  ['a kind this page does not know', { client_task: 'other' }, 2],
+])('%s has no tag of a client request', (_name, other, type) => {
+  const cell = renderTimeCell(other, type)
+
+  expect(cell.querySelector('[data-slot=badge]')).toBeNull()
+})
+
+test('both tags are filled, calm and told apart by their colour', () => {
+  renderTimeCell({ tool_use: { calls: 1, step: 1 } })
+  renderTimeCell({ client_task: 'title' })
+
+  const colours = ['Tool call · #1', 'Generate title'].map((label) => {
+    const classes = screen.getByText(label).className
+    // Without a prefix for the light theme and with one for the dark theme.
+    const light = classes.match(/(?<=^| )bg-(\w+)-\d+(?= |$)/)?.[1]
+    const dark = classes.match(/(?<=^| )dark:bg-(\w+)-\d+/)?.[1]
+    expect(dark).toBe(light)
+    return light
   })
+  expect(colours).not.toContain(undefined)
+  expect(colours).not.toContain('red')
+  expect(new Set(colours).size).toBe(2)
+})
+
+test.each<[string, LogOtherData]>([
+  ['a tool call', { tool_use: { calls: 1, step: 1 } }],
+  ['a request of the client', { client_task: 'title' }],
+])('the price of %s stays first in the details preview', (_name, other) => {
+  const preview = renderPreview({ model_price: 0.3, ...other })
 
   expect(preview.textContent).toBe('Per-call · $0.3')
 })

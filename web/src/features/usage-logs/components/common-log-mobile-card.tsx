@@ -32,18 +32,14 @@ import dayjs from '@/lib/dayjs'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
-import {
-  formatModelName,
-  getLogOther,
-  getToolUseText,
-  logTokenName,
-} from '../lib/format'
+import { formatModelName, getLogOther, logTokenName } from '../lib/format'
 import {
   getLogTypeConfig,
   isDisplayableLogType,
   isTimingLogType,
 } from '../lib/utils'
 import { ModelBadge, ResponseModelDetails } from './model-badge'
+import { RequestTag } from './request-tag'
 import { StreamTpsCell, TimingMetricsCell } from './timing-metrics-cell'
 import { useUsageLogsContext } from './usage-logs-provider'
 
@@ -76,7 +72,6 @@ export function CommonLogMobileCard<TData>(props: {
   const timing = isTimingLogType(log.type)
   const model = formatModelName(log)
   const config = getLogTypeConfig(log.type)
-  const toolUse = getToolUseText(log, other, t)
   const group = log.group || other?.group || ''
   const groupRatio =
     other?.user_group_ratio != null && other.user_group_ratio !== -1
@@ -181,14 +176,7 @@ export function CommonLogMobileCard<TData>(props: {
                 showDot
                 className='h-5 px-0 text-xs'
               />
-              {toolUse && (
-                <StatusBadge
-                  label={toolUse.label}
-                  copyable={false}
-                  title={toolUse.request ?? toolUse.label}
-                  className='h-5 px-0 text-xs'
-                />
-              )}
+              <RequestTag log={log} other={other} />
             </div>
             <Button
               variant='ghost'

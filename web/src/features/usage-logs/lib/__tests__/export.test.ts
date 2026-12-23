@@ -66,6 +66,7 @@ async function chineseTranslator() {
           'Recharged {{amount}}': '充值 {{amount}}',
           'The model refused': '模型拒绝回答',
           'Tool call · #{{step}}': '工具调用 · 第 {{step}} 次',
+          'Generate title': '生成标题',
         },
       },
     },
@@ -197,6 +198,22 @@ describe('usage log CSV export', () => {
 
     expect(getLogCsvRow(log, false, t).at(-1)).toBe(
       '模型拒绝回答, 工具调用 · 第 2 次, Upstream returned no usage'
+    )
+    expect(getLogCsvRow({ ...log, type: 5 }, false, t).at(-1)).toBe(
+      '模型拒绝回答, Upstream returned no usage'
+    )
+  })
+
+  test('details of a request the client sent name it after the reason and before the rest', async () => {
+    const t = await chineseTranslator()
+    const log: UsageLog = {
+      ...consumeLog,
+      content: 'Upstream returned no usage',
+      other: JSON.stringify({ reject_code: 'refusal', client_task: 'title' }),
+    }
+
+    expect(getLogCsvRow(log, false, t).at(-1)).toBe(
+      '模型拒绝回答, 生成标题, Upstream returned no usage'
     )
     expect(getLogCsvRow({ ...log, type: 5 }, false, t).at(-1)).toBe(
       '模型拒绝回答, Upstream returned no usage'

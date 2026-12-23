@@ -90,6 +90,7 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 	other := common.MapToJsonStr(map[string]any{
 		"request_path":  "/v1/chat/completions",
 		"tool_use":      map[string]any{"calls": 2, "results": 1, "step": 2},
+		"client_task":   "title",
 		"channel_id":    202,
 		"channel_name":  "legacy-secret-channel",
 		"channel_type":  1,
@@ -105,7 +106,8 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 		},
 	})
 
-	// Everybody may see that a row belongs to a chain of tool calls.
+	// Everybody may see that a row belongs to a chain of tool calls or was
+	// sent by the client itself.
 	wantToolUse := map[string]any{"calls": 2.0, "results": 1.0, "step": 2.0}
 
 	t.Run("user", func(t *testing.T) {
@@ -125,6 +127,7 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "/v1/chat/completions", parsed["request_path"])
 		assert.Equal(t, wantToolUse, parsed["tool_use"])
+		assert.Equal(t, "title", parsed["client_task"])
 		for _, key := range []string{
 			"channel_id",
 			"channel_name",
@@ -147,6 +150,7 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "legacy-secret-channel", parsed["channel_name"])
 		assert.Equal(t, wantToolUse, parsed["tool_use"])
+		assert.Equal(t, "title", parsed["client_task"])
 		assert.NotContains(t, parsed, "reject_reason")
 		assert.NotContains(t, parsed, "root_info")
 		assert.Contains(t, parsed, "audit_info")
@@ -165,6 +169,7 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "legacy-secret-channel", parsed["channel_name"])
 		assert.Equal(t, wantToolUse, parsed["tool_use"])
+		assert.Equal(t, "title", parsed["client_task"])
 		assert.NotContains(t, parsed, "reject_reason")
 		assert.Contains(t, parsed, "root_info")
 		assert.Contains(t, parsed, "audit_info")

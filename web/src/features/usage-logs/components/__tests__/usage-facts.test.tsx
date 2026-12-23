@@ -457,3 +457,46 @@ describe('tool call details', () => {
     queryClient.clear()
   })
 })
+
+describe('details of a request the client sent by itself', () => {
+  test.each([
+    ['title', 'Generate title', /^Many chat apps name conversations/],
+    ['tags', 'Generate tags', /^Some chat apps add tags/],
+    ['follow_up', 'Suggest follow-ups', /^After an answer, some chat apps/],
+    ['summary', 'Compress history', /^When a conversation gets long/],
+  ])('explain the request and its charge (%s)', (clientTask, label, text) => {
+    const queryClient = renderDetails({ client_task: clientTask })
+
+    expect(screen.getByText(label)).toBeVisible()
+    expect(screen.getByText(text)).toHaveTextContent(
+      /This is not a duplicate charge\..+cheaper model/
+    )
+    expect(rowValue('This request')).toBe('Sent by your client')
+    queryClient.clear()
+  })
+
+  test('come after the reason why the answer stopped', () => {
+    const queryClient = renderDetails({
+      client_task: 'title',
+      reject_code: 'refusal',
+    })
+
+    const reason = screen.getByText('Reject Reason')
+    const task = screen.getByText('Generate title')
+    expect(
+      reason.compareDocumentPosition(task) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    queryClient.clear()
+  })
+
+  test.each([
+    ['a consume log of a question', {}, 2],
+    ['an error log', { client_task: 'title' }, 5],
+  ])('are left out of %s', (_name, other, type) => {
+    const queryClient = renderDetails(other, 0, false, type)
+
+    expect(screen.queryByText('Generate title')).toBeNull()
+    expect(screen.queryByText('Sent by your client')).toBeNull()
+    queryClient.clear()
+  })
+})
