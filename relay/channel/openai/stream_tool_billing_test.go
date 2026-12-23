@@ -31,13 +31,17 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"get_time","arguments":""}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{}"}}]}}]}`,
+		// A custom tool has no function name to bill; its id does not hide a
+		// function call that reuses it.
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"c3","type":"custom","custom":{"name":"apply_patch","input":""}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"c3","type":"custom","custom":{"input":"x"}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":3,"id":"c3","type":"function","function":{"name":"get_date","arguments":"{}"}}]}}]}`,
 	}
 	for _, chunk := range chunks {
 		observeStreamChoices(c, info, chunk, seen, &names)
 	}
 
-	require.Len(t, names, 2)
-	assert.Equal(t, []string{"get_weather", "get_time"}, names)
+	assert.Equal(t, []string{"get_weather", "get_time", "", "get_date"}, names)
 	assert.Empty(t, info.StreamStatus.ResponseOutcome(), "tool call deltas carry no finish reason")
 
 	observeStreamChoices(c, info, `{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`, seen, &names)
@@ -99,6 +103,7 @@ func TestHandlersCountClientToolCallsOnce(t *testing.T) {
 		`{"type":"tool_search_call","id":"ts_1"}`,
 		`{"type":"shell_call","id":"sh_1","call_id":"s"}`,
 		`{"type":"shell_call_output","id":"sho_1","call_id":"s"}`,
+		`{"type":"custom_tool_call","id":"ctc_2","call_id":"xs_call_1","name":"x_keyword_search","input":"{}"}`,
 	}
 	items := append(slices.Clone(hostedItems), clientItems...)
 	responses := `{"id":"resp_1","object":"response","model":"gpt-test","status":"completed","output":[` + strings.Join(items, ",") + `],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`

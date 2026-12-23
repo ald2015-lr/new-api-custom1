@@ -420,6 +420,10 @@ describe('tool call details', () => {
     expect(screen.getByText('Tool call')).toBeVisible()
     expect(screen.getByText(/This is not a duplicate charge\.$/)).toBeVisible()
     expect(rowValue('This request')).toBe('Request 3 of the same question')
+    // A sentence wraps between words, also where IDs break anywhere.
+    expect(screen.getByText('Request 3 of the same question')).toHaveClass(
+      'break-normal'
+    )
     expect(rowValue('Tool results sent back')).toBe('1 item(s)')
     expect(rowValue('Tools the model asked for')).toBe('2 item(s)')
     queryClient.clear()

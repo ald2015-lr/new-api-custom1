@@ -387,15 +387,16 @@ export function useCommonLogsColumns(
               <span className='truncate font-mono text-xs tabular-nums'>
                 {formatTimestampToDate(timestamp)}
               </span>
-              {/* Small enough for a three-digit number beside the type in a
-                  1280px window; a longer tag takes its own line. */}
+              {/* Small enough for a two-digit number beside the type when the
+                  column is as narrow as the time above; a longer tag takes
+                  its own line. */}
               <div className='flex min-w-0 flex-wrap items-center'>
                 <StatusBadge
                   label={t(config.label)}
                   variant={config.color as StatusBadgeProps['variant']}
                   size='sm'
                   copyable={false}
-                  className='-ml-1.5 pr-1 !text-xs [&_span]:!text-xs'
+                  className='-ml-1.5 pr-0.5 !text-xs [&_span]:!text-xs'
                 />
                 {toolUse && (
                   <StatusBadge
