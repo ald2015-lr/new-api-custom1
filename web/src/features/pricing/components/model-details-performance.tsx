@@ -188,7 +188,8 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
         {t('Performance data is not yet available for this model.')}
       </div>
     )
-    if (metricsQuery.isLoading) {
+    // Only the first read: after a failure the note stays while it is retried.
+    if (metricsQuery.isLoading && !metricsQuery.isFetched) {
       note = <LoadingState className='min-h-0 rounded-lg border p-6' />
     } else if (metricsQuery.data?.data.idle_status_color === 'green') {
       // As on the cards: no requests, so no numbers, and no issue recorded.
