@@ -93,6 +93,7 @@ import {
   getFirstResponseTimeColor,
   getResponseTimeColor,
   getReasoningEffortVariant,
+  getRejectReasonText,
   logTokenName,
   renderAuditContent,
   renderLogContent,
@@ -580,6 +581,8 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const showAdminIp =
     !!props.log.ip && (showTiming || (props.isAdmin && isTopup))
   const adminInfo = other?.admin_info
+  const rejectReason = getRejectReasonText(other, t)
+  const rawRejectReason = props.isAdmin ? adminInfo?.reject_reason : undefined
   const topupAuditFields =
     isTopup && props.isAdmin && adminInfo
       ? ([
@@ -917,14 +920,23 @@ export function DetailsDialog(props: DetailsDialogProps) {
           </DetailSection>
         )}
 
-        {/* Reject reason (admin only) */}
-        {props.isAdmin && adminInfo?.reject_reason && (
+        {/* Why the answer has no output or stopped early; the raw reason is admin only */}
+        {(rejectReason || rawRejectReason) && (
           <DetailSection
             icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
             label={t('Reject Reason')}
             variant='danger'
           >
-            <p className='text-xs wrap-break-word'>{adminInfo.reject_reason}</p>
+            <p className='text-xs wrap-break-word'>
+              {rejectReason?.explanation ?? rawRejectReason}
+            </p>
+            {rejectReason && rawRejectReason && (
+              <DetailRow
+                label={t('Original value')}
+                value={rawRejectReason}
+                mono
+              />
+            )}
           </DetailSection>
         )}
 

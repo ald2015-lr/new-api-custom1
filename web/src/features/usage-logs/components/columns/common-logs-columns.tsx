@@ -61,6 +61,7 @@ import {
   getTieredBillingSummary,
   hasAnyCacheTokens,
   getLogOther,
+  getRejectReasonText,
   isViolationFeeLog,
   logTokenName,
   renderAuditContent,
@@ -120,6 +121,12 @@ function buildDetailSegments(
   usageSchema?: BillingUsageSchema
 ): DetailSegment[] {
   const segments = buildTypeDetailSegments(log, other, t, language, usageSchema)
+  // Why a billed answer has no output or stopped early comes before its price,
+  // so the owner sees it without opening the details.
+  const rejectReason = log.type === 2 ? getRejectReasonText(other, t) : null
+  const rejectSegments: DetailSegment[] = rejectReason
+    ? [{ text: rejectReason.label, danger: true }]
+    : []
   const adminSegments: DetailSegment[] = []
   // Quota saturation is a rare, admin-only anomaly marker; surface it first
   // and in danger styling so it stands out on the related billing log. The
@@ -128,7 +135,7 @@ function buildDetailSegments(
   if (isAdmin && other?.admin_info?.quota_saturation) {
     adminSegments.push({ text: t('Quota clamped'), danger: true })
   }
-  return [...adminSegments, ...segments]
+  return [...rejectSegments, ...adminSegments, ...segments]
 }
 
 function buildTypeDetailSegments(

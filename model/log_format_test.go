@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -197,6 +198,92 @@ func TestLegacyRejectReasonHandlesNullAdminInfo(t *testing.T) {
 	adminInfo, ok := parsed["admin_info"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "legacy-value", adminInfo["reject_reason"])
+}
+
+// The owner of a log is told why its answer has no output or stopped early by
+// one code derived from the raw reject reason, for rows stored before the code
+// existed too. The raw reason may hold any text (another vendor's code, the
+// site's own policy, a channel name) and never leaves admin_info.
+func TestRejectCodeIsDerivedFromTheRawRejectReason(t *testing.T) {
+	formatters := map[string]func([]*Log){
+		"user":  func(logs []*Log) { formatUserLogs(logs, 0) },
+		"admin": FormatAdminLogs,
+		"root":  FormatRootLogs,
+	}
+	scoped := func(reason string) map[string]any {
+		return map[string]any{
+			"model_price":  0.3,
+			"channel_name": "secret-channel",
+			"admin_info":   map[string]any{"use_channel": []int{9041}, "reject_reason": reason},
+		}
+	}
+	with := func(other map[string]any, key string, value any) map[string]any {
+		other[key] = value
+		return other
+	}
+	for _, tc := range []struct {
+		name  string
+		other map[string]any
+		want  string
+	}{
+		{"claude refusal", scoped("claude_stop_reason=refusal"), "refusal"},
+		{"openai content filter", scoped("openai_finish_reason=content_filter"), "content_filter"},
+		{"gemini finish reason", scoped("gemini_finish_reason=PROHIBITED_CONTENT"), "content_filter"},
+		{"gemini blocked prompt", scoped("gemini_block_reason=OTHER"), "prompt_blocked"},
+		{"gemini without candidates", scoped("gemini_empty_candidates"), "empty_answer"},
+		{"legacy top-level reason", map[string]any{"model_price": 0.3, "reject_reason": "claude_stop_reason=refusal"}, "refusal"},
+		{"scoped reason wins over the legacy one", with(scoped("secret policy text"), "reject_reason", "claude_stop_reason=refusal"), ""},
+		{"free text", scoped("secret policy text"), ""},
+		{"text around a known reason", scoped("secret-channel said claude_stop_reason=refusal"), ""},
+		{"stored code without a reason", map[string]any{"model_price": 0.3, "reject_code": "secret stored code"}, ""},
+		{"stored code against the reason", with(scoped("claude_stop_reason=refusal"), "reject_code", "secret stored code"), "refusal"},
+		{"stored code with an unknown reason", with(scoped("secret policy text"), "reject_code", "refusal"), ""},
+	} {
+		for role, format := range formatters {
+			t.Run(tc.name+"/"+role, func(t *testing.T) {
+				logs := []*Log{{Type: LogTypeConsume, Other: common.MapToJsonStr(tc.other)}}
+
+				format(logs)
+
+				parsed, err := common.StrToMap(logs[0].Other)
+				require.NoError(t, err)
+				assert.Equal(t, 0.3, parsed["model_price"])
+				if tc.want == "" {
+					assert.NotContains(t, parsed, "reject_code")
+				} else {
+					assert.Equal(t, tc.want, parsed["reject_code"])
+				}
+				if role != "user" {
+					if stored, ok := tc.other["admin_info"].(map[string]any); ok {
+						adminInfo, ok := parsed["admin_info"].(map[string]any)
+						require.True(t, ok)
+						assert.Equal(t, stored["reject_reason"], adminInfo["reject_reason"], "administrators keep the raw reason")
+					}
+					return
+				}
+				assert.NotContains(t, parsed, "admin_info")
+				assert.NotContains(t, parsed, "reject_reason")
+				assert.NotContains(t, parsed, "channel_name")
+				assert.NotContains(t, logs[0].Other, "secret")
+				assert.NotContains(t, logs[0].Other, "9041")
+				if raw, ok := tc.other["admin_info"].(map[string]any); ok {
+					assert.NotContains(t, logs[0].Other, raw["reject_reason"])
+				}
+			})
+		}
+	}
+
+	t.Run("large integers", func(t *testing.T) {
+		const other = `{"public_id":9007199254740993,"admin_info":{"admin_id":9007199254740995,"reject_reason":"claude_stop_reason=refusal"},"root_info":{"generation":18446744073709551615}}`
+		for role, format := range formatters {
+			logs := []*Log{{Other: other}}
+			format(logs)
+			assert.Contains(t, logs[0].Other, `"public_id":9007199254740993`, role)
+			assert.Contains(t, logs[0].Other, `"reject_code":"refusal"`, role)
+			assert.Equal(t, role != "user", strings.Contains(logs[0].Other, `"admin_id":9007199254740995`), role)
+			assert.Equal(t, role == "root", strings.Contains(logs[0].Other, `"generation":18446744073709551615`), role)
+		}
+	})
 }
 
 func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {

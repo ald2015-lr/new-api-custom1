@@ -231,7 +231,7 @@ export interface LogOtherData {
       original: number
       clamped: number
     }
-    // Reject / intercept reason (admin only)
+    // Raw reject / intercept reason (admin only); reject_code is the public part
     reject_reason?: string
     // The upstream's own balance error that the channel hid from the user
     // behind its message (error logs, admin only).
@@ -276,6 +276,9 @@ export interface LogOtherData {
   user_agent?: string
   request_path?: string
   request_conversion?: string[]
+  // Why the answer has no output or stopped early, derived by the backend from
+  // the raw reason: refusal, content_filter, prompt_blocked or empty_answer.
+  reject_code?: string
   ws?: boolean
   audio?: boolean
   audio_input?: number

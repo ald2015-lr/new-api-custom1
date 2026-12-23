@@ -2475,6 +2475,7 @@ func TestBuildUsageObservation(t *testing.T) {
 		}, want: func(s *relaycommon.UsageObservation) { s.RequestIDClass = "request-id:req_:b62:29" }},
 
 		{name: "content filter", setup: rejected("openai_finish_reason=content_filter"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedContentFilter }},
+		{name: "gemini content filter", setup: rejected("gemini_finish_reason=SAFETY"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedContentFilter }},
 		{name: "refusal", setup: rejected("claude_stop_reason=refusal"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedRefusal }},
 		{name: "blocked", setup: rejected("gemini_block_reason=SAFETY"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedBlocked }},
 		{name: "other rejection", setup: rejected("gemini_empty_candidates"), want: func(s *relaycommon.UsageObservation) { s.Outcome = relaycommon.UsageOutcomeRejectedOther }},

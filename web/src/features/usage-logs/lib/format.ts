@@ -642,6 +642,49 @@ export function renderLogContent(
 }
 
 /**
+ * Why a log's answer has no output or stopped early, in the viewer's language:
+ * a short label for the log list and the export, and an explanation with what
+ * to do next for the details. Null when the log has no known reason.
+ */
+export function getRejectReasonText(
+  other: LogOtherData | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): { label: string; explanation: string } | null {
+  switch (other?.reject_code) {
+    case 'refusal':
+      return {
+        label: t('The model refused'),
+        explanation: t(
+          "This request triggered the model provider's safety restrictions and the model refused to answer, so there is no output or the answer stopped partway. This is not a network or connection problem. Sending the same request again will usually be refused too, so change the prompt or the conversation before you try again."
+        ),
+      }
+    case 'content_filter':
+      return {
+        label: t('Blocked by the content filter'),
+        explanation: t(
+          "The model provider's content filter blocked this answer, so there is no output or the answer stopped partway. This is not a network or connection problem. Sending the same request again will usually be blocked too, so change the prompt or the conversation before you try again."
+        ),
+      }
+    case 'prompt_blocked':
+      return {
+        label: t('Prompt blocked'),
+        explanation: t(
+          "The prompt triggered the model provider's safety restrictions, so the model did not start to answer. This is not a network or connection problem. Sending the same request again will usually be blocked too, so change the prompt or the conversation before you try again."
+        ),
+      }
+    case 'empty_answer':
+      return {
+        label: t('The model returned an empty answer'),
+        explanation: t(
+          'The model returned no content. You can try again. If it keeps happening, use another model.'
+        ),
+      }
+    default:
+      return null
+  }
+}
+
+/**
  * The token name to show for a log. A log written without a token, such as a
  * channel test, carries a name the gateway stored as an English source key.
  */

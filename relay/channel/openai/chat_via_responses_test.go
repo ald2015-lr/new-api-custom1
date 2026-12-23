@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -321,6 +322,59 @@ func TestOaiChatToResponsesStreamHandlerRestoresCodexCustomToolCall(t *testing.T
 		`event: response.completed`,
 		`"type":"custom_tool_call"`,
 	)
+}
+
+// An answer the upstream's content filter withheld or cut is billed like any
+// other, so the usage log has to say why it ended: every handler of an OpenAI
+// chat or Responses answer records the reason, and none for another ending.
+func TestContentFilterReasonIsRecordedForTheUsageLog(t *testing.T) {
+	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
+	gin.SetMode(gin.TestMode)
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		constant.StreamingTimeout = oldTimeout
+	})
+
+	chat := `{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"hel"},"finish_reason":"%s"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`
+	chatStream := `data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","model":"gpt-test","choices":[{"index":0,"delta":{},"finish_reason":"%s"}]}` + "\n\ndata: [DONE]\n\n"
+	responses := `{"id":"resp_1","object":"response","model":"gpt-test","status":"incomplete","incomplete_details":{"reason":"%s"},"output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`
+	responsesStream := `data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-test","status":"in_progress"}}` + "\n\n" +
+		`data: {"type":"response.incomplete","response":` + responses + "}\n\n"
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		other  string // the ending of an answer that ran into its token limit
+		stream bool
+		handle func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	}{
+		{"chat", chat, "length", false, OpenaiHandler},
+		{"chat stream", chatStream, "length", true, OaiStreamHandler},
+		{"chat to responses", chat, "length", false, OaiChatToResponsesHandler},
+		{"chat to responses stream", chatStream, "length", true, OaiChatToResponsesStreamHandler},
+		{"responses", responses, "max_output_tokens", false, OaiResponsesHandler},
+		{"responses stream", responsesStream, "max_output_tokens", true, OaiResponsesStreamHandler},
+		{"responses to chat", responses, "max_output_tokens", false, OaiResponsesToChatHandler},
+		{"responses to chat buffered", responsesStream, "max_output_tokens", false, OaiResponsesToChatBufferedStreamHandler},
+		{"responses to chat stream", responsesStream, "max_output_tokens", true, OaiResponsesToChatStreamHandler},
+	} {
+		for ending, wantReason := range map[string]string{
+			"content_filter": "openai_finish_reason=content_filter",
+			tc.other:         "",
+		} {
+			t.Run(tc.name+"/"+ending, func(t *testing.T) {
+				c, _, resp, info := newResponsesChatTestContext(t, fmt.Sprintf(tc.body, ending), tc.stream)
+
+				usage, err := tc.handle(c, info, resp)
+
+				require.Nil(t, err)
+				require.NotNil(t, usage)
+				assert.Equal(t, wantReason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
+			})
+		}
+	}
 }
 
 func requireOrderedSubstrings(t *testing.T, s string, parts ...string) {

@@ -328,6 +328,37 @@ test('quota saturation remains first and only billing adds to the counter', () =
 })
 
 test.each([true, false])(
+  'the reason of a refused answer comes before its price, admin=%s',
+  async (isAdmin) => {
+    const preview = renderPreview(
+      {
+        model_price: 0.3,
+        reject_code: 'refusal',
+        admin_info: { reject_reason: 'claude_stop_reason=refusal' },
+      },
+      isAdmin
+    )
+
+    expect(preview.textContent).toBe('The model refused+1')
+    expect(within(preview).getByText(/The model refused/)).toHaveClass(
+      'text-red-600'
+    )
+    fireEvent.click(preview)
+    const dialog = within(await screen.findByRole('dialog'))
+    expect(dialog.getByText('Reject Reason')).toBeVisible()
+    expect(dialog.getAllByText(/\$0\.3/).length).toBeGreaterThan(0)
+  }
+)
+
+test('a reason without a public code stays out of the preview', () => {
+  const preview = renderPreview({
+    model_price: 0.3,
+    admin_info: { reject_reason: 'secret policy text' },
+  })
+  expect(preview.textContent).toBe('Per-call · $0.3')
+})
+
+test.each([true, false])(
   'plugin information in the opened dialog respects admin=%s',
   async (isAdmin) => {
     const preview = renderPreview(

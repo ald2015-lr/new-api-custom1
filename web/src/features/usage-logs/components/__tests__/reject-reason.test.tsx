@@ -87,7 +87,54 @@ afterEach(() => {
   queryClients.length = 0
 })
 
+// The backend sends every viewer the public code and keeps the raw reason in
+// admin_info. The fixture keeps admin_info for users too, so the dialog's own
+// check is what hides it.
+const REFUSED: LogOtherData = {
+  reject_code: 'refusal',
+  admin_info: {
+    reject_reason: 'claude_stop_reason=refusal',
+    use_channel: [9041],
+  },
+}
+
 describe('usage log reject reason', () => {
+  test.each([
+    ['refusal', /the model refused to answer/],
+    ['content_filter', /content filter blocked this answer/],
+    ['prompt_blocked', /the model did not start to answer/],
+    ['empty_answer', /^The model returned no content\./],
+  ])('explains %s to the log owner', (code, explanation) => {
+    renderDetails(false, { reject_code: code })
+
+    expect(screen.getByText('Reject Reason')).toBeInTheDocument()
+    expect(screen.getByText(explanation)).toBeInTheDocument()
+  })
+
+  test('keeps the raw reason and the channel from the log owner', () => {
+    renderDetails(false, REFUSED)
+
+    expect(screen.getByText('Reject Reason')).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).not.toHaveTextContent(
+      /claude|refusal|9041|Channel|Original value/
+    )
+  })
+
+  test('shows administrators the raw reason under the explanation', () => {
+    renderDetails(true, REFUSED)
+
+    expect(screen.getByText(/the model refused to answer/)).toBeInTheDocument()
+    expect(screen.getByText('Original value')).toBeInTheDocument()
+    expect(screen.getByText('claude_stop_reason=refusal')).toBeInTheDocument()
+  })
+
+  test('shows no reason to the log owner for a code it does not know', () => {
+    renderDetails(false, { reject_code: 'new_vendor_code' })
+
+    expect(screen.queryByText('Reject Reason')).toBeNull()
+    expect(screen.queryByText(/new_vendor_code/)).toBeNull()
+  })
+
   test('shows the nested admin reject reason to admins', () => {
     renderDetails(true)
 

@@ -56,6 +56,7 @@ func TestLogOtherRejectsSensitivePublicFields(t *testing.T) {
 		"channel_name",
 		"channel_type",
 		"reject_reason",
+		"reject_code",
 	} {
 		assert.False(t, other.SetPublic(key, "must-not-leak"), key)
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -36,6 +37,12 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	info.ObserveResponseModel(chatResp.Model)
+	for _, choice := range chatResp.Choices {
+		if choice.FinishReason == constant.FinishReasonContentFilter {
+			noteContentFilter(c)
+			break
+		}
+	}
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
 	}
@@ -160,6 +167,9 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			// A finish_reason ends the answer, with or without [DONE], as on
 			// the chat completions path.
 			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				if *choice.FinishReason == constant.FinishReasonContentFilter {
+					noteContentFilter(c)
+				}
 				info.StreamStatus.MarkCompleted()
 			}
 		}
