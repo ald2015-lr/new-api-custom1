@@ -104,7 +104,7 @@ function stubMeasuredWidth(width: number) {
   } as DOMRect)
 }
 
-/** The bars of a strip, oldest first, split by whether they had requests. */
+/** The bars of a strip, oldest first, split by whether they are grey. */
 function stripBars(strip: HTMLElement) {
   const bars = [...strip.querySelectorAll('span[aria-hidden]')]
   return {
@@ -494,6 +494,95 @@ describe('card status strip', () => {
     ).toHaveTextContent('—')
   })
 
+  it('draws periods without requests green when the site chose so, still titled as without requests', () => {
+    stubMeasuredWidth(313)
+    render(
+      withStatusWindow(
+        { idleColor: 'green' },
+        <ModelPerfBadge perf={pipePerf()} />
+      )
+    )
+
+    const { bars, grey } = stripBars(
+      screen.getByRole('img', { name: 'Success rate' })
+    )
+    expect(bars).toHaveLength(36)
+    expect(grey).toHaveLength(0)
+    expect(bars[1]).toHaveClass('bg-emerald-500')
+    expect(bars[1].getAttribute('title')).toMatch(/ · no requests$/)
+    // Failures keep their colours.
+    expect(
+      bars.filter((bar) => !bar.classList.contains('bg-emerald-500'))
+    ).toHaveLength(2)
+    expect(
+      screen.getByText('Status').closest('dt')?.getAttribute('title')
+    ).toContain('bars without requests are green too.')
+  })
+
+  it.each([
+    {
+      idleColor: 'green',
+      compact: false,
+      bars: 36,
+      className: 'bg-emerald-500',
+    },
+    {
+      idleColor: 'green',
+      compact: true,
+      bars: 18,
+      className: 'bg-emerald-500',
+    },
+    {
+      idleColor: 'gray',
+      compact: false,
+      bars: 36,
+      className: 'bg-muted-foreground/30',
+    },
+    {
+      idleColor: 'gray',
+      compact: true,
+      bars: 18,
+      className: 'bg-muted-foreground/30',
+    },
+  ] as const)(
+    'fills the strip of a model without any requests with $idleColor bars, compact: $compact, and claims no rate',
+    (testCase) => {
+      stubMeasuredWidth(313)
+      render(
+        withStatusWindow(
+          {
+            hours: 6,
+            bucketSeconds: 300,
+            windowEnd: WINDOW_END,
+            idleColor: testCase.idleColor,
+          },
+          <ModelPerfBadge perf={undefined} compact={testCase.compact} />
+        )
+      )
+
+      const { bars } = stripBars(
+        screen.getByRole('img', { name: 'No performance data available' })
+      )
+      expect(bars).toHaveLength(testCase.bars)
+      bars.forEach((bar) => expect(bar).toHaveClass(testCase.className))
+      expect(screen.getByText('—')).toBeVisible()
+      expect(screen.queryByText(/%/)).not.toBeInTheDocument()
+    }
+  )
+
+  it('keeps the loading placeholder while a summary is pending, whatever the colour', () => {
+    render(
+      withStatusWindow(
+        { pending: true, idleColor: 'green' },
+        <ModelPerfBadge perf={undefined} />
+      )
+    )
+
+    expect(
+      stripBars(screen.getByRole('img', { name: 'Loading' })).bars
+    ).toHaveLength(0)
+  })
+
   it('reserves the width of usual numbers while they load, so nothing moves when they arrive', () => {
     const view = render(
       withStatusWindow({ pending: true }, <ModelPerfBadge perf={undefined} />)
@@ -657,6 +746,22 @@ describe('drawer group sparkline', () => {
       /^12\/22, 05:00\sAM – 06:00\sAM · no requests$/
     )
     expect(within(view.container).getByText('99.80%')).toBeVisible()
+  })
+
+  it('draws the hours without requests green when the site chose so', () => {
+    stubMeasuredWidth(190)
+    render(
+      <UptimeSparkline
+        series={uptimePoints()}
+        windowEnd={WINDOW_END}
+        idleColor='green'
+      />
+    )
+
+    const { bars, grey } = stripBars(screen.getByRole('img'))
+    expect(grey).toHaveLength(0)
+    expect(bars[0]).toHaveClass('bg-emerald-500')
+    expect(bars[0].getAttribute('title')).toMatch(/ · no requests$/)
   })
 
   it('names the strip in the interface language, with the 24 hours it covers', async () => {

@@ -25,6 +25,7 @@ import {
   formatUptimePct,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
+import type { IdleStatusColor } from '@/features/performance-metrics/types'
 import { toIntlLocale } from '@/i18n/languages'
 import { cn } from '@/lib/utils'
 
@@ -43,8 +44,9 @@ import { StatusBars } from './status-strip'
 //
 // The drawer's 24 hours as a row of bars like the card status strip: 24 bars
 // of an hour, or 12 of two hours in a narrow cell, each the average success
-// rate of the points in it, grey without any; hovering a bar shows its time
-// range and rate. The overall rate follows the bars.
+// rate of the points in it, green or grey without any (as the site chose);
+// hovering a bar shows its time range and rate. The overall rate follows the
+// bars.
 
 /** The drawer reads 24 hours: points merge into hours, 24 of them. */
 const DRAWER_HOURS = 24
@@ -64,6 +66,8 @@ type UptimeSparklineProps = {
    * Defaults to the newest point.
    */
   windowEnd?: number
+  /** The colour of hours without requests, as the metrics report it. */
+  idleColor?: IdleStatusColor
 }
 
 export function UptimeSparkline(props: UptimeSparklineProps) {
@@ -121,7 +125,11 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
           rate: formatUptimePct(overall),
         })}
       >
-        <StatusBars slots={slots} title={barTitle} />
+        <StatusBars
+          slots={slots}
+          title={barTitle}
+          idleColor={props.idleColor}
+        />
       </div>
       {showOverall && (
         <span

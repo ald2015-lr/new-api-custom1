@@ -52,8 +52,13 @@ export type PerformanceMetricsData = {
     groups: PerformanceGroup[]
     /** Size of one series point in seconds (60, 300 or 3600); older servers omit it. */
     bucket_seconds?: number
+    /** See PerfSummaryAllData. */
+    idle_status_color?: IdleStatusColor
   }
 }
+
+/** The colour of the status bars' periods without requests. */
+export type IdleStatusColor = 'green' | 'gray'
 
 export type SuccessRatePoint = { ts: number; success_rate: number }
 
@@ -86,6 +91,11 @@ export type PerfSummaryAllData = {
     status_point_seconds?: number
     /** Status points the window holds (at most 72); older servers omit it. */
     status_point_count?: number
+    /**
+     * The colour of the periods without requests. Omitted while the server
+     * collects no metrics, and by older servers.
+     */
+    idle_status_color?: IdleStatusColor
     /**
      * The database takes model names that differ only in case or trailing
      * spaces for one name: `models` lists the spellings it stored, and any

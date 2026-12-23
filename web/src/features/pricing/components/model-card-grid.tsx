@@ -167,6 +167,7 @@ export const ModelCardGrid = memo(function ModelCardGrid(
       pointSeconds: summary?.status_point_seconds,
       pointCount: summary?.status_point_count,
       windowEnd: summary?.window_end,
+      idleColor: summary?.idle_status_color,
       pending: props.perfPending === true,
     }),
     [summary, props.perfPending]

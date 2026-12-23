@@ -236,6 +236,7 @@ func Query(params QueryParams) (QueryResult, error) {
 	result := buildQueryResult(params.Model, merged)
 	result.WindowStart, result.WindowEnd = startTs, endTs
 	result.BucketSeconds = perf_metrics_setting.GetBucketSeconds()
+	result.IdleStatusColor = perf_metrics_setting.GetIdleStatusColor()
 	return result, nil
 }
 

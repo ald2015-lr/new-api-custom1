@@ -68,6 +68,7 @@ const monitoringSchema = z.object({
       168,
       'Status bar time range must be an integer between 1 and 168 hours'
     ),
+    idle_status_gray: z.boolean(),
   }),
 })
 
@@ -80,6 +81,7 @@ type FlatMonitoringDefaults = {
   'perf_metrics_setting.bucket_time': 'minute' | '5min' | 'hour'
   'perf_metrics_setting.retention_days': number
   'perf_metrics_setting.status_window_hours': number
+  'perf_metrics_setting.idle_status_gray': boolean
 }
 
 type MonitoringSettingsSectionProps = {
@@ -95,6 +97,7 @@ const buildFormDefaults = (
     bucket_time: defaults['perf_metrics_setting.bucket_time'],
     retention_days: defaults['perf_metrics_setting.retention_days'],
     status_window_hours: defaults['perf_metrics_setting.status_window_hours'],
+    idle_status_gray: defaults['perf_metrics_setting.idle_status_gray'],
   },
 })
 
@@ -110,6 +113,8 @@ const normalizeDefaults = (
     defaults['perf_metrics_setting.retention_days'],
   'perf_metrics_setting.status_window_hours':
     defaults['perf_metrics_setting.status_window_hours'],
+  'perf_metrics_setting.idle_status_gray':
+    defaults['perf_metrics_setting.idle_status_gray'],
 })
 
 const normalizeFormValues = (
@@ -123,6 +128,8 @@ const normalizeFormValues = (
     values.perf_metrics_setting.retention_days,
   'perf_metrics_setting.status_window_hours':
     values.perf_metrics_setting.status_window_hours,
+  'perf_metrics_setting.idle_status_gray':
+    values.perf_metrics_setting.idle_status_gray,
 })
 
 export function MonitoringSettingsSection({
@@ -201,7 +208,7 @@ export function MonitoringSettingsSection({
             )}
           </p>
 
-          <div className='grid grid-cols-1 gap-4 md:grid-cols-3 xl:grid-cols-5'>
+          <div className='grid grid-cols-1 gap-4 md:grid-cols-3'>
             <FormField
               control={form.control}
               name='perf_metrics_setting.enabled'
@@ -325,6 +332,31 @@ export function MonitoringSettingsSection({
                   </FormDescription>
                   <FormMessage />
                 </FormItem>
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='perf_metrics_setting.idle_status_gray'
+              render={({ field }) => (
+                <SettingsSwitchItem>
+                  <SettingsSwitchContent>
+                    <FormLabel>
+                      {t('Show periods without requests in gray')}
+                    </FormLabel>
+                    <FormDescription>
+                      {t(
+                        'When off, status bar periods without requests are green, also for models without any requests. Failed requests keep their own colors either way.'
+                      )}
+                    </FormDescription>
+                  </SettingsSwitchContent>
+                  <FormControl>
+                    <Switch
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                      disabled={!perfMetricsEnabled}
+                    />
+                  </FormControl>
+                </SettingsSwitchItem>
               )}
             />
           </div>

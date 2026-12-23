@@ -151,14 +151,21 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
   let statusLabel = t('No performance data available')
   if (pending) statusLabel = t('Loading')
   else if (hasStatus) statusLabel = t('Success rate')
-  const statusHelp = t(
-    'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.',
-    {
-      hours: grid.hours,
-      duration: formatStatusDuration(t, layout.slotSeconds),
-      period: formatStatusDuration(t, grid.pointSeconds),
-    }
-  )
+  const helpValues = {
+    hours: grid.hours,
+    duration: formatStatusDuration(t, layout.slotSeconds),
+    period: formatStatusDuration(t, grid.pointSeconds),
+  }
+  const statusHelp =
+    statusWindow.idleColor === 'green'
+      ? t(
+          'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; bars without requests are green too. The newest bar includes the current period.',
+          helpValues
+        )
+      : t(
+          'Success rate over the last {{hours}} h. Upstream rejections (such as 400 errors) count as successful calls; slowness alone is not a failure. Each bar covers {{duration}} and shows the average success rate of its {{period}} periods with requests; grey bars had no requests. The newest bar includes the current period.',
+          helpValues
+        )
 
   const successRateText = hasSuccessRate ? `${successRate.toFixed(2)}%` : '—'
   const latencyValue = latencyText === '—' ? '—s' : latencyText
@@ -168,8 +175,16 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
     statusContent = (
       <Skeleton className='bg-muted-foreground/20 size-full rounded-xs' />
     )
-  } else if (hasStatus) {
-    statusContent = <StatusBars slots={slots} title={barTitle} />
+  } else if (hasStatus || statusWindow.idleColor != null) {
+    // A model without requests gets bars as well once the summary names their
+    // colour; the dash is left for when nothing is known.
+    statusContent = (
+      <StatusBars
+        slots={slots}
+        title={barTitle}
+        idleColor={statusWindow.idleColor}
+      />
+    )
   }
   // The strip spans the whole status window: its bars stretch to the width
   // of the column; inline-size containment keeps them from widening it.

@@ -15,7 +15,16 @@ type PerfMetricsSetting struct {
 	// StatusWindowHours is how many recent hours the model square's status
 	// bars and their success rate cover.
 	StatusWindowHours int `json:"status_window_hours"`
+	// IdleStatusGray draws the periods without requests of the model square's
+	// status bars gray; otherwise they are green.
+	IdleStatusGray bool `json:"idle_status_gray"`
 }
+
+// The colours of a period without requests, as the status answers name them.
+const (
+	IdleStatusColorGreen = "green"
+	IdleStatusColorGray  = "gray"
+)
 
 const (
 	DefaultStatusWindowHours = 6
@@ -70,6 +79,19 @@ func GetStatusWindowHours() int {
 		return DefaultStatusWindowHours
 	}
 	return hours
+}
+
+// GetIdleStatusColor is the colour of the periods without requests. It is
+// empty while no metrics are collected: a period without samples then says
+// nothing about requests, so clients leave it unmarked.
+func GetIdleStatusColor() string {
+	if !perfMetricsSetting.Enabled {
+		return ""
+	}
+	if perfMetricsSetting.IdleStatusGray {
+		return IdleStatusColorGray
+	}
+	return IdleStatusColorGreen
 }
 
 // ParseStatusWindowHours reads a status window saved from the settings page:
