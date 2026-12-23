@@ -924,7 +924,12 @@ export function DetailsDialog(props: DetailsDialogProps) {
         {(rejectReason || rawRejectReason) && (
           <DetailSection
             icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
-            label={t('Reject Reason')}
+            label={
+              // Nothing was refused when the answer came back empty.
+              other?.reject_code === 'empty_answer'
+                ? t('Reason')
+                : t('Reject Reason')
+            }
             variant='danger'
           >
             <p className='text-xs wrap-break-word'>

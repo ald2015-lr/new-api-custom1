@@ -100,16 +100,24 @@ const REFUSED: LogOtherData = {
 
 describe('usage log reject reason', () => {
   test.each([
-    ['refusal', /the model refused to answer/],
-    ['content_filter', /content filter blocked this answer/],
-    ['prompt_blocked', /the model did not start to answer/],
-    ['empty_answer', /^The model returned no content\./],
-  ])('explains %s to the log owner', (code, explanation) => {
-    renderDetails(false, { reject_code: code })
+    ['refusal', 'Reject Reason', /the model refused to answer/],
+    ['content_filter', 'Reject Reason', /content filter blocked this answer/],
+    ['prompt_blocked', 'Reject Reason', /the model did not start to answer/],
+    // Nothing was refused, so the heading does not say so.
+    ['empty_answer', 'Reason', /^The model returned no content\./],
+  ])(
+    'explains %s to the log owner under "%s"',
+    (code, heading, explanation) => {
+      renderDetails(false, { reject_code: code })
 
-    expect(screen.getByText('Reject Reason')).toBeInTheDocument()
-    expect(screen.getByText(explanation)).toBeInTheDocument()
-  })
+      // red-500 on the dialog's background is below the 4.5:1 contrast minimum
+      expect(screen.getByText(heading)).toHaveClass(
+        'text-red-600',
+        'dark:text-red-400'
+      )
+      expect(screen.getByText(explanation)).toBeInTheDocument()
+    }
+  )
 
   test('keeps the raw reason and the channel from the log owner', () => {
     renderDetails(false, REFUSED)
