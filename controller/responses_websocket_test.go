@@ -906,7 +906,12 @@ func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, o
 					return
 				}
 			}
-			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","model":"ws-billing","output":[],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, index)
+			// The second answer asks the client to run a tool.
+			output := ""
+			if index == 2 {
+				output = `{"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"apply_patch","input":"x"}`
+			}
+			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","status":"completed","model":"ws-billing","output":[%s],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, index, output)
 			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal))) {
 				return
 			}
@@ -916,7 +921,7 @@ func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, o
 
 	for index, payload := range []string{
 		`{"type":"response.create","model":"ws-billing","input":"first","service_tier":"default"}`,
-		`{"type":"response.create","model":"ws-billing","input":"second","previous_response_id":"resp_1","service_tier":"priority"}`,
+		`{"type":"response.create","model":"ws-billing","input":[{"type":"custom_tool_call_output","call_id":"call_0","output":"ok"}],"previous_response_id":"resp_1","service_tier":"priority"}`,
 	} {
 		require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(payload)))
 		require.NoError(t, client.SetReadDeadline(time.Now().Add(3*time.Second)))
@@ -988,6 +993,10 @@ func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, o
 		}
 		assert.Contains(t, decisions, wantDecision, "request %d policy events: %v", index, decisions)
 	}
+	// The history before resp_1 is upstream's, so the log cannot say which
+	// request of the question the second one is.
+	assert.NotContains(t, logs[0].Other, "tool_use")
+	assert.Contains(t, logs[1].Other, `"tool_use":{"calls":1,"results":1}`)
 	require.NoError(t, model.DB.First(token, token.Id).Error)
 	require.NoError(t, model.DB.First(user, user.Id).Error)
 	assert.Zero(t, token.RemainQuota)

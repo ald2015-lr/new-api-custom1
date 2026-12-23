@@ -35,6 +35,7 @@ import type {
   GetLogStatsResponse,
   GetMidjourneyLogsParams,
   GetTaskLogsParams,
+  RejectTexts,
   TaskArtifactsResponse,
   UserInfo,
 } from './types'
@@ -121,13 +122,14 @@ export const getUserLogStats = (
 /**
  * Stream the logs matching params, newest first. The server sends one JSON
  * log per line and ends with an API response object; a stream that ends
- * without a successful one is a failed export. Resolves with the log count.
+ * without a successful one is a failed export. Resolves with the log count and
+ * the administrator's texts for reject codes, if any.
  */
 export async function exportLogs(
   params: GetLogsParams,
   isAdmin: boolean,
   options: { signal: AbortSignal; onLog: (log: UsageLog) => void }
-): Promise<number> {
+): Promise<{ count: number; rejectTexts?: RejectTexts }> {
   const queryParams = buildQueryParams(
     params as unknown as Record<string, unknown>
   )
@@ -158,7 +160,10 @@ export async function exportLogs(
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  let result: { success?: unknown; data?: { count?: number } } | null = null
+  let result: {
+    success?: unknown
+    data?: { count?: number; reject_texts?: RejectTexts }
+  } | null = null
   for (;;) {
     const { done, value } = await reader.read()
     buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
@@ -180,7 +185,10 @@ export async function exportLogs(
   if (result?.success !== true) {
     throw createServerError(result)
   }
-  return result.data?.count ?? 0
+  return {
+    count: result.data?.count ?? 0,
+    rejectTexts: result.data?.reject_texts,
+  }
 }
 
 export async function getUserInfo(

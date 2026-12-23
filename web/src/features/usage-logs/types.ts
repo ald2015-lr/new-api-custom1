@@ -279,6 +279,17 @@ export interface LogOtherData {
   // Why the answer has no output or stopped early, derived by the backend from
   // the raw reason: refusal, content_filter, prompt_blocked or empty_answer.
   reject_code?: string
+  // This request's part in a chain of tool calls, each member only when it is
+  // not zero: tools the answer asks the client to run, tool results the request
+  // brings back, and which request of the same question it is.
+  tool_use?: {
+    calls?: number
+    results?: number
+    step?: number
+  }
+  // What the client sent this request for by itself, beside the user's
+  // questions: title, tags, follow_up or summary. Never beside tool_use.
+  client_task?: string
   ws?: boolean
   audio?: boolean
   audio_input?: number
@@ -542,6 +553,14 @@ export interface GetLogsParams {
   upstream_request_id?: string
 }
 
+/**
+ * The texts an administrator set for reject codes. A missing field keeps the
+ * default text of getRejectReasonText.
+ */
+export type RejectTexts = Partial<
+  Record<string, { label?: string; explanation?: string }>
+>
+
 export interface GetLogsResponse {
   success: boolean
   message?: string
@@ -550,6 +569,8 @@ export interface GetLogsResponse {
     total: number
     /** Usage logs only: counting stopped at total and more logs match. */
     total_capped?: boolean
+    /** Usage logs only: left out while the administrator set none. */
+    reject_texts?: RejectTexts
     page: number
     page_size: number
   }

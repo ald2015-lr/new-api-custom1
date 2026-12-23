@@ -53,6 +53,12 @@ import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import { HistoryLogCleanup } from './history-log-cleanup'
+import {
+  parseRejectTexts,
+  rejectTextsSchema,
+  serializeRejectTexts,
+} from './reject-texts'
+import { RejectTextsFields } from './reject-texts-fields'
 import { ServerLogFiles } from './server-log-files'
 
 const logSettingsSchema = z.object({
@@ -61,6 +67,7 @@ const logSettingsSchema = z.object({
   log_setting: z.object({
     user_export_enabled: z.boolean(),
     max_range_days: z.number().int().min(1),
+    reject_texts: rejectTextsSchema,
   }),
   system_task_setting: z.object({
     retention_days: z.number().int().min(1),
@@ -75,6 +82,7 @@ type LogSettingsSectionProps = {
     LogResponseModelEnabled: boolean
     'log_setting.user_export_enabled': boolean
     'log_setting.max_range_days': number
+    'log_setting.reject_texts': string
     'system_task_setting.retention_days': number
   }
 }
@@ -107,6 +115,9 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
         user_export_enabled:
           props.defaultValues['log_setting.user_export_enabled'],
         max_range_days: props.defaultValues['log_setting.max_range_days'],
+        reject_texts: parseRejectTexts(
+          props.defaultValues['log_setting.reject_texts']
+        ),
       },
       system_task_setting: {
         retention_days:
@@ -123,6 +134,18 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
   useResetForm(form, formDefaults)
 
   const onSubmit = async (values: LogSettingsFormValues) => {
+    // First: the first saved option reloads the form, and these texts are the
+    // most to type again if a later save fails.
+    const rejectTexts = serializeRejectTexts(values.log_setting.reject_texts)
+    if (
+      rejectTexts !==
+      serializeRejectTexts(formDefaults.log_setting.reject_texts)
+    ) {
+      await updateOption.mutateAsync({
+        key: 'log_setting.reject_texts',
+        value: rejectTexts,
+      })
+    }
     const changes = [
       ['LogConsumeEnabled', values.LogConsumeEnabled],
       ['LogResponseModelEnabled', values.LogResponseModelEnabled],
@@ -268,6 +291,10 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
               />
             </SettingsFormGrid>
           </div>
+
+          <Separator />
+
+          <RejectTextsFields />
 
           <Separator />
 

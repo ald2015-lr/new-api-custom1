@@ -31,7 +31,7 @@ import {
 import { translateServerText } from '@/lib/server-error-message'
 
 import type { UsageLog } from '../data/schema'
-import type { LogOtherData } from '../types'
+import type { LogOtherData, RejectTexts } from '../types'
 import { authAuditTypedValue, authAuditValueLabel } from './auth-audit'
 import { buildQuotaAuditOperation } from './quota-audit-operation'
 
@@ -642,41 +642,128 @@ export function renderLogContent(
 }
 
 /**
- * Why a log's answer has no output or stopped early, in the viewer's language:
- * a short label for the log list and the export, and an explanation with what
- * to do next for the details. Null when the log has no known reason.
+ * Why a log's answer has no output or stopped early: a short label for the log
+ * list and the export, and an explanation for the details. A text the
+ * administrator set is shown as written; the others are in the viewer's
+ * language and name only the likely cause, since the reason is a guess from
+ * what the upstream reported. Null when the log has no known reason.
  */
 export function getRejectReasonText(
   other: LogOtherData | null | undefined,
-  t: (key: string, opts?: Record<string, unknown>) => string
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  customTexts?: RejectTexts
 ): { label: string; explanation: string } | null {
+  const custom = customTexts?.[other?.reject_code ?? '']
   switch (other?.reject_code) {
     case 'refusal':
       return {
-        label: t('The model refused'),
-        explanation: t(
-          "This request triggered the model provider's safety restrictions and the model refused to answer, so there is no output or the answer stopped partway. This is not a network or connection problem. The same request will usually be refused again, so change the prompt or the conversation before you try again."
-        ),
+        label: custom?.label || t('The model refused'),
+        explanation:
+          custom?.explanation ||
+          t(
+            "The model provider's safety restrictions may have been triggered and the model did not answer normally, so there is no output or the answer stopped partway."
+          ),
       }
     case 'content_filter':
       return {
-        label: t('Blocked by the content filter'),
-        explanation: t(
-          "The model provider's content filter blocked this answer, so there is no output or the answer stopped partway. This is not a network or connection problem. The same request will usually be blocked again, so change the prompt or the conversation before you try again."
-        ),
+        label: custom?.label || t('Blocked by the content filter'),
+        explanation:
+          custom?.explanation ||
+          t(
+            "The model provider's content filter may have blocked the answer, so there is no output or the answer stopped partway."
+          ),
       }
     case 'prompt_blocked':
       return {
-        label: t('Prompt blocked'),
-        explanation: t(
-          "The prompt triggered the model provider's safety restrictions, so the model did not start to answer. This is not a network or connection problem. The same request will usually be blocked again, so change the prompt or the conversation before you try again."
-        ),
+        label: custom?.label || t('Prompt blocked'),
+        explanation:
+          custom?.explanation ||
+          t(
+            "The prompt may have triggered the model provider's safety restrictions, so the model did not start to answer."
+          ),
       }
     case 'empty_answer':
       return {
-        label: t('Empty answer from the model'),
+        label: custom?.label || t('Empty answer from the model'),
+        explanation: custom?.explanation || t('The model returned no content.'),
+      }
+    default:
+      return null
+  }
+}
+
+/**
+ * A consume log's place in a chain of tool calls, in the viewer's language: a
+ * short label for the log list and the export, and which request of the
+ * question it is when the log says so. Null for a log without tool calls.
+ */
+export function getToolUseText(
+  log: UsageLog,
+  other: LogOtherData | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): { label: string; request?: string } | null {
+  const toolUse = other?.tool_use
+  if (log.type !== 2 || !(toolUse?.calls || toolUse?.results)) return null
+  if (!toolUse.step) return { label: t('Tool call') }
+  return {
+    label: t('Tool call · #{{step}}', { step: toolUse.step }),
+    request: t('Request {{step}} of the same question', {
+      step: toolUse.step,
+    }),
+  }
+}
+
+/**
+ * What the client sent a consume log's request for by itself, in the viewer's
+ * language: a short label for the log list and the export, the reason in one
+ * sentence, and the whole explanation, which starts with that sentence. Null
+ * for a request that is not known to be the client's own.
+ */
+export function getClientTaskText(
+  log: UsageLog,
+  other: LogOtherData | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): { label: string; reason: string; explanation: string } | null {
+  if (log.type !== 2) return null
+  switch (other?.client_task) {
+    case 'title':
+      return {
+        label: t('Generate title'),
+        reason: t(
+          'Many chat apps name conversations automatically, and your client sent this request for that.'
+        ),
         explanation: t(
-          'The model returned no content. You can try again. If it keeps happening, use another model.'
+          "Many chat apps name conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic titles or pick a cheaper model for them."
+        ),
+      }
+    case 'tags':
+      return {
+        label: t('Generate tags'),
+        reason: t(
+          'Some chat apps add tags to conversations automatically, and your client sent this request for that.'
+        ),
+        explanation: t(
+          "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them."
+        ),
+      }
+    case 'follow_up':
+      return {
+        label: t('Suggest follow-ups'),
+        reason: t(
+          'After an answer, some chat apps ask the model to suggest what you might want to ask next, and your client sent this request for that.'
+        ),
+        explanation: t(
+          "After an answer, some chat apps ask the model to suggest what you might want to ask next, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. Some clients send one after every answer. If you do not need it, check whether your client's settings let you turn off these suggestions or pick a cheaper model for them."
+        ),
+      }
+    case 'summary':
+      return {
+        label: t('Compress history'),
+        reason: t(
+          'Many clients ask the model to condense the earlier conversation into a summary, for example when it gets long, and this is such a request from your client.'
+        ),
+        explanation: t(
+          'Many clients ask the model to condense the earlier conversation into a summary, for example when it gets long, and this is such a request from your client. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you want to change this, check whether your client has a setting for it or lets you pick a cheaper model for it.'
         ),
       }
     default:

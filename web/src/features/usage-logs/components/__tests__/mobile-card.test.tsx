@@ -27,6 +27,7 @@ import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 
 import { usageLogSchema, type UsageLog } from '../../data/schema'
+import type { RejectTexts } from '../../types'
 import { useCommonLogsColumns } from '../columns/common-logs-columns'
 import { UsageLogsMobileList } from '../usage-logs-mobile-card'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
@@ -60,8 +61,14 @@ function Fixture(props: {
   visibility?: VisibilityState
   logs?: UsageLog[]
   loading?: boolean
+  rejectTexts?: RejectTexts
 }) {
-  const columns = useCommonLogsColumns(props.admin ?? true, false)
+  const columns = useCommonLogsColumns(
+    props.admin ?? true,
+    false,
+    false,
+    props.rejectTexts
+  )
   const context = useUsageLogsContext()
   const table = useReactTable({
     data: props.logs ?? [log],
@@ -126,20 +133,60 @@ it('shows model mismatch evidence when tapping the mobile model badge', async ()
   expect(within(dialog).getByText('unexpected-model')).toBeVisible()
 })
 
-it('shows why an answer has no output on the card itself', () => {
+it.each([
+  {
+    text: 'the default text',
+    rejectTexts: undefined,
+    name: 'The model refused+1',
+  },
+  {
+    text: 'the short title the administrator set',
+    rejectTexts: { refusal: { label: '<i>官方</i> 限制' } },
+    name: '<i>官方</i> 限制+1',
+  },
+])(
+  'shows why an answer has no output on the card itself, with $text',
+  ({ rejectTexts, name }) => {
+    renderLogs({
+      admin: false,
+      rejectTexts,
+      logs: [
+        {
+          ...log,
+          completion_tokens: 0,
+          other: JSON.stringify({ model_price: 0.3, reject_code: 'refusal' }),
+        },
+      ],
+    })
+    expect(screen.getByRole('button', { name })).toBeVisible()
+  }
+)
+
+it('shows beside the log type which request of a tool chain a log is', () => {
   renderLogs({
     admin: false,
     logs: [
       {
         ...log,
-        completion_tokens: 0,
-        other: JSON.stringify({ model_price: 0.3, reject_code: 'refusal' }),
+        other: JSON.stringify({ tool_use: { results: 2, step: 3 } }),
       },
     ],
   })
-  expect(
-    screen.getByRole('button', { name: /^The model refused/ })
-  ).toBeVisible()
+  const tag = screen.getByTitle('Request 3 of the same question')
+  expect(tag).toHaveTextContent('Tool call · #3')
+  expect(tag.parentElement).toHaveTextContent('Consume')
+  expect(tag.parentElement).toHaveClass('flex-wrap')
+})
+
+it('shows beside the log type what the client sent a request for', () => {
+  renderLogs({
+    admin: false,
+    logs: [{ ...log, other: JSON.stringify({ client_task: 'follow_up' }) }],
+  })
+  const tag = screen.getByText('Suggest follow-ups')
+  expect(tag).toHaveAttribute('title', expect.stringMatching(/ask next/))
+  expect(tag.parentElement).toHaveTextContent('Consume')
+  expect(tag.parentElement).toHaveClass('flex-wrap')
 })
 
 it('opens long channel text on tap and copies the complete value', async () => {

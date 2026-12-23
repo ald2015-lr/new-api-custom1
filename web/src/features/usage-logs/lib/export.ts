@@ -19,8 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
 import type { UsageLog } from '../data/schema'
+import type { RejectTexts } from '../types'
 import {
+  getClientTaskText,
   getRejectReasonText,
+  getToolUseText,
   logTokenName,
   parseLogOther,
   renderLogContent,
@@ -63,7 +66,8 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
 export function getLogCsvRow(
   log: UsageLog,
   isAdmin: boolean,
-  t: Translate
+  t: Translate,
+  rejectTexts?: RejectTexts
 ): string[] {
   const other = parseLogOther(log.other ?? '')
   const usage = isDisplayableLogType(log.type)
@@ -96,7 +100,9 @@ export function getLogCsvRow(
     log.ip ?? '',
     log.request_id ?? '',
     [
-      getRejectReasonText(other, t)?.label,
+      getRejectReasonText(other, t, rejectTexts)?.label,
+      getClientTaskText(log, other, t)?.label,
+      getToolUseText(log, other, t)?.label,
       renderLogContent(other, t) ?? log.content,
     ]
       .filter(Boolean)

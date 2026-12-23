@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
@@ -427,4 +428,132 @@ func TestImageGenerationCallCounterCommitDoesNotBillDeclarationsAlone(t *testing
 	}
 	(&ImageGenerationCallCounter{}).Commit(info)
 	assert.Equal(t, 0, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+}
+
+// The usage log counts every tool call the client has to run, whatever its
+// name and price, and none the upstream runs itself. Counting them changes no
+// billed count, and the count belongs to the attempt that answered.
+func TestToolUseCountsClientCallsApartFromBilling(t *testing.T) {
+	operation_setting.SetToolPriceForTest("lookup_order", 5.0)
+	t.Cleanup(func() {
+		operation_setting.DeleteToolPriceForTest("lookup_order")
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	info := &RelayInfo{OriginModelName: "gpt-5.1"}
+	info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
+	info.CountBillableToolCall(dto.BuildInCallFileSearchCall, "")
+	info.SetBillableToolCount("web_fetch", 3)
+	assert.Nil(t, info.ToolUse(), "hosted tools cause no further request")
+
+	info.CountBillableToolCall(dto.BuildInCallFunctionCall, "lookup_order")
+	info.CountBillableToolCall(dto.BuildInCallFunctionCall, "unpriced_fn")
+	info.CountBillableToolCall(dto.BuildInCallToolUse, "web_fetch")
+	info.CountBillableToolCall(dto.BuildInCallFunctionCall, "")
+
+	assert.Equal(t, &ToolUse{Calls: 4}, info.ToolUse())
+	billed := map[string]int{}
+	for name, tool := range info.ResponsesUsageInfo.BuiltInTools {
+		billed[name] = tool.CallCount
+	}
+	assert.Equal(t, map[string]int{dto.BuildInToolWebSearchPreview: 1, dto.BuildInToolFileSearch: 1, "web_fetch": 3, "lookup_order": 1}, billed)
+
+	info.InitChannelMeta(c)
+	assert.Nil(t, info.ToolUse(), "a retry starts without the calls of the failed attempt")
+
+	info.AddClientToolCalls(1 << 40)
+	assert.Equal(t, maxToolUseCount, info.ToolUse().Calls)
+}
+
+// Which request of a question this is, and how many tool results it brings
+// back, is read from the client's own history in all four formats.
+func TestToolUseReadsTheRoundFromTheRequest(t *testing.T) {
+	const (
+		chat      = "chat"
+		claude    = "claude"
+		gemini    = "gemini"
+		responses = "responses"
+	)
+	chatRound := `{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"r"}`
+	chatReminder := `{"role":"user","content":[{"type":"text","text":"reminder"}]}`
+	claudeRound := `{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"r"}]}`
+	geminiRound := `{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"f","response":{}}}]}`
+	responsesRound := `{"type":"reasoning","summary":[]},{"type":"function_call","call_id":"a","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"r"}`
+	for _, tc := range []struct {
+		name, format, history string
+		// calls is what the answer asks for; a request that brings no
+		// results back leaves a record only with one.
+		calls int
+		want  *ToolUse
+	}{
+		{"question", chat, `{"role":"system","content":"s"},{"role":"user","content":"q"}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"question answered without a tool", chat, `{"role":"user","content":"q"}`, 0, nil},
+		{"second request", chat, `{"role":"user","content":"q"},` + chatRound, 2, &ToolUse{Calls: 2, Results: 1, Step: 2}},
+		{"third request with parallel results", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatRound + `,{"role":"tool","tool_call_id":"b","content":"r"}`, 0, &ToolUse{Results: 2, Step: 3}},
+		{"system message after the results", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"developer","content":"s"}`, 0, &ToolUse{Results: 1, Step: 2}},
+		{"legacy function role", chat, `{"role":"user","content":"q"},{"role":"assistant","function_call":{"name":"f","arguments":"{}"}},{"role":"function","name":"f","content":"r"}`, 0, &ToolUse{Results: 1, Step: 2}},
+		{"new question after a finished chain", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"finished chain without a new tool call", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 0, nil},
+		{"answer to continue after the results", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"assistant","content":"a"}`, 1, &ToolUse{Calls: 1, Step: 2}},
+		{"reminder after each round", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatReminder + `,` + chatRound + `,` + chatReminder, 1, &ToolUse{Calls: 1, Results: 1, Step: 3}},
+		{"final answer after a reminder", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatReminder, 0, &ToolUse{Results: 1, Step: 2}},
+		{"image of a result and a system message after it", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"system","content":"s"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:x"}}]},{"role":"system","content":"s"}`, 0, &ToolUse{Results: 1, Step: 2}},
+		{"new question in two messages after a chain with reminders", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatReminder + `,{"role":"assistant","content":"a"},{"role":"user","content":"context"},{"role":"user","content":"q2"}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"reminder in a history without the question", chat, chatRound + `,` + chatReminder, 0, &ToolUse{Results: 1}},
+		{"history without the question", chat, chatRound, 0, &ToolUse{Results: 1}},
+		{"no messages", chat, ``, 1, &ToolUse{Calls: 1}},
+
+		{"question as text", claude, `{"role":"user","content":"q"}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"question as blocks", claude, `{"role":"user","content":[{"type":"text","text":"q"}]}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"text next to the results", claude, `{"role":"user","content":"q"},` + claudeRound + `,{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"r"},{"type":"tool_result","tool_use_id":"c","content":"r"},{"type":"text","text":"reminder"}]}`, 0, &ToolUse{Results: 2, Step: 3}},
+		{"reminder in its own message", claude, `{"role":"user","content":"q"},` + claudeRound + `,{"role":"user","content":"reminder"},` + claudeRound + `,{"role":"user","content":[{"type":"text","text":"reminder"}]}`, 0, &ToolUse{Results: 1, Step: 3}},
+		{"new question after a finished chain", claude, `{"role":"user","content":"q"},` + claudeRound + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"search the upstream ran", claude, `{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"s","content":[]}]},{"role":"user","content":"q2"}`, 0, nil},
+		{"malformed content", claude, `{"role":"user","content":[7,null,"x",{"type":5}]},{"role":"assistant","content":{"a":1}},{"role":"user","content":null}`, 1, &ToolUse{Calls: 1, Step: 1}},
+
+		{"question without a role", gemini, `{"parts":[{"text":"q"}]}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"second request", gemini, `{"role":"user","parts":[{"text":"q"}]},` + geminiRound, 0, &ToolUse{Results: 1, Step: 2}},
+		{"parallel results in the function role", gemini, `{"role":"user","parts":[{"text":"q"}]},` + geminiRound + `,{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"function","parts":[{"functionResponse":{"name":"f","response":{}}},{"functionResponse":{"name":"g","response":{}}}]}`, 0, &ToolUse{Results: 2, Step: 3}},
+		{"new question after a finished chain", gemini, `{"role":"user","parts":[{"text":"q"}]},` + geminiRound + `,{"role":"model","parts":[{"text":"a"}]},{"role":"user","parts":[{"text":"q2"}]}`, 1, &ToolUse{Calls: 1, Step: 1}},
+
+		{"second request", responses, `{"role":"user","content":"q"},` + responsesRound, 0, &ToolUse{Results: 1, Step: 2}},
+		{"custom, shell and client search results", responses, `{"type":"message","role":"user","content":"q"},` + responsesRound + `,{"type":"custom_tool_call","call_id":"b","name":"f","input":""},{"type":"local_shell_call","call_id":"c"},{"type":"tool_search_call","call_id":"d","execution":"client"},{"type":"custom_tool_call_output","call_id":"b","output":"r"},{"type":"local_shell_call_output","call_id":"c","output":"r"},{"type":"tool_search_output","call_id":"d","execution":"client","tools":[]},{"type":"message","role":"developer","content":"s"}`, 0, &ToolUse{Results: 3, Step: 3}},
+		{"search the upstream ran", responses, `{"role":"user","content":"q"},{"type":"web_search_call","id":"w"},{"type":"tool_search_call"},{"type":"tool_search_output","execution":"server","tools":[]},{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 0, nil},
+		{"user item after the results", responses, `{"role":"user","content":"q"},` + responsesRound + `,{"role":"user","content":"reminder"}`, 0, &ToolUse{Results: 1, Step: 2}},
+		{"only the results of an earlier response", responses, `{"type":"function_call_output","call_id":"a","output":"r"}`, 1, &ToolUse{Calls: 1, Results: 1}},
+		{"question after a compacted history", responses, `{"type":"compaction","encrypted_content":"x"},{"role":"user","content":"q"},` + responsesRound, 0, &ToolUse{Results: 1, Step: 2}},
+		{"compacted history", responses, `{"role":"user","content":"q"},{"type":"compaction","encrypted_content":"x"},` + responsesRound, 0, &ToolUse{Results: 1}},
+		{"malformed items", responses, `7,null,"x",[],{"type":5,"role":{}}`, 0, nil},
+	} {
+		t.Run(tc.format+"/"+tc.name, func(t *testing.T) {
+			var request dto.Request
+			var body string
+			switch tc.format {
+			case chat:
+				request, body = &dto.GeneralOpenAIRequest{}, `{"messages":[`+tc.history+`]}`
+			case claude:
+				request, body = &dto.ClaudeRequest{}, `{"messages":[`+tc.history+`]}`
+			case gemini:
+				request, body = &dto.GeminiChatRequest{}, `{"contents":[`+tc.history+`]}`
+			case responses:
+				request, body = &dto.OpenAIResponsesRequest{}, `{"input":[`+tc.history+`]}`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(body, request))
+			info := &RelayInfo{Request: request}
+			info.AddClientToolCalls(tc.calls)
+			assert.Equal(t, tc.want, info.ToolUse())
+		})
+	}
+
+	for input, want := range map[string]*ToolUse{`"q"`: {Calls: 1, Step: 1}, `{}`: {Calls: 1}, ``: {Calls: 1}} {
+		info := &RelayInfo{Request: &dto.OpenAIResponsesRequest{Input: []byte(input)}}
+		info.AddClientToolCalls(1)
+		assert.Equal(t, want, info.ToolUse(), "responses input %s", input)
+	}
+	typed := &RelayInfo{Request: &dto.ClaudeRequest{Messages: []dto.ClaudeMessage{
+		{Role: "user", Content: "q"},
+		{Role: "user", Content: []dto.ClaudeMediaMessage{{Type: "text"}, {Type: "tool_result"}}},
+	}}}
+	assert.Equal(t, &ToolUse{Results: 1, Step: 2}, typed.ToolUse())
+	assert.Nil(t, (&RelayInfo{}).ToolUse(), "a request without a body, such as a realtime session")
 }

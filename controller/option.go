@@ -564,6 +564,12 @@ func UpdateOption(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+	case operation_setting.LogRejectTextsOptionKey:
+		option.Value, err = operation_setting.NormalizeLogRejectTexts(option.Value.(string))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	case operation_setting.GroupAccessRulesOptionKey:
 		// Resolve whitelist usernames to ids before storing; enforcement uses ids only.
 		option.Value, err = model.NormalizeGroupAccessRulesInput(option.Value.(string))

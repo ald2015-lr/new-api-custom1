@@ -81,7 +81,8 @@ function makeLog(other: LogOtherData, type = 2): UsageLog {
   }
 }
 
-function DetailPreview(props: {
+function LogCell(props: {
+  column: string
   other: LogOtherData
   isAdmin: boolean
   type?: number
@@ -94,8 +95,8 @@ function DetailPreview(props: {
   const cell = table
     .getRowModel()
     .rows[0].getAllCells()
-    .find((item) => item.column.id === 'content')
-  if (!cell) throw new Error('The log must have a content column')
+    .find((item) => item.column.id === props.column)
+  if (!cell) throw new Error(`The log must have a ${props.column} column`)
   return flexRender(cell.column.columnDef.cell, cell.getContext())
 }
 const plugin = {
@@ -132,7 +133,7 @@ function renderPreview(other: LogOtherData, isAdmin = true, type?: number) {
   render(
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={client}>
-        <DetailPreview other={other} isAdmin={isAdmin} type={type} />
+        <LogCell column='content' other={other} isAdmin={isAdmin} type={type} />
       </QueryClientProvider>
     </I18nextProvider>
   )
@@ -146,12 +147,15 @@ test('keeps log details open when the parent refreshes with unchanged data', asy
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     </I18nextProvider>
   )
-  const { rerender } = render(<DetailPreview other={other} isAdmin />, {
-    wrapper,
-  })
+  const { rerender } = render(
+    <LogCell column='content' other={other} isAdmin />,
+    {
+      wrapper,
+    }
+  )
   fireEvent.click(screen.getByRole('button', { name: 'Per-call · $0.25' }))
   expect(await screen.findByRole('dialog')).toBeVisible()
-  rerender(<DetailPreview other={other} isAdmin />)
+  rerender(<LogCell column='content' other={other} isAdmin />)
   expect(screen.getByRole('dialog')).toBeVisible()
 })
 
@@ -376,6 +380,104 @@ test.each([
     expect(result.current.getTotalSize()).toBeLessThanOrEqual(room)
   }
 )
+
+function renderTimeCell(other: LogOtherData, type?: number) {
+  const { container } = render(
+    <I18nextProvider i18n={i18n}>
+      <LogCell column='created_at' other={other} isAdmin={false} type={type} />
+    </I18nextProvider>
+  )
+  return container
+}
+
+test('a consume log in a chain of tool calls says which request it is', async () => {
+  i18n.addResourceBundle('zh', 'translation', zh.translation)
+  await i18n.changeLanguage('zh')
+
+  renderTimeCell({ tool_use: { calls: 2, results: 1, step: 2 } })
+
+  expect(screen.getByText('消耗')).toBeVisible()
+  expect(screen.getByText('工具调用 · 第 2 次')).toBeVisible()
+  // The tag wraps under the log type instead of widening the column, and its
+  // title says what the number counts.
+  const tag = screen.getByTitle('同一次提问的第 2 次请求')
+  expect(tag.parentElement).toHaveClass('flex-wrap')
+})
+
+test('a tool call whose place in the chain is unknown has no number', () => {
+  renderTimeCell({ tool_use: { results: 1 } })
+
+  expect(screen.getByText('Tool call')).toBeVisible()
+})
+
+test.each([
+  ['a consume log without tool calls', {}, 2],
+  ['an error log', { tool_use: { calls: 1, step: 1 } }, 5],
+  ['a refund log', { tool_use: { calls: 1, step: 1 } }, 6],
+])('%s has no tool call tag', (_name, other, type) => {
+  const cell = renderTimeCell(other, type)
+
+  expect(cell).not.toHaveTextContent('Tool call')
+})
+
+test.each([
+  ['title', '生成标题', /^很多聊天软件会自动给对话起标题.+。$/],
+  ['tags', '生成标签', /^有些聊天软件会自动给对话打标签.+。$/],
+  ['follow_up', '推荐追问', /^有些聊天软件在回答之后.+。$/],
+  ['summary', '压缩历史', /^很多客户端会请模型.+。$/],
+])(
+  'a consume log of a request the client sent by itself says what for (%s)',
+  async (clientTask, label, reason) => {
+    i18n.addResourceBundle('zh', 'translation', zh.translation)
+    await i18n.changeLanguage('zh')
+
+    const cell = renderTimeCell({ client_task: clientTask })
+
+    expect(screen.getByText('消耗')).toBeVisible()
+    expect(cell).not.toHaveTextContent('工具调用')
+    const tag = screen.getByTitle(reason)
+    expect(tag).toHaveTextContent(label)
+    expect(tag.parentElement).toHaveClass('flex-wrap')
+    // Only the first sentence, the dialog has the rest.
+    expect(tag.title.match(/。/g)).toHaveLength(1)
+  }
+)
+
+test.each([
+  ['an error log', { client_task: 'title' }, 5],
+  ['a refund log', { client_task: 'title' }, 6],
+  ['a kind this page does not know', { client_task: 'other' }, 2],
+])('%s has no tag of a client request', (_name, other, type) => {
+  const cell = renderTimeCell(other, type)
+
+  expect(cell.querySelector('[data-slot=badge]')).toBeNull()
+})
+
+test('both tags are filled, calm and told apart by their colour', () => {
+  renderTimeCell({ tool_use: { calls: 1, step: 1 } })
+  renderTimeCell({ client_task: 'title' })
+
+  const colours = ['Tool call · #1', 'Generate title'].map((label) => {
+    const classes = screen.getByText(label).className
+    // Without a prefix for the light theme and with one for the dark theme.
+    const light = classes.match(/(?<=^| )bg-(\w+)-\d+(?= |$)/)?.[1]
+    const dark = classes.match(/(?<=^| )dark:bg-(\w+)-\d+/)?.[1]
+    expect(dark).toBe(light)
+    return light
+  })
+  expect(colours).not.toContain(undefined)
+  expect(colours).not.toContain('red')
+  expect(new Set(colours).size).toBe(2)
+})
+
+test.each<[string, LogOtherData]>([
+  ['a tool call', { tool_use: { calls: 1, step: 1 } }],
+  ['a request of the client', { client_task: 'title' }],
+])('the price of %s stays first in the details preview', (_name, other) => {
+  const preview = renderPreview({ model_price: 0.3, ...other })
+
+  expect(preview.textContent).toBe('Per-call · $0.3')
+})
 
 test('a reason without a public code stays out of the preview', () => {
   const preview = renderPreview({

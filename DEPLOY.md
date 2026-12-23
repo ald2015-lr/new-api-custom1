@@ -142,7 +142,9 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `service/http.go`（新函数 `IOCopyJSONBytesGracefully`），以及在 new-api 自己生成的非流式正文上改用它的 `relay/channel/openai/relay-openai.go`（`OpenaiHandler`）、`relay/channel/openai/chat_via_responses.go`（`OaiResponsesToChatHandler`、`OaiResponsesToChatBufferedStreamHandler`）、`relay/channel/openai/responses_via_chat.go`（`OaiChatToResponsesHandler`）、`relay/channel/gemini/relay-gemini.go`（`GeminiChatHandler`）、`relay/channel/gemini/relay_responses.go`（`GeminiResponsesHandler`）、`relay/channel/claude/relay-claude.go`（`HandleClaudeResponseData`）；`relay/channel/openai/responses_via_chat.go` 的 `OaiChatToResponsesStreamHandler`（要求结束事件、中途断开时发流内错误）；测试 `relay/channel/openai/stream_interruption_test.go`、`relay/channel/gemini/relay_gemini_usage_test.go`、`relay/channel/claude/relay_claude_test.go` | 格式转换后的非流式回答（OpenAI 类型渠道的 Claude、Gemini 客户端，强制格式化，Gemini、Claude 渠道的转换，Chat 与 Responses 互转）按 `application/json` 返回，不再带上游的 Content-Type（`text/html` 之类，或 Chat 经 Responses 转发、上游回 SSE 时的 `text/event-stream`），其他上游响应头照旧；原样透传的回答仍沿用上游的 Content-Type。高级自定义渠道（类型 58）用 Chat 上游回答 Responses 流时，上游在 finish_reason 和 `[DONE]` 之前断开，客户端收到流内 `error` 事件，不再收到 `response.completed`（见第七节）。上游改这些处理函数、或新增把上游回答转换后再写出的地方时，照样用 `IOCopyJSONBytesGracefully` 写出；三个测试文件里的用例会检查 |
 | `setting/operation_setting/general_setting.go`（`PingIntervalSeconds` 的默认值）、前端 `web/src/features/system-settings/models/index.tsx`（`general_setting.ping_interval_seconds` 的默认值），测试 `relay/helper/keepalive_writer_test.go`；`.env.example`（`RELAY_TIMEOUT` 的说明） | 保活心跳的默认间隔是 10 秒，上游是 60 秒（见第十三节），开关仍默认关闭；`.env.example` 写明 `RELAY_TIMEOUT` 是包含读完回答的总时限、建议保持 0。上游改这几处默认值或说明时保留这两点 |
 | `controller/relay.go`（`Relay` 的重试循环每次尝试开始时清空 `ContextKeyAdminRejectReason`），测试 `router/relay_router_test.go`（`TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt`） | 管理员看到的拒绝原因（`admin_info.reject_reason`）只属于给出它的那次尝试：Gemini 渠道回答没有 candidates、换渠道重试成功时，成功那次的消费记录不再带上 `gemini_empty_candidates`（见第七节）。上游改重试循环、或新增在回答里记拒绝原因的地方时保留这一点 |
-| `model/log_other.go`（`publicRejectCode`，`formatLogOtherJSON` 读日志时由 `admin_info.reject_reason` 推出公开的 `other.reject_code`，存的 `reject_code` 不采信）；记录原因的地方：`relay/channel/openai/relay-openai.go`（`noteRejectedFinish`、`NoteResponsesContentFilter`，`observeStreamChoices` 多一个 gin context 参数）、`relay/channel/openai/{relay_responses,chat_via_responses,responses_via_chat}.go`、`relay/responses_websocket.go`、`relay/channel/gemini/{relay-gemini,relay-gemini-native,relay_responses}.go`（`noteGeminiFilteredAnswer`，流式和非流式共用 `geminiFilterFinishReasons`）；`service/relay_usage_observer.go`（`gemini_finish_reason=`、`openai_finish_reason=sensitive` 归入内容过滤，`openai_finish_reason=refusal` 归入拒绝）；前端 `web/src/features/usage-logs/lib/{format,export}.ts`（`getRejectReasonText`）、`components/columns/common-logs-columns.tsx`（原因排在「详情」第一项；各列收窄，1280 像素宽时不用左右滚动就能看到「详情」）、`components/dialogs/{details-dialog,log-detail-layout}.tsx`；测试 `model/log_format_test.go`、`relay/channel/openai/chat_via_responses_test.go`、`relay/channel/gemini/relay_gemini_usage_test.go`、`controller/responses_websocket_test.go` | 用户在使用日志里看到回答为什么没有输出（见第七节）。原始原因可能是任何文字，只有管理员能看到；用户只拿到 `reject_code`。新增一种原始原因时，要在 `publicRejectCode` 里加一项（需要新的 `reject_code` 时 `getRejectReasonText` 里也加一项），否则用户看不到原因。上游改这些处理函数时保留记录原因的调用，它们不影响计费、重试和模型状态 |
+| `model/log_other.go`（`publicRejectCode`，`formatLogOtherJSON` 读日志时由 `admin_info.reject_reason` 推出公开的 `other.reject_code`，存的 `reject_code` 不采信）；记录原因的地方：`relay/channel/openai/relay-openai.go`（`noteRejectedFinish`、`NoteResponsesContentFilter`，`observeStreamChoices` 多一个 gin context 参数）、`relay/channel/openai/{relay_responses,chat_via_responses,responses_via_chat}.go`、`relay/responses_websocket.go`、`relay/channel/gemini/{relay-gemini,relay-gemini-native,relay_responses}.go`（`noteGeminiFilteredAnswer`，流式和非流式共用 `geminiFilterFinishReasons`）；`service/relay_usage_observer.go`（`gemini_finish_reason=`、`openai_finish_reason=sensitive` 归入内容过滤，`openai_finish_reason=refusal` 归入拒绝）；前端 `web/src/features/usage-logs/lib/{format,export}.ts`（`getRejectReasonText`）、`components/columns/common-logs-columns.tsx`（原因排在「详情」第一项；各列收窄，1280 像素宽时不用左右滚动就能看到「详情」）、`components/dialogs/{details-dialog,log-detail-layout}.tsx`；测试 `model/log_format_test.go`、`relay/channel/openai/chat_via_responses_test.go`、`relay/channel/gemini/relay_gemini_usage_test.go`、`controller/responses_websocket_test.go` | 用户在使用日志里看到回答为什么没有输出（见第七节）。原始原因可能是任何文字，只有管理员能看到；用户只拿到 `reject_code`。新增一种原始原因时，要在 `publicRejectCode` 里加一项（需要新的 `reject_code` 时，`getRejectReasonText`、`REJECT_CODES`、`rejectTextsSchema` 和后端的 `logRejectCodes` 里也各加一项），否则用户看不到原因。上游改这些处理函数时保留记录原因的调用，它们不影响计费、重试和模型状态 |
+| `setting/operation_setting/log_setting.go`（`LogSetting.RejectTexts`、`NormalizeLogRejectTexts`，按用户看到的字符计数用 `github.com/rivo/uniseg`）、`controller/option.go`、`model/option.go`（保存前整理和检查）、`controller/log.go`（`logPage` 和导出最后一行的 `reject_texts`）；前端 `web/src/features/system-settings/maintenance/{log-settings-section,reject-texts-fields}.tsx`、`reject-texts.ts`、`web/src/features/system-settings/operations/{index,section-registry}.tsx`（设置的默认值和传给表单的值）、`web/src/features/usage-logs/{api,constants,types}.ts`、`components/usage-logs-table.tsx` 和 `lib/columns.ts`（把列表接口给的提示交给各列，少了它列表会悄悄变回默认文字）、`components/columns/common-logs-columns.tsx`（鼠标停在「详情」上显示完整的短标题）、`components/dialogs/{details-dialog,export-logs-dialog}.tsx`；测试 `controller/option_access_test.go`、`controller/log_export_test.go`、`web/src/features/system-settings/maintenance/__tests__/log-settings.test.tsx`、`web/src/features/usage-logs/components/__tests__/{reject-reason,mobile-card,export-dialog}.test.tsx`、`web/src/features/usage-logs/__tests__/logs-error-state.test.tsx` | 管理员自己写的「没有输出」提示（见第七节）。只在显示时替换默认文字，不写进日志；没有设置时接口返回和以前逐字节相同 |
+| 新文件 `relay/common/client_tools.go`（`ToolUse`：回答里要客户端执行的工具数、请求带回的工具结果数、是同一次提问的第几次请求）；计数的地方：`relay/common/tool_usage.go`（`CountBillableToolCall` 在保留名和价格判断之前加一次，计费计数不变）、`relay/common/relay_info.go`（`InitChannelMeta` 每次尝试清零）、`relay/channel/openai/{relay-openai,relay_responses,chat_via_responses,responses_via_chat}.go`（`startedToolCalls` 从 `observeStreamChoices` 拆出，`CountClientTools`、`CountStreamClientTools`）、`relay/responses_websocket.go`、`relay/channel/{xai/text,cloudflare/relay_cloudflare,ollama/stream}.go`；写日志：`service/log_info_generate.go`（`GenerateTextOtherInfo` 写公开的 `other.tool_use`，客户端自己发的请求改写 `other.client_task`）；新文件 `relay/common/client_task.go`（`ClientTask`：从客户端原始请求认出起标题、打标签、推荐追问、压缩历史）和 `relay/common/client_task_rules.go`（规则表）；前端 `web/src/features/usage-logs/lib/{format,export}.ts`（`getToolUseText`、`getClientTaskText`）、新文件 `components/request-tag.tsx`（两种标记共用的彩色标签）、`components/columns/common-logs-columns.tsx`、`components/common-log-mobile-card.tsx`、`components/dialogs/details-dialog.tsx`（打开时焦点在内容顶部，不再跳到末尾的复制按钮）；测试 `relay/common/tool_usage_test.go`、`relay/common/client_task_test.go`、`relay/channel/openai/stream_tool_billing_test.go`、`router/relay_router_test.go`（`TestConsumeLogShowsToolUse`）、`controller/responses_websocket_test.go`、`model/log_format_test.go` | 使用日志标出「工具调用 · 第 N 次」和「生成标题」等客户端自己发的请求，让用户看出一次提问的多条扣费是多次请求（见第三十二节）。`tool_use` 只存数字，不存工具名、参数和结果；`client_task` 只存种类，不存提示词和客户端名称；都不参与计费。上游新增返回工具调用的处理函数时，走 `CountBillableToolCall` 的自动计入，其他的要自己加计数（Responses 格式用 `ObserveResponsesClientTools`） |
 | `common/constants.go`、`model/log_other.go`、`web/src/features/system-settings/maintenance/log-settings-section.tsx` | 「在使用日志中显示响应模型」开关（默认关；关闭时日志接口不返回 `response_model`，黄色「响应模型」标记对所有人隐藏） |
 | `model/log.go`（`LogCountCap`、`countLogsUpToCap`、`boundLogPage`，`GetAllLogs` / `GetUserLogs` 多返回 `totalCapped`）、`controller/log.go`（`logPage`、`logPageQuery`）；前端 `web/src/components/data-table/hooks/use-data-table.ts`（`totalCountCapped`、`isPlaceholderData`，跳转完成前不重复调 `ensurePageInRange`）、`web/src/hooks/use-table-url-state.ts`（`ensurePageInRange` 用 `useCallback` 保持同一个函数，并返回是否跳转）、`core/pagination.tsx`、`web/src/tanstack-table.d.ts`（`TableMeta`，`ColumnMeta` 改用库自己的类型参数）、`features/usage-logs/components/usage-logs-table.tsx`（把 `total_capped` 和 `isPlaceholderData` 交给表格；同一文件还有第二十节第 9 条的加载失败重试和 `other` 只解析一次）、`web/src/routes/_authenticated/usage-logs/$section.tsx`（`pageSize` 最多 100） | 使用日志列表最多数 1 万条，超过时返回 `total_capped`、显示「10,000+」并可继续往后翻页（见第二十一节）；页码或每页条数小于 1 时按默认值，不会一次返回全部日志；上游改这两个列表函数时保留有上限的计数和每页条数；上游改这两个分页 hook 时保留「只跳一次」的写法，否则打开最后一页之后的页会卡住标签页 |
 | `model/subscription.go`、`service/{billing_session,funding_source,quota,task_billing}.go`、`relay/common/relay_info.go`、`service/log_info_generate.go` | 结算超出订阅剩余额度时，订阅扣满、超出部分按套餐设置转扣钱包（见第九节）；订阅优先回退钱包：`user_subscriptions` 只按列更新（不再整行 `Save`），「是否允许回退钱包」看套餐当前设置而不是购买时的快照（见第九节） |
@@ -414,7 +416,7 @@ docker compose logs new-api 2>&1 | grep -E 'relay error:|stream ended: reason=|s
 
 如果 `重试：` 仍然频繁出现（针对还没输出内容的请求，这是正常重试），说明某个渠道经常在建连阶段就失败，去后台看渠道的错误日志。
 
-**上游给出原因时，用户在使用日志里能看到回答为什么没有输出：** 模型拒绝回答、内容被上游过滤时，请求照常计费（规则没有变），输出可能是 0，也可能中途停止。这类记录的「详情」列（手机端是卡片最下面一行）第一项用红字写明原因，价格收进后面的「+N」；点开后「拒绝原因」一节（空回答时标题是「原因」）说明原因和该怎么办；导出的 CSV 的「详情」列也带上原因。
+**上游给出原因时，用户在使用日志里能看到回答为什么没有输出：** 模型拒绝回答、内容被上游过滤时，请求照常计费（规则没有变），输出可能是 0，也可能中途停止。这类记录的「详情」列（手机端是卡片最下面一行）第一项用红字写明原因，价格收进后面的「+N」；点开后「拒绝原因」一节（空回答时标题是「原因」）用一句话说可能的原因，不写解决办法，因为办法不止一种，判断也不一定对；导出的 CSV 的「详情」列也带上原因。这些文字可以在后台改（见下面）。
 
 | 用户看到 | 日志接口的 `other.reject_code` | 只给管理员看的原始值 `other.admin_info.reject_reason` |
 |---|---|---|
@@ -423,7 +425,9 @@ docker compose logs new-api 2>&1 | grep -E 'relay error:|stream ended: reason=|s
 | 提示词被拦截 | `prompt_blocked` | `gemini_block_reason=…` |
 | 模型返回空回答 | `empty_answer` | `gemini_empty_candidates` |
 
-- `reject_code` 在读日志时由原始值推出，不写进数据库，也没有新设置。升级前的记录只要当时记了原始值（例如 Claude 的 refusal）就会显示原因；当时没记的，升级后也不会补上。
+- **自己写提示：** 系统设置 → 运维 → 日志维护 →「没有输出时给用户看的提示」。上表四种原因各有两个可选项：「短标题」（列表、手机卡片、CSV，最多 20 个字符）和「说明」（日志详情，可以换行，最多 500 个字符）。留空就用默认文字（灰色显示在输入框里），清空后恢复默认。填写的内容原样显示给所有用户和管理员，不随界面语言翻译，不支持 HTML 和 Markdown，网址也只是文字；以前的日志同样生效；管理员仍能看到原始值。电脑端列表的「详情」列大约放得下 14 个汉字，更长的短标题会显示省略号，鼠标停在上面能看到全文。
+- 这些提示存在设置 `log_setting.reject_texts`（JSON，没有数据库变更），权限和审计与其他日志设置相同，多台机器按设置同步的间隔生效。登录后的日志列表接口（`/api/log/self`、`/api/log/`）在 `data.reject_texts` 里带一份，导出接口带在最后一行；没有设置时不带这个字段。公开的 `/api/status` 里没有。
+- `reject_code` 在读日志时由原始值推出，不写进数据库。升级前的记录只要当时记了原始值（例如 Claude 的 refusal）就会显示原因；当时没记的，升级后也不会补上。
 - 其他原始值（例如站点自己的拦截说明）只有管理员能看到，用户那里不显示任何原因；渠道、重试链路等信息照旧不给用户。
 - 从这个版本起才记录原因的回答：OpenAI 类型渠道流式回答的 `content_filter`，OpenAI 格式回答的 `refusal` 和 `sensitive`（流式和非流式），Responses 的 `response.incomplete`（`content_filter`，含 WebSocket 和与 Chat 的互转），Gemini 以 SAFETY、RECITATION、BLOCKLIST、PROHIBITED_CONTENT、SPII、IMAGE_SAFETY、IMAGE_PROHIBITED_CONTENT、IMAGE_RECITATION 结束的回答（流式和非流式），以及 Gemini 没有 candidates 的回答（流式请求，和原生格式的非流式请求）。
 - 客户端用 OpenAI、Claude 或 Responses 格式非流式请求 Gemini 渠道时，提示词被拦截或没有 candidates 会直接报错，不计费；开启错误日志时记为一条错误日志，内容是报错信息，不走上表。
@@ -2384,3 +2388,107 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 **升级：** `top_ups` 表加 9 列（`promotion_activity_id`、`promotion_offer_id`、`promotion_name`、`promotion_kind`、`promotion_rate_bp`、`promotion_bonus_quota`、`promotion_once_per_user`、`promotion_new_users_only`、`promotion_status`），都是 NOT NULL 带默认值，启动时自动加：MySQL / PostgreSQL 用一条 `ALTER TABLE` 加齐（MySQL 5.7、PostgreSQL 10 及以下会因此重写一次 `top_ups` 表，表很大时这次启动慢一些），SQLite 由 AutoMigrate 加；第二次启动不再改表。照常先备份数据库。新设置项 `payment_setting.topup_promotions` 默认 `[]`：没有配置活动时，价格、报价、充值信息和到账都和以前一样，也不多查数据库。
 
 **回滚：** 旧版本不认识新列和 `payment_setting.topup_promotions`（选项表里多一行，不影响）。回滚前最好先关掉所有活动，并等用了活动的未付款订单付完或作废：回滚后旧版本把它们当普通订单——赠送订单只到账充值数量（不发赠送），折扣订单按充值数量到账（折扣照给，不再检查「每人限一次」「新用户专享」）。这些订单的 `promotion_status` 停在 `pending`，以后再升级回来也不算「用过」。
+
+---
+
+## 三十二、使用日志：「工具调用」和「生成标题」等标记（一次提问多条扣费，不是重复扣费）
+
+**为什么：** 带工具的客户端（编程助手、能搜索或接了 MCP 的聊天软件）每轮都要发一次请求：模型说要用某个工具，客户端执行，再把结果当成一次新的请求发回，直到模型给出最终回答。用户只问了一次，日志里却有很多条、每条都扣费，容易以为是多扣费。
+
+**用户看到什么：**
+
+- 使用日志的「时间」列，「消耗」旁边多一个浅蓝色标记「工具调用 · 第 2 次」（手机端在卡片的「消耗」旁边）。鼠标停在上面显示「同一次提问的第 2 次请求」。标记太长时换到下一行，不加宽表格。
+- 点开详情，「工具调用」一节说明为什么一次提问可能有多条记录，并列出：本次请求是同一次提问的第几次、带回了几个工具结果、模型要求调用几个工具。
+- 导出的 CSV 的「详情」列也带上这个标记。
+
+一次提问用了两轮工具时，三条记录是这样的：
+
+| 记录 | `other.tool_use` | 意思 |
+|---|---|---|
+| 第 1 次 | `{"calls":1,"step":1}` | 用户提问，模型要求调用 1 个工具 |
+| 第 2 次 | `{"calls":2,"results":1,"step":2}` | 客户端带回 1 个结果，模型又要求调用 2 个 |
+| 第 3 次 | `{"results":2,"step":3}` | 客户端带回 2 个结果，模型给出最终回答 |
+
+**有人说多扣费时怎么查：** 按用户和时间看日志。
+
+- 连续的「第 1 次、第 2 次、第 3 次……」就是同一次提问里的多次请求。每次请求都要把前面的内容再发一遍，所以输入通常一次比一次多。Claude 渠道用了缓存时，前面的内容记在「缓存读取」和「缓存写入」里，「输入 Token」可能只有几个，要把它们加起来看。
+- 出现两条相同的「第 N 次」：客户端把同一轮请求又发了一次（超时或断线后自动重试、用户点了重试），或者同时跑着几个对话或子任务。请求 ID 不同就是两次真实的请求，各自计费。
+- 没有标记的记录是普通请求，或属于下面「看不出来」的情况。
+
+**说明：**
+
+- 「第几次」是从客户端发来的对话里数的：从最后一条用户提问往后，每带回一轮工具结果加一次。同一轮并行的几个结果算一轮。紧跟在工具结果后面的用户消息算这一轮的一部分，不算新的提问：很多客户端把图片、提醒单独放在这样一条消息里。网关换渠道重试、流式和非流式不影响这个数字。
+- 只有「工具调用」、没有次数：请求里没有用户提问，网关数不出来，例如 Responses 用 `previous_response_id` 接着上一次回答，或历史被压缩过。
+- 上游自己在一次请求里执行的工具（网页搜索、文件搜索、代码执行、图片生成、远程 MCP、Gemini 的 Google 搜索、xAI 的 X 搜索）不算，它们不会产生新的请求；要另外收费的照旧由「费用」旁边的标记显示。
+- `tool_use` 只存三个数字，工具名、参数和结果都不进日志。它对用户、管理员和 root 都可见，只有消费记录才有。
+- 计费、Token 数、工具附加费、重试、模型状态和客户端收到的内容都不变。没有数据库结构变化，没有新设置，不影响没有用到工具的请求。
+
+**看不出来的情况：**
+
+- 升级前的记录没有这个标记，也不会补上。
+- 客户端把工具结果写成普通的用户消息（例如用 XML 文字描述工具的旧客户端），这种请求会被当成新的提问。
+- 用户在工具执行途中追加的话，或在模型回答之前中断、接着问的新问题，前面紧挨着工具结果，仍算同一次提问，次数接着往上加。
+- 客户端自己删减或总结了历史时，次数从留下来的那条用户消息开始数，会偏小。
+- 只用强制工具来拿结构化输出、不带回结果的客户端，每条都是「第 1 次」。
+- 不支持返回工具调用的渠道（AWS Nova、Cohere、腾讯、讯飞、智谱 v3、百度 v1、PaLM、Dify、Coze），回答里本来就没有工具调用；请求带回工具结果时仍会显示。
+- 实时语音（Realtime）会话和 `/v1/responses/compact`（压缩历史）不标记。
+
+### 客户端自己发的请求：「生成标题」「生成标签」「推荐追问」「压缩历史」
+
+**为什么：** 很多聊天软件会用用户的密钥在后台多发几次请求：给新对话起标题、打标签，回答之后推荐下一个问题，对话太长时压缩历史。用户只问了一次，日志里却有两条或更多。这类记录现在在「消耗」旁边有一个浅紫色标记，点开详情有一段说明，CSV 的「详情」列也带上它。
+
+| 标记 | `other.client_task` | 意思 |
+|---|---|---|
+| 生成标题 | `title` | 客户端请模型给对话起标题。有的客户端在新对话里发一次，有的每条消息都发，用户点「重新生成标题」时也是它 |
+| 生成标签 | `tags` | 客户端请模型给对话打标签 |
+| 推荐追问 | `follow_up` | 客户端请模型推荐接下来可以问什么，有的客户端每次回答之后都发 |
+| 压缩历史 | `summary` | 客户端请模型把前面的对话压缩成摘要，自动触发或用户自己点了压缩 |
+
+**能认出哪些客户端：** 按各客户端源码里固定的提示词认，只看提示词该出现的位置（系统提示词的开头，或最后一条消息的开头和结尾）。
+
+- 标题：Cherry Studio（桌面版和手机版，1.4.4 起自己改了提示词也能认出）、NextChat、LobeHub / LobeChat、Open WebUI、Chatbox、RikkaHub、Kelivo、LibreChat、Dify、FastGPT、big-AGI、Page Assist、Jan、DeepChat、AIaW、Operit、TypingMind、Claude Code、Codex CLI、opencode、Kilo Code、Gemini CLI、Qwen Code、Continue、Zed、Goose、Crush、VS Code Copilot Chat（自己指定了小模型时）。
+- 标签：Open WebUI。
+- 推荐追问：Open WebUI、RikkaHub、Kelivo、Dify、FastGPT、Claude Code、Qwen Code、Cherry Studio 2 的智能体、LobeHub。
+- 压缩历史：NextChat、Open WebUI、LobeHub / LobeChat、Chatbox、Cherry Studio 2、RikkaHub、Kelivo（1.2 起，1.3.5 起自己改了提示词也能认出）、LibreChat、AnythingLLM、FastGPT、Claude Code（离开一会儿再回来时的简短回顾也算）、Codex CLI、opencode 2、Gemini CLI、Qwen Code、Operit。
+
+**认不出来的情况（没有标记，照常计费）：**
+
+- 用户或管理员改过提示词，或客户端新版本换了提示词。Open WebUI、LibreChat、RikkaHub、Kelivo、TypingMind、Page Assist、opencode、Crush、Dify、FastGPT 都可以改。
+- 闭源、提示词不公开的客户端（Msty、ChatWise、OpenCat、BotGem，Codex 的桌面版和 VS Code 扩展）；Cherry Studio 1.4.3 及更早版本的希腊语、西班牙语、法语、葡萄牙语、俄语界面。
+- 还没有收录的压缩请求：opencode 1.x、Cherry Studio 手机版、DeepChat、Jan、Zed、Crush、TypingMind 等。
+- 其他后台请求：改写搜索词、输入补全、整理记忆、选表情，以及 `/v1/responses/compact`。
+- 升级前的记录。AnythingLLM、Cline、Roo Code、GPT Mobile 的标题在本地生成，本来就没有请求。
+
+反过来，把客户端的提示词贴在消息最前面发给模型的人，也可能看到标记：有些提示词没有固定的结尾，后面再加一句自己的问题，照样会被认成客户端发的。自己的助手的系统提示词以某个客户端的提示词开头时也一样。压缩历史的规则大多要求前面已经有对话，所以新对话的第一条消息就贴这类提示词不会被标上。
+
+**用户不想要这些请求时，让他在客户端里关：**（下表的开关和默认值来自客户端源码，菜单位置以用户手里的版本为准。没有特别写明的都只说标题；这些客户端的推荐追问和压缩历史怎么关，没有查到）
+
+| 客户端 | 什么时候发 | 怎么关 | 换便宜的模型 |
+|---|---|---|---|
+| Cherry Studio | 第一次回答之后，一个对话一次，默认开 | 「快速模型设置」里的「对话自动重命名」（1.x 叫「话题自动重命名」） | 「快速模型」 |
+| NextChat | 对话有一定长度后发一次，默认开；摘要在没总结过的历史超过一定长度时反复发 | 「自动生成标题」；摘要是「历史摘要」 | 「对话摘要模型」 |
+| LobeHub / LobeChat | 话题的第一条消息之后（旧版是保存话题时） | 源码里没找到开关 | 「系统任务」里的「话题自动命名」 |
+| Open WebUI | 标题和标签一个对话各一次，追问每次回答之后都发，默认都开 | 用户：「自动生成标题」「自动生成对话标签」「自动生成追问」；管理员：「标题生成」「追问生成」 | 管理员：「系统模型」（旧版叫「任务模型」） |
+| Chatbox | 新对话有内容后约 1 秒，一次，默认开 | 「自动生成聊天标题」 | 「默认话题命名模型」 |
+| RikkaHub | 标题在第一次回答之后，建议在每次回答之后，默认都开 | 「自动生成对话标题」「启用聊天建议」 | 「快速模型」 |
+| Kelivo | 标题在第一条消息或第一次回答之后，默认开；建议默认关 | 「标题总结模型」处的开关 | 「标题总结模型」 |
+| Jan | 第 1 次回答之后，以后每 4 次回答再发一次，默认开 | 「自动生成对话标题」 | 不能换，用对话的模型 |
+| LibreChat | 一个对话一次 | 只有管理员能关 | 管理员：`titleModel` |
+| Dify | 新对话开始后约 1 秒 | API 调用方传 `auto_generate_name: false` | 工作空间的默认系统模型 |
+| Claude Code | 第一条消息之后，新版本之后还可能更新；2.1.70 及更早版本每条消息都发 | 环境变量 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` | 环境变量 `ANTHROPIC_DEFAULT_HAIKU_MODEL` |
+| Codex CLI | 第一条消息之后 | 源码里没找到开关 | 接网关时用当前模型 |
+| opencode | 第一条消息之后 | 停用 title 智能体 | `small_model`（v1）或 title 智能体的模型 |
+| Zed | 第一轮，带上整段对话 | `agent.auto_generate_thread_titles: false` | `agent.thread_summary_model` |
+| Qwen Code | 设置了快速模型时，回答之后 | 环境变量 `QWEN_DISABLE_AUTO_TITLE=1` | 快速模型 |
+| Continue | 第一次回答之后 | `disableSessionTitles` | 不能换 |
+
+**说明：**
+
+- 日志只存种类，不存提示词、对话内容和客户端名称，对用户、管理员和 root 都可见，只有消费记录才有。网关不拦截、不修改、不打折，计费、Token、重试和模型状态都不变。
+- 有 `client_task` 的记录不再写 `tool_use`：用强制工具拿标题的请求、接在工具调用后面的压缩请求，都不是同一次提问的下一轮。
+- 识别用的是客户端发来的原始请求，在渠道转换和加上渠道系统提示词之前。请求插件的 `ingress` 阶段如果把文字加进了同一段系统提示词的前面，就认不出来。
+- 每次请求只比较很短的几段文字，耗时不随对话变长而增加。
+
+**怎么加一条规则：** 客户端的提示词变了，或要支持新的客户端时，改 `relay/common/client_task_rules.go`。从客户端源码里找到提示词，在对应种类下加一项：客户端和版本（`client`）、种类（`kind`）、位置（`in`）、开头的固定文字（`texts`，几个版本或语言写几条），再加上能加的限制（`end` 结尾、`contains`、`nearEnd`、`firstExchange` 只认新对话、`afterMessages` 只认接在对话后面的）。旧文字不要删，还有人用旧版本。人平时会说的短句（例如「给对话起个标题」）不要加。`go test ./relay/common -run ClientTask` 会自动用新规则在四种请求格式里各跑一遍，并确认前面多了字就不认；写了 `end` 的，后面多了字也不认。只收公开客户端的提示词。
+
+**升级与回滚：** 直接升级即可。回滚后旧版本不认识 `tool_use` 和 `client_task`，忽略它们。

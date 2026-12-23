@@ -250,41 +250,77 @@ func observeStreamChoices(c *gin.Context, info *relaycommon.RelayInfo, data stri
 			noteRejectedFinish(c, *choice.FinishReason)
 			info.StreamStatus.MarkCompleted()
 		}
-		for i, tc := range choice.Delta.ToolCalls {
-			name := strings.TrimSpace(tc.Function.Name)
+		*names = append(*names, startedToolCalls(&choice, seen)...)
+		if len(*names) == 0 && choice.FinishReason != nil && *choice.FinishReason == constant.FinishReasonFunctionCall {
+			// The legacy function_call member is not decoded; its finish
+			// reason stands for the one call it can hold.
+			*names = append(*names, "")
+		}
+	}
+}
+
+// startedToolCalls returns the names of the tool calls that start in one
+// choice of a chunk; a call that comes in pieces starts once. seen belongs to
+// the whole stream. The name is empty for a custom tool, which chat
+// completions keeps outside the function member.
+func startedToolCalls(choice *dto.ChatCompletionsStreamResponseChoice, seen map[string]struct{}) []string {
+	var names []string
+	for i, tc := range choice.Delta.ToolCalls {
+		name := strings.TrimSpace(tc.Function.Name)
+		callID := strings.TrimSpace(tc.ID)
+		if name == "" && (tc.Type != dto.CustomType || callID == "") {
+			continue
+		}
+		toolIdx := i
+		if tc.Index != nil {
+			toolIdx = *tc.Index
+		}
+		fallbackKey := fmt.Sprintf("index\x00%d\x00%d\x00%s", choice.Index, toolIdx, name)
+		activeKey := fmt.Sprintf("active\x00%d\x00%d\x00%s", choice.Index, toolIdx, name)
+		if callID != "" {
+			idKind := "id"
 			if name == "" {
+				// Apart from the function calls, whose names are billed.
+				idKind = "custom"
+			}
+			idKey := fmt.Sprintf("%s\x00%d\x00%s", idKind, choice.Index, callID)
+			if _, ok := seen[idKey]; ok {
 				continue
 			}
-			toolIdx := i
-			if tc.Index != nil {
-				toolIdx = *tc.Index
+			seen[idKey] = struct{}{}
+			seen[activeKey] = struct{}{}
+			if _, delayedID := seen[fallbackKey]; delayedID {
+				delete(seen, fallbackKey)
+				continue
 			}
-			fallbackKey := fmt.Sprintf("index\x00%d\x00%d\x00%s", choice.Index, toolIdx, name)
-			activeKey := fmt.Sprintf("active\x00%d\x00%d\x00%s", choice.Index, toolIdx, name)
-			callID := strings.TrimSpace(tc.ID)
-			if callID != "" {
-				idKey := fmt.Sprintf("id\x00%d\x00%s", choice.Index, callID)
-				if _, ok := seen[idKey]; ok {
-					continue
-				}
-				seen[idKey] = struct{}{}
-				seen[activeKey] = struct{}{}
-				if _, delayedID := seen[fallbackKey]; delayedID {
-					delete(seen, fallbackKey)
-					continue
-				}
-			} else {
-				if _, ok := seen[fallbackKey]; ok {
-					continue
-				}
-				if _, ok := seen[activeKey]; ok {
-					continue
-				}
-				seen[fallbackKey] = struct{}{}
-				seen[activeKey] = struct{}{}
+		} else {
+			if _, ok := seen[fallbackKey]; ok {
+				continue
 			}
-			*names = append(*names, name)
+			if _, ok := seen[activeKey]; ok {
+				continue
+			}
+			seen[fallbackKey] = struct{}{}
+			seen[activeKey] = struct{}{}
 		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// CountStreamClientTools counts the tool calls that start in a chat chunk for
+// the usage log, on a path that does not bill them. seen belongs to the whole
+// stream.
+func CountStreamClientTools(info *relaycommon.RelayInfo, choices []dto.ChatCompletionsStreamResponseChoice, seen map[string]struct{}) {
+	for i := range choices {
+		info.AddClientToolCalls(len(startedToolCalls(&choices[i], seen)))
+	}
+}
+
+// CountClientTools is CountStreamClientTools for a whole chat answer.
+func CountClientTools(info *relaycommon.RelayInfo, choices []dto.OpenAITextResponseChoice) {
+	for i := range choices {
+		info.AddClientToolCalls(len(choices[i].Message.ParseToolCalls()))
 	}
 }
 
@@ -331,8 +367,12 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	for _, choice := range simpleResponse.Choices {
-		for _, tc := range choice.Message.ParseToolCalls() {
+		toolCalls := choice.Message.ParseToolCalls()
+		for _, tc := range toolCalls {
 			info.CountBillableToolCall(dto.BuildInCallFunctionCall, tc.Function.Name)
+		}
+		if len(toolCalls) == 0 && choice.FinishReason == constant.FinishReasonFunctionCall {
+			info.AddClientToolCalls(1)
 		}
 	}
 	info.ApplyVendorToolUsage(responseBody)

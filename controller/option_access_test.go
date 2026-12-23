@@ -288,6 +288,92 @@ func TestUpdateTopUpPromotionsOption(t *testing.T) {
 	assert.Equal(t, stored, listedOptions(t, optionTestRoot, common.RoleRootUser)[operation_setting.TopUpPromotionsOptionKey])
 }
 
+// The texts for answers without output are cleaned and stored in one row, a
+// refused value changes nothing, and the audit row names only the setting.
+func TestUpdateLogRejectTextsOption(t *testing.T) {
+	db := setupOptionAccessTest(t)
+	const key = operation_setting.LogRejectTextsOptionKey
+	const notObject, unknown = "The texts for answers without output must be a JSON object", "Unknown reason for an answer without output: {{reason}}"
+	const longLabel, longExplanation = "The short title for {{reason}} can have at most {{max}} characters", "The explanation for {{reason}} can have at most {{max}} characters"
+	require.Equal(t, "{}", listedOptions(t, optionTestAdmin, common.RoleAdminUser)[key])
+	previous := "{}"
+	for _, tc := range []struct {
+		name string
+		// value is the saved value, or its texts in label, explanation order
+		// for the reason refusal.
+		value        any
+		stored       string
+		errorKey     string
+		errorReasons map[string]any
+	}{
+		{name: "surrounding space, line endings and control characters", value: [2]string{" 官方\t限制\u0007\r\n了\u0000 ", "\r\n 第一行\r\n第二行\r第三行\u2028第四行\u001b\u0085\n"},
+			stored: `{"refusal":{"label":"官方 限制 了","explanation":"第一行\n第二行\n第三行\n第四行"}}`},
+		{name: "characters of markup", value: [2]string{"<b>&", "[a](https://example.com) <img src=x> {{reason}}"},
+			stored: `{"refusal":{"label":"\u003cb\u003e\u0026","explanation":"[a](https://example.com) \u003cimg src=x\u003e {{reason}}"}}`},
+		{name: "two reasons, empty texts left out", value: `{"empty_answer":{"label":"空","explanation":" \u200b"},"content_filter":{"explanation":"过滤"},"prompt_blocked":{"label":"","explanation":"\n"},"refusal":null}`,
+			stored: `{"content_filter":{"explanation":"过滤"},"empty_answer":{"label":"空"}}`},
+		{name: "unknown reason", value: `{"max_tokens":{"label":"x"}}`, errorKey: unknown, errorReasons: map[string]any{"reason": "max_tokens"}},
+		{name: "list", value: `[]`, errorKey: notObject},
+		{name: "text of a wrong type", value: `{"refusal":{"label":1}}`, errorKey: notObject},
+		{name: "empty value", value: ``, errorKey: notObject},
+		{name: "longest texts", value: [2]string{" " + strings.Repeat("字", 20) + " ", strings.Repeat("行\r\n", 249) + "行尾"},
+			stored: `{"refusal":{"label":"` + strings.Repeat("字", 20) + `","explanation":"` + strings.Repeat(`行\n`, 249) + `行尾"}}`},
+		{name: "one character too many in the label", value: [2]string{strings.Repeat("字", 21), ""}, errorKey: longLabel, errorReasons: map[string]any{"reason": "refusal", "max": float64(20)}},
+		{name: "one character too many in the explanation", value: [2]string{"", strings.Repeat("字", 501)}, errorKey: longExplanation, errorReasons: map[string]any{"reason": "refusal", "max": float64(500)}},
+		{name: "an emoji of ten code points is one character", value: [2]string{strings.Repeat("👩🏻‍❤️‍💋‍👨🏼", 20), ""}, stored: `{"refusal":{"label":"` + strings.Repeat("👩🏻‍❤️‍💋‍👨🏼", 20) + `"}}`},
+		{name: "marks piled up on one character", value: [2]string{"a" + strings.Repeat("\u0301", 240), ""}, errorKey: longLabel, errorReasons: map[string]any{"reason": "refusal", "max": float64(20)}},
+		{name: "all texts cleared", value: [2]string{"", " \n "}, stored: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := tc.value
+			if texts, ok := value.([2]string); ok {
+				data, err := common.Marshal(map[string]operation_setting.LogRejectText{"refusal": {Label: texts[0], Explanation: texts[1]}})
+				require.NoError(t, err)
+				value = string(data)
+			}
+			body, err := common.Marshal(OptionUpdateRequest{Key: key, Value: value})
+			require.NoError(t, err)
+			recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), optionTestAdmin, common.RoleAdminUser)
+			var response struct {
+				Success bool           `json:"success"`
+				Key     string         `json:"message_key"`
+				Params  map[string]any `json:"message_params"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			want := previous
+			if tc.errorKey == "" {
+				want = tc.stored
+			}
+			assert.Equal(t, tc.errorKey == "", response.Success, recorder.Body.String())
+			assert.Equal(t, tc.errorKey, response.Key)
+			assert.Equal(t, tc.errorReasons, response.Params)
+			var option model.Option
+			require.NoError(t, db.Where(map[string]any{"key": key}).Take(&option).Error)
+			assert.Equal(t, want, option.Value)
+			previous = want
+
+			// Another node, or this one after a restart, loads the same texts.
+			effective := operation_setting.GetLogSetting().RejectTexts
+			operation_setting.GetLogSetting().RejectTexts = nil
+			require.NoError(t, model.LoadOptionsFromDatabase())
+			assert.Equal(t, effective, operation_setting.GetLogSetting().RejectTexts)
+			loaded, err := common.Marshal(effective)
+			require.NoError(t, err)
+			assert.Equal(t, want, string(loaded))
+		})
+	}
+
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "option.update").Find(&audits).Error)
+	require.Len(t, audits, 6)
+	assert.Equal(t, "Updated system setting "+key, audits[0].Content)
+
+	assert.Error(t, model.UpdateOption(key, `{"max_tokens":{"label":"x"}}`), "every way to save an option checks the texts")
+	require.NoError(t, authz.SetUserPermissions(106, authz.PermissionsMap{authz.ResourceOption: {authz.ActionWrite: false}}))
+	recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", `{"key":"`+key+`","value":"{}"}`, 106, common.RoleAdminUser)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
+}
+
 // An admin's change to what privileged sign-ins trust (identity endpoints
 // and secrets, mail delivery, ServerAddress, custom OAuth providers) turns the
 // review hold on in the same save, with its own audit row; saving the same

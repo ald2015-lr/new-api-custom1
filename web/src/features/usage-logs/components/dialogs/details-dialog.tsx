@@ -51,6 +51,7 @@ import {
   LogIn,
   Workflow,
 } from 'lucide-react'
+import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -83,6 +84,7 @@ import { AuditDetailFields } from '../../audit/components/audit-detail-fields'
 import { LOG_TYPE_ENUM } from '../../constants'
 import type { UsageLog } from '../../data/schema'
 import {
+  getClientTaskText,
   getLogOther,
   getParamOverrideActionLabel,
   parseAuditLine,
@@ -94,6 +96,7 @@ import {
   getResponseTimeColor,
   getReasoningEffortVariant,
   getRejectReasonText,
+  getToolUseText,
   logTokenName,
   renderAuditContent,
   renderLogContent,
@@ -104,7 +107,11 @@ import {
   isPerCallBilling,
   isTimingLogType,
 } from '../../lib/utils'
-import { USAGE_BILLING_PATH, type LogOtherData } from '../../types'
+import {
+  USAGE_BILLING_PATH,
+  type LogOtherData,
+  type RejectTexts,
+} from '../../types'
 import { ResponseModelDetails } from '../model-badge'
 import { PluginAuthorLink } from '../plugin-author-link'
 import {
@@ -539,6 +546,7 @@ interface DetailsDialogProps {
   log: UsageLog
   isAdmin: boolean
   isRoot: boolean
+  rejectTexts?: RejectTexts
   open: boolean
   onOpenChange: (open: boolean) => void
 }
@@ -546,6 +554,9 @@ interface DetailsDialogProps {
 export function DetailsDialog(props: DetailsDialogProps) {
   const { t } = useTranslation()
   const { copiedText, copyToClipboard } = useCopyToClipboard({ notify: false })
+  // Focus starts at the top of the details. The first button can be the copy
+  // button at their end, and focusing that scrolls the explanations away.
+  const contentRef = useRef<HTMLDivElement>(null)
   // Plugin icons are served to plugin readers only.
   const canLoadPluginIcons = useAuthStore((state) =>
     holdsAdminPermission(
@@ -581,8 +592,10 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const showAdminIp =
     !!props.log.ip && (showTiming || (props.isAdmin && isTopup))
   const adminInfo = other?.admin_info
-  const rejectReason = getRejectReasonText(other, t)
+  const rejectReason = getRejectReasonText(other, t, props.rejectTexts)
   const rawRejectReason = props.isAdmin ? adminInfo?.reject_reason : undefined
+  const clientTask = getClientTaskText(props.log, other, t)
+  const toolUse = getToolUseText(props.log, other, t)
   const topupAuditFields =
     isTopup && props.isAdmin && adminInfo
       ? ([
@@ -730,8 +743,13 @@ export function DetailsDialog(props: DetailsDialogProps) {
       descriptionClassName='sr-only'
       contentHeight='min(72dvh, 720px)'
       bodyClassName='pr-2 sm:pr-4'
+      initialFocus={contentRef}
     >
-      <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
+      <div
+        ref={contentRef}
+        tabIndex={-1}
+        className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 outline-none sm:space-y-3'
+      >
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>
           {props.log.request_id && (
@@ -932,7 +950,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
             }
             variant='danger'
           >
-            <p className='text-xs wrap-break-word'>
+            <p className='text-xs wrap-break-word whitespace-pre-wrap'>
               {rejectReason?.explanation ?? rawRejectReason}
             </p>
             {rejectReason && rawRejectReason && (
@@ -940,6 +958,53 @@ export function DetailsDialog(props: DetailsDialogProps) {
                 label={t('Original value')}
                 value={rawRejectReason}
                 mono
+              />
+            )}
+          </DetailSection>
+        )}
+
+        {/* What the client sent this request for, beside the user's questions */}
+        {clientTask && (
+          <DetailSection label={clientTask.label}>
+            <p className='text-xs leading-relaxed wrap-break-word'>
+              {clientTask.explanation}
+            </p>
+            <DetailRow
+              label={t('This request')}
+              value={
+                <span className='break-normal'>{t('Sent by your client')}</span>
+              }
+            />
+          </DetailSection>
+        )}
+
+        {/* Why one question can have several log entries */}
+        {toolUse && (
+          <DetailSection label={t('Tool call')}>
+            <p className='text-xs leading-relaxed wrap-break-word'>
+              {t(
+                'When the model needs a tool to answer, such as reading a file, searching or running a command, your client runs the tool and sends the result back to the model automatically. Each time it does, that is a new request with its own charge, so one question can have several log entries. This is not a duplicate charge.'
+              )}
+            </p>
+            {toolUse.request && (
+              <DetailRow
+                label={t('This request')}
+                // A sentence, unlike the IDs that a row breaks anywhere.
+                value={<span className='break-normal'>{toolUse.request}</span>}
+              />
+            )}
+            {!!other?.tool_use?.results && (
+              <DetailRow
+                label={t('Tool results sent back')}
+                value={t('{{value}} item(s)', {
+                  value: other.tool_use.results,
+                })}
+              />
+            )}
+            {!!other?.tool_use?.calls && (
+              <DetailRow
+                label={t('Tools the model asked for')}
+                value={t('{{value}} item(s)', { value: other.tool_use.calls })}
               />
             )}
           </DetailSection>

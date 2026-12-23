@@ -6178,6 +6178,170 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 	}
 }
 
+// The consume log says which request of a tool chain a row is, for every
+// channel type whose answers can ask the client to run a tool, streamed or
+// not, and holds nothing of the tool, its arguments or its result. A request
+// the client sent by itself is named by its kind instead, and nothing of its
+// prompt is stored either.
+func TestConsumeLogShowsToolUse(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	logConsume, batchUpdate, streamingTimeout := common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout = logConsume, batchUpdate, streamingTimeout
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout = true, false, 30
+
+	const (
+		toolName = "private_tool"
+		args     = `{\"path\":\"private_argument\"}`
+	)
+	call := `{"index":%d,"id":"call_%d","type":"function","function":{"name":"` + toolName + `","arguments":"` + args + `"}}`
+	calls := fmt.Sprintf(call, 0, 0) + "," + fmt.Sprintf(call, 1, 1)
+	chat := `{"id":"c","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[` + calls + `]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+	chatStream := `data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[` + calls + `]},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}` + "\n\ndata: [DONE]\n\n"
+	toolUse := `{"type":"tool_use","id":"toolu_%d","name":"` + toolName + `","input":{"path":"private_argument"}}`
+	claude := `{"id":"m","type":"message","role":"assistant","model":"m","content":[` + fmt.Sprintf(toolUse, 0) + "," + fmt.Sprintf(toolUse, 1) + `],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":1}}`
+	claudeStream := `data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}` + "\n\n" +
+		`data: {"type":"content_block_start","index":0,"content_block":` + fmt.Sprintf(toolUse, 0) + "}\n\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n" +
+		`data: {"type":"content_block_start","index":1,"content_block":` + fmt.Sprintf(toolUse, 1) + "}\n\n" + `data: {"type":"content_block_stop","index":1}` + "\n\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n"
+	functionCall := `{"functionCall":{"name":"` + toolName + `","args":{"path":"private_argument"}}}`
+	gemini := `{"candidates":[{"content":{"role":"model","parts":[` + functionCall + "," + functionCall + `]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}`
+	ollama := `{"model":"m","created_at":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"` + toolName + `","arguments":{"path":"private_argument"}}},{"function":{"name":"` + toolName + `","arguments":{"path":"private_argument"}}}]},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":1}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var request struct {
+			Stream bool `json:"stream"`
+		}
+		_ = common.Unmarshal(body, &request)
+		reply, contentType := "", "application/json"
+		if request.Stream || strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			contentType = "text/event-stream"
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/chat/completions") && request.Stream:
+			reply = chatStream
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			reply = chat
+		case r.URL.Path == "/v1/messages" && request.Stream:
+			reply = claudeStream
+		case r.URL.Path == "/v1/messages":
+			reply = claude
+		case strings.HasSuffix(r.URL.Path, ":generateContent"):
+			reply = gemini
+		case strings.HasSuffix(r.URL.Path, ":streamGenerateContent"):
+			reply = "data: " + gemini + "\n\n"
+		case r.URL.Path == "/api/chat":
+			reply = ollama + "\n"
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(upstream.Close)
+
+	user := model.User{Id: 6800000 + int(relayRouterTestUsers.Add(1)), Username: "tool-use-user", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "toolusetestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	prices := map[string]float64{}
+	channels := map[string]int{
+		"tool-openai": constant.ChannelTypeOpenAI, "tool-claude": constant.ChannelTypeAnthropic, "tool-gemini": constant.ChannelTypeGemini,
+		"tool-xai": constant.ChannelTypeXai, "tool-cloudflare": constant.ChannelCloudflare, "tool-ollama": constant.ChannelTypeOllama,
+	}
+	for name, channelType := range channels {
+		prices[name] = 0.01
+		priority := int64(0)
+		channel := model.Channel{Name: name, Key: "sk-" + name, Status: common.ChannelStatusEnabled, Type: channelType, Group: "default", Models: name, BaseURL: &upstream.URL, Priority: &priority, Other: "account"}
+		require.NoError(t, model.DB.Create(&channel).Error)
+		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true, Priority: &priority}).Error)
+	}
+	encodedPrices, err := common.Marshal(prices)
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(encodedPrices)))
+
+	chatHistory := `"messages":[{"role":"user","content":"q"},{"role":"assistant","tool_calls":[` + calls + `]},{"role":"tool","tool_call_id":"call_0","content":"private_result"},{"role":"tool","tool_call_id":"call_1","content":"private_result"}]`
+	claudeHistory := `"max_tokens":16,"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[` + fmt.Sprintf(toolUse, 0) + `]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_0","content":"private_result"}]}]`
+	geminiHistory := `"contents":[{"role":"user","parts":[{"text":"q"}]},{"role":"model","parts":[` + functionCall + `]},{"role":"user","parts":[{"functionResponse":{"name":"` + toolName + `","response":{"r":"private_result"}}}]}]`
+	responsesHistory := `"input":[{"role":"user","content":"q"},{"type":"function_call","call_id":"call_0","name":"` + toolName + `","arguments":"` + args + `"},{"type":"function_call_output","call_id":"call_0","output":"private_result"}]`
+
+	const (
+		title    = `You are a professional conversation summarizer. Generate a concise title that captures the essence of the conversation. private_rule\n- Use the language specified by the locale code: en-US`
+		followUp = `Human: private_question\nAssistant: a\nPlease help me predict the three most likely questions that human would ask, and keep each question short.\nquestions:`
+		summary  = `You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task. private_rule helping the next LLM seamlessly continue the work.`
+	)
+	forcedTool := `"tools":[{"type":"function","function":{"name":"` + toolName + `","parameters":{}}}],"tool_choice":"required",`
+	chatTitle := forcedTool + `"messages":[{"role":"system","content":"` + title + `"},{"role":"user","content":"private_question"}]`
+	claudeSummary := strings.TrimSuffix(claudeHistory, `}]}]`) + `},{"type":"text","text":"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions. private_rule"}]}]`
+	geminiFollowUp := `"contents":[{"role":"user","parts":[{"text":"` + followUp + `"}]}]`
+	responsesSummary := strings.TrimSuffix(responsesHistory, `]`) + `,{"role":"user","content":[{"type":"input_text","text":"` + summary + `"}]}]`
+
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetRelayRouter(engine)
+	// /v1/responses is a host protocol route.
+	SetTaskPluginProtocolRouter(engine)
+	for _, tc := range []struct{ name, model, path, history, want string }{
+		{"title that forces a tool", "tool-openai", "/v1/chat/completions", chatTitle, `"title"`},
+		{"summary after a tool chain, claude", "tool-claude", "/v1/messages", claudeSummary, `"summary"`},
+		{"follow-up question, gemini", "tool-gemini", "/v1beta/models/tool-gemini:generateContent", geminiFollowUp, `"follow_up"`},
+		{"summary after a tool chain, responses client", "tool-claude", "/v1/responses", responsesSummary, `"summary"`},
+		{"openai chat", "tool-openai", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
+		{"openai channel, claude client", "tool-openai", "/v1/messages", claudeHistory, `{"calls":2,"results":1,"step":2}`},
+		{"claude", "tool-claude", "/v1/messages", claudeHistory, `{"calls":2,"results":1,"step":2}`},
+		{"claude channel, chat client", "tool-claude", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
+		{"claude channel, responses client", "tool-claude", "/v1/responses", responsesHistory, `{"calls":2,"results":1,"step":2}`},
+		{"gemini", "tool-gemini", "/v1beta/models/tool-gemini:generateContent", geminiHistory, `{"calls":2,"results":1,"step":2}`},
+		{"gemini channel, chat client", "tool-gemini", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
+		{"gemini channel, responses client", "tool-gemini", "/v1/responses", responsesHistory, `{"calls":2,"results":1,"step":2}`},
+		{"xai", "tool-xai", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
+		{"cloudflare", "tool-cloudflare", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
+		{"ollama", "tool-ollama", "/v1/chat/completions", chatHistory, `{"calls":2,"results":2,"step":2}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stream=%t", tc.name, stream), func(t *testing.T) {
+				path, body := tc.path, fmt.Sprintf(`{"model":%q,"stream":%t,%s}`, tc.model, stream, tc.history)
+				if strings.HasPrefix(path, "/v1beta/") {
+					body = "{" + tc.history + "}"
+					if stream {
+						path = strings.Replace(path, ":generateContent", ":streamGenerateContent", 1) + "?alt=sse"
+					}
+				}
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer toolusetestkey")
+				engine.ServeHTTP(recorder, request)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.Contains(t, recorder.Body.String(), toolName, "the client gets the call")
+
+				var row model.Log
+				require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).First(&row).Error)
+				other, err := common.StrToMap(row.Other)
+				require.NoError(t, err)
+				field, absent := "tool_use", "client_task"
+				if strings.HasPrefix(tc.want, `"`) {
+					field, absent = absent, field
+				}
+				got, err := common.Marshal(other[field])
+				require.NoError(t, err)
+				assert.JSONEq(t, tc.want, string(got))
+				assert.NotContains(t, other, absent)
+				stored, err := common.Marshal(row)
+				require.NoError(t, err)
+				assert.NotContains(t, string(stored), "private_", "no tool name, argument, result or prompt is stored")
+			})
+		}
+	}
+}
+
 // fingerprintDiffUpstream answers the four client protocols of the
 // no-special-branch test with fixed synthetic replies and records every
 // request it receives. The Messages reply without a stream reports no usage.

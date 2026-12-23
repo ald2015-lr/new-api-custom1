@@ -43,6 +43,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	info.ObserveResponseModel(responsesResp.Model)
 	NoteResponsesContentFilter(c, &responsesResp)
+	info.ObserveResponsesClientTools(responsesResp.Output...)
 	responseValue, usage, err := convertResponsesResponseForClient(c, info, &responsesResp)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
@@ -95,6 +96,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 		}
 		service.ObserveResponsesOutcome(info, &streamResp)
 		NoteResponsesContentFilter(c, streamResp.Response)
+		info.ObserveResponsesEventClientTools(&streamResp)
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
@@ -283,6 +285,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 		service.ObserveResponsesOutcome(info, &streamResp)
 		NoteResponsesContentFilter(c, streamResp.Response)
+		info.ObserveResponsesEventClientTools(&streamResp)
 		switch streamResp.Type {
 		case "error", "response.error", "response.failed", "response.cancelled", "response.canceled":
 			// Each ends the response before it is complete. The client
