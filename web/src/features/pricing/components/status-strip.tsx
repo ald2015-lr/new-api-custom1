@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { getSuccessRateDotClass } from '@/features/performance-metrics/lib/format'
+import type { IdleStatusColor } from '@/features/performance-metrics/types'
 import { cn } from '@/lib/utils'
 
 import type { StatusBarTitle, StatusSlot } from '../lib/status-bars'
@@ -25,17 +26,24 @@ export type StatusBarsProps = {
   slots: readonly StatusSlot[]
   /** The native title of a bar (createStatusBarTitle). */
   title: StatusBarTitle
+  /** The colour of a bar without requests; grey when the server names none. */
+  idleColor?: IdleStatusColor
 }
 
 /**
  * The bars of a status strip, oldest first, filling the strip the caller
  * lays out (a flex row with a fixed height and gap): each bar takes an equal
  * share of the width and the full height. A bar with requests takes the
- * colour of its success rate; one without is a grey that shows against the
- * card in every theme (`bg-muted` nearly equals the card, so periods without
- * requests looked like missing bars).
+ * colour of its success rate. One without is the green of a full success rate
+ * or a grey that shows against the card in every theme (`bg-muted` nearly
+ * equals the card, so periods without requests looked like missing bars); its
+ * title says in both cases that it had no requests.
  */
 export function StatusBars(props: StatusBarsProps) {
+  const idleClass =
+    props.idleColor === 'green'
+      ? getSuccessRateDotClass(100)
+      : 'bg-muted-foreground/30'
   return props.slots.map((slot) => (
     <span
       key={slot.start}
@@ -43,9 +51,7 @@ export function StatusBars(props: StatusBarsProps) {
       title={props.title(slot.start, slot.seconds, slot.rate)}
       className={cn(
         'h-full min-w-0 flex-1 rounded-xs',
-        slot.rate == null
-          ? 'bg-muted-foreground/30'
-          : getSuccessRateDotClass(slot.rate)
+        slot.rate == null ? idleClass : getSuccessRateDotClass(slot.rate)
       )}
     />
   ))

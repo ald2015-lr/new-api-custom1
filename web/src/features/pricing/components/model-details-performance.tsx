@@ -278,6 +278,7 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
                   series={uptimeByGroup[perf.group] ?? []}
                   overallSuccessRate={perf.success_rate}
                   windowEnd={metricsQuery.data?.data.window_end}
+                  idleColor={metricsQuery.data?.data.idle_status_color}
                 />
               ),
             },

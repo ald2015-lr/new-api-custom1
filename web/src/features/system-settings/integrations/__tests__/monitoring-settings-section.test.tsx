@@ -37,6 +37,7 @@ const RETENTION_HINT =
 const STATUS_WINDOW = 'Status bar time range (hours)'
 const STATUS_WINDOW_ERROR =
   'Status bar time range must be an integer between 1 and 168 hours'
+const IDLE_GRAY = 'Show periods without requests in gray'
 
 beforeEach(() => {
   vi.spyOn(api, 'put').mockResolvedValue({
@@ -79,6 +80,7 @@ function values(
     'perf_metrics_setting.bucket_time': bucket,
     'perf_metrics_setting.retention_days': retentionDays,
     'perf_metrics_setting.status_window_hours': 6,
+    'perf_metrics_setting.idle_status_gray': false,
   }
 }
 
@@ -138,6 +140,7 @@ describe('model performance metrics settings', () => {
     expect(screen.getByRole('spinbutton', { name: STATUS_WINDOW })).toHaveValue(
       6
     )
+    expect(screen.getByRole('switch', { name: IDLE_GRAY })).not.toBeChecked()
   })
 
   it('saves a new status bar time range under its option key', async () => {
@@ -176,7 +179,24 @@ describe('model performance metrics settings', () => {
     }
   )
 
-  it('disables the status bar time range while metrics are off', () => {
+  it('saves the gray switch under its option key', async () => {
+    renderSection(
+      <MonitoringSettingsSection defaultValues={values('5min', 30)} />
+    )
+
+    fireEvent.click(screen.getByRole('switch', { name: IDLE_GRAY }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith('/api/option/', {
+        key: 'perf_metrics_setting.idle_status_gray',
+        value: true,
+      })
+    )
+    expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  it('disables the status bar settings while metrics are off', () => {
     renderSection(
       <MonitoringSettingsSection
         defaultValues={{
@@ -189,5 +209,9 @@ describe('model performance metrics settings', () => {
     expect(
       screen.getByRole('spinbutton', { name: STATUS_WINDOW })
     ).toBeDisabled()
+    expect(screen.getByRole('switch', { name: IDLE_GRAY })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    )
   })
 })

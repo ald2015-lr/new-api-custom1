@@ -63,8 +63,11 @@ type QueryResult struct {
 	WindowEnd    int64         `json:"window_end"`
 	// BucketSeconds is the configured bucket size (60, 300 or 3600), so
 	// clients can label the points; the series keep their raw buckets.
-	BucketSeconds int64         `json:"bucket_seconds"`
-	Groups        []GroupResult `json:"groups"`
+	BucketSeconds int64 `json:"bucket_seconds"`
+	// IdleStatusColor is the colour of the status bars' periods without
+	// requests (perf_metrics_setting.GetIdleStatusColor).
+	IdleStatusColor string        `json:"idle_status_color,omitempty"`
+	Groups          []GroupResult `json:"groups"`
 }
 
 // SuccessRatePoint is one status point: the success rate of the requests in
@@ -100,6 +103,9 @@ type SummaryAllResult struct {
 	// point StatusPointCount-1 points before the one WindowEnd falls in.
 	StatusPointSeconds int64 `json:"status_point_seconds"`
 	StatusPointCount   int   `json:"status_point_count"`
+	// IdleStatusColor is the colour of the periods without requests on the
+	// pricing page (perf_metrics_setting.GetIdleStatusColor).
+	IdleStatusColor string `json:"idle_status_color,omitempty"`
 	// ModelNamesIgnoreCase is set on the pricing page's summary when the
 	// database takes names that differ only in case (or trailing spaces) for
 	// one name. Models then lists the spellings that have rows of their own;

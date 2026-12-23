@@ -20,12 +20,15 @@ import type { TFunction } from 'i18next'
 import { createContext } from 'react'
 
 import { formatUptimePct } from '@/features/performance-metrics/lib/format'
-import type { SuccessRatePoint } from '@/features/performance-metrics/types'
+import type {
+  IdleStatusColor,
+  SuccessRatePoint,
+} from '@/features/performance-metrics/types'
 
 // ----------------------------------------------------------------------------
 // Status bars: the status window drawn edge to edge as bars of whole status
-// points, as many as fit the strip, newest on the right, grey where a bar's
-// periods had no requests
+// points, as many as fit the strip, newest on the right. Where a bar's periods
+// had no requests it is green or grey, as the site chose.
 // ----------------------------------------------------------------------------
 
 /** Bucket sizes the server aggregates by: 1 minute, 5 minutes or 1 hour. */
@@ -57,6 +60,8 @@ export type StatusWindow = {
   pointCount?: number
   /** When the summary was read (Unix seconds): the window ends there. */
   windowEnd?: number
+  /** The colour of bars without requests, as the summary reports it. */
+  idleColor?: IdleStatusColor
   /** No summary yet: the strips show a loading placeholder. */
   pending?: boolean
 }
@@ -112,7 +117,7 @@ function isPositiveInteger(value: unknown): value is number {
  * older server implies (its point grid computed here, the window ending now).
  */
 export function resolveStatusGrid(
-  window: Omit<StatusWindow, 'pending'>,
+  window: Omit<StatusWindow, 'pending' | 'idleColor'>,
   nowSeconds: number
 ): StatusGrid {
   const bucketSeconds = normalizeBucketSeconds(window.bucketSeconds)

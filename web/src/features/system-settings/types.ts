@@ -536,6 +536,7 @@ export type OperationsSettings = {
   'perf_metrics_setting.bucket_time': 'hour' | 'minute' | '5min'
   'perf_metrics_setting.retention_days': number
   'perf_metrics_setting.status_window_hours': number
+  'perf_metrics_setting.idle_status_gray': boolean
 }
 
 export type SecuritySettings = {

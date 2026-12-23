@@ -57,6 +57,8 @@ const OPERATIONS_SECTIONS = [
             settings['perf_metrics_setting.retention_days'] ?? 0,
           'perf_metrics_setting.status_window_hours':
             settings['perf_metrics_setting.status_window_hours'] ?? 6,
+          'perf_metrics_setting.idle_status_gray':
+            settings['perf_metrics_setting.idle_status_gray'] ?? false,
         }}
       />
     ),

@@ -1682,6 +1682,57 @@ func (l *pausingLogger) Trace(context.Context, time.Time, func() (string, int64)
 	}
 }
 
+// TestIdleStatusColorFollowsTheSetting: periods without requests are green
+// unless the site chose gray, and have no colour while metrics are off. A
+// change shows at once, also in a summary answered from memory, for a visitor
+// without any allowed group and for a page that names its models.
+func TestIdleStatusColorFollowsTheSetting(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, _ := useSummaryCache(t)
+	previous := perf_metrics_setting.GetSetting()
+	set := func(enabled, gray bool) {
+		t.Helper()
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+			"perf_metrics_setting.enabled":          fmt.Sprint(enabled),
+			"perf_metrics_setting.idle_status_gray": fmt.Sprint(gray),
+		}))
+	}
+	t.Cleanup(func() { set(previous.Enabled, previous.IdleStatusGray) })
+	assert.False(t, previous.IdleStatusGray, "the default is green")
+
+	groups := []string{"default"}
+	_, err := QuerySummaryAllCached(6, groups)
+	require.NoError(t, err)
+	read := counter.statements.Load()
+	for _, tc := range []struct {
+		enabled, gray bool
+		want          string
+	}{
+		{true, false, "green"},
+		{true, true, "gray"},
+		{false, true, ""},
+		{false, false, ""},
+		{true, false, "green"},
+	} {
+		set(tc.enabled, tc.gray)
+		for _, request := range []struct {
+			groups []string
+			recent []string
+		}{{groups: groups}, {groups: groups, recent: []string{"chat"}}, {groups: []string{}}} {
+			summary, err := QuerySummaryAllCached(6, request.groups, request.recent...)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, summary.IdleStatusColor)
+		}
+	}
+	assert.Equal(t, read, counter.statements.Load(), "a change of the colour reads nothing again")
+
+	set(true, true)
+	details, err := Query(QueryParams{Model: "chat", Hours: 24, AllowedGroups: groups})
+	require.NoError(t, err)
+	assert.Equal(t, "gray", details.IdleStatusColor)
+}
+
 // TestClearSummaryCacheDropsReadingsUnderWay: a reading that read the
 // database before a clear keeps no result, and a request after the clear
 // reads anew instead of waiting for that reading.

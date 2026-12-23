@@ -692,6 +692,32 @@ describe('model cards', () => {
     expect(onModelClick).toHaveBeenCalledWith('example-model')
   })
 
+  it.each([
+    { idleColor: 'green', className: 'bg-emerald-500' },
+    { idleColor: 'gray', className: 'bg-muted-foreground/30' },
+  ] as const)(
+    'draws a $idleColor strip for a model the summary has no requests of',
+    (testCase) => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelCardGrid
+            models={[pricingModel()]}
+            onModelClick={vi.fn()}
+            perfSummary={perfSummary([], {
+              idle_status_color: testCase.idleColor,
+            })}
+          />
+        </QueryClientProvider>
+      )
+
+      const { bars } = statusBars(
+        screen.getByRole('img', { name: 'No performance data available' })
+      )
+      expect(bars).toHaveLength(36)
+      bars.forEach((bar) => expect(bar).toHaveClass(testCase.className))
+    }
+  )
+
   it('shows a loading strip on every card while the summary is pending', () => {
     render(
       <QueryClientProvider client={queryClient}>

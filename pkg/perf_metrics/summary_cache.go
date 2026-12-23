@@ -88,8 +88,13 @@ func QuerySummaryAllCached(_ int, groups []string, recentModels ...string) (Summ
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
 	result, err := cachedStatusSummary(groups)
-	if err != nil || len(recentModels) == 0 {
+	if err != nil {
 		return result, err
+	}
+	// Not part of the cached summary, so a change shows on the next request.
+	result.IdleStatusColor = perf_metrics_setting.GetIdleStatusColor()
+	if len(recentModels) == 0 {
+		return result, nil
 	}
 	return result.withSeriesOf(recentModels), nil
 }
