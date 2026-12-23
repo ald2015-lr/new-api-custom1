@@ -1535,6 +1535,7 @@ export const STATIC_I18N_KEYS = [
   'Enter a whole number of at least 1',
   'Enter an amount above 0 and at most 10,000',
   'Enter an amount above 0 and at most 100,000',
+  'Enter at most 20 characters',
   'Enter at most 200 bytes without control characters',
   'Enter at most 500 characters',
   'Enter at most 64 bytes without control characters',

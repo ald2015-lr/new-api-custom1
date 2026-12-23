@@ -320,8 +320,8 @@ func TestUpdateLogRejectTextsOption(t *testing.T) {
 			stored: `{"refusal":{"label":"` + strings.Repeat("字", 20) + `","explanation":"` + strings.Repeat(`行\n`, 249) + `行尾"}}`},
 		{name: "one character too many in the label", value: [2]string{strings.Repeat("字", 21), ""}, errorKey: longLabel, errorReasons: map[string]any{"reason": "refusal", "max": float64(20)}},
 		{name: "one character too many in the explanation", value: [2]string{"", strings.Repeat("字", 501)}, errorKey: longExplanation, errorReasons: map[string]any{"reason": "refusal", "max": float64(500)}},
-		{name: "an emoji of several code points is one character", value: [2]string{strings.Repeat("👩‍💻", 20), ""}, stored: `{"refusal":{"label":"` + strings.Repeat("👩‍💻", 20) + `"}}`},
-		{name: "marks piled up on one character", value: [2]string{"a" + strings.Repeat("\u0301", 100), ""}, errorKey: longLabel, errorReasons: map[string]any{"reason": "refusal", "max": float64(20)}},
+		{name: "an emoji of ten code points is one character", value: [2]string{strings.Repeat("👩🏻‍❤️‍💋‍👨🏼", 20), ""}, stored: `{"refusal":{"label":"` + strings.Repeat("👩🏻‍❤️‍💋‍👨🏼", 20) + `"}}`},
+		{name: "marks piled up on one character", value: [2]string{"a" + strings.Repeat("\u0301", 240), ""}, errorKey: longLabel, errorReasons: map[string]any{"reason": "refusal", "max": float64(20)}},
 		{name: "all texts cleared", value: [2]string{"", " \n "}, stored: `{}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

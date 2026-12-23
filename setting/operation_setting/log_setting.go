@@ -125,7 +125,8 @@ func cleanLogRejectText(text string) string {
 
 // fitsLogRejectText counts the characters a reader sees, so an emoji made of
 // several code points is one. Code points are bounded as well, because any
-// number of combining marks can pile up on one character.
+// number of combining marks can pile up on one character; 12 leaves room for
+// the longest emoji, which have 10.
 func fitsLogRejectText(text string, limit int) bool {
-	return utf8.RuneCountInString(text) <= 5*limit && uniseg.GraphemeClusterCount(text) <= limit
+	return utf8.RuneCountInString(text) <= 12*limit && uniseg.GraphemeClusterCount(text) <= limit
 }

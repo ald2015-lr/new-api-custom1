@@ -285,7 +285,12 @@ describe('usage log texts the administrator set', () => {
       }),
     ])
 
-    await userEvent.click(await screen.findByText('Official limit'))
+    // The column cuts a long title, so the button shows it in full on hover.
+    const preview = await screen.findByRole('button', {
+      name: /Official limit/,
+    })
+    expect(preview).toHaveAttribute('title', 'Official limit')
+    await userEvent.click(preview)
     expect(
       within(await screen.findByRole('dialog')).getByText('Try a preset.')
     ).toBeVisible()

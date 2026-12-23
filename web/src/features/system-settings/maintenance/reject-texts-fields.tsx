@@ -62,6 +62,11 @@ export function RejectTextsFields() {
             'Leave a field empty to use the default text shown in gray. What you enter is shown to all users as written, in every language. The short title (up to 20 characters) appears in the log list and exported files, the explanation (up to 500 characters) in the log details.'
           )}
         </p>
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'On a computer, the log list has room for about 14 Chinese characters of the short title. A longer one is cut off there and shown in full when you point at it.'
+          )}
+        </p>
       </div>
       <div className='grid min-w-0 gap-4 lg:grid-cols-2'>
         {REJECT_CODES.map((code) => {
