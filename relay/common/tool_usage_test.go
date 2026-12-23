@@ -475,6 +475,7 @@ func TestToolUseReadsTheRoundFromTheRequest(t *testing.T) {
 		responses = "responses"
 	)
 	chatRound := `{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"r"}`
+	chatReminder := `{"role":"user","content":[{"type":"text","text":"reminder"}]}`
 	claudeRound := `{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"r"}]}`
 	geminiRound := `{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"f","response":{}}}]}`
 	responsesRound := `{"type":"reasoning","summary":[]},{"type":"function_call","call_id":"a","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"r"}`
@@ -494,12 +495,18 @@ func TestToolUseReadsTheRoundFromTheRequest(t *testing.T) {
 		{"new question after a finished chain", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 1, &ToolUse{Calls: 1, Step: 1}},
 		{"finished chain without a new tool call", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 0, nil},
 		{"answer to continue after the results", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"assistant","content":"a"}`, 1, &ToolUse{Calls: 1, Step: 2}},
+		{"reminder after each round", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatReminder + `,` + chatRound + `,` + chatReminder, 1, &ToolUse{Calls: 1, Results: 1, Step: 3}},
+		{"final answer after a reminder", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatReminder, 0, &ToolUse{Results: 1, Step: 2}},
+		{"image of a result and a system message after it", chat, `{"role":"user","content":"q"},` + chatRound + `,{"role":"system","content":"s"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:x"}}]},{"role":"system","content":"s"}`, 0, &ToolUse{Results: 1, Step: 2}},
+		{"new question in two messages after a chain with reminders", chat, `{"role":"user","content":"q"},` + chatRound + `,` + chatReminder + `,{"role":"assistant","content":"a"},{"role":"user","content":"context"},{"role":"user","content":"q2"}`, 1, &ToolUse{Calls: 1, Step: 1}},
+		{"reminder in a history without the question", chat, chatRound + `,` + chatReminder, 0, &ToolUse{Results: 1}},
 		{"history without the question", chat, chatRound, 0, &ToolUse{Results: 1}},
 		{"no messages", chat, ``, 1, &ToolUse{Calls: 1}},
 
 		{"question as text", claude, `{"role":"user","content":"q"}`, 1, &ToolUse{Calls: 1, Step: 1}},
 		{"question as blocks", claude, `{"role":"user","content":[{"type":"text","text":"q"}]}`, 1, &ToolUse{Calls: 1, Step: 1}},
 		{"text next to the results", claude, `{"role":"user","content":"q"},` + claudeRound + `,{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"b","content":"r"},{"type":"tool_result","tool_use_id":"c","content":"r"},{"type":"text","text":"reminder"}]}`, 0, &ToolUse{Results: 2, Step: 3}},
+		{"reminder in its own message", claude, `{"role":"user","content":"q"},` + claudeRound + `,{"role":"user","content":"reminder"},` + claudeRound + `,{"role":"user","content":[{"type":"text","text":"reminder"}]}`, 0, &ToolUse{Results: 1, Step: 3}},
 		{"new question after a finished chain", claude, `{"role":"user","content":"q"},` + claudeRound + `,{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 1, &ToolUse{Calls: 1, Step: 1}},
 		{"search the upstream ran", claude, `{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"server_tool_use","id":"s","name":"web_search","input":{}},{"type":"web_search_tool_result","tool_use_id":"s","content":[]}]},{"role":"user","content":"q2"}`, 0, nil},
 		{"malformed content", claude, `{"role":"user","content":[7,null,"x",{"type":5}]},{"role":"assistant","content":{"a":1}},{"role":"user","content":null}`, 1, &ToolUse{Calls: 1, Step: 1}},
@@ -512,7 +519,9 @@ func TestToolUseReadsTheRoundFromTheRequest(t *testing.T) {
 		{"second request", responses, `{"role":"user","content":"q"},` + responsesRound, 0, &ToolUse{Results: 1, Step: 2}},
 		{"custom, shell and client search results", responses, `{"type":"message","role":"user","content":"q"},` + responsesRound + `,{"type":"custom_tool_call","call_id":"b","name":"f","input":""},{"type":"local_shell_call","call_id":"c"},{"type":"tool_search_call","call_id":"d","execution":"client"},{"type":"custom_tool_call_output","call_id":"b","output":"r"},{"type":"local_shell_call_output","call_id":"c","output":"r"},{"type":"tool_search_output","call_id":"d","execution":"client","tools":[]},{"type":"message","role":"developer","content":"s"}`, 0, &ToolUse{Results: 3, Step: 3}},
 		{"search the upstream ran", responses, `{"role":"user","content":"q"},{"type":"web_search_call","id":"w"},{"type":"tool_search_call"},{"type":"tool_search_output","execution":"server","tools":[]},{"role":"assistant","content":"a"},{"role":"user","content":"q2"}`, 0, nil},
+		{"user item after the results", responses, `{"role":"user","content":"q"},` + responsesRound + `,{"role":"user","content":"reminder"}`, 0, &ToolUse{Results: 1, Step: 2}},
 		{"only the results of an earlier response", responses, `{"type":"function_call_output","call_id":"a","output":"r"}`, 1, &ToolUse{Calls: 1, Results: 1}},
+		{"question after a compacted history", responses, `{"type":"compaction","encrypted_content":"x"},{"role":"user","content":"q"},` + responsesRound, 0, &ToolUse{Results: 1, Step: 2}},
 		{"compacted history", responses, `{"role":"user","content":"q"},{"type":"compaction","encrypted_content":"x"},` + responsesRound, 0, &ToolUse{Results: 1}},
 		{"malformed items", responses, `7,null,"x",[],{"type":5,"role":{}}`, 0, nil},
 	} {

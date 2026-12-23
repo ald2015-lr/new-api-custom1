@@ -278,7 +278,12 @@ func startedToolCalls(choice *dto.ChatCompletionsStreamResponseChoice, seen map[
 		fallbackKey := fmt.Sprintf("index\x00%d\x00%d\x00%s", choice.Index, toolIdx, name)
 		activeKey := fmt.Sprintf("active\x00%d\x00%d\x00%s", choice.Index, toolIdx, name)
 		if callID != "" {
-			idKey := fmt.Sprintf("id\x00%d\x00%s", choice.Index, callID)
+			idKind := "id"
+			if name == "" {
+				// Apart from the function calls, whose names are billed.
+				idKind = "custom"
+			}
+			idKey := fmt.Sprintf("%s\x00%d\x00%s", idKind, choice.Index, callID)
 			if _, ok := seen[idKey]; ok {
 				continue
 			}

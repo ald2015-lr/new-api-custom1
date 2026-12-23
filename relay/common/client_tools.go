@@ -59,7 +59,13 @@ func (info *RelayInfo) ObserveResponsesClientTools(items ...dto.ResponsesOutput)
 		item := &items[i]
 		id := cmp.Or(item.CallId, item.ID)
 		switch item.Type {
-		case dto.BuildInCallFunctionCall, "custom_tool_call", "local_shell_call", "shell_call", "apply_patch_call", "computer_call":
+		case dto.BuildInCallFunctionCall, "local_shell_call", "shell_call", "apply_patch_call", "computer_call":
+		case "custom_tool_call":
+			// xAI reports the X searches it runs itself as custom calls, told
+			// apart by the prefix of their call id only.
+			if strings.HasPrefix(item.CallId, "xs_") {
+				continue
+			}
 		case "tool_search_call":
 			// Only a search the client runs has a call id to answer to.
 			id = item.CallId
@@ -204,13 +210,19 @@ func requestToolRounds(request dto.Request) (results, step int) {
 
 // toolRounds walks a history of n messages from its end to the last question
 // of the user, so an earlier conversation costs nothing. The results that lie
-// between two turns of the model are one round.
+// between two turns of the model are one round. A user message right after
+// results belongs to their round: chat clients put there what a tool message
+// cannot carry, such as images and reminders. A question follows an answer of
+// the model or starts the history.
 func toolRounds(n int, turn func(i int) (historyTurn, int)) (results, step int) {
-	rounds, inRound, atEnd := 0, false, true
+	rounds, inRound, atEnd, asked := 0, false, true, false
 	for i := n - 1; i >= 0; i-- {
 		kind, count := turn(i)
 		switch kind {
+		case turnUser:
+			asked = true
 		case turnToolResults:
+			asked = false
 			if !inRound {
 				rounds++
 				inRound = true
@@ -218,13 +230,18 @@ func toolRounds(n int, turn func(i int) (historyTurn, int)) (results, step int) 
 			if atEnd {
 				results += count
 			}
-		case turnModel:
+		case turnModel, turnCut:
+			if asked {
+				return results, rounds + 1
+			}
+			if kind == turnCut {
+				return results, 0
+			}
 			inRound, atEnd = false, false
-		case turnUser:
-			return results, rounds + 1
-		case turnCut:
-			return results, 0
 		}
+	}
+	if asked {
+		return results, rounds + 1
 	}
 	return results, 0
 }

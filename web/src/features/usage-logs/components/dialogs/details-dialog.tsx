@@ -980,7 +980,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
               )}
             </p>
             {toolUse.request && (
-              <DetailRow label={t('This request')} value={toolUse.request} />
+              <DetailRow
+                label={t('This request')}
+                // A sentence, unlike the IDs that a row breaks anywhere.
+                value={<span className='break-normal'>{toolUse.request}</span>}
+              />
             )}
             {!!other?.tool_use?.results && (
               <DetailRow
