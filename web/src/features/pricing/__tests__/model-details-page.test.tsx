@@ -126,11 +126,13 @@ let openErrorPage: Mock<() => void>
 let pricingStatus: number[]
 // Fields of the /api/pricing answer a test replaces or adds.
 let pricingExtra: Record<string, unknown>
+let perfMetrics: Record<string, unknown>
 
 beforeEach(() => {
   loaded.length = 0
   pricingStatus = []
   pricingExtra = {}
+  perfMetrics = { groups: [] }
   routeModelId.value = 'alpha-model'
   openErrorPage = vi.fn<() => void>()
   client = createAppQueryClient(openErrorPage)
@@ -156,7 +158,7 @@ beforeEach(() => {
       return respond(config, { success: true, data: {} })
     }
     if (config.url?.startsWith('/api/perf-metrics')) {
-      return respond(config, { success: true, data: { groups: [] } })
+      return respond(config, { success: true, data: perfMetrics })
     }
     throw new Error(`unexpected request ${config.url}`)
   }
@@ -218,6 +220,35 @@ describe('model details tabs', () => {
     expect(
       await screen.findByText(/chat\/completions/, { selector: 'pre' })
     ).toBeVisible()
+  })
+})
+
+describe('model details overview without requests', () => {
+  test('reads no incidents, not dashes, where idle periods are green', async () => {
+    perfMetrics = { summary: null, groups: [], idle_status_color: 'green' }
+    renderContent()
+
+    expect(
+      await screen.findByText('No incidents in the last 24 hours')
+    ).toBeVisible()
+    expect(screen.queryByText('—')).not.toBeInTheDocument()
+    expect(screen.queryByText('Average latency')).not.toBeInTheDocument()
+  })
+
+  test('keeps the dashes where idle periods are gray', async () => {
+    perfMetrics = { summary: null, groups: [], idle_status_color: 'gray' }
+    renderContent()
+
+    await waitFor(() =>
+      expect(
+        client.getQueryState(['perf-metrics', 'alpha-model'])?.status
+      ).toBe('success')
+    )
+    expect(screen.getByText('Average latency')).toBeVisible()
+    expect(screen.getAllByText('—')).toHaveLength(3)
+    expect(
+      screen.queryByText('No incidents in the last 24 hours')
+    ).not.toBeInTheDocument()
   })
 })
 

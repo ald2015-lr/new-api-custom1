@@ -642,6 +642,24 @@ describe('card status strip', () => {
     expect(screen.getByText('123.2t/s')).toHaveClass('min-w-[8ch]')
   })
 
+  it('gives "No issues" the room of the three numbers in a variant row, so the columns of the rows line up', () => {
+    render(
+      withStatusWindow(
+        { idleColor: 'green' },
+        <>
+          <ModelPerfBadge compact perf={pipePerf()} />
+          <ModelPerfBadge compact perf={undefined} />
+        </>
+      )
+    )
+
+    // 2.75 + 2.5 (min-w-10) + 3.25 rem and two gaps of 0.5 rem.
+    expect(screen.getByText('85.71%')).toHaveClass('min-w-[2.75rem]')
+    expect(screen.getByText('1.20s')).toHaveClass('min-w-10')
+    expect(screen.getByText('42.0t/s')).toHaveClass('min-w-[3.25rem]')
+    expect(screen.getByText('No issues')).toHaveClass('min-w-[9.5rem]')
+  })
+
   it('draws 18 bars in the compact strip of a variant row', () => {
     render(<ModelPerfBadge compact perf={pipePerf()} />)
 

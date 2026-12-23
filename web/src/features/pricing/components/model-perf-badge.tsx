@@ -232,7 +232,15 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
           >
             <dt className='sr-only'>{t('Status')}</dt>
             {statusStrip}
-            <dd className='min-w-[2.75rem] font-mono'>{successRateText}</dd>
+            {/* "No issues" takes the room of all three numbers, so the
+                columns of the variant rows stay aligned. */}
+            <dd
+              className={
+                noIssues ? 'min-w-[9.5rem]' : 'min-w-[2.75rem] font-mono'
+              }
+            >
+              {successRateText}
+            </dd>
           </div>
           {!noIssues && (
             <>
@@ -275,7 +283,9 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
             className='text-muted-foreground flex items-center justify-between gap-1 text-[11px] leading-4'
           >
             <span>{t('Status')}</span>
-            <span className='min-w-[7ch] text-right font-mono'>
+            <span
+              className={cn('min-w-[7ch] text-right', !noIssues && 'font-mono')}
+            >
               {successRateText}
             </span>
           </dt>
