@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import i18next from 'i18next'
 import { afterEach, beforeAll, describe, expect, test } from 'vitest'
 
@@ -39,6 +39,10 @@ const i18nKeys = {
   'Free group': 'Free group',
   'Not charged to the user (free group); the channel usage still counts.':
     'Not charged to the user (free group); the channel usage still counts.',
+  'Tool call': 'Tool call',
+  'Request {{step}} of the same question':
+    'Request {{step}} of the same question',
+  '{{value}} item(s)': '{{value}} item(s)',
 }
 
 function makeLog(other: LogOtherData): UsageLog {
@@ -70,7 +74,8 @@ function makeLog(other: LogOtherData): UsageLog {
 function renderDetails(
   other: LogOtherData,
   promptTokens = 0,
-  isRoot = false
+  isRoot = false,
+  type = 2
 ): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -86,7 +91,7 @@ function renderDetails(
   render(
     <QueryClientProvider client={queryClient}>
       <DetailsDialog
-        log={{ ...makeLog(other), prompt_tokens: promptTokens }}
+        log={{ ...makeLog(other), type, prompt_tokens: promptTokens }}
         isAdmin={false}
         isRoot={isRoot}
         open
@@ -403,5 +408,52 @@ describe('free group billing details', () => {
         'Not charged to the user (free group); the channel usage still counts.'
       )
     ).toBeNull()
+  })
+})
+
+describe('tool call details', () => {
+  test('explains why one question has several logs and which one this is', () => {
+    const queryClient = renderDetails({
+      tool_use: { calls: 2, results: 1, step: 3 },
+    })
+
+    expect(screen.getByText('Tool call')).toBeVisible()
+    expect(screen.getByText(/This is not a duplicate charge\.$/)).toBeVisible()
+    expect(rowValue('This request')).toBe('Request 3 of the same question')
+    expect(rowValue('Tool results sent back')).toBe('1 item(s)')
+    expect(rowValue('Tools the model asked for')).toBe('2 item(s)')
+    queryClient.clear()
+  })
+
+  test('stays in view when the log has text to copy at its end', async () => {
+    const queryClient = renderDetails({
+      tool_use: { calls: 1, step: 1 },
+      content_parts: [{ key: 'Web search called 1 time' }],
+    })
+
+    await waitFor(() => expect(document.body).not.toHaveFocus())
+    expect(document.activeElement).toContainElement(
+      screen.getByText('Tool call')
+    )
+    queryClient.clear()
+  })
+
+  test('shows only the rows it has a value for', () => {
+    const queryClient = renderDetails({ tool_use: { results: 2 } })
+
+    expect(rowValue('Tool results sent back')).toBe('2 item(s)')
+    expect(screen.queryByText('This request')).toBeNull()
+    expect(screen.queryByText('Tools the model asked for')).toBeNull()
+    queryClient.clear()
+  })
+
+  test.each([
+    ['a consume log without tool calls', {}, 2],
+    ['an error log', { tool_use: { calls: 1, step: 1 } }, 5],
+  ])('leaves the section out of %s', (_name, other, type) => {
+    const queryClient = renderDetails(other, 0, false, type)
+
+    expect(screen.queryByText('Tool call')).toBeNull()
+    queryClient.clear()
   })
 })

@@ -685,6 +685,27 @@ export function getRejectReasonText(
 }
 
 /**
+ * A consume log's place in a chain of tool calls, in the viewer's language: a
+ * short label for the log list and the export, and which request of the
+ * question it is when the log says so. Null for a log without tool calls.
+ */
+export function getToolUseText(
+  log: UsageLog,
+  other: LogOtherData | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): { label: string; request?: string } | null {
+  const toolUse = other?.tool_use
+  if (log.type !== 2 || !(toolUse?.calls || toolUse?.results)) return null
+  if (!toolUse.step) return { label: t('Tool call') }
+  return {
+    label: t('Tool call · #{{step}}', { step: toolUse.step }),
+    request: t('Request {{step}} of the same question', {
+      step: toolUse.step,
+    }),
+  }
+}
+
+/**
  * The token name to show for a log. A log written without a token, such as a
  * channel test, carries a name the gateway stored as an English source key.
  */

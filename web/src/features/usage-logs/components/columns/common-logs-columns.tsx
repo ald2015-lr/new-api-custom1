@@ -62,6 +62,7 @@ import {
   hasAnyCacheTokens,
   getLogOther,
   getRejectReasonText,
+  getToolUseText,
   isViolationFeeLog,
   logTokenName,
   renderAuditContent,
@@ -379,19 +380,33 @@ export function useCommonLogsColumns(
           const log = row.original
           const timestamp = row.getValue('created_at') as number
           const config = getLogTypeConfig(log.type)
+          const toolUse = getToolUseText(log, getLogOther(log), t)
 
           return (
             <div className='flex min-w-0 flex-col gap-0.5'>
               <span className='truncate font-mono text-xs tabular-nums'>
                 {formatTimestampToDate(timestamp)}
               </span>
-              <StatusBadge
-                label={t(config.label)}
-                variant={config.color as StatusBadgeProps['variant']}
-                size='sm'
-                copyable={false}
-                className='-ml-1.5 !text-xs [&_span]:!text-xs'
-              />
+              {/* Small enough for a three-digit number beside the type in a
+                  1280px window; a longer tag takes its own line. */}
+              <div className='flex min-w-0 flex-wrap items-center'>
+                <StatusBadge
+                  label={t(config.label)}
+                  variant={config.color as StatusBadgeProps['variant']}
+                  size='sm'
+                  copyable={false}
+                  className='-ml-1.5 pr-1 !text-xs [&_span]:!text-xs'
+                />
+                {toolUse && (
+                  <StatusBadge
+                    label={toolUse.label}
+                    size='sm'
+                    copyable={false}
+                    title={toolUse.request ?? toolUse.label}
+                    className='px-0 !text-[11px] [&_span]:!text-[11px]'
+                  />
+                )}
+              </div>
             </div>
           )
         },

@@ -50,7 +50,9 @@ import {
   Info,
   LogIn,
   Workflow,
+  Wrench,
 } from 'lucide-react'
+import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -94,6 +96,7 @@ import {
   getResponseTimeColor,
   getReasoningEffortVariant,
   getRejectReasonText,
+  getToolUseText,
   logTokenName,
   renderAuditContent,
   renderLogContent,
@@ -546,6 +549,9 @@ interface DetailsDialogProps {
 export function DetailsDialog(props: DetailsDialogProps) {
   const { t } = useTranslation()
   const { copiedText, copyToClipboard } = useCopyToClipboard({ notify: false })
+  // Focus starts at the top of the details. The first button can be the copy
+  // button at their end, and focusing that scrolls the explanations away.
+  const contentRef = useRef<HTMLDivElement>(null)
   // Plugin icons are served to plugin readers only.
   const canLoadPluginIcons = useAuthStore((state) =>
     holdsAdminPermission(
@@ -583,6 +589,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const adminInfo = other?.admin_info
   const rejectReason = getRejectReasonText(other, t)
   const rawRejectReason = props.isAdmin ? adminInfo?.reject_reason : undefined
+  const toolUse = getToolUseText(props.log, other, t)
   const topupAuditFields =
     isTopup && props.isAdmin && adminInfo
       ? ([
@@ -730,8 +737,13 @@ export function DetailsDialog(props: DetailsDialogProps) {
       descriptionClassName='sr-only'
       contentHeight='min(72dvh, 720px)'
       bodyClassName='pr-2 sm:pr-4'
+      initialFocus={contentRef}
     >
-      <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
+      <div
+        ref={contentRef}
+        tabIndex={-1}
+        className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 outline-none sm:space-y-3'
+      >
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>
           {props.log.request_id && (
@@ -940,6 +952,37 @@ export function DetailsDialog(props: DetailsDialogProps) {
                 label={t('Original value')}
                 value={rawRejectReason}
                 mono
+              />
+            )}
+          </DetailSection>
+        )}
+
+        {/* Why one question can have several log entries */}
+        {toolUse && (
+          <DetailSection
+            icon={<Wrench className='size-3.5' aria-hidden='true' />}
+            label={t('Tool call')}
+          >
+            <p className='text-xs wrap-break-word'>
+              {t(
+                'When the model needs a tool to answer, such as reading a file, searching or running a command, your client runs the tool and sends the result back to the model automatically. Each time it does, that is a new request with its own charge, so one question can have several log entries. This is not a duplicate charge.'
+              )}
+            </p>
+            {toolUse.request && (
+              <DetailRow label={t('This request')} value={toolUse.request} />
+            )}
+            {!!other?.tool_use?.results && (
+              <DetailRow
+                label={t('Tool results sent back')}
+                value={t('{{value}} item(s)', {
+                  value: other.tool_use.results,
+                })}
+              />
+            )}
+            {!!other?.tool_use?.calls && (
+              <DetailRow
+                label={t('Tools the model asked for')}
+                value={t('{{value}} item(s)', { value: other.tool_use.calls })}
               />
             )}
           </DetailSection>

@@ -142,6 +142,22 @@ it('shows why an answer has no output on the card itself', () => {
   ).toBeVisible()
 })
 
+it('shows beside the log type which request of a tool chain a log is', () => {
+  renderLogs({
+    admin: false,
+    logs: [
+      {
+        ...log,
+        other: JSON.stringify({ tool_use: { results: 2, step: 3 } }),
+      },
+    ],
+  })
+  const tag = screen.getByTitle('Request 3 of the same question')
+  expect(tag).toHaveTextContent('Tool call · #3')
+  expect(tag.parentElement).toHaveTextContent('Consume')
+  expect(tag.parentElement).toHaveClass('flex-wrap')
+})
+
 it('opens long channel text on tap and copies the complete value', async () => {
   const user = userEvent.setup()
   const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()

@@ -238,6 +238,7 @@ func ollamaStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		usage.CompletionTokens += toolCount * 7
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
+	info.AddClientToolCalls(toolCallIndex)
 	return usage, nil
 }
 
@@ -368,6 +369,7 @@ func ollamaChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}},
 		Usage: *usage,
 	}
+	info.AddClientToolCalls(len(toolCalls))
 	out, _ := common.Marshal(full)
 	service.IOCopyBytesGracefully(c, resp, out)
 	return usage, nil

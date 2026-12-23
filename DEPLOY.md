@@ -143,6 +143,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `setting/operation_setting/general_setting.go`（`PingIntervalSeconds` 的默认值）、前端 `web/src/features/system-settings/models/index.tsx`（`general_setting.ping_interval_seconds` 的默认值），测试 `relay/helper/keepalive_writer_test.go`；`.env.example`（`RELAY_TIMEOUT` 的说明） | 保活心跳的默认间隔是 10 秒，上游是 60 秒（见第十三节），开关仍默认关闭；`.env.example` 写明 `RELAY_TIMEOUT` 是包含读完回答的总时限、建议保持 0。上游改这几处默认值或说明时保留这两点 |
 | `controller/relay.go`（`Relay` 的重试循环每次尝试开始时清空 `ContextKeyAdminRejectReason`），测试 `router/relay_router_test.go`（`TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt`） | 管理员看到的拒绝原因（`admin_info.reject_reason`）只属于给出它的那次尝试：Gemini 渠道回答没有 candidates、换渠道重试成功时，成功那次的消费记录不再带上 `gemini_empty_candidates`（见第七节）。上游改重试循环、或新增在回答里记拒绝原因的地方时保留这一点 |
 | `model/log_other.go`（`publicRejectCode`，`formatLogOtherJSON` 读日志时由 `admin_info.reject_reason` 推出公开的 `other.reject_code`，存的 `reject_code` 不采信）；记录原因的地方：`relay/channel/openai/relay-openai.go`（`noteRejectedFinish`、`NoteResponsesContentFilter`，`observeStreamChoices` 多一个 gin context 参数）、`relay/channel/openai/{relay_responses,chat_via_responses,responses_via_chat}.go`、`relay/responses_websocket.go`、`relay/channel/gemini/{relay-gemini,relay-gemini-native,relay_responses}.go`（`noteGeminiFilteredAnswer`，流式和非流式共用 `geminiFilterFinishReasons`）；`service/relay_usage_observer.go`（`gemini_finish_reason=`、`openai_finish_reason=sensitive` 归入内容过滤，`openai_finish_reason=refusal` 归入拒绝）；前端 `web/src/features/usage-logs/lib/{format,export}.ts`（`getRejectReasonText`）、`components/columns/common-logs-columns.tsx`（原因排在「详情」第一项；各列收窄，1280 像素宽时不用左右滚动就能看到「详情」）、`components/dialogs/{details-dialog,log-detail-layout}.tsx`；测试 `model/log_format_test.go`、`relay/channel/openai/chat_via_responses_test.go`、`relay/channel/gemini/relay_gemini_usage_test.go`、`controller/responses_websocket_test.go` | 用户在使用日志里看到回答为什么没有输出（见第七节）。原始原因可能是任何文字，只有管理员能看到；用户只拿到 `reject_code`。新增一种原始原因时，要在 `publicRejectCode` 里加一项（需要新的 `reject_code` 时 `getRejectReasonText` 里也加一项），否则用户看不到原因。上游改这些处理函数时保留记录原因的调用，它们不影响计费、重试和模型状态 |
+| 新文件 `relay/common/client_tools.go`（`ToolUse`：回答里要客户端执行的工具数、请求带回的工具结果数、是同一次提问的第几次请求）；计数的地方：`relay/common/tool_usage.go`（`CountBillableToolCall` 在保留名和价格判断之前加一次，计费计数不变）、`relay/common/relay_info.go`（`InitChannelMeta` 每次尝试清零）、`relay/channel/openai/{relay-openai,relay_responses,chat_via_responses,responses_via_chat}.go`（`startedToolCalls` 从 `observeStreamChoices` 拆出，`CountClientTools`、`CountStreamClientTools`）、`relay/responses_websocket.go`、`relay/channel/{xai/text,cloudflare/relay_cloudflare,ollama/stream}.go`；写日志：`service/log_info_generate.go`（`GenerateTextOtherInfo` 写公开的 `other.tool_use`）；前端 `web/src/features/usage-logs/lib/{format,export}.ts`（`getToolUseText`）、`components/columns/common-logs-columns.tsx`、`components/common-log-mobile-card.tsx`、`components/dialogs/details-dialog.tsx`（打开时焦点在内容顶部，不再跳到末尾的复制按钮）；测试 `relay/common/tool_usage_test.go`、`relay/channel/openai/stream_tool_billing_test.go`、`router/relay_router_test.go`（`TestConsumeLogShowsToolUse`）、`controller/responses_websocket_test.go`、`model/log_format_test.go` | 使用日志标出「工具调用 · 第 N 次」，让用户看出一次提问的多条扣费是多次请求（见第三十二节）。`tool_use` 只存数字，不存工具名、参数和结果；不参与计费。上游新增返回工具调用的处理函数时，走 `CountBillableToolCall` 的自动计入，其他的要自己加计数（Responses 格式用 `ObserveResponsesClientTools`） |
 | `common/constants.go`、`model/log_other.go`、`web/src/features/system-settings/maintenance/log-settings-section.tsx` | 「在使用日志中显示响应模型」开关（默认关；关闭时日志接口不返回 `response_model`，黄色「响应模型」标记对所有人隐藏） |
 | `model/log.go`（`LogCountCap`、`countLogsUpToCap`、`boundLogPage`，`GetAllLogs` / `GetUserLogs` 多返回 `totalCapped`）、`controller/log.go`（`logPage`、`logPageQuery`）；前端 `web/src/components/data-table/hooks/use-data-table.ts`（`totalCountCapped`、`isPlaceholderData`，跳转完成前不重复调 `ensurePageInRange`）、`web/src/hooks/use-table-url-state.ts`（`ensurePageInRange` 用 `useCallback` 保持同一个函数，并返回是否跳转）、`core/pagination.tsx`、`web/src/tanstack-table.d.ts`（`TableMeta`，`ColumnMeta` 改用库自己的类型参数）、`features/usage-logs/components/usage-logs-table.tsx`（把 `total_capped` 和 `isPlaceholderData` 交给表格；同一文件还有第二十节第 9 条的加载失败重试和 `other` 只解析一次）、`web/src/routes/_authenticated/usage-logs/$section.tsx`（`pageSize` 最多 100） | 使用日志列表最多数 1 万条，超过时返回 `total_capped`、显示「10,000+」并可继续往后翻页（见第二十一节）；页码或每页条数小于 1 时按默认值，不会一次返回全部日志；上游改这两个列表函数时保留有上限的计数和每页条数；上游改这两个分页 hook 时保留「只跳一次」的写法，否则打开最后一页之后的页会卡住标签页 |
 | `model/subscription.go`、`service/{billing_session,funding_source,quota,task_billing}.go`、`relay/common/relay_info.go`、`service/log_info_generate.go` | 结算超出订阅剩余额度时，订阅扣满、超出部分按套餐设置转扣钱包（见第九节）；订阅优先回退钱包：`user_subscriptions` 只按列更新（不再整行 `Save`），「是否允许回退钱包」看套餐当前设置而不是购买时的快照（见第九节） |
@@ -2384,3 +2385,44 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 **升级：** `top_ups` 表加 9 列（`promotion_activity_id`、`promotion_offer_id`、`promotion_name`、`promotion_kind`、`promotion_rate_bp`、`promotion_bonus_quota`、`promotion_once_per_user`、`promotion_new_users_only`、`promotion_status`），都是 NOT NULL 带默认值，启动时自动加：MySQL / PostgreSQL 用一条 `ALTER TABLE` 加齐（MySQL 5.7、PostgreSQL 10 及以下会因此重写一次 `top_ups` 表，表很大时这次启动慢一些），SQLite 由 AutoMigrate 加；第二次启动不再改表。照常先备份数据库。新设置项 `payment_setting.topup_promotions` 默认 `[]`：没有配置活动时，价格、报价、充值信息和到账都和以前一样，也不多查数据库。
 
 **回滚：** 旧版本不认识新列和 `payment_setting.topup_promotions`（选项表里多一行，不影响）。回滚前最好先关掉所有活动，并等用了活动的未付款订单付完或作废：回滚后旧版本把它们当普通订单——赠送订单只到账充值数量（不发赠送），折扣订单按充值数量到账（折扣照给，不再检查「每人限一次」「新用户专享」）。这些订单的 `promotion_status` 停在 `pending`，以后再升级回来也不算「用过」。
+
+---
+
+## 三十二、使用日志：「工具调用」标记（一次提问多条扣费，不是重复扣费）
+
+**为什么：** 带工具的客户端（编程助手、能搜索或接了 MCP 的聊天软件）每轮都要发一次请求：模型说要用某个工具，客户端执行，再把结果当成一次新的请求发回，直到模型给出最终回答。用户只问了一次，日志里却有很多条、每条都扣费，容易以为是多扣费。
+
+**用户看到什么：**
+
+- 使用日志的「时间」列，「消耗」旁边多一个灰色标记「工具调用 · 第 2 次」（手机端在卡片的「消耗」旁边）。鼠标停在上面显示「同一次提问的第 2 次请求」。标记太长时换到下一行，不加宽表格。
+- 点开详情，「工具调用」一节说明为什么一次提问可能有多条记录，并列出：本次请求是同一次提问的第几次、带回了几个工具结果、模型要求调用几个工具。
+- 导出的 CSV 的「详情」列也带上这个标记。
+
+一次提问用了两轮工具时，三条记录是这样的：
+
+| 记录 | `other.tool_use` | 意思 |
+|---|---|---|
+| 第 1 次 | `{"calls":1,"step":1}` | 用户提问，模型要求调用 1 个工具 |
+| 第 2 次 | `{"calls":2,"results":1,"step":2}` | 客户端带回 1 个结果，模型又要求调用 2 个 |
+| 第 3 次 | `{"results":2,"step":3}` | 客户端带回 2 个结果，模型给出最终回答 |
+
+**有人说多扣费时怎么查：** 按用户和时间看日志，连续的「第 1 次、第 2 次、第 3 次……」就是同一次提问里的多次请求，每条的输入 Token 都包含前面的内容，所以通常一次比一次多。没有标记的记录是普通请求，或属于下面「看不出来」的情况。
+
+**说明：**
+
+- 「第几次」是从客户端发来的对话里数的：从最后一条用户提问往后，每带回一轮工具结果加一次。同一轮并行的几个结果算一轮。重试、流式和非流式不影响这个数字。
+- 只有「工具调用」、没有次数：请求里没有用户提问，网关数不出来，例如 Responses 用 `previous_response_id` 接着上一次回答，或历史被压缩过。
+- 上游自己在一次请求里执行的工具（网页搜索、文件搜索、代码执行、图片生成、远程 MCP、Gemini 的 Google 搜索）不算，它们不会产生新的请求；要另外收费的照旧由「费用」旁边的标记显示。
+- `tool_use` 只存三个数字，工具名、参数和结果都不进日志。它对用户、管理员和 root 都可见，只有消费记录才有。
+- 计费、Token 数、工具附加费、重试、模型状态和客户端收到的内容都不变。没有数据库结构变化，没有新设置，不影响没有用到工具的请求。
+
+**看不出来的情况：**
+
+- 升级前的记录没有这个标记，也不会补上。
+- 客户端把工具结果写成普通的用户消息（例如用 XML 文字描述工具的旧客户端，或在工具结果后面另发一条用户消息），这种请求会被当成新的提问。反过来，用户在工具执行途中追加的话如果和工具结果放在同一条消息里，仍算同一次提问。
+- 客户端自己删减或总结了历史时，次数从留下来的那条用户消息开始数，会偏小。
+- 只用强制工具来拿结构化输出、不带回结果的客户端，每条都是「第 1 次」。
+- 不支持返回工具调用的渠道（AWS Nova、Cohere、腾讯、讯飞、智谱 v3、百度 v1、PaLM、Dify、Coze），回答里本来就没有工具调用；请求带回工具结果时仍会显示。
+- 实时语音（Realtime）会话和 `/v1/responses/compact`（压缩历史）不标记。
+
+**升级与回滚：** 直接升级即可。回滚后旧版本不认识 `tool_use`，忽略它。

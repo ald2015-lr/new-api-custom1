@@ -46,6 +46,9 @@ func (info *RelayInfo) CountBillableToolCall(itemType string, functionName strin
 	case dto.BuildInCallFileSearchCall:
 		info.incrementBillableToolCall(dto.BuildInToolFileSearch)
 	case dto.BuildInCallFunctionCall, dto.BuildInCallToolUse:
+		// The client runs these whatever their name and price; the usage log
+		// says so, apart from what is billed below.
+		info.AddClientToolCalls(1)
 		if functionName == "" {
 			return
 		}

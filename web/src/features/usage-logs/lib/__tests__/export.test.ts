@@ -65,6 +65,7 @@ async function chineseTranslator() {
           Yes: '是',
           'Recharged {{amount}}': '充值 {{amount}}',
           'The model refused': '模型拒绝回答',
+          'Tool call · #{{step}}': '工具调用 · 第 {{step}} 次',
         },
       },
     },
@@ -182,6 +183,25 @@ describe('usage log CSV export', () => {
       expect(row.at(-1)).toBe(expected)
     }
   )
+
+  test('details of a tool call name it after the reason and before the rest', async () => {
+    const t = await chineseTranslator()
+    const log: UsageLog = {
+      ...consumeLog,
+      content: 'Upstream returned no usage',
+      other: JSON.stringify({
+        reject_code: 'refusal',
+        tool_use: { results: 1, step: 2 },
+      }),
+    }
+
+    expect(getLogCsvRow(log, false, t).at(-1)).toBe(
+      '模型拒绝回答, 工具调用 · 第 2 次, Upstream returned no usage'
+    )
+    expect(getLogCsvRow({ ...log, type: 5 }, false, t).at(-1)).toBe(
+      '模型拒绝回答, Upstream returned no usage'
+    )
+  })
 
   test('cells are quoted and text that starts a formula stays text', () => {
     expect(

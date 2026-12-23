@@ -623,6 +623,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				info.ObserveResponsesEventClientTools(&event.ResponsesStreamResponse)
 				openaichannel.NoteResponsesContentFilter(c, event.Response)
 			}
 			switch event.Type {

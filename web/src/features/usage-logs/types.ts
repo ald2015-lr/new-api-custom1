@@ -279,6 +279,14 @@ export interface LogOtherData {
   // Why the answer has no output or stopped early, derived by the backend from
   // the raw reason: refusal, content_filter, prompt_blocked or empty_answer.
   reject_code?: string
+  // This request's part in a chain of tool calls, each member only when it is
+  // not zero: tools the answer asks the client to run, tool results the request
+  // brings back, and which request of the same question it is.
+  tool_use?: {
+    calls?: number
+    results?: number
+    step?: number
+  }
   ws?: boolean
   audio?: boolean
   audio_input?: number

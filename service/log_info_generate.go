@@ -147,6 +147,9 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendParamOverrideInfo(relayInfo, other)
 	appendRequestPluginRecord(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
+	if toolUse := relayInfo.ToolUse(); toolUse != nil {
+		other.SetPublic("tool_use", toolUse)
+	}
 	return other
 }
 

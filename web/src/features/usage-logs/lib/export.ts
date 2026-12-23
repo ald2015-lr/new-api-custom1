@@ -21,6 +21,7 @@ import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 import type { UsageLog } from '../data/schema'
 import {
   getRejectReasonText,
+  getToolUseText,
   logTokenName,
   parseLogOther,
   renderLogContent,
@@ -97,6 +98,7 @@ export function getLogCsvRow(
     log.request_id ?? '',
     [
       getRejectReasonText(other, t)?.label,
+      getToolUseText(log, other, t)?.label,
       renderLogContent(other, t) ?? log.content,
     ]
       .filter(Boolean)
