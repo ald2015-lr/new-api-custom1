@@ -69,12 +69,17 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
     action === 'enable' && hasLinked && (linkedOnly || includeLinked)
   const targets =
     action === 'enable' && !withLinked ? disabledUsers : [...users]
+  // Whom the title and the list name; the linked accounts are extra.
+  const subjects = action === 'enable' && !linkedOnly ? disabledUsers : users
   const names = listNames(
     t,
-    (linkedOnly ? users : targets).map((user) => user.username)
+    subjects.map((user) => user.username)
   )
 
   const batch = useMutation({
+    // Offline it fails at once: a paused deletion would lock the dialog and
+    // run by itself later.
+    networkMode: 'always',
     mutationFn: async (): Promise<ManageUsersBatchResult | null> => {
       const payload = {
         ids: targets.map((user) => user.id),
@@ -141,12 +146,12 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
   })
 
   // One user is named in the title, several are counted there and listed below.
-  const single = users.length === 1 ? users[0].username : null
+  const single = subjects.length === 1 ? subjects[0].username : null
   const linkedCount =
     users.length === 1 ? (users[0].linked_ban_count ?? 0) : null
   const subject = {
     username: single,
-    count: targets.length,
+    count: subjects.length,
     interpolation: { escapeValue: false },
   }
   let title = ''
@@ -164,7 +169,7 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
       } else {
         title = single
           ? t('Enable {{username}}?', subject)
-          : t('Enable {{count}} users?', { count: disabledUsers.length })
+          : t('Enable {{count}} users?', subject)
       }
       description = t(
         'They can sign in and use their API keys again. Accounts disabled for invite abuse are exempt from automatic invite bans from then on.'
@@ -230,7 +235,9 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
           <div className='space-y-1'>
             <Label htmlFor={linkedId} className='leading-5'>
               {linkedCount === null
-                ? t('Also enable the accounts disabled together with them')
+                ? t(
+                    'Also enable the accounts disabled together with the selected users'
+                  )
                 : t(
                     'Also enable the accounts disabled together with this user ({{count}})',
                     { count: linkedCount }

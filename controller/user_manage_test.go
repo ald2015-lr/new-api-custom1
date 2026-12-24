@@ -2188,10 +2188,12 @@ func TestManageUserBatchLinksChainsAndSeveralFarms(t *testing.T) {
 	operator := createQuotaTestOperator(t, db, common.RoleAdminUser)
 	upper, upperInvitees := createInviteAbuseFarm(t, db, "upper", 0, 2)
 	middle := upperInvitees[0]
+	lower := make([]model.User, 0, 3)
 	for i := range 3 { // middle's own farm; its ban record names upper
 		user := createInviteAbuseControllerUser(t, db, fmt.Sprintf("lower-%d", i+1), middle.Id)
 		require.NoError(t, db.Model(&user).Update("status", common.UserStatusDisabled).Error)
 		require.NoError(t, db.Create(&model.InviteAbuseBan{UserId: user.Id, InviterId: middle.Id, Kind: model.InviteAbuseKindInvitee, InviteCount: 3, CreatedAt: 1}).Error)
+		lower = append(lower, user)
 	}
 	other, _ := createInviteAbuseFarm(t, db, "other", 0, 2)
 	third, _ := createInviteAbuseFarm(t, db, "third", 0, 2)
@@ -2211,6 +2213,9 @@ func TestManageUserBatchLinksChainsAndSeveralFarms(t *testing.T) {
 		assert.Len(t, linked, item.LinkedBanCount, item.Id)
 		if item.Id == middle.Id {
 			assert.Len(t, linked, 5, "upper, the other invited user of upper and its own three")
+		}
+		if item.Id == lower[0].Id {
+			assert.ElementsMatch(t, []int{middle.Id, lower[1].Id, lower[2].Id}, linked, "its inviter counts although recorded as invited by upper")
 		}
 	}
 
@@ -2248,6 +2253,35 @@ func TestManageUserBatchFailureCanBeRepeated(t *testing.T) {
 	_, result = performManageUserBatch(t, db, operator, body)
 	assert.Equal(t, manageUserBatchResult{Changed: 1, LinkedChanged: 2, Failed: []manageUserBatchFailure{}}, result)
 	assert.Equal(t, common.UserStatusEnabled, inviteAbuseControllerStatus(t, db, farmer.Id))
+}
+
+// The status can be saved and a later step fail: the change counts and is in
+// the audit log as one.
+func TestManageUserBatchReportsSavedChanges(t *testing.T) {
+	db := setupInviteAbuseControllerTest(t)
+	initManageUserAuthz(t, db)
+	operator := createQuotaTestOperator(t, db, common.RoleAdminUser)
+	user := createInviteAbuseControllerUser(t, db, "customer", 0)
+	fail := false
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_user_sessions", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*model.UserSession); ok && fail {
+			_ = tx.AddError(errors.New("database is locked"))
+		}
+	}))
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.UserSession{SID: "customer-session", UserID: user.Id, UserAuthVersion: 1, Status: model.UserSessionStatusActive, RefreshHash: "placeholder", LoginMethod: "password", LastActiveAt: now, ExpiresAt: now + 3600}).Error)
+	fail = true
+	_, result := performManageUserBatch(t, db, operator, fmt.Sprintf(`{"ids":[%d],"action":"disable","include_linked":false}`, user.Id))
+	fail = false
+	assert.Equal(t, manageUserBatchResult{Changed: 1, Failed: []manageUserBatchFailure{}}, result)
+	assert.Equal(t, common.UserStatusDisabled, inviteAbuseControllerStatus(t, db, user.Id))
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.manage").Find(&audits).Error)
+	require.Len(t, audits, 1)
+	assert.True(t, audits[0].Success)
+	var session model.UserSession
+	require.NoError(t, db.Where("sid = ?", "customer-session").Take(&session).Error)
+	assert.Equal(t, model.UserSessionStatusActive, session.Status, "the step that failed")
 }
 
 func TestManageUserBatchAuthorizesEveryAccount(t *testing.T) {

@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  onlineManager,
+} from '@tanstack/react-query'
 import {
   createMemoryHistory,
   createRootRoute,
@@ -401,5 +405,39 @@ describe('enabling accounts disabled together', () => {
         include_linked: false,
       })
     )
+  })
+
+  it('names the one disabled user of a mixed selection and never pauses for the network', async () => {
+    const user = await renderUsers()
+    await user.click(selectBox(banned))
+    await user.click(selectBox(released))
+    await user.click(
+      within(screen.getByRole('toolbar')).getByRole('button', {
+        name: 'Enable',
+      })
+    )
+    const dialog = within(await screen.findByRole('alertdialog'))
+    expect(dialog.getByText('Enable banned?')).toBeVisible()
+    await user.click(
+      dialog.getByRole('checkbox', {
+        name: 'Also enable the accounts disabled together with the selected users',
+      })
+    )
+    expect(dialog.getByText('Enable banned?')).toBeVisible()
+
+    // Paused offline, the dialog would stay locked and run on reconnection.
+    onlineManager.setOnline(false)
+    try {
+      await user.click(dialog.getByRole('button', { name: 'Enable' }))
+      await waitFor(() =>
+        expect(sentBatch()?.payload).toEqual({
+          ids: [3, 4],
+          action: 'enable',
+          include_linked: true,
+        })
+      )
+    } finally {
+      onlineManager.setOnline(true)
+    }
   })
 })

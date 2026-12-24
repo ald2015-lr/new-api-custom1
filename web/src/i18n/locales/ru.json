@@ -9979,7 +9979,7 @@
     "Delete {{count}} users?": "Удалить пользователей ({{count}})?",
     "The accounts and their API keys are deleted permanently. This action cannot be undone.": "Аккаунты и их ключи API будут удалены навсегда. Это действие нельзя отменить.",
     "Accounts still disabled: {{count}}": "Всё ещё отключены (аккаунтов): {{count}}",
-    "Also enable the accounts disabled together with them": "Также включить аккаунты, отключённые вместе с ними",
+    "Also enable the accounts disabled together with the selected users": "Также включить аккаунты, отключённые вместе с выбранными пользователями",
     "The inviter and the invited users that the invite abuse rule disabled as one group.": "Пригласивший и приглашённые, которых правило о злоупотреблении приглашениями отключило вместе.",
     "{{names}} and {{count}} more": "{{names}} и ещё {{count}}",
     "no permission": "нет прав",

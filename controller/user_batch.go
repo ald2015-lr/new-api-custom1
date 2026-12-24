@@ -126,7 +126,6 @@ func ManageUserBatch(c *gin.Context) {
 		switch {
 		case err != nil:
 			common.SysError(common.LogText("batch %s of user %d failed: %v", req.Action, id, err))
-			// The change itself may have been committed (see Update).
 			fail(id, user.Username, manageUserBatchError, http.StatusInternalServerError)
 		case i < linkedCount:
 			result.LinkedChanged++

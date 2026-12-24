@@ -9979,7 +9979,7 @@
     "Delete {{count}} users?": "删除 {{count}} 个用户？",
     "The accounts and their API keys are deleted permanently. This action cannot be undone.": "账号和它们的 API 密钥会被永久删除，不能恢复。",
     "Accounts still disabled: {{count}}": "还被封着的账号：{{count}} 个",
-    "Also enable the accounts disabled together with them": "同时解封和他们一起被封的账号",
+    "Also enable the accounts disabled together with the selected users": "同时解封和所选用户一起被封的账号",
     "The inviter and the invited users that the invite abuse rule disabled as one group.": "指因邀请滥用被一起自动封禁的邀请人和被邀请人。",
     "{{names}} and {{count}} more": "{{names}} 等，另有 {{count}} 个",
     "no permission": "没有权限",

@@ -611,7 +611,9 @@ func LinkedInviteAbuseUserIds(userIds []int) ([]int, error) {
 		return nil, err
 	}
 	var linked []int
-	err := disabledInviteAbuseBans(DB).Where("inviter_id IN ? AND user_id NOT IN ?", append(inviterIds, userIds...), userIds).
+	// An inviter can be recorded as an invited user of someone else, so it is
+	// matched by its own id as well.
+	err := disabledInviteAbuseBans(DB).Where("(inviter_id IN ? OR user_id IN ?) AND user_id NOT IN ?", append(slices.Clone(inviterIds), userIds...), inviterIds, userIds).
 		Order("user_id").Pluck("user_id", &linked).Error
 	return linked, err
 }

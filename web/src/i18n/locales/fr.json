@@ -9979,7 +9979,7 @@
     "Delete {{count}} users?": "Supprimer {{count}} utilisateurs ?",
     "The accounts and their API keys are deleted permanently. This action cannot be undone.": "Les comptes et leurs clés API sont supprimés définitivement. Cette action est irréversible.",
     "Accounts still disabled: {{count}}": "Comptes encore désactivés : {{count}}",
-    "Also enable the accounts disabled together with them": "Activer aussi les comptes désactivés en même temps qu’eux",
+    "Also enable the accounts disabled together with the selected users": "Activer aussi les comptes désactivés en même temps que les utilisateurs sélectionnés",
     "The inviter and the invited users that the invite abuse rule disabled as one group.": "L’inviteur et les invités que la règle d’abus d’invitations a désactivés ensemble.",
     "{{names}} and {{count}} more": "{{names}} et {{count}} de plus",
     "no permission": "pas d’autorisation",

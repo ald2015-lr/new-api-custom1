@@ -9979,7 +9979,7 @@
     "Delete {{count}} users?": "{{count}} 人のユーザーを削除しますか？",
     "The accounts and their API keys are deleted permanently. This action cannot be undone.": "アカウントとその API キーは完全に削除されます。この操作は元に戻せません。",
     "Accounts still disabled: {{count}}": "まだ無効なアカウント: {{count}} 件",
-    "Also enable the accounts disabled together with them": "同時に無効化されたアカウントも有効にする",
+    "Also enable the accounts disabled together with the selected users": "選択したユーザーと同時に無効化されたアカウントも有効にする",
     "The inviter and the invited users that the invite abuse rule disabled as one group.": "招待の不正利用対策がまとめて無効化した招待者と被招待者です。",
     "{{names}} and {{count}} more": "{{names}} ほか {{count}} 件",
     "no permission": "権限なし",

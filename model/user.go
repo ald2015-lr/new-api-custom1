@@ -510,6 +510,19 @@ func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 		Where("inviter_id IN ?", inviterIds).Group("inviter_id").Scan(&disabled).Error; err != nil {
 		return err
 	}
+	// The inviters disabled as invited users of someone else: their records are
+	// not among those of the group that names them.
+	var elsewhere []InviteAbuseBan
+	if len(inviterIds) > len(ids) {
+		if err := disabledInviteAbuseBans(tx).Select("user_id", "inviter_id").
+			Where("user_id IN ? AND inviter_id <> user_id", inviterIds[len(ids):]).Find(&elsewhere).Error; err != nil {
+			return err
+		}
+	}
+	disabledElsewhere := make(map[int]int, len(elsewhere))
+	for _, ban := range elsewhere {
+		disabledElsewhere[ban.UserId] = ban.InviterId
+	}
 	disabledTogether := make(map[int]int64, len(disabled))
 	for _, group := range disabled {
 		disabledTogether[group.InviterId] = group.Accounts
@@ -527,6 +540,9 @@ func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 		user.InviteCount, user.LinkedBanCount = inviteCounts[user.Id], disabledTogether[user.Id]
 		if recorded && ban.InviterId != user.Id {
 			user.LinkedBanCount += disabledTogether[ban.InviterId]
+			if by, ok := disabledElsewhere[ban.InviterId]; ok && by != user.Id {
+				user.LinkedBanCount++
+			}
 		}
 		if !recorded || ban.ReleasedAt != 0 {
 			continue

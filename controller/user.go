@@ -1135,6 +1135,7 @@ func UpdateSelf(c *gin.Context) {
 // and verified for, and records the audit entry. Enabling also releases an
 // active invite abuse ban: the account is exempt from the rule from now on.
 func changeUserStatus(c *gin.Context, user *model.User, action string, verificationMethod string) error {
+	previousStatus := user.Status
 	user.Status = common.UserStatusDisabled
 	releaseBan := func(tx *gorm.DB) error { return nil }
 	if action == "enable" {
@@ -1149,7 +1150,14 @@ func changeUserStatus(c *gin.Context, user *model.User, action string, verificat
 	// invalidation; deleting the user hash here would discard the freshly
 	// published auth-version floor.
 	if err := user.Update(false, releaseBan); err != nil {
-		return err
+		// Update also fails after its commit, when it cannot publish the user
+		// or end the sessions. The change then stands, and the new status and
+		// authentication version already decide every request.
+		var saved model.User
+		if readErr := model.DB.Select("status").First(&saved, user.Id).Error; readErr != nil || user.Status == previousStatus || saved.Status != user.Status {
+			return err
+		}
+		common.SysError(common.LogText("the status of user %d was changed, but its cache or sessions were not updated: %v", user.Id, err))
 	}
 	if err := model.InvalidateUserTokensCache(user.Id); err != nil {
 		common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))

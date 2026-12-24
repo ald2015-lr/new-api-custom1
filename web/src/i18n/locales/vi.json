@@ -9979,7 +9979,7 @@
     "Delete {{count}} users?": "Xóa {{count}} người dùng?",
     "The accounts and their API keys are deleted permanently. This action cannot be undone.": "Các tài khoản và khóa API của họ bị xóa vĩnh viễn. Không thể hoàn tác.",
     "Accounts still disabled: {{count}}": "Tài khoản vẫn bị tắt: {{count}}",
-    "Also enable the accounts disabled together with them": "Đồng thời bật các tài khoản bị tắt cùng với họ",
+    "Also enable the accounts disabled together with the selected users": "Đồng thời bật các tài khoản bị tắt cùng với những người dùng đã chọn",
     "The inviter and the invited users that the invite abuse rule disabled as one group.": "Người mời và những người được mời bị quy tắc lạm dụng lời mời tắt cùng nhau.",
     "{{names}} and {{count}} more": "{{names}} và {{count}} mục khác",
     "no permission": "không có quyền",

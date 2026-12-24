@@ -454,7 +454,10 @@ it('an admin with billing read resets the 2FA of a user with a proof bound to th
   )
 })
 
-async function openEditDrawer(viewer: AuthUser) {
+async function openEditDrawer(
+  viewer: AuthUser,
+  onOpenChange: (open: boolean) => void = () => undefined
+) {
   useAuthStore.getState().auth.setUser(viewer)
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/verify/methods') {
@@ -479,11 +482,7 @@ async function openEditDrawer(viewer: AuthUser) {
     return { data: { success: true, data: target } }
   })
   renderInProvider(
-    <UsersMutateDrawer
-      open
-      onOpenChange={() => undefined}
-      currentRow={target}
-    />
+    <UsersMutateDrawer open onOpenChange={onOpenChange} currentRow={target} />
   )
   await screen.findByDisplayValue('Managed user')
 }
@@ -735,5 +734,23 @@ it('a confirmed deletion can no longer be cancelled while its remembered verific
   await waitFor(() => expect(del).toHaveBeenCalledOnce())
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+})
+
+it('the user drawer stays open while it saves, so the save cannot close another one', async () => {
+  const saved = deferred<{ data: { success: boolean } }>()
+  const put = vi.spyOn(api, 'put').mockReturnValue(saved.promise)
+  const onOpenChange = vi.fn()
+  await openEditDrawer(adminViewer('admin'), onOpenChange)
+  await userEvent.type(screen.getByDisplayValue('Managed user'), ' 2')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+
+  await userEvent.keyboard('{Escape}')
+  expect(onOpenChange).not.toHaveBeenCalled()
+
+  saved.resolve({ data: { success: true } })
+  await waitFor(() =>
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false)
   )
 })
