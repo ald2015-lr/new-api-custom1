@@ -165,6 +165,10 @@ export type SiteSettings = {
   'console_setting.notice_popup_published_at': number
   /** What the live popup shows: '' the System Notice, 'announcement' a published announcement */
   'console_setting.notice_popup_source': string
+  /** Show the banner notice under the header of every page */
+  'console_setting.banner_enabled': boolean
+  /** The banner notice, plain text of at most 500 characters */
+  'console_setting.banner_content': string
   SystemName: string
   Logo: string
   Footer: string

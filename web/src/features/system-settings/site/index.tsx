@@ -30,6 +30,8 @@ const defaultSiteSettings: SiteSettings = {
   'console_setting.notice_popup_revision': 0,
   'console_setting.notice_popup_published_at': 0,
   'console_setting.notice_popup_source': '',
+  'console_setting.banner_enabled': false,
+  'console_setting.banner_content': '',
   SystemName: 'New API',
   Logo: '',
   Footer: '',

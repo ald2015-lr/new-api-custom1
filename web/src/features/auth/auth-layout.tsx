@@ -19,8 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
+import { SiteBanner } from '@/components/layout/components/site-banner'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useBannerNotice } from '@/hooks/use-banner-notice'
 import { useSystemConfig } from '@/hooks/use-system-config'
+import { cn } from '@/lib/utils'
 
 type AuthLayoutProps = {
   children: React.ReactNode
@@ -31,9 +34,15 @@ type AuthLayoutProps = {
 export function AuthLayout(props: AuthLayoutProps) {
   const { t } = useTranslation()
   const { systemName, logo, loading } = useSystemConfig()
+  const banner = useBannerNotice()
 
   return (
-    <div className='relative grid h-svh max-w-none'>
+    <div
+      className={cn(
+        'relative grid h-svh max-w-none',
+        banner && 'grid-rows-[auto_1fr]'
+      )}
+    >
       <Link
         to='/'
         reloadDocument={props.reloadDocument}
@@ -56,7 +65,18 @@ export function AuthLayout(props: AuthLayoutProps) {
           <h1 className='text-xl font-medium'>{systemName}</h1>
         )}
       </Link>
-      <div className='container flex items-center pt-16 sm:pt-0'>
+      {/* Below the site link, the header of these pages. */}
+      {banner ? (
+        <div className='min-w-0 pt-16 sm:pt-20'>
+          <SiteBanner text={banner} contentClassName='px-4 sm:px-8' />
+        </div>
+      ) : null}
+      <div
+        className={cn(
+          'container flex items-center',
+          !banner && 'pt-16 sm:pt-0'
+        )}
+      >
         <div className='mx-auto flex w-full flex-col justify-center space-y-2 px-4 py-8 sm:w-[480px] sm:p-8'>
           {props.children}
         </div>

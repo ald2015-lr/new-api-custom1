@@ -40,6 +40,8 @@ const STATUS_RELATED_KEYS = new Set([
   'SidebarModulesAdmin',
   'Notice',
   'console_setting.notice_popup_enabled',
+  'console_setting.banner_enabled',
+  'console_setting.banner_content',
   'LogConsumeEnabled',
   'log_setting.user_export_enabled',
   'log_setting.max_range_days',

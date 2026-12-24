@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -387,6 +388,9 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.LogRejectTextsOptionKey {
 		_, err := operation_setting.NormalizeLogRejectTexts(value)
 		return err
+	}
+	if key == console_setting.BannerContentOptionKey {
+		return console_setting.ValidateBannerContent(value)
 	}
 	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
 		return operation_setting.ValidateSystemTaskRetentionDays(value)

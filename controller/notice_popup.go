@@ -172,16 +172,24 @@ func GetNoticePopup(c *gin.Context) {
 // none is live. Open pages poll it, so it keeps the private no-store headers
 // of every /api response: the URL never changes, and a shared cache that
 // kept one answer would hide every later publish.
+//
+// Next to data the answer carries the banner notice as /api/status sends it
+// (no banner field while none shows), so an open page learns of a changed or
+// removed banner from this one poll.
 func GetNoticePopupState(c *gin.Context) {
 	cs := console_setting.GetConsoleSetting()
 	common.OptionMapRWMutex.RLock()
 	popup := liveNoticePopup(cs, common.OptionMap["Notice"])
+	banner := cs.LiveBanner()
 	common.OptionMapRWMutex.RUnlock()
-	if popup == nil {
-		common.ApiSuccess(c, nil)
-		return
+	response := gin.H{"success": true, "message": "", "data": nil}
+	if popup != nil {
+		response["data"] = popup.state()
 	}
-	common.ApiSuccess(c, popup.state())
+	if banner != "" {
+		response["banner"] = banner
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // PublishNoticePopup shows a popup once more to everyone. The body names what

@@ -66,6 +66,10 @@ const SITE_SECTIONS = [
           publishedAt: settings['console_setting.notice_popup_published_at'],
           source: settings['console_setting.notice_popup_source'],
         }}
+        banner={{
+          enabled: settings['console_setting.banner_enabled'],
+          content: settings['console_setting.banner_content'],
+        }}
       />
     ),
   },
