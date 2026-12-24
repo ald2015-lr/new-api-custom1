@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,6 +149,7 @@ type User struct {
 	AdminPermissions     map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
 	InviteCount          int64                      `json:"invite_count,omitempty" gorm:"-:all"`     // admin list only: invited users, deleted ones included
 	InviteAbuseBan       string                     `json:"invite_abuse_ban,omitempty" gorm:"-:all"` // admin list only: kind of the active invite abuse ban
+	LinkedBanCount       int64                      `json:"linked_ban_count,omitempty" gorm:"-:all"` // admin list only: accounts still disabled that the invite abuse rule disabled together with this one (LinkedInviteAbuseUserIds)
 	AdminRole            string                     `json:"admin_role,omitempty" gorm:"-:all"`       // role-10 users in admin views: admin or deputy; on create, the requested kind
 
 	// AccessRestrictions is the stored UserAccessRestrictions JSON ("" or NULL
@@ -474,8 +476,8 @@ func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (use
 	return users, total, nil
 }
 
-// fillUserInviteInfo sets InviteCount and InviteAbuseBan on a listed page with
-// one grouped query each; the page holds at most 100 users.
+// fillUserInviteInfo sets InviteCount, InviteAbuseBan and LinkedBanCount on a
+// listed page with one query each; the page holds at most 100 users.
 func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 	if len(users) == 0 {
 		return nil
@@ -493,19 +495,46 @@ func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 		return err
 	}
 	var bans []InviteAbuseBan
-	if err := tx.Select("user_id", "kind").Where("user_id IN ? AND released_at = ?", ids, 0).Find(&bans).Error; err != nil {
+	if err := tx.Select("user_id", "inviter_id", "kind").Where("user_id IN ? AND released_at = ?", ids, 0).Find(&bans).Error; err != nil {
 		return err
+	}
+	inviterIds := slices.Clone(ids)
+	for _, ban := range bans {
+		inviterIds = append(inviterIds, ban.InviterId)
+	}
+	var disabled []struct {
+		InviterId int
+		Accounts  int64
+	}
+	if err := disabledInviteAbuseBans(tx).Select("inviter_id, COUNT(*) AS accounts").
+		Where("inviter_id IN ?", inviterIds).Group("inviter_id").Scan(&disabled).Error; err != nil {
+		return err
+	}
+	disabledTogether := make(map[int]int64, len(disabled))
+	for _, group := range disabled {
+		disabledTogether[group.InviterId] = group.Accounts
 	}
 	inviteCounts := make(map[int]int64, len(counts))
 	for _, count := range counts {
 		inviteCounts[count.InviterId] = count.InviteCount
 	}
-	banKinds := make(map[int]string, len(bans))
+	userBans := make(map[int]InviteAbuseBan, len(bans))
 	for _, ban := range bans {
-		banKinds[ban.UserId] = ban.Kind
+		userBans[ban.UserId] = ban
 	}
 	for _, user := range users {
-		user.InviteCount, user.InviteAbuseBan = inviteCounts[user.Id], banKinds[user.Id]
+		ban, banned := userBans[user.Id]
+		user.InviteCount, user.InviteAbuseBan = inviteCounts[user.Id], ban.Kind
+		user.LinkedBanCount = disabledTogether[user.Id]
+		if !banned {
+			continue
+		}
+		if ban.InviterId != user.Id {
+			user.LinkedBanCount += disabledTogether[ban.InviterId]
+		}
+		if user.Status == common.UserStatusDisabled && !user.DeletedAt.Valid {
+			user.LinkedBanCount-- // the user itself is in its group
+		}
 	}
 	return nil
 }

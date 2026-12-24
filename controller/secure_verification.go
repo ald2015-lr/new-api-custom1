@@ -154,15 +154,31 @@ func requireAdminUserProof(c *gin.Context, scope string, context any) *model.Aut
 	return middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: scope, Context: payload})
 }
 
-func UniversalVerify(c *gin.Context) {
-	identity, ok := middleware.GetStepUpIdentity(c)
-	if !ok {
-		writeAccountStatusError(c, http.StatusUnauthorized, "The current sign-in method does not support security verification")
+// VerifyRecentSession issues the proof of one operation on the strength of the
+// verification the session completed within service.StepUpWindow. The proof is
+// bound to the operation and single-use like any other.
+func VerifyRecentSession(c *gin.Context) {
+	var operation service.VerificationOperation
+	if err := common.DecodeJson(c.Request.Body, &operation); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	verifySecurityInput(c, service.VerificationInput{Method: service.VerificationMethodSession, Scope: operation.Scope, Context: operation.Context})
+}
+
+func UniversalVerify(c *gin.Context) {
 	var request service.VerificationInput
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	verifySecurityInput(c, request)
+}
+
+func verifySecurityInput(c *gin.Context, request service.VerificationInput) {
+	identity, ok := middleware.GetStepUpIdentity(c)
+	if !ok {
+		writeAccountStatusError(c, http.StatusUnauthorized, "The current sign-in method does not support security verification")
 		return
 	}
 	proof, err := service.VerifySecurityInput(identity, request)

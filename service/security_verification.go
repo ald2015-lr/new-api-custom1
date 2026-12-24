@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -43,6 +44,7 @@ const (
 	VerificationScopeAdminUserUpdate       = "admin.user.update"
 	VerificationScopeAdminUserDelete       = "admin.user.delete"
 	VerificationScopeAdminUserManage       = "admin.user.manage"
+	VerificationScopeAdminUserBatch        = "admin.user.batch"
 	VerificationScopeAdminUserPasskeyReset = "admin.user.passkey.reset"
 	VerificationScopeAdminUserTwoFADisable = "admin.user.2fa.disable"
 	VerificationScopeAdminUserBindingClear = "admin.user.binding.clear"
@@ -54,6 +56,17 @@ const (
 // deputy admin), and unlock_login, which clears the login lock of the user.
 // Quota adjustments are not gated and deletion has its own scope.
 var adminUserManageActions = []string{"disable", "enable", "promote", "demote", "set_deputy", "set_admin", "unlock_login"}
+
+// AdminUserBatchLimit is the most accounts one batch may name, a full page of
+// the user list.
+const AdminUserBatchLimit = 100
+
+var adminUserBatchActions = []string{"enable", "disable", "delete"}
+
+// StepUpWindow is how long a completed step-up verification lets the same
+// browser session perform further administrative operations without asking
+// again. It counts from the verification and is not extended by use.
+const StepUpWindow = 30 * time.Minute
 
 var (
 	ErrVerificationFailed         = errors.New("Verification failed. Please try again.")
@@ -92,6 +105,15 @@ type AdminUserContext struct {
 type AdminUserManageContext struct {
 	UserID int    `json:"user_id"`
 	Action string `json:"action"`
+}
+
+// AdminUserBatchContext binds one action to the exact accounts it names,
+// compared as a sorted, de-duplicated set. IncludeLinked (enable only) also
+// covers the accounts the invite abuse rule disabled together with them.
+type AdminUserBatchContext struct {
+	UserIDs       []int  `json:"user_ids"`
+	Action        string `json:"action"`
+	IncludeLinked bool   `json:"include_linked"`
 }
 
 // AdminUserBindingContext names exactly one binding: a built-in binding type
@@ -216,6 +238,18 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
+	case VerificationScopeAdminUserBatch:
+		var context AdminUserBatchContext
+		if len(fields) != 3 || common.Unmarshal(operation.Context, &context) != nil || !slices.Contains(adminUserBatchActions, context.Action) ||
+			(context.IncludeLinked && context.Action != "enable") {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		slices.Sort(context.UserIDs)
+		context.UserIDs = slices.Compact(context.UserIDs)
+		if len(context.UserIDs) == 0 || len(context.UserIDs) > AdminUserBatchLimit || context.UserIDs[0] <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
 	case VerificationScopeAdminUserBindingClear:
 		var context AdminUserBindingContext
 		if len(fields) != 2 || common.Unmarshal(operation.Context, &context) != nil || context.UserID <= 0 || context.ProviderID < 0 {
@@ -316,6 +350,38 @@ type VerificationRequirements struct {
 	Methods                   []VerificationMethodOption  `json:"methods"`
 	OAuthProviders            []VerificationOAuthProvider `json:"oauth_providers"`
 	PasswordEncryptionEnabled bool                        `json:"password_encryption_enabled"`
+	// RememberMinutes is how long the verification will also cover further
+	// operations of this kind; omitted when it covers this one only.
+	RememberMinutes int `json:"remember_minutes,omitempty"`
+}
+
+// stepUpWindowCovers reports whether a recent verification of the session may
+// stand in for a new one: only for operations on other accounts and channels.
+// Changes to the operator's own account (password, two-factor authentication,
+// passkeys, linked accounts, access tokens, deletion) always verify again, and
+// an access token has no browser session to remember.
+func stepUpWindowCovers(identity AuthIdentity, scope string) bool {
+	if _, isAccessToken := model.ParseAccessTokenSessionID(identity.SessionID); isAccessToken {
+		return false
+	}
+	return scope == VerificationScopeChannelKeyRead || strings.HasPrefix(scope, verificationScopeAdminUserPrefix)
+}
+
+// recentlyVerified reports whether the session completed a step-up
+// verification less than StepUpWindow before at, with a method the policy of
+// the scope still accepts: not a password once a second factor is enrolled,
+// nor a second factor that is locked.
+func recentlyVerified(identity AuthIdentity, requirements *VerificationRequirements, at time.Time) (bool, error) {
+	if !stepUpWindowCovers(identity, requirements.Scope) {
+		return false, nil
+	}
+	verifiedAt, method, err := model.GetSessionVerification(identity)
+	if err != nil || verifiedAt <= 0 || !at.Before(time.Unix(verifiedAt, 0).Add(StepUpWindow)) {
+		return false, err
+	}
+	return slices.ContainsFunc(requirements.Methods, func(option VerificationMethodOption) bool {
+		return option.Method == method && option.Available
+	}), nil
 }
 
 // securityVerificationPolicy is the only operation-to-method policy. Device
@@ -339,7 +405,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
-		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
+		VerificationScopeAdminUserManage, VerificationScopeAdminUserBatch, VerificationScopeAdminUserPasskeyReset,
 		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
@@ -374,7 +440,29 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 	return options, nil
 }
 
+// GetVerificationRequirements lists the methods that authorize an operation of
+// scope. Within StepUpWindow of a verification that is the session alone.
 func GetVerificationRequirements(identity AuthIdentity, scope string) (*VerificationRequirements, error) {
+	requirements, err := verificationCeremonies(identity, scope)
+	if err != nil {
+		return nil, err
+	}
+	recent, err := recentlyVerified(identity, requirements, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if recent {
+		requirements.Methods = []VerificationMethodOption{{Method: VerificationMethodSession, Available: true}}
+		requirements.OAuthProviders = []VerificationOAuthProvider{}
+	} else if stepUpWindowCovers(identity, scope) {
+		requirements.RememberMinutes = int(StepUpWindow / time.Minute)
+	}
+	return requirements, nil
+}
+
+// verificationCeremonies lists the ceremonies a new verification of scope can
+// use.
+func verificationCeremonies(identity AuthIdentity, scope string) (*VerificationRequirements, error) {
 	if scope == VerificationScopeLogin {
 		return nil, ErrProofScope
 	}
@@ -404,7 +492,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 			switch scope {
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
-				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
+				VerificationScopeAdminUserManage, VerificationScopeAdminUserBatch, VerificationScopeAdminUserPasskeyReset,
 				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
@@ -479,10 +567,27 @@ func verificationOAuthProviders(user *model.User) ([]VerificationOAuthProvider, 
 	return providers, nil
 }
 
+// RequireVerificationMethod checks that method may authorize an operation of
+// scope now; for VerificationMethodSession that means within StepUpWindow of a
+// verification.
 func RequireVerificationMethod(identity AuthIdentity, scope, method string) (*VerificationRequirements, error) {
-	requirements, err := GetVerificationRequirements(identity, scope)
+	return requireVerificationMethodAt(identity, scope, method, time.Now())
+}
+
+func requireVerificationMethodAt(identity AuthIdentity, scope, method string, at time.Time) (*VerificationRequirements, error) {
+	requirements, err := verificationCeremonies(identity, scope)
 	if err != nil {
 		return nil, err
+	}
+	if method == VerificationMethodSession {
+		recent, err := recentlyVerified(identity, requirements, at)
+		if err != nil {
+			return nil, err
+		}
+		if !recent {
+			return nil, ErrProofMethod
+		}
+		return requirements, nil
 	}
 	for _, option := range requirements.Methods {
 		if option.Method != method {
@@ -509,6 +614,12 @@ func CompleteSecurityVerification(identity AuthIdentity, binding VerificationBin
 	if err != nil {
 		return nil, err
 	}
+	if _, isAccessToken := model.ParseAccessTokenSessionID(identity.SessionID); !isAccessToken && method != VerificationMethodSession {
+		// Without the record the next operation only asks again.
+		if err := model.RecordSessionVerification(identity, method, time.Now()); err != nil {
+			common.SysError(common.LogText("failed to record the security verification of user %d: %v", identity.UserID, err))
+		}
+	}
 	return &SecurityProof{ProofToken: token, ExpiresAt: expiresAt, Method: method, Scope: binding.Scope}, nil
 }
 
@@ -526,7 +637,9 @@ func ConsumeOperationProof(raw string, identity AuthIdentity, operation Verifica
 	if err := ValidateStepUpIdentity(identity); err != nil {
 		return nil, err
 	}
-	if _, err := RequireVerificationMethod(identity, binding.Scope, claims.Method); err != nil {
+	// The window counts at the time the proof was issued, so a proof does not
+	// fail because the window closed in the seconds before its use.
+	if _, err := requireVerificationMethodAt(identity, binding.Scope, claims.Method, claims.IssuedAt.Time); err != nil {
 		return nil, err
 	}
 	flow, err := model.ConsumeAuthFlowWithAction(claims.ID, model.AuthFlowMatch{
@@ -620,6 +733,7 @@ func VerifySecurityInput(identity AuthIdentity, input VerificationInput) (*Secur
 		}
 	case VerificationMethodPasskey, VerificationMethodOAuth:
 		return nil, ErrVerificationFlowRequired
+	case VerificationMethodSession: // RequireVerificationMethod checked the recent verification
 	default:
 		return nil, ErrProofMethod
 	}

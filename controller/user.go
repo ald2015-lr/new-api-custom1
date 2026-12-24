@@ -1131,6 +1131,69 @@ func UpdateSelf(c *gin.Context) {
 	return
 }
 
+// changeUserStatus enables or disables an account the operator was authorized
+// and verified for, and records the audit entry. Enabling releases an active
+// invite abuse ban before the status changes, so no sweep in between disables
+// the account again: it is exempt from the rule from now on.
+func changeUserStatus(c *gin.Context, user *model.User, action string, verificationMethod string) error {
+	user.Status = common.UserStatusDisabled
+	if action == "enable" {
+		user.Status = common.UserStatusEnabled
+		if _, err := model.ReleaseInviteAbuseBan(user.Id, c.GetInt("id")); err != nil {
+			return err
+		}
+	}
+	// Update publishes the new user hash and revokes the browser sessions.
+	// Only the access token and relay token caches need an explicit
+	// invalidation; deleting the user hash here would discard the freshly
+	// published auth-version floor.
+	if err := user.Update(false); err != nil {
+		return err
+	}
+	if err := model.InvalidateUserTokensCache(user.Id); err != nil {
+		common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))
+	}
+	recordManageAuditRow(c, user.Id, "user.manage", map[string]any{
+		"action":              action,
+		"username":            user.Username,
+		"id":                  user.Id,
+		"verification_method": verificationMethod,
+	})
+	return nil
+}
+
+// deleteUserAccount permanently deletes an account the operator was
+// authorized and verified for, and records the audit entry. The caller
+// reloads the authorization policy afterwards (reloadAuthzAfterUserDeletion).
+func deleteUserAccount(c *gin.Context, user *model.User, verificationMethod string) error {
+	// A database can hand the id out again (MySQL 5.7 derives AUTO_INCREMENT
+	// from MAX(id) after a restart), so the user's authorization rows go in the
+	// delete transaction: a leftover allow override would grant the next
+	// account with this id permissions (only a leftover deputy assignment
+	// would restrict it).
+	deleted := model.User{Id: user.Id}
+	revokedAccessTokens, err := deleted.HardDelete(func(tx *gorm.DB) error {
+		return authz.ClearUserAuthorizationInTx(tx, user.Id)
+	})
+	if err != nil {
+		return err
+	}
+	recordManageAuditRow(c, user.Id, "user.delete", map[string]any{
+		"username":              user.Username,
+		"id":                    user.Id,
+		"verification_method":   verificationMethod,
+		"revoked_access_tokens": revokedAccessTokens,
+	})
+	return nil
+}
+
+func reloadAuthzAfterUserDeletion() {
+	model.BumpSyncTopic(model.SyncTopicAuthz)
+	if err := authz.ReloadPolicy(); err != nil {
+		common.SysError(common.LogText("failed to reload authz policy: %s", err.Error()))
+	}
+}
+
 func DeleteUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -1151,29 +1214,12 @@ func DeleteUser(c *gin.Context) {
 	if authorization == nil {
 		return
 	}
-	// A database can hand the id out again (MySQL 5.7 derives AUTO_INCREMENT
-	// from MAX(id) after a restart), so the user's authorization rows go in the
-	// delete transaction: a leftover allow override would grant the next
-	// account with this id permissions (only a leftover deputy assignment
-	// would restrict it).
-	deleted := model.User{Id: id}
-	revokedAccessTokens, err := deleted.HardDelete(func(tx *gorm.DB) error {
-		return authz.ClearUserAuthorizationInTx(tx, id)
-	})
-	if err != nil {
+	if err := deleteUserAccount(c, originUser, authorization.Method); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	model.BumpSyncTopic(model.SyncTopicAuthz)
-	if err := authz.ReloadPolicy(); err != nil {
-		common.SysError(common.LogText("failed to reload authz policy: %s", err.Error()))
-	}
-	recordManageAuditFor(c, originUser.Id, "user.delete", map[string]any{
-		"username":              originUser.Username,
-		"id":                    originUser.Id,
-		"verification_method":   authorization.Method,
-		"revoked_access_tokens": revokedAccessTokens,
-	})
+	markAuditLogged(c)
+	reloadAuthzAfterUserDeletion()
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1367,13 +1413,11 @@ func ManageUser(c *gin.Context) {
 	}
 	switch req.Action {
 	case "disable":
-		user.Status = common.UserStatusDisabled
 		if user.Role == common.RoleRootUser {
 			common.ApiErrorT(c, "Cannot disable super administrator user")
 			return
 		}
 	case "enable":
-		user.Status = common.UserStatusEnabled
 	case "delete":
 		if user.Role == common.RoleRootUser {
 			common.ApiErrorT(c, "Cannot delete super administrator account")
@@ -1480,88 +1524,85 @@ func ManageUser(c *gin.Context) {
 		})
 		return
 	}
-	if req.Action == "enable" {
-		// Released before the status changes, so no sweep in between disables
-		// the account again: it is exempt from the invite abuse rule from now on.
-		if _, err := model.ReleaseInviteAbuseBan(user.Id, c.GetInt("id")); err != nil {
+	if req.Action == "enable" || req.Action == "disable" {
+		if err := changeUserStatus(c, &user, req.Action, authorization.Method); err != nil {
 			common.ApiError(c, err)
 			return
 		}
+		markAuditLogged(c)
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data":    model.User{Role: user.Role, Status: user.Status},
+		})
+		return
 	}
-	switch req.Action {
-	case "promote", "demote", "set_deputy", "set_admin":
-		// A privilege change: the role and the authorization rows commit
-		// together, so no node ever sees the new role with stale rows. Promote
-		// and demote drop every override and the deputy assignment, so a
-		// promoted user starts from the full admin baseline even when a stale
-		// assignment is left for the id. set_deputy on a common user drops them
-		// the same way before assigning, so it starts from the deputy baseline;
-		// on a full admin it keeps the non-recharge overrides root granted.
-		// set_admin removes the assignment.
-		if err := model.DB.Transaction(func(tx *gorm.DB) error {
-			switch req.Action {
-			case "set_deputy":
-				if user.Role == common.RoleAdminUser {
-					if err := authz.AssignDeputyInTx(tx, user.Id); err != nil {
-						return err
-					}
-					_, err := model.IncrementUserAuthVersionWithTx(tx, user.Id)
-					return err
-				}
-				if err := authz.ClearUserAuthorizationInTx(tx, user.Id); err != nil {
-					return err
-				}
+	// A privilege change: the role and the authorization rows commit
+	// together, so no node ever sees the new role with stale rows. Promote
+	// and demote drop every override and the deputy assignment, so a
+	// promoted user starts from the full admin baseline even when a stale
+	// assignment is left for the id. set_deputy on a common user drops them
+	// the same way before assigning, so it starts from the deputy baseline;
+	// on a full admin it keeps the non-recharge overrides root granted.
+	// set_admin removes the assignment.
+	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		switch req.Action {
+		case "set_deputy":
+			if user.Role == common.RoleAdminUser {
 				if err := authz.AssignDeputyInTx(tx, user.Id); err != nil {
-					return err
-				}
-				user.Role = common.RoleAdminUser
-				return user.UpdateWithTx(tx, false)
-			case "set_admin":
-				if err := authz.UnassignDeputyInTx(tx, user.Id); err != nil {
 					return err
 				}
 				_, err := model.IncrementUserAuthVersionWithTx(tx, user.Id)
 				return err
-			default:
-				if err := user.UpdateWithTx(tx, false); err != nil {
-					return err
-				}
-				return authz.ClearUserAuthorizationInTx(tx, user.Id)
 			}
-		}); err != nil {
-			common.ApiError(c, err)
-			return
+			if err := authz.ClearUserAuthorizationInTx(tx, user.Id); err != nil {
+				return err
+			}
+			if err := authz.AssignDeputyInTx(tx, user.Id); err != nil {
+				return err
+			}
+			user.Role = common.RoleAdminUser
+			return user.UpdateWithTx(tx, false)
+		case "set_admin":
+			if err := authz.UnassignDeputyInTx(tx, user.Id); err != nil {
+				return err
+			}
+			_, err := model.IncrementUserAuthVersionWithTx(tx, user.Id)
+			return err
+		default:
+			if err := user.UpdateWithTx(tx, false); err != nil {
+				return err
+			}
+			return authz.ClearUserAuthorizationInTx(tx, user.Id)
 		}
-		// The change has committed and the new auth version already refuses
-		// the account's sessions everywhere; what follows refreshes caches and
-		// ends those sessions. A failure is logged and the change is still
-		// audited and reported (the deputy assignment is read from the
-		// database on every decision, so a stale policy snapshot cannot widen
-		// it).
-		model.BumpSyncTopic(model.SyncTopicAuthz)
-		if err := authz.ReloadPolicy(); err != nil {
-			common.SysError(common.LogText("failed to reload authz policy: %s", err.Error()))
-		}
-		if err := model.PublishUserAuthCache(user.Id); err != nil {
-			common.SysError(common.LogText("failed to publish the auth cache of user %d: %v", user.Id, err))
-		}
-		revokeReason := "admin_role_change"
-		if req.Action == "demote" {
-			revokeReason = "admin_demote"
-		}
-		if _, err := model.RevokeAllUserSessions(user.Id, revokeReason); err != nil {
-			common.SysError(common.LogText("failed to revoke the sessions of user %d: %v", user.Id, err))
-		}
-	default:
-		if err := user.Update(false); err != nil {
-			common.ApiError(c, err)
-			return
-		}
+	}); err != nil {
+		common.ApiError(c, err)
+		return
 	}
-	// Update/UpdateWithTx has already published the new user hash and revoked
-	// browser sessions exactly once. Only PAT/relay token caches still need an
-	// explicit invalidation; deleting the user hash here would discard the
-	// freshly published auth-version floor.
+	// The change has committed and the new auth version already refuses
+	// the account's sessions everywhere; what follows refreshes caches and
+	// ends those sessions. A failure is logged and the change is still
+	// audited and reported (the deputy assignment is read from the
+	// database on every decision, so a stale policy snapshot cannot widen
+	// it).
+	model.BumpSyncTopic(model.SyncTopicAuthz)
+	if err := authz.ReloadPolicy(); err != nil {
+		common.SysError(common.LogText("failed to reload authz policy: %s", err.Error()))
+	}
+	if err := model.PublishUserAuthCache(user.Id); err != nil {
+		common.SysError(common.LogText("failed to publish the auth cache of user %d: %v", user.Id, err))
+	}
+	revokeReason := "admin_role_change"
+	if req.Action == "demote" {
+		revokeReason = "admin_demote"
+	}
+	if _, err := model.RevokeAllUserSessions(user.Id, revokeReason); err != nil {
+		common.SysError(common.LogText("failed to revoke the sessions of user %d: %v", user.Id, err))
+	}
+	// The user hash is published and the browser sessions are revoked above.
+	// Only PAT/relay token caches still need an explicit invalidation;
+	// deleting the user hash here would discard the freshly published
+	// auth-version floor.
 	if err := model.InvalidateUserTokensCache(user.Id); err != nil {
 		common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))
 	}

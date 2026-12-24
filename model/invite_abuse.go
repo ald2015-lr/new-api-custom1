@@ -591,6 +591,29 @@ func ReleaseInviteAbuseBan(userId int, adminId int) (bool, error) {
 	return result.RowsAffected > 0, result.Error
 }
 
+// disabledInviteAbuseBans selects the active ban records whose account is
+// still disabled and not deleted.
+func disabledInviteAbuseBans(tx *gorm.DB) *gorm.DB {
+	return tx.Model(&InviteAbuseBan{}).Where("released_at = ?", 0).
+		Where("user_id IN (?)", tx.Model(&User{}).Select("id").Where("status = ?", common.UserStatusDisabled))
+}
+
+// LinkedInviteAbuseUserIds returns the accounts the invite abuse rule disabled
+// together with any of the users and that are still disabled: the users'
+// own invited users, and for a user disabled as an invited user also its
+// inviter and the inviter's other invited users. The users themselves are
+// left out.
+func LinkedInviteAbuseUserIds(userIds []int) ([]int, error) {
+	var inviterIds []int
+	if err := DB.Model(&InviteAbuseBan{}).Where("user_id IN ? AND released_at = ?", userIds, 0).Distinct().Pluck("inviter_id", &inviterIds).Error; err != nil {
+		return nil, err
+	}
+	var linked []int
+	err := disabledInviteAbuseBans(DB).Where("inviter_id IN ? AND user_id NOT IN ?", append(inviterIds, userIds...), userIds).
+		Order("user_id").Pluck("user_id", &linked).Error
+	return linked, err
+}
+
 // PreviewInviteAbuse reports what the rule would disable now with settings,
 // whether or not the rule is enabled: totals that count every account once,
 // and the abusive inviters with the most invited users first (an item's
