@@ -649,6 +649,13 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := tx.Save(&order).Error; err != nil {
 			return err
 		}
+		paidQuota, err := calcSubscriptionBalanceQuota(order.Money)
+		if err != nil {
+			// The payment stands; only the commission has no amount to go by.
+			common.SysError(common.LogText("no invite commission for subscription order %s: %s", order.TradeNo, err.Error()))
+		} else if err := recordInviteCommissionTx(tx, order.UserId, InviteCommissionRefSubscription, order.Id, int64(paidQuota)); err != nil {
+			return err
+		}
 		logUserId = order.UserId
 		logPlanTitle = plan.Title
 		logMoney = order.Money
@@ -662,6 +669,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		refreshSubscriptionUserGroupCache(logUserId, common.LogText("subscription payment completion"))
 	}
 	if logUserId > 0 {
+		grantInviteeCommissions(logUserId)
 		RecordLog(logUserId, LogTypeTopup, common.NewMessage("Subscription purchased, plan: {{plan}}, payment amount: {{amount}}, payment method: {{method}}", map[string]any{
 			"plan":   logPlanTitle,
 			"amount": fmt.Sprintf("%.2f", logMoney),

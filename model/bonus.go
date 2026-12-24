@@ -715,6 +715,12 @@ type BonusInviteInfo struct {
 	ThresholdQuota       int  `json:"threshold_quota"`
 	ExpireDays           int  `json:"expire_days"`
 	ExpireOnlyWhenUnused bool `json:"expire_only_when_unused"`
+	// The commission on invited users' recharges: its rate (0 = off), its cap
+	// (0 = none) and what the cap limits, and what the user got so far.
+	CommissionPercent     float64 `json:"commission_percent"`
+	CommissionCapQuota    int64   `json:"commission_cap_quota"`
+	CommissionCapScope    string  `json:"commission_cap_scope"`
+	CommissionEarnedQuota int64   `json:"commission_earned_quota"`
 }
 
 // BonusPendingInvite is an invite of the user whose inviter reward is still
@@ -790,7 +796,13 @@ func GetUserBonusSummary(userId int) (*BonusSummary, error) {
 		}
 	}
 
+	commissionEarned, err := inviteCommissionEarned(userId)
+	if err != nil {
+		return nil, err
+	}
+
 	setting := operation_setting.GetCheckinSetting()
+	commission := operation_setting.GetInviteCommissionSettings()
 	walletViews, walletTotals := bonusGrantViews(walletGrants, acct.WalletUsedAt)
 	affViews, affTotals := bonusGrantViews(affGrants, acct.WalletUsedAt)
 	summary := &BonusSummary{
@@ -805,9 +817,13 @@ func GetUserBonusSummary(userId int) (*BonusSummary, error) {
 			ExpireOnlyWhenUnused: setting.ExpireOnlyWhenUnused,
 		},
 		Invite: BonusInviteInfo{
-			ThresholdQuota:       common.InviteRechargeThresholdQuota,
-			ExpireDays:           common.InviteRewardExpireDays,
-			ExpireOnlyWhenUnused: common.InviteRewardExpireOnlyWhenUnused,
+			ThresholdQuota:        common.InviteRechargeThresholdQuota,
+			ExpireDays:            common.InviteRewardExpireDays,
+			ExpireOnlyWhenUnused:  common.InviteRewardExpireOnlyWhenUnused,
+			CommissionPercent:     commission.Percent(),
+			CommissionCapQuota:    commission.CapQuota,
+			CommissionCapScope:    commission.CapScope,
+			CommissionEarnedQuota: commissionEarned,
 		},
 		WalletGrants:   walletViews,
 		WalletTotals:   walletTotals,

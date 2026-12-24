@@ -281,6 +281,9 @@ func TestValidateOptionValueBonusSettings(t *testing.T) {
 		"InviteAbuseBanThreshold":                 {"", "0", "100001", "1.5", "five"},
 		"InviteAbuseBanMinRedeemQuota":            {"", "-1", "1.5", fmt.Sprint(int64(common.MaxWalletQuota) + 1)},
 		"InviteAbuseBanExemptPaidInviter":         {"yes", "1", "", "TRUE"},
+		"InviteCommissionPercent":                 {"", "-1", "100.01", "NaN", "Inf", "five", "5.125"},
+		"InviteCommissionCapQuota":                {"", "-1", "1.5", fmt.Sprint(int64(common.MaxWalletQuota) + 1)},
+		"InviteCommissionCapScope":                {"", "Recharge", "user"},
 	}
 	for key, values := range invalid {
 		for _, value := range values {
@@ -299,6 +302,9 @@ func TestValidateOptionValueBonusSettings(t *testing.T) {
 		"InviteAbuseBanThreshold":                 {"1", "5", "100000"},
 		"InviteAbuseBanMinRedeemQuota":            {"0", "500000", fmt.Sprint(int64(common.MaxWalletQuota))},
 		"InviteAbuseBanExemptPaidInviter":         {"true", "false"},
+		"InviteCommissionPercent":                 {"0", "5", "7.25", "0.07", "100"},
+		"InviteCommissionCapQuota":                {"0", "500000", fmt.Sprint(int64(common.MaxWalletQuota))},
+		"InviteCommissionCapScope":                {"recharge", "invitee", "inviter"},
 	}
 	for key, values := range valid {
 		for _, value := range values {
@@ -316,6 +322,7 @@ func TestBonusOptionsApplyWhenSaved(t *testing.T) {
 	threshold, days, sliding := common.InviteRechargeThresholdQuota, common.InviteRewardExpireDays, common.InviteRewardExpireOnlyWhenUnused
 	abuseEnabled, abuseThreshold, abuseMinRedeem := common.InviteAbuseBanEnabled, common.InviteAbuseBanThreshold, common.InviteAbuseBanMinRedeemQuota
 	abuseExemptPaid := common.InviteAbuseBanExemptPaidInviter
+	commission := operation_setting.GetInviteCommissionSettings()
 	checkin := *operation_setting.GetCheckinSetting()
 	originalMap := common.OptionMap
 	common.OptionMap = map[string]string{}
@@ -324,6 +331,7 @@ func TestBonusOptionsApplyWhenSaved(t *testing.T) {
 		common.InviteRechargeThresholdQuota, common.InviteRewardExpireDays, common.InviteRewardExpireOnlyWhenUnused = threshold, days, sliding
 		common.InviteAbuseBanEnabled, common.InviteAbuseBanThreshold, common.InviteAbuseBanMinRedeemQuota = abuseEnabled, abuseThreshold, abuseMinRedeem
 		common.InviteAbuseBanExemptPaidInviter = abuseExemptPaid
+		operation_setting.SetInviteCommissionSettings(commission)
 		*operation_setting.GetCheckinSetting() = checkin
 	})
 
@@ -339,6 +347,9 @@ func TestBonusOptionsApplyWhenSaved(t *testing.T) {
 		"InviteAbuseBanThreshold":                 "8",
 		"InviteAbuseBanMinRedeemQuota":            "250000",
 		"InviteAbuseBanExemptPaidInviter":         "false",
+		"InviteCommissionPercent":                 "7.25",
+		"InviteCommissionCapQuota":                "750000",
+		"InviteCommissionCapScope":                "inviter",
 	} {
 		require.NoError(t, updateOptionMap(key, value))
 	}
@@ -348,6 +359,11 @@ func TestBonusOptionsApplyWhenSaved(t *testing.T) {
 	assert.True(t, common.InviteRewardExpireOnlyWhenUnused)
 	assert.True(t, common.InviteAbuseBanEnabled)
 	assert.Equal(t, InviteAbuseSettings{Threshold: 8, MinRedeemQuota: 250000, ExemptPaidInviter: false}, CurrentInviteAbuseSettings())
+	wantCommission := operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 750_000, CapScope: operation_setting.InviteCommissionCapPerInviter}
+	assert.Equal(t, wantCommission, operation_setting.GetInviteCommissionSettings())
+	assert.Equal(t, 7.25, operation_setting.GetInviteCommissionSettings().Percent())
+	require.NoError(t, updateOptionMap("InviteCommissionPercent", "500"))
+	assert.Equal(t, wantCommission, operation_setting.GetInviteCommissionSettings(), "a hand-edited value out of range is ignored")
 	setting := operation_setting.GetCheckinSetting()
 	assert.Equal(t, 1.5, setting.PaidMultiplier)
 	assert.Zero(t, setting.PaidThresholdQuota)

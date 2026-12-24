@@ -77,6 +77,7 @@ var (
 	billingOptionKeys = []string{
 		"QuotaForNewUser", "QuotaForInviter", "QuotaForInvitee", "InviteRechargeThresholdQuota",
 		"InviteRewardExpireDays", "InviteRewardExpireOnlyWhenUnused", "TopUpLink", "PreConsumedQuota",
+		operation_setting.InviteCommissionPercentKey, operation_setting.InviteCommissionCapQuotaKey, operation_setting.InviteCommissionCapScopeKey,
 		"QuotaPerUnit", "USDExchangeRate", "DisplayInCurrencyEnabled", "DisplayTokenStatEnabled",
 		"general_setting.quota_display_type", "general_setting.custom_currency_symbol", "general_setting.custom_currency_exchange_rate",
 		"ExposeRatioEnabled", "TopupGroupRatio", "GroupRatio", "UserUsableGroups", "GroupGroupRatio",
@@ -437,7 +438,7 @@ func UpdateOption(c *gin.Context) {
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
 	switch option.Key {
-	case "QuotaForInviter", "QuotaForInvitee":
+	case "QuotaForInviter", "QuotaForInvitee", operation_setting.InviteCommissionPercentKey:
 		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
 			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
 			return

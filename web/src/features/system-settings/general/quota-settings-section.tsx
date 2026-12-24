@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import i18next from 'i18next'
-import type { ChangeEvent } from 'react'
 import type { Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -50,10 +49,14 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useSettingsForm } from '../hooks/use-settings-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { clearableNumberChange } from '../utils/numeric-field'
 import {
+  commissionCapSchema,
+  commissionPercentSchema,
   quotaThresholdSchema,
   rewardExpireDaysSchema,
 } from '../utils/reward-fields'
+import { InviteCommissionFields } from './invite-commission-fields'
 
 const quotaSchema = z.object({
   QuotaForNewUser: z.coerce.number().min(0),
@@ -62,6 +65,9 @@ const quotaSchema = z.object({
   InviteRechargeThresholdQuota: quotaThresholdSchema(),
   InviteRewardExpireDays: rewardExpireDaysSchema(),
   InviteRewardExpireOnlyWhenUnused: z.boolean(),
+  InviteCommissionPercent: commissionPercentSchema(),
+  InviteCommissionCapQuota: commissionCapSchema(),
+  InviteCommissionCapScope: z.enum(['recharge', 'invitee', 'inviter']),
   TopUpLink: z.string(),
   quota_setting: z.object({
     enable_free_model_pre_consume: z.boolean(),
@@ -79,7 +85,7 @@ const quotaSchema = z.object({
   }),
 })
 
-type QuotaFormValues = z.infer<typeof quotaSchema>
+export type QuotaFormValues = z.infer<typeof quotaSchema>
 type QuotaInputValue = number | ''
 
 function formatQuotaInputValue(value: QuotaInputValue): string {
@@ -97,13 +103,6 @@ export function QuotaSettingsSection({
 }: QuotaSettingsSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
-  const handleNumberChange =
-    (onChange: (value: QuotaInputValue) => void) =>
-    (event: ChangeEvent<HTMLInputElement>) => {
-      const value = event.currentTarget.valueAsNumber
-      onChange(Number.isNaN(value) ? '' : value)
-    }
-
   const { form, handleSubmit, isDirty, isSubmitting } =
     useSettingsForm<QuotaFormValues>({
       resolver: zodResolver(quotaSchema) as Resolver<
@@ -154,7 +153,7 @@ export function QuotaSettingsSection({
                     <Input
                       type='number'
                       value={field.value ?? ''}
-                      onChange={handleNumberChange(field.onChange)}
+                      onChange={clearableNumberChange(field.onChange)}
                       name={field.name}
                       onBlur={field.onBlur}
                       ref={field.ref}
@@ -241,7 +240,7 @@ export function QuotaSettingsSection({
                     <Input
                       type='number'
                       value={field.value ?? ''}
-                      onChange={handleNumberChange(field.onChange)}
+                      onChange={clearableNumberChange(field.onChange)}
                       name={field.name}
                       onBlur={field.onBlur}
                       ref={field.ref}
@@ -270,7 +269,7 @@ export function QuotaSettingsSection({
                     <Input
                       type='number'
                       value={field.value ?? ''}
-                      onChange={handleNumberChange(field.onChange)}
+                      onChange={clearableNumberChange(field.onChange)}
                       name={field.name}
                       onBlur={field.onBlur}
                       ref={field.ref}
@@ -298,7 +297,7 @@ export function QuotaSettingsSection({
                       min={0}
                       step={1}
                       value={field.value ?? ''}
-                      onChange={handleNumberChange(field.onChange)}
+                      onChange={clearableNumberChange(field.onChange)}
                       name={field.name}
                       onBlur={field.onBlur}
                       ref={field.ref}
@@ -330,7 +329,7 @@ export function QuotaSettingsSection({
                       max={3650}
                       step={1}
                       value={field.value ?? ''}
-                      onChange={handleNumberChange(field.onChange)}
+                      onChange={clearableNumberChange(field.onChange)}
                       name={field.name}
                       onBlur={field.onBlur}
                       ref={field.ref}
@@ -369,6 +368,8 @@ export function QuotaSettingsSection({
                 )}
               />
             </SettingsFormGridItem>
+
+            <InviteCommissionFields control={form.control} />
 
             <SettingsFormGridItem span='full'>
               <FormField

@@ -385,6 +385,7 @@ func migrateDB() error {
 		&ChannelQuotaLimit{},
 		&BonusGrant{},
 		&InviteReward{},
+		&InviteCommission{},
 		&InviteAbuseBan{},
 		&ServerSecret{},
 		&PasswordResetToken{},

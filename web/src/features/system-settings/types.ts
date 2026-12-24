@@ -393,6 +393,9 @@ export type BillingSettings = {
   InviteRechargeThresholdQuota: number
   InviteRewardExpireDays: number
   InviteRewardExpireOnlyWhenUnused: boolean
+  InviteCommissionPercent: number
+  InviteCommissionCapQuota: number
+  InviteCommissionCapScope: 'recharge' | 'invitee' | 'inviter'
   TopUpLink: string
   'quota_setting.enable_free_model_pre_consume': boolean
   'quota_setting.trust_quota_usd': number

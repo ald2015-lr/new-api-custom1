@@ -174,7 +174,10 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if result.RowsAffected == 0 {
 			return errors.New("redemption code already used")
 		}
-		return creditTopUpQuota(tx, userId, redemption.Quota, nil)
+		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
+			return err
+		}
+		return recordInviteCommissionTx(tx, userId, InviteCommissionRefRedemption, redemption.Id, int64(redemption.Quota))
 	})
 	if err != nil {
 		common.SysError(common.LogText("redemption failed: %s", err.Error()))

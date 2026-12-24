@@ -90,6 +90,21 @@ function cappedGrants(total: number): SelfBonusSummary {
   })
 }
 
+function inviteInfo(
+  overrides: Partial<SelfBonusSummary['invite']>
+): SelfBonusSummary['invite'] {
+  return {
+    threshold_quota: 0,
+    expire_days: 30,
+    expire_only_when_unused: false,
+    commission_percent: 0,
+    commission_cap_quota: 0,
+    commission_cap_scope: 'recharge',
+    commission_earned_quota: 0,
+    ...overrides,
+  }
+}
+
 function summary(overrides: Partial<SelfBonusSummary>): SelfBonusSummary {
   const walletGrants = overrides.wallet_grants ?? []
   const affGrants = overrides.aff_grants ?? []
@@ -104,11 +119,7 @@ function summary(overrides: Partial<SelfBonusSummary>): SelfBonusSummary {
       paid_expire_days: 30,
       expire_only_when_unused: false,
     },
-    invite: {
-      threshold_quota: 0,
-      expire_days: 30,
-      expire_only_when_unused: false,
-    },
+    invite: inviteInfo({}),
     wallet_grants: walletGrants,
     wallet_totals: totalsOf(walletGrants),
     aff_grants: affGrants,
@@ -159,11 +170,7 @@ describe('expiring rewards card', () => {
       <BonusGrantsCard
         bonus={summary({
           checkin: { ...summary({}).checkin, enabled: false },
-          invite: {
-            threshold_quota: 0,
-            expire_days: 0,
-            expire_only_when_unused: false,
-          },
+          invite: inviteInfo({ expire_days: 0 }),
         })}
       />
     )
@@ -271,11 +278,7 @@ describe('referral card invite rewards', () => {
   test('pending invites show how many invitees are below the threshold', () => {
     renderAffiliateCard(
       summary({
-        invite: {
-          threshold_quota: 500000,
-          expire_days: 30,
-          expire_only_when_unused: false,
-        },
+        invite: inviteInfo({ threshold_quota: 500000 }),
         pending_invites: {
           count: 3,
           items: [{ id: 7, created_at: EXPIRES_AT, inviter_quota: 250000 }],
@@ -332,6 +335,54 @@ describe('referral card invite rewards', () => {
     expect(
       screen.getByText('Expires if not transferred for 30 days')
     ).toBeVisible()
+  })
+
+  test.each([
+    ['recharge', `At most ${formatQuota(500000)} each time.`],
+    [
+      'invitee',
+      `At most ${formatQuota(500000)} in total from each invited user.`,
+    ],
+    ['inviter', `At most ${formatQuota(500000)} in total.`],
+  ] as const)(
+    'a commission capped per %s states its rate, cap and total',
+    (scope, cap) => {
+      renderAffiliateCard(
+        summary({
+          invite: inviteInfo({
+            commission_percent: 7.25,
+            commission_cap_quota: 500000,
+            commission_cap_scope: scope,
+            commission_earned_quota: 250000,
+          }),
+        })
+      )
+      expect(
+        screen.getByText(
+          `You get 7.25% each time a user you invited tops up, pays for a subscription or uses a redemption code. ${cap} Commissions received so far: ${formatQuota(250000)}.`
+        )
+      ).toBeVisible()
+    }
+  )
+
+  test('an uncapped commission mentions no cap', () => {
+    renderAffiliateCard(
+      summary({ invite: inviteInfo({ commission_percent: 5 }) })
+    )
+    expect(screen.getByText(/^You get 5% each time .+ code\.$/)).toBeVisible()
+  })
+
+  test('a commission is not promised before the compliance terms are confirmed', () => {
+    render(
+      <AffiliateRewardsCard
+        user={user}
+        affiliateLink='https://example.com/register?aff=abcd'
+        onTransfer={vi.fn()}
+        complianceConfirmed={false}
+        bonus={summary({ invite: inviteInfo({ commission_percent: 5 }) })}
+      />
+    )
+    expect(screen.queryByText(/You get 5%/)).not.toBeInTheDocument()
   })
 
   test('no pending or expiring invite rewards add no invite details', () => {

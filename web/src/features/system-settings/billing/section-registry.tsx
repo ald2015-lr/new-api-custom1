@@ -71,6 +71,9 @@ const BILLING_SECTIONS = [
           InviteRewardExpireDays: settings.InviteRewardExpireDays,
           InviteRewardExpireOnlyWhenUnused:
             settings.InviteRewardExpireOnlyWhenUnused,
+          InviteCommissionPercent: settings.InviteCommissionPercent,
+          InviteCommissionCapQuota: settings.InviteCommissionCapQuota,
+          InviteCommissionCapScope: settings.InviteCommissionCapScope,
           TopUpLink: settings.TopUpLink,
           quota_setting: {
             trust_quota_usd: settings['quota_setting.trust_quota_usd'],

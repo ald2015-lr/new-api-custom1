@@ -58,3 +58,38 @@ export function quotaThresholdSchema() {
       .max(MAX_QUOTA_THRESHOLD, { error })
   )
 }
+
+/** The inviter's share of a recharge in percent, 0 to 100, at most 2 decimals. */
+export function commissionPercentSchema() {
+  const error = () =>
+    i18next.t(
+      'Commission rate must be a number between 0 and 100 with at most 2 decimal places'
+    )
+  return z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ error })
+      .min(0, { error })
+      .max(100, { error })
+      .refine(
+        (value) => Math.abs(value * 100 - Math.round(value * 100)) <= 1e-9,
+        { error }
+      )
+  )
+}
+
+/** The commission cap in raw quota, 0 to the wallet ceiling; 0 means no cap. */
+export function commissionCapSchema() {
+  const error = () =>
+    i18next.t('Commission cap must be an integer between 0 and {{max}}', {
+      max: MAX_QUOTA_THRESHOLD,
+    })
+  return z.preprocess(
+    emptyToUndefined,
+    z.coerce
+      .number({ error })
+      .int({ error })
+      .min(0, { error })
+      .max(MAX_QUOTA_THRESHOLD, { error })
+  )
+}

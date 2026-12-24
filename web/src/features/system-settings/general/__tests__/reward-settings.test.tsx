@@ -24,6 +24,7 @@ import {
   RouterProvider,
 } from '@tanstack/react-router'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { useState, type ReactNode } from 'react'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -80,6 +81,9 @@ const quotaDefaults = {
   InviteRechargeThresholdQuota: 0,
   InviteRewardExpireDays: 30,
   InviteRewardExpireOnlyWhenUnused: false,
+  InviteCommissionPercent: 5,
+  InviteCommissionCapQuota: 0,
+  InviteCommissionCapScope: 'recharge' as const,
   TopUpLink: '',
   quota_setting: {
     enable_free_model_pre_consume: true,
@@ -214,6 +218,66 @@ describe('invitation reward settings', () => {
       expect(api.put).toHaveBeenCalledWith('/api/option/', {
         key: 'InviteRewardExpireOnlyWhenUnused',
         value: true,
+      })
+    )
+  })
+
+  test('saving a decimal commission rate sends InviteCommissionPercent', async () => {
+    renderInSettingsPage(<QuotaSettingsSection defaultValues={quotaDefaults} />)
+    const input = await screen.findByRole('spinbutton', {
+      name: 'Recharge commission rate (%)',
+    })
+    expect(input).toHaveValue(5)
+    fireEvent.change(input, { target: { value: '7.25' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith('/api/option/', {
+        key: 'InviteCommissionPercent',
+        value: 7.25,
+      })
+    )
+    expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  test.each(['100.01', '5.125', ''])(
+    'a commission rate of "%s" shows the range error and saves nothing',
+    async (value) => {
+      renderInSettingsPage(
+        <QuotaSettingsSection defaultValues={quotaDefaults} />
+      )
+      const input = await screen.findByRole('spinbutton', {
+        name: 'Recharge commission rate (%)',
+      })
+      fireEvent.change(input, { target: { value } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+      await waitFor(() => expect(input).toHaveAttribute('aria-invalid', 'true'))
+      expect(
+        screen.getByText(
+          'Commission rate must be a number between 0 and 100 with at most 2 decimal places'
+        )
+      ).toBeInTheDocument()
+      expect(api.put).not.toHaveBeenCalled()
+    }
+  )
+
+  test('choosing what the cap limits sends InviteCommissionCapScope', async () => {
+    renderInSettingsPage(<QuotaSettingsSection defaultValues={quotaDefaults} />)
+    const select = await screen.findByRole('combobox', {
+      name: 'The cap limits',
+    })
+    expect(select).toHaveTextContent('Each recharge')
+    const pointer = userEvent.setup()
+    await pointer.click(select)
+    await pointer.click(
+      await screen.findByRole('option', {
+        name: 'All commissions of one inviter',
+      })
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith('/api/option/', {
+        key: 'InviteCommissionCapScope',
+        value: 'inviter',
       })
     )
   })
