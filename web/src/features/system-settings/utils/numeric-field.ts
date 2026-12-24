@@ -116,3 +116,14 @@ export function safeNumberFieldProps<
     ref: field.ref,
   }
 }
+
+/**
+ * Input handler for a number field that may be cleared while typing: an empty
+ * or unfinished number becomes '', which the field's schema then refuses.
+ */
+export function clearableNumberChange(onChange: (value: number | '') => void) {
+  return (event: ChangeEvent<HTMLInputElement>) => {
+    const value = event.currentTarget.valueAsNumber
+    onChange(Number.isNaN(value) ? '' : value)
+  }
+}

@@ -127,6 +127,30 @@ const cases = [
   },
 ]
 
+const quotaLog: UsageLog = {
+  id: 1,
+  user_id: 1,
+  created_at: 1,
+  type: 1,
+  content: 'English export fallback',
+  username: 'quota-user',
+  token_name: '',
+  model_name: '',
+  quota: 0,
+  prompt_tokens: 0,
+  completion_tokens: 0,
+  use_time: 0,
+  is_stream: false,
+  channel: 0,
+  channel_name: '',
+  token_id: 0,
+  group: '',
+  ip: '',
+  request_id: 'quota-request',
+  upstream_request_id: '',
+  other: '',
+}
+
 describe('quota adjustment log localization', () => {
   const previousConfig = useSystemConfigStore.getState().config
   let queryClient: QueryClient
@@ -157,26 +181,7 @@ describe('quota adjustment log localization', () => {
         interpolation: { escapeValue: false },
       })
       const log: UsageLog = {
-        id: 1,
-        user_id: 1,
-        created_at: 1,
-        type: 1,
-        content: 'English export fallback',
-        username: 'quota-user',
-        token_name: '',
-        model_name: '',
-        quota: 0,
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        use_time: 0,
-        is_stream: false,
-        channel: 0,
-        channel_name: '',
-        token_id: 0,
-        group: '',
-        ip: '',
-        request_id: 'quota-request',
-        upstream_request_id: '',
+        ...quotaLog,
         other: JSON.stringify({
           op: { action: scenario.action, params: scenario.params },
         }),
@@ -208,6 +213,41 @@ describe('quota adjustment log localization', () => {
       }
     }
   )
+
+  test.each([
+    {
+      name: 'a commission without audit info is not called a historical record',
+      other: {
+        content_parts: [
+          {
+            key: 'Commission from a top-up of an invited user: {{quota}}',
+            params: { quota: '$0.50' },
+          },
+        ],
+      },
+      historical: false,
+    },
+    {
+      name: 'an old top-up without audit info is called a historical record',
+      other: {},
+      historical: true,
+    },
+  ])('$name', ({ other, historical }) => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DetailsDialog
+          log={{ ...quotaLog, other: JSON.stringify(other) }}
+          isAdmin
+          isRoot
+          open
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>
+    )
+    expect(
+      screen.queryAllByText(/^This historical record predates audit-info/)
+    ).toHaveLength(historical ? 1 : 0)
+  })
 
   test('preserves legacy formatted quota parameters and unknown-action fallback', async () => {
     const i18n = createInstance()

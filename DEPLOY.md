@@ -221,6 +221,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `web/src/features/system-settings/billing/{topup-promotions.ts,topup-promotions-section.tsx,topup-promotion-dialog.tsx,topup-promotion-offer-fields.tsx}` 和测试 `web/src/features/system-settings/__tests__/topup-promotions.test.tsx`，以及 `billing/{section-meta.ts,section-registry.tsx,index.tsx}`、`system-settings/types.ts`、`__tests__/section-meta.test.tsx` | 系统设置 → 计费与支付 →「充值活动」（在「支付网关」之后，查看和保存都要支付网关权限）：活动列表、新增 / 编辑对话框、删除确认；保存整份列表后重新读取服务器分配的 id |
 | 新文件 `web/src/features/wallet/lib/promotion.ts`（和后端同一选择规则，精确小数比较；`promotionBonusQuota` 按后端算法把赠送换算成额度，设置对话框用它校验）、`web/src/features/wallet/components/{preset-amount-button,topup-promotions-banner,promotion-quote-details,promotion-offer-tags}.tsx`、`web/src/features/wallet/hooks/use-promotion-refresh.ts`，以及 `wallet/{types.ts,index.tsx,lib/index.ts,lib/billing.ts}`、`wallet/hooks/{index.ts,use-payment.ts,use-topup-info.ts}`、`wallet/components/recharge-form-card.tsx`、`wallet/components/dialogs/{payment-confirm-dialog,billing-history-dialog}.tsx`，测试 `wallet/lib/__tests__/promotion-selection.test.ts`、`wallet/__tests__/{promotions,billing-history,promotion-refresh}.test.tsx`、`wallet/hooks/use-payment.test.ts` | 钱包页的活动横幅、档位上的优惠标签，报价和确认框里的实付 / 到账 / 其中赠送，账单记录里订单的活动和是否生效；连续改金额时只采用最新一次报价，等报价时活动说明占着位置不跳动；切回页面或活动到点时静默重新读取（`useTopupInfo().refresh`）并重新报价 |
 | `web/src/components/datetime-picker.tsx`（可选的 `label`；把 `FormControl` 给的 `id`、`aria-describedby`、`aria-invalid` 交给日期按钮）、`web/src/lib/time.ts`（`formatTimestampWithUtcOffset`、`getLocalTimeZoneLabel`） | 充值活动对话框的开始 / 结束时间能被读屏区分、报错能读出来，时间都带时区。不传 `label` 的地方日期按钮的名称和以前一样（就是按钮上的日期或占位文字）；上游改这个组件时保留这几个属性 |
+| 新文件 `model/invite_commission.go`（`invite_commissions` 表、`recordInviteCommissionTx`、`grantInviteeCommissions`、`GrantPendingInviteCommissions`）、`setting/operation_setting/invite_commission.go`（三个 `InviteCommission*` 选项），以及 `model/topup.go`（`creditTopUpOrder`：六条充值入账都经过它，**不要改回 `creditTopUpQuota`**，改回去能编译，但那种支付方式就不再返利）、`model/redemption.go`（`Redeem` 里调用 `recordInviteCommissionTx`）、`model/subscription.go`（`CompleteSubscriptionOrder` 里记录和发放，`subscriptionPaidQuota`）、`model/user_cache.go`（`syncCreditUserQuotaCache` 里发放）、`model/invite_reward.go`（只有返利时也计邀请人数）、`model/bonus.go`（`invite` 的 4 个 `commission_*` 字段）、`service/bonus_expiry_task.go`（每分钟补发）、`model/{main,option}.go`、`controller/option.go`（`decodeOptionGroup`、`saveOptionGroup`、`UpdateInviteCommissionOptions`）、`router/api-router.go`、`web/src/features/system-settings/{general/invite-commission-fields.tsx,general/quota-settings-section.tsx,utils/reward-fields.ts,hooks/use-update-option.ts,api.ts}`、`web/src/features/wallet/{types.ts,components/affiliate-rewards-card.tsx}`；测试 `model/invite_commission_test.go`（每条入账路径各有一例） | 邀请返利（第三十四节） |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2532,6 +2533,52 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 - **安全上的取舍：** 这 30 分钟里，能操作你这个浏览器登录的人也能做上面的管理操作。离开电脑前请锁屏或退出登录。时间写死在 `service.StepUpWindow`，没有做成设置。
 
 **升级与回滚：** `user_sessions` 表多两列（`verified_at`、`verified_method`），启动时自动加，已登录的用户不受影响，第一次操作时验证一次。回滚安全：旧版本忽略这两列，恢复为每次都验证，没有批量按钮。多个节点滚动升级期间，请求落到旧节点时，这些操作可能直接报错（旧节点不认识「近期已验证」和批量接口），全部节点升级完就正常。
+
+## 三十四、邀请返利：好友每次充值、订阅、使用兑换码，邀请者得一份
+
+**在哪设置：** 系统设置 → 计费 →「额度设置」，在「邀请奖励只有不使用才过期」下面。管理员可以改。
+
+| 设置项 | 选项键 | 默认值 | 取值 | 含义 |
+|---|---|---|---|---|
+| 好友充值返利（%） | `InviteCommissionPercent` | 5 | 0 ～ 100，最多两位小数 | 好友每次充值，邀请者得到这个比例的额度，向下取整；`0` = 关闭 |
+| 返利上限（额度） | `InviteCommissionCapQuota` | 0 | 0 ～ 9007199254740991（内部额度单位，默认 500000 = $1） | `0` = 不限 |
+| 上限的计算方式 | `InviteCommissionCapScope` | `recharge` | `recharge` 每次充值单独计算 / `invitee` 同一个好友累计 / `inviter` 同一个邀请者累计 | 只有设置了上限才起作用 |
+
+页面上改了几项就一起保存（`PUT /api/option/invite_commission`），要么都生效，要么都不生效，不会出现新比例已经生效、上限还没存上的情况。
+
+**升级后默认就是开的（5%）**，以前邀请来的好友从升级后的下一次充值开始算，升级前的充值不补发。不想要就设成 0。
+
+**哪些算：**
+
+| 好友做了什么 | 按多少算 |
+|---|---|
+| 在线充值（易支付、Stripe、Creem、Waffo、Waffo Pancake，以及管理员「补单」） | 到账额度，不含充值活动赠送的部分。用了活动折扣的订单按到账额度算，不按实付算 |
+| 付款购买订阅 | 套餐价格 × 每单位额度。易支付是按套餐价格的数字直接收人民币等本地货币的，所以先除以支付网关里的「价格（本地货币/美元）」（`Price`）再算，和同样的钱拿去充值一样 |
+| 使用兑换码 | 兑换码的额度（免费发出去的兑换码也算） |
+
+**不算：** 用余额购买的订阅（余额充进来时已经返过一次）、管理员直接绑定的订阅、后台加减额度、签到、邀请奖励、注册赠送。
+
+**怎么到账：** 充值成功后马上进邀请者的「邀请额度」（钱包 →「推荐计划」），和邀请者奖励一样由邀请者自己转到余额；**返利永不过期**，不受「邀请奖励有效期」影响，也不受「邀请奖励充值门槛」影响。邀请者的使用日志（充值类型）里每次有一条「好友充值返利 …」「好友订阅返利 …」「好友使用兑换码返利 …」，不写好友是谁；被上限减少时后面写「已达到返利上限」，返利为 0 时不写日志。由返利能反推好友充了多少，所以和其他充值记录一样，副管理员看不到这些日志。「推荐计划」里写明当前比例、上限和已得返利。开了返利后，即使「邀请者奖励」设成 0，注册时「邀请」人数也会加 1。
+
+**规则细节：**
+- 比例按充值那一刻的设置算，上限按发放那一刻的设置算；改设置不影响已经发的返利。累计上限从启用返利起一直累计；
+- 同一笔充值只返一次，支付回调重复通知、多个节点同时处理也一样；同一个邀请者的多笔返利排队发放，不会一起越过上限；
+- 充值和返利记录在同一个数据库事务里写入，发放在充值提交之后单独进行：发放失败不影响好友的充值，主节点每分钟补发一次还没发的。返利记录写不进去时（例如表还没建好），充值照常到账，这一笔没有返利，服务器日志写「充值 … 没有邀请返利」；
+- 没有在「支付网关」确认合规条款时只记录不发放，确认后由主节点在约 1 分钟内补发；
+- 邀请者的账号已删除：不返，记录标为 `void`。邀请者被禁用：照常记到邀请额度，解封后能用；
+- 返利发出后不会因为好友退款而自动收回（系统里本来就没有充值退款流程）。需要收回时在用户管理里减额度，扣的是**钱包余额**，不是邀请额度：余额可能变成负数，等邀请者把返利转到余额后抵平。
+
+**查某个邀请者的返利（MySQL；PostgreSQL 把 `FROM_UNIXTIME(x)` 换成 `to_timestamp(x)`）：**
+
+```sql
+SELECT id, invitee_id, ref_type, ref_id, base_quota, rate_bp/100.0 AS percent, quota, status,
+       FROM_UNIXTIME(created_at) AS recharged, FROM_UNIXTIME(granted_at) AS granted
+FROM invite_commissions WHERE inviter_id = <用户ID> ORDER BY id DESC LIMIT 50;
+```
+
+`ref_type`：`topup` 对应 `top_ups.id`、`subscription` 对应 `subscription_orders.id`、`redemption` 对应 `redemptions.id`；`base_quota` 是好友这次的额度，`quota` 是实际返的。
+
+**升级与回滚：** 启动时自动新建 `invite_commissions` 表，不改别的表。多个节点时先升级主节点（没有设置 `NODE_TYPE=slave` 的那台），再升级从节点：从节点不建表，先升级从节点的话，表建好之前落到它上面的充值照常到账，但没有返利。回滚安全：旧版本忽略这张表，已发的返利还在邀请额度里，只是不再返新的。
 
 ## 三十五、横幅公告
 

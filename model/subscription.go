@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/cachex"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/samber/hot"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -649,6 +650,9 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := tx.Save(&order).Error; err != nil {
 			return err
 		}
+		if err := recordInviteCommissionTx(tx, order.UserId, InviteCommissionRefSubscription, order.Id, subscriptionPaidQuota(&order)); err != nil {
+			return err
+		}
 		logUserId = order.UserId
 		logPlanTitle = plan.Title
 		logMoney = order.Money
@@ -662,6 +666,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		refreshSubscriptionUserGroupCache(logUserId, common.LogText("subscription payment completion"))
 	}
 	if logUserId > 0 {
+		grantInviteeCommissions(logUserId)
 		RecordLog(logUserId, LogTypeTopup, common.NewMessage("Subscription purchased, plan: {{plan}}, payment amount: {{amount}}, payment method: {{method}}", map[string]any{
 			"plan":   logPlanTitle,
 			"amount": fmt.Sprintf("%.2f", logMoney),
@@ -669,6 +674,24 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		}))
 	}
 	return nil
+}
+
+// subscriptionPaidQuota is the quota that what a subscription order charged
+// would buy as a top-up, for the inviter's commission. Epay charges the plan's
+// price as a plain number of its own currency, in which a top-up unit costs
+// operation_setting.Price; the other gateways charge it in USD, like a unit.
+func subscriptionPaidQuota(order *SubscriptionOrder) int64 {
+	units := decimal.NewFromFloat(order.Money)
+	if order.PaymentProvider == PaymentProviderEpay && operation_setting.Price > 0 {
+		units = units.Div(decimal.NewFromFloat(operation_setting.Price))
+	}
+	quota, err := common.WalletQuotaFromDecimalStrict(units.Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Floor())
+	if err != nil {
+		// The payment stands; only the commission has no amount to go by.
+		common.SysError(common.LogText("no invite commission for subscription order %s: %s", order.TradeNo, err.Error()))
+		return 0
+	}
+	return int64(quota)
 }
 
 func upsertSubscriptionTopUpTx(tx *gorm.DB, order *SubscriptionOrder) error {

@@ -49,10 +49,12 @@ func (InviteReward) TableName() string {
 
 // HandleInviteRegistration records the invite rewards of a new user signed up
 // with inviterId's code and grants them when no recharge threshold applies.
-// The inviter's registration count still moves at sign-up, as before.
+// The inviter's registration count still moves at sign-up, as before, also
+// when the inviter only earns commissions on the invitee's recharges.
 func HandleInviteRegistration(inviteeId int, inviterId int) {
 	inviterQuota, inviteeQuota := int64(common.QuotaForInviter), int64(common.QuotaForInvitee)
-	if inviterQuota <= 0 && inviteeQuota <= 0 {
+	countInvite := inviterQuota > 0 || operation_setting.GetInviteCommissionSettings().RateBp > 0
+	if inviterQuota <= 0 && inviteeQuota <= 0 && !countInvite {
 		return
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
@@ -67,7 +69,7 @@ func HandleInviteRegistration(inviteeId int, inviterId int) {
 		if result.Error != nil || result.RowsAffected == 0 {
 			return result.Error
 		}
-		if inviterQuota <= 0 {
+		if !countInvite {
 			return nil
 		}
 		return tx.Model(&User{}).Where("id = ?", inviterId).Update("aff_count", gorm.Expr("aff_count + ?", 1)).Error

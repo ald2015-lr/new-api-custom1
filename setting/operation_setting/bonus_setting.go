@@ -35,8 +35,8 @@ const (
 	inviteAbuseBanMaxThreshold = 100000
 )
 
-// ValidateBonusOption checks a check-in, invite reward or invite abuse option
-// before it is saved. Keys it does not know are accepted.
+// ValidateBonusOption checks a check-in, invite reward, invite commission or
+// invite abuse option before it is saved. Keys it does not know are accepted.
 func ValidateBonusOption(key string, value string) error {
 	switch key {
 	case CheckinPaidThresholdQuotaOptionKey, InviteRechargeThresholdQuotaKey:
@@ -72,5 +72,5 @@ func ValidateBonusOption(key string, value string) error {
 			return common.NewMessage("Minimum redeemed quota must be a non-negative integer")
 		}
 	}
-	return nil
+	return validateInviteCommissionOption(key, value)
 }

@@ -27,12 +27,17 @@ import {
   publishAnnouncementPopup,
   publishNoticePopup,
   updateInviteAbuseOptions,
+  updateInviteCommissionOptions,
   updateModelSquareOptions,
   updatePasskeyDomains,
   updateSystemOption,
   uploadNoticeImage,
 } from '../api'
-import type { UpdateOptionRequest, UpdatePasskeyDomainsRequest } from '../types'
+import type {
+  UpdateOptionRequest,
+  UpdateOptionResponse,
+  UpdatePasskeyDomainsRequest,
+} from '../types'
 
 // Configuration keys that require status refresh
 const STATUS_RELATED_KEYS = new Set([
@@ -102,12 +107,16 @@ export function useUpdateOption() {
   })
 }
 
-/** Saves the invite abuse rule's changed options together, all or none. */
-export function useUpdateInviteAbuseOptions() {
+type OptionValues = Record<string, UpdateOptionRequest['value']>
+
+/** Saves a group of options with one request, all of them or none. */
+function useUpdateOptionGroup(
+  save: (options: OptionValues) => Promise<UpdateOptionResponse>
+) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: async (options: Record<string, UpdateOptionRequest['value']>) =>
-      requireServerSuccess(await updateInviteAbuseOptions(options)),
+    mutationFn: async (options: OptionValues) =>
+      requireServerSuccess(await save(options)),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
       toast.success(i18next.t('Setting updated successfully'))
@@ -117,19 +126,19 @@ export function useUpdateInviteAbuseOptions() {
   })
 }
 
+/** Saves the invite abuse rule's changed options together, all or none. */
+export function useUpdateInviteAbuseOptions() {
+  return useUpdateOptionGroup(updateInviteAbuseOptions)
+}
+
+/** Saves the invite commission's changed options together, all or none. */
+export function useUpdateInviteCommissionOptions() {
+  return useUpdateOptionGroup(updateInviteCommissionOptions)
+}
+
 /** Saves the Model Square display options together, all or none. */
 export function useUpdateModelSquareOptions() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: async (options: Record<string, UpdateOptionRequest['value']>) =>
-      requireServerSuccess(await updateModelSquareOptions(options)),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['system-options'] })
-      toast.success(i18next.t('Setting updated successfully'))
-    },
-    onError: (error: Error) =>
-      handleServerError(error, i18next.t('Failed to update setting')),
-  })
+  return useUpdateOptionGroup(updateModelSquareOptions)
 }
 
 export function useUpdatePasskeyDomains() {
