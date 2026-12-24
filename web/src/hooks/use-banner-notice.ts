@@ -23,17 +23,14 @@ import { readCachedStatus, statusQueryOptions } from '@/lib/status-query'
 
 /**
  * The banner notice to show now, or '' while there is none. It comes with
- * the shared `/api/status` query; until that has answered, the snapshot of the
- * last visit answers, so the first paint already has the banner.
+ * the shared `/api/status` query; as long as that has not answered (it is on
+ * its way or it failed), the snapshot of the last visit answers, so the first
+ * paint already has the banner.
  *
  * A page left open learns of a change from the once-a-minute check of
  * `useNoticePopupGate`, which refetches the status.
  */
 export function useBannerNotice(): string {
-  const { data } = useQuery({
-    ...statusQueryOptions,
-    placeholderData: () => readCachedStatus() ?? undefined,
-    select: readBannerNotice,
-  })
-  return data ?? ''
+  const { data } = useQuery({ ...statusQueryOptions, select: readBannerNotice })
+  return data ?? readBannerNotice(readCachedStatus())
 }

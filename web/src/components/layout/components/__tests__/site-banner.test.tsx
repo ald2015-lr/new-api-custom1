@@ -122,6 +122,26 @@ test('a text that does not fit is reached with the keyboard, one that fits adds 
   expect(strip()).toHaveFocus()
 })
 
+test('a changed long text shows from its first line', () => {
+  contentHeight = 400
+  const view = render(<SiteBanner text='Before' />)
+  strip().scrollTop = 169
+
+  view.rerender(<SiteBanner text='After' />)
+
+  expect(strip().scrollTop).toBe(0)
+})
+
+test('the strip takes less room the shorter the window is, and scrolls beyond that', () => {
+  render(<SiteBanner text='Maintenance tonight' />)
+
+  expect(strip()).toHaveClass(
+    'overflow-y-auto',
+    'max-h-[calc(4lh+1rem)]',
+    '[@media(max-height:500px)]:max-h-[calc(1lh+1rem)]'
+  )
+})
+
 test('a changed text does not take the focus from the page', () => {
   const page = (text: string) => (
     <>

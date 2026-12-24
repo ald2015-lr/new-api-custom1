@@ -32,6 +32,7 @@ import { loadMarkdown } from '@/components/markdown-loader'
 import { readBannerNotice } from '@/lib/banner-notice'
 import { isServerErrorCancelled } from '@/lib/server-error-message'
 import {
+  readCachedStatus,
   STATUS_QUERY_KEY,
   statusQueryOptions,
   type StatusData,
@@ -283,7 +284,9 @@ export function useNoticePopupGate(): NoticePopupGate {
           // not a change.
           const behind = live !== null && live.revision < newestRef.current
           if (!changed || behind) setCompletedChecks((n) => n + 1)
-          const bannerChanged = banner !== readBannerNotice(status)
+          // Until a status has answered, the banner is the last visit's.
+          const bannerChanged =
+            banner !== readBannerNotice(status ?? readCachedStatus())
           if (behind || (!changed && !bannerChanged)) return
           // Not the status refresh on focus: that one waits five minutes.
           // Silent, like the check: nobody asked for it.

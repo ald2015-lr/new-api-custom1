@@ -121,3 +121,20 @@ test('the first render has the banner of the last visit before the status answer
 
   expect(banner()).toHaveTextContent('Maintenance tonight')
 })
+
+test('the banner of the last visit stays while the status fails, until one has answered', async () => {
+  localStorage.setItem(
+    STATUS_STORAGE_KEY,
+    JSON.stringify({ banner: 'Maintenance tonight' })
+  )
+  vi.spyOn(api, 'get').mockRejectedValue(new Error('Too many requests'))
+
+  await renderLayout(<PublicLayout>{PAGE}</PublicLayout>)
+  await waitFor(() =>
+    expect(client.getQueryState(STATUS_QUERY_KEY)?.status).toBe('error')
+  )
+  expect(banner()).toHaveTextContent('Maintenance tonight')
+
+  client.setQueryData(STATUS_QUERY_KEY, { system_name: 'Demo' })
+  await waitFor(() => expect(banner()).toBeNull())
+})

@@ -37,7 +37,11 @@ import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 import { loadMarkdown } from '@/components/markdown-loader'
 import { api } from '@/lib/api'
 import { createAppQueryClient } from '@/lib/query-client'
-import { STATUS_QUERY_KEY, statusQueryOptions } from '@/lib/status-query'
+import {
+  STATUS_QUERY_KEY,
+  STATUS_STORAGE_KEY,
+  statusQueryOptions,
+} from '@/lib/status-query'
 import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 import { useNotificationStore } from '@/stores/notification-store'
 
@@ -829,6 +833,29 @@ test('a page left open picks up a banner that is set, changed or removed at the 
     await nextCheck()
     expect(requestsTo('/api/status')).toHaveLength(statusRequests)
   }
+})
+
+test('a banner of the last visit that is gone is noticed at the next check when the status had failed', async () => {
+  localStorage.setItem(
+    STATUS_STORAGE_KEY,
+    JSON.stringify({ system_name: 'Test', banner: 'Maintenance tonight' })
+  )
+  status = { system_name: 'Test' }
+  const serve = statusReply
+  statusReply = async () => {
+    throw badGateway()
+  }
+  await renderGate()
+  await waitFor(() =>
+    expect(client.getQueryState(STATUS_QUERY_KEY)?.status).toBe('error')
+  )
+
+  statusReply = serve
+  await nextCheck()
+
+  await waitFor(() =>
+    expect(client.getQueryData(STATUS_QUERY_KEY)).toEqual(status)
+  )
 })
 
 test('a changed banner does not hold up a popup that is tried again', async () => {

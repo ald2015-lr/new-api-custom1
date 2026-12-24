@@ -50,13 +50,67 @@ test.each<[string, string, string[]]>([
     ['https://example.com/a_(b)', 'https://example.com/c'],
   ],
   [
-    'an IPv6 address and a port',
-    'http://[2001:db8::1]:8080/x',
-    ['http://[2001:db8::1]:8080/x'],
+    'a half-width bracket right after the URL',
+    '官网 https://www.example.com(备用线路见群)，帮助 https://example.com/help(VIP必看) https://www.example.com[重要]',
+    [
+      'https://www.example.com',
+      'https://example.com/help',
+      'https://www.example.com',
+    ],
+  ],
+  [
+    'a sign between the URL and Chinese',
+    'https://www.example.com-备用 https://www.example.com&备用 https://www.example.com=新 https://example.com:客服 https://example.com/help-备用 https://example.com/pay~',
+    [
+      'https://www.example.com',
+      'https://www.example.com',
+      'https://www.example.com',
+      'https://example.com',
+      'https://example.com/help',
+      'https://example.com/pay',
+    ],
+  ],
+  [
+    'signs and brackets that belong to the URL',
+    'https://a-b.example.com/x-?ids[]=1&t=YQ== https://example.com/r?next=https://example.org/a',
+    [
+      'https://a-b.example.com/x-?ids[]=1&t=YQ==',
+      'https://example.com/r?next=https://example.org/a',
+    ],
+  ],
+  [
+    'URLs joined by a comma, a semicolon or a bracket',
+    'https://a.example.com,https://b.example.com;https://a.example.com/x,https://b.example.com/y(https://c.example.com)',
+    [
+      'https://a.example.com',
+      'https://b.example.com',
+      'https://a.example.com/x',
+      'https://b.example.com/y',
+      'https://c.example.com',
+    ],
+  ],
+  [
+    'a domain with letters outside ASCII',
+    'https://www.例子.com/help https://例子.com https://docs.abc例子.com https://www.example.公司 https://www.exämple.com/x https://exämple.com',
+    [],
+  ],
+  [
+    'Chinese right after the domain',
+    'https://example.com谢谢 https://example.com.谢谢 https://example.com或docs.example.org',
+    ['https://example.com', 'https://example.com', 'https://example.com'],
+  ],
+  [
+    'an IP address or localhost and a port',
+    'http://[2001:db8::1]:8080/x http://localhost:3000/x http://192.0.2.1:8080',
+    [
+      'http://[2001:db8::1]:8080/x',
+      'http://localhost:3000/x',
+      'http://192.0.2.1:8080',
+    ],
   ],
   [
     'other schemes and incomplete URLs',
-    'javascript:alert(1) ftp://example.com www.example.com https:// http://.',
+    'javascript:alert(1) ftp://example.com www.example.com https:// http://. https://example',
     [],
   ],
   [

@@ -36,8 +36,9 @@ type SiteBannerProps = {
 /**
  * The banner notice: a quiet strip under the header of every page, which
  * cannot be closed. The text is plain text; its line breaks are kept and its
- * URLs are links. A text of more than four lines (six on a large window)
- * scrolls inside the strip.
+ * URLs are links. A text of more than four lines (six on a large window, one
+ * on a very low one such as a phone on its side, where a list has room for a
+ * few rows only) scrolls inside the strip.
  *
  * The strip takes its room in the page's own flow. What is sized against the
  * viewport subtracts `--site-banner-height`, the measured height.
@@ -52,6 +53,8 @@ export function SiteBanner(props: SiteBannerProps) {
   useLayoutEffect(() => {
     const strip = stripRef.current
     if (!strip) return
+    // A new text shows from its first line.
+    strip.scrollTop = 0
     const pageStyle = document.documentElement.style
     const measure = () => {
       const { height } = strip.getBoundingClientRect()
@@ -74,7 +77,7 @@ export function SiteBanner(props: SiteBannerProps) {
       // A long text can be scrolled with the keyboard.
       tabIndex={scrolls ? 0 : undefined}
       data-slot='site-banner'
-      className='focus-visible:ring-ring max-h-[calc(4lh+1rem)] shrink-0 overflow-y-auto border-b text-sm leading-normal outline-none focus-visible:ring-2 focus-visible:ring-inset md:[@media(min-height:600px)]:max-h-[calc(6lh+1rem)]'
+      className='focus-visible:ring-ring max-h-[calc(4lh+1rem)] shrink-0 overflow-y-auto border-b text-sm leading-normal outline-none focus-visible:ring-2 focus-visible:ring-inset [@media(max-height:500px)]:max-h-[calc(1lh+1rem)] md:[@media(min-height:600px)]:max-h-[calc(6lh+1rem)]'
     >
       <div className={cn('flex gap-2.5 py-2', props.contentClassName)}>
         <span className='flex h-lh shrink-0 items-center'>
