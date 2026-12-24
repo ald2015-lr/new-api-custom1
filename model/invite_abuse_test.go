@@ -159,6 +159,15 @@ func inviteAbuseTestUserIds(users ...User) []int {
 	return ids
 }
 
+// auditedInviteAbuseBans returns the sorted ids of the users the audit log
+// says the rule disabled.
+func auditedInviteAbuseBans(t *testing.T) []int {
+	t.Helper()
+	ids := []int{}
+	require.NoError(t, LOG_DB.Model(&AuditLog{}).Where("action = ?", inviteAbuseAuditAction).Order("user_id").Pluck("user_id", &ids).Error)
+	return ids
+}
+
 // onInviteAbuseBan calls fn each time the rule has disabled an account and
 // recorded its ban, so a test can change something in the middle of a pass.
 func onInviteAbuseBan(t *testing.T, fn func(ban InviteAbuseBan)) {
@@ -1198,6 +1207,7 @@ func testInviteAbuseVerdictAtDisableTime(t *testing.T) {
 		require.True(t, released)
 		assert.Equal(t, 3, disabled)
 		assert.Equal(t, inviteAbuseTestUserIds(inviter, invitees[1], invitees[2]), disabledInviteAbuseTestUsers(t))
+		assert.Equal(t, inviteAbuseTestUserIds(inviter, invitees[1], invitees[2]), auditedInviteAbuseBans(t), "the released user has no ban entry")
 	})
 
 	t.Run("an administrator releases the inviter while its invited users are disabled", func(t *testing.T) {
@@ -1221,6 +1231,10 @@ func testInviteAbuseVerdictAtDisableTime(t *testing.T) {
 		assert.True(t, finished)
 		assert.Equal(t, 1, disabled, "only the inviter, before its release")
 		assert.Empty(t, disabledInviteAbuseTestUsers(t), "the invited users of an exempt inviter stay enabled")
+		assert.Equal(t, inviteAbuseTestUserIds(inviter), auditedInviteAbuseBans(t), "its invited users have no ban entry")
+		var records int64
+		require.NoError(t, DB.Model(&InviteAbuseBan{}).Count(&records).Error)
+		assert.EqualValues(t, 1, records, "nor a ban record")
 	})
 }
 

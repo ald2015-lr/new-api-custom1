@@ -508,8 +508,9 @@ func recordInviteAbuseBan(user User, inviterId int, kind string, inviteCount int
 
 // DeleteInviteAbuseUserLogs deletes the system logs in which earlier versions
 // told the accounts the rule had disabled why, and returns how many it
-// deleted. The accounts come from the ban records, so no scan of the logs
-// table is needed. Audit logs and ban records stay.
+// deleted. SQL databases find them through the accounts of the ban records,
+// without scanning the logs table; ClickHouse matches type and text over the
+// whole table. Audit logs and ban records stay.
 func DeleteInviteAbuseUserLogs() (int64, error) {
 	const match = "type = ? AND (content LIKE ? OR content LIKE ?)"
 	args := []any{LogTypeSystem, inviteAbuseUserLogPatterns[0], inviteAbuseUserLogPatterns[1]}
