@@ -47,6 +47,9 @@ function Fixture() {
             InviteRechargeThresholdQuota: 0,
             InviteRewardExpireDays: 30,
             InviteRewardExpireOnlyWhenUnused: false,
+            InviteCommissionPercent: 5,
+            InviteCommissionCapQuota: 0,
+            InviteCommissionCapScope: 'recharge',
             TopUpLink: '',
             quota_setting: {
               enable_free_model_pre_consume: true,

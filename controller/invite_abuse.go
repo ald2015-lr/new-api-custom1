@@ -1,8 +1,6 @@
 package controller
 
 import (
-	"maps"
-	"net/http"
 	"slices"
 	"strconv"
 
@@ -21,30 +19,12 @@ import (
 // accounts that neither the old nor the new settings call abusive. Other
 // options are refused: PUT /api/option/ checks some of them before saving.
 func UpdateInviteAbuseOptions(c *gin.Context) {
-	var request struct {
-		Options map[string]any `json:"options"`
+	values, ok := decodeOptionGroup(c, func(key string) bool {
+		return slices.Contains(operation_setting.InviteAbuseBanOptionKeys, key)
+	})
+	if ok {
+		saveOptionGroup(c, values)
 	}
-	if err := common.DecodeJson(c.Request.Body, &request); err != nil || len(request.Options) == 0 {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
-		return
-	}
-	values := make(map[string]string, len(request.Options))
-	for key, value := range request.Options {
-		if !slices.Contains(operation_setting.InviteAbuseBanOptionKeys, key) {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
-			return
-		}
-		values[key] = common.Interface2String(value)
-	}
-	if err := model.UpdateOptionsBulk(values); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	// Like PUT /api/option/: the name of each saved option, not its value.
-	for _, key := range slices.Sorted(maps.Keys(values)) {
-		recordManageAudit(c, "option.update", map[string]any{"key": key})
-	}
-	common.ApiSuccess(c, nil)
 }
 
 // GetInviteAbusePreview reports what the invite abuse rule would disable now,

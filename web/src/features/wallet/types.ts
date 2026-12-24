@@ -436,6 +436,13 @@ export interface SelfBonusSummary {
     threshold_quota: number
     expire_days: number
     expire_only_when_unused: boolean
+    /** The inviter's share of each recharge of an invited user; 0 = off */
+    commission_percent: number
+    /** 0 = no cap */
+    commission_cap_quota: number
+    commission_cap_scope: 'recharge' | 'invitee' | 'inviter'
+    /** All commissions the user got so far */
+    commission_earned_quota: number
   }
   /**
    * Expiring rewards in the wallet balance in the order they are spent, at

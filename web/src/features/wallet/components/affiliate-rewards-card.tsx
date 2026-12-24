@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
 import { Share2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -38,6 +39,45 @@ interface AffiliateRewardsCardProps {
   loading?: boolean
   /** Expiring invite rewards and invites still waiting for a recharge */
   bonus?: SelfBonusSummary | null
+}
+
+/** What the user earns on invited users' recharges; '' while nothing is. */
+function getCommissionNotice(
+  invite: SelfBonusSummary['invite'] | undefined,
+  t: TFunction
+): string {
+  const sentences: string[] = []
+  if (invite && invite.commission_percent > 0) {
+    sentences.push(
+      t(
+        'You get {{percent}}% each time a user you invited tops up, pays for a subscription or uses a redemption code.',
+        { percent: invite.commission_percent }
+      )
+    )
+    const cap = formatQuota(invite.commission_cap_quota)
+    if (invite.commission_cap_quota > 0) {
+      switch (invite.commission_cap_scope) {
+        case 'invitee':
+          sentences.push(
+            t('At most {{cap}} in total from each invited user.', { cap })
+          )
+          break
+        case 'inviter':
+          sentences.push(t('At most {{cap}} in total.', { cap }))
+          break
+        default:
+          sentences.push(t('At most {{cap}} each time.', { cap }))
+      }
+    }
+  }
+  if (invite && invite.commission_earned_quota > 0) {
+    sentences.push(
+      t('Commissions received so far: {{quota}}.', {
+        quota: formatQuota(invite.commission_earned_quota),
+      })
+    )
+  }
+  return sentences.join(' ')
 }
 
 export function AffiliateRewardsCard({
@@ -99,8 +139,14 @@ export function AffiliateRewardsCard({
             count: pendingInviteCount,
           })
   }
+  const commissionNotice = complianceConfirmed
+    ? getCommissionNotice(bonus?.invite, t)
+    : ''
   const hasInviteDetails =
-    affGrants.length > 0 || pendingInviteNotice !== '' || ownRewardNotice !== ''
+    affGrants.length > 0 ||
+    commissionNotice !== '' ||
+    pendingInviteNotice !== '' ||
+    ownRewardNotice !== ''
 
   return (
     <Card data-card-hover='false' className='bg-muted/20 py-0'>
@@ -172,6 +218,11 @@ export function AffiliateRewardsCard({
         ) : null}
         {hasInviteDetails && (
           <div className='space-y-3 border-t pt-3 lg:col-span-3'>
+            {commissionNotice && (
+              <p className='text-muted-foreground text-xs'>
+                {commissionNotice}
+              </p>
+            )}
             {pendingInviteNotice && (
               <p className='text-muted-foreground text-xs'>
                 {pendingInviteNotice}

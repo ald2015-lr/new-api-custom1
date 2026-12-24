@@ -20,7 +20,8 @@ const bonusTestDay = int64(bonusSecondsPerDay)
 // useBonusTestSettings pins every reward setting the ledger reads and restores
 // them afterwards: QuotaPerUnit 500000, check-in reward 1000, paid threshold
 // 1000000 (×2), 30-day expiries, fixed expiry, compliance confirmed,
-// QuotaForInviter 250000 and QuotaForInvitee 100000, invite threshold 0.
+// QuotaForInviter 250000 and QuotaForInvitee 100000, invite threshold 0, no
+// invite commission.
 func useBonusTestSettings(t *testing.T) {
 	t.Helper()
 	checkin := operation_setting.GetCheckinSetting()
@@ -29,6 +30,7 @@ func useBonusTestSettings(t *testing.T) {
 	savedConfirmed, savedVersion := payment.ComplianceConfirmed, payment.ComplianceTermsVersion
 	savedQuotaPerUnit := common.QuotaPerUnit
 	savedInviter, savedInvitee, savedNewUser := common.QuotaForInviter, common.QuotaForInvitee, common.QuotaForNewUser
+	savedCommission := operation_setting.GetInviteCommissionSettings()
 	savedThreshold, savedDays, savedSliding := common.InviteRechargeThresholdQuota, common.InviteRewardExpireDays, common.InviteRewardExpireOnlyWhenUnused
 	t.Cleanup(func() {
 		*checkin = savedCheckin
@@ -36,6 +38,7 @@ func useBonusTestSettings(t *testing.T) {
 		common.QuotaPerUnit = savedQuotaPerUnit
 		common.QuotaForInviter, common.QuotaForInvitee, common.QuotaForNewUser = savedInviter, savedInvitee, savedNewUser
 		common.InviteRechargeThresholdQuota, common.InviteRewardExpireDays, common.InviteRewardExpireOnlyWhenUnused = savedThreshold, savedDays, savedSliding
+		operation_setting.SetInviteCommissionSettings(savedCommission)
 	})
 	*checkin = operation_setting.CheckinSetting{
 		Enabled:            true,
@@ -50,6 +53,7 @@ func useBonusTestSettings(t *testing.T) {
 	common.QuotaPerUnit = 500_000
 	common.QuotaForInviter, common.QuotaForInvitee, common.QuotaForNewUser = 250_000, 100_000, 0
 	common.InviteRechargeThresholdQuota, common.InviteRewardExpireDays, common.InviteRewardExpireOnlyWhenUnused = 0, 30, false
+	operation_setting.SetInviteCommissionSettings(operation_setting.InviteCommissionSettings{CapScope: operation_setting.InviteCommissionCapPerRecharge})
 }
 
 func setupBonusTest(t *testing.T) {
@@ -888,10 +892,18 @@ func TestUserBonusSummaryPreviewsUnsettledUsage(t *testing.T) {
 	require.NoError(t, DB.Create(&InviteReward{InviteeId: inviteeOnly.Id, InviterId: user.Id, InviterQuota: 0, InviteeQuota: 100_000, Status: InviteRewardStatusPending, CreatedAt: created}).Error)
 	require.NoError(t, DB.Create(&InviteReward{InviteeId: user.Id, InviterId: inviter.Id, InviterQuota: 250_000, InviteeQuota: 100_000, Status: InviteRewardStatusPending, CreatedAt: created}).Error)
 	seedUsedRedemption(t, user.Id, 1_000_000)
+	operation_setting.SetInviteCommissionSettings(operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 750_000, CapScope: operation_setting.InviteCommissionCapPerInvitee})
+	for i, quota := range []int64{36_250, 13_750} {
+		require.NoError(t, DB.Create(&InviteCommission{InviterId: user.Id, InviteeId: invitee.Id, RefType: InviteCommissionRefTopUp, RefId: i + 1, BaseQuota: 500_000, RateBp: 725, Quota: quota, Status: InviteCommissionStatusGranted, CreatedAt: created, GrantedAt: created}).Error)
+	}
 
 	summary, err := GetUserBonusSummary(user.Id)
 	require.NoError(t, err)
 
+	assert.Equal(t, 7.25, summary.Invite.CommissionPercent)
+	assert.EqualValues(t, 750_000, summary.Invite.CommissionCapQuota)
+	assert.Equal(t, operation_setting.InviteCommissionCapPerInvitee, summary.Invite.CommissionCapScope)
+	assert.EqualValues(t, 50_000, summary.Invite.CommissionEarnedQuota)
 	assert.EqualValues(t, 1_000_000, summary.RechargedQuota)
 	assert.True(t, summary.Checkin.IsPaidUser)
 	assert.True(t, summary.Checkin.ExpireOnlyWhenUnused)

@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -113,7 +114,7 @@ func optionKeyArea(key string) optionArea {
 		return optionAreaModelAudit
 	case slices.Contains(pluginOptionKeys, key) || strings.HasPrefix(key, "request_plugin_setting."):
 		return optionAreaPlugin
-	case model.IsModelPricingOption(key) || slices.Contains(billingOptionKeys, key) ||
+	case model.IsModelPricingOption(key) || slices.Contains(billingOptionKeys, key) || slices.Contains(operation_setting.InviteCommissionOptionKeys, key) ||
 		slices.ContainsFunc(billingOptionKeyPrefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) }):
 		return optionAreaBilling
 	}
@@ -405,6 +406,64 @@ func writePasskeyDomainSettingsError(c *gin.Context, err error) {
 	common.ApiError(c, err)
 }
 
+// decodeOptionGroup reads the options one save of a settings form changed,
+// {"options":{key:value}}. Options outside the form's group are refused: PUT
+// /api/option/ checks some of them before saving. When ok is false the
+// request has been answered.
+func decodeOptionGroup(c *gin.Context, inGroup func(key string) bool) (values map[string]string, ok bool) {
+	var request struct {
+		Options map[string]any `json:"options"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &request); err != nil || len(request.Options) == 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return nil, false
+	}
+	values = make(map[string]string, len(request.Options))
+	for key, value := range request.Options {
+		if !inGroup(key) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return nil, false
+		}
+		values[key] = common.Interface2String(value)
+	}
+	return values, true
+}
+
+// saveOptionGroup saves the options together, all of them or none, and
+// answers the request.
+func saveOptionGroup(c *gin.Context, values map[string]string) {
+	if err := model.UpdateOptionsBulk(values); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// Like PUT /api/option/: the name of each saved option, not its value.
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		recordManageAudit(c, "option.update", map[string]any{"key": key})
+	}
+	common.ApiSuccess(c, nil)
+}
+
+// UpdateInviteCommissionOptions saves the invite commission's options that one
+// save of the settings form changed, all of them or none: a new rate must not
+// pay without the cap that was entered with it.
+func UpdateInviteCommissionOptions(c *gin.Context) {
+	if !newOptionAccess(c).canWrite(operation_setting.InviteCommissionPercentKey) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	values, ok := decodeOptionGroup(c, func(key string) bool {
+		return slices.Contains(operation_setting.InviteCommissionOptionKeys, key)
+	})
+	if !ok {
+		return
+	}
+	if isPositiveOptionValue(values[operation_setting.InviteCommissionPercentKey]) && !operation_setting.IsPaymentComplianceConfirmed() {
+		common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+		return
+	}
+	saveOptionGroup(c, values)
+}
+
 func UpdateOption(c *gin.Context) {
 	var option OptionUpdateRequest
 	err := common.DecodeJson(c.Request.Body, &option)
@@ -437,7 +496,7 @@ func UpdateOption(c *gin.Context) {
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
 	switch option.Key {
-	case "QuotaForInviter", "QuotaForInvitee":
+	case "QuotaForInviter", "QuotaForInvitee", operation_setting.InviteCommissionPercentKey:
 		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
 			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
 			return

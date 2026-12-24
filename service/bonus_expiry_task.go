@@ -35,8 +35,9 @@ var (
 )
 
 // StartBonusExpiryTask expires check-in and invite rewards on the master node
-// once a minute and grants pending invite rewards after the invite threshold
-// or the payment compliance changes. Several masters are safe: every change
+// once a minute, grants pending invite rewards after the invite threshold or
+// the payment compliance changes, and grants the invite commissions a stopped
+// node left pending. Several masters are safe: every change
 // is guarded by the user's row lock and status compare-and-swap.
 func StartBonusExpiryTask() {
 	bonusExpiryOnce.Do(func() {
@@ -108,6 +109,13 @@ func runBonusExpiryOnce() {
 		logger.LogInfo(ctx, common.LogText("bonus expiry task processed %d users", processed))
 	}
 	rescanPendingInviteRewardsOnChange(ctx)
+	commissions, err := model.GrantPendingInviteCommissions()
+	if err != nil {
+		logger.LogWarn(ctx, common.LogText("failed to grant pending invite commissions: %v", err))
+	}
+	if commissions > 0 {
+		logger.LogInfo(ctx, common.LogText("granted %d pending invite commissions", commissions))
+	}
 }
 
 // rescanPendingInviteRewardsOnChange grants pending invite rewards on the first
