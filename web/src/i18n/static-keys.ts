@@ -1103,8 +1103,6 @@ export const STATIC_I18N_KEYS = [
   'Registration rate limit window must be an integer between 1 and 1440 minutes',
   'Invite count threshold must be an integer between 1 and 100000',
   'Minimum redeemed quota must be a non-negative integer',
-  'Account disabled automatically: {{count}} invited users and none of them has recharged.',
-  "Account disabled automatically: your inviter's {{count}} invited users have no recharge.",
   'Registered via {{method}}',
   'Registered via {{method}}, invited by user ID {{inviter_id}}',
   'Disabled automatically for invite abuse: {{invite_count}} invited users and none of them has recharged',

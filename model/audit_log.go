@@ -77,7 +77,7 @@ const (
 )
 
 type AuditLogFilter struct {
-	SelfView              bool // Server-selected metadata projection, independent of the viewer's actual role.
+	SelfView              bool // Server-selected: the viewer's own events, without administrator metadata and without the reason of an automatic invite abuse ban, whatever the viewer's role.
 	ExcludeRecharge       bool // Server-selected: the viewer may not see recharge rows.
 	ExcludeRedemption     bool // Server-selected: the viewer may not see redemption code rows.
 	ExcludePaymentGateway bool // Server-selected: the viewer may not see payment gateway rows.
@@ -198,6 +198,9 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	}
 	if viewerRole < common.RoleRootUser {
 		query = query.Where("actor_role IN ?", []int{common.RoleCommonUser, common.RoleAdminUser})
+	}
+	if filter.SelfView {
+		query = query.Where("action <> ?", inviteAbuseAuditAction)
 	}
 	if filter.ExcludeRecharge {
 		query = query.Where("NOT (action IN ? OR action LIKE ? OR action LIKE ? OR route LIKE ? OR route LIKE ? OR route LIKE ? OR route IN ? OR content = ?)",

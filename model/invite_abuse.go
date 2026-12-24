@@ -41,6 +41,13 @@ const (
 	inviteAbuseAuditAction  = "user.invite_abuse_ban"
 )
 
+// inviteAbuseUserLogPatterns match the system logs in which earlier versions
+// told an account why the rule had disabled it.
+var inviteAbuseUserLogPatterns = [2]string{
+	"Account disabled automatically: % invited users and none of them has recharged.",
+	"Account disabled automatically: your inviter's % invited users have no recharge.",
+}
+
 var (
 	// inviteAbuseBatchSize is how many candidate inviters one grouped query
 	// returns; the sweep and the preview page through them by inviter id.
@@ -470,8 +477,10 @@ func disableAbusiveInviter(inviter User, inviteCount int64, settings InviteAbuse
 }
 
 // recordInviteAbuseBan stores the ban record of an account the rule just
-// disabled and tells the user (user log) and the administrators (audit log)
-// why it was disabled.
+// disabled and tells the administrators why (audit log). The user is not
+// told: the reason would show how to get around the rule, so nothing goes to
+// the user's logs and the user's own view of the audit log leaves the entry
+// out (GetAuditLogs).
 func recordInviteAbuseBan(user User, inviterId int, kind string, inviteCount int64) {
 	ban := InviteAbuseBan{
 		UserId:      user.Id,
@@ -483,11 +492,6 @@ func recordInviteAbuseBan(user User, inviterId int, kind string, inviteCount int
 	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&ban).Error; err != nil {
 		common.SysError(common.LogText("failed to record the invite abuse ban of user %d: %v", user.Id, err))
 	}
-	message := common.NewMessage("Account disabled automatically: {{count}} invited users and none of them has recharged.", map[string]any{"count": inviteCount})
-	if kind == InviteAbuseKindInvitee {
-		message = common.NewMessage("Account disabled automatically: your inviter's {{count}} invited users have no recharge.", map[string]any{"count": inviteCount})
-	}
-	RecordLog(user.Id, LogTypeSystem, message)
 	params := map[string]any{
 		"id":           user.Id,
 		"username":     user.Username,
@@ -500,6 +504,57 @@ func recordInviteAbuseBan(user User, inviterId int, kind string, inviteCount int
 	// administrator role so administrators see the entry in the audit log.
 	RecordOperationAuditLog(user.Id, common.RoleAdminUser, content, "", inviteAbuseAuditAction, params,
 		&AuditAdminInfo{AdminUsername: "system", AuthMethod: "system"}, nil)
+}
+
+// DeleteInviteAbuseUserLogs deletes the system logs in which earlier versions
+// told the accounts the rule had disabled why, and returns how many it
+// deleted. The accounts come from the ban records, so no scan of the logs
+// table is needed. Audit logs and ban records stay.
+func DeleteInviteAbuseUserLogs() (int64, error) {
+	const match = "type = ? AND (content LIKE ? OR content LIKE ?)"
+	args := []any{LogTypeSystem, inviteAbuseUserLogPatterns[0], inviteAbuseUserLogPatterns[1]}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		// Each ClickHouse DELETE rewrites data parts: one for all accounts,
+		// and none when nothing matches.
+		var total int64
+		if err := LOG_DB.Model(&Log{}).Where(match, args...).Count(&total).Error; err != nil || total == 0 {
+			return 0, err
+		}
+		if err := LOG_DB.Exec("ALTER TABLE logs DELETE WHERE "+match+" SETTINGS mutations_sync = 1", args...).Error; err != nil {
+			return 0, err
+		}
+		return total, nil
+	}
+	var deleted int64
+	afterBanId := 0
+	for {
+		var bans []InviteAbuseBan
+		if err := DB.Select("id", "user_id").Where("id > ?", afterBanId).Order("id").Limit(inviteAbuseBatchSize).Find(&bans).Error; err != nil {
+			return deleted, err
+		}
+		if len(bans) == 0 {
+			return deleted, nil
+		}
+		userIds := make([]int, 0, len(bans))
+		for _, ban := range bans {
+			userIds = append(userIds, ban.UserId)
+		}
+		afterBanId = bans[len(bans)-1].Id
+		// Deleting by id locks only the rows that go, not every log of the
+		// accounts.
+		var logIds []int
+		if err := LOG_DB.Model(&Log{}).Where("user_id IN ?", userIds).Where(match, args...).Pluck("id", &logIds).Error; err != nil {
+			return deleted, err
+		}
+		if len(logIds) == 0 {
+			continue
+		}
+		result := LOG_DB.Where("id IN ?", logIds).Delete(&Log{})
+		if result.Error != nil {
+			return deleted, result.Error
+		}
+		deleted += result.RowsAffected
+	}
 }
 
 // applyInviteAbuseRuleAfterSignUp checks the inviter of a user who just signed

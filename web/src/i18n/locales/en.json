@@ -341,8 +341,6 @@
     "Account deleted successfully": "Account deleted successfully",
     "Account deletion": "Account deletion",
     "account disabled": "account disabled",
-    "Account disabled automatically: {{count}} invited users and none of them has recharged.": "Account disabled automatically: {{count}} invited users and none of them has recharged.",
-    "Account disabled automatically: your inviter's {{count}} invited users have no recharge.": "Account disabled automatically: your inviter's {{count}} invited users have no recharge.",
     "account email changed": "account email changed",
     "Account ID": "Account ID",
     "Account ID *": "Account ID *",

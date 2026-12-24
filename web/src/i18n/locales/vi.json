@@ -341,8 +341,6 @@
     "Account deleted successfully": "Tài khoản đã được xóa thành công",
     "Account deletion": "Xóa tài khoản",
     "account disabled": "tài khoản đã bị vô hiệu hóa",
-    "Account disabled automatically: {{count}} invited users and none of them has recharged.": "Tài khoản đã bị tự động vô hiệu hóa: đã mời {{count}} người và không ai nạp tiền.",
-    "Account disabled automatically: your inviter's {{count}} invited users have no recharge.": "Tài khoản đã bị tự động vô hiệu hóa: {{count}} người do người mời của bạn mời đều chưa nạp tiền.",
     "account email changed": "email tài khoản đã thay đổi",
     "Account ID": "ID tài khoản",
     "Account ID *": "ID tài khoản *",
