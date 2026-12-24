@@ -75,6 +75,12 @@ func TestInviteCommission(t *testing.T) {
 				_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1")
 				require.NoError(t, err)
 			}
+			topUpLogs := func(t *testing.T, userId int, key string) int64 {
+				t.Helper()
+				var count int64
+				require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND type = ? AND other LIKE ?", userId, LogTypeTopup, "%"+key+"%").Count(&count).Error)
+				return count
+			}
 			commissions := func(t *testing.T) []InviteCommission {
 				t.Helper()
 				var rows []InviteCommission
@@ -93,11 +99,35 @@ func TestInviteCommission(t *testing.T) {
 				assert.Equal(t, 10*unit/20, state.AffHistoryQuota)
 				assert.Zero(t, state.Quota, "the commission goes to the invitation balance")
 				assert.Equal(t, 10*unit, getUserQuotaFromDB(t, invitee.Id))
-				assert.EqualValues(t, 1, countSystemLogs(t, inviter.Id, "Commission from a top-up of an invited user: {{quota}}"))
+				assert.EqualValues(t, 1, topUpLogs(t, inviter.Id, "Commission from a top-up of an invited user: {{quota}}"))
 				var grants int64
 				require.NoError(t, DB.Model(&BonusGrant{}).Count(&grants).Error)
 				assert.Zero(t, grants, "a commission never expires")
 			})
+
+			for _, tc := range []struct {
+				name   string
+				topUp  TopUp
+				settle func(tradeNo string) error
+				want   int64
+			}{
+				{"stripe", TopUp{Amount: 10, Money: 8, PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe}, func(tradeNo string) error { return Recharge(tradeNo, "customer", "127.0.0.1") }, 8 * unit},
+				{"creem", TopUp{Amount: 3 * unit, Money: 30, PaymentMethod: PaymentMethodCreem, PaymentProvider: PaymentProviderCreem}, func(tradeNo string) error { return RechargeCreem(tradeNo, "", "", "127.0.0.1") }, 3 * unit},
+				{"waffo", TopUp{Amount: 10, Money: 10, PaymentMethod: PaymentMethodWaffo, PaymentProvider: PaymentProviderWaffo}, func(tradeNo string) error { return RechargeWaffo(tradeNo, "127.0.0.1") }, 10 * unit},
+				{"waffo pancake", TopUp{Amount: 10, Money: 10, PaymentMethod: PaymentMethodWaffoPancake, PaymentProvider: PaymentProviderWaffoPancake}, RechargeWaffoPancake, 10 * unit},
+				{"admin completion", TopUp{Amount: 10, Money: 70, PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay}, func(tradeNo string) error { return ManualCompleteTopUp(tradeNo, "127.0.0.1") }, 10 * unit},
+			} {
+				t.Run("a top-up settled by "+tc.name+" pays", func(t *testing.T) {
+					inviter, invitee := setup(t, rate(500))
+					tc.topUp.UserId, tc.topUp.TradeNo, tc.topUp.Status = invitee.Id, "commission-path", common.TopUpStatusPending
+					require.NoError(t, DB.Create(&tc.topUp).Error)
+					require.NoError(t, tc.settle("commission-path"))
+					rows := commissions(t)
+					require.Len(t, rows, 1)
+					assert.Equal(t, tc.want, rows[0].BaseQuota)
+					assert.EqualValues(t, tc.want/20, getUserAffState(t, inviter.Id).AffQuota)
+				})
+			}
 
 			t.Run("a redemption code pays", func(t *testing.T) {
 				inviter, invitee := setup(t, rate(725))
@@ -108,25 +138,44 @@ func TestInviteCommission(t *testing.T) {
 				require.Error(t, err)
 
 				assert.Equal(t, 7_250, getUserAffState(t, inviter.Id).AffQuota, "rounded down")
-				assert.EqualValues(t, 1, countSystemLogs(t, inviter.Id, "Commission from a redemption code of an invited user: {{quota}}"))
+				assert.EqualValues(t, 1, topUpLogs(t, inviter.Id, "Commission from a redemption code of an invited user: {{quota}}"))
+			})
+
+			t.Run("a recharge stands when its commission cannot be recorded", func(t *testing.T) {
+				inviter, invitee := setup(t, rate(500))
+				require.NoError(t, DB.Migrator().DropTable(&InviteCommission{}))
+				pay(t, order(t, invitee.Id, 10, nil))
+				assert.Equal(t, 10*unit, getUserQuotaFromDB(t, invitee.Id))
+				assert.Zero(t, getUserAffState(t, inviter.Id).AffQuota)
+				require.NoError(t, DB.AutoMigrate(&InviteCommission{}))
+				pay(t, order(t, invitee.Id, 10, nil))
+				assert.Equal(t, 10*unit/20, getUserAffState(t, inviter.Id).AffQuota)
 			})
 
 			t.Run("a paid subscription pays, one bought with the balance or given by an admin does not", func(t *testing.T) {
 				inviter, invitee := setup(t, rate(500))
+				previousPrice := operation_setting.Price
+				t.Cleanup(func() { operation_setting.Price = previousPrice })
+				operation_setting.Price = 8
 				plan := SubscriptionPlan{Title: "Plan", PriceAmount: 20, Currency: "USD", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000}
 				require.NoError(t, DB.Create(&plan).Error)
 				InvalidateSubscriptionPlanCache(plan.Id)
-				require.NoError(t, (&SubscriptionOrder{UserId: invitee.Id, PlanId: plan.Id, Money: 20, TradeNo: "commission-sub", PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay, Status: common.TopUpStatusPending}).Insert())
-				require.NoError(t, CompleteSubscriptionOrder("commission-sub", "", PaymentProviderEpay, "alipay"))
-				require.NoError(t, CompleteSubscriptionOrder("commission-sub", "", PaymentProviderEpay, "alipay"))
-				assert.Equal(t, unit, getUserAffState(t, inviter.Id).AffQuota)
-				assert.EqualValues(t, 1, countSystemLogs(t, inviter.Id, "Commission from a subscription of an invited user: {{quota}}"))
+				for _, provider := range []string{PaymentProviderStripe, PaymentProviderEpay} {
+					tradeNo := "commission-" + provider
+					require.NoError(t, (&SubscriptionOrder{UserId: invitee.Id, PlanId: plan.Id, Money: 20, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, Status: common.TopUpStatusPending}).Insert())
+					require.NoError(t, CompleteSubscriptionOrder(tradeNo, "", provider, ""))
+					require.NoError(t, CompleteSubscriptionOrder(tradeNo, "", provider, ""))
+				}
+				// Stripe charged 20 USD; the 20 Epay charged buy 2.5 units at 8 each.
+				paid := unit + 25*unit/200
+				assert.Equal(t, paid, getUserAffState(t, inviter.Id).AffQuota)
+				assert.EqualValues(t, 2, topUpLogs(t, inviter.Id, "Commission from a subscription of an invited user: {{quota}}"))
 
 				require.NoError(t, DB.Model(&User{}).Where("id = ?", invitee.Id).Update("quota", 20*unit).Error)
 				require.NoError(t, PurchaseSubscriptionWithBalance(invitee.Id, plan.Id))
 				_, err := AdminBindSubscription(invitee.Id, plan.Id, "")
 				require.NoError(t, err)
-				assert.Equal(t, unit, getUserAffState(t, inviter.Id).AffQuota)
+				assert.Equal(t, paid, getUserAffState(t, inviter.Id).AffQuota)
 			})
 
 			t.Run("the bonus of a promotion is not commissioned", func(t *testing.T) {

@@ -48,7 +48,10 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useSettingsForm } from '../hooks/use-settings-form'
-import { useUpdateOption } from '../hooks/use-update-option'
+import {
+  useUpdateInviteCommissionOptions,
+  useUpdateOption,
+} from '../hooks/use-update-option'
 import { clearableNumberChange } from '../utils/numeric-field'
 import {
   commissionCapSchema,
@@ -103,6 +106,7 @@ export function QuotaSettingsSection({
 }: QuotaSettingsSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  const updateCommission = useUpdateInviteCommissionOptions()
   const { form, handleSubmit, isDirty, isSubmitting } =
     useSettingsForm<QuotaFormValues>({
       resolver: zodResolver(quotaSchema) as Resolver<
@@ -112,11 +116,19 @@ export function QuotaSettingsSection({
       >,
       defaultValues,
       onSubmit: async (_data, changedFields) => {
-        for (const [key, value] of Object.entries(changedFields)) {
-          await updateOption.mutateAsync({
-            key,
-            value: value as string | number | boolean,
-          })
+        // The commission's rate and cap are saved together, so a new rate never
+        // pays without the cap entered with it.
+        const commission: Record<string, string | number | boolean> = {}
+        for (const [key, changed] of Object.entries(changedFields)) {
+          const value = changed as string | number | boolean
+          if (key.startsWith('InviteCommission')) {
+            commission[key] = value
+          } else {
+            await updateOption.mutateAsync({ key, value })
+          }
+        }
+        if (Object.keys(commission).length > 0) {
+          await updateCommission.mutateAsync(commission)
         }
       },
     })

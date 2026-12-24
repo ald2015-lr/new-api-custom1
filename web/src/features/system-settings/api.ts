@@ -64,6 +64,20 @@ export async function updateInviteAbuseOptions(
 }
 
 /**
+ * Save the invite commission's changed options in one request; the server
+ * saves all of them or none.
+ */
+export async function updateInviteCommissionOptions(
+  options: Record<string, UpdateOptionRequest['value']>
+) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/invite_commission',
+    { options }
+  )
+  return res.data
+}
+
+/**
  * Save the Model Square display options the card changed in one request; the
  * server saves all of them or none.
  */

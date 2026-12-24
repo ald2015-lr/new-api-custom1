@@ -502,6 +502,7 @@ var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPatch, path: "/request_policy", permission: authz.OptionWrite, handler: controller.UpdateRequestPolicy},
 	{method: http.MethodPut, path: "/passkey/domains", permission: authz.OptionWrite, handler: controller.UpdatePasskeyDomains},
 	{method: http.MethodPut, path: "/invite_abuse", permission: authz.OptionWrite, handler: controller.UpdateInviteAbuseOptions},
+	{method: http.MethodPut, path: "/invite_commission", permission: authz.OptionWrite, handler: controller.UpdateInviteCommissionOptions},
 	{method: http.MethodPut, path: "/model_square", permission: authz.OptionWrite, handler: controller.UpdateModelSquareOptions},
 	{method: http.MethodPost, path: "/notice/popup", permission: authz.OptionWrite, handler: controller.PublishNoticePopup},
 	{method: http.MethodPost, path: "/notice/image", permission: authz.OptionWrite, handler: controller.UploadNoticeImage},

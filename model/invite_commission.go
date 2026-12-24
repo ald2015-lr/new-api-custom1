@@ -27,7 +27,7 @@ var errInviteCommissionNotPending = errors.New("invite commission is no longer p
 
 // InviteCommission is the inviter's share of one recharge of an invited user.
 // The row is written pending in the transaction that settles the recharge, so
-// a recharge never commits without it, and granted to the invitation balance
+// a node that stops right after it cannot lose the commission, and granted to the invitation balance
 // right after the commit; the master node grants the rows a crash left
 // pending. The rate is the one at the recharge, the cap the one at the grant.
 // A commission never expires.
@@ -58,13 +58,36 @@ func (commission *InviteCommission) uncappedQuota() int64 {
 
 // recordInviteCommissionTx records the pending commission of a recharge worth
 // baseQuota in the transaction that settles it. It is the transaction's last
-// step: its plain read must not come before a settlement's row locks. Users
-// without an inviter and commissions below one quota record nothing.
+// step: its plain read must not come before a settlement's row locks.
+//
+// A recharge never fails over its commission, for example on a node upgraded
+// before the master created the table: the write is undone to a savepoint and
+// logged, and the recharge stands without a commission. Only when the database
+// has ended the whole transaction (a MySQL deadlock), which takes the
+// savepoint with it, is the error returned and the recharge settled again.
 func recordInviteCommissionTx(tx *gorm.DB, inviteeId int, refType string, refId int, baseQuota int64) error {
 	settings := operation_setting.GetInviteCommissionSettings()
 	if settings.RateBp <= 0 || baseQuota <= 0 {
 		return nil
 	}
+	const savepoint = "invite_commission"
+	if err := tx.SavePoint(savepoint).Error; err != nil {
+		return err
+	}
+	err := insertPendingInviteCommission(tx, inviteeId, refType, refId, baseQuota, settings.RateBp)
+	if err == nil {
+		return nil
+	}
+	if rollbackErr := tx.RollbackTo(savepoint).Error; rollbackErr != nil {
+		return err
+	}
+	common.SysError(common.LogText("the recharge %s %d of user %d pays no invite commission: %s", refType, refId, inviteeId, err.Error()))
+	return nil
+}
+
+// insertPendingInviteCommission writes nothing for a user without an inviter
+// and for a commission below one quota.
+func insertPendingInviteCommission(tx *gorm.DB, inviteeId int, refType string, refId int, baseQuota int64, rateBp int) error {
 	var invitee User
 	if err := tx.Select("inviter_id").Where("id = ?", inviteeId).Take(&invitee).Error; err != nil {
 		return err
@@ -78,7 +101,7 @@ func recordInviteCommissionTx(tx *gorm.DB, inviteeId int, refType string, refId 
 		RefType:   refType,
 		RefId:     refId,
 		BaseQuota: baseQuota,
-		RateBp:    settings.RateBp,
+		RateBp:    rateBp,
 		Status:    InviteCommissionStatusPending,
 		CreatedAt: common.GetTimestamp(),
 	}
@@ -200,7 +223,9 @@ func grantInviteCommission(commission *InviteCommission) (bool, error) {
 	if quota < uncapped {
 		content = append(content, common.NewMessage("The commission cap was reached"))
 	}
-	RecordLog(commission.InviterId, LogTypeSystem, content...)
+	// A top-up log: the amount tells what the invited user recharged, so it is
+	// hidden, like every recharge, from administrators without billing:read.
+	RecordLog(commission.InviterId, LogTypeTopup, content...)
 	return true, nil
 }
 

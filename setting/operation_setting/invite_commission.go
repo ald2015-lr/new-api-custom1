@@ -18,6 +18,9 @@ const (
 	InviteCommissionCapScopeKey = "InviteCommissionCapScope"
 )
 
+// InviteCommissionOptionKeys are the invite commission's options.
+var InviteCommissionOptionKeys = []string{InviteCommissionPercentKey, InviteCommissionCapQuotaKey, InviteCommissionCapScopeKey}
+
 // What InviteCommissionCapQuota limits.
 const (
 	InviteCommissionCapPerRecharge = "recharge" // the commission of one recharge

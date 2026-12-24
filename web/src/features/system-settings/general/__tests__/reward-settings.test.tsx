@@ -222,18 +222,34 @@ describe('invitation reward settings', () => {
     )
   })
 
-  test('saving a decimal commission rate sends InviteCommissionPercent', async () => {
+  test('the commission rate, cap and cap scope are saved with one request', async () => {
     renderInSettingsPage(<QuotaSettingsSection defaultValues={quotaDefaults} />)
-    const input = await screen.findByRole('spinbutton', {
+    const rate = await screen.findByRole('spinbutton', {
       name: 'Recharge commission rate (%)',
     })
-    expect(input).toHaveValue(5)
-    fireEvent.change(input, { target: { value: '7.25' } })
+    expect(rate).toHaveValue(5)
+    fireEvent.change(rate, { target: { value: '7.25' } })
+    fireEvent.change(
+      screen.getByRole('spinbutton', { name: 'Recharge commission cap' }),
+      { target: { value: '500000' } }
+    )
+    const scope = screen.getByRole('combobox', { name: 'The cap limits' })
+    expect(scope).toHaveTextContent('Each recharge')
+    const pointer = userEvent.setup()
+    await pointer.click(scope)
+    await pointer.click(
+      await screen.findByRole('option', {
+        name: 'All commissions of one inviter',
+      })
+    )
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() =>
-      expect(api.put).toHaveBeenCalledWith('/api/option/', {
-        key: 'InviteCommissionPercent',
-        value: 7.25,
+      expect(api.put).toHaveBeenCalledWith('/api/option/invite_commission', {
+        options: {
+          InviteCommissionPercent: 7.25,
+          InviteCommissionCapQuota: 500000,
+          InviteCommissionCapScope: 'inviter',
+        },
       })
     )
     expect(api.put).toHaveBeenCalledTimes(1)
@@ -259,26 +275,4 @@ describe('invitation reward settings', () => {
       expect(api.put).not.toHaveBeenCalled()
     }
   )
-
-  test('choosing what the cap limits sends InviteCommissionCapScope', async () => {
-    renderInSettingsPage(<QuotaSettingsSection defaultValues={quotaDefaults} />)
-    const select = await screen.findByRole('combobox', {
-      name: 'The cap limits',
-    })
-    expect(select).toHaveTextContent('Each recharge')
-    const pointer = userEvent.setup()
-    await pointer.click(select)
-    await pointer.click(
-      await screen.findByRole('option', {
-        name: 'All commissions of one inviter',
-      })
-    )
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
-    await waitFor(() =>
-      expect(api.put).toHaveBeenCalledWith('/api/option/', {
-        key: 'InviteCommissionCapScope',
-        value: 'inviter',
-      })
-    )
-  })
 })
