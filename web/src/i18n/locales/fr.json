@@ -341,8 +341,6 @@
     "Account deleted successfully": "Compte supprimé avec succès",
     "Account deletion": "Suppression du compte",
     "account disabled": "compte désactivé",
-    "Account disabled automatically: {{count}} invited users and none of them has recharged.": "Compte désactivé automatiquement : {{count}} utilisateurs invités, dont aucun n’a rechargé.",
-    "Account disabled automatically: your inviter's {{count}} invited users have no recharge.": "Compte désactivé automatiquement : les {{count}} utilisateurs invités par votre parrain n’ont effectué aucune recharge.",
     "account email changed": "e-mail du compte modifié",
     "Account ID": "ID de compte",
     "Account ID *": "ID de compte *",

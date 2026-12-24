@@ -341,8 +341,6 @@
     "Account deleted successfully": "用戶刪除成功",
     "Account deletion": "帳號註銷",
     "account disabled": "帳戶已停用",
-    "Account disabled automatically: {{count}} invited users and none of them has recharged.": "帳號已被自動停用：您邀請了 {{count}} 人，且皆未儲值。",
-    "Account disabled automatically: your inviter's {{count}} invited users have no recharge.": "帳號已被自動停用：您的邀請人邀請的 {{count}} 人皆未儲值。",
     "account email changed": "帳號信箱已變更",
     "Account ID": "用戶 ID",
     "Account ID *": "用戶 ID *",

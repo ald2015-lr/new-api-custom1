@@ -341,8 +341,6 @@
     "Account deleted successfully": "Аккаунт успешно удалён",
     "Account deletion": "Удаление аккаунта",
     "account disabled": "аккаунт отключён",
-    "Account disabled automatically: {{count}} invited users and none of them has recharged.": "Учётная запись отключена автоматически: приглашено {{count}}, и никто из них не пополнял баланс.",
-    "Account disabled automatically: your inviter's {{count}} invited users have no recharge.": "Учётная запись отключена автоматически: {{count}} пользователей, приглашённых вашим пригласившим, не пополняли баланс.",
     "account email changed": "почта учётной записи изменена",
     "Account ID": "ID аккаунта",
     "Account ID *": "ID аккаунта *",

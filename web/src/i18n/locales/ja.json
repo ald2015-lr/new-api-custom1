@@ -341,8 +341,6 @@
     "Account deleted successfully": "アカウントが正常に削除されました",
     "Account deletion": "アカウント削除",
     "account disabled": "アカウントは無効です",
-    "Account disabled automatically: {{count}} invited users and none of them has recharged.": "アカウントは自動で無効化されました：{{count}} 人を招待しましたが、誰もチャージしていません。",
-    "Account disabled automatically: your inviter's {{count}} invited users have no recharge.": "アカウントは自動で無効化されました：あなたの招待者が招待した {{count}} 人はチャージしていません。",
     "account email changed": "アカウントのメールアドレスが変更された",
     "Account ID": "アカウントID",
     "Account ID *": "アカウントID *",

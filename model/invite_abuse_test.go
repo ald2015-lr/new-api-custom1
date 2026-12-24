@@ -159,6 +159,15 @@ func inviteAbuseTestUserIds(users ...User) []int {
 	return ids
 }
 
+// auditedInviteAbuseBans returns the sorted ids of the users the audit log
+// says the rule disabled.
+func auditedInviteAbuseBans(t *testing.T) []int {
+	t.Helper()
+	ids := []int{}
+	require.NoError(t, LOG_DB.Model(&AuditLog{}).Where("action = ?", inviteAbuseAuditAction).Order("user_id").Pluck("user_id", &ids).Error)
+	return ids
+}
+
 // onInviteAbuseBan calls fn each time the rule has disabled an account and
 // recorded its ban, so a test can change something in the middle of a pass.
 func onInviteAbuseBan(t *testing.T, fn func(ban InviteAbuseBan)) {
@@ -183,6 +192,7 @@ func TestInviteAbuseDatabaseMatrix(t *testing.T) {
 			t.Run("threshold", testInviteAbuseThreshold)
 			t.Run("administrators and exempt users", testInviteAbuseAdministratorsAndExemptUsers)
 			t.Run("ban effects and idempotency", testInviteAbuseBanEffects)
+			t.Run("the user is not told why", testInviteAbuseUserNotTold)
 			t.Run("release", testInviteAbuseRelease)
 			t.Run("sign-up", testInviteAbuseSignUp)
 			t.Run("sign-up keeps a concurrent ban", testInviteAbuseSignUpKeepsConcurrentBan)
@@ -480,10 +490,6 @@ func testInviteAbuseBanEffects(t *testing.T) {
 		assert.Positive(t, ban.CreatedAt)
 		assert.Zero(t, ban.ReleasedAt)
 	}
-	assert.EqualValues(t, 1, countSystemLogs(t, inviter.Id, "invited users and none of them has recharged."))
-	for _, invitee := range invitees {
-		assert.EqualValues(t, 1, countSystemLogs(t, invitee.Id, "invited users have no recharge."))
-	}
 	var audits []AuditLog
 	require.NoError(t, LOG_DB.Where("action = ?", inviteAbuseAuditAction).Order("user_id").Find(&audits).Error)
 	require.Len(t, audits, 3)
@@ -519,7 +525,72 @@ func testInviteAbuseBanEffects(t *testing.T) {
 	require.NoError(t, LOG_DB.Model(&AuditLog{}).Where("action = ?", inviteAbuseAuditAction).Count(&auditCount).Error)
 	assert.EqualValues(t, 3, records)
 	assert.EqualValues(t, 3, auditCount)
-	assert.EqualValues(t, 1, countSystemLogs(t, inviter.Id, "invited users and none of them has recharged."))
+}
+
+// A disabled account finds the reason neither in its logs, where the notices
+// of earlier versions are deleted, nor in its own view of the audit log;
+// administrators find it in the audit log.
+func testInviteAbuseUserNotTold(t *testing.T) {
+	resetInviteAbuseTables(t)
+	useInviteAbuseSettings(t, true, 2, 500_000)
+	inviter, invitees := createInviteAbuseTestInviter(t, "farmer", common.RoleCommonUser, 2)
+	bystander := createInviteAbuseTestUser(t, "bystander", 0, common.RoleCommonUser)
+
+	disabled, _, err := enforceInviteAbuseRuleOnInviter(inviter.Id, CurrentInviteAbuseSettings(), time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, 3, disabled)
+	var written int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Count(&written).Error)
+	assert.Zero(t, written, "the rule writes nothing to the users' logs")
+
+	RecordAuditLog(nil, AuditLog{UserId: inviter.Id, ActorRole: common.RoleCommonUser, Category: AuditCategorySecurity, Action: "access_token.revoke", Success: true})
+	own, total, err := GetAuditLogs(AuditLogFilter{SelfView: true, UserId: inviter.Id}, 0, 10, common.RoleCommonUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, total)
+	require.Len(t, own, 1)
+	assert.Equal(t, "access_token.revoke", own[0].Action)
+	_, total, err = GetAuditLogs(AuditLogFilter{SelfView: true, UserId: inviter.Id, Action: inviteAbuseAuditAction}, 0, 10, common.RoleCommonUser)
+	require.NoError(t, err)
+	assert.Zero(t, total, "nor when asked for by action")
+	_, total, err = GetAuditLogs(AuditLogFilter{Action: inviteAbuseAuditAction}, 0, 10, common.RoleAdminUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, total, "administrators see every ban")
+
+	// The clean-up runs on logs in the dialect under test.
+	savedBatch, savedLogDB, savedLogType := inviteAbuseBatchSize, LOG_DB, common.LogDatabaseType()
+	inviteAbuseBatchSize = 2 // the three accounts take two batches
+	LOG_DB = DB
+	common.SetLogDatabaseType(common.MainDatabaseType())
+	t.Cleanup(func() {
+		assert.NoError(t, DB.Migrator().DropTable(&Log{}))
+		inviteAbuseBatchSize, LOG_DB = savedBatch, savedLogDB
+		common.SetLogDatabaseType(savedLogType)
+	})
+	require.NoError(t, LOG_DB.AutoMigrate(&Log{}))
+	// What earlier versions wrote, next to logs that have to stay.
+	count := map[string]any{"count": 8}
+	RecordLog(inviter.Id, LogTypeSystem, common.NewMessage("Account disabled automatically: {{count}} invited users and none of them has recharged.", count))
+	for _, invitee := range invitees {
+		RecordLog(invitee.Id, LogTypeSystem, common.NewMessage("Account disabled automatically: your inviter's {{count}} invited users have no recharge.", count))
+	}
+	require.NoError(t, LOG_DB.Model(&Log{}).Count(&written).Error)
+	require.EqualValues(t, 3, written)
+	kept := []Log{
+		{UserId: inviter.Id, Type: LogTypeSystem, Content: "New user sign-up bonus $1.000000"},
+		{UserId: inviter.Id, Type: LogTypeConsume, Content: "Account disabled automatically: 8 invited users and none of them has recharged."},
+		{UserId: bystander.Id, Type: LogTypeSystem, Content: "New user sign-up bonus $1.000000"},
+	}
+	for i := range kept {
+		require.NoError(t, createLog(&kept[i]))
+	}
+	for _, want := range []int64{3, 0} {
+		deleted, err := DeleteInviteAbuseUserLogs()
+		require.NoError(t, err)
+		assert.Equal(t, want, deleted)
+		var left []int
+		require.NoError(t, LOG_DB.Model(&Log{}).Order("id").Pluck("id", &left).Error)
+		assert.Equal(t, []int{kept[0].Id, kept[1].Id, kept[2].Id}, left)
+	}
 }
 
 // An account an administrator enables again is exempt: as an inviter it is
@@ -1136,13 +1207,13 @@ func testInviteAbuseVerdictAtDisableTime(t *testing.T) {
 		require.True(t, released)
 		assert.Equal(t, 3, disabled)
 		assert.Equal(t, inviteAbuseTestUserIds(inviter, invitees[1], invitees[2]), disabledInviteAbuseTestUsers(t))
-		assert.Zero(t, countSystemLogs(t, invitees[0].Id, "invited users have no recharge."))
+		assert.Equal(t, inviteAbuseTestUserIds(inviter, invitees[1], invitees[2]), auditedInviteAbuseBans(t), "the released user has no ban entry")
 	})
 
 	t.Run("an administrator releases the inviter while its invited users are disabled", func(t *testing.T) {
 		resetInviteAbuseTables(t)
 		useInviteAbuseSettings(t, true, 3, 500_000)
-		inviter, invitees := createInviteAbuseTestInviter(t, "farmer", common.RoleCommonUser, 3)
+		inviter, _ := createInviteAbuseTestInviter(t, "farmer", common.RoleCommonUser, 3)
 		released := false
 		onInviteAbuseBan(t, func(ban InviteAbuseBan) {
 			if !released && ban.UserId == inviter.Id {
@@ -1160,9 +1231,10 @@ func testInviteAbuseVerdictAtDisableTime(t *testing.T) {
 		assert.True(t, finished)
 		assert.Equal(t, 1, disabled, "only the inviter, before its release")
 		assert.Empty(t, disabledInviteAbuseTestUsers(t), "the invited users of an exempt inviter stay enabled")
-		for _, invitee := range invitees {
-			assert.Zero(t, countSystemLogs(t, invitee.Id, "invited users have no recharge."), invitee.Username)
-		}
+		assert.Equal(t, inviteAbuseTestUserIds(inviter), auditedInviteAbuseBans(t), "its invited users have no ban entry")
+		var records int64
+		require.NoError(t, DB.Model(&InviteAbuseBan{}).Count(&records).Error)
+		assert.EqualValues(t, 1, records, "nor a ban record")
 	})
 }
 
