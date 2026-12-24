@@ -48,6 +48,10 @@ import { SettingsSection } from '../components/settings-section'
 import { useNoticeImageUploads } from '../hooks/use-notice-image-uploads'
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
+  BannerNoticeForm,
+  type BannerNoticeSettings,
+} from './banner-notice-form'
+import {
   NoticePopupControls,
   type NoticePopupSettings,
 } from './notice-popup-controls'
@@ -61,6 +65,7 @@ type NoticeFormValues = z.infer<typeof noticeSchema>
 type NoticeSectionProps = {
   defaultValue: string
   popup: NoticePopupSettings
+  banner: BannerNoticeSettings
 }
 
 type NoticePreview = { key: number; content: string; publishedAt: number }
@@ -155,6 +160,8 @@ export function NoticeSection(props: NoticeSectionProps) {
         getNotice={() => form.getValues('Notice') ?? ''}
         onPublished={(published) => form.reset({ Notice: published })}
       />
+      <Separator />
+      <BannerNoticeForm {...props.banner} />
       {preview ? (
         <NoticePopupDialog
           key={preview.key}

@@ -157,6 +157,10 @@ func GetStatus(c *gin.Context) {
 	if popup := liveNoticePopup(cs, common.OptionMap["Notice"]); popup != nil {
 		data["notice_popup"] = popup.state()
 	}
+	// The banner notice, sent only while it shows.
+	if banner := cs.LiveBanner(); banner != "" {
+		data["banner"] = banner
+	}
 
 	// Add enabled custom OAuth providers
 	customProviders := oauth.GetEnabledCustomProviders()

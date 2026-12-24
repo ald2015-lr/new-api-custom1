@@ -57,7 +57,11 @@ function Fixture(props: {
         actionsContainer={container}
         readOnly={props.readOnly}
       >
-        <NoticeSection defaultValue={props.notice} popup={props.popup} />
+        <NoticeSection
+          defaultValue={props.notice}
+          popup={props.popup}
+          banner={{ enabled: false, content: '' }}
+        />
       </SettingsPageProvider>
     </>
   )

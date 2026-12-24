@@ -75,6 +75,7 @@ func setupNoticePopupTest(t *testing.T) *gorm.DB {
 	cs.NoticePopupEnabled, cs.NoticePopupRevision, cs.NoticePopupPublishedAt = false, 0, 0
 	cs.NoticePopupSource, cs.NoticePopupContent, cs.NoticePopupAnnouncementId = "", "", 0
 	cs.Announcements, cs.AnnouncementMaxLength = "", 2000
+	cs.BannerEnabled, cs.BannerContent = false, ""
 	return db
 }
 
@@ -551,6 +552,60 @@ func TestGetStatusNoticePopupDescriptor(t *testing.T) {
 		state := decodeNoticePopup[*noticePopupPublished](t, noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup/state", nil))
 		require.NotNil(t, state.Data)
 		assert.Equal(t, published, *state.Data)
+	})
+}
+
+// The banner notice goes to every visitor with /api/status and with the answer
+// open pages poll, trimmed and only while it shows; its text is limited on
+// every way to save an option.
+func TestBannerNotice(t *testing.T) {
+	db := setupNoticePopupTest(t)
+	const enabledKey, contentKey = "console_setting.banner_enabled", console_setting.BannerContentOptionKey
+	// served returns the banner of both answers, nil when a field is absent.
+	served := func(t *testing.T) (status, state any) {
+		t.Helper()
+		statusResponse := decodeNoticePopup[map[string]any](t, noticePopupRequest(t, 0, http.MethodGet, "/api/status", nil))
+		require.True(t, statusResponse.Success)
+		var stateResponse map[string]any
+		require.NoError(t, common.Unmarshal(noticePopupRequest(t, 0, http.MethodGet, "/api/notice/popup/state", nil).Body.Bytes(), &stateResponse))
+		require.Equal(t, true, stateResponse["success"])
+		assert.Contains(t, stateResponse, "data")
+		assert.Nil(t, stateResponse["data"], "the banner does not make a popup")
+		return statusResponse.Data["banner"], stateResponse["banner"]
+	}
+	// An emoji is two UTF-16 code units, as JavaScript counts it.
+	longest := strings.Repeat("😀", 250)
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		content string
+		banner  any
+	}{
+		{"text saved while off", false, "Maintenance tonight", nil},
+		{"on", true, "Maintenance tonight", "Maintenance tonight"},
+		{"surrounding space and inner line breaks", true, " \n第一行\n第二行 https://example.com/a?b=1 \n", "第一行\n第二行 https://example.com/a?b=1"},
+		{"markup stays text", true, "<b>x</b>", "<b>x</b>"},
+		{"longest text", true, longest, longest},
+		{"on with a blank text", true, " \n\t", nil},
+		{"turned off again", false, "Maintenance tonight", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, putNoticeOption(t, contentKey, tc.content).Success)
+			require.True(t, putNoticeOption(t, enabledKey, tc.enabled).Success)
+			status, state := served(t)
+			assert.Equal(t, tc.banner, status)
+			assert.Equal(t, tc.banner, state)
+		})
+	}
+
+	t.Run("one character too many", func(t *testing.T) {
+		require.True(t, putNoticeOption(t, contentKey, "kept").Success)
+		response := putNoticeOption(t, contentKey, longest+"a")
+		assert.False(t, response.Success)
+		assert.Equal(t, "The banner notice cannot exceed {{max}} characters", response.MessageKey)
+		assert.Equal(t, map[string]any{"max": float64(500)}, response.MessageParams)
+		assert.Error(t, model.UpdateOption(contentKey, longest+"a"))
+		assert.Equal(t, "kept", storedNoticeOptions(t, db)[contentKey])
 	})
 }
 

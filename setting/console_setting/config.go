@@ -1,6 +1,8 @@
 package console_setting
 
 import (
+	"strings"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
 )
@@ -12,6 +14,14 @@ const (
 	minAnnouncementMaxLength     = 1
 	maxAnnouncementMaxLength     = 20000
 )
+
+// BannerContentOptionKey is the option that holds the banner notice's text.
+const BannerContentOptionKey = "console_setting.banner_content"
+
+// maxBannerLength is the most characters (UTF-16 code units, as JavaScript
+// counts them) the banner notice may have. The settings page has the same
+// limit.
+const maxBannerLength = 500
 
 // NoticePopupSourceAnnouncement is the popup source of a popup published from
 // an announcement; any other value means the System Notice.
@@ -38,6 +48,11 @@ type ConsoleSetting struct {
 	NoticePopupSource         string `json:"notice_popup_source"`          // "" (System Notice) or NoticePopupSourceAnnouncement
 	NoticePopupContent        string `json:"notice_popup_content"`         // the announcement snapshot; "" for the System Notice
 	NoticePopupAnnouncementId int64  `json:"notice_popup_announcement_id"` // the id of the published announcement; 0 for the System Notice
+
+	// The banner notice is a line of plain text every page shows under its
+	// header, without a close button. See LiveBanner.
+	BannerEnabled bool   `json:"banner_enabled"`
+	BannerContent string `json:"banner_content"`
 }
 
 // 默认配置
@@ -59,6 +74,9 @@ var defaultConsoleSetting = ConsoleSetting{
 	NoticePopupSource:         "",
 	NoticePopupContent:        "",
 	NoticePopupAnnouncementId: 0,
+
+	BannerEnabled: false,
+	BannerContent: "",
 }
 
 // 全局实例
@@ -86,4 +104,14 @@ func announcementMaxLength() int {
 		return defaultAnnouncementMaxLength
 	}
 	return limit
+}
+
+// LiveBanner is the banner notice every page shows now, or "" while there is
+// none: the switch is off or the text is blank. The caller holds
+// common.OptionMapRWMutex, under which the settings are written.
+func (cs *ConsoleSetting) LiveBanner() string {
+	if !cs.BannerEnabled {
+		return ""
+	}
+	return strings.TrimSpace(cs.BannerContent)
 }

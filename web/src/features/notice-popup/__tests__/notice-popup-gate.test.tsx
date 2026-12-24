@@ -37,7 +37,11 @@ import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest'
 import { loadMarkdown } from '@/components/markdown-loader'
 import { api } from '@/lib/api'
 import { createAppQueryClient } from '@/lib/query-client'
-import { STATUS_QUERY_KEY, statusQueryOptions } from '@/lib/status-query'
+import {
+  STATUS_QUERY_KEY,
+  STATUS_STORAGE_KEY,
+  statusQueryOptions,
+} from '@/lib/status-query'
 import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 import { useNotificationStore } from '@/stores/notification-store'
 
@@ -208,7 +212,11 @@ beforeEach(() => {
   statusReply = async () => ({ data: { success: true, data: status } })
   // The check answers what the status would say now.
   stateReply = async () => ({
-    data: { success: true, data: status.notice_popup ?? null },
+    data: {
+      success: true,
+      data: status.notice_popup ?? null,
+      banner: status.banner,
+    },
   })
   contentReply = async () => ({ data: { success: true, data: CONTENT } })
   // The server's copy of the signed-in account, unchanged by default.
@@ -807,6 +815,66 @@ test('a check that finds the popup turned off refetches the status and keeps the
   )
   expect(requestsTo('/api/status')).toHaveLength(2)
   expect(dialog).toBeInTheDocument()
+})
+
+test('a page left open picks up a banner that is set, changed or removed at the next check, and asks for the status only then', async () => {
+  status = { system_name: 'Test' }
+  await renderGate()
+  await waitForStatus()
+
+  let statusRequests = 1
+  for (const banner of ['Maintenance tonight', 'Maintenance is over', '']) {
+    status = banner ? { system_name: 'Test', banner } : { system_name: 'Test' }
+    await nextCheck()
+    await waitFor(() =>
+      expect(client.getQueryData(STATUS_QUERY_KEY)).toEqual(status)
+    )
+    statusRequests += 1
+    await nextCheck()
+    expect(requestsTo('/api/status')).toHaveLength(statusRequests)
+  }
+})
+
+test('a banner of the last visit that is gone is noticed at the next check when the status had failed', async () => {
+  localStorage.setItem(
+    STATUS_STORAGE_KEY,
+    JSON.stringify({ system_name: 'Test', banner: 'Maintenance tonight' })
+  )
+  status = { system_name: 'Test' }
+  const serve = statusReply
+  statusReply = async () => {
+    throw badGateway()
+  }
+  await renderGate()
+  await waitFor(() =>
+    expect(client.getQueryState(STATUS_QUERY_KEY)?.status).toBe('error')
+  )
+
+  statusReply = serve
+  await nextCheck()
+
+  await waitFor(() =>
+    expect(client.getQueryData(STATUS_QUERY_KEY)).toEqual(status)
+  )
+})
+
+test('a changed banner does not hold up a popup that is tried again', async () => {
+  const serve = contentReply
+  contentReply = async () => {
+    contentReply = serve
+    throw badGateway()
+  }
+  await renderGate()
+  await waitFor(() =>
+    expect(client.getQueryState(['notice-popup', R, VERSION])?.status).toBe(
+      'error'
+    )
+  )
+
+  status = { ...LIVE_STATUS, banner: 'Maintenance tonight' }
+  await nextCheck()
+
+  expect(await findPopup()).toBeInTheDocument()
 })
 
 test('a revision replaced by a newer publish does not open again when a status still describes it', async () => {

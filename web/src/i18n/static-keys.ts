@@ -1033,6 +1033,8 @@ export const STATIC_I18N_KEYS = [
   'User IDs must be positive integers',
   // Group billing settings: save label.
   'Save group billing',
+  // Banner notice settings: validation message.
+  'Enter the text of the banner, or turn the banner off',
   // Top-up promotions settings: save label and promotion form validation
   // messages.
   'Save promotions',

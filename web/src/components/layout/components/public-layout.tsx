@@ -16,12 +16,24 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useBannerNotice } from '@/hooks/use-banner-notice'
+import { cn } from '@/lib/utils'
+
 import type { TopNavLink } from '../types'
 import { PublicHeader, type PublicHeaderProps } from './public-header'
+import { SiteBanner } from './site-banner'
 
 type PublicLayoutProps = {
   children: React.ReactNode
   showMainContainer?: boolean
+  /**
+   * The children are the administrator's own page (HTML or an iframe), which
+   * starts at the very top of the window, behind the header. With a banner
+   * notice it starts below the banner instead, so nothing of it is covered.
+   * An element that fills the window subtracts `--site-banner-offset`, the
+   * distance it is moved down.
+   */
+  customPage?: boolean
   navContent?: React.ReactNode
   headerProps?: Omit<PublicHeaderProps, 'navContent'>
   navLinks?: TopNavLink[]
@@ -33,8 +45,17 @@ type PublicLayoutProps = {
 }
 
 export function PublicLayout(props: PublicLayoutProps) {
+  const banner = useBannerNotice()
+
   return (
-    <div className='bg-background text-foreground relative min-h-svh overflow-x-clip'>
+    <div
+      className={cn(
+        'bg-background text-foreground relative min-h-svh overflow-x-clip',
+        banner &&
+          props.customPage &&
+          '[--site-banner-offset:calc(var(--spacing)*16+var(--site-banner-height))]'
+      )}
+    >
       <PublicHeader
         navContent={props.navContent}
         navLinks={props.navLinks}
@@ -45,6 +66,24 @@ export function PublicLayout(props: PublicLayoutProps) {
         siteName={props.siteName}
         {...props.headerProps}
       />
+
+      {/* Right below the fixed header (h-16). The app's own pages leave the
+          header's height free at their top, so they move down by the banner's
+          height only. The background covers that free space, where a page's
+          own backdrop would otherwise start in the middle of the header. */}
+      {banner ? (
+        <div
+          className={cn(
+            'bg-background relative z-20 pt-16',
+            !props.customPage && '-mb-16'
+          )}
+        >
+          <SiteBanner
+            text={banner}
+            contentClassName='mx-auto max-w-7xl px-6 md:px-8'
+          />
+        </div>
+      ) : null}
 
       {props.showMainContainer !== false ? (
         <main className='container px-4 py-6 pt-20 md:px-4'>

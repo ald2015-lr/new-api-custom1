@@ -29,8 +29,10 @@ import {
 } from 'react'
 
 import { loadMarkdown } from '@/components/markdown-loader'
+import { readBannerNotice } from '@/lib/banner-notice'
 import { isServerErrorCancelled } from '@/lib/server-error-message'
 import {
+  readCachedStatus,
   STATUS_QUERY_KEY,
   statusQueryOptions,
   type StatusData,
@@ -41,8 +43,8 @@ import type { useNotificationStore } from '@/stores/notification-store'
 import {
   acknowledgeNoticePopup,
   getAccountSeenRevision,
+  getLiveNotices,
   getNoticePopupContent,
-  getNoticePopupState,
 } from '../api'
 import type { NoticePopupDialogProps } from '../components/notice-popup-dialog'
 import { NOTICE_POPUP_ACK_STORAGE_KEY } from '../constants'
@@ -67,8 +69,8 @@ import type {
 // How long to wait before asking once more for a text that did not match
 // the status (a node that has not picked up the publish yet).
 const CONTENT_MISMATCH_RETRY_MS = 3000
-// A visible page asks the server which popup is live this often, so an open
-// tab sees a new publish without a reload.
+// A visible page asks the server which popup is live and which banner shows
+// this often, so an open tab sees a change without a reload.
 const NOTICE_POPUP_CHECK_INTERVAL_MS = 60_000
 // At most one check this often, counted from the start of the last one (the
 // page load counts as one: main.tsx has just fetched the status).
@@ -106,9 +108,9 @@ function syncKey(userId: number, revision: number): string {
 
 /**
  * Decides whether the System Notice popup opens on this page, checks once a
- * minute while the page is visible for a newer publish, loads the popup
- * without any loading or error UI (nobody asked for it), and records the
- * close for the browser and the signed-in account.
+ * minute while the page is visible for a newer publish or a changed banner
+ * notice, loads the popup without any loading or error UI (nobody asked for
+ * it), and records the close for the browser and the signed-in account.
  */
 export function useNoticePopupGate(): NoticePopupGate {
   const queryClient = useQueryClient()
@@ -245,11 +247,11 @@ export function useNoticePopupGate(): NoticePopupGate {
     }
   }, [queryClient])
 
-  // Ask the server which popup is live, every minute while the page is
-  // visible and as soon as it is shown again. A different answer refetches
-  // the status, which stays the one source of the descriptor; an answer
-  // that confirms it retries a popup that failed to load. No answer (an
-  // older server, 429, offline) is silent: the next check asks again.
+  // Ask the server which popup is live and which banner shows, every minute
+  // while the page is visible and as soon as it is shown again. A different
+  // answer refetches the status, which stays the one source of both; an
+  // answer that confirms the popup retries one that failed to load. No answer
+  // (an older server, 429, offline) is silent: the next check asks again.
   useEffect(() => {
     let active = true
     let lastCheckAt = Date.now()
@@ -265,12 +267,13 @@ export function useNoticePopupGate(): NoticePopupGate {
         return
       }
       lastCheckAt = now
-      getNoticePopupState()
-        .then((live) => {
+      getLiveNotices()
+        .then(({ popup: live, banner }) => {
           if (!active) return
-          const current = readNoticePopupDescriptor(
-            queryClient.getQueryData<StatusData | null>(STATUS_QUERY_KEY)
+          const status = queryClient.getQueryData<StatusData | null>(
+            STATUS_QUERY_KEY
           )
+          const current = readNoticePopupDescriptor(status)
           const changed =
             live === null || current === null
               ? live !== current
@@ -280,10 +283,11 @@ export function useNoticePopupGate(): NoticePopupGate {
           // An older revision comes from a node that has not caught up yet:
           // not a change.
           const behind = live !== null && live.revision < newestRef.current
-          if (!changed || behind) {
-            setCompletedChecks((n) => n + 1)
-            return
-          }
+          if (!changed || behind) setCompletedChecks((n) => n + 1)
+          // Until a status has answered, the banner is the last visit's.
+          const bannerChanged =
+            banner !== readBannerNotice(status ?? readCachedStatus())
+          if (behind || (!changed && !bannerChanged)) return
           // Not the status refresh on focus: that one waits five minutes.
           // Silent, like the check: nobody asked for it.
           queryClient

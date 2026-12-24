@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api, getSelf } from '@/lib/api'
+import { readBannerNotice } from '@/lib/banner-notice'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import type { AuthUser } from '@/stores/auth-store'
 
@@ -48,17 +49,24 @@ export async function getNoticePopupContent(
 
 /**
  * The live popup as this node describes it now (the same descriptor as
- * `/api/status` → `notice_popup`), or null when none is live. A tiny
- * background check of open pages: no error toast, and it keeps the global
- * no-store request header (the URL never changes, so nothing may keep it).
+ * `/api/status` → `notice_popup`), or null when none is live, and the banner
+ * notice it shows now ('' for none). A tiny background check of open pages:
+ * no error toast, and it keeps the global no-store request header (the URL
+ * never changes, so nothing may keep it).
  */
-export async function getNoticePopupState(): Promise<NoticePopupDescriptor | null> {
-  const res = await api.get<ApiEnvelope<unknown>>('/api/notice/popup/state', {
-    skipErrorHandler: true,
-  })
-  return readNoticePopupDescriptor({
-    notice_popup: requireServerSuccess(res.data).data,
-  })
+export async function getLiveNotices(): Promise<{
+  popup: NoticePopupDescriptor | null
+  banner: string
+}> {
+  const res = await api.get<ApiEnvelope<unknown> & { banner?: string }>(
+    '/api/notice/popup/state',
+    { skipErrorHandler: true }
+  )
+  const { data, banner } = requireServerSuccess(res.data)
+  return {
+    popup: readNoticePopupDescriptor({ notice_popup: data }),
+    banner: readBannerNotice({ banner }),
+  }
 }
 
 /**

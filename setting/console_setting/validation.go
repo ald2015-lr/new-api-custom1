@@ -217,6 +217,14 @@ func ValidateAnnouncements(announcementsStr string, maxLength int) error {
 	return nil
 }
 
+// ValidateBannerContent checks a new console_setting.banner_content value.
+func ValidateBannerContent(content string) error {
+	if exceedsMaxCharacters(content, maxBannerLength) {
+		return common.NewMessage("The banner notice cannot exceed {{max}} characters", map[string]any{"max": maxBannerLength})
+	}
+	return nil
+}
+
 // ParseAnnouncementMaxLength reads a new value of the announcement_max_length
 // setting: an integer within bounds, surrounding spaces ignored.
 func ParseAnnouncementMaxLength(value string) (int, error) {
