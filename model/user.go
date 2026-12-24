@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,6 +149,7 @@ type User struct {
 	AdminPermissions     map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
 	InviteCount          int64                      `json:"invite_count,omitempty" gorm:"-:all"`     // admin list only: invited users, deleted ones included
 	InviteAbuseBan       string                     `json:"invite_abuse_ban,omitempty" gorm:"-:all"` // admin list only: kind of the active invite abuse ban
+	LinkedBanCount       int64                      `json:"linked_ban_count,omitempty" gorm:"-:all"` // admin list only: accounts still disabled that the invite abuse rule disabled together with this one (LinkedInviteAbuseUserIds)
 	AdminRole            string                     `json:"admin_role,omitempty" gorm:"-:all"`       // role-10 users in admin views: admin or deputy; on create, the requested kind
 
 	// AccessRestrictions is the stored UserAccessRestrictions JSON ("" or NULL
@@ -474,8 +476,8 @@ func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (use
 	return users, total, nil
 }
 
-// fillUserInviteInfo sets InviteCount and InviteAbuseBan on a listed page with
-// one grouped query each; the page holds at most 100 users.
+// fillUserInviteInfo sets InviteCount, InviteAbuseBan and LinkedBanCount on a
+// listed page with one query each; the page holds at most 100 users.
 func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 	if len(users) == 0 {
 		return nil
@@ -493,19 +495,62 @@ func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 		return err
 	}
 	var bans []InviteAbuseBan
-	if err := tx.Select("user_id", "kind").Where("user_id IN ? AND released_at = ?", ids, 0).Find(&bans).Error; err != nil {
+	if err := tx.Select("user_id", "inviter_id", "kind", "released_at").Where("user_id IN ?", ids).Find(&bans).Error; err != nil {
 		return err
+	}
+	inviterIds := slices.Clone(ids)
+	for _, ban := range bans {
+		inviterIds = append(inviterIds, ban.InviterId)
+	}
+	var disabled []struct {
+		InviterId int
+		Accounts  int64
+	}
+	if err := disabledInviteAbuseBans(tx).Select("inviter_id, COUNT(*) AS accounts").
+		Where("inviter_id IN ?", inviterIds).Group("inviter_id").Scan(&disabled).Error; err != nil {
+		return err
+	}
+	// The inviters disabled as invited users of someone else: their records are
+	// not among those of the group that names them.
+	var elsewhere []InviteAbuseBan
+	if len(inviterIds) > len(ids) {
+		if err := disabledInviteAbuseBans(tx).Select("user_id", "inviter_id").
+			Where("user_id IN ? AND inviter_id <> user_id", inviterIds[len(ids):]).Find(&elsewhere).Error; err != nil {
+			return err
+		}
+	}
+	disabledElsewhere := make(map[int]int, len(elsewhere))
+	for _, ban := range elsewhere {
+		disabledElsewhere[ban.UserId] = ban.InviterId
+	}
+	disabledTogether := make(map[int]int64, len(disabled))
+	for _, group := range disabled {
+		disabledTogether[group.InviterId] = group.Accounts
 	}
 	inviteCounts := make(map[int]int64, len(counts))
 	for _, count := range counts {
 		inviteCounts[count.InviterId] = count.InviteCount
 	}
-	banKinds := make(map[int]string, len(bans))
+	userBans := make(map[int]InviteAbuseBan, len(bans))
 	for _, ban := range bans {
-		banKinds[ban.UserId] = ban.Kind
+		userBans[ban.UserId] = ban
 	}
 	for _, user := range users {
-		user.InviteCount, user.InviteAbuseBan = inviteCounts[user.Id], banKinds[user.Id]
+		ban, recorded := userBans[user.Id]
+		user.InviteCount, user.LinkedBanCount = inviteCounts[user.Id], disabledTogether[user.Id]
+		if recorded && ban.InviterId != user.Id {
+			user.LinkedBanCount += disabledTogether[ban.InviterId]
+			if by, ok := disabledElsewhere[ban.InviterId]; ok && by != user.Id {
+				user.LinkedBanCount++
+			}
+		}
+		if !recorded || ban.ReleasedAt != 0 {
+			continue
+		}
+		user.InviteAbuseBan = ban.Kind
+		if user.Status == common.UserStatusDisabled && !user.DeletedAt.Valid {
+			user.LinkedBanCount-- // the user itself is in its group
+		}
 	}
 	return nil
 }
@@ -902,13 +947,23 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 	user.applyInviteAbuseRuleAfterSignUp(inviterId)
 }
 
-func (user *User) Update(updatePassword bool) error {
+// Update saves the account and, when that changes its authentication, ends its
+// sessions. alsoInTx commits together with the account or not at all.
+func (user *User) Update(updatePassword bool, alsoInTx ...func(tx *gorm.DB) error) error {
 	var previousAuthVersion int64
 	if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Find(&previousAuthVersion).Error; err != nil {
 		return err
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return user.UpdateWithTx(tx, updatePassword)
+		if err := user.UpdateWithTx(tx, updatePassword); err != nil {
+			return err
+		}
+		for _, also := range alsoInTx {
+			if err := also(tx); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}

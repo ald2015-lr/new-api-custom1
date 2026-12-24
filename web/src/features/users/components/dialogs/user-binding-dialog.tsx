@@ -458,7 +458,7 @@ export function UserBindingDialog(props: Props) {
 
       <ConfirmDialog
         open={!!unbindTarget && !verificationActive}
-        onOpenChange={(open) => !open && setUnbindTarget(null)}
+        onOpenChange={(open) => !open && !unbinding && setUnbindTarget(null)}
         title={t('Confirm Unbind')}
         desc={t(
           'Are you sure you want to unbind {{provider}} for this user? The user will no longer be able to log in via this method.',

@@ -605,10 +605,10 @@ func testInviteAbuseRelease(t *testing.T) {
 	require.Len(t, disabledInviteAbuseTestUsers(t), 3)
 
 	for _, user := range []User{inviter, invitees[0]} {
-		released, err := ReleaseInviteAbuseBan(user.Id, 42)
+		released, err := ReleaseInviteAbuseBan(DB, user.Id, 42)
 		require.NoError(t, err)
 		assert.True(t, released)
-		released, err = ReleaseInviteAbuseBan(user.Id, 42)
+		released, err = ReleaseInviteAbuseBan(DB, user.Id, 42)
 		require.NoError(t, err)
 		assert.False(t, released, "a record is released once")
 		require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Update("status", common.UserStatusEnabled).Error)
@@ -1218,7 +1218,7 @@ func testInviteAbuseVerdictAtDisableTime(t *testing.T) {
 		onInviteAbuseBan(t, func(ban InviteAbuseBan) {
 			if !released && ban.UserId == inviter.Id {
 				released = true // what ManageUser "enable" does: release the record, enable the account
-				ok, err := ReleaseInviteAbuseBan(inviter.Id, 1)
+				ok, err := ReleaseInviteAbuseBan(DB, inviter.Id, 1)
 				require.NoError(t, err)
 				require.True(t, ok)
 				require.NoError(t, DB.Model(&User{}).Where("id = ?", inviter.Id).Update("status", common.UserStatusEnabled).Error)

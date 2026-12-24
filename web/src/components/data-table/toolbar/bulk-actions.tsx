@@ -66,7 +66,12 @@ export function DataTableBulkActions<TData>({
 
   useLayoutEffect(() => {
     buttonsRef.current = toolbarRef.current
-      ? [...toolbarRef.current.querySelectorAll('button')]
+      ? // A disabled button takes no focus, so the arrow keys would stop there.
+        [
+          ...toolbarRef.current.querySelectorAll<HTMLButtonElement>(
+            'button:not(:disabled)'
+          ),
+        ]
       : []
   })
 

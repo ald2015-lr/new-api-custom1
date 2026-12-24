@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   UserCog,
   LockOpen,
+  Users,
 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -83,6 +84,31 @@ const MANAGE_ACTION_TITLES: Record<AdminUserManageAction, string> = {
   unlock_login: 'Verify to unlock login',
 }
 
+/** Role changes, with what the confirmation says about them. */
+const ROLE_ACTIONS = {
+  promote: {
+    label: 'Promote',
+    effect:
+      'The account becomes a full administrator and can manage users, channels and settings.',
+  },
+  demote: {
+    label: 'Demote',
+    effect:
+      'The account becomes a common user and loses access to administration.',
+  },
+  set_deputy: {
+    label: 'Set as deputy admin',
+    effect:
+      'The account becomes a deputy admin: an administrator who cannot see recharge information.',
+  },
+  set_admin: {
+    label: 'Set as full admin',
+    effect:
+      'The account becomes a full administrator, who can also see recharge information.',
+  },
+} as const
+type RoleAction = keyof typeof ROLE_ACTIONS
+
 interface DataTableRowActionsProps {
   row: Row<User>
 }
@@ -94,12 +120,17 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const {
     setOpen,
     setCurrentRow,
+    setBatchRequest,
     triggerRefresh,
     requestVerification,
     verificationActive,
   } = useUsers()
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
+  const [roleAction, setRoleAction] = useState<RoleAction | null>(null)
+  // The confirmation dialogs below stay open and locked while they run: a
+  // recent verification may not open the verification dialog over them.
+  const [confirming, setConfirming] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
   const [subscriptionsDialogOpen, setSubscriptionsDialogOpen] = useState(false)
 
@@ -140,7 +171,16 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     }
   }
 
+  const handleRoleAction = async () => {
+    if (!roleAction) return
+    setConfirming(true)
+    await handleManage(roleAction)
+    setConfirming(false)
+    setRoleAction(null)
+  }
+
   const handleResetPasskey = async () => {
+    setConfirming(true)
     try {
       const proof = await requestVerification({
         scope: 'admin.user.passkey.reset',
@@ -165,11 +205,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         t(ERROR_MESSAGES.UNEXPECTED)
       )
     } finally {
+      setConfirming(false)
       setResetPasskeyOpen(false)
     }
   }
 
   const handleResetTwoFA = async () => {
+    setConfirming(true)
     try {
       const proof = await requestVerification({
         scope: 'admin.user.2fa.disable',
@@ -194,11 +236,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         t(ERROR_MESSAGES.UNEXPECTED)
       )
     } finally {
+      setConfirming(false)
       setResetTwoFAOpen(false)
     }
   }
 
   const isDisabled = user.status === USER_STATUS.DISABLED
+  const linkedBanCount = user.linked_ban_count ?? 0
+  const requestLinkedEnable = () =>
+    setBatchRequest({ action: 'enable', users: [user] })
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
   const isDeputy = user.role === USER_ROLE.ADMIN && user.admin_role === 'deputy'
@@ -249,7 +295,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         contentClassName='w-48'
       >
         {isDisabled ? (
-          <DropdownMenuItem onClick={() => handleManage('enable')}>
+          <DropdownMenuItem
+            // With accounts disabled together with this one, the dialog asks
+            // whether to enable them as well.
+            onClick={() =>
+              linkedBanCount > 0
+                ? requestLinkedEnable()
+                : handleManage('enable')
+            }
+          >
             {t('Enable')}
             <DropdownMenuShortcut>
               <Power size={16} />
@@ -267,6 +321,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
         )}
 
+        {!isDisabled && linkedBanCount > 0 && (
+          <DropdownMenuItem onClick={requestLinkedEnable}>
+            {t('Enable linked users')}
+            <DropdownMenuShortcut>
+              <Users size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
         {canUnlockLogin && (
           <DropdownMenuItem onClick={() => handleManage('unlock_login')}>
             {t('Unlock login')}
@@ -277,7 +340,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         )}
 
         {isAdmin && !isRoot && (
-          <DropdownMenuItem onClick={() => handleManage('demote')}>
+          <DropdownMenuItem onClick={() => setRoleAction('demote')}>
             {t('Demote')}
             <DropdownMenuShortcut>
               <ArrowDown size={16} />
@@ -286,7 +349,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         )}
 
         {viewerIsRoot && !isAdmin && (
-          <DropdownMenuItem onClick={() => handleManage('promote')}>
+          <DropdownMenuItem onClick={() => setRoleAction('promote')}>
             {t('Promote')}
             <DropdownMenuShortcut>
               <ArrowUp size={16} />
@@ -295,7 +358,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         )}
 
         {viewerIsRoot && !isRoot && !isDeputy && (
-          <DropdownMenuItem onClick={() => handleManage('set_deputy')}>
+          <DropdownMenuItem onClick={() => setRoleAction('set_deputy')}>
             {t('Set as deputy admin')}
             <DropdownMenuShortcut>
               <UserCog size={16} />
@@ -304,7 +367,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         )}
 
         {viewerIsRoot && isDeputy && (
-          <DropdownMenuItem onClick={() => handleManage('set_admin')}>
+          <DropdownMenuItem onClick={() => setRoleAction('set_admin')}>
             {t('Set as full admin')}
             <DropdownMenuShortcut>
               <ShieldCheck size={16} />
@@ -384,11 +447,26 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </DropdownMenuItem>
       </DataTableRowActionMenu>
 
+      {roleAction && (
+        <ConfirmDialog
+          open={!verificationActive}
+          onOpenChange={(open) => !open && !confirming && setRoleAction(null)}
+          title={t('Change the role of {{username}}?', {
+            username: user.username,
+          })}
+          desc={t(ROLE_ACTIONS[roleAction].effect)}
+          confirmText={t(ROLE_ACTIONS[roleAction].label)}
+          isLoading={confirming}
+          handleConfirm={handleRoleAction}
+        />
+      )}
+
       {canResetCredentials && (
         <>
           <ConfirmDialog
             open={resetPasskeyOpen && !verificationActive}
-            onOpenChange={setResetPasskeyOpen}
+            onOpenChange={(open) => !confirming && setResetPasskeyOpen(open)}
+            isLoading={confirming}
             title={t('Reset Passkey')}
             desc={t(
               'Reset Passkey for {{username}}? The user will need to register a new Passkey before using passwordless login.',
@@ -400,7 +478,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
           <ConfirmDialog
             open={resetTwoFAOpen && !verificationActive}
-            onOpenChange={setResetTwoFAOpen}
+            onOpenChange={(open) => !confirming && setResetTwoFAOpen(open)}
+            isLoading={confirming}
             title={t('Reset Two-Factor Authentication')}
             desc={t(
               'Reset 2FA for {{username}}? The user must set up 2FA again to continue using it.',

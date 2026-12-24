@@ -43,6 +43,7 @@ export type SecurityProofScope =
   | 'admin.user.update'
   | 'admin.user.delete'
   | 'admin.user.manage'
+  | 'admin.user.batch'
   | 'admin.user.passkey.reset'
   | 'admin.user.2fa.disable'
   | 'admin.user.binding.clear'
@@ -59,6 +60,9 @@ export type AdminUserManageAction =
   | 'set_deputy'
   | 'set_admin'
   | 'unlock_login'
+
+/** Batch actions on several users; one proof names every user of the batch. */
+export type AdminUserBatchAction = 'enable' | 'disable' | 'delete'
 
 export type VerificationOperation =
   | { scope: 'channel.key.read'; context: { channel_id: number } }
@@ -84,6 +88,14 @@ export type VerificationOperation =
   | {
       scope: 'admin.user.manage'
       context: { user_id: number; action: AdminUserManageAction }
+    }
+  | {
+      scope: 'admin.user.batch'
+      context: {
+        user_ids: number[]
+        action: AdminUserBatchAction
+        include_linked: boolean
+      }
     }
   | {
       scope: 'admin.user.binding.clear'
@@ -129,6 +141,12 @@ export interface VerificationRequirements {
   methods: { method: VerificationMethod; available: boolean; reason?: string }[]
   oauth_providers: { slug: string; name: string }[]
   password_encryption_enabled: boolean
+  /**
+   * How long the verification covers further operations on users and channel
+   * keys: the full time for a new one, what is left of it for a recent one.
+   * Absent when it covers this operation only.
+   */
+  remember_minutes?: number
 }
 
 export type VerificationInput =

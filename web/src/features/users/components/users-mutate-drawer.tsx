@@ -355,6 +355,8 @@ export function UsersMutateDrawer({
       <Sheet
         open={open}
         onOpenChange={(v) => {
+          // A save that finishes later would close whatever is open by then.
+          if (!v && isSubmitting) return
           onOpenChange(v)
           if (!v) {
             form.reset()
@@ -703,7 +705,9 @@ export function UsersMutateDrawer({
             </form>
           </Form>
           <SheetFooter className={sideDrawerFooterClassName()}>
-            <SheetClose render={<Button variant='outline' />}>
+            <SheetClose
+              render={<Button variant='outline' disabled={isSubmitting} />}
+            >
               {t('Close')}
             </SheetClose>
             <Button form='user-form' type='submit' disabled={isSubmitting}>

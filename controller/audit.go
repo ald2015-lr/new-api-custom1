@@ -173,6 +173,18 @@ func recordManageAuditFor(c *gin.Context, targetUserId int, action string, param
 // recordManageAuditRow 写一条管理审计日志但不标记请求已留痕：用于 handler 顺带
 // 引起的另一项变更，请求本身仍由鉴权链路的兜底审计记录。
 func recordManageAuditRow(c *gin.Context, targetUserId int, action string, params map[string]any) {
+	recordManageAuditResult(c, targetUserId, action, params, nil)
+}
+
+// recordManageAuditFailure 写一条失败的管理审计日志（批量操作里被拒绝或出错的
+// 单个账号）；status 是单独操作这个账号时对应的 HTTP 状态码。
+func recordManageAuditFailure(c *gin.Context, targetUserId int, action string, params map[string]any, status int) {
+	recordManageAuditResult(c, targetUserId, action, params, &model.AuditRequestInfo{
+		Method: c.Request.Method, Route: c.FullPath(), Path: c.FullPath(), Status: status,
+	})
+}
+
+func recordManageAuditResult(c *gin.Context, targetUserId int, action string, params map[string]any, result *model.AuditRequestInfo) {
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -180,7 +192,7 @@ func recordManageAuditRow(c *gin.Context, targetUserId int, action string, param
 	if _, ok := params["target_user_id"]; !ok && targetUserId > 0 && targetUserId != operatorUserId {
 		params["target_user_id"] = targetUserId
 	}
-	model.RecordOperationAuditLog(operatorUserId, c.GetInt("role"), auditContentEN(action, params), c.ClientIP(), action, params, auditOperatorInfo(c), nil, c)
+	model.RecordOperationAuditLog(operatorUserId, c.GetInt("role"), auditContentEN(action, params), c.ClientIP(), action, params, auditOperatorInfo(c), result, c)
 }
 
 // recordUserSecurityAudit 记录普通用户自己的安全敏感操作（如 passkey 绑定/解绑）。

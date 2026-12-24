@@ -20,7 +20,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import type { AuthBundle } from '@/stores/auth-store'
@@ -63,6 +63,7 @@ function stubOAuthPopup() {
 function Harness(props: {
   onResult: (proof: SecurityProof | null) => void
   operation?: RequestVerificationOptions
+  second?: RequestVerificationOptions
 }) {
   const verification = useSecureVerification()
   const [client] = useState(
@@ -84,6 +85,17 @@ function Harness(props: {
       >
         Protected action
       </button>
+      {props.second && (
+        <button
+          type='button'
+          onClick={async () => {
+            if (!props.second) return
+            props.onResult(await verification.requestVerification(props.second))
+          }}
+        >
+          Second action
+        </button>
+      )}
       <SecureVerificationDialog {...verification.dialogProps} />
     </QueryClientProvider>
   )
@@ -187,7 +199,7 @@ it('lets a pending login switch from Passkey to 2FA without using authenticated 
 })
 
 it.each(['success', 'cancel', 'retry'] as const)(
-  'automatically obtains the first-enrollment session proof and handles %s',
+  'automatically obtains the proof of a recently verified session and handles %s',
   async (outcome) => {
     vi.spyOn(api, 'get').mockResolvedValue({
       data: {
@@ -225,8 +237,8 @@ it.each(['success', 'cancel', 'retry'] as const)(
       expect(post).toHaveBeenCalledTimes(outcome === 'retry' ? 2 : 1)
     )
     expect(post).toHaveBeenLastCalledWith(
-      '/api/verify',
-      { method: 'session', scope: 'passkey.register' },
+      '/api/verify/session',
+      { scope: 'passkey.register' },
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
     expect(screen.getByRole('button', { name: 'Verify' })).toBeDisabled()
@@ -568,4 +580,172 @@ it('verifies with the clicked provider when several linked accounts are availabl
   expect(
     screen.getByRole('button', { name: 'Continue with Linux DO' })
   ).toBeDisabled()
+})
+
+describe('remembered verification', () => {
+  const operation: RequestVerificationOptions = {
+    scope: 'admin.user.manage',
+    context: { user_id: 2, action: 'enable' },
+  }
+  const ceremony: VerificationRequirements = {
+    ...passwordRequirements,
+    scope: 'admin.user.manage',
+    methods: [{ method: '2fa', available: true }],
+    remember_minutes: 30,
+  }
+  const proofOf = (token: string, method: 'session' | '2fa') => ({
+    data: {
+      success: true,
+      data: {
+        proof_token: token,
+        method,
+        scope: 'admin.user.manage',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  const refused = {
+    data: {
+      success: false,
+      code: 'SECURITY_PROOF_METHOD_MISMATCH',
+      message: 'This verification method is not allowed for this action.',
+    },
+  }
+  let sessionAnswers: (() => Promise<unknown>)[]
+  let get: ReturnType<typeof vi.spyOn>
+
+  // Every test starts right after a verification in the same page.
+  async function renderVerified(second?: RequestVerificationOptions) {
+    get = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: ceremony },
+    })
+    sessionAnswers = []
+    vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url !== '/api/verify/session') return proofOf('new-proof', '2fa')
+      const answer = sessionAnswers.shift()
+      if (!answer) throw new Error('Unexpected session proof')
+      return answer()
+    })
+    const result = vi.fn()
+    const user = userEvent.setup()
+    render(<Harness onResult={result} operation={operation} second={second} />)
+    // The hint of an earlier test may still last: its session is refused.
+    sessionAnswers = [async () => refused]
+    await user.click(screen.getByText('Protected action'))
+    await user.type(
+      await screen.findByLabelText('Authenticator code or backup code'),
+      '123456'
+    )
+    expect(
+      screen.getByText(/for 30 minutes without verifying again/)
+    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() =>
+      expect(result).toHaveBeenLastCalledWith(
+        expect.objectContaining({ proof_token: 'new-proof' })
+      )
+    )
+    result.mockClear()
+    get.mockClear()
+    vi.mocked(api.post).mockClear()
+    return { user, result }
+  }
+
+  it('gets the next proof without the dialog', async () => {
+    const { user, result } = await renderVerified()
+    const reply = pendingResponse<unknown>()
+    sessionAnswers = [() => reply.promise]
+    await user.click(screen.getByText('Protected action'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    reply.resolve(proofOf('recent-proof', 'session'))
+
+    await waitFor(() =>
+      expect(result).toHaveBeenCalledWith(
+        expect.objectContaining({ proof_token: 'recent-proof' })
+      )
+    )
+    expect(api.post).toHaveBeenCalledExactlyOnceWith(
+      '/api/verify/session',
+      operation,
+      expect.anything()
+    )
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('opens the dialog with the methods of a new verification when the server refuses the recent one', async () => {
+    const { user, result } = await renderVerified()
+    sessionAnswers = [async () => refused]
+    await user.click(screen.getByText('Protected action'))
+
+    expect(
+      await screen.findByLabelText('Authenticator code or backup code')
+    ).toBeVisible()
+    expect(get).toHaveBeenCalledExactlyOnceWith(
+      '/api/verify/methods',
+      expect.objectContaining({
+        params: { scope: 'admin.user.manage', new: true },
+      })
+    )
+    expect(result).not.toHaveBeenCalled()
+  })
+
+  it('shows a failure of the quiet request in the dialog and recovers with a retry', async () => {
+    const { user, result } = await renderVerified()
+    sessionAnswers = [
+      async () => {
+        throw new Error('Network down')
+      },
+    ]
+    await user.click(screen.getByText('Protected action'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network down')
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(
+      await screen.findByLabelText('Authenticator code or backup code')
+    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(result).toHaveBeenCalledWith(null))
+  })
+
+  it('offers to cancel when the server takes long to answer', async () => {
+    const { user, result } = await renderVerified()
+    sessionAnswers = [() => new Promise(() => {})]
+    await user.click(screen.getByText('Protected action'))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Cancel' }, { timeout: 4000 })
+    )
+    await waitFor(() => expect(result).toHaveBeenCalledExactlyOnceWith(null))
+  })
+
+  it('runs another action after the one still waiting for its proof, and drops a repeated click', async () => {
+    const other: RequestVerificationOptions = {
+      scope: 'admin.user.manage',
+      context: { user_id: 3, action: 'disable' },
+    }
+    const { user, result } = await renderVerified(other)
+    const first = pendingResponse<unknown>()
+    sessionAnswers = [
+      () => first.promise,
+      async () => proofOf('second-proof', 'session'),
+    ]
+    await user.click(screen.getByText('Protected action'))
+    await user.click(screen.getByText('Protected action'))
+    await waitFor(() => expect(result).toHaveBeenCalledExactlyOnceWith(null))
+    await user.click(screen.getByText('Second action'))
+    expect(result).toHaveBeenCalledOnce()
+    first.resolve(proofOf('first-proof', 'session'))
+
+    await waitFor(() => expect(result).toHaveBeenCalledTimes(3))
+    expect(result.mock.calls.map(([proof]) => proof?.proof_token)).toEqual([
+      undefined,
+      'first-proof',
+      'second-proof',
+    ])
+    expect(vi.mocked(api.post).mock.calls.map(([, body]) => body)).toEqual([
+      operation,
+      other,
+    ])
+  })
 })

@@ -55,6 +55,11 @@ type UserSession struct {
 	ExpiresAt           int64  `json:"expires_at" gorm:"type:bigint;not null;column:expires_at;index:idx_user_sessions_user_status_expiry,priority:3;index:idx_user_sessions_expires_at"`
 	RevokedAt           int64  `json:"revoked_at,omitempty" gorm:"type:bigint;not null;default:0;column:revoked_at;index:idx_user_sessions_status_revoked,priority:2"`
 	RevokedReason       string `json:"revoked_reason,omitempty" gorm:"type:varchar(64);column:revoked_reason"`
+	// VerifiedAt and VerifiedMethod are the last step-up verification the user
+	// completed in this session (0 = none), see service.StepUpWindow. They are
+	// read from the database, never from the session cache.
+	VerifiedAt     int64  `json:"-" gorm:"type:bigint;not null;default:0;column:verified_at"`
+	VerifiedMethod string `json:"-" gorm:"type:varchar(32);column:verified_method"`
 }
 
 func (UserSession) TableName() string {
@@ -726,6 +731,8 @@ func AdvanceUserSessionAuthVersion(userID int, sid string, expectedSessionVersio
 				"previous_refresh_hash": session.PreviousRefreshHash,
 				"previous_valid_until":  session.PreviousValidUntil,
 				"last_active_at":        session.LastActiveAt,
+				// The user's own sign-in security changed: verify again.
+				"verified_at": 0,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -748,6 +755,30 @@ func AdvanceUserSessionAuthVersion(userID int, sid string, expectedSessionVersio
 		}
 	}
 	return &session, nil
+}
+
+// RecordSessionVerification stores that the user of an active session has just
+// completed a step-up verification with method.
+func RecordSessionVerification(identity AuthSessionIdentity, method string, at time.Time) error {
+	result := DB.Model(&UserSession{}).
+		Where("sid = ? AND user_id = ? AND status = ? AND version = ?", identity.SessionID, identity.UserID, UserSessionStatusActive, identity.SessionVersion).
+		Updates(map[string]any{"verified_at": at.Unix(), "verified_method": method})
+	return result.Error
+}
+
+// GetSessionVerification returns when and with which method the session last
+// completed a step-up verification; the time is 0 when it never did, or when
+// the session is no longer the active one identity names.
+func GetSessionVerification(identity AuthSessionIdentity) (int64, string, error) {
+	var session UserSession
+	err := DB.Select("verified_at", "verified_method").
+		Where("sid = ? AND user_id = ? AND status = ? AND version = ? AND user_auth_version = ? AND expires_at > ?",
+			identity.SessionID, identity.UserID, UserSessionStatusActive, identity.SessionVersion, identity.UserAuthVersion, time.Now().Unix()).
+		Take(&session).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, "", nil
+	}
+	return session.VerifiedAt, session.VerifiedMethod, err
 }
 
 func RevokeOtherUserSessions(userID int, currentSID, reason string) (int64, error) {

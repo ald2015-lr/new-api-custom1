@@ -104,6 +104,12 @@ function renderInProvider(children: React.ReactNode) {
   )
 }
 
+/** Confirms a role change in its own dialog. */
+async function confirmRoleChange(label: string) {
+  const dialog = within(await screen.findByRole('alertdialog'))
+  await userEvent.click(dialog.getByRole('button', { name: label }))
+}
+
 async function completeTwoFactorVerification() {
   await userEvent.type(
     await screen.findByLabelText('Authenticator code or backup code'),
@@ -271,6 +277,7 @@ it.each([
     ).not.toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('menuitem', { name: label }))
+    await confirmRoleChange(label)
     await completeTwoFactorVerification()
 
     await waitFor(() =>
@@ -331,6 +338,7 @@ it('root promotes a common user from the row menu with a proof bound to the user
   await openRowMenu(rootViewer, target)
 
   await userEvent.click(screen.getByRole('menuitem', { name: 'Promote' }))
+  await confirmRoleChange('Promote')
   await completeTwoFactorVerification()
 
   await waitFor(() =>
@@ -446,7 +454,10 @@ it('an admin with billing read resets the 2FA of a user with a proof bound to th
   )
 })
 
-async function openEditDrawer(viewer: AuthUser) {
+async function openEditDrawer(
+  viewer: AuthUser,
+  onOpenChange: (open: boolean) => void = () => undefined
+) {
   useAuthStore.getState().auth.setUser(viewer)
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/verify/methods') {
@@ -471,11 +482,7 @@ async function openEditDrawer(viewer: AuthUser) {
     return { data: { success: true, data: target } }
   })
   renderInProvider(
-    <UsersMutateDrawer
-      open
-      onOpenChange={() => undefined}
-      currentRow={target}
-    />
+    <UsersMutateDrawer open onOpenChange={onOpenChange} currentRow={target} />
   )
   await screen.findByDisplayValue('Managed user')
 }
@@ -594,4 +601,156 @@ it.each([
   await openRowMenu(rootViewer, row)
 
   expect(screen.getByRole('menuitem', { name: 'Unlock login' })).toBeVisible()
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((finish) => {
+    resolve = finish
+  })
+  return { promise, resolve }
+}
+
+/** A session the server recently verified: no dialog, proofs on request. */
+function mockRecentVerification(scope: string) {
+  const proof = deferred<unknown>()
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/verify/methods'
+          ? {
+              scope,
+              methods: [{ method: 'session', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+              remember_minutes: 20,
+            }
+          : [],
+    },
+  }))
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify/session') return proof.promise
+    if (url === '/api/user/manage') return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  return {
+    post,
+    answer: () =>
+      proof.resolve({
+        data: {
+          success: true,
+          data: {
+            proof_token: 'recent-proof',
+            method: 'session',
+            scope,
+            expires_at: Math.floor(Date.now() / 1000) + 60,
+          },
+        },
+      }),
+  }
+}
+
+it('asks before a role change although the verification is remembered, and cancelling sends nothing', async () => {
+  const { post, answer } = mockRecentVerification('admin.user.manage')
+  answer()
+  await openRowMenu(rootViewer, target)
+  await userEvent.click(screen.getByRole('menuitem', { name: 'Promote' }))
+  const dialog = within(await screen.findByRole('alertdialog'))
+  expect(dialog.getByText('Change the role of managed-user?')).toBeVisible()
+  await userEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  expect(post).not.toHaveBeenCalled()
+
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  await userEvent.click(
+    await screen.findByRole('menuitem', { name: 'Promote' })
+  )
+  await confirmRoleChange('Promote')
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/manage',
+      { id: 2, action: 'promote' },
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'recent-proof' },
+      })
+    )
+  )
+})
+
+/** An earlier operation, after which the page knows the verification lasts. */
+function EarlierOperation() {
+  const { requestVerification } = useUsers()
+  return (
+    <button
+      type='button'
+      onClick={() =>
+        requestVerification({
+          scope: 'admin.user.manage',
+          context: { user_id: 9, action: 'enable' },
+          title: 'Earlier operation',
+        })
+      }
+    >
+      Earlier operation
+    </button>
+  )
+}
+
+it('a confirmed deletion can no longer be cancelled while its remembered verification is fetched', async () => {
+  const earlier = mockRecentVerification('admin.user.manage')
+  earlier.answer()
+  const page = renderInProvider(<EarlierOperation />)
+  await userEvent.click(screen.getByText('Earlier operation'))
+  await waitFor(() => expect(earlier.post).toHaveBeenCalledOnce())
+  page.unmount()
+
+  const { answer } = mockRecentVerification('admin.user.delete')
+  const del = vi
+    .spyOn(api, 'delete')
+    .mockResolvedValue({ data: { success: true } })
+  renderInProvider(
+    <>
+      <OpenDeleteDialog />
+      <UsersDeleteDialog />
+    </>
+  )
+  await userEvent.click(await screen.findByRole('button', { name: 'Delete' }))
+  await waitFor(() =>
+    expect(api.post).toHaveBeenCalledWith(
+      '/api/verify/session',
+      { scope: 'admin.user.delete', context: { user_id: 2 } },
+      expect.anything()
+    )
+  )
+  expect(screen.getByRole('alertdialog')).toBeVisible()
+  await userEvent.keyboard('{Escape}')
+  expect(screen.getByRole('alertdialog')).toBeVisible()
+  expect(del).not.toHaveBeenCalled()
+
+  answer()
+  await waitFor(() => expect(del).toHaveBeenCalledOnce())
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+})
+
+it('the user drawer stays open while it saves, so the save cannot close another one', async () => {
+  const saved = deferred<{ data: { success: boolean } }>()
+  const put = vi.spyOn(api, 'put').mockReturnValue(saved.promise)
+  const onOpenChange = vi.fn()
+  await openEditDrawer(adminViewer('admin'), onOpenChange)
+  await userEvent.type(screen.getByDisplayValue('Managed user'), ' 2')
+  await userEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+
+  await userEvent.keyboard('{Escape}')
+  expect(onOpenChange).not.toHaveBeenCalled()
+
+  saved.resolve({ data: { success: true } })
+  await waitFor(() =>
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false)
+  )
 })

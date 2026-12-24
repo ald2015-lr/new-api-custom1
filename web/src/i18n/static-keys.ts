@@ -913,6 +913,11 @@ export const STATIC_I18N_KEYS = [
   'Verify to demote user',
   'Verify to set deputy admin',
   'Verify to set full admin',
+  // What the confirmation of a role change says.
+  'The account becomes a full administrator and can manage users, channels and settings.',
+  'The account becomes a common user and loses access to administration.',
+  'The account becomes a deputy admin: an administrator who cannot see recharge information.',
+  'The account becomes a full administrator, who can also see recharge information.',
   // ManageUser success messages of the deputy admin actions.
   'User set as deputy admin successfully',
   'User set as full admin successfully',

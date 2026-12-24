@@ -1888,3 +1888,165 @@ func TestSecurityEnrollmentRejectsChangedFirstFactorPolicy(t *testing.T) {
 		}
 	}
 }
+
+// verifyRecentSession asks for the proof of an operation on the strength of a
+// recent verification and returns it, "" when it is refused.
+func verifyRecentSession(t *testing.T, identity service.AuthIdentity, operation string) string {
+	t.Helper()
+	response := securityEnrollmentRequest("POST", "/api/verify/session", operation, "", identity, VerifyRecentSession)
+	var body securityEnrollmentResponse
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+	if !body.Success {
+		assert.NotContains(t, response.Body.String(), "proof_token")
+		return ""
+	}
+	var proof service.SecurityProof
+	require.NoError(t, common.Unmarshal(body.Data, &proof))
+	assert.Equal(t, service.VerificationMethodSession, proof.Method)
+	return proof.ProofToken
+}
+
+const stepUpWindowOperation = `{"scope":"admin.user.manage","context":{"user_id":42,"action":"enable"}}`
+
+// setupStepUpWindowTest signs an administrator with a password in and
+// completes one password verification in that session.
+func setupStepUpWindowTest(t *testing.T) (*model.User, service.AuthIdentity) {
+	t.Helper()
+	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleAdminUser).Error)
+	assert.Empty(t, verifyRecentSession(t, identity, stepUpWindowOperation), "a login alone is no verification")
+	response := securityEnrollmentRequest("POST", "/api/verify", `{"method":"password","password":"enrollment-password","scope":"admin.user.manage","context":{"user_id":41,"action":"disable"}}`, "", identity, UniversalVerify)
+	require.Contains(t, response.Body.String(), "proof_token")
+	return user, identity
+}
+
+// Within 30 minutes of a verification the same browser session gets the proofs
+// of further administrative operations without a new ceremony; each stays
+// bound to its operation and single-use.
+func TestStepUpWindowCoversAdministrativeOperations(t *testing.T) {
+	user, identity := setupStepUpWindowTest(t)
+
+	methods := func(scope string) string {
+		return securityEnrollmentRequest("GET", "/api/verify/methods?scope="+scope, "", "", identity, GetVerificationMethods).Body.String()
+	}
+	for _, scope := range []string{"admin.user.manage", "admin.user.batch", "admin.user.delete"} {
+		assert.Contains(t, methods(scope), `"methods":[{"method":"session","available":true}]`, scope)
+		assert.Contains(t, methods(scope+"&new=true"), `"methods":[{"method":"password","available":true}]`, "what a refused session falls back to")
+	}
+	assert.NotContains(t, methods("account.password.change"), `"session"`)
+	assert.NotContains(t, methods("account.password.change"), "remember_minutes")
+
+	proof := verifyRecentSession(t, identity, stepUpWindowOperation)
+	require.NotEmpty(t, proof)
+	operation := func(context string) service.VerificationOperation {
+		return service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(context)}
+	}
+	_, err := service.ConsumeOperationProof(proof, identity, operation(`{"user_id":43,"action":"enable"}`))
+	assert.ErrorIs(t, err, service.ErrProofContext, "another account")
+	authorization, err := service.ConsumeOperationProof(proof, identity, operation(`{"user_id":42,"action":"enable"}`))
+	require.NoError(t, err)
+	assert.Equal(t, service.VerificationMethodSession, authorization.Method)
+	_, err = service.ConsumeOperationProof(proof, identity, operation(`{"user_id":42,"action":"enable"}`))
+	assert.ErrorIs(t, err, service.ErrProofConsumed)
+
+	// Using the window does not extend it.
+	var session model.UserSession
+	require.NoError(t, model.DB.Where("sid = ?", identity.SessionID).Take(&session).Error)
+	require.NoError(t, model.DB.Model(&session).Update("verified_at", time.Now().Add(-29*time.Minute).Unix()).Error)
+	proof = verifyRecentSession(t, identity, stepUpWindowOperation)
+	require.NotEmpty(t, proof)
+	assert.Contains(t, methods("admin.user.manage"), `"remember_minutes":1`, "what is left")
+	require.NoError(t, model.DB.Where("sid = ?", identity.SessionID).Take(&session).Error)
+	assert.LessOrEqual(t, session.VerifiedAt, time.Now().Add(-29*time.Minute).Unix())
+
+	// A proof issued in the window works in the seconds after it closed; a
+	// demoted operator's does not.
+	require.NoError(t, model.DB.Model(&session).Update("verified_at", time.Now().Add(-30*time.Minute-time.Second).Unix()).Error)
+	assert.Empty(t, verifyRecentSession(t, identity, stepUpWindowOperation), "30 minutes are over")
+	assert.Contains(t, methods("admin.user.manage"), `"remember_minutes":30`)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleCommonUser).Error)
+	_, err = service.ConsumeOperationProof(proof, identity, operation(`{"user_id":42,"action":"enable"}`))
+	assert.ErrorIs(t, err, service.ErrVerificationForbidden)
+}
+
+// Everything that must verify again although a verification was completed a
+// moment ago.
+func TestStepUpWindowRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		operation string
+		prepare   func(t *testing.T, user *model.User, identity service.AuthIdentity) service.AuthIdentity
+	}{
+		{name: "own password", operation: `{"scope":"account.password.change"}`},
+		{name: "own second factor", operation: `{"scope":"2fa.setup"}`},
+		{name: "own passkey", operation: `{"scope":"passkey.register"}`},
+		{name: "own access token", operation: `{"scope":"access_token.revoke","context":{"legacy":true}}`},
+		{name: "own account deletion", operation: `{"scope":"account.delete"}`},
+		// Root reaches its own account through user management as well.
+		{name: "own account in user management", operation: `{"scope":"admin.user.update","context":{"user_id":SELF}}`},
+		{name: "own second factor in user management", operation: `{"scope":"admin.user.2fa.disable","context":{"user_id":SELF}}`},
+		{name: "own binding in user management", operation: `{"scope":"admin.user.binding.clear","context":{"user_id":SELF,"binding_type":"email"}}`},
+		{name: "own account in a batch", operation: `{"scope":"admin.user.batch","context":{"user_ids":[42,SELF],"action":"disable","include_linked":false}}`},
+		{name: "another session of the user", prepare: func(t *testing.T, user *model.User, _ service.AuthIdentity) service.AuthIdentity {
+			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "other browser")
+			require.NoError(t, err)
+			other, err := service.ParseAccessToken(bundle.AccessToken)
+			require.NoError(t, err)
+			return other
+		}},
+		{name: "access token of the user", prepare: func(t *testing.T, user *model.User, _ service.AuthIdentity) service.AuthIdentity {
+			_, token := createScopedAccessToken(t, user.Id, 0, "user:write")
+			identity := service.AuthIdentity{UserID: user.Id, SessionID: model.AccessTokenSessionID(token.Id), UserAuthVersion: user.AuthVersion, SessionVersion: model.AccessTokenSessionVersion}
+			response := securityEnrollmentRequest("POST", "/api/verify", `{"method":"password","password":"enrollment-password","scope":"admin.user.manage","context":{"user_id":41,"action":"disable"}}`, "", identity, UniversalVerify)
+			require.Contains(t, response.Body.String(), "proof_token")
+			return identity
+		}},
+		{name: "own security changed", prepare: func(t *testing.T, _ *model.User, identity service.AuthIdentity) service.AuthIdentity {
+			bundle, err := service.AdvanceCurrentSessionSecurity(identity, "test")
+			require.NoError(t, err)
+			advanced, err := service.ParseAccessToken(bundle.AccessToken)
+			require.NoError(t, err)
+			return advanced
+		}},
+		{name: "second factor enrolled since", prepare: func(t *testing.T, user *model.User, identity service.AuthIdentity) service.AuthIdentity {
+			require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "secret", IsEnabled: true}).Error)
+			return identity
+		}},
+		{name: "second factor locked", prepare: func(t *testing.T, user *model.User, identity service.AuthIdentity) service.AuthIdentity {
+			until := time.Now().Add(time.Hour)
+			require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "secret", IsEnabled: true, LockedUntil: &until}).Error)
+			require.NoError(t, model.DB.Model(&model.UserSession{}).Where("sid = ?", identity.SessionID).Update("verified_method", service.VerificationMethodTwoFA).Error)
+			return identity
+		}},
+		{name: "signed out", prepare: func(t *testing.T, user *model.User, identity service.AuthIdentity) service.AuthIdentity {
+			_, err := model.RevokeUserSession(user.Id, identity.SessionID, "test")
+			require.NoError(t, err)
+			return identity
+		}},
+		{name: "account disabled", prepare: func(t *testing.T, user *model.User, identity service.AuthIdentity) service.AuthIdentity {
+			require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusDisabled).Error)
+			return identity
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user, identity := setupStepUpWindowTest(t)
+			require.NotEmpty(t, verifyRecentSession(t, identity, stepUpWindowOperation))
+			if tc.prepare != nil {
+				identity = tc.prepare(t, user, identity)
+			}
+			operation := tc.operation
+			if operation == "" {
+				operation = stepUpWindowOperation
+			}
+			operation = strings.ReplaceAll(operation, "SELF", strconv.Itoa(user.Id))
+			assert.Empty(t, verifyRecentSession(t, identity, operation))
+
+			// Nor does a proof with the session as its method pass on its own.
+			var bound service.VerificationOperation
+			require.NoError(t, common.UnmarshalJsonStr(operation, &bound))
+			proof := issueSecurityEnrollmentProof(t, identity, bound, service.VerificationMethodSession)
+			_, err := service.ConsumeOperationProof(proof, identity, bound)
+			assert.Error(t, err)
+		})
+	}
+}
