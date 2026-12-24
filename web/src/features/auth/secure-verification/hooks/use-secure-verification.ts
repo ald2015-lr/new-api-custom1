@@ -138,6 +138,13 @@ type PendingVerification = PendingVerificationBase &
       }
   )
 
+/**
+ * Until when the server is expected to accept the last verification for
+ * further operations (Unix ms). Only a display hint: while it lasts, the
+ * dialog stays closed until the server says that it is needed after all.
+ */
+let rememberedUntil = 0
+
 export function useSecureVerification() {
   const [state, dispatch] = useReducer(verificationReducer, { phase: 'idle' })
   const pending = useRef<PendingVerification | null>(null)
@@ -158,7 +165,8 @@ export function useSecureVerification() {
   useEffect(() => cancel, [cancel])
 
   const loadRequirements = useCallback(async (current: PendingVerification) => {
-    dispatch({ type: 'loading', request: current.request })
+    const quiet = current.kind === 'operation' && Date.now() < rememberedUntil
+    if (!quiet) dispatch({ type: 'loading', request: current.request })
     try {
       const requirements =
         current.kind === 'login'
@@ -218,10 +226,14 @@ export function useSecureVerification() {
         return
       }
       if (pending.current === current) {
+        if (quiet) dispatch({ type: 'loading', request: current.request })
         dispatch({ type: 'loaded', requirements })
       }
     } catch (error) {
       if (pending.current === current) {
+        // A retry from the error starts over with the dialog open.
+        rememberedUntil = 0
+        dispatch({ type: 'loading', request: current.request })
         dispatch({
           type: 'error',
           error: AuthOperationError.from(error).message,
@@ -313,6 +325,8 @@ export function useSecureVerification() {
             }
           )
           if (pending.current !== current) return
+          const minutes = state.requirements.remember_minutes ?? 0
+          if (minutes > 0) rememberedUntil = Date.now() + minutes * 60 * 1000
           current.resolve(proof)
         }
         pending.current = null

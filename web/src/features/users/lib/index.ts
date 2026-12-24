@@ -44,3 +44,13 @@ export {
   adminPermissionEditorScope,
   normalizeTargetPermissions,
 } from './user-form'
+
+// ============================================================================
+// Batch Actions
+// ============================================================================
+export {
+  batchTargets,
+  canManageInBatch,
+  describeBatchFailures,
+  listNames,
+} from './batch'

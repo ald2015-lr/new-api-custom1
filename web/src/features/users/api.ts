@@ -31,6 +31,8 @@ import type {
   UserFormData,
   ManageUserAction,
   ManageUserQuotaPayload,
+  ManageUsersBatchPayload,
+  ManageUsersBatchResult,
   ApiResponse,
 } from './types'
 
@@ -170,6 +172,22 @@ export async function manageUser(
   const res = await api.post(
     '/api/user/manage',
     { id, action },
+    securityProofConfig(proofToken)
+  )
+  return res.data
+}
+
+/**
+ * Enable, disable or permanently delete several users; requires an
+ * `admin.user.batch` proof for exactly this payload
+ */
+export async function manageUsersBatch(
+  payload: ManageUsersBatchPayload,
+  proofToken: string
+): Promise<ApiResponse<ManageUsersBatchResult>> {
+  const res = await api.post(
+    '/api/user/manage/batch',
+    payload,
     securityProofConfig(proofToken)
   )
   return res.data

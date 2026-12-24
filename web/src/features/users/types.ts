@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import type { AdminUserBatchAction } from '@/features/auth/secure-verification'
 import type { AdminPermissionMatrix } from '@/lib/admin-permissions'
 
 // ============================================================================
@@ -64,6 +65,11 @@ export const userSchema = z.object({
   invite_count: z.number().optional(),
   /** Set while an automatic invite abuse ban is active */
   invite_abuse_ban: z.enum(['inviter', 'invitee']).optional(),
+  /**
+   * Accounts still disabled that the invite abuse rule disabled together with
+   * this one (admin list only)
+   */
+  linked_ban_count: z.number().optional(),
   linux_do_id: z.string().optional(),
   status: userStatusSchema,
   role: userRoleSchema,
@@ -167,6 +173,28 @@ export type ManageUserAction =
   | 'add_quota'
   | 'unlock_login'
 
+/** POST /api/user/manage/batch */
+export interface ManageUsersBatchPayload {
+  ids: number[]
+  action: AdminUserBatchAction
+  /** Enable only: also the accounts disabled together with these */
+  include_linked: boolean
+}
+
+export interface ManageUsersBatchResult {
+  changed: number
+  linked_changed: number
+  /** Users that already had the status */
+  unchanged: number
+  failed: {
+    id: number
+    username: string
+    reason: 'not_found' | 'forbidden' | 'error'
+  }[]
+  /** Users the server did not get to within its time limit */
+  remaining: number
+}
+
 export type QuotaAdjustMode = 'add' | 'subtract' | 'override'
 
 export interface ManageUserQuotaPayload {
@@ -181,3 +209,11 @@ export interface ManageUserQuotaPayload {
 // ============================================================================
 
 export type UsersDialogType = 'create' | 'update' | 'delete'
+
+/** What the batch dialog asks to confirm. */
+export interface UsersBatchRequest {
+  action: AdminUserBatchAction
+  users: User[]
+  /** Called once the server has gone through every user */
+  onDone?: () => void
+}

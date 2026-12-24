@@ -31,6 +31,7 @@ import {
   ShieldCheck,
   UserCog,
   LockOpen,
+  Users,
 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -94,6 +95,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const {
     setOpen,
     setCurrentRow,
+    setBatchRequest,
     triggerRefresh,
     requestVerification,
     verificationActive,
@@ -199,6 +201,9 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   }
 
   const isDisabled = user.status === USER_STATUS.DISABLED
+  const linkedBanCount = user.linked_ban_count ?? 0
+  const requestLinkedEnable = () =>
+    setBatchRequest({ action: 'enable', users: [user] })
   const isAdmin = user.role >= USER_ROLE.ADMIN
   const isRoot = user.role === USER_ROLE.ROOT
   const isDeputy = user.role === USER_ROLE.ADMIN && user.admin_role === 'deputy'
@@ -249,7 +254,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         contentClassName='w-48'
       >
         {isDisabled ? (
-          <DropdownMenuItem onClick={() => handleManage('enable')}>
+          <DropdownMenuItem
+            // With accounts disabled together with this one, the dialog asks
+            // whether to enable them as well.
+            onClick={() =>
+              linkedBanCount > 0
+                ? requestLinkedEnable()
+                : handleManage('enable')
+            }
+          >
             {t('Enable')}
             <DropdownMenuShortcut>
               <Power size={16} />
@@ -263,6 +276,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             {t('Disable')}
             <DropdownMenuShortcut>
               <PowerOff size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
+        {!isDisabled && linkedBanCount > 0 && (
+          <DropdownMenuItem onClick={requestLinkedEnable}>
+            {t('Enable linked users')}
+            <DropdownMenuShortcut>
+              <Users size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
         )}

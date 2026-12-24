@@ -187,7 +187,7 @@ it('lets a pending login switch from Passkey to 2FA without using authenticated 
 })
 
 it.each(['success', 'cancel', 'retry'] as const)(
-  'automatically obtains the first-enrollment session proof and handles %s',
+  'automatically obtains the proof of a recently verified session and handles %s',
   async (outcome) => {
     vi.spyOn(api, 'get').mockResolvedValue({
       data: {
@@ -225,8 +225,8 @@ it.each(['success', 'cancel', 'retry'] as const)(
       expect(post).toHaveBeenCalledTimes(outcome === 'retry' ? 2 : 1)
     )
     expect(post).toHaveBeenLastCalledWith(
-      '/api/verify',
-      { method: 'session', scope: 'passkey.register' },
+      '/api/verify/session',
+      { scope: 'passkey.register' },
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
     expect(screen.getByRole('button', { name: 'Verify' })).toBeDisabled()
@@ -568,4 +568,78 @@ it('verifies with the clicked provider when several linked accounts are availabl
   expect(
     screen.getByRole('button', { name: 'Continue with Linux DO' })
   ).toBeDisabled()
+})
+
+it('verifies once and then runs further user operations without opening the dialog until the server asks again', async () => {
+  const operation: RequestVerificationOptions = {
+    scope: 'admin.user.manage',
+    context: { user_id: 2, action: 'enable' },
+  }
+  const requirements: VerificationRequirements = {
+    ...passwordRequirements,
+    scope: 'admin.user.manage',
+    methods: [{ method: '2fa', available: true }],
+    remember_minutes: 30,
+  }
+  const answer = (data: VerificationRequirements) => ({
+    data: { success: true, data },
+  })
+  const recent = answer({
+    ...requirements,
+    remember_minutes: undefined,
+    methods: [{ method: 'session', available: true }],
+  })
+  const get = vi.spyOn(api, 'get').mockResolvedValue(answer(requirements))
+  vi.spyOn(api, 'post').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data: {
+        proof_token: `proof from ${url}`,
+        method: url === '/api/verify/session' ? 'session' : '2fa',
+        scope: 'admin.user.manage',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  }))
+  const result = vi.fn()
+  const user = userEvent.setup()
+  render(<Harness onResult={result} operation={operation} />)
+
+  await user.click(screen.getByText('Protected action'))
+  await user.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  expect(
+    screen.getByText(/for 30 minutes without verifying again/)
+  ).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  await waitFor(() =>
+    expect(result).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proof_token: 'proof from /api/verify' })
+    )
+  )
+
+  // Remembered: no dialog, not even while the server is asked.
+  const reply = pendingResponse<typeof recent>()
+  get.mockReturnValueOnce(reply.promise)
+  await user.click(screen.getByText('Protected action'))
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  await act(async () => {
+    reply.resolve(recent)
+    await reply.promise
+  })
+  await waitFor(() =>
+    expect(result).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proof_token: 'proof from /api/verify/session' })
+    )
+  )
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+  // The server decides: when it wants a new verification, the dialog opens.
+  await user.click(screen.getByText('Protected action'))
+  expect(
+    await screen.findByLabelText('Authenticator code or backup code')
+  ).toBeVisible()
+  expect(result).toHaveBeenCalledTimes(2)
 })

@@ -36,6 +36,7 @@ import {
   createServerError,
   requireServerSuccess,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getGroups, getUsers, searchUsers } from '../api'
 import {
@@ -45,6 +46,7 @@ import {
   getUserRoleOptions,
   isUserDeleted,
 } from '../constants'
+import { canManageInBatch } from '../lib'
 import type { User, UserSortBy } from '../types'
 import { DataTableBulkActions } from './data-table-bulk-actions'
 import { useUsersColumns } from './users-columns'
@@ -81,6 +83,7 @@ export function UsersTable() {
   const inviterHintId = useId()
   const columns = useUsersColumns()
   const { refreshTrigger } = useUsers()
+  const viewer = useAuthStore((state) => state.auth.user)
   const isMobile = useMediaQuery('(max-width: 640px)')
   const [sorting, setSorting] = useState<SortingState>([])
 
@@ -219,7 +222,10 @@ export function UsersTable() {
   const { table } = useDataTable({
     data: users,
     columns,
-    enableRowSelection: true,
+    // The selection follows the users, not their places in the list, and
+    // leaves out accounts the viewer cannot manage.
+    getRowId: (user) => String(user.id),
+    enableRowSelection: (row) => canManageInBatch(viewer, row.original),
     columnFilters,
     globalFilter,
     pagination,

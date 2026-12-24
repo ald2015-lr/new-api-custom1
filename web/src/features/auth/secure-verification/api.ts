@@ -215,14 +215,10 @@ export async function verify(
     switch (input.method) {
       case 'session':
         proof = await authResult<SecurityProof>(
-          api.post(
-            '/api/verify',
-            { method: 'session', ...operationFields },
-            {
-              ...authRequestOptions,
-              signal,
-            }
-          )
+          api.post('/api/verify/session', operationFields, {
+            ...authRequestOptions,
+            signal,
+          })
         )
         break
       case '2fa':
