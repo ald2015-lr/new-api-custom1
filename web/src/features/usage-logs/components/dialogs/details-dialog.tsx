@@ -625,7 +625,10 @@ export function DetailsDialog(props: DetailsDialogProps) {
           },
         ].filter(Boolean) as Array<{ label: string; value: string }>)
       : []
-  const showLegacyTopupWarning = isTopup && props.isAdmin && !adminInfo
+  // content_parts are only written by versions that store audit info, so such a
+  // record without any (a redemption, a commission) had no payment callback.
+  const showLegacyTopupWarning =
+    isTopup && props.isAdmin && !adminInfo && !other?.content_parts
   const showTopupAuditSection =
     isTopup &&
     props.isAdmin &&

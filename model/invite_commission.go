@@ -63,8 +63,9 @@ func (commission *InviteCommission) uncappedQuota() int64 {
 // A recharge never fails over its commission, for example on a node upgraded
 // before the master created the table: the write is undone to a savepoint and
 // logged, and the recharge stands without a commission. Only when the database
-// has ended the whole transaction (a MySQL deadlock), which takes the
-// savepoint with it, is the error returned and the recharge settled again.
+// has ended the whole transaction is the recharge settled again: a MySQL
+// deadlock takes the savepoint with it and the error is returned here, and a
+// lost connection fails the commit.
 func recordInviteCommissionTx(tx *gorm.DB, inviteeId int, refType string, refId int, baseQuota int64) error {
 	settings := operation_setting.GetInviteCommissionSettings()
 	if settings.RateBp <= 0 || baseQuota <= 0 {
