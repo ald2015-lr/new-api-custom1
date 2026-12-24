@@ -1931,8 +1931,10 @@ func TestStepUpWindowCoversAdministrativeOperations(t *testing.T) {
 	}
 	for _, scope := range []string{"admin.user.manage", "admin.user.batch", "admin.user.delete"} {
 		assert.Contains(t, methods(scope), `"methods":[{"method":"session","available":true}]`, scope)
+		assert.Contains(t, methods(scope+"&new=true"), `"methods":[{"method":"password","available":true}]`, "what a refused session falls back to")
 	}
 	assert.NotContains(t, methods("account.password.change"), `"session"`)
+	assert.NotContains(t, methods("account.password.change"), "remember_minutes")
 
 	proof := verifyRecentSession(t, identity, stepUpWindowOperation)
 	require.NotEmpty(t, proof)
@@ -1953,6 +1955,7 @@ func TestStepUpWindowCoversAdministrativeOperations(t *testing.T) {
 	require.NoError(t, model.DB.Model(&session).Update("verified_at", time.Now().Add(-29*time.Minute).Unix()).Error)
 	proof = verifyRecentSession(t, identity, stepUpWindowOperation)
 	require.NotEmpty(t, proof)
+	assert.Contains(t, methods("admin.user.manage"), `"remember_minutes":1`, "what is left")
 	require.NoError(t, model.DB.Where("sid = ?", identity.SessionID).Take(&session).Error)
 	assert.LessOrEqual(t, session.VerifiedAt, time.Now().Add(-29*time.Minute).Unix())
 
@@ -1979,6 +1982,11 @@ func TestStepUpWindowRefusals(t *testing.T) {
 		{name: "own passkey", operation: `{"scope":"passkey.register"}`},
 		{name: "own access token", operation: `{"scope":"access_token.revoke","context":{"legacy":true}}`},
 		{name: "own account deletion", operation: `{"scope":"account.delete"}`},
+		// Root reaches its own account through user management as well.
+		{name: "own account in user management", operation: `{"scope":"admin.user.update","context":{"user_id":SELF}}`},
+		{name: "own second factor in user management", operation: `{"scope":"admin.user.2fa.disable","context":{"user_id":SELF}}`},
+		{name: "own binding in user management", operation: `{"scope":"admin.user.binding.clear","context":{"user_id":SELF,"binding_type":"email"}}`},
+		{name: "own account in a batch", operation: `{"scope":"admin.user.batch","context":{"user_ids":[42,SELF],"action":"disable","include_linked":false}}`},
 		{name: "another session of the user", prepare: func(t *testing.T, user *model.User, _ service.AuthIdentity) service.AuthIdentity {
 			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "other browser")
 			require.NoError(t, err)
@@ -2030,7 +2038,15 @@ func TestStepUpWindowRefusals(t *testing.T) {
 			if operation == "" {
 				operation = stepUpWindowOperation
 			}
+			operation = strings.ReplaceAll(operation, "SELF", strconv.Itoa(user.Id))
 			assert.Empty(t, verifyRecentSession(t, identity, operation))
+
+			// Nor does a proof with the session as its method pass on its own.
+			var bound service.VerificationOperation
+			require.NoError(t, common.UnmarshalJsonStr(operation, &bound))
+			proof := issueSecurityEnrollmentProof(t, identity, bound, service.VerificationMethodSession)
+			_, err := service.ConsumeOperationProof(proof, identity, bound)
+			assert.Error(t, err)
 		})
 	}
 }

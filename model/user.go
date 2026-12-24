@@ -495,7 +495,7 @@ func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 		return err
 	}
 	var bans []InviteAbuseBan
-	if err := tx.Select("user_id", "inviter_id", "kind").Where("user_id IN ? AND released_at = ?", ids, 0).Find(&bans).Error; err != nil {
+	if err := tx.Select("user_id", "inviter_id", "kind", "released_at").Where("user_id IN ?", ids).Find(&bans).Error; err != nil {
 		return err
 	}
 	inviterIds := slices.Clone(ids)
@@ -523,15 +523,15 @@ func fillUserInviteInfo(tx *gorm.DB, users []*User) error {
 		userBans[ban.UserId] = ban
 	}
 	for _, user := range users {
-		ban, banned := userBans[user.Id]
-		user.InviteCount, user.InviteAbuseBan = inviteCounts[user.Id], ban.Kind
-		user.LinkedBanCount = disabledTogether[user.Id]
-		if !banned {
-			continue
-		}
-		if ban.InviterId != user.Id {
+		ban, recorded := userBans[user.Id]
+		user.InviteCount, user.LinkedBanCount = inviteCounts[user.Id], disabledTogether[user.Id]
+		if recorded && ban.InviterId != user.Id {
 			user.LinkedBanCount += disabledTogether[ban.InviterId]
 		}
+		if !recorded || ban.ReleasedAt != 0 {
+			continue
+		}
+		user.InviteAbuseBan = ban.Kind
 		if user.Status == common.UserStatusDisabled && !user.DeletedAt.Valid {
 			user.LinkedBanCount-- // the user itself is in its group
 		}
@@ -931,13 +931,23 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 	user.applyInviteAbuseRuleAfterSignUp(inviterId)
 }
 
-func (user *User) Update(updatePassword bool) error {
+// Update saves the account and, when that changes its authentication, ends its
+// sessions. alsoInTx commits together with the account or not at all.
+func (user *User) Update(updatePassword bool, alsoInTx ...func(tx *gorm.DB) error) error {
 	var previousAuthVersion int64
 	if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Find(&previousAuthVersion).Error; err != nil {
 		return err
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return user.UpdateWithTx(tx, updatePassword)
+		if err := user.UpdateWithTx(tx, updatePassword); err != nil {
+			return err
+		}
+		for _, also := range alsoInTx {
+			if err := also(tx); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}

@@ -120,6 +120,10 @@ interface PendingVerificationBase {
   controller: AbortController
   reject: (error: unknown) => void
   submitting: boolean
+  /** Waiting for the server without the dialog. */
+  quiet: boolean
+  /** Fulfilled once the request has ended, whatever its outcome. */
+  settled: Promise<void>
 }
 
 type PendingVerification = PendingVerificationBase &
@@ -141,13 +145,47 @@ type PendingVerification = PendingVerificationBase &
 /**
  * Until when the server is expected to accept the last verification for
  * further operations (Unix ms). Only a display hint: while it lasts, the
- * dialog stays closed until the server says that it is needed after all.
+ * dialog stays closed unless the server wants a new verification or does not
+ * answer within QUIET_MS. The server decides either way.
  */
 let rememberedUntil = 0
+const QUIET_MS = 2000
+
+function rememberVerification(minutes = 0) {
+  if (minutes > 0) rememberedUntil = Date.now() + minutes * 60 * 1000
+}
+
+/** Scopes a recent verification can cover (see the server's StepUpWindow). */
+function isRemembered(request: RequestVerificationOptions): boolean {
+  return (
+    Date.now() < rememberedUntil &&
+    (request.scope === 'channel.key.read' ||
+      request.scope.startsWith('admin.user.'))
+  )
+}
+
+/**
+ * The proof of an operation on the strength of a recent verification, or null
+ * when the server wants a new one: none is recent enough, or the operation is
+ * about the operator's own account.
+ */
+async function proofFromRecentVerification(
+  request: RequestVerificationOptions,
+  signal: AbortSignal
+): Promise<SecurityProof | null> {
+  try {
+    return await verify({ method: 'session' }, request, false, signal)
+  } catch (error) {
+    const failure = AuthOperationError.from(error)
+    if (failure.code === 'SECURITY_PROOF_METHOD_MISMATCH') return null
+    throw failure
+  }
+}
 
 export function useSecureVerification() {
   const [state, dispatch] = useReducer(verificationReducer, { phase: 'idle' })
   const pending = useRef<PendingVerification | null>(null)
+  const mounted = useRef(true)
   const [passkeyDomains, setPasskeyDomains] = useState<PasskeyDomains | null>(
     null
   )
@@ -162,21 +200,49 @@ export function useSecureVerification() {
     dispatch({ type: 'reset' })
   }, [])
 
-  useEffect(() => cancel, [cancel])
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      cancel()
+    }
+  }, [cancel])
 
   const loadRequirements = useCallback(async (current: PendingVerification) => {
-    const quiet = current.kind === 'operation' && Date.now() < rememberedUntil
-    if (!quiet) dispatch({ type: 'loading', request: current.request })
+    const showLoading = () => {
+      if (pending.current !== current) return
+      current.quiet = false
+      dispatch({ type: 'loading', request: current.request })
+    }
+    const finish = (proof: SecurityProof) => {
+      if (current.kind !== 'operation') return
+      pending.current = null
+      dispatch({ type: 'reset' })
+      current.resolve(proof)
+    }
+    let quietTimer: ReturnType<typeof setTimeout> | undefined
+    const signal = current.controller.signal
     try {
-      const requirements =
+      let refusedRecent = false
+      if (current.kind === 'operation' && current.quiet) {
+        quietTimer = setTimeout(showLoading, QUIET_MS)
+        const proof = await proofFromRecentVerification(current.request, signal)
+        if (pending.current !== current) return
+        if (proof) return finish(proof)
+        refusedRecent = true
+      } else {
+        showLoading()
+      }
+      let requirements =
         current.kind === 'login'
           ? await getLoginVerificationRequirements(
               current.request.challenge,
-              current.controller.signal
+              signal
             )
           : await checkVerificationMethods(
               current.request.scope,
-              current.controller.signal
+              signal,
+              refusedRecent
             )
       if (pending.current !== current) return
       const initialPassword = current.initialPassword
@@ -213,55 +279,73 @@ export function useSecureVerification() {
         requirements.methods[0].method === 'session' &&
         requirements.methods[0].available
       ) {
-        const proof = await verify(
-          { method: 'session' },
-          current.request,
-          requirements.password_encryption_enabled,
-          current.controller.signal
+        const proof = await proofFromRecentVerification(current.request, signal)
+        if (pending.current !== current) return
+        if (proof) {
+          rememberVerification(requirements.remember_minutes)
+          return finish(proof)
+        }
+        requirements = await checkVerificationMethods(
+          current.request.scope,
+          signal,
+          true
         )
         if (pending.current !== current) return
-        pending.current = null
-        dispatch({ type: 'reset' })
-        current.resolve(proof)
-        return
       }
-      if (pending.current === current) {
-        if (quiet) dispatch({ type: 'loading', request: current.request })
-        dispatch({ type: 'loaded', requirements })
-      }
+      showLoading()
+      dispatch({ type: 'loaded', requirements })
     } catch (error) {
-      if (pending.current === current) {
-        // A retry from the error starts over with the dialog open.
-        rememberedUntil = 0
-        dispatch({ type: 'loading', request: current.request })
-        dispatch({
-          type: 'error',
-          error: AuthOperationError.from(error).message,
-        })
-      }
+      if (pending.current !== current) return
+      showLoading()
+      dispatch({
+        type: 'error',
+        error: AuthOperationError.from(error).message,
+      })
+    } finally {
+      clearTimeout(quietTimer)
     }
   }, [])
 
   const requestVerification = useCallback(
-    (
-      request: RequestVerificationOptions,
+    async (
+      options: RequestVerificationOptions,
       initialPassword?: string
     ): Promise<SecurityProof | null> => {
-      if (pending.current) return Promise.resolve(null)
-      return new Promise((resolve, reject) => {
-        const current: PendingVerification = {
-          kind: 'operation',
-          request: structuredClone(request),
-          resolve,
-          reject,
-          initialPassword,
-          controller: new AbortController(),
-          submitting: false,
-        }
-        pending.current = current
-        setPasskeyDomains(null)
-        void loadRequirements(current)
+      const request = structuredClone(options)
+      while (pending.current) {
+        // The dialog blocks the page, so this is a second click on the same
+        // action. Without the dialog it can also be another action, which
+        // waits for its turn.
+        const repeated =
+          JSON.stringify(pending.current.request) === JSON.stringify(request)
+        if (!pending.current.quiet || repeated) return null
+        await pending.current.settled
+        if (!mounted.current) return null
+      }
+      let resolve!: (proof: SecurityProof | null) => void
+      let reject!: (error: unknown) => void
+      const outcome = new Promise<SecurityProof | null>((onProof, onError) => {
+        resolve = onProof
+        reject = onError
       })
+      const current: PendingVerification = {
+        kind: 'operation',
+        request,
+        resolve,
+        reject,
+        initialPassword,
+        controller: new AbortController(),
+        submitting: false,
+        quiet: isRemembered(request),
+        settled: outcome.then(
+          () => undefined,
+          () => undefined
+        ),
+      }
+      pending.current = current
+      setPasskeyDomains(null)
+      void loadRequirements(current)
+      return outcome
     },
     [loadRequirements]
   )
@@ -280,6 +364,8 @@ export function useSecureVerification() {
           reject,
           controller: new AbortController(),
           submitting: false,
+          quiet: false,
+          settled: Promise.resolve(),
         }
         pending.current = current
         setPasskeyDomains(null)
@@ -325,8 +411,7 @@ export function useSecureVerification() {
             }
           )
           if (pending.current !== current) return
-          const minutes = state.requirements.remember_minutes ?? 0
-          if (minutes > 0) rememberedUntil = Date.now() + minutes * 60 * 1000
+          rememberVerification(state.requirements.remember_minutes)
           current.resolve(proof)
         }
         pending.current = null

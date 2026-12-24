@@ -77,7 +77,7 @@ export function UsersDeleteDialog() {
   return (
     <ConfirmDialog
       open={open === 'delete' && !verificationActive}
-      onOpenChange={(open) => !open && setOpen(null)}
+      onOpenChange={(open) => !open && !isDeleting && setOpen(null)}
       title={t('Are you sure?')}
       desc={
         <>

@@ -142,8 +142,9 @@ export interface VerificationRequirements {
   oauth_providers: { slug: string; name: string }[]
   password_encryption_enabled: boolean
   /**
-   * How long this verification also covers further operations on users and
-   * channels; absent when it covers this operation only.
+   * How long the verification covers further operations on users and channel
+   * keys: the full time for a new one, what is left of it for a recent one.
+   * Absent when it covers this operation only.
    */
   remember_minutes?: number
 }

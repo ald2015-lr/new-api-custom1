@@ -273,12 +273,18 @@ export function SecureVerificationDialog(props: SecureVerificationDialogProps) {
               </TabsContent>
             </Tabs>
           )}
-          {ready.requirements.remember_minutes ? (
+          {input && ready.requirements.remember_minutes ? (
             <p className='text-muted-foreground text-sm'>
-              {t(
-                'After this you can manage users and view channel keys for {{minutes}} minutes without verifying again.',
-                { minutes: ready.requirements.remember_minutes }
-              )}
+              {/* Channel keys accept a second factor only. */}
+              {input.method === '2fa' || input.method === 'passkey'
+                ? t(
+                    'After this you can manage users and view channel keys for {{minutes}} minutes without verifying again.',
+                    { minutes: ready.requirements.remember_minutes }
+                  )
+                : t(
+                    'After this you can manage users for {{minutes}} minutes without verifying again.',
+                    { minutes: ready.requirements.remember_minutes }
+                  )}
             </p>
           ) : null}
         </form>

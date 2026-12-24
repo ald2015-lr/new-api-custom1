@@ -1132,14 +1132,15 @@ func UpdateSelf(c *gin.Context) {
 }
 
 // changeUserStatus enables or disables an account the operator was authorized
-// and verified for, and records the audit entry. Enabling releases an active
-// invite abuse ban before the status changes, so no sweep in between disables
-// the account again: it is exempt from the rule from now on.
+// and verified for, and records the audit entry. Enabling also releases an
+// active invite abuse ban: the account is exempt from the rule from now on.
 func changeUserStatus(c *gin.Context, user *model.User, action string, verificationMethod string) error {
 	user.Status = common.UserStatusDisabled
+	releaseBan := func(tx *gorm.DB) error { return nil }
 	if action == "enable" {
 		user.Status = common.UserStatusEnabled
-		if _, err := model.ReleaseInviteAbuseBan(user.Id, c.GetInt("id")); err != nil {
+		releaseBan = func(tx *gorm.DB) error {
+			_, err := model.ReleaseInviteAbuseBan(tx, user.Id, c.GetInt("id"))
 			return err
 		}
 	}
@@ -1147,7 +1148,7 @@ func changeUserStatus(c *gin.Context, user *model.User, action string, verificat
 	// Only the access token and relay token caches need an explicit
 	// invalidation; deleting the user hash here would discard the freshly
 	// published auth-version floor.
-	if err := user.Update(false); err != nil {
+	if err := user.Update(false, releaseBan); err != nil {
 		return err
 	}
 	if err := model.InvalidateUserTokensCache(user.Id); err != nil {

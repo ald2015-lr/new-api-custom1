@@ -583,9 +583,11 @@ func (user *User) applyInviteAbuseRuleAfterSignUp(inviterId int) {
 
 // ReleaseInviteAbuseBan marks the user's active ban record as released by the
 // administrator who is enabling the account again; the user is exempt from
-// the rule from then on. It reports whether a record was released.
-func ReleaseInviteAbuseBan(userId int, adminId int) (bool, error) {
-	result := DB.Model(&InviteAbuseBan{}).
+// the rule from then on. It reports whether a record was released. It belongs
+// in the transaction that enables the account: a sweep that sees the account
+// enabled then also sees the exemption, and a failure leaves both unchanged.
+func ReleaseInviteAbuseBan(tx *gorm.DB, userId int, adminId int) (bool, error) {
+	result := tx.Model(&InviteAbuseBan{}).
 		Where("user_id = ? AND released_at = ?", userId, 0).
 		Updates(map[string]any{"released_at": common.GetTimestamp(), "released_by": adminId})
 	return result.RowsAffected > 0, result.Error
@@ -601,11 +603,11 @@ func disabledInviteAbuseBans(tx *gorm.DB) *gorm.DB {
 // LinkedInviteAbuseUserIds returns the accounts the invite abuse rule disabled
 // together with any of the users and that are still disabled: the users'
 // own invited users, and for a user disabled as an invited user also its
-// inviter and the inviter's other invited users. The users themselves are
-// left out.
+// inviter and the inviter's other invited users, even when that user has been
+// enabled since. The users themselves are left out.
 func LinkedInviteAbuseUserIds(userIds []int) ([]int, error) {
 	var inviterIds []int
-	if err := DB.Model(&InviteAbuseBan{}).Where("user_id IN ? AND released_at = ?", userIds, 0).Distinct().Pluck("inviter_id", &inviterIds).Error; err != nil {
+	if err := DB.Model(&InviteAbuseBan{}).Where("user_id IN ?", userIds).Distinct().Pluck("inviter_id", &inviterIds).Error; err != nil {
 		return nil, err
 	}
 	var linked []int

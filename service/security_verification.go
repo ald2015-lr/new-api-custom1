@@ -350,16 +350,18 @@ type VerificationRequirements struct {
 	Methods                   []VerificationMethodOption  `json:"methods"`
 	OAuthProviders            []VerificationOAuthProvider `json:"oauth_providers"`
 	PasswordEncryptionEnabled bool                        `json:"password_encryption_enabled"`
-	// RememberMinutes is how long the verification will also cover further
-	// operations of this kind; omitted when it covers this one only.
+	// RememberMinutes is how long the verification covers further operations of
+	// this kind: the full window for a new one, what is left of it for a
+	// recent one. Omitted when it covers this operation only.
 	RememberMinutes int `json:"remember_minutes,omitempty"`
 }
 
 // stepUpWindowCovers reports whether a recent verification of the session may
-// stand in for a new one: only for operations on other accounts and channels.
-// Changes to the operator's own account (password, two-factor authentication,
-// passkeys, linked accounts, access tokens, deletion) always verify again, and
-// an access token has no browser session to remember.
+// stand in for a new one in scope: only for the management of users and for
+// channel keys, and only in a browser session; an access token has none to
+// remember. Changes to the operator's own account always verify again: their
+// scopes are not covered, and changesOwnAccount excludes the user management
+// operations that name the operator.
 func stepUpWindowCovers(identity AuthIdentity, scope string) bool {
 	if _, isAccessToken := model.ParseAccessTokenSessionID(identity.SessionID); isAccessToken {
 		return false
@@ -367,21 +369,43 @@ func stepUpWindowCovers(identity AuthIdentity, scope string) bool {
 	return scope == VerificationScopeChannelKeyRead || strings.HasPrefix(scope, verificationScopeAdminUserPrefix)
 }
 
-// recentlyVerified reports whether the session completed a step-up
-// verification less than StepUpWindow before at, with a method the policy of
-// the scope still accepts: not a password once a second factor is enrolled,
-// nor a second factor that is locked.
-func recentlyVerified(identity AuthIdentity, requirements *VerificationRequirements, at time.Time) (bool, error) {
-	if !stepUpWindowCovers(identity, requirements.Scope) {
-		return false, nil
+// changesOwnAccount reports whether a user management operation is, or may be,
+// about the operator's own account: root can edit itself in the user list. An
+// operation that names no account counts, except the creation of one.
+func changesOwnAccount(identity AuthIdentity, operation VerificationOperation) bool {
+	if !strings.HasPrefix(operation.Scope, verificationScopeAdminUserPrefix) || operation.Scope == VerificationScopeAdminUserCreate {
+		return false
+	}
+	var target struct {
+		UserID  int   `json:"user_id"`
+		UserIDs []int `json:"user_ids"`
+	}
+	if len(operation.Context) == 0 || common.Unmarshal(operation.Context, &target) != nil {
+		return true
+	}
+	accounts := append(target.UserIDs, target.UserID)
+	return slices.Contains(accounts, identity.UserID) || !slices.ContainsFunc(accounts, func(id int) bool { return id > 0 })
+}
+
+// stepUpWindowLeft returns how much of StepUpWindow is left at the given time
+// for the session, 0 when it did not verify within it, or verified with a
+// method the policy of the scope no longer accepts: a password once a second
+// factor is enrolled, or a second factor that is locked.
+func stepUpWindowLeft(identity AuthIdentity, ceremonies *VerificationRequirements, at time.Time) (time.Duration, error) {
+	if !stepUpWindowCovers(identity, ceremonies.Scope) {
+		return 0, nil
 	}
 	verifiedAt, method, err := model.GetSessionVerification(identity)
-	if err != nil || verifiedAt <= 0 || !at.Before(time.Unix(verifiedAt, 0).Add(StepUpWindow)) {
-		return false, err
+	if err != nil || verifiedAt <= 0 {
+		return 0, err
 	}
-	return slices.ContainsFunc(requirements.Methods, func(option VerificationMethodOption) bool {
+	accepted := slices.ContainsFunc(ceremonies.Methods, func(option VerificationMethodOption) bool {
 		return option.Method == method && option.Available
-	}), nil
+	})
+	if !accepted {
+		return 0, nil
+	}
+	return max(0, time.Unix(verifiedAt, 0).Add(StepUpWindow).Sub(at)), nil
 }
 
 // securityVerificationPolicy is the only operation-to-method policy. Device
@@ -441,28 +465,27 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 }
 
 // GetVerificationRequirements lists the methods that authorize an operation of
-// scope. Within StepUpWindow of a verification that is the session alone.
+// scope. Within StepUpWindow of a verification that is the session alone; it
+// is still refused for the operator's own account (changesOwnAccount), which
+// the scope does not tell, and GetVerificationCeremonies then lists the rest.
 func GetVerificationRequirements(identity AuthIdentity, scope string) (*VerificationRequirements, error) {
-	requirements, err := verificationCeremonies(identity, scope)
+	requirements, err := GetVerificationCeremonies(identity, scope)
 	if err != nil {
 		return nil, err
 	}
-	recent, err := recentlyVerified(identity, requirements, time.Now())
-	if err != nil {
-		return nil, err
+	left, err := stepUpWindowLeft(identity, requirements, time.Now())
+	if err != nil || left <= 0 {
+		return requirements, err
 	}
-	if recent {
-		requirements.Methods = []VerificationMethodOption{{Method: VerificationMethodSession, Available: true}}
-		requirements.OAuthProviders = []VerificationOAuthProvider{}
-	} else if stepUpWindowCovers(identity, scope) {
-		requirements.RememberMinutes = int(StepUpWindow / time.Minute)
-	}
+	requirements.Methods = []VerificationMethodOption{{Method: VerificationMethodSession, Available: true}}
+	requirements.OAuthProviders = []VerificationOAuthProvider{}
+	requirements.RememberMinutes = max(1, int(left/time.Minute))
 	return requirements, nil
 }
 
-// verificationCeremonies lists the ceremonies a new verification of scope can
-// use.
-func verificationCeremonies(identity AuthIdentity, scope string) (*VerificationRequirements, error) {
+// GetVerificationCeremonies lists the methods a new verification of scope can
+// use, whether or not a recent one would do.
+func GetVerificationCeremonies(identity AuthIdentity, scope string) (*VerificationRequirements, error) {
 	if scope == VerificationScopeLogin {
 		return nil, ErrProofScope
 	}
@@ -487,6 +510,9 @@ func verificationCeremonies(identity AuthIdentity, scope string) (*VerificationR
 		return nil, err
 	}
 	requirements := &VerificationRequirements{Scope: scope, Methods: methods, OAuthProviders: []VerificationOAuthProvider{}, PasswordEncryptionEnabled: common.PasswordLoginEncryptionEnabled}
+	if stepUpWindowCovers(identity, scope) {
+		requirements.RememberMinutes = int(StepUpWindow / time.Minute)
+	}
 	for i := range methods {
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
@@ -567,27 +593,34 @@ func verificationOAuthProviders(user *model.User) ([]VerificationOAuthProvider, 
 	return providers, nil
 }
 
-// RequireVerificationMethod checks that method may authorize an operation of
-// scope now; for VerificationMethodSession that means within StepUpWindow of a
-// verification.
-func RequireVerificationMethod(identity AuthIdentity, scope, method string) (*VerificationRequirements, error) {
-	return requireVerificationMethodAt(identity, scope, method, time.Now())
+// requireOperationMethod checks that method may authorize the operation; for
+// VerificationMethodSession that means within StepUpWindow of a verification
+// at the given time, and not for the operator's own account.
+func requireOperationMethod(identity AuthIdentity, operation VerificationOperation, method string, at time.Time) error {
+	if method != VerificationMethodSession {
+		_, err := RequireVerificationMethod(identity, operation.Scope, method)
+		return err
+	}
+	ceremonies, err := GetVerificationCeremonies(identity, operation.Scope)
+	if err != nil {
+		return err
+	}
+	left, err := stepUpWindowLeft(identity, ceremonies, at)
+	if err != nil {
+		return err
+	}
+	if left <= 0 || changesOwnAccount(identity, operation) {
+		return ErrProofMethod
+	}
+	return nil
 }
 
-func requireVerificationMethodAt(identity AuthIdentity, scope, method string, at time.Time) (*VerificationRequirements, error) {
-	requirements, err := verificationCeremonies(identity, scope)
+// RequireVerificationMethod checks that a new verification of scope may use
+// method.
+func RequireVerificationMethod(identity AuthIdentity, scope, method string) (*VerificationRequirements, error) {
+	requirements, err := GetVerificationCeremonies(identity, scope)
 	if err != nil {
 		return nil, err
-	}
-	if method == VerificationMethodSession {
-		recent, err := recentlyVerified(identity, requirements, at)
-		if err != nil {
-			return nil, err
-		}
-		if !recent {
-			return nil, ErrProofMethod
-		}
-		return requirements, nil
 	}
 	for _, option := range requirements.Methods {
 		if option.Method != method {
@@ -610,15 +643,23 @@ func CompleteSecurityVerification(identity AuthIdentity, binding VerificationBin
 	if _, err := RequireVerificationMethod(identity, binding.Scope, method); err != nil {
 		return nil, err
 	}
-	token, expiresAt, err := IssueSecurityProof(identity, method, binding)
+	proof, err := newSecurityProof(identity, method, binding)
 	if err != nil {
 		return nil, err
 	}
-	if _, isAccessToken := model.ParseAccessTokenSessionID(identity.SessionID); !isAccessToken && method != VerificationMethodSession {
+	if _, isAccessToken := model.ParseAccessTokenSessionID(identity.SessionID); !isAccessToken {
 		// Without the record the next operation only asks again.
 		if err := model.RecordSessionVerification(identity, method, time.Now()); err != nil {
 			common.SysError(common.LogText("failed to record the security verification of user %d: %v", identity.UserID, err))
 		}
+	}
+	return proof, nil
+}
+
+func newSecurityProof(identity AuthIdentity, method string, binding VerificationBinding) (*SecurityProof, error) {
+	token, expiresAt, err := IssueSecurityProof(identity, method, binding)
+	if err != nil {
+		return nil, err
 	}
 	return &SecurityProof{ProofToken: token, ExpiresAt: expiresAt, Method: method, Scope: binding.Scope}, nil
 }
@@ -639,7 +680,7 @@ func ConsumeOperationProof(raw string, identity AuthIdentity, operation Verifica
 	}
 	// The window counts at the time the proof was issued, so a proof does not
 	// fail because the window closed in the seconds before its use.
-	if _, err := requireVerificationMethodAt(identity, binding.Scope, claims.Method, claims.IssuedAt.Time); err != nil {
+	if err := requireOperationMethod(identity, operation, claims.Method, claims.IssuedAt.Time); err != nil {
 		return nil, err
 	}
 	flow, err := model.ConsumeAuthFlowWithAction(claims.ID, model.AuthFlowMatch{
@@ -694,14 +735,21 @@ type VerificationInput struct {
 }
 
 func VerifySecurityInput(identity AuthIdentity, input VerificationInput) (*SecurityProof, error) {
-	binding, err := BindVerificationOperation(VerificationOperation{Scope: input.Scope, Context: input.Context})
+	operation := VerificationOperation{Scope: input.Scope, Context: input.Context}
+	binding, err := BindVerificationOperation(operation)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := RequireVerificationMethod(identity, input.Scope, input.Method); err != nil {
+	if err := requireOperationMethod(identity, operation, input.Method, time.Now()); err != nil {
 		return nil, err
 	}
 	switch input.Method {
+	case VerificationMethodSession:
+		// No new ceremony, so this neither opens nor extends the window.
+		if err := ValidateStepUpIdentity(identity); err != nil {
+			return nil, err
+		}
+		return newSecurityProof(identity, VerificationMethodSession, binding)
 	case VerificationMethodPassword:
 		password := input.Password
 		if common.PasswordLoginEncryptionEnabled {
@@ -733,7 +781,6 @@ func VerifySecurityInput(identity AuthIdentity, input VerificationInput) (*Secur
 		}
 	case VerificationMethodPasskey, VerificationMethodOAuth:
 		return nil, ErrVerificationFlowRequired
-	case VerificationMethodSession: // RequireVerificationMethod checked the recent verification
 	default:
 		return nil, ErrProofMethod
 	}

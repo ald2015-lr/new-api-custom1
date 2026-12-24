@@ -89,10 +89,7 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
           include_linked: payload.include_linked,
         },
         title: t('Verify to manage users'),
-        description: t(
-          'Confirm your identity before changing {{count}} accounts.',
-          { count: payload.ids.length }
-        ),
+        description: t('Confirm your identity before changing these accounts.'),
       })
       if (!proof) return null
       const response = await manageUsersBatch(payload, proof.proof_token)
@@ -106,9 +103,9 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
       const changed = result.changed + result.linked_changed
       if (changed > 0) {
         const messages = {
-          enable: t('Enabled {{count}} users', { count: changed }),
-          disable: t('Disabled {{count}} users', { count: changed }),
-          delete: t('Deleted {{count}} users', { count: changed }),
+          enable: t('Users enabled: {{count}}', { count: changed }),
+          disable: t('Users disabled: {{count}}', { count: changed }),
+          delete: t('Users deleted: {{count}}', { count: changed }),
         }
         toast.success(messages[action])
       } else if (result.failed.length === 0 && result.remaining === 0) {
@@ -125,7 +122,7 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
       if (result.remaining > 0) {
         toast.warning(
           t(
-            '{{count}} users are left because it took too long. Run the action again for them.',
+            'It took too long. Users left: {{count}}. Run the action again for the rest.',
             { count: result.remaining }
           )
         )
@@ -143,28 +140,50 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
     },
   })
 
+  // One user is named in the title, several are counted there and listed below.
+  const single = users.length === 1 ? users[0].username : null
+  const linkedCount =
+    users.length === 1 ? (users[0].linked_ban_count ?? 0) : null
+  const subject = {
+    username: single,
+    count: targets.length,
+    interpolation: { escapeValue: false },
+  }
   let title = ''
   let description = ''
   let confirmText = ''
   switch (action) {
     case 'enable':
-      title = linkedOnly
-        ? t('Enable the accounts disabled together with these users?')
-        : t('Enable {{count}} users?', { count: disabledUsers.length })
+      if (linkedOnly) {
+        title = single
+          ? t(
+              'Enable the accounts disabled together with {{username}}?',
+              subject
+            )
+          : t('Enable the accounts disabled together with these users?')
+      } else {
+        title = single
+          ? t('Enable {{username}}?', subject)
+          : t('Enable {{count}} users?', { count: disabledUsers.length })
+      }
       description = t(
         'They can sign in and use their API keys again. Accounts disabled for invite abuse are exempt from automatic invite bans from then on.'
       )
       confirmText = t('Enable')
       break
     case 'disable':
-      title = t('Disable {{count}} users?', { count: targets.length })
+      title = single
+        ? t('Disable {{username}}?', subject)
+        : t('Disable {{count}} users?', subject)
       description = t(
         'They are signed out and their API keys stop working until you enable them again.'
       )
       confirmText = t('Disable')
       break
     case 'delete':
-      title = t('Delete {{count}} users?', { count: targets.length })
+      title = single
+        ? t('Delete {{username}}?', subject)
+        : t('Delete {{count}} users?', subject)
       description = t(
         'The accounts and their API keys are deleted permanently. This action cannot be undone.'
       )
@@ -172,8 +191,6 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
       break
   }
 
-  const linkedCount =
-    users.length === 1 ? (users[0].linked_ban_count ?? 0) : null
   return (
     <ConfirmDialog
       open={!verificationActive}
@@ -183,9 +200,11 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
       title={title}
       desc={
         <div className='space-y-2'>
-          <p className='text-foreground font-medium [overflow-wrap:anywhere]'>
-            {names}
-          </p>
+          {!single && (
+            <p className='text-foreground font-medium [overflow-wrap:anywhere]'>
+              {names}
+            </p>
+          )}
           {linkedOnly && linkedCount !== null && (
             <p>
               {t('Accounts still disabled: {{count}}', { count: linkedCount })}
@@ -213,7 +232,7 @@ function BatchConfirmation(props: { request: UsersBatchRequest }) {
               {linkedCount === null
                 ? t('Also enable the accounts disabled together with them')
                 : t(
-                    'Also enable the {{count}} accounts disabled together with this user',
+                    'Also enable the accounts disabled together with this user ({{count}})',
                     { count: linkedCount }
                   )}
             </Label>

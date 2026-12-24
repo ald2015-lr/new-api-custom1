@@ -208,6 +208,18 @@ describe('bulk actions on the user list', () => {
     ).toBeDisabled()
   })
 
+  it('moves with the arrow keys past an action that is not available', async () => {
+    const user = await renderUsers()
+    await user.click(selectBox(active))
+    const toolbar = within(screen.getByRole('toolbar'))
+    toolbar.getByRole('button', { name: 'Clear selection' }).focus()
+
+    await user.keyboard('{ArrowRight}')
+    expect(toolbar.getByRole('button', { name: 'Disable' })).toHaveFocus()
+    await user.keyboard('{ArrowRight}')
+    expect(toolbar.getByRole('button', { name: 'Delete' })).toHaveFocus()
+  })
+
   it('leaves accounts of the same or a higher level out of the selection', async () => {
     const user = await renderUsers()
 
@@ -241,7 +253,7 @@ describe('bulk actions on the user list', () => {
     await user.click(dialog.getByRole('button', { name: 'Disable' }))
 
     await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith('Disabled 2 users')
+      expect(toast.success).toHaveBeenCalledWith('Users disabled: 2')
     )
     expect(api.post).toHaveBeenCalledWith(
       '/api/verify/session',
@@ -287,7 +299,7 @@ describe('bulk actions on the user list', () => {
       )
     )
     expect(toast.warning).toHaveBeenCalledWith(
-      expect.stringContaining('7 users are left')
+      expect.stringContaining('Users left: 7')
     )
     expect(toast.success).not.toHaveBeenCalled()
     expect(screen.getByRole('toolbar')).toBeVisible()
@@ -331,7 +343,7 @@ describe('enabling accounts disabled together', () => {
       const user = await renderUsers()
       const dialog = await chooseFromMenu(user, farmer, 'Enable')
       const choice = dialog.getByRole('checkbox', {
-        name: 'Also enable the 8 accounts disabled together with this user',
+        name: 'Also enable the accounts disabled together with this user (8)',
       })
       expect(choice).not.toBeChecked()
       if (testCase.linked) await user.click(choice)
@@ -340,7 +352,7 @@ describe('enabling accounts disabled together', () => {
 
       await waitFor(() =>
         expect(toast.success).toHaveBeenCalledWith(
-          `Enabled ${testCase.message} users`
+          `Users enabled: ${testCase.message}`
         )
       )
       expect(sentBatch()?.payload).toEqual({
@@ -354,6 +366,9 @@ describe('enabling accounts disabled together', () => {
   it('enables the linked accounts of a user that is enabled already', async () => {
     const user = await renderUsers()
     const dialog = await chooseFromMenu(user, released, 'Enable linked users')
+    expect(
+      dialog.getByText('Enable the accounts disabled together with released?')
+    ).toBeVisible()
     expect(dialog.queryByRole('checkbox')).not.toBeInTheDocument()
     expect(dialog.getByText('Accounts still disabled: 2')).toBeVisible()
     await user.click(dialog.getByRole('button', { name: 'Enable' }))

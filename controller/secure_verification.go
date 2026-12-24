@@ -24,7 +24,11 @@ func GetVerificationMethods(c *gin.Context) {
 		writeAccountStatusError(c, http.StatusUnauthorized, "The current sign-in method does not support security verification")
 		return
 	}
-	requirements, err := service.GetVerificationRequirements(identity, c.Query("scope"))
+	list := service.GetVerificationRequirements
+	if c.Query("new") == "true" { // a recent verification was refused
+		list = service.GetVerificationCeremonies
+	}
+	requirements, err := list(identity, c.Query("scope"))
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return

@@ -47,9 +47,11 @@ type manageUserBatchResult struct {
 
 // ManageUserBatch enables, disables or deletes several accounts on one
 // verification, which names every account of the request. Each account is
-// authorized, changed and audited on its own, so one that is refused or fails
-// leaves the others alone. With include_linked, enabling also covers the
-// accounts the invite abuse rule disabled together with the requested ones.
+// authorized, changed and audited on its own, failures included, so one that is
+// refused or fails leaves the others alone. With include_linked, enabling also
+// covers the accounts the invite abuse rule disabled together with the
+// requested ones, and those first: while any is left, the requested accounts
+// stay as they are and the same request goes on where this one stopped.
 func ManageUserBatch(c *gin.Context) {
 	var req manageUserBatchRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
@@ -66,18 +68,29 @@ func ManageUserBatch(c *gin.Context) {
 	ids := slices.Clone(req.Ids)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	requested := len(ids)
+	linkedCount := 0
 	if req.IncludeLinked {
 		linked, err := model.LinkedInviteAbuseUserIds(ids)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		ids = append(ids, linked...)
+		linkedCount = len(linked)
+		ids = append(linked, ids...)
 	}
 
 	result := manageUserBatchResult{Failed: []manageUserBatchFailure{}}
 	deadline := time.Now().Add(manageUserBatchBudget)
+	auditAction := "user.manage"
+	if req.Action == "delete" {
+		auditAction = "user.delete"
+	}
+	fail := func(id int, username string, reason string, status int) {
+		result.Failed = append(result.Failed, manageUserBatchFailure{Id: id, Username: username, Reason: reason})
+		recordManageAuditFailure(c, id, auditAction, map[string]any{
+			"action": req.Action, "username": username, "id": id, "verification_method": authorization.Method,
+		}, status)
+	}
 	deleted := false
 	for i, id := range ids {
 		if time.Now().After(deadline) {
@@ -87,16 +100,16 @@ func ManageUserBatch(c *gin.Context) {
 		// Read right before the change: the batch can take a while.
 		var user model.User
 		if err := model.DB.First(&user, id).Error; err != nil {
-			reason := manageUserBatchNotFound
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				reason = manageUserBatchError
-				common.SysError(common.LogText("batch %s of user %d failed: %v", req.Action, id, err))
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				fail(id, "", manageUserBatchNotFound, http.StatusNotFound)
+				continue
 			}
-			result.Failed = append(result.Failed, manageUserBatchFailure{Id: id, Reason: reason})
+			common.SysError(common.LogText("batch %s of user %d failed: %v", req.Action, id, err))
+			fail(id, "", manageUserBatchError, http.StatusInternalServerError)
 			continue
 		}
 		if c.GetInt("role") <= user.Role {
-			result.Failed = append(result.Failed, manageUserBatchFailure{Id: id, Username: user.Username, Reason: manageUserBatchForbidden})
+			fail(id, user.Username, manageUserBatchForbidden, http.StatusForbidden)
 			continue
 		}
 		if (req.Action == "enable" && user.Status == common.UserStatusEnabled) || (req.Action == "disable" && user.Status == common.UserStatusDisabled) {
@@ -113,17 +126,18 @@ func ManageUserBatch(c *gin.Context) {
 		switch {
 		case err != nil:
 			common.SysError(common.LogText("batch %s of user %d failed: %v", req.Action, id, err))
-			result.Failed = append(result.Failed, manageUserBatchFailure{Id: id, Username: user.Username, Reason: manageUserBatchError})
-		case i < requested:
-			result.Changed++
-		default:
+			// The change itself may have been committed (see Update).
+			fail(id, user.Username, manageUserBatchError, http.StatusInternalServerError)
+		case i < linkedCount:
 			result.LinkedChanged++
+		default:
+			result.Changed++
 		}
 	}
 	if deleted {
 		reloadAuthzAfterUserDeletion()
 	}
-	if result.Changed+result.LinkedChanged > 0 {
+	if result.Changed+result.LinkedChanged+len(result.Failed) > 0 {
 		markAuditLogged(c) // one entry per account; otherwise the request itself is recorded
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": result})

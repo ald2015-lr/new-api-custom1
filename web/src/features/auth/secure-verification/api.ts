@@ -49,15 +49,21 @@ import type {
   VerificationRequirements,
 } from './types'
 
+/**
+ * The methods that authorize an operation of `scope`: only `session` while a
+ * recent verification covers it. `newOnly` lists those of a new verification,
+ * for an operation the recent one was refused for.
+ */
 export async function checkVerificationMethods(
   scope: SecurityProofScope,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  newOnly = false
 ): Promise<VerificationRequirements> {
   const [requirements, passkeySupported] = await Promise.all([
     authResult<VerificationRequirements>(
       api.get('/api/verify/methods', {
         ...authRequestOptions,
-        params: { scope },
+        params: newOnly ? { scope, new: true } : { scope },
         signal,
         disableDuplicate: true,
       })

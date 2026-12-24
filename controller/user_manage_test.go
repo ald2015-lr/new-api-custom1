@@ -2120,7 +2120,7 @@ func TestManageUserBatchEnablesLinkedAccounts(t *testing.T) {
 	other, _ := createInviteAbuseFarm(t, db, "other", 0, 1)
 	// Of the farmer's four, one was enabled before and one is deleted.
 	require.NoError(t, db.Model(&invitees[2]).Update("status", common.UserStatusEnabled).Error)
-	_, err := model.ReleaseInviteAbuseBan(invitees[2].Id, operator.Id)
+	_, err := model.ReleaseInviteAbuseBan(db, invitees[2].Id, operator.Id)
 	require.NoError(t, err)
 	require.NoError(t, db.Delete(&invitees[3]).Error)
 
@@ -2146,7 +2146,7 @@ func TestManageUserBatchEnablesLinkedAccounts(t *testing.T) {
 	assert.EqualValues(t, 2, counts[farmer.Id], "its two invited users still disabled")
 	assert.EqualValues(t, 2, counts[invitees[0].Id], "its inviter and the other invited user")
 	assert.EqualValues(t, 1, counts[other.Id])
-	assert.NotContains(t, counts, invitees[2].Id)
+	assert.EqualValues(t, 3, counts[invitees[2].Id], "enabled since, the others it was disabled with are not")
 
 	// Without include_linked only the named account changes.
 	code, result := performManageUserBatch(t, db, operator, fmt.Sprintf(`{"ids":[%d],"action":"enable","include_linked":false}`, invitees[0].Id))
@@ -2166,16 +2166,88 @@ func TestManageUserBatchEnablesLinkedAccounts(t *testing.T) {
 	assert.Zero(t, active, "every enabled account is exempt from the rule")
 	var audits []model.AuditLog
 	require.NoError(t, model.LOG_DB.Where("action = ?", "user.manage").Order("id").Find(&audits).Error)
-	assert.Len(t, audits, 3, "one entry per account")
+	require.Len(t, audits, 3, "one entry per account")
+	assert.Equal(t, strconv.Itoa(farmer.Id), fmt.Sprintf("%s", audits[2].Other.Op.Params["id"]), "the linked accounts come first")
 	assert.NotContains(t, linkedCounts(), farmer.Id)
 
 	// An account that is already enabled still brings its linked ones back.
 	require.NoError(t, db.Model(&other).Update("status", common.UserStatusEnabled).Error)
-	_, err = model.ReleaseInviteAbuseBan(other.Id, operator.Id)
+	_, err = model.ReleaseInviteAbuseBan(db, other.Id, operator.Id)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, linkedCounts()[other.Id])
 	_, result = performManageUserBatch(t, db, operator, fmt.Sprintf(`{"ids":[%d],"action":"enable","include_linked":true}`, other.Id))
 	assert.Equal(t, manageUserBatchResult{Unchanged: 1, LinkedChanged: 1, Failed: []manageUserBatchFailure{}}, result)
+}
+
+// A user can be the inviter of one farm and an invited user of another, and a
+// batch can name users of several farms: the listed count is what enabling
+// with include_linked enables.
+func TestManageUserBatchLinksChainsAndSeveralFarms(t *testing.T) {
+	db := setupInviteAbuseControllerTest(t)
+	initManageUserAuthz(t, db)
+	operator := createQuotaTestOperator(t, db, common.RoleAdminUser)
+	upper, upperInvitees := createInviteAbuseFarm(t, db, "upper", 0, 2)
+	middle := upperInvitees[0]
+	for i := range 3 { // middle's own farm; its ban record names upper
+		user := createInviteAbuseControllerUser(t, db, fmt.Sprintf("lower-%d", i+1), middle.Id)
+		require.NoError(t, db.Model(&user).Update("status", common.UserStatusDisabled).Error)
+		require.NoError(t, db.Create(&model.InviteAbuseBan{UserId: user.Id, InviterId: middle.Id, Kind: model.InviteAbuseKindInvitee, InviteCount: 3, CreatedAt: 1}).Error)
+	}
+	other, _ := createInviteAbuseFarm(t, db, "other", 0, 2)
+	third, _ := createInviteAbuseFarm(t, db, "third", 0, 2)
+
+	var response struct {
+		Data struct {
+			Items []struct {
+				Id             int `json:"id"`
+				LinkedBanCount int `json:"linked_ban_count"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(performInviteAbuseGet(t, "/api/user/?p=1&page_size=50"), &response))
+	for _, item := range response.Data.Items {
+		linked, err := model.LinkedInviteAbuseUserIds([]int{item.Id})
+		require.NoError(t, err)
+		assert.Len(t, linked, item.LinkedBanCount, item.Id)
+		if item.Id == middle.Id {
+			assert.Len(t, linked, 5, "upper, the other invited user of upper and its own three")
+		}
+	}
+
+	_, result := performManageUserBatch(t, db, operator, fmt.Sprintf(`{"ids":[%d,%d],"action":"enable","include_linked":true}`, other.Id, upper.Id))
+	assert.Equal(t, manageUserBatchResult{Changed: 2, LinkedChanged: 4, Failed: []manageUserBatchFailure{}}, result)
+	assert.Equal(t, common.UserStatusDisabled, inviteAbuseControllerStatus(t, db, third.Id))
+	_, result = performManageUserBatch(t, db, operator, fmt.Sprintf(`{"ids":[%d],"action":"enable","include_linked":true}`, middle.Id))
+	assert.Equal(t, manageUserBatchResult{Unchanged: 1, LinkedChanged: 3, Failed: []manageUserBatchFailure{}}, result)
+}
+
+// An account whose change fails keeps its ban record, so the same request
+// finds it again; the failure is in the audit log.
+func TestManageUserBatchFailureCanBeRepeated(t *testing.T) {
+	db := setupInviteAbuseControllerTest(t)
+	initManageUserAuthz(t, db)
+	operator := createQuotaTestOperator(t, db, common.RoleAdminUser)
+	farmer, invitees := createInviteAbuseFarm(t, db, "farmer", 0, 2)
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_user_status", func(tx *gorm.DB) {
+		if user, ok := tx.Statement.Dest.(model.User); ok && user.Status == common.UserStatusEnabled {
+			_ = tx.AddError(errors.New("database is locked"))
+		}
+	}))
+	body := fmt.Sprintf(`{"ids":[%d],"action":"enable","include_linked":true}`, invitees[0].Id)
+	_, result := performManageUserBatch(t, db, operator, body)
+	assert.Zero(t, result.Changed+result.LinkedChanged)
+	assert.Len(t, result.Failed, 3)
+	var active int64
+	require.NoError(t, db.Model(&model.InviteAbuseBan{}).Where("released_at = ?", 0).Count(&active).Error)
+	assert.EqualValues(t, 3, active)
+	var failures []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ? AND success = ?", "user.manage", false).Find(&failures).Error)
+	assert.Len(t, failures, 3)
+
+	require.NoError(t, db.Callback().Update().Remove("fail_user_status"))
+	_, result = performManageUserBatch(t, db, operator, body)
+	assert.Equal(t, manageUserBatchResult{Changed: 1, LinkedChanged: 2, Failed: []manageUserBatchFailure{}}, result)
+	assert.Equal(t, common.UserStatusEnabled, inviteAbuseControllerStatus(t, db, farmer.Id))
 }
 
 func TestManageUserBatchAuthorizesEveryAccount(t *testing.T) {
@@ -2216,6 +2288,13 @@ func TestManageUserBatchAuthorizesEveryAccount(t *testing.T) {
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, 2, result.Changed)
 	assert.ElementsMatch(t, refused, result.Failed)
+	var refusals []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ? AND success = ?", "user.manage", false).Order("id").Find(&refusals).Error)
+	statuses := make(map[string]int, len(refusals))
+	for _, refusal := range refusals {
+		statuses[fmt.Sprintf("%s", refusal.Other.Op.Params["id"])] = refusal.Status
+	}
+	assert.Equal(t, map[string]int{fmt.Sprint(operator.Id): 403, fmt.Sprint(peer.Id): 403, fmt.Sprint(root.Id): 403, fmt.Sprint(missing): 404}, statuses, "refused accounts are in the audit log")
 	for id, want := range map[int]int{first.Id: common.UserStatusDisabled, second.Id: common.UserStatusDisabled, peer.Id: common.UserStatusEnabled, root.Id: common.UserStatusEnabled, operator.Id: common.UserStatusEnabled} {
 		assert.Equal(t, want, inviteAbuseControllerStatus(t, db, id))
 	}
