@@ -71,6 +71,7 @@ const quotaSchema = z.object({
   InviteCommissionPercent: commissionPercentSchema(),
   InviteCommissionCapQuota: commissionCapSchema(),
   InviteCommissionCapScope: z.enum(['recharge', 'invitee', 'inviter']),
+  InviteCommissionSince: z.number(),
   TopUpLink: z.string(),
   quota_setting: z.object({
     enable_free_model_pre_consume: z.boolean(),

@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -133,6 +134,11 @@ func GetRedemptionById(id int) (*Redemption, error) {
 	return &redemption, err
 }
 
+// emptyRefundCodePrefix starts the name of the codes that give a user back what
+// empty responses cost ("空回退款-<username>-<time>", made by the separate
+// refund site). They are no recharge, so the inviter gets no commission.
+const emptyRefundCodePrefix = "空回退款-"
+
 func Redeem(key string, userId int) (quota int, err error) {
 	if key == "" {
 		return 0, errors.New("redemption code not provided")
@@ -176,6 +182,9 @@ func Redeem(key string, userId int) (quota int, err error) {
 		}
 		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
 			return err
+		}
+		if strings.HasPrefix(redemption.Name, emptyRefundCodePrefix) {
+			return nil
 		}
 		return recordInviteCommissionTx(tx, userId, InviteCommissionRefRedemption, redemption.Id, int64(redemption.Quota))
 	})

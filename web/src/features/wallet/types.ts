@@ -443,6 +443,11 @@ export interface SelfBonusSummary {
     commission_cap_scope: 'recharge' | 'invitee' | 'inviter'
     /** All commissions the user got so far */
     commission_earned_quota: number
+    /**
+     * Unix time; only invited users who signed up since then pay the
+     * commission. 0 = all of them
+     */
+    commission_since: number
   }
   /**
    * Expiring rewards in the wallet balance in the order they are spent, at

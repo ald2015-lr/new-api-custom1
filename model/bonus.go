@@ -206,10 +206,11 @@ type bonusAccount struct {
 	BonusSettledAt   int64
 	BonusSettledFrom int64
 	BonusSettledPaid int64
+	CreatedAt        int64
 	DeletedAt        gorm.DeletedAt
 }
 
-const bonusAccountColumns = "id, quota, aff_quota, wallet_spent_quota, wallet_used_at, bonus_spent_cursor, bonus_settled_at, bonus_settled_from, bonus_settled_paid, deleted_at"
+const bonusAccountColumns = "id, created_at, quota, aff_quota, wallet_spent_quota, wallet_used_at, bonus_spent_cursor, bonus_settled_at, bonus_settled_from, bonus_settled_paid, deleted_at"
 
 // lockBonusAccount locks the user's row (also a soft-deleted one) for the rest
 // of the transaction. On MySQL and PostgreSQL the lock holds back the user's
@@ -721,6 +722,9 @@ type BonusInviteInfo struct {
 	CommissionCapQuota    int64   `json:"commission_cap_quota"`
 	CommissionCapScope    string  `json:"commission_cap_scope"`
 	CommissionEarnedQuota int64   `json:"commission_earned_quota"`
+	// Only invited users who signed up at or after this Unix time pay the
+	// commission; 0 when that holds for everyone the user invited.
+	CommissionSince int64 `json:"commission_since"`
 }
 
 // BonusPendingInvite is an invite of the user whose inviter reward is still
@@ -803,6 +807,10 @@ func GetUserBonusSummary(userId int) (*BonusSummary, error) {
 
 	setting := operation_setting.GetCheckinSetting()
 	commission := operation_setting.GetInviteCommissionSettings()
+	commissionSince := commission.Since
+	if acct.CreatedAt >= commissionSince {
+		commissionSince = 0 // everyone the user invited signed up after them
+	}
 	walletViews, walletTotals := bonusGrantViews(walletGrants, acct.WalletUsedAt)
 	affViews, affTotals := bonusGrantViews(affGrants, acct.WalletUsedAt)
 	summary := &BonusSummary{
@@ -824,6 +832,7 @@ func GetUserBonusSummary(userId int) (*BonusSummary, error) {
 			CommissionCapQuota:    commission.CapQuota,
 			CommissionCapScope:    commission.CapScope,
 			CommissionEarnedQuota: commissionEarned,
+			CommissionSince:       commissionSince,
 		},
 		WalletGrants:   walletViews,
 		WalletTotals:   walletTotals,

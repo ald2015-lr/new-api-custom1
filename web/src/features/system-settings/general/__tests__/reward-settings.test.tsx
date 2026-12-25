@@ -84,6 +84,7 @@ const quotaDefaults = {
   InviteCommissionPercent: 5,
   InviteCommissionCapQuota: 0,
   InviteCommissionCapScope: 'recharge' as const,
+  InviteCommissionSince: 0,
   TopUpLink: '',
   quota_setting: {
     enable_free_model_pre_consume: true,
@@ -253,6 +254,50 @@ describe('invitation reward settings', () => {
       })
     )
     expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  test('the start time of the commission can be changed and cleared', async () => {
+    const start = new Date(2026, 11, 25, 18, 30, 5)
+    renderInSettingsPage(
+      <QuotaSettingsSection
+        defaultValues={{
+          ...quotaDefaults,
+          InviteCommissionSince: start.getTime() / 1000,
+        }}
+      />
+    )
+    const label = 'Only count users who signed up since'
+    expect(
+      await screen.findByRole('button', { name: `${label} 2026-12-25` })
+    ).toBeInTheDocument()
+    const time = screen.getByLabelText(`${label} Time`)
+    expect(time).toHaveValue('18:30:05')
+
+    fireEvent.change(time, { target: { value: '08:00:00' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.put).toHaveBeenLastCalledWith(
+        '/api/option/invite_commission',
+        {
+          options: {
+            InviteCommissionSince:
+              new Date(2026, 11, 25, 8, 0, 0).getTime() / 1000,
+          },
+        }
+      )
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+    expect(
+      screen.getByRole('button', { name: `${label} All invited users` })
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.put).toHaveBeenLastCalledWith(
+        '/api/option/invite_commission',
+        { options: { InviteCommissionSince: 0 } }
+      )
+    )
   })
 
   test.each(['100.01', '5.125', ''])(

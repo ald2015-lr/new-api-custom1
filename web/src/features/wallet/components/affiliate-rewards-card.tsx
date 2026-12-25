@@ -26,7 +26,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { IconBadge } from '@/components/ui/icon-badge'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
-import { formatQuota } from '@/lib/format'
+import { formatQuota, formatTimestamp } from '@/lib/format'
 
 import type { SelfBonusSummary, UserWalletData } from '../types'
 import { BonusGrantList } from './bonus-grants-card'
@@ -54,6 +54,13 @@ function getCommissionNotice(
         { percent: invite.commission_percent }
       )
     )
+    if (invite.commission_since > 0) {
+      sentences.push(
+        t('Only users who signed up since {{time}} count.', {
+          time: formatTimestamp(invite.commission_since),
+        })
+      )
+    }
     const cap = formatQuota(invite.commission_cap_quota)
     if (invite.commission_cap_quota > 0) {
       switch (invite.commission_cap_scope) {

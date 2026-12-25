@@ -101,6 +101,7 @@ function inviteInfo(
     commission_cap_quota: 0,
     commission_cap_scope: 'recharge',
     commission_earned_quota: 0,
+    commission_since: 0,
     ...overrides,
   }
 }
@@ -370,6 +371,20 @@ describe('referral card invite rewards', () => {
       summary({ invite: inviteInfo({ commission_percent: 5 }) })
     )
     expect(screen.getByText(/^You get 5% each time .+ code\.$/)).toBeVisible()
+  })
+
+  test('a commission that leaves out earlier invited users says since when', () => {
+    const since = new Date(2026, 11, 25, 18, 30, 5).getTime() / 1000
+    renderAffiliateCard(
+      summary({
+        invite: inviteInfo({ commission_percent: 5, commission_since: since }),
+      })
+    )
+    expect(
+      screen.getByText(
+        /Only users who signed up since 2026-12-25 18:30:05 count\.$/
+      )
+    ).toBeVisible()
   })
 
   test('a commission is not promised before the compliance terms are confirmed', () => {

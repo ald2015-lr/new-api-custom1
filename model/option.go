@@ -216,6 +216,7 @@ func InitOptionMap() {
 	common.OptionMap[operation_setting.InviteCommissionPercentKey] = strconv.FormatFloat(inviteCommission.Percent(), 'f', -1, 64)
 	common.OptionMap[operation_setting.InviteCommissionCapQuotaKey] = strconv.FormatInt(inviteCommission.CapQuota, 10)
 	common.OptionMap[operation_setting.InviteCommissionCapScopeKey] = inviteCommission.CapScope
+	common.OptionMap[operation_setting.InviteCommissionSinceKey] = strconv.FormatInt(inviteCommission.Since, 10)
 	common.OptionMap["InviteAbuseBanEnabled"] = strconv.FormatBool(common.InviteAbuseBanEnabled)
 	common.OptionMap["InviteAbuseBanThreshold"] = strconv.Itoa(common.InviteAbuseBanThreshold)
 	common.OptionMap["InviteAbuseBanMinRedeemQuota"] = strconv.Itoa(common.InviteAbuseBanMinRedeemQuota)
@@ -819,7 +820,7 @@ func updateOptionMap(key string, value string) (err error) {
 		common.InviteRewardExpireDays, _ = strconv.Atoi(value)
 	case "InviteRewardExpireOnlyWhenUnused":
 		common.InviteRewardExpireOnlyWhenUnused = value == "true"
-	case operation_setting.InviteCommissionPercentKey, operation_setting.InviteCommissionCapQuotaKey, operation_setting.InviteCommissionCapScopeKey:
+	case operation_setting.InviteCommissionPercentKey, operation_setting.InviteCommissionCapQuotaKey, operation_setting.InviteCommissionCapScopeKey, operation_setting.InviteCommissionSinceKey:
 		operation_setting.ApplyInviteCommissionOption(key, value)
 	case operation_setting.InviteAbuseBanEnabledKey, operation_setting.InviteAbuseBanThresholdKey,
 		operation_setting.InviteAbuseBanMinRedeemQuotaKey, operation_setting.InviteAbuseBanExemptPaidInviterKey:

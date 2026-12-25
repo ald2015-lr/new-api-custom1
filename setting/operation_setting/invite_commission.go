@@ -16,10 +16,11 @@ const (
 	InviteCommissionPercentKey  = "InviteCommissionPercent"
 	InviteCommissionCapQuotaKey = "InviteCommissionCapQuota"
 	InviteCommissionCapScopeKey = "InviteCommissionCapScope"
+	InviteCommissionSinceKey    = "InviteCommissionSince"
 )
 
 // InviteCommissionOptionKeys are the invite commission's options.
-var InviteCommissionOptionKeys = []string{InviteCommissionPercentKey, InviteCommissionCapQuotaKey, InviteCommissionCapScopeKey}
+var InviteCommissionOptionKeys = []string{InviteCommissionPercentKey, InviteCommissionCapQuotaKey, InviteCommissionCapScopeKey, InviteCommissionSinceKey}
 
 // What InviteCommissionCapQuota limits.
 const (
@@ -28,18 +29,27 @@ const (
 	InviteCommissionCapPerInviter  = "inviter"  // all commissions of one inviter
 )
 
-const inviteCommissionMaxRateBp = 10000
+const (
+	inviteCommissionMaxRateBp = 10000
+	inviteCommissionMaxSince  = 253402300799 // the end of the year 9999
+)
 
 // InviteCommissionSettings are the invite commission's options.
 type InviteCommissionSettings struct {
 	RateBp   int    // basis points of the recharge; 0 turns the commission off
 	CapQuota int64  // 0 = no cap
 	CapScope string // one of InviteCommissionCapPer*
+	// Since is a Unix time: only the recharges of invited users who signed up
+	// at or after it pay a commission. 0 = all invited users.
+	Since int64
 }
 
 var (
-	inviteCommissionMu       sync.RWMutex
-	inviteCommissionSettings = InviteCommissionSettings{RateBp: 500, CapScope: InviteCommissionCapPerRecharge}
+	inviteCommissionMu sync.RWMutex
+	// Since starts as this node's start, until the time the master node stored
+	// is loaded (model.InitInviteCommissionSince): a node that has not read it
+	// must not pay for the users invited before.
+	inviteCommissionSettings = InviteCommissionSettings{RateBp: 500, CapScope: InviteCommissionCapPerRecharge, Since: common.GetTimestamp()}
 )
 
 // GetInviteCommissionSettings returns this node's invite commission options.
@@ -92,6 +102,11 @@ func validateInviteCommissionOption(key string, value string) error {
 		if value != InviteCommissionCapPerRecharge && value != InviteCommissionCapPerInvitee && value != InviteCommissionCapPerInviter {
 			return common.NewMessage("Invalid commission cap scope")
 		}
+	case InviteCommissionSinceKey:
+		since, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || since < 0 || since > inviteCommissionMaxSince {
+			return common.NewMessage("Invalid commission start time")
+		}
 	}
 	return nil
 }
@@ -113,5 +128,7 @@ func ApplyInviteCommissionOption(key string, value string) {
 		inviteCommissionSettings.CapQuota, _ = strconv.ParseInt(value, 10, 64)
 	case InviteCommissionCapScopeKey:
 		inviteCommissionSettings.CapScope = value
+	case InviteCommissionSinceKey:
+		inviteCommissionSettings.Since, _ = strconv.ParseInt(value, 10, 64)
 	}
 }

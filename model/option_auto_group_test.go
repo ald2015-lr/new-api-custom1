@@ -284,6 +284,7 @@ func TestValidateOptionValueBonusSettings(t *testing.T) {
 		"InviteCommissionPercent":                 {"", "-1", "100.01", "NaN", "Inf", "five", "5.125"},
 		"InviteCommissionCapQuota":                {"", "-1", "1.5", fmt.Sprint(int64(common.MaxWalletQuota) + 1)},
 		"InviteCommissionCapScope":                {"", "Recharge", "user"},
+		"InviteCommissionSince":                   {"", "-1", "1.5", "2026-12-25", "253402300800"},
 	}
 	for key, values := range invalid {
 		for _, value := range values {
@@ -305,6 +306,7 @@ func TestValidateOptionValueBonusSettings(t *testing.T) {
 		"InviteCommissionPercent":                 {"0", "5", "7.25", "0.07", "100"},
 		"InviteCommissionCapQuota":                {"0", "500000", fmt.Sprint(int64(common.MaxWalletQuota))},
 		"InviteCommissionCapScope":                {"recharge", "invitee", "inviter"},
+		"InviteCommissionSince":                   {"0", "1798195280", "253402300799"},
 	}
 	for key, values := range valid {
 		for _, value := range values {
@@ -350,6 +352,7 @@ func TestBonusOptionsApplyWhenSaved(t *testing.T) {
 		"InviteCommissionPercent":                 "7.25",
 		"InviteCommissionCapQuota":                "750000",
 		"InviteCommissionCapScope":                "inviter",
+		"InviteCommissionSince":                   "1798195280",
 	} {
 		require.NoError(t, updateOptionMap(key, value))
 	}
@@ -359,7 +362,7 @@ func TestBonusOptionsApplyWhenSaved(t *testing.T) {
 	assert.True(t, common.InviteRewardExpireOnlyWhenUnused)
 	assert.True(t, common.InviteAbuseBanEnabled)
 	assert.Equal(t, InviteAbuseSettings{Threshold: 8, MinRedeemQuota: 250000, ExemptPaidInviter: false}, CurrentInviteAbuseSettings())
-	wantCommission := operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 750_000, CapScope: operation_setting.InviteCommissionCapPerInviter}
+	wantCommission := operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 750_000, CapScope: operation_setting.InviteCommissionCapPerInviter, Since: 1798195280}
 	assert.Equal(t, wantCommission, operation_setting.GetInviteCommissionSettings())
 	assert.Equal(t, 7.25, operation_setting.GetInviteCommissionSettings().Percent())
 	require.NoError(t, updateOptionMap("InviteCommissionPercent", "500"))

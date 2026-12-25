@@ -892,7 +892,8 @@ func TestUserBonusSummaryPreviewsUnsettledUsage(t *testing.T) {
 	require.NoError(t, DB.Create(&InviteReward{InviteeId: inviteeOnly.Id, InviterId: user.Id, InviterQuota: 0, InviteeQuota: 100_000, Status: InviteRewardStatusPending, CreatedAt: created}).Error)
 	require.NoError(t, DB.Create(&InviteReward{InviteeId: user.Id, InviterId: inviter.Id, InviterQuota: 250_000, InviteeQuota: 100_000, Status: InviteRewardStatusPending, CreatedAt: created}).Error)
 	seedUsedRedemption(t, user.Id, 1_000_000)
-	operation_setting.SetInviteCommissionSettings(operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 750_000, CapScope: operation_setting.InviteCommissionCapPerInvitee})
+	operation_setting.SetInviteCommissionSettings(operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 750_000, CapScope: operation_setting.InviteCommissionCapPerInvitee, Since: 1})
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Update("created_at", nil).Error)
 	for i, quota := range []int64{36_250, 13_750} {
 		require.NoError(t, DB.Create(&InviteCommission{InviterId: user.Id, InviteeId: invitee.Id, RefType: InviteCommissionRefTopUp, RefId: i + 1, BaseQuota: 500_000, RateBp: 725, Quota: quota, Status: InviteCommissionStatusGranted, CreatedAt: created, GrantedAt: created}).Error)
 	}
@@ -904,6 +905,7 @@ func TestUserBonusSummaryPreviewsUnsettledUsage(t *testing.T) {
 	assert.EqualValues(t, 750_000, summary.Invite.CommissionCapQuota)
 	assert.Equal(t, operation_setting.InviteCommissionCapPerInvitee, summary.Invite.CommissionCapScope)
 	assert.EqualValues(t, 50_000, summary.Invite.CommissionEarnedQuota)
+	assert.EqualValues(t, 1, summary.Invite.CommissionSince, "some of the user's invited users may have signed up earlier")
 	assert.EqualValues(t, 1_000_000, summary.RechargedQuota)
 	assert.True(t, summary.Checkin.IsPaidUser)
 	assert.True(t, summary.Checkin.ExpireOnlyWhenUnused)
