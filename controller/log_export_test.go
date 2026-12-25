@@ -474,3 +474,23 @@ func TestLogAnswersCarryRejectTextsOnlyWhenSet(t *testing.T) {
 		assert.NotContains(t, fmt.Sprint(status), "custom label")
 	}
 }
+
+func TestLogSearchThatTookTooLongIsNotAskedAgain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, test := range []struct {
+		err    error
+		status int
+	}{
+		{model.ErrLogSearchTooLong, http.StatusBadRequest},
+		{common.NewMessage("Failed to query logs"), http.StatusOK},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		answerLogPageError(c, test.err)
+		assert.Equal(t, test.status, recorder.Code)
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+		assert.Equal(t, false, body["success"])
+		assert.Equal(t, test.err.Error(), body["message_key"])
+	}
+}

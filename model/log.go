@@ -66,13 +66,16 @@ func logPageColumns(columns string, hint string) string {
 	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) %s */ %s", logPageTimeout.Milliseconds(), hint, columns)
 }
 
-// logPageError tells the user what to do about a search that took too long. For
-// any other err it returns fallback.
+// ErrLogSearchTooLong reports that a log page or its statistics hit
+// logPageTimeout. Asking again would take as long.
+var ErrLogSearchTooLong = common.NewMessage("Searching the logs took too long. Choose a shorter period.")
+
+// logPageError returns ErrLogSearchTooLong when err means that, else fallback.
 func logPageError(err error, fallback error) error {
 	const queryTimeout = 3024
 	var mysqlErr *mysql.MySQLError
 	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &mysqlErr) && mysqlErr.Number == queryTimeout {
-		return common.NewMessage("Searching the logs took too long. Choose a shorter period.")
+		return ErrLogSearchTooLong
 	}
 	return fallback
 }

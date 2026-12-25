@@ -42,13 +42,19 @@ func TestBuildLargeLogIndexes(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{"idx_logs_user_empty", "idx_logs_user_usage"}, plan.Missing)
 			var built, waited []string
+			started := func(name string) { built = append(built, name) }
 			waiting := func(query string, _ time.Duration) { waited = append(waited, query) }
 			if dialect == "mysql" {
 				// Every query of the logs would wait behind a build that begins now.
 				go db.Exec("SELECT SLEEP(5) FROM (SELECT COUNT(*) FROM logs) AS counted")
 				time.Sleep(3500 * time.Millisecond)
+				patience := logIndexPatience
+				logIndexPatience = 0
+				err = BuildLargeLogIndexes(started, progress, waiting)
+				logIndexPatience = patience
+				assert.ErrorContains(t, err, "SLEEP(5)")
+				built = nil
 			}
-			started := func(name string) { built = append(built, name) }
 			require.NoError(t, BuildLargeLogIndexes(started, progress, waiting))
 			assert.Equal(t, plan.Missing, built)
 			assert.Equal(t, dialect == "mysql", len(waited) > 0)
@@ -88,11 +94,10 @@ func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
 	assert.Equal(t, 20_000, stat.Quota)
 
 	logPageTimeout = time.Millisecond
-	const tooLong = "Searching the logs took too long. Choose a shorter period."
 	_, _, _, err = GetAllLogs(filter, 0, 10)
-	assert.EqualError(t, err, tooLong)
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 	_, _, _, err = GetUserLogs(1, filter, 0, 10)
-	assert.EqualError(t, err, tooLong)
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 	_, err = SumUsedQuota(1, 0, 0, 0, "%other%", "", "", 0, "")
-	assert.EqualError(t, err, tooLong)
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 }

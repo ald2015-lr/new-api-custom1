@@ -120,6 +120,37 @@ func buildLogIndex(name string, columns string, waiting func(query string, elaps
 	}
 }
 
+// logIndexPatience is how long an index build waits for the queries that use the
+// logs before it gives up. Tests lower it.
+var logIndexPatience = 10 * time.Minute
+
+// waitForLogQueries returns when no query has been using the logs for some
+// seconds. It fails when that takes longer than logIndexPatience.
+func waitForLogQueries(db *gorm.DB, waiting func(query string, elapsed time.Duration)) error {
+	const longQuery = 3 // seconds
+	begin := time.Now()
+	for {
+		var long struct {
+			Time int64
+			Info string
+		}
+		if err := db.Raw("SELECT time, LEFT(info, 200) AS info FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID() AND command <> 'Sleep' AND time >= ? AND info LIKE '%logs%' ORDER BY time DESC LIMIT 1", longQuery).Scan(&long).Error; err != nil {
+			return err
+		}
+		if long.Info == "" {
+			return nil
+		}
+		if strings.HasPrefix(long.Info, "CREATE INDEX") {
+			// Another run, or one that lost its connection, takes its time.
+			begin = time.Now()
+		} else if time.Since(begin) > logIndexPatience {
+			return errors.New(common.LogText("a query has been using the usage logs for %d seconds: %s", long.Time, long.Info))
+		}
+		waiting(long.Info, time.Duration(long.Time)*time.Second)
+		time.Sleep(3 * time.Second)
+	}
+}
+
 // buildMySQLLogIndex runs statement, which only locks the logs for a moment
 // when it begins and ends. While it waits for that lock behind a long query,
 // every other query of the logs waits behind it, also the writes. So it waits
@@ -127,30 +158,10 @@ func buildLogIndex(name string, columns string, waiting func(query string, elaps
 // all the same. MySQL goes on with the statement when the connection is lost, or
 // this program stopped.
 func buildMySQLLogIndex(db *gorm.DB, name string, statement string, waiting func(query string, elapsed time.Duration)) error {
-	const (
-		lockWaitTimeout = 1205
-		longQuery       = 3 // seconds
-		patience        = 10 * time.Minute
-	)
-	begin := time.Now()
+	const lockWaitTimeout = 1205
 	for attempt := 1; ; attempt++ {
-		for {
-			var long struct {
-				Time int64
-				Info string
-			}
-			if err := db.Raw("SELECT time, LEFT(info, 200) AS info FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID() AND command <> 'Sleep' AND time >= ? AND info LIKE '%logs%' ORDER BY time DESC LIMIT 1", longQuery).Scan(&long).Error; err != nil {
-				return err
-			}
-			if long.Info == "" {
-				break
-			}
-			// Another run, or one that lost its connection, takes its time.
-			if !strings.HasPrefix(long.Info, "CREATE INDEX") && time.Since(begin) > patience {
-				return errors.New(common.LogText("a query has been using the usage logs for %d seconds: %s", long.Time, long.Info))
-			}
-			waiting(long.Info, time.Duration(long.Time)*time.Second)
-			time.Sleep(3 * time.Second)
+		if err := waitForLogQueries(db, waiting); err != nil {
+			return err
 		}
 		if exists, err := hasLogIndex(name); err != nil || exists {
 			return err
