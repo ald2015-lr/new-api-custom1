@@ -157,6 +157,8 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 		middleware.SystemPerformanceCheck(),
 		middleware.ModelRequestRateLimit(),
 		middleware.PrepareTaskPluginRoute(),
+		// Queries end in PrepareTaskPluginRoute, so only submissions count.
+		middleware.TokenRateLimit(),
 		middleware.Distribute(),
 		middleware.PerModelRequestRateLimit(),
 		controller.RelayTask,

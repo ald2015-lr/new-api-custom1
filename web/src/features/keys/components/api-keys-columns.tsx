@@ -107,7 +107,17 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         accessorKey: 'name',
         header: t('Name'),
         cell: ({ row }) => (
-          <span className='font-medium'>{row.getValue('name')}</span>
+          <div className='flex min-w-0 flex-col'>
+            <span className='font-medium'>{row.getValue('name')}</span>
+            {row.original.rate_limit_count > 0 && (
+              <span className='text-muted-foreground text-xs font-normal'>
+                {t('{{max}} request(s) / {{minutes}} min', {
+                  max: row.original.rate_limit_count,
+                  minutes: row.original.rate_limit_minutes,
+                })}
+              </span>
+            )}
+          </div>
         ),
         size: 180,
         meta: { mobileTitle: true },

@@ -36,9 +36,47 @@ type Token struct {
 	// (common.TokenNovelAIAnlas*): "" follows the site default
 	// (novelai_pricing.free_only), "free_only" uses NovelAI's free allowance
 	// only, "allow_anlas" allows Anlas.
-	NovelAIAnlas   string `json:"novelai_anlas" gorm:"column:novelai_anlas;type:varchar(16);not null;default:''"`
-	CacheExpiresAt int64  `json:"-" gorm:"-"`
-	CacheMAC       string `json:"-" gorm:"-"`
+	NovelAIAnlas string `json:"novelai_anlas" gorm:"column:novelai_anlas;type:varchar(16);not null;default:''"`
+	// The owner's own limit on this token: at most RateLimitCount model
+	// requests in any RateLimitMinutes minutes. A count of 0 means no limit;
+	// change both through SetRateLimit.
+	RateLimitCount   int    `json:"rate_limit_count" gorm:"not null;default:0"`
+	RateLimitMinutes int    `json:"rate_limit_minutes" gorm:"not null;default:0"`
+	CacheExpiresAt   int64  `json:"-" gorm:"-"`
+	CacheMAC         string `json:"-" gorm:"-"`
+}
+
+// The bounds of a token's rate limit. The limiter keeps the time of every
+// request in the window, so the count bounds what one token can take up.
+const (
+	MaxTokenRateLimitCount   = 10000
+	MaxTokenRateLimitMinutes = 24 * 60
+)
+
+// SetRateLimit changes the token's rate limit; a nil value keeps the stored
+// one. A count of 0 removes the limit, and a count without a window counts per
+// minute. A limit out of bounds is refused and changes nothing.
+func (token *Token) SetRateLimit(count *int, minutes *int) error {
+	newCount, newMinutes := token.RateLimitCount, token.RateLimitMinutes
+	if count != nil {
+		newCount = *count
+	}
+	if minutes != nil {
+		newMinutes = *minutes
+	} else if newMinutes == 0 {
+		newMinutes = 1
+	}
+	if newCount == 0 {
+		token.RateLimitCount, token.RateLimitMinutes = 0, 0
+		return nil
+	}
+	if newCount < 0 || newCount > MaxTokenRateLimitCount || newMinutes < 1 || newMinutes > MaxTokenRateLimitMinutes {
+		return common.NewMessage("The rate limit must be 1 to {{max}} requests in 1 to {{minutes}} minutes", map[string]any{
+			"max": MaxTokenRateLimitCount, "minutes": MaxTokenRateLimitMinutes,
+		})
+	}
+	token.RateLimitCount, token.RateLimitMinutes = newCount, newMinutes
+	return nil
 }
 
 func (token *Token) GetAutoGroups() ([]string, error) {
@@ -323,7 +361,7 @@ func (token *Token) Update() (err error) {
 	}
 	return DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
 		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry", "auto_groups",
-		"allow_user_quota_query", "novelai_anlas").Updates(token).Error
+		"allow_user_quota_query", "novelai_anlas", "rate_limit_count", "rate_limit_minutes").Updates(token).Error
 }
 
 func (token *Token) SelectUpdate() (err error) {

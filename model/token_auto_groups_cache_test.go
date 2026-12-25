@@ -61,6 +61,22 @@ func TestTokenNovelAIAnlasRoundTripsThroughRedisHashCache(t *testing.T) {
 	assert.ErrorContains(t, err, "integrity")
 }
 
+// The owner's rate limit survives the Redis token cache, and a cached hash
+// without it (written before the columns existed, or altered) is not trusted,
+// so a stale cache never lifts the limit.
+func TestTokenRateLimitRoundTripsThroughRedisHashCache(t *testing.T) {
+	server := useUserCacheMiniRedis(t)
+	token := Token{Id: 45, UserId: 7, Key: "token-rate-limit-cache-key", Name: "rate-limit-cache", RateLimitCount: 3, RateLimitMinutes: 10}
+	require.NoError(t, cacheSetTokenForTest(token))
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, [2]int{3, 10}, [2]int{cached.RateLimitCount, cached.RateLimitMinutes})
+
+	server.HDel(getTokenCacheKey(token.Key), "RateLimitCount")
+	_, err = cacheGetTokenByKey(token.Key)
+	assert.ErrorContains(t, err, "integrity")
+}
+
 func TestTokenUpdateSynchronouslyNarrowsPreheatedAutoGroupsCache(t *testing.T) {
 	truncateTables(t)
 	useUserCacheMiniRedis(t)

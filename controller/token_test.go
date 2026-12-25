@@ -432,6 +432,9 @@ func runTokenMigrationCompatibilityTest(t *testing.T, db *gorm.DB, dialect strin
 	require.True(t, db.Migrator().HasColumn(&model.Token{}, "novelai_anlas"))
 	assert.Equal(t, common.TokenNovelAIAnlasSite, migratedToken.NovelAIAnlas, "tokens created before the upgrade follow the site default")
 	assert.Equal(t, [3]string{"varchar(16)", "not null", ""}, getTokenNovelAIAnlasColumn(t, db, dialect))
+	require.True(t, db.Migrator().HasColumn(&model.Token{}, "rate_limit_count"))
+	require.True(t, db.Migrator().HasColumn(&model.Token{}, "rate_limit_minutes"))
+	assert.Equal(t, [2]int{}, [2]int{migratedToken.RateLimitCount, migratedToken.RateLimitMinutes}, "tokens created before the upgrade have no rate limit")
 	// A second start migrates nothing more and keeps the column as it is.
 	migrateTokenControllerTestDB(t, db)
 	assert.Equal(t, [3]string{"varchar(16)", "not null", ""}, getTokenNovelAIAnlasColumn(t, db, dialect))
@@ -788,6 +791,72 @@ func TestTokenNovelAIAnlasOnCreateAndUpdate(t *testing.T) {
 		require.NotNil(t, page.Items[0].NovelAIAnlas)
 		assert.Equal(t, common.TokenNovelAIAnlasAllow, *page.Items[0].NovelAIAnlas)
 	})
+}
+
+// The owner's rate limit is saved on create and update: absent on create means
+// no limit, absent on update (older clients and scripts) keeps the stored one,
+// 0 requests removes it, and a limit out of bounds saves nothing.
+func TestTokenRateLimitOnCreateAndUpdate(t *testing.T) {
+	limits := func(token model.Token) [2]int { return [2]int{token.RateLimitCount, token.RateLimitMinutes} }
+	for _, tc := range []struct {
+		name   string
+		stored *[2]int // nil creates the token through the API
+		fields map[string]any
+		want   [2]int
+		error  bool
+	}{
+		{name: "create without a limit"},
+		{name: "create with one request per minute", fields: map[string]any{"rate_limit_count": 1, "rate_limit_minutes": 1}, want: [2]int{1, 1}},
+		{name: "create with a count only counts per minute", fields: map[string]any{"rate_limit_count": 5}, want: [2]int{5, 1}},
+		{name: "create with the largest limit", fields: map[string]any{"rate_limit_count": 10000, "rate_limit_minutes": 1440}, want: [2]int{10000, 1440}},
+		{name: "create with a negative count", fields: map[string]any{"rate_limit_count": -1, "rate_limit_minutes": 1}, error: true},
+		{name: "create with too many requests", fields: map[string]any{"rate_limit_count": 10001, "rate_limit_minutes": 1}, error: true},
+		{name: "create with no window", fields: map[string]any{"rate_limit_count": 1, "rate_limit_minutes": 0}, error: true},
+		{name: "create with too long a window", fields: map[string]any{"rate_limit_count": 1, "rate_limit_minutes": 1441}, error: true},
+		{name: "update without the fields keeps the limit", stored: &[2]int{3, 10}, want: [2]int{3, 10}},
+		{name: "update of the count keeps the window", stored: &[2]int{3, 10}, fields: map[string]any{"rate_limit_count": 7}, want: [2]int{7, 10}},
+		{name: "update to no limit", stored: &[2]int{3, 10}, fields: map[string]any{"rate_limit_count": 0, "rate_limit_minutes": 10}},
+		{name: "update out of bounds keeps the limit", stored: &[2]int{3, 10}, fields: map[string]any{"rate_limit_count": 3, "rate_limit_minutes": -1}, want: [2]int{3, 10}, error: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTokenControllerTestDB(t)
+			body := map[string]any{"name": "rate-limit", "expired_time": -1, "unlimited_quota": true, "status": common.TokenStatusEnabled}
+			maps.Copy(body, tc.fields)
+			var recorder *httptest.ResponseRecorder
+			if tc.stored == nil {
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+				AddToken(ctx)
+			} else {
+				token := seedToken(t, db, 1, "rate-limit", "rate-limit-key")
+				require.NoError(t, db.Model(token).Updates(map[string]any{"rate_limit_count": tc.stored[0], "rate_limit_minutes": tc.stored[1]}).Error)
+				body["id"] = token.Id
+				var ctx *gin.Context
+				ctx, recorder = newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
+				UpdateToken(ctx)
+			}
+			response := decodeAPIResponse(t, recorder)
+			var saved []model.Token
+			require.NoError(t, db.Where("name = ?", "rate-limit").Find(&saved).Error)
+			if tc.error {
+				assert.False(t, response.Success)
+				assert.Equal(t, "The rate limit must be 1 to 10000 requests in 1 to 1440 minutes", response.Message)
+				if tc.stored == nil {
+					assert.Empty(t, saved, "nothing created")
+					return
+				}
+			} else {
+				require.True(t, response.Success, response.Message)
+			}
+			require.Len(t, saved, 1)
+			assert.Equal(t, tc.want, limits(saved[0]))
+			if tc.stored != nil && !tc.error {
+				var returned model.Token
+				require.NoError(t, common.Unmarshal(response.Data, &returned))
+				assert.Equal(t, tc.want, limits(returned))
+			}
+		})
+	}
 }
 
 func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {

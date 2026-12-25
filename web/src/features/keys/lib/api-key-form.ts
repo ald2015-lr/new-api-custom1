@@ -34,6 +34,14 @@ import type { ApiKey, ApiKeyFormData } from '../types'
  */
 const NOVELAI_ANLAS_CHOICES = ['site', 'free_only', 'allow_anlas'] as const
 
+// The bounds of an API key's rate limit, as the server has them (model/token.go).
+export const MAX_RATE_LIMIT_COUNT = 10000
+export const MAX_RATE_LIMIT_MINUTES = 24 * 60
+
+function isWholeNumberUpTo(value: number | undefined, max: number): boolean {
+  return Number.isInteger(value) && Number(value) >= 1 && Number(value) <= max
+}
+
 export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
   const autoGroupLimit =
     Number.isInteger(maxAutoGroups) && maxAutoGroups > 0 ? maxAutoGroups : 5
@@ -48,6 +56,9 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       allow_ips: z.string().optional(),
       allow_user_quota_query: z.boolean(),
       novelai_anlas: z.enum(NOVELAI_ANLAS_CHOICES),
+      // Empty or 0 requests: no rate limit, whatever the minutes say.
+      rate_limit_count: z.number().optional(),
+      rate_limit_minutes: z.number().optional(),
       group: z.string().optional(),
       auto_groups_mode: z.enum(['inherit', 'custom']),
       auto_groups: z.array(z.string()),
@@ -88,6 +99,25 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
         }
       }
 
+      if (data.rate_limit_count) {
+        const message = t(
+          'The rate limit must be 1 to {{max}} requests in 1 to {{minutes}} minutes',
+          { max: MAX_RATE_LIMIT_COUNT, minutes: MAX_RATE_LIMIT_MINUTES }
+        )
+        if (!isWholeNumberUpTo(data.rate_limit_count, MAX_RATE_LIMIT_COUNT)) {
+          ctx.addIssue({ code: 'custom', path: ['rate_limit_count'], message })
+        }
+        if (
+          !isWholeNumberUpTo(data.rate_limit_minutes, MAX_RATE_LIMIT_MINUTES)
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['rate_limit_minutes'],
+            message,
+          })
+        }
+      }
+
       if (data.unlimited_quota) {
         return
       }
@@ -120,6 +150,8 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   allow_ips: '',
   allow_user_quota_query: true,
   novelai_anlas: 'site',
+  rate_limit_count: undefined,
+  rate_limit_minutes: 1,
   group: DEFAULT_GROUP,
   auto_groups_mode: 'inherit',
   auto_groups: [],
@@ -163,6 +195,10 @@ export function transformFormDataToPayload(
     allow_ips: data.allow_ips || '',
     allow_user_quota_query: data.allow_user_quota_query,
     novelai_anlas: data.novelai_anlas === 'site' ? '' : data.novelai_anlas,
+    rate_limit_count: data.rate_limit_count || 0,
+    rate_limit_minutes: data.rate_limit_count
+      ? data.rate_limit_minutes || 0
+      : 0,
     group: data.group || '',
     auto_groups:
       data.group === 'auto' && data.auto_groups_mode === 'custom'
@@ -205,6 +241,8 @@ export function transformApiKeyToFormDefaults(
       apiKey.novelai_anlas === 'allow_anlas'
         ? apiKey.novelai_anlas
         : 'site',
+    rate_limit_count: apiKey.rate_limit_count || undefined,
+    rate_limit_minutes: apiKey.rate_limit_minutes || 1,
     group: apiKey.group || DEFAULT_GROUP,
     auto_groups_mode: autoGroupsMode,
     auto_groups: autoGroups,

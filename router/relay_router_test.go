@@ -237,6 +237,67 @@ func TestRelayRoutesApplyThePerModelRateLimitAfterDistribute(t *testing.T) {
 	}
 }
 
+// Every route that submits a model request counts against the rate limit of
+// the API key, before a channel is chosen (there is none here), and reads
+// with the used-up key still answer.
+func TestSubmitRoutesApplyTheTokenRateLimit(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Midjourney{}))
+	require.NoError(t, i18n.Init())
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetVideoRouter(engine)
+	SetTaskRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	id := 6400000 + int(relayRouterTestUsers.Add(1))
+	require.NoError(t, model.DB.Create(&model.User{Id: id, Username: fmt.Sprintf("tokenlimit%d", id), Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}).Error)
+	send := func(method, path, key string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		body := ""
+		if method == http.MethodPost {
+			body = `{"model":"unrouted-model","prompt":"hi","input":"hi"}`
+		}
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+key)
+		request.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(recorder, request)
+		return recorder
+	}
+	for i, route := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/chat/completions"},
+		{http.MethodPost, "/v1/messages"},
+		{http.MethodPost, "/v1/responses"},
+		{http.MethodPost, "/v1/embeddings"},
+		{http.MethodPost, "/v1/images/generations"},
+		{http.MethodPost, "/v1/images/edits"},
+		{http.MethodPost, "/v1beta/models/unrouted-model:generateContent"},
+		{http.MethodGet, "/v1/realtime?model=unrouted-model"},
+		{http.MethodPost, "/ai/generate-image"},
+		{http.MethodPost, "/v1/ai/generate-image"},
+		{http.MethodPost, "/mj/submit/imagine"},
+		{http.MethodPost, "/fast/mj/submit/imagine"},
+		{http.MethodPost, "/mj/insight-face/swap"},
+		{http.MethodPost, "/v1/video/generations"},
+		{http.MethodPost, "/v1/videos"},
+		{http.MethodPost, "/v1/videos/task_1/remix"},
+		{http.MethodPost, "/v1/tasks/suno"},
+	} {
+		t.Run(route.method+" "+route.path, func(t *testing.T) {
+			key := fmt.Sprintf("tokenlimit%dx%dkey", id, i)
+			require.NoError(t, model.DB.Create(&model.Token{UserId: id, Key: key, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, RateLimitCount: 1, RateLimitMinutes: 1}).Error)
+			first := send(route.method, route.path, key)
+			require.NotEqual(t, http.StatusTooManyRequests, first.Code, first.Body.String())
+			second := send(route.method, route.path, key)
+			require.Equal(t, http.StatusTooManyRequests, second.Code, second.Body.String())
+			assert.Contains(t, second.Body.String(), "at most 1 request(s) in 1 minute(s)")
+			assert.NotEmpty(t, second.Header().Get("Retry-After"))
+			for _, read := range []string{"/v1/models", "/mj/task/1/fetch", "/v1/video/generations/task_1", "/v1/tasks/task_1"} {
+				assert.NotEqual(t, http.StatusTooManyRequests, send(http.MethodGet, read, key).Code, read)
+			}
+		})
+	}
+}
+
 // legacyNovelAIPrices turns the NovelAI price table off for a test of the
 // model prices: nai-diffusion-* models are billed by their own price (per
 // call, ratio or expression), exactly as before the table, and no account is

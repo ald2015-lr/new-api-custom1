@@ -53,6 +53,8 @@ const baseApiKey: ApiKey = {
   allow_ips: '',
   allow_user_quota_query: false,
   novelai_anlas: '',
+  rate_limit_count: 0,
+  rate_limit_minutes: 0,
 }
 
 describe('API key Auto group form mapping', () => {

@@ -21,6 +21,7 @@ const (
 
 	MsgRateLimitReached           = "rate_limit.reached"
 	MsgRateLimitTotalReached      = "rate_limit.total_reached"
+	MsgTokenRateLimitReached      = "rate_limit.token_reached"
 	MsgModelRateLimitReached      = "rate_limit.model_reached"
 	MsgModelRateLimitTotalReached = "rate_limit.model_total_reached"
 	// Prefix and suffix rules, which name the requested model and the rule's

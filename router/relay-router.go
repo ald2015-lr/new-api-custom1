@@ -95,7 +95,7 @@ func SetRelayRouter(router *gin.Engine) {
 		// response.create event; each event runs the ordinary request limiter.
 		relayV1Router.GET("/responses", controller.ResponsesWebSocket)
 	}
-	relayV1Router.Use(middleware.ModelRequestRateLimit())
+	relayV1Router.Use(middleware.TokenRateLimit(), middleware.ModelRequestRateLimit())
 	{
 		// WebSocket 路由（统一到 Relay）
 		wsRouter := relayV1Router.Group("")
@@ -207,7 +207,7 @@ func SetRelayRouter(router *gin.Engine) {
 	novelAIRouter.Use(middleware.RouteTag("relay"))
 	novelAIRouter.Use(middleware.SystemPerformanceCheck())
 	novelAIRouter.Use(middleware.TokenAuth())
-	novelAIRouter.Use(middleware.ModelRequestRateLimit())
+	novelAIRouter.Use(middleware.TokenRateLimit(), middleware.ModelRequestRateLimit())
 	novelAIRouter.Use(middleware.Distribute(), middleware.PerModelRequestRateLimit())
 	registerNovelAIImageRoutes(novelAIRouter)
 
@@ -243,7 +243,7 @@ func SetRelayRouter(router *gin.Engine) {
 	relayGeminiRouter.Use(middleware.RouteTag("relay"))
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
 	relayGeminiRouter.Use(middleware.TokenAuth())
-	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
+	relayGeminiRouter.Use(middleware.TokenRateLimit(), middleware.ModelRequestRateLimit())
 	relayGeminiRouter.Use(middleware.Distribute())
 	relayGeminiRouter.Use(middleware.PerModelRequestRateLimit())
 	{
@@ -264,23 +264,27 @@ func registerNovelAIImageRoutes(group *gin.RouterGroup) {
 
 func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {
 	relayMjRouter.GET("/image/:id", relay.RelayMidjourneyImage)
-	relayMjRouter.Use(middleware.NoSharedCache(), middleware.TokenAuth(), middleware.Distribute())
+	relayMjRouter.Use(middleware.NoSharedCache(), middleware.TokenAuth())
+	taskReadRouter := relayMjRouter.Group("", middleware.Distribute())
 	{
-		relayMjRouter.POST("/submit/action", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/shorten", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/modal", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/imagine", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/change", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/simple-change", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/describe", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/blend", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/edits", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/video", controller.RelayMidjourney)
-		//relayMjRouter.POST("/notify", controller.RelayMidjourney)
-		relayMjRouter.GET("/task/:id/fetch", controller.RelayMidjourney)
-		relayMjRouter.GET("/task/:id/image-seed", controller.RelayMidjourney)
-		relayMjRouter.POST("/task/list-by-condition", controller.RelayMidjourney)
-		relayMjRouter.POST("/insight-face/swap", controller.RelayMidjourney)
-		relayMjRouter.POST("/submit/upload-discord-images", controller.RelayMidjourney)
+		taskReadRouter.GET("/task/:id/fetch", controller.RelayMidjourney)
+		taskReadRouter.GET("/task/:id/image-seed", controller.RelayMidjourney)
+		taskReadRouter.POST("/task/list-by-condition", controller.RelayMidjourney)
+	}
+	submitRouter := relayMjRouter.Group("", middleware.TokenRateLimit(), middleware.Distribute())
+	{
+		submitRouter.POST("/submit/action", controller.RelayMidjourney)
+		submitRouter.POST("/submit/shorten", controller.RelayMidjourney)
+		submitRouter.POST("/submit/modal", controller.RelayMidjourney)
+		submitRouter.POST("/submit/imagine", controller.RelayMidjourney)
+		submitRouter.POST("/submit/change", controller.RelayMidjourney)
+		submitRouter.POST("/submit/simple-change", controller.RelayMidjourney)
+		submitRouter.POST("/submit/describe", controller.RelayMidjourney)
+		submitRouter.POST("/submit/blend", controller.RelayMidjourney)
+		submitRouter.POST("/submit/edits", controller.RelayMidjourney)
+		submitRouter.POST("/submit/video", controller.RelayMidjourney)
+		//submitRouter.POST("/notify", controller.RelayMidjourney)
+		submitRouter.POST("/insight-face/swap", controller.RelayMidjourney)
+		submitRouter.POST("/submit/upload-discord-images", controller.RelayMidjourney)
 	}
 }
