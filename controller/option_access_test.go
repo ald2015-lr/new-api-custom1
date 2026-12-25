@@ -280,9 +280,8 @@ func TestUpdateInviteCommissionOptions(t *testing.T) {
 	put := func(options string, userID int) string {
 		return optionRequest(UpdateInviteCommissionOptions, http.MethodPut, "/api/option/invite_commission", `{"options":`+options+`}`, userID, common.RoleAdminUser).Body.String()
 	}
-	defaults := operation_setting.GetInviteCommissionSettings()
-	require.Positive(t, defaults.Since, "users invited before the first start pay nothing")
-	require.Equal(t, operation_setting.InviteCommissionSettings{RateBp: 500, CapScope: operation_setting.InviteCommissionCapPerRecharge, Since: defaults.Since}, defaults)
+	defaults := operation_setting.InviteCommissionSettings{RateBp: 500, CapScope: operation_setting.InviteCommissionCapPerRecharge, Since: operation_setting.InviteCommissionDefaultSince}
+	require.Equal(t, defaults, operation_setting.GetInviteCommissionSettings())
 
 	all := `{"InviteCommissionPercent":7.25,"InviteCommissionCapQuota":500000,"InviteCommissionCapScope":"invitee","InviteCommissionSince":1798195280}`
 	assert.Contains(t, put(all, optionTestDeputy), `"message_key":"Unauthorized, insufficient privileges"`)

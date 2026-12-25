@@ -2,14 +2,12 @@ package model
 
 import (
 	"errors"
-	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -60,15 +58,6 @@ func (InviteCommission) TableName() string {
 func (commission *InviteCommission) uncappedQuota() int64 {
 	rateBp := int64(commission.RateBp)
 	return commission.BaseQuota/10000*rateBp + commission.BaseQuota%10000*rateBp/10000
-}
-
-// InitInviteCommissionSince stores the time of the first start with this
-// setting as the one from which newly invited users pay a commission, so the
-// users invited before do not. A stored value, 0 (all invited users) included,
-// is never changed. The master node runs it before the options are loaded.
-func InitInviteCommissionSince() error {
-	option := Option{Key: operation_setting.InviteCommissionSinceKey, Value: strconv.FormatInt(common.GetTimestamp(), 10)}
-	return DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&option).Error
 }
 
 // logMessage is the line of the inviter's log about the commission.

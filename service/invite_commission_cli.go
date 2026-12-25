@@ -8,7 +8,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -33,17 +32,6 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 	ratio_setting.InitRatioSettings()
 	if err := model.InitDB(); err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	// The stored start time decides which commissions go; without it this
-	// process would take back every commission.
-	since, err := model.GetStoredOptionValue(operation_setting.InviteCommissionSinceKey)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if since == "" {
-		fmt.Fprintln(stderr, common.LogText("the commission's start time is not stored yet: start the new version on the master node first"))
 		return 1
 	}
 	model.InitOptionMap()

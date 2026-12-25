@@ -3,7 +3,6 @@ package model
 import (
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +21,7 @@ import (
 // every database.
 func TestInviteCommission(t *testing.T) {
 	const unit = 500_000
-	models := []any{&User{}, &TopUp{}, &Redemption{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}, &Option{}}
+	models := []any{&User{}, &TopUp{}, &Redemption{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			setupBonusTest(t)
@@ -270,25 +269,6 @@ func TestInviteCommission(t *testing.T) {
 				again, err := RevokeInviteCommissions(true)
 				require.NoError(t, err)
 				assert.Empty(t, again)
-			})
-
-			t.Run("the start time is stored by the first start only", func(t *testing.T) {
-				setup(t, rate(500))
-				before := common.GetTimestamp()
-				require.NoError(t, InitInviteCommissionSince())
-				stored, err := GetStoredOptionValue(operation_setting.InviteCommissionSinceKey)
-				require.NoError(t, err)
-				since, err := strconv.ParseInt(stored, 10, 64)
-				require.NoError(t, err)
-				assert.GreaterOrEqual(t, since, before)
-				assert.LessOrEqual(t, since, common.GetTimestamp())
-				for _, value := range []string{"1000", "0"} {
-					require.NoError(t, DB.Model(&Option{}).Where(&Option{Key: operation_setting.InviteCommissionSinceKey}).Update("value", value).Error)
-					require.NoError(t, InitInviteCommissionSince())
-					stored, err = GetStoredOptionValue(operation_setting.InviteCommissionSinceKey)
-					require.NoError(t, err)
-					assert.Equal(t, value, stored, "a later start keeps the stored time")
-				}
 			})
 
 			for _, tc := range []struct {

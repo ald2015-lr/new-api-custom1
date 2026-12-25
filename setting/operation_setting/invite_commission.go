@@ -32,6 +32,10 @@ const (
 const (
 	inviteCommissionMaxRateBp = 10000
 	inviteCommissionMaxSince  = 253402300799 // the end of the year 9999
+
+	// InviteCommissionDefaultSince is when this site's commission began for
+	// newly invited users: 2026-12-25 18:37 in Beijing.
+	InviteCommissionDefaultSince = 1798195020
 )
 
 // InviteCommissionSettings are the invite commission's options.
@@ -45,11 +49,8 @@ type InviteCommissionSettings struct {
 }
 
 var (
-	inviteCommissionMu sync.RWMutex
-	// Since starts as this node's start, until the time the master node stored
-	// is loaded (model.InitInviteCommissionSince): a node that has not read it
-	// must not pay for the users invited before.
-	inviteCommissionSettings = InviteCommissionSettings{RateBp: 500, CapScope: InviteCommissionCapPerRecharge, Since: common.GetTimestamp()}
+	inviteCommissionMu       sync.RWMutex
+	inviteCommissionSettings = InviteCommissionSettings{RateBp: 500, CapScope: InviteCommissionCapPerRecharge, Since: InviteCommissionDefaultSince}
 )
 
 // GetInviteCommissionSettings returns this node's invite commission options.
