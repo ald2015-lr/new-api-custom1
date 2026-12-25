@@ -880,7 +880,7 @@ func TestProductionPluginRoutePipelineRequiresTokenAuth(t *testing.T) {
 
 // A native submission counts against the rate limit of the API key before the
 // site's own limit, so what the key's limit refuses leaves the user's other
-// keys alone. A query on a path that also takes submissions does not count.
+// keys alone. On a path that may also take queries only submissions count.
 func TestNativePluginRoutesApplyTheTokenRateLimit(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}))
@@ -894,7 +894,7 @@ func TestNativePluginRoutesApplyTheTokenRateLimit(t *testing.T) {
 	setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
 	setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = 4, 4
 	var builtin []*jsplugin.LoadedPlugin
-	for _, key := range []string{"kling", "sunoapi", "hailuo", "jimeng"} {
+	for _, key := range []string{"kling", "sunoapi", "hailuo", "jimeng", "vertex-ai"} {
 		plugin, found := jsplugin.DefaultRegistry.Get(key)
 		require.True(t, found, key)
 		builtin = append(builtin, plugin)
@@ -909,14 +909,19 @@ func TestNativePluginRoutesApplyTheTokenRateLimit(t *testing.T) {
 		outer.ServeHTTP(recorder, request)
 		return recorder
 	}
+	// newKeys creates a user with a key of one request per minute and another
+	// key without a limit.
+	newKeys := func(t *testing.T) (limited, other string) {
+		id := 6500000 + int(relayRouterTestUsers.Add(1))
+		limited, other = fmt.Sprintf("pluginlimited%d", id), fmt.Sprintf("pluginother%d", id)
+		require.NoError(t, model.DB.Create(&model.User{Id: id, Username: limited, AffCode: limited, Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}).Error)
+		require.NoError(t, model.DB.Create(&model.Token{Id: id * 100, UserId: id, Key: limited, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, RateLimitCount: 1, RateLimitMinutes: 1}).Error)
+		require.NoError(t, model.DB.Create(&model.Token{Id: id*100 + 1, UserId: id, Key: other, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+		return limited, other
+	}
 	for _, path := range []string{"/kling/v1/videos/text2video", "/suno/submit/music", "/v1/video_generation"} {
 		t.Run(path, func(t *testing.T) {
-			id := 6500000 + int(relayRouterTestUsers.Add(1))
-			limited, other := fmt.Sprintf("pluginlimited%d", id), fmt.Sprintf("pluginother%d", id)
-			require.NoError(t, model.DB.Create(&model.User{Id: id, Username: limited, AffCode: limited, Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}).Error)
-			require.NoError(t, model.DB.Create(&model.Token{Id: id * 100, UserId: id, Key: limited, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, RateLimitCount: 1, RateLimitMinutes: 1}).Error)
-			require.NoError(t, model.DB.Create(&model.Token{Id: id*100 + 1, UserId: id, Key: other, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
-
+			limited, other := newKeys(t)
 			first := send(path, limited, `{}`)
 			require.NotEqual(t, http.StatusTooManyRequests, first.Code, first.Body.String())
 			for range 4 {
@@ -935,6 +940,18 @@ func TestNativePluginRoutesApplyTheTokenRateLimit(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a path that takes submissions and queries", func(t *testing.T) {
+		const vertexModel = "/v1/projects/p/locations/global/publishers/google/models/veo-3.1-generate-preview"
+		const submission = `{"instances":[{"prompt":"x"}]}`
+		limited, _ := newKeys(t)
+		first := send(vertexModel+":predictLongRunning", limited, submission)
+		require.NotEqual(t, http.StatusTooManyRequests, first.Code, first.Body.String())
+		refused := send(vertexModel+":predictLongRunning", limited, submission)
+		require.Equal(t, http.StatusTooManyRequests, refused.Code, refused.Body.String())
+		assert.NotEmpty(t, refused.Header().Get("Retry-After"))
+		query := send(vertexModel+":fetchPredictOperation", limited, `{"operationName":"projects/p/locations/global/publishers/google/models/m/operations/task_1"}`)
+		assert.NotEqual(t, http.StatusTooManyRequests, query.Code, query.Body.String())
+	})
 }
 
 func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {

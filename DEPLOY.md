@@ -1307,7 +1307,7 @@ services:
 | `AUTH_REFRESH_RATE_LIMIT_ENABLE` | 跟随 `CRITICAL_RATE_LIMIT_ENABLE`（默认开） | 刷新登录状态（`POST /api/user/auth/refresh`）是否限流 |
 | `AUTH_REFRESH_RATE_LIMIT` | `300`；`CRITICAL_RATE_LIMIT` 折算到刷新窗口后更多时取它 | 每个 IP 在一个窗口内最多刷新多少次。刷新不再计入 `CRITICAL_RATE_LIMIT`，原来把它调到超过 300 次 / 20 分钟的站点不设这个变量也不会变少（见第 4 条）；不是正数时用默认值 |
 | `AUTH_REFRESH_RATE_LIMIT_DURATION` | `1200`（秒） | 刷新限流的窗口；不要超过 1200（内存计数 20 分钟不活动就清掉） |
-| `RATE_LIMIT_REDIS_FAILURE` | `memory` | Redis 出错时 API 层和按用户的限流怎么办：`memory` 临时改用本机内存计数继续限流；`reject` 恢复旧行为，直接返回 500。页面和静态文件的限流不受影响，Redis 出错时照旧放行 |
+| `RATE_LIMIT_REDIS_FAILURE` | `memory` | Redis 出错时 API 层、按用户的限流和令牌自己的速率限制（第三十六节）怎么办：`memory` 临时改用本机内存计数继续限流；`reject` 恢复旧行为，直接返回 500。页面和静态文件的限流不受影响，Redis 出错时照旧放行 |
 
 **行为变化**（除前两项是有意改变的默认行为外，其余对用户可见的功能不变）：
 
@@ -2612,7 +2612,7 @@ FROM invite_commissions WHERE inviter_id = <用户ID> ORDER BY id DESC LIMIT 50;
 
 **和站点限流的关系：** 与「模型请求限流」（总限流、分组、单个模型）同时生效，先查令牌自己的限制，再查站点的，所以被令牌限制拒绝的请求不会占用站点限流的次数，不影响同一个用户的其他密钥。例外：同一个地址既能提交又能查询的插件原生接口（目前是 Vertex 的 `…/models/模型名:predictLongRunning`）要读完请求才知道是不是提交，所以先查站点的。站点限流没开时，令牌的限制照样有效。
 
-**多个节点：** 开了 Redis 时所有节点合在一起算，时间用 Redis 的时钟；没有 Redis 时每个节点各算各的，重启清零。Redis 出故障时改为在本节点内存里算（和其他限流一样，由 `RATE_LIMIT_REDIS_FAILURE` 控制，设成 `reject` 时拒绝请求）。改了限制马上生效。
+**多个节点：** 开了 Redis 时所有节点合在一起算，时间用 Redis 的时钟；没有 Redis 时每个节点各算各的，重启清零。Redis 出故障时改为在本节点内存里算（和 API 层、按用户的限流一样，由 `RATE_LIMIT_REDIS_FAILURE` 控制，设成 `reject` 时拒绝请求）。「模型请求限流」没有这个回退，开着时 Redis 出故障，模型请求仍然返回 500，和令牌的限制无关。改了限制马上生效。
 
 **接口：** `POST /api/token/`、`PUT /api/token/` 多两个字段 `rate_limit_count`、`rate_limit_minutes`；更新时不传就保留原来的值，旧的脚本不会把它清掉。审计日志里显示「修改字段：速率限制」。
 

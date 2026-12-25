@@ -493,8 +493,14 @@ it.each([
   expect(screen.getByText('3 request(s) / 10 min')).toBeInTheDocument()
 })
 
-it('shows no rate limit for a key without one', async () => {
-  await renderKeysPage()
+it.each([
+  ['0', 0],
+  ['no such field, as an older server sends it', undefined],
+])('shows no rate limit for a key with %s', async (_, limit) => {
+  await renderKeysPage(1, {
+    rate_limit_count: limit,
+    rate_limit_minutes: limit,
+  })
   expect(screen.queryByText(/request\(s\)/)).not.toBeInTheDocument()
 })
 

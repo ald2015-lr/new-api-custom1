@@ -249,7 +249,8 @@ function ApiKeyRestrictionCell(props: {
 /** The rate limit the owner set on the key, or nothing without one. */
 export function ApiKeyRateLimit(props: { apiKey: ApiKey }) {
   const { t } = useTranslation()
-  if (props.apiKey.rate_limit_count <= 0) return null
+  // A node without this feature sends no such field during an upgrade.
+  if (!props.apiKey.rate_limit_count) return null
   return (
     <span className='text-muted-foreground block text-xs font-normal'>
       {t('{{max}} request(s) / {{minutes}} min', {

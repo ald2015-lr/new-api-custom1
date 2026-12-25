@@ -70,6 +70,8 @@ export function ApiKeyRateLimitFields(props: {
             key={item.name}
             control={props.control}
             name={item.name}
+            // Without requests the minutes do not matter: clear their error.
+            rules={{ deps: ['rate_limit_minutes'] }}
             render={({ field }) => {
               const change = (event: FormEvent<HTMLInputElement>) => {
                 const { validity, valueAsNumber } = event.currentTarget

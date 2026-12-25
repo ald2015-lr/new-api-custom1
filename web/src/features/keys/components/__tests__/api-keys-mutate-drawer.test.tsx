@@ -505,6 +505,23 @@ describe('API keys mutate drawer rate limit', () => {
     expect(createdPayloads).toHaveLength(0)
   })
 
+  test('clearing the requests clears the error of the minutes', async () => {
+    installApiFixtures([])
+    await renderDrawer()
+
+    changeInput(getControlByLabel('Name'), 'cleared')
+    fireEvent.change(requests(), { target: { value: '5' } })
+    fireEvent.change(minutes(), { target: { value: '' } })
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() =>
+      expect(minutes()).toHaveAttribute('aria-invalid', 'true')
+    )
+    fireEvent.change(requests(), { target: { value: '' } })
+    await waitFor(() =>
+      expect(minutes()).toHaveAttribute('aria-invalid', 'false')
+    )
+  })
+
   test('clearing the requests of an existing key removes its limit', async () => {
     const updatedPayloads: Array<Record<string, unknown>> = []
     installApiFixtures([])

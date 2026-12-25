@@ -156,11 +156,11 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 		require.NoError(t, sqlDB.Close())
 	})
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
-	// The shared in-memory limiter outlives each database fixture. Give every
-	// user a separate quota bucket, including when the tests run with -count.
+	// The shared in-memory limiters outlive each database fixture. Give every
+	// user and token a bucket of its own, including when the tests run with -count.
 	user := &model.User{Id: 5062000 + int(responsesWSTestUserSequence.Add(1)), Username: "responses-ws-user", Status: common.UserStatusEnabled, Group: "default", Quota: 1000, AuthVersion: 1}
 	require.NoError(t, db.Create(user).Error)
-	token := &model.Token{UserId: user.Id, Key: "responseswstoken", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
+	token := &model.Token{Id: user.Id, UserId: user.Id, Key: "responseswstoken", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
 	require.NoError(t, db.Create(token).Error)
 	t.Cleanup(func() {
 		require.NoError(t, db.Unscoped().Delete(token).Error)
@@ -340,8 +340,13 @@ func TestResponsesWSRequestRunnerAppliesTheTokenRateLimit(t *testing.T) {
 	apiError := runner(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "limited", admitResponsesWSEvent, handle)
 	require.NotNil(t, apiError)
 	assert.Equal(t, http.StatusTooManyRequests, apiError.StatusCode)
-	message := i18n.Translate("", i18n.MsgTokenRateLimitReached, map[string]any{"Minutes": 2, "Max": 1, "Seconds": 120})
-	assert.Equal(t, common.MessageWithRequestId(message, "limited"), apiError.Error())
+	// The wait is in whole seconds, and one may pass between the two events.
+	var messages []string
+	for _, seconds := range []int{120, 119} {
+		message := i18n.Translate("", i18n.MsgTokenRateLimitReached, map[string]any{"Minutes": 2, "Max": 1, "Seconds": seconds})
+		messages = append(messages, common.MessageWithRequestId(message, "limited"))
+	}
+	assert.Contains(t, messages, apiError.Error())
 	assert.Equal(t, 1, called)
 }
 
