@@ -93,6 +93,9 @@ func TestSiteStatisticsUseTheLogHours(t *testing.T) {
 				}
 			}
 			assert.Equal(t, left, sum(0, 0))
+			// A slave node may run before the master has created the table.
+			require.NoError(t, db.Migrator().DropTable(&LogHour{}))
+			assert.Equal(t, left, sum(0, 0))
 			// Other filters read the logs.
 			stat, err := SumUsedQuota(0, 0, 0, 0, "m", "", "", 0, "")
 			require.NoError(t, err)

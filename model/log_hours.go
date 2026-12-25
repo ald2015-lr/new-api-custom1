@@ -33,8 +33,9 @@ type LogHour struct {
 }
 
 // FillLogHours adds the missing LogHours, the latest first, and returns how
-// many it added. It reads at most a day of logs at a time and rests as long as
-// that took, so that it never keeps the database busy.
+// many it added. It reads at most a day of logs at a time, less when that takes
+// too long, and rests as long as each read took, so that it never keeps the
+// database busy.
 func FillLogHours(ctx context.Context) (added int, err error) {
 	var oldest *int64
 	if err := LOG_DB.WithContext(ctx).Model(&Log{}).Select("MIN(created_at)").Scan(&oldest).Error; err != nil || oldest == nil {
@@ -53,21 +54,27 @@ func FillLogHours(ctx context.Context) (added int, err error) {
 	for _, start := range starts {
 		stored.Add(start)
 	}
+	atOnce := 24 * logHour
 	for until := end; until > begin; {
 		from := until - logHour
 		if stored.Contains(from) {
 			until = from
 			continue
 		}
-		for from > begin && until-from < 24*logHour && !stored.Contains(from-logHour) {
+		for from > begin && until-from < atOnce && !stored.Contains(from-logHour) {
 			from -= logHour
 		}
 		started := time.Now()
-		if err := addLogHours(ctx, from, until); err != nil {
+		err := addLogHours(ctx, from, until)
+		switch {
+		case err == nil:
+			added += int((until - from) / logHour)
+			until = from
+		case ctx.Err() == nil && logPageError(err, nil) != nil && until-from > logHour:
+			atOnce = (until - from) / logHour / 2 * logHour
+		default:
 			return added, err
 		}
-		added += int((until - from) / logHour)
-		until = from
 		select {
 		case <-ctx.Done():
 			return added, ctx.Err()
@@ -113,7 +120,11 @@ func sumSiteQuota(db *gorm.DB, start int64, end int64) (total int64, err error) 
 	err = db.Where("started_at >= ? AND started_at <= ? AND started_at >= (SELECT MIN(created_at) FROM logs)", start, until-logHour).
 		Order("started_at").Find(&hours).Error
 	if err != nil {
-		return 0, err
+		if logPageError(err, nil) != nil {
+			return 0, err
+		}
+		// Only a master node creates the table; until then the logs do.
+		hours = nil
 	}
 	next := start
 	addLogs := func(before int64) error {
