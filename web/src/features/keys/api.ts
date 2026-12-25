@@ -53,9 +53,7 @@ export async function searchApiKeys(
   if (token) queryParams.set('token', token)
   if (p != null) queryParams.set('p', String(p))
   if (size != null) queryParams.set('size', String(size))
-  const res = await api.get(`/api/token/search?${queryParams.toString()}`, {
-    askAgainWhenSlow: true,
-  })
+  const res = await api.get(`/api/token/search?${queryParams.toString()}`)
   return res.data
 }
 

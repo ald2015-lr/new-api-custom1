@@ -133,14 +133,15 @@ func cachedStatusSummary(groups []string) (SummaryAllResult, error) {
 		summaryCacheMu.Unlock()
 		return entry.result, nil
 	}
+	usable := kept && now.Before(entry.expiresAt.Add(summaryStaleTTL))
 	reading := summaryReadings[key]
 	if reading == nil {
 		reading = &summaryReading{began: time.Now(), done: make(chan struct{})}
 		summaryReadings[key] = reading
-		go reading.run(key, groups)
+		go reading.run(key, groups, !usable)
 	}
 	summaryCacheMu.Unlock()
-	if !kept || !now.Before(entry.expiresAt.Add(summaryStaleTTL)) {
+	if !usable {
 		<-reading.done
 		return reading.result, reading.err
 	}
@@ -154,15 +155,21 @@ func cachedStatusSummary(groups []string) (SummaryAllResult, error) {
 	return entry.result, nil
 }
 
-// run reads the summary, a second time in parallel when the first attempt
-// hangs, and keeps it unless ClearSummaryCache dropped this reading.
-func (reading *summaryReading) run(key summaryCacheKey, groups []string) {
+// run reads the summary and keeps it unless ClearSummaryCache dropped this
+// reading. When requests wait for it, it is read a second time in parallel if
+// the first attempt hangs; otherwise that would only double the load of a
+// window that is slow to read.
+func (reading *summaryReading) run(key summaryCacheKey, groups []string, waitedFor bool) {
+	var secondRead <-chan time.Time
+	if waitedFor {
+		secondRead = time.After(summarySecondReadAfter)
+	}
 	attempts := make(chan summaryAttempt, 2)
 	go readStatusSummary(key, groups, summaryCacheNow(), attempts)
 	var attempt summaryAttempt
 	select {
 	case attempt = <-attempts:
-	case <-time.After(summarySecondReadAfter):
+	case <-secondRead:
 		go readStatusSummary(key, groups, summaryCacheNow(), attempts)
 		if attempt = <-attempts; attempt.err != nil {
 			attempt = <-attempts

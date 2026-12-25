@@ -257,6 +257,38 @@ func TestGetPricingOutlastsAHangingBuild(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 }
 
+// TestGetPricingUsesAListPublishedWhileItWaits: a request waiting behind
+// another build answers with what that one published, and its own build does
+// not read the same again.
+func TestGetPricingUsesAListPublishedWhileItWaits(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	insertPricingEndpointChannel(t, 304, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 304, "gpt-first")
+	require.Contains(t, pricingByModel(GetPricing()), "gpt-first")
+
+	updatePricingLock.Lock()
+	insertPricingEndpointAbility(t, 304, "gpt-second")
+	InvalidatePricingCache()
+	answer := make(chan []Pricing, 1)
+	go func() { answer <- GetPricing() }()
+	var build *pricingBuild
+	require.Eventually(t, func() bool {
+		pricingStateLock.RLock()
+		defer pricingStateLock.RUnlock()
+		build = currentPricingBuild
+		return build != nil
+	}, 10*time.Second, time.Millisecond)
+	updatePricing()
+	publishedAt := lastGetPricingTime
+	// The lock stays taken, so the request runs into its time limit.
+	waited := pricingByModel(<-answer)
+	updatePricingLock.Unlock()
+	assert.Contains(t, waited, "gpt-second")
+
+	<-build.done
+	assert.Equal(t, publishedAt, lastGetPricingTime)
+}
+
 func TestInitChannelCacheInvalidatesStartupPricingBuiltBeforeChannelCache(t *testing.T) {
 	resetPricingEndpointTestTables(t)
 

@@ -106,10 +106,16 @@ type pricingBuild struct {
 	done  chan struct{}
 }
 
+// pricingIsFresh reports that no build is needed; the caller holds
+// pricingStateLock.
+func pricingIsFresh() bool {
+	return len(pricingMap) > 0 && pricingBuiltIn == pricingGeneration && time.Since(lastGetPricingTime) <= pricingCacheTTL
+}
+
 func GetPricing() []Pricing {
 	pricingStateLock.Lock()
 	previous, age := pricingMap, time.Since(lastGetPricingTime)
-	if len(previous) > 0 && pricingBuiltIn == pricingGeneration && age <= pricingCacheTTL {
+	if pricingIsFresh() {
 		pricingStateLock.Unlock()
 		return previous
 	}
@@ -127,7 +133,6 @@ func GetPricing() []Pricing {
 		select {
 		case <-build.done:
 		case <-time.After(pricingStaleWait - time.Since(build.began)):
-			return previous
 		}
 	}
 	pricingStateLock.RLock()
@@ -146,7 +151,13 @@ func (build *pricingBuild) run() {
 	}()
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
-	updatePricing()
+	// The build this one waited for may have read everything already.
+	pricingStateLock.RLock()
+	fresh := pricingIsFresh()
+	pricingStateLock.RUnlock()
+	if !fresh {
+		updatePricing()
+	}
 }
 
 // InvalidatePricingCache makes the next request build the price list anew,
