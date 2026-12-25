@@ -458,9 +458,15 @@ func TakeBackTwicePaidEmptyRefunds(database string, apply bool, report func(Empt
 				if result.Error != nil {
 					return result.Error
 				}
-				if result.RowsAffected != 1 { // redeemed since
-					logs = append(logs, byCode[code.Key]...)
-					continue
+				if result.RowsAffected != 1 {
+					var status int
+					if err := DB.Unscoped().Model(&Redemption{}).Where("id = ?", code.Id).Select("status").Scan(&status).Error; err != nil {
+						return err
+					}
+					if status == common.RedemptionCodeStatusUsed { // redeemed since
+						logs = append(logs, byCode[code.Key]...)
+					}
+					continue // or disabled since, by another run of this command too
 				}
 			}
 			taken.Logs += len(byCode[code.Key])
