@@ -81,6 +81,12 @@ func openDatabasesForCLI() error {
 		return err
 	}
 	_ = godotenv.Load(".env") // as the server does; a missing file is fine
+	// The slow query log would bury what a command prints.
+	if os.Getenv("SQL_SLOW_THRESHOLD_MS") == "" {
+		if err := os.Setenv("SQL_SLOW_THRESHOLD_MS", "0"); err != nil {
+			return err
+		}
+	}
 	common.InitEnv()
 	ratio_setting.InitRatioSettings()
 	if err := model.InitDB(); err != nil {

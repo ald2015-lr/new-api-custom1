@@ -24,7 +24,8 @@ const (
 	// them again.
 	EmptyRefundStatusRevoked = "revoked"
 
-	emptyRefundBatchSize = 500
+	// emptyRefundBatchSize is how many requests one query looks up or writes.
+	emptyRefundBatchSize = 2000
 	// emptyRefundItemLimit is how many requests the page lists.
 	emptyRefundItemLimit = 500
 	// emptyRefundLogDelay: requests of the last seconds wait for the next
@@ -343,6 +344,15 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 // whose key is in seen or comes twice (a log copied twice). It adds the keys to
 // seen.
 func dropRefunded(db *gorm.DB, logs []EmptyRefundLog, seen map[string]struct{}) ([]EmptyRefundLog, error) {
+	if err := markRefunded(db, logs, seen); err != nil {
+		return nil, err
+	}
+	return dropSeen(logs, seen), nil
+}
+
+// markRefunded adds the keys of those requests that were refunded before to
+// seen.
+func markRefunded(db *gorm.DB, logs []EmptyRefundLog, seen map[string]struct{}) error {
 	for chunk := range slices.Chunk(logs, emptyRefundBatchSize) {
 		keys := make([]string, len(chunk))
 		for i := range chunk {
@@ -350,17 +360,23 @@ func dropRefunded(db *gorm.DB, logs []EmptyRefundLog, seen map[string]struct{}) 
 		}
 		var found []string
 		if err := db.Model(&EmptyRefundLog{}).Where("log_key IN ?", keys).Pluck("log_key", &found).Error; err != nil {
-			return nil, err
+			return err
 		}
 		for _, key := range found {
 			seen[key] = struct{}{}
 		}
 	}
+	return nil
+}
+
+// dropSeen leaves out the requests whose key is in seen or comes twice and adds
+// the keys to seen.
+func dropSeen(logs []EmptyRefundLog, seen map[string]struct{}) []EmptyRefundLog {
 	return slices.DeleteFunc(logs, func(log EmptyRefundLog) bool {
 		_, drop := seen[log.LogKey]
 		seen[log.LogKey] = struct{}{}
 		return drop
-	}), nil
+	})
 }
 
 // plan picks what the refund pays within the rest of the limit of the Beijing

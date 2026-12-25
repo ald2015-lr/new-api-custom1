@@ -30,7 +30,18 @@ func RunEmptyRefundCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	result, err := model.ImportEmptyRefunds(args[1], apply)
+	var printed time.Time
+	result, err := model.ImportEmptyRefunds(args[1], apply, func(imported bool, done, total int) {
+		if done < total && time.Since(printed) < 3*time.Second {
+			return
+		}
+		printed = time.Now()
+		if imported {
+			fmt.Fprintln(stdout, common.LogText("importing the refunds of the old site: %d of %d", done, total))
+		} else {
+			fmt.Fprintln(stdout, common.LogText("counting the refunds of the old site: %d of %d", done, total))
+		}
+	})
 	fmt.Fprintln(stdout)
 	if result.Foreign > 0 {
 		fmt.Fprintln(stderr, common.LogText("nothing was imported: the log ids of %d requests do not fit the usage logs here, so the old site did not serve the logs of this gateway, or they were moved; instead, set the start time to the moment you stopped the old site", result.Foreign))

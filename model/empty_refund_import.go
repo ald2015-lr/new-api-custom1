@@ -11,6 +11,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// emptyRefundImportBatchSize is how many refunds of the old site are imported
+// together. Every query waits for the network once, and the server may be far
+// from its database, so nothing is asked for one refund at a time.
+const emptyRefundImportBatchSize = 100
+
 // EmptyRefundImport is what ImportEmptyRefunds did, or would do.
 type EmptyRefundImport struct {
 	Refunds   int   // new refunds
@@ -32,6 +37,13 @@ type legacyEmptyRefund struct {
 	Active    bool
 	CreatedAt int64
 	Records   []legacyEmptyRefundRecord
+}
+
+func (r *legacyEmptyRefund) status() string {
+	if r.Active {
+		return EmptyRefundStatusGranted
+	}
+	return EmptyRefundStatusRevoked
 }
 
 type legacyEmptyRefundRecord struct {
@@ -85,15 +97,17 @@ func readLegacyEmptyRefunds(database string) ([]*legacyEmptyRefund, error) {
 // it refunded, or revoked, is refunded again. It moves no money: users redeem
 // the codes themselves. It can run again; without apply it only counts. When a
 // log id does not fit the logs here, the old site served other logs than this
-// gateway's, or they were moved, and nothing is imported.
-func ImportEmptyRefunds(database string, apply bool) (EmptyRefundImport, error) {
+// gateway's, or they were moved, and nothing is imported. progress is told how
+// many refunds of the old site were counted, or with imported imported; it may
+// be nil.
+func ImportEmptyRefunds(database string, apply bool, progress func(imported bool, done, total int)) (EmptyRefundImport, error) {
 	var result EmptyRefundImport
 	// The old site names a request by its log id, which ClickHouse logs lack.
 	if !common.UsingMainDatabase(common.DatabaseTypeMySQL) || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return result, errors.New(common.LogText("the import needs the MySQL server the old refund site used, with the usage logs in it"))
 	}
 	if apply {
-		if preview, err := ImportEmptyRefunds(database, false); err != nil || preview.Foreign > 0 {
+		if preview, err := ImportEmptyRefunds(database, false, progress); err != nil || preview.Foreign > 0 {
 			return preview, err
 		}
 	}
@@ -107,9 +121,13 @@ func ImportEmptyRefunds(database string, apply bool) (EmptyRefundImport, error) 
 	if err := LOG_DB.Model(&Log{}).Where("type = ?", LogTypeConsume).Order("created_at").Limit(1).Select("created_at").Scan(&oldestLog).Error; err != nil {
 		return result, err
 	}
-	for batch := range slices.Chunk(legacyRefunds, emptyRefundBatchSize) {
-		if err := importEmptyRefundBatch(batch, oldestLog, apply, &result); err != nil {
+	done, seen := 0, map[string]struct{}{}
+	for batch := range slices.Chunk(legacyRefunds, emptyRefundImportBatchSize) {
+		if err := importEmptyRefundBatch(batch, oldestLog, apply, seen, &result); err != nil {
 			return result, err
+		}
+		if done += len(batch); progress != nil {
+			progress(apply, done, len(legacyRefunds))
 		}
 	}
 
@@ -136,8 +154,9 @@ func ImportEmptyRefunds(database string, apply bool) (EmptyRefundImport, error) 
 }
 
 // importEmptyRefundBatch imports some refunds of the old site and adds them to
-// result; without apply it only counts them.
-func importEmptyRefundBatch(batch []*legacyEmptyRefund, oldestLog int64, apply bool, result *EmptyRefundImport) error {
+// result; without apply it only counts them. seen holds the keys of the
+// requests of earlier batches.
+func importEmptyRefundBatch(batch []*legacyEmptyRefund, oldestLog int64, apply bool, seen map[string]struct{}, result *EmptyRefundImport) error {
 	codes := make([]string, len(batch))
 	for i, legacy := range batch {
 		codes[i] = legacy.Code
@@ -150,15 +169,32 @@ func importEmptyRefundBatch(batch []*legacyEmptyRefund, oldestLog int64, apply b
 	for _, refund := range imported {
 		importedByCode[*refund.LegacyCode] = refund
 	}
-	var logIds []int
+	var added []*legacyEmptyRefund
+	var revoked, logIds []int
 	for _, legacy := range batch {
-		if _, exists := importedByCode[legacy.Code]; exists {
+		existing, exists := importedByCode[legacy.Code]
+		if !exists {
+			added = append(added, legacy)
+			for _, record := range legacy.Records {
+				logIds = append(logIds, record.LogId)
+			}
 			continue
 		}
-		for _, record := range legacy.Records {
-			logIds = append(logIds, record.LogId)
+		result.Existing++
+		if existing.Status == EmptyRefundStatusGranted && legacy.status() == EmptyRefundStatusRevoked {
+			revoked = append(revoked, existing.Id)
 		}
 	}
+	result.Revoked += len(revoked)
+	if apply && len(revoked) > 0 {
+		if err := DB.Model(&EmptyRefund{}).Where("id IN ?", revoked).Update("status", EmptyRefundStatusRevoked).Error; err != nil {
+			return err
+		}
+	}
+	if len(added) == 0 {
+		return nil
+	}
+
 	logsById := make(map[int]Log, len(logIds))
 	for ids := range slices.Chunk(logIds, emptyRefundBatchSize) {
 		var logs []Log
@@ -169,27 +205,8 @@ func importEmptyRefundBatch(batch []*legacyEmptyRefund, oldestLog int64, apply b
 			logsById[log.Id] = log
 		}
 	}
-
-	for _, legacy := range batch {
-		status := EmptyRefundStatusGranted
-		if !legacy.Active {
-			status = EmptyRefundStatusRevoked
-		}
-		if existing, exists := importedByCode[legacy.Code]; exists {
-			result.Existing++
-			if existing.Status != EmptyRefundStatusGranted || status != EmptyRefundStatusRevoked {
-				continue
-			}
-			result.Revoked++
-			if !apply {
-				continue
-			}
-			if err := DB.Model(&EmptyRefund{}).Where("id = ?", existing.Id).Update("status", status).Error; err != nil {
-				return err
-			}
-			continue
-		}
-		refunded := make([]EmptyRefundLog, 0, len(legacy.Records))
+	refunded := make([]EmptyRefundLog, 0, len(logIds)) // those of all refunds, in their order
+	for _, legacy := range added {
 		for _, record := range legacy.Records {
 			log, exists := logsById[record.LogId]
 			switch {
@@ -202,54 +219,101 @@ func importEmptyRefundBatch(batch []*legacyEmptyRefund, oldestLog int64, apply b
 			refunded = append(refunded, EmptyRefundLog{UserId: legacy.UserId, LogKey: emptyRefundLogKey(record.LogId, log.RequestId), RequestId: log.RequestId,
 				LogTime: record.OriginalLogTime, ModelName: record.ModelName, PromptTokens: record.PromptTokens, Quota: record.RefundQuota})
 		}
-		var err error
-		if apply {
-			refunded, err = createLegacyEmptyRefund(legacy, status, refunded)
-		} else {
-			refunded, err = dropRefunded(DB, refunded, map[string]struct{}{})
-		}
-		if err != nil {
-			return err
-		}
-		result.PaidTwice += len(legacy.Records) - len(refunded)
-		if len(refunded) > 0 {
-			result.Refunds++
-			result.Logs += len(refunded)
-			result.Quota += sumEmptyRefundQuota(refunded)
-		}
+	}
+
+	var refunds []EmptyRefund
+	var logs []EmptyRefundLog
+	var err error
+	if apply {
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			// Wait for refunds of the same users on a running server. In the
+			// order of the ids, as everything that locks several users.
+			var userIds, locked []int
+			for _, legacy := range added {
+				userIds = append(userIds, legacy.UserId)
+			}
+			slices.Sort(userIds)
+			if err := lockForUpdate(tx).Unscoped().Model(&User{}).Where("id IN ?", slices.Compact(userIds)).Order("id").Pluck("id", &locked).Error; err != nil {
+				return err
+			}
+			var err error
+			if refunds, logs, err = planLegacyEmptyRefunds(tx, added, refunded, seen); err != nil || len(refunds) == 0 {
+				return err
+			}
+			return createLegacyEmptyRefunds(tx, refunds, logs)
+		})
+	} else {
+		refunds, logs, err = planLegacyEmptyRefunds(DB, added, refunded, seen)
+	}
+	if err != nil {
+		return err
+	}
+	result.PaidTwice += len(refunded) - len(logs)
+	result.Refunds += len(refunds)
+	result.Logs += len(logs)
+	for _, refund := range refunds {
+		result.Quota += refund.Quota
 	}
 	return nil
 }
 
-// createLegacyEmptyRefund stores one refund of the old site with those of its
-// requests that were not refunded here, and returns them.
-func createLegacyEmptyRefund(legacy *legacyEmptyRefund, status string, logs []EmptyRefundLog) ([]EmptyRefundLog, error) {
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		// Wait for a refund of the same user on a running server.
-		if _, err := lockBonusAccount(tx, legacy.UserId); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
+// planLegacyEmptyRefunds returns the refunds to store for those of the old site
+// and their requests without the ones refunded before. refunded holds the
+// requests of all of them in the same order; a refund without any left is not
+// stored. It adds the keys to seen.
+func planLegacyEmptyRefunds(db *gorm.DB, legacyRefunds []*legacyEmptyRefund, refunded []EmptyRefundLog, seen map[string]struct{}) ([]EmptyRefund, []EmptyRefundLog, error) {
+	if err := markRefunded(db, refunded, seen); err != nil {
+		return nil, nil, err
+	}
+	var refunds []EmptyRefund
+	logs := make([]EmptyRefundLog, 0, len(refunded))
+	for _, legacy := range legacyRefunds {
+		count := len(legacy.Records)
+		left := dropSeen(slices.Clone(refunded[:count]), seen)
+		refunded = refunded[count:]
+		if len(left) == 0 {
+			continue
 		}
-		var err error
-		if logs, err = dropRefunded(tx, logs, map[string]struct{}{}); err != nil || len(logs) == 0 {
-			return err
+		refund := EmptyRefund{UserId: legacy.UserId, Status: legacy.status(), CreatedAt: legacy.CreatedAt, LegacyCode: &legacy.Code, LogCount: len(left)}
+		for _, log := range left {
+			refund.Quota += log.Quota
 		}
-		refund := EmptyRefund{UserId: legacy.UserId, Status: status, CreatedAt: legacy.CreatedAt, LegacyCode: &legacy.Code,
-			LogCount: len(logs), Quota: sumEmptyRefundQuota(logs)}
-		if err := tx.Create(&refund).Error; err != nil {
-			return err
-		}
-		for i := range logs {
-			logs[i].RefundId = refund.Id
-		}
-		return tx.CreateInBatches(logs, emptyRefundBatchSize).Error
-	})
-	return logs, err
+		refunds = append(refunds, refund)
+		logs = append(logs, left...)
+	}
+	return refunds, logs, nil
 }
 
-func sumEmptyRefundQuota(logs []EmptyRefundLog) int64 {
-	var quota int64
-	for _, log := range logs {
-		quota += log.Quota
+// createLegacyEmptyRefunds stores refunds of the old site and their requests,
+// which are in the order of the refunds.
+func createLegacyEmptyRefunds(tx *gorm.DB, refunds []EmptyRefund, logs []EmptyRefundLog) error {
+	if err := tx.Create(&refunds).Error; err != nil {
+		return err
 	}
-	return quota
+	// The ids GORM fills in count up by one, which they do not on every MySQL
+	// cluster (auto_increment_increment).
+	codes := make([]string, len(refunds))
+	for i, refund := range refunds {
+		codes[i] = *refund.LegacyCode
+	}
+	var stored []EmptyRefund
+	if err := tx.Select("id", "legacy_code").Where("legacy_code IN ?", codes).Find(&stored).Error; err != nil {
+		return err
+	}
+	idByCode := make(map[string]int, len(stored))
+	for _, refund := range stored {
+		idByCode[*refund.LegacyCode] = refund.Id
+	}
+	next := 0
+	for _, refund := range refunds {
+		id, exists := idByCode[*refund.LegacyCode]
+		if !exists {
+			return gorm.ErrRecordNotFound
+		}
+		for range refund.LogCount {
+			logs[next].RefundId = id
+			next++
+		}
+	}
+	return tx.CreateInBatches(logs, emptyRefundBatchSize).Error
 }

@@ -616,6 +616,8 @@
   "%d commissions have no matching log: it was deleted before, or the quota display changed since": "%d 笔返利没有找到对应的日志：之前已经删过，或者额度的显示方式改过",
   "the invited user %d of commission %d is deleted and may have signed up earlier: the commission stays": "好友 %d（返利记录 %d）的账号已删除，无法判断注册时间，这笔返利保留",
   "this is a preview, nothing was changed; add --apply to take the commissions back and delete their logs": "这是预览，没有做任何改动；确认无误后在命令最后加上 --apply 执行收回并删除日志",
+  "counting the refunds of the old site: %d of %d": "正在核对旧系统的退款：%d / %d",
+  "importing the refunds of the old site: %d of %d": "正在导入旧系统的退款：%d / %d",
   "new refunds: %d with %d requests, %s in total; imported before: %d, of which taken back on the old site since: %d": "新退款 %d 笔，%d 个请求，共 %s；之前已导入 %d 笔，其中后来在旧系统撤销的 %d 笔",
   "%d requests were refunded on both sites and are left out": "有 %d 个请求两边都退过，没有重复导入",
   "%d requests have no usage log any more": "有 %d 个请求的使用日志已经清理掉了",
