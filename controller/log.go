@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -97,11 +98,21 @@ func logPageQuery(c *gin.Context) *common.PageInfo {
 	return pageInfo
 }
 
+// answerLogPageError answers a failed page of logs or its statistics. The web
+// console asks once more after an ordinary failure, but not after a 400.
+func answerLogPageError(c *gin.Context, err error) {
+	status := http.StatusOK
+	if errors.Is(err, model.ErrLogSearchTooLong) {
+		status = http.StatusBadRequest
+	}
+	common.ApiErrorStatus(c, status, err)
+}
+
 func GetAllLogs(c *gin.Context) {
 	pageInfo := logPageQuery(c)
 	logs, total, totalCapped, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
-		common.ApiError(c, err)
+		answerLogPageError(c, err)
 		return
 	}
 	if canViewUpstreamDiagnostics(c) {
@@ -128,7 +139,7 @@ func GetUserLogs(c *gin.Context) {
 	}
 	logs, total, totalCapped, err := model.GetUserLogs(c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
-		common.ApiError(c, err)
+		answerLogPageError(c, err)
 		return
 	}
 	pageInfo.SetTotal(int(total))
@@ -259,7 +270,7 @@ func GetLogsStat(c *gin.Context) {
 	group := c.Query("group")
 	stat, err := model.SumUsedQuota(0, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
 	if err != nil {
-		common.ApiError(c, err)
+		answerLogPageError(c, err)
 		return
 	}
 	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
@@ -292,7 +303,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	group := c.Query("group")
 	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), logType, startTimestamp, endTimestamp, modelName, "", tokenName, channel, group)
 	if err != nil {
-		common.ApiError(c, err)
+		answerLogPageError(c, err)
 		return
 	}
 	c.JSON(200, gin.H{

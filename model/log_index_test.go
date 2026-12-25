@@ -41,18 +41,63 @@ func TestBuildLargeLogIndexes(t *testing.T) {
 			plan, err := PlanLargeLogIndexes()
 			require.NoError(t, err)
 			assert.Equal(t, []string{"idx_logs_user_empty", "idx_logs_user_usage"}, plan.Missing)
-			var built []string
+			var built, waited []string
 			started := func(name string) { built = append(built, name) }
-			require.NoError(t, BuildLargeLogIndexes(started, progress))
+			waiting := func(query string, _ time.Duration) { waited = append(waited, query) }
+			if dialect == "mysql" {
+				// Every query of the logs would wait behind a build that begins now.
+				go db.Exec("SELECT SLEEP(5) FROM (SELECT COUNT(*) FROM logs) AS counted")
+				time.Sleep(3500 * time.Millisecond)
+				patience := logIndexPatience
+				logIndexPatience = 0
+				err = BuildLargeLogIndexes(started, progress, waiting)
+				logIndexPatience = patience
+				assert.ErrorContains(t, err, "SLEEP(5)")
+				built = nil
+			}
+			require.NoError(t, BuildLargeLogIndexes(started, progress, waiting))
 			assert.Equal(t, plan.Missing, built)
+			assert.Equal(t, dialect == "mysql", len(waited) > 0)
 			plan, err = PlanLargeLogIndexes()
 			require.NoError(t, err)
 			assert.Empty(t, plan.Missing)
-			require.NoError(t, BuildLargeLogIndexes(started, progress))
+			require.NoError(t, BuildLargeLogIndexes(started, progress, waiting))
 			assert.Len(t, built, 2, "nothing is built twice")
 
 			require.NoError(t, db.AutoMigrate(&Log{}))
 			assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_usage"), "a start keeps them")
 		})
 	}
+}
+
+func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
+	db := useInviteTestDatabase(t, "mysql", "", &Log{}, &User{})
+	previousLogDB, previousLogType, previousTimeout := LOG_DB, common.LogDatabaseType(), logPageTimeout
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeMySQL)
+	t.Cleanup(func() {
+		LOG_DB, logPageTimeout = previousLogDB, previousTimeout
+		common.SetLogDatabaseType(previousLogType)
+	})
+	logs := make([]Log, 20_000)
+	for i := range logs {
+		logs[i] = Log{UserId: 1, Username: "u", Type: LogTypeConsume, ModelName: "chat-model", Quota: 1, CreatedAt: int64(i + 1)}
+	}
+	require.NoError(t, db.CreateInBatches(logs, 2000).Error)
+
+	filter := LogFilter{ModelName: "%other%"}
+	_, total, _, err := GetAllLogs(filter, 0, 10)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+	stat, err := SumUsedQuota(1, 0, 0, 0, "", "", "", 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, 20_000, stat.Quota)
+
+	logPageTimeout = time.Millisecond
+	_, _, _, err = GetAllLogs(filter, 0, 10)
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
+	_, _, _, err = GetUserLogs(1, filter, 0, 10)
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
+	_, err = SumUsedQuota(1, 0, 0, 0, "%other%", "", "", 0, "")
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 }

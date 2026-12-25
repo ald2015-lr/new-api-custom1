@@ -622,6 +622,8 @@
   "the site keeps working; if this stops, run the same command again to go on": "网站可以正常使用；中途断了，再运行一次同样的命令会接着建",
   "building %s": "开始建 %s",
   "still building, %s so far": "正在建，已用 %s",
+  "waiting for a query that uses the usage logs since %s: %s": "有一条查询占着日志表，等它结束，它已经跑了 %s：%s",
+  "a query has been using the usage logs for %d seconds: %s": "有一条查询占着日志表，已经跑了 %d 秒：%s",
   "done: all indexes are there": "完成：索引都建好了",
   "reading the requests of the old site: %d of %d": "正在读取旧系统的请求：%d / %d",
   "checking the refunds of the old site: %d of %d": "正在核对旧系统的退款：%d / %d",

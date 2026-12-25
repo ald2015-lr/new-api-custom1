@@ -2,6 +2,8 @@ package model
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
 
 	"gorm.io/gorm"
 )
@@ -40,6 +43,43 @@ func logUserId(username string) (userId int, err error) {
 	return userId, err
 }
 
+// logPageTimeout bounds what the log pages ask of the logs. Without it a search
+// of a long period goes on in MySQL for minutes after its page was closed,
+// slows everybody down and keeps the table from being altered. Tests lower it.
+var logPageTimeout = 30 * time.Second
+
+// logPageDB is LOG_DB for one page of logs or its statistics.
+func logPageDB() (*gorm.DB, context.CancelFunc) {
+	// A little longer than MySQL's own limit (logPageColumns): a connection
+	// whose context ends is lost.
+	ctx, cancel := context.WithTimeout(context.Background(), logPageTimeout+time.Second)
+	return LOG_DB.WithContext(ctx), cancel
+}
+
+// logPageColumns selects columns within logPageTimeout, with hint among the
+// optimizer hints of the query. MySQL reads only one comment of hints, right
+// after the first SELECT.
+func logPageColumns(columns string, hint string) string {
+	if !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		return columns
+	}
+	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) %s */ %s", logPageTimeout.Milliseconds(), hint, columns)
+}
+
+// ErrLogSearchTooLong reports that a log page or its statistics hit
+// logPageTimeout. Asking again would take as long.
+var ErrLogSearchTooLong = common.NewMessage("Searching the logs took too long. Choose a shorter period.")
+
+// logPageError returns ErrLogSearchTooLong when err means that, else fallback.
+func logPageError(err error, fallback error) error {
+	const queryTimeout = 3024
+	var mysqlErr *mysql.MySQLError
+	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &mysqlErr) && mysqlErr.Number == queryTimeout {
+		return ErrLogSearchTooLong
+	}
+	return fallback
+}
+
 // userIndexHint makes MySQL count and sum the logs of a user from
 // idx_logs_user_usage alone (BuildLargeLogIndexes), which has every column but
 // the request ids. Otherwise it may intersect the indexes of the filters, which
@@ -49,7 +89,7 @@ func (f LogFilter) userIndexHint(userId int) string {
 	if userId == 0 || f.RequestId != "" || f.UpstreamRequestId != "" || !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		return ""
 	}
-	return "/*+ INDEX(logs idx_logs_user_usage) */ "
+	return "INDEX(logs idx_logs_user_usage)"
 }
 
 func buildLogLikeCondition(column string, value string) (string, string, error) {
@@ -613,14 +653,18 @@ func selectLogs(tx *gorm.DB, userId int, filter LogFilter) (*gorm.DB, error) {
 
 // countLogsUpToCap counts the logs tx matches, reading at most LogCountCap+1
 // of them. capped reports that more than LogCountCap match; total is then
-// LogCountCap. hint goes before the selected column.
+// LogCountCap. hint is an optimizer hint for the query of the logs.
 func countLogsUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err error) {
 	limit := LogCountCap
 	// A LIMIT on the count itself applies to its one result row, so the limit
 	// goes on the rows being counted: SELECT count(*) FROM (SELECT 1 FROM logs
 	// WHERE … LIMIT cap+1) AS matching_logs.
-	matching := tx.Session(&gorm.Session{}).Model(&Log{}).Select(hint + "1").Limit(limit + 1)
-	if err = LOG_DB.Table("(?) AS matching_logs", matching).Count(&total).Error; err != nil {
+	column := "1"
+	if hint != "" {
+		column = "/*+ " + hint + " */ 1"
+	}
+	matching := tx.Session(&gorm.Session{}).Model(&Log{}).Select(column).Limit(limit + 1)
+	if err = LOG_DB.WithContext(tx.Statement.Context).Table("(?) AS matching_logs", matching).Select(logPageColumns("count(*)", "")).Scan(&total).Error; err != nil {
 		return 0, false, err
 	}
 	if total > int64(limit) {
@@ -648,21 +692,23 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if err != nil {
 		return nil, 0, false, err
 	}
-	tx, err := selectLogs(LOG_DB, userId, filter)
+	db, cancel := logPageDB()
+	defer cancel()
+	tx, err := selectLogs(db, userId, filter)
 	if err != nil {
 		return nil, 0, false, err
 	}
 	total, totalCapped, err = countLogsUpToCap(tx, filter.userIndexHint(userId))
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, logPageError(err, err)
 	}
 	order := "logs.created_at desc, logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	err = tx.Select(logPageColumns("logs.*", "")).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, logPageError(err, err)
 	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		assignDisplayLogIds(logs, startIdx)
@@ -714,23 +760,25 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 // GetUserLogs is GetAllLogs for one user's own logs, shaped for that user.
 func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, totalCapped bool, err error) {
 	startIdx, num = boundLogPage(startIdx, num)
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
+	db, cancel := logPageDB()
+	defer cancel()
+	tx, err := filter.apply(db.Where("logs.user_id = ?", userId))
 	if err != nil {
 		return nil, 0, false, err
 	}
 	total, totalCapped, err = countLogsUpToCap(tx, filter.userIndexHint(userId))
 	if err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
-		return nil, 0, false, common.NewMessage("Failed to query logs")
+		return nil, 0, false, logPageError(err, common.NewMessage("Failed to query logs"))
 	}
 	order := "logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	err = tx.Select(logPageColumns("logs.*", "")).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
-		return nil, 0, false, common.NewMessage("Failed to query logs")
+		return nil, 0, false, logPageError(err, common.NewMessage("Failed to query logs"))
 	}
 
 	formatUserLogs(logs, startIdx)
@@ -824,10 +872,12 @@ func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp in
 		}
 	}
 	hint := LogFilter{}.userIndexHint(userId)
-	tx := LOG_DB.Table("logs").Select(hint + "COALESCE(sum(quota), 0) quota")
+	db, cancel := logPageDB()
+	defer cancel()
+	tx := db.Table("logs").Select(logPageColumns("COALESCE(sum(quota), 0) quota", hint))
 
 	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select(hint + "count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
+	rpmTpmQuery := db.Table("logs").Select(logPageColumns("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm", hint))
 
 	if userId > 0 {
 		tx = tx.Where("logs.user_id = ?", userId)
@@ -874,7 +924,7 @@ func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp in
 	// 执行查询
 	if err := tx.Scan(&stat).Error; err != nil {
 		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
-		return stat, common.NewMessage("Failed to query statistics")
+		return stat, logPageError(err, common.NewMessage("Failed to query statistics"))
 	}
 	var rateStat struct {
 		Rpm int
@@ -882,7 +932,7 @@ func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp in
 	}
 	if err := rpmTpmQuery.Scan(&rateStat).Error; err != nil {
 		common.SysError(common.LogText("failed to query rpm/tpm stat: %s", err.Error()))
-		return stat, common.NewMessage("Failed to query statistics")
+		return stat, logPageError(err, common.NewMessage("Failed to query statistics"))
 	}
 	stat.Rpm = rateStat.Rpm
 	stat.Tpm = rateStat.Tpm

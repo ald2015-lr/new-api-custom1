@@ -68,8 +68,9 @@ func hasLogIndex(name string) (bool, error) {
 
 // BuildLargeLogIndexes adds the missing largeLogIndexes one after the other,
 // while the servers go on writing logs. It calls started before each of them,
-// and progress every few seconds.
-func BuildLargeLogIndexes(started func(name string), progress func(elapsed time.Duration)) error {
+// progress every few seconds, and waiting while it does not begin because of a
+// long query.
+func BuildLargeLogIndexes(started func(name string), progress func(elapsed time.Duration), waiting func(query string, elapsed time.Duration)) error {
 	plan, err := PlanLargeLogIndexes()
 	if err != nil || len(plan.Missing) == 0 {
 		return err
@@ -95,19 +96,19 @@ func BuildLargeLogIndexes(started func(name string), progress func(elapsed time.
 			continue
 		}
 		started(index.name)
-		if err := buildLogIndex(index.name, index.columns); err != nil {
+		if err := buildLogIndex(index.name, index.columns, waiting); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func buildLogIndex(name string, columns string) error {
+func buildLogIndex(name string, columns string, waiting func(query string, elapsed time.Duration)) error {
 	db := LOG_DB.Session(&gorm.Session{PrepareStmt: false})
 	target := name + " ON logs (" + strings.ReplaceAll(columns, "#group", logGroupCol) + ")"
 	switch {
 	case common.UsingLogDatabase(common.DatabaseTypeMySQL):
-		return buildMySQLLogIndex(db, name, "CREATE INDEX "+target+" ALGORITHM=INPLACE LOCK=NONE")
+		return buildMySQLLogIndex(db, name, "CREATE INDEX "+target+" ALGORITHM=INPLACE LOCK=NONE", waiting)
 	case common.UsingLogDatabase(common.DatabaseTypePostgreSQL):
 		// What a failed build left behind.
 		if err := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + name).Error; err != nil {
@@ -119,24 +120,48 @@ func buildLogIndex(name string, columns string) error {
 	}
 }
 
+// logIndexPatience is how long an index build waits for the queries that use the
+// logs before it gives up. Tests lower it.
+var logIndexPatience = 10 * time.Minute
+
+// waitForLogQueries returns when no query has been using the logs for some
+// seconds. It fails when that takes longer than logIndexPatience.
+func waitForLogQueries(db *gorm.DB, waiting func(query string, elapsed time.Duration)) error {
+	const longQuery = 3 // seconds
+	begin := time.Now()
+	for {
+		var long struct {
+			Time int64
+			Info string
+		}
+		if err := db.Raw("SELECT time, LEFT(info, 200) AS info FROM information_schema.processlist WHERE db = DATABASE() AND id <> CONNECTION_ID() AND command <> 'Sleep' AND time >= ? AND info LIKE '%logs%' ORDER BY time DESC LIMIT 1", longQuery).Scan(&long).Error; err != nil {
+			return err
+		}
+		if long.Info == "" {
+			return nil
+		}
+		if strings.HasPrefix(long.Info, "CREATE INDEX") {
+			// Another run, or one that lost its connection, takes its time.
+			begin = time.Now()
+		} else if time.Since(begin) > logIndexPatience {
+			return errors.New(common.LogText("a query has been using the usage logs for %d seconds: %s", long.Time, long.Info))
+		}
+		waiting(long.Info, time.Duration(long.Time)*time.Second)
+		time.Sleep(3 * time.Second)
+	}
+}
+
 // buildMySQLLogIndex runs statement, which only locks the logs for a moment
 // when it begins and ends. While it waits for that lock behind a long query,
-// every other query of the logs waits behind it, so it gives up soon and tries
-// again. MySQL goes on with the statement when the connection is lost, or this
-// program stopped.
-func buildMySQLLogIndex(db *gorm.DB, name string, statement string) error {
+// every other query of the logs waits behind it, also the writes. So it waits
+// for long queries to end before it begins, and gives up soon when one is there
+// all the same. MySQL goes on with the statement when the connection is lost, or
+// this program stopped.
+func buildMySQLLogIndex(db *gorm.DB, name string, statement string, waiting func(query string, elapsed time.Duration)) error {
 	const lockWaitTimeout = 1205
 	for attempt := 1; ; attempt++ {
-		// Another run, or one that lost its connection.
-		for {
-			var running int64
-			if err := db.Raw("SELECT COUNT(*) FROM information_schema.processlist WHERE db = DATABASE() AND info LIKE ?", "CREATE INDEX idx_logs_%").Scan(&running).Error; err != nil {
-				return err
-			}
-			if running == 0 {
-				break
-			}
-			time.Sleep(3 * time.Second)
+		if err := waitForLogQueries(db, waiting); err != nil {
+			return err
 		}
 		if exists, err := hasLogIndex(name); err != nil || exists {
 			return err
@@ -145,7 +170,7 @@ func buildMySQLLogIndex(db *gorm.DB, name string, statement string) error {
 			if err := tx.Exec("SET SESSION lock_wait_timeout = 10").Error; err != nil {
 				return err
 			}
-			defer tx.Exec("SET SESSION lock_wait_timeout = DEFAULT")
+			defer tx.Session(&gorm.Session{NewDB: true}).Exec("SET SESSION lock_wait_timeout = DEFAULT")
 			return tx.Exec(statement).Error
 		})
 		if err == nil {
@@ -153,7 +178,7 @@ func buildMySQLLogIndex(db *gorm.DB, name string, statement string) error {
 		}
 		var mysqlErr *mysql.MySQLError
 		refused := errors.As(err, &mysqlErr) && mysqlErr.Number != lockWaitTimeout
-		if refused || attempt == 10 {
+		if refused || attempt == 5 {
 			return err
 		}
 		time.Sleep(3 * time.Second)

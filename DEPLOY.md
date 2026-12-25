@@ -228,7 +228,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `setting/operation_setting/quota_setting.go`（`EnableSubscriptionBalancePay`，默认关）、`model/subscription.go`（`PurchaseSubscriptionWithBalance` 开头的检查；管理员分配不受限购限制）、`controller/subscription.go`（`GetSubscriptionPlans` 关闭时把 `allow_balance_pay` 返回成 `false`）、新文件 `web/src/features/subscriptions/components/dialogs/assign-plan-dialog.tsx`、`web/src/features/subscriptions/{types.ts,components/data-table-row-actions.tsx,components/subscriptions-dialogs.tsx,components/subscriptions-provider.tsx,components/subscriptions-mutate-drawer.tsx,components/dialogs/subscription-purchase-dialog.tsx}`、`web/src/features/system-settings/{types.ts,billing/index.tsx,billing/section-registry.tsx,general/quota-settings-section.tsx}`、`web/src/i18n/`；测试 `model/bonus_test.go`、`web/src/features/subscriptions/components/__tests__/subscription-plans.test.tsx` | 余额不能买订阅、手动分配套餐（第三十八节） |
 | `model/pricing.go`（`GetPricing` 在后台读取，卡住时先用上一份；`updatePricing` 建好整份列表再一次换上）、`pkg/perf_metrics/summary_cache.go`（同上，另加「3 秒没结果再读一次」）、`web/src/lib/http-client.ts`（`askAgainWhenSlow`：5 秒没有结果再发一次） | 见第三十九节。上游在 `updatePricing` 里新增的全局变量也要改成先放进局部变量、最后在 `pricingStateLock` 下一起换上，否则别人会读到只建了一半的列表。新增只读列表接口时可以带上 `askAgainWhenSlow`，会改数据的 GET 不能带 |
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
-| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
+| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
@@ -2816,7 +2816,7 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 它显示日志大约有多少条、索引建好后占多少、建的时候要留出多少空余（排序要用临时文件，按索引的 2.5 倍算），不做任何改动。到云数据库的控制台确认磁盘剩余空间够用，再在最后加 `--apply` 开始建。磁盘写满会让整个数据库停止写入，**空间不够就先扩容**。
 
 - 建的时候网站照常使用，日志照常写入。300 万条约 20 秒，日志越多越久；数据库的磁盘和 CPU 会忙一阵，最好在人少的时候运行；
-- 三个索引一个一个建。每个开始和结束时各要锁一下日志表，等不到锁 10 秒就放弃、过一会儿再试，不会让其他查询一直排队。结束时没等到锁，这一个要重新建，已经建好的不受影响；
+- 三个索引一个一个建。每个开始和结束时各要锁一下日志表，等锁的时候写日志也要跟着排队。所以动手前先看有没有查询已经占着日志表 3 秒以上，有就显示「等它结束」和那条查询，不去抢锁；每次最多等 10 分钟，还在就停下，到数据库控制台的会话管理里结束那条查询，再运行一次。收尾时碰上慢查询，等 10 秒就放弃，这一个要重新建，最多 5 次，已经建好的不受影响。建的时候不要打开管理员的使用日志页面选很长的时间范围，也不要导出日志；
 - 中途断了（窗口关掉、网络断开），再运行一次同样的命令接着建，直到显示「索引都建好了」。数据库里还在建的那个会等它建完，不会重复建；
 - 日志存在 ClickHouse 里的不需要；
 - 程序升级时不会自动建：日志多的时候要几分钟，启动会一直等着。以后换了新的日志库，要再运行一次。
@@ -2827,6 +2827,8 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 | 同一个用户按密钥筛选的统计 | 5.7 秒以上 | 0.2 秒 |
 | 全站 30 天的统计 | 4.8 秒 | 1.1 秒 |
 | 大用户的空回检测（第一页） | 4.9 秒 | 0.1 秒 |
+
+**日志页面最多查 30 秒：** 列表、计数和统计超过 30 秒就停止，提示「查询日志超时，请选择更短的时间范围」。以前没有上限，页面关掉后数据库还会一直查到底，几分钟里拖慢所有人。这个提示用 HTTP 400 返回，网页不会自动再查一次。日志导出不受这个限制。
 
 **按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。账号删除后，别人又注册了同一个名字时，搜这个名字只会查到现在这个账号的日志；要连旧账号的一起查，在名字后面加 `%`。用户自己看的统计同样改成按账号编号算。
 

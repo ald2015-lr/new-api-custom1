@@ -1957,6 +1957,8 @@ export const STATIC_I18N_KEYS = [
   "A network intermediary returned another account's data. It was blocked. Please contact the site administrator.",
   'This page shows data that does not belong to your account, so nothing was saved. Reload the page and try again.',
   'This authorization was not started in this browser. Please start again from this browser.',
+  // Usage logs: message of the backend
+  'Searching the logs took too long. Choose a shorter period.',
   // Empty response refund: request states, reasons why a request is not
   // refunded, and what became of a refund, shown through constants.
   'Refundable',
