@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "您所在网络请求验证码过于频繁，请 {{minutes}} 分钟后再试。",
     "Took {{ms}} ms": "用时 {{ms}} 毫秒",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "收回用户 {{user_id}} 的空回退款 {{id}}（{{quota}}）",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "收回重复的空回退款 {{quota}}：有 {{count}} 个请求之前已经在旧空回网站退过",
     "Tool / function declarations the model may call": "模型可调用的工具 / 函数声明",
     "Tool call": "工具调用",
     "Tool call · #{{step}}": "工具调用 · 第 {{step}} 次",

@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "お使いのネットワークからの確認コードのリクエストが多すぎます。{{minutes}} 分後に再試行してください。",
     "Took {{ms}} ms": "{{ms}} ミリ秒かかりました",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "ユーザー {{user_id}} の空応答の返金 {{id}} を取り消しました（{{quota}}）",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "二重に返金された {{quota}} を取り消しました：{{count}} 件のリクエストは以前の返金サイトで返金済みでした",
     "Tool / function declarations the model may call": "モデルが呼び出せるツール / 関数の宣言",
     "Tool call": "ツール使用",
     "Tool call · #{{step}}": "ツール · {{step}} 回目",

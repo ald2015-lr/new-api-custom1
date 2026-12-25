@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "Trop de demandes de code de vérification depuis votre réseau. Veuillez réessayer dans {{minutes}} minutes.",
     "Took {{ms}} ms": "Durée : {{ms}} ms",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "Remboursement de réponses vides {{id}} de l'utilisateur {{user_id}} repris ({{quota}})",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "{{quota}} repris car remboursés deux fois : {{count}} requêtes avaient déjà été remboursées sur l’ancien site de remboursement",
     "Tool / function declarations the model may call": "Déclarations d'outils / fonctions que le modèle peut appeler",
     "Tool call": "Appel d’outil",
     "Tool call · #{{step}}": "Appel d’outil · n° {{step}}",

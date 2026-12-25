@@ -24,8 +24,9 @@ const (
 	// them again.
 	EmptyRefundStatusRevoked = "revoked"
 
-	// emptyRefundBatchSize is how many requests one query looks up or writes.
-	emptyRefundBatchSize = 2000
+	// emptyRefundBatchSize is how many requests one query looks up or writes:
+	// at 8 columns each, SQLite takes no more in one statement.
+	emptyRefundBatchSize = 4000
 	// emptyRefundItemLimit is how many requests the page lists.
 	emptyRefundItemLimit = 500
 	// emptyRefundLogDelay: requests of the last seconds wait for the next
@@ -344,15 +345,6 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 // whose key is in seen or comes twice (a log copied twice). It adds the keys to
 // seen.
 func dropRefunded(db *gorm.DB, logs []EmptyRefundLog, seen map[string]struct{}) ([]EmptyRefundLog, error) {
-	if err := markRefunded(db, logs, seen); err != nil {
-		return nil, err
-	}
-	return dropSeen(logs, seen), nil
-}
-
-// markRefunded adds the keys of those requests that were refunded before to
-// seen.
-func markRefunded(db *gorm.DB, logs []EmptyRefundLog, seen map[string]struct{}) error {
 	for chunk := range slices.Chunk(logs, emptyRefundBatchSize) {
 		keys := make([]string, len(chunk))
 		for i := range chunk {
@@ -360,23 +352,17 @@ func markRefunded(db *gorm.DB, logs []EmptyRefundLog, seen map[string]struct{}) 
 		}
 		var found []string
 		if err := db.Model(&EmptyRefundLog{}).Where("log_key IN ?", keys).Pluck("log_key", &found).Error; err != nil {
-			return err
+			return nil, err
 		}
 		for _, key := range found {
 			seen[key] = struct{}{}
 		}
 	}
-	return nil
-}
-
-// dropSeen leaves out the requests whose key is in seen or comes twice and adds
-// the keys to seen.
-func dropSeen(logs []EmptyRefundLog, seen map[string]struct{}) []EmptyRefundLog {
 	return slices.DeleteFunc(logs, func(log EmptyRefundLog) bool {
 		_, drop := seen[log.LogKey]
 		seen[log.LogKey] = struct{}{}
 		return drop
-	})
+	}), nil
 }
 
 // plan picks what the refund pays within the rest of the limit of the Beijing
@@ -545,7 +531,7 @@ func RevokeEmptyRefund(id int, operatorId int, operatorRole int) (*EmptyRefund, 
 			return common.NewMessage("No permission to update users of same or higher permission level")
 		}
 		refund.Status, refund.RevokedAt, refund.RevokedBy = EmptyRefundStatusRevoked, common.GetTimestamp(), operatorId
-		result := tx.Model(&EmptyRefund{}).Where("id = ? AND status = ?", id, EmptyRefundStatusGranted).
+		result := tx.Model(&EmptyRefund{}).Where("id = ? AND status = ? AND quota = ?", id, EmptyRefundStatusGranted, refund.Quota).
 			Updates(map[string]any{"status": refund.Status, "revoked_at": refund.RevokedAt, "revoked_by": operatorId})
 		if result.Error != nil {
 			return result.Error

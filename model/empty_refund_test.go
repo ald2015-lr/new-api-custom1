@@ -304,13 +304,14 @@ func TestEmptyRefund(t *testing.T) {
 			})
 
 			t.Run("the old site's refunds are imported", func(t *testing.T) {
+				ignore := func(EmptyRefundImportStep, int, int) {}
 				if dialect != "mysql" {
-					_, err := ImportEmptyRefunds("refund_system", true, nil)
+					_, err := ImportEmptyRefunds("refund_system", true, ignore)
 					assert.Error(t, err)
 					return
 				}
 				user := setup(t, 1000)
-				for i := range 6 {
+				for i := range 8 {
 					empty(t, user.Id, int64(100+i), 10)
 				}
 				var ids []int
@@ -334,7 +335,7 @@ func TestEmptyRefund(t *testing.T) {
 
 				insert(ids[3], now-104, "CODEC", 1)
 				insert(ids[3]+2000, now-103, "CODEC", 1)
-				foreign, err := ImportEmptyRefunds(old, true, nil)
+				foreign, err := ImportEmptyRefunds(old, true, ignore)
 				require.NoError(t, err)
 				assert.Equal(t, 2, foreign.Foreign, "one log id is another request, and one is missing though the logs go back that far")
 				var count int64
@@ -342,19 +343,25 @@ func TestEmptyRefund(t *testing.T) {
 				assert.Zero(t, count, "nothing is imported then")
 				require.NoError(t, DB.Exec("DELETE FROM `"+old+"`.refund_records WHERE redemption_code = 'CODEC'").Error)
 
-				var both Log
-				require.NoError(t, LOG_DB.Take(&both, ids[4]).Error)
-				here := EmptyRefund{UserId: user.Id, Status: EmptyRefundStatusGranted, Quota: 10, LogCount: 1, CreatedAt: now - 2*24*60*60}
+				here := EmptyRefund{UserId: user.Id, Status: EmptyRefundStatusGranted, Quota: 21, LogCount: 3, CreatedAt: now - 2*24*60*60}
 				require.NoError(t, DB.Create(&here).Error)
-				require.NoError(t, DB.Create(&EmptyRefundLog{RefundId: here.Id, UserId: user.Id, LogKey: emptyRefundLogKey(both.Id, both.RequestId), LogTime: both.CreatedAt, Quota: 10}).Error)
+				for _, id := range []int{ids[4], ids[6], ids[7]} {
+					var log Log
+					require.NoError(t, LOG_DB.Take(&log, id).Error)
+					require.NoError(t, DB.Create(&EmptyRefundLog{RefundId: here.Id, UserId: user.Id, LogKey: emptyRefundLogKey(log.Id, log.RequestId), RequestId: log.RequestId, LogTime: log.CreatedAt, Quota: 7}).Error)
+				}
 				insert(ids[4], now-104, "CODED", 1)
 				insert(ids[5], now-105, "CODED", 1)
+				insert(ids[6], now-106, "CODEE", 1)
+				require.NoError(t, DB.Create(&Redemption{Key: "CODEE", Status: common.RedemptionCodeStatusEnabled, Quota: 10, ExpiredTime: now - 60}).Error)
+				insert(ids[7], now-107, "CODEF", 1)
+				require.NoError(t, DB.Create(&Redemption{Key: "CODEF", Status: common.RedemptionCodeStatusEnabled, Quota: 10}).Error)
 
-				preview, err := ImportEmptyRefunds(old, false, nil)
+				preview, err := ImportEmptyRefunds(old, false, ignore)
 				require.NoError(t, err)
 				assert.InDelta(t, now-90*24*60*60, preview.StartTime, 60, "without a start time the refund stays off")
-				assert.Equal(t, EmptyRefundImport{Refunds: 4, Logs: 5, Quota: 50, PaidTwice: 1, Cleaned: 1, StartTime: preview.StartTime}, preview)
-				imported, err := ImportEmptyRefunds(old, true, nil)
+				assert.Equal(t, EmptyRefundImport{Refunds: 4, Logs: 5, Quota: 50, PaidTwice: 3, Cleaned: 1, StartTime: preview.StartTime}, preview)
+				imported, err := ImportEmptyRefunds(old, true, ignore)
 				require.NoError(t, err)
 				assert.Equal(t, preview, imported)
 				var stored []EmptyRefund
@@ -382,13 +389,35 @@ func TestEmptyRefund(t *testing.T) {
 				}
 				assert.Equal(t, map[string]bool{"": false, "CODEA": true, "CODEB": false, "CODED": false, "record-3": false}, codes)
 
+				var taken []EmptyRefundTwicePaid
+				report := func(user EmptyRefundTwicePaid) { taken = append(taken, user) }
+				for _, apply := range []bool{false, true} {
+					taken = nil
+					require.NoError(t, TakeBackTwicePaidEmptyRefunds(old, apply, report))
+					assert.Equal(t, []EmptyRefundTwicePaid{{UserId: user.Id, Username: user.Username, Logs: 2, Quota: 7, CodeQuota: 10}}, taken, "nobody was paid with the code that expired, nor yet with the usable one")
+				}
+				assert.Equal(t, 993, getUserQuotaFromDB(t, user.Id))
+				taken = nil
+				require.NoError(t, TakeBackTwicePaidEmptyRefunds(old, true, report))
+				assert.Empty(t, taken, "only once")
+				require.NoError(t, DB.Take(&here, here.Id).Error)
+				assert.Equal(t, EmptyRefund{Id: here.Id, UserId: user.Id, Status: EmptyRefundStatusGranted, Quota: 14, LogCount: 3, CreatedAt: here.CreatedAt}, here, "the rest of the refund stays")
+				_, err = Redeem("CODEF", user.Id)
+				assert.Error(t, err)
+				_, err = RevokeEmptyRefund(here.Id, 9, common.RoleAdminUser)
+				require.NoError(t, err)
+				assert.Equal(t, 979, getUserQuotaFromDB(t, user.Id))
+				scan, err = ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, 1, scan.Count, "the requests stay refunded")
+
 				require.NoError(t, DB.Exec("UPDATE `"+old+"`.refund_records SET status = 0").Error)
 				require.NoError(t, DB.Exec("INSERT INTO `"+old+"`.system_settings VALUES ('log_start_time', ?, 0)", now-500).Error)
-				again, err := ImportEmptyRefunds(old, true, nil)
+				again, err := ImportEmptyRefunds(old, true, ignore)
 				require.NoError(t, err)
-				assert.Equal(t, EmptyRefundImport{Existing: 4, Revoked: 3, StartTime: now - 500}, again)
+				assert.Equal(t, EmptyRefundImport{Existing: 4, Revoked: 3, PaidTwice: 2, StartTime: now - 500}, again)
 				assert.Equal(t, now-500, operation_setting.GetEmptyRefundSetting().StartTime)
-				again, err = ImportEmptyRefunds(old, true, nil)
+				again, err = ImportEmptyRefunds(old, true, ignore)
 				require.NoError(t, err)
 				assert.Zero(t, again.StartTime, "it only moves forward")
 			})

@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "Слишком много запросов кода подтверждения из вашей сети. Повторите попытку через {{minutes}} мин.",
     "Took {{ms}} ms": "Заняло {{ms}} мс",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "Отозван возврат за пустые ответы {{id}} пользователя {{user_id}} ({{quota}})",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "Отозвано {{quota}}, возвращённых дважды: на старом сайте возвратов уже были возвращены средства за запросы ({{count}})",
     "Tool / function declarations the model may call": "Объявления инструментов и функций, которые модель может вызывать",
     "Tool call": "Инструменты",
     "Tool call · #{{step}}": "Вызов · шаг {{step}}",

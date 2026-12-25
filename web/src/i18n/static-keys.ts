@@ -1986,6 +1986,7 @@ export const STATIC_I18N_KEYS = [
   'The excluded models can have at most {{max}} characters',
   'Refund for {{count}} requests without output',
   'An administrator took back the refund of {{quota}} for requests without output',
+  'Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before',
   'Took back empty response refund {{id}} of user {{user_id}} ({{quota}})',
   // Subscription purchase with the balance: refusals of the backend.
   'Buying subscriptions with the balance is turned off',
