@@ -208,7 +208,10 @@ export type CodexCredentialRefreshResponse = {
 export async function getChannels(
   params: GetChannelsParams = {}
 ): Promise<GetChannelsResponse> {
-  const res = await api.get('/api/channel/', { params })
+  const res = await api.get('/api/channel/', {
+    params,
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -218,7 +221,10 @@ export async function getChannels(
 export async function searchChannels(
   params: SearchChannelsParams
 ): Promise<SearchChannelsResponse> {
-  const res = await api.get('/api/channel/search', { params })
+  const res = await api.get('/api/channel/search', {
+    params,
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 

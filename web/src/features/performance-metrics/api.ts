@@ -49,6 +49,7 @@ export async function getPerfMetricsSummary(
   return getForVisitors<PerfSummaryAllData>('/api/perf-metrics/summary', {
     params: { hours },
     disableDuplicate: true,
+    askAgainWhenSlow: true,
   })
 }
 
@@ -63,6 +64,7 @@ export async function getPerfMetrics(
       hours,
     },
     disableDuplicate: true,
+    askAgainWhenSlow: true,
   })
   return res.data
 }

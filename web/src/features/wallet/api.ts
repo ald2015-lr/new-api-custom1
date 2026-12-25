@@ -57,7 +57,9 @@ export function isApiSuccess(response: ApiResponse): boolean {
  * Get topup configuration info
  */
 export async function getTopupInfo(): Promise<TopupInfoResponse> {
-  const res = await api.get('/api/user/topup/info')
+  const res = await api.get('/api/user/topup/info', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -204,7 +206,9 @@ export async function transferAffiliateQuota(
  * Get the current user's expiring rewards and pending invitation rewards
  */
 export async function getSelfBonus(): Promise<SelfBonusResponse> {
-  const res = await api.get('/api/user/bonus')
+  const res = await api.get('/api/user/bonus', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -223,7 +227,9 @@ export async function getUserBillingHistory(
   if (keyword) {
     params.append('keyword', keyword)
   }
-  const res = await api.get(`/api/user/topup/self?${params.toString()}`)
+  const res = await api.get(`/api/user/topup/self?${params.toString()}`, {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 

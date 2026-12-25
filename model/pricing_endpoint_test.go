@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -228,6 +229,64 @@ func TestInitChannelCacheInvalidatesPricingCache(t *testing.T) {
 		constant.EndpointTypeOpenAI,
 		constant.EndpointTypeOpenAIResponse,
 	}, updated["gemini-3.5-flash"])
+}
+
+// TestGetPricingOutlastsAHangingBuild: while a build hangs, requests get the
+// previous price list after a short wait, and changes made meanwhile are not
+// held up; the first build after it shows them.
+func TestGetPricingOutlastsAHangingBuild(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	insertPricingEndpointChannel(t, 303, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 303, "gpt-first")
+	require.Contains(t, pricingByModel(GetPricing()), "gpt-first")
+
+	// Held as by a build whose connection hangs.
+	updatePricingLock.Lock()
+	insertPricingEndpointAbility(t, 303, "gpt-second")
+	InvalidatePricingCache()
+	during := pricingByModel(GetPricing())
+	vendors := GetVendors()
+	updatePricingLock.Unlock()
+	assert.Contains(t, during, "gpt-first")
+	assert.NotContains(t, during, "gpt-second")
+	assert.NotEmpty(t, vendors)
+
+	assert.Eventually(t, func() bool {
+		_, listed := pricingByModel(GetPricing())["gpt-second"]
+		return listed
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+// TestGetPricingUsesAListPublishedWhileItWaits: a request waiting behind
+// another build answers with what that one published, and its own build does
+// not read the same again.
+func TestGetPricingUsesAListPublishedWhileItWaits(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	insertPricingEndpointChannel(t, 304, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 304, "gpt-first")
+	require.Contains(t, pricingByModel(GetPricing()), "gpt-first")
+
+	updatePricingLock.Lock()
+	insertPricingEndpointAbility(t, 304, "gpt-second")
+	InvalidatePricingCache()
+	answer := make(chan []Pricing, 1)
+	go func() { answer <- GetPricing() }()
+	var build *pricingBuild
+	require.Eventually(t, func() bool {
+		pricingStateLock.RLock()
+		defer pricingStateLock.RUnlock()
+		build = currentPricingBuild
+		return build != nil
+	}, 10*time.Second, time.Millisecond)
+	updatePricing()
+	publishedAt := lastGetPricingTime
+	// The lock stays taken, so the request runs into its time limit.
+	waited := pricingByModel(<-answer)
+	updatePricingLock.Unlock()
+	assert.Contains(t, waited, "gpt-second")
+
+	<-build.done
+	assert.Equal(t, publishedAt, lastGetPricingTime)
 }
 
 func TestInitChannelCacheInvalidatesStartupPricingBuiltBeforeChannelCache(t *testing.T) {

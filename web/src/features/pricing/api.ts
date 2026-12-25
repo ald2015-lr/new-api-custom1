@@ -26,5 +26,7 @@ import type { PricingData } from './types'
 
 /** Get model pricing data. */
 export async function getPricing(): Promise<PricingData> {
-  return getForVisitors<PricingData>('/api/pricing')
+  return getForVisitors<PricingData>('/api/pricing', {
+    askAgainWhenSlow: true,
+  })
 }

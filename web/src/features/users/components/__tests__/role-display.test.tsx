@@ -169,7 +169,10 @@ it.each([
     )
 
     await waitFor(() =>
-      expect(get).toHaveBeenLastCalledWith(searchUrl('10', adminRole))
+      expect(get).toHaveBeenLastCalledWith(
+        searchUrl('10', adminRole),
+        expect.anything()
+      )
     )
     expect(router.state.location.search).toMatchObject({
       role: [adminRole === 'deputy' ? 'deputy' : '10'],
@@ -180,6 +183,6 @@ it.each([
 it('restores the Deputy Admin role filter from the page URL on load', async () => {
   const { get } = await renderUsers('en', '/users/?role=%5B%22deputy%22%5D')
 
-  expect(get).toHaveBeenCalledWith(searchUrl('10', 'deputy'))
+  expect(get).toHaveBeenCalledWith(searchUrl('10', 'deputy'), expect.anything())
   expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
 })

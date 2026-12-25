@@ -14,6 +14,8 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
+
+	"github.com/bytedance/gopkg/util/gopool"
 )
 
 type PricingPluginVariant struct {
@@ -63,12 +65,30 @@ type PricingVendor struct {
 	Icon        string `json:"icon,omitempty"`
 }
 
+// pricingCacheTTL is how long a built price list is answered as it is. A build
+// reads the database, and one connection to a remote database can hang for tens
+// of seconds: a request then waits pricingStaleWait for the build under way and
+// gets the previous list, if that is at most pricingStaleTTL old.
+const (
+	pricingCacheTTL  = time.Minute
+	pricingStaleTTL  = 10 * time.Minute
+	pricingStaleWait = 3 * time.Second
+)
+
 var (
+	// updatePricingLock is held by the build under way.
+	updatePricingLock sync.Mutex
+
+	// pricingStateLock guards the variables below for the moment they are read
+	// or replaced, never during a build. What they point to does not change.
+	pricingStateLock     sync.RWMutex
 	pricingMap           []Pricing
 	vendorsList          []PricingVendor
 	supportedEndpointMap map[string]common.EndpointInfo
 	lastGetPricingTime   time.Time
-	updatePricingLock    sync.Mutex
+	pricingGeneration    int           // counts InvalidatePricingCache
+	pricingBuiltIn       int           // the generation the list was built in
+	currentPricingBuild  *pricingBuild // the one requests wait for, if any
 
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
 	modelEnableGroups     = make(map[string][]string)
@@ -81,35 +101,80 @@ var (
 	modelSupportEndpointsLock = sync.RWMutex{}
 )
 
+type pricingBuild struct {
+	began time.Time
+	done  chan struct{}
+}
+
+// pricingIsFresh reports that no build is needed; the caller holds
+// pricingStateLock.
+func pricingIsFresh() bool {
+	return len(pricingMap) > 0 && pricingBuiltIn == pricingGeneration && time.Since(lastGetPricingTime) <= pricingCacheTTL
+}
+
 func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
+	pricingStateLock.Lock()
+	previous, age := pricingMap, time.Since(lastGetPricingTime)
+	if pricingIsFresh() {
+		pricingStateLock.Unlock()
+		return previous
+	}
+	build := currentPricingBuild
+	if build == nil {
+		build = &pricingBuild{began: time.Now(), done: make(chan struct{})}
+		currentPricingBuild = build
+		gopool.Go(build.run)
+	}
+	pricingStateLock.Unlock()
+
+	if len(previous) == 0 || age > pricingStaleTTL {
+		<-build.done
+	} else {
+		select {
+		case <-build.done:
+		case <-time.After(pricingStaleWait - time.Since(build.began)):
 		}
 	}
+	pricingStateLock.RLock()
+	defer pricingStateLock.RUnlock()
 	return pricingMap
 }
 
-func InvalidatePricingCache() {
+func (build *pricingBuild) run() {
+	defer close(build.done)
+	defer func() {
+		pricingStateLock.Lock()
+		defer pricingStateLock.Unlock()
+		if currentPricingBuild == build {
+			currentPricingBuild = nil
+		}
+	}()
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
+	// The build this one waited for may have read everything already.
+	pricingStateLock.RLock()
+	fresh := pricingIsFresh()
+	pricingStateLock.RUnlock()
+	if !fresh {
+		updatePricing()
+	}
+}
 
-	pricingMap = nil
-	vendorsList = nil
-	lastGetPricingTime = time.Time{}
+// InvalidatePricingCache makes the next request build the price list anew,
+// from what the database holds then. It does not wait for the build under way,
+// whose list then counts as out of date.
+func InvalidatePricingCache() {
+	pricingStateLock.Lock()
+	defer pricingStateLock.Unlock()
+	pricingGeneration++
+	currentPricingBuild = nil
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
 func GetVendors() []PricingVendor {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		// 保证先刷新一次
-		GetPricing()
-	}
+	GetPricing()
+	pricingStateLock.RLock()
+	defer pricingStateLock.RUnlock()
 	return vendorsList
 }
 
@@ -149,8 +214,8 @@ func pricingUsesRelayRoutes(channelType int) bool {
 // loadPricingAdvancedCustomConfigs runs inside updatePricing while
 // updatePricingLock is held, and nests channelSyncLock.RLock. This defines the
 // global lock order updatePricingLock -> channelSyncLock: any code path holding
-// channelSyncLock must release it before touching the pricing cache (see
-// InitChannelCache / CacheUpdateChannel), otherwise it deadlocks.
+// channelSyncLock must release it before calling GetPricing or RefreshPricing,
+// otherwise it deadlocks.
 // The returned configs are pointers shared with the channel cache; they are
 // replaced wholesale on update and never mutated in place, so reading them after
 // RUnlock is safe.
@@ -214,8 +279,12 @@ func appendPricingEndpoint(endpoints []string, endpoint string) []string {
 	return append(endpoints, endpoint)
 }
 
+// updatePricing builds the price list and puts it in place at the end, so no
+// reader sees a part of it. The caller holds updatePricingLock.
 func updatePricing() {
-	//modelRatios := common.GetModelRatios()
+	pricingStateLock.RLock()
+	generation := pricingGeneration
+	pricingStateLock.RUnlock()
 	enableAbilities, err := GetAllEnableAbilityWithChannels()
 	if err != nil {
 		common.SysLog(common.LogText("GetAllEnableAbilityWithChannels error: %v", err))
@@ -242,8 +311,7 @@ func updatePricing() {
 	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
 
 	// 构建对前端友好的供应商列表（同名供应商只保留一条）
-	var vendorAliases map[int]int
-	vendorsList, vendorAliases = dedupePricingVendors(vendorMap)
+	vendorList, vendorAliases := dedupePricingVendors(vendorMap)
 
 	modelGroupsMap := make(map[string]*types.Set[string])
 	pluginGeneration := jsplugin.DefaultRegistry.Generation()
@@ -305,24 +373,24 @@ func updatePricing() {
 		}
 	}
 
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
+	supportedEndpointTypes := make(map[string][]constant.EndpointType)
 	for model, endpoints := range modelSupportEndpointsStr {
 		supportedEndpoints := make([]constant.EndpointType, 0)
 		for _, endpointStr := range endpoints {
 			endpointType := constant.EndpointType(endpointStr)
 			supportedEndpoints = append(supportedEndpoints, endpointType)
 		}
-		modelSupportEndpointTypes[model] = supportedEndpoints
+		supportedEndpointTypes[model] = supportedEndpoints
 	}
 
 	// 构建全局 supportedEndpointMap（默认 + 自定义覆盖）
-	supportedEndpointMap = make(map[string]common.EndpointInfo)
+	endpointInfos := make(map[string]common.EndpointInfo)
 	// 1. 默认端点
-	for _, endpoints := range modelSupportEndpointTypes {
+	for _, endpoints := range supportedEndpointTypes {
 		for _, et := range endpoints {
 			if info, ok := common.GetDefaultEndpointInfo(et); ok {
-				if _, exists := supportedEndpointMap[string(et)]; !exists {
-					supportedEndpointMap[string(et)] = info
+				if _, exists := endpointInfos[string(et)]; !exists {
+					endpointInfos[string(et)] = info
 				}
 			}
 		}
@@ -337,7 +405,7 @@ func updatePricing() {
 			for k, v := range raw {
 				switch val := v.(type) {
 				case string:
-					supportedEndpointMap[k] = common.EndpointInfo{Path: val, Method: "POST"}
+					endpointInfos[k] = common.EndpointInfo{Path: val, Method: "POST"}
 				case map[string]any:
 					ep := common.EndpointInfo{Method: "POST"}
 					if p, ok := val["path"].(string); ok {
@@ -346,7 +414,7 @@ func updatePricing() {
 					if m, ok := val["method"].(string); ok {
 						ep.Method = strings.ToUpper(m)
 					}
-					supportedEndpointMap[k] = ep
+					endpointInfos[k] = ep
 				default:
 					// ignore unsupported types
 				}
@@ -354,12 +422,12 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	pricingList := make([]Pricing, 0)
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
 			EnableGroup:            groups.Items(),
-			SupportedEndpointTypes: modelSupportEndpointTypes[model],
+			SupportedEndpointTypes: supportedEndpointTypes[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
@@ -482,28 +550,37 @@ func updatePricing() {
 			// reject it.
 			pricing.OrdinaryPricing = (relayed || ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
 		}
-		pricingMap = append(pricingMap, pricing)
+		pricingList = append(pricingList, pricing)
 	}
 
 	// 防止大更新后数据不通用
-	if len(pricingMap) > 0 {
-		pricingMap[0].PricingVersion = "5a90f2b86c08bd983a9a2e6d66c255f4eaef9c4bc934386d2b6ae84ef0ff1f1f"
+	if len(pricingList) > 0 {
+		pricingList[0].PricingVersion = "5a90f2b86c08bd983a9a2e6d66c255f4eaef9c4bc934386d2b6ae84ef0ff1f1f"
 	}
 
 	// 刷新缓存映射，供高并发快速查询
-	modelEnableGroupsLock.Lock()
-	modelEnableGroups = make(map[string][]string)
-	modelQuotaTypeMap = make(map[string]int)
-	for _, p := range pricingMap {
-		modelEnableGroups[p.ModelName] = p.EnableGroup
-		modelQuotaTypeMap[p.ModelName] = p.QuotaType
+	enableGroups := make(map[string][]string, len(pricingList))
+	quotaTypes := make(map[string]int, len(pricingList))
+	for _, p := range pricingList {
+		enableGroups[p.ModelName] = p.EnableGroup
+		quotaTypes[p.ModelName] = p.QuotaType
 	}
+	modelEnableGroupsLock.Lock()
+	modelEnableGroups, modelQuotaTypeMap = enableGroups, quotaTypes
 	modelEnableGroupsLock.Unlock()
+	modelSupportEndpointsLock.Lock()
+	modelSupportEndpointTypes = supportedEndpointTypes
+	modelSupportEndpointsLock.Unlock()
 
-	lastGetPricingTime = time.Now()
+	pricingStateLock.Lock()
+	defer pricingStateLock.Unlock()
+	pricingMap, vendorsList, supportedEndpointMap = pricingList, vendorList, endpointInfos
+	pricingBuiltIn, lastGetPricingTime = generation, time.Now()
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
+	pricingStateLock.RLock()
+	defer pricingStateLock.RUnlock()
 	return supportedEndpointMap
 }

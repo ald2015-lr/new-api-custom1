@@ -64,6 +64,7 @@ export async function getUsers(
       sort_by,
       sort_order,
     },
+    askAgainWhenSlow: true,
   })
   return res.data
 }
@@ -106,7 +107,9 @@ export async function searchUsers(
   queryParams.set('page_size', String(page_size))
   if (sort_by) queryParams.set('sort_by', sort_by)
   if (sort_order) queryParams.set('sort_order', sort_order)
-  const res = await api.get(`/api/user/search?${queryParams.toString()}`)
+  const res = await api.get(`/api/user/search?${queryParams.toString()}`, {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 

@@ -45,6 +45,7 @@ export type { ApiRequestConfig } from '@/lib/http-client'
 export async function getSelf() {
   const res = await api.get('/api/user/self', {
     skipErrorHandler: true,
+    askAgainWhenSlow: true,
   })
   return assertOwnUserProfile(res.data)
 }
@@ -54,7 +55,9 @@ export async function getUserModels(): Promise<{
   message?: string
   data?: string[]
 }> {
-  const res = await api.get('/api/user/models')
+  const res = await api.get('/api/user/models', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -75,7 +78,9 @@ export async function getUserGroups(): Promise<{
   /** Absent when the backend predates recharge-gated groups. */
   locked?: Record<string, LockedUserGroup>
 }> {
-  const res = await api.get('/api/user/self/groups')
+  const res = await api.get('/api/user/self/groups', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -84,7 +89,7 @@ export async function getUserGroups(): Promise<{
 // ============================================================================
 
 export async function getStatus() {
-  const res = await api.get('/api/status')
+  const res = await api.get('/api/status', { askAgainWhenSlow: true })
   return requireServerSuccess(res.data)?.data as Record<string, unknown>
 }
 

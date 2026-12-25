@@ -20,6 +20,7 @@ import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -281,7 +282,7 @@ it('shows the kept strips with the cards when the square is opened again 6 minut
   )
 })
 
-it('keeps the no-data dash while a summary that never arrived is asked again every minute', async () => {
+it('keeps the no-data dash while a summary that never arrived is asked again after ten seconds', async () => {
   const fails = () => {
     throw new Error('Network Error')
   }
@@ -296,7 +297,7 @@ it('keeps the no-data dash while a summary that never arrived is asked again eve
   const retry = heldAnswer(summaryPayload())
   summaryAnswers.push(retry.answer)
 
-  await act(() => vi.advanceTimersByTimeAsync(60_000))
+  await act(() => vi.advanceTimersByTimeAsync(10_000))
 
   await waitFor(() =>
     expect(requestsTo('/api/perf-metrics/summary')).toHaveLength(2)
@@ -311,6 +312,44 @@ it('keeps the no-data dash while a summary that never arrived is asked again eve
   await waitFor(() =>
     expect(stripOf('model-01')).toHaveAccessibleName('Success rate')
   )
+})
+
+it('sends the summary request again when the first one hangs', async () => {
+  summaryAnswers.push(() => new Promise(() => undefined))
+  renderWithClient(<Pricing />)
+  await screen.findByRole('heading', { name: 'model-01' })
+  expect(stripOf('model-01')).toHaveAccessibleName('Loading')
+
+  await act(() => vi.advanceTimersByTimeAsync(5_000))
+
+  await waitFor(() =>
+    expect(stripOf('model-01')).toHaveAccessibleName('Success rate')
+  )
+  expect(requestsTo('/api/perf-metrics/summary')).toHaveLength(2)
+})
+
+it('reads the summary at once when the tab is shown again after a while in the background', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get')
+  try {
+    renderWithClient(<Pricing />)
+    await screen.findByRole('heading', { name: 'model-01' })
+    await waitFor(() =>
+      expect(stripOf('model-01')).toHaveAccessibleName('Success rate')
+    )
+    visibility.mockReturnValue('hidden')
+    fireEvent(document, new Event('visibilitychange', { bubbles: true }))
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000))
+    expect(requestsTo('/api/perf-metrics/summary')).toHaveLength(1)
+
+    visibility.mockReturnValue('visible')
+    fireEvent(document, new Event('visibilitychange', { bubbles: true }))
+
+    await waitFor(() =>
+      expect(requestsTo('/api/perf-metrics/summary')).toHaveLength(2)
+    )
+  } finally {
+    visibility.mockRestore()
+  }
 })
 
 it('shows no toast and keeps the bars when a minute refresh of the summary fails', async () => {

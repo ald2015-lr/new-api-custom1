@@ -84,7 +84,9 @@ async function fetchLogs<T>(
     ...params,
   })
   const path = buildLogsListPath(collection, isAdmin)
-  const res = await api.get(`${path}?${queryParams}`)
+  const res = await api.get(`${path}?${queryParams}`, {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
