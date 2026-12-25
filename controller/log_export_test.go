@@ -110,7 +110,9 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				mainType = common.DatabaseTypeSQLite
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
-			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}))
+			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}, &model.User{}))
+			// Bob goes by another name now.
+			require.NoError(t, mainDB.Create([]model.User{{Id: 1, Username: "alice", AffCode: "a"}, {Id: 2, Username: "robert", AffCode: "b"}}).Error)
 			if tc.kind == "clickhouse" {
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
@@ -134,6 +136,15 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			listed = callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query+"&username=alice")[0]
 			require.Equal(t, true, listed["success"])
 			assert.EqualValues(t, 2, listed["data"].(map[string]any)["total"])
+
+			for username, want := range map[string]struct{ total, quota int }{"alice": {2, 10}, "robert": {1, 20}, "bob": {1, 20}, "ali%25": {2, 10}, "nobody": {0, 0}} {
+				listed = callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query+"&username="+username)[0]
+				assert.EqualValues(t, want.total, listed["data"].(map[string]any)["total"], username)
+				stat := callLogHandler(t, GetLogsStat, 3, common.RoleAdminUser, query+"&username="+username)[0]
+				assert.EqualValues(t, want.quota, stat["data"].(map[string]any)["quota"], username)
+			}
+			ownStat := callLogHandler(t, GetLogsSelfStat, 2, common.RoleCommonUser, query)[0]
+			assert.EqualValues(t, 20, ownStat["data"].(map[string]any)["quota"], "also what was used under another name")
 
 			own := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query)
 			require.Len(t, own, 3)

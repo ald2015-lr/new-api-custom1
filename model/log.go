@@ -29,6 +29,22 @@ func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm
 	return tx.Where(column+" = ?", value), nil
 }
 
+// applyLogUsernameFilter finds the logs of the account that has the username
+// now, by its id: the logs are indexed by user and time. When no account has
+// it, or it is a pattern, it finds the logs written under that name.
+func applyLogUsernameFilter(tx *gorm.DB, username string) (*gorm.DB, error) {
+	if username != "" && !strings.Contains(username, "%") {
+		var userId int
+		if err := DB.Unscoped().Model(&User{}).Where("username = ?", username).Limit(1).Select("id").Scan(&userId).Error; err != nil {
+			return nil, err
+		}
+		if userId > 0 {
+			return tx.Where("logs.user_id = ?", userId), nil
+		}
+	}
+	return applyExplicitLogTextFilter(tx, "logs.username", username)
+}
+
 func buildLogLikeCondition(column string, value string) (string, string, error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		pattern, err := sanitizeClickHouseLikePattern(value)
@@ -545,7 +561,7 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
 		return nil, err
 	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
+	if tx, err = applyLogUsernameFilter(tx, f.Username); err != nil {
 		return nil, err
 	}
 	if f.TokenName != "" {
@@ -774,16 +790,22 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+// SumUsedQuota sums the consumption the filters match and the requests and
+// tokens of the last minute. userId 0 takes every user.
+func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+	if userId > 0 {
+		tx = tx.Where("logs.user_id = ?", userId)
+		rpmTpmQuery = rpmTpmQuery.Where("logs.user_id = ?", userId)
+	}
+	if tx, err = applyLogUsernameFilter(tx, username); err != nil {
 		return stat, err
 	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
+	if rpmTpmQuery, err = applyLogUsernameFilter(rpmTpmQuery, username); err != nil {
 		return stat, err
 	}
 	if tokenName != "" {

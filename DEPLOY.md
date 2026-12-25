@@ -228,6 +228,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `setting/operation_setting/quota_setting.go`（`EnableSubscriptionBalancePay`，默认关）、`model/subscription.go`（`PurchaseSubscriptionWithBalance` 开头的检查；管理员分配不受限购限制）、`controller/subscription.go`（`GetSubscriptionPlans` 关闭时把 `allow_balance_pay` 返回成 `false`）、新文件 `web/src/features/subscriptions/components/dialogs/assign-plan-dialog.tsx`、`web/src/features/subscriptions/{types.ts,components/data-table-row-actions.tsx,components/subscriptions-dialogs.tsx,components/subscriptions-provider.tsx,components/subscriptions-mutate-drawer.tsx,components/dialogs/subscription-purchase-dialog.tsx}`、`web/src/features/system-settings/{types.ts,billing/index.tsx,billing/section-registry.tsx,general/quota-settings-section.tsx}`、`web/src/i18n/`；测试 `model/bonus_test.go`、`web/src/features/subscriptions/components/__tests__/subscription-plans.test.tsx` | 余额不能买订阅、手动分配套餐（第三十八节） |
 | `model/pricing.go`（`GetPricing` 在后台读取，卡住时先用上一份；`updatePricing` 建好整份列表再一次换上）、`pkg/perf_metrics/summary_cache.go`（同上，另加「3 秒没结果再读一次」）、`web/src/lib/http-client.ts`（`askAgainWhenSlow`：5 秒没有结果再发一次） | 见第三十九节。上游在 `updatePricing` 里新增的全局变量也要改成先放进局部变量、最后在 `pricingStateLock` 下一起换上，否则别人会读到只建了一半的列表。新增只读列表接口时可以带上 `askAgainWhenSlow`，会改数据的 GET 不能带 |
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
+| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令），以及 `model/log.go`（`applyLogUsernameFilter`，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2792,9 +2793,37 @@ GROUP BY r.user_id, u.username ORDER BY total DESC LIMIT 20;
 - 浏览器：各个列表和基本信息的读取（API 密钥、使用日志、渠道、用户、钱包、订阅、空回退款记录、模型广场、个人信息、系统状态）5 秒没有结果就自动再发一次，先回来的算数，另一次取消。只重发一次，只用于不改数据的读取；保存、支付、渠道测试、日志统计和导出不重发，每分钟有次数限制的密钥搜索和空回检测也不重发。用户在这 5 秒内退出或换了账号时不重发。真的很慢的查询因此可能多执行一次；
 - 模型广场的价格：每分钟或渠道、价格有改动时重新读取。以前读取卡住时所有访客一起等，现在最多等 3 秒，先用上一份（不超过 10 分钟），读完后换成新的。计费不用这份列表，不受影响。渠道改动也不再等正在进行的读取；
 - 状态条见第三十节「数据库连接偶尔卡住时」。
+- 连接 MySQL（`model/mysql_dial.go`）：连接池每 60 秒换一批新连接，以前每条新连接都要重新查一次域名。查域名的包丢一个要等 5 秒，建立连接的第一个包丢一个要等 1、3、7 秒，看起来就是「无论查什么都偶尔卡住」。现在记住数据库的地址，超过 1 分钟时先用旧地址、同时在后台重新查；1 秒没连上就另起一次（会重新查地址，数据库换了地址也能连上），最多 4 次，先连上的算数，最多等 30 秒。已经连上之后才卡住的，仍然靠上面几条。
 
 **根本的解决办法：** 服务器和数据库在同一个云、同一个地区、同一个私有网络时，把 `SQL_DSN` 里的地址改成数据库的内网地址。不在同一个云的服务器只能走公网，程序只能减少影响。
 
 **怎么看是不是这个原因：** 日志里同一时间只有个别查询很慢（`SLOW SQL`，几秒到几十秒），其他查询正常，就是连接卡住；所有查询一起变慢，是数据库太忙。
 
 **升级与回滚：** 不改数据库，没有新设置。
+
+## 四十、日志很多时：查日志、统计和空回检测很慢
+
+**原因：** 使用日志几百万条以上时，两类查询要读大量日志：右上角的统计（要把时间范围内的日志加起来），和空回检测（要在一个用户的全部日志里找没有输出的）。空回检测超过 30 秒就提示「查询超时」。
+
+**做法：** 给日志表加三个索引，只需要做一次。所有服务器共用一个日志库时，在任意一台上运行：
+
+```bash
+docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
+```
+
+- 建的时候网站照常使用，日志照常写入。300 万条约 10 秒，日志越多越久；数据库的磁盘和 CPU 会忙一阵，最好在人少的时候运行；
+- 三个索引在 300 万条日志时一共约 600 MB，运行前确认数据库的磁盘有空余；
+- 开始和结束时各要锁一下日志表。有很慢的查询占着时，它等 5 秒就放弃、过一会儿再试，最多 10 次，不会让其他查询一直排队；
+- 窗口关掉、网络断开都没关系，数据库会继续建完。再运行一次会接着等，建过的不会重复建；
+- 日志存在 ClickHouse 里的不需要；
+- 程序升级时不会自动建：日志多的时候要几分钟，启动会一直等着。以后换了新的日志库，要再运行一次。
+
+| 300 万条日志，MySQL 8.0 | 建之前 | 建之后 |
+|---|---|---|
+| 查一个大用户 30 天的统计 | 6.1 秒 | 0.2 秒 |
+| 全站 30 天的统计 | 4.8 秒 | 1.1 秒 |
+| 大用户的空回检测（第一页） | 4.9 秒 | 0.1 秒 |
+
+**按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。用户自己看的统计同样改成按账号编号算。
+
+**撤销：** 不想要这些索引时，在数据库里删掉 `idx_logs_user_usage`、`idx_logs_time_usage`、`idx_logs_user_empty`，程序不受影响，只是变慢。回滚到旧版本不用删。
