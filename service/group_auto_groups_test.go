@@ -92,3 +92,19 @@ func TestGetRequestAutoGroupsDropsGatedGroupsBeforeApplyingLimit(t *testing.T) {
 	common.SetContextKey(listed, constant.ContextKeyGroupAccessSubject, GroupAccessSubject{UserId: 7, Group: "default"})
 	assert.Equal(t, []string{"vip", "default", "svip"}, GetRequestAutoGroups(listed, "default"))
 }
+
+func TestSelectableGroupsLeavesOutGroupsNobodyCanChoose(t *testing.T) {
+	configureRequestAutoGroupsTest(t)
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"vip":"VIP","default":"Default","auto":"Auto"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"svip":1,"retired":1,"partner":1}`))
+	special := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup
+	original := special.ReadAll()
+	t.Cleanup(func() {
+		special.Clear()
+		special.AddAll(original)
+	})
+	special.Clear()
+	special.Set("vip", map[string]string{"+:partner": "Partners", "svip": "SVIP", "-:retired": "", "-:default": "", "+:unpriced": ""})
+
+	assert.Equal(t, []string{"default", "partner", "svip", "vip"}, SelectableGroups())
+}
