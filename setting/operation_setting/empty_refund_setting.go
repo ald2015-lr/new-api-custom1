@@ -37,7 +37,6 @@ var (
 		MaxDays:         EmptyRefundMaxDays,
 		DailyLimitQuota: 150_000_000, // $300 at the default quota per unit
 		RefundRefused:   true,
-		RefundAborted:   true,
 	}
 )
 

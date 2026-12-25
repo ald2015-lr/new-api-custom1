@@ -138,7 +138,7 @@ const defaultBillingSettings: BillingSettings = {
   'empty_refund_setting.daily_limit_quota': 150000000,
   'empty_refund_setting.start_time': 0,
   'empty_refund_setting.refund_refused': true,
-  'empty_refund_setting.refund_aborted': true,
+  'empty_refund_setting.refund_aborted': false,
   'empty_refund_setting.excluded_models': '',
 }
 

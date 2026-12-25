@@ -58,7 +58,7 @@ const defaults = {
   max_days: 90,
   start_time: 0,
   refund_refused: true,
-  refund_aborted: true,
+  refund_aborted: false,
   excluded_models: '',
 }
 
