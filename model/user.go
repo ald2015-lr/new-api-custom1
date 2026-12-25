@@ -438,38 +438,19 @@ func GetMaxUserId() int {
 }
 
 func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (users []*User, total int64, err error) {
-	// Start transaction
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
-	// Get total count within transaction
-	err = tx.Unscoped().Model(&User{}).Count(&total).Error
+	// Get total count
+	err = DB.Unscoped().Model(&User{}).Count(&total).Error
 	if err != nil {
-		tx.Rollback()
 		return nil, 0, err
 	}
 
-	// Get paginated users within same transaction
+	// Get paginated users
 	order := resolveUserSortOptions(sortOptions)
-	err = order.Apply(tx.Unscoped()).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Omit("password", "access_token").Find(&users).Error
+	err = order.Apply(DB.Unscoped()).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Omit("password", "access_token").Find(&users).Error
 	if err != nil {
-		tx.Rollback()
 		return nil, 0, err
 	}
-	if err = fillUserInviteInfo(tx, users); err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	// Commit transaction
-	if err = tx.Commit().Error; err != nil {
+	if err = fillUserInviteInfo(DB, users); err != nil {
 		return nil, 0, err
 	}
 
@@ -567,22 +548,11 @@ func SearchUsers(keyword string, group string, role *int, status *int, inviterId
 	var total int64
 	var err error
 
-	// 开始事务
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
 	// 构建基础查询
-	query := tx.Unscoped().Model(&User{})
+	query := DB.Unscoped().Model(&User{})
 	if inviterId != nil {
 		// Exactly the users the inviter's invite_count counts.
-		query = countedInvitees(tx).Where("inviter_id = ?", *inviterId)
+		query = countedInvitees(DB).Where("inviter_id = ?", *inviterId)
 	}
 
 	// 构建搜索条件
@@ -622,7 +592,6 @@ func SearchUsers(keyword string, group string, role *int, status *int, inviterId
 	// 获取总数
 	err = query.Count(&total).Error
 	if err != nil {
-		tx.Rollback()
 		return nil, 0, err
 	}
 
@@ -630,16 +599,9 @@ func SearchUsers(keyword string, group string, role *int, status *int, inviterId
 	order := resolveUserSortOptions(sortOptions)
 	err = order.Apply(query.Omit("password", "access_token")).Limit(num).Offset(startIdx).Find(&users).Error
 	if err != nil {
-		tx.Rollback()
 		return nil, 0, err
 	}
-	if err = fillUserInviteInfo(tx, users); err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	// 提交事务
-	if err = tx.Commit().Error; err != nil {
+	if err = fillUserInviteInfo(DB, users); err != nil {
 		return nil, 0, err
 	}
 

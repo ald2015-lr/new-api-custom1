@@ -29,6 +29,29 @@ func applyExplicitLogTextFilter(tx *gorm.DB, column string, value string) (*gorm
 	return tx.Where(column+" = ?", value), nil
 }
 
+// logUserId returns the id of the account that has the username now: the logs
+// are indexed by user and time. It is 0 when no account has it, or it is a
+// pattern; the logs written under that name are searched then.
+func logUserId(username string) (userId int, err error) {
+	if username == "" || strings.Contains(username, "%") {
+		return 0, nil
+	}
+	err = DB.Unscoped().Model(&User{}).Where("username = ?", username).Limit(1).Select("id").Scan(&userId).Error
+	return userId, err
+}
+
+// userIndexHint makes MySQL count and sum the logs of a user from
+// idx_logs_user_usage alone (BuildLargeLogIndexes), which has every column but
+// the request ids. Otherwise it may intersect the indexes of the filters, which
+// reads the user's logs of all time. A server without the index, or without such
+// hints, ignores it.
+func (f LogFilter) userIndexHint(userId int) string {
+	if userId == 0 || f.RequestId != "" || f.UpstreamRequestId != "" || !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		return ""
+	}
+	return "/*+ INDEX(logs idx_logs_user_usage) */ "
+}
+
 func buildLogLikeCondition(column string, value string) (string, string, error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		pattern, err := sanitizeClickHouseLikePattern(value)
@@ -578,15 +601,25 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 // it.
 var LogCountCap = 10000
 
+// selectLogs selects the logs of a user that filter matches, or with userId 0
+// those of all users.
+func selectLogs(tx *gorm.DB, userId int, filter LogFilter) (*gorm.DB, error) {
+	if userId > 0 {
+		filter.Username = ""
+		tx = tx.Where("logs.user_id = ?", userId)
+	}
+	return filter.apply(tx)
+}
+
 // countLogsUpToCap counts the logs tx matches, reading at most LogCountCap+1
 // of them. capped reports that more than LogCountCap match; total is then
-// LogCountCap.
-func countLogsUpToCap(tx *gorm.DB) (total int64, capped bool, err error) {
+// LogCountCap. hint goes before the selected column.
+func countLogsUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err error) {
 	limit := LogCountCap
 	// A LIMIT on the count itself applies to its one result row, so the limit
 	// goes on the rows being counted: SELECT count(*) FROM (SELECT 1 FROM logs
 	// WHERE … LIMIT cap+1) AS matching_logs.
-	matching := tx.Session(&gorm.Session{}).Model(&Log{}).Select("1").Limit(limit + 1)
+	matching := tx.Session(&gorm.Session{}).Model(&Log{}).Select(hint + "1").Limit(limit + 1)
 	if err = LOG_DB.Table("(?) AS matching_logs", matching).Count(&total).Error; err != nil {
 		return 0, false, err
 	}
@@ -611,11 +644,15 @@ func boundLogPage(startIdx int, num int) (int, int) {
 // their count up to LogCountCap; totalCapped reports that more match.
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, totalCapped bool, err error) {
 	startIdx, num = boundLogPage(startIdx, num)
-	tx, err := filter.apply(LOG_DB)
+	userId, err := logUserId(filter.Username)
 	if err != nil {
 		return nil, 0, false, err
 	}
-	total, totalCapped, err = countLogsUpToCap(tx)
+	tx, err := selectLogs(LOG_DB, userId, filter)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	total, totalCapped, err = countLogsUpToCap(tx, filter.userIndexHint(userId))
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -681,7 +718,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if err != nil {
 		return nil, 0, false, err
 	}
-	total, totalCapped, err = countLogsUpToCap(tx)
+	total, totalCapped, err = countLogsUpToCap(tx, filter.userIndexHint(userId))
 	if err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, false, common.NewMessage("Failed to query logs")
@@ -705,7 +742,11 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 // admin holding ops:read). Rows are read one at a time, so an export never
 // holds the whole result in memory.
 func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bool, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx))
+	userId, err := logUserId(filter.Username)
+	if err != nil {
+		return err
+	}
+	tx, err := selectLogs(LOG_DB.WithContext(ctx), userId, filter)
 	if err != nil {
 		return err
 	}
@@ -774,17 +815,30 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
+// SumUsedQuota sums the consumption the filters match and the requests and
+// tokens of the last minute. userId 0 takes every user.
+func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+	if userId == 0 {
+		if userId, err = logUserId(username); err != nil {
+			return stat, err
+		}
+	}
+	hint := LogFilter{}.userIndexHint(userId)
+	tx := LOG_DB.Table("logs").Select(hint + "COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
+	rpmTpmQuery := LOG_DB.Table("logs").Select(hint + "count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
+	if userId > 0 {
+		tx = tx.Where("logs.user_id = ?", userId)
+		rpmTpmQuery = rpmTpmQuery.Where("logs.user_id = ?", userId)
+	} else {
+		if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+			return stat, err
+		}
+		if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
+			return stat, err
+		}
 	}
 	if tokenName != "" {
 		tx = tx.Where("token_name = ?", tokenName)
