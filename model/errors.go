@@ -24,7 +24,11 @@ var (
 )
 
 // Redemption errors
-var ErrRedeemFailed = errors.New("redeem.failed")
+var (
+	ErrRedeemFailed = errors.New("redeem.failed")
+	// ErrRedeemedBefore: the code is in this user's wallet already.
+	ErrRedeemedBefore = errors.New("redeem.before")
+)
 
 // 2FA errors
 var ErrTwoFANotEnabled = errors.New("2fa not enabled")

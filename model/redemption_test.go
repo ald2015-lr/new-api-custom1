@@ -1,6 +1,9 @@
 package model
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"sync"
 	"testing"
 
@@ -141,11 +144,54 @@ func TestRedeemCreditsQuotaExactlyOnce(t *testing.T) {
 	assert.Equal(t, common.RedemptionCodeStatusUsed, redemption.Status)
 	assert.Equal(t, userId, redemption.UsedUserId)
 
-	// Redeeming the same code again must fail and must not credit quota.
-	_, err = Redeem(key, userId)
-	require.Error(t, err)
+	// The user's second request is told that the code is in the wallet, also
+	// after used codes were cleaned up; anyone else's just fails. Neither
+	// credits quota.
+	require.NoError(t, DB.Delete(&redemption).Error)
+	quota, err = Redeem(key, userId)
+	require.ErrorIs(t, err, ErrRedeemedBefore)
+	assert.Equal(t, 500, quota)
+	_, err = Redeem(key, userId+1)
+	require.ErrorIs(t, err, ErrRedeemFailed)
 	require.NoError(t, DB.First(&user, "id = ?", userId).Error)
 	assert.Equal(t, 500, user.Quota)
+}
+
+// lostCommitPool commits its transactions and then reports a broken
+// connection, as when the database's answer to COMMIT is lost.
+type lostCommitPool struct{ *sql.DB }
+
+type lostCommitTx struct{ *sql.Tx }
+
+func (pool lostCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := pool.DB.BeginTx(ctx, opts)
+	return &lostCommitTx{tx}, err
+}
+
+func (tx *lostCommitTx) Commit() error {
+	if err := tx.Tx.Commit(); err != nil {
+		return err
+	}
+	return driver.ErrBadConn
+}
+
+func TestRedeemSucceedsWhenOnlyTheCommitAnswerIsLost(t *testing.T) {
+	userId, key := setupRedeemFixture(t, 500)
+	sqlDB, err := DB.DB()
+	require.NoError(t, err)
+	previous := DB
+	t.Cleanup(func() { DB = previous })
+	DB = DB.Session(&gorm.Session{Context: context.Background()}) // has its own Statement
+	DB.Statement.ConnPool = lostCommitPool{sqlDB}
+
+	quota, err := Redeem(key, userId)
+	DB = previous
+	require.NoError(t, err)
+	assert.Equal(t, 500, quota)
+	assert.Equal(t, 500, getUserQuotaFromDB(t, userId))
+	var logs int64
+	require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND type = ?", userId, LogTypeTopup).Count(&logs).Error)
+	assert.EqualValues(t, 1, logs, "the top-up is in the usage log")
 }
 
 func TestRedeemRejectsWalletOverflow(t *testing.T) {

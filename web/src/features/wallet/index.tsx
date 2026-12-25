@@ -248,10 +248,10 @@ export function Wallet(props: WalletProps) {
     if (!redemptionCode) return
 
     const success = await redeemCode(redemptionCode)
-    if (success) {
-      setRedemptionCode('')
-      await refreshBalances()
-    }
+    if (success) setRedemptionCode('')
+    // Also after a failure: the code may be credited although the answer got
+    // lost.
+    await refreshBalances()
   }
 
   // Handle transfer

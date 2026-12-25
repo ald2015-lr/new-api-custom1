@@ -10038,6 +10038,7 @@
     "You don't have the necessary permission to view this resource.": "You don't have the necessary permission to view this resource.",
     "You get {{percent}}% each time a user you invited tops up, pays for a subscription or uses a redemption code.": "You get {{percent}}% each time a user you invited tops up, pays for a subscription or uses a redemption code.",
     "You get the reward for each of them once they have recharged {{threshold}} in total.": "You get the reward for each of them once they have recharged {{threshold}} in total.",
+    "You have already redeemed this code: {{quota}} is in your balance": "You have already redeemed this code: {{quota}} is in your balance",
     "You have legally obtained authorization for the connected model APIs, accounts, keys, and quotas.": "You have legally obtained authorization for the connected model APIs, accounts, keys, and quotas.",
     "You have no notification method that can reach you: set one in Personal settings → Notifications": "You have no notification method that can reach you: set one in Personal settings → Notifications",
     "You have unsaved changes": "You have unsaved changes",
