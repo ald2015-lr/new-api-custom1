@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -474,4 +475,43 @@ func TestTopUpPromotionCapacityIncludesBonus(t *testing.T) {
 	require.NoError(t, db.Model(&model.User{}).Where("id = ?", topUpPromotionTestUser).Update("quota", common.MaxWalletQuota-base-bonus+1).Error)
 	recorder = topUpPromotionRequest(RequestAmount, http.MethodPost, `{"amount":60}`)
 	assert.JSONEq(t, `{"message":"error","data":"Top-up quota limit exceeded","message_key":"Top-up quota limit exceeded"}`, recorder.Body.String())
+}
+
+// A plan created as disabled stays off sale, and buyers see that the balance
+// only gets them the free plans while balance purchases are turned off.
+func TestSubscriptionPlansShownToBuyers(t *testing.T) {
+	db := setupTopUpPromotionTest(t, "[]")
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}))
+	quotaSetting := operation_setting.GetQuotaSetting()
+	previous := *quotaSetting
+	t.Cleanup(func() { *quotaSetting = previous })
+	for _, plan := range []string{
+		`{"title":"paid","price_amount":20,"enabled":true}`,
+		`{"title":"free","enabled":true}`,
+		`{"title":"refuses the balance","price_amount":20,"enabled":true,"allow_balance_pay":false}`,
+		`{"title":"assigned only","price_amount":20,"enabled":false}`,
+	} {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/subscription/admin/plans", nil, 1)
+		ctx.Request.Body = io.NopCloser(strings.NewReader(`{"plan":` + plan + `}`))
+		AdminCreateSubscriptionPlan(ctx)
+		require.Contains(t, recorder.Body.String(), `"success":true`)
+	}
+
+	for enabled, want := range map[bool]map[string]bool{
+		false: {"paid": false, "free": true, "refuses the balance": false},
+		true:  {"paid": true, "free": true, "refuses the balance": false},
+	} {
+		quotaSetting.EnableSubscriptionBalancePay = enabled
+		ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/subscription/plans", nil, topUpPromotionTestUser)
+		GetSubscriptionPlans(ctx)
+		var response struct {
+			Data []SubscriptionPlanDTO `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		got := map[string]bool{}
+		for _, item := range response.Data {
+			got[item.Plan.Title] = *item.Plan.AllowBalancePay
+		}
+		assert.Equal(t, want, got)
+	}
 }

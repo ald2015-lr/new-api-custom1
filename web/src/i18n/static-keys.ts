@@ -1987,4 +1987,7 @@ export const STATIC_I18N_KEYS = [
   'Refund for {{count}} requests without output',
   'An administrator took back the refund of {{quota}} for requests without output',
   'Took back empty response refund {{id}} of user {{user_id}} ({{quota}})',
+  // Subscription purchase with the balance: refusals of the backend.
+  'Buying subscriptions with the balance is turned off',
+  'This plan does not allow balance redemption',
 ] as const

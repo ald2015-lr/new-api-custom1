@@ -34,6 +34,10 @@ const (
 	SubscriptionResetCustom  = "custom"
 )
 
+// subscriptionSourceAdmin is the source of a subscription that an
+// administrator assigned.
+const subscriptionSourceAdmin = "admin"
+
 var (
 	ErrSubscriptionOrderNotFound      = errors.New("subscription order not found")
 	ErrSubscriptionOrderStatusInvalid = errors.New("subscription order status invalid")
@@ -514,7 +518,8 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if userId <= 0 {
 		return nil, errors.New("invalid user id")
 	}
-	if plan.MaxPurchasePerUser > 0 {
+	// The purchase limit is for buyers; an administrator may assign more.
+	if plan.MaxPurchasePerUser > 0 && source != subscriptionSourceAdmin {
 		var count int64
 		if err := tx.Model(&UserSubscription{}).
 			Where("user_id = ? AND plan_id = ?", userId, plan.Id).
@@ -550,6 +555,15 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 				Update("group", upgradeGroup).Error; err != nil {
 				return nil, err
 			}
+		} else {
+			// Renewed while an earlier subscription holds the group: the last one
+			// to end must know the group to go back to.
+			var earlier UserSubscription
+			if err := tx.Where("user_id = ? AND status = ? AND upgrade_group = ? AND prev_user_group <> ''", userId, "active", upgradeGroup).
+				Order("id desc").Limit(1).Find(&earlier).Error; err != nil {
+				return nil, err
+			}
+			prevGroup = earlier.PrevUserGroup
 		}
 	}
 	allowWalletOverflow := true
@@ -766,12 +780,15 @@ func AdminBindSubscription(userId int, planId int, sourceNote string) (*common.M
 	}
 	groupChanged := false
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		// 与 CompleteSubscriptionOrder 一致：先锁用户行，再做购买次数检查。
+		// 与 CompleteSubscriptionOrder 一致：先锁用户行，再改用户分组。
 		var userRow User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&userRow).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return common.NewMessage("User does not exist")
+			}
 			return err
 		}
-		subscription, err := CreateUserSubscriptionFromPlanTx(tx, userId, plan, "admin")
+		subscription, err := CreateUserSubscriptionFromPlanTx(tx, userId, plan, subscriptionSourceAdmin)
 		if err == nil {
 			groupChanged = subscription.PrevUserGroup != ""
 		}
@@ -823,6 +840,11 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		}
 		if plan.AllowBalancePay != nil && !*plan.AllowBalancePay {
 			return common.NewMessage("This plan does not allow balance redemption")
+		}
+		// A free plan takes nothing from the balance, and no payment method
+		// can check it out, so users still get it here.
+		if plan.PriceAmount > 0 && !operation_setting.GetQuotaSetting().EnableSubscriptionBalancePay {
+			return common.NewMessage("Buying subscriptions with the balance is turned off")
 		}
 
 		requiredQuota, err := calcSubscriptionBalanceQuota(plan.PriceAmount)

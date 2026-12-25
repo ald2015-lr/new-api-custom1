@@ -154,9 +154,10 @@ func TestInviteCommission(t *testing.T) {
 
 			t.Run("a paid subscription pays, one bought with the balance or given by an admin does not", func(t *testing.T) {
 				inviter, invitee := setup(t, rate(500))
-				previousPrice := operation_setting.Price
-				t.Cleanup(func() { operation_setting.Price = previousPrice })
-				operation_setting.Price = 8
+				previousPrice, quotaSetting := operation_setting.Price, operation_setting.GetQuotaSetting()
+				previousQuotaSetting := *quotaSetting
+				t.Cleanup(func() { operation_setting.Price, *quotaSetting = previousPrice, previousQuotaSetting })
+				operation_setting.Price, quotaSetting.EnableSubscriptionBalancePay = 8, true
 				plan := SubscriptionPlan{Title: "Plan", PriceAmount: 20, Currency: "USD", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000}
 				require.NoError(t, DB.Create(&plan).Error)
 				InvalidateSubscriptionPlanCache(plan.Id)

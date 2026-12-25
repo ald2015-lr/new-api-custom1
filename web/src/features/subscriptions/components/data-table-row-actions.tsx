@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { Row } from '@tanstack/react-table'
-import { Pencil, Power, PowerOff, RotateCcw } from 'lucide-react'
+import { Pencil, Power, PowerOff, RotateCcw, UserPlus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -50,6 +50,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     setOpen('toggle-status')
   }
 
+  const handleAssign = () => {
+    setCurrentRow(row.original)
+    setOpen('assign')
+  }
+
   const handleResetSubscriptions = () => {
     setCurrentRow(row.original)
     setOpen('reset-subscriptions')
@@ -72,6 +77,23 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           <Pencil />
         </TooltipTrigger>
         <TooltipContent>{t('Edit')}</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              disabled={!complianceConfirmed}
+              onClick={handleAssign}
+              aria-label={t('Assign to a user')}
+            />
+          }
+        >
+          <UserPlus />
+        </TooltipTrigger>
+        <TooltipContent>{t('Assign to a user')}</TooltipContent>
       </Tooltip>
 
       <Tooltip>

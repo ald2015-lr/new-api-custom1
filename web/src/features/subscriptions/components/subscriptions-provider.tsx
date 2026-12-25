@@ -42,6 +42,8 @@ type SubscriptionsContextType = {
   refreshTrigger: number
   triggerRefresh: () => void
   complianceConfirmed: boolean
+  /** The site lets users buy plans with their balance. */
+  balancePayEnabled: boolean
 }
 
 const SubscriptionsContext =
@@ -64,13 +66,14 @@ export function SubscriptionsProvider({
     )
   )
   const { data } = useSystemOptions(canReadOptions)
-  const complianceOptions = getOptionValue(data?.data, {
+  const options = getOptionValue(data?.data, {
     'payment_setting.compliance_confirmed': false,
     'payment_setting.compliance_terms_version': '',
+    'quota_setting.enable_subscription_balance_pay': false,
   })
   const complianceConfirmed =
-    complianceOptions['payment_setting.compliance_confirmed'] &&
-    complianceOptions['payment_setting.compliance_terms_version'] ===
+    options['payment_setting.compliance_confirmed'] &&
+    options['payment_setting.compliance_terms_version'] ===
       CURRENT_COMPLIANCE_TERMS_VERSION
 
   const triggerRefresh = () => setRefreshTrigger((prev) => prev + 1)
@@ -85,6 +88,8 @@ export function SubscriptionsProvider({
         refreshTrigger,
         triggerRefresh,
         complianceConfirmed,
+        balancePayEnabled:
+          options['quota_setting.enable_subscription_balance_pay'],
       }}
     >
       {children}

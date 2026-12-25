@@ -103,7 +103,7 @@ export function SubscriptionsMutateDrawer({
 }: Props) {
   const { t } = useTranslation()
   const isEdit = !!currentRow?.plan?.id
-  const { triggerRefresh } = useSubscriptions()
+  const { triggerRefresh, balancePayEnabled } = useSubscriptions()
   // The Waffo Pancake catalog and product creation belong to the payment
   // gateway; without it the product ID is typed like the Stripe and Creem IDs.
   const currentUser = useAuthStore((state) => state.auth.user)
@@ -175,10 +175,11 @@ export function SubscriptionsMutateDrawer({
   // Gate "+ Create on Pancake" on the same checks the mint handler runs.
   const watchedTitle = form.watch('title')
   const watchedPrice = form.watch('price_amount')
+  const isFreePlan = !(Number(watchedPrice ?? 0) > 0)
   const pancakeCreateReady =
     typeof watchedTitle === 'string' &&
     watchedTitle.trim().length > 0 &&
-    Number(watchedPrice ?? 0) > 0
+    !isFreePlan
 
   const onSubmit = async (values: PlanFormValues) => {
     setIsSubmitting(true)
@@ -558,9 +559,25 @@ export function SubscriptionsMutateDrawer({
                   name='allow_balance_pay'
                   render={({ field }) => (
                     <FormItem className={sideDrawerSwitchItemClassName()}>
-                      <FormLabel className='!mt-0'>
-                        {t('Allow balance redemption')}
-                      </FormLabel>
+                      <div className='flex flex-col gap-0.5'>
+                        <FormLabel className='!mt-0'>
+                          {t('Allow balance redemption')}
+                        </FormLabel>
+                        {isFreePlan && field.value && (
+                          <FormDescription>
+                            {t(
+                              'This plan is free, so every user can take it while this is on.'
+                            )}
+                          </FormDescription>
+                        )}
+                        {!isFreePlan && !balancePayEnabled && (
+                          <FormDescription>
+                            {t(
+                              'Has no effect while buying with the balance is turned off in the quota settings.'
+                            )}
+                          </FormDescription>
+                        )}
+                      </div>
                       <FormControl>
                         <Switch
                           checked={field.value}

@@ -54,6 +54,7 @@ function Fixture() {
             TopUpLink: '',
             quota_setting: {
               enable_free_model_pre_consume: true,
+              enable_subscription_balance_pay: false,
               trust_quota_usd: 10,
               pre_consume_multiplier: 1,
             },
