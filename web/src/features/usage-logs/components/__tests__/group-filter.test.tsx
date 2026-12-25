@@ -66,13 +66,18 @@ async function renderFilter(
     premium: { desc: '', ratio: 2 },
   }
 ) {
-  vi.spyOn(api, 'get').mockImplementation(async (url) => {
-    if (url === '/api/user/self/groups' || url === '/api/group/') {
+  vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url === '/api/user/self/groups') {
       if (groups === null) throw new Error('Group loading failed')
+      return { data: { success: true, data: groups } }
+    }
+    if (url === '/api/group/') {
+      const params: { selectable?: boolean } = config?.params ?? {}
+      const names = Object.keys(groups ?? {})
       return {
         data: {
           success: true,
-          data: url === '/api/group/' ? Object.keys(groups) : groups,
+          data: params.selectable ? names : [...names, 'retired'],
         },
       }
     }
@@ -145,15 +150,23 @@ it('loads personal groups and filters choices without submitting until Search', 
     '/api/user/self/groups',
     expect.anything()
   )
-  expect(api.get).not.toHaveBeenCalledWith('/api/group/')
+  expect(api.get).not.toHaveBeenCalledWith('/api/group/', expect.anything())
 })
 
-it('loads all groups in the administrator view', async () => {
+it('leaves out groups users can no longer choose in the administrator view and still accepts them as typed', async () => {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
-  await renderFilter()
-  await userEvent.click(screen.getByRole('combobox', { name: 'Group' }))
+  const router = await renderFilter()
+  const input = screen.getByRole('combobox', { name: 'Group' })
+  await userEvent.click(input)
   expect(await screen.findByRole('option', { name: 'premium' })).toBeVisible()
-  expect(api.get).toHaveBeenCalledWith('/api/group/')
+  expect(
+    screen.queryByRole('option', { name: 'retired' })
+  ).not.toBeInTheDocument()
+  await userEvent.type(input, 'retired')
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ group: 'retired' })
+  )
   expect(api.get).not.toHaveBeenCalledWith(
     '/api/user/self/groups',
     expect.anything()

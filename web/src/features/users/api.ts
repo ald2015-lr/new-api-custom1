@@ -244,6 +244,14 @@ export async function getGroups(): Promise<ApiResponse<string[]>> {
 }
 
 /**
+ * Get the groups users can choose, without those taken off the list
+ */
+export async function getSelectableGroups(): Promise<ApiResponse<string[]>> {
+  const res = await api.get('/api/group/', { params: { selectable: true } })
+  return res.data
+}
+
+/**
  * Get the permission catalog (resources, actions, and role baselines).
  * Source of truth lives in the backend authz package.
  */

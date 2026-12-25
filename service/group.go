@@ -1,6 +1,8 @@
 package service
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -39,6 +41,23 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 		}
 	}
 	return groupsCopy
+}
+
+// SelectableGroups returns, sorted, the groups that users can choose, all of
+// them or only the users of some group. The others have a ratio but were taken
+// off the list, or are only assigned by administrators.
+func SelectableGroups() []string {
+	selectable := setting.GetUserUsableGroupsCopy()
+	for _, special := range ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.ReadAll() {
+		for group, desc := range special {
+			if !strings.HasPrefix(group, "-:") {
+				selectable[strings.TrimPrefix(group, "+:")] = desc
+			}
+		}
+	}
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(selectable)), func(group string) bool {
+		return !ratio_setting.ContainsGroupRatio(group)
+	})
 }
 
 func GroupInUserUsableGroups(userGroup, groupName string) bool {
