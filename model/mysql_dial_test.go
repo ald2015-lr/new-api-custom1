@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,7 +22,7 @@ type dialFixture struct {
 	lateDials      time.Duration // hanging connections open after this long, 0 = never
 	address        string
 	refuse         bool
-	closed         int
+	opened, closed atomic.Int32
 }
 
 type fixtureConn struct {
@@ -31,7 +32,7 @@ type fixtureConn struct {
 }
 
 func (c *fixtureConn) Close() error {
-	c.fixture.closed++
+	c.fixture.closed.Add(1)
 	return nil
 }
 
@@ -60,6 +61,7 @@ func newDialFixture() *dialFixture {
 			}
 			time.Sleep(f.lateDials)
 		}
+		f.opened.Add(1)
 		return &fixtureConn{fixture: f, address: address}, nil
 	}
 	return f
@@ -71,13 +73,12 @@ func TestMySQLDialerOutlastsLostPackets(t *testing.T) {
 		name    string
 		prepare func(f *dialFixture)
 		waits   time.Duration
-		closed  int
 	}{
-		{"nothing lost", func(*dialFixture) {}, 0, 0},
-		{"DNS query lost", func(f *dialFixture) { f.hangLookups = 1 }, time.Second, 0},
-		{"first packet lost", func(f *dialFixture) { f.hangDials = 1 }, time.Second, 0},
-		{"two packets lost", func(f *dialFixture) { f.hangDials = 2 }, 2 * time.Second, 0},
-		{"connection opens after another one", func(f *dialFixture) { f.hangDials, f.lateDials = 1, 5*time.Second }, time.Second, 1},
+		{"nothing lost", func(*dialFixture) {}, 0},
+		{"DNS query lost", func(f *dialFixture) { f.hangLookups = 1 }, time.Second},
+		{"first packet lost", func(f *dialFixture) { f.hangDials = 1 }, time.Second},
+		{"two packets lost", func(f *dialFixture) { f.hangDials = 2 }, 2 * time.Second},
+		{"connection opens after another one", func(f *dialFixture) { f.hangDials, f.lateDials = 1, 5*time.Second }, time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -89,7 +90,7 @@ func TestMySQLDialerOutlastsLostPackets(t *testing.T) {
 				assert.Equal(t, tc.waits, time.Since(started))
 				assert.Equal(t, "192.0.2.1:3306", conn.(*fixtureConn).address)
 				time.Sleep(10 * time.Second)
-				assert.Equal(t, tc.closed, f.closed, "only connections nobody uses are closed")
+				assert.Equal(t, f.opened.Load()-1, f.closed.Load(), "every connection but the one in use is closed")
 			})
 		})
 	}
