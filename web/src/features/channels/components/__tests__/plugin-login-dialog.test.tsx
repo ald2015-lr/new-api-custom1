@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 
@@ -316,7 +323,8 @@ test('the redirect step finishes when the callback tab reports this channel', as
   } finally {
     sender.close()
   }
-  expect(onDone).toHaveBeenCalledTimes(1)
+  // The text is on screen a moment before the effect that reports it runs.
+  await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1))
 })
 
 test('a callback the server rejects ends the login and offers a new one', async () => {
