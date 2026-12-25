@@ -30,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/pluginkit"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -875,6 +876,65 @@ func TestProductionPluginRoutePipelineRequiresTokenAuth(t *testing.T) {
 
 	assert.NotEqual(t, http.StatusNotImplemented, recorder.Code)
 	assert.Contains(t, recorder.Body.String(), "error")
+}
+
+// A native submission counts against the rate limit of the API key before the
+// site's own limit, so what the key's limit refuses leaves the user's other
+// keys alone. A query on a path that also takes submissions does not count.
+func TestNativePluginRoutesApplyTheTokenRateLimit(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Task{}))
+	require.NoError(t, i18n.Init())
+	previousEnabled, previousMinutes := setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes
+	previousTotal, previousSuccess := setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount
+	t.Cleanup(func() {
+		setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = previousEnabled, previousMinutes
+		setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = previousTotal, previousSuccess
+	})
+	setting.ModelRequestRateLimitEnabled, setting.ModelRequestRateLimitDurationMinutes = true, 1
+	setting.ModelRequestRateLimitCount, setting.ModelRequestRateLimitSuccessCount = 4, 4
+	var builtin []*jsplugin.LoadedPlugin
+	for _, key := range []string{"kling", "sunoapi", "hailuo", "jimeng"} {
+		plugin, found := jsplugin.DefaultRegistry.Get(key)
+		require.True(t, found, key)
+		builtin = append(builtin, plugin)
+	}
+	outer, registry := newPluginRouterTest(t, builtin, productionPluginRouteHandlers)
+	outer.NoRoute((&pluginRouteDispatcher{registry: registry}).dispatch)
+	send := func(path, key, body string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+key)
+		request.Header.Set("Content-Type", "application/json")
+		outer.ServeHTTP(recorder, request)
+		return recorder
+	}
+	for _, path := range []string{"/kling/v1/videos/text2video", "/suno/submit/music", "/v1/video_generation"} {
+		t.Run(path, func(t *testing.T) {
+			id := 6500000 + int(relayRouterTestUsers.Add(1))
+			limited, other := fmt.Sprintf("pluginlimited%d", id), fmt.Sprintf("pluginother%d", id)
+			require.NoError(t, model.DB.Create(&model.User{Id: id, Username: limited, AffCode: limited, Status: common.UserStatusEnabled, Group: "default", Quota: 1000000}).Error)
+			require.NoError(t, model.DB.Create(&model.Token{Id: id * 100, UserId: id, Key: limited, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, RateLimitCount: 1, RateLimitMinutes: 1}).Error)
+			require.NoError(t, model.DB.Create(&model.Token{Id: id*100 + 1, UserId: id, Key: other, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+
+			first := send(path, limited, `{}`)
+			require.NotEqual(t, http.StatusTooManyRequests, first.Code, first.Body.String())
+			for range 4 {
+				refused := send(path, limited, `{}`)
+				require.Equal(t, http.StatusTooManyRequests, refused.Code, refused.Body.String())
+				assert.Contains(t, refused.Body.String(), i18n.Translate("zh-CN", i18n.MsgTokenRateLimitReached, map[string]any{"Minutes": 1, "Max": 1, "Seconds": refused.Header().Get("Retry-After")}))
+			}
+			answer := send(path, other, `{}`)
+			assert.NotEqual(t, http.StatusTooManyRequests, answer.Code, "the user's other key: %s", answer.Body.String())
+			for _, query := range []struct{ path, body string }{
+				{"/suno/fetch", `{"ids":["task_1"]}`},
+				{"/api/common/v3/get_result_v2", `{"req_key":"x","task_id":"task_1"}`},
+			} {
+				answer := send(query.path, limited, query.body)
+				assert.NotEqual(t, http.StatusTooManyRequests, answer.Code, "%s: %s", query.path, answer.Body.String())
+			}
+		})
+	}
 }
 
 func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {

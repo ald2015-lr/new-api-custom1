@@ -237,9 +237,11 @@ func TestRelayRoutesApplyThePerModelRateLimitAfterDistribute(t *testing.T) {
 	}
 }
 
-// Every route that submits a model request counts against the rate limit of
-// the API key, before a channel is chosen (there is none here), and reads
-// with the used-up key still answer.
+// The host's submit routes, one or more per router group, count against the
+// rate limit of the API key, before a channel is chosen (there is none here),
+// and reads with the used-up key still answer. Native plugin routes are in
+// TestNativePluginRoutesApplyTheTokenRateLimit, Responses over WebSocket in
+// TestResponsesWSRequestRunnerAppliesTheTokenRateLimit.
 func TestSubmitRoutesApplyTheTokenRateLimit(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Midjourney{}))
@@ -284,7 +286,7 @@ func TestSubmitRoutesApplyTheTokenRateLimit(t *testing.T) {
 	} {
 		t.Run(route.method+" "+route.path, func(t *testing.T) {
 			key := fmt.Sprintf("tokenlimit%dx%dkey", id, i)
-			require.NoError(t, model.DB.Create(&model.Token{UserId: id, Key: key, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, RateLimitCount: 1, RateLimitMinutes: 1}).Error)
+			require.NoError(t, model.DB.Create(&model.Token{Id: id*100 + i, UserId: id, Key: key, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, RateLimitCount: 1, RateLimitMinutes: 1}).Error)
 			first := send(route.method, route.path, key)
 			require.NotEqual(t, http.StatusTooManyRequests, first.Code, first.Body.String())
 			second := send(route.method, route.path, key)

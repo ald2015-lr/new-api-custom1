@@ -23,6 +23,7 @@ export {
   getApiKeyFormSchema,
   type ApiKeyFormValues,
   API_KEY_FORM_DEFAULT_VALUES,
+  isWholeNumberUpTo,
   MAX_RATE_LIMIT_COUNT,
   MAX_RATE_LIMIT_MINUTES,
   getApiKeyFormDefaultValues,

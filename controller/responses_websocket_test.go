@@ -328,6 +328,23 @@ func TestResponsesWSRequestRunnerUsesExistingMemoryRateLimit(t *testing.T) {
 	assert.Equal(t, 1, called)
 }
 
+// Each response.create event counts against the rate limit of the API key, not
+// only the connection.
+func TestResponsesWSRequestRunnerAppliesTheTokenRateLimit(t *testing.T) {
+	_, token := setupResponsesWSRequestTest(t)
+	require.NoError(t, model.DB.Model(token).Updates(map[string]any{"rate_limit_count": 1, "rate_limit_minutes": 2}).Error)
+	runner, _ := newResponsesWSTestRunner(t, token)
+	called := 0
+	handle := func(*gin.Context) *types.NewAPIError { called++; return nil }
+	require.Nil(t, runner(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "first", admitResponsesWSEvent, handle))
+	apiError := runner(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "limited", admitResponsesWSEvent, handle)
+	require.NotNil(t, apiError)
+	assert.Equal(t, http.StatusTooManyRequests, apiError.StatusCode)
+	message := i18n.Translate("", i18n.MsgTokenRateLimitReached, map[string]any{"Minutes": 2, "Max": 1, "Seconds": 120})
+	assert.Equal(t, common.MessageWithRequestId(message, "limited"), apiError.Error())
+	assert.Equal(t, 1, called)
+}
+
 // Each response.create event runs the per-model limit of the model its
 // admission names, like an HTTP request after Distribute.
 func TestResponsesWSRequestRunnerAppliesPerModelRateLimit(t *testing.T) {

@@ -465,9 +465,45 @@ describe('API keys mutate drawer rate limit', () => {
       const other = invalid === 'requests' ? minutes() : requests()
       await waitFor(() => expect(field).toHaveAttribute('aria-invalid', 'true'))
       expect(other).toHaveAttribute('aria-invalid', 'false')
+      expect(
+        screen.queryByText(/^This API key can make at most/)
+      ).not.toBeInTheDocument()
       expect(createdPayloads).toHaveLength(0)
     }
   )
+
+  test('the minutes can be retyped after clearing them', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    changeInput(getControlByLabel('Name'), 'retyped')
+    await userEvent.type(requests(), '1')
+    await userEvent.type(minutes(), '{Backspace}5')
+    expect(minutes()).toHaveValue(5)
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]).toMatchObject({
+      rate_limit_count: 1,
+      rate_limit_minutes: 5,
+    })
+  })
+
+  test('text that is no number is refused, not saved as no limit', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    changeInput(getControlByLabel('Name'), 'unreadable')
+    // What a browser reports for "-": an empty value that is bad input.
+    Object.defineProperty(requests(), 'validity', { value: { badInput: true } })
+    fireEvent.input(requests())
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() =>
+      expect(requests()).toHaveAttribute('aria-invalid', 'true')
+    )
+    expect(createdPayloads).toHaveLength(0)
+  })
 
   test('clearing the requests of an existing key removes its limit', async () => {
     const updatedPayloads: Array<Record<string, unknown>> = []
@@ -483,6 +519,9 @@ describe('API keys mutate drawer rate limit', () => {
     expect(requests()).toHaveValue(3)
     expect(minutes()).toHaveValue(10)
     fireEvent.change(requests(), { target: { value: '' } })
+    fireEvent.change(minutes(), { target: { value: '' } })
+    expect(requests()).toHaveValue(null)
+    expect(minutes()).toHaveValue(null)
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(updatedPayloads).toHaveLength(1))
     expect(updatedPayloads[0]).toMatchObject({

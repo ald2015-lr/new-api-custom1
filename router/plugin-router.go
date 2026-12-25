@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -145,6 +146,17 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 			c.Writer.Status(),
 		)
 	}
+	// On a path that only submits, the key's own limit comes first, as on the
+	// other relay routes: what it refuses must not use up the site's limit,
+	// which all keys of the user share. A path that also takes queries tells
+	// them apart in PrepareTaskPluginRoute, where queries end, so there the
+	// key's limit follows it and only counts submissions.
+	limits := []gin.HandlerFunc{middleware.TokenRateLimit(), middleware.ModelRequestRateLimit(), middleware.PrepareTaskPluginRoute()}
+	if slices.ContainsFunc(group.Bindings, func(candidate jsplugin.RouteBinding) bool {
+		return candidate.Route.Type != jsplugin.RouteTypeSubmit
+	}) {
+		limits = []gin.HandlerFunc{middleware.ModelRequestRateLimit(), middleware.PrepareTaskPluginRoute(), middleware.TokenRateLimit()}
+	}
 	// Plugin routes answer per API key, and a presenter can set no cache
 	// header (pluginkit/v1.md: __headers carries only Location and
 	// Retry-After), so every response, the credential refusals included,
@@ -155,10 +167,9 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 		middleware.NativeRouteCredential(keys...),
 		middleware.TokenAuth(),
 		middleware.SystemPerformanceCheck(),
-		middleware.ModelRequestRateLimit(),
-		middleware.PrepareTaskPluginRoute(),
-		// Queries end in PrepareTaskPluginRoute, so only submissions count.
-		middleware.TokenRateLimit(),
+		limits[0],
+		limits[1],
+		limits[2],
 		middleware.Distribute(),
 		middleware.PerModelRequestRateLimit(),
 		controller.RelayTask,
