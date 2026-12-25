@@ -7539,6 +7539,7 @@
     "Search vendors...": "ベンダーを検索...",
     "Search, add, and edit model vendors.": "モデルのベンダーを検索・追加・編集します。",
     "Search...": "検索...",
+    "Searching the logs took too long. Choose a shorter period.": "ログの検索に時間がかかりすぎました。より短い期間を選択してください。",
     "Searching your requests took too long. Choose a shorter period.": "リクエストの検索に時間がかかりすぎました。より短い期間を選んでください。",
     "Searching your requests...": "リクエストを検索しています...",
     "second": "秒",

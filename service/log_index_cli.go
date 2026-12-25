@@ -39,6 +39,8 @@ func RunLogIndexCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, common.LogText("building %s", name))
 		}, func(elapsed time.Duration) {
 			fmt.Fprintln(stdout, common.LogText("still building, %s so far", elapsed.Round(time.Second)))
+		}, func(query string, elapsed time.Duration) {
+			fmt.Fprintln(stdout, common.LogText("waiting for a query that uses the usage logs since %s: %s", elapsed, query))
 		})
 	}
 	if err != nil {
