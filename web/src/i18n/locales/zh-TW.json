@@ -10051,6 +10051,7 @@
     "You don't have the necessary permission to view this resource.": "您沒有查看此資源所需的權限。",
     "You get {{percent}}% each time a user you invited tops up, pays for a subscription or uses a redemption code.": "您邀請的好友每次儲值、付款訂閱或使用兌換碼，您都會得到 {{percent}}% 的返利。",
     "You get the reward for each of them once they have recharged {{threshold}} in total.": "每位用戶累計儲值達到 {{threshold}} 後，您將獲得對應的邀請獎勵。",
+    "You have already redeemed this code: {{quota}} is in your balance": "這個兌換碼你已經兌換成功，{{quota}} 已入帳",
     "You have legally obtained authorization for the connected model APIs, accounts, keys, and quotas.": "你已合法取得所連接模型 API、用戶、金鑰和額度的授權。",
     "You have no notification method that can reach you: set one in Personal settings → Notifications": "你還沒有設定能收到通知的方式：去「個人設定 → 通知」設定",
     "You have unsaved changes": "您有未儲存的變更",

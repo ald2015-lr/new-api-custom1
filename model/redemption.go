@@ -139,6 +139,10 @@ func GetRedemptionById(id int) (*Redemption, error) {
 // refund site). They are no recharge, so the inviter gets no commission.
 const emptyRefundCodePrefix = "空回退款-"
 
+// Redeem credits a code to the user. A user who redeemed it before gets its
+// quota again in the answer, with ErrRedeemedBefore and without a credit: the
+// answer to the first request may have been lost on the way, and the browser or
+// the user sent it a second time.
 func Redeem(key string, userId int) (quota int, err error) {
 	if key == "" {
 		return 0, errors.New("redemption code not provided")
@@ -153,6 +157,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		keyCol = `"key"`
 	}
 	common.RandomSleep()
+	applied := false // every write of the transaction went through
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(keyCol+" = ?", key).First(redemption).Error
 		if err != nil {
@@ -183,14 +188,25 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
 			return err
 		}
-		if strings.HasPrefix(redemption.Name, emptyRefundCodePrefix) {
-			return nil
+		if !strings.HasPrefix(redemption.Name, emptyRefundCodePrefix) {
+			if err := recordInviteCommissionTx(tx, userId, InviteCommissionRefRedemption, redemption.Id, int64(redemption.Quota)); err != nil {
+				return err
+			}
 		}
-		return recordInviteCommissionTx(tx, userId, InviteCommissionRefRedemption, redemption.Id, int64(redemption.Quota))
+		applied = true
+		return nil
 	})
 	if err != nil {
 		common.SysError(common.LogText("redemption failed: %s", err.Error()))
-		return 0, ErrRedeemFailed
+		// Unscoped: used codes may be cleaned up.
+		var used Redemption
+		if DB.Unscoped().Where(keyCol+" = ? AND status = ? AND used_user_id = ?", key, common.RedemptionCodeStatusUsed, userId).Take(&used).Error != nil {
+			return 0, ErrRedeemFailed
+		}
+		if !applied {
+			return used.Quota, ErrRedeemedBefore
+		}
+		// The commit went through and only its answer was lost.
 	}
 	syncCreditUserQuotaCache(userId, redemption.Quota, common.LogText("redemption"))
 	RecordLog(userId, LogTypeTopup, common.NewMessage("Topped up {{quota}} with a redemption code, code ID {{id}}", map[string]any{"quota": logger.FormatQuota(redemption.Quota), "id": redemption.Id}))

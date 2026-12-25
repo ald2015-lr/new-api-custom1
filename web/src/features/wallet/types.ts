@@ -33,7 +33,10 @@ export interface ApiResponse<T = unknown> {
  * Standard API response types
  */
 export type TopupInfoResponse = ApiResponse<TopupInfo>
-export type RedemptionResponse = ApiResponse<number>
+export type RedemptionResponse = ApiResponse<number> & {
+  /** The quota an earlier request added for this code; `data` is 0 then. */
+  already_redeemed?: number
+}
 /**
  * A quote endpoint's answer: `data` is the money to pay, formatted by the
  * server. `promotion` is present only when an activity offer applies.

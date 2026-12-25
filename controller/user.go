@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1640,40 +1641,43 @@ type topUpRequest struct {
 var topUpLocks sync.Map
 var topUpCreateLock sync.Mutex
 
-type topUpTryLock struct {
+type topUpLock struct {
 	ch chan struct{}
 }
 
-func newTopUpTryLock() *topUpTryLock {
-	return &topUpTryLock{ch: make(chan struct{}, 1)}
+func newTopUpLock() *topUpLock {
+	return &topUpLock{ch: make(chan struct{}, 1)}
 }
 
-func (l *topUpTryLock) TryLock() bool {
+// Lock waits for the user's earlier request, or until this one is given up. A
+// browser sends a request again when its connection breaks, and the second one
+// must get the outcome of the first, not a refusal.
+func (l *topUpLock) Lock(ctx context.Context) bool {
 	select {
 	case l.ch <- struct{}{}:
 		return true
-	default:
+	case <-ctx.Done():
 		return false
 	}
 }
 
-func (l *topUpTryLock) Unlock() {
+func (l *topUpLock) Unlock() {
 	select {
 	case <-l.ch:
 	default:
 	}
 }
 
-func getTopUpLock(userID int) *topUpTryLock {
+func getTopUpLock(userID int) *topUpLock {
 	if v, ok := topUpLocks.Load(userID); ok {
-		return v.(*topUpTryLock)
+		return v.(*topUpLock)
 	}
 	topUpCreateLock.Lock()
 	defer topUpCreateLock.Unlock()
 	if v, ok := topUpLocks.Load(userID); ok {
-		return v.(*topUpTryLock)
+		return v.(*topUpLock)
 	}
-	l := newTopUpTryLock()
+	l := newTopUpLock()
 	topUpLocks.Store(userID, l)
 	return l
 }
@@ -1686,7 +1690,7 @@ func TopUp(c *gin.Context) {
 
 	id := c.GetInt("id")
 	lock := getTopUpLock(id)
-	if !lock.TryLock() {
+	if !lock.Lock(c.Request.Context()) {
 		common.ApiErrorT(c, "Top-up is processing, please try again later")
 		return
 	}
@@ -1698,6 +1702,16 @@ func TopUp(c *gin.Context) {
 		return
 	}
 	quota, err := model.Redeem(req.Key, id)
+	if errors.Is(err, model.ErrRedeemedBefore) {
+		// Nothing was added now, so data stays what this call credited.
+		c.JSON(http.StatusOK, gin.H{
+			"success":          true,
+			"message":          "",
+			"data":             0,
+			"already_redeemed": quota,
+		})
+		return
+	}
 	if err != nil {
 		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
 		common.ApiErrorT(c, "Redemption failed, please try again later")
