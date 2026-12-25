@@ -269,6 +269,33 @@ func TestInviteCommission(t *testing.T) {
 				again, err := RevokeInviteCommissions(true)
 				require.NoError(t, err)
 				assert.Empty(t, again)
+
+				// Usage a running server had not booked yet arrives: what was
+				// taken too much goes back.
+				require.NoError(t, DecreaseUserQuota(inviter.Id, 200_000, true))
+				require.NoError(t, ReturnOverdrawnInviteCommissions(done))
+				assert.Zero(t, getUserAffState(t, inviter.Id).Quota)
+				assert.Equal(t, []int64{400_000, 350_000}, []int64{done[0].FromWallet, done[0].Uncollected})
+				require.NoError(t, ReturnOverdrawnInviteCommissions(done))
+				assert.Zero(t, getUserAffState(t, inviter.Id).Quota)
+			})
+
+			t.Run("a take-back that stopped after the logs goes on, also for deleted accounts", func(t *testing.T) {
+				inviter, early := setup(t, rate(500))
+				pay(t, order(t, early.Id, 10, nil))
+				pay(t, order(t, early.Id, 10, nil))
+				require.NoError(t, DB.Unscoped().Delete(&User{}, early.Id).Error)
+				settings := rate(500)
+				settings.Since = common.GetTimestamp() + 60
+				operation_setting.SetInviteCommissionSettings(settings)
+				var first Log
+				require.NoError(t, LOG_DB.Where("user_id = ? AND type = ?", inviter.Id, LogTypeTopup).Order("id").First(&first).Error)
+				require.NoError(t, LOG_DB.Where("id = ?", first.Id).Delete(&Log{}).Error)
+
+				revocations, err := RevokeInviteCommissions(true)
+				require.NoError(t, err)
+				assert.Equal(t, []InviteCommissionRevocation{{InviterId: inviter.Id, Username: inviter.Username, Count: 2, Quota: 500_000, FromInvite: 500_000, Logs: 1, LogsMissing: 1}}, revocations)
+				assert.Zero(t, topUpLogs(t, inviter.Id, "Commission from"))
 			})
 
 			for _, tc := range []struct {

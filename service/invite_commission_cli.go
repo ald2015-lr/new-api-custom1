@@ -1,14 +1,19 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+
+	"github.com/joho/godotenv"
 )
 
 const inviteCommissionCLIUsage = "usage: new-api invite-commission revoke [--apply]"
@@ -28,6 +33,7 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	_ = godotenv.Load(".env") // as the server does; a missing file is fine
 	common.InitEnv()
 	ratio_setting.InitRatioSettings()
 	if err := model.InitDB(); err != nil {
@@ -35,6 +41,12 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	model.InitOptionMap()
+	// InitOptionMap only logs a failed read; without the stored settings the
+	// wrong commissions would go.
+	if err := model.LoadOptionsFromDatabase(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	if err := model.InitLogDB(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -45,6 +57,13 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 	}
 
 	revocations, err := model.RevokeInviteCommissions(apply)
+	fromWallet := slices.ContainsFunc(revocations, func(revocation model.InviteCommissionRevocation) bool { return revocation.FromWallet > 0 })
+	if apply && fromWallet && os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
+		wait := time.Duration(common.BatchUpdateInterval+5) * time.Second
+		fmt.Fprintln(stdout, common.LogText("waiting %s for the usage the running servers have not booked yet, please do not interrupt", wait))
+		time.Sleep(wait)
+		err = errors.Join(err, model.ReturnOverdrawnInviteCommissions(revocations))
+	}
 	fmt.Fprintln(stdout)
 	var total model.InviteCommissionRevocation
 	amount := func(quota int64) string { return logger.FormatQuota(int(quota)) }
@@ -57,15 +76,19 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 		total.FromWallet += revocation.FromWallet
 		total.Uncollected += revocation.Uncollected
 		total.Logs += revocation.Logs
+		total.LogsMissing += revocation.LogsMissing
 	}
 	fmt.Fprintln(stdout, common.LogText("total: %d inviters, %d commissions, %s; from the invitation balance %s, from the wallet %s, already spent %s; %d logs",
 		len(revocations), total.Count, amount(total.Quota), amount(total.FromInvite), amount(total.FromWallet), amount(total.Uncollected), total.Logs))
+	if total.LogsMissing > 0 {
+		fmt.Fprintln(stdout, common.LogText("%d commissions have no matching log: it was deleted before, or the quota display changed since", total.LogsMissing))
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, common.LogText("stopped at an error: %s; run the same command again to go on", err.Error()))
 		return 1
 	}
 	if apply {
-		fmt.Fprintln(stdout, common.LogText("done: the commissions above were taken back and their logs deleted"))
+		fmt.Fprintln(stdout, common.LogText("done: the commissions above were taken back and the logs found deleted"))
 	} else {
 		fmt.Fprintln(stdout, common.LogText("this is a preview, nothing was changed; add --apply to take the commissions back and delete their logs"))
 	}
