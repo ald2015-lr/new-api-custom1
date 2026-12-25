@@ -95,13 +95,7 @@ export function ScanResult(props: ScanResultProps) {
           </Button>
         </div>
       ) : (
-        <EmptyState
-          title={t('Nothing to refund')}
-          description={t(
-            'No charged request without output was found in this period.'
-          )}
-          className='min-h-32'
-        />
+        <EmptyState title={t('Nothing to refund')} className='min-h-32' />
       )}
 
       {notices.length > 0 && (

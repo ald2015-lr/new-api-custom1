@@ -223,7 +223,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `web/src/components/datetime-picker.tsx`（可选的 `label`；把 `FormControl` 给的 `id`、`aria-describedby`、`aria-invalid` 交给日期按钮）、`web/src/lib/time.ts`（`formatTimestampWithUtcOffset`、`getLocalTimeZoneLabel`） | 充值活动对话框的开始 / 结束时间能被读屏区分、报错能读出来，时间都带时区。不传 `label` 的地方日期按钮的名称和以前一样（就是按钮上的日期或占位文字）；上游改这个组件时保留这几个属性 |
 | 新文件 `model/invite_commission.go`（`invite_commissions` 表、`recordInviteCommissionTx`、`grantInviteeCommissions`、`GrantPendingInviteCommissions`）、`setting/operation_setting/invite_commission.go`（四个 `InviteCommission*` 选项）、`model/invite_commission_revoke.go` 和 `service/invite_commission_cli.go`（`main.go` 里的 `invite-commission revoke` 命令），以及 `model/topup.go`（`creditTopUpOrder`：六条充值入账都经过它，**不要改回 `creditTopUpQuota`**，改回去能编译，但那种支付方式就不再返利）、`model/redemption.go`（`Redeem` 里调用 `recordInviteCommissionTx`）、`model/subscription.go`（`CompleteSubscriptionOrder` 里记录和发放，`subscriptionPaidQuota`）、`model/user_cache.go`（`syncCreditUserQuotaCache` 里发放）、`model/invite_reward.go`（只有返利时也计邀请人数）、`model/bonus.go`（`invite` 的 5 个 `commission_*` 字段）、`service/bonus_expiry_task.go`（每分钟补发）、`model/{main,option}.go`、`controller/option.go`（`decodeOptionGroup`、`saveOptionGroup`、`UpdateInviteCommissionOptions`）、`router/api-router.go`、`web/src/features/system-settings/{general/invite-commission-fields.tsx,general/quota-settings-section.tsx,utils/reward-fields.ts,hooks/use-update-option.ts,api.ts}`、`web/src/features/wallet/{types.ts,components/affiliate-rewards-card.tsx}`；测试 `model/invite_commission_test.go`（每条入账路径各有一例） | 邀请返利（第三十四节） |
 | 新文件 `middleware/token-rate-limit.go`（`TokenRateLimit`、滑动窗口脚本）、`web/src/features/keys/components/api-key-rate-limit-fields.tsx`，以及 `model/token.go`（`RateLimitCount`、`RateLimitMinutes` 两列，`SetRateLimit`，`Update` 的列名单）、`model/token_cache.go`（缓存脚本多两个参数）、`controller/token.go`、`middleware/auth.go`（写进请求上下文）、`controller/responses_websocket.go`、`router/{relay-router,plugin-router,task-router,task-plugin-protocol-router,video-router}.go`（**每条提交模型请求的路由在 `TokenAuth` 之后、`Distribute` 之前都有 `TokenRateLimit()`，上游加了新的提交路由时也要加上**；Midjourney 的路由拆成读取和提交两组）、`i18n/keys.go` 和三个 `i18n/locales/*.yaml`、`web/src/features/keys/{types.ts,lib/api-key-form.ts,components/api-keys-cells.tsx,components/api-keys-columns.tsx,components/api-keys-table.tsx,components/api-keys-mutate-drawer.tsx}`；插件原生路由只提交的先查令牌、再查站点，带查询的相反；测试 `TestSubmitRoutesApplyTheTokenRateLimit`（主路由，路径是写死的清单，新路由要手动加进去）、`TestNativePluginRoutesApplyTheTokenRateLimit`（插件原生路由）、`TestResponsesWSRequestRunnerAppliesTheTokenRateLimit`（WebSocket） | 用户给自己的令牌设置速率限制（第三十六节） |
-| 新文件 `model/empty_refund.go`（`empty_refunds`、`empty_refund_logs` 两张表，`emptyRefundQuota` 决定一条日志退不退）、`model/empty_refund_import.go` 和 `service/empty_refund_cli.go`（`main.go` 里的 `empty-refund import` 命令，和 `invite-commission` 共用 `service/invite_commission_cli.go` 的 `openDatabasesForCLI`）、`setting/operation_setting/empty_refund_setting.go`（七个 `empty_refund_setting.*` 选项）、`service/empty_answer.go`（`NoteAnswerOutput`、`requestAnswered`）、`controller/empty_refund.go`、`web/src/features/empty-refund/`、`web/src/routes/_authenticated/empty-refund/index.tsx`、`web/src/features/system-settings/billing/{empty-refund-section,empty-refund-overview}.tsx`，以及 `relay/helper/stream_scanner.go`、`service/http.go`（`IOCopyBytesGracefully`）、`relay/responses_websocket.go` 各一处 `NoteAnswerOutput`（**上游改这三处时要保留**，少一处就会把有回答的请求当成空回退款；WebSocket 里还有 `generate: false` 的判断）、`service/{text_quota,quota}.go`（写 `admin_info.answered`）、`constant/context_key.go`、`model/{main,option}.go`、`controller/{option,misc,audit}.go`、`router/api-router.go`、`middleware/access_token_routes.go`、`common/log_text.zh-CN.json`、`web/src/routeTree.gen.ts`、`web/src/hooks/use-sidebar-data.ts`、`web/src/features/system-settings/{billing/section-meta.ts,billing/section-registry.tsx,billing/index.tsx,types.ts,api.ts,hooks/use-update-option.ts,utils/numeric-field.ts}`、`web/src/features/usage-logs/{components/columns/common-logs-columns.tsx,lib/format.ts}`、`web/src/i18n/`；测试 `model/empty_refund_test.go`、`service/empty_answer_test.go`、`TestConsumeLogSaysWhetherTheRequestWasAnswered`（真实请求走一遍，检查日志里的 `answered`）、`TestResponsesWebSocketLogsARequestForNoOutputAsAnswered` | 空回退款（第三十七节） |
+| 新文件 `model/empty_refund.go`（`empty_refunds`、`empty_refund_logs` 两张表，`emptyRefundQuota` 决定一条日志退不退）、`model/empty_refund_import.go` 和 `service/empty_refund_cli.go`（`main.go` 里的 `empty-refund import` 命令，和 `invite-commission` 共用 `service/invite_commission_cli.go` 的 `openDatabasesForCLI`）、`setting/operation_setting/empty_refund_setting.go`（七个 `empty_refund_setting.*` 选项）、`service/empty_answer.go`（`NoteAnswerOutput`、`requestAnswered`）、`controller/empty_refund.go`、`web/src/features/empty-refund/`、`web/src/routes/_authenticated/empty-refund/index.tsx`、`web/src/features/system-settings/billing/{empty-refund-section,empty-refund-overview}.tsx`，以及 `relay/helper/stream_scanner.go`、`service/http.go`（`IOCopyBytesGracefully`）、`relay/responses_websocket.go` 各一处 `NoteAnswerOutput`（**上游改这三处时要保留**，少一处就会把有回答的请求当成空回退款；WebSocket 里还有 `generate: false` 的判断）、`service/{text_quota,quota}.go`（写 `admin_info.answered`）、`controller/relay.go`（换渠道重试前清掉这个标记）、`constant/context_key.go`、`model/{main,option}.go`、`controller/{option,misc,audit}.go`、`router/api-router.go`、`middleware/access_token_routes.go`、`common/log_text.zh-CN.json`、`web/src/routeTree.gen.ts`、`web/src/hooks/use-sidebar-data.ts`、`web/src/features/system-settings/{billing/section-meta.ts,billing/section-registry.tsx,billing/index.tsx,types.ts,api.ts,hooks/use-update-option.ts,utils/numeric-field.ts}`、`web/src/features/usage-logs/{components/columns/common-logs-columns.tsx,lib/format.ts}`、`web/src/i18n/`；测试 `model/empty_refund_test.go`、`service/empty_answer_test.go`、`TestConsumeLogSaysWhetherTheRequestWasAnswered`（真实请求走一遍，检查日志里的 `answered`）、`TestResponsesWebSocketLogsARequestForNoOutputAsAnswered` | 空回退款（第三十七节） |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2653,7 +2653,7 @@ FROM invite_commissions WHERE inviter_id = <用户ID> ORDER BY id DESC LIMIT 50;
 | 不扣费分组的请求（第十一节）、管理员的渠道测试 | 不退，本来就没扣钱 |
 | 订阅付的 | 不退。订阅额度用完、改扣钱包的那部分退，只退从钱包扣的 |
 | 不是文字接口（向量、重排、图片、音频、审核等），模型名像这类模型，或者在「不退款的模型」里 | 不退 |
-| 其实有回答：调用了工具、返回了图片或音频、上游把有文字的回答报成 0 token；或者请求本身就不要输出（最大输出设为 0、Codex 预先加载提示词） | 不退 |
+| 其实有回答：调用了工具、返回了图片或音频、上游把有文字的回答报成 0 token；或者请求本身就不要输出（最大输出设为 0、Codex 预先加载提示词；发给 Claude 格式上游时网关会把 0 换成默认值，所以不算） | 不退 |
 | 模型拒绝回答、被内容过滤拦截 | 看开关，默认退 |
 | 客户端提前断开 | 看开关，默认退 |
 | 其他 | 按日志里的扣费全额退 |
@@ -2663,6 +2663,7 @@ FROM invite_commissions WHERE inviter_id = <用户ID> ORDER BY id DESC LIMIT 50;
 **已知限制：**
 - 「其实有回答」是网关从这个版本起记在日志里的（`admin_info.answered`，只有管理员看得到）。升级前的日志没有这个标记，只能按输出 token 数判断：上游把有文字的回答报成 0 token 的，会被当成空回退掉。这种模型写进「不退款的模型」。旧日志里名字带 `-image` 或 `nano-banana` 的模型、已经正常结束的 WebSocket 请求一律不退；
 - 有些渠道类型的回答（主要是流式的）认不出来，升级后也只能按 token 数判断（工具调用除外）：Ollama、Cohere、Coze、讯飞、Cloudflare、PaLM、腾讯、百度、Dify、旧版智谱和 AWS Bedrock。其中大多数也不记录客户端提前断开，对应的开关管不到它们；
+- 流式回答按上游发来的内容判断有没有输出，不是按转换以后发给用户的内容。换格式时丢掉的部分（例如 OpenAI 格式渠道返回的图片，发给 Claude 或 Gemini 格式的客户端）也算有回答，输出 token 又报成 0 时不退，可以在用户管理里手动加额度；
 - 「退还被拒绝的请求」按上游给的结束原因判断。OpenAI 格式的回答用 `refusal` 字段写了拒绝的话、结束原因却是正常结束的，网关认不出是拒绝，输出 token 又报成 0 时，关掉这个开关也照样退；
 - Claude 的提示词全部命中缓存时，日志里的输入 token 是 0，不退；
 - 没有开「记录配额使用量」时没有日志，也就没有东西可退；
@@ -2690,7 +2691,7 @@ DELETE FROM empty_refund_logs WHERE log_key = 'req:<请求 ID>';
 
 1. 把所有节点更新到新版本，先不要开启「空回退款」。
 2. 停掉旧程序。旧程序还开着的时候，同一个请求两边都能退，会退两次。
-3. 让 new-api 的数据库账号能读旧程序的库（两个库要在同一个 MySQL 上）。new-api 用的是 `root` 就不用做；否则用管理员账号执行，用户名和主机换成 `SQL_DSN` 里那个账号的：
+3. 让 new-api 的数据库账号能读旧程序的库（两个库要在同一个 MySQL 上）。new-api 用的是 `root` 就不用做；否则用管理员账号执行。先查这个账号的主机：`SELECT user, host FROM mysql.user WHERE user = '<SQL_DSN 里的用户名>';`，下面的用户名和主机照查到的写（主机不是 `SQL_DSN` 里的数据库地址；查到几行就每行授权一次）：
 
    ```sql
    GRANT SELECT ON `refund_system`.* TO '<new-api 的数据库用户>'@'%';
@@ -2704,16 +2705,17 @@ DELETE FROM empty_refund_logs WHERE log_key = 'req:<请求 ID>';
    ```
 
 6. 数字没问题，在最后加 `--apply` 再运行一次。
-7. 打开开关。
+7. 刷新设置页面（刚导入时旧页面还显示「未设置」），确认起始时间就是第 6 步命令显示的时间，不要自己填或改；还没有显示就等一分钟再刷新。然后打开开关，保存。
 
-导入做的事：旧程序的每个兑换码变成一笔退款记录，它退过的请求（包括后来撤销的）在这里都不能再退；不改动任何人的余额，今天在旧程序退的也算进今天的上限。可以重复运行，导过的不会重复，之后在旧程序撤销的会跟着变成已收回；中途出错就再运行一次。起始时间没有设的话，它会设成 90 天前；旧程序清空过数据库的，会往后挪到清空的时间，因为更早退过哪些已经查不到了。**导入后不要把起始时间往前改。**
+导入做的事：旧程序的每个兑换码变成一笔退款记录，它退过的请求（包括后来撤销的）在这里都不能再退；不改动任何人的余额，今天在旧程序退的也算进今天的上限。可以重复运行，导过的不会重复，之后在旧程序撤销的会跟着变成已收回；中途出错，排除原因后再运行一次。起始时间没有设的话，它会设成 90 天前；旧程序清空过数据库的，会往后挪到清空的时间，因为更早退过哪些已经查不到了。**导入后不要把起始时间往前改。**
 
 - 提示「有 N 个请求两边都退过」：旧程序没停就开了这里，这些请求已经退了两次，没有重复导入；
 - 提示「有 N 个请求的使用日志已经清理掉了」：正常，日志没了本来就不能再退；
-- 提示「没有导入」：旧程序用的不是这个网关的日志（或者日志迁移过，编号对不上）。这时不导入，把起始时间设成停用旧程序的时间；
-- 使用日志存在 ClickHouse 里，或者主库不是 MySQL，都不能导入，同样把起始时间设成停用旧程序的时间。
+- 提示「没有导入」：旧程序用的不是这个网关的日志，或者日志迁移过，编号对不上。这时不导入，把起始时间设成停用旧程序的时间；
+- 使用日志存在 ClickHouse 里，或者主库不是 MySQL，都不能导入，同样把起始时间设成停用旧程序的时间；
+- 提示 `Unknown database`：库名写错了；提示 `SELECT command denied`：第 3 步的授权没做好。
 
-用户还没兑换的旧兑换码照样能用，有效期不变，在他的「退款记录」里还能看到和复制。这些兑换码在兑换时仍然按兑换码算（不返利，但计入付费签到、邀请奖励门槛和累计充值），最多 30 天后就都过期了。
+用户还没兑换的旧兑换码照样能用，有效期不变。导入过的，在他的「退款记录」里还能看到和复制；没有导入的，用户在这里看不到，由超级管理员在「兑换码」页面按名称搜索「空回退款-<用户名>」查给他。这些兑换码在兑换时仍然按兑换码算（不返利，但计入付费签到、邀请奖励门槛和累计充值），最多 30 天后就都过期了。
 
 **和旧程序的区别：**
 - 不扣费分组的请求和渠道测试不再退：用户没付钱，旧程序退了等于白送；

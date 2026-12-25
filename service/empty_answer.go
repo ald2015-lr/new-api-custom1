@@ -8,6 +8,8 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -32,6 +34,12 @@ func requestAnswered(c *gin.Context, info *relaycommon.RelayInfo) bool {
 	}
 	if toolUse := info.ToolUse(); toolUse != nil && toolUse.Calls > 0 {
 		return true
+	}
+	if info.GetFinalRequestRelayFormat() == types.RelayFormatClaude &&
+		!model_setting.GetGlobalSettings().PassThroughRequestEnabled && !info.ChannelSetting.PassThroughBodyEnabled {
+		// A converted Claude request never carries a limit of 0: the gateway
+		// sends the model's default limit instead.
+		return false
 	}
 	var limits []*uint
 	switch request := info.Request.(type) {
@@ -81,12 +89,21 @@ func answerHasOutput(data []byte) bool {
 // partHasOutput is answerHasOutput for one part: a message, a content block or
 // an output item.
 func partHasOutput(part ojson.Result) bool {
+	return nestedPartHasOutput(part, 3)
+}
+
+// nestedPartHasOutput looks into at most depth levels of parts. A real answer
+// has three: a message, its content, the text of a thinking part. Every level
+// reads the rest of the part again, so without a limit one deeply nested event
+// of a broken upstream would keep a CPU busy for minutes and then overflow the
+// stack, which ends the process.
+func nestedPartHasOutput(part ojson.Result, depth int) bool {
 	return anyMember(part, func(key string, value ojson.Result) bool {
 		switch key {
-		case "text", "thinking", "reasoning_content", "reasoning", "result":
+		case "text", "reasoning_content", "reasoning", "result":
 			return hasText(value)
-		case "content", "summary":
-			return hasText(value) || anyElement(value, partHasOutput)
+		case "content", "summary", "thinking", "reasoning_details": // Mistral sends its thinking as a list
+			return hasText(value) || depth > 1 && anyElement(value, func(nested ojson.Result) bool { return nestedPartHasOutput(nested, depth-1) })
 		case "images":
 			return anyElement(value, ojson.Result.IsObject)
 		case "image_url", "audio", "inlineData", "inline_data", "fileData", "file_data", "executableCode", "executable_code":

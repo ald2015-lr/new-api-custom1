@@ -389,6 +389,12 @@ describe('Empty response refund overview', () => {
       expect(success).toHaveBeenCalledWith('The refund was taken back')
     )
     expect(post.mock.calls).toEqual([[scenario.url]])
+    // The button that opened the dialog may be gone now.
+    await waitFor(() =>
+      expect(
+        within(rows[scenario.row]).getByRole('button', { name: 'Details' })
+      ).toHaveFocus()
+    )
     // The list and the totals are read again.
     await waitFor(() => {
       expect(listRequests()).toHaveLength(2)

@@ -17,12 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { useState, type Key } from 'react'
+import type { ColumnDef } from '@tanstack/react-table'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
-  DataTablePagination,
-  StaticDataTable,
+  DataTablePage,
   useDataTable,
   type StaticDataTableColumn,
 } from '@/components/data-table'
@@ -36,9 +36,12 @@ type RefundListProps<T> = {
   queryKey: readonly unknown[]
   load: (page: number, pageSize: number) => Promise<RefundPage<T>>
   pageSize: number
+  /** Memoized: a new list mounts every cell again. */
   columns: StaticDataTableColumn<T>[]
-  getRowKey: (row: T, index: number) => Key
+  getRowId?: (row: T) => string
 }
+
+const NO_ROWS: never[] = []
 
 /**
  * A table of refunds, or of their requests, paged by the server. Give it
@@ -57,10 +60,24 @@ export function RefundList<T>(props: RefundListProps<T>) {
     // The list shows its failure itself.
     meta: { errorToast: false, errorPage: false },
   })
-  // The table instance only drives the pager.
+  const columns = useMemo(
+    () =>
+      props.columns.map((column): ColumnDef<T, unknown> => ({
+        id: column.id,
+        header: () => column.header,
+        cell: ({ row }) => column.cell?.(row.original, row.index),
+        meta: {
+          label: typeof column.header === 'string' ? column.header : undefined,
+          mobileTitle: column.id === 'time',
+          mobileBadge: column.id === 'amount',
+        },
+      })),
+    [props.columns]
+  )
   const { table } = useDataTable({
-    data: [],
-    columns: [],
+    data: query.data?.items ?? NO_ROWS,
+    columns,
+    getRowId: props.getRowId,
     totalCount: query.data?.total ?? 0,
     manualFiltering: true,
     manualPagination: true,
@@ -92,20 +109,28 @@ export function RefundList<T>(props: RefundListProps<T>) {
     )
   }
 
-  const rows = query.data?.items ?? []
-  if (rows.length === 0 && !query.data?.total) {
+  if (!query.data?.items.length && !query.data?.total) {
     return <EmptyState title={t('No refunds yet')} className='min-h-32' />
   }
 
   return (
-    <div className='flex flex-col gap-3' aria-busy={query.isFetching}>
-      <StaticDataTable
-        columns={props.columns}
-        data={rows}
-        getRowKey={props.getRowKey}
-        tableClassName='min-w-[640px]'
+    <div aria-busy={query.isFetching}>
+      <DataTablePage
+        table={table}
+        columns={columns}
+        isFetching={query.isFetching}
+        toolbarProps={null}
+        fixedHeight={false}
+        paginationInFooter={false}
+        compactPagination
+        getColumnClassName={(id, kind) => {
+          const column = props.columns.find((item) => item.id === id)
+          if (kind === 'header') return column?.className
+          return typeof column?.cellClassName === 'string'
+            ? column.cellClassName
+            : undefined
+        }}
       />
-      <DataTablePagination table={table} compact />
     </div>
   )
 }

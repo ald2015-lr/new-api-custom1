@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import type { StaticDataTableColumn } from '@/components/data-table'
@@ -30,7 +30,7 @@ import type { RefundRecord } from '../types'
 type RefundColumnsOptions = {
   /** The administrator's list names the user of each refund. */
   showUser?: boolean
-  /** The buttons at the end of a row. */
+  /** The buttons at the end of a row. Give it a stable function. */
   actions: (refund: RefundRecord) => ReactNode
 }
 
@@ -40,45 +40,48 @@ export function useRefundColumns(
 ): StaticDataTableColumn<RefundRecord>[] {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const userColumn: StaticDataTableColumn<RefundRecord> = {
-    id: 'user',
-    header: t('User'),
-    cell: (refund) => (
-      <RefundUser id={refund.user_id} username={refund.username} />
-    ),
-  }
-  return [
-    {
-      id: 'time',
-      header: t('Time'),
-      cell: (refund) => formatTimestampToDate(refund.created_at),
-    },
-    ...(options.showUser ? [userColumn] : []),
-    {
-      id: 'amount',
-      header: t('Amount'),
-      className: 'text-right',
-      cellClassName: 'text-right',
-      cell: (refund) => formatQuota(refund.quota),
-    },
-    {
-      id: 'requests',
-      header: t('Requests'),
-      className: 'text-right',
-      cellClassName: 'text-right',
-      cell: (refund) => formatNumber(refund.log_count, locale),
-    },
-    {
-      id: 'status',
-      header: t('Status'),
-      cell: (refund) => <RefundStatus refund={refund} />,
-    },
-    {
-      id: 'actions',
-      header: <span className='sr-only'>{t('Details')}</span>,
+  const { showUser, actions } = options
+  return useMemo(() => {
+    const userColumn: StaticDataTableColumn<RefundRecord> = {
+      id: 'user',
+      header: t('User'),
       cell: (refund) => (
-        <div className='flex justify-end gap-2'>{options.actions(refund)}</div>
+        <RefundUser id={refund.user_id} username={refund.username} />
       ),
-    },
-  ]
+    }
+    return [
+      {
+        id: 'time',
+        header: t('Time'),
+        cell: (refund) => formatTimestampToDate(refund.created_at),
+      },
+      ...(showUser ? [userColumn] : []),
+      {
+        id: 'amount',
+        header: t('Amount'),
+        className: 'text-right',
+        cellClassName: 'text-right',
+        cell: (refund) => formatQuota(refund.quota),
+      },
+      {
+        id: 'requests',
+        header: t('Requests'),
+        className: 'text-right',
+        cellClassName: 'text-right',
+        cell: (refund) => formatNumber(refund.log_count, locale),
+      },
+      {
+        id: 'status',
+        header: t('Status'),
+        cell: (refund) => <RefundStatus refund={refund} />,
+      },
+      {
+        id: 'actions',
+        header: <span className='sr-only'>{t('Details')}</span>,
+        cell: (refund) => (
+          <div className='flex justify-end gap-2'>{actions(refund)}</div>
+        ),
+      },
+    ]
+  }, [t, locale, showUser, actions])
 }

@@ -18,6 +18,8 @@ func TestAnswerHasOutput(t *testing.T) {
 		"chat text":              {`{"choices":[{"delta":{"content":"hi"}}]}`, true},
 		"chat blank text":        {`{"choices":[{"delta":{"content":" \n"}}]}`, false},
 		"chat reasoning":         {`{"choices":[{"delta":{"reasoning_content":"hm"}}]}`, true},
+		"chat thinking parts":    {`{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]}]}}]}`, true},
+		"chat reasoning details": {`{"choices":[{"delta":{"content":"","reasoning_details":[{"type":"reasoning.text","text":"hm"}]}}]}`, true},
 		"chat image":             {`{"choices":[{"delta":{"content":"","images":[{"type":"image_url","image_url":{"url":"data:x"}}]}}]}`, true},
 		"chat answer":            {`{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`, true},
 		"chat refusal":           {`{"choices":[{"message":{"role":"assistant","content":null,"refusal":"no"}}]}`, false},
@@ -43,6 +45,7 @@ func TestAnswerHasOutput(t *testing.T) {
 		"responses end":          {`{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}}`, true},
 		"responses empty":        {`{"object":"response","output":[{"type":"message","content":[{"type":"output_text","text":""}]}],"text":{"format":{"type":"text"}}}`, false},
 		"no JSON":                {`[DONE]`, false},
+		"nested too deep":        {`{"content":[{"content":[{"content":[{"content":[{"text":"hi"}]}]}]}]}`, false}, // no real answer; following it costs the square of the depth
 	} {
 		assert.Equal(t, tc.want, answerHasOutput([]byte(tc.data)), name)
 	}

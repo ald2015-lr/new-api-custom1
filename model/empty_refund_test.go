@@ -61,6 +61,7 @@ func TestEmptyRefundQuota(t *testing.T) {
 		{"image chat model without an image", "vendor/chat-model-image", `{` + wallet + `,` + chat + empty + `}`, 1, 100, "", ""},
 		{"websocket, old row", "chat-model", `{` + wallet + `,"request_path":"/v1/responses"` + completed + `}`, 1, 0, EmptyRefundSkipAnswered, EmptyRefundSkipAnswered},
 		{"websocket, empty answer", "chat-model", `{` + wallet + `,"request_path":"/v1/responses"` + completed + empty + `}`, 1, 100, "", ""},
+		{"websocket, cancelled by the client", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","stream_status":{"status":"ok","end_reason":"done","response_status":"cancelled"}` + empty + `}`, 1, 100, "", EmptyRefundSkipAborted},
 		{"client left, seen by a write", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","stream_status":{"status":"error","end_reason":"handler_stop"}}`, 1, 100, "", EmptyRefundSkipAborted},
 		{"upstream failure", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","stream_status":{"status":"error","end_reason":"handler_stop","response_status":"failed"}}`, 1, 100, "", ""},
 		{"tool result without an answer", "chat-model", `{` + wallet + `,` + chat + `,"tool_use":{"results":1,"step":2}}`, 1, 100, "", ""},
@@ -326,15 +327,16 @@ func TestEmptyRefund(t *testing.T) {
 				insert(ids[0], now-100, "CODEA", 1)
 				insert(ids[1], now-101, "CODEA", 1)
 				insert(ids[2], now-102, nil, 0)
-				insert(ids[3]+1000, now-103, "CODEB", 1)
+				insert(ids[3]+1000, now-200, "CODEB", 1)
 				require.NoError(t, DB.Create(&Redemption{Key: "CODEA", Status: common.RedemptionCodeStatusEnabled, Quota: 20}).Error)
 				require.NoError(t, DB.Create(&Redemption{Key: "CODEB", Status: common.RedemptionCodeStatusUsed, Quota: 10}).Error)
 				common.OptionMap = map[string]string{}
 
 				insert(ids[3], now-104, "CODEC", 1)
+				insert(ids[3]+2000, now-103, "CODEC", 1)
 				foreign, err := ImportEmptyRefunds(old, true)
 				require.NoError(t, err)
-				assert.Equal(t, 1, foreign.Foreign, "this log id is another request")
+				assert.Equal(t, 2, foreign.Foreign, "one log id is another request, and one is missing though the logs go back that far")
 				var count int64
 				require.NoError(t, DB.Model(&EmptyRefund{}).Count(&count).Error)
 				assert.Zero(t, count, "nothing is imported then")

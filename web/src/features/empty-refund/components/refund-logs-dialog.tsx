@@ -58,7 +58,6 @@ export function RefundLogsDialog(props: RefundLogsDialogProps) {
           load={(page, pageSize) => listLogs(refundId, page, pageSize)}
           pageSize={10}
           columns={columns}
-          getRowKey={(_log, index) => index}
         />
       )}
     </Dialog>

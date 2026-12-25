@@ -21,7 +21,7 @@ type EmptyRefundImport struct {
 	Revoked   int   // of those, taken back on the old site since
 	PaidTwice int   // requests this site had refunded already; left out
 	Cleaned   int   // requests whose usage log is gone
-	Foreign   int   // requests whose log id is another request here
+	Foreign   int   // requests whose log id does not fit the logs here
 	StartTime int64 // the new start time, 0 when it does not change
 }
 
@@ -29,13 +29,13 @@ type EmptyRefundImport struct {
 // database on the same MySQL server, one per redemption code, so that nothing
 // it refunded, or revoked, is refunded again. It moves no money: users redeem
 // the codes themselves. It can run again; without apply it only counts. When a
-// log id names another request, the old site served other logs than this
-// gateway's and nothing is imported.
+// log id does not fit the logs here, the old site served other logs than this
+// gateway's, or they were moved, and nothing is imported.
 func ImportEmptyRefunds(database string, apply bool) (EmptyRefundImport, error) {
 	var result EmptyRefundImport
 	// The old site names a request by its log id, which ClickHouse logs lack.
 	if !common.UsingMainDatabase(common.DatabaseTypeMySQL) || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		return result, errors.New("the import needs the MySQL server the old refund site used, with the usage logs in it")
+		return result, errors.New(common.LogText("the import needs the MySQL server the old refund site used, with the usage logs in it"))
 	}
 	if apply {
 		if preview, err := ImportEmptyRefunds(database, false); err != nil || preview.Foreign > 0 {
@@ -52,6 +52,12 @@ func ImportEmptyRefunds(database string, apply bool) (EmptyRefundImport, error) 
 	}
 	if err := DB.Raw("SELECT " + code + " AS code, MIN(user_id) AS user_id, MAX(status) AS active, MIN(created_at) AS created_at FROM " + table +
 		" GROUP BY " + code + " ORDER BY MIN(id)").Scan(&groups).Error; err != nil {
+		return result, err
+	}
+	// Logs are only cleaned up by age, so a missing one newer than the oldest
+	// left here has another id now, or never was this gateway's.
+	var oldestLog int64
+	if err := LOG_DB.Model(&Log{}).Where("type = ?", LogTypeConsume).Order("created_at").Limit(1).Select("created_at").Scan(&oldestLog).Error; err != nil {
 		return result, err
 	}
 	for _, group := range groups {
@@ -108,10 +114,12 @@ func ImportEmptyRefunds(database string, apply bool) (EmptyRefundImport, error) 
 		refunded := make([]EmptyRefundLog, 0, len(records))
 		for _, record := range records {
 			log, exists := logsById[record.LogId]
-			if !exists {
-				result.Cleaned++
-			} else if log.UserId != group.UserId || record.OriginalLogTime > 0 && record.OriginalLogTime != log.CreatedAt {
+			switch {
+			case exists && (log.UserId != group.UserId || record.OriginalLogTime > 0 && record.OriginalLogTime != log.CreatedAt),
+				!exists && oldestLog > 0 && record.OriginalLogTime >= oldestLog:
 				result.Foreign++
+			case !exists:
+				result.Cleaned++
 			}
 			refunded = append(refunded, EmptyRefundLog{UserId: group.UserId, LogKey: emptyRefundLogKey(record.LogId, log.RequestId), RequestId: log.RequestId,
 				LogTime: record.OriginalLogTime, ModelName: record.ModelName, PromptTokens: record.PromptTokens, Quota: record.RefundQuota})

@@ -33,7 +33,7 @@ func RunEmptyRefundCLI(args []string, stdout, stderr io.Writer) int {
 	result, err := model.ImportEmptyRefunds(args[1], apply)
 	fmt.Fprintln(stdout)
 	if result.Foreign > 0 {
-		fmt.Fprintln(stderr, common.LogText("nothing was imported: the log ids of %d requests belong to other requests here, so the old site did not serve the logs of this gateway; instead, set the start time to the moment you stopped the old site", result.Foreign))
+		fmt.Fprintln(stderr, common.LogText("nothing was imported: the log ids of %d requests do not fit the usage logs here, so the old site did not serve the logs of this gateway, or they were moved; instead, set the start time to the moment you stopped the old site", result.Foreign))
 		return 1
 	}
 	fmt.Fprintln(stdout, common.LogText("new refunds: %d with %d requests, %s in total; imported before: %d, of which taken back on the old site since: %d",
@@ -48,11 +48,11 @@ func RunEmptyRefundCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, common.LogText("start time: %s; earlier requests are never refunded here", time.Unix(result.StartTime, 0).Format("2006-01-02 15:04:05 MST")))
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, common.LogText("stopped at an error: %s; run the same command again to go on", err.Error()))
+		fmt.Fprintln(stderr, common.LogText("stopped at an error: %s; fix the cause, then run the same command again: nothing is imported twice", err.Error()))
 		return 1
 	}
 	if apply {
-		fmt.Fprintln(stdout, common.LogText("done: the refunds of the old site are imported; no balance was changed"))
+		fmt.Fprintln(stdout, common.LogText("done: the refunds of the old site are imported; no balance was changed; reload the settings page before you turn refunds on"))
 	} else {
 		fmt.Fprintln(stdout, common.LogText("this is a preview, nothing was changed; stop the old site, then add --apply to import"))
 	}

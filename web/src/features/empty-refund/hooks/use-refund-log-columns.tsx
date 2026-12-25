@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -31,44 +32,54 @@ import type { RefundLog } from '../types'
 
 /** The columns of a request without output, `extra` before its request ID. */
 export function useRefundLogColumns<T extends RefundLog>(
-  ...extra: StaticDataTableColumn<T>[]
+  extra?: StaticDataTableColumn<T>
 ): StaticDataTableColumn<T>[] {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  return [
-    {
-      id: 'time',
-      header: t('Time'),
-      cell: (log) => formatTimestampToDate(log.log_time),
-    },
-    { id: 'model', header: t('Model'), cell: (log) => log.model_name },
-    {
-      id: 'input',
-      header: t('Input tokens'),
-      className: 'text-right',
-      cellClassName: 'text-right',
-      cell: (log) => formatNumber(log.prompt_tokens, locale),
-    },
-    {
-      id: 'amount',
-      header: t('Amount'),
-      className: 'text-right',
-      cellClassName: 'text-right',
-      cell: (log) => formatLogQuota(log.quota),
-    },
-    ...extra,
-    {
-      id: 'request-id',
-      header: t('Request ID'),
-      cell: (log) =>
-        log.request_id ? (
-          <div className='flex items-center gap-1'>
-            <span className='font-mono'>{log.request_id}</span>
-            <CopyButton value={log.request_id} />
-          </div>
-        ) : (
-          '-'
-        ),
-    },
-  ]
+  return useMemo(
+    () => [
+      {
+        id: 'time',
+        header: t('Time'),
+        cell: (log) => formatTimestampToDate(log.log_time),
+      },
+      {
+        id: 'model',
+        header: t('Model'),
+        cellClassName: 'max-w-88 truncate',
+        cell: (log) => log.model_name,
+      },
+      {
+        id: 'input',
+        header: t('Input tokens'),
+        className: 'text-right',
+        cellClassName: 'text-right',
+        cell: (log) => formatNumber(log.prompt_tokens, locale),
+      },
+      {
+        id: 'amount',
+        header: t('Amount'),
+        className: 'text-right',
+        cellClassName: 'text-right',
+        cell: (log) => formatLogQuota(log.quota),
+      },
+      ...(extra ? [extra] : []),
+      {
+        id: 'request-id',
+        header: t('Request ID'),
+        cell: (log) =>
+          log.request_id ? (
+            <div className='flex min-w-0 items-center gap-1'>
+              <span className='min-w-0 font-mono max-sm:break-all max-sm:whitespace-normal'>
+                {log.request_id}
+              </span>
+              <CopyButton value={log.request_id} />
+            </div>
+          ) : (
+            '-'
+          ),
+      },
+    ],
+    [t, locale, extra]
+  )
 }

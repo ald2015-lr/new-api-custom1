@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState, type FormEvent } from 'react'
+import { useCallback, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -192,11 +192,11 @@ function AllRefunds() {
     },
   })
 
-  const columns = useRefundColumns({
-    showUser: true,
-    actions: (refund) => (
+  const actions = useCallback(
+    (refund: RefundRecord) => (
       <>
         <Button
+          id={`refund-details-${refund.id}`}
           variant='outline'
           size='sm'
           onClick={() => setDetailsOf(refund.id)}
@@ -217,7 +217,9 @@ function AllRefunds() {
         )}
       </>
     ),
-  })
+    [t, canWrite]
+  )
+  const columns = useRefundColumns({ showUser: true, actions })
 
   const handleTakeBack = (refundId: number) => {
     // The second click of a double click can come before the button is disabled.
@@ -270,7 +272,7 @@ function AllRefunds() {
         load={(page, pageSize) => listAllRefunds(keyword, page, pageSize)}
         pageSize={20}
         columns={columns}
-        getRowKey={(refund) => refund.id}
+        getRowId={(refund) => String(refund.id)}
       />
       <RefundLogsDialog
         admin
@@ -288,6 +290,13 @@ function AllRefunds() {
           confirmText={t('Take back')}
           destructive
           isLoading={revoke.isPending}
+          // The button that opened the dialog goes once the refund is taken back.
+          finalFocus={() =>
+            revoke.variables !== takeBack.id ||
+            document.querySelector<HTMLElement>(
+              `#refund-details-${takeBack.id}`
+            )
+          }
           handleConfirm={() => handleTakeBack(takeBack.id)}
         />
       )}

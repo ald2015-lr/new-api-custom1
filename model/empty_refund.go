@@ -227,6 +227,10 @@ func emptyRefundQuota(log *Log, setting operation_setting.EmptyRefundSetting) (q
 				return 0, EmptyRefundSkipAborted
 			}
 		}
+		// Over a Responses WebSocket a client can also cancel without closing.
+		if other.StreamStatus.ResponseStatus == "cancelled" && strings.Contains(log.RequestId, "-ws-") {
+			return 0, EmptyRefundSkipAborted
+		}
 	}
 	return quota, ""
 }
@@ -284,11 +288,17 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 		}
 		position = []any{first - 1}
 	}
+	idColumn := "id"
+	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		// MySQL goes on with a query whose connection was closed. The limit is
+		// a little above the controller's.
+		idColumn = "/*+ MAX_EXECUTION_TIME(31000) */ id"
+	}
 	seen := map[string]struct{}{}
 	for read := 0; ; {
 		var logs []Log
 		if err := logDB.
-			Select("id", "created_at", "model_name", "prompt_tokens", "quota", "token_id", "request_id", "other").
+			Select(idColumn, "created_at", "model_name", "prompt_tokens", "quota", "token_id", "request_id", "other").
 			Where("user_id = ? AND type = ? AND completion_tokens = 0 AND prompt_tokens > 0 AND quota > 0", userId, LogTypeConsume).
 			Where("created_at BETWEEN ? AND ?", scan.Since, scan.Until).Where(after, position...).
 			Order(order).Limit(emptyRefundPageSize).Find(&logs).Error; err != nil {

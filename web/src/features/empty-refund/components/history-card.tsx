@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { History } from 'lucide-react'
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -26,6 +26,7 @@ import { TitledCard } from '@/components/ui/titled-card'
 import { listOwnRefunds } from '../api'
 import { OWN_REFUNDS_QUERY_KEY } from '../constants'
 import { useRefundColumns } from '../hooks/use-refund-columns'
+import type { RefundRecord } from '../types'
 import { RefundList } from './refund-list'
 import { RefundLogsDialog } from './refund-logs-dialog'
 
@@ -33,8 +34,8 @@ import { RefundLogsDialog } from './refund-logs-dialog'
 export function HistoryCard() {
   const { t } = useTranslation()
   const [detailsOf, setDetailsOf] = useState<number | null>(null)
-  const columns = useRefundColumns({
-    actions: (refund) => (
+  const actions = useCallback(
+    (refund: RefundRecord) => (
       <Button
         variant='outline'
         size='sm'
@@ -43,7 +44,9 @@ export function HistoryCard() {
         {t('Details')}
       </Button>
     ),
-  })
+    [t]
+  )
+  const columns = useRefundColumns({ actions })
 
   return (
     <TitledCard
@@ -57,7 +60,7 @@ export function HistoryCard() {
         load={listOwnRefunds}
         pageSize={10}
         columns={columns}
-        getRowKey={(refund) => refund.id}
+        getRowId={(refund) => String(refund.id)}
       />
       <RefundLogsDialog
         refundId={detailsOf}

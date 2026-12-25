@@ -62,8 +62,10 @@ export function RefundStatus(props: { refund: RefundRecord }) {
         </span>
       )}
       {props.refund.code && (
-        <span className='flex items-center gap-1 pl-1.5'>
-          <span className='font-mono'>{props.refund.code}</span>
+        <span className='flex max-w-full min-w-0 items-center gap-1 pl-1.5'>
+          <span className='min-w-0 font-mono max-sm:break-all max-sm:whitespace-normal'>
+            {props.refund.code}
+          </span>
           <CopyButton
             value={props.refund.code}
             tooltip={t('Copy redemption code')}

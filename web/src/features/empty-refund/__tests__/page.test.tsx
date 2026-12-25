@@ -435,6 +435,30 @@ describe('empty response refund page', () => {
     expect(rows[3]).toHaveTextContent('Taken back')
   })
 
+  it('shows the history as cards on a phone, with every button in view', async () => {
+    const originalMatchMedia = window.matchMedia
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...originalMatchMedia(query),
+      matches: query.includes('max-width'),
+    }))
+    mockReads({
+      history: [
+        { ...refund, imported: true, code: 'open-code', code_usable: true },
+      ],
+    })
+    const user = renderPage()
+
+    expect(await screen.findByText('Not redeemed yet')).toBeInTheDocument()
+    expect(screen.queryByRole('table')).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Copy redemption code' })
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Details' }))
+    expect(
+      within(await screen.findByRole('dialog')).getByText('request-ok')
+    ).toBeInTheDocument()
+  })
+
   it('pages the history by 10', async () => {
     const get = mockReads({})
     const answer = get.getMockImplementation()
