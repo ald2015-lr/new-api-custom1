@@ -40,8 +40,12 @@ func GetSubscriptionPlans(c *gin.Context) {
 		return
 	}
 	result := make([]SubscriptionPlanDTO, 0, len(plans))
+	balancePayEnabled := operation_setting.GetQuotaSetting().EnableSubscriptionBalancePay
 	for _, p := range plans {
 		p.NormalizeDefaults()
+		if !balancePayEnabled && p.PriceAmount > 0 {
+			p.AllowBalancePay = common.GetPointer(false)
+		}
 		result = append(result, SubscriptionPlanDTO{
 			Plan: p,
 		})
@@ -203,7 +207,14 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 		common.ApiErrorT(c, "Custom reset cycle must be greater than 0 seconds")
 		return
 	}
-	err := model.DB.Create(&req.Plan).Error
+	enabled := req.Plan.Enabled
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		// Create stores the column default, true, for a plan that is not enabled.
+		if err := tx.Create(&req.Plan).Error; err != nil || enabled {
+			return err
+		}
+		return tx.Model(&req.Plan).Update("enabled", false).Error
+	})
 	if err != nil {
 		common.ApiError(c, err)
 		return

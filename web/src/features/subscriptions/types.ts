@@ -152,4 +152,5 @@ export type SubscriptionsDialogType =
   | 'create'
   | 'update'
   | 'toggle-status'
+  | 'assign'
   | 'reset-subscriptions'

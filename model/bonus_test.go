@@ -229,14 +229,22 @@ func TestUserRechargeQuotaCountsTopUpsAndRedemptionsOnly(t *testing.T) {
 func TestSubscriptionBalancePurchaseIsWalletSpendingNotRecharge(t *testing.T) {
 	useBonusTestSettings(t)
 	useSharedMemoryTestDB(t)
+	quotaSetting := operation_setting.GetQuotaSetting()
+	previous := *quotaSetting
+	t.Cleanup(func() { *quotaSetting = previous })
 	user := createReserveTestUser(t, 1_000_000)
-	plan := SubscriptionPlan{Title: "balance plan", PriceAmount: 1, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 100, Enabled: true}
+	plan := SubscriptionPlan{Title: "balance plan", PriceAmount: 1, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 100, Enabled: true, MaxPurchasePerUser: 1}
 	require.NoError(t, DB.Create(&plan).Error)
 	InvalidateSubscriptionPlanCache(plan.Id)
 	t.Cleanup(func() { InvalidateSubscriptionPlanCache(plan.Id) })
 	before := common.GetTimestamp()
 
+	quotaSetting.EnableSubscriptionBalancePay = false
+	require.EqualError(t, PurchaseSubscriptionWithBalance(user.Id, plan.Id), "Buying subscriptions with the balance is turned off")
+	assert.Equal(t, 1_000_000, getWalletLedger(t, user.Id).Quota)
+	quotaSetting.EnableSubscriptionBalancePay = true
 	require.NoError(t, PurchaseSubscriptionWithBalance(user.Id, plan.Id))
+	require.EqualError(t, PurchaseSubscriptionWithBalance(user.Id, plan.Id), "Purchase limit for this plan has been reached")
 
 	ledger := getWalletLedger(t, user.Id)
 	assert.Equal(t, 500_000, ledger.Quota)
@@ -245,6 +253,22 @@ func TestSubscriptionBalancePurchaseIsWalletSpendingNotRecharge(t *testing.T) {
 	recharged, err := GetUserRechargeQuota(user.Id)
 	require.NoError(t, err)
 	assert.Zero(t, recharged)
+
+	// A free plan takes no balance, so the switch does not stop it.
+	quotaSetting.EnableSubscriptionBalancePay = false
+	free := SubscriptionPlan{Title: "free plan", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 100, Enabled: true}
+	require.NoError(t, DB.Create(&free).Error)
+	InvalidateSubscriptionPlanCache(free.Id)
+	t.Cleanup(func() { InvalidateSubscriptionPlanCache(free.Id) })
+	require.NoError(t, PurchaseSubscriptionWithBalance(user.Id, free.Id))
+
+	// An administrator assigns the plan past the purchase limit, for free.
+	_, err = AdminBindSubscription(user.Id, plan.Id, "")
+	require.NoError(t, err)
+	assert.Equal(t, ledger.Quota, getWalletLedger(t, user.Id).Quota)
+	active, err := GetAllActiveUserSubscriptions(user.Id)
+	require.NoError(t, err)
+	assert.Len(t, active, 3)
 }
 
 func TestCheckinRewardFreeVersusPaid(t *testing.T) {

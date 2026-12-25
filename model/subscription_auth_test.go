@@ -85,6 +85,36 @@ func TestSubscriptionGroupTransitionsPreserveAuthVersionAndSessions(t *testing.T
 	assert.Equal(t, "default", cached.Group)
 }
 
+// A plan assigned again while it runs keeps the upgraded group until both
+// subscriptions end, and then gives the old group back.
+func TestRenewedSubscriptionGivesTheOldGroupBack(t *testing.T) {
+	useSharedMemoryTestDB(t)
+	user := User{Username: "renewed-user", Password: "unused-password-hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default"}
+	require.NoError(t, DB.Create(&user).Error)
+	plan := &SubscriptionPlan{Title: "Renewed", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, UpgradeGroup: "pro", Enabled: true, MaxPurchasePerUser: 1}
+	require.NoError(t, DB.Create(plan).Error)
+	InvalidateSubscriptionPlanCache(plan.Id)
+	group := func() string {
+		var stored User
+		require.NoError(t, DB.First(&stored, user.Id).Error)
+		return stored.Group
+	}
+	for range 3 {
+		_, err := AdminBindSubscription(user.Id, plan.Id, "")
+		require.NoError(t, err)
+	}
+	active, err := GetAllActiveUserSubscriptions(user.Id)
+	require.NoError(t, err)
+	require.Len(t, active, 3)
+
+	for i, want := range []string{"pro", "pro", "default"} {
+		require.NoError(t, DB.Model(&UserSubscription{}).Where("id = ?", active[i].Subscription.Id).Update("end_time", time.Now().Unix()-10+int64(i)).Error)
+		_, err := ExpireDueSubscriptions(10)
+		require.NoError(t, err)
+		assert.Equal(t, want, group())
+	}
+}
+
 func TestSubscriptionGroupCacheRefreshFailureDoesNotChangeCommittedResult(t *testing.T) {
 	previousDB, previousLogDB := DB, LOG_DB
 	previousMainDatabaseType, previousLogDatabaseType := common.MainDatabaseType(), common.LogDatabaseType()
