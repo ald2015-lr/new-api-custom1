@@ -96,6 +96,7 @@ func checkLegacyEmptyRefundDatabase() error {
 // code. Asking for one code at a time goes through the whole table each time
 // where the code has no usable index.
 func readLegacyEmptyRefunds(database string, progress func(done, total int)) ([]*legacyEmptyRefund, error) {
+	const pageSize = 4000
 	table := "`" + database + "`.`refund_records`"
 	var total int
 	if err := DB.Raw("SELECT COUNT(*) FROM " + table).Scan(&total).Error; err != nil {
@@ -107,7 +108,7 @@ func readLegacyEmptyRefunds(database string, progress func(done, total int)) ([]
 	for {
 		var page []*legacyEmptyRefundRecord
 		if err := DB.Raw("SELECT id, COALESCE(NULLIF(redemption_code, ''), CONCAT('record-', id)) AS code, user_id, COALESCE(status, 0) AS status, created_at, log_id, refund_quota, COALESCE(model_name, '') AS model_name, COALESCE(prompt_tokens, 0) AS prompt_tokens, COALESCE(original_log_time, 0) AS original_log_time FROM "+
-			table+" WHERE id > ? ORDER BY id LIMIT ?", lastId, emptyRefundBatchSize).Scan(&page).Error; err != nil {
+			table+" WHERE id > ? ORDER BY id LIMIT ?", lastId, pageSize).Scan(&page).Error; err != nil {
 			return nil, err
 		}
 		if len(page) == 0 {
@@ -117,13 +118,21 @@ func readLegacyEmptyRefunds(database string, progress func(done, total int)) ([]
 		for i, record := range page {
 			logIds[i] = record.LogId
 		}
-		var logs []Log
-		if err := LOG_DB.Select("id", "user_id", "created_at", "request_id").Where("id IN ?", logIds).Find(&logs).Error; err != nil {
-			return nil, err
-		}
-		logsById := make(map[int]*legacyEmptyRefundUsage, len(logs))
-		for _, log := range logs {
-			logsById[log.Id] = &legacyEmptyRefundUsage{UserId: log.UserId, CreatedAt: log.CreatedAt, RequestId: log.RequestId}
+		logsById := map[int]*legacyEmptyRefundUsage{}
+		for ids := range slices.Chunk(logIds, emptyRefundBatchSize) {
+			query := LOG_DB
+			if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+				// The id is part of each of the many indexes of the logs, and
+				// MySQL needs memory for all of them (emptyRefundBatchSize).
+				query = query.Table("logs USE INDEX (PRIMARY)")
+			}
+			var logs []Log
+			if err := query.Select("id", "user_id", "created_at", "request_id").Where("id IN ?", ids).Find(&logs).Error; err != nil {
+				return nil, err
+			}
+			for _, log := range logs {
+				logsById[log.Id] = &legacyEmptyRefundUsage{UserId: log.UserId, CreatedAt: log.CreatedAt, RequestId: log.RequestId}
+			}
 		}
 		for _, record := range page {
 			refund := byCode[record.Code]
@@ -564,20 +573,27 @@ func takeBackEmptyRefundLogs(userId int, logs []EmptyRefundLog) ([]EmptyRefundLo
 		if _, err := lockBonusAccount(tx, userId); err != nil {
 			return err
 		}
-		// An administrator may have taken a refund back since.
-		if err := paidEmptyRefundLogs(tx).Where("id IN ?", ids).Find(&taken).Error; err != nil || len(taken) == 0 {
-			return err
-		}
 		byRefund := map[int]int64{}
-		ids = ids[:0]
+		for chunk := range slices.Chunk(ids, emptyRefundBatchSize) {
+			// An administrator may have taken a refund back since.
+			var paid []EmptyRefundLog
+			if err := paidEmptyRefundLogs(tx).Where("id IN ?", chunk).Find(&paid).Error; err != nil {
+				return err
+			}
+			paidIds := make([]int, len(paid))
+			for i, log := range paid {
+				paidIds[i] = log.Id
+				byRefund[log.RefundId] += log.Quota
+			}
+			if err := tx.Model(&EmptyRefundLog{}).Where("id IN ?", paidIds).Update("quota", 0).Error; err != nil {
+				return err
+			}
+			taken = append(taken, paid...)
+		}
+		if len(taken) == 0 {
+			return nil
+		}
 		quota = sumEmptyRefundQuota(taken)
-		for _, log := range taken {
-			ids = append(ids, log.Id)
-			byRefund[log.RefundId] += log.Quota
-		}
-		if err := tx.Model(&EmptyRefundLog{}).Where("id IN ?", ids).Update("quota", 0).Error; err != nil {
-			return err
-		}
 		refundIds := slices.Sorted(maps.Keys(byRefund))
 		for _, id := range refundIds {
 			if err := tx.Model(&EmptyRefund{}).Where("id = ?", id).Update("quota", gorm.Expr("quota - ?", byRefund[id])).Error; err != nil {

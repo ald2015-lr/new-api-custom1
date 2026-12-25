@@ -24,9 +24,10 @@ const (
 	// them again.
 	EmptyRefundStatusRevoked = "revoked"
 
-	// emptyRefundBatchSize is how many requests one query looks up or writes:
-	// at 8 columns each, SQLite takes no more in one statement.
-	emptyRefundBatchSize = 4000
+	// emptyRefundBatchSize is how many requests one query looks up or writes.
+	// With a longer IN list MySQL can run out of range_optimizer_max_mem_size:
+	// it then reads the whole table instead of using the index.
+	emptyRefundBatchSize = 500
 	// emptyRefundItemLimit is how many requests the page lists.
 	emptyRefundItemLimit = 500
 	// emptyRefundLogDelay: requests of the last seconds wait for the next
