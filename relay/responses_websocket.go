@@ -514,6 +514,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 	}
 
+	if string(create.Generate) == "false" {
+		// The client only loads the prompt, so no output is what it asked for.
+		common.SetContextKey(c, appconstant.ContextKeyAnswered, true)
+	}
 	accumulator := service.NewResponsesUsageAccumulator(info)
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
@@ -623,6 +627,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				service.NoteAnswerOutput(c, incoming.body)
 				info.ObserveResponsesEventClientTools(&event.ResponsesStreamResponse)
 				openaichannel.NoteResponsesContentFilter(c, event.Response)
 			}

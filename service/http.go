@@ -46,6 +46,7 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	if c.Writer == nil {
 		return
 	}
+	NoteAnswerOutput(c, data)
 
 	body := io.NopCloser(bytes.NewBuffer(data))
 

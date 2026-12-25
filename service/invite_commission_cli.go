@@ -29,29 +29,7 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, inviteCommissionCLIUsage)
 		return 2
 	}
-	if err := os.Setenv("NODE_TYPE", "slave"); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	_ = godotenv.Load(".env") // as the server does; a missing file is fine
-	common.InitEnv()
-	ratio_setting.InitRatioSettings()
-	if err := model.InitDB(); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	model.InitOptionMap()
-	// InitOptionMap only logs a failed read; without the stored settings the
-	// wrong commissions would go.
-	if err := model.LoadOptionsFromDatabase(); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if err := model.InitLogDB(); err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if err := common.InitRedisClient(); err != nil {
+	if err := openDatabasesForCLI(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -93,4 +71,29 @@ func RunInviteCommissionCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, common.LogText("this is a preview, nothing was changed; add --apply to take the commissions back and delete their logs"))
 	}
 	return 0
+}
+
+// openDatabasesForCLI connects a maintenance command to the server's databases
+// with the server's environment and stored settings, as a node that migrates
+// nothing.
+func openDatabasesForCLI() error {
+	if err := os.Setenv("NODE_TYPE", "slave"); err != nil {
+		return err
+	}
+	_ = godotenv.Load(".env") // as the server does; a missing file is fine
+	common.InitEnv()
+	ratio_setting.InitRatioSettings()
+	if err := model.InitDB(); err != nil {
+		return err
+	}
+	model.InitOptionMap()
+	// InitOptionMap only logs a failed read; a command must not go on with the
+	// default settings.
+	if err := model.LoadOptionsFromDatabase(); err != nil {
+		return err
+	}
+	if err := model.InitLogDB(); err != nil {
+		return err
+	}
+	return common.InitRedisClient()
 }

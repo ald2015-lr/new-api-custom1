@@ -62,7 +62,7 @@ vi.hoisted(() => {
 
 afterAll(() => vi.unstubAllGlobals())
 
-function QuotaLogPreview(props: { log: UsageLog }) {
+function QuotaLogPreview(props: { log: UsageLog; columnId?: string }) {
   const table = useReactTable({
     data: [props.log],
     columns: useCommonLogsColumns(false, false),
@@ -71,8 +71,8 @@ function QuotaLogPreview(props: { log: UsageLog }) {
   const cell = table
     .getRowModel()
     .rows[0].getAllCells()
-    .find((item) => item.column.id === 'content')
-  if (!cell) throw new Error('The quota log must have a content column')
+    .find((item) => item.column.id === (props.columnId ?? 'content'))
+  if (!cell) throw new Error('The quota log must have this column')
 
   return (
     <>
@@ -247,6 +247,64 @@ describe('quota adjustment log localization', () => {
     expect(
       screen.queryAllByText(/^This historical record predates audit-info/)
     ).toHaveLength(historical ? 1 : 0)
+  })
+
+  test.each([
+    {
+      name: 'a refund for requests without output says so',
+      other: {
+        content_parts: [
+          {
+            key: 'Refund for {{count}} requests without output',
+            params: { count: 3 },
+          },
+        ],
+      },
+      text: 'Refund for 3 requests without output',
+    },
+    {
+      name: 'a refund of a task stays an async task refund',
+      other: {
+        task_id: 'task-1',
+        content_parts: [{ key: 'The task failed', params: {} }],
+      },
+      text: 'Async task refund',
+    },
+    {
+      name: 'an old refund without content parts stays an async task refund',
+      other: {},
+      text: 'Async task refund',
+    },
+  ])('$name in the list', ({ other, text }) => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <QuotaLogPreview
+          log={{ ...quotaLog, type: 6, other: JSON.stringify(other) }}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(screen.getByTitle('Click to view full details')).toHaveTextContent(
+      text
+    )
+  })
+
+  test.each([
+    { name: 'a refund without a model has no model badge', model: '' },
+    { name: 'a refund of a task shows its model', model: 'video-model' },
+  ])('$name in the list', ({ model }) => {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <QuotaLogPreview
+          log={{ ...quotaLog, type: 6, model_name: model }}
+          columnId='model_name'
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      screen.queryAllByTitle(/^Click to copy:/).map((badge) => badge.title)
+    ).toEqual(model ? ['Click to copy: video-model'] : [])
   })
 
   test('preserves legacy formatted quota parameters and unknown-action fallback', async () => {

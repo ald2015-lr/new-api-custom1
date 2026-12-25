@@ -261,6 +261,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 		for data := range dataChan {
+			service.NoteAnswerOutput(c, common.StringToByteSlice(data))
 			sr.reset()
 			func() {
 				writeMutex.Lock()

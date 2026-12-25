@@ -38,6 +38,7 @@ import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authen
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
+import { Route as AuthenticatedEmptyRefundIndexRouteImport } from './routes/_authenticated/empty-refund/index'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedModelAuditIndexRouteImport } from './routes/_authenticated/model-audit/index'
@@ -223,6 +224,12 @@ const AuthenticatedDashboardSectionRoute =
   AuthenticatedDashboardSectionRouteImport.update({
     id: '/dashboard/$section',
     path: '/dashboard/$section',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedEmptyRefundIndexRoute =
+  AuthenticatedEmptyRefundIndexRouteImport.update({
+    id: '/empty-refund/',
+    path: '/empty-refund/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedErrorsErrorRoute =
@@ -490,6 +497,7 @@ export interface FileRoutesByFullPath {
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/empty-refund/': typeof AuthenticatedEmptyRefundIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/model-audit/': typeof AuthenticatedModelAuditIndexRoute
   '/model-status/': typeof AuthenticatedModelStatusIndexRoute
@@ -557,6 +565,7 @@ export interface FileRoutesByTo {
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
+  '/empty-refund': typeof AuthenticatedEmptyRefundIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/model-audit': typeof AuthenticatedModelAuditIndexRoute
   '/model-status': typeof AuthenticatedModelStatusIndexRoute
@@ -628,6 +637,7 @@ export interface FileRoutesById {
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
+  '/_authenticated/empty-refund/': typeof AuthenticatedEmptyRefundIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/model-audit/': typeof AuthenticatedModelAuditIndexRoute
   '/_authenticated/model-status/': typeof AuthenticatedModelStatusIndexRoute
@@ -698,6 +708,7 @@ export interface FileRouteTypes {
     | '/usage-logs/audit'
     | '/channels/'
     | '/dashboard/'
+    | '/empty-refund/'
     | '/keys/'
     | '/model-audit/'
     | '/model-status/'
@@ -765,6 +776,7 @@ export interface FileRouteTypes {
     | '/usage-logs/audit'
     | '/channels'
     | '/dashboard'
+    | '/empty-refund'
     | '/keys'
     | '/model-audit'
     | '/model-status'
@@ -835,6 +847,7 @@ export interface FileRouteTypes {
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/channels/'
     | '/_authenticated/dashboard/'
+    | '/_authenticated/empty-refund/'
     | '/_authenticated/keys/'
     | '/_authenticated/model-audit/'
     | '/_authenticated/model-status/'
@@ -1093,6 +1106,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/$section'
       fullPath: '/dashboard/$section'
       preLoaderRoute: typeof AuthenticatedDashboardSectionRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/empty-refund/': {
+      id: '/_authenticated/empty-refund/'
+      path: '/empty-refund'
+      fullPath: '/empty-refund/'
+      preLoaderRoute: typeof AuthenticatedEmptyRefundIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/errors/$error': {
@@ -1472,6 +1492,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
+  AuthenticatedEmptyRefundIndexRoute: typeof AuthenticatedEmptyRefundIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedModelAuditIndexRoute: typeof AuthenticatedModelAuditIndexRoute
   AuthenticatedModelStatusIndexRoute: typeof AuthenticatedModelStatusIndexRoute
@@ -1503,6 +1524,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
+  AuthenticatedEmptyRefundIndexRoute: AuthenticatedEmptyRefundIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedModelAuditIndexRoute: AuthenticatedModelAuditIndexRoute,
   AuthenticatedModelStatusIndexRoute: AuthenticatedModelStatusIndexRoute,

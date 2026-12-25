@@ -375,6 +375,9 @@ func validateOptionValue(key string, value string) error {
 	if operation_setting.IsGroupBillingOptionKey(key) {
 		return operation_setting.ValidateGroupBillingOption(key, value)
 	}
+	if operation_setting.IsEmptyRefundOptionKey(key) {
+		return operation_setting.ValidateEmptyRefundOption(key, value)
+	}
 	if operation_setting.IsFingerprintOptionKey(key) {
 		return operation_setting.ValidateFingerprintOption(key, value)
 	}
@@ -913,6 +916,10 @@ func handleConfigUpdate(key, value string) bool {
 	}
 	if operation_setting.IsGroupBillingOptionKey(key) {
 		operation_setting.LoadGroupBillingOption(key, value)
+		return true
+	}
+	if operation_setting.IsEmptyRefundOptionKey(key) {
+		operation_setting.LoadEmptyRefundOption(key, value)
 		return true
 	}
 	if operation_setting.IsModelSquareOptionKey(key) {

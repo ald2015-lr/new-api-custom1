@@ -96,6 +96,10 @@ const (
 	// It is not returned to end users, but can be persisted into consume/error logs for debugging.
 	ContextKeyAdminRejectReason ContextKey = "admin_reject_reason"
 
+	// ContextKeyAnswered is true once the answer held output, or when the
+	// client asked for none (service.NoteAnswerOutput).
+	ContextKeyAnswered ContextKey = "answered"
+
 	// ContextKeyGeminiFreeKeyAudit stores the *geminifreekey.Audit of the
 	// request's last attempt on a Gemini channel in free key mode, for the
 	// administrators' part of its logs.

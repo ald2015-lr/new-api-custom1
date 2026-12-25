@@ -127,6 +127,7 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 // the group each one is registered under.
 var delegatedPermissionTables = map[string][]permissionRoute{
 	"/api/option":                optionPermissionRoutes,
+	"/api/empty_refund":          emptyRefundPermissionRoutes,
 	"/api/custom-oauth-provider": customOAuthPermissionRoutes,
 	"/api/performance":           performancePermissionRoutes,
 	"/api/plugin/task":           taskPluginPermissionRoutes,

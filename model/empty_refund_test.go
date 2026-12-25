@@ -1,0 +1,375 @@
+package model
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+)
+
+// What is refunded follows the old refund site for the log rows this gateway
+// writes, except for what the user did not pay from the wallet, requests that
+// are no text generation and requests that got an answer.
+func TestEmptyRefundQuota(t *testing.T) {
+	const wallet = `"billing_source":"wallet"`
+	const chat = `"request_path":"/v1/chat/completions"`
+	on := operation_setting.EmptyRefundSetting{RefundRefused: true, RefundAborted: true, ExcludedModels: "\n My-Model \n"}
+	const answered, empty = `,"admin_info":{"answered":true}`, `,"admin_info":{"answered":false}`
+	const completed = `,"stream_status":{"status":"ok","end_reason":"done","response_status":"completed"}`
+	for _, tc := range []struct {
+		name, model, other string
+		tokenId            int
+		quota              int64
+		skip               string // with both switches on
+		offSkip            string // with both switches off
+	}{
+		{"empty answer", "chat-model", `{` + wallet + `,` + chat + `}`, 1, 100, "", ""},
+		{"playground", "chat-model", `{` + wallet + `,"request_path":"/pg/chat/completions"}`, 0, 100, "", ""},
+		{"gemini", "text-model", `{` + wallet + `,"request_path":"/v1beta/models/text-model:streamGenerateContent"}`, 1, 100, "", ""},
+		{"row of an old version", "chat-model", ``, 1, 100, "", ""},
+		{"upstream reported no candidates", "text-model", `{` + wallet + `,` + chat + `,"admin_info":{"reject_reason":"gemini_empty_candidates"}}`, 1, 100, "", ""},
+		{"connection to the upstream cut", "chat-model", `{` + wallet + `,` + chat + `,"stream_status":{"status":"error","end_reason":"scanner_error"}}`, 1, 100, "", ""},
+		{"refused", "messages-model", `{` + wallet + `,"request_path":"/v1/messages","admin_info":{"reject_reason":"claude_stop_reason=refusal"}}`, 1, 100, "", EmptyRefundSkipRefused},
+		{"content filter", "chat-model", `{` + wallet + `,` + chat + `,"admin_info":{"reject_reason":"openai_finish_reason=content_filter"}}`, 1, 100, "", EmptyRefundSkipRefused},
+		{"prompt blocked", "text-model", `{` + wallet + `,` + chat + `,"admin_info":{"reject_reason":"gemini_block_reason=SAFETY"}}`, 1, 100, "", EmptyRefundSkipRefused},
+		{"client left", "chat-model", `{` + wallet + `,` + chat + `,"stream_status":{"status":"error","end_reason":"client_gone"}}`, 1, 100, "", EmptyRefundSkipAborted},
+		{"client left, seen by a ping", "chat-model", `{` + wallet + `,` + chat + `,"stream_status":{"status":"error","end_reason":"ping_fail"}}`, 1, 100, "", EmptyRefundSkipAborted},
+		{"free group", "chat-model", `{"billing_source":"free_group",` + chat + `}`, 1, 0, EmptyRefundSkipNotCharged, EmptyRefundSkipNotCharged},
+		{"channel test", "chat-model", `{` + chat + `}`, 0, 0, EmptyRefundSkipNotCharged, EmptyRefundSkipNotCharged},
+		{"subscription", "chat-model", `{"billing_source":"subscription","wallet_quota_deducted":0,` + chat + `}`, 1, 0, EmptyRefundSkipSubscription, EmptyRefundSkipSubscription},
+		{"subscription that ran out", "chat-model", `{"billing_source":"subscription","wallet_quota_deducted":30,` + chat + `}`, 1, 30, "", ""},
+		{"embedding by path", "vector-model", `{` + wallet + `,"request_path":"/v1/embeddings"}`, 1, 0, EmptyRefundSkipModel, EmptyRefundSkipModel},
+		{"embedding by name", "text-embedding-model", ``, 1, 0, EmptyRefundSkipModel, EmptyRefundSkipModel},
+		{"image model in a chat", "flux-model", `{` + wallet + `,` + chat + `}`, 1, 0, EmptyRefundSkipModel, EmptyRefundSkipModel},
+		{"excluded model", "vendor/my-model-1", `{` + wallet + `,` + chat + `}`, 1, 0, EmptyRefundSkipModel, EmptyRefundSkipModel},
+		{"tool call", "chat-model", `{` + wallet + `,` + chat + `,"tool_use":{"calls":1,"step":1}}`, 1, 0, EmptyRefundSkipAnswered, EmptyRefundSkipAnswered},
+		{"output the usage does not count", "chat-model", `{` + wallet + `,` + chat + answered + `}`, 1, 0, EmptyRefundSkipAnswered, EmptyRefundSkipAnswered},
+		{"no output", "chat-model", `{` + wallet + `,` + chat + empty + `}`, 1, 100, "", ""},
+		{"image of a hosted tool", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","tool_surcharges":[{"name":"image_generation","count":1,"price":150}]}`, 1, 0, EmptyRefundSkipAnswered, EmptyRefundSkipAnswered},
+		{"hosted search without an answer", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","tool_surcharges":[{"name":"web_search","count":1,"price":10}]}`, 1, 100, "", ""},
+		{"image chat model, old row", "vendor/chat-model-image", `{` + wallet + `,` + chat + `}`, 1, 0, EmptyRefundSkipModel, EmptyRefundSkipModel},
+		{"image chat model without an image", "vendor/chat-model-image", `{` + wallet + `,` + chat + empty + `}`, 1, 100, "", ""},
+		{"websocket, old row", "chat-model", `{` + wallet + `,"request_path":"/v1/responses"` + completed + `}`, 1, 0, EmptyRefundSkipAnswered, EmptyRefundSkipAnswered},
+		{"websocket, empty answer", "chat-model", `{` + wallet + `,"request_path":"/v1/responses"` + completed + empty + `}`, 1, 100, "", ""},
+		{"client left, seen by a write", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","stream_status":{"status":"error","end_reason":"handler_stop"}}`, 1, 100, "", EmptyRefundSkipAborted},
+		{"upstream failure", "chat-model", `{` + wallet + `,"request_path":"/v1/responses","stream_status":{"status":"error","end_reason":"handler_stop","response_status":"failed"}}`, 1, 100, "", ""},
+		{"tool result without an answer", "chat-model", `{` + wallet + `,` + chat + `,"tool_use":{"results":1,"step":2}}`, 1, 100, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := Log{Quota: 100, PromptTokens: 10, TokenId: tc.tokenId, ModelName: tc.model, Other: tc.other, RequestId: "20261225a"}
+			if strings.HasPrefix(tc.name, "websocket") {
+				log.RequestId += "-ws-0"
+			}
+			quota, skip := emptyRefundQuota(&log, on)
+			assert.Equal(t, tc.quota, quota)
+			assert.Equal(t, tc.skip, skip)
+			_, skip = emptyRefundQuota(&log, operation_setting.EmptyRefundSetting{ExcludedModels: on.ExcludedModels})
+			assert.Equal(t, tc.offSkip, skip)
+		})
+	}
+}
+
+// The daily limit starts over at 00:00 in Beijing whatever TZ is set.
+func TestBeijingDayStart(t *testing.T) {
+	const midnight = 1798214400 // 2026-12-26 00:00:00 +08:00
+	assert.EqualValues(t, midnight-86400, BeijingDayStart(midnight-1))
+	assert.EqualValues(t, midnight, BeijingDayStart(midnight))
+}
+
+func TestEmptyRefund(t *testing.T) {
+	models := []any{&User{}, &TopUp{}, &Redemption{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}, &Option{}, &EmptyRefund{}, &EmptyRefundLog{}}
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			setupBonusTest(t)
+			if dialect == "sqlite" {
+				_, params, _ := strings.Cut(common.SQLitePath, "?")
+				db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "refund.db")+"?"+params), &gorm.Config{})
+				require.NoError(t, err)
+				require.NoError(t, db.AutoMigrate(models...))
+				previousDB := DB
+				DB = db
+				t.Cleanup(func() {
+					DB = previousDB
+					sqlDB, err := db.DB()
+					require.NoError(t, err)
+					assert.NoError(t, sqlDB.Close())
+				})
+			} else {
+				// With the logs in it; on SQLite they are in a database of their own.
+				sqlDB, err := useInviteTestDatabase(t, dialect, "", append(models, &Log{})...).DB()
+				require.NoError(t, err)
+				sqlDB.SetMaxOpenConns(8)
+				previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
+				LOG_DB = DB
+				common.SetLogDatabaseType(common.DatabaseType(dialect))
+				t.Cleanup(func() {
+					LOG_DB = previousLogDB
+					common.SetLogDatabaseType(previousLogType)
+				})
+			}
+			require.NoError(t, DB.AutoMigrate(models...), "a second start migrates nothing")
+			previous := operation_setting.GetEmptyRefundSetting()
+			t.Cleanup(func() { operation_setting.SetEmptyRefundSetting(previous) })
+			ctx := context.Background()
+			now := common.GetTimestamp()
+			setup := func(t *testing.T, limit int64) User {
+				t.Helper()
+				for _, table := range models {
+					require.NoError(t, DB.Session(&gorm.Session{AllowGlobalUpdate: true}).Unscoped().Delete(table).Error)
+				}
+				require.NoError(t, LOG_DB.Exec("DELETE FROM logs").Error)
+				operation_setting.SetEmptyRefundSetting(operation_setting.EmptyRefundSetting{Enabled: true, MaxDays: 90, DailyLimitQuota: limit, RefundRefused: true, RefundAborted: true})
+				return createReserveTestUser(t, 1000)
+			}
+			empty := func(t *testing.T, userId int, age int64, quota int) {
+				t.Helper()
+				require.NoError(t, LOG_DB.Create(&Log{UserId: userId, CreatedAt: now - age, Type: LogTypeConsume, ModelName: "chat-model", PromptTokens: 10, Quota: quota, TokenId: 1,
+					RequestId: fmt.Sprintf("r-%d-%d", userId, age), Other: `{"billing_source":"wallet","request_path":"/v1/chat/completions"}`}).Error)
+			}
+
+			t.Run("the limit takes the oldest first and leaves the rest", func(t *testing.T) {
+				user := setup(t, 100)
+				require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]any{"used_quota": 500, "wallet_spent_quota": 500}).Error)
+				empty(t, user.Id, 400, 60)
+				empty(t, user.Id, 300, 101)
+				empty(t, user.Id, 200, 50)
+				empty(t, user.Id, 100, 40)
+				empty(t, user.Id, 3*24*60*60, 5)
+				scan, err := ScanEmptyRefund(ctx, user.Id, 2)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{100, 2, 1, 1, 100}, []int64{scan.Quota, int64(scan.Count), int64(scan.DeferredCount), int64(scan.TooLargeCount), scan.Remaining})
+				states := []string{}
+				for _, item := range scan.Items {
+					states = append(states, item.State)
+				}
+				assert.Equal(t, []string{"ok", "deferred", "too_large", "ok"}, states, "newest first")
+
+				// Made after the search: it waits for the next one.
+				empty(t, user.Id, 0, 1)
+				refund, changed, err := RefundEmptyResponses(ctx, user.Id, scan.Since, scan.Until, 99)
+				require.NoError(t, err)
+				assert.Nil(t, refund, "another sum than the user confirmed")
+				assert.EqualValues(t, 100, changed.Quota)
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id))
+
+				refund, _, err = RefundEmptyResponses(ctx, user.Id, scan.Since, scan.Until, 100)
+				require.NoError(t, err)
+				require.NotNil(t, refund)
+				var credited User
+				require.NoError(t, DB.Take(&credited, user.Id).Error)
+				assert.Equal(t, []int64{1100, 400, 500}, []int64{int64(credited.Quota), int64(credited.UsedQuota), int64(credited.WalletSpentQuota)}, "ordinary balance: the bonus ledger does not move")
+				scan, err = ScanEmptyRefund(ctx, user.Id, 2)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{0, 0, 1, 0}, []int64{scan.Quota, int64(scan.Count), int64(scan.DeferredCount), scan.Remaining}, "nothing twice, and the day's limit is used up")
+
+				var log Log
+				require.NoError(t, LOG_DB.Where("user_id = ? AND type = ?", user.Id, LogTypeRefund).Take(&log).Error)
+				assert.Equal(t, 100, log.Quota)
+				recharged, err := GetUserRechargeQuota(user.Id)
+				require.NoError(t, err)
+				assert.Zero(t, recharged, "a refund is no recharge")
+			})
+
+			t.Run("a search goes past what is never refunded", func(t *testing.T) {
+				user := setup(t, 1000)
+				page, found, read := emptyRefundPageSize, emptyRefundScanLimit, emptyRefundReadLimit
+				t.Cleanup(func() { emptyRefundPageSize, emptyRefundScanLimit, emptyRefundReadLimit = page, found, read })
+				emptyRefundPageSize, emptyRefundScanLimit, emptyRefundReadLimit = 2, 3, 8
+				for i := range 5 {
+					empty(t, user.Id, int64(200-i), 10)
+				}
+				require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ?", user.Id).Update("model_name", "text-embedding-model").Error)
+				empty(t, user.Id, 50, 7)
+				scan, err := ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{7, 5}, []int64{scan.Quota, int64(scan.Skipped[EmptyRefundSkipModel])})
+				assert.False(t, scan.Truncated)
+
+				// Four more refundable ones: the search stops at the page that
+				// reaches the limit, and the rest follows once these are paid.
+				for i := range 4 {
+					empty(t, user.Id, int64(40-i), 7)
+				}
+				scan, err = ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{21, 1}, []int64{scan.Quota, map[bool]int64{true: 1}[scan.Truncated]})
+				refund, _, err := RefundEmptyResponses(ctx, user.Id, scan.Since, scan.Until, scan.Quota)
+				require.NoError(t, err)
+				require.NotNil(t, refund)
+				emptyRefundReadLimit = 100
+				scan, err = ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, int64(14), scan.Quota)
+			})
+
+			t.Run("logs copied to another database stay refunded", func(t *testing.T) {
+				user := setup(t, 1000)
+				empty(t, user.Id, 100, 70)
+				empty(t, user.Id, 90, 5)
+				refund, _, err := RefundEmptyResponses(ctx, user.Id, now-1000, now-95, 70)
+				require.NoError(t, err)
+				require.NotNil(t, refund)
+				var logs []Log
+				require.NoError(t, LOG_DB.Where("user_id = ? AND type = ?", user.Id, LogTypeConsume).Find(&logs).Error)
+				require.NoError(t, LOG_DB.Exec("DELETE FROM logs").Error)
+				// The second one is there twice.
+				for i, log := range append(logs, logs...) {
+					log.Id = 500_000 + i
+					if log.Quota == 5 || i < 2 {
+						require.NoError(t, LOG_DB.Create(&log).Error)
+					}
+				}
+				scan, err := ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{5, 1}, []int64{scan.Quota, int64(scan.Count)})
+			})
+
+			t.Run("parallel refunds pay once", func(t *testing.T) {
+				user := setup(t, 1000)
+				for i := range 5 {
+					empty(t, user.Id, int64(100+i), 10)
+				}
+				var wait sync.WaitGroup
+				var mu sync.Mutex
+				paid := 0
+				for range 6 {
+					wait.Go(func() {
+						refund, _, err := RefundEmptyResponses(ctx, user.Id, now-1000, now, 50)
+						assert.NoError(t, err)
+						if refund != nil {
+							mu.Lock()
+							paid++
+							mu.Unlock()
+						}
+					})
+				}
+				wait.Wait()
+				assert.Equal(t, 1, paid)
+				assert.Equal(t, 1050, getUserQuotaFromDB(t, user.Id))
+			})
+
+			t.Run("a refund taken back once stays refunded", func(t *testing.T) {
+				user := setup(t, 1000)
+				empty(t, user.Id, 100, 70)
+				refund, _, err := RefundEmptyResponses(ctx, user.Id, now-1000, now, 70)
+				require.NoError(t, err)
+				_, err = RevokeEmptyRefund(refund.Id, 9, common.RoleAdminUser)
+				require.NoError(t, err)
+				_, err = RevokeEmptyRefund(refund.Id, 9, common.RoleAdminUser)
+				assert.EqualError(t, err, "The refund was already taken back")
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id))
+				scan, err := ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Zero(t, scan.Count)
+				assert.EqualValues(t, 1000, scan.Remaining, "a refund taken back does not count for the limit")
+				records, total, err := ListEmptyRefunds(0, user.Username, 0, 10)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, total)
+				assert.Equal(t, []string{user.Username, EmptyRefundStatusRevoked}, []string{records[0].Username, records[0].Status})
+				totals, err := GetEmptyRefundTotals(0, 0)
+				require.NoError(t, err)
+				assert.Equal(t, EmptyRefundTotals{}, totals)
+				top, err := GetEmptyRefundTopUsers()
+				require.NoError(t, err)
+				assert.Empty(t, top)
+
+				// The money of an imported refund is in its code.
+				for code, status := range map[string]int{"OPEN": common.RedemptionCodeStatusEnabled, "USED": common.RedemptionCodeStatusUsed, "GONE": 0} {
+					imported := EmptyRefund{UserId: user.Id, Status: EmptyRefundStatusGranted, Quota: 30, CreatedAt: now, LegacyCode: &code}
+					require.NoError(t, DB.Create(&imported).Error)
+					if status != 0 {
+						require.NoError(t, DB.Create(&Redemption{Key: code, Status: status, Quota: 30}).Error)
+					}
+					_, err = RevokeEmptyRefund(imported.Id, 9, common.RoleAdminUser)
+					if code == "USED" {
+						assert.EqualError(t, err, "The redemption code of this refund was already redeemed")
+						continue
+					}
+					require.NoError(t, err)
+				}
+				_, err = Redeem("OPEN", user.Id)
+				assert.Error(t, err)
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id))
+			})
+
+			t.Run("the old site's refunds are imported", func(t *testing.T) {
+				if dialect != "mysql" {
+					_, err := ImportEmptyRefunds("refund_system", true)
+					assert.Error(t, err)
+					return
+				}
+				user := setup(t, 1000)
+				for i := range 4 {
+					empty(t, user.Id, int64(100+i), 10)
+				}
+				var ids []int
+				require.NoError(t, LOG_DB.Model(&Log{}).Order("id").Pluck("id", &ids).Error)
+				const old = "empty-refund_import$test"
+				require.NoError(t, DB.Exec("DROP DATABASE IF EXISTS `"+old+"`").Error)
+				require.NoError(t, DB.Exec("CREATE DATABASE `"+old+"` DEFAULT CHARSET utf8mb4").Error)
+				t.Cleanup(func() { DB.Exec("DROP DATABASE `" + old + "`") })
+				require.NoError(t, DB.Exec("CREATE TABLE `"+old+"`.refund_records (id BIGINT AUTO_INCREMENT PRIMARY KEY, log_id BIGINT NOT NULL UNIQUE, user_id BIGINT NOT NULL, username VARCHAR(191), refund_quota BIGINT NOT NULL, model_name VARCHAR(191), prompt_tokens BIGINT DEFAULT 0, original_log_time BIGINT, created_at BIGINT NOT NULL, redemption_id BIGINT, redemption_code VARCHAR(32), operator_ip VARCHAR(64), status TINYINT DEFAULT 1, KEY idx_code (redemption_code)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").Error)
+				require.NoError(t, DB.Exec("CREATE TABLE `"+old+"`.system_settings (k VARCHAR(64) NOT NULL PRIMARY KEY, v VARCHAR(255) NOT NULL, updated_at BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").Error)
+				insert := func(logId int, logTime int64, code any, status int) {
+					require.NoError(t, DB.Exec("INSERT INTO `"+old+"`.refund_records (log_id, user_id, refund_quota, model_name, original_log_time, created_at, redemption_code, status) VALUES (?, ?, 10, 'chat-model', ?, ?, ?, ?)", logId, user.Id, logTime, now, code, status).Error)
+				}
+				insert(ids[0], now-100, "CODEA", 1)
+				insert(ids[1], now-101, "CODEA", 1)
+				insert(ids[2], now-102, nil, 0)
+				insert(ids[3]+1000, now-103, "CODEB", 1)
+				require.NoError(t, DB.Create(&Redemption{Key: "CODEA", Status: common.RedemptionCodeStatusEnabled, Quota: 20}).Error)
+				require.NoError(t, DB.Create(&Redemption{Key: "CODEB", Status: common.RedemptionCodeStatusUsed, Quota: 10}).Error)
+				common.OptionMap = map[string]string{}
+
+				insert(ids[3], now-104, "CODEC", 1)
+				foreign, err := ImportEmptyRefunds(old, true)
+				require.NoError(t, err)
+				assert.Equal(t, 1, foreign.Foreign, "this log id is another request")
+				var count int64
+				require.NoError(t, DB.Model(&EmptyRefund{}).Count(&count).Error)
+				assert.Zero(t, count, "nothing is imported then")
+				require.NoError(t, DB.Exec("DELETE FROM `"+old+"`.refund_records WHERE redemption_code = 'CODEC'").Error)
+
+				preview, err := ImportEmptyRefunds(old, false)
+				require.NoError(t, err)
+				assert.InDelta(t, now-90*24*60*60, preview.StartTime, 60, "without a start time the refund stays off")
+				assert.Equal(t, EmptyRefundImport{Refunds: 3, Logs: 4, Quota: 40, Cleaned: 1, StartTime: preview.StartTime}, preview)
+				imported, err := ImportEmptyRefunds(old, true)
+				require.NoError(t, err)
+				assert.Equal(t, preview.Quota, imported.Quota)
+				assert.True(t, operation_setting.GetEmptyRefundSetting().Active())
+				scan, err := ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{10, 970}, []int64{scan.Quota, scan.Remaining}, "one request is left, and today's old refunds count for the limit")
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id), "no money moves")
+				records, _, err := ListEmptyRefunds(user.Id, "", 0, 10)
+				require.NoError(t, err)
+				codes := map[string]bool{}
+				for _, record := range records {
+					codes[record.Code] = record.CodeUsable
+				}
+				assert.Equal(t, map[string]bool{"CODEA": true, "CODEB": false, "record-3": false}, codes)
+
+				require.NoError(t, DB.Exec("UPDATE `"+old+"`.refund_records SET status = 0").Error)
+				require.NoError(t, DB.Exec("INSERT INTO `"+old+"`.system_settings VALUES ('log_start_time', ?, 0)", now-500).Error)
+				again, err := ImportEmptyRefunds(old, true)
+				require.NoError(t, err)
+				assert.Equal(t, EmptyRefundImport{Existing: 3, Revoked: 2, StartTime: now - 500}, again)
+				assert.Equal(t, now-500, operation_setting.GetEmptyRefundSetting().StartTime)
+				again, err = ImportEmptyRefunds(old, true)
+				require.NoError(t, err)
+				assert.Zero(t, again.StartTime, "it only moves forward")
+			})
+		})
+	}
+}

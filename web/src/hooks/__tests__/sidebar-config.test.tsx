@@ -71,7 +71,11 @@ function sidebarFor(
   user?: object,
   canConfigure = true,
   headerNav?: object,
-  viewer: { role?: number; modelStatusEnabled?: boolean } = {}
+  viewer: {
+    role?: number
+    modelStatusEnabled?: boolean
+    emptyRefundEnabled?: boolean
+  } = {}
 ) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -80,6 +84,7 @@ function sidebarFor(
     SidebarModulesAdmin: admin ? JSON.stringify(admin) : '',
     HeaderNavModules: headerNav ? JSON.stringify(headerNav) : '',
     fingerprint_public_status_enabled: viewer.modelStatusEnabled ?? false,
+    empty_refund_enabled: viewer.emptyRefundEnabled,
   })
   useAuthStore.getState().auth.setUser({
     id: 1,
@@ -504,6 +509,40 @@ describe('model status sidebar entry', () => {
     const dashboardIndex = items.findIndex((item) => item.title === 'Dashboard')
     expect(items[dashboardIndex + 1]).toMatchObject({ title: 'Model Square' })
   })
+})
+
+describe('empty response refund sidebar entry', () => {
+  function personalItems(viewer: {
+    role: number
+    emptyRefundEnabled?: boolean
+  }) {
+    const { result } = sidebarFor(undefined, undefined, true, undefined, viewer)
+    return result.current.find((group) => group.id === 'personal')?.items ?? []
+  }
+
+  it('follows Wallet while users can refund empty responses', () => {
+    const items = personalItems({ role: ROLE.USER, emptyRefundEnabled: true })
+    expect(items.map((item) => item.title)).toEqual([
+      'Wallet',
+      'Empty Response Refund',
+      'Profile',
+      'Security & Access',
+    ])
+    expect(items[1]).toMatchObject({ url: '/empty-refund' })
+  })
+
+  it.each([false, undefined])(
+    'is hidden, from root too, while the status says %s',
+    (emptyRefundEnabled) => {
+      const items = personalItems({
+        role: ROLE.SUPER_ADMIN,
+        emptyRefundEnabled,
+      })
+      expect(items.map((item) => item.title)).not.toContain(
+        'Empty Response Refund'
+      )
+    }
+  )
 })
 
 describe('model audit sidebar entry', () => {
