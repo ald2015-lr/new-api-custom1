@@ -16,9 +16,9 @@ import (
 )
 
 // RegisterScheduledSystemTasks wires the periodic channel test, balance update,
-// upstream model update, async task polling (Midjourney / Suno / video) and
-// task history cleanup jobs into the system task framework so a DB lease
-// dedups execution across multiple master instances and each run is recorded
+// upstream model update, async task polling (Midjourney / Suno / video), task
+// history cleanup and usage log totals jobs into the system task framework so a
+// DB lease dedups execution across multiple master instances and each run is recorded
 // as one task row. It also configures the model fingerprint package, registers
 // its manual and scheduled tasks, and starts this node's passive aggregator as
 // the relay usage observer; it runs on every node, slaves included, so every
@@ -30,6 +30,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(logHoursHandler{})
 	fingerprint.Configure(fingerprintDeps(os.Getenv("FINGERPRINT_E2E_LAB_ORIGIN")))
 	for _, h := range fingerprintSystemTaskHandlers() {
 		service.RegisterSystemTaskHandler(h)
@@ -95,6 +96,28 @@ func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask,
 		status = model.SystemTaskStatusFailed
 	}
 	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
+}
+
+// logHoursHandler adds up the usage logs of the hours that ended.
+type logHoursHandler struct{}
+
+func (logHoursHandler) Type() string { return model.SystemTaskTypeLogHours }
+
+func (logHoursHandler) Enabled() bool {
+	return !common.UsingLogDatabase(common.DatabaseTypeClickHouse)
+}
+
+func (logHoursHandler) Interval() time.Duration { return 15 * time.Minute }
+
+func (logHoursHandler) NewPayload() any { return nil }
+
+func (logHoursHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	added, err := model.FillLogHours(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]int{"added_hours": added}, err)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and
