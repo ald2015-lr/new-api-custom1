@@ -156,11 +156,11 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 		require.NoError(t, sqlDB.Close())
 	})
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
-	// The shared in-memory limiter outlives each database fixture. Give every
-	// user a separate quota bucket, including when the tests run with -count.
+	// The shared in-memory limiters outlive each database fixture. Give every
+	// user and token a bucket of its own, including when the tests run with -count.
 	user := &model.User{Id: 5062000 + int(responsesWSTestUserSequence.Add(1)), Username: "responses-ws-user", Status: common.UserStatusEnabled, Group: "default", Quota: 1000, AuthVersion: 1}
 	require.NoError(t, db.Create(user).Error)
-	token := &model.Token{UserId: user.Id, Key: "responseswstoken", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
+	token := &model.Token{Id: user.Id, UserId: user.Id, Key: "responseswstoken", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100}
 	require.NoError(t, db.Create(token).Error)
 	t.Cleanup(func() {
 		require.NoError(t, db.Unscoped().Delete(token).Error)
@@ -325,6 +325,28 @@ func TestResponsesWSRequestRunnerUsesExistingMemoryRateLimit(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, apiError.StatusCode)
 	message := i18n.Translate("", i18n.MsgRateLimitTotalReached, map[string]any{"Minutes": 1, "Max": 1})
 	assert.Equal(t, common.MessageWithRequestId(message, "limited"), apiError.Error())
+	assert.Equal(t, 1, called)
+}
+
+// Each response.create event counts against the rate limit of the API key, not
+// only the connection.
+func TestResponsesWSRequestRunnerAppliesTheTokenRateLimit(t *testing.T) {
+	_, token := setupResponsesWSRequestTest(t)
+	require.NoError(t, model.DB.Model(token).Updates(map[string]any{"rate_limit_count": 1, "rate_limit_minutes": 2}).Error)
+	runner, _ := newResponsesWSTestRunner(t, token)
+	called := 0
+	handle := func(*gin.Context) *types.NewAPIError { called++; return nil }
+	require.Nil(t, runner(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "first", admitResponsesWSEvent, handle))
+	apiError := runner(httptest.NewRequest(http.MethodPost, "/v1/responses", nil), "limited", admitResponsesWSEvent, handle)
+	require.NotNil(t, apiError)
+	assert.Equal(t, http.StatusTooManyRequests, apiError.StatusCode)
+	// The wait is in whole seconds, and one may pass between the two events.
+	var messages []string
+	for _, seconds := range []int{120, 119} {
+		message := i18n.Translate("", i18n.MsgTokenRateLimitReached, map[string]any{"Minutes": 2, "Max": 1, "Seconds": seconds})
+		messages = append(messages, common.MessageWithRequestId(message, "limited"))
+	}
+	assert.Contains(t, messages, apiError.Error())
 	assert.Equal(t, 1, called)
 }
 

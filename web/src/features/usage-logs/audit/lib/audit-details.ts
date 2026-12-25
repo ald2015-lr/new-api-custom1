@@ -131,6 +131,8 @@ export function auditFieldLabel(
       return t('Allow querying user quota')
     case 'novelai_anlas':
       return t('NovelAI Anlas')
+    case 'rate_limit':
+      return t('Rate limit')
     case 'auto_groups':
       return t('Auto Group Chain')
     case 'cross_group_retry':

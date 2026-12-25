@@ -119,6 +119,8 @@ function buildExistingKey(overrides: Partial<ApiKey>): ApiKey {
     allow_ips: '',
     allow_user_quota_query: false,
     novelai_anlas: '',
+    rate_limit_count: 0,
+    rate_limit_minutes: 0,
     ...overrides,
   }
 }
@@ -400,6 +402,152 @@ describe('API keys mutate drawer NovelAI Anlas', () => {
   })
 })
 
+describe('API keys mutate drawer rate limit', () => {
+  const requests = () =>
+    screen.getByRole('spinbutton', { name: 'Rate limit (requests)' })
+  const minutes = () =>
+    screen.getByRole('spinbutton', { name: 'Within (minutes)' })
+
+  test('a new key has no limit unless one is entered', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    expect(requests()).toHaveValue(null)
+    expect(minutes()).toHaveValue(1)
+    expect(screen.getByText('Leave empty for no limit.')).toBeInTheDocument()
+    changeInput(getControlByLabel('Name'), 'unlimited')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]).toMatchObject({
+      rate_limit_count: 0,
+      rate_limit_minutes: 0,
+    })
+  })
+
+  test('one request per minute is described and sent', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    fireEvent.change(requests(), { target: { value: '1' } })
+    expect(
+      screen.getByText(
+        /^This API key can make at most 1 request\(s\) in any 1 minute\(s\)/
+      )
+    ).toBeInTheDocument()
+    changeInput(getControlByLabel('Name'), 'slow')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]).toMatchObject({
+      rate_limit_count: 1,
+      rate_limit_minutes: 1,
+    })
+  })
+
+  test.each([
+    ['too many requests', '10001', '1', 'requests'],
+    ['a part of a request', '1.5', '1', 'requests'],
+    ['too long a window', '5', '1441', 'minutes'],
+    ['no window', '5', '', 'minutes'],
+  ] as const)(
+    '%s marks the field and saves nothing',
+    async (_, count, window, invalid) => {
+      const createdPayloads: Array<Record<string, unknown>> = []
+      installApiFixtures(createdPayloads)
+      await renderDrawer()
+
+      changeInput(getControlByLabel('Name'), 'invalid')
+      fireEvent.change(requests(), { target: { value: count } })
+      fireEvent.change(minutes(), { target: { value: window } })
+      fireEvent.click(findButton('Save changes', true))
+      const field = invalid === 'requests' ? requests() : minutes()
+      const other = invalid === 'requests' ? minutes() : requests()
+      await waitFor(() => expect(field).toHaveAttribute('aria-invalid', 'true'))
+      expect(other).toHaveAttribute('aria-invalid', 'false')
+      expect(
+        screen.queryByText(/^This API key can make at most/)
+      ).not.toBeInTheDocument()
+      expect(createdPayloads).toHaveLength(0)
+    }
+  )
+
+  test('the minutes can be retyped after clearing them', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    changeInput(getControlByLabel('Name'), 'retyped')
+    await userEvent.type(requests(), '1')
+    await userEvent.type(minutes(), '{Backspace}5')
+    expect(minutes()).toHaveValue(5)
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]).toMatchObject({
+      rate_limit_count: 1,
+      rate_limit_minutes: 5,
+    })
+  })
+
+  test('text that is no number is refused, not saved as no limit', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderDrawer()
+
+    changeInput(getControlByLabel('Name'), 'unreadable')
+    // What a browser reports for "-": an empty value that is bad input.
+    Object.defineProperty(requests(), 'validity', { value: { badInput: true } })
+    fireEvent.input(requests())
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() =>
+      expect(requests()).toHaveAttribute('aria-invalid', 'true')
+    )
+    expect(createdPayloads).toHaveLength(0)
+  })
+
+  test('clearing the requests clears the error of the minutes', async () => {
+    installApiFixtures([])
+    await renderDrawer()
+
+    changeInput(getControlByLabel('Name'), 'cleared')
+    fireEvent.change(requests(), { target: { value: '5' } })
+    fireEvent.change(minutes(), { target: { value: '' } })
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() =>
+      expect(minutes()).toHaveAttribute('aria-invalid', 'true')
+    )
+    fireEvent.change(requests(), { target: { value: '' } })
+    await waitFor(() =>
+      expect(minutes()).toHaveAttribute('aria-invalid', 'false')
+    )
+  })
+
+  test('clearing the requests of an existing key removes its limit', async () => {
+    const updatedPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures([])
+    installUpdateFixture(updatedPayloads)
+    await renderDrawer({
+      currentRow: buildExistingKey({
+        rate_limit_count: 3,
+        rate_limit_minutes: 10,
+      }),
+    })
+
+    expect(requests()).toHaveValue(3)
+    expect(minutes()).toHaveValue(10)
+    fireEvent.change(requests(), { target: { value: '' } })
+    fireEvent.change(minutes(), { target: { value: '' } })
+    expect(requests()).toHaveValue(null)
+    expect(minutes()).toHaveValue(null)
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(updatedPayloads).toHaveLength(1))
+    expect(updatedPayloads[0]).toMatchObject({
+      rate_limit_count: 0,
+      rate_limit_minutes: 0,
+    })
+  })
+})
+
 describe('API keys mutate drawer recharge-gated groups', () => {
   test('leaves a locked group out of the Auto group order candidates', async () => {
     installApiFixtures([])
@@ -531,6 +679,8 @@ describe('API key expiry across editing sessions', () => {
         allow_ips: '',
         allow_user_quota_query: true,
         novelai_anlas: '',
+        rate_limit_count: 0,
+        rate_limit_minutes: 0,
       }
       const second = { ...first, id: 2, name: 'non-expiring', expired_time: -1 }
       let resolveDetail!: (value: { data: unknown }) => void

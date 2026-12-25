@@ -56,6 +56,7 @@ import { ApiKeyQuotaCell } from './api-key-quota-cell'
 import { ApiKeyActivityCell } from './api-key-timestamp-cell'
 import {
   ApiKeyCell,
+  ApiKeyRateLimit,
   ModelLimitsCell,
   IpRestrictionsCell,
 } from './api-keys-cells'
@@ -157,6 +158,7 @@ function ApiKeysMobileList({
                 <div className='text-sm leading-5 font-semibold break-words'>
                   {apiKey.name}
                 </div>
+                <ApiKeyRateLimit apiKey={apiKey} />
               </div>
               {statusConfig && (
                 <StatusBadge

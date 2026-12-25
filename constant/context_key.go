@@ -24,6 +24,10 @@ const (
 	// ContextKeyTokenNovelAIAnlas is the token's NovelAI Anlas choice
 	// (common.TokenNovelAIAnlas*).
 	ContextKeyTokenNovelAIAnlas ContextKey = "token_novelai_anlas"
+	// The token's own rate limit (model.Token.RateLimitCount and
+	// RateLimitMinutes), which middleware.TokenRateLimit enforces.
+	ContextKeyTokenRateLimitCount   ContextKey = "token_rate_limit_count"
+	ContextKeyTokenRateLimitMinutes ContextKey = "token_rate_limit_minutes"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"

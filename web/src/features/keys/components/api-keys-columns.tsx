@@ -40,6 +40,7 @@ import {
 } from './api-key-timestamp-cell'
 import {
   ApiKeyCell,
+  ApiKeyRateLimit,
   IpRestrictionsCell,
   ModelLimitsCell,
 } from './api-keys-cells'
@@ -107,7 +108,10 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         accessorKey: 'name',
         header: t('Name'),
         cell: ({ row }) => (
-          <span className='font-medium'>{row.getValue('name')}</span>
+          <>
+            <span className='font-medium'>{row.getValue('name')}</span>
+            <ApiKeyRateLimit apiKey={row.original} />
+          </>
         ),
         size: 180,
         meta: { mobileTitle: true },

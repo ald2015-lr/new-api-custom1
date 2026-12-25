@@ -324,6 +324,7 @@ it.each([
   ],
   [['allow_user_quota_query'], 'Allow querying user quota'],
   [['novelai_anlas'], 'NovelAI Anlas'],
+  [['rate_limit'], 'Rate limit'],
 ])(
   'describes token configuration changes %j',
   async (changedFields, expected) => {

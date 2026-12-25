@@ -49,6 +49,9 @@ export const apiKeySchema = z.object({
   allow_user_quota_query: z.boolean().optional().default(false),
   // '' follows the site default, 'free_only' or 'allow_anlas' (NovelAI).
   novelai_anlas: z.string().nullish().default(''),
+  // At most rate_limit_count requests in rate_limit_minutes minutes; 0 = no limit.
+  rate_limit_count: z.number().optional().default(0),
+  rate_limit_minutes: z.number().optional().default(0),
 })
 
 export type ApiKey = z.infer<typeof apiKeySchema>
@@ -96,6 +99,8 @@ export interface ApiKeyFormData {
   allow_ips: string
   allow_user_quota_query: boolean
   novelai_anlas: string
+  rate_limit_count: number
+  rate_limit_minutes: number
   group: string
   auto_groups: string[]
   cross_group_retry: boolean

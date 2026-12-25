@@ -40,6 +40,9 @@ type tokenRequest struct {
 	// NovelAI 是否允许花 Anlas（common.TokenNovelAIAnlas*）：新建时未传为跟随站点，
 	// 更新时未传则保留原值，旧客户端和脚本不会把它清掉。
 	NovelAIAnlas *string `json:"novelai_anlas"`
+	// 令牌自己的速率限制（model.Token.SetRateLimit）：新建时未传为不限制，更新时未传则保留原值。
+	RateLimitCount   *int `json:"rate_limit_count"`
+	RateLimitMinutes *int `json:"rate_limit_minutes"`
 }
 
 // rejectInvalidNovelAIAnlas answers a request whose NovelAI Anlas choice is
@@ -415,6 +418,10 @@ func AddToken(c *gin.Context) {
 	if request.NovelAIAnlas != nil {
 		cleanToken.NovelAIAnlas = *request.NovelAIAnlas
 	}
+	if err := cleanToken.SetRateLimit(request.RateLimitCount, request.RateLimitMinutes); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	err = cleanToken.Insert()
 	if err != nil {
 		common.ApiError(c, err)
@@ -519,6 +526,10 @@ func UpdateToken(c *gin.Context) {
 		if request.NovelAIAnlas != nil {
 			cleanToken.NovelAIAnlas = *request.NovelAIAnlas
 		}
+		if err := cleanToken.SetRateLimit(request.RateLimitCount, request.RateLimitMinutes); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 		if token.Group != "auto" {
@@ -554,6 +565,7 @@ func UpdateToken(c *gin.Context) {
 				(previous.AllowIps != nil && cleanToken.AllowIps != nil && *previous.AllowIps != *cleanToken.AllowIps)},
 			{"allow_user_quota_query", previous.AllowUserQuotaQuery != cleanToken.AllowUserQuotaQuery},
 			{"novelai_anlas", previous.NovelAIAnlas != cleanToken.NovelAIAnlas},
+			{"rate_limit", previous.RateLimitCount != cleanToken.RateLimitCount || previous.RateLimitMinutes != cleanToken.RateLimitMinutes},
 			{"group", previous.Group != cleanToken.Group},
 			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
 			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},

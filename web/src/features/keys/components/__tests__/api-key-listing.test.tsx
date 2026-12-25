@@ -479,6 +479,31 @@ it('keeps full mobile information without group or quota section headings', asyn
   }
 })
 
+it.each([
+  ['desktop', false],
+  ['phone', true],
+])('shows the rate limit of a key in the %s list', async (_, phone) => {
+  const matchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...matchMedia(query),
+    matches: phone && query.includes('max-width'),
+  }))
+  await renderKeysPage(1, { rate_limit_count: 3, rate_limit_minutes: 10 })
+  expect(screen.queryAllByRole('table')).toHaveLength(phone ? 0 : 1)
+  expect(screen.getByText('3 request(s) / 10 min')).toBeInTheDocument()
+})
+
+it.each([
+  ['0', 0],
+  ['no such field, as an older server sends it', undefined],
+])('shows no rate limit for a key with %s', async (_, limit) => {
+  await renderKeysPage(1, {
+    rate_limit_count: limit,
+    rate_limit_minutes: limit,
+  })
+  expect(screen.queryByText(/request\(s\)/)).not.toBeInTheDocument()
+})
+
 it('keeps mobile quota readable and opens complete model and IP restrictions by tapping', async () => {
   const matchMedia = window.matchMedia
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({

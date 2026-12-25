@@ -772,6 +772,8 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	common.SetContextKey(c, constant.ContextKeyTokenGroup, token.Group)
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
 	common.SetContextKey(c, constant.ContextKeyTokenNovelAIAnlas, token.NovelAIAnlas)
+	common.SetContextKey(c, constant.ContextKeyTokenRateLimitCount, token.RateLimitCount)
+	common.SetContextKey(c, constant.ContextKeyTokenRateLimitMinutes, token.RateLimitMinutes)
 	if token.AutoGroups != "" {
 		autoGroups, err := token.GetAutoGroups()
 		if err != nil {

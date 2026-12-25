@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-contrib/static"
 	"github.com/gin-gonic/gin"
@@ -1503,4 +1505,95 @@ func TestAuthGuardMemoryStoreBoundsAndPins(t *testing.T) {
 	begin("u:8")
 	assert.Nil(t, store.lookup("u:7"), "expired account entries are swept")
 	assert.NotNil(t, store.lookup("u:8"))
+}
+
+var tokenRateLimitTestTokens atomic.Int64
+
+// newTokenRateLimitRequest returns a function that sends one request with a
+// new token of the given limit and returns the status and Retry-After.
+func newTokenRateLimitRequest(t *testing.T, count, minutes int) func() (int, string) {
+	t.Helper()
+	tokenID := 5200000 + int(tokenRateLimitTestTokens.Add(1))
+	router := gin.New()
+	router.GET("/v1/chat/completions", func(c *gin.Context) {
+		c.Set("token_id", tokenID)
+		common.SetContextKey(c, constant.ContextKeyTokenRateLimitCount, count)
+		common.SetContextKey(c, constant.ContextKeyTokenRateLimitMinutes, minutes)
+	}, TokenRateLimit(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	return func() (int, string) {
+		response := performRateLimitRequest(router, "/v1/chat/completions", "192.0.2.30:12345")
+		return response.Code, response.Header().Get("Retry-After")
+	}
+}
+
+// In Redis the window slides: never more than the limit in any stretch of the
+// window's length, also across the end of the first one, and the wait
+// reported is the one until the oldest request leaves it. Retrying too early
+// does not lengthen the wait.
+func TestTokenRateLimitSlidesInRedis(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	server, _ := useRateLimitMiniRedis(t)
+	start := time.Unix(1_800_000_000, 0)
+	request := newTokenRateLimitRequest(t, 2, 1)
+	for _, step := range []struct {
+		second     int
+		status     int
+		retryAfter string
+	}{
+		{0, http.StatusNoContent, ""},
+		{40, http.StatusNoContent, ""},
+		{41, http.StatusTooManyRequests, "19"},
+		{50, http.StatusTooManyRequests, "10"},
+		{60, http.StatusNoContent, ""},
+		{61, http.StatusTooManyRequests, "39"},
+		{100, http.StatusNoContent, ""},
+	} {
+		server.SetTime(start.Add(time.Duration(step.second) * time.Second))
+		status, retryAfter := request()
+		assert.Equal(t, step.status, status, "at %d s", step.second)
+		assert.Equal(t, step.retryAfter, retryAfter, "at %d s", step.second)
+	}
+	for _, key := range server.Keys() {
+		assert.Equal(t, time.Minute, server.TTL(key), "an idle token leaves no key behind")
+	}
+}
+
+// Without Redis, and while Redis fails, the node counts in memory. Tokens are
+// counted apart, and a token without a limit is not counted.
+func TestTokenRateLimitCountsTokensInMemory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	for _, backend := range []string{"no Redis", "Redis fails"} {
+		t.Run(backend, func(t *testing.T) {
+			if backend == "Redis fails" {
+				useRateLimitRedisFailure(t, common.RateLimitRedisFailureMemory)
+				server, _ := useRateLimitMiniRedis(t)
+				server.SetError("LOADING")
+			}
+			request, other, unlimited := newTokenRateLimitRequest(t, 1, 1440), newTokenRateLimitRequest(t, 1, 1), newTokenRateLimitRequest(t, 0, 0)
+			status, _ := request()
+			assert.Equal(t, http.StatusNoContent, status)
+			status, retryAfter := request()
+			assert.Equal(t, http.StatusTooManyRequests, status)
+			seconds, err := strconv.Atoi(retryAfter)
+			require.NoError(t, err)
+			assert.InDelta(t, 1440*60, seconds, 5)
+			status, _ = other()
+			assert.Equal(t, http.StatusNoContent, status)
+			for range 3 {
+				status, _ = unlimited()
+				assert.Equal(t, http.StatusNoContent, status)
+			}
+		})
+	}
+}
+
+func TestTokenRateLimitRefusesWhenRedisFailureIsSetToReject(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useRateLimitRedisFailure(t, common.RateLimitRedisFailureReject)
+	server, _ := useRateLimitMiniRedis(t)
+	server.SetError("LOADING")
+	status, _ := newTokenRateLimitRequest(t, 1, 1)()
+	assert.Equal(t, http.StatusInternalServerError, status)
 }

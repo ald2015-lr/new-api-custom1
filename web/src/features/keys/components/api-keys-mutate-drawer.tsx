@@ -106,6 +106,7 @@ import {
   ApiKeyGroupCombobox,
   type ApiKeyGroupOption,
 } from './api-key-group-combobox'
+import { ApiKeyRateLimitFields } from './api-key-rate-limit-fields'
 import { useApiKeys } from './api-keys-provider'
 import { AutoGroupOrderEditor } from './auto-group-order-editor'
 
@@ -739,6 +740,8 @@ export function ApiKeysMutateDrawer({
                   </FormItem>
                 )}
               />
+
+              <ApiKeyRateLimitFields control={form.control} />
 
               <FormField
                 control={form.control}
