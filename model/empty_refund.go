@@ -24,7 +24,9 @@ const (
 	// them again.
 	EmptyRefundStatusRevoked = "revoked"
 
-	emptyRefundBatchSize = 500
+	// emptyRefundBatchSize is how many requests one query looks up or writes:
+	// at 8 columns each, SQLite takes no more in one statement.
+	emptyRefundBatchSize = 4000
 	// emptyRefundItemLimit is how many requests the page lists.
 	emptyRefundItemLimit = 500
 	// emptyRefundLogDelay: requests of the last seconds wait for the next
@@ -529,7 +531,7 @@ func RevokeEmptyRefund(id int, operatorId int, operatorRole int) (*EmptyRefund, 
 			return common.NewMessage("No permission to update users of same or higher permission level")
 		}
 		refund.Status, refund.RevokedAt, refund.RevokedBy = EmptyRefundStatusRevoked, common.GetTimestamp(), operatorId
-		result := tx.Model(&EmptyRefund{}).Where("id = ? AND status = ?", id, EmptyRefundStatusGranted).
+		result := tx.Model(&EmptyRefund{}).Where("id = ? AND status = ? AND quota = ?", id, EmptyRefundStatusGranted, refund.Quota).
 			Updates(map[string]any{"status": refund.Status, "revoked_at": refund.RevokedAt, "revoked_by": operatorId})
 		if result.Error != nil {
 			return result.Error

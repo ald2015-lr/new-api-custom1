@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "Mạng của bạn đã yêu cầu mã xác minh quá nhiều lần. Vui lòng thử lại sau {{minutes}} phút.",
     "Took {{ms}} ms": "Mất {{ms}} ms",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "Đã thu hồi lần hoàn tiền phản hồi trống {{id}} của người dùng {{user_id}} ({{quota}})",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "Đã thu hồi {{quota}} được hoàn hai lần: {{count}} yêu cầu đã được hoàn trước đó trên trang hoàn tiền cũ",
     "Tool / function declarations the model may call": "Khai báo công cụ / hàm mà model có thể gọi",
     "Tool call": "Gọi công cụ",
     "Tool call · #{{step}}": "Công cụ · lần {{step}}",

@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "您所在網路請求驗證碼過於頻繁，請 {{minutes}} 分鐘後再試。",
     "Took {{ms}} ms": "用時 {{ms}} 毫秒",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "收回用戶 {{user_id}} 的空回退款 {{id}}（{{quota}}）",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "收回重複的空回退款 {{quota}}：有 {{count}} 個請求之前已經在舊空回網站退過",
     "Tool / function declarations the model may call": "模型可呼叫的工具 / 函數聲明",
     "Tool call": "工具呼叫",
     "Tool call · #{{step}}": "工具呼叫 · 第 {{step}} 次",

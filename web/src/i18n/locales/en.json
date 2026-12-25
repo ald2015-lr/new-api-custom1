@@ -9045,6 +9045,7 @@
     "Too many verification code requests from your network. Please try again in {{minutes}} minutes.": "Too many verification code requests from your network. Please try again in {{minutes}} minutes.",
     "Took {{ms}} ms": "Took {{ms}} ms",
     "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})": "Took back empty response refund {{id}} of user {{user_id}} ({{quota}})",
+    "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before": "Took back {{quota}} that was refunded twice: {{count}} requests had been refunded on the old refund site before",
     "Tool / function declarations the model may call": "Tool / function declarations the model may call",
     "Tool call": "Tool call",
     "Tool call · #{{step}}": "Tool call · #{{step}}",
