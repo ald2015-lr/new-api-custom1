@@ -133,6 +133,13 @@ const defaultBillingSettings: BillingSettings = {
   'checkin_setting.free_expire_days': 30,
   'checkin_setting.paid_expire_days': 30,
   'checkin_setting.expire_only_when_unused': false,
+  'empty_refund_setting.enabled': false,
+  'empty_refund_setting.max_days': 90,
+  'empty_refund_setting.daily_limit_quota': 150000000,
+  'empty_refund_setting.start_time': 0,
+  'empty_refund_setting.refund_refused': true,
+  'empty_refund_setting.refund_aborted': true,
+  'empty_refund_setting.excluded_models': '',
 }
 
 export function BillingSettings() {

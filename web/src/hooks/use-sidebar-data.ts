@@ -36,6 +36,7 @@ import {
   ShieldCheck,
   Store,
   Ticket,
+  Undo2,
   User,
   Users,
   Wallet,
@@ -86,6 +87,19 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const modelStatus: NavItem[] = canViewModelStatus(user, status)
     ? [{ title: t('Model status'), url: '/model-status', icon: BadgeCheck }]
     : []
+
+  // The route guard reads the same flag: the page exists only while an
+  // administrator lets users refund requests without output.
+  const emptyRefund: NavItem[] =
+    status?.empty_refund_enabled === true
+      ? [
+          {
+            title: t('Empty Response Refund'),
+            url: '/empty-refund',
+            icon: Undo2,
+          },
+        ]
+      : []
 
   return {
     navGroups: [
@@ -156,6 +170,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/wallet',
             icon: Wallet,
           },
+          ...emptyRefund,
           {
             title: t('Profile'),
             url: '/profile',

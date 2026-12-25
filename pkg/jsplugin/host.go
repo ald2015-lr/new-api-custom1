@@ -42,6 +42,7 @@ var reservedRouteNamespaces = []string{
 	"/channels",
 	"/chat",
 	"/dashboard",
+	"/empty-refund",
 	"/errors",
 	"/keys",
 	"/model-audit",

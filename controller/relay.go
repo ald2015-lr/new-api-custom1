@@ -292,9 +292,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
-		// A reject reason belongs to the attempt whose answer gave it, not
-		// to the consume log of the next channel's answer.
+		// A reject reason and output belong to the attempt whose answer gave
+		// them, not to the consume log of the next channel's answer.
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "")
+		common.SetContextKey(c, constant.ContextKeyAnswered, false)
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.PerformanceWholeOutput = false
 		relayInfo.RetryIndex = retryParam.GetRetry()

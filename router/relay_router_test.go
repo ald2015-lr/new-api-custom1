@@ -6405,6 +6405,114 @@ func TestConsumeLogShowsToolUse(t *testing.T) {
 	}
 }
 
+// A consume log without output tokens says whether the client got an answer
+// all the same: the empty response refund pays for the others only.
+func TestConsumeLogSaysWhetherTheRequestWasAnswered(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	logConsume, batchUpdate, streamingTimeout, retryTimes := common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout, common.RetryTimes
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout, common.RetryTimes = logConsume, batchUpdate, streamingTimeout, retryTimes
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, constant.StreamingTimeout, common.RetryTimes = true, false, 30, 1
+
+	const nextAttempt = "\x00" // between the replies to two attempts
+	var reply string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contentType := "application/json"
+		if strings.HasPrefix(reply, "data:") {
+			contentType = "text/event-stream"
+		}
+		w.Header().Set("Content-Type", contentType)
+		attempt, rest, more := strings.Cut(reply, nextAttempt)
+		if more {
+			reply = rest
+		}
+		_, _ = io.WriteString(w, attempt)
+	}))
+	t.Cleanup(upstream.Close)
+	user := model.User{Id: 6900000 + int(relayRouterTestUsers.Add(1)), Username: "answered-user", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "answeredtestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	prices := map[string]float64{}
+	for name, channelType := range map[string]int{"empty-openai": constant.ChannelTypeOpenAI, "empty-claude": constant.ChannelTypeAnthropic, "empty-gemini": constant.ChannelTypeGemini} {
+		prices[name] = 0.01
+		priority := int64(0)
+		channel := model.Channel{Name: name, Key: "sk-" + name, Status: common.ChannelStatusEnabled, Type: channelType, Group: "default", Models: name, BaseURL: &upstream.URL, Priority: &priority}
+		require.NoError(t, model.DB.Create(&channel).Error)
+		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true, Priority: &priority}).Error)
+	}
+	encodedPrices, err := common.Marshal(prices)
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(encodedPrices)))
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+
+	const (
+		chat, claude, responses = "/v1/chat/completions", "/v1/messages", "/v1/responses"
+		question                = `"messages":[{"role":"user","content":"q"}]`
+		title                   = `"messages":[{"role":"system","content":"You are a professional conversation summarizer. Generate a concise title that captures the essence of the conversation.\n- Use the language specified by the locale code: en-US"},{"role":"user","content":"q"}]`
+		chatUsage               = `"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}`
+		chatEnd                 = `data: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` + chatUsage + "}\n\ndata: [DONE]\n\n"
+		toolCalls               = `"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"f","arguments":"{}"}}]`
+		claudeUsage             = `"usage":{"input_tokens":3,"output_tokens":0}`
+		claudeStart             = `data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],` + claudeUsage + `}}` + "\n\n"
+		responsesUsage          = `"usage":{"input_tokens":3,"output_tokens":0,"total_tokens":3}`
+	)
+	for _, tc := range []struct {
+		name, model, path, body, reply string
+		want                           bool
+	}{
+		{"chat", "empty-openai", chat, question, `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],` + chatUsage + `}`, false},
+		{"chat, text not counted", "empty-openai", chat, question, `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],` + chatUsage + `}`, true},
+		{"chat stream", "empty-openai", chat, question, chatEnd, false},
+		{"chat stream, image", "empty-openai", chat, question, `data: {"id":"c","choices":[{"index":0,"delta":{"images":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}}]}` + "\n\n" + chatEnd, true},
+		{"chat stream, tool call for a title", "empty-openai", chat, title, `data: {"id":"c","choices":[{"index":0,"delta":{` + toolCalls + `}}]}` + "\n\n" + chatEnd, true},
+		{"chat, no output asked for", "empty-openai", chat, `"max_tokens":0,` + question, `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"length"}],` + chatUsage + `}`, true},
+		{"claude, a limit of 0 is replaced", "empty-claude", chat, `"max_tokens":0,` + question, `{"id":"m","type":"message","role":"assistant","content":[],"stop_reason":"end_turn",` + claudeUsage + `}`, false},
+		{"claude", "empty-claude", claude, `"max_tokens":16,` + question, `{"id":"m","type":"message","role":"assistant","content":[],"stop_reason":"end_turn",` + claudeUsage + `}`, false},
+		{"claude, text not counted", "empty-claude", chat, question, `{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn",` + claudeUsage + `}`, true},
+		{"claude, output of a failed attempt", "empty-claude", "/v1beta/models/empty-claude:streamGenerateContent?alt=sse", `"contents":[{"role":"user","parts":[{"text":"q"}]}]`,
+			claudeStart + `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}` + "\n\n" + `data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}` + "\n\n" +
+				nextAttempt + claudeStart + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n", false},
+		{"gemini", "empty-gemini", "/v1beta/models/empty-gemini:generateContent", `"contents":[{"role":"user","parts":[{"text":"q"}]}]`, `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"totalTokenCount":3}}`, false},
+		{"responses", "empty-openai", responses, `"input":"q"`, `{"id":"r","object":"response","status":"completed","output":[],` + responsesUsage + `}`, false},
+		{"responses stream, image", "empty-openai", responses, `"input":"q"`, `data: {"type":"response.output_item.done","output_index":0,"item":{"type":"image_generation_call","id":"ig","status":"completed","result":"AAAA"}}` + "\n\n" +
+			`data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[],` + responsesUsage + `}}` + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply = tc.reply
+			body := fmt.Sprintf(`{"model":%q,"stream":%t,%s}`, tc.model, strings.HasPrefix(reply, "data:"), tc.body)
+			if strings.HasPrefix(tc.path, "/v1beta/") {
+				body = "{" + tc.body + "}"
+			}
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer answeredtestkey")
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			var row model.Log
+			require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).First(&row).Error)
+			require.Zero(t, row.CompletionTokens)
+			var other struct {
+				AdminInfo struct {
+					Answered *bool `json:"answered"`
+				} `json:"admin_info"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(row.Other, &other))
+			require.NotNil(t, other.AdminInfo.Answered, row.Other)
+			assert.Equal(t, tc.want, *other.AdminInfo.Answered)
+		})
+	}
+}
+
 // fingerprintDiffUpstream answers the four client protocols of the
 // no-special-branch test with fixed synthetic replies and records every
 // request it receives. The Messages reply without a stream reports no usage.

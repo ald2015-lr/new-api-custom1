@@ -2073,6 +2073,38 @@ func TestResponsesWebSocketForwardsErrorForOtherResponseWithoutEndingRequest(t *
 	assert.Equal(t, "completed", stream["response_status"])
 }
 
+// A request with generate false only loads its prompt. Its log says that it got
+// what it asked for, so it is not refunded as an empty answer; the same usage
+// without that member is.
+func TestResponsesWebSocketLogsARequestForNoOutputAsAnswered(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+		for _, id := range []string{"warm", "empty"} {
+			if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
+				return
+			}
+			event := `{"type":"response.completed","response":{"id":"` + id + `","status":"completed","output":[],"usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000}}}`
+			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+				return
+			}
+		}
+		_, _, _ = ws.ReadMessage()
+	})
+	for _, member := range []string{`"generate":false,`, ""} {
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create",`+member+`"model":"ws-billing","input":"hi"}`)))
+		assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+	}
+	fixture.closeAndWait(t)
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Order("id").Find(&logs).Error)
+	require.Len(t, logs, 2)
+	for i, answered := range []bool{true, false} {
+		var other map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(logs[i].Other, &other))
+		adminInfo, _ := other["admin_info"].(map[string]any)
+		assert.Equal(t, answered, adminInfo["answered"])
+	}
+}
+
 // Requests rejected before a RelayInfo exists reach the model health sampler
 // with the HTTP classification: routing failures count against the model,
 // business rejections such as a token model limit do not.

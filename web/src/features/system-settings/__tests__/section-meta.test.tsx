@@ -512,6 +512,18 @@ describe('System Settings routes', () => {
     ).toBe('payment_gateway')
   })
 
+  it('the empty response refund is a billing section: closed to a deputy and saved with billing:write', async () => {
+    const path = '/system-settings/billing/empty-refund'
+    useAuthStore.getState().auth.setUser(VIEWERS.admin)
+    expect(await landingPath(path)).toBe(path)
+    useAuthStore.getState().auth.setUser(VIEWERS.deputy)
+    expect(await landingPath(path)).toBe('/system-settings/site/system-info')
+    expect(billingMeta.billingSectionWritePermission('empty-refund')).toEqual({
+      resource: 'billing',
+      action: 'write',
+    })
+  })
+
   it.each(['/system-settings/billing/quota', '/system-settings/billing'])(
     'a deputy opening %s lands on /system-settings/site/system-info',
     async (path) => {

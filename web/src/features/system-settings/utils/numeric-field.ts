@@ -32,14 +32,15 @@ export function positiveIntegerSchema(message: string) {
 /**
  * An integer from `min` to `max` held by a number input that may be empty
  * (`''`) while editing. Every failure shows `messageKey`, the message the
- * server uses for the same range.
+ * server uses for the same range; it may name the bounds as `{{min}}` and
+ * `{{max}}`.
  */
 export function integerRangeSchema(
   min: number,
   max: number,
   messageKey: string
 ) {
-  const error = () => i18next.t(messageKey)
+  const error = () => i18next.t(messageKey, { min, max })
   return z.preprocess(
     (value) => (value === '' ? undefined : value),
     z.coerce

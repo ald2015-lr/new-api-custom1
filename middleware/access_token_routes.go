@@ -105,6 +105,11 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/checkin":                        accessTokenScopeRule("wallet:read"),
 	"POST /api/user/checkin":                       accessTokenScopeRule("wallet:write"),
 	"GET /api/user/bonus":                          accessTokenScopeRule("wallet:read"),
+	"GET /api/user/empty_refund":                   accessTokenSessionRule,
+	"GET /api/user/empty_refund/scan":              accessTokenSessionRule,
+	"POST /api/user/empty_refund":                  accessTokenSessionRule,
+	"GET /api/user/empty_refund/history":           accessTokenSessionRule,
+	"GET /api/user/empty_refund/history/:id":       accessTokenSessionRule,
 	"GET /api/user/oauth/bindings":                 accessTokenScopeRule("account_security:read"),
 	"DELETE /api/user/oauth/bindings/:provider_id": accessTokenScopeRule("account_security:write"),
 

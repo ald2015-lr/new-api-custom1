@@ -183,6 +183,8 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 		{"admin smtp server", "SMTPServer", "smtp.example", optionTestAdmin, common.RoleAdminUser, true},
 		{"admin quota for new users", "QuotaForNewUser", "100", optionTestAdmin, common.RoleAdminUser, true},
 		{"deputy quota for new users", "QuotaForNewUser", "200", optionTestDeputy, common.RoleAdminUser, false},
+		{"admin empty refunds", "empty_refund_setting.enabled", "true", optionTestAdmin, common.RoleAdminUser, true},
+		{"deputy empty refund limit", "empty_refund_setting.daily_limit_quota", "1000000000", optionTestDeputy, common.RoleAdminUser, false},
 		{"deputy model ratio", "ModelRatio", `{"area-test-model":1}`, optionTestDeputy, common.RoleAdminUser, false},
 		{"admin without model audit write", "fingerprint_setting.enabled", "true", auditWriteDenied, common.RoleAdminUser, false},
 		{"admin without plugin write", "TaskPluginMarketplaceSources", `["https://plugins.example"]`, pluginWriteDenied, common.RoleAdminUser, false},
@@ -262,6 +264,17 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), `"success":false`)
 	recorder = optionRequest(UpdateInviteCommissionOptions, http.MethodPut, "/api/option/invite_commission", `{"options":{"InviteCommissionPercent":5,"PayAddress":"https://attacker.example/pay"}}`, optionTestAdmin, common.RoleAdminUser)
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	recorder = optionRequest(UpdateEmptyRefundOptions, http.MethodPut, "/api/option/empty_refund", `{"options":{"empty_refund_setting.max_days":7,"PayAddress":"https://attacker.example/pay"}}`, optionTestAdmin, common.RoleAdminUser)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	recorder = optionRequest(UpdateEmptyRefundOptions, http.MethodPut, "/api/option/empty_refund", `{"options":{"empty_refund_setting.max_days":7,"empty_refund_setting.daily_limit_quota":0}}`, optionTestAdmin, common.RoleAdminUser)
+	assert.Contains(t, recorder.Body.String(), `"message_key":"The daily refund limit must be an integer between 1 and {{max}}"`)
+	assert.Equal(t, operation_setting.EmptyRefundMaxDays, operation_setting.GetEmptyRefundSetting().MaxDays, "all of them or none")
+	assert.False(t, operation_setting.GetEmptyRefundSetting().Active(), "on, but without a start time old refunds would be paid again")
+	recorder = optionRequest(UpdateEmptyRefundOptions, http.MethodPut, "/api/option/empty_refund", `{"options":{"empty_refund_setting.enabled":true}}`, optionTestAdmin, common.RoleAdminUser)
+	assert.Contains(t, recorder.Body.String(), `"message_key":"Set the start time before you turn on refunds"`)
+	recorder = optionRequest(UpdateEmptyRefundOptions, http.MethodPut, "/api/option/empty_refund", `{"options":{"empty_refund_setting.enabled":true,"empty_refund_setting.start_time":1798000000}}`, optionTestAdmin, common.RoleAdminUser)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	assert.True(t, operation_setting.GetEmptyRefundSetting().Active())
 	_, payAddressStored := stored("PayAddress")
 	assert.True(t, payAddressStored, "root's value is still the stored one")
 	value, _ := stored("PayAddress")

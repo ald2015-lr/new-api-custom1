@@ -223,6 +223,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `web/src/components/datetime-picker.tsx`（可选的 `label`；把 `FormControl` 给的 `id`、`aria-describedby`、`aria-invalid` 交给日期按钮）、`web/src/lib/time.ts`（`formatTimestampWithUtcOffset`、`getLocalTimeZoneLabel`） | 充值活动对话框的开始 / 结束时间能被读屏区分、报错能读出来，时间都带时区。不传 `label` 的地方日期按钮的名称和以前一样（就是按钮上的日期或占位文字）；上游改这个组件时保留这几个属性 |
 | 新文件 `model/invite_commission.go`（`invite_commissions` 表、`recordInviteCommissionTx`、`grantInviteeCommissions`、`GrantPendingInviteCommissions`）、`setting/operation_setting/invite_commission.go`（四个 `InviteCommission*` 选项）、`model/invite_commission_revoke.go` 和 `service/invite_commission_cli.go`（`main.go` 里的 `invite-commission revoke` 命令），以及 `model/topup.go`（`creditTopUpOrder`：六条充值入账都经过它，**不要改回 `creditTopUpQuota`**，改回去能编译，但那种支付方式就不再返利）、`model/redemption.go`（`Redeem` 里调用 `recordInviteCommissionTx`）、`model/subscription.go`（`CompleteSubscriptionOrder` 里记录和发放，`subscriptionPaidQuota`）、`model/user_cache.go`（`syncCreditUserQuotaCache` 里发放）、`model/invite_reward.go`（只有返利时也计邀请人数）、`model/bonus.go`（`invite` 的 5 个 `commission_*` 字段）、`service/bonus_expiry_task.go`（每分钟补发）、`model/{main,option}.go`、`controller/option.go`（`decodeOptionGroup`、`saveOptionGroup`、`UpdateInviteCommissionOptions`）、`router/api-router.go`、`web/src/features/system-settings/{general/invite-commission-fields.tsx,general/quota-settings-section.tsx,utils/reward-fields.ts,hooks/use-update-option.ts,api.ts}`、`web/src/features/wallet/{types.ts,components/affiliate-rewards-card.tsx}`；测试 `model/invite_commission_test.go`（每条入账路径各有一例） | 邀请返利（第三十四节） |
 | 新文件 `middleware/token-rate-limit.go`（`TokenRateLimit`、滑动窗口脚本）、`web/src/features/keys/components/api-key-rate-limit-fields.tsx`，以及 `model/token.go`（`RateLimitCount`、`RateLimitMinutes` 两列，`SetRateLimit`，`Update` 的列名单）、`model/token_cache.go`（缓存脚本多两个参数）、`controller/token.go`、`middleware/auth.go`（写进请求上下文）、`controller/responses_websocket.go`、`router/{relay-router,plugin-router,task-router,task-plugin-protocol-router,video-router}.go`（**每条提交模型请求的路由在 `TokenAuth` 之后、`Distribute` 之前都有 `TokenRateLimit()`，上游加了新的提交路由时也要加上**；Midjourney 的路由拆成读取和提交两组）、`i18n/keys.go` 和三个 `i18n/locales/*.yaml`、`web/src/features/keys/{types.ts,lib/api-key-form.ts,components/api-keys-cells.tsx,components/api-keys-columns.tsx,components/api-keys-table.tsx,components/api-keys-mutate-drawer.tsx}`；插件原生路由只提交的先查令牌、再查站点，带查询的相反；测试 `TestSubmitRoutesApplyTheTokenRateLimit`（主路由，路径是写死的清单，新路由要手动加进去）、`TestNativePluginRoutesApplyTheTokenRateLimit`（插件原生路由）、`TestResponsesWSRequestRunnerAppliesTheTokenRateLimit`（WebSocket） | 用户给自己的令牌设置速率限制（第三十六节） |
+| 新文件 `model/empty_refund.go`（`empty_refunds`、`empty_refund_logs` 两张表，`emptyRefundQuota` 决定一条日志退不退）、`model/empty_refund_import.go` 和 `service/empty_refund_cli.go`（`main.go` 里的 `empty-refund import` 命令，和 `invite-commission` 共用 `service/invite_commission_cli.go` 的 `openDatabasesForCLI`）、`setting/operation_setting/empty_refund_setting.go`（七个 `empty_refund_setting.*` 选项）、`service/empty_answer.go`（`NoteAnswerOutput`、`requestAnswered`）、`controller/empty_refund.go`、`web/src/features/empty-refund/`、`web/src/routes/_authenticated/empty-refund/index.tsx`、`web/src/features/system-settings/billing/{empty-refund-section,empty-refund-overview}.tsx`，以及 `relay/helper/stream_scanner.go`、`service/http.go`（`IOCopyBytesGracefully`）、`relay/responses_websocket.go` 各一处 `NoteAnswerOutput`（**上游改这三处时要保留**，少一处就会把有回答的请求当成空回退款；WebSocket 里还有 `generate: false` 的判断）、`service/{text_quota,quota}.go`（写 `admin_info.answered`）、`controller/relay.go`（换渠道重试前清掉这个标记）、`constant/context_key.go`、`model/{main,option}.go`、`controller/{option,misc,audit}.go`、`router/api-router.go`、`middleware/access_token_routes.go`、`pkg/jsplugin/host.go`、`pluginkit/host.go`（页面地址不让插件占用）、`common/log_text.zh-CN.json`、`web/src/routeTree.gen.ts`、`web/src/hooks/use-sidebar-data.ts`、`web/src/features/system-settings/{billing/section-meta.ts,billing/section-registry.tsx,billing/index.tsx,types.ts,api.ts,hooks/use-update-option.ts,utils/numeric-field.ts}`、`web/src/features/usage-logs/{components/columns/common-logs-columns.tsx,lib/format.ts}`、`web/src/i18n/`；测试 `model/empty_refund_test.go`、`service/empty_answer_test.go`、`TestConsumeLogSaysWhetherTheRequestWasAnswered`（真实请求走一遍，检查日志里的 `answered`）、`TestResponsesWebSocketLogsARequestForNoOutputAsAnswered` | 空回退款（第三十七节） |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2627,3 +2628,125 @@ FROM invite_commissions WHERE inviter_id = <用户ID> ORDER BY id DESC LIMIT 50;
 
 **升级与回滚：** `tokens` 表多两列（`rate_limit_count`、`rate_limit_minutes`，默认 0），启动时自动加，已有密钥不受影响。回滚安全：旧版本忽略这两列，限制不再生效，再升级时原来的设置还在。多个节点滚动升级期间，旧节点不执行这个限制，用旧节点的页面编辑密钥也不会清掉它。
 
+## 三十七、空回退款：没有输出却扣了费的请求，用户自己退回余额
+
+**是什么：** 请求扣了费、模型却没有输出任何内容（空回），用户可以在控制台「个人 → 空回退款」（「钱包」下面）查询最近 N 天的这类请求，核对金额后一键把费用退回余额。它取代独立的空回退款程序，不再发兑换码。每个请求只能退一次。
+
+**在哪设置：** 系统设置 → 计费 →「空回退款」。**默认关闭，而且必须先设起始时间才能开启**，关闭时用户看不到这个页面。管理员可以改，副管理员看不到。
+
+| 设置项 | 选项键 | 默认值 | 取值 | 含义 |
+|---|---|---|---|---|
+| 允许用户申请空回退款 | `empty_refund_setting.enabled` | `false` | `true` / `false` | 总开关 |
+| 每人每日退款上限 | `empty_refund_setting.daily_limit_quota` | 150000000（$300） | 1 ～ 9007199254740991（内部额度单位，默认 500000 = $1） | 每人每个北京时间自然日最多退多少 |
+| 最多可查天数 | `empty_refund_setting.max_days` | 90 | 1 ～ 90 | 用户最多能退多少天以内的请求 |
+| 只退这个时间之后的请求 | `empty_refund_setting.start_time` | 0（没有设置） | Unix 时间（秒），0 ～ 253402300799 | 更早的请求一律不退。`0` 时即使开关打开也不生效 |
+| 退还被拒绝的请求 | `empty_refund_setting.refund_refused` | `true` | `true` / `false` | 模型拒绝回答、或被内容过滤拦截而没有输出的请求退不退 |
+| 退还客户端提前断开的请求 | `empty_refund_setting.refund_aborted` | `true` | `true` / `false` | 用户没等到输出就断开的请求退不退。用户可以故意在出第一个字之前断开再来退款，而上游照样收你的钱；不想退就关掉 |
+| 不退款的模型 | `empty_refund_setting.excluded_models` | 空 | 最多 2000 个字符 | 每行一个，模型名里包含这段文字就不退，不区分大小写。只能写普通文字，不支持正则 |
+
+页面上改了几项就一起保存（`PUT /api/option/empty_refund`），要么都生效，要么都不生效。没有用过别的退款系统的站点，起始时间选「从什么时候的请求开始可以退」就行。
+
+**哪些退、哪些不退：** 只看使用日志里「消费」类型、输出 token 是 0、输入 token 和扣费都大于 0 的记录，从上到下先符合哪条就按哪条：
+
+| 情况 | 结果 |
+|---|---|
+| 不扣费分组的请求（第十一节）、管理员的渠道测试 | 不退，本来就没扣钱 |
+| 订阅付的 | 不退。订阅额度用完、改扣钱包的那部分退，只退从钱包扣的 |
+| 不是文字接口（向量、重排、图片、音频、审核等），模型名像这类模型，或者在「不退款的模型」里 | 不退 |
+| 其实有回答：调用了工具、返回了图片或音频、上游把有文字的回答报成 0 token；或者请求本身就不要输出（最大输出设为 0、Codex 预先加载提示词；发给 Claude 格式上游时网关会把 0 换成默认值，所以不算） | 不退 |
+| 模型拒绝回答、被内容过滤拦截 | 看开关，默认退 |
+| 客户端提前断开 | 看开关，默认退 |
+| 其他 | 按日志里的扣费全额退 |
+
+最近 10 秒内的请求要等下一次查询。用户在页面上能看到不能退的各有多少个、为什么。
+
+**已知限制：**
+- 「其实有回答」是网关从这个版本起记在日志里的（`admin_info.answered`，只有管理员看得到）。升级前的日志没有这个标记，只能按输出 token 数判断：上游把有文字的回答报成 0 token 的，会被当成空回退掉。这种模型写进「不退款的模型」。旧日志里名字带 `-image` 或 `nano-banana` 的模型、已经正常结束的 WebSocket 请求一律不退；
+- 有些渠道类型的回答（主要是流式的）认不出来，升级后也只能按 token 数判断（工具调用除外）：Ollama、Cohere、Coze、讯飞、Cloudflare、PaLM、腾讯、百度、Dify、旧版智谱和 AWS Bedrock。其中大多数也不记录客户端提前断开，对应的开关管不到它们；
+- 流式回答按上游发来的内容判断有没有输出，不是按转换以后发给用户的内容。换格式时丢掉的部分（例如 OpenAI 格式渠道返回的图片，发给 Claude 或 Gemini 格式的客户端）也算有回答，输出 token 又报成 0 时不退，可以在用户管理里手动加额度；
+- 「退还被拒绝的请求」按上游给的结束原因判断。OpenAI 格式的回答用 `refusal` 字段写了拒绝的话、结束原因却是正常结束的，网关认不出是拒绝，输出 token 又报成 0 时，关掉这个开关也照样退；
+- Claude 的提示词全部命中缓存时，日志里的输入 token 是 0，不退；
+- 没有开「记录配额使用量」时没有日志，也就没有东西可退；
+- 用会过期的奖励额度付的空回，退回来是不过期的余额。
+
+**怎么算：**
+- 每日上限按北京时间 0 点重置，和服务器时区无关。额度不够时先退较早的请求，放不下的可以改天再退；已收回的退款不占当天的上限；
+- 单个请求就超过每日上限的，用户自己退不了。可以在用户管理里手动加额度，或者临时调高上限让他退。手动加的不算退过，以后上限调高了，这个请求他还能再退一次；
+- 一次最多退约 1 万个请求，页面列出最近的 500 个，更多的退完再查。查询超过 30 秒会提示选更短的时间范围。查询和退款合起来每人 20 分钟 20 次（`CRITICAL_RATE_LIMIT` 那一组环境变量）；
+- 确认时金额和刚才看到的不一样（比如另一个页面刚退过、设置改了），不会退，会显示新的结果让用户重新确认；同一个用户同时点几次、多个节点同时处理，也只退一次。
+
+**不算充值：** 退款是普通余额。没有邀请返利，不计入邀请奖励的充值门槛、分组充值门槛和累计充值，也不会变成签到的付费用户。用户的「已用额度」会减掉退的部分；令牌额度、渠道用量、看板数据和原来的使用日志都不变。用户的使用日志里多一条退款类型的记录「退还 N 个没有输出的请求」。
+
+**看退款、收回退款：** 设置页下面的「退款概况」有今天和累计的合计、退款最多的十个用户，以及全部退款（可以按用户名或用户 ID 查）。点「收回」：
+- 从用户的钱包余额里扣掉，已用额度加回去，余额可能变成负数。用户的使用日志里会有一条说明，审计日志也会记；
+- 从旧系统导入的退款，钱在兑换码里：兑换码还没兑换就直接禁用，钱包不动；已经兑换的不能收回；
+- 不能收回同级或更高级别管理员的退款，超级管理员不受限制。收回后不能撤销；
+- 收回过的请求以后也不能再退。想让用户重新申请某个请求，先收回那笔退款，再删掉这个请求的记录（没有收回就删，会退两次）：
+
+```sql
+DELETE FROM empty_refund_logs WHERE log_key = 'req:<请求 ID>';
+```
+
+**从旧的空回退款程序切换，按顺序做：**
+
+1. 把所有节点更新到新版本，先不要开启「空回退款」。
+2. 停掉旧程序。旧程序还开着的时候，同一个请求两边都能退，会退两次。
+3. 让 new-api 的数据库账号能读旧程序的库（两个库要在同一个 MySQL 上）。new-api 用的是 `root` 就不用做；否则用管理员账号执行。先查这个账号的主机：`SELECT user, host FROM mysql.user WHERE user = '<SQL_DSN 里的用户名>';`，下面的用户名和主机照查到的写（主机不是 `SQL_DSN` 里的数据库地址；查到几行就每行授权一次）：
+
+   ```sql
+   GRANT SELECT ON `refund_system`.* TO '<new-api 的数据库用户>'@'%';
+   ```
+
+4. 看旧程序的 `.env`：`EXTRA_NO_REFUND_MODELS` 里的模型抄到「不退款的模型」，每行一个，原来是正则的要改成普通文字；`LOG_START_TIME` 如果不到 90 天，填进起始时间。保存，但还不要打开开关。
+5. 预览，不改任何东西（`refund_system` 是旧程序的数据库名，改过的换成自己的）：
+
+   ```bash
+   docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api empty-refund import refund_system
+   ```
+
+6. 数字没问题，在最后加 `--apply` 再运行一次。
+7. 刷新设置页面（刚导入时旧页面还显示「未设置」），确认起始时间就是第 6 步命令显示的时间，不要自己填或改；还没有显示就等一分钟再刷新。然后打开开关，保存。
+
+导入做的事：旧程序的每个兑换码变成一笔退款记录，它退过的请求（包括后来撤销的）在这里都不能再退；不改动任何人的余额，今天在旧程序退的也算进今天的上限。可以重复运行，导过的不会重复，之后在旧程序撤销的会跟着变成已收回；中途出错，排除原因后再运行一次。起始时间没有设的话，它会设成 90 天前；旧程序清空过数据库的，会往后挪到清空的时间，因为更早退过哪些已经查不到了。**导入后不要把起始时间往前改。**
+
+- 提示「有 N 个请求两边都退过」：旧程序没停就开了这里，这些请求已经退了两次，没有重复导入；
+- 提示「有 N 个请求的使用日志已经清理掉了」：正常，日志没了本来就不能再退；
+- 提示「没有导入」：旧程序用的不是这个网关的日志，或者日志迁移过，编号对不上。这时不导入，把起始时间设成停用旧程序的时间；
+- 使用日志存在 ClickHouse 里，或者主库不是 MySQL，都不能导入，同样把起始时间设成停用旧程序的时间；
+- 提示 `Unknown database`：库名写错了；提示 `SELECT command denied`：第 3 步的授权没做好。
+
+用户还没兑换的旧兑换码照样能用，有效期不变。导入过的，在他的「退款记录」里还能看到和复制；没有导入的，用户在这里看不到，由超级管理员在「兑换码」页面按名称搜索「空回退款-<用户名>」查给他。这些兑换码在兑换时仍然按兑换码算（不返利，但计入付费签到、邀请奖励门槛和累计充值），最多 30 天后就都过期了。
+
+**和旧程序的区别：**
+- 不扣费分组的请求和渠道测试不再退：用户没付钱，旧程序退了等于白送；
+- 订阅付的请求，旧程序按全额退成余额，现在只退从钱包扣的部分；
+- 向量、重排、语音、图片按请求的接口判断，旧程序只看模型名，名字没写全的会漏掉；
+- 有工具调用、图片、没计数的文字，或者本来就不要输出的请求不再退；
+- 直接退到余额，不用兑换码，也就没有 30 天有效期，别人也拿不走；
+- 每次都显示金额、要用户确认，不再是满 $10 才确认；
+- 不再按日志文字里的关键词判断：现在的日志不把原因写在那里，那些词本来就匹配不到。改用上面两个开关；
+- 退款后「已用额度」会减少，和网关自己的退款一样。
+
+**查询（MySQL；PostgreSQL 把 `FROM_UNIXTIME(x)` 换成 `to_timestamp(x)`，`UNIX_TIMESTAMP()` 换成 `EXTRACT(EPOCH FROM now())`）：**
+
+```sql
+-- 某个用户的退款（legacy_code 是旧程序的兑换码，直接退到余额的是 NULL）
+SELECT id, status, quota, log_count, FROM_UNIXTIME(created_at) AS refunded, revoked_at, legacy_code
+FROM empty_refunds WHERE user_id = <用户ID> ORDER BY id DESC LIMIT 50;
+
+-- 某笔退款的请求
+SELECT log_key, model_name, prompt_tokens, quota, FROM_UNIXTIME(log_time) AS requested
+FROM empty_refund_logs WHERE refund_id = <退款ID> ORDER BY log_time DESC;
+
+-- 最近 30 天退款最多的用户
+SELECT r.user_id, u.username, COUNT(*) AS refunds, SUM(r.log_count) AS requests, SUM(r.quota) AS total
+FROM empty_refunds r LEFT JOIN users u ON u.id = r.user_id
+WHERE r.status = 'granted' AND r.created_at >= UNIX_TIMESTAMP() - 30 * 86400
+GROUP BY r.user_id, u.username ORDER BY total DESC LIMIT 20;
+```
+
+`status`：`granted` 已退、`revoked` 已收回；额度都是内部单位。
+
+**升级与回滚：** 启动时自动新建 `empty_refunds` 和 `empty_refund_logs` 两张表，不改别的表。多个节点时先升级主节点（没有设置 `NODE_TYPE=slave` 的那台），从节点不建表；表建好之前页面会报错，但不会退款。滚动升级期间旧节点写的日志没有 `answered` 标记，按升级前的日志处理，所以等所有节点都更新后再开启。回滚安全：旧版本忽略这两张表，已退的余额还在，再升级时记录还在，不会重复退。回滚后不要再启用旧程序：它不知道这里退过哪些，会再退一遍。
+
+退过的请求按请求 ID 记，所以日志库换新的（`LOG_SQL_DSN`）、迁移到别的数据库，都不会重复退。例外是很老的、没有请求 ID 的日志，只能按日志编号认：迁移过这种日志的，把起始时间设成迁移的时间。日志存在 ClickHouse 时，没有请求 ID 的日志不能退。

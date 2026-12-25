@@ -439,6 +439,17 @@ export type BillingSettings = {
   'group_access_setting.rules': string
   'group_access_setting.count_redemption': boolean
   'group_billing_setting.free_groups': string
+  'empty_refund_setting.enabled': boolean
+  /** How many days back a user can search, 1 to 90 */
+  'empty_refund_setting.max_days': number
+  /** Quota per user and Beijing day */
+  'empty_refund_setting.daily_limit_quota': number
+  /** Unix time; earlier requests are never refunded; 0 = not set yet */
+  'empty_refund_setting.start_time': number
+  'empty_refund_setting.refund_refused': boolean
+  'empty_refund_setting.refund_aborted': boolean
+  /** One part of a model name per line */
+  'empty_refund_setting.excluded_models': string
   PayAddress: string
   EpayId: string
   EpayKey: string

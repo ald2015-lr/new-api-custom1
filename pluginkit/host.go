@@ -38,7 +38,7 @@ const MaxPluginKeyLength = 30
 // the first segment of this fork's NovelAI native routes (/ai/generate-image).
 var newAPIReservedKeys = []string{
 	"401", "403", "404", "500", "503", "about", "ai", "ali", "api", "assets", "channels", "chat", "chat2link",
-	"console", "dashboard", "errors", "forbidden", "forgot-password", "keys", "login", "mj", "model-audit",
+	"console", "dashboard", "empty-refund", "errors", "forbidden", "forgot-password", "keys", "login", "mj", "model-audit",
 	"model-status", "models",
 	"oauth", "otp", "pg", "playground", "pricing", "privacy-policy", "profile", "rankings",
 	"redemption-codes", "register", "request-processing", "reset", "security", "setup", "sign-in",

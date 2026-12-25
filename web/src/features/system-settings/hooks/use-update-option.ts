@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  useMutation,
+  useQueryClient,
+  type QueryClient,
+} from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
@@ -26,6 +30,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import {
   publishAnnouncementPopup,
   publishNoticePopup,
+  updateEmptyRefundOptions,
   updateInviteAbuseOptions,
   updateInviteCommissionOptions,
   updateModelSquareOptions,
@@ -73,7 +78,21 @@ const STATUS_RELATED_KEYS = new Set([
   'PasswordResetLinkValidMinutes',
   'EmailQQNumericOnlyEnabled',
   'fingerprint_setting.public_status_enabled',
+  // Refunds work only while they are on and have a start time.
+  'empty_refund_setting.enabled',
+  'empty_refund_setting.start_time',
 ])
+
+/** Reads /api/status again when one of the saved options shows there. */
+function refreshStatusAfterSave(queryClient: QueryClient, savedKeys: string[]) {
+  if (!savedKeys.some((key) => STATUS_RELATED_KEYS.has(key))) return
+  queryClient.invalidateQueries({ queryKey: ['status'] })
+  try {
+    window.localStorage.removeItem('status')
+  } catch {
+    /* Storage may be disabled. */
+  }
+}
 
 export function useUpdateOption() {
   const queryClient = useQueryClient()
@@ -87,14 +106,7 @@ export function useUpdateOption() {
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
 
         // If updating frontend-display-related config, also refresh status
-        if (STATUS_RELATED_KEYS.has(variables.key)) {
-          queryClient.invalidateQueries({ queryKey: ['status'] })
-          try {
-            window.localStorage.removeItem('status')
-          } catch {
-            /* empty */
-          }
-        }
+        refreshStatusAfterSave(queryClient, [variables.key])
 
         toast.success(i18next.t('Setting updated successfully'))
       } else {
@@ -117,8 +129,9 @@ function useUpdateOptionGroup(
   return useMutation({
     mutationFn: async (options: OptionValues) =>
       requireServerSuccess(await save(options)),
-    onSuccess: () => {
+    onSuccess: (_response, options) => {
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
+      refreshStatusAfterSave(queryClient, Object.keys(options))
       toast.success(i18next.t('Setting updated successfully'))
     },
     onError: (error: Error) =>
@@ -134,6 +147,11 @@ export function useUpdateInviteAbuseOptions() {
 /** Saves the invite commission's changed options together, all or none. */
 export function useUpdateInviteCommissionOptions() {
   return useUpdateOptionGroup(updateInviteCommissionOptions)
+}
+
+/** Saves the empty response refund's changed options together, all or none. */
+export function useUpdateEmptyRefundOptions() {
+  return useUpdateOptionGroup(updateEmptyRefundOptions)
 }
 
 /** Saves the Model Square display options together, all or none. */

@@ -161,6 +161,13 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/checkin", middleware.TurnstileCheck(), controller.DoCheckin)
 				selfRoute.GET("/bonus", controller.GetSelfBonus)
 
+				// Empty response refund routes
+				selfRoute.GET("/empty_refund", controller.GetEmptyRefundSummary)
+				selfRoute.GET("/empty_refund/scan", middleware.UserCriticalRateLimit("empty-refund"), controller.ScanEmptyRefund)
+				selfRoute.POST("/empty_refund", middleware.UserCriticalRateLimit("empty-refund"), controller.CreateEmptyRefund)
+				selfRoute.GET("/empty_refund/history", controller.ListSelfEmptyRefunds)
+				selfRoute.GET("/empty_refund/history/:id", controller.ListSelfEmptyRefundLogs)
+
 				// Custom OAuth bindings
 				selfRoute.GET("/oauth/bindings", controller.GetUserOAuthBindings)
 				selfRoute.DELETE("/oauth/bindings/:provider_id", controller.UnbindCustomOAuth)
@@ -210,6 +217,12 @@ func SetApiRouter(router *gin.Engine) {
 		subscriptionAdminRoute.Use(middleware.AdminAuth())
 		for _, route := range subscriptionAdminPermissionRoutes {
 			handlePermissionRoute(subscriptionAdminRoute, route.method, route.path, route.permission, route.handler)
+		}
+
+		emptyRefundRoute := apiRouter.Group("/empty_refund")
+		emptyRefundRoute.Use(middleware.AdminAuth())
+		for _, route := range emptyRefundPermissionRoutes {
+			handlePermissionRoute(emptyRefundRoute, route.method, route.path, route.permission, route.handler)
 		}
 
 		// Subscription payment callbacks (no auth)
@@ -493,6 +506,15 @@ var redemptionPermissionRoutes = []permissionRoute{
 	{method: http.MethodDelete, path: "/:id", permission: authz.RedemptionWrite, handler: controller.DeleteRedemption},
 }
 
+// emptyRefundPermissionRoutes show and take back the refunds of requests
+// without output.
+var emptyRefundPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/", permission: authz.BillingRead, handler: controller.AdminListEmptyRefunds},
+	{method: http.MethodGet, path: "/overview", permission: authz.BillingRead, handler: controller.AdminGetEmptyRefundOverview},
+	{method: http.MethodGet, path: "/:id/logs", permission: authz.BillingRead, handler: controller.AdminListEmptyRefundLogs},
+	{method: http.MethodPost, path: "/:id/revoke", permission: authz.BillingWrite, handler: controller.AdminRevokeEmptyRefund},
+}
+
 // optionPermissionRoutes manage system settings. The payment gateway routes
 // need payment_gateway, which admins do not hold by default; the routes with
 // extra middleware (client IP, pricing writes, the compliance confirmation)
@@ -503,6 +525,7 @@ var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPut, path: "/passkey/domains", permission: authz.OptionWrite, handler: controller.UpdatePasskeyDomains},
 	{method: http.MethodPut, path: "/invite_abuse", permission: authz.OptionWrite, handler: controller.UpdateInviteAbuseOptions},
 	{method: http.MethodPut, path: "/invite_commission", permission: authz.OptionWrite, handler: controller.UpdateInviteCommissionOptions},
+	{method: http.MethodPut, path: "/empty_refund", permission: authz.OptionWrite, handler: controller.UpdateEmptyRefundOptions},
 	{method: http.MethodPut, path: "/model_square", permission: authz.OptionWrite, handler: controller.UpdateModelSquareOptions},
 	{method: http.MethodPost, path: "/notice/popup", permission: authz.OptionWrite, handler: controller.PublishNoticePopup},
 	{method: http.MethodPost, path: "/notice/image", permission: authz.OptionWrite, handler: controller.UploadNoticeImage},

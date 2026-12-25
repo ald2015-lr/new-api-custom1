@@ -515,6 +515,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
 	}
+	if summary.CompletionTokens == 0 && summary.Quota > 0 {
+		other.SetAdmin("answered", requestAnswered(ctx, relayInfo))
+	}
 	if summary.ImageTokens != 0 {
 		other.SetPublic("image", true)
 		if providerBill == nil {

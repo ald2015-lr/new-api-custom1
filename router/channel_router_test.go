@@ -88,6 +88,10 @@ var rechargeRoutes = []struct {
 	{http.MethodGet, "/api/user/topup", authz.BillingRead, "billing:read", controller.GetAllTopUps},
 	{http.MethodPost, "/api/user/topup/complete", authz.BillingWrite, "billing:write", controller.AdminCompleteTopUp},
 	{http.MethodGet, "/api/user/invite_abuse/preview", authz.BillingRead, "billing:read", controller.GetInviteAbusePreview},
+	{http.MethodGet, "/api/empty_refund/", authz.BillingRead, "billing:read", controller.AdminListEmptyRefunds},
+	{http.MethodGet, "/api/empty_refund/overview", authz.BillingRead, "billing:read", controller.AdminGetEmptyRefundOverview},
+	{http.MethodGet, "/api/empty_refund/:id/logs", authz.BillingRead, "billing:read", controller.AdminListEmptyRefundLogs},
+	{http.MethodPost, "/api/empty_refund/:id/revoke", authz.BillingWrite, "billing:write", controller.AdminRevokeEmptyRefund},
 	{http.MethodGet, "/api/subscription/admin/plans", authz.BillingRead, "billing:read", controller.AdminListSubscriptionPlans},
 	{http.MethodPost, "/api/subscription/admin/plans", authz.BillingWrite, "billing:write", controller.AdminCreateSubscriptionPlan},
 	{http.MethodPut, "/api/subscription/admin/plans/:id", authz.BillingWrite, "billing:write", controller.AdminUpdateSubscriptionPlan},
@@ -121,6 +125,9 @@ func TestRechargeRoutesUseRechargePermissions(t *testing.T) {
 	}
 	for _, route := range redemptionPermissionRoutes {
 		declared[route.method+" "+joinPaths("/api/redemption", route.path)] = route.permission
+	}
+	for _, route := range emptyRefundPermissionRoutes {
+		declared[route.method+" "+joinPaths("/api/empty_refund", route.path)] = route.permission
 	}
 	for key, permission := range accessTokenHelperRoutes {
 		if strings.HasPrefix(key, "GET /api/user/") || strings.HasPrefix(key, "POST /api/user/") {

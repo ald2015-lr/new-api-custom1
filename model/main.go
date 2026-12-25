@@ -387,6 +387,8 @@ func migrateDB() error {
 		&InviteReward{},
 		&InviteCommission{},
 		&InviteAbuseBan{},
+		&EmptyRefund{},
+		&EmptyRefundLog{},
 		&ServerSecret{},
 		&PasswordResetToken{},
 		&FpMethodVersion{},

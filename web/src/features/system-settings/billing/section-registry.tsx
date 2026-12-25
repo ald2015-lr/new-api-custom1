@@ -25,6 +25,7 @@ import { PaymentSettingsSection } from '../integrations/payment-settings-section
 import { RatioSettingsCard } from '../models/ratio-settings-card'
 import type { BillingSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { EmptyRefundSection } from './empty-refund-section'
 import { GroupAccessSection } from './group-access-section'
 import { GroupBillingSection } from './group-billing-section'
 import { NovelAIPricingSection } from './novelai-pricing-section'
@@ -271,6 +272,26 @@ const BILLING_SECTIONS = [
           paidExpireDays: settings['checkin_setting.paid_expire_days'],
           expireOnlyWhenUnused:
             settings['checkin_setting.expire_only_when_unused'],
+        }}
+      />
+    ),
+  },
+  {
+    id: 'empty-refund',
+    titleKey: 'Empty Response Refund',
+    build: (settings: BillingSettings) => (
+      <EmptyRefundSection
+        defaultValues={{
+          empty_refund_setting: {
+            enabled: settings['empty_refund_setting.enabled'],
+            daily_limit_quota:
+              settings['empty_refund_setting.daily_limit_quota'],
+            max_days: settings['empty_refund_setting.max_days'],
+            start_time: settings['empty_refund_setting.start_time'],
+            refund_refused: settings['empty_refund_setting.refund_refused'],
+            refund_aborted: settings['empty_refund_setting.refund_aborted'],
+            excluded_models: settings['empty_refund_setting.excluded_models'],
+          },
         }}
       />
     ),

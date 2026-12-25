@@ -154,8 +154,10 @@ function buildTypeDetailSegments(
     return text ? [{ text }] : []
   }
 
+  // Not every refund is one of a task: the others say what they are for.
   if (log.type === 6) {
-    return [{ text: t('Async task refund') }]
+    const text = other?.task_id ? null : renderLogContent(other, t)
+    return [{ text: text ?? t('Async task refund') }]
   }
 
   if (log.type === 100) {
@@ -714,11 +716,14 @@ export function useCommonLogsColumns(
 
           return (
             <div className='flex w-fit flex-col gap-0.5'>
-              <ModelBadge
-                modelName={modelInfo.name}
-                actualModel={modelInfo.actualModel}
-                responseModel={modelInfo.responseModel}
-              />
+              {/* A refund of several requests names no model. */}
+              {modelInfo.name && (
+                <ModelBadge
+                  modelName={modelInfo.name}
+                  actualModel={modelInfo.actualModel}
+                  responseModel={modelInfo.responseModel}
+                />
+              )}
               {requestPlugins?.length ? (
                 <RequestPluginLogMarker items={requestPlugins} />
               ) : null}

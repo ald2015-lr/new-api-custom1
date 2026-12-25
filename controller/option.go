@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -85,7 +86,7 @@ var (
 	}
 	billingOptionKeyPrefixes = []string{
 		"quota_setting.", "checkin_setting.", "group_access_setting.", "group_billing_setting.",
-		"group_ratio_setting.", "billing_setting.", "tool_price_setting.",
+		"group_ratio_setting.", "billing_setting.", "tool_price_setting.", operation_setting.EmptyRefundOptionPrefix,
 	}
 	pluginOptionKeys = []string{"TaskPluginEnabled", setting.TaskPluginMarketplaceSourcesKey, setting.TaskPluginDisabledFactoryKeysKey}
 	// privilegedSignInTrustOptionKeys are what OIDC and WeChat sign-ins and
@@ -459,6 +460,26 @@ func UpdateInviteCommissionOptions(c *gin.Context) {
 	}
 	if isPositiveOptionValue(values[operation_setting.InviteCommissionPercentKey]) && !operation_setting.IsPaymentComplianceConfirmed() {
 		common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+		return
+	}
+	saveOptionGroup(c, values)
+}
+
+// UpdateEmptyRefundOptions saves the empty response refund's options that one
+// save of the settings form changed, all of them or none: turning it on must
+// not come before the limits entered with it.
+func UpdateEmptyRefundOptions(c *gin.Context) {
+	if !newOptionAccess(c).canWrite(operation_setting.EmptyRefundOptionPrefix + "enabled") {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	values, ok := decodeOptionGroup(c, operation_setting.IsEmptyRefundOptionKey)
+	if !ok {
+		return
+	}
+	startTime := strconv.FormatInt(operation_setting.GetEmptyRefundSetting().StartTime, 10)
+	if values[operation_setting.EmptyRefundOptionPrefix+"enabled"] == "true" && cmp.Or(values[operation_setting.EmptyRefundOptionPrefix+"start_time"], startTime) == "0" {
+		common.ApiErrorT(c, "Set the start time before you turn on refunds")
 		return
 	}
 	saveOptionGroup(c, values)

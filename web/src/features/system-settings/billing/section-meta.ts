@@ -93,6 +93,11 @@ const BILLING_SECTIONS = [
     titleKey: 'Check-in Rewards',
     requiredPermission: BILLING_READ,
   },
+  {
+    id: 'empty-refund',
+    titleKey: 'Empty Response Refund',
+    requiredPermission: BILLING_READ,
+  },
 ] as const
 
 type BillingSectionId = (typeof BILLING_SECTIONS)[number]['id']
