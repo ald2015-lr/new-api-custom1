@@ -337,6 +337,7 @@ it('sends balance sorting to the server and keeps invitation details on two line
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith('/api/user/', {
       params: expect.objectContaining({ sort_by: 'quota', sort_order: 'desc' }),
+      askAgainWhenSlow: true,
     })
   )
   expect(
@@ -362,6 +363,7 @@ it('sends invite count sorting to the server in both directions', async () => {
         sort_by: 'invite_count',
         sort_order: 'desc',
       }),
+      askAgainWhenSlow: true,
     })
   )
 
@@ -373,6 +375,7 @@ it('sends invite count sorting to the server in both directions', async () => {
         sort_by: 'invite_count',
         sort_order: 'asc',
       }),
+      askAgainWhenSlow: true,
     })
   )
 })

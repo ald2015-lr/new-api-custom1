@@ -147,5 +147,6 @@ it('keeps the performance tab on screen when its metrics answer 500', async () =
   expect(api.get).toHaveBeenCalledWith('/api/perf-metrics', {
     params: { model: 'example-model', hours: 24 },
     disableDuplicate: true,
+    askAgainWhenSlow: true,
   })
 })

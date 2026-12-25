@@ -226,6 +226,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `middleware/token-rate-limit.go`（`TokenRateLimit`、滑动窗口脚本）、`web/src/features/keys/components/api-key-rate-limit-fields.tsx`，以及 `model/token.go`（`RateLimitCount`、`RateLimitMinutes` 两列，`SetRateLimit`，`Update` 的列名单）、`model/token_cache.go`（缓存脚本多两个参数）、`controller/token.go`、`middleware/auth.go`（写进请求上下文）、`controller/responses_websocket.go`、`router/{relay-router,plugin-router,task-router,task-plugin-protocol-router,video-router}.go`（**每条提交模型请求的路由在 `TokenAuth` 之后、`Distribute` 之前都有 `TokenRateLimit()`，上游加了新的提交路由时也要加上**；Midjourney 的路由拆成读取和提交两组）、`i18n/keys.go` 和三个 `i18n/locales/*.yaml`、`web/src/features/keys/{types.ts,lib/api-key-form.ts,components/api-keys-cells.tsx,components/api-keys-columns.tsx,components/api-keys-table.tsx,components/api-keys-mutate-drawer.tsx}`；插件原生路由只提交的先查令牌、再查站点，带查询的相反；测试 `TestSubmitRoutesApplyTheTokenRateLimit`（主路由，路径是写死的清单，新路由要手动加进去）、`TestNativePluginRoutesApplyTheTokenRateLimit`（插件原生路由）、`TestResponsesWSRequestRunnerAppliesTheTokenRateLimit`（WebSocket） | 用户给自己的令牌设置速率限制（第三十六节） |
 | 新文件 `model/empty_refund.go`（`empty_refunds`、`empty_refund_logs` 两张表，`emptyRefundQuota` 决定一条日志退不退）、`model/empty_refund_import.go` 和 `service/empty_refund_cli.go`（`main.go` 里的 `empty-refund import` 命令，和 `invite-commission` 共用 `service/invite_commission_cli.go` 的 `openDatabasesForCLI`）、`setting/operation_setting/empty_refund_setting.go`（七个 `empty_refund_setting.*` 选项）、`service/empty_answer.go`（`NoteAnswerOutput`、`requestAnswered`）、`controller/empty_refund.go`、`web/src/features/empty-refund/`、`web/src/routes/_authenticated/empty-refund/index.tsx`、`web/src/features/system-settings/billing/{empty-refund-section,empty-refund-overview}.tsx`，以及 `relay/helper/stream_scanner.go`、`service/http.go`（`IOCopyBytesGracefully`）、`relay/responses_websocket.go` 各一处 `NoteAnswerOutput`（**上游改这三处时要保留**，少一处就会把有回答的请求当成空回退款；WebSocket 里还有 `generate: false` 的判断）、`service/{text_quota,quota}.go`（写 `admin_info.answered`）、`controller/relay.go`（换渠道重试前清掉这个标记）、`constant/context_key.go`、`model/{main,option}.go`、`controller/{option,misc,audit}.go`、`router/api-router.go`、`middleware/access_token_routes.go`、`pkg/jsplugin/host.go`、`pluginkit/host.go`（页面地址不让插件占用）、`common/log_text.zh-CN.json`、`web/src/routeTree.gen.ts`、`web/src/hooks/use-sidebar-data.ts`、`web/src/features/system-settings/{billing/section-meta.ts,billing/section-registry.tsx,billing/index.tsx,types.ts,api.ts,hooks/use-update-option.ts,utils/numeric-field.ts}`、`web/src/features/usage-logs/{components/columns/common-logs-columns.tsx,lib/format.ts}`、`web/src/i18n/`；测试 `model/empty_refund_test.go`、`service/empty_answer_test.go`、`TestConsumeLogSaysWhetherTheRequestWasAnswered`（真实请求走一遍，检查日志里的 `answered`）、`TestResponsesWebSocketLogsARequestForNoOutputAsAnswered` | 空回退款（第三十七节） |
 | `setting/operation_setting/quota_setting.go`（`EnableSubscriptionBalancePay`，默认关）、`model/subscription.go`（`PurchaseSubscriptionWithBalance` 开头的检查；管理员分配不受限购限制）、`controller/subscription.go`（`GetSubscriptionPlans` 关闭时把 `allow_balance_pay` 返回成 `false`）、新文件 `web/src/features/subscriptions/components/dialogs/assign-plan-dialog.tsx`、`web/src/features/subscriptions/{types.ts,components/data-table-row-actions.tsx,components/subscriptions-dialogs.tsx,components/subscriptions-provider.tsx,components/subscriptions-mutate-drawer.tsx,components/dialogs/subscription-purchase-dialog.tsx}`、`web/src/features/system-settings/{types.ts,billing/index.tsx,billing/section-registry.tsx,general/quota-settings-section.tsx}`、`web/src/i18n/`；测试 `model/bonus_test.go`、`web/src/features/subscriptions/components/__tests__/subscription-plans.test.tsx` | 余额不能买订阅、手动分配套餐（第三十八节） |
+| `model/pricing.go`（`GetPricing` 在后台读取，卡住时先用上一份；`updatePricing` 建好整份列表再一次换上）、`pkg/perf_metrics/summary_cache.go`（同上，另加「3 秒没结果再读一次」）、`web/src/lib/http-client.ts`（`askAgainWhenSlow`：5 秒没有结果再发一次） | 见第三十九节。上游在 `updatePricing` 里新增的全局变量也要改成先放进局部变量、最后在 `pricingStateLock` 下一起换上，否则别人会读到只建了一半的列表。新增只读列表接口时可以带上 `askAgainWhenSlow`，会改数据的 GET 不能带 |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2266,9 +2267,9 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 - 柱子的样子按站长给的截图：高 18 px、间隔 2 px、圆角 2 px，柱子平分整条宽度（没有固定宽度，左右顶满）。根数按条宽取最多的一档，保证每根加间隔至少 5.5 px：约 313 px 宽的状态条（例如站长截图里的系列卡片）36 根、每根 10 分钟；394 px 及以上 72 根、每根 5 分钟；手机和窄卡片 12–24 根（例如 106 px 时 18 根、每根 20 分钟）；变体行里固定 71 px 的小状态条 18 根。可选的根数是时段数的约数（6 小时 72 段时是 72、36、24、18、12），所以截图里的 55 根做不到，取 36。柱子按整段对齐（10 分钟一根时都从整 10 分钟开始），刷新时整根往左移，不会重新分组；
 - 一根柱子合并了几个时段时，颜色和提示用这几个时段里**有请求的时段的成功率的简单平均**（每个有请求的时段算一次，不按请求数加权：公开接口故意不返回每个时段的请求数）。时段数不能被根数整除时，最老的不到一根的时段不画（例如 1 分钟桶、8 小时的 69 段在 313 px 上画 34 根、每根 14 分钟，最老的 1 段不画），但仍算在卡片上的百分比里；
 - 卡片上的成功率、延迟、TPS 统计整个时间范围内的全部请求（按请求数加权，不是柱子的平均）。最近 N 小时没有请求的模型画一整条没有请求的颜色：默认的绿色下成功率的位置写「暂无异常」，延迟和吞吐两栏不显示；改成灰色后三个数字都显示「—」。两种情况都不编造 100%；有请求的点全落在没画的最老那一段时，也是一整条没有请求的颜色，加上百分比。怎么算成功见下面的「怎么算成功」；
-- 汇总还没返回时，状态条显示灰色的加载占位（读屏读「加载中」），不再显示「—」和「暂无性能数据」，延迟和 TPS 仍显示「—」。成功率、延迟和吞吐一直留着常见数字的宽度，汇总回来时状态条不变窄、卡片不变高；例外是绿色时没有请求的模型，汇总回来后去掉延迟和吞吐两栏，状态条变宽。详情「性能」页第一次读取时显示加载动画，读取失败后保持「该模型暂无性能数据」。汇总请求失败时显示「—」，之后每分钟重试，成功前一直是「—」；
+- 汇总还没返回时，状态条显示灰色的加载占位（读屏读「加载中」），不再显示「—」和「暂无性能数据」，延迟和 TPS 仍显示「—」。成功率、延迟和吞吐一直留着常见数字的宽度，汇总回来时状态条不变窄、卡片不变高；例外是绿色时没有请求的模型，汇总回来后去掉延迟和吞吐两栏，状态条变宽。详情「性能」页第一次读取时显示加载动画，读取失败后保持「该模型暂无性能数据」。汇总请求失败时显示「—」，之后每 10 秒重试，成功前一直是「—」；
 - 详情抽屉「性能」页每个分组的小状态条显示最近 24 小时：24 根、每根 1 小时（窄的手机上 12 根、每根 2 小时），同样取平均、没有请求的用同一个颜色设置，右边仍是这个分组的成功率；以前只显示放得下的最新 25–59 个 5 分钟点（2–5 小时）。可用率和延迟图、故障次数不变；
-- 页面在前台时卡片和详情每分钟自动刷新一次，刷新时保留原来的柱子，不会闪成「—」。
+- 页面在前台时卡片和详情每分钟自动刷新一次，切到别的标签页一分钟以上再回来时卡片立即刷新，刷新时保留原来的柱子，不会闪成「—」。
 
 **默认值和在哪改：** 系统设置 → 运维 → 模型性能指标：聚合时间桶默认「5 分钟」（另有 1 分钟、1 小时），刷库间隔默认 1 分钟。只有从没改过这两项的站点会用到新默认值；**以前在这里保存过「1 小时」或别的刷库间隔的站点保持原值，升级后请到这个页面看一眼**，需要时改成 5 分钟和 1 分钟。
 
@@ -2277,6 +2278,8 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 **时间范围（默认 6 小时）：** 同一页的「状态条时间范围（小时）」，1–168 的整数，默认 6；保存超出范围或不是整数的值会被拒绝（提示「状态条时间范围必须是 1 到 168 之间的整数（小时）」），手动把数据库里的值改坏时按 6 小时算。窗口分成最多 72 个「时段」，每个时段是整数个时间桶，取能把 N 小时放进 72 段的最小值：5 分钟桶、6 小时是 5 分钟一段，正好 72 段；1 分钟桶、6 小时也是 5 分钟一段、72 段；5 分钟桶、24 小时 20 分钟一段；168 小时 140 分钟一段；1 小时桶、6 小时 6 段、168 小时 3 小时一段（56 段）。时段从 Unix 时间的整数倍开始，窗口是到当前这一段（包含当前时刻）为止的这么多段；不能整除时最多多出一段（1 分钟桶、8 小时是 7 分钟一段、69 段，多 3 分钟；5 分钟桶、29 小时 25 分钟一段、70 段，多 10 分钟）。以前 1 分钟桶或 N 大于 6 时只统计、只显示窗口里最新的 72 个时间桶，现在统计整个窗口，状态条也画满整个窗口；默认的 5 分钟桶、6 小时数字和以前完全一样。比时段更粗的旧行（例如以前的整点小时行）算进它开始时间所在的时段，开始时间在窗口里才算。只影响模型广场卡片（状态条、成功率、延迟、TPS）：详情抽屉仍是最近 24 小时，看板不变。汇总接口（`/api/perf-metrics/summary`、`/api/data/perf-metrics/summary`）多返回 `status_window_hours`（当前用的小时数）、`status_point_seconds`（时段长度，秒）和 `status_point_count`（时段数），客户端不能自己选窗口；汇总缓存按窗口分开，所以改了设置后保存它的节点马上生效，其他节点在下一次从数据库同步设置时生效（`SYNC_FREQUENCY`，默认 60 秒）。卡片上「状态」的提示写出当前的小时数、每根柱子的长度和时段长度，绿色时说明没有失败的显示绿色，灰色时说明灰色表示没有请求；最近 N 小时没有数据的模型也按服务器返回的值写。
 
 **公开的汇总接口（模型广场）：** 页面打开时就请求一次汇总（和价格同时发出，不再等卡片画出来），不带模型名；服务器返回**所有模型**在状态窗口里的数字和状态序列，`hours` 参数不再影响结果（为了滚动升级时的旧节点仍发 `hours=6`），一次请求只有一条 SQL，由数据库按时段合并好，每个模型最多返回 72 行；同一组允许分组的访客共用同一份缓存（以前每页、每种排序和筛选的模型名不同，几乎从不共用），请求里换 `hours` 或模型名也不会让服务器重读。缓存从读完时起保留 30 秒；读一次超过 1.5 秒时（时间范围很长、桶很细、模型很多的站点）按读取耗时的 20 倍保留，最多 5 分钟，这样每组分组最多占数据库约二十分之一的时间（更慢的读取占得多一些），代价是新的请求最多晚 5 分钟出现在状态条上，这样的站点一根柱子通常是 20 分钟以上。本地用 150 个模型、2 个分组测过一次读取（MySQL 8.0 / PostgreSQL 16，约 13 MB 内存）：默认的 5 分钟桶、6 小时约 0.07 / 0.04 秒，5 分钟桶、24 小时约 0.2 / 0.2 秒，5 分钟桶、168 小时约 2.0 / 0.4 秒；1 分钟桶、168 小时（270 万行）MySQL 约 11 秒，这种组合建议改用 5 分钟桶。所有页、排序、筛选、搜索和系列视图都用这一份，翻页不再请求；浏览器里保留 30 分钟（以前 5 分钟），30 分钟内回到模型广场立即显示上次的状态条，过期了在后台刷新、不清空。还开着的旧页面照旧带模型名请求，从同一份汇总里取，仍然能用。MySQL 默认的排序规则不分大小写，只差大小写的两个模型名（例如 `Chat-Pro` 和 `chat-pro`）在 `perf_metrics` 里共用同一行，分不开：这两个模型显示同样的、合在一起的数字和状态条（SQLite、PostgreSQL 和区分大小写的列上各算各的）。没登录的访客遇到模型广场要求登录或已关闭时，汇总的 401 不再弹「会话已过期」，也不强制跳到登录页，由价格接口的回答决定去登录页（登录后回来）还是首页。看板的 `/api/data/perf-metrics/summary` 不变。
+
+**数据库连接偶尔卡住时：** 程序通过公网连数据库时，个别连接会卡住几秒到几十秒，同时的其他查询正常（见第三十九节）。以前缓存过期后所有访客一起等这一次读取，重启后缓存是空的，更容易遇到；而且卡住的时间被当成「读取很慢」，这份汇总会保留最多 5 分钟，状态条看起来不刷新。现在有上一份汇总时最多等 2 秒，等不到就先用上一份（过期不超过 10 分钟），读完后换成新的；没有上一份时，3 秒没有结果就用另一条连接再读一次，先回来的算数，保留时间按这一次的耗时算。
 
 **状态条为什么显示得慢、改了什么：** 不是首次打开提速（#60，已撤回）本身让状态条变慢，而是状态条的请求要带当前页的模型名，只能等价格返回、卡片画出来以后才发，于是每次打开、刷新、翻页、换排序都要多等一个往返（本地限速 150 ms 往返、5 Mbit/s 时约 0.2 秒，线上还要加上缓存未命中的查询，生产形状的数据上 0.4–0.67 秒），等待时状态条显示的「—」又和「暂无数据」一样；#60 让卡片早出现了约 0.6 秒，状态条就成了最后出现的东西。现在汇总和价格同时请求、不带模型名、翻页不再请求、浏览器保留 30 分钟，等待时显示加载占位。下表是本地同一份数据（40 个模型、7 天的 5 分钟数据）在撤回 #60 的版本（`ee3e320`）和这一版上的测量（Chromium、1440×900，从卡片出现到状态条出现柱子的间隔，毫秒；括号里是卡片 / 柱子出现的时间；前三行每种 9 次、两个版本交替测、取中位数，最后一行各 1 次）：
 
@@ -2769,3 +2772,19 @@ GROUP BY r.user_id, u.username ORDER BY total DESC LIMIT 20;
 分配后立即生效，有效期、额度、升级分组都按套餐设置，不扣用户的钱，不产生邀请返利。手动分配不受套餐「限购」的限制，但分配的会算进用户自己购买时的次数。套餐会升级分组时，到期前再分配一次（续期）也可以：几个订阅全部到期后，用户才回到原来的分组。停用的套餐用户看不到、买不了，仍然可以手动分配，适合只由你发放的套餐。
 
 **升级与回滚：** 不改数据库。回滚到旧版本后没有这个开关，又可以用余额购买，那时要到每个套餐里关掉「允许余额兑换」。
+
+## 三十九、页面一直转圈、刷新一下就好
+
+**原因：** 网页的一次读取要经过「浏览器 → 服务器 → 数据库」。其中一条连接丢包或卡住时，这次读取要等几秒到几十秒，而新发的请求马上就有结果，所以手动刷新就好了。数据库用公网地址时最常见：读数据多的查询会遇到，重启后各种缓存是空的，更容易遇到。
+
+**程序现在怎么做：**
+
+- 浏览器：各个列表和基本信息的读取（API 密钥、使用日志、渠道、用户、钱包、订阅、空回退款记录、模型广场、个人信息、系统状态）5 秒没有结果就自动再发一次，先回来的算数，另一次取消。只重发一次，只用于不改数据的读取；保存、支付、渠道测试、日志统计和导出不重发。真的很慢的查询因此可能多执行一次；
+- 模型广场的价格：每分钟或渠道、价格有改动时重新读取。以前读取卡住时所有访客一起等，现在最多等 3 秒，先用上一份（不超过 10 分钟），读完后换成新的。计费不用这份列表，不受影响。渠道改动也不再等正在进行的读取；
+- 状态条见第三十节「数据库连接偶尔卡住时」。
+
+**根本的解决办法：** 服务器和数据库在同一个云、同一个地区、同一个私有网络时，把 `SQL_DSN` 里的地址改成数据库的内网地址。不在同一个云的服务器只能走公网，程序只能减少影响。
+
+**怎么看是不是这个原因：** 日志里同一时间只有个别查询很慢（`SLOW SQL`，几秒到几十秒），其他查询正常，就是连接卡住；所有查询一起变慢，是数据库太忙。
+
+**升级与回滚：** 不改数据库，没有新设置。

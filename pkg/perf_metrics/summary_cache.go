@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 
-	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
@@ -38,6 +37,19 @@ const (
 	summaryCacheMaxTTL     = 5 * time.Minute
 )
 
+// One connection to a remote database can hang for tens of seconds while
+// others answer at once, so no visitor waits for a single reading:
+//   - a summary past its time still answers for summaryStaleTTL when the
+//     reading that replaces it takes longer than summaryStaleWait;
+//   - without one to show, as after a restart, a reading that has no answer
+//     after summarySecondReadAfter is tried once more, on another connection,
+//     and the first answer counts.
+const (
+	summaryStaleTTL        = 10 * time.Minute
+	summaryStaleWait       = 2 * time.Second
+	summarySecondReadAfter = 3 * time.Second
+)
+
 // summaryCacheMaxEntries bounds the memory held: a summary of 200 models with
 // 72 status points each takes about 250 KB, so about 16 MB.
 const summaryCacheMaxEntries = 64
@@ -59,14 +71,21 @@ type summaryCacheEntry struct {
 	stored    uint64 // the order entries were stored in
 }
 
+// summaryReading is one reading of a summary, shared by every request that
+// arrives before it ends.
+type summaryReading struct {
+	began  time.Time
+	done   chan struct{} // closed once result and err are set
+	result SummaryAllResult
+	err    error
+}
+
 var (
 	summaryCacheMu     sync.Mutex
 	summaryCache       = map[summaryCacheKey]summaryCacheEntry{}
 	summaryCacheStores uint64
-	// summaryCacheGeneration counts the times ClearSummaryCache ran. A reading
-	// keeps its result only if no clear ran since it began.
-	summaryCacheGeneration uint64
-	summaryCacheReads      singleflight.Group
+	// summaryReadings are the readings under way whose result will be kept.
+	summaryReadings = map[summaryCacheKey]*summaryReading{}
 	// summaryCacheNow is the cache's clock; tests move it.
 	summaryCacheNow = time.Now
 )
@@ -80,9 +99,10 @@ var (
 // groups (in any order) while the same bucket size and status window are
 // configured, whatever hours and models they ask for; requests with other
 // allowed groups never share one. Requests that arrive while it is being
-// read wait for that reading, unless ClearSummaryCache ran since it began. A
-// failed reading is not kept. The result is shared: callers must not change
-// it.
+// read share that reading, unless ClearSummaryCache ran since it began; they
+// wait for it only as long as summaryStaleWait when an earlier summary is
+// left. A failed reading is not kept. The result is shared: callers must not
+// change it.
 func QuerySummaryAllCached(_ int, groups []string, recentModels ...string) (SummaryAllResult, error) {
 	if len(recentModels) > MaxRecentModels {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
@@ -106,44 +126,81 @@ func cachedStatusSummary(groups []string) (SummaryAllResult, error) {
 		return queryStatusSummary(time.Now(), groups, bucketSeconds, windowHours)
 	}
 	key := newSummaryCacheKey(model.DB, bucketSeconds, windowHours, groups)
-	if result, ok := cachedSummary(key); ok {
-		return result, nil
-	}
+	now := summaryCacheNow()
 	summaryCacheMu.Lock()
-	generation := summaryCacheGeneration
-	summaryCacheMu.Unlock()
-	// The generation is part of the flight, so a request made after a clear
-	// never waits for a reading that began before it.
-	flight := fmt.Sprintf("%p|%d|%d|%d|%s", key.db, generation, key.bucketSeconds, key.windowHours, key.groups)
-	value, err, _ := summaryCacheReads.Do(flight, func() (any, error) {
-		// A reading that ended after the check above has kept its result.
-		if result, ok := cachedSummary(key); ok {
-			return result, nil
-		}
-		began := summaryCacheNow()
-		result, err := queryStatusSummary(time.Now(), groups, key.bucketSeconds, key.windowHours)
-		if err != nil {
-			return nil, err
-		}
-		ended := summaryCacheNow()
-		ttl := min(max(summaryCacheTTL, summaryCacheReadFactor*ended.Sub(began)), summaryCacheMaxTTL)
-		storeSummary(key, generation, summaryCacheEntry{result: result, expiresAt: ended.Add(ttl)})
-		return result, nil
-	})
-	if err != nil {
-		return SummaryAllResult{}, err
+	entry, kept := summaryCache[key]
+	if kept && now.Before(entry.expiresAt) {
+		summaryCacheMu.Unlock()
+		return entry.result, nil
 	}
-	return value.(SummaryAllResult), nil
+	reading := summaryReadings[key]
+	if reading == nil {
+		reading = &summaryReading{began: time.Now(), done: make(chan struct{})}
+		summaryReadings[key] = reading
+		go reading.run(key, groups)
+	}
+	summaryCacheMu.Unlock()
+	if !kept || !now.Before(entry.expiresAt.Add(summaryStaleTTL)) {
+		<-reading.done
+		return reading.result, reading.err
+	}
+	select {
+	case <-reading.done:
+		if reading.err == nil {
+			return reading.result, nil
+		}
+	case <-time.After(summaryStaleWait - time.Since(reading.began)):
+	}
+	return entry.result, nil
 }
 
-func cachedSummary(key summaryCacheKey) (SummaryAllResult, bool) {
-	summaryCacheMu.Lock()
-	entry, ok := summaryCache[key]
-	summaryCacheMu.Unlock()
-	if !ok || !summaryCacheNow().Before(entry.expiresAt) {
-		return SummaryAllResult{}, false
+// run reads the summary, a second time in parallel when the first attempt
+// hangs, and keeps it unless ClearSummaryCache dropped this reading.
+func (reading *summaryReading) run(key summaryCacheKey, groups []string) {
+	attempts := make(chan summaryAttempt, 2)
+	go readStatusSummary(key, groups, summaryCacheNow(), attempts)
+	var attempt summaryAttempt
+	select {
+	case attempt = <-attempts:
+	case <-time.After(summarySecondReadAfter):
+		go readStatusSummary(key, groups, summaryCacheNow(), attempts)
+		if attempt = <-attempts; attempt.err != nil {
+			attempt = <-attempts
+		}
 	}
-	return entry.result, true
+	reading.result, reading.err = attempt.result, attempt.err
+
+	summaryCacheMu.Lock()
+	defer summaryCacheMu.Unlock()
+	defer close(reading.done)
+	if summaryReadings[key] != reading {
+		return
+	}
+	delete(summaryReadings, key)
+	if attempt.err == nil {
+		ended := summaryCacheNow()
+		ttl := min(max(summaryCacheTTL, summaryCacheReadFactor*ended.Sub(attempt.began)), summaryCacheMaxTTL)
+		storeSummary(key, summaryCacheEntry{result: attempt.result, expiresAt: ended.Add(ttl)})
+	}
+}
+
+type summaryAttempt struct {
+	began  time.Time // by the cache's clock
+	result SummaryAllResult
+	err    error
+}
+
+// readStatusSummary sends one reading's outcome to attempts. It runs outside
+// any request, so a panic becomes an error instead of ending the process.
+func readStatusSummary(key summaryCacheKey, groups []string, began time.Time, attempts chan<- summaryAttempt) {
+	attempt := summaryAttempt{began: began}
+	defer func() {
+		if cause := recover(); cause != nil {
+			attempt.err = fmt.Errorf("panic: %v", cause)
+		}
+		attempts <- attempt
+	}()
+	attempt.result, attempt.err = queryStatusSummary(time.Now(), groups, key.bucketSeconds, key.windowHours)
 }
 
 // ClearSummaryCache drops every summary this node keeps, and the result of
@@ -152,8 +209,8 @@ func cachedSummary(key summaryCacheKey) (SummaryAllResult, bool) {
 func ClearSummaryCache() {
 	summaryCacheMu.Lock()
 	defer summaryCacheMu.Unlock()
-	summaryCacheGeneration++
 	clear(summaryCache)
+	clear(summaryReadings)
 }
 
 func newSummaryCacheKey(db *gorm.DB, bucketSeconds int64, windowHours int, groups []string) summaryCacheKey {
@@ -180,17 +237,11 @@ func encodeSummaryCacheNames(names []string) string {
 	return encoded.String()
 }
 
-// storeSummary keeps entry, read in generation, unless the cache was
-// cleared since.
-func storeSummary(key summaryCacheKey, generation uint64, entry summaryCacheEntry) {
+// storeSummary keeps entry; the caller holds summaryCacheMu.
+func storeSummary(key summaryCacheKey, entry summaryCacheEntry) {
 	now := summaryCacheNow()
-	summaryCacheMu.Lock()
-	defer summaryCacheMu.Unlock()
-	if generation != summaryCacheGeneration {
-		return
-	}
 	for cached, value := range summaryCache {
-		if !now.Before(value.expiresAt) {
+		if !now.Before(value.expiresAt.Add(summaryStaleTTL)) {
 			delete(summaryCache, cached)
 		}
 	}

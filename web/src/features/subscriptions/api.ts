@@ -208,19 +208,25 @@ export async function paySubscriptionEpay(
 export async function getSelfSubscriptions(): Promise<
   ApiResponse<UserSubscriptionRecord[]>
 > {
-  const res = await api.get('/api/subscription/self')
+  const res = await api.get('/api/subscription/self', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
 export async function getSelfSubscriptionFull(): Promise<
   ApiResponse<SelfSubscriptionData>
 > {
-  const res = await api.get('/api/subscription/self')
+  const res = await api.get('/api/subscription/self', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
 export async function getPublicPlans(): Promise<ApiResponse<PlanRecord[]>> {
-  const res = await api.get('/api/subscription/plans')
+  const res = await api.get('/api/subscription/plans', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 

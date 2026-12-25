@@ -37,7 +37,9 @@ export async function getApiKeys(
   params: GetApiKeysParams = {}
 ): Promise<GetApiKeysResponse> {
   const { p = 1, size = 10 } = params
-  const res = await api.get(`/api/token/?p=${p}&size=${size}`)
+  const res = await api.get(`/api/token/?p=${p}&size=${size}`, {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -51,7 +53,9 @@ export async function searchApiKeys(
   if (token) queryParams.set('token', token)
   if (p != null) queryParams.set('p', String(p))
   if (size != null) queryParams.set('size', String(size))
-  const res = await api.get(`/api/token/search?${queryParams.toString()}`)
+  const res = await api.get(`/api/token/search?${queryParams.toString()}`, {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 
@@ -65,7 +69,9 @@ export async function getApiKey(id: number): Promise<ApiResponse<ApiKey>> {
 export async function getTokenAutoGroups(): Promise<
   ApiResponse<TokenAutoGroupsConfig>
 > {
-  const res = await api.get('/api/token/auto-groups')
+  const res = await api.get('/api/token/auto-groups', {
+    askAgainWhenSlow: true,
+  })
   return res.data
 }
 

@@ -1839,12 +1839,59 @@ func TestQuerySummaryAllCachedKeepsSlowReadings(t *testing.T) {
 	}
 }
 
+// hangingLogger holds back some statements, by their number, until their
+// channel is closed, like a connection that hangs.
+type hangingLogger struct {
+	*statementCounter
+	hanging map[int64]chan struct{}
+}
+
+func (l *hangingLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+
+func (l *hangingLogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	l.statementCounter.Trace(ctx, begin, fc, err)
+	if release, ok := l.hanging[l.statements.Load()]; ok {
+		<-release
+	}
+}
+
+// TestQuerySummaryAllCachedOutlastsAHangingReading: a reading that hangs
+// keeps no request waiting. Without an earlier summary the second attempt
+// answers, and the time the first one hung does not make the summary be kept
+// longer; with one, that summary answers.
+func TestQuerySummaryAllCachedOutlastsAHangingReading(t *testing.T) {
+	usePerfTestDatabase(t, "sqlite", "")
+	seedSummaryCacheRows(t)
+	counter, clock := useSummaryCache(t)
+	hanging := map[int64]chan struct{}{1: make(chan struct{}), 3: make(chan struct{})}
+	model.DB = model.DB.Session(&gorm.Session{Logger: &hangingLogger{statementCounter: counter, hanging: hanging}})
+
+	first, err := QuerySummaryAllCached(6, nil)
+	require.NoError(t, err)
+	require.Len(t, first.Models, 2)
+	require.Equal(t, int64(2), counter.statements.Load())
+	close(hanging[1])
+
+	*clock = clock.Add(summaryCacheTTL)
+	Record(Sample{Model: "chat", Group: "default", LatencyMs: 100, Success: true})
+	stale, err := QuerySummaryAllCached(6, nil)
+	require.NoError(t, err)
+	require.Equal(t, first, stale)
+	require.Equal(t, int64(3), counter.statements.Load(), "read again after its usual time")
+	close(hanging[3])
+	require.Eventually(t, func() bool {
+		result, err := QuerySummaryAllCached(6, nil)
+		return err == nil && result.Models[0].RequestCount == 9
+	}, 10*time.Second, 10*time.Millisecond, "the reading that hung is kept once it ends")
+}
+
 // TestQuerySummaryAllCachedKeepsNoFailure: rejected and failed requests are
-// answered as QuerySummaryAll answers them, and not kept.
+// answered as QuerySummaryAll answers them, and not kept; an earlier summary
+// answers in place of a failure for a while.
 func TestQuerySummaryAllCachedKeepsNoFailure(t *testing.T) {
 	usePerfTestDatabase(t, "sqlite", "")
 	seedSummaryCacheRows(t)
-	useSummaryCache(t)
+	_, clock := useSummaryCache(t)
 
 	_, err := QuerySummaryAllCached(24, nil, make([]string, MaxRecentModels+1)...)
 	require.EqualError(t, err, "Invalid parameters")
@@ -1856,6 +1903,15 @@ func TestQuerySummaryAllCachedKeepsNoFailure(t *testing.T) {
 	result, err := QuerySummaryAllCached(24, nil, "chat")
 	require.NoError(t, err)
 	require.Len(t, result.Models, 2)
+
+	require.NoError(t, model.DB.Migrator().RenameTable("perf_metrics", "perf_metrics_away"))
+	*clock = clock.Add(summaryCacheTTL)
+	stale, err := QuerySummaryAllCached(24, nil, "chat")
+	require.NoError(t, err)
+	require.Equal(t, result, stale)
+	*clock = clock.Add(summaryStaleTTL)
+	_, err = QuerySummaryAllCached(24, nil, "chat")
+	require.Error(t, err)
 }
 
 // TestQuerySummaryAllCachedReadsOnceForConcurrentRequests: requests arriving

@@ -128,12 +128,15 @@ it('searches only the selected user group and lists all users again after the fi
   const { get, router } = await renderUsers()
   expect(get).toHaveBeenCalledWith('/api/user/', {
     params: { p: 1, page_size: 20 },
+    askAgainWhenSlow: true,
   })
 
   await user.click(getGroupFilterTrigger())
   await user.click(await screen.findByRole('option', { name: /^premium/ }))
 
-  await waitFor(() => expect(get).toHaveBeenLastCalledWith(premiumSearchUrl))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith(premiumSearchUrl, expect.anything())
+  )
   expect(router.state.location.search).toMatchObject({ group: ['premium'] })
   expect(getGroupFilterTrigger()).toHaveTextContent('premium')
 
@@ -142,6 +145,7 @@ it('searches only the selected user group and lists all users again after the fi
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/user/', {
       params: { p: 1, page_size: 20 },
+      askAgainWhenSlow: true,
     })
   )
   expect(router.state.location.search).not.toHaveProperty('group')
@@ -150,7 +154,7 @@ it('searches only the selected user group and lists all users again after the fi
 it('restores the user group filter from the page URL on load', async () => {
   const { get } = await renderUsers('/users/?group=%5B%22premium%22%5D')
 
-  expect(get).toHaveBeenCalledWith(premiumSearchUrl)
+  expect(get).toHaveBeenCalledWith(premiumSearchUrl, expect.anything())
   expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
   expect(getGroupFilterTrigger()).toHaveTextContent('premium')
 })
@@ -164,7 +168,7 @@ it.each([
 ])('restores the inviter filter from %s on load', async (_source, entry) => {
   const { get } = await renderUsers(entry)
 
-  expect(get).toHaveBeenCalledWith(inviterSearchUrl(42))
+  expect(get).toHaveBeenCalledWith(inviterSearchUrl(42), expect.anything())
   expect(get).not.toHaveBeenCalledWith('/api/user/', expect.anything())
   expect(
     screen.getByRole('textbox', { name: 'Filter by inviter ID...' })
@@ -180,7 +184,10 @@ it('searches by a typed inviter ID and lists all users again after it is cleared
 
   expect(input).toHaveValue('42')
   await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith(inviterSearchUrl(42))
+    expect(get).toHaveBeenLastCalledWith(
+      inviterSearchUrl(42),
+      expect.anything()
+    )
   )
   expect(router.state.location.search).toMatchObject({ inviter: '42' })
 
@@ -189,6 +196,7 @@ it('searches by a typed inviter ID and lists all users again after it is cleared
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/user/', {
       params: { p: 1, page_size: 20 },
+      askAgainWhenSlow: true,
     })
   )
   expect(router.state.location.search).not.toHaveProperty('inviter')
@@ -204,7 +212,10 @@ it('searches by the ID that a typed inviter ID with leading zeros names and drop
   expect(input).toHaveValue('042')
   expect(input).toHaveAttribute('aria-invalid', 'false')
   await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith(inviterSearchUrl(42))
+    expect(get).toHaveBeenLastCalledWith(
+      inviterSearchUrl(42),
+      expect.anything()
+    )
   )
 
   await user.tab()
@@ -227,7 +238,10 @@ it('keeps the other digits when the first digit of an inviter ID is retyped', as
 
   expect(input).toHaveValue('2005')
   await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith(inviterSearchUrl(2005))
+    expect(get).toHaveBeenLastCalledWith(
+      inviterSearchUrl(2005),
+      expect.anything()
+    )
   )
   expect(router.state.location.search).toMatchObject({ inviter: '2005' })
 })
@@ -249,14 +263,20 @@ it('marks an inviter ID above 2147483647 invalid and keeps listing every user', 
       inviter: '2147483648',
     })
   )
-  expect(get).not.toHaveBeenCalledWith(expect.stringContaining('inviter_id'))
+  expect(get).not.toHaveBeenCalledWith(
+    expect.stringContaining('inviter_id'),
+    expect.anything()
+  )
 
   await user.type(input, '{Backspace}')
 
   expect(input).toHaveAttribute('aria-invalid', 'false')
   expect(screen.queryByText('Invalid user ID')).not.toBeInTheDocument()
   await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith(inviterSearchUrl(214748364))
+    expect(get).toHaveBeenLastCalledWith(
+      inviterSearchUrl(214748364),
+      expect.anything()
+    )
   )
 })
 
@@ -271,8 +291,12 @@ it('marks an inviter ID from the page URL that names no user invalid and lists e
   expect(input).toHaveAccessibleDescription('Invalid user ID')
   expect(get).toHaveBeenCalledWith('/api/user/', {
     params: { p: 1, page_size: 20 },
+    askAgainWhenSlow: true,
   })
-  expect(get).not.toHaveBeenCalledWith(expect.stringContaining('inviter_id'))
+  expect(get).not.toHaveBeenCalledWith(
+    expect.stringContaining('inviter_id'),
+    expect.anything()
+  )
 })
 
 it.each([
@@ -287,7 +311,10 @@ it.each([
     await user.click(screen.getByRole('button', { name: linkName }))
 
     await waitFor(() =>
-      expect(get).toHaveBeenLastCalledWith(inviterSearchUrl(inviterId))
+      expect(get).toHaveBeenLastCalledWith(
+        inviterSearchUrl(inviterId),
+        expect.anything()
+      )
     )
     expect(router.state.location.search).toMatchObject({
       inviter: String(inviterId),
@@ -304,7 +331,10 @@ it('reset clears an inviter filter set from the table', async () => {
   const { get, router } = await renderUsers()
   await user.click(screen.getByRole('button', { name: 'Inviter ID: 42' }))
   await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith(inviterSearchUrl(42))
+    expect(get).toHaveBeenLastCalledWith(
+      inviterSearchUrl(42),
+      expect.anything()
+    )
   )
 
   await user.click(screen.getByRole('button', { name: 'Reset' }))
@@ -312,6 +342,7 @@ it('reset clears an inviter filter set from the table', async () => {
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/user/', {
       params: { p: 1, page_size: 20 },
+      askAgainWhenSlow: true,
     })
   )
   expect(router.state.location.search).not.toHaveProperty('inviter')

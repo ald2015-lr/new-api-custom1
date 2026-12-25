@@ -31,6 +31,9 @@ const PERF_SUMMARY_HOURS = 6
 /** The status bars follow new traffic and probes while the page is open. */
 const PERF_SUMMARY_REFRESH_MS = 60 * 1000
 
+/** While there is nothing to show, as when the server restarts. */
+const PERF_SUMMARY_FIRST_RETRY_MS = 10 * 1000
+
 /**
  * How long the summary stays in memory after the square is left: coming
  * back shows the last strips at once and refreshes them in place.
@@ -49,7 +52,11 @@ export function useModelSquarePerfSummary(enabled: boolean) {
       requireServerSuccess(await getPerfMetricsSummary(PERF_SUMMARY_HOURS)),
     enabled,
     staleTime: PERF_SUMMARY_REFRESH_MS,
-    refetchInterval: PERF_SUMMARY_REFRESH_MS,
+    refetchInterval: (query) =>
+      query.state.data ? PERF_SUMMARY_REFRESH_MS : PERF_SUMMARY_FIRST_RETRY_MS,
+    // A hidden tab does not refresh; coming back to it must not show old bars
+    // for up to another minute.
+    refetchOnWindowFocus: true,
     gcTime: PERF_SUMMARY_GC_MS,
     retry: false,
     // A background refresh that fails keeps the bars it had, and badges

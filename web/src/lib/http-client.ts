@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import axios, {
   CanceledError,
   type AxiosRequestConfig,
+  type AxiosResponse,
   type InternalAxiosRequestConfig,
 } from 'axios'
 import { t } from 'i18next'
@@ -47,6 +48,12 @@ declare module 'axios' {
     skipBusinessError?: boolean
     skipErrorHandler?: boolean
     disableDuplicate?: boolean
+    /**
+     * For a GET that changes nothing: without an answer after
+     * `SLOW_READ_MS` it is sent once more, and the first answer counts. Leave
+     * it out for reads that are slow because they are heavy.
+     */
+    askAgainWhenSlow?: boolean
     skipAuthRefresh?: boolean
     authRetry?: boolean
     acceptAuthRotation?: boolean
@@ -69,8 +76,47 @@ export const api = axios.create({
   },
 })
 
+/**
+ * How long a page's read may stay without an answer before it is sent again.
+ * One lost connection, between the browser and the server or behind it, can
+ * hold a request for half a minute while a new one is answered at once.
+ */
+export const SLOW_READ_MS = 5_000
+
 const inFlightGet = new Map<string, Promise<unknown>>()
-const originalGet = api.get.bind(api)
+const plainGet = api.get.bind(api)
+
+/** Settles with the first answer, or with the last failure when none came. */
+function getAskingAgain(
+  url: string,
+  config: ApiRequestConfig
+): Promise<AxiosResponse> {
+  return new Promise((resolve, reject) => {
+    const answered = new AbortController()
+    let pending = 0
+    const ask = async () => {
+      pending += 1
+      try {
+        resolve(await plainGet(url, { ...config, signal: answered.signal }))
+        clearTimeout(timer)
+        answered.abort()
+      } catch (error) {
+        pending -= 1
+        if (pending > 0) return
+        clearTimeout(timer)
+        reject(error)
+      }
+    }
+    const timer = setTimeout(ask, SLOW_READ_MS)
+    void ask()
+  })
+}
+
+function originalGet(url: string, config: ApiRequestConfig) {
+  return config.askAgainWhenSlow
+    ? getAskingAgain(url, config)
+    : plainGet(url, config)
+}
 
 api.get = ((url: string, config: ApiRequestConfig = {}) => {
   if (config.disableDuplicate) return originalGet(url, config)

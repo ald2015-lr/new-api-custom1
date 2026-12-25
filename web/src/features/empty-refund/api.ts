@@ -35,7 +35,8 @@ type ApiResponse<T> = { success: boolean; message: string; data: T }
 /** The user's limits and what they got back so far. */
 export async function getRefundSummary(): Promise<RefundSummary> {
   const res = await api.get<ApiResponse<RefundSummary>>(
-    '/api/user/empty_refund'
+    '/api/user/empty_refund',
+    { askAgainWhenSlow: true }
   )
   return requireServerSuccess(res.data).data
 }
@@ -70,7 +71,7 @@ export async function listOwnRefunds(
 ): Promise<RefundPage<RefundRecord>> {
   const res = await api.get<ApiResponse<RefundPage<RefundRecord>>>(
     '/api/user/empty_refund/history',
-    { params: { p: page, page_size: pageSize } }
+    { params: { p: page, page_size: pageSize }, askAgainWhenSlow: true }
   )
   return requireServerSuccess(res.data).data
 }
