@@ -82,7 +82,7 @@ export const api = axios.create({
  * One lost connection, between the browser and the server or behind it, can
  * hold a request for half a minute while a new one is answered at once.
  */
-export const SLOW_READ_MS = 5_000
+export const SLOW_READ_MS = 3_000
 
 const inFlightGet = new Map<string, Promise<unknown>>()
 const plainGet = api.get.bind(api)

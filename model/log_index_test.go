@@ -22,23 +22,34 @@ func TestBuildLargeLogIndexes(t *testing.T) {
 			previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
 			LOG_DB = db
 			common.SetLogDatabaseType(common.DatabaseType(dialect))
+			initCol()
 			t.Cleanup(func() {
 				LOG_DB = previousLogDB
 				common.SetLogDatabaseType(previousLogType)
+				initCol()
 			})
 			progress := func(time.Duration) {}
 
 			// One of them is there, as after a run that was stopped.
 			require.NoError(t, db.Exec("CREATE INDEX idx_logs_time_usage ON logs (created_at)").Error)
-			built, err := BuildLargeLogIndexes(progress)
-			require.NoError(t, err)
-			assert.Equal(t, []string{"idx_logs_user_usage", "idx_logs_user_empty"}, built)
-			for _, index := range largeLogIndexes {
-				assert.True(t, db.Migrator().HasIndex(&Log{}, index.name), index.name)
+			if dialect == "postgres" {
+				// A build that failed leaves an index that is never read.
+				require.NoError(t, db.Exec("INSERT INTO logs (id, request_id) VALUES (1, 'a'), (2, 'a')").Error)
+				require.Error(t, db.Exec("CREATE UNIQUE INDEX CONCURRENTLY idx_logs_user_empty ON logs (request_id)").Error)
+				require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_empty"))
 			}
-			built, err = BuildLargeLogIndexes(progress)
+			plan, err := PlanLargeLogIndexes()
 			require.NoError(t, err)
-			assert.Empty(t, built)
+			assert.Equal(t, []string{"idx_logs_user_empty", "idx_logs_user_usage"}, plan.Missing)
+			var built []string
+			started := func(name string) { built = append(built, name) }
+			require.NoError(t, BuildLargeLogIndexes(started, progress))
+			assert.Equal(t, plan.Missing, built)
+			plan, err = PlanLargeLogIndexes()
+			require.NoError(t, err)
+			assert.Empty(t, plan.Missing)
+			require.NoError(t, BuildLargeLogIndexes(started, progress))
+			assert.Len(t, built, 2, "nothing is built twice")
 
 			require.NoError(t, db.AutoMigrate(&Log{}))
 			assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_usage"), "a start keeps them")

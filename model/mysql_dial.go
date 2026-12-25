@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,10 +31,9 @@ func init() {
 	}).DialContext)
 }
 
-// mysqlDialer opens the connections to MySQL servers. The pool replaces every
-// connection after a minute (SQL_MAX_LIFETIME), so requests keep waiting for new
-// ones: it remembers the addresses of the host, and an attempt that hangs does
-// not hold up the request.
+// mysqlDialer opens the connections to MySQL servers. Requests keep waiting for
+// new ones, because the pool drops idle and old ones: it remembers the addresses
+// of the host, and an attempt that hangs does not hold up the request.
 type mysqlDialer struct {
 	lookup func(ctx context.Context, host string) ([]string, error)
 	dial   func(ctx context.Context, network, address string) (net.Conn, error)
@@ -62,14 +62,23 @@ func (d *mysqlDialer) DialContext(ctx context.Context, address string) (net.Conn
 		if err != nil {
 			return nil, err
 		}
-		return d.dial(ctx, "tcp", net.JoinHostPort(addresses[attempt%len(addresses)], port))
+		var errs []error
+		for i := range addresses {
+			// Each attempt begins with another address.
+			conn, err := d.dial(ctx, "tcp", net.JoinHostPort(addresses[(attempt+i)%len(addresses)], port))
+			if err == nil {
+				return conn, nil
+			}
+			errs = append(errs, err)
+		}
+		return nil, errors.Join(errs...)
 	}, func(conn net.Conn) { _ = conn.Close() })
 }
 
 // resolve returns the addresses of host, with useOld those of an earlier query
 // when there are any.
 func (d *mysqlDialer) resolve(ctx context.Context, host string, useOld bool) ([]string, error) {
-	if net.ParseIP(host) != nil {
+	if host == "" || net.ParseIP(host) != nil {
 		return []string{host}, nil
 	}
 	d.mu.Lock()
@@ -98,6 +107,7 @@ func (d *mysqlDialer) resolve(ctx context.Context, host string, useOld bool) ([]
 	if err != nil {
 		return nil, err
 	}
+	slices.Sort(addresses) // DNS servers rotate them
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.hosts[host] = &mysqlHost{addresses: addresses, resolvedAt: time.Now()}
