@@ -74,6 +74,7 @@ const BILLING_SECTIONS = [
           InviteCommissionPercent: settings.InviteCommissionPercent,
           InviteCommissionCapQuota: settings.InviteCommissionCapQuota,
           InviteCommissionCapScope: settings.InviteCommissionCapScope,
+          InviteCommissionSince: settings.InviteCommissionSince,
           TopUpLink: settings.TopUpLink,
           quota_setting: {
             trust_quota_usd: settings['quota_setting.trust_quota_usd'],

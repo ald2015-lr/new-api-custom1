@@ -194,6 +194,110 @@ func TestInviteCommission(t *testing.T) {
 				assert.Zero(t, getUserAffState(t, inviter.Id).AffHistoryQuota)
 			})
 
+			t.Run("only users who signed up since the start time pay", func(t *testing.T) {
+				const since = 1_798_195_280
+				settings := rate(500)
+				settings.Since = since
+				_, invitee := setup(t, settings)
+				// nil: an account from before users.created_at existed.
+				for _, signedUp := range []any{nil, since - 1, since} {
+					require.NoError(t, DB.Model(&User{}).Where("id = ?", invitee.Id).Update("created_at", signedUp).Error)
+					pay(t, order(t, invitee.Id, 10, nil))
+					want := 0
+					if signedUp == since {
+						want = 1
+					}
+					assert.Len(t, commissions(t), want, "signed up at %v", signedUp)
+				}
+				settings.Since = 0
+				operation_setting.SetInviteCommissionSettings(settings)
+				require.NoError(t, DB.Model(&User{}).Where("id = ?", invitee.Id).Update("created_at", nil).Error)
+				pay(t, order(t, invitee.Id, 10, nil))
+				assert.Len(t, commissions(t), 2, "0 counts all invited users")
+			})
+
+			t.Run("a code that refunds empty responses pays nothing", func(t *testing.T) {
+				_, invitee := setup(t, rate(500))
+				require.NoError(t, DB.Create(&Redemption{Name: "空回退款-someone-12251830", Key: "20000000000000000000000000000002", Status: common.RedemptionCodeStatusEnabled, Quota: 100_000}).Error)
+				_, err := Redeem("20000000000000000000000000000002", invitee.Id)
+				require.NoError(t, err)
+				assert.Empty(t, commissions(t))
+			})
+
+			t.Run("commissions the present rules would not pay are taken back once", func(t *testing.T) {
+				const since = 1_798_195_280
+				inviter, early := setup(t, rate(500))
+				late, refunded := createReserveTestUser(t, 0), createReserveTestUser(t, 0)
+				for _, invitee := range []User{late, refunded} {
+					require.NoError(t, DB.Model(&User{}).Where("id = ?", invitee.Id).Updates(map[string]any{"inviter_id": inviter.Id, "created_at": since}).Error)
+				}
+				require.NoError(t, DB.Model(&User{}).Where("id = ?", early.Id).Update("created_at", nil).Error)
+				pay(t, order(t, early.Id, 10, nil)) // 250,000 back
+				pay(t, order(t, early.Id, 30, nil)) // 750,000 back
+				pay(t, order(t, late.Id, 10, nil))  // 250,000 stays
+				require.NoError(t, DB.Create(&Redemption{Name: "code", Key: "20000000000000000000000000000003", Status: common.RedemptionCodeStatusEnabled, Quota: 2_000_000}).Error)
+				_, err := Redeem("20000000000000000000000000000003", refunded.Id) // 100,000 back
+				require.NoError(t, err)
+				require.NoError(t, DB.Model(&Redemption{}).Where("name = ?", "code").Update("name", "空回退款-someone-12251830").Error)
+				// The inviter has a bonus that expires, moved 1,100,000 to the
+				// wallet, the bonus first, and spent 500,000 of it.
+				grantTestBonus(t, inviter.Id, BonusSourceInviter, 100_000, 30, common.GetTimestamp())
+				require.Equal(t, 1_450_000, getUserAffState(t, inviter.Id).AffQuota)
+				require.NoError(t, (&User{Id: inviter.Id}).TransferAffQuotaToQuota(1_100_000))
+				require.NoError(t, DecreaseUserQuota(inviter.Id, 500_000, true))
+				settings := rate(500)
+				settings.Since = since
+				operation_setting.SetInviteCommissionSettings(settings)
+				want := []InviteCommissionRevocation{{InviterId: inviter.Id, Username: inviter.Username, Count: 3, Quota: 1_100_000, FromInvite: 350_000, FromWallet: 600_000, Uncollected: 150_000, Logs: 3}}
+
+				preview, err := RevokeInviteCommissions(false)
+				require.NoError(t, err)
+				assert.Equal(t, want, preview)
+				assert.Equal(t, 350_000, getUserAffState(t, inviter.Id).AffQuota, "a preview changes nothing")
+				assert.EqualValues(t, 4, topUpLogs(t, inviter.Id, "Commission from"))
+
+				done, err := RevokeInviteCommissions(true)
+				require.NoError(t, err)
+				assert.Equal(t, want, done)
+				state := getUserAffState(t, inviter.Id)
+				assert.Equal(t, []int{0, 0, 350_000}, []int{state.AffQuota, state.Quota, state.AffHistoryQuota})
+				assert.EqualValues(t, 1, topUpLogs(t, inviter.Id, "Commission from"), "the log of the commission that stays")
+				earned, err := inviteCommissionEarned(inviter.Id)
+				require.NoError(t, err)
+				assert.EqualValues(t, 250_000, earned)
+
+				again, err := RevokeInviteCommissions(true)
+				require.NoError(t, err)
+				assert.Empty(t, again)
+
+				// Usage a running server had not booked yet arrives: what was
+				// taken too much goes back.
+				require.NoError(t, DecreaseUserQuota(inviter.Id, 200_000, true))
+				require.NoError(t, ReturnOverdrawnInviteCommissions(done))
+				assert.Zero(t, getUserAffState(t, inviter.Id).Quota)
+				assert.Equal(t, []int64{400_000, 350_000}, []int64{done[0].FromWallet, done[0].Uncollected})
+				require.NoError(t, ReturnOverdrawnInviteCommissions(done))
+				assert.Zero(t, getUserAffState(t, inviter.Id).Quota)
+			})
+
+			t.Run("a take-back that stopped after the logs goes on, also for deleted accounts", func(t *testing.T) {
+				inviter, early := setup(t, rate(500))
+				pay(t, order(t, early.Id, 10, nil))
+				pay(t, order(t, early.Id, 10, nil))
+				require.NoError(t, DB.Unscoped().Delete(&User{}, early.Id).Error)
+				settings := rate(500)
+				settings.Since = common.GetTimestamp() + 60
+				operation_setting.SetInviteCommissionSettings(settings)
+				var first Log
+				require.NoError(t, LOG_DB.Where("user_id = ? AND type = ?", inviter.Id, LogTypeTopup).Order("id").First(&first).Error)
+				require.NoError(t, LOG_DB.Where("id = ?", first.Id).Delete(&Log{}).Error)
+
+				revocations, err := RevokeInviteCommissions(true)
+				require.NoError(t, err)
+				assert.Equal(t, []InviteCommissionRevocation{{InviterId: inviter.Id, Username: inviter.Username, Count: 2, Quota: 500_000, FromInvite: 500_000, Logs: 1, LogsMissing: 1}}, revocations)
+				assert.Zero(t, topUpLogs(t, inviter.Id, "Commission from"))
+			})
+
 			for _, tc := range []struct {
 				scope string
 				want  []int64 // two top-ups of the first invitee, then one of the second

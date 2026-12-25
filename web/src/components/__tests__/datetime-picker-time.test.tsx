@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, test, vi } from 'vitest'
 
 import { DateTimePicker } from '../datetime-picker'
@@ -71,4 +71,16 @@ test('keeps the current time when the time field is emptied', () => {
   fireEvent.change(field, { target: { value: '' } })
   expect(onChange).not.toHaveBeenCalled()
   expect(field).toHaveValue('20:30:45')
+})
+
+test('keeps the date when the selected day is clicked again', async () => {
+  const onChange = vi.fn()
+  const value = new Date(2026, 9, 11, 20, 30, 45)
+  render(<DateTimePicker value={value} onChange={onChange} />)
+  fireEvent.click(screen.getByRole('button', { name: '2026-10-11' }))
+  const calendar = await screen.findByRole('dialog')
+  fireEvent.click(within(calendar).getByRole('button', { name: /11/ }))
+  expect(onChange).toHaveBeenCalledTimes(1)
+  expect(onChange).toHaveBeenCalledWith(value)
+  expect(screen.getByRole('button', { name: '2026-10-11' })).toBeVisible()
 })

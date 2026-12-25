@@ -93,20 +93,14 @@ export function DateTimePicker({
     }
   }, [value])
 
-  const handleDateSelect = (selectedDate: Date | undefined) => {
-    if (selectedDate) {
-      const [hours, minutes, seconds = 0] = time.split(':').map(Number)
-      const newDate = new Date(selectedDate)
-      newDate.setHours(hours, minutes, seconds, 0)
-      setDate(newDate)
-      setMonth(newDate)
-      onChange?.(newDate)
-      setOpen(false)
-    } else {
-      setDate(undefined)
-      setMonth(undefined)
-      onChange?.(undefined)
-    }
+  const handleDateSelect = (selectedDate: Date) => {
+    const [hours, minutes, seconds = 0] = time.split(':').map(Number)
+    const newDate = new Date(selectedDate)
+    newDate.setHours(hours, minutes, seconds, 0)
+    setDate(newDate)
+    setMonth(newDate)
+    onChange?.(newDate)
+    setOpen(false)
   }
 
   const handleTimeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -163,6 +157,8 @@ export function DateTimePicker({
         <PopoverContent className='w-auto overflow-hidden p-0' align='start'>
           <Calendar
             mode='single'
+            // A click on the selected day keeps it; only the button clears.
+            required
             selected={date}
             month={month}
             onMonthChange={setMonth}

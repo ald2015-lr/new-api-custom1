@@ -268,7 +268,7 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 	assert.Equal(t, "https://pay.example/notify", value)
 }
 
-// The commission's rate, cap and cap scope are saved together or not at all,
+// The commission's rate, cap, cap scope and start time are saved together or not at all,
 // need billing:write like the other rewards, and a rate needs the confirmed
 // compliance terms.
 func TestUpdateInviteCommissionOptions(t *testing.T) {
@@ -280,10 +280,10 @@ func TestUpdateInviteCommissionOptions(t *testing.T) {
 	put := func(options string, userID int) string {
 		return optionRequest(UpdateInviteCommissionOptions, http.MethodPut, "/api/option/invite_commission", `{"options":`+options+`}`, userID, common.RoleAdminUser).Body.String()
 	}
-	defaults := operation_setting.InviteCommissionSettings{RateBp: 500, CapScope: operation_setting.InviteCommissionCapPerRecharge}
+	defaults := operation_setting.InviteCommissionSettings{RateBp: 500, CapScope: operation_setting.InviteCommissionCapPerRecharge, Since: operation_setting.InviteCommissionDefaultSince}
 	require.Equal(t, defaults, operation_setting.GetInviteCommissionSettings())
 
-	all := `{"InviteCommissionPercent":7.25,"InviteCommissionCapQuota":500000,"InviteCommissionCapScope":"invitee"}`
+	all := `{"InviteCommissionPercent":7.25,"InviteCommissionCapQuota":500000,"InviteCommissionCapScope":"invitee","InviteCommissionSince":1798195280}`
 	assert.Contains(t, put(all, optionTestDeputy), `"message_key":"Unauthorized, insufficient privileges"`)
 	assert.Contains(t, put(`{"InviteCommissionPercent":50,"InviteCommissionCapQuota":-1}`, optionTestAdmin), `"message_key":"Commission cap must be an integer between 0 and {{max}}"`)
 	payment.ComplianceConfirmed = false
@@ -293,9 +293,9 @@ func TestUpdateInviteCommissionOptions(t *testing.T) {
 	assert.Contains(t, put(`{"InviteCommissionPercent":0}`, optionTestAdmin), `"success":true`, "turning it off needs no confirmation")
 	payment.ComplianceConfirmed = true
 	assert.Contains(t, put(all, optionTestAdmin), `"success":true`)
-	assert.Equal(t, operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 500_000, CapScope: operation_setting.InviteCommissionCapPerInvitee}, operation_setting.GetInviteCommissionSettings())
+	assert.Equal(t, operation_setting.InviteCommissionSettings{RateBp: 725, CapQuota: 500_000, CapScope: operation_setting.InviteCommissionCapPerInvitee, Since: 1798195280}, operation_setting.GetInviteCommissionSettings())
 	listed := listedOptions(t, optionTestAdmin, common.RoleAdminUser)
-	assert.Equal(t, []string{"7.25", "500000", "invitee"}, []string{listed["InviteCommissionPercent"], listed["InviteCommissionCapQuota"], listed["InviteCommissionCapScope"]})
+	assert.Equal(t, []string{"7.25", "500000", "invitee", "1798195280"}, []string{listed["InviteCommissionPercent"], listed["InviteCommissionCapQuota"], listed["InviteCommissionCapScope"], listed["InviteCommissionSince"]})
 }
 
 // Saving top-up promotions assigns the ids of new activities and offers and

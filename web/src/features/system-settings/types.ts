@@ -400,6 +400,8 @@ export type BillingSettings = {
   InviteCommissionPercent: number
   InviteCommissionCapQuota: number
   InviteCommissionCapScope: 'recharge' | 'invitee' | 'inviter'
+  /** Unix time; users who signed up before it pay no commission; 0 = all pay */
+  InviteCommissionSince: number
   TopUpLink: string
   'quota_setting.enable_free_model_pre_consume': boolean
   'quota_setting.trust_quota_usd': number

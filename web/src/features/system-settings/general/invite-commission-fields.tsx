@@ -16,9 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { Control } from 'react-hook-form'
+import { useMemo } from 'react'
+import { useWatch, type Control } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
+import { DateTimePicker } from '@/components/datetime-picker'
 import {
   FormControl,
   FormDescription,
@@ -37,6 +39,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { formatQuota } from '@/lib/format'
+import { dateToUnixTimestamp, getLocalTimeZoneLabel } from '@/lib/time'
 
 import { clearableNumberChange } from '../utils/numeric-field'
 import type { QuotaFormValues } from './quota-settings-section'
@@ -46,6 +49,15 @@ export function InviteCommissionFields(props: {
   control: Control<QuotaFormValues>
 }) {
   const { t } = useTranslation()
+  const since = useWatch({
+    control: props.control,
+    name: 'InviteCommissionSince',
+  })
+  // One Date per time: the picker shows its value again whenever it changes.
+  const sinceDate = useMemo(
+    () => (since > 0 ? new Date(since * 1000) : undefined),
+    [since]
+  )
   const scopes = [
     { value: 'recharge', label: t('Each recharge') },
     { value: 'invitee', label: t('All commissions from one invited user') },
@@ -136,6 +148,35 @@ export function InviteCommissionFields(props: {
                 </SelectGroup>
               </SelectContent>
             </Select>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+
+      <FormField
+        control={props.control}
+        name='InviteCommissionSince'
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{t('Only count users who signed up since')}</FormLabel>
+            <FormControl>
+              <DateTimePicker
+                label={t('Only count users who signed up since')}
+                value={sinceDate}
+                onChange={(date) =>
+                  field.onChange(date ? dateToUnixTimestamp(date) : 0)
+                }
+                placeholder={t('All invited users')}
+              />
+            </FormControl>
+            <FormDescription>
+              {t(
+                'Users who signed up earlier pay their inviter no commission. Clear the time to count all invited users.'
+              )}{' '}
+              {t('Time zone: {{zone}}', {
+                zone: getLocalTimeZoneLabel(sinceDate),
+              })}
+            </FormDescription>
             <FormMessage />
           </FormItem>
         )}

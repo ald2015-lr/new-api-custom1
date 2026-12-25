@@ -15,12 +15,16 @@ const (
 	InviteCommissionStatusGranted = "granted"
 	// InviteCommissionStatusVoid: the inviter's account no longer exists.
 	InviteCommissionStatusVoid = "void"
+	// InviteCommissionStatusRevoked: taken back by RevokeInviteCommissions.
+	InviteCommissionStatusRevoked = "revoked"
 
 	InviteCommissionRefTopUp        = "topup"        // top_ups.id
 	InviteCommissionRefSubscription = "subscription" // subscription_orders.id
 	InviteCommissionRefRedemption   = "redemption"   // redemptions.id
 
 	inviteCommissionBatchSize = 500
+
+	inviteCommissionCappedKey = "The commission cap was reached"
 )
 
 var errInviteCommissionNotPending = errors.New("invite commission is no longer pending")
@@ -56,6 +60,18 @@ func (commission *InviteCommission) uncappedQuota() int64 {
 	return commission.BaseQuota/10000*rateBp + commission.BaseQuota%10000*rateBp/10000
 }
 
+// logMessage is the line of the inviter's log about the commission.
+func (commission *InviteCommission) logMessage(quota int64) *common.Message {
+	key := "Commission from a top-up of an invited user: {{quota}}"
+	switch commission.RefType {
+	case InviteCommissionRefSubscription:
+		key = "Commission from a subscription of an invited user: {{quota}}"
+	case InviteCommissionRefRedemption:
+		key = "Commission from a redemption code of an invited user: {{quota}}"
+	}
+	return common.NewMessage(key, map[string]any{"quota": logger.FormatQuota(int(quota))})
+}
+
 // recordInviteCommissionTx records the pending commission of a recharge worth
 // baseQuota in the transaction that settles it. It is the transaction's last
 // step: its plain read must not come before a settlement's row locks.
@@ -75,7 +91,7 @@ func recordInviteCommissionTx(tx *gorm.DB, inviteeId int, refType string, refId 
 	if err := tx.SavePoint(savepoint).Error; err != nil {
 		return err
 	}
-	err := insertPendingInviteCommission(tx, inviteeId, refType, refId, baseQuota, settings.RateBp)
+	err := insertPendingInviteCommission(tx, inviteeId, refType, refId, baseQuota, settings)
 	if err == nil {
 		return nil
 	}
@@ -86,14 +102,16 @@ func recordInviteCommissionTx(tx *gorm.DB, inviteeId int, refType string, refId 
 	return nil
 }
 
-// insertPendingInviteCommission writes nothing for a user without an inviter
-// and for a commission below one quota.
-func insertPendingInviteCommission(tx *gorm.DB, inviteeId int, refType string, refId int, baseQuota int64, rateBp int) error {
+// insertPendingInviteCommission writes nothing for a user without an inviter,
+// for one who signed up before the commission's start time (an account from
+// before users.created_at existed reads as 0) and for a commission below one
+// quota.
+func insertPendingInviteCommission(tx *gorm.DB, inviteeId int, refType string, refId int, baseQuota int64, settings operation_setting.InviteCommissionSettings) error {
 	var invitee User
-	if err := tx.Select("inviter_id").Where("id = ?", inviteeId).Take(&invitee).Error; err != nil {
+	if err := tx.Select("inviter_id", "created_at").Where("id = ?", inviteeId).Take(&invitee).Error; err != nil {
 		return err
 	}
-	if invitee.InviterId == 0 || invitee.InviterId == inviteeId {
+	if invitee.InviterId == 0 || invitee.InviterId == inviteeId || invitee.CreatedAt < settings.Since {
 		return nil
 	}
 	commission := InviteCommission{
@@ -102,7 +120,7 @@ func insertPendingInviteCommission(tx *gorm.DB, inviteeId int, refType string, r
 		RefType:   refType,
 		RefId:     refId,
 		BaseQuota: baseQuota,
-		RateBp:    rateBp,
+		RateBp:    settings.RateBp,
 		Status:    InviteCommissionStatusPending,
 		CreatedAt: common.GetTimestamp(),
 	}
@@ -213,16 +231,9 @@ func grantInviteCommission(commission *InviteCommission) (bool, error) {
 	if err != nil || quota <= 0 {
 		return false, err
 	}
-	key := "Commission from a top-up of an invited user: {{quota}}"
-	switch commission.RefType {
-	case InviteCommissionRefSubscription:
-		key = "Commission from a subscription of an invited user: {{quota}}"
-	case InviteCommissionRefRedemption:
-		key = "Commission from a redemption code of an invited user: {{quota}}"
-	}
-	content := []*common.Message{common.NewMessage(key, map[string]any{"quota": logger.FormatQuota(int(quota))})}
+	content := []*common.Message{commission.logMessage(quota)}
 	if quota < uncapped {
-		content = append(content, common.NewMessage("The commission cap was reached"))
+		content = append(content, common.NewMessage(inviteCommissionCappedKey))
 	}
 	// A top-up log: the amount tells what the invited user recharged, so it is
 	// hidden, like every recharge, from administrators without billing:read.
