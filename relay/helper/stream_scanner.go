@@ -94,6 +94,29 @@ func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
 	return b.drainBy.Add(streamWriteTimeout)
 }
 
+const streamWriteBudgetKey = "stream_write_budget"
+
+// UseStreamWriteBudget names the budget of the response of c, for
+// RenewStreamWriteDeadline.
+func UseStreamWriteBudget(c *gin.Context, budget *StreamWriteBudget) {
+	c.Set(streamWriteBudgetKey, budget)
+}
+
+// RenewStreamWriteDeadline gives the end of a streamed response as much time as
+// a write, counted from now. net/http sends it after the handler has returned,
+// under the deadline of the last event: when the bookkeeping in between took
+// longer, the connection of a complete answer was cut off instead. It does
+// nothing for a response that is not a stream, which has no deadline, and for a
+// client that is gone.
+func RenewStreamWriteDeadline(c *gin.Context) {
+	value, _ := c.Get(streamWriteBudgetKey)
+	budget, ok := value.(*StreamWriteBudget)
+	if !ok || requestContextDone(c) {
+		return
+	}
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(budget.Deadline(time.Now(), 0))
+}
+
 // streamResponseWriter sets the connection write deadline from its budget
 // before every write. Writers that don't support deadlines (e.g. httptest
 // recorders) are silently ignored.
