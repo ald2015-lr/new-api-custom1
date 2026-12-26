@@ -472,13 +472,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, summary.Quota)
 	}
 
 	summary.Quota = SettleRequest(ctx, relayInfo, summary.Quota)
 	if summary.hasBillableUsage() {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
+		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, summary.Quota)
 	}
 
 	logModel := summary.ModelName

@@ -541,6 +541,7 @@ func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 				truncate(t)
 				userId := 880 + 10*i + j
 				seedUser(t, userId, walletQuota)
+				seedChannel(t, userId)
 				preference := "wallet_only"
 				if source == BillingSourceSubscription {
 					preference = "subscription_only"
@@ -553,7 +554,7 @@ func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 				}
 				relayInfo := &relaycommon.RelayInfo{
 					UserId: userId, RequestId: fmt.Sprintf("req-failed-settlement-%d", userId), IsPlayground: true, ForcePreConsume: true,
-					OriginModelName: "gpt-test", StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{},
+					OriginModelName: "gpt-test", StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{ChannelId: userId},
 					UserSetting: dto.UserSetting{BillingPreference: preference},
 					PriceData:   hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
 				}
@@ -578,6 +579,7 @@ func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 				assert.Equal(t, tc.wantLogged, log.Quota)
 				usedQuota, _ := getUserUsageAccounting(t, userId)
 				assert.Equal(t, tc.wantLogged, usedQuota)
+				assert.EqualValues(t, tc.wantLogged, getChannelUsedQuota(t, userId))
 				var other struct {
 					AdminInfo struct {
 						SettlementFailure json.RawMessage `json:"settlement_failure"`
@@ -689,7 +691,7 @@ func TestRealtimeOverflowWithALostConnection(t *testing.T) {
 		full         bool // the subscription has nothing left
 		smallToken   bool
 		lose         func()
-		atSettlement bool // instead of after the answer; its first COMMIT is that of the channel
+		atSettlement bool // instead of after the answer
 		settledAt    int  // instead of cost
 		wantRefused  bool
 
@@ -709,9 +711,9 @@ func TestRealtimeOverflowWithALostConnection(t *testing.T) {
 		{name: "nothing left, wallet not charged", full: true, lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 0, wantLogged: unknown, amount: 300, payer: BillingSourceWallet},
 		{name: "token too small, wallet not given back", smallToken: true, lose: loseCommit(2, false), wantRefused: true, wantSubscription: 600, wantWallet: 400, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
 		{name: "token too small, subscription not given back", smallToken: true, lose: loseCommit(3, false), wantRefused: true, wantSubscription: 600, wantWallet: 300, wantLogged: kept, amount: 100, payer: BillingSourceSubscription},
-		{name: "settlement, subscription charged", atSettlement: true, lose: loseCommit(1, true), wantSubscription: 600, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
-		{name: "settlement, subscription not charged", atSettlement: true, lose: loseCommit(1, false), wantSubscription: 500, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
-		{name: "settlement below the reservation, wallet not given back", atSettlement: true, settledAt: 550, lose: loseCommit(1, false), wantSubscription: 550, wantWallet: 200, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
+		{name: "settlement, subscription charged", atSettlement: true, lose: loseCommit(0, true), wantSubscription: 600, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
+		{name: "settlement, subscription not charged", atSettlement: true, lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
+		{name: "settlement below the reservation, wallet not given back", atSettlement: true, settledAt: 550, lose: loseCommit(0, false), wantSubscription: 550, wantWallet: 200, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncate(t)

@@ -181,13 +181,12 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usa
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
 		logger.LogError(ctx, common.LogText("realtime session without an answer, nothing is charged: user %d, channel %d, token %d, model %s, pre-consumed quota %d, counted tokens %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota, usage.TotalTokens))
-	} else {
-		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
 	quota = SettleRequest(ctx, relayInfo, quota)
 	if billable {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
+		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
 	logContent = append(logContent, extraContent...)
@@ -321,13 +320,12 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
 	quota = SettleRequest(ctx, relayInfo, quota)
 	if totalTokens != 0 || fixedPriceBilling {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
+		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
 	logModel := billingModelName

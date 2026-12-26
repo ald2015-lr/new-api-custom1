@@ -1865,27 +1865,19 @@ func UpdateUserUsedQuota(id int, quota int) {
 		addNewRecord(BatchUpdateTypeUsedQuota, id, quota)
 		return
 	}
-	if err := DB.Model(&User{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error; err != nil {
-		common.SysLog(common.LogText("failed to update user used quota: %s", err.Error()))
-	}
+	updateUserUsedQuotaAndRequestCount(id, quota, 0)
 }
 
 func updateUserUsedQuotaAndRequestCount(id int, quota int, count int) {
-	err := DB.Model(&User{}).Where("id = ?", id).Updates(
+	err := autocommit(DB).Model(&User{}).Where("id = ?", id).Updates(
 		map[string]any{
 			"used_quota":    gorm.Expr("used_quota + ?", quota),
 			"request_count": gorm.Expr("request_count + ?", count),
 		},
 	).Error
 	if err != nil {
-		common.SysLog(common.LogText("failed to update user used quota and request count: %s", err.Error()))
-		return
+		common.SysError(common.LogText("failed to add to the usage of user %d: used quota %+d, requests %+d: %s", id, quota, count, err.Error()))
 	}
-
-	//// 更新缓存
-	//if err := invalidateUserCache(id); err != nil {
-	//	common.SysError("failed to invalidate user cache: " + err.Error())
-	//}
 }
 
 // batchedUserDeltas is one user's share of a batch flush.

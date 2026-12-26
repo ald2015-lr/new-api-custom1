@@ -52,14 +52,18 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 	for _, task := range tasks {
 		if task.MjId == "" {
 			// 统计失败的未完成任务
-			nullTaskIds = append(nullTaskIds, task.Id)
+			if task.Quota == 0 {
+				nullTaskIds = append(nullTaskIds, task.Id)
+			} else if failMidjourneyTask(ctx, task, "Upstream task not found") {
+				summary.NullTasksFailed++
+			}
 			continue
 		}
 		taskM[task.MjId] = task
 		taskChannelM[task.ChannelId] = append(taskChannelM[task.ChannelId], task.MjId)
 	}
 	if len(nullTaskIds) > 0 {
-		summary.NullTasksFailed = len(nullTaskIds)
+		summary.NullTasksFailed += len(nullTaskIds)
 		err := model.MjBulkUpdateByTaskIds(nullTaskIds, map[string]any{
 			"status":   "FAILURE",
 			"progress": "100%",
@@ -207,19 +211,12 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 				task.VideoUrls = "" // 空值时清空字段
 			}
 
-			shouldReturnQuota := false
 			if (task.Progress != "100%" && responseItem.FailReason != "") || (task.Progress == "100%" && task.Status == "FAILURE") {
 				logger.LogInfo(ctx, common.LogText("%s failed: %s", task.MjId, task.FailReason))
 				task.Progress = "100%"
-				if task.Quota != 0 {
-					shouldReturnQuota = true
-				}
-			}
-			won, err := task.UpdateWithStatus(preStatus)
-			if err != nil {
+				service.FailMidjourneyTask(ctx, task, preStatus, "Composition failed")
+			} else if _, err := task.UpdateWithStatus(preStatus); err != nil {
 				logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
-			} else if won && shouldReturnQuota {
-				service.RefundMidjourneyQuota(ctx, task, "Composition failed")
 			}
 		}
 	}
@@ -229,17 +226,19 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 	return summary
 }
 
+// midjourneyChargedWithin is how long the request that submitted a task may
+// still be charging for it. A refund before that would leave out the token.
+const midjourneyChargedWithin = time.Minute
+
 // failMidjourneyTask ends a task that will never have a result and gives the
-// user back what it cost, once.
-func failMidjourneyTask(ctx context.Context, task *model.Midjourney, reason string) {
+// user back what it cost, once. It reports whether it did.
+func failMidjourneyTask(ctx context.Context, task *model.Midjourney, reason string) bool {
+	if time.Since(time.UnixMilli(task.SubmitTime)) < midjourneyChargedWithin {
+		return false // left to a later pass
+	}
 	previousStatus := task.Status
 	task.Status, task.Progress, task.FailReason = "FAILURE", "100%", reason
-	won, err := task.UpdateWithStatus(previousStatus)
-	if err != nil {
-		logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
-	} else if won {
-		service.RefundMidjourneyQuota(ctx, task, reason)
-	}
+	return service.FailMidjourneyTask(ctx, task, previousStatus, reason)
 }
 
 func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto) bool {

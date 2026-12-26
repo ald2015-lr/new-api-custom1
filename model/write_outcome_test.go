@@ -27,7 +27,7 @@ import (
 // TEST_POSTGRES_DSN are set, on MySQL and PostgreSQL. DB is the dialect's
 // database meanwhile, its COMMITs fail as the pool says.
 func onWriteOutcomeDialects(t *testing.T, test func(t *testing.T, pool *dbfault.Pool)) {
-	models := []any{&User{}, &Log{}, &Token{}, &TopUp{}, &Redemption{}, &Task{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
+	models := []any{&User{}, &Log{}, &Token{}, &TopUp{}, &Redemption{}, &Task{}, &Midjourney{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
 	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(dialect), func(t *testing.T) {
 			dialector := sqlite.Open(":memory:")
@@ -566,6 +566,93 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 	})
 }
 
+// A drawing fails together with its refund. Whatever the refund meets, a later
+// pass that reads the task again finds it either refunded or unfinished.
+func TestFailedDrawingIsRefundedOnce(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
+		stored := func(t *testing.T, id int) Midjourney {
+			var task Midjourney
+			require.NoError(t, DB.Take(&task, id).Error)
+			return task
+		}
+		fail := func(task Midjourney) (ended bool, err error) {
+			fromStatus := task.Status
+			task.Status, task.Progress = "FAILURE", "100%"
+			ended, _, err = task.FailWithRefund(fromStatus)
+			return ended, err
+		}
+		for _, tc := range []struct {
+			name             string
+			applied, away    bool
+			loseBegin        bool
+			unknown, retried bool
+		}{
+			{name: "COMMIT arrived", applied: true},
+			{name: "COMMIT arrived, database away", applied: true, away: true, unknown: true},
+			{name: "COMMIT lost", unknown: true, retried: true},
+			{name: "COMMIT lost, database away", away: true, unknown: true, retried: true},
+			{name: "START TRANSACTION lost", loseBegin: true, retried: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				user := createMoneyUser(t, 1000)
+				token := &Token{UserId: user.Id, Key: common.GetRandomString(32), Status: common.TokenStatusEnabled, RemainQuota: 200, UsedQuota: 700}
+				require.NoError(t, DB.Create(token).Error)
+				task := &Midjourney{UserId: user.Id, MjId: "drawing", Status: "IN_PROGRESS", Progress: "10%", Quota: 700, TokenId: token.Id}
+				require.NoError(t, task.Insert())
+				read := stored(t, task.Id)
+
+				if tc.loseBegin {
+					pool.LoseBegins = 1
+				} else {
+					pool.LoseCommit, pool.Applied, pool.GoAway = true, tc.applied, tc.away
+				}
+				ended, err := fail(read)
+				pool.GoAway = false
+				pool.Down.Store(false)
+				assert.Equal(t, tc.unknown, IsWriteResultUnknown(err), "%v", err)
+				assert.Equal(t, err == nil, ended)
+				assert.Equal(t, tc.unknown || tc.retried, err != nil)
+
+				ended, err = fail(read) // the next pass, or another server
+				require.NoError(t, err)
+				assert.Equal(t, tc.retried, ended)
+				ended, err = fail(read)
+				require.NoError(t, err)
+				assert.False(t, ended)
+
+				assert.Equal(t, 1700, storedUserQuota(t, user.Id))
+				require.NoError(t, DB.Take(token, token.Id).Error)
+				assert.Equal(t, 900, token.RemainQuota)
+				assert.Zero(t, token.UsedQuota)
+				after := stored(t, task.Id)
+				assert.Equal(t, []any{"FAILURE", "100%", 0}, []any{after.Status, after.Progress, after.Quota})
+			})
+		}
+
+		t.Run("read before the charge was stored", func(t *testing.T) {
+			user := createMoneyUser(t, 0)
+			token := &Token{UserId: user.Id, Key: common.GetRandomString(32), Status: common.TokenStatusEnabled, UsedQuota: 700}
+			require.NoError(t, DB.Create(token).Error)
+			task := &Midjourney{UserId: user.Id, MjId: "early", Status: "", Progress: "0%", Quota: 700}
+			require.NoError(t, task.Insert())
+			read := stored(t, task.Id)
+			task.TokenId, task.BillingChannelId = token.Id, 9
+			pool.LoseCommit, pool.Applied = true, false
+			require.NoError(t, task.UpdateBillingState(), "it may be stored twice")
+			read.Status, read.Progress = "IN_PROGRESS", "50%"
+			won, err := read.UpdateWithStatus("")
+			require.NoError(t, err)
+			require.True(t, won)
+			assert.Equal(t, token.Id, stored(t, task.Id).TokenId, "a poller keeps what the charge stored")
+			ended, err := fail(read)
+			require.NoError(t, err)
+			assert.True(t, ended)
+			require.NoError(t, DB.Take(token, token.Id).Error)
+			assert.Equal(t, 700, token.RemainQuota)
+		})
+	})
+}
+
 // The submitting server stores what it really charged while a poller works on
 // the same task. Neither may undo what the other has stored.
 func TestRecordChargeAndPollersKeepEachOthersState(t *testing.T) {
@@ -628,31 +715,46 @@ func TestTaskInsertFindsItsRowAfterALostAnswer(t *testing.T) {
 	previousPause := TaskInsertLookAgainAfter
 	TaskInsertLookAgainAfter = 0
 	t.Cleanup(func() { TaskInsertLookAgainAfter = previousPause })
-	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
-		for _, away := range []bool{false, true} {
-			for _, applied := range []bool{true, false} {
-				t.Run(fmt.Sprintf("applied %t, database away %t", applied, away), func(t *testing.T) {
-					task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
-					pool.LoseCommit, pool.Applied, pool.GoAway = true, applied, away
-					err := task.Insert()
-					if away {
-						require.True(t, IsWriteResultUnknown(err), "%v", err)
-						pool.GoAway = false
-						pool.Down.Store(false)
-						err = task.AwaitInsertResult(err)
-					}
-					if applied {
-						require.NoError(t, err)
-						assert.NotZero(t, task.ID)
-					} else {
-						require.Error(t, err)
-						assert.False(t, IsWriteResultUnknown(err), "the row is not there")
-					}
-				})
-			}
-		}
+	// submission is a task and how it is stored.
+	type submission struct {
+		insert func() error
+		await  func(err error) error
+		id     func() int64
+	}
+	video := func() submission {
 		task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
-		pool.LoseBegins = 1
-		require.NoError(t, task.Insert(), "nothing was sent, so it may be sent again")
+		return submission{task.Insert, task.AwaitInsertResult, func() int64 { return task.ID }}
+	}
+	drawing := func() submission {
+		task := &Midjourney{MjId: common.GetRandomString(12), UserId: 1, SubmitTime: time.Now().UnixMilli(), Quota: 500}
+		return submission{task.Insert, task.AwaitInsertResult, func() int64 { return int64(task.Id) }}
+	}
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
+		for kind, submit := range map[string]func() submission{"video": video, "drawing": drawing} {
+			for _, away := range []bool{false, true} {
+				for _, applied := range []bool{true, false} {
+					t.Run(fmt.Sprintf("%s, applied %t, database away %t", kind, applied, away), func(t *testing.T) {
+						task := submit()
+						pool.LoseCommit, pool.Applied, pool.GoAway = true, applied, away
+						err := task.insert()
+						if away {
+							require.True(t, IsWriteResultUnknown(err), "%v", err)
+							pool.GoAway = false
+							pool.Down.Store(false)
+							err = task.await(err)
+						}
+						if applied {
+							require.NoError(t, err)
+							assert.NotZero(t, task.id())
+						} else {
+							require.Error(t, err)
+							assert.False(t, IsWriteResultUnknown(err), "the row is not there")
+						}
+					})
+				}
+			}
+			pool.LoseBegins = 1
+			require.NoError(t, submit().insert(), "nothing was sent, so it may be sent again")
+		}
 	})
 }

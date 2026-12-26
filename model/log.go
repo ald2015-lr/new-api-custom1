@@ -189,12 +189,22 @@ func ensureLogRequestId(log *Log) {
 // A ClickHouse log database keeps the transaction: gorm's ClickHouse dialect
 // inserts through a prepared batch that clickhouse-go sends only when the
 // transaction commits, so outside one the row is dropped without an error.
+//
+// A row that was certainly not written is sent once more, unless the first
+// attempt took so long that the database is probably away: the answer of a
+// request ends only after its log.
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return LOG_DB.Create(log).Error
 	}
-	return LOG_DB.Session(&gorm.Session{SkipDefaultTransaction: true}).Create(log).Error
+	begin := time.Now()
+	err := autocommit(LOG_DB).Create(log).Error
+	if err == nil || !writeMayBeRepeated(err) || time.Since(begin) > time.Second {
+		return err
+	}
+	time.Sleep(writeRepeatPause)
+	return autocommit(LOG_DB).Create(log).Error
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -575,7 +585,8 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 	err := createLog(log)
 	if err != nil {
-		common.SysLog(common.LogText("failed to record task billing log: %s", err.Error()))
+		common.SysError(common.LogText("failed to record the billing log of a task (type %d, 6 is a refund): user %d, %d quota, token %d, channel %d, model %s, details %s: %s",
+			log.Type, log.UserId, log.Quota, log.TokenId, log.ChannelId, log.ModelName, log.Other, err.Error()))
 	}
 	if params.LogType == LogTypeConsume && common.DataExportEnabled {
 		nodeName := params.NodeName

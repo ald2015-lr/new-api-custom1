@@ -565,7 +565,7 @@ func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) 
 		})
 	})
 	if IsWriteResultUnknown(err) {
-		return Task.findInserted(err)
+		return findInsertedRow(err, Task.find)
 	}
 	return err
 }
@@ -578,38 +578,49 @@ var TaskInsertLookAgainAfter = 2 * time.Second
 // not answer. A failover or restart takes minutes at most.
 const taskInsertAwaitedFor = 15 * time.Minute
 
-// findInserted settles insertErr, an INSERT whose COMMIT got no answer. The id
-// is this submission's own, so its row tells whether it was stored. The row must
-// be missing twice, in case the server was still at the COMMIT. When the
-// database does not answer, insertErr stays as it is.
-func (Task *Task) findInserted(insertErr error) error {
+// findInsertedRow settles insertErr, an INSERT whose COMMIT got no answer. find
+// looks for the row by something only this INSERT wrote and takes over its id.
+// The row must be missing twice, in case the server was still at the COMMIT. When
+// the database does not answer, insertErr stays as it is.
+func findInsertedRow(insertErr error, find func() error) error {
 	for look := range 2 {
 		if look > 0 {
 			time.Sleep(TaskInsertLookAgainAfter)
 		}
-		var stored struct{ ID int64 }
-		err := DB.Model(Task).Select("id").Where("task_id = ? AND user_id = ?", Task.TaskID, Task.UserId).Take(&stored).Error
-		if err == nil {
-			Task.ID = stored.ID
+		if err := find(); err == nil {
 			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return insertErr
 		}
 	}
 	return undoneTransactionError{insertErr}
 }
 
-// AwaitInsertResult asks the database, until it answers, whether the row of an
-// InsertWithContext with an unknown result was stored: nil when it was. The
-// result is still unknown when the database stays away for too long.
-func (Task *Task) AwaitInsertResult(insertErr error) error {
+// awaitInsertedRow is findInsertedRow until the database answers. The result is
+// still unknown when it stays away for too long.
+func awaitInsertedRow(insertErr error, find func() error) error {
 	for started := time.Now(); ; time.Sleep(TaskInsertLookAgainAfter) {
-		insertErr = Task.findInserted(insertErr)
+		insertErr = findInsertedRow(insertErr, find)
 		if !IsWriteResultUnknown(insertErr) || time.Since(started) >= taskInsertAwaitedFor {
 			return insertErr
 		}
 	}
+}
+
+// find looks for the row of the task, whose id is this submission's own.
+func (Task *Task) find() error {
+	var stored struct{ ID int64 }
+	err := DB.Model(Task).Select("id").Where("task_id = ? AND user_id = ?", Task.TaskID, Task.UserId).Take(&stored).Error
+	if err == nil {
+		Task.ID = stored.ID
+	}
+	return err
+}
+
+// AwaitInsertResult asks the database, until it answers, whether the row of an
+// InsertWithContext with an unknown result was stored: nil when it was.
+func (Task *Task) AwaitInsertResult(insertErr error) error {
+	return awaitInsertedRow(insertErr, Task.find)
 }
 
 type taskSnapshot struct {
@@ -738,8 +749,7 @@ func (t *Task) returnQuota(amount int, stored int) (paid bool, err error) {
 	if IsWriteResultUnknown(err) {
 		// The COMMIT got no answer. The quota changes only together with the
 		// refund, so the stored one tells whether it went through.
-		var row Task
-		if readErr := DB.Select("quota").Where("id = ?", t.ID).Take(&row).Error; readErr == nil && row.Quota == stored {
+		if t.quotaIs(stored) {
 			err = nil
 		}
 	}
@@ -747,24 +757,46 @@ func (t *Task) returnQuota(amount int, stored int) (paid bool, err error) {
 		return false, err
 	}
 	t.Quota = stored
-	if !paid || !common.RedisEnabled {
-		return paid, nil
-	}
-	if fromWallet {
-		if cacheErr := cacheIncrUserQuota(t.UserId, int64(amount)); cacheErr != nil {
-			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+	if paid {
+		userID, tokenID := 0, 0
+		if fromWallet {
+			userID = t.UserId
 		}
-	}
-	if toToken {
-		token, cacheErr := GetTokenById(t.PrivateData.TokenId)
-		if cacheErr == nil {
-			_, cacheErr = cacheApplyTokenQuotaDelta(token.Id, token.Key, int64(amount))
+		if toToken {
+			tokenID = t.PrivateData.TokenId
 		}
-		if cacheErr != nil && !errors.Is(cacheErr, gorm.ErrRecordNotFound) {
-			common.SysLog(common.LogText("failed to increase token quota: %s", cacheErr.Error()))
-		}
+		creditCachedQuota(userID, tokenID, amount)
 	}
 	return paid, nil
+}
+
+// creditCachedQuota adds what a transaction gave back to the cached balances of
+// the user and the token; an id of 0 leaves that one out.
+func creditCachedQuota(userID int, tokenID int, amount int) {
+	if !common.RedisEnabled {
+		return
+	}
+	if userID > 0 {
+		if err := cacheIncrUserQuota(userID, int64(amount)); err != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
+		}
+	}
+	if tokenID > 0 {
+		token, err := GetTokenById(tokenID)
+		if err == nil {
+			_, err = cacheApplyTokenQuotaDelta(token.Id, token.Key, int64(amount))
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.SysLog(common.LogText("failed to increase token quota: %s", err.Error()))
+		}
+	}
+}
+
+// quotaIs tells whether quota is certainly the stored one.
+func (t *Task) quotaIs(quota int) bool {
+	var row Task
+	err := DB.Select("quota").Where("id = ?", t.ID).Take(&row).Error
+	return err == nil && row.Quota == quota
 }
 
 // FinishRefund takes the refund that RefundAll paid off the quota of the task.
@@ -776,6 +808,9 @@ func (t *Task) FinishRefund() (first bool, err error) {
 		first = result.RowsAffected > 0
 		return result.Error
 	})
+	if IsWriteResultUnknown(err) && t.quotaIs(0) {
+		err = nil
+	}
 	if err != nil {
 		return false, err
 	}

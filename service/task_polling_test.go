@@ -1557,6 +1557,14 @@ func TestALaterPassFinishesAPaidRefund(t *testing.T) {
 			assert.False(t, RefundTaskQuota(context.Background(), task, "refused"))
 			pool.Down.Store(false)
 		}},
+		{"no answer to the COMMIT after the refund", func(t *testing.T, pool *dbfault.Pool, task *model.Task) {
+			pool.LoseCommit, pool.SkipCommits, pool.Applied = true, 1, true
+			assert.True(t, RefundTaskQuota(context.Background(), task, "refused"))
+		}},
+		{"COMMIT after the refund lost", func(t *testing.T, pool *dbfault.Pool, task *model.Task) {
+			pool.LoseCommit, pool.SkipCommits = true, 1
+			assert.True(t, RefundTaskQuota(context.Background(), task, "refused"))
+		}},
 		{"server stopped after the COMMIT", func(t *testing.T, _ *dbfault.Pool, task *model.Task) {
 			paid, err := task.RefundAll()
 			require.NoError(t, err)
