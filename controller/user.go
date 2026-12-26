@@ -24,6 +24,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -540,11 +541,12 @@ func canManageTargetRole(myRole int, targetRole int) bool {
 }
 
 // requireCredentialResetPermission refuses to reset another user's password,
-// 2FA or passkey unless the operator may view recharge records (billing:read).
-// A reset lets the operator sign in as that user and read the user's own top-up
-// orders and recharge logs, so a deputy admin, and an admin whose recharge
-// permissions root removed, never resets them. Clearing a sign-in binding
-// stays allowed: it removes a way to sign in and never adds one.
+// 2FA or passkey, or to change the email address the password reset links go to,
+// unless the operator may view recharge records (billing:read). A reset lets the
+// operator sign in as that user and read the user's own top-up orders and
+// recharge logs, so a deputy admin, and an admin whose recharge permissions root
+// removed, never resets them. Clearing a sign-in binding stays allowed: it
+// removes a way to sign in and never adds one.
 func requireCredentialResetPermission(c *gin.Context) bool {
 	if authz.Can(c.GetInt("id"), c.GetInt("role"), authz.BillingRead) {
 		return true
@@ -983,6 +985,102 @@ func AdminClearUserBinding(c *gin.Context) {
 		"success": true,
 		"message": "success",
 	})
+}
+
+type adminUserEmailRequest struct {
+	Email *string `json:"email"` // nil is a malformed request, "" removes the address
+}
+
+// AdminUpdateUserEmail replaces the email address of another user, or removes
+// it with an empty one, for a person who can no longer read the old mailbox:
+// the change on the security page needs a code from there. Password reset links
+// go to this address, so it takes everything a password reset by an
+// administrator takes (requireCredentialResetPermission), and the proof names
+// the user and the new address. Operators change their own address on the
+// security page, where the new mailbox has to confirm it.
+//
+// The sessions of the user stay, as after the change on the security page and
+// after AdminClearUserBinding: an address does not sign anybody in, and it is
+// mostly the owner who is signed in. Who suspects a stolen account resets the
+// password or disables it, which ends them.
+func AdminUpdateUserEmail(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	var request adminUserEmailRequest
+	if err != nil || common.DecodeJson(c.Request.Body, &request) != nil || request.Email == nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	user, err := model.GetUserById(id, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !canManageTargetRole(c.GetInt("role"), user.Role) {
+		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
+		return
+	}
+	if user.Id == c.GetInt("id") {
+		common.ApiErrorT(c, "Change your own email address in Security & Access.")
+		return
+	}
+	if !requireCredentialResetPermission(c) {
+		return
+	}
+	email := strings.TrimSpace(*request.Email)
+	if email != "" {
+		if email, err = service.ValidateAccountEmail(email); err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+	}
+	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserEmailUpdate, service.AdminUserEmailContext{UserID: user.Id, Email: email})
+	if authorization == nil {
+		return
+	}
+	previous, err := model.ReplaceUserEmail(user.Id, email)
+	if errors.Is(err, model.ErrEmailAlreadyTaken) {
+		writeSecurityOperationError(c, err)
+		return
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	answer := gin.H{"success": true, "message": "", "data": gin.H{"email": email}}
+	if model.NormalizeEmail(previous) == email {
+		c.JSON(http.StatusOK, answer) // nothing changed: the request itself is recorded
+		return
+	}
+
+	// The change is stored: what fails from here on is only logged.
+	if err := model.PublishUserAuthCache(user.Id); err != nil {
+		common.SysError(common.LogText("failed to publish the auth cache of user %d: %v", user.Id, err))
+	}
+	auditParams := map[string]any{
+		"username": user.Username, "id": user.Id, "from": "-", "to": "-", "verification_method": authorization.Method,
+	}
+	if previous != "" {
+		auditParams["from"] = common.MaskEmailMiddle(previous)
+	}
+	if email != "" {
+		auditParams["to"] = common.MaskEmailMiddle(email)
+	}
+	recordManageAuditFor(c, user.Id, "user.email_change", auditParams)
+
+	// The old mailbox learns that the address changed, not the new one. In the
+	// background, so a slow or failing mail server does not hold up the answer,
+	// and in the user's language: the request states the administrator's.
+	event := i18n.MsgSecurityEventEmailChangedByAdmin
+	if email == "" {
+		event = i18n.MsgSecurityEventEmailRemovedByAdmin
+	}
+	lang := model.GetUserLanguage(user.Id)
+	gopool.Go(func() {
+		if err := service.NotifyAccountSecurityChange(lang, previous, event); err != nil {
+			common.SysError(common.LogText("email change by an administrator: could not send the notice to the old address of user %d: %s", user.Id, err.Error()))
+		}
+	})
+	c.JSON(http.StatusOK, answer)
 }
 
 func UpdateSelf(c *gin.Context) {

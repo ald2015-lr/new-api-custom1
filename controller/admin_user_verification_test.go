@@ -2,13 +2,16 @@ package controller
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -150,6 +153,16 @@ func TestAdminUserRiskOperationsRequireProofBeforeMutation(t *testing.T) {
 				stored, err := model.GetUserById(target.Id, false)
 				require.NoError(t, err)
 				assert.Equal(t, "managed-github", stored.GitHubId)
+			},
+		},
+		{
+			name: "email change", method: http.MethodPut, path: "/api/user/:id/email", handler: AdminUpdateUserEmail,
+			body:   func(*model.User) string { return `{"email":"replacement@example.com"}` },
+			params: func(target *model.User) gin.Params { return gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}} },
+			unchanged: func(t *testing.T, target *model.User) {
+				stored, err := model.GetUserById(target.Id, false)
+				require.NoError(t, err)
+				assert.Empty(t, stored.Email)
 			},
 		},
 		{
@@ -465,4 +478,214 @@ func TestAdminUserProofsBindTheAdminKind(t *testing.T) {
 	isDeputy, err = authz.IsDeputy(target.Id)
 	require.NoError(t, err)
 	assert.True(t, isDeputy)
+}
+
+// changeUserEmail sends the request of an administrator, with a proof for
+// exactly this change unless another one is given.
+func changeUserEmail(t *testing.T, identity service.AuthIdentity, role, userID int, email string, proof ...string) (*httptest.ResponseRecorder, securityEnrollmentResponse) {
+	t.Helper()
+	if len(proof) == 0 {
+		context, err := common.Marshal(service.AdminUserEmailContext{UserID: userID, Email: email})
+		require.NoError(t, err)
+		proof = []string{issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAdminUserEmailUpdate, Context: context}, service.VerificationMethodPassword)}
+	}
+	body, err := common.Marshal(map[string]string{"email": email})
+	require.NoError(t, err)
+	response := adminUserRequest(http.MethodPut, "/api/user/:id/email", string(body), proof[0], identity, role, gin.Params{{Key: "id", Value: fmt.Sprint(userID)}}, AdminUpdateUserEmail)
+	return response, decodeSecurityEnrollmentResponse(t, response)
+}
+
+func TestAdminUpdateUserEmailRefusals(t *testing.T) {
+	operator, identity, target := setupAdminUserTest(t)
+	previousQQ := common.EmailQQNumericOnlyEnabled
+	common.EmailQQNumericOnlyEnabled = true
+	t.Cleanup(func() { common.EmailQQNumericOnlyEnabled = previousQQ })
+	require.NoError(t, model.DB.Model(target).Update("email", "100000001@qq.com").Error)
+	createUser := func(name string, role int, email string) *model.User {
+		user := &model.User{Username: name, Password: target.Password, Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: name, Email: email}
+		require.NoError(t, model.DB.Create(user).Error)
+		return user
+	}
+	neighbour := createUser("neighbour", common.RoleCommonUser, "100000002@qq.com")
+	peer := createUser("peer-admin", common.RoleAdminUser, "100000003@qq.com")
+	// The address of a deleted account stays taken, as for every other binding.
+	deleted := createUser("deleted-user", common.RoleCommonUser, "100000004@qq.com")
+	require.NoError(t, model.DB.Delete(deleted).Error)
+	proofFor := func(scope, context string) string {
+		return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: scope, Context: []byte(context)}, service.VerificationMethodPassword)
+	}
+
+	for _, test := range []struct {
+		name, email   string
+		role          int
+		target        *model.User
+		proof         []string
+		code, message string
+	}{
+		{name: "same level", email: "100000009@qq.com", role: common.RoleAdminUser, target: peer, message: "No permission to update users of same or higher permission level"},
+		{name: "higher level", email: "100000009@qq.com", role: common.RoleAdminUser, target: operator, message: "No permission to update users of same or higher permission level"},
+		{name: "oneself", email: "100000009@qq.com", role: common.RoleRootUser, target: operator, message: "Change your own email address in Security & Access."},
+		{name: "not an address", email: "someone", role: common.RoleRootUser, target: target, proof: []string{""}, code: "EMAIL_ADDRESS_REJECTED"},
+		{name: "QQ alias", email: "someone@qq.com", role: common.RoleRootUser, target: target, proof: []string{""}, code: "EMAIL_ADDRESS_REJECTED", message: service.ErrAccountEmailQQNumberRequired.Error()},
+		{name: "address of another user", email: "100000002@QQ.com", role: common.RoleRootUser, target: target, code: "EMAIL_ALREADY_TAKEN"},
+		{name: "address of a deleted user", email: "100000004@qq.com", role: common.RoleRootUser, target: target, code: "EMAIL_ALREADY_TAKEN"},
+		{name: "proof for another address", email: "100000009@qq.com", role: common.RoleRootUser, target: target, code: "SECURITY_PROOF_CONTEXT_MISMATCH",
+			proof: []string{proofFor(service.VerificationScopeAdminUserEmailUpdate, fmt.Sprintf(`{"user_id":%d,"email":"100000008@qq.com"}`, target.Id))}},
+		{name: "proof for removing the address", email: "100000009@qq.com", role: common.RoleRootUser, target: target, code: "SECURITY_PROOF_CONTEXT_MISMATCH",
+			proof: []string{proofFor(service.VerificationScopeAdminUserEmailUpdate, fmt.Sprintf(`{"user_id":%d,"email":""}`, target.Id))}},
+		{name: "proof for another user", email: "100000009@qq.com", role: common.RoleRootUser, target: target, code: "SECURITY_PROOF_CONTEXT_MISMATCH",
+			proof: []string{proofFor(service.VerificationScopeAdminUserEmailUpdate, fmt.Sprintf(`{"user_id":%d,"email":"100000009@qq.com"}`, neighbour.Id))}},
+		{name: "proof for another operation", email: "100000009@qq.com", role: common.RoleRootUser, target: target, code: "SECURITY_PROOF_SCOPE_MISMATCH",
+			proof: []string{proofFor(service.VerificationScopeAdminUserUpdate, fmt.Sprintf(`{"user_id":%d}`, target.Id))}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			before, err := model.GetUserById(test.target.Id, false)
+			require.NoError(t, err)
+			response, result := changeUserEmail(t, identity, test.role, test.target.Id, test.email, test.proof...)
+			assert.False(t, result.Success, response.Body.String())
+			assert.Equal(t, test.code, result.Code)
+			if test.message != "" {
+				assert.Equal(t, test.message, result.Message)
+			}
+			after, err := model.GetUserById(test.target.Id, false)
+			require.NoError(t, err)
+			assert.Equal(t, before.Email, after.Email)
+		})
+	}
+	// A body without the field is a mistake, not the wish to remove the address.
+	response := adminUserRequest(http.MethodPut, "/api/user/:id/email", `{}`, proofFor(service.VerificationScopeAdminUserEmailUpdate, fmt.Sprintf(`{"user_id":%d,"email":""}`, target.Id)), identity, common.RoleRootUser, gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}}, AdminUpdateUserEmail)
+	assert.Equal(t, "Invalid parameters", decodeSecurityEnrollmentResponse(t, response).Message)
+	var audits int64
+	require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "user.email_change").Count(&audits).Error)
+	assert.Zero(t, audits)
+	for _, context := range []string{`{"user_id":2}`, `{"user_id":2,"email":null}`, `{"user_id":2,"email":7}`, `{"user_id":0,"email":""}`, `{"user_id":2,"email":"someone"}`, `{"user_id":2,"email":"","extra":1}`} {
+		_, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopeAdminUserEmailUpdate, Context: []byte(context)})
+		assert.ErrorIs(t, err, service.ErrVerificationContextInvalid, context)
+	}
+}
+
+func TestAdminUpdateUserEmailReplacesTheOldAddress(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.PasswordResetToken{}))
+	mailbox := newSecurityMailbox(t)
+	mails := func(receiver string) string {
+		mailbox.mutex.Lock()
+		defer mailbox.mutex.Unlock()
+		return strings.Join(mailbox.mail[receiver], "\n")
+	}
+	const oldEmail, newEmail = "100000001@example.com", "200000002@example.com"
+	setting, err := common.Marshal(dto.UserSetting{Language: "zhCN"})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.Model(target).Updates(map[string]any{"email": oldEmail, "setting": string(setting)}).Error)
+	stored := func() *model.User {
+		user, err := model.GetUserById(target.Id, true)
+		require.NoError(t, err)
+		return user
+	}
+
+	// What the old mailbox could still be used for: a reset link and a change of
+	// the address the user started on the security page.
+	token, _, err := model.IssuePasswordResetToken(stored(), time.Hour, time.Now())
+	require.NoError(t, err)
+	bundle, err := service.CreateLoginSession(target.Id, "password", "127.0.0.1", "managed-user")
+	require.NoError(t, err)
+	targetIdentity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	flow := startSecurityEmailBinding(t, targetIdentity, "300000003@example.com", service.VerificationMethodPassword)
+
+	response, result := changeUserEmail(t, identity, common.RoleRootUser, target.Id, " 200000002@Example.com ")
+	require.True(t, result.Success, response.Body.String())
+	assert.JSONEq(t, `{"email":"200000002@example.com"}`, string(result.Data))
+	assert.Equal(t, newEmail, stored().Email)
+
+	_, _, refusal, err := model.CheckPasswordResetToken(token, "", time.Now())
+	require.NoError(t, err)
+	require.NotNil(t, refusal)
+	assert.Equal(t, model.PasswordResetMismatchEmailChanged, refusal.Detail)
+	_, err = service.FinishEmailBinding(targetIdentity, flow.FlowToken, mailbox.code(t, "300000003@example.com"), mailbox.code(t, oldEmail))
+	assert.ErrorIs(t, err, model.ErrAccountBindingChanged)
+	assert.Equal(t, newEmail, stored().Email)
+	_, _, err = service.ValidateLoginSession(targetIdentity)
+	assert.NoError(t, err, "the user stays signed in")
+
+	// The notice is written in the user's language and names no address.
+	require.Eventually(t, func() bool {
+		return strings.Contains(mails(oldEmail), "您的账户安全设置有变动：管理员更换了您账户的邮箱地址。")
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.NotContains(t, mails(oldEmail), "200000002")
+	assert.Empty(t, mails(newEmail))
+
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.email_change").Last(&audit).Error)
+	assert.Equal(t, identity.UserID, audit.UserId)
+	require.NotNil(t, audit.Other.Op)
+	params, err := common.Marshal(audit.Other.Op.Params)
+	require.NoError(t, err)
+	assert.JSONEq(t, fmt.Sprintf(`{"username":"managed-user","id":%d,"target_user_id":%d,"from":"10***01@example.com","to":"20***02@example.com","verification_method":"password"}`, target.Id, target.Id), string(params))
+	auditJSON, err := common.Marshal(audit)
+	require.NoError(t, err)
+	assert.NotContains(t, string(auditJSON), oldEmail)
+	assert.NotContains(t, string(auditJSON), newEmail)
+
+	// The same address again changes nothing, removing it works like a change,
+	// and a mail server that hangs up stops neither.
+	broken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = broken.Close() })
+	noticeRefused := make(chan struct{})
+	go func() {
+		defer close(noticeRefused)
+		if connection, err := broken.Accept(); err == nil {
+			_ = connection.Close()
+		}
+	}()
+	common.SMTPPort = broken.Addr().(*net.TCPAddr).Port
+	for _, step := range []struct {
+		email  string
+		audits int64
+		last   string
+	}{{newEmail, 1, "20***02@example.com"}, {"", 2, "-"}, {"", 2, "-"}} {
+		response, result = changeUserEmail(t, identity, common.RoleRootUser, target.Id, step.email)
+		require.True(t, result.Success, response.Body.String())
+		assert.Equal(t, step.email, stored().Email)
+		var rows []model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "user.email_change").Order("id").Find(&rows).Error)
+		require.Len(t, rows, int(step.audits))
+		to, err := common.Marshal(rows[len(rows)-1].Other.Op.Params["to"])
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf("%q", step.last), string(to))
+	}
+	select {
+	case <-noticeRefused:
+	case <-time.After(10 * time.Second):
+		t.Error("no notice was sent for the removed address")
+	}
+}
+
+func TestAdminUpdateUserEmailConcurrentClaimsHaveOneOwner(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	other := &model.User{Username: "other-user", Password: target.Password, Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "other-aff"}
+	require.NoError(t, model.DB.Create(other).Error)
+	const email = "shared@example.com"
+	start, results := make(chan struct{}), make(chan securityEnrollmentResponse, 2)
+	for _, id := range []int{target.Id, other.Id} {
+		proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAdminUserEmailUpdate, Context: []byte(fmt.Sprintf(`{"user_id":%d,"email":%q}`, id, email))}, service.VerificationMethodPassword)
+		go func() {
+			<-start
+			response := adminUserRequest(http.MethodPut, "/api/user/:id/email", fmt.Sprintf(`{"email":%q}`, email), proof, identity, common.RoleRootUser, gin.Params{{Key: "id", Value: fmt.Sprint(id)}}, AdminUpdateUserEmail)
+			var result securityEnrollmentResponse
+			_ = common.Unmarshal(response.Body.Bytes(), &result)
+			results <- result
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if !first.Success {
+		first, second = second, first
+	}
+	assert.True(t, first.Success, first.Message)
+	assert.Equal(t, "EMAIL_ALREADY_TAKEN", second.Code, second.Message)
+	var owners int64
+	require.NoError(t, model.DB.Model(&model.User{}).Where("email = ?", email).Count(&owners).Error)
+	assert.EqualValues(t, 1, owners)
 }

@@ -781,6 +781,37 @@ func BindEmailToUser(user *User, email string) error {
 	return updateUserCache(*user)
 }
 
+// ReplaceUserEmail stores the address an administrator chose for an account,
+// or none for an empty one, and returns the address it had. It takes the lock
+// of BindEmailToUser and the account's row, and runs again after a deadlock:
+// of two accounts given one address at the same time, one gets
+// ErrEmailAlreadyTaken. The address the account already has changes nothing.
+//
+// The old address is worth nothing afterwards: a password reset link works
+// only while the account has the address it was sent to, and an email binding
+// only while the account has the one it was started with.
+func ReplaceUserEmail(userId int, email string) (previous string, err error) {
+	email = NormalizeEmail(email)
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		if err := lockNormalizedEmail(tx, email); err != nil {
+			return err
+		}
+		var user User
+		if err := lockForUpdate(tx).Select("id", "email").First(&user, userId).Error; err != nil {
+			return err
+		}
+		previous = strings.TrimSpace(user.Email)
+		if NormalizeEmail(previous) == email {
+			return nil
+		}
+		if err := ensureEmailAvailableWithTx(tx, email, userId); err != nil {
+			return err
+		}
+		return tx.Model(&User{}).Where("id = ?", userId).Update("email", email).Error
+	})
+	return previous, err
+}
+
 func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) error {
 	email = NormalizeEmail(email)
 	if email == "" {

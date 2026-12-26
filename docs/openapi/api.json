@@ -2017,6 +2017,63 @@
         ]
       }
     },
+    "/api/user/{id}/email": {
+      "put": {
+        "summary": "管理员更改或移除用户邮箱",
+        "deprecated": false,
+        "description": "👨‍💼 需要管理员权限（Admin）、充值记录查看权限（billing:read）和范围为 admin.user.email.update 的 X-Security-Proof。email 为空字符串时移除邮箱。",
+        "tags": [
+          "用户管理"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "",
+            "required": true,
+            "example": 0,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "email"
+                ]
+              },
+              "example": {
+                "email": "123456789@qq.com"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
     "/api/user/{id}/reset_passkey": {
       "delete": {
         "summary": "管理员重置用户Passkey",
