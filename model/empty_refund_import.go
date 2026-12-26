@@ -26,6 +26,7 @@ type EmptyRefundImport struct {
 	Quota     int64 // their sum
 	Existing  int   // refunds imported before
 	Revoked   int   // of those, taken back on the old site since
+	Completed int   // of those, with requests that were missing until now; Logs and Quota count them
 	PaidTwice int   // requests this site had refunded already; left out
 	Cleaned   int   // requests whose usage log is gone
 	Foreign   int   // requests whose log id does not fit the logs here
@@ -44,11 +45,12 @@ const (
 // legacyEmptyRefund is one refund of the old site: the requests one redemption
 // code paid back.
 type legacyEmptyRefund struct {
-	Code      string
-	UserId    int
-	Active    bool
-	CreatedAt int64
-	Records   []*legacyEmptyRefundRecord
+	ImportedId int // the refund here when it was imported before
+	Code       string
+	UserId     int
+	Active     bool
+	CreatedAt  int64
+	Records    []*legacyEmptyRefundRecord
 }
 
 type legacyEmptyRefundRecord struct {
@@ -176,7 +178,7 @@ func ImportEmptyRefunds(database string, apply bool, progress func(step EmptyRef
 		return result, err
 	}
 	var imported []EmptyRefund
-	if err := DB.Select("id", "status", "legacy_code").Where("legacy_code IS NOT NULL").Find(&imported).Error; err != nil {
+	if err := DB.Select("id", "status", "log_count", "legacy_code").Where("legacy_code IS NOT NULL").Find(&imported).Error; err != nil {
 		return result, err
 	}
 	importedByCode := make(map[string]EmptyRefund, len(imported))
@@ -192,7 +194,15 @@ func ImportEmptyRefunds(database string, apply bool, progress func(step EmptyRef
 			if existing.Status == EmptyRefundStatusGranted && !legacy.Active {
 				revoked = append(revoked, existing.Id)
 			}
-			continue
+			if len(legacy.Records) == existing.LogCount {
+				continue
+			}
+			// This site had refunded the others first, or the old site was still
+			// writing this refund when it was imported. The latter are added now:
+			// they could be refunded again here. Without a usage log they cannot,
+			// and were perhaps stored by a request id that is not known any more.
+			legacy.ImportedId = existing.Id
+			legacy.Records = slices.DeleteFunc(legacy.Records, func(record *legacyEmptyRefundRecord) bool { return record.Log == nil })
 		}
 		added = append(added, legacy)
 		for _, record := range legacy.Records {
@@ -279,20 +289,27 @@ func importEmptyRefundBatch(batch []*legacyEmptyRefund, apply bool, result *Empt
 		return err
 	}
 	for _, legacy := range batch {
-		result.PaidTwice += len(legacy.Records)
+		if legacy.ImportedId == 0 {
+			result.PaidTwice += len(legacy.Records)
+		}
 	}
-	result.PaidTwice -= len(logs)
-	result.Refunds += len(refunds)
-	result.Logs += len(logs)
 	for _, refund := range refunds {
+		result.Logs += refund.LogCount
 		result.Quota += refund.Quota
+		if refund.Id > 0 {
+			result.Completed++
+		} else {
+			result.Refunds++
+			result.PaidTwice -= refund.LogCount
+		}
 	}
 	return nil
 }
 
 // planLegacyEmptyRefunds returns the refunds to store for those of the old site
 // and their requests, in the same order, without the requests refunded before.
-// A refund without any left is not stored.
+// A refund without any left is not stored. One with an id was imported before:
+// it holds only what is added to that one.
 func planLegacyEmptyRefunds(db *gorm.DB, legacyRefunds []*legacyEmptyRefund) ([]EmptyRefund, []EmptyRefundLog, error) {
 	var logs []EmptyRefundLog
 	for i, legacy := range legacyRefunds {
@@ -315,7 +332,7 @@ func planLegacyEmptyRefunds(db *gorm.DB, legacyRefunds []*legacyEmptyRefund) ([]
 		if log.RefundId != last { // still the place of the refund in legacyRefunds
 			last = log.RefundId
 			legacy := legacyRefunds[last]
-			refund := EmptyRefund{UserId: legacy.UserId, Status: EmptyRefundStatusRevoked, CreatedAt: legacy.CreatedAt, LegacyCode: &legacy.Code}
+			refund := EmptyRefund{Id: legacy.ImportedId, UserId: legacy.UserId, Status: EmptyRefundStatusRevoked, CreatedAt: legacy.CreatedAt, LegacyCode: &legacy.Code}
 			if legacy.Active {
 				refund.Status = EmptyRefundStatusGranted
 			}
@@ -331,8 +348,21 @@ func planLegacyEmptyRefunds(db *gorm.DB, legacyRefunds []*legacyEmptyRefund) ([]
 func createLegacyEmptyRefunds(tx *gorm.DB, refunds []EmptyRefund, logs []EmptyRefundLog) error {
 	next := 0
 	for chunk := range slices.Chunk(refunds, emptyRefundBatchSize) {
-		if err := tx.Create(&chunk).Error; err != nil {
-			return err
+		created := make([]EmptyRefund, 0, len(chunk))
+		for _, refund := range chunk {
+			if refund.Id == 0 {
+				created = append(created, refund)
+				continue
+			}
+			if err := tx.Model(&EmptyRefund{}).Where("id = ?", refund.Id).
+				Updates(map[string]any{"log_count": gorm.Expr("log_count + ?", refund.LogCount), "quota": gorm.Expr("quota + ?", refund.Quota)}).Error; err != nil {
+				return err
+			}
+		}
+		if len(created) > 0 {
+			if err := tx.Create(&created).Error; err != nil {
+				return err
+			}
 		}
 		// The ids GORM fills in count up by one, which they do not on every
 		// MySQL cluster (auto_increment_increment).

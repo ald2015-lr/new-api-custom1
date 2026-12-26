@@ -26,6 +26,9 @@ export const OWN_REFUNDS_QUERY_KEY = ['empty-refund', 'own']
 /** What an administrator sees of everyone's refunds. */
 export const ALL_REFUNDS_QUERY_KEY = ['empty-refund', 'all']
 
+/** The shorter period to look at, as in the server's list of top users. */
+export const RECENT_REFUND_DAYS = 30
+
 /** The requests that move money: each asks once, however often it is clicked. */
 export const CREATE_REFUND_KEY = ['empty-refund', 'create']
 export const REVOKE_REFUND_KEY = ['empty-refund', 'revoke']

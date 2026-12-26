@@ -16,14 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-/** Refunds that were not taken back, summed. */
-export type RefundTotals = {
-  user_count: number
+/** Refunds, summed. */
+export type RefundSum = {
   refund_count: number
   /** The refunded requests. */
   log_count: number
   quota: number
 }
+
+/** The sum of refunds that were not taken back. */
+export type RefundTotals = RefundSum & { user_count: number }
 
 export type RefundSummary = {
   /** How many days back a user can search. */
@@ -108,18 +110,48 @@ export type RefundResult = {
   scan: RefundScan | null
 }
 
-export type RefundTopUser = {
-  user_id: number
-  username: string
-  refund_count: number
-  log_count: number
-  quota: number
+/**
+ * Who paid a refund: this site to the balance, or the old refund site with a
+ * redemption code. The latter is an imported record of the past.
+ */
+export type RefundSource = 'site' | 'imported'
+
+/** What the list of everyone's refunds shows. Nothing set: all of them. */
+export type RefundFilter = {
+  /** A username or user ID. */
+  keyword: string
+  /** Exactly this user, instead of `keyword`. */
+  userId?: number
+  source?: RefundSource
+  /** Only the last days. */
+  days?: number
 }
 
+export type RefundTopUser = RefundSum & {
+  user_id: number
+  /** '' when the user is gone. */
+  username: string
+  /**
+   * All the quota the user ever used, before refunds; null when the user is
+   * gone.
+   */
+  used_before_refunds: number | null
+}
+
+/** The server also sends both sources in one sum, which is easy to misread. */
 export type RefundOverview = {
-  today: RefundTotals
-  total: RefundTotals
-  top_users: RefundTopUser[]
+  site: {
+    today: RefundTotals
+    total: RefundTotals
+    top_users: RefundTopUser[]
+    top_users_30_days: RefundTopUser[]
+  }
+  imported: {
+    /** All zero when nothing was imported. */
+    total: RefundTotals
+    last_at: number
+    top_users: RefundTopUser[]
+  }
 }
 
 export type RefundPage<T> = {
@@ -127,4 +159,9 @@ export type RefundPage<T> = {
   page_size: number
   total: number
   items: T[]
+}
+
+/** A page of everyone's refunds, with the sums of all pages. */
+export type AllRefundsPage = RefundPage<RefundRecord> & {
+  sums: Record<RefundSource | 'revoked', RefundSum>
 }

@@ -36,10 +36,12 @@ import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
+  AllRefundsPage,
   RefundOverview,
   RefundRecord,
 } from '@/features/empty-refund/types'
 import { api } from '@/lib/api'
+import { formatTimestampToDate } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 import {
@@ -62,18 +64,54 @@ const defaults = {
   excluded_models: '',
 }
 
+const reader = {
+  user_id: 5,
+  username: 'reader',
+  refund_count: 9,
+  log_count: 700,
+  quota: 4000000,
+  used_before_refunds: 5000000,
+}
+
+const nothing = { user_count: 0, refund_count: 0, log_count: 0, quota: 0 }
+
 const overview: RefundOverview = {
-  today: { user_count: 1, refund_count: 2, log_count: 3, quota: 500000 },
-  total: { user_count: 40, refund_count: 60, log_count: 1200, quota: 5000000 },
-  top_users: [
-    {
-      user_id: 5,
-      username: 'reader',
-      refund_count: 9,
-      log_count: 700,
-      quota: 4000000,
+  site: {
+    today: { user_count: 1, refund_count: 2, log_count: 3, quota: 500000 },
+    total: {
+      user_count: 40,
+      refund_count: 60,
+      log_count: 1200,
+      quota: 5000000,
     },
-  ],
+    top_users: [reader],
+    top_users_30_days: [
+      { ...reader, log_count: 30, quota: 1000000 },
+      {
+        ...reader,
+        user_id: 6,
+        username: '',
+        log_count: 20,
+        quota: 500000,
+        used_before_refunds: null,
+      },
+    ],
+  },
+  imported: {
+    total: {
+      user_count: 2,
+      refund_count: 7,
+      log_count: 9000,
+      quota: 50000000,
+    },
+    last_at: startTime,
+    top_users: [{ ...reader, log_count: 8000, quota: 45000000 }],
+  },
+}
+
+const siteOnly: RefundOverview = {
+  ...overview,
+  imported: { total: nothing, last_at: 0, top_users: [] },
 }
 
 const refund: RefundRecord = {
@@ -95,7 +133,15 @@ const refunds: RefundRecord[] = [
   { ...refund, id: 7, imported: true },
 ]
 
+const sums: AllRefundsPage['sums'] = {
+  site: { refund_count: 1, log_count: 3, quota: 500000 },
+  imported: { refund_count: 2, log_count: 1006, quota: 1000000 },
+  revoked: { refund_count: 1, log_count: 3, quota: 500000 },
+}
+
 let client: QueryClient
+/** What the server answers. */
+let answers: { overview: RefundOverview; list: Partial<AllRefundsPage> }
 
 function Fixture(props: { defaults?: Partial<typeof defaults> }) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
@@ -141,6 +187,12 @@ function listRequests() {
     .map(([, config]) => config?.params)
 }
 
+/** The switch between this site and the old system above one of the lists. */
+function sourceSwitch(list: 'top users' | 'all refunds') {
+  const groups = screen.getAllByRole('group', { name: 'Refunded by' })
+  return within(groups[list === 'top users' ? 0 : 1])
+}
+
 /** An admin who may see billing data but not change it. */
 function signInReader() {
   useAuthStore.getState().auth.setUser({
@@ -165,14 +217,19 @@ beforeEach(() => {
     currency: { ...DEFAULT_CURRENCY_CONFIG },
   })
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  Element.prototype.scrollIntoView = vi.fn()
+  answers = {
+    overview,
+    list: { total: refunds.length, items: refunds, sums },
+  }
   vi.spyOn(api, 'put').mockResolvedValue({
     data: { success: true, message: '' },
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     let data: unknown
-    if (url === '/api/empty_refund/overview') data = overview
+    if (url === '/api/empty_refund/overview') data = answers.overview
     else if (url === '/api/empty_refund/') {
-      data = { page: 1, page_size: 20, total: refunds.length, items: refunds }
+      data = { page: 1, page_size: 20, ...answers.list }
     } else throw new Error(`Unexpected GET ${url}`)
     return { data: { success: true, message: '', data } }
   })
@@ -283,21 +340,38 @@ describe('Empty response refund overview', () => {
     return within(table).getAllByRole('row').slice(1)
   }
 
-  it('shows the totals, the users with the most refunds and every refund', async () => {
+  /** The totals above the lists, as their label and text. */
+  function totals() {
+    return screen
+      .getAllByRole('term')
+      .map((term) => [term.textContent, term.nextElementSibling?.textContent])
+  }
+
+  /** The rows of the users with the most refunds, without the header. */
+  function topUserRows() {
+    const table = screen.getAllByRole('table')[0]
+    return within(table)
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) =>
+        within(row)
+          .getAllByRole('cell')
+          .map((cell) => cell.textContent)
+      )
+  }
+
+  it('shows what the old system paid apart from what this site paid', async () => {
     await renderSection()
 
     const rows = await refundRows()
-    expect(
-      screen
-        .getAllByRole('term')
-        .map((term) => [term.textContent, term.nextElementSibling?.textContent])
-    ).toEqual([
-      ['Refunded today', '$11 users, 3 requests'],
-      ['Refunded in total', '$1040 users, 1,200 requests'],
+    expect(totals()).toEqual([
+      ['Refunded by this site today', '$11 users, 3 requests'],
+      ['Refunded by this site in total', '$1040 users, 1,200 requests'],
+      [
+        'Refunded by the old refund system (imported records, not paid again)',
+        `$1002 users, 9,000 requestsLast refund there: ${formatTimestampToDate(startTime)}`,
+      ],
     ])
-    expect(
-      screen.getByRole('row', { name: /reader.*700.*\$8/ })
-    ).toBeInTheDocument()
     expect(rows).toHaveLength(4)
     expect(rows[1]).toHaveTextContent('Taken back')
     expect(rows[2]).toHaveTextContent(
@@ -309,22 +383,147 @@ describe('Empty response refund overview', () => {
     expect(listRequests()).toEqual([{ keyword: '', p: 1, page_size: 20 }])
   })
 
+  it('shows neither a third total nor a source switch without imported refunds', async () => {
+    answers.overview = siteOnly
+    await renderSection()
+
+    await refundRows()
+    expect(totals()).toHaveLength(2)
+    expect(screen.queryByRole('group', { name: 'Refunded by' })).toBeNull()
+    expect(screen.queryByText(/old system/i)).toBeNull()
+  })
+
+  it('lists the top users of this site first and those of the old system on request', async () => {
+    const user = await renderSection()
+    await refundRows()
+
+    expect(topUserRows()).toEqual([
+      ['reader5', '30', '$2', '$1020% refunded'],
+      ['6', '20', '$1', '-'],
+    ])
+    expect(
+      screen.getByText(
+        /What this site paid back to balances in the last 30 days.*Refunds of the old system are not in this list/
+      )
+    ).toBeInTheDocument()
+
+    await user.click(
+      within(screen.getAllByRole('group', { name: 'Period' })[0]).getByRole(
+        'button',
+        { name: 'All-time' }
+      )
+    )
+    expect(topUserRows()).toEqual([['reader5', '700', '$8', '$1080% refunded']])
+    expect(
+      screen.getByText(/Everything this site ever paid back to balances/)
+    ).toBeInTheDocument()
+
+    await user.click(
+      sourceSwitch('top users').getByRole('button', { name: 'Old system' })
+    )
+    expect(topUserRows()).toEqual([
+      ['reader5', '8,000', '$90', '$10900% refunded'],
+    ])
+    expect(
+      screen.getByText(/imported records of the past, this site does not pay/)
+    ).toBeInTheDocument()
+    // Only the list of all refunds has a period now.
+    expect(screen.getAllByRole('group', { name: 'Period' })).toHaveLength(1)
+  })
+
+  it('says that nobody got a refund in the last 30 days', async () => {
+    answers.overview = {
+      ...overview,
+      site: { ...overview.site, top_users_30_days: [] },
+    }
+    await renderSection()
+
+    await refundRows()
+    expect(topUserRows()).toEqual([
+      ['This site refunded nothing in the last 30 days'],
+    ])
+  })
+
+  it('lists the refunds counted for a top user after a click on the name', async () => {
+    const user = await renderSection()
+    await refundRows()
+
+    await user.click(screen.getByRole('button', { name: 'reader' }))
+
+    const search = screen.getByRole('textbox', { name: 'Username or user ID' })
+    expect(search).toHaveValue('reader')
+    expect(screen.getByRole('heading', { name: 'All refunds' })).toHaveFocus()
+    expect(
+      sourceSwitch('all refunds').getByRole('button', { name: 'This site' })
+    ).toHaveAttribute('aria-pressed', 'true')
+    await waitFor(() =>
+      expect(listRequests().at(-1)).toEqual({
+        user_id: 5,
+        source: 'site',
+        days: 30,
+        p: 1,
+        page_size: 20,
+      })
+    )
+
+    // The old system's refunds have no period.
+    await user.click(
+      sourceSwitch('all refunds').getByRole('button', { name: 'Old system' })
+    )
+    await waitFor(() =>
+      expect(listRequests().at(-1)).toEqual({
+        user_id: 5,
+        source: 'imported',
+        p: 1,
+        page_size: 20,
+      })
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Clear search' }))
+    expect(search).toHaveValue('')
+    await waitFor(() =>
+      expect(listRequests().at(-1)).toEqual({
+        keyword: '',
+        source: 'imported',
+        p: 1,
+        page_size: 20,
+      })
+    )
+  })
+
+  it('adds up the listed refunds without those taken back', async () => {
+    await renderSection()
+
+    await refundRows()
+    expect(
+      screen.getByText('3 refunds, 1,009 requests, $3 in total')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'This site: $1. Old refund system: $2 (imported records, not paid again).'
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Not counted: 1 refunds taken back, 3 requests, $1')
+    ).toBeInTheDocument()
+  })
+
   it('searches for the refunds of one user', async () => {
     const user = await renderSection()
     await refundRows()
+    answers.list = { total: 0, items: [] }
 
     await user.type(
       screen.getByRole('textbox', { name: 'Username or user ID' }),
       ' reader {enter}'
     )
 
-    await waitFor(() =>
-      expect(listRequests().at(-1)).toEqual({
-        keyword: 'reader',
-        p: 1,
-        page_size: 20,
-      })
-    )
+    expect(await screen.findByText('No matching refunds')).toBeInTheDocument()
+    expect(listRequests().at(-1)).toEqual({
+      keyword: 'reader',
+      p: 1,
+      page_size: 20,
+    })
     expect(api.put).not.toHaveBeenCalled()
   })
 
