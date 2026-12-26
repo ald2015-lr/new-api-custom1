@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -138,4 +139,41 @@ ORDER BY index_column.ordinal_position
 			}
 		})
 	}
+}
+
+// An action on many users writes its rows in a few statements, each with the
+// name of its user and an event of its own; a batch the database refuses is
+// named in the server log and does not keep the others from being written.
+func TestRecordAuditLogForUsers(t *testing.T) {
+	faults := useFaultyDB(t)
+	const count = auditLogBatchSize + 1
+	users, userIds := make([]User, count), make([]int, count)
+	for i := range users {
+		userIds[i] = i + 1
+		users[i] = User{Id: i + 1, Username: fmt.Sprintf("audited-%d", i+1), AffCode: fmt.Sprintf("audited-%d", i+1)}
+	}
+	require.NoError(t, DB.CreateInBatches(&users, 100).Error)
+	entry := AuditLog{ActorRole: common.RoleRootUser, Category: AuditCategoryOperation, Content: "Reset", Success: true, Other: AuditOther{Op: &AuditOperation{Action: "subscription.user_quota_reset"}}}
+
+	faults.set(nil)
+	RecordAuditLogForUsers(nil, userIds, entry)
+	assert.Len(t, faults.ran(""), 4, "names and rows of two batches")
+	var rows []AuditLog
+	require.NoError(t, DB.Order("user_id").Find(&rows).Error)
+	require.Len(t, rows, count)
+	events := map[string]struct{}{}
+	for i, row := range rows {
+		require.Equal(t, users[i].Username, row.Username)
+		require.Equal(t, "subscription.user_quota_reset", row.Other.Op.Action)
+		events[row.EventId] = struct{}{}
+	}
+	assert.Len(t, events, count)
+
+	faults.set(failOnce("INSERT INTO `audit_logs`", false, &mysqldriver.MySQLError{Number: 1205}))
+	logs := captureSystemLog(t, func() { RecordAuditLogForUsers(nil, userIds, entry) })
+	faults.set(nil)
+	assert.Contains(t, logs, "for users [1 2 3 ")
+	var written int64
+	require.NoError(t, DB.Model(&AuditLog{}).Count(&written).Error)
+	assert.EqualValues(t, count+1, written)
 }

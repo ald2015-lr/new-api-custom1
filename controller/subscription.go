@@ -431,11 +431,13 @@ func recordSubscriptionResetUserLogs(c *gin.Context, result *model.SubscriptionR
 	}
 	const action = "subscription.user_quota_reset"
 	params := map[string]any{"plan_id": result.PlanId, "plan_title": result.PlanTitle}
-	operation := model.AuditOperation{Action: action, Params: params}
-	content := auditContentEN(action, params)
-	for _, userId := range result.AffectedUserIds {
-		model.RecordLogWithAdminInfo(userId, model.LogTypeManage, content, adminInfo, &operation, c)
-	}
+	model.RecordAuditLogForUsers(c, result.AffectedUserIds, model.AuditLog{
+		ActorRole: c.GetInt("role"),
+		Category:  model.AuditCategoryOperation,
+		Content:   auditContentEN(action, params),
+		Other:     model.AuditOther{AdminInfo: adminInfo, Op: &model.AuditOperation{Action: action, Params: params}},
+		Success:   true,
+	})
 }
 
 // AdminCreateUserSubscription creates a new user subscription from a plan (no payment).
