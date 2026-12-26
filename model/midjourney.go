@@ -199,12 +199,6 @@ func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) 
 	return result.RowsAffected > 0, nil
 }
 
-func MjBulkUpdate(mjIds []string, params map[string]any) error {
-	return DB.Model(&Midjourney{}).
-		Where("mj_id in (?)", mjIds).
-		Updates(params).Error
-}
-
 func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 	return DB.Model(&Midjourney{}).
 		Where("id in (?)", taskIDs).

@@ -367,9 +367,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	cleanup()
-	// All stream goroutines have joined. Done from a successfully delivered
-	// protocol completion can now correct a cancellation that won while its
-	// callback was still running. Bare EOF and failed writes never qualify.
+	// All stream goroutines have joined. The scanner may reach the end of the
+	// body while the handler still works on the event that ends the response;
+	// the handler's Done says how the stream ended, whichever came first.
+	if sr.done && info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF {
+		info.StreamStatus.EndReason = relaycommon.StreamEndReasonDone
+	}
+	// Done from a successfully delivered protocol completion can also correct a
+	// cancellation that won while its callback was still running. Bare EOF and
+	// failed writes never qualify.
 	if sr.done && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) &&
 		info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone &&
 		errors.Is(info.StreamStatus.EndError, context.Canceled) && !info.StreamStatus.HasErrors() {

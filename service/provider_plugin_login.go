@@ -92,7 +92,7 @@ type pluginLoginPayload struct {
 	Issuer          string              `json:"issuer,omitempty"`
 	Fields          []string            `json:"fields,omitempty"`
 	Interval        int                 `json:"interval,omitempty"`
-	NextPollAt      int64               `json:"next_poll_at,omitempty"`
+	NextPollAtMs    int64               `json:"next_poll_at_ms,omitempty"`
 	DeviceExpiresAt int64               `json:"device_expires_at,omitempty"`
 	ClaimedUntil    int64               `json:"claimed_until,omitempty"`
 	View            PluginLoginStepView `json:"view"`
@@ -212,11 +212,11 @@ func ContinuePluginLogin(ctx context.Context, identity PluginLoginIdentity, chan
 		if flow.payload.Step != jsplugin.LoginStepDevice && flow.payload.Step != jsplugin.LoginStepPending {
 			return PluginLoginResult{}, common.NewMessage("This login step does not accept this input")
 		}
-		now := time.Now().Unix()
-		if flow.payload.DeviceExpiresAt > 0 && now >= flow.payload.DeviceExpiresAt {
+		now := time.Now()
+		if flow.payload.DeviceExpiresAt > 0 && now.Unix() >= flow.payload.DeviceExpiresAt {
 			return PluginLoginResult{}, common.NewMessage("The device code has expired")
 		}
-		if now < flow.payload.NextPollAt || flow.claimed() {
+		if now.UnixMilli() < flow.payload.NextPollAtMs || flow.claimed() {
 			// Too early, or a poll is running: the plugin is called at most
 			// once per interval.
 			return flow.result(PluginLoginStepView{Type: jsplugin.LoginStepPending, Interval: flow.payload.Interval}), nil
@@ -523,7 +523,7 @@ func (f *pluginLoginFlow) call(ctx context.Context, input any) (PluginLoginStepV
 		view.URL, view.Hint = step.URL, step.Hint
 	case jsplugin.LoginStepDevice:
 		next.Interval = cmp.Or(step.Interval, pluginLoginDefaultInterval)
-		next.NextPollAt = now.Add(time.Duration(next.Interval) * time.Second).Unix()
+		next.NextPollAtMs = now.Add(time.Duration(next.Interval) * time.Second).UnixMilli()
 		next.DeviceExpiresAt = now.Add(PluginLoginFlowTTL).Unix()
 		if step.ExpiresIn > 0 {
 			next.DeviceExpiresAt = min(next.DeviceExpiresAt, now.Add(time.Duration(step.ExpiresIn)*time.Second).Unix())
@@ -532,7 +532,7 @@ func (f *pluginLoginFlow) call(ctx context.Context, input any) (PluginLoginStepV
 		view.Interval, view.ExpiresAt = next.Interval, next.DeviceExpiresAt
 	case jsplugin.LoginStepPending:
 		next.Interval = cmp.Or(step.Interval, f.payload.Interval, pluginLoginDefaultInterval)
-		next.NextPollAt = now.Add(time.Duration(next.Interval) * time.Second).Unix()
+		next.NextPollAtMs = now.Add(time.Duration(next.Interval) * time.Second).UnixMilli()
 		view.Interval = next.Interval
 	case jsplugin.LoginStepFields:
 		next.Fields = next.Fields[:0]

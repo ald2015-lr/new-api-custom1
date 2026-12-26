@@ -170,7 +170,8 @@ func exchangeJwtForAccessToken(signedJWT string, proxy string) (string, time.Dur
 		return "", 0, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
-	resp, err := client.PostForm(authURL, data)
+	// All requests with this key wait for the token.
+	resp, err := service.WithTotalTimeout(client, 30*time.Second).PostForm(authURL, data)
 	if err != nil {
 		return "", 0, err
 	}

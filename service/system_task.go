@@ -18,8 +18,21 @@ const (
 	// systemTaskRunnerIdleInterval is the fallback poll interval used to pick up
 	// tasks created on other nodes and mark expired leases failed.
 	systemTaskRunnerIdleInterval = 15 * time.Second
-	systemTaskLockTTL            = 60 * time.Second
-	logCleanupBatchSize          = 100
+	// systemTaskLockTTL is the lease of a running task. It is renewed every
+	// systemTaskRenewInterval, sooner after a renewal that failed. A renewal
+	// that hangs is given up after systemTaskRenewTimeout. The run ends
+	// systemTaskLeaseMargin before the lease does, so that it is over when
+	// another node may start.
+	systemTaskLockTTL       = 60 * time.Second
+	systemTaskRenewInterval = systemTaskLockTTL / 3
+	systemTaskRenewTimeout  = 8 * time.Second
+	systemTaskRenewRetry    = 3 * time.Second
+	systemTaskLeaseMargin   = 10 * time.Second
+
+	logCleanupBatchSize = 2000
+	// logCleanupMaxBatchSize keeps one DELETE, and what it locks, small.
+	logCleanupMaxBatchSize = 5000
+	logCleanupAttempts     = 5
 
 	// systemTaskSchedulerInterval throttles how often the scheduler/stale-lock
 	// pass runs, independent of how often the runner wakes to claim tasks.
@@ -239,6 +252,7 @@ func runSystemTaskClaimPass(runnerID string) {
 		if task == nil {
 			continue
 		}
+		leaseEnd := time.Now().Add(systemTaskLockTTL)
 		claimedTask, claimed, err := model.ClaimSystemTask(task.ID, handler.Type(), runnerID, systemTaskLockUntil())
 		if err != nil {
 			logger.LogWarn(context.Background(), common.LogText("system task claim failed: %v", err))
@@ -250,7 +264,7 @@ func runSystemTaskClaimPass(runnerID string) {
 		dispatchHandler := handler
 		dispatchTask := claimedTask
 		gopool.Go(func() {
-			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
+			runWithLeaseHeartbeat(dispatchTask, runnerID, leaseEnd, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})
 		})
@@ -303,37 +317,86 @@ func runSystemTaskScheduler() {
 	}
 }
 
-// runWithLeaseHeartbeat renews the per-type lock on a background ticker while
-// fn runs. The TTL is a crash-detection window, not a task time limit: an
-// arbitrarily long handler stays alive as long as the heartbeat succeeds.
-func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	interval := systemTaskLockTTL / 3
-	if interval <= 0 {
-		interval = systemTaskLockTTL
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	done := make(chan struct{})
-
+// runWithLeaseHeartbeat renews the per-type lock while fn runs. The TTL is a
+// crash-detection window, not a task time limit: an arbitrarily long handler
+// stays alive as long as the lease, which ends at leaseEnd, is renewed in time.
+func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, leaseEnd time.Time, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				if err := model.RenewSystemTaskLock(task.TaskID, runnerID, systemTaskLockUntil()); err != nil {
-					cancel()
-					return
-				}
-			}
+		err := keepSystemTaskLease(ctx, leaseEnd, func(ctx context.Context) error {
+			return model.RenewSystemTaskLock(ctx, task.TaskID, runnerID, systemTaskLockUntil())
+		})
+		if err != nil {
+			err = fmt.Errorf("the lease of the task was not renewed in time: %w", err)
+			logger.LogWarn(context.Background(), common.LogText("system task %s stops: %v", task.TaskID, err))
+			cancel(err)
 		}
 	}()
-
 	fn(ctx)
-	close(done)
+}
+
+// keepSystemTaskLease renews the lease until ctx ends. It returns an error
+// when the lease is lost, or will be over soon: a renewal that fails or hangs
+// is tried again as long as the last successful one lasts.
+func keepSystemTaskLease(ctx context.Context, leaseEnd time.Time, renew func(ctx context.Context) error) error {
+	// Claiming the task may have taken a while already.
+	wait := min(systemTaskRenewInterval, time.Until(leaseEnd)-systemTaskLeaseMargin-systemTaskRenewTimeout)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+		begin := time.Now()
+		stop := leaseEnd.Add(-systemTaskLeaseMargin)
+		limit := min(systemTaskRenewTimeout, stop.Sub(begin))
+		renewCtx, cancel := context.WithTimeout(ctx, limit)
+		err := renew(renewCtx)
+		cancel()
+		switch {
+		case err == nil:
+			leaseEnd = begin.Add(systemTaskLockTTL)
+			wait = systemTaskRenewInterval
+		case ctx.Err() != nil:
+			return nil
+		case errors.Is(err, model.ErrSystemTaskLockLost), !time.Now().Add(systemTaskRenewRetry).Before(stop):
+			return err
+		default:
+			wait = systemTaskRenewRetry
+		}
+	}
+}
+
+// Pauses of the log cleanup. Tests lower them.
+var (
+	// logCleanupPause lets the other statements of the usage logs through.
+	logCleanupPause = 100 * time.Millisecond
+	// logCleanupRetryPause is the pause after the first failure of a step; it
+	// grows with each further one.
+	logCleanupRetryPause = 3 * time.Second
+	logCleanupStateEvery = 2 * time.Second
+)
+
+// logCleanupStep runs one step of the cleanup, up to logCleanupAttempts times
+// when it fails: over an unreliable line a run of hours meets an error sooner
+// or later. Every step may run twice; only ClickHouse goes on with a DELETE
+// whose answer was lost, and a second one would do all the work again.
+func logCleanupStep(ctx context.Context, task *model.SystemTask, step func() (int64, error)) (int64, error) {
+	for attempt := 1; ; attempt++ {
+		result, err := step()
+		if ctx.Err() != nil {
+			return result, context.Cause(ctx)
+		}
+		if err == nil || attempt == logCleanupAttempts || errors.Is(err, model.ErrSystemTaskLockLost) || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			return result, err
+		}
+		logger.LogWarn(context.Background(), common.LogText("system task %s: attempt %d of %d failed: %v", task.TaskID, attempt, logCleanupAttempts, err))
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Duration(attempt) * logCleanupRetryPause):
+		}
+	}
 }
 
 func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID string) {
@@ -346,38 +409,53 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		failSystemTask(task, runnerID, errors.New("target timestamp is required"))
 		return
 	}
-	if payload.BatchSize <= 0 {
-		payload.BatchSize = logCleanupBatchSize
-	}
+	// Tasks of older versions were stored with smaller batches.
+	batchSize := min(max(payload.BatchSize, logCleanupBatchSize), logCleanupMaxBatchSize)
 
 	state := LogCleanupState{}
 	if err := task.DecodeState(&state); err != nil {
 		failSystemTask(task, runnerID, err)
 		return
 	}
+	// The progress is only shown: a failure to save it is not one of the
+	// cleanup. Whether this node may go on is up to the lease, which ends ctx.
+	var savedAt time.Time
+	saveState := func() {
+		if time.Since(savedAt) >= logCleanupStateEvery {
+			savedAt = time.Now()
+			_ = model.UpdateSystemTaskState(task.TaskID, runnerID, state)
+		}
+	}
 
+	// Track whether the last pass deleted anything so a fresh recount that still
+	// reports remaining rows resumes immediately instead of waiting for the lock
+	// to expire. If a whole pass deletes nothing and the recount still finds
+	// rows, they cannot be removed and we fail instead of busy-looping. Without
+	// the recount a pass whose only DELETE lost its answer would look the same.
+	progressed := true
 	for {
-		remaining, err := model.CountOldLog(ctx, payload.TargetTimestamp)
+		remaining, err := logCleanupStep(ctx, task, func() (int64, error) {
+			return model.CountOldLog(ctx, payload.TargetTimestamp)
+		})
 		if err != nil {
 			failSystemTask(task, runnerID, err)
 			return
 		}
 		syncLogCleanupStateFromRemaining(&state, remaining)
-		if err := model.UpdateSystemTaskState(task.TaskID, runnerID, state); err != nil {
-			logSystemTaskLockError(ctx, task, err)
-			return
-		}
+		saveState()
 		if state.Remaining == 0 {
 			break
 		}
+		if !progressed {
+			failSystemTask(task, runnerID, errors.New("no log rows were deleted"))
+			return
+		}
 
-		// Track whether this pass deleted anything so a fresh recount that still
-		// reports remaining rows resumes immediately instead of waiting for the
-		// lock to expire. If a whole pass deletes nothing while rows remain, the
-		// rows cannot be removed and we fail instead of busy-looping.
-		progressed := false
+		progressed = false
 		for state.Remaining > 0 {
-			rowsAffected, err := model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
+			rowsAffected, err := logCleanupStep(ctx, task, func() (int64, error) {
+				return model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, batchSize)
+			})
 			if err != nil {
 				failSystemTask(task, runnerID, err)
 				return
@@ -397,16 +475,11 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 				state.Remaining = 0
 			}
 			state.Progress = logCleanupProgress(state.Processed, state.Total)
-
-			if err := model.UpdateSystemTaskState(task.TaskID, runnerID, state); err != nil {
-				logSystemTaskLockError(ctx, task, err)
-				return
+			saveState()
+			select {
+			case <-ctx.Done():
+			case <-time.After(logCleanupPause):
 			}
-		}
-
-		if !progressed {
-			failSystemTask(task, runnerID, errors.New("no log rows were deleted"))
-			return
 		}
 	}
 
@@ -415,13 +488,13 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 	if state.Total < state.Processed {
 		state.Total = state.Processed
 	}
-	if err := model.UpdateSystemTaskState(task.TaskID, runnerID, state); err != nil {
-		logSystemTaskLockError(ctx, task, err)
-		return
-	}
+	savedAt = time.Time{}
+	saveState()
 
 	result := LogCleanupResult{DeletedCount: state.Processed}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, ""); err != nil {
+	if _, err := logCleanupStep(ctx, task, func() (int64, error) {
+		return 0, model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, "")
+	}); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 	}
 }

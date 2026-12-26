@@ -231,6 +231,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
 | 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`common/tcp.go`、`common/tcp_linux.go`、`common/tcp_other.go`（`NewSilenceLimitedDialer`，数据库和 `service/http_client.go` 的 `newUpstreamDialer` 都用；时限内必须探测好几次，否则丢一个包就会切断正常的连接）、`model/main.go`（`mysqlConnector`：登录的时限；`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
+| 新文件 `model/schema_check.go`（`schema_checks` 表、`checkSchema`、`autoMigrateTables`；`migrateBesideOtherNodes`：别的服务器同时在改表时再试，主库和单独的日志库都用），以及 `model/main.go`（`migrateDB` 拆成 `migrateTables`：只在表结构可能变了时跑，和每次都跑的补数据；`mainTables` 是全部的表）、`model/migration_dialector.go`（数据库名只问一次；读列的时候别的服务器正好加了一列，也不会崩溃）、`service/authz/{seed,enforcer,adapter}.go`、`service/system_task.go`（`keepSystemTaskLease`、清理日志）、`service/node_sync.go`、`controller/channel-test.go`（`channelTestTimeout`）、`controller/misc.go`（`statusPayload`）；测试 `model/schema_check_test.go` 等 | 重启和后台任务（见第四十七节）。上游新增的表加进 `mainTables`，**改表结构的步骤放进 `migrateTables`**，每次启动都要跑的才放 `migrateDB`；放改表步骤的新文件名要加进 `schema_check.go` 开头的 `go:embed`，否则改了步骤却不会重新检查。上游改 `migrateDB` 里的 `AutoMigrate` 时，注意不要把两处合成一处 |
 | 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）、`web/src/lib/server-error-message.ts`（`isUnansweredRequest`）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing` |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
@@ -940,7 +941,7 @@ FROM invite_rewards WHERE status = 'pending' ORDER BY id DESC LIMIT 50;
 - root 也可以只在某个管理员的权限表里取消「充值与订阅管理」「兑换码」，这个人仍显示为「管理员」；「永远看不到充值信息」的保证只对副管理员成立。
 
 **升级说明：**
-- 主节点每次启动时按代码里的默认值重写管理员角色的权限（`casbin_rule` 里 `role:admin` 的行），root 单独给某个管理员调过的权限（`user:<ID>` 的行）不动。引入副管理员时管理员角色有「充值与订阅管理」「兑换码」；第二十八节之后管理员角色不再有「兑换码」，多了系统设置、插件、运维、模型审计等，详见第二十八节；`authz_roles` 多一行 `deputy`；
+- 主节点每次启动时按代码里的默认值核对管理员角色的权限（`casbin_rule` 里 `role:admin` 的行），只改不一样的，root 单独给某个管理员调过的权限（`user:<ID>` 的行）不动。引入副管理员时管理员角色有「充值与订阅管理」「兑换码」；第二十八节之后管理员角色不再有「兑换码」，多了系统设置、插件、运维、模型审计等，详见第二十八节；`authz_roles` 多一行 `deputy`；
 - 副管理员身份保存在 `casbin_rule` 表里（`ptype='g'`、`v0='user:<用户ID>'`、`v1='role:deputy'`）。每次判断充值权限都直接读库，设为或取消副管理员后所有节点立即生效；
 - 多节点部署：**先升级主节点**（没有设置 `NODE_TYPE=slave` 的节点），**再升级所有从节点，全部节点都换成新版本之后再创建副管理员**。原因：从节点先于主节点升级时，在主节点写入新的管理员权限之前，这个从节点上的管理员会暂时看不到充值信息（最多 `SYNC_FREQUENCY` 秒，偏安全）；还在跑旧版本的节点不认识副管理员，会把副管理员当成普通管理员。单节点部署（本仓库的 `deploy/docker-compose.yml`）升级时不受这一条影响，回滚见下一条；
 - **回滚**：换回没有副管理员功能的旧版本之前，先在用户列表里把每个副管理员「设为管理员」或「降级」（用下面「排查」里的 SQL 列出副管理员）。旧版本不认识副管理员，会把他们当成完整的管理员：能看到所有充值订单、兑换码，能加减额度、看充值日志，单节点部署也一样。旧版本上的「降级」也不会去掉副管理员标记。回滚后再升级回来时，用同一条 SQL 查一遍：标记仍在的管理员重新按副管理员处理（只会更受限，想恢复完整管理员就「设为管理员」）；普通用户身上的标记不起作用，「提升」时会一起清掉，也可以直接删掉这一行（`DELETE FROM casbin_rule WHERE ptype = 'g' AND v0 = 'user:<用户ID>' AND v1 = 'role:deputy';`）；
@@ -1276,13 +1277,12 @@ services:
 
 ### 5. 发布、重启时少报错
 
-实测（定制版 `df1bb3a`，数据库已初始化）：new-api 启动时要先做约 1,270 次数据库往返（逐个检查表结构），这段时间端口不响应，前面的 nginx 返回 502。
+new-api 启动完成之前端口不响应，前面的 nginx 返回 502。表结构没变时启动只要约 60 次数据库往返，更新后的第一次要检查全部表，约 900 次、16 张表同时查（见第四十七节）。往返 40 毫秒时实测：
 
-| 应用到数据库的往返 | 启动到能响应 |
-|---|---|
-| 同一台机器（约 0 ms） | 0.4 秒 |
-| 10 ms | 13 秒 |
-| 50 ms | 60 秒 |
+| 启动 | 以前 | 现在 |
+|---|---|---|
+| 普通重启 | 78 秒 | 2 秒 |
+| 更新后的第一次 | 78 秒 | 7 秒 |
 
 停止旧容器时，new-api 先关掉端口，再等正在进行的请求（主要是流式回复）结束，最多等 `SHUTDOWN_TIMEOUT_SECONDS`（默认 120 秒）；而 Docker 默认只给 10 秒，到时直接强杀。所以每次发布的不可用时间大约是「等待时间 + 启动时间」。
 
@@ -2199,7 +2199,7 @@ UPDATE options SET value = 'false' WHERE "key" = 'PrivilegedSignInReviewRequired
 
 **升级：**
 
-- 不改表结构，不需要迁移数据。主节点（没有设置 `NODE_TYPE=slave` 的节点）每次启动时重写 `casbin_rule` 里 `role:admin` 的行：删掉兑换码的 2 行，加 12 行（系统设置、插件、运维、模型审计各 2 行，渠道「编辑敏感设置」「查看完整密钥」2 行，任务插件绑定、审计日志查看各 1 行），共 17 行；`user:<ID>` 的单独权限行和副管理员标记（`ptype='g'`）不动；
+- 不改表结构，不需要迁移数据。主节点（没有设置 `NODE_TYPE=slave` 的节点）每次启动时核对 `casbin_rule` 里 `role:admin` 的行，有不同才改：删掉兑换码的 2 行，加 12 行（系统设置、插件、运维、模型审计各 2 行，渠道「编辑敏感设置」「查看完整密钥」2 行，任务插件绑定、审计日志查看各 1 行），共 17 行；`user:<ID>` 的单独权限行和副管理员标记（`ptype='g'`）不动；
 - **先升级主节点，再升级从节点。** 新版本只认代码里仍列为默认的角色权限：主节点重写之前，已升级的从节点上管理员马上看不到兑换码，新开放的功能要等主节点写入后下一次同步（`SYNC_FREQUENCY` 秒）才能用；还在跑旧版本的节点在主节点重写后同样看不到兑换码，系统设置等仍然只让 root 进；
 - 想让某个管理员继续管理兑换码（或支付网关）：root 在他的权限表里勾上对应格子；
 - 查看管理员角色现在的权限行：
@@ -2934,3 +2934,35 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 - 第一次启动时自动把 `channels` 表的 `group` 列加长（MySQL 和 PostgreSQL，日志里有「channels.group 已从 64 个字符加宽到 1024 个字符」），渠道表很小，不到一秒；以后启动不再做。SQLite 不限制长度，不用改；
 - 可以直接回滚：旧版本照常启动，不会把这一列改回去，已经存好的长分组列表照样能用；
 - 多台服务器新旧版本同时运行也可以，互相能收到对方的改动。旧版本保存渠道还是老办法，全部升级后才都变快。
+
+## 四十七、重启只要几秒；一家上游、一次断线不再拖住后台任务
+
+**重启：** 以前每次启动都要把近 80 张表逐列、逐个索引检查一遍，数据库在公网上（往返 40 毫秒）时停机约 78 秒，崩溃后自动重启也一样。现在分两种：
+
+- **表结构没变**（普通重启）：约 2 秒。程序在 `schema_checks` 表里记着上次检查时「程序要的」和「数据库里实际的」表结构，两样都没变才跳过。中间跑过别的版本、手动改过表、恢复过备份，实际的表结构对不上，会自动重新检查；
+- **更新后的第一次**：检查全部表，约 7 秒，加上真正改表的时间。这次改了表的话，下一次启动还会再检查一遍，确认没有要改的了才记下来。
+
+启动日志里能看到是哪一种：「数据库表结构和上次检查时一样，不再逐个检查……」或「检查 N 张表的结构用了……」。想强制检查一次，在 compose 的 `environment` 里加 `FORCE_SCHEMA_CHECK=true`，`docker compose up -d`，之后删掉。没有版本号的自己编译的程序也一样，改了模型或迁移代码会自动检查。
+
+跳过的只有检查表结构。补登录版本、旧访问令牌的期限、Telegram 绑定这些每次都做，但先看有没有要补的：以前每次启动都会锁一下整张用户表，每个绑定了 Telegram 的用户还要往返三次。
+
+几台服务器可以同时更新，日志另放一个数据库（`LOG_SQL_DSN`）时也一样：两台同时加同一列或同一个索引时，慢的那台过 3 秒再查一次，不再退出重来。只要表结构还在变就一直试下去，连续 3 次出错而表结构没有任何变化才退出。日志表很大、这次更新又要加几个索引时，几台都要等索引建完才启动完成。
+
+**权限：**
+
+- 数据库慢或断线时，后台每 30 秒重新读一次权限，不再让管理员的每个页面跟着等，读到之前照旧用上一份；
+- 主节点启动时以前会先删掉管理员角色的全部权限再一条条加回来，别的服务器正好在这几秒里读权限，管理员就会有一阵子什么都打不开。现在只改不一样的，一次改完。
+
+**自动测试渠道、检查上游模型：** 收了请求却不回答的上游，以前会让整轮测试停半小时以上，其他渠道都不测，自动禁用的也不会恢复。现在每个渠道最多 2 分钟，超时算测试失败，接着测下一个；「自动禁用」的响应时间设得更长时，上限是那个时间再加 10 秒。读上游的模型列表最多 30 秒。只生成图片、一次要两分钟以上的渠道，会被算作测试失败：在渠道里换一个快的测试模型，或者把响应时间调大。
+
+**清理旧日志：** 每条语句删 2000 条（以前 100 条），两批之间停 0.1 秒，进度每 2 秒更新一次。一步失败会再试，最多 5 次，断一次线不用重新开始；数据库已经删完、只是回答丢了时，会重新数一遍再下结论，不会报失败。删掉的空间留给新日志用，**硬盘上的文件不会变小**；要真正还给硬盘，得重建日志表，另外安排。
+
+**后台任务的租约：** 清理日志、测试渠道这类任务同一时间只有一台在做，靠每 20 秒续一次租约。以前续租失败一次就停；现在一直试到租约快到期才停，每次最多等 8 秒，并且在到期前 10 秒停下，不会有两台同时做。
+
+**其他会卡住的地方：**
+
+- 访客的连接很慢时，`/api/status` 的回答发不出去，会一直占着设置的锁；这时只要有一项设置要更新，之后所有请求都得等。现在发送时不占锁；
+- 别的服务器改了设置、权限、渠道，每一项各自更新：渠道很多、线路慢时，不再让权限和设置的改动排在后面；
+- 渠道被删时还没画完的 Midjourney 任务，以前只标记失败，现在退回额度。
+
+**升级与回滚：** 新增一张表 `schema_checks`，启动时自动创建。回滚安全：旧版本不认识这张表，照旧每次都检查；再升级回来时，旧版本改过表就会重新检查。

@@ -4,7 +4,9 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -63,6 +65,71 @@ func TestInitSeedsBuiltInRolesAndPoliciesOnce(t *testing.T) {
 		assert.Equal(t, permission.Resource == ResourceBilling, Can(2, common.RoleAdminUser, permission), permission)
 		assert.False(t, Can(3, common.RoleCommonUser, permission), permission)
 	}
+}
+
+// Another node may read the policy at any moment: a start that deleted the rows
+// and added them one by one took the administrators' permissions away meanwhile.
+func TestRestartLeavesUnchangedBuiltInRowsAlone(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	assert.True(t, BuiltInRolesChanged())
+
+	var writes []string
+	record := func(tx *gorm.DB) { writes = append(writes, tx.Statement.Table) }
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:create", record))
+	require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:delete", record))
+	require.NoError(t, Init(db))
+	assert.Empty(t, writes)
+	assert.False(t, BuiltInRolesChanged())
+	assert.True(t, Can(2, common.RoleAdminUser, ChannelRead))
+
+	// Only what differs is repaired, all of it in one transaction.
+	require.NoError(t, db.Where("v0 = ? AND v1 = ?", RoleSubject(BuiltInRoleAdmin), ResourceChannel).Delete(&model.CasbinRule{}).Error)
+	require.NoError(t, db.Create(&model.CasbinRule{Ptype: "p", V0: RoleSubject(BuiltInRoleAdmin), V1: ResourceRedemption, V2: ActionRead, V3: EffectAllow}).Error)
+	require.NoError(t, db.Model(&model.AuthzRole{}).Where(&model.AuthzRole{Key: BuiltInRoleAdmin}).Update("enabled", false).Error)
+	writes = nil
+	require.NoError(t, Init(db))
+	assert.Equal(t, []string{"authz_roles", "casbin_rule", "casbin_rule"}, writes)
+	assert.True(t, BuiltInRolesChanged())
+	assert.Len(t, adminRoleRows(t, db), len(PermissionsForRole(BuiltInRoleAdmin)))
+	assert.NotContains(t, adminRoleRows(t, db), "redemption:read")
+}
+
+func TestPermissionChecksGoOnWhileThePolicyLoads(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	reading, answer := make(chan struct{}, 2), make(chan struct{})
+	var slowReads atomic.Int32
+	slowReads.Store(2)
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:slow", func(tx *gorm.DB) {
+		if _, policy := tx.Statement.Dest.(*[]model.CasbinRule); policy && slowReads.Add(-1) >= 0 {
+			reading <- struct{}{}
+			<-answer
+		}
+	}))
+	reloads := make(chan error, 2)
+	go func() { reloads <- ReloadPolicy() }()
+	<-reading
+
+	checked := make(chan bool, 1)
+	go func() { checked <- Can(2, common.RoleAdminUser, ChannelRead) }()
+	select {
+	case allowed := <-checked:
+		assert.True(t, allowed)
+	case <-time.After(10 * time.Second):
+		t.Error("a permission check waited for the database read of the reload")
+	}
+
+	// A reload that starts later must also read later.
+	go func() { reloads <- ReloadPolicy() }()
+	select {
+	case <-reading:
+		t.Error("two reloads read the policy at the same time")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(answer)
+	require.NoError(t, <-reloads)
+	require.NoError(t, <-reloads)
 }
 
 func TestInitOnSlaveOnlyLoadsPolicies(t *testing.T) {

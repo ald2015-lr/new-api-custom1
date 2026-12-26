@@ -103,3 +103,33 @@ func TestSiteStatisticsUseTheLogHours(t *testing.T) {
 		})
 	}
 }
+
+// One statement for millions of logs locks them all until it ends, and an error
+// near the end undoes all of it. PostgreSQL and SQLite ignored the limit.
+func TestOldLogsAreDeletedInBatches(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useInviteTestDatabase(t, dialect, "", &Log{})
+			previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(common.MainDatabaseType())
+			t.Cleanup(func() {
+				LOG_DB = previousLogDB
+				common.SetLogDatabaseType(previousLogType)
+			})
+			var logs []Log
+			for i := range 30 {
+				logs = append(logs, Log{UserId: 1, CreatedAt: 1000 + int64(i)})
+			}
+			require.NoError(t, db.Create(&logs).Error)
+			for _, want := range []int64{10, 10, 5, 0} {
+				deleted, err := DeleteOldLogBatch(t.Context(), 1025, 10)
+				require.NoError(t, err)
+				assert.Equal(t, want, deleted)
+			}
+			var left []int64
+			require.NoError(t, db.Model(&Log{}).Order("created_at").Pluck("created_at", &left).Error)
+			assert.Equal(t, []int64{1025, 1026, 1027, 1028, 1029}, left)
+		})
+	}
+}

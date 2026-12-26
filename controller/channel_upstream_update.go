@@ -352,6 +352,11 @@ func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 	return io.ReadAll(response.Body)
 }
 
+// upstreamModelListTimeout bounds one request for a model list, its answer
+// included: an upstream that stays silent would hold up the check of all other
+// channels. Tests lower it.
+var upstreamModelListTimeout = 30 * time.Second
+
 // sendFetchModelsRequest sends a model list request through the channel's
 // proxy and TLS setting. The caller closes the response body.
 func sendFetchModelsRequest(method string, requestURL string, channel *model.Channel, headers http.Header) (*http.Response, error) {
@@ -372,7 +377,7 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(request)
+	return service.WithTotalTimeout(client, upstreamModelListTimeout).Do(request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {

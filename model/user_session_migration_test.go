@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,12 @@ func (recorder *migrationSQLRecorder) reset() {
 	recorder.mu.Lock()
 	recorder.statements = nil
 	recorder.mu.Unlock()
+}
+
+func (recorder *migrationSQLRecorder) all() []string {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	return slices.Clone(recorder.statements)
 }
 
 func (recorder *migrationSQLRecorder) schemaMutations() []string {

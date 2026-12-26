@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -123,6 +124,22 @@ func InitializeExternalIdentityClaims() error {
 	if err := DB.Unscoped().Select("id", "telegram_id").
 		Where("telegram_id <> ?", "").Find(&users).Error; err != nil {
 		return err
+	}
+	// This runs on every start: only the bindings without a claim cost
+	// anything, three round trips each.
+	var claims []ExternalIdentityClaim
+	if err := DB.Select("subject", "user_id").Where("provider = ?", ExternalIdentityProviderTelegram).Find(&claims).Error; err != nil {
+		return err
+	}
+	owners := make(map[string]int, len(claims))
+	for _, claim := range claims {
+		owners[claim.Subject] = claim.UserId
+	}
+	users = slices.DeleteFunc(users, func(user User) bool {
+		return owners[strings.TrimSpace(user.TelegramId)] == user.Id
+	})
+	if len(users) == 0 {
+		return nil
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		for _, user := range users {

@@ -143,6 +143,17 @@ func newRelayHTTPClient(transport http.RoundTripper) *http.Client {
 	return client
 }
 
+// WithTotalTimeout is client with a limit for a whole request, its answer
+// included, unless it has a shorter one. The clients of the relay have none,
+// because an answer may take long; a token or a list of models may not.
+func WithTotalTimeout(client *http.Client, limit time.Duration) *http.Client {
+	limited := *client
+	if limited.Timeout == 0 || limited.Timeout > limit {
+		limited.Timeout = limit
+	}
+	return &limited
+}
+
 func clientCacheKey(proxyCacheKey string, policy HTTPTransportPolicy) string {
 	return proxyCacheKey + "\x00" + policy.cacheKeyPart()
 }
