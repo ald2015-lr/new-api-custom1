@@ -13,8 +13,10 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // A subscription_first user whose subscription cannot cover the request falls back to
@@ -216,4 +218,62 @@ func TestWalletBillingSessionMovesWalletUsageByNetCharge(t *testing.T) {
 			assert.Equal(t, walletQuota-int(tc.wantSpent), getUserQuota(t, userId))
 		})
 	}
+}
+
+// A database that fails is not a subscription without quota: the request ends
+// with a server error, and neither the wallet nor the subscription is charged.
+func TestSubscriptionDatabaseErrorDoesNotChargeTheWallet(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	truncate(t)
+	const userId, planId, subId, walletQuota = 860, 861, 862, 1_000_000
+	seedUser(t, userId, walletQuota)
+	require.NoError(t, model.DB.Create(&model.SubscriptionPlan{Id: planId, Title: "Trial", DurationUnit: model.SubscriptionDurationYear, DurationValue: 1, TotalAmount: 10_000}).Error)
+	model.InvalidateSubscriptionPlanCache(planId)
+	t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(planId) })
+	require.NoError(t, model.DB.Create(&model.UserSubscription{Id: subId, UserId: userId, PlanId: planId, AmountTotal: 10_000, EndTime: time.Now().Unix() + 86400, Status: "active"}).Error)
+	newSession := func(requestId string) (*BillingSession, *relaycommon.RelayInfo, *types.NewAPIError) {
+		relayInfo := &relaycommon.RelayInfo{UserId: userId, RequestId: requestId, IsPlayground: true, ForcePreConsume: true, OriginModelName: "gpt-test", UserSetting: dto.UserSetting{BillingPreference: "subscription_first"}}
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		session, apiErr := NewBillingSession(ctx, relayInfo, 2000)
+		return session, relayInfo, apiErr
+	}
+	failUpdates := func(fail bool) {
+		const name = "test:fail_subscription_update"
+		if !fail {
+			require.NoError(t, model.DB.Callback().Update().Remove(name))
+			return
+		}
+		require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+			if tx.Statement.Table == "user_subscriptions" {
+				_ = tx.AddError(&mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"})
+			}
+		}))
+	}
+
+	failUpdates(true)
+	session, _, apiErr := newSession("req-db-error")
+	failUpdates(false)
+	require.NotNil(t, apiErr)
+	assert.Nil(t, session)
+	assert.Equal(t, types.ErrorCodeUpdateDataError, apiErr.GetErrorCode())
+	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+	assert.Equal(t, walletQuota, getUserQuota(t, userId))
+	assert.Zero(t, getSubscriptionUsed(t, subId))
+
+	// The same for quota reserved later, while running out of it stays a 403.
+	session, relayInfo, apiErr := newSession("req-reserve")
+	require.Nil(t, apiErr)
+	assert.Equal(t, BillingSourceSubscription, relayInfo.BillingSource)
+	assert.Equal(t, "Trial", relayInfo.SubscriptionPlanTitle)
+	failUpdates(true)
+	err := session.Reserve(3000)
+	failUpdates(false)
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, types.ErrorCodeUpdateDataError, apiErr.GetErrorCode())
+	require.ErrorAs(t, session.Reserve(20_000), &apiErr)
+	assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.EqualValues(t, 2000, getSubscriptionUsed(t, subId))
+	assert.Equal(t, walletQuota, getUserQuota(t, userId))
 }
