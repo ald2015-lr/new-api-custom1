@@ -48,11 +48,13 @@ import {
 } from '@/components/ui/form'
 import { Switch } from '@/components/ui/switch'
 import { getEnabledModels } from '@/features/channels/api'
+import type { ModelPricingEntry } from '@/features/model-pricing/api'
 import {
   applyModelPrices,
   buildPriceChangeRows,
+  pricingFormValues,
   pricingOptions,
-  type PricingValues,
+  pricingSnapshot,
 } from '@/features/model-pricing/pricing'
 import { useMediaQuery } from '@/hooks'
 import {
@@ -71,6 +73,7 @@ import {
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageActionsPortal } from '../components/settings-page-context'
+import type { ModelPricingSnapshot } from './model-pricing-snapshots'
 import {
   ModelRatioVisualEditor,
   type ModelRatioVisualEditorHandle,
@@ -96,8 +99,13 @@ type ModelFormValues = {
 type ModelRatioFormProps = {
   form: UseFormReturn<ModelFormValues>
   savedValues: ModelFormValues
-  /** What the models of the last save had before it; {} is no own price. */
-  previousPrices?: ReadonlyMap<string, PricingValues> | null
+  /** What the models of the last save had before it. */
+  previousPrices?: ReadonlyMap<
+    string,
+    Pick<ModelPricingEntry, 'configured' | 'effective'>
+  > | null
+  /** Whether the open editor holds edits that are not in the draft yet. */
+  onPendingEditorChange?: (pending: boolean) => void
   onSave: (values: ModelFormValues) => Promise<void>
   onReset: () => void
   onConvertAll?: () => void
@@ -204,6 +212,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   form,
   savedValues,
   previousPrices,
+  onPendingEditorChange,
   onSave,
   onReset,
   onConvertAll,
@@ -227,12 +236,35 @@ export const ModelRatioForm = memo(function ModelRatioForm({
     control: form.control,
     name: 'ExposeRatioEnabled',
   })
+  // A built-in price is only known from before the model got its own.
+  const builtinPrices = useMemo(() => {
+    const prices = new Map<string, ModelPricingSnapshot>()
+    for (const [name, { configured, effective }] of previousPrices ?? []) {
+      const expression = effective['billing_setting.billing_expr']
+      if (Object.keys(configured).length > 0 || !expression) continue
+      const snapshot = pricingSnapshot(name, {
+        'billing_setting.billing_mode': 'tiered_expr',
+        'billing_setting.billing_expr': expression,
+      })
+      if (snapshot) prices.set(name, snapshot)
+    }
+    return prices
+  }, [previousPrices])
   const changeRows = useMemo(
-    () => buildPriceChangeRows(pricingOptions(savedValues), draftOptions),
-    [savedValues, draftOptions]
+    () =>
+      buildPriceChangeRows(
+        pricingOptions(savedValues),
+        draftOptions,
+        builtinPrices
+      ),
+    [savedValues, draftOptions, builtinPrices]
   )
   // The open editor commits its edits into the draft when saving.
   const pendingEditor = editMode === 'visual' && editorDirty
+  useEffect(() => {
+    onPendingEditorChange?.(pendingEditor)
+    return () => onPendingEditorChange?.(false)
+  }, [pendingEditor, onPendingEditorChange])
   const hasChanges =
     changeRows.length > 0 ||
     pendingEditor ||
@@ -340,21 +372,15 @@ export const ModelRatioForm = memo(function ModelRatioForm({
     const restored = applyModelPrices(
       pricingOptions(form.getValues()),
       new Map(
-        [...previousPrices].map(([name, price]) => [
+        [...previousPrices].map(([name, { configured }]) => [
           name,
-          { 'billing_setting.plugin_billing_expr': {}, ...price },
+          { 'billing_setting.plugin_billing_expr': {}, ...configured },
         ])
       )
     )
-    for (const field of modelJsonFields) {
-      handleFieldChange(field.name, restored[field.name])
+    for (const [field, value] of Object.entries(pricingFormValues(restored))) {
+      handleFieldChange(field as keyof ModelFormValues, value)
     }
-    handleFieldChange('BillingMode', restored['billing_setting.billing_mode'])
-    handleFieldChange('BillingExpr', restored['billing_setting.billing_expr'])
-    handleFieldChange(
-      'PluginBillingExpr',
-      restored['billing_setting.plugin_billing_expr']
-    )
     toast.success(
       t(
         'The prices from before the last save are back as unsaved changes. Check them, then save.'
@@ -564,6 +590,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               billingExpr={form.watch('BillingExpr')}
               pluginBillingExpr={form.watch('PluginBillingExpr')}
               candidateModelNames={enabledModelsQuery.data?.data}
+              builtinPrices={builtinPrices}
               candidateModelsLoading={
                 isUnsetVariant && enabledModelsQuery.isLoading
               }

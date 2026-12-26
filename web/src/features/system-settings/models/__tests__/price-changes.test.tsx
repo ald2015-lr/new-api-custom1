@@ -246,6 +246,30 @@ it('lists every change in the confirmation and saves only after confirming', asy
   })
 })
 
+it('shows long model names in full, so that similar ones can be told apart', async () => {
+  const user = userEvent.setup()
+  const names = [
+    'claude-sonnet-4-5-20250929',
+    'claude-sonnet-4-5-20250929-thinking',
+  ]
+  await renderForm({
+    draft: {
+      ModelPrice: JSON.stringify({
+        'gpt-image-2': 0.04,
+        ...Object.fromEntries(names.map((name) => [name, 1])),
+      }),
+    },
+  })
+
+  await user.click(saveButton())
+  const dialog = await screen.findByRole('alertdialog')
+  for (const name of names) {
+    const shown = within(dialog).getByText(name)
+    expect(shown).toHaveClass('wrap-anywhere')
+    expect(shown).not.toHaveClass('truncate')
+  }
+})
+
 it('names a price that the change removes', async () => {
   const user = userEvent.setup()
   await renderForm({ draft: { CacheRatio: '{}' } })

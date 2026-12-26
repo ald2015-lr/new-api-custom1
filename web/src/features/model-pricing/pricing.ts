@@ -175,6 +175,23 @@ export function pricingOptions(
   ) as PricingOptions
 }
 
+/** The form fields that hold these prices; the counterpart of pricingOptions. */
+export function pricingFormValues(options: PricingOptions) {
+  return {
+    ModelPrice: options.ModelPrice,
+    ModelRatio: options.ModelRatio,
+    CompletionRatio: options.CompletionRatio,
+    CacheRatio: options.CacheRatio,
+    CreateCacheRatio: options.CreateCacheRatio,
+    ImageRatio: options.ImageRatio,
+    AudioRatio: options.AudioRatio,
+    AudioCompletionRatio: options.AudioCompletionRatio,
+    BillingMode: options['billing_setting.billing_mode'],
+    BillingExpr: options['billing_setting.billing_expr'],
+    PluginBillingExpr: options['billing_setting.plugin_billing_expr'],
+  }
+}
+
 export function pricingRows(options: PricingOptions): ModelPricingSnapshot[] {
   return buildModelSnapshots({
     modelPrice: options.ModelPrice,
@@ -191,16 +208,25 @@ export function pricingRows(options: PricingOptions): ModelPricingSnapshot[] {
   })
 }
 
-/** Models whose draft price differs from the saved one. */
+/**
+ * Models whose draft price differs from the saved one. `builtin` holds the
+ * known prices of models that have none of their own.
+ */
 export function buildPriceChangeRows(
   saved: PricingOptions,
-  draft: PricingOptions
+  draft: PricingOptions,
+  builtin?: ReadonlyMap<string, ModelPricingSnapshot>
 ): ModelRow[] {
   const savedByName = new Map(pricingRows(saved).map((row) => [row.name, row]))
   const draftByName = new Map(pricingRows(draft).map((row) => [row.name, row]))
   return [...new Set([...savedByName.keys(), ...draftByName.keys()])]
     .map((name) =>
-      buildModelRow(name, savedByName.get(name), draftByName.get(name))
+      buildModelRow(
+        name,
+        savedByName.get(name),
+        draftByName.get(name),
+        builtin?.get(name)
+      )
     )
     .filter((row) => row.isDraftChanged)
     .sort((a, b) => a.name.localeCompare(b.name))

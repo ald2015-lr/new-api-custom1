@@ -17,9 +17,19 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  Outlet,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type {
@@ -55,14 +65,19 @@ class PricingServer {
     'image-maker': { ModelPrice: 0.04 },
     'video-maker': { ModelPrice: 0.5 },
   }
+  /** Built-in prices of models that have none of their own. */
+  builtins: Record<string, PricingValues> = {}
   enabled = ['chat-large', 'chat-small', 'chat-new', 'task-new']
   vendors = [{ id: 1, name: 'Acme' }]
+  vendorOf: Record<string, number> = { 'chat-large': 1, 'chat-new': 1 }
   status: Record<string, unknown> = {}
   conversion: Record<string, unknown> = {
     expression: 'tier("base", p * 3 + c * 9 + cr * 0.3)',
   }
   requests: { method: string; url: string }[] = []
   saves: ModelPricingChange[][] = []
+  /** Ends the next requests of a kind this way, after they were carried out. */
+  failures: { save?: Error; reload?: Error; option?: Error } = {}
 
   entry(name: string): ModelPricingEntry {
     const configured = this.prices[name] ?? {}
@@ -70,7 +85,7 @@ class PricingServer {
       model_name: name,
       version: JSON.stringify(configured),
       configured,
-      effective: configured,
+      effective: this.prices[name] ?? this.builtins[name] ?? {},
       ...(['video-maker', 'task-new'].includes(name)
         ? { usage_schema: { seconds: { type: 'number', unit: 'second' } } }
         : {}),
@@ -83,19 +98,21 @@ class PricingServer {
       params instanceof URLSearchParams ? params.getAll('model') : []
     this.requests.push({ method: 'GET', url: `${url}?${names.join(',')}` })
     if (url === '/api/option/model_pricing') {
+      if (this.failures.reload) throw this.failures.reload
+      const shown = { ...this.builtins, ...this.prices }
       const options = Object.fromEntries(
         PRICING_KEYS.map((key) => [
           key,
           JSON.stringify(
             Object.fromEntries(
-              Object.entries(this.prices).flatMap(([name, price]) =>
+              Object.entries(shown).flatMap(([name, price]) =>
                 price[key] === undefined ? [] : [[name, price[key]]]
               )
             )
           ),
         ])
       )
-      const listed = names.length > 0 ? names : Object.keys(this.prices)
+      const listed = names.length > 0 ? names : Object.keys(shown)
       return {
         entries: listed.map((name) => this.entry(name)),
         options,
@@ -109,17 +126,34 @@ class PricingServer {
 
   patch = async (_url: string, body: { changes: ModelPricingChange[] }) => {
     this.saves.push(body.changes)
+    const conflict = body.changes.find(
+      (change) =>
+        change.expected_version !== this.entry(change.model_name).version
+    )
+    if (conflict) {
+      throw httpError(409, {
+        success: false,
+        message: `model pricing changed; reload before saving: ${conflict.model_name}`,
+      })
+    }
     for (const change of body.changes) {
-      expect(change.expected_version).toBe(
-        this.entry(change.model_name).version
-      )
       this.prices[change.model_name] = change.pricing
       if (Object.keys(change.pricing).length === 0) {
         delete this.prices[change.model_name]
       }
     }
+    const { save } = this.failures
+    delete this.failures.save
+    if (save) throw save
     return {}
   }
+}
+
+// What a response with an error status looks like to the console.
+function httpError(status: number, data: unknown): Error {
+  return Object.assign(new Error(`Request failed with status code ${status}`), {
+    response: { status, data },
+  })
 }
 
 let client: QueryClient
@@ -189,9 +223,9 @@ async function openPage() {
         data: {
           success: true,
           vendors: server.vendors,
-          data: ['chat-large', 'chat-new'].map((name) => ({
+          data: Object.entries(server.vendorOf).map(([name, vendor]) => ({
             model_name: name,
-            vendor_id: 1,
+            vendor_id: vendor,
           })),
         },
       }
@@ -213,9 +247,33 @@ async function openPage() {
       },
     }
   })
+  vi.spyOn(api, 'put').mockImplementation(async (url) => {
+    server.requests.push({ method: 'PUT', url })
+    if (server.failures.option) throw server.failures.option
+    return { data: { success: true } }
+  })
+  const root = createRootRoute({
+    component: () => (
+      <>
+        <Link to='/about'>Another page</Link>
+        <Outlet />
+      </>
+    ),
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([
+      createRoute({ getParentRoute: () => root, path: '/', component: Page }),
+      createRoute({
+        getParentRoute: () => root,
+        path: '/about',
+        component: () => <h1>Somewhere else</h1>,
+      }),
+    ]),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
   render(
     <QueryClientProvider client={client}>
-      <Page />
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
   await screen.findByRole('row', { name: /chat-large/ })
@@ -266,6 +324,24 @@ async function save(user: User) {
   )
   await waitFor(() => expect(client.isFetching()).toBe(0))
 }
+
+// Raises the ticked models and leaves the new prices in the draft.
+async function raise(user: User, names: string[], percent: string) {
+  for (const name of names) await tick(user, name)
+  const dialog = await openBatchDialog(user)
+  await user.click(within(dialog).getByRole('tab', { name: 'Raise or lower' }))
+  await user.type(within(dialog).getByLabelText('Change in %'), percent)
+  await user.click(
+    await within(dialog).findByRole('button', {
+      name: `Apply to ${names.length} models`,
+    })
+  )
+}
+
+const restoreButton = () =>
+  screen.queryByRole('button', {
+    name: 'Restore prices from before the last save',
+  })
 
 it('raises models ticked in two searches from their saved price with one request', async () => {
   const user = await openPage()
@@ -631,4 +707,260 @@ it('does not make an unpriced model free because its editor was left open', asyn
   expect(server.saves[0].map((change) => change.model_name)).toEqual([
     'chat-new',
   ])
+})
+
+it('restores the price from before a save whose answer was lost', async () => {
+  const success = vi.spyOn(toast, 'success')
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.08 })
+
+  await raise(user, ['image-maker'], '100')
+  server.failures.save = httpError(504, '<html>Gateway Timeout</html>')
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.16 })
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    /The server did not answer. The prices may be saved or not/
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
+  await waitFor(() =>
+    expect(success).toHaveBeenLastCalledWith(
+      'The last save did go through. These are the saved prices.'
+    )
+  )
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
+    '$0.16'
+  )
+  expect(screen.getByRole('button', { name: /Save model/ })).toBeDisabled()
+
+  await user.click(restoreButton() ?? document.body)
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.08 })
+})
+
+it('keeps the unsaved changes when a save without an answer was not stored', async () => {
+  const info = vi.spyOn(toast, 'info')
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+  vi.mocked(api.patch).mockRejectedValueOnce(new Error('Network Error'))
+  await save(user)
+
+  await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
+  await waitFor(() =>
+    expect(info).toHaveBeenLastCalledWith(
+      'The last save did not go through. Your changes are still unsaved.'
+    )
+  )
+  expect(restoreButton()).not.toBeInTheDocument()
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.08 })
+})
+
+it('keeps the other unsaved changes after somebody else changed one of the models', async () => {
+  const user = await openPage()
+  await raise(user, ['chat-large', 'image-maker', 'chat-small'], '100')
+  server.prices['image-maker'] = { ModelPrice: 0.05 }
+  await save(user)
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    /Some prices are no longer the ones this page loaded, so nothing was saved./
+  )
+  expect(server.prices['chat-large'].ModelRatio).toBe(1.5)
+
+  await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
+  await waitFor(() =>
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /Somebody else changed these 1 models meanwhile.*image-maker/
+    )
+  )
+  expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
+    '$0.05'
+  )
+  await save(user)
+  expect(server.saves.at(-1)?.map((change) => change.model_name)).toEqual(
+    expect.arrayContaining(['chat-large', 'chat-small'])
+  )
+  expect(server.prices['chat-large'].ModelRatio).toBe(3)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.05 })
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('never shows old prices as saved when the reload after a reset fails, and still restores them', async () => {
+  const before = structuredClone(server.prices)
+  const user = await openPage()
+  await user.click(screen.getByRole('button', { name: 'Reset prices' }))
+  server.failures.reload = new Error('timeout')
+  await user.click(
+    within(
+      await screen.findByRole('alertdialog', {
+        name: 'Reset all model prices?',
+      })
+    ).getByRole('button', { name: 'Reset' })
+  )
+
+  const retry = await screen.findByRole('button', { name: /Retry|Try again/ })
+  expect(screen.queryByText('chat-large')).not.toBeInTheDocument()
+  expect(server.prices).toEqual({})
+  delete server.failures.reload
+  await user.click(retry)
+  await waitFor(() => expect(restoreButton()).toBeVisible())
+  expect(screen.queryByText('image-maker')).not.toBeInTheDocument()
+
+  await user.click(restoreButton() ?? document.body)
+  await save(user)
+  expect(server.prices).toEqual(before)
+})
+
+it('shows the stored prices when only the switch of the ratio API could not be saved', async () => {
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+  await user.click(screen.getByRole('switch', { name: /Expose ratio API/ }))
+  server.failures.option = httpError(500, { success: false, message: 'no' })
+  await save(user)
+
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.08 })
+  expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
+    '$0.08'
+  )
+  await user.click(restoreButton() ?? document.body)
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.04 })
+})
+
+it('shows the built-in price a model gets back when a save is undone', async () => {
+  const builtin = {
+    'billing_setting.billing_mode': 'tiered_expr',
+    'billing_setting.billing_expr': 'tier("base", p * 10 + c * 50)',
+  }
+  server.builtins['chat-builtin'] = builtin
+  const user = await openPage()
+  await raise(user, ['chat-builtin'], '10')
+  await save(user)
+  expect(server.prices['chat-builtin']).toEqual({
+    ...builtin,
+    'billing_setting.billing_expr': 'tier("base", p * 11 + c * 55)',
+  })
+
+  await user.click(restoreButton() ?? document.body)
+  const row = screen.getByRole('row', { name: /chat-builtin/ })
+  expect(row).toHaveTextContent('Modified')
+  // Only looking at the model must not turn its built-in price into a fixed one.
+  await user.click(within(row).getByText('chat-builtin'))
+  await screen.findByRole('region', { name: 'Edit model pricing' })
+  await user.click(
+    screen.getAllByRole('button', { name: /Save model prices/ })[0]
+  )
+  const change = within(await screen.findByRole('alertdialog')).getByRole(
+    'row',
+    { name: /chat-builtin/ }
+  )
+  expect(change).toHaveTextContent('Input$11Output$55')
+  expect(change).toHaveTextContent(
+    'Back to the built-in priceInput$10Output$50'
+  )
+  await user.click(screen.getByRole('button', { name: 'Confirm and save' }))
+  await waitFor(() => expect(server.prices['chat-builtin']).toBeUndefined())
+})
+
+it('shows prices typed in the site currency as typed, up to the confirmation', async () => {
+  server.status = { quota_display_type: 'CNY', usd_exchange_rate: 7.3 }
+  usePricingPreferencesStore.setState({ currency: 'site' })
+  const user = await openPage()
+  await tick(user, 'chat-small')
+  const dialog = await openBatchDialog(user)
+  await user.type(within(dialog).getByLabelText('Input price'), '4')
+  await user.type(within(dialog).getByLabelText('Output price'), '20')
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole('row', { name: /chat-small/ })
+    ).toHaveTextContent('Input¥4Output¥20')
+  )
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Apply to 1 models' })
+  )
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  expect(
+    within(await screen.findByRole('alertdialog')).getByRole('row', {
+      name: /chat-small/,
+    })
+  ).toHaveTextContent('Input¥4Output¥20')
+})
+
+it('asks before the page is left with unsaved prices', async () => {
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+
+  await user.click(screen.getByRole('link', { name: 'Another page' }))
+  const question = await screen.findByRole('alertdialog', {
+    name: 'Unsaved changes',
+  })
+  await user.click(within(question).getByRole('button', { name: 'Stay' }))
+  expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
+    '$0.08'
+  )
+
+  await user.click(screen.getByRole('link', { name: 'Another page' }))
+  await user.click(await screen.findByRole('button', { name: 'Leave' }))
+  expect(
+    await screen.findByRole('heading', { name: 'Somewhere else' })
+  ).toBeVisible()
+})
+
+it('takes over nothing from a table whose titles stand in another order', async () => {
+  const user = await openPage()
+  await user.click(screen.getByRole('button', { name: 'Paste a price table' }))
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Paste a price table',
+  })
+  await waitFor(() =>
+    expect(within(dialog).getByLabelText('Price table')).toHaveFocus()
+  )
+  await user.paste(
+    'Model\tInput\tCached input\tOutput\nchat-large\t1.25\t0.125\t10'
+  )
+
+  const alert = await within(dialog).findByRole('alert')
+  expect(alert).toHaveTextContent('Nothing is taken over because of line 1.')
+  expect(alert).toHaveTextContent('The column "Cached input" is not expected')
+  expect(
+    within(dialog).getByRole('button', { name: 'Apply to 0 models' })
+  ).toBeDisabled()
+})
+
+it('keeps a chosen vendor in the filter when none of its models is listed any more', async () => {
+  server.vendors = [
+    { id: 1, name: 'Acme' },
+    { id: 2, name: 'Epsilon' },
+  ]
+  server.vendorOf['chat-new'] = 2
+  const user = await openPage()
+  await user.click(screen.getByRole('button', { name: /Price status/ }))
+  await user.click(await screen.findByRole('option', { name: /Unset price/ }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: /Vendor/ }))
+  await user.click(await screen.findByRole('option', { name: /Epsilon/ }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: /Price status/ }))
+  await user.click(await screen.findByRole('option', { name: /Unset price/ }))
+  await user.keyboard('{Escape}')
+  expect(screen.getByText('No models match the selected filters')).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: /Vendor/ }))
+  await user.click(await screen.findByRole('option', { name: /Epsilon/ }))
+  expect(await screen.findByRole('row', { name: /chat-large/ })).toBeVisible()
+})
+
+it('puts the bar of ticked models below the list instead of over it', async () => {
+  const user = await openPage()
+  await tick(user, 'image-maker')
+  const bar = screen.getByRole('toolbar')
+  expect(screen.getByRole('region', { name: 'Model prices' })).toContainElement(
+    bar
+  )
+  expect(bar).not.toHaveClass('fixed')
+  expect(screen.getAllByRole('row').at(-1)?.compareDocumentPosition(bar)).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING
+  )
 })

@@ -78,6 +78,7 @@ import {
 import {
   buildModelRow,
   isBasePricingUnset,
+  type ModelPricingSnapshot,
   type ModelRow,
 } from './model-pricing-snapshots'
 import {
@@ -116,6 +117,8 @@ type ModelRatioVisualEditorProps = {
   pluginBillingExpr?: string
   candidateModelNames?: string[]
   candidateModelsLoading?: boolean
+  /** Known built-in prices of models that lose their own in the draft. */
+  builtinPrices?: ReadonlyMap<string, ModelPricingSnapshot>
   filterMode?: 'all' | 'unset'
   onChange: (field: string, value: string) => void
   onSave: () => void | Promise<void>
@@ -160,6 +163,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     pluginBillingExpr = '{}',
     candidateModelNames,
     candidateModelsLoading,
+    builtinPrices,
     filterMode = 'all',
     onChange,
     onSave,
@@ -368,7 +372,12 @@ const ModelRatioVisualEditorComponent = forwardRef<
       unpricedModels,
       allModels: [...modelNames]
         .map((name) =>
-          buildModelRow(name, savedByName.get(name), draftByName.get(name))
+          buildModelRow(
+            name,
+            savedByName.get(name),
+            draftByName.get(name),
+            builtinPrices?.get(name)
+          )
         )
         // A pending deletion stays listed with its undo action until saved.
         .filter(
@@ -380,6 +389,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     }
   }, [
     candidateModelNames,
+    builtinPrices,
     filterMode,
     pricingIssues,
     savedOptions,
@@ -418,8 +428,16 @@ const ModelRatioVisualEditorComponent = forwardRef<
         .sort((a, b) => a.localeCompare(b)),
     [rowSelection, knownModels]
   )
+  const chosenVendors = columnFiltersOverride?.find(
+    (filter) => filter.id === 'vendor'
+  )?.value
   const vendorOptions = useMemo(() => {
-    const counts = new Map<string, number>()
+    // A chosen vendor stays listed without models, so it can be unticked.
+    const counts = new Map<string, number>(
+      Array.isArray(chosenVendors)
+        ? chosenVendors.map((vendor) => [String(vendor), 0])
+        : []
+    )
     for (const model of models) {
       const vendor = vendorByModel.get(model.name) ?? UNKNOWN_VENDOR_FILTER
       counts.set(vendor, (counts.get(vendor) ?? 0) + 1)
@@ -434,7 +452,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
         count,
         label: value === UNKNOWN_VENDOR_FILTER ? 'Unknown vendor' : value,
       }))
-  }, [models, vendorByModel])
+  }, [models, vendorByModel, chosenVendors])
 
   const modeCounts = useMemo(() => {
     const counts = {
@@ -837,15 +855,19 @@ const ModelRatioVisualEditorComponent = forwardRef<
     )
   }
 
+  const editRow = editData
+    ? models.find((model) => model.name === editData.name)
+    : undefined
   // The editor starts an unpriced model at 0. Opening one here, on the way to
-  // tick it, must not make it free when other changes are saved.
-  const leavesOpenModelUnpriced =
+  // tick it, must not make it free when other changes are saved. Nor may only
+  // looking at a model on its way back to the built-in price fix that price.
+  const leavesOpenModelAlone =
     filterMode === 'all' &&
     !panelDirty &&
     Boolean(
       editData &&
-      unpricedModels.has(editData.name) &&
-      !models.find((model) => model.name === editData.name)?.draft
+      (editRow?.returnsToBuiltin ||
+        (unpricedModels.has(editData.name) && !editRow?.draft))
     )
 
   useImperativeHandle(
@@ -853,7 +875,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     () => ({
       commitOpenEditor: async () => {
         if (!editorOpen || !editorPanelRef.current) return true
-        if (leavesOpenModelUnpriced) return true
+        if (leavesOpenModelAlone) return true
         const data = await editorPanelRef.current.commitDraft()
         if (!data) return false
         persistPricingData(data)
@@ -862,7 +884,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       },
       closeEditor,
     }),
-    [editorOpen, leavesOpenModelUnpriced, persistPricingData, closeEditor]
+    [editorOpen, leavesOpenModelAlone, persistPricingData, closeEditor]
   )
 
   const filteredRows = table.getFilteredRowModel()
@@ -883,9 +905,6 @@ const ModelRatioVisualEditorComponent = forwardRef<
   }
 
   const editIssues = editData ? pricingIssues.get(editData.name) : undefined
-  const editRow = editData
-    ? models.find((model) => model.name === editData.name)
-    : undefined
   const changedEditRow = editRow?.isDraftChanged ? editRow : undefined
   const scrollHeader =
     changedEditRow || editIssues ? (
@@ -1030,7 +1049,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
           ) : (
             <DataTableView
               table={table}
-              containerClassName='min-h-0 flex-1 rounded-md'
+              containerClassName='min-h-64 flex-1 rounded-md'
               tableContainerClassName='h-full'
               tableClassName='min-w-[852px] table-fixed'
               tableHeaderClassName='[&_tr]:border-b-0'
@@ -1081,6 +1100,42 @@ const ModelRatioVisualEditorComponent = forwardRef<
           )}
 
           {hasRows && <DataTablePagination table={table} />}
+
+          {/* It has its own place below the list, so the last row and the page
+              buttons stay in reach. On a short screen it sticks to the bottom
+              until the page is scrolled to it. */}
+          <DataTableBulkActions
+            table={table}
+            placement='inline'
+            className='sticky bottom-0 z-20'
+            entityName={t('model')}
+            selectedCount={selectedNames.length}
+            selectionNote={
+              hiddenSelectionCount > 0
+                ? t('({{count}} hidden by the search or filter)', {
+                    count: hiddenSelectionCount,
+                  })
+                : undefined
+            }
+          >
+            {canBatchEdit && (
+              <Button size='sm' onClick={() => void openBatchDialog('change')}>
+                <BadgePercent data-icon='inline-start' />
+                {t('Change prices')}
+              </Button>
+            )}
+            <Button
+              size='sm'
+              variant={canBatchEdit ? 'outline' : 'default'}
+              disabled={!editData}
+              onClick={handleBatchCopy}
+            >
+              <Copy data-icon='inline-start' />
+              {editData
+                ? t('Copy {{name}} pricing', { name: editData.name })
+                : t('Open a source model first')}
+            </Button>
+          </DataTableBulkActions>
         </div>
 
         <div className='hidden min-h-0 min-w-0 md:block'>
@@ -1124,37 +1179,6 @@ const ModelRatioVisualEditorComponent = forwardRef<
           )}
         </div>
       </div>
-
-      <DataTableBulkActions
-        table={table}
-        entityName={t('model')}
-        selectedCount={selectedNames.length}
-        selectionNote={
-          hiddenSelectionCount > 0
-            ? t('({{count}} hidden by the search or filter)', {
-                count: hiddenSelectionCount,
-              })
-            : undefined
-        }
-      >
-        {canBatchEdit && (
-          <Button size='sm' onClick={() => void openBatchDialog('change')}>
-            <BadgePercent data-icon='inline-start' />
-            {t('Change prices')}
-          </Button>
-        )}
-        <Button
-          size='sm'
-          variant={canBatchEdit ? 'outline' : 'default'}
-          disabled={!editData}
-          onClick={handleBatchCopy}
-        >
-          <Copy data-icon='inline-start' />
-          {editData
-            ? t('Copy {{name}} pricing', { name: editData.name })
-            : t('Open a source model first')}
-        </Button>
-      </DataTableBulkActions>
 
       {batchDialog === 'change' && (
         <BatchPricingDialog
@@ -1233,6 +1257,7 @@ export const ModelRatioVisualEditor = memo(
       prevProps.pluginBillingExpr === nextProps.pluginBillingExpr &&
       prevProps.candidateModelNames === nextProps.candidateModelNames &&
       prevProps.candidateModelsLoading === nextProps.candidateModelsLoading &&
+      prevProps.builtinPrices === nextProps.builtinPrices &&
       prevProps.filterMode === nextProps.filterMode &&
       prevProps.onChange === nextProps.onChange &&
       prevProps.onSave === nextProps.onSave &&

@@ -136,6 +136,19 @@ export function getServerErrorStatus(value: unknown): number | undefined {
   return undefined
 }
 
+/**
+ * Whether a request failed without the server telling what became of it, such
+ * as after a proxy timeout or a lost connection. What it asked for may have
+ * been done.
+ */
+export function isUnansweredRequest(value: unknown): boolean {
+  if (getServerErrorSources(value).some((source) => source.success === false)) {
+    return false
+  }
+  const status = getServerErrorStatus(value)
+  return status === undefined || status === 408 || status >= 500
+}
+
 function readHeader(headers: unknown, name: string): unknown {
   if (!isRecord(headers)) return undefined
   // AxiosHeaders and fetch Headers both look names up case-insensitively.

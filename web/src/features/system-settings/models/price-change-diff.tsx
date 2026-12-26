@@ -277,11 +277,18 @@ function PriceAfterSaving(props: { row: ModelRow }) {
   if (props.row.isDraftDeleted) {
     return <span className='text-foreground'>{t('Remove saved price')}</span>
   }
-  return (
+  const price = (
     <PriceValues
       snapshot={props.row.draft}
       compareTo={props.row.isDraftNew ? undefined : props.row.saved}
     />
+  )
+  if (!props.row.returnsToBuiltin) return price
+  return (
+    <div className='space-y-1'>
+      <div className='text-foreground'>{t('Back to the built-in price')}</div>
+      {price}
+    </div>
   )
 }
 
@@ -360,8 +367,8 @@ export function PriceChangeList(props: { rows: ModelRow[] }) {
             const kind = getPriceChangeKind(row)
             return (
               <li key={row.name} className='space-y-3 p-3'>
-                <div className='flex min-w-0 items-center gap-2'>
-                  <span className='min-w-0 truncate font-medium'>
+                <div className='flex min-w-0 items-start gap-2'>
+                  <span className='min-w-0 font-medium wrap-anywhere'>
                     {row.name}
                   </span>
                   {kind && <PriceChangeBadge kind={kind} />}
@@ -399,7 +406,7 @@ export function PriceChangeList(props: { rows: ModelRow[] }) {
                 const kind = getPriceChangeKind(row)
                 return (
                   <div className='flex min-w-0 flex-col items-start gap-1.5'>
-                    <span className='max-w-full truncate font-medium'>
+                    <span className='max-w-full font-medium wrap-anywhere whitespace-normal'>
                       {row.name}
                     </span>
                     {kind && <PriceChangeBadge kind={kind} />}
