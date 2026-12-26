@@ -131,8 +131,10 @@ func TestVerifyCaptchaAllowsOneGuess(t *testing.T) {
 
 			for _, tc := range []struct{ code, answer string }{
 				{"AC38X9", "ac38x9"}, {"AC38X9", " AC3 8X9　"}, {"AC38X9", "ＡＣ３８ｘ９"},
-				{"H2568W", "hzsgbw"}, // letters that no code has, read as the digits they look like
-				{"16", "16"},         // issued by the version before, whose answers were numbers
+				{"H2568W", "hzsgbw"}, // characters that no code has, read as those they look like
+				{"ATX9TA", "47k974"},
+				{"16", "16"}, // issued by the version before, whose answers were numbers
+				{"47", "47"},
 			} {
 				assert.True(t, VerifyCaptcha(IssueCaptchaForTest(tc.code), tc.answer), "%q", tc.answer)
 			}

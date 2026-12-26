@@ -53,7 +53,8 @@ const (
 	// The characters of a code: only one of those that people take for each
 	// other in a bent picture (0 O Q D, 1 I J L, 4 A, 7 T, E F, P R, H K N X Y,
 	// U V W), and none of the letters that look like a digit of a code (B G S
-	// Z), which normalizeCaptchaAnswer reads as that digit.
+	// Z). normalizeCaptchaAnswer reads the likeliest mistakes as the character
+	// of the code.
 	captchaLetters = "ACEHMPTWX"
 	captchaDigits  = "235689"
 
@@ -115,7 +116,7 @@ func VerifyCaptcha(id string, answer string) bool {
 	if !found {
 		return false
 	}
-	return expected != "" && normalizeCaptchaAnswer(answer) == expected
+	return expected != "" && normalizeCaptchaAnswer(answer) == normalizeCaptchaAnswer(expected)
 }
 
 // IssueCaptchaForTest stores a captcha with a known answer in the current
@@ -130,7 +131,7 @@ func IssueCaptchaForTest(answer string) string {
 
 // normalizeCaptchaAnswer drops spaces and ignores letter case. Full-width
 // letters and digits, which Chinese input methods often produce, count as the
-// plain ones, and a letter that no code has as the digit it looks like.
+// plain ones, and a character that no code has as the one it looks like.
 func normalizeCaptchaAnswer(answer string) string {
 	return strings.Map(func(r rune) rune {
 		if r >= '！' && r <= '～' {
@@ -151,6 +152,12 @@ func normalizeCaptchaAnswer(answer string) string {
 			return '5'
 		case 'Z':
 			return '2'
+		case '4':
+			return 'A'
+		case '7':
+			return 'T'
+		case 'K':
+			return 'X'
 		}
 		return r
 	}, answer)
