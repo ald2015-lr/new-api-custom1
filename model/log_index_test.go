@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,10 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBuildLargeLogIndexes(t *testing.T) {
+func TestBuildLargeIndexes(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			db := useInviteTestDatabase(t, dialect, "", &Log{})
+			db := useInviteTestDatabase(t, dialect, "", &Log{}, &QuotaData{})
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
 			if dialect != "sqlite" { // every connection to ":memory:" is another database
@@ -38,9 +39,9 @@ func TestBuildLargeLogIndexes(t *testing.T) {
 				require.Error(t, db.Exec("CREATE UNIQUE INDEX CONCURRENTLY idx_logs_user_empty ON logs (request_id)").Error)
 				require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_empty"))
 			}
-			plan, err := PlanLargeLogIndexes()
+			plan, err := PlanLargeIndexes()
 			require.NoError(t, err)
-			assert.Equal(t, []string{"idx_logs_user_empty", "idx_logs_user_usage"}, plan.Missing)
+			assert.Equal(t, []string{"idx_logs_user_empty", "idx_logs_user_usage", "idx_quota_data_time_usage", "idx_quota_data_user_usage"}, plan.Missing)
 			var built, waited []string
 			started := func(name string) { built = append(built, name) }
 			waiting := func(query string, _ time.Duration) { waited = append(waited, query) }
@@ -48,30 +49,41 @@ func TestBuildLargeLogIndexes(t *testing.T) {
 				// Every query of the logs would wait behind a build that begins now.
 				go db.Exec("SELECT SLEEP(5) FROM (SELECT COUNT(*) FROM logs) AS counted")
 				time.Sleep(3500 * time.Millisecond)
-				patience := logIndexPatience
-				logIndexPatience = 0
-				err = BuildLargeLogIndexes(started, progress, waiting)
-				logIndexPatience = patience
+				patience := largeIndexPatience
+				largeIndexPatience = 0
+				err = BuildLargeIndexes(started, progress, waiting)
+				largeIndexPatience = patience
 				assert.ErrorContains(t, err, "SLEEP(5)")
 				built = nil
 			}
-			require.NoError(t, BuildLargeLogIndexes(started, progress, waiting))
+			require.NoError(t, BuildLargeIndexes(started, progress, waiting))
 			assert.Equal(t, plan.Missing, built)
 			assert.Equal(t, dialect == "mysql", len(waited) > 0)
-			plan, err = PlanLargeLogIndexes()
+			plan, err = PlanLargeIndexes()
 			require.NoError(t, err)
 			assert.Empty(t, plan.Missing)
-			require.NoError(t, BuildLargeLogIndexes(started, progress, waiting))
-			assert.Len(t, built, 2, "nothing is built twice")
+			require.NoError(t, BuildLargeIndexes(started, progress, waiting))
+			assert.Len(t, built, 4, "nothing is built twice")
 
-			require.NoError(t, db.AutoMigrate(&Log{}))
+			require.NoError(t, db.AutoMigrate(&Log{}, &QuotaData{}))
 			assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_usage"), "a start keeps them")
+			assert.True(t, db.Migrator().HasIndex(&QuotaData{}, "idx_quota_data_user_usage"), "a start keeps them")
+
+			// Usage logs in ClickHouse need none, the dashboard data does.
+			require.NoError(t, db.Migrator().DropIndex(&QuotaData{}, "idx_quota_data_time_usage"))
+			LOG_DB = nil
+			common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+			plan, err = PlanLargeIndexes()
+			require.NoError(t, err)
+			assert.Equal(t, []string{"idx_quota_data_time_usage"}, plan.Missing)
+			require.NoError(t, BuildLargeIndexes(started, progress, waiting))
+			assert.True(t, db.Migrator().HasIndex(&QuotaData{}, "idx_quota_data_time_usage"))
 		})
 	}
 }
 
 func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
-	db := useInviteTestDatabase(t, "mysql", "", &Log{}, &User{})
+	db := useInviteTestDatabase(t, "mysql", "", &Log{}, &User{}, &AuditLog{})
 	previousLogDB, previousLogType, previousTimeout := LOG_DB, common.LogDatabaseType(), logPageTimeout
 	LOG_DB = db
 	common.SetLogDatabaseType(common.DatabaseTypeMySQL)
@@ -84,6 +96,11 @@ func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
 		logs[i] = Log{UserId: 1, Username: "u", Type: LogTypeConsume, ModelName: "chat-model", Quota: 1, CreatedAt: int64(i + 1)}
 	}
 	require.NoError(t, db.CreateInBatches(logs, 2000).Error)
+	audits := make([]AuditLog, 20_000)
+	for i := range audits {
+		audits[i] = AuditLog{EventId: fmt.Sprint(i), UserId: 1, CreatedAt: int64(i + 1), Ip: "192.0.2.1"}
+	}
+	require.NoError(t, db.Omit("other").CreateInBatches(audits, 2000).Error)
 
 	filter := LogFilter{ModelName: "%other%"}
 	_, total, _, err := GetAllLogs(filter, 0, 10)
@@ -93,7 +110,14 @@ func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 20_000, stat.Quota)
 
+	unknownIp := AuditLogFilter{Ip: "192.0.2.2"}
+	_, total, _, err = GetAuditLogs(unknownIp, 0, 10, common.RoleRootUser)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+
 	logPageTimeout = time.Millisecond
+	_, _, _, err = GetAuditLogs(unknownIp, 0, 10, common.RoleRootUser)
+	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 	_, _, _, err = GetAllLogs(filter, 0, 10)
 	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 	_, _, _, err = GetUserLogs(1, filter, 0, 10)

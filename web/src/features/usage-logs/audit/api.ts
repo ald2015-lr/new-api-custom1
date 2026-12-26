@@ -60,13 +60,20 @@ export interface AuditFilters {
   /** Password reset events of this address */
   email?: string
 }
+export interface AuditLogPage {
+  items: AuditLog[]
+  total: number
+  /** Counting stopped at total and more records match. */
+  total_capped?: boolean
+}
 export async function getAuditLogs(
   scope: 'all' | 'self',
   params: AuditFilters
-): Promise<{ items: AuditLog[]; total: number }> {
-  const response = await api.get<
-    ApiResponse<{ items: AuditLog[]; total: number }>
-  >(scope === 'all' ? '/api/audit' : '/api/audit/self', { params })
+): Promise<AuditLogPage> {
+  const response = await api.get<ApiResponse<AuditLogPage>>(
+    scope === 'all' ? '/api/audit' : '/api/audit/self',
+    { params }
+  )
   if (!response.data.success || !response.data.data) {
     throw createServerError(response.data, t('Failed to load audit records'))
   }

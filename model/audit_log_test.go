@@ -123,16 +123,37 @@ ORDER BY index_column.ordinal_position
 					var stored []AuditLog
 					require.NoError(t, db.Order("id").Find(&stored).Error)
 					assert.Equal(t, entries, stored, "migration must preserve existing audit records")
-					logs, total, err := GetAuditLogs(AuditLogFilter{}, 0, 2, common.RoleRootUser)
+					logs, total, _, err := GetAuditLogs(AuditLogFilter{}, 0, 2, common.RoleRootUser)
 					require.NoError(t, err)
 					assert.EqualValues(t, 3, total)
 					require.Len(t, logs, 2)
 					assert.Equal(t, []string{"event-z", "event-a"}, []string{logs[0].EventId, logs[1].EventId})
-					logs, total, err = GetAuditLogs(AuditLogFilter{}, 2, 2, common.RoleRootUser)
+					logs, total, _, err = GetAuditLogs(AuditLogFilter{}, 2, 2, common.RoleRootUser)
 					require.NoError(t, err)
 					assert.EqualValues(t, 3, total)
 					require.Len(t, logs, 1)
 					assert.Equal(t, "event-older", logs[0].EventId)
+
+					// The count stops at LogCountCap, the pages go on past it.
+					previousCap := LogCountCap
+					t.Cleanup(func() { LogCountCap = previousCap })
+					for countCap, want := range map[int]struct {
+						total  int64
+						capped bool
+					}{2: {2, true}, 3: {3, false}} {
+						LogCountCap = countCap
+						logs, total, capped, err := GetAuditLogs(AuditLogFilter{}, 2, 2, common.RoleRootUser)
+						require.NoError(t, err)
+						assert.Equal(t, want.total, total)
+						assert.Equal(t, want.capped, capped)
+						assert.Len(t, logs, 1)
+					}
+					LogCountCap = previousCap
+					logs, total, _, err = GetAuditLogs(AuditLogFilter{}, 3, 2, common.RoleRootUser)
+					require.NoError(t, err)
+					assert.EqualValues(t, 3, total)
+					assert.NotNil(t, logs)
+					assert.Empty(t, logs)
 					assert.Error(t, db.Create(&AuditLog{EventId: "event-a"}).Error, "event IDs must remain unique")
 				})
 			}

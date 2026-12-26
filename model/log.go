@@ -81,7 +81,7 @@ func logPageError(err error, fallback error) error {
 }
 
 // userIndexHint makes MySQL count and sum the logs of a user from
-// idx_logs_user_usage alone (BuildLargeLogIndexes), which has every column but
+// idx_logs_user_usage alone (BuildLargeIndexes), which has every column but
 // the request ids. Otherwise it may intersect the indexes of the filters, which
 // reads the user's logs of all time. A server without the index, or without such
 // hints, ignores it.
@@ -90,6 +90,18 @@ func (f LogFilter) userIndexHint(userId int) string {
 		return ""
 	}
 	return "INDEX(logs idx_logs_user_usage)"
+}
+
+// pageIndexHint is userIndexHint for the ids of a page. Without a user it makes
+// MySQL find the logs of a type from idx_created_at_type alone. Otherwise it may
+// read idx_created_at_id backwards and open every row of the period, until it
+// has enough logs of the type.
+func (f LogFilter) pageIndexHint(userId int) string {
+	otherFilters := f.ModelName+f.Username+f.TokenName+f.Group+f.RequestId+f.UpstreamRequestId != "" || f.Channel != 0
+	if userId == 0 && f.Type != LogTypeUnknown && !otherFilters && common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		return "INDEX(logs idx_created_at_type)"
+	}
+	return f.userIndexHint(userId)
 }
 
 func buildLogLikeCondition(column string, value string) (string, string, error) {
@@ -635,10 +647,10 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	return tx, nil
 }
 
-// LogCountCap is the most matching logs the log lists count. Counting every
-// match of a large logs table takes seconds; past the cap a list reports the
-// cap and that more logs match, and its pages go on past the cap. Tests lower
-// it.
+// LogCountCap is the most matching logs the lists of usage and audit logs
+// count. Counting every match of a large logs table takes seconds; past the cap
+// a list reports the cap and that more logs match, and its pages go on past the
+// cap. Tests lower it.
 var LogCountCap = 10000
 
 // selectLogs selects the logs of a user that filter matches, or with userId 0
@@ -651,10 +663,10 @@ func selectLogs(tx *gorm.DB, userId int, filter LogFilter) (*gorm.DB, error) {
 	return filter.apply(tx)
 }
 
-// countLogsUpToCap counts the logs tx matches, reading at most LogCountCap+1
-// of them. capped reports that more than LogCountCap match; total is then
-// LogCountCap. hint is an optimizer hint for the query of the logs.
-func countLogsUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err error) {
+// countUpToCap counts the usage or audit logs tx matches, reading at most
+// LogCountCap+1 of them. capped reports that more than LogCountCap match; total
+// is then LogCountCap. hint is an optimizer hint for the query of the logs.
+func countUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err error) {
 	limit := LogCountCap
 	// A LIMIT on the count itself applies to its one result row, so the limit
 	// goes on the rows being counted: SELECT count(*) FROM (SELECT 1 FROM logs
@@ -663,7 +675,7 @@ func countLogsUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err e
 	if hint != "" {
 		column = "/*+ " + hint + " */ 1"
 	}
-	matching := tx.Session(&gorm.Session{}).Model(&Log{}).Select(column).Limit(limit + 1)
+	matching := tx.Session(&gorm.Session{}).Select(column).Limit(limit + 1)
 	if err = LOG_DB.WithContext(tx.Statement.Context).Table("(?) AS matching_logs", matching).Select(logPageColumns("count(*)", "")).Scan(&total).Error; err != nil {
 		return 0, false, err
 	}
@@ -684,6 +696,31 @@ func boundLogPage(startIdx int, num int) (int, int) {
 	return max(startIdx, 0), num
 }
 
+const newestLogsFirst = "logs.created_at DESC, logs.id DESC"
+
+// findLogPage returns num of the logs tx matches after the first startIdx,
+// newest first. It finds their ids first, which an index answers alone for most
+// searches, and only then reads the rows: a search that few logs match would
+// open every row of the period otherwise. hint is an optimizer hint for the
+// query of the ids.
+func findLogPage(tx *gorm.DB, hint string, startIdx int, num int) (logs []*Log, err error) {
+	tx = tx.Session(&gorm.Session{})
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		err = tx.Select("logs.*").Order(clickHouseLogOrder("logs.")).Limit(num).Offset(startIdx).Find(&logs).Error
+		return logs, err
+	}
+	column := "logs.id"
+	if hint != "" {
+		column = "/*+ " + hint + " */ " + column
+	}
+	found := tx.Model(&Log{}).Select(column).Order(newestLogsFirst).Limit(num).Offset(startIdx)
+	err = LOG_DB.WithContext(tx.Statement.Context).Table("(?) AS found", found).
+		Select(logPageColumns("logs.*", "")).
+		Joins("JOIN logs ON logs.id = found.id").
+		Order(newestLogsFirst).Find(&logs).Error
+	return logs, err
+}
+
 // GetAllLogs returns a page of the logs matching filter, newest first, and
 // their count up to LogCountCap; totalCapped reports that more match.
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, totalCapped bool, err error) {
@@ -698,15 +735,14 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if err != nil {
 		return nil, 0, false, err
 	}
-	total, totalCapped, err = countLogsUpToCap(tx, filter.userIndexHint(userId))
+	total, totalCapped, err = countUpToCap(tx.Model(&Log{}), filter.userIndexHint(userId))
 	if err != nil {
 		return nil, 0, false, logPageError(err, err)
 	}
-	order := "logs.created_at desc, logs.id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
+	if !totalCapped && int64(startIdx) >= total {
+		return []*Log{}, total, false, nil
 	}
-	err = tx.Select(logPageColumns("logs.*", "")).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	logs, err = findLogPage(tx, filter.pageIndexHint(userId), startIdx, num)
 	if err != nil {
 		return nil, 0, false, logPageError(err, err)
 	}
@@ -766,16 +802,15 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if err != nil {
 		return nil, 0, false, err
 	}
-	total, totalCapped, err = countLogsUpToCap(tx, filter.userIndexHint(userId))
+	total, totalCapped, err = countUpToCap(tx.Model(&Log{}), filter.userIndexHint(userId))
 	if err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, false, logPageError(err, common.NewMessage("Failed to query logs"))
 	}
-	order := "logs.id desc"
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
+	if !totalCapped && int64(startIdx) >= total {
+		return []*Log{}, total, false, nil
 	}
-	err = tx.Select(logPageColumns("logs.*", "")).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	logs, err = findLogPage(tx, filter.pageIndexHint(userId), startIdx, num)
 	if err != nil {
 		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
 		return nil, 0, false, logPageError(err, common.NewMessage("Failed to query logs"))
@@ -787,14 +822,11 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 
 // StreamAllLogs calls fn with each log matching filter, newest first, as an
 // administrator sees it; upstreamDiagnostics adds root_info (root, or an
-// admin holding ops:read). Rows are read one at a time, so an export never
-// holds the whole result in memory.
+// admin holding ops:read). It reads logExportPage logs at a time, so an export
+// never holds the whole result in memory, and no query lasts longer than those
+// of the log pages.
 func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bool, fn func(*Log) error) error {
 	userId, err := logUserId(filter.Username)
-	if err != nil {
-		return err
-	}
-	tx, err := selectLogs(LOG_DB.WithContext(ctx), userId, filter)
 	if err != nil {
 		return err
 	}
@@ -803,7 +835,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bo
 		visibility = logOtherVisibilityRoot
 	}
 	channelNames := make(map[int]string)
-	return streamLogs(tx, "logs.created_at desc, logs.id desc", func(log *Log) error {
+	return streamLogs(ctx, userId, filter, func(log *Log) error {
 		if log.ChannelId != 0 {
 			name, ok := channelNames[log.ChannelId]
 			if !ok {
@@ -822,12 +854,11 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bo
 // StreamUserLogs is StreamAllLogs for one user's own logs, shaped like the
 // user log list.
 func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
-	tx, err := filter.apply(LOG_DB.WithContext(ctx).Where("logs.user_id = ?", userId))
-	if err != nil {
-		return err
+	if userId <= 0 {
+		return errors.New("no user to export the logs of")
 	}
 	count := 0
-	return streamLogs(tx, "logs.id desc", func(log *Log) error {
+	return streamLogs(ctx, userId, filter, func(log *Log) error {
 		count++
 		log.Id = count
 		log.ChannelName = ""
@@ -836,11 +867,63 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 	})
 }
 
-func streamLogs(tx *gorm.DB, order string, fn func(*Log) error) error {
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		order = clickHouseLogOrder("logs.")
+// logExportPage is how many logs an export reads at a time. Tests lower it.
+var logExportPage = 1000
+
+// nextLogsToExport reads the logExportPage logs that follow last, or the first
+// ones without it. userId 0 takes every user.
+func nextLogsToExport(ctx context.Context, userId int, filter LogFilter, last *Log) ([]*Log, error) {
+	ctx, cancel := context.WithTimeout(ctx, logPageTimeout+time.Second)
+	defer cancel()
+	if last != nil {
+		filter.EndTimestamp = last.CreatedAt
 	}
-	rows, err := tx.Model(&Log{}).Order(order).Rows()
+	tx, err := selectLogs(LOG_DB.WithContext(ctx), userId, filter)
+	if err != nil {
+		return nil, err
+	}
+	if last != nil {
+		tx = tx.Where("(logs.created_at < ? OR (logs.created_at = ? AND logs.id < ?))", last.CreatedAt, last.CreatedAt, last.Id)
+	}
+	logs, err := findLogPage(tx, filter.pageIndexHint(userId), 0, logExportPage)
+	return logs, logPageError(err, err)
+}
+
+// streamLogs calls fn with each log of the user that filter matches, or with
+// userId 0 of all users.
+func streamLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return streamClickHouseLogs(ctx, userId, filter, fn)
+	}
+	var last *Log
+	for {
+		logs, err := nextLogsToExport(ctx, userId, filter, last)
+		if err != nil {
+			return err
+		}
+		if len(logs) > 0 {
+			// fn may change the log.
+			last = &Log{Id: logs[len(logs)-1].Id, CreatedAt: logs[len(logs)-1].CreatedAt}
+		}
+		for _, log := range logs {
+			if err := fn(log); err != nil {
+				return err
+			}
+		}
+		if len(logs) < logExportPage {
+			return nil
+		}
+	}
+}
+
+// streamClickHouseLogs reads the logs with one query: ClickHouse sends the
+// first ones at once, and does not find a page by its first log quickly.
+func streamClickHouseLogs(ctx context.Context, userId int, filter LogFilter, fn func(*Log) error) error {
+	tx, err := selectLogs(LOG_DB.WithContext(ctx), userId, filter)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Model(&Log{}).Order(clickHouseLogOrder("logs.")).Rows()
 	if err != nil {
 		return err
 	}
