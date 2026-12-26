@@ -5027,7 +5027,7 @@
     "Model pricing saved": "Tarifs du modèle enregistrés",
     "The server did not answer. It is not known whether the settings were saved; you can safely save them again.": "Le serveur n'a pas répondu. On ne sait pas si les réglages ont été enregistrés ; vous pouvez les enregistrer à nouveau sans risque.",
     "The server did not answer and the prices are not saved. Please try again.": "Le serveur n'a pas répondu et les prix ne sont pas enregistrés. Veuillez réessayer.",
-    "The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.": "Le serveur n'a pas répondu et on ne sait pas si les prix ont été enregistrés. Rechargez la page et vérifiez-les avant d'enregistrer à nouveau.",
+    "The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.": "Le serveur n'a pas répondu. L'enregistrement est peut-être encore en cours : on ne sait pas encore si les prix ont été enregistrés. Vous pouvez enregistrer à nouveau les mêmes prix sans risque.",
     "Some stored prices cannot be used": "Certains prix enregistrés sont inutilisables",
     "The other prices work and can be saved as usual.": "Les autres prix fonctionnent et peuvent être enregistrés normalement.",
     "{{key}}: the values of {{models}} are not prices. Save these models again.": "{{key}} : les valeurs de {{models}} ne sont pas des prix. Enregistrez à nouveau ces modèles.",

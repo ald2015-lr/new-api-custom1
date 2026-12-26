@@ -185,16 +185,15 @@ export async function convertAllModelPricing(
 export async function saveBulkPricingConversion(
   preview: ModelPricingBulkConversion
 ): Promise<ModelPricingBulkConversion> {
+  const sentAt = performance.now()
   try {
     return await convertAllModelPricing(false)
   } catch (error) {
     if (!isAnswerMissing(error)) throw error
-    const stored = await askWhetherStored(async () => {
-      const left = await convertAllModelPricing(true)
-      return convertibleModelCount(left) === 0
-    }, error)
-    if (stored) return preview
-    throw notSavedError(error)
+    const check = async () =>
+      convertibleModelCount(await convertAllModelPricing(true)) === 0
+    await requireStored(check, sentAt, error)
+    return preview
   }
 }
 
@@ -289,37 +288,46 @@ async function invalidatePriceLists(client: QueryClient) {
 /** Waits before each look at what is stored after a save without an answer. */
 const STORED_CHECK_DELAYS_MS = [0, 2_000, 4_000]
 const STORED_CHECK_TIMEOUT_MS = 10_000
-/** A save takes less than a second; the server gives up before a minute. */
+/**
+ * A save takes less than a second. What the server has not stored 50 seconds
+ * after it got the request, it gives up (modelPricingSaveLimit in
+ * model/model_pricing_config.go); the rest is for the way there.
+ */
 const SAVE_TIMEOUT_MS = 60_000
 
-function notSavedError(cause: unknown): Error {
-  return createServerError({
-    message: t(
-      'The server did not answer and the prices are not saved. Please try again.'
-    ),
-    cause,
-  })
-}
-
-/** Repeats `check` for a few seconds: the server may still be saving. */
-async function askWhetherStored(
+/**
+ * Looks whether a save without an answer is stored, and throws if that does not
+ * turn out within a few seconds. The server goes on saving when the connection
+ * to it is lost: until SAVE_TIMEOUT_MS after `sentAt` (performance.now()), prices
+ * that are not stored yet may still be.
+ */
+async function requireStored(
   check: () => Promise<boolean>,
+  sentAt: number,
   cause: unknown
-): Promise<boolean> {
-  let answered = false
+): Promise<void> {
   for (const delay of STORED_CHECK_DELAYS_MS) {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+    const saveIsOver = performance.now() - sentAt >= SAVE_TIMEOUT_MS
+    let stored: boolean
     try {
-      if (await check()) return true
-      answered = true
+      stored = await check()
     } catch {
-      // The connection may be back at the next look.
+      continue // The connection may be back at the next look.
+    }
+    if (stored) return
+    if (saveIsOver) {
+      throw createServerError({
+        message: t(
+          'The server did not answer and the prices are not saved. Please try again.'
+        ),
+        cause,
+      })
     }
   }
-  if (answered) return false
   throw createServerError({
     message: t(
-      'The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.'
+      'The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.'
     ),
     cause,
   })
@@ -327,13 +335,14 @@ async function askWhetherStored(
 
 /**
  * Saves the changes, all of them or none, and returns the saved prices of their
- * models. When the answer does not arrive, the server is asked what it has:
- * the result is "saved" or "not saved", never a mere network error.
+ * models. When the answer does not arrive, the server is asked what it has: the
+ * result is "saved", "not saved" or "not known yet", never a mere network error.
  */
 export async function saveModelPricing(
   changes: ModelPricingChange[]
 ): Promise<ModelPricingEntry[]> {
   if (!changes.length) return []
+  const sentAt = performance.now()
   try {
     const res = await api.patch(
       '/api/option/model_pricing',
@@ -352,7 +361,7 @@ export async function saveModelPricing(
   } catch (error) {
     if (!isAnswerMissing(error)) throw error
     let entries: ModelPricingEntry[] = []
-    const stored = await askWhetherStored(async () => {
+    const check = async () => {
       const res = await api.post(
         '/api/option/model_pricing/check',
         { changes },
@@ -361,9 +370,9 @@ export async function saveModelPricing(
       if (!res.data.success) throw createServerError(res.data)
       entries = res.data.data.entries
       return res.data.data.not_stored.length === 0
-    }, error)
-    if (stored) return entries
-    throw notSavedError(error)
+    }
+    await requireStored(check, sentAt, error)
+    return entries
   }
 }
 

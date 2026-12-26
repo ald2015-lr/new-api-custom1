@@ -5027,7 +5027,7 @@
     "Model pricing saved": "Đã lưu giá mô hình",
     "The server did not answer. It is not known whether the settings were saved; you can safely save them again.": "Máy chủ không phản hồi. Không rõ cài đặt đã được lưu hay chưa; bạn có thể yên tâm lưu lại.",
     "The server did not answer and the prices are not saved. Please try again.": "Máy chủ không phản hồi và giá chưa được lưu. Vui lòng thử lại.",
-    "The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.": "Máy chủ không phản hồi và không rõ giá đã được lưu hay chưa. Hãy tải lại trang và kiểm tra trước khi lưu lại.",
+    "The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.": "Máy chủ không phản hồi. Có thể việc lưu vẫn đang diễn ra nên chưa rõ giá đã được lưu hay chưa. Bạn có thể yên tâm lưu lại đúng các giá đó.",
     "Some stored prices cannot be used": "Một số giá đã lưu không dùng được",
     "The other prices work and can be saved as usual.": "Các giá khác vẫn hoạt động và có thể lưu như bình thường.",
     "{{key}}: the values of {{models}} are not prices. Save these models again.": "{{key}}: giá trị của {{models}} không phải là giá. Hãy lưu lại các mô hình này.",

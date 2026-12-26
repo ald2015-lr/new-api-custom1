@@ -189,6 +189,16 @@ describe('a save whose answer does not arrive', () => {
         config: { headers: new AxiosHeaders() },
       }
     )
+  const failsAtOnce = async (): Promise<never> => {
+    throw noAnswer()
+  }
+  const failsAfterAMinute = () =>
+    new Promise<never>((_resolve, reject) => {
+      setTimeout(
+        () => reject(new AxiosError('timeout', 'ECONNABORTED')),
+        60_000
+      )
+    })
   const checked = (notStored: string[]) => ({
     data: { success: true, data: { entries: [entry], not_stored: notStored } },
   })
@@ -218,24 +228,27 @@ describe('a save whose answer does not arrive', () => {
     )
   })
 
-  it('is not saved when the server never gets the prices', async () => {
-    vi.spyOn(api, 'patch').mockRejectedValue(noAnswer())
-    vi.spyOn(api, 'post').mockResolvedValue(checked(['example']))
+  it('is not saved when the server cannot be saving any more and has no prices', async () => {
+    vi.spyOn(api, 'patch').mockImplementation(failsAfterAMinute)
+    const check = vi.spyOn(api, 'post').mockResolvedValue(checked(['example']))
 
-    const saved = saveModelPricing(changes)
-    const failure = expect(saved).rejects.toThrow(
+    const failure = expect(saveModelPricing(changes)).rejects.toThrow(
       'The server did not answer and the prices are not saved. Please try again.'
     )
     await vi.runAllTimersAsync()
     await failure
+    expect(check).toHaveBeenCalledTimes(1)
   })
 
-  it('is unknown when the server cannot be asked either', async () => {
+  it.each([
+    ['the server may still be saving', async () => checked(['example'])],
+    ['the server cannot be asked either', failsAtOnce],
+  ])('is not known yet while %s', async (_name, answer) => {
     vi.spyOn(api, 'patch').mockRejectedValue(noAnswer())
-    vi.spyOn(api, 'post').mockRejectedValue(noAnswer())
+    vi.spyOn(api, 'post').mockImplementation(answer)
 
     const failure = expect(saveModelPricing(changes)).rejects.toThrow(
-      'it is not known whether the prices were saved'
+      'it is not known yet whether the prices were saved. You can safely save the same prices again.'
     )
     await vi.runAllTimersAsync()
     await failure
@@ -256,13 +269,31 @@ describe('a save whose answer does not arrive', () => {
     expect(check).not.toHaveBeenCalled()
   })
 
-  it('counts a bulk conversion as saved when nothing is left to convert', async () => {
-    const preview = {
-      dry_run: true,
-      converted: [{ model: 'example', expression: 'tier("base", p * 1)' }],
-      skipped: [],
-      suspicious: [],
+  const preview = {
+    dry_run: true,
+    converted: [{ model: 'example', expression: 'tier("base", p * 1)' }],
+    skipped: [],
+    suspicious: [],
+  }
+
+  it.each([
+    ['not known yet', 'a moment', failsAtOnce],
+    ['not saved', 'a minute', failsAfterAMinute],
+  ])(
+    'is %s when a bulk conversion got no answer for %s and models are left',
+    async (outcome, _time, send) => {
+      vi.spyOn(api, 'post')
+        .mockImplementationOnce(send)
+        .mockResolvedValue({ data: { success: true, data: preview } })
+      const failure = expect(
+        saveBulkPricingConversion(preview)
+      ).rejects.toThrow(outcome)
+      await vi.runAllTimersAsync()
+      await failure
     }
+  )
+
+  it('counts a bulk conversion as saved when nothing is left to convert', async () => {
     vi.spyOn(api, 'post')
       .mockRejectedValueOnce(noAnswer())
       .mockResolvedValue({

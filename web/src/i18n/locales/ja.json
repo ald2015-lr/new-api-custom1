@@ -5027,7 +5027,7 @@
     "Model pricing saved": "モデル料金を保存しました",
     "The server did not answer. It is not known whether the settings were saved; you can safely save them again.": "サーバーから応答がありません。設定が保存されたかどうか分かりませんが、もう一度保存しても問題ありません。",
     "The server did not answer and the prices are not saved. Please try again.": "サーバーから応答がなく、価格は保存されていません。もう一度お試しください。",
-    "The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.": "サーバーから応答がなく、価格が保存されたかどうか分かりません。ページを再読み込みし、確認してから保存し直してください。",
+    "The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.": "サーバーから応答がありません。まだ保存中の可能性があり、価格が保存されたかどうかはまだ分かりません。同じ価格をもう一度保存しても問題ありません。",
     "Some stored prices cannot be used": "保存されている価格の一部が使用できません",
     "The other prices work and can be saved as usual.": "その他の価格は有効で、通常どおり保存できます。",
     "{{key}}: the values of {{models}} are not prices. Save these models again.": "{{key}}：{{models}} の値は価格ではありません。これらのモデルを保存し直してください。",

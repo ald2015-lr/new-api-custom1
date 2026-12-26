@@ -5027,7 +5027,7 @@
     "Model pricing saved": "Цены модели сохранены",
     "The server did not answer. It is not known whether the settings were saved; you can safely save them again.": "Сервер не ответил. Неизвестно, сохранены ли настройки; их можно спокойно сохранить ещё раз.",
     "The server did not answer and the prices are not saved. Please try again.": "Сервер не ответил, цены не сохранены. Попробуйте ещё раз.",
-    "The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.": "Сервер не ответил, и неизвестно, сохранены ли цены. Обновите страницу и проверьте их, прежде чем сохранять снова.",
+    "The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.": "Сервер не ответил. Возможно, сохранение ещё идёт, поэтому пока неизвестно, сохранены ли цены. Те же цены можно спокойно сохранить ещё раз.",
     "Some stored prices cannot be used": "Некоторые сохранённые цены нельзя использовать",
     "The other prices work and can be saved as usual.": "Остальные цены действуют, их можно сохранять как обычно.",
     "{{key}}: the values of {{models}} are not prices. Save these models again.": "{{key}}: значения {{models}} не являются ценами. Сохраните эти модели заново.",

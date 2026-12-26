@@ -5027,7 +5027,7 @@
     "Model pricing saved": "模型定价已保存",
     "The server did not answer. It is not known whether the settings were saved; you can safely save them again.": "服务器没有回应，不能确定设置有没有保存。可以放心再保存一次。",
     "The server did not answer and the prices are not saved. Please try again.": "服务器没有回应，价格没有保存，请再试一次。",
-    "The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.": "服务器没有回应，不能确定价格有没有保存。请刷新页面，核对后再保存。",
+    "The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.": "服务器没有回应。可能还在保存，现在还不能确定价格有没有存上。可以放心再保存一次同样的价格。",
     "Some stored prices cannot be used": "有些已保存的价格无法使用",
     "The other prices work and can be saved as usual.": "其他价格不受影响，可以照常保存。",
     "{{key}}: the values of {{models}} are not prices. Save these models again.": "{{key}}：{{models}} 保存的内容不是价格，请重新保存这些模型的价格。",
