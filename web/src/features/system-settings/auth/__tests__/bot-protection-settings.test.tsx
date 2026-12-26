@@ -28,6 +28,7 @@ import userEvent from '@testing-library/user-event'
 import { createInstance, type i18n } from 'i18next'
 import { useState } from 'react'
 import { I18nextProvider } from 'react-i18next'
+import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import zh from '@/i18n/locales/zh.json'
@@ -54,6 +55,8 @@ const defaults = {
   LoginLockoutEnabled: true,
   LoginLockoutMaxFailures: 10,
   LoginLockoutMinutes: 15,
+  LoginEmailCodeEnabled: false,
+  LoginEmailCodeTrustMinutes: 30,
 }
 
 let sectionDefaults: typeof defaults = defaults
@@ -511,5 +514,116 @@ describe('Password reset and login protection settings', () => {
     ).toHaveAccessibleDescription(
       'Ask for an arithmetic image captcha on every password login. Scripts and apps that sign in with a username and password through the API stop working while it is on; API keys are not affected.'
     )
+  })
+})
+
+describe('Email code on sign-in', () => {
+  const failed = {
+    success: false,
+    message: 'The test email could not be sent.',
+    message_key: 'The test email could not be sent.',
+  }
+  const emailSwitch = () =>
+    screen.getByRole('switch', { name: 'Email code on sign-in' })
+  const minutes = () =>
+    screen.getByRole('spinbutton', {
+      name: 'Same browser is not asked again for (minutes)',
+    })
+
+  it('is off with 30 minutes by default and says what turning it on means', async () => {
+    await renderSettings()
+
+    expect(emailSwitch()).not.toBeChecked()
+    expect(minutes()).toHaveValue(30)
+    for (const text of [
+      'Check that the daily quota of your mail service is large enough.',
+      'has to add one before it can sign in',
+      'two-factor authentication or a passkey uses that instead',
+      'sends a test email to your own address first',
+    ]) {
+      expect(emailSwitch()).toHaveAccessibleDescription(
+        expect.stringContaining(text)
+      )
+    }
+  })
+
+  it('saves the switch together with the minutes, 0 included', async () => {
+    const put = vi.spyOn(api, 'put')
+    const user = userEvent.setup()
+    await renderSettings()
+
+    await user.click(emailSwitch())
+    await user.clear(minutes())
+    await user.type(minutes(), '0')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    expect(put).toHaveBeenCalledWith('/api/option/', {
+      options: [
+        { key: 'LoginEmailCodeEnabled', value: true },
+        { key: 'LoginEmailCodeTrustMinutes', value: 0 },
+      ],
+    })
+  })
+
+  it.each(['-1', '1441'])('refuses %s minutes', async (value) => {
+    const put = vi.spyOn(api, 'put')
+    const user = userEvent.setup()
+    await renderSettings()
+
+    await user.clear(minutes())
+    await user.type(minutes(), value)
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    expect(
+      await screen.findByText(
+        'The time without a new sign-in code must be an integer between 0 and 1440 minutes'
+      )
+    ).toBeInTheDocument()
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it('goes back to off and shows the refusal at the switch, keeping the other changes', async () => {
+    const toastError = vi.spyOn(toast, 'error')
+    vi.spyOn(api, 'put').mockResolvedValue({ data: failed })
+    const user = userEvent.setup()
+    await renderSettings()
+
+    await user.click(emailSwitch())
+    await user.click(screen.getByRole('switch', { name: 'Login captcha' }))
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    expect(
+      await screen.findByText(
+        'Nothing was saved. The test email could not be sent.'
+      )
+    ).toBeVisible()
+    expect(emailSwitch()).not.toBeChecked()
+    expect(emailSwitch()).toHaveAttribute('aria-invalid', 'true')
+    expect(emailSwitch()).toHaveAccessibleDescription(
+      expect.stringContaining(failed.message)
+    )
+    expect(
+      screen.getByRole('switch', { name: 'Login captcha' })
+    ).not.toBeChecked()
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
+  it('leaves the switch alone when the server refuses the Turnstile settings', async () => {
+    const turnstile =
+      'Cannot enable Turnstile verification. Enter the Turnstile settings first.'
+    const toastError = vi.spyOn(toast, 'error')
+    vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: false, message: turnstile, message_key: turnstile },
+    })
+    const user = userEvent.setup()
+    await renderSettings()
+
+    await user.click(emailSwitch())
+    await user.click(screen.getByRole('switch', { name: 'Enable Turnstile' }))
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(turnstile))
+    expect(emailSwitch()).toBeChecked()
   })
 })

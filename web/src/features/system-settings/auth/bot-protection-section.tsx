@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
-import { useEffect, type ChangeEvent, type ReactNode } from 'react'
+import { useEffect, useId, type ChangeEvent, type ReactNode } from 'react'
 import { useForm, type Control, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -35,6 +35,11 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import {
+  getServerErrorMessage,
+  getServerErrorSources,
+  isAnswerMissing,
+} from '@/lib/server-error-message'
 
 import { getClientIpDiagnostics } from '../api'
 import {
@@ -92,7 +97,17 @@ const botProtectionSchema = z.object({
     1440,
     'Login lockout duration must be an integer between 1 and 1440 minutes'
   ),
+  LoginEmailCodeEnabled: z.boolean(),
+  LoginEmailCodeTrustMinutes: integerRangeSchema(
+    0,
+    1440,
+    'The time without a new sign-in code must be an integer between 0 and 1440 minutes'
+  ),
 })
+
+/** The one refusal of this form about another setting than the email code. */
+const TURNSTILE_INCOMPLETE =
+  'Cannot enable Turnstile verification. Enter the Turnstile settings first.'
 
 type BotProtectionFormValues = z.infer<typeof botProtectionSchema>
 
@@ -108,6 +123,7 @@ type SwitchName =
   | 'PasswordResetEmailLimitEnabled'
   | 'LoginCaptchaEnabled'
   | 'LoginLockoutEnabled'
+  | 'LoginEmailCodeEnabled'
 
 type NumberName =
   | 'RegisterIPRateLimitNum'
@@ -117,6 +133,7 @@ type NumberName =
   | 'PasswordResetLinkValidMinutes'
   | 'LoginLockoutMaxFailures'
   | 'LoginLockoutMinutes'
+  | 'LoginEmailCodeTrustMinutes'
 
 /** An emptied number input stays empty instead of becoming NaN. */
 function numberInputValue(event: ChangeEvent<HTMLInputElement>): number | '' {
@@ -130,6 +147,8 @@ function ProtectionSwitch(props: {
   name: SwitchName
   label: string
   description: string
+  /** Id of a further text about the switch. */
+  describedBy?: string
 }) {
   return (
     <FormField
@@ -140,8 +159,9 @@ function ProtectionSwitch(props: {
           <SettingsSwitchContent>
             <FormLabel>{props.label}</FormLabel>
             <FormDescription>{props.description}</FormDescription>
+            <FormMessage />
           </SettingsSwitchContent>
-          <FormControl>
+          <FormControl describedBy={props.describedBy}>
             <Switch checked={field.value} onCheckedChange={field.onChange} />
           </FormControl>
         </SettingsSwitchItem>
@@ -250,11 +270,55 @@ function ClientIpDiagnostic() {
   )
 }
 
+/** What the site owner has to know before every sign-in needs a mail. */
+function LoginEmailCodeNote(props: { id: string }) {
+  const { t } = useTranslation()
+  return (
+    <Alert id={props.id} role='note'>
+      <AlertTitle>{t('Before you turn this on')}</AlertTitle>
+      <AlertDescription>
+        <ul className='list-disc space-y-1 ps-4'>
+          <li>
+            {t(
+              'Every such sign-in sends an email. Check that the daily quota of your mail service is large enough.'
+            )}
+          </li>
+          <li>
+            {t(
+              'An account without an email address has to add one before it can sign in.'
+            )}
+          </li>
+          <li>
+            {t(
+              'An account with two-factor authentication or a passkey uses that instead and gets no email.'
+            )}
+          </li>
+          <li>
+            {t(
+              'Somebody who cannot receive the email cannot sign in. An administrator can remove the address under "Manage Bindings" in user management; the account then adds a new one at the next sign-in.'
+            )}
+          </li>
+          <li>
+            {t(
+              'Whoever is signed in stays signed in, and API keys keep working.'
+            )}
+          </li>
+          <li>
+            {t(
+              'Saving it as on sends a test email to your own address first. If that fails, it stays off.'
+            )}
+          </li>
+        </ul>
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 export function BotProtectionSection({
   defaultValues,
 }: BotProtectionSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const emailCodeNoteId = useId()
 
   const form = useForm<BotProtectionFormValues>({
     resolver: zodResolver(botProtectionSchema) as Resolver<
@@ -269,6 +333,24 @@ export function BotProtectionSection({
     form.reset(defaultValues)
   }, [defaultValues, form])
 
+  // The server turns the email code on only once a test mail has gone out. Its
+  // refusal is shown at that switch, which is then off as before.
+  const updateOption = useUpdateOption((error, request) => {
+    const turnedOn = [request]
+      .flat()
+      .some((option) => option.key === 'LoginEmailCodeEnabled' && option.value)
+    const aboutTurnstile = getServerErrorSources(error).some(
+      (source) => source.message_key === TURNSTILE_INCOMPLETE
+    )
+    if (!turnedOn || aboutTurnstile || isAnswerMissing(error)) return false
+    form.setValue('LoginEmailCodeEnabled', false)
+    form.setError('LoginEmailCodeEnabled', {
+      type: 'server',
+      message: `${t('Nothing was saved.')} ${getServerErrorMessage(error)}`,
+    })
+    return true
+  })
+
   const onSubmit = async (data: BotProtectionFormValues) => {
     const updates = Object.entries(data).filter(
       ([key, value]) =>
@@ -276,9 +358,13 @@ export function BotProtectionSection({
     )
     if (updates.length === 0) return
     // Together: a switch is never on without the settings it relies on.
-    await updateOption.mutateAsync(
-      updates.map(([key, value]) => ({ key, value: value ?? '' }))
-    )
+    try {
+      await updateOption.mutateAsync(
+        updates.map(([key, value]) => ({ key, value: value ?? '' }))
+      )
+    } catch {
+      // Already shown by the mutation; the changes stay in the form.
+    }
   }
 
   return (
@@ -463,6 +549,29 @@ export function BotProtectionSection({
               'Also the window in which failures are counted, 1 to 1440'
             )}
             min={1}
+            max={1440}
+          />
+
+          <ProtectionSwitch
+            control={form.control}
+            name='LoginEmailCodeEnabled'
+            label={t('Email code on sign-in')}
+            description={t(
+              "After the right password, or a third-party login, a sign-in also needs a 6-digit code sent to the account's email address. Somebody who guessed a password does not get in without it."
+            )}
+            describedBy={emailCodeNoteId}
+          />
+
+          <LoginEmailCodeNote id={emailCodeNoteId} />
+
+          <ProtectionNumberInput
+            control={form.control}
+            name='LoginEmailCodeTrustMinutes'
+            label={t('Same browser is not asked again for (minutes)')}
+            description={t(
+              'Counted from the right code, for the same account, also after signing out, 0 to 1440. 0 asks for a code on every sign-in.'
+            )}
+            min={0}
             max={1440}
           />
         </SettingsForm>

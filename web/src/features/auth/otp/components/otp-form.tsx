@@ -22,21 +22,39 @@ import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
-import { useAuthStore } from '@/stores/auth-store'
+import {
+  useAuthStore,
+  type PendingLoginVerification,
+} from '@/stores/auth-store'
 
 import { useAuthRedirect } from '../../hooks/use-auth-redirect'
 import {
+  getLoginEmailOption,
   SecureVerificationDialog,
   useSecureVerification,
 } from '../../secure-verification'
+import { LoginEmailStep } from './login-email-step'
 
 export function OtpForm() {
-  const { t } = useTranslation()
   // Transfer the pending challenge from the navigation handoff into this page's
   // lifetime. Reloading or leaving the page cannot resume it from browser storage.
   const pending = useRef(
     useAuthStore.getState().auth.pendingLoginVerification
   ).current
+  const emailOption = pending && getLoginEmailOption(pending.challenge)
+
+  if (emailOption) {
+    return <LoginEmailStep pending={pending} option={emailOption} />
+  }
+  return <LoginFactorDialog pending={pending} />
+}
+
+/** Finishes a sign-in with the account's authenticator code or passkey. */
+function LoginFactorDialog(props: {
+  pending: PendingLoginVerification | null
+}) {
+  const { t } = useTranslation()
+  const pending = props.pending
   const initialSessionID = useRef(
     useAuthStore.getState().auth.session?.sid
   ).current

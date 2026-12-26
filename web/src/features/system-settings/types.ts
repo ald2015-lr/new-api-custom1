@@ -244,6 +244,10 @@ export type AuthSettings = {
   LoginLockoutMaxFailures: number
   /** Lock duration, also the window in which failures are counted */
   LoginLockoutMinutes: number
+  /** Every sign-in without a second factor needs a mailed code */
+  LoginEmailCodeEnabled: boolean
+  /** How long a browser needs no new code after a right one, 0 for never */
+  LoginEmailCodeTrustMinutes: number
   InviteAbuseBanEnabled: boolean
   InviteAbuseBanThreshold: number
   /** Raw quota of used redemption codes that counts as a recharge */

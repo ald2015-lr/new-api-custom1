@@ -24,7 +24,10 @@ import {
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
-import { handleServerError } from '@/lib/handle-server-error'
+import {
+  handleServerError,
+  markServerErrorHandled,
+} from '@/lib/handle-server-error'
 import {
   isAnswerMissing,
   requireServerSuccess,
@@ -97,15 +100,20 @@ function refreshStatusAfterSave(queryClient: QueryClient, savedKeys: string[]) {
   }
 }
 
+type SaveRequest = UpdateOptionRequest | UpdateOptionRequest[]
+
 /**
  * Saves one option, or the options one save of a form changed: with one
- * request, all of them or none.
+ * request, all of them or none. A failure is reported as a toast, unless
+ * `presentError` shows it on the page and returns true.
  */
-export function useUpdateOption() {
+export function useUpdateOption(
+  presentError?: (error: Error, request: SaveRequest) => boolean
+) {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (request: UpdateOptionRequest | UpdateOptionRequest[]) =>
+    mutationFn: async (request: SaveRequest) =>
       requireServerSuccess(await updateSystemOption(request)),
     onSuccess: (data, variables) => {
       if (data.success) {
@@ -125,7 +133,10 @@ export function useUpdateOption() {
         handleServerError(data, i18next.t('Failed to update setting'))
       }
     },
-    onError: reportSaveError,
+    onError: (error, request) => {
+      if (presentError?.(error, request)) markServerErrorHandled(error)
+      else reportSaveError(error)
+    },
   })
 }
 

@@ -161,11 +161,21 @@ export type RequestVerificationOptions = VerificationOperation & {
   description?: string
 }
 
+/** A code mailed to the account's address, asked for on every sign-in. */
+export interface LoginEmailOption {
+  method: 'email'
+  available: boolean
+  /** The masked address the code goes to; absent with `email_required`. */
+  email?: string
+  /** The account has no address: one must be bound to finish signing in. */
+  email_required?: boolean
+}
+
 export interface LoginChallenge {
   require_verification: true
   flow_token: string
   expires_at: number
-  methods: VerificationRequirements['methods']
+  methods: (VerificationRequirements['methods'][number] | LoginEmailOption)[]
 }
 
 export interface RequestLoginVerificationOptions {

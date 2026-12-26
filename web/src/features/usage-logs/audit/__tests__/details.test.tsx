@@ -1465,6 +1465,36 @@ describe('password reset and sign-in protection events', () => {
       'Failed two-factor verification at login: too many failed attempts, sign-in locked',
     ],
     [
+      'user.login_email_code',
+      { method: 'password', email: 'alice@example.com', outcome: 'sent' },
+      'Sign-in code to alice@example.com via Password: email sent',
+    ],
+    [
+      'user.login_email_code',
+      {
+        method: 'oauth:github',
+        email: 'alice@example.com',
+        outcome: 'limit_reached',
+        wait_seconds: 900,
+      },
+      'Sign-in code to alice@example.com via OAuth · GitHub: too many codes requested',
+    ],
+    [
+      'user.login_email_failed',
+      { method: 'password', reason: 'invalid_code', attempts_left: 4 },
+      'Failed email code at login via Password: wrong code',
+    ],
+    [
+      'user.login_email_failed',
+      { method: 'password', reason: 'expired_code', attempts_left: 4 },
+      'Failed email code at login via Password: code expired',
+    ],
+    [
+      'user.login_email_bound',
+      { method: 'password', email: 'alice@example.com' },
+      'Added the email address alice@example.com at sign-in via Password',
+    ],
+    [
       'user.login_unlock',
       { username: 'alice', id: 7, was_locked: true },
       'Cleared the login lock of user alice (ID: 7)',
@@ -1476,6 +1506,21 @@ describe('password reset and sign-in protection events', () => {
     )
 
     expect(detail.summary).toBe(summary)
+  })
+
+  it.each([
+    ['email', 'Email code'],
+    ['trusted_browser', 'Trusted browser'],
+  ])('names the verification method %s of a sign-in', async (method, label) => {
+    const detail = buildAuditDetails(
+      authEntry('login', { method: 'password', verification_method: method }),
+      await englishT()
+    )
+
+    expect(detail.fields).toContainEqual({
+      label: 'Verification method',
+      value: label,
+    })
   })
 
   it('labels the params of a failed sign-in and translates its reason', async () => {

@@ -80,6 +80,8 @@ const defaultAuthSettings: AuthSettings = {
   LoginLockoutEnabled: true,
   LoginLockoutMaxFailures: 10,
   LoginLockoutMinutes: 15,
+  LoginEmailCodeEnabled: false,
+  LoginEmailCodeTrustMinutes: 30,
   InviteAbuseBanEnabled: false,
   InviteAbuseBanThreshold: 5,
   InviteAbuseBanMinRedeemQuota: 500000,

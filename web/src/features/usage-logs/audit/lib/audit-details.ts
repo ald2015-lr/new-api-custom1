@@ -246,6 +246,10 @@ export function auditFieldLabel(
       return t('Lock started')
     case 'was_locked':
       return t('Was locked')
+    case 'attempts_left':
+      return t('Attempts left')
+    case 'flow_ended':
+      return t('Sign-in ended')
     case 'code':
       return t('Error code')
     case 'link_id':
