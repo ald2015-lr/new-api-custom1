@@ -385,8 +385,7 @@ func InitResources() error {
 		common.FatalLog(common.LogText("failed to initialize authorization: %s", err.Error()))
 		return err
 	}
-	if common.IsMasterNode {
-		// The master rewrote the built-in role policies.
+	if authz.BuiltInRolesChanged() {
 		model.BumpSyncTopic(model.SyncTopicAuthz)
 	}
 	if common.PasswordLoginEncryptionEnabled {
