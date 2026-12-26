@@ -159,10 +159,7 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 			if err != nil {
 				return nil, common.DatabaseTypePostgreSQL, err
 			}
-			db, err := gorm.Open(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{
-				Conn:                 pool,
-				PreferSimpleProtocol: true,
-			}}}, newGormConfig(false))
+			db, err := gorm.Open(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{Conn: pool}}}, newGormConfig(false))
 			return db, common.DatabaseTypePostgreSQL, err
 		}
 		if strings.HasPrefix(dsn, "local") {
