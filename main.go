@@ -123,6 +123,9 @@ func main() {
 	// Selection from the database reads Gemini channels in free key mode only
 	// while the free key limiter is active; a stored one activates it now.
 	model.InitGeminiFreeKeyLimiter()
+	// Reads the limits of all channels. The first request would do it while it
+	// holds the lock that every selection of a channel needs.
+	model.ChannelQuotaExhaustion(0)
 	wsmanager.StartSubscriber(context.Background())
 
 	// Warm pricing after channel cache initialization so Advanced Custom

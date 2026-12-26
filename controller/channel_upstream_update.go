@@ -377,11 +377,7 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	if err != nil {
 		return nil, err
 	}
-	limited := *client // the relay shares the original
-	if limited.Timeout == 0 || limited.Timeout > upstreamModelListTimeout {
-		limited.Timeout = upstreamModelListTimeout
-	}
-	return limited.Do(request)
+	return service.WithTotalTimeout(client, upstreamModelListTimeout).Do(request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
