@@ -230,6 +230,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
 | 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
+| 新文件 `model/save_retry.go`（`runSave`：保存用的事务，出错重来，最多 3 次）、`model/option_save.go`（设置怎么写进数据库、怎么在本机生效），以及 `model/model_pricing_config.go`（`SaveModelPricing`、`CheckModelPricing`、`storedModelPricing`、`applyModelPricingOption`）、`model/pricing.go`（`pricingList` 是从数据库读的部分，`price()` 套上价格）、`model/option.go`（`validateOptions`、`validateOptionShape`、`publishOptions`）、`model/model_pricing_conversion.go`（`conversionRouting`）、`service/node_sync.go`（`RepeatOvertakenSyncTasks`）、`controller/option.go`（`checkOptionUpdate`、`saveOptionUpdates`）、`controller/model_pricing_config.go`、`setting/operation_setting/payment_setting.go`（`ValidateEpaySignOptions`）、`web/src/features/model-pricing/{api.ts,pricing-alerts.tsx}`、`web/src/features/system-settings/hooks/use-update-option.ts` 和各设置表单；测试 `model/option_save_test.go`、`controller/{model_management,option_access}_test.go`、`service/node_sync_test.go`、`web/src/features/model-pricing/__tests__/save-errors.test.tsx` | 保存模型价格和系统设置又快又不说谎（第四十三节）。上游改 `mutateModelPricingOptions`、`UpdateOption`、`updatePricing` 时保留：只写改动的行、同步任务在同一个事务里、先存数据库再改内存、一张表单一个请求。上游在 `updatePricing` 里新增的、来自数据库的内容放进 `pricingList`，和价格有关的放进 `price()`。新的设置项如果检查时要看别的设置，用 `checkOptionUpdate` 里的 `current`，不要直接读内存 |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2833,3 +2834,43 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 **按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。账号删除后，别人又注册了同一个名字时，搜这个名字只会查到现在这个账号的日志；要连旧账号的一起查，在名字后面加 `%`。用户自己看的统计同样改成按账号编号算。
 
 **撤销：** 不想要这些索引时，在数据库里删掉 `idx_logs_user_usage`、`idx_logs_time_usage`、`idx_logs_user_empty`，程序不受影响，只是变慢。回滚到旧版本不用删。
+
+## 四十三、保存模型价格和系统设置：慢、存不上、提示不准
+
+**以前的问题：** 保存一次价格要和数据库来回 37 次，还要把所有渠道的模型读一遍。数据库在公网上时要 2 到 8 秒，「一键转换」500 个模型要半分钟到一分多钟。反向代理等不及就报超时，其实已经存进去了；再点一次又提示「价格已被修改」。
+
+**现在：**
+
+| 操作（每个来回 40 毫秒） | 以前 | 现在 |
+|---|---|---|
+| 保存 1 个或 500 个模型的价格 | 37 个来回，约 1.8 秒 | 6 个来回，约 0.3 秒 |
+| 同样的操作，带宽 10 Mbit/s | 约 7.7 秒 | 约 0.4 秒 |
+| 保存一个普通设置（例如分组倍率） | 13 个来回，约 0.5 秒 | 4 个来回，约 0.2 秒 |
+| 一张表单改了 5 个设置 | 79 个来回，约 3.2 秒 | 10 个来回，约 0.4 秒 |
+| 一键转换 500 个模型（其中 250 个要转换） | 791 个来回，约 35 秒 | 12 个来回，约 0.6 秒 |
+
+- 保存后，处理这次保存的服务器马上按新价格计费，价格页也马上是新价格；其他服务器约 3 秒内跟上，和以前一样；
+- 按钮在保存完成时就恢复，列表在后台刷新；这时接着改别的价格，不会被刷新冲掉；
+- 没收到服务器的回应（超时、断网）时，网页会去查价格存进去没有，然后显示「已保存」「没有保存，请再试一次」，或者「不能确定，请刷新核对」。同样的价格重复保存不会再提示冲突；
+- 一次改很多模型时，仍然是全部保存或全部不保存；没保存时，页面列出每一个有问题的模型和原因；
+- 数据库死锁、等锁超时、连接断开时，程序自己重试，最多 3 次。日志里的「数据库出错，保存重试」就是这种情况，偶尔出现不用管，经常出现说明到数据库的网络不稳；
+- 系统设置里一张表单改了几项时一起保存，全部成功或全部不变。以前一项一项存，中间断了会只存一部分。没有变化的设置不再写数据库。
+
+**页面提示「有些已保存的价格无法使用」：** 数据库 `options` 表里有内容被改坏了，一般是手工改过数据库。其他价格照常使用，照常能保存。
+
+- 写着某几个模型「保存的内容不是价格」：在页面上重新保存这几个模型的价格就好。修好之前它们没有价格（以前会被当成 0，也就是免费）；
+- 写着某一项「已损坏」：这一项里的价格都读不出来。正在运行的服务器继续用损坏之前的价格，**重启后就没有了**，所以修好之前不要重启。最好从备份里恢复这一行；没有备份时，用下面的请求整项重写（`key` 换成提示里的名字，`value` 是完整的 JSON，原来的内容会被替换）：
+
+```bash
+curl -X PUT https://<你的域名>/api/option/ \
+  -H "Authorization: Bearer <root 的访问令牌>" -H "Content-Type: application/json" \
+  -d '{"key":"CompletionRatio","value":"{\"模型名\":4}"}'
+```
+
+**接口（自己写脚本调用时）：**
+
+- `PATCH /api/option/model_pricing`：成功时 `data.entries` 是保存后的价格；失败时 `data.errors` 列出每个模型（`conflict` 被别人改过、`invalid` 价格无效、`damaged` 所在的设置已损坏）；
+- `POST /api/option/model_pricing/check`：内容和上面相同，只查不改，`data.not_stored` 是还没有存进去的模型；
+- `PUT /api/option/`：`{"options":[{"key":…,"value":…},…]}` 一次保存多个设置。模型价格不能放在里面，要单独保存。
+
+**升级与回滚：** 不改数据库，没有新设置。多台服务器分批升级时，新网页也能配合旧程序保存价格；一张表单改了多项时，旧程序会拒绝，什么都不会存，等全部升级完再保存即可。
