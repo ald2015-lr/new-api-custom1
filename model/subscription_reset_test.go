@@ -531,20 +531,39 @@ func TestPreConsumeUserSubscriptionFailures(t *testing.T) {
 	// The charge arrived, its answers did not, and the request failed.
 	faults := useFaultyDB(t)
 	seedUsageSubscriptions(t, SubscriptionResetNever)
-	committed := false
-	faults.set(func(step string, done bool) error {
-		if committed || step == "commit" && done {
-			committed = true
-			return mysql.ErrInvalidConn
-		}
-		return nil
-	})
+	chargeWithoutAnswer := func(requestId string) {
+		t.Helper()
+		committed := false
+		faults.set(func(step string, done bool) error {
+			if committed || step == "commit" && done {
+				committed = true
+				return mysql.ErrInvalidConn
+			}
+			return nil
+		})
+		_, err := PreConsumeUserSubscription(requestId, 1, "m", 0, 100)
+		faults.set(nil)
+		require.ErrorIs(t, err, mysql.ErrInvalidConn)
+		require.EqualValues(t, 100, usedOf(t, 11))
+	}
 	unknownPreConsumePauses = []time.Duration{50 * time.Millisecond}
-	_, err := PreConsumeUserSubscription("request", 1, "m", 0, 100)
-	require.ErrorIs(t, err, mysql.ErrInvalidConn)
-	faults.set(nil)
-	require.EqualValues(t, 100, usedOf(t, 11))
+	chargeWithoutAnswer("later")
 	require.Eventually(t, func() bool { return usedOf(t, 11) == 0 }, 10*time.Second, 5*time.Millisecond, "the charge of a failed request was not given back")
+
+	// The server stops before the next look: it looks at once, and logs a
+	// charge that it cannot tell anything about yet.
+	require.Eventually(t, func() bool { return len(openUnknownPreConsumes()) == 0 }, 10*time.Second, time.Millisecond)
+	unknownPreConsumePauses = []time.Duration{time.Hour}
+	chargeWithoutAnswer("at-exit")
+	unknownPreConsumesMu.Lock()
+	unknownPreConsumes["at-exit"].since = time.Now().Add(-time.Hour)
+	unknownPreConsumesMu.Unlock()
+	<-SaveUsageDuringShutdown()(10 * time.Second)
+	assert.Zero(t, usedOf(t, 11))
+	chargeWithoutAnswer("too-late")
+	logs := captureSystemLog(t, func() { <-SaveUsageDuringShutdown()(time.Millisecond) })
+	assert.Contains(t, logs, "cannot find out whether request too-late of user 1 was charged 100 to a subscription, please check")
+	assert.Empty(t, openUnknownPreConsumes())
 }
 
 // The answer whether a user has a subscription needs no database while it is

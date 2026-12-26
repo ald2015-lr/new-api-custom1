@@ -13,12 +13,14 @@ var shutdownSaveInterval = 2 * time.Second
 // SaveUsageDuringShutdown writes what exists only in this process, the batched
 // usage of users, tokens and channels, that of limited channels and the
 // dashboard data: at once, then every shutdownSaveInterval, because the last
-// answers can take longer than the time the process is given to stop.
+// answers can take longer than the time the process is given to stop. It also
+// looks up the charges nobody could look up yet (settleUnknownPreConsumes).
 //
 // finish is called when no request runs any more. It saves the rest, for at
-// most limit, and logs every amount that did not reach the database.
-func SaveUsageDuringShutdown() (finish func(limit time.Duration)) {
-	interval, ended, saved := shutdownSaveInterval, make(chan struct{}), make(chan struct{})
+// most limit, and logs every amount that did not reach the database. ended is
+// closed when nothing is written any more, which can be after that.
+func SaveUsageDuringShutdown() (finish func(limit time.Duration) (ended <-chan struct{})) {
+	interval, drained, givenUp, saved := shutdownSaveInterval, make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(saved)
 		for last := false; ; {
@@ -26,24 +28,29 @@ func SaveUsageDuringShutdown() (finish func(limit time.Duration)) {
 			if last && !usageUnsaved() {
 				return
 			}
+			next := drained
 			if last {
-				time.Sleep(interval)
-				continue
+				next = givenUp
 			}
 			select {
-			case <-ended:
+			case <-next:
+				if last {
+					return
+				}
 				last = true
 			case <-time.After(interval):
 			}
 		}
 	}()
-	return func(limit time.Duration) {
-		close(ended)
+	return func(limit time.Duration) <-chan struct{} {
+		close(drained)
 		select {
 		case <-saved:
 		case <-time.After(limit):
 		}
+		close(givenUp)
 		logUnsavedUsage()
+		return saved
 	}
 }
 
@@ -56,6 +63,7 @@ func saveUsageNow() {
 	if dashboard > 0 {
 		SaveQuotaDataCache()
 	}
+	settleUnknownPreConsumes()
 }
 
 func usageUnsaved() bool {
@@ -68,17 +76,24 @@ func usageUnsaved() bool {
 		}
 	}
 	channelQuotaLimitMu.Lock()
-	defer channelQuotaLimitMu.Unlock()
-	return len(channelQuotaPending) > 0
+	limited := len(channelQuotaPending)
+	channelQuotaLimitMu.Unlock()
+	return limited > 0 || len(openUnknownPreConsumes()) > 0
 }
 
 // logUnsavedUsage logs the amounts that never reached the database, for the
-// operator to correct, and those a flush is still writing. It takes them away,
-// so that nothing writes them after they were logged.
+// operator to correct, those a flush is still writing, and the charges that
+// could not be looked up. It takes the amounts away, so that nothing writes
+// them after they were logged.
 func logUnsavedUsage() {
-	takeBatchedRows() // adds what is queued to batchFlushUnfinished
+	for _, charge := range openUnknownPreConsumes() {
+		charge.giveUp(errStoppedBeforeLookup)
+	}
+	// Under one lock, so that a flush cannot put a row back in between, which
+	// would neither be written nor logged.
 	batchFlushUnfinishedMu.Lock()
 	defer batchFlushUnfinishedMu.Unlock()
+	takeBatchedRowsLocked() // adds what is queued to batchFlushUnfinished
 	for row := range batchFlushUnfinished {
 		if row.sent {
 			common.SysError(common.LogText("usage at exit: it is not known whether it was written, please check: %s", row))

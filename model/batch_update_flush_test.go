@@ -110,6 +110,7 @@ func useAsUsageDB(t *testing.T, db *gorm.DB, dbType common.DatabaseType) {
 	common.BatchUpdateEnabled = true
 	resetChannelQuotaLimitSnapshot()
 	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return len(openUnknownPreConsumes()) == 0 }, 10*time.Second, time.Millisecond, "a charge is still being looked up")
 		resetChannelQuotaLimitSnapshot()
 		DB, LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousType, previousLogType)
@@ -754,7 +755,7 @@ func TestSaveUsageDuringShutdown(t *testing.T) {
 	finish := SaveUsageDuringShutdown()
 	require.Eventually(t, func() bool { return usersByID(t)[1].Quota == 900 }, 10*time.Second, time.Millisecond, "the usage waits for the last request")
 	require.NoError(t, DecreaseUserQuota(1, 50, false))
-	finish(10 * time.Second)
+	<-finish(10 * time.Second)
 	assert.Equal(t, 850, usersByID(t)[1].Quota)
 	var dashboard QuotaData
 	require.NoError(t, DB.First(&dashboard).Error)
@@ -768,9 +769,17 @@ func TestSaveUsageDuringShutdown(t *testing.T) {
 		return nil
 	})
 	finish = SaveUsageDuringShutdown()
-	logs := captureSystemLog(t, func() { finish(20 * time.Millisecond) })
+	var ended <-chan struct{}
+	logs := captureSystemLog(t, func() { ended = finish(20 * time.Millisecond) })
 	assert.Contains(t, logs, "not written, please correct it: user 1: balance -70, used quota +0, requests +0, wallet usage +70, wallet refunds 0")
 	assert.False(t, usageUnsaved(), "an amount that was logged must not be written after that")
+	faults.set(nil)
+	select {
+	case <-ended:
+	case <-time.After(20 * time.Second):
+		t.Fatal("it goes on writing after it gave up")
+	}
+	assert.Equal(t, 850, usersByID(t)[1].Quota)
 }
 
 // Dashboard data that certainly was not written is written by the next save.

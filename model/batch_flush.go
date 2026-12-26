@@ -61,7 +61,9 @@ func FlushBatchUpdates() {
 func batchUpdate() {
 	batchFlushMu.Lock()
 	defer batchFlushMu.Unlock()
-	rows := takeBatchedRows()
+	batchFlushUnfinishedMu.Lock()
+	rows := takeBatchedRowsLocked()
+	batchFlushUnfinishedMu.Unlock()
 	if len(rows) == 0 {
 		return
 	}
@@ -70,11 +72,10 @@ func batchUpdate() {
 	common.SysLog(common.LogText("batch update finished"))
 }
 
-// takeBatchedRows empties every store under all locks (ascending order), so a
-// wallet quota delta and its usage delta can never be split across two flushes.
-func takeBatchedRows() []*batchFlushRow {
-	batchFlushUnfinishedMu.Lock()
-	defer batchFlushUnfinishedMu.Unlock()
+// takeBatchedRowsLocked empties every store under all locks (ascending order),
+// so a wallet quota delta and its usage delta can never be split across two
+// flushes. The caller holds batchFlushUnfinishedMu.
+func takeBatchedRowsLocked() []*batchFlushRow {
 	stores := make([]map[int]int, BatchUpdateTypeCount)
 	for i := range BatchUpdateTypeCount {
 		batchUpdateLocks[i].Lock()

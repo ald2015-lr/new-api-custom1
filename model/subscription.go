@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1484,7 +1486,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 		}
 		if unknown {
 			common.SysError(common.LogText("the connection was lost while a subscription of user %d was charged %d for request %s; the charge will be looked up and given back: %v", userId, amount, requestId, err))
-			go giveBackUnknownPreConsume(requestId, userId, amount)
+			go keepUnknownPreConsume(requestId, userId, amount).giveBack(unknownPreConsumePauses)
 		}
 		return nil, err
 	}
@@ -1615,27 +1617,101 @@ func preConsumedBefore(db *gorm.DB, requestId string) (*SubscriptionPreConsumeRe
 }
 
 // unknownPreConsumePauses are the pauses before each look for a charge whose
-// COMMIT was not answered.
+// COMMIT was not answered. The first one also gives a COMMIT that is still on
+// its way the time to arrive.
 var unknownPreConsumePauses = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}
 
-// giveBackUnknownPreConsume refunds the charge of a request that failed because
-// nobody could tell whether it was charged. RefundSubscriptionPreConsume gives
-// back a recorded charge once, and finds no record when there was no charge.
-func giveBackUnknownPreConsume(requestId string, userId int, amount int64) {
-	var err error
-	for _, pause := range unknownPreConsumePauses {
-		time.Sleep(pause)
-		err = RefundSubscriptionPreConsume(requestId)
-		if err == nil {
-			common.SysLog(common.LogText("request %s of user %d had been charged %d to a subscription, which was given back", requestId, userId, amount))
-			return
+// unknownPreConsume is the charge of a request that failed because nobody could
+// tell whether it was charged.
+type unknownPreConsume struct {
+	requestId string
+	userId    int
+	amount    int64
+	since     time.Time
+}
+
+// unknownPreConsumes holds those that are not settled yet, by request id. They
+// exist only in this process, so an exit has to settle or log them.
+var (
+	unknownPreConsumes   = map[string]*unknownPreConsume{}
+	unknownPreConsumesMu sync.Mutex
+)
+
+var errStoppedBeforeLookup = errors.New("the server stopped before the charge was looked up")
+
+func keepUnknownPreConsume(requestId string, userId int, amount int64) *unknownPreConsume {
+	unknownPreConsumesMu.Lock()
+	defer unknownPreConsumesMu.Unlock()
+	charge := &unknownPreConsume{requestId: requestId, userId: userId, amount: amount, since: time.Now()}
+	unknownPreConsumes[requestId] = charge
+	return charge
+}
+
+func openUnknownPreConsumes() []*unknownPreConsume {
+	unknownPreConsumesMu.Lock()
+	defer unknownPreConsumesMu.Unlock()
+	return slices.Collect(maps.Values(unknownPreConsumes))
+}
+
+// close takes the charge out of unknownPreConsumes and reports whether it was
+// still there.
+func (u *unknownPreConsume) close() bool {
+	unknownPreConsumesMu.Lock()
+	defer unknownPreConsumesMu.Unlock()
+	if unknownPreConsumes[u.requestId] != u {
+		return false
+	}
+	delete(unknownPreConsumes, u.requestId)
+	return true
+}
+
+// settle gives the charge back if there is one. RefundSubscriptionPreConsume
+// gives back a recorded charge once, however often it runs, and finds no record
+// when there was no charge.
+func (u *unknownPreConsume) settle() error {
+	err := RefundSubscriptionPreConsume(u.requestId)
+	switch {
+	case err == nil:
+		if u.close() {
+			common.SysLog(common.LogText("request %s of user %d had been charged %d to a subscription, which was given back", u.requestId, u.userId, u.amount))
 		}
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			common.SysLog(common.LogText("request %s of user %d had not been charged", requestId, userId))
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		if u.close() {
+			common.SysLog(common.LogText("request %s of user %d had not been charged", u.requestId, u.userId))
+		}
+	default:
+		return err
+	}
+	return nil
+}
+
+// giveUp logs the charge for the operator.
+func (u *unknownPreConsume) giveUp(err error) {
+	if u.close() {
+		common.SysError(common.LogText("cannot find out whether request %s of user %d was charged %d to a subscription, please check: %v", u.requestId, u.userId, u.amount, err))
+	}
+}
+
+// giveBack looks for the charge after each of the pauses and gives it back.
+func (u *unknownPreConsume) giveBack(pauses []time.Duration) {
+	var err error
+	for _, pause := range pauses {
+		time.Sleep(pause)
+		if err = u.settle(); err == nil {
 			return
 		}
 	}
-	common.SysError(common.LogText("cannot find out whether request %s of user %d was charged %d to a subscription, please check: %v", requestId, userId, amount, err))
+	u.giveUp(err)
+}
+
+// settleUnknownPreConsumes looks up the open charges at once, for a process
+// that cannot wait for their next pause, until the database fails again.
+func settleUnknownPreConsumes() {
+	for _, charge := range openUnknownPreConsumes() {
+		if time.Since(charge.since) >= unknownPreConsumePauses[0] && charge.settle() != nil {
+			return
+		}
+	}
 }
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
