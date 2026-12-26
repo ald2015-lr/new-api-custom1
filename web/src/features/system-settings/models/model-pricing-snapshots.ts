@@ -59,6 +59,8 @@ export type ModelRow = ModelPricingSnapshot & {
   isDraftChanged: boolean
   isDraftDeleted: boolean
   isDraftNew: boolean
+  /** The draft removes the model's own price, so its built-in one counts again. */
+  returnsToBuiltin: boolean
 }
 
 export const hasPricingValue = (value?: string) =>
@@ -307,19 +309,31 @@ export const getSnapshotSignature = (snapshot?: ModelPricingSnapshot) => {
   })
 }
 
-/** One model's saved price next to its draft; the saved price is shown first. */
+/**
+ * One model's saved price next to its draft; the saved price is shown first.
+ * `builtin` is the price the model has without one of its own, if known.
+ */
 export const buildModelRow = (
   name: string,
   saved?: ModelPricingSnapshot,
-  draft?: ModelPricingSnapshot
-): ModelRow => ({
-  ...(saved ?? draft ?? { name, billingMode: 'per-token', hasConflict: false }),
-  saved,
-  draft,
-  isDraftChanged: getSnapshotSignature(saved) !== getSnapshotSignature(draft),
-  isDraftDeleted: Boolean(saved && !draft),
-  isDraftNew: Boolean(!saved && draft),
-})
+  draft?: ModelPricingSnapshot,
+  builtin?: ModelPricingSnapshot
+): ModelRow => {
+  const returnsToBuiltin = Boolean(saved && !draft && builtin)
+  const next = returnsToBuiltin ? builtin : draft
+  return {
+    ...(saved ??
+      draft ?? { name, billingMode: 'per-token', hasConflict: false }),
+    saved,
+    draft: next,
+    isDraftChanged:
+      returnsToBuiltin ||
+      getSnapshotSignature(saved) !== getSnapshotSignature(next),
+    isDraftDeleted: Boolean(saved && !next),
+    isDraftNew: Boolean(!saved && next),
+    returnsToBuiltin,
+  }
+}
 
 export type PriceChangeKind = 'added' | 'modified' | 'deleted'
 

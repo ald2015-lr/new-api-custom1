@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { buildPricingChanges, type ModelPricingConfig } from '../api'
 import {
@@ -257,6 +257,33 @@ it('retains provider overrides during model-only price synchronization', () => {
     example: { billing_expr: 'tier("base", u("seconds"))' },
   })
   expect(after[key]).toEqual(options[key])
+})
+
+it('reads and writes every price map once for a synchronization of many models', () => {
+  const names = Array.from({ length: 40 }, (_, index) => `model-${index}`)
+  const options = pricingOptions({
+    ModelRatio: JSON.stringify({ 'model-0': 9, other: 4 }),
+    CacheRatio: JSON.stringify({ 'model-0': 0.5, other: 0.1 }),
+  })
+  const parse = vi.spyOn(JSON, 'parse')
+
+  const after = applyPriceSyncSelections(
+    options,
+    Object.fromEntries(
+      names.map((name, index) => [name, { model_ratio: index }])
+    )
+  )
+
+  const readsOfRatios = parse.mock.calls.filter(
+    ([source]) => source === options.ModelRatio
+  )
+  expect(readsOfRatios).toHaveLength(1)
+  expect(JSON.parse(after.ModelRatio)).toEqual({
+    other: 4,
+    ...Object.fromEntries(names.map((name, index) => [name, index])),
+  })
+  expect(JSON.parse(after.CacheRatio)).toEqual({ other: 0.1 })
+  expect(after.ImageRatio).toBe(options.ImageRatio)
 })
 
 it('commits source provider edits while preserving target providers during batch copy', () => {
