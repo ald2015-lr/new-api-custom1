@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -106,54 +107,75 @@ func TestRankingsColdRequestsShareOneBuild(t *testing.T) {
 	assert.EqualValues(t, 1, fake.builds.Load())
 }
 
-// A snapshot that expired less than one TTL ago is answered at once while one
-// background build replaces it; the next requests get the new snapshot.
+// A snapshot of any age is answered at once while one background build replaces
+// it; the next requests get the new snapshot.
 func TestRankingsServeExpiredSnapshotWhileOneRebuildRuns(t *testing.T) {
-	fake := useFakeRankingBuilds(t, true)
-	stale := &RankingsResponse{Models: []RankedModel{{ModelName: "stale"}}}
-	setRankingCacheItem("today", stale, time.Now().Add(-time.Minute))
+	for _, age := range []time.Duration{time.Minute, 30 * 24 * time.Hour} {
+		fake := useFakeRankingBuilds(t, true)
+		stale := &RankingsResponse{Models: []RankedModel{{ModelName: "stale"}}}
+		setRankingCacheItem("today", stale, time.Now().Add(-age))
 
-	const callers = 8
-	var wg sync.WaitGroup
-	for range callers {
-		wg.Go(func() {
+		// The build is held, so an answer proves that nobody waits for it.
+		for range 8 {
 			data, err := GetRankingsSnapshot("today")
-			assert.NoError(t, err)
-			assert.Same(t, stale, data)
-		})
-	}
-	answered := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(answered)
-	}()
-	select {
-	case <-answered:
-	case <-time.After(2 * time.Second):
+			require.NoError(t, err)
+			require.Same(t, stale, data)
+		}
+		require.Equal(t, "today", <-fake.started)
 		fake.releaseBuilds()
-		t.Fatal("requests waited for the rebuild")
+		require.Eventually(t, func() bool {
+			data, err := GetRankingsSnapshot("today")
+			return err == nil && data != stale
+		}, 5*time.Second, time.Millisecond)
+		assert.EqualValues(t, 1, fake.builds.Load(), "exactly one rebuild")
 	}
-	require.Equal(t, "today", <-fake.started)
-	fake.releaseBuilds()
-	require.Eventually(t, func() bool {
-		data, err := GetRankingsSnapshot("today")
-		return err == nil && data != stale
-	}, 5*time.Second, time.Millisecond)
-	assert.EqualValues(t, 1, fake.builds.Load(), "exactly one rebuild")
 }
 
-// A snapshot that expired more than one TTL ago is not served: the request
-// waits for the build.
-func TestRankingsDoNotServeVeryOldSnapshots(t *testing.T) {
-	fake := useFakeRankingBuilds(t, false)
-	old := &RankingsResponse{}
-	setRankingCacheItem("month", old, time.Now().Add(-rankingCacheTTL-time.Second))
+// Without any snapshot a visitor waits for the build only for a while; the
+// build goes on for the next one.
+func TestRankingsFirstBuildDoesNotHoldTheVisitor(t *testing.T) {
+	fake := useFakeRankingBuilds(t, true)
+	previousWait := rankingFirstWait
+	rankingFirstWait = time.Millisecond
+	t.Cleanup(func() { rankingFirstWait = previousWait })
 
-	data, err := GetRankingsSnapshot("month")
-	require.NoError(t, err)
-	assert.NotSame(t, old, data)
-	assert.Equal(t, "month-model", data.Models[0].ModelName)
+	for range 3 {
+		_, err := GetRankingsSnapshot("month")
+		require.ErrorIs(t, err, ErrRankingsBeingPrepared)
+	}
+	fake.releaseBuilds()
+	require.Eventually(t, func() bool {
+		data, err := GetRankingsSnapshot("month")
+		return err == nil && data.Models[0].ModelName == "month-model"
+	}, 5*time.Second, time.Millisecond)
 	assert.EqualValues(t, 1, fake.builds.Load())
+}
+
+// A build that hit the time limit is not tried again for a while: with a visitor
+// every few seconds the database would work on nothing else.
+func TestRankingsBuildThatTookTooLongIsNotRepeated(t *testing.T) {
+	fake := useFakeRankingBuilds(t, false)
+	tooLong := error(model.ErrQuotaDataTooLong)
+	fake.err.Store(&tooLong)
+
+	for range 3 {
+		_, err := GetRankingsSnapshot("year")
+		require.ErrorIs(t, err, model.ErrQuotaDataTooLong)
+	}
+	assert.EqualValues(t, 1, fake.builds.Load())
+
+	// With older rankings to show, those are answered.
+	stale := &RankingsResponse{}
+	setRankingCacheItem("week", stale, time.Now().Add(-time.Hour))
+	require.Eventually(t, func() bool {
+		data, err := GetRankingsSnapshot("week")
+		return err == nil && data == stale && fake.finished.Load() == 2
+	}, 5*time.Second, time.Millisecond)
+	_, _, _ = rankingBuilds.Do("week", func() (any, error) { return nil, nil })
+	data, err := GetRankingsSnapshot("week")
+	require.NoError(t, err)
+	assert.Same(t, stale, data)
+	assert.EqualValues(t, 2, fake.builds.Load())
 }
 
 // A failed build returns its error and caches nothing; a failed background

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func setupGenericTaskTest(t *testing.T) *model.Task {
@@ -228,10 +231,12 @@ func TestTaskListsOmitPersistedSnapshot(t *testing.T) {
 	task.Data = []byte(`{"data":[{"url":"https://cdn.example/a.png"}]}`)
 	require.NoError(t, model.DB.Save(task).Error)
 
-	userTasks := model.TaskGetAllUserTask(task.UserId, 0, 10, model.SyncTaskQueryParams{})
+	userTasks, err := model.TaskGetAllUserTask(task.UserId, 0, 10, model.SyncTaskQueryParams{})
+	require.NoError(t, err)
 	require.Len(t, userTasks, 1)
 	assert.Empty(t, userTasks[0].Data)
-	adminTasks := model.TaskGetAllTasks(0, 10, model.SyncTaskQueryParams{})
+	adminTasks, err := model.TaskGetAllTasks(0, 10, model.SyncTaskQueryParams{})
+	require.NoError(t, err)
 	require.Len(t, adminTasks, 1)
 	assert.Empty(t, adminTasks[0].Data)
 	assert.Equal(t, task.TaskID, adminTasks[0].TaskID)
@@ -816,4 +821,42 @@ func TestSelfTaskMediaURLGuard(t *testing.T) {
 	assert.False(t, isSelfTaskMediaURL(c, remoteURL))
 	assert.True(t, isTaskMediaFallbackLoop(remoteURL.String(), "task-1"))
 	assert.False(t, isTaskMediaFallbackLoop(remoteURL.String(), "task-2"))
+}
+
+// The administrator's task list reads the names of all its users at once, and a
+// failed query is an error, not an empty list.
+func TestTaskListsReadNamesAtOnceAndReportErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.Task{}, &model.Midjourney{}, &model.User{}))
+	require.NoError(t, db.Create(&[]model.User{{Id: 1, Username: "alice", AffCode: "a"}, {Id: 2, Username: "bob", AffCode: "b"}}).Error)
+	require.NoError(t, db.Delete(&model.User{Id: 2}).Error)
+	for i, userId := range []int{1, 2, 3, 1} {
+		require.NoError(t, db.Create(&model.Task{TaskID: fmt.Sprint("task-", i), UserId: userId}).Error)
+		require.NoError(t, db.Create(&model.Midjourney{MjId: fmt.Sprint("drawing-", i), UserId: userId}).Error)
+	}
+	counter := &countingLogger{Interface: logger.Discard}
+	model.DB = db.Session(&gorm.Session{Logger: counter})
+
+	listed := callLogHandler(t, GetAllTask, 9, common.RoleRootUser, "")[0]
+	require.Equal(t, true, listed["success"])
+	names := []any{}
+	for _, item := range listed["data"].(map[string]any)["items"].([]any) {
+		names = append(names, item.(map[string]any)["username"])
+	}
+	assert.Equal(t, []any{"alice", nil, "bob", "alice"}, names, "also of a deleted account")
+	assert.EqualValues(t, 3, counter.statements.Load(), "the list, its count and the names")
+
+	for name, list := range map[string]gin.HandlerFunc{"tasks": GetAllTask, "own tasks": GetUserTask, "drawings": GetAllMidjourney, "own drawings": GetUserMidjourney} {
+		answer := callLogHandler(t, list, 1, common.RoleRootUser, "page_size=-1")[0]
+		require.Equal(t, true, answer["success"], name)
+		assert.EqualValues(t, common.ItemsPerPage, answer["data"].(map[string]any)["page_size"], name)
+	}
+	require.NoError(t, db.Migrator().DropTable(&model.User{}))
+	assert.Equal(t, true, callLogHandler(t, GetAllTask, 9, common.RoleRootUser, "")[0]["success"], "without the names the list is still of use")
+	require.NoError(t, db.Migrator().DropTable(&model.Task{}, &model.Midjourney{}))
+	for name, list := range map[string]gin.HandlerFunc{"tasks": GetAllTask, "own tasks": GetUserTask, "drawings": GetAllMidjourney, "own drawings": GetUserMidjourney} {
+		assert.Equal(t, false, callLogHandler(t, list, 1, common.RoleRootUser, "")[0]["success"], name)
+	}
 }

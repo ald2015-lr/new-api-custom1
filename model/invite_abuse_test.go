@@ -544,15 +544,15 @@ func testInviteAbuseUserNotTold(t *testing.T) {
 	assert.Zero(t, written, "the rule writes nothing to the users' logs")
 
 	RecordAuditLog(nil, AuditLog{UserId: inviter.Id, ActorRole: common.RoleCommonUser, Category: AuditCategorySecurity, Action: "access_token.revoke", Success: true})
-	own, total, err := GetAuditLogs(AuditLogFilter{SelfView: true, UserId: inviter.Id}, 0, 10, common.RoleCommonUser)
+	own, total, _, err := GetAuditLogs(AuditLogFilter{SelfView: true, UserId: inviter.Id}, 0, 10, common.RoleCommonUser)
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, total)
 	require.Len(t, own, 1)
 	assert.Equal(t, "access_token.revoke", own[0].Action)
-	_, total, err = GetAuditLogs(AuditLogFilter{SelfView: true, UserId: inviter.Id, Action: inviteAbuseAuditAction}, 0, 10, common.RoleCommonUser)
+	_, total, _, err = GetAuditLogs(AuditLogFilter{SelfView: true, UserId: inviter.Id, Action: inviteAbuseAuditAction}, 0, 10, common.RoleCommonUser)
 	require.NoError(t, err)
 	assert.Zero(t, total, "nor when asked for by action")
-	_, total, err = GetAuditLogs(AuditLogFilter{Action: inviteAbuseAuditAction}, 0, 10, common.RoleAdminUser)
+	_, total, _, err = GetAuditLogs(AuditLogFilter{Action: inviteAbuseAuditAction}, 0, 10, common.RoleAdminUser)
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, total, "administrators see every ban")
 

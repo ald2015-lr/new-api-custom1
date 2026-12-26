@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -25,6 +26,9 @@ type QuotaData struct {
 	Quota               int    `json:"quota" gorm:"default:0"`
 	CacheReadTokens     int64  `json:"cache_read_tokens" gorm:"default:0"`
 	CacheCreationTokens int64  `json:"cache_creation_tokens" gorm:"default:0"`
+	// Others marks what all users together used that GetQuotaDataGroupByUser
+	// does not list.
+	Others bool `json:"others,omitempty" gorm:"-"`
 }
 
 type QuotaDataLogParams struct {
@@ -160,46 +164,166 @@ func increaseQuotaData(db *gorm.DB, quotaData *QuotaData) (bool, error) {
 	return result.RowsAffected > 0, nil
 }
 
+// quotaDataTimeout bounds what a page of the dashboard, the rankings and the
+// order of the model square ask of quota_data, as logPageTimeout does for the
+// logs. Tests lower it.
+var quotaDataTimeout = 30 * time.Second
+
+// ErrQuotaDataTooLong reports that a read of quota_data hit quotaDataTimeout.
+// Asking again would take as long.
+var ErrQuotaDataTooLong = common.NewMessage("Reading the usage data took too long. Choose a shorter period.")
+
+// quotaDataDB is DB for the reads of one page, which end after quotaDataTimeout
+// in all.
+func quotaDataDB() (*gorm.DB, context.CancelFunc) {
+	// A little longer than MySQL's own limit (quotaDataColumns): a connection
+	// whose context ends is lost.
+	ctx, cancel := context.WithTimeout(context.Background(), quotaDataTimeout+time.Second)
+	return DB.WithContext(ctx), cancel
+}
+
+// quotaDataColumns selects columns within what is left of the time of db, which
+// is from quotaDataDB. hint is among the optimizer hints of the query.
+func quotaDataColumns(db *gorm.DB, columns string, hint string) string {
+	if !common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		return columns
+	}
+	left := quotaDataTimeout
+	if deadline, ok := db.Statement.Context.Deadline(); ok {
+		// 0 would be no limit.
+		left = max(time.Until(deadline)-time.Second, time.Millisecond)
+	}
+	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) %s */ %s", left.Milliseconds(), hint, columns)
+}
+
+// quotaDataError returns ErrQuotaDataTooLong when err means that, else err.
+func quotaDataError(err error) error {
+	if logPageError(err, nil) != nil {
+		return ErrQuotaDataTooLong
+	}
+	return err
+}
+
+const quotaDataSums = "sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens"
+
+// The columns to group by stand in the order of idx_quota_data_user_usage or
+// idx_quota_data_time_usage (BuildLargeIndexes): MySQL then sums the rows as it
+// reads them from the index. In another order it collects them in a temporary
+// table first, which takes ten times as long.
+
+// GetQuotaDataByUsername returns the usage of the account that has the username
+// now, also what it used under another name. When no account has it, it returns
+// what was used under that name.
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
-	var quotaDatas []*QuotaData
-	// 从quota_data表中查询数据
-	err = DB.Table("quota_data").
-		Select("user_id, username, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
-		Where("username = ? and created_at >= ? and created_at <= ?", username, startTime, endTime).
-		Group("user_id, username, model_name, created_at").
-		Find(&quotaDatas).Error
-	return quotaDatas, err
+	userId, err := logUserId(username)
+	if err != nil {
+		return nil, err
+	}
+	if userId > 0 {
+		return GetQuotaDataByUserId(userId, startTime, endTime)
+	}
+	return userQuotaData("username = ?", username, startTime, endTime)
 }
 
 func GetQuotaDataByUserId(userId int, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
-	var quotaDatas []*QuotaData
-	// 从quota_data表中查询数据
-	err = DB.Table("quota_data").
-		Select("user_id, username, model_name, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
-		Where("user_id = ? and created_at >= ? and created_at <= ?", userId, startTime, endTime).
-		Group("user_id, username, model_name, created_at").
-		Find(&quotaDatas).Error
-	return quotaDatas, err
+	return userQuotaData("user_id = ?", userId, startTime, endTime)
 }
 
-func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
-	var quotaDatas []*QuotaData
-	err = DB.Table("quota_data").
-		Select("username, created_at, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens").
+func userQuotaData(condition string, user any, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	db, cancel := quotaDataDB()
+	defer cancel()
+	err = db.Table("quota_data").
+		Select(quotaDataColumns(db, "user_id, username, model_name, created_at, "+quotaDataSums, "")).
+		Where(condition, user).
 		Where("created_at >= ? and created_at <= ?", startTime, endTime).
-		Group("username, created_at").
-		Find(&quotaDatas).Error
-	return quotaDatas, err
+		Group("user_id, created_at, model_name, username").
+		Find(&quotaData).Error
+	return quotaData, quotaDataError(err)
+}
+
+// QuotaDataTopUsers is how many users GetQuotaDataGroupByUser tells apart: as
+// many as the users tab of the dashboard can show.
+const QuotaDataTopUsers = 50
+
+// GetQuotaDataGroupByUser returns what the QuotaDataTopUsers users with the
+// highest quota used in each hour, under their present names, and in one row
+// per hour marked Others what all other users did.
+func GetQuotaDataGroupByUser(startTime int64, endTime int64) (quotaData []*QuotaData, err error) {
+	db, cancel := quotaDataDB()
+	defer cancel()
+	inPeriod := db.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime)
+	inPeriod = inPeriod.Session(&gorm.Session{})
+
+	// Read in the order of this index, every row would be looked up on its own.
+	const hint = "NO_INDEX(quota_data idx_quota_data_user_id)"
+	var top []struct {
+		UserID int `gorm:"column:user_id"`
+	}
+	err = inPeriod.Select(quotaDataColumns(db, "user_id, sum(quota) as quota", hint)).
+		Group("user_id").Order("quota DESC, user_id").Limit(QuotaDataTopUsers).Find(&top).Error
+	if err != nil {
+		return nil, quotaDataError(err)
+	}
+	if len(top) == 0 {
+		return []*QuotaData{}, nil
+	}
+	userIds := make([]int, len(top))
+	for i, user := range top {
+		userIds[i] = user.UserID
+	}
+	err = inPeriod.Select(quotaDataColumns(db, "user_id, max(username) as username, created_at, "+quotaDataSums, "")).
+		Where("user_id IN ?", userIds).
+		Group("user_id, created_at").Find(&quotaData).Error
+	if err != nil {
+		return nil, quotaDataError(err)
+	}
+	names, err := usernamesByIds(userIds)
+	if err != nil {
+		return nil, err
+	}
+	var hours []*QuotaData
+	if len(top) == QuotaDataTopUsers {
+		err = inPeriod.Select(quotaDataColumns(db, "created_at, "+quotaDataSums, "")).Group("created_at").Find(&hours).Error
+		if err != nil {
+			return nil, quotaDataError(err)
+		}
+	}
+	others := make(map[int64]*QuotaData, len(hours))
+	for _, hour := range hours {
+		hour.Others = true
+		others[hour.CreatedAt] = hour
+	}
+	for _, row := range quotaData {
+		if name := names[row.UserID]; name != "" {
+			row.Username = name
+		}
+		if hour := others[row.CreatedAt]; hour != nil {
+			hour.Count -= row.Count
+			hour.Quota -= row.Quota
+			hour.TokenUsed -= row.TokenUsed
+			hour.CacheReadTokens -= row.CacheReadTokens
+			hour.CacheCreationTokens -= row.CacheCreationTokens
+		}
+	}
+	for _, hour := range hours {
+		// The hours were summed after the users, so they never hold less.
+		if hour.Count > 0 {
+			quotaData = append(quotaData, hour)
+		}
+	}
+	return quotaData, nil
 }
 
 func GetAllQuotaDates(startTime int64, endTime int64, username string) (quotaData []*QuotaData, err error) {
 	if username != "" {
 		return GetQuotaDataByUsername(username, startTime, endTime)
 	}
-	var quotaDatas []*QuotaData
-	// 从quota_data表中查询数据
-	// only select model_name, sum(count) as count, sum(quota) as quota, model_name, created_at from quota_data group by model_name, created_at;
-	//err = DB.Table("quota_data").Where("created_at >= ? and created_at <= ?", startTime, endTime).Find(&quotaDatas).Error
-	err = DB.Table("quota_data").Select("model_name, sum(count) as count, sum(quota) as quota, sum(token_used) as token_used, sum(cache_read_tokens) as cache_read_tokens, sum(cache_creation_tokens) as cache_creation_tokens, created_at").Where("created_at >= ? and created_at <= ?", startTime, endTime).Group("model_name, created_at").Find(&quotaDatas).Error
-	return quotaDatas, err
+	db, cancel := quotaDataDB()
+	defer cancel()
+	err = db.Table("quota_data").
+		Select(quotaDataColumns(db, "model_name, created_at, "+quotaDataSums, "")).
+		Where("created_at >= ? and created_at <= ?", startTime, endTime).
+		Group("created_at, model_name").
+		Find(&quotaData).Error
+	return quotaData, quotaDataError(err)
 }

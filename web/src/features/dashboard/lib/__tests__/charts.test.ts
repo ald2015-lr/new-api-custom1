@@ -154,3 +154,29 @@ describe.each(cases)('dashboard $granularity chart chronology', (scenario) => {
     }
   })
 })
+
+describe('user charts with the usage of all other users', () => {
+  test('ranks named users only and keeps the hours in which only others used something', () => {
+    const start = new Date('2026-01-05T10:00:00').getTime() / 1000
+    const result = processUserChartData(
+      [
+        { created_at: start, username: 'alice', quota: 100, count: 1 },
+        { created_at: start, others: true, quota: 9000, count: 50 },
+        { created_at: start + 3600, others: true, quota: 8000, count: 40 },
+      ],
+      'hour'
+    )
+
+    const rank: Array<{ User: string; rawQuota: number }> =
+      result.spec_user_rank.data[0].values
+    expect(rank.map((row) => [row.User, row.rawQuota])).toEqual([
+      ['alice', 100],
+    ])
+    const trend: Array<{ Time: string; User: string; rawQuota: number }> =
+      result.spec_user_trend.data[0].values
+    expect(trend.map((row) => [row.Time, row.User, row.rawQuota])).toEqual([
+      ['01-05 10:00', 'alice', 100],
+      ['01-05 11:00', 'alice', 0],
+    ])
+  })
+})

@@ -98,11 +98,11 @@ func logPageQuery(c *gin.Context) *common.PageInfo {
 	return pageInfo
 }
 
-// answerLogPageError answers a failed page of logs or its statistics. The web
-// console asks once more after an ordinary failure, but not after a 400.
-func answerLogPageError(c *gin.Context, err error) {
+// answerUsageError answers a failed read of logs, statistics or usage data. The
+// web console asks again after an ordinary failure, but not after a 400.
+func answerUsageError(c *gin.Context, err error) {
 	status := http.StatusOK
-	if errors.Is(err, model.ErrLogSearchTooLong) {
+	if errors.Is(err, model.ErrLogSearchTooLong) || errors.Is(err, model.ErrQuotaDataTooLong) {
 		status = http.StatusBadRequest
 	}
 	common.ApiErrorStatus(c, status, err)
@@ -112,7 +112,7 @@ func GetAllLogs(c *gin.Context) {
 	pageInfo := logPageQuery(c)
 	logs, total, totalCapped, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
-		answerLogPageError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	if canViewUpstreamDiagnostics(c) {
@@ -139,7 +139,7 @@ func GetUserLogs(c *gin.Context) {
 	}
 	logs, total, totalCapped, err := model.GetUserLogs(c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
-		answerLogPageError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	pageInfo.SetTotal(int(total))
@@ -218,6 +218,10 @@ func exportLogs(c *gin.Context, all bool) {
 	// The status is already sent, so the result object becomes the last line.
 	if err != nil {
 		common.SysError(common.LogText("failed to export logs: %s", err.Error()))
+		if errors.Is(err, model.ErrLogSearchTooLong) {
+			common.ApiError(c, err)
+			return
+		}
 		common.ApiErrorT(c, "Failed to export logs")
 		return
 	}
@@ -270,7 +274,7 @@ func GetLogsStat(c *gin.Context) {
 	group := c.Query("group")
 	stat, err := model.SumUsedQuota(0, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
 	if err != nil {
-		answerLogPageError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
@@ -303,7 +307,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	group := c.Query("group")
 	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), logType, startTimestamp, endTimestamp, modelName, "", tokenName, channel, group)
 	if err != nil {
-		answerLogPageError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	c.JSON(200, gin.H{

@@ -240,11 +240,47 @@ func Query(params QueryParams) (QueryResult, error) {
 	return result, nil
 }
 
-// QuerySummaryAll is the dashboard's summary: every model over the last
+// QuerySummaryAll is the summary of named models: every model over the last
 // hours, with status points (statusPointGrid) within the configured status
 // window. The models in recentModels are summarized over that window.
 func QuerySummaryAll(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
 	return querySummaryAll(time.Now(), hours, groups, recentModels, perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours())
+}
+
+// querySummaryTotals is QuerySummaryAll at now without any status points: the
+// database returns one row per model instead of one per model and bucket.
+func querySummaryTotals(now time.Time, hours int, groups []string, bucketSeconds int64) (SummaryAllResult, error) {
+	startTs, endTs := queryWindow(now, hours)
+	rows, err := model.GetPerfMetricsSummaryAll(startTs, endTs, groups)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	totals := make(map[string]counters, len(rows))
+	for _, row := range rows {
+		mergeModelTotals(totals, row.ModelName, counters{
+			requestCount:   row.RequestCount,
+			successCount:   row.SuccessCount,
+			totalLatencyMs: row.TotalLatencyMs,
+			outputTokens:   row.OutputTokens,
+			generationMs:   row.GenerationMs,
+		})
+	}
+	rangeHotBuckets(startTs, endTs, groups, func(key bucketKey, value counters) {
+		mergeModelTotals(totals, key.model, value)
+	})
+	all := counters{}
+	models := make([]ModelSummary, 0, len(totals))
+	for name, total := range totals {
+		if total.requestCount == 0 {
+			continue
+		}
+		all.add(total)
+		models = append(models, modelSummary(name, total, nil))
+	}
+	sortModelSummaries(models)
+	return SummaryAllResult{
+		Summary: summarize(all), WindowStart: startTs, WindowEnd: endTs, BucketSeconds: bucketSeconds, Models: models,
+	}, nil
 }
 
 // statusPointGrid is the length of one status point and the number of

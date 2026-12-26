@@ -7546,6 +7546,8 @@
     "Search, add, and edit model vendors.": "搜尋、新增及編輯模型供應商。",
     "Search...": "搜尋...",
     "Searching the logs took too long. Choose a shorter period.": "查詢日誌逾時，請選擇更短的時間範圍。",
+    "Reading the usage data took too long. Choose a shorter period.": "讀取用量資料逾時，請選擇更短的時間範圍。",
+    "The rankings are being prepared. Try again in a minute.": "排行榜正在產生，請一分鐘後再試。",
     "Searching your requests took too long. Choose a shorter period.": "查詢逾時，請選擇更短的時間範圍。",
     "Searching your requests...": "正在查詢…",
     "second": "秒",

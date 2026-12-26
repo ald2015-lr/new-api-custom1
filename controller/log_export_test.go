@@ -482,11 +482,12 @@ func TestLogSearchThatTookTooLongIsNotAskedAgain(t *testing.T) {
 		status int
 	}{
 		{model.ErrLogSearchTooLong, http.StatusBadRequest},
+		{model.ErrQuotaDataTooLong, http.StatusBadRequest},
 		{common.NewMessage("Failed to query logs"), http.StatusOK},
 	} {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
-		answerLogPageError(c, test.err)
+		answerUsageError(c, test.err)
 		assert.Equal(t, test.status, recorder.Code)
 		var body map[string]any
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))

@@ -182,6 +182,53 @@ describe('dashboard flow data', () => {
     ])
   })
 
+  test('shows the rows that the server left out as other nodes', () => {
+    const others: FlowQuotaDataItem = {
+      others: true,
+      quota: 1000,
+      token_used: 500,
+      count: 9,
+    }
+    const build = (options: Parameters<typeof buildDashboardFlowData>[2]) =>
+      buildDashboardFlowData([...topLimitRows, others], 'quota', {
+        role: 'admin',
+        topNodeLimit: 2,
+        otherNodeLabel: (kind) => `other ${kind}`,
+        ...options,
+      })
+
+    const all = build({})
+    expect(all.summary).toEqual({ quota: 1190, tokens: 3510, requests: 35 })
+    const otherUsers = all.flow.nodes.find(
+      (node) => node.id === 'user:__other__'
+    )
+    // gamma is third, so it joins the ones left out. They never take the place
+    // of a named node.
+    expect(otherUsers).toMatchObject({ label: 'other user', value: 1010 })
+    expect(all.flow.nodes.map((node) => node.id)).toEqual(
+      expect.arrayContaining(['user:1', 'user:2', 'channel:__other__'])
+    )
+    expect(all.filterOptions.users.map((user) => user.value)).toEqual([
+      'user:1',
+      'user:2',
+      'user:3',
+    ])
+    expect(
+      all.filterOptions.nodes.some((node) => node.value.includes('__other__'))
+    ).toBe(false)
+
+    expect(
+      build({ overflowMode: 'hide' }).flow.nodes.some((node) =>
+        node.id.includes('__other__')
+      )
+    ).toBe(false)
+    expect(build({ selectedUsers: ['user:1'] }).summary.quota).toBe(100)
+    expect(
+      build({ selectedNodes: [{ kind: 'model', id: 'model:model-b' }] }).summary
+        .quota
+    ).toBe(80)
+  })
+
   test('filters rows by selected flow nodes', () => {
     const result = buildDashboardFlowData(rows, 'quota', {
       role: 'admin',

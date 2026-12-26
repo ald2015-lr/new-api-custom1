@@ -7546,6 +7546,8 @@
     "Search, add, and edit model vendors.": "搜索、添加和编辑模型供应商。",
     "Search...": "搜索...",
     "Searching the logs took too long. Choose a shorter period.": "查询日志超时，请选择更短的时间范围。",
+    "Reading the usage data took too long. Choose a shorter period.": "读取用量数据超时，请选择更短的时间范围。",
+    "The rankings are being prepared. Try again in a minute.": "排行榜正在生成，请一分钟后再试。",
     "Searching your requests took too long. Choose a shorter period.": "查询超时，请选择更短的时间范围。",
     "Searching your requests...": "正在查询…",
     "second": "秒",

@@ -757,6 +757,7 @@ export function processUserChartData(
 
   const userQuotaTotal = new Map<string, number>()
   data.forEach((item) => {
+    if (item.others) return
     const username = item.username || 'unknown'
     const prev = userQuotaTotal.get(username) || 0
     userQuotaTotal.set(username, prev + (Number(item.quota) || 0))
@@ -789,7 +790,7 @@ export function processUserChartData(
     const timeKey = formatChartTime(ts, timeGranularity)
     timeTimestamps.set(timeKey, Math.min(timeTimestamps.get(timeKey) ?? ts, ts))
     const user = item.username || 'unknown'
-    if (!topUserSet.has(user)) return
+    if (item.others || !topUserSet.has(user)) return
     let map = timeUserMap.get(timeKey)
     if (!map) {
       map = new Map()

@@ -392,12 +392,12 @@ func GetAuditLogs(c *gin.Context) {
 		success := raw == "true"
 		filter.Success = &success
 	}
-	logs, total, err := model.GetAuditLogs(filter, page.GetStartIdx(), page.GetPageSize(), viewerRole)
+	logs, total, totalCapped, err := model.GetAuditLogs(filter, page.GetStartIdx(), page.GetPageSize(), viewerRole)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	page.SetItems(logs)
 	page.SetTotal(int(total))
-	common.ApiSuccess(c, page)
+	common.ApiSuccess(c, logPage{PageInfo: page, TotalCapped: totalCapped})
 }

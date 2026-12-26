@@ -9,9 +9,9 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-// RunLogIndexCLI runs "new-api log-index", which adds the indexes a large usage
-// log table needs (model.BuildLargeLogIndexes). Without --apply it only says
-// what they cost. It returns the exit code.
+// RunLogIndexCLI runs "new-api log-index", which adds the indexes that large
+// tables of usage logs and dashboard data need (model.BuildLargeIndexes).
+// Without --apply it only says what they cost. It returns the exit code.
 func RunLogIndexCLI(args []string, stdout, stderr io.Writer) int {
 	apply := len(args) == 1 && args[0] == "--apply"
 	if len(args) != 0 && !apply {
@@ -22,25 +22,25 @@ func RunLogIndexCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	plan, err := model.PlanLargeLogIndexes()
+	plan, err := model.PlanLargeIndexes()
 	if err == nil && len(plan.Missing) == 0 {
 		fmt.Fprintln(stdout, common.LogText("done: all indexes are there"))
 		return 0
 	}
 	if err == nil {
-		fmt.Fprintln(stdout, common.LogText("about %d usage logs; indexes to add: %d, which take about %d MB; keep %d MB of the database's disk free while they are built",
-			plan.Logs, len(plan.Missing), plan.Bytes>>20, plan.Bytes>>20*5/2))
+		fmt.Fprintln(stdout, common.LogText("about %d usage logs and %d rows of dashboard data; indexes to add: %d, which take about %d MB; keep %d MB of the database's disk free while they are built",
+			plan.Logs, plan.QuotaData, len(plan.Missing), plan.Bytes>>20, plan.Bytes>>20*5/2))
 		if !apply {
 			fmt.Fprintln(stdout, common.LogText("nothing was changed; add --apply to build them"))
 			return 0
 		}
 		fmt.Fprintln(stdout, common.LogText("the site keeps working; if this stops, run the same command again to go on"))
-		err = model.BuildLargeLogIndexes(func(name string) {
+		err = model.BuildLargeIndexes(func(name string) {
 			fmt.Fprintln(stdout, common.LogText("building %s", name))
 		}, func(elapsed time.Duration) {
 			fmt.Fprintln(stdout, common.LogText("still building, %s so far", elapsed.Round(time.Second)))
 		}, func(query string, elapsed time.Duration) {
-			fmt.Fprintln(stdout, common.LogText("waiting for a query that uses the usage logs since %s: %s", elapsed, query))
+			fmt.Fprintln(stdout, common.LogText("waiting for a query that uses the same table since %s: %s", elapsed, query))
 		})
 	}
 	if err != nil {
