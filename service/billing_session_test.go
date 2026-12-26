@@ -604,3 +604,23 @@ func TestRealtimeChargeWithoutAnAnswer(t *testing.T) {
 		}
 	}
 }
+
+// Speech with a price per call costs that price, although its usage states audio
+// tokens.
+func TestAudioWithAPricePerCallIsCharged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	truncate(t)
+	const userId, quota, price = 1090, 1_000_000, 5000
+	seedUser(t, userId, quota)
+	relayInfo := &relaycommon.RelayInfo{
+		UserId: userId, RequestId: "req-speech", IsPlayground: true, ForcePreConsume: true, OriginModelName: "gpt-test", StartTime: time.Now(),
+		ChannelMeta: &relaycommon.ChannelMeta{}, RelayFormat: types.RelayFormatOpenAIAudio, UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.01, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+	}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+	require.Nil(t, PreConsumeBilling(ctx, price, relayInfo))
+	PostAudioConsumeQuota(ctx, relayInfo, &dto.Usage{PromptTokens: 10, CompletionTokens: 50, TotalTokens: 60, CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: 50}}, nil)
+	assert.Equal(t, quota-price, getUserQuota(t, userId))
+	assert.Equal(t, price, getLastLog(t).Quota)
+}
