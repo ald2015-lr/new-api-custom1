@@ -266,8 +266,9 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    net.JoinHostPort(host, port),
-		Handler: server,
+		Addr:        net.JoinHostPort(host, port),
+		Handler:     server,
+		ConnContext: service.KeepClientConn,
 	}
 	// Requests waiting for a NovelAI key are answered at once and never sent,
 	// while the generations already running finish.
@@ -294,17 +295,14 @@ func main() {
 
 	// SSE streams may run for minutes; give them time to finish before forced exit
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		common.SysError(common.LogText("server forced to shutdown: %v", err))
-		// The answers still running end like those of a client that left, which
-		// charges what they have delivered; without this nobody pays for them.
-		_ = srv.Close()
-		time.Sleep(3 * time.Second)
-	}
+	service.DrainServer(srv, shutdownTimeout)
+	// What was cut off settles, and failed requests get their charge back. That
+	// and the last save share 25 seconds: the container is given 30 more than
+	// SHUTDOWN_TIMEOUT_SECONDS (deploy/docker-compose.yml).
+	deadline := time.Now().Add(25 * time.Second)
+	service.WaitForBilling(15 * time.Second)
 	common.SysLog(common.LogText("flushing batched quota updates before exit"))
-	finishSaving(20 * time.Second)
+	finishSaving(time.Until(deadline))
 	common.SysLog(common.LogText("server exited"))
 }
 

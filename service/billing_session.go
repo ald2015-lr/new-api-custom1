@@ -55,6 +55,10 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		s.settled = true
 		return nil
 	}
+	defer startBillingWork(&billingWork{open: func() string {
+		return common.LogText("settlement of request %s: user %d, funding %s, charged so far %d, still to be charged %d (negative: to be given back), token %d",
+			s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), s.preConsumedQuota, delta, s.relayInfo.TokenId)
+	}})()
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
@@ -97,6 +101,10 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		return
 	}
 	s.refunded = true
+	refundEnded := startBillingWork(&billingWork{open: func() string {
+		return common.LogText("refund of failed request %s: user %d, funding %s, %d to be given back, token %d: %d to be given back",
+			s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), s.preConsumedQuota, s.relayInfo.TokenId, s.tokenConsumed)
+	}})
 	s.mu.Unlock()
 
 	logger.LogInfo(c, common.LogText("user %d request failed, refunding the pre-consumed quota (token_quota=%s, funding=%s)",
@@ -115,6 +123,7 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	funding := s.funding
 
 	gopool.Go(func() {
+		defer refundEnded()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
@@ -131,6 +140,21 @@ func (s *BillingSession) Refund(c *gin.Context) {
 			}
 		}
 	})
+}
+
+// openCharge describes for the operator what is wrong when the process exits
+// while the request is still running: "" when nothing is, or when a settlement
+// or a refund, which speak for themselves, is running.
+func (s *BillingSession) openCharge() string {
+	if !s.mu.TryLock() {
+		return ""
+	}
+	defer s.mu.Unlock()
+	if s.settled || s.refunded {
+		return ""
+	}
+	return common.LogText("request %s did not end: user %d, funding %s, %d charged in advance is neither settled nor given back, token %d",
+		s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), s.preConsumedQuota, s.relayInfo.TokenId)
 }
 
 // NeedsRefund 返回是否存在需要退还的预扣状态。

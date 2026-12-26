@@ -13,7 +13,8 @@ services:
     container_name: new-api-alpha-us
     restart: always
     # 停止容器（更新、重启）时最多等 60 秒再强制结束：先等进行中的请求
-    # （SHUTDOWN_TIMEOUT_SECONDS，30 秒），再把内存里最后的用量写进数据库
+    # （SHUTDOWN_TIMEOUT_SECONDS，30 秒），再等失败请求的退款做完，把内存里最后的
+    # 用量写进数据库（最多 25 秒）
     stop_grace_period: 60s
     command: --log-dir /app/logs
     ports:

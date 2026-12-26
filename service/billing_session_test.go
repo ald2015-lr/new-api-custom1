@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -312,4 +315,118 @@ func seedActiveSubscription(t *testing.T, userId int, planId int, subId int) {
 	model.InvalidateSubscriptionPlanCache(planId)
 	t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(planId) })
 	require.NoError(t, model.DB.Create(&model.UserSubscription{Id: subId, UserId: userId, PlanId: planId, AmountTotal: 100_000, EndTime: time.Now().Unix() + 86400, Status: "active"}).Error)
+}
+
+// The server stops only when nothing moves money any more: neither the refund
+// of a failed request, which runs after its answer, nor what it cut off itself,
+// a request that never ends and a WebSocket session. A refund that does not
+// end in time is logged with user, amount and request.
+func TestServerStopWaitsForCharges(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	truncate(t)
+	const userId, planId, subId = 890, 891, 892
+	seedUser(t, userId, 0)
+	seedActiveSubscription(t, userId, planId, subId)
+	charge := func(c *gin.Context) *relaycommon.RelayInfo {
+		relayInfo := &relaycommon.RelayInfo{UserId: userId, RequestId: c.Query("id"), IsPlayground: true, OriginModelName: "gpt-test"}
+		relayInfo.UserSetting.BillingPreference = "subscription_only"
+		if apiErr := PreConsumeBilling(c, 2000, relayInfo); apiErr != nil {
+			t.Error(apiErr)
+		}
+		return relayInfo
+	}
+	running := make(chan struct{}, 2)
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		defer TrackRequest(c)()
+		c.Next()
+	})
+	engine.GET("/fails", func(c *gin.Context) {
+		charge(c).Billing.Refund(c)
+		c.Status(http.StatusBadRequest)
+	})
+	engine.GET("/hangs", func(c *gin.Context) {
+		relayInfo := charge(c)
+		running <- struct{}{}
+		<-c.Request.Context().Done()
+		relayInfo.Billing.Refund(c)
+	})
+	upgrader := websocket.Upgrader{}
+	engine.GET("/socket", func(c *gin.Context) {
+		conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		relayInfo := charge(c)
+		running <- struct{}{}
+		_, _, _ = conn.ReadMessage()
+		if err := relayInfo.Billing.Settle(500); err != nil {
+			t.Error(err)
+		}
+	})
+	start := func() (*http.Server, string) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		srv := &http.Server{Handler: engine, ConnContext: KeepClientConn}
+		go func() { _ = srv.Serve(listener) }()
+		t.Cleanup(func() { _ = srv.Close() })
+		return srv, listener.Addr().String()
+	}
+
+	// The refund waits for the row of the subscription.
+	const callback = "test:hold_refund"
+	refunding, release := make(chan struct{}, 1), make(chan struct{})
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if sub, ok := tx.Statement.Dest.(*model.UserSubscription); ok && sub.AmountUsed == 0 {
+			refunding <- struct{}{}
+			<-release
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+	srv, address := start()
+	response, err := http.Get("http://" + address + "/fails?id=req-fails")
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	<-refunding
+	DrainServer(srv, time.Minute)
+	var logs bytes.Buffer
+	common.LogWriterMu.Lock()
+	previousWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logs
+	common.LogWriterMu.Unlock()
+	WaitForBilling(time.Millisecond)
+	common.LogWriterMu.Lock()
+	gin.DefaultErrorWriter = previousWriter
+	common.LogWriterMu.Unlock()
+	assert.Contains(t, logs.String(), "refund of failed request req-fails: user 890, funding subscription, 2000 to be given back")
+	ended := make(chan struct{})
+	go func() {
+		WaitForBilling(time.Minute)
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		t.Error("the server exits while a refund is running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-ended
+	assert.Zero(t, getSubscriptionUsed(t, subId))
+
+	srv, address = start()
+	go func() {
+		if response, err := http.Get("http://" + address + "/hangs?id=req-hangs"); err == nil {
+			_ = response.Body.Close()
+		}
+	}()
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+address+"/socket?id=req-socket", nil)
+	require.NoError(t, err)
+	defer client.Close()
+	<-running
+	<-running
+	require.EqualValues(t, 4000, getSubscriptionUsed(t, subId))
+	DrainServer(srv, time.Millisecond)
+	WaitForBilling(time.Minute)
+	assert.EqualValues(t, 500, getSubscriptionUsed(t, subId))
 }
