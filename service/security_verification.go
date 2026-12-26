@@ -23,6 +23,7 @@ const (
 	VerificationMethodPassword           = "password"
 	VerificationMethodOAuth              = "oauth"
 	VerificationMethodSession            = "session"
+	VerificationMethodEmail              = "email"
 	VerificationScopeChannelKeyRead      = "channel.key.read"
 	VerificationScopePasskeyRegister     = "passkey.register"
 	VerificationScopePasskeyDelete       = "passkey.delete"
@@ -337,6 +338,10 @@ type VerificationMethodOption struct {
 	Method    string `json:"method"`
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
+	// Of the email method at sign-in: the masked address of the account, or
+	// that it has none and the user has to add one.
+	Email         string `json:"email,omitempty"`
+	EmailRequired bool   `json:"email_required,omitempty"`
 }
 
 type VerificationOAuthProvider struct {

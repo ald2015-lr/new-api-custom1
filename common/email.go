@@ -85,6 +85,18 @@ func newSMTPClient(addr string) (*smtp.Client, error) {
 	return client, nil
 }
 
+// MailServiceConfigured reports whether SendEmail has a service to send with;
+// whether that works, only a mail can tell.
+func MailServiceConfigured() bool {
+	OptionMapRWMutex.RLock()
+	provider, resendKey, resendFrom := OptionMap["EmailProvider"], OptionMap["ResendApiKey"], OptionMap["ResendFrom"]
+	OptionMapRWMutex.RUnlock()
+	if provider == "resend" {
+		return ValidateResendConfiguration(resendKey, resendFrom) == nil
+	}
+	return SMTPServer != "" && (SMTPFrom != "" || SMTPAccount != "")
+}
+
 func SendEmail(subject string, receiver string, content string) error {
 	OptionMapRWMutex.RLock()
 	provider := OptionMap["EmailProvider"]

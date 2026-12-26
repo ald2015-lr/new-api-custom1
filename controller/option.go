@@ -93,12 +93,14 @@ var (
 	// the password reset link trust: the identity endpoints and their
 	// secrets, mail delivery and ServerAddress. A change by an actor below
 	// root turns the privileged sign-in review hold on (holdPrivilegedSignIns).
-	privilegedSignInTrustOptionKeys = []string{
+	privilegedSignInTrustOptionKeys = append([]string{
 		"oidc.client_id", "oidc.client_secret", "oidc.well_known", "oidc.authorization_endpoint", "oidc.token_endpoint", "oidc.user_info_endpoint",
 		"WeChatServerAddress", "WeChatServerToken",
+		"ServerAddress",
+	}, mailServiceOptionKeys...)
+	mailServiceOptionKeys = []string{
 		"EmailProvider", "SMTPServer", "SMTPPort", "SMTPAccount", "SMTPFrom", "SMTPToken", "SMTPSSLEnabled", "SMTPStartTLSEnabled",
 		"SMTPInsecureSkipVerify", "SMTPForceAuthLogin", "ResendApiKey", "ResendFrom",
-		"ServerAddress",
 	}
 )
 
@@ -619,6 +621,13 @@ func checkOptionUpdate(c *gin.Context, key string, values map[string]string) (st
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "LinuxDO OAuth"})
 			return "", false
 		}
+	case operation_setting.LoginEmailCodeEnabledKey:
+		if value == "true" {
+			if err = checkLoginEmailCodeSwitch(c, values); err != nil {
+				common.ApiError(c, err)
+				return "", false
+			}
+		}
 	case "EmailDomainRestrictionEnabled":
 		if value == "true" && len(common.EmailDomainWhitelist) == 0 && values["EmailDomainWhitelist"] == "" {
 			common.ApiErrorT(c, "Cannot enable the email domain restriction. Enter the allowed email domains first.")
@@ -883,6 +892,13 @@ func saveOptionUpdates(c *gin.Context, updates []OptionUpdate, values map[string
 	if holdSignIns {
 		values[model.PrivilegedSignInReviewOptionKey] = "true"
 	}
+	mailChanged := len(changedMailOptions(values)) > 0
+	previous := make(map[string]string, len(values))
+	common.OptionMapRWMutex.RLock()
+	for key := range values {
+		previous[key] = common.OptionMap[key]
+	}
+	common.OptionMapRWMutex.RUnlock()
 	if slices.ContainsFunc(updates, func(update OptionUpdate) bool { return model.IsPasskeyDomainOption(update.Key) }) {
 		change, err := model.UpdatePasskeyDomainOptions(values, false, "")
 		if err != nil {
@@ -915,6 +931,12 @@ func saveOptionUpdates(c *gin.Context, updates []OptionUpdate, values map[string
 			common.ApiError(c, err)
 		}
 		return
+	}
+	if mailChanged && common.LoginEmailCodeEnabled {
+		if err := keepWorkingMailOptions(c, previous); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
 	for _, update := range updates {

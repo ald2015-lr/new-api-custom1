@@ -31,6 +31,7 @@ const (
 	AuthFlowPurposeSecurityProof     = "security_proof"
 	AuthFlowPurposeEmailBinding      = "email_binding"
 	AuthFlowPurposePluginLogin       = "plugin_login"
+	AuthFlowPurposeLoginEmailTrust   = "login_email_trust"
 	AuthFlowTokenBytes               = 32
 	AuthFlowDefaultCleanupRetention  = 24 * time.Hour
 )
@@ -243,11 +244,22 @@ func ConsumeAuthFlow(token string, match AuthFlowMatch) (*AuthFlow, error) {
 // ConsumeAuthFlowWithAction consumes a flow and runs action in the same
 // database transaction. An action failure rolls the consumption back.
 func ConsumeAuthFlowWithAction(token string, match AuthFlowMatch, action func(tx *gorm.DB, flow *AuthFlow) error) (*AuthFlow, error) {
+	return consumeAuthFlow(token, match, nil, action)
+}
+
+// consumeAuthFlow runs lock, if any, before the first read of the transaction,
+// for a lock whose holder must see what was committed before it was given.
+func consumeAuthFlow(token string, match AuthFlowMatch, lock func(tx *gorm.DB) error, action func(tx *gorm.DB, flow *AuthFlow) error) (*AuthFlow, error) {
 	if token == "" || match.Purpose == "" {
 		return nil, ErrAuthFlowInvalid
 	}
 	var consumed AuthFlow
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if lock != nil {
+			if err := lock(tx); err != nil {
+				return err
+			}
+		}
 		// Claim with the first write, rather than upgrading a prior read lock.
 		// SQLite cannot reliably upgrade two concurrent deferred read transactions.
 		now := time.Now()

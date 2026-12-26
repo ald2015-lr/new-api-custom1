@@ -25,6 +25,8 @@ const (
 	LoginLockoutEnabledKey               = "LoginLockoutEnabled"
 	LoginLockoutMaxFailuresKey           = "LoginLockoutMaxFailures"
 	LoginLockoutMinutesKey               = "LoginLockoutMinutes"
+	LoginEmailCodeEnabledKey             = "LoginEmailCodeEnabled"
+	LoginEmailCodeTrustMinutesKey        = "LoginEmailCodeTrustMinutes"
 )
 
 // Accepted ranges of the per-network registration limit. The longest window
@@ -37,7 +39,7 @@ const (
 // Accepted ranges of the password reset email limit (the daily maximum counts
 // over a rolling 24 hours), of the reset link validity, and of the login
 // lockout (the lock lasts as long as the window in which failures are
-// counted).
+// counted), and of the time a browser needs no new sign-in email code.
 const (
 	PasswordResetEmailCooldownMinSeconds = 30
 	PasswordResetEmailCooldownMaxSeconds = 3600
@@ -47,6 +49,7 @@ const (
 	LoginLockoutMinFailures              = 3
 	LoginLockoutMaxFailuresLimit         = 100
 	LoginLockoutMaxMinutes               = 1440
+	LoginEmailCodeTrustMaxMinutes        = 1440
 )
 
 // ValidateRegisterProtectionOption checks a registration, password reset or
@@ -55,7 +58,8 @@ const (
 func ValidateRegisterProtectionOption(key string, value string) error {
 	switch key {
 	case RegisterCaptchaEnabledKey, EmailQQNumericOnlyEnabledKey, RegisterIPRateLimitEnabledKey,
-		PasswordResetCaptchaEnabledKey, PasswordResetEmailLimitEnabledKey, LoginCaptchaEnabledKey, LoginLockoutEnabledKey:
+		PasswordResetCaptchaEnabledKey, PasswordResetEmailLimitEnabledKey, LoginCaptchaEnabledKey, LoginLockoutEnabledKey,
+		LoginEmailCodeEnabledKey:
 		if value != "true" && value != "false" {
 			return common.NewMessage("Value must be true or false")
 		}
@@ -93,6 +97,11 @@ func ValidateRegisterProtectionOption(key string, value string) error {
 		minutes, err := strconv.Atoi(value)
 		if err != nil || minutes < 1 || minutes > LoginLockoutMaxMinutes {
 			return common.NewMessage("Login lockout duration must be an integer between 1 and 1440 minutes")
+		}
+	case LoginEmailCodeTrustMinutesKey:
+		minutes, err := strconv.Atoi(value)
+		if err != nil || minutes < 0 || minutes > LoginEmailCodeTrustMaxMinutes {
+			return common.NewMessage("The time without a new sign-in code must be an integer between 0 and 1440 minutes")
 		}
 	}
 	return nil

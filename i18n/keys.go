@@ -187,6 +187,17 @@ const (
 	MsgEmailBindingNewValidity = "email.binding.new_validity"
 	MsgEmailBindingOldValidity = "email.binding.old_validity"
 
+	MsgEmailLoginCodeSubject      = "email.login_code.subject"
+	MsgEmailLoginCodeIntro        = "email.login_code.intro"
+	MsgEmailLoginCodeIntroLinked  = "email.login_code.intro_linked"
+	MsgEmailLoginCodeIntroAdd     = "email.login_code.intro_add"
+	MsgEmailLoginCodeValidity     = "email.login_code.validity"
+	MsgEmailLoginCodeAdvice       = "email.login_code.advice"
+	MsgEmailLoginCodeAdviceLinked = "email.login_code.advice_linked"
+	MsgEmailLoginCodeAdviceAdd    = "email.login_code.advice_add"
+	MsgEmailLoginCodeTestSubject  = "email.login_code.test_subject"
+	MsgEmailLoginCodeTest         = "email.login_code.test"
+
 	MsgEmailSecurityNoticeSubject = "email.security_notice.subject"
 	MsgEmailSecurityNoticeChanged = "email.security_notice.changed"
 	MsgEmailSecurityNoticeAdvice  = "email.security_notice.advice"

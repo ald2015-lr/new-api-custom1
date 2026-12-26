@@ -1,0 +1,438 @@
+package service
+
+import (
+	"errors"
+	"fmt"
+	"html"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+// The email step of a sign-in (common.LoginEmailCodeEnabled). A right first
+// step (password or third-party account) of an account without two-factor
+// authentication and Passkey starts a login verification flow like that of the
+// other second steps. Its payload, in the database, also holds the hash of the
+// last code sent, where it went and how often a code was tried, so any server
+// can send, check and finish. Every change of it is a compare and swap
+// (model.UpdateAuthFlowPayload): of parallel requests, one by one, each sees
+// what the one before it left.
+const (
+	// loginEmailFlowTTL is the time for the whole step, with new codes and a
+	// corrected address; a code itself is valid for model.EmailBindingTTL.
+	loginEmailFlowTTL = 30 * time.Minute
+	// loginEmailMaxAttempts wrong codes end the flow, however many codes were
+	// sent in it.
+	loginEmailMaxAttempts = 5
+)
+
+var (
+	ErrLoginEmailRequired    = errors.New("Enter your email address to receive a sign-in code.")
+	ErrLoginEmailWait        = errors.New("a sign-in code was sent a moment ago")
+	ErrLoginEmailDelivery    = errors.New("The sign-in code could not be sent. Please try again in a moment. If it keeps failing, contact the administrator.")
+	ErrLoginEmailCodeInvalid = errors.New("the sign-in code is wrong")
+	ErrLoginEmailCodeExpired = errors.New("The sign-in code has expired or was replaced by a newer one. Request a new code.")
+)
+
+type loginEmailPayload struct {
+	loginFlowPayload
+	EmailCode *loginEmailCode `json:"email_code"`
+}
+
+type loginEmailCode struct {
+	Email string `json:"email,omitempty"`
+	// Add: the account had no address, a right code adds this one to it.
+	Add       bool   `json:"add,omitempty"`
+	Hash      string `json:"hash,omitempty"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+	ResendAt  int64  `json:"resend_at,omitempty"`
+	Attempts  int    `json:"attempts,omitempty"`
+}
+
+// LoginEmailVerification is server-owned state of an email step, read from its
+// flow; a request never states the account.
+type LoginEmailVerification struct {
+	Account   *model.User // without credentials
+	token     string
+	expiresAt time.Time // of the flow
+	payload   loginEmailPayload
+}
+
+// StartLoginEmailVerification starts the email step for an account that
+// StartLoginVerification asked no second step of. No mail is sent here.
+func StartLoginEmailVerification(account *model.User, loginMethod string) (*LoginChallenge, error) {
+	payload, err := common.Marshal(loginEmailPayload{
+		loginFlowPayload: loginFlowPayload{AuthVersion: account.AuthVersion, LoginMethod: loginMethod},
+		EmailCode:        &loginEmailCode{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	expiresAt := time.Now().Add(loginEmailFlowTTL)
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
+		Purpose: model.AuthFlowPurposeLoginVerification, UserId: account.Id,
+		Payload: string(payload), ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &LoginChallenge{RequireVerification: true, FlowToken: token, ExpiresAt: expiresAt.Unix(),
+		Methods: []VerificationMethodOption{LoginEmailMethod(account)}}, nil
+}
+
+// LoginEmailMethod is the email method as the sign-in page gets it.
+func LoginEmailMethod(account *model.User) VerificationMethodOption {
+	option := VerificationMethodOption{Method: VerificationMethodEmail, Available: true}
+	if email := model.NormalizeEmail(account.Email); email != "" {
+		option.Email = common.MaskEmail(email)
+	} else {
+		option.EmailRequired = true
+	}
+	return option
+}
+
+// RequireLoginEmailVerification reads the email step of a flow. A flow of
+// another kind, an account that changed its password or was disabled, and one
+// that got a stronger second step meanwhile all have to sign in again.
+func RequireLoginEmailVerification(token string) (*LoginEmailVerification, error) {
+	flow, err := model.GetAuthFlow(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeLoginVerification})
+	if err != nil {
+		return nil, err
+	}
+	login := &LoginEmailVerification{token: token, expiresAt: flow.ExpiresAt}
+	if common.UnmarshalJsonStr(flow.Payload, &login.payload) != nil || login.payload.EmailCode == nil || login.payload.AuthVersion <= 0 || login.payload.LoginMethod == "" {
+		return nil, model.ErrAuthFlowInvalid
+	}
+	state, err := model.GetUserVerificationState(flow.UserId)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, model.ErrAuthFlowInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := login.requireState(state); err != nil {
+		return nil, err
+	}
+	login.Account, err = model.GetUserById(flow.UserId, false)
+	return login, err
+}
+
+func (login *LoginEmailVerification) requireState(state *model.UserVerificationState) error {
+	if state.Status != common.UserStatusEnabled || state.AuthVersion != login.payload.AuthVersion || state.HasTwoFA || state.HasPasskey {
+		return model.ErrAuthFlowInvalid
+	}
+	return nil
+}
+
+// LoginMethod is the first step of the sign-in, for example "password".
+func (login *LoginEmailVerification) LoginMethod() string {
+	return login.payload.LoginMethod
+}
+
+// CodeAddress is where the last code went.
+func (login *LoginEmailVerification) CodeAddress() string {
+	return login.payload.EmailCode.Email
+}
+
+// ResendWait is how many seconds the next code has to wait.
+func (login *LoginEmailVerification) ResendWait() int64 {
+	return max(0, login.payload.EmailCode.ResendAt-time.Now().Unix())
+}
+
+// Address returns where the code goes: the account's own address, whatever the
+// request says, or the typed one when the account has none (add).
+func (login *LoginEmailVerification) Address(typed string) (email string, add bool, err error) {
+	if email := model.NormalizeEmail(login.Account.Email); email != "" {
+		return email, false, nil
+	}
+	if strings.TrimSpace(typed) == "" {
+		return "", true, ErrLoginEmailRequired
+	}
+	email, err = ValidateAccountEmail(typed)
+	return email, true, err
+}
+
+// update applies change to the stored state of the code. change sees the state
+// as it is stored at that moment, which login has afterwards too, and may run
+// several times. It must change nothing when it returns an error.
+func (login *LoginEmailVerification) update(change func(code *loginEmailCode) error) error {
+	match := model.AuthFlowMatch{Purpose: model.AuthFlowPurposeLoginVerification, UserId: login.Account.Id}
+	// Each lost round means that another request changed the state, which only
+	// loginEmailMaxAttempts tries and a code a minute can do.
+	for range 4 * loginEmailMaxAttempts {
+		flow, err := model.GetAuthFlow(login.token, match)
+		if err != nil {
+			return err
+		}
+		var payload loginEmailPayload
+		if common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload.EmailCode == nil {
+			return model.ErrAuthFlowInvalid
+		}
+		login.payload = payload
+		if payload.EmailCode.Attempts >= loginEmailMaxAttempts {
+			return model.ErrAuthFlowInvalid
+		}
+		if err := change(payload.EmailCode); err != nil {
+			return err
+		}
+		encoded, err := common.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		changed, err := model.UpdateAuthFlowPayload(login.token, match, flow.Payload, string(encoded))
+		if err != nil || changed {
+			return err
+		}
+	}
+	return model.ErrAuthFlowInvalid
+}
+
+// LoginEmailSent is the answer to a sent code.
+type LoginEmailSent struct {
+	Email     string `json:"email"`
+	ExpiresAt int64  `json:"expires_at"`
+	ResendAt  int64  `json:"resend_at"`
+}
+
+// SendCode mails a new code to the address that Address returned; it replaces
+// the one before it. The code is stored only once the mail is out: a code that
+// was never sent must not be there to be guessed, or failing mail would give
+// away five guesses per sign-in without a limit. After ErrLoginEmailDelivery
+// an earlier code still works and the next one need not wait.
+func (login *LoginEmailVerification) SendCode(email string, add bool, lang string) (*LoginEmailSent, error) {
+	codes, err := generateEmailBindingCodes(false)
+	if err != nil {
+		return nil, err
+	}
+	// Taken before the mail, so that parallel requests send one.
+	now := time.Now()
+	reserved := now.Add(model.EmailBindingResendDelay).Unix()
+	if err := login.update(func(code *loginEmailCode) error {
+		if code.ResendAt > now.Unix() {
+			return ErrLoginEmailWait
+		}
+		code.ResendAt = reserved
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := login.mailCode(email, add, codes.New, lang); err != nil {
+		login.repair(func(code *loginEmailCode) {
+			if code.ResendAt == reserved {
+				code.ResendAt = 0
+			}
+		})
+		return nil, fmt.Errorf("%w (%w)", ErrLoginEmailDelivery, err)
+	}
+	now = time.Now()
+	if err := login.update(func(code *loginEmailCode) error {
+		*code = loginEmailCode{Email: email, Add: add, Hash: codes.NewHash, Attempts: code.Attempts,
+			ExpiresAt: min(now.Add(model.EmailBindingTTL).Unix(), login.expiresAt.Unix()), ResendAt: now.Add(model.EmailBindingResendDelay).Unix()}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	stored := login.payload.EmailCode
+	return &LoginEmailSent{Email: common.MaskEmail(email), ExpiresAt: stored.ExpiresAt, ResendAt: stored.ResendAt}, nil
+}
+
+func (login *LoginEmailVerification) mailCode(email string, add bool, code, lang string) error {
+	names := map[string]any{"SystemName": common.SystemName, "Username": html.EscapeString(login.Account.Username)}
+	intro, advice := i18n.MsgEmailLoginCodeIntroLinked, i18n.MsgEmailLoginCodeAdviceLinked
+	switch {
+	case add:
+		intro, advice = i18n.MsgEmailLoginCodeIntroAdd, i18n.MsgEmailLoginCodeAdviceAdd
+	case login.payload.LoginMethod == VerificationMethodPassword:
+		intro, advice = i18n.MsgEmailLoginCodeIntro, i18n.MsgEmailLoginCodeAdvice
+	}
+	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s</p><p>%s</p>",
+		i18n.Translate(lang, intro, names),
+		i18n.Translate(lang, i18n.MsgEmailBindingCode, map[string]any{"Code": code}),
+		i18n.Translate(lang, i18n.MsgEmailLoginCodeValidity, map[string]any{"Minutes": int(model.EmailBindingTTL / time.Minute)}),
+		i18n.Translate(lang, advice))
+	return common.SendEmail(i18n.Translate(lang, i18n.MsgEmailLoginCodeSubject, names), email, content)
+}
+
+// repair changes the state after a step that failed, whose answer stays the
+// same whether this works or not: the user waits a little longer at worst.
+func (login *LoginEmailVerification) repair(change func(code *loginEmailCode)) {
+	err := login.update(func(code *loginEmailCode) error {
+		before := *code
+		if change(code); *code == before {
+			return model.ErrAuthFlowInvalid // nothing to store
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, model.ErrAuthFlowInvalid) && !errors.Is(err, model.ErrAuthFlowExpired) && !errors.Is(err, model.ErrAuthFlowConsumed) {
+		common.SysError(common.LogText("sign-in email code: could not end the wait for a new code of user %d: %v", login.Account.Id, err))
+	}
+}
+
+// CheckCode spends one attempt and compares the code. The attempt is stored
+// before the comparison, so parallel requests on any number of servers never
+// compare more than loginEmailMaxAttempts codes in one flow. attemptsLeft is
+// what a wrong code leaves; at 0 the flow has ended.
+func (login *LoginEmailVerification) CheckCode(typed string) (attemptsLeft int, err error) {
+	left := func() int { return loginEmailMaxAttempts - login.payload.EmailCode.Attempts }
+	typed, formatErr := common.ValidateNumericCode(strings.TrimSpace(typed))
+	if formatErr != nil {
+		// Not a code: it tells nothing about the right one and costs nothing.
+		return left(), ErrLoginEmailCodeInvalid
+	}
+	now := time.Now().Unix()
+	if err := login.update(func(code *loginEmailCode) error {
+		if code.Hash == "" || code.ExpiresAt <= now {
+			return ErrLoginEmailCodeExpired
+		}
+		code.Attempts++
+		return nil
+	}); err != nil {
+		return left(), err
+	}
+	if !common.ValidatePasswordAndHash(typed, login.payload.EmailCode.Hash) {
+		return left(), ErrLoginEmailCodeInvalid
+	}
+	return left(), nil
+}
+
+// Complete creates the session after CheckCode accepted the code: the flow is
+// consumed, a new address (added) written and the session stored in one
+// transaction, which also requires that the code is still the last one sent and
+// that the account still has the address it went to. When the address is the
+// reason for the refusal, the code is spent and a new one need not wait.
+func (login *LoginEmailVerification) Complete(ip, userAgent string) (bundle *AuthBundle, added bool, err error) {
+	code := login.payload.EmailCode
+	newEmail := ""
+	if code.Add {
+		// The email policy may have changed since the code was sent.
+		if newEmail, err = ValidateAccountEmail(code.Email); err != nil {
+			return nil, false, err
+		}
+	}
+	session, refreshSecret, err := newLoginSession(login.Account.Id, login.payload.AuthVersion, login.payload.LoginMethod, ip, userAgent)
+	if err != nil {
+		return nil, false, err
+	}
+	err = model.RepeatFailedWrite(func() error {
+		return model.CreateUserSessionFromLoginFlow(login.token, session, newEmail, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
+			var stored loginEmailPayload
+			if common.UnmarshalJsonStr(flow.Payload, &stored) != nil || stored.EmailCode == nil || stored.loginFlowPayload != login.payload.loginFlowPayload {
+				return model.ErrAuthFlowInvalid
+			}
+			if stored.EmailCode.Hash != code.Hash {
+				return ErrLoginEmailCodeExpired
+			}
+			if err := login.requireState(state); err != nil {
+				return err
+			}
+			var err error
+			added, err = model.ConfirmLoginEmailWithTx(tx, state.UserID, code.Email, code.Add)
+			return err
+		})
+	})
+	if err != nil {
+		if errors.Is(err, model.ErrLoginEmailChanged) || errors.Is(err, model.ErrEmailAlreadyTaken) {
+			login.repair(func(stored *loginEmailCode) {
+				if stored.Hash == code.Hash {
+					stored.Hash, stored.ResendAt = "", 0
+				}
+			})
+		}
+		return nil, false, err
+	}
+	if bundle, err = issueAuthBundle(session, session.SID+"."+refreshSecret, true); err != nil {
+		_, _ = model.RevokeUserSession(session.UserID, session.SID, "token_issue_failed")
+		return nil, added, err
+	}
+	return bundle, added, nil
+}
+
+// --- Trusted browsers ---
+
+// A browser that finished a sign-in with a code gets a random token in a cookie
+// of its own per account. The server keeps the token's hash with the account,
+// its auth version (which every password change raises) and the address the code
+// went to. Within the configured minutes of the code the token stands in for a
+// new code: only in that browser, only for that account, and only while the
+// password and the address are the same. Neither the IP address nor an earlier
+// sign-in of the account elsewhere counts.
+const loginTrustCookiePrefix = "new_api_login_trust_"
+
+// loginTrustCookiePaths are where a first sign-in step can end: the password
+// routes and the third-party callbacks.
+var loginTrustCookiePaths = []string{"/api/user/login", "/api/oauth"}
+
+type loginTrustPayload struct {
+	AuthVersion int64  `json:"auth_version"`
+	Email       string `json:"email"`
+}
+
+func loginTrustDuration() time.Duration {
+	return time.Duration(min(max(common.LoginEmailCodeTrustMinutes, 0), operation_setting.LoginEmailCodeTrustMaxMinutes)) * time.Minute
+}
+
+// TrustLoginBrowser gives the browser of a request that proved, with a code,
+// that it can read the mail of the address, the cookie that spares it the next
+// codes. It does nothing while the email step is off or always asks.
+func TrustLoginBrowser(c *gin.Context, userID int, authVersion int64, email string) error {
+	duration := loginTrustDuration()
+	email = model.NormalizeEmail(email)
+	if !common.LoginEmailCodeEnabled || duration <= 0 || email == "" {
+		return nil
+	}
+	payload, err := common.Marshal(loginTrustPayload{AuthVersion: authVersion, Email: email})
+	if err != nil {
+		return err
+	}
+	expiresAt := time.Now().Add(duration)
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
+		Purpose: model.AuthFlowPurposeLoginEmailTrust, UserId: userID, Payload: string(payload), ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		return err
+	}
+	for _, path := range loginTrustCookiePaths {
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     loginTrustCookiePrefix + strconv.Itoa(userID),
+			Value:    token,
+			Path:     path,
+			MaxAge:   int(duration / time.Second),
+			Expires:  expiresAt,
+			HttpOnly: true,
+			Secure:   common.SessionCookieSecure,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
+	return nil
+}
+
+// LoginBrowserTrusted reports whether the browser of the request finished a
+// sign-in to the account with a code within the minutes set now. Use does not
+// extend the time.
+func LoginBrowserTrusted(c *gin.Context, account *model.User) (bool, error) {
+	token, err := c.Cookie(loginTrustCookiePrefix + strconv.Itoa(account.Id))
+	if err != nil || token == "" {
+		return false, nil
+	}
+	flow, err := model.GetAuthFlow(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeLoginEmailTrust, UserId: account.Id})
+	if errors.Is(err, model.ErrAuthFlowInvalid) || errors.Is(err, model.ErrAuthFlowExpired) || errors.Is(err, model.ErrAuthFlowConsumed) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var payload loginTrustPayload
+	if common.UnmarshalJsonStr(flow.Payload, &payload) != nil {
+		return false, nil
+	}
+	return payload.Email != "" && payload.Email == model.NormalizeEmail(account.Email) && payload.AuthVersion == account.AuthVersion &&
+		flow.CreatedAt.Add(loginTrustDuration()).After(time.Now()), nil
+}

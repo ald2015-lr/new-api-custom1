@@ -335,8 +335,9 @@ func (provider *boundLoginOAuthProvider) FillUserByProviderID(user *model.User, 
 }
 
 func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testing.T) {
-	for _, transport := range []string{"oauth", "custom oauth", "wechat", "telegram"} {
-		t.Run(transport, func(t *testing.T) {
+	for _, name := range []string{"oauth", "custom oauth", "wechat", "telegram", "oauth, email code", "custom oauth, email code", "wechat, email code", "telegram, email code"} {
+		t.Run(name, func(t *testing.T) {
+			transport, byEmail := strings.CutSuffix(name, ", email code")
 			var user *model.User
 			var telegram *telegramOAuthFixture
 			if transport == "telegram" {
@@ -345,7 +346,16 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 			} else {
 				user, _ = setupSecurityEnrollmentTest(t)
 			}
-			newSecurityLoginPasskey(t, user.Id)
+			methods := []service.VerificationMethodOption{{Method: "passkey", Available: true}}
+			if byEmail {
+				methods = []service.VerificationMethodOption{{Method: "email", Available: true, EmailRequired: true}}
+				require.NoError(t, model.DB.Model(user).Update("email", "").Error)
+				previous := common.LoginEmailCodeEnabled
+				common.LoginEmailCodeEnabled = true
+				t.Cleanup(func() { common.LoginEmailCodeEnabled = previous })
+			} else {
+				newSecurityLoginPasskey(t, user.Id)
+			}
 			var response *httptest.ResponseRecorder
 			switch transport {
 			case "telegram":
@@ -398,7 +408,7 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 			require.True(t, result.Success, response.Body.String())
 			assert.True(t, result.Data.RequireVerification)
-			assert.Equal(t, []service.VerificationMethodOption{{Method: "passkey", Available: true}}, result.Data.Methods)
+			assert.Equal(t, methods, result.Data.Methods)
 			assert.NotEmpty(t, result.Data.FlowToken)
 			assert.Empty(t, response.Header().Values("Set-Cookie"))
 			count, err := model.CountActiveUserSessions(user.Id, time.Now().Unix())

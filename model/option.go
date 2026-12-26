@@ -105,6 +105,8 @@ func InitOptionMap() {
 	common.OptionMap["LoginLockoutEnabled"] = strconv.FormatBool(common.LoginLockoutEnabled)
 	common.OptionMap["LoginLockoutMaxFailures"] = strconv.Itoa(common.LoginLockoutMaxFailures)
 	common.OptionMap["LoginLockoutMinutes"] = strconv.Itoa(common.LoginLockoutMinutes)
+	common.OptionMap["LoginEmailCodeEnabled"] = strconv.FormatBool(common.LoginEmailCodeEnabled)
+	common.OptionMap["LoginEmailCodeTrustMinutes"] = strconv.Itoa(common.LoginEmailCodeTrustMinutes)
 	common.OptionMap[PrivilegedSignInReviewOptionKey] = strconv.FormatBool(common.PrivilegedSignInReviewRequired)
 	// Read at start by InitSessionSecret; the map only shows the saved value.
 	common.OptionMap[KeepLoginAcrossRestartOptionKey] = "true"
@@ -604,6 +606,8 @@ func updateOptionMap(key string, value string) (err error) {
 			common.LoginCaptchaEnabled = boolValue
 		case "LoginLockoutEnabled":
 			common.LoginLockoutEnabled = boolValue
+		case "LoginEmailCodeEnabled":
+			common.LoginEmailCodeEnabled = boolValue
 		case "EmailDomainRestrictionEnabled":
 			common.EmailDomainRestrictionEnabled = boolValue
 		case "EmailAliasRestrictionEnabled":
@@ -834,6 +838,8 @@ func updateOptionMap(key string, value string) (err error) {
 		common.LoginLockoutMaxFailures, _ = strconv.Atoi(value)
 	case "LoginLockoutMinutes":
 		common.LoginLockoutMinutes, _ = strconv.Atoi(value)
+	case "LoginEmailCodeTrustMinutes":
+		common.LoginEmailCodeTrustMinutes, _ = strconv.Atoi(value)
 	case PrivilegedSignInReviewOptionKey:
 		common.PrivilegedSignInReviewRequired = value == "true"
 	case "QuotaForNewUser":
