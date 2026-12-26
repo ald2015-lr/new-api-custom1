@@ -1340,25 +1340,25 @@ func TestPasswordResetAndLoginRouteOrder(t *testing.T) {
 
 	// The fourth request of the address is refused by the critical rate limit,
 	// before its captcha is checked: no row, and the captcha stays usable.
-	captchaID := service.IssueCaptchaForTest(5)
-	response = perform(first, http.MethodGet, "/api/reset_password?email=router@example.com&captcha_id="+captchaID+"&captcha=5", "")
+	captchaID := service.IssueCaptchaForTest("AC38X9")
+	response = perform(first, http.MethodGet, "/api/reset_password?email=router@example.com&captcha_id="+captchaID+"&captcha=AC38X9", "")
 	assert.Equal(t, http.StatusTooManyRequests, response.Code)
 	assert.NotContains(t, response.Body.String(), `"code"`)
 	assert.EqualValues(t, 2, auditRows())
-	assert.True(t, service.VerifyCaptcha(captchaID, "5"), "the refused request did not use the captcha")
+	assert.True(t, service.VerifyCaptcha(captchaID, "AC38X9"), "the refused request did not use the captcha")
 
 	// Turnstile, when an administrator turns it on, runs before the captcha.
 	common.TurnstileCheckEnabled = true
-	captchaID = service.IssueCaptchaForTest(5)
+	captchaID = service.IssueCaptchaForTest("AC38X9")
 	for _, request := range []struct{ method, path, body string }{
-		{http.MethodGet, "/api/reset_password?email=router@example.com&captcha_id=" + captchaID + "&captcha=5", ""},
-		{http.MethodPost, "/api/user/login?captcha_id=" + captchaID + "&captcha=5", `{"username":"router-user","password":"router-password"}`},
+		{http.MethodGet, "/api/reset_password?email=router@example.com&captcha_id=" + captchaID + "&captcha=AC38X9", ""},
+		{http.MethodPost, "/api/user/login?captcha_id=" + captchaID + "&captcha=AC38X9", `{"username":"router-user","password":"router-password"}`},
 	} {
 		response = perform(second, request.method, request.path, request.body)
 		assert.Contains(t, response.Body.String(), "Turnstile token is empty")
 	}
 	assert.EqualValues(t, 2, auditRows())
-	assert.True(t, service.VerifyCaptcha(captchaID, "5"))
+	assert.True(t, service.VerifyCaptcha(captchaID, "AC38X9"))
 }
 
 // The client IP diagnostic of the registration limit is a root-only option

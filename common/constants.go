@@ -76,7 +76,7 @@ var TurnstileCheckEnabled = false
 var RegisterEnabled = true
 
 // Registration anti-abuse settings, stored under option keys of the same names.
-// RegisterCaptchaEnabled asks for the arithmetic image captcha before a
+// RegisterCaptchaEnabled asks for the image captcha before a
 // registration email code is sent (and before registration itself while email
 // verification is off). EmailQQNumericOnlyEnabled accepts only the QQ number
 // as the local part of qq.com addresses. RegisterIPRateLimit* allow each
@@ -94,7 +94,7 @@ var RegisterIPRateLimitMinutes = 15
 // Password reset and login anti-abuse settings, stored under option keys of
 // the same names and shown in the same settings card as the registration
 // protections. PasswordResetCaptchaEnabled and LoginCaptchaEnabled ask for
-// the arithmetic image captcha on the forgot password page and on every
+// the image captcha on the forgot password page and on every
 // password login. PasswordResetEmailLimit* allow one reset email per address
 // per cooldown and at most the daily maximum in any 24 hours. LoginLockout*
 // refuse password login for an account (or a typed name) for

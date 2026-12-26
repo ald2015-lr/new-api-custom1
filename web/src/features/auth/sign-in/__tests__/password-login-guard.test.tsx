@@ -247,6 +247,23 @@ it('sends the captcha with the login and shows a new one after a failed attempt'
   )
 })
 
+it('takes the six letters and digits of the captcha as they are typed', async () => {
+  const user = userEvent.setup()
+  mockGet()
+  const post = mockLogin()
+  loginReplies = [async () => wrongPasswordReply]
+  await renderSignIn({ login_captcha: true })
+  const answer = screen.getByRole('textbox', { name: 'Captcha' })
+  expect(answer).toHaveAttribute('inputmode', 'text')
+
+  await fillLogin(user, 'alice', 'ac38x9')
+  expect(answer).toHaveValue('ac38x9')
+  await user.click(screen.getByRole('button', { name: 'Sign in' }))
+
+  await findCaptchaImage(2)
+  expect(loginRequests(post)[0]?.params).toMatchObject({ captcha: 'ac38x9' })
+})
+
 it('shows a new captcha when a successful login reply cannot be followed', async () => {
   const user = userEvent.setup()
   const error = vi.spyOn(toast, 'error')
