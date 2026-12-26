@@ -808,8 +808,10 @@ func migrateTokenModelLimitsToText() error {
 // migrateChannelGroupLength widens channels.group, which held 64 characters: a
 // channel in many groups could not be saved. MySQL and PostgreSQL change only
 // the table's definition (MySQL copies a table whose character set needs at
-// most three bytes per character; channels is small). Safe to run every time:
-// it checks the length first. SQLite keeps no length.
+// most three bytes per character; channels is small). AutoMigrate does not do
+// it: GORM ignores a new length when the default is the same, so an older
+// version that starts later leaves the longer column alone too. Safe to run
+// every time: it checks the length first. SQLite keeps no length.
 func migrateChannelGroupLength() error {
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || !DB.Migrator().HasTable(&Channel{}) {
 		return nil
