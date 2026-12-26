@@ -51,12 +51,8 @@ func (c mysqlConnector) Connect(ctx context.Context) (driver.Conn, error) {
 func init() {
 	mysql.RegisterDialContext("tcp", (&mysqlDialer{
 		lookup: net.DefaultResolver.LookupHost,
-		dial: (&net.Dialer{
-			Control: common.LimitUnanswered(mysqlUnansweredFor),
-			// Finds the lost ones among the idle connections of the pool.
-			KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 10 * time.Second, Interval: 5 * time.Second, Count: 2},
-		}).DialContext,
-		hosts: map[string]*mysqlHost{},
+		dial:   common.NewSilenceLimitedDialer(mysqlUnansweredFor).DialContext,
+		hosts:  map[string]*mysqlHost{},
 	}).DialContext)
 }
 

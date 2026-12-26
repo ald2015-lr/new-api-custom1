@@ -7,11 +7,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// LimitUnanswered is a net.Dialer Control function: a connection ends when the
-// other side has not acknowledged data for that long. Linux itself gives up
-// after about 15 minutes only, and the request would wait until then. The system
-// of the other side acknowledges for a program that is busy.
-func LimitUnanswered(limit time.Duration) func(network, address string, conn syscall.RawConn) error {
+// limitUnanswered is a net.Dialer Control function: a connection ends when the
+// other side has not acknowledged data for that long. The system of the other
+// side acknowledges for a program that is busy.
+func limitUnanswered(limit time.Duration) func(network, address string, conn syscall.RawConn) error {
 	return func(_, _ string, conn syscall.RawConn) error {
 		var optionErr error
 		err := conn.Control(func(fd uintptr) {
