@@ -132,7 +132,11 @@ function originalGet(url: string, config: ApiRequestConfig) {
 api.get = ((url: string, config: ApiRequestConfig = {}) => {
   if (config.disableDuplicate) return originalGet(url, config)
 
-  const params = config.params ? JSON.stringify(config.params) : '{}'
+  // JSON.stringify gives '{}' for every URLSearchParams.
+  const params =
+    config.params instanceof URLSearchParams
+      ? config.params.toString()
+      : JSON.stringify(config.params ?? {})
   const sessionSID = useAuthStore.getState().auth.session?.sid || 'anonymous'
   const key = `${sessionSID}:${url}?${params}`
   const existingRequest = inFlightGet.get(key)
