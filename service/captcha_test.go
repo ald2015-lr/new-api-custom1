@@ -7,7 +7,6 @@ import (
 	"image/png"
 	"math/rand/v2"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,36 +65,26 @@ var captchaStoreFixtures = []struct {
 	}},
 }
 
-func TestCaptchaChallengeHasWholeAnswersInRange(t *testing.T) {
-	pattern := regexp.MustCompile(`^([0-9]+)([-+×÷])([0-9]+)=\?$`)
-	operators := map[string]int{}
+func TestCaptchaCodesMixLettersAndDigits(t *testing.T) {
+	code := regexp.MustCompile(`^[ACEHMPTWX235689]{6}$`)
+	digits := regexp.MustCompile(`[0-9]`)
+	drawn := map[rune]bool{}
 	for seed := range uint64(2000) {
-		challenge := newCaptchaChallenge(rand.New(rand.NewPCG(seed, 7)))
-		match := pattern.FindStringSubmatch(challenge.Text)
-		require.NotNil(t, match, challenge.Text)
-		a, err := strconv.Atoi(match[1])
-		require.NoError(t, err)
-		b, err := strconv.Atoi(match[3])
-		require.NoError(t, err)
-		operators[match[2]]++
-		switch match[2] {
-		case "+":
-			assert.True(t, a >= 1 && a <= 20 && b >= 1 && b <= 20, challenge.Text)
-			assert.Equal(t, a+b, challenge.Answer, challenge.Text)
-		case "-":
-			assert.True(t, a >= 2 && a <= 20 && b >= 1 && b <= a, challenge.Text)
-			assert.Equal(t, a-b, challenge.Answer, challenge.Text)
-		case "×":
-			assert.True(t, a >= 2 && a <= 9 && b >= 2 && b <= 9, challenge.Text)
-			assert.Equal(t, a*b, challenge.Answer, challenge.Text)
-		case "÷":
-			assert.True(t, b >= 2 && b <= 9 && a%b == 0, challenge.Text)
-			assert.Equal(t, a/b, challenge.Answer, challenge.Text)
-			assert.True(t, challenge.Answer >= 1 && challenge.Answer <= 9, challenge.Text)
+		text := newCaptchaCode(rand.New(rand.NewPCG(seed, 7)))
+		require.Regexp(t, code, text)
+		count := len(digits.FindAllString(text, -1))
+		assert.True(t, count >= 1 && count <= 3, text)
+		for _, char := range text {
+			drawn[char] = true
 		}
-		assert.True(t, challenge.Answer >= 0 && challenge.Answer <= 81, challenge.Text)
 	}
-	assert.Len(t, operators, 4, "every operator is drawn")
+	assert.Len(t, drawn, 15, "every character is drawn")
+	for char := range drawn {
+		for font := range captchaFonts {
+			_, err := captchaGlyphMask(captchaGlyph{font: font, char: byte(char)})
+			assert.NoError(t, err)
+		}
+	}
 }
 
 func TestNewCaptchaReturnsPNGAndKeepsTheAnswer(t *testing.T) {
@@ -119,12 +108,12 @@ func TestNewCaptchaReturnsPNGAndKeepsTheAnswer(t *testing.T) {
 	require.NoError(t, err)
 	picture, err := png.Decode(bytes.NewReader(data))
 	require.NoError(t, err)
-	assert.Equal(t, image.Rect(0, 0, 240, 80), picture.Bounds())
+	assert.Equal(t, image.Rect(0, 0, 320, 112), picture.Bounds())
 
-	answer := strconv.Itoa(newCaptchaChallenge(rand.New(rand.NewPCG(11, 13))).Answer)
+	answer := newCaptchaCode(rand.New(rand.NewPCG(11, 13)))
 	assert.True(t, VerifyCaptcha(first.ID, answer))
 	assert.False(t, VerifyCaptcha(first.ID, answer), "an answered captcha is used up")
-	assert.True(t, VerifyCaptcha(second.ID, answer))
+	assert.True(t, VerifyCaptcha(second.ID, strings.ToLower(answer)))
 }
 
 func TestVerifyCaptchaAllowsOneGuess(t *testing.T) {
@@ -132,36 +121,36 @@ func TestVerifyCaptchaAllowsOneGuess(t *testing.T) {
 		t.Run(store.name, func(t *testing.T) {
 			expire := store.use(t)
 
-			id := IssueCaptchaForTest(16)
-			assert.True(t, VerifyCaptcha(id, "16"))
-			assert.False(t, VerifyCaptcha(id, "16"), "a solved captcha cannot be replayed")
+			id := IssueCaptchaForTest("AC38X9")
+			assert.True(t, VerifyCaptcha(id, "AC38X9"))
+			assert.False(t, VerifyCaptcha(id, "AC38X9"), "a solved captcha cannot be replayed")
 
-			id = IssueCaptchaForTest(16)
-			assert.False(t, VerifyCaptcha(id, "15"))
-			assert.False(t, VerifyCaptcha(id, "16"), "a wrong guess uses the captcha up")
+			id = IssueCaptchaForTest("AC38X9")
+			assert.False(t, VerifyCaptcha(id, "AC38X8"))
+			assert.False(t, VerifyCaptcha(id, "AC38X9"), "a wrong guess uses the captcha up")
 
-			for _, answer := range []string{" 16 ", "１６", "　16\t", "016"} {
-				assert.True(t, VerifyCaptcha(IssueCaptchaForTest(16), answer), "%q", answer)
-			}
-			for _, tc := range []struct {
-				answer string
-				value  int
-			}{
-				{"", 16}, {"1e1", 10}, {"-0", 0}, {"+16", 16}, {"16.0", 16}, {"0x10", 16},
-				{"1 6", 16}, {"16a", 16}, {"１６a", 16}, {"十六", 16}, {"1234", 1234},
+			for _, tc := range []struct{ code, answer string }{
+				{"AC38X9", "ac38x9"}, {"AC38X9", " AC3 8X9　"}, {"AC38X9", "ＡＣ３８ｘ９"},
+				{"H2568W", "hzsgbw"}, // characters that no code has, read as those they look like
+				{"ATX9TA", "47k974"},
+				{"16", "16"}, // issued by the version before, whose answers were numbers
+				{"47", "47"},
 			} {
-				id := IssueCaptchaForTest(tc.value)
-				assert.False(t, VerifyCaptcha(id, tc.answer), "%q", tc.answer)
-				assert.False(t, VerifyCaptcha(id, strconv.Itoa(tc.value)), "a malformed answer %q uses the captcha up", tc.answer)
+				assert.True(t, VerifyCaptcha(IssueCaptchaForTest(tc.code), tc.answer), "%q", tc.answer)
+			}
+			for _, answer := range []string{"", " ", "AC38X", "AC38X99", "AC-38X9", "9X83CA", "АC38X9"} {
+				id := IssueCaptchaForTest("AC38X9")
+				assert.False(t, VerifyCaptcha(id, answer), "%q", answer)
+				assert.False(t, VerifyCaptcha(id, "AC38X9"), "the wrong answer %q uses the captcha up", answer)
 			}
 
-			assert.False(t, VerifyCaptcha(common.GetUUID(), "16"), "unknown id")
-			assert.False(t, VerifyCaptcha("", "16"))
-			assert.False(t, VerifyCaptcha("../"+id, "16"))
+			assert.False(t, VerifyCaptcha(common.GetUUID(), "AC38X9"), "unknown id")
+			assert.False(t, VerifyCaptcha("", "AC38X9"))
+			assert.False(t, VerifyCaptcha("../"+id, "AC38X9"))
 
-			id = IssueCaptchaForTest(16)
+			id = IssueCaptchaForTest("AC38X9")
 			expire()
-			assert.False(t, VerifyCaptcha(id, "16"), "an expired captcha is refused")
+			assert.False(t, VerifyCaptcha(id, "AC38X9"), "an expired captcha is refused")
 		})
 	}
 }
@@ -170,12 +159,12 @@ func TestVerifyCaptchaHasOneWinnerUnderConcurrency(t *testing.T) {
 	for _, store := range captchaStoreFixtures {
 		t.Run(store.name, func(t *testing.T) {
 			store.use(t)
-			id := IssueCaptchaForTest(42)
+			id := IssueCaptchaForTest("AC38X9")
 			var winners atomic.Int32
 			var group sync.WaitGroup
 			for range 32 {
 				group.Go(func() {
-					if VerifyCaptcha(id, "42") {
+					if VerifyCaptcha(id, "AC38X9") {
 						winners.Add(1)
 					}
 				})
@@ -195,15 +184,15 @@ func TestMemoryCaptchaStoreDropsExpiredAndOldestEntries(t *testing.T) {
 		return found
 	}
 
-	require.NoError(t, store.put("first", 1))
+	require.NoError(t, store.put("first", "1"))
 	now = now.Add(CaptchaTTL / 2)
-	require.NoError(t, store.put("second", 2))
+	require.NoError(t, store.put("second", "2"))
 	now = now.Add(CaptchaTTL / 2)
-	require.NoError(t, store.put("third", 3))
+	require.NoError(t, store.put("third", "3"))
 	assert.Len(t, store.entries, 2, "the expired entry is swept, the live one stays")
 
-	require.NoError(t, store.put("fourth", 4))
-	require.NoError(t, store.put("fifth", 5))
+	require.NoError(t, store.put("fourth", "4"))
+	require.NoError(t, store.put("fifth", "5"))
 	assert.Len(t, store.entries, 3, "the store never holds more than its cap")
 	assert.False(t, take("second"), "the oldest entry makes room")
 	assert.True(t, take("third"))
@@ -223,9 +212,9 @@ func TestRedisCaptchaStoreSharesAnswersAndFailsClosed(t *testing.T) {
 	assert.False(t, VerifyCaptcha(captcha.ID, "999"))
 	assert.False(t, server.Exists(key), "a checked captcha is deleted")
 
-	id := IssueCaptchaForTest(7)
+	id := IssueCaptchaForTest("AC38X9")
 	server.Close()
-	assert.False(t, VerifyCaptcha(id, "7"), "a Redis failure refuses the captcha")
+	assert.False(t, VerifyCaptcha(id, "AC38X9"), "a Redis failure refuses the captcha")
 	_, err = NewCaptcha()
 	assert.Error(t, err)
 }

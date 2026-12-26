@@ -70,8 +70,8 @@ export type RegisterCaptchaOptions = {
 }
 
 /**
- * The arithmetic image captcha of the sign-up, sign-in and forgot password
- * pages.
+ * The image captcha (6 letters and digits) of the sign-up, sign-in and forgot
+ * password pages.
  *
  * A challenge is single use: the server deletes it on every check, right or
  * wrong, so a new one is fetched after each request that carried it. Nothing
@@ -245,7 +245,7 @@ export function useRegisterCaptcha(options: RegisterCaptchaOptions = {}) {
     if (refreshIfExpired()) {
       toast.error(
         i18next.t(
-          'The captcha has expired. Please enter the result of the new one.'
+          'The captcha has expired. Please enter the characters of the new one.'
         )
       )
       return false

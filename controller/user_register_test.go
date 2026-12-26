@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -80,8 +79,8 @@ func registerTestBody(username string, email string, code string, affCode string
 	return fmt.Sprintf(`{"username":%q,"password":"register-password","email":%q,"verification_code":%q,"aff_code":%q}`, username, email, code, affCode)
 }
 
-func captchaQuery(id string, answer int) string {
-	return "captcha_id=" + id + "&captcha=" + strconv.Itoa(answer)
+func captchaQuery(id string, answer string) string {
+	return "captcha_id=" + id + "&captcha=" + answer
 }
 
 func countUsersNamed(t *testing.T, db *gorm.DB, username string) int64 {
@@ -134,15 +133,15 @@ func TestRegisterAsksForTheCaptchaWhileEmailVerificationIsOff(t *testing.T) {
 	assert.Equal(t, "CAPTCHA_REQUIRED", response.Code)
 	assert.Equal(t, "Please complete the captcha.", response.MessageKey)
 
-	id := service.IssueCaptchaForTest(5)
-	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register?"+captchaQuery(id, 6), registerTestBody("reg-captcha", "", "", "reg-inviter"))
+	id := service.IssueCaptchaForTest("AC38X9")
+	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register?"+captchaQuery(id, "AC38X8"), registerTestBody("reg-captcha", "", "", "reg-inviter"))
 	assert.Equal(t, "CAPTCHA_INVALID", response.Code)
 	assert.Equal(t, "Captcha is incorrect or has expired. Please try a new one.", response.MessageKey)
-	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register?"+captchaQuery(id, 5), registerTestBody("reg-captcha", "", "", "reg-inviter"))
+	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register?"+captchaQuery(id, "AC38X9"), registerTestBody("reg-captcha", "", "", "reg-inviter"))
 	assert.Equal(t, "CAPTCHA_INVALID", response.Code, "a checked captcha is used up")
 	assert.Zero(t, countUsersNamed(t, db, "reg-captcha"))
 
-	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register?"+captchaQuery(service.IssueCaptchaForTest(5), 5), registerTestBody("reg-captcha", "", "", "reg-inviter"))
+	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register?"+captchaQuery(service.IssueCaptchaForTest("AC38X9"), "ac38x9"), registerTestBody("reg-captcha", "", "", "reg-inviter"))
 	require.True(t, response.Success, response.Message)
 	var created model.User
 	require.NoError(t, db.Where("username = ?", "reg-captcha").First(&created).Error)
@@ -167,7 +166,7 @@ func TestRegisterWithEmailVerificationAsksForTheCaptchaBeforeTheCode(t *testing.
 	assert.Empty(t, mailbox.mail["10001@qq.com"], "no code is mailed without a solved captcha")
 	mailbox.mutex.Unlock()
 
-	response = performRegisterTestRequest(t, router, http.MethodGet, "/api/verification?email=10001@qq.com&"+captchaQuery(service.IssueCaptchaForTest(9), 9), "")
+	response = performRegisterTestRequest(t, router, http.MethodGet, "/api/verification?email=10001@qq.com&"+captchaQuery(service.IssueCaptchaForTest("AC38X9"), "ac38x9"), "")
 	require.True(t, response.Success, response.Message)
 	code := registrationMailCode(t, mailbox, "10001@qq.com")
 
