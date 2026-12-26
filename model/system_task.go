@@ -293,6 +293,21 @@ func GetLatestSystemTask(taskType string) (*SystemTask, error) {
 	return &task, nil
 }
 
+// GetLatestSucceededSystemTask returns the most recent row of the given type
+// that succeeded, whose Result a later run may go on from. Returns (nil, nil)
+// when there is none.
+func GetLatestSucceededSystemTask(taskType string) (*SystemTask, error) {
+	var task SystemTask
+	err := DB.Where("type = ? AND status = ?", taskType, SystemTaskStatusSucceeded).Order("id desc").First(&task).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &task, nil
+}
+
 // GetLatestSystemTaskIDs returns the id of the newest row of each type that
 // has one. Every type is its own MAX(id) subquery, which each database answers
 // from the (type, id) index without reading older rows.

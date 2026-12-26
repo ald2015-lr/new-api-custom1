@@ -97,7 +97,8 @@ const (
 	ContextKeyAdminRejectReason ContextKey = "admin_reject_reason"
 
 	// ContextKeyAnswered is true once the answer held output, or when the
-	// client asked for none (service.NoteAnswerOutput).
+	// client asked for none (service.NoteAnswerOutput). For a Realtime session: once
+	// the upstream has answered.
 	ContextKeyAnswered ContextKey = "answered"
 
 	// ContextKeyGeminiFreeKeyAudit stores the *geminifreekey.Audit of the
@@ -126,6 +127,9 @@ const (
 	ContextKeyLanguage             ContextKey = "language"
 	ContextKeyIsStream             ContextKey = "is_stream"
 	ContextKeyResponseStreamStatus ContextKey = "response_stream_status"
+	// ContextKeyBillingSession holds the *service.BillingSession of the request,
+	// for the log of an exit that does not wait for it.
+	ContextKeyBillingSession ContextKey = "billing_session"
 	// ContextKeyConsumeLog holds the *model.RecordConsumeLogParams of the
 	// request's last consume log, which request plugin report hooks read.
 	ContextKeyConsumeLog ContextKey = "consume_log"

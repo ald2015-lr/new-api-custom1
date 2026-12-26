@@ -208,17 +208,21 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 	}
 	tradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
 	if tradeNo == "" {
-		return "", fmt.Errorf("missing webhook orderMerchantExternalId")
+		return "", fmt.Errorf("missing webhook orderMerchantExternalId: %w", model.ErrTopUpNotFound)
 	}
-	topUp := model.GetTopUpByTradeNo(tradeNo)
-	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
-		return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
+	topUp, err := model.GetTopUpByTradeNo(tradeNo)
+	if err != nil {
+		return "", fmt.Errorf("waffo pancake order for tradeNo=%s: %w", tradeNo, err)
+	}
+	if topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
+		return "", fmt.Errorf("waffo pancake order for tradeNo=%s: %w", tradeNo, model.ErrPaymentMethodMismatch)
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(topUp.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)
 	if actualIdentity != expectedIdentity {
 		return "", fmt.Errorf(
-			"waffo pancake buyer identity mismatch for tradeNo=%s: expected=%q actual=%q",
+			"%w for tradeNo=%s: expected=%q actual=%q",
+			model.ErrPaymentBuyerMismatch,
 			tradeNo,
 			expectedIdentity,
 			actualIdentity,
@@ -235,17 +239,21 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	}
 	tradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
 	if tradeNo == "" {
-		return "", fmt.Errorf("missing webhook orderMerchantExternalId")
+		return "", fmt.Errorf("missing webhook orderMerchantExternalId: %w", model.ErrSubscriptionOrderNotFound)
 	}
-	order := model.GetSubscriptionOrderByTradeNo(tradeNo)
-	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
-		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
+	order, err := model.FindSubscriptionOrder(tradeNo)
+	if err != nil {
+		return "", fmt.Errorf("waffo pancake subscription order for tradeNo=%s: %w", tradeNo, err)
+	}
+	if order.PaymentProvider != model.PaymentProviderWaffoPancake {
+		return "", fmt.Errorf("waffo pancake subscription order for tradeNo=%s: %w", tradeNo, model.ErrPaymentMethodMismatch)
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(order.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)
 	if actualIdentity != expectedIdentity {
 		return "", fmt.Errorf(
-			"waffo pancake buyer identity mismatch for subscription tradeNo=%s: expected=%q actual=%q",
+			"%w for subscription tradeNo=%s: expected=%q actual=%q",
+			model.ErrPaymentBuyerMismatch,
 			tradeNo,
 			expectedIdentity,
 			actualIdentity,

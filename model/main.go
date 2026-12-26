@@ -156,10 +156,11 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 			common.SysLog(common.LogText("using PostgreSQL as database"))
 			// 同时关闭 pgx 隐式与 GORM 显式预处理语句:命名 prepared statement 与
 			// 事务池代理(PgBouncer/Neon/Supabase)不兼容,会触发 FATAL 08P01/42P05。
-			db, err := gorm.Open(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{
-				DSN:                  dsn,
-				PreferSimpleProtocol: true,
-			}}}, newGormConfig(false))
+			pool, err := openPostgres(dsn)
+			if err != nil {
+				return nil, common.DatabaseTypePostgreSQL, err
+			}
+			db, err := gorm.Open(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{Conn: pool}}}, newGormConfig(false))
 			return db, common.DatabaseTypePostgreSQL, err
 		}
 		if strings.HasPrefix(dsn, "local") {

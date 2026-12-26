@@ -2,7 +2,6 @@ package service
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -74,8 +73,9 @@ func (w *WalletFunding) Refund() error {
 	if w.consumed <= 0 {
 		return nil
 	}
-	// RefundUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
-	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
+	// RefundUserQuota 是 quota += N 的非幂等操作，这里不能重试，否则会多退额度；
+	// 确定没有写入的错误它自己会重试。订阅的 RefundSubscriptionPreConsume
+	// 有 requestId 幂等保护所以可以重试。
 	return model.RefundUserQuota(w.userId, w.consumed, w.chargedAt)
 }
 
@@ -95,10 +95,16 @@ type SubscriptionFunding struct {
 	AmountUsedAfter int64
 	PlanId          int
 	PlanTitle       string
-	// Set by a positive Settle: the parts charged to the subscription and,
-	// once it ran out, to the wallet.
+	// Set by Settle: the parts charged to the subscription and, once it ran
+	// out, to the wallet; negative when given back.
 	settledToSubscription int64
 	settledToWallet       int64
+	// keptAtSettlement are the parts that Settle did not get back to their payer.
+	keptAtSettlement []unreturnedQuota
+	// reservedFromWallet is the part of the reservation that the wallet paid
+	// after chargedAt, see BillingSession.reserveWithOverflow.
+	reservedFromWallet int64
+	chargedAt          int64
 }
 
 func (s *SubscriptionFunding) Source() string { return BillingSourceSubscription }
@@ -114,7 +120,10 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 	s.AmountTotal = res.AmountTotal
 	s.AmountUsedAfter = res.AmountUsedAfter
 	// 获取订阅计划信息
-	if planInfo, err := model.GetSubscriptionPlanInfoByUserSubscriptionId(res.UserSubscriptionId); err == nil && planInfo != nil {
+	if res.PlanId > 0 {
+		s.PlanId = res.PlanId
+		s.PlanTitle = res.PlanTitle
+	} else if planInfo, err := model.GetSubscriptionPlanInfoByUserSubscriptionId(res.UserSubscriptionId); err == nil && planInfo != nil {
 		s.PlanId = planInfo.PlanId
 		s.PlanTitle = planInfo.PlanTitle
 	}
@@ -126,9 +135,17 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 		return nil
 	}
 	if delta < 0 {
-		return model.PostConsumeUserSubscriptionDelta(s.subscriptionId, int64(delta))
+		reservedFromWallet := s.reservedFromWallet
+		kept := s.giveBack(int64(-delta))
+		if len(kept) == 1 && kept[0].payer == BillingSourceSubscription && kept[0].amount == int64(-delta) {
+			return kept[0].err // all of it, which the caller logs
+		}
+		s.keptAtSettlement = kept
+		s.settledToWallet = s.reservedFromWallet - reservedFromWallet
+		s.settledToSubscription = int64(delta) - s.settledToWallet
+		return nil
 	}
-	subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(s.userId, s.subscriptionId, int64(delta))
+	subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(s.requestId, s.userId, s.subscriptionId, int64(delta))
 	if err != nil {
 		return err
 	}
@@ -137,16 +154,58 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 	return nil
 }
 
+// unreturnedQuota is a part of a reservation that was not given back to its payer,
+// or perhaps not (model.IsWriteResultUnknown).
+type unreturnedQuota struct {
+	payer  string // BillingSourceWallet or BillingSourceSubscription
+	amount int64
+	err    error
+}
+
+// giveBack returns amount of the reservation: what the wallet paid first, because
+// that was reserved last. It is no longer reserved then, also what the caller has
+// to log because its payer did not get it.
+func (s *SubscriptionFunding) giveBack(amount int64) (kept []unreturnedQuota) {
+	toWallet := min(amount, s.reservedFromWallet)
+	s.reservedFromWallet -= toWallet
+	if toWallet > 0 {
+		if err := model.RefundUserQuota(s.userId, int(toWallet), s.chargedAt); err != nil {
+			kept = append(kept, unreturnedQuota{BillingSourceWallet, toWallet, err})
+		}
+	}
+	if toSubscription := amount - toWallet; toSubscription > 0 {
+		if err := returnSubscriptionQuota(s.subscriptionId, toSubscription); err != nil {
+			kept = append(kept, unreturnedQuota{BillingSourceSubscription, toSubscription, err})
+		}
+	}
+	return kept
+}
+
+func returnSubscriptionQuota(subscriptionId int, amount int64) error {
+	return model.RepeatFailedWrite(func() error {
+		return model.PostConsumeUserSubscriptionDelta(subscriptionId, -amount)
+	})
+}
+
 // chargeSubscriptionOverage charges a positive settlement delta to a subscription
 // up to its remaining quota. The excess goes to the wallet when the user's
 // subscriptions allow wallet overflow (the wallet may go negative, the same as
 // wallet settlement); otherwise it is logged and left uncharged. An error is
-// returned only when nothing was charged, so callers never refund a partially
-// applied settlement.
-func chargeSubscriptionOverage(userId int, subscriptionId int, delta int64) (subscriptionCharged int64, walletCharged int64, err error) {
-	subscriptionCharged, err = model.ConsumeUserSubscriptionUpTo(subscriptionId, delta)
+// returned only when nothing was charged, or when the connection was lost and
+// nobody knows whether all of delta was (model.IsWriteResultUnknown), so callers
+// never refund a partially applied settlement. reference is the request or task the
+// logs name.
+func chargeSubscriptionOverage(reference string, userId int, subscriptionId int, delta int64) (subscriptionCharged int64, walletCharged int64, err error) {
+	err = model.RepeatFailedWrite(func() error {
+		subscriptionCharged, err = model.ConsumeUserSubscriptionUpTo(subscriptionId, delta)
+		return err
+	})
 	if err != nil {
-		return 0, 0, err
+		if !model.IsWriteResultUnknown(err) || subscriptionCharged == delta {
+			return 0, 0, err
+		}
+		// The rest is for the wallet, whatever became of this part.
+		common.SysError(common.LogText("subscription %d of user %d ran out at the settlement of %s, it is not known whether its last %d quota were charged, please check: %s", subscriptionId, userId, reference, subscriptionCharged, err.Error()))
 	}
 	overflow := delta - subscriptionCharged
 	if overflow <= 0 {
@@ -154,15 +213,15 @@ func chargeSubscriptionOverage(userId int, subscriptionId int, delta int64) (sub
 	}
 	allow, err := model.UserActiveSubscriptionsAllowWalletOverflow(userId)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("subscription %d of user %d exhausted at settlement; %d quota not charged: %s", subscriptionId, userId, overflow, err.Error()))
+		common.SysError(common.LogText("subscription %d of user %d ran out at the settlement of %s, %d quota not charged: %s", subscriptionId, userId, reference, overflow, err.Error()))
 		return subscriptionCharged, 0, nil
 	}
 	if !allow {
-		common.SysLog(fmt.Sprintf("subscription %d of user %d exhausted at settlement; %d quota not charged because its plan does not allow wallet overflow", subscriptionId, userId, overflow))
+		common.SysLog(common.LogText("subscription %d of user %d ran out at the settlement of %s, %d quota not charged because its plan does not allow wallet overflow", subscriptionId, userId, reference, overflow))
 		return subscriptionCharged, 0, nil
 	}
 	if err := model.DecreaseUserQuota(userId, int(overflow), false); err != nil {
-		common.SysLog(fmt.Sprintf("subscription %d of user %d exhausted at settlement; failed to charge %d quota to wallet: %s", subscriptionId, userId, overflow, err.Error()))
+		common.SysError(common.LogText("subscription %d of user %d ran out at the settlement of %s, charging %d quota to the wallet failed (result unknown: %t): %s", subscriptionId, userId, reference, overflow, model.IsWriteResultUnknown(err), err.Error()))
 		return subscriptionCharged, 0, nil
 	}
 	return subscriptionCharged, overflow, nil

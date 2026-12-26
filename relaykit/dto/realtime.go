@@ -34,7 +34,8 @@ type RealtimeEvent struct {
 }
 
 type RealtimeResponse struct {
-	Usage *RealtimeUsage `json:"usage"`
+	Status string         `json:"status,omitempty"` // of a response.done: completed, cancelled, failed or incomplete
+	Usage  *RealtimeUsage `json:"usage"`
 }
 
 type RealtimeUsage struct {

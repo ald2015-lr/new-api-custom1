@@ -249,6 +249,8 @@ func (midjourneyPollHandler) Interval() time.Duration { return 15 * time.Second 
 
 func (midjourneyPollHandler) NewPayload() any { return nil }
 
+func (midjourneyPollHandler) Interruptible() {}
+
 func (midjourneyPollHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary := runMidjourneyTaskUpdateOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
@@ -256,18 +258,28 @@ func (midjourneyPollHandler) Run(ctx context.Context, task *model.SystemTask, ru
 
 // asyncTaskPollHandler runs one async-task (Suno/video) polling pass per
 // scheduled run. Like midjourneyPollHandler, Enabled() folds in the unfinished
-// task existence check so an idle system schedules no rows.
+// task existence check so an idle system schedules no rows. A failed task whose
+// refund did not go through also needs a pass.
 type asyncTaskPollHandler struct{}
 
 func (asyncTaskPollHandler) Type() string { return model.SystemTaskTypeAsyncTaskPoll }
 
 func (asyncTaskPollHandler) Enabled() bool {
-	return constant.UpdateTask && model.HasUnfinishedSyncTasks()
+	if !constant.UpdateTask {
+		return false
+	}
+	if model.HasUnfinishedSyncTasks() {
+		return true
+	}
+	refundDue, err := model.GetTasksWithRefundDue(1, nil)
+	return err == nil && len(refundDue) > 0
 }
 
 func (asyncTaskPollHandler) Interval() time.Duration { return 15 * time.Second }
 
 func (asyncTaskPollHandler) NewPayload() any { return nil }
+
+func (asyncTaskPollHandler) Interruptible() {}
 
 func (asyncTaskPollHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary := service.RunTaskPollingOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))

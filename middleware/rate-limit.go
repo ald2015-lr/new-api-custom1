@@ -91,6 +91,17 @@ func redisRateLimitRefused(err error) bool {
 	return errors.As(err, &invalid) || common.RateLimitRedisFailure == common.RateLimitRedisFailureReject
 }
 
+// redisRateLimitContext is the context of a rate limit check in Redis: it does
+// not end with the request (see redisFixedWindowTake), and unless a failure
+// rejects the request, the check goes on without a Redis that does not answer.
+func redisRateLimitContext(ctx context.Context) context.Context {
+	ctx = context.WithoutCancel(ctx)
+	if common.RateLimitRedisFailure == common.RateLimitRedisFailureReject {
+		return ctx
+	}
+	return common.RedisWithFallback(ctx)
+}
+
 // redisFixedWindowTake counts one request under key in a Redis fixed window
 // and reports whether it is within maxRequestNum, the count and the seconds
 // left in the window.
@@ -117,7 +128,7 @@ func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, du
 	}
 
 	values, err := common.RDB.Eval(
-		context.WithoutCancel(ctx),
+		redisRateLimitContext(ctx),
 		redisFixedWindowScript,
 		[]string{key},
 		maxRequestNum,

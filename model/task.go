@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -14,6 +16,8 @@ import (
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/types"
+
+	"gorm.io/gorm"
 )
 
 type TaskStatus string
@@ -50,24 +54,26 @@ const (
 const TaskRefundLegacyCutoff int64 = 1771718400 // 2026-02-22 00:00:00 UTC
 
 type Task struct {
-	ID         int64                 `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
-	CreatedAt  int64                 `json:"created_at" gorm:"index"`
-	UpdatedAt  int64                 `json:"updated_at"`
-	TaskID     string                `json:"task_id" gorm:"type:varchar(191);index"` // 第三方id，不一定有/ song id\ Task id
-	Platform   constant.TaskPlatform `json:"platform" gorm:"type:varchar(30);index"` // 平台
-	UserId     int                   `json:"user_id" gorm:"index"`
-	Group      string                `json:"group" gorm:"type:varchar(50)"` // 修正计费用
-	ChannelId  int                   `json:"channel_id" gorm:"index"`
-	Quota      int                   `json:"quota"`
-	Action     string                `json:"action" gorm:"type:varchar(40);index"` // 任务类型, song, lyrics, description-mode
-	Status     TaskStatus            `json:"status" gorm:"type:varchar(20);index"` // 任务状态
-	FailReason string                `json:"fail_reason"`
-	SubmitTime int64                 `json:"submit_time" gorm:"index"`
-	StartTime  int64                 `json:"start_time" gorm:"index"`
-	FinishTime int64                 `json:"finish_time" gorm:"index"`
-	Progress   string                `json:"progress" gorm:"type:varchar(20);index"`
-	Properties Properties            `json:"properties" gorm:"type:json"`
-	Username   string                `json:"username,omitempty" gorm:"-"`
+	ID        int64                 `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
+	CreatedAt int64                 `json:"created_at" gorm:"index"`
+	UpdatedAt int64                 `json:"updated_at"`
+	TaskID    string                `json:"task_id" gorm:"type:varchar(191);index"` // 第三方id，不一定有/ song id\ Task id
+	Platform  constant.TaskPlatform `json:"platform" gorm:"type:varchar(30);index"` // 平台
+	UserId    int                   `json:"user_id" gorm:"index"`
+	Group     string                `json:"group" gorm:"type:varchar(50)"` // 修正计费用
+	ChannelId int                   `json:"channel_id" gorm:"index"`
+	// Quota is what the task was charged. While the refund of a failed task has
+	// been paid but not logged yet, it is that refund as a negative number.
+	Quota      int        `json:"quota"`
+	Action     string     `json:"action" gorm:"type:varchar(40);index"` // 任务类型, song, lyrics, description-mode
+	Status     TaskStatus `json:"status" gorm:"type:varchar(20);index"` // 任务状态
+	FailReason string     `json:"fail_reason"`
+	SubmitTime int64      `json:"submit_time" gorm:"index"`
+	StartTime  int64      `json:"start_time" gorm:"index"`
+	FinishTime int64      `json:"finish_time" gorm:"index"`
+	Progress   string     `json:"progress" gorm:"type:varchar(20);index"`
+	Properties Properties `json:"properties" gorm:"type:json"`
+	Username   string     `json:"username,omitempty" gorm:"-"`
 	// 禁止返回给用户，内部可能包含key等隐私信息
 	PrivateData TaskPrivateData `json:"-" gorm:"column:private_data;type:json"`
 	Data        json.RawMessage `json:"data" gorm:"type:json"`
@@ -146,6 +152,12 @@ type TaskPrivateData struct {
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
+	// RefundDue is stored together with the failure of a task, so that a refund
+	// that did not go through is found again (GetTasksWithRefundDue) as long as
+	// the quota is not 0. A failed task without it keeps its quota for a reason:
+	// its usage was charged, or it is older than this field and may have been
+	// refunded.
+	RefundDue bool `json:"refund_due,omitempty"`
 }
 
 // TaskRequestPlugins is what the report of a task needs from its
@@ -250,7 +262,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.RequestPlugins == nil && !p.RefundDue {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -538,12 +550,77 @@ func (Task *Task) Insert() error {
 // InsertWithContext creates the row. omitColumns are left out of the INSERT
 // (for example "data" when the submit route discards the upstream snapshot)
 // while the in-memory task keeps its values for presentation.
+//
+// The error matters for the money: a submission that was not stored is
+// refunded, one that was stored is refunded when the task fails. With
+// IsWriteResultUnknown the database has not told yet which one it is
+// (AwaitInsertResult).
 func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
-	tx := DB.WithContext(ctx)
-	if len(omitColumns) > 0 {
-		tx = tx.Omit(omitColumns...)
+	err := RepeatFailedWrite(func() error {
+		return transactOn(DB.WithContext(ctx), func(tx *gorm.DB) error {
+			if len(omitColumns) > 0 {
+				tx = tx.Omit(omitColumns...)
+			}
+			return tx.Create(Task).Error
+		})
+	})
+	if IsWriteResultUnknown(err) {
+		return findInsertedRow(err, Task.find)
 	}
-	return tx.Create(Task).Error
+	return err
+}
+
+// TaskInsertLookAgainAfter is the pause between two looks for the row of an
+// INSERT without an answer.
+var TaskInsertLookAgainAfter = 2 * time.Second
+
+// taskInsertAwaitedFor is how long AwaitInsertResult asks a database that does
+// not answer. A failover or restart takes minutes at most.
+const taskInsertAwaitedFor = 15 * time.Minute
+
+// findInsertedRow settles insertErr, an INSERT whose COMMIT got no answer. find
+// looks for the row by something only this INSERT wrote and takes over its id.
+// The row must be missing twice, in case the server was still at the COMMIT. When
+// the database does not answer, insertErr stays as it is.
+func findInsertedRow(insertErr error, find func() error) error {
+	for look := range 2 {
+		if look > 0 {
+			time.Sleep(TaskInsertLookAgainAfter)
+		}
+		if err := find(); err == nil {
+			return nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return insertErr
+		}
+	}
+	return undoneTransactionError{insertErr}
+}
+
+// awaitInsertedRow is findInsertedRow until the database answers. The result is
+// still unknown when it stays away for too long.
+func awaitInsertedRow(insertErr error, find func() error) error {
+	for started := time.Now(); ; time.Sleep(TaskInsertLookAgainAfter) {
+		insertErr = findInsertedRow(insertErr, find)
+		if !IsWriteResultUnknown(insertErr) || time.Since(started) >= taskInsertAwaitedFor {
+			return insertErr
+		}
+	}
+}
+
+// find looks for the row of the task, whose id is this submission's own.
+func (Task *Task) find() error {
+	var stored struct{ ID int64 }
+	err := DB.Model(Task).Select("id").Where("task_id = ? AND user_id = ?", Task.TaskID, Task.UserId).Take(&stored).Error
+	if err == nil {
+		Task.ID = stored.ID
+	}
+	return err
+}
+
+// AwaitInsertResult asks the database, until it answers, whether the row of an
+// InsertWithContext with an unknown result was stored: nil when it was.
+func (Task *Task) AwaitInsertResult(insertErr error) error {
+	return awaitInsertedRow(insertErr, Task.find)
 }
 
 type taskSnapshot struct {
@@ -591,7 +668,188 @@ func (Task *Task) Update() error {
 }
 
 func (t *Task) UpdateQuota() error {
-	return DB.Model(t).Update("quota", t.Quota).Error
+	return repeatTransaction(func(tx *gorm.DB) error { return tx.Model(t).Update("quota", t.Quota).Error })
+}
+
+// errTaskQuotaSettled: the task has been settled or refunded meanwhile.
+var errTaskQuotaSettled = errors.New("the quota of the task has changed since")
+
+// RecordCharge stores what a submitted task was really charged, unless a poller
+// has settled the task meanwhile. It writes only the quota: the poller may have
+// stored the result of the task, or that its refund is due, which then is quota.
+func (t *Task) RecordCharge(quota int) error {
+	err := repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).Update("quota", quota)
+		if result.Error == nil && result.RowsAffected == 0 {
+			return errTaskQuotaSettled
+		}
+		return result.Error
+	})
+	if err == nil {
+		t.Quota = quota
+	}
+	return err
+}
+
+// ClearRefundDue records that a failed task keeps what it was charged.
+func (t *Task) ClearRefundDue() error {
+	t.PrivateData.RefundDue = false
+	return repeatTransaction(func(tx *gorm.DB) error { return tx.Model(t).Update("private_data", t.PrivateData).Error })
+}
+
+// ReturnQuota lowers the quota of the task to remaining and gives the rest back
+// to the wallet or subscription that paid it, and to the token, in one
+// transaction. Only the call that still finds the stored quota as it knows it
+// pays, so the refund counts once however often it is called: paid is false when
+// another call was first.
+func (t *Task) ReturnQuota(remaining int) (paid bool, err error) {
+	return t.returnQuota(t.Quota-remaining, remaining)
+}
+
+// RefundAll is ReturnQuota for a failed task, which gets back all it was
+// charged. When a later pass would find the task again (RefundDue), its quota is
+// the negative amount until FinishRefund, for the case that this call does not
+// get to what follows the refund.
+func (t *Task) RefundAll() (paid bool, err error) {
+	if t.PrivateData.RefundDue {
+		return t.returnQuota(t.Quota, -t.Quota)
+	}
+	return t.returnQuota(t.Quota, 0)
+}
+
+func (t *Task) returnQuota(amount int, stored int) (paid bool, err error) {
+	if amount <= 0 {
+		return false, errors.New("the returned quota must be positive")
+	}
+	fromWallet := t.PrivateData.BillingSource != "free_group" && (t.PrivateData.BillingSource != "subscription" || t.PrivateData.SubscriptionId <= 0)
+	toToken := t.PrivateData.BillingSource != "free_group" && t.PrivateData.TokenId > 0
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).UpdateColumn("quota", stored)
+		if paid = result.RowsAffected > 0; result.Error != nil || !paid {
+			return result.Error
+		}
+		if fromWallet {
+			done, err := refundUnsettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+			if err == nil && !done {
+				err = refundSettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+			}
+			if err != nil {
+				return err
+			}
+		} else if t.PrivateData.BillingSource == "subscription" {
+			if err := postConsumeUserSubscriptionDeltaTx(tx, t.PrivateData.SubscriptionId, -int64(amount)); err != nil {
+				return err
+			}
+		}
+		if toToken {
+			return changeTokenQuotaTx(tx, t.PrivateData.TokenId, amount)
+		}
+		return nil
+	})
+	if IsWriteResultUnknown(err) {
+		// The COMMIT got no answer. The quota changes only together with the
+		// refund, so the stored one tells whether it went through.
+		if t.quotaIs(stored) {
+			err = nil
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	t.Quota = stored
+	if paid {
+		userID, tokenID := 0, 0
+		if fromWallet {
+			userID = t.UserId
+		}
+		if toToken {
+			tokenID = t.PrivateData.TokenId
+		}
+		creditCachedQuota(userID, tokenID, amount)
+	}
+	return paid, nil
+}
+
+// creditCachedQuota adds what a transaction gave back to the cached balances of
+// the user and the token; an id of 0 leaves that one out.
+func creditCachedQuota(userID int, tokenID int, amount int) {
+	if !common.RedisEnabled {
+		return
+	}
+	if userID > 0 {
+		if err := cacheIncrUserQuota(userID, int64(amount)); err != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
+		}
+	}
+	if tokenID > 0 {
+		token, err := GetTokenById(tokenID)
+		if err == nil {
+			_, err = cacheApplyTokenQuotaDelta(token.Id, token.Key, int64(amount))
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.SysLog(common.LogText("failed to increase token quota: %s", err.Error()))
+		}
+	}
+}
+
+// quotaIs tells whether quota is certainly the stored one.
+func (t *Task) quotaIs(quota int) bool {
+	var row Task
+	err := DB.Select("quota").Where("id = ?", t.ID).Take(&row).Error
+	return err == nil && row.Quota == quota
+}
+
+// FinishRefund takes the refund that RefundAll paid off the quota of the task.
+// What is left to do, the usage counters and the log, is for the one call that
+// returns true.
+func (t *Task) FinishRefund() (first bool, err error) {
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).UpdateColumn("quota", 0)
+		first = result.RowsAffected > 0
+		return result.Error
+	})
+	if IsWriteResultUnknown(err) && t.quotaIs(0) {
+		err = nil
+	}
+	if err != nil {
+		return false, err
+	}
+	t.Quota = 0
+	return first, nil
+}
+
+const (
+	// taskRefundDueFor is how long the refund of a failed task is tried.
+	taskRefundDueFor = 3 * 24 * time.Hour
+	// taskRefundDueAfter leaves the task to whoever failed it, who settles it
+	// right after; its statements have given up by then.
+	taskRefundDueAfter = 10 * time.Minute
+)
+
+// GetTasksWithRefundDue returns failed tasks whose refund did not go through, or
+// was not logged, the oldest first, without those of the users in except.
+func GetTasksWithRefundDue(limit int, except []int) ([]*Task, error) {
+	now := time.Now()
+	// Only the creation time is both indexed and always this server's own. A
+	// task fails at the latest when it times out.
+	createdAfter := now.Add(-taskRefundDueFor - time.Duration(max(constant.TaskTimeoutMinutes, 3*24*60))*time.Minute)
+	marker := `CAST(private_data AS TEXT) LIKE '%"refund_due":true%'`
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		marker = `CAST(private_data AS CHAR) LIKE '%"refund_due": true%'`
+	}
+	query := DB.Omit("data").
+		Where("created_at >= ? AND status = ? AND quota <> 0", createdAfter.Unix(), TaskStatusFailure).
+		Where("updated_at >= ? AND updated_at <= ?", now.Add(-taskRefundDueFor).Unix(), now.Add(-taskRefundDueAfter).Unix()).
+		Where(marker)
+	if len(except) > 0 {
+		query = query.Where("user_id NOT IN ?", except)
+	}
+	var tasks []*Task
+	if err := query.Order("id").Limit(limit).Find(&tasks).Error; err != nil {
+		return nil, err
+	}
+	// The text may also come from the request a plugin kept.
+	return slices.DeleteFunc(tasks, func(task *Task) bool { return !task.PrivateData.RefundDue }), nil
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
@@ -603,26 +861,33 @@ func (t *Task) UpdateQuota() error {
 // Uses Model().Select("*").Updates() instead of Save() because GORM's Save
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
+//
+// The quota is not written: it changes only together with the money, and t may
+// have been read before that. An unfinished task that fails here is stored with
+// its refund due; one that had succeeded was delivered and stays charged.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
+	if t.Status == TaskStatusFailure && fromStatus != TaskStatusFailure && fromStatus != TaskStatusSuccess {
+		t.PrivateData.RefundDue = true
 	}
-	return result.RowsAffected > 0, nil
+	return t.updateWithStatus(fromStatus, "quota")
 }
 
-// TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.
-// WARNING: This function has NO CAS (Compare-And-Swap) guard — it will overwrite
-// any concurrent status changes. DO NOT use in billing/quota lifecycle flows
-// (e.g., timeout, success, failure transitions that trigger refunds or settlements).
-// For status transitions that involve billing, use Task.UpdateWithStatus() instead.
-func TaskBulkUpdateByID(ids []int64, params map[string]any) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	return DB.Model(&Task{}).
-		Where("id in (?)", ids).
-		Updates(params).Error
+// EndWithoutRefund is UpdateWithStatus for a task that fails without a refund:
+// its quota is dropped together with the status.
+func (t *Task) EndWithoutRefund(fromStatus TaskStatus) (bool, error) {
+	t.Quota = 0
+	return t.updateWithStatus(fromStatus)
+}
+
+// updateWithStatus does not repeat a failed write: the next polling pass asks
+// the upstream again, and the tasks behind this one would wait.
+func (t *Task) updateWithStatus(fromStatus TaskStatus, omitColumns ...string) (won bool, err error) {
+	err = transact(func(tx *gorm.DB) error {
+		result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Omit(omitColumns...).Updates(t)
+		won = result.RowsAffected > 0
+		return result.Error
+	})
+	return won && err == nil, err
 }
 
 type TaskQuotaUsage struct {

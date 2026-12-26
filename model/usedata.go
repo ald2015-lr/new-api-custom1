@@ -3,7 +3,10 @@ package model
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -64,6 +67,12 @@ var CacheQuotaDataLock = sync.Mutex{}
 // 增量加到这两行上，看板上就多算了。
 var quotaDataSaveLock sync.Mutex
 
+const quotaDataKeepSeconds = 24 * 3600
+
+// quotaDataSaving 是正在写库、还没有结果的条目，停机时来不及等的要记日志。
+// 由 CacheQuotaDataLock 保护。
+var quotaDataSaving = map[*QuotaData]struct{}{}
+
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
@@ -120,26 +129,85 @@ func LogQuotaData(params QuotaDataLogParams) {
 // 只在这里用：LogQuotaData 每次新建一个 *QuotaData，只会合并到当前缓存里的条目。
 //
 // 每个键先执行一次 UPDATE（和原来相同的条件和增量），没有匹配到行才 INSERT，
-// 不再先 SELECT；两条语句都是单条语句，不包 gorm 的默认事务。UPDATE 出错时
-// 记日志并丢弃这个键的增量（和原来一样），不再接着 INSERT，免得行已存在时
-// 插入重复的行；INSERT 出错和原来一样不记日志、丢弃增量。
+// 不再先 SELECT；两条语句都是单条语句，不包 gorm 的默认事务，几个键同时写。
+// 肯定没有执行的语句，增量放回缓存，下次保存再写（一天前的除外，免得数据库始终
+// 不收的行越积越多）；连接在等结果时断掉的，不知道有没有写进去，再写可能多算，
+// 所以记日志并丢弃这个键的增量，也不再接着 INSERT，免得行已存在时插入重复的行。
 func SaveQuotaDataCache() {
 	quotaDataSaveLock.Lock()
 	defer quotaDataSaveLock.Unlock()
 	CacheQuotaDataLock.Lock()
 	cache := CacheQuotaData
 	CacheQuotaData = make(map[string]*QuotaData)
-	CacheQuotaDataLock.Unlock()
-	size := len(cache)
-	db := DB.Session(&gorm.Session{SkipDefaultTransaction: true})
 	for _, quotaData := range cache {
+		quotaDataSaving[quotaData] = struct{}{}
+	}
+	CacheQuotaDataLock.Unlock()
+	var kept, lost atomic.Int64
+	// 停机时已经记过日志的不再放回
+	keep := func(quotaData *QuotaData) {
+		kept.Add(1)
+		CacheQuotaDataLock.Lock()
+		defer CacheQuotaDataLock.Unlock()
+		if _, saving := quotaDataSaving[quotaData]; saving {
+			delete(quotaDataSaving, quotaData)
+			logQuotaDataCache(quotaData)
+		}
+	}
+	finish := func(quotaData *QuotaData) {
+		CacheQuotaDataLock.Lock()
+		defer CacheQuotaDataLock.Unlock()
+		delete(quotaDataSaving, quotaData)
+	}
+	untried, err := writeEach(slices.Collect(maps.Values(cache)), func(db *gorm.DB, quotaData *QuotaData) error {
 		found, err := increaseQuotaData(db, quotaData)
 		if err != nil || found {
-			continue
+			return err
 		}
-		db.Table("quota_data").Create(quotaData)
+		return db.Table("quota_data").Create(quotaData).Error
+	}, func(quotaData *QuotaData, err error) {
+		if err == nil {
+			finish(quotaData)
+			return
+		}
+		if !IsWriteResultUnknown(err) && quotaData.CreatedAt > common.GetTimestamp()-quotaDataKeepSeconds {
+			keep(quotaData)
+			return
+		}
+		lost.Add(1)
+		finish(quotaData)
+		quotaData.logLost(err)
+	})
+	for _, quotaData := range untried {
+		keep(quotaData)
 	}
-	common.SysLog(common.LogText("saved dashboard data, %d records", size))
+	if err != nil {
+		common.SysError(common.LogText("the database cannot be reached, dashboard data is kept for the next save: %v", err))
+	}
+	if kept.Load() > 0 || lost.Load() > 0 {
+		common.SysError(common.LogText("dashboard data: %d records are kept for the next save, %d were lost", kept.Load(), lost.Load()))
+	}
+	common.SysLog(common.LogText("saved dashboard data, %d records", int64(len(cache))-kept.Load()-lost.Load()))
+}
+
+// logLost 记下看板少了的一条。
+func (quotaData *QuotaData) logLost(err error) {
+	common.SysError(common.LogText("dashboard data: a record could not be saved, or its write got no answer, and is not written again: user %d, model %s, hour %d, requests %d, quota %d, tokens %d: %v",
+		quotaData.UserID, quotaData.ModelName, quotaData.CreatedAt, quotaData.Count, quotaData.Quota, quotaData.TokenUsed, err))
+}
+
+// logUnsavedQuotaData 在停机时把没有写进库的看板数据逐条记日志，并从内存里去掉。
+func logUnsavedQuotaData() {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	for _, quotaData := range CacheQuotaData {
+		quotaData.logLost(errStoppedBeforeSave)
+	}
+	for quotaData := range quotaDataSaving {
+		quotaData.logLost(errStoppedBeforeSave)
+	}
+	clear(CacheQuotaData)
+	clear(quotaDataSaving)
 }
 
 // increaseQuotaData 把 quotaData 加到同一个键的每一行上（一个键有多行时每行都加，

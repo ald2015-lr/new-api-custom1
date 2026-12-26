@@ -1,6 +1,7 @@
 package common
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,12 +33,10 @@ func InitRedisClient() (err error) {
 		SyncFrequency = 60
 	}
 	SysLog(LogText("Redis is enabled"))
-	opt, err := redis.ParseURL(os.Getenv("REDIS_CONN_STRING"))
-	if err != nil {
-		FatalLog(LogText("failed to parse Redis connection string: %s", err.Error()))
-	}
+	opt := ParseRedisOption()
 	opt.PoolSize = GetEnvOrDefault("REDIS_POOL_SIZE", 10)
 	RDB = redis.NewClient(opt)
+	RDB.AddHook(&redisPause{})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -53,10 +52,26 @@ func InitRedisClient() (err error) {
 	return err
 }
 
+// ParseRedisOption reads REDIS_CONN_STRING. What it does not set is kept
+// short, because a request waits for Redis: go-redis itself would wait 3
+// seconds, four times, for each of several calls. Redis is close to the
+// gateway and answers within milliseconds.
 func ParseRedisOption() *redis.Options {
 	opt, err := redis.ParseURL(os.Getenv("REDIS_CONN_STRING"))
 	if err != nil {
 		FatalLog(LogText("failed to parse Redis connection string: %s", err.Error()))
+	}
+	if opt.DialTimeout == 0 {
+		opt.DialTimeout = time.Second
+	}
+	if opt.ReadTimeout == 0 {
+		opt.ReadTimeout = time.Second
+		// With a read timeout of the operator, go-redis derives the two others.
+		opt.WriteTimeout = cmp.Or(opt.WriteTimeout, time.Second)
+		opt.PoolTimeout = cmp.Or(opt.PoolTimeout, 2*time.Second)
+	}
+	if opt.MaxRetries == 0 {
+		opt.MaxRetries = 1
 	}
 	return opt
 }
@@ -158,11 +173,13 @@ func RedisHSetObj(key string, obj any, expiration time.Duration) error {
 	return nil
 }
 
+// RedisHGetObj reads a cached object. Its callers read the database when it
+// fails.
 func RedisHGetObj(key string, obj any) error {
 	if DebugEnabled {
 		SysLog(LogText("Redis HGETALL: key=%s", key))
 	}
-	ctx := context.Background()
+	ctx := RedisWithFallback(context.Background())
 
 	result, err := RDB.HGetAll(ctx, key).Result()
 	if err != nil {

@@ -273,8 +273,9 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    net.JoinHostPort(host, port),
-		Handler: server,
+		Addr:        net.JoinHostPort(host, port),
+		Handler:     server,
+		ConnContext: service.KeepClientConn,
 	}
 	// Requests waiting for a NovelAI key are answered at once and never sent,
 	// while the generations already running finish.
@@ -295,23 +296,22 @@ func main() {
 	sig := <-quit
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
 
+	// 内存里攒着的用量（用户、令牌、渠道的额度，看板数据）马上写一次，等请求结束时
+	// 每 2 秒再写，最后再写一次：容器被强制结束时，最多丢最后几秒的，而不是全部
+	finishSaving := model.SaveUsageDuringShutdown()
+	waitForSystemTasks := service.StopSystemTasks()
+
 	// SSE streams may run for minutes; give them time to finish before forced exit
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		common.SysError(common.LogText("server forced to shutdown: %v", err))
-	}
-	// 批量更新在内存里攒着的额度变化（最多 BATCH_UPDATE_INTERVAL 秒）先写入数据库，
-	// 否则每次重启都会丢掉这段时间里用户、令牌和渠道的用量
-	if common.BatchUpdateEnabled {
-		common.SysLog(common.LogText("flushing batched quota updates before exit"))
-		model.FlushBatchUpdates()
-	}
-	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
-	if common.DataExportEnabled {
-		model.SaveQuotaDataCache()
-	}
+	service.DrainServer(srv, shutdownTimeout)
+	// What was cut off settles, and failed requests get their charge back. That
+	// and the last save share 25 seconds: the container is given 30 more than
+	// SHUTDOWN_TIMEOUT_SECONDS (deploy/docker-compose.yml).
+	deadline := time.Now().Add(25 * time.Second)
+	waitForSystemTasks(3 * time.Second)
+	service.WaitForBilling(15 * time.Second)
+	common.SysLog(common.LogText("flushing batched quota updates before exit"))
+	finishSaving(time.Until(deadline))
 	common.SysLog(common.LogText("server exited"))
 }
 

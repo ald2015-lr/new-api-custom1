@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/go-redis/redis/v8"
 	"github.com/samber/hot"
 )
@@ -30,6 +31,8 @@ type HybridCacheConfig[V any] struct {
 }
 
 // HybridCache is a small helper that uses Redis when enabled, otherwise falls back to in-memory hot cache.
+// Reads and writes of values fail at once while Redis does not answer (common.RedisWithFallback); a caller
+// treats that as a miss.
 type HybridCache[V any] struct {
 	ns Namespace
 
@@ -88,7 +91,7 @@ func (c *HybridCache[V]) Get(key string) (value V, found bool, err error) {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultRedisOpTimeout)
 		defer cancel()
 
-		raw, e := c.redis.Get(ctx, full).Result()
+		raw, e := c.redis.Get(common.RedisWithFallback(ctx), full).Result()
 		if e == nil {
 			v, decErr := c.redisCodec.Decode(raw)
 			if decErr != nil {
@@ -121,7 +124,7 @@ func (c *HybridCache[V]) SetWithTTL(key string, v V, ttl time.Duration) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), defaultRedisOpTimeout)
 		defer cancel()
-		return c.redis.Set(ctx, full, raw, ttl).Err()
+		return c.redis.Set(common.RedisWithFallback(ctx), full, raw, ttl).Err()
 	}
 
 	c.memCache().SetWithTTL(full, v, ttl)
@@ -149,7 +152,7 @@ func (c *HybridCache[V]) GetMany(ctx context.Context, keys []string) (map[string
 	}
 
 	if c.redisOn() {
-		values, err := c.redis.MGet(ctx, fullKeys...).Result()
+		values, err := c.redis.MGet(common.RedisWithFallback(ctx), fullKeys...).Result()
 		if err != nil {
 			return found, err
 		}
@@ -197,7 +200,7 @@ func (c *HybridCache[V]) SetManyWithTTL(ctx context.Context, values map[string]V
 		if queued == 0 {
 			return nil
 		}
-		_, err := pipe.Exec(ctx)
+		_, err := pipe.Exec(common.RedisWithFallback(ctx))
 		return err
 	}
 

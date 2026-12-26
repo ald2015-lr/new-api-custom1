@@ -17,6 +17,11 @@ var builtinBillingExpr = map[string]string{
 	"gpt-image-2":            `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`,
 	"gpt-image-2.5-sunburst": `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`,
 	"gpt-image-2.5-flare":    `tier("standard", p * 5 + cr * 1.25 + img * 8 + img_cr * 2 + c * 30)`,
+	// $0.60 per million text tokens and $12 per million audio tokens. ao are not the
+	// audio tokens of OpenAI: without a usage from the upstream the gateway counts
+	// 1000 per minute, and $15 per million of those is the $0.015 per minute that
+	// OpenAI states for the model. These are the rates of its legacy ratios.
+	"gpt-4o-mini-tts": `tier("standard", p * 0.6 + c * 12 + ao * 15)`,
 	// https://developers.openai.com/api/docs/models/gpt-6-astra
 	// https://developers.openai.com/api/docs/pricing (Standard, 2026-10-22):
 	// cc is the 30m cache write and cc12h the 12h write. The long-context

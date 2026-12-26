@@ -208,7 +208,9 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
+	writer := &streamResponseWriter{ResponseWriter: c.Writer}
+	c.Writer = writer
+	UseStreamWriteBudget(c, &writer.budget)
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {

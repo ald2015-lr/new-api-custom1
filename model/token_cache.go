@@ -83,7 +83,7 @@ func cacheInitToken(token Token) (int, error) {
 	readErr := common.RedisHGetObj(cacheKey, &existing)
 	if readErr != nil {
 		// Decoding stops at the first unreadable field, before CacheMAC.
-		existing.CacheMAC, _ = common.RDB.HGet(context.Background(), cacheKey, "CacheMAC").Result()
+		existing.CacheMAC, _ = common.RDB.HGet(common.RedisWithFallback(context.Background()), cacheKey, "CacheMAC").Result()
 	}
 	existing.Key = token.Key
 	existingMAC, macErr := existing.cacheMAC()
@@ -122,7 +122,7 @@ if exists == 1 then
 end
 return 1`
 
-	return common.RDB.Eval(context.Background(), script, []string{
+	return common.RDB.Eval(common.RedisWithFallback(context.Background()), script, []string{
 		cacheKey, getTokenCacheFenceKey(token.Key),
 	},
 		token.Id, token.UserId, token.Status, token.Name,

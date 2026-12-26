@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -123,8 +124,10 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 	}
 
 	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
-		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", err.Error()))
-		return false
+		logger.LogError(ctx, common.LogText("failed to charge violation fee: user %d, %d quota, token %d, result unknown: %t: %s", relayInfo.UserId, feeQuota, relayInfo.TokenId, model.IsWriteResultUnknown(err), err.Error()))
+		if !errors.As(err, new(tokenQuotaError)) {
+			return false
+		}
 	}
 
 	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)

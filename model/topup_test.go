@@ -221,8 +221,8 @@ func TestTopUpPromotionSettlement(t *testing.T) {
 			quota, err := GetUserQuota(userId, true)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantQuota, quota)
-			stored := GetTopUpByTradeNo(order.TradeNo)
-			require.NotNil(t, stored)
+			stored, err := GetTopUpByTradeNo(order.TradeNo)
+			require.NoError(t, err)
 			assert.Equal(t, common.TopUpStatusSuccess, stored.Status)
 			assert.Equal(t, tc.wantStatus, stored.PromotionStatus)
 			if tc.wantLogPart != "" {
@@ -244,8 +244,8 @@ func TestTopUpPromotionInvalidSnapshotStaysPending(t *testing.T) {
 
 	_, err := RechargeEpay(order.TradeNo, "", "127.0.0.1")
 	require.ErrorIs(t, err, ErrInvalidTopUpQuota)
-	stored := GetTopUpByTradeNo(order.TradeNo)
-	require.NotNil(t, stored)
+	stored, err := GetTopUpByTradeNo(order.TradeNo)
+	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusPending, stored.Status)
 	assert.Equal(t, TopUpPromotionStatusPending, stored.PromotionStatus)
 	quota, err := GetUserQuota(9201, true)
@@ -276,8 +276,11 @@ func TestOncePerUserPromotionAppliesOnce(t *testing.T) {
 	quota, err := GetUserQuota(userId, true)
 	require.NoError(t, err)
 	assert.Equal(t, 2*50_000_000+5_000_000, quota)
-	assert.Equal(t, TopUpPromotionStatusApplied, GetTopUpByTradeNo(second.TradeNo).PromotionStatus)
-	assert.Equal(t, TopUpPromotionStatusForfeitedUsed, GetTopUpByTradeNo(first.TradeNo).PromotionStatus)
+	for tradeNo, status := range map[string]string{second.TradeNo: TopUpPromotionStatusApplied, first.TradeNo: TopUpPromotionStatusForfeitedUsed} {
+		stored, err := GetTopUpByTradeNo(tradeNo)
+		require.NoError(t, err)
+		assert.Equal(t, status, stored.PromotionStatus)
+	}
 
 	history, err = GetTopUpPromotionHistory(userId)
 	require.NoError(t, err)

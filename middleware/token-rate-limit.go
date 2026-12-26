@@ -109,7 +109,7 @@ func redisSlidingWindowTake(ctx context.Context, key string, count int, window t
 	if common.RDB == nil {
 		return false, 0, errors.New("Redis client is not initialized")
 	}
-	values, err := common.RDB.Eval(context.WithoutCancel(ctx), redisSlidingWindowScript, []string{key}, count, window.Milliseconds()).Slice()
+	values, err := common.RDB.Eval(redisRateLimitContext(ctx), redisSlidingWindowScript, []string{key}, count, window.Milliseconds()).Slice()
 	if err != nil {
 		return false, 0, err
 	}

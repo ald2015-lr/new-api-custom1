@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -57,6 +58,35 @@ type ScheduledSystemTaskHandler interface {
 	Enabled() bool
 	Interval() time.Duration
 	NewPayload() any
+}
+
+// InterruptibleSystemTaskHandler is a SystemTaskHandler whose next run goes on
+// where an interrupted one ended. It ends when the server stops
+// (StopSystemTasks); the others keep running, and are found failed once their
+// lease is over.
+type InterruptibleSystemTaskHandler interface {
+	SystemTaskHandler
+	Interruptible()
+}
+
+var (
+	// systemTasksStop ends when the server stops: no task is claimed after that.
+	systemTasksStop, stopSystemTasks = context.WithCancelCause(context.Background())
+	// interruptibleTasks counts the running tasks that end with it.
+	interruptibleTasks atomic.Int64
+)
+
+// StopSystemTasks is called when the server is told to stop. The next start
+// takes seconds, but the lease of a task that is still running then lasts for a
+// minute, in which no task could be polled. wait returns when the interruptible
+// tasks have ended and given back their leases, after limit at the latest.
+func StopSystemTasks() (wait func(limit time.Duration)) {
+	stopSystemTasks(errors.New("the server is stopping"))
+	return func(limit time.Duration) {
+		for begin := time.Now(); interruptibleTasks.Load() > 0 && time.Since(begin) < limit; {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 var (
@@ -237,6 +267,9 @@ func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, e
 // and dispatches each claimed task in its own goroutine so a long-running
 // handler (e.g. channel test) never blocks another type (e.g. log cleanup).
 func runSystemTaskClaimPass(runnerID string) {
+	if systemTasksStop.Err() != nil {
+		return
+	}
 	handlers := registeredSystemTaskHandlers()
 	taskTypes := make([]string, 0, len(handlers))
 	for _, handler := range handlers {
@@ -263,8 +296,14 @@ func runSystemTaskClaimPass(runnerID string) {
 		}
 		dispatchHandler := handler
 		dispatchTask := claimedTask
+		ctx, ended := context.Background(), func() {}
+		if _, interruptible := handler.(InterruptibleSystemTaskHandler); interruptible {
+			interruptibleTasks.Add(1)
+			ctx, ended = systemTasksStop, func() { interruptibleTasks.Add(-1) }
+		}
 		gopool.Go(func() {
-			runWithLeaseHeartbeat(dispatchTask, runnerID, leaseEnd, func(ctx context.Context) {
+			defer ended()
+			runWithLeaseHeartbeat(ctx, dispatchTask, runnerID, leaseEnd, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})
 		})
@@ -320,8 +359,8 @@ func runSystemTaskScheduler() {
 // runWithLeaseHeartbeat renews the per-type lock while fn runs. The TTL is a
 // crash-detection window, not a task time limit: an arbitrarily long handler
 // stays alive as long as the lease, which ends at leaseEnd, is renewed in time.
-func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, leaseEnd time.Time, fn func(ctx context.Context)) {
-	ctx, cancel := context.WithCancelCause(context.Background())
+func runWithLeaseHeartbeat(parent context.Context, task *model.SystemTask, runnerID string, leaseEnd time.Time, fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	go func() {
 		err := keepSystemTaskLease(ctx, leaseEnd, func(ctx context.Context) error {

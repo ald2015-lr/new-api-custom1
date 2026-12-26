@@ -91,7 +91,12 @@ if ARGV[10] == '1' and not string.match(redis.call('HGET', KEYS[1], 'Quota') or 
 end
 redis.call('EXPIRE', KEYS[1], ARGV[12])
 return 1`
-	result, err := common.RDB.Eval(context.Background(), script,
+	ctx := context.Background()
+	if includeQuota {
+		// Filling the cache after a read. Publishing a change must not be left out.
+		ctx = common.RedisWithFallback(ctx)
+	}
+	result, err := common.RDB.Eval(ctx, script,
 		[]string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id)},
 		user.AuthVersion, user.Id, user.Group, user.Email, user.Status, user.Role,
 		user.Username, user.Setting, user.CacheSchema, includeQuotaArg, user.Quota, ttl,
@@ -110,7 +115,7 @@ func getUserAuthVersionFloor(userId int) (int64, error) {
 	if !common.RedisEnabled {
 		return 0, nil
 	}
-	values, err := common.RDB.MGet(context.Background(), getUserAuthFenceKey(userId), getUserAuthVersionKey(userId)).Result()
+	values, err := common.RDB.MGet(common.RedisWithFallback(context.Background()), getUserAuthFenceKey(userId), getUserAuthVersionKey(userId)).Result()
 	if err != nil {
 		return 0, err
 	}

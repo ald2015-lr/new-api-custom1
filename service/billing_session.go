@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // ---------------------------------------------------------------------------
@@ -55,6 +55,10 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		s.settled = true
 		return nil
 	}
+	defer startBillingWork(&billingWork{open: func() string {
+		return common.LogText("settlement of request %s: user %d, funding %s, charged so far %d, still to be charged %d (negative: to be given back), token %d",
+			s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), s.preConsumedQuota, delta, s.relayInfo.TokenId)
+	}})()
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
 		if err := s.funding.Settle(delta); err != nil {
@@ -62,7 +66,8 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 		s.fundingSettled = true
 	}
-	// 2) 调整令牌额度
+	// 2) 调整令牌额度。资金来源已提交，令牌调整失败只由调用方记录日志；
+	// 仍标记 settled 防止 Refund 误退资金
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
 		if delta > 0 {
@@ -70,23 +75,20 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		} else {
 			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
 		}
-		if tokenErr != nil {
-			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-			common.SysLog(common.LogText("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
-		}
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
-		if delta > 0 {
-			s.relayInfo.SubscriptionPostDelta += sub.settledToSubscription
-			s.relayInfo.SubscriptionWalletOverflow += sub.settledToWallet
-		} else {
-			s.relayInfo.SubscriptionPostDelta += int64(delta)
+		s.relayInfo.SubscriptionPostDelta += sub.settledToSubscription
+		s.relayInfo.SubscriptionWalletOverflow += sub.settledToWallet
+		for _, kept := range sub.keptAtSettlement {
+			s.logNotGivenBack(kept)
 		}
 	}
 	s.settled = true
-	return tokenErr
+	if tokenErr != nil {
+		return tokenQuotaError{tokenErr}
+	}
+	return nil
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
@@ -97,6 +99,10 @@ func (s *BillingSession) Refund(c *gin.Context) {
 		return
 	}
 	s.refunded = true
+	refundEnded := startBillingWork(&billingWork{open: func() string {
+		return common.LogText("refund of failed request %s: user %d, funding %s, %d to be given back, token %d: %d to be given back",
+			s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), s.preConsumedQuota, s.relayInfo.TokenId, s.tokenConsumed)
+	}})
 	s.mu.Unlock()
 
 	logger.LogInfo(c, common.LogText("user %d request failed, refunding the pre-consumed quota (token_quota=%s, funding=%s)",
@@ -106,31 +112,57 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	))
 
 	// 复制需要的值到闭包中
+	userId := s.relayInfo.UserId
 	tokenId := s.relayInfo.TokenId
 	tokenKey := s.relayInfo.TokenKey
 	isPlayground := s.relayInfo.IsPlayground
 	tokenConsumed := s.tokenConsumed
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
+	requestId := s.relayInfo.RequestId
+	reserved := s.preConsumedQuota - s.extraReserved
 	funding := s.funding
+	if funding.Source() == BillingSourceWallet {
+		reserved = s.preConsumedQuota // the wallet gives back both parts at once
+	}
+	logFailure := func(part string, amount int, err error) {
+		common.SysError(common.LogText("refund of failed request %s not made: user %d, %s, %d quota, subscription %d, token %d, result unknown: %t: %s",
+			requestId, userId, part, amount, subscriptionId, tokenId, model.IsWriteResultUnknown(err), err.Error()))
+	}
 
 	gopool.Go(func() {
+		defer refundEnded()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
-			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
+			logFailure(funding.Source(), reserved, err)
 		}
-		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
-				common.SysLog(common.LogText("error refunding subscription extra reserved quota: %s", err.Error()))
+		if sub, ok := funding.(*SubscriptionFunding); ok && extraReserved > 0 && subscriptionId > 0 {
+			for _, kept := range sub.giveBack(int64(extraReserved)) {
+				logFailure(kept.payer, int(kept.amount), kept.err)
 			}
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
 			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
-				common.SysLog(common.LogText("error refunding token quota: %s", err.Error()))
+				logFailure("token", tokenConsumed, err)
 			}
 		}
 	})
+}
+
+// openCharge describes for the operator what is wrong when the process exits
+// while the request is still running: "" when nothing is, or when a reservation,
+// a settlement or a refund, which speak for themselves, is running.
+func (s *BillingSession) openCharge() string {
+	if !s.mu.TryLock() {
+		return ""
+	}
+	defer s.mu.Unlock()
+	if s.settled || s.refunded {
+		return ""
+	}
+	return common.LogText("request %s did not end: user %d, funding %s, %d charged in advance is neither settled nor given back, token %d",
+		s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), s.preConsumedQuota, s.relayInfo.TokenId)
 }
 
 // NeedsRefund 返回是否存在需要退还的预扣状态。
@@ -185,11 +217,15 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 	if delta <= 0 {
 		return nil
 	}
+	defer s.startReservation(delta)()
 
-	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
+	// Nobody may know whether an amount was reserved. For answers that are out it
+	// counts as reserved, because the settlement would charge it again. A request
+	// that was not sent yet is refused, and its refund leaves the amount out.
+	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil && !(s.logUnknownReserve(s.funding.Source(), delta, err) && s.answersAreOut()) {
 		return err
 	}
-	if err := s.reserveToken(delta); err != nil {
+	if err := s.reserveToken(delta); err != nil && !(s.logUnknownReserve("token", delta, err) && s.answersAreOut()) {
 		s.rollbackFundingReserve(delta)
 		return err
 	}
@@ -202,6 +238,33 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 	}
 	s.syncRelayInfo()
 	return nil
+}
+
+// startReservation makes the exit of the process wait until ended is called, and
+// name the reservation of amount when it takes too long.
+func (s *BillingSession) startReservation(amount int) (ended func()) {
+	charged := s.preConsumedQuota
+	return startBillingWork(&billingWork{open: func() string {
+		return common.LogText("reservation for request %s: user %d, funding %s, charged so far %d, now being charged %d, token %d",
+			s.relayInfo.RequestId, s.relayInfo.UserId, s.funding.Source(), charged, amount, s.relayInfo.TokenId)
+	}})
+}
+
+// answersAreOut reports whether what is reserved pays for answers the client has
+// got already: a Realtime session is charged answer by answer.
+func (s *BillingSession) answersAreOut() bool {
+	return s.relayInfo.RelayFormat == types.RelayFormatOpenAIRealtime
+}
+
+// logUnknownReserve logs a reservation whose COMMIT got no answer, and reports
+// whether err is about one.
+func (s *BillingSession) logUnknownReserve(part string, amount int, err error) bool {
+	if !model.IsWriteResultUnknown(err) {
+		return false
+	}
+	common.SysError(common.LogText("the connection was lost while %d quota was reserved for request %s, it is not known whether it was charged, please check: user %d, %s, subscription %d, token %d: %s",
+		amount, s.relayInfo.RequestId, s.relayInfo.UserId, part, s.relayInfo.SubscriptionId, s.relayInfo.TokenId, err.Error()))
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +287,9 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 
 	// ---- 1) 预扣令牌额度 ----
 	if effectiveQuota > 0 {
+		defer s.startReservation(effectiveQuota)()
 		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
+			s.logUnknownReserve("token", effectiveQuota, err)
 			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 		s.tokenConsumed = effectiveQuota
@@ -232,6 +297,9 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 
 	// ---- 2) 预扣资金来源 ----
 	if err := s.funding.PreConsume(effectiveQuota); err != nil {
+		if s.funding.Source() == BillingSourceWallet {
+			s.logUnknownReserve(BillingSourceWallet, effectiveQuota, err) // a subscription finds out by itself
+		}
 		// 预扣费失败，回滚令牌额度
 		if s.tokenConsumed > 0 && !s.relayInfo.IsPlayground {
 			if rollbackErr := model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, s.tokenConsumed); rollbackErr != nil {
@@ -240,7 +308,6 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 			}
 			s.tokenConsumed = 0
 		}
-		// TODO: model 层应定义哨兵错误（如 ErrNoActiveSubscription），用 errors.Is 替代字符串匹配
 		if errors.Is(err, ErrInsufficientWalletQuota) {
 			userQuota, quotaErr := model.GetUserQuota(s.relayInfo.UserId, false)
 			if quotaErr != nil {
@@ -251,12 +318,11 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "no active subscription") || strings.Contains(errMsg, "subscription quota insufficient") {
+		if errors.Is(err, model.ErrNoActiveSubscription) || errors.Is(err, model.ErrSubscriptionQuotaInsufficient) {
 			// Localized like upstream, but still unwrapping to the subscription
 			// cause for the wallet-fallback message below.
 			return types.NewErrorWithStatusCode(&localizedCauseError{
-				message: i18n.T(c, i18n.MsgQuotaSubscriptionInsufficient, map[string]any{"Error": errMsg}),
+				message: i18n.T(c, i18n.MsgQuotaSubscriptionInsufficient, map[string]any{"Error": err.Error()}),
 				cause:   err,
 			}, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
@@ -295,7 +361,17 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 		funding.consumed += delta
 		return nil
 	case *SubscriptionFunding:
-		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, int64(delta)); err != nil {
+		err := model.RepeatFailedWrite(func() error {
+			return model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, int64(delta))
+		})
+		if errors.Is(err, model.ErrSubscriptionTotalExceeded) && s.answersAreOut() {
+			err = s.reserveWithOverflow(funding, delta)
+		}
+		if err != nil {
+			if !errors.Is(err, model.ErrSubscriptionTotalExceeded) && !errors.Is(err, ErrInsufficientWalletQuota) && !errors.Is(err, gorm.ErrRecordNotFound) {
+				// 数据库出错不等于额度不足
+				return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+			}
 			return types.NewErrorWithStatusCode(
 				errors.New(i18n.Translate(s.lang, i18n.MsgQuotaSubscriptionInsufficient, map[string]any{"Error": err.Error()})),
 				types.ErrorCodeInsufficientUserQuota,
@@ -310,19 +386,63 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 	}
 }
 
+// reserveWithOverflow reserves delta for answers that are out when the
+// subscription has no room for all of it: what is left of the subscription and,
+// when its plan allows that, the rest from the wallet, which has to cover it. Each
+// of the two is a charge of its own: when only its result is unknown, it counts as
+// reserved and the log names it with its payer. An error means that nothing is
+// reserved.
+func (s *BillingSession) reserveWithOverflow(funding *SubscriptionFunding, delta int) error {
+	allowed, err := model.UserActiveSubscriptionsAllowWalletOverflow(funding.userId)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return model.ErrSubscriptionTotalExceeded
+	}
+	var charged int64
+	err = model.RepeatFailedWrite(func() (err error) {
+		charged, err = model.ConsumeUserSubscriptionUpTo(funding.subscriptionId, int64(delta))
+		return err
+	})
+	if err != nil && !s.logUnknownReserve(BillingSourceSubscription, int(charged), err) {
+		return err
+	}
+	overflow := delta - int(charged)
+	reserved, err := model.TryReserveUserQuota(funding.userId, overflow)
+	if reserved || s.logUnknownReserve(BillingSourceWallet, overflow, err) {
+		funding.reservedFromWallet += int64(overflow)
+		return nil
+	}
+	if charged > 0 {
+		if returnErr := returnSubscriptionQuota(funding.subscriptionId, charged); returnErr != nil {
+			s.logNotGivenBack(unreturnedQuota{BillingSourceSubscription, charged, returnErr})
+		}
+	}
+	if err == nil {
+		err = ErrInsufficientWalletQuota
+	}
+	return err
+}
+
 func (s *BillingSession) rollbackFundingReserve(delta int) {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
 		if err := model.RefundUserQuota(funding.userId, delta, funding.chargedAt); err != nil {
-			common.SysLog(common.LogText("error rolling back wallet funding reserve: %s", err.Error()))
-		} else {
-			funding.consumed -= delta
+			s.logNotGivenBack(unreturnedQuota{BillingSourceWallet, int64(delta), err})
+			return
 		}
+		funding.consumed -= delta
 	case *SubscriptionFunding:
-		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, -int64(delta)); err != nil {
-			common.SysLog(common.LogText("error rolling back subscription funding reserve: %s", err.Error()))
+		for _, kept := range funding.giveBack(int64(delta)) {
+			s.logNotGivenBack(kept)
 		}
 	}
+}
+
+func (s *BillingSession) logNotGivenBack(kept unreturnedQuota) {
+	common.SysError(common.LogText("reserved quota was not given back: user %d, %s, %d quota, subscription %d, request %s, result unknown: %t: %s",
+		s.relayInfo.UserId, kept.payer, kept.amount, s.relayInfo.SubscriptionId, s.relayInfo.RequestId, model.IsWriteResultUnknown(kept.err), kept.err.Error()))
 }
 
 func (s *BillingSession) reserveToken(delta int) error {
@@ -379,11 +499,12 @@ func (s *BillingSession) syncRelayInfo() {
 
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
 		info.SubscriptionId = sub.subscriptionId
-		info.SubscriptionPreConsumed = sub.preConsumed + int64(s.extraReserved)
+		extraReserved := int64(s.extraReserved) - sub.reservedFromWallet
+		info.SubscriptionPreConsumed = sub.preConsumed + extraReserved
 		info.SubscriptionPostDelta = 0
-		info.SubscriptionWalletOverflow = 0
+		info.SubscriptionWalletOverflow = sub.reservedFromWallet
 		info.SubscriptionAmountTotal = sub.AmountTotal
-		info.SubscriptionAmountUsedAfterPreConsume = sub.AmountUsedAfter + int64(s.extraReserved)
+		info.SubscriptionAmountUsedAfterPreConsume = sub.AmountUsedAfter + extraReserved
 		info.SubscriptionPlanId = sub.PlanId
 		info.SubscriptionPlanTitle = sub.PlanTitle
 	} else {
@@ -449,6 +570,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				userId:    relayInfo.UserId,
 				modelName: relayInfo.GetBillingModelName(),
 				amount:    subConsume,
+				chargedAt: model.BillingChargedAt(relayInfo.StartTime),
 			},
 		}
 		// 必须传 subConsume 而非 preConsumedQuota，保证 SubscriptionFunding.amount、
@@ -481,7 +603,20 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			return nil, types.NewError(subCheckErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 		}
 		if !hasSub {
-			return tryWallet()
+			session, apiErr := tryWallet()
+			if apiErr == nil || apiErr.GetErrorCode() != types.ErrorCodeInsufficientUserQuota {
+				return session, apiErr
+			}
+			// The answer above can be from memory, from before another server
+			// sold or assigned a subscription: the database decides before the
+			// request is refused.
+			hasSub, subCheckErr = model.QueryActiveUserSubscription(relayInfo.UserId)
+			if subCheckErr != nil {
+				return nil, types.NewError(subCheckErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+			}
+			if !hasSub {
+				return nil, apiErr
+			}
 		}
 		session, apiErr := trySubscription()
 		if apiErr != nil {

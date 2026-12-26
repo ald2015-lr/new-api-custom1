@@ -2,6 +2,7 @@ package controller
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
@@ -74,6 +76,9 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 }
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
+	// Registered before everything else so that it runs after the settlement,
+	// the logs and the report hooks.
+	defer helper.RenewStreamWriteDeadline(c)
 
 	requestId := c.GetString(common.RequestIdKey)
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
@@ -96,7 +101,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	var relayInfo *relaycommon.RelayInfo
 	var ingressRecord []relaycommon.RequestPluginRecord
-	// Registered first so that it runs last: the request plugins' report
+	// Registered early so that it runs late: the request plugins' report
 	// hooks receive the request once the client has the whole response and
 	// the request has settled.
 	defer func() {
@@ -1008,6 +1013,9 @@ func executeTaskSubmissionWith(
 		}
 		if immediate.Status == model.TaskStatusFailure {
 			task.FailReason = immediate.Reason
+			// It costs nothing, but the settlement that gives back what is
+			// reserved for it may fail (settleSubmittedTask).
+			task.PrivateData.RefundDue = true
 		}
 		if immediate.Url != "" {
 			task.PrivateData.ResultURL = immediate.Url
@@ -1031,16 +1039,21 @@ func executeTaskSubmissionWith(
 	if insertErr := task.InsertWithContext(c.Request.Context(), insertOmits...); insertErr != nil {
 		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
 		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
-		diagnostics.failed("insert", "database_error", taskErr, false)
 		// The client of a relayed event stream already holds the vendor's
 		// work, so it is settled and logged without a task row.
 		if c.Writer.Written() {
-			if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-				common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
-				return nil, taskErr
-			}
+			relayInfo.PriceData.Quota = service.SettleRequest(c, relayInfo, result.Quota)
 			service.LogTaskConsumption(c, relayInfo, task)
+		} else if model.IsWriteResultUnknown(insertErr) {
+			taskErr = service.TaskErrorWrapperLocal(fmt.Errorf("the database did not confirm the task; query task %s before submitting again", task.TaskID), "task_insert_failed", http.StatusInternalServerError)
+			// A stored task goes on and is refunded when it fails, so the
+			// reservation is not given back before the database tells.
+			durable = true
+			background := c.Copy()
+			background.Request = c.Request.WithContext(context.WithoutCancel(c.Request.Context()))
+			gopool.Go(func() { settleUnconfirmedTask(background, relayInfo, task, insertErr) })
 		}
+		diagnostics.failed("insert", "database_error", taskErr, false)
 		return nil, taskErr
 	}
 	durable = true
@@ -1053,12 +1066,10 @@ func executeTaskSubmissionWith(
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
-	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
-		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
-		diagnostics.failed("settle", "billing_error", taskErr, true)
-		return nil, taskErr
-	}
+	// The upstream works on the task now. A settlement that fails is logged for
+	// the administrator; an error answer would only make the client submit, and
+	// pay for, the task a second time.
+	settleSubmittedTask(c, relayInfo, task)
 	perfmetrics.RecordImmediateTaskResult(relayInfo, result.Immediate)
 	if task.Status != model.TaskStatusFailure {
 		service.MarkRequestPolicySuccess(c, nil)
@@ -1069,6 +1080,44 @@ func executeTaskSubmissionWith(
 	diagnostics.complete(task, result.Quota)
 
 	return &taskSubmissionOutcome{Result: result, Task: task, RelayInfo: relayInfo}, nil
+}
+
+// settleSubmittedTask charges a stored task and puts on it what was charged.
+func settleSubmittedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, task *model.Task) {
+	charged := service.SettleRequest(c, relayInfo, task.Quota)
+	if charged == task.Quota {
+		return
+	}
+	relayInfo.PriceData.Quota = charged
+	if err := task.RecordCharge(charged); err != nil {
+		common.SysError(common.LogText("task %s of user %d was charged %d quota, which could not be stored on it: %s", task.TaskID, task.UserId, charged, err.Error()))
+	}
+}
+
+// settleUnconfirmedTask waits until the database tells whether the INSERT of a
+// submitted task that got no answer, insertErr, went through. The task is then
+// settled like any other, or its reservation given back. c is a copy: the client
+// has its answer.
+func settleUnconfirmedTask(c *gin.Context, relayInfo *relaycommon.RelayInfo, task *model.Task, insertErr error) {
+	reserved := 0
+	if relayInfo.Billing != nil {
+		reserved = relayInfo.Billing.GetPreConsumedQuota()
+	}
+	requestId := c.GetString(common.RequestIdKey)
+	logger.LogError(c, common.LogText("request %s: the database did not confirm task %s, user %d keeps %d quota reserved until it tells whether the task was stored", requestId, task.TaskID, task.UserId, reserved))
+	switch err := task.AwaitInsertResult(insertErr); {
+	case err == nil:
+		logger.LogInfo(c, common.LogText("task %s was stored after all and is settled", task.TaskID))
+		settleSubmittedTask(c, relayInfo, task)
+		service.LogTaskConsumption(c, relayInfo, task)
+	case model.IsWriteResultUnknown(err):
+		logger.LogError(c, common.LogText("request %s: the database still does not tell whether task %s was stored, %d quota of user %d stay reserved; give them back if the task does not exist: %s", requestId, task.TaskID, reserved, task.UserId, err.Error()))
+	default:
+		logger.LogInfo(c, common.LogText("task %s was not stored, its reservation is given back", task.TaskID))
+		if relayInfo.Billing != nil {
+			relayInfo.Billing.Refund(c)
+		}
+	}
 }
 
 func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {

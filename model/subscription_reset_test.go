@@ -1,11 +1,15 @@
 package model
 
 import (
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -334,4 +338,287 @@ func TestUserActiveSubscriptionsAllowWalletOverflowFollowsLivePlan(t *testing.T)
 	got, err = UserActiveSubscriptionsAllowWalletOverflow(userId)
 	require.NoError(t, err)
 	assert.False(t, got)
+}
+
+// seedUsageSubscriptions creates a plan and two active subscriptions of user 1:
+// subscription 11 ends first and has total 1000, 12 has total 500.
+func seedUsageSubscriptions(t *testing.T, resetPeriod string) *SubscriptionPlan {
+	t.Helper()
+	plan := &SubscriptionPlan{Id: 5, Title: "Usage", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 1000, QuotaResetPeriod: resetPeriod}
+	seedSubscriptionResetPlan(t, plan)
+	InvalidateSubscriptionPlanCache(plan.Id)
+	now := GetDBTimestamp()
+	seedSubscriptionResetSub(t, &UserSubscription{Id: 11, UserId: 1, PlanId: plan.Id, AmountTotal: 1000, StartTime: now - 60, EndTime: now + 86400, Status: "active", LastResetTime: now - 60, NextResetTime: now + 3600})
+	seedSubscriptionResetSub(t, &UserSubscription{Id: 12, UserId: 1, PlanId: plan.Id, AmountTotal: 500, StartTime: now - 60, EndTime: now + 2*86400, Status: "active", LastResetTime: now - 60, NextResetTime: now + 3600})
+	t.Cleanup(func() { forgetActiveSubscriptions(1) })
+	return plan
+}
+
+func usedOf(t *testing.T, id int) int64 {
+	t.Helper()
+	return getSubscriptionResetSub(t, id).AmountUsed
+}
+
+// The charge before a request and its settlement stay within the totals, fill
+// the subscription that ends first, and count once, with many requests of one
+// subscriber at a time; a plan reset touches exactly the active subscriptions.
+func TestSubscriptionUsageDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useUsageDB(t, dialect)
+			plan := seedUsageSubscriptions(t, SubscriptionResetDaily)
+
+			const requests, amount = 20, int64(100)
+			var charged, refused sync.Map
+			var wg sync.WaitGroup
+			for i := range requests {
+				wg.Go(func() {
+					result, err := PreConsumeUserSubscription(fmt.Sprintf("parallel-%d", i), 1, "m", 0, amount)
+					if err != nil {
+						refused.Store(i, err)
+						return
+					}
+					charged.Store(i, result.UserSubscriptionId)
+				})
+			}
+			wg.Wait()
+			perSubscription := map[int]int{}
+			charged.Range(func(_, id any) bool { perSubscription[id.(int)]++; return true })
+			assert.Equal(t, map[int]int{11: 10, 12: 5}, perSubscription)
+			refused.Range(func(_, err any) bool {
+				assert.ErrorIs(t, err.(error), ErrSubscriptionQuotaInsufficient)
+				return true
+			})
+			assert.Equal(t, [2]int64{1000, 500}, [2]int64{usedOf(t, 11), usedOf(t, 12)})
+			var records int64
+			require.NoError(t, DB.Model(&SubscriptionPreConsumeRecord{}).Count(&records).Error)
+			assert.EqualValues(t, 15, records)
+
+			// Asking again for a charged request returns its charge.
+			charged.Range(func(i, id any) bool {
+				again, err := PreConsumeUserSubscription(fmt.Sprintf("parallel-%d", i), 1, "m", 0, amount)
+				require.NoError(t, err)
+				assert.Equal(t, id, again.UserSubscriptionId)
+				assert.Equal(t, amount, again.PreConsumed)
+				return false
+			})
+			assert.Equal(t, [2]int64{1000, 500}, [2]int64{usedOf(t, 11), usedOf(t, 12)})
+
+			// Settlement: a refund, all of an amount, the part that fits, nothing.
+			require.NoError(t, PostConsumeUserSubscriptionDelta(12, -300))
+			applied, err := ConsumeUserSubscriptionUpTo(12, 200)
+			require.NoError(t, err)
+			assert.EqualValues(t, 200, applied)
+			applied, err = ConsumeUserSubscriptionUpTo(12, 250)
+			require.NoError(t, err)
+			assert.EqualValues(t, 100, applied)
+			applied, err = ConsumeUserSubscriptionUpTo(12, 1)
+			require.NoError(t, err)
+			assert.Zero(t, applied)
+			assert.ErrorIs(t, PostConsumeUserSubscriptionDelta(12, 1), ErrSubscriptionTotalExceeded)
+			require.NoError(t, PostConsumeUserSubscriptionDelta(12, -900))
+			assert.Zero(t, usedOf(t, 12), "a refund stops at 0")
+
+			// The new day of subscription 11 has come: the charge starts it.
+			now := GetDBTimestamp()
+			require.NoError(t, DB.Model(&UserSubscription{}).Where("id = 11").Updates(map[string]any{"last_reset_time": now - 2*86400, "next_reset_time": now - 1}).Error)
+			result, err := PreConsumeUserSubscription("new-day", 1, "m", 0, amount)
+			require.NoError(t, err)
+			assert.Equal(t, SubscriptionPreConsumeResult{UserSubscriptionId: 11, PreConsumed: 100, AmountTotal: 1000, AmountUsedAfter: 100, PlanId: plan.Id, PlanTitle: "Usage"}, *result)
+			started := getSubscriptionResetSub(t, 11)
+			assert.EqualValues(t, 100, started.AmountUsed)
+			assert.Greater(t, started.NextResetTime, now)
+
+			// A plan reset: 13 ends before the next day, 14 has ended, 15 is another plan's.
+			nextDay := calcNextResetTime(time.Unix(now, 0), plan, 0)
+			seedSubscriptionResetSub(t, &UserSubscription{Id: 13, UserId: 2, PlanId: plan.Id, AmountUsed: 7, EndTime: max(now+30, nextDay-1), Status: "active", LastResetTime: 1, NextResetTime: 1})
+			seedSubscriptionResetSub(t, &UserSubscription{Id: 14, UserId: 3, PlanId: plan.Id, AmountUsed: 7, EndTime: now - 1, Status: "active"})
+			seedSubscriptionResetSub(t, &UserSubscription{Id: 15, UserId: 4, PlanId: 6, AmountUsed: 7, EndTime: now + 86400, Status: "active"})
+			kept := getSubscriptionResetSub(t, 11).NextResetTime
+			reset, err := AdminResetPlanSubscriptions(plan.Id, false)
+			require.NoError(t, err)
+			assert.Equal(t, [2]int{3, 2}, [2]int{reset.ResetCount, reset.UserCount})
+			assert.Equal(t, []int{1, 2}, reset.AffectedUserIds)
+			assert.Equal(t, [5]int64{0, 0, 0, 7, 7}, [5]int64{usedOf(t, 11), usedOf(t, 12), usedOf(t, 13), usedOf(t, 14), usedOf(t, 15)})
+			assert.Equal(t, kept, getSubscriptionResetSub(t, 11).NextResetTime, "the period stays")
+			_, err = AdminResetPlanSubscriptions(plan.Id, true)
+			require.NoError(t, err)
+			renewed, ending := getSubscriptionResetSub(t, 12), getSubscriptionResetSub(t, 13)
+			assert.InDelta(t, nextDay, renewed.NextResetTime, 86400)
+			assert.InDelta(t, now, renewed.LastResetTime, 60)
+			if ending.EndTime < nextDay {
+				assert.Equal(t, [2]int64{0, 0}, [2]int64{ending.LastResetTime, ending.NextResetTime}, "no reset after the end")
+			}
+		})
+	}
+}
+
+// The subscription is read before the transaction, whose last statement before
+// COMMIT takes the only lock on its row. The settlement has nothing else in its
+// transaction, which only tells whether a lost connection leaves the result open.
+func TestSubscriptionChargeLocksTheRowLast(t *testing.T) {
+	faults := useFaultyDB(t)
+	seedUsageSubscriptions(t, SubscriptionResetNever)
+	faults.set(nil)
+	_, err := PreConsumeUserSubscription("order", 1, "m", 0, 100)
+	require.NoError(t, err)
+	statements := func() (verbs []string) {
+		for _, step := range faults.ran("") {
+			verb, _, _ := strings.Cut(step, " ")
+			if table := strings.Split(step, "`"); len(table) > 1 {
+				verb += " " + table[1]
+			}
+			verbs = append(verbs, verb)
+		}
+		return verbs
+	}
+	verbs := statements()
+	assert.Equal(t, []string{"begin", "INSERT subscription_pre_consume_records", "UPDATE user_subscriptions", "commit"}, verbs[len(verbs)-4:])
+	for _, verb := range verbs[:len(verbs)-4] {
+		assert.True(t, strings.HasPrefix(verb, "SELECT"), verb)
+	}
+	faults.set(nil)
+	_, err = ConsumeUserSubscriptionUpTo(11, 50)
+	require.NoError(t, err)
+	require.NoError(t, PostConsumeUserSubscriptionDelta(11, -20))
+	charge := []string{"begin", "UPDATE user_subscriptions", "commit"}
+	assert.Equal(t, slices.Concat(charge, charge), statements())
+	assert.EqualValues(t, 130, usedOf(t, 11))
+}
+
+// A database error is never "no active subscription", and a request is charged
+// once whichever answer gets lost.
+func TestPreConsumeUserSubscriptionFailures(t *testing.T) {
+	previousPauses := unknownPreConsumePauses
+	unknownPreConsumePauses = []time.Duration{0}
+	t.Cleanup(func() { unknownPreConsumePauses = previousPauses })
+	const readSubscriptions, chargeRow = "SELECT user_subscriptions.*", "UPDATE `user_subscriptions`"
+	always := func(part string, lostAnswer bool, err error) func(string, bool) error {
+		return func(step string, done bool) error {
+			if done == lostAnswer && strings.Contains(step, part) {
+				return err
+			}
+			return nil
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		fault   func(string, bool) error
+		wantErr error
+	}{
+		{name: "deadlock", fault: failOnce(chargeRow, false, &mysql.MySQLError{Number: 1213})},
+		{name: "connection lost while reading", fault: failOnce(readSubscriptions, false, mysql.ErrInvalidConn)},
+		{name: "connection lost before COMMIT", fault: failOnce("commit", false, mysql.ErrInvalidConn)},
+		{name: "answer to COMMIT lost", fault: failOnce("commit", true, mysql.ErrInvalidConn)},
+		{name: "lock wait timeout while reading", fault: always(readSubscriptions, false, &mysql.MySQLError{Number: 1205}), wantErr: &mysql.MySQLError{Number: 1205}},
+		{name: "every connection lost while reading", fault: always(readSubscriptions, false, mysql.ErrInvalidConn), wantErr: mysql.ErrInvalidConn},
+		{name: "no answer to any COMMIT", fault: always("commit", false, mysql.ErrInvalidConn), wantErr: mysql.ErrInvalidConn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faults := useFaultyDB(t)
+			seedUsageSubscriptions(t, SubscriptionResetNever)
+			faults.set(tc.fault)
+			result, err := PreConsumeUserSubscription("request", 1, "m", 0, 100)
+			faults.set(nil)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.NotErrorIs(t, err, ErrNoActiveSubscription)
+				assert.NotErrorIs(t, err, ErrSubscriptionQuotaInsufficient)
+				assert.Zero(t, usedOf(t, 11))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 11, result.UserSubscriptionId)
+			assert.EqualValues(t, 100, result.PreConsumed)
+			assert.EqualValues(t, 100, usedOf(t, 11))
+		})
+	}
+
+	// The charge arrived, its answers did not, and the request failed.
+	faults := useFaultyDB(t)
+	seedUsageSubscriptions(t, SubscriptionResetNever)
+	chargeWithoutAnswer := func(requestId string) {
+		t.Helper()
+		committed := false
+		faults.set(func(step string, done bool) error {
+			if committed || step == "commit" && done {
+				committed = true
+				return mysql.ErrInvalidConn
+			}
+			return nil
+		})
+		_, err := PreConsumeUserSubscription(requestId, 1, "m", 0, 100)
+		faults.set(nil)
+		require.ErrorIs(t, err, mysql.ErrInvalidConn)
+		require.EqualValues(t, 100, usedOf(t, 11))
+	}
+	unknownPreConsumePauses = []time.Duration{50 * time.Millisecond}
+	chargeWithoutAnswer("later")
+	require.Eventually(t, func() bool { return usedOf(t, 11) == 0 }, 10*time.Second, 5*time.Millisecond, "the charge of a failed request was not given back")
+
+	// The server stops before the next look: it looks at once, and logs a
+	// charge that it cannot tell anything about yet.
+	require.Eventually(t, func() bool { return len(openUnknownPreConsumes()) == 0 }, 10*time.Second, time.Millisecond)
+	unknownPreConsumePauses = []time.Duration{time.Hour}
+	chargeWithoutAnswer("at-exit")
+	unknownPreConsumesMu.Lock()
+	unknownPreConsumes["at-exit"].since = time.Now().Add(-time.Hour)
+	unknownPreConsumesMu.Unlock()
+	<-SaveUsageDuringShutdown()(10 * time.Second)
+	assert.Zero(t, usedOf(t, 11))
+	chargeWithoutAnswer("too-late")
+	logs := captureSystemLog(t, func() { <-SaveUsageDuringShutdown()(time.Millisecond) })
+	assert.Contains(t, logs, "cannot find out whether request too-late of user 1 was charged 100 to a subscription, please check")
+	assert.Empty(t, openUnknownPreConsumes())
+}
+
+// The answer whether a user has a subscription needs no database while it is
+// fresh, and this node forgets it when it changes a subscription of the user.
+func TestHasActiveUserSubscriptionCache(t *testing.T) {
+	faults := useFaultyDB(t)
+	require.NoError(t, DB.Create(&User{Id: 1, Username: "sub-cache", AffCode: "subcache"}).Error)
+	plan := &SubscriptionPlan{Id: 5, Title: "Cache", DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 1000}
+	seedSubscriptionResetPlan(t, plan)
+	forgetActiveSubscriptions(1)
+	t.Cleanup(func() { forgetActiveSubscriptions(1) })
+	has := func(wantQueries int) bool {
+		t.Helper()
+		faults.set(nil)
+		active, err := HasActiveUserSubscription(1)
+		require.NoError(t, err)
+		assert.Len(t, faults.ran("user_subscriptions"), wantQueries)
+		return active
+	}
+	assert.False(t, has(1))
+	assert.False(t, has(0))
+	_, err := AdminBindSubscription(1, plan.Id, "")
+	require.NoError(t, err)
+	assert.True(t, has(1), "assigned on this node")
+	assert.True(t, has(0))
+	var sub UserSubscription
+	require.NoError(t, DB.First(&sub).Error)
+	_, err = AdminInvalidateUserSubscription(sub.Id)
+	require.NoError(t, err)
+	assert.False(t, has(1), "cancelled on this node")
+
+	// An answer never outlives the nearest end of a subscription.
+	require.NoError(t, DB.Create(&UserSubscription{UserId: 1, PlanId: plan.Id, Status: "active", EndTime: time.Now().Unix() + 2}).Error)
+	forgetActiveSubscriptions(1)
+	assert.True(t, has(1))
+	known, found, _ := activeSubscriptions().Get(1)
+	require.True(t, found)
+	assert.LessOrEqual(t, known.validUntil.Unix(), time.Now().Unix()+2)
+
+	// The answer of a query that started before a change is not kept.
+	known.validUntil = time.Now()
+	faults.set(func(step string, done bool) error {
+		if done && strings.Contains(step, "user_subscriptions") {
+			forgetActiveSubscriptions(1)
+		}
+		return nil
+	})
+	_, err = HasActiveUserSubscription(1)
+	require.NoError(t, err)
+	_, found, _ = activeSubscriptions().Get(1)
+	assert.False(t, found)
 }

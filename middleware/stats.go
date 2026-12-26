@@ -3,6 +3,7 @@ package middleware
 import (
 	"sync/atomic"
 
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,6 +25,15 @@ func StatsMiddleware() gin.HandlerFunc {
 			atomic.AddInt64(&globalStats.activeConnections, -1)
 		}()
 
+		c.Next()
+	}
+}
+
+// TrackRequest makes the exit of the server wait until the request has ended,
+// with its charge and its usage log.
+func TrackRequest() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		defer service.TrackRequest(c)()
 		c.Next()
 	}
 }

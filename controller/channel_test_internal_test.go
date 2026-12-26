@@ -34,6 +34,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -311,6 +312,8 @@ func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
 	tasks := []model.Midjourney{
 		{UserId: user.Id, MjId: "gone", ChannelId: 4711, Status: "IN_PROGRESS", Progress: "10%", Quota: 700},
 		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50},
+		// Its request may still be charging for it.
+		{UserId: user.Id, MjId: "submitted just now", ChannelId: 4711, Progress: "0%", Quota: 90, SubmitTime: time.Now().UnixMilli()},
 	}
 	require.NoError(t, db.Create(&tasks).Error)
 
@@ -328,19 +331,38 @@ func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
 	runMidjourneyTaskUpdateOnce(context.Background(), nil)
 	balance, unfinished := state()
 	assert.Equal(t, 1000, balance)
-	assert.Equal(t, []string{"gone", "running"}, unfinished)
+	assert.Equal(t, []string{"gone", "running", "submitted just now"}, unfinished)
 
+	// A refund that does not go through leaves the task for the next pass.
 	failReads = false
+	failRefunds := true
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail_users", func(tx *gorm.DB) {
+		if _, user := tx.Statement.Model.(*model.User); user && failRefunds {
+			_ = tx.AddError(mysqldriver.ErrInvalidConn)
+		}
+	}))
+	runMidjourneyTaskUpdateOnce(context.Background(), nil)
+	balance, unfinished = state()
+	assert.Equal(t, 1000, balance)
+	assert.Equal(t, []string{"gone", "running", "submitted just now"}, unfinished)
+
+	failRefunds = false
 	for range 2 {
 		runMidjourneyTaskUpdateOnce(context.Background(), nil)
 		balance, unfinished = state()
 		assert.Equal(t, 1700, balance)
-		assert.Equal(t, []string{"running"}, unfinished)
+		assert.Equal(t, []string{"running", "submitted just now"}, unfinished)
 	}
 	var refunds []model.Log
 	require.NoError(t, db.Where("type = ?", model.LogTypeRefund).Find(&refunds).Error)
 	require.Len(t, refunds, 1)
 	assert.Equal(t, 700, refunds[0].Quota)
+
+	// The upstream took the money and named no task: nobody can ask for it.
+	require.NoError(t, db.Create(&model.Midjourney{UserId: user.Id, ChannelId: added.Id, Progress: "0%", Quota: 40}).Error)
+	runMidjourneyTaskUpdateOnce(context.Background(), nil)
+	balance, _ = state()
+	assert.Equal(t, 1740, balance)
 }
 
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {

@@ -128,8 +128,12 @@ func TestChannelQuotaLimitDailyResetAndManualReset(t *testing.T) {
 	exhausted, _ := model.ChannelQuotaExhaustion(2301)
 	require.True(t, exhausted)
 	// Pretend the usage was recorded yesterday: the next charge starts a new day.
+	model.FlushChannelQuotaLimitUsage()
 	require.NoError(t, db.Model(&model.ChannelQuotaLimit{}).Where("channel_id = ?", 2301).Update("period_start", yesterday).Error)
+	_, err = model.SetChannelQuotaLimit(2301, 1000, 0, true, "")
+	require.NoError(t, err)
 	model.UpdateChannelUsedQuota(2301, 10)
+	model.FlushChannelQuotaLimitUsage()
 	limits, err := model.GetChannelQuotaLimits()
 	require.NoError(t, err)
 	require.Len(t, limits, 1)

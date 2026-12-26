@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"unicode/utf8"
@@ -96,24 +97,28 @@ func AddRedemption(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	var keys []string
-	for i := 0; i < redemption.Count; i++ {
-		key := common.GetUUID()
-		cleanRedemption := model.Redemption{
+	keys := make([]string, redemption.Count)
+	codes := make([]*model.Redemption, redemption.Count)
+	for i := range codes {
+		keys[i] = common.GetUUID()
+		codes[i] = &model.Redemption{
 			UserId:      c.GetInt("id"),
 			Name:        redemption.Name,
-			Key:         key,
+			Key:         keys[i],
+			Status:      common.RedemptionCodeStatusEnabled,
 			CreatedTime: common.GetTimestamp(),
 			Quota:       redemption.Quota,
 			ExpiredTime: redemption.ExpiredTime,
 		}
-		err = cleanRedemption.Insert()
-		if err != nil {
-			common.SysError(common.LogText("failed to insert redemption: %s", err.Error()))
-			common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Failed to create redemption code, please try again later"), gin.H{"data": keys})
+	}
+	if err := model.CreateRedemptions(codes); err != nil {
+		if model.IsWriteResultUnknown(err) {
+			writeMoneyActionError(c, err, fmt.Sprintf("%d redemption codes named %q", redemption.Count, redemption.Name))
 			return
 		}
-		keys = append(keys, key)
+		common.SysError(common.LogText("failed to insert redemption: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to create redemption code, please try again later")
+		return
 	}
 	recordManageAudit(c, "redemption.create", map[string]any{
 		"name":  redemption.Name,

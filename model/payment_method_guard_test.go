@@ -69,8 +69,8 @@ func insertTopUpForPaymentGuardTest(t *testing.T, tradeNo string, userID int, pa
 
 func getTopUpStatusForPaymentGuardTest(t *testing.T, tradeNo string) string {
 	t.Helper()
-	topUp := GetTopUpByTradeNo(tradeNo)
-	require.NotNil(t, topUp)
+	topUp, err := GetTopUpByTradeNo(tradeNo)
+	require.NoError(t, err)
 	return topUp.Status
 }
 
@@ -97,8 +97,8 @@ func TestRechargeWaffoPancake_RejectsMismatchedPaymentMethod(t *testing.T) {
 	err := RechargeWaffoPancake("waffo-pancake-guard")
 	require.Error(t, err)
 
-	topUp := GetTopUpByTradeNo("waffo-pancake-guard")
-	require.NotNil(t, topUp)
+	topUp, err := GetTopUpByTradeNo("waffo-pancake-guard")
+	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusPending, topUp.Status)
 	assert.Equal(t, 0, getUserQuotaForPaymentGuardTest(t, 101))
 }
@@ -150,13 +150,13 @@ func TestCompleteSubscriptionOrder_RejectsMismatchedPaymentProvider(t *testing.T
 	err := CompleteSubscriptionOrder("sub-guard-order", `{"provider":"epay"}`, PaymentProviderEpay, "alipay")
 	require.ErrorIs(t, err, ErrPaymentMethodMismatch)
 
-	order := GetSubscriptionOrderByTradeNo("sub-guard-order")
-	require.NotNil(t, order)
+	order, err := FindSubscriptionOrder("sub-guard-order")
+	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusPending, order.Status)
 	assert.Zero(t, countUserSubscriptionsForPaymentGuardTest(t, 202))
 
-	topUp := GetTopUpByTradeNo("sub-guard-order")
-	assert.Nil(t, topUp)
+	_, err = GetTopUpByTradeNo("sub-guard-order")
+	assert.ErrorIs(t, err, ErrTopUpNotFound)
 }
 
 func TestExpireSubscriptionOrder_RejectsMismatchedPaymentProvider(t *testing.T) {
@@ -169,8 +169,8 @@ func TestExpireSubscriptionOrder_RejectsMismatchedPaymentProvider(t *testing.T) 
 	err := ExpireSubscriptionOrder("sub-expire-guard", PaymentProviderCreem)
 	require.ErrorIs(t, err, ErrPaymentMethodMismatch)
 
-	order := GetSubscriptionOrderByTradeNo("sub-expire-guard")
-	require.NotNil(t, order)
+	order, err := FindSubscriptionOrder("sub-expire-guard")
+	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusPending, order.Status)
 }
 
@@ -205,8 +205,8 @@ func TestRechargeEpayCreditsQuotaExactlyOnce(t *testing.T) {
 	assert.False(t, alreadyDone)
 	assert.Equal(t, 2*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
 
-	reloaded := GetTopUpByTradeNo(order.TradeNo)
-	require.NotNil(t, reloaded)
+	reloaded, err := GetTopUpByTradeNo(order.TradeNo)
+	require.NoError(t, err)
 	assert.Equal(t, common.TopUpStatusSuccess, reloaded.Status)
 	assert.NotZero(t, reloaded.CompleteTime)
 
@@ -258,8 +258,8 @@ func TestRechargeEpayUpdatesPaymentMethodToActual(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, alreadyDone)
 
-	reloaded := GetTopUpByTradeNo(order.TradeNo)
-	require.NotNil(t, reloaded)
+	reloaded, err := GetTopUpByTradeNo(order.TradeNo)
+	require.NoError(t, err)
 	assert.Equal(t, "wxpay", reloaded.PaymentMethod)
 	assert.Equal(t, 2*500000, getUserQuotaForPaymentGuardTest(t, user.Id))
 }

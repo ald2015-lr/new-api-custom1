@@ -330,3 +330,35 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))
 }
+
+// slowBookkeepingWriter lets the write deadline pass right after a write, as
+// it does when the settlement of a request takes longer than the deadline.
+type slowBookkeepingWriter struct {
+	gin.ResponseWriter
+}
+
+func (w slowBookkeepingWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.ResponseWriter.Flush()
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(-time.Second))
+	return n, err
+}
+
+func (w slowBookkeepingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func TestRelayEndsAStreamAfterSlowBookkeeping(t *testing.T) {
+	engine := gin.New()
+	engine.POST("/v1/messages", func(c *gin.Context) {
+		c.Writer = slowBookkeepingWriter{c.Writer}
+		helper.SetEventStreamHeaders(c)
+		Relay(c, types.RelayFormatClaude)
+	})
+	gateway := httptest.NewServer(engine)
+	defer gateway.Close()
+	response, err := http.Post(gateway.URL+"/v1/messages", "application/json", strings.NewReader(`{"model":"claude-sonnet-4-20250514","stream":true}`))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err, "the connection was cut although the response was complete")
+	assert.Contains(t, string(body), `"type":"error"`)
+}

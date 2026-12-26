@@ -122,6 +122,44 @@ func AccessTokenFingerprint(token string) string {
 // RecordAuditLog captures safe request metadata only; raw URLs, query strings,
 // credentials and response/request bodies must never enter this table.
 func RecordAuditLog(c *gin.Context, entry AuditLog) {
+	ctx := completeAuditLog(c, &entry)
+	if entry.Username == "" && entry.UserId > 0 {
+		entry.Username, _ = GetUsernameById(entry.UserId, false)
+	}
+	if LOG_DB == nil {
+		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): log database unavailable", entry.RequestId))
+		return
+	}
+	db := LOG_DB
+	var row any = &entry
+	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		// The request waits for this row, and what it records is done. The
+		// driver of ClickHouse has a limit of its own.
+		limited, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+		defer cancel()
+		db = autocommit(db.WithContext(limited))
+	} else {
+		encoded, err := common.Marshal(entry.Other)
+		if err != nil {
+			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
+			return
+		}
+		// The ClickHouse GORM insert callback passes structs to the native
+		// driver without resolving their Valuer. Bind this column's JSON
+		// encoding while retaining AuditOther in the domain and API models.
+		row = &struct {
+			AuditLog     `gorm:"embedded"`
+			EncodedOther string `gorm:"column:other;type:json"`
+		}{AuditLog: entry, EncodedOther: string(encoded)}
+	}
+	if err := db.Table("audit_logs").Create(row).Error; err != nil {
+		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
+	}
+}
+
+// completeAuditLog fills in what the request and the time tell about entry and
+// returns the context to log with.
+func completeAuditLog(c *gin.Context, entry *AuditLog) context.Context {
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
@@ -155,41 +193,57 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 		logger.LogError(ctx, common.LogText("audit actor role unavailable (request_id=%s, actor_role=%d)", entry.RequestId, entry.ActorRole))
 		entry.ActorRole = 0 // Unknown actors remain visible to root only.
 	}
-	if entry.Username == "" && entry.UserId > 0 {
-		entry.Username, _ = GetUsernameById(entry.UserId, false)
-	}
 	ua := []rune(entry.UserAgent)
 	if len(ua) > 512 {
 		entry.UserAgent = string(ua[:512])
 	}
-	if LOG_DB == nil {
-		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): log database unavailable", entry.RequestId))
+	return ctx
+}
+
+const auditLogBatchSize = 500
+
+// RecordAuditLogForUsers records entry once for each of the users, many in one
+// statement: an action on all subscribers of a plan would otherwise keep its
+// request waiting for several round trips per user. Users whose rows could not
+// be written are named in the server log.
+func RecordAuditLogForUsers(c *gin.Context, userIds []int, entry AuditLog) {
+	if LOG_DB == nil || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		for _, userId := range userIds {
+			entry.UserId = userId
+			RecordAuditLog(c, entry)
+		}
 		return
 	}
-	db := LOG_DB
-	var row any = &entry
-	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		// The request waits for this row, and what it records is done. The
-		// driver of ClickHouse has a limit of its own.
-		limited, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
-		defer cancel()
-		db = autocommit(db.WithContext(limited))
-	} else {
-		encoded, err := common.Marshal(entry.Other)
-		if err != nil {
-			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
-			return
+	ctx := completeAuditLog(c, &entry)
+	for len(userIds) > 0 {
+		batch := userIds[:min(auditLogBatchSize, len(userIds))]
+		var users []User
+		err := DB.Select("id", "username").Where("id IN ?", batch).Find(&users).Error
+		if err == nil {
+			names := make(map[int]string, len(users))
+			for i := range users {
+				names[users[i].Id] = users[i].Username
+			}
+			rows := make([]AuditLog, len(batch))
+			for i, userId := range batch {
+				rows[i] = entry
+				rows[i].UserId, rows[i].Username, rows[i].EventId = userId, names[userId], common.NewRequestId()
+			}
+			limited, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+			err = autocommit(LOG_DB.WithContext(limited)).Table("audit_logs").Create(&rows).Error
+			cancel()
 		}
-		// The ClickHouse GORM insert callback passes structs to the native
-		// driver without resolving their Valuer. Bind this column's JSON
-		// encoding while retaining AuditOther in the domain and API models.
-		row = &struct {
-			AuditLog     `gorm:"embedded"`
-			EncodedOther string `gorm:"column:other;type:json"`
-		}{AuditLog: entry, EncodedOther: string(encoded)}
-	}
-	if err := db.Table("audit_logs").Create(row).Error; err != nil {
-		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
+		if err != nil {
+			unwritten := batch
+			if databaseUnreachable(err) {
+				unwritten = userIds // each further batch could wait as long
+			}
+			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s) for users %v: %v", entry.RequestId, unwritten, err))
+			if databaseUnreachable(err) {
+				return
+			}
+		}
+		userIds = userIds[len(batch):]
 	}
 }
 

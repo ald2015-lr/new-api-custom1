@@ -13,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -711,7 +712,9 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 
 	seedChargedAccounting(t, userID, billingChannelID, tokenID, chargedQuota, 1)
 
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "Composition failed"))
+	stale := *task // another pass has read it as well
+	task.Status, task.Progress = "FAILURE", "100%"
+	assert.True(t, FailMidjourneyTask(ctx, task, "", "Composition failed"))
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
 	assert.Zero(t, getTokenUsedQuota(t, tokenID))
@@ -732,8 +735,33 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 	assert.Equal(t, tokenID, log.TokenId)
 	assert.Equal(t, billingChannelID, log.ChannelId)
 
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "duplicate poll"))
+	stale.Status, stale.Progress = "FAILURE", "100%"
+	assert.False(t, FailMidjourneyTask(ctx, &stale, "", "duplicate poll"))
+	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, int64(1), countLogs(t))
+}
+
+// The request fails when the database does not tell whether the task is stored,
+// and nothing is charged. A task that is there after all must not be refunded.
+func TestUnconfirmedMidjourneyTaskGivesNothingBack(t *testing.T) {
+	truncate(t)
+	const userID, channelID, quota = 57, 57, 3000
+	seedUser(t, userID, 1000)
+	previousPause := model.TaskInsertLookAgainAfter
+	model.TaskInsertLookAgainAfter = 0
+	t.Cleanup(func() { model.TaskInsertLookAgainAfter = previousPause })
+	pool := dbfault.Use(t, model.DB)
+	pool.LoseCommit, pool.Applied, pool.GoAway = true, true, true
+	require.Error(t, InsertMidjourneyTask(context.Background(), &model.Midjourney{UserId: userID, MjId: "mj-unconfirmed", ChannelId: channelID, Quota: quota}))
+	pool.Down.Store(false)
+	var task model.Midjourney
+	require.Eventually(t, func() bool {
+		return model.DB.Where("mj_id = ?", "mj-unconfirmed").Take(&task).Error == nil && task.Quota == 0
+	}, 5*time.Second, 5*time.Millisecond)
+	task.Status, task.Progress = "FAILURE", "100%"
+	assert.True(t, FailMidjourneyTask(context.Background(), &task, "", "Composition failed"))
+	assert.Equal(t, 1000, getUserQuota(t, userID))
+	assert.Zero(t, countLogs(t))
 }
 
 func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
@@ -774,7 +802,7 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 
 	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
 
-	require.Error(t, err)
+	require.ErrorContains(t, err, "task mj-funding-failure, user 52, 3000 quota: charged to the user: false, to token 52: false, result unknown: false: ")
 	assert.False(t, billed)
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
@@ -839,7 +867,8 @@ func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testin
 	assert.Equal(t, channelID, persisted.BillingChannelId)
 
 	seedChargedAccounting(t, userID, channelID, 0, chargedQuota, 1)
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "token settlement failed"))
+	task.Status, task.Progress = "FAILURE", "100%"
+	assert.True(t, FailMidjourneyTask(ctx, task, "", "token settlement failed"))
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
 	usedQuota, requestCount := getUserUsageAccounting(t, userID)
@@ -864,7 +893,7 @@ func TestPrepareMidjourneyTaskBillingRejectsSubscriptionBeforeCharge(t *testing.
 	assert.Zero(t, task.BillingChannelId)
 }
 
-func TestRefundMidjourneyQuotaUsesLegacyChannelFallbackWithoutTokenAdjustment(t *testing.T) {
+func TestFailMidjourneyTaskUsesLegacyChannelFallbackWithoutTokenAdjustment(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
 
@@ -885,7 +914,8 @@ func TestRefundMidjourneyQuotaUsesLegacyChannelFallbackWithoutTokenAdjustment(t 
 	}
 	require.NoError(t, task.Insert())
 
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "legacy failure"))
+	task.Status, task.Progress = "FAILURE", "100%"
+	assert.True(t, FailMidjourneyTask(ctx, task, "", "legacy failure"))
 
 	assert.Equal(t, walletAfterCharge+chargedQuota, getUserQuota(t, userID))
 	assert.Equal(t, tokenQuota, getTokenRemainQuota(t, tokenID))
@@ -1139,6 +1169,7 @@ func TestRecalculate_NegativeDelta(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
+	require.NoError(t, model.DB.Create(task).Error)
 
 	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("adaptor adjustment"))
 
@@ -1238,6 +1269,7 @@ func TestRecalculate_Subscription_NegativeDelta(t *testing.T) {
 	seedChargedAccounting(t, userID, channelID, tokenID, preConsumed, 1)
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceSubscription, subID)
+	require.NoError(t, model.DB.Create(task).Error)
 
 	RecalculateTaskQuota(ctx, task, actualQuota, common.NewMessage("subscription over-charge"))
 
@@ -1549,6 +1581,7 @@ func TestSettle_NonPerCallBilling_AppliesAdaptorAdjustment(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumed, tokenID, BillingSourceWallet, 0)
 	// PerCallBilling defaults to false
+	require.NoError(t, model.DB.Create(task).Error)
 
 	adaptor := &mockAdaptor{adjustReturn: adaptorQuota}
 	taskResult := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess}
@@ -1650,6 +1683,7 @@ func TestSettle_TieredSuccessStillRecomputes(t *testing.T) {
 		UsageFacts:       map[string]any{"seconds": float64(5), "clips": float64(2)},
 		EstimatedTier:    "base",
 	}
+	require.NoError(t, model.DB.Create(task).Error)
 
 	settled := settleTaskBillingOnComplete(
 		ctx,
@@ -1723,6 +1757,7 @@ func TestSettle_TieredUsageFactsMergeCompletionOverSubmission(t *testing.T) {
 				UsageFacts:       submissionFacts,
 				EstimatedTier:    "base",
 			}
+			require.NoError(t, model.DB.Create(task).Error)
 
 			settled := settleTaskBillingOnComplete(
 				context.Background(),

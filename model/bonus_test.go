@@ -1318,11 +1318,11 @@ func TestRefundBeforeTheLastSettlementWindowStaysPaid(t *testing.T) {
 	assert.Equal(t, 100_000, getUserQuotaFromDB(t, user.Id))
 }
 
-// Every users write inside a ledger transaction goes by primary key, never
-// through the soft-delete scope: on MySQL a scoped UPDATE locks the
-// deleted_at index after the account lock already holds the primary key,
-// the reverse of a plain scoped UPDATE of the same user (a relay debit, the
-// invite registration count), and the two deadlock.
+// Every users write of a ledger transaction, that is after its account lock,
+// goes by primary key, never through the soft-delete scope: on MySQL a scoped
+// UPDATE locks the deleted_at index after the account lock already holds the
+// primary key, the reverse of a plain scoped UPDATE of the same user (a relay
+// debit, the invite registration count), and the two deadlock.
 func TestLedgerTransactionsWriteUsersByPrimaryKey(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1333,6 +1333,14 @@ func TestLedgerTransactionsWriteUsersByPrimaryKey(t *testing.T) {
 		}},
 		{name: "refund across a settlement", run: func(t *testing.T, userId int) {
 			require.NoError(t, RefundUserQuota(userId, 100, common.GetTimestamp()-3600))
+		}},
+		{name: "refund of a failed task across a settlement", run: func(t *testing.T, userId int) {
+			task := &Task{TaskID: GenerateTaskID(), UserId: userId, Quota: 100, Status: TaskStatusFailure}
+			task.PrivateData.WalletChargedAt = common.GetTimestamp() - 3600
+			require.NoError(t, DB.Create(task).Error)
+			paid, err := task.ReturnQuota(0)
+			require.NoError(t, err)
+			require.True(t, paid)
 		}},
 		{name: "expiry sweep", run: func(t *testing.T, userId int) {
 			later := common.GetTimestamp() + 31*bonusTestDay
@@ -1348,17 +1356,26 @@ func TestLedgerTransactionsWriteUsersByPrimaryKey(t *testing.T) {
 			grantTestBonus(t, user.Id, BonusSourceInviter, 500_000, 30, common.GetTimestamp())
 			grantTestBonus(t, user.Id, BonusSourceCheckinFree, 1_000, 30, common.GetTimestamp())
 			var scoped []string
+			accountLocks := map[gorm.ConnPool]bool{}
 			const callback = "bonus_test:scoped_user_updates"
+			require.NoError(t, DB.Callback().Query().After("gorm:query").Register(callback, func(db *gorm.DB) {
+				if _, inTransaction := db.Statement.ConnPool.(gorm.TxCommitter); inTransaction && db.Statement.Table == "users" {
+					accountLocks[db.Statement.ConnPool] = true
+				}
+			}))
 			require.NoError(t, DB.Callback().Update().After("gorm:update").Register(callback, func(db *gorm.DB) {
-				_, inTransaction := db.Statement.ConnPool.(gorm.TxCommitter)
-				if inTransaction && db.Statement.Table == "users" && strings.Contains(db.Statement.SQL.String(), "deleted_at") {
+				if accountLocks[db.Statement.ConnPool] && db.Statement.Table == "users" && strings.Contains(db.Statement.SQL.String(), "deleted_at") {
 					scoped = append(scoped, db.Statement.SQL.String())
 				}
 			}))
-			t.Cleanup(func() { _ = DB.Callback().Update().Remove(callback) })
+			t.Cleanup(func() {
+				_ = DB.Callback().Query().Remove(callback)
+				_ = DB.Callback().Update().Remove(callback)
+			})
 
 			tc.run(t, user.Id)
 
+			assert.NotEmpty(t, accountLocks)
 			assert.Empty(t, scoped)
 		})
 	}

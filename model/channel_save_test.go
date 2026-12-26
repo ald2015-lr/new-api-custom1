@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/glebarez/sqlite"
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -427,6 +429,7 @@ type commitFaults struct {
 	driver.Connector
 	lose   atomic.Int32 // the next COMMITs without an answer
 	stored bool         // whether the database got them
+	err    error        // what the driver reports then
 }
 
 type faultyConn struct {
@@ -471,7 +474,7 @@ func (tx *faultyTx) Commit() error {
 	} else {
 		_ = tx.Tx.Rollback()
 	}
-	return driver.ErrBadConn
+	return tx.faults.err
 }
 
 type dsnConnector struct {
@@ -495,7 +498,7 @@ func TestChannelSaveSurvivesALostCommit(t *testing.T) {
 
 	plain, err := sql.Open("sqlite", ":memory:")
 	require.NoError(t, err)
-	faults := &commitFaults{Connector: dsnConnector{driver: plain.Driver(), dsn: filepath.Join(t.TempDir(), "commit.db")}}
+	faults := &commitFaults{Connector: dsnConnector{driver: plain.Driver(), dsn: filepath.Join(t.TempDir(), "commit.db")}, err: driver.ErrBadConn}
 	require.NoError(t, plain.Close())
 	sqlDB := sql.OpenDB(faults)
 	db, err := gorm.Open(sqlite.Dialector{Conn: sqlDB}, &gorm.Config{PrepareStmt: true})
@@ -530,14 +533,38 @@ func TestChannelSaveSurvivesALostCommit(t *testing.T) {
 				assert.Equal(t, tasks, tasksAgain)
 			})
 		}
-		storeTestChannels(t)
-		added := []Channel{{Name: "answer lost", Models: "m1", Group: "default"}}
-		faults.stored = stored
-		faults.lose.Store(1)
-		require.NoError(t, BatchInsertChannels(added))
-		var found Channel
-		require.NoError(t, DB.Where("name = ?", "answer lost").First(&found).Error)
-		assert.Equal(t, found.Id, added[0].Id)
+		// Whatever the database, the proxy in front of it or the driver calls
+		// it, the channels are added once. Also a statement before the COMMIT
+		// can be the one that loses its answer, and nothing is stored then.
+		for i, lost := range []error{
+			// The number of a proxy, which can mean anything but at a COMMIT.
+			&mysql.MySQLError{Number: 2013, Message: "Lost connection to MySQL server during query"},
+			driver.ErrBadConn, mysql.ErrInvalidConn,
+			&mysql.MySQLError{Number: 1053, Message: "Server shutdown in progress"},
+			&mysql.MySQLError{Number: 1927, Message: "Connection was killed"},
+			&pgconn.PgError{Code: "57P01", Message: "terminating connection due to administrator command"},
+			&pgconn.PgError{Code: "08006", Message: "server closed the connection"},
+			fmt.Errorf("the connection was lost before the answer: %w", io.ErrUnexpectedEOF),
+		} {
+			storeTestChannels(t)
+			added := []Channel{{Name: "answer lost", Models: "m1", Group: "default"}}
+			faults.stored, faults.err = stored, lost
+			faults.lose.Store(1)
+			assert.NoError(t, BatchInsertChannels(added), "%v, stored=%t", lost, stored)
+			var found []Channel
+			require.NoError(t, DB.Where("name = ?", "answer lost").Find(&found).Error)
+			if assert.Len(t, found, 1, "%v, stored=%t", lost, stored) {
+				assert.Equal(t, found[0].Id, added[0].Id)
+			}
+			if i == 0 {
+				continue
+			}
+			failStatement(t, 1, 1, lost)
+			err := BatchInsertChannels([]Channel{{Name: "statement lost", Models: "m1", Group: "default"}})
+			stopFailing()
+			assert.NoError(t, err, "%v", lost)
+		}
+		faults.err = driver.ErrBadConn
 	}
 
 	storeTestChannels(t)

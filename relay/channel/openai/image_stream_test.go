@@ -56,18 +56,26 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 	oldTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	const threeImages = "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n" +
+		"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"second\"}\n\n" +
+		"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"third\"}\n\n"
 	for _, tc := range []struct {
 		name, body      string
 		stream, abort   bool
 		requested, want int
+		// writeFails: the first write to the client fails, after the scanner
+		// has read the stream to its end.
+		writeFails bool
 	}{
-		{"JSON uses actual count", `{"data":[{"b64_json":"first"},{"b64_json":"second"}]}`, false, false, 3, 2},
-		{"JSON wrapped as SSE uses actual count", `{"data":[{"b64_json":"first"}]}`, true, false, 3, 1},
-		{"empty response retains request", `{"data":[]}`, false, false, 3, 3},
-		{"JSON object data counts one image", `{"data":{"url":"https://example.com/a.png","b64_json":"first"}}`, false, false, 3, 1},
-		{"JSON wrapped as SSE counts object data once", `{"data":{"b64_json":"first"}}`, true, false, 3, 1},
-		{"completed stream refunds missing images", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\ndata: [DONE]\n\n", true, false, 3, 1},
-		{"client abort cannot reduce count", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n", true, true, 3, 3},
+		{"JSON uses actual count", `{"data":[{"b64_json":"first"},{"b64_json":"second"}]}`, false, false, 3, 2, false},
+		{"JSON wrapped as SSE uses actual count", `{"data":[{"b64_json":"first"}]}`, true, false, 3, 1, false},
+		{"empty response retains request", `{"data":[]}`, false, false, 3, 3, false},
+		{"JSON object data counts one image", `{"data":{"url":"https://example.com/a.png","b64_json":"first"}}`, false, false, 3, 1, false},
+		{"JSON wrapped as SSE counts object data once", `{"data":{"b64_json":"first"}}`, true, false, 3, 1, false},
+		{"completed stream refunds missing images", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\ndata: [DONE]\n\n", true, false, 3, 1, false},
+		{"client abort cannot reduce count", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n", true, true, 3, 3, false},
+		{"failed write after [DONE] cannot reduce count", threeImages + "data: [DONE]\n\n", true, false, 3, 3, true},
+		{"failed write after the end of the body cannot reduce count", threeImages, true, false, 3, 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			contentType := "application/json"
@@ -77,6 +85,10 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 			c, _, resp, info := newImageTestContext(t, tc.body, contentType, tc.stream)
 			if tc.abort {
 				c, _, resp, info = newDisconnectingImageStream(t, tc.body, "first")
+			}
+			if tc.writeFails {
+				body := &closeNotifyBody{Reader: resp.Body, closed: make(chan struct{})}
+				resp.Body, c.Writer = body, &failAfterCloseWriter{ResponseWriter: c.Writer, closed: body.closed}
 			}
 			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{EstimatedImageCount: &tc.requested}
 			if tc.stream {
@@ -323,6 +335,33 @@ func (w *cancelAfterWriter) WriteString(s string) (int, error) {
 	}
 	return n, err
 }
+
+// closeNotifyBody tells when the stream scanner closes the upstream body, which
+// it does once it has recorded how the stream ended.
+type closeNotifyBody struct {
+	io.Reader
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *closeNotifyBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+// failAfterCloseWriter is a client too slow for the stream: its first write
+// blocks until closed, and fails then.
+type failAfterCloseWriter struct {
+	gin.ResponseWriter
+	closed <-chan struct{}
+}
+
+func (w *failAfterCloseWriter) Write([]byte) (int, error) {
+	<-w.closed
+	return 0, errors.New("client disconnected")
+}
+
+func (w *failAfterCloseWriter) WriteString(string) (int, error) { return w.Write(nil) }
 
 func newDisconnectingImageStream(t *testing.T, sseBody, disconnectAfter string) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
 	t.Helper()

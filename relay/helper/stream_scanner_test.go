@@ -870,3 +870,50 @@ func TestSetEventStreamHeadersBoundsStreamWritesByBudget(t *testing.T) {
 	assert.False(t, recorder.deadlines[0].Before(before.Add(streamWriteTimeout+450*time.Second)))
 	assert.Contains(t, recorder.Body.String(), "data: AAAA")
 }
+
+// A finished stream still reaches the client's end when the bookkeeping after
+// the last event took longer than the deadline of that event.
+func TestRenewStreamWriteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		renewed bool
+	}{{"renewed", true}, {"without renewal", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := gin.New()
+			engine.GET("/", func(c *gin.Context) {
+				if tc.renewed {
+					defer RenewStreamWriteDeadline(c)
+				}
+				SetEventStreamHeaders(c)
+				assert.NoError(t, StringData(c, "[DONE]"))
+				// The bookkeeping outlasted the deadline.
+				assert.NoError(t, http.NewResponseController(c.Writer).SetWriteDeadline(time.Now().Add(-time.Second)))
+			})
+			server := httptest.NewServer(engine)
+			defer server.Close()
+			response, err := http.Get(server.URL)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			assert.Equal(t, "data: [DONE]\n\n", string(body))
+			if tc.renewed {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+		})
+	}
+
+	// It never shortens the time a slow client needs for what was sent, and
+	// leaves a response alone that is not a stream.
+	recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	RenewStreamWriteDeadline(c)
+	assert.Empty(t, recorder.deadlines)
+	SetEventStreamHeaders(c)
+	require.NoError(t, StringData(c, strings.Repeat("A", 3600<<10)))
+	last := recorder.deadlines[len(recorder.deadlines)-1]
+	RenewStreamWriteDeadline(c)
+	assert.False(t, recorder.deadlines[len(recorder.deadlines)-1].Before(last))
+}

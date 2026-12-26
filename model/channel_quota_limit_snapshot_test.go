@@ -2,12 +2,14 @@ package model
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -72,10 +74,18 @@ func useChannelQuotaLimitTestDB(t *testing.T) (*gorm.DB, *quotaLimitQueryGate) {
 }
 
 func resetChannelQuotaLimitSnapshot() {
+	channelQuotaFlushMu.Lock()
+	defer channelQuotaFlushMu.Unlock()
 	channelQuotaLimitMu.Lock()
 	defer channelQuotaLimitMu.Unlock()
 	channelQuotaLimitCurrent.Store(nil)
 	clear(channelQuotaLimitWrites)
+	clear(channelQuotaPending)
+	clear(channelQuotaWriting)
+	if channelQuotaFlushTimer != nil {
+		channelQuotaFlushTimer.Stop()
+		channelQuotaFlushTimer = nil
+	}
 }
 
 func waitForChannelQuotaLimitReload(t *testing.T) {
@@ -223,4 +233,125 @@ func TestChannelQuotaLimitsKeepStaleSnapshotWhenReloadFails(t *testing.T) {
 	assert.EqualValues(t, 3, gate.queries.Load())
 	exhausted, _ = ChannelQuotaExhaustion(9105)
 	assert.False(t, exhausted)
+}
+
+func channelQuotaLimitRow(t *testing.T, channelId int) ChannelQuotaLimit {
+	t.Helper()
+	var row ChannelQuotaLimit
+	require.NoError(t, DB.Where("channel_id = ?", channelId).Take(&row).Error)
+	return row
+}
+
+// The usage of a limited channel counts on this node at once and reaches the
+// database, for all requests since the last flush, in one statement; what
+// other nodes wrote stays, a new day starts from zero, and usage of a day that
+// is over does not count into the new one.
+func TestChannelQuotaLimitUsageDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useUsageDB(t, dialect)
+			today := channelQuotaPeriodStart(time.Now())
+			yesterday := today - 86400
+			require.NoError(t, DB.Create(&[]ChannelQuotaLimit{
+				{ChannelId: 1, LimitQuota: 1000, UsedQuota: 100, UsedCount: 1, PeriodStart: yesterday},
+				{ChannelId: 2, LimitCount: 3, DailyReset: true, UsedQuota: 900, UsedCount: 3, PeriodStart: yesterday},
+				{ChannelId: 3, LimitCount: 3, DailyReset: true, UsedQuota: 900, UsedCount: 2, PeriodStart: today},
+				// The day of the node that wrote it last began later than here.
+				{ChannelId: 4, LimitQuota: 1000, DailyReset: true, UsedQuota: 10, UsedCount: 1, PeriodStart: today + 8*3600},
+			}).Error)
+			assert.False(t, exhausted(2), "yesterday's usage does not count today")
+			var wg sync.WaitGroup
+			for range 9 {
+				wg.Go(func() { UpdateChannelUsedQuotaForRequest(1, 100) })
+			}
+			for range 3 {
+				wg.Go(func() { UpdateChannelUsedQuotaForRequest(2, 10) })
+			}
+			wg.Wait()
+			assert.True(t, exhausted(1), "this node counts at once")
+			assert.True(t, exhausted(2))
+			assert.EqualValues(t, 100, channelQuotaLimitRow(t, 1).UsedQuota, "no request waits for the database")
+			listed, err := GetChannelQuotaLimits()
+			require.NoError(t, err)
+			assert.EqualValues(t, 1000, listed[0].UsedQuota, "the console sees it too")
+
+			// Another node wrote in the meantime; a request from before midnight
+			// is still queued.
+			require.NoError(t, DB.Model(&ChannelQuotaLimit{}).Where("channel_id = 1").Update("used_quota", 150).Error)
+			channelQuotaLimitMu.Lock()
+			addChannelQuotaPendingLocked(3, yesterday, channelQuotaUsage{quota: 50, count: 1}, time.Hour)
+			addChannelQuotaPendingLocked(3, today, channelQuotaUsage{quota: 5, count: 1}, time.Hour)
+			channelQuotaLimitMu.Unlock()
+			FlushChannelQuotaLimitUsage()
+			FlushChannelQuotaLimitUsage()
+			row := channelQuotaLimitRow(t, 1)
+			assert.Equal(t, [3]int64{1050, 10, yesterday}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
+			row = channelQuotaLimitRow(t, 2)
+			assert.Equal(t, [3]int64{30, 3, today}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
+			row = channelQuotaLimitRow(t, 3)
+			assert.Equal(t, [3]int64{905, 3, today}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
+			AddChannelQuotaLimitUsage(4, 990, 1)
+			assert.True(t, exhausted(4), "a node with another time zone counts too")
+			FlushChannelQuotaLimitUsage()
+			row = channelQuotaLimitRow(t, 4)
+			assert.Equal(t, [3]int64{1000, 2, today + 8*3600}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
+
+			// Refunds stop at zero.
+			UpdateChannelUsedQuotaForRequestRefund(2, -100)
+			FlushChannelQuotaLimitUsage()
+			row = channelQuotaLimitRow(t, 2)
+			assert.Equal(t, [2]int64{0, 2}, [2]int64{row.UsedQuota, row.UsedCount})
+
+			// A reset by an administrator also drops what is queued.
+			UpdateChannelUsedQuotaForRequest(1, 100)
+			_, err = ResetChannelQuotaLimitUsage(1)
+			require.NoError(t, err)
+			UpdateChannelUsedQuotaForRequest(1, 7)
+			FlushChannelQuotaLimitUsage()
+			row = channelQuotaLimitRow(t, 1)
+			assert.Equal(t, [2]int64{7, 1}, [2]int64{row.UsedQuota, row.UsedCount})
+		})
+	}
+}
+
+func exhausted(channelId int) bool {
+	exhausted, _ := ChannelQuotaExhaustion(channelId)
+	return exhausted
+}
+
+// Usage that certainly was not written counts with the next flush, usage whose
+// answer was lost does not count again, and a reload of the limits that runs
+// during a flush does not forget it.
+func TestChannelQuotaLimitFlushFailures(t *testing.T) {
+	faults := useFaultyDB(t)
+	require.NoError(t, DB.Create(&ChannelQuotaLimit{ChannelId: 1, LimitQuota: 1000}).Error)
+	const update = "UPDATE `channel_quota_limits`"
+	AddChannelQuotaLimitUsage(1, 100, 1)
+	faults.set(failOnce(update, false, &mysql.MySQLError{Number: 1213}))
+	FlushChannelQuotaLimitUsage()
+	assert.Zero(t, channelQuotaLimitRow(t, 1).UsedQuota)
+	assert.EqualValues(t, 100, channelQuotaLimits()[1].UsedQuota)
+	assert.True(t, usageUnsaved(), "it waits for the next flush")
+
+	faults.set(failOnce(update, true, mysql.ErrInvalidConn))
+	logs := captureSystemLog(t, FlushChannelQuotaLimitUsage)
+	assert.Contains(t, logs, "limited channel 1 was written, it is not known whether it counted: quota +100, requests +1")
+	faults.set(nil)
+	FlushChannelQuotaLimitUsage()
+	assert.EqualValues(t, 100, channelQuotaLimitRow(t, 1).UsedQuota)
+
+	// A reload reads the row before the usage arrives there.
+	AddChannelQuotaLimitUsage(1, 30, 1)
+	reloaded := false
+	faults.set(func(step string, done bool) error {
+		if !done && !reloaded && strings.HasPrefix(step, update) {
+			reloaded = true
+			reloadChannelQuotaLimits(DB)
+		}
+		return nil
+	})
+	FlushChannelQuotaLimitUsage()
+	require.True(t, reloaded)
+	assert.EqualValues(t, 130, channelQuotaLimits()[1].UsedQuota)
+	assert.EqualValues(t, 130, channelQuotaLimitRow(t, 1).UsedQuota)
 }

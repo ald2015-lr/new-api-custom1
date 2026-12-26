@@ -718,7 +718,7 @@ func saveChannelBatches(channels []batchChannel, abilities func(batchChannel) in
 			continue
 		}
 		tooSlow := errors.Is(err, errNoAnswer)
-		if tooSlow || repeatAfterServerError(err) {
+		if tooSlow || writeMayBeRepeated(err) {
 			setbacks++
 		}
 		giveUp := connectionDropped(err) && !tooSlow || setbacks == batchSetbacks

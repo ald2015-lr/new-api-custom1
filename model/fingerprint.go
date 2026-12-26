@@ -3767,8 +3767,9 @@ func fpAuditAccountCreateError(group string, retiringID int64, err error) error 
 	if err == nil || group == "" {
 		return err
 	}
+	// A taken account value (ExplainTakenAccountValue) is the unique index too.
 	var message *common.Message
-	if errors.As(err, &message) {
+	if errors.As(err, &message) && !errors.Is(err, ErrUsernameTaken) && !errors.Is(err, ErrAccountValueTaken) {
 		return err
 	}
 	if taken, checkErr := fpAuditAccountGroupTaken(DB, group, retiringID); checkErr == nil && taken {

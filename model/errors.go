@@ -1,6 +1,10 @@
 package model
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/QuantumNous/new-api/common"
+)
 
 // Common errors
 var (
@@ -13,8 +17,11 @@ var (
 	ErrUserEmptyCredentials = errors.New("empty credentials")
 	ErrLoginUserDisabled    = errors.New("user disabled")
 	ErrEmailAlreadyTaken    = errors.New("email already taken")
-	ErrEmailNotFound        = errors.New("email not found")
-	ErrEmailAmbiguous       = errors.New("email matches multiple users")
+	// The next two reach the web console, so they carry message keys.
+	ErrUsernameTaken     error = common.NewMessage("Username already exists or has been deleted")
+	ErrAccountValueTaken error = common.NewMessage("Another account already has one of these values. Please try again.")
+	ErrEmailNotFound           = errors.New("email not found")
+	ErrEmailAmbiguous          = errors.New("email matches multiple users")
 )
 
 // Token auth errors

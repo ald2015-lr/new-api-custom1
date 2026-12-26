@@ -39,7 +39,7 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 		c.Set(common.RequestIdKey, state.requestID)
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		c.Next()
-	}, middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.TokenRateLimit(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
+	}, middleware.TrackRequest(), middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.TokenRateLimit(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
 		// Admission takes the place of Distribute on the HTTP routes: what it
 		// rejects never reaches the per-model limit, and it names the model
 		// that limit counts.

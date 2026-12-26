@@ -127,6 +127,7 @@ func NovelAIImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	// reading at the minimum rate can drain a large zip, and one that stops
 	// reading is still cut off.
 	var budget helper.StreamWriteBudget
+	helper.UseStreamWriteBudget(c, &budget)
 	forward := func(p []byte) error {
 		for len(p) > 0 {
 			n := min(len(p), novelAIWriteChunk)

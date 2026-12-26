@@ -1,5 +1,11 @@
 package model
 
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
+
 type Midjourney struct {
 	Id          int    `json:"id"`
 	Code        int    `json:"code"`
@@ -151,10 +157,31 @@ func UpdateProgress(id int, progress string) error {
 	return DB.Model(&Midjourney{}).Where("id = ?", id).Update("progress", progress).Error
 }
 
+// Insert stores a submitted task. The error matters for the money as that of
+// Task.InsertWithContext: a task that is stored after all gets its quota back
+// when it fails.
 func (midjourney *Midjourney) Insert() error {
-	var err error
-	err = DB.Create(midjourney).Error
+	err := repeatTransaction(func(tx *gorm.DB) error { return tx.Create(midjourney).Error })
+	if IsWriteResultUnknown(err) {
+		return findInsertedRow(err, midjourney.find)
+	}
 	return err
+}
+
+// find looks for the row of the task; nobody else submitted it in the same
+// millisecond.
+func (midjourney *Midjourney) find() error {
+	var stored struct{ Id int }
+	err := DB.Model(midjourney).Select("id").Where("mj_id = ? AND user_id = ? AND submit_time = ?", midjourney.MjId, midjourney.UserId, midjourney.SubmitTime).Take(&stored).Error
+	if err == nil {
+		midjourney.Id = stored.Id
+	}
+	return err
+}
+
+// AwaitInsertResult is Task.AwaitInsertResult for Insert.
+func (midjourney *Midjourney) AwaitInsertResult(insertErr error) error {
+	return awaitInsertedRow(insertErr, midjourney.find)
 }
 
 func (midjourney *Midjourney) Update() error {
@@ -163,10 +190,18 @@ func (midjourney *Midjourney) Update() error {
 	return err
 }
 
+// UpdateBillingState stores what the task was charged. Written twice it says the
+// same, so it runs again even when its result is unknown.
 func (midjourney *Midjourney) UpdateBillingState() error {
-	return DB.Model(midjourney).
-		Select("quota", "token_id", "billing_channel_id").
-		Updates(midjourney).Error
+	for attempt := 1; ; attempt++ {
+		err := transact(func(tx *gorm.DB) error {
+			return tx.Model(midjourney).Select(midjourneyBillingColumns).Updates(midjourney).Error
+		})
+		if err == nil || attempt == writeAttempts || !writeMayBeRepeated(err) && !IsWriteResultUnknown(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * writeRepeatPause)
+	}
 }
 
 func (midjourney *Midjourney) GetBillingChannelId() int {
@@ -176,17 +211,72 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 	return midjourney.ChannelId
 }
 
+// midjourneyBillingColumns change only together with the money: the request that
+// submitted a task stores them, FailWithRefund clears the quota.
+var midjourneyBillingColumns = []string{"quota", "token_id", "billing_channel_id"}
+
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Returns (true, nil) if this caller won the update, (false, nil) if
 // another process already moved the task out of fromStatus.
-// UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
-// Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
+// Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback. The
+// billing columns are not written: the task may have been read before them.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
+	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Omit(midjourneyBillingColumns...).Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
+}
+
+// FailWithRefund is UpdateWithStatus for a task that has failed. In the same
+// transaction it gives back what the task cost, to the wallet and the token, and
+// takes that off its quota. So the refund counts once however often it is tried,
+// and a task whose refund did not go through is still unfinished: the next
+// polling pass ends it again. refunded is what was given back.
+func (midjourney *Midjourney) FailWithRefund(fromStatus string) (ended bool, refunded int, err error) {
+	err = transact(func(tx *gorm.DB) error {
+		ended, refunded = false, 0
+		var stored Midjourney
+		if err := lockForUpdate(tx).Select(append([]string{"status", "progress"}, midjourneyBillingColumns...)).Where("id = ?", midjourney.Id).Take(&stored).Error; err != nil {
+			return err
+		}
+		if stored.Status != fromStatus || stored.Progress == "100%" {
+			return errNothingToCommit
+		}
+		midjourney.Quota, midjourney.TokenId, midjourney.BillingChannelId = 0, stored.TokenId, stored.BillingChannelId
+		if err := tx.Model(midjourney).Select("*").Updates(midjourney).Error; err != nil {
+			return err
+		}
+		ended, refunded = true, stored.Quota
+		if refunded == 0 {
+			return nil
+		}
+		// The charge time of a legacy task is not reliably known, so the refund
+		// stays paid balance (never offsets later bonus usage).
+		if err := increaseUserQuotaTx(tx, midjourney.UserId, refunded); err != nil {
+			return err
+		}
+		if midjourney.TokenId > 0 {
+			return changeTokenQuotaTx(tx, midjourney.TokenId, refunded)
+		}
+		return nil
+	})
+	if IsWriteResultUnknown(err) {
+		// The status changes only together with the refund, so the stored one
+		// tells whether it went through.
+		var stored Midjourney
+		if readErr := DB.Select("status", "progress", "quota").Where("id = ?", midjourney.Id).Take(&stored).Error; readErr == nil &&
+			stored.Status == midjourney.Status && stored.Progress == "100%" && stored.Quota == 0 {
+			err = nil
+		}
+	}
+	if err != nil {
+		return false, refunded, err
+	}
+	if refunded > 0 {
+		creditCachedQuota(midjourney.UserId, midjourney.TokenId, refunded)
+	}
+	return ended, refunded, nil
 }
 
 func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {

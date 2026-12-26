@@ -27,6 +27,7 @@ type fakeSMTPServer struct {
 	cert              tls.Certificate
 	advertiseSTARTTLS bool
 	authMechanisms    []string
+	hangUpAfterMail   bool
 	messages          chan string
 	authCommands      chan string
 	startTLSCommands  chan string
@@ -190,7 +191,7 @@ func (s *fakeSMTPServer) serve() {
 				data.WriteString(dataLine)
 			}
 			s.messages <- data.String()
-			if err := writeSMTPLine(rw, "250 2.0.0 Queued"); err != nil {
+			if err := writeSMTPLine(rw, "250 2.0.0 Queued"); err != nil || s.hangUpAfterMail {
 				return
 			}
 		case upperCommand == "QUIT":
@@ -560,4 +561,49 @@ func TestSendEmailExplicitStartTLSRejectsUntrustedCertificateByDefault(t *testin
 	err := SendEmail("Verification", "receiver@example.com", "<p>123456</p>")
 	require.Error(t, err)
 	require.Contains(t, fmt.Sprint(err), "certificate")
+}
+
+// The mail is on its way once the server has taken it, whatever happens to the
+// goodbye: the user must not be told to ask for another code.
+func TestSendEmailSucceedsWhenTheServerHangsUpAfterTheMail(t *testing.T) {
+	server := newFakeSMTPServer(t)
+	server.hangUpAfterMail = true
+	defer server.close()
+	withSMTPSettings(t)
+
+	SMTPServer, SMTPPort = server.host, server.port
+	SMTPSSLEnabled, SMTPStartTLSEnabled = false, false
+	SMTPAccount, SMTPFrom, SMTPToken = "", "sender@example.com", ""
+
+	require.NoError(t, SendEmail("Verification", "receiver@example.com", "<p>123456</p>"))
+	require.Contains(t, <-server.messages, "<p>123456</p>")
+}
+
+// A server that accepts the connection and stays silent ends the request at
+// the limit of the conversation, with and without TLS.
+func TestSendEmailGivesUpOnASilentServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	withSMTPSettings(t)
+	previousTimeout := smtpTimeout
+	smtpTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { smtpTimeout = previousTimeout })
+
+	address := listener.Addr().(*net.TCPAddr)
+	SMTPServer, SMTPPort = address.IP.String(), address.Port
+	SMTPAccount, SMTPFrom, SMTPToken = "", "sender@example.com", ""
+	for _, implicitTLS := range []bool{false, true} {
+		SMTPSSLEnabled, SMTPStartTLSEnabled = implicitTLS, false
+		result := make(chan error, 1)
+		go func() { result <- SendEmail("Verification", "receiver@example.com", "<p>123456</p>") }()
+		select {
+		case err := <-result:
+			var netErr net.Error
+			require.ErrorAs(t, err, &netErr)
+			require.True(t, netErr.Timeout())
+		case <-time.After(10 * time.Second):
+			t.Fatal("still waiting for the silent server")
+		}
+	}
 }

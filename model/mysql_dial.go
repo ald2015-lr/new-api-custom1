@@ -34,18 +34,23 @@ const (
 	mysqlConnectTimeout = 15 * time.Second
 )
 
-// mysqlConnector limits how long it takes until a new connection can be used.
+// mysqlConnector limits how long it takes until a new connection can be used,
+// and makes every failure a dial error: whatever went wrong up to the end of the
+// login, no statement was sent (see writeNeverSent).
 type mysqlConnector struct{ driver.Connector }
 
 func (c mysqlConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	limited, cancel := context.WithTimeout(ctx, mysqlConnectTimeout)
 	defer cancel()
 	conn, err := c.Connector.Connect(limited)
-	if err != nil && limited.Err() != nil && ctx.Err() == nil {
-		// Not the deadline of the caller.
-		return nil, fmt.Errorf("no connection to MySQL after %s", mysqlConnectTimeout)
+	if err == nil {
+		return conn, nil
 	}
-	return conn, err
+	if limited.Err() != nil && ctx.Err() == nil {
+		// Not the deadline of the caller.
+		err = fmt.Errorf("no connection to MySQL after %s", mysqlConnectTimeout)
+	}
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: err}
 }
 
 func init() {

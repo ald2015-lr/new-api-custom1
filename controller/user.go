@@ -623,9 +623,9 @@ func GetAffCode(c *gin.Context) {
 		return
 	}
 	if user.AffCode == "" {
-		user.AffCode = common.GetRandomString(4)
+		user.AffCode = model.NewAffCode()
 		if err := user.Update(false); err != nil {
-			common.ApiError(c, err)
+			common.ApiError(c, model.ExplainTakenAccountValue(err))
 			return
 		}
 	}

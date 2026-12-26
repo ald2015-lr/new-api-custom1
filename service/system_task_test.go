@@ -147,6 +147,50 @@ func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 	}, 2*time.Second, 20*time.Millisecond)
 }
 
+type stubInterruptibleHandler struct{ stubScheduledHandler }
+
+func (*stubInterruptibleHandler) Interruptible() {}
+
+// The server starts again within seconds. A polling pass that is still running
+// when it stops ends and gives back its lease, or nobody would poll until that
+// is over; what cannot be interrupted is left alone, and nothing new is begun.
+func TestStoppingServerGivesBackTheLeaseOfAPoll(t *testing.T) {
+	truncate(t)
+	t.Cleanup(func() { systemTasksStop, stopSystemTasks = context.WithCancelCause(context.Background()) })
+	started := make(chan struct{}, 3)
+	release := make(chan struct{})
+	run := func(ctx context.Context, task *model.SystemTask, runnerID string) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		assert.NoError(t, model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, nil, ""))
+	}
+	poll := &stubInterruptibleHandler{stubScheduledHandler{taskType: "test_poll", enabled: true, onRun: run}}
+	other := &stubScheduledHandler{taskType: "test_other", enabled: true, onRun: run}
+	withSystemTaskRegistry(t, poll, other)
+	runSystemTaskScheduler()
+	runSystemTaskClaimPass("runner-stop")
+	<-started
+	<-started
+
+	StopSystemTasks()(time.Minute)
+	holds := func(taskType string) bool {
+		var locks int64
+		require.NoError(t, model.DB.Model(&model.SystemTaskLock{}).Where("type = ?", taskType).Count(&locks).Error)
+		return locks > 0
+	}
+	assert.False(t, holds(poll.taskType))
+	assert.True(t, holds(other.taskType))
+	runSystemTaskScheduler()
+	runSystemTaskClaimPass("runner-stop")
+	assert.False(t, holds(poll.taskType), "the next start takes the new task")
+	assert.Equal(t, int64(2), countSystemTasks(t, poll.taskType))
+	close(release)
+	require.Eventually(t, func() bool { return !holds(other.taskType) }, 2*time.Second, 10*time.Millisecond)
+}
+
 func TestSystemTaskClaimPassDispatchesEarliestPendingByType(t *testing.T) {
 	truncate(t)
 

@@ -1,7 +1,9 @@
 package model
 
 import (
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -16,6 +18,7 @@ import (
 	chproto "github.com/ClickHouse/clickhouse-go/v2/lib/proto"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -61,6 +64,28 @@ func TestCreateLogRunsOutsideTheDefaultTransaction(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Model(&Log{}).Count(&count).Error)
 	assert.EqualValues(t, 2, count)
+
+	// A connection that could not be opened wrote nothing, so the row goes out
+	// again; one that was lost later may have written it.
+	previousPause := writeRepeatPause
+	writeRepeatPause = 0
+	t.Cleanup(func() { writeRepeatPause = previousPause })
+	var failure error
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail_once", func(tx *gorm.DB) {
+		if failure != nil {
+			_ = tx.AddError(failure)
+			failure = nil
+		}
+	}))
+	for _, tc := range []struct {
+		failure error
+		stored  int64
+	}{{&net.OpError{Op: "dial", Err: errors.New("connection refused")}, 1}, {mysqldriver.ErrInvalidConn, 0}} {
+		failure = tc.failure
+		assert.Equal(t, tc.stored == 0, createLog(&Log{UserId: 3, Type: LogTypeConsume, ModelName: tc.failure.Error()}) != nil)
+		require.NoError(t, db.Model(&Log{}).Where("model_name = ?", tc.failure.Error()).Count(&count).Error)
+		assert.Equal(t, tc.stored, count)
+	}
 }
 
 // fakeClickHouseHTTP is a ClickHouse HTTP endpoint that answers what opening
