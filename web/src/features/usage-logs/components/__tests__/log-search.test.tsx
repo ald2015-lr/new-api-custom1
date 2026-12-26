@@ -104,7 +104,8 @@ function renderPage(search: string, component: typeof Page = Page) {
     (url: string, config?: ApiRequestConfig) => {
       const [path, query] = url.split('?')
       if (!path.startsWith('/api/log/self')) {
-        const data = path === '/api/subscription/self' ? { subscriptions: [] } : {}
+        const data =
+          path === '/api/subscription/self' ? { subscriptions: [] } : {}
         return Promise.resolve({ data: { success: true, data } })
       }
       return new Promise((resolve, reject) => {
@@ -191,7 +192,9 @@ describe('the total of the usage logs', () => {
     const count = await page.request(page.totals, 0)
     expect(count.params.get('model_name')).toBe('a')
     await count.answer({ total: 10000, total_capped: true })
-    expect(await screen.findByText(/^10[,.\s\u00a0\u202f]?000\+$/)).toBeVisible()
+    expect(
+      await screen.findByText(/^10[,.\s\u00a0\u202f]?000\+$/)
+    ).toBeVisible()
 
     await user.click(nextButton())
     await (
@@ -203,7 +206,9 @@ describe('the total of the usage logs', () => {
 
   it('needs no counting when the first page has every log', async () => {
     const page = renderPage('pageSize=10')
-    await (await page.request(page.list, 0)).answer(step(['model-1', 'model-2']))
+    await (
+      await page.request(page.list, 0)
+    ).answer(step(['model-1', 'model-2']))
 
     expect(await screen.findByText('model-1')).toBeVisible()
     expect(screen.getByText('2', { selector: 'span' })).toBeVisible()
@@ -323,9 +328,7 @@ describe('a search that takes longer than one request', () => {
   it('can be replaced by a new search at any time, which begins with the newest logs', async () => {
     const user = userEvent.setup()
     const page = renderPage('pageSize=2')
-    expect(
-      await screen.findByRole('button', { name: 'Search' })
-    ).toBeDisabled()
+    expect(await screen.findByRole('button', { name: 'Search' })).toBeDisabled()
     await (
       await page.request(page.list, 0)
     ).answer(step([], 'back-1', NOW - DAY))
@@ -340,7 +343,10 @@ describe('a search that takes longer than one request', () => {
     await waitFor(() =>
       expect(page.list().at(-1)?.params.has('cursor')).toBe(false)
     )
-    await page.list().at(-1)?.answer(step(['model-1']))
+    await page
+      .list()
+      .at(-1)
+      ?.answer(step(['model-1']))
     expect(await screen.findByText('model-1')).toBeVisible()
     expect(screen.queryByRole('progressbar')).toBeNull()
   })
@@ -367,7 +373,9 @@ describe('a search that takes longer than one request', () => {
     expect(screen.queryByText(/^0\+?$/)).toBeNull()
     expect(page.list()).toHaveLength(2)
 
-    await user.click(screen.getByRole('button', { name: 'Search further back' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Search further back' })
+    )
     const third = await page.request(page.list, 2)
     expect(third.params.get('cursor')).toBe('back-1')
     await third.answer(step(['model-1']))
@@ -392,7 +400,9 @@ describe('a search that takes longer than one request', () => {
     expect(page.list()).toHaveLength(1)
     expect(page.totals()).toHaveLength(0)
 
-    await user.click(screen.getByRole('button', { name: 'Search further back' }))
+    await user.click(
+      screen.getByRole('button', { name: 'Search further back' })
+    )
     const second = await page.request(page.list, 1)
     expect([
       second.params.get('page_size'),
@@ -404,7 +414,9 @@ describe('a search that takes longer than one request', () => {
 
     expect(await screen.findByText('model-3')).toBeVisible()
     expect(screen.getByText('model-1')).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'Search further back' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Search further back' })
+    ).toBeNull()
     expect(nextButton()).toBeEnabled()
 
     await user.click(nextButton())
@@ -439,7 +451,13 @@ describe('the statistics of the usage logs', () => {
     const page = renderPage('', StatsPage)
     const first = await page.request(page.stats, 0)
     expect(first.params.get('fast')).toBe('1')
-    await first.answer({ quota: 500000, rpm: 3, tpm: 40, next: 'n1', searched_to: NOW - DAY })
+    await first.answer({
+      quota: 500000,
+      rpm: 3,
+      tpm: 40,
+      next: 'n1',
+      searched_to: NOW - DAY,
+    })
 
     expect(await screen.findByText(`${formatLogQuota(500000)}+`)).toBeVisible()
     expect(screen.getByText('Adding up…')).toBeVisible()
@@ -447,7 +465,13 @@ describe('the statistics of the usage logs', () => {
     for (let part = 1; part < 5; part++) {
       const request = await page.request(page.stats, part)
       expect(request.params.get('cursor')).toBe(`n${part}`)
-      await request.answer({ quota: 500000, rpm: 0, tpm: 0, next: `n${part + 1}`, searched_to: NOW - (part + 1) * DAY })
+      await request.answer({
+        quota: 500000,
+        rpm: 0,
+        tpm: 0,
+        next: `n${part + 1}`,
+        searched_to: NOW - (part + 1) * DAY,
+      })
     }
 
     expect(await screen.findByText(`${formatLogQuota(2500000)}+`)).toBeVisible()
@@ -456,11 +480,28 @@ describe('the statistics of the usage logs', () => {
     expect(page.stats()).toHaveLength(5)
   })
 
+  it('show no amount before the first part is added up', async () => {
+    const page = renderPage('', StatsPage)
+    await (
+      await page.request(page.stats, 0)
+    ).answer({ quota: 0, rpm: 0, tpm: 0, next: 'n1', searched_to: NOW })
+
+    expect(await screen.findByText('Adding up…')).toBeVisible()
+    expect(screen.getByText('—')).toBeVisible()
+    expect(screen.queryByText(`${formatLogQuota(0)}+`)).toBeNull()
+  })
+
   it('are complete without a note when nothing is left', async () => {
     const page = renderPage('', StatsPage)
     await (
       await page.request(page.stats, 0)
-    ).answer({ quota: 500000, rpm: 0, tpm: 0, next: 'n1', searched_to: NOW - DAY })
+    ).answer({
+      quota: 500000,
+      rpm: 0,
+      tpm: 0,
+      next: 'n1',
+      searched_to: NOW - DAY,
+    })
     await (
       await page.request(page.stats, 1)
     ).answer({ quota: 250000, rpm: 0, tpm: 0, next: '', searched_to: 0 })

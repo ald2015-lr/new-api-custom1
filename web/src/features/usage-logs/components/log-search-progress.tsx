@@ -73,10 +73,9 @@ export function LogSearchProgress(props: LogSearchProgressProps) {
           'These are the matching logs since {{time}}. Older logs were not searched yet.',
           { time }
         )
-      : t(
-          'No matching log since {{time}}. Older logs were not searched yet.',
-          { time }
-        )
+      : t('No matching log since {{time}}. Older logs were not searched yet.', {
+          time,
+        })
   }
 
   return (

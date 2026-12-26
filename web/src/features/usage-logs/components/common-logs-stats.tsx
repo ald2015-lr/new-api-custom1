@@ -110,7 +110,10 @@ export function CommonLogsStats() {
   let quotaLabel = sensitiveVisible ? formatLogQuota(quota) : '••••'
   let quotaNote: string | undefined
   if (searchedTo) {
-    if (sensitiveVisible) quotaLabel = t('{{total}}+', { total: quotaLabel })
+    if (sensitiveVisible) {
+      const nothingYet = goesOn && quota === 0
+      quotaLabel = nothingYet ? '—' : t('{{total}}+', { total: quotaLabel })
+    }
     quotaNote = goesOn
       ? t('Adding up…')
       : t('since {{time}}', { time: formatTimestampToDate(searchedTo) })

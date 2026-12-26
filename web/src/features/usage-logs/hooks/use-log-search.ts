@@ -120,7 +120,13 @@ export function useLogSearch(options: LogSearchOptions) {
   const isAdmin = viewAccess !== 'self'
   const { page: _page, pageSize: _size, ...filters } = options.searchParams
   const searchKey = [logCategory, viewAccess, hideRechargeTypes, filters]
-  const keyOfPage = (index: number) => ['logs', ...searchKey, pageSize, index, t]
+  const keyOfPage = (index: number) => [
+    'logs',
+    ...searchKey,
+    pageSize,
+    index,
+    t,
+  ]
   const queryKey = keyOfPage(pageIndex)
 
   const query = useInfiniteQuery({
