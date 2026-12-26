@@ -94,7 +94,7 @@ const plainGet = api.get.bind(api)
 /**
  * Settles with the first answer, or with the last failure when none came. The
  * read is not sent again once its user signed out or changed: that request
- * would go out as somebody else.
+ * would go out as somebody else. Aborting config.signal ends both requests.
  */
 function getAskingAgain(
   url: string,
@@ -117,12 +117,18 @@ function getAskingAgain(
         reject(error)
       }
     }
+    const giveUp = () => {
+      clearTimeout(timer)
+      answered.abort()
+    }
     const timer = setTimeout(() => {
       // A public read may start before the session is restored.
       const sameUser =
         userId === undefined || userId === useAuthStore.getState().auth.user?.id
       if (sameUser) void ask()
     }, SLOW_READ_MS)
+    if (config.signal?.aborted) giveUp()
+    config.signal?.addEventListener?.('abort', giveUp, { once: true })
     void ask()
   })
 }

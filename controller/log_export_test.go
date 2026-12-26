@@ -495,3 +495,100 @@ func TestLogSearchThatTookTooLongIsNotAskedAgain(t *testing.T) {
 		assert.Equal(t, test.err.Error(), body["message_key"])
 	}
 }
+
+// The web console asks for a page without its total (fast=1) and goes on with
+// the cursor of the answer; the total and the statistics come on their own.
+func TestLogSearchOfTheConsole(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.User{}, &model.Log{}, &model.LogHour{}, &model.LogHourUsage{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	initManageUserAuthz(t, db)
+	const root, blind = 5, 4
+	require.NoError(t, authz.SetUserPermissions(blind, authz.PermissionsMap{authz.ResourceBilling: {authz.ActionRead: false}, authz.ResourceOps: {authz.ActionRead: false}}))
+	require.NoError(t, db.Create(&model.Channel{Id: 9, Name: "primary"}).Error)
+	now := time.Now().Unix()
+	var logs []model.Log
+	for i := range 9 {
+		logs = append(logs, model.Log{UserId: i%2 + 1, CreatedAt: now - 90 - int64(i)*24*3600, Type: model.LogTypeConsume, ChannelId: 9, Quota: 10, PromptTokens: 3, RequestId: fmt.Sprint("r", i),
+			Other: `{"admin_info":{"use_channel":["9"]},"root_info":{"node_name":"node-private"}}`})
+	}
+	logs = append(logs, model.Log{UserId: 1, CreatedAt: now - 30, Type: model.LogTypeTopup, Quota: 500, RequestId: "top-up"})
+	require.NoError(t, db.Create(&logs).Error)
+
+	// pages follows the cursor to the end and returns the answers.
+	pages := func(handler gin.HandlerFunc, id, role int, query string) (answers []map[string]any, requestIds []string) {
+		cursor := ""
+		for {
+			answer := callLogHandler(t, handler, id, role, "fast=1&"+query+"&cursor="+cursor)[0]
+			require.Equal(t, true, answer["success"], "%v", answer)
+			data := answer["data"].(map[string]any)
+			assert.Equal(t, []string{"items", "next", "page", "page_size", "searched_to"}, slices.Sorted(maps.Keys(data)))
+			answers = append(answers, data)
+			for _, item := range data["items"].([]any) {
+				requestIds = append(requestIds, item.(map[string]any)["request_id"].(string))
+			}
+			if cursor = data["next"].(string); cursor == "" {
+				return answers, requestIds
+			}
+		}
+	}
+
+	answers, found := pages(GetAllLogs, root, common.RoleRootUser, "page_size=4")
+	assert.Len(t, answers, 3)
+	assert.Equal(t, []string{"top-up", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"}, found)
+	item := answers[0]["items"].([]any)[1].(map[string]any)
+	assert.Equal(t, "primary", item["channel_name"])
+	assert.Contains(t, item["other"], "node-private")
+	answers, found = pages(GetAllLogs, blind, common.RoleAdminUser, "page_size=100")
+	assert.Equal(t, []string{"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"}, found, "without billing:read there are no recharge rows")
+	assert.NotContains(t, fmt.Sprint(answers), "node-private")
+	_, found = pages(GetAllLogs, blind, common.RoleAdminUser, "type=1")
+	assert.Empty(t, found)
+	assert.EqualValues(t, 9, callLogHandler(t, GetAllLogs, blind, common.RoleAdminUser, "count=only")[0]["data"].(map[string]any)["total"])
+	_, found = pages(GetAllLogs, root, common.RoleRootUser, "p=3&page_size=4")
+	assert.Equal(t, []string{"r7", "r8"}, found, "a link to a page needs no cursor")
+
+	// A user's own logs: numbered, without what only administrators see, and
+	// never older than allowed.
+	logSetting := operation_setting.GetLogSetting()
+	previousDays := logSetting.MaxRangeDays
+	logSetting.MaxRangeDays = 5
+	t.Cleanup(func() { logSetting.MaxRangeDays = previousDays })
+	answers, found = pages(GetUserLogs, 1, common.RoleCommonUser, "page_size=2&user_id=2&username=x&channel=1")
+	assert.Equal(t, []string{"top-up", "r0", "r2", "r4"}, found)
+	assert.NotContains(t, fmt.Sprint(answers), "node-private")
+	assert.NotContains(t, fmt.Sprint(answers), "use_channel")
+	assert.EqualValues(t, 1, answers[0]["items"].([]any)[0].(map[string]any)["id"])
+	rest := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, "fast=1&p=2&page_size=10&limit=3")[0]["data"].(map[string]any)
+	assert.Empty(t, rest["items"])
+	filled := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, fmt.Sprintf("fast=1&p=1&page_size=10&limit=3&cursor=%d.0.3600", now-10))[0]["data"].(map[string]any)
+	assert.EqualValues(t, 8, filled["items"].([]any)[0].(map[string]any)["id"], "the page has seven logs already")
+	assert.Equal(t, map[string]any{"total": float64(4), "total_capped": false}, callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, "count=only")[0]["data"])
+	for _, query := range []string{"fast=1", "count=only", "fast=1&cursor=" + fmt.Sprintf("%d.0.0", now-20*24*3600)} {
+		rejected := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query+fmt.Sprintf("&start_timestamp=%d", now-30*24*3600))[0]
+		assert.Equal(t, "The time range cannot exceed {{days}} days", rejected["message_key"], query)
+	}
+	older := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, "fast=1&cursor="+fmt.Sprintf("%d.0.0", now-20*24*3600))[0]["data"].(map[string]any)
+	assert.Empty(t, older["items"])
+	stillOpen := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, fmt.Sprintf("fast=1&start_timestamp=%d", now-5*24*3600-120))[0]
+	assert.Equal(t, true, stillOpen["success"], "the page was opened a while ago")
+	assert.Equal(t, false, callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, "fast=1&cursor=1")[0]["success"])
+
+	own := callLogHandler(t, GetLogsSelfStat, 1, common.RoleCommonUser, "fast=1")[0]["data"]
+	assert.Equal(t, map[string]any{"quota": float64(30), "rpm": float64(0), "tpm": float64(0), "next": "", "searched_to": float64(0)}, own)
+	require.NoError(t, db.Create(&model.Log{UserId: 2, CreatedAt: now, Type: model.LogTypeConsume, ChannelId: 9, Quota: 1, PromptTokens: 3, CompletionTokens: 4, RequestId: "now"}).Error)
+	all := callLogHandler(t, GetLogsStat, root, common.RoleRootUser, "fast=1&channel=9&request_id=r1")[0]["data"]
+	assert.Equal(t, map[string]any{"quota": float64(91), "rpm": float64(1), "tpm": float64(7), "next": "", "searched_to": float64(0)}, all)
+
+	// Nobody reads the answer of a page that was closed.
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/log?fast=1", nil).WithContext(ctx)
+	c.Set("id", root)
+	c.Set("role", common.RoleRootUser)
+	GetAllLogs(c)
+	assert.Empty(t, recorder.Body.String())
+}

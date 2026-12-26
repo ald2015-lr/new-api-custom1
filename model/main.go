@@ -467,6 +467,7 @@ func mainTables() []any {
 		&Ability{},
 		&Log{},
 		&LogHour{},
+		&LogHourUsage{},
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
@@ -607,7 +608,7 @@ func addTopUpPromotionColumns() error {
 
 func migrateLOGDB() error {
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		tables := []any{&AuditLog{}, &Log{}, &LogHour{}}
+		tables := []any{&AuditLog{}, &Log{}, &LogHour{}, &LogHourUsage{}}
 		return migrateBesideOtherNodes(LOG_DB, tables, func() error { return autoMigrateTables(LOG_DB, tables...) })
 	}
 	if err := MigrateAuditLogs(); err != nil {

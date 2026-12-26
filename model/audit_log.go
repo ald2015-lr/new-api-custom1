@@ -342,7 +342,7 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) (logs []*
 	if !totalCapped && int64(start) >= total {
 		return logs, total, false, nil
 	}
-	err = query.Select(logPageColumns("*", "")).Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error
+	err = query.Select(logPageColumns(query, "*", "")).Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error
 	if err != nil {
 		return nil, 0, false, logPageError(err, err)
 	}

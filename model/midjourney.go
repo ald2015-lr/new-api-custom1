@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strconv"
 	"time"
 
 	"gorm.io/gorm"
@@ -42,35 +43,7 @@ type TaskQueryParams struct {
 	EndTimestamp   string
 }
 
-func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryParams) ([]*Midjourney, error) {
-	var tasks []*Midjourney
-
-	// 初始化查询构建器
-	query := DB.Where("user_id = ?", userId)
-
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
-	}
-	if queryParams.StartTimestamp != "" {
-		// 假设您已将前端传来的时间戳转换为数据库所需的时间格式，并处理了时间戳的验证和解析
-		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
-	}
-	if queryParams.EndTimestamp != "" {
-		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
-	}
-
-	// 获取数据
-	err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	return tasks, err
-}
-
-func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) ([]*Midjourney, error) {
-	var tasks []*Midjourney
-
-	// 初始化查询构建器
-	query := DB
-
-	// 添加过滤条件
+func (queryParams TaskQueryParams) apply(query *gorm.DB) *gorm.DB {
 	if queryParams.ChannelID != "" {
 		query = query.Where("channel_id = ?", queryParams.ChannelID)
 	}
@@ -83,10 +56,27 @@ func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) ([]*Midjour
 	if queryParams.EndTimestamp != "" {
 		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
 	}
+	return query
+}
 
-	// 获取数据
-	err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	return tasks, err
+func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryParams) (tasks []*Midjourney, err error) {
+	db, cancel := quotaDataDB()
+	defer cancel()
+	queryParams.ChannelID = "" // users do not see the channels
+	err = queryParams.apply(db.Where("user_id = ?", userId)).Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, logPageError(err, err)
+}
+
+func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) (tasks []*Midjourney, err error) {
+	db, cancel := quotaDataDB()
+	defer cancel()
+	order := "id desc"
+	if queryParams.ChannelID+queryParams.MjID == "" {
+		end, _ := strconv.ParseInt(queryParams.EndTimestamp, 10, 64)
+		order = newestTasksFirst(end, time.Now().UnixMilli())
+	}
+	err = queryParams.apply(db).Order(order).Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, logPageError(err, err)
 }
 
 func GetAllUnFinishTasks() []*Midjourney {
@@ -285,39 +275,13 @@ func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 		Updates(params).Error
 }
 
-// CountAllTasks returns total midjourney tasks for admin query
-func CountAllTasks(queryParams TaskQueryParams) (int64, error) {
-	var total int64
-	query := DB.Model(&Midjourney{})
-	if queryParams.ChannelID != "" {
-		query = query.Where("channel_id = ?", queryParams.ChannelID)
-	}
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
-	}
-	if queryParams.StartTimestamp != "" {
-		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
-	}
-	if queryParams.EndTimestamp != "" {
-		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
-	}
-	err := query.Count(&total).Error
-	return total, err
+// CountAllTasks counts the drawings that match, as countTasks does.
+func CountAllTasks(queryParams TaskQueryParams) (total int64, atLeast bool, err error) {
+	return countTasks(queryParams.apply(DB.Model(&Midjourney{})))
 }
 
-// CountAllUserTask returns total midjourney tasks for user
-func CountAllUserTask(userId int, queryParams TaskQueryParams) (int64, error) {
-	var total int64
-	query := DB.Model(&Midjourney{}).Where("user_id = ?", userId)
-	if queryParams.MjID != "" {
-		query = query.Where("mj_id = ?", queryParams.MjID)
-	}
-	if queryParams.StartTimestamp != "" {
-		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
-	}
-	if queryParams.EndTimestamp != "" {
-		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
-	}
-	err := query.Count(&total).Error
-	return total, err
+// CountAllUserTask counts the drawings of a user that match.
+func CountAllUserTask(userId int, queryParams TaskQueryParams) (total int64, atLeast bool, err error) {
+	queryParams.ChannelID = ""
+	return countTasks(queryParams.apply(DB.Model(&Midjourney{}).Where("user_id = ?", userId)))
 }

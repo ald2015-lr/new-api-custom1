@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient, useIsFetching, useQuery } from '@tanstack/react-query'
+import { useQueryClient, useQuery } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { Eye, EyeOff } from 'lucide-react'
@@ -49,6 +49,7 @@ import {
   LOG_TYPE_FILTERS,
   RECHARGE_LOG_TYPE_FILTER_VALUES,
 } from '../constants'
+import { searchLogsAgain, useIsReadingLogs } from '../hooks/use-log-search'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
 import type { CommonLogFilters } from '../types'
@@ -139,7 +140,7 @@ export function CommonLogsFilterBar<TData>(
     [hideRechargeTypes]
   )
   const { sensitiveVisible, setSensitiveVisible } = useUsageLogsContext()
-  const fetchingLogs = useIsFetching({ queryKey: ['logs'] })
+  const readingLogs = useIsReadingLogs()
   const { data: adminGroups } = useQuery({
     queryKey: ['groups', 'selectable'],
     queryFn: async () => requireServerSuccess(await getSelectableGroups()),
@@ -242,8 +243,7 @@ export function CommonLogsFilterBar<TData>(
           page: 1,
         },
       })
-      queryClient.invalidateQueries({ queryKey: ['logs'] })
-      queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+      searchLogsAgain(queryClient)
     },
     [filters, logType, navigate, queryClient]
   )
@@ -270,8 +270,7 @@ export function CommonLogsFilterBar<TData>(
         ...resetSearch,
       },
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+    searchLogsAgain(queryClient)
   }, [navigate, queryClient])
 
   const handleKeyDown = useCallback(
@@ -536,7 +535,7 @@ export function CommonLogsFilterBar<TData>(
       advancedFilterCount={expandedFilterCount}
       hasActiveFilters={hasAdditionalFilters}
       onSearch={() => handleApply()}
-      searchLoading={fetchingLogs > 0}
+      searchLoading={readingLogs}
       onReset={handleReset}
     />
   )

@@ -39,5 +39,7 @@ declare module '@tanstack/react-table' {
     // The row count is where the server stopped counting: more rows match
     // (set by useDataTable's totalCountCapped).
     totalCountCapped?: boolean
+    // The row count is still being counted (useDataTable's totalCountPending).
+    totalCountPending?: boolean
   }
 }

@@ -324,6 +324,104 @@ func TestLogPagesSkipNewerLogs(t *testing.T) {
 	}
 }
 
+// The lists of tasks and drawings do not go through what is newer than a past
+// period either, and count like the usage logs.
+func TestTaskListsSkipNewerTasksDatabaseMatrix(t *testing.T) {
+	const count = 3000
+	begin := time.Now().Unix() - 10*count // submitted one every ten seconds
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useLogPageDatabase(t, dialect, &Task{}, &Midjourney{}, &User{})
+			tasks, drawings := make([]Task, count), make([]Midjourney, count)
+			for i := range count {
+				at := begin + int64(i)*10
+				tasks[i] = Task{TaskID: fmt.Sprint("task-", i), UserId: i%3 + 1, ChannelId: i%4 + 1, SubmitTime: at}
+				drawings[i] = Midjourney{MjId: fmt.Sprint("task-", i), UserId: i%3 + 1, ChannelId: i%4 + 1, SubmitTime: at * 1000}
+			}
+			require.NoError(t, db.CreateInBatches(&tasks, 500).Error)
+			require.NoError(t, db.CreateInBatches(&drawings, 500).Error)
+			previousCap := LogCountCap
+			LogCountCap = 100
+			t.Cleanup(func() { LogCountCap = previousCap })
+			for _, test := range []struct {
+				user, channel, until int
+				want                 []int
+				total                int64
+				atLeast              bool
+			}{
+				{0, 0, 0, []int{2997, 2996, 2995}, 100, true},
+				{0, 0, 60, []int{58, 57, 56}, 61, false},
+				{0, 2, 60, []int{49, 45, 41}, 15, false},
+				{2, 0, 0, []int{2992, 2989, 2986}, 100, true},
+				{2, 2, 60, []int{52, 49, 46}, 20, false}, // no channel filter for users
+			} {
+				want := []string{}
+				for _, i := range test.want {
+					want = append(want, fmt.Sprint("task-", i))
+				}
+				params, drawingParams := SyncTaskQueryParams{}, TaskQueryParams{}
+				if test.channel != 0 {
+					params.ChannelID = fmt.Sprint(test.channel)
+				}
+				if test.until != 0 {
+					params.EndTimestamp = begin + int64(test.until)*10
+				}
+				drawingParams.ChannelID = params.ChannelID
+				if test.until != 0 {
+					drawingParams.EndTimestamp = fmt.Sprint(params.EndTimestamp * 1000)
+				}
+				var listed []*Task
+				var drawn []*Midjourney
+				var total, drawnTotal int64
+				var atLeast, drawnAtLeast bool
+				var errs [4]error
+				if test.user == 0 {
+					listed, errs[0] = TaskGetAllTasks(2, 3, params)
+					drawn, errs[1] = GetAllTasks(2, 3, drawingParams)
+					total, atLeast, errs[2] = TaskCountAllTasks(params)
+					drawnTotal, drawnAtLeast, errs[3] = CountAllTasks(drawingParams)
+				} else {
+					listed, errs[0] = TaskGetAllUserTask(test.user, 2, 3, params)
+					drawn, errs[1] = GetAllUserTask(test.user, 2, 3, drawingParams)
+					total, atLeast, errs[2] = TaskCountAllUserTask(test.user, params)
+					drawnTotal, drawnAtLeast, errs[3] = CountAllUserTask(test.user, drawingParams)
+				}
+				require.NoError(t, errors.Join(errs[:]...))
+				ids, drawnIds := []string{}, []string{}
+				for i := range listed {
+					ids, drawnIds = append(ids, listed[i].TaskID), append(drawnIds, drawn[i].MjId)
+				}
+				assert.Equal(t, want, ids, "%+v", test)
+				assert.Equal(t, want, drawnIds, "%+v", test)
+				assert.Equal(t, []any{test.total, test.atLeast, test.total, test.atLeast}, []any{total, atLeast, drawnTotal, drawnAtLeast}, "%+v", test)
+			}
+			if dialect != "mysql" {
+				return
+			}
+			for name, list := range map[string]func() error{
+				"tasks": func() error {
+					_, err := TaskGetAllTasks(0, 20, SyncTaskQueryParams{EndTimestamp: begin + 500})
+					return err
+				},
+				"drawings": func() error {
+					_, err := GetAllTasks(0, 20, TaskQueryParams{EndTimestamp: fmt.Sprint((begin + 500) * 1000)})
+					return err
+				},
+			} {
+				var rows int64
+				require.NoError(t, db.Exec("FLUSH LOCAL STATUS").Error)
+				require.NoError(t, list())
+				var status []struct{ Value int64 }
+				require.NoError(t, db.Raw("SHOW SESSION STATUS LIKE 'Handler_read%'").Scan(&status).Error)
+				for _, counter := range status {
+					rows += counter.Value
+				}
+				assert.Less(t, rows, int64(200), name)
+			}
+		})
+	}
+}
+
 func TestLogExportEndsWhenAPageTakesTooLong(t *testing.T) {
 	db := useLogPageDatabase(t, "mysql", &Log{}, &User{})
 	logs := make([]Log, 20_000)

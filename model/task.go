@@ -333,46 +333,7 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 	return t
 }
 
-func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQueryParams) ([]*Task, error) {
-	var tasks []*Task
-
-	// 初始化查询构建器
-	query := DB.Where("user_id = ?", userId)
-
-	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
-	}
-	if queryParams.Action != "" {
-		query = query.Where("action = ?", queryParams.Action)
-	}
-	if queryParams.Status != "" {
-		query = query.Where("status = ?", queryParams.Status)
-	}
-	if queryParams.Platform != "" {
-		query = query.Where("platform = ?", queryParams.Platform)
-	}
-	if queryParams.StartTimestamp != 0 {
-		// 假设您已将前端传来的时间戳转换为数据库所需的时间格式，并处理了时间戳的验证和解析
-		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
-	}
-	if queryParams.EndTimestamp != 0 {
-		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
-	}
-
-	// 获取数据
-	// Task lists never render the persisted upstream snapshot; the dashboard
-	// loads media through the artifacts endpoint instead.
-	err := query.Omit("channel_id", "data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	return tasks, err
-}
-
-func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) ([]*Task, error) {
-	var tasks []*Task
-
-	// 初始化查询构建器
-	query := DB
-
-	// 添加过滤条件
+func (queryParams SyncTaskQueryParams) apply(query *gorm.DB) *gorm.DB {
 	if queryParams.ChannelID != "" {
 		query = query.Where("channel_id = ?", queryParams.ChannelID)
 	}
@@ -400,10 +361,61 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) ([]
 	if queryParams.EndTimestamp != 0 {
 		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
 	}
+	return query
+}
 
-	// 获取数据
-	err := query.Omit("data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	return tasks, err
+// ofUser leaves out the filters that only administrators have.
+func (queryParams SyncTaskQueryParams) ofUser() SyncTaskQueryParams {
+	queryParams.ChannelID, queryParams.UserID, queryParams.UserIDs = "", "", nil
+	return queryParams
+}
+
+func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQueryParams) (tasks []*Task, err error) {
+	db, cancel := quotaDataDB()
+	defer cancel()
+	// Task lists never render the persisted upstream snapshot; the dashboard
+	// loads media through the artifacts endpoint instead.
+	query := queryParams.ofUser().apply(db.Where("user_id = ?", userId)).Omit("channel_id", "data")
+	err = query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, logPageError(err, err)
+}
+
+func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) (tasks []*Task, err error) {
+	db, cancel := quotaDataDB()
+	defer cancel()
+	order := "id desc"
+	if queryParams.ChannelID+queryParams.UserID+queryParams.TaskID == "" && len(queryParams.UserIDs) == 0 {
+		order = newestTasksFirst(queryParams.EndTimestamp, time.Now().Unix())
+	}
+	err = queryParams.apply(db).Omit("data").Order(order).Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, logPageError(err, err)
+}
+
+// newestTasksFirst is the order of a list of all users' tasks or drawings until
+// end, 0 for all; both times have the unit of submit_time. In the order of the
+// ids the database would go through everything that is newer than a past period.
+func newestTasksFirst(end int64, now int64) string {
+	if end != 0 && end < now {
+		return "submit_time desc, id desc"
+	}
+	return "id desc"
+}
+
+// countTasks counts the tasks or drawings query matches up to LogCountCap, for a
+// few seconds. atLeast reports that more match, or may match.
+func countTasks(query *gorm.DB) (total int64, atLeast bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), logSearchTime+logTimeoutMargin)
+	defer cancel()
+	db := DB.WithContext(ctx)
+	matching := query.WithContext(ctx).Select("1").Limit(LogCountCap + 1)
+	err = db.Table("(?) AS matching", matching).Select(quotaDataColumns(db, "count(*)", "")).Scan(&total).Error
+	if err != nil && logPageError(err, nil) != nil {
+		return 0, true, nil // the list is of use without its total
+	}
+	if total > int64(LogCountCap) {
+		return int64(LogCountCap), true, err
+	}
+	return total, false, err
 }
 
 // FillTaskUsernames sets the present name of each task's user, also of a
@@ -895,66 +907,16 @@ type TaskQuotaUsage struct {
 	Count float64 `json:"count"`
 }
 
-// TaskCountAllTasks returns total tasks that match the given query params (admin usage)
-func TaskCountAllTasks(queryParams SyncTaskQueryParams) (int64, error) {
-	var total int64
-	query := DB.Model(&Task{})
-	if queryParams.ChannelID != "" {
-		query = query.Where("channel_id = ?", queryParams.ChannelID)
-	}
-	if queryParams.Platform != "" {
-		query = query.Where("platform = ?", queryParams.Platform)
-	}
-	if queryParams.UserID != "" {
-		query = query.Where("user_id = ?", queryParams.UserID)
-	}
-	if len(queryParams.UserIDs) != 0 {
-		query = query.Where("user_id in (?)", queryParams.UserIDs)
-	}
-	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
-	}
-	if queryParams.Action != "" {
-		query = query.Where("action = ?", queryParams.Action)
-	}
-	if queryParams.Status != "" {
-		query = query.Where("status = ?", queryParams.Status)
-	}
-	if queryParams.StartTimestamp != 0 {
-		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
-	}
-	if queryParams.EndTimestamp != 0 {
-		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
-	}
-	err := query.Count(&total).Error
-	return total, err
+// TaskCountAllTasks counts the tasks that match, as countTasks does (admin usage).
+func TaskCountAllTasks(queryParams SyncTaskQueryParams) (total int64, atLeast bool, err error) {
+	return countTasks(queryParams.apply(DB.Model(&Task{})))
 }
 
-// TaskCountAllUserTask returns total tasks for given user
-func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) (int64, error) {
-	var total int64
-	query := DB.Model(&Task{}).Where("user_id = ?", userId)
-	if queryParams.TaskID != "" {
-		query = query.Where("task_id = ?", queryParams.TaskID)
-	}
-	if queryParams.Action != "" {
-		query = query.Where("action = ?", queryParams.Action)
-	}
-	if queryParams.Status != "" {
-		query = query.Where("status = ?", queryParams.Status)
-	}
-	if queryParams.Platform != "" {
-		query = query.Where("platform = ?", queryParams.Platform)
-	}
-	if queryParams.StartTimestamp != 0 {
-		query = query.Where("submit_time >= ?", queryParams.StartTimestamp)
-	}
-	if queryParams.EndTimestamp != 0 {
-		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
-	}
-	err := query.Count(&total).Error
-	return total, err
+// TaskCountAllUserTask counts the tasks of a user that match.
+func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) (total int64, atLeast bool, err error) {
+	return countTasks(queryParams.ofUser().apply(DB.Model(&Task{}).Where("user_id = ?", userId)))
 }
+
 func (t *Task) ToOpenAIVideo() *dto.OpenAIVideo {
 	openAIVideo := dto.NewOpenAIVideo()
 	openAIVideo.ID = t.TaskID

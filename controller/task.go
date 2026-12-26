@@ -413,6 +413,23 @@ func taskArtifactClientHeaders(headers http.Header) map[string]string {
 	Artifact projection is confined to the explicit endpoints above.
 */
 
+// taskPage is a page of the task or drawing list. Like the usage logs they count
+// at most model.LogCountCap entries: TotalCapped reports that more may match than
+// Total.
+type taskPage struct {
+	*common.PageInfo
+	TotalCapped bool `json:"total_capped"`
+}
+
+func newTaskPage(pageInfo *common.PageInfo, shown int, total int64, atLeast bool) taskPage {
+	if atLeast {
+		// The count may have ended early.
+		total = max(total, int64(pageInfo.GetStartIdx()+shown))
+	}
+	pageInfo.SetTotal(int(total))
+	return taskPage{PageInfo: pageInfo, TotalCapped: atLeast}
+}
+
 func GetAllTask(c *gin.Context) {
 	pageInfo := logPageQuery(c)
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
@@ -420,17 +437,16 @@ func GetAllTask(c *gin.Context) {
 	queryParams := model.SyncTaskQueryParams{Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ChannelID: c.Query("channel_id")}
 	items, err := model.TaskGetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
-	total, err := model.TaskCountAllTasks(queryParams)
+	total, atLeast, err := model.TaskCountAllTasks(queryParams)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(tasksToDto(items, true, c.GetInt("role"), canViewUpstreamDiagnostics(c)))
-	common.ApiSuccess(c, pageInfo)
+	common.ApiSuccess(c, newTaskPage(pageInfo, len(items), total, atLeast))
 }
 
 func GetUserTask(c *gin.Context) {
@@ -441,17 +457,16 @@ func GetUserTask(c *gin.Context) {
 	queryParams := model.SyncTaskQueryParams{Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp}
 	items, err := model.TaskGetAllUserTask(userID, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
-	total, err := model.TaskCountAllUserTask(userID, queryParams)
+	total, atLeast, err := model.TaskCountAllUserTask(userID, queryParams)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(tasksToDto(items, false, common.RoleCommonUser, false))
-	common.ApiSuccess(c, pageInfo)
+	common.ApiSuccess(c, newTaskPage(pageInfo, len(items), total, atLeast))
 }
 
 // tasksToDto shapes tasks for a viewer of viewerRole; upstreamDiagnostics
