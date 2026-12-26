@@ -84,6 +84,10 @@ export const api = axios.create({
  */
 export const SLOW_READ_MS = 3_000
 
+/**
+ * Reads under way, which an identical read joins. A change that is answered
+ * empties the map: a read that began before may show the state before it.
+ */
 const inFlightGet = new Map<string, Promise<unknown>>()
 const plainGet = api.get.bind(api)
 
@@ -143,7 +147,7 @@ api.get = ((url: string, config: ApiRequestConfig = {}) => {
   if (existingRequest) return existingRequest
 
   const request = originalGet(url, config).finally(() => {
-    inFlightGet.delete(key)
+    if (inFlightGet.get(key) === request) inFlightGet.delete(key)
   })
   inFlightGet.set(key, request)
   return request
@@ -191,6 +195,7 @@ function accountChanged(config: ApiRequestConfig): CanceledError<unknown> {
 api.interceptors.response.use(
   (response) => {
     checkServerVersionHeader(response.headers)
+    if (!isReadMethod(response.config)) inFlightGet.clear()
 
     // A response answered for another user (a shared cache replaying it) never
     // reaches the page. The server names a user only for a request that
@@ -230,6 +235,8 @@ api.interceptors.response.use(
     checkServerVersionHeader(error?.response?.headers)
 
     const config = error?.config as ApiRequestConfig | undefined
+    // A change that failed may still be stored, whole or in part.
+    if (config && !isReadMethod(config)) inFlightGet.clear()
     const echoed = readAuthUserId(error?.response?.headers)
     if (
       config &&

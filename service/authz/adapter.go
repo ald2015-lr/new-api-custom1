@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
@@ -20,8 +21,10 @@ func newGormAdapter(db *gorm.DB) *gormAdapter {
 }
 
 func (a *gormAdapter) LoadPolicy(m casbinmodel.Model) error {
+	ctx, cancel := context.WithTimeout(context.Background(), policyReadTimeout)
+	defer cancel()
 	var rules []model.CasbinRule
-	if err := a.db.Order("id asc").Find(&rules).Error; err != nil {
+	if err := a.db.WithContext(ctx).Order("id asc").Find(&rules).Error; err != nil {
 		return err
 	}
 	for _, rule := range rules {

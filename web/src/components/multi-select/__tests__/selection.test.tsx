@@ -180,3 +180,33 @@ describe('multi-select escape key', () => {
     expect(onEscape).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('multi-select Enter without a highlighted option', () => {
+  it.each([
+    ['adds a known value', { allowCreate: true }, 'c', 'c'],
+    ['adds a new value', { allowCreate: true }, 'new', 'new'],
+    ['adds a value from a fixed list', { allowCreate: false }, 'c', 'c'],
+    ['drops an unknown value', { allowCreate: false }, 'new', ''],
+  ])(
+    '%s and does not submit the form around it',
+    async (_, props, typed, selected) => {
+      const user = userEvent.setup()
+      const submit = vi.fn((event: React.FormEvent) => event.preventDefault())
+      render(
+        <form onSubmit={submit}>
+          <Fixture {...props} />
+          <button type='submit'>Save</button>
+        </form>
+      )
+      const input = screen.getByRole('combobox')
+
+      await user.type(input, `${typed}{Enter}`)
+
+      expect(submit).not.toHaveBeenCalled()
+      expect(screen.getByLabelText('Selected values').textContent).toBe(
+        selected
+      )
+      expect(input).toHaveValue('')
+    }
+  )
+})

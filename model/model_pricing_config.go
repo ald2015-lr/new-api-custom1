@@ -139,10 +139,11 @@ var modelPricingOptionKeys = []string{
 var modelPricingMutationMu sync.Mutex
 
 // modelPricingSaveLimit is how long after its start a save of prices may still
-// begin its COMMIT, the wait for the saves before it included. The console
-// relies on it: prices that are not stored SAVE_TIMEOUT_MS
-// (web/src/features/model-pricing/api.ts) after it sent them will not be stored
-// any more. All attempts of runSave fit in.
+// begin its COMMIT, the wait for the saves before it included. runSave limits
+// only the wait for each answer. The console relies on this one: prices that
+// are not stored SAVE_TIMEOUT_MS (web/src/features/model-pricing/api.ts) after
+// it sent them will not be stored any more. Three attempts without an answer
+// fit in, and so do hundreds of prices over a slow line.
 const modelPricingSaveLimit = 50 * time.Second
 
 func IsModelPricingOption(key string) bool {
@@ -1009,8 +1010,10 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 
 // mutateModelPricingOptions stores what mutate changes in the pricing rows,
 // puts it in force on this node and returns it. mutate runs again when the
-// transaction does (see runSave). A ctx without a deadline is for a mutate that
-// also changes the channels (see runLongSave).
+// transaction does (see runSave), so what it fills in must stay that of the last
+// run that got through. Prices alone have modelPricingSaveLimit as the deadline
+// of ctx; a mutate that also changes the channels takes the longer the more
+// there are, and has none.
 func mutateModelPricingOptions(ctx context.Context, mutate func(tx *gorm.DB, stored *storedModelPricing) error) (*storedModelPricing, error) {
 	task, err := newSyncTask(SyncTopicOptions)
 	if err != nil {
@@ -1027,12 +1030,7 @@ func mutateModelPricingOptions(ctx context.Context, mutate func(tx *gorm.DB, sto
 	var saved *storedModelPricing
 	var rows map[string]string
 	var taskID int64
-	run := runSave
-	if _, limited := ctx.Deadline(); !limited {
-		run = runLongSave
-	}
-	if err := run(ctx, func(tx *gorm.DB) error {
-		taskID = 0
+	if err := runSave(ctx, func(tx *gorm.DB) error {
 		stored, err := lockModelPricing(tx)
 		if err != nil {
 			return err
@@ -1061,8 +1059,7 @@ func mutateModelPricingOptions(ctx context.Context, mutate func(tx *gorm.DB, sto
 		if err := writeOptionRows(tx, changed, len(stored.duplicated) > 0); err != nil {
 			return err
 		}
-		taskID, err = addOptionSyncTask(tx, task)
-		return err
+		return addOptionSyncTask(tx, task, &taskID)
 	}, optionSaveStored(task)); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && !errors.As(err, new(*common.Message)) {
 			// ctx ended while the save waited for the ones before it.

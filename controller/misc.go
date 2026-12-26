@@ -38,7 +38,17 @@ func TestStatus(c *gin.Context) {
 }
 
 func GetStatus(c *gin.Context) {
+	// Sent without the option lock: a client that reads slowly, or not at all,
+	// would hold it, and with the next change of a setting every request waits.
+	payload, err := statusPayload()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+}
 
+func statusPayload() ([]byte, error) {
 	cs := console_setting.GetConsoleSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
 	// GetFingerprintSetting takes the option lock itself.
@@ -191,12 +201,11 @@ func GetStatus(c *gin.Context) {
 		data["custom_oauth_providers"] = providersInfo
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	return common.Marshal(gin.H{
 		"success": true,
 		"message": "",
 		"data":    data,
 	})
-	return
 }
 
 func GetNotice(c *gin.Context) {
@@ -223,13 +232,13 @@ func GetPrivacyPolicy(c *gin.Context) {
 
 func GetMidjourney(c *gin.Context) {
 	common.OptionMapRWMutex.RLock()
-	defer common.OptionMapRWMutex.RUnlock()
+	midjourney := common.OptionMap["Midjourney"]
+	common.OptionMapRWMutex.RUnlock()
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    common.OptionMap["Midjourney"],
+		"data":    midjourney,
 	})
-	return
 }
 
 func GetHomePageContent(c *gin.Context) {

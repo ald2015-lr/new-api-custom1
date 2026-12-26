@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,8 +17,8 @@ import (
 func resetPricingEndpointTestTables(t *testing.T) {
 	t.Helper()
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = true
-	require.NoError(t, DB.AutoMigrate(&Channel{}, &Ability{}, &Model{}, &Vendor{}))
+	setMemoryCache(true)
+	require.NoError(t, DB.AutoMigrate(&Channel{}, &Ability{}, &Model{}, &Vendor{}, &SystemTask{}, &SystemTaskLock{}))
 	for _, table := range []string{"abilities", "channels", "models", "vendors"} {
 		require.NoError(t, DB.Exec("DELETE FROM "+table).Error)
 	}
@@ -29,7 +30,7 @@ func resetPricingEndpointTestTables(t *testing.T) {
 		}
 		InitChannelCache()
 		InvalidatePricingCache()
-		common.MemoryCacheEnabled = originalMemoryCacheEnabled
+		setMemoryCache(originalMemoryCacheEnabled)
 	})
 }
 
@@ -48,14 +49,16 @@ func insertPricingEndpointChannel(t *testing.T, channelID int, channelType int, 
 	require.NoError(t, DB.Create(channel).Error)
 }
 
+// insertPricingEndpointAbility adds a model to a stored channel, with its
+// ability, and reloads the channel cache.
 func insertPricingEndpointAbility(t *testing.T, channelID int, modelName string) {
 	t.Helper()
-	require.NoError(t, DB.Create(&Ability{
-		Group:     "default",
-		Model:     modelName,
-		ChannelId: channelID,
-		Enabled:   true,
-	}).Error)
+	var channel Channel
+	require.NoError(t, DB.First(&channel, "id = ?", channelID).Error)
+	channel.Models = strings.Trim(channel.Models+","+modelName, ",")
+	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channelID).Update("models", channel.Models).Error)
+	require.NoError(t, channel.UpdateAbilities(nil))
+	InitChannelCache()
 }
 
 func pricingEndpointAdvancedCustomConfig(routes ...dto.AdvancedCustomRoute) dto.ChannelOtherSettings {
@@ -305,6 +308,12 @@ func TestInitChannelCacheInvalidatesStartupPricingBuiltBeforeChannelCache(t *tes
 		},
 	))
 	insertPricingEndpointAbility(t, 302, "gemini-3.5-flash")
+
+	// As before the first load.
+	channelSyncLock.Lock()
+	channelsIDM, group2model2channels, channel2advancedCustomConfig = nil, nil, nil
+	channelSyncLock.Unlock()
+	InvalidatePricingCache()
 
 	staleByModel := pricingEndpointTypesFromPricing(GetPricing())
 	require.Equal(t, []constant.EndpointType{constant.EndpointTypeOpenAI}, staleByModel["gemini-3.5-flash"])

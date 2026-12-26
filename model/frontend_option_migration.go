@@ -22,6 +22,17 @@ func MigrateRetiredFrontendOptions() error {
 		return errors.New("database is not initialized")
 	}
 
+	sources := []string{"ApiInfo", "Announcements", "FAQ", "UptimeKumaUrl", "UptimeKumaSlug"}
+	stored, err := storedOptions(append(sources, retiredThemeOptionKey))
+	if err != nil {
+		return err
+	}
+	themeNormalized := stored[retiredThemeOptionKey] == "default"
+	delete(stored, retiredThemeOptionKey)
+	if themeNormalized && len(stored) == 0 {
+		return nil
+	}
+
 	var migrationErrors []error
 	if err := normalizeRetiredThemeOption(); err != nil {
 		migrationErrors = append(migrationErrors, fmt.Errorf("normalize %s: %w", retiredThemeOptionKey, err))
@@ -45,6 +56,19 @@ func MigrateRetiredFrontendOptions() error {
 		migrationErrors = append(migrationErrors, err)
 	}
 	return errors.Join(migrationErrors...)
+}
+
+// storedOptions reads the options with these keys that the database has.
+func storedOptions(keys []string) (map[string]string, error) {
+	var options []Option
+	if err := DB.Where(map[string]any{"key": keys}).Find(&options).Error; err != nil {
+		return nil, err
+	}
+	stored := make(map[string]string, len(options))
+	for _, option := range options {
+		stored[option.Key] = option.Value
+	}
+	return stored, nil
 }
 
 func normalizeRetiredThemeOption() error {

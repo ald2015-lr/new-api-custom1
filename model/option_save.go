@@ -33,7 +33,6 @@ func storeOptions(values map[string]string) error {
 	keys := slices.Sorted(maps.Keys(values))
 	var taskID int64
 	if err := runSave(context.Background(), func(tx *gorm.DB) error {
-		taskID = 0
 		var rows []Option
 		if err := lockForUpdate(tx).Where(map[string]any{"key": keys}).Order(clause.OrderByColumn{Column: clause.Column{Name: "key"}}).Find(&rows).Error; err != nil {
 			return err
@@ -58,8 +57,7 @@ func storeOptions(values map[string]string) error {
 		if err := writeOptionRows(tx, options, false); err != nil {
 			return err
 		}
-		taskID, err = addOptionSyncTask(tx, task)
-		return err
+		return addOptionSyncTask(tx, task, &taskID)
 	}, optionSaveStored(task)); err != nil {
 		return err
 	}
@@ -71,6 +69,8 @@ func storeOptions(values map[string]string) error {
 // transaction: the write can be repeated, and the periodic reload of the other
 // nodes makes up for a sync task that could not be added. When the answer to a
 // write got lost, it looks what is stored before it tells that anything failed.
+// An attempt waits as long for its answers as runSave for one: a statement that
+// hangs or waits for somebody's row lock must not hold up the page for minutes.
 func storeOption(key, value string) error {
 	stored := func(db *gorm.DB) (bool, error) {
 		var rows []Option
@@ -84,12 +84,14 @@ func storeOption(key, value string) error {
 	}
 	written, unanswered := false, false
 	for attempt := 1; ; attempt++ {
-		found, err := stored(DB)
+		ctx, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+		found, err := stored(DB.WithContext(ctx))
 		if err == nil && !found {
 			written = true
-			err = writeOptionRows(autocommit(DB), []Option{{Key: key, Value: value}}, false)
+			err = writeOptionRows(autocommit(DB.WithContext(ctx)), []Option{{Key: key, Value: value}}, false)
 			unanswered = unanswered || connectionDropped(err)
 		}
+		cancel()
 		if err == nil {
 			break
 		}
@@ -123,38 +125,6 @@ func storeOption(key, value string) error {
 // nothingSaved is the answer to a save that the database did not carry out.
 func nothingSaved(err error) error {
 	return fmt.Errorf("%w (%w)", common.NewMessage("The database was busy or did not answer. Nothing was saved, please try again"), err)
-}
-
-// runLongSave is runSave for a save that takes the longer the more channels
-// there are: it has no time limit. One that needs more than saveAttemptLimit
-// would be cut off in every attempt and never be stored. After a COMMIT without
-// an answer it is looked up but not run again.
-func runLongSave(ctx context.Context, save func(tx *gorm.DB) error, stored func(db *gorm.DB) (bool, error)) error {
-	for attempt := 1; ; attempt++ {
-		committing := false
-		err := unprepared(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := save(tx); err != nil {
-				return err
-			}
-			committing = true
-			return nil
-		})
-		dropped := connectionDropped(err)
-		if err == nil || !dropped && !repeatAfterServerError(err) {
-			return err
-		}
-		if committing && dropped {
-			if found, _ := lookForSave(stored); found {
-				return nil
-			}
-			return saveUncertain(err)
-		}
-		if attempt == saveAttempts {
-			return nothingSaved(err)
-		}
-		common.SysLog(common.LogText("a save is tried again after a database error (attempt %d of %d): %v", attempt, saveAttempts, sanitizeDBError(err)))
-		saveRetryPause(attempt)
-	}
 }
 
 // optionKeyTakenError refuses a key that has no row of its own while the
@@ -195,12 +165,16 @@ func writeOptionRows(db *gorm.DB, rows []Option, duplicated bool) error {
 // addOptionSyncTask adds the sync task of a save as its last statement. It
 // takes no lock for the order of the tasks (see addSyncTaskInOrder), which
 // saves without a transaction do not wait for: expectNewestSyncTask makes up
-// for a task that was overtaken.
-func addOptionSyncTask(tx *gorm.DB, task *SystemTask) (int64, error) {
+// for a task that was overtaken. id keeps that of an earlier attempt until
+// another one is added: the earlier one can be the attempt that is stored.
+func addOptionSyncTask(tx *gorm.DB, task *SystemTask, id *int64) error {
 	// A copy: a repeated transaction must not reuse the id of the first one.
 	row := *task
-	err := tx.Create(&row).Error
-	return row.ID, err
+	if err := tx.Create(&row).Error; err != nil {
+		return err
+	}
+	*id = row.ID
+	return nil
 }
 
 // optionSaveStored looks for the sync task of a save, which only its

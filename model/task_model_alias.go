@@ -109,22 +109,22 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		expiresAt:  time.Now().Add(taskAliasViewTTL),
 		byFold:     make(map[string]TaskAliasTarget),
 	}
-	if DB == nil {
-		return view
-	}
-
-	var channels []Channel
-	err := DB.Select("id", "type", "models", "model_mapping").
-		Where("status = ?", common.ChannelStatusEnabled).
-		Find(&channels).Error
-	if err != nil {
-		common.SysError(common.LogText("rebuild task alias view: %s", err.Error()))
-		return view
+	channels, cached := cachedMappingChannels()
+	if !cached {
+		if DB == nil {
+			return view
+		}
+		err := DB.Select("id", "type", "models", "model_mapping").
+			Where("status = ?", common.ChannelStatusEnabled).
+			Find(&channels).Error
+		if err != nil {
+			common.SysError(common.LogText("rebuild task alias view: %s", err.Error()))
+			return view
+		}
 	}
 
 	drafts := make(map[string]*taskAliasDraft)
-	for i := range channels {
-		channel := &channels[i]
+	for _, channel := range channels {
 		mappingJSON := channel.GetModelMapping()
 		if mappingJSON == "" || mappingJSON == "{}" {
 			continue
@@ -208,6 +208,22 @@ func buildTaskAliasView(generation *jsplugin.RoutingGeneration) *taskAliasView {
 		}
 	}
 	return view
+}
+
+// cachedMappingChannels are the enabled channels with a model mapping in the
+// memory channel cache; false while it is off or not loaded.
+func cachedMappingChannels() (channels []*Channel, ok bool) {
+	if !common.MemoryCacheEnabled {
+		return nil, false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	for _, channel := range channelsIDM {
+		if channel.Status == common.ChannelStatusEnabled && channel.mapsModels() {
+			channels = append(channels, channel)
+		}
+	}
+	return channels, channelsIDM != nil
 }
 
 // followChannelModelMapping walks one channel's mapping the same way

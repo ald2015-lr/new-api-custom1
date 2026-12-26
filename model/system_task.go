@@ -27,6 +27,9 @@ const (
 	SystemTaskTypeChannelBalance = "channel_balance"
 	SystemTaskTypeCleanup        = "system_task_cleanup"
 	SystemTaskTypeLogHours       = "log_hours"
+	// SystemTaskTypeChannelSaveWithdrawn marks a channel save that will never
+	// be stored, see WithdrawChannelSave. Nothing runs it.
+	SystemTaskTypeChannelSaveWithdrawn = "channel_save_withdrawn"
 	// SystemTaskTypeFingerprintRegister registers a model fingerprint
 	// baseline. It is started by an administrator, never scheduled.
 	SystemTaskTypeFingerprintRegister = "fingerprint_register"
@@ -477,7 +480,7 @@ func UpdateSystemTaskState(taskID string, lockedBy string, state any) error {
 		return err
 	}
 	now := common.GetTimestamp()
-	result := DB.Model(&SystemTask{}).
+	result := DB.Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&SystemTask{}).
 		Where("task_id = ? AND status = ? AND locked_by = ?", taskID, SystemTaskStatusRunning, lockedBy).
 		Where("EXISTS (SELECT 1 FROM system_task_locks WHERE system_task_locks.task_id = system_tasks.task_id AND system_task_locks.locked_by = ? AND system_task_locks.locked_until >= ?)", lockedBy, now).
 		Updates(map[string]any{
@@ -509,9 +512,12 @@ func UpdateSystemTaskState(taskID string, lockedBy string, state any) error {
 	return nil
 }
 
-func RenewSystemTaskLock(taskID string, lockedBy string, lockUntil int64) error {
+// RenewSystemTaskLock extends the lease. It fails with ErrSystemTaskLockLost
+// only when the lease is over; every other error leaves that open, and ctx
+// bounds how long an answer may take.
+func RenewSystemTaskLock(ctx context.Context, taskID string, lockedBy string, lockUntil int64) error {
 	now := common.GetTimestamp()
-	result := DB.Model(&SystemTaskLock{}).
+	result := DB.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&SystemTaskLock{}).
 		Where("task_id = ? AND locked_by = ? AND locked_until >= ?", taskID, lockedBy, now).
 		Updates(map[string]any{
 			"locked_until": lockUntil,

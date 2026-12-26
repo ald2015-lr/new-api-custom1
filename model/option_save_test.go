@@ -2,9 +2,12 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
+	"fmt"
 	"maps"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -46,7 +49,8 @@ func forEachOptionSaveDatabase(t *testing.T, test func(t *testing.T, db *gorm.DB
 				}
 				InvalidatePricingCache()
 			})
-			db := useInviteTestDatabase(t, dialect, "", &Option{}, &SystemTask{}, &Channel{}, &Ability{}, &Model{}, &Vendor{})
+			db := useInviteTestDatabase(t, dialect, "", &Option{}, &SystemTask{}, &SystemTaskLock{}, &Channel{}, &Ability{}, &Model{}, &Vendor{})
+			t.Cleanup(WaitForChannelReloads)
 			common.OptionMap, common.MemoryCacheEnabled = map[string]string{}, false
 			saveRetryPause = func(int) {}
 			for key := range previousPrices {
@@ -93,6 +97,48 @@ func storedSyncTaskCount(t *testing.T, db *gorm.DB) int64 {
 	var count int64
 	require.NoError(t, db.Model(&SystemTask{}).Count(&count).Error)
 	return count
+}
+
+// lateCommitPool breaks the connection during the first COMMIT, which reaches
+// the database only once somebody has looked for the save and it starts again.
+type lateCommitPool struct {
+	*sql.DB
+	underWay *sql.Tx
+	broken   bool
+}
+
+type lateCommitTx struct {
+	*sql.Tx
+	pool *lateCommitPool
+}
+
+func (pool *lateCommitPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	if pool.underWay != nil {
+		if err := pool.underWay.Commit(); err != nil {
+			return nil, err
+		}
+		pool.underWay = nil
+	}
+	// Not ctx, whose end would roll the late transaction back.
+	tx, err := pool.DB.BeginTx(context.Background(), opts)
+	return &lateCommitTx{tx, pool}, err
+}
+
+func (tx *lateCommitTx) Commit() error {
+	if tx.pool.broken {
+		return tx.Tx.Commit()
+	}
+	tx.pool.broken, tx.pool.underWay = true, tx.Tx
+	return driver.ErrBadConn
+}
+
+// useSavePool makes the saves of run go through pool.
+func useSavePool(pool gorm.ConnPool, run func()) {
+	previous := DB
+	defer func() { DB = previous }()
+	DB = DB.Session(&gorm.Session{Context: context.Background()}) // has its own Statement
+	DB.Statement.ConnPool = pool
+	run()
 }
 
 // A price save writes the rows it changes with one statement, however many
@@ -152,17 +198,23 @@ func TestModelPricingSaveSurvivesDatabaseTrouble(t *testing.T) {
 
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
-		change := priceChange(t, "model", PricingValues{"ModelPrice": 2.0})
-		previous := DB
-		DB = DB.Session(&gorm.Session{Context: context.Background()}) // has its own Statement
-		DB.Statement.ConnPool = lostCommitPool{sqlDB}
-		_, err = SaveModelPricing([]ModelPricingChange{change})
-		DB = previous
-		require.NoError(t, err)
-		assert.JSONEq(t, `{"model":2}`, storedOption(t, "ModelPrice"))
-		price, _ := ratio_setting.GetModelPrice("model", false)
-		assert.Equal(t, 2.0, price, "the saved price is in force")
-		assert.Equal(t, tasks+1, storedSyncTaskCount(t, db), "the save is not stored twice")
+		pools := []gorm.ConnPool{lostCommitPool{sqlDB}}
+		if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			// The look for the save needs a connection beside the late one.
+			sqlDB.SetMaxOpenConns(3)
+			pools = append(pools, &lateCommitPool{DB: sqlDB})
+		}
+		for i, pool := range pools {
+			price := 10 * float64(i+1)
+			change := priceChange(t, "model", PricingValues{"ModelPrice": price})
+			useSavePool(pool, func() { _, err = SaveModelPricing([]ModelPricingChange{change}) })
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"model":%v}`, price), storedOption(t, "ModelPrice"))
+			inForce, _ := ratio_setting.GetModelPrice("model", false)
+			assert.Equal(t, price, inForce, "the saved price is in force")
+			tasks++
+			assert.Equal(t, tasks, storedSyncTaskCount(t, db), "the save is not stored twice")
+		}
 
 		var trouble error
 		const name = "option_save_test:trouble"
@@ -179,7 +231,7 @@ func TestModelPricingSaveSurvivesDatabaseTrouble(t *testing.T) {
 			assert.Nil(t, trouble)
 			inForce, _ := ratio_setting.GetModelPrice("model", false)
 			assert.Equal(t, price, inForce)
-			assert.Equal(t, tasks+2+int64(i), storedSyncTaskCount(t, db), "the first attempt is rolled back")
+			assert.Equal(t, tasks+1+int64(i), storedSyncTaskCount(t, db), "the first attempt is rolled back")
 		}
 
 		// The saves before it on this node took all of its time.
@@ -194,28 +246,56 @@ func TestModelPricingSaveSurvivesDatabaseTrouble(t *testing.T) {
 }
 
 // Taking a model out of the channels needs the more time the more channels
-// there are, so nothing cuts it off: a limit would do that in every attempt.
-// Trouble with the database is handled as in the other saves.
+// there are, so nothing cuts it off while the database answers: a limit would
+// do that in every attempt. Trouble with the database is handled as in the
+// other saves, and the result stays that of the run that removed the model.
 func TestModelDeletionFromChannelsIsNotCutOff(t *testing.T) {
 	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
 		sqlDB, err := db.DB()
 		require.NoError(t, err)
-		attempts, limited, deadlock := 0, false, false
+		attempts, limited, trouble := 0, false, ""
 		const name = "option_save_test:deletion"
 		require.NoError(t, db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
-			if tx.Statement.Table == "channels" {
-				attempts++
-				_, limited = tx.Statement.Context.Deadline()
+			if tx.Statement.Table != "channels" {
+				return
+			}
+			attempts++
+			_, limited = tx.Statement.Context.Deadline()
+			if trouble == "slow line" {
+				wait := map[string]string{"mysql": "SELECT SLEEP(0.4)", "postgres": "SELECT pg_sleep(0.4)"}[tx.Name()]
+				for range 4 {
+					_ = tx.AddError(tx.Session(&gorm.Session{NewDB: true}).Exec(wait).Error)
+				}
 			}
 		}))
 		require.NoError(t, db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
-			if deadlock && tx.Statement.Table == "system_tasks" {
+			if trouble == "deadlock" && tx.Statement.Table == "system_tasks" {
 				_ = tx.AddError(&mysql.MySQLError{Number: 1213})
-				deadlock = false
+				trouble = ""
 			}
 		}))
-		for _, trouble := range []string{"none", "deadlock", "lost commit"} {
-			t.Run(trouble, func(t *testing.T) {
+		for _, tc := range []struct {
+			trouble  string
+			pool     gorm.ConnPool
+			attempts int
+			sqlite   bool
+		}{
+			{trouble: "none", pool: sqlDB, attempts: 1, sqlite: true},
+			{trouble: "deadlock", pool: sqlDB, attempts: 2, sqlite: true},
+			{trouble: "lost commit", pool: lostCommitPool{sqlDB}, attempts: 1, sqlite: true},
+			{trouble: "late commit", pool: &lateCommitPool{DB: sqlDB}, attempts: 1},
+			{trouble: "slow line", pool: sqlDB, attempts: 1},
+		} {
+			t.Run(tc.trouble, func(t *testing.T) {
+				if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+					if !tc.sqlite {
+						t.Skip("SQLite runs in this process")
+					}
+				} else {
+					sqlDB.SetMaxOpenConns(3)
+				}
+				limit := saveAnswerLimit
+				t.Cleanup(func() { saveAnswerLimit = limit })
 				metadata := Model{ModelName: "gone", Status: 1}
 				require.NoError(t, metadata.Insert())
 				channel := Channel{Name: "one", Type: constant.ChannelTypeOpenAI, Key: "sk", Status: common.ChannelStatusEnabled, Group: "default", Models: "gone,kept"}
@@ -224,21 +304,16 @@ func TestModelDeletionFromChannelsIsNotCutOff(t *testing.T) {
 					priceChange(t, "gone", PricingValues{"ModelPrice": 1.0}), priceChange(t, "kept", PricingValues{"ModelPrice": 2.0}),
 				}))
 
-				attempts, limited, deadlock = 0, false, trouble == "deadlock"
-				previous := DB
-				if trouble == "lost commit" {
-					DB = DB.Session(&gorm.Session{Context: context.Background()}) // has its own Statement
-					DB.Statement.ConnPool = lostCommitPool{sqlDB}
+				attempts, trouble = 0, tc.trouble
+				if trouble == "slow line" {
+					saveAnswerLimit = time.Second
 				}
-				result, err := DeleteModelMetadata([]int{metadata.Id}, true, true)
-				DB = previous
+				var result ModelDeleteResult
+				useSavePool(tc.pool, func() { result, err = DeleteModelMetadata([]int{metadata.Id}, true, true) })
+				WaitForChannelReloads()
 				require.NoError(t, err)
 				assert.Equal(t, ModelDeleteResult{DeletedCount: 1, UpdatedChannels: 1}, result)
-				wanted := 1
-				if trouble == "deadlock" {
-					wanted = 2
-				}
-				assert.Equal(t, wanted, attempts)
+				assert.Equal(t, tc.attempts, attempts)
 				assert.False(t, limited, "the transaction has a deadline")
 				require.NoError(t, db.First(&channel, channel.Id).Error)
 				assert.Equal(t, "kept", channel.Models)
@@ -302,6 +377,24 @@ func TestOptionSaveWithoutAnAnswerIsLookedUp(t *testing.T) {
 				assert.Equal(t, tasks+1, storedSyncTaskCount(t, db), "the other nodes are told")
 			})
 		}
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			return
+		}
+
+		// Somebody holds the row and does not let go of it.
+		require.NoError(t, UpdateOption("TopUpLink", "old"))
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		sqlDB.SetMaxOpenConns(3)
+		limit := saveAnswerLimit
+		t.Cleanup(func() { saveAnswerLimit = limit })
+		saveAnswerLimit = 300 * time.Millisecond
+		holder := db.Begin()
+		require.NoError(t, holder.Error)
+		require.NoError(t, lockForUpdate(holder).First(&Option{}, &Option{Key: "TopUpLink"}).Error)
+		err = UpdateOption("TopUpLink", "new")
+		require.NoError(t, holder.Rollback().Error)
+		require.ErrorContains(t, err, "it is not known whether the change was stored", "the write may still get the row")
 	})
 }
 

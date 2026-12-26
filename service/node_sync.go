@@ -45,12 +45,16 @@ type nodeSyncRegistry struct {
 	startup map[string]int64
 	// listFailed logs a failing topic read once, not on every tick.
 	listFailed bool
+	// listing is held while the revisions are read, running holds the topics
+	// whose reload has not ended.
+	listing sync.Mutex
+	running map[string]bool
 }
 
 var nodeSync = newNodeSyncRegistry()
 
 func newNodeSyncRegistry() *nodeSyncRegistry {
-	return &nodeSyncRegistry{reloads: map[string]func(context.Context) error{}, states: map[string]NodeSyncTopicState{}}
+	return &nodeSyncRegistry{reloads: map[string]func(context.Context) error{}, states: map[string]NodeSyncTopicState{}, running: map[string]bool{}}
 }
 
 // RegisterSyncTopic makes this node run reload whenever another write bumps
@@ -120,15 +124,20 @@ func SyncTopicLoadFailed(topic string, err error) {
 // StartNodeSync records the revisions read at startup as applied, then every
 // 3 seconds reloads each registered topic that has a newer sync task and
 // writes this node's registry row at once. Call it after the startup loads.
+//
+// No tick waits for the one before: a topic that takes long, such as thousands
+// of channels over a slow line, must not hold up a change of a permission.
 func StartNodeSync() {
 	applyStartupSyncRevisions()
 	gopool.Go(func() {
 		ticker := time.NewTicker(nodeSyncInterval)
 		defer ticker.Stop()
 		for range ticker.C {
-			if syncNodeTopics(context.Background()) {
-				reportSystemInstanceWithLog()
-			}
+			gopool.Go(func() {
+				if syncNodeTopics(context.Background()) {
+					reportSystemInstanceWithLog()
+				}
+			})
 		}
 	})
 }
@@ -151,20 +160,27 @@ func applyStartupSyncRevisions() {
 }
 
 // syncNodeTopics runs the reload of each registered topic whose newest sync
-// task is newer than the one this node applied, and reports whether any ran.
+// task is newer than the one this node applied, side by side, and reports
+// whether any ran. It skips the topics whose reload still runs, and does
+// nothing while another call reads the revisions.
 // A success records the task read before the reload, so a write made during
 // the reload runs it again on the next tick; a failure keeps the old one.
 func syncNodeTopics(ctx context.Context) bool {
+	if !nodeSync.listing.TryLock() {
+		return false
+	}
 	nodeSync.mu.Lock()
-	reloads := maps.Clone(nodeSync.reloads)
-	states := maps.Clone(nodeSync.states)
+	topics := slices.Sorted(maps.Keys(nodeSync.reloads))
 	nodeSync.mu.Unlock()
-	topics := slices.Sorted(maps.Keys(reloads))
 	taskTypes := make([]string, len(topics))
 	for i, topic := range topics {
 		taskTypes[i] = model.SyncTaskType(topic)
 	}
-	revisions, err := model.GetLatestSystemTaskIDs(taskTypes)
+	var reloads sync.WaitGroup
+	revisions, err := func() (map[string]int64, error) {
+		defer nodeSync.listing.Unlock()
+		return model.GetLatestSystemTaskIDs(taskTypes)
+	}()
 	nodeSync.mu.Lock()
 	failedBefore := nodeSync.listFailed
 	nodeSync.listFailed = err != nil
@@ -179,33 +195,47 @@ func syncNodeTopics(ctx context.Context) bool {
 	ran := false
 	for _, topic := range topics {
 		revision := revisions[model.SyncTaskType(topic)]
-		if state := states[topic]; state.AppliedAt != 0 && revision <= state.Revision {
-			continue
-		}
-		ran = true
-		err := func() (err error) {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					err = fmt.Errorf("reload panicked: %v", recovered)
-				}
-			}()
-			return reloads[topic](ctx)
-		}()
 		nodeSync.mu.Lock()
 		state := nodeSync.states[topic]
-		previousError := state.Error
-		if err != nil {
-			state.Error = capSyncMessage(err.Error())
-		} else {
-			state.Revision, state.AppliedAt, state.Error = revision, common.GetTimestamp(), ""
+		due := !nodeSync.running[topic] && (state.AppliedAt == 0 || revision > state.Revision)
+		if due {
+			nodeSync.running[topic] = true
 		}
-		nodeSync.states[topic] = state
+		reload := nodeSync.reloads[topic]
 		nodeSync.mu.Unlock()
-		if err != nil && state.Error != previousError {
-			common.SysError(common.LogText("failed to reload sync topic %s: %v", topic, err))
+		if due {
+			ran = true
+			reloads.Go(func() { reloadSyncTopic(ctx, topic, revision, reload) })
 		}
 	}
+	reloads.Wait()
 	return ran
+}
+
+// reloadSyncTopic runs the reload of one topic and records the outcome.
+func reloadSyncTopic(ctx context.Context, topic string, revision int64, reload func(ctx context.Context) error) {
+	err := func() (err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = fmt.Errorf("reload panicked: %v", recovered)
+			}
+		}()
+		return reload(ctx)
+	}()
+	nodeSync.mu.Lock()
+	delete(nodeSync.running, topic)
+	state := nodeSync.states[topic]
+	previousError := state.Error
+	if err != nil {
+		state.Error = capSyncMessage(err.Error())
+	} else {
+		state.Revision, state.AppliedAt, state.Error = revision, common.GetTimestamp(), ""
+	}
+	nodeSync.states[topic] = state
+	nodeSync.mu.Unlock()
+	if err != nil && state.Error != previousError {
+		common.SysError(common.LogText("failed to reload sync topic %s: %v", topic, err))
+	}
 }
 
 func capSyncMessage(message string) string {

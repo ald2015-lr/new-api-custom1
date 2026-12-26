@@ -316,7 +316,7 @@ func updatePricing() {
 	pricingStateLock.RLock()
 	generation := pricingGeneration
 	pricingStateLock.RUnlock()
-	enableAbilities, err := GetAllEnableAbilityWithChannels()
+	enableAbilities, err := enabledAbilitiesWithChannels()
 	if err != nil {
 		common.SysLog(common.LogText("GetAllEnableAbilityWithChannels error: %v", err))
 		return

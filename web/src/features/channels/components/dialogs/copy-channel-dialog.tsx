@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -28,6 +28,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
 import { handleCopyChannel } from '../../lib'
+import { newSaveId } from '../../lib/confirm-save'
 import { useChannels } from '../channels-provider'
 
 type CopyChannelDialogProps = {
@@ -45,6 +46,11 @@ export function CopyChannelDialog({
   const [suffix, setSuffix] = useState('_copy')
   const [resetBalance, setResetBalance] = useState(true)
   const [isCopying, setIsCopying] = useState(false)
+  // Copying again after a lost answer never makes a second copy.
+  const saveName = useRef('')
+  useEffect(() => {
+    if (open) saveName.current = newSaveId()
+  }, [open])
 
   if (!currentRow) return null
 
@@ -62,7 +68,8 @@ export function CopyChannelDialog({
         onOpenChange(false)
         setSuffix('_copy')
         setResetBalance(true)
-      }
+      },
+      saveName
     )
 
     setIsCopying(false)

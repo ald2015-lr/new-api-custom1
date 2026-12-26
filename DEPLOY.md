@@ -171,7 +171,8 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `model/usedata.go`（`SaveQuotaDataCache`、`increaseQuotaData`、`quotaDataSaveLock`），测试加在上游的 `model/usedata_flow_test.go` 末尾（`TestSaveQuotaDataCacheDatabaseMatrix`，上游实现原样保留为 `saveQuotaDataCacheUpstream`） | 保存看板数据（`quota_data`）不再挡住计费请求。上游每隔「数据看板更新间隔」（`DataExportInterval`，默认 5 分钟）保存一次，整个保存期间都持有 `CacheQuotaDataLock`，逐个键先 SELECT，再 UPDATE 或 INSERT，写语句各包一个 gorm 默认事务（多出 BEGIN、COMMIT 两次往返）；而每个计费请求结束时（`RecordConsumeLog`、任务计费，渠道测试也会调用）都要在这把锁下执行 `LogQuotaData`。数据库往返时间长时一次保存要几十秒，这期间结束的计费请求全都停在处理函数末尾（流式客户端迟迟收不到流的结尾，连接也一直占着）。现在保存先在锁下取走整个缓存、换上空的，再不持有这把锁写库（取走的条目只有保存在用，`LogQuotaData` 每次新建条目，只合并到当前缓存里的条目）；另加 `quotaDataSaveLock`，让定时保存和停机前的保存（`main.go`）不同时写，否则两边可能都没找到某个键的行、各插入一行，之后每次保存都会加到两行上；这把锁要从取走缓存一直持有到写完，不能只锁 INSERT（一次保存的 UPDATE 没找到行、还没 INSERT 时，另一次保存的 UPDATE 也找不到行）。每个键先执行原来的 UPDATE（条件和增量不变，一个键有多行时每行都加，和上游一样），没有匹配到行才 INSERT，去掉了 SELECT，两条都不包默认事务：已有的键 1 条语句，新键 2 条（上游各是 2 条，写语句外面还有 BEGIN、COMMIT）。是否匹配到行看 `RowsAffected`：MySQL 驱动默认（DSN 没有 `clientFoundRows=true`）返回实际改变的行数，PostgreSQL 和 SQLite 返回匹配的行数；缓存条目的 `count` 至少是 1，匹配到的行一定会改变，所以三种数据库结果一致（带 `clientFoundRows=true` 也一样）。出错时：UPDATE 出错照旧记 `increaseQuotaData error: %s` 并丢弃这个键的增量，但不再接着 INSERT（上游 SELECT 出错会直接 INSERT，行已存在时就多出一行）；INSERT 出错和上游一样不记日志、丢弃增量。日志 `updating dashboard data...` 和 `saved dashboard data, %d records`（数字仍是这次取走的键数）不变；表结构、索引、缓存的键和看板读取的数据都不变。合并上游时：上游若改了 `SaveQuotaDataCache` 或 `increaseQuotaData`，先把上游的新写法照抄进测试里的 `saveQuotaDataCacheUpstream`，再把同样的改动（新列、新增量、新条件）放进这里的 UPDATE/INSERT，保留「锁下换缓存、锁外写库、`quotaDataSaveLock`、先 UPDATE 后 INSERT、不包默认事务、UPDATE 出错不 INSERT」；上游若改了 `LogQuotaData` 或缓存的键，确认它仍然每次新建条目、只改当前缓存里的条目。`TestSaveQuotaDataCacheDatabaseMatrix` 的五个子测试必须通过：`rows match upstream`（几轮记录和保存——已有的键、新键、一个键两行、旧数据的空维度行、不同节点/小时/令牌/渠道/分组——之后的全部行和看板汇总与上游实现相同）、`statements per key`（已有的键只有 UPDATE，新键 UPDATE 加 INSERT，都不在事务里）、`billed requests do not wait for a save`（保存卡在数据库语句里时 `LogQuotaData` 立即返回，上游会一直等）、`failed update does not insert`（UPDATE 出错时不插入，这个键的增量丢弃）、`saves write one at a time`（第一次保存停在一个新键的 UPDATE 时和停在它的 INSERT 时，`quotaDataSaveLock` 都占着、第二次保存开始不了；两次保存后这个键只有一行，两次的增量都在）。测试默认用 SQLite，设置 `TEST_MYSQL_DSN` / `TEST_POSTGRES_DSN`（指向没有 `quota_data` 表的测试库，测试会建表、结束时删除）时也在 MySQL、PostgreSQL 上跑，已在 MySQL 8.0、5.7 和 PostgreSQL 16、9.6 上通过 |
 | `model/channel_quota_limit.go`（`channelQuotaLimits` 改为原子快照 + 单个后台刷新 + 刷新期间本地写入保留） | 渠道限额快照不再在选渠道路径上同步查库 |
 | `service/rankings.go`（`rankingBuilds` singleflight、`buildRankings` 包变量）；rc.52 起还有 `service/model_square_order.go`（`modelUsageLoads` singleflight、`loadModelUsageTotals` 包变量） | 排行榜同一时间只构建一次，过期缓存先返回旧数据再后台重建；模型广场排序用的用量（公开的 `/api/pricing` 每次访问都要）同样处理 |
-| 新文件 `model/enabled_models_cache.go`，以及 `model/channel_cache.go`（重载时建快照）、`model/model_pricing_config.go`（`GetModelPricingIssues`）、`service/group.go`（`GetGroupsEnabledModelsCached`）、`controller/user.go`（`GetUserModels`） | 可用模型列表与定价问题检查在开启内存缓存时读渠道缓存；`/v1/models` 等其他调用不变 |
+| 新文件 `model/enabled_models_cache.go`，以及 `model/channel_cache.go`（重载时建快照；快照从渠道算出来，不读 `abilities` 表，见第四十二节）、`model/model_pricing_config.go`（`GetModelPricingIssues`）、`service/group.go`（`GetGroupsEnabledModelsCached`）、`controller/user.go`（`GetUserModels`） | 可用模型列表与定价问题检查在开启内存缓存时读渠道缓存；`/v1/models` 等其他调用不变 |
+| 新文件 `model/save_retry.go`（`runSave`：一次保存一个事务，死锁和断线自动重试，提交时断线先查有没有存上；`runSavePart`：批量操作的一份）、`model/channel_save.go`（渠道的所有写入）、`model/channel_cache_update.go`（只更新改动的渠道、后台整表刷新）、`web/src/features/channels/lib/confirm-save.ts`，以及 `model/channel.go`（`Insert`、`Update`、`Delete`、`BatchInsertChannels`、`BatchDeleteChannels`、`UpdateChannelStatus`、`EnableChannelByTag`、`DisableChannelByTag`、`EditChannelByTag`、`BatchSetChannelTag` 等改成调用 `channel_save.go`；`group` 列 `varchar(1024)`）、`model/ability.go`（`syncAbilities` 只写差别，`FixAbility` 不再清空表；上游的 `AddAbilities`、`UpdateAbilities` 这类「先删再加」的写法**不要合并回来**）、`model/channel_cache.go`、`model/enabled_models_cache.go`、`model/task_model_alias.go`、`model/pricing.go`（开着内存缓存时从渠道算，不读 `abilities`）、`model/channel_plugin_credential.go`（`UpdateChannelLocked` 等，没有 `ErrChannelKeyChanged` 了）、`model/{channel_priority,task_plugin,model_meta,system_sync_task,audit_log}.go`、`model/main.go`（`migrateChannelGroupLength`）、`main.go`（渠道同步失败时下次再试）、`controller/{channel,channel_priority,channel_upstream_update,codex_usage,provider_plugin,task_plugin}.go`、`service/{codex_channel_models,codex_credential_refresh,codex_credential_refresh_task,provider_plugin,provider_plugin_scheduled}.go`、`router/channel-router.go`（`GET`、`DELETE /api/channel/save/:save_id`）、`model/system_task.go`（`channel_save_withdrawn`）、`web/src/features/channels/{api.ts,lib/channel-actions.ts,lib/channel-form.ts,lib/channel-field-update.ts,hooks/use-channel-mutate-form.ts,components/{channels-table,channels-columns,data-table-bulk-actions}.tsx}` 和几个弹窗、`web/src/lib/http-client.ts`（改动得到回答以后，相同的读取另发一次，不再并入改动之前发出的那次）、`web/src/lib/query-client.ts`（页面上已有数据时，刷新失败不跳错误页）、`web/src/components/multi-select.tsx`（回车选中输入的内容，不提交表单）；测试 `model/channel_save_test.go`、`TestChannelSaveAnswersMatchTheDatabase`、`channel-field-update.test.ts`、`list-saves.test.tsx`、`slow-read.test.ts`、`query-client.test.ts` | 渠道保存快、存得完整、说得清楚（第四十二节）。上游新增写渠道或 `abilities` 的代码时，要改成走 `channel_save.go`，否则内存和其他节点不会更新；测试 `TestSavedChannelsInMemoryMatchAReload` 比较「只更新改动」和「整表重读」的结果 |
 | `model/perf_metric.go`（`GetRecentPerfMetricStatusBuckets`（原名 `GetRecentPerfMetricSuccessHours`）、`GetPerfMetricsSummaryBuckets` 取代上游的 `GetRecentPerfMetricSuccessBuckets`、`GetPerfMetricsSummaryBucketsAll`，另有 `perfMetricListSize`、`perfMetricSummaryDB`、`shortSQLLogger`）、`pkg/perf_metrics/metrics.go`（`QuerySummaryAll` 拆出带当前时间参数的 `querySummaryAll`）、`controller/perf_metrics.go`（公开的 `GetPerfMetricsSummary` 改用 `QuerySummaryAllCached`，`getPerfMetricsSummary` 多一个查询函数参数），新文件 `pkg/perf_metrics/summary_cache.go`；测试集中在新文件 `pkg/perf_metrics/summary_test.go`，另在 `controller/model_list_test.go` 加 `TestPerfMetricsSummaryServesRepeatsFromMemory` | 模型广场的性能汇总（`/api/perf-metrics/summary` 带最多 50 个 `recent_model`）固定两条 SQL：上游每个请求的模型各查一次近 7 天的状态历史，再按其中最早的小时读全部模型的分桶，约 190 个模型时线上每次 2–3 秒。现在状态历史是一条 UNION ALL（每个模型一个子查询，条件与上游相同，名字照旧用 `model_name = ?` 匹配；汇总粒度原来与上游一样按小时、`LIMIT 24`，2026-12 起改为配置的分桶大小、`LIMIT 72`，分桶表达式里的秒数直接写进 SQL 文本，不用绑定参数——SELECT 和 GROUP BY 里是两个占位符时，MySQL 的 `ONLY_FULL_GROUP_BY` 和 PostgreSQL 都不认为是同一个表达式而报错，见第三十节），分桶是窗口内全部模型加上请求的模型从各自读到的最早一小时到窗口开始之间（两部分 UNION ALL，时间不重叠）；不用窗口函数，MySQL 5.7 也能跑。改为 5 分钟一根之前，结果与上游的实现逐字节相同，只有请求数相同的模型改为按名称排序（上游按 map 顺序随机）；现在状态条的粒度和根数是定制的（见下一行），参照实现跟着改。MySQL 的排序规则不区分大小写（5.7 还忽略末尾空格），同一分桶里存了 `chat-pro`、`Chat-Pro` 这样几种写法时会合成一个分桶，名字取先读到的那行；上游按时间索引读，总是最早写入（id 最小）的那行，第二部分改走模型索引，所以显式用 `MIN(id)` 回表取这行的名字，结果仍与上游相同。两个列表补齐到 10、25、50 个（补上的查空时间范围），每组分组、每种分桶大小最多 7 种 SQL 文本，MySQL/SQLite 的预处理语句不再随模型数增多；两条语句用 `Raw(...).Find`（`Scan` 记日志时会填入参数值），慢查询日志只记前 1 KB（DEBUG 时完整）。公开接口再加一层 30 秒的内存缓存：同样的分桶大小和状态窗口、同一组允许的分组（不计顺序）共用结果，小时数和模型名不影响（2026-12 前它们也在键里，见本行末尾），分组不同绝不共用，同时到达的只读一次，最多 64 份；看板的 `/api/data/perf-metrics/summary` 不带模型、不经缓存，仍是一条语句。按线上形状造的数据（215 个模型、三个分组、30 天）上一个批次的耗时，按小时分桶是不带状态序列的汇总的 1.7–3 倍（上游 7.7–11.7 倍），按 5 分钟分桶是 1.2–2 倍（PostgreSQL 开着 JIT 时 50 个模型约 4.3 倍，见下；上游 7–17 倍）；线上只能测不带状态序列的调用（线上站点热缓存时服务端约 0.15 秒），乘上这个倍数就是缓存未命中时的预期耗时。改为 5 分钟一根、最多 72 根后在同样形状的 5 分钟数据上又量了一次（50 个请求的模型、`hours=6`、缓存未命中的整个汇总）：SQLite 3.50 约 0.30 秒、MySQL 8.0 约 0.67 秒、PostgreSQL 16 约 0.40 秒；同样的数据在「1 小时」设置下要读 72 个小时，MySQL 约 1.06 秒、PostgreSQL 约 0.49 秒、SQLite 约 0.47 秒。PostgreSQL 11 及以上开着 JIT 时，按 5 分钟分桶、50 个模型的状态历史语句估算代价超过 `jit_above_cost`，会先做约 0.3 秒的 JIT 编译（执行本身约 20 ms），这样的部署可以给应用的数据库用户设 `jit = off` 或调高 `jit_above_cost`；MySQL、SQLite 和按小时分桶不受影响。上游改这两个查询函数、`QuerySummaryAll`，或它用到的热桶合并、`statusSeries`（原 `recentSuccessSeries`）、`queryWindow` 时：先把上游的新规则按原来的写法（每个模型一条查询）改进测试里的 `querySummaryAllReference` 和它的两个查询函数（参照实现同样带分桶大小、取最新 72 根，2026-12 起还带状态窗口，见第三十节），再相应改 `querySummaryAll`；`TestQuerySummaryAllMatchesReference`（固定种子的随机数据与请求，逐字节比对整个结果）、`TestQuerySummaryAllCollationEqualSpellings`（几种写法各占一个分组，MySQL 上走模型索引时比对）、`TestQuerySummaryAllStatementCount`（50 个模型 2 条语句、看板 1 条、没有允许的分组 0 条）、`TestQuerySummaryAllStatementTexts`（1 到 50 个模型最多 7 种 SQL 文本）和 `TestQuerySummaryAllSlowLogLines`（慢日志每行不超过约 1.4 KB、不带参数值）必须通过；上游若仍是每个模型一条查询，合并时保留这里的两条。上游改 `controller/perf_metrics.go` 时保留公开接口走 `QuerySummaryAllCached`、看板走 `QuerySummaryAll`，`controller/model_list_test.go` 里的 `TestPerfMetricsSummaryServesRepeatsFromMemory` 会检查，合并上游的这个测试文件时保留它；上游若改了汇总的参数，缓存的键（`newSummaryCacheKey`）要包含会改变公开结果的新参数。这些测试默认用 SQLite，设置 `TEST_PERF_MYSQL_DSN` / `TEST_PERF_POSTGRES_DSN`（指向独立的测试库，`perf_metrics` 表会被重建）时也在 MySQL、PostgreSQL 上跑，已在 MySQL 8.0、5.7 和 PostgreSQL 17、9.6 上通过；上面的耗时是一次性测量，计时代码不放进仓库。`pkg/perf_metrics/metrics.go` 另有两处更早的定制：`RecordRelayResult` 对整段输出的流（`PerformanceWholeOutput`）按整个请求计算吞吐，`Record` 在返回前读取 Redis 开关和客户端（`recordRedis` 多一个参数），分别由 `TestRecordRelayResultThroughputWindow` 和 `record_redis_switch_test.go` 检查。2026-12「状态条拉满」（见第三十节）：`pkg/perf_metrics/metrics.go` 新增 `statusPointGrid`（状态点 = 能把状态窗口放进最多 72 个点的最小整数个分桶），`statusWindowStart` 名字和参数不变、改为返回这个网格的窗口开始；公开接口（`QuerySummaryAllCached`）改走新函数 `queryStatusSummary`：所有模型（不只是请求的模型）都只统计状态窗口，`hours` 不影响结果，`window_start` 是窗口开始；只有 1 条语句，由 `model/perf_metric.go` 的新函数 `GetPerfMetricStatusPoints` 在数据库里就按状态点合并（`GROUP BY` 模型和点），每个模型最多返回 72 行，长窗口、细分桶时不会把几十万行读进内存；旧页面带的 `recent_model` 由 `SummaryAllResult.withSeriesOf` 从同一份结果里取序列，不再查库，所以缓存键（`newSummaryCacheKey`）只有数据库句柄、分桶大小、窗口和分组，换小时数或模型名绕不过缓存；缓存从读完时起算 30 秒，读得慢的按读取耗时的 20 倍保留、最多 5 分钟（`summaryCacheTTL`、`summaryCacheReadFactor`、`summaryCacheMaxTTL`）。MySQL 上按名字的字节分组（`CAST(model_name AS BINARY)`，比按排序规则比较快一倍），并用 `COLLATION(model_name)` 判断列的排序规则是否不分大小写：是的话只差大小写（或末尾空格）的写法共用同一行，合并成一个模型、每种写法都给合并后的数字和序列，返回 `model_names_ignore_case: true`，前端据此给没有存过的写法找数据。看板的 `QuerySummaryAll` / `querySummaryAll` 不变，仍按 `hours` 统计，带模型名时两条语句。`GetRecentPerfMetricStatusBuckets` 只把参数 `bucketSeconds` 改名 `pointSeconds`，写进 SQL 的秒数改为状态点长度（两个函数共用 `perfMetricStatusPointSQL`；每种分桶大小和窗口一个，文本仍然很少），窗口里的点从不超过 72 个，所以不会再截掉窗口里的数据。测试：`TestStatusPointGrid`、`TestQuerySummaryAllPipelineVector`（与前端 `status-bars.test.tsx` 共用的 V-GRID / V-START / V-PIPE 向量）；`TestQuerySummaryAllMatchesReference` 对公开页另用一个逐行读取、在内存里汇总的参照实现 `queryStatusSummaryReference`；`TestQueryStatusSummaryReadsStatusPoints`（一周的 1 分钟桶：1 条语句、每个模型最多 72 行）、`TestQueryStatusSummaryEqualSpellings`（`Chat-Pro` / `chat-pro` 轮流先写，MySQL 上两种写法都有全部 72 点；区分大小写的列和其他数据库上仍是两个模型）、`TestQuerySummaryAllCachedSharesOnlyEqualRequests`（换小时数、模型名都是 0 条语句）、`TestQuerySummaryAllCachedKeepsSlowReadings`；已在 SQLite 3.50、MySQL 8.0.46、5.7.44 和 PostgreSQL 16.16、9.6.24 上通过。合并上游时保留 `statusPointGrid`、`queryStatusSummary` 和公开接口走它、`GetPerfMetricStatusPoints` 在 SQL 里合并 |
 | `web/index.html`（启动外壳、看门狗脚本、noscript）、`web/rsbuild.config.ts`（`html.tags` 把应用样式表放到 body 末尾、启动外壳之后）、`web/src/main.tsx`、新文件 `web/src/lib/boot.ts`、`web/src/routes/__root.tsx`、`web/src/lib/status-query.ts`、`web/src/features/setup/api.ts`、`web/src/features/home/hooks/use-home-page-content.ts`、`main.go`（`InjectUmamiAnalytics` 注入的统计脚本用 `async`） | 首屏不再白屏、老浏览器提示、语言包最多等 10 秒、setup 从 `/api/status` 判断、首页内容先用缓存、umami 统计脚本不再挡住页面启动（见第二十节） |
 | `web/src/lib/auth-session.ts`、`web/src/routes/_authenticated/route.tsx`、`web/src/features/errors/general-error.tsx`、`web/src/lib/server-error-message.ts`、`web/src/lib/query-client.ts`、`web/src/features/usage-logs/components/usage-logs-table.tsx`（加载失败时显示原因和「重试」；同一文件还有第二十一节的「10000+」）和 `usage-logs-mobile-card.tsx`（手机上的「重试」按钮 `emptyAction`）；带 `meta: { errorPage: false }` 的可选查询：`web/src/lib/status-query.ts`（状态）、`web/src/hooks/use-notifications.ts`（公告）、`web/src/features/dashboard/components/overview/performance-health-panel.tsx` 和 `dashboard/components/models/performance-overview.tsx`（性能面板）、`web/src/features/system-settings/models/pricing-issues.ts`（定价问题角标）、`usage-logs-table.tsx` 里决定是否显示计费来源列的套餐查询、`web/src/features/pricing/components/{model-card-grid,model-details,model-details-performance}.tsx`（模型广场的性能数据） | 刷新临时失败时不误退出登录、429 本地化提示、可选查询失败不跳错误页、请求重试策略、日志表加载失败可重试（日志接口直接返回 HTTP 500 时照旧跳错误页，见第二十节第 9 条）。上游改这些可选查询时保留 `errorPage: false`；标记丢了 `src/lib/__tests__/query-client.test.ts`、`src/lib/__tests__/optional-query-error-page.test.tsx`、`features/pricing/__tests__/perf-metrics-error-page.test.tsx` 或 `features/usage-logs/__tests__/logs-error-state.test.tsx` 会失败 |
@@ -230,8 +231,9 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
 | 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`common/tcp.go`、`common/tcp_linux.go`、`common/tcp_other.go`（`NewSilenceLimitedDialer`，数据库和 `service/http_client.go` 的 `newUpstreamDialer` 都用；时限内必须探测好几次，否则丢一个包就会切断正常的连接）、`model/main.go`（`mysqlConnector`：登录的时限；`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
+| 新文件 `model/schema_check.go`（`schema_checks` 表、`checkSchema`、`autoMigrateTables`；`migrateBesideOtherNodes`：别的服务器同时在改表时再试，主库和单独的日志库都用），以及 `model/main.go`（`migrateDB` 拆成 `migrateTables`：只在表结构可能变了时跑，和每次都跑的补数据；`mainTables` 是全部的表）、`model/migration_dialector.go`（数据库名只问一次；读列的时候别的服务器正好加了一列，也不会崩溃）、`service/authz/{seed,enforcer,adapter}.go`、`service/system_task.go`（`keepSystemTaskLease`、清理日志）、`service/node_sync.go`、`controller/channel-test.go`（`channelTestTimeout`）、`controller/misc.go`（`statusPayload`）；测试 `model/schema_check_test.go` 等 | 重启和后台任务（见第四十七节）。上游新增的表加进 `mainTables`，**改表结构的步骤放进 `migrateTables`**，每次启动都要跑的才放 `migrateDB`；放改表步骤的新文件名要加进 `schema_check.go` 开头的 `go:embed`，否则改了步骤却不会重新检查。上游改 `migrateDB` 里的 `AutoMigrate` 时，注意不要把两处合成一处 |
 | 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改（`pricing-reload.ts` 的 `carryPriceDraft`）、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing`；保存后的新价格和「恢复」要用的旧价格都来自这个请求的回答（第四十三节），按钮不等列表；别人改过的价格随后由后台重读的列表带来（`ratio-settings-card.tsx` 的 `adoptPricing`）。只打开看过的模型不会一起保存（`model-ratio-visual-editor.tsx` 的 `isOnlyViewed`） |
-| 新文件 `model/save_retry.go`（`runSave`：保存用的事务，出错重来，最多 3 次）、`model/option_save.go`（设置怎么写进数据库、怎么在本机生效），以及 `model/model_pricing_config.go`（`SaveModelPricing`、`CheckModelPricing`、`storedModelPricing`、`applyModelPricingOption`）、`model/pricing.go`（`pricingList` 是从数据库读的部分，`price()` 套上价格）、`model/option.go`（`validateOptions`、`validateOptionShape`、`publishOptions`）、`model/model_pricing_conversion.go`（`conversionRouting`，预览带回现在的价格、保存时核对版本）、`service/node_sync.go`（`RepeatOvertakenSyncTasks`）、`controller/option.go`（`checkOptionUpdate`、`saveOptionUpdates`）、`controller/model_pricing_config.go`、`setting/operation_setting/payment_setting.go`（`ValidateEpaySignOptions`）、`web/src/features/model-pricing/{api.ts,pricing-alerts.tsx}`（`requireStored`、`lookUpSave`：没收到回答时问服务器存了没有；`mergeModelPricing`：用回答更新页面；`FailedSaveAlert`：没保存上时列出每个模型）、`web/src/features/system-settings/models/ratio-settings-card.tsx`（`takeOverSave`：保存、重置、转换之后都走这里；`reloadPricing`：没有回答的保存一直问到有结果为止，中间又保存成功了别的价格也一样）、`web/src/lib/server-error-message.ts`（`isAnswerMissing`）、`web/src/lib/http-client.ts`（合并相同的读取时，`URLSearchParams` 参数不同的不能当成相同）、`web/src/features/system-settings/hooks/use-update-option.ts` 和各设置表单；测试 `model/option_save_test.go`、`controller/{model_management,option_access}_test.go`、`service/node_sync_test.go`、`web/src/features/model-pricing/__tests__/save-errors.test.tsx` | 保存模型价格和系统设置又快又不说谎（第四十三节）。上游改 `mutateModelPricingOptions`、`UpdateOption`、`updatePricing` 时保留：只写改动的行、同步任务在同一个事务里、先存数据库再改内存、一张表单一个请求。上游在 `updatePricing` 里新增的、来自数据库的内容放进 `pricingList`，和价格有关的放进 `price()`。新的设置项如果检查时要看别的设置，用 `checkOptionUpdate` 里的 `current`，不要直接读内存。网页的 `SAVE_TIMEOUT_MS` 要比服务器的 `modelPricingSaveLimit` 长，否则「没有保存」可能是错的 |
+| 新文件 `model/option_save.go`（设置怎么写进数据库、怎么在本机生效；用的 `model/save_retry.go` 和渠道是同一份，见第四十二节那一行），以及 `model/model_pricing_config.go`（`SaveModelPricing`、`CheckModelPricing`、`storedModelPricing`、`applyModelPricingOption`）、`model/pricing.go`（`pricingList` 是从数据库读的部分，`price()` 套上价格）、`model/option.go`（`validateOptions`、`validateOptionShape`、`publishOptions`）、`model/model_pricing_conversion.go`（`conversionRouting`，预览带回现在的价格、保存时核对版本）、`service/node_sync.go`（`RepeatOvertakenSyncTasks`）、`controller/option.go`（`checkOptionUpdate`、`saveOptionUpdates`）、`controller/model_pricing_config.go`、`setting/operation_setting/payment_setting.go`（`ValidateEpaySignOptions`）、`web/src/features/model-pricing/{api.ts,pricing-alerts.tsx}`（`requireStored`、`lookUpSave`：没收到回答时问服务器存了没有；`mergeModelPricing`：用回答更新页面；`FailedSaveAlert`：没保存上时列出每个模型）、`web/src/features/system-settings/models/ratio-settings-card.tsx`（`takeOverSave`：保存、重置、转换之后都走这里；`reloadPricing`：没有回答的保存一直问到有结果为止，中间又保存成功了别的价格也一样）、`web/src/lib/server-error-message.ts`（`isAnswerMissing`）、`web/src/lib/http-client.ts`（合并相同的读取时，`URLSearchParams` 参数不同的不能当成相同）、`web/src/features/system-settings/hooks/use-update-option.ts` 和各设置表单；测试 `model/option_save_test.go`、`controller/{model_management,option_access}_test.go`、`service/node_sync_test.go`、`web/src/features/model-pricing/__tests__/save-errors.test.tsx` | 保存模型价格和系统设置又快又不说谎（第四十三节）。上游改 `mutateModelPricingOptions`、`UpdateOption`、`updatePricing` 时保留：只写改动的行、同步任务在同一个事务里、先存数据库再改内存、一张表单一个请求。上游在 `updatePricing` 里新增的、来自数据库的内容放进 `pricingList`，和价格有关的放进 `price()`。新的设置项如果检查时要看别的设置，用 `checkOptionUpdate` 里的 `current`，不要直接读内存。网页的 `SAVE_TIMEOUT_MS` 要比服务器的 `modelPricingSaveLimit` 长，否则「没有保存」可能是错的 |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -246,7 +248,7 @@ rc.42 → rc.46、rc.46 → rc.49 两次的冲突和处理写在合并提交 `f2
 
 rc.49 → rc.51（2026-11-25，合并提交 `4cdc46af5`）：上游这一版的主体是 provider 插件、请求处理插件和社区插件市场（#8271）。57 个文件冲突（后端 38、前端 19），绝大多数是两边在同一位置各加了一段，两边都保留：
 - 中继入口（`controller/relay.go`、`controller/plugin_protocol*.go`、`middleware/task_plugin.go`、`relay/responses_websocket.go`、`relay/relay_task.go`、`relay/{claude,gemini,image}_handler.go`、`relay/responses_request.go`、`relay/chat_completions_via_responses.go`）：上游请求插件的各个阶段和我们的外部审查、`safety_identifier`、保活、上游余额错误屏蔽并存。顺序是：全局实例和请求所在分组的实例的插件 ingress（可改写请求体）→ 解析 → 每次尝试先审查 → 设置 `safety_identifier` → 渠道绑定实例的 ingress（以及自动分组跨分组重试后才生效的分组实例的 ingress）→ 插件 outbound → 参数覆盖 → 插件 egress（Chat Completions 转 Responses 时，渠道绑定实例的 ingress、outbound 和参数覆盖都在设置标识之前，见第十八节限制 12）。审查只看得到请求开始时那次 ingress 的改写，看不到渠道绑定实例的 ingress 和 outbound 的改写（和参数覆盖一样，见第十八节限制 15；视频任务 `/v1/videos` 例外，每次尝试先执行这些 ingress 再审查）；请求处理插件只有 root 能配置。
-- 渠道余额：上游把「更新全部渠道余额」改成并发的系统任务，每次查询结果存进 `other_info.balance_detail`。NovelAI 的规则（余额为 0 不自动禁用、币种是 Anlas）挪进了上游的新文件 `controller/channel_balance.go`；渠道类型在 NovelAI 和其他类型之间切换时，`ClearBalance` 连 `balance_detail` 一起清掉。
+- 渠道余额：上游把「更新全部渠道余额」改成并发的系统任务，每次查询结果存进 `other_info.balance_detail`。NovelAI 的规则（余额为 0 不自动禁用、币种是 Anlas）挪进了上游的新文件 `controller/channel_balance.go`；渠道类型在 NovelAI 和其他类型之间切换时，`ClearBalance`（现在是 `ForgetBalance`，只改内存里的渠道，和其他改动一起存）连 `balance_detail` 一起清掉。
 - `service/relay_error.go` 用上游抽出的 `RecordRelayErrorLog`，上游余额错误屏蔽合在同一个内部函数里；`service/quota.go` 的 `PreWssConsumeQuota` 用上游的新返回值，免费分组照旧不扣费；NovelAI 的 `n_samples` 校验挪到参数覆盖和插件 outbound 都执行完之后，两者任一改了请求体都会再校验。
 - NovelAI 原生接口（`/ai/generate-image` 及 `/v1`、流式变体，`relay/novelai_handler.go`）原样转发客户端请求体，请求处理插件按透传渠道执行：每次尝试的 egress 检查原样发出的 JSON（全局实例和渠道绑定的实例都执行，拒绝时不发送、不计费），渠道绑定插件的 ingress 和 outbound 不执行，在日志里记为未检查（`router` 包 `TestNovelAINativeRoutesRunTheRequestPluginEgress` 覆盖）。
 - 上游去掉了「敏感词过滤」设置（`CheckSensitive*`、`SensitiveWords` 等）：启动时把原来的敏感词自动搬进一个全局「请求过滤」插件实例，并删除旧设置项；回滚到旧版本后旧的敏感词设置不会回来（旧版本里敏感词检查变成关闭、词表为空）。
@@ -940,7 +942,7 @@ FROM invite_rewards WHERE status = 'pending' ORDER BY id DESC LIMIT 50;
 - root 也可以只在某个管理员的权限表里取消「充值与订阅管理」「兑换码」，这个人仍显示为「管理员」；「永远看不到充值信息」的保证只对副管理员成立。
 
 **升级说明：**
-- 主节点每次启动时按代码里的默认值重写管理员角色的权限（`casbin_rule` 里 `role:admin` 的行），root 单独给某个管理员调过的权限（`user:<ID>` 的行）不动。引入副管理员时管理员角色有「充值与订阅管理」「兑换码」；第二十八节之后管理员角色不再有「兑换码」，多了系统设置、插件、运维、模型审计等，详见第二十八节；`authz_roles` 多一行 `deputy`；
+- 主节点每次启动时按代码里的默认值核对管理员角色的权限（`casbin_rule` 里 `role:admin` 的行），只改不一样的，root 单独给某个管理员调过的权限（`user:<ID>` 的行）不动。引入副管理员时管理员角色有「充值与订阅管理」「兑换码」；第二十八节之后管理员角色不再有「兑换码」，多了系统设置、插件、运维、模型审计等，详见第二十八节；`authz_roles` 多一行 `deputy`；
 - 副管理员身份保存在 `casbin_rule` 表里（`ptype='g'`、`v0='user:<用户ID>'`、`v1='role:deputy'`）。每次判断充值权限都直接读库，设为或取消副管理员后所有节点立即生效；
 - 多节点部署：**先升级主节点**（没有设置 `NODE_TYPE=slave` 的节点），**再升级所有从节点，全部节点都换成新版本之后再创建副管理员**。原因：从节点先于主节点升级时，在主节点写入新的管理员权限之前，这个从节点上的管理员会暂时看不到充值信息（最多 `SYNC_FREQUENCY` 秒，偏安全）；还在跑旧版本的节点不认识副管理员，会把副管理员当成普通管理员。单节点部署（本仓库的 `deploy/docker-compose.yml`）升级时不受这一条影响，回滚见下一条；
 - **回滚**：换回没有副管理员功能的旧版本之前，先在用户列表里把每个副管理员「设为管理员」或「降级」（用下面「排查」里的 SQL 列出副管理员）。旧版本不认识副管理员，会把他们当成完整的管理员：能看到所有充值订单、兑换码，能加减额度、看充值日志，单节点部署也一样。旧版本上的「降级」也不会去掉副管理员标记。回滚后再升级回来时，用同一条 SQL 查一遍：标记仍在的管理员重新按副管理员处理（只会更受限，想恢复完整管理员就「设为管理员」）；普通用户身上的标记不起作用，「提升」时会一起清掉，也可以直接删掉这一行（`DELETE FROM casbin_rule WHERE ptype = 'g' AND v0 = 'user:<用户ID>' AND v1 = 'role:deputy';`）；
@@ -1276,13 +1278,12 @@ services:
 
 ### 5. 发布、重启时少报错
 
-实测（定制版 `df1bb3a`，数据库已初始化）：new-api 启动时要先做约 1,270 次数据库往返（逐个检查表结构），这段时间端口不响应，前面的 nginx 返回 502。
+new-api 启动完成之前端口不响应，前面的 nginx 返回 502。表结构没变时启动只要约 60 次数据库往返，更新后的第一次要检查全部表，约 900 次、16 张表同时查（见第四十七节）。往返 40 毫秒时实测：
 
-| 应用到数据库的往返 | 启动到能响应 |
-|---|---|
-| 同一台机器（约 0 ms） | 0.4 秒 |
-| 10 ms | 13 秒 |
-| 50 ms | 60 秒 |
+| 启动 | 以前 | 现在 |
+|---|---|---|
+| 普通重启 | 78 秒 | 2 秒 |
+| 更新后的第一次 | 78 秒 | 7 秒 |
 
 停止旧容器时，new-api 先关掉端口，再等正在进行的请求（主要是流式回复）结束，最多等 `SHUTDOWN_TIMEOUT_SECONDS`（默认 120 秒）；而 Docker 默认只给 10 秒，到时直接强杀。所以每次发布的不可用时间大约是「等待时间 + 启动时间」。
 
@@ -2199,7 +2200,7 @@ UPDATE options SET value = 'false' WHERE "key" = 'PrivilegedSignInReviewRequired
 
 **升级：**
 
-- 不改表结构，不需要迁移数据。主节点（没有设置 `NODE_TYPE=slave` 的节点）每次启动时重写 `casbin_rule` 里 `role:admin` 的行：删掉兑换码的 2 行，加 12 行（系统设置、插件、运维、模型审计各 2 行，渠道「编辑敏感设置」「查看完整密钥」2 行，任务插件绑定、审计日志查看各 1 行），共 17 行；`user:<ID>` 的单独权限行和副管理员标记（`ptype='g'`）不动；
+- 不改表结构，不需要迁移数据。主节点（没有设置 `NODE_TYPE=slave` 的节点）每次启动时核对 `casbin_rule` 里 `role:admin` 的行，有不同才改：删掉兑换码的 2 行，加 12 行（系统设置、插件、运维、模型审计各 2 行，渠道「编辑敏感设置」「查看完整密钥」2 行，任务插件绑定、审计日志查看各 1 行），共 17 行；`user:<ID>` 的单独权限行和副管理员标记（`ptype='g'`）不动；
 - **先升级主节点，再升级从节点。** 新版本只认代码里仍列为默认的角色权限：主节点重写之前，已升级的从节点上管理员马上看不到兑换码，新开放的功能要等主节点写入后下一次同步（`SYNC_FREQUENCY` 秒）才能用；还在跑旧版本的节点在主节点重写后同样看不到兑换码，系统设置等仍然只让 root 进；
 - 想让某个管理员继续管理兑换码（或支付网关）：root 在他的权限表里勾上对应格子；
 - 查看管理员角色现在的权限行：
@@ -2890,6 +2891,55 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 
 **升级与回滚：** 只改网页，不改数据库，没有新设置。
 
+## 四十二、保存渠道很慢，或者存不上
+
+**原因：** 以前保存一个渠道要和数据库来回几十次：先存渠道，再把它在能力表（`abilities`，记录哪个分组能用哪个模型）里的行全部删掉、每 50 行一批重新写进去，然后把所有渠道和整张能力表读回内存，读完才回答。数据库离得远时每次来回都要等，渠道和模型多时光是读回来就有好几 MB。批量操作对每个渠道都这样做一遍，很容易超过反向代理的 60 秒。中间断线时，渠道存上了而能力表没有写完，页面却可能显示成功。
+
+**现在怎么做：**
+
+- 渠道、能力表和「通知其他服务器」一起存，要么全部存上，要么什么都没存，页面显示的和数据库里的一致。能力表只写有变化的行；
+- 遇到死锁、锁等待超时或连接断开，自动从头再试，最多 3 次。提交的那一刻断线时，先查有没有存上再回答；
+- 先写数据库，再改这台服务器的内存，而且只改保存的那几个渠道，马上生效。整表刷新放到后台，同一时间最多一个；其他服务器照旧几秒内更新；
+- 时间限制只管「数据库多久不回答一条语句」（15 秒），不管整个保存用多久：一次添加几百个渠道、线路又慢时，只要数据库还在回答就一直存下去；
+- 批量启用、禁用、删除、设置标签、按标签编辑和修复一致性：分成小份，每份一个事务，最多 100 个渠道、约 2 万行能力表。某一份存不上时一分为二再试，直到只剩出问题的那几个；其余的照常保存，提示里写出是哪几个、为什么，操作记录里写的是真正改了的个数。数据库连不上或者一直失败时，剩下的不再试。拖动排序是一个事务，要么全部完成，要么都没变；
+- 上游出错时的自动禁用：先在内存里停用，请求不等数据库；存不进数据库时，下次整表刷新会恢复，再出错时再禁用。整表刷新进行到一半时发生自动禁用，也不会盖掉别的服务器刚改的内容；
+- 「修复渠道一致性」只改有差别的行，可以随时运行，不会再出现「修到一半所有模型都不可用」。
+
+| 300 个渠道，每个 60 个模型、5 个分组；数据库来回 40 毫秒、带宽 10 Mbit/s | 以前 | 现在 |
+|---|---|---|
+| 保存编辑 | 23 次来回，5.9 秒 | 9 次，0.4 秒 |
+| 表格里改优先级 | 23 次，5.9 秒 | 10 次，0.4 秒 |
+| 启用或禁用 | 16 次，5.6 秒 | 8 次，0.4 秒 |
+| 添加 | 15 次，0.6 秒（要等下次刷新才生效） | 7 次，0.3 秒（马上生效） |
+| 批量禁用 20 个 | 206 次，13.6 秒 | 9 次，0.4 秒 |
+| 批量禁用 200 个 | 1597 次，71 秒 | 30 次，2 秒 |
+| 给 20 个渠道设置标签 | 154 次，11.3 秒 | 8 次，0.6 秒 |
+| 按标签改 20 个渠道的模型 | 193 次，13.0 秒 | 21 次，1.7 秒 |
+| 拖动排序 | 63 次，7.2 秒 | 7 次，0.5 秒 |
+| 修复渠道一致性 | 5105 次，217 秒 | 23 次，6.5 秒 |
+| 一次添加 500 个渠道 | 3015 次，139 秒 | 164 次，16 秒 |
+| 按标签把 100 个渠道（每个 100 个模型）换成另外 100 个模型 | 1307 次，59 秒 | 91 次，10 秒 |
+
+**保存超时或断线：** 控制台给每次保存一个编号。60 秒没有回答或连接断了，会用编号去查：存上了按成功处理；服务器还在存就继续等（最多 10 分钟）；都不是就先把这次保存撤回，再提示「什么都没有保存，请重试」。撤回以后，就算那次请求这时才到数据库也存不进去，所以重试不会做两遍，例如不会多删一个密钥。查不到时请刷新页面确认。添加和复制渠道时再点一次用的是同一个编号，不会添加两个；换一个窗口重新填写会算作新的渠道。按序号启用、禁用、删除密钥时，如果密钥个数和页面上的不一样，会拒绝并刷新列表。批量操作、标签和拖动排序断线后服务器可能还在存，请过几分钟刷新列表确认。
+
+**页面上看到的：**
+
+- 在表格里填的优先级和权重，保存期间显示填的值，存上以后马上是新值，存不上就变回原来的值。同一格连着改几次时一次一次地存，最后填的算数；
+- 批量操作和删除还没存完时，按钮转圈、点不了，存完或者失败后恢复；
+- 编辑窗口开着的时候，别人（或者自己在另一个窗口、在列表里）改了这个渠道的名称、优先级、权重、标签、模型、分组、模型映射、参数和请求头覆盖等，保存时不会被改回去，因为窗口只提交在里面改过的这些内容。API 地址、密钥、类型和各项设置还是以最后一次保存为准；
+- 编辑标签时把标签名称清空，就是把标签从这些渠道上去掉；
+- 数据库断开一会儿时，已经打开的页面和填了一半的窗口留在原地，不再跳到出错页面。
+
+用脚本调接口时也可以带上请求头 `X-Save-Id`（自己生成的、每次保存不同的字符串，最多 128 个字符），之后用 `GET /api/channel/save/<编号>` 查询（`saved` 存上了，`running` 收到查询的这台服务器还在存），用 `DELETE /api/channel/save/<编号>` 撤回（`saved` 说明已经存上、撤不回了，`withdrawn` 说明撤回了，这个编号不能再用）。编号和系统任务的历史记录一起清理，适合保存后马上查；撤回的在系统任务里显示为「已撤回的渠道保存」。
+
+**长度限制：** 渠道的分组列表以前最多 64 个字符，分组多了就存不上，现在最多 1024 个；单个分组名称最多 64 个，模型名称最多 255 个，超过时直接提示。
+
+**升级与回滚：**
+
+- 第一次启动时自动把 `channels` 表的 `group` 列加长（MySQL 和 PostgreSQL，日志里有「channels.group 已从 64 个字符加宽到 1024 个字符」），渠道表很小，不到一秒；以后启动不再做。SQLite 不限制长度，不用改；
+- 可以直接回滚：旧版本照常启动，不会把这一列改回去，已经存好的长分组列表照样能用；
+- 多台服务器新旧版本同时运行也可以，互相能收到对方的改动。旧版本保存渠道还是老办法，全部升级后才都变快。
+
 ## 四十三、保存模型价格和系统设置：慢、存不上、提示不准
 
 **以前的问题：** 保存一次价格要和数据库来回 23 次，还要把所有渠道的模型读一遍。数据库在公网上时要 1 到 5 秒，「一键转换」500 个模型要半分钟到一分多钟。反向代理等不及就报超时，其实已经存进去了；再点一次又提示「价格已被修改」。
@@ -2910,7 +2960,8 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 - 一次改很多模型时，仍然是全部保存或全部不保存；没保存时，页面列出每一个有问题的模型和原因；
 - 数据库死锁、等锁超时、连接断开时，程序自己重试，最多 3 次。日志里的「数据库出错，保存重试」就是这种情况，偶尔出现不用管，经常出现说明到数据库的网络不稳；
 - 保存单个设置（例如分组倍率）时，如果数据库的回答丢了，程序会先查存进去没有，再告诉你结果；数据库一直连不上时，提示「不知道有没有存上」，等数据库恢复后再保存一次就好；
-- 删除模型时同时勾选「同时从所有渠道移除」和「同时移除定价」：渠道越多越久，所以这个操作不限时间，也不会存一半。**请和第四十二节的改动一起部署**：没有那一节时每个渠道要来回好几次，60 个渠道约 20 秒（每个来回 40 毫秒），这段时间里保存价格要排队，等太久会提示没有保存；有了之后 300 个渠道约 2 秒；
+- 删除模型时同时勾选「同时从所有渠道移除」和「同时移除定价」：渠道越多越久，所以整个操作不限时间，只要数据库还在回答就一直做下去，也不会存一半；这段时间里保存价格要排队，等太久会提示没有保存；
+- 单条语句最多等 15 秒没有回答就断开重来（和第四十二节一样），所以数据库卡住时，一般一分钟之内就会有结果，不会一直转圈；
 - 系统设置里一张表单改了几项时一起保存，全部成功或全部不变。以前一项一项存，中间断了会只存一部分。没有变化的设置不再写数据库。
 
 **页面提示「有些已保存的价格无法使用」：** 数据库 `options` 表里有内容被改坏了，一般是手工改过数据库。其他价格照常使用，照常能保存。
@@ -2932,3 +2983,35 @@ curl -X PUT https://<你的域名>/api/option/ \
 - `PUT /api/option/`：`{"options":[{"key":…,"value":…},…]}` 一次保存多个设置。模型价格不能放在里面，要单独保存。
 
 **升级与回滚：** 不改数据库，没有新设置。多台服务器分批升级时，新网页也能配合旧程序保存价格；一张表单改了多项时，旧程序会拒绝，什么都不会存，等全部升级完再保存即可。
+
+## 四十七、重启只要几秒；一家上游、一次断线不再拖住后台任务
+
+**重启：** 以前每次启动都要把近 80 张表逐列、逐个索引检查一遍，数据库在公网上（往返 40 毫秒）时停机约 78 秒，崩溃后自动重启也一样。现在分两种：
+
+- **表结构没变**（普通重启）：约 2 秒。程序在 `schema_checks` 表里记着上次检查时「程序要的」和「数据库里实际的」表结构，两样都没变才跳过。中间跑过别的版本、手动改过表、恢复过备份，实际的表结构对不上，会自动重新检查；
+- **更新后的第一次**：检查全部表，约 7 秒，加上真正改表的时间。这次改了表的话，下一次启动还会再检查一遍，确认没有要改的了才记下来。
+
+启动日志里能看到是哪一种：「数据库表结构和上次检查时一样，不再逐个检查……」或「检查 N 张表的结构用了……」。想强制检查一次，在 compose 的 `environment` 里加 `FORCE_SCHEMA_CHECK=true`，`docker compose up -d`，之后删掉。没有版本号的自己编译的程序也一样，改了模型或迁移代码会自动检查。
+
+跳过的只有检查表结构。补登录版本、旧访问令牌的期限、Telegram 绑定这些每次都做，但先看有没有要补的：以前每次启动都会锁一下整张用户表，每个绑定了 Telegram 的用户还要往返三次。
+
+几台服务器可以同时更新，日志另放一个数据库（`LOG_SQL_DSN`）时也一样：两台同时加同一列或同一个索引时，慢的那台过 3 秒再查一次，不再退出重来。只要表结构还在变就一直试下去，连续 3 次出错而表结构没有任何变化才退出。日志表很大、这次更新又要加几个索引时，几台都要等索引建完才启动完成。
+
+**权限：**
+
+- 数据库慢或断线时，后台每 30 秒重新读一次权限，不再让管理员的每个页面跟着等，读到之前照旧用上一份；
+- 主节点启动时以前会先删掉管理员角色的全部权限再一条条加回来，别的服务器正好在这几秒里读权限，管理员就会有一阵子什么都打不开。现在只改不一样的，一次改完。
+
+**自动测试渠道、检查上游模型：** 收了请求却不回答的上游，以前会让整轮测试停半小时以上，其他渠道都不测，自动禁用的也不会恢复。现在每个渠道最多 2 分钟，超时算测试失败，接着测下一个；「自动禁用」的响应时间设得更长时，上限是那个时间再加 10 秒。读上游的模型列表最多 30 秒。只生成图片、一次要两分钟以上的渠道，会被算作测试失败：在渠道里换一个快的测试模型，或者把响应时间调大。
+
+**清理旧日志：** 每条语句删 2000 条（以前 100 条），两批之间停 0.1 秒，进度每 2 秒更新一次。一步失败会再试，最多 5 次，断一次线不用重新开始；数据库已经删完、只是回答丢了时，会重新数一遍再下结论，不会报失败。删掉的空间留给新日志用，**硬盘上的文件不会变小**；要真正还给硬盘，得重建日志表，另外安排。
+
+**后台任务的租约：** 清理日志、测试渠道这类任务同一时间只有一台在做，靠每 20 秒续一次租约。以前续租失败一次就停；现在一直试到租约快到期才停，每次最多等 8 秒，并且在到期前 10 秒停下，不会有两台同时做。
+
+**其他会卡住的地方：**
+
+- 访客的连接很慢时，`/api/status` 的回答发不出去，会一直占着设置的锁；这时只要有一项设置要更新，之后所有请求都得等。现在发送时不占锁；
+- 别的服务器改了设置、权限、渠道，每一项各自更新：渠道很多、线路慢时，不再让权限和设置的改动排在后面；
+- 渠道被删时还没画完的 Midjourney 任务，以前只标记失败，现在退回额度。
+
+**升级与回滚：** 新增一张表 `schema_checks`，启动时自动创建。回滚安全：旧版本不认识这张表，照旧每次都检查；再升级回来时，旧版本改过表就会重新检查。

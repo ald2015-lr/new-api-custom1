@@ -749,6 +749,7 @@ func TestProviderChannelManagementDatabaseMatrix(t *testing.T) {
 							// result. A write that read the channel under the
 							// lock the refresh writes with holds the refresh
 							// back instead, until the write resumes.
+							model.WaitForChannelReloads() // one would be the first read
 							read, resume := make(chan struct{}), make(chan struct{})
 							var held atomic.Bool
 							require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:hold_channel_read", func(tx *gorm.DB) {
@@ -773,6 +774,7 @@ func TestProviderChannelManagementDatabaseMatrix(t *testing.T) {
 							close(resume)
 							await(wrote, "the write did not end")
 							await(refreshed, "the refresh did not end")
+							model.WaitForChannelReloads()
 							require.NoError(t, db.Callback().Query().Remove("test:hold_channel_read"))
 						}
 						require.NoError(t, refreshErr)

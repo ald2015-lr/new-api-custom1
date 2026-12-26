@@ -3,6 +3,8 @@ package model
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -300,8 +302,14 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		modelIDs = append(modelIDs, id)
 	}
 	sort.Ints(modelIDs)
-	names := make(map[string]struct{}, len(modelIDs))
+	var names map[string]struct{}
+	var remainingModels map[int]string // of the changed channels
+	// The transaction may run again after a database error, also when it is
+	// stored already: the models are gone then, and the result stays that of the
+	// run that removed them.
 	deleteRecords := func(tx *gorm.DB) error {
+		names = make(map[string]struct{}, len(modelIDs))
+		remaining := map[int]string{}
 		var records []Model
 		if err := lockForUpdate(tx).Where("id IN ?", modelIDs).Order("id").Find(&records).Error; err != nil {
 			return err
@@ -316,37 +324,57 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			names[record.ModelName] = struct{}{}
 		}
 		if removeFromChannels {
-			var channels []Channel
-			// Read only routing fields. Lock channels in a consistent order, then
+			// Read only routing fields. Lock channels in a consistent order and
 			// update models and abilities in the same transaction as metadata.
-			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
-				return err
-			}
-			for _, channel := range channels {
-				models := channel.GetModels()
-				remaining := make([]string, 0, len(models))
-				for _, name := range models {
-					if _, remove := names[strings.TrimSpace(name)]; !remove {
-						remaining = append(remaining, name)
+			// Each statement has a time limit of its own (see runSave), so none
+			// is for more channels or abilities than one part of a batch.
+			for lastID, more := 0, true; more; {
+				var channels []Channel
+				if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").
+					Where("id > ?", lastID).Order("id").Limit(channelsPerSave).Find(&channels).Error; err != nil {
+					return err
+				}
+				if more = len(channels) == channelsPerSave; more {
+					lastID = channels[len(channels)-1].Id
+				}
+				changed := map[int]*Channel{}
+				var sizes []batchChannel
+				for i := range channels {
+					channel := &channels[i]
+					models := channel.GetModels()
+					kept := make([]string, 0, len(models))
+					for _, name := range models {
+						if _, remove := names[strings.TrimSpace(name)]; !remove {
+							kept = append(kept, name)
+						}
+					}
+					if len(kept) == len(models) {
+						continue
+					}
+					channel.Models = strings.Join(kept, ",")
+					changed[channel.Id], remaining[channel.Id] = channel, channel.Models
+					sizes = append(sizes, batchChannel{ID: channel.Id, ModelCount: len(models), GroupCount: len(channel.GetGroups())})
+				}
+				for _, ids := range batchParts(sizes, batchChannel.abilities) {
+					part := make([]*Channel, len(ids))
+					for i, id := range ids {
+						part[i] = changed[id]
+					}
+					if err := tx.Model(&Channel{}).Where("id IN ?", ids).
+						Update("models", caseByID("id", "models", ids, func(id int) string { return remaining[id] })).Error; err != nil {
+						return err
+					}
+					if _, err := syncAbilities(tx, part); err != nil {
+						return err
 					}
 				}
-				if len(remaining) == len(models) {
-					continue
-				}
-				channel.Models = strings.Join(remaining, ",")
-				if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {
-					return err
-				}
-				if err := channel.UpdateAbilities(tx); err != nil {
-					return err
-				}
-				result.UpdatedChannels++
 			}
 		}
 		if err := tx.Where("id IN ?", modelIDs).Delete(&Model{}).Error; err != nil {
 			return err
 		}
-		result.DeletedCount = len(records)
+		result = ModelDeleteResult{DeletedCount: len(records), UpdatedChannels: len(remaining)}
+		remainingModels = remaining
 		return nil
 	}
 	var err error
@@ -358,15 +386,12 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		defer metadataMutationMu.Unlock()
 		ctx := context.Background()
 		if !removeFromChannels {
-			// Only the channels can take longer than that.
+			// Only the channels can take longer than that (see runSave).
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, modelPricingSaveLimit)
 			defer cancel()
 		}
 		_, err = mutateModelPricingOptions(ctx, func(tx *gorm.DB, stored *storedModelPricing) error {
-			// The transaction may run again after a database error.
-			result = ModelDeleteResult{}
-			clear(names)
 			stored.notify = true
 			if err := lockMetadataMutation(tx); err != nil {
 				return err
@@ -393,8 +418,9 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		BumpSyncTopic(SyncTopicModels)
 	}
 	if result.UpdatedChannels > 0 {
-		InitChannelCache()
 		BumpSyncTopic(SyncTopicChannels)
+		changeCachedChannels(slices.Collect(maps.Keys(remainingModels)), func(channel *Channel) { channel.Models = remainingModels[channel.Id] })
+		ReloadChannelCacheInBackground()
 	}
 	RefreshPricing()
 	return result, nil
