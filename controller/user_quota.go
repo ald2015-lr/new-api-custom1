@@ -2,13 +2,28 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+// writeMoneyActionError answers an action that moves money and must not be
+// done twice; what describes it for the log. When the connection was lost while
+// the database worked on it, an ordinary error would invite the person to do it
+// again.
+func writeMoneyActionError(c *gin.Context, err error, what string) {
+	if model.IsWriteResultUnknown(err) {
+		logger.LogError(c, common.LogText("result of a money action unknown, the database did not answer: %s, done by user %d: %s", what, c.GetInt("id"), err.Error()))
+		common.ApiErrorT(c, "The connection to the database was lost, so it is unknown whether this took effect. Check the current state before trying again.")
+		return
+	}
+	common.ApiError(c, err)
+}
 
 func manageUserQuota(c *gin.Context, req ManageRequest) {
 	action := "generic"
@@ -62,6 +77,9 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 		case errors.Is(err, model.ErrWalletQuotaLimitExceeded):
 			params["failure_reason"] = "quota_limit_exceeded"
 			common.ApiError(c, err)
+		case model.IsWriteResultUnknown(err):
+			params["failure_reason"] = "result_unknown"
+			writeMoneyActionError(c, err, fmt.Sprintf("quota %s %d for user %d", req.Mode, req.Value, req.Id))
 		default:
 			params["failure_reason"] = "database_error"
 			common.ApiError(c, err)
