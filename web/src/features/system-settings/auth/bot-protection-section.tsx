@@ -385,7 +385,7 @@ export function BotProtectionSection({
             name='TurnstileCheckEnabled'
             label={t('Enable Turnstile')}
             description={t(
-              'Optional. Cloudflare Turnstile often fails to load for visitors in mainland China, so do not rely on it there: the arithmetic captchas, the reset email limit and the login lockout below work without it.'
+              'Optional. Cloudflare Turnstile often fails to load for visitors in mainland China, so do not rely on it there: the image captchas, the reset email limit and the login lockout below work without it.'
             )}
           />
 
@@ -431,7 +431,7 @@ export function BotProtectionSection({
             name='RegisterCaptchaEnabled'
             label={t('Registration captcha')}
             description={t(
-              'Ask for an arithmetic image captcha before a registration email code is sent, or when registering if email verification is off.'
+              'Ask for an image captcha of 6 letters and digits before a registration email code is sent, or when registering if email verification is off.'
             )}
           />
 
@@ -473,7 +473,7 @@ export function BotProtectionSection({
             name='PasswordResetCaptchaEnabled'
             label={t('Password reset captcha')}
             description={t(
-              'Ask for an arithmetic image captcha on the forgot password page before a reset email is sent.'
+              'Ask for an image captcha of 6 letters and digits on the forgot password page before a reset email is sent.'
             )}
           />
 
@@ -522,7 +522,7 @@ export function BotProtectionSection({
             name='LoginCaptchaEnabled'
             label={t('Login captcha')}
             description={t(
-              'Ask for an arithmetic image captcha on every password login. Scripts and apps that sign in with a username and password through the API stop working while it is on; API keys are not affected.'
+              'Ask for an image captcha of 6 letters and digits on every password login. Scripts and apps that sign in with a username and password through the API stop working while it is on; API keys are not affected.'
             )}
           />
 

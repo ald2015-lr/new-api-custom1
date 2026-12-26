@@ -10,7 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RegisterCaptchaCheck asks for the arithmetic captcha of the registration
+// RegisterCaptchaCheck asks for the image captcha of the registration
 // page (query parameters captcha_id and captcha) while RegisterCaptchaEnabled
 // is on. A check that names an existing captcha uses it up, right or wrong.
 //
@@ -37,7 +37,7 @@ const (
 	CaptchaInvalidCode  = "CAPTCHA_INVALID"
 )
 
-// CheckRequestCaptcha checks the arithmetic captcha of the request (query
+// CheckRequestCaptcha checks the image captcha of the request (query
 // parameters captcha_id and captcha) and uses it up. It returns "" when it is
 // solved, otherwise CAPTCHA_REQUIRED or CAPTCHA_INVALID. The registration,
 // forgot password and password login pages share the same captchas.

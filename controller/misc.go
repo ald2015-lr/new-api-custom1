@@ -248,8 +248,8 @@ func GetHomePageContent(c *gin.Context) {
 	serveRevalidatedJSON(c, homePageContent)
 }
 
-// GetRegisterCaptcha issues a single-use arithmetic captcha for the sign-up
-// page. It is served whether or not the captcha is required, so the page never
+// GetRegisterCaptcha issues a single-use image captcha for the sign-up,
+// sign-in and forgot password pages. It is served whether or not the captcha is required, so the page never
 // depends on a cached status to fetch one.
 func GetRegisterCaptcha(c *gin.Context) {
 	captcha, err := service.NewCaptcha()

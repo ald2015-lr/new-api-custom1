@@ -222,11 +222,11 @@ export interface SystemStatus {
   password_login_enabled?: boolean
   password_login_encryption_enabled?: boolean
   password_register_enabled?: boolean
-  /** Sign-up requires the arithmetic image captcha */
+  /** Sign-up requires the image captcha */
   register_captcha?: boolean
-  /** The forgot password page requires the arithmetic image captcha */
+  /** The forgot password page requires the image captcha */
   password_reset_captcha?: boolean
-  /** Every password login requires the arithmetic image captcha */
+  /** Every password login requires the image captcha */
   login_captcha?: boolean
   /** Seconds between two reset emails to one address; 0 while unlimited */
   password_reset_email_cooldown?: number

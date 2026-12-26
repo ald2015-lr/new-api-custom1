@@ -483,7 +483,7 @@ describe('Password reset and login protection settings', () => {
     expect(
       screen.getByRole('switch', { name: 'Enable Turnstile' })
     ).toHaveAccessibleDescription(
-      'Optional. Cloudflare Turnstile often fails to load for visitors in mainland China, so do not rely on it there: the arithmetic captchas, the reset email limit and the login lockout below work without it.'
+      'Optional. Cloudflare Turnstile often fails to load for visitors in mainland China, so do not rely on it there: the image captchas, the reset email limit and the login lockout below work without it.'
     )
     expect(
       screen.queryByText(
@@ -512,7 +512,7 @@ describe('Password reset and login protection settings', () => {
     expect(
       screen.getByRole('switch', { name: 'Login captcha' })
     ).toHaveAccessibleDescription(
-      'Ask for an arithmetic image captcha on every password login. Scripts and apps that sign in with a username and password through the API stop working while it is on; API keys are not affected.'
+      'Ask for an image captcha of 6 letters and digits on every password login. Scripts and apps that sign in with a username and password through the API stop working while it is on; API keys are not affected.'
     )
   })
 })
